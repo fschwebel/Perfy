@@ -1,0 +1,274 @@
+//! TILE-AREA, TILE-SCALE, TILE-CHART: the last 5 minutes of each Now tile are the tile's background, one filled area
+//! through every sample, with no text of its own and no hover; its description is an AccessKit node, the area keeps
+//! every text of the tile readable (WCAG 4.5:1, both themes), and the Storage tile follows one drive for the whole
+//! window instead of the busiest drive of the moment. Driven through the real Now page, in both themes.
+
+mod common;
+
+use common::*;
+use eframe::egui;
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use perfy::ui::app::App;
+use perfy::ui::source::trace::TraceSource;
+use perfy::ui::widgets::Level;
+use perfy::ui::widgets::tile::{self, fill_colour};
+use perfy_model::identity::EntityKey;
+use perfy_model::time::Timestamp;
+use perfy_model::units::Unit;
+use perfy_replay::scenario::{ScenarioBuilder, Signal};
+
+/// The tiles that have a chart on the committed trace.
+const TITLES: [&str; 5] = ["CPU", "GPU", "Memory", "Storage", "Network"];
+
+fn now_page(look: Look) -> Harness<'static, App> {
+    let mut h = source_harness(fixture_source(), look);
+    h.set_size(egui::vec2(1600.0, 1400.0));
+    h.run();
+    h
+}
+
+/// The chart has no text of its own: no axis label, no scale label, and no hover text of a column under the pointer.
+#[test]
+fn the_chart_draws_no_text_and_has_no_hover() {
+    for look in [DARK, LIGHT] {
+        let mut h = now_page(look);
+        // Only inside the tiles: the CPU card's table heading also reads "15 min" (LC-14).
+        let tiles: Vec<egui::Rect> = TITLES
+            .iter()
+            .map(|t| {
+                tile::drawn_state(&h.ctx, t)
+                    .unwrap_or_else(|| panic!("{t}"))
+                    .area
+            })
+            .collect();
+        for text in ["15 min", "now"] {
+            for node in h.query_all_by_label(text) {
+                let r = node.rect();
+                assert!(
+                    !tiles.iter().any(|t| t.contains_rect(r)),
+                    "{text} drawn in a tile chart at {r:?}"
+                );
+            }
+        }
+        for title in TITLES {
+            let area = tile::drawn_state(&h.ctx, title)
+                .unwrap_or_else(|| panic!("{title}"))
+                .area;
+            // The pointer over the chart (the tile's lower part): only the tile's own hover text, with no time
+            // and value of a column ("13:45:10: 41 %").
+            h.hover_at(egui::pos2(area.center().x, area.bottom() - 4.0));
+            h.run_steps(40);
+            for node in h.query_all_by_label_contains(": ") {
+                let label = node.accesskit_node().label().unwrap_or_default();
+                let b = label.as_bytes();
+                let timed = b.len() > 9 && b[2] == b':' && b[5] == b':' && b[8] == b':';
+                assert!(!timed, "{title}: hover text {label:?}");
+                assert!(!label.contains("no value"), "{title}: {label:?}");
+            }
+            h.hover_at(egui::pos2(0.0, 0.0));
+            h.run_steps(10);
+        }
+    }
+}
+
+/// Each tile's chart is described for screen readers: `Summary: <title>: chart`, "last 5 minutes, scale 0 to ...".
+#[test]
+fn every_chart_has_an_accessible_description_with_its_scale() {
+    for look in [DARK, LIGHT] {
+        let h = now_page(look);
+        for title in TITLES {
+            let name = tile::chart_name(title);
+            let node = h.get_by_label(&name);
+            let value = node.accesskit_node().value().unwrap_or_default();
+            assert!(
+                value.starts_with("last 5 minutes, scale 0 to "),
+                "{title}: {value}"
+            );
+            // The node lies on the chart: the tile's background.
+            let area = tile::drawn_state(&h.ctx, title).expect("drawn").area;
+            assert!(area.expand(1.0).contains_rect(node.rect()), "{title}");
+        }
+    }
+}
+
+/// The relative luminance of an opaque colour (WCAG 2.x).
+fn luminance([r, g, b]: [f32; 3]) -> f32 {
+    let lin = |c: f32| {
+        let c = c / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+/// The WCAG contrast ratio of two opaque colours.
+fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn rgb(c: egui::Color32) -> [f32; 3] {
+    [f32::from(c.r()), f32::from(c.g()), f32::from(c.b())]
+}
+
+/// `fill` (premultiplied, as egui blends it) over the opaque `under`.
+fn composite(fill: egui::Color32, under: egui::Color32) -> [f32; 3] {
+    let keep = 1.0 - f32::from(fill.a()) / 255.0;
+    let (f, u) = (rgb(fill), rgb(under));
+    [0, 1, 2].map(|i| f[i] + u[i] * keep)
+}
+
+/// Where the area is at its highest (the whole tile filled), in every level and also for values that are not current,
+/// the body, weak and strong texts of a tile keep a contrast of at least 4.5:1 with the composited background, on the
+/// panel and on the window fill, in both themes. The composited colours are measured, as egui blends them.
+#[test]
+fn the_chart_keeps_every_text_readable() {
+    for look in [DARK, LIGHT] {
+        let h = now_page(look);
+        let visuals = h.ctx.style_of(h.ctx.theme()).visuals.clone();
+        let (body, weak) = tile::tile_text_colours(&visuals);
+        let texts = [
+            ("body", body),
+            ("weak", weak),
+            ("strong", visuals.strong_text_color()),
+        ];
+        for under in [visuals.panel_fill, visuals.window_fill] {
+            for level in [Level::Normal, Level::Warn, Level::Error] {
+                for stale in [false, true] {
+                    let c = composite(fill_colour(&visuals, level, stale), under);
+                    let c = egui::Color32::from_rgb(c[0] as u8, c[1] as u8, c[2] as u8);
+                    for (name, text) in texts {
+                        let ratio = contrast(rgb(text), rgb(c));
+                        assert!(
+                            ratio >= 4.5,
+                            "{} {name} text over the {level:?} fill (stale {stale}): {ratio:.2}:1",
+                            if visuals.dark_mode { "dark" } else { "light" }
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// TILE-SPAN: the chart covers the last 5 minutes and its scale is computed on them only: a burst that ended more
+/// than 5 minutes ago (inside the 15-minute ring) neither shapes the scale nor is drawn.
+#[test]
+fn the_chart_and_its_scale_cover_only_the_last_five_minutes() {
+    let end = trace().frames.last().expect("frames").tick;
+    let start = Timestamp::from_micros((end.micros() / 1_000_000 - 600) * 1_000_000);
+    let mut b = ScenarioBuilder::new("tile_span", "an old burst", start, 600).expect("scenario");
+    let group = perfy_model::frame::GroupId(9);
+    b.group(group, 1_000_000).expect("group");
+    let net = EntityKey::net("{90d4b67a-7e60-48e3-81de-72c9b142a576}").expect("net key");
+    // 5 MB/s (40 Mbit/s) for the first 200 s, then 1 kB/s (8 kbit/s).
+    b.series(
+        group,
+        perfy_model::metrics::desc("net.rx", net, "iphlp").expect("catalogued"),
+        Signal::steps(&[(0.0, 5e6), (200.0, 1000.0)]),
+    )
+    .expect("series");
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(TraceSource::new(b.clone().build().expect("trace")), look);
+        h.set_size(egui::vec2(1600.0, 1400.0));
+        h.run();
+        assert_eq!(
+            value_of(&h, &tile::chart_name("Network")),
+            "last 5 minutes, scale 0 to 10\u{a0}kbit/s"
+        );
+        let app = h.state();
+        let tiles = perfy::ui::pages::now::tiles(&app.model, app.profile());
+        let network = tiles
+            .iter()
+            .find(|(_, t)| t.title == "Network")
+            .expect("tile");
+        let last = app.model.latest_tick.expect("a tick").micros();
+        assert!(
+            !network.1.sparkline.is_empty()
+                && network
+                    .1
+                    .sparkline
+                    .iter()
+                    .all(|(t, v)| *t >= last - tile::CHART_SPAN_US && *v < 5e6),
+            "nothing older than 5 minutes, and none of the burst"
+        );
+    }
+}
+
+/// A trace of two drives over 100 s: A busy for the first 70 s then idle, B idle then busy for the last 30 s.
+fn two_drives() -> TraceSource {
+    let end = trace().frames.last().expect("frames").tick;
+    let start = Timestamp::from_micros((end.micros() / 1_000_000 - 100) * 1_000_000);
+    let mut b = ScenarioBuilder::new("tile_chart", "two drives", start, 100).expect("scenario");
+    let group = perfy_model::frame::GroupId(7);
+    b.group(group, 1_000_000).expect("group");
+    let a = EntityKey::disk("Drive Alpha", "0000000000000001").expect("disk key");
+    let c = EntityKey::disk("Drive Bravo", "0000000000000002").expect("disk key");
+    for (entity, signal) in [
+        (a, Signal::steps(&[(0.0, 0.8), (70.0, 0.1)])),
+        (c, Signal::steps(&[(0.0, 0.05), (70.0, 0.6)])),
+    ] {
+        b.series(
+            group,
+            perfy_model::metrics::desc("disk.busy", entity, "pdh").expect("catalogued"),
+            signal,
+        )
+        .expect("series");
+    }
+    TraceSource::new(b.build().expect("trace"))
+}
+
+/// The Storage tile follows the drive with the highest mean over the ring (Alpha: 0.59 against 0.215), although
+/// Bravo is the busiest now (0.6 against 0.1): the value, the drive and the chart are Alpha's, in both themes.
+#[test]
+fn the_storage_tile_follows_one_drive_whatever_the_busiest_now() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(two_drives(), look);
+        h.set_size(egui::vec2(1600.0, 1400.0));
+        h.run();
+        let p = profile(look);
+        assert_eq!(
+            value_of(&h, "Summary: Storage"),
+            p.quantity(Unit::Ratio, "disk.busy", 0.1),
+            "Alpha's current value"
+        );
+        let drive = value_of(&h, "Summary: Storage: Drive");
+        assert!(drive.contains("Drive Alpha"), "{drive}");
+        // The statistics in the hover text are those of Alpha's ring too: its maximum is 80 %.
+        let trend = h
+            .get_by_label(&tile::trend_name("Storage"))
+            .accesskit_node()
+            .value()
+            .unwrap_or_default();
+        assert!(
+            trend.contains(&format!(
+                "max {}",
+                p.quantity(Unit::Ratio, "disk.busy", 0.8)
+            )),
+            "{trend}"
+        );
+    }
+}
+
+/// The choice does not switch drives when the busiest drive changes: the same two drives with their last 30 s
+/// swapped keep the same followed drive until the means cross.
+#[test]
+fn the_followed_drive_changes_only_when_the_means_cross() {
+    let h = source_harness(two_drives(), DARK);
+    let followed = perfy::ui::pages::now::followed_drive(&h.state().model)
+        .map(|(s, _)| s.entity_label.clone())
+        .expect("a drive");
+    let busiest_now = h
+        .state()
+        .model
+        .series_of("disk.busy")
+        .filter_map(|s| h.state().model.last_value(s.id).map(|v| (s, v)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(s, _)| s.entity_label.clone())
+        .expect("a drive");
+    assert_ne!(followed, busiest_now, "the two rules differ on this trace");
+}

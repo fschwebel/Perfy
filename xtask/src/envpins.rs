@@ -1,0 +1,308 @@
+//! Build-environment pin check: variables, configuration files and toolchain overrides that could silently
+//! change how C code or Rust code is compiled or linked (and drop the hardening flags) must not exist
+//! outside `.cargo/config.toml` and `rust-toolchain.toml`.
+//!
+//! One exception, which this check does not see (decision D1, SG6D-F11): the release builds of `cargo xtask msi`
+//! and `cargo xtask hardening` append the computed `--remap-path-prefix` flags and `-C link-arg=/PDBALTPATH:%_PDB%`
+//! to the target's rustflags through `--config` (`remap.rs`). Cargo joins them after the rustflags of
+//! `.cargo/config.toml`, so the hardening flags stay; they rewrite path strings only. No other flag is passed
+//! that way.
+//!
+//! The check runs at the start of `cargo xtask check`, `hardening`, `manifests` and `stage`. Values are
+//! never printed, because they can contain paths with the user name.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Variables pinned in `.cargo/config.toml` `[env]` (with `force = true`), with the only accepted value.
+pub const PINNED: &[(&str, &str)] = &[
+    ("CFLAGS_X86_64_PC_WINDOWS_MSVC", "/guard:cf"),
+    ("CXXFLAGS_X86_64_PC_WINDOWS_MSVC", "/guard:cf"),
+    ("LIBSQLITE3_SYS_USE_PKG_CONFIG", "0"),
+    (
+        "LIBSQLITE3_FLAGS",
+        "-DSQLITE_OMIT_LOAD_EXTENSION -USQLITE_ENABLE_LOAD_EXTENSION -USQLITE_USE_URI -DSQLITE_DQS=0 -DSQLITE_TRUSTED_SCHEMA=0 -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_SOUNDEX -USQLITE_ENABLE_COLUMN_METADATA -DSQLITE_OMIT_SHARED_CACHE",
+    ),
+];
+
+/// Exact variable names that must not be set.
+pub const FORBIDDEN: &[&str] = &[
+    // C and C++ toolchain selection and flags read by the cc crate (VAR, HOST_VAR, TARGET_VAR forms).
+    "CC",
+    "CXX",
+    "AR",
+    "ARFLAGS",
+    "HOST_CC",
+    "HOST_CXX",
+    "HOST_AR",
+    "HOST_CFLAGS",
+    "HOST_CXXFLAGS",
+    "HOST_ARFLAGS",
+    "TARGET_CC",
+    "TARGET_CXX",
+    "TARGET_AR",
+    "TARGET_CFLAGS",
+    "TARGET_CXXFLAGS",
+    "TARGET_ARFLAGS",
+    "CRATE_CC_NO_DEFAULTS",
+    "CC_FORCE_DISABLE",
+    // Options that cl.exe and link.exe read from the environment (prepended and appended).
+    "CL",
+    "_CL_",
+    "LINK",
+    "_LINK_",
+    // Rust compiler, wrappers, flags and toolchain selection.
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC_BOOTSTRAP",
+    "RUSTDOC",
+    "RUSTFLAGS",
+    "RUSTDOCFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_ENCODED_RUSTDOCFLAGS",
+    "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTDOC",
+    "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_BUILD_RUSTDOCFLAGS",
+    "CARGO_BUILD_TARGET",
+];
+
+/// Variable-name prefixes that must not be set (unless pinned above).
+pub const FORBIDDEN_PREFIXES: &[&str] = &[
+    "LIBSQLITE3_",
+    "SQLITE_MAX_",
+    "CFLAGS",
+    "CXXFLAGS",
+    "CC_",
+    "CXX_",
+    "AR_",
+    "ARFLAGS_",
+    "CARGO_PROFILE_",
+    "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_",
+    "CARGO_UNSTABLE_",
+];
+
+/// Returns the names of offending variables (values are never printed).
+pub fn problems<'a>(vars: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, value) in vars {
+        let upper = name.to_ascii_uppercase();
+        if let Some((_, pinned)) = PINNED.iter().find(|(n, _)| *n == upper) {
+            if value != *pinned {
+                out.push(format!(
+                    "{name} differs from the value pinned in .cargo/config.toml"
+                ));
+            }
+            continue;
+        }
+        if FORBIDDEN.contains(&upper.as_str())
+            || FORBIDDEN_PREFIXES.iter().any(|p| upper.starts_with(p))
+        {
+            out.push(format!("{name} is set"));
+        }
+    }
+    out
+}
+
+/// Like [`problems`], for raw environment entries (names or values that are not valid Unicode are
+/// compared lossily instead of making the check panic).
+pub fn problems_os(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<String> {
+    let vars: Vec<(String, String)> = vars
+        .into_iter()
+        .map(|(n, v)| {
+            (
+                n.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    problems(vars.iter().map(|(n, v)| (n.as_str(), v.as_str())))
+}
+
+/// Cargo configuration files that apply to this repository but live outside it: in one of `parents` (the
+/// parent folders of the repository), or in Cargo's home folder.
+pub fn config_file_problems<'a>(
+    parents: impl IntoIterator<Item = &'a Path>,
+    cargo_home: Option<&Path>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for dir in parents {
+        for name in ["config", "config.toml"] {
+            if dir.join(".cargo").join(name).exists() {
+                out.push(format!(
+                    "a parent folder of the repository has .cargo\\{name}, which Cargo applies to this build"
+                ));
+            }
+        }
+    }
+    if let Some(home) = cargo_home {
+        for name in ["config", "config.toml"] {
+            if home.join(name).exists() {
+                out.push(format!(
+                    "Cargo's home folder has {name}, which Cargo applies to this build"
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The toolchain channel pinned in `rust-toolchain.toml`.
+pub fn pinned_channel(toolchain_file: &str) -> Option<&str> {
+    toolchain_file.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "channel").then(|| value.trim().trim_matches('"'))
+    })
+}
+
+/// A problem if `rustc --version` output does not report the pinned channel.
+pub fn toolchain_problem(rustc_version: &str, channel: &str) -> Option<String> {
+    let reported = rustc_version.split_whitespace().nth(1).unwrap_or("");
+    (reported != channel).then(|| {
+        format!(
+            "rustc reports version {reported:?}, but rust-toolchain.toml pins {channel} (rustup override or RUSTUP_TOOLCHAIN?)"
+        )
+    })
+}
+
+fn cargo_home() -> Option<PathBuf> {
+    std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".cargo")))
+}
+
+/// Every problem of the current process environment, configuration files and toolchain.
+pub fn current_problems() -> Vec<String> {
+    let repo = crate::repo_root();
+    let mut out = problems_os(std::env::vars_os());
+    out.extend(config_file_problems(
+        repo.ancestors().skip(1),
+        cargo_home().as_deref(),
+    ));
+    let toolchain = std::fs::read_to_string(repo.join("rust-toolchain.toml")).unwrap_or_default();
+    match pinned_channel(&toolchain) {
+        None => out.push("rust-toolchain.toml has no channel".to_owned()),
+        Some(channel) => match Command::new("rustc")
+            .arg("--version")
+            .current_dir(&repo)
+            .output()
+        {
+            Ok(o) if o.status.success() => {
+                out.extend(toolchain_problem(
+                    &String::from_utf8_lossy(&o.stdout),
+                    channel,
+                ));
+            }
+            _ => out.push("cannot run rustc --version".to_owned()),
+        },
+    }
+    out
+}
+
+/// Prints the problems of the current environment and returns whether there were none.
+pub fn require_clean(command: &str) -> bool {
+    let found = current_problems();
+    for p in &found {
+        eprintln!("{command}: build environment: {p}");
+    }
+    found.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[test]
+    fn pinned_values_are_accepted_and_other_values_rejected() {
+        assert!(
+            problems([
+                ("CFLAGS_x86_64_pc_windows_msvc", "/guard:cf"),
+                ("CXXFLAGS_x86_64_pc_windows_msvc", "/guard:cf"),
+            ])
+            .is_empty()
+        );
+        assert_eq!(
+            problems([("CFLAGS_x86_64_pc_windows_msvc", "/O2")]).len(),
+            1
+        );
+        assert_eq!(problems([("CXXFLAGS_x86_64_pc_windows_msvc", "")]).len(), 1);
+    }
+
+    #[test]
+    fn hardening_overrides_are_rejected_case_insensitively() {
+        let found = problems([
+            ("RustFlags", "-C opt-level=0"),
+            ("LIBSQLITE3_FLAGS", "-DX"),
+            ("CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS", "false"),
+            ("PATH", r"C:\Windows"),
+        ]);
+        assert_eq!(found.len(), 3, "{found:?}");
+    }
+
+    #[test]
+    fn wrapper_aliases_compiler_selectors_and_msvc_option_variables_are_rejected() {
+        let names = [
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            "RUSTC",
+            "CARGO_BUILD_RUSTC",
+            "CARGO_BUILD_RUSTDOCFLAGS",
+            "HOST_CC",
+            "TARGET_CXX",
+            "TARGET_CXXFLAGS",
+            "AR_x86_64_pc_windows_msvc",
+            "CL",
+            "_CL_",
+            "link",
+            "_LINK_",
+            "CARGO_UNSTABLE_BUILD_STD",
+        ];
+        let found = problems(names.iter().map(|n| (*n, "x")));
+        assert_eq!(found.len(), names.len(), "{found:?}");
+        assert!(problems([("CARGO_TARGET_DIR", "x"), ("CARGO_BUILD_JOBS", "8")]).is_empty());
+    }
+
+    #[test]
+    fn non_unicode_entries_do_not_panic() {
+        let bad = OsString::from_wide(&[0xD800]);
+        assert!(problems_os([(OsString::from("FOO"), bad.clone())]).is_empty());
+        assert_eq!(problems_os([(OsString::from("RUSTFLAGS"), bad)]).len(), 1);
+    }
+
+    #[test]
+    fn configuration_files_outside_the_repository_are_reported() {
+        let root = std::env::temp_dir().join(format!("perfy-envpins-{}", std::process::id()));
+        let repo = root.join("parent").join("repo");
+        let home = root.join("home");
+        std::fs::create_dir_all(repo.join(".cargo")).expect("repo");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::write(repo.join(".cargo").join("config.toml"), "").expect("own config");
+        // Only the folders inside the test root count, whatever exists above it on this machine.
+        let parents = || {
+            repo.ancestors()
+                .skip(1)
+                .take_while(|d| d.starts_with(&root))
+        };
+        assert!(config_file_problems(parents(), Some(&home)).is_empty());
+
+        std::fs::create_dir_all(root.join("parent").join(".cargo")).expect("parent");
+        std::fs::write(root.join("parent").join(".cargo").join("config"), "")
+            .expect("parent config");
+        std::fs::write(home.join("config.toml"), "").expect("home config");
+        assert_eq!(config_file_problems(parents(), Some(&home)).len(), 2);
+        std::fs::remove_dir_all(&root).expect("clean up");
+    }
+
+    #[test]
+    fn the_toolchain_must_report_the_pinned_channel() {
+        let file = "[toolchain]\nchannel = \"1.99.0\"\ncomponents = [\"rustfmt\"]\n";
+        assert_eq!(pinned_channel(file), Some("1.99.0"));
+        assert!(toolchain_problem("rustc 1.99.0 (b940084d7 2026-09-28)\n", "1.99.0").is_none());
+        assert!(toolchain_problem("rustc 1.100.0-nightly (abc 2026-10-01)\n", "1.99.0").is_some());
+    }
+}

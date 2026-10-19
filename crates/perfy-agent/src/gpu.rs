@@ -1,0 +1,1189 @@
+//! The agent's GPU source: ADLX (sensors.md §5.4, M4a.3), through `perfy_gpu_amd::monitor`.
+//!
+//! - Opened when the collector's settings allow it (`Configure.gpu`, from `[vendors] adlx`): verified loader with
+//!   the driver-store link rule (DEC-93) and the catalog signer and version window (SG3a D1; a build that is not
+//!   the audited one is logged), ADLX initialised once per session. A refusal is reported as the source
+//!   status with its `ReasonCode` (`GpuStatus`) and retried after 10 minutes; a failed read reopens after 5 s.
+//! - After a resume (`WM_POWERBROADCAST`, `PBT_APMRESUMEAUTOMATIC`) the session is closed and reopened.
+//! - A read whose GPU list (PnP ids, in order) differs from the one at open closes both sessions and reopens them
+//!   after [`REOPEN`]: 1 s, doubling to 60 s while the mismatch persists (SG3AR-F03).
+//! - Module audit: at open (after loading and initialising each runtime) and then every [`AUDIT_EVERY`] while open
+//!   (SG3A-F06); a foreign module closes both sessions with its reason.
+//! - Declaration (`Gpus`): each GPU by its ADLX PnP instance id, the metrics of the closed [`AgentMetric`] set it
+//!   supports (`IsSupported*` true; a supported metric may have no range), and the others with `NotSupported`.
+//!   ADLX metrics outside the set (chip power, intake temperature, NPU, shared memory) are only logged.
+//! - Reads: `GetCurrentGPUMetrics` every `Configure.gpu_interval_ms` (1 s by default); values converted to SI
+//!   ([`to_si`]: % to ratio, MHz to Hz, MiB to bytes since ADLX "MB" is MiB (M0b.6), mV to V) and sent with the
+//!   QPC time of the read. A value the GPU failed to read is left out (the collector marks it STALE).
+
+use crate::link::{Backoff, Source};
+use perfy_gpu_amd::dump::Options;
+use perfy_gpu_amd::monitor::{
+    self, AdlGpu, AdlMonitor, GpuFacts, GpuPowerLimit, GpuRead, Monitor, PMLOG_ACTIVITY_MEM,
+    Unavailable,
+};
+use perfy_model::log::Logger;
+use perfy_model::status::{ReasonCode, SourceStatus};
+use perfy_win::vendor::Build;
+use perfy_wire::agent::{
+    AgentMessage, AgentMetric, Configure, GpuDecl, GpuInstance, GpuValue, Samples, Unsupported,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Each [`AgentMetric`] with its ADLX metric name and the factor from the ADLX unit to SI.
+pub const MAP: [(AgentMetric, &str, f64); 11] = [
+    (AgentMetric::Usage, "GPUUsage", 0.01),
+    (AgentMetric::Clock, "GPUClockSpeed", 1e6),
+    (AgentMetric::MemoryClock, "GPUVRAMClockSpeed", 1e6),
+    (AgentMetric::Temperature, "GPUTemperature", 1.0),
+    (
+        AgentMetric::HotspotTemperature,
+        "GPUHotspotTemperature",
+        1.0,
+    ),
+    (AgentMetric::MemoryTemperature, "GPUMemoryTemperature", 1.0),
+    (AgentMetric::BoardPower, "GPUTotalBoardPower", 1.0),
+    (AgentMetric::FanSpeed, "GPUFanSpeed", 1.0),
+    (AgentMetric::FanDuty, "GPUFanDuty", 0.01),
+    (AgentMetric::VramUsed, "GPUVRAM", 1_048_576.0),
+    (AgentMetric::Voltage, "GPUVoltage", 1e-3),
+];
+
+/// Retry after a refusal of the runtime (a driver update or a fix needs time).
+pub const RETRY_REFUSED: Duration = Duration::from_secs(600);
+/// Retry after a failed read.
+pub const RETRY_FAILED: Duration = Duration::from_secs(5);
+/// Waits before reopening ADLX and ADL after a read whose GPU list differs from the one at open (SG3AR-F03): 1 s,
+/// doubling at each mismatch in a row to 60 s, back to 1 s after a read whose list matches. A list that keeps
+/// differing (an unstable order, a PnP id that fails at reads) does not reload both runtimes at every poll.
+pub const REOPEN: Backoff = Backoff {
+    first: Duration::from_secs(1),
+    max: Duration::from_secs(60),
+};
+/// Module audit while the sessions are open (SG3A-F06): ADLX, ADL and the shell property read of the BitLocker
+/// source (every 10 minutes, on the same thread) can load modules after the audits at open.
+pub const AUDIT_EVERY: Duration = Duration::from_secs(600);
+
+/// A value of `adlx_name` in ADLX units as (metric, SI value), if the metric is in the set.
+pub fn to_si(adlx_name: &str, value: f64) -> Option<(AgentMetric, f64)> {
+    MAP.iter()
+        .find(|(_, name, _)| *name == adlx_name)
+        .map(|&(metric, _, factor)| (metric, value * factor))
+}
+
+/// The declaration of the GPUs and, per ADLX GPU index, its position in it (`None`: no valid instance id).
+pub fn declare(gpus: &[GpuFacts]) -> (Vec<GpuDecl>, Vec<Option<u8>>) {
+    let mut decls: Vec<GpuDecl> = Vec::new();
+    let mut slots = Vec::with_capacity(gpus.len());
+    for g in gpus {
+        let instance = match GpuInstance::new(&g.pnp) {
+            Ok(i)
+                if decls.len() < perfy_wire::agent::MAX_GPUS
+                    && decls.iter().all(|d| d.instance != i) =>
+            {
+                i
+            }
+            _ => {
+                slots.push(None);
+                continue;
+            }
+        };
+        let (mut supported, mut unsupported) = (Vec::new(), Vec::new());
+        for &(metric, name, _) in &MAP {
+            if g.supports(name) {
+                supported.push(metric);
+            } else {
+                unsupported.push(Unsupported {
+                    metric,
+                    reason: ReasonCode::NotSupported,
+                });
+            }
+        }
+        supported.sort_by_key(|m| m.code());
+        unsupported.sort_by_key(|u| u.metric.code());
+        slots.push(u8::try_from(decls.len()).ok());
+        decls.push(GpuDecl {
+            instance,
+            supported,
+            unsupported,
+        });
+    }
+    (decls, slots)
+}
+
+/// Whether a read's GPUs are, in order, the GPUs of the declaration (their PnP ids at open): a GPU list that
+/// changed (hot plug, driver restart) would put values under the wrong GPU (SG3A-F14).
+pub fn same_gpus(sample: &[GpuRead], at_open: &[String]) -> bool {
+    sample.len() == at_open.len()
+        && sample
+            .iter()
+            .zip(at_open)
+            .all(|(r, p)| r.pnp.as_deref() == Some(p.as_str()))
+}
+
+/// The GPU values of one read, for the declared GPUs and their supported metrics (the read's GPU order checked
+/// with [`same_gpus`] first).
+pub fn values(sample: &[GpuRead], slots: &[Option<u8>], decls: &[GpuDecl]) -> Vec<GpuValue> {
+    let mut out = Vec::new();
+    for (read, slot) in sample.iter().zip(slots) {
+        let (Ok(read), Some(gpu)) = (&read.values, slot) else {
+            continue;
+        };
+        let Some(decl) = decls.get(usize::from(*gpu)) else {
+            continue;
+        };
+        for v in read {
+            let Ok(raw) = v.value else { continue };
+            if let Some((metric, value)) = to_si(v.metric, raw)
+                && decl.supported.contains(&metric)
+                && value.is_finite()
+            {
+                out.push(GpuValue {
+                    gpu: *gpu,
+                    metric,
+                    value,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Adds the ADL metric (memory activity, M4a.7) to each declared GPU: supported when the ADL GPU with the same
+/// PnP instance id has the PMLog sensor `INFO_ACTIVITY_MEM`, otherwise unsupported with `NotSupported` (or the reason
+/// ADL did not open). Returns, per declaration, the ADL adapter index to read.
+pub fn add_adl(decls: &mut [GpuDecl], adl: &Result<Vec<AdlGpu>, ReasonCode>) -> Vec<Option<i32>> {
+    decls
+        .iter_mut()
+        .map(|d| {
+            let found = match adl {
+                Ok(gpus) => gpus.iter().find(|g| {
+                    g.pnp == d.instance.as_str() && g.supported.contains(&PMLOG_ACTIVITY_MEM)
+                }),
+                Err(_) => None,
+            };
+            match found {
+                Some(g) => {
+                    d.supported.push(AgentMetric::MemoryActivity);
+                    Some(g.index)
+                }
+                None => {
+                    d.unsupported.push(Unsupported {
+                        metric: AgentMetric::MemoryActivity,
+                        reason: *adl.as_ref().err().unwrap_or(&ReasonCode::NotSupported),
+                    });
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+/// The memory activity of the declared GPUs that have it (PMLog percent to a ratio), as read: a value outside
+/// 0-100 % is sent too (DEC-125: the collector judges plausibility).
+fn adl_values(adl: &AdlMonitor, adl_index: &[Option<i32>]) -> Vec<GpuValue> {
+    adl_index
+        .iter()
+        .enumerate()
+        .filter_map(|(gpu, index)| {
+            let value = f64::from(adl.read((*index)?, PMLOG_ACTIVITY_MEM).ok()??) * 0.01;
+            Some(GpuValue {
+                gpu: u8::try_from(gpu).ok()?,
+                metric: AgentMetric::MemoryActivity,
+                value,
+            })
+        })
+        .collect()
+}
+
+/// How often the power limit is re-read while open (#79): the slider can move at any time; the getters
+/// are two calls per GPU, so a minute costs nothing measurable.
+pub const CAPS_EVERY: Duration = Duration::from_secs(60);
+
+/// The maximum of a metric's ADLX range, when the support map has one and it read cleanly.
+fn sensor_max(facts: &GpuFacts, metric: &str) -> Option<f64> {
+    facts
+        .support
+        .iter()
+        .find(|m| m.metric == metric)
+        .and_then(|m| m.range.as_ref())
+        .and_then(|r| r.as_ref().ok())
+        .map(|(_, hi)| f64::from(*hi))
+}
+
+/// Per ADLX GPU at open (same order as `pnps` and `ranges`): the board power cap in W and the hotspot
+/// limit in °C, each `None` when unknown (tuning unsupported, a failed read, an implausible conversion:
+/// the collector then has no cap and the `power`/`thermal` tags do not fire, GP-01/GP-04). `ranges`
+/// holds per GPU the board-power and hotspot sensor range maxima ([`sensor_max`]). A limit is used only
+/// when its PnP id is the one of the GPU at the same position at open (SG3A-F14): a GPU list that changed
+/// order or length since gives no cap rather than another card's.
+pub fn caps_of(
+    pnps: &[String],
+    ranges: &[(Option<f64>, Option<f64>)],
+    limits: &[GpuPowerLimit],
+) -> Vec<(Option<f64>, Option<f64>)> {
+    pnps.iter()
+        .zip(ranges)
+        .zip(limits)
+        .map(|((pnp, (max_w, max_c)), l)| {
+            let cap = l
+                .limit
+                .as_ref()
+                .ok()
+                .copied()
+                .flatten()
+                .filter(|_| l.pnp.as_deref() == Some(pnp.as_str()))
+                .zip(*max_w)
+                .and_then(|(limit, max_w)| monitor::power_cap_w(&limit, max_w));
+            let hotspot = max_c.and_then(monitor::hotspot_limit_c);
+            (cap, hotspot)
+        })
+        .collect()
+}
+
+/// Declares the power limit and hotspot limit of each declared GPU (#79, like [`add_adl`]): supported
+/// when its value is known at open, else unsupported with `NotSupported`. Returns the values per
+/// declaration.
+pub fn add_caps(
+    decls: &mut [GpuDecl],
+    slots: &[Option<u8>],
+    caps: &[(Option<f64>, Option<f64>)],
+) -> Vec<(Option<f64>, Option<f64>)> {
+    let mut out = vec![(None, None); decls.len()];
+    for (slot, cap) in slots.iter().zip(caps) {
+        let Some(i) = slot.map(usize::from) else {
+            continue;
+        };
+        if let Some(o) = out.get_mut(i) {
+            *o = *cap;
+        }
+        let Some(decl) = decls.get_mut(i) else {
+            continue;
+        };
+        for (metric, value) in [
+            (AgentMetric::PowerLimit, cap.0),
+            (AgentMetric::HotspotLimit, cap.1),
+        ] {
+            if value.is_some() {
+                decl.supported.push(metric);
+            } else {
+                decl.unsupported.push(Unsupported {
+                    metric,
+                    reason: ReasonCode::NotSupported,
+                });
+            }
+        }
+    }
+    for decl in decls.iter_mut() {
+        decl.supported.sort_by_key(|m| m.code());
+        decl.unsupported.sort_by_key(|u| u.metric.code());
+    }
+    out
+}
+
+/// The caps per declaration after a re-read (#79): the converted limits of a successful read, matched by PnP id
+/// ([`caps_of`]); none at all after a failed read, so a cap that may be stale (the slider can have moved) is
+/// never sent. A GPU declared without a cap at open stays without one ([`cap_values`] sends only supported
+/// metrics), and an absent, unsupported or garbage limit gives `None` for that GPU only.
+pub fn recaps(
+    pnps: &[String],
+    ranges: &[(Option<f64>, Option<f64>)],
+    slots: &[Option<u8>],
+    decls: usize,
+    read: Result<Vec<GpuPowerLimit>, i32>,
+) -> Vec<(Option<f64>, Option<f64>)> {
+    let mut next = vec![(None, None); decls];
+    let Ok(limits) = read else { return next };
+    for (slot, cap) in slots.iter().zip(caps_of(pnps, ranges, &limits)) {
+        if let Some(o) = slot.and_then(|s| next.get_mut(usize::from(s))) {
+            *o = cap;
+        }
+    }
+    next
+}
+
+/// The power limit and hotspot limit values of one read (constants between re-reads, sent each read so
+/// the series have no gap while the agent runs).
+fn cap_values(caps: &[(Option<f64>, Option<f64>)], decls: &[GpuDecl]) -> Vec<GpuValue> {
+    let mut out = Vec::new();
+    for (gpu, (decl, cap)) in decls.iter().zip(caps).enumerate() {
+        let Ok(gpu) = u8::try_from(gpu) else { continue };
+        for (metric, value) in [
+            (AgentMetric::PowerLimit, cap.0),
+            (AgentMetric::HotspotLimit, cap.1),
+        ] {
+            if let Some(value) = value.filter(|_| decl.supported.contains(&metric)) {
+                out.push(GpuValue { gpu, metric, value });
+            }
+        }
+    }
+    out
+}
+
+/// Logs a runtime accepted by its signer and version window whose build is not the audited one (SG3a D1).
+fn unaudited(log: &Logger, key: &str, name: &str, build: Build) {
+    if let Build::Unaudited { version, sha256 } = build {
+        log.warn(
+            key,
+            &format!(
+                "{name} {version} (SHA-256 {}): accepted by signer and version window, not the audited build",
+                perfy_win::sha256::hex(&sha256)
+            ),
+        );
+    }
+}
+
+struct Open {
+    monitor: Monitor,
+    /// The PnP ids of ADLX's GPU list at open, in its order.
+    pnps: Vec<String>,
+    decls: Vec<GpuDecl>,
+    slots: Vec<Option<u8>>,
+    adl: Option<AdlMonitor>,
+    /// Per declaration, the ADL adapter index of its memory activity.
+    adl_index: Vec<Option<i32>>,
+    /// Per ADLX GPU, the sensor range maxima the caps convert from (board power W, hotspot °C).
+    ranges: Vec<(Option<f64>, Option<f64>)>,
+    /// Per declaration, the power cap (W) and hotspot limit (°C) last read (#79).
+    caps: Vec<(Option<f64>, Option<f64>)>,
+}
+
+/// The GPU source.
+pub struct GpuSource {
+    opts: Options,
+    resumed: Arc<AtomicBool>,
+    log: Arc<Logger>,
+    enabled: bool,
+    interval: Duration,
+    open: Option<Open>,
+    status: SourceStatus,
+    sent_status: Option<SourceStatus>,
+    declared: bool,
+    next_open: Instant,
+    next_read: Instant,
+    next_audit: Instant,
+    next_caps: Instant,
+    /// The last wait after a GPU-list mismatch, while mismatches follow each other ([`REOPEN`]).
+    mismatch_wait: Option<Duration>,
+}
+
+impl GpuSource {
+    /// A source reading ADLX from `opts.system32`; `resumed` is set by the session window after a resume.
+    pub fn new(opts: Options, resumed: Arc<AtomicBool>, log: Arc<Logger>) -> GpuSource {
+        let now = Instant::now();
+        GpuSource {
+            opts,
+            resumed,
+            log,
+            enabled: false,
+            interval: Duration::from_millis(1000),
+            open: None,
+            status: SourceStatus::Disabled {
+                reason: ReasonCode::DisabledByConfig,
+            },
+            sent_status: None,
+            declared: false,
+            next_open: now,
+            next_read: now,
+            next_audit: now + AUDIT_EVERY,
+            next_caps: now + CAPS_EVERY,
+            mismatch_wait: None,
+        }
+    }
+
+    /// A read's GPU list differs from the one at open: closes and reopens after the next [`REOPEN`] wait.
+    fn gpu_list_changed(&mut self, now: Instant) {
+        let wait = REOPEN.next(self.mismatch_wait);
+        self.mismatch_wait = Some(wait);
+        self.open = None;
+        self.next_open = now + wait;
+    }
+
+    /// The periodic module audit: a foreign module closes the ADLX and ADL sessions, reports why, and retries
+    /// after [`RETRY_REFUSED`] (the audits at open refuse while the module stays).
+    fn audit_if_due(&mut self, now: Instant, out: &mut Vec<AgentMessage>) {
+        if self.open.is_none() || now < self.next_audit {
+            return;
+        }
+        self.next_audit = now + AUDIT_EVERY;
+        if let Err(u) = monitor::audit(&self.opts) {
+            self.log
+                .error("adlx", &format!("closing ADLX and ADL: {u}"));
+            self.status = SourceStatus::Unavailable {
+                reason: u.reason,
+                detail: u.detail,
+            };
+            self.next_open = now + RETRY_REFUSED;
+            self.close(out);
+        }
+    }
+
+    fn close(&mut self, out: &mut Vec<AgentMessage>) {
+        if self.open.take().is_some() || !self.declared {
+            out.push(AgentMessage::Gpus(Vec::new()));
+            self.declared = true;
+        }
+    }
+
+    fn try_open(&mut self, now: Instant, out: &mut Vec<AgentMessage>) {
+        let opened = Monitor::open(&self.opts).and_then(|m| {
+            let gpus = m.gpus().map_err(|code| Unavailable {
+                reason: ReasonCode::Transient,
+                detail: format!("the GPU list failed with ADLX_RESULT {code}"),
+            })?;
+            Ok((m, gpus))
+        });
+        match opened {
+            Ok((monitor, gpus)) => {
+                unaudited(
+                    &self.log,
+                    "adlx",
+                    perfy_gpu_amd::pins::ADLX_DLL,
+                    monitor.build(),
+                );
+                for g in &gpus {
+                    let supported: Vec<&str> = g
+                        .support
+                        .iter()
+                        .filter(|m| matches!(m.supported, Some(Ok(true))))
+                        .map(|m| m.metric)
+                        .collect();
+                    self.log.info(
+                        "adlx",
+                        &format!(
+                            "GPU {}: ADLX {} supports {}",
+                            monitor::hardware_id(&g.pnp),
+                            monitor.version().unwrap_or_default(),
+                            supported.join(", ")
+                        ),
+                    );
+                }
+                let (mut decls, slots) = declare(&gpus);
+                let (adl, adl_gpus) = match AdlMonitor::open(&self.opts) {
+                    Ok(m) => match m.gpus().inspect(|_| {
+                        unaudited(&self.log, "adl", perfy_gpu_amd::pins::ADL_DLL, m.build());
+                    }) {
+                        Ok(g) => (Some(m), Ok(g)),
+                        Err(code) => {
+                            self.log.warn(
+                                "adl",
+                                &format!("the ADL GPU list failed with ADL status {code}"),
+                            );
+                            (None, Err(ReasonCode::Transient))
+                        }
+                    },
+                    Err(u) => {
+                        self.log.warn("adl", &format!("ADL is not available: {u}"));
+                        (None, Err(u.reason))
+                    }
+                };
+                let adl_index = add_adl(&mut decls, &adl_gpus);
+                let ranges: Vec<(Option<f64>, Option<f64>)> = gpus
+                    .iter()
+                    .map(|g| {
+                        (
+                            sensor_max(g, "GPUTotalBoardPower"),
+                            sensor_max(g, "GPUHotspotTemperature"),
+                        )
+                    })
+                    .collect();
+                let pnps: Vec<String> = gpus.iter().map(|g| g.pnp.clone()).collect();
+                let caps = match monitor.power_limits() {
+                    Ok(limits) => {
+                        let per_gpu = caps_of(&pnps, &ranges, &limits);
+                        add_caps(&mut decls, &slots, &per_gpu)
+                    }
+                    Err(code) => {
+                        self.log.warn(
+                            "adlx",
+                            &format!("the power limit read failed with ADLX_RESULT {code}"),
+                        );
+                        add_caps(&mut decls, &slots, &vec![(None, None); gpus.len()])
+                    }
+                };
+                out.push(AgentMessage::Gpus(decls.clone()));
+                self.declared = true;
+                self.status = SourceStatus::Ok;
+                self.next_read = now;
+                self.open = Some(Open {
+                    monitor,
+                    pnps,
+                    decls,
+                    slots,
+                    adl,
+                    adl_index,
+                    ranges,
+                    caps,
+                });
+            }
+            Err(u) => {
+                self.log
+                    .warn("adlx", &format!("ADLX is not available: {u}"));
+                self.status = SourceStatus::Unavailable {
+                    reason: u.reason,
+                    detail: u.detail,
+                };
+                self.next_open = now + RETRY_REFUSED;
+                self.close(out);
+            }
+        }
+    }
+}
+
+impl Source for GpuSource {
+    fn poll(&mut self, now: Instant, out: &mut Vec<AgentMessage>) {
+        if self.resumed.swap(false, Ordering::SeqCst) && self.open.is_some() {
+            self.log.info("adlx", "resumed: ADLX is reopened");
+            self.open = None;
+            self.next_open = now;
+        }
+        if !self.enabled {
+            self.status = SourceStatus::Disabled {
+                reason: ReasonCode::DisabledByConfig,
+            };
+            self.close(out);
+        } else if self.open.is_none() && now >= self.next_open {
+            self.try_open(now, out);
+            self.next_audit = now + AUDIT_EVERY;
+        } else if !self.declared
+            && let Some(open) = &self.open
+        {
+            out.push(AgentMessage::Gpus(open.decls.clone()));
+            self.declared = true;
+        }
+        self.audit_if_due(now, out);
+        if now >= self.next_caps {
+            self.next_caps = now + CAPS_EVERY;
+            if let Some(open) = &mut self.open {
+                let read = open.monitor.power_limits();
+                if let Err(code) = &read {
+                    self.log.warn(
+                        "adlx",
+                        &format!("the power limit re-read failed with ADLX_RESULT {code}"),
+                    );
+                }
+                open.caps = recaps(
+                    &open.pnps,
+                    &open.ranges,
+                    &open.slots,
+                    open.decls.len(),
+                    read,
+                );
+            }
+        }
+        if self.sent_status.as_ref() != Some(&self.status) {
+            out.push(AgentMessage::GpuStatus(self.status.clone()));
+            self.sent_status = Some(self.status.clone());
+        }
+        let Some(open) = &self.open else { return };
+        if now < self.next_read {
+            return;
+        }
+        self.next_read = (self.next_read + self.interval).max(now);
+        match open.monitor.sample() {
+            Ok(sample) if !same_gpus(&sample, &open.pnps) => {
+                self.log.warn(
+                    "adlx",
+                    "the GPU list changed since ADLX was opened; reopening",
+                );
+                self.gpu_list_changed(now);
+            }
+            Ok(sample) => {
+                self.mismatch_wait = None;
+                let qpc = perfy_win::clock::qpc_now();
+                let mut values = values(&sample, &open.slots, &open.decls);
+                values.extend(cap_values(&open.caps, &open.decls));
+                if let Some(adl) = &open.adl {
+                    values.extend(adl_values(adl, &open.adl_index));
+                }
+                if !values.is_empty() {
+                    out.push(AgentMessage::Samples(Samples { qpc, values }));
+                }
+            }
+            Err(code) => {
+                self.log.warn(
+                    "adlx",
+                    &format!("the ADLX read failed with ADLX_RESULT {code}; reopening"),
+                );
+                self.open = None;
+                self.status = SourceStatus::Unavailable {
+                    reason: ReasonCode::Transient,
+                    detail: format!("the ADLX read failed with ADLX_RESULT {code}"),
+                };
+                self.next_open = now + RETRY_FAILED;
+            }
+        }
+    }
+
+    fn connected(&mut self) {
+        self.sent_status = None;
+        self.declared = false;
+    }
+
+    fn configure(&mut self, settings: &Configure) {
+        self.enabled = settings.gpu;
+        self.interval = Duration::from_millis(u64::from(settings.gpu_interval_ms));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perfy_gpu_amd::adlx::{MetricSupport, MetricValue};
+
+    fn facts(pnp: &str, supported: &[&'static str]) -> GpuFacts {
+        GpuFacts {
+            pnp: pnp.to_owned(),
+            support: perfy_gpu_amd::adlx::METRICS
+                .iter()
+                .map(|(name, _)| MetricSupport {
+                    metric: name,
+                    supported: Some(Ok(supported.contains(name))),
+                    range: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn every_metric_maps_to_a_catalogue_row_and_a_known_adlx_name() {
+        for (metric, name, _) in MAP {
+            assert!(
+                perfy_model::metrics::spec(metric.metric(), "adlx").is_some(),
+                "{}",
+                metric.metric()
+            );
+            assert!(perfy_gpu_amd::adlx::METRICS.iter().any(|(n, _)| *n == name));
+        }
+        // Memory activity comes from ADL (add_adl), the power and hotspot limits from the tuning
+        // getters and sensor ranges (add_caps); the NVML metrics from the NVIDIA source.
+        let amd = AgentMetric::ALL
+            .iter()
+            .filter(|m| m.source() != "nvml")
+            .count();
+        assert_eq!(MAP.len() + 3, amd);
+        assert!(perfy_model::metrics::spec(AgentMetric::PowerLimit.metric(), "adlx").is_some());
+        assert!(perfy_model::metrics::spec(AgentMetric::HotspotLimit.metric(), "adlx").is_some());
+        assert_eq!(AgentMetric::MemoryActivity.source(), "adl");
+        assert!(perfy_model::metrics::spec("gpu.util.memory", "adl").is_some());
+    }
+
+    #[test]
+    fn adlx_units_become_si() {
+        assert_eq!(to_si("GPUUsage", 50.0), Some((AgentMetric::Usage, 0.5)));
+        assert_eq!(
+            to_si("GPUClockSpeed", 2400.0),
+            Some((AgentMetric::Clock, 2.4e9))
+        );
+        assert_eq!(
+            to_si("GPUVRAM", 1898.0),
+            Some((AgentMetric::VramUsed, 1898.0 * 1_048_576.0))
+        );
+        assert_eq!(
+            to_si("GPUVoltage", 1200.0),
+            Some((AgentMetric::Voltage, 1.2))
+        );
+        assert_eq!(to_si("GPUPower", 57.0), None, "chip power is not collected");
+    }
+
+    #[test]
+    fn the_declaration_lists_supported_and_unsupported_metrics_per_gpu() {
+        let gpus = [
+            facts(
+                r"PCI\VEN_1002&DEV_7550\4&1&0&0",
+                &["GPUUsage", "GPUTemperature", "GPUPower"],
+            ),
+            facts("bad\u{1}id", &["GPUUsage"]),
+            facts(r"PCI\VEN_1002&DEV_13C0\3&2&0&0", &[]),
+        ];
+        let (decls, slots) = declare(&gpus);
+        assert_eq!(slots, [Some(0), None, Some(1)]);
+        assert_eq!(
+            decls[0].supported,
+            [AgentMetric::Usage, AgentMetric::Temperature]
+        );
+        assert_eq!(decls[0].unsupported.len(), MAP.len() - 2);
+        assert!(decls[1].supported.is_empty());
+        assert!(AgentMessage::Gpus(decls).to_payload().is_ok(), "canonical");
+    }
+
+    #[test]
+    fn memory_activity_is_declared_from_the_adl_gpu_of_the_same_instance() {
+        let pnp = r"PCI\VEN_1002&DEV_7550\4&1&0&0";
+        let gpus = [
+            facts(pnp, &["GPUUsage"]),
+            facts(r"PCI\VEN_1002&DEV_13C0\3&2&0&0", &[]),
+        ];
+        let adl = Ok(vec![AdlGpu {
+            pnp: pnp.to_owned(),
+            index: 5,
+            supported: vec![2, PMLOG_ACTIVITY_MEM],
+        }]);
+        let (mut decls, _) = declare(&gpus);
+        assert_eq!(add_adl(&mut decls, &adl), [Some(5), None]);
+        assert_eq!(
+            decls[0].supported.last(),
+            Some(&AgentMetric::MemoryActivity)
+        );
+        assert!(decls[1].unsupported.iter().any(
+            |u| u.metric == AgentMetric::MemoryActivity && u.reason == ReasonCode::NotSupported
+        ));
+        assert!(
+            AgentMessage::Gpus(decls).to_payload().is_ok(),
+            "canonical order"
+        );
+        let (mut decls, _) = declare(&gpus);
+        assert_eq!(
+            add_adl(&mut decls, &Err(ReasonCode::HashNotAllowListed)),
+            [None, None]
+        );
+        assert!(
+            decls[0]
+                .unsupported
+                .iter()
+                .any(|u| u.metric == AgentMetric::MemoryActivity
+                    && u.reason == ReasonCode::HashNotAllowListed)
+        );
+    }
+
+    /// #79: the caps are declared per GPU from the tuning read and the sensor ranges, converted to
+    /// watts and °C, and sent with every read; a GPU without tuning support (or with a failed read)
+    /// declares them unsupported and sends nothing.
+    #[test]
+    fn the_power_and_hotspot_limits_are_declared_and_sent() {
+        use perfy_gpu_amd::adlx::{IntRange, PowerLimit};
+        let pnp = r"PCI\VEN_1002&DEV_7550\4&1&0&0";
+        let gpus = [
+            facts(pnp, &["GPUUsage"]),
+            facts(r"PCI\VEN_1002&DEV_13C0\3&2&0&0", &[]),
+        ];
+        let (mut decls, slots) = declare(&gpus);
+        let pnps: Vec<String> = gpus.iter().map(|g| g.pnp.clone()).collect();
+        let ranges = [(Some(334.0), Some(110.0)), (None, None)];
+        let tuned = PowerLimit {
+            range: IntRange {
+                min: -30,
+                max: 10,
+                step: 1,
+            },
+            current_pct: 0,
+        };
+        let limits = [
+            GpuPowerLimit {
+                pnp: Some(pnp.to_owned()),
+                limit: Ok(Some(tuned)),
+            },
+            GpuPowerLimit {
+                pnp: None,
+                limit: Ok(None),
+            },
+        ];
+        let caps = caps_of(&pnps, &ranges, &limits);
+        let per_decl = add_caps(&mut decls, &slots, &caps);
+        assert!(decls[0].supported.contains(&AgentMetric::PowerLimit));
+        assert!(decls[0].supported.contains(&AgentMetric::HotspotLimit));
+        assert!(decls[1].unsupported.iter().any(|u| {
+            u.metric == AgentMetric::PowerLimit && u.reason == ReasonCode::NotSupported
+        }));
+        let values = cap_values(&per_decl, &decls);
+        assert_eq!(values.len(), 2, "{values:?}");
+        let cap = values
+            .iter()
+            .find(|v| v.metric == AgentMetric::PowerLimit)
+            .expect("cap value");
+        assert_eq!(cap.gpu, 0);
+        assert!((cap.value - 303.6).abs() < 0.1, "{}", cap.value);
+        assert!(AgentMessage::Gpus(decls).to_payload().is_ok(), "canonical");
+        // A failed tuning read at open: unsupported, no values.
+        let (mut decls, slots) = declare(&gpus);
+        let limits = [
+            GpuPowerLimit {
+                pnp: None,
+                limit: Err(7),
+            },
+            GpuPowerLimit {
+                pnp: None,
+                limit: Err(7),
+            },
+        ];
+        let per_decl = add_caps(&mut decls, &slots, &caps_of(&pnps, &ranges, &limits));
+        assert!(!decls[0].supported.contains(&AgentMetric::PowerLimit));
+        assert!(
+            cap_values(&per_decl, &decls)
+                .iter()
+                .all(|v| v.metric != AgentMetric::PowerLimit)
+        );
+        // SG3A-F14: a GPU list whose order changed since open gives no cap, never another card's.
+        let swapped = [
+            GpuPowerLimit {
+                pnp: Some(gpus[1].pnp.clone()),
+                limit: Ok(Some(tuned)),
+            },
+            GpuPowerLimit {
+                pnp: Some(pnp.to_owned()),
+                limit: Ok(Some(tuned)),
+            },
+        ];
+        let caps = caps_of(&pnps, &ranges, &swapped);
+        assert!(caps.iter().all(|(w, _)| w.is_none()), "{caps:?}");
+        // A shorter list than at open: only the matching prefix is used.
+        assert_eq!(caps_of(&pnps, &ranges, &limits[..1]).len(), 1);
+    }
+
+    /// #79 fault battery for the minute re-read (AGENTS.md §15): a failed read clears every cap (no stale value),
+    /// an unsupported, absent or garbage limit clears that GPU's only, a GPU without a slot is skipped, and the
+    /// other GPU keeps its cap; a GPU declared without caps at open sends none even when a re-read finds one.
+    /// Panics and hangs in the read are the source boundary's (`contain.rs`, its own tests).
+    #[test]
+    fn a_failed_or_garbage_power_limit_re_read_never_sends_a_stale_or_wrong_cap() {
+        use perfy_gpu_amd::adlx::{IntRange, PowerLimit};
+        let a = r"PCI\VEN_1002&DEV_7550\4&1&0&0";
+        let b = r"PCI\VEN_1002&DEV_7550\4&2&0&0";
+        let gpus = [facts(a, &["GPUUsage"]), facts(b, &["GPUUsage"])];
+        let (mut decls, slots) = declare(&gpus);
+        let pnps: Vec<String> = gpus.iter().map(|g| g.pnp.clone()).collect();
+        let ranges = [(Some(334.0), Some(110.0)), (Some(334.0), Some(110.0))];
+        let at = |current_pct: i32| {
+            Ok(Some(PowerLimit {
+                range: IntRange {
+                    min: -30,
+                    max: 10,
+                    step: 1,
+                },
+                current_pct,
+            }))
+        };
+        let lim = |pnp: &str, limit| GpuPowerLimit {
+            pnp: Some(pnp.to_owned()),
+            limit,
+        };
+        // At open: both GPUs have a cap.
+        let open = recaps(
+            &pnps,
+            &ranges,
+            &slots,
+            decls.len(),
+            Ok(vec![lim(a, at(0)), lim(b, at(0))]),
+        );
+        let per_decl = add_caps(
+            &mut decls,
+            &slots,
+            &caps_of(&pnps, &ranges, &[lim(a, at(0)), lim(b, at(0))]),
+        );
+        assert_eq!(open, per_decl);
+        assert_eq!(cap_values(&open, &decls).len(), 4);
+        // The slider moved to +10 % on A: the re-read follows it.
+        let moved = recaps(
+            &pnps,
+            &ranges,
+            &slots,
+            decls.len(),
+            Ok(vec![lim(a, at(10)), lim(b, at(0))]),
+        );
+        assert!((moved[0].0.expect("A") - 334.0).abs() < 0.1, "{moved:?}");
+        // A failed read: nothing at all, never the last value.
+        let failed = recaps(&pnps, &ranges, &slots, decls.len(), Err(-1));
+        assert!(failed.iter().all(|c| *c == (None, None)), "{failed:?}");
+        assert!(cap_values(&failed, &decls).is_empty());
+        // Per GPU: an error, unsupported, out of range (garbage) or a list one shorter clears that GPU only.
+        for bad in [
+            vec![lim(a, Err(7)), lim(b, at(0))],
+            vec![lim(a, Ok(None)), lim(b, at(0))],
+            vec![lim(a, at(55)), lim(b, at(0))],
+            vec![lim(a, at(i32::MIN)), lim(b, at(0))],
+        ] {
+            let c = recaps(&pnps, &ranges, &slots, decls.len(), Ok(bad.clone()));
+            assert_eq!(c[0].0, None, "{bad:?}");
+            assert!(c[1].0.is_some(), "the other GPU keeps its cap: {bad:?}");
+            assert_eq!(
+                c[0].1,
+                Some(110.0),
+                "the hotspot limit is the sensor range's: {bad:?}"
+            );
+        }
+        let short = recaps(&pnps, &ranges, &slots, decls.len(), Ok(vec![lim(a, at(0))]));
+        assert!(
+            short[0].0.is_some() && short[1] == (None, None),
+            "{short:?}"
+        );
+        assert_eq!(
+            recaps(&pnps, &ranges, &slots, decls.len(), Ok(Vec::new())),
+            failed
+        );
+        // A GPU without a slot (no valid PnP id) and slots pointing past the declarations are skipped.
+        let none = recaps(
+            &pnps,
+            &ranges,
+            &[None, Some(9)],
+            decls.len(),
+            Ok(vec![lim(a, at(0)), lim(b, at(0))]),
+        );
+        assert_eq!(none, failed);
+        // Declared without caps at open (tuning failed then): a later good re-read sends nothing for it.
+        let (mut plain, slots2) = declare(&gpus);
+        add_caps(&mut plain, &slots2, &[(None, None), (None, None)]);
+        let later = recaps(
+            &pnps,
+            &ranges,
+            &slots2,
+            plain.len(),
+            Ok(vec![lim(a, at(0)), lim(b, at(0))]),
+        );
+        assert!(cap_values(&later, &plain).is_empty());
+    }
+
+    /// SG3A-F14: a read whose GPUs differ from the declaration's, in number or order, is not used.
+    #[test]
+    fn a_changed_gpu_list_is_detected() {
+        let read = |pnp: &str| GpuRead {
+            pnp: Some(pnp.to_owned()),
+            values: Ok(Vec::new()),
+        };
+        let at_open = ["A".to_owned(), "B".to_owned()];
+        assert!(same_gpus(&[read("A"), read("B")], &at_open));
+        assert!(!same_gpus(&[read("B"), read("A")], &at_open), "swapped");
+        assert!(!same_gpus(&[read("A")], &at_open), "one gone");
+        assert!(
+            !same_gpus(&[read("A"), read("B"), read("C")], &at_open),
+            "one more"
+        );
+        let unknown = GpuRead {
+            pnp: None,
+            values: Ok(Vec::new()),
+        };
+        assert!(!same_gpus(&[read("A"), unknown], &at_open), "an unread id");
+    }
+
+    /// SG3AR-F03: GPU-list mismatches in a row reopen after 1 s, 2 s, 4 s, ... up to 60 s, and a read whose list
+    /// matches resets the wait.
+    #[test]
+    fn gpu_list_mismatches_in_a_row_back_off_to_a_minute() {
+        let mut source = GpuSource::new(
+            Options::for_this_process().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+            crate::logging::logger(None),
+        );
+        let now = Instant::now();
+        let waits: Vec<u64> = (0..8)
+            .map(|_| {
+                source.gpu_list_changed(now);
+                (source.next_open - now).as_secs()
+            })
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert!(source.open.is_none());
+        source.mismatch_wait = None;
+        source.gpu_list_changed(now);
+        assert_eq!(source.next_open - now, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn values_keep_declared_supported_readable_metrics_only() {
+        let gpus = [facts(
+            r"PCI\VEN_1002&DEV_7550\4&1&0&0",
+            &["GPUUsage", "GPUFanSpeed"],
+        )];
+        let (decls, slots) = declare(&gpus);
+        let v = |metric, value| MetricValue { metric, value };
+        let sample = vec![GpuRead {
+            pnp: Some(r"PCI\VEN_1002&DEV_7550\4&1&0&0".to_owned()),
+            values: Ok(vec![
+                v("GPUUsage", Ok(25.0)),
+                v("GPUFanSpeed", Err(12)),
+                v("GPUTemperature", Ok(40.0)),
+                v("GPUPower", Ok(57.0)),
+            ]),
+        }];
+        assert_eq!(
+            values(&sample, &slots, &decls),
+            [GpuValue {
+                gpu: 0,
+                metric: AgentMetric::Usage,
+                value: 0.25
+            }]
+        );
+    }
+}
+
+/// The `hw` tier (testing.md §3): this machine's ADLX values against its known ranges (capabilities.md §6, the
+/// support ranges ADLX reports here) and the used VRAM against D3DKMT's resident local bytes.
+#[cfg(test)]
+mod hw_tests {
+    use super::*;
+    use perfy_win::d3dkmt;
+
+    const RX_9070_XT: &str = "DEV_7550";
+    const IGPU: &str = "DEV_13C0";
+
+    /// One GPU's read: PnP id, declared metrics, SI values.
+    type GpuRead = (String, Vec<AgentMetric>, Vec<(AgentMetric, f64)>);
+
+    /// Opens ADLX, waits for the driver's first period, and reads every GPU once.
+    fn read_once() -> Vec<GpuRead> {
+        let m = Monitor::open(&Options::for_this_process().unwrap()).unwrap();
+        let gpus = m.gpus().unwrap();
+        let (decls, slots) = declare(&gpus);
+        std::thread::sleep(Duration::from_millis(1100));
+        let sample = m.sample().unwrap();
+        let values = values(&sample, &slots, &decls);
+        gpus.iter()
+            .zip(&slots)
+            .filter_map(|(g, slot)| {
+                let i = (*slot)?;
+                let decl = decls.get(usize::from(i))?;
+                let v = values
+                    .iter()
+                    .filter(|v| v.gpu == i)
+                    .map(|v| (v.metric, v.value))
+                    .collect();
+                Some((g.pnp.clone(), decl.supported.clone(), v))
+            })
+            .collect()
+    }
+
+    fn range_of(gpu: &str, metric: AgentMetric) -> (f64, f64) {
+        const MIB: f64 = 1_048_576.0;
+        match (gpu, metric) {
+            (_, AgentMetric::Usage | AgentMetric::FanDuty) => (0.0, 1.0),
+            (RX_9070_XT, AgentMetric::Clock) => (0.0, 4450e6),
+            (RX_9070_XT, AgentMetric::MemoryClock) => (0.0, 3000e6),
+            (RX_9070_XT, AgentMetric::BoardPower) => (0.0, 334.0),
+            (RX_9070_XT, AgentMetric::FanSpeed) => (0.0, 6600.0),
+            (RX_9070_XT, AgentMetric::VramUsed) => (0.0, 16_304.0 * MIB),
+            (RX_9070_XT, AgentMetric::Voltage) => (0.0, 1.2),
+            (IGPU, AgentMetric::VramUsed) => (0.0, 2048.0 * MIB),
+            (IGPU, AgentMetric::Clock | AgentMetric::MemoryClock) => (0.0, 4000e6),
+            (IGPU, AgentMetric::Voltage) => (0.0, 1.55),
+            (_, AgentMetric::Temperature) => (15.0, 100.0),
+            (_, AgentMetric::HotspotTemperature | AgentMetric::MemoryTemperature) => (15.0, 110.0),
+            _ => metric.range(),
+        }
+    }
+
+    /// SG3AR-F03, on the real read path: after a read whose GPU list differs from the one at open (an id the
+    /// reads never return is added to the list at open), the source does not reopen ADLX before 1 s.
+    #[test]
+    fn hw_a_gpu_list_mismatch_does_not_reopen_at_the_next_poll() {
+        let mut source = GpuSource::new(
+            Options::for_this_process().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+            crate::logging::logger(None),
+        );
+        source.configure(&perfy_wire::agent::Configure {
+            gpu: true,
+            gpu_interval_ms: 1000,
+        });
+        let mut out = Vec::new();
+        let t0 = Instant::now();
+        source.poll(t0, &mut out);
+        let open = source.open.as_mut().expect("ADLX opens");
+        open.pnps.push(r"PCI\VEN_0000&DEV_0000\0".to_owned());
+        let read_at = source.next_read.max(t0);
+        source.poll(read_at, &mut out);
+        assert!(source.open.is_none(), "closed after the mismatch");
+        source.poll(read_at + Duration::from_millis(100), &mut out);
+        source.poll(read_at + Duration::from_millis(900), &mut out);
+        assert!(source.open.is_none(), "reopened within 1 s of the mismatch");
+        source.poll(read_at + Duration::from_secs(1), &mut out);
+        assert!(source.open.is_some(), "reopened after 1 s");
+    }
+
+    /// Every declared metric of both GPUs reads, within this machine's ranges; the RX 9070 declares the
+    /// eleven metrics of capabilities.md §6 and its hotspot is not below its edge temperature (2 °C slack).
+    #[test]
+    fn hw_adlx_values_are_in_this_machines_ranges() {
+        let read = read_once();
+        for (pnp, _, values) in &read {
+            eprintln!("{}: {values:?}", monitor::hardware_id(pnp));
+        }
+        let find = |id: &str| {
+            read.iter()
+                .find(|(pnp, _, _)| pnp.contains(id))
+                .unwrap_or_else(|| panic!("no {id} in {read:?}"))
+        };
+        let (_, dgpu_declared, dgpu) = find(RX_9070_XT);
+        assert_eq!(dgpu_declared.len(), 11, "{dgpu_declared:?}");
+        for (id, declared, values) in [find(RX_9070_XT), find(IGPU)].map(|(p, d, v)| {
+            let id = if p.contains(RX_9070_XT) {
+                RX_9070_XT
+            } else {
+                IGPU
+            };
+            (id, d, v)
+        }) {
+            for m in declared {
+                let v = values
+                    .iter()
+                    .find(|(x, _)| x == m)
+                    .unwrap_or_else(|| panic!("{id} {m:?} did not read"))
+                    .1;
+                let (lo, hi) = range_of(id, *m);
+                assert!(
+                    (lo..=hi).contains(&v),
+                    "{id} {m:?} = {v} outside {lo}..={hi}"
+                );
+            }
+        }
+        let get = |m| dgpu.iter().find(|(x, _)| *x == m).map(|(_, v)| *v);
+        let (edge, hotspot) = (
+            get(AgentMetric::Temperature),
+            get(AgentMetric::HotspotTemperature),
+        );
+        assert!(
+            hotspot.unwrap() + 2.0 >= edge.unwrap(),
+            "{hotspot:?} {edge:?}"
+        );
+    }
+
+    /// D3DKMT bytes resident in the local (non-aperture) segments of the hardware GPU `id`.
+    fn resident_local(id: &str) -> u64 {
+        let adapter = d3dkmt::adapters()
+            .unwrap()
+            .into_iter()
+            .find(|a| {
+                a.adapter_type().is_ok_and(d3dkmt::is_hardware_render)
+                    && a.pnp_key(0)
+                        .is_ok_and(|k| k.to_ascii_uppercase().contains(id))
+            })
+            .unwrap_or_else(|| panic!("no D3DKMT adapter {id}"));
+        let stats = adapter.statistics().unwrap();
+        (0..stats.segments)
+            .filter_map(|i| adapter.segment_statistics(i).ok())
+            .filter(|s| !s.aperture)
+            .map(|s| s.bytes_resident)
+            .sum()
+    }
+
+    /// ADLX "MB" are MiB (M0b.6): the RX 9070's used VRAM as MiB × 2^20 is within 1 % of the bytes D3DKMT
+    /// reports resident in its local segments at the same moment (the median of five reads, so that an
+    /// allocation between the two reads does not decide).
+    #[test]
+    fn hw_adlx_used_vram_agrees_with_d3dkmt_within_1_percent() {
+        let m = Monitor::open(&Options::for_this_process().unwrap()).unwrap();
+        let gpus = m.gpus().unwrap();
+        let (decls, slots) = declare(&gpus);
+        let i = gpus
+            .iter()
+            .position(|g| g.pnp.contains(RX_9070_XT))
+            .and_then(|p| slots[p])
+            .expect("the RX 9070");
+        std::thread::sleep(Duration::from_millis(1100));
+        let mut errors = Vec::new();
+        for _ in 0..5 {
+            let sample = m.sample().unwrap();
+            let reference = resident_local(RX_9070_XT);
+            let used = values(&sample, &slots, &decls)
+                .into_iter()
+                .find(|v| v.gpu == i && v.metric == AgentMetric::VramUsed)
+                .expect("used VRAM")
+                .value;
+            errors.push((used - reference as f64).abs() / reference as f64);
+            std::thread::sleep(Duration::from_millis(1000));
+        }
+        errors.sort_by(f64::total_cmp);
+        eprintln!("used VRAM relative errors against D3DKMT: {errors:?}");
+        assert!(errors[2] <= 0.01, "{errors:?}");
+    }
+}

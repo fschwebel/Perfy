@@ -1,0 +1,714 @@
+//! The read side of the classifier's labels (analytics.md §11, §12; M6b): `query timeline` and
+//! `query explain`.
+//!
+//! - `timeline` prints the labels of the last minutes: per second (runs of seconds with the same state,
+//!   limiter, workload, reason and tags, from the `label.*` series) or per minute (from the label rollups),
+//!   then the limiter episodes and workload sessions that overlap the range.
+//! - `explain <utc>` recomputes the classifier over the stored data before that second
+//!   ([`crate::recompute`], [`crate::recompute::WARM_UP_SECONDS`]) and prints the Explain trace of the second,
+//!   with the stored record for comparison. Raw data is kept 30 days; an older second has no trace.
+//!
+//! Resources are named by kind and a short entity label (GPU vendor and device id, disk model, the first
+//! group of an interface GUID), never a serial number. Image names go through `perfy_model::sanitize`.
+
+use crate::format::{self, Table};
+use crate::recompute;
+use perfy_analyze::explain;
+use perfy_analyze::label::{State, Tag, Tags};
+use perfy_analyze::mapper::{disk_model, gpu_device};
+use perfy_analyze::record::{self, Role, StoredLabel};
+use perfy_analyze::score::{ResourceId, ResourceKind};
+use perfy_analyze::workload::Workload;
+use perfy_collect::groups::LABEL_GROUP;
+use perfy_model::identity::EntityKey;
+use perfy_model::sanitize;
+use perfy_model::time::Timestamp;
+use perfy_store::label_rollup::{Combo, LabelRollup};
+use perfy_store::rollup::Level;
+use perfy_store::view::StoreView;
+use std::collections::BTreeMap;
+
+/// Up to this many minutes, a timeline is printed per second by default.
+pub const PER_SECOND_MINUTES: u64 = 10;
+/// Rows of a timeline at most (the rest is counted).
+const MAX_ROWS: usize = 500;
+/// Episodes and sessions listed at most.
+const MAX_LISTED: usize = 50;
+
+fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
+    move |e| format!("{what}: {e}")
+}
+
+/// The stored per-second records of `[from, to)`, by second.
+pub fn stored(
+    view: &StoreView,
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<Vec<StoredLabel>, String> {
+    let entries = view.series().map_err(ctx("catalogue"))?;
+    stored_in(view, &entries, from, to)
+}
+
+/// [`stored`] with the series catalogue already read. ADVICE-PARTS (BC-1111): each point names its series by index
+/// instead of a copy of the series' metric and entity (two allocations per label point; with the per-tick map,
+/// about half of the cross scan's label time on the 14-day measure store, docs/dev/overhead.md §8).
+pub(crate) fn stored_in(
+    view: &StoreView,
+    entries: &[perfy_store::catalogue::SeriesEntry],
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<Vec<StoredLabel>, String> {
+    let labels: Vec<(&str, EntityKey, perfy_model::identity::SeriesId)> = entries
+        .iter()
+        .filter(|e| e.group == LABEL_GROUP.id)
+        .filter_map(|e| Some((e.metric.as_str(), EntityKey::parse(&e.entity).ok()?, e.id)))
+        .collect();
+    let mut by_tick: BTreeMap<i64, Vec<(usize, Option<f64>)>> = BTreeMap::new();
+    for (k, (_, _, id)) in labels.iter().enumerate() {
+        for p in view
+            .read_series(*id, from, to)
+            .map_err(ctx("labels"))?
+            .points
+        {
+            by_tick
+                .entry(p.ts.micros())
+                .or_default()
+                .push((k, p.usable()));
+        }
+    }
+    Ok(by_tick
+        .into_iter()
+        .map(|(t, values)| {
+            StoredLabel::from_values(
+                Timestamp::from_micros(t),
+                values.iter().filter_map(|(k, v)| {
+                    labels
+                        .get(*k)
+                        .map(|(metric, entity, _)| (*metric, entity, *v))
+                }),
+            )
+        })
+        .filter(|l| l.state.is_some())
+        .collect())
+}
+
+/// A short, identifier-free label of an entity.
+pub fn entity_label(e: &EntityKey) -> String {
+    match e.kind() {
+        "gpu" => gpu_device(e).unwrap_or_else(|| "gpu".to_owned()),
+        "disk" => disk_model(e).map_or_else(|| "disk".to_owned(), |m| sanitize::text(&m, 40)),
+        "net" => {
+            let id = e.as_str().trim_start_matches("net/{");
+            format!("{{{}...}}", id.get(..8).unwrap_or(id))
+        }
+        _ => String::new(),
+    }
+}
+
+/// The GPU names of the latest inventory snapshot by PCI ids (`gpu.N.device` -> `gpu.N.name`, upper case ids);
+/// empty without a snapshot.
+fn gpu_names(view: &StoreView) -> BTreeMap<String, String> {
+    let Ok(Some(snapshot)) = view.latest_inventory() else {
+        return BTreeMap::new();
+    };
+    (0..perfy_analyze::score::MAX_INSTANCES)
+        .filter_map(|i| {
+            let device = snapshot.get(&format!("gpu.{i}.device"))?;
+            let name = snapshot.get(&format!("gpu.{i}.name"))?;
+            Some((device.to_ascii_uppercase(), name.to_owned()))
+        })
+        .collect()
+}
+
+/// [`entity_label`], with a GPU named from `gpu_names` when the inventory names its PCI ids.
+fn device_label(e: &EntityKey, gpu_names: &BTreeMap<String, String>) -> String {
+    let label = entity_label(e);
+    match e.kind() {
+        "gpu" => gpu_names
+            .get(&label.to_ascii_uppercase())
+            .map_or(label, |name| sanitize::text(name, 80)),
+        _ => label,
+    }
+}
+
+/// `CPU_ALL`, `GPU 1002:7550`, `DISK Samsung SSD ...`.
+pub fn resource_label(kind: ResourceKind, entity: &EntityKey) -> String {
+    let e = entity_label(entity);
+    if e.is_empty() {
+        kind.name().to_owned()
+    } else {
+        format!("{} {e}", kind.name())
+    }
+}
+
+fn workload_name(w: Option<Workload>) -> &'static str {
+    w.map_or("-", Workload::name)
+}
+
+fn hms(t: Timestamp) -> String {
+    format::utc(t).get(11..19).unwrap_or_default().to_owned()
+}
+
+fn percent(v: Option<f64>) -> String {
+    v.map_or_else(|| "-".to_owned(), |v| format!("{:.0} %", v * 100.0))
+}
+
+fn tags_text(t: Tags) -> String {
+    if t.is_empty() {
+        "-".to_owned()
+    } else {
+        t.to_string()
+    }
+}
+
+/// What a run of seconds shares.
+#[derive(PartialEq)]
+struct RunKey {
+    state: Option<State>,
+    limiter: Option<(ResourceKind, EntityKey)>,
+    workload: Option<Workload>,
+    reason: Option<perfy_analyze::label::LabelReason>,
+    tags: Tags,
+}
+
+fn key_of(l: &StoredLabel) -> RunKey {
+    RunKey {
+        state: l.state,
+        limiter: l.dominant().map(|d| (d.kind, d.entity.clone())),
+        workload: l.workload,
+        reason: l.reason,
+        tags: l.tags,
+    }
+}
+
+/// The runs of `labels` (in time order): index ranges of consecutive seconds with the same state, limiter,
+/// workload, reason and tags. The rows of `query timeline` and the runs of the pipe's `Timeline` (protocol 3).
+pub(crate) fn second_runs(labels: &[StoredLabel]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < labels.len() {
+        let key = key_of(&labels[i]);
+        let mut j = i + 1;
+        while j < labels.len()
+            && labels[j].t.micros_since(labels[j - 1].t) == 1_000_000
+            && key_of(&labels[j]) == key
+        {
+            j += 1;
+        }
+        out.push(i..j);
+        i = j;
+    }
+    out
+}
+
+/// Per-second rows: runs of consecutive seconds with the same label.
+fn per_second(labels: &[StoredLabel]) -> String {
+    let mut t = Table::new(&[
+        ("from", false),
+        ("to", false),
+        ("s", true),
+        ("state", false),
+        ("limiter", false),
+        ("also on", false),
+        ("workload", false),
+        ("confidence", true),
+        ("reason", false),
+        ("tags", false),
+    ]);
+    let mut rows = 0;
+    for range in second_runs(labels) {
+        let run = &labels[range];
+        let first = &run[0];
+        let confidences: Vec<f64> = run.iter().filter_map(|l| l.confidence).collect();
+        let mean = (!confidences.is_empty())
+            .then(|| confidences.iter().sum::<f64>() / confidences.len() as f64);
+        let also: Vec<String> = first
+            .on()
+            .filter(|r| r.role != Some(Role::Dominant))
+            .map(|r| resource_label(r.kind, &r.entity))
+            .collect();
+        if rows < MAX_ROWS {
+            t.row(vec![
+                hms(first.t),
+                hms(run[run.len() - 1].t),
+                run.len().to_string(),
+                first.state.map_or("?", State::name).to_owned(),
+                first
+                    .dominant()
+                    .map_or_else(|| "-".to_owned(), |d| resource_label(d.kind, &d.entity)),
+                if also.is_empty() {
+                    "-".to_owned()
+                } else {
+                    also.join(", ")
+                },
+                workload_name(first.workload).to_owned(),
+                percent(mean),
+                first.reason.map_or("-", |r| r.name()).to_owned(),
+                tags_text(first.tags),
+            ]);
+        }
+        rows += 1;
+    }
+    let mut out = t.render();
+    if rows > MAX_ROWS {
+        out.push_str(&format!("... and {} more run(s)\n", rows - MAX_ROWS));
+    }
+    out
+}
+
+fn combo_text(r: &LabelRollup, c: &Combo) -> String {
+    let state = State::from_code(c.state).map_or("?", State::name);
+    let limiter = c
+        .dominant
+        .and_then(|i| r.resources.get(i))
+        .map(|(kind, e)| {
+            let kind = record::resource_metric(&format!("label.role.{kind}")).map(|(k, _)| k);
+            match (kind, EntityKey::parse(e)) {
+                (Some(k), Ok(e)) => resource_label(k, &e),
+                _ => "?".to_owned(),
+            }
+        });
+    let w = c.workload.and_then(Workload::from_code);
+    match limiter {
+        Some(l) => format!("{state} {l} {}", workload_name(w)),
+        None => format!("{state} {}", workload_name(w)),
+    }
+}
+
+/// Per-minute rows from the label rollups.
+fn per_minute(days: &[LabelRollup], from: Timestamp, to: Timestamp) -> String {
+    let mut t = Table::new(&[
+        ("minute", false),
+        ("s", true),
+        ("main label", false),
+        ("its s", true),
+        ("other labels", false),
+        ("confidence", true),
+        ("tags (s)", false),
+    ]);
+    let mut rows = 0;
+    for r in days {
+        for b in &r.buckets {
+            let start = r.bucket_start(b);
+            if start < from || start >= to {
+                continue;
+            }
+            let mut combos = b.combos.clone();
+            combos.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let Some((main, n)) = combos.first() else {
+                continue;
+            };
+            let others: Vec<String> = combos
+                .iter()
+                .skip(1)
+                .take(2)
+                .map(|(c, n)| format!("{} {n} s", combo_text(r, c)))
+                .collect();
+            let mut tags = b.tags.clone();
+            tags.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let tag_text: Vec<String> = tags
+                .iter()
+                .take(3)
+                .filter_map(|(bit, n)| {
+                    let tag = Tag::all().iter().find(|t| **t as u8 == *bit)?;
+                    Some(format!("{} {n}", tag.name()))
+                })
+                .collect();
+            if rows < MAX_ROWS {
+                t.row(vec![
+                    format::utc(start)
+                        .get(11..16)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    b.seconds.to_string(),
+                    combo_text(r, main),
+                    n.to_string(),
+                    if others.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        others.join(", ")
+                    },
+                    percent(b.mean_confidence()),
+                    if tag_text.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        tag_text.join(", ")
+                    },
+                ]);
+            }
+            rows += 1;
+        }
+    }
+    let mut out = t.render();
+    if rows > MAX_ROWS {
+        out.push_str(&format!("... and {} more minute(s)\n", rows - MAX_ROWS));
+    }
+    out
+}
+
+fn kind_of(code: u8) -> Option<ResourceKind> {
+    record::kind_of_code(code)
+}
+
+fn episodes_text(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<String, String> {
+    let read = view.episodes(from, to).map_err(ctx("episodes"))?;
+    let mut t = Table::new(&[
+        ("start", false),
+        ("end", false),
+        ("s", true),
+        ("resource", false),
+        ("sustained", false),
+        ("confidence", true),
+        ("workload", false),
+        ("tags", false),
+        ("top images", false),
+    ]);
+    for e in read.rows.iter().take(MAX_LISTED) {
+        let resource = match (kind_of(e.resource), EntityKey::parse(&e.entity)) {
+            (Some(k), Ok(entity)) => resource_label(k, &entity),
+            _ => "?".to_owned(),
+        };
+        let top: Vec<String> = e
+            .top
+            .iter()
+            .take(3)
+            .map(|(i, s)| {
+                format!(
+                    "{} {:.0} %",
+                    sanitize::text(i, sanitize::MAX_NAME),
+                    s * 100.0
+                )
+            })
+            .collect();
+        t.row(vec![
+            format::utc(e.start),
+            format::utc(e.end),
+            (e.end.micros_since(e.start) / 1_000_000).to_string(),
+            resource,
+            if e.sustained { "yes" } else { "no" }.to_owned(),
+            percent(Some(e.confidence)),
+            workload_name(e.workload.and_then(Workload::from_code)).to_owned(),
+            tags_text(Tags::from_bits(e.tags)),
+            if top.is_empty() {
+                "-".to_owned()
+            } else {
+                top.join(", ")
+            },
+        ]);
+    }
+    let mut out = format!("episodes ({}):\n", read.rows.len());
+    if !read.rows.is_empty() {
+        out.push_str(&t.render());
+    }
+    if read.rows.len() > MAX_LISTED {
+        out.push_str(&format!("... and {} more\n", read.rows.len() - MAX_LISTED));
+    }
+    if !read.corrupt.is_empty() {
+        out.push_str(&format!(
+            "note: {} episode row(s) could not be read\n",
+            read.corrupt.len()
+        ));
+    }
+    Ok(out)
+}
+
+fn sessions_text(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<String, String> {
+    let read = view.sessions(from, to).map_err(ctx("sessions"))?;
+    let mut t = Table::new(&[
+        ("start", false),
+        ("end", false),
+        ("workload", false),
+        ("s", true),
+        ("limiters (share of its seconds)", false),
+        ("top images", false),
+        ("fps p50/p1", false),
+    ]);
+    for s in read.rows.iter().take(MAX_LISTED) {
+        let mut limiters = s.limiters.clone();
+        limiters.sort_by_key(|l| std::cmp::Reverse(l.2));
+        let limiters: Vec<String> = limiters
+            .iter()
+            .take(3)
+            .map(|(k, e, n)| {
+                let name = match (kind_of(*k), EntityKey::parse(e)) {
+                    (Some(k), Ok(e)) => resource_label(k, &e),
+                    _ => "?".to_owned(),
+                };
+                format!(
+                    "{name} {:.0} %",
+                    100.0 * f64::from(*n) / f64::from(s.seconds.max(1))
+                )
+            })
+            .collect();
+        let top: Vec<String> = s
+            .top
+            .iter()
+            .take(3)
+            .map(|(i, v)| {
+                format!(
+                    "{} {:.0} %",
+                    sanitize::text(i, sanitize::MAX_NAME),
+                    v * 100.0
+                )
+            })
+            .collect();
+        let fps = match (s.fps_p50, s.fps_p1) {
+            (None, None) => "-".to_owned(),
+            (a, b) => format!(
+                "{}/{}",
+                a.map_or("-".to_owned(), |v| format!("{v:.1}")),
+                b.map_or("-".to_owned(), |v| format!("{v:.1}"))
+            ),
+        };
+        t.row(vec![
+            format::utc(s.start),
+            format::utc(s.end),
+            workload_name(Workload::from_code(s.workload)).to_owned(),
+            s.seconds.to_string(),
+            if limiters.is_empty() {
+                "-".to_owned()
+            } else {
+                limiters.join(", ")
+            },
+            if top.is_empty() {
+                "-".to_owned()
+            } else {
+                top.join(", ")
+            },
+            fps,
+        ]);
+    }
+    let mut out = format!("sessions ({}):\n", read.rows.len());
+    if !read.rows.is_empty() {
+        out.push_str(&t.render());
+    }
+    if read.rows.len() > MAX_LISTED {
+        out.push_str(&format!("... and {} more\n", read.rows.len() - MAX_LISTED));
+    }
+    Ok(out)
+}
+
+/// How a timeline is printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Per {
+    Second,
+    Minute,
+}
+
+/// `query timeline`: the labels of `[end - minutes, end)`.
+pub fn render_timeline(
+    view: &StoreView,
+    minutes: u64,
+    end: Timestamp,
+    per: Option<Per>,
+) -> Result<String, String> {
+    let span = i64::try_from(minutes)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(60_000_000);
+    // Whole seconds: the range ends after the last complete second before `end`.
+    let end = Timestamp::from_micros(end.micros().div_euclid(1_000_000) * 1_000_000);
+    let from = Timestamp::from_micros(end.micros().saturating_sub(span));
+    let per = per.unwrap_or(if minutes <= PER_SECOND_MINUTES {
+        Per::Second
+    } else {
+        Per::Minute
+    });
+    let mut out = format!(
+        "labels from {} to {} ({minutes} min, per {})\n",
+        format::utc(from),
+        format::utc(end),
+        match per {
+            Per::Second => "second",
+            Per::Minute => "minute",
+        }
+    );
+    match per {
+        Per::Second => {
+            let labels = stored(view, from, end)?;
+            if labels.is_empty() {
+                out.push_str(
+                    "no label in the range (the online classifier runs with the native source)\n",
+                );
+            } else {
+                let versions: Vec<u32> = {
+                    let mut v: Vec<u32> = labels.iter().filter_map(|l| l.version).collect();
+                    v.sort_unstable();
+                    v.dedup();
+                    v
+                };
+                out.push_str(&format!(
+                    "{} second(s) labelled; classifier version {}\n",
+                    labels.len(),
+                    versions
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                out.push_str(&per_second(&labels));
+            }
+        }
+        Per::Minute => {
+            let read = view
+                .label_rollups(Level::L1, from, end)
+                .map_err(ctx("label rollups"))?;
+            let seconds: u32 = read
+                .days
+                .iter()
+                .flat_map(|d| d.buckets.iter())
+                .map(|b| b.seconds)
+                .sum();
+            if seconds == 0 {
+                out.push_str(
+                    "no label in the range (the online classifier runs with the native source)\n",
+                );
+            } else {
+                out.push_str(&per_minute(&read.days, from, end));
+            }
+            if !read.corrupt_days.is_empty() {
+                out.push_str(&format!(
+                    "note: {} stored day(s) of label rollups could not be read and were recomputed\n",
+                    read.corrupt_days.len()
+                ));
+            }
+        }
+    }
+    out.push_str(&episodes_text(view, from, end)?);
+    out.push_str(&sessions_text(view, from, end)?);
+    Ok(out)
+}
+
+/// `query explain <utc>`: the Explain trace of one second, recomputed from the stored data with the classifier's
+/// configuration `cfg` (the `[analytics]` app map the collector runs with).
+pub fn render_explain(
+    view: &StoreView,
+    at: Timestamp,
+    cfg: &perfy_analyze::ClassifierConfig,
+) -> Result<String, String> {
+    let at = Timestamp::from_micros(at.micros().div_euclid(1_000_000) * 1_000_000);
+    let from = Timestamp::from_micros(at.micros() - recompute::WARM_UP_SECONDS * 1_000_000);
+    let to = Timestamp::from_micros(at.micros() + 1_000_000);
+    let data = recompute::read(view, from, to)?.with_config(cfg.clone());
+    let Some(explanation) = data.explain(at) else {
+        return Err(format!(
+            "no stored data at {} (raw data is kept 30 days; the second must be one of the 1 s group)",
+            format::utc(at)
+        ));
+    };
+    let mut out = format!(
+        "explain {} (recomputed from the stored data since {}; {} s of warm-up)\n",
+        format::utc(at),
+        format::utc(from),
+        data.inputs.iter().filter(|i| i.t < at).count()
+    );
+    // Resource names: the classifier's indexes ("GPU 0", the trace's words) and their devices; a GPU by the name
+    // its driver registers (inventory `gpu.N.name`), else its PCI ids.
+    let gpu_names = gpu_names(view);
+    let names: Vec<String> = data
+        .layout
+        .gpus
+        .iter()
+        .enumerate()
+        .map(|(i, e)| format!("GPU {i} = {}", device_label(e, &gpu_names)))
+        .chain(
+            data.layout
+                .disks
+                .iter()
+                .enumerate()
+                .map(|(i, e)| format!("Disk {i} = {}", entity_label(e))),
+        )
+        .chain(
+            data.layout
+                .nets
+                .iter()
+                .enumerate()
+                .map(|(i, e)| format!("Network {i} = {}", entity_label(e))),
+        )
+        .collect();
+    if !names.is_empty() {
+        out.push_str(&format!("resources: {}\n", names.join(", ")));
+    }
+    out.push_str(&explanation.render());
+    out.push_str(&stored_record_line(view, &explanation, at, &gpu_names)?);
+    // Explain notes carry image names: every line goes through sanitize.
+    Ok(out
+        .lines()
+        .map(|l| sanitize::text(l, sanitize::MAX_LINE) + "\n")
+        .collect())
+}
+
+/// The stored record line of the second `at` under its explanation, with a note when they differ. N3C-F01: the
+/// tags count too (a tag whose state outlasts the recomputed range differed without a note); differing stored tags
+/// are printed.
+pub(crate) fn stored_record_line(
+    view: &StoreView,
+    explanation: &perfy_analyze::explain::Explanation,
+    at: Timestamp,
+    gpu_names: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let to = Timestamp::from_micros(at.micros().saturating_add(1_000_000));
+    let stored = stored(view, at, to)?;
+    let Some(s) = stored.first() else {
+        return Ok("stored record: none\n".to_owned());
+    };
+    let same_tags = s.tags == explanation.label.tags;
+    let same = s.state == Some(explanation.label.state)
+        && s.dominant().map(|d| d.kind) == explanation.label.dominant.map(|d: ResourceId| d.kind)
+        && s.workload == explanation.label.workload
+        && same_tags;
+    Ok(format!(
+        "stored record: {}, dominant {}, workload {}, confidence {}{}{}\n",
+        s.state.map_or("?", explain::state_text),
+        s.dominant().map_or_else(
+            || "-".to_owned(),
+            |d| {
+                let device = device_label(&d.entity, gpu_names);
+                if device.is_empty() {
+                    explain::kind_text(d.kind).to_owned()
+                } else {
+                    format!("{} {device}", explain::kind_text(d.kind))
+                }
+            }
+        ),
+        s.workload.map_or("-", explain::workload_text),
+        percent(s.confidence),
+        if same_tags {
+            String::new()
+        } else if s.tags.is_empty() {
+            ", tags -".to_owned()
+        } else {
+            format!(", tags {}", s.tags)
+        },
+        if same {
+            String::new()
+        } else {
+            difference_cause(s.version)
+        }
+    ))
+}
+
+/// H4-04 (BC-1053): why the stored record of a second differs from the explanation, which uses this build's rules
+/// ([`record::CLASSIFIER_VERSION`]). A record written by another classifier version differs because the rules
+/// changed, not because of the warm-up history; a record of this version, or of no stated version, differs
+/// because the online classifier had more history.
+pub(crate) fn difference_cause(stored_version: Option<u32>) -> String {
+    let current = record::CLASSIFIER_VERSION;
+    match stored_version {
+        Some(v) if v < current => format!(
+            " (differs: this second was labelled by an older version of Perfy's classifier (version {v}); \
+             the explanation uses the current rules (version {current}))"
+        ),
+        Some(v) if v > current => format!(
+            " (differs: this second was labelled by a newer version of Perfy's classifier (version {v}); \
+             the explanation uses the rules of this build (version {current}))"
+        ),
+        _ => {
+            " (differs: the stored record had more history; the online classifier started earlier)"
+                .to_owned()
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "timeline_tests.rs"]
+mod tests;

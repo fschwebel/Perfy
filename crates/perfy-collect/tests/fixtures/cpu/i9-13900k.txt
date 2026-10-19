@@ -1,0 +1,30 @@
+# Intel Core i9-13900K (Raptor Lake-S): 8 P-cores with Hyper-Threading, 16 E-cores in 4 clusters
+# Built from the specifications of docs/design/cpu-support.md §3.1 and §8.1; layout unverified until a tester report (T2); family, model and stepping from knowledge, unverified.
+cpu vendor=GenuineIntel family=0x6 model=0xB7 stepping=0x1 name="13th Gen Intel(R) Core(TM) i9-13900K"
+cache l2 id=0-7 kib=2048
+cache l2 id=8-11 kib=4096
+cache l3 id=0 kib=36864
+core lps=0,1 class=1 l2=0 l3=0 die=0
+core lps=2,3 class=1 l2=1 l3=0 die=0
+core lps=4,5 class=1 l2=2 l3=0 die=0
+core lps=6,7 class=1 l2=3 l3=0 die=0
+core lps=8,9 class=1 l2=4 l3=0 die=0
+core lps=10,11 class=1 l2=5 l3=0 die=0
+core lps=12,13 class=1 l2=6 l3=0 die=0
+core lps=14,15 class=1 l2=7 l3=0 die=0
+core lps=16 class=0 l2=8 l3=0 die=0
+core lps=17 class=0 l2=8 l3=0 die=0
+core lps=18 class=0 l2=8 l3=0 die=0
+core lps=19 class=0 l2=8 l3=0 die=0
+core lps=20 class=0 l2=9 l3=0 die=0
+core lps=21 class=0 l2=9 l3=0 die=0
+core lps=22 class=0 l2=9 l3=0 die=0
+core lps=23 class=0 l2=9 l3=0 die=0
+core lps=24 class=0 l2=10 l3=0 die=0
+core lps=25 class=0 l2=10 l3=0 die=0
+core lps=26 class=0 l2=10 l3=0 die=0
+core lps=27 class=0 l2=10 l3=0 die=0
+core lps=28 class=0 l2=11 l3=0 die=0
+core lps=29 class=0 l2=11 l3=0 die=0
+core lps=30 class=0 l2=11 l3=0 die=0
+core lps=31 class=0 l2=11 l3=0 die=0

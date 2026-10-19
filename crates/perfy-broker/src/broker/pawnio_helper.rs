@@ -1,0 +1,1580 @@
+//! The PawnIO helper, `perfy-broker --helper pawnio --modules-dir <dir> --pawnio-dir <dir>` (M9.5,
+//! security-architecture.md §6 and §7, sensors.md §10, gate items SG5-02 to SG5-05). The broker creates it like
+//! the Ryzen Master helper: a child in a job, the helper mitigation set at creation (here with the dynamic-code
+//! prohibition and the Win32k disable, which PawnIOLib does not need), a System32-only `PATH`, the install folder
+//! as working folder and two anonymous pipes. It runs the driver pre-flight and the service snapshots around the
+//! start. The helper, in this order:
+//!
+//! 1. takes its channel and checks its arguments (plain local folders);
+//! 2. removes every privilege but SeChangeNotifyPrivilege;
+//! 3. loads `PawnIOLib.dll` from the PawnIO folder through the vendor loader with the pinned SHA-256, version and
+//!    signer ([`super::pins::PAWNIO`]; it imports `ntdll` and `kernel32` only) and audits the modules;
+//! 4. reads the three pinned module files through held handles (admin-only file and folders, size, SHA-256);
+//! 5. opens the bus mutexes the broker created (`Global\Access_ISABUS.HTP.Method`, `Global\Access_PCI`,
+//!    `Global\Access_SMBUS.HTP.Method`; production names only, nothing can inject another name);
+//! 6. opens one PawnIO executor per module and loads its module while holding that module's bus mutex (the
+//!    SMBus module's initialisation reads the controller; a wait that timed out is tried once more
+//!    [`CONTENDED_RETRY`] later, [`with_bus_retried`]);
+//! 7. detects the devices, each under its bus mutex: the NCT6687D Super I/O and its monitor base, the CPU's Tctl
+//!    and valid CCD registers, the SPD5118 hubs on SMBus port 0 (a detection whose mutex wait timed out is tried
+//!    once more [`CONTENDED_RETRY`] later, DEC-118); audits the modules again, sends the devices line and reports
+//!    `Running` with its evidence (the detection's values are not sent; each bus's next cycle is one period later);
+//! 8. reads at most every [`SUPERIO_PERIOD`], [`CPU_PERIOD`] and [`DIMM_PERIOD`], each cycle under its bus mutex
+//!    with a bounded wait ([`LOCK_WAIT`]; after a timeout the cycle is tried once more [`CONTENDED_RETRY`] later
+//!    when that try's wait ends before the bus's next cycle ([`retry_time`]), and a timeout that is not retried
+//!    sends a `contended` sample and skips the period; an abandoned mutex detects that bus's device again), within
+//!    a call budget ([`MAX_CALLS_PER_SECOND`], a fuse against a loop, checked for each whole sequence before its
+//!    first call: a slot's detection, one EC register, a CPU or DIMM cycle); audits the modules every
+//!    [`AUDIT_EVERY`];
+//! 9. on `Resume` detects every device again, once the running budget second has ended; on `Stop` or a closed broker end: audit, close the executors, exit.
+//!
+//! On a `GenuineIntel` CPU an IntelMSR lane ([`super::intel_msr`]) reads seven MSRs every [`intel_msr::MSR_PERIOD`]
+//! without a bus mutex (its first cycle runs in step 7, after the bus detections, so that the devices line names
+//! the MSRs that fail); AMDFamily17 is loaded only on `AuthenticAMD` and the CPU bus detects nothing on another
+//! vendor. IntelMSR has no pin yet, so the lane's device stays absent and the lane makes no call. On an AMD CPU
+//! there is no lane: the helper's calls and records are those of M9 (`the_amd_run_matches_the_golden_...`).
+//!
+//! Every module call is a [`Call`] of the compile-time allow-list ([`super::pawnio_calls`]), made through a
+//! [`Session`] that exists only while its bus mutex is held and refuses a call of another bus. The only hardware
+//! writes are the index and page selections the allow-list documents; Perfy makes no SMBus write, no MSR write
+//! (IntelMSR reads only), no SMU command and no fan control. Side-effect checks: the EC page register must read free before each read and is
+//! left free after it, and the configuration mode is left after each detection, on every path, after a failed
+//! call too (SG5-F04: these two restoring calls are made outside the budget); the SMBus port must still be port 0 before each DIMM cycle (another tool may have moved it:
+//! the cycle is skipped).
+//!
+//! [`run`] holds the sequence after the vendor code is loaded, over the [`Exec`], [`Locks`], [`Channel`] and
+//! [`Clock`] traits, so that the default tier drives it with a simulated board; nothing in the tests opens the
+//! PawnIO device.
+
+use super::intel_msr::{self, IntelLane};
+use super::pawnio_calls::{
+    Bus, Call, ConfigWord, Key, MonitorBase, MonitorRegister, Page, Slot, SmnRegister, SpdAddress,
+    SpdRegister,
+};
+use super::pins::{Module, PAWNIO};
+use super::rmsdk_helper::{Channel, Clock, Failure, SystemClock, evidence, exit, refusal_reason};
+use perfy_model::board::{self, nct6687, range, spd5118, zen_thermal};
+use perfy_model::status::ReasonCode;
+use perfy_wire::broker::{
+    BoardGroup, BoardSample, Body, COMMAND_LEN, Command, Record, Source, State, Status,
+};
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::time::{Duration, Instant};
+
+/// Super I/O cycle (temperatures, voltages, fans: 82 EC registers, about 492 port calls when the EC is idle).
+pub const SUPERIO_PERIOD: Duration = Duration::from_secs(2);
+/// CPU temperature cycle (Tctl and the CCDs: up to 9 SMN reads).
+pub const CPU_PERIOD: Duration = Duration::from_secs(1);
+/// DIMM temperature cycle (sensors.md §10: 2-5 s).
+pub const DIMM_PERIOD: Duration = Duration::from_secs(5);
+/// Longest wait for a bus mutex; then the cycle is retried once ([`CONTENDED_RETRY`]) or skipped as contended.
+pub const LOCK_WAIT: Duration = Duration::from_millis(100);
+/// The retry of a cycle whose bus mutex stayed held for the whole wait, after that wait: the Ryzen Master
+/// helper's retry, so that a short hold by another tool (HWiNFO64, MSI Center) does not cost the whole period.
+pub const CONTENDED_RETRY: Duration = super::rmsdk_helper::CONTENDED_RETRY;
+/// The latest a retry may run after its time (R20-F01): later, the loop stalled, and the retry is dropped as
+/// contended. A Super I/O retry then starts at most 0.85 s after the timed-out attempt began (0.1 s wait, 0.25 s
+/// retry delay, 0.5 s) and calls by 0.95 s, so its budget second ends by 1.95 s, before the next Super I/O cycle
+/// ([`SUPERIO_PERIOD`] after that attempt); the delays of one loop pass (other buses' waits and cycles) stay well
+/// below it.
+pub const RETRY_LATE: Duration = Duration::from_millis(500);
+/// Most module calls in one second: a fuse that ends a helper whose loop went wrong.
+pub const MAX_CALLS_PER_SECOND: u32 = 2000;
+/// Polls of the EC page register for "free" before one register read is given up.
+pub const EC_WAIT_POLLS: u32 = 16;
+/// Consecutive failed cycles (call errors, not contention) after which the helper exits.
+pub const MAX_FAILED_CYCLES: u32 = 5;
+/// Module audit while sampling (SG3A-F06).
+pub const AUDIT_EVERY: Duration = Duration::from_secs(600);
+/// How often the helper looks for a command while it waits.
+pub const COMMAND_POLL: Duration = Duration::from_millis(100);
+
+/// A failed module call: the HRESULT (or 0) and what was called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallError {
+    pub code: u32,
+    pub detail: String,
+    /// The helper cannot continue (a call of the wrong bus, the call budget): exit.
+    pub fatal: bool,
+}
+
+/// The executors of the three modules, behind the allow-list.
+pub trait Exec {
+    /// Runs one allow-listed call; returns its output cells (unused ones zero).
+    fn call(&mut self, call: Call) -> Result<[u64; 3], CallError>;
+}
+
+/// How a bus mutex was obtained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grant {
+    Clean,
+    /// Its previous owner ended while holding it: the device's state is unknown.
+    Abandoned,
+}
+
+/// Why a bus could not be used this cycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Contention {
+    /// Another holder kept the mutex for the whole wait.
+    TimedOut,
+    /// The wait failed.
+    Failed(String),
+}
+
+/// The bus mutexes.
+pub trait Locks {
+    /// Runs `f` while the mutex of `bus` is held (released when `f` returns).
+    fn with_bus<R>(&mut self, bus: Bus, f: impl FnOnce(Grant) -> R) -> Result<R, Contention>;
+}
+
+/// The call budget of one second.
+#[derive(Debug)]
+pub struct Budget {
+    window: Option<Instant>,
+    calls: u32,
+}
+
+impl Budget {
+    fn new() -> Budget {
+        Budget {
+            window: None,
+            calls: 0,
+        }
+    }
+
+    /// A fresh budget for the tests of sibling modules (N3B-F05: production budgets are the [`Hardware`]'s own).
+    #[cfg(test)]
+    pub(super) fn for_tests() -> Budget {
+        Budget::new()
+    }
+
+    /// Reserves `calls` calls of the second of `now` for one sequence: `false` (nothing reserved) when they would
+    /// exceed [`MAX_CALLS_PER_SECOND`].
+    fn reserve(&mut self, now: Instant, calls: u32) -> bool {
+        match self.window {
+            Some(start) if now.saturating_duration_since(start) < Duration::from_secs(1) => {}
+            _ => {
+                self.window = Some(now);
+                self.calls = 0;
+            }
+        }
+        let total = self.calls.saturating_add(calls);
+        if total > MAX_CALLS_PER_SECOND {
+            return false;
+        }
+        self.calls = total;
+        true
+    }
+
+    /// Gives back the calls a sequence reserved and did not make.
+    fn refund(&mut self, calls: u32) {
+        self.calls = self.calls.saturating_sub(calls);
+    }
+
+    /// The time left at `now` in a second that already holds calls (zero otherwise).
+    fn left(&self, now: Instant) -> Duration {
+        match self.window {
+            Some(start) if self.calls > 0 => {
+                (start + Duration::from_secs(1)).saturating_duration_since(now)
+            }
+            _ => Duration::ZERO,
+        }
+    }
+}
+
+/// Most calls of one slot's Super I/O detection: the slot select, the two enter keys, the chip ID, the monitor
+/// device select, the two base reads and the BAR scan (the exit key is a restoring call).
+pub const SLOT_CALLS: u32 = 8;
+/// Most calls of one EC register read: the page-register polls, the release before, the page, the index and the
+/// data (the release after it is a restoring call).
+pub const EC_READ_CALLS: u32 = EC_WAIT_POLLS + 4;
+
+/// The calls of one bus while its mutex is held, or of the IntelMSR lane (no bus): the only way to reach the
+/// executors. A session refuses every call whose bus differs from its own (a bus call in the lane, an MSR read
+/// under a bus mutex).
+pub struct Session<'a, E: Exec> {
+    exec: &'a mut E,
+    bus: Option<Bus>,
+    budget: &'a mut Budget,
+    now: Instant,
+    /// Calls left in the running sequence ([`Session::sequence`]); 0 outside a sequence.
+    reserved: u32,
+}
+
+impl<'a, E: Exec> Session<'a, E> {
+    /// Private to this module (N3B-F05): production sessions are made only by [`Hardware::cycle`], inside
+    /// `locks.with_bus` while that bus's mutex is held, and by [`Hardware::msr_cycle`] without a bus.
+    fn new(
+        exec: &'a mut E,
+        bus: Option<Bus>,
+        budget: &'a mut Budget,
+        now: Instant,
+    ) -> Session<'a, E> {
+        Session {
+            exec,
+            bus,
+            budget,
+            now,
+            reserved: 0,
+        }
+    }
+
+    /// A session over a fake executor for the tests of sibling modules (the IntelMSR lane's).
+    #[cfg(test)]
+    pub(super) fn for_tests(
+        exec: &'a mut E,
+        bus: Option<Bus>,
+        budget: &'a mut Budget,
+        now: Instant,
+    ) -> Session<'a, E> {
+        Session::new(exec, bus, budget, now)
+    }
+}
+
+impl<E: Exec> Session<'_, E> {
+    fn wrong_bus(&self, call: Call) -> Option<CallError> {
+        (call.bus() != self.bus).then(|| CallError {
+            code: 0,
+            detail: match self.bus {
+                Some(bus) => format!("{call:?} outside the {bus:?} bus session"),
+                None => format!("{call:?} outside the IntelMSR session (no bus)"),
+            },
+            fatal: true,
+        })
+    }
+
+    /// Runs `f`, a sequence of at most `calls` module calls, with the budget checked for the whole sequence
+    /// before its first call (SG5-F04): the fuse ends a runaway helper between two sequences, never between a
+    /// selection and its release. What the sequence did not use is given back. Sequences do not nest.
+    pub fn sequence<R>(
+        &mut self,
+        calls: u32,
+        f: impl FnOnce(&mut Self) -> Result<R, CallError>,
+    ) -> Result<R, CallError> {
+        if self.reserved != 0 || !self.budget.reserve(self.now, calls) {
+            return Err(CallError {
+                code: 0,
+                detail: format!(
+                    "a sequence of {calls} calls would exceed {MAX_CALLS_PER_SECOND} module calls in a second"
+                ),
+                fatal: true,
+            });
+        }
+        self.reserved = calls;
+        let r = f(self);
+        let unused = std::mem::take(&mut self.reserved);
+        self.budget.refund(unused);
+        r
+    }
+
+    /// One allow-listed call of the running sequence; a call of another bus, outside a sequence or beyond what
+    /// the sequence reserved is refused (fatal).
+    pub fn call(&mut self, call: Call) -> Result<[u64; 3], CallError> {
+        if let Some(e) = self.wrong_bus(call) {
+            return Err(e);
+        }
+        if self.reserved == 0 {
+            return Err(CallError {
+                code: 0,
+                detail: format!("{call:?} outside the calls its sequence reserved"),
+                fatal: true,
+            });
+        }
+        self.reserved -= 1;
+        self.exec.call(call)
+    }
+
+    /// A restoring call, made on every exit path of its sequence, after a failed call too, and outside the
+    /// budget (SG5-F04): only the configuration-mode exit key and the release of the EC page register.
+    fn restore(&mut self, call: Call) -> Result<(), CallError> {
+        if let Some(e) = self.wrong_bus(call) {
+            return Err(e);
+        }
+        if !matches!(
+            call,
+            Call::ConfigKey(_, Key::Exit) | Call::EcPage(_, Page::Free)
+        ) {
+            return Err(CallError {
+                code: 0,
+                detail: format!("{call:?} is not a restoring call"),
+                fatal: true,
+            });
+        }
+        self.exec.call(call).map(|_| ())
+    }
+
+    /// The low byte of the first output.
+    fn byte(&mut self, call: Call) -> Result<u8, CallError> {
+        Ok(self.call(call)?[0].to_le_bytes()[0])
+    }
+
+    /// The low word of the first output.
+    fn word(&mut self, call: Call) -> Result<u16, CallError> {
+        let b = self.call(call)?[0].to_le_bytes();
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+}
+
+/// The detected Super I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuperIo {
+    pub slot: Slot,
+    pub base: MonitorBase,
+    pub chip: u16,
+}
+
+/// What is known of the device on one bus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Device<T> {
+    /// Not detected yet, or to detect again (after a resume or an abandoned mutex).
+    Unknown,
+    /// Detection found nothing usable (the reason, for the evidence).
+    Absent(String),
+    Present(T),
+}
+
+/// The devices of the three buses.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Devices {
+    pub superio: Device<SuperIo>,
+    /// The valid CCD registers (Tctl is always read when the CPU is an AMD family 17h-1Ah part).
+    pub cpu: Device<Vec<SmnRegister>>,
+    pub dimms: Device<Vec<SpdAddress>>,
+    /// The CPUID vendor string: the CPU bus reads SMN on `AuthenticAMD` only.
+    pub vendor: String,
+    /// CPU family and model (`perfy_win::cpu::identity`), which choose the CCD registers.
+    pub cpu_id: (u32, u32),
+    pub profile: &'static nct6687::Profile,
+    /// Test builds only: read the CCD registers of an unchecked layout too (cpu-support.md §3.2, CS-B5), so that
+    /// the code path of the Zen 2 to Zen 4 rows is tested with the simulated board. Production reads checked
+    /// layouts only, and the allow-list still refuses every offset but 0x308.
+    #[cfg(test)]
+    pub unchecked_ccd_layouts: bool,
+}
+
+impl Devices {
+    pub fn new(vendor: &str, cpu_id: (u32, u32)) -> Devices {
+        Devices {
+            superio: Device::Unknown,
+            cpu: Device::Unknown,
+            dimms: Device::Unknown,
+            vendor: vendor.to_owned(),
+            cpu_id,
+            profile: &nct6687::MSI,
+            #[cfg(test)]
+            unchecked_ccd_layouts: false,
+        }
+    }
+
+    /// The CCD register offset of this CPU: a checked layout only (test builds may ask for an unchecked one).
+    pub fn ccd_offset(&self) -> Option<u32> {
+        let (family, model) = self.cpu_id;
+        #[cfg(test)]
+        if self.unchecked_ccd_layouts {
+            return zen_thermal::ccd_layout(family, model).map(|l| l.offset);
+        }
+        zen_thermal::ccd_offset(family, model)
+    }
+
+    fn forget(&mut self, bus: Bus) {
+        match bus {
+            Bus::Isa => self.superio = Device::Unknown,
+            Bus::Pci => self.cpu = Device::Unknown,
+            Bus::Smbus => self.dimms = Device::Unknown,
+        }
+    }
+
+    /// The devices found, in at most 64 characters (the detail of the `Starting` status sent just before
+    /// `Running`): `devices io=D592@0A20 ccd=2 dimm=51,53`; `none` for an absent device, `?` for one that was
+    /// contended at the start through the detection's retry (DEC-118).
+    pub fn evidence(&self) -> String {
+        let superio = match &self.superio {
+            Device::Present(s) => format!("{:04X}@{:04X}", s.chip, s.base.get()),
+            Device::Absent(_) => "none".to_owned(),
+            Device::Unknown => "?".to_owned(),
+        };
+        let cpu = match &self.cpu {
+            Device::Present(c) => c.len().to_string(),
+            Device::Absent(_) => "none".to_owned(),
+            Device::Unknown => "?".to_owned(),
+        };
+        let dimms = match &self.dimms {
+            Device::Present(d) if d.is_empty() => "0".to_owned(),
+            Device::Present(d) => d
+                .iter()
+                .map(|a| format!("{:02X}", a.get()))
+                .collect::<Vec<_>>()
+                .join(","),
+            Device::Absent(_) => "none".to_owned(),
+            Device::Unknown => "?".to_owned(),
+        };
+        format!("devices io={superio} ccd={cpu} dimm={dimms}")
+    }
+}
+
+/// Super I/O detection (security-architecture.md §7: the configuration keys, the chip ID, the monitor device
+/// select, the base address read twice, the module's BAR scan, the exit key), slot 0 then slot 1. Each slot is
+/// one budgeted sequence; once its slot is selected, the exit key is sent on every path, after a failed call too
+/// (SG5-F04), so the chip is never left in configuration mode.
+pub fn detect_superio<E: Exec>(s: &mut Session<'_, E>) -> Result<Device<SuperIo>, CallError> {
+    for slot in Slot::ALL {
+        let found = s.sequence(SLOT_CALLS, |s| {
+            s.call(Call::SelectSlot(slot))?;
+            let probed = probe_slot(s, slot);
+            let exit = s.restore(Call::ConfigKey(slot, Key::Exit));
+            let probed = probed?;
+            exit?;
+            Ok(probed)
+        })?;
+        if let Some(device) = found {
+            return Ok(device);
+        }
+    }
+    Ok(Device::Absent("no NCT6687 Super I/O".to_owned()))
+}
+
+/// The configuration-mode part of one slot's detection (the caller sends the exit key): `None` when the slot
+/// holds no NCT6687.
+fn probe_slot<E: Exec>(
+    s: &mut Session<'_, E>,
+    slot: Slot,
+) -> Result<Option<Device<SuperIo>>, CallError> {
+    s.call(Call::ConfigKey(slot, Key::Enter))?;
+    s.call(Call::ConfigKey(slot, Key::Enter))?;
+    let chip = s.word(Call::ReadConfigWord(ConfigWord::ChipId))?;
+    if !nct6687::is_nct6687(chip) {
+        return Ok(None);
+    }
+    s.call(Call::SelectMonitorDevice)?;
+    let first = s.word(Call::ReadConfigWord(ConfigWord::BaseAddress))?;
+    let second = s.word(Call::ReadConfigWord(ConfigWord::BaseAddress))?;
+    let base = (first == second).then(|| MonitorBase::new(first)).flatten();
+    if base.is_some() {
+        s.call(Call::FindBars)?;
+    }
+    Ok(Some(match base {
+        Some(base) => Device::Present(SuperIo { slot, base, chip }),
+        None => Device::Absent(format!(
+            "NCT6687 at slot {slot:?} without a stable monitor base ({first:#06x}, {second:#06x})"
+        )),
+    }))
+}
+
+/// One EC register, as one budgeted sequence: wait for the page register to read free, select page 1 and the
+/// index, read the data, free the page register again. `None` when the controller stayed busy. Once the page
+/// register read free, it is released on every path, after a failed call too (SG5-F04).
+pub fn ec_read<E: Exec>(
+    s: &mut Session<'_, E>,
+    base: MonitorBase,
+    register: MonitorRegister,
+) -> Result<Option<u8>, CallError> {
+    s.sequence(EC_READ_CALLS, |s| {
+        let mut free = false;
+        for _ in 0..EC_WAIT_POLLS {
+            if s.byte(Call::EcReadPage(base))? == nct6687::PAGE_FREE {
+                free = true;
+                break;
+            }
+        }
+        if !free {
+            return Ok(None);
+        }
+        let read = select_and_read(s, base, register);
+        let release = s.restore(Call::EcPage(base, Page::Free));
+        let value = read?;
+        release?;
+        Ok(Some(value))
+    })
+}
+
+/// The page-1 part of [`ec_read`] (the caller releases the page register).
+fn select_and_read<E: Exec>(
+    s: &mut Session<'_, E>,
+    base: MonitorBase,
+    register: MonitorRegister,
+) -> Result<u8, CallError> {
+    s.call(Call::EcPage(base, Page::Free))?;
+    s.call(Call::EcPage(base, Page::Monitor))?;
+    s.call(Call::EcIndex(base, register))?;
+    s.byte(Call::EcReadData(base))
+}
+
+/// What one Super I/O cycle read.
+#[derive(Debug)]
+pub enum SuperioRead {
+    Samples(Vec<BoardSample>),
+    /// Every byte read was 0xFF: the monitor's I/O range does not answer (SG5-F05); the chip is detected again.
+    Floating,
+    /// The EC page register stayed selected (busy) at the cycle's first register, so nothing was read: the bus is
+    /// in use by another tool, or a page register a dead tool left selected; the cycle is contended (SG5-F17).
+    Busy,
+}
+
+/// One Super I/O cycle: every register of the profile, decoded into the four Super I/O groups; a floating image
+/// (all bytes 0xFF) is not decoded.
+pub fn read_superio<E: Exec>(
+    s: &mut Session<'_, E>,
+    superio: SuperIo,
+    profile: &nct6687::Profile,
+) -> Result<SuperioRead, CallError> {
+    let mut image = BTreeMap::new();
+    for r in profile.registers() {
+        let Some(register) = MonitorRegister::new(r) else {
+            continue;
+        };
+        match ec_read(s, superio.base, register)? {
+            Some(v) => {
+                image.insert(r, v);
+            }
+            // The controller is busy: the rest of the cycle waits for the next one; with nothing read at all,
+            // the cycle is contended rather than a sample without values (SG5-F17).
+            None if image.is_empty() => return Ok(SuperioRead::Busy),
+            None => break,
+        }
+    }
+    if nct6687::is_floating(profile, |a| image.get(&a).copied()) {
+        return Ok(SuperioRead::Floating);
+    }
+    let r = nct6687::decode(profile, |a| image.get(&a).copied());
+    Ok(SuperioRead::Samples(vec![
+        BoardSample::new(BoardGroup::SuperIoTemperature, &r.temperatures),
+        BoardSample::new(BoardGroup::SuperIoVoltage, &r.voltages),
+        BoardSample::new(BoardGroup::SuperIoFanSpeed, &r.fan_speeds),
+        BoardSample::new(BoardGroup::SuperIoFanDuty, &r.fan_duties),
+    ]))
+}
+
+/// CPU detection: an `AuthenticAMD` CPU of families 17h-1Ah only (not Hygon family 18h, cpu-support.md §4.2), with
+/// no call otherwise; Tctl must decode to a plausible temperature (`board::plausible`); the CCD registers of a
+/// known layout (`ccd_offset`: a checked one, [`Devices::ccd_offset`]) whose valid bit is set and whose
+/// temperature is plausible. Once detected, readings are sent as decoded, inside the range or not (DEC-125).
+pub fn detect_cpu<E: Exec>(
+    s: &mut Session<'_, E>,
+    vendor: &str,
+    family: u32,
+    ccd_offset: Option<u32>,
+) -> Result<Device<Vec<SmnRegister>>, CallError> {
+    if !Module::AmdFamily17.serves(vendor) {
+        return Ok(Device::Absent(format!(
+            "CPU vendor {}",
+            perfy_model::sanitize::text(vendor, 16)
+        )));
+    }
+    if !(0x17..=0x1A).contains(&family) {
+        return Ok(Device::Absent(format!("CPU family {family:#x}")));
+    }
+    s.sequence(calls(1 + zen_thermal::MAX_CCDS), |s| {
+        let tctl = s.call(Call::ReadSmn(SmnRegister::Tctl))?[0];
+        let plausible = |t: Option<f32>| t.is_some_and(|t| board::plausible(t, range::TEMPERATURE));
+        if !plausible(zen_thermal::tctl(
+            u32::try_from(tctl & 0xFFFF_FFFF).unwrap_or(0),
+        )) {
+            return Ok(Device::Absent(format!("Tctl register {tctl:#x}")));
+        }
+        let mut ccds = Vec::new();
+        if let Some(offset) = ccd_offset {
+            for n in 0..zen_thermal::MAX_CCDS {
+                let Some(r) = SmnRegister::ccd(offset, n) else {
+                    continue;
+                };
+                let v = u32::try_from(s.call(Call::ReadSmn(r))?[0] & 0xFFFF_FFFF).unwrap_or(0);
+                if plausible(zen_thermal::ccd_temperature(v)) {
+                    ccds.push(r);
+                }
+            }
+        }
+        Ok(Device::Present(ccds))
+    })
+}
+
+/// A call count for [`Session::sequence`] (an impossible size reserves too much, which the budget refuses).
+fn calls(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// One CPU cycle: Tctl (input 0), then each valid CCD at input 1 + its number.
+pub fn read_cpu<E: Exec>(
+    s: &mut Session<'_, E>,
+    ccds: &[SmnRegister],
+) -> Result<BoardSample, CallError> {
+    s.sequence(calls(1 + ccds.len()), |s| {
+        let mut values = vec![None; 1 + zen_thermal::MAX_CCDS];
+        let reg = |v: u64| u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
+        if let Some(slot) = values.get_mut(0) {
+            *slot = zen_thermal::tctl(reg(s.call(Call::ReadSmn(SmnRegister::Tctl))?[0]));
+        }
+        for &r in ccds {
+            let SmnRegister::Ccd(n) = r else { continue };
+            let t = zen_thermal::ccd_temperature(reg(s.call(Call::ReadSmn(r))?[0]));
+            if let Some(slot) = values.get_mut(1 + usize::from(n)) {
+                *slot = t;
+            }
+        }
+        Ok(BoardSample::new(BoardGroup::CpuTemperature, &values))
+    })
+}
+
+/// The SMBus controller must be the AMD FCH one at 0xB00 and on port 0 (where the DIMMs are).
+fn smbus_ready<E: Exec>(s: &mut Session<'_, E>) -> Result<Result<(), String>, CallError> {
+    let id = s.call(Call::SmbusIdentity)?;
+    if id[1] != 0x0B00 || id[2] & 0xFFFF_FFFF != 0x790B_1022 {
+        return Ok(Err(format!(
+            "SMBus controller {:#x} at {:#x}",
+            id[2] & 0xFFFF_FFFF,
+            id[1]
+        )));
+    }
+    let port = s.call(Call::SmbusPortQuery)?[0];
+    if port != 0 {
+        return Ok(Err(format!("SMBus port {port} selected, not 0")));
+    }
+    Ok(Ok(()))
+}
+
+/// DIMM detection: each address whose device type reads 0x51 0x18 and whose sensor is enabled. An address
+/// without a device fails its transfer: not an error; a fatal error (a call the helper may not make) ends the
+/// detection, as in [`read_dimms`] (SG5-F16).
+pub fn detect_dimms<E: Exec>(s: &mut Session<'_, E>) -> Result<Device<Vec<SpdAddress>>, CallError> {
+    s.sequence(calls(2 + 2 * spd5118::ADDRESSES.count()), |s| {
+        if let Err(why) = smbus_ready(s)? {
+            return Ok(Device::Absent(why));
+        }
+        let mut found = Vec::new();
+        for a in SpdAddress::all() {
+            let word = match s.call(Call::SpdRead(a, SpdRegister::DeviceType)) {
+                Ok(w) => u16::try_from(w[0] & 0xFFFF).unwrap_or(0),
+                Err(e) if e.fatal => return Err(e),
+                // No device at this address: its transfer fails.
+                Err(_) => continue,
+            };
+            if !spd5118::is_spd5118(word) {
+                continue;
+            }
+            let config = s.byte(Call::SpdRead(a, SpdRegister::SensorConfig))?;
+            if spd5118::sensor_enabled(config) {
+                found.push(a);
+            }
+        }
+        Ok(Device::Present(found))
+    })
+}
+
+/// One DIMM cycle; `None` when the SMBus port was moved by another tool (the cycle is skipped).
+pub fn read_dimms<E: Exec>(
+    s: &mut Session<'_, E>,
+    dimms: &[SpdAddress],
+) -> Result<Option<BoardSample>, CallError> {
+    s.sequence(calls(1 + dimms.len()), |s| {
+        if s.call(Call::SmbusPortQuery)?[0] != 0 {
+            return Ok(None);
+        }
+        let mut values = vec![None; spd5118::ADDRESSES.count()];
+        for &a in dimms {
+            let t = match s.call(Call::SpdRead(a, SpdRegister::Temperature)) {
+                Ok(w) => spd5118::temperature(u16::try_from(w[0] & 0xFFFF).unwrap_or(0)),
+                Err(e) if e.fatal => return Err(e),
+                Err(_) => None,
+            };
+            if let Some(slot) = values.get_mut(usize::from(a.get().saturating_sub(0x50))) {
+                *slot = t;
+            }
+        }
+        Ok(Some(BoardSample::new(BoardGroup::DimmTemperature, &values)))
+    })
+}
+
+/// The groups of a bus (for contended samples).
+fn groups(bus: Bus) -> &'static [BoardGroup] {
+    match bus {
+        Bus::Isa => &[
+            BoardGroup::SuperIoTemperature,
+            BoardGroup::SuperIoVoltage,
+            BoardGroup::SuperIoFanSpeed,
+            BoardGroup::SuperIoFanDuty,
+        ],
+        Bus::Pci => &[BoardGroup::CpuTemperature],
+        Bus::Smbus => &[BoardGroup::DimmTemperature],
+    }
+}
+
+/// The hardware as the loop sees it.
+pub struct Hardware<E: Exec, L: Locks> {
+    pub exec: E,
+    pub locks: L,
+    pub devices: Devices,
+    /// The IntelMSR lane, on a `GenuineIntel` CPU only.
+    pub intel: Option<IntelLane>,
+    budget: Budget,
+}
+
+/// What one bus cycle produced.
+#[derive(Debug)]
+enum Cycle {
+    Samples(Vec<BoardSample>),
+    /// The device is absent: nothing to send.
+    Nothing,
+    /// The bus is in use by another tool (a busy EC page register, a moved SMBus port): the period is skipped.
+    Contended,
+    /// The bus mutex stayed held for the whole wait: nothing was called; the cycle may be retried.
+    TimedOut,
+}
+
+impl<E: Exec, L: Locks> Hardware<E, L> {
+    pub fn new(exec: E, locks: L, devices: Devices) -> Hardware<E, L> {
+        Hardware {
+            exec,
+            locks,
+            devices,
+            intel: None,
+            budget: Budget::new(),
+        }
+    }
+
+    /// The hardware with an IntelMSR lane.
+    pub fn with_intel(mut self, lane: IntelLane) -> Hardware<E, L> {
+        self.intel = Some(lane);
+        self
+    }
+
+    /// The devices line: the buses' devices, then the IntelMSR lane's part when there is a lane.
+    fn evidence(&self) -> String {
+        let mut line = self.devices.evidence();
+        if let Some(lane) = &self.intel {
+            line.push_str(&lane.evidence());
+        }
+        line
+    }
+
+    /// One IntelMSR cycle at `now` (no mutex): detection first when the device is unknown. `Nothing` without a
+    /// lane or with its device absent.
+    fn msr_cycle(&mut self, now: Instant, clock: &impl Clock) -> Result<Cycle, CallError> {
+        let Hardware {
+            exec,
+            intel,
+            budget,
+            ..
+        } = self;
+        let Some(lane) = intel.as_mut() else {
+            return Ok(Cycle::Nothing);
+        };
+        if matches!(lane.device, Device::Unknown) {
+            lane.detect();
+        }
+        let IntelLane {
+            pinning, device, ..
+        } = lane;
+        let Device::Present(cpu) = device else {
+            return Ok(Cycle::Nothing);
+        };
+        let mut s = Session::new(exec, None, budget, now);
+        intel_msr::read_cycle(&mut s, pinning.as_mut(), cpu, &|| clock.now()).map(Cycle::Samples)
+    }
+
+    /// One cycle of `bus` at `now`: detection first when the device is unknown (or the mutex was abandoned).
+    fn cycle(&mut self, bus: Bus, now: Instant) -> Result<Cycle, CallError> {
+        let Hardware {
+            exec,
+            locks,
+            devices,
+            budget,
+            ..
+        } = self;
+        let outcome = locks.with_bus(bus, |grant| -> Result<Cycle, CallError> {
+            if grant == Grant::Abandoned {
+                devices.forget(bus);
+            }
+            let mut s = Session::new(exec, Some(bus), budget, now);
+            match bus {
+                Bus::Isa => {
+                    if devices.superio == Device::Unknown {
+                        devices.superio = detect_superio(&mut s)?;
+                    }
+                    match devices.superio {
+                        Device::Present(io) => match read_superio(&mut s, io, devices.profile)? {
+                            SuperioRead::Samples(samples) => Ok(Cycle::Samples(samples)),
+                            SuperioRead::Busy => Ok(Cycle::Contended),
+                            SuperioRead::Floating => {
+                                // Not a reading: an error of the cycle, and the chip is detected again.
+                                devices.superio = Device::Unknown;
+                                Err(CallError {
+                                    code: 0,
+                                    detail:
+                                        "the Super I/O monitor registers all read 0xFF (no answer)"
+                                            .to_owned(),
+                                    fatal: false,
+                                })
+                            }
+                        },
+                        _ => Ok(Cycle::Nothing),
+                    }
+                }
+                Bus::Pci => {
+                    if devices.cpu == Device::Unknown {
+                        let offset = devices.ccd_offset();
+                        devices.cpu =
+                            detect_cpu(&mut s, &devices.vendor, devices.cpu_id.0, offset)?;
+                    }
+                    match &devices.cpu {
+                        Device::Present(ccds) => Ok(Cycle::Samples(vec![read_cpu(&mut s, ccds)?])),
+                        _ => Ok(Cycle::Nothing),
+                    }
+                }
+                Bus::Smbus => {
+                    if devices.dimms == Device::Unknown {
+                        devices.dimms = detect_dimms(&mut s)?;
+                    }
+                    match &devices.dimms {
+                        Device::Present(d) if !d.is_empty() => Ok(match read_dimms(&mut s, d)? {
+                            Some(sample) => Cycle::Samples(vec![sample]),
+                            None => Cycle::Contended,
+                        }),
+                        _ => Ok(Cycle::Nothing),
+                    }
+                }
+            }
+        });
+        match outcome {
+            Ok(r) => r,
+            Err(Contention::TimedOut) => Ok(Cycle::TimedOut),
+            Err(Contention::Failed(why)) => Err(CallError {
+                code: 0,
+                detail: format!("{bus:?} mutex: {why}"),
+                fatal: false,
+            }),
+        }
+    }
+}
+
+/// Numbers and sends the records of the helper.
+struct Out<'a, C: Channel, K: Clock> {
+    channel: &'a mut C,
+    clock: &'a K,
+    seq: u64,
+}
+
+impl<C: Channel, K: Clock> Out<'_, C, K> {
+    fn record(&mut self, body: Body) -> Result<(), String> {
+        let record = Record {
+            source: Source::Pawnio,
+            seq: self.seq,
+            qpc: self.clock.qpc(),
+            body,
+        };
+        self.seq = self.seq.wrapping_add(1);
+        let bytes = record.encode().map_err(|e| e.to_string())?;
+        self.channel.send(&bytes)
+    }
+
+    fn status(
+        &mut self,
+        state: State,
+        reason: Option<ReasonCode>,
+        code: u32,
+        detail: &str,
+    ) -> Result<(), String> {
+        self.record(Body::Status(Status::new(state, reason, code, detail)))
+    }
+
+    fn failure(&mut self, f: &Failure) -> Result<(), String> {
+        self.status(State::Unavailable, Some(f.reason), f.code, &f.detail)
+    }
+}
+
+/// The module audit and the evidence of the loaded vendor code (production: `vendor::audit_modules` and the
+/// token dump; tests: a count).
+pub trait Audit {
+    fn audit(&mut self) -> Result<(), Failure>;
+    fn evidence(&mut self) -> String;
+}
+
+/// The loop after the vendor code is loaded and the modules are in the driver (steps 7 to 9); `first_seq` continues
+/// the numbering of the records sent while loading. Returns the exit code.
+pub fn run<E: Exec, L: Locks, C: Channel, K: Clock>(
+    hw: &mut Hardware<E, L>,
+    audit: &mut impl Audit,
+    channel: &mut C,
+    clock: &K,
+    first_seq: u64,
+) -> u8 {
+    let mut out = Out {
+        channel,
+        clock,
+        seq: first_seq,
+    };
+    let code = sample_loop(hw, audit, &mut out).unwrap_or(exit::OK);
+    if let Err(f) = audit.audit() {
+        let _ = out.failure(&f);
+    }
+    code
+}
+
+/// Detects every device (each under its bus mutex) and reports `Running`, or the failure.
+fn start<E: Exec, L: Locks, C: Channel, K: Clock>(
+    hw: &mut Hardware<E, L>,
+    audit: &mut impl Audit,
+    out: &mut Out<'_, C, K>,
+) -> Result<Result<(), u8>, String> {
+    out.status(State::Starting, None, 0, "detecting the devices")?;
+    // The detection reads every bus: on Resume, not in a budget second that already holds a loop cycle (R16-F01).
+    out.clock.sleep(hw.budget.left(out.clock.now()));
+    for bus in Bus::ALL {
+        hw.devices.forget(bus);
+        // A first read under the mutex detects the device; its values are not sent before Running.
+        let mut detected = hw.cycle(bus, out.clock.now());
+        // DEC-118 (BC-430): a detection whose mutex wait timed out made no call; it is tried once more after
+        // CONTENDED_RETRY (BC-350's rule), so that the devices line names the device whenever another tool's hold
+        // ends within the retry. Still timed out, the device stays unknown (`?`) and the loop's first cycle of the
+        // bus detects it. The retry's calls take their budget like any cycle's, and the loop's first cycles come
+        // one period after the start, so no budget second holds two Super I/O cycles (R16-F01).
+        if matches!(detected, Ok(Cycle::TimedOut)) {
+            out.clock.sleep(CONTENDED_RETRY);
+            detected = hw.cycle(bus, out.clock.now());
+        }
+        if let Err(e) = detected {
+            out.status(
+                State::Unavailable,
+                Some(ReasonCode::NotSupported),
+                e.code,
+                &e.detail,
+            )?;
+            return Ok(Err(exit::FAILED));
+        }
+    }
+    if let Some(lane) = hw.intel.as_mut() {
+        lane.detect();
+    }
+    // N3B-F06: a first IntelMSR cycle (no mutex; like the buses' first reads, its values are not sent before
+    // Running) finds the MSRs that fail, so that the start names them. Without a lane, or with its device
+    // absent, it makes no call. A fatal error stops the start as a failed bus detection does; any other error is
+    // left to the loop's cycles.
+    if let Err(e) = hw.msr_cycle(out.clock.now(), out.clock)
+        && e.fatal
+    {
+        out.status(
+            State::Unavailable,
+            Some(ReasonCode::NotSupported),
+            e.code,
+            &e.detail,
+        )?;
+        return Ok(Err(exit::FAILED));
+    }
+    if let Err(f) = audit.audit() {
+        out.failure(&f)?;
+        return Ok(Err(exit::FAILED));
+    }
+    out.status(State::Starting, None, 0, &hw.evidence())?;
+    // The failed MSRs of that first cycle, on their own line: the devices line nearly fills a status detail.
+    if let Some(failed) = hw.intel.as_ref().and_then(IntelLane::failures) {
+        out.status(State::Starting, None, 0, &failed)?;
+    }
+    let evidence = audit.evidence();
+    out.status(State::Running, None, 0, &evidence)?;
+    Ok(Ok(()))
+}
+
+fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
+    hw: &mut Hardware<E, L>,
+    audit: &mut impl Audit,
+    out: &mut Out<'_, C, K>,
+) -> Result<u8, String> {
+    if let Err(code) = start(hw, audit, out)? {
+        return Ok(code);
+    }
+    let periods = [
+        (Bus::Isa, SUPERIO_PERIOD),
+        (Bus::Pci, CPU_PERIOD),
+        (Bus::Smbus, DIMM_PERIOD),
+    ];
+    // The detection read every bus just now: each next cycle is one period later (R16-F01: two Super I/O cycles in
+    // one budget second narrow the fuse's margin).
+    let first = out.clock.now();
+    let mut due: Vec<Instant> = periods.iter().map(|(_, p)| first + *p).collect();
+    // The retry of a cycle whose mutex wait timed out, per bus (at most one per period).
+    let mut retry: Vec<Option<Instant>> = vec![None; periods.len()];
+    let mut next_audit = first + AUDIT_EVERY;
+    // The IntelMSR lane's next cycle (no lane: none).
+    let mut msr_due = hw.intel.is_some().then(|| first + intel_msr::MSR_PERIOD);
+    let mut failed = 0u32;
+    loop {
+        if let Some(bytes) = out.channel.poll()? {
+            match Command::decode(&bytes) {
+                Ok(Command::Stop) => return Ok(exit::OK),
+                Ok(Command::Resume) => {
+                    if let Err(code) = start(hw, audit, out)? {
+                        return Ok(code);
+                    }
+                    let now = out.clock.now();
+                    for (d, (_, p)) in due.iter_mut().zip(&periods) {
+                        *d = now + *p;
+                    }
+                    if let Some(d) = msr_due.as_mut() {
+                        *d = now + intel_msr::MSR_PERIOD;
+                    }
+                    retry.fill(None);
+                    failed = 0;
+                }
+                Err(e) => {
+                    out.status(
+                        State::Unavailable,
+                        Some(ReasonCode::Transient),
+                        0,
+                        &format!("malformed command: {e}"),
+                    )?;
+                    return Ok(exit::FAILED);
+                }
+            }
+        }
+        let now = out.clock.now();
+        if now >= next_audit {
+            next_audit = now + AUDIT_EVERY;
+            if let Err(f) = audit.audit() {
+                out.failure(&f)?;
+                return Ok(exit::FAILED);
+            }
+        }
+        let mut ran = false;
+        for (i, (bus, period)) in periods.iter().enumerate() {
+            let (Some(at), Some(pending)) = (due.get_mut(i), retry.get_mut(i)) else {
+                continue;
+            };
+            let regular = now >= *at;
+            if !regular && pending.is_none_or(|r| now < r) {
+                continue;
+            }
+            let scheduled = pending.take();
+            let retried = scheduled.is_some();
+            // R20-F01: a retry reached late (a stalled loop) runs only while its wait still ends before the bus's
+            // next cycle, as `retry_time` required when it was scheduled, and at most RETRY_LATE after its time (so
+            // that a Super I/O retry and the next Super I/O cycle stay in different budget seconds); otherwise it
+            // is dropped and its period reported as contended.
+            if !regular
+                && (now + LOCK_WAIT >= *at || scheduled.is_some_and(|r| now > r + RETRY_LATE))
+            {
+                send_contended(out, *bus)?;
+                continue;
+            }
+            if regular {
+                // One cycle at a time per bus: a retry not run before the bus's next cycle (a stalled loop) is
+                // dropped, and its period is reported as contended.
+                if retried {
+                    send_contended(out, *bus)?;
+                }
+                *at = now + *period;
+            }
+            ran = true;
+            match hw.cycle(*bus, now) {
+                Ok(Cycle::Samples(samples)) => {
+                    if failed > 0 {
+                        out.status(State::Running, None, 0, "")?;
+                    }
+                    failed = 0;
+                    for s in samples {
+                        out.record(Body::Board(Box::new(s)))?;
+                    }
+                }
+                Ok(Cycle::Nothing) => {}
+                Ok(Cycle::TimedOut) if regular => match retry_time(out.clock.now(), *at) {
+                    Some(r) => *pending = Some(r),
+                    None => send_contended(out, *bus)?,
+                },
+                Ok(Cycle::Contended | Cycle::TimedOut) => send_contended(out, *bus)?,
+                Err(e) => {
+                    failed = failed.saturating_add(1);
+                    out.status(
+                        State::Unavailable,
+                        Some(ReasonCode::Transient),
+                        e.code,
+                        &e.detail,
+                    )?;
+                    if e.fatal || failed >= MAX_FAILED_CYCLES {
+                        return Ok(exit::FAILED);
+                    }
+                }
+            }
+        }
+        if let Some(at) = msr_due.as_mut()
+            && now >= *at
+        {
+            *at = now + intel_msr::MSR_PERIOD;
+            ran = true;
+            match hw.msr_cycle(now, out.clock) {
+                Ok(Cycle::Samples(samples)) => {
+                    if failed > 0 {
+                        out.status(State::Running, None, 0, "")?;
+                    }
+                    failed = 0;
+                    for s in samples {
+                        out.record(Body::Board(Box::new(s)))?;
+                    }
+                }
+                // No mutex: an MSR cycle is never contended or timed out.
+                Ok(Cycle::Nothing | Cycle::Contended | Cycle::TimedOut) => {}
+                Err(e) => {
+                    failed = failed.saturating_add(1);
+                    out.status(
+                        State::Unavailable,
+                        Some(ReasonCode::Transient),
+                        e.code,
+                        &e.detail,
+                    )?;
+                    if e.fatal || failed >= MAX_FAILED_CYCLES {
+                        return Ok(exit::FAILED);
+                    }
+                }
+            }
+        }
+        if !ran {
+            let next = due
+                .iter()
+                .chain(retry.iter().flatten())
+                .chain(msr_due.iter())
+                .min()
+                .copied()
+                .unwrap_or(now);
+            out.clock
+                .sleep(next.saturating_duration_since(now).min(COMMAND_POLL));
+        }
+    }
+}
+
+/// When to retry a cycle whose mutex wait ended at `waited` with a timeout: [`CONTENDED_RETRY`] later, and only
+/// when that retry's own wait ends before the bus's next cycle at `due` (CR-R16-F01: `due` stays one period after
+/// the timed-out attempt, so a retry never moves the schedule, never overruns its period and never runs at once
+/// with the next cycle). The retry's calls take their budget like any cycle's.
+pub fn retry_time(waited: Instant, due: Instant) -> Option<Instant> {
+    let at = waited + CONTENDED_RETRY;
+    (at + LOCK_WAIT < due).then_some(at)
+}
+
+/// Runs `f` once while the mutex of `bus` is held; a wait that times out (nothing ran) is tried once more
+/// [`CONTENDED_RETRY`] later (DEC-118, BC-430: the module loads at start, where a timeout otherwise fails the start
+/// and the broker restarts the helper after its backoff). A failed wait, or a second timeout, is returned.
+pub fn with_bus_retried<L: Locks, K: Clock, R>(
+    locks: &mut L,
+    clock: &K,
+    bus: Bus,
+    f: impl FnOnce(Grant) -> R,
+) -> Result<R, Contention> {
+    let mut f = Some(f);
+    let mut attempt = |locks: &mut L| locks.with_bus(bus, |grant| f.take().map(|f| f(grant)));
+    let outcome = match attempt(locks) {
+        Err(Contention::TimedOut) => {
+            clock.sleep(CONTENDED_RETRY);
+            attempt(locks)
+        }
+        other => other,
+    };
+    // `f` runs at most once: a granted wait takes it, and only a timed-out wait is tried again.
+    outcome?.ok_or_else(|| Contention::Failed(format!("{bus:?}: the call ran already")))
+}
+
+/// Sends a `contended` sample for each group of `bus`: its period has no reading.
+fn send_contended<C: Channel, K: Clock>(out: &mut Out<'_, C, K>, bus: Bus) -> Result<(), String> {
+    for &g in groups(bus) {
+        out.record(Body::Board(Box::new(BoardSample::contended(g))))?;
+    }
+    Ok(())
+}
+
+/// How many waits for its bus mutex (each of the locks' own wait) an executor gets before it is closed anyway.
+pub const CLOSE_TRIES: u32 = 10;
+
+/// Closes (drops) each executor while its bus mutex is held (R1-F01): a module's unload code runs in
+/// `pawnio_close`, so any bus access it makes is serialised like the calls (AGENTS.md section 6). When another
+/// holder keeps the mutex for [`CLOSE_TRIES`] waits, or the wait fails, the executor is closed without it: the
+/// helper is ending, and keeping the handle would keep the module loaded. Returns one line per executor closed
+/// without its mutex.
+pub fn close_under_mutex<X, L: Locks>(executors: Vec<(Module, X)>, locks: &mut L) -> Vec<String> {
+    let mut unlocked = Vec::new();
+    for (module, executor) in executors {
+        // A module without a bus (IntelMSR: MSR reads only) closes without a mutex.
+        let Some(bus) = module.bus() else {
+            drop(executor);
+            continue;
+        };
+        let mut slot = Some(executor);
+        let mut last = None;
+        for _ in 0..CLOSE_TRIES {
+            match locks.with_bus(bus, |_| drop(slot.take())) {
+                Ok(()) => break,
+                Err(c) => last = Some(c),
+            }
+        }
+        if let Some(executor) = slot.take() {
+            drop(executor);
+            unlocked.push(format!(
+                "{module:?} closed without the {bus:?} mutex: {last:?}"
+            ));
+        }
+    }
+    unlocked
+}
+
+/// [`close_under_mutex`] for the production executors; an executor closed without its mutex is reported on
+/// standard error (the channel may be closed by then).
+fn close_executors(executors: Vec<(Module, crate::pawnio::Executor)>, locks: &mut BusLocks) {
+    for line in close_under_mutex(executors, locks) {
+        let _ = writeln!(std::io::stderr(), "perfy-broker --helper pawnio: {line}");
+    }
+}
+
+/// The production executors: one PawnIO executor per module, each with its module loaded.
+pub struct ModuleExec {
+    executors: Vec<(Module, crate::pawnio::Executor)>,
+}
+
+impl Exec for ModuleExec {
+    fn call(&mut self, call: Call) -> Result<[u64; 3], CallError> {
+        let e = call.encode();
+        // Defence in depth: the encoder can only produce allow-listed functions of their module.
+        if !super::pawnio_calls::allowed(e.module, e.function) {
+            return Err(CallError {
+                code: 0,
+                detail: format!(
+                    "{:?} is not an allow-listed function of {:?}",
+                    e.function, e.module
+                ),
+                fatal: true,
+            });
+        }
+        let Some((_, executor)) = self.executors.iter_mut().find(|(m, _)| *m == e.module) else {
+            return Err(CallError {
+                code: 0,
+                detail: format!("no executor for {:?}", e.module),
+                fatal: true,
+            });
+        };
+        let mut output = [0u64; 3];
+        let wanted = output.get_mut(..e.outputs).unwrap_or(&mut []);
+        let written = executor
+            .execute(e.function, &e.input, wanted)
+            .map_err(|hr| CallError {
+                code: hr.code(),
+                detail: format!("{:?} failed: HRESULT {:#010x}", call, hr.code()),
+                fatal: false,
+            })?;
+        if written < e.outputs {
+            return Err(CallError {
+                code: 0,
+                detail: format!("{call:?} returned {written} of {} values", e.outputs),
+                fatal: false,
+            });
+        }
+        Ok(output)
+    }
+}
+
+/// The production bus mutexes: the existing objects of the production names, opened for wait and release only.
+pub struct BusLocks {
+    mutexes: Vec<(Bus, perfy_win::busmutex::BusMutex)>,
+    wait: Duration,
+}
+
+impl BusLocks {
+    /// Opens the three production mutexes (the broker created any that were missing).
+    pub fn production() -> Result<BusLocks, String> {
+        let mut mutexes = Vec::new();
+        for bus in Bus::ALL {
+            match perfy_win::busmutex::BusMutex::open(bus.mutex_name()) {
+                Ok(Some(m)) => mutexes.push((bus, m)),
+                Ok(None) => return Err(format!("{} does not exist", bus.mutex_name())),
+                Err(e) => return Err(format!("{}: {e}", bus.mutex_name())),
+            }
+        }
+        Ok(BusLocks {
+            mutexes,
+            wait: LOCK_WAIT,
+        })
+    }
+
+    /// Test names (`Local\perfy-test-...`), created by the test: only in test builds, never with a real bus.
+    #[cfg(test)]
+    pub fn injected(names: [(Bus, String); 3]) -> BusLocks {
+        let mutexes = names
+            .into_iter()
+            .map(|(bus, name)| {
+                let m = perfy_win::busmutex::BusMutex::open(&name)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| panic!("{name} must exist"));
+                (bus, m)
+            })
+            .collect();
+        BusLocks {
+            mutexes,
+            wait: LOCK_WAIT,
+        }
+    }
+}
+
+impl Locks for BusLocks {
+    fn with_bus<R>(&mut self, bus: Bus, f: impl FnOnce(Grant) -> R) -> Result<R, Contention> {
+        let Some((_, m)) = self.mutexes.iter().find(|(b, _)| *b == bus) else {
+            return Err(Contention::Failed(format!("no mutex for {bus:?}")));
+        };
+        match m.wait(self.wait) {
+            Ok(perfy_win::busmutex::Wait::Acquired(held)) => {
+                let r = f(Grant::Clean);
+                drop(held);
+                Ok(r)
+            }
+            Ok(perfy_win::busmutex::Wait::Abandoned(held)) => {
+                let r = f(Grant::Abandoned);
+                drop(held);
+                Ok(r)
+            }
+            Ok(perfy_win::busmutex::Wait::TimedOut) => Err(Contention::TimedOut),
+            Err(e) => Err(Contention::Failed(e.to_string())),
+        }
+    }
+}
+
+/// The production audit: the process's modules against System32, WinSxS, the install folder and PawnIOLib.
+struct ModuleAudit {
+    install_dir: String,
+    lib_path: String,
+    modules_seen: usize,
+}
+
+impl Audit for ModuleAudit {
+    fn audit(&mut self) -> Result<(), Failure> {
+        let modules =
+            perfy_win::vendor::audit_modules(&self.install_dir, &[self.lib_path.as_str()])
+                .map_err(|e| Failure::new(refusal_reason(&e), 0, format!("module audit: {e}")))?;
+        self.modules_seen = modules.len();
+        Ok(())
+    }
+    fn evidence(&mut self) -> String {
+        evidence(
+            self.modules_seen,
+            perfy_win::process::token_dump().ok().as_ref(),
+        )
+    }
+}
+
+/// Reads one pinned module file through a held handle: admin-only file and folders, one link, size, SHA-256.
+fn read_module(dir: &str, pin: &super::pins::ModulePin) -> Result<Vec<u8>, Failure> {
+    let path = format!("{dir}\\{}", pin.file);
+    let refuse = |e: perfy_win::vendor::Refusal| {
+        Failure::new(refusal_reason(&e), 0, format!("{}: {e}", pin.file))
+    };
+    let mut held = perfy_win::vendor::HeldFile::open(&path).map_err(refuse)?;
+    held.check_acl().map_err(refuse)?;
+    let bytes = held.read_all().map_err(refuse)?;
+    if bytes.len() as u64 != pin.size || perfy_win::sha256::sha256(&bytes) != pin.sha256 {
+        return Err(Failure::new(
+            ReasonCode::HashNotAllowListed,
+            0,
+            format!("{} is not the pinned module", pin.file),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The arguments: `pawnio --modules-dir <dir> --pawnio-dir <dir>` (the arguments after `--helper`; the broker
+/// appends the configured PawnIO folder last).
+pub fn parse_args(args: &[String]) -> Result<(String, String), String> {
+    match args {
+        [kind, f2, modules, f1, lib]
+            if kind == "pawnio" && f1 == "--pawnio-dir" && f2 == "--modules-dir" =>
+        {
+            super::settings::check_local_dir(lib)?;
+            super::settings::check_local_dir(modules)?;
+            Ok((lib.clone(), modules.clone()))
+        }
+        _ => Err(
+            "usage: perfy-broker --helper pawnio --modules-dir <modules folder> --pawnio-dir <PawnIO folder>"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Steps 2 to 6: privileges, PawnIOLib, the modules, the mutexes, the executors.
+fn load<C: Channel, K: Clock>(
+    lib_dir: &str,
+    modules_dir: &str,
+    install_dir: &str,
+    vendor: &str,
+    out: &mut Out<'_, C, K>,
+) -> Result<(ModuleExec, BusLocks, ModuleAudit), Failure> {
+    perfy_win::privilege::remove_all_except(&[perfy_win::privilege::KEPT])
+        .map_err(|e| Failure::new(ReasonCode::NotSupported, 0, format!("privileges: {e}")))?;
+    let (lib_path, expected) = PAWNIO.lib(lib_dir);
+    let module = perfy_win::vendor::load(&lib_path, &expected)
+        .map_err(|e| Failure::new(refusal_reason(&e), 0, format!("{e}")))?;
+    let lib = crate::pawnio::PawnIoLib::new(module)
+        .map_err(|e| Failure::new(ReasonCode::NotSupported, 0, e))?;
+    let mut audit = ModuleAudit {
+        install_dir: install_dir.to_owned(),
+        lib_path,
+        modules_seen: 0,
+    };
+    audit.audit()?;
+    let _ = out.status(
+        State::Starting,
+        None,
+        0,
+        &format!(
+            "PawnIOLib loaded and audited ({} modules)",
+            audit.modules_seen
+        ),
+    );
+    let mut blobs = Vec::new();
+    // Only the modules that serve this CPU's vendor (AMDFamily17 on AuthenticAMD only, cpu-support.md §4.2); a
+    // module without a pin (IntelMSR until the gate) is never read or loaded.
+    for pin in modules_to_load(vendor) {
+        blobs.push((pin.module, read_module(modules_dir, pin)?));
+    }
+    let mut locks = BusLocks::production()
+        .map_err(|e| Failure::new(ReasonCode::NotPresent, 0, format!("bus mutex: {e}")))?;
+    let mut executors = Vec::new();
+    for (module, blob) in blobs {
+        let failure = match lib.open() {
+            Err(hr) => Some(Failure::new(
+                ReasonCode::NotSupported,
+                hr.code(),
+                format!("pawnio_open failed: HRESULT {:#010x}", hr.code()),
+            )),
+            Ok(mut executor) => {
+                // A wait that timed out is tried once more (DEC-118, BC-430); the load runs at most once. A
+                // module without a bus (IntelMSR) loads without a mutex.
+                let loaded = match module.bus() {
+                    Some(bus) => {
+                        with_bus_retried(&mut locks, out.clock, bus, |_| executor.load(&blob))
+                            .map_err(|c| format!("{bus:?} mutex: {c:?}"))
+                    }
+                    None => Ok(executor.load(&blob)),
+                };
+                // Kept also when its load failed, so that it closes under its mutex with the others (R1-F01).
+                executors.push((module, executor));
+                match loaded {
+                    Err(why) => Some(Failure::new(ReasonCode::Contended, 0, why)),
+                    Ok(Err(hr)) => Some(Failure::new(
+                        ReasonCode::NotSupported,
+                        hr.code(),
+                        format!(
+                            "pawnio_load of {module:?} failed: HRESULT {:#010x}",
+                            hr.code()
+                        ),
+                    )),
+                    Ok(Ok(())) => None,
+                }
+            }
+        };
+        if let Some(f) = failure {
+            close_executors(executors, &mut locks);
+            return Err(f);
+        }
+    }
+    Ok((ModuleExec { executors }, locks, audit))
+}
+
+/// The IntelMSR lane of this CPU: on `GenuineIntel` only (its CPUID leaf 6 bits and its cores in rank order), with
+/// the module's executor when `loaded` (never yet: IntelMSR has no pin). `None` on any other vendor.
+pub fn intel_lane(cpu: &perfy_win::cpu::CpuIdentity, loaded: bool) -> Option<IntelLane> {
+    Module::IntelMsr.serves(&cpu.vendor).then(|| {
+        IntelLane::new(
+            Box::new(intel_msr::ThreadPinning::default()),
+            intel_msr::IntelConfig::read(cpu.family, cpu.model),
+            loaded,
+        )
+    })
+}
+
+/// The pinned modules the helper reads and loads on a CPU of `vendor`: those that serve the vendor (AMDFamily17 on
+/// `AuthenticAMD` only); a module without a pin (IntelMSR until the gate) is never among them.
+pub fn modules_to_load(vendor: &str) -> Vec<&'static super::pins::ModulePin> {
+    PAWNIO
+        .modules
+        .iter()
+        .filter(|p| p.module.serves(vendor))
+        .collect()
+}
+
+/// The channel of a real helper process.
+struct PipeChannel(perfy_win::helper::ChildChannel);
+
+impl Channel for PipeChannel {
+    fn send(&mut self, record: &[u8]) -> Result<(), String> {
+        self.0.send(record).map_err(|e| e.to_string())
+    }
+
+    fn poll(&mut self) -> Result<Option<[u8; COMMAND_LEN]>, String> {
+        let mut buf = [0u8; COMMAND_LEN];
+        match self.0.poll_command(&mut buf).map_err(|e| e.to_string())? {
+            perfy_win::helper::Poll::Command => Ok(Some(buf)),
+            perfy_win::helper::Poll::Empty => Ok(None),
+            perfy_win::helper::Poll::Closed => Err("the broker closed the channel".to_owned()),
+        }
+    }
+}
+
+/// The folder of this executable, without a `\\?\` prefix.
+fn exe_dir() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.to_str()?;
+    Some(dir.strip_prefix("\\\\?\\").unwrap_or(dir).to_owned())
+}
+
+/// `perfy-broker --helper pawnio ...`: returns the process exit code.
+pub fn main(args: &[String]) -> u8 {
+    let Ok(channel) = perfy_win::helper::ChildChannel::from_environment() else {
+        eprintln!("perfy-broker --helper: started without the broker's channel");
+        return exit::USAGE;
+    };
+    let mut channel = PipeChannel(channel);
+    let clock = SystemClock;
+    let mut out = Out {
+        channel: &mut channel,
+        clock: &clock,
+        seq: 0,
+    };
+    let (lib_dir, modules_dir) = match parse_args(args) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = out.status(State::Unavailable, Some(ReasonCode::NotSupported), 0, &e);
+            return exit::USAGE;
+        }
+    };
+    let Some(install_dir) = exe_dir() else {
+        let _ = out.status(
+            State::Unavailable,
+            Some(ReasonCode::NotSupported),
+            0,
+            "no executable folder",
+        );
+        return exit::FAILED;
+    };
+    let cpu = perfy_win::cpu::identity();
+    let (exec, locks, mut audit) =
+        match load(&lib_dir, &modules_dir, &install_dir, &cpu.vendor, &mut out) {
+            Ok(parts) => parts,
+            Err(f) => {
+                let _ = out.failure(&f);
+                return exit::FAILED;
+            }
+        };
+    let seq = out.seq;
+    let loaded = exec.executors.iter().any(|(m, _)| *m == Module::IntelMsr);
+    let mut hw = Hardware::new(
+        exec,
+        locks,
+        Devices::new(&cpu.vendor, (cpu.family, cpu.model)),
+    );
+    if let Some(lane) = intel_lane(&cpu, loaded) {
+        hw = hw.with_intel(lane);
+    }
+    let code = run(&mut hw, &mut audit, &mut channel, &clock, seq);
+    // Each executor closes under its bus mutex (R1-F01), before PawnIOLib is freed (it lives in their `Rc`).
+    let Hardware {
+        exec, mut locks, ..
+    } = hw;
+    close_executors(exec.executors, &mut locks);
+    code
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[path = "pawnio_helper_tests.rs"]
+mod tests;

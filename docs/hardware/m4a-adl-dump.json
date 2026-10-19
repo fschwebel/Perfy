@@ -1,0 +1,246 @@
+{
+  "schema": "perfy-adl-dump/1",
+  "milestone": "M4a.7",
+  "file": {
+    "atiadlxx.dll": {
+      "ok": true,
+      "links": 2,
+      "other_names": [
+        "C:\\Windows\\System32\\DriverStore\\FileRepository\\u0212345.inf_amd64_1a2b3c4d5e6f7a8b\\B026470\\atiadlxx.dll"
+      ],
+      "version": "32.0.31041.3013",
+      "signature": "catalog",
+      "signer": "Microsoft Windows Hardware Compatibility Publisher"
+    }
+  },
+  "adl": {
+    "available": true,
+    "pmlog_query_exported": true,
+    "module_audits": [
+      {
+        "stage": "after-load",
+        "ok": true,
+        "modules": 39
+      },
+      {
+        "stage": "after-create",
+        "ok": true,
+        "modules": 41
+      },
+      {
+        "stage": "after-last-call",
+        "ok": true,
+        "modules": 41
+      }
+    ],
+    "gpus": [
+      {
+        "name": "AMD Radeon(TM) Graphics",
+        "hardware_id": "PCI\\VEN_1002&DEV_13C0&SUBSYS_7E491462&REV_C9",
+        "vendor_id": 1002,
+        "adapter_entries": 5,
+        "pmlog": {
+          "supported_count": 17,
+          "sensors": [
+            {
+              "code": 1,
+              "name": "CLK_GFXCLK",
+              "value": 600
+            },
+            {
+              "code": 2,
+              "name": "CLK_MEMCLK",
+              "value": 2400
+            },
+            {
+              "code": 3,
+              "name": "CLK_SOCCLK",
+              "value": 1200
+            },
+            {
+              "code": 7,
+              "name": "CLK_VCNCLK",
+              "value": 100
+            },
+            {
+              "code": 16,
+              "name": "SOC_VOLTAGE",
+              "value": 1015
+            },
+            {
+              "code": 17,
+              "name": "SOC_POWER",
+              "value": 10
+            },
+            {
+              "code": 18,
+              "name": "SOC_CURRENT",
+              "value": 10
+            },
+            {
+              "code": 19,
+              "name": "INFO_ACTIVITY_GFX",
+              "value": 0
+            },
+            {
+              "code": 21,
+              "name": "GFX_VOLTAGE",
+              "value": 1350
+            },
+            {
+              "code": 23,
+              "name": "ASIC_POWER",
+              "value": 79
+            },
+            {
+              "code": 28,
+              "name": "TEMPERATURE_GFX",
+              "value": 47
+            },
+            {
+              "code": 29,
+              "name": "TEMPERATURE_SOC",
+              "value": 52
+            },
+            {
+              "code": 30,
+              "name": "GFX_POWER",
+              "value": 52
+            },
+            {
+              "code": 31,
+              "name": "GFX_CURRENT",
+              "value": 39
+            },
+            {
+              "code": 35,
+              "name": "THROTTLER_STATUS",
+              "value": 0
+            },
+            {
+              "code": 40,
+              "name": "BUS_SPEED",
+              "value": 3
+            },
+            {
+              "code": 41,
+              "name": "BUS_LANES",
+              "value": 16
+            }
+          ]
+        }
+      },
+      {
+        "name": "AMD Radeon RX 9070",
+        "hardware_id": "PCI\\VEN_1002&DEV_7550&SUBSYS_05721043&REV_C0",
+        "vendor_id": 1002,
+        "adapter_entries": 5,
+        "pmlog": {
+          "supported_count": 20,
+          "sensors": [
+            {
+              "code": 1,
+              "name": "CLK_GFXCLK",
+              "value": 0
+            },
+            {
+              "code": 2,
+              "name": "CLK_MEMCLK",
+              "value": 55
+            },
+            {
+              "code": 8,
+              "name": "TEMPERATURE_EDGE",
+              "value": 31
+            },
+            {
+              "code": 9,
+              "name": "TEMPERATURE_MEM",
+              "value": 56
+            },
+            {
+              "code": 14,
+              "name": "FAN_RPM",
+              "value": 0
+            },
+            {
+              "code": 15,
+              "name": "FAN_PERCENTAGE",
+              "value": 0
+            },
+            {
+              "code": 19,
+              "name": "INFO_ACTIVITY_GFX",
+              "value": 0
+            },
+            {
+              "code": 20,
+              "name": "INFO_ACTIVITY_MEM",
+              "value": 1
+            },
+            {
+              "code": 21,
+              "name": "GFX_VOLTAGE",
+              "value": 39
+            },
+            {
+              "code": 27,
+              "name": "TEMPERATURE_HOTSPOT",
+              "value": 35
+            },
+            {
+              "code": 38,
+              "name": "SMART_POWERSHIFT_CPU",
+              "value": 0
+            },
+            {
+              "code": 39,
+              "name": "SMART_POWERSHIFT_DGPU",
+              "value": 0
+            },
+            {
+              "code": 40,
+              "name": "BUS_SPEED",
+              "value": 4
+            },
+            {
+              "code": 41,
+              "name": "BUS_LANES",
+              "value": 16
+            },
+            {
+              "code": 46,
+              "name": "SSPAIRED_ASICPOWER",
+              "value": 0
+            },
+            {
+              "code": 47,
+              "name": "SSTOTAL_POWERLIMIT",
+              "value": 0
+            },
+            {
+              "code": 48,
+              "name": "SSAPU_POWERLIMIT",
+              "value": 0
+            },
+            {
+              "code": 49,
+              "name": "SSDGPU_POWERLIMIT",
+              "value": 0
+            },
+            {
+              "code": 58,
+              "name": "BUS_CURR_MAX_SPEED",
+              "value": 5
+            },
+            {
+              "code": 73,
+              "name": "BOARD_POWER",
+              "value": 13
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

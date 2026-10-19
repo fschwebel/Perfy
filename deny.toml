@@ -1,0 +1,293 @@
+# cargo-deny policy (see docs/security/dependencies.md). The [bans] allow-list is the source of truth for
+# third-party crates: anything not listed fails. Add a crate only after the full dependency policy
+# (justification, cargo-vet certification, 14-day cooldown).
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+# The per-commit gate runs offline (--frozen); the database is refreshed with `cargo deny fetch` at
+# sub-milestone ends and gates. Fail once the local copy is older than 30 days.
+maximum-db-staleness = "P30D"
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+]
+confidence-threshold = 0.93
+# The allow-list covers future crates too; do not warn about licences not used yet.
+unused-allowed-license = "allow"
+# Crate-scoped exceptions (DEC-59), UI only: BSL-1.0 for clipboard-win and error-code (clipboard support of
+# egui-winit through arboard), OFL-1.1 and Ubuntu-font-1.0 for epaint_default_fonts (egui's default fonts).
+exceptions = [
+    { crate = "clipboard-win@=5.4.1", allow = ["BSL-1.0"] },
+    { crate = "error-code@=3.4.0", allow = ["BSL-1.0"] },
+    { crate = "epaint_default_fonts@=0.36.2", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+]
+
+[licenses.private]
+# First-party crates are publish = false; their licence is chosen at publication time.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+# True allow-list: every crate in the graph must be listed, first-party members included. An empty list would
+# disable the check (cargo-deny treats `allow = []` as "allow everything"), so the members are always listed.
+# Third-party crates are added through the dependency policy, each with its reason.
+allow = [
+    { name = "perfy", reason = "first-party workspace member" },
+    { name = "perfy-agent", reason = "first-party workspace member" },
+    { name = "perfy-analyze", reason = "first-party workspace member" },
+    { name = "perfy-broker", reason = "first-party workspace member" },
+    { name = "perfy-collect", reason = "first-party workspace member" },
+    { name = "perfy-collector", reason = "first-party workspace member" },
+    { name = "perfy-elevated-tests", reason = "first-party workspace member" },
+    { name = "perfy-gpu-amd", reason = "first-party workspace member" },
+    { name = "perfy-gpu-nvidia", reason = "first-party workspace member" },
+    { name = "perfy-ipc", reason = "first-party workspace member" },
+    { name = "perfy-model", reason = "first-party workspace member" },
+    { name = "perfy-probe", reason = "first-party workspace member" },
+    { name = "perfy-replay", reason = "first-party workspace member" },
+    { name = "perfy-store", reason = "first-party workspace member" },
+    { name = "perfy-testkit", reason = "first-party workspace member" },
+    { name = "perfy-win", reason = "first-party workspace member" },
+    { name = "perfy-wire", reason = "first-party workspace member" },
+    { name = "xtask", reason = "first-party workspace member" },
+    # Third-party crates, each at its exact version (docs/security/dependencies.md section 10; the UI stack of
+    # M5.0.2 in section 10.8). Reason: where the crate is compiled, its build-time role, its certification.
+    { crate = "rusqlite@=0.40.2", reason = "SQLite access for the collector store; own audit (M1a.12)" },
+    { crate = "libsqlite3-sys@=0.38.2", reason = "bundled SQLite 3.53.2, byte-identical to sqlite.org; own audit of the Rust code and build script" },
+    { crate = "bitflags@=2.13.2", reason = "rusqlite and egui dependency; imported audits to 2.11.1 plus own delta audit 2.11.1 -> 2.13.2 (M5.0.1)" },
+    { crate = "smallvec@=1.15.2", reason = "rusqlite dependency; imported audits" },
+    { crate = "fallible-iterator@=0.3.0", reason = "rusqlite dependency; imported audits" },
+    { crate = "fallible-streaming-iterator@=0.1.9", reason = "rusqlite dependency; imported audits" },
+    { crate = "cc@=1.4.7", reason = "build time: compiles the bundled SQLite; trusted publisher github:rust-lang/cc-rs" },
+    { crate = "find-msvc-tools@=0.1.13", reason = "build time: locates MSVC for cc; trusted publisher github:rust-lang/cc-rs" },
+    { crate = "shlex@=2.0.1", reason = "build time: cc dependency; imported audits" },
+    { crate = "pkg-config@=0.3.32", reason = "build time: libsqlite3-sys build dependency, not used with the bundled feature; imported audits" },
+    { crate = "vcpkg@=0.2.15", reason = "build time: libsqlite3-sys build dependency, not used with the bundled feature; imported audits" },
+    { crate = "windows-sys@=0.61.2", reason = "Win32 bindings for perfy-win; trusted publisher kennykerr" },
+    { crate = "windows-link@=0.2.1", reason = "raw-dylib link macro used by windows-sys; trusted publisher kennykerr" },
+    { crate = "amd-adlx@=0.1.0", reason = "perfy-agent.exe through perfy-gpu-amd (types and vtables only, AdlxHelper never referenced); git rev 6c16577f11aff8e8f9f349ee4dc725a8a681b51c; own full audit (M4a.0)" },
+    { crate = "accesskit@=0.24.1", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "accesskit_consumer@=0.35.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "accesskit_windows@=0.32.1", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "accesskit_winit@=0.32.2", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "adler2@=2.0.1", reason = "perfy.exe; imported (bytecode-alliance, mozilla)" },
+    { crate = "ahash@=0.8.12", reason = "perfy.exe, build script; own full audit" },
+    { crate = "arboard@=3.6.1", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "arrayvec@=0.7.6", reason = "perfy.exe; imported (google)" },
+    { crate = "autocfg@=1.5.0", reason = "perfy.exe, build time; imported (google, zcash)" },
+    { crate = "bytemuck@=1.25.2", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "bytemuck_derive@=1.10.2", reason = "perfy.exe, proc-macro; imported to 1.9.3 (google, mozilla) + own delta 1.9.3 -> 1.10.2" },
+    { crate = "byteorder-lite@=0.1.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "cfg-if@=1.0.4", reason = "perfy.exe, build time; imported (bytecode-alliance, isrg)" },
+    { crate = "cfg_aliases@=0.2.2", reason = "perfy.exe, build time; imported (embark-studios, mozilla)" },
+    { crate = "clipboard-win@=5.4.1", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "color@=0.3.3", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "crc32fast@=1.4.2", reason = "perfy.exe; imported (google)" },
+    { crate = "cursor-icon@=1.2.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "document-features@=0.2.12", reason = "perfy.exe, proc-macro; imported (mozilla, zcash)" },
+    { crate = "dpi@=0.1.2", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "ecolor@=0.36.2", reason = "perfy.exe; trusted publisher rerunio" },
+    { crate = "eframe@=0.36.2", reason = "perfy.exe; trusted publisher rerunio" },
+    { crate = "egui@=0.36.2", reason = "perfy.exe; trusted publisher rerunio" },
+    { crate = "egui-winit@=0.36.2", reason = "perfy.exe; trusted publisher rerunio" },
+    { crate = "egui_glow@=0.36.2", reason = "perfy.exe; trusted publisher rerunio" },
+    { crate = "egui_kittest@=0.36.2", reason = "perfy UI tests (dev-only), dev only; trusted publisher rerunio" },
+    { crate = "egui_plot@=0.37.0", reason = "perfy.exe; trusted publisher rerunio" },
+    { crate = "either@=1.16.0", reason = "perfy.exe; imported (google, mozilla)" },
+    { crate = "emath@=0.36.2", reason = "perfy.exe; trusted publisher rerunio" },
+    { crate = "epaint@=0.36.2", reason = "perfy.exe; trusted publisher rerunio" },
+    { crate = "epaint_default_fonts@=0.36.2", reason = "perfy.exe; trusted publisher rerunio" },
+    { crate = "error-code@=3.4.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "euclid@=0.22.14", reason = "perfy.exe; imported (mozilla wildcard)" },
+    { crate = "fax@=0.2.7", reason = "cargo-vet graph only, not compiled for Windows; exemption (safe-to-deploy)" },
+    { crate = "fdeflate@=0.3.7", reason = "perfy.exe; imported (google)" },
+    { crate = "fearless_simd@=0.4.1", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "flate2@=1.1.5", reason = "perfy.exe; imported (bytecode-alliance, google, zcash)" },
+    { crate = "foldhash@=0.2.0", reason = "perfy.exe; imported (bytecode-alliance, google, mozilla)" },
+    { crate = "font-types@=0.12.5", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "getrandom@=0.3.4", reason = "cargo-vet graph only, not compiled for Windows, build script, build time; own full audit" },
+    { crate = "gl_generator@=0.14.0", reason = "perfy.exe, build time; own full audit" },
+    { crate = "glifo@=0.2.0", reason = "cargo-vet graph only, not compiled for Windows; exemption (safe-to-deploy)" },
+    { crate = "glow@=0.17.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "glutin@=0.32.3", reason = "perfy.exe, build script; own full audit" },
+    { crate = "glutin-winit@=0.5.0", reason = "perfy.exe, build script; own full audit" },
+    { crate = "glutin_egl_sys@=0.7.1", reason = "perfy.exe, build script; own full audit" },
+    { crate = "glutin_wgl_sys@=0.6.1", reason = "perfy.exe, build script; own full audit" },
+    { crate = "guillotiere@=0.7.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "half@=2.5.0", reason = "cargo-vet graph only, not compiled for Windows; imported (mozilla)" },
+    { crate = "harfrust@=0.12.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "hashbrown@=0.16.1", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "hashbrown@=0.17.1", reason = "perfy.exe; imported (mozilla)" },
+    { crate = "image@=0.25.10", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "itertools@=0.15.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "jobserver@=0.1.34", reason = "cargo-vet graph only, not compiled for Windows, build time; own full audit" },
+    { crate = "khronos_api@=3.1.0", reason = "perfy.exe, build script, build time; own full audit" },
+    { crate = "kittest@=0.4.0", reason = "perfy UI tests (dev-only), dev only; trusted publisher rerunio" },
+    { crate = "kurbo@=0.13.1", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "libloading@=0.8.9", reason = "perfy.exe; own full audit" },
+    { crate = "linebender_resource_handle@=0.1.1", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "litrs@=1.0.0", reason = "perfy.exe, build time; imported to 0.4.1 (mozilla) + own delta 0.4.1 -> 1.0.0" },
+    { crate = "lock_api@=0.4.14", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "log@=0.4.33", reason = "perfy.exe, build time; imported to 0.4.29 (google, mozilla) + own delta 0.4.29 -> 0.4.33" },
+    { crate = "memchr@=2.7.5", reason = "cargo-vet graph only, not compiled for Windows, dev only; imported (google, zcash)" },
+    { crate = "miniz_oxide@=0.8.9", reason = "perfy.exe; imported (bytecode-alliance)" },
+    { crate = "moxcms@=0.8.1", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "nohash-hasher@=0.2.0", reason = "perfy.exe; imported (embark-studios)" },
+    { crate = "num-traits@=0.2.19", reason = "perfy.exe, build script; imported (bytecode-alliance)" },
+    { crate = "once_cell@=1.21.4", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "parking_lot@=0.12.5", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "parking_lot_core@=0.9.12", reason = "perfy.exe, build script; own full audit" },
+    { crate = "peniko@=0.6.1", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "pin-project-lite@=0.2.16", reason = "perfy.exe; imported (bytecode-alliance, google, mozilla)" },
+    { crate = "png@=0.18.1", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "polycool@=0.4.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "proc-macro2@=1.0.106", reason = "perfy.exe, build script, build time; trusted publisher dtolnay" },
+    { crate = "profiling@=1.0.18", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "pxfm@=0.1.30", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "quick-error@=2.0.1", reason = "cargo-vet graph only, not compiled for Windows; exemption (safe-to-deploy)" },
+    { crate = "quote@=1.0.47", reason = "perfy.exe, build script, build time; trusted publisher dtolnay" },
+    { crate = "raw-window-handle@=0.6.2", reason = "perfy.exe; imported (mozilla)" },
+    { crate = "read-fonts@=0.41.0", reason = "perfy.exe; imported (google, mozilla)" },
+    { crate = "scopeguard@=1.2.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "self_cell@=1.3.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "serde@=1.0.228", reason = "perfy UI tests (dev-only), build script; imported (google, isrg, mozilla)" },
+    { crate = "serde_core@=1.0.228", reason = "perfy UI tests (dev-only), build script; imported (isrg, mozilla)" },
+    { crate = "serde_derive@=1.0.228", reason = "perfy UI tests (dev-only), proc-macro; imported (google, isrg, mozilla)" },
+    { crate = "serde_spanned@=1.1.1", reason = "perfy UI tests (dev-only), dev only; imported (mozilla)" },
+    { crate = "simd-adler32@=0.3.7", reason = "perfy.exe; imported (google)" },
+    { crate = "skrifa@=0.44.0", reason = "perfy.exe; imported (google, mozilla)" },
+    { crate = "smol_str@=0.2.2", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "static_assertions@=1.1.0", reason = "perfy.exe; imported (bytecode-alliance)" },
+    { crate = "syn@=2.0.119", reason = "perfy.exe, build time; trusted publisher dtolnay" },
+    { crate = "syn@=3.0.6", reason = "perfy.exe, build time; trusted publisher dtolnay" },
+    { crate = "thiserror@=2.0.20", reason = "perfy.exe, build script; trusted publisher dtolnay" },
+    { crate = "thiserror-impl@=2.0.20", reason = "perfy.exe, proc-macro; trusted publisher dtolnay" },
+    { crate = "tiff@=0.11.3", reason = "cargo-vet graph only, not compiled for Windows; exemption (safe-to-deploy)" },
+    { crate = "toml@=1.1.6+spec-1.1.0", reason = "perfy UI tests (dev-only), dev only; exemption (safe-to-run)" },
+    { crate = "toml_datetime@=1.1.1+spec-1.1.0", reason = "perfy UI tests (dev-only), dev only; imported (mozilla)" },
+    { crate = "toml_parser@=1.1.3+spec-1.1.0", reason = "perfy UI tests (dev-only), dev only; exemption (safe-to-run)" },
+    { crate = "tracing@=0.1.41", reason = "perfy.exe; imported (mozilla)" },
+    { crate = "tracing-attributes@=0.1.30", reason = "cargo-vet graph only, not compiled for Windows, proc-macro; imported (bytecode-alliance, mozilla)" },
+    { crate = "tracing-core@=0.1.34", reason = "perfy.exe; imported (bytecode-alliance, mozilla)" },
+    { crate = "unicode-general-category@=1.1.0", reason = "perfy.exe, build script; own full audit" },
+    { crate = "unicode-ident@=1.0.18", reason = "perfy.exe, build time; trusted publisher dtolnay" },
+    { crate = "unicode-segmentation@=1.13.3", reason = "perfy.exe; imported (mozilla wildcard)" },
+    { crate = "uuid@=1.26.1", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "vello_common@=0.1.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "vello_cpu@=0.1.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "version_check@=0.9.4", reason = "perfy.exe, build time; imported (google)" },
+    { crate = "web-time@=1.1.0", reason = "perfy.exe; exemption (safe-to-deploy)" },
+    { crate = "weezl@=0.1.12", reason = "cargo-vet graph only, not compiled for Windows; exemption (safe-to-deploy)" },
+    { crate = "windows@=0.62.2", reason = "perfy.exe; trusted publisher kennykerr" },
+    { crate = "windows-collections@=0.3.2", reason = "perfy.exe; trusted publisher kennykerr" },
+    { crate = "windows-core@=0.62.2", reason = "perfy.exe; trusted publisher kennykerr" },
+    { crate = "windows-future@=0.3.2", reason = "perfy.exe; trusted publisher kennykerr" },
+    { crate = "windows-implement@=0.60.2", reason = "perfy.exe, proc-macro; trusted publisher kennykerr" },
+    { crate = "windows-interface@=0.59.3", reason = "perfy.exe, proc-macro; trusted publisher kennykerr" },
+    { crate = "windows-numerics@=0.3.1", reason = "perfy.exe; trusted publisher kennykerr" },
+    { crate = "windows-result@=0.4.1", reason = "perfy.exe; trusted publisher kennykerr" },
+    { crate = "windows-strings@=0.5.1", reason = "perfy.exe; trusted publisher kennykerr" },
+    { crate = "windows-sys@=0.52.0", reason = "perfy.exe; trusted publisher kennykerr" },
+    { crate = "windows-sys@=0.60.2", reason = "perfy.exe; trusted publisher kennykerr" },
+    { crate = "windows-targets@=0.52.6", reason = "perfy.exe; trusted publisher kennykerr" },
+    { crate = "windows-targets@=0.53.5", reason = "perfy.exe; trusted publisher kennykerr" },
+    { crate = "windows-threading@=0.2.1", reason = "perfy.exe; trusted publisher kennykerr" },
+    { crate = "windows_x86_64_msvc@=0.52.6", reason = "perfy.exe, build script; trusted publisher kennykerr" },
+    { crate = "windows_x86_64_msvc@=0.53.1", reason = "perfy.exe, build script; trusted publisher kennykerr" },
+    { crate = "winit@=0.30.13", reason = "perfy.exe, build script; own full audit" },
+    { crate = "winnow@=1.0.4", reason = "perfy UI tests (dev-only), dev only; exemption (safe-to-run)" },
+    { crate = "xml-rs@=0.8.29", reason = "perfy.exe, build time; own full audit" },
+    { crate = "zerocopy@=0.8.27", reason = "perfy.exe, build script; imported (mozilla)" },
+    { crate = "zune-core@=0.5.3", reason = "cargo-vet graph only, not compiled for Windows; exemption (safe-to-deploy)" },
+    { crate = "zune-jpeg@=0.5.15", reason = "cargo-vet graph only, not compiled for Windows; exemption (safe-to-deploy)" },
+]
+deny = [
+    { name = "reqwest", reason = "Perfy has no network access by design" },
+    { name = "hyper", reason = "Perfy has no network access by design" },
+    { name = "ureq", reason = "Perfy has no network access by design" },
+    { name = "isahc", reason = "Perfy has no network access by design" },
+    { name = "curl", reason = "Perfy has no network access by design" },
+    { name = "native-tls", reason = "Perfy has no network access by design" },
+    { name = "rustls", reason = "Perfy has no network access by design" },
+    { name = "tungstenite", reason = "Perfy has no network access by design" },
+    { name = "tokio", reason = "Perfy has no network access by design" },
+    { name = "mio", reason = "Perfy has no network access by design" },
+    { name = "socket2", reason = "Perfy has no network access by design" },
+    { name = "h2", reason = "Perfy has no network access by design" },
+    { name = "openssl", reason = "Perfy has no network access by design" },
+    { name = "openssl-sys", reason = "Perfy has no network access by design" },
+    { name = "curl-sys", reason = "Perfy has no network access by design" },
+    { name = "duckdb", reason = "rejected storage engine (concurrency, C++ build)" },
+    { name = "bincode", reason = "unmaintained (RUSTSEC-2025-0141)" },
+]
+
+[bans.build]
+# Only these crates may run build scripts; third-party entries are added through the dependency policy.
+allow-build-scripts = [
+    { name = "perfy-collector" },
+    { name = "perfy-broker" },
+    { name = "perfy-agent" },
+    { name = "perfy" },
+    { name = "perfy-probe" },
+    # Compiles the bundled SQLite with cc (own audit of the build script).
+    { crate = "libsqlite3-sys@=0.38.2" },
+    # UI tree (perfy.exe only, M5.0.2; docs/security/dependencies.md section 10.5). Each one is certified
+    # safe-to-deploy (imported audit, trusted publisher or own audit); none is exempted.
+    { crate = "ahash@=0.8.12" },
+    { crate = "glutin@=0.32.3" },
+    { crate = "glutin-winit@=0.5.0" },
+    { crate = "glutin_egl_sys@=0.7.1" },
+    { crate = "glutin_wgl_sys@=0.6.1" },
+    { crate = "khronos_api@=3.1.0" },
+    { crate = "num-traits@=0.2.19" },
+    { crate = "parking_lot_core@=0.9.12" },
+    { crate = "proc-macro2@=1.0.106" },
+    { crate = "quote@=1.0.47" },
+    { crate = "serde@=1.0.228" },
+    { crate = "serde_core@=1.0.228" },
+    { crate = "thiserror@=2.0.20" },
+    { crate = "unicode-general-category@=1.1.0" },
+    { crate = "windows_x86_64_msvc@=0.52.6" },
+    { crate = "windows_x86_64_msvc@=0.53.1" },
+    { crate = "winit@=0.30.13" },
+    { crate = "zerocopy@=0.8.27" },
+]
+executables = "deny"
+include-archives = true
+
+# The only prebuilt archives accepted: the windows-rs import libraries of the UI tree (perfy.exe only). Checked
+# on 2026-10-04 (M5.0.2): x86-64 COFF archives of short import members plus import-descriptor objects whose only
+# sections are .idata$2-6 and .debug$S (no code section). The privileged binaries use windows-link (raw-dylib).
+[[bans.build.bypass]]
+crate = "windows_x86_64_msvc@0.52.6"
+allow = [
+    { path = "lib/windows.0.52.0.lib", checksum = "24d8cbc445955b0d48041948a3c71ce2cddb948c089b25ec7106fadd9f3efde0" },
+]
+
+[[bans.build.bypass]]
+crate = "windows_x86_64_msvc@0.53.1"
+allow = [
+    { path = "lib/windows.0.53.0.lib", checksum = "34b8a86432177dc82c1fe0d34a941502e27a3b3f36bd7e54d6b96a70530bb285" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# The ADLX repository only (amd-adlx, pinned to a full commit SHA in the root Cargo.toml; M4a.0).
+allow-git = ["https://github.com/GPUOpen-LibrariesAndSDKs/ADLX"]

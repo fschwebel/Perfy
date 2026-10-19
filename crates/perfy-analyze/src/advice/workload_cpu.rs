@@ -1,0 +1,779 @@
+//! The CPU-family telemetry rules and wording of cpu-support.md §7.3 (CS-C4, CS-C5): GAME.ecores, X.power and
+//! X.vrm, and the family texts that GAME.cpu1t, BUILD.cpu and X.cooling add. A child of `workload_rules`, so that
+//! each rule there calls one function here and the shared rule code stays small.
+//!
+//! The family comes from the inventory (`cpu.vendor`, else the name; the CPU facts table, [`crate::advice::cpus`]).
+//! Placement on E-cores or across CCDs is inferred from the load of each core group (§7.1): no text says that Perfy
+//! saw the scheduler's decision.
+
+use super::super::cpu_rules::{is_efficiency_mode, is_power_saver};
+use super::super::cpus::{CpuMatch, CpuSpec, CpuVendor, Power, VCache};
+use super::super::inputs::PowerLimitSummary;
+use super::super::rules::{cpu_row, cpu_vendor};
+use super::*;
+
+/// GAME.ecores: `ecore_misplaced` share of GAME seconds (cpu-support.md §7.3: ≥ 5 %) [P].
+pub const ECORE_SHARE: f64 = 0.05;
+/// X.power: power-limit share of CPU-bound (CPU_ALL ON) time (§7.3: ≥ 20 %) [P].
+pub const POWER_SHARE: f64 = 0.20;
+/// X.power: share of its inferred seconds with a temperature reading for the inferred limit to be named a power limit
+/// (N3A-F03) [P].
+pub const TEMPERATURE_READ_SHARE: f64 = 0.9;
+/// N3V-F06: the confidence of an X.power item whose cause Perfy cannot tell (power or temperature) at most: just below
+/// the Medium threshold, so its class and its score are a Low item's.
+const LOW_CAP: f64 = crate::label::MEDIUM - 0.01;
+/// X.vrm: `prochot` seconds over the window (§7.3: ≥ 60 s) [P].
+pub const PROCHOT_SECONDS: u64 = 60;
+/// X.vrm: days with `prochot` seconds for normal advice (§7.3: ≥ 2) [P].
+pub const PROCHOT_DAYS: usize = 2;
+
+/// The GAME.cpu1t step on a hybrid processor whose game also ran on the E-cores.
+pub const ECORES_FIRST: &str = "See Game threads ran on the E-cores first: on an E-core the main thread runs at a \
+     lower clock.";
+
+/// Whether the processor has P-cores and E-cores: `cpu.hybrid`, else the group kinds, else the CPU facts table.
+fn hybrid(inv: Inv<'_>) -> bool {
+    match inv.get("cpu.hybrid").map(str::trim) {
+        Some(v) => v == "yes",
+        None => {
+            let kinds = inv
+                .keys_with_prefix("cpu.pkg")
+                .into_iter()
+                .filter(|k| k.ends_with(".kind"))
+                .any(|k| matches!(inv.get(k).map(str::trim), Some("p_cores" | "e_cluster")));
+            kinds || cpu_row(inv).is_some_and(|m| m.spec.hybrid())
+        }
+    }
+}
+
+/// The memory profile's name on the platform (CS-C6, #113): XMP on Intel, EXPO on AM5, XMP or DOCP on AM4; `None`
+/// when the inventory tells neither ([`super::super::rules::memory_profile`]).
+pub(super) fn profile_name(ctx: &Ctx<'_>) -> Option<&'static str> {
+    super::super::rules::memory_profile(ctx.inv()).map(super::super::rules::MemoryProfile::name)
+}
+
+// --- GAME.ecores ------------------------------------------------------------------------------------------
+
+/// GAME.ecores (CS-C4): the game's busy threads ran on the E-cores while the P-cores were mostly idle.
+pub(super) fn game_ecores(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
+    let w = Workload::Game;
+    let share = a.share(a.tag_seconds(Tag::EcoreMisplaced));
+    if share < ECORE_SHARE {
+        return;
+    }
+    let inv = ctx.inv();
+    let mut item = TelemetryItem::new(
+        RuleKey::GameEcores,
+        Some(w),
+        share,
+        format!(
+            "In {} of {}, the game's busy threads ran on the E-cores while the P-cores were mostly idle: E-cores \
+             run at a lower clock and do less work per clock, so frames took longer in those moments.",
+            words::pct(share),
+            words::time_of(w, a.seconds, a.days.len())
+        ),
+    );
+    item.evidence.push(ev(
+        "label.tags",
+        format!(
+            "game threads on the E-cores with the P-cores mostly idle {} of gaming time (inferred from the load of \
+             each core group)",
+            words::pct(share)
+        ),
+    ));
+    let game_mode = inv.get("game_mode").map(str::trim);
+    let plan = inv.get("power.plan");
+    let plan_guid = inv.get("power.plan_guid");
+    let mode = inv.get("power.mode");
+    for (key, value) in [
+        ("game_mode", game_mode),
+        ("power.plan", plan),
+        ("power.mode", mode),
+    ] {
+        if let Some(v) = value {
+            item.evidence.push(Evidence::inventory(key, v));
+        }
+    }
+    item.actions.push(
+        "Keep the game in the foreground while playing: Windows gives the P-cores to the foreground window, and a \
+         game behind another window, Perfy's included, can move to the E-cores. Put Perfy on another screen."
+            .to_owned(),
+    );
+    if game_mode == Some("off") {
+        item.actions
+            .push("Turn Game Mode on in Settings, Gaming, Game Mode.".to_owned());
+    }
+    let games = ctx
+        .inputs
+        .history
+        .and_then(|h| h.game_listed.as_deref())
+        .unwrap_or(&[]);
+    match listed_verdict(games) {
+        Listed::No => item.actions.push(
+            "In Xbox Game Bar (Win+G, Settings), tick \"Remember this is a game\" while the game runs: Windows \
+             does not list it as a game."
+                .to_owned(),
+        ),
+        Listed::Unknown => item.actions.push(
+            "Check in Xbox Game Bar (Win+G, Settings) that \"Remember this is a game\" is ticked while the game \
+             runs."
+                .to_owned(),
+        ),
+        Listed::Yes => {}
+    }
+    let saver = plan.is_some_and(is_power_saver) || plan_guid.is_some_and(is_power_saver);
+    if saver || mode.is_some_and(is_efficiency_mode) {
+        item.actions.push(
+            "Use the Balanced power plan, and a power mode other than Best power efficiency (Settings, System, \
+             Power & battery)."
+                .to_owned(),
+        );
+    }
+    item.ceiling = Some(
+        "Moving the game back to the P-cores can speed up those moments by up to the speed difference of the two \
+         core types; the rest of the gaming time does not change."
+            .to_owned(),
+    );
+    item.notes.push(
+        "Some boards can turn the E-cores off; this lowers the speed of builds and other multithreaded work, and \
+         Perfy does not advise it."
+            .to_owned(),
+    );
+    out.push(finish(
+        item,
+        ctx.severity(Some(w), ResourceKind::Cpu1T),
+        a.confidence(),
+        true,
+        met,
+    ));
+}
+
+// --- GAME.cpu1t and BUILD.cpu family wording --------------------------------------------------------------
+
+/// GAME.cpu1t on a processor without a V-Cache CCD (CS-C5): the E-core step first on a hybrid part whose game also
+/// ran on the E-cores, and the CCD-split note on an AMD part with two CCDs and no V-Cache.
+pub(super) fn cpu1t_family(ctx: &Ctx<'_>, a: &Agg, item: &mut TelemetryItem) {
+    let inv = ctx.inv();
+    let ecores = a.share(a.tag_seconds(Tag::EcoreMisplaced));
+    if ecores >= ECORE_SHARE && hybrid(inv) {
+        item.actions.insert(0, ECORES_FIRST.to_owned());
+    }
+    let split = a.share(a.tag_seconds(Tag::CcdSplitGame));
+    if split > 0.0 && cpu_vendor(inv) != Some(CpuVendor::Intel) {
+        item.evidence.push(ev(
+            "label.tags",
+            format!(
+                "the game's threads on both CCDs {} of gaming time (inferred from the load of each CCD)",
+                words::pct(split)
+            ),
+        ));
+        item.notes.push(format!(
+            "In {} of the gaming time the game's threads ran on both CCDs: threads on different CCDs exchange data \
+             through the I/O die, which is slower than within one CCD. Windows and the AMD chipset driver usually \
+             keep a game on the first CCD; nothing to set in Perfy. Confidence low: inferred from the load of each \
+             CCD.",
+            words::pct(split)
+        ));
+    }
+}
+
+/// BUILD.cpu without a CPU line-up fact (CS-F03, N3A-F04): the purchase category of the processor's family, never a
+/// model, and only when the CPU facts table lists a processor of the same vendor with more cores for the same
+/// socket. Otherwise a note says that the processor has the most cores of its socket, that the table does not list
+/// it (its socket is then unknown), or that it is a server processor (cpu-support.md §1.1), and no CPU purchase is
+/// given. Nothing without a vendor.
+pub(super) fn build_purchase(ctx: &Ctx<'_>, item: &mut TelemetryItem) {
+    let inv = ctx.inv();
+    let Some(vendor) = cpu_vendor(inv) else {
+        return;
+    };
+    let Some(m) = cpu_row(inv) else {
+        item.notes.push(
+            "Perfy's table of processors does not list this one, so it cannot tell whether a processor with more \
+             cores fits this board: no CPU purchase is advised from this data."
+                .to_owned(),
+        );
+        return;
+    };
+    let socket = m.spec.socket.name();
+    item.sources.push(format!(
+        "fact cpu {}: {}",
+        m.name(),
+        m.spec.provenance.text()
+    ));
+    if m.spec.server() {
+        // CPU-SUPPORT (2026-11-09): the table lists server processors for their figures, not their line-ups, and a
+        // server is often a virtual machine, whose processor count is a setting of the machine, not of the model.
+        item.notes.push(format!(
+            "The {} is a server processor: Perfy's table of processors lists it for its figures, not for a \
+             purchase, so no CPU purchase is advised. On a virtual machine, the number of processors is set by the \
+             virtual machine's size.",
+            m.name()
+        ));
+        return;
+    }
+    let larger: Vec<&CpuSpec> = m.spec.larger_on_socket().collect();
+    if larger.is_empty() {
+        // N3V-F03: the basis is Perfy's compiled table (offline knowledge), not every processor that exists.
+        item.notes.push(format!(
+            "Perfy's table of processors lists none with more cores than the {} for its socket ({socket}), so no CPU \
+             purchase is advised.",
+            m.name()
+        ));
+        return;
+    }
+    let text = if vendor == CpuVendor::Intel && larger.iter().any(|s| s.hybrid()) {
+        format!(
+            "a processor with more cores for the same socket ({socket}; E-cores also speed up builds)"
+        )
+    } else {
+        format!("a processor with more cores for the same socket ({socket})")
+    };
+    item.purchase = Some(Purchase {
+        text,
+        cost: Cost::High,
+        status: PurchaseStatus::AfterFreeFixes,
+    });
+}
+
+// --- X.cooling family wording -----------------------------------------------------------------------------
+
+/// X.cooling's family notes (CS-C5): the designed limit of a Zen 4 or Zen 5 part without V-Cache, and Intel's
+/// TjMax and power limits. Nothing for other processors (this machine's X3D texts are unchanged).
+pub(super) fn cooling_notes(ctx: &Ctx<'_>) -> Vec<String> {
+    let inv = ctx.inv();
+    let row = cpu_row(inv);
+    let mut out = Vec::new();
+    match cpu_vendor(inv) {
+        Some(CpuVendor::Amd) => {
+            let boosts_to_limit = |g: &str| g.starts_with("Zen 4") || g.starts_with("Zen 5");
+            if let Some(m) =
+                row.filter(|m| m.spec.vcache == VCache::None && boosts_to_limit(m.spec.generation))
+                && let Some(tj) = m.spec.tjmax_c
+            {
+                out.push(format!(
+                    "The {} boosts until {tj} °C by design (AMD): at that temperature it runs at the clock its \
+                     cooling allows, so the loss is clock speed, not a fault.",
+                    m.name()
+                ));
+            }
+        }
+        Some(CpuVendor::Intel) => {
+            match row.and_then(|m| m.spec.tjmax_c.map(|t| (m, t))) {
+                Some((m, tj)) => out.push(format!(
+                    "The {} slows itself at its maximum temperature (TjMax {tj} °C){}.",
+                    m.name(),
+                    if m.spec.tvb {
+                        "; the one or two clock steps that Thermal Velocity Boost removes above 70 °C are by design \
+                         and do not count here"
+                    } else {
+                        ""
+                    }
+                )),
+                None => out.push(
+                    "The processor slows itself at its maximum temperature (TjMax).".to_owned(),
+                ),
+            }
+            if ctx.day0(RuleId::D14) == Some(Day0State::Advised) {
+                out.push(
+                    "The board sets power limits above Intel's figure (see Power limits): the processor reaches \
+                     its maximum temperature before a power limit applies."
+                        .to_owned(),
+                );
+            }
+        }
+        None => {}
+    }
+    out
+}
+
+// --- X.power ----------------------------------------------------------------------------------------------
+
+/// X.power (CS-C5): a power limit, not the cooling, set the all-core clock in ≥ 20 % of CPU-bound time. `days` are the
+/// cross days with, per day aggregate, the seconds at one or more of X.power's limits (`cross_days`): a second at PL1
+/// and PL2 counts once (N3A-F01, BC-1600), in the share and in the day test alike; and what of them no stress-tool
+/// check covered (N4-DSR-F-01, BC-2730).
+pub(super) fn cross_power(
+    ctx: &Ctx<'_>,
+    clean: &[(Workload, Agg)],
+    (clean_days, power_days, unchecked): (&[DayAggregate], &[u64], &[UncheckedDay]),
+    mean_conf: Option<f64>,
+    note: Option<&String>,
+    out: &mut Vec<TelemetryItem>,
+) {
+    let sum = |t: Tag| {
+        clean
+            .iter()
+            .fold(0u64, |s, (_, a)| s.saturating_add(a.tag_seconds(t)))
+    };
+    let pl1 = sum(Tag::Pl1Limit);
+    let pl2 = sum(Tag::Pl2Limit);
+    let ppt = sum(Tag::PptLimit);
+    let probable = sum(Tag::ProbablePowerLimit);
+    let cpu_on = clean.iter().fold(0u64, |s, (_, a)| {
+        s.saturating_add(a.on_seconds(kind(ResourceKind::CpuAll)))
+    });
+    // The workloads of `clean` only, as the per-tag counts above.
+    let limited = clean_days
+        .iter()
+        .zip(power_days)
+        .filter(|(d, _)| clean.iter().any(|(w, _)| *w == d.workload))
+        .fold(0u64, |s, (_, n)| s.saturating_add(*n));
+    if cpu_on == 0 || limited == 0 {
+        return;
+    }
+    let share = (limited as f64 / cpu_on as f64).min(1.0);
+    if share < POWER_SHARE {
+        return;
+    }
+    let days = clean_days
+        .iter()
+        .zip(power_days)
+        .filter(|(_, n)| **n >= RECURRENCE_SECONDS)
+        .map(|(d, _)| d.day)
+        .collect::<BTreeSet<Date>>()
+        .len();
+    let met = days >= RECURRENCE_DAYS;
+    // N4-DSR-F-01 (BC-2730): the verdict with the power-limit seconds not checked for a stress tool left out of the
+    // share's two sides and out of their days, as a stress tool's are (a stress test reaches the limit by design).
+    let in_clean = |d: &DayAggregate| clean.iter().any(|(w, _)| *w == d.workload);
+    let not_checked = NotChecked {
+        seconds: clean_days
+            .iter()
+            .zip(unchecked)
+            .filter(|(d, _)| in_clean(d))
+            .fold(0u64, |s, (_, u)| s.saturating_add(u.power)),
+        hours: unchecked_hours(clean_days, unchecked, in_clean, |r| r.power_hours),
+    };
+    let (limited_left, cpu_on_left) = (
+        limited.saturating_sub(not_checked.seconds),
+        cpu_on.saturating_sub(not_checked.seconds),
+    );
+    let without = Verdict {
+        holds: cpu_on_left > 0
+            && limited_left > 0
+            && limited_left as f64 >= POWER_SHARE * cpu_on_left as f64,
+        met: clean_days
+            .iter()
+            .zip(power_days)
+            .zip(unchecked)
+            .filter(|((_, n), u)| n.saturating_sub(u.power) >= RECURRENCE_SECONDS)
+            .map(|((d, _), _)| d.day)
+            .collect::<BTreeSet<Date>>()
+            .len()
+            >= RECURRENCE_DAYS,
+    };
+    let measured = power_union_bound(pl1, pl2, ppt, 0);
+    let inferred = probable > measured;
+    let inv = ctx.inv();
+    let intel = cpu_vendor(inv) == Some(CpuVendor::Intel);
+    let row = cpu_row(inv);
+    // N3A-F03 (BC-1610): the plateau rule takes a missing temperature for one below the limit, so the inferred limit
+    // is a power limit only when the temperature was read in its seconds; else a power or a temperature limit.
+    let (probable_read, probable_temp) =
+        ctx.inputs
+            .telemetry
+            .cross_days
+            .iter()
+            .fold((0u64, 0u64), |(r, t), c| {
+                (
+                    r.saturating_add(c.probable_read),
+                    t.saturating_add(c.probable_temp),
+                )
+            });
+    let temperature_read =
+        probable_read > 0 && probable_temp as f64 >= TEMPERATURE_READ_SHARE * probable_read as f64;
+    let unknown_cause = inferred && !temperature_read;
+    // N3V-F06: without the scan's rows (its read failed, or no scanned hour held the inferred seconds) Perfy does not
+    // know whether the temperature was read.
+    let checked = probable_read > 0;
+    let what = if unknown_cause {
+        format!(
+            "a power or temperature limit probably held the all-core clock: the processor's power stayed level while \
+             its clock stayed below the clock of the first seconds, and {}, so Perfy cannot tell the two apart",
+            if checked {
+                "its temperature was not read"
+            } else {
+                "whether its temperature was read could not be checked"
+            }
+        )
+    } else if inferred {
+        "the processor probably held a power limit: its power stayed level while its clock stayed below the clock \
+         of the first seconds, and its temperature stayed below its limit"
+            .to_owned()
+    } else if pl1 >= pl2 && pl1 >= ppt {
+        "the processor held its package power at its long-term limit (PL1): the power limit, not the cooling, set \
+         the clock"
+            .to_owned()
+    } else if pl2 >= ppt {
+        "the processor held its package power at its short-term limit (PL2): the power limit, not the cooling, set \
+         the clock"
+            .to_owned()
+    } else {
+        "the processor ran at its power allowance (PPT): the power limit, not the cooling, set the clock".to_owned()
+    };
+    let mut item = TelemetryItem::new(
+        RuleKey::CrossPower,
+        None,
+        share,
+        format!(
+            "In {} of the {} during which all its cores were busy, {what}.",
+            words::pct(share),
+            words::duration(cpu_on)
+        ),
+    );
+    // N3A-F05 (BC-1630): only the limits of the processor's vendor (PL1 and PL2 on Intel, PPT on AMD), and only those
+    // that held.
+    let vendor = cpu_vendor(inv);
+    let parts: Vec<String> = [
+        ("PL1", pl1, vendor != Some(CpuVendor::Amd)),
+        ("PL2", pl2, vendor != Some(CpuVendor::Amd)),
+        ("PPT", ppt, vendor != Some(CpuVendor::Intel)),
+        ("inferred", probable, true),
+    ]
+    .into_iter()
+    .filter(|(_, n, shown)| *shown && *n > 0)
+    .map(|(name, n, _)| format!("{name} {}", words::duration(n)))
+    .collect();
+    item.evidence.push(ev(
+        "label.tags",
+        format!(
+            "at a power limit {} of {} with all cores busy{}{}",
+            words::duration(limited),
+            words::duration(cpu_on),
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", parts.join(", "))
+            },
+            // N3A-F01: the total counts a second once.
+            if pl1 > 0 && pl2 > 0 {
+                "; a second at both PL1 and PL2 counts once"
+            } else {
+                ""
+            }
+        ),
+    ));
+    // N3V-F07 (BC-1650): on Intel the inferred limit's ceiling names no gain above Intel's figure for the model.
+    let gain = || intel_gain(row, ctx.inputs.power_limits, pl2 > pl1);
+    item.ceiling = if unknown_cause {
+        Some(if intel {
+            intel_inferred_ceiling(gain(), true)
+        } else {
+            "If a power limit held the clock, a higher one would let long all-core work run faster, with more heat \
+             and power; if the temperature limit held it, a cooler that removes more heat would."
+                .to_owned()
+        })
+    } else if inferred {
+        Some(if intel {
+            intel_inferred_ceiling(gain(), false)
+        } else {
+            "A higher power limit would let long all-core work run faster, with more heat and power.".to_owned()
+        })
+    } else if ppt > pl1.max(pl2) {
+        Some(
+            "A higher power allowance would let long all-core work run faster, with more heat and power."
+                .to_owned(),
+        )
+    } else {
+        // N3A-F08 (BC-1650): never a gain above Intel's figure for the model.
+        intel_ceiling(row, ctx.inputs.power_limits, pl2 > pl1)
+    };
+    item.notes
+        .push("Nothing to change if the all-core speed is acceptable.".to_owned());
+    if intel {
+        // N3A-F08: Intel's stability advice concerns the 13th and 14th generation, the rows with a default profile.
+        item.notes.push(match row.map(|m| (m.name(), m.spec.power)) {
+            Some((
+                name,
+                Power::Intel {
+                    default_profile_w: Some((a, b)),
+                    ..
+                },
+            )) => format!(
+                "PL1 and PL2 are BIOS settings: Intel's default profile for the {name} ({a} W for PL1, {b} W for PL2) \
+                 is the upper bound Perfy describes, and on 13th and 14th generation processors staying within it is \
+                 Intel's advice for stability. Perfy does not change them."
+            ),
+            Some((name, Power::Intel { turbo_w, .. })) => format!(
+                "PL1 and PL2 are BIOS settings: Intel's maximum turbo power for the {name} ({turbo_w} W) is the upper \
+                 bound Perfy describes. Perfy does not change them."
+            ),
+            _ => "PL1 and PL2 are BIOS settings: Intel's figures for this processor are the upper bound Perfy \
+                  describes. Perfy does not change them."
+                .to_owned(),
+        });
+    } else if ppt > 0 && !inferred {
+        item.notes.push(
+            "Precision Boost Overdrive raises this allowance; it is a BIOS or Ryzen Master option whose stability \
+             you check, and Perfy does not change it."
+                .to_owned(),
+        );
+    }
+    if unknown_cause {
+        let source = match cpu_vendor(inv) {
+            Some(CpuVendor::Intel) => "PawnIO",
+            Some(CpuVendor::Amd) => "the Ryzen Master SDK or PawnIO",
+            None => "the Ryzen Master SDK or PawnIO on AMD, and PawnIO on Intel",
+        };
+        item.notes.push(format!(
+            "Perfy reads the processor's temperature through {source}; without it Perfy cannot tell a power limit \
+             from the temperature limit."
+        ));
+    }
+    item.notes.extend(note.cloned());
+    let unsure = settle_unchecked(
+        &mut item,
+        (Verdict { holds: true, met }, without),
+        not_checked,
+        ("label.tags", "at a power limit"),
+    );
+    // User decision 2026-10-15: kept, at low confidence. N3V-F06: the confidence is capped before `finish`, so the
+    // item's score is that of a Low item too (it was the Medium-capped one's).
+    let conf = if unknown_cause {
+        mean_conf.map(|c| c.min(LOW_CAP))
+    } else {
+        mean_conf
+    };
+    let mut item = finish(
+        item,
+        ctx.severity(None, ResourceKind::CpuAll),
+        conf,
+        inferred,
+        met && !unsure,
+    );
+    if unknown_cause {
+        item.confidence = ConfidenceClass::Low;
+    }
+    let reason = format!(
+        "{}{} with at least 10 min at a power limit{}",
+        if unknown_cause && !checked {
+            "inferred from power and clock, whether its temperature was read not checked; "
+        } else if unknown_cause {
+            "inferred from power and clock, without a temperature reading; "
+        } else if inferred {
+            "inferred from power, clock and temperature; "
+        } else {
+            "the processor reported the limit; "
+        },
+        words::count(days, "day", "days"),
+        if met {
+            String::new()
+        } else {
+            format!(", fewer than the {RECURRENCE_DAYS} needed")
+        }
+    );
+    sure(
+        &mut item,
+        &if unsure {
+            unchecked_reason(&reason, not_checked)
+        } else {
+            reason
+        },
+    );
+    out.push(item);
+}
+
+/// N3V-F07: Intel's figure for the model as the ceilings name it: its default profile of 2024, else its maximum turbo
+/// power, else (a model outside the table) Intel's figures for the processor.
+fn intel_figure(row: Option<CpuMatch>) -> String {
+    match row.map(|m| (m.name(), m.spec.power)) {
+        Some((
+            name,
+            Power::Intel {
+                default_profile_w: Some(_),
+                ..
+            },
+        )) => format!("Intel's default profile for the {name}"),
+        Some((name, Power::Intel { .. })) => format!("Intel's maximum turbo power for the {name}"),
+        _ => "Intel's figures for this processor".to_owned(),
+    }
+}
+
+/// X.power's ceiling for a measured PL1 (or PL2 when it held most), N3A-F08 (BC-1650): a higher limit only while the
+/// broker's reading is below Intel's figure for the model (its default profile of 2024, else its maximum turbo power,
+/// the figures D14 compares with, cpu-support.md §7.1); at or above it, that Perfy describes nothing higher; `None`
+/// when the reading or the model's figure is not known.
+fn intel_ceiling(
+    row: Option<CpuMatch>,
+    limits: Option<&PowerLimitSummary>,
+    pl2_named: bool,
+) -> Option<String> {
+    match intel_gain(row, limits, pl2_named) {
+        // N3V-F09: the short-term limit holds only within its time window, not over long all-core work.
+        IntelGain::Below {
+            limit: "PL2",
+            figure,
+        } => Some(format!(
+            "A higher PL2, up to {figure}, would let all-core work run faster within the short-term time window \
+             (Tau), with more heat and power."
+        )),
+        IntelGain::Below { limit, figure } => Some(format!(
+            "A higher {limit}, up to {figure}, would let long all-core work run up to the clock of its first \
+             seconds, with more heat and power."
+        )),
+        IntelGain::Reached { limit, figure } => Some(format!(
+            "{limit} is already at or above {figure}: Perfy describes no higher limit."
+        )),
+        IntelGain::Unread { .. } => None,
+    }
+}
+
+/// Where the board's PL1 (or PL2) stands against Intel's figure for the model (N3A-F08, N3V-F07).
+enum IntelGain {
+    /// The broker's reading of `limit` is below `figure`.
+    Below { limit: &'static str, figure: String },
+    /// The reading is at or above `figure`.
+    Reached { limit: &'static str, figure: String },
+    /// No reading, or no figure for the model ([`intel_figure`] then names Intel's figures for the processor).
+    Unread { figure: String },
+}
+
+fn intel_gain(
+    row: Option<CpuMatch>,
+    limits: Option<&PowerLimitSummary>,
+    pl2_named: bool,
+) -> IntelGain {
+    let unread = || IntelGain::Unread {
+        figure: intel_figure(row),
+    };
+    let Some(Power::Intel {
+        turbo_w,
+        default_profile_w,
+        ..
+    }) = row.map(|m| m.spec.power)
+    else {
+        return unread();
+    };
+    let (limit, reading, watts) = if pl2_named {
+        (
+            "PL2",
+            limits.and_then(|l| l.pl2_w),
+            default_profile_w.map_or(turbo_w, |p| p.1),
+        )
+    } else {
+        (
+            "PL1",
+            limits.and_then(|l| l.pl1_w),
+            default_profile_w.map_or(turbo_w, |p| p.0),
+        )
+    };
+    let Some(reading) = reading.filter(|w| w.is_finite() && *w > 0.0) else {
+        return unread();
+    };
+    let figure = intel_figure(row);
+    if reading < f64::from(watts) - 1.0 {
+        IntelGain::Below { limit, figure }
+    } else {
+        IntelGain::Reached { limit, figure }
+    }
+}
+
+/// N3V-F07 (BC-1650): X.power's ceiling on Intel for the inferred limit, which comes without the broker's reads, so
+/// the board's limit is usually not known: a gain only up to Intel's figure for the model, and while no reading says
+/// the board is at it, only if the board's limit is below it. `unknown_cause`: the temperature limit may have held
+/// the clock instead.
+fn intel_inferred_ceiling(gain: IntelGain, unknown_cause: bool) -> String {
+    const COOLER: &str = "if the temperature limit held it, a cooler that removes more heat would.";
+    match (gain, unknown_cause) {
+        (IntelGain::Below { figure, .. }, false) => format!(
+            "A higher power limit, up to {figure}, would let long all-core work run faster, with more heat and power."
+        ),
+        (IntelGain::Below { figure, .. }, true) => format!(
+            "If a power limit held the clock, a higher one, up to {figure}, would let long all-core work run faster, \
+             with more heat and power; {COOLER}"
+        ),
+        (IntelGain::Reached { limit, figure }, false) => {
+            format!("{limit} is already at or above {figure}: Perfy describes no higher limit.")
+        }
+        (IntelGain::Reached { limit, figure }, true) => format!(
+            "If a power limit held the clock, {limit} is already at or above {figure}: Perfy describes no higher \
+             limit; {COOLER}"
+        ),
+        (IntelGain::Unread { figure }, false) => format!(
+            "A higher power limit, up to {figure}, would let long all-core work run faster, with more heat and power, \
+             if the board's limit is below it (Perfy reads the board's limits through PawnIO)."
+        ),
+        (IntelGain::Unread { figure }, true) => format!(
+            "If a power limit held the clock, a higher one, up to {figure}, would let long all-core work run faster, \
+             with more heat and power, if the board's limit is below it; {COOLER}"
+        ),
+    }
+}
+
+// --- X.vrm ------------------------------------------------------------------------------------------------
+
+/// X.vrm (CS-C5): the board asserted PROCHOT while the processor was below its maximum temperature.
+pub(super) fn cross_vrm(
+    ctx: &Ctx<'_>,
+    aggs: &[(Workload, Agg)],
+    mean_conf: Option<f64>,
+    out: &mut Vec<TelemetryItem>,
+) {
+    let t = ctx.inputs.telemetry;
+    let seconds = t
+        .days
+        .iter()
+        .fold(0u64, |s, d| s.saturating_add(day_tag(d, Tag::Prochot)));
+    if seconds < PROCHOT_SECONDS {
+        return;
+    }
+    let days: BTreeSet<Date> = t
+        .days
+        .iter()
+        .filter(|d| day_tag(d, Tag::Prochot) > 0)
+        .map(|d| d.day)
+        .collect();
+    let total = aggs
+        .iter()
+        .fold(0u64, |s, (_, a)| s.saturating_add(a.seconds));
+    let share = if total == 0 {
+        0.0
+    } else {
+        (seconds as f64 / total as f64).min(1.0)
+    };
+    let met = days.len() >= PROCHOT_DAYS;
+    let mut item = TelemetryItem::new(
+        RuleKey::CrossVrm,
+        None,
+        share,
+        format!(
+            "On {}, for {} in all, the board told the processor to slow down (PROCHOT) while the processor itself \
+             was below its maximum temperature: this usually means the voltage regulators around the socket were \
+             too hot, or the board reached its own current limit.",
+            words::count(days.len(), "day", "days"),
+            words::duration(seconds)
+        ),
+    );
+    item.evidence.push(ev(
+        "label.tags",
+        format!(
+            "slowed by the board {} on {}",
+            words::duration(seconds),
+            words::count(days.len(), "day", "days")
+        ),
+    ));
+    item.actions.push(
+        "Check the airflow over the heatsinks next to the processor socket (the voltage regulators).".to_owned(),
+    );
+    item.actions
+        .push("A BIOS update can change the board's limits (see BIOS update).".to_owned());
+    let mut item = finish(
+        item,
+        ctx.severity(None, ResourceKind::CpuAll),
+        mean_conf,
+        false,
+        met,
+    );
+    let reason = format!(
+        "the processor reported the signal on {}{}",
+        words::count(days.len(), "day", "days"),
+        if met {
+            String::new()
+        } else {
+            format!(", fewer than the {PROCHOT_DAYS} needed")
+        }
+    );
+    sure(&mut item, &reason);
+    out.push(item);
+}

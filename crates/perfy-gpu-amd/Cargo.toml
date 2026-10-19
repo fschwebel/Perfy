@@ -1,0 +1,19 @@
+[package]
+name = "perfy-gpu-amd"
+description = "Perfy AMD GPU sensors: verified ADLX loader and ADL PMLog FFI (agent only)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+perfy-model = { path = "../perfy-model" }
+perfy-win = { path = "../perfy-win" }
+# Types and vtables only; the DLL is loaded by perfy-win's verified loader (AdlxHelper is never referenced).
+amd-adlx = { workspace = true }
+
+[dev-dependencies]
+perfy-testkit = { path = "../perfy-testkit" }
+
+[lints]
+workspace = true

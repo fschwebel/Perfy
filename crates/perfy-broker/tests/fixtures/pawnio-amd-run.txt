@@ -1,0 +1,17 @@
+exit 0
+calls 1530
+records 17
+ConfigKey 3
+EcIndex 246
+EcPage 738
+EcReadData 246
+EcReadPage 246
+FindBars 1
+ReadConfigWord 3
+ReadSmn 27
+SelectMonitorDevice 1
+SelectSlot 1
+SmbusIdentity 1
+SmbusPortQuery 3
+SpdRead 14
+sha256 2C5E6B830E8C6B068AD5880740F40643F1CCBB6E9786540B06F73C17350E1818

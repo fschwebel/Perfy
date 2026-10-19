@@ -1,0 +1,573 @@
+//! `perfy report` (advisor.md §7, §8; report-style.md): a Markdown report written by the client in its own
+//! security context from the collector's `Advice` and `Status` answers. The collector never opens a path the
+//! client chose.
+//!
+//! Layout: title, a summary, the as-of line, a header (generation time UTC, Perfy and classifier versions, data
+//! window, coverage, redaction state), the day-0 checks, one section per workload (evidence, limiter shares, the
+//! ranked items with ceilings, sources and as-of dates), the cross-workload items, the change events,
+//! annotations and runs of the window, and an appendix with the inputs read and the sensor coverage.
+//!
+//! Every string from the collector is redacted (unless `--no-redact`) and then escaped as Markdown text
+//! (`perfy_model::sanitize::markdown`), so no link, image, HTML or emphasis comes from data. Numbers keep the
+//! collector's invariant `.` decimal point.
+//!
+//! Usage: `perfy report [--out <file>] [--no-redact] [--at <utc>] [--pipe <name>]` (debug builds also take
+//! `--generated <utc>` so that tests get a fixed header). `--out` writes a new file (an existing file, a link or a
+//! network path is refused, `perfy_win::outfile`); without it the report goes to standard output.
+
+use super::redact::{self, Redactor};
+use super::{endpoint, request, usage};
+use perfy_analyze::advice::date::{Date, utc_text};
+use perfy_model::sanitize;
+use perfy_model::time::Timestamp;
+use perfy_wire::advice::{AdviceItem, AdviceReply, EventKind, ItemState, Line, WorkloadBlock};
+use perfy_wire::ui::{Reply, Request, StatusReply};
+use std::process::ExitCode;
+
+/// Longest escaped string, bytes.
+const MAX_TEXT: usize = 2048;
+
+/// What the report is built from.
+pub struct ReportInput<'a> {
+    pub advice: &'a AdviceReply,
+    pub status: Option<&'a StatusReply>,
+    pub generated: Timestamp,
+    pub version: &'a str,
+    /// `None`: `--no-redact`.
+    pub redactor: Option<&'a Redactor>,
+}
+
+struct Writer<'a> {
+    /// The reply, to name the items an item comes after (LC-08).
+    advice: &'a AdviceReply,
+    out: String,
+    redactor: Option<&'a Redactor>,
+}
+
+impl Writer<'_> {
+    /// Redacted, then escaped Markdown text.
+    fn md(&self, raw: &str) -> String {
+        match self.redactor {
+            Some(r) => sanitize::markdown(&r.apply(raw), MAX_TEXT),
+            None => sanitize::markdown(raw, MAX_TEXT),
+        }
+    }
+
+    /// A change event, redacted as such (interface aliases, CR-R10-F01), then escaped Markdown text.
+    fn md_change(&self, raw: &str) -> String {
+        match self.redactor {
+            Some(r) => sanitize::markdown(&r.change_event(raw), MAX_TEXT),
+            None => sanitize::markdown(raw, MAX_TEXT),
+        }
+    }
+
+    fn line(&mut self, text: &str) {
+        self.out.push_str(text);
+        self.out.push('\n');
+    }
+
+    fn list(&mut self, title: &str, items: &[Line], numbered: bool) {
+        if items.is_empty() {
+            return;
+        }
+        self.line(&format!("- {title}:"));
+        for (n, i) in items.iter().enumerate() {
+            let text = self.md(i.as_str());
+            if numbered {
+                self.line(&format!("  {}. {text}", n + 1));
+            } else {
+                self.line(&format!("  - {text}"));
+            }
+        }
+    }
+
+    fn item(&mut self, i: &AdviceItem) {
+        let (id, title) = (self.md(i.id.as_str()), self.md(i.title.as_str()));
+        self.line(&format!("### {id} {title}"));
+        self.line("");
+        let state = self.md(&crate::ui::pages::advice::state_line(i));
+        self.line(&format!("- State: {state}"));
+        let summary = self.md(i.summary.as_str());
+        if !summary.is_empty() {
+            self.line(&format!("- Finding: {summary}"));
+        }
+        if !i.after.is_empty() {
+            let after: Vec<String> = i
+                .after
+                .iter()
+                .map(|a| self.md(&crate::ui::pages::advice::title_of(self.advice, a.as_str())))
+                .collect();
+            self.line(&format!("- After: {}", after.join(", ")));
+        }
+        self.list("Free fixes", &i.actions, true);
+        if let Some(p) = &i.purchase {
+            let p = self.md(p.as_str());
+            self.line(&format!("- Purchase: {p}"));
+        }
+        if let Some(c) = &i.ceiling {
+            let c = self.md(c.as_str());
+            self.line(&format!("- Ceiling: {c}"));
+        }
+        if !i.evidence.is_empty() {
+            self.line("- Evidence:");
+            for e in &i.evidence {
+                let (s, v) = (self.md(e.source.as_str()), self.md(e.value.as_str()));
+                self.line(&format!("  - {s}: {v}"));
+            }
+        }
+        self.list("Missing inputs", &i.missing, false);
+        self.list("Sources", &i.sources, false);
+        self.list("Notes", &i.notes, false);
+        self.line("");
+    }
+
+    fn workload(&mut self, w: &WorkloadBlock) {
+        let name = crate::ui::pages::advice::workload_name(w.workload);
+        self.line(&format!("## {name}"));
+        self.line("");
+        let days = format!("{} {}", w.days, if w.days == 1 { "day" } else { "days" });
+        let time = report_time(w.seconds);
+        // Other forms no sessions: no "0 sessions" beside its time (LUI-11).
+        let evidence = if perfy_analyze::workload::Workload::from_code(w.workload)
+            == Some(perfy_analyze::workload::Workload::Other)
+        {
+            format!("{time} on {days}")
+        } else {
+            format!(
+                "{} {}, {time} on {days}",
+                w.sessions,
+                if w.sessions == 1 {
+                    "session"
+                } else {
+                    "sessions"
+                }
+            )
+        };
+        self.line(&format!("- Evidence: {evidence}"));
+        match &w.minimum {
+            Some(m) if w.minimum_met => {
+                let m = self.md(m.as_str());
+                self.line(&format!("- Evidence minimum {m}: met"));
+            }
+            Some(m) => {
+                let m = self.md(m.as_str());
+                self.line(&format!(
+                    "- Early signals (Low, {} {}): evidence minimum {m} not met; no purchase is advised yet",
+                    w.sessions,
+                    if w.sessions == 1 { "session" } else { "sessions" }
+                ));
+            }
+            None => self.line(
+                "- No workload-specific rules in v1; the time counts in the cross-workload rules",
+            ),
+        }
+        let shares = |v: &[perfy_wire::advice::Share], me: &Self| -> Vec<String> {
+            v.iter()
+                .map(|s| {
+                    format!(
+                        "{} {:.1} %",
+                        me.md(s.name.as_str()),
+                        f64::from(s.share) * 100.0
+                    )
+                })
+                .collect()
+        };
+        if !w.states.is_empty() {
+            let s = shares(&w.states, self).join(", ");
+            self.line(&format!("- States: {s}"));
+        }
+        if !w.limiters.is_empty() {
+            let s = shares(&w.limiters, self).join(", ");
+            self.line(&format!(
+                "- Limiters (share of the workload's seconds as dominant): {s}"
+            ));
+        }
+        if let (Some(a), Some(b)) = (w.fps_p50, w.fps_p1) {
+            self.line(&format!(
+                "- Frame rate: median session p50 {a:.1} fps, lowest p1 {b:.1} fps"
+            ));
+        }
+        self.line("");
+        if w.items.is_empty() && w.minimum.is_some() {
+            self.line("No rule fired.");
+            self.line("");
+        }
+        for i in &w.items {
+            self.item(i);
+        }
+    }
+}
+
+/// A workload's time in the report: hours with one decimal from 0.1 h, else minutes or seconds, so that a short
+/// time is never written "0.0 h" (LUI-11, BC-321).
+fn report_time(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        60..180 => format!("{} min", (seconds + 30) / 60),
+        _ => format!("{:.1} h", seconds as f64 / 3600.0),
+    }
+}
+
+/// The items to act on, with the window's predicate (N3V-F10: the report counted Alert and Advised only, while the
+/// side-bar badge and the Advice page also count early signals).
+fn acting(items: &[&AdviceItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter(|i| crate::ui::pages::advice::to_act_on(i))
+        .map(|i| i.id.as_str().to_owned())
+        .collect()
+}
+
+/// The report as Markdown.
+pub fn render(input: &ReportInput<'_>) -> String {
+    let a = input.advice;
+    let mut w = Writer {
+        advice: a,
+        out: String::new(),
+        redactor: input.redactor,
+    };
+    w.line("# Perfy report");
+    w.line("");
+    let all: Vec<&AdviceItem> = a
+        .day0
+        .iter()
+        .chain(a.workloads.iter().flat_map(|w| w.items.iter()))
+        .chain(a.cross.iter())
+        .collect();
+    let act = acting(&all);
+    let alerts = all.iter().filter(|i| i.state == ItemState::Alert).count();
+    let workloads: Vec<String> = a
+        .workloads
+        .iter()
+        .filter(|b| crate::ui::pages::advice::has_data(b))
+        .map(|b| {
+            let name = crate::ui::pages::advice::workload_name(b.workload);
+            match (&b.minimum, b.minimum_met) {
+                (Some(_), true) => format!("{name} (evidence minimum met)"),
+                (Some(_), false) => format!("{name} (early signals)"),
+                (None, _) => format!("{name} (no workload rules)"),
+            }
+        })
+        .collect();
+    let first = all
+        .iter()
+        .find(|i| matches!(i.state, ItemState::Alert | ItemState::Advised))
+        .map(|i| {
+            format!(
+                " First: {} {}.",
+                w.md(i.id.as_str()),
+                w.md(i.title.as_str())
+            )
+        })
+        .unwrap_or_default();
+    let ids: Vec<String> = act.iter().map(|i| w.md(i)).collect();
+    w.line(&format!(
+        "Summary: {} {} to act on ({alerts} {}){}{} Workloads with data: {}.",
+        act.len(),
+        if act.len() == 1 { "item" } else { "items" },
+        if alerts == 1 { "alert" } else { "alerts" },
+        if ids.is_empty() {
+            String::new()
+        } else {
+            format!(": {}.", ids.join(", "))
+        },
+        first,
+        if workloads.is_empty() {
+            "none".to_owned()
+        } else {
+            workloads.join(", ")
+        }
+    ));
+    w.line("");
+    w.line(&format!(
+        "As of: {} (data window {} to {} UTC)",
+        Date::of(a.at),
+        utc_text(a.from),
+        utc_text(a.to)
+    ));
+    w.line("");
+    let versions: Vec<String> = a.versions.iter().map(u32::to_string).collect();
+    w.line(&format!("- Generated: {}", utc_text(input.generated)));
+    w.line(&format!(
+        "- Perfy version: {}; classifier version: {}",
+        w.md(input.version),
+        if versions.is_empty() {
+            "none".to_owned()
+        } else {
+            versions.join(", ")
+        }
+    ));
+    w.line(&format!(
+        "- Inventory: {}",
+        a.inventory_at.map_or_else(
+            || "no snapshot".to_owned(),
+            |t| format!("taken {}", utc_text(t))
+        )
+    ));
+    if let Some(l) = a
+        .inputs
+        .iter()
+        .find(|l| l.as_str().starts_with("labels over the last"))
+    {
+        let l = w.md(l.as_str());
+        w.line(&format!("- Coverage: {l}"));
+    }
+    match input.redactor {
+        Some(_) => w.line(&format!("- Redaction: on ({})", redact::CLASSES)),
+        None => w.line("- Redaction: off (--no-redact): the report may contain identifiers"),
+    }
+    w.line("- Order: alerts, advice (free fixes first), watches, passed checks; per workload by cost class, then score");
+    w.line("");
+    w.line("## Day-0 checks");
+    w.line("");
+    for i in &a.day0 {
+        w.item(i);
+    }
+    // DEC-143: a workload seen for seconds and without an item has no section, as on the Advice page.
+    for b in a
+        .workloads
+        .iter()
+        .filter(|b| crate::ui::pages::advice::has_data(b))
+    {
+        w.workload(b);
+    }
+    w.line("## Cross-workload");
+    w.line("");
+    if a.cross.is_empty() {
+        w.line("No rule fired.");
+        w.line("");
+    }
+    for i in &a.cross {
+        w.item(i);
+    }
+    w.line("## Changes, annotations and runs");
+    w.line("");
+    if a.events.is_empty() {
+        w.line("None in the data window.");
+    } else {
+        w.line("| Time (UTC) | Kind | Event |");
+        w.line("|---|---|---|");
+        for e in &a.events {
+            let kind = match e.kind {
+                EventKind::Change => "change",
+                EventKind::Annotation => "annotation",
+                EventKind::Run => "run",
+                // The Sessions reply's kinds; an Advice reply never carries them.
+                EventKind::Mark => "mark",
+                EventKind::Sleep => "sleep",
+                EventKind::Wake => "wake",
+                EventKind::ClockStep => "clock step",
+                EventKind::DiskFull => "disk full",
+                EventKind::SetAside => "data set aside",
+            };
+            let text = match e.kind {
+                EventKind::Change => w.md_change(e.text.as_str()),
+                _ => w.md(e.text.as_str()),
+            };
+            w.line(&format!("| {} | {kind} | {text} |", utc_text(e.at)));
+        }
+    }
+    w.line("");
+    w.line("## Appendix: inputs and sensor coverage");
+    w.line("");
+    w.list("Inputs read by the collector", &a.inputs, false);
+    if let Some(s) = input.status {
+        if s.sources.is_empty() {
+            w.line("- Sources: none reported");
+        } else {
+            w.line("- Sources:");
+        }
+        for e in &s.sources {
+            let (n, st) = (w.md(e.source.as_str()), w.md(&e.status.to_string()));
+            w.line(&format!("  - {n}: {st}"));
+        }
+        if s.no_agent_in_session {
+            w.line("- No agent in the session: Game Mode, foreground, BitLocker and ADLX inputs are missing");
+        }
+    } else {
+        w.line("- Sources: not read");
+    }
+    w.out
+}
+
+/// The command line of `perfy report`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReportArgs {
+    pub out: Option<String>,
+    pub redact: bool,
+    pub at: Option<Timestamp>,
+    pub generated: Option<Timestamp>,
+    pub pipe: Option<String>,
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn parse_utc(v: &str) -> Option<Timestamp> {
+    let (date, time) = v.strip_suffix('Z')?.split_once('T')?;
+    let day = Date::parse(date)?;
+    let mut hms = time.split(':').map(|p| {
+        (p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| p.parse::<i64>().ok())
+            .flatten()
+    });
+    let (h, m, s) = (hms.next()??, hms.next()??, hms.next()??);
+    if hms.next().is_some() || h > 23 || m > 59 || s > 59 {
+        return None;
+    }
+    day.start()
+        .checked_add_micros(((h * 60 + m) * 60 + s) * 1_000_000)
+}
+
+fn utc(option: &str, v: &str) -> Result<Timestamp, String> {
+    parse_utc(v).ok_or_else(|| format!("{option} must be a UTC time like 2026-10-04T12:00:00Z"))
+}
+
+pub fn parse(args: &[String]) -> Result<ReportArgs, String> {
+    let mut a = ReportArgs {
+        redact: true,
+        ..ReportArgs::default()
+    };
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = |what: &str| it.next().cloned().ok_or(format!("{what} needs a value"));
+        match arg.as_str() {
+            "--out" if a.out.is_none() => a.out = Some(value("--out")?),
+            "--no-redact" if a.redact => a.redact = false,
+            "--at" if a.at.is_none() => a.at = Some(utc("--at", &value("--at")?)?),
+            "--generated" if a.generated.is_none() && cfg!(debug_assertions) => {
+                a.generated = Some(utc("--generated", &value("--generated")?)?);
+            }
+            "--pipe" if a.pipe.is_none() => a.pipe = Some(value("--pipe")?),
+            other => return Err(format!("unexpected argument {other:?}")),
+        }
+    }
+    Ok(a)
+}
+
+/// How long `perfy report` waits for the service's Advice result (ADVICE-BG; each evaluation's deadline is 60 s).
+/// ADVICE-PARTS: with `--at` the service's worker evaluates that time after the evaluation it may be running, so
+/// the wait covers two deadlines and the pauses.
+pub const PREPARING_WAIT: std::time::Duration = std::time::Duration::from_secs(150);
+/// The pause between two `Advice` requests while the result is being prepared.
+const PREPARING_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The `Advice` request, asked again while the service prepares the result (at most [`PREPARING_WAIT`]).
+fn advice(endpoint: &crate::cli::Endpoint, at: Option<Timestamp>) -> Result<Reply, String> {
+    let start = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        match crate::cli::request_client(endpoint, Request::Advice { at }) {
+            Err(perfy_ipc::client::ClientError::Server(r))
+                if r.is_preparing() && start.elapsed() < PREPARING_WAIT =>
+            {
+                if !said {
+                    eprintln!("perfy report: the advice is being prepared; waiting for it");
+                    said = true;
+                }
+                std::thread::sleep(PREPARING_PAUSE);
+            }
+            other => {
+                return other.map_err(|e| crate::ui::source::SourceError::from(e).to_string());
+            }
+        }
+    }
+}
+
+pub fn main(args: &[String]) -> ExitCode {
+    let args = match parse(args) {
+        Ok(a) => a,
+        Err(e) => return usage("report", &e),
+    };
+    let endpoint = match endpoint(args.pipe.as_deref()) {
+        Ok(e) => e,
+        Err(e) => return usage("report", &e),
+    };
+    let advice = match advice(&endpoint, args.at) {
+        Ok(Reply::Advice(a)) => *a,
+        Ok(_) => {
+            eprintln!("perfy report: unexpected reply");
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("perfy report: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let status = match request(&endpoint, Request::Status) {
+        Ok(Reply::Status(s)) => Some(s),
+        _ => None,
+    };
+    let redactor = args.redact.then(Redactor::from_env);
+    let generated = args.generated.unwrap_or_else(|| {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Timestamp::from_micros(i64::try_from(since.as_micros()).unwrap_or(i64::MAX))
+    });
+    let text = render(&ReportInput {
+        advice: &advice,
+        status: status.as_ref(),
+        generated,
+        version: &perfy_model::build::version_text(),
+        redactor: redactor.as_ref(),
+    });
+    match &args.out {
+        None => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Some(path) => match perfy_win::outfile::write_new(path, text.as_bytes()) {
+            Ok(()) => {
+                eprintln!(
+                    "perfy report: written to {} ({} bytes, redaction {})",
+                    sanitize::text(path, 260),
+                    text.len(),
+                    if args.redact { "on" } else { "off" }
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!(
+                    "perfy report: cannot write {}: {e}",
+                    sanitize::text(path, 260)
+                );
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// BC-321: a short workload time is not rounded to "0.0 h".
+    #[test]
+    fn short_workload_times_are_not_rounded_to_zero_hours() {
+        assert_eq!(report_time(47), "47 s");
+        assert_eq!(report_time(150), "3 min");
+        assert_eq!(report_time(180), "0.1 h");
+        assert_eq!(report_time(57_600), "16.0 h");
+    }
+
+    fn args(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn options_parse_and_redaction_is_on_by_default() {
+        let a = parse(&args("--out r.md --at 2026-10-04T12:00:00Z")).expect("valid");
+        assert!(a.redact);
+        assert_eq!(a.out.as_deref(), Some("r.md"));
+        assert_eq!(a.at, Some(Timestamp::from_secs(1_791_115_200)));
+        assert!(!parse(&args("--no-redact")).expect("valid").redact);
+        for bad in [
+            "--at soon",
+            "--out",
+            "--no-redact --no-redact",
+            "x",
+            "--at 2026-10-04T24:00:00Z",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad}");
+        }
+    }
+}

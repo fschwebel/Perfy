@@ -1,0 +1,581 @@
+//! D12, D13 and D14 (cpu-support.md §7.2): each rule fires, passes, does not apply and lacks evidence on the inputs
+//! that say so; absurd inputs never panic and never make a rule fire without its evidence.
+
+#![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
+use super::*;
+use crate::advice::inputs::MemorySummary;
+use perfy_model::inventory::{Item as InvItem, Snapshot};
+use perfy_model::time::Timestamp;
+
+/// 2026-10-04T12:00:00Z.
+const NOW: i64 = 1_791_115_200;
+const DAY: i64 = 86_400;
+
+fn ts(days_ago: i64) -> Timestamp {
+    Timestamp::from_secs(NOW - days_ago * DAY)
+}
+
+fn snap(pairs: &[(&str, &str)]) -> Snapshot {
+    let items = pairs
+        .iter()
+        .map(|(k, v)| InvItem::new(k, v).expect("valid item"))
+        .collect();
+    Snapshot::new(ts(0), items).expect("snapshot")
+}
+
+fn with(base: &[(&'static str, &'static str)], extra: &[(&'static str, &'static str)]) -> Snapshot {
+    let mut pairs: Vec<(&str, &str)> = base
+        .iter()
+        .filter(|(k, _)| !extra.iter().any(|(e, _)| e == k))
+        .copied()
+        .collect();
+    pairs.extend(extra.iter().filter(|(_, v)| !v.is_empty()).copied());
+    snap(&pairs)
+}
+
+fn no_problems(item: &Item) {
+    for t in item.user_texts() {
+        assert_eq!(
+            super::super::words::problems(t),
+            Vec::<String>::new(),
+            "{t}"
+        );
+    }
+}
+
+// --- D12 --------------------------------------------------------------------------------------------------
+
+/// An 8600G-class APU with 2 GiB reserved, a discrete card and two 16 GiB modules.
+const APU_AND_CARD: &[(&str, &str)] = &[
+    ("cpu.name", "AMD Ryzen 5 8600G w/ Radeon 760M Graphics"),
+    ("gpu.0.kind", "integrated"),
+    ("gpu.0.vram", "2 GiB"),
+    ("gpu.1.kind", "discrete"),
+    ("gpu.1.vram", "16 GiB"),
+    ("memory.0.size", "16 GiB"),
+    ("memory.1.size", "16 GiB"),
+];
+
+fn igpu(active_seconds: u64, mean_3d: f64) -> IgpuUse {
+    IgpuUse {
+        gpu: "0".to_owned(),
+        from: ts(7),
+        to: ts(0),
+        active_seconds,
+        mean_3d,
+    }
+}
+
+fn ram(bytes: u64) -> Telemetry {
+    Telemetry {
+        memory: Some(MemorySummary {
+            from: ts(7),
+            to: ts(0),
+            seconds: 7 * DAY as u64,
+            ram_bytes: bytes,
+            commit_peak_bytes: 0,
+            commit_limit_at_peak_bytes: 0,
+            peak_days: 0,
+            peak_holder: None,
+            commit_high_seconds: 0,
+            stress: None,
+            available_min_bytes: None,
+            physical_pressure_seconds: 0,
+            pagefile_usage_peak: None,
+        }),
+        ..Telemetry::default()
+    }
+}
+
+#[test]
+fn d12_advises_giving_back_an_unused_reservation() {
+    let s = snap(APU_AND_CARD);
+    let t = ram(31_999_000_000);
+    let item = d12(Inv(Some(&s)), &t, &[igpu(6 * 3600, 0.002)]);
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(
+        (item.severity, item.cost, item.confidence),
+        (
+            Severity::Info,
+            Some(super::super::Cost::Free),
+            Some(ConfidenceClass::High)
+        )
+    );
+    assert_eq!(
+        item.summary,
+        "The integrated graphics reserve 2.0 GiB of the 32.0 GiB of RAM (Windows can use 29.8 GiB): this memory \
+         is set aside at start-up, and the integrated graphics did almost no work in 7 days (0.2 % of 6.0 h of \
+         active time). Confidence high: the reservation is read from the graphics driver."
+    );
+    assert!(item.actions[0].contains("UMA frame buffer size"));
+    assert_eq!(
+        item.ceiling.as_deref(),
+        Some("Up to 2.0 GiB more RAM for Windows, the size of the reservation.")
+    );
+    no_problems(&item);
+}
+
+#[test]
+fn d12_is_information_when_the_integrated_graphics_are_used_or_alone() {
+    let s = snap(APU_AND_CARD);
+    let used = d12(
+        Inv(Some(&s)),
+        &Telemetry::default(),
+        &[igpu(6 * 3600, 0.20)],
+    );
+    assert_eq!(used.state, State::Ok);
+    assert!(
+        used.summary
+            .starts_with("The integrated graphics use 2.0 GiB of RAM"),
+        "{}",
+        used.summary
+    );
+    assert!(used.summary.ends_with("Nothing to change."));
+    let alone = with(APU_AND_CARD, &[("gpu.1.kind", ""), ("gpu.1.vram", "")]);
+    let alone = d12(Inv(Some(&alone)), &Telemetry::default(), &[]);
+    assert_eq!(
+        alone.state,
+        State::Ok,
+        "the integrated graphics draw the screen"
+    );
+    assert!(alone.actions.is_empty());
+    let small = with(APU_AND_CARD, &[("gpu.0.vram", "512 MiB")]);
+    let small = d12(
+        Inv(Some(&small)),
+        &Telemetry::default(),
+        &[igpu(6 * 3600, 0.0)],
+    );
+    assert_eq!(small.state, State::Ok);
+    assert!(small.summary.contains("512 MiB"), "{}", small.summary);
+    for i in [used, alone, small] {
+        no_problems(&i);
+    }
+}
+
+#[test]
+fn d12_does_not_apply_without_integrated_graphics() {
+    let s = snap(&[("gpu.0.kind", "discrete"), ("gpu.0.vram", "16 GiB")]);
+    let item = d12(Inv(Some(&s)), &Telemetry::default(), &[]);
+    assert_eq!(item.state, State::NotApplicable);
+    no_problems(&item);
+}
+
+#[test]
+fn d12_lacks_evidence_without_the_use_or_with_too_little_of_it() {
+    let s = snap(APU_AND_CARD);
+    let none = d12(Inv(Some(&s)), &Telemetry::default(), &[]);
+    assert_eq!(none.state, State::InsufficientEvidence);
+    assert!(
+        none.missing.iter().any(|m| m.contains("gpu.util.3d")),
+        "{:?}",
+        none.missing
+    );
+    let short = d12(Inv(Some(&s)), &Telemetry::default(), &[igpu(1800, 0.0)]);
+    assert_eq!(short.state, State::InsufficientEvidence);
+    assert!(
+        short.missing.iter().any(|m| m.contains("30 min so far")),
+        "{:?}",
+        short.missing
+    );
+    let other_gpu = IgpuUse {
+        gpu: "1".to_owned(),
+        ..igpu(6 * 3600, 0.0)
+    };
+    let wrong = d12(Inv(Some(&s)), &Telemetry::default(), &[other_gpu]);
+    assert_eq!(
+        wrong.state,
+        State::InsufficientEvidence,
+        "another adapter's use"
+    );
+    let no_kind = snap(&[("gpu.0.vram", "2 GiB")]);
+    let no_kind = d12(Inv(Some(&no_kind)), &Telemetry::default(), &[]);
+    assert_eq!(no_kind.state, State::InsufficientEvidence);
+    assert_eq!(no_kind.missing, ["inventory gpu.0.kind"]);
+    let empty = d12(Inv(None), &Telemetry::default(), &[]);
+    assert_eq!(empty.state, State::InsufficientEvidence);
+    for i in [none, short, wrong, no_kind, empty] {
+        no_problems(&i);
+    }
+}
+
+#[test]
+fn d12_takes_no_absurd_use_or_memory_as_evidence() {
+    let s = snap(APU_AND_CARD);
+    for mean in [f64::NAN, f64::INFINITY, -0.5, 2.0] {
+        let item = d12(Inv(Some(&s)), &ram(u64::MAX), &[igpu(u64::MAX, mean)]);
+        assert_eq!(item.state, State::InsufficientEvidence, "{mean}");
+    }
+    let backwards = IgpuUse {
+        from: ts(0),
+        to: ts(7),
+        ..igpu(6 * 3600, 0.0)
+    };
+    let item = d12(Inv(Some(&s)), &Telemetry::default(), &[backwards]);
+    assert_eq!(item.state, State::InsufficientEvidence);
+    let item = d12(Inv(Some(&s)), &ram(u64::MAX), &[igpu(6 * 3600, 0.0)]);
+    assert!(
+        !item.summary.contains("Windows can use"),
+        "more than installed is no reading"
+    );
+}
+
+// --- D13 --------------------------------------------------------------------------------------------------
+
+const HYBRID: &[(&str, &str)] = &[
+    ("cpu.name", "13th Gen Intel(R) Core(TM) i9-13900K"),
+    ("cpu.vendor", "GenuineIntel"),
+    ("cpu.hybrid", "yes"),
+    ("power.plan", "Balanced"),
+    ("power.plan_guid", "381b4222-f694-41f0-9685-ff5bb260df2e"),
+    ("game_mode", "on"),
+];
+
+#[test]
+fn d13_advises_game_mode_and_a_plan_that_keep_games_on_the_p_cores() {
+    let off = with(HYBRID, &[("game_mode", "off")]);
+    let item = d13(Inv(Some(&off)));
+    assert_eq!(
+        (item.state, item.severity),
+        (State::Advised, Severity::Info)
+    );
+    assert_eq!(
+        item.summary,
+        "Game Mode is off on a processor with P-cores and E-cores: Windows uses Game Mode to keep a game's threads \
+         on the P-cores. Confidence high: read from the Windows settings."
+    );
+    assert_eq!(
+        item.actions,
+        ["Turn Game Mode on in Settings, Gaming, Game Mode."]
+    );
+    let saver = with(
+        HYBRID,
+        &[
+            ("power.plan", "Power saver"),
+            ("power.plan_guid", "a1841308-3541-4fab-bc81-f71556f20b4a"),
+            ("game_mode", "off"),
+            ("power.mode", "best_power_efficiency"),
+        ],
+    );
+    let item = d13(Inv(Some(&saver)));
+    assert_eq!(item.state, State::Advised);
+    assert!(
+        item.summary.starts_with(
+            "Game Mode is off, the Power saver plan is active and the power mode is Best power efficiency on a \
+             processor with P-cores and E-cores:"
+        ),
+        "{}",
+        item.summary
+    );
+    assert_eq!(item.actions.len(), 3);
+    no_problems(&item);
+}
+
+#[test]
+fn d13_passes_with_game_mode_on_and_the_balanced_plan() {
+    let item = d13(Inv(Some(&snap(HYBRID))));
+    assert_eq!(item.state, State::Ok);
+    assert_eq!(
+        item.summary,
+        "Game Mode is on and the Balanced plan is active: Windows can keep games on the P-cores. Nothing to change."
+    );
+    no_problems(&item);
+}
+
+#[test]
+fn d13_does_not_apply_to_one_core_type() {
+    for pairs in [
+        // This machine: no hybrid fact, AMD by its name and the facts table.
+        &[
+            ("cpu.name", "AMD Ryzen 9 9950X3D 16-Core Processor"),
+            ("game_mode", "off"),
+        ][..],
+        &[
+            ("cpu.name", "12th Gen Intel(R) Core(TM) i5-12400"),
+            ("game_mode", "off"),
+        ][..],
+        &[("cpu.vendor", "AuthenticAMD"), ("game_mode", "off")][..],
+        &[("cpu.hybrid", "no"), ("game_mode", "off")][..],
+        &[("cpu.pkg0.ccd0.kind", "cores"), ("game_mode", "off")][..],
+    ] {
+        let item = d13(Inv(Some(&snap(pairs))));
+        assert_eq!(item.state, State::NotApplicable, "{pairs:?}");
+        assert!(!item.summary.contains("P-core") && !item.summary.contains("E-core"));
+        no_problems(&item);
+    }
+    let kinds = snap(&[
+        ("cpu.pkg0.ccd0.kind", "p_cores"),
+        ("cpu.pkg0.ccd1.kind", "e_cluster"),
+        ("game_mode", "off"),
+        ("power.plan", "Balanced"),
+    ]);
+    assert_eq!(
+        d13(Inv(Some(&kinds))).state,
+        State::Advised,
+        "hybrid by its group kinds"
+    );
+}
+
+#[test]
+fn d13_lacks_evidence_without_the_core_types_or_the_settings() {
+    let unknown = snap(&[("cpu.name", "Some CPU"), ("game_mode", "off")]);
+    let item = d13(Inv(Some(&unknown)));
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert_eq!(item.missing, ["inventory cpu.hybrid"]);
+    let no_game_mode = with(HYBRID, &[("game_mode", "")]);
+    let item = d13(Inv(Some(&no_game_mode)));
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert_eq!(item.missing, ["inventory game_mode"]);
+    let odd = with(HYBRID, &[("cpu.hybrid", "maybe")]);
+    assert_eq!(d13(Inv(Some(&odd))).state, State::InsufficientEvidence);
+    let saver_without_game_mode = with(HYBRID, &[("game_mode", ""), ("power.plan", "Power saver")]);
+    let item = d13(Inv(Some(&saver_without_game_mode)));
+    assert_eq!(
+        item.state,
+        State::Advised,
+        "the plan alone is enough to advise"
+    );
+    assert!(item.notes.iter().any(|n| n.contains("not read")));
+    no_problems(&item);
+}
+
+// --- D14 --------------------------------------------------------------------------------------------------
+
+const RAPTOR: &[(&str, &str)] = &[
+    ("cpu.name", "13th Gen Intel(R) Core(TM) i9-13900K"),
+    ("cpu.vendor", "GenuineIntel"),
+];
+
+fn limits(pl1: Option<f64>, pl2: Option<f64>) -> PowerLimitSummary {
+    PowerLimitSummary {
+        from: ts(7),
+        to: ts(0),
+        throttle_seconds: 600_000,
+        pl1_w: pl1,
+        pl2_w: pl2,
+        tau_s: Some(56.0),
+    }
+}
+
+#[test]
+fn d14_says_when_the_board_sets_no_effective_limit() {
+    let s = snap(RAPTOR);
+    let item = d14(Inv(Some(&s)), Some(&limits(Some(4095.875), Some(4095.875))));
+    assert_eq!(
+        (item.state, item.severity),
+        (State::Advised, Severity::Info)
+    );
+    assert_eq!(item.cost, None, "information on BIOS settings");
+    assert_eq!(
+        item.summary,
+        "The board sets PL1 and PL2 to 4095 W, no effective power limit; Intel's default for the Core i9-13900K is \
+         253 W for both (default profile, Intel, 2024): without a limit the processor draws as much power as its \
+         cooling and temperature allow, and on this generation Intel advises its default profile for stability. \
+         The limits are BIOS settings; Perfy does not change them. Confidence medium: the limits are read from \
+         the processor; Intel's figures for the model are not yet checked at Intel's pages."
+    );
+    assert!(item.evidence.iter().any(|e| e.value.contains("unverified")));
+    // ADVICE-ACTION: the advice has its BIOS step, without a value to type.
+    assert_eq!(item.actions.len(), 1, "{:?}", item.actions);
+    assert!(item.actions[0].contains("Intel default power profile"));
+    no_problems(&item);
+    let above = d14(Inv(Some(&s)), Some(&limits(Some(253.0), Some(320.0))));
+    assert_eq!(above.state, State::Advised);
+    assert!(
+        above
+            .summary
+            .starts_with("The board sets PL1 to 253 W and PL2 to 320 W;"),
+        "{}",
+        above.summary
+    );
+    no_problems(&above);
+}
+
+#[test]
+fn d14_passes_within_intels_figure() {
+    let s = snap(RAPTOR);
+    let item = d14(Inv(Some(&s)), Some(&limits(Some(125.0), Some(253.0))));
+    assert_eq!(item.state, State::Ok);
+    assert_eq!(
+        item.summary,
+        "The board sets PL1 to 125 W and PL2 to 253 W, within Intel's default for the Core i9-13900K, 253 W for \
+         both (default profile, Intel, 2024): nothing to change. Confidence medium: the limits are read from the \
+         processor; Intel's figures for the model are not yet checked at Intel's pages."
+    );
+    let alder = snap(&[("cpu.name", "12th Gen Intel(R) Core(TM) i9-12900KF")]);
+    let item = d14(Inv(Some(&alder)), Some(&limits(Some(241.0), Some(241.0))));
+    assert_eq!(
+        item.state,
+        State::Ok,
+        "the maximum turbo power of a 12th generation part"
+    );
+    assert!(item.summary.contains("Core i9-12900KF"), "{}", item.summary);
+    no_problems(&item);
+}
+
+#[test]
+fn d14_does_not_apply_to_amd_or_without_broker_data() {
+    for (pairs, l) in [
+        (
+            &[("cpu.vendor", "AuthenticAMD")][..],
+            Some(limits(Some(4095.0), None)),
+        ),
+        (
+            &[("cpu.name", "AMD Ryzen 9 9950X3D 16-Core Processor")][..],
+            None,
+        ),
+        (&[("cpu.vendor", "HygonGenuine")][..], None),
+        (RAPTOR, None),
+        (
+            RAPTOR,
+            Some(PowerLimitSummary {
+                throttle_seconds: 0,
+                ..limits(None, None)
+            }),
+        ),
+    ] {
+        let item = d14(Inv(Some(&snap(pairs))), l.as_ref());
+        assert_eq!(item.state, State::NotApplicable, "{pairs:?} {l:?}");
+        assert!(
+            item.missing.is_empty(),
+            "no insufficient-evidence card (CS-D7)"
+        );
+        no_problems(&item);
+    }
+}
+
+#[test]
+fn d14_lacks_evidence_without_the_vendor_the_limits_or_intels_figure() {
+    let item = d14(
+        Inv(Some(&snap(&[("bios.version", "1")]))),
+        Some(&limits(Some(4095.0), None)),
+    );
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert_eq!(item.missing, ["inventory cpu.vendor"]);
+    let item = d14(
+        Inv(Some(&snap(RAPTOR))),
+        Some(&limits(None, Some(f64::NAN))),
+    );
+    assert_eq!(item.state, State::InsufficientEvidence, "no usable limit");
+    let unknown = snap(&[
+        ("cpu.vendor", "GenuineIntel"),
+        ("cpu.name", "Intel(R) Core(TM) i9-13900KS"),
+    ]);
+    let item = d14(Inv(Some(&unknown)), Some(&limits(Some(320.0), Some(320.0))));
+    assert_eq!(
+        item.state,
+        State::InsufficientEvidence,
+        "no figure to compare 320 W with"
+    );
+    assert!(item.missing.iter().any(|m| m.contains("CPU facts table")));
+    let item = d14(
+        Inv(Some(&unknown)),
+        Some(&limits(Some(4095.0), Some(4095.0))),
+    );
+    assert_eq!(item.state, State::Advised, "no limit needs no figure");
+    assert_eq!(item.confidence, Some(ConfidenceClass::High));
+    no_problems(&item);
+}
+
+#[test]
+fn absurd_inputs_never_panic_and_never_fire_without_evidence() {
+    let values = [
+        "",
+        "yes",
+        "no",
+        "0",
+        "-1",
+        "NaN",
+        "18446744073709551616 GiB",
+        "2 GiB",
+        "4095 W",
+        "GenuineIntel",
+        "AuthenticAMD",
+        "integrated",
+        "discrete",
+        "on",
+        "off",
+        "Power saver",
+        "\u{202e}",
+    ];
+    let keys = [
+        "cpu.name",
+        "cpu.vendor",
+        "cpu.hybrid",
+        "cpu.pkg0.ccd0.kind",
+        "gpu.0.kind",
+        "gpu.0.vram",
+        "gpu.1.kind",
+        "memory.0.size",
+        "power.plan",
+        "power.plan_guid",
+        "power.mode",
+        "game_mode",
+    ];
+    let floats = [
+        0.0,
+        -1.0,
+        1e300,
+        f64::NAN,
+        f64::INFINITY,
+        125.0,
+        4095.875,
+        0.5,
+    ];
+    perfy_testkit::prop::check("cpu-rules-absurd", 3_000, |rng, _| {
+        let pick = |rng: &mut perfy_testkit::rng::Rng, n: usize| {
+            usize::try_from(rng.below(n as u64)).unwrap_or(0)
+        };
+        let mut items = Vec::new();
+        for k in keys {
+            if rng.chance(0.6) {
+                let v = values[pick(rng, values.len())];
+                if let Ok(i) = InvItem::new(k, v) {
+                    items.push(i);
+                }
+            }
+        }
+        let Ok(s) = Snapshot::new(ts(0), items) else {
+            return Ok(());
+        };
+        let f = |rng: &mut perfy_testkit::rng::Rng| {
+            rng.chance(0.7).then(|| floats[pick(rng, floats.len())])
+        };
+        let l = PowerLimitSummary {
+            from: ts(rng.range_i64(-3, 9)),
+            to: ts(rng.range_i64(-3, 9)),
+            throttle_seconds: [0, 1, u64::MAX][pick(rng, 3)],
+            pl1_w: f(rng),
+            pl2_w: f(rng),
+            tau_s: f(rng),
+        };
+        let u = IgpuUse {
+            gpu: ["0", "1", "x"][pick(rng, 3)].to_owned(),
+            from: ts(rng.range_i64(-3, 9)),
+            to: ts(rng.range_i64(-3, 9)),
+            active_seconds: [0, 3600, u64::MAX][pick(rng, 3)],
+            mean_3d: f(rng).unwrap_or(0.0),
+        };
+        let t = ram([0, 1, u64::MAX][pick(rng, 3)]);
+        let inv = Inv(Some(&s));
+        let items = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            [
+                d12(inv, &t, std::slice::from_ref(&u)),
+                d13(inv),
+                d14(inv, Some(&l)),
+            ]
+        }))
+        .map_err(|_| "a CPU rule panicked".to_owned())?;
+        for item in items {
+            if item.state.fires() && (item.evidence.is_empty() || item.confidence.is_none()) {
+                return Err(format!("{} fires without evidence", item.name()));
+            }
+            for text in item.user_texts() {
+                if !super::super::words::problems(text).is_empty() {
+                    return Err(format!("{}: {text}", item.name()));
+                }
+            }
+        }
+        Ok(())
+    });
+}

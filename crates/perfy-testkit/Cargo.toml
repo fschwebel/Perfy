@@ -1,0 +1,12 @@
+[package]
+name = "perfy-testkit"
+description = "Perfy test helpers: golden files and unique temporary directories (std only)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

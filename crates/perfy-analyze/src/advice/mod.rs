@@ -1,0 +1,884 @@
+//! Day-0 advice D1-D14, post-change checks and the stability watch (docs/design/advisor.md §3-§5, M7a).
+//!
+//! The advisor is a pure function of its [`Inputs`]: the latest inventory snapshot, the inventory change
+//! events, summary telemetry, the platform facts and "now". Each rule gives one [`Item`] whose [`State`] says
+//! whether it is advised, an alert, a running watch, a passed check, not applicable, or lacking evidence; every
+//! item lists its evidence with the source key and value, so the result is explainable, and the same inputs
+//! always give the same items in the same order ([`Advice::items`], free fixes first).
+//!
+//! Inventory values, part numbers and device strings are external input: parsers here refuse what they do not
+//! recognise and never guess, and [`Advice::render`] passes every string through `perfy_model::sanitize`.
+
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used
+)]
+
+pub mod boards;
+pub mod cpu_rules;
+pub mod cpus;
+pub mod date;
+pub mod facts;
+pub mod inputs;
+pub mod oem;
+pub mod oemtool;
+pub mod part;
+pub mod rules;
+pub mod slots;
+pub mod ssd;
+pub mod value;
+pub mod watch;
+pub mod words;
+pub mod workload_history;
+pub mod workload_rules;
+
+use crate::label::ConfidenceClass;
+use date::{Date, utc_text};
+pub use facts::PlatformFacts;
+pub use inputs::{ChangeEvent, CpuTelemetry, Inputs, Telemetry};
+use perfy_model::sanitize;
+use perfy_model::time::Timestamp;
+use std::fmt::Write as _;
+
+/// Longest rendered string (bytes), after sanitising.
+const MAX_TEXT: usize = 1024;
+
+/// The note of an item that found something but has no step to offer (ADVICE-ACTION): it is shown as information
+/// (`ok`), not advised, and is not counted in "To act on" nor in the side-bar badge.
+pub const NO_STEP_NOTE: &str =
+    "Perfy found no step to offer for this finding, so it is shown as information, not as advice.";
+
+/// The day-0 rules of advisor.md §3 (D9: DEC-87; D10: DEC-113; D12-D14: cpu-support.md §7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuleId {
+    D1,
+    D2,
+    D3,
+    D4,
+    D5,
+    D6,
+    D7,
+    D8,
+    D9,
+    D10,
+    D11,
+    D12,
+    D13,
+    D14,
+}
+
+impl RuleId {
+    pub const ALL: [RuleId; 14] = [
+        RuleId::D1,
+        RuleId::D2,
+        RuleId::D3,
+        RuleId::D4,
+        RuleId::D5,
+        RuleId::D6,
+        RuleId::D7,
+        RuleId::D8,
+        RuleId::D9,
+        RuleId::D10,
+        RuleId::D11,
+        RuleId::D12,
+        RuleId::D13,
+        RuleId::D14,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            RuleId::D1 => "D1",
+            RuleId::D2 => "D2",
+            RuleId::D3 => "D3",
+            RuleId::D4 => "D4",
+            RuleId::D5 => "D5",
+            RuleId::D6 => "D6",
+            RuleId::D7 => "D7",
+            RuleId::D8 => "D8",
+            RuleId::D9 => "D9",
+            RuleId::D10 => "D10",
+            RuleId::D11 => "D11",
+            RuleId::D12 => "D12",
+            RuleId::D13 => "D13",
+            RuleId::D14 => "D14",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            RuleId::D1 => "BIOS update",
+            RuleId::D2 => "Memory profile (EXPO)",
+            RuleId::D3 => "Smart Access Memory (Resizable BAR)",
+            RuleId::D4 => "Commit pressure",
+            RuleId::D5 => "X3D configuration",
+            RuleId::D6 => "SMR hard disk and SATA link",
+            RuleId::D7 => "Network link",
+            RuleId::D8 => "Machine security hygiene",
+            RuleId::D9 => "Memory slot population",
+            RuleId::D10 => "OEM update tool",
+            RuleId::D11 => "SSD fill level",
+            RuleId::D12 => "Integrated graphics memory",
+            RuleId::D13 => "Hybrid processor setup",
+            RuleId::D14 => "Power limits",
+        }
+    }
+
+    /// The cost class of the rule's action (§6.3); D5 has no action of its own ("-" in §3), and D14 describes BIOS
+    /// settings that the user decides (cpu-support.md §7.1).
+    pub fn cost(self) -> Option<Cost> {
+        match self {
+            RuleId::D5 | RuleId::D14 => None,
+            _ => Some(Cost::Free),
+        }
+    }
+}
+
+/// Which check of a rule an item reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Check {
+    /// The day-0 rule over the current inventory and telemetry.
+    DayZero,
+    /// After a BIOS change event: microcode, VBS and HVCI, BAR size and memory speed (§3 D1).
+    PostBios,
+    /// The 14-day System-log watch after a memory configuration change (§5).
+    StabilityWatch,
+    /// The SoC voltage peak above the limit (D2, §3).
+    SocVoltage,
+}
+
+impl Check {
+    fn suffix(self) -> &'static str {
+        match self {
+            Check::DayZero => "",
+            Check::PostBios => " post-BIOS checks",
+            Check::StabilityWatch => " stability watch",
+            Check::SocVoltage => " SoC voltage",
+        }
+    }
+}
+
+/// Severity on the machine-check scale of report-style.md §6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Severity {
+    Info,
+    Warning,
+    Critical,
+}
+
+impl Severity {
+    pub fn text(self) -> &'static str {
+        match self {
+            Severity::Info => "Info",
+            Severity::Warning => "Warning",
+            Severity::Critical => "Critical",
+        }
+    }
+}
+
+/// Cost classes of advisor.md §6.3 (0 free to 3 high).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Cost {
+    Free,
+    Low,
+    Medium,
+    High,
+}
+
+impl Cost {
+    pub fn text(self) -> &'static str {
+        match self {
+            Cost::Free => "free",
+            Cost::Low => "low",
+            Cost::Medium => "medium",
+            Cost::High => "high",
+        }
+    }
+}
+
+/// The outcome of one check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum State {
+    /// A regression after a change, or an error event during a watch: act now.
+    Alert,
+    /// The rule applies: its actions are advised.
+    Advised,
+    /// A watch is running (until the date when it has one); nothing to do now.
+    Watching { until: Option<Date> },
+    /// The evidence is present and nothing needs doing.
+    Ok,
+    /// The rule does not apply to this machine.
+    NotApplicable,
+    /// The evidence the rule needs is missing ([`Item::missing`] lists it); nothing is concluded.
+    InsufficientEvidence,
+}
+
+impl State {
+    /// Order of presentation: alerts, advice, watches, passed checks, not applicable, insufficient evidence.
+    pub fn rank(self) -> u8 {
+        match self {
+            State::Alert => 0,
+            State::Advised => 1,
+            State::Watching { .. } => 2,
+            State::Ok => 3,
+            State::NotApplicable => 4,
+            State::InsufficientEvidence => 5,
+        }
+    }
+
+    pub fn text(self) -> String {
+        match self {
+            State::Alert => "alert".to_owned(),
+            State::Advised => "advised".to_owned(),
+            State::Watching { until: Some(d) } => format!("watching until {d}"),
+            State::Watching { until: None } => "watching".to_owned(),
+            State::Ok => "ok".to_owned(),
+            State::NotApplicable => "not applicable".to_owned(),
+            State::InsufficientEvidence => "insufficient evidence".to_owned(),
+        }
+    }
+
+    /// Whether the item asks the user to act (an alert or advice).
+    pub fn fires(self) -> bool {
+        matches!(self, State::Alert | State::Advised)
+    }
+}
+
+/// Where a piece of evidence comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Source {
+    /// An inventory key of the latest snapshot.
+    Inventory(String),
+    /// A summary of stored telemetry: the series name and the statistic.
+    Telemetry(String),
+    /// An inventory change event (`InventoryChange`) on the key, at the time.
+    Change { key: String, at: Timestamp },
+    /// A System-log event, at the time.
+    SystemLog(Timestamp),
+    /// An entry of the platform-facts file.
+    Fact(String),
+    /// A value derived by Perfy from other evidence (for example a decoded part number).
+    Derived(String),
+}
+
+impl Source {
+    pub fn text(&self) -> String {
+        match self {
+            Source::Inventory(k) => format!("inventory {k}"),
+            Source::Telemetry(s) => format!("telemetry {s}"),
+            Source::Change { key, at } => format!("change {key} at {}", utc_text(*at)),
+            Source::SystemLog(at) => format!("System log at {}", utc_text(*at)),
+            Source::Fact(f) => format!("fact {f}"),
+            Source::Derived(d) => format!("derived {d}"),
+        }
+    }
+}
+
+/// One piece of evidence: its source and value (with units).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Evidence {
+    pub source: Source,
+    pub value: String,
+}
+
+impl Evidence {
+    pub fn inventory(key: &str, value: impl Into<String>) -> Evidence {
+        Evidence {
+            source: Source::Inventory(key.to_owned()),
+            value: value.into(),
+        }
+    }
+
+    pub fn telemetry(series: &str, value: impl Into<String>) -> Evidence {
+        Evidence {
+            source: Source::Telemetry(series.to_owned()),
+            value: value.into(),
+        }
+    }
+
+    pub fn fact(name: &str, value: impl Into<String>) -> Evidence {
+        Evidence {
+            source: Source::Fact(name.to_owned()),
+            value: value.into(),
+        }
+    }
+
+    pub fn derived(name: &str, value: impl Into<String>) -> Evidence {
+        Evidence {
+            source: Source::Derived(name.to_owned()),
+            value: value.into(),
+        }
+    }
+}
+
+/// One check of one rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub rule: RuleId,
+    pub check: Check,
+    pub state: State,
+    pub severity: Severity,
+    /// The cost class of the item's actions: the rule's ([`RuleId::cost`]) unless the item needs a purchase
+    /// (D9 with one module); `None` when not stated.
+    pub cost: Option<Cost>,
+    /// `None` when nothing is concluded (insufficient evidence).
+    pub confidence: Option<ConfidenceClass>,
+    /// One sentence: what was found.
+    pub summary: String,
+    pub evidence: Vec<Evidence>,
+    /// The inputs the rule needs and did not get (inventory keys, telemetry series, facts).
+    pub missing: Vec<String>,
+    /// Steps for the user, in order.
+    pub actions: Vec<String>,
+    /// The expected effect as an upper bound, with its inputs.
+    pub ceiling: Option<String>,
+    pub notes: Vec<String>,
+    /// Rules whose advised actions come first (the BIOS update before EXPO and Re-Size BAR).
+    pub after: Vec<RuleId>,
+    /// The card's title for the processor's family when it differs from the rule's (CS-C6: "Memory profile (XMP)"
+    /// on Intel); `None`: [`RuleId::title`].
+    pub family_title: Option<&'static str>,
+}
+
+impl Item {
+    /// Whether the item is advised and gives nothing to do: no step, and no item whose steps come first
+    /// ([`settle_steps`] shows it as information).
+    pub fn advised_without_step(&self) -> bool {
+        self.state == State::Advised && self.actions.is_empty() && self.after.is_empty()
+    }
+
+    /// Whether the item is an alert and gives nothing to do. N3L-F06: an alert is never shown as information (that
+    /// would hide a WHEA or memory-regression alert from "To act on" and the badge); an alert without a step is a
+    /// rule bug, which [`Advice::without_step`] names so that the golden tests catch it.
+    pub fn alert_without_step(&self) -> bool {
+        self.state == State::Alert && self.actions.is_empty() && self.after.is_empty()
+    }
+
+    /// An item with no evidence, actions or notes yet.
+    pub fn new(rule: RuleId, check: Check, state: State, summary: impl Into<String>) -> Item {
+        Item {
+            rule,
+            check,
+            state,
+            severity: Severity::Info,
+            cost: rule.cost(),
+            confidence: None,
+            summary: summary.into(),
+            evidence: Vec::new(),
+            missing: Vec::new(),
+            actions: Vec::new(),
+            ceiling: None,
+            notes: Vec::new(),
+            after: Vec::new(),
+            family_title: None,
+        }
+    }
+
+    /// The item's title for a card: the family's title when set, else the rule's.
+    pub fn title(&self) -> &'static str {
+        self.family_title.unwrap_or_else(|| self.rule.title())
+    }
+
+    /// The item's name, for example `D1` or `D1 post-BIOS checks`.
+    pub fn name(&self) -> String {
+        format!("{}{}", self.rule.code(), self.check.suffix())
+    }
+
+    /// The inventory keys the evidence cites.
+    pub fn inventory_keys(&self) -> impl Iterator<Item = &str> {
+        self.evidence.iter().filter_map(|e| match &e.source {
+            Source::Inventory(k) => Some(k.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The presentation order: state, then cost (free first; no cost last), then rule and check, so that the
+    /// BIOS update (D1) comes before the rules that follow it.
+    fn order(&self) -> (u8, u8, RuleId, Check) {
+        let cost = self.cost.map_or(u8::MAX, |c| c as u8);
+        (self.state.rank(), cost, self.rule, self.check)
+    }
+}
+
+/// The advice for one set of inputs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Advice {
+    /// "Today" (the UTC date of the inputs' `now`).
+    pub as_of: Date,
+    /// When the inventory snapshot used was taken.
+    pub inventory_at: Option<Timestamp>,
+    items: Vec<Item>,
+}
+
+impl Item {
+    /// The texts of the item the user reads on its card (advisor.md §12.7): the title, the summary, the steps, the
+    /// ceiling and the notes. The evidence and missing-input lists are the technical detail and name keys.
+    pub fn user_texts(&self) -> Vec<&str> {
+        let mut out = vec![self.title(), self.summary.as_str()];
+        out.extend(self.actions.iter().map(String::as_str));
+        out.extend(self.ceiling.as_deref());
+        out.extend(self.notes.iter().map(String::as_str));
+        out
+    }
+}
+
+impl Advice {
+    /// The names of the items that ask for action and offer no step: advised ones ([`Item::advised_without_step`],
+    /// none after [`evaluate`], which shows them as information) and alerts ([`Item::alert_without_step`], a rule
+    /// bug: they stay alerts). Empty after [`evaluate`] while every rule gives its alerts a step.
+    pub fn without_step(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|i| i.advised_without_step() || i.alert_without_step())
+            .map(Item::name)
+            .collect()
+    }
+
+    /// What [`words::problems`] finds in the texts of every item ([`Item::user_texts`]), one line per problem:
+    /// "D4: id D2 in \"...\"". Empty when every text is plain language.
+    pub fn wording_problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for item in &self.items {
+            for text in item.user_texts() {
+                for p in words::problems(text) {
+                    out.push(format!("{}: {p} in {text:?}", item.name()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The advice of `items`, ordered for presentation.
+    pub fn new(as_of: Date, inventory_at: Option<Timestamp>, mut items: Vec<Item>) -> Advice {
+        items.sort_by_key(Item::order);
+        Advice {
+            as_of,
+            inventory_at,
+            items,
+        }
+    }
+
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    /// The item of `rule` and `check`, if it was produced.
+    pub fn item(&self, rule: RuleId, check: Check) -> Option<&Item> {
+        self.items
+            .iter()
+            .find(|i| i.rule == rule && i.check == check)
+    }
+
+    /// Plain text for the terminal and goldens; every string is sanitised.
+    pub fn render(&self) -> String {
+        let s = |t: &str| sanitize::text(t, MAX_TEXT);
+        let mut out = String::new();
+        let _ = write!(out, "Advice as of {}", self.as_of);
+        match self.inventory_at {
+            Some(t) => {
+                let _ = writeln!(out, "; inventory taken {}", utc_text(t));
+            }
+            None => out.push_str("; no inventory snapshot\n"),
+        }
+        let fired = self.items.iter().filter(|i| i.state.fires()).count();
+        let _ = writeln!(
+            out,
+            "{} items, {fired} to act on. Order: alerts, advice (free fixes first, in dependency order), \
+             watches, passed checks, not applicable, insufficient evidence.",
+            self.items.len()
+        );
+        for item in &self.items {
+            out.push('\n');
+            let _ = write!(
+                out,
+                "{} {}{}: {} ({}",
+                item.rule.code(),
+                item.title(),
+                item.check.suffix(),
+                item.state.text(),
+                item.severity.text()
+            );
+            if let Some(c) = item.cost {
+                let _ = write!(out, ", cost {}", c.text());
+            }
+            if let Some(c) = item.confidence {
+                let _ = write!(out, ", confidence {c:?}");
+            }
+            out.push_str(")\n");
+            let _ = writeln!(out, "  {}", s(&item.summary));
+            if !item.evidence.is_empty() {
+                out.push_str("  Evidence:\n");
+                for e in &item.evidence {
+                    let _ = writeln!(out, "    - {}: {}", s(&e.source.text()), s(&e.value));
+                }
+            }
+            if !item.missing.is_empty() {
+                out.push_str("  Missing:\n");
+                for m in &item.missing {
+                    let _ = writeln!(out, "    - {}", s(m));
+                }
+            }
+            if !item.after.is_empty() {
+                let after: Vec<&str> = item.after.iter().map(|r| r.code()).collect();
+                let _ = writeln!(out, "  After: {}", after.join(", "));
+            }
+            if !item.actions.is_empty() {
+                out.push_str("  Actions:\n");
+                for (n, a) in item.actions.iter().enumerate() {
+                    let _ = writeln!(out, "    {}. {}", n.saturating_add(1), s(a));
+                }
+            }
+            if let Some(c) = &item.ceiling {
+                let _ = writeln!(out, "  Ceiling: {}", s(c));
+            }
+            if !item.notes.is_empty() {
+                out.push_str("  Notes:\n");
+                for n in &item.notes {
+                    let _ = writeln!(out, "    - {}", s(n));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// `n` and the singular or plural noun phrase (`1 change`, `2 changes`).
+pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The card title of a day-0 rule on the processor's family (CS-C6): Intel names the memory profile XMP and has no
+/// Smart Access Memory (AMD's name of Resizable BAR). The one source of these titles, for the cards and for the texts
+/// that point to a card, such as a purchase queued behind it (N3A-F05, BC-1630). D5's title on a processor without
+/// V-Cache follows the rule's own result (`rules::NO_VCACHE_TITLE`); no text points to that card.
+pub(crate) fn family_title(rule: RuleId, inv: rules::Inv<'_>) -> &'static str {
+    let intel = rules::cpu_vendor(inv) == Some(cpus::CpuVendor::Intel);
+    match rule {
+        RuleId::D2 if intel => "Memory profile (XMP)",
+        RuleId::D3 if intel => "Resizable BAR",
+        _ => rule.title(),
+    }
+}
+
+/// ADVICE-ACTION: an advised item that offers no step is an observation, not advice: it is shown as information
+/// (`ok`) with its finding kept. An alert is left as it is (N3L-F06, [`Item::alert_without_step`]).
+fn settle_steps(items: &mut [Item]) {
+    for i in items {
+        if i.advised_without_step() {
+            i.state = State::Ok;
+            i.severity = Severity::Info;
+            i.notes.push(NO_STEP_NOTE.to_owned());
+        }
+    }
+}
+
+/// Evaluates every rule and check over `inputs`; deterministic and free of side effects. The CPU-family telemetry
+/// of D12 and D14 is not recorded ([`evaluate_with`] passes it).
+pub fn evaluate(inputs: &Inputs<'_>) -> Advice {
+    evaluate_with(inputs, &CpuTelemetry::default())
+}
+
+/// [`evaluate`] with the CPU-family telemetry of D12 (the integrated GPU's use) and D14 (Intel power limits).
+pub fn evaluate_with(inputs: &Inputs<'_>, cpu: &CpuTelemetry) -> Advice {
+    let today = Date::of(inputs.now);
+    let inv = rules::Inv(inputs.inventory);
+    let mut items = vec![
+        rules::d1(inv, inputs.facts, today),
+        rules::d2(inv, inputs.facts, today, inputs.telemetry),
+        rules::d3(inv, inputs.changes),
+        rules::d4(inv, inputs.telemetry),
+        rules::d5(inv, inputs.changes, inputs.now),
+        rules::d6(inputs.telemetry, inputs.facts, today),
+        rules::d7(inputs.telemetry),
+        rules::d8(inv),
+        slots::d9(inv, inputs.facts, today),
+        oemtool::d10(inv, inputs.facts, today),
+        ssd::d11(inv, inputs.telemetry),
+        cpu_rules::d12(inv, inputs.telemetry, &cpu.igpu_use),
+        cpu_rules::d13(inv),
+        cpu_rules::d14(inv, cpu.power_limits.as_ref()),
+    ];
+    items.extend(rules::soc_alert(inputs.telemetry.soc_voltage.as_ref()));
+    items.extend(watch::post_bios(inputs.inventory, inputs.changes));
+    items.extend(watch::stability_watch(
+        inputs.inventory,
+        inputs.changes,
+        inputs.telemetry.system_log.as_deref(),
+        inputs.now,
+    ));
+    let watch_alert = items
+        .iter()
+        .any(|i| i.check == Check::StabilityWatch && i.state == State::Alert);
+    if watch_alert {
+        for i in &mut items {
+            if i.rule == RuleId::D2 && i.check == Check::DayZero && i.state == State::Advised {
+                i.notes.push(
+                    "The stability watch logged System-log errors after the last memory change: retry at a lower \
+                     speed than that configuration, or keep JEDEC."
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    for i in &mut items {
+        let title = family_title(i.rule, inv);
+        if title != i.rule.title() {
+            i.family_title = Some(title);
+        }
+    }
+    settle_steps(&mut items);
+    queue_after_bios(&mut items);
+    Advice::new(today, inputs.inventory.map(|s| s.taken_at), items)
+}
+
+/// The BIOS update comes before EXPO and Re-Size BAR: when D1 is advised, D2 and D3, when advised, wait for it.
+/// Runs after [`settle_steps`] (N3L-F06): a D1 shown as information is not waited for.
+fn queue_after_bios(items: &mut [Item]) {
+    let bios_first = items
+        .iter()
+        .any(|i| i.rule == RuleId::D1 && i.state == State::Advised);
+    if bios_first {
+        for i in items {
+            if matches!(i.rule, RuleId::D2 | RuleId::D3)
+                && i.check == Check::DayZero
+                && i.state == State::Advised
+            {
+                i.after.push(RuleId::D1);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(rule: RuleId, check: Check, state: State) -> Item {
+        Item::new(rule, check, state, format!("{rule:?} {check:?}"))
+    }
+
+    /// ADVICE-ACTION: an advised item with no step and nothing to wait for is information; one with a step, or
+    /// waiting for another item's steps, stays; an item that is not asking for action is left alone.
+    #[test]
+    fn an_advised_item_without_a_step_is_information_and_not_counted() {
+        let mut stepless = item(RuleId::D3, Check::DayZero, State::Advised);
+        stepless.severity = Severity::Warning;
+        let mut stepped = item(RuleId::D4, Check::DayZero, State::Advised);
+        stepped.actions.push("Do this.".to_owned());
+        let mut waiting = item(RuleId::D2, Check::DayZero, State::Advised);
+        waiting.after.push(RuleId::D1);
+        let mut watching = item(
+            RuleId::D2,
+            Check::StabilityWatch,
+            State::Watching { until: None },
+        );
+        watching.severity = Severity::Info;
+        let mut items = vec![stepless, stepped, waiting, watching];
+        assert_eq!(items.iter().filter(|i| i.advised_without_step()).count(), 1);
+        settle_steps(&mut items);
+        let states: Vec<State> = items.iter().map(|i| i.state).collect();
+        assert_eq!(
+            states,
+            [
+                State::Ok,
+                State::Advised,
+                State::Advised,
+                State::Watching { until: None }
+            ]
+        );
+        let [shown, stepped, waiting, _] = items.as_slice() else {
+            panic!("four items");
+        };
+        assert_eq!(shown.severity, Severity::Info);
+        assert_eq!(shown.notes, [NO_STEP_NOTE]);
+        assert!(stepped.notes.is_empty() && waiting.notes.is_empty());
+        let as_of = Date::new(2026, 10, 4).expect("valid");
+        let advice = Advice::new(as_of, None, items);
+        assert_eq!(advice.without_step(), Vec::<String>::new());
+        assert_eq!(advice.items().iter().filter(|i| i.state.fires()).count(), 2);
+    }
+
+    /// N3L-F06: an alert without a step stays an alert with its severity (it is not hidden from "To act on"), and
+    /// `without_step` names it, so the golden tests fail on the rule that produced it.
+    #[test]
+    fn an_alert_without_a_step_stays_an_alert_and_is_named_as_a_rule_bug() {
+        let mut alert = item(RuleId::D1, Check::PostBios, State::Alert);
+        alert.severity = Severity::Critical;
+        let mut items = vec![alert];
+        settle_steps(&mut items);
+        let as_of = Date::new(2026, 10, 4).expect("valid");
+        let advice = Advice::new(as_of, None, items);
+        let kept: Vec<(State, Severity, usize)> = advice
+            .items()
+            .iter()
+            .map(|i| (i.state, i.severity, i.notes.len()))
+            .collect();
+        assert_eq!(kept, [(State::Alert, Severity::Critical, 0)]);
+        assert_eq!(advice.without_step(), ["D1 post-BIOS checks"]);
+    }
+
+    /// N3L-F06: D2 and D3 wait for the BIOS update only while D1 stays advised; a D1 without a step, shown as
+    /// information, is not waited for.
+    #[test]
+    fn memory_and_bar_wait_for_the_bios_update_only_when_it_is_advised_with_a_step() {
+        let after = |d1_steps: &[&str]| {
+            let mut d1 = item(RuleId::D1, Check::DayZero, State::Advised);
+            d1.actions = d1_steps.iter().map(|s| (*s).to_owned()).collect();
+            let mut d2 = item(RuleId::D2, Check::DayZero, State::Advised);
+            d2.actions.push("Enable EXPO.".to_owned());
+            let mut items = vec![d1, d2];
+            settle_steps(&mut items);
+            queue_after_bios(&mut items);
+            items.get(1).map(|d2| d2.after.clone()).expect("D2")
+        };
+        assert_eq!(after(&["Update the BIOS."]), [RuleId::D1]);
+        assert_eq!(after(&[]), Vec::<RuleId>::new());
+    }
+
+    #[test]
+    fn items_are_ordered_alerts_then_advice_then_watches_then_the_rest() {
+        let as_of = Date::new(2026, 10, 4).expect("valid");
+        let a = Advice::new(
+            as_of,
+            None,
+            vec![
+                item(RuleId::D8, Check::DayZero, State::InsufficientEvidence),
+                item(RuleId::D3, Check::DayZero, State::Advised),
+                item(RuleId::D5, Check::DayZero, State::Advised),
+                item(RuleId::D1, Check::DayZero, State::Advised),
+                item(
+                    RuleId::D2,
+                    Check::StabilityWatch,
+                    State::Watching { until: None },
+                ),
+                item(RuleId::D1, Check::PostBios, State::Alert),
+                item(RuleId::D7, Check::DayZero, State::Ok),
+                item(RuleId::D6, Check::DayZero, State::NotApplicable),
+            ],
+        );
+        let names: Vec<String> = a.items().iter().map(Item::name).collect();
+        assert_eq!(
+            names,
+            [
+                "D1 post-BIOS checks",
+                "D1",
+                "D3",
+                "D5",
+                "D2 stability watch",
+                "D7",
+                "D6",
+                "D8"
+            ]
+        );
+        assert!(a.item(RuleId::D3, Check::DayZero).is_some());
+        assert!(a.item(RuleId::D3, Check::PostBios).is_none());
+    }
+
+    #[test]
+    fn render_lists_every_part_and_sanitises_strings() {
+        let mut i = item(RuleId::D8, Check::DayZero, State::Advised);
+        i.severity = Severity::Warning;
+        i.confidence = Some(ConfidenceClass::High);
+        i.summary = "1 machine PATH folder is writable by non-administrators.".to_owned();
+        i.evidence.push(Evidence::inventory(
+            "path.001.dir",
+            "C:\\Tools\u{202e}nib\\x\n",
+        ));
+        i.missing.push("inventory driver.*".to_owned());
+        i.actions
+            .push("Run the staged fix-path-acl.ps1.".to_owned());
+        i.ceiling = Some("none".to_owned());
+        i.notes.push("A note.".to_owned());
+        i.after.push(RuleId::D1);
+        let a = Advice::new(
+            Date::new(2026, 10, 4).expect("valid"),
+            Some(Timestamp::from_secs(1_791_115_200)),
+            vec![i],
+        );
+        let text = a.render();
+        assert_eq!(
+            text,
+            "Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z\n\
+             1 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, \
+             passed checks, not applicable, insufficient evidence.\n\
+             \n\
+             D8 Machine security hygiene: advised (Warning, cost free, confidence High)\n\
+             \x20 1 machine PATH folder is writable by non-administrators.\n\
+             \x20 Evidence:\n\
+             \x20   - inventory path.001.dir: C:\\Tools\\u{202e}nib\\x\\u{a}\n\
+             \x20 Missing:\n\
+             \x20   - inventory driver.*\n\
+             \x20 After: D1\n\
+             \x20 Actions:\n\
+             \x20   1. Run the staged fix-path-acl.ps1.\n\
+             \x20 Ceiling: none\n\
+             \x20 Notes:\n\
+             \x20   - A note.\n"
+        );
+    }
+
+    #[test]
+    fn only_alerts_and_advice_ask_for_action() {
+        let fires: Vec<bool> = [
+            State::Alert,
+            State::Advised,
+            State::Watching { until: None },
+            State::Ok,
+            State::NotApplicable,
+            State::InsufficientEvidence,
+        ]
+        .iter()
+        .map(|s| s.fires())
+        .collect();
+        assert_eq!(fires, [true, true, false, false, false, false]);
+    }
+
+    #[test]
+    fn d2_advice_mentions_errors_logged_under_the_previous_attempt() {
+        use inputs::{LogProvider, SystemLogEvent};
+        use perfy_model::inventory::{Item as InvItem, Snapshot};
+        let now = Timestamp::from_secs(1_791_115_200);
+        let day = 86_400_000_000;
+        let at = |days: i64| {
+            Timestamp::from_micros(now.micros().saturating_sub(days.saturating_mul(day)))
+        };
+        let mut items = Vec::new();
+        for i in 0..2 {
+            for (k, v) in [
+                ("part_number", "F5-6000J3040G32GX2-FX5"),
+                ("configured_speed", "4800 MT/s"),
+            ] {
+                items.push(InvItem::new(&format!("memory.{i}.{k}"), v).expect("valid"));
+            }
+        }
+        let snapshot = Snapshot::new(now, items).expect("snapshot");
+        let changes = [ChangeEvent {
+            at: at(5),
+            key: "memory.0.configured_speed".to_owned(),
+            old: Some("4800 MT/s".to_owned()),
+            new: Some("6000 MT/s".to_owned()),
+        }];
+        let telemetry = Telemetry {
+            system_log: Some(vec![SystemLogEvent {
+                at: at(4),
+                provider: LogProvider::WheaLogger,
+                id: 19,
+            }]),
+            ..Telemetry::default()
+        };
+        let advice = evaluate(&Inputs {
+            now,
+            inventory: Some(&snapshot),
+            changes: &changes,
+            telemetry: &telemetry,
+            facts: &PlatformFacts::none(),
+        });
+        let d2 = advice.item(RuleId::D2, Check::DayZero).expect("D2");
+        assert_eq!(d2.state, State::Advised);
+        assert!(
+            d2.notes
+                .iter()
+                .any(|n| n.contains("stability watch logged"))
+        );
+    }
+}

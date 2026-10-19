@@ -1,0 +1,57 @@
+# Inventory fixture "cpu-i9-13900k": a Core i9-13900K desktop (cpu-support.md §8.3) with the CPU facts of §5.2 as the
+# collector writes them (P-cores and four E-core clusters), an ASUS Z790 board on the newest BIOS of the board facts,
+# microcode 0x12B (below Intel's fix), the UHD 770 next to a discrete card, the Balanced plan and Game Mode off.
+# Synthetic.
+bios.date = 2026-05-08
+bios.version = 1836
+board.manufacturer = ASUSTeK COMPUTER INC.
+board.product = PRIME Z790-A WIFI
+cpu.family = 0x6
+cpu.hybrid = yes
+cpu.microcode = 0x0000012B
+cpu.model = 0xB7
+cpu.name = 13th Gen Intel(R) Core(TM) i9-13900K
+cpu.pkg0.ccd0.cores = 8
+cpu.pkg0.ccd0.efficiency_class = 1
+cpu.pkg0.ccd0.kind = p_cores
+cpu.pkg0.ccd0.l2_bytes = 2097152
+cpu.pkg0.ccd0.l3_bytes = 37748736
+cpu.pkg0.ccd0.lps = 16
+cpu.pkg0.ccd1.cores = 4
+cpu.pkg0.ccd1.efficiency_class = 0
+cpu.pkg0.ccd1.kind = e_cluster
+cpu.pkg0.ccd1.l2_bytes = 4194304
+cpu.pkg0.ccd1.l3_bytes = 37748736
+cpu.pkg0.ccd1.lps = 4
+cpu.pkg0.ccd2.cores = 4
+cpu.pkg0.ccd2.efficiency_class = 0
+cpu.pkg0.ccd2.kind = e_cluster
+cpu.pkg0.ccd2.l2_bytes = 4194304
+cpu.pkg0.ccd2.l3_bytes = 37748736
+cpu.pkg0.ccd2.lps = 4
+cpu.pkg0.ccd3.cores = 4
+cpu.pkg0.ccd3.efficiency_class = 0
+cpu.pkg0.ccd3.kind = e_cluster
+cpu.pkg0.ccd3.l2_bytes = 4194304
+cpu.pkg0.ccd3.l3_bytes = 37748736
+cpu.pkg0.ccd3.lps = 4
+cpu.pkg0.ccd4.cores = 4
+cpu.pkg0.ccd4.efficiency_class = 0
+cpu.pkg0.ccd4.kind = e_cluster
+cpu.pkg0.ccd4.l2_bytes = 4194304
+cpu.pkg0.ccd4.l3_bytes = 37748736
+cpu.pkg0.ccd4.lps = 4
+cpu.smt = yes
+cpu.stepping = 0x1
+cpu.vendor = GenuineIntel
+game_mode = off
+gpu.0.kind = integrated
+gpu.0.vram = 128 MiB
+gpu.1.kind = discrete
+gpu.1.vram = 16 GiB
+gpu.count = 2
+memory.0.size = 32 GiB
+memory.1.size = 32 GiB
+memory.count = 2
+power.plan = Balanced
+power.plan_guid = 381b4222-f694-41f0-9685-ff5bb260df2e

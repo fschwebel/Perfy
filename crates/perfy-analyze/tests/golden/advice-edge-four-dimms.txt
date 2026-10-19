@@ -1,0 +1,137 @@
+Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
+14 items, 2 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+
+D4 Commit pressure: advised (Warning, cost free, confidence High)
+  Commit reached 99.6 % of its limit (peak 76.3 GiB with 61.6 GiB of RAM), and the RAM itself also ran short (below 10 % available).
+  Evidence:
+    - telemetry mem.commit: peak 76.3 GiB of a 76.6 GiB limit (99.6 %); 5400 s at 90 % or more, 2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z
+    - telemetry mem.available: minimum 17.6 GiB of 61.6 GiB RAM; 900 s below 10 % of RAM
+    - telemetry mem.pagefile.usage: peak 3.0 %
+    - inventory pagefile.mode: automatic
+    - inventory pagefile.config: ?:\pagefile.sys
+    - inventory wsl.config: absent
+    - derived inventory taken: 2026-10-04 12:00 UTC
+  Actions:
+    1. Set a fixed pagefile on C: with an initial size of at least 19 GiB (19 456 MiB) and a maximum of at least 38 GiB (38 912 MiB); the Windows dialog takes the MiB values and labels them MB. The size covers the typical peak commit above the RAM plus 25 %, at least 4 GiB and at most the size of the RAM. Free and reversible.
+    2. If you use WSL2, cap its memory in %USERPROFILE%\.wslconfig (a [wsl2] section with a memory line): without the file, WSL2 may use up to half of the RAM.
+    3. If you run local language models, unload the models you are not using (Ollama keep_alive, LM Studio unload): a model kept in graphics memory likely holds system commit too.
+  Notes:
+    - The RAM itself also ran short: the Physical memory pressure item decides on more RAM after these free fixes.
+
+D5 X3D configuration: advised (Warning, confidence Medium)
+  The 9950X3D configuration that lets Windows park the second CCD for games is incomplete.
+  Evidence:
+    - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
+    - inventory power.plan: High performance
+    - inventory x3d.service: running
+    - inventory x3d.driver: 1.0.0.12
+    - inventory game_mode: on
+    - derived inventory taken: 2026-10-04 12:00 UTC
+  Actions:
+    1. Select the Balanced power plan: the V-Cache driver parks the second CCD for games under it.
+  Notes:
+    - These requirements come from community guidance; no AMD document was found (confidence Medium).
+
+D1 BIOS update: ok (Info, cost free, confidence Medium)
+  The BIOS is not older than the newest release in the facts file: current as of 2026-10-06.
+  Evidence:
+    - inventory bios.date: 2026-09-03
+    - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
+    - inventory cpu.microcode: 0x0B404032
+    - derived BIOS age: 31 days on 2026-10-04
+    - fact newest BIOS for this board: 1.A90 dated 2026-05-12, current as of 2026-10-06 (official MSI BIOS release notes and user guides on download-2.msi.com)
+    - fact first fixed microcode for this CPU: 0x0B404032, AMD-SB-7033 (EntrySign) (ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; revision number from secondary sources)
+
+D2 Memory profile (EXPO): ok (Info, cost free, confidence High)
+  Memory runs at 3600 MT/s, the CPU's official speed with 4 DIMMs (rated 6000 MT/s, EXPO).
+  Evidence:
+    - inventory memory.0.part_number: F5-6000J3040G32GX2-FX5
+    - inventory memory.0.size: 32 GiB
+    - inventory memory.0.configured_speed: 3600 MT/s
+    - derived decoded memory.0.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
+    - inventory memory.1.part_number: F5-6000J3040G32GX2-FX5
+    - inventory memory.1.size: 32 GiB
+    - inventory memory.1.configured_speed: 3600 MT/s
+    - derived decoded memory.1.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
+    - inventory memory.2.part_number: F5-6000J3040G32GX2-FX5
+    - inventory memory.2.size: 32 GiB
+    - inventory memory.2.configured_speed: 3600 MT/s
+    - derived decoded memory.2.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
+    - inventory memory.3.part_number: F5-6000J3040G32GX2-FX5
+    - inventory memory.3.size: 32 GiB
+    - inventory memory.3.configured_speed: 3600 MT/s
+    - derived decoded memory.3.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
+    - fact official memory speed of this CPU: 3600 MT/s with 4 DIMMs (AMD product page, as of 2026-10-03, valid until 2027-01-01)
+  Notes:
+    - With 4 DIMMs (two per channel) the CPU's official speed is 3600 MT/s; Perfy does not advise the modules' rated 6000 MT/s on this configuration.
+
+D3 Smart Access Memory (Resizable BAR): ok (Info, cost free, confidence Medium)
+  Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM.
+  Evidence:
+    - inventory gpu.0.vram: 16188.5 MiB
+    - inventory gpu.0.resizable_bar: on
+    - inventory gpu.0.bar_max: 16 GiB
+  Notes:
+    - The discrete GPU is inferred as the adapter with the most dedicated VRAM (at least 4 GiB): Windows did not say which adapter is the discrete one.
+
+D7 Network link: ok (Info, cost free, confidence High)
+  The PC uses Wi-Fi; its network slowdowns came from the Internet connection, not from the Wi-Fi link: no Ethernet advice.
+  Evidence:
+    - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
+    - telemetry net.wifi.rssi: median -58 dBm
+    - telemetry NET episodes: 0 wifi_degraded, 6 wan_bound
+
+D8 Machine security hygiene: ok (Info, cost free, confidence High)
+  No machine PATH folder is writable by a non-administrator user; 1 is writable by service accounts only.
+  Evidence:
+    - inventory path.entries: 2
+    - inventory path.001.dir: C:\Program Files\ExampleVendor\Agent
+    - inventory path.001.acl: writable by service accounts only: S-1-5-80-1111111111-2222222222-3333333333-4444444444-5555555555
+    - derived inventory taken: 2026-10-04 12:00 UTC
+  Notes:
+    - 1 PATH folder is writable by service accounts only (C:\Program Files\ExampleVendor\Agent): only that service's code could plant files there; information, not a security problem.
+    - Loaded third-party drivers with a CVE history (for example MsIo64 and NTIOLib) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+
+D9 Memory slot population: ok (Info, cost free, confidence High)
+  The 4 modules run on 2 channels (A and B).
+  Evidence:
+    - inventory memory.0.locator: DIMMA1
+    - inventory memory.0.bank: P0 CHANNEL A
+    - inventory memory.1.locator: DIMMA2
+    - inventory memory.1.bank: P0 CHANNEL A
+    - inventory memory.2.locator: DIMMB1
+    - inventory memory.2.bank: P0 CHANNEL B
+    - inventory memory.3.locator: DIMMB2
+    - inventory memory.3.bank: P0 CHANNEL B
+    - inventory memory.slots: 4
+    - derived board slots from memory.slot.<j>.{locator,bank,populated}: DIMMA1 (channel A, populated); DIMMA2 (channel A, populated); DIMMB1 (channel B, populated); DIMMB2 (channel B, populated)
+
+D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
+  The processor has one type of core: Windows has no choice of core type to make for games.
+  Evidence:
+    - fact CPU facts table: Ryzen 9 9950X3D (Zen 5): 16 cores, 32 threads, 2 CCDs, V-Cache on one, 128 MiB L3, TDP 170 W, PPT 200 W, TjMax 95 °C, integrated graphics Radeon graphics (2 compute units) (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
+
+D14 Power limits: not applicable (Info, confidence High)
+  The processor is not an Intel processor: this check reads the power limits of Intel processors.
+  Evidence:
+    - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
+
+D6 SMR hard disk and SATA link: insufficient evidence (Info, cost free)
+  No disk health telemetry is stored.
+  Missing:
+    - telemetry disk health (disk.crc_errors and disk models)
+
+D10 OEM update tool: insufficient evidence (Info, cost free)
+  The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies.
+  Missing:
+    - inventory system.manufacturer
+
+D11 SSD fill level: insufficient evidence (Info, cost free)
+  The write speed of the drives is not stored yet.
+  Missing:
+    - telemetry disk.write.bytes (the write rate of each drive)
+
+D12 Integrated graphics memory: insufficient evidence (Info, cost free)
+  The kind of each GPU is not fully in the inventory.
+  Missing:
+    - inventory gpu.0.kind

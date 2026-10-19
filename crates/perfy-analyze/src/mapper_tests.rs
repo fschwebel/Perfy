@@ -1,0 +1,1188 @@
+use super::*;
+use crate::inventory::Inventory;
+use crate::synth;
+use perfy_model::identity::{MetricName, SourceName};
+use perfy_model::metrics;
+use std::sync::Arc;
+
+fn key(metric: &str, entity: EntityKey) -> SeriesKey {
+    let form = EntityForm::of(&entity).expect("form");
+    let source = metrics::rows(metric)
+        .find(|r| r.entities.contains(&form))
+        .expect("catalogued")
+        .source;
+    SeriesKey {
+        metric: MetricName::new(metric).expect("name"),
+        entity,
+        source: SourceName::new(source).expect("source"),
+    }
+}
+
+/// A layout over `keys`, with ids in order.
+fn layout(keys: &[SeriesKey]) -> Layout {
+    Layout::new(
+        keys.iter()
+            .enumerate()
+            .map(|(i, k)| (SeriesId(i as u32), k)),
+    )
+}
+
+fn id_of(keys: &[SeriesKey], metric: &str, entity: &EntityKey) -> SeriesId {
+    SeriesId(
+        keys.iter()
+            .position(|k| k.metric.as_str() == metric && &k.entity == entity)
+            .expect("series") as u32,
+    )
+}
+
+fn row(pid: u64, image: &str, cpu_s: f64) -> ProcRowIn {
+    ProcRowIn {
+        pid,
+        create_time: 1_000 + pid as i64,
+        parent_pid: 4,
+        image: image.into(),
+        cpu_time: Some((cpu_s * 1e7) as i64),
+        working_set: 100,
+        private_bytes: 50,
+        io_read: Some(4),
+        io_write: Some(0),
+        gpu: None,
+        in_run: false,
+    }
+}
+
+#[test]
+fn every_metric_the_mapper_reads_is_in_the_catalogue() {
+    for (metric, form) in READS {
+        assert!(
+            metrics::rows(metric).any(|r| r.entities.contains(form)),
+            "{metric} on {} is not in perfy_model::metrics",
+            form.label()
+        );
+    }
+}
+
+#[test]
+fn the_read_list_and_the_field_table_agree() {
+    for (metric, form) in READS {
+        assert!(field(metric, *form).is_some(), "{metric} {}", form.label());
+    }
+    for spec in metrics::METRICS {
+        for form in spec.entities {
+            if field(spec.metric, *form).is_some() {
+                assert!(
+                    READS.contains(&(spec.metric, *form)),
+                    "{} {} is mapped but not in READS",
+                    spec.metric,
+                    form.label()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_layout_does_not_depend_on_the_order_of_the_series() {
+    let series = synth::reference_series();
+    let mut reversed: Vec<SeriesKey> = series.iter().map(|d| d.key.clone()).collect();
+    let forward = layout(&reversed);
+    reversed.reverse();
+    let backward = layout(&reversed);
+    assert_eq!(forward.gpus, backward.gpus);
+    assert_eq!(forward.disks, backward.disks);
+    assert_eq!(forward.nets, backward.nets);
+    assert_eq!(forward.ccds, backward.ccds);
+    assert_eq!(forward.logical_processors(), 32);
+    assert_eq!(forward.gpus, synth::gpu_entities().to_vec());
+}
+
+#[test]
+fn busy_is_the_mean_over_unparked_processors_and_u_core_the_mean_of_the_busier_sibling() {
+    let lps: Vec<EntityKey> = (0..4)
+        .map(|lp| EntityKey::cpu_logical(0, 0, lp / 2, lp))
+        .collect();
+    let mut keys: Vec<SeriesKey> = lps.iter().map(|e| key("cpu.busy", e.clone())).collect();
+    keys.extend(lps.iter().map(|e| key("cpu.parked", e.clone())));
+    let mut m = Mapper::new(layout(&keys));
+    // Core 0: LP 0 at 1.0, LP 1 at 0.0; core 1 parked (LP 2 at 0.04, LP 3 at 0.02).
+    let busy = [1.0, 0.0, 0.04, 0.02];
+    let parked = [0.0, 0.0, 1.0, 1.0];
+    let samples: Vec<(SeriesId, Option<f64>)> = busy
+        .iter()
+        .chain(parked.iter())
+        .enumerate()
+        .map(|(i, v)| (SeriesId(i as u32), Some(*v)))
+        .collect();
+    let i = m.second(Timestamp::from_secs(10), &samples, None);
+    assert_eq!(i.cpu.busy, Some(0.5));
+    assert_eq!(i.cpu.busy_core, Some(1.0));
+    assert_eq!(i.cpu.unparked, Some(2));
+    assert_eq!(i.cpu.parked_max_busy, Some(0.04));
+    assert_eq!(i.cpu.max_lp_busy, Some(1.0));
+}
+
+/// Two CCDs of two logical processors each, with their per-CCD busy series.
+fn two_ccd_keys() -> Vec<SeriesKey> {
+    let lps: Vec<EntityKey> = (0..4u16)
+        .map(|lp| EntityKey::cpu_logical(0, lp / 2, lp / 2, lp))
+        .collect();
+    let mut keys: Vec<SeriesKey> = lps.iter().map(|e| key("cpu.busy", e.clone())).collect();
+    keys.extend(lps.iter().map(|e| key("cpu.parked", e.clone())));
+    keys.extend((0..2).map(|c| key("cpu.busy", EntityKey::cpu_ccd(0, c))));
+    keys
+}
+
+/// X3D-PLACEMENT: a CCD is parked when every one of its logical processors is.
+#[test]
+fn a_ccd_is_parked_when_all_its_processors_are() {
+    let keys = two_ccd_keys();
+    let mut m = Mapper::new(layout(&keys));
+    let second = |m: &mut Mapper, parked: [f64; 4]| {
+        let values = [0.5, 0.4, 0.0, 0.0]
+            .into_iter()
+            .chain(parked)
+            .chain([0.45, 0.0]);
+        let samples: Vec<(SeriesId, Option<f64>)> = values
+            .enumerate()
+            .map(|(i, v)| (SeriesId(i as u32), Some(v)))
+            .collect();
+        m.second(Timestamp::from_secs(10), &samples, None).cpu
+    };
+    assert_eq!(
+        second(&mut m, [0.0, 0.0, 1.0, 1.0]).ccd_parked,
+        [false, true]
+    );
+    assert_eq!(
+        second(&mut m, [0.0, 0.0, 1.0, 0.0]).ccd_parked,
+        [false, false],
+        "one unparked processor keeps the CCD unparked"
+    );
+    let busy_only: Vec<SeriesKey> = keys
+        .iter()
+        .filter(|k| k.metric.as_str() != "cpu.parked")
+        .cloned()
+        .collect();
+    let mut m = Mapper::new(layout(&busy_only));
+    let i = m.second(Timestamp::from_secs(10), &[(SeriesId(0), Some(0.5))], None);
+    assert!(i.cpu.ccd_parked.is_empty(), "unknown without parked flags");
+}
+
+/// X3D-PLACEMENT: the V-Cache CCD is the one whose L3 fact is the strictly largest, whichever its number.
+#[test]
+fn the_v_cache_ccd_comes_from_the_l3_facts() {
+    let l = layout(&two_ccd_keys());
+    let facts = |sizes: &[(u16, u64)]| {
+        let items: Vec<Item> = sizes
+            .iter()
+            .map(|(c, b)| Item::new(&format!("cpu.pkg0.ccd{c}.l3_bytes"), &b.to_string()).unwrap())
+            .collect();
+        MachineFacts::from_items(&items)
+    };
+    let vcache =
+        |f: &MachineFacts| -> Vec<bool> { l.inventory(f).ccds.iter().map(|c| c.vcache).collect() };
+    assert_eq!(
+        vcache(&facts(&[(0, 32 << 20), (1, 96 << 20)])),
+        [false, true]
+    );
+    assert_eq!(
+        vcache(&facts(&[(0, 96 << 20), (1, 32 << 20)])),
+        [true, false]
+    );
+    assert_eq!(
+        vcache(&facts(&[(0, 32 << 20), (1, 32 << 20)])),
+        [false, false],
+        "symmetric"
+    );
+    assert_eq!(
+        vcache(&facts(&[(0, 96 << 20)])),
+        [false, false],
+        "a size missing"
+    );
+    assert_eq!(vcache(&MachineFacts::default()), [false, false]);
+}
+
+#[test]
+fn malformed_l3_facts_are_left_out() {
+    let items: Vec<Item> = [
+        ("cpu.pkg0.ccd01.l3_bytes", "1"),
+        ("cpu.pkgx.ccd0.l3_bytes", "1"),
+        ("cpu.pkg0.ccd0.l3_bytes", "-5"),
+        ("cpu.pkg0.ccd1.l3_bytes", "0"),
+        ("cpu.pkg0.ccd2.l3_bytes", "99999999999999999999999"),
+        ("cpu.pkg0.ccd3.l3_bytes", "33554432"),
+    ]
+    .iter()
+    .map(|(k, v)| Item::new(k, v).unwrap())
+    .collect();
+    assert_eq!(
+        MachineFacts::from_items(&items).ccd_l3,
+        [(EntityKey::cpu_ccd(0, 3), 32 << 20)]
+    );
+}
+
+#[test]
+fn without_parking_series_the_unparked_count_is_unknown() {
+    let keys = vec![key("cpu.busy", EntityKey::cpu_logical(0, 0, 0, 0))];
+    let mut m = Mapper::new(layout(&keys));
+    let i = m.second(Timestamp::from_secs(1), &[(SeriesId(0), Some(0.3))], None);
+    assert_eq!(i.cpu.unparked, None);
+    assert_eq!(i.cpu.parked_max_busy, None);
+    assert_eq!(i.cpu.busy, Some(0.3));
+}
+
+#[test]
+fn a_missing_value_stays_missing() {
+    let keys = vec![
+        key("mem.total", EntityKey::memory()),
+        key("mem.available", EntityKey::memory()),
+    ];
+    let mut m = Mapper::new(layout(&keys));
+    let i = m.second(Timestamp::from_secs(1), &[(SeriesId(0), Some(64e9))], None);
+    assert_eq!(i.mem.available, None);
+    assert!(i.gpus.is_empty() && i.disks.is_empty() && i.nets.is_empty());
+    assert_eq!(i.processes, None);
+    let j = m.second(
+        Timestamp::from_secs(2),
+        &[(SeriesId(0), Some(64e9)), (SeriesId(1), Some(16e9))],
+        None,
+    );
+    assert_eq!(j.mem.available, Some(0.25));
+}
+
+#[test]
+fn compression_growth_needs_the_previous_second() {
+    let keys = vec![key("mem.compressed", EntityKey::memory())];
+    let mut m = Mapper::new(layout(&keys));
+    let at = |m: &mut Mapper, s: i64, v: f64| {
+        m.second(Timestamp::from_secs(s), &[(SeriesId(0), Some(v))], None)
+            .mem
+            .compression_growth_bytes_per_s
+    };
+    assert_eq!(at(&mut m, 1, 100e6), None);
+    assert_eq!(at(&mut m, 2, 180e6), Some(80e6));
+    assert_eq!(at(&mut m, 4, 200e6), None, "a gap restarts the growth");
+}
+
+#[test]
+fn the_busiest_thread_goes_to_the_largest_row_that_can_own_it() {
+    let keys = vec![
+        key("cpu.thread.max_busy", EntityKey::system()),
+        key("cpu.thread.saturated", EntityKey::system()),
+    ];
+    let mut m = Mapper::new(layout(&keys));
+    let procs = ProcSecond {
+        rows: vec![
+            row(10, "a.exe", 0.5),
+            row(11, "b.exe", 3.0),
+            row(12, "c.exe", 1.2),
+        ],
+        other: OtherIn::default(),
+        foreground: None,
+    };
+    let samples = [(SeriesId(0), Some(0.99)), (SeriesId(1), Some(3.0))];
+    let i = m.second(Timestamp::from_secs(1), &samples, Some(&procs));
+    let owners: Vec<(u32, u32)> = i
+        .processes
+        .as_deref()
+        .expect("processes")
+        .iter()
+        .filter_map(|p| p.top_thread.map(|_| (p.key.pid, p.saturated_threads)))
+        .collect();
+    assert_eq!(owners, [(11, 3)]);
+}
+
+#[test]
+fn without_stored_rows_the_thread_goes_to_a_placeholder_that_is_never_attributed() {
+    let keys = vec![key("cpu.thread.max_busy", EntityKey::system())];
+    let mut m = Mapper::new(layout(&keys));
+    let i = m.second(Timestamp::from_secs(1), &[(SeriesId(0), Some(1.0))], None);
+    let p = i.processes.expect("placeholder");
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].key.pid, 0);
+    assert_eq!(p[0].top_thread.map(|t| t.busy), Some(1.0));
+    let top = crate::score::top_thread(&i_with(p), None).expect("top thread");
+    assert!(top.w < 1.0, "a placeholder is background work");
+}
+
+fn i_with(p: Vec<ProcessSample>) -> SecondInput {
+    let mut i = SecondInput::empty(Timestamp::from_secs(1));
+    i.processes = Some(p);
+    i
+}
+
+#[test]
+fn parents_are_resolved_among_the_rows_of_the_second() {
+    let mut child = row(20, "cl.exe", 1.0);
+    child.parent_pid = 7;
+    let mut old = row(7, "old.exe", 0.1);
+    old.create_time = 10;
+    let mut parent = row(7, "msbuild.exe", 0.1);
+    parent.create_time = 900;
+    let mut later = row(7, "late.exe", 0.1);
+    later.create_time = 5_000;
+    let procs = ProcSecond {
+        rows: vec![child, old, later, parent],
+        other: OtherIn::default(),
+        foreground: None,
+    };
+    let mut m = Mapper::new(Layout::default());
+    let i = m.second(Timestamp::from_secs(1), &[], Some(&procs));
+    let list = i.processes.expect("processes");
+    let cl = list.iter().find(|p| p.image == "cl.exe").expect("cl");
+    assert_eq!(cl.parent.map(|k| k.create_time), Some(900));
+}
+
+#[test]
+fn process_rows_and_the_other_bucket_convert_to_si() {
+    let procs = ProcSecond {
+        rows: vec![row(10, "a.exe", 2.5)],
+        other: OtherIn {
+            processes: 40,
+            cpu_time: 5_000_000,
+            private_bytes: 1024,
+            io_bytes: 2,
+        },
+        foreground: None,
+    };
+    let mut m = Mapper::new(Layout::default());
+    let i = m.second(Timestamp::from_secs(1), &[], Some(&procs));
+    let p = &i.processes.clone().expect("processes")[0];
+    assert_eq!(p.cpu, 2.5);
+    assert_eq!(p.private_bytes, 50 << 20);
+    assert_eq!(p.io_bytes_per_s, 4096.0);
+    let o = i.other.expect("other");
+    assert_eq!(
+        (o.processes, o.cpu, o.private_bytes, o.io_bytes_per_s),
+        (40, 0.5, 1 << 30, 2048.0)
+    );
+    assert_eq!(i.other_cpu(), 0.5);
+}
+
+#[test]
+fn stored_rows_quantize_like_the_store() {
+    let live = ProcessRow {
+        pid: 9,
+        create_time: 1,
+        parent_pid: 4,
+        image: Arc::from("x.exe"),
+        cpu_time: Some(-5),
+        working_set: (3 << 20) + (1 << 19),
+        private_bytes: (2 << 20) + (1 << 19) - 1,
+        io_read_bytes: Some(512),
+        io_write_bytes: None,
+        threads: 1,
+        max_thread_busy: None,
+        busiest_thread_id: None,
+        saturated_threads: 0,
+        gpu: None,
+        session: None,
+        in_run: false,
+    };
+    let r = stored_row(&live);
+    assert_eq!(r.cpu_time, None, "a negative delta is not a delta");
+    assert_eq!((r.working_set, r.private_bytes), (4, 2), "round half up");
+    assert_eq!((r.io_read, r.io_write), (Some(1), None));
+}
+
+#[test]
+fn slow_samples_apply_one_period_after_their_tick_and_accumulate_once() {
+    let nvme = synth::disk_entities()[0].clone();
+    let keys = vec![
+        key("disk.throttle.time", nvme.clone()),
+        key("disk.temp", nvme),
+    ];
+    let mut m = Mapper::new(layout(&keys));
+    m.slow(
+        Timestamp::from_secs(30),
+        30_000_000,
+        &[(SeriesId(0), Some(2.0)), (SeriesId(1), Some(70.0))],
+    );
+    let at = |m: &mut Mapper, s: i64| {
+        m.second(Timestamp::from_secs(s), &[], None)
+            .disks
+            .first()
+            .map(|d| (d.nvme_thermal_events, d.composite_c))
+    };
+    assert_eq!(at(&mut m, 59), None, "not before tick + period");
+    assert_eq!(at(&mut m, 60), Some((Some(2), Some(70.0))));
+    assert_eq!(at(&mut m, 61), Some((Some(2), Some(70.0))), "counted once");
+    assert_eq!(at(&mut m, 120), None, "stale after three periods");
+    m.slow(
+        Timestamp::from_secs(120),
+        30_000_000,
+        &[(SeriesId(0), Some(1.0))],
+    );
+    assert_eq!(at(&mut m, 150), Some((Some(3), None)));
+}
+
+/// Regression: a newer slow sample that is not due yet must not hide the older one that still is (the slow
+/// frame of tick T + P arrives before the second T + 2P that starts its window).
+#[test]
+fn a_newer_slow_sample_does_not_hide_one_that_is_still_due() {
+    let nvme = synth::disk_entities()[0].clone();
+    let keys = vec![key("disk.temp", nvme)];
+    let mut m = Mapper::new(layout(&keys));
+    let p = 30_000_000;
+    m.slow(Timestamp::from_secs(30), p, &[(SeriesId(0), Some(60.0))]);
+    m.slow(Timestamp::from_secs(60), p, &[(SeriesId(0), Some(61.0))]);
+    let temp = |m: &mut Mapper, s: i64| {
+        m.second(Timestamp::from_secs(s), &[], None)
+            .disks
+            .first()
+            .and_then(|d| d.composite_c)
+    };
+    assert_eq!(temp(&mut m, 75), Some(60.0));
+    assert_eq!(temp(&mut m, 90), Some(61.0));
+}
+
+#[test]
+fn evicted_bytes_accumulate_from_the_stored_deltas() {
+    let g = synth::gpu_entities()[0].clone();
+    let keys = vec![key("gpu.vram.evicted", g)];
+    let mut m = Mapper::new(layout(&keys));
+    let total = |m: &mut Mapper, s: i64, d: f64| {
+        m.second(Timestamp::from_secs(s), &[(SeriesId(0), Some(d))], None)
+            .gpus[0]
+            .evicted_bytes_total
+    };
+    assert_eq!(total(&mut m, 1, 0.0), Some(0));
+    assert_eq!(total(&mut m, 2, 4096.0), Some(4096));
+    assert_eq!(total(&mut m, 3, 0.0), Some(4096));
+}
+
+#[test]
+fn disk_latency_is_weighted_by_operations() {
+    let d = synth::disk_entities()[1].clone();
+    let keys: Vec<SeriesKey> = [
+        "disk.read.ops",
+        "disk.write.ops",
+        "disk.read.latency",
+        "disk.write.latency",
+        "disk.read.bytes",
+        "disk.write.bytes",
+    ]
+    .iter()
+    .map(|m| key(m, d.clone()))
+    .collect();
+    let mut m = Mapper::new(layout(&keys));
+    let v = [30.0, 10.0, 0.002, 0.010, 30.0 * 4096.0, 10.0 * 65536.0];
+    let samples: Vec<(SeriesId, Option<f64>)> = v
+        .iter()
+        .enumerate()
+        .map(|(i, x)| {
+            (
+                id_of(&keys, keys[i].metric.as_str(), &keys[i].entity),
+                Some(*x),
+            )
+        })
+        .collect();
+    let i = m.second(Timestamp::from_secs(1), &samples, None);
+    let disk = i.disks[0];
+    assert!((disk.latency_ms.expect("latency") - 4.0).abs() < 1e-9);
+    assert!(
+        (disk.avg_transfer_bytes.expect("size") - (30.0 * 4096.0 + 655_360.0) / 40.0).abs() < 1e-9
+    );
+    assert_eq!(disk.write_latency_ms, Some(10.0));
+}
+
+#[test]
+fn gpu_devices_and_disk_models_come_from_the_entity_keys() {
+    let g = EntityKey::gpu(r"PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_C0\0&0&0&00000000")
+        .expect("key");
+    assert_eq!(gpu_device(&g).as_deref(), Some("1002:7550"));
+    let d = EntityKey::disk("WD_BLACK SN850X 4000GB", "S6/XYZ").expect("key");
+    assert_eq!(disk_model(&d).as_deref(), Some("WD_BLACK SN850X 4000GB"));
+    assert_eq!(gpu_device(&EntityKey::system()), None);
+    assert_eq!(disk_model(&EntityKey::memory()), None);
+}
+
+#[test]
+fn facts_are_read_from_the_inventory_snapshot() {
+    let facts = MachineFacts::from_items(&synth::reference_facts());
+    assert_eq!(facts.gpus.len(), 2);
+    assert_eq!(facts.gpus[1].kind, Some(GpuKind::Integrated));
+    assert_eq!(facts.gpus[0].dedicated_bytes, Some(16_974_905_344));
+    assert_eq!(facts.disks[1].class, DiskClass::Hdd);
+    let d = facts.display.expect("display");
+    assert_eq!((d.refresh_hz, d.vrr), (60.0, false));
+    let bad = [
+        Item::new("gpu.x.kind", "discrete").expect("item"),
+        Item::new("gpu.0.kind", "quantum").expect("item"),
+        Item::new("display.0.mode", "garbage").expect("item"),
+    ];
+    let f = MachineFacts::from_items(&bad);
+    assert!(f.gpus.is_empty() && f.display.is_none(), "{f:?}");
+}
+
+#[test]
+fn the_inventory_of_the_reference_series_and_facts_is_the_reference_machine_where_facts_exist() {
+    let keys: Vec<SeriesKey> = synth::reference_series()
+        .into_iter()
+        .map(|d| d.key)
+        .collect();
+    let inv = layout(&keys).inventory(&MachineFacts::from_items(&synth::reference_facts()));
+    let reference = Inventory::reference_machine();
+    assert_eq!(inv.logical_processors, reference.logical_processors);
+    assert_eq!(inv.ccds.len(), reference.ccds.len());
+    assert_eq!(inv.display, reference.display);
+    assert_eq!(inv.dgpu(), reference.dgpu());
+    for (a, b) in inv.gpus.iter().zip(&reference.gpus) {
+        assert_eq!(
+            (a.kind, a.dedicated_bytes, a.hags),
+            (b.kind, b.dedicated_bytes, b.hags)
+        );
+    }
+    for (a, b) in inv.disks.iter().zip(&reference.disks) {
+        assert_eq!(a.class, b.class);
+    }
+    for (a, b) in inv.nets.iter().zip(&reference.nets) {
+        assert_eq!(a.kind, b.kind);
+    }
+    assert_eq!(inv.ccds, reference.ccds);
+    assert_eq!(inv.cpu, reference.cpu);
+}
+
+/// cpu-support.md §5.2 and §6.1: group kinds, classes and logical processors, the vendor and the facts table's
+/// TjMax reach the inventory; malformed values are left out, and a missing fact is a normal state.
+#[test]
+fn group_and_cpu_facts_reach_the_inventory() {
+    let l = layout(&two_ccd_keys());
+    let items: Vec<Item> = [
+        ("cpu.vendor", "GenuineIntel"),
+        ("cpu.name", "13th Gen Intel(R) Core(TM) i9-13900K"),
+        ("cpu.pkg0.ccd0.kind", "p_cores"),
+        ("cpu.pkg0.ccd0.efficiency_class", "1"),
+        ("cpu.pkg0.ccd1.kind", "e_cluster"),
+        ("cpu.pkg0.ccd1.efficiency_class", "007"),
+        ("cpu.pkg0.ccd01.kind", "ccd"),
+        ("cpu.pkg0.ccd2.kind", "quantum"),
+    ]
+    .iter()
+    .map(|(k, v)| Item::new(k, v).unwrap())
+    .collect();
+    let inv = l.inventory(&MachineFacts::from_items(&items));
+    let groups: Vec<(Option<GroupKind>, Option<u8>, u32)> = inv
+        .ccds
+        .iter()
+        .map(|c| (c.kind, c.efficiency_class, c.lps))
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            (Some(GroupKind::PCores), Some(1), 2),
+            (Some(GroupKind::ECluster), None, 2)
+        ]
+    );
+    assert_eq!(inv.cpu.vendor, Some(CpuVendor::Intel));
+    assert_eq!(inv.cpu.tjmax_c, Some(100.0));
+    let none = l.inventory(&MachineFacts::default());
+    assert!(
+        none.ccds
+            .iter()
+            .all(|c| c.kind.is_none() && c.efficiency_class.is_none())
+    );
+    assert_eq!(none.cpu, CpuFacts::default());
+    let by_name =
+        MachineFacts::from_items(&[
+            Item::new("cpu.name", "AMD Ryzen 9 9950X3D 16-Core Processor").unwrap(),
+        ]);
+    assert_eq!(by_name.cpu().vendor, Some(CpuVendor::Amd), "from the name");
+    assert_eq!(by_name.cpu().tjmax_c, Some(95.0));
+}
+
+/// cpu-support.md §4.3: the broker's Intel package series reach `CpuSignals::msr`, the throttle mask only as a
+/// whole number below 2^24 (N3B-F09); an Intel machine does not miss the Ryzen Master SDK.
+#[test]
+fn intel_package_series_reach_the_msr_signals() {
+    let pkg = EntityKey::cpu_package(0);
+    let keys: Vec<SeriesKey> = INTEL_READS
+        .iter()
+        .map(|m| key(m, pkg.clone()))
+        .chain([key("cpu.busy", EntityKey::cpu_logical(0, 0, 0, 0))])
+        .collect();
+    let mut m = Mapper::new(layout(&keys));
+    let values = [62.0, 100.0, 9.0, 125.0, 253.0, 56.0, 0.5];
+    let samples: Vec<(SeriesId, Option<f64>)> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (SeriesId(i as u32), Some(*v)))
+        .collect();
+    let i = m.second(Timestamp::from_secs(1), &samples, None);
+    assert_eq!(
+        i.cpu.msr,
+        Some(MsrSignals {
+            package_temp_c: Some(62.0),
+            temp_limit_c: Some(100.0),
+            throttle: Some(9),
+            pl1_w: Some(125.0),
+            pl2_w: Some(253.0),
+            pl1_time_s: Some(56.0),
+        })
+    );
+    assert!(
+        !i.unavailable
+            .iter()
+            .any(|(s, _)| *s == Source::RyzenMasterSdk)
+    );
+    let bad = m.second(
+        Timestamp::from_secs(2),
+        &[(SeriesId(2), Some(9.5)), (SeriesId(6), Some(0.5))],
+        None,
+    );
+    assert_eq!(bad.cpu.msr.and_then(|s| s.throttle), None, "not a mask");
+    assert!(bad.cpu.msr.is_some());
+    let none = m.second(Timestamp::from_secs(3), &[(SeriesId(6), Some(0.5))], None);
+    assert_eq!(none.cpu.msr, None);
+}
+
+/// cpu-support.md §6.1: the share of each group's logical processors that are unparked.
+#[test]
+fn each_group_has_its_unparked_share() {
+    let keys = two_ccd_keys();
+    let mut m = Mapper::new(layout(&keys));
+    let values = [0.5, 0.4, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.45, 0.0];
+    let samples: Vec<(SeriesId, Option<f64>)> = values
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (SeriesId(i as u32), Some(v)))
+        .collect();
+    let i = m.second(Timestamp::from_secs(1), &samples, None);
+    assert_eq!(i.cpu.ccd_unparked, [0.5, 0.0]);
+    let busy_only: Vec<(SeriesId, Option<f64>)> = samples[..4].to_vec();
+    let i = m.second(Timestamp::from_secs(2), &busy_only, None);
+    assert!(
+        i.cpu.ccd_unparked.is_empty(),
+        "unknown without parked flags"
+    );
+}
+
+#[test]
+fn without_facts_an_nvme_health_series_makes_a_disk_flash() {
+    let keys: Vec<SeriesKey> = synth::reference_series()
+        .into_iter()
+        .map(|d| d.key)
+        .collect();
+    let inv = layout(&keys).inventory(&MachineFacts::default());
+    assert_eq!(inv.disks[0].class, DiskClass::Nvme);
+    assert_eq!(inv.disks[1].class, DiskClass::Unknown);
+    assert!(inv.gpus.iter().all(|g| g.kind == GpuKind::Discrete));
+}
+
+#[test]
+fn a_synthesized_second_maps_back_to_its_signals() {
+    let series = synth::reference_series();
+    let keys: Vec<SeriesKey> = series.iter().map(|d| d.key.clone()).collect();
+    let mut m = Mapper::new(layout(&keys));
+    let mut s = synth::Synth::new();
+    let mut input = SecondInput::empty(Timestamp::from_secs(5));
+    input.cpu.busy = Some(0.6);
+    input.cpu.busy_core = Some(0.9);
+    input.cpu.unparked = Some(32);
+    input.cpu.parked_max_busy = Some(0.0);
+    input.cpu.ready_threads = Some(12.0);
+    input.mem.available = Some(0.25);
+    input.mem.pages_input_per_s = Some(300.0);
+    let values = s.values(&input);
+    let samples: Vec<(SeriesId, Option<f64>)> = values
+        .iter()
+        .map(|(k, v)| (id_of(&keys, k.metric.as_str(), &k.entity), *v))
+        .collect();
+    let out = m.second(input.t, &samples, None);
+    let close = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+        (a, b) => a == b,
+    };
+    assert!(close(out.cpu.busy, Some(0.6)), "{:?}", out.cpu.busy);
+    assert!(
+        close(out.cpu.busy_core, Some(0.9)),
+        "{:?}",
+        out.cpu.busy_core
+    );
+    assert_eq!(out.cpu.unparked, Some(32));
+    assert!(close(out.mem.available, Some(0.25)));
+    assert!(close(out.mem.pages_input_per_s, Some(300.0)));
+    assert!(close(out.cpu.ready_threads, Some(12.0)));
+}
+
+#[test]
+fn stored_gpu_use_and_the_foreground_reach_the_classifier_input() {
+    let mut game = row(30, "game.exe", 1.0);
+    game.gpu = Some([625, 0, 0]);
+    let mut browser = row(31, "msedge.exe", 0.1);
+    browser.gpu = Some([0, 0, 50]);
+    let procs = ProcSecond {
+        rows: vec![game, browser, row(32, "idle.exe", 0.0)],
+        other: OtherIn::default(),
+        foreground: Some((30, 1_030)),
+    };
+    let mut m = Mapper::new(Layout::default());
+    let i = m.second(Timestamp::from_secs(1), &[], Some(&procs));
+    let fg = i.session.foreground.expect("the stored foreground");
+    assert_eq!((fg.pid, fg.create_time), (30, 1_030));
+    let p = i.process(fg).expect("its row");
+    assert_eq!(
+        p.gpu_on(0).util_3d,
+        0.625,
+        "any adapter the rules ask about"
+    );
+    assert_eq!(p.gpu_on(1).util_3d, 0.625);
+    let b = i
+        .processes
+        .as_deref()
+        .and_then(|l| l.iter().find(|p| p.image == "msedge.exe"))
+        .expect("browser");
+    assert_eq!(b.gpu_on(0).util_video_codec, 0.05);
+    let idle = i
+        .processes
+        .as_deref()
+        .and_then(|l| l.iter().find(|p| p.image == "idle.exe"))
+        .expect("idle");
+    assert!(idle.gpu.is_empty(), "no GPU data, no entry");
+    // A foreground that names no row of the second is no foreground.
+    let stray = ProcSecond {
+        foreground: Some((30, 9)),
+        ..procs
+    };
+    let i = m.second(Timestamp::from_secs(2), &[], Some(&stray));
+    assert_eq!(i.session.foreground, None);
+}
+
+/// AI.1: the stored `gpu.proc.*` series give the GPU memory of the rows they name: the instance of the PID
+/// created last, on the adapter of the series; a PID without a row gives nothing, and the engine use of the
+/// row is kept.
+#[test]
+fn stored_gpu_process_memory_reaches_the_rows_it_names() {
+    let [dgpu, igpu] = synth::gpu_entities();
+    let keys = vec![
+        key("gpu.proc.first.pid", dgpu.clone()),
+        key("gpu.proc.first.local", dgpu.clone()),
+        key("gpu.proc.first.non_local", dgpu.clone()),
+        key("gpu.proc.second.pid", dgpu.clone()),
+        key("gpu.proc.second.local", dgpu.clone()),
+        key("gpu.proc.second.non_local", dgpu.clone()),
+        key("gpu.proc.first.pid", igpu.clone()),
+        key("gpu.proc.first.local", igpu.clone()),
+        key("gpu.proc.first.non_local", igpu.clone()),
+    ];
+    let mut m = Mapper::new(layout(&keys));
+    let samples = vec![
+        (id_of(&keys, "gpu.proc.first.pid", &dgpu), Some(40.0)),
+        (id_of(&keys, "gpu.proc.first.local", &dgpu), Some(15.1e9)),
+        (id_of(&keys, "gpu.proc.first.non_local", &dgpu), Some(6.3e9)),
+        (id_of(&keys, "gpu.proc.second.pid", &dgpu), Some(77.0)),
+        (id_of(&keys, "gpu.proc.second.local", &dgpu), Some(1.0e9)),
+        (id_of(&keys, "gpu.proc.second.non_local", &dgpu), None),
+    ];
+    let mut ollama = row(40, "ollama.exe", 2.0);
+    ollama.gpu = Some([0, 900, 0]);
+    let mut old = row(40, "ollama.exe", 0.0);
+    old.create_time = 5;
+    let procs = ProcSecond {
+        rows: vec![old, ollama, row(41, "explorer.exe", 0.1)],
+        other: OtherIn::default(),
+        foreground: None,
+    };
+    let i = m.second(Timestamp::from_secs(1), &samples, Some(&procs));
+    let list = i.processes.as_deref().expect("rows");
+    let newest = list
+        .iter()
+        .find(|p| p.key.pid == 40 && p.key.create_time == 1_040)
+        .expect("ollama");
+    let g = newest.gpu_on(0);
+    assert_eq!(
+        (g.local_bytes, g.nonlocal_bytes),
+        (15_100_000_000, 6_300_000_000)
+    );
+    assert_eq!(g.util_compute, 0.9, "the stored engine use stays");
+    assert_eq!(newest.gpu_on(1).local_bytes, 0, "no iGPU memory");
+    let older = list
+        .iter()
+        .find(|p| p.key.pid == 40 && p.key.create_time == 5)
+        .expect("older instance");
+    assert!(older.gpu_memory.is_empty(), "only the newest instance");
+    assert!(
+        list.iter().all(|p| p.key.pid != 77),
+        "PID 77 has no row: nothing is attributed"
+    );
+    // A GPU with only per-process values is no adapter signal.
+    assert!(i.gpus.is_empty());
+}
+
+/// AI.1: a fixture's per-process GPU memory survives the stored form (synthesized `gpu.proc.*` series and
+/// rows), so the AI rules see the same placement online and offline.
+#[test]
+fn synthesized_gpu_process_memory_maps_back() {
+    let series = synth::reference_series();
+    let keys: Vec<SeriesKey> = series.iter().map(|d| d.key.clone()).collect();
+    let mut m = Mapper::new(layout(&keys));
+    let mut s = synth::Synth::new();
+    let mut input = SecondInput::empty(Timestamp::from_secs(5));
+    let holder = |pid: u32, image: &str, local: u64, nonlocal: u64| ProcessSample {
+        key: crate::signals::ProcessKey {
+            pid,
+            create_time: 100 + i64::from(pid),
+        },
+        image: image.into(),
+        cpu: 0.5,
+        gpu: vec![ProcessGpu {
+            adapter: 0,
+            util_compute: 0.8,
+            local_bytes: local,
+            nonlocal_bytes: nonlocal,
+            ..ProcessGpu::default()
+        }],
+        ..ProcessSample::default()
+    };
+    input.processes = Some(vec![
+        holder(40, "ollama.exe", 15 << 30, 6 << 30),
+        holder(41, "game.exe", 2 << 30, 0),
+        holder(42, "msedge.exe", 1 << 30, 0),
+    ]);
+    let values = s.values(&input);
+    let samples: Vec<(SeriesId, Option<f64>)> = values
+        .iter()
+        .map(|(k, v)| (id_of(&keys, k.metric.as_str(), &k.entity), *v))
+        .collect();
+    let rows = synth::process_tick(&input).map(|t| stored_second(&t));
+    let out = m.second(input.t, &samples, rows.as_ref());
+    let mem = |pid: u32| {
+        out.processes
+            .as_deref()
+            .and_then(|l| l.iter().find(|p| p.key.pid == pid))
+            .map(|p| (p.gpu_on(0).local_bytes, p.gpu_on(0).nonlocal_bytes))
+    };
+    assert_eq!(mem(40), Some((15 << 30, 6 << 30)));
+    assert_eq!(mem(41), Some((2 << 30, 0)));
+    assert_eq!(mem(42), Some((0, 0)), "a third holder is not stored");
+}
+
+#[test]
+fn stored_seconds_keep_gpu_use_and_a_foreground_whose_row_is_kept() {
+    let mut live = ProcessRow {
+        pid: 9,
+        create_time: 1,
+        parent_pid: 4,
+        image: Arc::from("game.exe"),
+        cpu_time: Some(10),
+        working_set: 0,
+        private_bytes: 0,
+        io_read_bytes: None,
+        io_write_bytes: None,
+        threads: 1,
+        max_thread_busy: None,
+        busiest_thread_id: None,
+        saturated_threads: 0,
+        gpu: Some(perfy_model::process::GpuUse {
+            util_3d: 0.3005,
+            util_compute: 1.2,
+            util_video_codec: 0.0,
+        }),
+        session: None,
+        in_run: false,
+    };
+    assert_eq!(
+        stored_row(&live).gpu,
+        Some([301, 1000, 0]),
+        "0.1 %, half up, clamped"
+    );
+    let tick = ProcessTick {
+        rows: vec![live.clone()],
+        other: perfy_model::process::OtherBucket::default(),
+        foreground: Some((9, 1)),
+    };
+    assert_eq!(stored_second(&tick).foreground, Some((9, 1)));
+    // A row whose PID does not fit the store is folded into "other", and its foreground with it.
+    live.pid = u64::MAX;
+    let folded = ProcessTick {
+        rows: vec![live],
+        other: perfy_model::process::OtherBucket::default(),
+        foreground: Some((u64::MAX, 1)),
+    };
+    assert_eq!(stored_second(&folded).foreground, None);
+}
+
+/// DEC-100 item 5: the agent's session facts and GPU values reach the input; the Game Mode setting is only a
+/// fact when it is off, and ADLX VRAM in use stands in for a missing PDH dedicated usage.
+#[test]
+fn agent_session_and_gpu_values_reach_the_classifier_input() {
+    let g = synth::gpu_entities()[0].clone();
+    let keys = vec![
+        key("session.game_mode", EntityKey::system()),
+        key("session.interactive", EntityKey::system()),
+        key("gpu.power.board", g.clone()),
+        key("gpu.util.memory", g.clone()),
+        key("gpu.vram.used", g.clone()),
+        key("gpu.vram.dedicated", g),
+    ];
+    let mut m = Mapper::new(layout(&keys));
+    let second = |m: &mut Mapper, s: i64, values: [Option<f64>; 6]| {
+        let samples: Vec<(SeriesId, Option<f64>)> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (SeriesId(i as u32), *v))
+            .collect();
+        m.second(Timestamp::from_secs(s), &samples, None)
+    };
+    let mib = 1_048_576.0;
+    let on = second(
+        &mut m,
+        1,
+        [
+            Some(1.0),
+            Some(1.0),
+            Some(212.5),
+            Some(0.42),
+            Some(9000.0 * mib),
+            None,
+        ],
+    );
+    assert_eq!(
+        on.session.game_mode, None,
+        "the setting on says nothing about Game Mode being active"
+    );
+    assert_eq!(on.session.interactive, Some(true));
+    let gpu = on.gpus[0];
+    assert_eq!(gpu.board_power_w, Some(212.5));
+    assert_eq!(gpu.mem_activity, Some(0.42));
+    assert_eq!(gpu.local_bytes, Some(9000 * 1_048_576));
+    assert!(
+        !on.unavailable
+            .iter()
+            .any(|(s, _)| matches!(s, Source::Agent | Source::Adlx))
+    );
+    let off = second(
+        &mut m,
+        2,
+        [
+            Some(0.0),
+            Some(0.0),
+            None,
+            Some(1.5),
+            Some(9000.0 * mib),
+            Some(8000.0 * mib),
+        ],
+    );
+    assert_eq!(off.session.game_mode, Some(false));
+    assert_eq!(off.session.interactive, Some(false));
+    assert_eq!(off.gpus[0].board_power_w, None);
+    assert_eq!(off.gpus[0].mem_activity, Some(1.0), "clamped to 0-1");
+    assert_eq!(off.gpus[0].local_bytes, Some(8000 * 1_048_576), "PDH first");
+    let none = second(&mut m, 3, [None; 6]);
+    assert_eq!(none.session, SessionSignals::default());
+}
+
+#[test]
+fn without_agent_series_the_agent_and_adlx_are_listed_as_unavailable() {
+    let keys = vec![key("cpu.queue.ready", EntityKey::system())];
+    let i = Mapper::new(layout(&keys)).second(Timestamp::from_secs(1), &[], None);
+    assert!(
+        i.unavailable
+            .contains(&(Source::Agent, ReasonCode::NoAgentInSession))
+    );
+    assert!(
+        i.unavailable
+            .contains(&(Source::Adlx, ReasonCode::NoAgentInSession))
+    );
+}
+
+/// #79 (GP-01, GP-04; BC-2515): on the live path (stored series, `Mapper::inventory`) the RX 9070 at its
+/// 304 W plateau gets the `power` tag from the per-model prior without any limit series, the measured limit
+/// replaces the prior (a +10 % slider: 334 W, so 303 W no longer tags), and a hotspot at its 110 °C limit gets
+/// `thermal`. An unknown model has no prior and no tag; a garbage measured limit falls back to the prior.
+#[test]
+fn the_live_path_tags_a_gpu_at_its_power_or_hotspot_limit() {
+    use crate::label::Tag;
+    let g = synth::gpu_entities()[0].clone();
+    let keys = vec![
+        key("gpu.power.board", g.clone()),
+        key("gpu.temp.hotspot", g.clone()),
+        key("gpu.power.limit", g.clone()),
+        key("gpu.temp.hotspot.limit", g.clone()),
+        key("gpu.util", g),
+    ];
+    let l = layout(&keys);
+    let inv = l.inventory(&MachineFacts::from_items(&synth::reference_facts()));
+    assert_eq!(inv.gpus[0].power_cap_w, 304.0, "1002:7550 prior");
+    assert_eq!(inv.gpus[0].hotspot_limit_c, Some(110.0));
+    assert_eq!(inv.gpus.len(), 1);
+    let other = gpu_device(&synth::gpu_entities()[1]).expect("device");
+    assert_eq!(
+        crate::inventory::gpu_prior(&other),
+        None,
+        "{other} has no prior"
+    );
+    assert!(crate::inventory::gpu_prior("1002:7550").is_some());
+    // An unknown model, in either case of its hex letters.
+    assert_eq!(crate::inventory::gpu_prior("10DE:2B85"), None);
+    assert_eq!(crate::inventory::gpu_prior("10de:2b85"), None);
+    let tags = |values: [Option<f64>; 5], inv: &Inventory| {
+        let mut m = Mapper::new(l.clone());
+        let samples: Vec<(SeriesId, Option<f64>)> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (SeriesId(i as u32), *v))
+            .collect();
+        let input = m.second(Timestamp::from_secs(1), &samples, None);
+        let ctx = crate::score::ScoreContext {
+            inv,
+            wan_bps: None,
+            workload: None,
+            frames: None,
+            frames_applicable: false,
+            vram: &[],
+        };
+        let capped = crate::label::CappedTest::default();
+        let ti = crate::tags::TagInputs {
+            input: &input,
+            ctx: &ctx,
+            top: None,
+            cpu_all_smoothed: None,
+            capped: &capped,
+            vram: &[],
+            gpu_on: &[],
+            net_on: &[],
+        };
+        crate::tags::TagState::new().evaluate(&ti).0
+    };
+    let busy = Some(0.99);
+    // Prior only (no agent limit series, or seconds stored before #79).
+    let t = tags([Some(303.0), Some(80.0), None, None, busy], &inv);
+    assert!(t.contains(Tag::Power) && !t.contains(Tag::Thermal), "{t}");
+    // The measured limit replaces the prior: at +10 % (334 W) 303 W is below .97 x 334 W.
+    let t = tags([Some(303.0), Some(80.0), Some(334.0), None, busy], &inv);
+    assert!(!t.contains(Tag::Power), "{t}");
+    // A garbage measured limit (NaN, 0, absurd) falls back to the prior instead of hiding or forcing the tag.
+    for bad in [f64::NAN, 0.0, -5.0, 1e9] {
+        let t = tags([Some(303.0), Some(80.0), Some(bad), None, busy], &inv);
+        assert!(t.contains(Tag::Power), "{bad}: {t}");
+    }
+    // Hotspot at its limit: measured, then the prior; a garbage measured limit falls back to the prior.
+    for limit in [Some(110.0), None, Some(0.0), Some(f64::INFINITY)] {
+        let t = tags([Some(150.0), Some(108.0), None, limit, busy], &inv);
+        assert!(
+            t.contains(Tag::Thermal) && !t.contains(Tag::Power),
+            "{limit:?}: {t}"
+        );
+    }
+    // An unknown model: no prior, so neither tag from board power or hotspot alone.
+    let mut unknown = inv.clone();
+    unknown.gpus[0].power_cap_w = 0.0;
+    unknown.gpus[0].hotspot_limit_c = None;
+    let t = tags([Some(303.0), Some(108.0), None, None, busy], &unknown);
+    assert!(!t.contains(Tag::Power) && !t.contains(Tag::Thermal), "{t}");
+    // ... but the agent's measured limits still work there.
+    let t = tags(
+        [Some(303.0), Some(108.0), Some(304.0), Some(110.0), busy],
+        &unknown,
+    );
+    assert!(t.contains(Tag::Power) && t.contains(Tag::Thermal), "{t}");
+    // Limits alone are no reading of the adapter.
+    let mut m = Mapper::new(l.clone());
+    let i = m.second(
+        Timestamp::from_secs(1),
+        &[(SeriesId(2), Some(304.0)), (SeriesId(3), Some(110.0))],
+        None,
+    );
+    assert!(i.gpus.is_empty(), "{:?}", i.gpus);
+}
+
+#[test]
+fn synthesized_session_facts_and_gpu_values_map_back() {
+    let series = synth::reference_series();
+    let keys: Vec<SeriesKey> = series.iter().map(|d| d.key.clone()).collect();
+    let mut m = Mapper::new(layout(&keys));
+    let mut s = synth::Synth::new();
+    for (game_mode, expected) in [(Some(false), Some(false)), (Some(true), None), (None, None)] {
+        let mut input = SecondInput::empty(Timestamp::from_secs(7));
+        input.session.game_mode = game_mode;
+        input.session.interactive = Some(true);
+        input.gpus = vec![GpuSignals {
+            adapter: 0,
+            board_power_w: Some(180.0),
+            mem_activity: Some(0.66),
+            ..GpuSignals::default()
+        }];
+        let samples: Vec<(SeriesId, Option<f64>)> = s
+            .values(&input)
+            .iter()
+            .map(|(k, v)| (id_of(&keys, k.metric.as_str(), &k.entity), *v))
+            .collect();
+        let out = m.second(input.t, &samples, None);
+        assert_eq!(out.session.game_mode, expected, "{game_mode:?}");
+        assert_eq!(out.session.interactive, Some(true));
+        let g = out.gpus.iter().find(|g| g.adapter == 0).expect("dGPU");
+        assert_eq!(g.board_power_w, Some(180.0));
+        assert_eq!(g.mem_activity, Some(0.66));
+    }
+}
+
+/// DEC-99 item 4: a stored row in a `perfy run` tree is labelled BUILD, and the label makes the second BUILD
+/// through the workload rule even for a process outside the compiler seed list.
+#[test]
+fn rows_of_a_perfy_run_tree_are_labelled_build() {
+    let mut m = Mapper::new(layout(&[]));
+    let mut tool = row(40, "mytool.exe", 4.0);
+    tool.in_run = true;
+    let procs = ProcSecond {
+        rows: vec![tool, row(41, "chrome.exe", 1.0)],
+        ..ProcSecond::default()
+    };
+    let i = m.second(Timestamp::from_secs(3), &[], Some(&procs));
+    let labels: Vec<(u32, Option<crate::workload::Workload>)> = i
+        .processes
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|p| (p.key.pid, p.label))
+        .collect();
+    assert_eq!(
+        labels,
+        [(40, Some(crate::workload::Workload::Build)), (41, None)]
+    );
+}
+
+/// SG4-F24: a stored frame second with an implausible fps or a negative p99 does not reach the classifier as
+/// such: the fps falls back to the median's, the p99 is absent (as the other frame times).
+#[test]
+fn implausible_frame_values_are_left_out() {
+    let mut v = Values::new(&Layout::default());
+    v.cpu[CpuField::FrameP50 as usize] = Some(0.01);
+    v.cpu[CpuField::FrameP99 as usize] = Some(-0.5);
+    v.cpu[CpuField::FrameFps as usize] = Some(1e9);
+    let f = frames(&v).expect("a frame second");
+    assert_eq!(f.frame_p99_ms, None);
+    assert_eq!(f.fps, Some(100.0));
+}
+
+/// R3-F02: the fallback rate from the median frame time is bounded like a stored rate: a median of 10 µs would
+/// give 100 000 fps, above `MAX_FRAME_FPS`, so the second has no rate.
+#[test]
+fn the_fallback_frame_rate_is_bounded() {
+    let mut v = Values::new(&Layout::default());
+    v.cpu[CpuField::FrameP50 as usize] = Some(1e-5);
+    assert_eq!(frames(&v).expect("a frame second").fps, None);
+}
+
+/// #83: `gpu.util` arrives from several sources and one can miss the load (PDH reads 0.008 under a Vulkan
+/// compute load that ADLX reads as 0.97): the highest reading of the second is the adapter's overall
+/// utilisation, whichever order the samples are fed in (offline = online).
+#[test]
+fn the_overall_gpu_utilisation_is_the_highest_of_its_sources() {
+    let gpu = synth::gpu_entities()[0].clone();
+    let util = |source: &str| SeriesKey {
+        metric: MetricName::new("gpu.util").expect("name"),
+        entity: gpu.clone(),
+        source: SourceName::new(source).expect("source"),
+    };
+    let keys = vec![util("pdh"), util("adlx")];
+    for samples in [
+        vec![(SeriesId(0), Some(0.008)), (SeriesId(1), Some(0.97))],
+        vec![(SeriesId(1), Some(0.97)), (SeriesId(0), Some(0.008))],
+    ] {
+        let mut m = Mapper::new(layout(&keys));
+        let input = m.second(Timestamp::from_secs(0), &samples, None);
+        let g = input.gpus.first().expect("one adapter");
+        assert_eq!(g.util, Some(0.97));
+        assert_eq!(g.busy(), Some(0.97));
+    }
+}

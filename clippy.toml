@@ -1,0 +1,8 @@
+# Methods banned after the SQLite dependency audit (docs/security/dependencies.md section 3.5, M1a.12).
+disallowed-methods = [
+    { path = "rusqlite::Connection::column_metadata", reason = "returns pointers that SQLite frees on a schema change: use-after-free from safe code" },
+    { path = "rusqlite::Connection::busy_handler", reason = "a busy handler must not use the connection; use busy_timeout" },
+    { path = "rusqlite::Statement::expanded_sql", reason = "contains bound values, which must not reach logs" },
+    { path = "rusqlite::auto_extension::reset_auto_extension", reason = "changes process-wide SQLite state" },
+    { path = "rusqlite::auto_extension::cancel_auto_extension", reason = "changes process-wide SQLite state" },
+]

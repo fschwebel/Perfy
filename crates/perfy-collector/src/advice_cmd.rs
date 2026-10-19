@@ -1,0 +1,2707 @@
+//! `perfy-collector query advice`: the day-0 advice D1-D9 (`perfy_analyze::advice`, docs/design/advisor.md
+//! §3-§5) from what the store holds, read-only: the latest inventory snapshot, the inventory change events of
+//! the last [`CHANGE_DAYS`] days, and summary telemetry built here from the stored series:
+//!
+//! - memory and commit over the last [`MEMORY_DAYS`] days (`mem.total`, `mem.available`, `mem.commit`,
+//!   `mem.commit.limit`, `mem.pagefile.usage`, joined per tick); the commit peak is the second-highest daily peak
+//!   without the seconds in which a known stress tool ran, read from the process rows (DEC-142);
+//! - the SoC voltage peak over the last [`SOC_DAYS`] days (`cpu.voltage.soc`, source `rmsdk`, usable samples
+//!   only);
+//! - per disk, the first and the latest `disk.crc_errors` value (ATA) since the series started, and the NVMe
+//!   disks; only the model part of the entity key is used (never the serial);
+//! - per disk with a `disk.write.bytes` series (keyed by entity, passed by model), the daily fill level and the
+//!   per-minute rates of its long writes for the SSD fill rule D11 ([`crate::advice_drive`]);
+//! - the network interface with the most traffic over the last [`NETWORK_HOURS`] hours, Wi-Fi when it has a
+//!   `net.wifi.rssi` series (median RSSI), else "other", with the classifier's stored NET episodes tagged
+//!   `wifi_degraded` and `wan_bound` over the telemetry window ([`crate::workload_cmd::WORKLOAD_DAYS`]);
+//! - the CPU-family telemetry of D12 and D14 over the last [`crate::advice_cpu::CPU_DAYS`] days, passed with
+//!   `advice::evaluate_with` ([`crate::advice_cpu`]): the integrated GPU's 3D use in the seconds labelled in use,
+//!   and the broker's Intel power limits and throttle seconds.
+//!
+//! Then the per-workload telemetry advice (advisor.md §6, M7b) over the stored labels
+//! ([`crate::workload_cmd`]). The System log is not read (no source yet), so the stability watch reports
+//! insufficient evidence. The platform facts are the built-in ones. Every string printed goes through
+//! `perfy_model::sanitize`.
+
+use crate::advice_timing::mark;
+use perfy_analyze::advice::inputs::{
+    CommitHolder, CounterSpan, DiskProtocol, DiskSummary, DriveWrites, LinkKind, MemorySummary,
+    NetworkSummary, SOC_RECENT_HOURS, SocFold, SocVoltageSummary, StressCommit, WorkloadUse,
+};
+use perfy_analyze::advice::workload_history::{
+    GameListedSeconds, StoredHistory, VramPeak, X3dPlacement,
+};
+use perfy_analyze::advice::workload_rules::{
+    self, EpisodeSummary, SessionSummary, WorkloadAdvice, WorkloadInputs, WorkloadTelemetry,
+};
+use perfy_analyze::advice::{
+    self, Advice, ChangeEvent, CpuTelemetry, Inputs, PlatformFacts, Telemetry,
+};
+use perfy_analyze::label::Tag;
+use perfy_analyze::mapper::{MachineFacts, ProcSecond, gpu_device};
+use perfy_analyze::score::ResourceKind;
+use perfy_analyze::workload::Workload;
+use perfy_model::identity::{EntityKey, unescape_part};
+use perfy_model::time::Timestamp;
+use perfy_store::catalogue::SeriesEntry;
+use perfy_store::event::Event;
+use perfy_store::view::StoreView;
+use std::collections::{BTreeMap, HashMap};
+
+/// Days of SoC voltage data summarised for D2.
+pub const SOC_DAYS: i64 = 30;
+/// Days of memory data summarised for D4.
+pub const MEMORY_DAYS: i64 = 7;
+/// Hours of traffic used to find the primary network interface.
+pub const NETWORK_HOURS: i64 = 24;
+/// Days of inventory change events read for the post-change checks.
+pub const CHANGE_DAYS: i64 = 400;
+
+const HOUR_US: i64 = 3_600_000_000;
+const DAY_US: i64 = 24 * HOUR_US;
+
+fn ctx<E: std::fmt::Display>(context: &str) -> impl Fn(E) -> String + '_ {
+    move |e| format!("{context}: {e}")
+}
+
+fn before(now: Timestamp, us: i64) -> Timestamp {
+    Timestamp::from_micros(now.micros().saturating_sub(us))
+}
+
+/// The valid samples of a series over `[from, to)`, in time order.
+fn values(
+    view: &StoreView,
+    e: &SeriesEntry,
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<Vec<(i64, f64)>, String> {
+    let read = view.read_series(e.id, from, to).map_err(ctx("read"))?;
+    let mut v: Vec<(i64, f64)> = read
+        .points
+        .iter()
+        .filter_map(|p| p.usable().map(|x| (p.ts.micros(), x)))
+        .collect();
+    v.sort_by_key(|p| p.0);
+    Ok(v)
+}
+
+fn find<'a>(entries: &'a [SeriesEntry], metric: &str, entity: &str) -> Option<&'a SeriesEntry> {
+    entries
+        .iter()
+        .find(|e| e.metric == metric && e.entity == entity)
+}
+
+/// The value of `series` at each tick of `ticks` (both in time order), or `None` where it has no sample.
+fn at_ticks(ticks: &[(i64, f64)], series: &[(i64, f64)]) -> Vec<Option<f64>> {
+    let mut out = Vec::with_capacity(ticks.len());
+    let mut j = 0;
+    for &(t, _) in ticks {
+        while series.get(j).is_some_and(|p| p.0 < t) {
+            j += 1;
+        }
+        out.push(series.get(j).filter(|p| p.0 == t).map(|p| p.1));
+    }
+    out
+}
+
+/// The highest usable `cpu.voltage.soc` sample of the `rmsdk` source over the last [`SOC_DAYS`] days, and the
+/// highest of the last [`SOC_RECENT_HOURS`] hours (BC-591: an IMPLAUSIBLE sample is not used; BC-590: the last day
+/// tells whether a peak is still current; SOC-SANE, DEC-181: an hour with an impossible reading is left out whole,
+/// `SocFold`). `None` without such a series or a usable sample. The samples are folded as they are read: 30 days
+/// at 1 Hz is 2.6 million points.
+fn soc_voltage(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    now: Timestamp,
+) -> Result<Option<SocVoltageSummary>, String> {
+    let from = before(now, SOC_DAYS * DAY_US);
+    let to = Timestamp::from_micros(now.micros().saturating_add(1));
+    let mut fold = SocFold::new(before(now, SOC_RECENT_HOURS * HOUR_US));
+    for e in entries
+        .iter()
+        .filter(|e| e.metric == "cpu.voltage.soc" && e.source == "rmsdk")
+    {
+        let read = view.read_series(e.id, from, to).map_err(ctx("read"))?;
+        for p in &read.points {
+            fold.push(p.ts, p.value, p.usable());
+        }
+    }
+    Ok(fold.finish())
+}
+
+/// Sessions whose VRAM is read for the history lines: the most recent ones (a bound on the reads).
+const VRAM_SESSIONS_MAX: usize = 400;
+
+/// The image with the largest CPU share of a session: its main process.
+fn main_process(s: &SessionSummary) -> Option<&str> {
+    s.top
+        .iter()
+        .filter(|(_, share)| share.is_finite())
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(image, _)| image.as_str())
+}
+
+/// ADV-H: the peak dedicated GPU memory per workload: per main process of the GAME sessions, per AI process of the
+/// AI sessions.
+/// - GAME: the highest `gpu.vram.dedicated` of the discrete GPU (adapter level) under the session's main process
+///   (the image with the largest CPU share; the game's own memory is `workload_cmd::game_vram`'s).
+/// - AI (LE-08): the AI process of the session ([`AiProcess`], from `workload_cmd::ai_placement_read`: the
+///   `gpu.proc.*` holder that counts for the AI workload) with its own highest local memory. The adapter's memory
+///   filed under the busiest CPU process named Defender, xtask and test binaries as holding 14 GiB while a model ran.
+///   An AI session without such a holder (CPU inference, or beyond the placement's bound of the most recent AI
+///   seconds) is left out.
+///
+/// GAME sessions without a main process and sessions without a reading are left out.
+pub(crate) fn vram_peaks(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    inventory: Option<&perfy_model::inventory::Snapshot>,
+    sessions: &[SessionSummary],
+    ai: &[crate::workload_cmd::AiProcess],
+) -> Result<Vec<VramPeak>, String> {
+    let facts = inventory
+        .map(|s| MachineFacts::from_items(s.items()))
+        .unwrap_or_default();
+    let discrete: Vec<&str> = facts
+        .gpus
+        .iter()
+        .filter(|g| g.kind == Some(perfy_analyze::inventory::GpuKind::Discrete))
+        .map(|g| g.device.as_str())
+        .collect();
+    let gpus: Vec<&SeriesEntry> = entries
+        .iter()
+        .filter(|e| e.metric == "gpu.vram.dedicated")
+        .filter(|e| {
+            EntityKey::parse(&e.entity)
+                .ok()
+                .and_then(|k| gpu_device(&k))
+                .is_some_and(|d| discrete.is_empty() || discrete.contains(&d.as_str()))
+        })
+        .collect();
+    let mut wanted: Vec<&SessionSummary> = sessions
+        .iter()
+        .filter(|s| match s.workload {
+            Workload::Game => !gpus.is_empty(),
+            Workload::Ai => true,
+            _ => false,
+        })
+        .collect();
+    wanted.sort_by_key(|s| std::cmp::Reverse(s.start));
+    wanted.truncate(VRAM_SESSIONS_MAX);
+    let mut peaks: Vec<VramPeak> = Vec::new();
+    for s in wanted {
+        let (image, bytes) = if s.workload == Workload::Ai {
+            let Some(p) = ai.iter().find(|p| p.start == s.start && p.local_bytes > 0) else {
+                continue;
+            };
+            (p.image.as_str(), p.local_bytes)
+        } else {
+            let Some(image) = main_process(s) else {
+                continue;
+            };
+            let mut peak: Option<f64> = None;
+            for e in &gpus {
+                let read = view
+                    .read_series(e.id, s.start, s.end)
+                    .map_err(ctx("read"))?;
+                for v in read.points.iter().filter_map(|p| p.usable()) {
+                    if v.is_finite() {
+                        peak = Some(peak.map_or(v, |p| p.max(v)));
+                    }
+                }
+            }
+            let Some(bytes) = peak.filter(|p| *p > 0.0).map(|p| p as u64) else {
+                continue;
+            };
+            (image, bytes)
+        };
+        match peaks
+            .iter_mut()
+            .find(|p| p.workload == s.workload && p.image == image)
+        {
+            Some(p) => {
+                p.peak_bytes = p.peak_bytes.max(bytes);
+                p.sessions = p.sessions.saturating_add(1);
+            }
+            None => peaks.push(VramPeak {
+                workload: s.workload,
+                image: image.to_owned(),
+                peak_bytes: bytes,
+                sessions: 1,
+            }),
+        }
+    }
+    Ok(peaks)
+}
+
+/// A UTC day needs this many seconds of commit data to give a daily peak, unless no day has that many (a few
+/// minutes of data after midnight are not a typical day, DEC-142).
+const DAY_MIN_SECONDS: u64 = 3600;
+/// Commit at this share of the limit or more counts as high (`commit_high`).
+const HIGH_RATIO: f64 = 0.9;
+const MIB: u64 = 1 << 20;
+
+/// Hours of process rows D4 loads to find the stress-tool seconds (M3, BC-975): a week of rows of a busy machine
+/// does not fit the query time-out. The seconds of other hours are "not checked".
+pub const STRESS_HOURS_MAX: usize = 48;
+
+/// Whether a stress tool ran in a second.
+enum Stress<'a> {
+    Tool(&'a CommitHolder),
+    None,
+    /// The second's hour was not loaded ([`STRESS_HOURS_MAX`]).
+    NotChecked,
+    /// The process rows of the second's hour did not read (L3, BC-977): unknown, never "no stress tool".
+    Unreadable,
+}
+
+/// The stress-tool seconds of one hour: for each second with a stress tool in the process rows, the stress process
+/// with the most private bytes. A second without process rows (idle-thinned, or a gap) has no entry.
+pub(crate) type HourRows = HashMap<i64, CommitHolder>;
+
+/// The stress-tool seconds of the UTC hour `hour` from the stored process rows.
+#[cfg(test)]
+fn stress_hour(view: &StoreView, hour: i64) -> Result<HourRows, String> {
+    stress_hours(view, hour, 1).map(|mut v| v.pop().unwrap_or_default())
+}
+
+/// The stress-tool seconds of the `n` UTC hours from `first`, one entry per hour, from one read of the process rows.
+///
+/// ADVICE-PARTS (BC-1110): the stress-tool test runs once per stored instance, not once per row: testing each row's
+/// image (a lowered copy per test) and copying every row into a [`ProcSecond`] took most of the cross scan (about
+/// 4.6 s of 5.8 s on the 14-day measure store, docs/dev/overhead.md §8). The result is that of [`holder`] over
+/// [`crate::recompute::proc_seconds`] (test `stress_hours_match_the_holder_of_each_second`).
+fn stress_hours(view: &StoreView, first: i64, n: i64) -> Result<Vec<HourRows>, String> {
+    let from = Timestamp::from_micros(first.saturating_mul(HOUR_US));
+    let to = Timestamp::from_micros(first.saturating_add(n).saturating_mul(HOUR_US));
+    let procs = view.read_procs(from, to).map_err(ctx("process rows"))?;
+    let ids = procs
+        .ticks
+        .iter()
+        .flat_map(|(_, t)| t.rows.iter().map(|r| r.instance));
+    let known = view.instances(ids).map_err(ctx("process instances"))?;
+    // The instances of a stress tool, with a valid PID as `proc_seconds` keeps them.
+    let tools: HashMap<i64, &str> = known
+        .iter()
+        .filter(|(_, i)| u64::try_from(i.pid).is_ok())
+        .filter(|(_, i)| perfy_analyze::workload::is_stress_tool(&i.image))
+        .map(|(id, i)| (*id, i.image.as_str()))
+        .collect();
+    let mut out: Vec<HourRows> = (0..n).map(|_| HourRows::new()).collect();
+    if tools.is_empty() {
+        return Ok(out);
+    }
+    for (g, t) in &procs.ticks {
+        if *g != crate::analytics::ANALYSED_GROUP {
+            continue;
+        }
+        let best = t
+            .rows
+            .iter()
+            .filter_map(|r| {
+                tools
+                    .get(&r.instance)
+                    .map(|image| (r.private_bytes, *image))
+            })
+            .max_by_key(|(bytes, _)| *bytes);
+        let tick = t.tick.micros();
+        let k = tick.div_euclid(HOUR_US).saturating_sub(first);
+        if let (Some(hour), Some((bytes, image))) =
+            (usize::try_from(k).ok().and_then(|k| out.get_mut(k)), best)
+        {
+            hour.insert(
+                tick.div_euclid(1_000_000),
+                CommitHolder {
+                    image: perfy_model::sanitize::text(image, 64),
+                    bytes: u64::try_from(bytes).unwrap_or(0).saturating_mul(MIB),
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Hours of process rows read at once by [`StressHours`]: the 4 h block of a 1 Hz group, which one read decodes whole
+/// anyway (about 140 ms per block in a debug build).
+const STRESS_BLOCK_HOURS: i64 = 4;
+
+/// Process-row block reads of one Advice evaluation, at most (BOUND-FOLLOW, next step 45) [P]: the three readers of
+/// [`StressHours`] share it, so an evaluation decodes at most 48 four-hour blocks (about 140 ms each in a debug build)
+/// whatever hours they ask for; each reader's own bound of 48 hours allowed up to 144 on disjoint hours. N4-COL-01:
+/// the readers without a fallback read first, D4 (its 7 days span at most 43 blocks, so it always has its reads),
+/// then H1-01's memory need; H1-04's cross scan, which takes the hours it cannot read from the rollups, reads last.
+/// N4-DSR-F-01 (BC-2730): the scan reads its hours in rank order, and the cross items do not conclude from the seconds
+/// of the hours it could not read (`workload_rules::CrossDay::unchecked`).
+pub const STRESS_BLOCKS_MAX: usize = 48;
+
+/// The stress-tool seconds of the UTC hours read during one Advice evaluation, shared by its readers (D4's
+/// [`StressSeconds`], H1-01's stress minutes, H1-04's scan; BOUND, BC-975): an hour is read once, with the other hours
+/// of its 4 h block, and the evaluation reads at most its budget of blocks ([`STRESS_BLOCKS_MAX`], failed reads
+/// included): an hour asked for after that is not checked, and each reader keeps its own bound of hours too. An
+/// interrupted read is not kept.
+pub(crate) struct StressHours {
+    hours: std::cell::RefCell<HashMap<i64, Result<std::rc::Rc<HourRows>, String>>>,
+    /// Block reads made, failed ones included.
+    blocks: std::cell::Cell<usize>,
+    /// The hours asked for after the budget was spent.
+    refused: std::cell::RefCell<std::collections::BTreeSet<i64>>,
+    budget: usize,
+    /// The fault battery: the read of the block that holds this hour fails.
+    #[cfg(test)]
+    failing: Option<i64>,
+}
+
+impl Default for StressHours {
+    fn default() -> Self {
+        StressHours::with_budget(STRESS_BLOCKS_MAX)
+    }
+}
+
+impl StressHours {
+    /// A cache that reads at most `budget` blocks.
+    pub(crate) fn with_budget(budget: usize) -> StressHours {
+        StressHours {
+            hours: std::cell::RefCell::default(),
+            blocks: std::cell::Cell::new(0),
+            refused: std::cell::RefCell::default(),
+            budget,
+            #[cfg(test)]
+            failing: None,
+        }
+    }
+
+    /// Block reads made so far, failed ones included.
+    pub(crate) fn blocks(&self) -> usize {
+        self.blocks.get()
+    }
+
+    /// Hours asked for after the budget was spent: not checked.
+    pub(crate) fn refused(&self) -> usize {
+        self.refused.borrow().len()
+    }
+
+    /// The stress-tool seconds of the UTC hour `hour` (µs / [`HOUR_US`]), or the error its read gave; `Ok(None)` for
+    /// an hour of a block not read yet once the budget is spent: not checked, nothing read.
+    pub(crate) fn get(
+        &self,
+        view: &StoreView,
+        hour: i64,
+    ) -> Result<Option<std::rc::Rc<HourRows>>, String> {
+        if let Some(r) = self.hours.borrow().get(&hour) {
+            return r.clone().map(Some);
+        }
+        if self.blocks.get() >= self.budget {
+            self.refused.borrow_mut().insert(hour);
+            return Ok(None);
+        }
+        self.blocks.set(self.blocks.get().saturating_add(1));
+        let first = hour
+            .div_euclid(STRESS_BLOCK_HOURS)
+            .saturating_mul(STRESS_BLOCK_HOURS);
+        let read = stress_hours(view, first, STRESS_BLOCK_HOURS);
+        #[cfg(test)]
+        let read = match self.failing {
+            Some(h) if h.div_euclid(STRESS_BLOCK_HOURS) == hour.div_euclid(STRESS_BLOCK_HOURS) => {
+                Err("process rows: injected fault".to_owned())
+            }
+            _ => read,
+        };
+        if let Err(e) = &read
+            && perfy_store::interrupt::interrupted()
+        {
+            return Err(e.clone());
+        }
+        let mut hours = self.hours.borrow_mut();
+        match read {
+            Ok(v) => {
+                for (h, rows) in (first..).zip(v) {
+                    hours.entry(h).or_insert_with(|| Ok(std::rc::Rc::new(rows)));
+                }
+            }
+            Err(e) => {
+                for h in first..first.saturating_add(STRESS_BLOCK_HOURS) {
+                    hours.entry(h).or_insert_with(|| Err(e.clone()));
+                }
+            }
+        }
+        hours
+            .get(&hour)
+            .cloned()
+            .unwrap_or_else(|| Ok(std::rc::Rc::default()))
+            .map(Some)
+    }
+
+    /// The fault battery: makes the read of the block that holds `hour` fail.
+    #[cfg(test)]
+    pub(crate) fn failing_at(mut self, hour: i64) -> StressHours {
+        self.failing = Some(hour);
+        self
+    }
+}
+
+/// The Inputs line of the evaluation's bound of process-row block reads ([`STRESS_BLOCKS_MAX`]), when it left hours
+/// not checked; empty otherwise.
+pub(crate) fn stress_bound_line(hours: &StressHours) -> String {
+    let refused = hours.refused();
+    if refused == 0 {
+        return String::new();
+    }
+    format!(
+        "  stress tools: process rows of {} four-hour blocks read, the bound of one evaluation; {refused} {} not \
+         checked\n",
+        hours.blocks(),
+        if refused == 1 { "hour" } else { "hours" }
+    )
+}
+
+/// The stress-tool seconds of the window, read one hour at a time through `load` ([`stress_hour`]) and only for the
+/// hours a decision needs (a day's peak candidate first, then a high second), at most [`STRESS_HOURS_MAX`] hours: a
+/// week of rows is never held at once. `load` gives `None` for an hour it may not read (the evaluation's bound of
+/// block reads, [`StressHours`]): that hour is not checked and not kept.
+struct StressSeconds<F: FnMut(i64) -> Result<Option<HourRows>, String>> {
+    load: F,
+    /// Per UTC hour: its stress-tool seconds, or the error its read gave (kept, L3).
+    hours: HashMap<i64, Result<HourRows, String>>,
+}
+
+impl<F: FnMut(i64) -> Result<Option<HourRows>, String>> StressSeconds<F> {
+    fn new(load: F) -> Self {
+        Self {
+            load,
+            hours: HashMap::new(),
+        }
+    }
+
+    /// Hours of process rows loaded, read or not.
+    fn hours_read(&self) -> usize {
+        self.hours.len()
+    }
+
+    /// The first read error, if any hour did not read.
+    fn error(&self) -> Option<&str> {
+        let mut errors: Vec<(&i64, &String)> = self
+            .hours
+            .iter()
+            .filter_map(|(h, r)| r.as_ref().err().map(|e| (h, e)))
+            .collect();
+        errors.sort();
+        errors.first().map(|(_, e)| e.as_str())
+    }
+
+    /// The stress tool running in the second `t` (µs), if any; `NotChecked` once [`STRESS_HOURS_MAX`] other hours
+    /// are loaded, `Unreadable` when the hour's rows did not read. The process rows are an optional input of D4,
+    /// never a reason to lose the advice; an interrupted read ends it (`Err`).
+    fn at(&mut self, t: i64) -> Result<Stress<'_>, String> {
+        let hour = t.div_euclid(HOUR_US);
+        if !self.hours.contains_key(&hour) {
+            if self.hours.len() >= STRESS_HOURS_MAX {
+                return Ok(Stress::NotChecked);
+            }
+            let read = (self.load)(hour);
+            if let Err(e) = &read
+                && perfy_store::interrupt::interrupted()
+            {
+                return Err(e.clone());
+            }
+            match read {
+                // The evaluation's bound of block reads: not read, not kept.
+                Ok(None) => return Ok(Stress::NotChecked),
+                Ok(Some(rows)) => self.hours.insert(hour, Ok(rows)),
+                Err(e) => self.hours.insert(hour, Err(e)),
+            };
+        }
+        Ok(match self.hours.get(&hour) {
+            Some(Ok(rows)) => match rows.get(&t.div_euclid(1_000_000)) {
+                Some(tool) => Stress::Tool(tool),
+                None => Stress::None,
+            },
+            Some(Err(_)) => Stress::Unreadable,
+            None => Stress::NotChecked,
+        })
+    }
+}
+
+/// D4's memory summary and what its stress-tool check covered.
+#[derive(Debug, Default)]
+struct MemoryRead {
+    summary: Option<MemorySummary>,
+    /// Hours of process rows read for the stress-tool check.
+    stress_hours: usize,
+    /// High-commit seconds and peak candidates whose process rows were not read ([`STRESS_HOURS_MAX`]).
+    not_checked: u64,
+    /// High-commit seconds and peak candidates in hours whose process rows did not read (L3), and the first error.
+    unreadable: u64,
+    read_error: Option<String>,
+}
+
+/// The process with the most private bytes of one stored second, among the stress tools only when `stress`.
+fn holder(second: &ProcSecond, stress: bool) -> Option<CommitHolder> {
+    second
+        .rows
+        .iter()
+        .filter(|r| !stress || perfy_analyze::workload::is_stress_tool(&r.image))
+        .max_by_key(|r| r.private_bytes)
+        .map(|r| CommitHolder {
+            image: perfy_model::sanitize::text(&r.image, 64),
+            bytes: u64::try_from(r.private_bytes)
+                .unwrap_or(0)
+                .saturating_mul(MIB),
+        })
+}
+
+/// The process with the most private bytes in the second `t` (µs), when the store has process rows for it.
+fn holder_at(view: &StoreView, t: i64) -> Option<CommitHolder> {
+    let from = Timestamp::from_micros(t.div_euclid(1_000_000).saturating_mul(1_000_000));
+    let to = Timestamp::from_micros(from.micros().saturating_add(1_000_000));
+    let rows = crate::recompute::proc_seconds(view, from, to).ok()?;
+    holder(rows.values().next()?, false)
+}
+
+/// Keeps the stress-tool second with the highest commit.
+fn note_stress(best: &mut Option<(f64, CommitHolder)>, commit: f64, tool: &CommitHolder) {
+    if best.as_ref().is_none_or(|b| commit > b.0) {
+        *best = Some((commit, tool.clone()));
+    }
+}
+
+/// GAME seconds whose stored flags are read for the X3D placement: the most recent ones, at most 20 h (M3, BC-975:
+/// a heavy gamer's 200 sessions were tens of millions of points, past the 5 s query time-out).
+pub const X3D_GAME_SECONDS_MAX: i64 = 20 * 3600;
+/// Seconds per read slice: a slice is counted in fixed arrays of one slot per second.
+pub(crate) const SLICE_SECONDS: usize = 3600;
+
+/// The slices `[from, to)` (µs, at most one hour each) of the most recent `sessions`, newest first, holding at most
+/// `max_seconds` seconds in all.
+pub(crate) fn recent_slices(sessions: &[&SessionSummary], max_seconds: i64) -> Vec<(i64, i64)> {
+    let mut wanted: Vec<&SessionSummary> = sessions.to_vec();
+    wanted.sort_by_key(|s| std::cmp::Reverse(s.start));
+    let mut left = max_seconds.saturating_mul(1_000_000);
+    let mut out = Vec::new();
+    for s in wanted {
+        if left <= 0 {
+            break;
+        }
+        let end = s.end.micros();
+        let start = s.start.micros().max(end.saturating_sub(left));
+        if end <= start {
+            continue;
+        }
+        left = left.saturating_sub(end.saturating_sub(start));
+        let mut a = start;
+        while a < end {
+            let b = a.saturating_add(HOUR_US).min(end);
+            out.push((a, b));
+            a = b;
+        }
+    }
+    out
+}
+
+/// The slot of the tick `t` (µs) in a slice starting at `from`: its second, when inside the slice.
+pub(crate) fn slot(t: i64, from: i64) -> Option<usize> {
+    usize::try_from(t.saturating_sub(from).div_euclid(1_000_000))
+        .ok()
+        .filter(|s| *s < SLICE_SECONDS)
+}
+
+/// Ends the read when the caller gave up (the query time-out interrupts the job, BC-975).
+pub(crate) fn checkpoint() -> Result<(), String> {
+    perfy_store::interrupt::check().map_err(ctx("interrupted"))
+}
+
+/// An optional input: its read error is kept for the Inputs paragraph instead of reading as "no data", except an
+/// interrupted read, which ends the evaluation.
+pub(crate) fn optional<T>(read: Result<T, String>) -> Result<Result<T, String>, String> {
+    match read {
+        Err(e) if perfy_store::interrupt::interrupted() => Err(e),
+        other => Ok(other),
+    }
+}
+
+/// X3D-PLACEMENT: the share of GAME seconds with the CCD without V-Cache parked, from the stored `cpu.parked` flags
+/// of its logical processors over the most recent [`X3D_GAME_SECONDS_MAX`] GAME seconds, read one hour at a time.
+/// The V-Cache CCD is the one with the strictly largest L3 fact of the inventory
+/// (`perfy_analyze::inventory::vcache_ccd`); `None` without one, with more than one other CCD, or without parked
+/// series. A second counts when every logical processor of that CCD has a flag; it is parked when each flag is.
+fn x3d_placement(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    inventory: Option<&perfy_model::inventory::Snapshot>,
+    sessions: &[SessionSummary],
+) -> Result<Option<X3dPlacement>, String> {
+    let facts = inventory
+        .map(|s| MachineFacts::from_items(s.items()))
+        .unwrap_or_default();
+    let mut ccds: Vec<EntityKey> = facts.ccd_l3.iter().map(|(e, _)| e.clone()).collect();
+    ccds.sort();
+    let Some(v) = perfy_analyze::inventory::vcache_ccd(&facts.l3_of(&ccds)) else {
+        return Ok(None);
+    };
+    let others: Vec<&EntityKey> = ccds
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != v)
+        .map(|(_, e)| e)
+        .collect();
+    let [other] = others.as_slice() else {
+        return Ok(None);
+    };
+    let prefix = format!("{}/", other.as_str());
+    let lps: Vec<&SeriesEntry> = entries
+        .iter()
+        .filter(|e| e.metric == "cpu.parked" && e.entity.starts_with(&prefix))
+        .collect();
+    if lps.is_empty() {
+        return Ok(None);
+    }
+    let name = other
+        .as_str()
+        .rsplit('/')
+        .next()
+        .and_then(|c| c.strip_prefix("ccd"))
+        .map_or_else(|| "the other CCD".to_owned(), |n| format!("CCD{n}"));
+    let games: Vec<&SessionSummary> = sessions
+        .iter()
+        .filter(|s| s.workload == Workload::Game)
+        .collect();
+    let (mut seconds, mut parked_seconds) = (0u64, 0u64);
+    for (from, to) in recent_slices(&games, X3D_GAME_SECONDS_MAX) {
+        checkpoint()?;
+        // Per second of the slice: flags seen and flags parked.
+        let mut seen = [0u16; SLICE_SECONDS];
+        let mut parked = [0u16; SLICE_SECONDS];
+        for e in &lps {
+            let read = view
+                .read_series(
+                    e.id,
+                    Timestamp::from_micros(from),
+                    Timestamp::from_micros(to),
+                )
+                .map_err(ctx("read"))?;
+            for p in &read.points {
+                let (Some(v), Some(i)) = (p.usable(), slot(p.ts.micros(), from)) else {
+                    continue;
+                };
+                if let Some(n) = seen.get_mut(i) {
+                    *n = n.saturating_add(1);
+                }
+                if v >= 0.5
+                    && let Some(n) = parked.get_mut(i)
+                {
+                    *n = n.saturating_add(1);
+                }
+            }
+        }
+        for (s, p) in seen.iter().zip(&parked) {
+            if usize::from(*s) == lps.len() {
+                seconds = seconds.saturating_add(1);
+                if p == s {
+                    parked_seconds = parked_seconds.saturating_add(1);
+                }
+            }
+        }
+    }
+    Ok(Some(X3dPlacement {
+        other_ccd: name,
+        seconds,
+        parked_seconds,
+    }))
+}
+
+/// The GAME sessions with `x3d_misplaced` seconds: those a stored episode tagged `x3d_misplaced` overlaps.
+fn misplaced_games<'a>(
+    sessions: &'a [SessionSummary],
+    episodes: &[EpisodeSummary],
+) -> Vec<&'a SessionSummary> {
+    sessions
+        .iter()
+        .filter(|s| s.workload == Workload::Game)
+        .filter(|s| {
+            episodes
+                .iter()
+                .any(|e| e.tags.contains(Tag::X3dMisplaced) && e.start < s.end && e.end > s.start)
+        })
+        .collect()
+}
+
+/// The seconds of the slice `[from, to)` (µs) whose stored foreground process is `image` (case-insensitive), one
+/// slot per second.
+fn foreground_is(
+    view: &StoreView,
+    from: i64,
+    to: i64,
+    image: &str,
+) -> Result<[bool; SLICE_SECONDS], String> {
+    let procs = view
+        .read_procs(Timestamp::from_micros(from), Timestamp::from_micros(to))
+        .map_err(ctx("process rows"))?;
+    let analysed = || {
+        procs
+            .ticks
+            .iter()
+            .filter(|(g, _)| *g == crate::analytics::ANALYSED_GROUP)
+    };
+    let ids: std::collections::BTreeSet<i64> =
+        analysed().filter_map(|(_, t)| t.foreground).collect();
+    let known = view.instances(ids).map_err(ctx("process instances"))?;
+    let mut out = [false; SLICE_SECONDS];
+    for (_, t) in analysed() {
+        let main = t
+            .foreground
+            .and_then(|f| known.get(&f))
+            .is_some_and(|i| i.image.eq_ignore_ascii_case(image));
+        if main && let Some(slot) = slot(t.tick.micros(), from).and_then(|i| out.get_mut(i)) {
+            *slot = true;
+        }
+    }
+    Ok(out)
+}
+
+/// X3D-PLACEMENT (M2, BC-976): per misplaced game (the main process of the GAME sessions with `x3d_misplaced`
+/// seconds), the seconds at which Windows listed it as a game (`session.game_listed` 1) and did not (0), counting
+/// only the seconds in which that game was the stored foreground process, over the most recent
+/// [`X3D_GAME_SECONDS_MAX`] seconds of those sessions; `None` without the series. Seconds without a value (the
+/// agent did not know) are not counted, and a game without a counted second is left out.
+fn game_listed(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    sessions: &[SessionSummary],
+    episodes: &[EpisodeSummary],
+) -> Result<Option<Vec<GameListedSeconds>>, String> {
+    let Some(e) = find(entries, "session.game_listed", EntityKey::system().as_str()) else {
+        return Ok(None);
+    };
+    let mut games = misplaced_games(sessions, episodes);
+    games.sort_by_key(|s| std::cmp::Reverse(s.start));
+    let mut left = X3D_GAME_SECONDS_MAX;
+    let mut out: Vec<GameListedSeconds> = Vec::new();
+    for s in games {
+        if left <= 0 {
+            break;
+        }
+        let Some(image) = main_process(s) else {
+            continue;
+        };
+        let slices = recent_slices(&[s], left);
+        let covered: i64 = slices.iter().map(|(a, b)| b.saturating_sub(*a)).sum();
+        left = left.saturating_sub(covered.div_euclid(1_000_000));
+        let mut g = GameListedSeconds {
+            image: perfy_model::sanitize::text(image, 64),
+            ..GameListedSeconds::default()
+        };
+        for (from, to) in slices {
+            checkpoint()?;
+            let main = foreground_is(view, from, to, image)?;
+            let range = (Timestamp::from_micros(from), Timestamp::from_micros(to));
+            for (t, v) in values(view, e, range.0, range.1)? {
+                if !slot(t, from).and_then(|i| main.get(i)).is_some_and(|m| *m) {
+                    continue;
+                }
+                if v >= 0.5 {
+                    g.listed = g.listed.saturating_add(1);
+                } else {
+                    g.not_listed = g.not_listed.saturating_add(1);
+                }
+            }
+        }
+        match out
+            .iter_mut()
+            .find(|o| o.image.eq_ignore_ascii_case(&g.image))
+        {
+            Some(o) => {
+                o.listed = o.listed.saturating_add(g.listed);
+                o.not_listed = o.not_listed.saturating_add(g.not_listed);
+            }
+            None => out.push(g),
+        }
+    }
+    out.retain(|g| g.listed > 0 || g.not_listed > 0);
+    Ok(Some(out))
+}
+
+fn memory(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    now: Timestamp,
+    hours: &StressHours,
+) -> Result<MemoryRead, String> {
+    memory_with(
+        view,
+        entries,
+        now,
+        StressSeconds::new(|h| hours.get(view, h).map(|r| r.map(|r| (*r).clone()))),
+    )
+}
+
+/// [`memory`] with the stress-tool seconds read through `stress`.
+fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    now: Timestamp,
+    mut stress: StressSeconds<F>,
+) -> Result<MemoryRead, String> {
+    let from = before(now, MEMORY_DAYS * DAY_US);
+    let to = Timestamp::from_micros(now.micros().saturating_add(1));
+    let read = |metric: &str| -> Result<Vec<(i64, f64)>, String> {
+        match find(entries, metric, "mem") {
+            Some(e) => values(view, e, from, to),
+            None => Ok(Vec::new()),
+        }
+    };
+    let commit = read("mem.commit")?;
+    let limit = at_ticks(&commit, &read("mem.commit.limit")?);
+    let total = read("mem.total")?;
+    let available = read("mem.available")?;
+    let pagefile = read("mem.pagefile.usage")?;
+    // LC-07: the RAM Windows sees now, the latest usable reading of the window, as the Now tile and Components show
+    // it. The largest of the 30 days would state a size the machine had before a firmware or integrated-graphics
+    // change took memory away.
+    let ram = total
+        .iter()
+        .rev()
+        .map(|p| p.1)
+        .find(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+    // Seconds with a commit value, a positive limit and finite numbers: (tick in µs, commit, limit).
+    let seconds_in: Vec<(i64, f64, f64)> = commit
+        .iter()
+        .zip(&limit)
+        .filter_map(|(&(t, c), l)| {
+            let l = (*l)?;
+            (l > 0.0 && l.is_finite() && c.is_finite()).then_some((t, c, l))
+        })
+        .collect();
+    if seconds_in.is_empty() {
+        return Ok(MemoryRead::default());
+    }
+    let seconds = seconds_in.len() as u64;
+    let mut stress_best: Option<(f64, CommitHolder)> = None;
+    let (mut not_checked, mut unreadable) = (0u64, 0u64);
+    // N4-COL-01 (BC-2686): days whose walk met a candidate a bound left unchecked.
+    let mut days_not_checked = 0u32;
+    // The peak of each UTC day without the stress-tool seconds: walk the day's seconds from the highest commit
+    // down to the first second without a stress tool. A candidate not checked ends the walk with no peak: a lower
+    // second of the day would understate it.
+    let mut by_day: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    for (i, s) in seconds_in.iter().enumerate() {
+        by_day.entry(s.0.div_euclid(DAY_US)).or_default().push(i);
+    }
+    let full_days = by_day.values().any(|d| d.len() as u64 >= DAY_MIN_SECONDS);
+    let mut peaks: Vec<(i64, f64, f64)> = Vec::new();
+    for mut day in by_day.into_values() {
+        if full_days && (day.len() as u64) < DAY_MIN_SECONDS {
+            continue;
+        }
+        day.sort_by(|&a, &b| seconds_in[b].1.total_cmp(&seconds_in[a].1));
+        for i in day {
+            let (t, c, l) = seconds_in[i];
+            match stress.at(t)? {
+                Stress::Tool(tool) => note_stress(&mut stress_best, c, tool),
+                Stress::None => {
+                    peaks.push((t, c, l));
+                    break;
+                }
+                // Whether a stress tool ran is not known: the day's peak is not known either.
+                Stress::NotChecked => {
+                    not_checked += 1;
+                    days_not_checked = days_not_checked.saturating_add(1);
+                    break;
+                }
+                // L3: not a peak candidate; the day's peak falls to the next second of a readable hour.
+                Stress::Unreadable => unreadable += 1,
+            }
+        }
+    }
+    // The high seconds, after the peak walk: the peaks have the first claim on the hours of process rows. N4-DSR-F-01
+    // (BC-2730): a high second whose hour was not checked or did not read counts as high, and apart.
+    let (mut high, mut stress_high, mut high_not_checked) = (0u64, 0u64, 0u64);
+    for &(t, c, l) in &seconds_in {
+        if c / l < HIGH_RATIO {
+            continue;
+        }
+        match stress.at(t)? {
+            Stress::Tool(tool) => {
+                stress_high += 1;
+                note_stress(&mut stress_best, c, tool);
+            }
+            Stress::None => high += 1,
+            Stress::NotChecked => {
+                high += 1;
+                high_not_checked += 1;
+                not_checked += 1;
+            }
+            Stress::Unreadable => {
+                high += 1;
+                high_not_checked += 1;
+                unreadable += 1;
+            }
+        }
+    }
+    peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
+    // DEC-142: the second-highest daily peak, the highest when one day only has data. N4-DSR-F-02: with days not
+    // checked, D4 concludes nothing from one checked day's peak (`MemorySummary::peak_days_not_checked`).
+    let typical = peaks.get(1).or(peaks.first()).copied();
+    let first = commit.first().map_or(from.micros(), |p| p.0);
+    let last = commit.last().map_or(now.micros(), |p| p.0);
+    // Every second had a stress tool: no typical peak (0), the last limit keeps the ratio defined.
+    let (peak_t, peak_commit, peak_limit) =
+        typical.unwrap_or((last, 0.0, seconds_in.last().map_or(0.0, |s| s.2)));
+    let summary = Some(MemorySummary {
+        from: Timestamp::from_micros(first),
+        to: Timestamp::from_micros(last),
+        seconds,
+        ram_bytes: ram as u64,
+        commit_peak_bytes: peak_commit as u64,
+        commit_limit_at_peak_bytes: peak_limit as u64,
+        peak_days: u32::try_from(peaks.len()).unwrap_or(u32::MAX),
+        peak_days_not_checked: days_not_checked,
+        peak_holder: typical.and_then(|_| holder_at(view, peak_t)),
+        commit_high_seconds: high,
+        commit_high_not_checked: high_not_checked,
+        stress: stress_best.map(|(c, tool)| StressCommit {
+            commit_bytes: c as u64,
+            high_seconds: stress_high,
+            tool,
+        }),
+        // H1-15: no usable sample is "not measured", never the size of the RAM.
+        available_min_bytes: available
+            .iter()
+            .map(|p| p.1)
+            .filter(|v| v.is_finite())
+            .reduce(f64::min)
+            .map(|v| v.clamp(0.0, ram.max(0.0)) as u64),
+        physical_pressure_seconds: available
+            .iter()
+            .filter(|p| ram > 0.0 && p.1 < 0.1 * ram)
+            .count() as u64,
+        pagefile_usage_peak: pagefile.iter().map(|p| p.1).reduce(f64::max),
+    });
+    Ok(MemoryRead {
+        summary,
+        stress_hours: stress.hours_read(),
+        not_checked,
+        unreadable,
+        read_error: stress.error().map(str::to_owned),
+    })
+}
+
+/// The model part of a `disk/<model>/<serial>` entity key (the serial is never returned).
+pub fn disk_model(entity: &str) -> Option<String> {
+    let mut parts = entity.split('/');
+    if parts.next() != Some("disk") {
+        return None;
+    }
+    unescape_part(parts.next()?)
+}
+
+fn disks(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    now: Timestamp,
+) -> Result<Vec<DiskSummary>, String> {
+    let mut out: Vec<DiskSummary> = Vec::new();
+    let to = Timestamp::from_micros(now.micros().saturating_add(1));
+    for e in entries.iter().filter(|e| e.metric == "disk.crc_errors") {
+        let Some(model) = disk_model(&e.entity) else {
+            continue;
+        };
+        let from = e
+            .first_ts
+            .unwrap_or_else(|| before(now, CHANGE_DAYS * DAY_US));
+        let v = values(view, e, from, to)?;
+        let crc = match (v.first(), v.last()) {
+            (Some(a), Some(b)) => Some(CounterSpan {
+                first: a.1.max(0.0) as u64,
+                first_at: Timestamp::from_micros(a.0),
+                last: b.1.max(0.0) as u64,
+                last_at: Timestamp::from_micros(b.0),
+            }),
+            _ => None,
+        };
+        out.push(DiskSummary {
+            model,
+            protocol: DiskProtocol::Ata,
+            crc_errors: crc,
+        });
+    }
+    let mut nvme: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.source == "nvme")
+        .map(|e| e.entity.as_str())
+        .collect();
+    nvme.sort_unstable();
+    nvme.dedup();
+    for entity in nvme {
+        if let Some(model) = disk_model(entity) {
+            out.push(DiskSummary {
+                model,
+                protocol: DiskProtocol::Nvme,
+                crc_errors: None,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn network(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    now: Timestamp,
+) -> Result<Option<NetworkSummary>, String> {
+    let from = before(now, NETWORK_HOURS * HOUR_US);
+    let to = Timestamp::from_micros(now.micros().saturating_add(1));
+    let mut interfaces: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.metric == "net.rx" || e.metric == "net.tx")
+        .map(|e| e.entity.as_str())
+        .collect();
+    interfaces.sort_unstable();
+    interfaces.dedup();
+    let mut best: Option<(f64, &str)> = None;
+    for entity in interfaces {
+        let mut bytes = 0.0;
+        for metric in ["net.rx", "net.tx"] {
+            if let Some(e) = find(entries, metric, entity) {
+                // Byte rates at 1 Hz: the sum over the window is the traffic in bytes.
+                bytes += values(view, e, from, to)?.iter().map(|p| p.1).sum::<f64>();
+            }
+        }
+        if bytes > 0.0 && best.is_none_or(|b| bytes > b.0) {
+            best = Some((bytes, entity));
+        }
+    }
+    let Some((_, entity)) = best else {
+        return Ok(None);
+    };
+    let rssi = match find(entries, "net.wifi.rssi", entity) {
+        Some(e) => {
+            let mut v: Vec<f64> = values(view, e, from, to)?.iter().map(|p| p.1).collect();
+            v.sort_by(f64::total_cmp);
+            Some(v.get(v.len() / 2).map(|m| m.round() as i32))
+        }
+        None => None,
+    };
+    Ok(Some(NetworkSummary {
+        from,
+        to: now,
+        primary: if rssi.is_some() {
+            LinkKind::WiFi
+        } else {
+            LinkKind::Other
+        },
+        wifi_rssi_median_dbm: rssi.flatten(),
+        wifi_degraded_episodes: None,
+        wan_bound_episodes: None,
+    }))
+}
+
+/// The day-0 and telemetry advice of the store as of `now`, with a paragraph naming the inputs read.
+pub struct Evaluation {
+    pub day0: Advice,
+    pub workload: WorkloadAdvice,
+    /// "Inputs (read-only): ..." lines.
+    pub inputs: String,
+}
+
+/// H1-22: the labelled AI and VM seconds and the `vm_at_cap` seconds of the telemetry window, for the day-0 steps that
+/// name WSL or local language models; `None` when the window has no labels (no labels is not "never ran").
+fn workload_use(t: &WorkloadTelemetry) -> Option<WorkloadUse> {
+    if t.days.is_empty() {
+        return None;
+    }
+    let mut u = WorkloadUse::default();
+    for d in &t.days {
+        match d.workload {
+            Workload::Ai => u.ai_seconds = u.ai_seconds.saturating_add(d.seconds),
+            Workload::Vm => u.vm_seconds = u.vm_seconds.saturating_add(d.seconds),
+            _ => {}
+        }
+        for (tag, n) in &d.tags {
+            if *tag == Tag::VmAtCap {
+                u.vm_at_cap_seconds = u.vm_at_cap_seconds.saturating_add(*n);
+            }
+        }
+    }
+    Some(u)
+}
+
+/// The NET episodes of the telemetry window tagged `tag`.
+fn net_episodes(t: &WorkloadTelemetry, tag: Tag) -> u32 {
+    let n = t
+        .episodes
+        .iter()
+        .filter(|e| e.resource.kind == ResourceKind::Net && e.tags.contains(tag))
+        .count();
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// The advice as text, with a first paragraph naming the inputs read.
+pub fn render(view: &StoreView, now: Timestamp) -> Result<String, String> {
+    let e = evaluate(view, now)?;
+    Ok(format!(
+        "{}\n{}\n{}",
+        e.inputs,
+        e.day0.render(),
+        e.workload.render()
+    ))
+}
+
+/// What a [`Refresh`] gives the evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refreshed {
+    /// The stored snapshot with the facts a user fixes read again now.
+    Fresh(perfy_model::inventory::Snapshot),
+    /// They were not read again: why (for the Inputs paragraph); the stored snapshot is used.
+    Stored(String),
+}
+
+/// The facts a [`Refresh`] reads again, as the Inputs paragraph names them.
+pub const READ_AGAIN: &str = "the power plan, the V-Cache service and driver, the pagefile and the machine PATH \
+                              (with the agent's latest Game Mode and BitLocker facts)";
+
+/// What the Inputs paragraph says of `.wslconfig` after a refresh (N3L-F07): the service has no user profile, so
+/// only the inventory snapshot reads it.
+pub const NOT_READ_AGAIN: &str = ".wslconfig as of the snapshot (Refresh does not read it: the service runs without the user's profile)";
+
+/// Reads the facts a user fixes in Windows again (LC-06), given the last stored snapshot. The service's reader
+/// (`advice_refresh`) also hands the fresh snapshot to the store, which keeps it, with its change events, when it
+/// differs.
+pub trait Refresh: Send + Sync {
+    /// The snapshot to evaluate with.
+    fn refresh(&self, stored: &perfy_model::inventory::Snapshot) -> Refreshed;
+
+    /// The readings still running after their evaluation stopped waiting for them (N3L-F01: at most one), counted
+    /// in the threads that a service stop leaves running.
+    fn running(&self) -> usize {
+        0
+    }
+}
+
+impl<F> Refresh for F
+where
+    F: Fn(&perfy_model::inventory::Snapshot) -> Refreshed + Send + Sync,
+{
+    fn refresh(&self, stored: &perfy_model::inventory::Snapshot) -> Refreshed {
+        self(stored)
+    }
+}
+
+/// Evaluates the day-0 and the telemetry advice over what the store holds as of `now`.
+pub fn evaluate(view: &StoreView, now: Timestamp) -> Result<Evaluation, String> {
+    evaluate_fresh(view, now, None)
+}
+
+/// [`evaluate`] with the volatile facts of the inventory read again by `refresh` (LC-06).
+pub fn evaluate_fresh(
+    view: &StoreView,
+    now: Timestamp,
+    refresh: Option<&dyn Refresh>,
+) -> Result<Evaluation, String> {
+    evaluate_bounded(view, now, refresh, &StressHours::default())
+}
+
+/// [`evaluate_fresh`] with the evaluation's shared stress-tool hours and their bound of block reads (the tests pass
+/// a smaller budget, [`StressHours::with_budget`]).
+pub(crate) fn evaluate_bounded(
+    view: &StoreView,
+    now: Timestamp,
+    refresh: Option<&dyn Refresh>,
+    stress_hours: &StressHours,
+) -> Result<Evaluation, String> {
+    let entries = view.series().map_err(ctx("catalogue"))?;
+    let stored = view.latest_inventory().map_err(ctx("inventory"))?;
+    // N3L-F01: the Inputs paragraph says whether the facts a user fixes were read again, and why not.
+    let stored_at = stored.as_ref().map(|s| s.taken_at);
+    let (inventory, reading) = match (refresh, stored) {
+        (Some(r), Some(s)) => match r.refresh(&s) {
+            Refreshed::Fresh(fresh) => {
+                let at = fresh.taken_at;
+                (Some(fresh), Some(Ok(at)))
+            }
+            Refreshed::Stored(why) => (Some(s), Some(Err(why))),
+        },
+        (_, stored) => (stored, None),
+    };
+    let since = before(now, CHANGE_DAYS * DAY_US);
+    let changes: Vec<ChangeEvent> = view
+        .events(since, now)
+        .map_err(ctx("events"))?
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::InventoryChange { ts, key, old, new } => Some(ChangeEvent {
+                at: ts,
+                key,
+                old,
+                new,
+            }),
+            _ => None,
+        })
+        .collect();
+    mark("catalogue, inventory and changes");
+    // BOUND: the stress-tool hours are read once for D4, H1-01 and H1-04. N4-COL-01: D4 first, so that the readers
+    // before it cannot spend its share of the bound of block reads (STRESS_BLOCKS_MAX).
+    let memory_read = memory(view, &entries, now, stress_hours)?;
+    mark("memory (D4)");
+    let (labels, notes) = crate::workload_cmd::telemetry_read(view, now, stress_hours)?;
+    // The history lines are optional: a read that fails leaves them out, never the advice, and the Inputs paragraph
+    // names the error (an interrupted read ends the evaluation, BC-975).
+    let vram = optional(vram_peaks(
+        view,
+        &entries,
+        inventory.as_ref(),
+        &labels.sessions,
+        &notes.ai_processes,
+    ))?;
+    mark("VRAM history");
+    let x3d = optional(x3d_placement(
+        view,
+        &entries,
+        inventory.as_ref(),
+        &labels.sessions,
+    ))?;
+    mark("X3D placement");
+    let listed = optional(game_listed(
+        view,
+        &entries,
+        &labels.sessions,
+        &labels.episodes,
+    ))?;
+    mark("game list");
+    let history = StoredHistory {
+        vram_peaks: vram.clone().unwrap_or_default(),
+        x3d: x3d.clone().ok().flatten(),
+        game_listed: listed.clone().ok().flatten(),
+    };
+    let mut network = network(view, &entries, now)?;
+    // Episode counts only when the classifier labelled the window: no labels is not "no episodes".
+    if let Some(n) = network.as_mut().filter(|_| !labels.days.is_empty()) {
+        n.wifi_degraded_episodes = Some(net_episodes(&labels, Tag::WifiDegraded));
+        n.wan_bound_episodes = Some(net_episodes(&labels, Tag::WanBound));
+    }
+    mark("network");
+    // D11's history is optional: a read that fails passes the drives without days and names the error.
+    let drive_read = optional(crate::advice_drive::drive_writes(
+        view,
+        &entries,
+        inventory.as_ref(),
+        now,
+    ))?;
+    mark("drive fill and long writes (D11)");
+    let drive_writes: Vec<DriveWrites> = match &drive_read {
+        Ok(r) => r.drives.clone(),
+        Err(_) => crate::advice_drive::listed(&entries)
+            .into_iter()
+            .map(|(model, _)| DriveWrites {
+                model,
+                days: Vec::new(),
+            })
+            .collect(),
+    };
+    let telemetry = Telemetry {
+        memory: memory_read.summary,
+        soc_voltage: soc_voltage(view, &entries, now)?,
+        disks: disks(view, &entries, now)?,
+        drive_writes,
+        network,
+        system_log: None,
+        workload_use: workload_use(&labels),
+    };
+    mark("SoC voltage and disks");
+    // D12 and D14 (CPU-TELEMETRY) are optional: a read that fails passes nothing and is named below.
+    let cpu_read = optional(crate::advice_cpu::cpu_telemetry(
+        view,
+        &entries,
+        inventory.as_ref(),
+        now,
+    ))?;
+    mark("CPU telemetry (D12, D14)");
+    let facts = PlatformFacts::builtin();
+    let advice = advice::evaluate_with(
+        &Inputs {
+            now,
+            inventory: inventory.as_ref(),
+            changes: &changes,
+            telemetry: &telemetry,
+            facts: &facts,
+        },
+        cpu_read.as_ref().unwrap_or(&CpuTelemetry::default()),
+    );
+    mark("day-0 rules");
+    let mut out = String::from("Inputs (read-only):\n");
+    out.push_str(&match (&inventory, stored_at) {
+        (Some(s), Some(stored_at)) => format!(
+            "  inventory snapshot of {} ({} items){}\n",
+            crate::format::utc(stored_at),
+            s.items().len(),
+            match &reading {
+                None => String::new(),
+                Some(Ok(at)) => format!(
+                    "; {READ_AGAIN} read again at {}; {NOT_READ_AGAIN}",
+                    crate::format::utc(*at)
+                ),
+                Some(Err(why)) => {
+                    format!("; the facts a user fixes were not read again ({why})")
+                }
+            }
+        ),
+        _ => "  no inventory snapshot\n".to_owned(),
+    });
+    out.push_str(&format!(
+        "  {} inventory change {} since {}\n",
+        changes.len(),
+        if changes.len() == 1 {
+            "event"
+        } else {
+            "events"
+        },
+        crate::format::utc(since)
+    ));
+    out.push_str(&format!(
+        "  memory over the last {MEMORY_DAYS} days: {}\n",
+        telemetry
+            .memory
+            .map_or("no data".to_owned(), |m| format!("{} s", m.seconds))
+    ));
+    if let Some(e) = &memory_read.read_error {
+        out.push_str(&format!(
+            "  stress tools: {} high-commit seconds unknown, their process rows did not read ({e})\n",
+            memory_read.unreadable
+        ));
+    }
+    if memory_read.not_checked > 0 {
+        out.push_str(&format!(
+            "  stress tools: {} high-commit seconds not checked (process rows read for {} h, at most \
+             {STRESS_HOURS_MAX})\n",
+            memory_read.not_checked, memory_read.stress_hours
+        ));
+    }
+    out.push_str(&stress_bound_line(stress_hours));
+    out.push_str(&format!(
+        "  SoC voltage over the last {SOC_DAYS} days: {}\n",
+        telemetry
+            .soc_voltage
+            .map_or("no data".to_owned(), |s| format!("{} s", s.seconds))
+    ));
+    out.push_str(&format!(
+        "  disks with health series: {}\n",
+        telemetry.disks.len()
+    ));
+    out.push_str(&format!(
+        "  drives with a stored write rate: {}; {}\n",
+        telemetry.drive_writes.len(),
+        match &drive_read {
+            Err(e) => format!("fill level and long writes: read error ({e})"),
+            Ok(r) => format!(
+                "fill level on {} drive-days of the last {} days, long writes read on {} of them (at most {}){}{}{}",
+                r.fill_days,
+                crate::advice_drive::DRIVE_DAYS,
+                r.write_days,
+                crate::advice_drive::DRIVE_WRITE_DAYS_MAX,
+                if r.not_read > 0 {
+                    format!(", {} not read", r.not_read)
+                } else {
+                    String::new()
+                },
+                // FILL-HARDEN (I2): drives beyond the bound.
+                if r.drives_not_read > 0 {
+                    format!(
+                        "; {} drives beyond the first {} not read",
+                        r.drives_not_read,
+                        crate::advice_drive::DRIVES_MAX
+                    )
+                } else {
+                    String::new()
+                },
+                // FILL-HARDEN (I3): a drive whose history a store error stopped, the first one named.
+                match r.errors.as_slice() {
+                    [] => String::new(),
+                    [one] => format!("; read error on one drive, left without days ({one})"),
+                    [first, rest @ ..] => format!(
+                        "; read error on {} drives, left without days ({first}; {} more)",
+                        rest.len().saturating_add(1),
+                        rest.len()
+                    ),
+                }
+            ),
+        }
+    ));
+    out.push_str(&format!(
+        "  primary network interface over the last {NETWORK_HOURS} h: {}; NET episodes from the stored labels\n",
+        match telemetry.network.map(|n| n.primary) {
+            Some(LinkKind::WiFi) => "Wi-Fi",
+            Some(_) => "not Wi-Fi",
+            None => "no data",
+        }
+    ));
+    // Named only when the store holds them (an integrated GPU with its use, the broker's Intel series) or their
+    // read failed: most stores have neither.
+    let cpu_days = crate::advice_cpu::CPU_DAYS;
+    match &cpu_read {
+        Err(e) => out.push_str(&format!(
+            "  integrated GPU use and Intel power limits (D12, D14): read error ({e})\n"
+        )),
+        Ok(c) => {
+            for u in &c.igpu_use {
+                out.push_str(&format!(
+                    "  integrated GPU gpu.{} over the last {cpu_days} days: {} s in use\n",
+                    perfy_model::sanitize::text(&u.gpu, 8),
+                    u.active_seconds
+                ));
+            }
+            // N3F-F05: the seconds with a mask read, 0 (no reason) included, as D14's evidence counts them.
+            if let Some(p) = &c.power_limits {
+                out.push_str(&format!(
+                    "  Intel power limits over the last {cpu_days} days (broker): {} s with the package registers \
+                     read\n",
+                    p.throttle_seconds
+                ));
+            }
+        }
+    }
+    out.push_str(&crate::workload_cmd::inputs_line(&labels));
+    // RELABEL (analytics.md §11.3): while seconds of an older classifier version remain in the window.
+    if let Some(line) = crate::relabel::inputs_line(
+        view,
+        before(now, crate::workload_cmd::WORKLOAD_DAYS * DAY_US),
+        now,
+        crate::workload_cmd::WORKLOAD_DAYS,
+    ) {
+        out.push_str(&line);
+    }
+    out.push_str(&crate::workload_cmd::notes_lines(&notes));
+    out.push_str(&crate::workload_cmd::cool_line(&notes.cool));
+    out.push_str(&format!(
+        "  peak VRAM per main process (gaming sessions) and per AI process (local AI sessions): {}
+",
+        match vram.as_ref().map(Vec::len) {
+            Err(e) => format!("read error ({e})"),
+            Ok(0) => "no data".to_owned(),
+            Ok(n) => format!("{n} process{}", if n == 1 { "" } else { "es" }),
+        }
+    ));
+    out.push_str(&format!(
+        "  parked flags of the CCD without V-Cache during gaming sessions: {}\n",
+        match &x3d {
+            Err(e) => format!("read error ({e})"),
+            Ok(Some(x)) => format!("{}, {} s", x.other_ccd, x.seconds),
+            Ok(None) => "no V-Cache CCD in the inventory, or no data".to_owned(),
+        }
+    ));
+    out.push_str(&format!(
+        "  Windows game list for the misplaced games, while each had the foreground: {}\n",
+        match &listed {
+            Err(e) => format!("read error ({e})"),
+            Ok(Some(games)) if !games.is_empty() => games
+                .iter()
+                .take(workload_rules::GAMES_LISTED_SHOWN)
+                .map(|g| {
+                    format!(
+                        "{} listed {} s, not listed {} s",
+                        g.image, g.listed, g.not_listed
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+            Ok(_) => "no data".to_owned(),
+        }
+    ));
+    out.push_str("  System log: not read (no source yet)\n");
+    out.push_str("  platform facts: built in, as of 2026-10-03\n");
+    let workload = workload_rules::evaluate(&WorkloadInputs {
+        now,
+        telemetry: &labels,
+        day0: Some(&advice),
+        inventory: inventory.as_ref(),
+        facts: &facts,
+        history: Some(&history),
+        // N3A-F08: X.power compares the measured limits with Intel's figure for the model.
+        power_limits: cpu_read.as_ref().ok().and_then(|c| c.power_limits.as_ref()),
+    });
+    mark("workload rules");
+    Ok(Evaluation {
+        day0: advice,
+        workload,
+        inputs: out,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_models_never_include_the_serial() {
+        assert_eq!(
+            disk_model("disk/WDC%20WD80EAAZ-00BXBB0/ZA1234AB").as_deref(),
+            Some("WDC WD80EAAZ-00BXBB0")
+        );
+        assert_eq!(
+            disk_model("disk/WD_BLACK%20SN850X%202000GB/S6XYZ").as_deref(),
+            Some("WD_BLACK SN850X 2000GB")
+        );
+        assert_eq!(disk_model("net/{guid}"), None);
+    }
+
+    /// ADV-H: the VRAM peak of the discrete GPU is read per session and grouped by the session's main process.
+    #[test]
+    fn vram_peaks_are_grouped_by_the_main_process_of_each_session() {
+        use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+        use perfy_model::metrics;
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        const T0: i64 = 1_791_000_000;
+        const GIB: f64 = (1u64 << 30) as f64;
+        let dir = perfy_testkit::TestDir::new("advice-cmd-vram-peaks");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, StagePolicy::default());
+        let g = GroupId(1);
+        w.register_group(g, "slow", 1_000_000).expect("group");
+        let gpu = EntityKey::gpu(r"PCI\VEN_1002&DEV_7550&SUBSYS_1&REV_C0\4&1&0&0").expect("gpu");
+        let d = metrics::desc("gpu.vram.dedicated", gpu, "pdh").expect("series");
+        let vram = w
+            .register_series(&d, g, Timestamp::from_secs(T0))
+            .expect("register");
+        // Seconds 0..100 hold 10 GiB, 100..200 hold 14 GiB, 200..300 hold 8 GiB and one IMPLAUSIBLE 99 GiB.
+        for i in 0..300i64 {
+            let (gib, flags) = match i {
+                0..100 => (10.0, SampleFlags::NONE),
+                100..200 => (14.0, SampleFlags::NONE),
+                250 => (99.0, SampleFlags::IMPLAUSIBLE),
+                _ => (8.0, SampleFlags::NONE),
+            };
+            w.accept(&GroupFrame {
+                group: g,
+                tick: Timestamp::from_secs(T0 + i),
+                samples: vec![(
+                    vram,
+                    Sample {
+                        value: Some(gib * GIB),
+                        flags,
+                    },
+                )],
+            })
+            .expect("accept");
+        }
+        w.stage().expect("stage");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let entries = view.series().expect("catalogue");
+        let session = |workload: Workload, from: i64, to: i64, image: &str| SessionSummary {
+            workload,
+            start: Timestamp::from_secs(T0 + from),
+            end: Timestamp::from_secs(T0 + to),
+            seconds: u32::try_from(to - from).expect("seconds"),
+            limiters: Vec::new(),
+            peaks: Vec::new(),
+            means: Vec::new(),
+            top: vec![("helper.exe".to_owned(), 0.1), (image.to_owned(), 0.7)],
+            fps_p50: None,
+            fps_p1: None,
+        };
+        let sessions = [
+            session(Workload::Game, 0, 100, "game.exe"),
+            session(Workload::Game, 100, 200, "game.exe"),
+            session(Workload::Game, 200, 300, "other.exe"),
+            // BUILD sessions are not read; a session without a main process is left out.
+            session(Workload::Build, 0, 100, "cl.exe"),
+            SessionSummary {
+                top: Vec::new(),
+                ..session(Workload::Game, 0, 100, "x")
+            },
+        ];
+        let peaks = vram_peaks(&view, &entries, None, &sessions, &[]).expect("peaks");
+        let find = |image: &str| peaks.iter().find(|p| p.image == image).expect("a peak");
+        assert_eq!(peaks.len(), 2, "{peaks:?}");
+        assert_eq!(
+            (find("game.exe").peak_bytes, find("game.exe").sessions),
+            (14 << 30, 2)
+        );
+        assert_eq!(
+            (find("other.exe").peak_bytes, find("other.exe").sessions),
+            (8 << 30, 1)
+        );
+        // No GPU series: no peak, no error.
+        assert_eq!(vram_peaks(&view, &[], None, &sessions, &[]), Ok(Vec::new()));
+
+        // Regression (LE-08, BC-2683): an AI session whose busiest CPU process is Defender is filed under its AI
+        // process with that process's own memory, not under MsMpEng.exe with the adapter's 14 GiB; an AI session
+        // without an AI process holding GPU memory (CPU inference) is left out, with or without adapter series.
+        let ai_sessions = [
+            session(Workload::Ai, 100, 200, "MsMpEng.exe"),
+            session(Workload::Ai, 200, 300, "ollama.exe"),
+        ];
+        let processes = [crate::workload_cmd::AiProcess {
+            start: Timestamp::from_secs(T0 + 100),
+            image: "llama-server.exe".to_owned(),
+            local_bytes: 9 << 30,
+        }];
+        for e in [&entries[..], &[]] {
+            let peaks = vram_peaks(&view, e, None, &ai_sessions, &processes).expect("peaks");
+            let got: Vec<(Workload, &str, u64, u32)> = peaks
+                .iter()
+                .map(|p| (p.workload, p.image.as_str(), p.peak_bytes, p.sessions))
+                .collect();
+            assert_eq!(
+                got,
+                [(Workload::Ai, "llama-server.exe", 9 << 30, 1)],
+                "{peaks:?}"
+            );
+        }
+    }
+
+    /// X3D-PLACEMENT: the GAME seconds with every logical processor of CCD1 parked, CCD1 being the CCD without
+    /// V-Cache by the L3 facts; nothing without a V-Cache CCD.
+    #[test]
+    fn the_parked_share_of_the_ccd_without_v_cache_is_read_over_game_sessions() {
+        use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+        use perfy_model::inventory::{Item, Snapshot};
+        use perfy_model::metrics;
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        const T0: i64 = 1_791_000_000;
+        let dir = perfy_testkit::TestDir::new("advice-cmd-x3d-parked");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, StagePolicy::default());
+        let g = GroupId(1);
+        w.register_group(g, "slow", 1_000_000).expect("group");
+        let lps: Vec<_> = (16..18u16)
+            .map(|lp| {
+                let d = metrics::desc(
+                    "cpu.parked",
+                    EntityKey::cpu_logical(0, 1, lp / 2, lp),
+                    "pdh-cpu",
+                )
+                .expect("series");
+                w.register_series(&d, g, Timestamp::from_secs(T0))
+                    .expect("register")
+            })
+            .collect();
+        // Seconds 0..60: both parked; 60..80: LP 17 unparked; 80..100: no flag for LP 17 (not counted).
+        for i in 0..100i64 {
+            let flags = [1.0, if i < 60 { 1.0 } else { 0.0 }];
+            let samples = lps
+                .iter()
+                .zip(flags)
+                .enumerate()
+                .filter(|(n, _)| *n == 0 || i < 80)
+                .map(|(_, (id, v))| {
+                    (
+                        *id,
+                        Sample {
+                            value: Some(v),
+                            flags: SampleFlags::NONE,
+                        },
+                    )
+                })
+                .collect();
+            w.accept(&GroupFrame {
+                group: g,
+                tick: Timestamp::from_secs(T0 + i),
+                samples,
+            })
+            .expect("accept");
+        }
+        w.stage().expect("stage");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let entries = view.series().expect("catalogue");
+        let inventory = |sizes: [u64; 2]| {
+            Snapshot::new(
+                Timestamp::from_secs(T0),
+                (0..2)
+                    .map(|c| {
+                        Item::new(&format!("cpu.pkg0.ccd{c}.l3_bytes"), &sizes[c].to_string())
+                            .expect("item")
+                    })
+                    .collect(),
+            )
+            .expect("snapshot")
+        };
+        let session = |workload: Workload| SessionSummary {
+            workload,
+            start: Timestamp::from_secs(T0),
+            end: Timestamp::from_secs(T0 + 100),
+            seconds: 100,
+            limiters: Vec::new(),
+            peaks: Vec::new(),
+            means: Vec::new(),
+            top: Vec::new(),
+            fps_p50: None,
+            fps_p1: None,
+        };
+        let sessions = [session(Workload::Game), session(Workload::Build)];
+        let x3d = inventory([96 << 20, 32 << 20]);
+        let placed = x3d_placement(&view, &entries, Some(&x3d), &sessions)
+            .expect("read")
+            .expect("a V-Cache CCD");
+        assert_eq!(
+            placed,
+            X3dPlacement {
+                other_ccd: "CCD1".to_owned(),
+                seconds: 80,
+                parked_seconds: 60
+            }
+        );
+        assert_eq!(placed.parked_share(), Some(0.75));
+        let symmetric = inventory([32 << 20, 32 << 20]);
+        assert_eq!(
+            x3d_placement(&view, &entries, Some(&symmetric), &sessions),
+            Ok(None)
+        );
+        assert_eq!(x3d_placement(&view, &entries, None, &sessions), Ok(None));
+        // With CCD1 as the V-Cache CCD, CCD0 has no parked series: no measure.
+        let swapped = inventory([32 << 20, 96 << 20]);
+        assert_eq!(
+            x3d_placement(&view, &entries, Some(&swapped), &sessions),
+            Ok(None)
+        );
+    }
+
+    /// A GAME session over `[from, to)` seconds since `t0`.
+    fn game(t0: i64, from: i64, to: i64) -> SessionSummary {
+        SessionSummary {
+            workload: Workload::Game,
+            start: Timestamp::from_secs(t0 + from),
+            end: Timestamp::from_secs(t0 + to),
+            seconds: u32::try_from(to - from).unwrap_or(u32::MAX),
+            limiters: Vec::new(),
+            peaks: Vec::new(),
+            means: Vec::new(),
+            top: Vec::new(),
+            fps_p50: None,
+            fps_p1: None,
+        }
+    }
+
+    /// M3 (BC-975): the slices cover the most recent sessions first, at most the bound in all, one hour at most each.
+    #[test]
+    fn the_read_slices_take_the_most_recent_game_seconds_up_to_the_bound() {
+        let h = 3600;
+        let sessions = [game(0, 0, 3 * h), game(0, 10 * h, 11 * h + 1800)];
+        let refs: Vec<&SessionSummary> = sessions.iter().collect();
+        let s = |a: i64, b: i64| (a * 1_000_000, b * 1_000_000);
+        assert_eq!(
+            recent_slices(&refs, 2 * h),
+            [
+                s(10 * h, 11 * h),
+                s(11 * h, 11 * h + 1800),
+                s(2 * h + 1800, 3 * h)
+            ]
+        );
+        let all: i64 = recent_slices(&refs, 100 * h)
+            .iter()
+            .map(|(a, b)| b - a)
+            .sum();
+        assert_eq!(all, (4 * h + 1800) * 1_000_000);
+        assert!(recent_slices(&refs, 0).is_empty());
+        assert!(recent_slices(&[], h).is_empty());
+    }
+
+    /// A store with `lps` parked flags of CCD1 (parked on even seconds) over `seconds` seconds from `t0`, and the
+    /// inventory that makes CCD0 the V-Cache CCD.
+    fn parked_store(
+        dir: &perfy_testkit::TestDir,
+        t0: i64,
+        lps: u16,
+        seconds: i64,
+    ) -> (StoreView, perfy_model::inventory::Snapshot) {
+        use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+        use perfy_model::inventory::{Item, Snapshot};
+        use perfy_model::metrics;
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        // Few large commits: a day of 1 Hz frames in 5 s commits takes tens of seconds to write.
+        let policy = StagePolicy {
+            interval_us: 600_000_000,
+            max_pending_samples: 1 << 18,
+            ..StagePolicy::default()
+        };
+        let mut w = Writer::new(conn, policy);
+        let g = GroupId(1);
+        w.register_group(g, "slow", 1_000_000).expect("group");
+        let ids: Vec<_> = (0..lps)
+            .map(|i| {
+                let lp = 16 + i;
+                let key = EntityKey::cpu_logical(0, 1, lp / 2, lp);
+                let d = metrics::desc("cpu.parked", key, "pdh-cpu").expect("series");
+                w.register_series(&d, g, Timestamp::from_secs(t0))
+                    .expect("register")
+            })
+            .collect();
+        for t in 0..seconds {
+            let value = Some(if t % 2 == 0 { 1.0 } else { 0.0 });
+            w.accept(&GroupFrame {
+                group: g,
+                tick: Timestamp::from_secs(t0 + t),
+                samples: ids
+                    .iter()
+                    .map(|id| {
+                        (
+                            *id,
+                            Sample {
+                                value,
+                                flags: SampleFlags::NONE,
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+            .expect("accept");
+        }
+        w.stage().expect("stage");
+        let items = (0..2u64)
+            .map(|c| {
+                let bytes = if c == 0 { 96u64 << 20 } else { 32 << 20 };
+                Item::new(&format!("cpu.pkg0.ccd{c}.l3_bytes"), &bytes.to_string()).expect("item")
+            })
+            .collect();
+        let inventory = Snapshot::new(Timestamp::from_secs(t0), items).expect("snapshot");
+        (
+            StoreView::open(&dir.join("perfy.db")).expect("view"),
+            inventory,
+        )
+    }
+
+    /// M3 (BC-975): a heavy gamer's history (300 GAME sessions over 600 h, the last 21 h with 8 parked flags each
+    /// second) reads only the most recent 20 h, within the 5 s query time-out in a debug build: of CPU time of the
+    /// reading thread, which waiting for a processor on a loaded machine does not add to (BC-1050, FLAKY-LOAD).
+    #[test]
+    fn the_x3d_read_of_a_heavy_gamer_is_capped_and_bounded_in_time() {
+        const T0: i64 = 1_791_000_000;
+        let h = 3600;
+        let dir = perfy_testkit::TestDir::new("advice-cmd-x3d-heavy");
+        let data_from = 579 * h;
+        let (view, inventory) = parked_store(&dir, T0 + data_from, 8, 21 * h);
+        let entries = view.series().expect("catalogue");
+        let sessions: Vec<SessionSummary> = (0..300)
+            .map(|i| game(T0, i * 2 * h, (i + 1) * 2 * h))
+            .collect();
+        let cpu = || perfy_win::sched::thread_cpu_time_us().expect("thread CPU time");
+        let cpu0 = cpu();
+        let started = std::time::Instant::now();
+        let x3d = x3d_placement(&view, &entries, Some(&inventory), &sessions)
+            .expect("read")
+            .expect("a V-Cache CCD");
+        let listed = game_listed(&view, &entries, &sessions, &[]).expect("read");
+        let used = std::time::Duration::from_micros(cpu().saturating_sub(cpu0));
+        eprintln!("X3D read: {:?} ({used:?} of CPU)", started.elapsed());
+        assert_eq!(
+            (x3d.seconds, x3d.parked_seconds),
+            (20 * 3600, 10 * 3600),
+            "the most recent 20 h only"
+        );
+        assert_eq!(listed, None, "no game list series");
+        assert!(
+            used < std::time::Duration::from_secs(5),
+            "the X3D read took {used:?} of CPU"
+        );
+    }
+
+    /// M3 (BC-975): an interrupted job ends the X3D read with an error, and `optional` passes it on instead of
+    /// reading it as "no data"; another read error is kept for the Inputs paragraph.
+    #[test]
+    fn an_interrupted_x3d_read_ends_the_evaluation() {
+        const T0: i64 = 1_791_000_000;
+        let dir = perfy_testkit::TestDir::new("advice-cmd-x3d-interrupt");
+        let (view, inventory) = parked_store(&dir, T0, 2, 120);
+        let entries = view.series().expect("catalogue");
+        let sessions = [game(T0, 0, 120)];
+        let interrupt = perfy_store::interrupt::Interrupt::new();
+        interrupt.interrupt();
+        let read = perfy_store::interrupt::scope(&interrupt, || {
+            optional(x3d_placement(&view, &entries, Some(&inventory), &sessions))
+        });
+        assert!(read.is_err(), "{read:?}");
+        assert_eq!(
+            optional::<()>(Err("disk I/O error".to_owned())),
+            Ok(Err("disk I/O error".to_owned()))
+        );
+    }
+
+    /// M3 (BC-975): D4 loads the process rows of at most 48 hours; a second of another hour is "not checked".
+    #[test]
+    fn the_stress_check_loads_at_most_the_bound_of_hours() {
+        let dir = perfy_testkit::TestDir::new("advice-cmd-stress-hours");
+        drop(
+            perfy_store::db::open(&dir.join("perfy.db"), perfy_store::db::Access::ReadWrite)
+                .expect("open"),
+        );
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let mut stress = StressSeconds::new(|h| stress_hour(&view, h).map(Some));
+        let hour = |n: i64| 1_791_000_000_000_000 + n * HOUR_US;
+        for n in 0..STRESS_HOURS_MAX as i64 {
+            assert!(matches!(stress.at(hour(n)), Ok(Stress::None)), "hour {n}");
+        }
+        assert!(
+            matches!(stress.at(hour(0) + 5), Ok(Stress::None)),
+            "a loaded hour"
+        );
+        assert!(matches!(
+            stress.at(hour(STRESS_HOURS_MAX as i64)),
+            Ok(Stress::NotChecked)
+        ));
+        assert_eq!(stress.hours_read(), STRESS_HOURS_MAX);
+    }
+
+    /// X3D-PLACEMENT (M2, BC-976): the listing is counted per misplaced game and only while that game has the
+    /// foreground: seconds with another window focused, unknown seconds (no value) and the sessions of a game
+    /// without `x3d_misplaced` are not counted; nothing without the series.
+    #[test]
+    fn the_game_listing_counts_each_misplaced_game_while_it_has_the_foreground() {
+        use perfy_analyze::advice::workload_rules::ResourceRef;
+        use perfy_analyze::label::Tags;
+        use perfy_model::frame::{GroupFrame, Sample, SampleFlags};
+        use perfy_model::metrics;
+        use perfy_model::process::{
+            Activity, OtherBucket, ProcessRow, ProcessSection, ProcessTick,
+        };
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        const T0: i64 = 1_791_000_000;
+        let row = |pid: u64, image: &str| ProcessRow {
+            pid,
+            create_time: pid as i64,
+            parent_pid: 4,
+            image: std::sync::Arc::from(image),
+            cpu_time: Some(156_250),
+            working_set: 1 << 30,
+            private_bytes: 1 << 30,
+            io_read_bytes: Some(0),
+            io_write_bytes: Some(0),
+            threads: 4,
+            max_thread_busy: None,
+            busiest_thread_id: None,
+            saturated_threads: 0,
+            gpu: None,
+            session: None,
+            in_run: false,
+            run_render: false,
+        };
+        let dir = perfy_testkit::TestDir::new("advice-cmd-game-listed");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, StagePolicy::default());
+        let g = crate::analytics::ANALYSED_GROUP;
+        w.register_group(g, "fast", 1_000_000).expect("group");
+        let d = metrics::desc("session.game_listed", EntityKey::system(), "agent").expect("series");
+        let id = w
+            .register_series(&d, g, Timestamp::from_secs(T0))
+            .expect("register");
+        // Session 1 (misplaced, game.exe), 0..100: game.exe has the foreground on 0..40 (listed 0..30, not listed
+        // 30..40) and 60..100 (no value 60..70, listed 70..100); the browser has it on 40..60 (not listed, not
+        // counted). Session 2 (other.exe, not misplaced), 100..200: not listed, not counted.
+        for i in 0..200i64 {
+            let game_fg = matches!(i, 0..40 | 60..100);
+            let (fg, value) = match i {
+                0..30 | 70..100 => (1000, Some(1.0)),
+                30..40 => (1000, Some(0.0)),
+                40..60 => (2000, Some(0.0)),
+                60..70 => (1000, None),
+                _ => (3000, Some(0.0)),
+            };
+            assert_eq!(game_fg, fg == 1000);
+            let tick = Timestamp::from_secs(T0 + i);
+            let section = ProcessSection {
+                group: g,
+                tick,
+                activity: Activity::Unknown,
+                data: ProcessTick {
+                    rows: vec![
+                        row(1000, "Game.exe"),
+                        row(2000, "browser.exe"),
+                        row(3000, "other.exe"),
+                    ],
+                    other: OtherBucket {
+                        processes: 10,
+                        cpu_time: 0,
+                        private_bytes: 0,
+                        io_bytes: 0,
+                    },
+                    foreground: Some((fg, fg as i64)),
+                },
+            };
+            let sample = Sample {
+                value,
+                flags: if value.is_some() {
+                    SampleFlags::NONE
+                } else {
+                    SampleFlags::STALE
+                },
+            };
+            w.accept_with_processes(
+                &GroupFrame {
+                    group: g,
+                    tick,
+                    samples: vec![(id, sample)],
+                },
+                Some(&section),
+            )
+            .expect("accept");
+        }
+        w.stage().expect("stage");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let entries = view.series().expect("catalogue");
+        let session = |from: i64, to: i64, image: &str| SessionSummary {
+            top: vec![(image.to_owned(), 0.8), ("helper.exe".to_owned(), 0.1)],
+            ..game(T0, from, to)
+        };
+        let sessions = [session(0, 100, "game.exe"), session(100, 200, "other.exe")];
+        let episodes = [EpisodeSummary {
+            resource: ResourceRef::new(ResourceKind::Cpu1T, "CPU"),
+            start: Timestamp::from_secs(T0 + 10),
+            end: Timestamp::from_secs(T0 + 50),
+            sustained: true,
+            tags: {
+                let mut t = Tags::EMPTY;
+                t.insert(Tag::X3dMisplaced);
+                t
+            },
+            workload: Some(Workload::Game),
+        }];
+        assert_eq!(
+            game_listed(&view, &entries, &sessions, &episodes),
+            Ok(Some(vec![GameListedSeconds {
+                image: "game.exe".to_owned(),
+                listed: 60,
+                not_listed: 10
+            }]))
+        );
+        assert_eq!(
+            game_listed(&view, &entries, &sessions, &[]),
+            Ok(Some(Vec::new())),
+            "no misplaced game"
+        );
+        assert_eq!(game_listed(&view, &[], &sessions, &episodes), Ok(None));
+    }
+
+    /// L3 (BC-977): an hour whose process rows do not read keeps its error; its high seconds are unknown, not peak
+    /// candidates, and the Inputs paragraph names them. The day's peak falls to the next second of a readable hour.
+    #[test]
+    fn a_high_second_in_an_unreadable_hour_is_not_a_peak_candidate() {
+        use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+        use perfy_model::metrics;
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        const GIB: f64 = (1u64 << 30) as f64;
+        // 06:00 UTC on a day: hour 6 holds the 95 GiB burst, hour 7 a 92 GiB one, the rest 40 GiB.
+        // A UTC midnight (1_791_072_000 is a multiple of 86_400).
+        let day0: i64 = 1_791_072_000;
+        let t0 = day0 + 6 * 3600;
+        let dir = perfy_testkit::TestDir::new("advice-cmd-stress-unreadable");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, StagePolicy::default());
+        let g = GroupId(1);
+        w.register_group(g, "fast", 1_000_000).expect("group");
+        let mut reg = |metric: &str| {
+            let d = metrics::desc(metric, EntityKey::memory(), "pdh-mem").expect("series");
+            w.register_series(&d, g, Timestamp::from_secs(t0))
+                .expect("series")
+        };
+        let (commit, limit) = (reg("mem.commit"), reg("mem.commit.limit"));
+        let sample = |v: f64| Sample {
+            value: Some(v * GIB),
+            flags: SampleFlags::NONE,
+        };
+        for i in 0..7200i64 {
+            let c = match i {
+                100..110 => 95.0,
+                3700..3710 => 92.0,
+                _ => 40.0,
+            };
+            w.accept(&GroupFrame {
+                group: g,
+                tick: Timestamp::from_secs(t0 + i),
+                samples: vec![(commit, sample(c)), (limit, sample(100.0))],
+            })
+            .expect("accept");
+        }
+        w.stage().expect("stage");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let entries = view.series().expect("catalogue");
+        let now = Timestamp::from_secs(t0 + 7200);
+        let bad_hour = t0.div_euclid(3600);
+        let stress = StressSeconds::new(|h| {
+            if h == bad_hour {
+                Err("process rows: disk I/O error".to_owned())
+            } else {
+                Ok(Some(HourRows::new()))
+            }
+        });
+        let m = memory_with(&view, &entries, now, stress).expect("memory");
+        let s = m.summary.expect("a summary");
+        assert_eq!(
+            s.commit_peak_bytes,
+            (92.0 * GIB) as u64,
+            "the readable hour's peak"
+        );
+        assert_eq!(
+            s.commit_high_seconds, 20,
+            "unknown seconds still count as high"
+        );
+        assert_eq!(
+            m.unreadable,
+            10 + 10,
+            "10 peak candidates walked and 10 high seconds"
+        );
+        assert_eq!(
+            m.read_error.as_deref(),
+            Some("process rows: disk I/O error")
+        );
+        // Every hour readable: the burst of hour 6 is the peak.
+        let clean = memory_with(
+            &view,
+            &entries,
+            now,
+            StressSeconds::new(|_| Ok(Some(HourRows::new()))),
+        )
+        .expect("memory");
+        assert_eq!(
+            clean.summary.expect("a summary").commit_peak_bytes,
+            (95.0 * GIB) as u64
+        );
+        assert_eq!((clean.unreadable, clean.read_error), (0, None));
+    }
+
+    /// N4-COL-01 (BC-2686): a day whose peak candidate a bound of process-row reads left unchecked gives no peak and
+    /// is counted, never a lower second of that day as its peak (which made a spent bound read as "no pressure").
+    #[test]
+    fn a_day_whose_peak_candidate_is_not_checked_gives_no_peak() {
+        use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+        use perfy_model::metrics;
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        const GIB: f64 = (1u64 << 30) as f64;
+        // Two UTC days, 06:00 to 08:00: day 1 has a 95 GiB burst in hour 6; day 2 a 92 GiB burst in hour 6 and a
+        // 91 GiB one in hour 7; the rest is 40 GiB of a 100 GiB limit.
+        let day0: i64 = 1_791_072_000;
+        let dir = perfy_testkit::TestDir::new("advice-cmd-peak-not-checked");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, StagePolicy::default());
+        let g = GroupId(1);
+        w.register_group(g, "fast", 1_000_000).expect("group");
+        let mut reg = |metric: &str| {
+            let d = metrics::desc(metric, EntityKey::memory(), "pdh-mem").expect("series");
+            w.register_series(&d, g, Timestamp::from_secs(day0))
+                .expect("series")
+        };
+        let (commit, limit) = (reg("mem.commit"), reg("mem.commit.limit"));
+        let sample = |v: f64| Sample {
+            value: Some(v * GIB),
+            flags: SampleFlags::NONE,
+        };
+        for day in 0..2i64 {
+            let t0 = day0 + day * 86_400 + 6 * 3600;
+            for i in 0..7200i64 {
+                let c = match (day, i) {
+                    (0, 100..110) => 95.0,
+                    (1, 100..110) => 92.0,
+                    (1, 3700..3710) => 91.0,
+                    _ => 40.0,
+                };
+                w.accept(&GroupFrame {
+                    group: g,
+                    tick: Timestamp::from_secs(t0 + i),
+                    samples: vec![(commit, sample(c)), (limit, sample(100.0))],
+                })
+                .expect("accept");
+            }
+        }
+        w.stage().expect("stage");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let entries = view.series().expect("catalogue");
+        let now = Timestamp::from_secs(day0 + 86_400 + 8 * 3600);
+        let unchecked = (day0 + 86_400 + 6 * 3600).div_euclid(3600);
+        let stress = StressSeconds::new(|h| Ok((h != unchecked).then(HourRows::new)));
+        let m = memory_with(&view, &entries, now, stress).expect("memory");
+        let s = m.summary.expect("a summary");
+        assert_eq!(
+            (s.peak_days, s.peak_days_not_checked),
+            (1, 1),
+            "day 2's 91 GiB second is not its peak"
+        );
+        assert_eq!(s.commit_peak_bytes, (95.0 * GIB) as u64, "day 1's peak");
+        assert_eq!(
+            m.not_checked,
+            1 + 10,
+            "the walk ends at its first candidate; the 10 high seconds of the hour are not checked either"
+        );
+    }
+
+    /// N4-DSR-F-02 (BC-2686, delta review F probe P2): with the peaks of two of three days not checked for a stress
+    /// tool, the one checked day's peak is no lower bound of the typical peak, as that day may be the one extreme day
+    /// (BC-950): day 1 at 95 GiB of a 100 GiB limit for 700 s, days 2 and 3 at 50 GiB, 64 GiB of RAM. D4 gives
+    /// insufficient evidence, where it advised a fixed pagefile of at least 39 GiB; with every day checked it says
+    /// that the pressure does not recur.
+    #[test]
+    fn one_checked_day_of_three_gives_d4_no_typical_peak() {
+        use perfy_analyze::advice::State;
+        use perfy_analyze::advice::rules::{Inv, d4};
+        use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+        use perfy_model::metrics;
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        const GIB: f64 = (1u64 << 30) as f64;
+        let day0: i64 = 1_791_072_000;
+        let dir = perfy_testkit::TestDir::new("advice-cmd-one-checked-day");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, StagePolicy::default());
+        let g = GroupId(1);
+        w.register_group(g, "fast", 1_000_000).expect("group");
+        let mut reg = |metric: &str| {
+            let d = metrics::desc(metric, EntityKey::memory(), "pdh-mem").expect("series");
+            w.register_series(&d, g, Timestamp::from_secs(day0))
+                .expect("series")
+        };
+        let (commit, limit, total, available) = (
+            reg("mem.commit"),
+            reg("mem.commit.limit"),
+            reg("mem.total"),
+            reg("mem.available"),
+        );
+        let sample = |v: f64| Sample {
+            value: Some(v * GIB),
+            flags: SampleFlags::NONE,
+        };
+        // Three UTC days, 06:00 to 08:00; the rest of each day at 40 GiB.
+        for day in 0..3i64 {
+            let t0 = day0 + day * 86_400 + 6 * 3600;
+            for i in 0..7200i64 {
+                let c = match (day, i) {
+                    (0, 100..800) => 95.0,
+                    (1 | 2, 100..110) => 50.0,
+                    _ => 40.0,
+                };
+                w.accept(&GroupFrame {
+                    group: g,
+                    tick: Timestamp::from_secs(t0 + i),
+                    samples: vec![
+                        (commit, sample(c)),
+                        (limit, sample(100.0)),
+                        (total, sample(64.0)),
+                        (available, sample(20.0)),
+                    ],
+                })
+                .expect("accept");
+            }
+        }
+        w.stage().expect("stage");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let entries = view.series().expect("catalogue");
+        let now = Timestamp::from_secs(day0 + 2 * 86_400 + 8 * 3600);
+        let snapshot = perfy_model::inventory::Snapshot::new(
+            Timestamp::from_secs(day0),
+            vec![
+                perfy_model::inventory::Item::new("pagefile.mode", "automatic").expect("item"),
+                perfy_model::inventory::Item::new("pagefile.config", "?:\\pagefile.sys")
+                    .expect("item"),
+                perfy_model::inventory::Item::new("wsl.config", "absent").expect("item"),
+            ],
+        )
+        .expect("snapshot");
+        let verdict = |checked: &dyn Fn(i64) -> bool| {
+            let stress = StressSeconds::new(|h| Ok(checked(h).then(HourRows::new)));
+            let s = memory_with(&view, &entries, now, stress)
+                .expect("memory")
+                .summary
+                .expect("a summary");
+            let t = Telemetry {
+                memory: Some(s.clone()),
+                ..Telemetry::default()
+            };
+            (s, d4(Inv(Some(&snapshot)), &t))
+        };
+        let (all, item) = verdict(&|_| true);
+        assert_eq!((all.peak_days, all.peak_days_not_checked), (3, 0));
+        assert_eq!(item.state, State::Ok, "{}", item.summary);
+        // The hours of days 2 and 3 not checked, as D4's own bound of 48 hours can leave them.
+        let day2 = (day0 + 86_400).div_euclid(3600);
+        let (one, item) = verdict(&|h| h < day2);
+        assert_eq!((one.peak_days, one.peak_days_not_checked), (1, 2));
+        assert_eq!(
+            (item.state, item.actions.len()),
+            (State::InsufficientEvidence, 0),
+            "{}",
+            item.summary
+        );
+        assert!(
+            item.summary.contains("were not checked for a stress tool"),
+            "{}",
+            item.summary
+        );
+    }
+
+    /// N4-DSR-F-01 class sweep (BC-2730): a high-commit second whose hour no stress-tool check covered counts apart
+    /// (`commit_high_not_checked`), and D4's 60 s do not rest on such seconds. Three days with 15 s at 95 GiB of a
+    /// 100 GiB limit in hour 6 (checked: the daily peaks) and 100 s at 95 GiB in hour 7 (not checked) give 345 high
+    /// seconds, 300 of them not checked: insufficient evidence, where D4 advised a pagefile change; with every hour
+    /// checked, the advice.
+    #[test]
+    fn high_seconds_not_checked_for_a_stress_tool_count_apart() {
+        use perfy_analyze::advice::State;
+        use perfy_analyze::advice::rules::{Inv, d4};
+        use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+        use perfy_model::metrics;
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        const GIB: f64 = (1u64 << 30) as f64;
+        let day0: i64 = 1_791_072_000;
+        let dir = perfy_testkit::TestDir::new("advice-cmd-high-not-checked");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, StagePolicy::default());
+        let g = GroupId(1);
+        w.register_group(g, "fast", 1_000_000).expect("group");
+        let mut reg = |metric: &str| {
+            let d = metrics::desc(metric, EntityKey::memory(), "pdh-mem").expect("series");
+            w.register_series(&d, g, Timestamp::from_secs(day0))
+                .expect("series")
+        };
+        let (commit, limit, total, available) = (
+            reg("mem.commit"),
+            reg("mem.commit.limit"),
+            reg("mem.total"),
+            reg("mem.available"),
+        );
+        let sample = |v: f64| Sample {
+            value: Some(v * GIB),
+            flags: SampleFlags::NONE,
+        };
+        // Three UTC days, 06:00 to 08:00; the rest of each day at 40 GiB.
+        for day in 0..3i64 {
+            let t0 = day0 + day * 86_400 + 6 * 3600;
+            for i in 0..7200i64 {
+                let c = match i {
+                    100..115 | 3700..3800 => 95.0,
+                    _ => 40.0,
+                };
+                w.accept(&GroupFrame {
+                    group: g,
+                    tick: Timestamp::from_secs(t0 + i),
+                    samples: vec![
+                        (commit, sample(c)),
+                        (limit, sample(100.0)),
+                        (total, sample(64.0)),
+                        (available, sample(20.0)),
+                    ],
+                })
+                .expect("accept");
+            }
+        }
+        w.stage().expect("stage");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let entries = view.series().expect("catalogue");
+        let now = Timestamp::from_secs(day0 + 2 * 86_400 + 8 * 3600);
+        let snapshot = perfy_model::inventory::Snapshot::new(
+            Timestamp::from_secs(day0),
+            vec![
+                perfy_model::inventory::Item::new("pagefile.mode", "automatic").expect("item"),
+                perfy_model::inventory::Item::new("pagefile.config", "?:\\pagefile.sys")
+                    .expect("item"),
+                perfy_model::inventory::Item::new("wsl.config", "absent").expect("item"),
+            ],
+        )
+        .expect("snapshot");
+        let verdict = |checked: &dyn Fn(i64) -> bool| {
+            let stress = StressSeconds::new(|h| Ok(checked(h).then(HourRows::new)));
+            let s = memory_with(&view, &entries, now, stress)
+                .expect("memory")
+                .summary
+                .expect("a summary");
+            let t = Telemetry {
+                memory: Some(s.clone()),
+                ..Telemetry::default()
+            };
+            (s, d4(Inv(Some(&snapshot)), &t))
+        };
+        let (all, item) = verdict(&|_| true);
+        assert_eq!(
+            (all.commit_high_seconds, all.commit_high_not_checked),
+            (345, 0)
+        );
+        assert_eq!(item.state, State::Advised, "{}", item.summary);
+        let (part, item) = verdict(&|h| h.rem_euclid(24) != 7);
+        assert_eq!(
+            (
+                part.commit_high_seconds,
+                part.commit_high_not_checked,
+                part.peak_days
+            ),
+            (345, 300, 3)
+        );
+        assert_eq!(
+            (item.state, item.actions.len()),
+            (State::InsufficientEvidence, 0),
+            "{}",
+            item.summary
+        );
+    }
+
+    /// LC-07: the RAM of the summary is the size Windows sees now (the latest `mem.total` of the window), not the
+    /// largest of the days before a change took memory away: D12 and Now must state the same figure.
+    #[test]
+    fn the_ram_of_the_summary_is_the_latest_total_of_the_window() {
+        use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+        use perfy_model::metrics;
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        // Sizes the store keeps exactly (it holds single precision).
+        let (before, now_size) = (f64::from(66_093_842_000_f32), f64::from(65_938_653_000_f32));
+        let t0: i64 = 1_791_072_000;
+        let dir = perfy_testkit::TestDir::new("advice-cmd-ram-latest");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, StagePolicy::default());
+        let g = GroupId(1);
+        w.register_group(g, "fast", 1_000_000).expect("group");
+        let mut reg = |metric: &str| {
+            let d = metrics::desc(metric, EntityKey::memory(), "pdh-mem").expect("series");
+            w.register_series(&d, g, Timestamp::from_secs(t0))
+                .expect("series")
+        };
+        let (commit, limit, total) = (reg("mem.commit"), reg("mem.commit.limit"), reg("mem.total"));
+        let sample = |v: f64| Sample {
+            value: Some(v),
+            flags: SampleFlags::NONE,
+        };
+        for i in 0..600i64 {
+            // The first half reads the larger size, the second half the smaller one; the last second has no
+            // usable total, which must not turn the figure into 0.
+            let size = if i < 300 { before } else { now_size };
+            let mut samples = vec![(commit, sample(1.0e10)), (limit, sample(1.0e11))];
+            if i < 599 {
+                samples.push((total, sample(size)));
+            }
+            w.accept(&GroupFrame {
+                group: g,
+                tick: Timestamp::from_secs(t0 + i),
+                samples,
+            })
+            .expect("accept");
+        }
+        w.stage().expect("stage");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let entries = view.series().expect("catalogue");
+        let now = Timestamp::from_secs(t0 + 600);
+        let m = memory_with(
+            &view,
+            &entries,
+            now,
+            StressSeconds::new(|_| Ok(Some(HourRows::new()))),
+        )
+        .expect("memory");
+        assert_eq!(m.summary.expect("a summary").ram_bytes, now_size as u64);
+    }
+
+    #[test]
+    fn samples_are_joined_on_their_ticks() {
+        let ticks = [(1, 0.0), (2, 0.0), (4, 0.0)];
+        let series = [(0, 9.0), (2, 2.0), (3, 3.0), (4, 4.0)];
+        assert_eq!(at_ticks(&ticks, &series), [None, Some(2.0), Some(4.0)]);
+    }
+
+    /// ADVICE-PARTS (BC-1110): the stress-tool seconds tested once per instance are those of [`holder`] over the
+    /// process rows of each second: two stress tools (the larger one wins, a tie keeps the later row), seconds
+    /// without one, a game that is not a tool, and a tool in another group (not the analysed one) left out.
+    #[test]
+    fn stress_hours_match_the_holder_of_each_second() {
+        use perfy_model::frame::{GroupFrame, GroupId};
+        use perfy_model::process::{
+            Activity, OtherBucket, ProcessRow, ProcessSection, ProcessTick,
+        };
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        const T0: i64 = 1_791_000_000;
+        let row = |pid: u64, image: &str, mib: u64| ProcessRow {
+            pid,
+            create_time: pid as i64,
+            parent_pid: 4,
+            image: std::sync::Arc::from(image),
+            cpu_time: Some(156_250),
+            working_set: mib << 20,
+            private_bytes: mib << 20,
+            io_read_bytes: Some(0),
+            io_write_bytes: Some(0),
+            threads: 4,
+            max_thread_busy: None,
+            busiest_thread_id: None,
+            saturated_threads: 0,
+            gpu: None,
+            session: None,
+            in_run: false,
+            run_render: false,
+        };
+        let dir = perfy_testkit::TestDir::new("advice-cmd-stress-hours-match");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, StagePolicy::default());
+        let (g, other) = (crate::analytics::ANALYSED_GROUP, GroupId(2));
+        w.register_group(g, "fast", 1_000_000).expect("group");
+        w.register_group(other, "2s", 2_000_000).expect("group");
+        let section = |group: GroupId, t: i64, rows: Vec<ProcessRow>| ProcessSection {
+            group,
+            tick: Timestamp::from_secs(t),
+            activity: Activity::Unknown,
+            data: ProcessTick {
+                rows,
+                other: OtherBucket::default(),
+                foreground: None,
+            },
+        };
+        let frame = |group: GroupId, t: i64| GroupFrame {
+            group,
+            tick: Timestamp::from_secs(t),
+            samples: Vec::new(),
+        };
+        for i in 0..3 * 3600i64 {
+            let t = T0 + i;
+            let mut rows = vec![row(1000, "game.exe", 8192)];
+            match i % 7 {
+                0 | 1 => rows.push(row(10, "prime95.exe", 100 + (i % 50) as u64)),
+                2 => {
+                    rows.push(row(10, "prime95.exe", 300));
+                    rows.push(row(11, "OCCT.exe", 300));
+                }
+                3 => {
+                    rows.push(row(11, "OCCT.exe", 500));
+                    rows.push(row(10, "prime95.exe", 200));
+                }
+                _ => {}
+            }
+            w.accept_with_processes(&frame(g, t), Some(&section(g, t, rows)))
+                .expect("accept");
+            if i % 2 == 0 {
+                w.accept_with_processes(
+                    &frame(other, t),
+                    Some(&section(other, t, vec![row(20, "linx.exe", 900)])),
+                )
+                .expect("accept");
+            }
+        }
+        w.stage().expect("stage");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let first = T0.div_euclid(3600);
+        let got = stress_hours(&view, first, 4).expect("read");
+        let from = Timestamp::from_secs(T0);
+        let to = Timestamp::from_secs(T0 + 4 * 3600);
+        let mut want: Vec<HourRows> = (0..4).map(|_| HourRows::new()).collect();
+        for (tick, second) in crate::recompute::proc_seconds(&view, from, to).expect("rows") {
+            if let Some(tool) = holder(&second, true)
+                && let Some(hour) = usize::try_from(tick.div_euclid(HOUR_US) - first)
+                    .ok()
+                    .and_then(|k| want.get_mut(k))
+            {
+                hour.insert(tick.div_euclid(1_000_000), tool);
+            }
+        }
+        let seconds: usize = got.iter().map(HashMap::len).sum();
+        assert_eq!(seconds, 3 * 3600 * 4 / 7 + 1, "the seconds with a tool");
+        assert_eq!(got, want);
+    }
+
+    /// A store whose process rows hold prime95.exe at the first second of each hour of `hours` (from the UTC hour of
+    /// the returned first hour, which starts a 4 h block).
+    fn stress_store(name: &str, hours: &[i64]) -> (perfy_testkit::TestDir, StoreView, i64) {
+        use perfy_model::frame::GroupFrame;
+        use perfy_model::process::{
+            Activity, OtherBucket, ProcessRow, ProcessSection, ProcessTick,
+        };
+        use perfy_store::db::{Access, open};
+        use perfy_store::writer::{StagePolicy, Writer};
+        // 2026-10-03T08:00:00Z: a 4 h block boundary.
+        const T0: i64 = 1_791_014_400;
+        let dir = perfy_testkit::TestDir::new(name);
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, StagePolicy::default());
+        let g = crate::analytics::ANALYSED_GROUP;
+        w.register_group(g, "fast", 1_000_000).expect("group");
+        for h in hours {
+            let t = T0 + h * 3600;
+            let row = ProcessRow {
+                pid: 10,
+                create_time: 10,
+                parent_pid: 4,
+                image: std::sync::Arc::from("prime95.exe"),
+                cpu_time: Some(156_250),
+                working_set: 1 << 30,
+                private_bytes: 1 << 30,
+                io_read_bytes: Some(0),
+                io_write_bytes: Some(0),
+                threads: 4,
+                max_thread_busy: None,
+                busiest_thread_id: None,
+                saturated_threads: 0,
+                gpu: None,
+                session: None,
+                in_run: false,
+                run_render: false,
+            };
+            let frame = GroupFrame {
+                group: g,
+                tick: Timestamp::from_secs(t),
+                samples: Vec::new(),
+            };
+            let section = ProcessSection {
+                group: g,
+                tick: Timestamp::from_secs(t),
+                activity: Activity::Active,
+                data: ProcessTick {
+                    rows: vec![row],
+                    other: OtherBucket::default(),
+                    foreground: None,
+                },
+            };
+            w.accept_with_processes(&frame, Some(&section))
+                .expect("accept");
+        }
+        w.stage().expect("stage");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        (dir, view, T0.div_euclid(3600))
+    }
+
+    /// BOUND-FOLLOW (next step 45): the readers of one evaluation share a bound of block reads. With a budget of 2,
+    /// the hours of the first two 4 h blocks are read, an hour of a third block is not checked and nothing is read
+    /// for it; an hour of a read block still answers after the budget is spent, and the Inputs line names the bound.
+    #[test]
+    fn the_shared_stress_hours_read_at_most_their_budget_of_blocks() {
+        let (_dir, view, first) = stress_store("advice-cmd-stress-budget", &[0, 4, 8]);
+        let shared = StressHours::with_budget(2);
+        let seconds = |h: i64| shared.get(&view, first + h).map(|r| r.map(|r| r.len()));
+        assert_eq!(seconds(0), Ok(Some(1)));
+        assert_eq!(seconds(4), Ok(Some(1)));
+        assert_eq!(seconds(8), Ok(None), "the third block is not read");
+        assert_eq!(seconds(9), Ok(None), "nor any of its hours");
+        assert_eq!((shared.blocks(), shared.refused()), (2, 2));
+        assert_eq!(seconds(1), Ok(Some(0)), "an hour of a read block is cached");
+        assert_eq!(
+            stress_bound_line(&shared),
+            "  stress tools: process rows of 2 four-hour blocks read, the bound of one evaluation; 2 hours not \
+             checked\n"
+        );
+        assert_eq!(stress_bound_line(&StressHours::default()), "");
+    }
+
+    /// BOUND-FOLLOW, fault battery (AGENTS.md §15): a block whose read fails counts against the budget and its hours
+    /// are unreadable (an error, never "no stress tool"), the other blocks still read, and the spent budget leaves
+    /// the next block not checked.
+    #[test]
+    fn a_failed_block_read_counts_against_the_budget_and_the_others_still_read() {
+        let (_dir, view, first) = stress_store("advice-cmd-stress-budget-fault", &[0, 4, 8]);
+        let shared = StressHours::with_budget(2).failing_at(first);
+        assert!(shared.get(&view, first).is_err(), "the failing block");
+        assert!(
+            shared.get(&view, first + 3).is_err(),
+            "and every hour of it"
+        );
+        assert_eq!(
+            shared.get(&view, first + 4).map(|r| r.map(|r| r.len())),
+            Ok(Some(1))
+        );
+        assert_eq!(shared.get(&view, first + 8).map(|r| r.is_some()), Ok(false));
+        assert_eq!(shared.blocks(), 2);
+    }
+
+    /// BOUND-FOLLOW: D4 maps an hour the evaluation may no longer read to "not checked" seconds, never to "no stress
+    /// tool" or an error.
+    #[test]
+    fn d4_reports_an_hour_beyond_the_shared_bound_as_not_checked() {
+        let mut stress = StressSeconds::new(|_| Ok(None));
+        let t = 1_791_014_400 * 1_000_000;
+        assert!(matches!(stress.at(t), Ok(Stress::NotChecked)));
+        assert_eq!(stress.hours_read(), 0, "nothing kept as read");
+    }
+}

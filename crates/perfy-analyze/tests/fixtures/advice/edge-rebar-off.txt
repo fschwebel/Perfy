@@ -1,0 +1,30 @@
+# Inventory fixture "edge: Resizable BAR off": one discrete GPU with a 256 MiB BAR and no kind key, an OEM
+# memory module whose part number has no rated profile (its locators DIMM 0 and BANK 0 name no channel), a CPU
+# without V-Cache, no board name, and a PATH with a missing folder that Authenticated Users can create in the drive root (D8 Warning, DEC-85) and an unreadable
+# folder. Synthetic.
+bios.date = 03/14/2025
+bios.version = F12
+cpu.microcode = 0x0B404027
+cpu.name = AMD Ryzen 7 9700X 8-Core Processor
+gpu.0.bar_max = 256 MiB
+gpu.0.device = 10DE:2684
+gpu.0.resizable_bar = off
+gpu.0.vram = 24 GiB
+gpu.count = 1
+memory.0.bank = BANK 0
+memory.0.configured_speed = 4800 MT/s
+memory.0.locator = DIMM 0
+memory.0.part_number = M323R4GA3BB0-CQKOL
+memory.0.size = 32 GiB
+pagefile.mode = system managed
+pagefile.config = C:\pagefile.sys 0 0
+path.000.acl = admin-only
+path.000.dir = C:\WINDOWS\system32
+path.001.acl = missing
+path.001.dir = C:\OldTool\bin
+path.001.parent = C:\
+path.001.parent_acl = creatable by non-admins: Authenticated Users (0x00000004)
+path.002.acl = unreadable: access denied
+path.002.dir = C:\Vendor\bin
+path.entries = 3
+wsl.config = sha256:1111111111111111111111111111111111111111111111111111111111111111

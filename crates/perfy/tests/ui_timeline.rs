@@ -1,0 +1,2505 @@
+//! Behaviour tests of the Timeline page (ui-review-2026-10-06.md UIR-40) and of the Perfy health section of Sensors
+//! & coverage (UIR-34) through AccessKit, in dark and light themes. The committed trace answers the v1 and v2
+//! requests; the collector's Timeline, Explain and Health answers come from fixtures that mirror the console host's
+//! goldens (`crates/perfy-collector/tests/golden/timeline-*.txt`, `explain-compile.txt`): a build from 00:01:00 to
+//! 00:03:00 UTC on 2026-10-04, limited by all CPU cores.
+
+mod common;
+
+use common::*;
+use eframe::egui;
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use perfy::ui::app::App;
+use perfy::ui::source::trace::TraceSource;
+use perfy::ui::source::{DataSource, ErrorKind, SourceError, TopProcesses};
+use perfy_model::time::Timestamp;
+use perfy_wire::advice::{Line, Share};
+use perfy_wire::health::{AnalyticsCounters, HealthReply, PageCounts};
+use perfy_wire::timeline::{
+    EpisodeLine, ExplainReply, LabelState, Name, NameSeconds, SessionLine, TimelinePer,
+    TimelineReply, TimelineRequest, TimelineRun,
+};
+use perfy_wire::ui::{
+    CatalogReply, DiagnosticsReply, HelloAck, InventorySnapshot, Push, SeriesData, SeriesQuery,
+    SeriesSelection, StatusReply,
+};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// 2026-10-04T00:00:00Z.
+const T0: i64 = 1_791_072_000;
+
+fn t(s: i64) -> Timestamp {
+    Timestamp::from_secs(T0 + s)
+}
+
+fn name(text: &str) -> Name {
+    Name::cut(text).expect("a name")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run(
+    from: i64,
+    to: i64,
+    state: LabelState,
+    limiter: Option<&str>,
+    workload: Option<u8>,
+    confidence: f32,
+    reason: Option<&str>,
+) -> TimelineRun {
+    TimelineRun {
+        from: t(from),
+        to: t(to),
+        seconds: u32::try_from(to - from).expect("short"),
+        state,
+        limiter: limiter.map(name),
+        also_on: Vec::new(),
+        workload,
+        confidence: Some(confidence),
+        reason: reason.map(name),
+        tags: Vec::new(),
+    }
+}
+
+fn cl() -> Vec<Share> {
+    vec![Share {
+        name: Line::cut("cl.exe"),
+        share: 0.27,
+    }]
+}
+
+/// The episodes and the session of the console host's goldens.
+fn with_episodes(runs: Vec<TimelineRun>, per: TimelinePer) -> TimelineReply {
+    TimelineReply {
+        from: t(0),
+        to: t(240),
+        per,
+        workload: None,
+        runs,
+        runs_left_out: 0,
+        episodes: vec![EpisodeLine {
+            start: t(60),
+            end: t(180),
+            resource: name("CPU_ALL"),
+            sustained: true,
+            confidence: 0.79,
+            workload: Some(3),
+            tags: Vec::new(),
+            top: cl(),
+        }],
+        episodes_left_out: 0,
+        sessions: vec![SessionLine {
+            start: t(60),
+            end: t(180),
+            workload: 3,
+            seconds: 120,
+            limiters: vec![NameSeconds {
+                name: name("CPU_ALL"),
+                seconds: 116,
+            }],
+            top: cl(),
+            fps_p50: None,
+            fps_p1: None,
+        }],
+        sessions_left_out: 0,
+        events: Vec::new(),
+        notes: Vec::new(),
+    }
+}
+
+/// `timeline-seconds.txt`: idle, 4 s unconstrained, 116 s CPU limited, idle.
+fn seconds() -> TimelineReply {
+    with_episodes(
+        vec![
+            run(0, 60, LabelState::Idle, None, None, 0.75, None),
+            run(60, 64, LabelState::Unconstrained, None, Some(3), 0.70, None),
+            run(
+                64,
+                180,
+                LabelState::Limited,
+                Some("CPU_ALL"),
+                Some(3),
+                0.80,
+                Some("DOMINANT_MAX"),
+            ),
+            run(180, 240, LabelState::Idle, None, None, 0.75, None),
+        ],
+        TimelinePer::Second,
+    )
+}
+
+/// `timeline-minutes.txt`: the main label of each minute, consecutive equal minutes in one run.
+fn minutes() -> TimelineReply {
+    let mut limited = run(
+        60,
+        180,
+        LabelState::Limited,
+        Some("CPU_ALL"),
+        Some(3),
+        0.795,
+        None,
+    );
+    limited.seconds = 120;
+    with_episodes(
+        vec![
+            run(0, 60, LabelState::Idle, None, None, 0.75, None),
+            limited,
+            run(180, 240, LabelState::Idle, None, None, 0.75, None),
+        ],
+        TimelinePer::Minute,
+    )
+}
+
+/// The first lines of `explain-compile.txt`.
+fn explain_lines() -> Vec<Line> {
+    [
+        "explain 2026-10-04T00:02:30Z (recomputed from the stored data since 2026-10-03T23:57:30Z; 150 s of warm-up)",
+        "second 1791072150 s UTC",
+        "state LIMITED, dominant CPU_ALL, reason DOMINANT_MAX, confidence 0.80 (High), workload BUILD",
+        "idle gate: ACTIVE",
+    ]
+    .iter()
+    .map(|l| Line((*l).to_owned()))
+    .collect()
+}
+
+fn health() -> HealthReply {
+    HealthReply {
+        pages: Some(PageCounts {
+            page_size: 4096,
+            page_count: 1000,
+            freelist_count: 25,
+        }),
+        analytics: Some(AnalyticsCounters {
+            queued: 86_400,
+            dropped: 12,
+            written: 86_388,
+            errors: 0,
+            foreground_refused: 3,
+            targets_refused: 0,
+        }),
+        frame_timing: None,
+        disk_full: true,
+        store_error: false,
+    }
+}
+
+/// What the collector was asked, shared with the test.
+#[derive(Default)]
+struct Asked {
+    timelines: Vec<TimelineRequest>,
+    explains: Vec<Timestamp>,
+    health: usize,
+}
+
+/// The committed trace answering Timeline, Explain and Health from fixtures, at protocol `proto`.
+struct Labelled {
+    inner: TraceSource,
+    proto: u32,
+    timeline: TimelineReply,
+    /// The Explain error, if any (otherwise the fixture lines).
+    explain_error: Option<SourceError>,
+    /// The Timeline error, if any (otherwise the fixture reply).
+    timeline_error: Option<SourceError>,
+    /// Trace lines answered after the fixture lines.
+    extra_lines: usize,
+    asked: Arc<Mutex<Asked>>,
+    /// Once set, the service is gone: pushes and connections fail with "not running".
+    gone: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Labelled {
+    fn new(timeline: TimelineReply) -> (Labelled, Arc<Mutex<Asked>>) {
+        let asked = Arc::new(Mutex::new(Asked::default()));
+        (
+            Labelled {
+                inner: trace_source(),
+                proto: perfy_wire::ui::PROTO_VERSION,
+                timeline,
+                explain_error: None,
+                timeline_error: None,
+                extra_lines: 0,
+                asked: Arc::clone(&asked),
+                gone: Arc::default(),
+            },
+            asked,
+        )
+    }
+
+    fn not_gone(&self) -> Result<(), SourceError> {
+        if self.gone.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(SourceError::new(
+                ErrorKind::NotRunning,
+                "the pipe does not exist",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The Timeline and Health requests came with protocol 3.
+    fn older(&self) -> Result<(), SourceError> {
+        if self.proto < 3 {
+            Err(SourceError::new(ErrorKind::Unsupported, "older service"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl DataSource for Labelled {
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+    fn connect(&mut self) -> Result<HelloAck, SourceError> {
+        self.not_gone()?;
+        let mut ack = self.inner.connect()?;
+        ack.proto_version = self.proto;
+        Ok(ack)
+    }
+    fn disconnect(&mut self) {
+        self.inner.disconnect();
+    }
+    fn status(&mut self) -> Result<StatusReply, SourceError> {
+        self.inner.status()
+    }
+    fn diagnostics(&mut self) -> Result<DiagnosticsReply, SourceError> {
+        self.inner.diagnostics()
+    }
+    fn catalog(&mut self, epoch: u64) -> Result<CatalogReply, SourceError> {
+        self.inner.catalog(epoch)
+    }
+    fn inventory(&mut self) -> Result<Option<InventorySnapshot>, SourceError> {
+        self.inner.inventory()
+    }
+    fn query_series(&mut self, q: &SeriesQuery) -> Result<SeriesData, SourceError> {
+        self.inner.query_series(q)
+    }
+    fn subscribe(&mut self, s: SeriesSelection) -> Result<u64, SourceError> {
+        self.inner.subscribe(s)
+    }
+    fn next_push(&mut self, wait: Duration) -> Result<Option<(u64, Push)>, SourceError> {
+        self.not_gone()?;
+        self.inner.next_push(wait)
+    }
+    fn top_processes(&mut self) -> Result<Option<TopProcesses>, SourceError> {
+        self.inner.top_processes()
+    }
+    fn advice(
+        &mut self,
+        at: Option<Timestamp>,
+    ) -> Result<perfy_wire::advice::AdviceReply, SourceError> {
+        self.inner.advice(at)
+    }
+    fn compare(
+        &mut self,
+        r: &perfy_wire::advice::CompareRequest,
+    ) -> Result<perfy_wire::advice::CompareReply, SourceError> {
+        self.inner.compare(r)
+    }
+    fn timeline(&mut self, r: &TimelineRequest) -> Result<TimelineReply, SourceError> {
+        self.older()?;
+        self.asked.lock().expect("lock").timelines.push(*r);
+        match &self.timeline_error {
+            Some(e) => Err(e.clone()),
+            None => Ok(self.timeline.clone()),
+        }
+    }
+    fn explain(&mut self, at: Timestamp) -> Result<ExplainReply, SourceError> {
+        self.older()?;
+        self.asked.lock().expect("lock").explains.push(at);
+        match &self.explain_error {
+            Some(e) => Err(e.clone()),
+            None => Ok(ExplainReply {
+                at,
+                from: Timestamp::from_micros(at.micros() - 300_000_000),
+                lines: explain_lines()
+                    .into_iter()
+                    .chain((0..self.extra_lines).map(|i| {
+                        Line(format!(
+                            "  GPU[0]: raw 0.{i:03}, S~ 0.940, ON (up 89, down 0), coverage 0.92, onsets 1"
+                        ))
+                    }))
+                    .collect(),
+            }),
+        }
+    }
+    fn health(&mut self) -> Result<HealthReply, SourceError> {
+        self.older()?;
+        self.asked.lock().expect("lock").health += 1;
+        Ok(health())
+    }
+}
+
+fn timeline_harness(source: Labelled, look: Look) -> Harness<'static, App> {
+    let mut h = source_harness(source, look);
+    open(&mut h, "Bottlenecks");
+    h.run();
+    h
+}
+
+/// Switches "Details" on (the resource, tag and events lanes).
+fn show_details(h: &mut Harness<'static, App>) {
+    h.get_by_label("Details: off").click();
+    h.run();
+}
+
+fn local(look: Look, s: i64) -> String {
+    profile(look).time(t(s))
+}
+
+/// Clicks the lanes, which selects and explains the second under the pointer (the node's centre: within the CPU
+/// limited run, 64 to 180 s).
+fn click_lanes(h: &mut Harness<'static, App>) {
+    h.get_by_label("Bottlenecks lanes").click();
+    h.run();
+}
+
+#[test]
+fn the_timeline_shows_the_range_the_period_and_no_lists_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(seconds());
+        let h = timeline_harness(source, look);
+        assert!(
+            !h.get_by_role_and_label(egui::accesskit::Role::Button, "Bottlenecks")
+                .accesskit_node()
+                .is_disabled(),
+            "the side-bar entry is enabled"
+        );
+        let range = value_of(&h, "Bottlenecks range");
+        assert!(range.ends_with(", UTC+02:00, per second"), "{range}");
+        assert!(range.contains("(1\u{a0}h\u{a0}00\u{a0}min)"), "{range}");
+        // DEC-139: no Runs, Episodes or Sessions lists under the lanes.
+        for gone in ["Run 1", "Run 3", "Episode 1", "Session 1"] {
+            assert!(!has_value(&h, gone), "{gone}");
+        }
+        assert!(
+            h.query_all_by_label_contains("Runs (").next().is_none()
+                && h.query_all_by_label_contains("Episodes (").next().is_none()
+                && h.query_all_by_label_contains("Sessions (").next().is_none(),
+            "no list heading"
+        );
+        assert_eq!(
+            value_of(&h, "Visible period"),
+            "Visible period (4\u{a0}min\u{a0}00\u{a0}s)"
+        );
+        assert_eq!(
+            value_of(&h, "Visible period workload 2"),
+            "Compiling \u{b7} 2\u{a0}min\u{a0}00\u{a0}s (50\u{a0}%)"
+        );
+        assert_eq!(
+            value_of(&h, "Visible period row 2.1"),
+            "Limited by CPU (all cores) \u{b7} 97\u{a0}%"
+        );
+        assert_eq!(
+            value_of(&h, "Visible period summary"),
+            "1 episode \u{b7} Not recorded: 0 gaps (0\u{a0}s)"
+        );
+        assert_eq!(value_of(&h, "Bottlenecks lanes"), "No second selected");
+        assert_eq!(
+            value_of(&h, "Explain status"),
+            perfy::ui::pages::timeline::EXPLAIN_HINT
+        );
+    }
+}
+
+/// DEC-119: once the service is lost, the lanes keep their last answer (a dated range, drawn dimmed) and a note
+/// under the range line says that the service is not running.
+#[test]
+fn the_range_line_says_when_the_service_is_not_running_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(seconds());
+        let gone = Arc::clone(&source.gone);
+        let mut h = timeline_harness(source, look);
+        assert!(!has_value(&h, "Bottlenecks note"));
+        let range = value_of(&h, "Bottlenecks range");
+        gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        h.run();
+        assert_eq!(
+            value_of(&h, "Bottlenecks note"),
+            "From before the disconnection. The Perfy service is not running."
+        );
+        assert_eq!(value_of(&h, "Bottlenecks range"), range);
+        assert!(has_value(&h, "Visible period"), "the last answer stays");
+        assert_eq!(h.state().page_opacity(), perfy::ui::app::DIMMED_OPACITY);
+    }
+}
+
+/// UIR-40: the page asks for the hour ending now per second, and for 24 h per minute.
+#[test]
+fn the_page_asks_the_range_ending_now_at_the_resolution_of_its_length() {
+    let (source, asked) = Labelled::new(seconds());
+    let mut h = timeline_harness(source, DARK);
+    let end = last_tick(&trace());
+    {
+        let a = asked.lock().expect("lock");
+        let r = a.timelines.last().expect("a Bottlenecks request");
+        assert_eq!(r.per, TimelinePer::Second);
+        assert_eq!(r.to.micros_since(r.from), 3_600_000_000);
+        assert!(r.to >= Timestamp::from_micros(end.micros() / 1_000_000 * 1_000_000));
+        assert_eq!(r.workload, None);
+    }
+    h.get_by_label("24 h").click();
+    h.run();
+    // The legend names Build too: the filter is the button.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Compiling")
+        .click();
+    h.run();
+    let a = asked.lock().expect("lock");
+    let r = a.timelines.last().expect("a Bottlenecks request");
+    assert_eq!(r.per, TimelinePer::Minute);
+    assert_eq!(r.to.micros_since(r.from), 86_400_000_000);
+    assert_eq!(r.workload, Some(3));
+}
+
+/// UIR-40, DEC-139: a click explains the second under the pointer; Left and Right step by run, Shift by episode, and
+/// the Explain panel follows each step; Enter explains the cursor's second; End returns to now.
+#[test]
+fn cursor_keys_step_by_run_and_episode_and_the_panel_follows_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(seconds());
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        let first = *asked
+            .lock()
+            .expect("lock")
+            .explains
+            .last()
+            .expect("explained");
+        assert!(t(64) <= first && first < t(180), "{first:?}");
+        assert!(value_of(&h, "Bottlenecks lanes").ends_with(
+            ": Compiling \u{b7} Limited by: CPU (all cores), high confidence (80\u{a0}%)"
+        ));
+        h.key_press(egui::Key::ArrowRight);
+        h.run();
+        assert_eq!(
+            value_of(&h, "Bottlenecks cursor"),
+            format!(
+                "{}: No workload \u{b7} Not limited (idle), high confidence (75\u{a0}%)",
+                local(look, 180)
+            )
+        );
+        assert_eq!(
+            asked.lock().expect("lock").explains.last(),
+            Some(&t(180)),
+            "the step explains the second"
+        );
+        assert_eq!(asked.lock().expect("lock").explains.len(), 2);
+        assert_eq!(
+            value_of(&h, "Explain heading"),
+            local(look, 180),
+            "the panel follows the step"
+        );
+        assert!(value_of(&h, "Explain summary").contains("Workload: No workload"));
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(asked.lock().expect("lock").explains.len(), 3);
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowLeft);
+        h.run();
+        assert_eq!(
+            value_of(&h, "Explain heading"),
+            local(look, 60),
+            "the panel follows the episode step"
+        );
+        assert!(
+            value_of(&h, "Explain episode").starts_with("Episode: Limited by: CPU (all cores)"),
+            "{}",
+            value_of(&h, "Explain episode")
+        );
+        assert!(
+            value_of(&h, "Bottlenecks cursor")
+                .starts_with(&format!("{}: Compiling", local(look, 60))),
+            "Shift+Left: the episode's start"
+        );
+        h.key_press(egui::Key::ArrowLeft);
+        h.run();
+        assert!(value_of(&h, "Bottlenecks cursor").starts_with(&local(look, 0)));
+        h.key_press(egui::Key::End);
+        h.run();
+        assert_eq!(value_of(&h, "Bottlenecks cursor"), "No second selected");
+    }
+}
+
+/// Opens the Explain panel's classifier trace.
+fn open_trace(h: &mut Harness<'static, App>) {
+    let header = h
+        .query_all_by_label_contains("Classifier trace (")
+        .next()
+        .and_then(|n| n.accesskit_node().label())
+        .expect("the trace's header");
+    h.get_by_label(&header).click();
+    h.run();
+}
+
+/// LUI-41: the Explain panel gives a worded summary first and the classifier's trace collapsed, its times in local
+/// time, in both themes.
+#[test]
+fn the_explain_panel_shows_the_summary_the_trace_and_the_top_processes() {
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(seconds());
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        assert_eq!(
+            value_of(&h, "Explain summary"),
+            "Workload: Compiling\nLimited by: CPU (all cores), high confidence (80\u{a0}%)\nReason: highest score"
+        );
+        assert!(!has_value(&h, "Explain line 1"), "the trace is collapsed");
+        open_trace(&mut h);
+        let first = value_of(&h, "Explain line 1");
+        assert!(
+            first.starts_with(&format!("explain {}", profile(look).date_time(t(150)))),
+            "{first}"
+        );
+        assert!(!first.contains("Z ("), "{first}");
+    }
+    let (source, _) = Labelled::new(seconds());
+    let mut h = timeline_harness(source, DARK);
+    click_lanes(&mut h);
+    open_trace(&mut h);
+    assert_eq!(
+        value_of(&h, "Explain top processes"),
+        "Top processes by CPU time: cl.exe 27\u{a0}%"
+    );
+    assert_eq!(
+        value_of(&h, "Explain line 3"),
+        "state LIMITED, dominant CPU_ALL, reason DOMINANT_MAX, confidence 0.80 (High), workload BUILD"
+    );
+    assert!(value_of(&h, "Explain status").starts_with("Recomputed from the stored data since "));
+}
+
+/// BC-264: beside the lanes, the Explain trace scrolls inside the panel, so however many lines it has the events
+/// below start at the same place.
+#[test]
+fn a_long_explain_trace_does_not_push_the_events_down() {
+    let events_top = |extra_lines: usize| {
+        let mut reply = seconds();
+        reply.events = vec![perfy_wire::advice::EventLine {
+            at: t(90),
+            kind: perfy_wire::advice::EventKind::Annotation,
+            text: Line("Driver updated".to_owned()),
+        }];
+        let (mut source, _) = Labelled::new(reply);
+        source.extra_lines = extra_lines;
+        let mut h = timeline_harness(source, DARK);
+        click_lanes(&mut h);
+        open_trace(&mut h);
+        assert!(has_value(
+            &h,
+            &format!("Explain line {}", 3 + extra_lines.min(1))
+        ));
+        h.query_all_by_label_contains("Events (")
+            .next()
+            .expect("the events")
+            .rect()
+            .top()
+    };
+    let (few, many) = (events_top(20), events_top(400));
+    assert!(
+        (few - many).abs() < 0.5,
+        "the events start at {few} with 20 trace lines and {many} with 400"
+    );
+}
+
+/// Bug class BC-305 (LUI-30): a lane name longer than the 96-point name column ("Disk WDC WD80EAZZ-00BKLB0") ran on
+/// under the lane's segments, which covered its end. The names stand in their own column, each a label node,
+/// elided with "…" and left of the plot, in both themes.
+#[test]
+fn a_long_lane_name_is_elided_left_of_the_lanes_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs[2].also_on = vec![name("DISK WDC WD80EAZZ-00BKLB0 Western Digital Barracuda 8 TB")];
+        let (source, _) = Labelled::new(reply);
+        let mut h = timeline_harness(source, look);
+        show_details(&mut h);
+        let plot = h.get_by_label("Bottlenecks lanes").rect();
+        let labels = || h.query_all_by_role(egui::accesskit::Role::Label);
+        let disk = labels()
+            .find(|n| n.value().is_some_and(|v| v.starts_with("Disk ST8000")))
+            .expect("the disk lane's name is a label node");
+        let shown = disk.value().unwrap_or_default();
+        assert!(shown.ends_with('\u{2026}'), "{shown}");
+        assert!(
+            disk.rect().right() <= plot.left() + 0.5,
+            "the name ends at {}, the plot starts at {}",
+            disk.rect().right(),
+            plot.left()
+        );
+        let workload = labels()
+            .find(|n| n.value().as_deref() == Some("Workload"))
+            .expect("the workload lane's name");
+        assert!(workload.rect().right() <= plot.left() + 0.5);
+    }
+}
+
+/// Bug class BC-326 (LUI-31): nothing on the page said which colour is which workload or limiter state. The legend
+/// under the lanes names the colour of each workload in the period and the fills of the limiter and resource lanes,
+/// each swatch a node that says its colour in words, in both themes.
+#[test]
+fn the_legend_names_the_colours_of_the_lanes_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(seconds());
+        let h = timeline_harness(source, look);
+        for entry in [
+            "Legend: CPU, blue, a second shade for the second resource",
+            "Legend: GPU and VRAM, orange, a second shade for the second resource",
+            "Legend: Memory and commit, bluish green, a second shade for the second resource",
+            "Legend: Disk, reddish purple, a second shade for the second resource",
+            "Legend: Network, vermillion, a second shade for the second resource",
+            "Legend: Not limited, light grey",
+            "Legend: Idle, faint grey",
+            "Legend: Capped, hatched",
+            "Legend: Dominant, solid, in the family colour",
+            "Legend: On, light, in the family colour",
+            "Legend: Off, empty",
+            // LC-17: the workload of the range (Compiling) by its colour, and the seconds without a workload.
+            "Legend: Compiling, olive",
+            "Legend: No workload, empty",
+        ] {
+            assert!(h.query_by_label(entry).is_some(), "{entry}");
+        }
+        // Only the workloads of the visible range are listed.
+        assert!(h.query_by_label_contains("Legend: Gaming").is_none());
+    }
+}
+
+/// Bug class BC-327 (LUI-38): the lanes and the text rows took the full width of the page's scroll area, whose
+/// floating scroll bar is drawn over the last 14 points: the end of every lane and of long lines ran under it.
+/// They end where the bar starts, in both themes.
+#[test]
+fn the_lanes_and_lists_end_left_of_the_page_scroll_bar_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        // Enough events for the page to scroll.
+        reply.events = (0..60)
+            .map(|i| perfy_wire::advice::EventLine {
+                at: t(i * 4),
+                kind: perfy_wire::advice::EventKind::Annotation,
+                text: Line(format!("Annotation number {i} with a text long enough to wrap at the right edge of the page, and more words after it to be sure")),
+            })
+            .collect();
+        let (source, _) = Labelled::new(reply);
+        let mut h = timeline_harness(source, look);
+        // A window in which the Explain panel goes under the lanes: the lanes take the page's width.
+        h.set_size(egui::vec2(1000.0, 900.0));
+        h.run();
+        let bar = h
+            .query_all_by_role(egui::accesskit::Role::ScrollBar)
+            .map(|n| n.rect())
+            .filter(|r| r.height() > r.width())
+            .max_by(|a, b| a.right().total_cmp(&b.right()))
+            .expect("the page scrolls");
+        let lanes = h.get_by_label("Bottlenecks lanes").rect();
+        assert!(
+            lanes.right() <= bar.left() + 0.5,
+            "the lanes end at {}, the bar starts at {}",
+            lanes.right(),
+            bar.left()
+        );
+        let event = h.get_by_label("Bottlenecks event 1").rect();
+        assert!(event.right() <= bar.left() + 0.5, "{event:?} {bar:?}");
+    }
+}
+
+/// Bug class BC-328 (LUI-34): a session's length was its number of labelled seconds, shown beside a span that is
+/// longer ("21:50:08-21:58:01, 7 min 08 s" for 7 min 54 s). The length is the span's, and the labelled time follows
+/// when it is shorter, in both themes.
+#[test]
+fn a_session_gives_the_length_of_its_span_and_its_labelled_time_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.sessions[0].seconds = 100;
+        let (source, _) = Labelled::new(reply);
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        let session = value_of(&h, "Explain session");
+        assert!(
+            session.contains(&format!(
+                "{}\u{2013}{} \u{b7} 2\u{a0}min\u{a0}00\u{a0}s (1\u{a0}min\u{a0}40\u{a0}s as Compiling) \u{b7} Limited by: ",
+                local(look, 60),
+                local(look, 179)
+            )),
+            "{session}"
+        );
+    }
+}
+
+/// LUI-58: within one day, events give the time only, as every other list of the page, in both themes.
+#[test]
+fn events_within_one_day_give_the_time_only_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.events = vec![perfy_wire::advice::EventLine {
+            at: t(90),
+            kind: perfy_wire::advice::EventKind::Annotation,
+            text: Line("Driver updated".to_owned()),
+        }];
+        let (source, _) = Labelled::new(reply);
+        let h = timeline_harness(source, look);
+        assert_eq!(
+            value_of(&h, "Bottlenecks event 1"),
+            format!("{}  Annotation: Driver updated", local(look, 90))
+        );
+    }
+}
+
+/// H3-07 (BC-1055): the events heading does not read as a total when the service's cap left events out; its note
+/// gives the number, and a line under the list says how many are not listed. In both themes.
+#[test]
+fn a_capped_event_list_says_how_many_events_it_leaves_out_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.events = vec![perfy_wire::advice::EventLine {
+            at: t(90),
+            kind: perfy_wire::advice::EventKind::Annotation,
+            text: Line("Driver updated".to_owned()),
+        }];
+        reply.notes = vec![Line(
+            "1234 more change(s), note(s) and run mark(s) of the range are not listed (at most 256 are: setting \
+             and device changes first, then the newest runs, notes and other changes)"
+                .to_owned(),
+        )];
+        let n = profile(look).number(1234.0, 0);
+        let (source, _) = Labelled::new(reply);
+        let h = timeline_harness(source, look);
+        assert!(
+            h.query_by_label_contains(&format!("Events (1 listed, {n} more not listed)"))
+                .is_some()
+        );
+        assert_eq!(
+            value_of(&h, "Bottlenecks events left out"),
+            format!(
+                "{n} more are not listed: setting and device changes come first, then the newest runs, notes and \
+                 other changes"
+            )
+        );
+        // Without the note: the count alone, and no such line.
+        let mut reply = seconds();
+        reply.events = vec![perfy_wire::advice::EventLine {
+            at: t(90),
+            kind: perfy_wire::advice::EventKind::Annotation,
+            text: Line("Driver updated".to_owned()),
+        }];
+        let (source, _) = Labelled::new(reply);
+        let h = timeline_harness(source, look);
+        assert!(h.query_by_label_contains("Events (1)").is_some());
+        assert!(!has_value(&h, "Bottlenecks events left out"));
+    }
+}
+
+/// H2-15: a setting change after many Game Mode changes is the first event, the minor changes folded below under
+/// their count. In both themes.
+#[test]
+fn minor_changes_are_folded_below_the_other_events_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.events = (0..30)
+            .map(|n| perfy_wire::advice::EventLine {
+                at: t(10 + n),
+                kind: perfy_wire::advice::EventKind::Change,
+                text: Line("game_mode: on -> (absent)".to_owned()),
+            })
+            .collect();
+        reply.events.push(perfy_wire::advice::EventLine {
+            at: t(100),
+            kind: perfy_wire::advice::EventKind::Change,
+            text: Line("memory.0.speed: 4800 MT/s -> 6000 MT/s".to_owned()),
+        });
+        let (source, _) = Labelled::new(reply);
+        let mut h = timeline_harness(source, look);
+        assert!(value_of(&h, "Bottlenecks event 1").contains("4800"));
+        assert!(!has_value(&h, "Bottlenecks event 2"));
+        h.get_by_label_contains("Minor changes (30)").click();
+        h.run();
+        assert!(value_of(&h, "Bottlenecks minor event 30").contains("Game Mode"));
+    }
+}
+
+/// H2-11: the Workload row offers the workloads Perfy has seen in the advice window (DEC-143's rule), not VR, Local AI,
+/// Virtual machine or Media for a user who games and compiles. In both themes.
+#[test]
+fn the_workload_row_offers_only_the_workloads_the_user_runs() {
+    for look in [DARK, LIGHT] {
+        let (mut source, _) = Labelled::new(seconds());
+        source.inner = trace_source().with_advice(docs::advice());
+        let h = timeline_harness(source, look);
+        for hidden in ["VR", "Local AI", "Virtual machine", "Media"] {
+            assert!(h.query_by_label(hidden).is_none(), "{hidden} is offered");
+        }
+        assert!(h.query_by_label("Gaming").is_some());
+        assert!(h.query_by_label("(All)").is_some());
+    }
+}
+
+/// LUI-59: the gap lane is "Not recorded", a session's frame rate names its median and 1 % low, and a hashed image
+/// name is cut, in both themes.
+#[test]
+fn gaps_frame_rates_and_hashed_names_read_in_words_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.sessions[0].fps_p50 = Some(93.0);
+        reply.sessions[0].fps_p1 = Some(65.0);
+        reply.sessions[0].top = vec![Share {
+            name: Line::cut("perfy_store-e25bb0d3e6602fa1.exe"),
+            share: 0.5,
+        }];
+        let (source, _) = Labelled::new(reply);
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        let session = value_of(&h, "Explain session");
+        assert!(
+            session.ends_with(
+                " \u{b7} Top CPU time: perfy_store-e25bb0d3\u{2026}.exe 50\u{a0}% \u{b7} Frame rate: median 93\u{a0}fps, 1\u{a0}% low 65\u{a0}fps"
+            ),
+            "{session}"
+        );
+        assert!(
+            h.query_all_by_role(egui::accesskit::Role::Label)
+                .any(|n| n.value().as_deref() == Some("Not recorded")),
+            "the gap lane"
+        );
+    }
+}
+
+/// LUI-37: a tag has a lane named in words, and the lists name it in words ("hard page faults", not "paging"), in
+/// both themes.
+#[test]
+fn tags_have_lanes_and_words_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs[2].tags = vec![name("paging")];
+        let (source, _) = Labelled::new(reply);
+        let mut h = timeline_harness(source, look);
+        show_details(&mut h);
+        assert!(
+            h.query_all_by_role(egui::accesskit::Role::Label)
+                .any(|n| n.value().as_deref() == Some("Hard page faults")),
+            "the tag's lane"
+        );
+        click_lanes(&mut h);
+        let run = value_of(&h, "Explain span");
+        assert!(run.ends_with("\nTags: hard page faults"), "{run}");
+    }
+}
+
+/// Bug class BC-329 (LUI-60): the Explain trace's box took the height left beside the lanes, whatever the height
+/// of a text row, and its last line showed cut in half. The box holds whole rows, in both themes.
+#[test]
+fn the_explain_trace_shows_whole_lines_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut source, _) = Labelled::new(seconds());
+        source.extra_lines = 60;
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        open_trace(&mut h);
+        let first = h.get_by_label("Explain line 1").rect();
+        let view = h
+            .query_all_by_role(egui::accesskit::Role::ScrollBar)
+            .map(|n| n.rect())
+            .find(|r| r.left() > first.left() && r.top() <= first.top() + 1.0)
+            .expect("the trace scrolls");
+        let lines: Vec<egui::Rect> = (1..=64)
+            .map(|i| h.get_by_label(&format!("Explain line {i}")).rect())
+            .collect();
+        // The height of one text row: the lowest line (a line wraps into whole rows).
+        let row = lines
+            .iter()
+            .map(|r| r.height())
+            .fold(f32::INFINITY, f32::min);
+        for (i, line) in lines.iter().enumerate() {
+            if line.top() < view.bottom() - 0.5 && line.bottom() > view.bottom() + 0.5 {
+                // The box may end between two rows of a wrapped line, not inside a row.
+                let into = (view.bottom() - line.top()) % row;
+                assert!(
+                    into < 0.5 || into > row - 0.5,
+                    "line {} {line:?}: the box ends {into} points into a {row}-point row",
+                    i + 1
+                );
+            }
+        }
+    }
+}
+
+/// LUI-40: the Timeline's range bar is History's: the same presets (without "All"), "Custom", the steps by half
+/// the range, "Zoom out", "Back", "Now", "Follow live" and "Refresh", in both themes.
+#[test]
+fn the_range_bar_is_historys_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(seconds());
+        let mut h = timeline_harness(source, look);
+        for name in [
+            "15 min",
+            "1 h",
+            "6 h",
+            "24 h",
+            "7 days",
+            "30 days",
+            "Custom",
+            "Earlier",
+            "Later",
+            "Zoom out",
+            "Back",
+            "Now",
+            "Follow live",
+            "Refresh",
+        ] {
+            // "Now" is also the side bar's page.
+            assert!(h.query_all_by_label(name).next().is_some(), "{name}");
+        }
+        let last = |asked: &Arc<Mutex<Asked>>| {
+            let a = asked.lock().expect("lock");
+            let r = a.timelines.last().expect("a request");
+            (r.from, r.to)
+        };
+        let (from, to) = last(&asked);
+        h.get_by_label("Earlier").click();
+        h.run();
+        let half = 1_800_000_000;
+        assert_eq!(
+            last(&asked),
+            (
+                Timestamp::from_micros(from.micros() - half),
+                Timestamp::from_micros(to.micros() - half)
+            ),
+            "half the range earlier"
+        );
+        h.get_by_label("Zoom out").click();
+        h.run();
+        let (a, b) = last(&asked);
+        assert_eq!(b.micros_since(a), 7_200_000_000, "twice the range");
+        h.get_by_label("Back").click();
+        h.run();
+        h.get_by_label("Back").click();
+        h.run();
+        assert_eq!(last(&asked).1.micros_since(last(&asked).0), 3_600_000_000);
+    }
+}
+
+/// LUI-40: "Custom" opens the fields of History; a range is asked as typed, one longer than 31 days is refused with
+/// the reason, in both themes.
+#[test]
+fn a_custom_range_is_asked_or_refused_in_both_themes() {
+    let retype = |h: &mut Harness<'static, App>, name: &str, text: &str| {
+        let role = egui::accesskit::Role::TextInput;
+        h.get_by_role_and_label(role, name).click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        h.get_by_role_and_label(role, name).type_text(text);
+        h.run();
+    };
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(seconds());
+        let mut h = timeline_harness(source, look);
+        h.get_by_label("Custom").click();
+        h.run();
+        let text = |t: Timestamp| perfy::ui::pages::history::custom_text(&zone(), t);
+        retype(&mut h, "From", &text(t(0)));
+        retype(&mut h, "To", &text(t(7200)));
+        h.get_by_label("Show").click();
+        h.run();
+        {
+            let a = asked.lock().expect("lock");
+            let r = a.timelines.last().expect("a request");
+            assert_eq!((r.from, r.to), (t(0), t(7200)));
+            assert_eq!(r.per, TimelinePer::Second);
+        }
+        retype(&mut h, "From", &text(t(-40 * 86_400)));
+        h.get_by_label("Show").click();
+        h.run();
+        assert_eq!(
+            value_of(&h, "Bottlenecks custom range"),
+            "The Bottlenecks page shows at most 31 days"
+        );
+    }
+}
+
+/// LUI-07: with the iGPU and the discrete GPU on, the two GPU lanes say which GPU they are, in both themes (by the
+/// collector's instance until the inventory's device names are shared).
+#[test]
+fn two_gpu_lanes_say_which_gpu_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs[2].also_on = vec![name("GPU 1002:13C0"), name("GPU 1002:7550")];
+        let (source, _) = Labelled::new(reply);
+        let mut h = timeline_harness(source, look);
+        show_details(&mut h);
+        let names: Vec<String> = h
+            .query_all_by_role(egui::accesskit::Role::Label)
+            .filter_map(|n| n.value())
+            .filter(|v| v.starts_with("GPU") && v != "GPU and VRAM")
+            .collect();
+        assert_eq!(names, ["GPU 1002:13C0", "GPU 1002:7550"]);
+    }
+}
+
+/// H2-12: with the inventory naming the discrete GPU, its lane is above the integrated GPU's, whatever the PCI ids
+/// sort to (1002:13C0 sorts before 1002:7550), in both themes.
+#[test]
+fn the_discrete_gpu_lane_comes_first_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs[2].also_on = vec![name("GPU 1002:13C0"), name("GPU 1002:7550")];
+        let (mut source, _) = Labelled::new(reply);
+        source.inner = trace_source().with_inventory(gpu_inventory());
+        let mut h = timeline_harness(source, look);
+        show_details(&mut h);
+        let names: Vec<String> = h
+            .query_all_by_role(egui::accesskit::Role::Label)
+            .filter_map(|n| n.value())
+            .filter(|v| v.starts_with("GPU") && v != "GPU and VRAM")
+            .collect();
+        assert_eq!(names, ["GPU AMD Radeon RX\u{2026}", "GPU"]);
+    }
+}
+
+/// LD-08: a disk lane the inventory names with its drive letters reads "Disk D: (HDD)", whole and left of the
+/// plot, with its full name on hover; before, "Disk D: WD80EAAZ-2CX1…" was cut in the lane column at the
+/// audit's window. In both themes.
+#[test]
+fn a_disk_lane_is_labelled_by_its_letters_and_medium_in_both_themes() {
+    let items = [
+        ("disk.count", "1"),
+        ("disk.0.model", "WDC WD80EAZZ-00BKLB0"),
+        ("disk.0.class", "hdd"),
+        ("disk.0.volumes", "D:"),
+    ];
+    let inventory = InventorySnapshot {
+        taken_at: t(0),
+        items: items
+            .iter()
+            .map(|(k, v)| perfy_wire::ui::InventoryItem {
+                key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+                value: (*v).to_owned(),
+            })
+            .collect(),
+    };
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs[2].also_on = vec![name("DISK WDC WD80EAZZ-00BKLB0")];
+        let (mut source, _) = Labelled::new(reply);
+        source.inner = trace_source().with_inventory(inventory.clone());
+        let mut h = timeline_harness(source, look);
+        show_details(&mut h);
+        let plot = h.get_by_label("Bottlenecks lanes").rect();
+        let disk = h
+            .query_all_by_role(egui::accesskit::Role::Label)
+            .find(|n| n.value().is_some_and(|v| v.starts_with("Disk ")))
+            .expect("the disk lane's name");
+        assert_eq!(disk.value().as_deref(), Some("Disk D: (HDD)"));
+        assert!(disk.rect().right() <= plot.left() + 0.5);
+        disk.hover();
+        h.run_steps(60);
+        assert!(
+            h.query_all_by_label_contains(
+                "Disk D: WDC WD80EAZZ-00BKLB0 (HDD) (DISK WDC WD80EAZZ-00BKLB0)"
+            )
+            .next()
+            .is_some(),
+            "the full name on hover"
+        );
+    }
+}
+
+/// An inventory that names the discrete GPU 1002:7550, in the collector's keys.
+fn gpu_inventory() -> InventorySnapshot {
+    let items = [
+        ("gpu.count", "1"),
+        ("gpu.0.device", "1002:7550"),
+        ("gpu.0.name", "AMD Radeon RX 9070"),
+        ("gpu.0.kind", "discrete"),
+    ];
+    InventorySnapshot {
+        taken_at: t(0),
+        items: items
+            .iter()
+            .map(|(k, v)| perfy_wire::ui::InventoryItem {
+                key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+                value: (*v).to_owned(),
+            })
+            .collect(),
+    }
+}
+
+/// BC-375 (LUI-07): the run, episode and session texts, the visible period, the cursor and the Explain summary
+/// name a GPU the inventory names, as its lane does ("GPU AMD Radeon RX 9070 limited"); before, they read "GPU
+/// limited" with the PCI id in the hover text only.
+#[test]
+fn the_explain_panel_names_the_gpu_as_its_lane_in_both_themes() {
+    const GPU: &str = "GPU AMD Radeon RX 9070";
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs[2].limiter = Some(name("GPU 1002:7550"));
+        reply.episodes[0].resource = name("GPU 1002:7550");
+        reply.sessions[0].limiters[0].name = name("GPU 1002:7550");
+        let (mut source, _) = Labelled::new(reply);
+        source.inner = trace_source().with_inventory(gpu_inventory());
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        assert!(
+            value_of(&h, "Explain episode").starts_with(&format!("Episode: Limited by: {GPU}")),
+            "{}",
+            value_of(&h, "Explain episode")
+        );
+        assert!(
+            value_of(&h, "Explain session").contains(&format!("Limited by: {GPU} ")),
+            "{}",
+            value_of(&h, "Explain session")
+        );
+        assert!(
+            h.query_all_by_label_contains("Visible period row")
+                .any(|n| n
+                    .value()
+                    .is_some_and(|v| v.contains(&format!("Limited by {GPU} ")))),
+            "the GPU is named in the period rows"
+        );
+        for node in ["Bottlenecks cursor", "Explain summary"] {
+            let text = value_of(&h, node);
+            assert!(
+                text.contains(&format!("Limited by: {GPU}")),
+                "{node}: {text}"
+            );
+        }
+    }
+}
+
+/// UIR-40 "raw expired": the collector holds no raw data for the second; the panel says so and shows the episode.
+#[test]
+fn a_second_without_raw_data_shows_the_episode_summary_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut source, _) = Labelled::new(seconds());
+        source.explain_error = Some(SourceError::new(
+            ErrorKind::Server,
+            "server error BadRequest: no stored data at 2026-10-04T00:02:00Z (raw data is kept 30 days; the \
+             second must be one of the 1 s group)",
+        ));
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        assert_eq!(
+            value_of(&h, "Explain status"),
+            perfy::ui::pages::timeline::RAW_EXPIRED
+        );
+        assert!(
+            value_of(&h, "Explain episode").starts_with("Episode: Limited by: CPU (all cores)"),
+            "{}",
+            value_of(&h, "Explain episode")
+        );
+    }
+}
+
+/// A second older than the raw retention is not sent to the collector.
+#[test]
+fn a_second_beyond_the_raw_retention_is_not_asked() {
+    let mut old = seconds();
+    let shift = -40 * 86_400 * 1_000_000;
+    let at = |ts: Timestamp| Timestamp::from_micros(ts.micros() + shift);
+    old.from = at(old.from);
+    old.to = at(old.to);
+    for r in &mut old.runs {
+        r.from = at(r.from);
+        r.to = at(r.to);
+    }
+    old.episodes[0].start = at(old.episodes[0].start);
+    old.episodes[0].end = at(old.episodes[0].end);
+    let (source, asked) = Labelled::new(old);
+    let mut h = timeline_harness(source, DARK);
+    click_lanes(&mut h);
+    assert!(asked.lock().expect("lock").explains.is_empty());
+    assert_eq!(
+        value_of(&h, "Explain status"),
+        perfy::ui::pages::timeline::RAW_EXPIRED
+    );
+}
+
+/// ipc.md §2.3: a service of protocol 2 gets no Timeline or Health request; both places say why.
+#[test]
+fn an_older_service_is_named_on_the_timeline_and_in_the_health_section() {
+    let (mut source, asked) = Labelled::new(seconds());
+    source.proto = 2;
+    let mut h = timeline_harness(source, DARK);
+    let status = value_of(&h, "Bottlenecks status");
+    assert!(
+        status.starts_with(&format!(
+            "The Perfy service is older than this window (service protocol 2, window protocol {})",
+            perfy_wire::ui::PROTO_VERSION
+        )),
+        "{status}"
+    );
+    assert!(
+        status.contains("The Bottlenecks page needs the upgraded service"),
+        "{status}"
+    );
+    open(&mut h, "Sensors & coverage");
+    assert!(
+        value_of(&h, "Health counters").contains("The health section needs the upgraded service")
+    );
+    let a = asked.lock().expect("lock");
+    assert!(a.timelines.is_empty() && a.health == 0);
+}
+
+/// BC-870 regression: after the bump to protocol 4 a protocol 3 service still gets the Timeline and Health
+/// requests (the check is against the protocol that brought them, not this build's).
+#[test]
+fn a_protocol_3_service_still_serves_the_timeline_and_the_health_section() {
+    let (mut source, asked) = Labelled::new(seconds());
+    source.proto = 3;
+    let mut h = timeline_harness(source, DARK);
+    h.run();
+    assert!(
+        !has_value(&h, "Bottlenecks status")
+            || !value_of(&h, "Bottlenecks status").contains("older than this window"),
+        "the Bottlenecks is not refused"
+    );
+    open(&mut h, "Sensors & coverage");
+    h.run();
+    let a = asked.lock().expect("lock");
+    assert!(!a.timelines.is_empty() && a.health > 0);
+}
+
+/// UIR-34: the counters arrive with their names: dropped analytics seconds and a full disk.
+#[test]
+fn the_health_section_names_dropped_seconds_and_a_full_disk_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(seconds());
+        let mut h = source_harness(source, look);
+        open(&mut h, "Sensors & coverage");
+        h.run();
+        assert_eq!(
+            value_of(&h, "Health writes"),
+            "Writes failed: the disk is full, samples are kept in memory"
+        );
+        assert!(
+            value_of(&h, "Health analytics")
+                .starts_with("Workload analysis: seconds skipped (queue full) 12, ")
+        );
+        assert!(value_of(&h, "Health service").contains(&format!(
+            ", protocol {}, up ",
+            perfy_wire::ui::PROTO_VERSION
+        )));
+        // A trace carries no cost or database figures: dashes, not zeros.
+        assert_eq!(
+            value_of(&h, "Health collector"),
+            "Collector CPU \u{2013} of the machine since it started, working set \u{2013}"
+        );
+        assert!(
+            value_of(&h, "Health window").starts_with("Live frames dropped on this connection 0; ")
+        );
+        assert_eq!(
+            asked.lock().expect("lock").health,
+            1,
+            "one request while the clock stands still"
+        );
+    }
+}
+
+/// The unit symbols that follow a number on the Timeline and in the health section, durations included ("116 s
+/// labelled", "1 min 56 s").
+const UNIT_SYMBOLS: [&str; 8] = ["%", "fps", "GB", "MB", "MiB", "s", "min", "h"];
+
+/// The byte offsets in `text` of the ordinary spaces between a digit and a unit symbol (as `ui_now`).
+fn breaking_unit_spaces(text: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    for (i, _) in text.match_indices(' ') {
+        let before = text[..i].chars().next_back();
+        let after = &text[i + 1..];
+        let unit = UNIT_SYMBOLS.iter().find(|u| {
+            after.starts_with(*u)
+                && after[u.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric())
+        });
+        if before.is_some_and(|c| c.is_ascii_digit()) && unit.is_some() {
+            found.push(i);
+        }
+    }
+    found
+}
+
+/// Bug class BC-225: every value of the Timeline page (with a second explained) and of the health section joins
+/// its number and unit with a no-break space, in both themes and number styles; a run with fewer labelled seconds
+/// than its span says so ("100 s labelled", an ordinary space before).
+#[test]
+fn timeline_and_health_join_every_number_and_unit_with_a_no_break_space() {
+    assert_eq!(breaking_unit_spaces("High 80 % and 27 %"), [7, 16]);
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs[2].seconds = 100;
+        let (source, _) = Labelled::new(reply);
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        let mut checked = 0;
+        let mut check = |h: &Harness<'static, App>| {
+            for node in h.query_all_by_role(egui::accesskit::Role::Unknown) {
+                let label = node.accesskit_node().label().unwrap_or_default();
+                // The Explain lines are the collector's text, shown as they are.
+                if label.starts_with("Explain line ") {
+                    continue;
+                }
+                let Some(value) = node.value() else { continue };
+                checked += 1;
+                let found = breaking_unit_spaces(&value);
+                assert!(found.is_empty(), "{label}: {value:?} {found:?}");
+            }
+        };
+        check(&h);
+        open(&mut h, "Sensors & coverage");
+        check(&h);
+        assert!(checked > 20, "{checked} values");
+    }
+}
+
+/// Golden text of the runs (as the lanes' hover blocks), the period and the episodes and sessions (as the Explain
+/// panel) of both resolutions, from the fixtures that mirror the console host's goldens.
+#[test]
+fn the_run_texts_match_their_goldens() {
+    use perfy::ui::pages::timeline;
+    let p = profile(LIGHT);
+    for (fixture, file) in [
+        (seconds(), "timeline-runs-seconds.txt"),
+        (minutes(), "timeline-runs-minutes.txt"),
+    ] {
+        let devices = perfy::ui::device_names::DeviceNames::default();
+        let dated = false;
+        let mut lines: Vec<String> = fixture
+            .runs
+            .iter()
+            .map(|r| timeline::run_lines(r, &p, dated, &devices).join(" | "))
+            .collect();
+        lines.extend(timeline::period_lines(&timeline::period_block(
+            &fixture, &p, &devices,
+        )));
+        lines.extend(
+            fixture
+                .episodes
+                .iter()
+                .map(|e| timeline::episode_text(e, &p, false, &devices)),
+        );
+        lines.extend(
+            fixture
+                .sessions
+                .iter()
+                .map(|s| timeline::session_text(s, &p, false, &devices)),
+        );
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/golden")
+            .join(file);
+        perfy_testkit::golden::assert_text(&path, &(lines.join("\n") + "\n"));
+    }
+}
+
+/// User report 2026-10-10: after 10 minutes the 15-minute Timeline was two-thirds empty, because the page asked for
+/// its range only when a setting changed. While it follows live data it asks again as the clock moves (every
+/// 15 s for 15 min), each request ending at the clock; a range the user stepped back from stays where it is.
+#[test]
+fn a_followed_timeline_asks_again_as_the_clock_moves() {
+    let end = last_tick(&trace());
+    let clock = Arc::new(perfy_model::time::ManualClock::new(end));
+    let (source, asked) = Labelled::new(seconds());
+    let app = App::new(perfy::ui::app::AppConfig {
+        feed: Box::new(perfy::ui::source::session::InlineFeed::new(source)),
+        clock: Arc::clone(&clock) as Arc<dyn perfy_model::time::Clock>,
+        zone: zone(),
+        prefs_store: None,
+        prefs: perfy::ui::prefs::Prefs {
+            theme: DARK.theme,
+            number_style: DARK.numbers,
+        },
+        local: Box::new(perfy::ui::local::FixedLocal::default()),
+        endpoint: None,
+        reconnector: None,
+    });
+    let mut h = harness(app);
+    h.run();
+    open(&mut h, "Bottlenecks");
+    h.get_by_label("15 min").click();
+    h.run();
+    let last_to = || {
+        asked
+            .lock()
+            .expect("lock")
+            .timelines
+            .last()
+            .expect("a Bottlenecks request")
+            .to
+    };
+    let before = asked.lock().expect("lock").timelines.len();
+    // Ten minutes in 5 s steps, as a window left open on the page.
+    for _ in 0..120 {
+        use perfy_model::time::Clock;
+        clock.advance_micros(5_000_000);
+        h.run();
+        let lag = clock.now_utc().micros_since(last_to());
+        // Asked again every 15 s (a sixtieth of the range); the test's clock moves in 5 s steps.
+        assert!(
+            lag <= 20_000_000,
+            "the range ends {lag} us before the clock"
+        );
+    }
+    let during = asked.lock().expect("lock").timelines.len() - before;
+    assert!((38..=41).contains(&during), "{during} requests in 10 min");
+    // Stepped back: no longer following, so no new request however late the clock.
+    h.get_by_label("Earlier").click();
+    h.run();
+    let count = asked.lock().expect("lock").timelines.len();
+    clock.advance_micros(120_000_000);
+    h.run();
+    assert_eq!(asked.lock().expect("lock").timelines.len(), count);
+}
+
+/// TL-AGG: the "Strip" selector exists in both themes, "Per second" is the default for an hour, and each choice
+/// changes the resolution of the request: 1 min, 5 min and 30 min ask per minute.
+#[test]
+fn the_strip_selector_changes_the_resolution_of_the_request_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(minutes());
+        let mut h = timeline_harness(source, look);
+        let per = |asked: &Arc<Mutex<Asked>>| {
+            asked
+                .lock()
+                .expect("lock")
+                .timelines
+                .last()
+                .expect("a request")
+                .per
+        };
+        assert_eq!(per(&asked), TimelinePer::Second);
+        for size in ["1 min", "5 min", "30 min"] {
+            h.get_by_role_and_label(egui::accesskit::Role::Button, size)
+                .click();
+            h.run();
+            assert_eq!(per(&asked), TimelinePer::Minute, "{size}");
+        }
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Per second")
+            .click();
+        h.run();
+        assert_eq!(per(&asked), TimelinePer::Second);
+    }
+}
+
+/// TL-AGG: beyond 6 h the service answers per minute only, so "Per second" is disabled and the request is per minute.
+#[test]
+fn per_second_is_disabled_beyond_six_hours() {
+    let (source, asked) = Labelled::new(minutes());
+    let mut h = timeline_harness(source, DARK);
+    h.get_by_label("24 h").click();
+    h.run();
+    let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Per second");
+    assert!(button.accesskit_node().is_disabled());
+    assert_eq!(
+        asked
+            .lock()
+            .expect("lock")
+            .timelines
+            .last()
+            .expect("a request")
+            .per,
+        TimelinePer::Minute
+    );
+}
+
+/// Fifteen minutes of minute runs with mixed workloads (2 and 3 are named by `workload_text`): 0-300 s is 80 %
+/// workload 2 and 20 % workload 3; 300-600 s holds 120 s without a workload, 60 s of workload 3 and 120 s not
+/// recorded; 600-900 s holds 60 s of workload 2 and 240 s not recorded.
+fn mixed_workloads() -> TimelineReply {
+    let mut r = with_episodes(
+        vec![
+            run(0, 240, LabelState::Limited, Some("GPU"), Some(2), 0.8, None),
+            run(
+                240,
+                300,
+                LabelState::Limited,
+                Some("CPU_ALL"),
+                Some(3),
+                0.8,
+                None,
+            ),
+            run(300, 420, LabelState::Idle, None, None, 0.8, None),
+            run(
+                420,
+                480,
+                LabelState::Limited,
+                Some("CPU_ALL"),
+                Some(3),
+                0.8,
+                None,
+            ),
+            run(
+                600,
+                660,
+                LabelState::Limited,
+                Some("GPU"),
+                Some(2),
+                0.8,
+                None,
+            ),
+        ],
+        TimelinePer::Minute,
+    );
+    r.to = t(900);
+    r.episodes.clear();
+    r.sessions.clear();
+    r
+}
+
+/// The point of the lanes' plot at lane `lane` (0 is Workload) and `secs` seconds into the 900 s of the fixture.
+fn lane_point(h: &Harness<'static, App>, lane: usize, secs: f32) -> egui::Pos2 {
+    let rect = h.get_by_label("Bottlenecks lanes").rect();
+    egui::pos2(
+        rect.left() + rect.width() * secs / 900.0,
+        rect.top() + 16.0 + 18.0 * lane as f32 + 9.0,
+    )
+}
+
+/// Moves the pointer to `p` and lets the tooltip appear.
+fn hover_at(h: &mut Harness<'static, App>, p: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(p));
+    h.run_steps(60);
+}
+
+fn click_at(h: &mut Harness<'static, App>, p: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(p));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(4);
+}
+
+fn shows(h: &Harness<'static, App>, text: &str) -> bool {
+    h.query_all_by_label_contains(text).next().is_some()
+}
+
+/// TL-AGG: at 5 min the Workload, Limited by and Not recorded lanes all draw bins: hovering one gives the shares of
+/// its seconds (workloads, limiters, the part not recorded), in both themes.
+#[test]
+fn every_lane_hovers_its_bin_with_shares_in_both_themes() {
+    use perfy::ui::pages::timeline::workload_text;
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(mixed_workloads());
+        let mut h = timeline_harness(source, look);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "5 min")
+            .click();
+        h.run();
+        let (w2, w3) = (workload_text(Some(2)), workload_text(Some(3)));
+        let cases = [
+            (
+                0,
+                150.0,
+                format!("Workload: {w2} 80\u{a0}%, {w3} 20\u{a0}%"),
+            ),
+            (
+                0,
+                450.0,
+                format!("Workload: No workload 67\u{a0}%, {w3} 33\u{a0}%"),
+            ),
+            (
+                1,
+                150.0,
+                "Limited by: GPU 80\u{a0}%, CPU (all cores) 20\u{a0}%".to_owned(),
+            ),
+            (2, 450.0, "Not recorded: 40\u{a0}%".to_owned()),
+            (2, 750.0, "Not recorded: 80\u{a0}%".to_owned()),
+            (2, 150.0, "Not recorded: 0\u{a0}%".to_owned()),
+        ];
+        for (lane, secs, text) in cases {
+            let p = lane_point(&h, lane, secs);
+            hover_at(&mut h, p);
+            assert!(shows(&h, &text), "lane {lane} at {secs} s: {text:?}");
+            // Moved away, so that the next tooltip is the only one.
+            hover_at(&mut h, egui::pos2(1.0, 1.0));
+        }
+    }
+}
+
+/// TL-AGG: a click on a bin of any lane explains the bin's first second; "Per second" keeps the exact runs, so that
+/// a click selects the second under the pointer.
+#[test]
+fn a_click_on_a_bin_of_any_lane_selects_its_first_second_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(mixed_workloads());
+        let mut h = timeline_harness(source, look);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "5 min")
+            .click();
+        h.run();
+        let last = |asked: &Arc<Mutex<Asked>>| {
+            *asked
+                .lock()
+                .expect("lock")
+                .explains
+                .last()
+                .expect("an explain")
+        };
+        for (lane, secs, first) in [
+            (0, 200.0, 0),
+            (1, 450.0, 300),
+            (2, 750.0, 600),
+            (0, 750.0, 600),
+        ] {
+            let p = lane_point(&h, lane, secs);
+            click_at(&mut h, p);
+            assert_eq!(last(&asked), t(first), "lane {lane} at {secs} s");
+        }
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Per second")
+            .click();
+        h.run();
+        let p = lane_point(&h, 0, 270.0);
+        click_at(&mut h, p);
+        let at = last(&asked).micros() - t(0).micros();
+        assert!(
+            (265_000_000..=275_000_000).contains(&at),
+            "per second selects the pointer's second, not {at}"
+        );
+    }
+}
+
+/// Every label and value of an AccessKit subtree.
+fn all_texts(node: &egui_kittest::kittest::AccessKitNode<'_>, out: &mut Vec<String>) {
+    out.extend(node.label());
+    out.extend(node.value());
+    for c in node.children() {
+        all_texts(&c, out);
+    }
+}
+
+/// Bug class BC-580 (DEC-128): a label line that ran the limit and the confidence together ("CPU (single thread)
+/// limited  confidence high (76 %)"). No label of the Timeline or Now reads so, in both themes.
+#[test]
+fn no_label_runs_the_limit_and_the_confidence_together_in_both_themes() {
+    const BAD: [&str; 5] = [
+        "limited  confidence",
+        "limited confidence",
+        "confidence high",
+        "confidence medium",
+        "confidence low",
+    ];
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(seconds());
+        let mut timeline = timeline_harness(source, look);
+        click_lanes(&mut timeline);
+        let now = trace_harness(look); // opens on Now
+        for (page, h) in [("Bottlenecks", &timeline), ("Now", &now)] {
+            let mut texts = Vec::new();
+            all_texts(&h.root().accesskit_node(), &mut texts);
+            assert!(texts.len() > 20, "{page}: the tree is read");
+            for text in &texts {
+                for bad in BAD {
+                    assert!(!text.contains(bad), "{page}: {text}");
+                }
+            }
+        }
+    }
+}
+
+/// DEC-128: a second inside a gap shows one line (the cause is not on the wire, so it names the service), with the
+/// gap's span and length, and neither the Timeline nor Explain lists per-field absences.
+#[test]
+fn a_second_in_a_gap_shows_one_not_recorded_line_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs.remove(2); // 64 s to 180 s, around the lanes' centre, which the click selects
+        let (source, _) = Labelled::new(reply);
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        let line = value_of(&h, "Explain summary");
+        assert_eq!(
+            line,
+            format!(
+                "Not recorded: no data from the Perfy service (not running, asleep or without sensors) \u{b7} {}\u{2013}{} (1\u{a0}min\u{a0}56\u{a0}s)",
+                local(look, 64),
+                local(look, 179)
+            )
+        );
+        for absent in ["Explain top processes", "Explain status", "Explain episode"] {
+            assert!(!has_value(&h, absent), "{absent} is not listed in a gap");
+        }
+        assert!(value_of(&h, "Bottlenecks cursor").contains("Not recorded: no data"));
+        let mut texts = Vec::new();
+        all_texts(&h.root().accesskit_node(), &mut texts);
+        assert!(
+            texts.iter().all(|t| !t.contains(" for this second")),
+            "{texts:#?}"
+        );
+    }
+}
+
+/// H3-01 (BC-1056, H3-02): with a workload filter the service sends only that workload's runs, so the time no run
+/// covers is recorded time of other workloads: it is drawn on a "Filtered out" lane (not "Not recorded"), worded as
+/// filtered at the cursor and in the visible period, and has its own legend entry, in both themes.
+#[test]
+fn a_workload_filter_draws_its_other_time_as_filtered_out_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs = vec![
+            run(0, 60, LabelState::Unconstrained, None, Some(3), 0.7, None),
+            run(
+                180,
+                240,
+                LabelState::Unconstrained,
+                None,
+                Some(3),
+                0.7,
+                None,
+            ),
+        ];
+        reply.workload = Some(3);
+        reply.notes = vec![Line::cut(
+            "Only Compiling is shown: 2 min 00 s of other workloads or idle time in the range are left out by the filter",
+        )];
+        let (source, _) = Labelled::new(reply);
+        let mut h = timeline_harness(source, look);
+        let nb = "\u{a0}";
+        // The lane and, in the legend, its entry.
+        assert_eq!(
+            lane_names(&h),
+            ["Workload", "Limited by", "Filtered out", "Filtered out"]
+        );
+        assert!(
+            h.query_by_label("Legend: Filtered out, very faint grey")
+                .is_some()
+        );
+        assert_eq!(
+            value_of(&h, "Visible period summary"),
+            format!("1 episode \u{b7} Filtered out: 2{nb}min{nb}00{nb}s")
+        );
+        click_lanes(&mut h);
+        for node in ["Bottlenecks cursor", "Explain summary"] {
+            let text = value_of(&h, node);
+            assert!(
+                text.contains("Filtered out (Compiling only)"),
+                "{node}: {text}"
+            );
+            assert!(!text.contains("Not recorded"), "{node}: {text}");
+        }
+        let mut texts = Vec::new();
+        all_texts(&h.root().accesskit_node(), &mut texts);
+        assert!(
+            texts.iter().all(|t| !t.contains("Not recorded")),
+            "{texts:#?}"
+        );
+    }
+}
+
+/// H3-04 (BC-1057): the service's refusal of the Timeline request reads as what the page could not do and the
+/// service's sentence, never as "The service reported an error" or with the protocol's code name, in both themes.
+#[test]
+fn a_refused_timeline_request_reads_as_a_sentence_in_both_themes() {
+    use perfy_ipc::client::ClientError;
+    use perfy_wire::ui::{ErrorCode, ErrorReply};
+    for look in [DARK, LIGHT] {
+        let (mut source, _) = Labelled::new(seconds());
+        source.timeline_error = Some(SourceError::from(ClientError::Server(ErrorReply {
+            req_id: Some(1),
+            code: ErrorCode::BadRequest,
+            detail: "a timeline per minute covers at most 31 days".to_owned(),
+        })));
+        let h = timeline_harness(source, look);
+        let mut texts = Vec::new();
+        all_texts(&h.root().accesskit_node(), &mut texts);
+        let sentence = "The Bottlenecks page could not be loaded: the service did not accept this request: a timeline \
+                        per minute covers at most 31 days";
+        assert!(texts.iter().any(|t| t == sentence), "{texts:#?}");
+        assert!(
+            texts
+                .iter()
+                .all(|t| !t.contains("reported an error") && !t.contains("BadRequest")),
+            "{texts:#?}"
+        );
+    }
+}
+
+/// Without a filter, the legend has no filtered-out entry and the lane is still "Not recorded".
+#[test]
+fn without_a_filter_the_uncovered_time_is_still_not_recorded_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(seconds());
+        let h = timeline_harness(source, look);
+        assert!(h.query_by_label_contains("Legend: Filtered out").is_none());
+        assert_eq!(lane_names(&h), ["Workload", "Limited by", "Not recorded"]);
+    }
+}
+
+/// DEC-128: the visible period is a block of its own nodes: a heading with the length, a sub-heading per workload
+/// by time, a row per limiter by share, and the closing line with the gaps' total length, in both themes.
+#[test]
+fn the_visible_period_is_a_block_of_headings_rows_and_a_gap_line_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        // 64-180 s Compiling (CPU), a gap of 60 s, then 240-300 s Compiling limited by the GPU.
+        reply.runs.truncate(3);
+        reply.runs.push(run(
+            240,
+            300,
+            LabelState::Limited,
+            Some("GPU 1002:7550"),
+            Some(3),
+            0.8,
+            None,
+        ));
+        reply.runs.remove(0);
+        reply.runs.remove(0);
+        reply.from = t(64);
+        reply.to = t(300);
+        let (source, _) = Labelled::new(reply);
+        let h = timeline_harness(source, look);
+        let nb = "\u{a0}";
+        assert_eq!(
+            value_of(&h, "Visible period"),
+            format!("Visible period (3{nb}min{nb}56{nb}s)")
+        );
+        assert_eq!(
+            value_of(&h, "Visible period workload 1"),
+            format!("Compiling \u{b7} 2{nb}min{nb}56{nb}s (100{nb}%)")
+        );
+        assert_eq!(
+            value_of(&h, "Visible period row 1.1"),
+            format!("Limited by CPU (all cores) \u{b7} 66{nb}%")
+        );
+        assert_eq!(
+            value_of(&h, "Visible period row 1.2"),
+            format!("Limited by GPU \u{b7} 34{nb}%")
+        );
+        assert_eq!(
+            value_of(&h, "Visible period summary"),
+            format!("1 episode \u{b7} Not recorded: 1 gap (1{nb}min{nb}00{nb}s)")
+        );
+    }
+}
+
+/// The names of the lane labels shown.
+fn lane_names(h: &Harness<'static, App>) -> Vec<String> {
+    h.query_all_by_role(egui::accesskit::Role::Label)
+        .filter_map(|n| n.value())
+        .filter(|v| {
+            [
+                "Workload",
+                "Limited by",
+                "AI phase",
+                "Not recorded",
+                "Filtered out",
+                "Events",
+                "Hard page faults",
+            ]
+            .iter()
+            .any(|l| v == l || v.starts_with("CPU ("))
+        })
+        .collect()
+}
+
+/// DEC-131: "Show details" is off by default, and then only the Workload, Limited by and Not recorded lanes are
+/// drawn; switching it on adds the resource, tag and events lanes, and the choice is kept in ui.toml for the next
+/// session, in both themes.
+#[test]
+fn show_details_adds_the_resource_and_tag_lanes_and_is_kept_in_both_themes() {
+    use perfy::ui::prefs::PrefsStore;
+    use perfy::ui::source::session::InlineFeed;
+    for look in [DARK, LIGHT] {
+        let dir = TempDir::new("timeline-details");
+        let path = dir.0.join("Perfy").join("ui.toml");
+        let new = |first: bool| {
+            let mut reply = seconds();
+            reply.runs[2].tags = vec![name("paging")];
+            let (source, _) = Labelled::new(reply);
+            let mut h = harness(app(
+                Box::new(InlineFeed::new(source)),
+                look,
+                Some(PrefsStore::at(&path)),
+                None,
+            ));
+            h.run();
+            if first {
+                open(&mut h, "Bottlenecks");
+            }
+            h.run();
+            h
+        };
+        let mut h = new(true);
+        assert_eq!(lane_names(&h), ["Workload", "Limited by", "Not recorded"]);
+        show_details(&mut h);
+        let shown = lane_names(&h);
+        for lane in [
+            "Workload",
+            "Limited by",
+            "Events",
+            "Not recorded",
+            "Hard page faults",
+        ] {
+            assert!(shown.iter().any(|n| n == lane), "{lane}: {shown:?}");
+        }
+        assert!(shown.iter().any(|n| n.starts_with("CPU (")), "{shown:?}");
+        h.state_mut().save_view();
+        let again = new(false); // the page shown is kept too
+        assert!(
+            lane_names(&again).iter().any(|n| n == "Hard page faults"),
+            "the choice is kept"
+        );
+    }
+}
+
+/// BC-602 (TL-31D): a Custom range of 31 local calendar days is 31 days less an hour across the spring change and 31
+/// days and an hour across the autumn change. The first is asked within the service's limit (31 days per minute once
+/// the service rounds it to whole minutes); the second is refused by the window with the reason, never sent.
+#[test]
+fn a_custom_range_across_a_clock_change_is_asked_within_the_limit_or_refused_in_both_themes() {
+    let retype = |h: &mut Harness<'static, App>, name: &str, text: &str| {
+        let role = egui::accesskit::Role::TextInput;
+        h.get_by_role_and_label(role, name).click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        h.get_by_role_and_label(role, name).type_text(text);
+        h.run();
+    };
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(seconds());
+        let mut h = timeline_harness(source, look);
+        h.get_by_label("Custom").click();
+        h.run();
+        let last =
+            |asked: &Arc<Mutex<Asked>>| asked.lock().expect("lock").timelines.last().copied();
+        // 2026-03-29 02:00 -> 03:00 (Europe): 31 local days from the 20th to the 20th of the next month.
+        retype(&mut h, "From", "2026-03-20 00:00");
+        retype(&mut h, "To", "2026-04-20 00:00");
+        h.get_by_label("Show").click();
+        h.run();
+        let r = last(&asked).expect("a request");
+        let minute = 60_000_000;
+        let rounded = (r.to.micros() + minute - 1).div_euclid(minute) * minute
+            - r.from.micros().div_euclid(minute) * minute;
+        assert_eq!(r.per, TimelinePer::Minute);
+        assert!(rounded <= 31 * 86_400 * 1_000_000, "{rounded} us asked");
+        // 2025-10-26 03:00 -> 02:00: 31 local days are 31 days and an hour.
+        let before = asked.lock().expect("lock").timelines.len();
+        retype(&mut h, "From", "2025-10-15 00:00");
+        retype(&mut h, "To", "2025-11-15 00:00");
+        h.get_by_label("Show").click();
+        h.run();
+        assert_eq!(
+            value_of(&h, "Bottlenecks custom range"),
+            "The Bottlenecks page shows at most 31 days"
+        );
+        assert_eq!(
+            asked.lock().expect("lock").timelines.len(),
+            before,
+            "nothing was sent"
+        );
+    }
+}
+
+/// TL-RUNS-SCROLL: `count` consecutive labelled runs of one minute each.
+fn many_runs(count: i64) -> TimelineReply {
+    let runs = (0..count)
+        .map(|i| {
+            let state = if i % 2 == 0 {
+                LabelState::Idle
+            } else {
+                LabelState::Unconstrained
+            };
+            run(i * 60, (i + 1) * 60, state, None, Some(3), 0.7, None)
+        })
+        .collect();
+    let mut reply = with_episodes(runs, TimelinePer::Second);
+    reply.to = t(count * 60);
+    reply
+}
+
+/// DEC-139 (replaces TL-RUNS-SCROLL): however many runs the reply has, the page lists none of them; the lanes and the
+/// Explain panel are the only places that name a run, in both themes.
+#[test]
+fn many_runs_add_no_rows_to_the_page() {
+    const RUNS: i64 = 120;
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(many_runs(RUNS));
+        let mut h = timeline_harness(source, look);
+        tall(&mut h);
+        assert!(
+            !has_value(&h, "Run 1") && !has_value(&h, &format!("Run {RUNS}")),
+            "no run rows"
+        );
+        let bottom = h.get_by_label("Visible period summary").rect().bottom();
+        let page = h.get_by_label("Bottlenecks lanes").rect().top();
+        assert!(
+            bottom - page < 700.0,
+            "the page ends {} points under the lanes",
+            bottom - page
+        );
+    }
+}
+
+/// AI.4: a period with local AI seconds has an "AI phase" lane after "Limited by", without "Show details"; a period
+/// without has none, in both themes.
+#[test]
+fn the_ai_phase_lane_appears_with_ai_seconds_only() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs[1].workload = Some(4);
+        reply.runs[1].tags = vec![name("generate")];
+        let (source, _) = Labelled::new(reply);
+        let h = timeline_harness(source, look);
+        assert_eq!(
+            lane_names(&h),
+            ["Workload", "Limited by", "AI phase", "Not recorded"]
+        );
+        let (source, _) = Labelled::new(seconds());
+        let h = timeline_harness(source, look);
+        assert_eq!(lane_names(&h), ["Workload", "Limited by", "Not recorded"]);
+    }
+}
+
+/// DEC-139: a click on the lanes opens the details of the run, the episode and the session under it in the Explain
+/// panel (span, workload, limiter with confidence, top processes), the panel being the lanes' text equivalent, in
+/// both themes.
+#[test]
+fn a_click_on_a_segment_explains_its_run_episode_and_session_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(seconds());
+        let mut h = timeline_harness(source, look);
+        assert!(!has_value(&h, "Explain span"), "nothing before the click");
+        assert!(
+            h.query_all_by_label("Open in Sessions & events")
+                .next()
+                .is_none(),
+            "no link before the click"
+        );
+        click_lanes(&mut h);
+        assert_eq!(
+            value_of(&h, "Explain span"),
+            format!(
+                "{}\u{2013}{} (1\u{a0}min\u{a0}56\u{a0}s)",
+                local(look, 64),
+                local(look, 179)
+            )
+        );
+        assert_eq!(
+            value_of(&h, "Explain summary"),
+            "Workload: Compiling\nLimited by: CPU (all cores), high confidence (80\u{a0}%)\nReason: highest score"
+        );
+        // LUI-33: the shares say what they measure.
+        assert!(
+            value_of(&h, "Explain episode").ends_with(" \u{b7} Top CPU time: cl.exe 27\u{a0}%"),
+            "{}",
+            value_of(&h, "Explain episode")
+        );
+        assert!(
+            value_of(&h, "Explain session").contains(
+                "Limited by: CPU (all cores) 97\u{a0}% \u{b7} Top CPU time: cl.exe 27\u{a0}%"
+            ),
+            "{}",
+            value_of(&h, "Explain session")
+        );
+        assert_eq!(
+            value_of(&h, "Explain top processes"),
+            "Top processes by CPU time: cl.exe 27\u{a0}%"
+        );
+        h.get_by_label("Open in Sessions & events");
+    }
+}
+
+/// DEC-139: "Open in Sessions & events" opens that page on the session under the click, which it opens; a second
+/// outside any session opens the run's span, both themes.
+#[test]
+fn open_in_sessions_opens_the_session_or_the_span_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(seconds());
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        h.get_by_label("Open in Sessions & events").click();
+        h.run();
+        assert_eq!(h.state().page, perfy::ui::app::Page::Sessions);
+        assert_eq!(
+            value_of(&h, "Sessions range"),
+            format!(
+                "Range: {} to {}",
+                profile(look).date_time(t(60)),
+                profile(look).date_time(t(180))
+            )
+        );
+        h.get_by_label("Bottlenecks selection");
+        // A run outside any session: the idle run after the build.
+        let (source, _) = Labelled::new(seconds());
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        h.key_press(egui::Key::ArrowRight);
+        h.run();
+        assert!(!has_value(&h, "Explain session"), "no session covers it");
+        h.get_by_label("Open in Sessions & events").click();
+        h.run();
+        assert_eq!(h.state().page, perfy::ui::app::Page::Sessions);
+        assert_eq!(
+            value_of(&h, "Sessions range"),
+            format!(
+                "Range: {} to {}",
+                profile(look).date_time(t(180)),
+                profile(look).date_time(t(240))
+            )
+        );
+    }
+}
+
+/// DEC-139: a second in a gap has no link to the Sessions page, which would show nothing.
+#[test]
+fn a_second_in_a_gap_has_no_link_to_sessions() {
+    let mut reply = seconds();
+    reply.runs.truncate(2);
+    reply.sessions.clear();
+    reply.episodes.clear();
+    let (source, _) = Labelled::new(reply);
+    let mut h = timeline_harness(source, DARK);
+    click_lanes(&mut h);
+    assert!(
+        h.query_all_by_label("Open in Sessions & events")
+            .next()
+            .is_none()
+    );
+}
+
+/// Runs frames until Measurements holds an answer to its query.
+fn measurements_answered(h: &mut Harness<'static, App>) {
+    for _ in 0..40 {
+        if h.state().history_answered() {
+            break;
+        }
+        h.run_steps(2);
+    }
+    h.run_steps(2);
+    assert!(h.state().history_answered(), "Measurements has its answer");
+}
+
+/// N25: "Show in Measurements" on the Explain panel opens Measurements on the minutes around the selected second,
+/// with the cursor on that second, in both themes.
+#[test]
+fn show_in_measurements_opens_the_minutes_around_the_second_with_the_cursor_on_it() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(seconds());
+        let mut h = timeline_harness(source, look);
+        // Nothing is selected yet: no link.
+        assert!(
+            h.query_by_label(perfy::ui::pages::timeline::SHOW_IN_MEASUREMENTS)
+                .is_none()
+        );
+        click_lanes(&mut h);
+        let at = asked
+            .lock()
+            .expect("lock")
+            .explains
+            .last()
+            .copied()
+            .expect("a second");
+        h.get_by_label(perfy::ui::pages::timeline::SHOW_IN_MEASUREMENTS)
+            .click();
+        h.run();
+        assert_eq!(h.state().page, perfy::ui::app::Page::History);
+        measurements_answered(&mut h);
+        assert_eq!(
+            value_of(&h, "Measurements cursor"),
+            format!("Cursor: {}", profile(look).time(at))
+        );
+        let (from, to) = h.state().history_span().expect("a chosen span");
+        assert_eq!(from.micros(), at.micros() - 300_000_000);
+        assert!(
+            to > at && to.micros() <= at.micros() + 300_000_000,
+            "{to:?}"
+        );
+        // The button of the readout is there to go back.
+        assert!(
+            !h.get_by_role_and_label(egui::accesskit::Role::Button, "What limited this?")
+                .accesskit_node()
+                .is_disabled()
+        );
+    }
+}
+
+/// N25: "What limited this?" on the cursor's readout opens Bottlenecks on the hour around that second, with the
+/// second selected and Explain open (and asked), in both themes.
+#[test]
+fn what_limited_this_opens_bottlenecks_on_the_cursor_second_with_explain_open() {
+    for look in [DARK, LIGHT] {
+        let (source, asked) = Labelled::new(seconds());
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        let at = asked
+            .lock()
+            .expect("lock")
+            .explains
+            .last()
+            .copied()
+            .expect("a second");
+        h.get_by_label(perfy::ui::pages::timeline::SHOW_IN_MEASUREMENTS)
+            .click();
+        h.run();
+        measurements_answered(&mut h);
+        asked.lock().expect("lock").explains.clear();
+        h.get_by_label("What limited this?").click();
+        h.run();
+        assert_eq!(h.state().page, perfy::ui::app::Page::Timeline);
+        assert_eq!(value_of(&h, "Explain heading"), profile(look).time(at));
+        assert_eq!(
+            asked.lock().expect("lock").explains.last().copied(),
+            Some(at)
+        );
+        let request = asked
+            .lock()
+            .expect("lock")
+            .timelines
+            .last()
+            .copied()
+            .expect("a request");
+        assert!(request.from <= at && request.to >= at);
+        assert_eq!(request.to.micros_since(request.from), 3600 * 1_000_000);
+    }
+}
+
+/// N25: the readout keeps the second the pointer was on, so that the pointer can reach the button; before any
+/// second the button is disabled.
+#[test]
+fn the_readout_keeps_the_second_the_pointer_left_and_its_button_opens_bottlenecks() {
+    let (source, asked) = Labelled::new(seconds());
+    let mut h = source_harness(source, DARK);
+    open(&mut h, "Measurements");
+    measurements_answered(&mut h);
+    assert_eq!(
+        value_of(&h, "Measurements cursor"),
+        perfy::ui::pages::history::NO_CURSOR
+    );
+    assert!(
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "What limited this?")
+            .accesskit_node()
+            .is_disabled()
+    );
+    let frame = history_plot_frames(&h)[0];
+    h.event(egui::Event::PointerMoved(frame.center()));
+    h.run_steps(3);
+    let on_chart = value_of(&h, "Measurements cursor");
+    assert!(on_chart.starts_with("Cursor: "), "{on_chart}");
+    assert_ne!(on_chart, perfy::ui::pages::history::NO_CURSOR);
+    // Away from every chart: the second stays.
+    h.event(egui::Event::PointerMoved(egui::pos2(2.0, 2.0)));
+    h.run_steps(3);
+    assert_eq!(value_of(&h, "Measurements cursor"), on_chart);
+    h.get_by_label("What limited this?").click();
+    h.run();
+    assert_eq!(h.state().page, perfy::ui::app::Page::Timeline);
+    let asked_at = asked
+        .lock()
+        .expect("lock")
+        .explains
+        .last()
+        .copied()
+        .expect("an Explain request");
+    assert_eq!(asked_at.micros() % 1_000_000, 0, "a whole second");
+    assert_eq!(
+        value_of(&h, "Explain heading"),
+        profile(DARK).time(asked_at)
+    );
+}
+
+/// A Bottlenecks harness over the `seconds` reply whose preferences are stored at `path`.
+fn timeline_with_prefs(path: &std::path::Path, look: Look) -> Harness<'static, App> {
+    use perfy::ui::prefs::PrefsStore;
+    use perfy::ui::source::session::InlineFeed;
+    let (source, _) = Labelled::new(seconds());
+    let mut h = harness(app(
+        Box::new(InlineFeed::new(source)),
+        look,
+        Some(PrefsStore::at(path)),
+        None,
+    ));
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Bottlenecks")
+        .click();
+    h.run();
+    h
+}
+
+/// Whether the control named `name` reports itself on (AccessKit's toggled state).
+fn toggled(h: &Harness<'static, App>, name: &str) -> Option<bool> {
+    h.get_by_label(name)
+        .accesskit_node()
+        .toggled()
+        .map(|t| t == egui::accesskit::Toggled::True)
+}
+
+/// TIMELINE-TOGGLES: on a fresh profile "Details" and "Shade by confidence" are off, the first is a button whose
+/// label and toggled state say so, and a click turns it on, in both themes.
+#[test]
+fn details_and_shading_are_off_on_a_fresh_profile_and_the_toggle_exposes_its_state() {
+    for look in [DARK, LIGHT] {
+        let dir = TempDir::new("timeline-toggles-fresh");
+        let path = dir.0.join("Perfy").join("ui.toml");
+        let mut h = timeline_with_prefs(&path, look);
+        assert_eq!(toggled(&h, "Details: off"), Some(false));
+        assert_eq!(toggled(&h, "Shade by confidence"), Some(false));
+        assert!(
+            h.get_by_role_and_label(egui::accesskit::Role::Button, "Details: off")
+                .accesskit_node()
+                .toggled()
+                .is_some()
+        );
+        assert_eq!(lane_names(&h), ["Workload", "Limited by", "Not recorded"]);
+        h.get_by_label("Details: off").click();
+        h.run();
+        assert!(h.query_by_label("Details: off").is_none());
+        assert_eq!(toggled(&h, "Details: on"), Some(true));
+        assert!(lane_names(&h).len() > 3, "{:?}", lane_names(&h));
+    }
+}
+
+/// TIMELINE-TOGGLES: both choices are stored with the window's view state and come back at the next start, in both
+/// themes; the file keeps the old `[timeline]` table.
+#[test]
+fn details_and_shading_survive_a_save_and_a_reload() {
+    for look in [DARK, LIGHT] {
+        let dir = TempDir::new("timeline-toggles-kept");
+        let path = dir.0.join("Perfy").join("ui.toml");
+        let mut h = timeline_with_prefs(&path, look);
+        h.get_by_label("Details: off").click();
+        h.run();
+        h.get_by_label("Shade by confidence").click();
+        h.run();
+        h.state_mut().save_view();
+        let text = std::fs::read_to_string(&path).expect("preferences written");
+        assert!(
+            text.contains("[timeline]\ndetails = true\nshade = true\n"),
+            "{text}"
+        );
+        let again = timeline_with_prefs(&path, look);
+        assert_eq!(toggled(&again, "Details: on"), Some(true));
+        assert_eq!(toggled(&again, "Shade by confidence"), Some(true));
+    }
+}
+
+/// TIMELINE-TOGGLES: a ui.toml written before the toggles (no `shade` key, or no `[timeline]` table at all) opens
+/// with shading off, and with details as stored; an older file with neither key opens with both off.
+#[test]
+fn an_older_ui_toml_without_the_keys_opens_with_both_off() {
+    for (text, details) in [
+        ("[view]\ntext_size = 100\n", false),
+        ("[view]\npage = \"timeline\"\n", false),
+        ("[timeline]\ndetails = false\n", false),
+        ("[timeline]\ndetails = true\n", true),
+    ] {
+        let dir = TempDir::new("timeline-toggles-old");
+        let path = dir.0.join("Perfy").join("ui.toml");
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("a folder");
+        std::fs::write(&path, text).expect("written");
+        let h = timeline_with_prefs(&path, DARK);
+        let label = if details {
+            "Details: on"
+        } else {
+            "Details: off"
+        };
+        assert_eq!(toggled(&h, label), Some(details), "{text}");
+        assert_eq!(toggled(&h, "Shade by confidence"), Some(false), "{text}");
+    }
+}
+
+/// The innermost shapes of a frame, the groups opened.
+fn flat(shapes: &[egui::epaint::ClippedShape]) -> Vec<&egui::Shape> {
+    fn walk<'a>(s: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, out)),
+            other => out.push(other),
+        }
+    }
+    let mut out = Vec::new();
+    shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+    out
+}
+
+/// The fill painted behind the button `label` and the colour of its text, as drawn this frame.
+fn painted_button(h: &Harness<'static, App>, label: &str) -> (egui::Color32, egui::Color32) {
+    let rect = h.get_by_label(label).rect();
+    let shapes = flat(&h.output().shapes);
+    let fill = shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Rect(r)
+                if r.fill != egui::Color32::TRANSPARENT
+                    && r.rect.contains_rect(rect.shrink(1.0))
+                    && r.rect.width() < rect.width() + 24.0 =>
+            {
+                Some((r.rect.area(), r.fill))
+            }
+            _ => None,
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap_or_else(|| panic!("no fill behind {label}"))
+        .1;
+    let text = shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                Some(t.galley.job.sections.first().map_or(t.fallback_color, |s| {
+                    if s.format.color == egui::Color32::PLACEHOLDER {
+                        t.fallback_color
+                    } else {
+                        s.format.color
+                    }
+                }))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no text {label}"));
+    (fill, text)
+}
+
+/// DETAILS-TOGGLE: "Details" is unmistakable in both themes: on, it is filled with the selection colour; off, it is a
+/// framed button with another fill; both have strong text at the contrast floor against what is painted behind it,
+/// and the toggled state follows the click.
+#[test]
+fn the_details_toggle_is_filled_when_on_and_framed_when_off_in_both_themes() {
+    use perfy::ui::{MIN_CONTRAST, contrast};
+    for look in [DARK, LIGHT] {
+        let dir = TempDir::new("timeline-toggle-look");
+        let path = dir.0.join("Perfy").join("ui.toml");
+        let mut h = timeline_with_prefs(&path, look);
+        let visuals = h.ctx.global_style().visuals.clone();
+        let (off_fill, off_text) = painted_button(&h, "Details: off");
+        assert_eq!(off_fill, visuals.widgets.inactive.weak_bg_fill);
+        assert_eq!(off_text, visuals.strong_text_color());
+        assert!(contrast(off_text, off_fill) >= MIN_CONTRAST);
+        assert_eq!(toggled(&h, "Details: off"), Some(false));
+        h.get_by_label("Details: off").click();
+        h.run();
+        // Away from the pointer, so that no hover shading changes the fill.
+        h.event(egui::Event::PointerMoved(egui::pos2(1.0, 1.0)));
+        h.run_steps(10);
+        let (on_fill, on_text) = painted_button(&h, "Details: on");
+        assert_eq!(on_fill, visuals.selection.bg_fill);
+        assert_eq!(on_text, visuals.strong_text_color());
+        assert_ne!(on_fill, off_fill, "on and off differ");
+        assert!(
+            contrast(on_text, on_fill) >= MIN_CONTRAST,
+            "{:.2}:1 on the selection fill",
+            contrast(on_text, on_fill)
+        );
+        assert_eq!(toggled(&h, "Details: on"), Some(true));
+    }
+}
+
+/// DETAILS-TOGGLE: the toggle is the first control of its row, with a gap before the next one.
+#[test]
+fn the_details_toggle_starts_its_row_with_a_gap_after_it() {
+    let (source, _) = Labelled::new(seconds());
+    let h = timeline_harness(source, DARK);
+    let toggle = h.get_by_label("Details: off").rect();
+    let next = h
+        .get_all_by_label("(All)")
+        .map(|n| n.rect())
+        .find(|r| r.top() < toggle.bottom())
+        .expect("the workload choice on the same row");
+    assert!(next.left() - toggle.right() >= 8.0, "{toggle:?} {next:?}");
+    assert!(
+        (toggle.center().y - next.center().y).abs() < 6.0,
+        "the same row"
+    );
+    let range_bar = h.get_by_label("Bottlenecks range").rect();
+    assert!(
+        toggle.left() <= range_bar.left() + 8.0,
+        "at the row's start"
+    );
+}

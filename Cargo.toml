@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+# The licence is chosen at publication time (decision: personal first, publish later).
+
+[workspace.dependencies]
+# Third-party crates are added only through the policy in docs/security/dependencies.md:
+# per-binary allow-lists, cargo-vet certification, cargo-deny allow-list, 14-day cooldown.
+# amd-adlx: AMD's MIT-licensed ADLX bindings (types and vtables only; never its AdlxHelper), git source pinned to
+# a full commit SHA (M4a.0, docs/security/dependencies.md section 10.2); agent only, through perfy-gpu-amd.
+amd-adlx = { git = "https://github.com/GPUOpen-LibrariesAndSDKs/ADLX", rev = "6c16577f11aff8e8f9f349ee4dc725a8a681b51c", version = "=0.1.0" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+dbg_macro = "deny"
+
+[profile.release]
+# Hardening: integer overflow panics instead of wrapping silently.
+overflow-checks = true
+debug = "line-tables-only"

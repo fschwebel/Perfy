@@ -1,0 +1,1000 @@
+//! Tests of the relabel planner (RELABEL, DEC-153; analytics.md §11.3, §14). A store written through the online
+//! path (the live store, labels of this build) is copied and aged: its labels rewritten as classifier version 4
+//! stored them (F10d's capped GAME seconds as LIMITED by CPU_1T), its episodes and sessions of version 4. The relabel
+//! gives back the live store's labels, episodes, sessions and rollups exactly, across a block boundary, after an
+//! interruption, with seconds whose inputs are gone kept, and in the bytes of the live store.
+
+use super::*;
+use crate::analytics::tests::{Harness, T0};
+use perfy_analyze::label::{LabelReason, State};
+use perfy_analyze::record::{Role, StoredLabel};
+use perfy_analyze::score::ResourceKind;
+use perfy_analyze::signals::SecondInput;
+use perfy_collect::groups::LABEL_GROUP;
+use perfy_model::frame::{GroupFrame, Sample};
+use perfy_store::db::{Access, open};
+use perfy_store::labels::{EpisodeRow, SessionRow};
+use perfy_store::relabel::Applied;
+use perfy_store::writer::{StagePolicy, Writer};
+use perfy_testkit::TestDir;
+use std::path::PathBuf;
+
+#[path = "../../perfy-analyze/tests/common/mod.rs"]
+#[allow(dead_code, unused_imports, clippy::all)]
+mod fixture_common;
+
+use fixture_common::traces;
+
+const OLD: u32 = 4;
+const NOW: u32 = record::CLASSIFIER_VERSION;
+const DAY_S: i64 = 86_400;
+
+fn at(s: i64) -> Timestamp {
+    Timestamp::from_secs(T0 + s)
+}
+
+/// Five minutes of an idle desktop, then F10d (the spin-waiting 60 fps limiter of 2026-10-14), from `start` seconds
+/// after T0.
+pub(crate) fn f10d(start: i64) -> Vec<SecondInput> {
+    let mut out: Vec<SecondInput> = traces::f1()
+        .into_iter()
+        .take(300)
+        .enumerate()
+        .map(|(n, mut i)| {
+            i.t = at(start + n as i64);
+            i
+        })
+        .collect();
+    out.extend(traces::f10d().into_iter().map(|mut i| {
+        i.t = at(start + 300 + i.t.micros() / SECOND_US);
+        i
+    }));
+    out
+}
+
+/// A writer of the test store (a stage row per hour of ticks: the tests write long runs of labels).
+fn writer(path: &Path) -> Writer {
+    let policy = StagePolicy {
+        interval_us: 3600 * SECOND_US,
+        ..StagePolicy::default()
+    };
+    Writer::resume(open(path, Access::ReadWrite).expect("open"), policy).expect("writer")
+}
+
+/// The live store of `inputs`: the online classifier of this build through the writer thread, every block sealed;
+/// with `daily`, the daily job of the next day also compacts the day and rolls it up.
+pub(crate) fn live(name: &str, inputs: &[SecondInput], daily: bool) -> Harness {
+    live_with(name, inputs, daily, |_, _| {})
+}
+
+/// [`live`], with `more` written by the store's writer before the blocks are sealed.
+fn live_with(
+    name: &str,
+    inputs: &[SecondInput],
+    daily: bool,
+    more: impl FnOnce(&mut Writer, &Path),
+) -> Harness {
+    let mut h = Harness::new(name, true);
+    for i in inputs {
+        h.feed(i);
+    }
+    h.stop();
+    let path = h.dir.join("perfy.db");
+    let mut w = writer(&path);
+    more(&mut w, &path);
+    let last = inputs.last().map_or(T0, |i| i.t.micros() / SECOND_US);
+    let next_day = Timestamp::from_secs((last / DAY_S + 1) * DAY_S + 3600);
+    if daily {
+        w.run_daily(next_day, &perfy_store::jobs::JobPolicy::default())
+            .expect("daily");
+    } else {
+        w.seal_due(next_day).expect("seal");
+    }
+    h
+}
+
+/// A copy of a closed store.
+pub(crate) fn copy(from: &Path, dir: &TestDir) -> PathBuf {
+    let to = dir.join("perfy.db");
+    std::fs::copy(from, &to).expect("copy");
+    for ext in ["-wal", "-shm"] {
+        let side = PathBuf::from(format!("{}{ext}", from.display()));
+        if side.exists() {
+            std::fs::copy(&side, PathBuf::from(format!("{}{ext}", to.display()))).expect("copy");
+        }
+    }
+    to
+}
+
+/// Rewrites every label block as classifier version 4 labelled it: version 4, and a CAPPED second LIMITED by
+/// CPU_1T for the reason "highest score"; episodes and sessions of version 4, the GAME sessions LIMITED by CPU_1T.
+pub(crate) fn age(path: &Path) {
+    age_until(path, Timestamp::from_micros(i64::MAX));
+}
+
+/// [`age`] for the seconds before `until` and the rows that start before it (the build before an upgrade at
+/// `until`).
+fn age_until(path: &Path, until: Timestamp) {
+    let mut w = writer(path);
+    let view = sealed(path).expect("view");
+    let labels = view.label_series().expect("labels").expect("some");
+    let entries = view.series().expect("catalogue");
+    let metric = |id: SeriesId| {
+        entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.metric.clone())
+            .unwrap_or_default()
+    };
+    let starts: Vec<Timestamp> = view
+        .pending_relabel(&labels, u32::MAX)
+        .expect("blocks")
+        .iter()
+        .map(|b| b.start)
+        .collect();
+    let all_time = (Timestamp::from_micros(0), Timestamp::from_micros(i64::MAX));
+    let episodes = view
+        .episodes(all_time.0, all_time.1)
+        .expect("episodes")
+        .rows;
+    let sessions = view
+        .sessions(all_time.0, all_time.1)
+        .expect("sessions")
+        .rows;
+    drop(view);
+    for start in starts {
+        let view = sealed(path).expect("view");
+        let block = view
+            .label_block(&labels, start)
+            .expect("read")
+            .expect("block");
+        let n = block.ticks.len();
+        let decoded = |id: SeriesId| -> Vec<ChunkSample> {
+            match view.label_chunk(id, start).expect("chunk") {
+                Some(b) => perfy_store::chunk::decode_chunk(&b).expect("decode"),
+                None => vec![UNSET; n],
+            }
+        };
+        let capped: Vec<bool> = decoded(labels.state)
+            .iter()
+            .map(|s| s.value == Some(i64::from(State::Capped.code())))
+            .collect();
+        let mask: Vec<bool> = block.ticks.iter().map(|t| *t < until).collect();
+        let mut rewrite = Rewrite::new(labels.group, start, block.ticks_blob.clone(), u32::MAX);
+        for (id, res) in &labels.series {
+            let value = |v: f64| store::stored_sample(*res, Some(v));
+            let m = metric(*id);
+            let aged: Vec<ChunkSample> = decoded(*id)
+                .into_iter()
+                .zip(&capped)
+                .zip(&mask)
+                .filter(|(_, keep)| **keep)
+                .map(|((s, c), _)| match m.as_str() {
+                    "label.version" if s.value.is_some() => value(f64::from(OLD)),
+                    "label.state" if *c => value(f64::from(State::Limited.code())),
+                    "label.reason" if *c => value(f64::from(LabelReason::DominantMax.code())),
+                    "label.headroom" if *c => UNSET,
+                    "label.role.cpu_1t" if *c => value(f64::from(Role::Dominant as u8)),
+                    _ => s,
+                })
+                .collect();
+            let old = view.label_chunk(*id, start).expect("chunk");
+            if let Patch::Replace(chunk, span) =
+                store::patch_chunk(*id, old.as_deref(), &mask, aged).expect("patch")
+            {
+                let span = span.map(|(a, b)| (block.ticks[a], block.ticks[b]));
+                rewrite.chunks.push((*id, chunk, span));
+            }
+        }
+        drop(view);
+        rewrite.replace_rows_in = store::runs_of(&block.ticks, &mask, LABEL_GROUP.period_us);
+        let in_block = |t: Timestamp| {
+            rewrite
+                .replace_rows_in
+                .iter()
+                .any(|(a, b)| t >= *a && t < *b)
+        };
+        rewrite.episodes = episodes
+            .iter()
+            .filter(|e| in_block(e.start))
+            .map(|e| EpisodeRow {
+                version: OLD,
+                ..e.clone()
+            })
+            .collect();
+        rewrite.sessions = sessions
+            .iter()
+            .filter(|s| in_block(s.start))
+            .map(|s| SessionRow {
+                version: OLD,
+                states: vec![(State::Limited.code(), s.seconds)],
+                limiters: vec![(ResourceKind::Cpu1T as u8, "cpu:0".to_owned(), s.seconds)],
+                ..s.clone()
+            })
+            .collect();
+        assert!(matches!(
+            w.relabel_block(&rewrite).expect("age"),
+            Applied::Done { .. }
+        ));
+    }
+}
+
+/// What a test host runs at each pacing call.
+type PaceHook<'a> = Box<dyn FnMut(&mut Writer, usize) + 'a>;
+
+/// A planner host that never paces and registers through a writer of its own.
+struct TestHost<'a> {
+    writer: &'a mut Writer,
+    /// Pacing calls allowed before the host stops the planner (`None`: never).
+    stop_after: Option<usize>,
+    paced: usize,
+    /// Called at every pacing call with the store's writer and the call's number (from 1).
+    hook: Option<PaceHook<'a>>,
+}
+
+impl<'a> TestHost<'a> {
+    fn new(writer: &'a mut Writer) -> TestHost<'a> {
+        TestHost {
+            writer,
+            stop_after: None,
+            paced: 0,
+            hook: None,
+        }
+    }
+}
+
+impl Host for TestHost<'_> {
+    fn pace(&mut self) -> bool {
+        self.paced += 1;
+        if let Some(hook) = &mut self.hook {
+            hook(self.writer, self.paced);
+        }
+        self.stop_after.is_none_or(|n| self.paced <= n)
+    }
+
+    fn register(&mut self, desc: &SeriesDesc) -> Result<SeriesId, String> {
+        self.writer
+            .register_series(desc, LABEL_GROUP.id, Timestamp::from_secs(T0))
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub(crate) fn pending_starts(path: &Path) -> Vec<Timestamp> {
+    let view = sealed(path).expect("view");
+    let labels = view.label_series().expect("labels").expect("some");
+    view.pending_relabel(&labels, NOW)
+        .expect("pending")
+        .iter()
+        .map(|b| b.start)
+        .collect()
+}
+
+/// Plans and commits one block.
+fn relabel_one(path: &Path, start: Timestamp) -> PlanStats {
+    let mut w = writer(path);
+    let planned = {
+        let mut host = TestHost::new(&mut w);
+        plan_block(path, start, NOW, &ClassifierConfig::default(), &mut host).expect("plan")
+    };
+    let Planned::Rewrite(r, stats) = planned else {
+        panic!("block {start:?}: {planned:?}");
+    };
+    assert!(matches!(
+        w.relabel_block(&r).expect("relabel"),
+        Applied::Done { .. }
+    ));
+    stats
+}
+
+/// Relabels every pending block, newest first, as the worker does; returns the plans' totals.
+fn relabel_all(path: &Path) -> PlanStats {
+    let mut total = PlanStats::default();
+    for start in pending_starts(path) {
+        let s = relabel_one(path, start);
+        total.relabelled += s.relabelled;
+        total.kept += s.kept;
+        total.replayed += s.replayed;
+    }
+    total
+}
+
+fn labels(path: &Path, from: Timestamp, to: Timestamp) -> Vec<StoredLabel> {
+    let view = StoreView::open(path).expect("view");
+    crate::timeline::stored(&view, from, to).expect("labels")
+}
+
+fn rows(path: &Path) -> (Vec<EpisodeRow>, Vec<SessionRow>) {
+    let view = StoreView::open(path).expect("view");
+    let (from, to) = (Timestamp::from_micros(0), Timestamp::from_micros(i64::MAX));
+    let mut e = view.episodes(from, to).expect("episodes").rows;
+    e.sort_by(|a, b| (a.start, a.resource, &a.entity).cmp(&(b.start, b.resource, &b.entity)));
+    let s = view.sessions(from, to).expect("sessions").rows;
+    (e, s)
+}
+
+fn spin_capped(labels: &[StoredLabel]) -> usize {
+    labels
+        .iter()
+        .filter(|l| l.state == Some(State::Capped) && l.reason == Some(LabelReason::CappedSpin))
+        .count()
+}
+
+fn span(inputs: &[SecondInput]) -> (Timestamp, Timestamp) {
+    let last = inputs.last().expect("seconds").t;
+    (
+        inputs[0].t,
+        Timestamp::from_micros(last.micros() + SECOND_US),
+    )
+}
+
+/// F10d across the 04:00 block boundary: the live labels are CAPPED_SPIN; aged to version 4 they are CPU_1T; the
+/// relabel gives back the live labels, episodes and sessions exactly, newest block first.
+#[test]
+fn an_aged_f10d_store_is_relabelled_to_the_live_labels() {
+    let inputs = f10d(4 * 3600 - 1500);
+    let h = live("relabel-f10d-live", &inputs, false);
+    let live_db = h.dir.join("perfy.db");
+    let (from, to) = span(&inputs);
+    let reference = labels(&live_db, from, to);
+    assert_eq!(reference.len(), inputs.len(), "one live label per second");
+    let capped = spin_capped(&reference);
+    assert!(capped > 2000, "the live labels are CAPPED_SPIN: {capped}");
+    let dir = TestDir::new("relabel-f10d-aged");
+    let db = copy(&live_db, &dir);
+    age(&db);
+    let aged = labels(&db, from, to);
+    assert_eq!(spin_capped(&aged), 0);
+    assert!(aged.iter().all(|l| l.version == Some(OLD)));
+    assert_eq!(
+        aged.iter()
+            .filter(|l| l.dominant().is_some_and(|d| d.kind == ResourceKind::Cpu1T))
+            .count(),
+        capped
+            + reference
+                .iter()
+                .filter(|l| l.dominant().is_some_and(|d| d.kind == ResourceKind::Cpu1T))
+                .count(),
+        "the aged store says CPU_1T where the live one says CAPPED_SPIN"
+    );
+    assert_eq!(pending_starts(&db), [at(4 * 3600), at(0)], "two 4 h blocks");
+    let stats = relabel_all(&db);
+    assert_eq!(stats.relabelled, inputs.len() as u64);
+    assert_eq!(stats.kept, 0);
+    assert_eq!(
+        labels(&db, from, to),
+        reference,
+        "every second as the live classifier labelled it"
+    );
+    assert_eq!(rows(&db), rows(&live_db), "episodes and sessions");
+    assert!(pending_starts(&db).is_empty());
+}
+
+/// The day block of a compacted, rolled-up day: the relabel writes its label rollups and the numeric rollups of its
+/// label series again, equal to the live store's; the relabelled store takes the live store's chunk bytes and grows
+/// by at most a few pages.
+#[test]
+fn a_rolled_up_day_gets_the_live_rollups_and_size() {
+    let inputs = f10d(3600);
+    let h = live("relabel-day-live", &inputs, true);
+    let live_db = h.dir.join("perfy.db");
+    let dir = TestDir::new("relabel-day-aged");
+    let db = copy(&live_db, &dir);
+    age(&db);
+    let (from, to) = span(&inputs);
+    let l1 = |path: &Path| {
+        StoreView::open(path)
+            .expect("view")
+            .label_rollups(perfy_store::rollup::Level::L1, from, to)
+            .expect("rollups")
+    };
+    assert_ne!(l1(&db), l1(&live_db), "the aged rollups are of version 4");
+    let before = StoreView::open(&db).expect("view").pages().expect("pages");
+    assert_eq!(pending_starts(&db), [at(0)], "one day block");
+    relabel_all(&db);
+    assert_eq!(l1(&db), l1(&live_db));
+    let state = label_series_id(&db, "label.state");
+    let numeric = |path: &Path| {
+        StoreView::open(path)
+            .expect("view")
+            .query_series(state, at(0), at(DAY_S), 24)
+            .expect("query")
+    };
+    assert_eq!(
+        numeric(&db),
+        numeric(&live_db),
+        "the L1 tier of label.state"
+    );
+    let eff = |path: &Path| {
+        StoreView::open(path)
+            .expect("view")
+            .efficiency()
+            .expect("efficiency")
+    };
+    assert_eq!(
+        eff(&db).raw_chunks,
+        eff(&live_db).raw_chunks,
+        "the same chunk rows and bytes"
+    );
+    let after = StoreView::open(&db).expect("view").pages().expect("pages");
+    let used = |p: perfy_store::view::Pages| p.page_count - p.freelist_count;
+    assert!(
+        used(after) <= used(before) + 2,
+        "{} used pages after, {} before",
+        used(after),
+        used(before)
+    );
+}
+
+fn label_series_id(db: &Path, metric: &str) -> SeriesId {
+    StoreView::open(db)
+        .expect("view")
+        .series()
+        .expect("catalogue")
+        .into_iter()
+        .find(|e| e.metric == metric && e.group == LABEL_GROUP.id)
+        .map(|e| e.id)
+        .expect("label series")
+}
+
+/// An interruption (the host stops the planner, then the process ends between blocks) leaves what was not
+/// committed; a new run relabels the rest and ends where an uninterrupted run ends.
+#[test]
+fn an_interrupted_relabel_resumes_to_the_same_end() {
+    let inputs = f10d(4 * 3600 - 1500);
+    let h = live("relabel-resume-live", &inputs, false);
+    let live_db = h.dir.join("perfy.db");
+    let dir = TestDir::new("relabel-resume");
+    let db = copy(&live_db, &dir);
+    age(&db);
+    let (from, to) = span(&inputs);
+    let aged = labels(&db, from, to);
+    let pending = pending_starts(&db);
+    {
+        let mut w = writer(&db);
+        let mut host = TestHost::new(&mut w);
+        host.stop_after = Some(5);
+        let planned = plan_block(
+            &db,
+            pending[0],
+            NOW,
+            &ClassifierConfig::default(),
+            &mut host,
+        )
+        .expect("plan");
+        assert!(matches!(planned, Planned::Stopped), "{planned:?}");
+    }
+    assert_eq!(labels(&db, from, to), aged, "a stopped plan writes nothing");
+    relabel_one(&db, pending[0]);
+    let half = labels(&db, from, to);
+    assert!(
+        half.iter()
+            .all(|l| (l.t >= pending[0]) == (l.version == Some(NOW))),
+        "the newest block only"
+    );
+    assert_eq!(pending_starts(&db), [pending[1]]);
+    relabel_all(&db);
+    assert_eq!(labels(&db, from, to), labels(&live_db, from, to));
+    assert_eq!(rows(&db), rows(&live_db));
+}
+
+/// The labels of version 4 an older build stored from 03:00 to 08:30 without measurements (the 04:00 block holds
+/// none at all).
+fn labels_without_inputs(w: &mut Writer, db: &Path) {
+    let state = label_series_id(db, "label.state");
+    let version = label_series_id(db, "label.version");
+    let sample = |v: f64| Sample {
+        value: Some(v),
+        flags: SampleFlags::NONE,
+    };
+    for s in (3 * 3600)..(8 * 3600 + 1800) {
+        let frame = GroupFrame {
+            group: LABEL_GROUP.id,
+            tick: at(s),
+            samples: vec![(state, sample(1.0)), (version, sample(f64::from(OLD)))],
+        };
+        assert!(w.accept(&frame).expect("frame"));
+    }
+}
+
+/// Seconds labelled by an older version whose measurements are gone keep their labels; their blocks are recorded
+/// as kept and not tried again. Advice's Inputs paragraph (and `doctor`) say how much follows the current rules
+/// before, and what is kept after.
+#[test]
+fn seconds_without_measurements_keep_their_labels() {
+    let inputs = f10d(3600);
+    let h = live_with(
+        "relabel-missing-live",
+        &inputs,
+        false,
+        labels_without_inputs,
+    );
+    let live_db = h.dir.join("perfy.db");
+    let dir = TestDir::new("relabel-missing");
+    let db = copy(&live_db, &dir);
+    let (from, to) = span(&inputs);
+    age(&db);
+    let line = |db: &Path| inputs_line(&StoreView::open(db).expect("view"), at(0), at(DAY_S), 30);
+    let before = line(&db).expect("a line while older seconds remain");
+    assert_eq!(
+        before,
+        format!(
+            "  labels: 0 % of the labelled seconds of the last 30 days follow the current rules (version {NOW}); \
+             Perfy relabels the others from the stored measurements, newest first\n"
+        )
+    );
+    assert_eq!(
+        line(&live_db)
+            .as_deref()
+            .map(|l| l.contains("relabels the others")),
+        Some(true)
+    );
+    let stats = relabel_all(&db);
+    assert_eq!(stats.relabelled, inputs.len() as u64);
+    let kept = 5 * 3600 + 1800;
+    assert_eq!(stats.kept, kept as u64);
+    assert!(
+        pending_starts(&db).is_empty(),
+        "kept blocks are not tried again"
+    );
+    let after = labels(&db, at(3 * 3600), at(8 * 3600 + 1800));
+    assert_eq!(after.len(), kept as usize);
+    assert!(after.iter().all(|l| l.version == Some(OLD)));
+    assert_eq!(labels(&db, from, to), labels(&live_db, from, to));
+    let pct = (inputs.len() * 100 / (inputs.len() + kept as usize)) as u64;
+    assert_eq!(
+        line(&db).expect("a line while older seconds remain"),
+        format!(
+            "  labels: {pct} % of the labelled seconds of the last 30 days follow the current rules (version {NOW}); \
+             {kept} s keep the labels of an older version (their measurements are gone)\n"
+        )
+    );
+    let advice = crate::advice_cmd::evaluate(&StoreView::open(&db).expect("view"), at(DAY_S))
+        .expect("advice");
+    assert!(
+        advice
+            .inputs
+            .contains(&format!("{kept} s keep the labels of an older version")),
+        "{}",
+        advice.inputs
+    );
+    let report = crate::doctor::gather(&db, Vec::new(), at(DAY_S));
+    assert!(
+        crate::doctor::render(&report).contains(&format!("{kept} s keep the labels")),
+        "doctor"
+    );
+}
+
+/// F10d with 20 s without seconds after its first 1500 s (from 01:00).
+fn f10d_with_gap() -> (Vec<SecondInput>, Timestamp) {
+    let mut inputs = f10d(3600);
+    let split = 300 + 1500;
+    for i in inputs.iter_mut().skip(split) {
+        i.t = Timestamp::from_micros(i.t.micros() + 20 * SECOND_US);
+    }
+    let resumed = inputs[split].t;
+    (inputs, resumed)
+}
+
+/// An upgrade: the labels before a gap are of version 4, those after it of this build (written live after the
+/// restart). The online classifier of the older build ended its session and episodes at its stop, so the relabel
+/// ends them at the gap; without the version change, the gap of 20 s continues them, as in the live store.
+#[test]
+fn a_version_change_across_a_gap_is_a_restart_of_the_collector() {
+    let (inputs, resumed) = f10d_with_gap();
+    let h = live("relabel-restart-live", &inputs, false);
+    let live_db = h.dir.join("perfy.db");
+    let (_, live_sessions) = rows(&live_db);
+    assert_eq!(
+        live_sessions.len(),
+        1,
+        "one live session across the 20 s gap"
+    );
+    // The same gap without an upgrade: the relabel continues the session, as live.
+    let dir = TestDir::new("relabel-restart-same");
+    let same = copy(&live_db, &dir);
+    age(&same);
+    relabel_all(&same);
+    assert_eq!(rows(&same), rows(&live_db));
+    // The upgrade: version 4 before the gap, this build's live labels after it.
+    let dir = TestDir::new("relabel-restart-upgrade");
+    let db = copy(&live_db, &dir);
+    age_until(&db, resumed);
+    relabel_all(&db);
+    let (_, sessions) = rows(&db);
+    let before: Vec<&SessionRow> = sessions.iter().filter(|s| s.start < resumed).collect();
+    assert_eq!(before.len(), 1, "{sessions:?}");
+    let gap_start = inputs[300 + 1499].t;
+    assert_eq!(
+        before[0].end,
+        Timestamp::from_micros(gap_start.micros() + SECOND_US),
+        "the older build's session ends at its stop"
+    );
+    let (from, _) = span(&inputs);
+    assert_eq!(
+        labels(&db, from, resumed),
+        labels(&live_db, from, resumed),
+        "the seconds before the restart as the live classifier labelled them"
+    );
+}
+
+/// The aged store of the release measurement (analytics.md §14): `PERFY_RELABEL_MEASURE_DIR` names an empty folder
+/// that receives `perfy.db`, `PERFY_RELABEL_MEASURE_DAYS` days (1 by default, at most 30) of an idle desktop with
+/// F10d games and F2 compiles in turn, written live, compacted, rolled up and aged to version 4, `live\perfy.db`, the
+/// same store before aging (a baseline without relabel work), and `idle.ptrace`, 15 min of an idle desktop a day
+/// after the last. Without the variable the test does nothing. A release console host replaying the trace at its
+/// recorded speed (`--source replay:<folder>\idle.ptrace --replay-speed recorded`; its live labels are IDLE, so the
+/// relabel does not pause for them) relabels the store and logs its totals; with `--pipe`, the Advice worker
+/// evaluates the window at the same time (N3R-F08).
+#[test]
+fn slow_relabel_measure_store() {
+    let Ok(target) = std::env::var("PERFY_RELABEL_MEASURE_DIR") else {
+        return;
+    };
+    let days: i64 = std::env::var("PERFY_RELABEL_MEASURE_DAYS")
+        .ok()
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(1)
+        .clamp(1, 30);
+    let idle = traces::f1();
+    let game = traces::f10d();
+    let compile = traces::f2();
+    let mut inputs: Vec<SecondInput> = Vec::new();
+    let mut next = 0i64;
+    let push = |part: &[SecondInput], out: &mut Vec<SecondInput>, next: &mut i64| {
+        for i in part {
+            let mut i = i.clone();
+            i.t = at(*next);
+            out.push(i);
+            *next += 1;
+        }
+    };
+    while next < days * DAY_S - 4000 {
+        for _ in 0..6 {
+            push(&idle, &mut inputs, &mut next);
+        }
+        push(&game, &mut inputs, &mut next);
+        for _ in 0..2 {
+            push(&idle, &mut inputs, &mut next);
+        }
+        push(&compile, &mut inputs, &mut next);
+    }
+    let h = live("relabel-measure-live", &inputs, true);
+    let to = PathBuf::from(target);
+    std::fs::create_dir_all(&to).expect("folder");
+    let db = to.join("perfy.db");
+    std::fs::copy(h.dir.join("perfy.db"), &db).expect("copy");
+    // The live store as written, for a baseline run without relabel work.
+    std::fs::create_dir_all(to.join("live")).expect("folder");
+    std::fs::copy(h.dir.join("perfy.db"), to.join("live").join("perfy.db")).expect("copy");
+    age(&db);
+    let quiet: Vec<SecondInput> = (0..900usize)
+        .map(|n| {
+            let mut i = idle[n % idle.len()].clone();
+            i.t = at((days + 1) * DAY_S + n as i64);
+            i
+        })
+        .collect();
+    let trace_dir = TestDir::new("relabel-measure-trace");
+    let trace = crate::analytics::tests::write_trace(&trace_dir, &quiet);
+    std::fs::copy(&trace, to.join("idle.ptrace")).expect("trace");
+    println!(
+        "{} seconds from {} to {}, {} pending block(s)",
+        inputs.len(),
+        crate::format::utc(inputs[0].t),
+        crate::format::utc(inputs[inputs.len() - 1].t),
+        pending_starts(&db).len()
+    );
+}
+
+/// N3R-F01 (the reviewer's probe): the daily job of the next day compacts the day while the 00:00 block is planned.
+/// The plan says the block changed, never that its rows are corrupt; the day block stays pending, and its plan
+/// relabels it to the live labels.
+#[test]
+fn a_block_compacted_during_its_plan_stays_pending() {
+    let inputs = f10d(4 * 3600 - 1500);
+    let h = live("relabel-compact-live", &inputs, false);
+    let live_db = h.dir.join("perfy.db");
+    let dir = TestDir::new("relabel-compact");
+    let db = copy(&live_db, &dir);
+    age(&db);
+    let pending = pending_starts(&db);
+    assert_eq!(pending, [at(4 * 3600), at(0)]);
+    {
+        let mut w = writer(&db);
+        let mut host = TestHost::new(&mut w);
+        host.hook = Some(Box::new(|w: &mut Writer, call: usize| {
+            if call == 1 {
+                w.run_daily(at(DAY_S + 3600), &perfy_store::jobs::JobPolicy::default())
+                    .expect("daily");
+            }
+        }));
+        let planned =
+            plan_block(&db, at(0), NOW, &ClassifierConfig::default(), &mut host).expect("plan");
+        assert!(matches!(planned, Planned::Changed), "{planned:?}");
+    }
+    assert_eq!(pending_starts(&db), [at(0)], "the day block, pending");
+    relabel_one(&db, at(0));
+    let (from, to) = span(&inputs);
+    assert_eq!(labels(&db, from, to), labels(&live_db, from, to));
+    assert!(pending_starts(&db).is_empty());
+}
+
+/// N3R-F01: a plan that cannot read the store is transient, not a block error.
+#[test]
+fn a_store_that_cannot_be_read_is_a_transient_error() {
+    let dir = TestDir::new("relabel-transient");
+    let mut w = writer(&dir.join("perfy.db"));
+    let mut host = TestHost::new(&mut w);
+    let missing = dir.join("absent").join("perfy.db");
+    let e = plan_block(
+        &missing,
+        at(0),
+        NOW,
+        &ClassifierConfig::default(),
+        &mut host,
+    )
+    .expect_err("no store");
+    assert!(matches!(e, PlanError::Transient(_)), "{e:?}");
+}
+
+/// N3R-F02 (the reviewer's probe): at every pacing call the store's writer commits a row and checkpoints the WAL in
+/// full; no call finds the checkpoint blocked by a read view of the plan.
+#[test]
+fn no_read_view_is_open_while_the_plan_paces() {
+    let inputs = f10d(4 * 3600 - 1500);
+    let h = live("relabel-wal-live", &inputs, false);
+    let dir = TestDir::new("relabel-wal");
+    let db = copy(&h.dir.join("perfy.db"), &dir);
+    age(&db);
+    let blocked = std::cell::RefCell::new(Vec::new());
+    let calls = std::cell::Cell::new(0usize);
+    {
+        let mut w = writer(&db);
+        let mut host = TestHost::new(&mut w);
+        host.hook = Some(Box::new(|w: &mut Writer, call: usize| {
+            calls.set(call);
+            w.connection()
+                .execute(
+                    "INSERT INTO job_state (name, done_until) VALUES ('test/wal', ?1) \
+                     ON CONFLICT (name) DO UPDATE SET done_until = excluded.done_until",
+                    [i64::try_from(call).unwrap_or(0)],
+                )
+                .expect("write");
+            let busy: i64 = w
+                .connection()
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                .expect("checkpoint");
+            if busy != 0 {
+                blocked.borrow_mut().push(call);
+            }
+        }));
+        let planned =
+            plan_block(&db, at(0), NOW, &ClassifierConfig::default(), &mut host).expect("plan");
+        assert!(matches!(planned, Planned::Rewrite(..)), "{planned:?}");
+    }
+    assert!(calls.get() > 30, "{} pacing calls", calls.get());
+    assert!(
+        blocked.borrow().is_empty(),
+        "checkpoint blocked at calls {:?} of {}",
+        blocked.borrow(),
+        calls.get()
+    );
+}
+
+/// N3R-F03 (the reviewer's probe): the 04:00 label block is gone (as quarantine removes it), and an episode and a
+/// session of version 4 start at 05:00. Relabelling the 00:00 block replaces only the rows that start at its
+/// relabelled seconds: those of 05:00 stay.
+#[test]
+fn a_missing_label_block_does_not_widen_the_row_delete() {
+    let inputs = f10d(4 * 3600 - 1500);
+    let h = live("relabel-gone-live", &inputs, false);
+    let dir = TestDir::new("relabel-gone");
+    let db = copy(&h.dir.join("perfy.db"), &dir);
+    age(&db);
+    let later = |db: &Path| {
+        let (e, s) = rows(db);
+        let n = |starts: Vec<Timestamp>| starts.iter().filter(|t| **t >= at(4 * 3600)).count();
+        (
+            n(e.iter().map(|e| e.start).collect()),
+            n(s.iter().map(|s| s.start).collect()),
+        )
+    };
+    {
+        let mut w = writer(&db);
+        assert!(w.record_episode(EpisodeRow {
+            resource: ResourceKind::Cpu1T as u8,
+            entity: "cpu/pkg0".to_owned(),
+            start: at(5 * 3600),
+            end: at(5 * 3600 + 600),
+            sustained: true,
+            tags: 0,
+            confidence: 0.8,
+            workload: Some(2),
+            version: OLD,
+            top: Vec::new(),
+        }));
+        assert!(w.record_session(SessionRow {
+            workload: 2,
+            start: at(5 * 3600),
+            end: at(5 * 3600 + 600),
+            seconds: 600,
+            version: OLD,
+            states: vec![(State::Limited.code(), 600)],
+            limiters: Vec::new(),
+            peaks: Vec::new(),
+            means: Vec::new(),
+            top: Vec::new(),
+            fps_p50: None,
+            fps_p1: None,
+        }));
+        w.stage().expect("stage");
+        let block = (T0 + 4 * 3600) * SECOND_US;
+        w.connection()
+            .execute(
+                "DELETE FROM raw_chunk WHERE block_start = ?1 AND series IN \
+                 (SELECT id FROM series WHERE sample_group = 10)",
+                [block],
+            )
+            .expect("chunks");
+        w.connection()
+            .execute(
+                "DELETE FROM raw_ticks WHERE sample_group = 10 AND block_start = ?1",
+                [block],
+            )
+            .expect("ticks");
+    }
+    let before = later(&db);
+    assert!(before.0 >= 1 && before.1 >= 1, "{before:?}");
+    assert_eq!(pending_starts(&db), [at(0)]);
+    relabel_one(&db, at(0));
+    assert_eq!(later(&db), before, "the rows of 04:00 and later stay");
+}
+
+/// N3R-F04 (the reviewer's probe): the same plan applied twice (a commit timeout, then the plan queued again) inserts
+/// its episodes and sessions once; the second application is `Stale`.
+#[test]
+fn a_rewrite_applied_twice_is_stale_the_second_time() {
+    let inputs = f10d(4 * 3600 - 1500);
+    let h = live("relabel-twice-live", &inputs, false);
+    let live_db = h.dir.join("perfy.db");
+    let dir = TestDir::new("relabel-twice");
+    let db = copy(&live_db, &dir);
+    age(&db);
+    let mut w = writer(&db);
+    let planned = {
+        let mut host = TestHost::new(&mut w);
+        plan_block(&db, at(0), NOW, &ClassifierConfig::default(), &mut host).expect("plan")
+    };
+    let Planned::Rewrite(r, _) = planned else {
+        panic!("{planned:?}");
+    };
+    assert!(matches!(
+        w.relabel_block(&r).expect("first"),
+        Applied::Done { .. }
+    ));
+    let once = rows(&db);
+    assert_eq!(w.relabel_block(&r).expect("second"), Applied::Stale);
+    assert_eq!(rows(&db), once, "no row inserted twice");
+}
+
+/// N3R-F07: the store pins the label group to the id the collector registers its label series in.
+#[test]
+fn the_store_pins_the_collectors_label_group() {
+    assert_eq!(perfy_store::relabel::LABEL_GROUP_ID, LABEL_GROUP.id);
+}
+
+/// The live store of `inputs` with its last block left open (not sealed), as while the collector runs.
+pub(crate) fn live_unsealed(name: &str, inputs: &[SecondInput]) -> Harness {
+    let mut h = Harness::new(name, true);
+    for i in inputs {
+        h.feed(i);
+    }
+    h.stop();
+    h
+}
+
+/// N3R-F10: a block that holds an upgrade is not held back by a session that began after it (at a second of the
+/// current version, which the rewrite does not own): its older seconds are relabelled although the session is still
+/// open at the end of the sealed data. Before the fix the block waited for the end of that session (NotReady).
+#[test]
+fn a_session_that_began_after_the_upgrade_does_not_hold_the_block() {
+    let start = 8 * 3600 - 1500;
+    let inputs = f10d(start);
+    let h = live_unsealed("relabel-upgrade-live", &inputs);
+    let dir = TestDir::new("relabel-upgrade");
+    let db = copy(&h.dir.join("perfy.db"), &dir);
+    age_until(&db, at(start + 60));
+    let block = at(4 * 3600);
+    assert_eq!(pending_starts(&db), [block]);
+    let mut w = writer(&db);
+    let mut host = TestHost::new(&mut w);
+    let planned =
+        plan_block(&db, block, NOW, &ClassifierConfig::default(), &mut host).expect("plan");
+    let relabelled = match &planned {
+        Planned::Rewrite(_, stats) => Some(stats.relabelled),
+        _ => None,
+    };
+    assert_eq!(relabelled, Some(60), "{planned:?}");
+}
+
+/// N3R-F11 (BC-66): the Inputs line sums no stored count as an integer. Counts at the limit (saturated by
+/// `version_counts`) give a line with the right share instead of a panic in the Advice evaluation or in doctor.
+#[test]
+fn the_inputs_line_takes_counts_at_the_limit() {
+    let counts = perfy_store::relabel::VersionCounts {
+        current: u64::MAX,
+        older: u64::MAX,
+        kept: u64::MAX,
+    };
+    let line = inputs_text(&counts, 30, NOW, 0).unwrap_or_default();
+    assert!(
+        line.starts_with("  labels: 33 % of the labelled seconds"),
+        "{line}"
+    );
+}
+
+/// N3R-F17 (the reviewer's probe): two runs of the F10d trace in the 00:00 block, one hour apart, and an episode and a
+/// session of version 4 that start in the gap between them. The runs of relabelled seconds end at the gap, so
+/// relabelling the block keeps the rows of the gap.
+#[test]
+fn a_run_of_relabelled_seconds_ends_at_a_gap_between_ticks() {
+    let first = f10d(600);
+    let n = first.len() as i64;
+    let gap = (600 + n, 600 + n + 3600);
+    let mut inputs = first;
+    inputs.extend(f10d(gap.1));
+    let h = live("relabel-gap-live", &inputs, false);
+    let dir = TestDir::new("relabel-gap");
+    let db = copy(&h.dir.join("perfy.db"), &dir);
+    age(&db);
+    let in_gap = |db: &Path| {
+        let (e, s) = rows(db);
+        let n = |starts: Vec<Timestamp>| {
+            starts
+                .iter()
+                .filter(|t| **t >= at(gap.0) && **t < at(gap.1))
+                .count()
+        };
+        (
+            n(e.iter().map(|e| e.start).collect()),
+            n(s.iter().map(|s| s.start).collect()),
+        )
+    };
+    {
+        let mut w = writer(&db);
+        let start = at(gap.0 + 1800);
+        let end = at(gap.0 + 2400);
+        assert!(w.record_episode(EpisodeRow {
+            resource: ResourceKind::Cpu1T as u8,
+            entity: "cpu/pkg0".to_owned(),
+            start,
+            end,
+            sustained: true,
+            tags: 0,
+            confidence: 0.8,
+            workload: Some(2),
+            version: OLD,
+            top: Vec::new(),
+        }));
+        assert!(w.record_session(SessionRow {
+            workload: 2,
+            start,
+            end,
+            seconds: 600,
+            version: OLD,
+            states: vec![(State::Limited.code(), 600)],
+            limiters: Vec::new(),
+            peaks: Vec::new(),
+            means: Vec::new(),
+            top: Vec::new(),
+            fps_p50: None,
+            fps_p1: None,
+        }));
+        w.stage().expect("stage");
+    }
+    let before = in_gap(&db);
+    assert_eq!(before, (1, 1));
+    assert_eq!(pending_starts(&db), [at(0)]);
+    relabel_one(&db, at(0));
+    assert_eq!(in_gap(&db), before, "the rows of the gap stay");
+}

@@ -1,0 +1,309 @@
+//! Device handles and synchronous `DeviceIoControl`, plus device-interface enumeration through the
+//! configuration manager.
+//!
+//! Hardware safety (docs/design/security-architecture.md section 7): handles are opened for query or
+//! read access only ([`Access`]) and [`ioctl`] sends only the read-only control codes of [`ControlCode`],
+//! the one allow-list of device control codes in Perfy (SG1-F16, BC-27). A new code is added there, with
+//! a review of what it does, never passed as a number.
+
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used
+)]
+
+use crate::bytes::{AlignedBuf, split_multi_sz};
+use crate::error::{Error, Result};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW,
+    CM_Get_Device_Interface_ListW, CR_BUFFER_SMALL, CR_SUCCESS,
+};
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+    OPEN_EXISTING,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{
+    IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_PREDICT_FAILURE, IOCTL_STORAGE_QUERY_PROPERTY,
+};
+use windows_sys::Win32::System::Power::{
+    IOCTL_EMI_GET_MEASUREMENT, IOCTL_EMI_GET_METADATA, IOCTL_EMI_GET_METADATA_SIZE,
+    IOCTL_EMI_GET_VERSION,
+};
+use windows_sys::core::GUID;
+
+/// `GENERIC_READ` (winnt.h).
+const GENERIC_READ: u32 = 0x8000_0000;
+
+/// The access a device handle is opened with: never write access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Zero access ("query-only" handle): enough for the storage queries.
+    Query,
+    /// `GENERIC_READ` (the Energy Meter interfaces).
+    Read,
+}
+
+impl Access {
+    fn desired(self) -> u32 {
+        match self {
+            Access::Query => 0,
+            Access::Read => GENERIC_READ,
+        }
+    }
+}
+
+/// The read-only device control codes Perfy sends: the only codes [`ioctl`] accepts. Each one reads
+/// state; none changes a device setting, a file system or firmware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlCode {
+    /// `IOCTL_STORAGE_QUERY_PROPERTY` (descriptors, NVMe and ATA log pages; the query type is
+    /// `PropertyStandardQuery`).
+    StorageQueryProperty,
+    /// `IOCTL_STORAGE_GET_DEVICE_NUMBER`.
+    StorageGetDeviceNumber,
+    /// `IOCTL_STORAGE_PREDICT_FAILURE`.
+    StoragePredictFailure,
+    /// `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` (0x560000, `FILE_ANY_ACCESS`): the disk numbers and byte ranges a
+    /// volume occupies; reads the volume manager's layout, changes nothing.
+    VolumeGetVolumeDiskExtents,
+    /// `IOCTL_EMI_GET_VERSION`.
+    EmiGetVersion,
+    /// `IOCTL_EMI_GET_METADATA_SIZE`.
+    EmiGetMetadataSize,
+    /// `IOCTL_EMI_GET_METADATA`.
+    EmiGetMetadata,
+    /// `IOCTL_EMI_GET_MEASUREMENT`.
+    EmiGetMeasurement,
+}
+
+impl ControlCode {
+    /// Every allowed code.
+    pub const ALL: [ControlCode; 8] = [
+        ControlCode::StorageQueryProperty,
+        ControlCode::StorageGetDeviceNumber,
+        ControlCode::StoragePredictFailure,
+        ControlCode::VolumeGetVolumeDiskExtents,
+        ControlCode::EmiGetVersion,
+        ControlCode::EmiGetMetadataSize,
+        ControlCode::EmiGetMetadata,
+        ControlCode::EmiGetMeasurement,
+    ];
+
+    /// The `CTL_CODE` value.
+    pub fn code(self) -> u32 {
+        match self {
+            ControlCode::StorageQueryProperty => IOCTL_STORAGE_QUERY_PROPERTY,
+            ControlCode::StorageGetDeviceNumber => IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            ControlCode::StoragePredictFailure => IOCTL_STORAGE_PREDICT_FAILURE,
+            ControlCode::VolumeGetVolumeDiskExtents => IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            ControlCode::EmiGetVersion => IOCTL_EMI_GET_VERSION,
+            ControlCode::EmiGetMetadataSize => IOCTL_EMI_GET_METADATA_SIZE,
+            ControlCode::EmiGetMetadata => IOCTL_EMI_GET_METADATA,
+            ControlCode::EmiGetMeasurement => IOCTL_EMI_GET_MEASUREMENT,
+        }
+    }
+
+    /// The allowed code with value `code`, or `None` for any other code.
+    pub fn from_code(code: u32) -> Option<ControlCode> {
+        Self::ALL.into_iter().find(|c| c.code() == code)
+    }
+}
+
+/// Longest interface list accepted, in UTF-16 code units.
+const MAX_LIST_UNITS: u32 = 1 << 20;
+
+/// Opens a device path (NUL-terminated UTF-16) with `access` (never write access), sharing read and
+/// write, without following any creation semantics.
+pub fn open(path: &[u16], access: Access) -> Result<OwnedHandle> {
+    if path.last() != Some(&0) {
+        return Err(Error::Malformed {
+            api: "CreateFileW",
+            what: "path is not NUL-terminated",
+        });
+    }
+    // SAFETY: `path` is NUL-terminated (checked above) and outlives the call; no security attributes or
+    // template handle are passed.
+    let h = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            access.desired(),
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return Err(Error::last("CreateFileW"));
+    }
+    // SAFETY: `h` is a valid handle just returned by CreateFileW and owned by nobody else.
+    Ok(unsafe { OwnedHandle::from_raw_handle(h) })
+}
+
+/// Synchronous `DeviceIoControl` with an allowed read-only control code; returns the number of bytes
+/// written to `out` (also recorded in it).
+pub fn ioctl(
+    handle: &OwnedHandle,
+    code: ControlCode,
+    input: &[u8],
+    out: &mut AlignedBuf,
+) -> Result<usize> {
+    device_io_control(handle, code.code(), input, out)
+}
+
+/// Any control code, for tests that prepare fixtures (for example a reparse point on a file the test
+/// created); not compiled outside tests.
+#[cfg(test)]
+pub(crate) fn ioctl_for_test_fixture(
+    handle: &OwnedHandle,
+    code: u32,
+    input: &[u8],
+    out: &mut AlignedBuf,
+) -> Result<usize> {
+    device_io_control(handle, code, input, out)
+}
+
+fn device_io_control(
+    handle: &OwnedHandle,
+    code: u32,
+    input: &[u8],
+    out: &mut AlignedBuf,
+) -> Result<usize> {
+    let in_len = u32::try_from(input.len()).map_err(|_| Error::TooLarge {
+        api: "DeviceIoControl",
+        needed: input.len(),
+    })?;
+    let mut returned = 0u32;
+    let in_ptr = if input.is_empty() {
+        std::ptr::null()
+    } else {
+        input.as_ptr().cast()
+    };
+    // SAFETY: the handle is open; the input slice is readable for `in_len` bytes and the output buffer
+    // writable for its capacity; both outlive this synchronous call (no OVERLAPPED is passed).
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.as_raw_handle(),
+            code,
+            in_ptr,
+            in_len,
+            out.as_mut_ptr(),
+            out.capacity_u32(),
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(Error::last("DeviceIoControl"));
+    }
+    out.set_len(returned as usize);
+    Ok(returned as usize)
+}
+
+/// Paths (NUL-terminated UTF-16) of the present interfaces of `class`.
+pub fn interface_paths(class: &GUID) -> Result<Vec<Vec<u16>>> {
+    for _ in 0..3 {
+        let mut len = 0u32;
+        // SAFETY: `len` is a valid out pointer, `class` a valid GUID; a null device id means all devices.
+        let cr = unsafe {
+            CM_Get_Device_Interface_List_SizeW(
+                &mut len,
+                class,
+                std::ptr::null(),
+                CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+            )
+        };
+        if cr != CR_SUCCESS {
+            return Err(Error::cr("CM_Get_Device_Interface_List_SizeW", cr));
+        }
+        if len > MAX_LIST_UNITS {
+            return Err(Error::TooLarge {
+                api: "CM_Get_Device_Interface_ListW",
+                needed: len as usize,
+            });
+        }
+        let mut units = vec![0u16; (len as usize).max(1)];
+        // SAFETY: `units` is writable for `len` code units (at least one) and outlives the call.
+        let cr = unsafe {
+            CM_Get_Device_Interface_ListW(
+                class,
+                std::ptr::null(),
+                units.as_mut_ptr(),
+                len.max(1),
+                CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+            )
+        };
+        if cr == CR_BUFFER_SMALL {
+            continue; // an interface arrived between the two calls
+        }
+        if cr != CR_SUCCESS {
+            return Err(Error::cr("CM_Get_Device_Interface_ListW", cr));
+        }
+        return Ok(split_multi_sz(&units)
+            .into_iter()
+            .map(|mut p| {
+                p.push(0);
+                p
+            })
+            .collect());
+    }
+    Err(Error::Malformed {
+        api: "CM_Get_Device_Interface_ListW",
+        what: "the list kept growing",
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Ioctl::{
+        FSCTL_LOCK_VOLUME, FSCTL_SET_REPARSE_POINT, IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
+        IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_PROTOCOL_COMMAND, IOCTL_STORAGE_SET_PROPERTY,
+    };
+
+    /// `FILE_WRITE_ACCESS` in the access field (bits 14-15) of a `CTL_CODE`.
+    const WRITE_ACCESS_BIT: u32 = 2 << 14;
+
+    /// Regression (SG1-F16, BC-27): codes that write to a device, a volume or a file system are not in
+    /// the allow-list, so `ioctl` cannot send them (it takes a `ControlCode`, not a number).
+    #[test]
+    fn write_capable_control_codes_are_refused() {
+        let writes = [
+            FSCTL_SET_REPARSE_POINT,
+            FSCTL_LOCK_VOLUME,
+            IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
+            IOCTL_DISK_UPDATE_PROPERTIES,
+            IOCTL_STORAGE_PROTOCOL_COMMAND,
+            IOCTL_STORAGE_SET_PROPERTY,
+            0x0004_D02C, // IOCTL_ATA_PASS_THROUGH (ntddscsi.h)
+            0x0004_D004, // IOCTL_SCSI_PASS_THROUGH (ntddscsi.h)
+        ];
+        for code in writes {
+            assert_eq!(ControlCode::from_code(code), None, "{code:#010x}");
+        }
+    }
+
+    #[test]
+    fn every_allowed_code_round_trips_and_needs_no_write_access() {
+        for c in ControlCode::ALL {
+            assert_eq!(ControlCode::from_code(c.code()), Some(c));
+            assert_eq!(c.code() & WRITE_ACCESS_BIT, 0, "{c:?}");
+        }
+        let mut codes: Vec<u32> = ControlCode::ALL.iter().map(|c| c.code()).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), ControlCode::ALL.len(), "distinct codes");
+    }
+
+    #[test]
+    fn handles_are_never_opened_for_writing() {
+        for a in [Access::Query, Access::Read] {
+            assert_eq!(a.desired() & !GENERIC_READ, 0, "{a:?}");
+        }
+    }
+}

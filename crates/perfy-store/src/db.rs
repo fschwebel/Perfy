@@ -1,0 +1,695 @@
+//! The SQLite database: opening with hardened settings, and schema version 1 (the format frozen at M2c; its
+//! schema objects are those of the development schema v0, which `migrate` moves to v1).
+//!
+//! Only the collector opens the database, which lives in its admin-only data folder. Connections use
+//! explicit open flags (no URI filenames, no shared cache, no mutex: one connection per thread) and are then
+//! locked down: DEFENSIVE on, schema not trusted, no ATTACH that creates or writes files, no triggers or
+//! views (the schema has none), no writable schema, foreign keys on, cell-size checks on, temporary data in
+//! memory, no memory-mapped I/O, bounded page caches (2,000 KiB for the writer, 512 KiB per reader) and an
+//! explicit busy timeout. Every setting is read back. A file is accepted only if its
+//! `application_id` is Perfy's and its schema is exactly the one below; anything else is refused unchanged.
+
+use perfy_model::units::Unit;
+use rusqlite::config::DbConfig;
+use rusqlite::{Connection, OpenFlags};
+use std::fmt;
+use std::path::Path;
+use std::time::Duration;
+
+/// `PRAGMA application_id` of a Perfy database: "PRFY".
+pub const APPLICATION_ID: i64 = 0x5052_4659;
+/// `PRAGMA user_version`: 0 during development, 1 since the format freeze (M2c).
+pub const SCHEMA_VERSION: i64 = 1;
+/// The writer waits at most this long for a lock held by a reader's checkpoint.
+pub const BUSY_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Page cache of the writer's connection, KiB (SQLite's default, set explicitly; V5, docs/dev/overhead.md).
+pub const WRITER_CACHE_KIB: i64 = 2_000;
+/// Page cache of a read-only connection, KiB. A query's connection lives for one request and reads most pages
+/// once; 512 KiB keeps the B-tree pages it revisits (measured: the same query time as with 2,000 KiB, 1 MB
+/// less per running query).
+pub const READER_CACHE_KIB: i64 = 512;
+
+/// Schema version 1, with the objects of version 0 unchanged. STRICT tables, blobs only in rowid tables,
+/// timestamps in microseconds UTC.
+const SCHEMA: &str = "
+CREATE TABLE unit (
+    id INTEGER PRIMARY KEY,
+    symbol TEXT NOT NULL UNIQUE
+) STRICT;
+CREATE TABLE metric (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    unit INTEGER NOT NULL REFERENCES unit (id),
+    kind INTEGER NOT NULL CHECK (kind IN (1, 2, 3)),
+    hot_threshold REAL,
+    histogram_edges BLOB
+) STRICT;
+CREATE TABLE entity (
+    id INTEGER PRIMARY KEY,
+    stable_key TEXT NOT NULL UNIQUE,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL
+) STRICT;
+CREATE TABLE sample_group (
+    id INTEGER PRIMARY KEY CHECK (id BETWEEN 0 AND 65535),
+    name TEXT NOT NULL UNIQUE,
+    period_us INTEGER NOT NULL CHECK (period_us > 0)
+) STRICT;
+CREATE TABLE series (
+    id INTEGER PRIMARY KEY CHECK (id BETWEEN 0 AND 4294967295),
+    metric INTEGER NOT NULL REFERENCES metric (id),
+    entity INTEGER NOT NULL REFERENCES entity (id),
+    source TEXT NOT NULL,
+    sample_group INTEGER NOT NULL REFERENCES sample_group (id),
+    scale REAL NOT NULL CHECK (scale > 0),
+    counter_bits INTEGER CHECK (counter_bits BETWEEN 1 AND 64),
+    first_ts INTEGER,
+    last_ts INTEGER,
+    UNIQUE (metric, entity, source)
+) STRICT;
+CREATE TABLE stage (
+    id INTEGER PRIMARY KEY,
+    t0 INTEGER NOT NULL,
+    t1 INTEGER NOT NULL CHECK (t1 >= t0),
+    data BLOB NOT NULL
+) STRICT;
+CREATE TABLE raw_ticks (
+    id INTEGER PRIMARY KEY,
+    sample_group INTEGER NOT NULL REFERENCES sample_group (id),
+    block_start INTEGER NOT NULL,
+    tick_count INTEGER NOT NULL CHECK (tick_count >= 0),
+    data BLOB NOT NULL,
+    UNIQUE (sample_group, block_start)
+) STRICT;
+CREATE TABLE raw_chunk (
+    id INTEGER PRIMARY KEY,
+    series INTEGER NOT NULL REFERENCES series (id),
+    block_start INTEGER NOT NULL,
+    valid_count INTEGER NOT NULL CHECK (valid_count >= 0),
+    min_value INTEGER,
+    max_value INTEGER,
+    data BLOB NOT NULL,
+    UNIQUE (series, block_start)
+) STRICT;
+CREATE TABLE rollup (
+    id INTEGER PRIMARY KEY,
+    level INTEGER NOT NULL CHECK (level IN (60, 3600)),
+    series INTEGER NOT NULL REFERENCES series (id),
+    day INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    UNIQUE (level, series, day)
+) STRICT;
+CREATE TABLE session (
+    id INTEGER PRIMARY KEY,
+    boot INTEGER NOT NULL,
+    start_ts INTEGER NOT NULL,
+    end_ts INTEGER,
+    clean_shutdown INTEGER NOT NULL DEFAULT 0 CHECK (clean_shutdown IN (0, 1))
+) STRICT;
+CREATE TABLE event (
+    id INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    kind INTEGER NOT NULL,
+    entity INTEGER REFERENCES entity (id),
+    data BLOB
+) STRICT;
+CREATE INDEX event_ts ON event (ts);
+CREATE TABLE inventory_snapshot (
+    id INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    data BLOB NOT NULL
+) STRICT;
+CREATE TABLE job_state (
+    name TEXT PRIMARY KEY,
+    done_until INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE TABLE quarantine (
+    id INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    origin TEXT NOT NULL CHECK (origin IN ('stage', 'raw_ticks', 'raw_chunk', 'rollup', 'proc_block')),
+    origin_id INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    data BLOB NOT NULL
+) STRICT;
+CREATE TABLE proc_image (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+) STRICT;
+CREATE TABLE proc_instance (
+    id INTEGER PRIMARY KEY CHECK (id > 0),
+    pid INTEGER NOT NULL CHECK (pid >= 0),
+    create_time INTEGER NOT NULL,
+    image INTEGER NOT NULL REFERENCES proc_image (id),
+    parent_pid INTEGER NOT NULL CHECK (parent_pid >= 0),
+    parent INTEGER REFERENCES proc_instance (id) ON DELETE SET NULL,
+    first_ts INTEGER NOT NULL,
+    last_ts INTEGER NOT NULL CHECK (last_ts >= first_ts),
+    UNIQUE (pid, create_time)
+) STRICT;
+CREATE INDEX proc_instance_parent_pid ON proc_instance (parent_pid);
+CREATE INDEX proc_instance_parent ON proc_instance (parent);
+CREATE INDEX proc_instance_image ON proc_instance (image);
+CREATE TABLE proc_block (
+    id INTEGER PRIMARY KEY,
+    sample_group INTEGER NOT NULL REFERENCES sample_group (id),
+    block_start INTEGER NOT NULL,
+    tick_count INTEGER NOT NULL CHECK (tick_count >= 0),
+    row_count INTEGER NOT NULL CHECK (row_count >= 0),
+    data BLOB NOT NULL,
+    UNIQUE (sample_group, block_start)
+) STRICT;
+CREATE TABLE proc_day (
+    day INTEGER NOT NULL,
+    image INTEGER NOT NULL REFERENCES proc_image (id),
+    instances INTEGER NOT NULL CHECK (instances > 0),
+    rows INTEGER NOT NULL CHECK (rows > 0),
+    cpu_time INTEGER NOT NULL CHECK (cpu_time >= 0),
+    cpu_time_max INTEGER NOT NULL CHECK (cpu_time_max >= 0),
+    private_max INTEGER NOT NULL CHECK (private_max >= 0),
+    working_set_max INTEGER NOT NULL CHECK (working_set_max >= 0),
+    io_bytes INTEGER NOT NULL CHECK (io_bytes >= 0),
+    PRIMARY KEY (day, image)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE episode (
+    id INTEGER PRIMARY KEY,
+    resource INTEGER NOT NULL CHECK (resource BETWEEN 0 AND 255),
+    entity TEXT NOT NULL,
+    start_ts INTEGER NOT NULL,
+    end_ts INTEGER NOT NULL CHECK (end_ts > start_ts),
+    sustained INTEGER NOT NULL CHECK (sustained IN (0, 1)),
+    tags INTEGER NOT NULL CHECK (tags >= 0),
+    confidence REAL NOT NULL CHECK (confidence BETWEEN 0 AND 1),
+    workload INTEGER CHECK (workload BETWEEN 0 AND 255),
+    version INTEGER NOT NULL CHECK (version >= 0),
+    top BLOB NOT NULL
+) STRICT;
+CREATE INDEX episode_end ON episode (end_ts);
+CREATE TABLE workload_session (
+    id INTEGER PRIMARY KEY,
+    workload INTEGER NOT NULL CHECK (workload BETWEEN 1 AND 255),
+    start_ts INTEGER NOT NULL,
+    end_ts INTEGER NOT NULL CHECK (end_ts > start_ts),
+    seconds INTEGER NOT NULL CHECK (seconds > 0),
+    version INTEGER NOT NULL CHECK (version >= 0),
+    summary BLOB NOT NULL
+) STRICT;
+CREATE INDEX workload_session_end ON workload_session (end_ts);
+CREATE TABLE label_rollup (
+    id INTEGER PRIMARY KEY,
+    level INTEGER NOT NULL CHECK (level IN (60, 3600)),
+    day INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    UNIQUE (level, day)
+) STRICT;
+";
+
+/// How a connection may use the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// The single writer: creates the database and its schema if the file is new.
+    ReadWrite,
+    /// Readers (queries): read-only flags and `query_only`.
+    ReadOnly,
+}
+
+#[derive(Debug)]
+pub enum DbError {
+    Sqlite(rusqlite::Error),
+    /// The file is not a Perfy database (its application id).
+    ForeignDatabase(i64),
+    /// A Perfy database of another schema version.
+    UnsupportedVersion(i64),
+    /// The schema differs from this build's schema (named object).
+    SchemaMismatch(String),
+    /// A hardening setting did not take effect.
+    SettingNotApplied(&'static str),
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DbError::Sqlite(e) => write!(f, "SQLite: {e}"),
+            DbError::ForeignDatabase(id) => {
+                write!(f, "not a Perfy database (application id {id:#x})")
+            }
+            DbError::UnsupportedVersion(v) => write!(f, "unsupported schema version {v}"),
+            DbError::SchemaMismatch(name) => write!(f, "schema differs from this build at {name}"),
+            DbError::SettingNotApplied(name) => write!(f, "SQLite setting not applied: {name}"),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+impl From<rusqlite::Error> for DbError {
+    fn from(e: rusqlite::Error) -> Self {
+        DbError::Sqlite(e)
+    }
+}
+
+/// Opens the database at `path` with the hardened settings, creating it if `access` is `ReadWrite` and
+/// the file does not exist yet.
+pub fn open(path: &Path, access: Access) -> Result<Connection, DbError> {
+    let flags = match access {
+        Access::ReadWrite => {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        }
+        Access::ReadOnly => OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    };
+    let conn = Connection::open_with_flags(path, flags)?;
+    harden(&conn)?;
+    match access {
+        Access::ReadWrite => {
+            if is_new(&conn)? {
+                create(&conn)?;
+            }
+            check(&conn)?;
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.pragma_update(None, "synchronous", "FULL")?;
+            conn.pragma_update(None, "cache_size", -WRITER_CACHE_KIB)?;
+            expect_pragma(
+                &conn,
+                "cache_size",
+                &(-WRITER_CACHE_KIB).to_string(),
+                "writer cache_size",
+            )?;
+            expect_pragma(&conn, "journal_mode", "wal", "journal_mode=WAL")?;
+            expect_pragma(&conn, "synchronous", "2", "synchronous=FULL")?;
+        }
+        Access::ReadOnly => {
+            conn.pragma_update(None, "query_only", true)?;
+            expect_pragma(&conn, "query_only", "1", "query_only")?;
+            conn.pragma_update(None, "cache_size", -READER_CACHE_KIB)?;
+            expect_pragma(
+                &conn,
+                "cache_size",
+                &(-READER_CACHE_KIB).to_string(),
+                "reader cache_size",
+            )?;
+            check(&conn)?;
+        }
+    }
+    Ok(conn)
+}
+
+/// Opens a Perfy database of an older schema version (at most this build's) for the migration
+/// (`crate::migrate`): the hardened settings of [`open`], the application id and the schema objects checked,
+/// the version not. Schema versions 0 and 1 have the same objects, so they are compared with this build's;
+/// a later schema step that changes objects needs the objects of each version. Never creates a file.
+pub fn open_older(path: &Path, access: Access) -> Result<Connection, DbError> {
+    let flags = match access {
+        Access::ReadWrite => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        Access::ReadOnly => OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    };
+    let conn = Connection::open_with_flags(path, flags)?;
+    harden(&conn)?;
+    check_objects(&conn)?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if !(0..=SCHEMA_VERSION).contains(&version) {
+        return Err(DbError::UnsupportedVersion(version));
+    }
+    match access {
+        Access::ReadWrite => {
+            conn.pragma_update(None, "synchronous", "FULL")?;
+            expect_pragma(&conn, "journal_mode", "wal", "journal_mode=WAL")?;
+            expect_pragma(&conn, "synchronous", "2", "synchronous=FULL")?;
+        }
+        Access::ReadOnly => {
+            conn.pragma_update(None, "query_only", true)?;
+            expect_pragma(&conn, "query_only", "1", "query_only")?;
+        }
+    }
+    Ok(conn)
+}
+
+/// Folds the write-ahead log of the Perfy database at `path` (any schema version up to this build's) into the
+/// main file and truncates it, then closes the connection, so that the file alone holds the whole store and may
+/// be renamed (FZ-6). The caller holds the data directory's lock. An error leaves the file unchanged: a file that
+/// is not a Perfy database, a newer schema, or a reader that keeps the log busy.
+pub fn checkpoint_truncate(path: &Path) -> Result<(), DbError> {
+    let conn = open_older(path, Access::ReadWrite)?;
+    keep_logs_on_close(&conn)?;
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy != 0 {
+        return Err(DbError::SettingNotApplied(
+            "wal_checkpoint(TRUNCATE): the file is in use",
+        ));
+    }
+    conn.close().map_err(|(_, e)| DbError::Sqlite(e))
+}
+
+/// Next step 31: an administrator command holds the store files without delete sharing while its connections
+/// are open (`perfy-collector`'s `datadir::hold_store_files`), so the last connection's close must not try to
+/// delete `-wal` and `-shm` (SQLite retries a refused delete for about 1.4 s per file, measured as 2.8 s per
+/// close). With `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` the close neither checkpoints nor deletes; the caller folds
+/// the log itself ([`fold_log`]) on its success path, and the next opener uses the files left.
+pub fn keep_logs_on_close(conn: &Connection) -> Result<(), DbError> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    if !conn.db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)? {
+        return Err(DbError::SettingNotApplied("NO_CKPT_ON_CLOSE on"));
+    }
+    Ok(())
+}
+
+/// Folds the log into the main file and truncates it (`PRAGMA wal_checkpoint(TRUNCATE)`); a reader that keeps
+/// the log busy leaves it for the next checkpoint, which is not an error.
+pub fn fold_log(conn: &Connection) -> Result<(), DbError> {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        r.get::<_, i64>(0)
+    })?;
+    Ok(())
+}
+
+/// The application id and `user_version` of the file at `path`, read through a hardened read-only connection
+/// without the schema check of [`open`] (the migration decides from them what to do).
+pub fn probe(path: &Path) -> Result<(i64, i64), DbError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    harden(&conn)?;
+    let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    Ok((app, version))
+}
+
+/// The connection-level lockdown, applied to every connection and read back.
+fn harden(conn: &Connection) -> Result<(), DbError> {
+    let settings = [
+        (DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true, "DEFENSIVE on"),
+        (
+            DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA,
+            false,
+            "TRUSTED_SCHEMA off",
+        ),
+        (
+            DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA,
+            false,
+            "WRITABLE_SCHEMA off",
+        ),
+        (
+            DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE,
+            false,
+            "ATTACH_CREATE off",
+        ),
+        (
+            DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE,
+            false,
+            "ATTACH_WRITE off",
+        ),
+        (
+            DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
+            false,
+            "TRIGGER off",
+        ),
+        (DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false, "VIEW off"),
+        (DbConfig::SQLITE_DBCONFIG_DQS_DDL, false, "DQS_DDL off"),
+        (DbConfig::SQLITE_DBCONFIG_DQS_DML, false, "DQS_DML off"),
+        (
+            DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY,
+            true,
+            "foreign keys on",
+        ),
+    ];
+    for (option, wanted, name) in settings {
+        conn.set_db_config(option, wanted)?;
+        if conn.db_config(option)? != wanted {
+            return Err(DbError::SettingNotApplied(name));
+        }
+    }
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "cell_size_check", true)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    // No memory-mapped I/O (SQLite's default here, set explicitly): reads go through the bounded page cache.
+    conn.pragma_update(None, "mmap_size", 0)?;
+    expect_pragma(conn, "cell_size_check", "1", "cell_size_check")?;
+    expect_pragma(conn, "mmap_size", "0", "mmap_size=0")?;
+    expect_pragma(conn, "temp_store", "2", "temp_store=MEMORY")?;
+    expect_pragma(conn, "trusted_schema", "0", "trusted_schema off")?;
+    Ok(())
+}
+
+fn expect_pragma(
+    conn: &Connection,
+    pragma: &str,
+    wanted: &str,
+    name: &'static str,
+) -> Result<(), DbError> {
+    let value: rusqlite::types::Value = conn.pragma_query_value(None, pragma, |row| row.get(0))?;
+    let text = match value {
+        rusqlite::types::Value::Integer(i) => i.to_string(),
+        rusqlite::types::Value::Text(t) => t.to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    if text == wanted {
+        Ok(())
+    } else {
+        Err(DbError::SettingNotApplied(name))
+    }
+}
+
+/// A file without any schema object and without an application id.
+fn is_new(conn: &Connection) -> Result<bool, DbError> {
+    let objects: i64 = conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+    let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    Ok(objects == 0 && app == 0)
+}
+
+fn create(conn: &Connection) -> Result<(), DbError> {
+    // auto_vacuum must be chosen before the first table exists.
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| -> Result<(), DbError> {
+        conn.execute_batch(SCHEMA)?;
+        let mut insert = conn.prepare("INSERT INTO unit (id, symbol) VALUES (?1, ?2)")?;
+        for unit in Unit::all() {
+            insert.execute((i64::from(unit.code()), unit.symbol()))?;
+        }
+        conn.pragma_update(None, "application_id", APPLICATION_ID)?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// The schema objects (type, name, SQL text) of a connection, sorted by name; SQLite's own objects and
+/// automatic indexes are left out.
+fn schema_objects(conn: &Connection) -> Result<Vec<(String, String, String)>, DbError> {
+    let mut statement = conn.prepare(
+        "SELECT type, name, coalesce(sql, '') FROM sqlite_schema \
+         WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
+    )?;
+    let rows = statement
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Accepts the database only if it is Perfy's, of this schema version, with exactly this build's schema.
+fn check(conn: &Connection) -> Result<(), DbError> {
+    let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    if app != APPLICATION_ID {
+        return Err(DbError::ForeignDatabase(app));
+    }
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version != SCHEMA_VERSION {
+        return Err(DbError::UnsupportedVersion(version));
+    }
+    check_objects(conn)
+}
+
+/// The application id is Perfy's and the schema objects are exactly this build's.
+fn check_objects(conn: &Connection) -> Result<(), DbError> {
+    let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    if app != APPLICATION_ID {
+        return Err(DbError::ForeignDatabase(app));
+    }
+    let reference = Connection::open_in_memory()?;
+    reference.execute_batch(SCHEMA)?;
+    let expected = schema_objects(&reference)?;
+    let actual = schema_objects(conn)?;
+    if actual != expected {
+        let name = actual
+            .iter()
+            .zip(expected.iter())
+            .find(|(a, e)| a != e)
+            .map(|(a, _)| a.1.clone())
+            .unwrap_or_else(|| "the list of schema objects".to_owned());
+        return Err(DbError::SchemaMismatch(name));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perfy_testkit::TestDir;
+
+    fn pragma(conn: &Connection, name: &str) -> String {
+        let value: rusqlite::types::Value = conn
+            .pragma_query_value(None, name, |r| r.get(0))
+            .expect("pragma");
+        match value {
+            rusqlite::types::Value::Integer(i) => i.to_string(),
+            rusqlite::types::Value::Text(t) => t,
+            other => format!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_new_database_gets_the_schema_and_every_setting() {
+        let dir = TestDir::new("db-new");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        for (name, wanted) in [
+            ("application_id", APPLICATION_ID.to_string()),
+            ("user_version", "1".to_owned()),
+            ("journal_mode", "wal".to_owned()),
+            ("synchronous", "2".to_owned()),
+            ("auto_vacuum", "2".to_owned()),
+            ("foreign_keys", "1".to_owned()),
+            ("cell_size_check", "1".to_owned()),
+            ("temp_store", "2".to_owned()),
+            ("trusted_schema", "0".to_owned()),
+        ] {
+            assert_eq!(pragma(&conn, name), wanted, "{name}");
+        }
+        assert!(
+            conn.db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE)
+                .expect("defensive")
+        );
+        assert!(
+            !conn
+                .db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE)
+                .expect("attach")
+        );
+        let units: i64 = conn
+            .query_row("SELECT count(*) FROM unit", [], |r| r.get(0))
+            .expect("units");
+        assert_eq!(units, Unit::all().len() as i64);
+    }
+
+    #[test]
+    fn reopening_keeps_the_data_and_accepts_the_schema() {
+        let dir = TestDir::new("db-reopen");
+        let path = dir.join("perfy.db");
+        {
+            let conn = open(&path, Access::ReadWrite).expect("create");
+            conn.execute(
+                "INSERT INTO job_state (name, done_until) VALUES ('rollup', 42)",
+                [],
+            )
+            .expect("insert");
+        }
+        let conn = open(&path, Access::ReadWrite).expect("reopen");
+        let done: i64 = conn
+            .query_row(
+                "SELECT done_until FROM job_state WHERE name = 'rollup'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read back");
+        assert_eq!(done, 42);
+        let reader = open(&path, Access::ReadOnly).expect("reader");
+        assert!(
+            reader.execute("DELETE FROM job_state", []).is_err(),
+            "readers cannot write"
+        );
+        // V5: the page caches are bounded explicitly, and no file is memory-mapped.
+        assert_eq!(pragma(&reader, "cache_size"), "-512");
+        assert_eq!(pragma(&conn, "cache_size"), "-2000");
+        assert_eq!(pragma(&reader, "mmap_size"), "0");
+        assert_eq!(pragma(&conn, "mmap_size"), "0");
+    }
+
+    #[test]
+    fn a_foreign_database_is_refused_and_left_unchanged() {
+        let dir = TestDir::new("db-foreign");
+        let path = dir.join("other.db");
+        {
+            let other = Connection::open(&path).expect("create foreign");
+            other
+                .execute_batch("CREATE TABLE secrets (x TEXT); INSERT INTO secrets VALUES ('a');")
+                .expect("fill");
+        }
+        assert!(matches!(
+            open(&path, Access::ReadWrite),
+            Err(DbError::ForeignDatabase(0))
+        ));
+        let other = Connection::open(&path).expect("reopen foreign");
+        let tables: i64 = other
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(tables, 1, "nothing was added to the foreign file");
+    }
+
+    #[test]
+    fn a_changed_schema_is_refused() {
+        let dir = TestDir::new("db-changed");
+        let path = dir.join("perfy.db");
+        drop(open(&path, Access::ReadWrite).expect("create"));
+        {
+            let raw = Connection::open(&path).expect("raw");
+            raw.execute_batch("CREATE TABLE extra (x INTEGER) STRICT;")
+                .expect("alter");
+        }
+        assert!(matches!(
+            open(&path, Access::ReadWrite),
+            Err(DbError::SchemaMismatch(_))
+        ));
+    }
+
+    /// The schema objects of a new database, as `check` compares them: a schema change shows in review. The
+    /// v0 golden stays as the reference of the development schema; v1 kept its objects (the migration step
+    /// from v0 to v1 relies on it).
+    #[test]
+    fn the_schema_matches_its_golden() {
+        let dir = TestDir::new("db-schema");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let text: String = schema_objects(&conn)
+            .expect("schema")
+            .into_iter()
+            .map(|(kind, name, sql)| format!("-- {kind} {name}\n{sql};\n"))
+            .collect();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+        perfy_testkit::golden::assert_text(&dir.join("schema-v1.sql"), &text);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("schema-v0.sql")).expect("v0 golden"),
+            std::fs::read_to_string(dir.join("schema-v1.sql")).expect("v1 golden"),
+            "schema v1 has the objects of v0"
+        );
+    }
+
+    #[test]
+    fn locked_down_features_are_refused() {
+        let dir = TestDir::new("db-lockdown");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let attach = dir.join("attached.db");
+        let sql = format!("ATTACH DATABASE '{}' AS other", attach.display());
+        assert!(
+            conn.execute_batch(&sql).is_err(),
+            "ATTACH may not create a file"
+        );
+        assert!(!attach.exists());
+        assert!(
+            conn.query_row("SELECT \"text\"", [], |r| r.get::<_, String>(0))
+                .is_err(),
+            "double-quoted string literals are refused"
+        );
+        assert!(
+            conn.query_row("SELECT load_extension('x')", [], |r| r.get::<_, i64>(0))
+                .is_err(),
+            "extension loading is compiled out"
+        );
+    }
+}

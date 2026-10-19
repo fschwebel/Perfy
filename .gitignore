@@ -1,0 +1,21 @@
+# Build output (includes target\admin-logs, target\captures, release builds)
+/target/
+
+# Local databases (with WAL, shared-memory and journal files), ETW traces, process dumps, Process Monitor logs
+# and captures: they can contain personal data
+*.db*
+*.sqlite*
+*.etl
+*.dmp
+*.pml
+/captures/
+
+# Logs
+*.log
+
+# Editors and OS clutter
+.vs/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini

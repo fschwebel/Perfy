@@ -1,0 +1,29 @@
+[package]
+name = "perfy-collector"
+description = "Perfy collection service and development console host."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "perfy-collector"
+path = "src/main.rs"
+
+[dependencies]
+perfy-model = { path = "../perfy-model" }
+perfy-win = { path = "../perfy-win" }
+perfy-wire = { path = "../perfy-wire" }
+perfy-replay = { path = "../perfy-replay" }
+perfy-collect = { path = "../perfy-collect" }
+perfy-store = { path = "../perfy-store" }
+perfy-analyze = { path = "../perfy-analyze" }
+perfy-ipc = { path = "../perfy-ipc" }
+
+[dev-dependencies]
+perfy-testkit = { path = "../perfy-testkit" }
+# The fault battery's provider, for the host's fault tests only (R28-F01).
+perfy-collect = { path = "../perfy-collect", features = ["fault-battery"] }
+
+[lints]
+workspace = true

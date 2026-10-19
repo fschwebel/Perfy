@@ -1,0 +1,697 @@
+//! The production [`DataSource`]: the UI pipe through `perfy_ipc::client::Client`, which opens the pipe with
+//! identification-level SQOS and authenticates the server (owner SID, and for the installed service the PID of the
+//! running `Perfy` service) before it writes `Hello` (ipc.md §4).
+//!
+//! Endpoints: the installed service (`Perfy.Ui.v1`, [`ServerCheck::collector_service`]) or, in debug builds only, a
+//! console host (`perfy-dev-*` / `perfy-test-*`, owned by the current user, [`ServerCheck::console_host`]).
+//!
+//! Protocol (ipc.md §2.3): the source sends this build's `Hello` (protocol 6). A server that refuses it and states
+//! protocol 2 to 5 with this build's id is the older service between an upgrade of the files and its restart: the
+//! source connects again with a `Hello` of that protocol and keeps working with its requests; the newer requests (v3:
+//! process rows, Timeline, Explain, Health, column means; v4: Sessions; v5: the Advice evaluation times) then answer
+//! `Unsupported` with [`super::older_service`]'s sentence. The column means come with their sample counts over
+//! protocol 6 (`QuerySeriesCoverage`) and without them over protocol 3 to 5 (`QuerySeriesMeans`).
+
+use super::{DataSource, ErrorKind, SourceError, TopProcesses};
+use perfy_ipc::client::{Client, ServerCheck};
+use perfy_ipc::name::{UI_PIPE, check_console_name};
+use perfy_model::process::{Activity, ProcessSection};
+use perfy_wire::ui::{
+    CatalogReply, ClientKind, DiagnosticsReply, Hello, HelloAck, InventorySnapshot,
+    OLDEST_PROTO_VERSION, PROTO_VERSION, Push, Reply, Request, SeriesData, SeriesQuery,
+    SeriesSelection, StatusReply,
+};
+use std::time::Duration;
+
+/// Time allowed for opening the pipe, `Hello` and each request (the server answers `Hello` within 2 s and
+/// times out queries after 5 s).
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Which pipe the UI connects to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub name: String,
+    pub check: ServerCheck,
+}
+
+impl Endpoint {
+    /// The installed collector service's UI pipe.
+    pub fn service() -> Endpoint {
+        Endpoint {
+            name: UI_PIPE.to_owned(),
+            check: ServerCheck::collector_service(),
+        }
+    }
+
+    /// A console host's pipe (`perfy-dev-<pid>-<random>` or `perfy-test-<uuid>`); production names are refused.
+    pub fn console(name: &str) -> Result<Endpoint, String> {
+        check_console_name(name).map_err(|e| e.to_string())?;
+        Ok(Endpoint {
+            name: name.to_owned(),
+            check: ServerCheck::console_host(),
+        })
+    }
+}
+
+/// The pipe client as a [`DataSource`].
+pub struct PipeSource {
+    endpoint: Endpoint,
+    hello: Option<Hello>,
+    client: Option<Client>,
+    timeout: Duration,
+}
+
+impl PipeSource {
+    pub fn new(endpoint: Endpoint) -> PipeSource {
+        PipeSource {
+            endpoint,
+            hello: None,
+            client: None,
+            timeout: REQUEST_TIMEOUT,
+        }
+    }
+
+    /// Sends this `Hello` instead of the build's own, without the fallback to an older protocol (tests of the
+    /// protocol-mismatch state).
+    pub fn with_hello(mut self, hello: Hello) -> PipeSource {
+        self.hello = Some(hello);
+        self
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// The protocol of the connection: this build's, or an older one (from [`OLDEST_PROTO_VERSION`]) with an older
+    /// service; `None` while not connected.
+    pub fn protocol(&self) -> Option<u32> {
+        self.client.as_ref().map(|c| c.hello_ack().proto_version)
+    }
+
+    fn client(&mut self) -> Result<&mut Client, SourceError> {
+        self.client
+            .as_mut()
+            .ok_or_else(|| SourceError::new(ErrorKind::Closed, "not connected"))
+    }
+
+    fn request(&mut self, request: Request) -> Result<Reply, SourceError> {
+        let timeout = self.timeout;
+        let result = self.client()?.request(request, timeout);
+        result.map_err(|e| self.fail(e.into()))
+    }
+
+    /// A request of protocol `since` or later: `Unsupported` over an older connection, with the sentence that names
+    /// the older service; nothing is sent (the service would close the connection as malformed).
+    fn request_since(
+        &mut self,
+        since: u32,
+        request: Request,
+        what: &str,
+    ) -> Result<Reply, SourceError> {
+        let ack = self.client()?.hello_ack().clone();
+        if ack.proto_version < since {
+            return Err(SourceError::new(
+                ErrorKind::Unsupported,
+                &super::older_service(&ack, since, what).unwrap_or_default(),
+            ));
+        }
+        self.request(request)
+    }
+
+    /// A protocol 3 request ([`Self::request_since`]).
+    fn request_v3(&mut self, request: Request, what: &str) -> Result<Reply, SourceError> {
+        self.request_since(3, request, what)
+    }
+
+    /// Drops the connection after a transport failure, so that the session reconnects. A time-out is not one: the
+    /// service is slow, the connection is sound, and the client skips the late reply of a timed-out request
+    /// (`Client::request`), so the next request is answered on the same connection and the live subscription goes on.
+    fn fail(&mut self, e: SourceError) -> SourceError {
+        if matches!(e.kind, ErrorKind::Closed | ErrorKind::NotRunning) {
+            self.client = None;
+        }
+        e
+    }
+
+    fn connect_with(&self, hello: Hello) -> Result<Client, SourceError> {
+        Client::connect_with(
+            &self.endpoint.name,
+            &self.endpoint.check,
+            hello,
+            self.timeout,
+        )
+        .map_err(SourceError::from)
+    }
+}
+
+/// The `Hello` to send again after `refusal`: the server's protocol with this build's id when the server states an
+/// older protocol this build still speaks (2 or 3) and this build's id (an older service of the same release), else
+/// `None`.
+pub fn fallback_hello(refusal: &SourceError) -> Option<Hello> {
+    if refusal.kind != ErrorKind::ProtocolMismatch {
+        return None;
+    }
+    let (proto, build) = super::server_version(&refusal.detail)?;
+    ((OLDEST_PROTO_VERSION..PROTO_VERSION).contains(&proto) && build == perfy_wire::BUILD_ID).then(
+        || Hello {
+            proto_version: proto,
+            ..perfy_ipc::client::hello(ClientKind::Ui)
+        },
+    )
+}
+
+fn unexpected(what: &str, reply: &Reply) -> SourceError {
+    let name = match reply {
+        Reply::HelloAck(_) => "HelloAck",
+        Reply::Status(_) => "Status",
+        Reply::Diagnostics(_) => "Diagnostics",
+        Reply::Catalog(_) => "Catalog",
+        Reply::Inventory(_) => "Inventory",
+        Reply::SeriesData(_) => "SeriesData",
+        Reply::Subscribed { .. } => "Subscribed",
+        Reply::Ack => "Ack",
+        Reply::Advice(_) => "Advice",
+        Reply::Compare(_) => "Compare",
+        Reply::Processes(_) => "Processes",
+        Reply::Timeline(_) => "Timeline",
+        Reply::Explain(_) => "Explain",
+        Reply::Health(_) => "Health",
+        Reply::SeriesMeans(_) => "SeriesMeans",
+        Reply::Sessions(_) => "Sessions",
+        Reply::AdviceStatus(_) => "AdviceStatus",
+        Reply::SeriesCoverage(_) => "SeriesCoverage",
+    };
+    SourceError::new(ErrorKind::Server, &format!("{name} in reply to {what}"))
+}
+
+impl DataSource for PipeSource {
+    fn describe(&self) -> String {
+        format!("pipe {}", self.endpoint.name)
+    }
+
+    fn connect(&mut self) -> Result<HelloAck, SourceError> {
+        self.client = None;
+        let client = match &self.hello {
+            Some(hello) => self.connect_with(hello.clone())?,
+            None => match self.connect_with(perfy_ipc::client::hello(ClientKind::Ui)) {
+                Ok(c) => c,
+                Err(refusal) => match fallback_hello(&refusal) {
+                    Some(hello) => self.connect_with(hello)?,
+                    None => return Err(refusal),
+                },
+            },
+        };
+        let ack = client.hello_ack().clone();
+        self.client = Some(client);
+        Ok(ack)
+    }
+
+    fn disconnect(&mut self) {
+        self.client = None;
+    }
+
+    fn status(&mut self) -> Result<StatusReply, SourceError> {
+        match self.request(Request::Status)? {
+            Reply::Status(s) => Ok(s),
+            other => Err(unexpected("Status", &other)),
+        }
+    }
+
+    fn diagnostics(&mut self) -> Result<DiagnosticsReply, SourceError> {
+        match self.request(Request::Diagnostics { quick_check: false })? {
+            Reply::Diagnostics(d) => Ok(d),
+            other => Err(unexpected("Diagnostics", &other)),
+        }
+    }
+
+    fn catalog(&mut self, epoch: u64) -> Result<CatalogReply, SourceError> {
+        match self.request(Request::Catalog { epoch })? {
+            Reply::Catalog(c) => Ok(c),
+            other => Err(unexpected("Catalog", &other)),
+        }
+    }
+
+    fn inventory(&mut self) -> Result<Option<InventorySnapshot>, SourceError> {
+        match self.request(Request::Inventory)? {
+            Reply::Inventory(i) => Ok(i),
+            other => Err(unexpected("Inventory", &other)),
+        }
+    }
+
+    fn query_series(&mut self, query: &SeriesQuery) -> Result<SeriesData, SourceError> {
+        match self.request(Request::QuerySeries(query.clone()))? {
+            Reply::SeriesData(d) => Ok(d),
+            other => Err(unexpected("QuerySeries", &other)),
+        }
+    }
+
+    fn subscribe(&mut self, selection: SeriesSelection) -> Result<u64, SourceError> {
+        match self.request(Request::Subscribe(selection))? {
+            Reply::Subscribed { sub_id } => Ok(sub_id),
+            other => Err(unexpected("Subscribe", &other)),
+        }
+    }
+
+    fn next_push(&mut self, timeout: Duration) -> Result<Option<(u64, Push)>, SourceError> {
+        let result = self.client()?.next_push(timeout);
+        result.map_err(|e| self.fail(e.into()))
+    }
+
+    /// The `Processes` request of protocol 3 (UIR-39); `Unsupported` over protocol 2, which hides the Processes
+    /// card and the foreground item (UIR-D8).
+    fn top_processes(&mut self) -> Result<Option<TopProcesses>, SourceError> {
+        match self.request_v3(Request::Processes, "process rows")? {
+            Reply::Processes(p) => Ok(p.map(|p| TopProcesses {
+                section: ProcessSection {
+                    group: p.group,
+                    tick: p.tick,
+                    activity: Activity::Unknown,
+                    data: p.data,
+                },
+                interval_us: i64::try_from(p.interval_us).unwrap_or(i64::MAX),
+            })),
+            other => Err(unexpected("Processes", &other)),
+        }
+    }
+
+    fn advice(
+        &mut self,
+        at: Option<perfy_model::time::Timestamp>,
+    ) -> Result<perfy_wire::advice::AdviceReply, SourceError> {
+        match self.request(Request::Advice { at })? {
+            Reply::Advice(a) => Ok(*a),
+            other => Err(unexpected("Advice", &other)),
+        }
+    }
+
+    fn compare(
+        &mut self,
+        request: &perfy_wire::advice::CompareRequest,
+    ) -> Result<perfy_wire::advice::CompareReply, SourceError> {
+        match self.request(Request::Compare(request.clone()))? {
+            Reply::Compare(c) => Ok(*c),
+            other => Err(unexpected("Compare", &other)),
+        }
+    }
+
+    fn timeline(
+        &mut self,
+        request: &perfy_wire::timeline::TimelineRequest,
+    ) -> Result<perfy_wire::timeline::TimelineReply, SourceError> {
+        match self.request_v3(Request::Timeline(*request), "the Bottlenecks page")? {
+            Reply::Timeline(t) => Ok(*t),
+            other => Err(unexpected("Timeline", &other)),
+        }
+    }
+
+    fn explain(
+        &mut self,
+        at: perfy_model::time::Timestamp,
+    ) -> Result<perfy_wire::timeline::ExplainReply, SourceError> {
+        match self.request_v3(Request::Explain { at }, "Explain")? {
+            Reply::Explain(e) => Ok(*e),
+            other => Err(unexpected("Explain", &other)),
+        }
+    }
+
+    fn health(&mut self) -> Result<perfy_wire::health::HealthReply, SourceError> {
+        match self.request_v3(Request::Health, "the health counters")? {
+            Reply::Health(h) => Ok(h),
+            other => Err(unexpected("Health", &other)),
+        }
+    }
+
+    /// `QuerySeriesCoverage` over protocol 6; over protocol 3 to 5, `QuerySeriesMeans` without the sample counts
+    /// (the window then marks the energies of minute and hour columns as approximate).
+    fn query_series_means(
+        &mut self,
+        query: &SeriesQuery,
+    ) -> Result<(SeriesData, super::ColumnMeans), SourceError> {
+        if self.protocol().is_some_and(|p| p >= 6) {
+            return match self.request(Request::QuerySeriesCoverage(query.clone()))? {
+                Reply::SeriesCoverage(c) => Ok(super::split_coverage(c)),
+                other => Err(unexpected("QuerySeriesCoverage", &other)),
+            };
+        }
+        match self.request_v3(Request::QuerySeriesMeans(query.clone()), "column means")? {
+            Reply::SeriesMeans(m) => Ok(super::split_means(m)),
+            other => Err(unexpected("QuerySeriesMeans", &other)),
+        }
+    }
+
+    fn sessions(
+        &mut self,
+        request: &perfy_wire::sessions::SessionsRequest,
+    ) -> Result<perfy_wire::sessions::SessionsReply, SourceError> {
+        match self.request_since(4, Request::Sessions(*request), "the Sessions page")? {
+            Reply::Sessions(s) => Ok(*s),
+            other => Err(unexpected("Sessions", &other)),
+        }
+    }
+
+    fn advice_status(&mut self) -> Result<perfy_wire::advice::AdviceStatusReply, SourceError> {
+        match self.request_since(5, Request::AdviceStatus, "the Advice evaluation times")? {
+            Reply::AdviceStatus(s) => Ok(*s),
+            other => Err(unexpected("AdviceStatus", &other)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perfy_ipc::conn::Incoming;
+    use perfy_ipc::server::{Connection, Handler, Listener, ListenerConfig};
+    use perfy_wire::ui::{
+        BuildId, ClientMessage, ErrorCode, ErrorReply, ServerMessage, ServiceState,
+    };
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    /// A protocol 2 server of build `build` ([`old_server`]).
+    fn v2_server(name: &str, build: &'static str) -> Listener {
+        old_server(name, build, 2)
+    }
+
+    /// A server of protocol `proto` and build `build`: it refuses every other `Hello` as the collector does, then
+    /// answers `Status` and refuses the rest.
+    fn old_server(name: &str, build: &'static str, proto: u32) -> Listener {
+        let user = perfy_win::token::process_user_sid().expect("user");
+        let sddl = perfy_ipc::sddl::console_host(&user).expect("sddl");
+        let handler: Handler = Arc::new(move |mut c: Connection| {
+            loop {
+                let Ok(Incoming::Frame(p)) =
+                    c.conn.read_frame(Instant::now() + Duration::from_secs(5))
+                else {
+                    return;
+                };
+                let Ok(ClientMessage { req_id, request }) = ClientMessage::from_payload(&p) else {
+                    return;
+                };
+                let (answer, end) = match request {
+                    Request::Hello(h)
+                        if h.proto_version == proto && h.build_id.as_str() == build =>
+                    {
+                        (
+                            ServerMessage::Reply {
+                                req_id,
+                                reply: Reply::HelloAck(HelloAck {
+                                    proto_version: proto,
+                                    build_id: BuildId::new(build).expect("valid"),
+                                }),
+                            },
+                            false,
+                        )
+                    }
+                    Request::Hello(_) => (
+                        ServerMessage::Error(ErrorReply {
+                            req_id: Some(req_id),
+                            code: ErrorCode::ProtocolMismatch,
+                            detail: format!("the server speaks protocol {proto}, build {build}"),
+                        }),
+                        true,
+                    ),
+                    Request::Status => (
+                        ServerMessage::Reply {
+                            req_id,
+                            reply: Reply::Status(StatusReply {
+                                state: ServiceState::Running,
+                                config_error: false,
+                                no_agent_in_session: false,
+                                sources: Vec::new(),
+                            }),
+                        },
+                        false,
+                    ),
+                    Request::QuerySeriesMeans(_) if proto >= 3 => (
+                        ServerMessage::Reply {
+                            req_id,
+                            reply: Reply::SeriesMeans(perfy_wire::ui::SeriesMeans {
+                                tier: perfy_wire::ui::Tier::Minute,
+                                series: Vec::new(),
+                            }),
+                        },
+                        false,
+                    ),
+                    _ => (
+                        ServerMessage::Error(ErrorReply {
+                            req_id: Some(req_id),
+                            code: ErrorCode::Malformed,
+                            detail: "unknown request tag".to_owned(),
+                        }),
+                        true,
+                    ),
+                };
+                let payload = answer.to_payload().expect("encodes");
+                if c.conn
+                    .write_payload(
+                        &payload,
+                        perfy_wire::frame::MAX_RESPONSE_PAYLOAD,
+                        Duration::from_secs(5),
+                    )
+                    .is_err()
+                    || end
+                {
+                    return;
+                }
+            }
+        });
+        Listener::start(ListenerConfig::new(name, sddl), handler).expect("listener")
+    }
+
+    /// A server of this build that answers its first `Status` after `delay` and the others at once, as a service
+    /// under full load answers late.
+    fn slow_server(name: &str, delay: Duration) -> Listener {
+        let user = perfy_win::token::process_user_sid().expect("user");
+        let sddl = perfy_ipc::sddl::console_host(&user).expect("sddl");
+        let handler: Handler = Arc::new(move |mut c: Connection| {
+            let mut first_status = true;
+            loop {
+                let Ok(Incoming::Frame(p)) =
+                    c.conn.read_frame(Instant::now() + Duration::from_secs(5))
+                else {
+                    return;
+                };
+                let Ok(ClientMessage { req_id, request }) = ClientMessage::from_payload(&p) else {
+                    return;
+                };
+                let reply = match request {
+                    Request::Hello(_) => Reply::HelloAck(HelloAck {
+                        proto_version: PROTO_VERSION,
+                        build_id: BuildId::new(perfy_wire::BUILD_ID).expect("valid"),
+                    }),
+                    Request::Status => {
+                        if std::mem::take(&mut first_status) {
+                            std::thread::sleep(delay);
+                        }
+                        Reply::Status(StatusReply {
+                            state: ServiceState::Running,
+                            config_error: false,
+                            no_agent_in_session: false,
+                            sources: Vec::new(),
+                        })
+                    }
+                    _ => return,
+                };
+                let payload = ServerMessage::Reply { req_id, reply }
+                    .to_payload()
+                    .expect("encodes");
+                if c.conn
+                    .write_payload(
+                        &payload,
+                        perfy_wire::frame::MAX_RESPONSE_PAYLOAD,
+                        Duration::from_secs(5),
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        Listener::start(ListenerConfig::new(name, sddl), handler).expect("listener")
+    }
+
+    /// Keep the pipe on a time-out: a late answer does not mean a lost connection, and the client skips the late
+    /// reply (N1 STALE-REPLY), so the next request gets its own answer on the same connection.
+    #[test]
+    fn os_a_time_out_keeps_the_connection_and_the_next_request_is_answered() {
+        let name = perfy_ipc::name::test_name();
+        let server = slow_server(&name, Duration::from_millis(700));
+        let mut s = source(&name);
+        s.timeout = Duration::from_millis(250);
+        s.connect().expect("connects");
+        let e = s.status().expect_err("the first status is late");
+        assert_eq!(e.kind, ErrorKind::Timeout);
+        assert!(s.protocol().is_some(), "the connection is kept");
+        s.timeout = Duration::from_secs(5);
+        assert_eq!(
+            s.status().expect("answered on the same connection").state,
+            ServiceState::Running
+        );
+        drop(s);
+        server.stop();
+    }
+
+    fn source(name: &str) -> PipeSource {
+        PipeSource::new(Endpoint::console(name).expect("console name"))
+    }
+
+    /// ipc.md §2.3: a protocol 2 service of this build is used with the v2 requests, and the v3 requests say that
+    /// the service is older; no v3 request reaches it (it would close the connection as malformed).
+    #[test]
+    fn os_an_older_service_of_this_build_is_used_over_protocol_2() {
+        let name = perfy_ipc::name::test_name();
+        let server = v2_server(&name, perfy_wire::BUILD_ID);
+        let mut s = source(&name);
+        let ack = s.connect().expect("connects with protocol 2");
+        assert_eq!(ack.proto_version, 2);
+        assert_eq!(s.protocol(), Some(2));
+        assert_eq!(s.status().expect("status").state, ServiceState::Running);
+        let e = s
+            .top_processes()
+            .expect_err("no process rows over protocol 2");
+        assert_eq!(e.kind, ErrorKind::Unsupported);
+        assert!(
+            e.detail
+                .starts_with("The Perfy service is older than this window"),
+            "{}",
+            e.detail
+        );
+        assert!(
+            e.detail.contains("process rows needs the upgraded service"),
+            "{}",
+            e.detail
+        );
+        assert_eq!(s.health().expect_err("v3").kind, ErrorKind::Unsupported);
+        assert_eq!(
+            s.explain(perfy_model::time::Timestamp::from_secs(0))
+                .expect_err("v3")
+                .kind,
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            s.status().expect("still connected").state,
+            ServiceState::Running
+        );
+        drop(s);
+        server.stop();
+    }
+
+    fn sessions_request() -> perfy_wire::sessions::SessionsRequest {
+        perfy_wire::sessions::SessionsRequest {
+            from: perfy_model::time::Timestamp::from_secs(0),
+            to: perfy_model::time::Timestamp::from_secs(60),
+            workload: None,
+        }
+    }
+
+    /// The fallback of the previous protocol (ipc.md §2.3): a protocol 3 service of this build is used with the
+    /// v3 requests, and the v4 Sessions request says that the service is older without reaching it.
+    #[test]
+    fn os_an_older_service_of_this_build_is_used_over_protocol_3() {
+        let name = perfy_ipc::name::test_name();
+        let server = old_server(&name, perfy_wire::BUILD_ID, 3);
+        let mut s = source(&name);
+        let ack = s.connect().expect("connects with protocol 3");
+        assert_eq!(ack.proto_version, 3);
+        assert_eq!(s.protocol(), Some(3));
+        let e = s
+            .sessions(&sessions_request())
+            .expect_err("no sessions over protocol 3");
+        assert_eq!(e.kind, ErrorKind::Unsupported);
+        assert!(
+            e.detail
+                .contains("the Sessions page needs the upgraded service"),
+            "{}",
+            e.detail
+        );
+        assert_eq!(
+            s.status().expect("still connected").state,
+            ServiceState::Running
+        );
+        drop(s);
+        server.stop();
+    }
+
+    /// POWER-COVERAGE: over protocol 5 the column means are asked with `QuerySeriesMeans` (the old service would
+    /// close the connection on `QuerySeriesCoverage`) and come without sample counts.
+    #[test]
+    fn os_an_older_service_answers_the_column_means_without_counts() {
+        let name = perfy_ipc::name::test_name();
+        let server = old_server(&name, perfy_wire::BUILD_ID, 5);
+        let mut s = source(&name);
+        assert_eq!(s.connect().expect("connects").proto_version, 5);
+        let query = SeriesQuery {
+            ids: vec![perfy_model::identity::SeriesId(1)],
+            from: perfy_model::time::Timestamp::from_secs(1_790_000_000),
+            to: perfy_model::time::Timestamp::from_secs(1_790_003_600),
+            px: 60,
+        };
+        let (data, means) = s.query_series_means(&query).expect("means");
+        assert_eq!(data.tier, perfy_wire::ui::Tier::Minute);
+        assert_eq!(means.counts, None);
+        assert_eq!(
+            s.status().expect("still connected").state,
+            ServiceState::Running
+        );
+        drop(s);
+        server.stop();
+    }
+
+    /// Another build of protocol 2 is a mismatch (UIR-06 sentences), as is an explicit `Hello`.
+    #[test]
+    fn os_an_older_service_of_another_build_is_a_mismatch() {
+        let name = perfy_ipc::name::test_name();
+        let server = v2_server(&name, "0.0.9");
+        let e = source(&name).connect().expect_err("refused");
+        assert_eq!(e.kind, ErrorKind::ProtocolMismatch);
+        assert!(
+            matches!(
+                e.mismatch(),
+                Some(super::super::Mismatch::ServiceOlder { .. })
+            ),
+            "{e:?}"
+        );
+        server.stop();
+        let name = perfy_ipc::name::test_name();
+        let server = v2_server(&name, perfy_wire::BUILD_ID);
+        let e = source(&name)
+            .with_hello(perfy_ipc::client::hello(ClientKind::Ui))
+            .connect()
+            .expect_err("no fallback with an explicit Hello");
+        assert_eq!(e.kind, ErrorKind::ProtocolMismatch);
+        server.stop();
+    }
+
+    #[test]
+    fn only_an_older_known_protocol_of_this_build_falls_back() {
+        let refusal = |proto: u32, build: &str| {
+            SourceError::new(
+                ErrorKind::ProtocolMismatch,
+                &format!(
+                    "server error ProtocolMismatch: the server speaks protocol {proto}, build {build}"
+                ),
+            )
+        };
+        for proto in [2, 3, perfy_wire::ui::PREVIOUS_PROTO_VERSION] {
+            let hello = fallback_hello(&refusal(proto, perfy_wire::BUILD_ID)).expect("falls back");
+            assert_eq!(hello.proto_version, proto);
+            assert_eq!(hello.build_id.as_str(), perfy_wire::BUILD_ID);
+            assert_eq!(hello.client_kind, ClientKind::Ui);
+        }
+        assert_eq!(fallback_hello(&refusal(1, perfy_wire::BUILD_ID)), None);
+        assert_eq!(
+            fallback_hello(&refusal(PROTO_VERSION, perfy_wire::BUILD_ID)),
+            None
+        );
+        assert_eq!(
+            fallback_hello(&refusal(PROTO_VERSION + 1, perfy_wire::BUILD_ID)),
+            None
+        );
+        assert_eq!(fallback_hello(&refusal(2, "0.0.9")), None);
+        assert_eq!(
+            fallback_hello(&SourceError::new(ErrorKind::Closed, "x")),
+            None
+        );
+    }
+}

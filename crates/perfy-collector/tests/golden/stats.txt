@@ -1,0 +1,13 @@
+file 0.23 MB (0.02 MB free)
+data            rows  bytes  samples  days  bytes/sample
+raw chunks         5   1622     3000     1         0.541
+raw ticks          1     33      600     1         0.055
+process blocks     1    166     2400     1         0.069
+stage             95  28065        -     1             -
+1-min rollups      0      0        0     0             -
+1-h rollups        0      0        0     0             -
+valid raw samples: 3000
+raw bytes per sample (chunks and ticks): 0.552 (target <= 1.0: met)
+process rows: 2400 (0.07 B per row), 8 instance(s), 4 image name(s)
+data per day: 0.00 MB raw, 0.00 MB processes, 0.00 MB together (target <= 100 MB: met)
+projected file after one year: 0.00 GB (target <= 5 GB: met)

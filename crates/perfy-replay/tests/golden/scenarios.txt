@@ -1,0 +1,29 @@
+tctl_95c: unsafe: holding Tctl at 95 deg C for minutes needs a disabled or failing cooler
+  frames 300, bytes 21318, fnv1a fc3e1a039e12dc2a
+  1 cpu.busy cpu/pkg0 [1] group 1: 300 valid, 0 missing, min 3.000976e-2, max 1.000000e0, flags 0x00
+  2 cpu.tctl cpu/pkg0 [°C] group 1: 300 valid, 0 missing, min 4.500000e1, max 9.500000e1, flags 0x00
+  3 cpu.ppt cpu/pkg0 [W] group 1: 300 valid, 0 missing, min 3.450055e1, max 1.704872e2, flags 0x00
+  4 cpu.ppt.limit cpu/pkg0 [W] group 1: 300 valid, 0 missing, min 2.000000e2, max 2.000000e2, flags 0x00
+  5 cpu.freq.actual cpu/pkg0 [Hz] group 1: 300 valid, 0 missing, min 4.600000e9, max 5.200000e9, flags 0x00
+vram_spill_game: impractical: needs a game that overcommits 16 GiB of VRAM at a reproducible point
+  frames 300, bytes 24904, fnv1a 0b317131345166f8
+  1 gpu.vram.dedicated gpu/PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_C0\0&0&0&00000000 [B] group 1: 300 valid, 0 missing, min 1.052444e10, max 1.675423e10, flags 0x00
+  2 gpu.vram.shared gpu/PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_C0\0&0&0&00000000 [B] group 1: 300 valid, 0 missing, min 4.000000e8, max 2.600000e9, flags 0x00
+  3 gpu.util.3d gpu/PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_C0\0&0&0&00000000 [1] group 1: 300 valid, 0 missing, min 7.709404e-1, max 8.298808e-1, flags 0x00
+  4 gpu.vram.evicted gpu/PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_C0\0&0&0&00000000 [B] group 1: 300 valid, 0 missing, min 0.000000e0, max 7.987365e7, flags 0x00
+  5 frame.time.p50 sys [s] group 1: 300 valid, 0 missing, min 1.220234e-2, max 1.279410e-2, flags 0x00
+  6 frame.time.p99 sys [s] group 1: 300 valid, 0 missing, min 1.401100e-2, max 4.097954e-2, flags 0x00
+retransmit_storm: impractical: needs a lossy network path; Perfy never injects packet loss
+  frames 180, bytes 8940, fnv1a c4cdb15acc80ae62
+  1 net.tcp.retransmits sys [1/s] group 1: 180 valid, 0 missing, min 6.761213e-2, max 1.501936e3, flags 0x00
+  2 net.rx net/{00000000-0000-0000-0000-000000000001} [B/s] group 1: 180 valid, 0 missing, min 1.040309e6, max 5.098322e7, flags 0x00
+  3 net.tx net/{00000000-0000-0000-0000-000000000001} [B/s] group 1: 180 valid, 0 missing, min 9.035670e5, max 1.099321e6, flags 0x00
+sensor_dropout: impractical: sensors cannot be made to fail on demand without fault injection in vendor code
+  frames 310, bytes 11382, fnv1a 2c8be46d34ce4985
+  1 gpu.temp.hotspot gpu/PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_C0\0&0&0&00000000 [°C] group 1: 265 valid, 35 missing, min 6.650464e1, max 6.949685e1, flags 0x24
+  2 cpu.power.package cpu/pkg0 [W] group 1: 295 valid, 5 missing, min 4.400537e1, max 5.198472e1, flags 0x04
+  3 disk.temp disk/Example%20NVMe%204TB/SERIAL-PLACEHOLDER [°C] group 2: 8 valid, 2 missing, min 4.100000e1, max 4.100000e1, flags 0x04
+threshold_flapping: impractical: a real load cannot hold a signal crossing a threshold every few seconds
+  frames 300, bytes 11365, fnv1a a95c98b0f651cc3b
+  1 cpu.busy cpu/pkg0 [1] group 1: 300 valid, 0 missing, min 5.500000e-1, max 6.500000e-1, flags 0x00
+  2 gpu.util.3d gpu/PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_C0\0&0&0&00000000 [1] group 1: 300 valid, 0 missing, min 8.800000e-1, max 9.200000e-1, flags 0x00

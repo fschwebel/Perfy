@@ -1,0 +1,301 @@
+//! `Timeline` and `Explain` on the database of `timeline_tests`: an idle minute, two minutes of an all-core
+//! compile, an idle minute; the runs match the console's rows (`tests/golden/timeline-*.txt`).
+
+use super::*;
+use crate::analytics::tests::{Harness, T0, second};
+use perfy_testkit::check;
+use perfy_wire::codec::{from_bytes, to_bytes};
+
+const SECONDS: i64 = 240;
+
+fn scenario(name: &str) -> Harness {
+    let mut h = Harness::new(name, true);
+    for t in 0..SECONDS {
+        let busy_from = if t < 180 { 60 } else { i64::MAX };
+        h.feed(&second(t, busy_from));
+    }
+    h.stop();
+    h
+}
+
+fn at(s: i64) -> Timestamp {
+    Timestamp::from_secs(T0 + s)
+}
+
+fn request(from: i64, to: i64, per: TimelinePer, workload: Option<u8>) -> TimelineRequest {
+    TimelineRequest {
+        from: at(from),
+        to: at(to),
+        per,
+        workload,
+    }
+}
+
+fn ask(h: &Harness, req: &TimelineRequest) -> Result<TimelineReply, Refusal> {
+    timeline(
+        &h.dir.join("perfy.db"),
+        &Arc::new(SharedOpenBlock::new()),
+        req,
+    )
+}
+
+/// The runs per second are the rows of `timeline-seconds.txt`: idle 60 s, unconstrained 4 s, CPU_ALL limited
+/// 116 s (BUILD), idle 60 s; and the reply passes the wire's checks (runs in order, without overlap).
+#[test]
+fn runs_per_second_are_the_console_rows() {
+    let h = scenario("timeline-wire-seconds");
+    let reply = ask(&h, &request(0, SECONDS, TimelinePer::Second, None)).expect("timeline");
+    type Row<'a> = (i64, u32, LabelState, Option<&'a str>, Option<u8>);
+    let rows: Vec<Row> = reply
+        .runs
+        .iter()
+        .map(|r| {
+            (
+                r.from.micros_since(at(0)) / 1_000_000,
+                r.seconds,
+                r.state,
+                r.limiter.as_ref().map(Name::as_str),
+                r.workload,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (0, 60, LabelState::Idle, None, None),
+            (60, 4, LabelState::Unconstrained, None, Some(3)),
+            (64, 116, LabelState::Limited, Some("CPU_ALL"), Some(3)),
+            (180, 60, LabelState::Idle, None, None),
+        ]
+    );
+    assert_eq!(
+        reply.runs[2].reason.as_ref().map(Name::as_str),
+        Some("DOMINANT_MAX")
+    );
+    assert_eq!(reply.episodes.len(), 1);
+    assert_eq!(reply.episodes[0].resource.as_str(), "CPU_ALL");
+    assert_eq!(reply.sessions.len(), 1);
+    assert_eq!(reply.sessions[0].workload, 3);
+    assert_eq!(reply.sessions[0].limiters[0].name.as_str(), "CPU_ALL");
+    let bytes = to_bytes(&reply).expect("encodes");
+    assert_eq!(from_bytes::<TimelineReply>(&bytes), Ok(reply));
+}
+
+#[test]
+fn runs_per_minute_merge_minutes_with_the_same_main_label() {
+    let h = scenario("timeline-wire-minutes");
+    let reply = ask(&h, &request(0, SECONDS, TimelinePer::Minute, None)).expect("timeline");
+    let rows: Vec<(i64, i64, LabelState, Option<&str>)> = reply
+        .runs
+        .iter()
+        .map(|r| {
+            (
+                r.from.micros_since(at(0)) / 1_000_000,
+                r.to.micros_since(at(0)) / 1_000_000,
+                r.state,
+                r.limiter.as_ref().map(Name::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (0, 60, LabelState::Idle, None),
+            (60, 180, LabelState::Limited, Some("CPU_ALL")),
+            (180, 240, LabelState::Idle, None),
+        ]
+    );
+    to_bytes(&reply).expect("encodes");
+}
+
+#[test]
+fn a_workload_keeps_only_its_runs_episodes_and_sessions() {
+    let h = scenario("timeline-wire-workload");
+    let build = ask(&h, &request(0, SECONDS, TimelinePer::Second, Some(3))).expect("timeline");
+    assert_eq!(build.runs.len(), 2);
+    assert!(build.runs.iter().all(|r| r.workload == Some(3)));
+    let game = ask(&h, &request(0, SECONDS, TimelinePer::Second, Some(2))).expect("timeline");
+    assert!(game.runs.is_empty() && game.episodes.is_empty() && game.sessions.is_empty());
+}
+
+/// Property: for any range of the scenario, at either resolution, the runs lie in the reply's range, in order and
+/// without overlap (the reply encodes), and the labelled seconds never exceed the range.
+#[test]
+fn runs_cover_any_range_without_overlap() {
+    let h = scenario("timeline-wire-property");
+    check("timeline-wire-runs", 200, |rng, _| {
+        let from = rng.range_i64(-120, SECONDS);
+        let to = from + rng.range_i64(1, 400);
+        let per = if rng.chance(0.5) {
+            TimelinePer::Second
+        } else {
+            TimelinePer::Minute
+        };
+        let reply = ask(&h, &request(from, to, per, None)).map_err(|e| e.1)?;
+        to_bytes(&reply).map_err(|e| format!("[{from}, {to}) {per:?}: {e}"))?;
+        let seconds: u64 = reply.runs.iter().map(|r| u64::from(r.seconds)).sum();
+        let span = reply.to.micros_since(reply.from) / 1_000_000;
+        if seconds > span.unsigned_abs() {
+            return Err(format!("{seconds} s labelled in a range of {span} s"));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn ranges_beyond_their_limit_are_refused() {
+    let h = scenario("timeline-wire-limits");
+    let six_hours = MAX_SECOND_RANGE_S;
+    let e = ask(&h, &request(0, six_hours + 1, TimelinePer::Second, None)).expect_err("too long");
+    assert_eq!(e.0, ErrorCode::BadRequest);
+    ask(&h, &request(0, six_hours, TimelinePer::Second, None)).expect("six hours");
+    let e = ask(
+        &h,
+        &request(0, MAX_MINUTE_RANGE_S + 60, TimelinePer::Minute, None),
+    )
+    .expect_err("too long");
+    assert_eq!(e.0, ErrorCode::BadRequest);
+    let old = TimelineRequest {
+        from: Timestamp::from_secs(0),
+        to: Timestamp::from_secs(60),
+        per: TimelinePer::Second,
+        workload: None,
+    };
+    assert_eq!(ask(&h, &old).expect_err("1970").0, ErrorCode::BadRequest);
+}
+
+/// Explain returns the console's trace (`tests/golden/explain-compile.txt`) line by line.
+#[test]
+fn explain_returns_the_console_trace() {
+    let h = scenario("timeline-wire-explain");
+    let db = h.dir.join("perfy.db");
+    let shared = Arc::new(SharedOpenBlock::new());
+    let reply = explain(
+        &db,
+        &shared,
+        Timestamp::from_micros(at(150).micros() + 400_000),
+    )
+    .expect("explain");
+    assert_eq!(reply.at, at(150));
+    assert_eq!(reply.from, at(150 - crate::recompute::WARM_UP_SECONDS));
+    let golden = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/explain-compile.txt"),
+    )
+    .expect("golden");
+    let lines: Vec<&str> = reply.lines.iter().map(Line::as_str).collect();
+    assert_eq!(lines, golden.lines().collect::<Vec<_>>());
+    to_bytes(&reply).expect("encodes");
+    let e = explain(&db, &shared, at(SECONDS + 10)).expect_err("no data");
+    assert_eq!(e.0, ErrorCode::BadRequest);
+}
+
+/// H3-02 (BC-1056): with a workload filter, the reply names the time of the other workloads and idle time it
+/// leaves out, so it is not read as a recording gap: the BUILD filter of the scenario leaves out its two idle
+/// minutes.
+#[test]
+fn a_workload_filter_names_the_time_it_leaves_out() {
+    let h = scenario("timeline-wire-filter-note");
+    let build = ask(&h, &request(0, SECONDS, TimelinePer::Second, Some(3))).expect("timeline");
+    let notes: Vec<&str> = build.notes.iter().map(Line::as_str).collect();
+    assert_eq!(
+        notes,
+        [
+            "Only Build is shown: 2 min of other workloads or idle time in the range are left out by the filter \
+             (recorded, not gaps)"
+        ]
+    );
+    let all = ask(&h, &request(0, SECONDS, TimelinePer::Second, None)).expect("timeline");
+    assert!(all.notes.is_empty(), "{:?}", all.notes);
+}
+
+fn run(from: i64, to: i64, state: LabelState, workload: Option<u8>) -> TimelineRun {
+    TimelineRun {
+        from: at(from),
+        to: at(to),
+        seconds: u32::try_from(to - from).unwrap_or(u32::MAX),
+        state,
+        limiter: None,
+        also_on: Vec::new(),
+        workload,
+        confidence: Some(0.5),
+        reason: None,
+        tags: Vec::new(),
+    }
+}
+
+/// H3-01 (BC-1056): 5000 runs of one second (GPU and CPU limits alternating, as in a game) over 6 h are merged
+/// into at most `MAX_RUNS` runs that cover the same seconds: the newest second is covered, the labelled seconds
+/// are kept, a gap stays a gap, and the reply passes the wire's checks.
+#[test]
+fn runs_over_the_cap_are_merged_and_cover_the_whole_range() {
+    let mut runs: Vec<TimelineRun> = (0..5000)
+        .map(|s| {
+            let state = if s % 2 == 0 {
+                LabelState::Limited
+            } else {
+                LabelState::Unconstrained
+            };
+            run(s, s + 1, state, Some(2))
+        })
+        .collect();
+    // A recording gap of 100 s, then 1000 more runs.
+    runs.extend((5100..6100).map(|s| run(s, s + 1, LabelState::Limited, Some(2))));
+    let (merged, width) = coalesce(runs, at(0), SECOND_US, MAX_RUNS);
+    assert!(
+        merged.len() <= MAX_RUNS && width.is_some(),
+        "{}",
+        merged.len()
+    );
+    assert_eq!(
+        merged.last().map(|r| r.to),
+        Some(at(6100)),
+        "the newest second"
+    );
+    assert_eq!(merged.first().map(|r| r.from), Some(at(0)));
+    let seconds: u64 = merged.iter().map(|r| u64::from(r.seconds)).sum();
+    assert_eq!(seconds, 6000, "every labelled second is kept");
+    let gaps: Vec<(Timestamp, Timestamp)> = merged
+        .windows(2)
+        .filter_map(|w| match w {
+            [a, b] if a.to != b.from => Some((a.to, b.from)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gaps, [(at(5000), at(5100))], "only the recording gap");
+    let reply = TimelineReply {
+        from: at(0),
+        to: at(6100),
+        per: TimelinePer::Second,
+        workload: None,
+        runs: merged,
+        runs_left_out: 0,
+        episodes: Vec::new(),
+        episodes_left_out: 0,
+        sessions: Vec::new(),
+        sessions_left_out: 0,
+        events: Vec::new(),
+        notes: Vec::new(),
+    };
+    to_bytes(&reply).expect("the merged runs pass the wire's checks");
+}
+
+/// H3-01: within the cap nothing is merged; a merged run takes the label of its run with the most seconds and the
+/// seconds-weighted confidence.
+#[test]
+fn a_merged_run_takes_its_main_label() {
+    let runs = vec![
+        run(0, 1, LabelState::Idle, None),
+        run(1, 4, LabelState::Limited, Some(3)),
+    ];
+    let (same, width) = coalesce(runs.clone(), at(0), SECOND_US, 2);
+    assert_eq!((same, width), (runs.clone(), None));
+    let (merged, width) = coalesce(runs, at(0), SECOND_US, 1);
+    let [m] = merged.as_slice() else {
+        panic!("one run: {merged:?}");
+    };
+    assert_eq!(
+        (m.from, m.to, m.seconds, m.state, m.workload, m.confidence),
+        (at(0), at(4), 4, LabelState::Limited, Some(3), Some(0.5))
+    );
+    assert!(width.is_some());
+}

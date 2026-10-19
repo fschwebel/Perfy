@@ -1,0 +1,17 @@
+[package]
+name = "perfy-replay"
+description = "Perfy replay traces and scenario builder for tests and analytics fixtures."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+perfy-model = { path = "../perfy-model" }
+perfy-wire = { path = "../perfy-wire" }
+
+[dev-dependencies]
+perfy-testkit = { path = "../perfy-testkit" }
+
+[lints]
+workspace = true

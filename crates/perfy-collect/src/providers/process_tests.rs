@@ -1,0 +1,649 @@
+use super::*;
+use perfy_model::process::GpuUse;
+use perfy_model::time::{QpcInstant, Timestamp};
+use perfy_testkit::prop::check;
+use perfy_win::nt::{
+    PROCESS_ENTRY_SIZE, THREAD_ENTRY_SIZE, THREAD_STATE_READY, THREAD_STATE_WAITING,
+};
+
+const BASE: usize = 0x4000_0000;
+const MIB: u64 = 1 << 20;
+
+#[derive(Clone)]
+struct T {
+    tid: u64,
+    create: i64,
+    /// User + kernel time, 100 ns (all of it put in user time).
+    time: i64,
+    state: u32,
+}
+
+#[derive(Clone)]
+struct P {
+    name: &'static str,
+    pid: u64,
+    create: i64,
+    cpu: i64,
+    ws: u64,
+    private: u64,
+    read: u64,
+    write: u64,
+    handles: u32,
+    parent: u64,
+    threads: Vec<T>,
+}
+
+fn proc(name: &'static str, pid: u64) -> P {
+    P {
+        name,
+        pid,
+        create: 1_000 + pid as i64,
+        cpu: 0,
+        ws: MIB,
+        private: MIB,
+        read: 0,
+        write: 0,
+        handles: 10,
+        parent: 4,
+        threads: vec![thread(pid * 10, 0, THREAD_STATE_WAITING)],
+    }
+}
+
+fn thread(tid: u64, time: i64, state: u32) -> T {
+    T {
+        tid,
+        create: 7,
+        time,
+        state,
+    }
+}
+
+fn put(b: &mut [u8], at: usize, bytes: &[u8]) {
+    b[at..at + bytes.len()].copy_from_slice(bytes);
+}
+
+/// A class-5 buffer in the phnt x64 layout, names after the entries, as the kernel writes it.
+fn class5(procs: &[P]) -> Vec<u8> {
+    let sizes: Vec<usize> = procs
+        .iter()
+        .map(|p| PROCESS_ENTRY_SIZE + p.threads.len() * THREAD_ENTRY_SIZE)
+        .collect();
+    let names_at: usize = sizes.iter().sum();
+    let names_len: usize = procs
+        .iter()
+        .map(|p| p.name.encode_utf16().count() * 2)
+        .sum();
+    let mut b = vec![0u8; names_at + names_len];
+    let (mut at, mut name_at) = (0usize, names_at);
+    for (i, (p, size)) in procs.iter().zip(&sizes).enumerate() {
+        let next = if i + 1 == procs.len() {
+            0
+        } else {
+            *size as u32
+        };
+        put(&mut b, at, &next.to_le_bytes());
+        put(&mut b, at + 0x04, &(p.threads.len() as u32).to_le_bytes());
+        put(&mut b, at + 0x20, &p.create.to_le_bytes());
+        put(&mut b, at + 0x28, &p.cpu.to_le_bytes());
+        let name_bytes = p.name.encode_utf16().count() * 2;
+        put(&mut b, at + 0x38, &(name_bytes as u16).to_le_bytes());
+        put(&mut b, at + 0x3A, &(name_bytes as u16).to_le_bytes());
+        let ptr = if name_bytes == 0 {
+            0
+        } else {
+            (BASE + name_at) as u64
+        };
+        put(&mut b, at + 0x40, &ptr.to_le_bytes());
+        put(&mut b, at + 0x50, &p.pid.to_le_bytes());
+        put(&mut b, at + 0x58, &p.parent.to_le_bytes());
+        put(&mut b, at + 0x60, &p.handles.to_le_bytes());
+        put(&mut b, at + 0x90, &p.ws.to_le_bytes());
+        put(&mut b, at + 0xC8, &p.private.to_le_bytes());
+        put(&mut b, at + 0xE8, &p.read.to_le_bytes());
+        put(&mut b, at + 0xF0, &p.write.to_le_bytes());
+        for (j, t) in p.threads.iter().enumerate() {
+            let t_at = at + PROCESS_ENTRY_SIZE + j * THREAD_ENTRY_SIZE;
+            put(&mut b, t_at + 0x08, &t.time.to_le_bytes());
+            put(&mut b, t_at + 0x10, &t.create.to_le_bytes());
+            put(&mut b, t_at + 0x30, &t.tid.to_le_bytes());
+            put(&mut b, t_at + 0x44, &t.state.to_le_bytes());
+        }
+        for u in p.name.encode_utf16() {
+            put(&mut b, name_at, &u.to_le_bytes());
+            name_at += 2;
+        }
+        at += size;
+    }
+    b
+}
+
+fn perf(context_switches: u32, system_calls: u32) -> Option<SystemPerformance> {
+    Some(SystemPerformance {
+        context_switches,
+        system_calls,
+        available_pages: 0,
+        committed_pages: 0,
+        commit_limit_pages: 0,
+    })
+}
+
+fn tick(
+    tr: &mut Tracker,
+    procs: &[P],
+    p: Option<SystemPerformance>,
+    dt: Option<f64>,
+) -> TickValues {
+    let b = class5(procs);
+    tr.update(&ProcessSnapshot::new(&b, BASE), p, None, dt)
+        .unwrap()
+}
+
+fn written(v: &TickValues) -> FrameWriter {
+    let mut slots = Slots::new(SERIES.len());
+    fill(v, &mut slots);
+    let mut w = FrameWriter::new();
+    slots.write(&mut w, SampleFlags::SOURCE_ERROR);
+    w
+}
+
+fn entry(w: &FrameWriter, metric: &str) -> (Option<f64>, SampleFlags) {
+    let i = SERIES.iter().position(|s| s.0 == metric).unwrap();
+    let e = w.entries().iter().find(|e| e.0 == i).unwrap();
+    (e.1, e.2)
+}
+
+fn row(tr: &Tracker, pid: u64) -> &ProcessRow {
+    tr.last_tick().rows.iter().find(|r| r.pid == pid).unwrap()
+}
+
+/// The idle process, a busy compiler, the compression store and a quiet service.
+fn machine() -> Vec<P> {
+    let mut idle = proc("", 0);
+    idle.threads = vec![thread(0, 9_000_000, 2), thread(1, 9_000_000, 2)];
+    let mut cargo = proc("cargo.exe", 1200);
+    cargo.threads = vec![
+        thread(1201, 0, THREAD_STATE_READY),
+        thread(1202, 0, THREAD_STATE_READY),
+        thread(1203, 0, THREAD_STATE_WAITING),
+    ];
+    let mut mc = proc("Memory Compression", 2400);
+    mc.ws = 512 * MIB;
+    vec![idle, proc("System", 4), cargo, mc, proc("svc.exe", 900)]
+}
+
+/// `machine()` one second later: cargo's threads ran 0.95, 0.92 and 0.10 s, cargo read 4 MiB.
+fn machine_later() -> Vec<P> {
+    let mut m = machine();
+    let cargo = &mut m[2];
+    cargo.cpu = 19_700_000;
+    cargo.read = 4 * MIB;
+    cargo.threads[0].time = 9_500_000;
+    cargo.threads[1].time = 9_200_000;
+    cargo.threads[2].time = 1_000_000;
+    m
+}
+
+#[test]
+fn the_first_tick_has_counts_and_reset_rates() {
+    let mut tr = Tracker::new();
+    let v = tick(&mut tr, &machine(), perf(100, 200), None);
+    assert_eq!((v.processes, v.threads, v.handles), (4, 6, 40));
+    assert_eq!(v.ready_threads, 2);
+    let w = written(&v);
+    assert_eq!(
+        entry(&w, "mem.compressed"),
+        (Some(512.0 * MIB as f64), SampleFlags::NONE)
+    );
+    for m in [
+        "cpu.context_switches",
+        "cpu.system_calls",
+        "cpu.thread.max_busy",
+        "cpu.thread.saturated",
+    ] {
+        assert_eq!(entry(&w, m), (None, SampleFlags::RESET), "{m}");
+    }
+}
+
+#[test]
+fn the_idle_process_is_left_out_of_counts_and_threads() {
+    let mut tr = Tracker::new();
+    tick(&mut tr, &machine(), None, None);
+    let mut later = machine();
+    later[0].threads[0].time = 19_000_000;
+    let v = tick(&mut tr, &later, None, Some(1.0));
+    assert_eq!(v.processes, 4);
+    assert_eq!(v.max_thread_busy, Some(0.0));
+    assert!(tr.last_tick().rows.iter().all(|r| r.pid != 0));
+}
+
+#[test]
+fn class2_rates_use_the_interval_and_survive_a_32_bit_wrap() {
+    let mut tr = Tracker::new();
+    tick(&mut tr, &machine(), perf(u32::MAX - 9, 1_000), None);
+    let v = tick(&mut tr, &machine(), perf(10, 3_000), Some(2.0));
+    assert_eq!(v.context_switches_per_s, Some(10.0));
+    assert_eq!(v.system_calls_per_s, Some(1_000.0));
+}
+
+#[test]
+fn rates_without_class2_counters_are_reset_but_thread_metrics_stay_valid() {
+    let mut tr = Tracker::new();
+    tick(&mut tr, &machine(), None, None);
+    let v = tick(&mut tr, &machine_later(), None, Some(1.0));
+    let w = written(&v);
+    assert_eq!(
+        entry(&w, "cpu.context_switches"),
+        (None, SampleFlags::RESET)
+    );
+    assert!(entry(&w, "cpu.thread.max_busy").0.is_some());
+}
+
+#[test]
+fn the_busiest_thread_and_its_saturated_siblings_are_derived() {
+    let mut tr = Tracker::new();
+    tick(&mut tr, &machine(), None, None);
+    let v = tick(&mut tr, &machine_later(), None, Some(1.0));
+    assert_eq!(v.max_thread_busy, Some(0.95));
+    assert_eq!(v.saturated_threads, Some(2));
+    let cargo = row(&tr, 1200);
+    assert_eq!(cargo.cpu_time, Some(19_700_000));
+    assert_eq!(cargo.io_read_bytes, Some(4 * MIB));
+    assert_eq!(cargo.saturated_threads, 2);
+    assert_eq!(cargo.busiest_thread_id, Some(1201));
+    assert_eq!(&*cargo.image, "cargo.exe");
+}
+
+#[test]
+fn a_thread_fraction_above_one_is_clamped_and_flagged() {
+    let mut tr = Tracker::new();
+    tick(&mut tr, &machine(), None, None);
+    let mut later = machine();
+    later[2].threads[0].time = 10_156_250;
+    let w = written(&tick(&mut tr, &later, None, Some(1.0)));
+    assert_eq!(
+        entry(&w, "cpu.thread.max_busy"),
+        (Some(1.0), SampleFlags::CLAMPED)
+    );
+}
+
+#[test]
+fn a_reused_pid_is_a_new_instance_without_deltas() {
+    let mut tr = Tracker::new();
+    tick(&mut tr, &machine(), None, None);
+    let mut later = machine_later();
+    later[2].create += 1;
+    later[2].name = "rustc.exe";
+    tick(&mut tr, &later, None, Some(1.0));
+    let r = row(&tr, 1200);
+    assert_eq!(
+        &*r.image, "rustc.exe",
+        "the name is decoded for the new instance"
+    );
+    assert_eq!((r.cpu_time, r.io_read_bytes), (None, None));
+}
+
+#[test]
+fn a_counter_that_goes_backwards_gives_no_delta() {
+    let mut tr = Tracker::new();
+    tick(&mut tr, &machine_later(), None, None);
+    let mut earlier = machine();
+    earlier[2].private = 64 * MIB;
+    tick(&mut tr, &earlier, None, Some(1.0));
+    let r = row(&tr, 1200);
+    assert_eq!((r.cpu_time, r.io_read_bytes), (None, None));
+}
+
+#[test]
+fn resume_and_short_intervals_drop_the_baseline() {
+    let mut tr = Tracker::new();
+    tick(&mut tr, &machine(), perf(1, 1), None);
+    let v = tick(&mut tr, &machine_later(), perf(5, 5), Some(0.01));
+    assert_eq!(v.max_thread_busy, None);
+    tr.reset();
+    let v = tick(&mut tr, &machine_later(), perf(9, 9), Some(1.0));
+    assert_eq!((v.context_switches_per_s, v.max_thread_busy), (None, None));
+    assert_eq!(row(&tr, 1200).cpu_time, None);
+}
+
+#[test]
+fn compression_is_zero_when_the_store_does_not_exist() {
+    let mut tr = Tracker::new();
+    let mut m = machine();
+    m.remove(3);
+    assert_eq!(tick(&mut tr, &m, None, None).compressed_bytes, 0);
+}
+
+#[test]
+fn a_malformed_snapshot_is_an_error_and_keeps_the_baseline() {
+    let mut tr = Tracker::new();
+    tick(&mut tr, &machine(), None, None);
+    let b = class5(&machine_later());
+    let cut = &b[..PROCESS_ENTRY_SIZE * 2];
+    assert!(
+        tr.update(&ProcessSnapshot::new(cut, BASE), None, None, Some(1.0))
+            .is_err()
+    );
+    let v = tick(&mut tr, &machine_later(), None, Some(2.0));
+    assert_eq!(v.max_thread_busy, Some(0.475));
+    assert_eq!(row(&tr, 1200).cpu_time, Some(19_700_000));
+}
+
+#[test]
+fn truncated_or_corrupted_snapshots_never_panic() {
+    let b = class5(&machine_later());
+    check("process-provider-corrupt", 2_000, |rng, _| {
+        let mut tr = Tracker::new();
+        tick(&mut tr, &machine(), None, None);
+        let mut c = b.clone();
+        c.truncate(rng.below(b.len() as u64 + 1) as usize);
+        for _ in 0..rng.below(8) {
+            if !c.is_empty() {
+                let at = rng.below(c.len() as u64) as usize;
+                c[at] = rng.below(256) as u8;
+            }
+        }
+        let _ = tr.update(&ProcessSnapshot::new(&c, BASE), None, None, Some(1.0));
+        Ok(())
+    });
+}
+
+fn ranked(pid: u64, cpu: Option<i64>, private: u64, io: u64) -> ProcessRow {
+    ProcessRow {
+        pid,
+        create_time: 1,
+        parent_pid: 4,
+        image: Arc::from("x.exe"),
+        cpu_time: cpu,
+        working_set: 0,
+        private_bytes: private,
+        io_read_bytes: Some(io),
+        io_write_bytes: None,
+        threads: 1,
+        max_thread_busy: None,
+        busiest_thread_id: None,
+        saturated_threads: 0,
+        gpu: None,
+        session: None,
+        in_run: false,
+    }
+}
+
+#[test]
+fn the_top_n_union_ranks_each_resource_and_breaks_ties_by_pid() {
+    // 30 processes: CPU high for pids 0..10, private bytes high for 20..30, I/O only on pid 15.
+    let rows: Vec<ProcessRow> = (0..30u64)
+        .map(|p| {
+            let cpu = (p < 10).then_some(1_000 - p as i64);
+            let private = if p >= 20 { 1_000 + p } else { 1 };
+            ranked(p, cpu, private, if p == 15 { 9 } else { 0 })
+        })
+        .collect();
+    let keep = select_top(&rows, 8);
+    let expected: Vec<usize> = (0..8).chain([15]).chain(22..30).collect();
+    assert_eq!(keep, expected);
+    let ties: Vec<ProcessRow> = (0..12).map(|p| ranked(p, Some(5), 0, 0)).collect();
+    assert_eq!(select_top(&ties, 3), [0, 1, 2]);
+    assert!(select_top(&[ranked(1, None, 0, 0)], 8).is_empty());
+}
+
+fn gpu(util_3d: f64, util_video_codec: f64) -> Option<GpuUse> {
+    Some(GpuUse {
+        util_3d,
+        util_compute: 0.0,
+        util_video_codec,
+    })
+}
+
+#[test]
+fn gpu_users_are_ranked_as_a_fourth_resource_from_the_floor() {
+    // CPU on pids 0..8 and private bytes on 10..18 fill the first unions; pid 20 decodes video at 6 %, pid 21
+    // renders 3D at 45 %, pid 22 stays under the floor.
+    let mut rows: Vec<ProcessRow> = (0..23u64)
+        .map(|p| {
+            let cpu = (p < 8).then_some(1_000 - p as i64);
+            let private = if (10..18).contains(&p) { 1_000 + p } else { 1 };
+            ranked(p, cpu, private, 0)
+        })
+        .collect();
+    rows[20].gpu = gpu(0.0, 0.06);
+    rows[21].gpu = gpu(0.45, 0.0);
+    rows[22].gpu = gpu(GPU_RANK_MIN / 2.0, 0.0);
+    let keep = select_top(&rows, 8);
+    let expected: Vec<usize> = (0..8).chain(10..18).chain([20, 21]).collect();
+    assert_eq!(keep, expected);
+}
+
+#[test]
+fn gpu_use_is_joined_to_the_instance_of_its_pid() {
+    let mut tr = Tracker::new();
+    let mut game = proc("game.exe", 3000);
+    game.private = 2048 * MIB;
+    let procs = vec![proc("System", 4), game, proc("svc.exe", 900)];
+    let mut by_pid = ByPid::new();
+    by_pid.insert(3000, gpu(0.62, 0.0));
+    by_pid.insert(900, None);
+    let b = class5(&procs);
+    tr.update(&ProcessSnapshot::new(&b, BASE), None, Some(&by_pid), None)
+        .unwrap();
+    assert_eq!(row(&tr, 3000).gpu, gpu(0.62, 0.0));
+    assert_eq!(
+        row(&tr, 900).gpu,
+        None,
+        "instances without a valid value yet"
+    );
+    assert_eq!(
+        row(&tr, 4).gpu,
+        gpu(0.0, 0.0),
+        "no engine instance: no GPU use"
+    );
+    tick(&mut tr, &procs, None, Some(1.0));
+    assert!(
+        tr.last_tick().rows.iter().all(|r| r.gpu.is_none()),
+        "without a collection, no GPU value"
+    );
+}
+
+/// LUI-24: the rows and the "other" bucket of a tick add up to that tick's `proc.count` (the idle process in
+/// neither), so a reader that takes both from one tick can show a split that adds up.
+#[test]
+fn the_rows_and_the_other_bucket_add_up_to_the_process_count() {
+    let mut procs = machine();
+    for pid in 0..40u64 {
+        let mut p = proc("w.exe", 3000 + pid);
+        p.private = (pid + 1) * MIB;
+        procs.push(p);
+    }
+    let mut tr = Tracker::new();
+    let v = tick(&mut tr, &procs, None, None);
+    let t = tr.last_tick();
+    assert_eq!(
+        (t.rows.len() as u32 + t.other.processes, v.processes),
+        (44, 44)
+    );
+}
+
+#[test]
+fn processes_outside_the_union_go_to_the_other_bucket() {
+    let mut procs = vec![proc("System", 4)];
+    for pid in 0..12u64 {
+        let mut p = proc("w.exe", 100 + pid);
+        p.private = (pid + 1) * MIB;
+        procs.push(p);
+    }
+    let mut tr = Tracker::new();
+    tick(&mut tr, &procs, None, None);
+    let t = tr.last_tick();
+    assert_eq!(t.rows.len(), TOP_N);
+    assert_eq!(t.other.processes, 5);
+    assert_eq!(t.other.private_bytes, (1 + 1 + 2 + 3 + 4) * MIB);
+}
+
+#[test]
+fn series_are_system_wide_and_compression_is_on_mem() {
+    let s = describe_series().unwrap();
+    assert_eq!(s.len(), SERIES.len());
+    assert!(s.iter().all(|d| d.key.source.as_str() == SOURCE));
+    let compressed = &s[S_COMPRESSED];
+    assert_eq!(compressed.key.metric.as_str(), "mem.compressed");
+    assert_eq!(compressed.key.entity, EntityKey::memory());
+    assert_eq!(compressed.unit, Unit::Byte);
+    assert!(
+        s[..S_COMPRESSED]
+            .iter()
+            .all(|d| d.key.entity == EntityKey::system())
+    );
+}
+
+// --- os tests: hold on any Windows 11 PC ------------------------------------------------------------------------
+
+fn ctx() -> TickCtx {
+    TickCtx {
+        tick: Timestamp::from_secs(1),
+        qpc: QpcInstant(0),
+        qpc_frequency: 10_000_000,
+    }
+}
+
+#[test]
+fn os_sampling_twice_gives_counts_then_rates() {
+    let mut p = match ProcessProvider::new() {
+        Ok(p) => p,
+        Err(ProviderError::Unavailable { reason, .. }) => {
+            assert_eq!(reason, ReasonCode::OsBuildNotAllowed);
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let mut w = FrameWriter::new();
+    p.sample(&ctx(), &mut w).unwrap();
+    assert_eq!(w.entries().len(), SERIES.len());
+    assert_eq!(
+        entry(&w, "cpu.context_switches"),
+        (None, SampleFlags::RESET)
+    );
+    assert!(entry(&w, "proc.count").0.unwrap() > 50.0);
+    assert!(entry(&w, "proc.threads").0.unwrap() > entry(&w, "proc.count").0.unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    w.clear();
+    p.sample(&ctx(), &mut w).unwrap();
+    assert!(entry(&w, "cpu.context_switches").0.unwrap() > 0.0);
+    assert!(entry(&w, "cpu.system_calls").0.unwrap() > 0.0);
+    let busy = entry(&w, "cpu.thread.max_busy").0.unwrap();
+    assert!((0.0..=1.0).contains(&busy));
+    let t = p.last_tick();
+    assert!(!t.rows.is_empty() && t.rows.len() <= perfy_model::process::MAX_ROWS);
+    assert!(
+        t.rows.iter().any(|r| r.gpu.is_some()) || p.gpu.is_none(),
+        "the second sample carries GPU use when the counter opened"
+    );
+    assert!(
+        t.rows.iter().all(|r| !r.image.contains('\\')),
+        "image names only, no paths"
+    );
+    assert_eq!(
+        Some(f64::from(t.rows.len() as u32 + t.other.processes)),
+        entry(&w, "proc.count").0,
+        "LUI-24: the rows and the other bucket of a tick add up to its process count"
+    );
+    assert_eq!(
+        w.processes(),
+        Some(t),
+        "the rows are handed to the runtime with the values"
+    );
+}
+
+#[test]
+fn os_resume_makes_the_next_rates_invalid() {
+    let Ok(mut p) = ProcessProvider::new() else {
+        return;
+    };
+    let mut w = FrameWriter::new();
+    p.sample(&ctx(), &mut w).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    p.on_event(&RuntimeEvent::Resume);
+    w.clear();
+    p.sample(&ctx(), &mut w).unwrap();
+    assert_eq!(entry(&w, "cpu.thread.max_busy"), (None, SampleFlags::RESET));
+}
+
+/// Prints the cost of the snapshot and of the derivation (run with `--no-capture`, in release for budget numbers).
+#[test]
+fn os_sample_cost_is_reported() {
+    let Ok(mut reader) = ProcessReader::new() else {
+        return;
+    };
+    let mut tr = Tracker::new();
+    let (mut query, mut derive) = (Vec::new(), Vec::new());
+    let mut last = None;
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let t0 = Instant::now();
+        let snap = reader.snapshot().unwrap();
+        let t1 = Instant::now();
+        let dt = last.map(|l: Instant| t1.duration_since(l).as_secs_f64());
+        tr.update(&snap, None, None, dt).unwrap();
+        last = Some(t1);
+        query.push(t1 - t0);
+        derive.push(t1.elapsed());
+    }
+    query.sort();
+    derive.sort();
+    eprintln!(
+        "process snapshot: median {:?}, max {:?}; derivation: median {:?}, max {:?}",
+        query[query.len() / 2],
+        query[query.len() - 1],
+        derive[derive.len() / 2],
+        derive[derive.len() - 1]
+    );
+    // The GPU Engine query of M8.12: collection, array read and aggregation per PID.
+    if let Some(mut gpu) = ProcessGpu::new() {
+        let mut cost = Vec::new();
+        let mut pids = 0;
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let t0 = Instant::now();
+            pids = gpu.sample().map_or(0, |m| m.len());
+            cost.push(t0.elapsed());
+        }
+        cost.sort();
+        eprintln!(
+            "GPU Engine per process: median {:?}, max {:?}, {pids} PIDs",
+            cost[cost.len() / 2],
+            cost[cost.len() - 1]
+        );
+    }
+}
+
+/// DEC-99 item 4: the kept rows of a `perfy run` root's tree are marked over the whole snapshot (cargo, the root,
+/// and rustc, its child), an unrelated process is not, and only a root whose process exists is live.
+#[test]
+fn the_rows_of_an_open_run_tree_are_marked() {
+    let mut m = machine();
+    let mut rustc = proc("rustc.exe", 1300);
+    rustc.parent = 1200;
+    m.push(rustc);
+    let mut reused = proc("late.exe", 1400);
+    // Its parent PID is the root's, but it was created before the root: another process had that PID.
+    reused.parent = 1200;
+    reused.create = 10;
+    m.push(reused);
+    let cargo = (1200, 1_000 + 1200);
+    let mut tr = Tracker::new();
+    tr.set_runs(vec![cargo, (77, 1)]);
+    tick(&mut tr, &m, None, None);
+    let marked: Vec<u64> = tr
+        .last_tick()
+        .rows
+        .iter()
+        .filter(|r| r.in_run)
+        .map(|r| r.pid)
+        .collect();
+    assert_eq!(marked, [1200, 1300]);
+    assert_eq!(tr.live_runs(), [cargo], "the root of PID 77 does not exist");
+    tr.set_runs(Vec::new());
+    tick(&mut tr, &m, None, None);
+    assert!(
+        tr.last_tick().rows.iter().all(|r| !r.in_run),
+        "the run closed"
+    );
+}

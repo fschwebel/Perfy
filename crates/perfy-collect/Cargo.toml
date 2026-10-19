@@ -1,0 +1,35 @@
+[package]
+name = "perfy-collect"
+description = "Perfy collector runtime: provider trait, lanes, scheduler and native providers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# A stand-in for PresentMon in the frame-timing tests (std only). Every workspace build builds it, but it is never
+# shipped or started in production: `cargo xtask msi` packages only the executables of `xtask/src/msi.rs` PAYLOAD
+# (perfy-msi-lint compares every packed file with that release build), and `PinnedLauncher` starts only the file
+# whose SHA-256 and signer match `frametiming::pin` (SG4-F27).
+[[bin]]
+name = "perfy-fake-presentmon"
+path = "tests/support/fake_presentmon.rs"
+test = false
+bench = false
+doc = false
+
+[features]
+# The fault battery's provider (`fault`, docs/dev/testing.md section 18) for test binaries outside this crate:
+# enabled only from perfy-collector's [dev-dependencies] entry, so no shipped build compiles it (R28-F01; the
+# graph step of `cargo xtask check` fails if a shipped tree resolves it). Refused in release builds.
+fault-battery = []
+
+[dependencies]
+perfy-model = { path = "../perfy-model" }
+perfy-win = { path = "../perfy-win" }
+perfy-replay = { path = "../perfy-replay" }
+
+[dev-dependencies]
+perfy-testkit = { path = "../perfy-testkit" }
+
+[lints]
+workspace = true

@@ -1,0 +1,2115 @@
+//! The day-0 rules D1-D8 (advisor.md §3; D9 is in `slots`, D10 in `oemtool`, D11 in `ssd`, D12-D14 in `cpu_rules`)
+//! over one inventory snapshot, summary telemetry and the platform facts. Each rule returns one item; a rule never fires without the evidence it cites.
+
+use super::boards;
+use super::cpus::{self, CpuMatch, CpuVendor, MicrocodeGroup, VCache};
+use super::date::{Date, utc_text};
+use super::facts::{CURRENT_DAYS, Fact, PlatformFacts};
+use super::inputs::{ChangeEvent, DiskProtocol, LinkKind, SocVoltageSummary, Telemetry};
+use super::oem::{self, OemMatch, OemSystem, Vendor};
+use super::part::{self, Profile};
+use super::value::{self, gib_text, grouped};
+use super::watch;
+use super::workload_rules::VM_AT_CAP_SECONDS;
+use super::{Check, Evidence, Item, RuleId, Severity, Source, State, plural};
+use crate::label::ConfidenceClass;
+use perfy_model::inventory::Snapshot;
+use perfy_model::time::Timestamp;
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+/// D3: without `gpu.<i>.kind`, the adapter with the most dedicated VRAM is taken as the discrete GPU when it
+/// has at least this much (integrated adapters carve out less) [P].
+pub const DISCRETE_VRAM_MIN: u64 = 4 * GIB;
+/// D3: the legacy BAR size that means Resizable BAR is off.
+pub const LEGACY_BAR: u64 = 256 * MIB;
+/// D4: seconds with commit ≥ 90 % of the limit before the rule fires [P].
+pub const COMMIT_HIGH_MIN_SECONDS: u64 = 60;
+/// D4: seconds of memory data needed to conclude "no commit pressure" [P].
+pub const COMMIT_COVERAGE_MIN_SECONDS: u64 = 3600;
+/// D4: smallest fixed pagefile advised [P].
+pub const PAGEFILE_MIN: u64 = 4 * GIB;
+/// D7: `wifi_degraded` episodes before wired advice [P].
+pub const WIFI_DEGRADED_MIN_EPISODES: u32 = 3;
+/// The Balanced power scheme (`SCHEME_BALANCED`).
+pub(super) const BALANCED_GUID: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+
+/// Read access to the snapshot (absent: every key is missing).
+#[derive(Clone, Copy)]
+pub struct Inv<'a>(pub Option<&'a Snapshot>);
+
+impl<'a> Inv<'a> {
+    pub fn get(&self, key: &str) -> Option<&'a str> {
+        self.0.and_then(|s| s.get(key))
+    }
+
+    /// The keys starting with `prefix`, in key order.
+    pub fn keys_with_prefix(&self, prefix: &str) -> Vec<&'a str> {
+        self.0.map_or_else(Vec::new, |s| {
+            s.items()
+                .iter()
+                .filter(|i| i.key.starts_with(prefix))
+                .map(|i| i.key.as_str())
+                .collect()
+        })
+    }
+
+    /// The index segments of `<prefix>.<index>.<name>` keys, as written, in numeric order.
+    pub fn indices(&self, prefix: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let Some(s) = self.0 else {
+            return out;
+        };
+        let head = format!("{prefix}.");
+        for item in s.items() {
+            let Some(rest) = item.key.strip_prefix(&head) else {
+                continue;
+            };
+            let Some((index, _)) = rest.split_once('.') else {
+                continue;
+            };
+            if value::count(index).is_some() && !out.iter().any(|i| i == index) {
+                out.push(index.to_owned());
+            }
+        }
+        out.sort_by_key(|i| (value::count(i), i.clone()));
+        out
+    }
+}
+
+/// Collects the evidence of a key when it is present, and its name when it is missing.
+pub(super) struct Gather<'a> {
+    inv: Inv<'a>,
+    pub(super) evidence: Vec<Evidence>,
+    pub(super) missing: Vec<String>,
+}
+
+impl<'a> Gather<'a> {
+    pub(super) fn new(inv: Inv<'a>) -> Gather<'a> {
+        Gather {
+            inv,
+            evidence: Vec::new(),
+            missing: Vec::new(),
+        }
+    }
+
+    /// The value of `key`, recorded as evidence; recorded as missing when absent.
+    /// The value of `key`, not recorded as evidence.
+    pub(super) fn inv_get(&self, key: &str) -> Option<&'a str> {
+        self.inv.get(key)
+    }
+
+    pub(super) fn need(&mut self, key: &str) -> Option<&'a str> {
+        let v = self.inv.get(key);
+        match v {
+            Some(v) => self.evidence.push(Evidence::inventory(key, v)),
+            None => self.missing.push(format!("inventory {key}")),
+        }
+        v
+    }
+
+    /// The value of `key`, recorded as evidence when present (not needed).
+    pub(super) fn note(&mut self, key: &str) -> Option<&'a str> {
+        let v = self.inv.get(key);
+        if let Some(v) = v {
+            self.evidence.push(Evidence::inventory(key, v));
+        }
+        v
+    }
+
+    pub(super) fn finish(self, mut item: Item) -> Item {
+        // LC-06: a fact the user can change in Windows is only as current as the reading, so the item says when the
+        // inventory was taken.
+        let taken = self.inv.0.filter(|_| {
+            self.evidence.iter().any(|e| {
+                matches!(&e.source, Source::Inventory(k) if perfy_model::inventory::is_volatile(k))
+            })
+        });
+        item.evidence.extend(self.evidence);
+        if let Some(snapshot) = taken {
+            item.evidence.push(Evidence::derived(
+                "inventory taken",
+                super::date::utc_minute_text(snapshot.taken_at),
+            ));
+        }
+        item.missing.extend(self.missing);
+        item
+    }
+}
+
+/// The note of an item that concludes although some of its inputs were not read (H1-16, advisor.md §12.7): the inputs
+/// stay in the missing-input list, which names their keys.
+pub(super) const NOT_READ: &str = "Some details were not read (listed under Missing inputs); the advice above does not depend on them.";
+
+fn confidence_of(caveats: bool) -> ConfidenceClass {
+    if caveats {
+        ConfidenceClass::Medium
+    } else {
+        ConfidenceClass::High
+    }
+}
+
+/// The vendor of the processor: `cpu.vendor` when written (cpu-support.md §5.2; another vendor gives `None`), else
+/// the words of `cpu.name`.
+pub(super) fn cpu_vendor(inv: Inv<'_>) -> Option<CpuVendor> {
+    match inv.get("cpu.vendor").map(str::trim) {
+        Some("AuthenticAMD") => Some(CpuVendor::Amd),
+        Some("GenuineIntel") => Some(CpuVendor::Intel),
+        Some(_) => None,
+        None => inv.get("cpu.name").and_then(cpus::name_vendor),
+    }
+}
+
+/// The row of the CPU facts table for `cpu.name`; `None` when `cpu.vendor` names another vendor than the row's.
+pub(super) fn cpu_row(inv: Inv<'_>) -> Option<CpuMatch> {
+    let m = cpus::find(inv.get("cpu.name")?)?;
+    match inv.get("cpu.vendor") {
+        Some(_) if cpu_vendor(inv) != Some(m.spec.vendor) => None,
+        _ => Some(m),
+    }
+}
+
+// --- D1 BIOS update ---------------------------------------------------------------------------------------
+
+pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
+    let mut g = Gather::new(inv);
+    g.note("bios.version");
+    let date = g.need("bios.date").and_then(Date::parse);
+    let board = g.need("board.product");
+    let micro = g.need("cpu.microcode").and_then(value::hex);
+    let mut notes = Vec::new();
+    let mut caveats = false;
+    if let Some(d) = date {
+        g.evidence.push(Evidence::derived(
+            "BIOS age",
+            format!("{} days on {today}", today.days_since(d)),
+        ));
+    } else if inv.get("bios.date").is_some() {
+        g.missing.push("a parsable inventory bios.date".to_owned());
+    }
+    // BIOS and microcode facts are lower bounds (DEC-113): "at least this release existed on the as-of date".
+    // An installed version below one is outdated whatever the fact's age; only "current" needs a fact at most
+    // CURRENT_DAYS old. A Dell, HP or Lenovo system is matched by its system key in the OEM facts, any other
+    // machine by its board product.
+    let oem_match = oem::find(&facts.oem, |k| inv.get(k));
+    let fact = bios_fact(&mut g, oem_match, board, facts, today);
+    let subject = fact.as_ref().map_or("board", |f| f.subject);
+    let mut bios_unconfirmed = None;
+    let mut bios_current_as_of = None;
+    let bios_behind = match (date, fact) {
+        (Some(d), Some(f)) => {
+            caveats |= f.caveat;
+            let lower_bound = Evidence::fact(
+                &format!("BIOS release known for this {}", f.subject),
+                format!(
+                    "at least {} dated {} existed on {}; a newer one may exist ({})",
+                    f.version, f.date, f.as_of, f.source
+                ),
+            );
+            if f.listed_installed {
+                g.evidence.push(Evidence::derived(
+                    "installed BIOS",
+                    format!("bios.version shows the listed release {}", f.version),
+                ));
+            }
+            if d < f.date && !f.listed_installed {
+                g.evidence.push(lower_bound);
+                Some(true)
+            } else if f.confirms_current {
+                g.evidence.push(Evidence::fact(
+                    &format!("newest BIOS for this {}", f.subject),
+                    format!(
+                        "{} dated {}, current as of {} ({})",
+                        f.version, f.date, f.as_of, f.source
+                    ),
+                ));
+                bios_current_as_of = Some(f.as_of);
+                Some(false)
+            } else {
+                g.evidence.push(lower_bound);
+                g.missing.push(format!(
+                    "a BIOS fact for this {} at most {CURRENT_DAYS} days old (the facts file's is {} days old)",
+                    f.subject,
+                    today.days_since(f.as_of)
+                ));
+                bios_unconfirmed = Some(f.as_of);
+                None
+            }
+        }
+        _ => None,
+    };
+    // CS-C2, CS-D6: an Intel 13th or 14th generation desktop model is compared with Intel's 2024 fix (compiled in,
+    // a lower bound like the facts file's AMD fixes, unverified until a facts review: Info, not Warning).
+    let intel_group = intel_microcode_group(&mut g, inv, &mut notes);
+    let mut intel_found = None;
+    let micro_behind = match (micro, intel_group) {
+        (Some(m), Some(group)) => {
+            let f = group.fix();
+            caveats |= f.caveat.is_some();
+            g.evidence.push(Evidence::fact(
+                "first fixed microcode for this CPU",
+                format!(
+                    "0x{:08X}, {} ({})",
+                    f.value.revision,
+                    f.value.advisory,
+                    f.lower_bound_provenance()
+                ),
+            ));
+            if m < f.value.revision {
+                intel_found = Some(format!(
+                    "the processor runs microcode 0x{m:X}, older than 0x{:X}, the revision Intel released for 13th \
+                     and 14th generation desktop processors to stop a voltage increase that can make them unstable \
+                     over time",
+                    f.value.revision
+                ));
+                Some(true)
+            } else if f.confirms_current_on(today) {
+                Some(false)
+            } else {
+                notes.push(format!(
+                    "The microcode includes {}, but the microcode fact is {} days old: a later advisory may \
+                     need a newer revision.",
+                    f.value.advisory,
+                    today.days_since(f.as_of)
+                ));
+                None
+            }
+        }
+        (Some(m), None) => match facts.microcode.iter().find(|f| f.value.comparable(m)) {
+            Some(f) => {
+                caveats |= f.caveat.is_some();
+                g.evidence.push(Evidence::fact(
+                    "first fixed microcode for this CPU",
+                    format!(
+                        "0x{:08X}, {} ({})",
+                        f.value.revision,
+                        f.value.advisory,
+                        f.lower_bound_provenance()
+                    ),
+                ));
+                if m < f.value.revision {
+                    Some(true)
+                } else if f.confirms_current_on(today) {
+                    Some(false)
+                } else {
+                    notes.push(format!(
+                        "The microcode includes the {} fix, but the microcode fact is {} days old: a later \
+                          advisory may need a newer revision.",
+                        f.value.advisory,
+                        today.days_since(f.as_of)
+                    ));
+                    None
+                }
+            }
+            None => {
+                notes.push(if cpu_vendor(inv) == Some(CpuVendor::Intel) {
+                    "No microcode fact covers this CPU: Intel's 2024 fix concerns 13th and 14th generation \
+                     desktop processors."
+                        .to_owned()
+                } else {
+                    "No microcode fact covers this CPU's family, model and stepping.".to_owned()
+                });
+                None
+            }
+        },
+        (None, _) => {
+            if inv.get("cpu.microcode").is_some() {
+                g.missing
+                    .push("a parsable inventory cpu.microcode".to_owned());
+            }
+            None
+        }
+    };
+    let mut item = Item::new(RuleId::D1, Check::DayZero, State::InsufficientEvidence, "");
+    if bios_behind == Some(true) || micro_behind == Some(true) {
+        let mut found = Vec::new();
+        if bios_behind == Some(true) {
+            found.push("the BIOS is older than a release known in the facts file".to_owned());
+        }
+        if micro_behind == Some(true) {
+            found.push(intel_found.clone().unwrap_or_else(|| {
+                "the running microcode is below the first fixed revision".to_owned()
+            }));
+        }
+        item.state = State::Advised;
+        item.severity = match (micro_behind, &intel_found) {
+            (Some(true), Some(_)) if !cpus::INTEL_FACTS_CONFIRMED => Severity::Info,
+            (Some(true), _) => Severity::Warning,
+            _ => Severity::Info,
+        };
+        let intel = cpu_vendor(inv) == Some(CpuVendor::Intel);
+        item.confidence = Some(confidence_of(caveats));
+        item.summary = format!("Update the BIOS: {}.", found.join(", and "));
+        item.actions = vec![
+            confirm_action(oem_match, subject),
+            "Before flashing, keep the BitLocker recovery key at hand and suspend BitLocker for one reboot \
+             (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell)."
+                .to_owned(),
+            if intel {
+                "Flash the BIOS. The flash may reset the firmware TPM (Intel PTT): the Windows Hello PIN may need \
+                 to be set up again."
+            } else {
+                "Flash the BIOS. The flash may reset the AMD fTPM: the Windows Hello PIN may need to be set up again."
+            }
+            .to_owned(),
+            if intel {
+                "The flash loads BIOS defaults: re-enable XMP (see Memory profile), Re-Size BAR (see Resizable \
+                 BAR) and Intel VT-x, which WSL2 and VBS/HVCI need, and restore the fan curves."
+            } else {
+                "The flash loads BIOS defaults: re-enable EXPO (see Memory profile), Re-Size BAR (see Smart Access \
+                 Memory) and SVM Mode (needed by WSL2 and VBS/HVCI), and restore the fan curves."
+            }
+            .to_owned(),
+        ];
+        notes.push(
+            "After the reboot Perfy compares the BIOS and microcode, VBS and HVCI, the GPU BAR size and the \
+             configured memory speed with their values before the flash, and says what the flash reset."
+                .to_owned(),
+        );
+        if inv.keys_with_prefix("bitlocker.").is_empty() {
+            notes.push(
+                "The BitLocker state is not in the inventory: follow the BitLocker step if a volume is protected."
+                    .to_owned(),
+            );
+        }
+        if !g.missing.is_empty() {
+            notes.push(NOT_READ.to_owned());
+        }
+    } else if let Some(as_of) = bios_current_as_of {
+        item.state = State::Ok;
+        item.confidence = Some(confidence_of(caveats));
+        item.summary = format!(
+            "The BIOS is not older than the newest release in the facts file: current as of {as_of}."
+        );
+        if !g.missing.is_empty() {
+            notes.push(NOT_READ.to_owned());
+        }
+    } else if let Some(as_of) = bios_unconfirmed {
+        item.summary = format!(
+            "The BIOS is at least as new as the release known on {as_of}, but that fact is older than \
+              {CURRENT_DAYS} days: Perfy cannot confirm it is current."
+        );
+        item.actions = vec![check_action(oem_match, subject)];
+    } else {
+        item.summary = "The BIOS and microcode cannot be compared with known releases.".to_owned();
+    }
+    for key in inv.keys_with_prefix("bitlocker.") {
+        g.note(key);
+    }
+    item.notes = notes;
+    g.finish(item)
+}
+
+/// The Intel microcode group of the processor (cpu-support.md §7.2 D1): its CPU facts row names one, and
+/// `cpu.model`, when written, is one of the group's CPUID models. The row and the model are recorded as evidence;
+/// a model outside the group is told in a note. `None` for every other processor (AMD among them, unchanged).
+fn intel_microcode_group(
+    g: &mut Gather<'_>,
+    inv: Inv<'_>,
+    notes: &mut Vec<String>,
+) -> Option<MicrocodeGroup> {
+    let m = cpu_row(inv)?;
+    let group = m.spec.microcode?;
+    g.note("cpu.vendor");
+    g.evidence
+        .push(Evidence::fact("CPU facts table", m.summary()));
+    if let Some(model) = g.note("cpu.model") {
+        match value::hex(model) {
+            Some(v) if group.models().contains(&v) => {}
+            Some(v) => {
+                notes.push(format!(
+                    "The processor's CPUID model 0x{v:X} is not one of the models of Intel's 2024 microcode fix: \
+                     no microcode fact applies."
+                ));
+                return None;
+            }
+            None => g.missing.push("a parsable inventory cpu.model".to_owned()),
+        }
+    }
+    Some(group)
+}
+
+/// The BIOS fact D1 compares the installed BIOS with: an OEM system's (DEC-113) or a board's.
+struct BiosFact<'f> {
+    /// "system" or "board", for the evidence and missing-input texts.
+    subject: &'static str,
+    version: &'f str,
+    date: Date,
+    as_of: Date,
+    /// The fact's source and caveat.
+    source: String,
+    caveat: bool,
+    /// The fact is at most CURRENT_DAYS old on the day of the advice.
+    confirms_current: bool,
+    /// The inventory `bios.version` is the listed release itself: a vendor's listed date can be later than the
+    /// build date SMBIOS reports for the same release (ASUS release dates, OEM package dates).
+    listed_installed: bool,
+}
+
+/// The BIOS fact for the inventory, with the OEM system named as evidence; `None`, with the missing fact
+/// recorded, when there is none.
+fn bios_fact<'f>(
+    g: &mut Gather<'_>,
+    oem_match: OemMatch<'f>,
+    board: Option<&str>,
+    facts: &'f PlatformFacts,
+    today: Date,
+) -> Option<BiosFact<'f>> {
+    match oem_match {
+        OemMatch::NotOem => {
+            let b = board?;
+            let manufacturer = g.note("board.manufacturer");
+            let installed = g.inv_get("bios.version");
+            let id = boards::BoardId {
+                manufacturer,
+                product: b,
+                bios_version: installed,
+            };
+            let Some((f, via)) = boards::find_bios(&facts.bios, &id) else {
+                g.missing.push(
+                    "fact newest BIOS for this board (no fact for this board in the facts file)"
+                        .to_owned(),
+                );
+                return None;
+            };
+            if let boards::Via::MsCodeAndLine { line } = via {
+                g.evidence.push(Evidence::fact(
+                    "board",
+                    format!(
+                        "matched by MS code and BIOS line {}.x to {} {}, as of {}",
+                        char::from(line),
+                        f.value.vendor.name(),
+                        f.value.board,
+                        f.as_of
+                    ),
+                ));
+            }
+            Some(BiosFact {
+                subject: "board",
+                version: &f.value.version,
+                date: f.value.date,
+                as_of: f.as_of,
+                source: f.source_and_caveat(),
+                caveat: f.caveat.is_some(),
+                confirms_current: f.confirms_current_on(today),
+                listed_installed: installed
+                    .is_some_and(|v| f.value.vendor.is_listed_release(v, &f.value.version)),
+            })
+        }
+        OemMatch::Unknown { vendor } => {
+            note_oem_keys(g, vendor);
+            g.missing.push(format!(
+                "fact newest BIOS for this {} system (its {} is not in the facts file)",
+                vendor.name(),
+                vendor.key_source()
+            ));
+            None
+        }
+        OemMatch::Found(f) => {
+            note_oem_keys(g, f.value.vendor);
+            g.evidence
+                .push(Evidence::fact("OEM system", oem_system_text(f)));
+            let Some(bios) = &f.value.bios else {
+                g.missing.push(format!(
+                    "a single newest BIOS for this system (the {} catalog lists none for {})",
+                    f.value.vendor.name(),
+                    f.value.key
+                ));
+                return None;
+            };
+            let installed = g.inv_get("bios.version");
+            Some(BiosFact {
+                subject: "system",
+                version: &bios.version,
+                date: bios.date,
+                as_of: f.as_of,
+                source: f.source_and_caveat(),
+                caveat: f.caveat.is_some(),
+                confirms_current: f.confirms_current_on(today),
+                listed_installed: installed.is_some_and(|v| f.value.is_installed(v)),
+            })
+        }
+    }
+}
+
+/// Records the system manufacturer and the vendor's key as evidence (`board.product` is already recorded).
+fn note_oem_keys(g: &mut Gather<'_>, vendor: Vendor) {
+    g.note("system.manufacturer");
+    if vendor.key_source() != "board.product" {
+        g.note(vendor.key_source());
+    }
+}
+
+/// "HP 8870: HP ZBook Fury 15 G8, as of 2026-10-06".
+fn oem_system_text(f: &Fact<OemSystem>) -> String {
+    format!(
+        "{} {}: {}, as of {}",
+        f.value.vendor.name(),
+        f.value.key,
+        f.value.model,
+        f.as_of
+    )
+}
+
+fn oem_vendor(m: OemMatch<'_>) -> Option<Vendor> {
+    match m {
+        OemMatch::NotOem => None,
+        OemMatch::Unknown { vendor } => Some(vendor),
+        OemMatch::Found(f) => Some(f.value.vendor),
+    }
+}
+
+/// The first D1 action: where to confirm the newest BIOS.
+fn confirm_action(m: OemMatch<'_>, subject: &str) -> String {
+    match oem_vendor(m) {
+        Some(v) if subject == "system" => format!(
+            "Confirm the newest BIOS for this system with {} or on {}'s support page (Perfy has no network \
+             access; the facts file can be outdated).",
+            v.update_tool(),
+            v.name()
+        ),
+        _ => "Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network \
+              access; the facts file can be outdated)."
+            .to_owned(),
+    }
+}
+
+/// The action when a current BIOS cannot be confirmed.
+fn check_action(m: OemMatch<'_>, subject: &str) -> String {
+    match oem_vendor(m) {
+        Some(v) if subject == "system" => format!(
+            "Check for a newer BIOS with {} or on {}'s support page (Perfy has no network access).",
+            v.update_tool(),
+            v.name()
+        ),
+        _ => {
+            "Check the board vendor's support page for a newer BIOS (Perfy has no network access)."
+                .to_owned()
+        }
+    }
+}
+
+// --- D2 memory profile ------------------------------------------------------------------------------------
+
+/// D2 over the inventory; `telemetry` gives the SoC voltage summary, whether the System log is read (the stability
+/// watch, H1-08) and whether local language models ran (H1-22).
+pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetry) -> Item {
+    let soc = telemetry.soc_voltage.as_ref();
+    let intel = cpu_vendor(inv) == Some(CpuVendor::Intel);
+    let log_read = telemetry.system_log.is_some();
+    let llm = telemetry.workload_use.map(|u| u.ai_seconds > 0);
+    let mut g = Gather::new(inv);
+    let dimms: Vec<String> = inv
+        .indices("memory")
+        .into_iter()
+        .filter(|i| {
+            inv.get(&format!("memory.{i}.part_number")).is_some()
+                || inv.get(&format!("memory.{i}.configured_speed")).is_some()
+        })
+        .collect();
+    let mut item = Item::new(RuleId::D2, Check::DayZero, State::InsufficientEvidence, "");
+    if dimms.is_empty() {
+        g.missing
+            .push("inventory memory.<i>.part_number".to_owned());
+        g.missing
+            .push("inventory memory.<i>.configured_speed".to_owned());
+        item.summary = "No memory module is in the inventory.".to_owned();
+        return g.finish(item);
+    }
+    let mut parts = Vec::new();
+    let mut speeds = Vec::new();
+    for i in &dimms {
+        let pn_key = format!("memory.{i}.part_number");
+        let pn = g.need(&pn_key);
+        let size = g.note(&format!("memory.{i}.size")).and_then(value::bytes);
+        let configured = g
+            .need(&format!("memory.{i}.configured_speed"))
+            .and_then(value::mts);
+        g.note(&format!("memory.{i}.speed"));
+        g.note(&format!("memory.{i}.configured_voltage"));
+        if let Some(c) = configured {
+            speeds.push(c);
+        } else if inv.get(&format!("memory.{i}.configured_speed")).is_some() {
+            g.missing
+                .push(format!("a parsable inventory memory.{i}.configured_speed"));
+        }
+        let Some(pn) = pn else { continue };
+        match part::decode(pn) {
+            None => g.missing.push(format!(
+                "the rated profile of {pn_key}: the part number is not in the decoder tables"
+            )),
+            Some(p) => {
+                let gib = p.module_gb.map(|gb| u64::from(gb).saturating_mul(GIB));
+                if let (Some(want), Some(have)) = (gib, size)
+                    && want != have
+                {
+                    g.missing.push(format!(
+                        "the rated profile of {pn_key}: the decoded module size ({} GB) differs from \
+                         memory.{i}.size",
+                        p.module_gb.unwrap_or_default()
+                    ));
+                    continue;
+                }
+                g.evidence.push(Evidence::derived(
+                    &format!("decoded {pn_key}"),
+                    p.to_string(),
+                ));
+                parts.push(p);
+            }
+        }
+    }
+    if !g.missing.is_empty() || parts.len() != dimms.len() || speeds.len() != dimms.len() {
+        item.summary = "The rated memory profile or the configured speed is not known.".to_owned();
+        return g.finish(item);
+    }
+    let rated = parts.iter().map(|p| p.rated_mts).min().unwrap_or_default();
+    let configured = speeds.iter().copied().min().unwrap_or_default();
+    let profile = parts.first().map_or(Profile::Unknown, |p| p.profile);
+    let profile = if parts.iter().all(|p| p.profile == profile) {
+        profile
+    } else {
+        Profile::Unknown
+    };
+    let mut notes = Vec::new();
+    let n = dimms.len();
+    // Perfy assumes a two-channel desktop platform: more than two modules means two per channel.
+    let two_per_channel = n > 2;
+    let cpu = inv.get("cpu.name");
+    let official = cpu.and_then(|name| {
+        facts
+            .memory
+            .iter()
+            .find(|f| f.valid_on(today) && name.contains(&f.value.cpu))
+    });
+    let official_mts = official.map(|f| {
+        let mts = if two_per_channel {
+            f.value.two_dimms_per_channel_mts
+        } else {
+            f.value.one_dimm_per_channel_mts
+        };
+        g.evidence.push(Evidence::fact(
+            "official memory speed of this CPU",
+            format!("{mts} MT/s with {n} DIMMs ({})", f.provenance()),
+        ));
+        mts
+    });
+    // With two modules per channel the rated profile is not advised: the target is the official speed, which
+    // needs a fact.
+    let target = match (two_per_channel, official_mts) {
+        (false, _) => rated,
+        (true, Some(o)) => rated.min(o),
+        (true, None) => {
+            g.missing.push(format!(
+                "fact official memory speed of this CPU with {n} DIMMs (two per channel)"
+            ));
+            item.summary = format!(
+                "{n} modules run two per channel; the CPU's official speed for this configuration is not known."
+            );
+            return g.finish(item);
+        }
+    };
+    if let Some(o) = official_mts
+        && rated > o
+    {
+        notes.push(if two_per_channel {
+            format!(
+                "With {n} DIMMs (two per channel) the CPU's official speed is {o} MT/s; Perfy does not advise \
+                 the modules' rated {rated} MT/s on this configuration."
+            )
+        } else {
+            format!(
+                "{rated} MT/s is above the CPU's official {o} MT/s with {n} DIMMs: running it is an overclock."
+            )
+        });
+    }
+    if configured >= target || profile == Profile::Jedec {
+        item.state = State::Ok;
+        item.confidence = Some(ConfidenceClass::High);
+        item.summary = if configured >= rated {
+            format!(
+                "Memory runs at {configured} MT/s, its rated speed ({}).",
+                profile.name()
+            )
+        } else if configured >= target {
+            format!(
+                "Memory runs at {configured} MT/s, the CPU's official speed with {n} DIMMs (rated {rated} MT/s, \
+                 {}).",
+                profile.name()
+            )
+        } else {
+            format!(
+                "Memory runs at {configured} MT/s, below its JEDEC rating of {rated} MT/s; no overclocking \
+                 profile exists, so the platform sets this speed."
+            )
+        };
+        item.notes = notes;
+        return g.finish(item);
+    }
+    // The profile as the step names it, with its article (N3A-F09, BC-1660); a kit whose part number does not state
+    // the kind gets the modules' rated profile, named XMP on an Intel board (CS-C6).
+    let profile_text = match profile {
+        Profile::Expo | Profile::Xmp => format!("the {} profile", profile.name()),
+        // CS-C6: a kit with both profiles uses XMP on an Intel board.
+        Profile::ExpoAndXmp if intel => "the XMP profile".to_owned(),
+        Profile::ExpoAndXmp => "the EXPO profile".to_owned(),
+        _ if intel => "the modules' rated profile (XMP)".to_owned(),
+        _ => "the modules' rated profile (EXPO or XMP)".to_owned(),
+    };
+    item.state = State::Advised;
+    item.confidence = Some(if profile == Profile::Unknown {
+        ConfidenceClass::Medium
+    } else {
+        ConfidenceClass::High
+    });
+    item.summary = format!(
+        "Memory runs at {configured} MT/s; the modules are rated {rated} MT/s ({}).",
+        profile.name()
+    );
+    let bw = |mts: u32| 16.0 * f64::from(mts) / 1000.0;
+    let gain = (f64::from(target) / f64::from(configured.max(1)) - 1.0) * 100.0;
+    // H1-22: local language models are named only for a user who runs them (or when the labels were not read).
+    let who = match llm {
+        Some(false) => "programs that wait on memory gain at most that",
+        _ => {
+            "programs that wait on memory gain at most that, local language models that run from system memory the \
+              most"
+        }
+    };
+    item.ceiling = Some(format!(
+        "Dual-channel memory moves at most {:.1} GB/s at {configured} MT/s and {:.1} GB/s at {target} MT/s: up to \
+         {gain:.0} % more; {who}, games and builds less.",
+        bw(configured),
+        bw(target)
+    ));
+    let rollback = match official_mts {
+        Some(o) if o < target => format!("{o} MT/s or JEDEC (profile disabled)"),
+        _ => "JEDEC (profile disabled)".to_owned(),
+    };
+    let first = if target < rated {
+        format!(
+            "Set the memory speed to {target} MT/s in the BIOS, the CPU's official speed with {n} DIMMs. The first \
+             boot may train memory for several minutes: do not power off."
+        )
+    } else {
+        format!(
+            "Enable {profile_text} in the BIOS. The first boot may train memory for several minutes: do not power \
+             off."
+        )
+    };
+    item.actions = vec![first];
+    // UCLK and MEMCLK are AMD's clocks; an Intel memory controller has no such setting step here (CS-C6).
+    if !intel {
+        item.actions.push(
+            "Confirm in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1)."
+                .to_owned(),
+        );
+    }
+    item.actions.extend([
+        "Run a dedicated memory stress test for several hours.".to_owned(),
+        // H1-08 (BC-1013): the watch is promised only while Perfy reads the System log.
+        if log_read {
+            format!(
+                "Perfy then watches the System log for 14 days; on any memory or crash error, roll back to \
+                 {rollback}."
+            )
+        } else {
+            format!(
+                "Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, \
+                 System) for WHEA-Logger events 17, 18, 19 or 47, Kernel-Power 41 and BugCheck 1001; on any of them, \
+                 roll back to {rollback}."
+            )
+        },
+    ]);
+    // The SoC voltage is read through the Ryzen Master SDK: AMD only.
+    if !intel {
+        notes.push(soc_note(soc));
+    }
+    item.notes = notes;
+    g.finish(item)
+}
+
+/// D2: the SoC voltage limit, in volts (advisor.md D2).
+pub const SOC_LIMIT_V: f64 = 1.30;
+/// A SoC voltage above this cannot be a reading (the store flags such samples IMPLAUSIBLE): a summary that
+/// says so is treated as no data.
+const SOC_PLAUSIBLE_MAX_V: f64 = 5.0;
+
+/// The summary when it can be a reading: finite, above zero and not absurd (section 15: no input is trusted).
+fn soc_usable(soc: Option<&SocVoltageSummary>) -> Option<&SocVoltageSummary> {
+    soc.filter(|s| {
+        s.peak_volts.is_finite() && s.peak_volts > 0.0 && s.peak_volts <= SOC_PLAUSIBLE_MAX_V
+    })
+}
+
+/// Whether `volts` is above [`SOC_LIMIT_V`] (compared in millivolts: the series is scaled to 1 mV).
+fn volts_above_limit(volts: f64) -> bool {
+    (volts * 1000.0).round() > (SOC_LIMIT_V * 1000.0).round()
+}
+
+/// Where the SoC voltage stands against the limit (BC-590: the state follows the current values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocStatus {
+    Within,
+    /// The peak is the limit exactly.
+    AtLimit,
+    /// Above the limit in the window, and in the last day or with no sample in the last day.
+    Above,
+    /// Above the limit earlier in the window, within it over the last day.
+    Back,
+}
+
+fn soc_status(soc: &SocVoltageSummary) -> SocStatus {
+    if !volts_above_limit(soc.peak_volts) {
+        if (soc.peak_volts * 1000.0).round() == (SOC_LIMIT_V * 1000.0).round() {
+            return SocStatus::AtLimit;
+        }
+        return SocStatus::Within;
+    }
+    match soc.recent_peak_volts {
+        Some(r) if r.is_finite() && !volts_above_limit(r) => SocStatus::Back,
+        _ => SocStatus::Above,
+    }
+}
+
+/// "30 days": the window the usable samples span, at least one day.
+fn soc_days_text(soc: &SocVoltageSummary) -> String {
+    const DAY_US: i64 = 86_400_000_000;
+    let span = soc.to.micros().saturating_sub(soc.from.micros());
+    let days = usize::try_from(span.saturating_add(DAY_US - 1) / DAY_US).unwrap_or(usize::MAX);
+    plural(days.max(1), "day", "days")
+}
+
+/// "1.03 V over 30 days".
+fn soc_peak_text(soc: &SocVoltageSummary) -> String {
+    format!("{:.2} V over {}", soc.peak_volts, soc_days_text(soc))
+}
+
+/// "1.35 V on 2026-10-01 (highest over 30 days)".
+fn soc_peak_when_text(soc: &SocVoltageSummary) -> String {
+    format!(
+        "{:.2} V on {} (highest over {})",
+        soc.peak_volts,
+        Date::of(soc.peak_at),
+        soc_days_text(soc)
+    )
+}
+
+/// The last-day clause of a peak that is back within the limit.
+fn soc_recent_text(soc: &SocVoltageSummary) -> String {
+    match soc.recent_peak_volts {
+        Some(r) if r.is_finite() => format!(
+            "the last {} h stayed at or below {SOC_LIMIT_V:.2} V (peak {r:.2} V)",
+            super::inputs::SOC_RECENT_HOURS
+        ),
+        _ => format!(
+            "no sample in the last {} h",
+            super::inputs::SOC_RECENT_HOURS
+        ),
+    }
+}
+
+/// D2 note: the measured SoC voltage peak (BC-591), or that none is recorded yet.
+fn soc_note(soc: Option<&SocVoltageSummary>) -> String {
+    let Some(soc) = soc_usable(soc) else {
+        return "SoC voltage not recorded yet (Ryzen Master SDK).".to_owned();
+    };
+    let peak = soc_peak_text(soc);
+    match soc_status(soc) {
+        SocStatus::Above => format!(
+            "SoC voltage peak {peak}, above the {SOC_LIMIT_V:.2} V limit (see the SoC voltage alert)."
+        ),
+        SocStatus::Back => format!(
+            "SoC voltage peak {}, above the {SOC_LIMIT_V:.2} V limit; {}.",
+            soc_peak_when_text(soc),
+            soc_recent_text(soc)
+        ),
+        SocStatus::AtLimit => format!("SoC voltage peak {peak}, at the {SOC_LIMIT_V:.2} V limit."),
+        SocStatus::Within => {
+            format!("SoC voltage peak {peak}, below the {SOC_LIMIT_V:.2} V limit.")
+        }
+    }
+}
+
+/// The D2 SoC voltage item: a Warning alert while the stored peak exceeds [`SOC_LIMIT_V`] and the last day does
+/// not show it back within the limit, information when it is back (BC-590). `None` at or below the limit or
+/// without data.
+pub fn soc_alert(soc: Option<&SocVoltageSummary>) -> Option<Item> {
+    let soc = soc_usable(soc)?;
+    let status = soc_status(soc);
+    let (state, severity) = match status {
+        SocStatus::Above => (State::Alert, Severity::Warning),
+        SocStatus::Back => (State::Ok, Severity::Info),
+        SocStatus::Within | SocStatus::AtLimit => return None,
+    };
+    let mut item = Item::new(RuleId::D2, Check::SocVoltage, state, "");
+    item.severity = severity;
+    item.confidence = Some(ConfidenceClass::High);
+    item.evidence.push(Evidence::telemetry(
+        "cpu.voltage.soc",
+        format!(
+            "peak {:.2} V on {} (source rmsdk); {} s sampled, {} to {}",
+            soc.peak_volts,
+            utc_text(soc.peak_at),
+            soc.seconds,
+            utc_text(soc.from),
+            utc_text(soc.to)
+        ),
+    ));
+    if status == SocStatus::Back {
+        item.summary = format!(
+            "The SoC voltage peaked at {}, above the {SOC_LIMIT_V:.2} V limit; {}. Nothing to do.",
+            soc_peak_when_text(soc),
+            soc_recent_text(soc)
+        );
+        return Some(item);
+    }
+    item.summary = format!(
+        "The SoC voltage peaked at {}, above the {SOC_LIMIT_V:.2} V limit.",
+        soc_peak_when_text(soc)
+    );
+    item.actions = vec![
+        "Lower the SoC voltage in the BIOS, or set the memory to JEDEC or the CPU's official speed, until the peak stays at or below 1.30 V.".to_owned(),
+    ];
+    Some(item)
+}
+
+// --- D3 Resizable BAR -------------------------------------------------------------------------------------
+
+pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
+    let mut g = Gather::new(inv);
+    let mut item = Item::new(RuleId::D3, Check::DayZero, State::InsufficientEvidence, "");
+    let gpus = inv.indices("gpu");
+    if gpus.is_empty() {
+        g.missing.push("inventory gpu.<i>.bar_max".to_owned());
+        g.missing.push("inventory gpu.<i>.resizable_bar".to_owned());
+        item.summary = "No GPU is in the inventory.".to_owned();
+        return g.finish(item);
+    }
+    let explicit = gpus
+        .iter()
+        .any(|i| inv.get(&format!("gpu.{i}.kind")).is_some());
+    let vram = |i: &str| inv.get(&format!("gpu.{i}.vram")).and_then(value::bytes);
+    let candidates: Vec<&String> = if explicit {
+        gpus.iter()
+            .filter(|i| inv.get(&format!("gpu.{i}.kind")) == Some("discrete"))
+            .collect()
+    } else {
+        if gpus.iter().all(|i| vram(i).is_none()) {
+            g.missing
+                .push("inventory gpu.<i>.vram or gpu.<i>.kind".to_owned());
+            item.summary = "The discrete GPU cannot be identified.".to_owned();
+            return g.finish(item);
+        }
+        let best = gpus
+            .iter()
+            .filter_map(|i| vram(i).map(|v| (v, i)))
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(a.1)));
+        best.filter(|(v, _)| *v >= DISCRETE_VRAM_MIN)
+            .map(|(_, i)| i)
+            .into_iter()
+            .collect()
+    };
+    for i in &gpus {
+        if !candidates.contains(&i) {
+            let device = inv
+                .get(&format!("gpu.{i}.device"))
+                .unwrap_or("unknown device");
+            item.notes.push(format!(
+                "GPU {i} ({device}) is not evaluated: {}.",
+                if explicit {
+                    "the inventory marks it as not discrete"
+                } else {
+                    "it has less dedicated VRAM, as integrated adapters do"
+                }
+            ));
+        }
+    }
+    if candidates.is_empty() {
+        for i in &gpus {
+            g.note(&format!("gpu.{i}.vram"));
+            g.note(&format!("gpu.{i}.kind"));
+        }
+        item.state = State::NotApplicable;
+        item.confidence = Some(confidence_of(!explicit));
+        item.summary = "No discrete GPU is in the inventory.".to_owned();
+        return g.finish(item);
+    }
+    let mut off = Vec::new();
+    let mut unknown = Vec::new();
+    for i in &candidates {
+        g.note(&format!("gpu.{i}.device"));
+        g.note(&format!("gpu.{i}.kind"));
+        g.note(&format!("gpu.{i}.vram"));
+        let rb_key = format!("gpu.{i}.resizable_bar");
+        let rb = g.note(&rb_key);
+        let bar = g.note(&format!("gpu.{i}.bar_max")).and_then(value::bytes);
+        if let Some(c) = changes
+            .iter()
+            .filter(|c| c.key == rb_key)
+            .max_by_key(|c| c.at)
+        {
+            g.evidence.push(Evidence {
+                source: Source::Change {
+                    key: rb_key.clone(),
+                    at: c.at,
+                },
+                value: format!(
+                    "{} -> {}",
+                    c.old.as_deref().unwrap_or("(absent)"),
+                    c.new.as_deref().unwrap_or("(absent)")
+                ),
+            });
+        }
+        match (rb, bar) {
+            (Some("on"), _) => {}
+            (Some("off"), _) => off.push((*i).clone()),
+            (_, Some(b)) if b == LEGACY_BAR => off.push((*i).clone()),
+            _ => unknown.push(format!(
+                "inventory {rb_key} (known on or off) or gpu.{i}.bar_max"
+            )),
+        }
+    }
+    item.confidence = Some(confidence_of(!explicit));
+    if !off.is_empty() {
+        item.state = State::Advised;
+        item.summary = if cpu_vendor(inv) == Some(CpuVendor::Intel) {
+            format!(
+                "Resizable BAR is off on GPU {}: the largest BAR does not map the VRAM.",
+                off.join(", ")
+            )
+        } else {
+            format!(
+                "Resizable BAR (Smart Access Memory) is off on GPU {}: the largest BAR does not map the VRAM.",
+                off.join(", ")
+            )
+        };
+        item.actions = vec![
+            "Enable Re-Size BAR (with Above 4G Decoding) in the BIOS, after the BIOS update (see BIOS update) when \
+             it is advised."
+                .to_owned(),
+            "Perfy checks the BAR size after the reboot.".to_owned(),
+        ];
+        item.notes.push(
+            "No ceiling is given: the gain depends on the game; Compare shows the measured before and after."
+                .to_owned(),
+        );
+    } else if unknown.is_empty() {
+        item.state = State::Ok;
+        item.summary =
+            "Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM.".to_owned();
+    } else {
+        g.missing.extend(unknown);
+        item.summary = "The Resizable BAR state of the discrete GPU is not known.".to_owned();
+    }
+    if !explicit {
+        item.notes.push(format!(
+            "The discrete GPU is inferred as the adapter with the most dedicated VRAM (at least {} GiB): Windows \
+             did not say which adapter is the discrete one.",
+            DISCRETE_VRAM_MIN / GIB
+        ));
+    }
+    g.finish(item)
+}
+
+// --- D4 commit pressure -----------------------------------------------------------------------------------
+
+pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
+    let mut g = Gather::new(inv);
+    let mut item = Item::new(RuleId::D4, Check::DayZero, State::InsufficientEvidence, "");
+    let Some(m) = telemetry.memory.as_ref() else {
+        g.missing
+            .push("telemetry mem.commit, mem.commit.limit, mem.available, mem.total".to_owned());
+        item.summary = "No memory telemetry is stored.".to_owned();
+        return g.finish(item);
+    };
+    let ratio = m.commit_peak_bytes as f64 / m.commit_limit_at_peak_bytes.max(1) as f64;
+    // DEC-142: the typical peak, the second-highest daily peak, not the single highest second.
+    let basis = if m.peak_days > 1 {
+        format!(
+            "typical peak (second-highest of {} daily peaks)",
+            m.peak_days
+        )
+    } else {
+        "peak".to_owned()
+    };
+    g.evidence.push(Evidence::telemetry(
+        "mem.commit",
+        format!(
+            "{basis} {} of a {} limit ({:.1} %); {} s at 90 % or more, {} to {}",
+            gib_text(m.commit_peak_bytes),
+            gib_text(m.commit_limit_at_peak_bytes),
+            ratio * 100.0,
+            m.commit_high_seconds,
+            super::date::utc_text(m.from),
+            super::date::utc_text(m.to)
+        ),
+    ));
+    if let Some(s) = &m.stress {
+        g.evidence.push(Evidence::telemetry(
+            "mem.commit",
+            format!(
+                "seconds with a stress tool running are left out: commit reached {} while {} held {}; {} s at 90 % \
+                 or more",
+                gib_text(s.commit_bytes),
+                s.tool.image,
+                gib_text(s.tool.bytes),
+                s.high_seconds
+            ),
+        ));
+    }
+    g.evidence.push(Evidence::telemetry(
+        "mem.available",
+        match m.available_min_bytes {
+            Some(a) => format!(
+                "minimum {} of {} RAM; {} s below 10 % of RAM",
+                gib_text(a),
+                gib_text(m.ram_bytes),
+                m.physical_pressure_seconds
+            ),
+            None => "no usable sample: whether the RAM itself ran short is not known".to_owned(),
+        },
+    ));
+    if let Some(p) = m.pagefile_usage_peak {
+        g.evidence.push(Evidence::telemetry(
+            "mem.pagefile.usage",
+            format!("peak {:.1} %", p * 100.0),
+        ));
+    }
+    // Pressure needs the seconds and a typical peak at 90 % of the limit: one extreme day is not recurring.
+    let recurring = ratio >= 0.9;
+    if m.commit_high_seconds < COMMIT_HIGH_MIN_SECONDS || !recurring {
+        if let Some(s) = m.stress.as_ref().filter(|s| {
+            s.high_seconds >= COMMIT_HIGH_MIN_SECONDS
+                && m.commit_high_seconds < COMMIT_HIGH_MIN_SECONDS
+        }) {
+            // Only the stress test pressed commit: information, not a fix.
+            item.state = State::Ok;
+            item.confidence = Some(ConfidenceClass::High);
+            item.summary = format!(
+                "Commit reached {} while {} held {}: a stress test; no pagefile change advised.",
+                gib_text(s.commit_bytes),
+                s.tool.image,
+                gib_text(s.tool.bytes)
+            );
+        } else if m.commit_high_seconds >= COMMIT_HIGH_MIN_SECONDS {
+            item.state = State::Ok;
+            item.confidence = Some(ConfidenceClass::High);
+            item.summary = format!(
+                "Commit was at 90 % of its limit or more for {} s, but the typical peak is {:.1} % of the limit \
+                 (second-highest of {} daily peaks): the pressure does not recur.",
+                m.commit_high_seconds,
+                ratio * 100.0,
+                m.peak_days
+            );
+        } else if m.seconds >= COMMIT_COVERAGE_MIN_SECONDS {
+            item.state = State::Ok;
+            item.confidence = Some(ConfidenceClass::High);
+            item.summary = format!(
+                "Commit was at 90 % of its limit or more for {} s; the rule needs {COMMIT_HIGH_MIN_SECONDS} s.",
+                m.commit_high_seconds
+            );
+        } else {
+            g.missing.push(format!(
+                "telemetry: {} s of memory data (at least {COMMIT_COVERAGE_MIN_SECONDS} s)",
+                m.seconds
+            ));
+            item.summary = "Too little memory telemetry to conclude.".to_owned();
+        }
+        return g.finish(item);
+    }
+    // DEC-142: the advised pagefile never exceeds the RAM. A size above it means the peak is unusual (a stress
+    // test the seed list does not know, or a leak): say so, name the holder, change nothing.
+    let deficit = m.commit_peak_bytes.saturating_sub(m.ram_bytes) as f64 * 1.25;
+    if m.ram_bytes == 0 || deficit > m.ram_bytes as f64 {
+        item.state = State::Ok;
+        item.confidence = Some(ConfidenceClass::High);
+        item.summary = match &m.peak_holder {
+            Some(h) => format!(
+                "Commit reached {} while {} held {}: a stress test or a leak; no pagefile change advised.",
+                gib_text(m.commit_peak_bytes),
+                h.image,
+                gib_text(h.bytes)
+            ),
+            None => format!(
+                "Commit reached {} with {} of RAM: a stress test or a leak; no pagefile change advised.",
+                gib_text(m.commit_peak_bytes),
+                gib_text(m.ram_bytes)
+            ),
+        };
+        item.notes.push(
+            "The commit peak is unusual: the size advised for it would exceed the RAM, so no pagefile size is \
+             advised."
+                .to_owned(),
+        );
+        return g.finish(item);
+    }
+    let mode = g.need("pagefile.mode");
+    let config = g.note("pagefile.config");
+    let wsl = g.need("wsl.config");
+    g.missing.clear();
+    item.state = State::Advised;
+    item.severity = Severity::Warning;
+    item.confidence = Some(ConfidenceClass::High);
+    let ram_gib = m.ram_bytes / GIB;
+    let initial =
+        ((deficit.max(PAGEFILE_MIN as f64) / GIB as f64).ceil() as u64).min(ram_gib.max(1));
+    let initial_mib = initial.saturating_mul(1024);
+    let maximum_mib = initial_mib
+        .saturating_mul(2)
+        .min(ram_gib.saturating_mul(1024))
+        .max(initial_mib);
+    // H1-15 (BC-1013): no available-memory sample is "not measured", never "plenty available".
+    let physical = m.physical_pressure_seconds > 0;
+    // LUI-61: the peak and the RAM in the summary, so the size below can be checked.
+    let peak = format!(
+        "{:.1} % of its limit (peak {} with {} of RAM)",
+        ratio * 100.0,
+        gib_text(m.commit_peak_bytes),
+        gib_text(m.ram_bytes)
+    );
+    item.summary = match m.available_min_bytes {
+        _ if physical => {
+            format!(
+                "Commit reached {peak}, and the RAM itself also ran short (below 10 % available)."
+            )
+        }
+        Some(a) => format!(
+            "Commit reached {peak} while at least {} stayed available: the commit limit, not the RAM, ran short.",
+            gib_text(a)
+        ),
+        None => format!(
+            "Commit reached {peak}; available memory was not measured, so whether the RAM itself ran short is not \
+             known."
+        ),
+    };
+    if m.peak_days > 1 {
+        item.notes.push(format!(
+            "The size comes from the typical peak, the second-highest of {} daily peaks, not from the single \
+             highest second.",
+            m.peak_days
+        ));
+    }
+    if let Some(s) = &m.stress {
+        item.notes.push(format!(
+            "Seconds with a stress tool running were left out ({} reached {} of commit).",
+            s.tool.image,
+            gib_text(s.commit_bytes)
+        ));
+    }
+    let fixed_enough = mode == Some("custom")
+        && config
+            .and_then(value::pagefile_sizes)
+            .is_some_and(|entries| {
+                entries.iter().map(|e| e.1).fold(0u64, u64::saturating_add) >= initial_mib
+            });
+    // LUI-61: GiB to read, with the MiB value the Windows dialog takes (it labels it MB).
+    let size = |mib: u64| format!("{} GiB ({} MiB)", mib / 1024, grouped(mib));
+    if fixed_enough {
+        item.notes.push(format!(
+            "The custom pagefile already has an initial size of at least {}.",
+            size(initial_mib)
+        ));
+    } else {
+        item.actions.push(format!(
+            "Set a fixed pagefile on C: with an initial size of at least {} and a maximum of at least {}; the \
+             Windows dialog takes the MiB values and labels them MB. The size covers the typical peak commit above \
+             the RAM plus 25 %, at least {} GiB and at most the size of the RAM. Free and reversible.",
+            size(initial_mib),
+            size(maximum_mib),
+            PAGEFILE_MIN / GIB
+        ));
+    }
+    // H1-07, H1-22 (BC-1011): WSL and local language models are named only for a user who runs them (or, without
+    // labels, as a condition), and a lower WSL cap is never advised while the VM already runs at its cap.
+    let used = telemetry.workload_use;
+    let at_cap = used.is_some_and(|u| u.vm_at_cap_seconds >= VM_AT_CAP_SECONDS);
+    match wsl {
+        _ if at_cap => item.notes.push(
+            "The WSL virtual machine already reached its memory cap during builds (see WSL memory cap reached): no \
+             lower cap is advised."
+                .to_owned(),
+        ),
+        Some("absent") => match used.map(|u| u.vm_seconds > 0) {
+            Some(false) => {}
+            seen => item.actions.push(format!(
+                "{}cap its memory in %USERPROFILE%\\.wslconfig (a [wsl2] section with a memory line): without the \
+                 file, WSL2 may use up to half of the RAM.",
+                if seen == Some(true) {
+                    "WSL2 ran in the window: "
+                } else {
+                    "If you use WSL2, "
+                }
+            )),
+        },
+        Some(v) if v.starts_with("sha256:") => item.notes.push(
+            "A .wslconfig exists (Perfy reads only its hash): check that it sets a memory cap.".to_owned(),
+        ),
+        _ => item
+            .notes
+            .push("The .wslconfig state is not known for the interactive user.".to_owned()),
+    }
+    match used.map(|u| u.ai_seconds > 0) {
+        Some(false) => {}
+        seen => item.actions.push(format!(
+            "{}unload the models you are not using (Ollama keep_alive, LM Studio unload): a model kept in graphics \
+             memory likely holds system commit too.",
+            if seen == Some(true) {
+                "Local language models ran in the window: "
+            } else {
+                "If you run local language models, "
+            }
+        )),
+    }
+    if let Some(first) = item.actions.first_mut() {
+        *first = capitalise(first);
+    }
+    item.notes.push(if physical {
+        "The RAM itself also ran short: the Physical memory pressure item decides on more RAM after these free \
+         fixes."
+            .to_owned()
+    } else if m.available_min_bytes.is_some() {
+        "No RAM purchase for commit pressure alone.".to_owned()
+    } else {
+        "No RAM advice: available memory was not measured.".to_owned()
+    });
+    g.finish(item)
+}
+
+// --- D5 X3D configuration ---------------------------------------------------------------------------------
+
+/// D5's title on a processor without V-Cache (CS-C6): the card names no V-Cache or X3D.
+pub const NO_VCACHE_TITLE: &str = "Core placement for games";
+
+/// D5: an L3 at least this large marks a V-Cache CCD; no CCD without V-Cache has more than 32 MiB (cpu-support.md
+/// §5.4).
+const VCACHE_L3_MIN: u64 = 64 * MIB;
+
+/// The V-Cache layout that the inventory's L3 size per CCD of package 0 (`cpu.pkg0.ccdC.l3_bytes`) shows, with the
+/// sizes; `None` when the sizes are not written, do not parse, or show no V-Cache layout of one or two CCDs.
+fn measured_vcache(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<(VCache, Vec<u64>)> {
+    let keys: Vec<&str> = inv
+        .keys_with_prefix("cpu.pkg0.ccd")
+        .into_iter()
+        .filter(|k| k.ends_with(".l3_bytes"))
+        .collect();
+    let mut sizes = Vec::new();
+    for k in &keys {
+        sizes.push(inv.get(k).and_then(value::count)?);
+    }
+    let layout = match sizes.as_slice() {
+        [one] if *one >= VCACHE_L3_MIN => VCache::OnlyCcd,
+        [a, b] if a == b && *a >= VCACHE_L3_MIN => VCache::EveryCcd,
+        [a, b] if a != b && *a.max(b) >= VCACHE_L3_MIN => VCache::OneOfTwo,
+        _ => return None,
+    };
+    for k in keys {
+        g.note(k);
+    }
+    Some((layout, sizes))
+}
+
+pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
+    let mut g = Gather::new(inv);
+    let mut item = Item::new(RuleId::D5, Check::DayZero, State::InsufficientEvidence, "");
+    let Some(cpu) = g.need("cpu.name") else {
+        item.summary = "The processor model is not in the inventory.".to_owned();
+        return g.finish(item);
+    };
+    let token = cpu
+        .split_whitespace()
+        .map(str::to_ascii_uppercase)
+        .find(|t| t.contains("X3D"));
+    let Some(token) = token else {
+        // CS-C6 (cpu-support.md §7.1, §8.3): no word about V-Cache or X3D on a processor without it.
+        item.state = State::NotApplicable;
+        item.confidence = Some(ConfidenceClass::High);
+        item.family_title = Some(NO_VCACHE_TITLE);
+        item.summary = "Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this \
+                        processor is not one of them."
+            .to_owned();
+        return g.finish(item);
+    };
+    // CS-C2: the layout the inventory measured comes first, then the CPU facts table.
+    let row = cpu_row(inv).filter(|m| m.spec.vcache != VCache::None);
+    let measured = measured_vcache(&mut g, inv);
+    let layout = measured
+        .as_ref()
+        .map(|(l, _)| *l)
+        .or_else(|| row.map(|m| m.spec.vcache));
+    if matches!(layout, Some(VCache::OnlyCcd | VCache::EveryCcd)) {
+        let name = row.map_or_else(
+            || "the processor".to_owned(),
+            |m| format!("the {}", m.name()),
+        );
+        let per_ccd = measured.as_ref().map_or_else(
+            || {
+                row.and_then(|m| u64::from(m.spec.l3_mib).checked_div(u64::from(m.spec.ccds)))
+                    .map(|mib| (mib, false))
+            },
+            |(_, sizes)| {
+                sizes
+                    .first()
+                    .and_then(|b| b.checked_div(MIB))
+                    .map(|mib| (mib, true))
+            },
+        );
+        let only = layout == Some(VCache::OnlyCcd);
+        let where_ = if only { "every core" } else { "both CCDs" };
+        let why = match per_ccd {
+            Some((mib, true)) if only => {
+                format!("the only CCD has {mib} MiB of L3, read from Windows")
+            }
+            Some((mib, true)) => format!("each CCD has {mib} MiB of L3, read from Windows"),
+            Some((mib, false)) if only => {
+                format!("the processor's specification gives its only CCD {mib} MiB of L3")
+            }
+            Some((mib, false)) => {
+                format!("the processor's specification gives each CCD {mib} MiB of L3")
+            }
+            None => "the processor's specification gives V-Cache to every CCD".to_owned(),
+        };
+        if let Some(m) = row {
+            g.evidence
+                .push(Evidence::fact("CPU facts table", m.summary()));
+        }
+        item.state = State::NotApplicable;
+        item.confidence = Some(ConfidenceClass::High);
+        item.summary = format!(
+            "V-Cache is on {where_} of {name}: Windows needs no CCD preference, so there is nothing to set. \
+             Confidence high: {why}."
+        );
+        return g.finish(item);
+    }
+    if layout != Some(VCache::OneOfTwo) {
+        g.missing.push(format!(
+            "the CCD layout of {token} (not in the CPU facts table, and no L3 size per CCD in the inventory)"
+        ));
+        item.summary = "The X3D model is not in the table.".to_owned();
+        return g.finish(item);
+    }
+    let plan = g.need("power.plan");
+    let service = g.need("x3d.service");
+    let driver = g.need("x3d.driver");
+    let game_mode = g.need("game_mode");
+    let service_start = g.note("x3d.service_start");
+    g.note("game_bar");
+    if !g.missing.is_empty() {
+        item.summary = "The X3D configuration is not fully in the inventory.".to_owned();
+        return g.finish(item);
+    }
+    let mut wrong = Vec::new();
+    if !plan.is_some_and(|p| {
+        p.eq_ignore_ascii_case("balanced") || p.eq_ignore_ascii_case(BALANCED_GUID)
+    }) {
+        wrong.push(
+            "Select the Balanced power plan: the V-Cache driver parks the second CCD for games under it."
+                .to_owned(),
+        );
+    }
+    if service != Some("running") {
+        // LUI-45: the start type is in the inventory; an Automatic service only needs to be started.
+        wrong.push(if service_start == Some("automatic") {
+            "Start the amd3dvcacheSvc service (its start type is already Automatic).".to_owned()
+        } else {
+            "Start the amd3dvcacheSvc service and set it to Automatic.".to_owned()
+        });
+    }
+    if driver.is_none_or(|d| d.eq_ignore_ascii_case("absent")) {
+        wrong.push(
+            "Install the AMD 3D V-Cache Performance Optimizer driver (chipset package).".to_owned(),
+        );
+    }
+    if game_mode != Some("on") {
+        wrong.push("Turn Game Mode on (Settings, Gaming, Game Mode).".to_owned());
+    }
+    item.confidence = Some(ConfidenceClass::Medium);
+    item.notes.push(
+        "These requirements come from community guidance; no AMD document was found (confidence Medium)."
+            .to_owned(),
+    );
+    if wrong.is_empty() {
+        item.state = State::Ok;
+        item.summary = format!(
+            "The {token} configuration that lets Windows park the second CCD for games is in place."
+        );
+        item.notes.push(format!(
+            "Perfy lists on this card a change to the power plan, the V-Cache service or driver, or Game Mode made in the last {} days.",
+            watch::ALERT_DAYS
+        ));
+    } else {
+        item.state = State::Advised;
+        item.severity = Severity::Warning;
+        item.summary = format!(
+            "The {token} configuration that lets Windows park the second CCD for games is incomplete."
+        );
+        item.actions = wrong;
+    }
+    // BC-590: the change history is inside this card; a change that was undone is information only.
+    let history = watch::x3d_history(changes, now);
+    watch::x3d_merge_history(&mut item, &history, |key| match key {
+        "power.plan" => plan,
+        "x3d.service" => service,
+        "x3d.driver" => driver,
+        "game_mode" => game_mode,
+        _ => None,
+    });
+    g.finish(item)
+}
+
+// --- D6 SMR disk and SATA link ----------------------------------------------------------------------------
+
+pub fn d6(telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
+    let mut item = Item::new(RuleId::D6, Check::DayZero, State::InsufficientEvidence, "");
+    if telemetry.disks.is_empty() {
+        item.missing
+            .push("telemetry disk health (disk.crc_errors and disk models)".to_owned());
+        item.summary = "No disk health telemetry is stored.".to_owned();
+        return item;
+    }
+    let mut disks: Vec<_> = telemetry.disks.iter().collect();
+    disks.sort_by(|a, b| {
+        (
+            a.model.as_str(),
+            a.protocol,
+            a.crc_errors.map(|c| (c.first, c.last)),
+        )
+            .cmp(&(
+                b.model.as_str(),
+                b.protocol,
+                b.crc_errors.map(|c| (c.first, c.last)),
+            ))
+    });
+    let mut rising = Vec::new();
+    let mut historical = Vec::new();
+    let mut smr = Vec::new();
+    for d in &disks {
+        if let Some(c) = d.crc_errors {
+            item.evidence.push(Evidence::telemetry(
+                &format!("disk.crc_errors of {}", d.model),
+                format!(
+                    "{} on {}, {} on {}",
+                    c.first,
+                    Date::of(c.first_at),
+                    c.last,
+                    Date::of(c.last_at)
+                ),
+            ));
+            if c.last > c.first {
+                rising.push(format!("{} (from {} to {})", d.model, c.first, c.last));
+            } else if c.last > 0 {
+                historical.push(format!(
+                    "{} ({}, unchanged since {})",
+                    d.model,
+                    c.last,
+                    Date::of(c.first_at)
+                ));
+            }
+        }
+        if d.protocol == DiskProtocol::Nvme {
+            continue;
+        }
+        match facts.smr.iter().find(|f| f.value.matches(&d.model)) {
+            Some(f) if f.valid_on(today) => {
+                item.evidence.push(Evidence::telemetry(
+                    "disk model",
+                    format!("{} (ATA)", d.model),
+                ));
+                item.evidence.push(Evidence::fact(
+                    &format!("SMR drive {}", f.value.model),
+                    match f.value.rated_tb_per_year {
+                        Some(tb) => format!("rated workload < {tb} TB/year ({})", f.provenance()),
+                        None => f.provenance(),
+                    },
+                ));
+                smr.push(d.model.clone());
+            }
+            Some(f) => item.notes.push(format!(
+                "The SMR fact for {} expired after {}.",
+                d.model,
+                f.expires()
+            )),
+            None => item.notes.push(format!(
+                "The recording technology of {} is not in the facts file (SMR unknown).",
+                d.model
+            )),
+        }
+    }
+    item.confidence = Some(ConfidenceClass::High);
+    if !rising.is_empty() {
+        item.state = State::Advised;
+        item.severity = Severity::Warning;
+        item.summary = format!(
+            "The SATA link CRC error count rose while Perfy was monitoring: {}.",
+            rising.join(", ")
+        );
+        item.actions = vec![
+            "Reseat or replace the SATA data cable of that disk, and check the port and the connector.".to_owned(),
+            "Perfy alerts again if the count rises after the change.".to_owned(),
+        ];
+    } else if !smr.is_empty() || !historical.is_empty() {
+        item.state = State::Watching { until: None };
+        let mut parts = Vec::new();
+        if !smr.is_empty() {
+            parts.push(format!(
+                "{} uses shingled recording (SMR); Perfy watches it while you play and write to it, and the \
+                 gaming and disk advice decide whether moving games to the NVMe drive is advised",
+                smr.join(", ")
+            ));
+        }
+        if !historical.is_empty() {
+            parts.push(format!(
+                "the CRC count of {} is historical; Perfy alerts only if it rises",
+                historical.join(", ")
+            ));
+        }
+        item.summary = format!("{}.", capitalise(&parts.join("; ")));
+    } else {
+        item.state = State::Ok;
+        item.summary = "No known SMR hard disk and no SATA link CRC error.".to_owned();
+    }
+    item
+}
+
+fn capitalise(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+// --- D7 network link --------------------------------------------------------------------------------------
+
+pub fn d7(telemetry: &Telemetry) -> Item {
+    let mut item = Item::new(RuleId::D7, Check::DayZero, State::InsufficientEvidence, "");
+    let Some(n) = telemetry.network else {
+        item.missing
+            .push("telemetry network (net.rx, net.tx, net.wifi.rssi, NET episodes)".to_owned());
+        item.summary = "No network telemetry is stored.".to_owned();
+        return item;
+    };
+    let window = format!(
+        "{} to {}",
+        super::date::utc_text(n.from),
+        super::date::utc_text(n.to)
+    );
+    item.evidence.push(Evidence::telemetry(
+        "net primary interface",
+        format!(
+            "{} ({window})",
+            match n.primary {
+                LinkKind::WiFi => "Wi-Fi",
+                LinkKind::Ethernet => "Ethernet",
+                LinkKind::Other => "other",
+            }
+        ),
+    ));
+    item.confidence = Some(ConfidenceClass::High);
+    if n.primary != LinkKind::WiFi {
+        item.state = State::NotApplicable;
+        item.summary = "The primary link is not Wi-Fi.".to_owned();
+        return item;
+    }
+    if let Some(r) = n.wifi_rssi_median_dbm {
+        item.evidence.push(Evidence::telemetry(
+            "net.wifi.rssi",
+            format!("median {r} dBm"),
+        ));
+    }
+    let (Some(degraded), Some(wan_bound)) = (n.wifi_degraded_episodes, n.wan_bound_episodes) else {
+        item.state = State::InsufficientEvidence;
+        item.confidence = None;
+        item.missing.push(
+            "classifier NET episodes tagged wifi_degraded and wan_bound (stored from M6b)"
+                .to_owned(),
+        );
+        item.summary = "The PC uses Wi-Fi; without network slowdowns recorded by the classifier, the link cannot \
+                        be judged."
+            .to_owned();
+        return item;
+    };
+    item.evidence.push(Evidence::telemetry(
+        "NET episodes",
+        format!("{degraded} wifi_degraded, {wan_bound} wan_bound"),
+    ));
+    if degraded >= WIFI_DEGRADED_MIN_EPISODES {
+        item.state = State::Advised;
+        item.summary = format!(
+            "The Wi-Fi link was weak {} while the network limited the PC (a signal below -67 dBm, or a link speed \
+             under half its usual value): transfers waited for the radio link.",
+            plural(
+                usize::try_from(degraded).unwrap_or(usize::MAX),
+                "time",
+                "times"
+            )
+        );
+        item.actions = vec![
+            "Use a wired Ethernet link to the router for the affected workloads.".to_owned(),
+            "If a cable is not possible: move closer to the access point or use the 6 GHz band."
+                .to_owned(),
+        ];
+    } else {
+        item.state = State::Ok;
+        item.summary = if wan_bound > 0 {
+            "The PC uses Wi-Fi; its network slowdowns came from the Internet connection, not from the Wi-Fi \
+             link: no Ethernet advice."
+                .to_owned()
+        } else {
+            format!(
+                "The PC uses Wi-Fi, and the link was weak fewer than {WIFI_DEGRADED_MIN_EPISODES} times: no advice \
+                 from the link type alone."
+            )
+        };
+    }
+    item
+}
+
+// --- D8 machine security hygiene --------------------------------------------------------------------------
+
+/// The verdict on one PATH folder, from the collector's `path.<nnn>.acl` text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathVerdict {
+    AdminOnly,
+    /// A non-administrator account or group can write (the D8 problem).
+    Writable(String),
+    /// Only service SIDs (`S-1-5-80-...`) can write: information, not a D8 problem.
+    ServiceOnly(String),
+    Missing,
+    Unreadable(String),
+    /// A network path (UNC or network drive) the collector never opens (BC-74).
+    Network,
+    /// A device or relative path the collector never opens (BC-74), with its text.
+    NotLocal(String),
+    Unknown(String),
+}
+
+pub fn path_verdict(acl: &str) -> PathVerdict {
+    if acl == "admin-only" {
+        return PathVerdict::AdminOnly;
+    }
+    if acl == "missing" {
+        return PathVerdict::Missing;
+    }
+    if let Some(who) = acl.strip_prefix("writable by service accounts only: ") {
+        return PathVerdict::ServiceOnly(who.to_owned());
+    }
+    if let Some(who) = acl.strip_prefix("writable by non-admins: ") {
+        // Collectors before the service-SID distinction wrote service SIDs here too.
+        return if who.starts_with("S-1-5-80-") {
+            PathVerdict::ServiceOnly(who.to_owned())
+        } else {
+            PathVerdict::Writable(who.to_owned())
+        };
+    }
+    if let Some(why) = acl.strip_prefix("unreadable: ") {
+        return PathVerdict::Unreadable(why.to_owned());
+    }
+    if acl == "network path: not checked" {
+        return PathVerdict::Network;
+    }
+    if acl == "device path: not checked" || acl == "relative path: not checked" {
+        return PathVerdict::NotLocal(acl.to_owned());
+    }
+    PathVerdict::Unknown(acl.to_owned())
+}
+
+/// Who may create a missing PATH folder, from the collector's `path.<nnn>.parent_acl` text (the ACL of the
+/// folder's nearest existing parent, DEC-85).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParentVerdict {
+    /// Only administrators may create a subfolder in the parent.
+    AdminOnly,
+    /// A non-administrator account or group may (a D8 Warning).
+    Creatable(String),
+    /// Only service SIDs besides administrators may: information.
+    ServiceOnly(String),
+    /// Not checked, with the reason.
+    NotChecked(String),
+}
+
+pub fn parent_verdict(acl: &str) -> ParentVerdict {
+    if acl == "admin-only" {
+        return ParentVerdict::AdminOnly;
+    }
+    if let Some(who) = acl.strip_prefix("creatable by non-admins: ") {
+        return ParentVerdict::Creatable(who.to_owned());
+    }
+    if let Some(who) = acl.strip_prefix("creatable by service accounts only: ") {
+        return ParentVerdict::ServiceOnly(who.to_owned());
+    }
+    if let Some(why) = acl.strip_prefix("unreadable: ") {
+        return ParentVerdict::NotChecked(format!(
+            "the ACL of its nearest existing parent could not be read ({why})"
+        ));
+    }
+    if acl == "no existing parent folder" {
+        return ParentVerdict::NotChecked(
+            "no parent folder exists (a drive or share that is not present, or a relative entry)"
+                .to_owned(),
+        );
+    }
+    ParentVerdict::NotChecked(format!("unrecognised parent ACL text \"{acl}\""))
+}
+
+pub fn d8(inv: Inv<'_>) -> Item {
+    let mut g = Gather::new(inv);
+    let mut item = Item::new(RuleId::D8, Check::DayZero, State::InsufficientEvidence, "");
+    if g.note("path.error").is_some() {
+        g.missing
+            .push("inventory path.<nnn>.acl (the PATH could not be read)".to_owned());
+        item.summary = "The machine PATH could not be checked.".to_owned();
+        return g.finish(item);
+    }
+    let entries = inv.indices("path");
+    if entries.is_empty() {
+        g.missing.push("inventory path.<nnn>.acl".to_owned());
+        item.summary = "The machine PATH hygiene is not in the inventory.".to_owned();
+        return g.finish(item);
+    }
+    g.note("path.entries");
+    let (mut writable, mut service, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    // Missing folders a non-administrator can create: "<dir> (in <parent>: <who>)".
+    let mut creatable = Vec::new();
+    let mut service_create = Vec::new();
+    let mut unchecked = 0usize;
+    // Entries the collector never opens (BC-74): network paths, and device or relative paths.
+    let (mut network, mut not_local) = (Vec::new(), Vec::new());
+    for n in &entries {
+        let dir_key = format!("path.{n}.dir");
+        let acl_key = format!("path.{n}.acl");
+        let Some(acl) = inv.get(&acl_key) else {
+            g.missing.push(format!(
+                "the ACL of {}",
+                inv.get(&dir_key).unwrap_or("a PATH folder")
+            ));
+            continue;
+        };
+        let verdict = path_verdict(acl);
+        if verdict == PathVerdict::AdminOnly {
+            continue;
+        }
+        g.note(&dir_key);
+        g.evidence.push(Evidence::inventory(&acl_key, acl));
+        let dir = inv
+            .get(&dir_key)
+            .unwrap_or("(folder not recorded)")
+            .to_owned();
+        match verdict {
+            PathVerdict::Writable(_) => writable.push(dir),
+            PathVerdict::ServiceOnly(_) => service.push(dir),
+            PathVerdict::Missing => {
+                let parent = g.note(&format!("path.{n}.parent"));
+                let parent_key = format!("path.{n}.parent_acl");
+                let check = match g.note(&parent_key) {
+                    Some(acl) => parent_verdict(acl),
+                    None => ParentVerdict::NotChecked(
+                        "the ACL of its parent folder is not in the inventory (an older collector)"
+                            .to_owned(),
+                    ),
+                };
+                match check {
+                    ParentVerdict::Creatable(who) => creatable.push(format!(
+                        "{dir} (in {}: {who})",
+                        parent.unwrap_or("its parent")
+                    )),
+                    ParentVerdict::AdminOnly => missing.push(dir),
+                    ParentVerdict::ServiceOnly(who) => {
+                        service_create.push(format!("{dir} ({who})"));
+                        missing.push(dir);
+                    }
+                    ParentVerdict::NotChecked(why) => {
+                        unchecked = unchecked.saturating_add(1);
+                        g.missing.push(format!(
+                            "whether a non-administrator can create {dir}: {why}"
+                        ));
+                        missing.push(dir);
+                    }
+                }
+            }
+            PathVerdict::Network => {
+                g.missing.push(format!(
+                    "the ACL of {dir}: a network path, which Perfy never opens"
+                ));
+                network.push(dir);
+            }
+            PathVerdict::NotLocal(text) => {
+                g.missing.push(format!(
+                    "the ACL of {dir}: {text} (a device or relative path, which Perfy never opens)"
+                ));
+                not_local.push(dir);
+            }
+            PathVerdict::Unreadable(_) | PathVerdict::Unknown(_) => {
+                g.missing.push(format!("a readable ACL for {dir}"));
+            }
+            PathVerdict::AdminOnly => {}
+        }
+    }
+    item.confidence = Some(ConfidenceClass::High);
+    if !service.is_empty() {
+        item.notes.push(format!(
+            "{} writable by service accounts only ({}): only that service's code could plant files there; \
+             information, not a security problem.",
+            plural(service.len(), "PATH folder is", "PATH folders are"),
+            service.join("; ")
+        ));
+    }
+    if !service_create.is_empty() {
+        item.notes.push(format!(
+            "{} only by administrators and service accounts ({}): only that service's code could create it; \
+             information, not a security problem.",
+            plural(
+                service_create.len(),
+                "missing PATH folder can be created",
+                "missing PATH folders can be created"
+            ),
+            service_create.join("; ")
+        ));
+    }
+    item.notes.push(
+        "Loaded third-party drivers with a CVE history (for example MsIo64 and NTIOLib) are not in the \
+         inventory yet, and the Windows Installer policies are not checked yet."
+            .to_owned(),
+    );
+    if !writable.is_empty() || !creatable.is_empty() {
+        item.state = State::Advised;
+        item.severity = Severity::Warning;
+        let mut found = Vec::new();
+        if !writable.is_empty() {
+            found.push(plural(
+                writable.len(),
+                "machine PATH folder is writable by non-administrators",
+                "machine PATH folders are writable by non-administrators",
+            ));
+        }
+        if !creatable.is_empty() {
+            found.push(plural(
+                creatable.len(),
+                "machine PATH folder does not exist and a non-administrator can create it",
+                "machine PATH folders do not exist and a non-administrator can create them",
+            ));
+        }
+        item.summary = format!(
+            "{}, so any user can plant DLLs that a SYSTEM or service process may load.",
+            found.join("; ")
+        );
+        if !writable.is_empty() {
+            item.actions.push(format!(
+                "Fix the ACL of {} with the staged fix-path-acl.ps1 (it backs up the SDDL, removes the \
+                 non-administrator write entry and can be reverted), or remove the folder from the machine \
+                 PATH.",
+                writable.join("; ")
+            ));
+        }
+        if !creatable.is_empty() {
+            let one = creatable.len() == 1;
+            item.actions.push(format!(
+                "Remove the machine PATH {} of {}: {} not exist and {} nearest existing parent lets a \
+                 non-administrator create {}. If a folder is needed, create it as an administrator and give it \
+                 an administrators-only ACL before use: a folder created in a drive root inherits Modify for \
+                 Authenticated Users.",
+                if one { "entry" } else { "entries" },
+                creatable.join("; "),
+                if one { "the folder does" } else { "the folders do" },
+                if one { "its" } else { "each one's" },
+                if one { "it" } else { "them" },
+            ));
+        }
+    } else if !missing.is_empty() || !network.is_empty() || !not_local.is_empty() {
+        item.state = State::Advised;
+        if unchecked > 0 || !network.is_empty() || !not_local.is_empty() {
+            item.confidence = Some(ConfidenceClass::Medium);
+        }
+        let mut found = Vec::new();
+        if !missing.is_empty() {
+            let them = if missing.len() == 1 { "it" } else { "them" };
+            let tail = if unchecked == 0 {
+                format!("only administrators can create {them}")
+            } else if unchecked == missing.len() {
+                format!("whether a non-administrator can create {them} was not checked")
+            } else {
+                format!(
+                    "only administrators can create {} of them; for {unchecked}, whether a \
+                     non-administrator can was not checked",
+                    missing.len().saturating_sub(unchecked)
+                )
+            };
+            found.push(format!(
+                "{}; {tail}",
+                plural(
+                    missing.len(),
+                    "machine PATH folder does not exist",
+                    "machine PATH folders do not exist"
+                )
+            ));
+        }
+        if !network.is_empty() {
+            found.push(plural(
+                network.len(),
+                "machine PATH folder is on the network and was not checked",
+                "machine PATH folders are on the network and were not checked",
+            ));
+        }
+        if !not_local.is_empty() {
+            found.push(plural(
+                not_local.len(),
+                "machine PATH entry is not an absolute drive path and was not checked",
+                "machine PATH entries are not absolute drive paths and were not checked",
+            ));
+        }
+        item.summary = format!("{}.", found.join("; "));
+    } else if g.missing.is_empty() {
+        item.state = State::Ok;
+        item.summary = if service.is_empty() {
+            "Every machine PATH folder is writable by administrators only.".to_owned()
+        } else {
+            format!(
+                "No machine PATH folder is writable by a non-administrator user; {} writable by service \
+                 accounts only.",
+                plural(service.len(), "is", "are")
+            )
+        };
+    } else {
+        item.summary = "Some machine PATH folders could not be checked.".to_owned();
+    }
+    if !missing.is_empty() {
+        item.actions.push(format!(
+            "Remove the PATH entries of folders that do not exist ({}), or create them as an administrator with \
+             an administrators-only ACL.",
+            missing.join("; ")
+        ));
+    }
+    if !network.is_empty() {
+        item.actions.push(format!(
+            "Remove the network folders from the machine PATH ({}): whoever controls the share can plant DLLs \
+             that a SYSTEM or service process may load, and Perfy never opens network paths to check them.",
+            network.join("; ")
+        ));
+    }
+    if !not_local.is_empty() {
+        item.actions.push(format!(
+            "Replace the machine PATH entries that are not absolute drive paths ({}) with absolute folders, or \
+             remove them: a relative entry resolves against each process's current folder.",
+            not_local.join("; ")
+        ));
+    }
+    if item.state.fires() && !g.missing.is_empty() {
+        // D8's unread inputs are sentences naming the folders, not keys: they stay a note (H1-16).
+        item.notes
+            .push(format!("Not checked: {}.", g.missing.join("; ")));
+        g.missing.clear();
+    }
+    g.finish(item)
+}
+
+#[cfg(test)]
+#[path = "rules_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "rules_oem_tests.rs"]
+mod oem_tests;
+
+#[cfg(test)]
+#[path = "rules_cpu_tests.rs"]
+mod cpu_tests;

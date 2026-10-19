@@ -1,0 +1,47 @@
+# N3 live-audit fixes: findings of the 0.1.352 live audit (window)
+
+Fixes of the live audit `docs/design/review-notes/live-audit-0.1.352-2026-10-15.md` (untracked in the main working
+tree) for the findings LC-01, LC-02, LC-05, LC-10, LC-14, LC-16, LC-17, LC-18 and LC-19, in the worktree
+`..\Perfy-wt-n22-live` (branch `wt/n22-live`, from main at 97c71cd1). One commit per finding or small related group,
+each after `cargo xtask check` exits 0. Bug classes from BC-2000 on.
+
+Status: done (2026-10-16): LC-01 (with the user's follow-up), LC-02, LC-05, LC-10, LC-14, LC-16, LC-17 (extended by
+the user), LC-18, LC-19 and HW-REPORT-BUTTON (user pick, via the coordinator) committed on `wt/n22-live`.
+
+Out of bounds for this track (other agents or pending decisions): `crates/perfy/src/ui/pages/now/strip.rs`,
+`crates/perfy/src/ui/widgets/tile.rs`, `crates/perfy/src/ui/widgets.rs`, `crates/perfy/src/ui/pages/history/`,
+`crates/perfy/src/ui/pages/advice.rs`, `crates/perfy-analyze`, `docs/dev/PROGRESS.md`.
+
+## Done
+
+| Item | Commit | Bug class | Tests |
+|---|---|---|---|
+| LC-01 Now: a series without any sample since the connection, past its first 10 s, while its source runs (`Model::not_collected`) is a device the service no longer collects (the catalogue is append-only: the USB stick, card reader and virtual disk of the audit); no rows and no warning; the Disks, Network and GPU cards name such devices in one weak "Not reporting now" line; class search: board inputs and fans, CPU card's other values | 19bf1f04 | BC-2000 (new) | `ui_now` `a_drive_the_service_no_longer_collects_is_named_once_without_a_warning` (failed before: 8 rows with warnings, no line); all `perfy` tests pass unchanged |
+| LC-02 Components: the board inputs that read exactly 0 over 15 minutes are hidden (Now's rule), the unnamed inputs collapsed under "Unidentified inputs (not checked)", rows in natural number order; the removed drives' rows of dashes go too (BC-2000) | 7ee7f724 | BC-286 (instance), BC-2000 (instance) | `ui_components` `unconnected_board_inputs_are_hidden_and_unnamed_ones_collapsed` (failed before: temp4 shown), unit `numbers_in_labels_compare_as_numbers` |
+| LC-10 Components: value columns as wide as the texts they show (up to 16 characters, grow-only); class: `widgets::live` ordinary widths for seven-digit rates (system calls, context switches, page faults, repurposed pages, NVMe operations) and storage rates up to 99 999.9 MB/s, which Now's memory, scheduler and storage rows use too | 0fa71b72 | BC-2001 (new) | `ui_components` `rates_in_the_millions_fit_their_columns` (failed before: value and minimum 4.5 points apart), unit `rates_in_the_millions_are_sized_for_seven_digits`; all `perfy` tests pass |
+| LC-01 (user input) Now: a drive, adapter or GPU without any current reading while its source reads the other devices of its card (`cards::gone`) collapses to one weak line, "<device>: no activity data" (never since the connection) or "<device>: not connected (no reading for 6 min 14 s)" (stopped), and expands with its next reading; replaces the combined "Not reporting now" line | 08fbfb0e | BC-2000 (instance) | `ui_now` `a_drive_that_never_reported_is_one_calm_line`, `an_unplugged_drive_collapses_to_one_line_and_expands_when_it_returns`, `a_gpu_that_disappears_collapses_to_one_line_and_expands_when_it_returns` (failed without the rule); all `perfy` tests pass |
+| LC-19 Components: the page file's mode, setting and files in one row "Page file: managed by Windows on all drives; in use: C:\pagefile.sys" (custom and system-managed sizes in words) | c9612f2c | none (polish) | `ui_sensors` `inventory_values_are_written_in_words_in_both_themes` (one row, no "Page file setting" or "Page files"), unit `the_page_file_is_one_row` |
+| HW-REPORT-BUTTON (user pick, via the coordinator) Sensors & coverage: the Hardware support card's command (it failed in PowerShell without `&`; Perfy is not on PATH) and its copy button are replaced by "Save the report": the window renders `perfy report`'s redacted report from a fresh Advice answer (its session, off the UI thread) and the last status, writes a new `Documents\perfy-report-<date>-<hhmmss>.md` (`-2`, ... never overwritten), shows "Saved to Documents\..." with "Open the folder" (Explorer, file selected), or why not; class search: the Compare runs hint now gives the `&` form with the full path; README's command-line section says Perfy is not on PATH and gives the `&` form | d90a1dd6 | none (feature) | `ui_support` `save_the_report_writes_the_redacted_report_and_shows_its_folder_in_both_themes`, `a_report_that_is_not_saved_says_why_in_both_themes`, `this_machine_is_supported_everywhere_in_both_themes` (no command, the button); unit `report_save` naming, no-overwrite and os write tests; `ui_compare` runs hint |
+| LC-05 Compare: an anchor names what can affect performance first (`glossary::performance_change`), then the other machine changes, counts the minor ones ("and 3 minor changes"), never shows `*.entity` ids; the default needs a change that can affect performance (a USB stick or VPN adapter alone is none); the chosen change wraps. Note: the audited default (2026-10-15 01:36:30) was right, the X3D service stopped in that second; its text led with the adapter renames | b7ab1cb4 | BC-320 (instance) | `ui_compare` `a_change_names_what_can_affect_performance_first_and_no_ids_in_both_themes`, `a_device_count_alone_is_not_the_default_change_in_both_themes` (both failed before); unit `performance_changes_leave_out_device_counts_and_ids_are_named`, `a_memory_speed_change_is_named_by_field_and_value` (BIOS before the adapter count) |
+| LC-14 Now: CCD table headings on two lines, "Max" over "15 min" and "Busiest" over "CPU" (`cpu_view::MAX_CPU` = "Busiest CPU"; the audit suggested "Busiest thread", which already names the software thread), so the card keeps its width (one-line headings broke the narrow-window and priority-order tests); the clock pair in MHz as soon as one clock is below 1 GHz ("200 / 1 160 MHz") | 9f8ecaf8 | none (polish) | `ui_now_cpu` `the_ccd_table_names_its_window_and_the_busiest_cpu_in_both_themes`, unit `clocks_below_one_gigahertz_read_in_megahertz`; `ui_widths` and `now_sections_follow_the_priority_order` unchanged |
+| LC-17 Timeline (extended by the user): each workload its own muted colour of another family than the resource hues (`palette::workload`: VR violet, Gaming teal, Compiling olive, Local AI sand, Virtual machine slate, Media mauve, General use sage; "No workload" the lane background), checked against every family shade, the background, the ok and error hues and colour-vision simulations; the band name at least 4.5:1; a legend row "Workload:" listing the workloads of the visible range (choice: the range, not all) and "No workload"; one table, no other page colours workloads | 7c808219 | BC-326 (instance) | unit `palette` `the_workload_colours_stay_apart_and_avoid_the_status_hues`, `timeline` `lane_colours_follow_the_resource_family`; `ui_timeline` `the_legend_names_the_colours_of_the_lanes_in_both_themes` |
+| LC-16 Now: Tctl below a CCD temperature is how AMD reports them: the Tctl hover ends with `TCTL_NOTE` (Tctl is a control value, the CCD sensors read the dies), the CCD table's Temp heading has a hover on AMD; values unchanged (the coordinator's choice over the audit's max-of-sources); the quantity hover names its sources by display name ("Shown: Ryzen Master SDK", "Board sensors (PawnIO): 74.0 °C", LA-16), which raw ids broke; cpu-support.md 5.3 explains it | e3289f50 | none (wording) | `ui_now` `one_row_per_quantity_lists_the_other_source_on_hover` (the note, display names), `a_stale_preferred_source_gives_way_to_the_next_fresh_one` |
+| LC-18 Sensors & coverage: the Hardware support card's Network row names the adapters by their Windows names (`net.N.alias`, at most eight, as Storage names its drives). Not done: marking removable drives on the Storage row (the inventory has no removable fact; a USB stick reads "unknown medium" only) | 7811925d | none (polish) | unit `support` `this_machine_is_supported_everywhere` ("Wi-Fi"); `ui_support` `this_machine_is_supported_everywhere_in_both_themes` ("Wi-Fi, Ethernet") |
+
+## Next
+
+1. Integration by the orchestrator (fast-forward or cherry-pick onto main). Overlaps to expect: `docs/dev/bug-classes.md`
+   (BC-2000, BC-2001 appended at the end; instances added to BC-286, BC-320, BC-326), `docs/design/ui.md`, and
+   `crates/perfy/src/ui/pages/timeline.rs` (the track renaming Limited by to Bottlenecks edits its strings; LC-17
+   touched `Colours`, `build_lanes`, `legend` and one test only).
+2. README screenshots (README-SHOTS track): the Hardware support card (the report button replaces the command), the
+   Timeline (workload colours and legend row) and Now's Disks card (gone drives as one line) changed.
+3. Left, with the reason: marking removable drives on the Hardware support card's Storage row (LC-18: the inventory
+   has no removable fact); a single network adapter that disappears keeps its rows (its source reads no other device,
+   which cannot be told apart from a stalled source); the Timeline's period summary has no swatches (the legend row
+   names the colours); the X3D service and driver rows of Components stay apart (LC-06 is another finding).
+
+## How to resume
+
+`git -C ..\Perfy-wt-n22-live log --oneline main..` lists the committed items; the first item of "Next" without a
+commit is the current one. Uncommitted changes in the worktree belong to it.

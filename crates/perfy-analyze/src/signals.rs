@@ -1,0 +1,626 @@
+//! Per-second classifier input (docs/design/analytics.md §3).
+//!
+//! A [`SecondInput`] is one second of signals, built from plain values: the collector fills it from its
+//! providers (M6b), the offline recompute from stored series, and tests from literals. It has no storage or
+//! IPC dependency. Faster sources are already reduced to one value per second (mean or max) and PresentMon
+//! frames to per-second medians; cumulative counters that the classifier compares between seconds (evicted
+//! bytes, the commit limit, NVMe thermal counters) are passed as raw totals.
+//!
+//! Every signal is optional. `None` means "not measured this second" and never counts as zero load: it lowers
+//! coverage and confidence (§9). Non-finite values are treated as missing ([`finite`]). Agent-supplied
+//! hardware series marked Degraded are passed as `None` by the caller (§9, proposed).
+
+use crate::workload::Workload;
+use perfy_model::status::ReasonCode;
+use perfy_model::time::Timestamp;
+
+/// A process, keyed by (PID, CreateTime): PIDs are reused, so the PID alone never identifies a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct ProcessKey {
+    pub pid: u32,
+    /// Process creation time (FILETIME, 100 ns units), as reported by the class 5 snapshot.
+    pub create_time: i64,
+}
+
+/// One second of classifier input.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecondInput {
+    /// Scheduled tick, UTC.
+    pub t: Timestamp,
+    pub cpu: CpuSignals,
+    pub mem: MemSignals,
+    /// One entry per adapter kept by the D3DKMT type filter (§3).
+    pub gpus: Vec<GpuSignals>,
+    /// PresentMon per-second medians of the presenting target process, if any.
+    pub frames: Option<FrameSignals>,
+    pub disks: Vec<DiskSignals>,
+    pub nets: Vec<NetSignals>,
+    pub session: SessionSignals,
+    /// Class 5 process snapshot; `None` when the snapshot is unavailable this second.
+    pub processes: Option<Vec<ProcessSample>>,
+    /// What the processes outside `processes` used, when the snapshot keeps only the top processes (the
+    /// collector stores the top 8 per resource and an "other" bucket, analytics.md §10). It counts in the
+    /// totals that shares are computed against; `None` when `processes` holds every process.
+    pub other: Option<OtherProcesses>,
+    /// Sources that are not available, with their reason (shown by Explain).
+    pub unavailable: Vec<(Source, ReasonCode)>,
+}
+
+/// CPU signals (§3, §5.1).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CpuSignals {
+    /// `u`: mean `% Processor Time` over unparked logical processors, 0-1.
+    pub busy: Option<f64>,
+    /// `u_core`: mean over unparked physical cores of the busier SMT sibling, 0-1.
+    pub busy_core: Option<f64>,
+    /// Ready threads (all processors) from the class 5 snapshot; `q` = this / unparked processors.
+    pub ready_threads: Option<f64>,
+    /// Number of unparked logical processors.
+    pub unparked: Option<u32>,
+    /// Highest busy fraction among parked logical processors (0 when none is parked).
+    pub parked_max_busy: Option<f64>,
+    /// Busy fraction of the busiest single logical processor.
+    pub max_lp_busy: Option<f64>,
+    /// Mean busy per CCD, indexed like [`crate::Inventory::ccds`]; empty when unknown.
+    pub ccd_busy: Vec<f64>,
+    /// Per CCD, indexed like [`crate::Inventory::ccds`]: every logical processor of the CCD is parked (CPU sets);
+    /// empty when unknown (X3D-PLACEMENT: the V-Cache driver parks the other CCD while a game runs).
+    pub ccd_parked: Vec<bool>,
+    /// PDH `Actual Frequency`, MHz. Its reference for `clock_deficit` is the classifier's own episode clock
+    /// (`tags::EpisodeClock`, COOLING-REF, DEC-152).
+    pub freq_mhz: Option<f64>,
+    /// The CPU_ALL run's reference clock stored with this second's label (`label.clock.reference`), MHz. Set only
+    /// by the offline recompute from the stored labels: the tag rules take it for the run already under way when
+    /// the recomputed range starts, whose first seconds lie before it (N3C-F01). `None`: no such series for this
+    /// second (labels of older builds), the replay rebuilds the reference; `Some(None)`: the series exists and the
+    /// online classifier had no reference for this second, so the replay has none either (N3K-F01). The online
+    /// classifier computes its own (`tags::EpisodeClock`).
+    pub stored_reference_mhz: Option<Option<f64>>,
+    /// Public Ryzen Master SDK values (broker helper), when available.
+    pub sdk: Option<SdkSignals>,
+    /// Windows energy meter package power (RAPL via amdppm), W. Not the PPT value.
+    pub package_power_w: Option<f64>,
+    /// `% DPC Time` and `% Interrupt Time`, 0-1 (Explain only).
+    pub dpc_time: Option<f64>,
+    pub interrupt_time: Option<f64>,
+    /// WHEA-Logger events in this second (Explain only).
+    pub whea_events: Option<u32>,
+    /// Per core group, indexed like [`crate::Inventory::ccds`]: the share of its logical processors that are
+    /// unparked, 0-1 (CPU sets); empty when unknown (cpu-support.md §6.1, `ecore_misplaced`).
+    pub ccd_unparked: Vec<f64>,
+    /// Intel values read through the broker's IntelMSR reads (cpu-support.md §4.3), when available.
+    pub msr: Option<MsrSignals>,
+}
+
+/// Intel package values from the broker's IntelMSR reads (cpu-support.md §4.3, series of the `pawnio` source).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MsrSignals {
+    /// `cpu.temp.package`, °C.
+    pub package_temp_c: Option<f64>,
+    /// `cpu.temp.limit`: TjMax minus the TCC offset, °C.
+    pub temp_limit_c: Option<f64>,
+    /// `cpu.throttle`: Perfy's throttle bits, validated by [`throttle_bits`].
+    pub throttle: Option<u32>,
+    /// `cpu.pl1.limit` and `cpu.pl2.limit` (W, when enabled) and `cpu.pl1.time` (Tau, s).
+    pub pl1_w: Option<f64>,
+    pub pl2_w: Option<f64>,
+    pub pl1_time_s: Option<f64>,
+}
+
+/// 2^24: the wire carries the throttle mask as an exact integer below it (cpu-support.md §4.3).
+const THROTTLE_LIMIT: f64 = 16_777_216.0;
+
+/// A stored `cpu.throttle` value as Perfy's throttle bits (review N3B-F09): only a finite whole number in 0 to
+/// 2^24 − 1 is a mask, and bits beyond the reasons defined so far (`perfy_model::board::intel_msr::throttle::ALL`)
+/// are dropped. Any other value (fraction, negative, NaN, 2^24 or more) is no reading.
+pub fn throttle_bits(v: f64) -> Option<u32> {
+    let whole = (0.0..THROTTLE_LIMIT).contains(&v) && v.fract() == 0.0;
+    if !whole {
+        return None;
+    }
+    // Whole and within 0..2^24: the conversion is exact.
+    let bits = v as u32;
+    Some(bits & perfy_model::board::intel_msr::throttle::ALL)
+}
+
+/// Ryzen Master SDK `GetCPUParameters` values.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SdkSignals {
+    pub ppt_w: Option<f64>,
+    pub ppt_limit_w: Option<f64>,
+    pub tdc_a: Option<f64>,
+    pub tdc_limit_a: Option<f64>,
+    pub edc_a: Option<f64>,
+    pub edc_limit_a: Option<f64>,
+    /// Tctl, °C.
+    pub tctl_c: Option<f64>,
+    /// cHTC limit, °C (default 95 °C when absent).
+    pub chtc_limit_c: Option<f64>,
+}
+
+/// Memory and commit signals (§5.2).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MemSignals {
+    /// `a`: available / visible RAM, 0-1.
+    pub available: Option<f64>,
+    /// `c`: commit / commit limit, 0-1.
+    pub commit: Option<f64>,
+    /// Committed bytes and the commit limit, bytes.
+    pub commit_bytes: Option<u64>,
+    pub commit_limit_bytes: Option<u64>,
+    /// `h`: hard page-ins, pages/s.
+    pub pages_input_per_s: Option<f64>,
+    /// Standby list / visible RAM, 0-1.
+    pub standby: Option<f64>,
+    /// Growth of the Memory Compression working set, bytes/s (negative when it shrinks).
+    pub compression_growth_bytes_per_s: Option<f64>,
+    /// GPU Process Memory `Total Committed`, summed over processes, bytes.
+    pub gpu_committed_bytes: Option<u64>,
+    /// Commit charged to `vmmem` / `VmmemWSL`, bytes.
+    pub vm_commit_bytes: Option<u64>,
+    /// Working set of the WSL/Hyper-V VM and its `.wslconfig` cap, bytes.
+    pub vm_working_set_bytes: Option<u64>,
+    pub vm_cap_bytes: Option<u64>,
+}
+
+/// Per-adapter GPU signals (§5.3), engine utilisation 0-1 per class.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GpuSignals {
+    /// Index into [`crate::Inventory::gpus`].
+    pub adapter: usize,
+    pub util_3d: Option<f64>,
+    pub util_compute: Option<f64>,
+    pub util_copy: Option<f64>,
+    /// Video Codec, Encode, Decode and JPEG engines.
+    pub util_video_codec: Option<f64>,
+    pub util_other: Option<f64>,
+    /// Overall utilisation (`gpu.util`: ADLX, NVML, PDH), 0-1. An engine counter can miss a busy adapter
+    /// entirely (a Vulkan compute load reads 0 on the PDH 3D and Compute engines while the adapter is at
+    /// 97 %; #83), so activity is the highest of the overall and engine readings ([`GpuSignals::busy`]).
+    pub util: Option<f64>,
+    /// Local (dedicated) memory in use on the adapter, bytes.
+    pub local_bytes: Option<u64>,
+    /// D3DKMT `TotalBytesEvicted` of the adapter (cumulative), bytes.
+    pub evicted_bytes_total: Option<u64>,
+    /// ADLX board power, W.
+    pub board_power_w: Option<f64>,
+    /// Board power limit in effect, W (`gpu.power.limit`: the agent's ADLX manual power tuning read, #79). The
+    /// classifier takes it before the inventory's prior ([`crate::score::gpu_power_cap_w`]).
+    pub power_cap_w: Option<f64>,
+    /// Hotspot temperature and its limit, °C (`gpu.temp.hotspot.limit`: the ADLX hotspot range maximum, #79).
+    pub hotspot_c: Option<f64>,
+    pub hotspot_limit_c: Option<f64>,
+    /// ADL PMLog `INFO_ACTIVITY_MEM`, 0-1.
+    pub mem_activity: Option<f64>,
+    /// ADL PMLog throttle status, when available (refines the `power` and `thermal` tags).
+    pub power_throttle: Option<bool>,
+    pub thermal_throttle: Option<bool>,
+}
+
+impl GpuSignals {
+    /// `g`: how busy the adapter is, the highest of the overall utilisation and the 3D and Compute engine
+    /// readings that are present; `None` when none is (never zero load). #83: the engine counters alone
+    /// called a GPU-only LLM idle (Vulkan compute is on neither PDH engine), which also thinned its
+    /// process rows, so no rule downstream could see it.
+    pub fn busy(&self) -> Option<f64> {
+        let mut out: Option<f64> = None;
+        for v in [self.util, self.util_3d, self.util_compute] {
+            if let Some(v) = ratio(v) {
+                out = Some(out.map_or(v, |o: f64| o.max(v)));
+            }
+        }
+        out
+    }
+}
+
+/// PresentMon per-second medians of the presenting process (§7.2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameSignals {
+    pub process: ProcessKey,
+    /// Presents per second.
+    pub fps: Option<f64>,
+    /// F: median frame time, ms.
+    pub frame_ms: Option<f64>,
+    /// 99th percentile frame time, ms (stutter: p99 / p50).
+    pub frame_p99_ms: Option<f64>,
+    /// Median CPU busy, GPU busy and CPU wait per frame, ms.
+    pub cpu_busy_ms: Option<f64>,
+    pub gpu_busy_ms: Option<f64>,
+    pub cpu_wait_ms: Option<f64>,
+    /// PresentMon sync interval (0 = presents without vsync), when the capture reports it *(unverified, M8)*.
+    pub sync_interval: Option<u32>,
+    /// PresentMon presentation mode code of the second (`frame.present_mode`, metrics.md: 1-5 flip or full
+    /// screen, 0 other, 6-7 composed copy).
+    pub present_mode: Option<u8>,
+    /// Frames of the second never displayed (`frame.dropped`; the spin-waiting limiter rule, DEC-150).
+    pub dropped: Option<f64>,
+}
+
+/// Per physical disk signals (§5.5).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DiskSignals {
+    /// Index into [`crate::Inventory::disks`].
+    pub disk: usize,
+    /// `b`: busy fraction (`% Disk Time` style, 0-1).
+    pub busy: Option<f64>,
+    /// `L`: mean transfer latency, ms.
+    pub latency_ms: Option<f64>,
+    /// `Q`: mean queue length.
+    pub queue: Option<f64>,
+    pub read_bytes_per_s: Option<f64>,
+    pub write_bytes_per_s: Option<f64>,
+    /// Mean bytes per transfer (selects `Lc` for HDDs).
+    pub avg_transfer_bytes: Option<f64>,
+    pub read_latency_ms: Option<f64>,
+    pub write_latency_ms: Option<f64>,
+    /// NVMe SMART log 0x02: thermal-management transition counts plus times (cumulative).
+    pub nvme_thermal_events: Option<u64>,
+    /// NVMe composite temperature and warning threshold (WCTEMP), °C.
+    pub composite_c: Option<f64>,
+    pub wctemp_c: Option<f64>,
+}
+
+/// Per network interface signals (§5.6).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct NetSignals {
+    /// Index into [`crate::Inventory::nets`].
+    pub interface: usize,
+    pub rx_bytes_per_s: Option<f64>,
+    pub tx_bytes_per_s: Option<f64>,
+    /// Current PHY rate, bit/s.
+    pub phy_bps: Option<f64>,
+    /// Wi-Fi RSSI, dBm.
+    pub rssi_dbm: Option<f64>,
+    /// TCP segments sent and retransmitted per second.
+    pub segments_sent_per_s: Option<f64>,
+    pub segments_retransmitted_per_s: Option<f64>,
+    /// Packet errors and discards per second (Explain only).
+    pub errors_per_s: Option<f64>,
+}
+
+/// User-session facts from the agent (§3).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SessionSignals {
+    /// Foreground process (image name only is ever collected).
+    pub foreground: Option<ProcessKey>,
+    pub game_mode: Option<bool>,
+    /// User input within the last 60 s (the derived flag only).
+    pub interactive: Option<bool>,
+}
+
+/// One process of the class 5 snapshot for this second.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ProcessSample {
+    pub key: ProcessKey,
+    pub parent: Option<ProcessKey>,
+    /// Image name (for example `cl.exe`); already sanitized by the collector.
+    pub image: String,
+    /// CPU time used in this second, in CPUs (2.5 = two and a half logical processors busy).
+    pub cpu: f64,
+    /// Threads at ≥ 0.9 of a CPU.
+    pub saturated_threads: u32,
+    /// The busiest thread of the process.
+    pub top_thread: Option<ThreadSample>,
+    pub private_bytes: u64,
+    /// Read plus write bytes per second.
+    pub io_bytes_per_s: f64,
+    /// Per-adapter GPU use of this process.
+    pub gpu: Vec<ProcessGpu>,
+    /// GPU memory of this process per adapter, from the stored `gpu.proc.*` series (AI.1): the process is one
+    /// of the two holding the most GPU memory on that adapter. [`ProcessSample::gpu_on`] gives it.
+    pub gpu_memory: Vec<ProcessGpuMemory>,
+    /// Label set by `perfy run --label` for this process tree.
+    pub label: Option<Workload>,
+}
+
+/// The processes left out of [`SecondInput::processes`], summed.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct OtherProcesses {
+    pub processes: u32,
+    /// CPU time used in this second, in CPUs.
+    pub cpu: f64,
+    pub private_bytes: u64,
+    /// Read plus write bytes per second.
+    pub io_bytes_per_s: f64,
+}
+
+/// A thread and its CPU fraction (0-1 of one logical processor).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ThreadSample {
+    pub tid: u32,
+    pub busy: f64,
+}
+
+/// Adapter index of per-process GPU use that is not per adapter. The stored per-process engine use (M8.13,
+/// storage.md §5) is the process's busiest engine of each class over the hardware adapters, so it stands for
+/// the process's use on whichever adapter a rule asks about ([`ProcessSample::gpu_on`]).
+pub const ANY_ADAPTER: usize = usize::MAX;
+
+/// GPU use of one process on one adapter, or on [`ANY_ADAPTER`] (PDH `GPU Engine` and `GPU Process Memory`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ProcessGpu {
+    pub adapter: usize,
+    pub util_3d: f64,
+    pub util_compute: f64,
+    pub util_video_codec: f64,
+    pub local_bytes: u64,
+    pub nonlocal_bytes: u64,
+}
+
+/// GPU memory of one process on one adapter (PDH `GPU Process Memory` `Local Usage` and `Non Local Usage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProcessGpuMemory {
+    pub adapter: usize,
+    /// Resident in the adapter's local memory (VRAM on a discrete GPU), bytes.
+    pub local_bytes: u64,
+    /// Resident in system memory reached through the GPU, bytes.
+    pub nonlocal_bytes: u64,
+}
+
+/// Data sources named in Explain's missing-source list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Source {
+    Pdh,
+    ProcessSnapshot,
+    RyzenMasterSdk,
+    EnergyMeter,
+    Agent,
+    D3dkmt,
+    Adlx,
+    PresentMon,
+    NvmeSmart,
+    Network,
+    /// The broker's IntelMSR reads through PawnIO (cpu-support.md §4.2): Intel's temperatures and power limits.
+    IntelMsr,
+}
+
+impl Source {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Source::IntelMsr => "Intel MSR reads (PawnIO)",
+            Source::Pdh => "PDH",
+            Source::ProcessSnapshot => "process snapshot",
+            Source::RyzenMasterSdk => "Ryzen Master SDK",
+            Source::EnergyMeter => "energy meter",
+            Source::Agent => "agent",
+            Source::D3dkmt => "D3DKMT",
+            Source::Adlx => "ADLX",
+            Source::PresentMon => "PresentMon",
+            Source::NvmeSmart => "NVMe SMART",
+            Source::Network => "IP Helper",
+        }
+    }
+}
+
+/// `Some(x)` only for finite values: NaN and infinities count as missing.
+pub fn finite(x: Option<f64>) -> Option<f64> {
+    x.filter(|v| v.is_finite())
+}
+
+/// A finite ratio clamped to 0-1 (PDH busy counters can exceed 100 % slightly).
+pub fn ratio(x: Option<f64>) -> Option<f64> {
+    finite(x).map(|v| v.clamp(0.0, 1.0))
+}
+
+/// The plausible range of a device temperature limit, °C: the SDK's cHTC limit, Intel's TjMax minus the TCC
+/// offset, the CPU facts table's TjMax (desktop processors have 89-105 °C), a GPU hotspot limit, an NVMe WCTEMP
+/// [P]. A value outside it (0 °C or a placeholder) is no limit, so a rule falls back to the next source (N3C-F04).
+pub const TEMPERATURE_LIMIT_C: std::ops::RangeInclusive<f64> = 50.0..=150.0;
+
+/// A temperature limit within [`TEMPERATURE_LIMIT_C`], else `None` (N3C-F04). Every reader of a temperature limit
+/// takes it through this (the tag rules, the cool-start read).
+pub fn temperature_limit_c(x: Option<f64>) -> Option<f64> {
+    finite(x).filter(|l| TEMPERATURE_LIMIT_C.contains(l))
+}
+
+/// The highest plausible package clock, MHz (the cross scan's bound since COOLING-REF).
+pub const CLOCK_MAX_MHZ: f64 = 20_000.0;
+
+/// A clock reading above 0 and at most [`CLOCK_MAX_MHZ`], else `None` (N3C-F05). Every reader of the package actual
+/// frequency or of a reference clock takes it through this (the tag rules, the episode clock, the stored reference,
+/// the cross scan and the cool-start read), so a 0 MHz glitch second is no reading everywhere.
+pub fn clock_mhz(x: Option<f64>) -> Option<f64> {
+    finite(x).filter(|f| *f > 0.0 && *f <= CLOCK_MAX_MHZ)
+}
+
+impl SecondInput {
+    /// An input with every signal missing, at tick `t`.
+    pub fn empty(t: Timestamp) -> SecondInput {
+        SecondInput {
+            t,
+            cpu: CpuSignals::default(),
+            mem: MemSignals::default(),
+            gpus: Vec::new(),
+            frames: None,
+            disks: Vec::new(),
+            nets: Vec::new(),
+            session: SessionSignals::default(),
+            processes: None,
+            other: None,
+            unavailable: Vec::new(),
+        }
+    }
+
+    pub fn process(&self, key: ProcessKey) -> Option<&ProcessSample> {
+        self.processes.as_ref()?.iter().find(|p| p.key == key)
+    }
+
+    /// CPUs used by the processes outside [`SecondInput::processes`] (0 when they are all listed).
+    pub fn other_cpu(&self) -> f64 {
+        self.other
+            .map(|o| o.cpu)
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .unwrap_or(0.0)
+    }
+
+    pub fn gpu(&self, adapter: usize) -> Option<&GpuSignals> {
+        self.gpus.iter().find(|g| g.adapter == adapter)
+    }
+}
+
+impl ProcessSample {
+    /// Image name in lower case, without a trailing `.exe`.
+    pub fn stem(&self) -> String {
+        image_stem(&self.image)
+    }
+
+    /// GPU use on one adapter (zero when the process does not use it); its memory there comes from
+    /// [`ProcessSample::gpu_memory`] when that has the adapter.
+    pub fn gpu_on(&self, adapter: usize) -> ProcessGpu {
+        let mut g = self
+            .gpu
+            .iter()
+            .copied()
+            .find(|g| g.adapter == adapter)
+            .or_else(|| self.gpu.iter().copied().find(|g| g.adapter == ANY_ADAPTER))
+            .map(|g| ProcessGpu { adapter, ..g })
+            .unwrap_or(ProcessGpu {
+                adapter,
+                ..ProcessGpu::default()
+            });
+        if let Some(m) = self.gpu_memory.iter().find(|m| m.adapter == adapter) {
+            g.local_bytes = m.local_bytes;
+            g.nonlocal_bytes = m.nonlocal_bytes;
+        }
+        g
+    }
+}
+
+/// Lower-case image name without a trailing `.exe`.
+pub fn image_stem(image: &str) -> String {
+    let lower = image.to_ascii_lowercase();
+    match lower.strip_suffix(".exe") {
+        Some(stem) => stem.to_owned(),
+        None => lower,
+    }
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::*;
+    use perfy_model::board::intel_msr::throttle;
+
+    /// N3B-F09: whole values below 2^24 are masks; known bits only.
+    #[test]
+    fn a_throttle_mask_is_a_whole_number_below_2_pow_24() {
+        assert_eq!(throttle_bits(0.0), Some(0));
+        assert_eq!(throttle_bits(9.0), Some(throttle::THERMAL | throttle::PL1));
+        assert_eq!(throttle_bits(511.0), Some(throttle::ALL));
+        assert_eq!(
+            throttle_bits(512.0 + 2.0),
+            Some(throttle::PROCHOT),
+            "unknown bit 9 dropped"
+        );
+        assert_eq!(throttle_bits(16_777_215.0), Some(throttle::ALL));
+        for bad in [
+            0.5,
+            -1.0,
+            -0.0 - 1e-9,
+            16_777_216.0,
+            1e300,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(throttle_bits(bad), None, "{bad}");
+        }
+    }
+
+    /// Any f64 decodes without a panic, and a decoded mask holds only known bits.
+    #[test]
+    fn any_value_decodes_to_known_bits_or_nothing() {
+        perfy_testkit::check("throttle-bits-any", 20_000, |rng, _| {
+            let v = match rng.below(4) {
+                0 => f64::from_bits(rng.next_u64()),
+                1 => rng.below(1 << 26) as f64,
+                2 => rng.below(1 << 26) as f64 + rng.unit_f64(),
+                _ => -(rng.below(1 << 26) as f64),
+            };
+            match throttle_bits(v) {
+                Some(b) if b & !throttle::ALL != 0 => Err(format!("{v}: unknown bits {b:#x}")),
+                Some(_) if !(v.fract() == 0.0 && (0.0..THROTTLE_LIMIT).contains(&v)) => {
+                    Err(format!("{v} accepted"))
+                }
+                _ => Ok(()),
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// N3C-F04, N3C-F05 (BC-1501): the ranges every reader shares.
+    #[test]
+    fn temperature_limits_and_clocks_have_a_plausible_range() {
+        for (v, want) in [
+            (Some(0.0), None),
+            (Some(49.9), None),
+            (Some(50.0), Some(50.0)),
+            (Some(95.0), Some(95.0)),
+            (Some(150.0), Some(150.0)),
+            (Some(200.0), None),
+            (Some(f64::NAN), None),
+            (None, None),
+        ] {
+            assert_eq!(temperature_limit_c(v), want, "{v:?}");
+        }
+        for (v, want) in [
+            (Some(0.0), None),
+            (Some(-1.0), None),
+            (Some(0.5), Some(0.5)),
+            (Some(5400.0), Some(5400.0)),
+            (Some(20_000.0), Some(20_000.0)),
+            (Some(20_000.5), None),
+            (Some(f64::INFINITY), None),
+            (None, None),
+        ] {
+            assert_eq!(clock_mhz(v), want, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn non_finite_values_count_as_missing() {
+        assert_eq!(finite(Some(f64::NAN)), None);
+        assert_eq!(finite(Some(f64::INFINITY)), None);
+        assert_eq!(finite(Some(0.5)), Some(0.5));
+        assert_eq!(ratio(Some(1.03)), Some(1.0));
+        assert_eq!(ratio(Some(-0.2)), Some(0.0));
+    }
+
+    #[test]
+    fn image_stems_are_case_insensitive_without_extension() {
+        assert_eq!(image_stem("CL.EXE"), "cl");
+        assert_eq!(image_stem("OVRServer_x64.exe"), "ovrserver_x64");
+        assert_eq!(image_stem("vmmem"), "vmmem");
+    }
+
+    #[test]
+    fn missing_gpu_use_reads_as_zero_for_that_process() {
+        let p = ProcessSample::default();
+        assert_eq!(p.gpu_on(1).util_3d, 0.0);
+        assert_eq!(p.gpu_on(1).adapter, 1);
+    }
+
+    #[test]
+    fn use_on_any_adapter_answers_for_every_adapter_after_exact_entries() {
+        let p = ProcessSample {
+            gpu: vec![
+                ProcessGpu {
+                    adapter: ANY_ADAPTER,
+                    util_3d: 0.6,
+                    ..ProcessGpu::default()
+                },
+                ProcessGpu {
+                    adapter: 2,
+                    util_3d: 0.1,
+                    ..ProcessGpu::default()
+                },
+            ],
+            ..ProcessSample::default()
+        };
+        assert_eq!((p.gpu_on(0).adapter, p.gpu_on(0).util_3d), (0, 0.6));
+        assert_eq!(p.gpu_on(2).util_3d, 0.1, "an exact entry wins");
+    }
+}

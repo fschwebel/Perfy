@@ -1,0 +1,1967 @@
+//! The UI's view of the collector: the series catalogue with display labels and domains, the latest value and a
+//! 15-minute ring of every series (Now sparklines), and the last status, diagnostics, inventory and process rows.
+//! It is updated only from session [`Event`]s, so the same pages render pipe and trace data. Ages are measured
+//! against the wall clock (UIR-07): the shell sets the clock's reading with [`Model::set_now`] before each frame,
+//! and `age` and `current_label` take it as an argument. Ring statistics come from one function (`ring_stats`).
+
+use crate::ui::source::{Event, SourceError, TopProcesses};
+use perfy_analyze::label::{LabelReason, State};
+use perfy_analyze::score::ResourceKind;
+use perfy_analyze::workload::Workload;
+use perfy_model::frame::SampleFlags;
+use perfy_model::identity::{EntityKey, SeriesDesc, SeriesId, unescape_part};
+use perfy_model::time::Timestamp;
+use perfy_wire::ui::{CatalogReply, DiagnosticsReply, HelloAck, InventorySnapshot, StatusReply};
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
+
+/// Span of the live ring kept per series (the collector's live ring holds 15 minutes, ipc.md §6.5).
+pub const LIVE_SPAN_US: i64 = 15 * 60 * 1_000_000;
+
+/// How much less than [`LIVE_SPAN_US`] the rings may cover and still count as the whole 15 minutes
+/// ([`Model::ring_start`]): the service's ring keeps the frames of the last 15 minutes by tick, so a full replay
+/// starts a second or so after the 15 minutes before the latest tick.
+pub const RING_FULL_SLACK_US: i64 = 5_000_000;
+
+/// How long a named fan header must read 0 rpm before Now says no fan is detected on it (BC-286): one minute, so
+/// that a fan that just stopped still reads "0 rpm".
+pub const EMPTY_FAN_SPAN_US: i64 = 60 * 1_000_000;
+
+/// The Now page's sections, in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Domain {
+    Cpu,
+    Memory,
+    Gpu,
+    Board,
+    Cooling,
+    Frames,
+    Disk,
+    Network,
+    Process,
+    /// The console session's values from the agent (shown in the Now page's session line, not as a card).
+    Session,
+    Other,
+}
+
+impl Domain {
+    pub const ALL: [Domain; 11] = [
+        Domain::Cpu,
+        Domain::Memory,
+        Domain::Gpu,
+        Domain::Board,
+        Domain::Cooling,
+        Domain::Frames,
+        Domain::Disk,
+        Domain::Network,
+        Domain::Process,
+        Domain::Session,
+        Domain::Other,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Domain::Cpu => "CPU",
+            Domain::Memory => "Memory",
+            Domain::Gpu => "GPU",
+            Domain::Board => "Board and fans",
+            Domain::Cooling => "Cooler",
+            Domain::Frames => "Frame timing",
+            Domain::Disk => "Disks",
+            Domain::Network => "Network",
+            Domain::Process => "Processes",
+            Domain::Session => "Session",
+            Domain::Other => "Other",
+        }
+    }
+
+    /// The section of a metric, by its domain (the first word of its name).
+    pub fn of_metric(metric: &str) -> Domain {
+        match metric.split('.').next().unwrap_or_default() {
+            "cpu" => Domain::Cpu,
+            "mem" => Domain::Memory,
+            "gpu" => Domain::Gpu,
+            "board" => Domain::Board,
+            "cooler" => Domain::Cooling,
+            "frame" => Domain::Frames,
+            "disk" => Domain::Disk,
+            "net" => Domain::Network,
+            "proc" => Domain::Process,
+            "session" => Domain::Session,
+            _ => Domain::Other,
+        }
+    }
+}
+
+/// Display labels of the metrics the UI knows (docs/design/metrics.md); others show their name. Every key is a
+/// catalogue metric (`labels_name_catalogue_metrics`).
+const METRIC_LABELS: &[(&str, &str)] = &[
+    ("cpu.busy", "Load"),
+    ("cpu.utility", "Utility"),
+    ("cpu.privileged", "Privileged time"),
+    ("cpu.dpc", "DPC time"),
+    ("cpu.interrupt", "Interrupt time"),
+    ("cpu.performance", "Performance"),
+    ("cpu.parked", "Parked"),
+    ("cpu.freq.actual", "Clock"),
+    ("cpu.freq.effective", "Effective clock"),
+    ("cpu.power.package", "Package power"),
+    ("cpu.power.cores", "Cores power"),
+    ("cpu.power.core", "Core power"),
+    ("cpu.power.noncore", "Non-core power"),
+    ("cpu.energy.package", "Package energy"),
+    ("cpu.energy.core", "Core energy"),
+    ("cpu.tctl", "Tctl"),
+    ("cpu.temp.ccd", "Temperature"),
+    ("cpu.ppt", "PPT"),
+    ("cpu.ppt.limit", "PPT limit"),
+    ("cpu.tdc", "TDC"),
+    ("cpu.tdc.limit", "TDC limit"),
+    ("cpu.edc", "EDC"),
+    ("cpu.edc.limit", "EDC limit"),
+    ("cpu.htc.limit", "HTC limit"),
+    ("cpu.voltage.core", "Core voltage"),
+    ("cpu.voltage.soc", "SoC voltage"),
+    ("cpu.temp.package", "Package temperature"),
+    ("cpu.temp.core", "Core temperature"),
+    ("cpu.temp.limit", "Temperature limit"),
+    ("cpu.throttle", "Throttle reasons"),
+    ("cpu.pl1.limit", "PL1"),
+    ("cpu.pl2.limit", "PL2"),
+    ("cpu.pl1.time", "PL1 time window"),
+    ("cpu.power.graphics", "Graphics power"),
+    ("cpu.energy.graphics", "Graphics energy"),
+    ("cpu.performance.limit", "Performance limit"),
+    ("cpu.performance.limit.flags", "Performance limit flags"),
+    ("cpu.queue.ready", "Ready queue"),
+    ("cpu.context_switches", "Context switches"),
+    ("cpu.system_calls", "System calls"),
+    ("cpu.thread.max_busy", "Busiest thread"),
+    ("cpu.thread.saturated", "Saturated threads"),
+    ("mem.used", "Used"),
+    ("mem.available", "Available"),
+    ("mem.commit", "Committed"),
+    ("mem.commit.limit", "Commit limit"),
+    ("mem.dimm.temp", "Temperature"),
+    ("mem.total", "Total"),
+    ("mem.standby", "Standby cache"),
+    ("mem.modified", "Modified"),
+    ("mem.free", "Free"),
+    ("mem.standby.lifetime", "Standby cache lifetime"),
+    ("mem.compressed", "Compressed"),
+    ("mem.pagefile.usage", "Page file usage"),
+    ("mem.page_faults", "Page faults"),
+    ("mem.pages_input", "Pages read"),
+    ("mem.pages_output", "Pages written"),
+    ("mem.repurposed", "Repurposed pages"),
+    ("gpu.util", "Load"),
+    ("gpu.util.3d", "3D load"),
+    ("gpu.util.compute", "Compute load"),
+    ("gpu.util.copy", "Copy load"),
+    ("gpu.util.video_codec", "Video codec load"),
+    ("gpu.util.other", "Other engines load"),
+    ("gpu.util.memory", "Memory controller load"),
+    ("gpu.vram.dedicated", "Dedicated VRAM"),
+    ("gpu.vram.shared", "Shared memory"),
+    ("gpu.vram.used", "VRAM used"),
+    ("gpu.vram.evicted", "Evicted VRAM"),
+    ("gpu.proc.first.pid", "Largest GPU memory user (PID)"),
+    ("gpu.proc.first.local", "Largest user's VRAM"),
+    ("gpu.proc.first.non_local", "Largest user's shared memory"),
+    ("gpu.proc.second.pid", "Second GPU memory user (PID)"),
+    ("gpu.proc.second.local", "Second user's VRAM"),
+    ("gpu.proc.second.non_local", "Second user's shared memory"),
+    ("gpu.temp", "Temperature"),
+    ("gpu.temp.hotspot", "Hotspot temperature"),
+    ("gpu.temp.memory", "Memory temperature"),
+    ("gpu.power.board", "Board power"),
+    ("gpu.power.limit", "Board power limit"),
+    ("gpu.temp.hotspot.limit", "Hotspot limit"),
+    ("gpu.clock", "Clock"),
+    ("gpu.clock.memory", "Memory clock"),
+    ("gpu.clock.reasons", "Clock limit reasons"),
+    ("gpu.pstate", "Performance state"),
+    ("gpu.pcie.tx", "PCIe sent"),
+    ("gpu.pcie.rx", "PCIe received"),
+    ("gpu.pcie.gen", "PCIe generation"),
+    ("gpu.pcie.width", "PCIe lanes"),
+    ("gpu.fan.speed", "Fan"),
+    ("gpu.fan.duty", "Fan duty"),
+    ("gpu.voltage", "Voltage"),
+    ("board.temp", "Temperature"),
+    ("board.voltage", "Voltage"),
+    ("board.fan.speed", "Speed"),
+    ("board.fan.duty", "Duty"),
+    ("cooler.temp.coolant", "Coolant"),
+    ("cooler.pump.speed", "Pump"),
+    ("cooler.pump.duty", "Pump duty"),
+    ("cooler.fan.speed", "Fan"),
+    ("cooler.fan.duty", "Fan duty"),
+    ("frame.fps", "Frame rate"),
+    ("frame.time.p50", "Frame time p50"),
+    ("frame.time.p99", "Frame time p99"),
+    ("frame.cpu.busy", "CPU busy per frame"),
+    ("frame.cpu.wait", "CPU wait per frame"),
+    ("frame.gpu.busy", "GPU busy per frame"),
+    ("frame.latency.display", "Display latency"),
+    ("frame.latency.input", "Input latency"),
+    ("frame.dropped", "Dropped frames"),
+    ("frame.present_mode", "Present mode"),
+    ("frame.sync_interval", "Vsync"),
+    ("frame.pid", "Target PID"),
+    ("frame.capture.cpu", "Capture CPU"),
+    ("frame.capture.rejected", "Rejected rows"),
+    ("session.interactive", "Interactive"),
+    ("session.game_mode", "Game Mode"),
+    ("session.game_listed", "Listed as a game"),
+    ("label.state", "State"),
+    ("label.reason", "State reason"),
+    ("label.workload", "Workload"),
+    ("label.confidence", "Confidence"),
+    ("label.headroom", "Frame headroom"),
+    ("label.tags", "Tags"),
+    ("label.version", "Classifier version"),
+    ("label.score.cpu_all", "CPU (all cores) score"),
+    ("label.score.cpu_1t", "CPU (single thread) score"),
+    ("label.score.mem", "Memory score"),
+    ("label.score.commit", "Commit charge score"),
+    ("label.score.mem_bw", "Memory bandwidth score"),
+    ("label.score.gpu", "GPU score"),
+    ("label.score.vram", "VRAM score"),
+    ("label.score.disk", "Disk score"),
+    ("label.score.net", "Network score"),
+    ("label.role.cpu_all", "CPU (all cores) role"),
+    ("label.role.cpu_1t", "CPU (single thread) role"),
+    ("label.role.mem", "Memory role"),
+    ("label.role.commit", "Commit charge role"),
+    ("label.role.mem_bw", "Memory bandwidth role"),
+    ("label.role.gpu", "GPU role"),
+    ("label.role.vram", "VRAM role"),
+    ("label.role.disk", "Disk role"),
+    ("label.role.net", "Network role"),
+    ("label.clock.reference", "CPU (all cores) reference clock"),
+    ("disk.busy", "Active time"),
+    ("disk.read.bytes", "Read"),
+    ("disk.write.bytes", "Write"),
+    ("disk.read.latency", "Read latency"),
+    ("disk.write.latency", "Write latency"),
+    ("disk.read.ops", "Reads"),
+    ("disk.write.ops", "Writes"),
+    ("disk.queue", "Queue length"),
+    ("disk.temp", "Temperature"),
+    ("disk.wear", "Wear"),
+    ("disk.spare", "Available spare"),
+    ("disk.critical_warning", "Critical warning"),
+    ("disk.media_errors", "Media errors"),
+    ("disk.unsafe_shutdowns", "Unsafe shutdowns"),
+    ("disk.written", "Written"),
+    ("disk.throttle.time", "Thermal throttling time"),
+    ("disk.reallocated", "Reallocated sectors"),
+    ("disk.pending", "Pending sectors"),
+    ("disk.uncorrectable", "Uncorrectable sectors"),
+    ("disk.crc_errors", "CRC errors"),
+    ("disk.fill", "Fill level"),
+    ("net.rx", "Received"),
+    ("net.tx", "Sent"),
+    ("net.rx.errors", "Receive errors"),
+    ("net.tx.errors", "Send errors"),
+    ("net.rx.discards", "Receive discards"),
+    ("net.tx.discards", "Send discards"),
+    ("net.link.rx", "Receive link speed"),
+    ("net.link.tx", "Send link speed"),
+    ("net.wifi.rssi", "Wi-Fi signal"),
+    ("net.tcp.retransmits", "TCP retransmits"),
+    ("proc.count", "Processes"),
+    ("proc.threads", "Threads"),
+    ("proc.handles", "Handles"),
+    ("self.cpu.time", "Collector CPU time"),
+    ("self.mem.working_set", "Collector working set"),
+    ("self.mem.private", "Collector private bytes"),
+    ("self.handles", "Collector handles"),
+    ("self.threads", "Collector threads"),
+    ("self.relabel.busy", "Collector relabel busy time"),
+];
+
+/// Labels that depend on the source: ADLX's `gpu.temp` is the edge temperature, NVML's the die temperature (D3DKMT's
+/// is not specified).
+const SOURCE_LABELS: &[(&str, &str, &str)] = &[
+    ("gpu.temp", "adlx", "Edge temperature"),
+    ("gpu.temp", "nvml", "Die temperature"),
+];
+
+/// The display label of a metric written by `source`.
+pub fn metric_label(metric: &str, source: &str) -> String {
+    if let Some((_, _, l)) = SOURCE_LABELS
+        .iter()
+        .find(|(m, s, _)| *m == metric && *s == source)
+    {
+        return (*l).to_owned();
+    }
+    METRIC_LABELS
+        .iter()
+        .find(|(m, _)| *m == metric)
+        .map_or_else(|| metric.to_owned(), |(_, l)| (*l).to_owned())
+}
+
+/// A Super I/O input of a chip entity name (`nct6687d-r.temp4`): the input (`temp4`) and its probable board name
+/// from the profile, `None` for an input without a checked name.
+fn board_input(name: &str) -> Option<(&str, Option<&'static str>)> {
+    let input = name.strip_prefix("nct6687d-r.")?;
+    let split = input
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(input.len());
+    let (kind, number) = input.split_at(split);
+    // The names of the one Super I/O profile, from its table (BC-276: one table, no copy here).
+    let profile = &perfy_model::board::nct6687::MSI;
+    let probable = number.parse::<usize>().ok().and_then(|n| match kind {
+        "temp" => profile.temperatures.get(n)?.label,
+        "vin" => profile.voltages.get(n)?.label,
+        "fan" => profile.fans.get(n)?.label,
+        _ => None,
+    });
+    Some((input, probable))
+}
+
+/// The label of a chip entity (`chip/<name>`): Super I/O inputs with their probable board name, DDR5 hubs by
+/// SMBus address, the Kraken.
+fn chip_label(name: &str) -> String {
+    if let Some((input, probable)) = board_input(name) {
+        return match probable {
+            Some(p) => format!("Board {input} ({p})"),
+            None => format!("Board {input}"),
+        };
+    }
+    if let Some(address) = name.strip_prefix("spd5118-") {
+        return format!("DIMM 0x{address}");
+    }
+    if name == "kraken" {
+        return "Kraken".to_owned();
+    }
+    name.to_owned()
+}
+
+/// The label of a core group or core entity (`cpu/pkg0/ccd1` → `CPU CCD 1`, `cpu/pkg0/ccd0/core3` → `CPU CCD 0 core
+/// 3`); by the inventory's CPU facts ([`CpuFacts`], cpu-support.md §5.3) the same entities read `CPU P-cores`,
+/// `CPU E-cores 2`, `CPU P-core 3`, `CPU All cores`; the V-Cache group (`vcache`, the relative rule when the facts
+/// name no vendor) reads `CPU CCD 0 (V-Cache)`. `None` for any other key.
+fn cpu_group_label(
+    key: &str,
+    facts: &crate::ui::cpu_view::CpuFacts,
+    vcache: Option<u16>,
+) -> Option<String> {
+    use crate::ui::cpu_view::{CpuEntity, GroupKind, parse_entity};
+    match parse_entity(key)? {
+        CpuEntity::Ccd { package, ccd } => {
+            Some(format!("CPU {}", facts.group_label(package, ccd, vcache)))
+        }
+        CpuEntity::Core { package, ccd, core } => Some(match facts.kind(package, ccd) {
+            GroupKind::PCores | GroupKind::ECluster => {
+                format!("CPU {}", facts.core_label(package, ccd, core))
+            }
+            GroupKind::Cores => format!("CPU core {core}"),
+            GroupKind::Ccd | GroupKind::Unknown => format!(
+                "CPU {} core {core}",
+                facts.group_label(package, ccd, vcache)
+            ),
+        }),
+        CpuEntity::Package { .. } | CpuEntity::Logical { .. } => None,
+    }
+}
+
+/// The display label of an entity key (`cpu/pkg0` → `CPU package 0`; disks show their model; GPUs their PCI vendor
+/// and device ids; network adapters their position in the catalogue).
+fn entity_label(key: &str, net_ordinal: usize) -> String {
+    let mut parts = key.split('/');
+    let kind = parts.next().unwrap_or_default();
+    let rest: Vec<&str> = parts.collect();
+    let num = |p: &str, prefix: &str| p.strip_prefix(prefix).unwrap_or(p).to_owned();
+    match (kind, rest.as_slice()) {
+        ("sys", _) => "System".to_owned(),
+        ("mem", _) => "Memory".to_owned(),
+        ("cpu", [pkg]) => format!("CPU package {}", num(pkg, "pkg")),
+        ("cpu", [_, _] | [_, _, _]) => {
+            cpu_group_label(key, &Default::default(), None).unwrap_or_else(|| key.to_owned())
+        }
+        ("cpu", [_, _, core, lp]) => {
+            format!("CPU core {} thread {}", num(core, "core"), num(lp, "lp"))
+        }
+        ("gpu", [id]) => {
+            let id = unescape_part(id).unwrap_or_default().to_ascii_uppercase();
+            let field = |name: &str| {
+                id.split(['\\', '&'])
+                    .find_map(|f| f.strip_prefix(name))
+                    .map(|v| v.chars().take(4).collect::<String>())
+            };
+            match (field("VEN_"), field("DEV_")) {
+                (Some(v), Some(d)) => format!("GPU {v}:{d}"),
+                _ => "GPU".to_owned(),
+            }
+        }
+        ("disk", [model, _]) => unescape_part(model).unwrap_or_else(|| "Disk".to_owned()),
+        ("net", _) => format!("Network adapter {net_ordinal}"),
+        ("chip", [name]) => {
+            unescape_part(name).map_or_else(|| "Chip".to_owned(), |n| chip_label(&n))
+        }
+        _ => key.to_owned(),
+    }
+}
+
+/// One catalogue entry with its display names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeriesInfo {
+    pub id: SeriesId,
+    pub desc: SeriesDesc,
+    pub domain: Domain,
+    pub metric_label: String,
+    pub entity_label: String,
+}
+
+impl SeriesInfo {
+    /// `<entity>: <metric>`, unique per series on a page; also the accessible name of its value.
+    pub fn caption(&self) -> String {
+        format!("{}: {}", self.entity_label, self.metric_label)
+    }
+
+    pub fn metric(&self) -> &str {
+        self.desc.key.metric.as_str()
+    }
+
+    /// The Super I/O input of the series (`temp0`, `vin4`, `fan1`) and its board name from the profile (`CPU`,
+    /// `Vcore`, `PUMP_SYS1`; `None` for an input without a checked name); `None` on other entities.
+    pub fn board_input(&self) -> Option<(String, Option<&'static str>)> {
+        let name = unescape_part(self.desc.key.entity.as_str().strip_prefix("chip/")?)?;
+        board_input(&name).map(|(input, probable)| (input.to_owned(), probable))
+    }
+
+    /// Whether the series belongs to a Super I/O input without a board name in the profile (BC-286): such an
+    /// input may be unconnected on this board.
+    pub fn is_unnamed_board_input(&self) -> bool {
+        self.desc
+            .key
+            .entity
+            .as_str()
+            .strip_prefix("chip/")
+            .and_then(unescape_part)
+            .and_then(|n| board_input(&n).map(|(_, name)| name.is_none()))
+            .unwrap_or(false)
+    }
+
+    /// Whether the series is one of the classifier's `label.*` series (UIR-08: Now shows them through the limiter
+    /// line and its hover text instead of rows of the Other card).
+    pub fn is_classifier(&self) -> bool {
+        self.metric().starts_with("label.")
+    }
+}
+
+/// Latest value and the 15-minute ring of one series.
+#[derive(Debug, Clone, Default)]
+pub struct Live {
+    pub last: Option<(Timestamp, Option<f64>, SampleFlags)>,
+    /// (tick µs, value) of valid samples, oldest first.
+    pub ring: VecDeque<(i64, f64)>,
+    /// The shortest interval seen between two samples, in µs: the series' period.
+    pub period_us: Option<i64>,
+}
+
+/// How current the latest sample of a series is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    /// A value from the latest sample due.
+    Fresh,
+    /// The latest sample has no value; its flags say why (STALE, SOURCE_ERROR).
+    NoValue(SampleFlags),
+    /// No sample for more than two and a half periods before the clock's reading.
+    Old { age_us: i64 },
+    /// A value flagged ESTIMATED (R19-F02, R20-F02): the source carried its last reading through a tick on which
+    /// the bus was busy (PawnIO, the Ryzen Master SDK). Shown weak, as an old value.
+    Estimated,
+    /// The latest sample is flagged IMPLAUSIBLE (DEC-125): kept as read (or without a value) and shown tagged,
+    /// never as a normal reading and never in statistics.
+    Implausible,
+}
+
+impl Freshness {
+    pub fn is_fresh(self) -> bool {
+        self == Freshness::Fresh
+    }
+
+    /// The text shown next to a value.
+    pub fn text(self) -> String {
+        match self {
+            Freshness::Fresh => "fresh".to_owned(),
+            Freshness::NoValue(f) if f.contains(SampleFlags::SOURCE_ERROR) => {
+                "source error".to_owned()
+            }
+            Freshness::NoValue(f) if f.contains(SampleFlags::STALE) => {
+                "stale: no reading".to_owned()
+            }
+            Freshness::NoValue(_) => "no value".to_owned(),
+            Freshness::Estimated => ESTIMATED_TEXT.to_owned(),
+            Freshness::Implausible => IMPLAUSIBLE_TAG.to_owned(),
+            Freshness::Old { age_us } => {
+                // BC-225: no line break between the number and its unit.
+                format!("stale: no sample for {}\u{a0}s", age_us / 1_000_000)
+            }
+        }
+    }
+}
+
+/// The tag shown with a value flagged IMPLAUSIBLE (DEC-125).
+pub const IMPLAUSIBLE_TAG: &str = "implausible";
+
+/// The freshness text of a value flagged ESTIMATED.
+pub const ESTIMATED_TEXT: &str = "estimated: last reading carried through a busy bus";
+
+/// The role metrics of the live label (`label.role.<kind>`, analytics.md §11.1) and their resource kinds, in
+/// catalogue order.
+pub const ROLE_METRICS: [(&str, ResourceKind); 9] = [
+    ("label.role.cpu_all", ResourceKind::CpuAll),
+    ("label.role.cpu_1t", ResourceKind::Cpu1T),
+    ("label.role.mem", ResourceKind::Mem),
+    ("label.role.commit", ResourceKind::Commit),
+    ("label.role.mem_bw", ResourceKind::MemBw),
+    ("label.role.gpu", ResourceKind::Gpu),
+    ("label.role.vram", ResourceKind::Vram),
+    ("label.role.disk", ResourceKind::Disk),
+    ("label.role.net", ResourceKind::Net),
+];
+
+/// The role code of the dominant resource (`label.role.*` = 3).
+pub const ROLE_DOMINANT: f64 = 3.0;
+
+/// The latest live label of the collector's classifier (UIR-08).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveLabel {
+    pub state: State,
+    /// The dominant resource and its entity; ties go to the first in catalogue order.
+    pub dominant: Option<(ResourceKind, EntityKey)>,
+    pub workload: Option<Workload>,
+    /// 0-1.
+    pub confidence: Option<f64>,
+    pub reason: Option<LabelReason>,
+    /// Age of the `label.state` sample against the clock, in µs.
+    pub age_us: i64,
+}
+
+/// Minimum, maximum and mean of the valid samples of a live ring (UIR-26).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RingStats {
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
+    /// Number of valid samples.
+    pub count: usize,
+}
+
+impl RingStats {
+    /// The statistics of the finite values of `values`; `None` without one.
+    pub fn of(values: impl IntoIterator<Item = f64>) -> Option<RingStats> {
+        let (min, max, sum, count) = values.into_iter().filter(|v| v.is_finite()).fold(
+            (f64::INFINITY, f64::NEG_INFINITY, 0.0, 0usize),
+            |(min, max, sum, n), v| (min.min(v), max.max(v), sum + v, n + 1),
+        );
+        (count > 0).then(|| RingStats {
+            min,
+            max,
+            mean: sum / count as f64,
+            count,
+        })
+    }
+}
+
+/// The connection state shown in the status line.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Connection {
+    Connecting,
+    Connected {
+        ack: HelloAck,
+        description: String,
+    },
+    Disconnected {
+        error: SourceError,
+        /// When the session tries again, on the UI clock: the reported delay added to the clock's reading when the
+        /// event arrived, so that the countdown moves (UIR-07).
+        retry_at: Timestamp,
+    },
+}
+
+/// The service is slow, not gone (BUSY-BANNER): a request timed out and the session tries again. The connection state
+/// stays what it was and the live values stay shown, with their age.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Busy {
+    /// When the session tries again, on the UI clock.
+    pub retry_at: Timestamp,
+    /// BOUND: the error of a request that stayed busy several times in a row (`SourceError::attempts`), shown in the
+    /// busy notice instead of retrying silently.
+    pub repeated: Option<SourceError>,
+}
+
+/// Everything the pages show.
+#[derive(Debug, Clone)]
+pub struct Model {
+    pub connection: Connection,
+    /// Set while the service is busy (a request timed out); cleared when the connection is made again or lost.
+    pub busy: Option<Busy>,
+    pub series: BTreeMap<SeriesId, SeriesInfo>,
+    pub live: BTreeMap<SeriesId, Live>,
+    pub latest_tick: Option<Timestamp>,
+    /// The oldest tick received on this connection: the start of the replayed live ring, so the start of what the
+    /// window knows (LD-02, LD-03).
+    first_tick: Option<Timestamp>,
+    pub status: Option<StatusReply>,
+    pub diagnostics: Option<DiagnosticsReply>,
+    /// `None` until the first reply; `Some(None)` when the collector has no snapshot.
+    pub inventory: Option<Option<InventorySnapshot>>,
+    pub processes: Option<Result<Option<TopProcesses>, SourceError>>,
+    /// The last `Health` answer (UIR-34) and when it arrived on the UI clock; cleared by a new connection.
+    pub health: Option<(
+        Result<perfy_wire::health::HealthReply, SourceError>,
+        Option<Timestamp>,
+    )>,
+    /// The last `AdviceStatus` answer (v5, ADVICE-BG); cleared by a new connection.
+    pub advice_status: Option<Result<perfy_wire::advice::AdviceStatusReply, SourceError>>,
+    pub lagged_frames: u64,
+    /// The UI clock's reading for this frame ([`Model::set_now`]); `None` until the shell sets it.
+    now: Option<Timestamp>,
+    /// When the current connection was established, on the UI clock.
+    pub connected_at: Option<Timestamp>,
+    /// A connection was made and is being made again ([`Event::Connecting`] while connected): the values of the
+    /// previous connection are not current any more and not yet replaced.
+    reconnecting: bool,
+    /// The shortest period between two samples of any series on this connection, µs.
+    fastest_period_us: Option<i64>,
+    /// The drive the Storage tile follows on this connection ([`Model::followed_disk`]).
+    followed_disk: Option<SeriesId>,
+}
+
+/// How much higher another drive's mean active time must be than the followed drive's before the Storage tile
+/// follows the other one (TILE-DRIVE): a chart that changed drive at every crossing of two means would change
+/// completely.
+pub const FOLLOW_SWITCH_FACTOR: f64 = 1.25;
+
+impl Default for Model {
+    fn default() -> Self {
+        Model {
+            connection: Connection::Connecting,
+            busy: None,
+            series: BTreeMap::new(),
+            live: BTreeMap::new(),
+            latest_tick: None,
+            first_tick: None,
+            status: None,
+            diagnostics: None,
+            inventory: None,
+            processes: None,
+            health: None,
+            advice_status: None,
+            lagged_frames: 0,
+            now: None,
+            connected_at: None,
+            reconnecting: false,
+            fastest_period_us: None,
+            followed_disk: None,
+        }
+    }
+}
+
+impl Model {
+    /// Sets the UI clock's reading (the injected `App::clock`), against which freshness, ages and the reconnect
+    /// countdown are measured. The shell calls it before applying events and drawing a frame.
+    pub fn set_now(&mut self, now: Timestamp) {
+        self.now = Some(now);
+    }
+
+    /// The UI clock's reading set by [`Model::set_now`]; the latest tick before the first call.
+    pub fn now(&self) -> Option<Timestamp> {
+        self.now.or(self.latest_tick)
+    }
+
+    /// Applies one session event. Returns the events the model does not handle (query answers).
+    pub fn apply(&mut self, event: Event) -> Option<Event> {
+        match event {
+            Event::Connecting => {
+                // A busy service is not reconnecting in the user's eyes: the state stays as it was.
+                if self.busy.is_none()
+                    && !matches!(self.connection, Connection::Disconnected { .. })
+                {
+                    self.reconnecting = matches!(self.connection, Connection::Connected { .. });
+                    self.connection = Connection::Connecting;
+                }
+            }
+            Event::Connected { ack, description } => {
+                let was_busy = self.busy.take().is_some();
+                self.reconnecting = false;
+                self.connection = Connection::Connected { ack, description };
+                // Dropped frames are counted per connection (UIR-09); the health counters belong to the service.
+                self.lagged_frames = 0;
+                self.health = None;
+                self.advice_status = None;
+                // A new connection replays the live ring from its start, except after a busy spell, where the
+                // values received so far stay (the replay adds only the frames after the latest).
+                if !was_busy {
+                    self.connected_at = self.now();
+                    self.live.clear();
+                    self.latest_tick = None;
+                    self.first_tick = None;
+                    self.fastest_period_us = None;
+                    self.followed_disk = None;
+                }
+            }
+            Event::Busy { error, retry_in } => {
+                let now = self.now().unwrap_or(Timestamp::from_micros(0));
+                let delay = i64::try_from(retry_in.as_micros()).unwrap_or(i64::MAX);
+                self.busy = Some(Busy {
+                    retry_at: now.checked_add_micros(delay).unwrap_or(now),
+                    repeated: (error.attempts > 0).then(|| error.clone()),
+                });
+            }
+            Event::Recovered => self.busy = None,
+            Event::Disconnected { error, retry_in } => {
+                self.busy = None;
+                self.reconnecting = false;
+                let now = self.now().unwrap_or(Timestamp::from_micros(0));
+                let delay = i64::try_from(retry_in.as_micros()).unwrap_or(i64::MAX);
+                self.connection = Connection::Disconnected {
+                    error,
+                    retry_at: now.checked_add_micros(delay).unwrap_or(now),
+                };
+                self.connected_at = None;
+            }
+            Event::Status(s) => self.status = Some(s),
+            Event::Diagnostics(d) => self.diagnostics = Some(d),
+            Event::Inventory(i) => {
+                self.inventory = Some(i);
+                self.name_devices();
+                self.mark_vcache();
+            }
+            Event::Processes(p) => self.processes = Some(p),
+            Event::Health(h) => self.health = Some((h, self.now())),
+            Event::AdviceStatus(a) => self.advice_status = Some(a),
+            Event::Catalog(c) => self.set_catalog(c),
+            Event::Lagged { dropped } => {
+                self.lagged_frames = self.lagged_frames.saturating_add(dropped);
+            }
+            Event::Frame(frame) => {
+                let tick = frame.tick;
+                if self.latest_tick.is_none_or(|t| tick > t) {
+                    self.latest_tick = Some(tick);
+                }
+                if self.first_tick.is_none_or(|t| tick < t) {
+                    self.first_tick = Some(tick);
+                }
+                let horizon = tick.micros().saturating_sub(LIVE_SPAN_US);
+                for (id, sample) in frame.samples {
+                    let live = self.live.entry(id).or_default();
+                    if let Some((t, _, _)) = live.last
+                        && tick > t
+                    {
+                        let gap = tick.micros_since(t);
+                        let period = live.period_us.map_or(gap, |p| p.min(gap));
+                        live.period_us = Some(period);
+                        self.fastest_period_us =
+                            Some(self.fastest_period_us.map_or(period, |p| p.min(period)));
+                    }
+                    if live.last.is_none_or(|(t, _, _)| tick >= t) {
+                        live.last = Some((tick, sample.value, sample.flags));
+                    }
+                    // DEC-125: statistics and sparklines hold usable values only.
+                    if let Some(v) = sample.usable()
+                        && live.ring.back().is_none_or(|(t, _)| tick.micros() > *t)
+                    {
+                        live.ring.push_back((tick.micros(), v));
+                    }
+                    while live.ring.front().is_some_and(|(t, _)| *t < horizon) {
+                        live.ring.pop_front();
+                    }
+                }
+                self.update_followed_disk();
+            }
+            other @ (Event::Series { .. }
+            | Event::SeriesMeans { .. }
+            | Event::Advice { .. }
+            | Event::Compare { .. }
+            | Event::Timeline { .. }
+            | Event::Explain { .. }
+            | Event::Sessions { .. }
+            | Event::SessionDetail { .. }) => {
+                return Some(other);
+            }
+        }
+        None
+    }
+
+    fn set_catalog(&mut self, catalog: CatalogReply) {
+        let CatalogReply::Full { series, .. } = catalog else {
+            return;
+        };
+        let mut nets: Vec<String> = Vec::new();
+        let mut infos: Vec<SeriesInfo> = series
+            .into_iter()
+            .map(|e| {
+                let key = e.desc.key.entity.as_str().to_owned();
+                if key.starts_with("net/") && !nets.contains(&key) {
+                    nets.push(key.clone());
+                }
+                let ordinal = nets.iter().position(|k| *k == key).map_or(0, |p| p + 1);
+                let metric = e.desc.key.metric.as_str();
+                SeriesInfo {
+                    id: e.id,
+                    domain: Domain::of_metric(metric),
+                    metric_label: metric_label(metric, e.desc.key.source.as_str()),
+                    entity_label: entity_label(&key, ordinal),
+                    desc: e.desc,
+                }
+            })
+            .collect();
+        // Two sources of one metric on one entity (Tctl from rmsdk and pawnio, GPU load from pdh and adlx):
+        // the label names the source by its display name (LA-16: "Tctl, Ryzen Master SDK", not "Tctl (rmsdk)"), so
+        // that every caption stays unique.
+        let captions: Vec<String> = infos.iter().map(SeriesInfo::caption).collect();
+        for (i, info) in infos.iter_mut().enumerate() {
+            if let Some(own) = captions.get(i)
+                && captions.iter().filter(|c| *c == own).count() > 1
+            {
+                info.metric_label = format!(
+                    "{}, {}",
+                    info.metric_label,
+                    crate::ui::source_names::display_name(info.desc.key.source.as_str())
+                );
+            }
+        }
+        self.series = infos.into_iter().map(|i| (i.id, i)).collect();
+        self.name_devices();
+        self.mark_vcache();
+    }
+
+    /// Names the core groups and cores in the label of every CCD and core entity (`CPU CCD 0 (V-Cache)`, `CPU
+    /// P-cores`), from the inventory's CPU facts; a catalogue or inventory that arrives later relabels them, and
+    /// labels carry no mark when the facts are absent or symmetric.
+    fn mark_vcache(&mut self) {
+        let vcache = self.vcache_ccd();
+        let facts = self.cpu_facts();
+        for info in self.series.values_mut() {
+            if let Some(label) = cpu_group_label(info.desc.key.entity.as_str(), &facts, vcache) {
+                info.entity_label = label;
+            }
+        }
+    }
+
+    /// The V-Cache CCD of the inventory's L3 facts ([`crate::ui::cpu_view::vcache_ccd`]): the relative rule, the
+    /// label fallback when the facts name no vendor.
+    pub fn vcache_ccd(&self) -> Option<u16> {
+        let snapshot = self.inventory.as_ref().and_then(Option::as_ref)?;
+        crate::ui::cpu_view::vcache_ccd(
+            snapshot
+                .items
+                .iter()
+                .map(|i| (i.key.as_str(), i.value.as_str())),
+        )
+    }
+
+    /// The inventory's CPU facts for the labels (cpu-support.md §5.2); empty without an inventory, which reads as
+    /// the labels of a CPU with several CCDs.
+    pub fn cpu_facts(&self) -> crate::ui::cpu_view::CpuFacts {
+        let snapshot = self.inventory.as_ref().and_then(Option::as_ref);
+        crate::ui::cpu_view::CpuFacts::from_items(
+            snapshot
+                .into_iter()
+                .flat_map(|s| &s.items)
+                .map(|i| (i.key.as_str(), i.value.as_str())),
+        )
+    }
+
+    /// The devices the inventory names (BC-375), for texts that name a device by its entity key.
+    pub fn device_names(&self) -> crate::ui::device_names::DeviceNames {
+        crate::ui::device_names::DeviceNames::from_snapshot(
+            self.inventory.as_ref().and_then(Option::as_ref),
+        )
+    }
+
+    /// Names the GPUs, drives and network adapters of the catalogue from the inventory (PA-03, LUI-07): "AMD
+    /// Radeon RX 9070" for `GPU 1002:7550`, "C: WD_BLACK SN850X 4000GB (NVMe)" for a drive, the adapter's alias
+    /// for "Network adapter 1". A name two entities would share, or one the inventory does not give, keeps the
+    /// catalogue label.
+    fn name_devices(&mut self) {
+        let devices = crate::ui::device_names::DeviceNames::from_snapshot(
+            self.inventory.as_ref().and_then(Option::as_ref),
+        );
+        if devices.is_empty() {
+            return;
+        }
+        let mut names: BTreeMap<String, String> = BTreeMap::new();
+        for info in self.series.values() {
+            let key = info.desc.key.entity.as_str();
+            if let Some(name) = devices.entity(key) {
+                names.insert(key.to_owned(), name);
+            }
+        }
+        for info in self.series.values_mut() {
+            let key = info.desc.key.entity.as_str();
+            let Some(name) = names.get(key) else { continue };
+            if names.iter().filter(|(_, n)| *n == name).count() == 1 {
+                info.entity_label = name.clone();
+            }
+        }
+    }
+
+    /// How current the latest sample of `id` is at the UI clock's reading ([`Model::set_now`]); `None` before its
+    /// first sample. A series becomes `Old` when no sample arrived for 2.5 of its periods ([`Model::period_of`]),
+    /// also while no frame arrives at all (a stalled or lost collector, UIR-07).
+    pub fn freshness(&self, id: SeriesId) -> Option<Freshness> {
+        let live = self.current(id)?;
+        let (t, value, flags) = live.last?;
+        if flags.contains(SampleFlags::IMPLAUSIBLE) {
+            return Some(Freshness::Implausible);
+        }
+        if value.is_none() {
+            return Some(Freshness::NoValue(flags));
+        }
+        let age = self.now().map_or(0, |n| n.micros_since(t).max(0));
+        match self.period_of(id) {
+            Some(p) if age.saturating_mul(2) > p.saturating_mul(5) => {
+                Some(Freshness::Old { age_us: age })
+            }
+            _ if flags.contains(SampleFlags::ESTIMATED) => Some(Freshness::Estimated),
+            _ => Some(Freshness::Fresh),
+        }
+    }
+
+    /// Whether `id` had a valid value within 2.5 of its periods ([`Model::period_of`]) before the clock's reading
+    /// (BC-331): a source that misses one sample between valid ones still delivers. Without a known period (one
+    /// sample so far of a source that samples each second), whether that sample has a value.
+    pub fn recently_valid(&self, id: SeriesId) -> bool {
+        let Some(live) = self.current(id) else {
+            return false;
+        };
+        let Some(&(t, _)) = live.ring.back() else {
+            return false;
+        };
+        match self.period_of(id) {
+            Some(p) => {
+                let age = self
+                    .now()
+                    .map_or(0, |n| n.micros().saturating_sub(t).max(0));
+                age.saturating_mul(2) <= p.saturating_mul(5)
+            }
+            None => live.last.is_some_and(|(_, v, f)| f.usable(v).is_some()),
+        }
+    }
+
+    /// The sampling period of `id` in µs: the shortest interval seen between two of its samples on this
+    /// connection, else, for a source that samples less often than once a second, its period
+    /// ([`perfy_model::metrics::slow_period_us`]: SMART every 10 min), so that a slow series is judged by its own
+    /// period from its first sample on (LD-02, BC-2300); `None` before two samples of any other series.
+    pub fn period_of(&self, id: SeriesId) -> Option<i64> {
+        self.live.get(&id).and_then(|l| l.period_us).or_else(|| {
+            self.series
+                .get(&id)
+                .and_then(|s| perfy_model::metrics::slow_period_us(s.desc.key.source.as_str()))
+        })
+    }
+
+    /// Whether the first sample of `info`, which has none on this connection, is late (LD-02, BC-2300): the
+    /// window's data (the replayed ring and what came after it, [`Model::first_tick`]) holds no sample of it over
+    /// more than 2.5 of its periods ([`Model::period_of`]); a series of a source that samples each second is late
+    /// once the first seconds of the connection are over ([`crate::ui::tone::starting`]). A SMART series, read
+    /// every 10 minutes, is not late in a window opened 8 minutes after its last reading. `false` once it has a
+    /// sample.
+    pub fn first_sample_late(&self, info: &SeriesInfo) -> bool {
+        if self.live.get(&info.id).is_some_and(|l| l.last.is_some())
+            || crate::ui::tone::starting(self)
+        {
+            return false;
+        }
+        let Some(period) = self.period_of(info.id) else {
+            return true;
+        };
+        let since = match (self.first_tick, self.connected_at) {
+            (Some(f), Some(c)) => f.min(c),
+            (Some(t), None) | (None, Some(t)) => t,
+            (None, None) => return false,
+        };
+        self.now()
+            .is_some_and(|now| now.micros_since(since).saturating_mul(2) > period.saturating_mul(5))
+    }
+
+    /// The oldest tick received on this connection (the start of the replayed live ring); `None` before a frame.
+    pub fn first_tick(&self) -> Option<Timestamp> {
+        self.first_tick
+    }
+
+    /// Where the window's live rings start while they cover less than [`LIVE_SPAN_US`] (LD-03, BC-2301): the oldest
+    /// tick received on this connection. A window just opened holds the minutes the service replays (about 10 on a
+    /// machine with many sample groups), not 15. `None` once the rings cover the 15 minutes (within
+    /// [`RING_FULL_SLACK_US`]), or before a frame.
+    pub fn ring_start(&self) -> Option<Timestamp> {
+        let (first, latest) = (self.first_tick?, self.latest_tick?);
+        (latest.micros_since(first) < LIVE_SPAN_US - RING_FULL_SLACK_US).then_some(first)
+    }
+
+    /// The latest valid value of `id` while it is [`Model::recently_valid`]; `None` otherwise.
+    pub fn recent_value(&self, id: SeriesId) -> Option<f64> {
+        if !self.recently_valid(id) {
+            return None;
+        }
+        self.current(id)?.ring.back().map(|(_, v)| *v)
+    }
+
+    /// The current frame rate (the latest recent `frame.fps`), for the capped label (DEC-128).
+    pub fn current_fps(&self) -> Option<f64> {
+        self.series_of("frame.fps")
+            .find_map(|s| self.recent_value(s.id))
+    }
+
+    /// The tick of the latest valid value of `id` in its 15-minute ring; `None` without one since the connection.
+    pub fn last_valid_tick(&self, id: SeriesId) -> Option<i64> {
+        self.live.get(&id)?.ring.back().map(|(t, _)| *t)
+    }
+
+    /// The series of `metric` on any entity, in catalogue order.
+    pub fn series_of<'a>(&'a self, metric: &'a str) -> impl Iterator<Item = &'a SeriesInfo> + 'a {
+        self.series.values().filter(move |s| s.metric() == metric)
+    }
+
+    /// The collector's status of `source`; `None` when the status does not list it (or none arrived yet).
+    pub fn source_status(&self, source: &str) -> Option<&perfy_model::status::SourceStatus> {
+        self.status
+            .as_ref()?
+            .sources
+            .iter()
+            .find(|e| e.source.as_str() == source)
+            .map(|e| &e.status)
+    }
+
+    /// The latest valid value of a series; `None` while disconnected ([`Model::live_values_shown`]).
+    /// A value flagged IMPLAUSIBLE is not one (DEC-125): see [`Model::implausible_reading`].
+    pub fn last_value(&self, id: SeriesId) -> Option<f64> {
+        self.current(id)
+            .and_then(|l| l.last)
+            .and_then(|(_, v, f)| f.usable(v))
+    }
+
+    /// `Some(value as read)` when the latest sample of `id` is flagged IMPLAUSIBLE (`Some(None)`: it has no value,
+    /// a NaN or an infinity), for the tagged display (DEC-125); `None` otherwise.
+    pub fn implausible_reading(&self, id: SeriesId) -> Option<Option<f64>> {
+        let (_, v, f) = self.current(id)?.last?;
+        f.contains(SampleFlags::IMPLAUSIBLE).then_some(v)
+    }
+
+    /// Series of a domain grouped by entity label, in catalogue order.
+    pub fn by_domain(&self, domain: Domain) -> Vec<(String, Vec<&SeriesInfo>)> {
+        let mut groups: Vec<(String, Vec<&SeriesInfo>)> = Vec::new();
+        for info in self.series.values().filter(|s| s.domain == domain) {
+            match groups.iter_mut().find(|(e, _)| *e == info.entity_label) {
+                Some((_, v)) => v.push(info),
+                None => groups.push((info.entity_label.clone(), vec![info])),
+            }
+        }
+        groups
+    }
+
+    pub fn is_connected(&self) -> bool {
+        matches!(self.connection, Connection::Connected { .. })
+    }
+
+    /// Whether the live values are shown (DEC-119): not while disconnected, from the moment the connection is lost,
+    /// so that the last values received never look current. [`Model::last_value`], [`Model::recent_value`],
+    /// [`Model::recently_valid`], [`Model::freshness`], [`Model::age`] and so [`Model::current_label`] then answer
+    /// as without a sample; the 15-minute rings ([`Model::ring_stats`], the sparklines) stay, as dated history.
+    pub fn live_values_shown(&self) -> bool {
+        !matches!(self.connection, Connection::Disconnected { .. })
+    }
+
+    /// Whether the window waits for the current data of a connection just made (RECONNECT-STALE, BC-1210): from
+    /// the click on "Reconnect" until the connection is made ([`Event::Connecting`] after a connection), and while
+    /// the service replays its 15-minute live ring from the oldest frame, that is while the newest frame held is
+    /// older than the connection by more than the staleness of the fastest series (2.5 periods, at least
+    /// [`crate::ui::app::LABEL_STALE_US`]), for the first
+    /// [`crate::ui::tone::FIRST_READING_US`] of the connection. The ages of that data are the previous minutes', not
+    /// a delay of the service: the live values answer as without a sample ("no sample yet"), and the callers that
+    /// print an age say "waiting" instead. If the stream has not caught up when the start-up window is over, the
+    /// real age shows. A stall that begins after the replay reached the connection's start shows as stale at once.
+    pub fn waiting_for_data(&self) -> bool {
+        if self.reconnecting {
+            return true;
+        }
+        let Connection::Connected { .. } = self.connection else {
+            return false;
+        };
+        let (Some(at), Some(now), Some(latest)) = (self.connected_at, self.now(), self.latest_tick)
+        else {
+            return false;
+        };
+        // Behind the connection by more than the fastest series' staleness (2.5 periods, at least the label's 3 s):
+        // the newest frame would read as old whatever its series. A catalogue of slow groups only is never behind.
+        let behind = self
+            .fastest_period_us
+            .map_or(0, |p| p.saturating_mul(5) / 2)
+            .max(crate::ui::app::LABEL_STALE_US);
+        now.micros_since(at) < crate::ui::tone::FIRST_READING_US && at.micros_since(latest) > behind
+    }
+
+    /// The live state of `id` while [`Model::live_values_shown`] and not [`Model::waiting_for_data`].
+    fn current(&self, id: SeriesId) -> Option<&Live> {
+        self.live
+            .get(&id)
+            .filter(|_| self.live_values_shown() && !self.waiting_for_data())
+    }
+
+    /// The age of the latest tick at the UI clock's reading, in µs and at least 0 ("As of ..., 10 s ago");
+    /// `None` before the first frame.
+    pub fn data_age(&self) -> Option<i64> {
+        let latest = self.latest_tick?;
+        Some(self.now()?.micros_since(latest).max(0))
+    }
+
+    /// The time left until the session asks again while the service is busy (zero once it is due).
+    pub fn busy_retry_in(&self) -> Option<Duration> {
+        let busy = self.busy.as_ref()?;
+        let left = self
+            .now()
+            .map_or(0, |n| busy.retry_at.micros_since(n))
+            .max(0);
+        Some(Duration::from_micros(left.unsigned_abs()))
+    }
+
+    /// The time left until the next connection attempt while disconnected (zero once it is due).
+    pub fn retry_in(&self) -> Option<Duration> {
+        let Connection::Disconnected { retry_at, .. } = &self.connection else {
+            return None;
+        };
+        let left = self.now().map_or(0, |n| retry_at.micros_since(n)).max(0);
+        Some(Duration::from_micros(left.unsigned_abs()))
+    }
+
+    /// The age at `now` (the injected clock, UIR-07) of the latest sample of `id`, in µs and at least 0; `None`
+    /// before its first sample. Unlike [`Model::freshness`], it keeps growing while no frame arrives.
+    pub fn age(&self, id: SeriesId, now: Timestamp) -> Option<i64> {
+        let (t, _, _) = self.current(id)?.last?;
+        Some(now.micros_since(t).max(0))
+    }
+
+    /// The latest live label (UIR-08) from `label.state`, `label.reason`, `label.workload` and `label.confidence` on
+    /// `sys`, and the `label.role.<kind>` series (3 = dominant; ties go to the first in catalogue order); its age is
+    /// measured at `now`. `None` until a `label.state` value arrives.
+    pub fn current_label(&self, now: Timestamp) -> Option<LiveLabel> {
+        let on_sys = |metric: &str| {
+            self.series
+                .values()
+                .find(|s| s.metric() == metric && s.desc.key.entity.as_str() == "sys")
+        };
+        let code = |metric: &str| {
+            on_sys(metric)
+                .and_then(|s| self.last_value(s.id))
+                .and_then(|v| u8::try_from(v.round() as i64).ok())
+        };
+        let state_series = on_sys("label.state")?;
+        let state = code("label.state").and_then(State::from_code)?;
+        let dominant = self.series.values().find_map(|s| {
+            let (_, kind) = ROLE_METRICS.iter().find(|(m, _)| *m == s.metric())?;
+            (self.last_value(s.id) == Some(ROLE_DOMINANT))
+                .then(|| (*kind, s.desc.key.entity.clone()))
+        });
+        Some(LiveLabel {
+            state,
+            dominant,
+            workload: code("label.workload").and_then(Workload::from_code),
+            confidence: on_sys("label.confidence").and_then(|s| self.last_value(s.id)),
+            reason: code("label.reason").and_then(LabelReason::from_code),
+            age_us: self.age(state_series.id, now)?,
+        })
+    }
+
+    /// Whether the catalogue holds the classifier's live label (`label.state` on `sys`).
+    pub fn has_label_series(&self) -> bool {
+        self.series_of("label.state")
+            .any(|s| s.desc.key.entity.as_str() == "sys")
+    }
+
+    /// The drive with the highest mean active time over its 15-minute ring, among the drives with a current value;
+    /// ties go to the drive busiest now. Its mean is the second value.
+    fn busiest_disk(&self) -> Option<(SeriesId, f64)> {
+        let mean = |id: SeriesId| self.ring_stats(id).map_or(f64::NEG_INFINITY, |r| r.mean);
+        self.series_of("disk.busy")
+            .filter_map(|s| self.last_value(s.id).map(|v| (s.id, v)))
+            .max_by(|a, b| mean(a.0).total_cmp(&mean(b.0)).then(a.1.total_cmp(&b.1)))
+            .map(|(id, _)| (id, mean(id)))
+    }
+
+    /// The drive the Storage tile follows (TILE-CHART, TILE-DRIVE): the one with the highest mean active time over the
+    /// 15-minute ring, kept until another drive's mean exceeds its own by [`FOLLOW_SWITCH_FACTOR`] or it has no current
+    /// value any more, so that the tile's chart is one drive's history and does not change drive each time two means
+    /// cross. Chosen as frames arrive, reset by a new connection; before any frame it is the best drive now.
+    pub fn followed_disk(&self) -> Option<SeriesId> {
+        self.followed_disk
+            .filter(|id| self.series.contains_key(id) && self.last_value(*id).is_some())
+            .or_else(|| self.busiest_disk().map(|(id, _)| id))
+    }
+
+    /// Keeps [`Model::followed_disk`] up to date after a frame.
+    fn update_followed_disk(&mut self) {
+        let Some((best, best_mean)) = self.busiest_disk() else {
+            self.followed_disk = None;
+            return;
+        };
+        let current = self
+            .followed_disk
+            .filter(|id| self.series.contains_key(id) && self.last_value(*id).is_some())
+            .and_then(|id| {
+                self.ring_stats(id)
+                    .map(|r| r.mean)
+                    .filter(|m| m.is_finite())
+                    .map(|m| (id, m))
+            });
+        self.followed_disk = Some(match current {
+            Some((id, mean)) if id != best && best_mean <= mean * FOLLOW_SWITCH_FACTOR => id,
+            _ => best,
+        });
+    }
+
+    /// The minimum, maximum and mean of the valid samples of `id` in its 15-minute ring (UIR-26).
+    pub fn ring_stats(&self, id: SeriesId) -> Option<RingStats> {
+        RingStats::of(self.live.get(&id)?.ring.iter().map(|(_, v)| *v))
+    }
+
+    /// Whether `info` is the speed of a named board fan header that read exactly 0 rpm over at least
+    /// [`EMPTY_FAN_SPAN_US`] of its ring (BC-286): most likely no fan on the header (CPU_FAN1 beside an AIO pump on
+    /// PUMP_SYS1), which "0 rpm" next to a duty of 100 % made read as a failed fan.
+    pub fn is_empty_fan_header(&self, info: &SeriesInfo) -> bool {
+        if info.metric() != "board.fan.speed" || info.is_unnamed_board_input() {
+            return false;
+        }
+        let Some(live) = self.live.get(&info.id) else {
+            return false;
+        };
+        let (Some((first, _)), Some((last, _))) = (live.ring.front(), live.ring.back()) else {
+            return false;
+        };
+        last - first >= EMPTY_FAN_SPAN_US && live.ring.iter().all(|(_, v)| *v == 0.0)
+    }
+
+    /// Whether the service collects nothing for `info` now (LC-01, BC-2000). The catalogue is append-only: it keeps
+    /// the series of every device the service ever read (a USB stick or a memory card removed since, a virtual disk
+    /// no longer attached, an adapter or a GPU taken out). A series the service collects gets a sample on every tick
+    /// of its group, flagged STALE when its provider is late, and the connection replays the last 15 minutes; so a
+    /// series without any sample since the connection, once its first seconds are over, is not collected now. That
+    /// holds only while its source runs: listed as Ok with a valid value of another of its series since the
+    /// connection, or not listed by the service's status at all (a source an earlier build had). A source that is
+    /// not Ok, or Ok without delivering anything, keeps its rows and their reason.
+    pub fn not_collected(&self, info: &SeriesInfo) -> bool {
+        if !self.is_connected() || self.waiting_for_data() || crate::ui::tone::starting(self) {
+            return false;
+        }
+        if self.live.get(&info.id).is_some_and(|l| l.last.is_some()) {
+            return false;
+        }
+        // LD-02 (BC-2300): the first sample of a slow series may not be due yet.
+        if !self.first_sample_late(info) {
+            return false;
+        }
+        let source = &info.desc.key.source;
+        match self.source_status(source.as_str()) {
+            Some(perfy_model::status::SourceStatus::Ok) => self
+                .series
+                .values()
+                .filter(|s| s.desc.key.source == *source)
+                .any(|s| self.last_valid_tick(s.id).is_some()),
+            Some(_) => false,
+            None => self.status.is_some(),
+        }
+    }
+
+    /// Whether `info` is a Super I/O input without a board name that read exactly 0 over its whole 15-minute ring
+    /// (BC-286): an unconnected input (temperatures 4-10 on the MSI board the NCT6687D tables were checked on), which Now does not show. A named input that
+    /// reads 0 (a stopped fan) is shown.
+    pub fn is_unconnected(&self, info: &SeriesInfo) -> bool {
+        info.is_unnamed_board_input()
+            && self
+                .ring_stats(info.id)
+                .is_some_and(|r| r.min >= 0.0 && r.max <= 0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entity_keys_get_readable_labels() {
+        assert_eq!(entity_label("cpu/pkg0", 0), "CPU package 0");
+        assert_eq!(entity_label("cpu/pkg0/ccd1", 0), "CPU CCD 1");
+        assert_eq!(entity_label("mem", 0), "Memory");
+        assert_eq!(
+            entity_label(
+                r"gpu/PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_00\0&0&0&00000002",
+                0
+            ),
+            "GPU 1002:7550"
+        );
+        assert_eq!(
+            entity_label("disk/Samsung%20SSD%209100%20PRO%204TB/SERIAL-2", 0),
+            "WD_BLACK SN850X 4000GB"
+        );
+        assert_eq!(
+            entity_label("net/{00000000-0000-0000-0000-000000000001}", 2),
+            "Network adapter 2"
+        );
+    }
+
+    #[test]
+    fn unknown_metrics_keep_their_name() {
+        assert_eq!(metric_label("cpu.busy", "pdh-cpu"), "Load");
+        assert_eq!(metric_label("gpu.temp", "adlx"), "Edge temperature");
+        assert_eq!(metric_label("gpu.temp", "nvml"), "Die temperature");
+        assert_eq!(metric_label("gpu.temp", "d3dkmt"), "Temperature");
+        assert_eq!(metric_label("frame.time", "presentmon"), "frame.time");
+    }
+
+    /// Bug class: a label written for a metric name that no provider uses (the M5 table had `cpu.temp`,
+    /// `gpu.power`, `cpu.clock.effective`, `disk.active` and `disk.latency`) is never shown.
+    /// BC-262: every catalogue metric has a display label; a metric without one showed its raw name
+    /// (`gpu.util.compute` on the Now GPU card).
+    #[test]
+    fn every_catalogue_metric_has_a_label() {
+        let missing: Vec<&str> = perfy_model::metrics::METRICS
+            .iter()
+            .filter(|m| metric_label(m.metric, m.source) == m.metric)
+            .map(|m| m.metric)
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn labels_name_catalogue_metrics() {
+        for (metric, _) in METRIC_LABELS {
+            assert!(
+                perfy_model::metrics::rows(metric).next().is_some(),
+                "{metric}"
+            );
+        }
+        for (metric, source, _) in SOURCE_LABELS {
+            assert!(
+                perfy_model::metrics::spec(metric, source).is_some(),
+                "{metric} {source}"
+            );
+        }
+    }
+
+    /// A model with the catalogue `series` (metric, entity key, source) and one frame per `(tick s, values)`.
+    fn model_with(series: &[(&str, &str, &str)], frames: &[(i64, &[Option<f64>])]) -> Model {
+        let entries = series
+            .iter()
+            .enumerate()
+            .map(
+                |(i, (metric, entity, source))| perfy_wire::ui::CatalogEntry {
+                    id: SeriesId(i as u32 + 1),
+                    desc: perfy_model::metrics::desc(
+                        metric,
+                        perfy_model::identity::EntityKey::parse(entity).expect("entity key"),
+                        source,
+                    )
+                    .expect("catalogued"),
+                },
+            )
+            .collect();
+        let mut model = Model::default();
+        model.apply(Event::Catalog(CatalogReply::Full {
+            epoch: 1,
+            series: entries,
+        }));
+        for (tick, values) in frames {
+            model.apply(Event::Frame(perfy_model::frame::GroupFrame {
+                group: perfy_model::frame::GroupId(0),
+                tick: Timestamp::from_micros(tick * 1_000_000),
+                samples: values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        (
+                            SeriesId(i as u32 + 1),
+                            perfy_model::frame::Sample {
+                                value: *v,
+                                flags: SampleFlags::NONE,
+                            },
+                        )
+                    })
+                    .collect(),
+            }));
+        }
+        model
+    }
+
+    /// Bug class BC-375 (PA-03): History named its series by the catalogue label ("GPU 1002:7550: Temperature",
+    /// "Network adapter 1: Received") although the inventory names the devices; every view now takes the
+    /// inventory's name (GPU name, drive letters and model with its medium, adapter alias), and a name two entities
+    /// would share keeps the catalogue label.
+    #[test]
+    fn devices_take_their_inventory_names() {
+        use perfy_model::identity::EntityKey;
+        let gpu = EntityKey::gpu(r"PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_00\0").expect("gpu");
+        let disk = EntityKey::disk("WD_BLACK SN850X 4000GB", "0001").expect("disk");
+        let twin_a = EntityKey::disk("Twin HDD", "0002").expect("disk");
+        let twin_b = EntityKey::disk("Twin HDD", "0003").expect("disk");
+        let net = EntityKey::net("{90d4b67a-7e60-48e3-81de-72c9b142a576}").expect("net");
+        let mut m = model_with(
+            &[
+                ("gpu.temp", gpu.as_str(), "d3dkmt"),
+                ("disk.busy", disk.as_str(), "pdh"),
+                ("disk.busy", twin_a.as_str(), "pdh"),
+                ("disk.busy", twin_b.as_str(), "pdh"),
+                ("net.rx", net.as_str(), "iphlp"),
+            ],
+            &[],
+        );
+        assert_eq!(m.series[&SeriesId(1)].entity_label, "GPU 1002:7550");
+        let items = [
+            ("gpu.0.device", "1002:7550"),
+            ("gpu.0.name", "AMD Radeon RX 9070"),
+            ("disk.0.model", "WD_BLACK SN850X 4000GB"),
+            ("disk.0.class", "nvme"),
+            ("disk.0.volumes", "C:"),
+            ("disk.1.model", "Twin HDD"),
+            ("disk.2.model", "Twin HDD"),
+            ("net.0.entity", net.as_str()),
+            ("net.0.alias", "Ethernet"),
+        ];
+        m.apply(Event::Inventory(Some(perfy_wire::ui::InventorySnapshot {
+            taken_at: Timestamp::from_micros(0),
+            items: items
+                .iter()
+                .map(|(k, v)| perfy_wire::ui::InventoryItem {
+                    key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+                    value: (*v).to_owned(),
+                })
+                .collect(),
+        })));
+        let label = |id: u32| m.series[&SeriesId(id)].entity_label.clone();
+        assert_eq!(label(1), "AMD Radeon RX 9070");
+        assert_eq!(label(2), "C: WD_BLACK SN850X 4000GB (NVMe)");
+        assert_eq!(label(3), "Twin HDD");
+        assert_eq!(label(5), "Ethernet");
+    }
+
+    /// DEC-119: from the moment the connection is lost, no live value is answered (the pages show a dash), while the
+    /// 15-minute ring stays as dated history.
+    #[test]
+    fn a_lost_connection_hides_the_live_values_at_once() {
+        let mut m = model_with(
+            &[("cpu.busy", "cpu/pkg0", "pdh-cpu")],
+            &[(100, &[Some(0.5)]), (101, &[Some(0.6)])],
+        );
+        m.set_now(Timestamp::from_micros(101_000_000));
+        assert!(m.live_values_shown());
+        assert_eq!(m.last_value(SeriesId(1)), Some(0.6));
+        m.apply(Event::Disconnected {
+            error: SourceError::new(crate::ui::source::ErrorKind::NotRunning, "os error 2"),
+            retry_in: Duration::from_secs(1),
+        });
+        assert!(!m.live_values_shown());
+        assert_eq!(m.last_value(SeriesId(1)), None);
+        assert_eq!(m.recent_value(SeriesId(1)), None);
+        assert!(!m.recently_valid(SeriesId(1)));
+        assert_eq!(m.freshness(SeriesId(1)), None);
+        assert_eq!(
+            m.age(SeriesId(1), Timestamp::from_micros(101_000_000)),
+            None
+        );
+        assert!(m.ring_stats(SeriesId(1)).is_some(), "the ring stays");
+        // Reconnecting (the session reports Connecting first) keeps them hidden until the connection is made.
+        m.apply(Event::Connecting);
+        assert!(!m.live_values_shown());
+    }
+
+    #[test]
+    fn the_age_follows_the_clock_not_the_latest_tick() {
+        let m = model_with(
+            &[("cpu.busy", "cpu/pkg0", "pdh-cpu")],
+            &[(100, &[Some(0.5)]), (101, &[Some(0.6)])],
+        );
+        let at = |s: i64| Timestamp::from_micros(s * 1_000_000);
+        assert_eq!(m.age(SeriesId(1), at(101)), Some(0));
+        assert_eq!(m.age(SeriesId(1), at(111)), Some(10_000_000));
+        // A clock behind the samples gives 0, not a negative age.
+        assert_eq!(m.age(SeriesId(1), at(90)), Some(0));
+        assert_eq!(m.age(SeriesId(9), at(111)), None);
+    }
+
+    /// Bug class BC-155: freshness measured against the newest data instead of the clock. Before UIR-07, a series
+    /// stayed "fresh" for as long as no frame arrived, because its age was taken against the latest tick.
+    #[test]
+    fn a_series_goes_stale_when_the_clock_advances_without_frames() {
+        let mut m = model_with(
+            &[("cpu.busy", "cpu/pkg0", "pdh-cpu")],
+            &[(100, &[Some(0.5)]), (101, &[Some(0.6)])],
+        );
+        let at = |s: i64| Timestamp::from_micros(s * 1_000_000);
+        m.set_now(at(102));
+        assert_eq!(m.freshness(SeriesId(1)), Some(Freshness::Fresh));
+        m.set_now(at(111));
+        assert_eq!(
+            m.freshness(SeriesId(1)),
+            Some(Freshness::Old { age_us: 10_000_000 })
+        );
+        assert_eq!(m.data_age(), Some(10_000_000));
+    }
+
+    /// LD-02 (BC-2300): a series of a slow source is judged by its own period from its first sample on: one SMART
+    /// sample (read every 10 minutes) stays fresh for 25 minutes; a second's series with one sample keeps its
+    /// former rule (no period yet).
+    #[test]
+    fn a_slow_series_is_old_only_after_its_own_period() {
+        let disk = "disk/Test%20HDD/S0";
+        let mut m = model_with(
+            &[("disk.temp", disk, "ata"), ("disk.busy", disk, "pdh")],
+            &[(100, &[Some(34.0), Some(0.1)])],
+        );
+        let at = |s: i64| Timestamp::from_micros(s * 1_000_000);
+        assert_eq!(m.period_of(SeriesId(1)), Some(600_000_000));
+        assert_eq!(m.period_of(SeriesId(2)), None);
+        m.set_now(at(100 + 24 * 60));
+        assert_eq!(m.freshness(SeriesId(1)), Some(Freshness::Fresh));
+        assert!(m.recently_valid(SeriesId(1)));
+        m.set_now(at(100 + 26 * 60));
+        assert!(matches!(
+            m.freshness(SeriesId(1)),
+            Some(Freshness::Old { .. })
+        ));
+        assert!(!m.recently_valid(SeriesId(1)));
+    }
+
+    /// LD-03 (BC-2301): the rings start at the connection's oldest tick while they cover less than 15 minutes, and
+    /// count as the whole 15 minutes once they do.
+    #[test]
+    fn the_rings_start_at_the_oldest_tick_until_they_cover_15_minutes() {
+        let series = [("cpu.busy", "cpu/pkg0", "pdh-cpu")];
+        let at = |s: i64| Timestamp::from_micros(s * 1_000_000);
+        let m = model_with(&series, &[(100, &[Some(0.5)]), (700, &[Some(0.6)])]);
+        assert_eq!(m.ring_start(), Some(at(100)));
+        let m = model_with(&series, &[(100, &[Some(0.5)]), (999, &[Some(0.6)])]);
+        assert_eq!(m.ring_start(), None, "14 min 59 s: a full ring");
+        assert_eq!(Model::default().ring_start(), None);
+    }
+
+    #[test]
+    fn the_reconnect_countdown_follows_the_clock() {
+        let mut m = Model::default();
+        let at = |s: i64| Timestamp::from_micros(s * 1_000_000);
+        m.set_now(at(50));
+        assert_eq!(m.retry_in(), None);
+        m.apply(Event::Disconnected {
+            error: SourceError::new(crate::ui::source::ErrorKind::NotRunning, "os error 2"),
+            retry_in: Duration::from_secs(8),
+        });
+        assert_eq!(m.retry_in(), Some(Duration::from_secs(8)));
+        m.set_now(at(53));
+        assert_eq!(m.retry_in(), Some(Duration::from_secs(5)));
+        m.set_now(at(70));
+        assert_eq!(m.retry_in(), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn the_live_label_names_the_first_dominant_resource_in_catalogue_order() {
+        let series = [
+            ("label.state", "sys", "analytics"),
+            ("label.workload", "sys", "analytics"),
+            ("label.confidence", "sys", "analytics"),
+            ("label.role.cpu_all", "cpu/pkg0", "analytics"),
+            ("label.role.mem", "mem", "analytics"),
+        ];
+        // LIMITED (2), GAME (2), two dominant roles: the first in catalogue order wins.
+        let m = model_with(
+            &series,
+            &[(50, &[Some(2.0), Some(2.0), Some(0.8), Some(3.0), Some(3.0)])],
+        );
+        let label = m
+            .current_label(Timestamp::from_micros(53_000_000))
+            .expect("a label");
+        assert_eq!(label.state, State::Limited);
+        assert_eq!(label.workload, Some(Workload::Game));
+        assert_eq!(label.confidence, Some(0.8));
+        assert_eq!(label.reason, None);
+        assert_eq!(label.age_us, 3_000_000);
+        let (kind, entity) = label.dominant.expect("a dominant resource");
+        assert_eq!((kind, entity.as_str()), (ResourceKind::CpuAll, "cpu/pkg0"));
+        assert!(
+            Model::default()
+                .current_label(Timestamp::from_micros(0))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn role_metrics_are_catalogue_rows() {
+        for (metric, _) in ROLE_METRICS {
+            assert!(
+                perfy_model::metrics::rows(metric).next().is_some(),
+                "{metric}"
+            );
+        }
+    }
+
+    #[test]
+    fn ring_statistics_cover_the_valid_samples_only() {
+        let m = model_with(
+            &[("cpu.busy", "cpu/pkg0", "pdh-cpu")],
+            &[
+                (1, &[Some(0.2)]),
+                (2, &[None]),
+                (3, &[Some(0.6)]),
+                (4, &[Some(0.4)]),
+            ],
+        );
+        let s = m.ring_stats(SeriesId(1)).expect("statistics");
+        assert_eq!((s.min, s.max, s.count), (0.2, 0.6, 3));
+        assert!((s.mean - 0.4).abs() < 1e-12, "{}", s.mean);
+        assert_eq!(RingStats::of([f64::NAN]), None);
+    }
+
+    /// UIR-34: the health answer is kept with its arrival time and cleared by a new connection, which may be
+    /// another service.
+    #[test]
+    fn health_is_kept_until_the_next_connection() {
+        let mut m = Model::default();
+        m.set_now(Timestamp::from_secs(1_790_000_000));
+        let reply = perfy_wire::health::HealthReply {
+            pages: None,
+            analytics: None,
+            frame_timing: None,
+            disk_full: true,
+            store_error: false,
+        };
+        assert!(m.apply(Event::Health(Ok(reply))).is_none());
+        assert_eq!(
+            m.health,
+            Some((Ok(reply), Some(Timestamp::from_secs(1_790_000_000))))
+        );
+        m.apply(Event::Connected {
+            ack: HelloAck {
+                proto_version: perfy_wire::ui::PROTO_VERSION,
+                build_id: perfy_wire::ui::BuildId::new(perfy_wire::BUILD_ID).expect("valid"),
+            },
+            description: "test".to_owned(),
+        });
+        assert_eq!(m.health, None);
+    }
+
+    #[test]
+    fn chip_entities_get_board_names() {
+        assert_eq!(
+            entity_label("chip/nct6687d-r.temp0", 0),
+            "Board temp0 (CPU)"
+        );
+        assert_eq!(
+            entity_label("chip/nct6687d-r.fan1", 0),
+            "Board fan1 (PUMP_SYS1)"
+        );
+        assert_eq!(
+            entity_label("chip/nct6687d-r.vin0", 0),
+            "Board vin0 (+12 V)"
+        );
+        assert_eq!(
+            entity_label("chip/nct6687d-r.vin4", 0),
+            "Board vin4 (Vcore)",
+            "the profile's names (BC-276)"
+        );
+        assert_eq!(entity_label("chip/nct6687d-r.temp9", 0), "Board temp9");
+        assert_eq!(entity_label("chip/spd5118-51", 0), "DIMM 0x51");
+        assert_eq!(entity_label("chip/kraken", 0), "Kraken");
+    }
+    fn hello() -> Connection {
+        Connection::Connected {
+            ack: perfy_wire::ui::HelloAck {
+                proto_version: perfy_wire::ui::PROTO_VERSION,
+                build_id: perfy_wire::ui::BuildId::new(perfy_wire::BUILD_ID).expect("a build id"),
+            },
+            description: "pipe".to_owned(),
+        }
+    }
+
+    fn frame_at(tick: i64, v: f64) -> Event {
+        Event::Frame(perfy_model::frame::GroupFrame {
+            group: perfy_model::frame::GroupId(0),
+            tick: Timestamp::from_micros(tick * 1_000_000),
+            samples: vec![(
+                SeriesId(1),
+                perfy_model::frame::Sample {
+                    value: Some(v),
+                    flags: SampleFlags::NONE,
+                },
+            )],
+        })
+    }
+
+    /// BUSY-BANNER: a time-out is not a lost connection. The state stays connected, the live values stay (they age),
+    /// the countdown runs; the connection made again after the busy spell keeps the values and takes only the frames
+    /// after the latest from the replay of the live ring; a lost connection ends the busy state and hides the values.
+    #[test]
+    fn a_busy_service_keeps_the_connection_and_the_values_and_the_reconnection_adds_only_new_frames()
+     {
+        let mut m = model_with(
+            &[("cpu.busy", "cpu/pkg0", "pdh-cpu")],
+            &[(100, &[Some(0.5)]), (101, &[Some(0.6)])],
+        );
+        m.connection = hello();
+        m.set_now(Timestamp::from_micros(110_000_000));
+        let ring = |m: &Model| m.live.get(&SeriesId(1)).map_or(0, |l| l.ring.len());
+        assert_eq!(ring(&m), 2);
+        m.apply(Event::Busy {
+            error: SourceError::new(crate::ui::source::ErrorKind::Timeout, "no answer"),
+            retry_in: Duration::from_secs(2),
+        });
+        assert!(m.busy.is_some());
+        assert!(m.is_connected() && m.live_values_shown());
+        assert_eq!(m.last_value(SeriesId(1)), Some(0.6));
+        assert_eq!(m.busy_retry_in(), Some(Duration::from_secs(2)));
+        m.set_now(Timestamp::from_micros(111_500_000));
+        assert_eq!(m.busy_retry_in(), Some(Duration::from_millis(500)));
+        m.apply(Event::Connecting);
+        assert!(m.is_connected(), "not shown as reconnecting");
+        let before = m.connected_at;
+        m.apply(Event::Connected {
+            ack: match hello() {
+                Connection::Connected { ack, .. } => ack,
+                _ => unreachable!(),
+            },
+            description: "pipe".to_owned(),
+        });
+        assert!(m.busy.is_none());
+        assert_eq!(m.connected_at, before);
+        assert_eq!(m.last_value(SeriesId(1)), Some(0.6));
+        // The new subscription replays the live ring from its start.
+        m.apply(frame_at(100, 0.5));
+        m.apply(frame_at(101, 0.6));
+        assert_eq!(ring(&m), 2, "the replay adds nothing twice");
+        m.apply(frame_at(102, 0.7));
+        assert_eq!(ring(&m), 3);
+        assert_eq!(m.last_value(SeriesId(1)), Some(0.7));
+        // Busy, then lost: the banner of a stopped service takes over.
+        m.apply(Event::Busy {
+            error: SourceError::new(crate::ui::source::ErrorKind::Timeout, "no answer"),
+            retry_in: Duration::from_secs(1),
+        });
+        m.apply(Event::Disconnected {
+            error: SourceError::new(crate::ui::source::ErrorKind::NotRunning, "os error 2"),
+            retry_in: Duration::from_secs(1),
+        });
+        assert!(m.busy.is_none() && !m.live_values_shown());
+    }
+
+    /// Keep the pipe on a time-out: when the connection stayed open, `Recovered` ends the busy notice and the values,
+    /// the connection and the live frames are as they were; no reconnection replay is needed.
+    #[test]
+    fn a_recovered_service_ends_the_busy_notice_on_the_same_connection() {
+        let mut m = model_with(
+            &[("cpu.busy", "cpu/pkg0", "pdh-cpu")],
+            &[(100, &[Some(0.5)]), (101, &[Some(0.6)])],
+        );
+        m.connection = hello();
+        m.set_now(Timestamp::from_micros(110_000_000));
+        let connected_at = m.connected_at;
+        m.apply(Event::Busy {
+            error: SourceError::new(crate::ui::source::ErrorKind::Timeout, "no answer"),
+            retry_in: Duration::from_secs(2),
+        });
+        m.apply(frame_at(102, 0.7));
+        assert!(m.busy.is_some(), "frames do not end the busy notice");
+        m.apply(Event::Recovered);
+        assert!(m.busy.is_none());
+        assert!(m.is_connected() && m.live_values_shown());
+        assert_eq!(m.connected_at, connected_at);
+        assert_eq!(m.last_value(SeriesId(1)), Some(0.7));
+    }
+
+    fn connect(m: &mut Model) {
+        let Connection::Connected { ack, description } = hello() else {
+            unreachable!()
+        };
+        m.apply(Event::Connected { ack, description });
+    }
+
+    fn at(s: i64) -> Timestamp {
+        Timestamp::from_micros(s * 1_000_000)
+    }
+
+    /// BC-1210 (RECONNECT-STALE): a new connection replays the live ring from its oldest frame; while the newest
+    /// frame is older than the connection, the values and ages read as without a sample, not as minutes old.
+    #[test]
+    fn the_replay_of_the_ring_after_a_connection_reads_as_waiting_not_as_old() {
+        let mut m = model_with(&[("cpu.busy", "cpu/pkg0", "pdh-cpu")], &[]);
+        m.set_now(at(1000));
+        connect(&mut m);
+        m.apply(frame_at(565, 0.5));
+        assert!(m.waiting_for_data());
+        assert_eq!(m.freshness(SeriesId(1)), None);
+        assert_eq!(m.last_value(SeriesId(1)), None);
+        assert_eq!(m.age(SeriesId(1), at(1000)), None);
+        m.apply(frame_at(566, 0.6));
+        assert!(m.waiting_for_data());
+        // The replay reaches the connection's start: the values are current.
+        m.apply(frame_at(999, 0.7));
+        assert!(!m.waiting_for_data());
+        assert_eq!(m.last_value(SeriesId(1)), Some(0.7));
+        assert_eq!(m.freshness(SeriesId(1)), Some(Freshness::Fresh));
+    }
+
+    /// The wait ends with the start-up window: a stream that stayed behind is then reported with its real age.
+    #[test]
+    fn a_replay_that_stays_behind_reads_old_once_the_start_up_window_is_over() {
+        let mut m = model_with(&[("cpu.busy", "cpu/pkg0", "pdh-cpu")], &[]);
+        m.set_now(at(1000));
+        connect(&mut m);
+        m.apply(frame_at(565, 0.5));
+        m.apply(frame_at(566, 0.5));
+        m.set_now(at(1009));
+        assert!(m.waiting_for_data());
+        m.set_now(at(1011));
+        assert!(!m.waiting_for_data());
+        assert_eq!(m.age(SeriesId(1), at(1011)), Some(445_000_000));
+    }
+
+    /// A stall that begins after the data reached the connection is stale at once.
+    #[test]
+    fn a_stall_after_a_current_frame_is_not_a_wait() {
+        let mut m = model_with(&[("cpu.busy", "cpu/pkg0", "pdh-cpu")], &[]);
+        m.set_now(at(1000));
+        connect(&mut m);
+        m.apply(frame_at(999, 0.5));
+        m.set_now(at(1005));
+        assert!(!m.waiting_for_data());
+        assert_eq!(m.age(SeriesId(1), at(1005)), Some(6_000_000));
+    }
+
+    /// Between the click on Reconnect and the connection, the previous connection's values do not age on screen;
+    /// a lost connection or a new one ends the state.
+    #[test]
+    fn the_values_of_the_previous_connection_are_not_current_while_reconnecting() {
+        let mut m = model_with(&[("cpu.busy", "cpu/pkg0", "pdh-cpu")], &[]);
+        m.set_now(at(1000));
+        connect(&mut m);
+        m.apply(frame_at(999, 0.5));
+        assert!(!m.waiting_for_data());
+        m.set_now(at(1020));
+        m.apply(Event::Connecting);
+        assert!(m.waiting_for_data());
+        assert_eq!(m.last_value(SeriesId(1)), None);
+        assert_eq!(m.freshness(SeriesId(1)), None);
+        connect(&mut m);
+        assert!(!m.waiting_for_data(), "no frame yet: nothing to wait out");
+        m.apply(Event::Connecting);
+        m.apply(Event::Disconnected {
+            error: SourceError::new(crate::ui::source::ErrorKind::NotRunning, "gone"),
+            retry_in: Duration::from_secs(1),
+        });
+        assert!(!m.waiting_for_data(), "disconnected has its own wording");
+    }
+
+    /// The first connection (Connecting from the start) is not a reconnection.
+    #[test]
+    fn the_first_connecting_is_not_a_reconnection() {
+        let mut m = Model::default();
+        m.apply(Event::Connecting);
+        assert!(!m.waiting_for_data());
+    }
+
+    /// TILE-CHART: a connection made again, with the replay of the ring, leaves a ring of the values received on it,
+    /// each tick once and in order; neither a reconnection nor a replay puts a constant run into a sparkline.
+    #[test]
+    fn a_reconnection_and_its_replay_leave_a_ring_without_repeats() {
+        let mut m = model_with(&[("cpu.busy", "cpu/pkg0", "pdh-cpu")], &[]);
+        m.set_now(at(1000));
+        connect(&mut m);
+        for t in 900..=999 {
+            m.apply(frame_at(t, (t % 7) as f64 / 10.0));
+        }
+        m.set_now(at(1010));
+        m.apply(Event::Connecting);
+        connect(&mut m);
+        assert!(
+            m.live.get(&SeriesId(1)).is_none_or(|l| l.ring.is_empty()),
+            "the previous connection's ring is dropped"
+        );
+        // The service replays its ring from the oldest frame, then follows; a frame sent twice changes nothing.
+        for t in (990..=1009).chain(1005..=1010) {
+            m.apply(frame_at(t, (t % 7) as f64 / 10.0));
+        }
+        let ring = &m.live.get(&SeriesId(1)).expect("series").ring;
+        let ticks: Vec<i64> = ring.iter().map(|(t, _)| *t).collect();
+        assert!(ticks.windows(2).all(|w| w[0] < w[1]), "{ticks:?}");
+        assert_eq!(ring.len(), 21, "990 to 1010, each once");
+        let distinct: std::collections::BTreeSet<u64> =
+            ring.iter().map(|(_, v)| v.to_bits()).collect();
+        assert!(
+            distinct.len() > 1,
+            "the values are the ones sent, not a held one"
+        );
+    }
+
+    /// TILE-DRIVE: the Storage tile keeps its drive until another drive's mean active time is at least 25 % higher, or
+    /// the drive is gone, and starts again with a new connection.
+    #[test]
+    fn the_followed_drive_switches_only_for_a_clearly_busier_one_or_a_lost_one() {
+        use perfy_model::identity::EntityKey;
+        let alpha = EntityKey::disk("Drive Alpha", "0001").expect("disk");
+        let bravo = EntityKey::disk("Drive Bravo", "0002").expect("disk");
+        let mut m = model_with(
+            &[
+                ("disk.busy", alpha.as_str(), "pdh"),
+                ("disk.busy", bravo.as_str(), "pdh"),
+            ],
+            &[],
+        );
+        let (a, b) = (SeriesId(1), SeriesId(2));
+        let push = |m: &mut Model, tick: i64, va: f64, vb: f64| {
+            m.apply(Event::Frame(perfy_model::frame::GroupFrame {
+                group: perfy_model::frame::GroupId(0),
+                tick: Timestamp::from_micros(tick * 1_000_000),
+                samples: [(a, va), (b, vb)]
+                    .into_iter()
+                    .map(|(id, value)| {
+                        (
+                            id,
+                            perfy_model::frame::Sample {
+                                value: Some(value),
+                                flags: SampleFlags::NONE,
+                            },
+                        )
+                    })
+                    .collect(),
+            }));
+        };
+        // Alpha at 50 % for 100 s, Bravo idle: Alpha.
+        for t in 1..=100 {
+            push(&mut m, t, 0.5, 0.0);
+        }
+        assert_eq!(m.followed_disk(), Some(a));
+        // Bravo at 100 %: its mean passes Alpha's (0.5) at once, but not 1.25 times it (0.625) before 167 s more.
+        for t in 101..=260 {
+            push(&mut m, t, 0.5, 1.0);
+            assert_eq!(m.followed_disk(), Some(a), "tick {t}");
+        }
+        for t in 261..=280 {
+            push(&mut m, t, 0.5, 1.0);
+        }
+        assert_eq!(
+            m.followed_disk(),
+            Some(b),
+            "Bravo's mean is more than 25 % above"
+        );
+        // Bravo stays followed while Alpha is a little busier than it again.
+        for t in 281..=300 {
+            push(&mut m, t, 1.0, 0.9);
+        }
+        assert_eq!(m.followed_disk(), Some(b));
+        // A drive that is gone is not followed: the other one is.
+        m.series.remove(&b);
+        push(&mut m, 301, 1.0, 0.9);
+        assert_eq!(m.followed_disk(), Some(a));
+        // A new connection starts again, from the best drive.
+        m.apply(Event::Connected {
+            ack: HelloAck {
+                proto_version: perfy_wire::ui::PROTO_VERSION,
+                build_id: perfy_wire::ui::BuildId::new(perfy_wire::BUILD_ID).expect("valid"),
+            },
+            description: "test".to_owned(),
+        });
+        assert_eq!(m.followed_disk(), None);
+    }
+}

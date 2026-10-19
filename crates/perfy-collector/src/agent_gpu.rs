@@ -1,0 +1,247 @@
+//! The `adlx` provider (M4a.3, sensors.md §5.4 and §5.6): the GPU values the console session's agent reads through
+//! ADLX, on `gpu/<PnP instance id>`, every second. The `adl` (M4a.7) and `nvml` (CP.1, NVIDIA GPUs, sensors.md §5.7)
+//! providers write the agent's metrics of their sources the same way and follow the `adlx` provider's verdicts; the
+//! judge takes an NVIDIA GPU's NVML die temperature where an AMD GPU has its ADLX edge temperature.
+//!
+//! - Series: one per (GPU, metric) the active agent declared supported, for GPUs the collector knows from D3DKMT
+//!   (the hub refuses others). When the declaration changes (a new agent, a resume, `[vendors] adlx` toggled) the
+//!   provider reports it (`description_changed`) and the runtime registers the new series before the next tick.
+//! - Values: the latest reading, if it is at most two GPU intervals plus 0.5 s old (QPC of the agent's read against
+//!   the tick's QPC); otherwise STALE.
+//! - Status: no agent in the console session is `Absent{NoAgentInSession}`; the agent's own GPU status (a refused
+//!   runtime: `HashNotAllowListed`, `SignatureInvalid`, ...; `DisabledByConfig`; `NotPresent`) is reported as
+//!   `Absent` with its reason, so the source shows why and recovers by itself.
+//! - Cross-check (SG3a-03): the edge temperature is compared with D3DKMT's `ADAPTERPERFDATA` temperature of the same
+//!   GPU; after [`DISAGREE_TICKS`] consecutive seconds more than [`DISAGREE_C`] apart, every value of that GPU is
+//!   written invalid with SOURCE_ERROR (so analytics and advice never use it) until they agree again. When D3DKMT
+//!   has a temperature for the GPU, a missing or stale agent edge temperature counts as a disagreement
+//!   (SG3A-F02): an agent cannot pass the check by leaving the temperature out. The `adlx` provider judges every
+//!   GPU of the declaration, whatever metrics it declares (SG3AR-F01: a GPU declared with the ADL metric only is
+//!   judged too), and keeps the verdicts in the hub ([`AgentHub::set_gpu_verdicts`]). A provider without a
+//!   reference of its own (`adl`) follows them (from the previous tick when it samples first), and every provider
+//!   writes the values of a GPU without a recent verdict invalid with SOURCE_ERROR, so no value is used unjudged.
+//!   A GPU without a D3DKMT temperature has nothing to compare: its verdict is "not excluded". The PDH
+//!   engine-utilisation cross-check of SG3a-03 is deferred (DEC-100 item 6).
+
+use crate::agent_hub::AgentHub;
+use perfy_collect::provider::{Cadence, FrameWriter, Provider, ProviderError, TickCtx};
+use perfy_model::frame::SampleFlags;
+use perfy_model::identity::{EntityKey, SeriesDesc};
+use perfy_model::status::{ReasonCode, SourceStatus};
+use perfy_model::time::{QpcInstant, qpc_micros_between};
+use perfy_wire::agent::AgentMetric;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The source name of the ADLX series.
+pub const SOURCE: &str = "adlx";
+/// The source name of the ADL PMLog series.
+pub const SOURCE_ADL: &str = "adl";
+/// The source name of the NVML series (CP.1): written like `adl`'s, following the `adlx` provider's verdicts.
+pub const SOURCE_NVML: &str = "nvml";
+/// Largest edge-temperature difference to D3DKMT that still agrees, in °C.
+pub const DISAGREE_C: f64 = 10.0;
+/// Consecutive disagreeing seconds after which a GPU's values are not used.
+pub const DISAGREE_TICKS: u32 = 10;
+
+/// The reference temperature of a GPU (D3DKMT), if it has one now.
+pub type Reference = Box<dyn FnMut(&EntityKey) -> Option<f64> + Send>;
+
+/// The D3DKMT reference: `ADAPTERPERFDATA` temperature of the hardware GPUs, adapters opened once.
+pub fn d3dkmt_reference() -> Reference {
+    let mut adapters: Option<Vec<(EntityKey, perfy_win::d3dkmt::Adapter)>> = None;
+    Box::new(move |entity| {
+        let list = adapters.get_or_insert_with(|| {
+            perfy_collect::providers::gpu::inventory()
+                .map(|inv| {
+                    inv.gpus
+                        .into_iter()
+                        .map(|g| (g.entity, g.adapter))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        let (_, adapter) = list.iter().find(|(e, _)| e == entity)?;
+        let perf = adapter.perf_data(0).ok()?;
+        // An implausible reference (DEC-125) is no reference: it cannot judge the agent's values.
+        let range = perfy_model::metrics::plausible_range("gpu.temp");
+        perfy_collect::providers::gpu::temperature_celsius(perf.temperature_deci_c)
+            .ok()
+            .filter(|c| range.is_none_or(|r| r.contains(*c)))
+    })
+}
+
+/// The `adlx` provider, and the `adl` provider for the ADL PMLog metric (memory activity, M4a.7): one provider
+/// per source, each writing the agent's metrics of its source ([`AgentMetric::source`]).
+pub struct GpuProvider {
+    hub: Arc<AgentHub>,
+    source: &'static str,
+    generation: Option<u64>,
+    series: Vec<(EntityKey, AgentMetric)>,
+    /// Every GPU of the declaration, whatever its metrics: the GPUs the judge judges (SG3AR-F01).
+    declared: Vec<EntityKey>,
+    /// The D3DKMT reference of the judge (`adlx`); `None` for a provider that follows the hub's verdicts (`adl`).
+    reference: Option<Reference>,
+    disagree: HashMap<EntityKey, u32>,
+}
+
+impl GpuProvider {
+    /// The provider of `source` (`adlx` or `adl`). With a `reference` (the D3DKMT temperature of a GPU) it judges
+    /// every declared GPU at each tick; without one it follows the judge's verdicts in the hub.
+    pub fn new(
+        hub: Arc<AgentHub>,
+        source: &'static str,
+        reference: Option<Reference>,
+    ) -> GpuProvider {
+        let mut p = GpuProvider {
+            hub,
+            source,
+            generation: None,
+            series: Vec::new(),
+            declared: Vec::new(),
+            reference,
+            disagree: HashMap::new(),
+        };
+        p.refresh();
+        p
+    }
+
+    /// Takes the active agent's declaration; true when it differs from the one described.
+    fn refresh(&mut self) -> bool {
+        let (generation, gpus) = match self.hub.gpus() {
+            Some((generation, gpus)) => (Some(generation), gpus),
+            None => (None, Vec::new()),
+        };
+        let mut declared: Vec<EntityKey> = gpus.iter().map(|g| g.entity.clone()).collect();
+        declared.dedup();
+        let series: Vec<(EntityKey, AgentMetric)> = gpus
+            .into_iter()
+            .flat_map(|g| {
+                let entity = g.entity;
+                g.supported.into_iter().map(move |m| (entity.clone(), m))
+            })
+            .filter(|(_, m)| m.source() == self.source)
+            .collect();
+        let changed = series != self.series;
+        self.generation = generation;
+        self.series = series;
+        self.declared = declared;
+        changed
+    }
+
+    fn max_age(&self) -> Duration {
+        let interval = Duration::from_millis(u64::from(self.hub.configure().gpu_interval_ms));
+        interval * 2 + Duration::from_millis(500)
+    }
+
+    /// Whether the GPU `entity` disagrees with `reference` (its D3DKMT temperature, if it has one now) for long
+    /// enough to be excluded. Without a reference there is nothing to compare; with one, a missing or stale edge
+    /// temperature (`edge` `None`) disagrees.
+    fn judge(&mut self, entity: &EntityKey, reference: Option<f64>, edge: Option<f64>) -> bool {
+        let Some(reference) = reference else {
+            self.disagree.remove(entity);
+            return false;
+        };
+        let count = self.disagree.entry(entity.clone()).or_insert(0);
+        match edge {
+            Some(a) if (a - reference).abs() <= DISAGREE_C => *count = 0,
+            _ => *count = count.saturating_add(1),
+        }
+        *count >= DISAGREE_TICKS
+    }
+}
+
+impl Provider for GpuProvider {
+    fn source(&self) -> &str {
+        self.source
+    }
+
+    fn describe(&self) -> Vec<SeriesDesc> {
+        self.series
+            .iter()
+            .filter_map(|(entity, m)| {
+                perfy_model::metrics::desc(m.metric(), entity.clone(), self.source).ok()
+            })
+            .collect()
+    }
+
+    fn cadence(&self) -> Cadence {
+        Cadence::FAST_1S
+    }
+
+    fn description_changed(&mut self) -> bool {
+        let generation = self.hub.gpus().map(|(g, _)| g);
+        generation != self.generation && self.refresh()
+    }
+
+    fn sample(&mut self, ctx: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
+        if self.hub.no_agent_in_session() {
+            return Err(ProviderError::Absent {
+                reason: ReasonCode::NoAgentInSession,
+                detail: "no agent in the console session".to_owned(),
+            });
+        }
+        match self.hub.gpu_status() {
+            Some(SourceStatus::Unavailable { reason, detail }) => {
+                return Err(ProviderError::Absent {
+                    reason,
+                    detail: perfy_model::sanitize::text(&detail, perfy_model::sanitize::MAX_DETAIL),
+                });
+            }
+            Some(SourceStatus::Disabled { reason }) => {
+                return Err(ProviderError::Absent {
+                    reason,
+                    detail: "the agent's GPU source is off".to_owned(),
+                });
+            }
+            Some(SourceStatus::Ok | SourceStatus::Degraded { .. }) | None => {}
+        }
+        let max_age = i64::try_from(self.max_age().as_micros()).unwrap_or(i64::MAX);
+        let fresh = |hub: &AgentHub, entity: &EntityKey, metric| {
+            hub.reading(entity, metric).filter(|r| {
+                qpc_micros_between(QpcInstant(r.qpc), ctx.qpc, ctx.qpc_frequency) <= max_age
+            })
+        };
+        if self.reference.is_some() {
+            let mut verdicts = Vec::with_capacity(self.declared.len());
+            for entity in self.declared.clone() {
+                let reference = self.reference.as_mut().and_then(|r| r(&entity));
+                // ADLX's edge temperature, or NVML's die temperature for an NVIDIA GPU (CP.1).
+                let edge = fresh(&self.hub, &entity, AgentMetric::Temperature)
+                    .or_else(|| fresh(&self.hub, &entity, AgentMetric::NvmlTemperature))
+                    .map(|r| r.value);
+                let excluded = self.judge(&entity, reference, edge);
+                verdicts.push((entity, excluded));
+            }
+            self.disagree
+                .retain(|e, _| verdicts.iter().any(|(v, _)| v == e));
+            self.hub.set_gpu_verdicts(ctx.qpc.0, verdicts);
+        }
+        // A GPU's values are used only with a recent "not excluded" verdict: without one (no judge, or a judge that
+        // stopped) they cannot be cross-checked (SG3AR-F01).
+        let usable = |entity: &EntityKey| match self.hub.gpu_verdict(entity) {
+            Some((qpc, excluded)) => {
+                !excluded
+                    && qpc_micros_between(QpcInstant(qpc), ctx.qpc, ctx.qpc_frequency).abs()
+                        <= max_age
+            }
+            None => false,
+        };
+        for (i, (entity, metric)) in self.series.iter().enumerate() {
+            if !usable(entity) {
+                out.invalid(i, SampleFlags::SOURCE_ERROR);
+                continue;
+            }
+            match fresh(&self.hub, entity, *metric) {
+                Some(r) => out.put(i, r.value),
+                None => out.invalid(i, SampleFlags::STALE),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "agent_gpu_tests.rs"]
+mod tests;

@@ -1,0 +1,774 @@
+//! The collector's broker client and the `rmsdk` provider (M4b; ipc.md §4 and §8, gate item SG3b-02).
+//!
+//! A thread keeps one connection to the broker pipe: it opens it with identification-level SQOS, authenticates
+//! the server before writing a byte (`perfy_ipc::client::authenticate`: owner SYSTEM and the PID of the running
+//! service `PerfyBroker` in production; the current user for a console-host broker), sends the fixed-size `Hello`
+//! and reads fixed records. Every record is checked ([`Stream`]): `HelloAck` first, then consecutive sequence
+//! numbers, statuses and samples from the `rmsdk` source, statuses and board samples from the `pawnio` source
+//! (protocol 2, M9.3), sample QPC times that never go back per source and are at most
+//! [`crate::agent_hub::MAX_QPC_AHEAD`] ahead of the collector's clock (SG5-F09, as for the agents); the
+//! decoder itself refuses anything outside the layout and every non-finite value; a finite value outside its
+//! physical range is passed on, and the assembler stores it flagged IMPLAUSIBLE (DEC-125, T5-F08), so no code
+//! here may rely on a range (for an index or a cast); the one exception is the Intel throttle mask, written only as
+//! an exact integer from 0 to 2^24 - 1 (else SOURCE_ERROR, N3B-F09). A failed check, a closed pipe or a
+//! squatter drops the connection; the thread retries with backoff (1 s doubling to 30 s).
+//!
+//! A second provider, [`PawnioProvider`] (source `pawnio`, M9.7), reads the same connection's PawnIO statuses and
+//! board samples: it describes a series for each input the board has reported a value for (so absent fans and
+//! inputs never become series), writes the latest sample of each group, STALE when it is older than its group's
+//! limit ([`board_max_age`]) and SOURCE_ERROR for a contended cycle, except that the first contended cycle after
+//! a measurement carries it, flagged ESTIMATED (LUI-04). The Intel groups (cpu-support.md §4.3) map to the package
+//! series `cpu.temp.package`, `cpu.temp.limit`, `cpu.throttle`, `cpu.pl1.limit`, `cpu.pl2.limit` and
+//! `cpu.pl1.time`, and per core rank to `cpu.temp.core` and `cpu.voltage.core` on the collector's core entity of
+//! that rank ([`CoreEntities`]); a rank the collector's layout does not hold is not a series.
+//!
+//! The provider (source `rmsdk`, the package entity, fast lane) reads what the thread holds: while there is no
+//! connection it reports `Absent{BrokerNotRunning}` (the source is Unavailable and the provider keeps being
+//! called); while the broker reports the helper not running it reports `Absent` with the broker's reason
+//! (`DriverNotRunning`, `UnexpectedSideEffect`, `CrashLoop`, ...); while it runs it writes the latest sample's
+//! values, or STALE when the latest sample is older than [`MAX_AGE`]. A `Contended` status (the helper skipped a
+//! sample on a held PCI mutex and retries 250 ms later) carries the latest sample, flagged ESTIMATED, while it is
+//! within [`MAX_AGE`]; then the source is `Absent{Contended}` (BC-351).
+
+use perfy_collect::provider::{Cadence, FrameWriter, Provider, ProviderError, TickCtx};
+use perfy_ipc::client::{ServerCheck, authenticate};
+use perfy_model::frame::SampleFlags;
+use perfy_model::identity::{EntityKey, SeriesDesc};
+use perfy_model::status::ReasonCode;
+use perfy_model::time::{QpcInstant, qpc_micros_between};
+use perfy_win::pipe::{Pipe, ReadOutcome};
+use perfy_wire::broker::{
+    BoardGroup, BoardSample, Body, Hello, PIPE_NAME, PROTO_VERSION, RECORD_LEN, Record, RmField,
+    RmSample, SERVICE_NAME, Source, State, Status,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// The source name of the series.
+pub const SOURCE: &str = "rmsdk";
+/// A sample older than this is not used (the helper samples once per second).
+pub const MAX_AGE: Duration = Duration::from_millis(2500);
+/// The longest wait between two connection attempts.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// The series of the provider: (metric, field), in `describe()` order.
+pub const SERIES: [(&str, RmField); 10] = [
+    ("cpu.tctl", RmField::Temperature),
+    ("cpu.ppt", RmField::PptValue),
+    ("cpu.ppt.limit", RmField::PptLimit),
+    ("cpu.tdc", RmField::TdcValue),
+    ("cpu.tdc.limit", RmField::TdcLimit),
+    ("cpu.edc", RmField::EdcValue),
+    ("cpu.edc.limit", RmField::EdcLimit),
+    ("cpu.htc.limit", RmField::HtcLimit),
+    ("cpu.voltage.core", RmField::PeakCoreVoltage),
+    ("cpu.voltage.soc", RmField::SocVoltage),
+];
+
+/// Which broker to talk to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// The installed service `PerfyBroker` on `Perfy.Broker.v1`.
+    Service,
+    /// A console-host broker on this pipe name (owned by the current user).
+    Console(String),
+}
+
+impl Target {
+    fn name(&self) -> &str {
+        match self {
+            Target::Service => PIPE_NAME,
+            Target::Console(n) => n,
+        }
+    }
+
+    fn check(&self) -> ServerCheck {
+        match self {
+            Target::Service => ServerCheck::broker_service(),
+            Target::Console(_) => ServerCheck::console_host(),
+        }
+    }
+}
+
+/// What a checked record means for the provider.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Acked,
+    Status(Status),
+    Sample(u64, RmSample),
+    /// A status of the PawnIO source (protocol 2).
+    PawnioStatus(Status),
+    /// A PawnIO board sample with the QPC time the helper read it.
+    Board(u64, Box<BoardSample>),
+}
+
+/// The checks of one connection's record stream.
+#[derive(Debug, Default)]
+pub struct Stream {
+    next_seq: u64,
+    acked: bool,
+    last_sample_qpc: Option<u64>,
+    last_board_qpc: Option<u64>,
+}
+
+/// The latest sample time a record may carry when the collector's clock reads `now_qpc` (QPC ticks at
+/// `frequency` per second): [`crate::agent_hub::MAX_QPC_AHEAD`] later (clock reads on two processes).
+pub fn latest_sample_qpc(now_qpc: u64, frequency: u64) -> u64 {
+    now_qpc.saturating_add(
+        crate::agent_hub::MAX_QPC_AHEAD
+            .as_secs()
+            .saturating_mul(frequency),
+    )
+}
+
+impl Stream {
+    /// Checks one record (already decoded, so within the layout, with finite values that may lie outside their
+    /// physical range, DEC-125); a sample time later than
+    /// `not_after` ([`latest_sample_qpc`]) is refused, so a sample cannot stay "fresh" ahead of time (SG5-F09).
+    pub fn accept(&mut self, r: Record, not_after: u64) -> Result<Event, String> {
+        if r.seq != self.next_seq {
+            return Err(format!("record {} where {} was due", r.seq, self.next_seq));
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        match (self.acked, r.source, r.body) {
+            (false, Source::Broker, Body::HelloAck { proto_version })
+                if proto_version == PROTO_VERSION =>
+            {
+                self.acked = true;
+                Ok(Event::Acked)
+            }
+            (false, ..) => Err(format!(
+                "the first record is not the HelloAck of protocol {PROTO_VERSION}"
+            )),
+            (true, Source::Rmsdk, Body::Status(s)) => Ok(Event::Status(s)),
+            (true, Source::Rmsdk, Body::Sample(s)) => {
+                if self.last_sample_qpc.is_some_and(|q| r.qpc < q) {
+                    return Err("a sample older than the previous one".to_owned());
+                }
+                if r.qpc > not_after {
+                    return Err("a sample time ahead of the collector's clock".to_owned());
+                }
+                self.last_sample_qpc = Some(r.qpc);
+                Ok(Event::Sample(r.qpc, s))
+            }
+            (true, Source::Pawnio, Body::Status(s)) => Ok(Event::PawnioStatus(s)),
+            (true, Source::Pawnio, Body::Board(b)) => {
+                if self.last_board_qpc.is_some_and(|q| r.qpc < q) {
+                    return Err("a board sample older than the previous one".to_owned());
+                }
+                if r.qpc > not_after {
+                    return Err("a board sample time ahead of the collector's clock".to_owned());
+                }
+                self.last_board_qpc = Some(r.qpc);
+                Ok(Event::Board(r.qpc, b))
+            }
+            (true, source, body) => Err(format!("unexpected record {body:?} from {source:?}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Link {
+    Down(String),
+    Up,
+}
+
+#[derive(Debug)]
+struct Shared {
+    link: Link,
+    status: Option<Status>,
+    sample: Option<(u64, RmSample)>,
+    /// The PawnIO source's status and the latest board sample of each group.
+    pawnio_status: Option<Status>,
+    boards: Vec<(u64, BoardSample)>,
+    /// The latest sample of each group that is not contended, and the contended cycles since (LUI-04).
+    measured: Vec<Measured>,
+}
+
+/// A group's latest measured (not contended) sample, its QPC time and the contended cycles that followed it.
+#[derive(Debug, Clone)]
+struct Measured {
+    qpc: u64,
+    sample: BoardSample,
+    contended_after: u32,
+}
+
+impl Shared {
+    fn new() -> Shared {
+        Shared {
+            link: Link::Down("not connected yet".to_owned()),
+            status: None,
+            sample: None,
+            pawnio_status: None,
+            boards: Vec::new(),
+            measured: Vec::new(),
+        }
+    }
+
+    /// Forgets what the connection carried (it ended).
+    fn clear(&mut self, why: String) {
+        self.link = Link::Down(why);
+        self.status = None;
+        self.sample = None;
+        self.pawnio_status = None;
+        self.boards.clear();
+        self.measured.clear();
+    }
+}
+
+fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Opens the broker pipe, authenticates the server (nothing is written before) and sends the `Hello`.
+pub fn connect(target: &Target) -> Result<Pipe, String> {
+    connect_with(target.name(), &target.check())
+}
+
+/// [`connect`] on a pipe name with a server check (tests pass the production check on a test name).
+pub fn connect_with(name: &str, check: &ServerCheck) -> Result<Pipe, String> {
+    let mut pipe = Pipe::open_client(name, Duration::from_secs(1))
+        .map_err(|e| format!("the broker pipe is not available: {e}"))?;
+    authenticate(&pipe, check).map_err(|e| e.to_string())?;
+    let hello = Hello::new(perfy_ipc::BUILD_ID)
+        .encode()
+        .map_err(|e| e.to_string())?;
+    pipe.write_all(&hello, Duration::from_secs(2))
+        .map_err(|e| format!("the Hello was not sent: {e}"))?;
+    Ok(pipe)
+}
+
+/// How long the broker may take to answer the Hello; a broker that accepts and never answers (a hung broker)
+/// is left and connected again (AGENTS.md §15).
+pub const HELLO_ACK_WAIT: Duration = Duration::from_secs(5);
+
+/// Reads and applies records until the connection ends; returns why, and whether the broker acknowledged the
+/// Hello.
+fn pump(pipe: &mut Pipe, shared: &Mutex<Shared>, stop: &AtomicBool) -> (String, bool) {
+    let mut stream = Stream::default();
+    let why = pump_stream(pipe, shared, stop, &mut stream);
+    (why, stream.acked)
+}
+
+fn pump_stream(
+    pipe: &mut Pipe,
+    shared: &Mutex<Shared>,
+    stop: &AtomicBool,
+    stream: &mut Stream,
+) -> String {
+    let mut buf: Vec<u8> = Vec::with_capacity(4 * RECORD_LEN);
+    let connected = std::time::Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        if !stream.acked && connected.elapsed() > HELLO_ACK_WAIT {
+            return format!(
+                "the broker sent no HelloAck within {} s",
+                HELLO_ACK_WAIT.as_secs()
+            );
+        }
+        match pipe.read(Duration::from_millis(200)) {
+            Ok(ReadOutcome::Data(d)) => buf.extend_from_slice(d),
+            Ok(ReadOutcome::TimedOut) => continue,
+            Ok(ReadOutcome::Closed) => return "the broker closed the connection".to_owned(),
+            Err(e) => return format!("the broker pipe failed: {e}"),
+        }
+        while buf.len() >= RECORD_LEN {
+            let not_after = latest_sample_qpc(
+                perfy_win::clock::qpc_now(),
+                perfy_win::clock::qpc_frequency(),
+            );
+            let event = Record::decode(&buf[..RECORD_LEN])
+                .map_err(|e| format!("malformed broker record: {e}"))
+                .and_then(|r| stream.accept(r, not_after));
+            buf.drain(..RECORD_LEN);
+            let mut s = lock(shared);
+            match event {
+                Ok(Event::Acked) => s.link = Link::Up,
+                Ok(Event::Status(st)) => {
+                    // A skipped sample (the PCI mutex was held) keeps the latest one: the helper runs and
+                    // retries 250 ms later (BC-351).
+                    if st.state != State::Running && !is_contended(&st) {
+                        s.sample = None;
+                    }
+                    s.status = Some(st);
+                }
+                Ok(Event::Sample(qpc, sample)) => s.sample = Some((qpc, sample)),
+                Ok(Event::PawnioStatus(st)) => {
+                    if st.state != State::Running {
+                        s.boards.clear();
+                        s.measured.clear();
+                    }
+                    s.pawnio_status = Some(st);
+                }
+                Ok(Event::Board(qpc, board)) => {
+                    if board.contended {
+                        if let Some(m) = s
+                            .measured
+                            .iter_mut()
+                            .find(|m| m.sample.group == board.group)
+                        {
+                            m.contended_after = m.contended_after.saturating_add(1);
+                        }
+                    } else {
+                        s.measured.retain(|m| m.sample.group != board.group);
+                        s.measured.push(Measured {
+                            qpc,
+                            sample: (*board).clone(),
+                            contended_after: 0,
+                        });
+                    }
+                    s.boards.retain(|(_, b)| b.group != board.group);
+                    s.boards.push((qpc, *board));
+                }
+                Err(why) => return why,
+            }
+        }
+    }
+    "stopping".to_owned()
+}
+
+/// The `rmsdk` provider and its connection thread.
+pub struct BrokerClient {
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl BrokerClient {
+    /// Starts the connection thread for `target`.
+    pub fn start(target: Target) -> BrokerClient {
+        let shared = Arc::new(Mutex::new(Shared::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (shared, stop) = (Arc::clone(&shared), Arc::clone(&stop));
+            std::thread::Builder::new()
+                .name("perfy-broker-client".to_owned())
+                .spawn(move || run(&target, &shared, &stop))
+                .ok()
+        };
+        BrokerClient {
+            shared,
+            stop,
+            thread,
+        }
+    }
+}
+
+/// The first wait before connecting again.
+const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+
+/// The wait before the next connection and the backoff after it, from the current backoff and whether the last
+/// connection was acknowledged: only an acknowledged connection starts the backoff again (R28-F07), so a broker
+/// that accepts and never answers is retried at 1 s doubling to 30 s, not every second.
+pub fn backoff_after(current: Duration, acked: bool) -> (Duration, Duration) {
+    let wait = if acked { FIRST_BACKOFF } else { current };
+    (wait, wait.saturating_mul(2).min(MAX_BACKOFF))
+}
+
+fn run(target: &Target, shared: &Mutex<Shared>, stop: &AtomicBool) {
+    run_loop(shared, stop, || match connect(target) {
+        Ok(mut pipe) => pump(&mut pipe, shared, stop),
+        Err(why) => (why, false),
+    });
+}
+
+/// Runs connection attempts until `stop`, with the backoff between them. A panic in an attempt (a defect in
+/// the record handling, BC-524) is contained: the link is marked down with the reason and the next attempt
+/// follows the backoff, as after a failed check, so the providers never read a frozen `Up` link.
+fn run_loop(
+    shared: &Mutex<Shared>,
+    stop: &AtomicBool,
+    mut attempt: impl FnMut() -> (String, bool),
+) {
+    let mut backoff = FIRST_BACKOFF;
+    while !stop.load(Ordering::Relaxed) {
+        // The attempt's state (pipe, stream, buffer) is dropped by the unwind; `shared` is only written under
+        // its lock, recovered from poisoning by `lock`, and cleared below.
+        let (why, acked) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut attempt))
+            .unwrap_or_else(|_| {
+                (
+                    "the broker connection failed (internal error)".to_owned(),
+                    false,
+                )
+            });
+        lock(shared).clear(why);
+        let (wait, next) = backoff_after(backoff, acked);
+        backoff = next;
+        let mut waited = Duration::ZERO;
+        while waited < wait && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+            waited += Duration::from_millis(100);
+        }
+    }
+}
+
+impl Drop for BrokerClient {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Provider for BrokerClient {
+    fn source(&self) -> &str {
+        SOURCE
+    }
+
+    fn describe(&self) -> Vec<SeriesDesc> {
+        SERIES
+            .iter()
+            .filter_map(|(metric, _)| {
+                perfy_model::metrics::desc(metric, EntityKey::cpu_package(0), SOURCE).ok()
+            })
+            .collect()
+    }
+
+    fn cadence(&self) -> Cadence {
+        Cadence::FAST_1S
+    }
+
+    fn sample(&mut self, ctx: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
+        let s = lock(&self.shared);
+        if let Link::Down(why) = &s.link {
+            return Err(ProviderError::Absent {
+                reason: ReasonCode::BrokerNotRunning,
+                detail: why.clone(),
+            });
+        }
+        let fresh = s.sample.as_ref().filter(|(qpc, _)| {
+            let age = qpc_micros_between(QpcInstant(*qpc), ctx.qpc, ctx.qpc_frequency);
+            age <= i64::try_from(MAX_AGE.as_micros()).unwrap_or(i64::MAX)
+        });
+        let carried = match &s.status {
+            Some(st) if st.state == State::Running => false,
+            // The helper skipped a sample on a held PCI mutex and retries 250 ms later: the latest sample is
+            // carried, flagged ESTIMATED, while it is within MAX_AGE (BC-351).
+            Some(st) if is_contended(st) && fresh.is_some() => true,
+            Some(st) => {
+                return Err(ProviderError::Absent {
+                    reason: st.reason.unwrap_or(ReasonCode::Transient),
+                    detail: perfy_model::sanitize::text(
+                        &st.detail,
+                        perfy_model::sanitize::MAX_DETAIL,
+                    ),
+                });
+            }
+            None => {
+                return Err(ProviderError::Absent {
+                    reason: ReasonCode::Transient,
+                    detail: "no status from the broker yet".to_owned(),
+                });
+            }
+        };
+        for (i, (_, field)) in SERIES.iter().enumerate() {
+            match fresh {
+                Some((_, sample)) => match sample.get(*field) {
+                    Some(v) if carried => out.put_flagged(i, f64::from(v), SampleFlags::ESTIMATED),
+                    Some(v) => out.put(i, f64::from(v)),
+                    None => {}
+                },
+                None => out.invalid(i, SampleFlags::STALE),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether the rmsdk helper reports a sample skipped because another tool held `Global\Access_PCI` for the
+/// whole wait (CR-R11-F01): the helper runs and retries 250 ms later.
+fn is_contended(st: &Status) -> bool {
+    st.state == State::Unavailable && st.reason == Some(ReasonCode::Contended)
+}
+
+/// The source name of the PawnIO series.
+pub const PAWNIO_SOURCE: &str = "pawnio";
+/// The chip name of the Super I/O inputs (`chip/nct6687d-r.<input>`), the one profile of
+/// `perfy_model::board::nct6687`.
+pub const SUPERIO_CHIP: &str = "nct6687d-r";
+
+/// The longest age of a group's latest sample before its series are STALE: two and a half periods of the
+/// helper's cycle (Super I/O 2 s, CPU and IntelMSR 1 s, DIMMs 5 s).
+pub fn board_max_age(group: BoardGroup) -> Duration {
+    match group {
+        BoardGroup::CpuTemperature
+        | BoardGroup::IntelPackage
+        | BoardGroup::IntelCoreTemperature
+        | BoardGroup::IntelCoreVoltage => Duration::from_millis(2500),
+        BoardGroup::DimmTemperature => Duration::from_millis(12_500),
+        BoardGroup::SuperIoTemperature
+        | BoardGroup::SuperIoVoltage
+        | BoardGroup::SuperIoFanSpeed
+        | BoardGroup::SuperIoFanDuty => Duration::from_secs(5),
+    }
+}
+
+/// The collector's core entities by core rank (cores ranked by their lowest logical processor, cpu-support.md §5.1
+/// rule 3, the rank the PawnIO helper's Intel per-core groups use): the `cpu/pkgP/ccdC/coreK` of each rank.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoreEntities(pub Vec<EntityKey>);
+
+impl CoreEntities {
+    /// The core entity of rank `rank`, when the layout holds one.
+    pub fn get(&self, rank: usize) -> Option<EntityKey> {
+        self.0.get(rank).cloned()
+    }
+
+    /// This machine's core entities, as the `cpu` provider names them
+    /// (`perfy_collect::providers::cpu::core_entities` of the processor topology, N3B-F12); none when the topology
+    /// cannot be read or gives no layout: the Intel per-core groups then give no series and every other input still
+    /// maps.
+    pub fn of_this_machine() -> CoreEntities {
+        perfy_win::cpu::topology()
+            .ok()
+            .and_then(|t| perfy_collect::providers::cpu::core_entities(&t).ok())
+            .map(CoreEntities)
+            .unwrap_or_default()
+    }
+}
+
+/// The Intel package fields of [`BoardGroup::IntelPackage`], by input.
+pub const INTEL_PACKAGE_SERIES: [&str; 6] = [
+    "cpu.temp.package",
+    "cpu.temp.limit",
+    "cpu.throttle",
+    "cpu.pl1.limit",
+    "cpu.pl2.limit",
+    "cpu.pl1.time",
+];
+
+/// The metric and entity of input `input` of `group`; `None` for an index the group cannot carry, and for an
+/// Intel core rank that `cores` does not hold.
+pub fn board_series(
+    group: BoardGroup,
+    input: usize,
+    cores: &CoreEntities,
+) -> Option<(&'static str, EntityKey)> {
+    let chip = |what: &str| EntityKey::chip(&format!("{SUPERIO_CHIP}.{what}{input}")).ok();
+    match group {
+        _ if input >= group.capacity() => None,
+        BoardGroup::SuperIoTemperature => Some(("board.temp", chip("temp")?)),
+        BoardGroup::SuperIoVoltage => Some(("board.voltage", chip("vin")?)),
+        BoardGroup::SuperIoFanSpeed => Some(("board.fan.speed", chip("fan")?)),
+        BoardGroup::SuperIoFanDuty => Some(("board.fan.duty", chip("fan")?)),
+        BoardGroup::CpuTemperature if input == 0 => Some(("cpu.tctl", EntityKey::cpu_package(0))),
+        BoardGroup::CpuTemperature => Some((
+            "cpu.temp.ccd",
+            EntityKey::cpu_ccd(0, u16::try_from(input - 1).ok()?),
+        )),
+        BoardGroup::DimmTemperature => Some((
+            "mem.dimm.temp",
+            EntityKey::chip(&format!("spd5118-{:02x}", 0x50 + input)).ok()?,
+        )),
+        BoardGroup::IntelPackage => Some((
+            INTEL_PACKAGE_SERIES.get(input).copied()?,
+            EntityKey::cpu_package(0),
+        )),
+        BoardGroup::IntelCoreTemperature => Some(("cpu.temp.core", cores.get(input)?)),
+        BoardGroup::IntelCoreVoltage => Some(("cpu.voltage.core", cores.get(input)?)),
+    }
+}
+
+/// The `pawnio` provider: the PawnIO values of the broker connection held by a [`BrokerClient`].
+pub struct PawnioProvider {
+    shared: Arc<Mutex<Shared>>,
+    /// The inputs that have reported a value, in the order they first did (the series order).
+    seen: Vec<(BoardGroup, usize)>,
+    changed: bool,
+    /// The core entities by rank, for the Intel per-core groups.
+    cores: CoreEntities,
+}
+
+impl BrokerClient {
+    /// The `pawnio` provider over this client's connection (M9.7), with this machine's core entities
+    /// ([`CoreEntities::of_this_machine`]): the provider of the service and of the console host, whose Intel
+    /// per-core groups map to the `cpu` provider's cores (N3B-F12).
+    pub fn pawnio(&self) -> PawnioProvider {
+        self.pawnio_with_cores(CoreEntities::of_this_machine())
+    }
+
+    /// The `pawnio` provider with the given core entities by rank (cpu-support.md §4.3; tests pass a layout).
+    pub fn pawnio_with_cores(&self, cores: CoreEntities) -> PawnioProvider {
+        PawnioProvider {
+            shared: Arc::clone(&self.shared),
+            seen: Vec::new(),
+            changed: false,
+            cores,
+        }
+    }
+}
+
+impl PawnioProvider {
+    /// Adds the inputs of the latest samples that carry a value and are not series yet.
+    fn note_inputs(&mut self, boards: &[(u64, BoardSample)]) {
+        for (_, b) in boards {
+            for (i, v) in b.values.iter().enumerate() {
+                if v.is_some()
+                    && !self.seen.contains(&(b.group, i))
+                    && board_series(b.group, i, &self.cores).is_some()
+                {
+                    self.seen.push((b.group, i));
+                    self.changed = true;
+                }
+            }
+        }
+    }
+}
+
+impl Provider for PawnioProvider {
+    fn source(&self) -> &str {
+        PAWNIO_SOURCE
+    }
+
+    fn describe(&self) -> Vec<SeriesDesc> {
+        self.seen
+            .iter()
+            .filter_map(|&(g, i)| {
+                let (metric, entity) = board_series(g, i, &self.cores)?;
+                perfy_model::metrics::desc(metric, entity, PAWNIO_SOURCE).ok()
+            })
+            .collect()
+    }
+
+    fn cadence(&self) -> Cadence {
+        Cadence::FAST_1S
+    }
+
+    fn description_changed(&mut self) -> bool {
+        let boards = lock(&self.shared).boards.clone();
+        self.note_inputs(&boards);
+        std::mem::take(&mut self.changed)
+    }
+
+    fn sample(&mut self, ctx: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
+        let s = lock(&self.shared);
+        if let Link::Down(why) = &s.link {
+            return Err(ProviderError::Absent {
+                reason: ReasonCode::BrokerNotRunning,
+                detail: why.clone(),
+            });
+        }
+        match &s.pawnio_status {
+            Some(st) if st.state == State::Running => {}
+            Some(st) => {
+                return Err(ProviderError::Absent {
+                    reason: st.reason.unwrap_or(ReasonCode::Transient),
+                    detail: perfy_model::sanitize::text(
+                        &st.detail,
+                        perfy_model::sanitize::MAX_DETAIL,
+                    ),
+                });
+            }
+            None => {
+                return Err(ProviderError::Absent {
+                    reason: ReasonCode::Transient,
+                    detail: "no PawnIO status from the broker yet".to_owned(),
+                });
+            }
+        }
+        for (index, &(group, input)) in self.seen.iter().enumerate() {
+            let latest = s.boards.iter().find(|(_, b)| b.group == group);
+            let measured = s.measured.iter().find(|m| m.sample.group == group);
+            match board_entry(latest, measured, input, ctx) {
+                (Some(v), flags) if flags == SampleFlags::NONE => out.put(index, v),
+                (Some(v), flags) => out.put_flagged(index, v, flags),
+                (None, flags) => out.invalid(index, flags),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What the pawnio provider writes for `input` of a group whose latest sample is `latest` and latest measured
+/// sample is `measured`: the value; STALE when the latest sample is older than the group's limit
+/// ([`board_max_age`]); SOURCE_ERROR for an input the sample does not carry. A contended cycle (another tool held
+/// the bus mutex for the whole wait) carries the measured value, flagged ESTIMATED, when it is the only contended
+/// cycle since that measurement and the measurement is within the limit (LUI-04: about one second in five
+/// was contended on the reference machine with HWiNFO and MSI Center running); otherwise it is SOURCE_ERROR. A
+/// throttle mask that is not one ([`stored`]) is SOURCE_ERROR too.
+fn board_entry(
+    latest: Option<&(u64, BoardSample)>,
+    measured: Option<&Measured>,
+    input: usize,
+    ctx: &TickCtx,
+) -> (Option<f64>, SampleFlags) {
+    let Some((qpc, board)) = latest else {
+        return (None, SampleFlags::STALE);
+    };
+    let max = i64::try_from(board_max_age(board.group).as_micros()).unwrap_or(i64::MAX);
+    let fresh = |qpc: u64| qpc_micros_between(QpcInstant(qpc), ctx.qpc, ctx.qpc_frequency) <= max;
+    if !fresh(*qpc) {
+        return (None, SampleFlags::STALE);
+    }
+    if board.contended {
+        return match measured
+            .filter(|m| m.contended_after == 1 && fresh(m.qpc))
+            .and_then(|m| m.sample.get(input))
+            .and_then(|v| stored(board.group, input, v))
+        {
+            Some(v) => (Some(v), SampleFlags::ESTIMATED),
+            None => (None, SampleFlags::SOURCE_ERROR),
+        };
+    }
+    match board.get(input).and_then(|v| stored(board.group, input, v)) {
+        Some(v) => (Some(v), SampleFlags::NONE),
+        None => (None, SampleFlags::SOURCE_ERROR),
+    }
+}
+
+/// The input of [`BoardGroup::IntelPackage`] that carries the throttle mask ([`INTEL_PACKAGE_SERIES`]).
+const THROTTLE_INPUT: usize = 2;
+
+/// A decoded value as its series stores it: the throttle mask only when it is one, an exact integer from 0 to
+/// 2^24 - 1 (the wire contract of cpu-support.md §4.3, N3B-F09; `throttle::from_value`); every other input as
+/// decoded (DEC-125: the assembler flags a value outside its plausible range).
+fn stored(group: BoardGroup, input: usize, v: f32) -> Option<f64> {
+    let v = f64::from(v);
+    if group == BoardGroup::IntelPackage && input == THROTTLE_INPUT {
+        return perfy_model::board::intel_msr::throttle::from_value(v).map(f64::from);
+    }
+    Some(v)
+}
+
+/// TM-59, SG5-01: the warning `PawnIoExposedToNonAdmins` when the PawnIO device opened for this (non-admin)
+/// account; `None` otherwise. Absent and refused devices are the expected states.
+pub fn pawnio_exposure_warning(e: perfy_win::exposure::Exposure) -> Option<String> {
+    use perfy_win::exposure::Exposure;
+    match e {
+        Exposure::Exposed => Some(
+            "PawnIoExposedToNonAdmins: the PawnIO device opens for this non-administrator account; reinstall \
+             PawnIO without the expose-to-non-administrators option (gate item SG5-01)"
+                .to_owned(),
+        ),
+        Exposure::NotExposed | Exposure::Absent => None,
+        Exposure::Unknown(code) => Some(format!(
+            "the PawnIO exposure check failed with Win32 error {code}"
+        )),
+    }
+}
+
+/// The providers of the service: `rmsdk` and `pawnio` over one connection, only when the broker service is
+/// installed (the Broker feature); otherwise `Unavailable{BrokerNotRunning}` and no provider is started.
+pub fn service_providers() -> Result<Vec<Box<dyn Provider>>, ProviderError> {
+    match perfy_win::scm::query_service(SERVICE_NAME) {
+        Ok(Some(_)) => {
+            let client = BrokerClient::start(Target::Service);
+            let pawnio = client.pawnio();
+            Ok(vec![Box::new(client), Box::new(pawnio)])
+        }
+        Ok(None) => Err(ProviderError::Unavailable {
+            reason: ReasonCode::BrokerNotRunning,
+            detail: "the broker service is not installed".to_owned(),
+        }),
+        Err(e) => Err(ProviderError::Unavailable {
+            reason: ReasonCode::BrokerNotRunning,
+            detail: format!("the broker service cannot be queried: {e}"),
+        }),
+    }
+}
+
+#[cfg(test)]
+#[path = "broker_client_tests.rs"]
+mod tests;

@@ -1,0 +1,4134 @@
+//! Timeline + Explain (docs/design/ui.md §3.3, ui-review-2026-10-06.md UIR-40, wireframe §4.5), over the wire v3
+//! `Timeline` and `Explain` requests.
+//!
+//! - Range bar: History's (`widgets::range_bar`, LUI-40): presets of 15 min to 30 days ending now, "Custom" (at
+//!   most [`MAX_RANGE_S`]), "Earlier" and "Later" by half the range (`[`, `]`), "Zoom out" (`-`), "Back", "Now"
+//!   (End), "Follow live" (presets of a day or less follow when chosen and are asked again as History's are) and
+//!   "Refresh" (F5). History's "All" is left out: the collector answers at most 31 days. Ranges up to 6 h are asked
+//!   per second, longer ones per minute (the collector's limits: 6 h per second, 31 days per minute). The range
+//!   line carries the UTC offset (UIR-42, UIR-D17).
+//! - Filter: one workload or all, shading by confidence (opacity follows the run's mean confidence), and "Show all
+//!   lanes" (resources without an ON second in the period).
+//! - Lanes ([`crate::ui::lanes`]): workload (neutral, the name in the bar), limiter (DEC-130: Limited in the colour of the
+//!   resource's family, [`palette::Family`], with the resource named; Not limited light, Idle faint, Capped hatched), one lane per resource with an ON second (a role, not a
+//!   load: solid while it is the dominant limiter, light while it is on, empty while off, LUI-32; episodes
+//!   outlined), one lane per tag of the period named in words (LUI-37), events, and the seconds without a label;
+//!   a legend under the lanes names each colour in words (LUI-31).
+//! - Explain panel (right of the lanes, under them in a narrow window): one second in words (the run's span, workload,
+//!   state, reason, confidence, the episode and session that cover it, top processes, "Open in Sessions & events") and
+//!   the classifier's trace, collapsed, its times in local time (LUI-41; `Explain` explains a
+//!   second; episodes have no id). A click on the lanes selects and explains a second; with the lanes focused,
+//!   Left and Right move to the previous or next run, Shift+Left and Shift+Right to the previous or next
+//!   episode (the panel follows), Enter explains the cursor's second and End ("Now") returns to now. A second older than the raw retention
+//!   ([`RAW_KEPT_US`]), or one the collector holds no raw data for, shows "raw expired" and the episode summary only.
+//! - Under the lanes: the visible period's shares and the events. DEC-139: no Runs, Episodes or Sessions lists; a
+//!   click on a lane (or Enter, Left and Right) explains the run, the episode and the session under it in the
+//!   Explain panel, which is the lanes' text equivalent and links to Sessions & events.
+//!
+//! A service that speaks protocol 2 cannot answer: the page says so with the "older service" sentence
+//! (`source::older_service`) and sends nothing. Every string of the collector is escaped before it is shown.
+
+use crate::ui::app::App;
+use crate::ui::cpu_view::{CpuFacts, GroupKind};
+use crate::ui::device_names::DeviceNames;
+use crate::ui::format::{FormatProfile, with_unit};
+use crate::ui::glossary;
+use crate::ui::lanes::{self, Fill, Lane, Mark, Segment};
+use crate::ui::model::Connection;
+use crate::ui::pages::advice;
+use crate::ui::pages::history;
+use crate::ui::palette;
+use crate::ui::source::{Command, ErrorKind, SourceError, older_service};
+use crate::ui::widgets::range_bar::{Step, stepped};
+use crate::ui::widgets::{self, range_bar};
+use eframe::egui::{self, Color32, RichText};
+use perfy_analyze::label::{LabelReason, State};
+use perfy_model::sanitize;
+use perfy_model::time::Timestamp;
+use perfy_wire::advice::Share;
+use perfy_wire::timeline::{
+    EpisodeLine, ExplainReply, LabelState, SessionLine, TimelinePer, TimelineReply,
+    TimelineRequest, TimelineRun,
+};
+
+const SECOND_US: i64 = 1_000_000;
+/// The longest range asked per second (the collector refuses more, `MAX_SECOND_RANGE_S`).
+pub const PER_SECOND_MAX_S: i64 = 6 * 3600;
+/// The longest range the Timeline asks (the collector answers 31 days per minute at most).
+pub const MAX_RANGE_S: i64 = 31 * 86_400;
+/// Previous ranges kept for "Back".
+const BACK_DEPTH: usize = 20;
+/// How long the collector keeps raw samples (analytics.md §12): Explain needs them.
+pub const RAW_KEPT_US: i64 = 30 * 86_400 * SECOND_US;
+/// Width of the Explain panel beside the lanes, in points.
+pub const EXPLAIN_WIDTH: f32 = 360.0;
+/// Below this page width the Explain panel goes under the lanes, in points.
+pub const SIDE_BY_SIDE_MIN: f32 = 900.0;
+/// The label of the Explain panel's link to the Sessions & events page.
+pub const OPEN_IN_SESSIONS: &str = "Open in Sessions & events";
+/// The label of the Explain panel's link to Measurements (N25).
+pub const SHOW_IN_MEASUREMENTS: &str = "Show in Measurements";
+/// Most height of the Explain trace's scroll area beside the lanes, in points: it takes the height the lanes leave
+/// in the panel (BC-264), at least [`EXPLAIN_MIN`]; under the lanes it takes the page's view height (LE-17).
+const EXPLAIN_MAX: f32 = 520.0;
+/// Least height of the Explain trace's scroll area, in points.
+const EXPLAIN_MIN: f32 = 120.0;
+/// The panel's frame around its content (margins and stroke), in points.
+const CARD_CHROME: f32 = 22.0;
+/// What the "older service" sentence names.
+pub const WHAT: &str = "The Bottlenecks page";
+/// Longest shown string of the collector, bytes.
+const MAX_SHOWN: usize = 600;
+/// Most share entries written per line.
+const MAX_SHARES: usize = 3;
+
+/// The sentence of the Explain panel before a second is chosen.
+pub const EXPLAIN_HINT: &str =
+    "Click a lane, or focus the lanes and press Enter, to explain one second.";
+/// The sentence of a second whose raw data has expired.
+pub const RAW_EXPIRED: &str =
+    "Raw data expired for this second (Perfy keeps raw samples 30 days): the episode summary only.";
+
+fn safe(text: &str) -> String {
+    sanitize::text(text, MAX_SHOWN)
+}
+
+/// A whole percentage joined to its sign by a no-break space (BC-225): "86 %".
+fn percent(p: &FormatProfile, value: f64) -> String {
+    with_unit(&p.number(value, 0), "%")
+}
+
+/// The range presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Span {
+    Min15,
+    Hour1,
+    Hour6,
+    Day1,
+    Day7,
+    Day30,
+}
+
+impl Span {
+    pub const ALL: [Span; 6] = [
+        Span::Min15,
+        Span::Hour1,
+        Span::Hour6,
+        Span::Day1,
+        Span::Day7,
+        Span::Day30,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Span::Min15 => "15 min",
+            Span::Hour1 => "1 h",
+            Span::Hour6 => "6 h",
+            Span::Day1 => "24 h",
+            Span::Day7 => "7 days",
+            Span::Day30 => "30 days",
+        }
+    }
+
+    pub fn seconds(self) -> i64 {
+        match self {
+            Span::Min15 => 15 * 60,
+            Span::Hour1 => 3600,
+            Span::Hour6 => 6 * 3600,
+            Span::Day1 => 86_400,
+            Span::Day7 => 7 * 86_400,
+            Span::Day30 => 30 * 86_400,
+        }
+    }
+
+    /// Per second up to [`PER_SECOND_MAX_S`], else per minute.
+    pub fn per(self) -> TimelinePer {
+        per_of(self.seconds())
+    }
+
+    /// Whether the preset follows live data when chosen (as History's presets): a day or less.
+    pub fn follows(self) -> bool {
+        self.seconds() <= 86_400
+    }
+}
+
+/// The resolution of a range `seconds` long: per second up to [`PER_SECOND_MAX_S`], else per minute.
+pub fn per_of(seconds: i64) -> TimelinePer {
+    if seconds <= PER_SECOND_MAX_S {
+        TimelinePer::Second
+    } else {
+        TimelinePer::Minute
+    }
+}
+
+/// The width of a strip of the limiter lane (TL-AGG): "Per second" draws the service's runs of seconds; the other
+/// sizes ask the service per minute and, from 5 min, aggregate it into bins aligned to the local clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StripSize {
+    Second,
+    Min1,
+    Min5,
+    Min30,
+}
+
+impl StripSize {
+    pub const ALL: [StripSize; 4] = [
+        StripSize::Second,
+        StripSize::Min1,
+        StripSize::Min5,
+        StripSize::Min30,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StripSize::Second => "Per second",
+            StripSize::Min1 => "1 min",
+            StripSize::Min5 => "5 min",
+            StripSize::Min30 => "30 min",
+        }
+    }
+
+    /// The bin width, seconds.
+    pub fn seconds(self) -> i64 {
+        match self {
+            StripSize::Second => 1,
+            StripSize::Min1 => 60,
+            StripSize::Min5 => 300,
+            StripSize::Min30 => 1800,
+        }
+    }
+
+    /// What the page asks the service for.
+    pub fn per(self) -> TimelinePer {
+        if self == StripSize::Second {
+            TimelinePer::Second
+        } else {
+            TimelinePer::Minute
+        }
+    }
+}
+
+/// What a bin of seconds is counted under: the limiting resource (by its code), or a state without a limiter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    Resource(String),
+    Idle,
+    Unconstrained,
+    Capped,
+}
+
+impl Part {
+    /// The order of ties: resources in the glossary's order, then the states.
+    fn order(&self) -> (u8, usize, &str) {
+        match self {
+            Part::Resource(n) => (0, resource_rank(n), n),
+            Part::Idle => (1, 0, ""),
+            Part::Unconstrained => (2, 0, ""),
+            Part::Capped => (3, 0, ""),
+        }
+    }
+
+    fn of(run: &TimelineRun) -> Part {
+        match (state_of(run.state), &run.limiter) {
+            (State::Limited, Some(l)) => Part::Resource(l.as_str().to_owned()),
+            (State::Limited | State::Unconstrained, _) => Part::Unconstrained,
+            (State::Idle, _) => Part::Idle,
+            (State::Capped, _) => Part::Capped,
+        }
+    }
+}
+
+/// The rank of a resource code in the glossary's order.
+fn resource_rank(code: &str) -> usize {
+    let head = code.split(' ').next().unwrap_or_default();
+    glossary::RESOURCES
+        .iter()
+        .position(|k| k.name() == head)
+        .unwrap_or(usize::MAX)
+}
+
+/// One bin of the lanes (TL-AGG): its recorded seconds by limiter [`Part`] and by workload, the largest first, and
+/// its length in seconds (a bin the range clips is shorter), so that the seconds no run records are known too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Strip {
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub parts: Vec<(Part, f64)>,
+    /// The recorded seconds by workload code (`None`: no workload), the largest first.
+    pub workloads: Vec<(Option<u8>, f64)>,
+    /// The bin's length in seconds.
+    pub span_s: f64,
+}
+
+/// The order of ties between workloads: the workload filter's order, other codes by number, "No workload" last.
+fn workload_order(w: Option<u8>) -> (usize, u8) {
+    match w {
+        Some(c) => (
+            WORKLOAD_FILTER
+                .iter()
+                .position(|f| *f == c)
+                .unwrap_or(usize::MAX - 1),
+            c,
+        ),
+        None => (usize::MAX, 0),
+    }
+}
+
+impl Strip {
+    /// The part with the most seconds.
+    pub fn top(&self) -> Option<&Part> {
+        self.parts.first().map(|(p, _)| p)
+    }
+
+    /// The recorded seconds of the bin.
+    pub fn recorded(&self) -> f64 {
+        self.parts.iter().map(|(_, s)| s).sum()
+    }
+
+    /// The workload with the most recorded seconds (`Some(None)`: no workload) and its share of them (0-1).
+    pub fn top_workload(&self) -> Option<(Option<u8>, f64)> {
+        let total = self.recorded();
+        match self.workloads.first() {
+            Some((w, s)) if total > 0.0 => Some((*w, s / total)),
+            _ => None,
+        }
+    }
+
+    /// The share (0-1) of the bin's seconds that no run records.
+    pub fn unrecorded_share(&self) -> f64 {
+        if self.span_s > 0.0 {
+            ((self.span_s - self.recorded()) / self.span_s).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Whether most of the bin's seconds are not recorded.
+    pub fn mostly_unrecorded(&self) -> bool {
+        self.unrecorded_share() > 0.5
+    }
+
+    /// The top part's share of the recorded seconds (0-1).
+    pub fn share(&self) -> f64 {
+        let total = self.recorded();
+        match self.parts.first() {
+            Some((_, s)) if total > 0.0 => s / total,
+            _ => 0.0,
+        }
+    }
+}
+
+/// The edges (µs UTC) of the `bin`-wide bin of the local clock that holds `t`.
+fn bin_edges(t: i64, bin: i64, zone: &crate::ui::tz::TimeZone) -> (i64, i64) {
+    let offset = i64::from(zone.offset_at(t).0).saturating_mul(60 * SECOND_US);
+    let local = t.saturating_add(offset);
+    let start = local
+        .div_euclid(bin)
+        .saturating_mul(bin)
+        .saturating_sub(offset);
+    (start, start.saturating_add(bin).max(t.saturating_add(1)))
+}
+
+/// The most bins one run is spread over (31 days in minutes is 44 640).
+const MAX_RUN_BINS: i64 = 100_000;
+
+/// Aggregates the runs of a reply into bins of `bin_s` seconds aligned to the local clock (TL-AGG). A run spreads
+/// its recorded seconds evenly over its time, so a minute run counts for its minute. Every bin of the reply's range
+/// is made, also one without a recorded second (the not-recorded lane needs it); edges are clipped to the range.
+/// No bins are made for a range of more than [`MAX_RUN_BINS`] of them.
+pub fn strips(reply: &TimelineReply, bin_s: i64, zone: &crate::ui::tz::TimeZone) -> Vec<Strip> {
+    type Seconds = (Vec<(Part, f64)>, Vec<(Option<u8>, f64)>);
+    let bin = bin_s.max(1).saturating_mul(SECOND_US);
+    let (lo, hi) = (reply.from.micros(), reply.to.micros());
+    if hi.saturating_sub(lo) / bin > MAX_RUN_BINS {
+        return Vec::new();
+    }
+    let mut bins: std::collections::BTreeMap<i64, Seconds> = std::collections::BTreeMap::new();
+    for r in &reply.runs {
+        let (from, to) = (r.from.micros(), r.to.micros());
+        let len = to.saturating_sub(from);
+        // BC-765: a run is never longer than the range asked for; a longer one is not a run to draw.
+        if len <= 0 || r.seconds == 0 || len / bin > MAX_RUN_BINS {
+            continue;
+        }
+        let part = Part::of(r);
+        let mut at = from;
+        while at < to {
+            let (start, end) = bin_edges(at, bin, zone);
+            let upto = end.min(to);
+            let seconds = f64::from(r.seconds) * (upto.saturating_sub(at) as f64 / len as f64);
+            let (parts, workloads) = bins.entry(start).or_default();
+            match parts.iter_mut().find(|(p, _)| *p == part) {
+                Some((_, s)) => *s += seconds,
+                None => parts.push((part.clone(), seconds)),
+            }
+            match workloads.iter_mut().find(|(w, _)| *w == r.workload) {
+                Some((_, s)) => *s += seconds,
+                None => workloads.push((r.workload, seconds)),
+            }
+            at = upto;
+        }
+    }
+    // The bins of the range itself, recorded or not.
+    let mut at = lo;
+    while at < hi {
+        let (start, end) = bin_edges(at, bin, zone);
+        bins.entry(start).or_default();
+        at = end;
+    }
+    bins.into_iter()
+        .filter_map(|(start, (mut parts, mut workloads))| {
+            parts.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| a.0.order().cmp(&b.0.order()))
+            });
+            workloads.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| workload_order(a.0).cmp(&workload_order(b.0)))
+            });
+            let (from, to) = (start.max(lo), start.saturating_add(bin).min(hi));
+            (from < to).then(|| Strip {
+                from: Timestamp::from_micros(from),
+                to: Timestamp::from_micros(to),
+                parts,
+                workloads,
+                span_s: (to - from) as f64 / SECOND_US as f64,
+            })
+        })
+        .collect()
+}
+
+/// The strip holding `t` (µs).
+fn strip_at(strips: &[Strip], t: i64) -> Option<&Strip> {
+    strips
+        .iter()
+        .find(|s| s.from.micros() <= t && t < s.to.micros())
+}
+
+/// The separator between the fields of a single-line row (DEC-128).
+const FIELD_SEP: &str = " \u{b7} ";
+
+/// The breakdown of a strip, one field per line (DEC-128): "Limited by: GPU 62 %, CPU (1 thread) 25 %",
+/// "Not limited: 13 %", "Capped: n %", "Idle: n %" (shares under half a percent left out).
+pub fn strip_lines(strip: &Strip, p: &FormatProfile, devices: &DeviceNames) -> Vec<String> {
+    let total = strip.recorded();
+    let (mut limited, mut others) = (Vec::new(), Vec::new());
+    for (part, s) in &strip.parts {
+        let pct = 100.0 * s / total.max(f64::MIN_POSITIVE);
+        if pct < 0.5 {
+            continue;
+        }
+        let share = percent(p, pct);
+        match part {
+            Part::Resource(code) => {
+                limited.push(format!("{} {share}", resource_text(code, devices).0));
+            }
+            Part::Idle => others.push(format!("Idle: {share}")),
+            Part::Unconstrained => others.push(format!("Not limited: {share}")),
+            Part::Capped => others.push(format!("Capped: {share}")),
+        }
+    }
+    let mut lines = Vec::new();
+    if !limited.is_empty() {
+        lines.push(format!("Limited by: {}", limited.join(", ")));
+    }
+    lines.extend(others);
+    lines
+}
+
+/// The workload breakdown of a strip, one line (DEC-128): "Workload: Gaming 80 %, No workload 20 %" (shares under
+/// half a percent left out).
+pub fn workload_lines(strip: &Strip, p: &FormatProfile) -> Vec<String> {
+    let total = strip.recorded();
+    let shares: Vec<String> = strip
+        .workloads
+        .iter()
+        .filter_map(|(w, s)| {
+            let pct = 100.0 * s / total.max(f64::MIN_POSITIVE);
+            (pct >= 0.5).then(|| format!("{} {}", workload_text(*w), percent(p, pct)))
+        })
+        .collect();
+    if shares.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!("Workload: {}", shares.join(", "))]
+    }
+}
+
+/// The workload filter in the wireframe's order (codes of analytics.md §4), Rendering after Compiling (DEC-172).
+pub const WORKLOAD_FILTER: [u8; 8] = [2, 3, 8, 4, 1, 5, 6, 7];
+
+/// What the Explain panel shows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExplainView {
+    /// The request for this second is in flight.
+    Pending(Timestamp),
+    Answer(ExplainReply),
+    /// The second's raw data has expired: older than [`RAW_KEPT_US`], or the collector holds none.
+    Expired(Timestamp),
+    Failed(Timestamp, SourceError),
+}
+
+impl ExplainView {
+    /// The second explained.
+    pub fn at(&self) -> Timestamp {
+        match self {
+            ExplainView::Pending(t) | ExplainView::Expired(t) | ExplainView::Failed(t, _) => *t,
+            ExplainView::Answer(r) => r.at,
+        }
+    }
+}
+
+/// The settings of the latest request: the page asks again when one changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Asked {
+    span: Span,
+    view: Option<(Timestamp, Timestamp)>,
+    workload: Option<u8>,
+    per: TimelinePer,
+    refresh: u64,
+    /// The connection it went over (`Model::connected_at`): a new connection asks again.
+    connection: Option<Timestamp>,
+}
+
+/// The Timeline page's state.
+#[derive(Debug, Clone)]
+pub struct TimelineState {
+    /// The preset, when `view` is `None`.
+    pub span: Span,
+    /// A range chosen with the steps or "Custom"; `None`: the preset ending now.
+    pub view: Option<(Timestamp, Timestamp)>,
+    /// Previous ranges for "Back".
+    back: Vec<(Span, Option<(Timestamp, Timestamp)>)>,
+    /// The range ends at the clock and is asked again as it moves.
+    pub follow: bool,
+    /// The "Custom" fields while open, and why the latest custom range was refused.
+    custom: Option<(String, String)>,
+    custom_error: Option<String>,
+    /// When the latest request went out (the clock), for "Follow live".
+    asked_at: Option<Timestamp>,
+    pub workload: Option<u8>,
+    pub shade: bool,
+    /// "Show details" (DEC-131): the resource and tag lanes and the events lane; off, only the workload, limiter and
+    /// not-recorded lanes. Kept in ui.toml.
+    pub details: bool,
+    /// The strip size chosen this session (not persisted); `None`: the default of the range's length.
+    pub strip: Option<StripSize>,
+    refresh: u64,
+    asked: Option<Asked>,
+    pending: Option<u64>,
+    /// The range of the latest request.
+    pub range: Option<(Timestamp, Timestamp)>,
+    pub data: Option<Result<TimelineReply, SourceError>>,
+    /// The selected second.
+    pub cursor: Option<Timestamp>,
+    explain_pending: Option<(u64, Timestamp)>,
+    pub explain: Option<ExplainView>,
+    /// The devices of the latest inventory, which name the GPU and disk lanes (LUI-07).
+    pub devices: DeviceNames,
+}
+
+impl TimelineState {
+    /// The state of a new session, "Show details" as stored (DEC-131).
+    pub fn with_details(details: bool) -> TimelineState {
+        TimelineState {
+            details,
+            ..TimelineState::default()
+        }
+    }
+
+    /// The state of a new session, "Details" and "Shade by confidence" as stored (both off by default).
+    pub fn with_view(view: crate::ui::prefs::TimelineView) -> TimelineState {
+        TimelineState {
+            details: view.details,
+            shade: view.shade,
+            ..TimelineState::default()
+        }
+    }
+}
+
+impl Default for TimelineState {
+    fn default() -> Self {
+        TimelineState {
+            span: Span::Hour1,
+            view: None,
+            back: Vec::new(),
+            follow: Span::Hour1.follows(),
+            custom: None,
+            custom_error: None,
+            asked_at: None,
+            workload: None,
+            shade: false,
+            details: false,
+            strip: None,
+            refresh: 0,
+            asked: None,
+            pending: None,
+            range: None,
+            data: None,
+            cursor: None,
+            explain_pending: None,
+            explain: None,
+            devices: DeviceNames::default(),
+        }
+    }
+}
+
+impl TimelineState {
+    /// Takes the answer to the latest Timeline request; others are ignored.
+    pub fn accept(&mut self, request: u64, result: Result<TimelineReply, SourceError>) -> bool {
+        if self.pending != Some(request) {
+            return false;
+        }
+        self.pending = None;
+        self.data = Some(result);
+        true
+    }
+
+    /// Takes the answer to the latest Explain request; others are ignored. "No stored data" from the collector is
+    /// the raw-expired case.
+    pub fn accept_explain(
+        &mut self,
+        request: u64,
+        result: Result<ExplainReply, SourceError>,
+    ) -> bool {
+        let Some((id, at)) = self.explain_pending else {
+            return false;
+        };
+        if id != request {
+            return false;
+        }
+        self.explain_pending = None;
+        self.explain = Some(match result {
+            Ok(r) => ExplainView::Answer(r),
+            Err(e) if e.kind == ErrorKind::Server && e.detail.contains("no stored data") => {
+                ExplainView::Expired(at)
+            }
+            Err(e) => ExplainView::Failed(at, e),
+        });
+        true
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn settings(&self, connection: Option<Timestamp>) -> Asked {
+        Asked {
+            span: self.span,
+            view: if self.follow { None } else { self.view },
+            workload: self.workload,
+            per: self.per(),
+            refresh: self.refresh,
+            connection,
+        }
+    }
+
+    /// The length of the range, µs: the chosen range's, else the preset's.
+    fn length_us(&self) -> i64 {
+        self.view
+            .map_or(self.span.seconds() * SECOND_US, |(f, t)| t.micros_since(f))
+    }
+
+    /// The range at `now`, floored to whole seconds: the chosen range, else the preset; while following, the same
+    /// length ending at `now`.
+    pub fn range_at(&self, now: Timestamp) -> (Timestamp, Timestamp) {
+        let floor =
+            |t: Timestamp| Timestamp::from_micros(t.micros().div_euclid(SECOND_US) * SECOND_US);
+        match self.view {
+            Some((from, to)) if !self.follow => (floor(from), floor(to)),
+            _ => {
+                let to = floor(now);
+                (Timestamp::from_micros(to.micros() - self.length_us()), to)
+            }
+        }
+    }
+
+    /// The range sent to the service at `now` (TL-31D): [`TimelineState::range_at`] kept within what the service
+    /// accepts once it rounds the range out to whole units ([`service_range`]).
+    pub fn request_range(&self, now: Timestamp) -> (Timestamp, Timestamp) {
+        service_range(self.range_at(now), self.per())
+    }
+
+    /// Whether the service answers the current range per second.
+    pub fn per_second_allowed(&self) -> bool {
+        self.length_us() / SECOND_US <= PER_SECOND_MAX_S
+    }
+
+    /// The strip size in effect: the chosen one, except "Per second" beyond 6 h; without a choice, per second up
+    /// to 6 h and 1 min beyond.
+    pub fn strip_size(&self) -> StripSize {
+        match self.strip {
+            Some(StripSize::Second) if !self.per_second_allowed() => StripSize::Min1,
+            Some(size) => size,
+            None if self.per_second_allowed() => StripSize::Second,
+            None => StripSize::Min1,
+        }
+    }
+
+    /// The resolution asked of the service for the current range.
+    pub fn per(&self) -> TimelinePer {
+        self.strip_size().per()
+    }
+
+    /// Makes `view` (or the preset `span` ending now) the range, keeping the former one for "Back".
+    fn set_range(&mut self, span: Span, view: Option<(Timestamp, Timestamp)>) {
+        let former = (self.span, self.view);
+        if former != (span, view) {
+            self.back.push(former);
+            if self.back.len() > BACK_DEPTH {
+                self.back.remove(0);
+            }
+        }
+        self.span = span;
+        self.view = view;
+    }
+
+    /// Chooses a preset ending now; it follows live data when [`Span::follows`].
+    pub fn choose(&mut self, span: Span) {
+        self.set_range(span, None);
+        self.follow = span.follows();
+    }
+
+    /// Applies a step of the range bar at `now` (as History's, LUI-40): "Earlier", "Later" and "Zoom out" make the
+    /// stepped range a chosen range that does not follow live data, at most [`MAX_RANGE_S`] long; "Now" keeps the
+    /// length, ends the range now and follows it; the cursor goes.
+    pub fn step(&mut self, step: Step, now: Timestamp) {
+        let current = self.range.unwrap_or_else(|| self.range_at(now));
+        let (from, to) = stepped(current, step, now);
+        let from = from.max(Timestamp::from_micros(
+            to.micros() - MAX_RANGE_S * SECOND_US,
+        ));
+        if step == Step::Now {
+            self.cursor = None;
+            self.follow = true;
+            self.refresh += 1;
+            if self.view.is_some() {
+                self.set_range(self.span, Some((from, to)));
+            }
+            return;
+        }
+        if (from, to) != current {
+            self.set_range(self.span, Some((from, to)));
+            self.follow = false;
+        }
+    }
+
+    /// Back to the previous range.
+    pub fn back(&mut self) {
+        if let Some((span, view)) = self.back.pop() {
+            self.span = span;
+            self.view = view;
+            self.follow = view.is_none() && span.follows();
+        }
+    }
+
+    /// Opens "Custom" with the range shown at `now`, or closes it.
+    fn toggle_custom(&mut self, zone: &crate::ui::tz::TimeZone, now: Timestamp) {
+        if self.custom.take().is_some() {
+            self.custom_error = None;
+            return;
+        }
+        let (from, to) = self.range.unwrap_or_else(|| self.range_at(now));
+        self.custom = Some((
+            history::custom_text(zone, from),
+            history::custom_text(zone, to),
+        ));
+    }
+
+    /// Shows the range of the custom fields at `now`, or keeps the range and says why it is refused.
+    fn apply_custom(&mut self, zone: &crate::ui::tz::TimeZone, now: Timestamp) {
+        let Some((from, to)) = &self.custom else {
+            return;
+        };
+        match history::custom_range(zone, (from, to), now) {
+            Ok((from, to)) if to.micros_since(from) > MAX_RANGE_S * SECOND_US => {
+                self.custom_error = Some("The Bottlenecks page shows at most 31 days".to_owned());
+            }
+            Ok((from, to)) => {
+                self.custom_error = None;
+                self.set_range(self.span, Some((from, to)));
+                self.follow = false;
+            }
+            Err(e) => self.custom_error = Some(e),
+        }
+    }
+
+    /// Asks again with the same settings (Refresh, F5).
+    pub fn refresh(&mut self) {
+        self.refresh += 1;
+    }
+}
+
+/// `range` as the service accepts it for `per` (TL-31D): the service rounds `from` down and `to` up to whole seconds or
+/// minutes before it checks the limit, so a range of exactly the limit (31 days per minute, where "Zoom out" and the
+/// steps stop) that does not begin on a whole minute is refused with "BadRequest: a timeline per minute covers at
+/// most 31 days". A range whose rounded span is over the limit loses its beginning, to a whole unit; any other
+/// range is returned as it is. Never panics or overflows, whatever the range.
+pub fn service_range(
+    (from, to): (Timestamp, Timestamp),
+    per: TimelinePer,
+) -> (Timestamp, Timestamp) {
+    let (unit, max_s) = match per {
+        TimelinePer::Second => (SECOND_US, PER_SECOND_MAX_S),
+        TimelinePer::Minute => (60 * SECOND_US, MAX_RANGE_S),
+    };
+    let max = max_s.saturating_mul(SECOND_US);
+    let rounded_from = from.micros().div_euclid(unit).saturating_mul(unit);
+    let rounded_to = to
+        .micros()
+        .div_euclid(unit)
+        .saturating_add(i64::from(to.micros().rem_euclid(unit) != 0))
+        .saturating_mul(unit);
+    if rounded_to.saturating_sub(rounded_from) <= max {
+        return (from, to);
+    }
+    (Timestamp::from_micros(rounded_to.saturating_sub(max)), to)
+}
+
+/// Sends the Timeline request of the current settings.
+fn request(app: &mut App) {
+    let now = app.range_end();
+    let (from, to) = app.timeline.request_range(now);
+    let query = TimelineRequest {
+        from,
+        to,
+        per: app.timeline.per(),
+        workload: app.timeline.workload,
+    };
+    let id = app.request_id();
+    let state = &mut app.timeline;
+    state.asked = Some(state.settings(app.model.connected_at));
+    state.pending = Some(id);
+    state.range = Some((from, to));
+    state.asked_at = Some(now);
+    app.send(Command::Timeline { request: id, query });
+}
+
+/// Selects `at` (floored to its second) and explains it, unless its raw data has expired.
+fn explain(app: &mut App, at: Timestamp) {
+    let at = Timestamp::from_micros(at.micros().div_euclid(SECOND_US) * SECOND_US);
+    app.timeline.cursor = Some(at);
+    if app.clock.now_utc().micros_since(at) > RAW_KEPT_US {
+        app.timeline.explain_pending = None;
+        app.timeline.explain = Some(ExplainView::Expired(at));
+        return;
+    }
+    let id = app.request_id();
+    app.timeline.explain_pending = Some((id, at));
+    app.timeline.explain = Some(ExplainView::Pending(at));
+    app.send(Command::Explain { request: id, at });
+}
+
+/// Half of the range "What limited this?" opens Bottlenecks on around a second, in seconds.
+pub const AROUND_S: i64 = 30 * 60;
+
+/// Opens the page on the hour around `at` (not after the clock), with that second selected and explained, and no
+/// workload filter that could hide it: the link from Measurements' cursor readout (N25).
+pub fn open_second(app: &mut App, at: Timestamp) {
+    let at = Timestamp::from_micros(at.micros().div_euclid(SECOND_US).saturating_mul(SECOND_US));
+    let around = AROUND_S.saturating_mul(SECOND_US);
+    let from = Timestamp::from_micros(at.micros().saturating_sub(around));
+    let after = Timestamp::from_micros(at.micros().saturating_add(SECOND_US));
+    let to = Timestamp::from_micros(at.micros().saturating_add(around))
+        .min(app.range_end())
+        .max(after);
+    let span = app.timeline.span;
+    app.timeline.set_range(span, Some((from, to)));
+    app.timeline.follow = false;
+    app.timeline.workload = None;
+    explain(app, at);
+    app.page = crate::ui::app::Page::Timeline;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Text
+
+/// The label state of a wire state.
+pub(crate) fn state_of(s: LabelState) -> State {
+    match s {
+        LabelState::Idle => State::Idle,
+        LabelState::Limited => State::Limited,
+        LabelState::Unconstrained => State::Unconstrained,
+        LabelState::Capped => State::Capped,
+    }
+}
+
+/// The label reason of a code name (`CAPPED_VSYNC`).
+fn reason_by_name(code: &str) -> Option<LabelReason> {
+    (1..=u8::MAX)
+        .filter_map(LabelReason::from_code)
+        .find(|r| r.name() == code)
+}
+
+/// The display name of a resource name from the collector and the code behind it: `CPU_ALL` → "CPU (all cores)",
+/// `GPU 1002:7550` → "GPU AMD Radeon RX 9070" with the GPU named by the inventory (`devices`, BC-375), else
+/// "GPU"; the name its lane has.
+pub fn resource_text(code: &str, devices: &DeviceNames) -> (String, Option<String>) {
+    glossary::share_name_with(&safe(code), devices)
+}
+
+/// The name of a resource lane, the one the lists use (LUI-39: the lanes had their own short names, "CPU (1T)"
+/// beside "CPU (single thread)"), and its full name with the code for the hover text.
+pub fn lane_name(code: &str) -> (String, String) {
+    lane_name_with(code, &DeviceNames::default())
+}
+
+/// [`lane_name`] with the device named from the inventory (LUI-07): "GPU AMD Radeon RX 9070", as Advice and
+/// Compare name it (`glossary::share_name_with`).
+pub fn lane_name_with(code: &str, devices: &DeviceNames) -> (String, String) {
+    let (display, hover) = glossary::share_name_with(&safe(code), devices);
+    let full = match hover {
+        Some(code) => format!("{display} ({code})"),
+        None => display.clone(),
+    };
+    (display, full)
+}
+
+/// The names of the resource lanes `codes` (LUI-07): the glossary's name, and the instance the collector sends
+/// ("GPU 1002:7550") where two lanes would read the same ("GPU" for the iGPU and the discrete GPU).
+pub fn lane_names(codes: &[String]) -> Vec<String> {
+    lane_names_with(codes, &DeviceNames::default())
+}
+
+/// [`lane_names`] with the devices named from the inventory: a GPU lane reads the GPU's name, so two GPUs the
+/// inventory names need no PCI id.
+pub fn lane_names_with(codes: &[String], devices: &DeviceNames) -> Vec<String> {
+    let names: Vec<String> = codes.iter().map(|c| lane_name_with(c, devices).0).collect();
+    names
+        .iter()
+        .zip(codes)
+        .map(|(name, code)| {
+            let twice = names.iter().filter(|n| *n == name).count() > 1;
+            match code.split_once(' ') {
+                Some((_, instance)) if twice && !name.ends_with(instance) => {
+                    format!("{name} {}", safe(instance))
+                }
+                _ => name.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The labels of the resource lanes `codes` (LD-08): [`lane_names_with`], with a disk the inventory names with its
+/// drive letters by its letters and medium ("Disk D: (HDD)", `DeviceNames::disk_short`) instead of its model, which
+/// is cut in the lane column ("Disk D: WDC WD80EAZZ…"); the lane's hover text keeps the full name. Disks that
+/// would share a label keep their full names.
+pub fn lane_labels_with(codes: &[String], devices: &DeviceNames) -> Vec<String> {
+    let names = lane_names_with(codes, devices);
+    let short: Vec<Option<String>> = codes
+        .iter()
+        .map(|c| {
+            let (head, model) = c.split_once(' ')?;
+            let s = (head == "DISK").then(|| devices.disk_short(&safe(model)))??;
+            s.contains(':').then_some(s)
+        })
+        .collect();
+    names
+        .into_iter()
+        .zip(&short)
+        .map(|(name, s)| match s {
+            Some(s) if short.iter().filter(|o| o.as_ref() == Some(s)).count() == 1 => s.clone(),
+            _ => name,
+        })
+        .collect()
+}
+
+/// The state of a run: "GPU limited", "Capped (vsync)", "Idle".
+pub fn state_text(run: &TimelineRun, devices: &DeviceNames) -> String {
+    let state = state_of(run.state);
+    match (state, &run.limiter) {
+        (State::Limited, Some(l)) => format!("{} limited", resource_text(l.as_str(), devices).0),
+        _ => glossary::state_with_reason(
+            state,
+            run.reason.as_ref().and_then(|r| reason_by_name(r.as_str())),
+        ),
+    }
+}
+
+/// The workload of a run or a filter ("Game"; "No workload" without one).
+pub fn workload_text(code: Option<u8>) -> String {
+    code.map_or_else(|| "No workload".to_owned(), glossary::workload_code)
+}
+
+/// "high confidence (86 %)" (no-break space before the sign), after a comma, so that the percentage is not read
+/// as a load (LUI-33); `None` without a confidence.
+pub fn confidence_text(c: Option<f32>, p: &FormatProfile) -> Option<String> {
+    c.map(|c| glossary::confidence_phrase(f64::from(c), &percent(p, f64::from(c) * 100.0)))
+}
+
+/// The limit of a run with its confidence, the one wording of every line that shows both (DEC-128):
+/// "Limited by: CPU (single thread), high confidence (76 %)", "Not limited (idle), high confidence (75 %)",
+/// "Capped by vsync".
+pub fn limit_text(run: &TimelineRun, p: &FormatProfile, devices: &DeviceNames) -> String {
+    let state = state_of(run.state);
+    let limiter = match (state, &run.limiter) {
+        (State::Limited, Some(l)) => Some(resource_text(l.as_str(), devices).0),
+        _ => None,
+    };
+    let reason = run.reason.as_ref().and_then(|r| reason_by_name(r.as_str()));
+    glossary::with_confidence(
+        glossary::limit_phrase(state, reason, limiter.as_deref()),
+        confidence_text(run.confidence, p),
+    )
+}
+
+/// What the process shares of an episode on `resource` measure (the collector ranks the processes by their use of
+/// the episode's resource; a session's by CPU time): "CPU time", "GPU use".
+pub fn top_noun(resource: &str) -> &'static str {
+    use perfy_analyze::score::ResourceKind as K;
+    let head = resource.split(' ').next().unwrap_or_default();
+    match glossary::resource_by_name(head) {
+        Some(K::CpuAll | K::MemBw) => "CPU time",
+        Some(K::Cpu1T) => "busiest thread",
+        Some(K::Mem | K::Commit) => "private memory",
+        Some(K::Gpu) => "GPU use",
+        Some(K::Vram) => "VRAM",
+        Some(K::Disk) => "disk I/O",
+        Some(K::Net) | None => "share",
+    }
+}
+
+/// What a session's process shares measure.
+pub const SESSION_TOP: &str = "CPU time";
+
+/// A time of the page: with its date when `dated`.
+fn when(p: &FormatProfile, t: Timestamp, dated: bool) -> String {
+    if dated { p.date_time(t) } else { p.time(t) }
+}
+
+/// "13:00:00–13:22:41": the first and the last second of `[from, to)`, joined by an en dash; one second alone,
+/// "13:00:00" (LUI-58).
+pub fn span_text(p: &FormatProfile, from: Timestamp, to: Timestamp, dated: bool) -> String {
+    let last = Timestamp::from_micros((to.micros() - SECOND_US).max(from.micros()));
+    if last <= from {
+        return when(p, from, dated);
+    }
+    format!("{}\u{2013}{}", when(p, from, dated), when(p, last, dated))
+}
+
+/// Whether the times of `reply` need their date: its range covers more than one local day.
+fn dated(p: &FormatProfile, from: Timestamp, to: Timestamp) -> bool {
+    p.date(from) != p.date(Timestamp::from_micros(to.micros() - SECOND_US))
+}
+
+/// A tag in words (analytics.md §6, LUI-37): "paging" → "hard page faults"; a code this build does not know with
+/// its underscores as spaces. A parked group (`parked_ccd`) reads "CCD parked" on a CPU whose groups are CCDs,
+/// and without CPU facts, else "cores parked" (CP2-11 G1, cpu-support.md §5.3: no "CCD" on Intel).
+pub fn tag_name(code: &str, cpu: &CpuFacts) -> String {
+    let words = match code {
+        "ppt_limit" => "CPU at its PPT power limit",
+        "tdc_limit" => "CPU at its TDC current limit",
+        "edc_limit" => "CPU at its EDC current limit",
+        "probable_power_limit" => "CPU probably at its power limit",
+        "thermal_limit" => "CPU at its temperature limit",
+        "clock_deficit" => "CPU clock below its usual",
+        "parked_ccd" if cpu.kind(0, 0) != GroupKind::Ccd => "cores parked",
+        "parked_ccd" => "CCD parked",
+        "thread_pool" => "thread pool at full load",
+        "bg_spinner" => "background thread at full load",
+        "x3d_misplaced" => "game off the V-Cache CCD",
+        "ecore_misplaced" => "game running on E-cores",
+        "ccd_split_game" => "game spread over several CCDs",
+        "pl1_limit" => "CPU at its PL1 power limit",
+        "pl2_limit" => "CPU at its PL2 power limit",
+        "current_limit" => "CPU at its current limit",
+        "prochot" => "CPU slowed from outside (PROCHOT)",
+        // DEC-172: what a rendering second ran on.
+        "render_cpu" => "CPU render",
+        "render_gpu" => "GPU render",
+        "render_hwenc" => "hardware video encoder",
+        "paging" => "hard page faults",
+        "compression_growth" => "memory compression growing",
+        "standby_depleted" => "standby memory used up",
+        "commit_high" => "commit charge near its limit",
+        "pagefile_grew" => "page file grew",
+        "vm_at_cap" => "virtual machine at its memory cap",
+        "power" => "GPU at its power limit",
+        "thermal" => "GPU at its temperature limit",
+        "stutter" => "stutter",
+        "encoder_bound" => "video encoder at full load",
+        "vram_bw" => "VRAM bandwidth high",
+        "vsync_quantised" => "frame rate held to vsync steps",
+        "vram_full" => "VRAM nearly full",
+        "spill" => "VRAM spilling to system memory",
+        "smr_cliff" => "SMR drive write slowdown",
+        "stutter_disk" => "stutter with slow disk reads",
+        "nvme_thermal" => "NVMe drive throttling",
+        "retrans" => "network retransmissions",
+        "wifi_degraded" => "Wi-Fi signal degraded",
+        "wan_bound" => "internet connection at capacity",
+        "air_link" => "VR over Wi-Fi",
+        // AI inference (ai-inference.md section 4).
+        "offload" => "AI model partly in system memory",
+        "prefill" => "AI prompt processing",
+        "generate" => "AI token generation",
+        "wrong_gpu" => "AI model on the integrated GPU",
+        "vram_taken" => "VRAM held by other programs",
+        "kv_growth" => "AI context cache growing",
+        "cpu_split" => "AI layers on every CPU core",
+        other => return safe(other).replace('_', " "),
+    };
+    words.to_owned()
+}
+
+/// Tag codes in words, joined: "hard page faults, stutter".
+fn tags_text(tags: &[perfy_wire::timeline::Name], cpu: &CpuFacts) -> String {
+    tags.iter()
+        .map(|t| tag_name(t.as_str(), cpu))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `text` with its first letter in upper case (a lane name).
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+}
+
+/// The longest run of hexadecimal digits an image name shows whole; a longer one (a build hash) keeps
+/// [`HEX_KEPT`] digits and "…" (LUI-59).
+pub const HEX_RUN_MAX: usize = 12;
+/// The digits kept of a longer hexadecimal run.
+const HEX_KEPT: usize = 8;
+
+/// An image name as the lists show it: a hexadecimal run longer than [`HEX_RUN_MAX`] digits is cut to its first
+/// [`HEX_KEPT`] and "…" ("perfy_store-e25bb0d3e6602fa1.exe" → "perfy_store-e25bb0d3….exe"); the full name is in
+/// the hover text.
+pub fn image_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if run.chars().count() > HEX_RUN_MAX {
+            out.extend(run.chars().take(HEX_KEPT));
+            out.push('\u{2026}');
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for c in name.chars() {
+        if c.is_ascii_hexdigit() {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// "cl.exe 27 %, link.exe 3 %".
+fn shares_text(shares: &[Share], p: &FormatProfile) -> String {
+    shares
+        .iter()
+        .take(MAX_SHARES)
+        .map(|s| {
+            format!(
+                "{} {}",
+                image_name(&safe(&s.name.0)),
+                percent(p, f64::from(s.share) * 100.0)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The full names of the shown shares that [`image_name`] shortened, for the hover text; `None` when none was.
+fn full_names(shares: &[Share]) -> Option<String> {
+    let cut: Vec<String> = shares
+        .iter()
+        .take(MAX_SHARES)
+        .map(|s| safe(&s.name.0))
+        .filter(|n| image_name(n) != *n)
+        .collect();
+    (!cut.is_empty()).then(|| format!("Full names: {}", cut.join(", ")))
+}
+
+/// The optional fields of a run after its limit, one per entry (DEC-128): "Labelled: 59 s", "Also on: GPU",
+/// "Tags: stutter".
+fn run_extras(run: &TimelineRun, devices: &DeviceNames) -> Vec<String> {
+    let len = run.to.micros_since(run.from) / SECOND_US;
+    let mut fields = Vec::new();
+    if i64::from(run.seconds) < len {
+        fields.push(format!("Labelled: {}\u{a0}s", run.seconds));
+    }
+    if !run.also_on.is_empty() {
+        let on: Vec<String> = run
+            .also_on
+            .iter()
+            .map(|n| resource_text(n.as_str(), devices).0)
+            .collect();
+        fields.push(format!("Also on: {}", on.join(", ")));
+    }
+    if !run.tags.is_empty() {
+        fields.push(format!("Tags: {}", tags_text(&run.tags, devices.cpu())));
+    }
+    fields
+}
+
+/// A run as a hover block, one field per line (DEC-128): "13:00:00\–13:22:41 (22 min 42 s)",
+/// "Workload: Gaming", "Limited by: GPU, high confidence (86 %)", "Tags: ...".
+pub fn run_lines(
+    run: &TimelineRun,
+    p: &FormatProfile,
+    dated: bool,
+    devices: &DeviceNames,
+) -> Vec<String> {
+    let len = run.to.micros_since(run.from) / SECOND_US;
+    let mut lines = vec![
+        format!(
+            "{} ({})",
+            span_text(p, run.from, run.to, dated),
+            p.duration(len as f64)
+        ),
+        format!("Workload: {}", workload_text(run.workload)),
+        limit_text(run, p, devices),
+    ];
+    lines.extend(run_extras(run, devices));
+    lines
+}
+
+/// An episode: "Limited by: CPU (all cores), high confidence (79 %) \· 02:01:00\–02:02:59 \· 2 min 00 s \·
+/// sustained \· Workload: Compiling \· Tags: ... \· Top CPU time: cl.exe 27 %".
+pub fn episode_text(
+    e: &EpisodeLine,
+    p: &FormatProfile,
+    dated: bool,
+    devices: &DeviceNames,
+) -> String {
+    let end = if e.end > e.start {
+        e.end
+    } else {
+        Timestamp::from_micros(e.start.micros() + SECOND_US)
+    };
+    let limit = glossary::with_confidence(
+        format!(
+            "Limited by: {}",
+            resource_text(e.resource.as_str(), devices).0
+        ),
+        confidence_text(Some(e.confidence), p),
+    );
+    let mut parts = vec![
+        limit,
+        span_text(p, e.start, end, dated),
+        p.duration(end.micros_since(e.start) as f64 / 1e6),
+    ];
+    if e.sustained {
+        parts.push("sustained".to_owned());
+    }
+    if let Some(w) = e.workload {
+        parts.push(format!("Workload: {}", workload_text(Some(w))));
+    }
+    if !e.tags.is_empty() {
+        parts.push(format!("Tags: {}", tags_text(&e.tags, devices.cpu())));
+    }
+    if !e.top.is_empty() {
+        parts.push(format!(
+            "Top {}: {}",
+            top_noun(e.resource.as_str()),
+            shares_text(&e.top, p)
+        ));
+    }
+    parts.join(FIELD_SEP)
+}
+
+/// A session: "Compiling \· 02:01:00\–02:02:59 \· 2 min 00 s \· Limited by: CPU (all cores) 97 % \· Top CPU
+/// time: cl.exe 27 %". The length is the span's; when fewer of its seconds carry the workload, their time follows:
+/// "7 min 54 s (7 min 08 s as Gaming)" (BC-328: the labelled seconds were shown as the span's length).
+pub fn session_text(
+    s: &SessionLine,
+    p: &FormatProfile,
+    dated: bool,
+    devices: &DeviceNames,
+) -> String {
+    let end = if s.end > s.start {
+        s.end
+    } else {
+        Timestamp::from_micros(s.start.micros() + SECOND_US)
+    };
+    let span = end.micros_since(s.start) / SECOND_US;
+    let workload = workload_text(Some(s.workload));
+    let mut length = p.duration(span as f64);
+    if i64::from(s.seconds) < span {
+        length.push_str(&format!(
+            " ({} as {workload})",
+            p.duration(f64::from(s.seconds))
+        ));
+    }
+    let mut parts = vec![workload, span_text(p, s.start, end, dated), length];
+    let limiters: Vec<String> = s
+        .limiters
+        .iter()
+        .take(MAX_SHARES)
+        .map(|l| {
+            let share = if s.seconds > 0 {
+                f64::from(l.seconds) / f64::from(s.seconds) * 100.0
+            } else {
+                0.0
+            };
+            format!(
+                "{} {}",
+                resource_text(l.name.as_str(), devices).0,
+                percent(p, share)
+            )
+        })
+        .collect();
+    if !limiters.is_empty() {
+        parts.push(format!("Limited by: {}", limiters.join(", ")));
+    }
+    if !s.top.is_empty() {
+        parts.push(format!("Top {SESSION_TOP}: {}", shares_text(&s.top, p)));
+    }
+    if let (Some(p50), Some(p1)) = (s.fps_p50, s.fps_p1) {
+        parts.push(format!(
+            "Frame rate: median {}, 1\u{a0}% low {}",
+            with_unit(&p.number(f64::from(p50), 0), "fps"),
+            with_unit(&p.number(f64::from(p1), 0), "fps")
+        ));
+    }
+    parts.join(FIELD_SEP)
+}
+
+/// The pieces of the reply's range: its runs and the gaps between them.
+fn pieces(reply: &TimelineReply) -> Vec<lanes::Piece> {
+    let spans: Vec<(i64, i64)> = reply
+        .runs
+        .iter()
+        .map(|r| (r.from.micros(), r.to.micros()))
+        .collect();
+    lanes::cover((reply.from.micros(), reply.to.micros()), &spans)
+}
+
+/// The gaps of a reply: the parts of its range no run covers.
+pub fn gap_count(reply: &TimelineReply) -> usize {
+    pieces(reply).iter().filter(|p| p.span.is_none()).count()
+}
+
+/// The share key of a run inside its workload: the text of its limit and, for a limiting resource, its code (the
+/// colour of the bar).
+pub(crate) fn share_key(run: &TimelineRun, devices: &DeviceNames) -> (String, Option<String>) {
+    match (state_of(run.state), &run.limiter) {
+        (State::Limited, Some(l)) => (
+            format!("Limited by {}", resource_text(l.as_str(), devices).0),
+            Some(l.as_str().to_owned()),
+        ),
+        (s, _) => (
+            glossary::limit_phrase(
+                s,
+                run.reason.as_ref().and_then(|r| reason_by_name(r.as_str())),
+                None,
+            ),
+            None,
+        ),
+    }
+}
+
+/// A workload, its labelled seconds and the seconds of each limiter or state within it.
+type Group = (Option<u8>, u64, Vec<((String, Option<String>), u64)>);
+
+/// One row of the visible period: "Limited by GPU · 93 %".
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeriodRow {
+    pub text: String,
+    /// The share of the workload's seconds, 0 to 1 (the length of the row's bar).
+    pub share: f64,
+    /// The code of the limiting resource; none for a state (a neutral bar).
+    pub resource: Option<String>,
+}
+
+/// A workload of the visible period: "Gaming · 1 h 00 min (62 %)" and its rows, the largest share first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeriodWorkload {
+    pub heading: String,
+    pub rows: Vec<PeriodRow>,
+}
+
+/// The visible period as a block (DEC-128): a heading "Visible period (1 h 00 min)", a sub-heading per workload by
+/// time, a row per limiter or state by share, and the closing line "19 episodes · Not recorded: 2 gaps (3 min 00 s)".
+/// A share that rounds to 0 % is left out (LUI-39).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeriodBlock {
+    pub heading: String,
+    pub workloads: Vec<PeriodWorkload>,
+    pub footer: String,
+}
+
+pub fn period_block(
+    reply: &TimelineReply,
+    p: &FormatProfile,
+    devices: &DeviceNames,
+) -> PeriodBlock {
+    let total: u64 = reply.runs.iter().map(|r| u64::from(r.seconds)).sum();
+    let length = reply.to.micros_since(reply.from) as f64 / 1e6;
+    let gaps: Vec<lanes::Piece> = pieces(reply)
+        .into_iter()
+        .filter(|g| g.span.is_none())
+        .collect();
+    let gap_seconds: i64 = gaps.iter().map(|g| (g.to - g.from) / SECOND_US).sum();
+    let episodes = reply.episodes.len() + reply.episodes_left_out as usize;
+    let s = if episodes == 1 { "" } else { "s" };
+    let footer = if reply.workload.is_some() {
+        // H3-01 (BC-1056): under a workload filter the uncovered time is the filter's, not missing data.
+        format!(
+            "{episodes} episode{s}{FIELD_SEP}Filtered out: {}",
+            p.duration(gap_seconds as f64)
+        )
+    } else {
+        format!(
+            "{episodes} episode{s}{FIELD_SEP}Not recorded: {} gap{} ({})",
+            gaps.len(),
+            if gaps.len() == 1 { "" } else { "s" },
+            p.duration(gap_seconds as f64)
+        )
+    };
+    let heading = format!("Visible period ({})", p.duration(length));
+    if total == 0 {
+        return PeriodBlock {
+            heading,
+            workloads: Vec::new(),
+            footer,
+        };
+    }
+    // (workload, its seconds, [(key, seconds)]) in order of first appearance, then by seconds.
+    let mut groups: Vec<Group> = Vec::new();
+    for run in &reply.runs {
+        let n = u64::from(run.seconds);
+        let at = match groups.iter().position(|g| g.0 == run.workload) {
+            Some(i) => i,
+            None => {
+                groups.push((run.workload, 0, Vec::new()));
+                groups.len().saturating_sub(1)
+            }
+        };
+        let Some(group) = groups.get_mut(at) else {
+            continue;
+        };
+        group.1 += n;
+        let key = share_key(run, devices);
+        match group.2.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, s)) => *s += n,
+            None => group.2.push((key, n)),
+        }
+    }
+    groups.sort_by_key(|g| std::cmp::Reverse(g.1));
+    let pct = |part: u64, whole: u64| percent(p, part as f64 / whole as f64 * 100.0);
+    // Whether a share shows as a whole percentage above 0.
+    let shown = |part: u64, whole: u64| part as f64 / whole as f64 * 100.0 >= 0.5;
+    let workloads = groups
+        .iter_mut()
+        .filter(|(_, seconds, _)| shown(*seconds, total))
+        .map(|(w, seconds, keys)| {
+            keys.sort_by_key(|k| std::cmp::Reverse(k.1));
+            let rows = keys
+                .iter()
+                .filter(|(_, s)| shown(*s, *seconds))
+                .take(MAX_SHARES)
+                .map(|((text, resource), s)| PeriodRow {
+                    text: format!("{text}{FIELD_SEP}{}", pct(*s, *seconds)),
+                    share: *s as f64 / *seconds as f64,
+                    resource: resource.clone(),
+                })
+                .collect();
+            PeriodWorkload {
+                heading: format!(
+                    "{}{FIELD_SEP}{} ({})",
+                    workload_text(*w),
+                    p.duration(*seconds as f64),
+                    pct(*seconds, total)
+                ),
+                rows,
+            }
+        })
+        .collect();
+    PeriodBlock {
+        heading,
+        workloads,
+        footer,
+    }
+}
+
+/// The block's texts, one per line: heading, each workload and its rows, the footer.
+pub fn period_lines(block: &PeriodBlock) -> Vec<String> {
+    let mut lines = vec![block.heading.clone()];
+    for w in &block.workloads {
+        lines.push(w.heading.clone());
+        lines.extend(w.rows.iter().map(|r| r.text.clone()));
+    }
+    lines.push(block.footer.clone());
+    lines
+}
+
+/// Draws the visible period: each line its own AccessKit node, "Visible period", "Visible period workload n",
+/// "Visible period row n.m" and "Visible period summary", with a small bar beside each row.
+fn period_widget(ui: &mut egui::Ui, block: &PeriodBlock) {
+    let colours = Colours::of(ui);
+    widgets::named_value(ui, "Visible period", &block.heading, true);
+    for (i, w) in block.workloads.iter().enumerate() {
+        widgets::named_value(
+            ui,
+            &format!("Visible period workload {}", i + 1),
+            &w.heading,
+            true,
+        );
+        for (k, r) in w.rows.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                period_bar(ui, r, &colours);
+                widgets::named_value(
+                    ui,
+                    &format!("Visible period row {}.{}", i + 1, k + 1),
+                    &r.text,
+                    false,
+                );
+            });
+        }
+    }
+    widgets::named_value(ui, "Visible period summary", &block.footer, false);
+}
+
+/// The bar of a row, 80 points for the whole workload, neutral for a state.
+fn period_bar(ui: &mut egui::Ui, row: &PeriodRow, colours: &Colours) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(80.0, 6.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let text = ui.visuals().text_color();
+        ui.painter()
+            .rect_filled(rect, 1.0, text.gamma_multiply(0.15));
+        let mut filled = rect;
+        filled.set_width(rect.width() * row.share.clamp(0.0, 1.0) as f32);
+        let fill = row
+            .resource
+            .as_deref()
+            .map_or(text.gamma_multiply(0.6), |code| colours.resource(code));
+        ui.painter().rect_filled(filled, 1.0, fill);
+    }
+}
+
+/// The run that holds the second `t`.
+pub fn run_at(reply: &TimelineReply, t: Timestamp) -> Option<&TimelineRun> {
+    reply.runs.iter().find(|r| r.from <= t && t < r.to)
+}
+
+/// Whether the second `t` lies in `[start, end)`, the end being exclusive as everywhere on the wire; a span that
+/// ends where it starts holds its own second (an episode of one second).
+fn within(start: Timestamp, end: Timestamp, t: Timestamp) -> bool {
+    let end = end.max(Timestamp::from_micros(
+        start.micros().saturating_add(SECOND_US),
+    ));
+    start <= t && t < end
+}
+
+/// The episode that holds the second `t` (the latest to start).
+pub fn episode_at(reply: &TimelineReply, t: Timestamp) -> Option<&EpisodeLine> {
+    reply
+        .episodes
+        .iter()
+        .filter(|e| within(e.start, e.end, t))
+        .max_by_key(|e| e.start)
+}
+
+/// The session that holds the second `t` (the latest to start).
+fn session_at(reply: &TimelineReply, t: Timestamp) -> Option<&SessionLine> {
+    reply
+        .sessions
+        .iter()
+        .filter(|s| within(s.start, s.end, t))
+        .max_by_key(|s| s.start)
+}
+
+/// The label of the second `t`: "Game \· Limited by: GPU, high confidence (86 %)".
+fn label_at(
+    reply: &TimelineReply,
+    t: Timestamp,
+    p: &FormatProfile,
+    devices: &DeviceNames,
+) -> Option<String> {
+    run_at(reply, t).map(|r| {
+        format!(
+            "{}{FIELD_SEP}{}",
+            workload_text(r.workload),
+            limit_text(r, p, devices)
+        )
+    })
+}
+
+/// The gap of the reply's range that holds the second `t` (no run covers it): from the end of the run before to
+/// the start of the run after, or the range's edges.
+pub fn gap_at(reply: &TimelineReply, t: Timestamp) -> Option<(Timestamp, Timestamp)> {
+    if t < reply.from || t >= reply.to || run_at(reply, t).is_some() {
+        return None;
+    }
+    let from = reply
+        .runs
+        .iter()
+        .filter(|r| r.to <= t)
+        .map(|r| r.to)
+        .max()
+        .unwrap_or(reply.from);
+    let to = reply
+        .runs
+        .iter()
+        .filter(|r| r.from > t)
+        .map(|r| r.from)
+        .min()
+        .unwrap_or(reply.to);
+    Some((from, to))
+}
+
+/// The one line of a second inside a gap, instead of a list of absent fields: "Not recorded: no data from the Perfy
+/// service (not running, asleep, recording stopped or without sensors) · 17:00:00–17:09:59 (10 min 00 s)". The wire
+/// carries no cause; a gap that reaches into the current stop of recording (`stopped`: since when, from the service's
+/// settings, #88) says so: "Not recorded: recording stopped in Settings since ...".
+pub fn gap_text(
+    p: &FormatProfile,
+    (from, to): (Timestamp, Timestamp),
+    dated: bool,
+    stopped: Option<Timestamp>,
+) -> String {
+    let cause = match stopped {
+        Some(since) if since < to => format!("recording stopped in Settings since {}", when(p, since, true)),
+        _ => "no data from the Perfy service (not running, asleep, recording stopped or without sensors)".to_owned(),
+    };
+    format!(
+        "Not recorded: {cause}{FIELD_SEP}{} ({})",
+        span_text(p, from, to, dated),
+        p.duration(to.micros_since(from) as f64 / 1e6)
+    )
+}
+
+/// H3-01 (BC-1056): the one line of a second no run covers while the reply is filtered to one workload: the
+/// service sends only that workload's runs, so the second is recorded time of another workload, idle time or a
+/// gap, not shown by the filter: "Filtered out (Compiling only): time of other workloads, idle time or no data ·
+/// 17:00:00–17:09:59 (10 min 00 s)". The reply's note holds the exact time of the other workloads.
+pub fn filtered_text(
+    p: &FormatProfile,
+    workload: u8,
+    (from, to): (Timestamp, Timestamp),
+    dated: bool,
+) -> String {
+    format!(
+        "Filtered out ({} only): time of other workloads, idle time or no data{FIELD_SEP}{} ({})",
+        workload_text(Some(workload)),
+        span_text(p, from, to, dated),
+        p.duration(to.micros_since(from) as f64 / 1e6)
+    )
+}
+
+/// The line of a second no run covers: "Not recorded" without a filter, "Filtered out" under one.
+pub fn uncovered_text(
+    reply: &TimelineReply,
+    p: &FormatProfile,
+    span: (Timestamp, Timestamp),
+    dated: bool,
+    stopped: Option<Timestamp>,
+) -> String {
+    match reply.workload {
+        Some(w) => filtered_text(p, w, span, dated),
+        None => gap_text(p, span, dated, stopped),
+    }
+}
+
+/// The cursor's text, also the accessible value of the lanes: "13:41:07: Game \· Limited by: GPU, high confidence (86 %)".
+pub fn cursor_text(
+    reply: &TimelineReply,
+    cursor: Option<Timestamp>,
+    p: &FormatProfile,
+    devices: &DeviceNames,
+    stopped: Option<Timestamp>,
+) -> String {
+    let Some(t) = cursor else {
+        return "No second selected".to_owned();
+    };
+    let at = when(p, t, dated(p, reply.from, reply.to));
+    match label_at(reply, t, p, devices) {
+        Some(l) => format!("{at}: {l}"),
+        None => match gap_at(reply, t) {
+            Some(g) => format!(
+                "{at}: {}",
+                uncovered_text(reply, p, g, dated(p, reply.from, reply.to), stopped)
+            ),
+            None => format!("{at}: not recorded"),
+        },
+    }
+}
+
+/// The range line (UIR-42, UIR-D17): "2026-10-06 13:00:00 to 14:00:00 (1 h 00 min), UTC+02:00, per second".
+pub fn range_text(
+    p: &FormatProfile,
+    (from, to): (Timestamp, Timestamp),
+    per: TimelinePer,
+) -> String {
+    let end = if p.date(from) == p.date(to) {
+        p.time(to)
+    } else {
+        p.date_time(to)
+    };
+    let (a, b) = (p.offset_label(from), p.offset_label(to));
+    let offset = if a == b { a } else { format!("{a} to {b}") };
+    let per = match per {
+        TimelinePer::Second => "per second",
+        TimelinePer::Minute => "per minute",
+    };
+    format!(
+        "{} to {end} ({}), {offset}, {per}",
+        p.date_time(from),
+        p.duration(to.micros_since(from) as f64 / 1e6)
+    )
+}
+
+/// The start of the next (or previous) run or episode from the cursor.
+fn next_start(starts: &[Timestamp], cursor: Option<Timestamp>, forward: bool) -> Option<Timestamp> {
+    match (cursor, forward) {
+        (None, true) => starts.iter().min().copied(),
+        (None, false) => starts.iter().max().copied(),
+        (Some(c), true) => starts.iter().filter(|s| **s > c).min().copied(),
+        (Some(c), false) => starts.iter().filter(|s| **s < c).max().copied(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lanes
+
+/// The colours of the lanes in the current theme (LUI-31): the workloads take the hues of
+/// [`palette::workload`]; the limiter lane is neutral, so that no hue means a workload in one lane and a resource
+/// in the next (the resource is named in the segment and has its own lane).
+struct Colours {
+    dark: bool,
+    /// A limited second (the limiter lane).
+    limited: Color32,
+    idle: Color32,
+    unconstrained: Color32,
+    gap: Color32,
+    /// The time a workload filter leaves out (H3-01): neutral, fainter than idle.
+    filtered: Color32,
+    /// A workload without a colour of its own ("Other").
+    other: Color32,
+    /// A second with the tag of a tag lane.
+    tag: Color32,
+}
+
+impl Colours {
+    fn of(ui: &egui::Ui) -> Colours {
+        Colours::from_visuals(ui.visuals())
+    }
+
+    fn from_visuals(v: &egui::Visuals) -> Colours {
+        Colours {
+            dark: v.dark_mode,
+            limited: v.text_color(),
+            idle: v.weak_text_color().gamma_multiply(0.2),
+            unconstrained: v.text_color().gamma_multiply(0.4),
+            gap: v.weak_text_color(),
+            filtered: v.weak_text_color().gamma_multiply(0.1),
+            other: v.weak_text_color().gamma_multiply(0.7),
+            tag: v.weak_text_color(),
+        }
+    }
+
+    /// The colour of a workload (LC-17): its own muted colour ([`palette::workload`]), neutral for an unknown code.
+    fn workload(&self, code: u8) -> Color32 {
+        palette::workload(code, self.dark).unwrap_or(self.other)
+    }
+
+    /// The colour of a limiting resource by its family (DEC-130): the family's hue, its second shade for CPU single
+    /// thread, VRAM and commit; neutral for a code that belongs to none.
+    fn resource(&self, code: &str) -> Color32 {
+        match resource_family(code) {
+            Some((family, second)) => family.colour(second, self.dark),
+            None => self.limited,
+        }
+    }
+}
+
+/// The opacity of a resource lane's "on" seconds against its solid "dominant" ones.
+const ON_OPACITY: f32 = 0.45;
+
+/// The family of a resource code and whether it is the family's second shade (DEC-130).
+pub fn resource_family(code: &str) -> Option<(palette::Family, bool)> {
+    use palette::Family;
+    use perfy_analyze::score::ResourceKind as K;
+    let head = code.split(' ').next().unwrap_or_default();
+    Some(match glossary::resource_by_name(head)? {
+        K::CpuAll => (Family::Cpu, false),
+        K::Cpu1T => (Family::Cpu, true),
+        K::Gpu => (Family::Gpu, false),
+        K::Vram => (Family::Gpu, true),
+        K::Mem | K::MemBw => (Family::Memory, false),
+        K::Commit => (Family::Memory, true),
+        K::Disk => (Family::Disk, false),
+        K::Net => (Family::Network, false),
+    })
+}
+
+/// `c` with the opacity of `confidence` when shading is on (at least 35 %).
+fn shaded(c: Color32, confidence: Option<f32>, shade: bool) -> Color32 {
+    if shade {
+        // BC-762: a NaN confidence is no confidence: `clamp` keeps a NaN and egui's `gamma_multiply` panics on it.
+        let confidence = confidence.filter(|c| c.is_finite()).unwrap_or(1.0);
+        c.gamma_multiply(0.35 + 0.65 * confidence.clamp(0.0, 1.0))
+    } else {
+        c
+    }
+}
+
+/// The resource names of a reply with an ON second (dominant or on) or an episode, in resource order.
+pub fn resource_lanes(reply: &TimelineReply, all: bool, devices: &DeviceNames) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    fn add(names: &mut Vec<String>, n: &str) {
+        if !names.iter().any(|x| x == n) {
+            names.push(n.to_owned());
+        }
+    }
+    for r in &reply.runs {
+        if let Some(l) = &r.limiter {
+            add(&mut names, l.as_str());
+        }
+        for o in &r.also_on {
+            add(&mut names, o.as_str());
+        }
+    }
+    for e in &reply.episodes {
+        add(&mut names, e.resource.as_str());
+    }
+    let head = |n: &str| n.split(' ').next().unwrap_or_default().to_owned();
+    if all {
+        for k in glossary::RESOURCES {
+            if !names.iter().any(|n| head(n) == k.name()) {
+                add(&mut names, k.name());
+            }
+        }
+    }
+    let rank = |n: &String| {
+        glossary::RESOURCES
+            .iter()
+            .position(|k| k.name() == head(n))
+            .unwrap_or(usize::MAX)
+    };
+    // H2-12: within the GPU and VRAM lanes the discrete GPU's come first, from the inventory.
+    let gpu_rank = |n: &String| match n.split_once(' ') {
+        Some(("GPU" | "VRAM", pci)) => devices.gpu_rank(pci),
+        _ => 0,
+    };
+    names.sort_by(|a, b| {
+        (rank(a), gpu_rank(a))
+            .cmp(&(rank(b), gpu_rank(b)))
+            .then(a.cmp(b))
+    });
+    names
+}
+
+/// What a resource lane's fills mean, in its hover text.
+/// The index of the limiter lane in [`build_lanes`].
+const LIMITER_LANE: usize = 1;
+/// The index of the workload lane.
+const WORKLOAD_LANE: usize = 0;
+
+const RESOURCE_LANE: &str = "solid while it is the dominant limiter, light while it is on, empty while it is off; outlined: an episode";
+
+/// The tag codes of a reply's runs, in the order of the tag list (analytics.md §6), then any other code.
+pub fn tag_codes(reply: &TimelineReply) -> Vec<String> {
+    let mut codes: Vec<String> = reply
+        .runs
+        .iter()
+        .flat_map(|r| r.tags.iter().map(|t| safe(t.as_str())))
+        .collect();
+    let rank = |c: &String| {
+        perfy_analyze::label::Tag::all()
+            .iter()
+            .position(|t| t.name() == c)
+            .unwrap_or(usize::MAX)
+    };
+    codes.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.cmp(b)));
+    codes.dedup();
+    codes
+}
+
+/// The lanes of a reply.
+fn build_lanes(
+    reply: &TimelineReply,
+    state: &TimelineState,
+    c: &Colours,
+    strips: &[Strip],
+) -> Vec<Lane> {
+    let shade = state.shade;
+    let mut workload = Lane {
+        name: "Workload".to_owned(),
+        hover: Some("The workload of each second".to_owned()),
+        ..Lane::default()
+    };
+    let mut limiter = Lane {
+        name: "Limited by".to_owned(),
+        hover: Some(
+            "The dominant limiter, named in the segment: Limited solid, Not limited light, Idle faint, Capped \
+             hatched"
+                .to_owned(),
+        ),
+        ..Lane::default()
+    };
+    for r in &reply.runs {
+        let (from, to) = (r.from.micros(), r.to.micros());
+        if let Some(w) = r.workload {
+            workload.segments.push(Segment {
+                from,
+                to,
+                fill: Fill::Solid(shaded(c.workload(w), r.confidence, shade)),
+                text: Some(workload_text(Some(w))),
+            });
+        }
+        let fill = match (state_of(r.state), &r.limiter) {
+            (State::Idle, _) => Fill::Solid(c.idle),
+            (State::Unconstrained, _) => Fill::Solid(c.unconstrained),
+            (State::Capped, _) => Fill::Hatched(c.gap),
+            (State::Limited, l) => {
+                let base = l.as_ref().map_or(c.limited, |l| c.resource(l.as_str()));
+                Fill::Solid(shaded(base, r.confidence, shade))
+            }
+        };
+        let text = match (state_of(r.state), &r.limiter) {
+            (State::Limited, Some(l)) => lane_name_with(l.as_str(), &state.devices).0,
+            _ => state_text(r, &state.devices),
+        };
+        limiter.segments.push(Segment {
+            from,
+            to,
+            fill,
+            text: Some(text),
+        });
+    }
+    if !strips.is_empty() {
+        // Aggregated strips replace the runs of the workload lane: the workload with the most seconds, shaded by
+        // its share of them; a bin mostly without a workload stays the lane's background.
+        workload.segments = strips
+            .iter()
+            .filter_map(|s| {
+                let (w, share) = s.top_workload()?;
+                let w = w?;
+                Some(Segment {
+                    from: s.from.micros(),
+                    to: s.to.micros(),
+                    fill: Fill::Solid(shaded(c.workload(w), Some(share as f32), shade)),
+                    text: Some(workload_text(Some(w))),
+                })
+            })
+            .collect();
+        // ... and those of the limiter lane: the part with the most seconds, shaded by its share of them.
+        limiter.segments = strips
+            .iter()
+            .filter_map(|s| {
+                let (fill, text) = match s.top()? {
+                    Part::Resource(code) => (
+                        Fill::Solid(shaded(c.resource(code), Some(s.share() as f32), shade)),
+                        lane_name_with(code, &state.devices).0,
+                    ),
+                    Part::Idle => (
+                        Fill::Solid(c.idle),
+                        glossary::state_with_reason(State::Idle, None),
+                    ),
+                    Part::Unconstrained => (
+                        Fill::Solid(c.unconstrained),
+                        glossary::state_with_reason(State::Unconstrained, None),
+                    ),
+                    Part::Capped => (
+                        Fill::Hatched(c.gap),
+                        glossary::state_with_reason(State::Capped, None),
+                    ),
+                };
+                Some(Segment {
+                    from: s.from.micros(),
+                    to: s.to.micros(),
+                    fill,
+                    text: Some(text),
+                })
+            })
+            .collect();
+    }
+    // AI.4: the phase of local AI inference, as a lane of its own while the period holds AI seconds.
+    let ai = ai_phase_lane(reply, c);
+    if !state.details {
+        // DEC-131: only the workload, the limiter and the not-recorded lanes (and the AI phase while there is one).
+        let mut out = vec![workload, limiter];
+        out.extend(ai);
+        out.push(not_recorded_lane(reply, c, strips));
+        return out;
+    }
+    let mut out = vec![workload, limiter];
+    out.extend(ai);
+    let names = resource_lanes(reply, state.details, &state.devices);
+    let shown = lane_labels_with(&names, &state.devices);
+    for (name, short) in names.into_iter().zip(shown) {
+        let (_, full) = lane_name_with(&name, &state.devices);
+        let mut lane = Lane {
+            name: short,
+            hover: Some(format!("{full}: {RESOURCE_LANE}")),
+            ..Lane::default()
+        };
+        for r in &reply.runs {
+            // A role, not a load (LUI-32): solid while the resource is the dominant limiter, light while it is on,
+            // nothing while it is off.
+            let fill = if r.limiter.as_ref().is_some_and(|l| l.as_str() == name) {
+                c.resource(&name)
+            } else if r.also_on.iter().any(|o| o.as_str() == name) {
+                c.resource(&name).gamma_multiply(ON_OPACITY)
+            } else {
+                continue;
+            };
+            lane.segments.push(Segment {
+                from: r.from.micros(),
+                to: r.to.micros(),
+                fill: Fill::Solid(shaded(fill, r.confidence, shade)),
+                text: None,
+            });
+        }
+        for e in reply
+            .episodes
+            .iter()
+            .filter(|e| e.resource.as_str() == name)
+        {
+            lane.outlines.push((
+                e.start.micros(),
+                e.end.micros().max(e.start.micros() + SECOND_US),
+            ));
+        }
+        out.push(lane);
+    }
+    // One lane per tag of the period, its seconds as spans with adjacent runs merged (LUI-37: one lane of a mark
+    // per change of the tag set drew hundreds of touching triangles at 1 h).
+    let tags: Vec<Lane> = tag_codes(reply)
+        .into_iter()
+        .map(|code| {
+            let mut segments: Vec<Segment> = Vec::new();
+            for r in reply
+                .runs
+                .iter()
+                .filter(|r| r.tags.iter().any(|t| t.as_str() == code))
+            {
+                let (from, to) = (r.from.micros(), r.to.micros());
+                match segments.last_mut() {
+                    Some(last) if last.to == from => last.to = to,
+                    _ => segments.push(Segment {
+                        from,
+                        to,
+                        fill: Fill::Solid(c.tag),
+                        text: None,
+                    }),
+                }
+            }
+            Lane {
+                name: capitalised(&tag_name(&code, state.devices.cpu())),
+                hover: Some(format!(
+                    "Tag {} ({code})",
+                    tag_name(&code, state.devices.cpu())
+                )),
+                segments,
+                ..Lane::default()
+            }
+        })
+        .collect();
+    // LE-20 (U24 a, U34 A): one mark per device and second, as the lists below group them.
+    let events = Lane {
+        name: "Events".to_owned(),
+        hover: Some("Changes, annotations and runs".to_owned()),
+        marks: crate::ui::pages::sessions::event_rows(reply.events.iter())
+            .iter()
+            .map(|r| Mark {
+                at: r.at.micros(),
+                text: format!("{}: {}", glossary::event_kind(r.kind), r.text),
+            })
+            .collect(),
+        ..Lane::default()
+    };
+    out.extend(tags);
+    out.extend([events, not_recorded_lane(reply, c, strips)]);
+    out
+}
+
+/// The workload code of local AI (analytics.md section 4).
+const AI_WORKLOAD: u8 = 4;
+
+/// The "AI phase" lane (ai-inference.md section 5, AI-D2): for the runs of the AI workload, prompt processing,
+/// token generation or the time between replies, from the runs' `prefill` and `generate` tags; `None` while the
+/// period holds no AI second. Neutral, as the workload and limiter lanes are.
+fn ai_phase_lane(reply: &TimelineReply, c: &Colours) -> Option<Lane> {
+    let mut segments: Vec<Segment> = Vec::new();
+    for r in reply
+        .runs
+        .iter()
+        .filter(|r| r.workload == Some(AI_WORKLOAD))
+    {
+        let has = |code: &str| r.tags.iter().any(|t| t.as_str() == code);
+        let (fill, text) = if has("generate") {
+            (c.limited, perfy_analyze::ai::Phase::Generate.text())
+        } else if has("prefill") {
+            (c.unconstrained, perfy_analyze::ai::Phase::Prefill.text())
+        } else {
+            (c.idle, perfy_analyze::ai::Phase::Idle.text())
+        };
+        let (from, to) = (r.from.micros(), r.to.micros());
+        match segments.last_mut() {
+            Some(last)
+                if last.to == from && last.text.as_deref() == Some(capitalised(text).as_str()) =>
+            {
+                last.to = to;
+            }
+            _ => segments.push(Segment {
+                from,
+                to,
+                fill: Fill::Solid(fill),
+                text: Some(capitalised(text)),
+            }),
+        }
+    }
+    (!segments.is_empty()).then(|| Lane {
+        name: "AI phase".to_owned(),
+        hover: Some(
+            "Local AI inference: prompt processing (compute-bound), token generation (bandwidth-bound) or between \
+             replies"
+                .to_owned(),
+        ),
+        segments,
+        ..Lane::default()
+    })
+}
+
+/// The "Not recorded" lane: the seconds no run covers. H3-01 (BC-1056): under a workload filter those seconds are
+/// recorded time the filter leaves out, so the lane is "Filtered out", neutral, not hatched.
+fn not_recorded_lane(reply: &TimelineReply, c: &Colours, strips: &[Strip]) -> Lane {
+    let (name, hover, fill) = match reply.workload {
+        Some(w) => (
+            "Filtered out",
+            format!(
+                "Time of other workloads, idle time or no data: left out while only {} is shown",
+                workload_text(Some(w))
+            ),
+            Fill::Solid(c.filtered),
+        ),
+        None => (
+            "Not recorded",
+            "Seconds without a label: the service was stopped or the computer asleep".to_owned(),
+            Fill::Hatched(c.gap),
+        ),
+    };
+    let segments = if strips.is_empty() {
+        pieces(reply)
+            .iter()
+            .filter(|p| p.span.is_none())
+            .map(|p| Segment {
+                from: p.from,
+                to: p.to,
+                fill,
+                text: None,
+            })
+            .collect()
+    } else {
+        // TL-AGG: a bin is not recorded when most of its seconds are; touching bins are drawn as one span.
+        let mut segments: Vec<Segment> = Vec::new();
+        for s in strips.iter().filter(|s| s.mostly_unrecorded()) {
+            let (from, to) = (s.from.micros(), s.to.micros());
+            match segments.last_mut() {
+                Some(last) if last.to == from => last.to = to,
+                _ => segments.push(Segment {
+                    from,
+                    to,
+                    fill,
+                    text: None,
+                }),
+            }
+        }
+        segments
+    };
+    Lane {
+        name: name.to_owned(),
+        hover: Some(hover),
+        segments,
+        ..Lane::default()
+    }
+}
+
+/// The axis labels of lanes `width` points wide: round local times, as History's charts mark them (LUI-57: five
+/// times at a fifth of the range each, "21:30:26 + k·12 min", left the last fifth without a mark).
+pub fn ticks(p: &FormatProfile, range: (Timestamp, Timestamp), width: f32) -> Vec<(i64, String)> {
+    crate::ui::pages::history::time_ticks(p, range, width)
+}
+
+/// The hover text of the lanes at a lane and a time.
+fn hover_text(
+    reply: &TimelineReply,
+    lanes: &[Lane],
+    strips: &[Strip],
+    (lane, t): (usize, i64),
+    p: &FormatProfile,
+    (devices, stopped): (&DeviceNames, Option<Timestamp>),
+) -> Option<String> {
+    let dated = dated(p, reply.from, reply.to);
+    let at = Timestamp::from_micros(t);
+    // TL-AGG: the lanes of a strip size hover its bin: the limiter and workload lanes list the shares of the bin's
+    // recorded seconds, the last lane (not recorded, or filtered out) the share no run records.
+    let strip = strip_at(strips, t);
+    let bin_lines = |s: &Strip| -> Vec<String> {
+        if lane == LIMITER_LANE {
+            strip_lines(s, p, devices)
+        } else if lane == WORKLOAD_LANE {
+            workload_lines(s, p)
+        } else if lane + 1 == lanes.len() {
+            let name = lanes.get(lane).map_or("Not recorded", |l| l.name.as_str());
+            vec![format!(
+                "{name}: {}",
+                percent(p, 100.0 * s.unrecorded_share())
+            )]
+        } else {
+            Vec::new()
+        }
+    };
+    let bin = strip.and_then(|s| {
+        let lines = bin_lines(s);
+        (!lines.is_empty()).then(|| {
+            let mut all = vec![span_text(p, s.from, s.to, dated)];
+            all.extend(lines);
+            all
+        })
+    });
+    let mut lines = match (bin, run_at(reply, at)) {
+        (Some(lines), _) => lines,
+        (None, Some(r)) => run_lines(r, p, dated, devices),
+        (None, None) => vec![match gap_at(reply, at) {
+            Some(g) => uncovered_text(reply, p, g, dated, stopped),
+            None => format!("{}: not recorded", when(p, at, dated)),
+        }],
+    };
+    // Marks within 1 % of the range of the pointer.
+    let near = reply.to.micros_since(reply.from) / 100;
+    if let Some(l) = lanes.get(lane) {
+        lines.extend(
+            l.marks
+                .iter()
+                .filter(|m| (m.at - t).abs() <= near)
+                .map(|m| m.text.clone()),
+        );
+    }
+    Some(lines.join("\n"))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Drawing
+
+/// The colours of the Details toggle (DETAILS-TOGGLE): the fill egui draws behind it and its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToggleLook {
+    pub fill: Color32,
+    pub text: Color32,
+}
+
+/// The look of the Details toggle in `visuals`: on, the selection style (the fill of the selected range button) with
+/// strong text; off, a framed button (the inactive widget's fill) with strong text. Both keep the text at the
+/// contrast floor against their fill, in the dark and the light theme (a test checks it).
+pub fn details_look(visuals: &egui::Visuals, on: bool) -> ToggleLook {
+    ToggleLook {
+        fill: if on {
+            visuals.selection.bg_fill
+        } else {
+            visuals.widgets.inactive.weak_bg_fill
+        },
+        text: visuals.strong_text_color(),
+    }
+}
+
+fn range_bar(ui: &mut egui::Ui, app: &mut App) {
+    let now = app.range_end();
+    let labels = Span::ALL.map(Span::label);
+    let t = &app.timeline;
+    let (_, to) = t.range.unwrap_or_else(|| t.range_at(now));
+    let bar = range_bar::Bar {
+        presets: &labels,
+        current: t
+            .view
+            .is_none()
+            .then(|| Span::ALL.iter().position(|s| *s == t.span))
+            .flatten(),
+        custom_open: t.custom.is_some(),
+        known: true,
+        can_later: !t.follow && to < now,
+        can_back: !t.back.is_empty(),
+        follow: t.follow,
+        custom_hint: history::CUSTOM_HINT,
+    };
+    let zone = app.profile.zone.clone();
+    for action in range_bar::show(ui, &bar, true) {
+        let t = &mut app.timeline;
+        match action {
+            range_bar::Action::Preset(i) => {
+                if let Some(span) = Span::ALL.get(i) {
+                    t.choose(*span);
+                }
+            }
+            range_bar::Action::ToggleCustom => t.toggle_custom(&zone, now),
+            range_bar::Action::Step(step) => t.step(step, now),
+            range_bar::Action::Back => t.back(),
+            range_bar::Action::Follow(on) => {
+                t.follow = on;
+                if on {
+                    t.refresh();
+                }
+            }
+            range_bar::Action::Refresh => t.refresh(),
+        }
+    }
+    let t = &mut app.timeline;
+    if let Some((from, to)) = t.custom.as_mut()
+        && range_bar::custom_row(ui, (from, to), history::CUSTOM_PATTERN)
+    {
+        t.apply_custom(&zone, now);
+    }
+    if let Some(e) = &t.custom_error {
+        widgets::named_value(ui, "Bottlenecks custom range", e, false);
+    }
+    // Following live data: asked again as History's charts are, a sixtieth of the range, 10 s to 10 min apart.
+    if t.follow
+        && let Some(at) = t.asked_at
+        && !t.is_pending()
+        && now.micros_since(at) >= history::live_interval_us(t.length_us())
+    {
+        t.refresh();
+    }
+    // H2-11: only the workloads Perfy has seen (DEC-143's rule), and the current choice.
+    advice::ensure_loaded(app);
+    let seen = advice::seen_workloads(app);
+    ui.horizontal_wrapped(|ui| {
+        let state = &mut app.timeline;
+        // TIMELINE-TOGGLES: a toggle button with its state in its label, so that it is plain whether the lanes of
+        // details are shown (AccessKit: a button with a toggled state). DETAILS-TOGGLE: filled with the selection
+        // colour when on, a framed button when off, strong text in both ([`details_look`]).
+        let details = if state.details {
+            "Details: on"
+        } else {
+            "Details: off"
+        };
+        let look = details_look(ui.visuals(), state.details);
+        let button = egui::Button::new(egui::RichText::new(details).strong().color(look.text))
+            .selected(state.details)
+            .frame(true)
+            .frame_when_inactive(true);
+        if ui
+            .add(button)
+            .on_hover_text(
+                "Show the resource lanes, the tag lanes and the events lane under the limiter lane",
+            )
+            .clicked()
+        {
+            state.details = !state.details;
+        }
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label("Workload:");
+        ui.selectable_value(&mut state.workload, None, "(All)");
+        for code in WORKLOAD_FILTER {
+            if advice::offers(seen.as_deref(), code, state.workload) {
+                ui.selectable_value(&mut state.workload, Some(code), workload_text(Some(code)));
+            }
+        }
+        ui.separator();
+        ui.checkbox(&mut state.shade, "Shade by confidence");
+    });
+    strip_row(ui, &mut app.timeline);
+}
+
+/// The "Strip" selector (TL-AGG): "Per second" only where the service answers per second.
+fn strip_row(ui: &mut egui::Ui, t: &mut TimelineState) {
+    let current = t.strip_size();
+    let per_second = t.per_second_allowed();
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Strip:");
+        for size in StripSize::ALL {
+            let enabled = size != StripSize::Second || per_second;
+            let shown = ui
+                .add_enabled_ui(enabled, |ui| {
+                    ui.selectable_label(current == size, size.label())
+                })
+                .inner;
+            let shown = if enabled {
+                shown.on_hover_text(match size {
+                    StripSize::Second => "One strip per second, as the service answers up to 6 h",
+                    StripSize::Min1 => "One strip per minute",
+                    _ => "Each lane shows, per bin, what has the most seconds, aligned to the local clock; hover a bin for the breakdown",
+                })
+            } else {
+                shown.on_disabled_hover_text("The service answers per second only up to 6 h")
+            };
+            if enabled && shown.clicked() {
+                t.strip = Some(size);
+            }
+        }
+    });
+}
+
+fn status(ui: &mut egui::Ui, text: &str) {
+    widgets::named_value(ui, "Bottlenecks status", text, false);
+}
+
+pub fn show(ui: &mut egui::Ui, app: &mut App) {
+    app.timeline.devices =
+        DeviceNames::from_snapshot(app.model.inventory.as_ref().and_then(Option::as_ref));
+    ui.heading("Bottlenecks");
+    if app.take_page_refresh() {
+        app.timeline.refresh();
+    }
+    range_bar(ui, app);
+    if let Connection::Connected { ack, .. } = &app.model.connection
+        && let Some(text) = older_service(ack, 3, WHAT)
+    {
+        status(ui, &text);
+        return;
+    }
+    if app.model.is_connected() {
+        let settings = app.timeline.settings(app.model.connected_at);
+        if app.timeline.asked != Some(settings) {
+            request(app);
+        }
+    }
+    let per = app.timeline.per();
+    if let Some(range) = app.timeline.range {
+        let text = range_text(&app.profile, range, per);
+        let shown = widgets::named_value(ui, "Bottlenecks range", &text, false);
+        if app.timeline.is_pending() {
+            shown.on_hover_text("Loading");
+        }
+        // The lanes keep the last answer while the collector is away (DEC-119).
+        if let Some(note) = crate::ui::app::disconnected_note(&app.model.connection) {
+            widgets::named_value(ui, "Bottlenecks note", &note, false);
+        }
+    }
+    let reply = match app.timeline.data.clone() {
+        None if app.model.is_connected() => {
+            status(ui, "Loading the bottlenecks from the service");
+            return;
+        }
+        None => {
+            // LE-28: the wording of every page.
+            let text = crate::ui::app::not_connected_text(&app.model.connection, "Bottlenecks")
+                .unwrap_or_else(|| crate::ui::app::CONNECTING.to_owned());
+            status(ui, &text);
+            return;
+        }
+        Some(Err(e)) if e.kind == ErrorKind::Unsupported => {
+            status(ui, &e.detail);
+            return;
+        }
+        Some(Err(e)) => {
+            status(ui, &e.page_text("The Bottlenecks page could not be loaded"));
+            return;
+        }
+        Some(Ok(r)) => r,
+    };
+    if app.timeline.is_pending() {
+        status(ui, "Updating");
+    }
+    for (i, n) in reply.notes.iter().enumerate() {
+        widgets::named_value(
+            ui,
+            &format!("Bottlenecks note {}", i + 1),
+            &safe(&n.0),
+            false,
+        );
+    }
+    ui.add_space(4.0);
+    let wide = ui.available_width() >= SIDE_BY_SIDE_MIN;
+    if wide {
+        ui.horizontal_top(|ui| {
+            let left = ui.available_width() - EXPLAIN_WIDTH - ui.spacing().item_spacing.x;
+            let lanes = ui
+                .vertical(|ui| {
+                    ui.set_width(left);
+                    lanes_part(ui, app, &reply);
+                })
+                .response
+                .rect
+                .height();
+            ui.vertical(|ui| {
+                ui.set_width(EXPLAIN_WIDTH);
+                explain_panel(ui, app, &reply, Some(lanes));
+            });
+        });
+    } else {
+        lanes_part(ui, app, &reply);
+        explain_panel(ui, app, &reply, None);
+    }
+    ui.add_space(8.0);
+    events_part(ui, app, &reply);
+}
+
+/// The lanes, their keyboard and pointer handling, and the visible period's line.
+fn lanes_part(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply) {
+    let colours = Colours::of(ui);
+    let p = app.profile.clone();
+    let size = app.timeline.strip_size();
+    let strips = if size.seconds() >= 300 {
+        strips(reply, size.seconds(), &p.zone)
+    } else {
+        Vec::new()
+    };
+    let lanes = build_lanes(reply, &app.timeline, &colours, &strips);
+    let view = lanes::View {
+        from: reply.from.micros(),
+        to: reply.to.micros(),
+        cursor: app.timeline.cursor.map(|c| c.micros() + SECOND_US / 2),
+        // The plot's width: the page less the lane names (at most a fifth of it).
+        ticks: ticks(
+            &p,
+            (reply.from, reply.to),
+            ui.available_width() * (1.0 - lanes::LABEL_SHARE),
+        ),
+    };
+    let stopped = app.model.recording_stopped();
+    let value = cursor_text(
+        reply,
+        app.timeline.cursor,
+        &p,
+        &app.timeline.devices,
+        stopped,
+    );
+    let out = lanes::show(ui, "Bottlenecks lanes", &value, &lanes, &view);
+    if let Some(t) = out.clicked_at {
+        // A bin of any lane selects its first second.
+        let at = strip_at(&strips, t).map_or(t, |s| s.from.micros());
+        explain(app, Timestamp::from_micros(at));
+    } else if out.response.clicked() {
+        // Enter or Space on the focused lanes, or an AccessKit click: explain the cursor's second.
+        let at = app.timeline.cursor.or_else(|| {
+            reply
+                .runs
+                .last()
+                .map(|r| Timestamp::from_micros(r.to.micros() - SECOND_US))
+        });
+        if let Some(at) = at {
+            explain(app, at);
+        }
+    }
+    if out.response.has_focus() {
+        let (left, right, shift, end) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.modifiers.shift,
+                i.key_pressed(egui::Key::End),
+            )
+        });
+        // The range bar's keys are not read while a widget has the focus: End ("Now") on the focused lanes.
+        if end {
+            let now = app.range_end();
+            app.timeline.step(Step::Now, now);
+        } else if left || right {
+            let starts: Vec<Timestamp> = if shift {
+                reply.episodes.iter().map(|e| e.start).collect()
+            } else {
+                reply.runs.iter().map(|r| r.from).collect()
+            };
+            // DEC-139: the Explain panel follows the step.
+            if let Some(t) = next_start(&starts, app.timeline.cursor, right) {
+                explain(app, t);
+            }
+        }
+    }
+    if let Some(at) = out.hovered
+        && let Some(text) = hover_text(
+            reply,
+            &lanes,
+            &strips,
+            at,
+            &p,
+            (&app.timeline.devices, stopped),
+        )
+    {
+        out.response.on_hover_text_at_pointer(text);
+    }
+    legend(ui, reply, &colours);
+    ui.add_space(4.0);
+    widgets::named_value(ui, "Bottlenecks cursor", &value, false);
+    period_widget(ui, &period_block(reply, &p, &app.timeline.devices));
+}
+
+/// The workload codes of a reply's runs, in the order of the workload filter, then any other code.
+pub fn workloads_shown(reply: &TimelineReply) -> Vec<u8> {
+    let mut codes: Vec<u8> = reply.runs.iter().filter_map(|r| r.workload).collect();
+    codes.sort_by_key(|w| {
+        (
+            WORKLOAD_FILTER
+                .iter()
+                .position(|f| f == w)
+                .unwrap_or(usize::MAX),
+            *w,
+        )
+    });
+    codes.dedup();
+    codes
+}
+
+/// One legend entry: a swatch of `fill` and the entry's name; the swatch's node is named "Legend: <name>, <colour
+/// in words>" (LUI-31).
+fn legend_entry(ui: &mut egui::Ui, fill: Fill, name: &str, colour: &str) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 11.0), egui::Sense::hover());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Other,
+            true,
+            format!("Legend: {name}, {colour}"),
+        )
+    });
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 1.0, ui.visuals().extreme_bg_color);
+        match fill {
+            Fill::Solid(c) => {
+                painter.rect_filled(rect, 1.0, c);
+            }
+            Fill::Hatched(c) => {
+                painter.rect_filled(rect, 1.0, c.gamma_multiply(0.25));
+                lanes::hatch(painter, rect, c);
+            }
+        }
+        painter.rect_stroke(
+            rect,
+            1.0,
+            egui::Stroke::new(1.0, ui.visuals().weak_text_color()),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.label(name);
+}
+
+/// The legend under the lanes: the resource families of the Limited by and resource lanes (DEC-130), the neutral
+/// fills of the states, and the roles of the resource lanes.
+fn legend(ui: &mut egui::Ui, reply: &TimelineReply, c: &Colours) {
+    // LC-17: the Workload lane's colours, for the workloads of the visible range, and its empty seconds.
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Workload:").weak());
+        for code in workloads_shown(reply) {
+            legend_entry(
+                ui,
+                Fill::Solid(c.workload(code)),
+                &workload_text(Some(code)),
+                palette::workload_colour_name(code),
+            );
+        }
+        legend_entry(
+            ui,
+            Fill::Solid(Color32::TRANSPARENT),
+            &workload_text(None),
+            "empty",
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Limited by:").weak());
+        for family in palette::Family::ALL {
+            legend_entry(
+                ui,
+                Fill::Solid(family.colour(false, c.dark)),
+                family.name(),
+                &format!(
+                    "{}, a second shade for the second resource",
+                    family.colour_name()
+                ),
+            );
+        }
+        ui.separator();
+        ui.label(RichText::new("State:").weak());
+        for (fill, name, colour) in [
+            (Fill::Solid(c.unconstrained), "Not limited", "light grey"),
+            (Fill::Solid(c.idle), "Idle", "faint grey"),
+            (Fill::Hatched(c.gap), "Capped", "hatched"),
+        ] {
+            legend_entry(ui, fill, name, colour);
+        }
+        // H3-01: only while a workload filter leaves time out.
+        if reply.workload.is_some() {
+            legend_entry(
+                ui,
+                Fill::Solid(c.filtered),
+                "Filtered out",
+                "very faint grey",
+            );
+        }
+        ui.separator();
+        ui.label(RichText::new("Resource lanes:").weak());
+        for (fill, name, colour) in [
+            (
+                Fill::Solid(c.limited),
+                "Dominant",
+                "solid, in the family colour",
+            ),
+            (
+                Fill::Solid(c.unconstrained),
+                "On",
+                "light, in the family colour",
+            ),
+            (Fill::Solid(Color32::TRANSPARENT), "Off", "empty"),
+        ] {
+            legend_entry(ui, fill, name, colour);
+        }
+    });
+}
+
+/// The Explain trace line `line` as shown: its spaces are no-break spaces except after a comma, a semicolon or a
+/// colon, so that a narrow panel wraps it between its parts ("S~ 0.940", "(up 89, down 0)" stay whole as far as
+/// they fit), never inside one.
+pub fn trace_line_text(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut previous = None;
+    for c in line.chars() {
+        let breaks = matches!(previous, Some(',' | ';' | ':'));
+        out.push(if c == ' ' && !breaks { '\u{a0}' } else { c });
+        previous = Some(c);
+    }
+    out
+}
+
+/// The network adapters the window names, as (the first 8 hex digits of the interface GUID in lower case, the
+/// adapter's name): the entities `net/{GUID}` of the catalogue with the label the inventory gives them
+/// (`Model::device_names`, "Wi-Fi"). A prefix two adapters share is left out.
+pub fn net_adapters(model: &crate::ui::model::Model) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut shared: Vec<String> = Vec::new();
+    for s in model.series.values() {
+        let key = s.desc.key.entity.as_str();
+        let Some(guid) = key.strip_prefix("net/{") else {
+            continue;
+        };
+        let Some(prefix) = guid
+            .get(..8)
+            .filter(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            continue;
+        };
+        let prefix = prefix.to_ascii_lowercase();
+        match out.iter().find(|(p, _)| *p == prefix) {
+            Some((_, name)) if *name == s.entity_label => {}
+            Some(_) => shared.push(prefix),
+            None => out.push((prefix, s.entity_label.clone())),
+        }
+    }
+    out.retain(|(p, name)| !shared.contains(p) && !name.is_empty());
+    out
+}
+
+/// `line` with each shortened interface GUID of the collector's trace header ("Network 0 = {90d4b67a...}") named
+/// by its adapter from `adapters` ([`net_adapters`]): "Network 0 = Wi-Fi" (LE-17). A GUID the window does not know
+/// stays as it is.
+pub fn adapter_names(line: &str, adapters: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find('{') {
+        let token = rest.get(at..at + 13);
+        let named = token
+            .filter(|t| t.ends_with("...}"))
+            .and_then(|t| t.get(1..9))
+            .and_then(|hex| {
+                let hex = hex.to_ascii_lowercase();
+                adapters.iter().find(|(p, _)| *p == hex).map(|(_, n)| n)
+            });
+        match named {
+            Some(name) => {
+                out.push_str(&rest[..at]);
+                out.push_str(name);
+                rest = &rest[at + 13..];
+            }
+            None => {
+                out.push_str(&rest[..=at]);
+                rest = &rest[at + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The instant of an ISO 8601 UTC time written `yyyy-MM-ddTHH:mm:ssZ` (the trace's times).
+fn iso_utc(text: &str) -> Option<Timestamp> {
+    let b = text.as_bytes();
+    let shape = b.len() == 20
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            10 => *c == b'T',
+            13 | 16 => *c == b':',
+            19 => *c == b'Z',
+            _ => c.is_ascii_digit(),
+        });
+    if !shape {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| {
+        b.get(r)
+            .unwrap_or(&[])
+            .iter()
+            .fold(0i64, |v, c| v * 10 + i64::from(c - b'0'))
+    };
+    let (m, d, h, mi, sec) = (n(5..7), n(8..10), n(11..13), n(14..16), n(17..19));
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 59 {
+        return None;
+    }
+    let days = crate::ui::tz::days_from_civil(n(0..4), m, d);
+    Some(Timestamp::from_secs(
+        days * 86_400 + h * 3600 + mi * 60 + sec,
+    ))
+}
+
+/// A trace line with its UTC times in the page's local time (LUI-41): "2026-10-09T20:14:35Z" and "second
+/// 1791576875 s UTC" read as the profile writes a date and time.
+pub fn trace_local(line: &str, p: &FormatProfile) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(i) = rest.find('T') {
+        // An ISO time has its 'T' 10 bytes in.
+        let start = i.saturating_sub(10);
+        let candidate = rest.get(start..start + 20);
+        match candidate.and_then(iso_utc) {
+            Some(t) if i >= 10 => {
+                out.push_str(&rest[..start]);
+                out.push_str(&p.date_time(t));
+                rest = &rest[start + 20..];
+            }
+            _ => {
+                out.push_str(&rest[..=i]);
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    // "1791576875 s UTC": Unix seconds.
+    if let Some(at) = out.find(" s UTC") {
+        let digits = out[..at]
+            .rfind(|c: char| !c.is_ascii_digit())
+            .map_or(0, |j| j + 1);
+        if let Ok(secs) = out[digits..at].parse::<i64>()
+            && at > digits
+        {
+            let local = p.date_time(Timestamp::from_secs(secs));
+            out.replace_range(digits..at + " s UTC".len(), &local);
+        }
+    }
+    out
+}
+
+/// The largest whole number of rows `row` points high in `room` points (one row at least).
+pub fn whole_rows(room: f32, row: f32) -> f32 {
+    if row <= 0.0 {
+        return room;
+    }
+    (room / row).floor().max(1.0) * row
+}
+
+/// The worded summary of an explained second (LUI-41), one field per line (DEC-128): "Workload: Gaming",
+/// "Limited by: CPU (single thread), low confidence (48 %)", "Reason: tie broken by priority".
+pub fn explain_summary(run: &TimelineRun, p: &FormatProfile, devices: &DeviceNames) -> String {
+    let mut lines = vec![
+        format!("Workload: {}", workload_text(run.workload)),
+        limit_text(run, p, devices),
+    ];
+    if let Some(r) = run.reason.as_ref().and_then(|r| reason_by_name(r.as_str()))
+        && state_of(run.state) == State::Limited
+    {
+        lines.push(format!("Reason: {}", glossary::reason(r)));
+    }
+    lines.join("\n")
+}
+
+/// The Explain panel; beside the lanes, `lanes` is their height, which the panel does not exceed (its trace
+/// scrolls).
+fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply, lanes: Option<f32>) {
+    let p = app.profile.clone();
+    widgets::card(ui, "Explain", |ui| {
+        let Some(view) = app.timeline.explain.clone() else {
+            widgets::named_value(ui, "Explain status", EXPLAIN_HINT, false);
+            return;
+        };
+        let at = view.at();
+        let dated = dated(&p, reply.from, reply.to);
+        widgets::named_value(ui, "Explain heading", &when(&p, at, dated), true);
+        // N25: the values around this second, with the cursor on it.
+        if ui
+            .small_button(SHOW_IN_MEASUREMENTS)
+            .on_hover_text(
+                "Open Measurements on the minutes around this second, with the cursor on it",
+            )
+            .clicked()
+        {
+            let (now, time) = (app.range_end(), ui.input(|i| i.time));
+            app.history.show_second(at, now, time);
+            app.page = crate::ui::app::Page::History;
+        }
+        // A second in a gap has nothing to explain: one line, no per-field absences.
+        if let Some(g) = gap_at(reply, at) {
+            widgets::named_value(
+                ui,
+                "Explain summary",
+                &uncovered_text(reply, &p, g, dated, app.model.recording_stopped()),
+                false,
+            );
+            return;
+        }
+        // The run's span, then the worded summary; the classifier's trace follows, collapsed (LUI-41).
+        let run = run_at(reply, at);
+        if let Some(r) = run {
+            let len = r.to.micros_since(r.from) / SECOND_US;
+            let mut lines = vec![format!(
+                "{} ({})",
+                span_text(&p, r.from, r.to, dated),
+                p.duration(len as f64)
+            )];
+            lines.extend(run_extras(r, &app.timeline.devices));
+            widgets::named_value(
+                ui,
+                "Explain span",
+                &lines.join(
+                    "
+",
+                ),
+                false,
+            );
+        }
+        let summary = run.map_or_else(
+            || "No label for this second".to_owned(),
+            |r| explain_summary(r, &p, &app.timeline.devices),
+        );
+        widgets::named_value(ui, "Explain summary", &summary, false);
+        let episode = episode_at(reply, at);
+        let session = session_at(reply, at);
+        let expired = matches!(view, ExplainView::Expired(_));
+        if let Some(e) = episode {
+            widgets::named_value(
+                ui,
+                "Explain episode",
+                &format!(
+                    "Episode: {}",
+                    episode_text(e, &p, dated, &app.timeline.devices)
+                ),
+                false,
+            );
+        } else if expired {
+            widgets::named_value(
+                ui,
+                "Explain episode",
+                "No limiter episode covers this second.",
+                false,
+            );
+        }
+        if let Some(s) = session {
+            widgets::named_value(
+                ui,
+                "Explain session",
+                &format!(
+                    "Session: {}",
+                    session_text(s, &p, dated, &app.timeline.devices)
+                ),
+                false,
+            );
+        }
+        let top = episode
+            .filter(|e| !e.top.is_empty())
+            .map(|e| (top_noun(e.resource.as_str()), &e.top))
+            .or_else(|| {
+                session
+                    .filter(|s| !s.top.is_empty())
+                    .map(|s| (SESSION_TOP, &s.top))
+            });
+        let full = top.and_then(|(_, t)| full_names(t));
+        let top = top.map_or_else(
+            || "No process shares for this second".to_owned(),
+            |(noun, t)| format!("Top processes by {noun}: {}", shares_text(t, &p)),
+        );
+        let shown = widgets::named_value(ui, "Explain top processes", &top, false);
+        if let Some(full) = full {
+            shown.on_hover_text(full);
+        }
+        // DEC-139: the session when one covers the second, else the run's span, on Sessions & events.
+        let target = session
+            .map(|s| (s.start, s.end, Some((s.start, s.end, s.workload))))
+            .or_else(|| run.map(|r| (r.from, r.to, None)));
+        if let Some((from, to, key)) = target
+            && ui
+                .button(OPEN_IN_SESSIONS)
+                .on_hover_text(
+                    "Show this session or span on the Sessions & events page, with its events and episodes",
+                )
+                .clicked()
+        {
+            match key {
+                Some(key) => app.sessions.open_session(key),
+                None => app.sessions.open_span(from, to),
+            }
+            app.page = crate::ui::app::Page::Sessions;
+        }
+        match view {
+            ExplainView::Pending(_) => {
+                widgets::named_value(ui, "Explain status", "Explaining", false);
+            }
+            ExplainView::Failed(_, e) => {
+                widgets::named_value(
+                    ui,
+                    "Explain status",
+                    &e.page_text("The explanation could not be made"),
+                    false,
+                );
+            }
+            ExplainView::Expired(_) => {
+                widgets::named_value(ui, "Explain status", RAW_EXPIRED, false);
+            }
+            ExplainView::Answer(r) => {
+                widgets::named_value(
+                    ui,
+                    "Explain status",
+                    &format!(
+                        "Recomputed from the stored data since {} ({} of warm-up)",
+                        when(&p, r.from, dated),
+                        p.duration(r.at.micros_since(r.from) as f64 / 1e6)
+                    ),
+                    false,
+                );
+                let adapters = net_adapters(&app.model);
+                egui::CollapsingHeader::new(format!(
+                    "Classifier trace ({} lines, local time)",
+                    r.lines.len()
+                ))
+                .id_salt("timeline-trace")
+                .default_open(false)
+                .show(ui, |ui| {
+                    // LE-17 (BC-2856): under the lanes the trace takes the page's view height, whatever part of
+                    // the view is left where it starts (egui gave it that part, at least 64 points: about 4 of its
+                    // 58 lines at the bottom of the page); beside them, what the lanes leave in the panel.
+                    let view = (ui.clip_rect().height() - 2.0 * CARD_CHROME).max(EXPLAIN_MIN);
+                    let room = lanes.map_or(view, |h| {
+                        (h - ui.min_rect().height() - CARD_CHROME).clamp(EXPLAIN_MIN, EXPLAIN_MAX)
+                    });
+                    // A whole number of text rows, the lines without spacing between them, so that the box does
+                    // not end in the middle of a line (LUI-60).
+                    let font = egui::TextStyle::Monospace.resolve(ui.style());
+                    let row = ui.ctx().fonts_mut(|f| {
+                        f.layout_no_wrap("0".to_owned(), font, Color32::WHITE)
+                            .size()
+                            .y
+                    });
+                    let height = whole_rows(room, row);
+                    egui::ScrollArea::vertical()
+                        .id_salt("timeline-explain")
+                        .max_height(height)
+                        .min_scrolled_height(height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for (i, l) in r.lines.iter().enumerate() {
+                                let text = adapter_names(&trace_local(&safe(&l.0), &p), &adapters);
+                                let shown =
+                                    ui.label(RichText::new(trace_line_text(&text)).monospace());
+                                shown.widget_info(|| {
+                                    let mut info = egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Other,
+                                        true,
+                                        format!("Explain line {}", i + 1),
+                                    );
+                                    info.current_text_value = Some(text.clone());
+                                    info
+                                });
+                            }
+                        });
+                });
+            }
+        }
+    });
+}
+
+/// The events of the range, and a note for what the reply left out. DEC-139: the runs, episodes and sessions are
+/// not listed here; a click on the lanes explains them in the Explain panel, and Sessions & events lists them.
+fn events_part(ui: &mut egui::Ui, app: &App, reply: &TimelineReply) {
+    let p = &app.profile;
+    let dated = dated(p, reply.from, reply.to);
+    // H3-07 (BC-1055): the number of events the service's cap left out, so that the count is not read as a total.
+    let left_out = glossary::events_left_out(reply.notes.iter().map(|n| n.0.as_str()));
+    let rows = crate::ui::pages::sessions::event_rows(reply.events.iter());
+    if !rows.is_empty() || left_out > 0 {
+        let title = if left_out > 0 {
+            format!(
+                "Events ({} listed, {} more not listed)",
+                rows.len(),
+                p.number(left_out as f64, 0)
+            )
+        } else {
+            format!("Events ({})", rows.len())
+        };
+        egui::CollapsingHeader::new(title)
+            .id_salt("timeline-events")
+            .default_open(true)
+            .show(ui, |ui| {
+                let line = |r: &glossary::EventRow| {
+                    format!(
+                        "{}  {}: {}",
+                        // The date only when the range covers more than one day (LUI-58).
+                        when(p, r.at, dated),
+                        glossary::event_kind(r.kind),
+                        r.text
+                    )
+                };
+                // LE-20 (U24 a, U34 A): the changes of one second grouped per device, newest first; H2-15: the
+                // minor changes are folded after the others.
+                let (main, minor): (Vec<&glossary::EventRow>, Vec<&glossary::EventRow>) =
+                    rows.iter().partition(|r| !r.is_minor());
+                for (i, e) in main.iter().enumerate() {
+                    widgets::named_value(
+                        ui,
+                        &format!("Bottlenecks event {}", i + 1),
+                        &line(e),
+                        false,
+                    );
+                }
+                let minor: Vec<String> = minor.iter().map(|e| line(e)).collect();
+                widgets::minor_changes(
+                    ui,
+                    "timeline-minor-events",
+                    "Bottlenecks minor event",
+                    &minor,
+                );
+                if let Some(text) = glossary::events_left_out_text(p, left_out) {
+                    widgets::named_value(ui, "Bottlenecks events left out", &text, false);
+                }
+            });
+    }
+    for (name, count, what, advice) in [
+        (
+            "Runs left out",
+            reply.runs_left_out,
+            "runs",
+            "choose a shorter range",
+        ),
+        (
+            "Episodes left out",
+            reply.episodes_left_out,
+            "episodes",
+            "choose a shorter range",
+        ),
+        (
+            "Sessions left out",
+            reply.sessions_left_out,
+            "sessions",
+            "Sessions & events lists them",
+        ),
+    ] {
+        if count > 0 {
+            widgets::named_value(
+                ui,
+                name,
+                &format!("{count} more {what} are not shown; {advice}"),
+                false,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// LE-17: the trace header's shortened interface GUID reads as the adapter's name; an unknown GUID, a brace
+    /// that is not one and text that is not ASCII stay as they are, without a panic.
+    #[test]
+    fn the_trace_names_network_adapters() {
+        let adapters = vec![("90d4b67a".to_owned(), "Wi-Fi".to_owned())];
+        assert_eq!(
+            adapter_names(
+                "resources: GPU 0 = AMD Radeon RX 9070, Network 0 = {90D4B67A...}",
+                &adapters
+            ),
+            "resources: GPU 0 = AMD Radeon RX 9070, Network 0 = Wi-Fi"
+        );
+        for kept in [
+            "Network 1 = {0badc0de...}",
+            "a { brace",
+            "{90d4b67a}",
+            "{90d4b67\u{e9}...}",
+            "\u{e9}{",
+            "{",
+            "",
+        ] {
+            assert_eq!(adapter_names(kept, &adapters), kept);
+        }
+    }
+
+    /// BC-762: a confidence read from the pipe may be NaN or infinite; egui's `gamma_multiply` panics on a factor
+    /// that is not finite, so the shade of a segment must not pass it on.
+    #[test]
+    fn a_segment_shade_survives_any_confidence() {
+        let c = Color32::from_rgb(200, 100, 50);
+        for confidence in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 7.0, 0.5] {
+            let shaded = shaded(c, Some(confidence), true);
+            assert!(shaded.a() >= 89, "{confidence}: {shaded:?}");
+        }
+        assert_eq!(shaded(c, Some(f32::NAN), true), shaded(c, None, true));
+    }
+
+    /// BC-264: a trace line breaks only after a comma, a semicolon or a colon.
+    #[test]
+    fn trace_lines_break_between_their_parts() {
+        assert_eq!(
+            trace_line_text("GPU[0]: raw 0.960, S~ 0.940, ON (up 89, down 0)"),
+            "GPU[0]: raw\u{a0}0.960, S~\u{a0}0.940, ON\u{a0}(up\u{a0}89, down\u{a0}0)"
+        );
+        assert_eq!(trace_line_text("  [x] g"), "\u{a0}\u{a0}[x]\u{a0}g");
+    }
+    use perfy_wire::timeline::Name;
+
+    fn t(s: i64) -> Timestamp {
+        Timestamp::from_secs(1_791_072_000 + s)
+    }
+
+    fn run(from: i64, to: i64, state: LabelState, limiter: Option<&str>) -> TimelineRun {
+        TimelineRun {
+            from: t(from),
+            to: t(to),
+            seconds: u32::try_from(to - from).expect("short"),
+            state,
+            limiter: limiter.and_then(Name::cut),
+            also_on: Vec::new(),
+            workload: Some(3),
+            confidence: Some(0.8),
+            reason: None,
+            tags: Vec::new(),
+        }
+    }
+
+    fn reply(runs: Vec<TimelineRun>) -> TimelineReply {
+        TimelineReply {
+            from: t(0),
+            to: t(240),
+            per: TimelinePer::Second,
+            workload: None,
+            runs,
+            runs_left_out: 0,
+            episodes: Vec::new(),
+            episodes_left_out: 0,
+            sessions: Vec::new(),
+            sessions_left_out: 0,
+            events: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    fn zone(bias_min: i32) -> crate::ui::tz::TimeZone {
+        crate::ui::tz::TimeZone {
+            name: "test".to_owned(),
+            bias_min,
+            daylight: None,
+            fallback: false,
+            windows: None,
+        }
+    }
+
+    /// BC-765: a run of a reply may span any time; the bins of a run longer than the page can ask for (31 days in
+    /// minutes) are not made, instead of one entry per bin (billions of them for a run of years, which filled the
+    /// memory of the window).
+    #[test]
+    fn a_run_far_longer_than_any_range_makes_no_bins() {
+        let zone = crate::ui::tz::TimeZone::utc();
+        let minutes = |n: i64| {
+            let mut r = reply(vec![run(0, n * 60, LabelState::Limited, Some("CPU_ALL"))]);
+            r.to = t(n * 60);
+            r
+        };
+        assert_eq!(strips(&minutes(60), 60, &zone).len(), 60);
+        assert_eq!(strips(&minutes(44_640), 60, &zone).len(), 44_640, "31 days");
+        assert!(strips(&minutes(1_000_000), 60, &zone).is_empty());
+    }
+
+    /// TL-AGG: the part with the most seconds is the strip's, with its share of the recorded seconds.
+    #[test]
+    fn a_strip_takes_the_limiter_with_the_most_seconds_and_its_share() {
+        let mut r = reply(vec![
+            run(0, 180, LabelState::Limited, Some("CPU_ALL")),
+            run(180, 270, LabelState::Limited, Some("GPU")),
+            run(270, 300, LabelState::Idle, None),
+        ]);
+        r.to = t(300);
+        let s = strips(&r, 300, &crate::ui::tz::TimeZone::utc());
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].top(), Some(&Part::Resource("CPU_ALL".to_owned())));
+        assert!((s[0].share() - 0.6).abs() < 1e-9);
+        assert_eq!((s[0].from, s[0].to), (t(0), t(300)));
+    }
+
+    /// TL-AGG: ties go to the resource order, then resources before states.
+    #[test]
+    fn a_tie_goes_to_the_resource_order_then_to_resources_before_states() {
+        let tie = |first: (&str, LabelState), second: (&str, LabelState)| {
+            fn limiter(n: &str) -> Option<&str> {
+                (!n.is_empty()).then_some(n)
+            }
+            let r = reply(vec![
+                run(0, 150, first.1, limiter(first.0)),
+                run(150, 300, second.1, limiter(second.0)),
+            ]);
+            strips(&r, 300, &crate::ui::tz::TimeZone::utc())[0]
+                .top()
+                .cloned()
+        };
+        let gpu_first = tie(
+            ("GPU", LabelState::Limited),
+            ("CPU_ALL", LabelState::Limited),
+        );
+        let cpu_first = tie(
+            ("CPU_ALL", LabelState::Limited),
+            ("GPU", LabelState::Limited),
+        );
+        assert_eq!(
+            gpu_first, cpu_first,
+            "the order of the runs does not matter"
+        );
+        assert!(resource_rank("CPU_ALL") < resource_rank("GPU"));
+        assert_eq!(cpu_first, Some(Part::Resource("CPU_ALL".to_owned())));
+        assert_eq!(
+            tie(("", LabelState::Idle), ("GPU", LabelState::Limited)),
+            Some(Part::Resource("GPU".to_owned()))
+        );
+    }
+
+    /// TL-AGG: bins follow the local clock (here UTC+05:45, so 30 min bins start at :15 and :45 UTC), and the
+    /// first and last strips are clipped to the range.
+    #[test]
+    fn bins_are_aligned_to_the_local_clock_and_clipped_to_the_range() {
+        let mut r = reply(vec![run(0, 3600, LabelState::Idle, None)]);
+        r.to = t(3600);
+        let s = strips(&r, 1800, &zone(-345));
+        let edges: Vec<(i64, i64)> = s
+            .iter()
+            .map(|x| {
+                (
+                    x.from.micros() / 1_000_000 - t(0).micros() / 1_000_000,
+                    x.to.micros() / 1_000_000 - t(0).micros() / 1_000_000,
+                )
+            })
+            .collect();
+        assert_eq!(edges, vec![(0, 900), (900, 2700), (2700, 3600)]);
+        // Half the seconds of the first bin's run belong to it, and the shares of each bin stay whole.
+        assert!(s.iter().all(|x| (x.share() - 1.0).abs() < 1e-9));
+    }
+
+    /// TL-AGG: the hover breakdown names the glossary's resources, then the states, with a no-break space before %.
+    #[test]
+    fn the_breakdown_lists_shares_in_glossary_names() {
+        let r = reply(vec![
+            run(0, 186, LabelState::Limited, Some("GPU")),
+            run(186, 261, LabelState::Limited, Some("CPU_ALL")),
+            run(261, 300, LabelState::Unconstrained, None),
+        ]);
+        let s = strips(&r, 300, &crate::ui::tz::TimeZone::utc());
+        assert_eq!(
+            strip_lines(&s[0], &FormatProfile::en_us(), &DeviceNames::default()),
+            [
+                "Limited by: GPU 62\u{a0}%, CPU (all cores) 25\u{a0}%",
+                "Not limited: 13\u{a0}%"
+            ]
+        );
+    }
+
+    /// A reply of 15 minutes with mixed workloads and two gaps: bin 0 (0-300 s) is 80 % workload 2 and 20 % workload
+    /// 3, bin 1 (300-600 s) 120 s without a workload, 60 s of workload 3 and 120 s not recorded, bin 2 (600-900 s)
+    /// 60 s of workload 2 and 240 s not recorded.
+    fn mixed() -> TimelineReply {
+        let with = |mut r: TimelineRun, w: Option<u8>| {
+            r.workload = w;
+            r
+        };
+        let mut r = reply(vec![
+            with(run(0, 240, LabelState::Limited, Some("GPU")), Some(2)),
+            with(run(240, 300, LabelState::Limited, Some("CPU_ALL")), Some(3)),
+            with(run(300, 420, LabelState::Idle, None), None),
+            with(run(420, 480, LabelState::Limited, Some("CPU_ALL")), Some(3)),
+            with(run(600, 660, LabelState::Limited, Some("GPU")), Some(2)),
+        ]);
+        r.to = t(900);
+        r
+    }
+
+    fn lanes_of(r: &TimelineReply, bin_s: i64) -> Vec<Lane> {
+        let c = Colours::from_visuals(&crate::ui::visuals(egui::Theme::Dark));
+        let strips = if bin_s > 1 {
+            strips(r, bin_s, &crate::ui::tz::TimeZone::utc())
+        } else {
+            Vec::new()
+        };
+        build_lanes(r, &TimelineState::default(), &c, &strips)
+    }
+
+    fn spans(lane: &Lane) -> Vec<(i64, i64)> {
+        lane.segments
+            .iter()
+            .map(|s| {
+                (
+                    (s.from - t(0).micros()) / 1_000_000,
+                    (s.to - t(0).micros()) / 1_000_000,
+                )
+            })
+            .collect()
+    }
+
+    /// TL-AGG: at 5 min the workload lane shows the workload with the most seconds of each bin (none where "no
+    /// workload" leads), and the not-recorded lane the bins that are mostly not recorded.
+    #[test]
+    fn every_lane_is_aggregated_into_bins() {
+        let lanes = lanes_of(&mixed(), 300);
+        let names: Vec<&str> = lanes.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Workload", "Limited by", "Not recorded"]);
+        assert_eq!(spans(&lanes[0]), [(0, 300), (600, 900)]);
+        assert_eq!(lanes[0].segments[0].text, Some(workload_text(Some(2))));
+        assert_eq!(spans(&lanes[1]), [(0, 300), (300, 600), (600, 900)]);
+        assert_eq!(spans(&lanes[2]), [(600, 900)]);
+    }
+
+    /// TL-AGG: the workload shares and the share not recorded of each bin, for the hover.
+    #[test]
+    fn the_bins_give_the_shares_of_the_workloads_and_of_the_unrecorded_seconds() {
+        let s = strips(&mixed(), 300, &crate::ui::tz::TimeZone::utc());
+        let p = FormatProfile::en_us();
+        assert_eq!(
+            workload_lines(&s[0], &p),
+            [format!(
+                "Workload: {} 80\u{a0}%, {} 20\u{a0}%",
+                workload_text(Some(2)),
+                workload_text(Some(3))
+            )]
+        );
+        assert_eq!(
+            workload_lines(&s[1], &p),
+            [format!(
+                "Workload: No workload 67\u{a0}%, {} 33\u{a0}%",
+                workload_text(Some(3))
+            )]
+        );
+        let unrecorded: Vec<u32> = s
+            .iter()
+            .map(|x| (100.0 * x.unrecorded_share()).round() as u32)
+            .collect();
+        assert_eq!(unrecorded, [0, 40, 80]);
+        assert_eq!(
+            s.iter().map(Strip::mostly_unrecorded).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+    }
+
+    /// TL-AGG: equal seconds go to the workload filter's order, "No workload" last.
+    #[test]
+    fn a_workload_tie_goes_to_the_filters_order_and_no_workload_comes_last() {
+        let with = |from: i64, w: Option<u8>| {
+            let mut r = run(from, from + 100, LabelState::Idle, None);
+            r.workload = w;
+            r
+        };
+        let mut r = reply(vec![with(0, None), with(100, Some(3)), with(200, Some(2))]);
+        r.to = t(300);
+        let s = strips(&r, 300, &crate::ui::tz::TimeZone::utc());
+        let order: Vec<Option<u8>> = s[0].workloads.iter().map(|(w, _)| *w).collect();
+        assert_eq!(order, [Some(2), Some(3), None]);
+    }
+
+    /// DETAILS-TOGGLE: on and off differ in fill, and the strong text keeps the contrast floor on both fills in the
+    /// dark and the light theme.
+    #[test]
+    fn the_details_toggle_differs_on_and_off_and_keeps_its_contrast() {
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let v = crate::ui::visuals(theme);
+            let (on, off) = (details_look(&v, true), details_look(&v, false));
+            assert_eq!(on.fill, v.selection.bg_fill, "{theme:?}");
+            assert_ne!(on.fill, off.fill, "{theme:?}");
+            for look in [on, off] {
+                let ratio = crate::ui::contrast(look.text, look.fill);
+                assert!(ratio >= crate::ui::MIN_CONTRAST, "{theme:?}: {ratio:.2}:1");
+            }
+        }
+    }
+
+    /// TL-AGG: "Per second" keeps the exact runs on every lane, the gaps between them in the not-recorded lane.
+    #[test]
+    fn per_second_keeps_the_exact_runs_on_every_lane() {
+        let lanes = lanes_of(&mixed(), 1);
+        assert_eq!(
+            spans(&lanes[0]),
+            [(0, 240), (240, 300), (420, 480), (600, 660)]
+        );
+        assert_eq!(spans(&lanes[1]).len(), 5);
+        assert_eq!(spans(&lanes[2]), [(480, 600), (660, 900)]);
+    }
+
+    /// TL-AGG: "Per second" is the default up to 6 h and falls back to 1 min beyond, keeping the choice.
+    #[test]
+    fn per_second_is_the_default_up_to_6_h_and_falls_back_to_one_minute() {
+        let mut state = TimelineState::default();
+        assert_eq!(state.strip_size(), StripSize::Second);
+        state.choose(Span::Day1);
+        assert_eq!(state.strip_size(), StripSize::Min1);
+        state.strip = Some(StripSize::Second);
+        assert_eq!(state.strip_size(), StripSize::Min1);
+        assert_eq!(state.per(), TimelinePer::Minute);
+        state.choose(Span::Hour1);
+        assert_eq!(state.strip_size(), StripSize::Second);
+        state.strip = Some(StripSize::Min30);
+        assert_eq!(state.per(), TimelinePer::Minute);
+    }
+
+    /// LUI-40: the steps are History's (half the range, twice it), a range is never longer than the collector
+    /// answers, "Now" follows live data again, and "Back" returns to the preset.
+    #[test]
+    fn steps_follow_historys_and_stay_within_31_days() {
+        let now = t(100 * 86_400);
+        let mut s = TimelineState::default();
+        s.choose(Span::Day30);
+        assert!(!s.follow, "30 days does not follow");
+        s.step(Step::ZoomOut, now);
+        let (from, to) = s.range_at(now);
+        assert!(to.micros_since(from) <= MAX_RANGE_S * SECOND_US);
+        assert_eq!(s.per(), TimelinePer::Minute);
+        s.back();
+        assert_eq!((s.span, s.view), (Span::Day30, None));
+        s.choose(Span::Hour1);
+        assert!(s.follow);
+        s.step(Step::Earlier, now);
+        assert!(!s.follow);
+        assert_eq!(s.range_at(now).1, t(100 * 86_400 - 1800));
+        s.step(Step::Now, now);
+        assert!(s.follow);
+        assert_eq!(s.range_at(t(100 * 86_400 + 60)).1, t(100 * 86_400 + 60));
+    }
+
+    /// LUI-07: two GPUs are not two lanes named "GPU"; a lone GPU keeps the short name.
+    #[test]
+    fn lanes_of_two_gpus_name_their_instance() {
+        let codes = |c: &[&str]| c.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            lane_names(&codes(&["CPU_ALL", "GPU 1002:13C0", "GPU 1002:7550"])),
+            [
+                resource_text("CPU_ALL", &DeviceNames::default()).0,
+                "GPU 1002:13C0".to_owned(),
+                "GPU 1002:7550".to_owned()
+            ]
+        );
+        assert_eq!(lane_names(&codes(&["GPU 1002:7550"])), ["GPU"]);
+    }
+
+    /// LUI-07: with the inventory, a GPU lane reads the GPU's name, as Advice and Compare name it; a GPU the
+    /// inventory does not name keeps the short name.
+    #[test]
+    fn gpu_lanes_read_the_gpu_name_from_the_inventory() {
+        let devices = DeviceNames::from_items([
+            ("gpu.0.device", "1002:7550"),
+            ("gpu.0.name", "AMD Radeon RX 9070"),
+        ]);
+        let codes = |c: &[&str]| c.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            lane_names_with(&codes(&["GPU 1002:7550", "GPU 10DE:2684"]), &devices),
+            ["GPU AMD Radeon RX 9070", "GPU"]
+        );
+    }
+
+    /// LD-08: a disk lane the inventory names with its letters is labelled by its letters and medium, not by its
+    /// model, which the lane column cut ("Disk D: WDC WD80EAZZ…"); a disk without letters, or two disks with one
+    /// label, keep their full names; other lanes keep theirs.
+    #[test]
+    fn disk_lanes_are_labelled_by_their_letters_and_medium() {
+        let codes = |c: &[&str]| c.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let devices = DeviceNames::from_items([
+            ("disk.0.model", "WDC WD80EAZZ-00BKLB0"),
+            ("disk.0.class", "hdd"),
+            ("disk.0.volumes", "D:"),
+            ("disk.1.model", "WD_BLACK SN850X 4000GB"),
+            ("disk.1.class", "nvme"),
+            ("disk.2.model", "Blank HDD"),
+            ("disk.2.class", "hdd"),
+        ]);
+        assert_eq!(
+            lane_labels_with(
+                &codes(&[
+                    "DISK WDC WD80EAZZ-00BKLB0",
+                    "DISK WD_BLACK SN850X 4000GB",
+                    "CPU_ALL"
+                ]),
+                &devices
+            ),
+            [
+                "Disk D: (HDD)",
+                "Disk WD_BLACK SN850X 4000GB (NVMe)",
+                "CPU (all cores)"
+            ]
+        );
+        let twins = DeviceNames::from_items([
+            ("disk.0.model", "Data A"),
+            ("disk.0.volumes", "E:"),
+            ("disk.1.model", "Data B"),
+            ("disk.1.volumes", "E:"),
+        ]);
+        assert_eq!(
+            lane_labels_with(&codes(&["DISK Data A", "DISK Data B"]), &twins),
+            ["Disk E: Data A", "Disk E: Data B"]
+        );
+    }
+
+    #[test]
+    fn ranges_up_to_6_h_are_asked_per_second() {
+        assert_eq!(Span::Hour6.per(), TimelinePer::Second);
+        assert_eq!(Span::Day1.per(), TimelinePer::Minute);
+        // The longest preset stays within the collector's 31 days per minute.
+        assert!(Span::Day30.seconds() <= 31 * 86_400);
+    }
+
+    #[test]
+    fn states_and_resources_use_the_glossary() {
+        let limited = run(0, 10, LabelState::Limited, Some("GPU 1002:7550"));
+        assert_eq!(state_text(&limited, &DeviceNames::default()), "GPU limited");
+        let mut capped = run(0, 10, LabelState::Capped, None);
+        capped.reason = Name::cut("CAPPED_VSYNC");
+        assert_eq!(
+            state_text(&capped, &DeviceNames::default()),
+            "Capped (vsync)"
+        );
+        // LUI-39: one name on the lanes and in the lists.
+        let one_thread = glossary::resource(perfy_analyze::score::ResourceKind::Cpu1T);
+        assert_eq!(
+            lane_name("CPU_1T"),
+            (one_thread.to_owned(), format!("{one_thread} (CPU_1T)"))
+        );
+        assert_eq!(
+            lane_name("CPU_ALL").0,
+            resource_text("CPU_ALL", &DeviceNames::default()).0,
+            "the lane is named as the lists name it"
+        );
+        assert_eq!(lane_name("GPU 1002:7550").0, "GPU");
+        assert_eq!(workload_text(None), "No workload");
+    }
+
+    /// LUI-33: "High 80 %" after "CPU (single thread) limited" read as a load, and "top Mygame3.exe 41 %" did
+    /// not say of what: the confidence and the shares are named.
+    #[test]
+    fn confidence_and_shares_say_what_they_measure() {
+        let p = FormatProfile::user_custom();
+        assert_eq!(
+            confidence_text(Some(0.8), &p).as_deref(),
+            Some("high confidence (80\u{a0}%)")
+        );
+        assert_eq!(confidence_text(None, &p), None);
+        assert_eq!(top_noun("CPU_ALL"), "CPU time");
+        assert_eq!(top_noun("GPU 1002:7550"), "GPU use");
+        assert_eq!(top_noun("DISK nvme0"), "disk I/O");
+        assert_eq!(top_noun("CPU_1T"), "busiest thread");
+    }
+
+    /// LUI-58: spans take an en dash, and a one-second run is one time, not "21:30:26-21:30:26".
+    #[test]
+    fn spans_take_an_en_dash_and_one_second_is_one_time() {
+        let p = FormatProfile::user_custom();
+        assert_eq!(
+            span_text(&p, t(0), t(60), false),
+            format!("{}\u{2013}{}", p.time(t(0)), p.time(t(59)))
+        );
+        assert_eq!(span_text(&p, t(0), t(1), false), p.time(t(0)));
+    }
+
+    /// LUI-59: a build hash in an image name is cut, a short hexadecimal word is kept.
+    #[test]
+    fn image_names_cut_long_hexadecimal_runs() {
+        assert_eq!(
+            image_name("perfy_store-e25bb0d3e6602fa1.exe"),
+            "perfy_store-e25bb0d3\u{2026}.exe"
+        );
+        assert_eq!(
+            image_name("ToolSetup-stable-5e0c71b2f84a96d3c07e1b5a2d9f38c64e17a0b9.tmp"),
+            "ToolSetup-stable-5e0c71b2\u{2026}.tmp"
+        );
+        assert_eq!(image_name("Mygame3.exe"), "Mygame3.exe");
+        assert_eq!(image_name("deadbeefcafe.exe"), "deadbeefcafe.exe");
+    }
+
+    /// LUI-57: an hour from 21:30:26 is marked on round local times, every 10 minutes from 21:40 to 22:30, so the
+    /// last part of the range has a mark too.
+    #[test]
+    fn ticks_fall_on_round_times_up_to_the_end() {
+        let p = FormatProfile::user_custom();
+        // A range starting 26 s after a whole minute.
+        let from = Timestamp::from_secs(1_791_576_626);
+        let to = Timestamp::from_secs(from.micros() / SECOND_US + 3600);
+        let marks = ticks(&p, (from, to), 900.0);
+        assert!(marks.len() >= 4, "{marks:?}");
+        let local_s = |t: i64| p.zone.to_local_us(t) / SECOND_US;
+        let step = local_s(marks[1].0) - local_s(marks[0].0);
+        assert!(step % 300 == 0, "a round step: {step} s");
+        for (t, label) in &marks {
+            assert_eq!(local_s(*t) % step, 0, "{label} on a multiple of the step");
+            assert!(!label.ends_with(":26"), "{label}");
+        }
+        let last = marks.last().expect("marks").0;
+        assert!(
+            to.micros() - last <= step * SECOND_US,
+            "a mark in the last step"
+        );
+    }
+
+    /// LUI-37: each tag of the period has its own lane, named in words, its seconds merged into spans.
+    #[test]
+    fn each_tag_has_a_lane_of_merged_spans() {
+        let mut a = run(0, 10, LabelState::Limited, Some("CPU_1T"));
+        a.tags = vec![
+            Name::cut("bg_spinner").expect("tag"),
+            Name::cut("paging").expect("tag"),
+        ];
+        let mut b = run(10, 20, LabelState::Limited, Some("CPU_1T"));
+        b.tags = vec![Name::cut("paging").expect("tag")];
+        let r = reply(vec![a, b, run(20, 30, LabelState::Idle, None)]);
+        assert_eq!(tag_codes(&r), ["bg_spinner", "paging"]);
+        let c = Colours::from_visuals(&crate::ui::visuals(egui::Theme::Dark));
+        let lanes = build_lanes(&r, &TimelineState::with_details(true), &c, &[]);
+        let paging = lanes
+            .iter()
+            .find(|l| l.name == "Hard page faults")
+            .expect("the paging lane");
+        assert_eq!(paging.segments.len(), 1, "two adjacent runs, one span");
+        assert_eq!(
+            (paging.segments[0].from, paging.segments[0].to),
+            (t(0).micros(), t(20).micros())
+        );
+        assert!(
+            lanes
+                .iter()
+                .any(|l| l.name == "Background thread at full load")
+        );
+        assert_eq!(tag_name("unknown_tag", &CpuFacts::default()), "unknown tag");
+    }
+
+    /// LUI-41: the trace's UTC times read in local time.
+    #[test]
+    fn trace_times_read_in_local_time() {
+        let p = FormatProfile::user_custom();
+        let at = Timestamp::from_secs(1_791_072_150);
+        assert_eq!(iso_utc("2026-10-04T00:02:30Z"), Some(at));
+        assert_eq!(
+            trace_local(
+                "explain 2026-10-04T00:02:30Z (recomputed since 2026-10-03T23:57:30Z; 150 s of warm-up)",
+                &p
+            ),
+            format!(
+                "explain {} (recomputed since {}; 150 s of warm-up)",
+                p.date_time(at),
+                p.date_time(Timestamp::from_secs(1_791_071_850))
+            )
+        );
+        assert_eq!(
+            trace_local("second 1791072150 s UTC", &p),
+            format!("second {}", p.date_time(at))
+        );
+        assert_eq!(
+            trace_local("state LIMITED, GPU[0] = 1002:7550", &p),
+            "state LIMITED, GPU[0] = 1002:7550"
+        );
+    }
+
+    #[test]
+    fn the_period_gives_workload_shares_and_counts_gaps() {
+        let p = FormatProfile::user_custom();
+        let mut idle = run(0, 60, LabelState::Idle, None);
+        idle.workload = None;
+        let r = reply(vec![
+            idle,
+            run(60, 64, LabelState::Unconstrained, None),
+            run(64, 180, LabelState::Limited, Some("CPU_ALL")),
+        ]);
+        let lines = period_lines(&period_block(&r, &p, &DeviceNames::default()));
+        assert_eq!(
+            lines[1..],
+            [
+                "Compiling \u{b7} 2\u{a0}min\u{a0}00\u{a0}s (67\u{a0}%)",
+                "Limited by CPU (all cores) \u{b7} 97\u{a0}%",
+                "Not limited \u{b7} 3\u{a0}%",
+                "No workload \u{b7} 1\u{a0}min\u{a0}00\u{a0}s (33\u{a0}%)",
+                "Not limited (idle) \u{b7} 100\u{a0}%",
+                "0 episodes \u{b7} Not recorded: 1 gap (1\u{a0}min\u{a0}00\u{a0}s)",
+            ]
+        );
+        // LUI-39: a share that rounds to 0 % is left out (1 s of 300).
+        let mut long = run(0, 299, LabelState::Limited, Some("CPU_ALL"));
+        long.workload = Some(2);
+        let mut short = run(299, 300, LabelState::Unconstrained, None);
+        short.workload = Some(2);
+        let block = period_block(&reply(vec![long, short]), &p, &DeviceNames::default());
+        assert_eq!(block.workloads[0].rows.len(), 1, "{block:?}");
+        assert_eq!(gap_count(&reply(Vec::new())), 1);
+    }
+
+    #[test]
+    fn the_cursor_moves_by_run_and_by_episode() {
+        let starts = [t(0), t(60), t(120)];
+        assert_eq!(next_start(&starts, None, true), Some(t(0)));
+        assert_eq!(next_start(&starts, None, false), Some(t(120)));
+        assert_eq!(next_start(&starts, Some(t(30)), true), Some(t(60)));
+        assert_eq!(next_start(&starts, Some(t(60)), false), Some(t(0)));
+        assert_eq!(next_start(&starts, Some(t(120)), true), None);
+    }
+
+    #[test]
+    fn resource_lanes_list_on_resources_in_resource_order() {
+        let mut gpu = run(0, 10, LabelState::Limited, Some("GPU 1002:7550"));
+        gpu.also_on = vec![Name::cut("VRAM 1002:7550").expect("name")];
+        let r = reply(vec![gpu, run(10, 20, LabelState::Limited, Some("CPU_ALL"))]);
+        assert_eq!(
+            resource_lanes(&r, false, &DeviceNames::default()),
+            ["CPU_ALL", "GPU 1002:7550", "VRAM 1002:7550"]
+        );
+        let all = resource_lanes(&r, true, &DeviceNames::default());
+        assert_eq!(all.len(), 9, "{all:?}");
+        assert_eq!(all[1], "CPU_1T");
+    }
+
+    /// LUI-32: the resource lanes drew the load heat map at fixed levels (95, 60, 8 %), so they read as load. They
+    /// draw a role: solid while the resource is the dominant limiter (the limiter lane's fill), light while it is
+    /// on, nothing while it is off.
+    /// AI.4 (AI-D2): the AI phase lane names the phase of each AI run from its tags, merges adjacent seconds of one
+    /// phase, and is absent while the period holds no AI second; the lane is there with and without details.
+    #[test]
+    fn the_ai_phase_lane_follows_the_tags_of_the_ai_runs() {
+        let ai = |from, to, tags: &[&str]| {
+            let mut r = run(from, to, LabelState::Limited, Some("GPU 1002:7550"));
+            r.workload = Some(AI_WORKLOAD);
+            r.tags = tags.iter().filter_map(|t| Name::cut(t)).collect();
+            r
+        };
+        let c = Colours::from_visuals(&crate::ui::visuals(egui::Theme::Dark));
+        let r = reply(vec![
+            run(0, 10, LabelState::Idle, None),
+            ai(10, 20, &["prefill"]),
+            ai(20, 30, &["generate", "vram_bw"]),
+            ai(30, 40, &["generate"]),
+            ai(40, 60, &[]),
+        ]);
+        for details in [false, true] {
+            let state = TimelineState {
+                details,
+                ..TimelineState::default()
+            };
+            let lanes = build_lanes(&r, &state, &c, &[]);
+            let names: Vec<&str> = lanes.iter().map(|l| l.name.as_str()).collect();
+            assert_eq!(
+                &names[..3],
+                ["Workload", "Limited by", "AI phase"],
+                "{names:?}"
+            );
+            let lane = &lanes[2];
+            let phases: Vec<(i64, i64, String)> = lane
+                .segments
+                .iter()
+                .map(|s| {
+                    (
+                        s.from / SECOND_US,
+                        s.to / SECOND_US,
+                        s.text.clone().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            let at = |s: i64| t(s).micros() / SECOND_US;
+            assert_eq!(
+                phases,
+                [
+                    (at(10), at(20), "Prompt processing".to_owned()),
+                    (at(20), at(40), "Token generation".to_owned()),
+                    (at(40), at(60), "Between replies".to_owned()),
+                ]
+            );
+        }
+        let plain = reply(vec![run(0, 10, LabelState::Idle, None)]);
+        let lanes = build_lanes(&plain, &TimelineState::default(), &c, &[]);
+        assert!(lanes.iter().all(|l| l.name != "AI phase"));
+    }
+
+    /// CP2-11 G1: a parked group reads "CCD parked" on a CPU with CCDs and without CPU facts (an old snapshot),
+    /// "cores parked" on Intel and on a one-group AMD part; it read "CCD parked" on every CPU.
+    #[test]
+    fn a_parked_group_is_worded_by_the_cpu() {
+        let facts = |items: &[(&str, &str)]| CpuFacts::from_items(items.iter().copied());
+        let cases = [
+            (CpuFacts::default(), "CCD parked"),
+            (
+                facts(&[
+                    ("cpu.vendor", "AuthenticAMD"),
+                    ("cpu.pkg0.ccd0.kind", "ccd"),
+                ]),
+                "CCD parked",
+            ),
+            (
+                facts(&[
+                    ("cpu.vendor", "GenuineIntel"),
+                    ("cpu.pkg0.ccd0.kind", "p_cores"),
+                ]),
+                "cores parked",
+            ),
+            (facts(&[("cpu.vendor", "GenuineIntel")]), "cores parked"),
+            (
+                facts(&[
+                    ("cpu.vendor", "AuthenticAMD"),
+                    ("cpu.pkg0.ccd0.kind", "cores"),
+                ]),
+                "cores parked",
+            ),
+        ];
+        for (cpu, words) in cases {
+            assert_eq!(tag_name("parked_ccd", &cpu), words, "{cpu:?}");
+        }
+    }
+
+    /// DEC-172: the workload filter lists every workload code once, Rendering after Compiling.
+    #[test]
+    fn the_workload_filter_lists_every_workload_once() {
+        let mut codes = WORKLOAD_FILTER.to_vec();
+        assert_eq!(&codes[..3], [2, 3, 8]);
+        codes.sort_unstable();
+        assert_eq!(
+            codes,
+            (1..=perfy_wire::timeline::MAX_WORKLOAD).collect::<Vec<u8>>()
+        );
+        assert_eq!(workload_text(Some(8)), "Rendering");
+    }
+
+    /// Every tag code has words of its own in the Timeline (the AI codes were missing: "kv growth").
+    #[test]
+    fn every_tag_code_has_words_in_the_timeline() {
+        for tag in perfy_analyze::label::Tag::all() {
+            let code = tag.name();
+            if code == "stutter" {
+                continue; // the words are the code
+            }
+            assert_ne!(
+                tag_name(code, &CpuFacts::default()),
+                code.replace('_', " "),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn resource_lanes_draw_dominant_on_and_off_as_roles() {
+        let mut gpu = run(0, 10, LabelState::Limited, Some("GPU 1002:7550"));
+        gpu.also_on = vec![Name::cut("VRAM 1002:7550").expect("name")];
+        let r = reply(vec![gpu, run(10, 20, LabelState::Idle, None)]);
+        let state = TimelineState {
+            shade: false,
+            details: true,
+            ..TimelineState::default()
+        };
+        let c = Colours::from_visuals(&crate::ui::visuals(egui::Theme::Dark));
+        let lanes = build_lanes(&r, &state, &c, &[]);
+        let segments = |lane: &str| {
+            lanes
+                .iter()
+                .find(|l| l.name == lane)
+                .map(|l| l.segments.clone())
+                .expect("lane")
+        };
+        let gpu = segments("GPU");
+        assert_eq!(gpu.len(), 1, "off: no segment");
+        let (dominant, on) = (c.resource("GPU 1002:7550"), c.resource("VRAM 1002:7550"));
+        assert_eq!(gpu[0].fill, Fill::Solid(dominant), "dominant");
+        assert_eq!(
+            segments("VRAM")[0].fill,
+            Fill::Solid(on.gamma_multiply(ON_OPACITY)),
+            "on"
+        );
+        let names: Vec<String> = resource_lanes(&r, false, &DeviceNames::default())
+            .iter()
+            .map(|n| lane_name(n).0)
+            .collect();
+        for l in lanes.iter().filter(|l| names.contains(&l.name)) {
+            for s in &l.segments {
+                assert!(
+                    [
+                        Fill::Solid(dominant),
+                        Fill::Solid(on.gamma_multiply(ON_OPACITY))
+                    ]
+                    .contains(&s.fill),
+                    "{}: {:?} is not a role fill",
+                    l.name,
+                    s.fill
+                );
+            }
+        }
+    }
+
+    /// DEC-130: the Limited by lane and the resource lanes are coloured by resource family, two shades of one hue
+    /// for the two resources of a family; LC-17: the workload lane gives each workload its own muted colour, with the
+    /// name in the bar.
+    #[test]
+    fn lane_colours_follow_the_resource_family() {
+        let codes = [
+            "CPU_ALL",
+            "CPU_1T",
+            "GPU 1002:7550",
+            "VRAM 1002:7550",
+            "MEM",
+            "COMMIT",
+            "DISK nvme0",
+            "NET eth0",
+        ];
+        let mut runs = Vec::new();
+        for (i, code) in codes.iter().enumerate() {
+            let at = i as i64 * 2;
+            let mut r = run(at, at + 2, LabelState::Limited, Some(code));
+            r.workload = Some(1 + (i as u8 % 3));
+            runs.push(r);
+        }
+        let r = TimelineReply {
+            to: t(40),
+            ..reply(runs)
+        };
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let dark = theme == egui::Theme::Dark;
+            let state = TimelineState {
+                shade: false,
+                ..TimelineState::default()
+            };
+            let c = Colours::from_visuals(&crate::ui::visuals(theme));
+            let lanes = build_lanes(&r, &state, &c, &[]);
+            let fills = |lane: &str| -> Vec<Fill> {
+                lanes
+                    .iter()
+                    .find(|l| l.name == lane)
+                    .expect("lane")
+                    .segments
+                    .iter()
+                    .map(|s| s.fill)
+                    .collect()
+            };
+            use palette::Family::{Cpu, Disk, Gpu, Memory, Network};
+            let expected: Vec<Fill> = [
+                (Cpu, false),
+                (Cpu, true),
+                (Gpu, false),
+                (Gpu, true),
+                (Memory, false),
+                (Memory, true),
+                (Disk, false),
+                (Network, false),
+            ]
+            .iter()
+            .map(|(f, second)| Fill::Solid(f.colour(*second, dark)))
+            .collect();
+            assert_eq!(fills("Limited by"), expected, "{theme:?}");
+            // LC-17: each workload its own colour, none a resource's.
+            let workloads = fills("Workload");
+            let own: Vec<Fill> = r
+                .runs
+                .iter()
+                .filter_map(|r| r.workload)
+                .map(|w| Fill::Solid(palette::workload(w, dark).expect("a workload colour")))
+                .collect();
+            assert_eq!(workloads, own, "{theme:?}");
+            assert!(
+                workloads[0] != workloads[1] && workloads[1] != workloads[2],
+                "{theme:?}"
+            );
+            assert!(workloads.iter().all(|w| !expected.contains(w)), "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_to_an_older_request_is_ignored() {
+        let mut s = TimelineState {
+            pending: Some(2),
+            explain_pending: Some((5, t(10))),
+            ..TimelineState::default()
+        };
+        assert!(!s.accept(1, Ok(reply(Vec::new()))));
+        assert!(s.accept(2, Ok(reply(Vec::new()))));
+        assert!(!s.accept_explain(4, Err(SourceError::new(ErrorKind::Server, "x"))));
+        assert!(s.accept_explain(
+            5,
+            Err(SourceError::new(
+                ErrorKind::Server,
+                "server error BadRequest: no stored data at 2026-08-01T00:00:00Z (raw data is kept 30 days)"
+            ))
+        ));
+        assert_eq!(s.explain, Some(ExplainView::Expired(t(10))));
+    }
+    /// What the collector does to a range before it checks the limit (`timeline_wire::timeline`): `from` is floored
+    /// and `to` ceiled to whole units (seconds or minutes), and the widened range must not exceed the limit.
+    fn collector_accepts(range: (Timestamp, Timestamp), per: TimelinePer) -> bool {
+        let (unit, max_s) = match per {
+            TimelinePer::Second => (SECOND_US, PER_SECOND_MAX_S),
+            TimelinePer::Minute => (60 * SECOND_US, MAX_RANGE_S),
+        };
+        let from = range.0.micros().div_euclid(unit) * unit;
+        let to = -((-range.1.micros()).div_euclid(unit)) * unit;
+        to - from <= max_s * SECOND_US
+    }
+
+    /// BC-602 (TL-31D): the range sent to the service is within its limit after the service rounds it out to whole
+    /// minutes, whatever second of the minute `now` is: the longest preset, and the steps that stop at 31 days (a
+    /// 31-day range at 12:00:17 is 31 days and 60 seconds once widened).
+    #[test]
+    fn the_requested_range_is_within_the_collectors_limit_at_every_second_of_the_minute() {
+        for second in 0..60 {
+            let now = t(100 * 86_400 + second);
+            let mut cases: Vec<TimelineState> = Vec::new();
+            let mut longest = TimelineState::default();
+            longest.choose(Span::Day30);
+            cases.push(longest.clone());
+            for steps in [
+                &[Step::ZoomOut][..],
+                &[Step::ZoomOut, Step::ZoomOut],
+                &[Step::ZoomOut, Step::Earlier, Step::ZoomOut],
+                &[Step::ZoomOut, Step::Later],
+            ] {
+                let mut s = longest.clone();
+                for step in steps {
+                    s.step(*step, now);
+                }
+                cases.push(s);
+            }
+            for s in cases {
+                let (from, to) = s.request_range(now);
+                assert!(
+                    collector_accepts((from, to), s.per()),
+                    "at second {second}: {} s per {:?}",
+                    to.micros_since(from) / SECOND_US,
+                    s.per()
+                );
+            }
+        }
+    }
+    /// BC-602: for any range (including the extremes of the clock), the service range is accepted by the service's
+    /// rounding, keeps the end, only loses beginning, and is the range itself when that was accepted already.
+    #[test]
+    fn the_service_range_is_accepted_loses_only_its_beginning_and_never_panics() {
+        use perfy_testkit::check;
+        check("timeline-service-range", 4000, |rng, _| {
+            let per = if rng.chance(0.5) {
+                TimelinePer::Second
+            } else {
+                TimelinePer::Minute
+            };
+            let (from, span) = if rng.chance(0.2) {
+                (rng.edgy_i64(), rng.edgy_i64())
+            } else {
+                (
+                    rng.range_i64(0, 4_000_000_000_000_000),
+                    rng.range_i64(0, 40 * 86_400 * SECOND_US),
+                )
+            };
+            let to = from.saturating_add(span);
+            let (a, b) = (Timestamp::from_micros(from), Timestamp::from_micros(to));
+            let (f, e) = service_range((a, b), per);
+            if e != b {
+                return Err(format!("the end moved: {e:?} for {b:?}"));
+            }
+            if f < a && to >= from {
+                return Err(format!("the beginning moved earlier: {f:?} for {a:?}"));
+            }
+            if to >= from && from > i64::MIN / 2 && to < i64::MAX / 2 {
+                if !collector_accepts((f, e), per) {
+                    return Err(format!("refused: {f:?} to {e:?} per {per:?}"));
+                }
+                if collector_accepts((a, b), per) && (f, e) != (a, b) {
+                    return Err("an accepted range was changed".to_owned());
+                }
+            }
+            Ok(())
+        });
+    }
+}

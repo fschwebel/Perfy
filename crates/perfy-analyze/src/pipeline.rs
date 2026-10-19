@@ -1,0 +1,1516 @@
+//! The per-second pipeline (docs/design/analytics.md §8): idle gate, workload, scores, smoothing and
+//! hysteresis, causality, dominant or CAPPED/UNCONSTRAINED state, confidence, tags, attribution and episodes.
+//!
+//! [`classify`] is the pure offline entry point; [`Classifier`] is the same code driven one second at a time
+//! (the online classifier of M6b). Inputs must be in increasing tick order; a tick that does not follow the
+//! previous one by exactly one second is a gap: smoothing, hysteresis, run counters and open episode runs
+//! restart.
+//!
+//! IDLE seconds compute no label; for smoothing and episodes they count as raw S = 0 for every resource
+//! (an IDLE second is measured low load, not missing data).
+
+use crate::inventory::{ClassifierConfig, Inventory};
+use crate::label::{
+    CappedTest, Confidence, LabelReason, Mark, OnResource, SpinWindow, State, Tag, Tags,
+    capped_test, choose_dominant, confidence, frame_excluded, frame_verdict, spin_headroom,
+};
+use crate::score::{
+    self, FrameView, ONSET, PAGING_PAGES_PER_S, ResourceId, ResourceKind, SPILL_S, Score,
+    ScoreContext, TopThread, VramEvidence,
+};
+use crate::signals::{
+    DiskSignals, GpuSignals, NetSignals, ProcessKey, ProcessSample, SecondInput, finite, ratio,
+};
+use crate::tags::{TagInputs, TagState};
+use crate::workload::{Workload, WorkloadDecision, WorkloadTagger};
+use perfy_model::time::Timestamp;
+use std::collections::{BTreeMap, VecDeque};
+
+/// Smoothing window: S̃ = median of the last 5 raw S (§8 c).
+pub const SMOOTHING_WINDOW: usize = 5;
+/// OFF → ON when S̃ ≥ .6 for 3 consecutive samples; ON → OFF when S̃ < .4 for 5 (§8 c).
+pub const ON_SAMPLES: u32 = 3;
+pub const OFF_THRESHOLD: f64 = 0.4;
+pub const OFF_SAMPLES: u32 = 5;
+/// Episodes (§8 d): runs of raw S ≥ .4; shorter than 10 s is a transient; gaps ≤ 15 s merge; ≥ 60 s is
+/// sustained [MS].
+pub const EPISODE_RUN: f64 = 0.4;
+pub const EPISODE_MIN_SECONDS: i64 = 10;
+pub const EPISODE_MERGE_GAP_SECONDS: i64 = 15;
+pub const SUSTAINED_SECONDS: i64 = 60;
+/// Idle gate (§8 a).
+pub const IDLE_BUSY: f64 = 0.10;
+pub const IDLE_THREAD: f64 = 0.5;
+pub const IDLE_GPU: f64 = 0.15;
+pub const IDLE_FPS: f64 = 10.0;
+pub const IDLE_DISK_BUSY: f64 = 0.2;
+pub const IDLE_DISK_BYTES_PER_S: f64 = 50e6;
+pub const IDLE_NET: f64 = 0.1;
+/// Attribution (§10): top 8 processes per resource; episode lists keep processes at ≥ 5 %.
+pub const TOP_PROCESSES: usize = 8;
+pub const EPISODE_SHARE_MIN: f64 = 0.05;
+/// COMMIT causality (§8 e): the share of commit growth explained by GPU `Total Committed` or the VM.
+pub const COMMIT_CAUSE_SHARE: f64 = 0.5;
+/// Provisional default (§14 item 9): commit growth is measured over the last 60 s.
+pub const COMMIT_GROWTH_WINDOW_SECONDS: usize = 60;
+/// VRAM `s` baseline: the top GPU process's lowest non-local usage over its first 30 s (§5.3).
+pub const VRAM_BASELINE_SECONDS: i64 = 30;
+/// The top GPU process keeps its `s` baseline while it has no stored row for at most this long (BC-471) [P].
+pub const VRAM_ABSENT_KEEP_SECONDS: i64 = 60;
+
+const SECOND_US: i64 = 1_000_000;
+
+/// One process's share of a resource in one second.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessShare {
+    pub process: ProcessKey,
+    pub image: String,
+    pub share: f64,
+    /// CPU_1T only: the thread.
+    pub tid: Option<u32>,
+}
+
+/// Top processes of one resource in one second (§10).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResourceTop {
+    pub resource: ResourceId,
+    pub processes: Vec<ProcessShare>,
+    /// Share of everything outside the top list.
+    pub other: f64,
+}
+
+/// The label of one second (§11.1, before quantisation to the stored record).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TickLabel {
+    pub t: Timestamp,
+    pub state: State,
+    pub dominant: Option<ResourceId>,
+    /// Resources ON (the ON-mask), in resource order.
+    pub on: Vec<ResourceId>,
+    /// S̃ per resource, where known.
+    pub smoothed: Vec<(ResourceId, f64)>,
+    pub tags: Tags,
+    pub confidence: f64,
+    pub reason: Option<LabelReason>,
+    /// `None` for IDLE seconds.
+    pub workload: Option<Workload>,
+    /// H, when usable frame data exists.
+    pub headroom: Option<f64>,
+    /// Causality marks (§8 e).
+    pub marks: Vec<(ResourceId, Mark)>,
+    /// Top processes of the resources that are ON.
+    pub top: Vec<ResourceTop>,
+    /// The reference clock of the current CPU_ALL run, MHz (`label.clock.reference`): from the run's 11th second
+    /// while it lasts, `None` otherwise (`tags::EpisodeClock`, N3C-F01).
+    pub reference_mhz: Option<f64>,
+}
+
+impl TickLabel {
+    pub fn smoothed_of(&self, r: ResourceId) -> Option<f64> {
+        self.smoothed
+            .iter()
+            .find(|(id, _)| *id == r)
+            .map(|(_, s)| *s)
+    }
+
+    pub fn is_on(&self, r: ResourceId) -> bool {
+        self.on.contains(&r)
+    }
+
+    pub fn marked(&self, r: ResourceId, m: Mark) -> bool {
+        self.marks.contains(&(r, m))
+    }
+
+    pub fn top_of(&self, r: ResourceId) -> Option<&ResourceTop> {
+        self.top.iter().find(|t| t.resource == r)
+    }
+}
+
+/// A limiter episode (§8 d, §11.2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Episode {
+    pub resource: ResourceId,
+    pub start: Timestamp,
+    /// Exclusive: the tick after the last second.
+    pub end: Timestamp,
+    pub sustained: bool,
+    pub tags: Tags,
+    pub confidence: f64,
+    pub workload: Option<Workload>,
+    /// Images with ≥ 5 % of the resource over the episode, highest first.
+    pub top: Vec<ImageShare>,
+}
+
+/// Share of a resource used by the processes of one image name over an episode (§10).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageShare {
+    pub image: String,
+    pub share: f64,
+}
+
+impl Episode {
+    pub fn seconds(&self) -> i64 {
+        self.end.micros_since(self.start) / SECOND_US
+    }
+}
+
+/// Classifies a trace: per-second labels and episodes (§1).
+pub fn classify(
+    frames: &[SecondInput],
+    inventory: &Inventory,
+    cfg: &ClassifierConfig,
+) -> (Vec<TickLabel>, Vec<Episode>) {
+    let mut c = Classifier::new(inventory.clone(), cfg.clone());
+    let labels = frames.iter().map(|f| c.step(f)).collect();
+    (labels, c.finish())
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Track {
+    pub raw: VecDeque<Option<f64>>,
+    pub on: bool,
+    pub up: u32,
+    pub down: u32,
+}
+
+impl Track {
+    fn push(&mut self, raw: Option<f64>) -> Option<f64> {
+        self.raw.push_back(raw);
+        while self.raw.len() > SMOOTHING_WINDOW {
+            self.raw.pop_front();
+        }
+        let s = median(self.raw.iter().flatten().copied().collect());
+        match s {
+            None => {
+                self.on = false;
+                self.up = 0;
+                self.down = 0;
+            }
+            Some(s) => {
+                self.up = if s >= ONSET { self.up + 1 } else { 0 };
+                self.down = if s < OFF_THRESHOLD { self.down + 1 } else { 0 };
+                if !self.on && self.up >= ON_SAMPLES {
+                    self.on = true;
+                } else if self.on && self.down >= OFF_SAMPLES {
+                    self.on = false;
+                }
+            }
+        }
+        s
+    }
+}
+
+/// Median; the mean of the two middle values for an even count.
+pub fn median(mut v: Vec<f64>) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    let mid = n / 2;
+    if n % 2 == 1 {
+        v.get(mid).copied()
+    } else {
+        Some((v.get(mid - 1)? + v.get(mid)?) / 2.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VramTrack {
+    process: ProcessKey,
+    first_seen: Timestamp,
+    /// The last second in which the process had a stored row.
+    last_seen: Timestamp,
+    baseline: u64,
+    last_nonlocal: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Run {
+    start: i64,
+    last: i64,
+    had_on: bool,
+    conf_sum: f64,
+    seconds: u32,
+    tags: Tags,
+    workloads: BTreeMap<u8, u32>,
+    /// Consumption per image name (lower case): episode shares group processes by image, because a build
+    /// runs many short-lived `cl.exe` processes.
+    use_by: BTreeMap<String, (String, f64)>,
+    total: f64,
+}
+
+impl Run {
+    fn absorb(&mut self, other: Run) {
+        self.last = other.last;
+        self.had_on |= other.had_on;
+        self.conf_sum += other.conf_sum;
+        self.seconds += other.seconds;
+        self.tags = self.tags.union(other.tags);
+        for (w, n) in other.workloads {
+            *self.workloads.entry(w).or_default() += n;
+        }
+        for (k, (img, v)) in other.use_by {
+            self.use_by.entry(k).or_insert_with(|| (img, 0.0)).1 += v;
+        }
+        self.total += other.total;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct EpisodeTrack {
+    current: Option<Run>,
+    pending: Option<Run>,
+}
+
+/// What one second contributes to a resource's episode run.
+struct RunSample {
+    raw: Option<f64>,
+    on: bool,
+    confidence: f64,
+    tags: Tags,
+    workload: Option<Workload>,
+    use_by: Vec<(ProcessKey, String, f64)>,
+    /// Use by the processes outside the snapshot's list (counts in the total only).
+    other: f64,
+}
+
+/// Everything computed for one second; the public label is derived from it, Explain prints it.
+#[derive(Debug, Clone)]
+pub(crate) struct Detail {
+    pub gate: Vec<(String, bool)>,
+    pub active: bool,
+    pub workload: Option<WorkloadDecision>,
+    pub scores: Vec<Score>,
+    pub tracks: Vec<(ResourceId, Option<f64>, Option<f64>, Track)>,
+    pub capped: CappedTest,
+    pub quantised_override: Option<ResourceId>,
+    pub dominant_note: Vec<String>,
+    pub confidence: Option<Confidence>,
+    pub tag_notes: Vec<String>,
+    pub vr: bool,
+    pub frames_usable: bool,
+    /// The AI second (ai-inference.md §4), for seconds of the AI workload.
+    pub ai: Option<crate::ai::AiSecond>,
+}
+
+/// The classifier state across seconds.
+pub struct Classifier {
+    inv: Inventory,
+    cfg: ClassifierConfig,
+    resources: Vec<ResourceId>,
+    tracks: BTreeMap<ResourceId, Track>,
+    tagger: WorkloadTagger,
+    tag_state: TagState,
+    ai: crate::ai::AiState,
+    /// The MEM_BW rules of the current second (the AI phase and limiter read them).
+    mem_bw_rules: score::MemBwRules,
+    offload_secs: u32,
+    vram: BTreeMap<usize, VramTrack>,
+    prev_evicted: BTreeMap<usize, u64>,
+    commit_window: VecDeque<(Option<u64>, Option<u64>, Option<u64>)>,
+    /// The run of seconds the spin-waiting limiter rule reads (DEC-150).
+    spin: SpinWindow,
+    episodes: BTreeMap<ResourceId, EpisodeTrack>,
+    finished: Vec<Episode>,
+    transients: u32,
+    last_t: Option<Timestamp>,
+}
+
+impl Classifier {
+    pub fn new(inv: Inventory, cfg: ClassifierConfig) -> Classifier {
+        let resources = score::resources(&inv);
+        Classifier {
+            inv,
+            cfg,
+            resources,
+            tracks: BTreeMap::new(),
+            tagger: WorkloadTagger::new(),
+            tag_state: TagState::new(),
+            ai: crate::ai::AiState::new(),
+            mem_bw_rules: score::MemBwRules::default(),
+            offload_secs: 0,
+            vram: BTreeMap::new(),
+            prev_evicted: BTreeMap::new(),
+            commit_window: VecDeque::new(),
+            spin: SpinWindow::new(),
+            episodes: BTreeMap::new(),
+            finished: Vec::new(),
+            transients: 0,
+            last_t: None,
+        }
+    }
+
+    /// The inventory the classifier runs with.
+    pub fn inventory(&self) -> &Inventory {
+        &self.inv
+    }
+
+    /// Runs of raw S ≥ .4 that turned ON but lasted less than 10 s (§8 d).
+    pub fn transients(&self) -> u32 {
+        self.transients
+    }
+
+    /// Episodes finished so far (online use); `finish` returns the rest.
+    pub fn take_episodes(&mut self) -> Vec<Episode> {
+        std::mem::take(&mut self.finished)
+    }
+
+    /// The starts of the episode runs still open: a run under way, or one waiting for the merge gap (§8 d). The
+    /// relabel's replay goes on until those of its block have ended (analytics.md §11.3).
+    pub fn open_starts(&self) -> impl Iterator<Item = Timestamp> + '_ {
+        self.episodes
+            .values()
+            .flat_map(|e| e.current.iter().chain(e.pending.iter()))
+            .map(|r| Timestamp::from_micros(r.start))
+    }
+
+    /// Closes every open run and returns all remaining episodes, in start order.
+    pub fn finish(mut self) -> Vec<Episode> {
+        let resources: Vec<ResourceId> = self.episodes.keys().copied().collect();
+        for r in resources {
+            self.close_run(r);
+            if let Some(p) = self.episodes.get_mut(&r).and_then(|e| e.pending.take()) {
+                self.emit(r, p);
+            }
+        }
+        let mut out = self.finished;
+        out.sort_by_key(|e| (e.start, e.resource));
+        out
+    }
+
+    /// Classifies one second.
+    pub fn step(&mut self, input: &SecondInput) -> TickLabel {
+        self.step_detailed(input).0
+    }
+
+    fn handle_gap(&mut self, t: Timestamp) {
+        let gap = self
+            .last_t
+            .is_some_and(|last| t.micros_since(last) != SECOND_US);
+        if gap {
+            self.tracks.clear();
+            self.tagger.reset();
+            self.tag_state.reset();
+            self.ai.reset();
+            self.offload_secs = 0;
+            self.prev_evicted.clear();
+            self.commit_window.clear();
+            self.spin.reset();
+            let rs: Vec<ResourceId> = self.episodes.keys().copied().collect();
+            for r in rs {
+                self.close_run(r);
+            }
+        }
+        self.last_t = Some(t);
+    }
+
+    pub(crate) fn step_detailed(&mut self, input: &SecondInput) -> (TickLabel, Detail) {
+        self.handle_gap(input.t);
+        self.flush_pending(input.t);
+        let inv = self.inv.clone();
+        let no_vram: Vec<VramEvidence> = Vec::new();
+        let base_ctx = ScoreContext {
+            inv: &inv,
+            wan_bps: self.cfg.wan_bps,
+            workload: None,
+            frames: None,
+            frames_applicable: false,
+            vram: &no_vram,
+        };
+
+        // a) Idle gate.
+        let fg_top = score::top_thread(input, None);
+        let (active, gate) = idle_gate(input, &base_ctx, fg_top.as_ref());
+        self.update_commit_window(input);
+        if !active {
+            return self.idle_second(input, fg_top.as_ref(), gate);
+        }
+
+        // b) Workload.
+        let decision = self.tagger.tag(input, &inv, &self.cfg);
+        let vr = decision.workload == Workload::Vr;
+        let frames = if vr {
+            None
+        } else {
+            FrameView::from_input(input, &inv, Some(&decision))
+        };
+        let vram_ev = self.vram_evidence(input);
+        let ctx = ScoreContext {
+            inv: &inv,
+            wan_bps: self.cfg.wan_bps,
+            workload: Some(&decision),
+            frames,
+            frames_applicable: decision.workload == Workload::Game,
+            vram: &vram_ev,
+        };
+
+        // Raw scores.
+        let top = score::top_thread(input, Some(&decision));
+        let mut scores = self.raw_scores(input, &ctx);
+        let mut capped = capped_test(frames, inv.display);
+        // DEC-150: a limiter that spin-waits keeps the CPU busy for the whole frame; its headroom is the GPU's, and
+        // unknown (not the CPU's spin) when the GPU busy time is not measured (N3S-F01).
+        capped.spin = self.spin.step(frames, inv.display, &capped);
+        if capped.spin.is_some_and(|sp| !sp.excursion)
+            && let Some(fv) = frames.as_ref()
+        {
+            capped.headroom = spin_headroom(fv);
+        }
+        let mut quantised_override = None;
+        if capped.limited_gpu
+            && let Some(d) = inv.dgpu()
+        {
+            quantised_override = Some(ResourceId::gpu(d));
+        } else if capped.limited_cpu {
+            quantised_override = Some(if top.as_ref().is_some_and(|t| t.k <= 2) {
+                ResourceId::CPU_1T
+            } else {
+                ResourceId::CPU_ALL
+            });
+        }
+        if let Some(r) = quantised_override
+            && let Some(sc) = scores.iter_mut().find(|s| s.resource == r)
+        {
+            sc.s = Some(1.0);
+            sc.notes.push(format!(
+                "quantised but limited: F {:.2} ms = {} x T, S = 1 (vsync_quantised)",
+                capped.f.unwrap_or(0.0),
+                capped.n.unwrap_or(0)
+            ));
+        }
+
+        // c) Smoothing and hysteresis (MEM_BW: S̃ = raw, ON while a rule holds).
+        let mut tracks_out = Vec::new();
+        for sc in &scores {
+            let tr = self.tracks.entry(sc.resource).or_default();
+            let smoothed = if sc.resource.kind == ResourceKind::MemBw {
+                tr.raw.push_back(sc.s);
+                while tr.raw.len() > SMOOTHING_WINDOW {
+                    tr.raw.pop_front();
+                }
+                tr.on = sc.s == Some(1.0);
+                sc.s
+            } else {
+                tr.push(sc.s)
+            };
+            tracks_out.push((sc.resource, sc.s, smoothed, tr.clone()));
+        }
+        let smoothed_of = |r: ResourceId| {
+            tracks_out
+                .iter()
+                .find(|(id, ..)| *id == r)
+                .and_then(|(_, _, s, _)| *s)
+        };
+        let on: Vec<ResourceId> = tracks_out
+            .iter()
+            .filter(|(.., tr)| tr.on)
+            .map(|(r, ..)| *r)
+            .collect();
+
+        // e) Causality, and the frame verdict (§7.2, BC-311): when the second's frames show which side limits
+        // them, the other side never becomes the dominant (a render thread that spins while it waits for the
+        // GPU reads as a saturated thread).
+        let mut marks = self.causality(input, &on, &vram_ev);
+        if let Some(v) = frame_verdict(frames, &capped) {
+            for r in frame_excluded(v, inv.dgpu()) {
+                if on.contains(&r) {
+                    marks.push((r, Mark::Frames(v)));
+                }
+            }
+        }
+        let excluded = |r: ResourceId| marks.iter().any(|(id, m)| *id == r && m.excludes(&on));
+        let by_frames = |r: ResourceId| {
+            marks
+                .iter()
+                .any(|(id, m)| *id == r && matches!(m, Mark::Frames(_)))
+        };
+        let eligible: Vec<ResourceId> = on.iter().copied().filter(|r| !by_frames(*r)).collect();
+
+        // f) Dominant or CAPPED/UNCONSTRAINED; g) confidence.
+        let score_of = |r: ResourceId| scores.iter().find(|s| s.resource == r);
+        let second_best = |r: ResourceId| {
+            tracks_out
+                .iter()
+                .filter(|(id, _, s, _)| *id != r && s.is_some() && !excluded(*id))
+                .filter_map(|(_, _, s, _)| *s)
+                .reduce(f64::max)
+                .unwrap_or(0.0)
+        };
+        let conf_of = |r: ResourceId| {
+            let sc = score_of(r);
+            let cov = sc.map_or(0.0, |s| s.coverage.value());
+            let onsets = sc.map_or(0, |s| s.onsets);
+            let s_r = smoothed_of(r).unwrap_or(0.0);
+            confidence(
+                cov,
+                s_r - second_best(r),
+                onsets,
+                r.kind == ResourceKind::MemBw || vr,
+            )
+        };
+        let mut dominant_note = Vec::new();
+        let (state, dominant, mut reason, conf) = if eligible.is_empty() {
+            let max_s = tracks_out
+                .iter()
+                .filter_map(|(_, _, s, _)| *s)
+                .reduce(f64::max)
+                .unwrap_or(0.0);
+            let covs: Vec<f64> = scores
+                .iter()
+                .filter(|s| measured(input, s.resource))
+                .map(|s| s.coverage.value())
+                .collect();
+            let cov = covs.iter().sum::<f64>() / covs.len().max(1) as f64;
+            let conf = confidence(cov, ONSET - max_s, 2, vr);
+            let (state, reason) = if vr {
+                (State::Unconstrained, Some(LabelReason::VrNoFrames))
+            } else if capped.vsync {
+                (State::Capped, Some(LabelReason::CappedVsync))
+            } else if capped.app {
+                (State::Capped, Some(LabelReason::CappedApp))
+            } else if capped.spin.is_some_and(|sp| !sp.excursion) {
+                // An excursion second of the run is excluded from the CPU and the dGPU by its frame verdict but
+                // keeps its own state (N3S-F02).
+                (State::Capped, Some(LabelReason::CappedSpin))
+            } else {
+                (State::Unconstrained, None)
+            };
+            if on.is_empty() {
+                dominant_note.push(format!(
+                    "nothing on; highest S~ {max_s:.2}; mean coverage {cov:.2}"
+                ));
+            } else {
+                dominant_note.push(format!(
+                    "every resource that is on is excluded by frame timing; highest S~ {max_s:.2}; mean coverage {cov:.2}"
+                ));
+            }
+            (state, None, reason, conf)
+        } else {
+            let candidates: Vec<OnResource> = eligible
+                .iter()
+                .map(|&r| OnResource {
+                    resource: r,
+                    smoothed: smoothed_of(r).unwrap_or(0.0),
+                    excluded: excluded(r),
+                })
+                .collect();
+            match choose_dominant(&candidates) {
+                Some(choice) => {
+                    let mut reason = choice.reason;
+                    if quantised_override == Some(choice.dominant)
+                        && reason != LabelReason::Suppressed
+                    {
+                        reason = LabelReason::VsyncQuantised;
+                    }
+                    if !choice.tied_with.is_empty() {
+                        dominant_note.push(format!(
+                            "tie within {} with {}, resolved by the tie order",
+                            crate::label::TIE_WINDOW,
+                            choice
+                                .tied_with
+                                .iter()
+                                .map(|r| crate::explain::resource_text(*r))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    if !choice.excluded_higher.is_empty() {
+                        dominant_note.push(format!(
+                            "higher but excluded: {}",
+                            choice
+                                .excluded_higher
+                                .iter()
+                                .map(|r| crate::explain::resource_text(*r))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    let conf = conf_of(choice.dominant);
+                    (State::Limited, Some(choice.dominant), Some(reason), conf)
+                }
+                None => (
+                    State::Unconstrained,
+                    None,
+                    None,
+                    confidence(0.0, 0.0, 0, vr),
+                ),
+            }
+        };
+        if conf.coverage < crate::label::LOW_COVERAGE_CUTOFF
+            && !matches!(reason, Some(LabelReason::VrNoFrames))
+        {
+            reason = Some(LabelReason::LowCoverage);
+        }
+
+        // Tags.
+        let vram_tags: Vec<(usize, Option<f64>, bool)> = input
+            .gpus
+            .iter()
+            .filter(|g| score::scored_gpu(&inv, g.adapter))
+            .map(|g| {
+                let (sc, spill) = score::vram(g, &ctx);
+                (g.adapter, sc.terms.first().and_then(|t| t.value), spill)
+            })
+            .collect();
+        let gpu_on: Vec<usize> = on
+            .iter()
+            .filter(|r| r.kind == ResourceKind::Gpu)
+            .map(|r| usize::from(r.index))
+            .collect();
+        let net_on: Vec<usize> = on
+            .iter()
+            .filter(|r| r.kind == ResourceKind::Net)
+            .map(|r| usize::from(r.index))
+            .collect();
+        let (mut tags, mut tag_notes) = self.tag_state.evaluate(&TagInputs {
+            input,
+            ctx: &ctx,
+            top: top.as_ref(),
+            cpu_all_smoothed: smoothed_of(ResourceId::CPU_ALL),
+            capped: &capped,
+            vram: &vram_tags,
+            gpu_on: &gpu_on,
+            net_on: &net_on,
+        });
+        // AI inference (ai-inference.md §4): placement, phase, limiter and the AI tags.
+        let ai = self.ai.evaluate(
+            input,
+            &inv,
+            &decision,
+            &self.mem_bw_rules,
+            on.contains(&ResourceId::MEM_BW),
+            tags,
+        );
+        if let Some(a) = &ai {
+            tags = tags.union(a.tags);
+            tag_notes.extend(a.tag_notes.iter().cloned());
+        }
+
+        // h) Attribution, and the episode runs.
+        let mut top_lists = Vec::new();
+        for (r, raw, _, tr) in &tracks_out {
+            let use_by = consumption(*r, input, top.as_ref());
+            let other = other_use(*r, input);
+            if tr.on {
+                top_lists.push(top_list(*r, &use_by, other, top.as_ref()));
+            }
+            let sample = RunSample {
+                raw: *raw,
+                on: tr.on,
+                confidence: conf_of(*r).value,
+                tags: resource_tags(tags, r.kind),
+                workload: Some(decision.workload),
+                use_by,
+                other,
+            };
+            self.feed_run(*r, input.t, sample);
+        }
+
+        let smoothed: Vec<(ResourceId, f64)> = tracks_out
+            .iter()
+            .filter_map(|(r, _, s, _)| s.map(|s| (*r, s)))
+            .collect();
+        let label = TickLabel {
+            t: input.t,
+            state,
+            dominant,
+            on: on.clone(),
+            smoothed,
+            tags,
+            confidence: conf.value,
+            reason,
+            workload: Some(decision.workload),
+            headroom: capped.headroom,
+            marks,
+            top: top_lists,
+            reference_mhz: self.tag_state.reference_mhz(),
+        };
+        let detail = Detail {
+            gate,
+            active: true,
+            workload: Some(decision),
+            scores,
+            tracks: tracks_out,
+            capped,
+            quantised_override,
+            dominant_note,
+            confidence: Some(conf),
+            tag_notes,
+            vr,
+            frames_usable: frames.is_some(),
+            ai,
+        };
+        (label, detail)
+    }
+
+    fn idle_second(
+        &mut self,
+        input: &SecondInput,
+        fg_top: Option<&TopThread>,
+        gate: Vec<(String, bool)>,
+    ) -> (TickLabel, Detail) {
+        self.tagger.reset();
+        self.offload_secs = 0;
+        self.spin.reset();
+        let tags = self.tag_state.evaluate_idle(input, fg_top);
+        let mut tracks_out = Vec::new();
+        for &r in &self.resources.clone() {
+            let tr = self.tracks.entry(r).or_default();
+            let s = if r.kind == ResourceKind::MemBw {
+                tr.raw.push_back(Some(0.0));
+                while tr.raw.len() > SMOOTHING_WINDOW {
+                    tr.raw.pop_front();
+                }
+                tr.on = false;
+                Some(0.0)
+            } else {
+                tr.push(Some(0.0))
+            };
+            tracks_out.push((r, Some(0.0), s, tr.clone()));
+            self.feed_run(
+                r,
+                input.t,
+                RunSample {
+                    raw: Some(0.0),
+                    on: false,
+                    confidence: 0.0,
+                    tags: Tags::EMPTY,
+                    workload: None,
+                    use_by: Vec::new(),
+                    other: 0.0,
+                },
+            );
+        }
+        let known = gate.iter().filter(|(n, _)| !n.ends_with("missing")).count();
+        let coverage = known as f64 / gate.len().max(1) as f64;
+        let label = TickLabel {
+            t: input.t,
+            state: State::Idle,
+            dominant: None,
+            on: Vec::new(),
+            smoothed: Vec::new(),
+            tags,
+            confidence: coverage,
+            reason: None,
+            workload: None,
+            headroom: None,
+            marks: Vec::new(),
+            top: Vec::new(),
+            reference_mhz: None,
+        };
+        let detail = Detail {
+            gate,
+            active: false,
+            workload: None,
+            scores: Vec::new(),
+            tracks: tracks_out,
+            capped: CappedTest::default(),
+            quantised_override: None,
+            dominant_note: vec!["IDLE: no other label is computed".into()],
+            confidence: None,
+            tag_notes: Vec::new(),
+            vr: false,
+            frames_usable: false,
+            ai: None,
+        };
+        (label, detail)
+    }
+
+    fn raw_scores(&mut self, input: &SecondInput, ctx: &ScoreContext) -> Vec<Score> {
+        let rules = score::mem_bw_rules(input, ctx);
+        self.offload_secs = if rules.offload_now {
+            self.offload_secs.saturating_add(1)
+        } else {
+            0
+        };
+        self.mem_bw_rules = rules.clone();
+        let mut out = Vec::with_capacity(self.resources.len());
+        for &r in &self.resources {
+            let idx = usize::from(r.index);
+            let sc = match r.kind {
+                ResourceKind::CpuAll => score::cpu_all(input, ctx),
+                ResourceKind::Cpu1T => score::cpu_1t(input, ctx),
+                ResourceKind::Mem => score::mem(input),
+                ResourceKind::Commit => score::commit(input),
+                ResourceKind::MemBw => score::mem_bw(input, ctx, &rules, self.offload_secs),
+                ResourceKind::Gpu => score::gpu(&gpu_signals(input, idx), ctx),
+                ResourceKind::Vram => score::vram(&gpu_signals(input, idx), ctx).0,
+                ResourceKind::Disk => score::disk(&disk_signals(input, idx), ctx),
+                ResourceKind::Net => score::net(&net_signals(input, idx), ctx),
+            };
+            out.push(sc);
+        }
+        out
+    }
+
+    fn vram_evidence(&mut self, input: &SecondInput) -> Vec<VramEvidence> {
+        let mut out = vec![VramEvidence::default(); self.inv.gpus.len()];
+        for (adapter, slot) in out.iter_mut().enumerate() {
+            if !score::scored_gpu(&self.inv, adapter) {
+                continue;
+            }
+            let cap = self.inv.gpus.get(adapter).map_or(0, |g| g.dedicated_bytes);
+            let g = input.gpu(adapter);
+            let evicted = g.and_then(|g| g.evicted_bytes_total);
+            slot.evictions_rising = match (self.prev_evicted.get(&adapter), evicted) {
+                (Some(prev), Some(now)) => Some(now > *prev),
+                _ => None,
+            };
+            if let Some(e) = evicted {
+                self.prev_evicted.insert(adapter, e);
+            }
+            let Some(procs) = input.processes.as_deref() else {
+                continue;
+            };
+            let top = procs
+                .iter()
+                .filter(|p| {
+                    let u = p.gpu_on(adapter);
+                    u.local_bytes.saturating_add(u.nonlocal_bytes) > 0
+                })
+                .max_by_key(|p| {
+                    let u = p.gpu_on(adapter);
+                    u.local_bytes.saturating_add(u.nonlocal_bytes)
+                });
+            let Some(top) = top else {
+                slot.s = Some(0.0);
+                continue;
+            };
+            // BC-471: the tracked process may only be missing from the stored rows (the store keeps the top
+            // rows): another process does not take its baseline while it was seen within the keep window; this
+            // second has no `s`.
+            if let Some(t) = self.vram.get(&adapter)
+                && t.process != top.key
+                && !procs.iter().any(|p| p.key == t.process)
+                && input.t.micros_since(t.last_seen) <= VRAM_ABSENT_KEEP_SECONDS * SECOND_US
+            {
+                slot.s = None;
+                continue;
+            }
+            slot.top_saturated_threads = Some(top.saturated_threads);
+            let nonlocal = top.gpu_on(adapter).nonlocal_bytes;
+            let track = self
+                .vram
+                .entry(adapter)
+                .and_modify(|t| {
+                    if t.process != top.key {
+                        *t = VramTrack {
+                            process: top.key,
+                            first_seen: input.t,
+                            last_seen: input.t,
+                            baseline: nonlocal,
+                            last_nonlocal: nonlocal,
+                        };
+                    }
+                })
+                .or_insert(VramTrack {
+                    process: top.key,
+                    first_seen: input.t,
+                    last_seen: input.t,
+                    baseline: nonlocal,
+                    last_nonlocal: nonlocal,
+                });
+            track.last_seen = input.t;
+            if input.t.micros_since(track.first_seen) < VRAM_BASELINE_SECONDS * SECOND_US {
+                track.baseline = track.baseline.min(nonlocal);
+            }
+            slot.nonlocal_growing = nonlocal > track.last_nonlocal;
+            track.last_nonlocal = nonlocal;
+            slot.s = (cap > 0).then(|| nonlocal.saturating_sub(track.baseline) as f64 / cap as f64);
+        }
+        out
+    }
+
+    fn update_commit_window(&mut self, input: &SecondInput) {
+        self.commit_window.push_back((
+            input.mem.commit_bytes,
+            input.mem.gpu_committed_bytes,
+            input.mem.vm_commit_bytes,
+        ));
+        while self.commit_window.len() > COMMIT_GROWTH_WINDOW_SECONDS {
+            self.commit_window.pop_front();
+        }
+    }
+
+    fn causality(
+        &self,
+        input: &SecondInput,
+        on: &[ResourceId],
+        vram_ev: &[VramEvidence],
+    ) -> Vec<(ResourceId, Mark)> {
+        let mut marks = Vec::new();
+        let h = finite(input.mem.pages_input_per_s);
+        if on.contains(&ResourceId::MEM) && h.is_some_and(|h| h >= PAGING_PAGES_PER_S) {
+            for (i, d) in self.inv.disks.iter().enumerate() {
+                if d.pagefile {
+                    marks.push((ResourceId::disk(i), Mark::CausedBy(ResourceId::MEM)));
+                }
+            }
+        }
+        for (a, ev) in vram_ev.iter().enumerate() {
+            if on.contains(&ResourceId::vram(a)) && ev.s.is_some_and(|s| s >= SPILL_S) {
+                marks.push((ResourceId::gpu(a), Mark::CausedBy(ResourceId::vram(a))));
+            }
+        }
+        if on.contains(&ResourceId::CPU_ALL) {
+            marks.push((ResourceId::CPU_1T, Mark::Suppressed));
+        }
+        if let (Some(first), Some(last)) = (self.commit_window.front(), self.commit_window.back())
+            && let (Some(c0), Some(c1)) = (first.0, last.0)
+            && c1 > c0
+        {
+            let growth = (c1 - c0) as f64;
+            let share = |a: Option<u64>, b: Option<u64>| match (a, b) {
+                (Some(a), Some(b)) if b > a => (b - a) as f64 / growth,
+                _ => 0.0,
+            };
+            if share(first.1, last.1) >= COMMIT_CAUSE_SHARE
+                && let Some(d) = self.inv.dgpu()
+            {
+                marks.push((ResourceId::COMMIT, Mark::CausedBy(ResourceId::vram(d))));
+            }
+            if share(first.2, last.2) >= COMMIT_CAUSE_SHARE {
+                marks.push((ResourceId::COMMIT, Mark::CausedByVm));
+            }
+        }
+        if on.contains(&ResourceId::MEM_BW) {
+            marks.push((ResourceId::CPU_ALL, Mark::CausedBy(ResourceId::MEM_BW)));
+            marks.push((ResourceId::CPU_1T, Mark::CausedBy(ResourceId::MEM_BW)));
+            // D24 (DEC-135): while rule (i) (partial offload) holds, the model does not fit in VRAM, so MEM_BW is
+            // caused by the dGPU's VRAM. The mark excludes MEM_BW only while that VRAM is ON (`Mark::excludes`).
+            if self.mem_bw_rules.offload_now
+                && self.offload_secs >= score::MEM_BW_OFFLOAD_SECONDS
+                && let Some(d) = self.inv.dgpu()
+            {
+                marks.push((ResourceId::MEM_BW, Mark::CausedBy(ResourceId::vram(d))));
+            }
+        }
+        marks
+    }
+
+    /// Finalizes pending episodes whose merge window has passed.
+    fn flush_pending(&mut self, t: Timestamp) {
+        let rs: Vec<ResourceId> = self.episodes.keys().copied().collect();
+        for r in rs {
+            let Some(track) = self.episodes.get_mut(&r) else {
+                continue;
+            };
+            let expired = track.pending.as_ref().is_some_and(|p| {
+                (t.micros() - p.last) / SECOND_US - 1 > EPISODE_MERGE_GAP_SECONDS
+                    && track.current.as_ref().is_none_or(|c| {
+                        (c.start - p.last) / SECOND_US - 1 > EPISODE_MERGE_GAP_SECONDS
+                    })
+            });
+            if expired && let Some(p) = track.pending.take() {
+                self.emit(r, p);
+            }
+        }
+    }
+
+    fn feed_run(&mut self, r: ResourceId, t: Timestamp, s: RunSample) {
+        let in_run = s.raw.is_some_and(|x| x >= EPISODE_RUN);
+        if !in_run {
+            if s.on
+                && let Some(cur) = self.episodes.get_mut(&r).and_then(|e| e.current.as_mut())
+            {
+                cur.had_on = true;
+            }
+            self.close_run(r);
+            return;
+        }
+        let track = self.episodes.entry(r).or_default();
+        let run = track.current.get_or_insert_with(|| Run {
+            start: t.micros(),
+            last: t.micros(),
+            ..Run::default()
+        });
+        run.last = t.micros();
+        run.had_on |= s.on;
+        run.conf_sum += s.confidence;
+        run.seconds += 1;
+        run.tags = run.tags.union(s.tags);
+        if let Some(w) = s.workload {
+            *run.workloads.entry(w.code()).or_default() += 1;
+        }
+        for (_, img, v) in s.use_by {
+            run.use_by
+                .entry(img.to_ascii_lowercase())
+                .or_insert_with(|| (img, 0.0))
+                .1 += v;
+            run.total += v;
+        }
+        run.total += s.other;
+    }
+
+    fn close_run(&mut self, r: ResourceId) {
+        let Some(track) = self.episodes.get_mut(&r) else {
+            return;
+        };
+        let Some(run) = track.current.take() else {
+            return;
+        };
+        if !run.had_on {
+            return;
+        }
+        match track.pending.take() {
+            Some(mut p) if (run.start - p.last) / SECOND_US - 1 <= EPISODE_MERGE_GAP_SECONDS => {
+                p.absorb(run);
+                track.pending = Some(p);
+            }
+            Some(p) => {
+                track.pending = Some(run);
+                self.emit(r, p);
+            }
+            None => track.pending = Some(run),
+        }
+    }
+
+    fn emit(&mut self, r: ResourceId, run: Run) {
+        let secs = (run.last - run.start) / SECOND_US + 1;
+        if secs < EPISODE_MIN_SECONDS {
+            self.transients += 1;
+            return;
+        }
+        let mean = if run.seconds > 0 {
+            run.conf_sum / f64::from(run.seconds)
+        } else {
+            0.0
+        };
+        let workload = run
+            .workloads
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+            .and_then(|(code, _)| Workload::from_code(*code));
+        let mut top: Vec<ImageShare> = if run.total > 0.0 {
+            run.use_by
+                .values()
+                .map(|(img, v)| ImageShare {
+                    image: img.clone(),
+                    share: v / run.total,
+                })
+                .filter(|p| p.share >= EPISODE_SHARE_MIN)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        top.sort_by(|a, b| b.share.total_cmp(&a.share));
+        self.finished.push(Episode {
+            resource: r,
+            start: Timestamp::from_micros(run.start),
+            end: Timestamp::from_micros(run.last + SECOND_US),
+            sustained: secs >= SUSTAINED_SECONDS,
+            tags: run.tags,
+            confidence: mean * (secs as f64 / 30.0).sqrt().min(1.0),
+            workload,
+            top,
+        });
+    }
+}
+
+/// Resources that count in the mean coverage of an UNCONSTRAINED or CAPPED second: the machine-wide ones
+/// always, and a GPU, disk or interface only when this second has an entry for it (a disconnected interface
+/// is not missing data).
+fn measured(input: &SecondInput, r: ResourceId) -> bool {
+    let idx = usize::from(r.index);
+    match r.kind {
+        ResourceKind::Gpu | ResourceKind::Vram => input.gpu(idx).is_some(),
+        ResourceKind::Disk => input.disks.iter().any(|d| d.disk == idx),
+        ResourceKind::Net => input.nets.iter().any(|n| n.interface == idx),
+        _ => true,
+    }
+}
+
+fn gpu_signals(input: &SecondInput, adapter: usize) -> GpuSignals {
+    input.gpu(adapter).copied().unwrap_or(GpuSignals {
+        adapter,
+        ..GpuSignals::default()
+    })
+}
+
+fn disk_signals(input: &SecondInput, disk: usize) -> DiskSignals {
+    input
+        .disks
+        .iter()
+        .find(|d| d.disk == disk)
+        .copied()
+        .unwrap_or(DiskSignals {
+            disk,
+            ..DiskSignals::default()
+        })
+}
+
+fn net_signals(input: &SecondInput, interface: usize) -> NetSignals {
+    input
+        .nets
+        .iter()
+        .find(|n| n.interface == interface)
+        .copied()
+        .unwrap_or(NetSignals {
+            interface,
+            ..NetSignals::default()
+        })
+}
+
+/// The idle gate's verdict for one second (§8 a), as the classifier computes it: the collector uses it as the
+/// keep hint of the second's process rows before the classifier runs. The gate has no state across seconds.
+pub fn is_active(input: &SecondInput, inventory: &Inventory, cfg: &ClassifierConfig) -> bool {
+    let no_vram: Vec<VramEvidence> = Vec::new();
+    let ctx = ScoreContext {
+        inv: inventory,
+        wan_bps: cfg.wan_bps,
+        workload: None,
+        frames: None,
+        frames_applicable: false,
+        vram: &no_vram,
+    };
+    let fg_top = score::top_thread(input, None);
+    idle_gate(input, &ctx, fg_top.as_ref()).0
+}
+
+/// The idle gate (§8 a): the second is ACTIVE if any condition holds. Thread time counts only for threads
+/// with w = 1, which before workload tagging means the foreground tree.
+fn idle_gate(
+    input: &SecondInput,
+    ctx: &ScoreContext,
+    fg_top: Option<&TopThread>,
+) -> (bool, Vec<(String, bool)>) {
+    let mut gate = Vec::new();
+    let mut add = |name: String, value: Option<bool>| match value {
+        Some(v) => gate.push((name, v)),
+        None => gate.push((format!("{name}: missing"), false)),
+    };
+    let busy = ratio(input.cpu.busy);
+    add(
+        format!("busy {:.2} >= {IDLE_BUSY}", busy.unwrap_or(0.0)),
+        busy.map(|b| b >= IDLE_BUSY),
+    );
+    let t = input
+        .processes
+        .as_ref()
+        .map(|_| fg_top.filter(|t| t.w >= 1.0).map_or(0.0, |t| t.t));
+    add(
+        format!("foreground thread {:.2} >= {IDLE_THREAD}", t.unwrap_or(0.0)),
+        t.map(|t| t >= IDLE_THREAD),
+    );
+    let g = input.gpus.iter().filter_map(|g| g.busy()).reduce(f64::max);
+    add(
+        format!("g {:.2} >= {IDLE_GPU}", g.unwrap_or(0.0)),
+        g.map(|g| g >= IDLE_GPU),
+    );
+    if let Some(fr) = input.frames {
+        let fps = finite(fr.fps);
+        add(
+            format!("presents {:.0} fps >= {IDLE_FPS}", fps.unwrap_or(0.0)),
+            fps.map(|f| f >= IDLE_FPS),
+        );
+    }
+    for d in &input.disks {
+        let b = ratio(d.busy);
+        let bytes = match (finite(d.read_bytes_per_s), finite(d.write_bytes_per_s)) {
+            (None, None) => None,
+            (r, w) => Some(r.unwrap_or(0.0) + w.unwrap_or(0.0)),
+        };
+        let v = match (b, bytes) {
+            (None, None) => None,
+            (b, bytes) => Some(
+                b.is_some_and(|b| b >= IDLE_DISK_BUSY)
+                    || bytes.is_some_and(|x| x >= IDLE_DISK_BYTES_PER_S),
+            ),
+        };
+        add(format!("Disk {} busy or throughput", d.disk), v);
+    }
+    for n in &input.nets {
+        let u = score::net_utilisation(n, ctx);
+        add(
+            format!(
+                "Network {} u_net {:.2} >= {IDLE_NET}",
+                n.interface,
+                u.unwrap_or(0.0)
+            ),
+            u.map(|u| u >= IDLE_NET),
+        );
+    }
+    let mem = score::mem(input).s;
+    add(
+        format!("Memory S {:.2} > 0", mem.unwrap_or(0.0)),
+        mem.map(|s| s > 0.0),
+    );
+    let active = gate.iter().any(|(_, v)| *v);
+    (active, gate)
+}
+
+/// Per-process consumption of a resource this second (§10).
+fn consumption(
+    r: ResourceId,
+    input: &SecondInput,
+    top: Option<&TopThread>,
+) -> Vec<(ProcessKey, String, f64)> {
+    let Some(procs) = input.processes.as_deref() else {
+        return Vec::new();
+    };
+    let idx = usize::from(r.index);
+    let value = |p: &ProcessSample| -> f64 {
+        let v = match r.kind {
+            ResourceKind::CpuAll | ResourceKind::MemBw => p.cpu,
+            ResourceKind::Cpu1T => {
+                if top.is_some_and(|t| t.process == p.key) {
+                    top.map_or(0.0, |t| t.t)
+                } else {
+                    0.0
+                }
+            }
+            ResourceKind::Mem | ResourceKind::Commit => p.private_bytes as f64,
+            ResourceKind::Gpu => {
+                let g = p.gpu_on(idx);
+                g.util_3d + g.util_compute
+            }
+            ResourceKind::Vram => {
+                let g = p.gpu_on(idx);
+                g.local_bytes.saturating_add(g.nonlocal_bytes) as f64
+            }
+            ResourceKind::Disk => p.io_bytes_per_s,
+            ResourceKind::Net => 0.0,
+        };
+        if v.is_finite() { v.max(0.0) } else { 0.0 }
+    };
+    procs
+        .iter()
+        .filter(|p| p.key.pid != 0)
+        .map(|p| (p.key, p.image.clone(), value(p)))
+        .filter(|(_, _, v)| *v > 0.0)
+        .collect()
+}
+
+/// Use of a resource this second by the processes outside the snapshot's list (the "other" bucket, §10).
+fn other_use(r: ResourceId, input: &SecondInput) -> f64 {
+    let Some(o) = input.other else {
+        return 0.0;
+    };
+    let v = match r.kind {
+        ResourceKind::CpuAll | ResourceKind::MemBw => o.cpu,
+        ResourceKind::Mem | ResourceKind::Commit => o.private_bytes as f64,
+        ResourceKind::Disk => o.io_bytes_per_s,
+        ResourceKind::Cpu1T | ResourceKind::Gpu | ResourceKind::Vram | ResourceKind::Net => 0.0,
+    };
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+fn top_list(
+    r: ResourceId,
+    use_by: &[(ProcessKey, String, f64)],
+    other: f64,
+    top: Option<&TopThread>,
+) -> ResourceTop {
+    let total: f64 = use_by.iter().map(|(_, _, v)| v).sum::<f64>() + other;
+    let mut list: Vec<ProcessShare> = use_by
+        .iter()
+        .map(|(k, img, v)| ProcessShare {
+            process: *k,
+            image: img.clone(),
+            share: if total > 0.0 { v / total } else { 0.0 },
+            tid: (r.kind == ResourceKind::Cpu1T)
+                .then(|| top.filter(|t| t.process == *k).map(|t| t.tid))
+                .flatten(),
+        })
+        .collect();
+    list.sort_by(|a, b| b.share.total_cmp(&a.share));
+    list.truncate(TOP_PROCESSES);
+    let listed: f64 = list.iter().map(|p| p.share).sum();
+    ResourceTop {
+        resource: r,
+        processes: list,
+        other: if total > 0.0 {
+            (1.0 - listed).max(0.0)
+        } else {
+            0.0
+        },
+    }
+}
+
+/// The tags that describe a resource kind (§6), for episode tag sets.
+pub fn resource_tags(tags: Tags, kind: ResourceKind) -> Tags {
+    let mut out = Tags::EMPTY;
+    for t in tags.iter() {
+        let belongs = match t {
+            Tag::PptLimit
+            | Tag::TdcLimit
+            | Tag::EdcLimit
+            | Tag::ProbablePowerLimit
+            | Tag::ThermalLimit
+            | Tag::ClockDeficit
+            | Tag::ParkedCcd
+            | Tag::ThreadPool
+            | Tag::Pl1Limit
+            | Tag::Pl2Limit
+            | Tag::CurrentLimit
+            | Tag::Prochot => kind == ResourceKind::CpuAll,
+            Tag::BgSpinner => kind == ResourceKind::Cpu1T,
+            // A game's placement on the cores (cpu-support.md §6.3): its single thread or all its cores.
+            Tag::EcoreMisplaced | Tag::CcdSplitGame => {
+                matches!(kind, ResourceKind::Cpu1T | ResourceKind::CpuAll)
+            }
+            Tag::X3dMisplaced | Tag::VsyncQuantised => {
+                matches!(
+                    kind,
+                    ResourceKind::Cpu1T | ResourceKind::CpuAll | ResourceKind::Gpu
+                ) && (t == Tag::VsyncQuantised || kind != ResourceKind::Gpu)
+            }
+            Tag::Paging | Tag::CompressionGrowth | Tag::StandbyDepleted => {
+                kind == ResourceKind::Mem
+            }
+            Tag::CommitHigh | Tag::PagefileGrew | Tag::VmAtCap => kind == ResourceKind::Commit,
+            Tag::Power | Tag::Thermal | Tag::Stutter | Tag::EncoderBound | Tag::VramBw => {
+                kind == ResourceKind::Gpu
+            }
+            Tag::VramFull | Tag::Spill => kind == ResourceKind::Vram,
+            Tag::SmrCliff | Tag::StutterDisk | Tag::NvmeThermal => kind == ResourceKind::Disk,
+            Tag::Retrans | Tag::WifiDegraded | Tag::WanBound | Tag::AirLink => {
+                kind == ResourceKind::Net
+            }
+            // AI inference (ai-inference.md §4.5): the model's placement concerns VRAM and the RAM part MEM_BW.
+            Tag::Offload => matches!(kind, ResourceKind::Vram | ResourceKind::MemBw),
+            Tag::Prefill | Tag::Generate | Tag::WrongGpu => kind == ResourceKind::Gpu,
+            Tag::VramTaken | Tag::KvGrowth => kind == ResourceKind::Vram,
+            Tag::CpuSplit => matches!(kind, ResourceKind::MemBw | ResourceKind::CpuAll),
+        };
+        out.set(t, belongs);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trace(busy: impl Fn(i64) -> f64, n: i64) -> Vec<SecondInput> {
+        (0..n)
+            .map(|t| {
+                let mut i = SecondInput::empty(Timestamp::from_secs(t));
+                i.cpu.busy = Some(busy(t));
+                i.cpu.busy_core = Some(busy(t));
+                i.mem.available = Some(0.5);
+                i
+            })
+            .collect()
+    }
+
+    fn run(frames: &[SecondInput]) -> (Vec<TickLabel>, Vec<Episode>) {
+        classify(
+            frames,
+            &Inventory::reference_machine(),
+            &ClassifierConfig::default(),
+        )
+    }
+
+    #[test]
+    fn median_handles_odd_even_and_empty() {
+        assert_eq!(median(vec![]), None);
+        assert_eq!(median(vec![0.3, 0.1, 0.2]), Some(0.2));
+        assert_eq!(median(vec![0.1, 0.2, 0.3, 0.4]), Some(0.25));
+    }
+
+    #[test]
+    fn hysteresis_turns_on_after_three_and_off_after_five() {
+        let mut tr = Track::default();
+        let ons: Vec<bool> = [1.0, 1.0, 1.0, 1.0, 1.0]
+            .iter()
+            .map(|s| {
+                tr.push(Some(*s));
+                tr.on
+            })
+            .collect();
+        // S~: 1, 1, 1 -> ON at the third sample.
+        assert_eq!(ons, [false, false, true, true, true]);
+        let offs: Vec<bool> = (0..8)
+            .map(|_| {
+                tr.push(Some(0.0));
+                tr.on
+            })
+            .collect();
+        // S~ < .4 from the third zero; OFF after five such samples.
+        assert_eq!(offs, [true, true, true, true, true, true, false, false]);
+    }
+
+    #[test]
+    fn a_long_cpu_run_is_one_cpu_all_episode() {
+        let frames = trace(|t| if (30..330).contains(&t) { 1.0 } else { 0.02 }, 400);
+        let (labels, episodes) = run(&frames);
+        let cpu: Vec<&Episode> = episodes
+            .iter()
+            .filter(|e| e.resource == ResourceId::CPU_ALL)
+            .collect();
+        assert_eq!(cpu.len(), 1);
+        assert_eq!(cpu[0].start, Timestamp::from_secs(30));
+        assert_eq!(cpu[0].end, Timestamp::from_secs(330));
+        assert!(cpu[0].sustained);
+        assert_eq!(labels[100].dominant, Some(ResourceId::CPU_ALL));
+        assert_eq!(labels[10].state, State::Idle);
+    }
+
+    #[test]
+    fn short_bursts_are_transients() {
+        let frames = trace(|t| if (50..56).contains(&t) { 1.0 } else { 0.02 }, 100);
+        let mut c = Classifier::new(Inventory::reference_machine(), ClassifierConfig::default());
+        for f in &frames {
+            c.step(f);
+        }
+        assert_eq!(c.transients(), 1);
+        assert!(c.finish().is_empty());
+    }
+
+    #[test]
+    fn runs_separated_by_a_short_gap_merge() {
+        let frames = trace(
+            |t| {
+                if (10..40).contains(&t) || (50..80).contains(&t) {
+                    1.0
+                } else {
+                    0.02
+                }
+            },
+            120,
+        );
+        let (_, episodes) = run(&frames);
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].start, Timestamp::from_secs(10));
+        assert_eq!(episodes[0].end, Timestamp::from_secs(80));
+    }
+
+    #[test]
+    fn an_absent_interface_does_not_lower_unconstrained_confidence() {
+        let mut frames = trace(|_| 0.5, 3);
+        for f in &mut frames {
+            f.nets.push(NetSignals {
+                interface: 0,
+                rx_bytes_per_s: Some(1e3),
+                tx_bytes_per_s: Some(1e3),
+                phy_bps: Some(1e9),
+                errors_per_s: Some(0.0),
+                ..NetSignals::default()
+            });
+        }
+        // The reference machine has a second interface that reports nothing this second; a machine without
+        // it must get the same confidence.
+        let reference = Inventory::reference_machine();
+        let mut single = reference.clone();
+        single.nets.truncate(1);
+        let cfg = ClassifierConfig::default();
+        let (with_absent, _) = classify(&frames, &reference, &cfg);
+        let (without, _) = classify(&frames, &single, &cfg);
+        assert_eq!(with_absent[2].state, State::Unconstrained);
+        assert_eq!(with_absent[2].confidence, without[2].confidence);
+    }
+
+    #[test]
+    fn a_time_gap_restarts_hysteresis() {
+        let mut frames = trace(|_| 1.0, 10);
+        for (i, f) in frames.iter_mut().enumerate().skip(5) {
+            f.t = Timestamp::from_secs(100 + i as i64);
+        }
+        let (labels, _) = run(&frames);
+        assert!(labels[4].is_on(ResourceId::CPU_ALL));
+        assert!(!labels[5].is_on(ResourceId::CPU_ALL));
+        assert!(labels[7].is_on(ResourceId::CPU_ALL));
+    }
+}

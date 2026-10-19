@@ -1,0 +1,1319 @@
+//! Behaviour tests of the History chart (Phase 1 track H2) through AccessKit, in dark and light themes: the legend
+//! (UIR-03), zoom, pan, selection and back on the time axis (UIR-15), the cursor read-out (UIR-14) and the CPU chart
+//! with its heat strip (UIR-13). Pointer input is injected; the plot's bounds are read from egui_plot's memory.
+
+mod common;
+
+use common::*;
+use eframe::egui;
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use perfy::ui::app::App;
+use perfy::ui::pages::history::plot_id;
+use perfy::ui::source::Command;
+use perfy::ui::source::session::{Feed, InlineFeed};
+use perfy::ui::source::trace::TraceSource;
+use perfy_model::time::Timestamp;
+use perfy_wire::ui::SeriesQuery;
+use std::sync::{Arc, Mutex};
+
+/// UIR-03 (UIF-04, BC-165): the plot draws no legend of its own. Its entries were checkboxes named after the
+/// series, and an entry merged a series' band and line (one name) and lost its colour; the legend table under the
+/// chart is the only legend.
+#[test]
+fn the_plot_has_no_legend_of_its_own_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(fixture_source(), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let names: Vec<String> = h
+            .state()
+            .model
+            .series
+            .values()
+            .map(|s| {
+                format!(
+                    "{} {}",
+                    s.entity_label,
+                    perfy::ui::pages::history::in_sentence(&s.metric_label)
+                )
+            })
+            .collect();
+        let entries = h
+            .query_all_by_role(egui::accesskit::Role::CheckBox)
+            .filter(|n| {
+                n.accesskit_node()
+                    .label()
+                    .is_some_and(|l| names.contains(&l))
+            })
+            .count();
+        assert_eq!(entries, 0, "in-plot legend entries");
+        // The legend table names the CPU load series instead.
+        assert!(h.query_by_label("Show CPU package 0: Load").is_some());
+    }
+}
+
+/// The transform of History chart `index`'s plot, from egui_plot's memory.
+fn transform(h: &Harness<'static, App>, index: usize) -> egui_plot::PlotTransform {
+    egui_plot::PlotMemory::load(&h.ctx, plot_id(index))
+        .unwrap_or_else(|| panic!("chart {index} has no plot memory"))
+        .transform()
+}
+
+/// The value bounds of History chart `index`.
+fn y_bounds(h: &Harness<'static, App>, index: usize) -> (f64, f64) {
+    let b = *transform(h, index).bounds();
+    (b.min()[1], b.max()[1])
+}
+
+/// The time bounds of History chart `index`.
+fn x_bounds(h: &Harness<'static, App>, index: usize) -> (f64, f64) {
+    let b = *transform(h, index).bounds();
+    (b.min()[0], b.max()[0])
+}
+
+/// The timestamp of a screen position on chart `index`, as the chart converts it.
+fn time_at(h: &Harness<'static, App>, index: usize, pos: egui::Pos2) -> Timestamp {
+    let x = transform(h, index).value_from_position(pos).x;
+    Timestamp::from_micros((x * 1e6).round() as i64)
+}
+
+/// UIR-16: the temperature chart is bounded out to multiples of 5 °C around its data, in both themes.
+#[test]
+fn the_temperature_chart_is_bounded_on_multiples_of_5_degrees_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(fixture_source(), look);
+        open(&mut h, "Measurements");
+        h.run();
+        // The default charts: CPU load first, CPU temperatures second.
+        assert!(has_value(
+            &h,
+            "Measurements CPU package 0: Tctl, Ryzen Master SDK max"
+        ));
+        let index = 1;
+        let (lo, hi) = y_bounds(&h, index);
+        assert_eq!((lo % 5.0, hi % 5.0), (0.0, 0.0), "{lo} to {hi}");
+        // The fixture's temperatures lie between 50 and 80 °C, so the lower bound stays within 5 °C of them; the
+        // HTC limit, a dashed line at 95 °C (UIR-22), lies under the upper bound, not on the frame (BC-261).
+        assert!((45.0..=60.0).contains(&lo) && hi == 100.0, "{lo} to {hi}");
+    }
+}
+
+/// The index of the History chart titled `title`: the plot whose frame lies in the chart's node.
+fn chart_index(h: &Harness<'static, App>, title: &str) -> usize {
+    let node = h
+        .get_by_label(&format!("Measurements {title} chart"))
+        .rect();
+    (0..16)
+        .find(|i| {
+            egui_plot::PlotMemory::load(&h.ctx, plot_id(*i))
+                .is_some_and(|m| node.contains(m.transform().frame().center()))
+        })
+        .unwrap_or_else(|| panic!("no plot for {title}"))
+}
+
+/// LA-02: a chart none of whose series has a sample in the range counts one gap over the whole range and has a
+/// 0-based axis; it showed "-250 fps" to "250 fps" and the page's gap of a few seconds, as if it held data. In both
+/// themes.
+#[test]
+fn a_chart_without_samples_is_one_gap_over_the_range_on_a_0_based_axis() {
+    let mut trace = fixture_trace();
+    let ids: Vec<_> = trace
+        .header
+        .series
+        .iter()
+        .filter(|s| s.desc.key.source.as_str() == "presentmon")
+        .map(|s| s.id)
+        .collect();
+    for f in &mut trace.frames {
+        f.samples.retain(|(id, _)| !ids.contains(id));
+    }
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(TraceSource::new(trace.clone()), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let gaps = value_of(&h, "Measurements Frame rate: gaps");
+        let page = value_of(&h, "Measurements navigator: gaps");
+        assert!(gaps.starts_with("Gaps in range: 1 no data ("), "{gaps}");
+        assert_ne!(gaps, page);
+        let (lo, hi) = y_bounds(&h, chart_index(&h, "Frame rate"));
+        // 0 to 1 within egui_plot's 5 % margin; it was symmetric around 0.
+        assert!(
+            (-0.1..=0.0).contains(&lo) && (1.0..=1.1).contains(&hi),
+            "{lo} to {hi}"
+        );
+    }
+}
+
+/// A feed over a trace that records the History queries it forwards.
+struct RecordingFeed {
+    inner: InlineFeed<TraceSource>,
+    queries: Queries,
+}
+
+type Queries = Arc<Mutex<Vec<SeriesQuery>>>;
+
+/// Whether `query` is one of the navigator's (UIR-27): one series at its width or at the fitting width.
+fn is_navigator(query: &SeriesQuery) -> bool {
+    use perfy::ui::pages::history::{FIT_PX, NAV_PX};
+    query.ids.len() == 1 && (query.px == NAV_PX || query.px == FIT_PX)
+}
+
+impl Feed for RecordingFeed {
+    fn send(&mut self, command: Command) {
+        if let Command::Query { query, .. } = &command
+            && !is_navigator(query)
+        {
+            self.queries.lock().expect("lock").push(query.clone());
+        }
+        self.inner.send(command);
+    }
+
+    fn poll(&mut self) -> Vec<perfy::ui::source::Event> {
+        self.inner.poll()
+    }
+}
+
+/// History over `source` with its first chart alone (the other default charts removed), and the queries sent.
+fn first_chart_alone(source: TraceSource, look: Look) -> (Harness<'static, App>, Queries) {
+    let queries: Queries = Arc::default();
+    let feed = RecordingFeed {
+        inner: InlineFeed::new(source),
+        queries: Arc::clone(&queries),
+    };
+    let mut h = harness(app(Box::new(feed), look, None, None));
+    h.run();
+    open(&mut h, "Measurements");
+    h.run();
+    while h.query_by_label("Remove chart 2").is_some() {
+        h.get_by_label("Remove chart 2").click();
+        h.run();
+    }
+    assert!(h.query_by_label("Remove chart 1").is_some());
+    (h, queries)
+}
+
+/// A primary drag on the page from `a` to `b`.
+fn drag(h: &mut Harness<'static, App>, a: egui::Pos2, b: egui::Pos2) {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.event(egui::Event::PointerMoved(a));
+    h.event(button(a, true));
+    h.event(egui::Event::PointerMoved(a + (b - a) / 4.0));
+    h.event(egui::Event::PointerMoved(a + (b - a) / 2.0));
+    h.event(egui::Event::PointerMoved(b));
+    h.event(button(b, false));
+    h.run_steps(4);
+}
+
+/// A double-click at `p`, then 0.75 s without clicks (egui counts clicks within 0.6 s of a double-click as a triple
+/// click).
+fn double_click(h: &mut Harness<'static, App>, p: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(p));
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+    }
+    h.run_steps(45);
+}
+
+/// The middle of chart 0's plot area.
+fn plot_centre(h: &Harness<'static, App>) -> egui::Pos2 {
+    transform(h, 0).frame().center()
+}
+
+/// A wheel step of `lines` lines with `modifiers` held.
+fn wheel(h: &mut Harness<'static, App>, lines: f32, modifiers: egui::Modifiers) {
+    h.event_modifiers(
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, lines),
+            phase: egui::TouchPhase::Move,
+            modifiers,
+        },
+        modifiers,
+    );
+}
+
+/// UIR-15: Ctrl + wheel zooms the time axis around the pointer, leaves a ratio chart at 0-100 % and sends exactly
+/// one query once the wheel settles, at the same width as before (the plot width), in both themes.
+#[test]
+fn ctrl_wheel_zooms_time_only_and_queries_once_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, queries) = first_chart_alone(trace_source(), look);
+        let before = queries.lock().expect("lock").len();
+        let px = queries.lock().expect("lock").last().expect("a query").px;
+        let (x0, x1) = x_bounds(&h, 0);
+        assert_eq!(y_bounds(&h, 0), (0.0, 100.0));
+        let frame_width = transform(&h, 0).frame().width();
+        h.event(egui::Event::PointerMoved(plot_centre(&h)));
+        wheel(&mut h, 2.0, egui::Modifiers::CTRL);
+        h.run_steps(60);
+        let sent: Vec<SeriesQuery> = queries.lock().expect("lock")[before..].to_vec();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].px, px);
+        assert!(f32::from(px) >= frame_width, "{px} for {frame_width}");
+        let (z0, z1) = x_bounds(&h, 0);
+        assert!(z0 > x0 && z1 < x1, "{x0}..{x1} -> {z0}..{z1}");
+        let (q0, q1) = (
+            sent[0].from.micros() as f64 / 1e6,
+            sent[0].to.micros() as f64 / 1e6,
+        );
+        assert!(
+            (q0 - z0).abs() < 1e-3 && (q1 - z1).abs() < 1e-3,
+            "{q0}..{q1}"
+        );
+        assert_eq!(y_bounds(&h, 0), (0.0, 100.0));
+        assert!(!value_of(&h, "Measurements range").contains("updating"));
+    }
+}
+
+/// UIR-15: a primary drag selects a span, which becomes the range line; Shift + wheel pans it without changing its
+/// length; double-clicks go back through the previous ranges to the preset, in both themes.
+#[test]
+fn drag_selects_a_range_and_double_click_goes_back_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, _) = first_chart_alone(trace_source(), look);
+        let preset = value_of(&h, "Measurements range");
+        let frame = *transform(&h, 0).frame();
+        let a = egui::pos2(frame.left() + frame.width() * 0.25, frame.center().y);
+        let b = egui::pos2(frame.left() + frame.width() * 0.75, frame.center().y);
+        let (from, to) = (time_at(&h, 0, a), time_at(&h, 0, b));
+        drag(&mut h, a, b);
+        let p = profile(look);
+        let selected = format!("{} to {} (", p.date_time(from), p.time(to));
+        let range = value_of(&h, "Measurements range");
+        assert!(range.starts_with(&selected), "{range}");
+        let (s0, s1) = x_bounds(&h, 0);
+        assert!((s0 - from.micros() as f64 / 1e6).abs() < 1e-3, "{s0}");
+        assert!((s1 - to.micros() as f64 / 1e6).abs() < 1e-3, "{s1}");
+        // Shift + wheel: the same length, later or earlier.
+        h.event(egui::Event::PointerMoved(plot_centre(&h)));
+        wheel(&mut h, -2.0, egui::Modifiers::SHIFT);
+        h.run_steps(60);
+        let (p0, p1) = x_bounds(&h, 0);
+        assert!((p0 - s0).abs() > 1.0, "panned: {s0} -> {p0}");
+        assert!(((p1 - p0) - (s1 - s0)).abs() < 1e-3, "same length");
+        // Double-clicks: back to the selection, then to the preset.
+        let c = plot_centre(&h);
+        double_click(&mut h, c);
+        let range = value_of(&h, "Measurements range");
+        assert!(range.starts_with(&selected), "{range}");
+        let c = plot_centre(&h);
+        double_click(&mut h, c);
+        assert_eq!(value_of(&h, "Measurements range"), preset);
+    }
+}
+
+/// The plot x (seconds since 1970) of a timestamp.
+fn x_of(t: Timestamp) -> f64 {
+    t.micros() as f64 / 1e6
+}
+
+/// UIR-14: with the pointer over a column that holds one sample of the package load, the legend table's "at
+/// cursor" cell reads that sample and the chart's node gives the cursor time; once the pointer leaves the plot,
+/// the cursor is cleared, in both themes.
+#[test]
+fn the_cursor_reads_the_sample_under_the_pointer_in_both_themes() {
+    let trace = trace();
+    let busy = trace
+        .header
+        .series
+        .iter()
+        .find(|s| s.desc.key.metric.as_str() == "cpu.busy")
+        .expect("cpu.busy")
+        .id;
+    let samples: Vec<(Timestamp, f64)> = trace
+        .frames
+        .iter()
+        .filter_map(|f| {
+            f.samples
+                .iter()
+                .find(|(id, _)| *id == busy)
+                .and_then(|(_, s)| s.value.map(|v| (f.tick, v)))
+        })
+        .collect();
+    let (tick, value) = samples[samples.len() / 2];
+    for look in [DARK, LIGHT] {
+        let (mut h, queries) = first_chart_alone(trace_source(), look);
+        assert_eq!(
+            value_of(&h, "Measurements CPU package 0: Load at cursor"),
+            "\u{2013}"
+        );
+        let q = queries
+            .lock()
+            .expect("lock")
+            .last()
+            .expect("a query")
+            .clone();
+        // The middle of the column that holds the sample, as the answer splits the range.
+        let span = i128::from(q.to.micros_since(q.from));
+        let px = i128::from(q.px);
+        let col = i128::from(tick.micros_since(q.from)) * px / span;
+        let middle =
+            q.from.micros() + i64::try_from((2 * col + 1) * span / (2 * px)).expect("fits");
+        let t = transform(&h, 0);
+        let p = t.position_from_point(&egui_plot::PlotPoint::new(middle as f64 / 1e6, 50.0));
+        h.event(egui::Event::PointerMoved(p));
+        h.run_steps(2);
+        let shown = profile(look).quantity(
+            perfy_model::units::Unit::Ratio,
+            "cpu.busy",
+            f64::from(value as f32),
+        );
+        assert_eq!(
+            value_of(&h, "Measurements CPU package 0: Load at cursor"),
+            shown
+        );
+        // One line: no tooltip of the highest values.
+        assert!(!has_value(&h, "Measurements cursor top 1"));
+        let cursor = time_at(&h, 0, p);
+        assert!((x_of(cursor) - middle as f64 / 1e6).abs() < 0.01);
+        let chart = h.get_by_label("Measurements CPU load chart");
+        assert_eq!(
+            chart.value().as_deref(),
+            Some(format!("cursor {}", profile(look).time(cursor)).as_str())
+        );
+        h.event(egui::Event::PointerGone);
+        h.run_steps(2);
+        // LD-11: the cursor stays on the second the pointer left, its value and the chart's named cursor with
+        // it; before, the "at cursor" value fell back to a dash and the chart named no cursor.
+        assert_eq!(
+            value_of(&h, "Measurements CPU package 0: Load at cursor"),
+            shown
+        );
+        assert_eq!(
+            h.get_by_label("Measurements CPU load chart")
+                .value()
+                .as_deref(),
+            Some(format!("cursor {}", profile(look).time(cursor)).as_str())
+        );
+    }
+}
+
+/// A CPU of 2 CCDs of 8 cores with 2 SMT siblings each (CPU 2k and 2k + 1 on core k), over the last 100 s of the
+/// committed trace: logical processor n at a constant 1 + 3n % Load, the CCDs and the package at their means, and
+/// the busiest thread at 62 %.
+fn cpu_source() -> TraceSource {
+    use perfy_model::identity::EntityKey;
+    use perfy_model::metrics::desc;
+    use perfy_replay::scenario::{ScenarioBuilder, Signal};
+    let end = trace().frames.last().expect("frames").tick;
+    let start = Timestamp::from_micros((end.micros() / 1_000_000 - 100) * 1_000_000);
+    let group = perfy_model::frame::GroupId(7);
+    let mut b = ScenarioBuilder::new(
+        "ui_cpu_chart",
+        "test topology of 32 logical processors",
+        start,
+        100,
+    )
+    .expect("scenario");
+    b.group(group, 1_000_000).expect("group");
+    let load = |lp: u16| 0.01 + 0.03 * f64::from(lp);
+    let mut add = |entity: EntityKey, v: f64| {
+        b.series(
+            group,
+            desc("cpu.busy", entity, "pdh-cpu").expect("catalogued"),
+            Signal::constant(v),
+        )
+        .expect("series");
+    };
+    for lp in 0..32u16 {
+        let core = lp / 2;
+        add(EntityKey::cpu_logical(0, core / 8, core, lp), load(lp));
+    }
+    for ccd in 0..2u16 {
+        add(
+            EntityKey::cpu_ccd(0, ccd),
+            (16 * ccd..16 * ccd + 16).map(load).sum::<f64>() / 16.0,
+        );
+    }
+    add(
+        EntityKey::cpu_package(0),
+        (0..32).map(load).sum::<f64>() / 32.0,
+    );
+    b.series(
+        group,
+        desc("cpu.thread.max_busy", EntityKey::system(), "nt-proc").expect("catalogued"),
+        Signal::constant(0.62),
+    )
+    .expect("series");
+    TraceSource::new(b.build().expect("trace"))
+}
+
+/// The legend rows of the page (its "Show ..." checkboxes), in order.
+fn legend_rows(h: &Harness<'static, App>) -> Vec<String> {
+    h.query_all_by_role(egui::accesskit::Role::CheckBox)
+        .filter_map(|n| n.accesskit_node().label())
+        .filter(|l| l.starts_with("Show "))
+        .collect()
+}
+
+/// UIR-13: the default CPU chart draws the package, the two CCDs, the busiest thread and the band across logical
+/// processors, five legend rows (at most six); the band reads the logical processors' range, in both themes.
+#[test]
+fn the_cpu_chart_has_package_ccd_busiest_and_band_rows_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(cpu_source(), look);
+        open(&mut h, "Measurements");
+        h.run();
+        assert!(h.query_by_label("Remove chart 2").is_none(), "one chart");
+        let rows = legend_rows(&h);
+        assert_eq!(
+            rows,
+            [
+                "Show CPU package 0: Load",
+                "Show CCD 0: Load",
+                "Show CCD 1: Load",
+                "Show System: Busiest thread",
+                "Show Range across logical processors",
+            ]
+        );
+        assert!(rows.len() <= 6);
+        let p = profile(look);
+        assert_eq!(
+            value_of(&h, "Measurements Range across logical processors"),
+            format!("{}\u{2013}{}\u{a0}%", p.number(1.0, 1), p.number(94.0, 1))
+        );
+        assert_eq!(
+            value_of(&h, "Measurements System: Busiest thread max"),
+            p.quantity(
+                perfy_model::units::Unit::Ratio,
+                "cpu.thread.max_busy",
+                f64::from(0.62f32)
+            )
+        );
+        // The heat strip's summary names the busiest logical processor; its caption says what a cell holds.
+        let strip = h.get_by_label("Measurements CPU load: heat strip");
+        let summary = strip.value().expect("a summary");
+        assert!(
+            summary.starts_with("busiest: CPU 31, 94\u{a0}% at "),
+            "{summary}"
+        );
+        assert!(
+            h.query_by_label_contains("column maximum, raw samples")
+                .is_some(),
+            "caption"
+        );
+    }
+}
+
+/// The screen position of logical processor row `row` (strip order) in the middle of the plot's width.
+fn strip_row(h: &Harness<'static, App>, row: usize) -> egui::Pos2 {
+    let strip = h.get_by_label("Measurements CPU load: heat strip").rect();
+    let frame = *transform(h, 0).frame();
+    // Rows of 4 points, a 1-point separator after the 16 rows of CCD 0.
+    let y = strip.top() + 4.0 * row as f32 + if row >= 16 { 1.0 } else { 0.0 } + 2.0;
+    egui::pos2(frame.center().x, y)
+}
+
+/// A primary click at `p`.
+fn click_at(h: &mut Harness<'static, App>, p: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(p));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(4);
+}
+
+/// UIR-13: a click on a heat-strip row adds that logical processor's line with a legend row and a remove button;
+/// a second click on the row removes it, and so does the button, in both themes.
+#[test]
+fn a_click_on_a_strip_row_adds_its_line_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(cpu_source(), look);
+        open(&mut h, "Measurements");
+        h.run();
+        // Row 11 is CPU 11 (core 5, SMT 1).
+        let p = strip_row(&h, 11);
+        h.event(egui::Event::PointerMoved(p));
+        h.run_steps(2);
+        click_at(&mut h, p);
+        assert!(legend_rows(&h).contains(&"Show CPU 11: Load".to_owned()));
+        assert_eq!(
+            value_of(&h, "Measurements CPU 11: Load max"),
+            profile(look).quantity(
+                perfy_model::units::Unit::Ratio,
+                "cpu.busy",
+                f64::from(0.34f32)
+            )
+        );
+        assert!(h.query_by_label("Remove CPU 11 line").is_some());
+        // The cursor follows the pointer on the strip too.
+        assert_ne!(
+            value_of(&h, "Measurements CPU package 0: Load at cursor"),
+            "\u{2013}"
+        );
+        // A second click on the row removes the line; a row of CCD 1 is added and removed with its button.
+        click_at(&mut h, p);
+        assert!(!legend_rows(&h).contains(&"Show CPU 11: Load".to_owned()));
+        let q = strip_row(&h, 16);
+        click_at(&mut h, q);
+        assert!(legend_rows(&h).contains(&"Show CPU 16: Load".to_owned()));
+        h.get_by_label("Remove CPU 16 line").click();
+        h.run();
+        assert!(!legend_rows(&h).contains(&"Show CPU 16: Load".to_owned()));
+        assert_eq!(legend_rows(&h).len(), 5);
+    }
+}
+
+/// UIR-13: a line added from the strip shows even when the legend table hid every other series (Ctrl + click),
+/// and the band can be hidden with its own checkbox.
+#[test]
+fn an_added_line_shows_after_an_isolate_and_the_band_hides() {
+    let mut h = source_harness(cpu_source(), DARK);
+    open(&mut h, "Measurements");
+    h.run();
+    h.get_by_label("Show CCD 0: Load")
+        .click_modifiers(egui::Modifiers::CTRL);
+    h.run();
+    let p = strip_row(&h, 3);
+    click_at(&mut h, p);
+    let shown = |h: &Harness<'static, App>, name: &str| {
+        h.get_by_label(name).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+    };
+    assert!(shown(&h, "Show CPU 3: Load"));
+    assert!(shown(&h, "Show CCD 0: Load"));
+    assert!(!shown(&h, "Show CCD 1: Load"));
+    assert!(shown(&h, "Show Range across logical processors"));
+    h.get_by_label("Show Range across logical processors")
+        .click();
+    h.run();
+    assert!(!shown(&h, "Show Range across logical processors"));
+}
+
+/// Five disks with long model names, each with its read and write rates (ten series in one chart), over the last
+/// 100 s of the committed trace.
+fn long_disks_source() -> TraceSource {
+    use perfy_model::identity::EntityKey;
+    use perfy_model::metrics::desc;
+    use perfy_replay::scenario::{ScenarioBuilder, Signal};
+    let end = trace().frames.last().expect("frames").tick;
+    let start = Timestamp::from_micros((end.micros() / 1_000_000 - 100) * 1_000_000);
+    let group = perfy_model::frame::GroupId(7);
+    let mut b = ScenarioBuilder::new(
+        "ui_long_disks",
+        "ten disk series with long names",
+        start,
+        100,
+    )
+    .expect("scenario");
+    b.group(group, 1_000_000).expect("group");
+    for n in 0..5 {
+        let model = format!(
+            "Generic External Storage Enclosure Bridge Controller With A Very Long Model Name, Firmware Revision And Port Number {n}"
+        );
+        let entity = EntityKey::disk(&model, &format!("S{n}")).expect("key");
+        for metric in ["disk.read.bytes", "disk.write.bytes"] {
+            b.series(
+                group,
+                desc(metric, entity.clone(), "pdh").expect("catalogued"),
+                Signal::square(1e6, 2e8, 3.0, 2.0, 0.0),
+            )
+            .expect("series");
+        }
+    }
+    TraceSource::new(b.build().expect("trace"))
+}
+
+/// Five drives, each with its read and write rates (ten series in one chart), over the last 100 s of the committed
+/// trace: the first four idle (0 B/s), the last one busy.
+fn idle_disks_source() -> TraceSource {
+    use perfy_model::identity::EntityKey;
+    use perfy_model::metrics::desc;
+    use perfy_replay::scenario::{ScenarioBuilder, Signal};
+    let end = trace().frames.last().expect("frames").tick;
+    let start = Timestamp::from_micros((end.micros() / 1_000_000 - 100) * 1_000_000);
+    let group = perfy_model::frame::GroupId(7);
+    let mut b = ScenarioBuilder::new(
+        "ui_idle_disks",
+        "four idle drives and a busy one",
+        start,
+        100,
+    )
+    .expect("scenario");
+    b.group(group, 1_000_000).expect("group");
+    for n in 0..5 {
+        let entity = EntityKey::disk(&format!("Drive {n}"), &format!("S{n}")).expect("key");
+        for metric in ["disk.read.bytes", "disk.write.bytes"] {
+            let signal = if n == 4 {
+                Signal::square(1e6, 2e8, 3.0, 2.0, 0.0)
+            } else {
+                Signal::constant(0.0)
+            };
+            b.series(
+                group,
+                desc(metric, entity.clone(), "pdh").expect("catalogued"),
+                signal,
+            )
+            .expect("series");
+        }
+    }
+    TraceSource::new(b.build().expect("trace"))
+}
+
+/// PA-09: a legend table shows eight rows before it scrolls, the active drive's rows first. Before, the table was
+/// 150 points high: it showed six rows, and the busy drive, fifth in chart order, was scrolled out of view.
+#[test]
+fn the_legend_table_shows_eight_rows_with_the_active_drive_first_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(idle_disks_source(), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let rows = legend_rows(&h);
+        assert_eq!(rows.len(), 10, "{rows:?}");
+        assert_eq!(
+            rows[..2],
+            ["Show Drive 4: Read", "Show Drive 4: Write"],
+            "{rows:?}"
+        );
+        // The table's viewport: the vertical scroll bar beside the first row.
+        let first = h.get_by_label(&rows[0]).rect();
+        let bar = h
+            .query_all_by_role(egui::accesskit::Role::ScrollBar)
+            .map(|n| n.rect())
+            .find(|r| {
+                r.height() > r.width()
+                    && r.top() <= first.top() + 25.0
+                    && r.bottom() > first.bottom()
+            })
+            .expect("the table scrolls");
+        let visible: Vec<&String> = rows
+            .iter()
+            .filter(|r| {
+                let rect = h.get_by_label(r.as_str()).rect();
+                rect.top() >= bar.top() - 0.5 && rect.bottom() <= bar.bottom() + 0.5
+            })
+            .collect();
+        assert_eq!(visible.len(), 8, "{visible:?} in {bar:?}");
+    }
+}
+
+/// UIR-14 (BC-137): ten series with long names made the legend table wider than a 1 280-point window; its value
+/// columns ran off the right edge. The series column is bounded and the names are cut with the full name on hover,
+/// so the table and the plot stay inside the window, in both themes.
+#[test]
+fn the_legend_table_of_long_names_fits_the_window_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(long_disks_source(), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let frame = *transform(&h, 0).frame();
+        // The cursor in the middle of the chart fills the "At cursor" column.
+        h.event(egui::Event::PointerMoved(frame.center()));
+        h.run_steps(3);
+        let name = "Generic External Storage Enclosure Bridge Controller With A Very Long Model Name, Firmware Revision And Port Number 4";
+        let max = h
+            .get_by_label(&format!("Measurements {name}: Write max"))
+            .rect();
+        // BC-176: the table's two blank header cells add no empty label.
+        let empty = h
+            .query_all_by_role(egui::accesskit::Role::Label)
+            .filter(|n| {
+                n.value().unwrap_or_default().trim().is_empty()
+                    && n.accesskit_node()
+                        .label()
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
+            })
+            .count();
+        assert_eq!(empty, 0, "empty labels");
+        // The cut name keeps the full name for AccessKit.
+        assert!(h.query_by_label(&format!("{name}: Write")).is_some());
+        assert!(max.right() <= SIZE[0], "Max ends at {}", max.right());
+        let cursor = h
+            .get_by_label(&format!("Measurements {name}: Write at cursor"))
+            .rect();
+        assert!(
+            cursor.right() <= SIZE[0],
+            "At cursor ends at {}",
+            cursor.right()
+        );
+        let frame = *transform(&h, 0).frame();
+        assert!(
+            frame.right() <= SIZE[0],
+            "the plot ends at {}",
+            frame.right()
+        );
+    }
+}
+
+/// UIR-27 (UIR-D20): while the range follows live data, the time axis ends at the clock and keeps its length
+/// between two queries, in both themes.
+#[test]
+fn a_following_chart_ends_at_the_clock_between_queries_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let end = last_tick(&trace());
+        let clock = Arc::new(perfy_model::time::ManualClock::new(end));
+        let app = App::new(perfy::ui::app::AppConfig {
+            feed: Box::new(InlineFeed::new(trace_source())),
+            clock: Arc::clone(&clock) as Arc<dyn perfy_model::time::Clock>,
+            zone: zone(),
+            prefs_store: None,
+            prefs: perfy::ui::prefs::Prefs {
+                theme: look.theme,
+                number_style: look.numbers,
+            },
+            local: Box::new(perfy::ui::local::FixedLocal::default()),
+            endpoint: None,
+            reconnector: None,
+        });
+        let mut h = harness(app);
+        h.run();
+        open(&mut h, "Measurements");
+        h.run();
+        let (x0, x1) = x_bounds(&h, 0);
+        // The range ends just after the newest tick (`App::range_end`), then at the clock once it is later.
+        assert!((x1 - (x_of(end) + 1.0)).abs() < 1e-3, "{x1}");
+        assert!(((x1 - x0) - 900.0).abs() < 1e-3, "{x0}..{x1}");
+        clock.advance_micros(5_000_000);
+        h.run();
+        let (y0, y1) = x_bounds(&h, 0);
+        assert!((y1 - (x_of(end) + 5.0)).abs() < 1e-3, "{y1}");
+        assert!(((y1 - y0) - 900.0).abs() < 1e-3, "{y0}..{y1}");
+    }
+}
+
+/// BC-221: "Refresh" queries the charts again even when the range has not moved (a span, or a preset at an unchanged
+/// clock); the new round equalled the answered one, so no query was sent, in both themes.
+#[test]
+fn refresh_queries_the_charts_again_on_an_unchanged_range_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, queries) = first_chart_alone(trace_source(), look);
+        // A range that does not follow live data, so that no periodic query is due.
+        h.get_by_label("7 days").click();
+        h.run_steps(4);
+        let before = queries.lock().expect("lock").len();
+        h.get_by_label("Refresh").click();
+        h.run_steps(4);
+        assert_eq!(
+            queries.lock().expect("lock").len(),
+            before + 1,
+            "one query for the one chart"
+        );
+        // A span chosen on the chart.
+        h.get_by_label("Earlier").click();
+        h.run_steps(4);
+        let before = queries.lock().expect("lock").len();
+        h.get_by_label("Refresh").click();
+        h.run_steps(4);
+        assert_eq!(
+            queries.lock().expect("lock").len(),
+            before + 1,
+            "the span again"
+        );
+    }
+}
+
+/// BC-220: F5 on History queries the charts again, as "Refresh" does. UIR-09 made F5 the current page's refresh
+/// (`App::take_page_refresh`), but History never read it, in both themes.
+#[test]
+fn f5_queries_the_history_charts_again_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, queries) = first_chart_alone(trace_source(), look);
+        // A range that does not follow live data, so that no periodic query is due.
+        h.get_by_label("7 days").click();
+        h.run_steps(4);
+        let before = queries.lock().expect("lock").len();
+        h.run_steps(4);
+        assert_eq!(
+            queries.lock().expect("lock").len(),
+            before,
+            "no query without F5"
+        );
+        h.key_press(egui::Key::F5);
+        h.run_steps(4);
+        assert_eq!(
+            queries.lock().expect("lock").len(),
+            before + 1,
+            "one query for the one chart"
+        );
+    }
+}
+
+/// UIR-27: dragging the navigator's brush pans the range and keeps its length; dragging its start resizes it; the
+/// range no longer follows live data, in both themes.
+#[test]
+fn dragging_the_navigator_brush_sets_the_range_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, _) = first_chart_alone(trace_source(), look);
+        // Half the range earlier: the 15-minute range ends 450 s before the navigator's end.
+        h.get_by_label("Earlier").click();
+        h.run_steps(6);
+        let nav = h.get_by_label("Measurements navigator").rect();
+        let (x0, x1) = x_bounds(&h, 0);
+        // The navigator spans the range's start less a quarter of its length (the trace holds only 90 s) to the end.
+        let end = x1 + 450.0;
+        let lo = x0 - 225.0;
+        let seconds_per_point = (end - lo) / f64::from(nav.width());
+        let x_at = |t: f64| nav.left() + ((t - lo) / seconds_per_point) as f32;
+        // Pan: from the middle of the brush, 100 points to the right.
+        let a = egui::pos2(x_at((x0 + x1) / 2.0), nav.center().y);
+        drag(&mut h, a, a + egui::vec2(100.0, 0.0));
+        h.run_steps(4);
+        let (p0, p1) = x_bounds(&h, 0);
+        assert!(((p1 - p0) - 900.0).abs() < 1e-3, "{p0}..{p1}");
+        let moved = p0 - x0;
+        assert!(
+            (moved - 100.0 * seconds_per_point).abs() < 2.0 * seconds_per_point,
+            "{moved}"
+        );
+        assert!(!ticked(&h, "Follow live"));
+        // Resize: the brush's start, 50 points to the left.
+        let lo = p0 - 225.0;
+        let seconds_per_point = (end - lo) / f64::from(nav.width());
+        let a = egui::pos2(
+            nav.left() + ((p0 - lo) / seconds_per_point) as f32,
+            nav.center().y,
+        );
+        drag(&mut h, a, a - egui::vec2(50.0, 0.0));
+        h.run_steps(4);
+        let (r0, r1) = x_bounds(&h, 0);
+        assert!((r1 - p1).abs() < 1e-3, "the end stays");
+        assert!(
+            ((p0 - r0) - 50.0 * seconds_per_point).abs() < 2.0 * seconds_per_point,
+            "{r0}"
+        );
+    }
+}
+
+/// Whether the check box `name` is ticked.
+fn ticked(h: &Harness<'static, App>, name: &str) -> bool {
+    h.get_by_label(name).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+}
+
+/// UIR-28: inside a gap, the cursor read-out names its cause, its span and its duration, in both themes.
+#[test]
+fn the_cursor_in_a_gap_reads_its_cause_span_and_duration_in_both_themes() {
+    let trace = trace();
+    let busy = trace
+        .header
+        .series
+        .iter()
+        .find(|s| s.desc.key.metric.as_str() == "cpu.busy")
+        .expect("cpu.busy")
+        .id;
+    // Within the 15-minute range, before the trace's first sample.
+    let end = last_tick(&trace);
+    let at = |s: i64| end.checked_add_micros(-s * 1_000_000).expect("in range");
+    let gap = perfy_wire::ui::Gap {
+        from: at(600),
+        to: at(300),
+        reason: perfy_wire::ui::GapReason::Suspend,
+    };
+    for look in [DARK, LIGHT] {
+        let (mut h, _) = first_chart_alone(trace_source().with_gap(busy, gap), look);
+        let t = transform(&h, 0);
+        let p = t.position_from_point(&egui_plot::PlotPoint::new(x_of(at(450)), 50.0));
+        h.event(egui::Event::PointerMoved(p));
+        h.run_steps(2);
+        let pf = profile(look);
+        assert_eq!(
+            value_of(&h, "Measurements CPU package 0: Load at cursor"),
+            format!(
+                "no data (sleep {}\u{2013}{}, 5\u{a0}min\u{a0}00\u{a0}s)",
+                pf.time(at(600)),
+                pf.time(at(300))
+            )
+        );
+    }
+}
+
+/// UIR-28: the gap lane under the navigator counts the collector's own gaps (those of the package's Load) per cause
+/// once for the whole page, in both themes.
+#[test]
+fn the_navigator_lane_counts_the_collectors_gaps_in_both_themes() {
+    let trace = trace();
+    let busy = trace
+        .header
+        .series
+        .iter()
+        .find(|s| s.desc.key.metric.as_str() == "cpu.busy")
+        .expect("cpu.busy")
+        .id;
+    let end = last_tick(&trace);
+    let at = |s: i64| end.checked_add_micros(-s * 1_000_000).expect("in range");
+    let gap = perfy_wire::ui::Gap {
+        from: at(40),
+        to: at(30),
+        reason: perfy_wire::ui::GapReason::Suspend,
+    };
+    for look in [DARK, LIGHT] {
+        let (h, _) = first_chart_alone(trace_source().with_gap(busy, gap), look);
+        let gaps = value_of(&h, "Measurements navigator: gaps");
+        assert!(gaps.contains("1 sleep (10\u{a0}s)"), "{gaps}");
+        assert_eq!(
+            h.query_all_by_label("Measurements navigator: gaps").count(),
+            1
+        );
+    }
+}
+
+/// Opens chart `n`'s menu and clicks `item`.
+fn menu_item(h: &mut Harness<'static, App>, n: usize, item: &str) {
+    h.get_by_label(&format!("Chart {n} menu")).click();
+    h.run();
+    h.get_by_label(item).click();
+    h.run();
+    h.run();
+}
+
+/// The titles of the chart nodes ("Measurements <title> chart") from the top of the page down.
+fn chart_titles(h: &Harness<'static, App>) -> Vec<String> {
+    let mut charts: Vec<(f32, String)> = h
+        .query_all_by_label_contains("Measurements ")
+        .filter_map(|n| {
+            let label = n.accesskit_node().label()?;
+            let title = label
+                .strip_prefix("Measurements ")?
+                .strip_suffix(" chart")?;
+            Some((n.rect().top(), title.to_owned()))
+        })
+        .collect();
+    charts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    charts.into_iter().map(|(_, t)| t).collect()
+}
+
+/// UIR-30: the default charts carry their titles; a chart moves up from its menu, in both themes.
+#[test]
+fn default_charts_are_titled_and_move_from_their_menu_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(fixture_source(), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let titles = chart_titles(&h);
+        assert_eq!(titles[..2], ["CPU load", "CPU temperatures"], "{titles:?}");
+        menu_item(&mut h, 2, "Move chart 2 up");
+        assert_eq!(chart_titles(&h)[..2], ["CPU temperatures", "CPU load"]);
+    }
+}
+
+/// UIR-30: S, M and L set a chart's height to 120, 170 or 260 points (the time axis takes the same part of each), in
+/// both themes.
+#[test]
+fn a_chart_takes_the_height_of_its_size_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(fixture_source(), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let height = |h: &Harness<'static, App>| transform(h, 1).frame().height();
+        let medium = height(&h);
+        for (size, points) in [("L", 260.0), ("S", 120.0), ("M", 170.0)] {
+            h.get_by_label(&format!("Chart 2 size {size}")).click();
+            h.run();
+            h.run();
+            let d = height(&h) - medium;
+            assert!((d - (points - 170.0)).abs() < 1.0, "{size}: {d}");
+        }
+    }
+}
+
+/// UIR-30: a chart is renamed from its menu, duplicated, and collapsed to its title and cursor row, in both themes.
+#[test]
+fn a_chart_is_renamed_duplicated_and_collapsed_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(fixture_source(), look);
+        open(&mut h, "Measurements");
+        h.run();
+        menu_item(&mut h, 2, "Rename chart 2");
+        let field = "Title of chart 2:";
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, field)
+            .click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, field)
+            .type_text("Heat");
+        h.run();
+        h.get_by_label("Done renaming chart 2").click();
+        h.run();
+        assert_eq!(chart_titles(&h)[1], "Heat");
+        let before = h.query_all_by_label_contains("Remove chart").count();
+        menu_item(&mut h, 2, "Duplicate chart 2");
+        assert_eq!(chart_titles(&h)[1..3], ["Heat", "Heat"]);
+        assert!(h.query_all_by_label_contains("Remove chart").count() > before);
+        menu_item(&mut h, 2, "Collapse chart 2");
+        // LD-11: gone, the pointer leaves its cursor behind (it crossed the plots on its way to the menus), so
+        // the collapsed row gives each series at that second ("At ...", values or "no data"), not the last
+        // values; the "Last:" form is what a page without a cursor reads (legend::cursor_row).
+        h.event(egui::Event::PointerGone);
+        h.run();
+        let row = value_of(&h, "Measurements Heat: cursor row");
+        assert!(
+            row.starts_with("At ") && row.contains(": CPU package 0: Tctl, Ryzen Master SDK "),
+            "{row}"
+        );
+        assert!(
+            row.contains("CPU CCD 0: Temperature") && row.contains("CPU CCD 1: Temperature"),
+            "{row}"
+        );
+        assert_eq!(chart_titles(&h)[1], "Heat", "the duplicate keeps its plot");
+        menu_item(&mut h, 2, "Expand chart 2");
+        assert_eq!(chart_titles(&h)[1..3], ["Heat", "Heat"]);
+    }
+}
+
+/// UIR-21, UIR-30: "Show all sources" adds the other sources of a chart's quantities, and "One source per quantity"
+/// takes them away again, in both themes.
+#[test]
+fn show_all_sources_adds_the_other_sources_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(fixture_source(), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let pawnio = "Measurements CPU package 0: Tctl, Board sensors (PawnIO) max";
+        assert!(!has_value(&h, pawnio));
+        menu_item(&mut h, 2, "Show all sources in chart 2");
+        assert!(has_value(&h, pawnio));
+        menu_item(&mut h, 2, "One source per quantity in chart 2");
+        assert!(!has_value(&h, pawnio));
+        assert!(has_value(
+            &h,
+            "Measurements CPU package 0: Tctl, Ryzen Master SDK max"
+        ));
+    }
+}
+
+/// UIR-30: "Per core" shows the CPU chart as 16 small charts, one per core, and back, in both themes.
+#[test]
+fn per_core_shows_one_small_chart_per_core_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(cpu_source(), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let cores = |h: &Harness<'static, App>| {
+            h.query_all_by_label_contains("Measurements CPU load core ")
+                .count()
+        };
+        assert_eq!(cores(&h), 0);
+        assert!(h.query_by_label("Measurements CPU load chart").is_some());
+        h.get_by_label("Chart 1 per core").click();
+        h.run();
+        h.run();
+        assert_eq!(cores(&h), 16);
+        for core in [0, 7, 8, 15] {
+            assert!(
+                h.query_by_label(&format!("Measurements CPU load core {core} chart"))
+                    .is_some(),
+                "core {core}"
+            );
+        }
+        assert!(h.query_by_label("Measurements CPU load chart").is_none());
+        // The legend table stays.
+        assert!(h.query_by_label("Show CCD 0: Load").is_some());
+        h.get_by_label("Chart 1 per core").click();
+        h.run();
+        h.run();
+        assert_eq!(cores(&h), 0);
+    }
+}
+
+/// BC-601 (HIST-ALIGN): every History plot has the same left and right edge whatever its data and whether its legend
+/// table stands beside it or under it, at several window widths, in both themes. The table beside a chart was sized
+/// from its own widest measure, so charts whose tables differed in width differed in plot width.
+#[test]
+fn every_history_plot_has_the_same_left_and_right_edges_in_both_themes() {
+    type Make = fn() -> TraceSource;
+    let sources: [(&str, Make); 4] = [
+        ("trace", trace_source),
+        ("cpu", cpu_source),
+        ("long disks", long_disks_source),
+        ("wide and narrow tables", wide_and_narrow_tables_source),
+    ];
+    for look in [DARK, LIGHT] {
+        for (name, source) in sources {
+            for width in [1280.0, 1560.0, 1800.0, 2400.0] {
+                let mut h = source_harness(source(), look);
+                open(&mut h, "Measurements");
+                h.set_size(egui::vec2(width, 1600.0));
+                h.run_steps(8);
+                let frames = history_plot_frames(&h);
+                assert!(!frames.is_empty(), "{name} at {width}: no plot");
+                for f in &frames {
+                    assert!(
+                        (f.left() - frames[0].left()).abs() < 0.5
+                            && (f.right() - frames[0].right()).abs() < 0.5,
+                        "{name} at {width}: plots {frames:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Two charts whose legend tables differ in width: the drives with very long names, and the memory.
+fn wide_and_narrow_tables_source() -> TraceSource {
+    use perfy_model::identity::EntityKey;
+    use perfy_model::metrics::desc;
+    use perfy_replay::scenario::{ScenarioBuilder, Signal};
+    let end = trace().frames.last().expect("frames").tick;
+    let start = Timestamp::from_micros((end.micros() / 1_000_000 - 100) * 1_000_000);
+    let group = perfy_model::frame::GroupId(7);
+    let mut b = ScenarioBuilder::new("ui_mixed_tables", "long drive names and memory", start, 100)
+        .expect("scenario");
+    b.group(group, 1_000_000).expect("group");
+    for n in 0..5 {
+        let model = format!(
+            "Generic External Storage Enclosure Bridge Controller With A Very Long Model Name, Firmware Revision And Port Number {n}"
+        );
+        let entity = EntityKey::disk(&model, &format!("S{n}")).expect("key");
+        for metric in ["disk.read.bytes", "disk.write.bytes"] {
+            b.series(
+                group,
+                desc(metric, entity.clone(), "pdh").expect("catalogued"),
+                Signal::square(1e6, 2e8, 3.0, 2.0, 0.0),
+            )
+            .expect("series");
+        }
+    }
+    let memory = EntityKey::parse("mem").expect("key");
+    let source = perfy_model::metrics::rows("mem.used")
+        .next()
+        .expect("catalogued")
+        .source;
+    b.series(
+        group,
+        desc("mem.used", memory, source).expect("catalogued"),
+        Signal::constant(2e10),
+    )
+    .expect("series");
+    TraceSource::new(b.build().expect("trace"))
+}
+
+/// `trace` with every sample mapped through `f`.
+fn mapped(
+    mut trace: perfy_replay::trace::Trace,
+    f: impl Fn(f64) -> f64,
+) -> perfy_replay::trace::Trace {
+    for frame in &mut trace.frames {
+        for (_, sample) in &mut frame.samples {
+            sample.value = sample.value.map(&f);
+        }
+    }
+    trace
+}
+
+/// The shape of History over `trace` at `width` points, with the pointer over the first chart when `cursor`.
+fn history_shape(
+    trace: perfy_replay::trace::Trace,
+    look: Look,
+    width: f32,
+    cursor: bool,
+) -> Vec<common::shape::Shape> {
+    let mut h = source_harness(TraceSource::new(trace), look);
+    h.set_size(egui::vec2(width, 2400.0));
+    open(&mut h, "Measurements");
+    h.run();
+    if cursor {
+        h.event(egui::Event::PointerMoved(plot_centre(&h)));
+        h.run();
+    }
+    common::shape::snapshot_all(&h)
+}
+
+/// BC-766 (CPU-CORE-WIDTH, the History legend): the legend tables keep their columns and rows when the values change
+/// from one second to the next, with and without the pointer on a chart; the "At cursor", "Min", "Mean" and "Max"
+/// cells are live cells of a fixed width, not labels that size their column to the widest text.
+#[test]
+fn the_history_legend_keeps_its_shape_as_values_change() {
+    for look in [DARK, LIGHT] {
+        for width in [1400.0, 700.0] {
+            for cursor in [false, true] {
+                let low = history_shape(mapped(fixture_trace(), |v| v / 10.0), look, width, cursor);
+                let high = history_shape(mapped(fixture_trace(), |v| v * 1.3), look, width, cursor);
+                assert!(
+                    low.iter().any(|s| s.label.ends_with(" max")),
+                    "legend cells in the snapshot"
+                );
+                assert_eq!(
+                    common::shape::differences(&low, &high),
+                    Vec::<String>::new(),
+                    "{width} points, cursor {cursor}"
+                );
+            }
+        }
+    }
+}
+
+/// The "at cursor" cells of the legend tables, as (name, value).
+fn at_cursor_cells(h: &Harness<'static, App>) -> Vec<(String, String)> {
+    h.query_all_by_label_contains(" at cursor")
+        .filter_map(|n| {
+            let label = n.accesskit_node().label()?;
+            Some((label, n.value().unwrap_or_default()))
+        })
+        .filter(|(l, _)| l.starts_with("Measurements ") && l.ends_with(" at cursor"))
+        .collect()
+}
+
+/// LD-11: a cursor set on a chart, by a click or by pointing, stays when the pointer leaves the charts, as the one
+/// "Show in Measurements" sets: the readout names its second and the legend tables keep their "At cursor" values.
+/// Before, the readout kept "Cursor: hh:mm:ss" while the line went and every "At cursor" cell read "–". In both
+/// themes.
+#[test]
+fn a_cursor_set_on_a_chart_stays_drawn_and_filled_when_the_pointer_leaves_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(fixture_source(), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let frame = *transform(&h, 0).frame();
+        h.event(egui::Event::PointerMoved(frame.center()));
+        h.run_steps(2);
+        h.event(egui::Event::PointerButton {
+            pos: frame.center(),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(1);
+        h.event(egui::Event::PointerButton {
+            pos: frame.center(),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(3);
+        let on_chart = at_cursor_cells(&h);
+        assert!(
+            on_chart.iter().any(|(_, v)| v != "\u{2013}"),
+            "values at the cursor on the chart: {on_chart:?}"
+        );
+        let readout = value_of(&h, "Measurements cursor");
+        // Away from every chart.
+        h.event(egui::Event::PointerMoved(egui::pos2(2.0, 2.0)));
+        h.run_steps(3);
+        assert_eq!(value_of(&h, "Measurements cursor"), readout);
+        assert_eq!(at_cursor_cells(&h), on_chart, "the cells keep their values");
+        // The plots draw it: each chart's node names its cursor, the readout's second.
+        let second = readout.trim_start_matches("Cursor: ");
+        let charts: Vec<String> = h
+            .query_all_by_label_contains(" chart")
+            .filter(|n| {
+                n.accesskit_node()
+                    .label()
+                    .is_some_and(|l| l.starts_with("Measurements ") && l.ends_with(" chart"))
+            })
+            .map(|n| n.value().unwrap_or_default())
+            .collect();
+        assert!(!charts.is_empty());
+        for value in &charts {
+            assert_eq!(value, &format!("cursor {second}"));
+        }
+    }
+}

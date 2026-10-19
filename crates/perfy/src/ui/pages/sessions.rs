@@ -1,0 +1,1066 @@
+//! Sessions & events (docs/design/ui.md §3.4), over the wire v4 `Sessions` request and, for the episodes of one
+//! session, a v3 `Timeline` per minute over its span.
+//!
+//! - Range: "24 h", "7 days" or "30 days" ending now, or the telemetry window an Advice item was built from ("Show
+//!   sessions" on an item, ui.md §3.7); a workload filter as the Bottlenecks'; "Refresh" (F5).
+//! - Sessions, newest first, each a collapsible row "Gaming · 18:02–19:40 · 1 h 38 min · Limited by: GPU 62 %".
+//!   Opened, a session shows its summary (time, states, limiters, peak scores, top processes, frame rates for
+//!   games), the events of its span and its limiter episodes, asked when it is opened (one session open at a time,
+//!   so one request in flight). Over the reply's cap the shorter sessions are left out, and a line says how many.
+//! - Events of the range, newest first: changes, annotations, runs and marks, sleep and wake, clock steps, a full
+//!   disk and data set aside; over the cap a line says how many less important ones are left out.
+//!
+//! A service older than protocol 4 cannot answer: the page says so with the "older service" sentence and sends
+//! nothing. Every string of the collector is escaped before it is shown, and every number is drawn whatever its
+//! value (AGENTS.md section 15).
+
+use crate::ui::app::App;
+use crate::ui::device_names::DeviceNames;
+use crate::ui::format::{FormatProfile, with_unit};
+use crate::ui::glossary;
+use crate::ui::model::Connection;
+use crate::ui::pages::advice;
+use crate::ui::pages::timeline::{
+    self, SESSION_TOP, WORKLOAD_FILTER, episode_text, resource_text, workload_text,
+};
+use crate::ui::power::{self, Grid};
+use crate::ui::source::{Command, ErrorKind, SourceError, older_service};
+use crate::ui::widgets;
+use eframe::egui::{self, RichText};
+use perfy_model::sanitize;
+use perfy_model::time::Timestamp;
+use perfy_wire::advice::{EventLine, Share};
+use perfy_wire::sessions::{SessionSummary, SessionsReply, SessionsRequest};
+use perfy_wire::timeline::{LabelState, TimelinePer, TimelineReply, TimelineRequest};
+
+const SECOND_US: i64 = 1_000_000;
+/// The longest range the page asks (the collector answers 31 days at most).
+pub const MAX_RANGE_S: i64 = 31 * 86_400;
+/// What the "older service" sentence names.
+pub const WHAT: &str = "The Sessions page";
+/// The protocol that brought the `Sessions` request.
+pub const SINCE: u32 = 4;
+/// Longest shown string of the collector, bytes.
+const MAX_SHOWN: usize = 600;
+/// Most share entries written per line.
+const MAX_SHARES: usize = 3;
+const FIELD_SEP: &str = " \u{b7} ";
+
+fn safe(text: &str) -> String {
+    sanitize::text(text, MAX_SHOWN)
+}
+
+/// A whole percentage of a finite share, joined to its sign by a no-break space; a share that is not finite reads
+/// as 0 %.
+/// The pressure score of a resource's peak in words (H2-10): "at its limit" from 0.9, "high" from 0.6; nothing
+/// below that, nor for a score that is not a number.
+pub fn peak_word(score: f32) -> Option<&'static str> {
+    if !score.is_finite() {
+        None
+    } else if score >= 0.9 {
+        Some("at its limit")
+    } else if score >= 0.6 {
+        Some("high")
+    } else {
+        None
+    }
+}
+
+fn percent(p: &FormatProfile, share: f64) -> String {
+    let v = if share.is_finite() {
+        (share * 100.0).clamp(-1e9, 1e9)
+    } else {
+        0.0
+    };
+    with_unit(&p.number(v, 0), "%")
+}
+
+/// The range presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Span {
+    Day1,
+    Day7,
+    Day30,
+}
+
+impl Span {
+    pub const ALL: [Span; 3] = [Span::Day1, Span::Day7, Span::Day30];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Span::Day1 => "24 h",
+            Span::Day7 => "7 days",
+            Span::Day30 => "30 days",
+        }
+    }
+
+    pub fn seconds(self) -> i64 {
+        match self {
+            Span::Day1 => 86_400,
+            Span::Day7 => 7 * 86_400,
+            Span::Day30 => 30 * 86_400,
+        }
+    }
+}
+
+/// The settings of the latest request: the page asks again when one changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Asked {
+    span: Span,
+    view: Option<(Timestamp, Timestamp)>,
+    workload: Option<u8>,
+    refresh: u64,
+    connection: Option<Timestamp>,
+}
+
+/// The session whose details are shown: its start, end and workload.
+pub type SessionKey = (Timestamp, Timestamp, u8);
+
+/// The Sessions & events page's state.
+#[derive(Debug, Clone)]
+pub struct SessionsState {
+    pub span: Span,
+    /// A range opened from Advice; `None`: the preset ending now.
+    pub view: Option<(Timestamp, Timestamp)>,
+    /// `view` was opened from the Timeline (a run, an episode or a session), not from an Advice item.
+    pub view_from_timeline: bool,
+    pub workload: Option<u8>,
+    refresh: u64,
+    asked: Option<Asked>,
+    pending: Option<u64>,
+    /// The range of the latest request.
+    pub range: Option<(Timestamp, Timestamp)>,
+    pub data: Option<Result<SessionsReply, SourceError>>,
+    /// The open session.
+    pub open: Option<SessionKey>,
+    detail_pending: Option<(u64, SessionKey)>,
+    /// The episodes of the open session (a Timeline per minute over its span).
+    pub detail: Option<(SessionKey, Result<TimelineReply, SourceError>)>,
+    /// The devices of the latest inventory, which name the GPU and disk resources.
+    pub devices: DeviceNames,
+    /// The estimated energy of the open session (DEC-144): the request in flight, and the answer with its columns.
+    energy_pending: Option<(u64, SessionKey, Grid)>,
+    energy: Option<(SessionKey, Grid, EnergyAnswer)>,
+    /// The session whose energy answer came from a tier coarser than its columns, and the least column width to ask
+    /// it again in (N6 F3).
+    energy_floor: Option<(SessionKey, i64)>,
+}
+
+/// The column means of the estimate's inputs over a session, as answered.
+type EnergyAnswer = power::Answer;
+
+impl Default for SessionsState {
+    fn default() -> Self {
+        SessionsState {
+            span: Span::Day7,
+            view: None,
+            view_from_timeline: false,
+            workload: None,
+            refresh: 0,
+            asked: None,
+            pending: None,
+            range: None,
+            data: None,
+            open: None,
+            detail_pending: None,
+            detail: None,
+            devices: DeviceNames::default(),
+            energy_pending: None,
+            energy: None,
+            energy_floor: None,
+        }
+    }
+}
+
+impl SessionsState {
+    /// Takes the answer to the latest Sessions request; others are ignored.
+    pub fn accept(&mut self, request: u64, result: Result<SessionsReply, SourceError>) -> bool {
+        if self.pending != Some(request) {
+            return false;
+        }
+        self.pending = None;
+        self.data = Some(result);
+        true
+    }
+
+    /// Takes the answer to the latest episodes request; others are ignored.
+    pub fn accept_detail(
+        &mut self,
+        request: u64,
+        result: Result<TimelineReply, SourceError>,
+    ) -> bool {
+        match self.detail_pending {
+            Some((id, key)) if id == request => {
+                self.detail_pending = None;
+                self.detail = Some((key, result));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes the answer to the latest energy request of the open session; others are ignored. An answer from a tier
+    /// coarser than its columns is not kept: the session is asked again in columns at least one bucket wide.
+    pub fn accept_energy(&mut self, request: u64, result: &EnergyAnswer) -> bool {
+        match self.energy_pending {
+            Some((id, key, grid)) if id == request => {
+                self.energy_pending = None;
+                match power::coarser(&grid, result) {
+                    Some(bucket) => {
+                        let least = bucket.max(self.energy_floor_us(key));
+                        self.energy_floor = Some((key, least));
+                    }
+                    None => self.energy = Some((key, grid, result.clone())),
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The least column width, µs, to ask the energy of session `key` in (0 until a coarser answer).
+    fn energy_floor_us(&self, key: SessionKey) -> i64 {
+        self.energy_floor
+            .filter(|(k, _)| *k == key)
+            .map_or(0, |(_, least)| least)
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Whether the episodes of the open session are being asked.
+    pub fn detail_is_pending(&self) -> bool {
+        self.detail_pending.is_some()
+    }
+
+    fn settings(&self, connection: Option<Timestamp>) -> Asked {
+        Asked {
+            span: self.span,
+            view: self.view,
+            workload: self.workload,
+            refresh: self.refresh,
+            connection,
+        }
+    }
+
+    /// The range at `now`: the window opened from Advice, else the preset ending now (whole seconds); at most
+    /// [`MAX_RANGE_S`] long, its end kept.
+    pub fn range_at(&self, now: Timestamp) -> (Timestamp, Timestamp) {
+        let floor = |t: Timestamp| {
+            Timestamp::from_micros(t.micros().div_euclid(SECOND_US).saturating_mul(SECOND_US))
+        };
+        let (from, to) = match self.view {
+            Some((from, to)) => (floor(from), floor(to)),
+            None => {
+                let to = floor(now);
+                (
+                    Timestamp::from_micros(
+                        to.micros()
+                            .saturating_sub(self.span.seconds().saturating_mul(SECOND_US)),
+                    ),
+                    to,
+                )
+            }
+        };
+        let longest = to
+            .micros()
+            .saturating_sub(MAX_RANGE_S.saturating_mul(SECOND_US));
+        (Timestamp::from_micros(from.micros().max(longest)), to)
+    }
+
+    /// Chooses a preset ending now.
+    pub fn choose(&mut self, span: Span) {
+        self.span = span;
+        self.view = None;
+        self.view_from_timeline = false;
+    }
+
+    /// Shows the sessions of `[from, to)`, of one workload or all (the evidence links of Advice, ui.md §12).
+    pub fn open_range(&mut self, from: Timestamp, to: Timestamp, workload: Option<u8>) {
+        self.view = Some((from.min(to), from.max(to)));
+        self.view_from_timeline = false;
+        self.workload = workload;
+        self.open = None;
+    }
+
+    /// Shows the sessions of the span `[from, to)` a Timeline run or episode covers, every workload.
+    pub fn open_span(&mut self, from: Timestamp, to: Timestamp) {
+        self.open_range(from, to, None);
+        self.view_from_timeline = true;
+    }
+
+    /// Shows the span of one session of the Timeline and opens it (its details are asked as the page draws).
+    pub fn open_session(&mut self, key: SessionKey) {
+        let (start, end, _) = key;
+        self.open_span(start, end);
+        self.open = Some(key);
+    }
+
+    /// Asks again with the same settings (Refresh, F5); the open session's episodes are asked again too.
+    pub fn refresh(&mut self) {
+        self.refresh = self.refresh.wrapping_add(1);
+        self.detail = None;
+        self.energy = None;
+    }
+}
+
+/// Sends the Sessions request of the current settings.
+fn request(app: &mut App) {
+    let now = app.range_end();
+    let (from, to) = app.sessions.range_at(now);
+    let to = if to > from {
+        to
+    } else {
+        Timestamp::from_micros(from.micros().saturating_add(SECOND_US))
+    };
+    let query = SessionsRequest {
+        from,
+        to,
+        workload: app.sessions.workload,
+    };
+    let id = app.request_id();
+    let state = &mut app.sessions;
+    state.asked = Some(state.settings(app.model.connected_at));
+    state.pending = Some(id);
+    state.range = Some((from, to));
+    app.send(Command::Sessions { request: id, query });
+}
+
+/// The Timeline request for the episodes of `key`: its span per minute (at least one minute, at most 31 days
+/// ending at its end), its workload when the code is known.
+pub fn detail_request((start, end, workload): SessionKey) -> TimelineRequest {
+    let end = end.max(Timestamp::from_micros(
+        start.micros().saturating_add(60 * SECOND_US),
+    ));
+    let start = start.max(Timestamp::from_micros(
+        end.micros()
+            .saturating_sub(MAX_RANGE_S.saturating_mul(SECOND_US)),
+    ));
+    // H2-14 (TL-31D): the service rounds the range out to whole minutes before it checks the 31 days.
+    let (start, end) = timeline::service_range((start, end), TimelinePer::Minute);
+    TimelineRequest {
+        from: start,
+        to: end,
+        per: TimelinePer::Minute,
+        workload: (1..=perfy_wire::timeline::MAX_WORKLOAD)
+            .contains(&workload)
+            .then_some(workload),
+    }
+}
+
+/// Asks the episodes of the open session, unless they are shown or asked already.
+fn ask_detail(app: &mut App) {
+    let Some(key) = app.sessions.open else {
+        return;
+    };
+    let state = &app.sessions;
+    if state.detail_pending.is_some_and(|(_, k)| k == key)
+        || state.detail.as_ref().is_some_and(|(k, _)| *k == key)
+    {
+        return;
+    }
+    let id = app.request_id();
+    app.sessions.detail_pending = Some((id, key));
+    app.send(Command::SessionDetail {
+        request: id,
+        query: detail_request(key),
+    });
+}
+
+/// Asks the column means of the estimate's inputs over the open session (DEC-144), while a power supply is set and
+/// unless they are shown or asked already.
+fn ask_energy(app: &mut App) {
+    let Some(key) = app.sessions.open else {
+        return;
+    };
+    if app.power_setting().psu.psu().is_none() {
+        return;
+    }
+    let state = &app.sessions;
+    if state.energy_pending.is_some_and(|(_, k, _)| k == key)
+        || state.energy.as_ref().is_some_and(|(k, _, _)| *k == key)
+    {
+        return;
+    }
+    let sources = power::sources(&app.model);
+    if sources.cpu.is_empty() {
+        return;
+    }
+    let (start, end, _) = key;
+    let floor = app.sessions.energy_floor_us(key);
+    let grid = Grid::at_least(start, end.max(start), ENERGY_COLUMNS, floor);
+    let id = app.request_id();
+    app.sessions.energy_pending = Some((id, key, grid));
+    app.send(Command::QueryMeans {
+        request: id,
+        query: grid.query(&sources.all_ids()),
+    });
+}
+
+/// Most columns of a session's energy request.
+pub const ENERGY_COLUMNS: u16 = 1024;
+
+/// "Energy (estimated): 0.42 kWh, about 0.13 EUR, mean 390 W at the wall (covers 1 h 05 min)", with the time
+/// without an estimate and its reason when there is some.
+pub fn energy_line(app: &App, key: SessionKey) -> String {
+    const HEAD: &str = "Energy (estimated)";
+    let Some(psu) = app.power_setting().psu.psu() else {
+        return format!("{HEAD}: choose your power supply in Settings to see it");
+    };
+    let sources = power::sources(&app.model);
+    if sources.cpu.is_empty() {
+        let missing = perfy_model::power::Missing::NoValue(perfy_model::power::Input::Cpu);
+        return format!("{HEAD}: {}", power::missing_text(missing, &sources));
+    }
+    let p = &app.profile;
+    match app.sessions.energy.as_ref().filter(|(k, _, _)| *k == key) {
+        None if app.model.is_connected() => format!("{HEAD}: loading"),
+        None => format!("{HEAD}: waiting for the connection to the service"),
+        Some((_, _, Err(e))) => format!("{HEAD}: {}: {}", e.headline(), e.detail),
+        Some((_, grid, Ok((data, means)))) => {
+            let span = (key.0, key.1.max(key.0));
+            let d = power::derive(&psu, &sources, grid, span, data, means, p);
+            let missing = d.first_missing.filter(|_| d.missing_us > 0);
+            let Some((mean, _)) = d.wall_stats() else {
+                return match missing {
+                    Some(m) => format!(
+                        "{HEAD}: none for this session: {}",
+                        power::missing_reason(m, &sources)
+                    ),
+                    None => format!("{HEAD}: none for this session (no power reading in its span)"),
+                };
+            };
+            let mut text = format!(
+                "{HEAD}: {}, mean {} at the wall (covers {})",
+                power::energy_and_cost(p, &d.total, app.power_setting()),
+                mean.map_or_else(|| "\u{2013}".to_owned(), |m| power::watts(p, m)),
+                p.duration(d.total.covered_us as f64 / 1e6)
+            );
+            if d.approximate {
+                text.push_str(&format!(", {}", power::APPROXIMATE));
+            }
+            if let Some(m) = missing {
+                text.push_str(&format!(
+                    "; none for {}: {}",
+                    p.duration(d.missing_us as f64 / 1e6),
+                    power::missing_reason(m, &sources)
+                ));
+            }
+            text
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Text
+
+/// The state of a session's seconds in the labelled words of DEC-128.
+pub fn state_word(s: LabelState) -> &'static str {
+    match s {
+        LabelState::Limited => "Limited",
+        LabelState::Unconstrained => "Not limited",
+        LabelState::Idle => "Not limited (idle)",
+        LabelState::Capped => "Capped",
+    }
+}
+
+/// The share of `part` seconds in `whole`, 0 when `whole` is 0.
+fn share(part: u32, whole: u32) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        f64::from(part) / f64::from(whole)
+    }
+}
+
+/// A time of the page, always with its date (a range covers days).
+fn when(p: &FormatProfile, t: Timestamp) -> String {
+    p.date_time(t)
+}
+
+/// "12 Oct 18:02:00–19:40:59": the first and last second of the session.
+fn span_of(p: &FormatProfile, s: &SessionSummary) -> String {
+    let end = s.end.max(s.start);
+    let last = Timestamp::from_micros(end.micros().saturating_sub(SECOND_US).max(s.start.micros()));
+    if last <= s.start {
+        return when(p, s.start);
+    }
+    let end_text = if p.date(last) == p.date(s.start) {
+        p.time(last)
+    } else {
+        when(p, last)
+    };
+    format!("{}\u{2013}{end_text}", when(p, s.start))
+}
+
+/// The length of the session's span; when fewer of its seconds carry the workload, their time follows (BC-328).
+fn length_of(p: &FormatProfile, s: &SessionSummary) -> String {
+    let span = s.end.micros().saturating_sub(s.start.micros()).max(0) / SECOND_US;
+    let mut text = p.duration(span as f64);
+    if i64::from(s.seconds) < span {
+        text.push_str(&format!(
+            " ({} as {})",
+            p.duration(f64::from(s.seconds)),
+            workload_text(Some(s.workload))
+        ));
+    }
+    text
+}
+
+/// "GPU 62 %, CPU (one thread) 20 %": the limiters by their share of the session's seconds.
+fn limiters_text(
+    s: &SessionSummary,
+    p: &FormatProfile,
+    devices: &DeviceNames,
+    max: usize,
+) -> String {
+    s.limiters
+        .iter()
+        .take(max)
+        .map(|l| {
+            format!(
+                "{} {}",
+                resource_text(l.name.as_str(), devices).0,
+                percent(p, share(l.seconds, s.seconds))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The one-line heading of a session: "Gaming · 12 Oct 18:02:00–19:40:59 · 1 h 38 min · Limited by: GPU 62 %".
+pub fn session_heading(s: &SessionSummary, p: &FormatProfile, devices: &DeviceNames) -> String {
+    let mut parts = vec![
+        workload_text(Some(s.workload)),
+        span_of(p, s),
+        length_of(p, s),
+    ];
+    let limiters = limiters_text(s, p, devices, 1);
+    if !limiters.is_empty() {
+        parts.push(format!("Limited by: {limiters}"));
+    }
+    parts.join(FIELD_SEP)
+}
+
+/// "game.exe 54 %, launcher.exe 3 %".
+fn shares_text(shares: &[Share], p: &FormatProfile) -> String {
+    shares
+        .iter()
+        .take(MAX_SHARES)
+        .map(|s| {
+            format!(
+                "{} {}",
+                timeline::image_name(&safe(&s.name.0)),
+                percent(p, f64::from(s.share))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A frame rate: "144 fps"; a value that is not finite reads "not measured".
+fn fps(p: &FormatProfile, v: f32) -> String {
+    if v.is_finite() {
+        with_unit(&p.number(f64::from(v).clamp(-1e9, 1e9), 0), "fps")
+    } else {
+        "not measured".to_owned()
+    }
+}
+
+/// The summary lines of a session, one labelled field each (DEC-128), with their accessible part names.
+pub fn summary_lines(
+    s: &SessionSummary,
+    p: &FormatProfile,
+    devices: &DeviceNames,
+) -> Vec<(&'static str, String)> {
+    let mut lines = vec![(
+        "time",
+        format!("Time: {} ({})", span_of(p, s), length_of(p, s)),
+    )];
+    if !s.states.is_empty() {
+        let states: Vec<String> = s
+            .states
+            .iter()
+            .map(|st| {
+                format!(
+                    "{} {}",
+                    state_word(st.state),
+                    percent(p, share(st.seconds, s.seconds))
+                )
+            })
+            .collect();
+        lines.push(("states", format!("States: {}", states.join(", "))));
+    }
+    let limiters = limiters_text(s, p, devices, s.limiters.len());
+    if !limiters.is_empty() {
+        lines.push(("limiters", format!("Limited by: {limiters}")));
+    }
+    // H2-10: the classifier's pressure score is not a load or a share of time ("CPU 100 %" next to "Limited by: GPU
+    // 62 %" read as a contradiction); the line names the resources that came close to their limit, in words.
+    let peaks: Vec<String> = s
+        .peaks
+        .iter()
+        .filter_map(|k| {
+            peak_word(k.score).map(|w| format!("{} {w}", resource_text(k.name.as_str(), devices).0))
+        })
+        .collect();
+    if !peaks.is_empty() {
+        lines.push((
+            "peaks",
+            format!("Came close to the limit: {}", peaks.join(", ")),
+        ));
+    }
+    if !s.top.is_empty() {
+        lines.push((
+            "top",
+            format!("Top {SESSION_TOP}: {}", shares_text(&s.top, p)),
+        ));
+    }
+    match (s.fps_p50, s.fps_p1) {
+        (Some(a), Some(b)) => lines.push((
+            "frame rate",
+            format!(
+                "Frame rate: median {}, 1\u{a0}% low {}",
+                fps(p, a),
+                fps(p, b)
+            ),
+        )),
+        (Some(a), None) => lines.push(("frame rate", format!("Frame rate: median {}", fps(p, a)))),
+        _ => {}
+    }
+    lines
+}
+
+/// An event: "12 Oct 18:02:00  Sleep: the PC went to sleep" (the text escaped; a change names its key in words).
+pub fn event_text(e: &EventLine, p: &FormatProfile) -> String {
+    format!(
+        "{}  {}: {}",
+        when(p, e.at),
+        glossary::event_kind(e.kind),
+        glossary::event_text(e.kind, &safe(&e.text.0))
+    )
+}
+
+/// The events of `reply` within the session's span, newest first.
+fn session_events<'a>(reply: &'a SessionsReply, s: &SessionSummary) -> Vec<&'a EventLine> {
+    let end = s.end.max(s.start);
+    reply
+        .events
+        .iter()
+        .rev()
+        .filter(|e| e.at >= s.start && e.at <= end)
+        .collect()
+}
+
+/// The sessions of `reply`, newest first.
+pub fn newest_first(reply: &SessionsReply) -> Vec<&SessionSummary> {
+    let mut list: Vec<&SessionSummary> = reply.sessions.iter().collect();
+    list.sort_by(|a, b| b.start.cmp(&a.start).then(b.end.cmp(&a.end)));
+    list
+}
+
+/// "Range: 6 Oct 14:00:00 to 13 Oct 14:00:00".
+pub fn range_text(p: &FormatProfile, (from, to): (Timestamp, Timestamp)) -> String {
+    format!("Range: {} to {}", when(p, from), when(p, to))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Drawing
+
+fn status(ui: &mut egui::Ui, text: &str) {
+    widgets::named_value(ui, "Sessions status", text, false);
+}
+
+fn range_row(ui: &mut egui::Ui, app: &mut App) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Range:");
+        let state = &mut app.sessions;
+        for span in Span::ALL {
+            if ui
+                .selectable_label(state.view.is_none() && state.span == span, span.label())
+                .clicked()
+            {
+                state.choose(span);
+            }
+        }
+        if state.view.is_some() {
+            let (label, hover) = if state.view_from_timeline {
+                (
+                    "Bottlenecks selection",
+                    "The span selected on the Bottlenecks page",
+                )
+            } else {
+                (
+                    "Advice window",
+                    "The telemetry window of the Advice item that opened this page",
+                )
+            };
+            let _ = ui.selectable_label(true, label).on_hover_text(hover);
+        }
+        if ui.button("Refresh").on_hover_text("F5").clicked() {
+            state.refresh();
+        }
+    });
+    // H2-11: only the workloads Perfy has seen (DEC-143's rule), and the current choice.
+    advice::ensure_loaded(app);
+    let seen = advice::seen_workloads(app);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Workload:");
+        let state = &mut app.sessions;
+        ui.selectable_value(&mut state.workload, None, "(All)");
+        for code in WORKLOAD_FILTER {
+            if advice::offers(seen.as_deref(), code, state.workload) {
+                ui.selectable_value(&mut state.workload, Some(code), workload_text(Some(code)));
+            }
+        }
+    });
+}
+
+pub fn show(ui: &mut egui::Ui, app: &mut App) {
+    app.sessions.devices =
+        DeviceNames::from_snapshot(app.model.inventory.as_ref().and_then(Option::as_ref));
+    ui.heading("Sessions & events");
+    if app.take_page_refresh() {
+        app.sessions.refresh();
+    }
+    range_row(ui, app);
+    if let Connection::Connected { ack, .. } = &app.model.connection
+        && let Some(text) = older_service(ack, SINCE, WHAT)
+    {
+        status(ui, &text);
+        return;
+    }
+    if app.model.is_connected() {
+        let settings = app.sessions.settings(app.model.connected_at);
+        if app.sessions.asked != Some(settings) {
+            request(app);
+        }
+        ask_detail(app);
+        ask_energy(app);
+    }
+    if let Some(range) = app.sessions.range {
+        let shown = widgets::named_value(
+            ui,
+            "Sessions range",
+            &range_text(&app.profile, range),
+            false,
+        );
+        if app.sessions.is_pending() {
+            shown.on_hover_text("Loading");
+        }
+        if let Some(note) = crate::ui::app::disconnected_note(&app.model.connection) {
+            widgets::named_value(ui, "Sessions note", &note, false);
+        }
+    }
+    let reply = match app.sessions.data.clone() {
+        None if app.model.is_connected() => {
+            status(ui, "Loading the sessions from the service");
+            return;
+        }
+        None => {
+            status(ui, "Waiting for the connection to the service");
+            return;
+        }
+        Some(Err(e)) if e.kind == ErrorKind::Unsupported => {
+            status(ui, &e.detail);
+            return;
+        }
+        Some(Err(e)) => {
+            status(ui, &e.page_text("The sessions could not be loaded"));
+            return;
+        }
+        Some(Ok(r)) => r,
+    };
+    if app.sessions.is_pending() {
+        status(ui, "Updating");
+    }
+    for (i, n) in reply.notes.iter().enumerate() {
+        widgets::named_value(ui, &format!("Sessions note {}", i + 1), &safe(&n.0), false);
+    }
+    ui.add_space(6.0);
+    sessions_part(ui, app, &reply);
+    ui.add_space(8.0);
+    events_part(ui, app, &reply);
+}
+
+fn sessions_part(ui: &mut egui::Ui, app: &mut App, reply: &SessionsReply) {
+    ui.label(
+        RichText::new(format!("Sessions ({})", reply.sessions.len()))
+            .heading()
+            .size(17.0),
+    );
+    if reply.sessions.is_empty() {
+        widgets::named_value(ui, "Sessions", "No workload session in this period", false);
+    }
+    let mut toggled: Option<SessionKey> = None;
+    for (i, s) in newest_first(reply).into_iter().enumerate() {
+        let n = i + 1;
+        let key: SessionKey = (s.start, s.end, s.workload);
+        let open = app.sessions.open == Some(key);
+        let heading = session_heading(s, &app.profile, &app.sessions.devices);
+        let shown = egui::CollapsingHeader::new(heading)
+            .id_salt(("session", s.start.micros(), s.end.micros(), s.workload, i))
+            .open(Some(open))
+            .show(ui, |ui| session_body(ui, app, reply, s, n, key));
+        if shown.header_response.clicked() {
+            toggled = Some(key);
+        }
+    }
+    if let Some(key) = toggled {
+        let state = &mut app.sessions;
+        state.open = if state.open == Some(key) {
+            None
+        } else {
+            Some(key)
+        };
+    }
+    if reply.sessions_left_out > 0 {
+        widgets::named_value(
+            ui,
+            "Sessions left out",
+            &format!(
+                "{} shorter sessions are not listed; choose a shorter range or one workload",
+                reply.sessions_left_out
+            ),
+            false,
+        );
+    }
+}
+
+fn session_body(
+    ui: &mut egui::Ui,
+    app: &App,
+    reply: &SessionsReply,
+    s: &SessionSummary,
+    n: usize,
+    key: SessionKey,
+) {
+    let p = &app.profile;
+    for (part, line) in summary_lines(s, p, &app.sessions.devices) {
+        widgets::named_value(ui, &format!("Session {n} {part}"), &line, false);
+    }
+    // DEC-144: the estimated energy of the session.
+    widgets::named_value(
+        ui,
+        &format!("Session {n} energy"),
+        &energy_line(app, key),
+        false,
+    );
+    let events = session_events(reply, s);
+    if !events.is_empty() {
+        ui.label(RichText::new(format!("Events ({})", events.len())).strong());
+        // H2-15: the minor changes are folded after the others.
+        let (main, minor) = glossary::split_minor(events, |e| (e.kind, e.text.0.as_str()));
+        for (k, e) in main.iter().enumerate() {
+            widgets::named_value(
+                ui,
+                &format!("Session {n} event {}", k + 1),
+                &event_text(e, p),
+                false,
+            );
+        }
+        let minor: Vec<String> = minor.iter().map(|e| event_text(e, p)).collect();
+        widgets::minor_changes(
+            ui,
+            &format!("session-minor-{n}"),
+            &format!("Session {n} minor event"),
+            &minor,
+        );
+    }
+    ui.label(RichText::new("Episodes").strong());
+    let detail = app
+        .sessions
+        .detail
+        .as_ref()
+        .filter(|(k, _)| *k == key)
+        .map(|(_, r)| r);
+    match detail {
+        None => {
+            let text = if app.model.is_connected() {
+                "Loading the episodes from the service"
+            } else {
+                "Waiting for the connection to the service"
+            };
+            widgets::named_value(ui, &format!("Session {n} episodes"), text, false);
+        }
+        Some(Err(e)) => {
+            let text = if e.kind == ErrorKind::Unsupported {
+                e.detail.clone()
+            } else {
+                e.page_text("The episodes of this session could not be loaded")
+            };
+            widgets::named_value(ui, &format!("Session {n} episodes"), &text, false);
+        }
+        Some(Ok(t)) if t.episodes.is_empty() => {
+            widgets::named_value(
+                ui,
+                &format!("Session {n} episodes"),
+                "No limiter episode in this session",
+                false,
+            );
+        }
+        Some(Ok(t)) => {
+            for (k, e) in t.episodes.iter().enumerate() {
+                widgets::named_value(
+                    ui,
+                    &format!("Session {n} episode {}", k + 1),
+                    &episode_text(e, p, true, &app.sessions.devices),
+                    false,
+                );
+            }
+            if t.episodes_left_out > 0 {
+                widgets::named_value(
+                    ui,
+                    &format!("Session {n} episodes left out"),
+                    &format!("{} more episodes are not listed", t.episodes_left_out),
+                    false,
+                );
+            }
+        }
+    }
+}
+
+fn events_part(ui: &mut egui::Ui, app: &App, reply: &SessionsReply) {
+    egui::CollapsingHeader::new(format!("Events ({})", reply.events.len()))
+        .id_salt("sessions-events")
+        .default_open(true)
+        .show(ui, |ui| {
+            if reply.events.is_empty() {
+                widgets::named_value(ui, "Events", "No event in this period", false);
+            }
+            // H2-15: the minor changes (Game Mode, BitLocker, list positions) are folded after the others.
+            let (main, minor) =
+                glossary::split_minor(reply.events.iter().rev(), |e| (e.kind, e.text.0.as_str()));
+            for (i, e) in main.iter().enumerate() {
+                widgets::named_value(
+                    ui,
+                    &format!("Event {}", i + 1),
+                    &event_text(e, &app.profile),
+                    false,
+                );
+            }
+            let minor: Vec<String> = minor.iter().map(|e| event_text(e, &app.profile)).collect();
+            widgets::minor_changes(ui, "sessions-minor-events", "Minor event", &minor);
+            if reply.events_left_out > 0 {
+                widgets::named_value(
+                    ui,
+                    "Events left out",
+                    &format!(
+                        "{} less important events are not listed (minor changes and sleep first); choose a \
+                         shorter range",
+                        reply.events_left_out
+                    ),
+                    false,
+                );
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// N6 F3: the energy answer of a session past the raw retention, from minute buckets on 10 s columns, is not
+    /// kept, and the session is asked again in columns of at least 60 s; an answer that fits its columns is kept.
+    #[test]
+    fn a_coarser_energy_answer_asks_the_session_again_in_wider_columns() {
+        use perfy_wire::ui::{SeriesData, Tier};
+        let t = |s: i64| Timestamp::from_secs(1_790_000_040 + s);
+        let key: SessionKey = (t(0), t(900), 2);
+        let grid = Grid::of(t(0), t(900), ENERGY_COLUMNS);
+        assert_eq!(grid.width_us, 10 * SECOND_US);
+        let answer = |tier| -> EnergyAnswer {
+            Ok((
+                SeriesData {
+                    tier,
+                    series: Vec::new(),
+                },
+                crate::ui::source::ColumnMeans::default(),
+            ))
+        };
+        let mut state = SessionsState {
+            energy_pending: Some((7, key, grid)),
+            ..SessionsState::default()
+        };
+        assert!(state.accept_energy(7, &answer(Tier::Minute)));
+        assert!(state.energy.is_none() && state.energy_pending.is_none());
+        assert_eq!(state.energy_floor_us(key), 60 * SECOND_US);
+        assert_eq!(state.energy_floor_us((t(0), t(901), 2)), 0);
+        let wider = Grid::at_least(t(0), t(900), ENERGY_COLUMNS, state.energy_floor_us(key));
+        assert_eq!(wider.width_us, 60 * SECOND_US);
+        state.energy_pending = Some((8, key, wider));
+        assert!(state.accept_energy(8, &answer(Tier::Minute)));
+        assert!(
+            state
+                .energy
+                .as_ref()
+                .is_some_and(|(k, g, _)| *k == key && *g == wider)
+        );
+    }
+
+    /// The episodes of a session are asked per minute over its span, at least a minute and at most 31 days, with
+    /// its workload only when the code is known; any times give a valid request.
+    #[test]
+    fn a_session_asks_its_episodes_over_its_span() {
+        let t = |s: i64| Timestamp::from_secs(1_790_000_000 + s);
+        let r = detail_request((t(0), t(600), 2));
+        assert_eq!((r.from, r.to, r.workload), (t(0), t(600), Some(2)));
+        assert_eq!(r.per, TimelinePer::Minute);
+        let r = detail_request((t(10), t(0), 200));
+        assert!(r.from < r.to);
+        assert_eq!(r.workload, None);
+        let r = detail_request((
+            Timestamp::from_micros(i64::MIN),
+            Timestamp::from_micros(i64::MAX),
+            1,
+        ));
+        assert!(r.to.micros() - r.from.micros() <= MAX_RANGE_S * SECOND_US);
+    }
+
+    /// H2-14 (TL-31D class): a session of 40 days whose end is not on a whole minute asks a range the service
+    /// accepts once it rounds `from` down and `to` up to minutes: at most 31 days after that rounding.
+    #[test]
+    fn a_long_session_asks_a_range_the_service_accepts_after_its_rounding() {
+        let end = Timestamp::from_micros(1_790_000_000 * SECOND_US + 17 * SECOND_US + 250_000);
+        let start = Timestamp::from_micros(end.micros() - 40 * 86_400 * SECOND_US);
+        let r = detail_request((start, end, 2));
+        let minute = 60 * SECOND_US;
+        let from = r.from.micros().div_euclid(minute) * minute;
+        let to = (r.to.micros() + minute - 1).div_euclid(minute) * minute;
+        assert!(
+            to - from <= MAX_RANGE_S * SECOND_US,
+            "the service would see {} s",
+            (to - from) / SECOND_US
+        );
+        assert_eq!(r.to, end, "its end is kept");
+    }
+
+    /// H2-10: a pressure score reads in words from 0.6, and a score that is not a number says nothing.
+    #[test]
+    fn a_peak_reads_in_words_only_when_it_came_close_to_the_limit() {
+        assert_eq!(peak_word(0.97), Some("at its limit"));
+        assert_eq!(peak_word(0.9), Some("at its limit"));
+        assert_eq!(peak_word(0.75), Some("high"));
+        assert_eq!(peak_word(0.59), None);
+        assert_eq!(peak_word(f32::NAN), None);
+        assert_eq!(peak_word(f32::INFINITY), None);
+    }
+
+    /// A range opened from Advice is kept within 31 days, its end kept.
+    #[test]
+    fn a_range_is_at_most_31_days() {
+        let mut s = SessionsState::default();
+        let now = Timestamp::from_secs(1_790_000_000);
+        s.open_range(Timestamp::from_micros(i64::MIN), now, Some(3));
+        let (from, to) = s.range_at(now);
+        assert_eq!(to, now);
+        assert_eq!(to.micros() - from.micros(), MAX_RANGE_S * SECOND_US);
+        assert_eq!(s.workload, Some(3));
+        s.choose(Span::Day1);
+        assert_eq!(
+            s.range_at(now).0,
+            Timestamp::from_secs(1_790_000_000 - 86_400)
+        );
+    }
+}

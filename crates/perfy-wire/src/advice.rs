@@ -1,0 +1,561 @@
+//! The advice and Compare replies of the UI pipe (v2, M7b; docs/design/ipc.md §6.3): structured, bounded
+//! documents that the collector fills from `perfy_analyze` and the client renders (the Advice page, Compare,
+//! `perfy report`). The collector cuts every text to its cap at a character boundary and every list to its cap
+//! (with a last line saying how many were left out), so that a reply filled to every cap fits in a 16 MiB frame.
+//!
+//! Texts are the analysis' own words plus inventory values, image names, labels and annotations, all external
+//! input: clients escape them before printing (`perfy_model::sanitize`) and never build links from them.
+
+use crate::codec::{
+    DecodeError, EncodeError, Reader, Wire, Writer, decode_text, encode_text, wire_enum,
+    wire_struct,
+};
+use perfy_model::time::Timestamp;
+
+/// Longest text of an advice document, bytes.
+pub const MAX_LINE: usize = 1024;
+/// Items of the day-0 list.
+pub const MAX_DAY0_ITEMS: usize = 48;
+/// Workload sections (one per workload).
+pub const MAX_WORKLOADS: usize = 7;
+/// Items of one workload section.
+pub const MAX_WORKLOAD_ITEMS: usize = 12;
+/// Cross-workload items.
+pub const MAX_CROSS_ITEMS: usize = 16;
+/// Evidence lines of one item.
+pub const MAX_EVIDENCE: usize = 16;
+/// Missing-input lines of one item.
+pub const MAX_MISSING: usize = 12;
+/// Free-fix actions of one item.
+pub const MAX_ACTIONS: usize = 8;
+/// Sources of one item.
+pub const MAX_SOURCES: usize = 6;
+/// Notes of one item.
+pub const MAX_NOTES: usize = 8;
+/// Items that come first.
+pub const MAX_AFTER: usize = 6;
+/// Lines naming the inputs read.
+pub const MAX_INPUTS: usize = 16;
+/// Classifier versions.
+pub const MAX_VERSIONS: usize = 16;
+/// State shares of a workload.
+pub const MAX_STATES: usize = 4;
+/// Limiter shares of a workload or a comparison.
+pub const MAX_LIMITERS: usize = 32;
+/// Change events and marks listed with the advice.
+pub const MAX_EVENTS: usize = 256;
+/// Metrics of a comparison.
+pub const MAX_METRICS: usize = 16;
+/// Warnings and not-checked lines of a comparison.
+pub const MAX_WARNINGS: usize = 16;
+
+/// A text of at most [`MAX_LINE`] bytes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Line(pub String);
+
+impl Line {
+    /// `text` cut at a character boundary to at most [`MAX_LINE`] bytes (the last character replaced by `…`
+    /// when cut).
+    pub fn cut(text: &str) -> Line {
+        if text.len() <= MAX_LINE {
+            return Line(text.to_owned());
+        }
+        let budget = MAX_LINE.saturating_sub('…'.len_utf8());
+        let mut end = 0;
+        for (i, c) in text.char_indices() {
+            let next = i.saturating_add(c.len_utf8());
+            if next > budget {
+                break;
+            }
+            end = next;
+        }
+        let mut out = text.get(..end).unwrap_or_default().to_owned();
+        out.push('…');
+        Line(out)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Wire for Line {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        encode_text(w, &self.0, "advice text", MAX_LINE)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        decode_text(r, "advice text", MAX_LINE).map(Line)
+    }
+}
+
+/// A list cut to `max` entries; when cut, the last kept entry is replaced by "... and n more".
+pub fn capped(lines: impl IntoIterator<Item = String>, max: usize) -> Vec<Line> {
+    let all: Vec<String> = lines.into_iter().collect();
+    if all.len() <= max {
+        return all.iter().map(|l| Line::cut(l)).collect();
+    }
+    let keep = max.saturating_sub(1);
+    let mut out: Vec<Line> = all.iter().take(keep).map(|l| Line::cut(l)).collect();
+    out.push(Line(format!(
+        "... and {} more",
+        all.len().saturating_sub(keep)
+    )));
+    out
+}
+
+wire_enum! {
+    /// The state of an advice item (day-0 states of advisor.md §11, plus the early signal of §6.1).
+    pub enum ItemState: u8, "advice item state" {
+        Alert = 1,
+        Advised = 2,
+        Watching = 3,
+        Ok = 4,
+        NotApplicable = 5,
+        InsufficientEvidence = 6,
+        EarlySignal = 7,
+    }
+}
+
+wire_enum! {
+    /// Severity on the machine-check scale.
+    pub enum ItemSeverity: u8, "advice severity" {
+        Info = 1,
+        Warning = 2,
+        Critical = 3,
+    }
+}
+
+wire_enum! {
+    /// Cost classes (advisor.md §6.3).
+    pub enum ItemCost: u8, "advice cost" {
+        Free = 1,
+        Low = 2,
+        Medium = 3,
+        High = 4,
+    }
+}
+
+wire_enum! {
+    /// Confidence classes.
+    pub enum ItemConfidence: u8, "advice confidence" {
+        Low = 1,
+        Medium = 2,
+        High = 3,
+    }
+}
+
+/// One piece of evidence: where it comes from and its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceLine {
+    pub source: Line,
+    pub value: Line,
+}
+
+wire_struct!(EvidenceLine {
+    source: plain,
+    value: plain,
+});
+
+/// One advice item: a day-0 rule's check or a telemetry rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdviceItem {
+    /// `D1`, `D2 stability watch`, `GAME.display`.
+    pub id: Line,
+    pub title: Line,
+    pub state: ItemState,
+    /// The state as text (`watching until 2026-10-18`, `early signal`).
+    pub state_text: Line,
+    pub severity: Option<ItemSeverity>,
+    pub cost: Option<ItemCost>,
+    pub confidence: Option<ItemConfidence>,
+    /// Telemetry items: `share × severity × confidence / (1 + cost)`.
+    pub score: Option<f32>,
+    pub summary: Line,
+    pub evidence: Vec<EvidenceLine>,
+    pub missing: Vec<Line>,
+    pub after: Vec<Line>,
+    /// Free fixes, in order.
+    pub actions: Vec<Line>,
+    /// The purchase part with its status (`queued behind D2: ...`).
+    pub purchase: Option<Line>,
+    pub ceiling: Option<Line>,
+    /// Platform facts with their source and as-of date.
+    pub sources: Vec<Line>,
+    pub notes: Vec<Line>,
+}
+
+wire_struct!(AdviceItem {
+    id: plain,
+    title: plain,
+    state: plain,
+    state_text: plain,
+    severity: plain,
+    cost: plain,
+    confidence: plain,
+    score: plain,
+    summary: plain,
+    evidence: (list "evidence", MAX_EVIDENCE),
+    missing: (list "missing inputs", MAX_MISSING),
+    after: (list "items first", MAX_AFTER),
+    actions: (list "actions", MAX_ACTIONS),
+    purchase: plain,
+    ceiling: plain,
+    sources: (list "sources", MAX_SOURCES),
+    notes: (list "notes", MAX_NOTES),
+});
+
+/// A name with a share (0-1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Share {
+    pub name: Line,
+    pub share: f32,
+}
+
+wire_struct!(Share {
+    name: plain,
+    share: plain,
+});
+
+/// The advice of one workload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkloadBlock {
+    /// Workload code (analytics.md §4: 1 VR, 2 GAME, 3 BUILD, 4 AI, 5 VM, 6 MEDIA, 7 OTHER).
+    pub workload: u8,
+    pub sessions: u32,
+    pub seconds: u64,
+    pub days: u32,
+    pub confidence: Option<f32>,
+    /// The evidence minimum as text; `None` without workload-specific rules.
+    pub minimum: Option<Line>,
+    pub minimum_met: bool,
+    pub states: Vec<Share>,
+    pub limiters: Vec<Share>,
+    /// GAME: median session fps p50 and lowest fps p1.
+    pub fps_p50: Option<f32>,
+    pub fps_p1: Option<f32>,
+    pub items: Vec<AdviceItem>,
+}
+
+wire_struct!(WorkloadBlock {
+    workload: plain,
+    sessions: plain,
+    seconds: plain,
+    days: plain,
+    confidence: plain,
+    minimum: plain,
+    minimum_met: plain,
+    states: (list "state shares", MAX_STATES),
+    limiters: (list "limiter shares", MAX_LIMITERS),
+    fps_p50: plain,
+    fps_p1: plain,
+    items: (list "workload items", MAX_WORKLOAD_ITEMS),
+});
+
+wire_enum! {
+    /// What a listed event is.
+    pub enum EventKind: u8, "advice event kind" {
+        /// An inventory fact changed (`text`: `key: old -> new`).
+        Change = 1,
+        /// An annotation (`text`: its kind and text).
+        Annotation = 2,
+        /// A `perfy run` result (`text`: label, wall time, CPU time, exit code).
+        Run = 3,
+        /// A start or stop mark without a run result (`text`: start or stop and the label); Sessions only.
+        Mark = 4,
+        /// The PC went to sleep; Sessions only.
+        Sleep = 5,
+        /// The PC woke up (`text` says when no wake-up notice arrived); Sessions only.
+        Wake = 6,
+        /// The wall clock stepped (`text`: direction and size); Sessions only.
+        ClockStep = 7,
+        /// The disk was full and samples were held or dropped (`text`: until when, frames dropped); Sessions only.
+        DiskFull = 8,
+        /// A stored block that could not be read was set aside; Sessions only.
+        SetAside = 9,
+    }
+}
+
+/// A change event, annotation or run of the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventLine {
+    pub at: Timestamp,
+    pub kind: EventKind,
+    pub text: Line,
+}
+
+wire_struct!(EventLine {
+    at: plain,
+    kind: plain,
+    text: plain,
+});
+
+/// The reply to `Advice`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdviceReply {
+    /// "Now" of the evaluation.
+    pub at: Timestamp,
+    pub inventory_at: Option<Timestamp>,
+    /// The telemetry window.
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub versions: Vec<u32>,
+    /// What was read (one line each).
+    pub inputs: Vec<Line>,
+    pub day0: Vec<AdviceItem>,
+    pub workloads: Vec<WorkloadBlock>,
+    pub cross: Vec<AdviceItem>,
+    /// Change events, annotations and runs of the window, oldest first.
+    pub events: Vec<EventLine>,
+}
+
+wire_struct!(AdviceReply {
+    at: plain,
+    inventory_at: plain,
+    from: plain,
+    to: plain,
+    versions: (list "classifier versions", MAX_VERSIONS),
+    inputs: (list "inputs", MAX_INPUTS),
+    day0: (list "day-0 items", MAX_DAY0_ITEMS),
+    workloads: (list "workloads", MAX_WORKLOADS),
+    cross: (list "cross-workload items", MAX_CROSS_ITEMS),
+    events: (list "events", MAX_EVENTS),
+});
+
+/// Timed parts of one Advice evaluation (`AdviceStatus`, protocol 5).
+pub const MAX_PARTS: usize = 32;
+
+wire_enum! {
+    /// How an Advice evaluation ended (protocol 5).
+    pub enum EvaluationOutcome: u8, "advice evaluation outcome" {
+        /// The result was kept.
+        Done = 1,
+        /// A store read failed (`error` names it); the previous result stays.
+        Failed = 2,
+        /// The evaluation passed its deadline and was interrupted; the previous result stays.
+        DeadlinePassed = 3,
+        /// The service stopped during the evaluation.
+        Stopped = 4,
+    }
+}
+
+/// One timed part of an evaluation: its name and wall time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartTime {
+    pub name: Line,
+    pub us: u64,
+}
+
+wire_struct!(PartTime {
+    name: plain,
+    us: plain,
+});
+
+/// The last Advice evaluation: when it started, its total and per-part wall times, how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluationLine {
+    pub started: Timestamp,
+    pub total_us: u64,
+    pub outcome: EvaluationOutcome,
+    /// In the order they ran; they add up to about `total_us`.
+    pub parts: Vec<PartTime>,
+    pub error: Option<Line>,
+}
+
+wire_struct!(EvaluationLine {
+    started: plain,
+    total_us: plain,
+    outcome: plain,
+    parts: (list "evaluation parts", MAX_PARTS),
+    error: plain,
+});
+
+/// The reply to `AdviceStatus` (protocol 5, ADVICE-BG): the state of the service's Advice evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdviceStatusReply {
+    /// The `at` of the result the `Advice` request answers with; `None` before the first result.
+    pub computed_at: Option<Timestamp>,
+    /// An evaluation is running now.
+    pub running: bool,
+    /// Evaluations since the service started.
+    pub evaluations: u32,
+    pub last: Option<EvaluationLine>,
+}
+
+wire_struct!(AdviceStatusReply {
+    computed_at: plain,
+    running: plain,
+    evaluations: plain,
+    last: plain,
+});
+
+/// `Compare{a, b, workload, label}`: two windows, filtered by a workload code or a run label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompareRequest {
+    pub a_from: Timestamp,
+    pub a_to: Timestamp,
+    pub b_from: Timestamp,
+    pub b_to: Timestamp,
+    pub workload: Option<u8>,
+    pub label: Option<crate::ui::MarkLabel>,
+}
+
+impl Wire for CompareRequest {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        if self.a_from >= self.a_to || self.b_from >= self.b_to {
+            return Err(EncodeError::Invalid(
+                "a compare window does not end after it starts",
+            ));
+        }
+        if self.workload.is_some() && self.label.is_some() {
+            return Err(EncodeError::Invalid(
+                "a workload and a label cannot be combined",
+            ));
+        }
+        self.a_from.encode(w)?;
+        self.a_to.encode(w)?;
+        self.b_from.encode(w)?;
+        self.b_to.encode(w)?;
+        self.workload.encode(w)?;
+        self.label.encode(w)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let req = CompareRequest {
+            a_from: Timestamp::decode(r)?,
+            a_to: Timestamp::decode(r)?,
+            b_from: Timestamp::decode(r)?,
+            b_to: Timestamp::decode(r)?,
+            workload: Option::<u8>::decode(r)?,
+            label: Option::<crate::ui::MarkLabel>::decode(r)?,
+        };
+        if req.a_from >= req.a_to || req.b_from >= req.b_to {
+            return Err(DecodeError::Invalid(
+                "a compare window does not end after it starts",
+            ));
+        }
+        if req.workload.is_some() && req.label.is_some() {
+            return Err(DecodeError::Invalid(
+                "a workload and a label cannot be combined",
+            ));
+        }
+        Ok(req)
+    }
+}
+
+/// A side's mean with its 95 % interval.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EstimateLine {
+    pub n: u32,
+    pub mean: f64,
+    pub lo: Option<f64>,
+    pub hi: Option<f64>,
+}
+
+wire_struct!(EstimateLine {
+    n: plain,
+    mean: plain,
+    lo: plain,
+    hi: plain,
+});
+
+/// One metric of a comparison.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricLine {
+    pub name: Line,
+    pub unit: Line,
+    /// `Some(true)`: higher is better; `Some(false)`: lower is better.
+    pub higher_better: Option<bool>,
+    pub a: Option<EstimateLine>,
+    pub b: Option<EstimateLine>,
+    /// B − A with its interval.
+    pub diff: Option<EstimateLine>,
+}
+
+wire_struct!(MetricLine {
+    name: plain,
+    unit: plain,
+    higher_better: plain,
+    a: plain,
+    b: plain,
+    diff: plain,
+});
+
+/// One side of a comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideLine {
+    pub name: Line,
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub units: u32,
+    pub seconds: u64,
+}
+
+wire_struct!(SideLine {
+    name: plain,
+    from: plain,
+    to: plain,
+    units: plain,
+    seconds: plain,
+});
+
+/// A limiter's share on each side.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimiterPair {
+    pub name: Line,
+    pub a: f32,
+    pub b: f32,
+}
+
+wire_struct!(LimiterPair {
+    name: plain,
+    a: plain,
+    b: plain,
+});
+
+/// The reply to `Compare`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompareReply {
+    pub filter: Line,
+    pub a: SideLine,
+    pub b: SideLine,
+    pub metrics: Vec<MetricLine>,
+    pub limiters: Vec<LimiterPair>,
+    /// Empty: comparable.
+    pub warnings: Vec<Line>,
+    pub not_checked: Vec<Line>,
+}
+
+wire_struct!(CompareReply {
+    filter: plain,
+    a: plain,
+    b: plain,
+    metrics: (list "metrics", MAX_METRICS),
+    limiters: (list "limiters", MAX_LIMITERS),
+    warnings: (list "warnings", MAX_WARNINGS),
+    not_checked: (list "not checked", MAX_WARNINGS),
+});
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_are_cut_at_a_character_boundary_with_an_ellipsis() {
+        assert_eq!(Line::cut("short").as_str(), "short");
+        let long = "é".repeat(600);
+        let cut = Line::cut(&long);
+        assert!(cut.0.len() <= MAX_LINE);
+        assert!(cut.0.ends_with('…'));
+        assert!(cut.0.chars().filter(|c| *c == 'é').count() >= 500);
+    }
+
+    #[test]
+    fn capped_lists_say_how_many_were_left_out() {
+        let lines = (0..10).map(|i| format!("l{i}"));
+        let out = capped(lines, 4);
+        let text: Vec<&str> = out.iter().map(Line::as_str).collect();
+        assert_eq!(text, ["l0", "l1", "l2", "... and 7 more"]);
+        assert_eq!(capped(["a".to_owned()], 4).len(), 1);
+    }
+}

@@ -1,0 +1,267 @@
+
+# cargo-vet config file
+
+[cargo-vet]
+version = "0.10"
+
+[imports.bytecode-alliance]
+url = "https://raw.githubusercontent.com/bytecodealliance/wasmtime/main/supply-chain/audits.toml"
+
+[imports.embark-studios]
+url = "https://raw.githubusercontent.com/EmbarkStudios/rust-ecosystem/main/audits.toml"
+
+[imports.google]
+url = "https://raw.githubusercontent.com/google/supply-chain/main/audits.toml"
+
+[imports.isrg]
+url = "https://raw.githubusercontent.com/divviup/libprio-rs/main/supply-chain/audits.toml"
+
+[imports.mozilla]
+url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
+
+[imports.zcash]
+url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/audits.toml"
+
+[policy.amd-adlx]
+audit-as-crates-io = true
+notes = "Git dependency (AMD's ADLX repository, pinned to a full commit SHA; not on crates.io). cargo-vet treats non-crates.io packages as first-party unless told otherwise, so this policy makes it require the own safe-to-deploy audit of that exact revision (M4a.0)."
+
+[[exemptions.accesskit]]
+version = "0.24.1"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit_consumer, accesskit_windows, accesskit_winit, egui, kittest. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.accesskit_consumer]]
+version = "0.35.0"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit_windows, kittest. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.accesskit_windows]]
+version = "0.32.1"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit_winit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.accesskit_winit]]
+version = "0.32.2"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through egui-winit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.arboard]]
+version = "3.6.1"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through egui-winit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.bytemuck]]
+version = "1.25.2"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through color, ecolor, egui-winit, egui_glow, emath, epaint, font-types, glifo, harfrust, image, peniko, read-fonts, skrifa, vello_common, vello_cpu. Imported audits stop at 1.22.0. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.byteorder-lite]]
+version = "0.1.0"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through image. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.clipboard-win]]
+version = "5.4.1"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through arboard. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.color]]
+version = "0.3.3"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through peniko. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.cursor-icon]]
+version = "1.2.0"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through winit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.dpi]]
+version = "0.1.2"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through winit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.error-code]]
+version = "3.4.0"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through clipboard-win. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.fax]]
+version = "0.2.7"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; not compiled for x86_64-pc-windows-msvc (in the cargo-vet graph through feature unification only); reached through tiff. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.fearless_simd]]
+version = "0.4.1"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through vello_common. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.font-types]]
+version = "0.12.5"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through epaint, read-fonts. Imported audits stop at 0.12.1. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.glifo]]
+version = "0.2.0"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; not compiled for x86_64-pc-windows-msvc (in the cargo-vet graph through feature unification only); reached through vello_cpu. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.glow]]
+version = "0.17.0"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through eframe, egui_glow. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.guillotiere]]
+version = "0.7.0"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through vello_common. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.harfrust]]
+version = "0.12.0"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through epaint. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.hashbrown]]
+version = "0.16.1"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit_consumer, accesskit_windows. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.image]]
+version = "0.25.10"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through arboard, eframe. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.itertools]]
+version = "0.15.0"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through egui. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.kurbo]]
+version = "0.13.1"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through peniko. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.linebender_resource_handle]]
+version = "0.1.1"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through peniko. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.lock_api]]
+version = "0.4.14"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through parking_lot. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.moxcms]]
+version = "0.8.1"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through image. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.once_cell]]
+version = "1.21.4"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through ahash, glutin, read-fonts, tracing-core. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.parking_lot]]
+version = "0.12.5"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through eframe, epaint. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.peniko]]
+version = "0.6.1"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through glifo, vello_common. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.png]]
+version = "0.18.1"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through image. Imported audits stop at 0.18.0-rc. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.polycool]]
+version = "0.4.0"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through kurbo. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.profiling]]
+version = "1.0.18"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through eframe, egui, egui-winit, egui_glow, epaint. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.pxfm]]
+version = "0.1.30"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through moxcms. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.quick-error]]
+version = "2.0.1"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; not compiled for x86_64-pc-windows-msvc (in the cargo-vet graph through feature unification only); reached through tiff. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.scopeguard]]
+version = "1.2.0"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through lock_api. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.self_cell]]
+version = "1.3.0"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through epaint. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.smol_str]]
+version = "0.2.2"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through winit. Imported audits stop at 0.3.2. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.tiff]]
+version = "0.11.3"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; not compiled for x86_64-pc-windows-msvc (in the cargo-vet graph through feature unification only); reached through image. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.toml]]
+version = "1.1.6+spec-1.1.0"
+criteria = "safe-to-run"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). Dev-only (egui_kittest UI tests of perfy), no build script, not a proc-macro, not a build-dependency; reached through egui_kittest. Imported audits stop at 0.8.20. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.toml_parser]]
+version = "1.1.3+spec-1.1.0"
+criteria = "safe-to-run"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). Dev-only (egui_kittest UI tests of perfy), no build script, not a proc-macro, not a build-dependency; reached through toml. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.uuid]]
+version = "1.26.1"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through accesskit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.vello_common]]
+version = "0.1.0"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through glifo, vello_cpu. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.vello_cpu]]
+version = "0.1.0"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through epaint. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.web-time]]
+version = "1.1.0"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; reached through eframe, egui-winit. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.weezl]]
+version = "0.1.12"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; not compiled for x86_64-pc-windows-msvc (in the cargo-vet graph through feature unification only); reached through tiff. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.winnow]]
+version = "1.0.4"
+criteria = "safe-to-run"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). Dev-only (egui_kittest UI tests of perfy), no build script, not a proc-macro, not a build-dependency; reached through toml, toml_parser. Imported audits stop at 0.6.18. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.zune-core]]
+version = "0.5.3"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; not compiled for x86_64-pc-windows-msvc (in the cargo-vet graph through feature unification only); reached through zune-jpeg. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."
+
+[[exemptions.zune-jpeg]]
+version = "0.5.15"
+criteria = "safe-to-deploy"
+notes = "Exemption under docs/security/dependencies.md section 3.6 (M5.0.2, 2026-10-04). UI only (perfy.exe, runs as the reader account), no build script, not a proc-macro, not a build-dependency; not compiled for x86_64-pc-windows-msvc (in the cargo-vet graph through feature unification only); reached through tiff. No imported audit covers this version. Accepted residual risk R15 (egui tree); the graph test keeps it out of the collector, broker, agent and probe."

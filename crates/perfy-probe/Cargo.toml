@@ -1,0 +1,20 @@
+[package]
+name = "perfy-probe"
+description = "Perfy M0b native capability probe: runs every collector source once and writes JSON results."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "perfy-probe"
+path = "src/main.rs"
+
+[dependencies]
+perfy-win = { path = "../perfy-win" }
+
+[dev-dependencies]
+perfy-testkit = { path = "../perfy-testkit" }
+
+[lints]
+workspace = true

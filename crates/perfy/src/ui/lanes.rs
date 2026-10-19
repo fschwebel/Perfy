@@ -1,0 +1,719 @@
+//! Time lanes (docs/design/ui.md §3.3, ui-review-2026-10-06.md UIR-40, wireframe §4.5): named rows over one time
+//! range, each a list of filled segments (solid or hatched, with an optional text), episode outlines and point marks,
+//! under a time axis, with a cursor line. The Timeline page draws its workload, limiter, resource, tag, event and gap
+//! lanes with it; History's context lanes (UIR-46) are to reuse it.
+//!
+//! The lane names stand in a column of their own, each a label node, elided with "…" when longer than the column
+//! (at most [`LABEL_MAX`] points or [`LABEL_SHARE`] of the width) and whole on hover (LUI-30). The plot is one
+//! focusable AccessKit node whose name and value the caller gives (the Timeline's cursor text);
+//! the caller's text (the Timeline's cursor line and Explain panel) is the text equivalent of the drawing. A pointer click reports the
+//! time under the pointer; the caller reads keys while the widget has focus (the arrow keys are kept from egui's
+//! focus navigation then).
+//!
+//! Times are µs since the Unix epoch. [`cover`] splits a range into spans and the gaps between them, so that a
+//! lane's segments and gaps cover the range once, in order, without overlap.
+
+use eframe::egui::{self, Color32, Pos2, Rangef, Rect, Sense, Stroke, Ui};
+
+/// Height of one lane, in points.
+pub const ROW: f32 = 18.0;
+/// The narrowest the column of lane names on the left is, in points.
+pub const LABEL_MIN: f32 = 96.0;
+/// The widest the column of lane names is, in points, and at most [`LABEL_SHARE`] of the widget: a longer name is
+/// elided with "…" and shown whole on hover (LUI-30).
+pub const LABEL_MAX: f32 = 200.0;
+/// The largest share of the widget's width the names take.
+pub const LABEL_SHARE: f32 = 0.2;
+/// Space between a name and the plot, in points.
+const NAME_GAP: f32 = 6.0;
+/// Height of the time axis above the lanes, in points.
+pub const AXIS: f32 = 16.0;
+/// Distance between two hatch lines, in points.
+const HATCH: f32 = 6.0;
+/// Height of a mark's triangle, in points.
+const MARK: f32 = 6.0;
+
+/// How a segment is filled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fill {
+    Solid(Color32),
+    /// Diagonal lines over a light fill of the colour (a capped state, a gap).
+    Hatched(Color32),
+}
+
+/// A filled part of a lane, `[from, to)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Segment {
+    pub from: i64,
+    pub to: i64,
+    pub fill: Fill,
+    /// Written inside the segment when it is wide enough.
+    pub text: Option<String>,
+}
+
+/// A point event on a lane (a tag, a change event, an annotation).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mark {
+    pub at: i64,
+    pub text: String,
+}
+
+/// One named row.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Lane {
+    /// The name drawn on the left ("CPU (single thread)"), elided when longer than the name column.
+    pub name: String,
+    /// The full name or the code behind the short name, on hover of the name.
+    pub hover: Option<String>,
+    pub segments: Vec<Segment>,
+    /// Outlined intervals (limiter episodes), `[from, to)`.
+    pub outlines: Vec<(i64, i64)>,
+    pub marks: Vec<Mark>,
+}
+
+/// The range drawn and its decorations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    /// `[from, to)`, µs; `to > from`.
+    pub from: i64,
+    pub to: i64,
+    /// The cursor's time, drawn as a vertical line.
+    pub cursor: Option<i64>,
+    /// Axis labels at their times.
+    pub ticks: Vec<(i64, String)>,
+}
+
+/// What happened on the widget this frame.
+pub struct Output {
+    pub response: egui::Response,
+    /// The time under a primary pointer click.
+    pub clicked_at: Option<i64>,
+    /// The lane under the pointer and the time under it (the names have their own hover text).
+    pub hovered: Option<(usize, i64)>,
+}
+
+/// A part of a range from [`cover`]: span `index` of the input, or a gap (`None`), over `[from, to)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Piece {
+    pub from: i64,
+    pub to: i64,
+    pub span: Option<usize>,
+}
+
+/// Splits `[from, to)` into the parts of `spans` inside it and the gaps between them, in order, without overlap and
+/// without an empty piece. `spans` are expected in time order without overlap; a span starting before the end of the
+/// previous one keeps only its later part, and a span outside the range or empty is left out.
+pub fn cover((from, to): (i64, i64), spans: &[(i64, i64)]) -> Vec<Piece> {
+    let mut out = Vec::new();
+    let mut at = from;
+    for (i, &(a, b)) in spans.iter().enumerate() {
+        let (a, b) = (a.max(at), b.min(to));
+        if b <= a {
+            continue;
+        }
+        if a > at {
+            out.push(Piece {
+                from: at,
+                to: a,
+                span: None,
+            });
+        }
+        out.push(Piece {
+            from: a,
+            to: b,
+            span: Some(i),
+        });
+        at = b;
+    }
+    if at < to {
+        out.push(Piece {
+            from: at,
+            to,
+            span: None,
+        });
+    }
+    out
+}
+
+/// The x of time `t` on `x` for the range `[from, to)` (not clamped).
+pub fn x_of(t: i64, (from, to): (i64, i64), x: Rangef) -> f32 {
+    // BC-761: times come from the pipe and may be any `i64`: no plain subtraction.
+    let span = to.saturating_sub(from).max(1) as f64;
+    x.min + x.span() * (t.saturating_sub(from) as f64 / span) as f32
+}
+
+/// The time at `px` on `x` for the range `[from, to)`, clamped into the range (its last µs at most).
+pub fn t_at(px: f32, (from, to): (i64, i64), x: Rangef) -> i64 {
+    let f = f64::from(((px - x.min) / x.span().max(1.0)).clamp(0.0, 1.0));
+    let t = from.saturating_add((to.saturating_sub(from) as f64 * f) as i64);
+    t.clamp(from, to.saturating_sub(1).max(from))
+}
+
+/// The colour a fill shows over the lane's background `lane`: egui colours are premultiplied, so a translucent
+/// fill (a run shaded by its confidence) adds the background's share that it lets through.
+pub fn shown(fill: Color32, lane: Color32) -> Color32 {
+    let through = 1.0 - f32::from(fill.a()) / 255.0;
+    let mix = |f: u8, l: u8| (f32::from(f) + f32::from(l) * through).round().min(255.0) as u8;
+    Color32::from_rgb(
+        mix(fill.r(), lane.r()),
+        mix(fill.g(), lane.g()),
+        mix(fill.b(), lane.b()),
+    )
+}
+
+/// The colour of a segment's text over the lane's background `lane`: black or white, whichever contrasts more with
+/// a solid fill as it is drawn over the lane (BC-230: a translucent fill was judged by its premultiplied channels,
+/// which read dark, so the light theme's faint fills got white text); on a hatch, which is mostly the lane's
+/// background, the theme's `text` colour.
+pub fn ink(fill: Fill, text: Color32, lane: Color32) -> Color32 {
+    match fill {
+        Fill::Solid(c) => contrast(shown(c, lane)),
+        Fill::Hatched(_) => text,
+    }
+}
+
+/// The colour right behind a segment's text: a solid fill as drawn over the lane's background `lane`; on a hatch,
+/// whose lines run through the text, a plate of the lane's background drawn under it (BC-230: "Capped (vsync)" read
+/// at 1.1:1 against the dark theme's hatch lines).
+pub fn text_ground(fill: Fill, lane: Color32) -> Color32 {
+    match fill {
+        Fill::Solid(c) => shown(c, lane),
+        Fill::Hatched(_) => lane,
+    }
+}
+
+/// Diagonal hatch lines over `rect`.
+pub fn hatch(painter: &egui::Painter, rect: Rect, colour: Color32) {
+    let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    let stroke = Stroke::new(1.0, colour);
+    let mut x = rect.left() - rect.height();
+    while x < rect.right() {
+        painter.line_segment(
+            [
+                Pos2::new(x, rect.bottom()),
+                Pos2::new(x + rect.height(), rect.top()),
+            ],
+            stroke,
+        );
+        x += HATCH;
+    }
+}
+
+/// `text` cut to fit `width` points in `font`, ending with "…" when cut; whole when it fits.
+pub fn elide(
+    fonts: &mut egui::epaint::FontsView<'_>,
+    text: &str,
+    width: f32,
+    font: &egui::FontId,
+) -> String {
+    let mut fits = |t: &str| {
+        fonts
+            .layout_no_wrap(t.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= width
+    };
+    if fits(text) {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    // The longest prefix that fits with the ellipsis (binary search over the character count).
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let candidate: String = chars.iter().take(mid).collect::<String>() + "\u{2026}";
+        if fits(&candidate) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let kept: String = chars.iter().take(lo).collect();
+    kept.trim_end().to_owned() + "\u{2026}"
+}
+
+/// The width of the name column for `lanes` in a widget `total` points wide: the widest name and the gap, within
+/// [`LABEL_MIN`] and [`LABEL_MAX`] and at most [`LABEL_SHARE`] of `total`.
+fn label_width(ui: &Ui, lanes: &[Lane], total: f32, font: &egui::FontId) -> f32 {
+    let widest = ui.ctx().fonts_mut(|f| {
+        lanes
+            .iter()
+            .map(|l| {
+                f.layout_no_wrap(l.name.clone(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            })
+            .fold(0.0, f32::max)
+    });
+    let most = (total * LABEL_SHARE).clamp(LABEL_MIN, LABEL_MAX);
+    (widest + NAME_GAP).clamp(LABEL_MIN, most)
+}
+
+/// Draws `lanes` over `view` with the full available width: a column of lane names, each a label node (elided to
+/// the column, whole on hover, LUI-30), and the plot, one AccessKit node named `name` with the value `value`.
+pub fn show(ui: &mut Ui, name: &str, value: &str, lanes: &[Lane], view: &View) -> Output {
+    let font = egui::FontId::proportional(12.0);
+    let label = label_width(ui, lanes, ui.available_width(), &font);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        ui.vertical(|ui| {
+            ui.set_width(label);
+            ui.add_space(AXIS);
+            for lane in lanes {
+                lane_name(ui, lane, label, &font);
+            }
+        });
+        plot(ui, (name, value), lanes, view, &font)
+    })
+    .inner
+}
+
+/// One lane name in a `width`-point column: elided to fit, with the full name (or the lane's hover text) on hover.
+fn lane_name(ui: &mut Ui, lane: &Lane, width: f32, font: &egui::FontId) {
+    let shown = ui
+        .ctx()
+        .fonts_mut(|f| elide(f, &lane.name, width - NAME_GAP, font));
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, ROW), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &shown));
+    if ui.is_rect_visible(rect) {
+        ui.painter().text(
+            Pos2::new(rect.left(), rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &shown,
+            font.clone(),
+            ui.visuals().text_color(),
+        );
+    }
+    let hover = match &lane.hover {
+        Some(h) => Some(h.clone()),
+        None => (shown != lane.name).then(|| lane.name.clone()),
+    };
+    if let Some(h) = hover {
+        response.on_hover_text(h);
+    }
+}
+
+/// The plot of the lanes: the axis, the segments, outlines and marks, and the cursor.
+fn plot(
+    ui: &mut Ui,
+    (name, value): (&str, &str),
+    lanes: &[Lane],
+    view: &View,
+    font: &egui::FontId,
+) -> Output {
+    let height = AXIS + ROW * lanes.len() as f32;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+        info.current_text_value = Some(value.to_owned());
+        info
+    });
+    if response.clicked_by(egui::PointerButton::Primary) {
+        response.request_focus();
+    }
+    if response.has_focus() {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+    let range = (view.from, view.to.max(view.from + 1));
+    let xr = rect.x_range();
+    let lane_top = |i: usize| rect.top() + AXIS + ROW * i as f32;
+    let at_pos = |p: Pos2| {
+        let lane = ((p.y - rect.top() - AXIS) / ROW).floor();
+        let lane = (lane >= 0.0 && (lane as usize) < lanes.len()).then_some(lane as usize);
+        (lane, t_at(p.x, range, xr))
+    };
+    let clicked_at = response
+        .clicked_by(egui::PointerButton::Primary)
+        .then(|| response.interact_pointer_pos())
+        .flatten()
+        .map(|p| at_pos(p).1);
+    let hovered = response.hover_pos().and_then(|p| match at_pos(p) {
+        (Some(lane), t) => Some((lane, t)),
+        (None, _) => None,
+    });
+    if !ui.is_rect_visible(rect) {
+        return Output {
+            response,
+            clicked_at,
+            hovered,
+        };
+    }
+    let painter = ui.painter_at(rect);
+    let visuals = ui.visuals();
+    let text_colour = visuals.text_color();
+    let weak = visuals.weak_text_color();
+    // The axis.
+    for (t, label) in &view.ticks {
+        let x = x_of(*t, range, xr);
+        if !(xr.min..=xr.max).contains(&x) {
+            continue;
+        }
+        painter.line_segment(
+            [
+                Pos2::new(x, rect.top() + AXIS - 3.0),
+                Pos2::new(x, rect.bottom()),
+            ],
+            Stroke::new(1.0, visuals.faint_bg_color),
+        );
+        let anchor = if x > xr.max - 60.0 {
+            egui::Align2::RIGHT_TOP
+        } else {
+            egui::Align2::LEFT_TOP
+        };
+        painter.text(
+            Pos2::new(x + 2.0, rect.top()),
+            anchor,
+            label,
+            font.clone(),
+            text_colour,
+        );
+    }
+    for (i, lane) in lanes.iter().enumerate() {
+        let top = lane_top(i);
+        let row = Rect::from_min_max(
+            Pos2::new(xr.min, top + 1.0),
+            Pos2::new(xr.max, top + ROW - 1.0),
+        );
+        painter.rect_filled(row, 0.0, visuals.extreme_bg_color);
+        for s in &lane.segments {
+            let (a, b) = (
+                x_of(s.from, range, xr).max(xr.min),
+                x_of(s.to, range, xr).min(xr.max),
+            );
+            if b <= a {
+                continue;
+            }
+            // At least one point wide, so that a one-second run in a day stays visible.
+            let r = Rect::from_min_max(
+                Pos2::new(a, row.top()),
+                Pos2::new(b.max(a + 1.0), row.bottom()),
+            );
+            match s.fill {
+                Fill::Solid(c) => {
+                    painter.rect_filled(r, 0.0, c);
+                }
+                Fill::Hatched(c) => {
+                    painter.rect_filled(r, 0.0, c.gamma_multiply(0.25));
+                    hatch(&painter, r, c);
+                }
+            }
+            if let Some(text) = &s.text {
+                let ink = ink(s.fill, text_colour, visuals.extreme_bg_color);
+                let galley = painter.layout_no_wrap(text.clone(), font.clone(), ink);
+                if galley.size().x + 6.0 < r.width() {
+                    let at = Pos2::new(r.left() + 3.0, r.center().y - galley.size().y / 2.0);
+                    if let Fill::Hatched(_) = s.fill {
+                        painter.rect_filled(
+                            Rect::from_min_size(at, galley.size()).expand(1.0),
+                            2.0,
+                            text_ground(s.fill, visuals.extreme_bg_color),
+                        );
+                    }
+                    painter.galley(at, galley, text_colour);
+                }
+            }
+        }
+        for &(a, b) in &lane.outlines {
+            let (a, b) = (
+                x_of(a, range, xr).max(xr.min),
+                x_of(b, range, xr).min(xr.max),
+            );
+            if b > a {
+                painter.rect_stroke(
+                    Rect::from_min_max(
+                        Pos2::new(a, row.top()),
+                        Pos2::new(b.max(a + 2.0), row.bottom()),
+                    ),
+                    0.0,
+                    Stroke::new(1.5, text_colour),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        for m in &lane.marks {
+            let x = x_of(m.at, range, xr);
+            if !(xr.min..=xr.max).contains(&x) {
+                continue;
+            }
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(x, row.top() + MARK),
+                    Pos2::new(x - MARK / 2.0, row.top()),
+                    Pos2::new(x + MARK / 2.0, row.top()),
+                ],
+                text_colour,
+                Stroke::NONE,
+            ));
+            painter.line_segment(
+                [Pos2::new(x, row.top()), Pos2::new(x, row.bottom())],
+                Stroke::new(1.0, weak),
+            );
+        }
+    }
+    if let Some(c) = view.cursor {
+        let x = x_of(c, range, xr);
+        if (xr.min..=xr.max).contains(&x) {
+            painter.line_segment(
+                [Pos2::new(x, rect.top() + AXIS), Pos2::new(x, rect.bottom())],
+                Stroke::new(2.0, visuals.selection.stroke.color),
+            );
+        }
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            2.0,
+            visuals.selection.stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    Output {
+        response,
+        clicked_at,
+        hovered,
+    }
+}
+
+/// Black or white, whichever has the higher WCAG 2 contrast with the opaque colour `fill`.
+fn contrast(fill: Color32) -> Color32 {
+    let ratio = crate::ui::contrast;
+    if ratio(Color32::BLACK, fill) >= ratio(Color32::WHITE, fill) {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn covers(range: (i64, i64), pieces: &[Piece]) -> Result<(), String> {
+        let mut at = range.0;
+        for p in pieces {
+            if p.from != at || p.to <= p.from {
+                return Err(format!("piece {p:?} at {at}"));
+            }
+            at = p.to;
+        }
+        if at != range.1 {
+            return Err(format!("ends at {at}, not {}", range.1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spans_and_gaps_cover_the_range() {
+        let pieces = cover((0, 100), &[(10, 20), (20, 30), (50, 120)]);
+        assert_eq!(
+            pieces,
+            [
+                Piece {
+                    from: 0,
+                    to: 10,
+                    span: None
+                },
+                Piece {
+                    from: 10,
+                    to: 20,
+                    span: Some(0)
+                },
+                Piece {
+                    from: 20,
+                    to: 30,
+                    span: Some(1)
+                },
+                Piece {
+                    from: 30,
+                    to: 50,
+                    span: None
+                },
+                Piece {
+                    from: 50,
+                    to: 100,
+                    span: Some(2)
+                },
+            ]
+        );
+        assert_eq!(
+            cover((0, 10), &[]),
+            [Piece {
+                from: 0,
+                to: 10,
+                span: None
+            }]
+        );
+    }
+
+    /// UIR-40: whatever the spans (in order, overlapping, outside the range, empty), the pieces cover the range once,
+    /// in order and without overlap, and every span piece lies within its span.
+    #[test]
+    fn pieces_cover_the_range_without_overlap() {
+        perfy_testkit::check("lanes-cover", 2000, |rng, _| {
+            let from = rng.range_i64(-1_000, 1_000);
+            let to = from + rng.range_i64(1, 5_000);
+            let n = rng.below(20) as usize;
+            let mut spans: Vec<(i64, i64)> = (0..n)
+                .map(|_| {
+                    let a = rng.range_i64(from - 500, to + 500);
+                    (a, a + rng.range_i64(-10, 800))
+                })
+                .collect();
+            if rng.chance(0.5) {
+                spans.sort_unstable();
+            }
+            let pieces = cover((from, to), &spans);
+            covers((from, to), &pieces)?;
+            for p in &pieces {
+                if let Some(i) = p.span {
+                    let (a, b) = spans[i];
+                    if p.from < a || p.to > b {
+                        return Err(format!("{p:?} outside span {i} {:?}", spans[i]));
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// Bug class BC-230: the text of a hatched segment ("Capped (vsync)") was picked against the hatch colour, white
+    /// on the light theme's mostly white hatch.
+    #[test]
+    fn text_on_a_hatch_takes_the_theme_colour() {
+        let light = egui::Visuals::light();
+        let grey = light.weak_text_color();
+        // The former choice, against the hatch colour, differs from the theme's text colour.
+        assert_ne!(contrast(grey), light.text_color());
+        let lane = light.extreme_bg_color;
+        assert_eq!(
+            ink(Fill::Hatched(grey), light.text_color(), lane),
+            light.text_color()
+        );
+        assert_eq!(
+            ink(
+                Fill::Solid(Color32::from_rgb(250, 230, 70)),
+                light.text_color(),
+                lane
+            ),
+            Color32::BLACK
+        );
+        assert_eq!(
+            ink(
+                Fill::Solid(Color32::from_rgb(0, 34, 80)),
+                light.text_color(),
+                lane
+            ),
+            Color32::WHITE
+        );
+    }
+
+    /// BC-230 (M5.236): the text of a hatched segment (the Timeline's capped state and gaps, hatched in the weak
+    /// text colour) reaches the WCAG 2 floor of 4.5:1 against what is right behind it, in both themes; against the
+    /// hatch lines alone it does not.
+    #[test]
+    fn text_on_a_hatch_meets_the_contrast_floor() {
+        use crate::ui::{MIN_CONTRAST, contrast as ratio, visuals};
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let v = visuals(theme);
+            let fill = Fill::Hatched(v.weak_text_color());
+            let text = ink(fill, v.text_color(), v.extreme_bg_color);
+            let ground = text_ground(fill, v.extreme_bg_color);
+            let r = ratio(text, ground);
+            assert!(r >= MIN_CONTRAST, "{theme:?}: {r:.2}:1");
+            assert!(ratio(text, v.weak_text_color()) < MIN_CONTRAST, "{theme:?}");
+        }
+    }
+
+    /// LUI-30: a name that fits is kept whole; a longer one keeps the longest prefix that fits with "…".
+    #[test]
+    fn long_names_are_elided_to_the_width() {
+        let ctx = egui::Context::default();
+        let font = egui::FontId::proportional(12.0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.ctx().fonts_mut(|f| {
+                let name = "Disk WDC WD80EAZZ-00BKLB0";
+                let whole = f
+                    .layout_no_wrap(name.to_owned(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                assert_eq!(elide(f, name, whole + 1.0, &font), name);
+                let cut = elide(f, name, whole / 2.0, &font);
+                assert!(cut.ends_with('\u{2026}') && cut.len() < name.len(), "{cut}");
+                let width = f
+                    .layout_no_wrap(cut.clone(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                assert!(width <= whole / 2.0, "{cut}: {width}");
+                assert_eq!(elide(f, name, 0.0, &font), "\u{2026}");
+            })
+        });
+        out.textures_delta.clear();
+    }
+
+    /// Bug class BC-230: a segment shaded by its confidence is translucent; its text colour was chosen from the
+    /// premultiplied channels, which read dark, so the light theme's faint fills (Idle, a low-confidence run) got
+    /// white text on a light grey at about 2:1. The text of every solid fill the Timeline draws, at every shade,
+    /// reaches the 4.5:1 floor against the fill as drawn over the lane, in both themes.
+    #[test]
+    fn text_on_a_translucent_fill_meets_the_contrast_floor() {
+        use crate::ui::{MIN_CONTRAST, contrast as ratio, visuals};
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let v = visuals(theme);
+            let lane = v.extreme_bg_color;
+            let mut fills = vec![v.text_color(), v.weak_text_color()];
+            fills.extend(crate::ui::palette::colours(v.dark_mode));
+            for c in fills {
+                for shade in [0.2, 0.35, 0.5, 0.75, 1.0] {
+                    let fill = Fill::Solid(c.gamma_multiply(shade));
+                    let r = ratio(ink(fill, v.text_color(), lane), text_ground(fill, lane));
+                    assert!(r >= MIN_CONTRAST, "{theme:?} {c:?} at {shade}: {r:.2}:1");
+                }
+            }
+        }
+        // A faint grey over white is light: black text, not white.
+        let light = visuals(egui::Theme::Light);
+        let faint = Fill::Solid(light.weak_text_color().gamma_multiply(0.6));
+        assert_eq!(
+            ink(faint, light.text_color(), light.extreme_bg_color),
+            Color32::BLACK
+        );
+    }
+
+    #[test]
+    fn times_and_positions_map_both_ways() {
+        let x = Rangef::new(100.0, 1100.0);
+        let range = (0, 1_000_000);
+        assert_eq!(x_of(500_000, range, x), 600.0);
+        assert_eq!(t_at(600.0, range, x), 500_000);
+        // Outside the plot: clamped to the range's first and last µs.
+        assert_eq!(t_at(50.0, range, x), 0);
+        assert_eq!(t_at(5_000.0, range, x), 999_999);
+    }
+
+    /// BC-761: the times of a reply (a run, an episode, an event) may be any `i64`, and so may the range: the
+    /// mapping never overflows and stays finite (the property test of tests/ui_faults.rs found `t - from`).
+    #[test]
+    fn extreme_times_map_without_overflow() {
+        let x = Rangef::new(100.0, 1100.0);
+        let extremes = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
+        for from in extremes {
+            for to in extremes {
+                for t in extremes {
+                    assert!(!x_of(t, (from, to), x).is_nan(), "{t} in {from}..{to}");
+                }
+                let at = t_at(600.0, (from, to), x);
+                assert!(at >= from.min(to) || to < from, "{at}");
+            }
+        }
+        assert_eq!(cover((0, 10), &[(i64::MIN, i64::MAX)]).len(), 1);
+    }
+}

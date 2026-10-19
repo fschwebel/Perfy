@@ -1,0 +1,736 @@
+//! The UI pipe server (ipc.md §3, §5, §6): the console host's `--pipe <name>` serves the UI message set on
+//! `\\.\pipe\<name>` (a `perfy-dev-<pid>-<random>` or `perfy-test-<uuid>` name, owner and full control the
+//! current user, client rights for SYSTEM); the installed service serves `\\.\pipe\Perfy.Ui.v1` (owner and full
+//! control `NT SERVICE\Perfy`, client rights for SYSTEM, Administrators and each reader; [`PipeSpec`]).
+//!
+//! - [`perfy_ipc::server::Listener`] keeps a listening instance at all times and stops on a squatter;
+//!   [`IpcServer::fatal`] reports it and the host exits.
+//! - Each connection runs [`session::serve`]: `Hello` within 2 s with an exact version and build, the caller
+//!   identified by its token (never by message fields), at most 4 connections per caller SID, disconnect
+//!   after 10 minutes without a request (a live subscription counts as activity), requests answered in order,
+//!   above normal priority within the connection's request budget and at normal beyond it ([`budget`], T3-F02).
+//! - Store reads run on the [`pool::QueryPool`] with a timeout; `Subscribe` reads the [`ring::LiveRing`]
+//!   that the runtime's sink feeds.
+//! - Protocol 3: `Processes` reads the latest process rows the runtime's sink left in the ring; `Timeline`,
+//!   `Explain` ([`timeline_wire`], at most one `Explain` per caller SID at a time), `Health` and
+//!   `QuerySeriesMeans` read the store on the query pool.
+//! - Protocol 4: `Sessions` ([`sessions_wire`]) reads the workload sessions and events of up to 31 days on the
+//!   query pool, as one of the caller's costly store reads.
+//! - Protocol 5: `AdviceStatus` returns the last Advice evaluation's part times from memory ([`advice_bg`]).
+//! - Protocol 6: `QuerySeriesCoverage` reads as `QuerySeriesMeans` and adds each series' sampling period and each
+//!   column's sample count (POWER-COVERAGE).
+//! - `Annotate` and `Mark` (v2, the only writes) go to the writer thread as events with the caller's SID,
+//!   without waiting on its queue; at most [`NOTES_PER_MINUTE`] per caller SID per minute and [`NOTES_PER_DAY`] per
+//!   caller SID per UTC day ([`Notes`], SG3a decision D3).
+//! - Agents (M4a.1, ipc.md §7): the installed service also serves `\\.\pipe\Perfy.Agent.v1` (same descriptor and
+//!   readers, agent client kind only; the UI pipe refuses that kind); a console-host pipe serves both message sets
+//!   (ipc.md §1), the agent set when the host has an [`AgentHub`]. Agent connections run
+//!   [`agent_session::serve`] and report to the hub.
+//! - Stop (BC-67): [`IpcServer::begin_stop`] sets the stop flag (sessions leave their push loop and cap their
+//!   writes at [`STOP_WRITE`]); the host then stops the runtime and flushes the store, and only then
+//!   [`IpcServer::stop_within`] waits a bounded time for the connections and the query pool. A client that
+//!   reads slowly therefore cannot delay the final flush or the service stop.
+
+pub mod advice_bg;
+pub mod advice_wire;
+mod agent_session;
+pub mod budget;
+pub mod handlers;
+pub mod pool;
+pub mod ring;
+mod session;
+pub mod sessions_wire;
+pub mod timeline_wire;
+
+use crate::agent_hub::AgentHub;
+use perfy_collect::assembler::ProviderStatus;
+use perfy_ipc::server::{Connection, Handler, Listener, ListenerConfig};
+use perfy_model::log::Logger;
+use perfy_model::sanitize::Redaction;
+use perfy_store::shared_open::SharedOpenBlock;
+use perfy_wire::ui::ServiceState;
+use ring::LiveRing;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Annotations and marks per caller SID in any 60 s (ipc.md §6.2).
+pub const NOTES_PER_MINUTE: usize = 10;
+const NOTE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Annotations and marks per caller SID per UTC day (SG3a decision D3: annotations and marks are kept forever, so
+/// the daily cap bounds what one account can store, about 1000 rows of at most 700 B a day).
+pub const NOTES_PER_DAY: u32 = 1000;
+
+/// Which limit refused a note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteLimit {
+    /// [`NOTES_PER_MINUTE`] in the last 60 s.
+    Minute,
+    /// [`NOTES_PER_DAY`] in the current UTC day.
+    Day,
+}
+
+/// The accepted notes of one SID: their times in the last minute and the count of the current UTC day.
+#[derive(Default)]
+struct NoteCount {
+    minute: std::collections::VecDeque<Instant>,
+    day: i64,
+    today: u32,
+}
+
+/// The per-SID limits of `Annotate` and `Mark`. In memory: a collector restart starts the day's count again
+/// (restarts are not in a client's control; the minute limit still holds).
+#[derive(Default)]
+pub struct Notes(HashMap<String, NoteCount>);
+
+impl Notes {
+    /// Records a request of `sid` at `now`, in UTC day `day` (days since 1970-01-01), if it is within both limits.
+    pub fn admit(&mut self, sid: &str, now: Instant, day: i64) -> Result<(), NoteLimit> {
+        self.0.retain(|_, c| {
+            c.day == day
+                || c.minute
+                    .back()
+                    .is_some_and(|t| now.saturating_duration_since(*t) < NOTE_WINDOW)
+        });
+        let c = self.0.entry(sid.to_owned()).or_default();
+        while c
+            .minute
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= NOTE_WINDOW)
+        {
+            c.minute.pop_front();
+        }
+        if c.day != day {
+            c.day = day;
+            c.today = 0;
+        }
+        if c.minute.len() >= NOTES_PER_MINUTE {
+            return Err(NoteLimit::Minute);
+        }
+        if c.today >= NOTES_PER_DAY {
+            return Err(NoteLimit::Day);
+        }
+        c.minute.push_back(now);
+        c.today = c.today.saturating_add(1);
+        Ok(())
+    }
+}
+
+/// Where annotations and marks are stored: the writer thread's queue and the clock that dates a mark.
+#[derive(Clone)]
+pub struct StoreLink {
+    pub sender: perfy_store::writer_thread::FrameSender,
+    pub clock: Arc<dyn perfy_model::time::Clock>,
+}
+
+/// The longest write once the server is stopping.
+pub const STOP_WRITE: Duration = Duration::from_millis(200);
+/// How long [`IpcServer::stop`] waits for the connections and the query pool.
+pub const STOP_WAIT: Duration = Duration::from_secs(2);
+
+/// Protocol limits (ipc.md §6.2). Tests shorten them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// `Hello` must arrive within this time of the connection.
+    pub hello_timeout: Duration,
+    /// A connection without a request and without a subscription for this long is closed.
+    pub idle_timeout: Duration,
+    /// Connections per caller SID.
+    pub per_caller: usize,
+    /// A reply or push not read by the client within this time (plus 1 s per MiB) closes the connection.
+    pub write_timeout: Duration,
+    /// A store request not answered within this time gets `Error{Timeout}`.
+    pub query_timeout: Duration,
+    /// Costly store reads (`QuerySeries`, `QuerySeriesMeans`, `QuerySeriesCoverage`, `Timeline`, `Compare`, `Advice`, `Explain`,
+    /// `Sessions`) of one caller SID running on the query pool at a time, counted until each job ends, also after
+    /// its request timed out (CR-R10-F02); one more gets `Unavailable`.
+    pub jobs_per_caller: usize,
+    /// Subscriptions per connection.
+    pub subscriptions: usize,
+    /// Connections in all.
+    pub connections: usize,
+    /// Pipe buffer size in bytes.
+    pub buffer: u32,
+    /// When the background worker evaluates the advice (ADVICE-BG).
+    pub advice: advice_bg::Schedule,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            hello_timeout: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(600),
+            per_caller: 4,
+            write_timeout: Duration::from_secs(5),
+            query_timeout: Duration::from_secs(5),
+            jobs_per_caller: 2,
+            subscriptions: 8,
+            connections: perfy_ipc::server::DEFAULT_MAX_CONNECTIONS,
+            buffer: perfy_ipc::server::BUFFER_BYTES,
+            advice: advice_bg::Schedule::default(),
+        }
+    }
+}
+
+/// What the host publishes for `Status` and `Diagnostics`.
+#[derive(Debug, Clone)]
+pub struct HostView {
+    pub state: ServiceState,
+    pub providers: Vec<ProviderStatus>,
+    /// The configuration file was rejected (at start or by the last reload).
+    pub config_error: bool,
+    /// When the writer thread last committed a stage row (read from its status every few seconds).
+    pub last_stage_commit: Option<perfy_model::time::Timestamp>,
+    /// The online classifier's counters (`Health`, SG4-F07); `None` without the classifier.
+    pub analytics: Option<perfy_wire::health::AnalyticsCounters>,
+    /// The frame-timing capture's counters; `None` without the capture.
+    pub frame_timing: Option<perfy_wire::health::FrameTimingCounters>,
+    /// The store is in its disk-full state.
+    pub disk_full: bool,
+    /// The writer thread reported an error.
+    pub store_error: bool,
+}
+
+/// Which message sets a listener serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeRole {
+    /// The service's UI pipe: UI and CLI clients.
+    Ui,
+    /// The service's agent pipe: the agent only.
+    Agent,
+    /// A console-host pipe: every client kind (the agent kind when the host has an agent hub).
+    Console,
+}
+
+/// Limits of an agent connection (ipc.md §7.3). Tests shorten them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentLimits {
+    /// A connection without any message for this long is closed (three heartbeat intervals).
+    pub silence_timeout: Duration,
+    /// Bytes per second an agent may send (frame prefixes included), with a burst of one second's worth.
+    pub bytes_per_s: u32,
+    /// A message the agent does not read within this time closes the connection.
+    pub write_timeout: Duration,
+}
+
+impl Default for AgentLimits {
+    fn default() -> Self {
+        AgentLimits {
+            silence_timeout: Duration::from_secs(3 * perfy_wire::agent::HEARTBEAT_INTERVAL_S),
+            bytes_per_s: 64 * 1024,
+            write_timeout: Duration::from_secs(2),
+        }
+    }
+}
+
+/// State shared by the connections.
+pub struct Context {
+    pub db_path: PathBuf,
+    /// Applied to every free text sent to clients: the data directory and user-profile paths.
+    pub redaction: Redaction,
+    pub log: Arc<Logger>,
+    pub ring: LiveRing,
+    pub limits: Limits,
+    /// The agents' registry; `None`: agent connections are refused.
+    pub agents: Option<Arc<AgentHub>>,
+    pub agent_limits: AgentLimits,
+    /// The store readers' shared copy of the open block (V5.11): one copy for every pipe request, brought up
+    /// to date with the stage rows committed since the previous request.
+    pub open_block: Arc<SharedOpenBlock>,
+    started: Instant,
+    host: Mutex<HostView>,
+    pool: pool::QueryPool,
+    /// Per caller SID: its connections and its request budget (R2-F01: the budget outlives a connection, so a
+    /// reconnect does not refill it).
+    callers: Mutex<HashMap<String, Caller>>,
+    /// Set once the writer thread runs (the pipe starts before it).
+    store: Mutex<Option<StoreLink>>,
+    notes: Mutex<Notes>,
+    /// Caller SIDs with an `Explain` in flight (ipc.md §6.2: one at a time per caller).
+    explains: Mutex<std::collections::HashSet<String>>,
+    /// Costly pool jobs running per caller SID ([`Limits::jobs_per_caller`]).
+    jobs: Mutex<HashMap<String, usize>>,
+    /// The `Diagnostics` reply's stored-sample totals, read at most every
+    /// [`handlers::STORED_TOTALS_MAX_AGE`] (N3-CPU).
+    pub stored_totals: Arc<handlers::StoredTotals>,
+    /// The last Advice evaluation, for `AdviceStatus` (ADVICE-BG).
+    pub advice: Arc<advice_bg::Evaluations>,
+    /// The background Advice worker; `None` when its thread did not start (`Advice` is then evaluated on the
+    /// query pool, as before ADVICE-BG).
+    pub worker: std::sync::OnceLock<advice_bg::Worker>,
+    /// Reads the volatile inventory facts again for each evaluation of the advice as of now (LC-06); set by the
+    /// host with the writer thread, absent in replays and tests.
+    pub refresh: std::sync::OnceLock<Arc<dyn crate::advice_cmd::Refresh>>,
+    /// The read turns the Advice worker's evaluations share with the relabel (RELABEL, `crate::read_turns`).
+    pub turns: Arc<crate::read_turns::ReadTurns>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The connections of one caller SID and the request budget they share (T3-F02, R2-F01). An entry without a
+/// connection is kept until its bucket would be full again, so closing and reconnecting refills nothing.
+struct Caller {
+    connections: usize,
+    budget: budget::Budget,
+}
+
+/// One connection slot of a caller SID; released on drop.
+pub struct CallerSlot {
+    ctx: Arc<Context>,
+    sid: String,
+}
+
+impl CallerSlot {
+    /// Takes one request's token from the caller's budget, shared by all its connections (R2-F01).
+    pub fn take(&self, now: Instant) -> budget::Priority {
+        let mut callers = lock(&self.ctx.callers);
+        callers
+            .get_mut(&self.sid)
+            .map_or(budget::Priority::Normal, |c| c.budget.take(now))
+    }
+}
+
+impl Drop for CallerSlot {
+    fn drop(&mut self) {
+        let mut callers = lock(&self.ctx.callers);
+        if let Some(c) = callers.get_mut(&self.sid) {
+            c.connections = c.connections.saturating_sub(1);
+        }
+    }
+}
+
+/// The `Explain` in flight of one caller SID; released on drop (when the query pool's job ends, also after the
+/// request timed out).
+pub struct ExplainSlot {
+    ctx: Arc<Context>,
+    sid: String,
+}
+
+impl Drop for ExplainSlot {
+    fn drop(&mut self) {
+        lock(&self.ctx.explains).remove(&self.sid);
+    }
+}
+
+/// One costly pool job of a caller SID; released on drop (when the pool's job ends, also after the request timed
+/// out, or when the pool refused the job).
+pub struct JobSlot {
+    ctx: Arc<Context>,
+    sid: String,
+}
+
+impl Drop for JobSlot {
+    fn drop(&mut self) {
+        let mut jobs = lock(&self.ctx.jobs);
+        if let Some(n) = jobs.get_mut(&self.sid) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                jobs.remove(&self.sid);
+            }
+        }
+    }
+}
+
+impl Context {
+    /// Takes the `Explain` slot of `sid`, or `None` while one of its `Explain` requests runs.
+    pub fn begin_explain(self: &Arc<Self>, sid: &str) -> Option<ExplainSlot> {
+        lock(&self.explains)
+            .insert(sid.to_owned())
+            .then(|| ExplainSlot {
+                ctx: Arc::clone(self),
+                sid: sid.to_owned(),
+            })
+    }
+
+    /// Takes a costly-job slot of `sid`, or `None` while [`Limits::jobs_per_caller`] of its jobs run (CR-R10-F02:
+    /// a timed-out job keeps its pool thread until it ends, so a caller that re-sends a slow request on each of its
+    /// connections could otherwise hold every thread).
+    pub fn begin_job(self: &Arc<Self>, sid: &str) -> Option<JobSlot> {
+        let mut jobs = lock(&self.jobs);
+        let n = jobs.get(sid).copied().unwrap_or(0);
+        if n >= self.limits.jobs_per_caller {
+            return None;
+        }
+        jobs.insert(sid.to_owned(), n + 1);
+        Some(JobSlot {
+            ctx: Arc::clone(self),
+            sid: sid.to_owned(),
+        })
+    }
+
+    /// Takes a connection slot of `sid`, or `None` when the caller has [`Limits::per_caller`] already.
+    pub fn acquire(self: &Arc<Self>, sid: &str) -> Option<CallerSlot> {
+        let now = Instant::now();
+        let mut callers = lock(&self.callers);
+        // Entries without a connection whose bucket is full again carry no state: dropped, so the table holds
+        // only the SIDs connected now or within the last BURST / RATE seconds.
+        callers.retain(|_, c| c.connections > 0 || !c.budget.full_at(now));
+        let c = callers.entry(sid.to_owned()).or_insert_with(|| Caller {
+            connections: 0,
+            budget: budget::Budget::new(now),
+        });
+        if c.connections >= self.limits.per_caller {
+            return None;
+        }
+        c.connections += 1;
+        Some(CallerSlot {
+            ctx: Arc::clone(self),
+            sid: sid.to_owned(),
+        })
+    }
+
+    pub fn host(&self) -> HostView {
+        lock(&self.host).clone()
+    }
+
+    pub fn uptime(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    pub fn store(&self) -> Option<StoreLink> {
+        lock(&self.store).clone()
+    }
+
+    /// "Now" for `Advice`: the store's clock (a replay's clock in a replaying console host), else UTC now.
+    pub fn now(&self) -> perfy_model::time::Timestamp {
+        self.store()
+            .map_or_else(crate::format::utc_now, |s| s.clock.now_utc())
+    }
+
+    /// Whether `sid` may store one more annotation or mark now (the day is the UTC day of [`Context::now`]).
+    pub fn admit_note(&self, sid: &str) -> Result<(), NoteLimit> {
+        let day = self.now().micros().div_euclid(86_400_000_000);
+        lock(&self.notes).admit(sid, Instant::now(), day)
+    }
+}
+
+/// The pipe a host serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipeSpec {
+    /// A console-host name (`perfy-dev-*`, `perfy-test-*`; `Perfy.` names refused): owner the current user.
+    Console(String),
+    /// The installed service's UI pipe `Perfy.Ui.v1` (ipc.md §6.1): served only by `NT SERVICE\Perfy`, with a
+    /// client entry for each reader (user account SIDs).
+    Service { readers: Vec<String> },
+}
+
+impl PipeSpec {
+    /// The name of the service's agent pipe, if this spec has one.
+    pub fn agent_name(&self) -> Option<&'static str> {
+        match self {
+            PipeSpec::Console(_) => None,
+            PipeSpec::Service { .. } => Some(perfy_ipc::name::AGENT_PIPE),
+        }
+    }
+
+    /// The pipe name (without `\\.\pipe\`).
+    pub fn name(&self) -> &str {
+        match self {
+            PipeSpec::Console(name) => name,
+            PipeSpec::Service { .. } => perfy_ipc::name::UI_PIPE,
+        }
+    }
+
+    /// The checked name and the SDDL of the pipe for a server whose token user is `user`. The service pipe is
+    /// refused to any other account than `NT SERVICE\Perfy`: the owner must be the server's own SID.
+    pub fn resolve(&self, user: &str) -> Result<(String, String), String> {
+        match self {
+            PipeSpec::Console(name) => {
+                perfy_ipc::name::check_console_name(name).map_err(|e| e.to_string())?;
+                let sddl = perfy_ipc::sddl::console_host(user).map_err(|e| e.to_string())?;
+                Ok((name.clone(), sddl))
+            }
+            PipeSpec::Service { readers } => {
+                let service = perfy_ipc::sddl::PERFY_SERVICE;
+                if user != service {
+                    return Err(format!(
+                        "the pipe {} is served only by NT SERVICE\\Perfy ({service}), not by {user}",
+                        perfy_ipc::name::UI_PIPE
+                    ));
+                }
+                let readers: Vec<&str> = readers.iter().map(String::as_str).collect();
+                let sddl =
+                    perfy_ipc::sddl::ui_pipe(service, &readers).map_err(|e| e.to_string())?;
+                Ok((perfy_ipc::name::UI_PIPE.to_owned(), sddl))
+            }
+        }
+    }
+}
+
+/// The running pipe server.
+pub struct IpcServer {
+    listener: Listener,
+    /// The service's agent pipe.
+    agent_listener: Option<Listener>,
+    ctx: Arc<Context>,
+}
+
+impl IpcServer {
+    /// Creates the console-host pipe `name` (failing if the name is taken: "pipe in use") and starts serving.
+    #[cfg(test)]
+    pub fn start(
+        name: &str,
+        db_path: PathBuf,
+        ring: LiveRing,
+        limits: Limits,
+        log: Arc<Logger>,
+    ) -> Result<IpcServer, String> {
+        IpcServer::start_spec(
+            &PipeSpec::Console(name.to_owned()),
+            db_path,
+            ring,
+            limits,
+            log,
+            None,
+        )
+    }
+
+    /// Creates the pipe of `spec` (failing if the name is taken: "pipe in use") and starts serving; with an
+    /// agent hub, the service's agent pipe too, and the agent message set on a console pipe.
+    pub fn start_spec(
+        spec: &PipeSpec,
+        db_path: PathBuf,
+        ring: LiveRing,
+        limits: Limits,
+        log: Arc<Logger>,
+        agents: Option<Arc<AgentHub>>,
+    ) -> Result<IpcServer, String> {
+        IpcServer::start_full(
+            spec,
+            db_path,
+            ring,
+            limits,
+            log,
+            agents,
+            AgentLimits::default(),
+        )
+    }
+
+    /// [`IpcServer::start_spec`] with explicit agent limits (tests).
+    pub fn start_full(
+        spec: &PipeSpec,
+        db_path: PathBuf,
+        ring: LiveRing,
+        limits: Limits,
+        log: Arc<Logger>,
+        agents: Option<Arc<AgentHub>>,
+        agent_limits: AgentLimits,
+    ) -> Result<IpcServer, String> {
+        IpcServer::start_inner(spec, db_path, ring, limits, log, agents, agent_limits, None)
+    }
+
+    /// A console pipe serving the message sets of `role` (tests of the service's UI and agent roles, which
+    /// only `NT SERVICE\Perfy` may serve under their production names).
+    #[cfg(test)]
+    pub fn start_role(
+        name: &str,
+        role: PipeRole,
+        db_path: PathBuf,
+        agents: Option<Arc<AgentHub>>,
+    ) -> Result<IpcServer, String> {
+        IpcServer::start_inner(
+            &PipeSpec::Console(name.to_owned()),
+            db_path,
+            LiveRing::default(),
+            Limits::default(),
+            crate::logging::null(),
+            agents,
+            AgentLimits::default(),
+            Some(role),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        spec: &PipeSpec,
+        db_path: PathBuf,
+        ring: LiveRing,
+        limits: Limits,
+        log: Arc<Logger>,
+        agents: Option<Arc<AgentHub>>,
+        agent_limits: AgentLimits,
+        role_override: Option<PipeRole>,
+    ) -> Result<IpcServer, String> {
+        let user = perfy_win::token::process_user_sid()
+            .map_err(|e| format!("cannot read the current user: {e}"))?;
+        let (name, sddl) = spec.resolve(&user)?;
+        let name = name.as_str();
+        let pool = pool::QueryPool::start(pool::THREADS, pool::QUEUE, Arc::clone(&log))
+            .map_err(|e| format!("cannot start the query pool: {e}"))?;
+        let redaction = Redaction::from_env(db_path.parent());
+        let ctx = Arc::new(Context {
+            db_path,
+            redaction,
+            log,
+            ring,
+            limits,
+            agents,
+            agent_limits,
+            open_block: Arc::new(SharedOpenBlock::new()),
+            started: Instant::now(),
+            host: Mutex::new(HostView {
+                state: ServiceState::Starting,
+                providers: Vec::new(),
+                config_error: false,
+                last_stage_commit: None,
+                analytics: None,
+                frame_timing: None,
+                disk_full: false,
+                store_error: false,
+            }),
+            pool,
+            callers: Mutex::new(HashMap::new()),
+            store: Mutex::new(None),
+            notes: Mutex::new(Notes::default()),
+            explains: Mutex::new(std::collections::HashSet::new()),
+            jobs: Mutex::new(HashMap::new()),
+            stored_totals: Arc::default(),
+            advice: Arc::default(),
+            worker: std::sync::OnceLock::new(),
+            refresh: std::sync::OnceLock::new(),
+            turns: Arc::default(),
+        });
+        // ADVICE-BG: the worker holds the context weakly, so dropping the server ends it.
+        let weak = Arc::downgrade(&ctx);
+        let jobs = move || {
+            let ctx = weak.upgrade()?;
+            Some(advice_bg::Job {
+                db: ctx.db_path.clone(),
+                shared: Arc::clone(&ctx.open_block),
+                at: ctx.now(),
+                refresh: ctx.refresh.get().cloned(),
+            })
+        };
+        match advice_bg::Worker::start(
+            limits.advice,
+            Arc::clone(&ctx.log),
+            Arc::clone(&ctx.advice),
+            jobs,
+            advice_bg::taking_turns(advice_bg::store_evaluate(), Arc::clone(&ctx.turns)),
+        ) {
+            Ok(worker) => {
+                let _ = ctx.worker.set(worker);
+            }
+            Err(e) => ctx.log.warn(
+                "advice",
+                &format!("advice worker not started, Advice runs on the query pool: {e}"),
+            ),
+        }
+        let listen = |name: &str, role: PipeRole| {
+            let config = ListenerConfig {
+                max_connections: limits.connections,
+                out_buffer: limits.buffer,
+                in_buffer: limits.buffer,
+                ..ListenerConfig::new(name, sddl.clone())
+            };
+            let handler_ctx = Arc::clone(&ctx);
+            let handler: Handler =
+                Arc::new(move |c: Connection| session::serve(c, &handler_ctx, role));
+            Listener::start(config, handler).map_err(|e| e.to_string())
+        };
+        let (role, agent_name) = match spec {
+            PipeSpec::Console(_) => (PipeRole::Console, None),
+            PipeSpec::Service { .. } => (PipeRole::Ui, spec.agent_name()),
+        };
+        let listener = listen(name, role_override.unwrap_or(role))?;
+        let agent_listener = match (agent_name, &ctx.agents) {
+            (Some(agent), Some(_)) => Some(listen(agent, PipeRole::Agent)?),
+            _ => None,
+        };
+        Ok(IpcServer {
+            listener,
+            agent_listener,
+            ctx,
+        })
+    }
+
+    /// Connects `Annotate` and `Mark` to the writer thread (until then they are answered `Unavailable`).
+    pub fn set_store(&self, link: StoreLink) {
+        *lock(&self.ctx.store) = Some(link);
+    }
+
+    /// Lets every evaluation of the advice as of now read the volatile inventory facts again (LC-06).
+    pub fn set_refresh(&self, refresh: Arc<dyn crate::advice_cmd::Refresh>) {
+        let _ = self.ctx.refresh.set(refresh);
+    }
+
+    /// Publishes the host's state, provider statuses, configuration state and last stage commit.
+    pub fn set_host(&self, view: HostView) {
+        *lock(&self.ctx.host) = view;
+    }
+
+    /// Connections being handled.
+    pub fn connections(&self) -> usize {
+        self.listener.active() + self.agent_listener.as_ref().map_or(0, Listener::active)
+    }
+
+    /// Set when the server stopped on its own (a squatter took the name or its instances).
+    pub fn fatal(&self) -> Option<String> {
+        self.listener
+            .fatal()
+            .or_else(|| self.agent_listener.as_ref().and_then(Listener::fatal))
+    }
+
+    /// Starts the stop without waiting: `Status` reports `Stopping`, no connection is accepted any more and
+    /// every session ends at its next check (its writes are capped at [`STOP_WRITE`]).
+    pub fn begin_stop(&self) {
+        let host = self.ctx.host();
+        self.set_host(HostView {
+            state: ServiceState::Stopping,
+            ..host
+        });
+        self.listener.request_stop();
+        if let Some(agents) = &self.agent_listener {
+            agents.request_stop();
+        }
+        if let Some(worker) = self.ctx.worker.get() {
+            worker.request_stop();
+        }
+    }
+
+    /// Asks the Advice worker for an evaluation after an inventory or settings change (ADVICE-BG).
+    pub fn advice_trigger(&self) -> Option<advice_bg::Trigger> {
+        self.ctx.worker.get().map(advice_bg::Worker::trigger)
+    }
+
+    /// The read turns of the Advice worker's evaluations, for the relabel (RELABEL): the two never read the store at
+    /// the same time.
+    pub fn read_turns(&self) -> Arc<crate::read_turns::ReadTurns> {
+        Arc::clone(&self.ctx.turns)
+    }
+
+    /// Stops accepting, ends the connections, then the query pool and the Advice worker, waiting at most `wait` in
+    /// all. Returns the connection, query and worker threads still running when the wait ended (left to end on
+    /// their own), with the Advice refresh's inventory reading that still runs (N3L-F01, at most one).
+    pub fn stop_within(self, wait: Duration) -> usize {
+        let deadline = Instant::now() + wait;
+        self.begin_stop();
+        let mut connections = self.listener.stop_within(wait);
+        if let Some(agents) = self.agent_listener {
+            connections += agents.stop_within(deadline.saturating_duration_since(Instant::now()));
+        }
+        let queries = self
+            .ctx
+            .pool
+            .stop_within(deadline.saturating_duration_since(Instant::now()));
+        let advice = self.ctx.worker.get().map_or(0, |w| {
+            w.stop_within(deadline.saturating_duration_since(Instant::now()))
+        });
+        let reading = self.ctx.refresh.get().map_or(0, |r| r.running());
+        connections + queries + advice + reading
+    }
+
+    /// [`IpcServer::stop_within`] [`STOP_WAIT`].
+    pub fn stop(self) {
+        let _ = self.stop_within(STOP_WAIT);
+    }
+}
+
+#[cfg(test)]
+mod agent_tests;
+#[cfg(test)]
+mod tests;

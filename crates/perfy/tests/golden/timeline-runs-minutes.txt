@@ -1,0 +1,11 @@
+02:00:00–02:00:59 (1 min 00 s) | Workload: No workload | Not limited (idle), high confidence (75 %)
+02:01:00–02:02:59 (2 min 00 s) | Workload: Compiling | Limited by: CPU (all cores), high confidence (80 %)
+02:03:00–02:03:59 (1 min 00 s) | Workload: No workload | Not limited (idle), high confidence (75 %)
+Visible period (4 min 00 s)
+No workload · 2 min 00 s (50 %)
+Not limited (idle) · 100 %
+Compiling · 2 min 00 s (50 %)
+Limited by CPU (all cores) · 100 %
+1 episode · Not recorded: 0 gaps (0 s)
+Limited by: CPU (all cores), high confidence (79 %) · 02:01:00–02:02:59 · 2 min 00 s · sustained · Workload: Compiling · Top CPU time: cl.exe 27 %
+Compiling · 02:01:00–02:02:59 · 2 min 00 s · Limited by: CPU (all cores) 97 % · Top CPU time: cl.exe 27 %

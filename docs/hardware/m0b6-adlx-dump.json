@@ -1,0 +1,475 @@
+{
+  "schema": "perfy-adlx-dump/1",
+  "milestone": "M0b.6",
+  "files": {
+    "amdadlx64.dll": {
+      "ok": true,
+      "links": 2,
+      "other_names": [
+        "C:\\Windows\\System32\\DriverStore\\FileRepository\\u0212345.inf_amd64_1a2b3c4d5e6f7a8b\\B026470\\amdadlx64.dll"
+      ],
+      "version": "32.0.31041.3013",
+      "signature": "catalog",
+      "signer": "Microsoft Windows Hardware Compatibility Publisher"
+    },
+    "atiadlxx.dll": {
+      "ok": true,
+      "links": 2,
+      "other_names": [
+        "C:\\Windows\\System32\\DriverStore\\FileRepository\\u0212345.inf_amd64_1a2b3c4d5e6f7a8b\\B026470\\atiadlxx.dll"
+      ],
+      "version": "32.0.31041.3013",
+      "signature": "catalog",
+      "signer": "Microsoft Windows Hardware Compatibility Publisher"
+    }
+  },
+  "adlx": {
+    "available": true,
+    "runtime_version": "1.5.0.124",
+    "requested_version": "1.5.0.124",
+    "module_audits": [
+      {
+        "stage": "after-load",
+        "ok": true,
+        "modules": 47
+      },
+      {
+        "stage": "after-initialize",
+        "ok": true,
+        "modules": 55
+      },
+      {
+        "stage": "after-last-call",
+        "ok": true,
+        "modules": 58
+      }
+    ],
+    "result": {
+      "services": {
+        "sampling_interval_ms": 1000,
+        "sampling_interval_range_ms": [
+          250,
+          5000,
+          250
+        ],
+        "history_size_range_s": [
+          50,
+          150,
+          1
+        ]
+      },
+      "gpus": [
+        {
+          "name": "AMD Radeon(TM) Graphics",
+          "vendor_id": "1002",
+          "device_id": "13C0",
+          "revision_id": "C9",
+          "type": 1,
+          "hardware_id": "PCI\\VEN_1002&DEV_13C0&SUBSYS_7E491462&REV_C9",
+          "d3dkmt_match": true,
+          "total_vram_mb": 2048,
+          "vram_type": "DDR5",
+          "total_vram_vs_d3dkmt_dedicated": {
+            "reference_bytes": 2119966720,
+            "as_mib_bytes": 2147483648,
+            "as_mb_bytes": 2048000000,
+            "error_mib": 0.013,
+            "error_mb": 0.034,
+            "unit": "MiB"
+          },
+          "support_level": 3,
+          "support": [
+            {
+              "metric": "GPUUsage",
+              "unit": "%",
+              "supported": true,
+              "range": [
+                0,
+                100
+              ]
+            },
+            {
+              "metric": "GPUClockSpeed",
+              "unit": "MHz",
+              "supported": true,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "GPUVRAMClockSpeed",
+              "unit": "MHz",
+              "supported": true,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "GPUTemperature",
+              "unit": "degC",
+              "supported": true,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "GPUHotspotTemperature",
+              "unit": "degC",
+              "supported": false,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "GPUPower",
+              "unit": "W",
+              "supported": true,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "GPUTotalBoardPower",
+              "unit": "W",
+              "supported": false,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "GPUFanSpeed",
+              "unit": "rpm",
+              "supported": false,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "GPUVRAM",
+              "unit": "MB",
+              "supported": true,
+              "range": [
+                0,
+                2048
+              ]
+            },
+            {
+              "metric": "GPUVoltage",
+              "unit": "mV",
+              "supported": true,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "GPUIntakeTemperature",
+              "unit": "degC",
+              "supported": false,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "GPUMemoryTemperature",
+              "unit": "degC",
+              "supported": false,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "NPUFrequency",
+              "unit": "MHz",
+              "supported": false,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "NPUActivityLevel",
+              "unit": "%",
+              "supported": false,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "GPUSharedMemory",
+              "unit": "MB",
+              "supported": true,
+              "range": [
+                0,
+                46648
+              ]
+            },
+            {
+              "metric": "GPUFanDuty",
+              "unit": "%",
+              "supported": false,
+              "range": {
+                "adlx_result": 12
+              }
+            }
+          ],
+          "metrics_level": 3,
+          "sample_timestamp_ms": 25813456,
+          "sample": {
+            "GPUUsage": 0,
+            "GPUClockSpeed": 600,
+            "GPUVRAMClockSpeed": 2400,
+            "GPUTemperature": 50,
+            "GPUHotspotTemperature": {
+              "adlx_result": 12
+            },
+            "GPUPower": 107,
+            "GPUTotalBoardPower": {
+              "adlx_result": 12
+            },
+            "GPUFanSpeed": {
+              "adlx_result": 12
+            },
+            "GPUVRAM": 3,
+            "GPUVoltage": 1204,
+            "GPUIntakeTemperature": {
+              "adlx_result": 12
+            },
+            "GPUMemoryTemperature": {
+              "adlx_result": 12
+            },
+            "NPUFrequency": {
+              "adlx_result": 12
+            },
+            "NPUActivityLevel": {
+              "adlx_result": 12
+            },
+            "GPUSharedMemory": 4,
+            "GPUFanDuty": {
+              "adlx_result": 12
+            }
+          },
+          "used_vram_vs_d3dkmt_resident": {
+            "reference_bytes": 3526656,
+            "as_mib_bytes": 3145728,
+            "as_mb_bytes": 3000000,
+            "error_mib": 0.108,
+            "error_mb": 0.149,
+            "unit": "undecided"
+          }
+        },
+        {
+          "name": "AMD Radeon RX 9070",
+          "vendor_id": "1002",
+          "device_id": "7550",
+          "revision_id": "C0",
+          "type": 2,
+          "hardware_id": "PCI\\VEN_1002&DEV_7550&SUBSYS_05721043&REV_C0",
+          "d3dkmt_match": true,
+          "total_vram_mb": 16304,
+          "vram_type": "GDDR6",
+          "total_vram_vs_d3dkmt_dedicated": {
+            "reference_bytes": 16974905344,
+            "as_mib_bytes": 17095983104,
+            "as_mb_bytes": 16304000000,
+            "error_mib": 0.007,
+            "error_mb": 0.04,
+            "unit": "MiB"
+          },
+          "support_level": 3,
+          "support": [
+            {
+              "metric": "GPUUsage",
+              "unit": "%",
+              "supported": true,
+              "range": [
+                0,
+                100
+              ]
+            },
+            {
+              "metric": "GPUClockSpeed",
+              "unit": "MHz",
+              "supported": true,
+              "range": [
+                0,
+                4450
+              ]
+            },
+            {
+              "metric": "GPUVRAMClockSpeed",
+              "unit": "MHz",
+              "supported": true,
+              "range": [
+                0,
+                3000
+              ]
+            },
+            {
+              "metric": "GPUTemperature",
+              "unit": "degC",
+              "supported": true,
+              "range": [
+                0,
+                110
+              ]
+            },
+            {
+              "metric": "GPUHotspotTemperature",
+              "unit": "degC",
+              "supported": true,
+              "range": [
+                0,
+                110
+              ]
+            },
+            {
+              "metric": "GPUPower",
+              "unit": "W",
+              "supported": false,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "GPUTotalBoardPower",
+              "unit": "W",
+              "supported": true,
+              "range": [
+                0,
+                334
+              ]
+            },
+            {
+              "metric": "GPUFanSpeed",
+              "unit": "rpm",
+              "supported": true,
+              "range": [
+                0,
+                6600
+              ]
+            },
+            {
+              "metric": "GPUVRAM",
+              "unit": "MB",
+              "supported": true,
+              "range": [
+                0,
+                16304
+              ]
+            },
+            {
+              "metric": "GPUVoltage",
+              "unit": "mV",
+              "supported": true,
+              "range": [
+                0,
+                1200
+              ]
+            },
+            {
+              "metric": "GPUIntakeTemperature",
+              "unit": "degC",
+              "supported": false,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "GPUMemoryTemperature",
+              "unit": "degC",
+              "supported": true,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "NPUFrequency",
+              "unit": "MHz",
+              "supported": false,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "NPUActivityLevel",
+              "unit": "%",
+              "supported": false,
+              "range": {
+                "adlx_result": 12
+              }
+            },
+            {
+              "metric": "GPUSharedMemory",
+              "unit": "MB",
+              "supported": true,
+              "range": [
+                0,
+                46648
+              ]
+            },
+            {
+              "metric": "GPUFanDuty",
+              "unit": "%",
+              "supported": true,
+              "range": [
+                0,
+                100
+              ]
+            }
+          ],
+          "metrics_level": 3,
+          "sample_timestamp_ms": 25813457,
+          "sample": {
+            "GPUUsage": 0,
+            "GPUClockSpeed": 0,
+            "GPUVRAMClockSpeed": 1,
+            "GPUTemperature": 33,
+            "GPUHotspotTemperature": 37,
+            "GPUPower": {
+              "adlx_result": 12
+            },
+            "GPUTotalBoardPower": 13,
+            "GPUFanSpeed": 0,
+            "GPUVRAM": 1922,
+            "GPUVoltage": 40,
+            "GPUIntakeTemperature": {
+              "adlx_result": 12
+            },
+            "GPUMemoryTemperature": 58,
+            "NPUFrequency": {
+              "adlx_result": 12
+            },
+            "NPUActivityLevel": {
+              "adlx_result": 12
+            },
+            "GPUSharedMemory": 181,
+            "GPUFanDuty": 0
+          },
+          "used_vram_vs_d3dkmt_resident": {
+            "reference_bytes": 2033745920,
+            "as_mib_bytes": 2015363072,
+            "as_mb_bytes": 1922000000,
+            "error_mib": 0.009,
+            "error_mb": 0.055,
+            "unit": "MiB"
+          }
+        }
+      ]
+    }
+  },
+  "adl": {
+    "loaded": false,
+    "reason": "no ADL PMLog FFI yet: it is written from AMD's MIT ADL headers (SG3a-06), not fetched in this track"
+  },
+  "d3dkmt": [
+    {
+      "hardware_id": "PCI\\VEN_1002&DEV_13C0&SUBSYS_7E491462&REV_C9",
+      "dedicated_video_bytes": 2119966720,
+      "resident_local_bytes": 3526656
+    },
+    {
+      "hardware_id": "PCI\\VEN_1002&DEV_7550&SUBSYS_05721043&REV_C0",
+      "dedicated_video_bytes": 16974905344,
+      "resident_local_bytes": 2033745920
+    }
+  ]
+}

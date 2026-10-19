@@ -1,0 +1,160 @@
+//! The writer thread of the console host: the store's writer thread (`perfy_store::writer_thread`, the
+//! only owner of the write connection) with the host's settings, and its status line.
+//!
+//! The store's thread applies frames from a bounded queue, answers status requests, and runs the
+//! maintenance (`seal_due` for idle groups, the daily job when it is due) at start and every
+//! [`MAINTENANCE_EVERY`] on the clock it is given (storage.md §6 and §10). On shutdown it commits what is
+//! pending as a last stage row.
+
+use crate::format;
+use perfy_model::time::{Clock, Timestamp};
+use perfy_store::writer::Writer;
+use perfy_store::writer_thread::{self, ThreadConfig, WriterHandle, WriterStatus};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Time between two maintenance passes.
+pub const MAINTENANCE_EVERY: Duration = Duration::from_secs(60);
+/// Commands queued before a sender blocks.
+pub const QUEUE_CAPACITY: usize = 1024;
+/// How long a status request waits for the writer thread (busy during a long daily job).
+pub const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Starts the writer thread; it runs a maintenance pass at once, then every [`MAINTENANCE_EVERY`].
+pub fn spawn(writer: Writer, clock: Arc<dyn Clock>) -> std::io::Result<WriterHandle> {
+    writer_thread::spawn(
+        writer,
+        ThreadConfig {
+            capacity: QUEUE_CAPACITY,
+            maintenance_every: Some(MAINTENANCE_EVERY),
+            ..ThreadConfig::new(clock)
+        },
+    )
+}
+
+/// One status line.
+pub fn status_line(status: &WriterStatus, now: Timestamp, uptime_s: u64) -> String {
+    let mut line = format!(
+        "{} up {} | series {} | frames {} ok, {} rejected | pending {} samples | sealed {} block(s) | daily job {}",
+        format::utc(now),
+        format::clock(uptime_s),
+        status.series,
+        status.frames_accepted,
+        status.frames_rejected,
+        status.pending_samples,
+        status.blocks_sealed,
+        status
+            .daily_done
+            .map_or_else(|| "not run yet".to_owned(), format::utc_date),
+    );
+    if status.disk_full_since.is_some() {
+        line.push_str(" | DISK FULL, samples kept in memory");
+    }
+    if let Some(e) = &status.last_error {
+        line.push_str(&format!(" | last error: {e}"));
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+    use perfy_model::identity::{
+        EntityKey, MetricName, SeriesDesc, SeriesId, SeriesKey, SeriesKind, SourceName,
+    };
+    use perfy_model::time::ManualClock;
+    use perfy_model::units::{Resolution, Unit};
+    use perfy_store::db::{Access, open};
+    use perfy_store::writer::StagePolicy;
+    use perfy_testkit::TestDir;
+
+    /// 2026-10-05T01:00:00Z: the daily job of 2026-10-05 is due.
+    fn after_midnight() -> Timestamp {
+        Timestamp::from_secs(1_791_162_000)
+    }
+
+    fn writer(dir: &TestDir) -> (Writer, SeriesId) {
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+        w.register_group(GroupId(1), "g", 1_000_000).expect("group");
+        let id = w
+            .register_series(
+                &SeriesDesc {
+                    key: SeriesKey {
+                        metric: MetricName::new("cpu.busy").expect("metric"),
+                        entity: EntityKey::cpu_package(0),
+                        source: SourceName::new("test").expect("source"),
+                    },
+                    unit: Unit::Ratio,
+                    kind: SeriesKind::Gauge,
+                    resolution: Resolution::new(0.001).expect("lsb"),
+                    counter_bits: None,
+                },
+                GroupId(1),
+                Timestamp::from_secs(0),
+            )
+            .expect("series");
+        (w, id)
+    }
+
+    fn frame(id: SeriesId, s: i64) -> GroupFrame {
+        GroupFrame {
+            group: GroupId(1),
+            tick: Timestamp::from_secs(s),
+            samples: vec![(
+                id,
+                Sample {
+                    value: Some(0.5),
+                    flags: SampleFlags::NONE,
+                },
+            )],
+        }
+    }
+
+    /// The host's thread runs the maintenance at start: samples of the previous day are sealed and the
+    /// daily job runs; the shutdown commits what is pending.
+    #[test]
+    fn the_host_thread_runs_the_maintenance_at_start() {
+        let dir = TestDir::new("store-thread-maintenance");
+        let (mut w, id) = writer(&dir);
+        let today = after_midnight().micros() / 1_000_000;
+        for s in 0..10 {
+            assert!(w.accept(&frame(id, today - 7200 + s)).expect("accept"));
+        }
+        let store = spawn(w, Arc::new(ManualClock::new(after_midnight()))).expect("spawn");
+        store.sender().send(frame(id, today)).expect("send");
+        let status = store.status(STATUS_TIMEOUT).expect("status");
+        assert_eq!(status.blocks_sealed, 1, "{status:?}");
+        assert_eq!(
+            status.daily_done.map(format::utc_date).as_deref(),
+            Some("2026-10-05")
+        );
+        assert_eq!(store.shutdown().expect("shutdown").written, 1);
+    }
+
+    #[test]
+    fn status_lines_show_the_counters() {
+        let st = WriterStatus {
+            frames_accepted: 60,
+            frames_rejected: 1,
+            series: 3,
+            pending_samples: 12,
+            blocks_sealed: 2,
+            daily_done: Some(after_midnight()),
+            disk_full_since: Some(after_midnight()),
+            last_error: Some("x".to_owned()),
+            last_stage_commit: None,
+            processes: Default::default(),
+        };
+        assert_eq!(
+            status_line(&st, after_midnight(), 3661),
+            "2026-10-05T01:00:00Z up 01:01:01 | series 3 | frames 60 ok, 1 rejected | pending 12 samples \
+             | sealed 2 block(s) | daily job 2026-10-05 | DISK FULL, samples kept in memory | last error: x"
+        );
+        assert!(
+            status_line(&WriterStatus::default(), after_midnight(), 0)
+                .ends_with("daily job not run yet")
+        );
+    }
+}

@@ -1,0 +1,37 @@
+# Inventory fixture "this machine, M2b collector": the keys the M2b collector writes today, as measured on
+# 2026-10-04 by hw_this_machines_inventory, generalised and scrubbed (monitor, PATH folders and the service SID
+# replaced; no serial, UUID, MAC or user name). The service-SID folder uses the M2b acl text.
+display.0.edid = 1.4
+display.0.mode = 3840x2160 60.00 Hz
+display.0.monitor = ABC 1234
+display.0.name = Example 4K
+display.0.refresh_rates = 60.00 Hz
+display.0.vertical_range = 30-75 Hz
+display.0.vrr = not advertised
+display.count = 1
+gpu.0.bar_max = 256 MiB
+gpu.0.device = 1002:13C0
+gpu.0.resizable_bar = off
+gpu.0.vram = 2021.8 MiB
+gpu.1.bar_max = 16 GiB
+gpu.1.device = 1002:7550
+gpu.1.resizable_bar = on
+gpu.1.vram = 16188.5 MiB
+gpu.count = 2
+pagefile.config = ?:\pagefile.sys
+pagefile.files = C:\pagefile.sys
+pagefile.mode = automatic
+path.000.acl = admin-only
+path.000.dir = C:\WINDOWS\system32
+path.001.acl = writable by non-admins: S-1-5-80-1111111111-2222222222-3333333333-4444444444-5555555555 (0x001F01FF)
+path.001.dir = C:\Program Files\ExampleVendor\Agent
+path.002.acl = admin-only
+path.002.dir = C:\WINDOWS
+path.003.acl = writable by non-admins: Authenticated Users (0x001301BF)
+path.003.dir = C:\ExampleSDK\1.0\Bin
+path.004.acl = admin-only
+path.004.dir = C:\WINDOWS\System32\Wbem
+path.entries = 5
+path.missing = 0
+path.writable = 2
+wsl.config = absent

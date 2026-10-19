@@ -1,0 +1,54 @@
+#Requires -RunAsAdministrator
+# Staged step (M3b.7, MSI-T12; SG2-39, SG2-53): uninstalls the one installed Perfy product (found by its
+# UpgradeCode) with System32 msiexec.exe, keeping C:\ProgramData\Perfy, then checks that nothing else of Perfy
+# remains. msi-uninstall-purge.ps1 is the same step with PERFY_PURGE=1 (MSI-T13). No payload is needed.
+# Exit codes: 0 ok, 3010 ok with a reboot required, 1 msiexec or a check failed, 2 precondition.
+# Runs only from <staging>\bundle (see PerfyAdmin.psm1); -WhatIf runs no msiexec and changes nothing.
+[CmdletBinding(SupportsShouldProcess)]
+param(
+    [Parameter(Mandatory)][string]$Staging,
+    [Parameter(Mandatory)][string]$ReaderSid
+)
+
+$ErrorActionPreference = 'Stop'
+$global:PSModuleAutoLoadingPreference = 'None'
+Import-Module (Join-Path $PSScriptRoot 'PerfyAdmin.psm1') -Force
+$Purge = $false
+
+# Preconditions (exit code 2): the genuine staging folder, this script inside its bundle folder, every
+# extracted file exactly as listed in STAGE.txt and a canonical reader SID. Nothing is written before they hold.
+try {
+    Assert-PerfyHost
+    Assert-PerfyStaging -Staging $Staging -ReaderSid $ReaderSid
+    if ($PSScriptRoot -ne (Join-Path $Staging 'bundle')) { throw 'the step must run from <staging>\bundle' }
+    Assert-PerfyBundle -Bundle $PSScriptRoot
+    if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'ReaderSid is not a canonical S-1-5-21 account SID' }
+}
+catch {
+    Write-Output ('precondition failed, nothing was changed: ' + $_.Exception.Message)
+    exit 2
+}
+
+# The results folder, transcript and result JSON are written even with -WhatIf: they are the step's report.
+$results = Initialize-PerfyResultFolder -Staging $Staging -ReaderSid $ReaderSid -WhatIf:$false
+$stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+$null = Start-Transcript -LiteralPath (Join-Path $results ('msi-uninstall-' + $stamp + '.transcript.txt')) -WhatIf:$false
+$result = Initialize-PerfyResult -Name 'msi-uninstall'
+$exitCode = 0
+try {
+    Invoke-PerfyMsiUninstallStep -Result $result -Staging $Staging -ReaderSid $ReaderSid -ResultFolder $results -Purge:$Purge -WhatIf:$WhatIfPreference
+    Remove-PerfyOldStaging -Keep $Staging -WhatIf:$WhatIfPreference
+    foreach ($step in $result.steps) {
+        if (-not $step.ok) { $exitCode = 1 }
+    }
+    if (($exitCode -eq 0) -and $result.Contains('msiexec') -and $result.msiexec.reboot) { $exitCode = 3010 }
+}
+catch {
+    Add-PerfyStep -Result $result -Name 'exception' -Ok $false -Detail $_.Exception.Message
+    $exitCode = 1
+}
+finally {
+    $null = Save-PerfyResult -Result $result -Directory $results -ExitCode $exitCode -WhatIf:$false
+    $null = Stop-Transcript
+}
+exit $exitCode

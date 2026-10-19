@@ -1,0 +1,36 @@
+# Inventory fixture "cpu-ryzen-9-7950x": a Ryzen 9 7950X (two CCDs of 32 MiB L3, no V-Cache) with the CPU facts of
+# cpu-support.md section 5.2, the board and BIOS of the "clean" fixture, the 2-CU Radeon graphics with 512 MiB next to
+# a discrete card, the Balanced plan and Game Mode on. Synthetic.
+bios.date = 2026-09-03
+bios.version = 1.A93
+board.product = MPG X870E CARBON WIFI (MS-7E49)
+cpu.family = 0x19
+cpu.microcode = 0x0A601209
+cpu.model = 0x61
+cpu.name = AMD Ryzen 9 7950X 16-Core Processor
+cpu.pkg0.ccd0.cores = 8
+cpu.pkg0.ccd0.efficiency_class = 0
+cpu.pkg0.ccd0.kind = ccd
+cpu.pkg0.ccd0.l2_bytes = 1048576
+cpu.pkg0.ccd0.l3_bytes = 33554432
+cpu.pkg0.ccd0.lps = 16
+cpu.pkg0.ccd1.cores = 8
+cpu.pkg0.ccd1.efficiency_class = 0
+cpu.pkg0.ccd1.kind = ccd
+cpu.pkg0.ccd1.l2_bytes = 1048576
+cpu.pkg0.ccd1.l3_bytes = 33554432
+cpu.pkg0.ccd1.lps = 16
+cpu.smt = yes
+cpu.stepping = 0x2
+cpu.vendor = AuthenticAMD
+game_mode = on
+gpu.0.kind = integrated
+gpu.0.vram = 512 MiB
+gpu.1.kind = discrete
+gpu.1.vram = 16 GiB
+gpu.count = 2
+memory.0.size = 32 GiB
+memory.1.size = 32 GiB
+memory.count = 2
+power.plan = Balanced
+power.plan_guid = 381b4222-f694-41f0-9685-ff5bb260df2e

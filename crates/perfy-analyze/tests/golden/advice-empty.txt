@@ -1,0 +1,77 @@
+Advice as of 2026-10-04; no inventory snapshot
+14 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+
+D1 BIOS update: insufficient evidence (Info, cost free)
+  The BIOS and microcode cannot be compared with known releases.
+  Missing:
+    - inventory bios.date
+    - inventory board.product
+    - inventory cpu.microcode
+
+D2 Memory profile (EXPO): insufficient evidence (Info, cost free)
+  No memory module is in the inventory.
+  Missing:
+    - inventory memory.<i>.part_number
+    - inventory memory.<i>.configured_speed
+
+D3 Smart Access Memory (Resizable BAR): insufficient evidence (Info, cost free)
+  No GPU is in the inventory.
+  Missing:
+    - inventory gpu.<i>.bar_max
+    - inventory gpu.<i>.resizable_bar
+
+D4 Commit pressure: insufficient evidence (Info, cost free)
+  No memory telemetry is stored.
+  Missing:
+    - telemetry mem.commit, mem.commit.limit, mem.available, mem.total
+
+D6 SMR hard disk and SATA link: insufficient evidence (Info, cost free)
+  No disk health telemetry is stored.
+  Missing:
+    - telemetry disk health (disk.crc_errors and disk models)
+
+D7 Network link: insufficient evidence (Info, cost free)
+  No network telemetry is stored.
+  Missing:
+    - telemetry network (net.rx, net.tx, net.wifi.rssi, NET episodes)
+
+D8 Machine security hygiene: insufficient evidence (Info, cost free)
+  The machine PATH hygiene is not in the inventory.
+  Missing:
+    - inventory path.<nnn>.acl
+
+D9 Memory slot population: insufficient evidence (Info, cost free)
+  No memory module is in the inventory.
+  Missing:
+    - inventory memory.<i>.bank or memory.<i>.locator
+
+D10 OEM update tool: insufficient evidence (Info, cost free)
+  The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies.
+  Missing:
+    - inventory system.manufacturer
+
+D11 SSD fill level: insufficient evidence (Info, cost free)
+  The write speed of the drives is not stored yet.
+  Missing:
+    - telemetry disk.write.bytes (the write rate of each drive)
+
+D12 Integrated graphics memory: insufficient evidence (Info, cost free)
+  No GPU is in the inventory.
+  Missing:
+    - inventory gpu.<i>.kind
+    - inventory gpu.<i>.vram
+
+D13 Hybrid processor setup: insufficient evidence (Info, cost free)
+  Whether the processor has two types of core is not in the inventory.
+  Missing:
+    - inventory cpu.hybrid
+
+D5 X3D configuration: insufficient evidence (Info)
+  The processor model is not in the inventory.
+  Missing:
+    - inventory cpu.name
+
+D14 Power limits: insufficient evidence (Info)
+  The processor's vendor is not in the inventory.
+  Missing:
+    - inventory cpu.vendor

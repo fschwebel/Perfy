@@ -1,0 +1,1440 @@
+//! Day-0 advice on scrubbed inventory fixtures (advisor.md §9): golden outputs for this machine (generalised),
+//! a clean machine and edge cases, plus the properties "a rule never fires without its evidence" and "the
+//! output does not depend on the order of the inputs".
+//!
+//! Fixtures: `tests/fixtures/advice/*.txt` (`key = value` lines as the collector writes them; `#` comments
+//! say how each was produced). Telemetry, change events and System-log events are built here from plain
+//! values, each scenario stating why.
+
+// Fixture times are small constants, far from overflow.
+#![allow(clippy::arithmetic_side_effects)]
+
+use perfy_analyze::advice::date::Date;
+use perfy_analyze::advice::inputs::{
+    CounterSpan, DiskProtocol, DiskSummary, DriveDay, DriveWrites, IgpuUse, LinkKind, LogProvider,
+    MemorySummary, NetworkSummary, PowerLimitSummary, SocVoltageSummary, SystemLogEvent,
+};
+use perfy_analyze::advice::{
+    Advice, ChangeEvent, Check, CpuTelemetry, Inputs, PlatformFacts, RuleId, Severity, Source,
+    State, Telemetry, evaluate, evaluate_with,
+};
+use perfy_model::inventory::{Item, Snapshot};
+use perfy_model::time::Timestamp;
+use perfy_testkit::rng::Rng;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// 2026-10-04T12:00:00Z.
+const NOW: i64 = 1_791_115_200;
+const DAY: i64 = 86_400;
+const GB: u64 = 1_000_000_000;
+
+fn dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")
+}
+
+fn ts(days_ago: i64) -> Timestamp {
+    Timestamp::from_secs(NOW - days_ago * DAY)
+}
+
+fn items_of(text: &str) -> Vec<Item> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let (k, v) = l.split_once(" = ").expect("key = value");
+            Item::new(k, v).expect("valid inventory item")
+        })
+        .collect()
+}
+
+fn fixture(name: &str) -> Snapshot {
+    let path = dir().join("fixtures/advice").join(format!("{name}.txt"));
+    let text = std::fs::read_to_string(&path).expect("fixture");
+    Snapshot::new(ts(0), items_of(&text)).expect("snapshot")
+}
+
+fn run(
+    inventory: Option<&Snapshot>,
+    changes: &[ChangeEvent],
+    telemetry: &Telemetry,
+    facts: &PlatformFacts,
+) -> Advice {
+    evaluate(&Inputs {
+        now: ts(0),
+        inventory,
+        changes,
+        telemetry,
+        facts,
+    })
+}
+
+/// Compares with the golden file, and checks the writing rules of advisor.md §12.7 on every item text of the
+/// scenario: no classifier code, rule id, formula or planning marker.
+fn golden(name: &str, advice: &Advice) {
+    assert_eq!(advice.wording_problems(), Vec::<String>::new(), "{name}");
+    // ADVICE-ACTION: no item asks for action and gives nothing to do.
+    assert_eq!(advice.without_step(), Vec::<String>::new(), "{name}");
+    perfy_testkit::golden::assert_text(
+        &dir().join(format!("golden/advice-{name}.txt")),
+        &advice.render(),
+    );
+}
+
+fn state(advice: &Advice, rule: RuleId) -> State {
+    advice
+        .item(rule, Check::DayZero)
+        .map(|i| i.state)
+        .expect("every day-0 rule gives an item")
+}
+
+/// A week of memory data with the commit peak of advisor.md §3 D4 (81.94 of 82.25 GB, available ≥ 18.9 GB).
+fn commit_pressure() -> MemorySummary {
+    MemorySummary {
+        from: ts(7),
+        to: ts(0),
+        seconds: 7 * DAY as u64,
+        ram_bytes: 66_090_000_000,
+        commit_peak_bytes: 81_940_000_000,
+        commit_limit_at_peak_bytes: 82_250_000_000,
+        commit_high_seconds: 5_400,
+        peak_days: 1,
+        peak_holder: None,
+        stress: None,
+        available_min_bytes: Some(18_900_000_000),
+        physical_pressure_seconds: 0,
+        pagefile_usage_peak: Some(0.03),
+    }
+}
+
+fn smr_hdd(first: u64, last: u64) -> DiskSummary {
+    DiskSummary {
+        model: "WDC WD60EZAZ-00SF3B0".to_owned(),
+        protocol: DiskProtocol::Ata,
+        crc_errors: Some(CounterSpan {
+            first,
+            first_at: ts(7),
+            last,
+            last_at: ts(0),
+        }),
+    }
+}
+
+fn nvme() -> DiskSummary {
+    DiskSummary {
+        model: "WD_BLACK SN850X 2000GB".to_owned(),
+        protocol: DiskProtocol::Nvme,
+        crc_errors: None,
+    }
+}
+
+fn network(primary: LinkKind, degraded: u32, wan: u32) -> NetworkSummary {
+    NetworkSummary {
+        from: ts(7),
+        to: ts(0),
+        primary,
+        wifi_rssi_median_dbm: (primary == LinkKind::WiFi).then_some(-58),
+        wifi_degraded_episodes: Some(degraded),
+        wan_bound_episodes: Some(wan),
+    }
+}
+
+/// This machine's telemetry as described in advisor.md §3: commit-only pressure, the SMR disk with a CRC count
+/// of 746 that did not move, Wi-Fi primary without degraded episodes; the System log is not read yet.
+fn this_machine_telemetry() -> Telemetry {
+    Telemetry {
+        soc_voltage: Some(SocVoltageSummary {
+            from: ts(30),
+            to: ts(0),
+            seconds: 2_500_000,
+            peak_volts: 1.03,
+            peak_at: ts(12),
+            recent_peak_volts: Some(1.01),
+        }),
+        memory: Some(commit_pressure()),
+        disks: vec![smr_hdd(746, 746), nvme()],
+        drive_writes: Vec::new(),
+        network: Some(network(LinkKind::WiFi, 0, 0)),
+        system_log: None,
+        workload_use: None,
+    }
+}
+
+#[test]
+fn this_machine_gets_bios_expo_pagefile_and_path_advice_but_not_re_size_bar() {
+    let a = run(
+        Some(&fixture("this-machine")),
+        &[],
+        &this_machine_telemetry(),
+        &PlatformFacts::builtin(),
+    );
+    let states: Vec<State> = RuleId::ALL.iter().map(|r| state(&a, *r)).collect();
+    assert_eq!(
+        states,
+        [
+            State::Advised,                  // D1 BIOS 2025-02-14, microcode below the fix
+            State::Advised,                  // D2 4800 MT/s, kit rated 6000 MT/s EXPO
+            State::Ok,                       // D3 16 GiB BAR on the discrete GPU
+            State::Advised,                  // D4 commit-only pressure
+            State::Ok,                       // D5 X3D configuration in place
+            State::Watching { until: None }, // D6 SMR disk, stable CRC count
+            State::Ok,                       // D7 Wi-Fi without degraded episodes
+            State::Advised,                  // D8 one folder writable by Authenticated Users
+            State::Ok,                       // D9 dual channel in DIMMA2 and DIMMB2
+            State::InsufficientEvidence,     // D10 the capture predates system.manufacturer
+            State::InsufficientEvidence,     // D11 no stored write rates in this summary
+            State::InsufficientEvidence, // D12 2.0 GiB reserved, the integrated GPU's use not passed
+            State::NotApplicable,        // D13 one core type
+            State::NotApplicable,        // D14 not an Intel processor
+        ]
+    );
+    golden("this-machine", &a);
+}
+
+/// SOC-ALERT: the D2 SoC voltage item on this machine's inventory, with a peak above the limit that is still
+/// current, and with the same peak back within the limit over the last day (BC-590).
+#[test]
+fn a_soc_voltage_peak_above_the_limit_is_an_alert_until_the_last_day_shows_it_back() {
+    let soc = |recent: Option<f64>| Telemetry {
+        soc_voltage: Some(SocVoltageSummary {
+            from: ts(30),
+            to: ts(0),
+            seconds: 2_500_000,
+            peak_volts: 1.38,
+            peak_at: ts(4),
+            recent_peak_volts: recent,
+        }),
+        ..Telemetry::default()
+    };
+    let inv = fixture("this-machine-collector");
+    let facts = PlatformFacts::builtin();
+    let item = |t: &Telemetry| {
+        run(Some(&inv), &[], t, &facts)
+            .item(RuleId::D2, Check::SocVoltage)
+            .cloned()
+    };
+    let alert = item(&soc(Some(1.37))).expect("an alert card");
+    assert_eq!(
+        (alert.state, alert.severity),
+        (State::Alert, Severity::Warning)
+    );
+    assert_eq!(alert.name(), "D2 SoC voltage");
+    let back = item(&soc(Some(1.05))).expect("an information card");
+    assert_eq!((back.state, back.severity), (State::Ok, Severity::Info));
+    assert!(back.actions.is_empty());
+    // The two cards alone, as the goldens.
+    for (name, item) in [("soc-voltage-alert", alert), ("soc-voltage-back", back)] {
+        golden(name, &Advice::new(Date::of(ts(0)), None, vec![item]));
+    }
+}
+
+#[test]
+fn the_m2b_collector_keys_alone_leave_d1_d2_and_d5_without_evidence() {
+    let a = run(
+        Some(&fixture("this-machine-m2b")),
+        &[],
+        &Telemetry::default(),
+        &PlatformFacts::builtin(),
+    );
+    for rule in [
+        RuleId::D1,
+        RuleId::D2,
+        RuleId::D4,
+        RuleId::D5,
+        RuleId::D6,
+        RuleId::D7,
+    ] {
+        assert_eq!(state(&a, rule), State::InsufficientEvidence, "{rule:?}");
+    }
+    assert_eq!(state(&a, RuleId::D3), State::Ok);
+    assert_eq!(
+        state(&a, RuleId::D8),
+        State::Advised,
+        "one folder, not the service-SID one"
+    );
+    golden("this-machine-m2b", &a);
+}
+
+#[test]
+fn the_collector_keys_give_d1_d2_and_d3_their_inputs_and_leave_d5_waiting_for_game_mode() {
+    let a = run(
+        Some(&fixture("this-machine-collector")),
+        &[],
+        &Telemetry::default(),
+        &PlatformFacts::builtin(),
+    );
+    assert_eq!(state(&a, RuleId::D1), State::Advised, "BIOS and microcode");
+    assert_eq!(state(&a, RuleId::D2), State::Advised, "4800 of 6000 MT/s");
+    assert_eq!(state(&a, RuleId::D3), State::Ok);
+    let d3 = a.item(RuleId::D3, Check::DayZero).expect("D3");
+    assert_eq!(
+        d3.confidence,
+        Some(perfy_analyze::label::ConfidenceClass::High),
+        "gpu.<i>.kind replaces the VRAM inference"
+    );
+    let d5 = a.item(RuleId::D5, Check::DayZero).expect("D5");
+    assert_eq!(d5.state, State::InsufficientEvidence);
+    assert_eq!(
+        d5.missing,
+        ["inventory game_mode"],
+        "only the agent's fact is missing"
+    );
+    golden("this-machine-collector", &a);
+}
+
+#[test]
+fn a_clean_machine_gets_no_advice() {
+    let telemetry = Telemetry {
+        soc_voltage: None,
+        memory: Some(MemorySummary {
+            commit_peak_bytes: 40 * GB,
+            commit_high_seconds: 0,
+            ..commit_pressure()
+        }),
+        disks: vec![nvme()],
+        drive_writes: Vec::new(),
+        network: Some(network(LinkKind::Ethernet, 0, 0)),
+        system_log: Some(Vec::new()),
+        workload_use: None,
+    };
+    let a = run(
+        Some(&fixture("clean")),
+        &[],
+        &telemetry,
+        &PlatformFacts::builtin(),
+    );
+    assert!(a.items().iter().all(|i| !i.state.fires()), "{}", a.render());
+    golden("clean", &a);
+}
+
+/// SSD-FILL: the clean machine with an NVMe drive on C: that filled from 60 % to 85 % while its long writes fell
+/// from 480 to 120 MB/s, and a hard disk on D: whose writes fell too (left out).
+#[test]
+fn a_filled_ssd_that_writes_slower_gets_the_fill_level_advice_and_the_hard_disk_is_left_out() {
+    let mut items = fixture("clean").items().to_vec();
+    for (k, v) in [
+        ("disk.count", "2"),
+        ("disk.0.model", "WD_BLACK SN850X 2000GB"),
+        ("disk.0.class", "nvme"),
+        ("disk.0.volumes", "C:"),
+        ("disk.1.model", "WDC WD60EZAZ-00SF3B0"),
+        ("disk.1.class", "hdd"),
+        ("disk.1.volumes", "D:"),
+    ] {
+        items.retain(|i| i.key != k);
+        items.push(Item::new(k, v).expect("valid inventory item"));
+    }
+    let inventory = Snapshot::new(ts(0), items).expect("snapshot");
+    let day = |n: i64, fill: f64, minutes: usize, mb_s: f64| DriveDay {
+        day: Timestamp::from_secs((NOW - n * DAY).div_euclid(DAY) * DAY),
+        fill: Some(fill),
+        long_write_rates: vec![mb_s * 1e6; minutes],
+    };
+    let mut ssd: Vec<DriveDay> = (0..10)
+        .map(|n| day(20 - n, 0.60 + 0.004 * n as f64, 3, 480.0))
+        .collect();
+    for (n, fill) in [(4, 0.80), (3, 0.82), (2, 0.84), (1, 0.85)] {
+        ssd.push(day(n, fill, 4, 120.0));
+    }
+    let hdd: Vec<DriveDay> = ssd
+        .iter()
+        .map(|d| DriveDay {
+            long_write_rates: d.long_write_rates.iter().map(|r| r / 3.0).collect(),
+            ..d.clone()
+        })
+        .collect();
+    let telemetry = Telemetry {
+        disks: vec![nvme(), smr_hdd(0, 0)],
+        drive_writes: vec![
+            DriveWrites {
+                model: "WDC WD60EZAZ-00SF3B0".to_owned(),
+                days: hdd,
+            },
+            DriveWrites {
+                model: "WD_BLACK SN850X 2000GB".to_owned(),
+                days: ssd,
+            },
+        ],
+        ..Telemetry::default()
+    };
+    let a = run(Some(&inventory), &[], &telemetry, &PlatformFacts::builtin());
+    assert_eq!(state(&a, RuleId::D11), State::Advised);
+    golden("ssd-fill", &a);
+}
+
+#[test]
+fn no_inputs_give_insufficient_evidence_everywhere() {
+    let a = run(None, &[], &Telemetry::default(), &PlatformFacts::none());
+    assert!(
+        a.items()
+            .iter()
+            .all(|i| i.state == State::InsufficientEvidence && !i.missing.is_empty())
+    );
+    golden("empty", &a);
+}
+
+#[test]
+fn edge_re_size_bar_off_with_an_unknown_part_and_a_rising_crc_count() {
+    // Rising CRC count on the HDD, Wi-Fi with 4 degraded episodes.
+    let telemetry = Telemetry {
+        soc_voltage: None,
+        memory: None,
+        disks: vec![smr_hdd(746, 751)],
+        drive_writes: Vec::new(),
+        network: Some(network(LinkKind::WiFi, 4, 0)),
+        system_log: None,
+        workload_use: None,
+    };
+    let a = run(
+        Some(&fixture("edge-rebar-off")),
+        &[],
+        &telemetry,
+        &PlatformFacts::builtin(),
+    );
+    assert_eq!(
+        state(&a, RuleId::D2),
+        State::InsufficientEvidence,
+        "OEM part"
+    );
+    assert_eq!(state(&a, RuleId::D3), State::Advised);
+    assert_eq!(state(&a, RuleId::D5), State::NotApplicable);
+    assert_eq!(
+        state(&a, RuleId::D9),
+        State::InsufficientEvidence,
+        "DIMM 0 and BANK 0 name no channel"
+    );
+    assert_eq!(state(&a, RuleId::D6), State::Advised);
+    assert_eq!(state(&a, RuleId::D7), State::Advised);
+    assert_eq!(
+        state(&a, RuleId::D8),
+        State::Advised,
+        "a missing folder Authenticated Users can create; the unreadable one is noted"
+    );
+    golden("edge-rebar-off", &a);
+}
+
+#[test]
+fn edge_four_dimms_get_no_expo_advice_and_a_wrong_power_plan_does() {
+    // Physical pressure next to commit pressure; the Wi-Fi limit is the Internet access.
+    let telemetry = Telemetry {
+        soc_voltage: None,
+        memory: Some(MemorySummary {
+            physical_pressure_seconds: 900,
+            ..commit_pressure()
+        }),
+        disks: Vec::new(),
+        drive_writes: Vec::new(),
+        network: Some(network(LinkKind::WiFi, 0, 6)),
+        system_log: None,
+        workload_use: None,
+    };
+    let a = run(
+        Some(&fixture("edge-four-dimms")),
+        &[],
+        &telemetry,
+        &PlatformFacts::builtin(),
+    );
+    assert_eq!(
+        state(&a, RuleId::D2),
+        State::Ok,
+        "3600 MT/s is the official speed with two DIMMs per channel"
+    );
+    assert_eq!(state(&a, RuleId::D5), State::Advised);
+    assert_eq!(state(&a, RuleId::D7), State::Ok);
+    assert_eq!(state(&a, RuleId::D9), State::Ok, "two modules per channel");
+    golden("edge-four-dimms", &a);
+}
+
+#[test]
+fn edge_two_modules_on_one_channel_get_a_slot_warning() {
+    let a = run(
+        Some(&fixture("edge-single-channel")),
+        &[],
+        &Telemetry::default(),
+        &PlatformFacts::builtin(),
+    );
+    let d9 = a.item(RuleId::D9, Check::DayZero).expect("D9");
+    assert_eq!(d9.state, State::Advised);
+    assert_eq!(d9.severity, perfy_analyze::advice::Severity::Warning);
+    assert!(
+        d9.actions
+            .first()
+            .is_some_and(|x| x.contains("DIMMA2 and DIMMB2")),
+        "the slots to use"
+    );
+    golden("edge-single-channel", &a);
+}
+
+/// BC-590: a D5 change whose setting is back to the good value is resolved information on the one X3D
+/// configuration card, not a 7-day warning on a second card; a Warning stays only while the value is still bad.
+#[test]
+fn a_resolved_x3d_change_is_information_on_the_configuration_card() {
+    let c = |days, old: &str, new: &str| ChangeEvent {
+        at: ts(days),
+        key: "x3d.service".to_owned(),
+        old: Some(old.to_owned()),
+        new: Some(new.to_owned()),
+    };
+    let changes = [c(2, "running", "stopped"), c(1, "stopped", "running")];
+    let a = run(
+        Some(&fixture("this-machine")),
+        &changes,
+        &Telemetry::default(),
+        &PlatformFacts::builtin(),
+    );
+    let d5: Vec<_> = a.items().iter().filter(|i| i.rule == RuleId::D5).collect();
+    assert_eq!(d5.len(), 1, "one X3D card, the change history inside");
+    assert_eq!(d5[0].state, State::Ok);
+    assert_eq!(d5[0].severity, Severity::Info);
+    let note = d5[0]
+        .notes
+        .iter()
+        .find(|n| n.contains("V-Cache service was stopped"))
+        .expect("the change is told in the card");
+    assert!(note.contains("2026-10-02 12:00 UTC"), "{note}");
+    assert!(note.ends_with("is running again; nothing to do."), "{note}");
+
+    // Still stopped: the card is a Warning that tells the change.
+    let snapshot = {
+        let mut items = items_of(
+            &std::fs::read_to_string(dir().join("fixtures/advice/this-machine.txt"))
+                .expect("fixture"),
+        );
+        items.retain(|i| i.key != "x3d.service");
+        items.push(Item::new("x3d.service", "stopped").expect("item"));
+        Snapshot::new(ts(0), items).expect("snapshot")
+    };
+    let a = run(
+        Some(&snapshot),
+        &changes[..1],
+        &Telemetry::default(),
+        &PlatformFacts::builtin(),
+    );
+    let d5: Vec<_> = a.items().iter().filter(|i| i.rule == RuleId::D5).collect();
+    assert_eq!(d5.len(), 1);
+    assert_eq!(d5[0].severity, Severity::Warning);
+    assert!(
+        d5[0]
+            .notes
+            .iter()
+            .any(|n| n.ends_with("is still not running."))
+    );
+}
+
+/// EXPO enabled 12 days ago, a WHEA error 8 days ago, the BIOS flashed yesterday (BAR and EXPO reset), Game
+/// Mode turned off 2 days ago.
+fn flash_history() -> Vec<ChangeEvent> {
+    let c = |days, key: &str, old: &str, new: &str| ChangeEvent {
+        at: ts(days),
+        key: key.to_owned(),
+        old: Some(old.to_owned()),
+        new: Some(new.to_owned()),
+    };
+    vec![
+        c(12, "memory.0.configured_speed", "4800 MT/s", "6000 MT/s"),
+        c(12, "memory.1.configured_speed", "4800 MT/s", "6000 MT/s"),
+        c(2, "game_mode", "on", "off"),
+        c(1, "bios.date", "2025-02-14", "2026-09-03"),
+        c(1, "bios.version", "1.A50", "1.A93"),
+        c(1, "cpu.microcode", "0x0B404027", "0x0B404032"),
+        c(1, "gpu.1.bar_max", "16 GiB", "256 MiB"),
+        c(1, "gpu.1.resizable_bar", "on", "off"),
+        c(1, "memory.0.configured_speed", "6000 MT/s", "4800 MT/s"),
+        c(1, "memory.1.configured_speed", "6000 MT/s", "4800 MT/s"),
+    ]
+}
+
+#[test]
+fn after_a_bios_flash_the_resets_and_the_watch_raise_alerts() {
+    let telemetry = Telemetry {
+        system_log: Some(vec![SystemLogEvent {
+            at: ts(8),
+            provider: LogProvider::WheaLogger,
+            id: 19,
+        }]),
+        ..this_machine_telemetry()
+    };
+    let a = run(
+        Some(&fixture("after-bios-flash")),
+        &flash_history(),
+        &telemetry,
+        &PlatformFacts::builtin(),
+    );
+    let alerts: Vec<String> = a
+        .items()
+        .iter()
+        .filter(|i| i.state == State::Alert)
+        .map(|i| i.name())
+        .collect();
+    assert_eq!(alerts, ["D1 post-BIOS checks", "D2 stability watch"]);
+    assert_eq!(state(&a, RuleId::D1), State::Ok, "the BIOS is current now");
+    assert_eq!(state(&a, RuleId::D3), State::Advised);
+    golden("after-bios-flash", &a);
+}
+
+// --- CPU families (cpu-support.md §7.2, §8.3) -------------------------------------------------------------
+
+/// The day-0 items of the CPU goldens: the CPU-family rules and the two whose titles follow the family (CS-C6).
+const GOLDEN_RULES: [RuleId; 7] = [
+    RuleId::D1,
+    RuleId::D2,
+    RuleId::D3,
+    RuleId::D5,
+    RuleId::D12,
+    RuleId::D13,
+    RuleId::D14,
+];
+
+/// The day-0 rules whose texts depend on the CPU family (CS-C2, CS-C3).
+const CPU_RULES: [RuleId; 5] = [
+    RuleId::D1,
+    RuleId::D5,
+    RuleId::D12,
+    RuleId::D13,
+    RuleId::D14,
+];
+
+/// The CPU-family items of an inventory, alone, for its golden; `extra` replaces or adds inventory items.
+fn cpu_items_with(name: &str, extra: &[(&str, &str)], cpu: &CpuTelemetry) -> Advice {
+    let mut items = fixture(name).items().to_vec();
+    for (k, v) in extra {
+        items.retain(|i| i.key != *k);
+        items.push(Item::new(k, v).expect("valid inventory item"));
+    }
+    let inventory = Snapshot::new(ts(0), items).expect("snapshot");
+    let a = evaluate_with(
+        &Inputs {
+            now: ts(0),
+            inventory: Some(&inventory),
+            changes: &[],
+            telemetry: &Telemetry::default(),
+            facts: builtin_facts(),
+        },
+        cpu,
+    );
+    let items = a
+        .items()
+        .iter()
+        .filter(|i| GOLDEN_RULES.contains(&i.rule) && i.check == Check::DayZero)
+        .cloned()
+        .collect();
+    Advice::new(a.as_of, a.inventory_at, items)
+}
+
+fn cpu_items(name: &str) -> Advice {
+    cpu_items_with(name, &[], &CpuTelemetry::default())
+}
+
+/// CS-C2, CS-C3: the CPU-family day-0 items on the CPU fixtures without CPU telemetry: D1's Intel microcode check
+/// (Info until the facts review, Intel wording of the flash steps), D5's scope (V-Cache on every core or on both
+/// CCDs: nothing to set), D12 on small and APU reservations, D13 on the hybrid part, D14 not applicable without
+/// PawnIO.
+#[test]
+fn cpu_family_fixtures_get_the_family_wording_of_the_day_0_rules() {
+    use State::{Advised as A, InsufficientEvidence as I, NotApplicable as N, Ok as K};
+    for (name, states) in [
+        ("cpu-i9-13900k", [A, N, K, A, N]),
+        ("cpu-i5-12400f", [I, N, N, N, N]),
+        ("cpu-ryzen-7-9800x3d", [K, N, K, N, N]),
+        ("cpu-ryzen-9-9950x3d2", [K, N, K, N, N]),
+        ("cpu-ryzen-5-8600g", [K, N, K, N, N]),
+        ("cpu-core-ultra-9-285k", [I, N, K, K, N]),
+        ("cpu-ryzen-7-7700x", [K, N, K, N, N]),
+        ("cpu-ryzen-9-7950x", [K, N, K, N, N]),
+    ] {
+        let a = cpu_items(name);
+        let got: Vec<State> = CPU_RULES.iter().map(|r| state(&a, *r)).collect();
+        assert_eq!(got, states, "{name}");
+        golden(name, &a);
+    }
+    let intel = cpu_items("cpu-i9-13900k");
+    let d1 = intel.item(RuleId::D1, Check::DayZero).expect("D1");
+    assert_eq!(
+        d1.severity,
+        Severity::Info,
+        "unverified until the facts review"
+    );
+    let steps = d1.actions.join(" ");
+    assert!(!steps.contains("AMD") && !steps.contains("EXPO"), "{steps}");
+}
+
+/// N3A-F09 (BC-1660): two G.Skill modules whose part number does not state the profile kind, at JEDEC 4800 MT/s
+/// of their rated 6000: D2's step names the modules' rated profile once, XMP on the Intel board and EXPO or XMP on
+/// the AMD one (it read "Enable the the rated (EXPO or XMP) profile" on both).
+#[test]
+fn a_kit_of_unknown_profile_kind_is_named_once_and_per_vendor() {
+    let kit = [
+        ("memory.0.part_number", "F5-6000J2836G16GX2-XY9Q"),
+        ("memory.0.configured_speed", "4800 MT/s"),
+        ("memory.0.speed", "4800 MT/s"),
+        ("memory.0.size", "16 GiB"),
+        ("memory.1.part_number", "F5-6000J2836G16GX2-XY9Q"),
+        ("memory.1.configured_speed", "4800 MT/s"),
+        ("memory.1.speed", "4800 MT/s"),
+        ("memory.1.size", "16 GiB"),
+    ];
+    for (name, step) in [
+        (
+            "cpu-i9-13900k",
+            "Enable the modules' rated profile (XMP) in the BIOS.",
+        ),
+        (
+            "cpu-ryzen-7-7700x",
+            "Enable the modules' rated profile (EXPO or XMP) in the BIOS.",
+        ),
+    ] {
+        let a = cpu_items_with(name, &kit, &CpuTelemetry::default());
+        let d2 = a.item(RuleId::D2, Check::DayZero).expect("D2");
+        assert_eq!(d2.state, State::Advised, "{name}");
+        assert!(
+            d2.actions.first().is_some_and(|s| s.starts_with(step)),
+            "{name}: {:?}",
+            d2.actions
+        );
+        golden(&format!("{name}-unknown-profile"), &a);
+    }
+}
+
+/// CS-C3 with CPU telemetry: the i9-13900K whose board sets no power limit (PawnIO read 4095 W for PL1 and PL2),
+/// and the 8600G next to a discrete card with its integrated graphics unused for a week.
+#[test]
+fn cpu_telemetry_gives_the_power_limit_and_integrated_graphics_advice() {
+    let broker = CpuTelemetry {
+        power_limits: Some(PowerLimitSummary {
+            from: ts(7),
+            to: ts(0),
+            throttle_seconds: 7 * DAY as u64,
+            pl1_w: Some(4095.875),
+            pl2_w: Some(4095.875),
+            tau_s: Some(56.0),
+        }),
+        ..CpuTelemetry::default()
+    };
+    let a = cpu_items_with("cpu-i9-13900k", &[], &broker);
+    let d14 = a.item(RuleId::D14, Check::DayZero).expect("D14");
+    assert_eq!((d14.state, d14.severity), (State::Advised, Severity::Info));
+    assert_eq!(d14.actions.len(), 1, "{:?}", d14.actions);
+    golden("cpu-i9-13900k-pawnio", &a);
+
+    let unused = CpuTelemetry {
+        igpu_use: vec![IgpuUse {
+            gpu: "0".to_owned(),
+            from: ts(7),
+            to: ts(0),
+            active_seconds: 9 * 3600,
+            mean_3d: 0.001,
+        }],
+        ..CpuTelemetry::default()
+    };
+    let with_card = [
+        ("gpu.1.kind", "discrete"),
+        ("gpu.1.vram", "16 GiB"),
+        ("gpu.count", "2"),
+    ];
+    let a = cpu_items_with("cpu-ryzen-5-8600g", &with_card, &unused);
+    let d12 = a.item(RuleId::D12, Check::DayZero).expect("D12");
+    assert_eq!(d12.state, State::Advised);
+    golden("cpu-ryzen-5-8600g-with-card", &a);
+}
+
+/// CS-C6 (cpu-support.md §7.1, §8.3): on the CPU fixtures, with and without CPU telemetry, no day-0 text (titles and
+/// evidence included) names what the family lacks or AMD's names on Intel, and none gives a value for a setting the
+/// user decides (`words::problems`, part of `wording_problems`).
+#[test]
+fn day_0_texts_on_other_cpus_never_name_what_the_family_lacks() {
+    const INTEL: [&str; 3] = ["cpu-i9-13900k", "cpu-i5-12400f", "cpu-core-ultra-9-285k"];
+    const AMD: [&str; 5] = [
+        "cpu-ryzen-7-9800x3d",
+        "cpu-ryzen-9-9950x3d2",
+        "cpu-ryzen-7-7700x",
+        "cpu-ryzen-9-7950x",
+        "cpu-ryzen-5-8600g",
+    ];
+    const WITHOUT_VCACHE: [&str; 3] = [
+        "cpu-ryzen-7-7700x",
+        "cpu-ryzen-9-7950x",
+        "cpu-ryzen-5-8600g",
+    ];
+    let broker = CpuTelemetry {
+        power_limits: Some(PowerLimitSummary {
+            from: ts(7),
+            to: ts(0),
+            throttle_seconds: 7 * DAY as u64,
+            pl1_w: Some(4095.875),
+            pl2_w: Some(4095.875),
+            tau_s: Some(56.0),
+        }),
+        igpu_use: vec![IgpuUse {
+            gpu: "0".to_owned(),
+            from: ts(7),
+            to: ts(0),
+            active_seconds: 9 * 3600,
+            mean_3d: 0.0,
+        }],
+    };
+    let check = |name: &str, forbidden: &[&str], cpu: &CpuTelemetry| {
+        let a = evaluate_with(
+            &Inputs {
+                now: ts(0),
+                inventory: Some(&fixture(name)),
+                changes: &[],
+                telemetry: &this_machine_telemetry(),
+                facts: builtin_facts(),
+            },
+            cpu,
+        );
+        assert_eq!(a.wording_problems(), Vec::<String>::new(), "{name}");
+        for item in a.items() {
+            // N3A-F05 (BC-1630): the evidence lines as well, which the card shows under its details.
+            let evidence = item.evidence.iter().map(|e| e.value.as_str());
+            for text in item.user_texts().into_iter().chain(evidence) {
+                for word in forbidden {
+                    assert!(
+                        !text.contains(word),
+                        "{name}: {word:?} in {}: {text}",
+                        item.name()
+                    );
+                }
+            }
+        }
+    };
+    for cpu in [&CpuTelemetry::default(), &broker] {
+        for name in INTEL {
+            check(
+                name,
+                &[
+                    "CCD",
+                    "SMT",
+                    "V-Cache",
+                    "X3D",
+                    "EXPO",
+                    "Smart Access Memory",
+                    "fTPM",
+                    "SVM",
+                    "Ryzen Master",
+                ],
+                cpu,
+            );
+        }
+        for name in AMD {
+            check(name, &["E-core", "P-core", "Intel PTT", "VT-x"], cpu);
+        }
+        for name in WITHOUT_VCACHE {
+            check(name, &["V-Cache", "X3D", "amd3dvcacheSvc"], cpu);
+        }
+    }
+}
+
+// --- Properties -------------------------------------------------------------------------------------------
+
+const POOL: &[(&str, &[&str])] = &[
+    (
+        "bios.date",
+        &["2025-02-14", "2026-09-03", "12/17/2024", "soon"],
+    ),
+    ("bios.version", &["1.A50"]),
+    (
+        "board.product",
+        &["MPG X870E CARBON WIFI (MS-7E49)", "OTHER BOARD"],
+    ),
+    ("bitlocker.c", &["on", "off"]),
+    (
+        "cpu.microcode",
+        &[
+            "0x0B404027",
+            "0x0B404032",
+            "0x0A601209",
+            "zz",
+            "0x0000012B",
+            "0x0000012F",
+        ],
+    ),
+    ("cpu.model", &["0xB7", "0x97", "B7h"]),
+    (
+        "cpu.name",
+        &[
+            "AMD Ryzen 9 9950X3D 16-Core Processor",
+            "AMD Ryzen 7 9800X3D 8-Core Processor",
+            "AMD Ryzen 9 9950X 16-Core Processor",
+            "AMD Ryzen 5 1234X3D",
+            "AMD Ryzen 9 9950X3D2 16-Core Processor",
+            "13th Gen Intel(R) Core(TM) i9-13900KF",
+            "12th Gen Intel(R) Core(TM) i5-12400",
+        ],
+    ),
+    ("cpu.hybrid", &["yes", "no", "maybe"]),
+    ("cpu.pkg0.ccd0.kind", &["p_cores", "cores", "ccd"]),
+    ("cpu.pkg0.ccd0.l3_bytes", &["100663296", "33554432", "x"]),
+    ("cpu.pkg0.ccd1.l3_bytes", &["100663296", "33554432"]),
+    (
+        "cpu.vendor",
+        &["AuthenticAMD", "GenuineIntel", "HygonGenuine"],
+    ),
+    ("game_mode", &["on", "off"]),
+    ("gpu.0.bar_max", &["256 MiB", "16 GiB"]),
+    ("gpu.0.kind", &["discrete", "integrated"]),
+    ("gpu.0.resizable_bar", &["on", "off", "unknown"]),
+    ("gpu.0.vram", &["2021.8 MiB", "16188.5 MiB", "8 GiB"]),
+    ("gpu.1.bar_max", &["256 MiB", "16 GiB"]),
+    ("gpu.1.kind", &["discrete", "integrated"]),
+    ("gpu.1.resizable_bar", &["on", "off", "unknown"]),
+    ("gpu.1.vram", &["16 GiB", "512 MiB"]),
+    ("hvci.state", &["running", "off"]),
+    (
+        "memory.0.configured_speed",
+        &["4800 MT/s", "6000 MT/s", "0"],
+    ),
+    (
+        "memory.0.part_number",
+        &[
+            "F5-6000J3040G32GX2-FX5",
+            "KF560C30BBEK2-64",
+            "CT32G48C40U5",
+            "Unknown",
+        ],
+    ),
+    ("memory.0.size", &["32 GiB", "16 GiB", "0 B"]),
+    ("memory.0.locator", &["DIMMA2", "DIMMA1", "DIMM 0"]),
+    ("memory.0.bank", &["P0 CHANNEL A", "BANK 0", "P0 CHANNEL B"]),
+    ("memory.1.locator", &["DIMMB2", "DIMMA1", "ChannelB-DIMM0"]),
+    ("memory.1.bank", &["P0 CHANNEL B", "P0 CHANNEL A"]),
+    ("memory.slot.0.locator", &["DIMMA1"]),
+    ("memory.slot.0.bank", &["P0 CHANNEL A"]),
+    ("memory.slot.0.populated", &["yes", "no"]),
+    ("memory.slot.1.locator", &["DIMMB1", "DIMM 1"]),
+    ("memory.slot.1.bank", &["P0 CHANNEL B", "BANK 1"]),
+    ("memory.slot.1.populated", &["no", "maybe"]),
+    ("memory.1.configured_speed", &["4800 MT/s", "6000 MT/s"]),
+    (
+        "memory.1.part_number",
+        &["F5-6000J3040G32GX2-FX5", "F5-6000J3038F16GX2-TZ5N"],
+    ),
+    ("power.mode", &["best_power_efficiency", "balanced"]),
+    (
+        "pagefile.config",
+        &[
+            "?:\\pagefile.sys",
+            "C:\\pagefile.sys 20480 40960",
+            "C:\\pagefile.sys 1024 2048",
+        ],
+    ),
+    (
+        "pagefile.mode",
+        &["automatic", "custom", "system managed", "none"],
+    ),
+    (
+        "path.000.acl",
+        &[
+            "admin-only",
+            "missing",
+            "writable by non-admins: Authenticated Users (0x001301BF)",
+        ],
+    ),
+    ("path.000.dir", &["C:\\A"]),
+    ("path.000.parent", &["C:\\"]),
+    (
+        "path.000.parent_acl",
+        &[
+            "admin-only",
+            "creatable by non-admins: Authenticated Users (0x00000004)",
+            "creatable by service accounts only: S-1-5-80-1",
+            "unreadable: denied",
+            "no existing parent folder",
+            "something else",
+        ],
+    ),
+    (
+        "path.001.acl",
+        &[
+            "admin-only",
+            "writable by non-admins: S-1-5-80-1-2 (0x001F01FF)",
+            "writable by service accounts only: S-1-5-80-1",
+            "unreadable: denied",
+            "something else",
+        ],
+    ),
+    ("path.001.dir", &["C:\\B"]),
+    ("path.error", &["the PATH could not be read"]),
+    (
+        "power.plan",
+        &[
+            "Balanced",
+            "High performance",
+            "381b4222-f694-41f0-9685-ff5bb260df2e",
+            "Power saver",
+        ],
+    ),
+    ("vbs.state", &["running", "off"]),
+    ("wsl.config", &["absent", "sha256:00", "no user profile"]),
+    ("x3d.driver", &["1.0.0.12", "absent"]),
+    ("x3d.service", &["running", "stopped"]),
+];
+
+const CHANGE_KEYS: &[&str] = &[
+    "bios.version",
+    "cpu.microcode",
+    "gpu.0.resizable_bar",
+    "memory.0.configured_speed",
+    "memory.1.part_number",
+    "vbs.state",
+    "game_mode",
+    "power.plan",
+    "x3d.service",
+    "x3d.driver",
+];
+
+fn pick<'a>(rng: &mut Rng, values: &[&'a str]) -> &'a str {
+    let i = usize::try_from(rng.below(values.len() as u64)).unwrap_or(0);
+    values.get(i).copied().unwrap_or_default()
+}
+
+fn shuffle<T>(rng: &mut Rng, v: &mut [T]) {
+    for i in (1..v.len()).rev() {
+        let j = usize::try_from(rng.below(i as u64 + 1)).unwrap_or(0);
+        v.swap(i, j);
+    }
+}
+
+struct Case {
+    items: Vec<Item>,
+    changes: Vec<ChangeEvent>,
+    telemetry: Telemetry,
+}
+
+fn random_case(rng: &mut Rng) -> Case {
+    let mut items = Vec::new();
+    for (key, values) in POOL {
+        let p = if *key == "path.error" { 0.05 } else { 0.6 };
+        if rng.chance(p) {
+            items.push(Item::new(key, pick(rng, values)).expect("valid"));
+        }
+    }
+    let speeds = ["4800 MT/s", "6000 MT/s", "on", "off", "running", "A", "B"];
+    let mut changes: Vec<ChangeEvent> = Vec::new();
+    for _ in 0..rng.below(6) {
+        let key = pick(rng, CHANGE_KEYS);
+        let at = ts(rng.range_i64(0, 20));
+        if changes.iter().any(|c| c.key == key && c.at == at) {
+            continue;
+        }
+        changes.push(ChangeEvent {
+            at,
+            key: key.to_owned(),
+            old: rng.chance(0.9).then(|| pick(rng, &speeds).to_owned()),
+            new: rng.chance(0.9).then(|| pick(rng, &speeds).to_owned()),
+        });
+    }
+    // Absurd values included: a summary that cannot be a reading is no data (section 15).
+    let volts = [
+        0.9,
+        1.29,
+        1.3,
+        1.31,
+        1.4,
+        f64::NAN,
+        f64::INFINITY,
+        -1.0,
+        1.0e9,
+    ];
+    let soc_voltage = rng.chance(0.5).then(|| {
+        let peak_volts = volts
+            .get(usize::try_from(rng.below(9)).unwrap_or(0))
+            .copied()
+            .unwrap_or(1.0);
+        SocVoltageSummary {
+            from: ts(30),
+            to: ts(0),
+            seconds: rng.below(3_000_000),
+            peak_volts,
+            peak_at: ts(rng.range_i64(0, 30)),
+            recent_peak_volts: rng.chance(0.7).then(|| {
+                volts
+                    .get(usize::try_from(rng.below(9)).unwrap_or(0))
+                    .copied()
+                    .unwrap_or(1.0)
+            }),
+        }
+    });
+    let memory = rng.chance(0.5).then(|| MemorySummary {
+        seconds: pick(rng, &["100", "4000", "604800"]).parse().unwrap_or(0),
+        commit_high_seconds: pick(rng, &["0", "30", "60", "5000"]).parse().unwrap_or(0),
+        physical_pressure_seconds: pick(rng, &["0", "900"]).parse().unwrap_or(0),
+        commit_peak_bytes: rng.range_i64(20, 90) as u64 * GB,
+        ..commit_pressure()
+    });
+    let mut disks = Vec::new();
+    for _ in 0..rng.below(3) {
+        let first = rng.below(800);
+        disks.push(match rng.below(3) {
+            0 => smr_hdd(first, first + rng.below(3)),
+            1 => DiskSummary {
+                model: "WDC WD40EZAZ-00SF3B0".to_owned(),
+                protocol: DiskProtocol::Ata,
+                crc_errors: rng.chance(0.5).then_some(CounterSpan {
+                    first,
+                    first_at: ts(3),
+                    last: first,
+                    last_at: ts(0),
+                }),
+            },
+            _ => nvme(),
+        });
+    }
+    let primary = [LinkKind::WiFi, LinkKind::Ethernet, LinkKind::Other];
+    let network = rng.chance(0.5).then(|| {
+        let i = usize::try_from(rng.below(3)).unwrap_or(0);
+        let mut n = network(
+            primary.get(i).copied().unwrap_or(LinkKind::WiFi),
+            u32::try_from(rng.below(6)).unwrap_or(0),
+            u32::try_from(rng.below(3)).unwrap_or(0),
+        );
+        if rng.chance(0.3) {
+            n.wifi_degraded_episodes = None;
+            n.wan_bound_episodes = None;
+        }
+        n
+    });
+    let system_log = rng.chance(0.5).then(|| {
+        let ids = [
+            (LogProvider::WheaLogger, 19),
+            (LogProvider::KernelPower, 41),
+            (LogProvider::BugCheck, 7),
+        ];
+        (0..rng.below(3))
+            .map(|n| {
+                let i = usize::try_from(rng.below(3)).unwrap_or(0);
+                let (provider, id) = ids.get(i).copied().unwrap_or(ids[0]);
+                SystemLogEvent {
+                    at: Timestamp::from_secs(NOW - rng.range_i64(0, 20) * DAY + n as i64),
+                    provider,
+                    id,
+                }
+            })
+            .collect()
+    });
+    // D11: an NVMe drive (an SSD by its health series when it is among the disks) with random fills and rates.
+    let fills = [0.3, 0.6, 0.7, 0.8, 0.9, f64::NAN, -1.0, 2.0];
+    let rates = [100e6, 400e6, f64::NAN, -1.0, 0.0];
+    let drive_writes = if rng.chance(0.5) {
+        let days = (0..rng.below(20))
+            .map(|n| DriveDay {
+                day: Timestamp::from_secs(NOW - (n as i64 + 1) * DAY),
+                fill: rng
+                    .chance(0.8)
+                    .then(|| fills[usize::try_from(rng.below(8)).unwrap_or(0)]),
+                long_write_rates: (0..rng.below(8))
+                    .map(|_| rates[usize::try_from(rng.below(5)).unwrap_or(0)])
+                    .collect(),
+            })
+            .collect();
+        vec![DriveWrites {
+            model: nvme().model,
+            days,
+        }]
+    } else {
+        Vec::new()
+    };
+    Case {
+        items,
+        changes,
+        telemetry: Telemetry {
+            soc_voltage,
+            memory,
+            disks,
+            drive_writes,
+            network,
+            system_log,
+            workload_use: None,
+        },
+    }
+}
+
+/// The built-in facts, parsed once for the whole test binary: `PlatformFacts::builtin` parses the compiled-in
+/// `oem.tsv` (about 2 000 rows), and the property tests evaluate thousands of cases (BC-255).
+fn builtin_facts() -> &'static PlatformFacts {
+    static FACTS: OnceLock<PlatformFacts> = OnceLock::new();
+    FACTS.get_or_init(PlatformFacts::builtin)
+}
+
+fn eval_case(case: &Case, items: Vec<Item>) -> Advice {
+    let snapshot = Snapshot::new(ts(0), items).expect("snapshot");
+    run(
+        Some(&snapshot),
+        &case.changes,
+        &case.telemetry,
+        builtin_facts(),
+    )
+}
+
+/// Every cited input exists: inventory keys in the snapshot or a change event, telemetry parts present,
+/// change and System-log events among the inputs; an item that fires has evidence and a confidence.
+#[test]
+fn rules_never_cite_or_fire_on_evidence_they_were_not_given() {
+    perfy_testkit::prop::check("advice-cited-evidence", 3_000, |rng, _| {
+        let case = random_case(rng);
+        let snapshot = Snapshot::new(ts(0), case.items.clone()).expect("snapshot");
+        let advice = eval_case(&case, case.items.clone());
+        for item in advice.items() {
+            if item.state.fires() && (item.evidence.is_empty() || item.confidence.is_none()) {
+                return Err(format!(
+                    "{} fires without evidence or confidence",
+                    item.name()
+                ));
+            }
+            for e in &item.evidence {
+                let ok = match &e.source {
+                    Source::Inventory(k) => {
+                        snapshot.get(k).is_some() || case.changes.iter().any(|c| &c.key == k)
+                    }
+                    Source::Telemetry(_) => match item.rule {
+                        RuleId::D2 => case.telemetry.soc_voltage.is_some(),
+                        RuleId::D4 => case.telemetry.memory.is_some(),
+                        RuleId::D6 => !case.telemetry.disks.is_empty(),
+                        RuleId::D7 => case.telemetry.network.is_some(),
+                        RuleId::D11 => {
+                            !case.telemetry.drive_writes.is_empty()
+                                || !case.telemetry.disks.is_empty()
+                        }
+                        RuleId::D12 => case.telemetry.memory.is_some(),
+                        _ => false,
+                    },
+                    Source::Change { key, at } => {
+                        case.changes.iter().any(|c| &c.key == key && c.at == *at)
+                    }
+                    Source::SystemLog(at) => case
+                        .telemetry
+                        .system_log
+                        .as_ref()
+                        .is_some_and(|l| l.iter().any(|x| x.at == *at)),
+                    Source::Fact(_) | Source::Derived(_) => true,
+                };
+                if !ok {
+                    return Err(format!(
+                        "{} cites {:?} which is not an input",
+                        item.name(),
+                        e.source
+                    ));
+                }
+            }
+        }
+        Ok(())
+    });
+}
+
+/// With its whole input family removed, a rule or check never fires.
+#[test]
+fn rules_without_their_input_family_never_fire() {
+    type Strip = fn(&mut Case);
+    let families: [(RuleId, Check, Strip); 17] = [
+        (RuleId::D1, Check::DayZero, |c| {
+            c.items.retain(|i| {
+                !(i.key.starts_with("bios.")
+                    || i.key.starts_with("board.")
+                    || i.key == "cpu.microcode")
+            })
+        }),
+        (RuleId::D2, Check::DayZero, |c| {
+            c.items.retain(|i| !i.key.starts_with("memory."))
+        }),
+        (RuleId::D3, Check::DayZero, |c| {
+            c.items.retain(|i| !i.key.starts_with("gpu."))
+        }),
+        (RuleId::D4, Check::DayZero, |c| c.telemetry.memory = None),
+        (RuleId::D5, Check::DayZero, |c| {
+            c.items.retain(|i| i.key != "cpu.name")
+        }),
+        (RuleId::D6, Check::DayZero, |c| c.telemetry.disks.clear()),
+        (RuleId::D7, Check::DayZero, |c| c.telemetry.network = None),
+        (RuleId::D8, Check::DayZero, |c| {
+            c.items.retain(|i| !i.key.starts_with("path."))
+        }),
+        (RuleId::D9, Check::DayZero, |c| {
+            c.items.retain(|i| !i.key.starts_with("memory."))
+        }),
+        (RuleId::D10, Check::DayZero, |c| {
+            c.items
+                .retain(|i| !(i.key.starts_with("system.") || i.key.starts_with("oemtool.")))
+        }),
+        (RuleId::D11, Check::DayZero, |c| {
+            c.telemetry.drive_writes.clear()
+        }),
+        // Fill levels: without them a drive is never judged slower.
+        (RuleId::D11, Check::DayZero, |c| {
+            for w in &mut c.telemetry.drive_writes {
+                for d in &mut w.days {
+                    d.fill = None;
+                }
+            }
+        }),
+        (RuleId::D12, Check::DayZero, |c| {
+            c.items.retain(|i| !i.key.starts_with("gpu."))
+        }),
+        (RuleId::D13, Check::DayZero, |c| {
+            c.items.retain(|i| !i.key.starts_with("cpu."))
+        }),
+        (RuleId::D1, Check::PostBios, |c| {
+            c.changes.retain(|e| !e.key.starts_with("bios."))
+        }),
+        (RuleId::D2, Check::StabilityWatch, |c| {
+            c.changes.retain(|e| !e.key.starts_with("memory."))
+        }),
+        (RuleId::D2, Check::SocVoltage, |c| {
+            c.telemetry.soc_voltage = None
+        }),
+    ];
+    perfy_testkit::prop::check("advice-input-families", 2_000, |rng, _| {
+        let base = random_case(rng);
+        for (rule, check, strip) in &families {
+            let mut case = Case {
+                items: base.items.clone(),
+                changes: base.changes.clone(),
+                telemetry: base.telemetry.clone(),
+            };
+            strip(&mut case);
+            let advice = eval_case(&case, case.items.clone());
+            if let Some(item) = advice.item(*rule, *check)
+                && item.state.fires()
+            {
+                return Err(format!(
+                    "{} fires without its inputs:\n{}",
+                    item.name(),
+                    advice.render()
+                ));
+            }
+        }
+        Ok(())
+    });
+}
+
+/// Shuffled inventory items, disks, change events and System-log events give the same text.
+#[test]
+fn advice_does_not_depend_on_input_order() {
+    perfy_testkit::prop::check("advice-input-order", 2_000, |rng, _| {
+        let case = random_case(rng);
+        let first = eval_case(&case, case.items.clone()).render();
+        let mut shuffled = Case {
+            items: case.items.clone(),
+            changes: case.changes.clone(),
+            telemetry: case.telemetry.clone(),
+        };
+        shuffle(rng, &mut shuffled.items);
+        shuffle(rng, &mut shuffled.changes);
+        shuffle(rng, &mut shuffled.telemetry.disks);
+        if let Some(log) = shuffled.telemetry.system_log.as_mut() {
+            shuffle(rng, log);
+        }
+        let second = eval_case(&shuffled, shuffled.items.clone()).render();
+        if first != second {
+            return Err(format!("order changed the advice:\n{first}\n---\n{second}"));
+        }
+        Ok(())
+    });
+}
+
+/// Values no machine reports, for the fault battery: empty, negative, beyond 64 bits, not a number, units
+/// glued on, odd separators.
+const ABSURD: &[&str] = &[
+    "",
+    "0",
+    "-1",
+    "-9223372036854775808",
+    "18446744073709551616",
+    "340282366920938463463374607431768211456",
+    "1e308",
+    "-1e308",
+    "NaN",
+    "inf",
+    "0x7fffffff",
+    "4800MT/s",
+    "99999999 MT/s",
+    "-6000 MT/s",
+    "1.2.3.4.5.6.7.8.9",
+    "....",
+    "2026-02-30",
+    "9999-99-99",
+    "absent",
+    "unknown",
+    "true",
+    "Z",
+];
+
+/// The fault battery (docs/dev/testing.md, "Fault battery"; AGENTS.md §15): inventory values, change events
+/// and telemetry no machine reports never make the advice panic, and the advice stays well formed (a firing
+/// item has evidence and a confidence; the text renders).
+#[test]
+fn absurd_inputs_never_panic_and_give_well_formed_advice() {
+    perfy_testkit::prop::check("advice-absurd-inputs", 2_000, |rng, _| {
+        let mut case = random_case(rng);
+        for item in &mut case.items {
+            if rng.chance(0.6)
+                && let Ok(absurd) = Item::new(&item.key, pick(rng, ABSURD))
+            {
+                *item = absurd;
+            }
+        }
+        for n in 0..rng.below(4) {
+            if let Ok(unknown) = Item::new(&format!("zz.unknown.{n}"), pick(rng, ABSURD)) {
+                case.items.push(unknown);
+            }
+        }
+        for change in &mut case.changes {
+            change.old = rng.chance(0.5).then(|| pick(rng, ABSURD).to_owned());
+            change.new = rng.chance(0.5).then(|| pick(rng, ABSURD).to_owned());
+            if rng.chance(0.2) {
+                change.at = ts(-rng.range_i64(1, 400));
+            }
+        }
+        let huge = [0, 1, u64::MAX, u64::MAX / 2, 1 << 63];
+        let any = |rng: &mut Rng| huge[usize::try_from(rng.below(5)).unwrap_or(0)];
+        if let Some(m) = case.telemetry.memory.as_mut() {
+            m.seconds = any(rng);
+            m.ram_bytes = any(rng);
+            m.commit_peak_bytes = any(rng);
+            m.commit_limit_at_peak_bytes = any(rng);
+            m.commit_high_seconds = any(rng);
+            m.available_min_bytes = Some(any(rng));
+            m.physical_pressure_seconds = any(rng);
+            m.pagefile_usage_peak = [
+                None,
+                Some(f64::NAN),
+                Some(f64::INFINITY),
+                Some(-1.0),
+                Some(1e300),
+            ][usize::try_from(rng.below(5)).unwrap_or(0)];
+            if rng.chance(0.3) {
+                std::mem::swap(&mut m.from, &mut m.to);
+            }
+        }
+        for d in &mut case.telemetry.disks {
+            if let Some(span) = d.crc_errors.as_mut() {
+                span.first = any(rng);
+                span.last = any(rng);
+            }
+            if rng.chance(0.3) {
+                d.model = pick(rng, ABSURD).to_owned();
+            }
+        }
+        if let Some(n) = case.telemetry.network.as_mut() {
+            n.wifi_rssi_median_dbm = [None, Some(i32::MIN), Some(i32::MAX), Some(0), Some(-200)]
+                [usize::try_from(rng.below(5)).unwrap_or(0)];
+            n.wifi_degraded_episodes = Some(u32::MAX);
+            n.wan_bound_episodes = Some(u32::MAX);
+        }
+        let items = case.items.clone();
+        let advice =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eval_case(&case, items)))
+                .map_err(|_| "the advice panicked".to_owned())?;
+        for item in advice.items() {
+            if item.state.fires() && (item.evidence.is_empty() || item.confidence.is_none()) {
+                return Err(format!(
+                    "{} fires without evidence or confidence",
+                    item.name()
+                ));
+            }
+        }
+        if advice.render().is_empty() {
+            return Err("empty advice text".to_owned());
+        }
+        Ok(())
+    });
+}

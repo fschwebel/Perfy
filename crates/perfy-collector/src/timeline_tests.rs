@@ -1,0 +1,268 @@
+//! `query timeline` and `query explain` on a database written by the online path: an idle minute, two minutes
+//! of an all-core compile, an idle minute (goldens in `tests/golden/`).
+
+use super::*;
+use crate::analytics::tests::{Harness, T0, second};
+use std::path::Path;
+
+const SECONDS: i64 = 240;
+
+/// The scenario: idle 0-59 s, compile 60-179 s, idle 180-239 s.
+fn scenario(name: &str) -> Harness {
+    let mut h = Harness::new(name, true);
+    for t in 0..SECONDS {
+        let busy_from = if t < 180 { 60 } else { i64::MAX };
+        h.feed(&second(t, busy_from));
+    }
+    h.stop();
+    h
+}
+
+fn golden(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name)
+}
+
+fn at(s: i64) -> Timestamp {
+    Timestamp::from_secs(T0 + s)
+}
+
+#[test]
+fn the_timeline_prints_runs_of_seconds_episodes_and_sessions() {
+    let h = scenario("timeline-seconds");
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let text = render_timeline(&view, 4, at(SECONDS), None).expect("timeline");
+    perfy_testkit::golden::assert_text(&golden("timeline-seconds.txt"), &text);
+    assert!(text.contains("LIMITED") && text.contains("BUILD"), "{text}");
+}
+
+#[test]
+fn the_timeline_per_minute_reads_the_label_rollups() {
+    let h = scenario("timeline-minutes");
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let text = render_timeline(&view, 4, at(SECONDS), Some(Per::Minute)).expect("timeline");
+    perfy_testkit::golden::assert_text(&golden("timeline-minutes.txt"), &text);
+}
+
+#[test]
+fn explain_recomputes_the_stored_label_of_a_second() {
+    let h = scenario("timeline-explain");
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let text = render_explain(&view, at(150), &perfy_analyze::ClassifierConfig::default())
+        .expect("explain");
+    perfy_testkit::golden::assert_text(&golden("explain-compile.txt"), &text);
+    assert!(
+        text.contains("stored record: Limited, dominant CPU (all cores), workload Build"),
+        "{text}"
+    );
+    // Worded for a user (glossary names, no classifier codes or Debug forms).
+    for code in [
+        "LIMITED",
+        "CPU_ALL",
+        "CPU_1T",
+        "DOMINANT_MAX",
+        "BUILD:",
+        "DISK[",
+        "NET[",
+        "GPU[",
+        "Some(",
+    ] {
+        assert!(!text.contains(code), "{code} in {text}");
+    }
+    assert!(
+        !text.contains("differs"),
+        "the recompute covers the whole run: {text}"
+    );
+}
+
+/// A 900 s all-core run whose clock falls from 5400 to 4800 MHz after its first 15 s (the review's D1 case).
+fn long_run(name: &str) -> Harness {
+    let mut h = Harness::new(name, true);
+    for t in 0..900 {
+        let mut s = second(t, 0);
+        s.cpu.freq_mhz = Some(if t < 15 { 5400.0 } else { 4800.0 });
+        h.feed(&s);
+    }
+    h.stop();
+    h
+}
+
+/// N3C-F01 (BC-1500, the review's D1 case): 700 s into the run, the online classifier set `clock_deficit` against
+/// the run's first 10 s, which lie before the 300 s Explain recomputes. The reference stored with the labels gives
+/// the explanation the same tag, its line says where the reference came from, and no difference is noted.
+#[test]
+fn explain_takes_the_stored_reference_of_a_run_that_began_before_its_range() {
+    let h = long_run("timeline-explain-reference");
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let stored = stored(&view, at(700), at(701)).expect("stored");
+    assert!(
+        stored
+            .first()
+            .is_some_and(|l| l.tags.contains(perfy_analyze::label::Tag::ClockDeficit)
+                && l.reference_mhz == Some(5400.0)),
+        "{stored:?}"
+    );
+    let text = render_explain(&view, at(700), &perfy_analyze::ClassifierConfig::default())
+        .expect("explain");
+    assert!(
+        text.contains(
+            "clock_deficit: 4800 MHz < 0.9 x 5400 MHz, the median of this all-core run's first 10 s, stored with \
+             the labels (the run was under way when the recomputed range began) [P]"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("differs"), "{text}");
+}
+
+/// N3K-F01 (BC-1500): the recompute tells a label stored without a reference (`Some(None)`, from the first tick of
+/// the series on) from a second the series says nothing about (`None`, before it), and gives the stored value else.
+#[test]
+fn the_recompute_reads_a_missing_reference_apart_from_a_missing_series() {
+    // 40 s of an all-core run at 5400 MHz, then 20 s idle.
+    let mut h = Harness::new("timeline-reference-states", true);
+    for t in 0..60 {
+        let mut s = second(t, if t < 40 { 0 } else { i64::MAX });
+        s.cpu.freq_mhz = Some(5400.0);
+        h.feed(&s);
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let data = recompute::read(&view, at(0), at(60)).expect("read");
+    let stored: Vec<Option<Option<f64>>> = data
+        .inputs
+        .iter()
+        .map(|i| i.cpu.stored_reference_mhz)
+        .collect();
+    let first = stored
+        .iter()
+        .position(|s| s.is_some())
+        .expect("the series exists");
+    assert!(
+        stored.iter().take(first).all(|s| s.is_none()),
+        "before the series: no statement"
+    );
+    assert!(
+        stored.iter().skip(first).all(|s| s.is_some()),
+        "from the series on: a value or an explicit none"
+    );
+    assert!(
+        stored.iter().any(|s| matches!(s, Some(Some(_)))),
+        "the compile has a stored reference: {stored:?}"
+    );
+    assert!(
+        stored.iter().skip(first).any(|s| *s == Some(None)),
+        "idle seconds have an explicit none: {stored:?}"
+    );
+}
+
+/// N3C-F01: the "differs" note compares the tags too and prints the stored ones: the same explanation without the
+/// stored reference (labels written before the series existed) misses `clock_deficit`.
+#[test]
+fn a_tag_difference_is_noted_with_the_stored_tags() {
+    let h = long_run("timeline-explain-tags");
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let mut data = recompute::read(&view, at(400), at(701)).expect("read");
+    for i in &mut data.inputs {
+        i.cpu.stored_reference_mhz = None;
+    }
+    let explanation = data.explain(at(700)).expect("explanation");
+    assert!(
+        !explanation
+            .label
+            .tags
+            .contains(perfy_analyze::label::Tag::ClockDeficit),
+        "the reference is the recomputed range's first 10 s"
+    );
+    let line =
+        stored_record_line(&view, &explanation, at(700), &BTreeMap::new()).expect("stored line");
+    assert!(
+        line.contains(", tags ")
+            && line.contains("clock_deficit")
+            && line.contains("(differs: the stored record had more history"),
+        "{line}"
+    );
+}
+
+/// H4-04 (BC-1053): a stored label of an older classifier version that differs from the explanation is put down
+/// to the rule change, not to the warm-up history; the history cause stays for a label of this version or of no
+/// stated version.
+#[test]
+fn a_difference_names_an_older_classifier_version_instead_of_history() {
+    let current = perfy_analyze::record::CLASSIFIER_VERSION;
+    let older = difference_cause(Some(current - 1));
+    assert!(
+        older.contains(&format!(
+            "labelled by an older version of Perfy's classifier (version {})",
+            current - 1
+        )) && older.contains(&format!("the current rules (version {current})"))
+            && !older.contains("history"),
+        "{older}"
+    );
+    let newer = difference_cause(Some(current + 1));
+    assert!(newer.contains("a newer version"), "{newer}");
+    for same in [Some(current), None] {
+        assert!(
+            difference_cause(same).contains("the stored record had more history"),
+            "{same:?}"
+        );
+    }
+    assert!(!older.contains("  "), "one sentence: {older}");
+}
+
+#[test]
+fn explain_outside_the_stored_data_is_an_error() {
+    let h = scenario("timeline-explain-none");
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let e = render_explain(
+        &view,
+        at(SECONDS + 10),
+        &perfy_analyze::ClassifierConfig::default(),
+    )
+    .expect_err("no data");
+    assert!(e.contains("no stored data"), "{e}");
+}
+
+#[test]
+fn an_empty_range_says_so() {
+    let h = scenario("timeline-empty");
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let text = render_timeline(&view, 1, at(-3600), None).expect("timeline");
+    assert!(text.contains("no label in the range"), "{text}");
+    assert!(
+        text.contains("episodes (0)") && text.contains("sessions (0)"),
+        "{text}"
+    );
+}
+
+/// The trace header names a GPU by the name the inventory gives its PCI ids, not by the ids (`1002:7550`); a
+/// GPU the inventory does not name keeps its ids.
+#[test]
+fn explain_names_the_gpus_of_the_inventory() {
+    let h = scenario("timeline-explain-gpu-names");
+    {
+        let mut conn =
+            perfy_store::db::open(&h.dir.join("perfy.db"), perfy_store::db::Access::ReadWrite)
+                .expect("open");
+        let items = [
+            ("gpu.0.device", "1002:7550"),
+            ("gpu.0.name", "AMD Radeon RX 9070"),
+            ("gpu.count", "1"),
+        ]
+        .map(|(k, v)| perfy_model::inventory::Item::new(k, v).expect("item"));
+        let snapshot =
+            perfy_model::inventory::Snapshot::new(at(0), items.to_vec()).expect("snapshot");
+        perfy_store::inventory::record(&mut conn, &snapshot).expect("record");
+    }
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let text = render_explain(&view, at(150), &perfy_analyze::ClassifierConfig::default())
+        .expect("explain");
+    let header = text
+        .lines()
+        .find(|l| l.starts_with("resources: GPU 0"))
+        .expect("the resource header");
+    assert!(
+        header.contains("GPU 0 = AMD Radeon RX 9070, GPU 1 = 1002:7551"),
+        "{header}"
+    );
+}

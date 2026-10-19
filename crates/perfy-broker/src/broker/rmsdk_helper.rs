@@ -1,0 +1,1415 @@
+//! The production Ryzen Master helper, `perfy-broker --helper rmsdk --sdk-dir <bin folder>` (M4b,
+//! security-architecture.md §4, threat model §9.5). The broker creates it as a child in a job, with the helper
+//! mitigation set at creation, a System32-only `PATH`, the install folder as working folder and two anonymous
+//! pipes ([`perfy_win::helper::spawn_piped`]); the broker also runs the driver pre-flight and the service
+//! snapshots around the initialisation (it holds no vendor code, so a helper cannot hide a side effect from
+//! it). The helper, in this order:
+//!
+//! 1. takes its channel (the two inherited pipe ends) and checks its arguments; nothing else is read from the
+//!    environment;
+//! 2. removes every privilege but SeChangeNotifyPrivilege (`SE_PRIVILEGE_REMOVED`);
+//! 3. sets the COM security preset (SYSTEM only, packet privacy, `EOAC_DISABLE_AAA | EOAC_NO_CUSTOM_MARSHAL`)
+//!    before any vendor DLL, so the SDK's own `CoInitializeSecurity` gets `RPC_E_TOO_LATE`;
+//! 4. preloads the SDK's on-demand System32 modules by full path (`wkscli.dll`, BC-64; the batch-3 fix);
+//! 5. loads `Device.dll`, then `Platform.dll`, through the verified loader with the pinned SHA-256, version
+//!    and signer ([`super::pins::RMSDK`]; VC runtime from System32, imports from System32 only, module audit);
+//! 6. initialises the SDK through the shim with the verified `GetPlatform` export, audits the modules again,
+//!    and reports `Running` with its evidence (the module count of the audit and the privileges left in its
+//!    token, SG3B-F05: the broker writes it into its `Running` event);
+//! 7. opens the existing `Global\Access_PCI` (the broker creates it; a missing one stops the helper with
+//!    `NotPresent`), then samples `GetCPUParameters` at most once per second ([`MIN_PERIOD`]; the SMU is shared
+//!    with other tools), each call while that mutex is held ([`PciLock`], DEC-107 D3 B, SG5-F06: it serialises the
+//!    SDK's SMN accesses with the PawnIO helper's and other tools'; a wait longer than [`LOCK_WAIT`] skips the
+//!    sample and retries after [`CONTENDED_RETRY`]; while samples are skipped the helper sends an `Unavailable`
+//!    status with reason `Contended` and the skipped count at the first skip and then once per [`MIN_PERIOD`],
+//!    and `Running` at the next sample, CR-R11-F01/F02), and sends each sample as a fixed-layout record; the
+//!    samples and statuses are the broker's heartbeat; audits the modules
+//!    every [`AUDIT_EVERY`] while it samples (SG3A-F06: the SDK can load modules after the audit of step 6), and a
+//!    foreign module ends the helper with the reason;
+//! 8. on `Resume` (sent by the broker after a system resume) un-initialises and initialises the SDK again,
+//!    audits and reports `Running` again (the broker repeats its side-effect check); on `Stop`, or when the
+//!    broker's end closes, it audits a last time, un-initialises and exits.
+//!
+//! Every failure is reported as an `Unavailable` status with a reason code before the helper exits. A
+//! structured exception inside the SDK poisons the shim ([`crate::rmsdk`]): the helper exits and the broker
+//! counts a crash. Without feature `rmsdk` the helper reports `BuiltWithoutFeature` and loads nothing.
+//!
+//! [`run`] holds the sequence after the vendor code is loaded, over the [`Sdk`], [`Channel`] and [`Clock`]
+//! traits, so that the default test tier drives it with Rust doubles and the `rmsdk` tests drive it with the
+//! real shim on the first-party fake SDK (`shim/rm_fake.cpp`); no test loads an AMD file.
+
+use perfy_model::status::ReasonCode;
+use perfy_wire::broker::{
+    Body, COMMAND_LEN, Command, Record, RmField, RmSample, Source, State, Status,
+};
+use std::time::{Duration, Instant};
+
+/// Exit codes of the helper process (the broker reads the status records; the code is a fallback).
+pub mod exit {
+    /// Stopped by the broker, or the broker went away.
+    pub const OK: u8 = 0;
+    /// Bad arguments or no channel: nothing could be reported.
+    pub const USAGE: u8 = 2;
+    /// Built without feature `rmsdk`.
+    pub const BUILT_WITHOUT_FEATURE: u8 = 3;
+    /// The SDK could not be loaded, initialised or read; the status record says why.
+    pub const FAILED: u8 = 6;
+}
+
+/// The shortest time between two `GetCPUParameters` calls (sensors.md §3.4: at most 1 Hz).
+pub const MIN_PERIOD: Duration = Duration::from_secs(1);
+/// How often the helper looks for a command while it waits for the next sample.
+pub const COMMAND_POLL: Duration = Duration::from_millis(100);
+/// Consecutive failed reads after which the helper gives up (the broker restarts it with backoff).
+pub const MAX_READ_FAILURES: u32 = 5;
+/// Module audit while sampling (SG3A-F06, threat model §9.4 step 7).
+pub const AUDIT_EVERY: Duration = Duration::from_secs(600);
+/// Longest wait for `Global\Access_PCI` before a sample is skipped (the PawnIO helper's wait).
+pub const LOCK_WAIT: Duration = super::pawnio_helper::LOCK_WAIT;
+/// The next attempt after a skipped sample: no SDK call was made, so the 1 Hz limit still holds, and a short
+/// contention does not leave the broker's heartbeat (3 s) without a sample.
+pub const CONTENDED_RETRY: Duration = Duration::from_millis(250);
+
+/// Why the SDK could not be used: the reason code and a refining number for the status record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub reason: ReasonCode,
+    pub code: u32,
+    pub detail: String,
+}
+
+impl Failure {
+    pub fn new(reason: ReasonCode, code: u32, detail: impl Into<String>) -> Failure {
+        Failure {
+            reason,
+            code,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// A failed `GetCPUParameters` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadError {
+    /// The SDK state is unknown (a structured exception): the helper must exit.
+    pub fatal: bool,
+    pub code: u32,
+    pub detail: String,
+}
+
+/// The loaded SDK as the sampling loop sees it.
+pub trait Sdk {
+    /// Initialises the SDK (again, after `shutdown`).
+    fn init(&mut self) -> Result<(), Failure>;
+    /// One `GetCPUParameters` sample.
+    fn read(&mut self) -> Result<RmSample, ReadError>;
+    /// Un-initialises the SDK (no-op when not initialised).
+    fn shutdown(&mut self);
+    /// The module audit (step 7 of the loader): only System32, WinSxS, the install folder and the verified
+    /// vendor files.
+    fn audit(&mut self) -> Result<(), Failure>;
+    /// The detail of the `Running` status: what the broker's review evidence needs (at most
+    /// `perfy_wire::broker::DETAIL_LEN` characters are sent).
+    fn evidence(&mut self) -> String {
+        String::new()
+    }
+}
+
+/// The helper's ends of its pipes.
+pub trait Channel {
+    /// Sends one record; an error means the broker is gone.
+    fn send(&mut self, record: &[u8]) -> Result<(), String>;
+    /// A whole command if one is waiting; `Err` once the broker's end is closed.
+    fn poll(&mut self) -> Result<Option<[u8; COMMAND_LEN]>, String>;
+}
+
+/// `Global\Access_PCI` around each `GetCPUParameters` (DEC-107 D3 B, SG5-F06).
+pub trait PciLock {
+    /// Runs `f` while the mutex is held (an abandoned mutex counts as held: the SDK selects its own registers);
+    /// `Err` with the reason when it could not be taken within [`LOCK_WAIT`] (the sampling loop reports it).
+    fn with_pci<R>(&mut self, f: impl FnOnce() -> R) -> Result<R, String>;
+}
+
+/// The bus mutex of a real helper: the existing object, opened for wait and release only.
+pub struct PciMutex {
+    mutex: perfy_win::busmutex::BusMutex,
+}
+
+impl PciMutex {
+    /// Opens the production `Global\Access_PCI` (the broker created it if it was missing).
+    pub fn production() -> Result<PciMutex, String> {
+        PciMutex::open(super::pawnio_calls::Bus::Pci.mutex_name())
+    }
+
+    /// A test name (`Local\perfy-test-...`), created by the test: only in test builds, never with a real SDK.
+    #[cfg(test)]
+    pub fn injected(name: &str) -> PciMutex {
+        PciMutex::open(name).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn open(name: &str) -> Result<PciMutex, String> {
+        match perfy_win::busmutex::BusMutex::open(name) {
+            Ok(Some(mutex)) => Ok(PciMutex { mutex }),
+            Ok(None) => Err(format!("{name} does not exist")),
+            Err(e) => Err(format!("{name}: {e}")),
+        }
+    }
+}
+
+/// The detail of the `Contended` status, count first (the wire keeps [`perfy_wire::broker::DETAIL_LEN`]
+/// characters). CR-R11-F02: the helper runs detached without standard handles, so the skipped count travels on the
+/// wire, and the broker writes it into its state event.
+pub fn contended_detail(why: &str, skipped: u64) -> String {
+    format!("{skipped} skipped, {why}")
+}
+
+impl PciLock for PciMutex {
+    fn with_pci<R>(&mut self, f: impl FnOnce() -> R) -> Result<R, String> {
+        let name = self.mutex.name();
+        let why = match self.mutex.wait(LOCK_WAIT) {
+            Ok(
+                perfy_win::busmutex::Wait::Acquired(held)
+                | perfy_win::busmutex::Wait::Abandoned(held),
+            ) => {
+                let r = f();
+                drop(held);
+                return Ok(r);
+            }
+            Ok(perfy_win::busmutex::Wait::TimedOut) => format!("{name} held for the whole wait"),
+            Err(e) => format!("{name} wait failed: {e}"),
+        };
+        Err(why)
+    }
+}
+
+/// Time as the loop needs it.
+pub trait Clock {
+    fn now(&self) -> Instant;
+    fn sleep(&self, d: Duration);
+    /// `QueryPerformanceCounter`.
+    fn qpc(&self) -> u64;
+}
+
+/// The system clock.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+    fn qpc(&self) -> u64 {
+        perfy_win::clock::qpc_now()
+    }
+}
+
+/// Numbers and sends the records of one helper.
+struct Out<'a, C: Channel, K: Clock> {
+    channel: &'a mut C,
+    clock: &'a K,
+    seq: u64,
+}
+
+impl<C: Channel, K: Clock> Out<'_, C, K> {
+    fn record(&mut self, body: Body) -> Result<(), String> {
+        let record = Record {
+            source: Source::Rmsdk,
+            seq: self.seq,
+            qpc: self.clock.qpc(),
+            body,
+        };
+        self.seq = self.seq.wrapping_add(1);
+        let bytes = record.encode().map_err(|e| e.to_string())?;
+        self.channel.send(&bytes)
+    }
+
+    fn status(
+        &mut self,
+        state: State,
+        reason: Option<ReasonCode>,
+        code: u32,
+        detail: &str,
+    ) -> Result<(), String> {
+        self.record(Body::Status(Status::new(state, reason, code, detail)))
+    }
+
+    fn failure(&mut self, f: &Failure) -> Result<(), String> {
+        self.status(State::Unavailable, Some(f.reason), f.code, &f.detail)
+    }
+}
+
+/// Initialises the SDK and audits the modules; reports `Running`, or the failure.
+fn start<S: Sdk, C: Channel, K: Clock>(
+    sdk: &mut S,
+    out: &mut Out<'_, C, K>,
+) -> Result<bool, String> {
+    out.status(State::Starting, None, 0, "initialising the SDK")?;
+    if let Err(f) = sdk.init().and_then(|()| sdk.audit()) {
+        out.failure(&f)?;
+        return Ok(false);
+    }
+    let evidence = sdk.evidence();
+    out.status(State::Running, None, 0, &evidence)?;
+    Ok(true)
+}
+
+/// The loop after the SDK is loaded (steps 6 to 8 of the module documentation). Returns the exit code.
+pub fn run<S: Sdk, C: Channel, K: Clock, L: PciLock>(
+    sdk: &mut S,
+    channel: &mut C,
+    clock: &K,
+    lock: &mut L,
+) -> u8 {
+    let mut out = Out {
+        channel,
+        clock,
+        seq: 0,
+    };
+    let code = match sample_loop(sdk, &mut out, lock) {
+        Ok(code) => code,
+        // The broker is gone: nothing to report to.
+        Err(_) => exit::OK,
+    };
+    // The audit after the last call (SG1A-F04): its result can only be reported while the broker listens.
+    if let Err(f) = sdk.audit() {
+        let _ = out.failure(&f);
+    }
+    sdk.shutdown();
+    code
+}
+
+fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
+    sdk: &mut S,
+    out: &mut Out<'_, C, K>,
+    lock: &mut L,
+) -> Result<u8, String> {
+    if !start(sdk, out)? {
+        return Ok(exit::FAILED);
+    }
+    let mut next_read = out.clock.now();
+    let mut next_audit = out.clock.now() + AUDIT_EVERY;
+    let mut failures = 0u32;
+    // CR-R11-F01: samples skipped on a held PCI mutex, in total and in the current run of skips; the next
+    // `Contended` status of that run.
+    let mut skipped = 0u64;
+    let mut contended = false;
+    let mut next_contended_status = out.clock.now();
+    loop {
+        if let Some(bytes) = out.channel.poll()? {
+            match Command::decode(&bytes) {
+                Ok(Command::Stop) => return Ok(exit::OK),
+                Ok(Command::Resume) => {
+                    sdk.shutdown();
+                    if !start(sdk, out)? {
+                        return Ok(exit::FAILED);
+                    }
+                    failures = 0;
+                    // The SDK was just initialised: the next read waits a full period.
+                    next_read = out.clock.now() + MIN_PERIOD;
+                    next_audit = out.clock.now() + AUDIT_EVERY;
+                }
+                Err(e) => {
+                    out.status(
+                        State::Unavailable,
+                        Some(ReasonCode::Transient),
+                        0,
+                        &format!("malformed command: {e}"),
+                    )?;
+                    return Ok(exit::FAILED);
+                }
+            }
+        }
+        let now = out.clock.now();
+        if now < next_read {
+            out.clock.sleep((next_read - now).min(COMMAND_POLL));
+            continue;
+        }
+        if now >= next_audit {
+            next_audit = now + AUDIT_EVERY;
+            if let Err(f) = sdk.audit() {
+                out.failure(&f)?;
+                return Ok(exit::FAILED);
+            }
+        }
+        // At most one call per MIN_PERIOD: the next one is due a full period after this one started.
+        next_read = now + MIN_PERIOD;
+        let read = match lock.with_pci(|| sdk.read()) {
+            Ok(read) => read,
+            Err(why) => {
+                // Another tool held the PCI mutex: no SDK call was made; the sample is skipped. The status keeps
+                // the broker's heartbeat (3 s) satisfied while the hold lasts, so a long hold is shown as
+                // `Contended` instead of a hung helper and a crash loop (CR-R11-F01).
+                skipped = skipped.saturating_add(1);
+                if !contended || now >= next_contended_status {
+                    out.status(
+                        State::Unavailable,
+                        Some(ReasonCode::Contended),
+                        0,
+                        &contended_detail(&why, skipped),
+                    )?;
+                    next_contended_status = now + MIN_PERIOD;
+                }
+                contended = true;
+                next_read = now + CONTENDED_RETRY;
+                continue;
+            }
+        };
+        match read {
+            Ok(sample) => {
+                if failures > 0 || contended {
+                    out.status(State::Running, None, 0, "")?;
+                }
+                failures = 0;
+                contended = false;
+                out.record(Body::Sample(sample))?;
+            }
+            Err(e) if e.fatal => {
+                out.status(
+                    State::Unavailable,
+                    Some(ReasonCode::Transient),
+                    e.code,
+                    &e.detail,
+                )?;
+                return Ok(exit::FAILED);
+            }
+            Err(e) => {
+                failures = failures.saturating_add(1);
+                out.status(
+                    State::Unavailable,
+                    Some(ReasonCode::Transient),
+                    e.code,
+                    &e.detail,
+                )?;
+                if failures >= MAX_READ_FAILURES {
+                    return Ok(exit::FAILED);
+                }
+            }
+        }
+    }
+}
+
+/// The raw SDK values of a shim record, in [`RmField::ALL`] order.
+pub fn raw_values(r: &crate::rmsdk::CpuRecord) -> [f64; RmField::COUNT] {
+    [
+        r.temperature,
+        f64::from(r.ppt_value),
+        f64::from(r.ppt_limit),
+        f64::from(r.tdc_value_vdd),
+        f64::from(r.tdc_limit_vdd),
+        f64::from(r.edc_value_vdd),
+        f64::from(r.edc_limit_vdd),
+        f64::from(r.chtc_limit),
+        r.peak_core_voltage,
+        r.avg_core_voltage,
+        r.soc_voltage,
+        r.peak_speed,
+        f64::from(r.vddcr_vdd_power),
+        f64::from(r.vddcr_soc_power),
+        f64::from(r.fclk_p0_freq),
+        f64::from(r.cclk_fmax),
+    ]
+}
+
+/// The SDK behind the first-party shim, given the address of a `GetPlatform` function.
+pub struct ShimSdk {
+    get_platform: std::ptr::NonNull<std::ffi::c_void>,
+    shim: Option<crate::rmsdk::Shim>,
+}
+
+impl ShimSdk {
+    /// # Safety
+    ///
+    /// `get_platform` must be the address of a function `IPlatform& GetPlatform(void)` (Platform.dll's
+    /// verified export, or the tests' fake) in a module that stays loaded while this value lives.
+    pub unsafe fn new(get_platform: std::ptr::NonNull<std::ffi::c_void>) -> ShimSdk {
+        ShimSdk {
+            get_platform,
+            shim: None,
+        }
+    }
+
+    fn shim_failure(e: crate::rmsdk::ShimError) -> Failure {
+        use crate::rmsdk::ShimError;
+        let (reason, code) = match e {
+            ShimError::BuiltWithoutFeature => (ReasonCode::BuiltWithoutFeature, 0),
+            ShimError::Seh(code) => (ReasonCode::Transient, code),
+            _ => (ReasonCode::NotSupported, 0),
+        };
+        Failure::new(reason, code, format!("SDK initialisation: {e:?}"))
+    }
+}
+
+impl Sdk for ShimSdk {
+    fn init(&mut self) -> Result<(), Failure> {
+        self.shim = None;
+        // SAFETY: the caller of `new` guaranteed that `get_platform` is a GetPlatform-compatible function in
+        // a module that stays loaded while `self` lives (and so while the shim lives).
+        let shim =
+            unsafe { crate::rmsdk::Shim::init(self.get_platform) }.map_err(Self::shim_failure)?;
+        self.shim = Some(shim);
+        Ok(())
+    }
+
+    fn read(&mut self) -> Result<RmSample, ReadError> {
+        let Some(shim) = self.shim.as_mut() else {
+            return Err(ReadError {
+                fatal: true,
+                code: 0,
+                detail: "the SDK is not initialised".to_owned(),
+            });
+        };
+        match shim.read_cpu() {
+            Ok(r) => Ok(RmSample::from_raw(r.cores_reported, &raw_values(&r))),
+            Err(e) => Err(ReadError {
+                fatal: e.is_fatal(),
+                code: match e {
+                    crate::rmsdk::ShimError::Seh(c) => c,
+                    crate::rmsdk::ShimError::Sdk(s) => s as u32,
+                    _ => 0,
+                },
+                detail: format!("GetCPUParameters: {e:?}"),
+            }),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.shim = None;
+    }
+
+    fn audit(&mut self) -> Result<(), Failure> {
+        Ok(())
+    }
+}
+
+/// The reason code of a loader refusal (sensors.md §16).
+pub fn refusal_reason(r: &perfy_win::vendor::Refusal) -> ReasonCode {
+    use perfy_win::vendor::RefusalClass;
+    match r.class() {
+        RefusalClass::UnsafeDirectoryAcl => ReasonCode::UnsafeDirectoryAcl,
+        RefusalClass::HashNotAllowListed => ReasonCode::HashNotAllowListed,
+        RefusalClass::VersionNotAllowListed => ReasonCode::VersionNotAllowListed,
+        RefusalClass::SignatureInvalid => ReasonCode::SignatureInvalid,
+        RefusalClass::RuntimeMissing => ReasonCode::VendorRuntimeMissing,
+        RefusalClass::Os => ReasonCode::NotPresent,
+    }
+}
+
+/// The production SDK: the verified modules, the shim and the module audit.
+struct LoadedSdk {
+    inner: ShimSdk,
+    install_dir: String,
+    verified: [String; 2],
+    /// The module count of the last passed audit.
+    modules_seen: usize,
+    // Dropped last: the shim (in `inner`) un-initialises before the modules are freed.
+    _modules: Vec<perfy_win::vendor::VendorModule>,
+}
+
+impl Sdk for LoadedSdk {
+    fn init(&mut self) -> Result<(), Failure> {
+        self.inner.init()
+    }
+    fn read(&mut self) -> Result<RmSample, ReadError> {
+        self.inner.read()
+    }
+    fn shutdown(&mut self) {
+        self.inner.shutdown();
+    }
+    fn audit(&mut self) -> Result<(), Failure> {
+        let verified = [self.verified[0].as_str(), self.verified[1].as_str()];
+        let modules = perfy_win::vendor::audit_modules(&self.install_dir, &verified)
+            .map_err(|e| Failure::new(refusal_reason(&e), 0, format!("module audit: {e}")))?;
+        self.modules_seen = modules.len();
+        Ok(())
+    }
+    fn evidence(&mut self) -> String {
+        evidence(
+            self.modules_seen,
+            perfy_win::process::token_dump().ok().as_ref(),
+        )
+    }
+}
+
+/// `modules=<n>; privileges=<names, comma-separated>` (`SE_PRIVILEGE_REMOVED` ones left out), or
+/// `privileges=unreadable` when the token cannot be read.
+pub fn evidence(modules: usize, token: Option<&perfy_win::process::TokenDump>) -> String {
+    let privileges = token.map_or_else(
+        || "unreadable".to_owned(),
+        |t| {
+            t.privileges
+                .iter()
+                .filter(|(_, attributes)| attributes & 0x4 == 0)
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        },
+    );
+    format!("modules={modules}; privileges={privileges}")
+}
+
+/// `GetPlatform` under its plain and its decorated export names.
+const GET_PLATFORM: [&std::ffi::CStr; 2] = [c"GetPlatform", c"?GetPlatform@@YAAEAVIPlatform@@XZ"];
+
+/// Steps 2 to 5 of the module documentation: privileges, COM preset, preload, verified load.
+fn load(sdk_dir: &str, install_dir: &str) -> Result<LoadedSdk, Failure> {
+    perfy_win::privilege::remove_all_except(&[perfy_win::privilege::KEPT])
+        .map_err(|e| Failure::new(ReasonCode::NotSupported, 0, format!("privileges: {e}")))?;
+    perfy_win::comsec::preset()
+        .map_err(|e| Failure::new(ReasonCode::NotSupported, 0, format!("COM security: {e}")))?;
+    perfy_win::oscheck::preload_sdk_on_demand_modules()
+        .map_err(|e| Failure::new(ReasonCode::VendorRuntimeMissing, 0, format!("preload: {e}")))?;
+    let [(device, device_pin), (platform, platform_pin)] = super::pins::RMSDK.sdk_files(sdk_dir);
+    let modules = perfy_win::vendor::load_all(
+        &[(&device, &device_pin), (&platform, &platform_pin)],
+        install_dir,
+    )
+    .map_err(|e| Failure::new(refusal_reason(&e), 0, format!("{e}")))?;
+    let get_platform = modules
+        .get(1)
+        .and_then(|m| GET_PLATFORM.iter().find_map(|name| m.proc_address(name)))
+        .ok_or_else(|| Failure::new(ReasonCode::NotSupported, 0, "GetPlatform export not found"))?;
+    Ok(LoadedSdk {
+        // SAFETY: `get_platform` is Platform.dll's GetPlatform export (IPlatform& (void)) from a module the
+        // vendor loader verified; the module stays loaded in `_modules`, which is dropped after `inner`.
+        inner: unsafe { ShimSdk::new(get_platform) },
+        install_dir: install_dir.to_owned(),
+        verified: [device, platform],
+        modules_seen: 0,
+        _modules: modules,
+    })
+}
+
+/// The channel of a real helper process (also the supervisor tests' helper process).
+pub(super) struct PipeChannel(pub(super) perfy_win::helper::ChildChannel);
+
+impl Channel for PipeChannel {
+    fn send(&mut self, record: &[u8]) -> Result<(), String> {
+        self.0.send(record).map_err(|e| e.to_string())
+    }
+
+    fn poll(&mut self) -> Result<Option<[u8; COMMAND_LEN]>, String> {
+        let mut buf = [0u8; COMMAND_LEN];
+        match self.0.poll_command(&mut buf).map_err(|e| e.to_string())? {
+            perfy_win::helper::Poll::Command => Ok(Some(buf)),
+            perfy_win::helper::Poll::Empty => Ok(None),
+            perfy_win::helper::Poll::Closed => Err("the broker closed the channel".to_owned()),
+        }
+    }
+}
+
+/// The folder of this executable, without a `\\?\` prefix.
+fn exe_dir() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.to_str()?;
+    Some(dir.strip_prefix("\\\\?\\").unwrap_or(dir).to_owned())
+}
+
+/// Parses `rmsdk --sdk-dir <dir>` (the arguments after `--helper`).
+pub fn parse_args(args: &[String]) -> Result<String, String> {
+    match args {
+        [kind, flag, dir] if kind == "rmsdk" && flag == "--sdk-dir" => {
+            super::settings::check_sdk_dir(dir)?;
+            Ok(dir.clone())
+        }
+        _ => Err("usage: perfy-broker --helper rmsdk --sdk-dir <the SDK's bin folder>".to_owned()),
+    }
+}
+
+/// `perfy-broker --helper ...`: returns the process exit code.
+pub fn main(args: &[String]) -> u8 {
+    let Ok(channel) = perfy_win::helper::ChildChannel::from_environment() else {
+        eprintln!("perfy-broker --helper: started without the broker's channel");
+        return exit::USAGE;
+    };
+    let mut channel = PipeChannel(channel);
+    let clock = SystemClock;
+    let mut out = Out {
+        channel: &mut channel,
+        clock: &clock,
+        seq: 0,
+    };
+    let sdk_dir = match parse_args(args) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = out.status(State::Unavailable, Some(ReasonCode::NotSupported), 0, &e);
+            return exit::USAGE;
+        }
+    };
+    if !cfg!(feature = "rmsdk") {
+        let _ = out.status(
+            State::Unavailable,
+            Some(ReasonCode::BuiltWithoutFeature),
+            0,
+            "perfy-broker was built without feature rmsdk",
+        );
+        return exit::BUILT_WITHOUT_FEATURE;
+    }
+    let Some(install_dir) = exe_dir() else {
+        let _ = out.status(
+            State::Unavailable,
+            Some(ReasonCode::NotSupported),
+            0,
+            "no executable folder",
+        );
+        return exit::FAILED;
+    };
+    let mut sdk = match load(&sdk_dir, &install_dir) {
+        Ok(sdk) => sdk,
+        Err(f) => {
+            let _ = out.failure(&f);
+            return exit::FAILED;
+        }
+    };
+    let mut pci = match PciMutex::production() {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = out.status(
+                State::Unavailable,
+                Some(ReasonCode::NotPresent),
+                0,
+                &format!("bus mutex: {e}"),
+            );
+            return exit::FAILED;
+        }
+    };
+    run(&mut sdk, &mut channel, &clock, &mut pci)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    /// Virtual time: `sleep` advances it.
+    struct FakeClock {
+        start: Instant,
+        offset: Cell<Duration>,
+    }
+
+    impl FakeClock {
+        fn new() -> FakeClock {
+            FakeClock {
+                start: Instant::now(),
+                offset: Cell::new(Duration::ZERO),
+            }
+        }
+        fn elapsed(&self) -> Duration {
+            self.offset.get()
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Instant {
+            self.start + self.offset.get()
+        }
+        fn sleep(&self, d: Duration) {
+            self.offset.set(self.offset.get() + d);
+        }
+        fn qpc(&self) -> u64 {
+            u64::try_from(self.offset.get().as_micros()).unwrap()
+        }
+    }
+
+    /// Records what the helper sends; hands out commands at given virtual times.
+    struct FakeChannel<'a> {
+        clock: &'a FakeClock,
+        sent: Vec<(Duration, Record)>,
+        commands: VecDeque<(Duration, Result<[u8; COMMAND_LEN], ()>)>,
+        broken_after: Option<usize>,
+    }
+
+    impl<'a> FakeChannel<'a> {
+        fn new(clock: &'a FakeClock) -> FakeChannel<'a> {
+            FakeChannel {
+                clock,
+                sent: Vec::new(),
+                commands: VecDeque::new(),
+                broken_after: None,
+            }
+        }
+        fn at(mut self, secs: f64, command: Command) -> Self {
+            self.commands
+                .push_back((Duration::from_secs_f64(secs), Ok(command.encode())));
+            self
+        }
+        fn closed_at(mut self, secs: f64) -> Self {
+            self.commands
+                .push_back((Duration::from_secs_f64(secs), Err(())));
+            self
+        }
+        fn states(&self) -> Vec<(State, Option<ReasonCode>)> {
+            self.sent
+                .iter()
+                .filter_map(|(_, r)| match &r.body {
+                    Body::Status(s) => Some((s.state, s.reason)),
+                    _ => None,
+                })
+                .collect()
+        }
+        fn sample_times(&self) -> Vec<Duration> {
+            self.sent
+                .iter()
+                .filter(|(_, r)| matches!(r.body, Body::Sample(_)))
+                .map(|(t, _)| *t)
+                .collect()
+        }
+    }
+
+    impl Channel for FakeChannel<'_> {
+        fn send(&mut self, record: &[u8]) -> Result<(), String> {
+            if self.broken_after.is_some_and(|n| self.sent.len() >= n) {
+                return Err("broken pipe".to_owned());
+            }
+            let r = Record::decode(record).map_err(|e| e.to_string())?;
+            self.sent.push((self.clock.elapsed(), r));
+            Ok(())
+        }
+        fn poll(&mut self) -> Result<Option<[u8; COMMAND_LEN]>, String> {
+            match self.commands.front() {
+                Some((at, _)) if *at <= self.clock.elapsed() => {}
+                _ => return Ok(None),
+            }
+            match self.commands.pop_front().unwrap().1 {
+                Ok(c) => Ok(Some(c)),
+                Err(()) => Err("closed".to_owned()),
+            }
+        }
+    }
+
+    /// A scripted SDK: init results, read results (then a default sample), call counts.
+    #[derive(Default)]
+    struct FakeSdk {
+        inits: RefCell<VecDeque<Result<(), Failure>>>,
+        reads: VecDeque<Result<RmSample, ReadError>>,
+        audits: VecDeque<Result<(), Failure>>,
+        init_calls: u32,
+        read_calls: u32,
+        shutdowns: u32,
+        audit_calls: u32,
+        initialised: bool,
+        /// A mutex name: each read records whether another thread finds it held.
+        probe: Option<String>,
+        held_during_read: Vec<bool>,
+    }
+
+    fn a_sample() -> RmSample {
+        let mut raw = [-1.0; RmField::COUNT];
+        raw[0] = 70.0;
+        raw[2] = 200.0;
+        RmSample::from_raw(16, &raw)
+    }
+
+    impl Sdk for FakeSdk {
+        fn init(&mut self) -> Result<(), Failure> {
+            self.init_calls += 1;
+            let r = self.inits.borrow_mut().pop_front().unwrap_or(Ok(()));
+            self.initialised = r.is_ok();
+            r
+        }
+        fn read(&mut self) -> Result<RmSample, ReadError> {
+            assert!(self.initialised, "read before init");
+            self.read_calls += 1;
+            if let Some(name) = self.probe.clone() {
+                let held = std::thread::spawn(move || {
+                    let m = perfy_win::busmutex::BusMutex::open(&name).unwrap().unwrap();
+                    matches!(
+                        m.wait(Duration::ZERO).unwrap(),
+                        perfy_win::busmutex::Wait::TimedOut
+                    )
+                })
+                .join()
+                .unwrap();
+                self.held_during_read.push(held);
+            }
+            self.reads.pop_front().unwrap_or_else(|| Ok(a_sample()))
+        }
+        fn shutdown(&mut self) {
+            self.shutdowns += 1;
+            self.initialised = false;
+        }
+        fn audit(&mut self) -> Result<(), Failure> {
+            self.audit_calls += 1;
+            self.audits.pop_front().unwrap_or(Ok(()))
+        }
+        fn evidence(&mut self) -> String {
+            format!("init {}", self.init_calls)
+        }
+    }
+
+    /// A PCI mutex nobody else holds.
+    struct Free;
+
+    impl PciLock for Free {
+        fn with_pci<R>(&mut self, f: impl FnOnce() -> R) -> Result<R, String> {
+            Ok(f())
+        }
+    }
+
+    /// A PCI mutex another tool holds until `until` (virtual time); each failed wait takes LOCK_WAIT.
+    struct HeldUntil<'a> {
+        clock: &'a FakeClock,
+        until: Duration,
+    }
+
+    impl PciLock for HeldUntil<'_> {
+        fn with_pci<R>(&mut self, f: impl FnOnce() -> R) -> Result<R, String> {
+            if self.clock.elapsed() < self.until {
+                self.clock.sleep(LOCK_WAIT);
+                return Err(r"Global\Access_PCI held for the whole wait".to_owned());
+            }
+            Ok(f())
+        }
+    }
+
+    /// A `Local\perfy-test-...` mutex created by the test (kept open by the returned handle).
+    fn test_mutex(tag: &str) -> (String, perfy_win::busmutex::BusMutex) {
+        let me = perfy_win::token::process_user_sid().unwrap();
+        let name = format!(
+            r"Local\perfy-test-{}-{}-{tag}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let (m, created) =
+            perfy_win::busmutex::BusMutex::create(&name, &format!("D:(A;;0x1F0001;;;{me})"))
+                .unwrap();
+        assert!(created);
+        (name, m)
+    }
+
+    /// DEC-107 D3 B (SG5-F06): every GetCPUParameters runs while the PCI mutex is held, with the real mutex code
+    /// on a test name. Before D3 B the helper took no mutex and another thread found it free during the read.
+    #[test]
+    fn os_each_read_holds_the_pci_mutex() {
+        let (name, _keep) = test_mutex("pci");
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(2.5, Command::Stop);
+        let mut sdk = FakeSdk {
+            probe: Some(name.clone()),
+            ..FakeSdk::default()
+        };
+        let mut pci = PciMutex::injected(&name);
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut pci), exit::OK);
+        assert_eq!(sdk.held_during_read, [true, true, true]);
+        assert!(
+            !channel
+                .states()
+                .contains(&(State::Unavailable, Some(ReasonCode::Contended)))
+        );
+        let m = perfy_win::busmutex::BusMutex::open(&name).unwrap().unwrap();
+        assert!(
+            matches!(
+                m.wait(Duration::ZERO).unwrap(),
+                perfy_win::busmutex::Wait::Acquired(_)
+            ),
+            "released after the run"
+        );
+    }
+
+    /// DEC-107 D3 B: while another tool holds the PCI mutex no SDK call is made and no sample is sent; each
+    /// skipped attempt is counted and retried after CONTENDED_RETRY; once it is released, samples resume.
+    #[test]
+    fn os_a_held_pci_mutex_skips_the_sample_and_retries() {
+        let (name, _keep) = test_mutex("pci-held");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let other = name.clone();
+        let holder = std::thread::spawn(move || {
+            let m = perfy_win::busmutex::BusMutex::open(&other)
+                .unwrap()
+                .unwrap();
+            let w = m.wait(Duration::from_secs(1)).unwrap();
+            tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+            drop(w);
+        });
+        rx.recv().unwrap();
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(1.1, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        let mut pci = PciMutex::injected(&name);
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut pci), exit::OK);
+        assert_eq!(sdk.read_calls, 0);
+        assert!(channel.sample_times().is_empty());
+        // CR-R11-F01: Contended at the first skip and again a period later (attempts at 0, 0.25, 0.5, 0.75 and
+        // 1.0 s, virtual time).
+        let contended = (State::Unavailable, Some(ReasonCode::Contended));
+        assert_eq!(
+            channel.states(),
+            [
+                (State::Starting, None),
+                (State::Running, None),
+                contended,
+                contended
+            ]
+        );
+        // The count of skipped attempts travels in the detail (CR-R11-F02).
+        let detail = channel
+            .sent
+            .iter()
+            .rev()
+            .find_map(|(_, r)| match &r.body {
+                Body::Status(s) if s.reason == Some(ReasonCode::Contended) => {
+                    Some(s.detail.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(detail.starts_with("5 skipped, "), "{detail}");
+        done_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(1.5, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut pci), exit::OK);
+        assert_eq!(channel.sample_times().len(), 2);
+        assert!(!channel.states().contains(&contended));
+    }
+
+    /// CR-R11-F01/F02 (BC-245): another tool holds the PCI mutex for 5 s. Before the fix the helper sent nothing
+    /// while it skipped samples, so the broker's heartbeat (3 s) killed it as hung, and the skipped count went
+    /// to a standard error that a detached helper does not have. Now a `Contended` status with the count goes
+    /// out at the first skip and then once per period, no gap between records reaches the heartbeat, and the
+    /// first sample after the hold is announced by `Running`.
+    #[test]
+    fn a_pci_mutex_held_for_5_s_is_reported_as_contended_within_the_heartbeat() {
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(8.0, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        let mut lock = HeldUntil {
+            clock: &clock,
+            until: Duration::from_secs(5),
+        };
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut lock), exit::OK);
+        let heartbeat = crate::broker::supervisor::Timings::PRODUCTION.heartbeat;
+        let times: Vec<Duration> = channel.sent.iter().map(|(t, _)| *t).collect();
+        let longest = times.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert!(longest < heartbeat, "a gap of {longest:?} between records");
+        let contended = (State::Unavailable, Some(ReasonCode::Contended));
+        let states = channel.states();
+        assert_eq!(
+            states[..2],
+            [(State::Starting, None), (State::Running, None)]
+        );
+        assert!(
+            states[2..states.len() - 1].iter().all(|s| *s == contended),
+            "{states:?}"
+        );
+        assert!(
+            states.len() >= 2 + 5,
+            "one Contended per period: {states:?}"
+        );
+        assert_eq!(states.last(), Some(&(State::Running, None)));
+        let last_detail = channel
+            .sent
+            .iter()
+            .rev()
+            .find_map(|(_, r)| match &r.body {
+                Body::Status(s) if s.reason == Some(ReasonCode::Contended) => {
+                    Some(s.detail.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            last_detail.ends_with(r" skipped, Global\Access_PCI held for the whole wait"),
+            "{last_detail}"
+        );
+        assert!(sdk.read_calls >= 3, "samples resume after the hold");
+        // The first sample after the hold follows the Running status.
+        let running_again = channel
+            .sent
+            .iter()
+            .rposition(|(_, r)| matches!(&r.body, Body::Status(s) if s.state == State::Running))
+            .unwrap();
+        assert!(matches!(
+            channel.sent[running_again + 1].1.body,
+            Body::Sample(_)
+        ));
+    }
+
+    /// The count comes first, so it survives the cut to DETAIL_LEN characters.
+    #[test]
+    fn the_contended_detail_keeps_its_count_within_the_wire_limit() {
+        let d = contended_detail(r"Global\Access_PCI held for the whole wait", 123_456);
+        assert!(d.len() <= perfy_wire::broker::DETAIL_LEN, "{d}");
+        let wire = Status::new(
+            State::Unavailable,
+            Some(ReasonCode::Contended),
+            0,
+            &contended_detail(
+                r"Global\Access_PCI wait failed: a long operating-system message",
+                u64::MAX,
+            ),
+        );
+        assert!(
+            wire.detail.starts_with(&format!("{} skipped, ", u64::MAX)),
+            "{}",
+            wire.detail
+        );
+    }
+
+    fn transient(fatal: bool) -> ReadError {
+        ReadError {
+            fatal,
+            code: 1,
+            detail: "x".to_owned(),
+        }
+    }
+
+    /// Sequence and rate: Starting, Running, then one sample per second at most, until Stop; the audit runs
+    /// after the initialisation and after the last call; the SDK is un-initialised.
+    #[test]
+    fn the_helper_reports_running_then_samples_at_most_once_per_second() {
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(5.5, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::OK);
+        assert_eq!(
+            channel.states(),
+            [(State::Starting, None), (State::Running, None)]
+        );
+        let times = channel.sample_times();
+        assert_eq!(times.len(), 6, "{times:?}");
+        for pair in times.windows(2) {
+            assert!(pair[1] - pair[0] >= MIN_PERIOD, "{times:?}");
+        }
+        assert_eq!((sdk.audit_calls, sdk.shutdowns), (2, 1));
+        let seqs: Vec<u64> = channel.sent.iter().map(|(_, r)| r.seq).collect();
+        assert_eq!(
+            seqs,
+            (0..8).collect::<Vec<u64>>(),
+            "one sequence per stream"
+        );
+        assert!(channel.sent.iter().all(|(_, r)| r.source == Source::Rmsdk));
+    }
+
+    /// SG3B-F05: each Running carries the evidence of that initialisation.
+    #[test]
+    fn running_carries_the_evidence_of_its_initialisation() {
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock)
+            .at(1.5, Command::Resume)
+            .at(3.5, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::OK);
+        let details: Vec<String> = channel
+            .sent
+            .iter()
+            .filter_map(|(_, r)| match &r.body {
+                Body::Status(s) if s.state == State::Running => Some(s.detail.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(details, ["init 1", "init 2"]);
+    }
+
+    /// SG3B-F05: the evidence text names the privileges left in the token (removed ones left out) and fits a
+    /// status detail; an unreadable token says so.
+    #[test]
+    fn the_evidence_names_the_remaining_privileges() {
+        let token = perfy_win::process::TokenDump {
+            user: "S-1-5-18".to_owned(),
+            groups: Vec::new(),
+            privileges: vec![
+                ("SeChangeNotifyPrivilege".to_owned(), 3),
+                ("SeDebugPrivilege".to_owned(), 0x4),
+            ],
+            elevated: true,
+            elevation_type: 1,
+            integrity: None,
+            session_id: 0,
+        };
+        let e = evidence(123, Some(&token));
+        assert_eq!(e, "modules=123; privileges=SeChangeNotifyPrivilege");
+        assert!(e.len() <= perfy_wire::broker::DETAIL_LEN);
+        assert_eq!(evidence(7, None), "modules=7; privileges=unreadable");
+    }
+
+    #[test]
+    fn a_failed_initialisation_is_reported_with_its_reason() {
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock);
+        let mut sdk = FakeSdk::default();
+        sdk.inits.borrow_mut().push_back(Err(Failure::new(
+            ReasonCode::NotSupported,
+            3,
+            "Init returned false",
+        )));
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::FAILED);
+        assert_eq!(
+            channel.states(),
+            [
+                (State::Starting, None),
+                (State::Unavailable, Some(ReasonCode::NotSupported))
+            ]
+        );
+        assert_eq!(sdk.read_calls, 0);
+    }
+
+    /// SG1A-F04: a foreign module after the initialisation fails the helper before any sample.
+    #[test]
+    fn a_foreign_module_after_initialisation_stops_the_helper() {
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock);
+        let mut sdk = FakeSdk::default();
+        sdk.audits.push_back(Err(Failure::new(
+            ReasonCode::UnsafeDirectoryAcl,
+            0,
+            "module audit: foreign module",
+        )));
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::FAILED);
+        assert_eq!(sdk.read_calls, 0);
+        assert_eq!(
+            channel.states()[1],
+            (State::Unavailable, Some(ReasonCode::UnsafeDirectoryAcl))
+        );
+    }
+
+    /// SG3A-F06: the modules are audited every 10 minutes while the helper samples; a foreign module found then
+    /// ends the helper with its reason, and no sample follows it.
+    #[test]
+    fn the_modules_are_audited_while_sampling() {
+        let clock = FakeClock::new();
+        let stop = AUDIT_EVERY.as_secs_f64() * 2.0 + 30.0;
+        let mut channel = FakeChannel::new(&clock).at(stop, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::OK);
+        assert_eq!(
+            sdk.audit_calls, 4,
+            "after init, twice while sampling, after the last call"
+        );
+
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(stop, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        sdk.audits.push_back(Ok(()));
+        sdk.audits.push_back(Err(Failure::new(
+            ReasonCode::UnsafeDirectoryAcl,
+            0,
+            "module audit: foreign module",
+        )));
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::FAILED);
+        assert_eq!(
+            channel.states()[2],
+            (State::Unavailable, Some(ReasonCode::UnsafeDirectoryAcl))
+        );
+        let last = *channel.sample_times().last().unwrap();
+        assert!(
+            last < AUDIT_EVERY + MIN_PERIOD,
+            "a sample after the failed audit: {last:?}"
+        );
+    }
+
+    /// Resume: the SDK is un-initialised and initialised again, Running is reported again, and the first
+    /// read after it waits a full period.
+    #[test]
+    fn resume_initialises_the_sdk_again() {
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock)
+            .at(2.05, Command::Resume)
+            .at(4.5, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::OK);
+        assert_eq!(sdk.init_calls, 2);
+        assert_eq!(sdk.shutdowns, 2, "once for the resume, once at the end");
+        assert_eq!(
+            channel.states(),
+            [
+                (State::Starting, None),
+                (State::Running, None),
+                (State::Starting, None),
+                (State::Running, None)
+            ]
+        );
+        let times = channel.sample_times();
+        assert!(
+            times
+                .iter()
+                .all(|t| *t < Duration::from_secs_f64(2.05) || *t >= Duration::from_secs_f64(3.05)),
+            "{times:?}"
+        );
+    }
+
+    #[test]
+    fn a_fatal_read_stops_the_helper_and_transient_ones_are_counted() {
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock);
+        let mut sdk = FakeSdk::default();
+        sdk.reads.push_back(Ok(a_sample()));
+        sdk.reads.push_back(Err(transient(true)));
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::FAILED);
+        assert_eq!(sdk.read_calls, 2);
+        assert_eq!(
+            channel.states().last(),
+            Some(&(State::Unavailable, Some(ReasonCode::Transient)))
+        );
+
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(30.0, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        sdk.reads.push_back(Err(transient(false)));
+        sdk.reads.push_back(Ok(a_sample()));
+        for _ in 0..MAX_READ_FAILURES {
+            sdk.reads.push_back(Err(transient(false)));
+        }
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::FAILED);
+        assert_eq!(sdk.read_calls, 2 + MAX_READ_FAILURES);
+        let states = channel.states();
+        assert_eq!(
+            states[2..4],
+            [
+                (State::Unavailable, Some(ReasonCode::Transient)),
+                (State::Running, None)
+            ],
+            "a good read after a failed one reports Running again"
+        );
+    }
+
+    #[test]
+    fn the_helper_exits_when_the_broker_goes_away() {
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).closed_at(3.5);
+        let mut sdk = FakeSdk::default();
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::OK);
+        assert_eq!(sdk.shutdowns, 1);
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock);
+        channel.broken_after = Some(3);
+        let mut sdk = FakeSdk::default();
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::OK);
+        assert_eq!(channel.sent.len(), 3);
+    }
+
+    #[test]
+    fn a_malformed_command_stops_the_helper() {
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock);
+        channel
+            .commands
+            .push_back((Duration::from_secs(1), Ok([0u8; COMMAND_LEN])));
+        let mut sdk = FakeSdk::default();
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::FAILED);
+    }
+
+    #[test]
+    fn helper_arguments_name_the_sdk_bin_folder_only() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_args(&args(&["rmsdk", "--sdk-dir", r"C:\SDK\bin"])).unwrap(),
+            r"C:\SDK\bin"
+        );
+        for bad in [
+            args(&["rmsdk"]),
+            args(&["pawnio", "--sdk-dir", r"C:\SDK\bin"]),
+            args(&["rmsdk", "--sdk-dir", r"C:\SDK"]),
+            args(&["rmsdk", "--sdk-dir", r"C:\SDK\bin", "--x"]),
+        ] {
+            assert!(parse_args(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn loader_refusals_map_to_their_reason_codes() {
+        use perfy_win::vendor::Refusal;
+        assert_eq!(
+            refusal_reason(&Refusal::HashMismatch { actual: [0; 32] }),
+            ReasonCode::HashNotAllowListed
+        );
+        assert_eq!(
+            refusal_reason(&Refusal::ForeignModule { path: "x".into() }),
+            ReasonCode::UnsafeDirectoryAcl
+        );
+        assert_eq!(
+            refusal_reason(&Refusal::RuntimeMissing {
+                name: "msvcp140.dll"
+            }),
+            ReasonCode::VendorRuntimeMissing
+        );
+        assert_eq!(
+            refusal_reason(&Refusal::SignerMismatch { actual: "x".into() }),
+            ReasonCode::SignatureInvalid
+        );
+    }
+
+    /// The shim record maps field by field to the wire sample, -1 to absent.
+    #[test]
+    fn shim_records_map_to_samples() {
+        let mut r = crate::rmsdk::CpuRecord::zeroed();
+        r.temperature = 61.5;
+        r.ppt_value = 88.5;
+        r.ppt_limit = 200.0;
+        r.tdc_value_vdd = -1.0;
+        r.chtc_limit = 95.0;
+        r.peak_core_voltage = 1.35;
+        r.cclk_fmax = 5750.0;
+        r.cores_reported = 16;
+        let s = RmSample::from_raw(r.cores_reported, &raw_values(&r));
+        assert_eq!(s.get(RmField::Temperature), Some(61.5));
+        assert_eq!(s.get(RmField::PptValue), Some(88.5));
+        assert_eq!(s.get(RmField::TdcValue), None);
+        assert_eq!(s.get(RmField::HtcLimit), Some(95.0));
+        assert_eq!(s.get(RmField::CclkFmax), Some(5750.0));
+        assert_eq!(s.cores, 16);
+    }
+
+    /// The real shim on the first-party fake SDK (`shim/rm_fake.cpp`, linked only into this test binary):
+    /// Running, samples with the fake's values, a resume, and the stop. No AMD file is loaded.
+    #[cfg(feature = "rmsdk")]
+    #[test]
+    fn the_loop_drives_the_real_shim_on_the_fake_sdk() {
+        const NAME: &str =
+            "broker::rmsdk_helper::tests::the_loop_drives_the_real_shim_on_the_fake_sdk";
+        if !crate::rmsdk::fresh::is_child(NAME) {
+            return crate::rmsdk::fresh::run(NAME);
+        }
+        #[link(name = "perfy_rm_fake", kind = "static")]
+        unsafe extern "C" {
+            fn perfy_rm_fake_get_platform();
+            safe fn perfy_rm_fake_set_mode(mode: i32);
+            safe fn perfy_rm_fake_inits() -> i32;
+        }
+        perfy_rm_fake_set_mode(0);
+        let fake =
+            std::ptr::NonNull::new(perfy_rm_fake_get_platform as *mut std::ffi::c_void).unwrap();
+        // SAFETY: `fake` is the fake's GetPlatform (IPlatform& (void)), linked into this test binary.
+        let mut sdk = unsafe { ShimSdk::new(fake) };
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock)
+            .at(1.5, Command::Resume)
+            .at(3.5, Command::Stop);
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::OK);
+        assert_eq!(perfy_rm_fake_inits(), 2);
+        let sample = channel
+            .sent
+            .iter()
+            .find_map(|(_, r)| match &r.body {
+                Body::Sample(s) => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(sample.get(RmField::Temperature), Some(61.5));
+        assert_eq!(sample.get(RmField::PptLimit), Some(200.0));
+        assert_eq!(sample.get(RmField::TdcValue), Some(40.25));
+        assert_eq!(sample.cores, 4);
+        // GetCPUParameters raises an access violation: the shim is poisoned and the helper stops.
+        perfy_rm_fake_set_mode(0);
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(30.0, Command::Stop);
+        // SAFETY: as above.
+        let mut sdk = unsafe { ShimSdk::new(fake) };
+        perfy_rm_fake_set_mode(6);
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::FAILED);
+        assert_eq!(
+            channel.states().last(),
+            Some(&(State::Unavailable, Some(ReasonCode::Transient)))
+        );
+    }
+}

@@ -1,0 +1,306 @@
+//! Width sweep (BC-305): every page, over the gallery's synthetic desktop (two GPUs, three disks, two adapters, the
+//! board and cooler, the vendor-source fixture and the process top-N), at window widths from 640 (the window's
+//! minimum) to 2 560 points,
+//! read through AccessKit bounds only (no pixels). At each width, no two sibling nodes of the tree (cards in a row,
+//! the columns of a card, the cells of a table) overlap by more than one point, and no node reaches past the window.
+//! The rules are in `common::layout`. The default tier samples the widths around each layout breakpoint;
+//! `slow_` sweeps every 10 points at 100 % and 150 % pixels per point, and over the UI fixture (the committed E2E
+//! trace with the vendor-source fixture).
+
+mod common;
+
+#[allow(dead_code)]
+#[path = "../examples/gallery/machine.rs"]
+mod machine;
+
+use eframe::egui;
+use egui_kittest::Harness;
+use perfy::ui::app::{App, AppConfig, Page};
+use perfy::ui::prefs::Prefs;
+use perfy::ui::source::session::InlineFeed;
+use perfy::ui::source::trace::TraceSource;
+use perfy_model::time::{ManualClock, Timestamp};
+use std::sync::Arc;
+
+/// Pages of the sweep.
+const PAGES: [Page; 8] = [
+    Page::Now,
+    Page::History,
+    Page::Timeline,
+    Page::Compare,
+    Page::Components,
+    Page::Advice,
+    Page::Sensors,
+    Page::Settings,
+];
+
+/// Window height of the sweep, in points.
+const HEIGHT: f32 = 900.0;
+
+/// An app over `data` (dark theme, agent available as in the default local facts) at `width` x [`HEIGHT`]
+/// points and `ppp` pixels per point, opened on `page` once the live ring is replayed, as a user does.
+fn harness(data: Data, page: Page, width: f32, ppp: f32) -> Harness<'static, App> {
+    let look = common::Look {
+        theme: egui::ThemePreference::Dark,
+        numbers: Prefs::default().number_style,
+    };
+    harness_in(data, page, width, ppp, look)
+}
+
+/// [`harness`] in the theme and number style of `look`.
+fn harness_in(
+    data: Data,
+    page: Page,
+    width: f32,
+    ppp: f32,
+    look: common::Look,
+) -> Harness<'static, App> {
+    let (source, end, zone) = match data {
+        Data::Machine => (
+            TraceSource::new(machine::live_hour())
+                .with_inventory(machine::inventory())
+                .with_advice(common::docs::advice())
+                .with_comparison(common::docs::comparison()),
+            Timestamp::from_secs(machine::END_S),
+            perfy::ui::tz::TimeZone::utc(),
+        ),
+        Data::Fixture => (
+            common::fixture_source(),
+            common::last_tick(&common::trace()),
+            common::zone(),
+        ),
+    };
+    let app = App::new(AppConfig {
+        feed: Box::new(InlineFeed::new(source)),
+        clock: Arc::new(ManualClock::new(end)),
+        zone,
+        prefs_store: None,
+        prefs: Prefs {
+            theme: look.theme,
+            number_style: look.numbers,
+        },
+        local: Box::new(perfy::ui::local::FixedLocal::default()),
+        endpoint: None,
+        reconnector: None,
+    });
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(width, HEIGHT))
+        .with_pixels_per_point(ppp)
+        .with_os(egui::os::OperatingSystem::Windows)
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(|ui, app: &mut App| app.ui(ui), app);
+    h.run_steps(20);
+    h.state_mut().page = page;
+    h.run_steps(20);
+    h
+}
+
+/// The data of a sweep.
+#[derive(Debug, Clone, Copy)]
+enum Data {
+    /// The gallery's synthetic desktop (two GPUs, three disks, two adapters, the board and cooler).
+    Machine,
+    /// The committed E2E trace with the vendor-source fixture overlaid (`common::fixture_source`).
+    Fixture,
+}
+
+/// Sweeps `widths` on every page at `ppp` over `data`; returns "(page, width): fault" lines.
+fn sweep(data: Data, widths: &[f32], ppp: f32) -> Vec<String> {
+    let mut found = Vec::new();
+    for page in PAGES {
+        let mut h = harness(data, page, widths[0], ppp);
+        for &w in widths {
+            h.set_size(egui::vec2(w, HEIGHT));
+            // Grids and columns size from the previous pass: settle before reading.
+            h.run_steps(3);
+            for f in common::layout::faults(&h) {
+                found.push(format!("({}, {w}, {ppp}): {f}", page.title()));
+            }
+        }
+    }
+    found
+}
+
+fn assert_none(found: &[String]) {
+    assert!(
+        found.is_empty(),
+        "{} faults:\n{}",
+        found.len(),
+        found.join("\n")
+    );
+}
+
+/// Window widths around the layout breakpoints (the page is the window less the side bar, about 200 points): Now's
+/// two columns (page 700) and three (page 1 500), the tiles' one row (page 900), History's table beside its chart
+/// (page 1 500); and where cards overlapped before BC-305 (920-1 270 and 1 720-2 040 points).
+const SAMPLES: [f32; 14] = [
+    900.0, 910.0, 920.0, 1000.0, 1100.0, 1110.0, 1270.0, 1280.0, 1550.0, 1710.0, 1720.0, 1800.0,
+    2040.0, 2560.0,
+];
+
+fn every_ten() -> Vec<f32> {
+    (0..=166).map(|i| 900.0 + 10.0 * i as f32).collect()
+}
+
+/// BC-305: around every breakpoint, no card, column or value overlaps its neighbour or runs past the window. Before
+/// the fix the Now CPU card ran into the GPU card from 920 to 1 270 points and the GPU card into the Memory card
+/// from 1 720 to 2 040 points.
+#[test]
+fn nothing_overlaps_around_the_layout_breakpoints() {
+    assert_none(&sweep(Data::Machine, &SAMPLES, 1.0));
+}
+
+#[test]
+fn nothing_overlaps_around_the_layout_breakpoints_at_150_percent() {
+    assert_none(&sweep(Data::Machine, &[900.0, 1100.0, 1720.0], 1.5));
+}
+
+#[test]
+fn slow_nothing_overlaps_at_any_width() {
+    assert_none(&sweep(Data::Machine, &every_ten(), 1.0));
+}
+
+#[test]
+fn slow_nothing_overlaps_at_any_width_at_150_percent() {
+    assert_none(&sweep(Data::Machine, &every_ten(), 1.5));
+}
+
+#[test]
+fn slow_nothing_overlaps_at_any_width_with_the_ui_fixture() {
+    assert_none(&sweep(Data::Fixture, &every_ten(), 1.0));
+}
+
+/// Window widths below the general sweep at which Now fits (LUI-03, BC-305): from 700 points, where the page is
+/// about 490 points wide (the audit's window was about 860 points at 150 %).
+const NARROW: [f32; 6] = [700.0, 760.0, 800.0, 860.0, 880.0, 890.0];
+
+/// Sweeps `widths` on Now only.
+fn sweep_now(data: Data, widths: &[f32], ppp: f32) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut h = harness(data, Page::Now, widths[0], ppp);
+    for &w in widths {
+        h.set_size(egui::vec2(w, HEIGHT));
+        h.run_steps(3);
+        for f in common::layout::faults(&h) {
+            found.push(format!("(Now, {data:?}, {w}, {ppp}): {f}"));
+        }
+    }
+    found
+}
+
+/// LUI-03 (BC-305): below 900 points, Now's cards stay inside the window: the GPU and storage tables drop their
+/// 15-minute columns and headroom bars, and the CPU card takes its compact form, when they do not fit. Before the
+/// fix the GPU block ran 10 to 170 points past the window from 700 to 890 points and widened every later card.
+#[test]
+fn now_fits_narrow_windows() {
+    let mut found = sweep_now(Data::Machine, &NARROW, 1.0);
+    found.extend(sweep_now(Data::Fixture, &NARROW, 1.0));
+    found.extend(sweep_now(Data::Machine, &[760.0, 860.0], 1.5));
+    assert_none(&found);
+}
+
+/// The nodes of the page that reach under the page's vertical scroll bar (BC-327), as "name: right edge"
+/// lines; `None` when the page does not scroll.
+fn under_the_scroll_bar(h: &Harness<'static, App>) -> Option<Vec<String>> {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let bar = h
+        .query_all_by_role(Role::ScrollBar)
+        .map(|n| n.rect())
+        .filter(|r| r.height() > r.width())
+        .max_by(|a, b| a.right().total_cmp(&b.right()))?;
+    let found = h
+        .root()
+        .query_all(egui_kittest::kittest::by())
+        .filter(|n| n.accesskit_node().role() != Role::ScrollBar)
+        .filter(|n| n.accesskit_node().bounding_box().is_some())
+        .filter_map(|n| {
+            let r = n.rect();
+            let beside = r.is_positive()
+                && r.left() < bar.left()
+                && r.top() < bar.bottom()
+                && r.bottom() > bar.top();
+            (beside && r.right() > bar.left() + 0.5).then(|| {
+                let name = n.accesskit_node().label().unwrap_or_default();
+                format!(
+                    "{:?} {name}: {} > {}",
+                    n.accesskit_node().role(),
+                    r.right(),
+                    bar.left()
+                )
+            })
+        })
+        .collect();
+    Some(found)
+}
+
+/// Bug class BC-327 (LUI-38 for every page): the content of every page ends where the page's floating scroll bar
+/// starts, also on the pages that did not keep clear of it themselves (only Timeline and History did; Now's tiles
+/// ran 10 points under it), in a window in which each page scrolls.
+#[test]
+fn every_page_ends_left_of_the_page_scroll_bar() {
+    let mut found = Vec::new();
+    let mut scrolled = Vec::new();
+    for page in PAGES {
+        let mut h = harness(Data::Machine, page, 1000.0, 1.0);
+        h.set_size(egui::vec2(1000.0, 500.0));
+        h.run_steps(3);
+        if let Some(faults) = under_the_scroll_bar(&h) {
+            scrolled.push(page.title());
+            found.extend(faults.into_iter().map(|f| format!("{}: {f}", page.title())));
+        }
+    }
+    assert!(scrolled.len() >= 5, "pages that scroll: {scrolled:?}");
+    assert_none(&found);
+}
+
+/// Window widths at the window's minimum (640 points, a page of about 410 points) and below the narrow sweep.
+const NARROWEST: [f32; 2] = [640.0, 680.0];
+
+/// Sweeps `widths` on `pages` in `look` over both data sets at 100 %.
+fn sweep_narrowest(pages: &[Page], widths: &[f32], look: common::Look) -> Vec<String> {
+    let mut found = Vec::new();
+    for data in [Data::Machine, Data::Fixture] {
+        for &page in pages {
+            let mut h = harness_in(data, page, widths[0], 1.0, look);
+            for &w in widths {
+                h.set_size(egui::vec2(w, HEIGHT));
+                h.run_steps(3);
+                let under = under_the_scroll_bar(&h).unwrap_or_default();
+                for f in common::layout::faults(&h).into_iter().chain(under) {
+                    found.push(format!(
+                        "({}, {data:?}, {w}, {:?}): {f}",
+                        page.title(),
+                        look.theme
+                    ));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// BC-305 at the window's minimum width: every page fits from 640 points, over both data sets, and
+/// ends left of the page's scroll bar. Before the fix 533 faults: History's legend tables under their charts ran up
+/// to 120 points past the window and widened every chart, Advice's intro row did not wrap, Compare's change list
+/// kept 420 points, and Now's GPU block (an empty 40-point state column) and CPU package block (headroom bars) ran
+/// 10 to 30 points past it.
+#[test]
+fn every_page_fits_the_narrowest_window_in_the_dark_theme() {
+    assert_none(&sweep_narrowest(&PAGES, &NARROWEST, common::DARK));
+}
+
+/// The same in the light theme (and the decimal point).
+#[test]
+fn every_page_fits_the_narrowest_window_in_the_light_theme() {
+    assert_none(&sweep_narrowest(&PAGES, &NARROWEST, common::LIGHT));
+}
+
+/// Every 10 points from 640 to 900 points, in both themes.
+#[test]
+fn slow_every_page_fits_narrow_windows_at_any_width() {
+    let widths: Vec<f32> = (0..=26).map(|i| 640.0 + 10.0 * i as f32).collect();
+    let mut found = sweep_narrowest(&PAGES, &widths, common::DARK);
+    found.extend(sweep_narrowest(&PAGES, &widths, common::LIGHT));
+    assert_none(&found);
+}

@@ -1,0 +1,14 @@
+# prochot-vrm: PROCHOT asserted by the board while the processor is at 65 degC (no thermal bit)
+# Synthetic register values (cpu-support.md §8.2), not a capture; bit positions unverified per model (T5).
+family 0x6
+model 0xB7
+features dts pln ptm
+threads 2
+cores 8
+pkg 0x1A2 0x0064_0000  # TjMax 100 degC, offset 0
+pkg 0x606 0x000A_0E03  # power unit 1/8 W, time unit 1/1024 s
+pkg 0x610 0x00DC_87E8_00DC_83E8  # PL1 125 W and PL2 253 W enabled, Tau 28 s, not locked
+pkg 0x1B1 0x0023_0004  # readout 35: 65 degC, PROCHOT now
+pkg 0x64F 0x1  # PROCHOT
+core * 0x19C 0x8823_0004  # valid, readout 35, PROCHOT now
+core * 0x198 0x0000_2400_0000_0000  # VID 1.125 V

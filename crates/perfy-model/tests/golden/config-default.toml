@@ -1,0 +1,22 @@
+config_version = 1
+
+[vendors]
+rmsdk = "auto"
+adlx = "auto"
+presentmon = "auto"
+pawnio = "auto"
+
+[log]
+level = "info"
+
+# App -> workload map (analytics.md 4): image names, case-insensitive, ".exe" optional.
+# "never" excludes an app from every workload rule and from frame timing.
+[analytics]
+game = []
+vr = []
+build = []
+ai = []
+media = []
+vm = []
+other = []
+never = []

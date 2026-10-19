@@ -1,0 +1,132 @@
+Inputs (read-only):
+  inventory snapshot of 2026-10-04T11:00:00Z (12 items)
+  1 inventory change event since 2025-08-30T12:00:00Z
+  memory over the last 7 days: 3600 s
+  SoC voltage over the last 30 days: no data
+  disks with health series: 1
+  drives with a stored write rate: 0; fill level on 0 drive-days of the last 90 days, long writes read on 0 of them (at most 180)
+  primary network interface over the last 24 h: Wi-Fi; NET episodes from the stored labels
+  labels over the last 30 days: 0 labelled active seconds on 0 days, 0 sessions, 0 episodes
+  cool-start clock of the CPU: no all-core run since 2026-09-04
+  peak VRAM per main process (GAME and AI sessions): no data
+  parked flags of the CCD without V-Cache during GAME sessions: no V-Cache CCD in the inventory, or no data
+  Windows game list for the misplaced games, while each had the foreground: no data
+  System log: not read (no source yet)
+  platform facts: built in, as of 2026-10-03
+
+Advice as of 2026-10-04; inventory taken 2026-10-04T11:00:00Z
+14 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+
+D4 Commit pressure: advised (Warning, cost free, confidence High)
+  Commit reached 99.6 % of its limit (peak 76.3 GiB with 61.6 GiB of RAM) while at least 17.6 GiB stayed available: the commit limit, not the RAM, ran short.
+  Evidence:
+    - telemetry mem.commit: peak 76.3 GiB of a 76.6 GiB limit (99.6 %); 600 s at 90 % or more, 2026-10-04T10:58:20Z to 2026-10-04T11:58:19Z
+    - telemetry mem.available: minimum 17.6 GiB of 61.6 GiB RAM; 0 s below 10 % of RAM
+    - telemetry mem.pagefile.usage: peak 3.0 %
+    - inventory pagefile.mode: automatic
+    - inventory pagefile.config: ?:\pagefile.sys
+    - inventory wsl.config: absent
+    - derived inventory taken: 2026-10-04 11:00 UTC
+  Actions:
+    1. Set a fixed pagefile on C: with an initial size of at least 19 GiB (19 456 MiB) and a maximum of at least 38 GiB (38 912 MiB); the Windows dialog takes the MiB values and labels them MB. The size covers the typical peak commit above the RAM plus 25 %, at least 4 GiB and at most the size of the RAM. Free and reversible.
+    2. If you use WSL2, cap its memory in %USERPROFILE%\.wslconfig (a [wsl2] section with a memory line): without the file, WSL2 may use up to half of the RAM.
+    3. If you run local language models, unload the models you are not using (Ollama keep_alive, LM Studio unload): a model kept in graphics memory likely holds system commit too.
+  Notes:
+    - No RAM purchase for commit pressure alone.
+
+D6 SMR hard disk and SATA link: advised (Warning, cost free, confidence High)
+  The SATA link CRC error count rose while Perfy was monitoring: WDC WD60EZAZ-00SF3B0 (from 746 to 751).
+  Evidence:
+    - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-10-04, 751 on 2026-10-04
+    - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
+    - fact SMR drive WD80EAAZ: rated workload < 55 TB/year (Western Digital manual, as of 2026-10-03, valid until 2027-01-01)
+  Actions:
+    1. Reseat or replace the SATA data cable of that disk, and check the port and the connector.
+    2. Perfy alerts again if the count rises after the change.
+
+D8 Machine security hygiene: advised (Warning, cost free, confidence High)
+  1 machine PATH folder is writable by non-administrators, so any user can plant DLLs that a SYSTEM or service process may load.
+  Evidence:
+    - inventory path.entries: 2
+    - inventory path.001.dir: C:\ExampleSDK\1.0\Bin
+    - inventory path.001.acl: writable by non-admins: Authenticated Users (0x001301BF)
+    - derived inventory taken: 2026-10-04 11:00 UTC
+  Actions:
+    1. Fix the ACL of C:\ExampleSDK\1.0\Bin with the staged fix-path-acl.ps1 (it backs up the SDDL, removes the non-administrator write entry and can be reverted), or remove the folder from the machine PATH.
+  Notes:
+    - Loaded third-party drivers with a CVE history (for example MsIo64 and NTIOLib) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+
+D3 Smart Access Memory (Resizable BAR): ok (Info, cost free, confidence Medium)
+  Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM.
+  Evidence:
+    - inventory gpu.0.device: 1002:7550
+    - inventory gpu.0.vram: 16188.5 MiB
+    - inventory gpu.0.resizable_bar: on
+    - inventory gpu.0.bar_max: 16 GiB
+    - change gpu.0.resizable_bar at 2026-10-04T11:00:00Z: off -> on
+  Notes:
+    - The discrete GPU is inferred as the adapter with the most dedicated VRAM (at least 4 GiB): Windows did not say which adapter is the discrete one.
+
+D1 BIOS update: insufficient evidence (Info, cost free)
+  The BIOS and microcode cannot be compared with known releases.
+  Missing:
+    - inventory bios.date
+    - inventory board.product
+    - inventory cpu.microcode
+
+D2 Memory profile (EXPO): insufficient evidence (Info, cost free)
+  No memory module is in the inventory.
+  Missing:
+    - inventory memory.<i>.part_number
+    - inventory memory.<i>.configured_speed
+
+D7 Network link: insufficient evidence (Info, cost free)
+  The PC uses Wi-Fi; without network slowdowns recorded by the classifier, the link cannot be judged.
+  Evidence:
+    - telemetry net primary interface: Wi-Fi (2026-10-03T12:00:00Z to 2026-10-04T12:00:00Z)
+    - telemetry net.wifi.rssi: median -58 dBm
+  Missing:
+    - classifier NET episodes tagged wifi_degraded and wan_bound (stored from M6b)
+
+D9 Memory slot population: insufficient evidence (Info, cost free)
+  No memory module is in the inventory.
+  Missing:
+    - inventory memory.<i>.bank or memory.<i>.locator
+
+D10 OEM update tool: insufficient evidence (Info, cost free)
+  The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies.
+  Missing:
+    - inventory system.manufacturer
+
+D11 SSD fill level: insufficient evidence (Info, cost free)
+  The write speed of the drives is not stored yet.
+  Missing:
+    - telemetry disk.write.bytes (the write rate of each drive)
+
+D12 Integrated graphics memory: insufficient evidence (Info, cost free)
+  The kind of each GPU is not fully in the inventory.
+  Missing:
+    - inventory gpu.0.kind
+
+D13 Hybrid processor setup: insufficient evidence (Info, cost free)
+  Whether the processor has two types of core is not in the inventory.
+  Missing:
+    - inventory cpu.hybrid
+
+D5 X3D configuration: insufficient evidence (Info)
+  The processor model is not in the inventory.
+  Missing:
+    - inventory cpu.name
+
+D14 Power limits: insufficient evidence (Info)
+  The processor's vendor is not in the inventory.
+  Missing:
+    - inventory cpu.vendor
+
+Telemetry advice as of 2026-10-04; data 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z; classifier version none
+Per workload: free fixes first (by score), then purchases; purchases only once the evidence minimum is met.
+
+No labelled workload data in the window.
+
+Cross-workload:
+  No rule fired.

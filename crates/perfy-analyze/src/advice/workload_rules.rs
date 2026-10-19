@@ -1,0 +1,4399 @@
+//! Per-workload telemetry rules (advisor.md §6, M7b): the classifier's stored labels (label rollups, sessions,
+//! episodes) turned into ranked advice per workload, with evidence minima, early signals, scores and ceilings.
+//!
+//! - Evidence minima (§6.1): GAME ≥ 3 sessions and ≥ 3 h, BUILD ≥ 10 builds or ≥ 2 h, AI ≥ 3 sessions and
+//!   ≥ 1 h, VR ≥ 2 sessions and ≥ 1 h. Below its minimum a workload shows "Early signals (Low, n sessions)":
+//!   free fixes only, confidence Low, no purchase.
+//! - Free fixes first (§1, §6.3): an item lists its free actions first; a purchase is a separate part of the
+//!   item that is shown only once the minimum is met, and stays queued behind the day-0 items it depends on
+//!   (EXPO D2, pagefile D4) until they are done or do not apply. When the free fixes are settings that Perfy
+//!   cannot see, the purchase reads "if the limit remains after the free fixes".
+//! - Score (§6.3): `share × severity × confidence / (1 + cost)`, with `share` the time share of the item's
+//!   condition in the workload's seconds, `severity` the mean S̃ of the resource over its ON seconds in the
+//!   workload's sessions (DEC-99 item 5: stored per session since the format freeze; sessions stored before
+//!   it fall back to the mean of their peak S̃; 0.6, the ON onset, when no session has either) and
+//!   `confidence` the mean label confidence of the workload's seconds.
+//! - Ceilings (§6.3): `1 / ((1 − x) + x / k)`, worded in plain language with the share x and the speed-up k
+//!   (the formula stays in code, not in the advice text); the display ceiling `1 / (1 − H)`.
+//! - Category and specification level (§1): purchases name a category and specification; product names come
+//!   only from valid platform facts (90 days), whose source and as-of date are listed.
+//!
+//! Inputs are summaries the collector builds from the store ([`WorkloadTelemetry`]); entity names are
+//! identifier-free labels (GPU vendor and device id, disk model, interface kind), never serial numbers.
+//! Thresholds marked [P] are Perfy defaults to calibrate at M10.
+
+use super::boards;
+use super::date::{Date, utc_text};
+use super::facts::PlatformFacts;
+use super::lookback::MEMORY_DAYS;
+use super::rules::Inv;
+use super::value;
+use super::words;
+use super::workload_history::{Listed, listed_verdict};
+use super::{Advice, Check, Cost, Evidence, RuleId, State as Day0State};
+use crate::label::{ConfidenceClass, State, Tag, Tags};
+use crate::score::ResourceKind;
+use crate::workload::Workload;
+use perfy_model::inventory::Snapshot;
+use perfy_model::sanitize;
+use perfy_model::time::Timestamp;
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+const HOUR: u64 = 3600;
+const GIB: u64 = 1 << 30;
+/// Longest rendered string (bytes), after sanitising.
+const MAX_TEXT: usize = 1024;
+
+/// A day counts for recurrence when the condition held for at least this long on it (§6.3: days with ≥ 10 min).
+pub const RECURRENCE_SECONDS: u64 = 600;
+/// Days of recurrence for the memory and cooling purchases (§6.2).
+pub const RECURRENCE_DAYS: usize = 3;
+/// Severity when no session recorded a mean or a peak S̃ for the resource: the ON onset [P].
+pub const DEFAULT_SEVERITY: f64 = 0.6;
+
+/// GAME: CAPPED share for the display rule (§6.2).
+pub const DISPLAY_CAPPED_SHARE: f64 = 0.30;
+/// GAME.display: the smallest frame-rate gain `1 / (1 - H)` from the median headroom H of the capped time worth a
+/// step (SPIN-CAP, DEC-150): below it the graphics card is close to its own limit and there is nothing to change [P].
+pub const DISPLAY_GAIN_MIN: f64 = 1.10;
+/// GAME.display: a median frame rate of at least this share of the refresh rate runs at the refresh (H1-12) [P].
+pub const AT_REFRESH: f64 = 0.95;
+/// GAME.display: the largest frame-rate ratio the GPU's idle time may claim (H1-11): the processor's time per frame
+/// is not measured, so the gain beyond twice the frame rate is not claimed [P].
+pub const DISPLAY_GAIN_MAX: f64 = 2.0;
+/// GAME: `vsync_quantised` share (§6.2).
+pub const VSYNC_SHARE: f64 = 0.10;
+/// GAME and AI: VRAM ON share before the spill rules fire [P].
+pub const VRAM_SHARE: f64 = 0.05;
+/// GAME.vram also needs `spill` on this share of GAME seconds (2.4 min of a 4 h session): one second of spill is not a
+/// reason to buy (H1-02) [P].
+pub const SPILL_SHARE: f64 = 0.01;
+/// Sessions of one game (or of AI) a VRAM purchase is sized from at least (H1-02, H1-03) [P].
+pub const VRAM_SIZING_SESSIONS: u32 = 2;
+/// GAME, VR and AI: GPU dominant share (§6.2: ≥ 50 % of GAME time).
+pub const GPU_SHARE: f64 = 0.50;
+/// GAME and BUILD: CPU_1T dominant share [P] (BUILD: §6.2 link phase ≥ 20 %).
+pub const CPU_1T_SHARE: f64 = 0.20;
+/// GAME: share of the measured GAME seconds with the CCD without V-Cache parked from which the V-Cache driver is
+/// taken to have placed the game (X3D-PLACEMENT) [P].
+pub const X3D_PARKED_SHARE: f64 = 0.5;
+/// GAME.cpu1t steps (X3D-PLACEMENT): the misplaced game's fixes, and the checks when the placement is unknown.
+pub const GAME_BAR_STEP: &str = "Mark the game as a game in Game Bar (Win+G, Settings, \"Remember this is a \
+     game\"): Windows does not list it, so the V-Cache driver does not park the other CCD for it.";
+pub const D5_STEP: &str = "Restore the X3D configuration (see X3D configuration): Balanced power plan, Game Mode \
+     on, the V-Cache driver and service running.";
+pub const D5_CHECK: &str = "Check that the X3D configuration is intact (see X3D configuration): Balanced power \
+     plan, Game Mode on, the V-Cache driver and service running.";
+/// GAME.cpu1t on a processor without V-Cache on one of two CCDs (H1-09): the step that applies.
+pub const CPU_SETTINGS_STEP: &str = "Lower the settings that load the game's main thread: view distance, crowd and \
+     traffic density, simulation and physics detail.";
+pub const GAME_BAR_CHECK: &str = "Check that Windows recognises the game as a game (Game Bar: \"Remember this is \
+     a game\"), so its threads run on the V-Cache CCD.";
+/// GAME.cpu1t: misplaced games whose listing is given as evidence.
+pub const GAMES_LISTED_SHOWN: usize = 5;
+/// GAME.cpu1t: a median frame rate of at least this multiple of the refresh rate gets the frame-cap step
+/// (ADVICE-ACTION) [P].
+pub const FPS_OVER_REFRESH: f64 = 1.05;
+/// GAME.vram: background holders of GPU memory named at most (H1-10).
+pub const VRAM_HOLDERS_SHOWN: usize = 3;
+/// GAME.disk: seconds of `stutter_disk` before the item fires on stutter alone (H1-23: one second is not a pattern)
+/// [P].
+pub const STUTTER_DISK_SECONDS: u64 = 60;
+/// GAME: HDD dominant share during GAME [P].
+pub const HDD_SHARE: f64 = 0.05;
+/// VR: `encoder_bound` share [P].
+pub const ENCODER_SHARE: f64 = 0.10;
+/// VR: NET ON share with `air_link` [P].
+pub const AIR_LINK_NET_SHARE: f64 = 0.05;
+/// BUILD: Defender (`MsMpEng.exe`) share of BUILD CPU time (§6.2).
+pub const DEFENDER_SHARE: f64 = 0.10;
+/// BUILD: CPU_ALL dominant share for the compiler-cache advice [P].
+pub const BUILD_CPU_SHARE: f64 = 0.50;
+/// BUILD: seconds tagged `vm_at_cap` (§6 tag condition: ≥ 60 s).
+pub const VM_AT_CAP_SECONDS: u64 = 60;
+/// AI: MEM_BW ON share [P].
+pub const MEM_BW_SHARE: f64 = 0.20;
+/// AI: MEM_BW share below which the model is taken to fit in VRAM [P].
+pub const MEM_BW_FITS: f64 = 0.05;
+/// AI: VRAM sizing margin (§6.2: 1.15 × peak).
+pub const VRAM_MARGIN: f64 = 1.15;
+/// AI purchases: the selection criterion, whatever the GPU vendor (H1-19: CUDA, ROCm and Vulkan each fit some
+/// runtimes and some vendors).
+pub const AI_GPU_CRITERION: &str = "choose one that the inference runtime you use supports";
+/// AI: VRAM classes, GB (§6.2).
+pub const VRAM_CLASSES_GB: [u64; 3] = [24, 32, 48];
+/// Cross-workload: MEM ON share of a workload's time (§6.2: ≥ 5 %).
+pub const MEM_SHARE: f64 = 0.05;
+/// The RAM need is this × the typical daily peak of memory use [P].
+pub const MEM_MARGIN: f64 = 1.15;
+/// Cross-workload: COMMIT ON share, and MEM below this share for "commit only" [P].
+pub const COMMIT_SHARE: f64 = 0.05;
+pub const MEM_OFF_SHARE: f64 = 0.01;
+/// Cross-workload: `thermal_limit` share of CPU-bound (CPU_ALL ON) time (§6.2: ≥ 20 %).
+pub const THERMAL_SHARE: f64 = 0.20;
+/// Cross-workload: NVMe episodes tagged `nvme_thermal` (§6.2: ≥ 3).
+pub const NVME_THERMAL_EPISODES: usize = 3;
+/// Cross-workload: NET episodes tagged `wifi_degraded` (D7: ≥ 3).
+pub const WIFI_DEGRADED_EPISODES: usize = 3;
+/// Cross-workload: seconds a workload needs (without stress-tool seconds) before its share counts for the memory and
+/// commit items (H1-05: as DEC-143's 10 minutes) [P].
+pub const CROSS_MIN_SECONDS: u64 = 600;
+/// Cross-workload episode items (NVMe heat, hard-disk write slowdown, weak Wi-Fi): days with episodes needed before
+/// the item is normal advice; below, an early signal with confidence Low (H1-05) [P].
+pub const EPISODE_DAYS: usize = 2;
+/// Cross-workload: hard-disk write-slowdown episodes before the item fires (H1-20: one episode is not a pattern) [P].
+pub const HDD_CLIFF_EPISODES: usize = 2;
+/// The speed-up assumed to illustrate a GPU-tier ceiling [P].
+pub const GPU_TIER_SPEEDUP: f64 = 1.5;
+/// EXPO bandwidth ratio (DDR5-6000 over DDR5-4800, advisor.md §3 D2).
+pub const EXPO_SPEEDUP: f64 = 1.25;
+/// AI: share of AI seconds with `wrong_gpu`, `vram_taken`, `kv_growth` or `cpu_split` for its item
+/// (ai-inference.md §4.5) [P].
+pub const AI_TAG_SHARE: f64 = 0.05;
+
+/// The storage medium of a DISK resource (the classifier's disk class).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Media {
+    Hdd,
+    Ssd,
+}
+
+/// A resource as the advice names it: its kind and an identifier-free label (`GPU 1002:7550`,
+/// `DISK WDC WD60EZAZ`, `NET Wi-Fi`); `media` for disks.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ResourceRef {
+    pub kind: ResourceKind,
+    pub name: String,
+    pub media: Option<Media>,
+}
+
+impl ResourceRef {
+    pub fn new(kind: ResourceKind, name: &str) -> ResourceRef {
+        ResourceRef {
+            kind,
+            name: name.to_owned(),
+            media: None,
+        }
+    }
+
+    pub fn disk(name: &str, media: Option<Media>) -> ResourceRef {
+        ResourceRef {
+            kind: ResourceKind::Disk,
+            name: name.to_owned(),
+            media,
+        }
+    }
+}
+
+/// One stored workload session (analytics.md §11.2), with identifier-free resource labels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionSummary {
+    pub workload: Workload,
+    pub start: Timestamp,
+    pub end: Timestamp,
+    pub seconds: u32,
+    /// Seconds per dominant resource.
+    pub limiters: Vec<(ResourceRef, u32)>,
+    /// Highest S̃ per resource.
+    pub peaks: Vec<(ResourceRef, f64)>,
+    /// Mean S̃ per resource over its ON seconds, and those seconds (empty for sessions stored before the format
+    /// freeze).
+    pub means: Vec<(ResourceRef, f64, u32)>,
+    /// Image names with their share of the session's CPU time.
+    pub top: Vec<(String, f64)>,
+    pub fps_p50: Option<f64>,
+    pub fps_p1: Option<f64>,
+}
+
+/// One stored limiter episode.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EpisodeSummary {
+    pub resource: ResourceRef,
+    pub start: Timestamp,
+    pub end: Timestamp,
+    pub sustained: bool,
+    pub tags: Tags,
+    pub workload: Option<Workload>,
+}
+
+/// The label rollup of one workload on one UTC day: seconds labelled with it and, among them, seconds per
+/// state, per dominant resource, ON-seconds per resource and seconds per tag. The rollups store tags and
+/// ON-seconds per bucket, not per workload: the collector shares a bucket's among its workloads in proportion
+/// to their seconds (L1 buckets of 60 s).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DayAggregate {
+    pub workload: Workload,
+    pub day: Date,
+    pub seconds: u64,
+    pub confidence_sum: f64,
+    pub confidence_n: u64,
+    pub states: Vec<(State, u64)>,
+    pub dominant: Vec<(ResourceRef, u64)>,
+    pub on: Vec<(ResourceRef, u64)>,
+    pub tags: Vec<(Tag, u64)>,
+}
+
+/// The stress-tool and thermal seconds of one workload on one UTC day, from the per-second records and the process
+/// rows of the hours whose label buckets hold MEM ON, COMMIT ON or `thermal_limit` seconds (H1-04, BC-990). The
+/// cross rules X.memory, X.commit and X.cooling leave out the seconds in which a known stress or burn-in tool
+/// (`crate::workload::is_stress_tool`) ran: Perfy's own stability-test advice must not lead to a purchase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrossDay {
+    pub workload: Workload,
+    pub day: Date,
+    /// Seconds with a stress tool in the process rows, and among them MEM ON, COMMIT ON, CPU_ALL ON and
+    /// `thermal_limit` seconds.
+    pub stress_seconds: u64,
+    pub stress_mem_on: u64,
+    pub stress_commit_on: u64,
+    pub stress_cpu_on: u64,
+    pub stress_thermal: u64,
+    /// `thermal_limit` seconds read (stress seconds included), and among the seconds without a stress tool those
+    /// that also had `clock_deficit`. N4-F01R-06: the rules read only `thermal_deficit` (X.cooling's lost clock speed
+    /// of the hours read); `thermal_read` is a count of the scan, kept for its tests.
+    pub thermal_read: u64,
+    pub thermal_deficit: u64,
+    /// N3A-F02 (BC-990): the stress seconds at each of X.power's limits, in the order of [`POWER_TAGS`]; X.power leaves
+    /// them out of its counts as the CPU_ALL ON-seconds of those seconds leave its denominator.
+    pub stress_power: [u64; 4],
+    /// N3A-F01 (BC-1600): seconds read without a stress tool at one or more of X.power's limits ([`POWER_TAGS`]), each
+    /// second once.
+    pub power_read: u64,
+    /// The same for the hours the scan did not read, from their minute buckets: per bucket the larger of its PL1 and
+    /// PL2 seconds plus its PPT and inferred seconds, at most the bucket's length, a lower bound of their union (the
+    /// PPT and inferred tags never hold in one second, nor with PL1 or PL2; PL1 and PL2 often do).
+    pub power_unread: u64,
+    /// N3A-F07 (BC-1600): the `thermal_limit` seconds with `clock_deficit` of the hours not read that a measured power
+    /// or current limit ([`MEASURED_POWER_LIMITS`]) may explain: per minute bucket the smallest of its thermal-limit,
+    /// clock-deficit and largest single-limit seconds (a second at several limits counts once, and only within the
+    /// bucket's thermal seconds).
+    pub thermal_power_unread: u64,
+    /// N3A-F03 (BC-1610): read seconds without a stress tool at `probable_power_limit` whose package clock and
+    /// temperature series were read (the plateau rule treats a missing temperature as below the limit), and among
+    /// them those with a package temperature reading (`cpu.tctl` or `cpu.temp.package`) and its limit (N3V-F05: a
+    /// stored `cpu.temp.limit` or `cpu.htc.limit`, or the CPU facts table's TjMax), as the rule needs both.
+    pub probable_read: u64,
+    pub probable_temp: u64,
+    /// N4-DSR-F-01 (BC-2730): what the hours the collector did not read hold, which no stress-tool check covered.
+    pub unchecked: Unchecked,
+}
+
+/// N4-DSR-F-01 (BC-2730): the seconds of one workload on one UTC day that no stress-tool check covered, from the
+/// minute buckets of the hours the collector did not read (beyond its bound of hours, refused by the evaluation's
+/// bound of process-row reads, or whose labels or process rows did not read), shared among a bucket's workloads as
+/// the day aggregates share them. Their power-limit seconds are [`CrossDay::power_unread`]. A cross item whose verdict
+/// these seconds could change does not conclude from them: a stress tool may have run in them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Unchecked {
+    /// MEM ON and COMMIT ON seconds of those hours.
+    pub mem_on: u64,
+    pub commit_on: u64,
+    /// N4-F01R-01 (BC-2730): the lost-clock seconds of those hours, per minute bucket the smaller of its
+    /// `thermal_limit` and `clock_deficit` seconds (an upper bound of the seconds with both), shared as the day
+    /// aggregates share their tags; X.cooling counts them as lost clock speed. The hours read count theirs from their
+    /// labels ([`CrossDay::thermal_deficit`]); neither borrows the other's seconds (N4-F01-02: not the day's share
+    /// less the label count; N4-F01R-01: not up to the day's `clock_deficit`, which holds the read hours' seconds).
+    pub lost_clock: u64,
+    /// The hours of the day (bit h: the hour from h:00 UTC) with MEM ON, COMMIT ON, lost-clock ([`Unchecked::
+    /// lost_clock`]) and power-limit seconds ([`POWER_TAGS`]), for the items to name.
+    pub mem_hours: u32,
+    pub commit_hours: u32,
+    pub thermal_hours: u32,
+    pub power_hours: u32,
+}
+
+/// Peaks of a window, one per UTC day or per session: their count, the highest with its time, and the
+/// second-highest, the typical peak a purchase is sized from (H1-01 to H1-03, BC-950): a one-off day or session (a
+/// model tried once, a stress test) does not set the size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peaks {
+    pub n: u32,
+    pub highest: u64,
+    pub highest_at: Timestamp,
+    pub second: Option<u64>,
+}
+
+impl Peaks {
+    /// The peaks of `(time, value)`; `None` when empty.
+    pub fn of(values: &[(Timestamp, u64)]) -> Option<Peaks> {
+        let mut v: Vec<(Timestamp, u64)> = values.to_vec();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let (highest_at, highest) = *v.first()?;
+        Some(Peaks {
+            n: u32::try_from(v.len()).unwrap_or(u32::MAX),
+            highest,
+            highest_at,
+            second: v.get(1).map(|p| p.1),
+        })
+    }
+
+    /// The second-highest peak, the highest when there is one only.
+    pub fn typical(&self) -> u64 {
+        self.second.unwrap_or(self.highest)
+    }
+}
+
+/// What the telemetry rules read, over the window `[from, to)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkloadTelemetry {
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub days: Vec<DayAggregate>,
+    pub sessions: Vec<SessionSummary>,
+    pub episodes: Vec<EpisodeSummary>,
+    /// Median headroom H over the CAPPED seconds of a workload (`label.headroom`; raw data, 30 days).
+    pub headroom: Vec<(Workload, f64)>,
+    /// The same median per UTC day, oldest first, for the headroom trend (D25, DEC-135).
+    pub headroom_days: Vec<HeadroomDay>,
+    /// Highest dedicated VRAM use of the discrete GPU during AI sessions (adapter level).
+    pub ai_vram_peak_bytes: Option<u64>,
+    /// The same per AI session (H1-03), for the adapter-level fallback of AI.vram.
+    pub ai_vram_sessions: Option<Peaks>,
+    /// The AI model's GPU memory from the per-process series (AI.1), when stored.
+    pub ai_placement: Option<AiPlacement>,
+    /// Classifier versions seen in the window.
+    pub versions: Vec<u32>,
+    /// Stress-tool and thermal seconds per day and workload (H1-04), with what the hours not read hold
+    /// ([`CrossDay::unchecked`]); a day without a row holds none of the seconds the collector scans for.
+    pub cross_days: Vec<CrossDay>,
+    /// The stress tools seen in those seconds (image names, at most [`MAX_STRESS_TOOLS`]).
+    pub stress_tools: Vec<String>,
+    /// Per UTC day, the highest minute of memory use (the larger of commit and in-use memory) without the minutes in
+    /// which a stress tool ran (H1-01): X.memory sizes the RAM kit from it.
+    pub memory_need: Option<Peaks>,
+    /// Per game (the main process of its GAME sessions), the session peaks of its own GPU memory, local +
+    /// non-local (H1-02): GAME.vram sizes the GPU class from it.
+    pub game_vram: Vec<GameVram>,
+    /// H1-10: the other programs that held at least 2 GiB of GPU memory during the GAME seconds read for
+    /// [`WorkloadTelemetry::game_vram`], highest first; `None` when the per-process series were not read.
+    pub game_vram_holders: Option<Vec<VramHolder>>,
+    /// The measured clocks of the `thermal_limit` seconds with `clock_deficit` (COOLING-REF, DEC-152), read with the
+    /// cross scan; `None` when none of those seconds had a clock and an episode reference.
+    pub cooling: Option<CoolingClocks>,
+}
+
+/// The clocks of the `thermal_limit` seconds that also had `clock_deficit`, without the stress-tool seconds
+/// (COOLING-REF, DEC-152): medians over the seconds whose package actual frequency and episode reference (the median
+/// of the first 10 s of the same CPU_ALL episode, rebuilt from the stored labels as the classifier computes it) were
+/// read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoolingClocks {
+    pub seconds: u64,
+    /// Median package actual frequency at the limit, MHz.
+    pub clock_mhz: f64,
+    /// Median episode reference, MHz.
+    pub reference_mhz: f64,
+    /// Median package temperature (Tctl, or Intel's package temperature), °C; `None` without one.
+    pub temp_c: Option<f64>,
+    /// The learned cool-start clock (DEC-152), when enough cool starts were read; the counted seconds are those
+    /// below 0.9 × max(their episode reference, this clock).
+    pub learned: Option<LearnedClock>,
+}
+
+/// X.cooling's learned cool-start clock (DEC-152): the 90th percentile of the first-10-s median clocks of the CPU_ALL
+/// episodes that started at least 15 °C below the temperature limit, over the last 30 days or since the last CPU or
+/// BIOS change.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LearnedClock {
+    pub mhz: f64,
+    /// Cool starts it was learned from (at least 5).
+    pub starts: u32,
+    /// Days of data the window covers.
+    pub days: u32,
+}
+
+/// A program other than the game that held GPU memory while the user played (H1-10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VramHolder {
+    pub image: String,
+    /// Its highest local + non-local GPU memory in one second.
+    pub peak_bytes: u64,
+    /// GAME sessions in which it held at least 2 GiB.
+    pub sessions: u32,
+}
+
+/// The GPU memory of one game over its GAME sessions: the session peaks of its main process's local + non-local
+/// memory (`gpu.proc.*`, AI.1), which a spill does not cap at the installed VRAM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameVram {
+    pub image: String,
+    pub peaks: Peaks,
+}
+
+/// Stress tools named at most.
+pub const MAX_STRESS_TOOLS: usize = 4;
+
+/// The median headroom H over one UTC day's CAPPED seconds of a workload.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeadroomDay {
+    pub workload: Workload,
+    pub day: Date,
+    pub median: f64,
+    /// CAPPED seconds of the day with a headroom value.
+    pub seconds: u64,
+}
+
+/// The AI model's GPU memory during the AI sessions: the process holding the most GPU memory on the discrete
+/// GPU (`gpu.proc.first.*`; ai-inference.md §4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AiPlacement {
+    /// Highest local + non-local memory: the model with its KV cache.
+    pub peak_bytes: u64,
+    /// The same per AI session (H1-03): AI.vram sizes from the second-highest session; `None`: not read.
+    pub sessions: Option<Peaks>,
+    /// Median local and non-local memory over the AI seconds tagged `offload` (the ceiling's VRAM and
+    /// system-memory parts); `None` without such seconds.
+    pub offload: Option<(u64, u64)>,
+}
+
+impl WorkloadTelemetry {
+    /// No data over `[from, to)`.
+    pub fn empty(from: Timestamp, to: Timestamp) -> WorkloadTelemetry {
+        WorkloadTelemetry {
+            from,
+            to,
+            days: Vec::new(),
+            sessions: Vec::new(),
+            episodes: Vec::new(),
+            headroom: Vec::new(),
+            headroom_days: Vec::new(),
+            ai_vram_peak_bytes: None,
+            ai_vram_sessions: None,
+            ai_placement: None,
+            versions: Vec::new(),
+            cross_days: Vec::new(),
+            stress_tools: Vec::new(),
+            memory_need: None,
+            game_vram: Vec::new(),
+            game_vram_holders: None,
+            cooling: None,
+        }
+    }
+}
+
+/// A clock in MHz as GHz with one decimal: "4.9 GHz".
+fn ghz(mhz: f64) -> String {
+    format!("{:.1} GHz", mhz / 1000.0)
+}
+
+/// Everything one evaluation reads.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkloadInputs<'a> {
+    pub now: Timestamp,
+    pub telemetry: &'a WorkloadTelemetry,
+    /// The day-0 advice (its D2, D4, D5 and D7 items decide whether free fixes are done).
+    pub day0: Option<&'a Advice>,
+    pub inventory: Option<&'a Snapshot>,
+    pub facts: &'a PlatformFacts,
+    /// What the collector read besides the label summaries (VRAM peaks per main or AI process); `None`: nothing.
+    pub history: Option<&'a super::workload_history::StoredHistory>,
+    /// The Intel power limits the broker read (`CpuTelemetry::power_limits`, as D14 reads them); `None`: not read.
+    /// X.power names a higher limit only below Intel's figure for the model (N3A-F08).
+    pub power_limits: Option<&'a super::inputs::PowerLimitSummary>,
+}
+
+/// The evidence minimum of a workload (§6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Minimum {
+    pub sessions: usize,
+    pub hours: u64,
+    /// `true`: both are needed; `false`: either is enough.
+    pub both: bool,
+}
+
+impl Minimum {
+    /// The minimum of a workload with workload-specific rules.
+    pub fn of(w: Workload) -> Option<Minimum> {
+        let (sessions, hours, both) = match w {
+            Workload::Game => (3, 3, true),
+            Workload::Build => (10, 2, false),
+            Workload::Ai => (3, 1, true),
+            Workload::Vr => (2, 1, true),
+            Workload::Render => (3, 2, false),
+            Workload::Vm | Workload::Media | Workload::Other => return None,
+        };
+        Some(Minimum {
+            sessions,
+            hours,
+            both,
+        })
+    }
+
+    pub fn met(self, sessions: usize, seconds: u64) -> bool {
+        let s = sessions >= self.sessions;
+        let h = seconds >= self.hours.saturating_mul(HOUR);
+        if self.both { s && h } else { s || h }
+    }
+
+    pub fn text(self, w: Workload) -> String {
+        let unit = match w {
+            Workload::Build => "builds",
+            Workload::Render => "renders",
+            _ => "sessions",
+        };
+        format!(
+            "≥ {} {unit} {} ≥ {} h",
+            self.sessions,
+            if self.both { "and" } else { "or" },
+            self.hours
+        )
+    }
+}
+
+/// Whether an item rests on enough evidence for normal advice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Advised,
+    /// The evidence is present and nothing needs doing (GAME.cpu1t when the V-Cache driver placed the game).
+    Ok,
+    /// Before the workload's minimum: free fixes only, confidence Low.
+    EarlySignal,
+}
+
+/// The state of an item's purchase part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PurchaseStatus {
+    /// Queued behind day-0 items that are still advised (their codes, for example `D2`).
+    Queued { behind: Vec<String> },
+    /// The free fixes are settings Perfy cannot observe: buy only if the limit remains after them.
+    AfterFreeFixes,
+    /// The item has no free fix: the purchase is the advice.
+    Advised,
+}
+
+/// A purchase at category and specification level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Purchase {
+    pub text: String,
+    pub cost: Cost,
+    pub status: PurchaseStatus,
+}
+
+/// The telemetry rules (stable identifiers; `GAME.display` and so on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuleKey {
+    GameDisplay,
+    GameVsync,
+    GameVram,
+    GameGpu,
+    GameCpu1t,
+    GameDisk,
+    VrEncoder,
+    VrGpu,
+    VrAirLink,
+    BuildDefender,
+    BuildLink,
+    BuildCpu,
+    BuildVmCap,
+    AiMemBw,
+    AiVram,
+    AiBandwidth,
+    AiWrongGpu,
+    AiVramTaken,
+    AiKvGrowth,
+    AiCpuSplit,
+    CrossMemory,
+    CrossCommit,
+    CrossCooling,
+    CrossNvme,
+    CrossHdd,
+    CrossNetwork,
+    GameEcores,
+    CrossPower,
+    CrossVrm,
+    GameGpuPower,
+    VrGpuPower,
+    RenderCpu,
+    RenderGpu,
+    RenderVram,
+}
+
+impl RuleKey {
+    pub fn id(self) -> &'static str {
+        match self {
+            RuleKey::GameDisplay => "GAME.display",
+            RuleKey::GameVsync => "GAME.vsync",
+            RuleKey::GameVram => "GAME.vram",
+            RuleKey::GameGpu => "GAME.gpu",
+            RuleKey::GameCpu1t => "GAME.cpu1t",
+            RuleKey::GameDisk => "GAME.disk",
+            RuleKey::VrEncoder => "VR.encoder",
+            RuleKey::VrGpu => "VR.gpu",
+            RuleKey::VrAirLink => "VR.airlink",
+            RuleKey::BuildDefender => "BUILD.defender",
+            RuleKey::BuildLink => "BUILD.link",
+            RuleKey::BuildCpu => "BUILD.cpu",
+            RuleKey::BuildVmCap => "BUILD.vmcap",
+            RuleKey::AiMemBw => "AI.membw",
+            RuleKey::AiVram => "AI.vram",
+            RuleKey::AiBandwidth => "AI.bandwidth",
+            RuleKey::AiWrongGpu => "AI.wronggpu",
+            RuleKey::AiVramTaken => "AI.vramtaken",
+            RuleKey::AiKvGrowth => "AI.kvgrowth",
+            RuleKey::AiCpuSplit => "AI.cpusplit",
+            RuleKey::CrossMemory => "X.memory",
+            RuleKey::CrossCommit => "X.commit",
+            RuleKey::CrossCooling => "X.cooling",
+            RuleKey::CrossNvme => "X.nvme",
+            RuleKey::CrossHdd => "X.hdd",
+            RuleKey::CrossNetwork => "X.network",
+            RuleKey::GameEcores => "GAME.ecores",
+            RuleKey::CrossPower => "X.power",
+            RuleKey::CrossVrm => "X.vrm",
+            RuleKey::GameGpuPower => "GAME.gpupower",
+            RuleKey::VrGpuPower => "VR.gpupower",
+            RuleKey::RenderCpu => "RENDER.cpu",
+            RuleKey::RenderGpu => "RENDER.gpu",
+            RuleKey::RenderVram => "RENDER.vram",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            RuleKey::GameDisplay => "Frame rate is capped",
+            RuleKey::GameVsync => "Frame times quantised by vsync",
+            RuleKey::GameVram => "VRAM spill",
+            RuleKey::GameGpu => "GPU-bound",
+            RuleKey::GameCpu1t => "Main thread limits the game",
+            RuleKey::GameDisk => "Game data on a hard disk",
+            RuleKey::VrEncoder => "VR streaming encoder-bound",
+            RuleKey::VrGpu => "GPU-bound in VR",
+            RuleKey::VrAirLink => "Wireless VR streaming over a constrained network",
+            RuleKey::BuildDefender => "Defender scanning during builds",
+            RuleKey::BuildLink => "Single-threaded link phase",
+            RuleKey::BuildCpu => "All-core CPU-bound builds",
+            RuleKey::BuildVmCap => "WSL memory cap reached",
+            RuleKey::AiMemBw => "Memory bandwidth-bound inference (inferred)",
+            RuleKey::AiVram => "Model larger than VRAM",
+            RuleKey::AiBandwidth => "Model fits in VRAM: VRAM bandwidth-bound",
+            RuleKey::AiWrongGpu => "Model on the integrated GPU",
+            RuleKey::AiVramTaken => "Other programs hold the VRAM the model needs",
+            RuleKey::AiKvGrowth => "Context growth moves the model out of VRAM",
+            RuleKey::AiCpuSplit => "CPU threads while part of the model is in system memory",
+            RuleKey::CrossMemory => "Physical memory pressure",
+            RuleKey::CrossCommit => "Commit pressure without physical pressure",
+            RuleKey::CrossCooling => "CPU thermal limit",
+            RuleKey::CrossNvme => "NVMe thermal throttling",
+            RuleKey::CrossHdd => "Hard disk write slowdown",
+            RuleKey::CrossNetwork => "Weak Wi-Fi link",
+            RuleKey::GameEcores => "Game threads ran on the E-cores",
+            RuleKey::CrossPower => "Power limit sets the all-core clock",
+            RuleKey::CrossVrm => "The board slowed the processor",
+            RuleKey::GameGpuPower | RuleKey::VrGpuPower => "Board power limit sets the GPU clock",
+            RuleKey::RenderCpu => "All-core CPU-bound renders",
+            RuleKey::RenderGpu => "GPU-bound renders",
+            RuleKey::RenderVram => "Scene larger than the graphics memory",
+        }
+    }
+}
+
+/// One telemetry advice item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TelemetryItem {
+    pub rule: RuleKey,
+    pub workload: Option<Workload>,
+    pub phase: Phase,
+    /// Time share of the item's condition in the workload's seconds (cross-workload: the highest share).
+    pub share: f64,
+    pub score: f64,
+    pub confidence: ConfidenceClass,
+    pub summary: String,
+    pub evidence: Vec<Evidence>,
+    pub missing: Vec<String>,
+    /// Free fixes, in order.
+    pub actions: Vec<String>,
+    pub purchase: Option<Purchase>,
+    pub ceiling: Option<String>,
+    /// Platform facts used, with their provenance and as-of dates.
+    pub sources: Vec<String>,
+    /// Day-0 items or telemetry rules that come first.
+    pub after: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+impl TelemetryItem {
+    /// Whether the item is advised and gives nothing to do ([`settle_steps`] shows it as information).
+    pub fn advised_without_step(&self) -> bool {
+        self.phase == Phase::Advised
+            && self.actions.is_empty()
+            && self.purchase.is_none()
+            && self.after.is_empty()
+    }
+
+    fn new(
+        rule: RuleKey,
+        workload: Option<Workload>,
+        share: f64,
+        summary: String,
+    ) -> TelemetryItem {
+        TelemetryItem {
+            rule,
+            workload,
+            phase: Phase::Advised,
+            share,
+            score: 0.0,
+            confidence: ConfidenceClass::Low,
+            summary,
+            evidence: Vec::new(),
+            missing: Vec::new(),
+            actions: Vec::new(),
+            purchase: None,
+            ceiling: None,
+            sources: Vec::new(),
+            after: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// The cost class of the item: free when it has free fixes, else its purchase's; `None` for an early
+    /// signal that has neither (its purchase waits for the evidence minimum).
+    pub fn cost(&self) -> Option<Cost> {
+        if self.actions.is_empty() {
+            self.purchase.as_ref().map(|p| p.cost)
+        } else {
+            Some(Cost::Free)
+        }
+    }
+
+    /// The ranking key of the cost: free first, items without a cost last.
+    pub fn cost_rank(&self) -> u8 {
+        self.cost().map_or(u8::MAX, |c| c as u8)
+    }
+}
+
+/// The advice of one workload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkloadSection {
+    pub workload: Workload,
+    pub sessions: usize,
+    pub seconds: u64,
+    /// The days the workload's sessions ran on (LE-27); without a stored session, the days with seconds of the
+    /// workload.
+    pub days: usize,
+    pub confidence: Option<f64>,
+    /// `None`: no workload-specific rules (MEDIA, VM, OTHER).
+    pub minimum: Option<Minimum>,
+    pub minimum_met: bool,
+    /// Shares of the workload's seconds per state (LIMITED, UNCONSTRAINED, CAPPED).
+    pub states: Vec<(State, f64)>,
+    /// Shares of the workload's seconds per dominant resource, highest first.
+    pub limiters: Vec<(ResourceRef, f64)>,
+    /// GAME: median of the sessions' fps p50 and lowest fps p1.
+    pub fps: Option<(f64, f64)>,
+    pub items: Vec<TelemetryItem>,
+}
+
+/// The telemetry advice: one section per workload with data, then the cross-workload items.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkloadAdvice {
+    pub as_of: Date,
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub versions: Vec<u32>,
+    pub sections: Vec<WorkloadSection>,
+    pub cross: Vec<TelemetryItem>,
+}
+
+/// `1 / ((1 − x) + x / k)`: the Amdahl ceiling for a component limiting a share x of the time, made k times
+/// faster (§6.3).
+pub fn amdahl(x: f64, k: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    let d = (1.0 - x) + x / k.max(1e-9);
+    if d > 0.0 { 1.0 / d } else { f64::INFINITY }
+}
+
+fn pct(x: f64) -> String {
+    format!("{:.1} %", x * 100.0)
+}
+
+fn hours(seconds: u64) -> String {
+    format!("{:.1} h", seconds as f64 / HOUR as f64)
+}
+
+/// Aggregates of one workload over the window.
+#[derive(Debug, Clone, Default)]
+struct Agg {
+    seconds: u64,
+    confidence_sum: f64,
+    confidence_n: u64,
+    states: Vec<(State, u64)>,
+    dominant: Vec<(ResourceRef, u64)>,
+    on: Vec<(ResourceRef, u64)>,
+    tags: Vec<(Tag, u64)>,
+    /// The days with seconds of the workload; after `Agg::on_session_days`, the days its sessions ran on (the
+    /// "over N days" of the shares).
+    days: BTreeSet<Date>,
+}
+
+fn add<K: PartialEq + Clone>(list: &mut Vec<(K, u64)>, key: &K, n: u64) {
+    match list.iter_mut().find(|(k, _)| k == key) {
+        Some((_, v)) => *v = v.saturating_add(n),
+        None => list.push((key.clone(), n)),
+    }
+}
+
+impl Agg {
+    /// LE-27 (BC-2641): the days the workload's sessions ran on replace the labelled days, so that a share's "over N
+    /// days" names the same days as the data period and the section next to the session count (BC-322); stray
+    /// labelled seconds of a day without a session do not add a day. Without a stored session the labelled days stay.
+    fn on_session_days(mut self, sessions: &[&SessionSummary]) -> Agg {
+        if !sessions.is_empty() {
+            self.days = super::workload_history::session_days(sessions);
+        }
+        self
+    }
+
+    /// [`Agg::on_session_days`] for an aggregate of the days without the stress-tool seconds (the cross items, H1-04):
+    /// only the session days on which the workload has seconds left, so a day whose sessions ran a stress tool only
+    /// adds no day to time that leaves it out (N4-ANL-04, BC-2641). When no session day has seconds left (every
+    /// session ran a stress tool only, or the sessions lie on other days than the seconds left), the days with seconds
+    /// left stay, as without a stored session, so that the time left is never "over 0 days" (N4-DSR-D-04).
+    fn on_clean_session_days(self, sessions: &[&SessionSummary]) -> Agg {
+        let with_seconds = self.days.clone();
+        let mut a = self.on_session_days(sessions);
+        a.days.retain(|d| with_seconds.contains(d));
+        if a.days.is_empty() {
+            a.days = with_seconds;
+        }
+        a
+    }
+
+    fn of(days: &[DayAggregate], w: Workload) -> Agg {
+        let mut a = Agg::default();
+        for d in days.iter().filter(|d| d.workload == w) {
+            a.seconds = a.seconds.saturating_add(d.seconds);
+            a.confidence_sum += d.confidence_sum;
+            a.confidence_n = a.confidence_n.saturating_add(d.confidence_n);
+            for (s, n) in &d.states {
+                add(&mut a.states, s, *n);
+            }
+            for (r, n) in &d.dominant {
+                add(&mut a.dominant, r, *n);
+            }
+            for (r, n) in &d.on {
+                add(&mut a.on, r, *n);
+            }
+            for (t, n) in &d.tags {
+                add(&mut a.tags, t, *n);
+            }
+            if d.seconds > 0 {
+                a.days.insert(d.day);
+            }
+        }
+        a
+    }
+
+    fn share(&self, n: u64) -> f64 {
+        if self.seconds == 0 {
+            0.0
+        } else {
+            (n as f64 / self.seconds as f64).clamp(0.0, 1.0)
+        }
+    }
+
+    fn state_seconds(&self, s: State) -> u64 {
+        self.states
+            .iter()
+            .filter(|(k, _)| *k == s)
+            .map(|(_, n)| *n)
+            .sum()
+    }
+
+    fn dominant_seconds(&self, f: impl Fn(&ResourceRef) -> bool) -> u64 {
+        self.dominant
+            .iter()
+            .filter(|(r, _)| f(r))
+            .fold(0u64, |a, (_, n)| a.saturating_add(*n))
+    }
+
+    fn on_seconds(&self, f: impl Fn(&ResourceRef) -> bool) -> u64 {
+        self.on
+            .iter()
+            .filter(|(r, _)| f(r))
+            .fold(0u64, |a, (_, n)| a.saturating_add(*n))
+    }
+
+    /// The ON-seconds of the busiest resource that `f` selects: a lower bound of the seconds in which any of them was
+    /// ON, for the kinds with several entities (two GPUs' VRAM ON in one second count once; N3A-F01, BC-1600). The
+    /// sum of [`Agg::on_seconds`] serves the kinds with one resource (CPU_ALL, MEM, COMMIT, MEM_BW).
+    fn on_max(&self, f: impl Fn(&ResourceRef) -> bool) -> u64 {
+        self.on
+            .iter()
+            .filter(|(r, _)| f(r))
+            .map(|(_, n)| *n)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn tag_seconds(&self, t: Tag) -> u64 {
+        self.tags
+            .iter()
+            .filter(|(k, _)| *k == t)
+            .fold(0u64, |a, (_, n)| a.saturating_add(*n))
+    }
+
+    fn confidence(&self) -> Option<f64> {
+        (self.confidence_n > 0).then(|| self.confidence_sum / self.confidence_n as f64)
+    }
+}
+
+fn kind(k: ResourceKind) -> impl Fn(&ResourceRef) -> bool {
+    move |r| r.kind == k
+}
+
+fn hdd(r: &ResourceRef) -> bool {
+    r.kind == ResourceKind::Disk && r.media == Some(Media::Hdd)
+}
+
+/// Days on which `seconds_of(day)` reached [`RECURRENCE_SECONDS`].
+fn recurrence(days: &[DayAggregate], f: impl Fn(&DayAggregate) -> u64) -> usize {
+    let set: BTreeSet<Date> = days
+        .iter()
+        .filter(|d| f(d) >= RECURRENCE_SECONDS)
+        .map(|d| d.day)
+        .collect();
+    set.len()
+}
+
+/// [`recurrence`] of the day aggregates with what of each no stress-tool check covered (in the order of `days`).
+fn recurrence_with(
+    days: &[DayAggregate],
+    unchecked: &[UncheckedDay],
+    f: impl Fn(&DayAggregate, &UncheckedDay) -> u64,
+) -> usize {
+    let set: BTreeSet<Date> = days
+        .iter()
+        .zip(unchecked)
+        .filter(|(d, u)| f(d, u) >= RECURRENCE_SECONDS)
+        .map(|(d, _)| d.day)
+        .collect();
+    set.len()
+}
+
+/// Subtracts up to `n` seconds from the ON-seconds of the resources of `k`.
+fn take_on(on: &mut [(ResourceRef, u64)], k: ResourceKind, mut n: u64) {
+    for (_, v) in on.iter_mut().filter(|(r, _)| r.kind == k) {
+        let d = n.min(*v);
+        *v = v.saturating_sub(d);
+        n = n.saturating_sub(d);
+    }
+}
+
+/// Subtracts up to `n` seconds from the seconds tagged `t`.
+fn take_tag(tags: &mut [(Tag, u64)], t: Tag, mut n: u64) {
+    for (_, v) in tags.iter_mut().filter(|(x, _)| *x == t) {
+        let d = n.min(*v);
+        *v = v.saturating_sub(d);
+        n = n.saturating_sub(d);
+    }
+}
+
+/// Seconds of a day aggregate tagged `k`.
+fn day_tag(d: &DayAggregate, k: Tag) -> u64 {
+    d.tags
+        .iter()
+        .filter(|(x, _)| *x == k)
+        .fold(0u64, |a, (_, n)| a.saturating_add(*n))
+}
+
+/// The measured power and current limits (N3C-F03, BC-1400): a second in which one holds lost its clock to that
+/// limit, not to the cooler, so it never counts as X.cooling's lost clock speed.
+pub const MEASURED_POWER_LIMITS: [Tag; 6] = [
+    Tag::PptLimit,
+    Tag::TdcLimit,
+    Tag::EdcLimit,
+    Tag::Pl1Limit,
+    Tag::Pl2Limit,
+    Tag::CurrentLimit,
+];
+
+/// The power limits of X.power (cpu-support.md §7.3): a second at one or more of them counts once (N3A-F01, BC-1600).
+pub const POWER_TAGS: [Tag; 4] = [
+    Tag::Pl1Limit,
+    Tag::Pl2Limit,
+    Tag::PptLimit,
+    Tag::ProbablePowerLimit,
+];
+
+/// A lower bound of the seconds at one or more of X.power's limits from per-tag counts: the larger of PL1 and PL2
+/// (both often hold in one second, PL1 = PL2 on Intel's default profile) plus PPT and the inferred limit, which never
+/// hold in one second with another of them (N3A-F01, BC-1600).
+pub fn power_union_bound(pl1: u64, pl2: u64, ppt: u64, probable: u64) -> u64 {
+    pl1.max(pl2).saturating_add(ppt).saturating_add(probable)
+}
+
+/// The days as X.memory, X.commit, X.cooling and X.power read them ([`cross_days`]).
+struct CrossRead {
+    days: Vec<DayAggregate>,
+    /// Per day aggregate, in the order of `days`: X.power's seconds at one or more of its limits, each second once
+    /// (N3A-F01, BC-1600).
+    power: Vec<u64>,
+    /// The stress-tool seconds left out.
+    stress: u64,
+    /// Per day aggregate, in the order of `days`: what of it no stress-tool check covered (N4-DSR-F-01).
+    unchecked: Vec<UncheckedDay>,
+}
+
+/// N4-DSR-F-01 (BC-2730): the seconds of one day aggregate that no stress-tool check covered, as the cross items
+/// count them: MEM ON and COMMIT ON, the `thermal_limit` seconds with lost clock speed that X.cooling counts, and the
+/// seconds at X.power's limits, of the hours the collector did not read; with the row's hours, to name them.
+#[derive(Debug, Clone, Copy, Default)]
+struct UncheckedDay {
+    mem: u64,
+    commit: u64,
+    lost_clock: u64,
+    power: u64,
+    row: Unchecked,
+}
+
+/// The verdict of a cross item: whether it holds (its share reaches the threshold) and whether it is met (its
+/// recurrence days).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Verdict {
+    holds: bool,
+    met: bool,
+}
+
+/// N4-DSR-F-01 (BC-2730): the seconds of a cross item that no stress-tool check covered, and in how many hours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NotChecked {
+    seconds: u64,
+    hours: usize,
+}
+
+/// The distinct hours of the day aggregates of `days` (with `unchecked` in their order) that `keep` accepts whose
+/// bits `mask` sets.
+fn unchecked_hours(
+    days: &[DayAggregate],
+    unchecked: &[UncheckedDay],
+    keep: impl Fn(&DayAggregate) -> bool,
+    mask: impl Fn(&Unchecked) -> u32,
+) -> usize {
+    let mut by_day: std::collections::BTreeMap<Date, u32> = std::collections::BTreeMap::new();
+    for (d, u) in days.iter().zip(unchecked) {
+        if keep(d) {
+            *by_day.entry(d.day).or_default() |= mask(&u.row);
+        }
+    }
+    by_day.values().map(|m| m.count_ones() as usize).sum()
+}
+
+/// N4-DSR-F-01 (BC-2730): `actual` is an item's verdict counting the seconds that no stress-tool check covered as
+/// normal use, `without` its verdict with them left out as stress-tool seconds would be. When they differ (the item
+/// holds, or is met, only with those seconds), the item does not conclude: an early signal with confidence Low and no
+/// purchase, whose evidence, missing inputs and note name the seconds and the hours (N4-F01-02: the hours only when
+/// there are some, never "0 hours"). Returns whether it did so.
+fn settle_unchecked(
+    item: &mut TelemetryItem,
+    (actual, without): (Verdict, Verdict),
+    not_checked: NotChecked,
+    (series, what): (&str, &str),
+) -> bool {
+    if not_checked.seconds == 0 || actual == without || !actual.holds {
+        return false;
+    }
+    let time = words::duration(not_checked.seconds);
+    let hours = (not_checked.hours > 0).then(|| words::count(not_checked.hours, "hour", "hours"));
+    item.evidence.push(ev(
+        series,
+        match &hours {
+            Some(h) => format!("{what} {time} in {h} not checked for a stress tool"),
+            None => format!("{what} {time} not checked for a stress tool"),
+        },
+    ));
+    item.missing.push(format!(
+        "process rows{} (not read within the bounds of one evaluation, or not readable)",
+        hours
+            .as_ref()
+            .map_or_else(String::new, |h| format!(" of {h}"))
+    ));
+    if item.purchase.take().is_some() {
+        item.notes.push(match &hours {
+            Some(h) => format!(
+                "No purchase: a stress tool may have run in the {h} not checked, and without their {time} the \
+                 evidence does not suffice."
+            ),
+            None => format!(
+                "No purchase: a stress tool may have run in the {time} not checked, and without that time the \
+                 evidence does not suffice."
+            ),
+        });
+    }
+    true
+}
+
+/// The reason of [`sure`] for an item that [`settle_unchecked`] settled: `reason` and the time not checked (its hours
+/// only when there are some, N4-F01-02).
+fn unchecked_reason(reason: &str, not_checked: NotChecked) -> String {
+    let time = words::duration(not_checked.seconds);
+    if not_checked.hours == 0 {
+        return format!("{reason}; {time} of that time was not checked for a stress tool");
+    }
+    format!(
+        "{reason}; {time} of that time lies in {} not checked for a stress tool",
+        words::count(not_checked.hours, "hour", "hours")
+    )
+}
+
+/// The days as X.memory, X.commit, X.cooling and X.power read them (H1-04, BC-990): without the seconds in which a
+/// stress tool ran (seconds, MEM, COMMIT and CPU_ALL ON-seconds, `thermal_limit` seconds, X.power's tags, N3A-F02:
+/// a stress test reaches the power limit by design), and with `thermal_limit`
+/// counting only the seconds that also had `clock_deficit` (Tctl at its limit under all-core load is designed
+/// behaviour on boosting CPUs; a lost clock is the symptom of a cooler at its limit) and no measured power or
+/// current limit ([`MEASURED_POWER_LIMITS`], N3C-F03: the collector leaves them out of the seconds it read). The
+/// hours the collector did not read count their own buckets' lost-clock seconds ([`Unchecked::lost_clock`],
+/// N4-F01-02, N4-F01R-01; a day without a row, which holds none of the scanned seconds: `min(thermal_limit,
+/// clock_deficit)` of the day), less the seconds of them that a measured limit may explain, counted once and only within those seconds (N3A-F07, BC-1600): the collector's per
+/// minute bound (`CrossDay::thermal_power_unread`), else the largest single limit of the day. X.power's seconds at a
+/// power limit count each second once: the collector's count of the seconds it read and its bound for the others,
+/// else [`power_union_bound`] of the day's tags (N3A-F01). N4-DSR-F-01 (BC-2730): with, per day aggregate, the part
+/// of those seconds that comes from hours the collector did not read ([`UncheckedDay`]).
+fn cross_days(t: &WorkloadTelemetry) -> CrossRead {
+    let mut stress = 0u64;
+    let mut power_days = Vec::with_capacity(t.days.len());
+    let mut unchecked = Vec::with_capacity(t.days.len());
+    let days = t
+        .days
+        .iter()
+        .map(|d| {
+            let mut d = d.clone();
+            let thermal = day_tag(&d, Tag::ThermalLimit);
+            let deficit = day_tag(&d, Tag::ClockDeficit);
+            let row = t
+                .cross_days
+                .iter()
+                .find(|c| c.day == d.day && c.workload == d.workload);
+            let counted = match row {
+                Some(c) => {
+                    stress = stress.saturating_add(c.stress_seconds);
+                    d.seconds = d.seconds.saturating_sub(c.stress_seconds);
+                    take_on(&mut d.on, ResourceKind::Mem, c.stress_mem_on);
+                    take_on(&mut d.on, ResourceKind::Commit, c.stress_commit_on);
+                    take_on(&mut d.on, ResourceKind::CpuAll, c.stress_cpu_on);
+                    // N3A-F02: X.power's tags lose their stress seconds as CPU_ALL ON does.
+                    for (tag, n) in POWER_TAGS.iter().zip(c.stress_power) {
+                        take_tag(&mut d.tags, *tag, n);
+                    }
+                    // N4-F01-02, N4-F01R-01 (BC-2730): the hours read count from their labels, the hours not read
+                    // from their own minute buckets; neither borrows the other's thermal-limit or deficit seconds.
+                    let counted = c.thermal_deficit.saturating_add(
+                        c.unchecked
+                            .lost_clock
+                            .saturating_sub(c.thermal_power_unread),
+                    );
+                    // N4-DSR-F-01: what is counted beyond the seconds read comes from the hours not read.
+                    let on = |k: ResourceKind, n: u64| {
+                        d.on.iter()
+                            .filter(|(r, _)| r.kind == k)
+                            .fold(0u64, |a, (_, v)| a.saturating_add(*v))
+                            .min(n)
+                    };
+                    unchecked.push(UncheckedDay {
+                        mem: on(ResourceKind::Mem, c.unchecked.mem_on),
+                        commit: on(ResourceKind::Commit, c.unchecked.commit_on),
+                        lost_clock: counted.saturating_sub(c.thermal_deficit.min(counted)),
+                        power: c.power_unread,
+                        row: c.unchecked,
+                    });
+                    counted
+                }
+                None => {
+                    unchecked.push(UncheckedDay::default());
+                    let lost = thermal.min(deficit);
+                    let largest = MEASURED_POWER_LIMITS
+                        .iter()
+                        .map(|t| day_tag(&d, *t))
+                        .max()
+                        .unwrap_or(0);
+                    lost.saturating_sub(largest.min(lost))
+                }
+            };
+            power_days.push(match row {
+                Some(c) => c.power_read.saturating_add(c.power_unread),
+                None => power_union_bound(
+                    day_tag(&d, Tag::Pl1Limit),
+                    day_tag(&d, Tag::Pl2Limit),
+                    day_tag(&d, Tag::PptLimit),
+                    day_tag(&d, Tag::ProbablePowerLimit),
+                ),
+            });
+            d.tags.retain(|(x, _)| *x != Tag::ThermalLimit);
+            if counted > 0 {
+                d.tags.push((Tag::ThermalLimit, counted));
+            }
+            d
+        })
+        .collect();
+    CrossRead {
+        days,
+        power: power_days,
+        stress,
+        unchecked,
+    }
+}
+
+/// The note of a cross item whose shares leave stress-tool seconds out.
+fn stress_note(t: &WorkloadTelemetry, seconds: u64) -> Option<String> {
+    (seconds > 0).then(|| {
+        let tools = if t.stress_tools.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", t.stress_tools.join(", "))
+        };
+        format!(
+            "{} with a stress tool running{tools} left out: a stress test is not normal use.",
+            hours(seconds)
+        )
+    })
+}
+
+/// Context shared by the rules of one evaluation.
+struct Ctx<'a> {
+    inputs: &'a WorkloadInputs<'a>,
+    today: Date,
+}
+
+impl Ctx<'_> {
+    fn sessions(&self, w: Workload) -> Vec<&SessionSummary> {
+        self.inputs
+            .telemetry
+            .sessions
+            .iter()
+            .filter(|s| s.workload == w)
+            .collect()
+    }
+
+    /// The mean S̃ of resources of `k` over their ON seconds in the sessions (DEC-99 item 5), each ON second
+    /// weighing the same; without a stored mean (sessions stored before the format freeze), the mean of the
+    /// sessions' peak S̃ over the sessions in which it reached the ON onset (a session where the resource never
+    /// limited says nothing about how hard it limits); else [`DEFAULT_SEVERITY`].
+    fn severity(&self, w: Option<Workload>, k: ResourceKind) -> f64 {
+        let sessions = || {
+            self.inputs
+                .telemetry
+                .sessions
+                .iter()
+                .filter(move |s| w.is_none_or(|w| s.workload == w))
+        };
+        let (sum, n) = sessions()
+            .flat_map(|s| s.means.iter())
+            .filter(|(r, m, n)| r.kind == k && m.is_finite() && *n > 0)
+            .fold((0.0, 0u64), |(sum, total), (_, m, n)| {
+                (
+                    sum + m.clamp(0.0, 1.0) * f64::from(*n),
+                    total.saturating_add(u64::from(*n)),
+                )
+            });
+        if n > 0 {
+            return (sum / n as f64).clamp(0.0, 1.0);
+        }
+        let peaks: Vec<f64> = sessions()
+            .filter_map(|s| {
+                s.peaks
+                    .iter()
+                    .filter(|(r, _)| r.kind == k)
+                    .map(|(_, p)| *p)
+                    .reduce(f64::max)
+            })
+            .filter(|p| p.is_finite() && *p >= DEFAULT_SEVERITY)
+            .collect();
+        if peaks.is_empty() {
+            DEFAULT_SEVERITY
+        } else {
+            (peaks.iter().sum::<f64>() / peaks.len() as f64).clamp(0.0, 1.0)
+        }
+    }
+
+    fn day0(&self, rule: RuleId) -> Option<Day0State> {
+        self.inputs
+            .day0
+            .and_then(|a| a.item(rule, Check::DayZero))
+            .map(|i| i.state)
+    }
+
+    fn inv(&self) -> Inv<'_> {
+        Inv(self.inputs.inventory)
+    }
+
+    /// The discrete GPU's inventory index, device and VRAM.
+    fn discrete_gpu(&self) -> Option<(String, Option<u64>)> {
+        let inv = self.inv();
+        let indices = inv.indices("gpu");
+        let mut best: Option<(String, Option<u64>)> = None;
+        let mut best_vram = 0u64;
+        for i in &indices {
+            let kind = inv.get(&format!("gpu.{i}.kind"));
+            let device = inv.get(&format!("gpu.{i}.device")).unwrap_or("").to_owned();
+            let vram = inv.get(&format!("gpu.{i}.vram")).and_then(value::bytes);
+            if kind == Some("discrete") {
+                return Some((device, vram));
+            }
+            if kind.is_none() && vram.unwrap_or(0) > best_vram {
+                best_vram = vram.unwrap_or(0);
+                best = Some((device, vram));
+            }
+        }
+        best
+    }
+
+    /// The valid GPU fact of the discrete GPU.
+    fn gpu_fact(&self) -> Option<&super::facts::Fact<super::facts::GpuSpec>> {
+        let (device, _) = self.discrete_gpu()?;
+        self.inputs
+            .facts
+            .gpus
+            .iter()
+            .find(|f| f.value.matches(&device) && f.valid_on(self.today))
+    }
+
+    /// Memory speed (MT/s) as configured, from the first module.
+    fn memory_speed(&self) -> Option<(String, u32)> {
+        let inv = self.inv();
+        inv.indices("memory").iter().find_map(|i| {
+            let key = format!("memory.{i}.configured_speed");
+            inv.get(&key).and_then(value::mts).map(|m| (key, m))
+        })
+    }
+}
+
+/// Fills the score and confidence of `item` and sets its phase; `cap_medium`: the limit is inferred, so the item is
+/// at most Medium and says so ([`finish_as`]).
+fn finish(
+    item: TelemetryItem,
+    severity: f64,
+    confidence: Option<f64>,
+    cap_medium: bool,
+    met: bool,
+) -> TelemetryItem {
+    finish_as(item, severity, confidence, cap_medium, cap_medium, met)
+}
+
+/// [`finish`] with the Medium cap and the "inferred" certainty sentence apart (N4-ANL-06): an item capped at Medium
+/// as every item of its workload, whose limit is read rather than inferred (VR.gpupower: the driver's power limit or
+/// the card model's prior), ends with the sentence of its class.
+fn finish_as(
+    mut item: TelemetryItem,
+    severity: f64,
+    confidence: Option<f64>,
+    cap_medium: bool,
+    inferred: bool,
+    met: bool,
+) -> TelemetryItem {
+    if let Some(p) = &mut item.purchase
+        && item.actions.is_empty()
+        && p.status == PurchaseStatus::AfterFreeFixes
+    {
+        p.status = PurchaseStatus::Advised;
+    }
+    let mut c = confidence.unwrap_or(0.0).clamp(0.0, 1.0);
+    if cap_medium {
+        c = c.min(crate::label::MEDIUM_CAP);
+    }
+    if met {
+        item.confidence = crate::label::class(c);
+    } else {
+        item.phase = Phase::EarlySignal;
+        item.confidence = ConfidenceClass::Low;
+        if item.purchase.take().is_some() {
+            item.notes
+                .push("Purchase advice waits for the evidence minimum.".to_owned());
+        }
+    }
+    // Writing rule d (advisor.md §12.7): how sure Perfy is, and why. The cross-workload items give their own
+    // reason (`sure`: the days or episodes behind them).
+    if item.workload.is_some() {
+        item.summary.push(' ');
+        item.summary
+            .push_str(words::certainty(met, inferred, item.confidence));
+    }
+    let cost = f64::from(item.cost().map_or(0, |c| c as u8));
+    item.score = item.share * severity * c / (1.0 + cost);
+    item
+}
+
+fn ev(series: &str, value: String) -> Evidence {
+    Evidence::telemetry(series, value)
+}
+
+/// The display's refresh rate (Hz), resolution and VRR state from the inventory.
+fn display(inv: Inv<'_>) -> (Option<f64>, Option<String>, Option<bool>) {
+    let mode = inv.get("display.0.mode");
+    let hz = mode.and_then(|m| {
+        m.split_whitespace()
+            .nth(1)
+            .and_then(|h| h.parse::<f64>().ok())
+            .filter(|h| h.is_finite() && *h > 0.0)
+    });
+    let res = mode
+        .and_then(|m| m.split_whitespace().next())
+        .map(str::to_owned);
+    // The collector writes the VRR range (`48-144 Hz`) when the display advertises one, else `not advertised`;
+    // the classifier's `MachineFacts` reads it the same way.
+    let vrr = inv.get("display.0.vrr").map(|v| v.trim().ends_with(" Hz"));
+    (hz, res, vrr)
+}
+
+fn display_purchase(res: Option<&str>) -> String {
+    match res {
+        Some(r) => format!("a display of ≥ 120 Hz with VRR at {r}"),
+        None => "a display of ≥ 120 Hz with VRR at the current resolution".to_owned(),
+    }
+}
+
+/// GAME.display when the median headroom `h` of the capped time gives less than [`DISPLAY_GAIN_MIN`] (SPIN-CAP,
+/// DEC-150): the graphics card is close to its own limit, so neither a higher-refresh display nor a higher frame cap
+/// would give a gain worth a step; the item says so with state ok. `rate` is the sessions' median frame rate and the
+/// display's refresh rate, when both are known.
+fn display_near_card_limit(
+    ctx: &Ctx<'_>,
+    a: &Agg,
+    capped: f64,
+    h: f64,
+    rate: Option<(f64, f64)>,
+    conf: Option<f64>,
+    met: bool,
+) -> TelemetryItem {
+    let w = Workload::Game;
+    let at = rate.map_or(String::new(), |(f, hz)| {
+        format!(", at about {f:.0} frames per second on the {hz:.0} Hz display")
+    });
+    let mut item = TelemetryItem::new(
+        RuleKey::GameDisplay,
+        Some(w),
+        capped,
+        format!(
+            "The frame rate was capped in {} of {}{at}, while the GPU was idle only about {} of each frame: the \
+             graphics card is close to its own limit, so a higher-refresh display or a higher frame cap would give \
+             less than {} more frames per second.",
+            words::pct(capped),
+            words::time_of(w, a.seconds, a.days.len()),
+            words::pct(h.clamp(0.0, 1.0)),
+            words::pct(DISPLAY_GAIN_MIN - 1.0)
+        ),
+    );
+    item.evidence.push(ev(
+        "label.state",
+        format!("frame rate capped {} of gaming time", words::pct(capped)),
+    ));
+    item.evidence.push(ev(
+        "label.headroom",
+        format!(
+            "GPU idle about {} of each frame (median of the capped time)",
+            words::pct(h)
+        ),
+    ));
+    if let Some((f, _)) = rate {
+        item.evidence.push(ev(
+            "workload_session.fps_p50",
+            format!("median {f:.0} frames per second over the sessions"),
+        ));
+    }
+    let inv = ctx.inv();
+    if let Some(m) = inv.get("display.0.mode") {
+        item.evidence.push(Evidence::inventory("display.0.mode", m));
+    }
+    item.notes.push(
+        "Nothing to change: the frame cap and the display already match what the graphics card can deliver."
+            .to_owned(),
+    );
+    let mut item = finish(
+        item,
+        ctx.severity(Some(w), ResourceKind::Gpu).max(h),
+        conf,
+        false,
+        met,
+    );
+    if item.phase == Phase::Advised {
+        item.phase = Phase::Ok;
+    }
+    item
+}
+
+/// H1-02 (BC-950, BC-991): the GAME.vram purchase from the game that needs the most GPU memory in a typical
+/// session ([`VRAM_MARGIN`] × the second-highest session peak of its main process, with at least
+/// [`VRAM_SIZING_SESSIONS`] sessions), `None` with a note when that need fits in the installed VRAM (the settings or
+/// other VRAM holders limit instead) or cannot be sized.
+fn game_vram_purchase(
+    ctx: &Ctx<'_>,
+    installed: Option<u64>,
+    item: &mut TelemetryItem,
+) -> Option<Purchase> {
+    let gib = GIB as f64;
+    let games = &ctx.inputs.telemetry.game_vram;
+    let Some(g) = games
+        .iter()
+        .filter(|g| g.peaks.n >= VRAM_SIZING_SESSIONS)
+        .max_by_key(|g| (g.peaks.typical(), std::cmp::Reverse(g.image.clone())))
+    else {
+        if games.is_empty() {
+            item.missing.push(
+                "GPU memory of the game's main process (gpu.proc.*) during gaming sessions (VRAM sizing)"
+                    .to_owned(),
+            );
+        } else {
+            item.notes.push(format!(
+                "No GPU purchase yet: a size needs at least {VRAM_SIZING_SESSIONS} sessions of the same game in \
+                 which Perfy saw its own GPU memory."
+            ));
+        }
+        return None;
+    };
+    let typical = g.peaks.typical();
+    let need = VRAM_MARGIN * typical as f64;
+    let image = sanitize_image(&g.image);
+    item.evidence.push(ev(
+        "gpu.proc.first.local",
+        format!(
+            "{image}: GPU memory {} in a typical session (second-highest of {} sessions; highest {})",
+            value::gib_text(typical),
+            g.peaks.n,
+            value::gib_text(g.peaks.highest)
+        ),
+    ));
+    let now = installed.map_or(String::new(), |v| format!("; now {}", value::gib_text(v)));
+    if let Some(v) = installed.filter(|v| need <= *v as f64) {
+        item.notes.push(format!(
+            "No GPU purchase: {image} needs about {:.1} GiB (its typical peak of {} plus 15 %), which fits in the \
+             installed {}: the graphics settings or other programs holding VRAM cause the spill.",
+            need / gib,
+            value::gib_text(typical),
+            value::gib_text(v)
+        ));
+        return None;
+    }
+    let Some(gb) = vram_class_gb(need) else {
+        item.notes.push(format!(
+            "No GPU purchase: {image} needs {:.1} GiB, more than any VRAM class; lower the texture quality.",
+            need / gib
+        ));
+        return None;
+    };
+    Some(Purchase {
+        text: format!(
+            "a GPU of the {gb} GB VRAM class: {image} needs about {:.1} GiB, its typical session peak of {} plus \
+             15 %{now}",
+            need / gib,
+            value::gib_text(typical)
+        ),
+        cost: Cost::High,
+        status: PurchaseStatus::AfterFreeFixes,
+    })
+}
+
+/// An image name from the store for an item text: printable characters, at most 64.
+fn sanitize_image(image: &str) -> String {
+    image.chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
+/// The median frame rate of the game sessions and the display's refresh rate, when the frame rate is at least
+/// [`FPS_OVER_REFRESH`] times the refresh rate (ADVICE-ACTION); `None` without either input.
+fn game_fps_over_refresh(ctx: &Ctx<'_>, w: Workload) -> Option<(f64, f64)> {
+    let mut p50: Vec<f64> = ctx
+        .sessions(w)
+        .iter()
+        .filter_map(|s| s.fps_p50)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    p50.sort_by(f64::total_cmp);
+    let fps = p50.get(p50.len() / 2).copied()?;
+    let hz = display(ctx.inv())
+        .0
+        .filter(|hz| hz.is_finite() && *hz > 0.0)?;
+    (fps >= FPS_OVER_REFRESH * hz).then_some((fps, hz))
+}
+
+/// GAME.gpu's upscaling step for the vendor of the primary GPU (PG-10, CS-C6's vendor naming): the vendor's own
+/// upscaler with FSR, which runs on any card; a generic step for another vendor or an unknown GPU.
+pub fn upscaling_step(vendor: Option<super::rules::GpuVendor>) -> &'static str {
+    use super::rules::GpuVendor;
+    match vendor {
+        Some(GpuVendor::Amd) => "Enable FSR (upscaling) in the games that support it.",
+        Some(GpuVendor::Nvidia) => "Enable DLSS or FSR (upscaling) in the games that support them.",
+        Some(GpuVendor::Intel) => "Enable XeSS or FSR (upscaling) in the games that support them.",
+        None => "Enable upscaling (FSR, DLSS or XeSS) in the games that support it.",
+    }
+}
+
+fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
+    let w = Workload::Game;
+    let conf = a.confidence();
+    let inv = ctx.inv();
+    let capped = a.share(a.state_seconds(State::Capped));
+    let headroom = ctx
+        .inputs
+        .telemetry
+        .headroom
+        .iter()
+        .find(|(x, _)| *x == w)
+        .map(|(_, h)| *h);
+    let (hz, res, vrr) = display(inv);
+    let mut display_holds = false;
+    if capped >= DISPLAY_CAPPED_SHARE {
+        match headroom {
+            Some(h) => 'display: {
+                let fast_vrr = hz.is_some_and(|hz| hz >= 120.0) && vrr == Some(true);
+                // H1-12 (BC-1014): the sessions' median frame rate against the refresh rate tells a display at its
+                // refresh from a frame cap below it.
+                let mut p50: Vec<f64> = ctx
+                    .sessions(w)
+                    .iter()
+                    .filter_map(|s| s.fps_p50)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .collect();
+                p50.sort_by(f64::total_cmp);
+                let fps = p50.get(p50.len() / 2).copied();
+                let refresh = hz.filter(|hz| hz.is_finite() && *hz > 0.0);
+                let at_refresh = fps.zip(refresh).map(|(f, hz)| f >= AT_REFRESH * hz);
+                // H1-11 (BC-1015): the GPU's idle share of a frame bounds the gain, and at most twice the frame rate
+                // is claimed (the processor's time per frame is not measured).
+                let gpu_gain = (1.0 / (1.0 - h.clamp(0.0, 0.99))).min(DISPLAY_GAIN_MAX);
+                // SPIN-CAP (DEC-150): below the minimum gain the card is close to its own limit.
+                if gpu_gain < DISPLAY_GAIN_MIN {
+                    out.push(display_near_card_limit(
+                        ctx,
+                        a,
+                        capped,
+                        h,
+                        fps.zip(refresh),
+                        conf,
+                        met,
+                    ));
+                    break 'display;
+                }
+                display_holds = true;
+                let held = match (at_refresh, fps, refresh) {
+                    (Some(true), Some(f), Some(hz)) => format!(
+                        ": the game is held at about {f:.0} frames per second by a frame cap or vsync and the {hz:.0} \
+                         Hz display, and the graphics card could deliver about {:.0} frames per second.",
+                        f * gpu_gain
+                    ),
+                    (Some(false), Some(f), Some(hz)) => format!(
+                        ": the game is held at about {f:.0} frames per second by its frame cap, below the {hz:.0} \
+                         Hz refresh of the display, so the display is not the limit; the graphics card could \
+                         deliver about {:.0} frames per second, up to the display's {hz:.0} Hz.",
+                        (f * gpu_gain).min(hz)
+                    ),
+                    _ => {
+                        ": the display refresh or a frame cap set the pace, not the GPU.".to_owned()
+                    }
+                };
+                let mut item = TelemetryItem::new(
+                    RuleKey::GameDisplay,
+                    Some(w),
+                    capped,
+                    format!(
+                        "The frame rate was capped in {} of {}, while the GPU was idle about {} of each frame{held}",
+                        words::pct(capped),
+                        words::time_of(w, a.seconds, a.days.len()),
+                        words::pct(h)
+                    ),
+                );
+                item.evidence.push(ev(
+                    "label.state",
+                    format!("frame rate capped {} of gaming time", words::pct(capped)),
+                ));
+                item.evidence.push(ev(
+                    "label.headroom",
+                    format!(
+                        "GPU idle about {} of each frame (median of the capped time)",
+                        words::pct(h)
+                    ),
+                ));
+                if let Some(f) = fps {
+                    item.evidence.push(ev(
+                        "workload_session.fps_p50",
+                        format!(
+                            "median {f:.0} frames per second over {}",
+                            words::count(p50.len(), "session", "sessions")
+                        ),
+                    ));
+                }
+                if let Some(m) = inv.get("display.0.mode") {
+                    item.evidence.push(Evidence::inventory("display.0.mode", m));
+                }
+                if let Some(v) = inv.get("display.0.vrr") {
+                    item.evidence.push(Evidence::inventory("display.0.vrr", v));
+                }
+                let no_gpu =
+                    "No GPU purchase is advised: the GPU is not what limits the frame rate.";
+                let mut at_refresh_vrr = false;
+                match (at_refresh, fps, refresh) {
+                    (Some(true), Some(f), Some(hz)) if fast_vrr => {
+                        // The recommended VRR setup: nothing to change, nothing to buy.
+                        item.notes.push(format!(
+                            "The game already runs at the display's refresh ({f:.0} frames per second on a \
+                             {hz:.0} Hz display with VRR): nothing to change."
+                        ));
+                        item.notes.push(no_gpu.to_owned());
+                        at_refresh_vrr = true;
+                    }
+                    (Some(true), _, _) => {
+                        item.purchase = Some(Purchase {
+                            text: format!(
+                                "{}; the GPU has time to spare, so a GPU purchase is not advised while this holds",
+                                display_purchase(res.as_deref())
+                            ),
+                            cost: Cost::Medium,
+                            status: PurchaseStatus::AfterFreeFixes,
+                        });
+                        item.notes.push(no_gpu.to_owned());
+                        item.notes.push(
+                            "With a higher-refresh display, raise the game's frame cap to the new refresh rate, \
+                             or turn the cap off with VRR: the cap holds the frame rate otherwise."
+                                .to_owned(),
+                        );
+                        let rate = fps.map_or(String::new(), |f| {
+                            format!(", about {:.0} instead of {f:.0}", f * gpu_gain)
+                        });
+                        item.ceiling = Some(format!(
+                            "With a higher-refresh display: {}{rate}, before the graphics card limits; the \
+                             processor may limit sooner.",
+                            words::gain(gpu_gain, gpu_gain, "frames per second")
+                        ));
+                    }
+                    (Some(false), Some(f), Some(hz)) => {
+                        item.actions.push(format!(
+                            "Raise or remove the frame cap of the game or of the graphics driver: the game ran at \
+                             a median {f:.0} frames per second on a {hz:.0} Hz display."
+                        ));
+                        item.notes.push(no_gpu.to_owned());
+                        let r = gpu_gain.min(hz / f).max(1.0);
+                        item.ceiling = Some(format!(
+                            "Without the cap: {}, up to the display's {hz:.0} Hz; the processor may limit sooner.",
+                            words::gain(r, r, "frames per second")
+                        ));
+                    }
+                    _ => {
+                        // The frame rate or the refresh rate is not known: the steps are worded as conditions.
+                        if fast_vrr {
+                            item.actions.push(
+                                "If the game or the graphics driver caps the frame rate below the display's \
+                                 refresh, raise or remove that cap."
+                                    .to_owned(),
+                            );
+                        } else {
+                            item.purchase = Some(Purchase {
+                                text: format!(
+                                    "{}; the GPU has time to spare, so a GPU purchase is not advised while this \
+                                     holds",
+                                    display_purchase(res.as_deref())
+                                ),
+                                cost: Cost::Medium,
+                                status: PurchaseStatus::AfterFreeFixes,
+                            });
+                        }
+                        item.notes.push(no_gpu.to_owned());
+                        item.ceiling = Some(format!(
+                            "Without the cap: {}, the most the GPU's idle time allows; the processor may limit \
+                             sooner.",
+                            words::gain(gpu_gain, gpu_gain, "frames per second")
+                        ));
+                    }
+                }
+                let mut item = finish(
+                    item,
+                    ctx.severity(Some(w), ResourceKind::Gpu).max(h),
+                    conf,
+                    false,
+                    met,
+                );
+                if at_refresh_vrr && item.phase == Phase::Advised {
+                    item.phase = Phase::Ok;
+                }
+                out.push(item);
+            }
+            None => {
+                let mut item = TelemetryItem::new(
+                    RuleKey::GameDisplay,
+                    Some(w),
+                    capped,
+                    format!(
+                        "The frame rate was capped in {} of {}, but how long the GPU was idle in each frame was \
+                         not measured, so Perfy cannot tell whether the display or the GPU sets the pace.",
+                        words::pct(capped),
+                        words::time_of(w, a.seconds, a.days.len())
+                    ),
+                );
+                item.evidence.push(ev(
+                    "label.state",
+                    format!("frame rate capped {} of gaming time", words::pct(capped)),
+                ));
+                item.missing
+                    .push("telemetry label.headroom (frame timing)".to_owned());
+                out.push(finish(item, DEFAULT_SEVERITY, conf, false, false));
+            }
+        }
+    }
+    let vsync = a.share(a.tag_seconds(Tag::VsyncQuantised));
+    if vsync >= VSYNC_SHARE {
+        let mut item = TelemetryItem::new(
+            RuleKey::GameVsync,
+            Some(w),
+            vsync,
+            format!(
+                "Frames missed the display refresh and waited for the next one in {} of {}: with vsync on, a \
+                 frame that is a little late is shown a whole refresh later, so the frame rate drops in steps.",
+                words::pct(vsync),
+                words::time_of(w, a.seconds, a.days.len())
+            ),
+        );
+        item.evidence.push(ev(
+            "label.tags",
+            format!(
+                "frames held to the next refresh {} of gaming time",
+                words::pct(vsync)
+            ),
+        ));
+        item.actions.push(
+            "Lower the graphics settings until frames stay within one refresh period.".to_owned(),
+        );
+        if vrr != Some(true) {
+            item.purchase = Some(Purchase {
+                text: display_purchase(res.as_deref()),
+                cost: Cost::Medium,
+                status: PurchaseStatus::AfterFreeFixes,
+            });
+        }
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::Gpu),
+            conf,
+            false,
+            met,
+        ));
+    }
+    let vram_on = a.share(a.on_max(kind(ResourceKind::Vram)));
+    let spill = a.share(a.tag_seconds(Tag::Spill));
+    if vram_on >= VRAM_SHARE && spill >= SPILL_SHARE {
+        let mut item = TelemetryItem::new(
+            RuleKey::GameVram,
+            Some(w),
+            vram_on,
+            format!(
+                "Graphics memory (VRAM) was full in {} of {}, and the game's data spilled to system memory in {}: \
+                 the GPU then waits for the slower system memory, which shows as stutter.",
+                words::pct(vram_on),
+                words::time_of(w, a.seconds, a.days.len()),
+                words::pct(spill)
+            ),
+        );
+        item.evidence.push(ev(
+            "label.role.vram",
+            format!(
+                "graphics memory full {} of gaming time",
+                words::pct(vram_on)
+            ),
+        ));
+        item.evidence.push(ev(
+            "label.tags",
+            format!(
+                "spilled to system memory {} of gaming time",
+                words::pct(spill)
+            ),
+        ));
+        // H1-10 (BC-1014): the background holders Perfy saw are named; nothing generic when it saw none.
+        let ai_images: BTreeSet<String> = ctx
+            .sessions(w)
+            .iter()
+            .flat_map(|s| s.top.iter())
+            .filter(|(img, _)| crate::workload::is_inference_runtime(img))
+            .map(|(img, _)| sanitize_image(img))
+            .collect();
+        match &ctx.inputs.telemetry.game_vram_holders {
+            Some(holders) if !holders.is_empty() => {
+                let shown: Vec<String> = holders
+                    .iter()
+                    .take(VRAM_HOLDERS_SHOWN)
+                    .map(|h| {
+                        format!(
+                            "{} (up to {})",
+                            sanitize_image(&h.image),
+                            value::gib_text(h.peak_bytes)
+                        )
+                    })
+                    .collect();
+                item.actions.push(format!(
+                    "Close the other programs that held graphics memory while you played, before starting the \
+                     game: {}.",
+                    shown.join(", ")
+                ));
+                for h in holders.iter().take(VRAM_HOLDERS_SHOWN) {
+                    item.evidence.push(ev(
+                        "gpu.proc.second.local",
+                        format!(
+                            "{} held up to {} of GPU memory in {} while you played",
+                            sanitize_image(&h.image),
+                            value::gib_text(h.peak_bytes),
+                            words::count(h.sessions as usize, "session", "sessions")
+                        ),
+                    ));
+                }
+            }
+            Some(_) => item.notes.push(
+                "No other program held 2 GiB of graphics memory or more while you played: the game itself fills it."
+                    .to_owned(),
+            ),
+            None if !ai_images.is_empty() => item.actions.push(format!(
+                "Unload the local AI models before playing ({} ran during your games): Ollama keep_alive, LM \
+                 Studio unload.",
+                ai_images.into_iter().collect::<Vec<_>>().join(", ")
+            )),
+            None => item.actions.push(
+                "Close programs that hold graphics memory before playing (a browser with many tabs, a second game \
+                 or launcher overlay, a local AI model)."
+                    .to_owned(),
+            ),
+        }
+        item.actions
+            .push("Lower the texture quality or the resolution.".to_owned());
+        let current = ctx.discrete_gpu().and_then(|(_, v)| v);
+        item.purchase = game_vram_purchase(ctx, current, &mut item);
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::Vram),
+            conf,
+            false,
+            met,
+        ));
+    }
+    let gpu = a.share(a.dominant_seconds(kind(ResourceKind::Gpu)));
+    if gpu >= GPU_SHARE && !display_holds && capped < DISPLAY_CAPPED_SHARE {
+        let mut item = TelemetryItem::new(
+            RuleKey::GameGpu,
+            Some(w),
+            gpu,
+            format!(
+                "The GPU limited the game in {} of {}, with no frame cap: it was busy all of each frame, so the \
+                 frame rate is what the GPU can draw at these settings.",
+                words::pct(gpu),
+                words::time_of(w, a.seconds, a.days.len())
+            ),
+        );
+        item.evidence.push(ev(
+            "label.role.gpu",
+            format!("GPU limited {} of gaming time", words::pct(gpu)),
+        ));
+        item.evidence.push(ev(
+            "label.state",
+            format!("frame rate capped {} of gaming time", words::pct(capped)),
+        ));
+        item.actions
+            .push(upscaling_step(super::rules::gpu_vendor(inv)).to_owned());
+        item.actions
+            .push("Lower the most expensive graphics settings.".to_owned());
+        item.purchase = Some(Purchase {
+            text: "a higher GPU tier".to_owned(),
+            cost: Cost::High,
+            status: PurchaseStatus::AfterFreeFixes,
+        });
+        item.ceiling = Some(format!(
+            "With a GPU about {GPU_TIER_SPEEDUP} times as fast: {}, since the GPU limited {} of the time and the \
+             rest does not speed up.",
+            words::gain(
+                amdahl(gpu, GPU_TIER_SPEEDUP),
+                amdahl(gpu, GPU_TIER_SPEEDUP),
+                "frames per second"
+            ),
+            words::pct(gpu)
+        ));
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::Gpu),
+            conf,
+            false,
+            met,
+        ));
+    }
+    let cpu1t = a.share(a.dominant_seconds(kind(ResourceKind::Cpu1T)));
+    if cpu1t >= CPU_1T_SHARE {
+        let mis = a.share(a.tag_seconds(Tag::X3dMisplaced));
+        let history = ctx.inputs.history;
+        let parked = history
+            .and_then(|h| h.x3d.as_ref())
+            .and_then(|p| p.parked_share().map(|s| (p.other_ccd.clone(), s)));
+        // M2: per misplaced game, over the seconds it had the foreground.
+        let games = history
+            .and_then(|h| h.game_listed.as_deref())
+            .unwrap_or(&[]);
+        let listed = listed_verdict(games);
+        let d5 = ctx.day0(RuleId::D5);
+        // H1-09 (BC-1014): the X3D steps only on a processor with V-Cache on one of two CCDs (D5 applies), or when
+        // the placement data shows such a part.
+        let x3d = matches!(
+            d5,
+            Some(Day0State::Advised | Day0State::Ok | Day0State::Watching { .. })
+        ) || parked.is_some()
+            || mis > 0.0
+            || (d5 != Some(Day0State::NotApplicable)
+                && ctx
+                    .inv()
+                    .get("cpu.name")
+                    .is_some_and(|n| n.to_ascii_uppercase().contains("X3D")));
+        let mut item = TelemetryItem::new(
+            RuleKey::GameCpu1t,
+            Some(w),
+            cpu1t,
+            format!(
+                "One CPU thread limited the game in {} of {}: the game waited for its main thread while the other \
+                 cores had time to spare.",
+                words::pct(cpu1t),
+                words::time_of(w, a.seconds, a.days.len())
+            ),
+        );
+        item.evidence.push(ev(
+            "label.role.cpu_1t",
+            format!("one thread limited {} of gaming time", words::pct(cpu1t)),
+        ));
+        if x3d {
+            item.evidence.push(ev(
+                "label.tags",
+                format!(
+                    "the game ran on the cores without V-Cache {} of gaming time",
+                    words::pct(mis)
+                ),
+            ));
+        }
+        if let Some((ccd, share)) = &parked {
+            item.evidence.push(ev(
+                "cpu.parked",
+                format!(
+                    "{ccd} parked {} of the measured gaming time",
+                    words::pct(*share)
+                ),
+            ));
+        }
+        for g in games.iter().take(GAMES_LISTED_SHOWN) {
+            item.evidence.push(ev(
+                "session.game_listed",
+                format!(
+                    "Windows listed {} as a game for {} and not for {} while it had the foreground",
+                    sanitize::text(&g.image, 64),
+                    words::duration(g.listed),
+                    words::duration(g.not_listed)
+                ),
+            ));
+        }
+        let placed = parked
+            .as_ref()
+            .filter(|(_, share)| mis == 0.0 && *share >= X3D_PARKED_SHARE);
+        if let Some((ccd, share)) = placed {
+            // The V-Cache driver parked the other CCD and no second was misplaced: nothing to do.
+            item.notes.push(format!(
+                "The V-Cache CCD ran the game: {ccd} was parked {} of the game's time.",
+                words::pct(*share)
+            ));
+        } else if !x3d {
+            item.actions.push(CPU_SETTINGS_STEP.to_owned());
+            item.notes.push(
+                "Only a CPU with faster single cores raises this limit; the graphics settings do not.".to_owned(),
+            );
+        } else if mis > 0.0 {
+            match listed {
+                Listed::No => item.actions.push(GAME_BAR_STEP.to_owned()),
+                Listed::Unknown => item.actions.push(GAME_BAR_CHECK.to_owned()),
+                Listed::Yes => {}
+            }
+            if !matches!(d5, Some(Day0State::Ok | Day0State::Watching { .. })) {
+                item.actions.push(D5_STEP.to_owned());
+            }
+            if item.actions.is_empty() {
+                item.notes.push(
+                    "Windows lists the game as a game and the X3D configuration is in place, yet the cores without \
+                     V-Cache ran the game."
+                        .to_owned(),
+                );
+            }
+        } else {
+            item.actions.push(D5_CHECK.to_owned());
+            item.actions.push(GAME_BAR_CHECK.to_owned());
+            item.notes.push(
+                "Where the game ran is not known: no V-Cache CCD in the inventory, or too few parked flags of the \
+                 CCD without V-Cache."
+                    .to_owned(),
+            );
+        }
+        if x3d && placed.is_none() {
+            // ADVICE-ACTION: whatever the placement, the settings that load the main thread are a step of their own
+            // (the X3D steps above come first).
+            item.actions.push(CPU_SETTINGS_STEP.to_owned());
+        }
+        if !x3d {
+            // CS-C5: the E-core step first on a hybrid part, the CCD-split note on two CCDs without V-Cache.
+            cpu::cpu1t_family(ctx, a, &mut item);
+        }
+        // ADVICE-ACTION: frames above the display's refresh rate are never shown and still load the main thread.
+        if placed.is_none()
+            && let Some((fps, hz)) = game_fps_over_refresh(ctx, w)
+        {
+            item.actions.push(format!(
+                "Cap the frame rate at the display's {hz:.0} Hz, in the game or in the graphics driver: the game \
+                 ran at about {fps:.0} frames per second, and the frames the display cannot show still load the \
+                 main thread."
+            ));
+        }
+        if placed.is_none() && x3d {
+            match d5 {
+                Some(Day0State::Advised) => item.after.push("D5".to_owned()),
+                Some(Day0State::InsufficientEvidence) | None => item.notes.push(
+                    "The X3D configuration check has too little evidence; the configuration is not confirmed."
+                        .to_owned(),
+                ),
+                _ => {}
+            }
+        }
+        let mut item = finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::Cpu1T),
+            conf,
+            false,
+            met,
+        );
+        if placed.is_some() && item.phase == Phase::Advised {
+            item.phase = Phase::Ok;
+        }
+        out.push(item);
+    }
+    // CS-C4: the game on the E-cores of a hybrid processor.
+    cpu::game_ecores(ctx, a, met, out);
+    // #80: the graphics card at its board power limit (information).
+    gpu::gpu_power(ctx, a, w, met, out);
+    // H1-23 (BC-1010, BC-1014): a hard disk that limits ≥ 5 % of gaming, or a minute of stutter; the step names the
+    // games and an NVMe drive only when the inventory has one.
+    let hdd_share = a.share(a.dominant_seconds(hdd));
+    let stutter_disk = a.tag_seconds(Tag::StutterDisk);
+    if hdd_share >= HDD_SHARE || stutter_disk >= STUTTER_DISK_SECONDS {
+        let names: BTreeSet<String> = a
+            .dominant
+            .iter()
+            .filter(|(r, _)| hdd(r))
+            .map(|(r, _)| r.name.clone())
+            .collect();
+        let games: BTreeSet<String> = ctx
+            .sessions(w)
+            .into_iter()
+            .filter(|s| s.limiters.iter().any(|(r, n)| hdd(r) && *n > 0))
+            .filter_map(|s| {
+                s.top
+                    .iter()
+                    .filter(|(_, v)| v.is_finite())
+                    .max_by(|x, y| x.1.total_cmp(&y.1))
+                    .map(|(i, _)| sanitize_image(i))
+            })
+            .take(GAMES_LISTED_SHOWN)
+            .collect();
+        let inv = ctx.inv();
+        let nvme = inv
+            .indices("disk")
+            .iter()
+            .any(|i| inv.get(&format!("disk.{i}.class")) == Some("nvme"));
+        let disk = if names.is_empty() {
+            "A hard disk".to_owned()
+        } else {
+            format!(
+                "The hard disk {}",
+                names.iter().cloned().collect::<Vec<_>>().join(", ")
+            )
+        };
+        let mut item = TelemetryItem::new(
+            RuleKey::GameDisk,
+            Some(w),
+            hdd_share.max(a.share(stutter_disk)),
+            format!(
+                "{disk} limited the game in {} of {}{}: the game waited for the disk.",
+                words::pct(hdd_share),
+                words::time_of(w, a.seconds, a.days.len()),
+                if stutter_disk > 0 {
+                    format!(
+                        ", with {} of stutter while it loaded data",
+                        words::duration(stutter_disk)
+                    )
+                } else {
+                    String::new()
+                }
+            ),
+        );
+        item.evidence.push(ev(
+            "label.role.disk",
+            format!("hard disk limited {} of gaming time", words::pct(hdd_share)),
+        ));
+        item.evidence.push(ev(
+            "label.tags",
+            format!(
+                "stutter while loading from the disk {} while gaming",
+                words::duration(stutter_disk)
+            ),
+        ));
+        let target = if nvme { "the NVMe drive" } else { "an SSD" };
+        item.actions.push(if games.is_empty() {
+            format!("Move the games installed on the hard disk to {target}.")
+        } else {
+            format!(
+                "Move {} to {target}.",
+                games.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        });
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::Disk),
+            conf,
+            false,
+            met,
+        ));
+    }
+}
+
+fn vr(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
+    let w = Workload::Vr;
+    let conf = a.confidence();
+    let encoder = a.share(a.tag_seconds(Tag::EncoderBound));
+    if encoder >= ENCODER_SHARE {
+        let mut item = TelemetryItem::new(
+            RuleKey::VrEncoder,
+            Some(w),
+            encoder,
+            format!(
+                "The GPU's video encoder limited VR streaming in {} of {}: the headset waited for the encoded \
+                 frames, not for the GPU's drawing.",
+                words::pct(encoder),
+                words::time_of(w, a.seconds, a.days.len())
+            ),
+        );
+        item.evidence.push(ev(
+            "label.tags",
+            format!("video encoder limited {} of VR time", words::pct(encoder)),
+        ));
+        item.actions
+            .push("Lower the Link encode resolution or bitrate, or change the codec.".to_owned());
+        item.notes.push(
+            "A faster GPU is not advised for an encoder limit: the encoder, not the drawing, sets the pace."
+                .to_owned(),
+        );
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::Gpu),
+            conf,
+            true,
+            met,
+        ));
+    }
+    let gpu = a.share(a.dominant_seconds(kind(ResourceKind::Gpu)));
+    if gpu >= GPU_SHARE {
+        let mut item = TelemetryItem::new(
+            RuleKey::VrGpu,
+            Some(w),
+            gpu,
+            format!(
+                "The GPU limited VR in {} of {}: it was busy all of each frame, so the headset's frame rate is what \
+                 the GPU can draw at this render resolution.",
+                words::pct(gpu),
+                words::time_of(w, a.seconds, a.days.len())
+            ),
+        );
+        item.evidence.push(ev(
+            "label.role.gpu",
+            format!("GPU limited {} of VR time", words::pct(gpu)),
+        ));
+        item.actions
+            .push("Lower the VR render resolution or the headset refresh rate.".to_owned());
+        if encoder < ENCODER_SHARE {
+            item.purchase = Some(Purchase {
+                text: "a higher GPU tier".to_owned(),
+                cost: Cost::High,
+                status: PurchaseStatus::AfterFreeFixes,
+            });
+            item.ceiling = Some(format!(
+                "With a GPU about {GPU_TIER_SPEEDUP} times as fast: {}, since the GPU limited {} of the time and the \
+                 rest does not speed up.",
+                words::gain(
+                    amdahl(gpu, GPU_TIER_SPEEDUP),
+                    amdahl(gpu, GPU_TIER_SPEEDUP),
+                    "frames per second in VR"
+                ),
+                words::pct(gpu)
+            ));
+        } else {
+            item.notes.push(
+                "No GPU purchase while the video encoder limits streaming (see VR streaming encoder-bound).".to_owned(),
+            );
+        }
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::Gpu),
+            conf,
+            true,
+            met,
+        ));
+    }
+    // #80: the graphics card at its board power limit (information).
+    gpu::gpu_power(ctx, a, w, met, out);
+    let air = a.tag_seconds(Tag::AirLink);
+    let net = a.share(a.on_max(kind(ResourceKind::Net)));
+    if air > 0 && net >= AIR_LINK_NET_SHARE {
+        let mut item = TelemetryItem::new(
+            RuleKey::VrAirLink,
+            Some(w),
+            net,
+            format!(
+                "The headset streamed over Wi-Fi for {} and the network limited VR in {} of {}: the headset waited \
+                 for frames sent over the radio link.",
+                words::duration(air),
+                words::pct(net),
+                words::time_of(w, a.seconds, a.days.len())
+            ),
+        );
+        item.evidence.push(ev(
+            "label.tags",
+            format!("VR streaming over Wi-Fi {} during VR", words::duration(air)),
+        ));
+        item.evidence.push(ev(
+            "label.role.net",
+            format!("network limited {} of VR time", words::pct(net)),
+        ));
+        item.actions
+            .push("Connect the PC to the router by cable, or use a 6 GHz Wi-Fi link.".to_owned());
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::Net),
+            conf,
+            true,
+            met,
+        ));
+    }
+}
+
+/// Seconds-weighted share of `image` in the CPU time of the sessions.
+fn image_share(sessions: &[&SessionSummary], image: &str) -> f64 {
+    let total: f64 = sessions.iter().map(|s| f64::from(s.seconds)).sum();
+    if total <= 0.0 {
+        return 0.0;
+    }
+    sessions
+        .iter()
+        .map(|s| {
+            f64::from(s.seconds)
+                * s.top
+                    .iter()
+                    .filter(|(i, _)| i.eq_ignore_ascii_case(image))
+                    .map(|(_, v)| *v)
+                    .sum::<f64>()
+        })
+        .sum::<f64>()
+        / total
+}
+
+/// The CPU purchase of an all-core item (BUILD.cpu, RENDER.cpu): the CPU line-up fact when it is valid, else the
+/// purchase category of the processor's family (CS-F03, N3A-F04).
+fn cpu_line_up(ctx: &Ctx<'_>, item: &mut TelemetryItem) {
+    let name = ctx.inv().get("cpu.name").unwrap_or("");
+    match ctx
+        .inputs
+        .facts
+        .cpus
+        .iter()
+        .find(|f| !f.value.cpu.is_empty() && name.contains(&f.value.cpu))
+    {
+        Some(f) if f.valid_on(ctx.today) => {
+            item.notes
+                .push(format!("{} {}", f.value.line_up, f.value.socket));
+            item.notes.push(
+                "No CPU purchase is advised: wait for the next generation on the same socket."
+                    .to_owned(),
+            );
+            item.sources
+                .push(format!("fact cpu line-up: {}", f.provenance()));
+        }
+        Some(f) => {
+            item.notes.push(format!(
+                "The CPU line-up fact expired on {}; no CPU purchase is advised from this data.",
+                f.expires()
+            ));
+        }
+        None => {
+            item.missing
+                .push("fact: CPU line-up for this CPU".to_owned());
+            // CS-F03, N3A-F04: the purchase category of the processor's family, never a model, and only when a
+            // processor with more cores fits the same socket.
+            cpu::build_purchase(ctx, item);
+        }
+    }
+}
+
+fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
+    let w = Workload::Build;
+    let conf = a.confidence();
+    let sessions = ctx.sessions(w);
+    let defender = image_share(&sessions, "MsMpEng.exe");
+    if defender >= DEFENDER_SHARE {
+        let mut item = TelemetryItem::new(
+            RuleKey::BuildDefender,
+            Some(w),
+            defender,
+            format!(
+                "Defender (MsMpEng.exe) used {} of the CPU time during {}: it scans each file the compiler reads or \
+                 writes, so the build waits for the scans.",
+                words::pct(defender),
+                words::time_of(w, a.seconds, a.days.len())
+            ),
+        );
+        item.evidence.push(ev(
+            "workload_session.top",
+            format!(
+                "MsMpEng.exe {} of CPU time over {}",
+                words::pct(defender),
+                words::count(sessions.len(), "build session", "build sessions")
+            ),
+        ));
+        item.actions.push(
+            "Put the source trees and build outputs on a Dev Drive (Defender performance mode)."
+                .to_owned(),
+        );
+        item.actions
+            .push("Or add Defender exclusions for the build output folders.".to_owned());
+        item.notes
+            .push("Perfy never advises disabling Defender: it protects the PC.".to_owned());
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::CpuAll),
+            conf,
+            false,
+            met,
+        ));
+    }
+    let cpu1t = a.share(a.dominant_seconds(kind(ResourceKind::Cpu1T)));
+    if cpu1t >= CPU_1T_SHARE {
+        let linkers: BTreeSet<String> = sessions
+            .iter()
+            .flat_map(|s| s.top.iter())
+            .filter(|(i, _)| {
+                [
+                    "link.exe",
+                    "lld-link.exe",
+                    "rust-lld.exe",
+                    "ld.lld.exe",
+                    "mold.exe",
+                ]
+                .iter()
+                .any(|l| i.eq_ignore_ascii_case(l))
+            })
+            .map(|(i, _)| i.clone())
+            .collect();
+        let mut item = TelemetryItem::new(
+            RuleKey::BuildLink,
+            Some(w),
+            cpu1t,
+            format!(
+                "One CPU thread limited compiling in {} of {}: the link step or another serial step ran on one core \
+                 while the others waited.",
+                words::pct(cpu1t),
+                words::time_of(w, a.seconds, a.days.len())
+            ),
+        );
+        item.evidence.push(ev(
+            "label.role.cpu_1t",
+            format!("one thread limited {} of compiling time", words::pct(cpu1t)),
+        ));
+        // H1-17 (BC-1014): lld is advised only when the builds do not use it already.
+        let lld: Vec<&String> = linkers
+            .iter()
+            .filter(|l| !l.eq_ignore_ascii_case("link.exe"))
+            .collect();
+        if !linkers.is_empty() {
+            item.evidence.push(ev(
+                "workload_session.top",
+                format!(
+                    "linkers among the busiest programs: {}",
+                    linkers.iter().cloned().collect::<Vec<_>>().join(", ")
+                ),
+            ));
+        }
+        if lld.is_empty() {
+            item.actions
+                .push("Link with lld-link (C/C++) or rust-lld (Rust).".to_owned());
+        } else {
+            item.notes.push(format!(
+                "The builds already link with {}: the linker is already a fast one.",
+                lld.iter()
+                    .map(|l| l.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        item.actions
+            .push("Review LTO and the number of codegen units for development builds.".to_owned());
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::Cpu1T),
+            conf,
+            false,
+            met,
+        ));
+    }
+    let cpu = a.share(a.dominant_seconds(kind(ResourceKind::CpuAll)));
+    if cpu >= BUILD_CPU_SHARE {
+        let mut item = TelemetryItem::new(
+            RuleKey::BuildCpu,
+            Some(w),
+            cpu,
+            format!(
+                "All CPU cores were busy and limited compiling in {} of {}: the build used the whole processor.",
+                words::pct(cpu),
+                words::time_of(w, a.seconds, a.days.len())
+            ),
+        );
+        item.evidence.push(ev(
+            "label.role.cpu_all",
+            format!("all cores limited {} of compiling time", words::pct(cpu)),
+        ));
+        item.actions
+            .push("Use a compiler cache (sccache) for repeated builds.".to_owned());
+        cpu_line_up(ctx, &mut item);
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::CpuAll),
+            conf,
+            false,
+            met,
+        ));
+    }
+    let vm_cap = a.tag_seconds(Tag::VmAtCap);
+    if vm_cap >= VM_AT_CAP_SECONDS {
+        let mut item = TelemetryItem::new(
+            RuleKey::BuildVmCap,
+            Some(w),
+            a.share(vm_cap),
+            format!(
+                "The WSL virtual machine reached its memory cap for {} while compiling: it then frees memory or \
+                 swaps inside the virtual machine, which slows the build.",
+                words::duration(vm_cap)
+            ),
+        );
+        item.evidence.push(ev(
+            "label.tags",
+            format!(
+                "WSL virtual machine at its memory cap {} while compiling",
+                words::duration(vm_cap)
+            ),
+        ));
+        let config = ctx.inv().get("wsl.config");
+        if let Some(c) = config {
+            item.evidence.push(Evidence::inventory("wsl.config", c));
+        }
+        // H1-07 (BC-1011): the step follows the file's state, and gives a size when the RAM is known.
+        let ram = installed_memory(ctx.inv()).map(|m| m.bytes / GIB);
+        item.actions.push(match (config, ram) {
+            (Some("absent"), Some(r)) if r >= 8 => format!(
+                "Create %USERPROFILE%\\.wslconfig with a [wsl2] section and the line memory={}GB: without the file \
+                 the cap is half of the RAM ({} GiB); this raises it and leaves a quarter of the RAM to Windows.",
+                r.saturating_mul(3) / 4,
+                r / 2
+            ),
+            (Some("absent"), _) => "Create %USERPROFILE%\\.wslconfig with a [wsl2] section and a memory line above \
+                                    half of the RAM: without the file the cap is half of the RAM."
+                .to_owned(),
+            // OEM-SR-02 (BC-2880): "Raise" only when the value shows a file; any other value (not checked, no user
+            // profile, a network profile, no value) shows neither, so the step covers both cases.
+            (Some(c), _) if wslconfig_shows_file(c) => "Raise the memory line of the [wsl2] section in \
+                %USERPROFILE%\\.wslconfig (Perfy reads only the file's hash, not its value), keeping a quarter of \
+                the RAM for Windows."
+                .to_owned(),
+            (_, Some(r)) if r >= 8 => format!(
+                "Create or edit %USERPROFILE%\\.wslconfig so that its [wsl2] section has the line memory={}GB \
+                 (Perfy did not check whether the file exists): without the file the cap is half of the RAM ({} GiB); \
+                 this raises it and leaves a quarter of the RAM to Windows.",
+                r.saturating_mul(3) / 4,
+                r / 2
+            ),
+            _ => "Create or edit %USERPROFILE%\\.wslconfig so that its [wsl2] section has a memory line above half of \
+                  the RAM (Perfy did not check whether the file exists): without the file the cap is half of the RAM; \
+                  keep a quarter of the RAM for Windows."
+                .to_owned(),
+        });
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::Commit),
+            conf,
+            false,
+            met,
+        ));
+    }
+}
+
+/// Whether a `wsl.config` value shows that a `.wslconfig` file exists: its hash, or a file Perfy found but did not
+/// read (`unreadable`, `too large`). `absent`, `not checked`, `no user profile`, `network path: not checked` and any
+/// other value do not (sensors.md, inventory keys).
+fn wslconfig_shows_file(value: &str) -> bool {
+    value.starts_with("sha256:") || value == "unreadable" || value == "too large"
+}
+
+/// The smallest VRAM class (GB) holding `bytes`, else `None` (larger than 48 GB).
+pub fn vram_class_gb(bytes: f64) -> Option<u64> {
+    VRAM_CLASSES_GB
+        .iter()
+        .copied()
+        .find(|gb| bytes <= *gb as f64 * GIB as f64)
+}
+
+fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
+    let w = Workload::Ai;
+    let conf = a.confidence();
+    let membw = a.share(a.on_seconds(kind(ResourceKind::MemBw)));
+    let vram_on = a.share(a.on_max(kind(ResourceKind::Vram)));
+    let vram_dom = a.share(a.dominant_seconds(kind(ResourceKind::Vram)));
+    let gpu = a.share(a.dominant_seconds(kind(ResourceKind::Gpu)));
+    let d2 = ctx.day0(RuleId::D2);
+    let speed = ctx.memory_speed();
+    let placement = ctx.inputs.telemetry.ai_placement;
+    let offload = a.share(a.tag_seconds(Tag::Offload));
+    let bw_vram = ctx
+        .gpu_fact()
+        .map(|f| value::vram_bandwidth(f.value.vram_bandwidth_gbps));
+    if membw >= MEM_BW_SHARE {
+        let mut item = TelemetryItem::new(
+            RuleKey::AiMemBw,
+            Some(w),
+            membw,
+            format!(
+                "System memory speed limited the local AI model in {} of {}: part of the model runs from \
+                 system memory, which is several times slower than graphics memory, so each token waits for it.",
+                words::pct(membw),
+                words::time_of(w, a.seconds, a.days.len())
+            ),
+        );
+        item.evidence.push(ev(
+            "label.role.mem_bw",
+            format!(
+                "memory speed limited {} of local AI time (inferred)",
+                words::pct(membw)
+            ),
+        ));
+        if offload > 0.0 {
+            item.evidence.push(ev(
+                "label.tags",
+                format!(
+                    "part of the model in system memory {} of local AI time",
+                    words::pct(offload)
+                ),
+            ));
+        }
+        if let Some((v, r)) = placement.and_then(|p| p.offload) {
+            item.evidence.push(ev(
+                "gpu.proc.first.local",
+                format!(
+                    "median {:.1} GB in VRAM and {:.1} GB in system memory while offloaded",
+                    v as f64 / 1e9,
+                    r as f64 / 1e9
+                ),
+            ));
+        }
+        if let Some((key, m)) = &speed {
+            item.evidence.push(Evidence::inventory(
+                key,
+                format!(
+                    "{m} MT/s: about {:.1} GB/s of dual-channel memory bandwidth",
+                    value::dram_bandwidth(*m) / 1e9
+                ),
+            ));
+        }
+        // Free fixes first (ai-inference.md §5), then EXPO (D2), then hardware.
+        item.actions.push(
+            "Use a smaller quantisation or a shorter context so that the model fits in VRAM."
+                .to_owned(),
+        );
+        match d2 {
+            Some(Day0State::Advised) => {
+                // H1-18 (BC-1011): the BIOS update is named only while it is advised.
+                item.actions.push(format!(
+                    "Then enable the memory profile ({}see Memory profile){}.",
+                    // #113 (BC-2881): no profile named when the platform does not tell it.
+                    cpu::profile_name(ctx)
+                        .map(|n| format!("{n}, "))
+                        .unwrap_or_default(),
+                    if ctx.day0(RuleId::D1) == Some(Day0State::Advised) {
+                        ", after the BIOS update"
+                    } else {
+                        ""
+                    }
+                ));
+                item.after.push("D2".to_owned());
+                item.ceiling = Some(format!(
+                    "With the memory profile (memory about {EXPO_SPEEDUP} times as fast): {}, since system memory \
+                     limited {} of the time and the rest does not speed up.",
+                    words::gain(
+                        amdahl(membw, EXPO_SPEEDUP),
+                        amdahl(membw, EXPO_SPEEDUP),
+                        "tokens per second"
+                    ),
+                    words::pct(membw)
+                ));
+            }
+            Some(Day0State::Ok) | Some(Day0State::NotApplicable) => {}
+            _ => item
+                .notes
+                .push("The Memory profile check has no conclusion yet; check it first.".to_owned()),
+        }
+        let expo = (d2 == Some(Day0State::Advised)).then_some(EXPO_SPEEDUP);
+        if let Some(text) =
+            placement_ceiling(placement, bw_vram, speed.as_ref().map(|(_, m)| *m), expo)
+        {
+            item.ceiling = Some(text);
+        }
+        // N3A-F05 (BC-1630): the card's title on this processor's family ("Memory profile (XMP)" on Intel).
+        let behind: Vec<String> = (d2 == Some(Day0State::Advised))
+            .then(|| super::family_title(RuleId::D2, ctx.inv()).to_owned())
+            .into_iter()
+            .collect();
+        item.purchase = Some(Purchase {
+            text: format!(
+                "graphics memory for the model, of the size the item Model larger than VRAM gives; {AI_GPU_CRITERION}"
+            ),
+            cost: Cost::High,
+            status: if behind.is_empty() {
+                PurchaseStatus::AfterFreeFixes
+            } else {
+                PurchaseStatus::Queued { behind }
+            },
+        });
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::MemBw),
+            conf,
+            true,
+            met,
+        ));
+    }
+    if vram_on >= MEM_BW_SHARE || vram_dom >= MEM_BW_SHARE {
+        let share = vram_on.max(vram_dom);
+        let mut item = TelemetryItem::new(
+            RuleKey::AiVram,
+            Some(w),
+            share,
+            format!(
+                "Graphics memory (VRAM) was full in {} of {}: the model or its context does not fit, so part of \
+                 it waits in the slower system memory.",
+                words::pct(share),
+                words::time_of(w, a.seconds, a.days.len())
+            ),
+        );
+        item.evidence.push(ev(
+            "label.role.vram",
+            format!(
+                "graphics memory full {} of local AI time",
+                words::pct(vram_on)
+            ),
+        ));
+        item.actions
+            .push("Use a smaller quantisation or a shorter context.".to_owned());
+        item.purchase = ai_vram_purchase(ctx, placement, &mut item);
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::Vram),
+            conf,
+            true,
+            met,
+        ));
+    }
+    if gpu >= GPU_SHARE && membw < MEM_BW_FITS && vram_on < VRAM_SHARE {
+        let mut item = TelemetryItem::new(
+            RuleKey::AiBandwidth,
+            Some(w),
+            gpu,
+            format!(
+                "The GPU limited the local AI model in {} of {} with the whole model in graphics memory: each \
+                 token reads the model from graphics memory, so its speed sets the token rate.",
+                words::pct(gpu),
+                words::time_of(w, a.seconds, a.days.len())
+            ),
+        );
+        item.evidence.push(ev(
+            "label.role.gpu",
+            format!("GPU limited {} of local AI time", words::pct(gpu)),
+        ));
+        item.evidence.push(ev(
+            "label.role.mem_bw",
+            format!(
+                "system memory speed limited {} of local AI time",
+                words::pct(membw)
+            ),
+        ));
+        let bw = ctx.gpu_fact();
+        let current = bw.map(|f| f.value.vram_bandwidth_gbps);
+        item.purchase = Some(Purchase {
+            text: match current {
+                Some(gbps) => format!(
+                    "a GPU with faster graphics memory (now {gbps} GB/s), not more of it; {AI_GPU_CRITERION}"
+                ),
+                None => {
+                    format!("a GPU with faster graphics memory, not more of it; {AI_GPU_CRITERION}")
+                }
+            },
+            cost: Cost::High,
+            status: PurchaseStatus::AfterFreeFixes,
+        });
+        item.ceiling = Some(
+            match (
+                current,
+                placement.and_then(|p| {
+                    value::token_ceiling(p.peak_bytes, 0, bw_vram?, 0.0).map(|c| (p, c))
+                }),
+            ) {
+                (Some(gbps), Some((p, c))) => format!(
+                    "At most about {c:.0} tokens per second at this GPU's {gbps} GB/s for the {:.1} GB the AI \
+                     process held (a cautious figure: its whole memory counts as the model); a GPU with faster \
+                     graphics memory raises it in proportion.",
+                    p.peak_bytes as f64 / 1e9
+                ),
+                (Some(gbps), None) => format!(
+                    "The token rate is at most this GPU's {gbps} GB/s divided by the size of the model; a GPU \
+                     with faster graphics memory raises it in proportion."
+                ),
+                (None, _) => "The token rate is at most the graphics memory speed divided by the size of the \
+                              model."
+                    .to_owned(),
+            },
+        );
+        if let Some(f) = bw {
+            item.sources
+                .push(format!("fact gpu {}: {}", f.value.name, f.provenance()));
+        } else {
+            item.missing
+                .push("fact: VRAM bandwidth of the discrete GPU".to_owned());
+        }
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::Gpu),
+            conf,
+            false,
+            met,
+        ));
+    }
+    ai_tags(ctx, a, met, out);
+}
+
+/// H1-03 (BC-950, BC-991): the AI.vram purchase, sized from the AI process's GPU memory in a typical session
+/// ([`VRAM_MARGIN`] × the second-highest session peak, at least [`VRAM_SIZING_SESSIONS`] sessions), compared with
+/// the installed VRAM; `None` with a note when the need fits (other VRAM holders or the context limit instead) or
+/// cannot be sized. A session far above the typical one is named as a one-off. Without the per-process series the
+/// adapter's dedicated memory is reported, which cannot exceed the installed VRAM: a lower bound, never a size.
+fn ai_vram_purchase(
+    ctx: &Ctx<'_>,
+    placement: Option<AiPlacement>,
+    item: &mut TelemetryItem,
+) -> Option<Purchase> {
+    let gib = GIB as f64;
+    let installed = ctx.discrete_gpu().and_then(|(_, v)| v);
+    let Some(p) = placement else {
+        let t = ctx.inputs.telemetry;
+        match t
+            .ai_vram_sessions
+            .or(t.ai_vram_peak_bytes.and_then(|b| Peaks::of(&[(t.from, b)])))
+        {
+            Some(peaks) => {
+                item.evidence.push(ev(
+                    "gpu.vram.dedicated",
+                    format!(
+                        "{} in a typical local AI session, highest {} (adapter level)",
+                        value::gib_text(peaks.typical()),
+                        value::gib_text(peaks.highest)
+                    ),
+                ));
+                item.notes.push(
+                    "No GPU size: the adapter's dedicated memory cannot exceed the installed VRAM, so it is a lower \
+                     bound of the model's need; the size needs the AI process's own GPU memory (per-process \
+                     series), which these sessions do not have."
+                        .to_owned(),
+                );
+            }
+            None => item.missing.push(
+                "telemetry gpu.vram.dedicated during local AI sessions (VRAM sizing)".to_owned(),
+            ),
+        }
+        return None;
+    };
+    let peaks = p.sessions.unwrap_or(Peaks {
+        n: 1,
+        highest: p.peak_bytes,
+        highest_at: ctx.inputs.telemetry.from,
+        second: None,
+    });
+    let typical = peaks.typical();
+    let need = VRAM_MARGIN * typical as f64;
+    item.evidence.push(ev(
+        "gpu.proc.first.local",
+        format!(
+            "{} of the AI process in VRAM and in system memory through the GPU in a typical session \
+             (second-highest of {}; highest {})",
+            value::gib_text(typical),
+            super::plural(peaks.n as usize, "session", "sessions"),
+            value::gib_text(peaks.highest)
+        ),
+    ));
+    if peaks.n < VRAM_SIZING_SESSIONS {
+        item.notes.push(format!(
+            "No GPU size yet: a size needs at least {VRAM_SIZING_SESSIONS} local AI sessions in which Perfy saw the \
+             AI process's own GPU memory ({} so far).",
+            peaks.n
+        ));
+        return None;
+    }
+    if peaks.highest as f64 > need {
+        item.notes.push(format!(
+            "The session of {} peaked at {}, above the typical {}: a one-off (a larger model tried once) does \
+             not set the size.",
+            Date::of(peaks.highest_at),
+            value::gib_text(peaks.highest),
+            value::gib_text(typical)
+        ));
+    }
+    if let Some(v) = installed.filter(|v| need <= *v as f64) {
+        item.notes.push(format!(
+            "No GPU purchase: the model needs about {:.1} GiB in a typical session (its peak of {} plus 15 %), \
+             which fits in the installed {}: other programs holding graphics memory or a growing context limit \
+             instead (see Other programs hold the VRAM the model needs, and Context growth moves the model out \
+             of VRAM).",
+            need / gib,
+            value::gib_text(typical),
+            value::gib_text(v)
+        ));
+        return None;
+    }
+    let now = installed.map_or(String::new(), |v| format!("; now {}", value::gib_text(v)));
+    Some(Purchase {
+        text: match vram_class_gb(need) {
+            Some(gb) => format!(
+                "a GPU of the {gb} GB VRAM class: the model needs about {:.1} GiB, its typical session peak of {} \
+                 plus 15 %{now}; {AI_GPU_CRITERION}",
+                need / gib,
+                value::gib_text(typical)
+            ),
+            None => format!(
+                "more than 48 GB of graphics memory (the model needs about {:.1} GiB{now}): keep part of the model \
+                 in system memory instead (see Physical memory pressure)",
+                need / gib
+            ),
+        },
+        cost: Cost::High,
+        status: PurchaseStatus::AfterFreeFixes,
+    })
+}
+
+/// The ceiling of the stored offload placement (ai-inference.md §4.4, AI-D1): now, all in VRAM and, when EXPO is
+/// advised, with EXPO; `None` without the placement or a bandwidth.
+fn placement_ceiling(
+    placement: Option<AiPlacement>,
+    bw_vram: Option<f64>,
+    mts: Option<u32>,
+    expo: Option<f64>,
+) -> Option<String> {
+    let (v, r) = placement?.offload?;
+    let bw_dram = value::dram_bandwidth(mts?);
+    let g = value::ceiling_gains(v, r, bw_vram?, bw_dram, expo.unwrap_or(1.0))?;
+    let mut text = format!(
+        "At most about {:.0} tokens per second as the model is placed now ({:.1} GB in graphics memory, {:.1} GB \
+         in system memory at {:.1} GB/s; a cautious figure: its whole memory counts as the model)",
+        g.now,
+        v as f64 / 1e9,
+        r as f64 / 1e9,
+        bw_dram / 1e9
+    );
+    if let Some(all) = g.all_in_vram {
+        text.push_str(&format!(
+            "; at most about {all:.0} with the whole model in graphics memory"
+        ));
+    }
+    if let (Some(e), Some(_)) = (g.expo, expo) {
+        text.push_str(&format!("; at most about {e:.0} with the memory profile"));
+    }
+    text.push('.');
+    Some(text)
+}
+
+/// The AI tags of ai-inference.md §4.5 with their free fixes; no purchase.
+fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
+    let w = Workload::Ai;
+    let conf = a.confidence();
+    let rules: [(RuleKey, Tag, ResourceKind, &str, &str, &str); 4] = [
+        (
+            RuleKey::AiWrongGpu,
+            Tag::WrongGpu,
+            ResourceKind::Gpu,
+            "The model ran on the integrated GPU while a discrete GPU exists",
+            "the integrated GPU shares the slower system memory, so tokens come several times slower",
+            "Select the discrete GPU in the runtime's GPU or device setting, then reload the model.",
+        ),
+        (
+            RuleKey::AiVramTaken,
+            Tag::VramTaken,
+            ResourceKind::Vram,
+            "Other programs held at least 1 GB of VRAM while part of the model was in system memory",
+            "the model would fit in the graphics memory they hold, and the part in system memory slows each token",
+            "Close the programs that hold VRAM (a browser, a game, a second model; Explain on Bottlenecks names \
+             them), or unload the other model (Ollama keep_alive, LM Studio unload), before loading the model.",
+        ),
+        (
+            RuleKey::AiKvGrowth,
+            Tag::KvGrowth,
+            ResourceKind::Vram,
+            "The model's VRAM grew during replies until part of it moved to system memory",
+            "the conversation's context grows with each reply, and the part pushed out slows each token",
+            "Use a shorter context or a smaller KV cache type (for example q8_0) so that the context stays in \
+             VRAM.",
+        ),
+        (
+            RuleKey::AiCpuSplit,
+            Tag::CpuSplit,
+            ResourceKind::MemBw,
+            "Every physical core ran the model while part of it was in system memory",
+            "the cores then wait for system memory together, and more threads do not make it faster",
+            "Fewer CPU threads may help when the part in system memory dominates: try the runtime's thread \
+             setting below the number of physical cores.",
+        ),
+    ];
+    for (rule, tag, kind, what, why, action) in rules {
+        let share = a.share(a.tag_seconds(tag));
+        if share < AI_TAG_SHARE {
+            continue;
+        }
+        let mut item = TelemetryItem::new(
+            rule,
+            Some(w),
+            share,
+            format!(
+                "{what} in {} of {}: {why}.",
+                words::pct(share),
+                words::time_of(w, a.seconds, a.days.len())
+            ),
+        );
+        item.evidence.push(ev(
+            "label.tags",
+            format!("{} {} of local AI time", tag.name(), words::pct(share)),
+        ));
+        item.actions.push(action.to_owned());
+        out.push(finish(item, ctx.severity(Some(w), kind), conf, true, met));
+    }
+}
+
+/// The share of the window's labelled seconds that `episodes` cover (the share of an episode-count rule).
+fn episode_share(episodes: &[&EpisodeSummary], aggs: &[(Workload, Agg)]) -> f64 {
+    let total = aggs
+        .iter()
+        .fold(0u64, |s, (_, a)| s.saturating_add(a.seconds));
+    let covered: i64 = episodes.iter().fold(0i64, |s, e| {
+        s.saturating_add(e.end.micros_since(e.start).max(0) / 1_000_000)
+    });
+    if total == 0 {
+        0.0
+    } else {
+        (covered as f64 / total as f64).clamp(0.0, 1.0)
+    }
+}
+
+/// Module sizes (GiB) sold for a memory type: DDR5 up to 64 GB modules, DDR4 up to 32 GB, DDR3 up to 8 GB.
+fn module_sizes(memory_type: Option<&str>) -> &'static [u64] {
+    match memory_type {
+        Some("DDR4") => &[8, 16, 32],
+        Some("DDR3") => &[4, 8],
+        _ => &[8, 16, 24, 32, 48, 64],
+    }
+}
+
+/// The installed memory from the inventory.
+struct Installed {
+    modules: u64,
+    slots: Option<u64>,
+    kind: Option<String>,
+    bytes: u64,
+}
+
+/// The installed memory: `None` without a module size.
+fn installed_memory(inv: Inv<'_>) -> Option<Installed> {
+    let indices = inv.indices("memory");
+    let sizes: Vec<u64> = indices
+        .iter()
+        .filter_map(|i| inv.get(&format!("memory.{i}.size")).and_then(value::bytes))
+        .collect();
+    if sizes.is_empty() {
+        return None;
+    }
+    Some(Installed {
+        modules: inv
+            .get("memory.count")
+            .and_then(value::count)
+            .unwrap_or(sizes.len() as u64),
+        slots: inv.get("memory.slots").and_then(value::count),
+        kind: indices
+            .iter()
+            .find_map(|i| inv.get(&format!("memory.{i}.type")))
+            .map(|t| {
+                t.chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(8)
+                    .collect()
+            }),
+        bytes: sizes.iter().fold(0u64, |a, b| a.saturating_add(*b)),
+    })
+}
+
+/// H1-01 (BC-991): the RAM kit for the measured need, `None` with a note when nothing should be bought. The need is
+/// [`MEM_MARGIN`] × the typical daily peak of memory use (commit or in use, without stress-tool minutes:
+/// [`WorkloadTelemetry::memory_need`]); the kit is the smallest two-module kit of the installed type that holds it,
+/// else the smallest four-module kit when the board has four slots; nothing when the need fits in the installed RAM,
+/// exceeds the board's maximum, or the memory is soldered (LPDDR).
+fn memory_kit(
+    ctx: &Ctx<'_>,
+    need: Option<Peaks>,
+    board_max_gb: Option<u64>,
+    item: &mut TelemetryItem,
+) -> Option<String> {
+    let Some(peaks) = need else {
+        item.missing
+            .push("daily peaks of mem.commit and mem.available (RAM sizing)".to_owned());
+        return None;
+    };
+    let gib = GIB as f64;
+    let typical = peaks.typical();
+    let need = MEM_MARGIN * typical as f64;
+    item.evidence.push(ev(
+        "mem.commit",
+        format!(
+            "typical daily peak of memory use {} ({} of {}); need {MEM_MARGIN} × {} = {:.1} GiB",
+            value::gib_text(typical),
+            if peaks.second.is_some() {
+                "second-highest"
+            } else {
+                "highest"
+            },
+            super::plural(peaks.n as usize, "day", "days"),
+            value::gib_text(typical),
+            need / gib
+        ),
+    ));
+    let Some(m) = installed_memory(ctx.inv()) else {
+        item.missing
+            .push("inventory memory.N.size (installed RAM)".to_owned());
+        return None;
+    };
+    let kind = m.kind.as_deref().unwrap_or("memory of the installed type");
+    let installed = format!(
+        "{} {kind} in {}",
+        value::gib_text(m.bytes),
+        super::plural(m.modules as usize, "module", "modules")
+    );
+    if m.kind.as_deref().is_some_and(|k| k.starts_with("LPDDR")) {
+        item.notes.push(format!(
+            "No RAM purchase: the {installed} is soldered to the board."
+        ));
+        return None;
+    }
+    if need <= m.bytes as f64 {
+        item.notes.push(format!(
+            "No RAM purchase: the need of {:.1} GiB fits in the installed {installed}; the pressure comes from \
+             programs holding memory at the same time, which the free fixes address.",
+            need / gib
+        ));
+        return None;
+    }
+    let sizes = module_sizes(m.kind.as_deref());
+    let fits = |n: u64| {
+        sizes
+            .iter()
+            .map(move |s| (n, *s))
+            .find(|(n, s)| n.saturating_mul(*s) as f64 * gib >= need)
+    };
+    let kit = fits(2).or_else(|| fits(4).filter(|_| m.slots.is_none_or(|s| s >= 4)));
+    let Some((n, size)) = kit else {
+        item.notes.push(format!(
+            "No RAM purchase: the need of {:.1} GiB is larger than any {kind} kit the board takes.",
+            need / gib
+        ));
+        return None;
+    };
+    let total = n.saturating_mul(size);
+    if let Some(max) = board_max_gb.filter(|max| total > *max) {
+        item.notes.push(format!(
+            "No RAM purchase: the need of {:.1} GiB needs {total} GB, above the board's maximum of {max} GB.",
+            need / gib
+        ));
+        return None;
+    }
+    let speed = if n == 2 {
+        "two DIMMs keep the higher official speed"
+    } else {
+        "four DIMMs run at a lower official speed"
+    };
+    let mut text = format!(
+        "a {n} × {size} GB {kind} kit ({total} GB) replacing the installed {installed} (need {:.1} GiB); {speed}",
+        need / gib
+    );
+    if let Some(max) = board_max_gb {
+        text.push_str(&format!("; the board takes at most {max} GB"));
+    }
+    Some(text)
+}
+
+/// Distinct UTC days on which the episodes started.
+fn episode_days(episodes: &[&EpisodeSummary]) -> usize {
+    let days: BTreeSet<Date> = episodes.iter().map(|e| Date::of(e.start)).collect();
+    days.len()
+}
+
+/// Appends the confidence sentence to an item's summary: its class and why ("Confidence medium: 4 episodes on 1
+/// day."), so that the class never stands without its reason.
+fn sure(item: &mut TelemetryItem, reason: &str) {
+    let _ = write!(
+        item.summary,
+        " Confidence {}: {reason}.",
+        words::confidence(item.confidence)
+    );
+}
+
+/// Cross-workload rules (§6.2): their own recurrence conditions instead of a per-workload minimum. A workload counts
+/// for the memory and commit shares only with at least [`CROSS_MIN_SECONDS`] of clean seconds (H1-05, BC-1010): a
+/// share of a 20 s workload says nothing.
+fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) {
+    let t = ctx.inputs.telemetry;
+    let mean_conf = {
+        let (s, n) = aggs.iter().fold((0.0, 0u64), |(s, n), (_, a)| {
+            (s + a.confidence_sum, n.saturating_add(a.confidence_n))
+        });
+        (n > 0).then(|| s / n as f64)
+    };
+    // H1-04: memory, commit, cooling and power read the days without the stress-tool seconds.
+    let CrossRead {
+        days: clean_days,
+        power: power_days,
+        stress,
+        unchecked,
+    } = cross_days(t);
+    let clean: Vec<(Workload, Agg)> = aggs
+        .iter()
+        .map(|(w, _)| {
+            (
+                *w,
+                Agg::of(&clean_days, *w).on_clean_session_days(&ctx.sessions(*w)),
+            )
+        })
+        .filter(|(_, a)| a.seconds >= CROSS_MIN_SECONDS)
+        .collect();
+    // N4-DSR-F-01 (BC-2730): the seconds of a workload that no stress-tool check covered.
+    let unchecked_of = |w: Workload, f: fn(&UncheckedDay) -> u64| {
+        clean_days
+            .iter()
+            .zip(&unchecked)
+            .filter(|(d, _)| d.workload == w)
+            .fold(0u64, |a, (_, u)| a.saturating_add(f(u)))
+    };
+    let in_clean = |d: &DayAggregate| clean.iter().any(|(w, _)| *w == d.workload);
+    let note = stress_note(t, stress);
+    let d4 = ctx.day0(RuleId::D4);
+    // Memory: MEM ON ≥ 5 % of a workload's time on ≥ 3 days.
+    let mem: Vec<(Workload, f64)> = clean
+        .iter()
+        .map(|(w, a)| (*w, a.share(a.on_seconds(kind(ResourceKind::Mem)))))
+        .filter(|(_, s)| *s > 0.0)
+        .collect();
+    let mem_of = |d: &DayAggregate| {
+        d.on.iter()
+            .filter(|(r, _)| r.kind == ResourceKind::Mem)
+            .fold(0u64, |a, (_, n)| a.saturating_add(*n))
+    };
+    let mem_days = recurrence(&clean_days, mem_of);
+    let top_mem = mem
+        .iter()
+        .copied()
+        .reduce(|a, b| if b.1 > a.1 { b } else { a });
+    if let Some((w, share)) = top_mem.filter(|(_, s)| *s >= MEM_SHARE) {
+        let met = mem_days >= RECURRENCE_DAYS;
+        // N4-DSR-F-01: the verdict with the MEM ON seconds not checked for a stress tool left out of both sides of
+        // the share and out of their days, as a stress tool's seconds are.
+        let without = Verdict {
+            holds: clean.iter().any(|(w, a)| {
+                let u = unchecked_of(*w, |u| u.mem);
+                let seconds = a.seconds.saturating_sub(u);
+                seconds >= CROSS_MIN_SECONDS
+                    && a.on_seconds(kind(ResourceKind::Mem)).saturating_sub(u) as f64
+                        >= MEM_SHARE * seconds as f64
+            }),
+            met: recurrence_with(&clean_days, &unchecked, |d, u| {
+                mem_of(d).saturating_sub(u.mem)
+            }) >= RECURRENCE_DAYS,
+        };
+        let mem_not_checked = NotChecked {
+            seconds: clean_days
+                .iter()
+                .zip(&unchecked)
+                .fold(0u64, |a, (_, u)| a.saturating_add(u.mem)),
+            hours: unchecked_hours(&clean_days, &unchecked, |_| true, |r| r.mem_hours),
+        };
+        let of = clean
+            .iter()
+            .find(|(x, _)| *x == w)
+            .map_or(String::new(), |(_, a)| {
+                words::time_of(w, a.seconds, a.days.len())
+            });
+        let mut item = TelemetryItem::new(
+            RuleKey::CrossMemory,
+            None,
+            share,
+            format!(
+                "Memory ran short in {} of {of}: Windows had to page or compress memory, so programs waited for \
+                 the disk.",
+                words::pct(share)
+            ),
+        );
+        for (w, s) in &mem {
+            item.evidence.push(ev(
+                "label.role.mem",
+                format!(
+                    "memory short {} of {} time",
+                    words::pct(*s),
+                    words::activity(*w)
+                ),
+            ));
+        }
+        item.evidence.push(ev(
+            "label.role.mem",
+            format!(
+                "{} with at least 10 min of it",
+                words::count(mem_days, "day", "days")
+            ),
+        ));
+        // LV-12 (BC-2883): the data period names the workload the share is of, as the finding does.
+        if let Some((_, a)) = clean.iter().find(|(x, _)| *x == w) {
+            item.evidence
+                .extend(super::workload_history::focus_period(w, a.seconds, &a.days));
+        }
+        item.actions
+            .push("Close or limit the largest memory users while the workload runs.".to_owned());
+        item.notes.extend(note.clone());
+        if d4 == Some(Day0State::Advised) {
+            item.actions.push(
+                "Apply the fixes of the Commit pressure check first: they also free memory."
+                    .to_owned(),
+            );
+            item.after.push("D4".to_owned());
+        }
+        let board_max = ctx.inv().get("board.product").and_then(|product| {
+            let id = boards::BoardId {
+                manufacturer: ctx.inv().get("board.manufacturer"),
+                product,
+                bios_version: None,
+            };
+            boards::find_memory(&ctx.inputs.facts.boards, &id)
+                .filter(|f| f.valid_on(ctx.today) && f.value.max_gib.is_some())
+        });
+        let max = board_max.and_then(|f| f.value.max_gib.map(|m| (f, m)));
+        if let Some((f, _)) = max {
+            item.sources
+                .push(format!("fact board memory: {}", f.provenance()));
+        }
+        let kit = memory_kit(
+            ctx,
+            t.memory_need,
+            max.map(|(_, m)| u64::from(m)),
+            &mut item,
+        );
+        if let Some(f) = ctx.inputs.facts.memory.iter().find(|f| {
+            f.valid_on(ctx.today)
+                && ctx
+                    .inv()
+                    .get("cpu.name")
+                    .is_some_and(|n| n.contains(&f.value.cpu))
+        }) {
+            item.notes.push(format!(
+                "Official speeds: DDR5-{} with one DIMM per channel, DDR5-{} with two.",
+                f.value.one_dimm_per_channel_mts, f.value.two_dimms_per_channel_mts
+            ));
+            item.sources
+                .push(format!("fact memory: {}", f.provenance()));
+        }
+        if let (Some((_, m)), true) = (
+            ctx.memory_speed(),
+            mem.iter().any(|(w, _)| *w == Workload::Ai),
+        ) {
+            item.ceiling = Some(format!(
+                "For a model that runs from system memory, each token reads the part of the model held there once: \
+                 at the {:.1} GB/s of {m} MT/s dual-channel memory, 10 GB in system memory allow at most about {:.0} \
+                 tokens per second.",
+                value::dram_bandwidth(m) / 1e9,
+                value::dram_bandwidth(m) / 1e10
+            ));
+        }
+        item.purchase = kit.map(|text| Purchase {
+            text,
+            cost: Cost::Medium,
+            status: if d4 == Some(Day0State::Advised) {
+                PurchaseStatus::Queued {
+                    behind: vec![super::family_title(RuleId::D4, ctx.inv()).to_owned()],
+                }
+            } else {
+                PurchaseStatus::AfterFreeFixes
+            },
+        });
+        if !met {
+            item.notes.push(format!(
+                "A RAM purchase needs memory running short on at least {RECURRENCE_DAYS} days with 10 min or more \
+                 ({mem_days} so far)."
+            ));
+        }
+        let unsure = settle_unchecked(
+            &mut item,
+            (Verdict { holds: true, met }, without),
+            mem_not_checked,
+            ("label.role.mem", "memory short"),
+        );
+        let mut item = finish(
+            item,
+            ctx.severity(None, ResourceKind::Mem),
+            mean_conf,
+            false,
+            met && !unsure,
+        );
+        let reason = if met {
+            format!(
+                "memory ran short on {} with at least 10 min",
+                words::count(mem_days, "day", "days")
+            )
+        } else {
+            format!(
+                "memory ran short on {} with at least 10 min, fewer than the {RECURRENCE_DAYS} needed",
+                words::count(mem_days, "day", "days")
+            )
+        };
+        sure(
+            &mut item,
+            &if unsure {
+                unchecked_reason(&reason, mem_not_checked)
+            } else {
+                reason
+            },
+        );
+        out.push(item);
+    }
+    // Commit only: COMMIT ON while MEM is (nearly) OFF → the pagefile (D4), never a RAM purchase.
+    let commit = clean
+        .iter()
+        .map(|(w, a)| {
+            (
+                *w,
+                a.share(a.on_seconds(kind(ResourceKind::Commit))),
+                a.share(a.on_seconds(kind(ResourceKind::Mem))),
+                a.seconds,
+                a.days.len(),
+            )
+        })
+        .filter(|(_, c, m, _, _)| *c >= COMMIT_SHARE && *m < MEM_OFF_SHARE)
+        .reduce(|a, b| if b.1 > a.1 { b } else { a });
+    if let Some((w, c, m, seconds, days)) = commit {
+        let commit_of = |d: &DayAggregate| {
+            if d.workload != w {
+                return 0;
+            }
+            d.on.iter()
+                .filter(|(r, _)| r.kind == ResourceKind::Commit)
+                .fold(0u64, |a, (_, n)| a.saturating_add(*n))
+        };
+        let commit_days = recurrence(&clean_days, commit_of);
+        let met = commit_days >= RECURRENCE_DAYS;
+        // N4-DSR-F-01: the verdict with the COMMIT ON seconds not checked for a stress tool left out, as a stress
+        // tool's seconds are.
+        let without = Verdict {
+            holds: clean.iter().any(|(x, a)| {
+                let u = unchecked_of(*x, |u| u.commit);
+                let left = a.seconds.saturating_sub(u);
+                left >= CROSS_MIN_SECONDS
+                    && a.on_seconds(kind(ResourceKind::Commit)).saturating_sub(u) as f64
+                        >= COMMIT_SHARE * left as f64
+                    && a.share(a.on_seconds(kind(ResourceKind::Mem))) < MEM_OFF_SHARE
+            }),
+            met: recurrence_with(&clean_days, &unchecked, |d, u| {
+                commit_of(d).saturating_sub(u.commit)
+            }) >= RECURRENCE_DAYS,
+        };
+        let commit_not_checked = NotChecked {
+            seconds: unchecked_of(w, |u| u.commit),
+            hours: unchecked_hours(
+                &clean_days,
+                &unchecked,
+                |d| d.workload == w,
+                |r| r.commit_hours,
+            ),
+        };
+        let mut item = TelemetryItem::new(
+            RuleKey::CrossCommit,
+            None,
+            c,
+            format!(
+                "Windows' commit limit (RAM plus the pagefile) was nearly reached in {} of {} while memory itself \
+                 {}: programs can fail to get memory or close, although the RAM is not full.",
+                words::pct(c),
+                words::time_of(w, seconds, days),
+                if m < 0.001 {
+                    "never ran short".to_owned()
+                } else {
+                    format!("ran short in only {}", words::pct(m))
+                }
+            ),
+        );
+        item.evidence.push(ev(
+            "label.role.commit",
+            format!(
+                "commit near its limit {} of {} time",
+                words::pct(c),
+                words::activity(w)
+            ),
+        ));
+        item.evidence.push(ev(
+            "label.role.mem",
+            format!(
+                "memory short {} of {} time",
+                words::pct(m),
+                words::activity(w)
+            ),
+        ));
+        // LV-12 (BC-2883): the data period names the workload the share is of, as the finding does ("12 % of 47 min
+        // of local AI use"), and the whole use after it.
+        if let Some((_, a)) = clean.iter().find(|(x, _)| *x == w) {
+            item.evidence
+                .extend(super::workload_history::focus_period(w, seconds, &a.days));
+        }
+        // H1-06 (BC-1011): the fix depends on what the Commit pressure check found over its own 7 days.
+        match d4 {
+            Some(Day0State::Advised) => {
+                item.actions.push(format!(
+                    "Apply the pagefile fix of the Commit pressure check: it sizes the pagefile from the last \
+                     {MEMORY_DAYS} days."
+                ));
+                item.after.push("D4".to_owned());
+            }
+            _ => {
+                item.actions.push(
+                    "Check that the pagefile is not turned off or capped small (System, Advanced system \
+                     settings, Performance, Virtual memory): let Windows manage it, or give it a fixed size."
+                        .to_owned(),
+                );
+                if d4 == Some(Day0State::Ok) {
+                    item.notes.push(format!(
+                        "The Commit pressure check found no recurring pressure in the last {MEMORY_DAYS} days: \
+                         this pressure is older, so it gives no pagefile size."
+                    ));
+                }
+            }
+        }
+        item.notes.push(
+            "No RAM purchase: a full commit limit with free RAM is fixed by the pagefile, not by more RAM."
+                .to_owned(),
+        );
+        item.notes.extend(note.clone());
+        let unsure = settle_unchecked(
+            &mut item,
+            (Verdict { holds: true, met }, without),
+            commit_not_checked,
+            ("label.role.commit", "commit near its limit"),
+        );
+        let mut item = finish(
+            item,
+            ctx.severity(None, ResourceKind::Commit),
+            mean_conf,
+            false,
+            met && !unsure,
+        );
+        let reason = format!(
+            "{} with at least 10 min near the limit{}",
+            words::count(commit_days, "day", "days"),
+            if met {
+                String::new()
+            } else {
+                format!(", fewer than the {RECURRENCE_DAYS} needed")
+            }
+        );
+        sure(
+            &mut item,
+            &if unsure {
+                unchecked_reason(&reason, commit_not_checked)
+            } else {
+                reason
+            },
+        );
+        out.push(item);
+    }
+    // CPU cooling: thermal_limit with clock_deficit ≥ 20 % of CPU-bound time on ≥ 3 days.
+    let (thermal, cpu_on) = clean.iter().fold((0u64, 0u64), |(t0, c0), (_, a)| {
+        (
+            t0.saturating_add(a.tag_seconds(Tag::ThermalLimit)),
+            c0.saturating_add(a.on_seconds(kind(ResourceKind::CpuAll))),
+        )
+    });
+    if cpu_on > 0 {
+        let share = thermal as f64 / cpu_on as f64;
+        let thermal_of = |d: &DayAggregate| {
+            d.tags
+                .iter()
+                .filter(|(tag, _)| *tag == Tag::ThermalLimit)
+                .fold(0u64, |a, (_, n)| a.saturating_add(*n))
+        };
+        let days = recurrence(&clean_days, thermal_of);
+        if share >= THERMAL_SHARE {
+            let met = days >= RECURRENCE_DAYS;
+            // N4-DSR-F-01: the verdict with the lost-clock seconds not checked for a stress tool left out of the
+            // share's two sides (a stress tool loads every core) and out of their days, as a stress tool's are.
+            let lost_not_checked = NotChecked {
+                seconds: clean_days
+                    .iter()
+                    .zip(&unchecked)
+                    .filter(|(d, _)| in_clean(d))
+                    .fold(0u64, |a, (_, u)| a.saturating_add(u.lost_clock)),
+                hours: unchecked_hours(&clean_days, &unchecked, in_clean, |r| r.thermal_hours),
+            };
+            let (thermal_left, cpu_on_left) = (
+                thermal.saturating_sub(lost_not_checked.seconds),
+                cpu_on.saturating_sub(lost_not_checked.seconds),
+            );
+            let without = Verdict {
+                holds: cpu_on_left > 0 && thermal_left as f64 >= THERMAL_SHARE * cpu_on_left as f64,
+                met: recurrence_with(&clean_days, &unchecked, |d, u| {
+                    thermal_of(d).saturating_sub(u.lost_clock)
+                }) >= RECURRENCE_DAYS,
+            };
+            // COOLING-REF (DEC-152): the measured clocks, when the cross scan read them.
+            let clocks = t.cooling.filter(|c| {
+                c.seconds > 0 && c.clock_mhz.is_finite() && c.reference_mhz.is_finite()
+            });
+            let learned = clocks
+                .and_then(|c| c.learned)
+                .filter(|l| l.mhz.is_finite() && l.mhz > 0.0);
+            let held = clocks.map_or_else(String::new, |c| {
+                let temp = c.temp_c.filter(|t| t.is_finite());
+                match learned {
+                    // DEC-152: the learned cool-start clock when it is above the runs' own first seconds.
+                    // N3C-F12: a 90th percentile is what it reaches, not what it usually runs at.
+                    Some(l) if l.mhz > c.reference_mhz => {
+                        let held = temp.map_or_else(
+                            || "at the temperature limit it ran at".to_owned(),
+                            |t| format!("held at {t:.0} °C, it ran at"),
+                        );
+                        format!(
+                            " From a cool start it reaches about {} (the 90th percentile of {} all-core runs that \
+                             started cool over {}); {held} {}.",
+                            ghz(l.mhz),
+                            l.starts,
+                            words::count(l.days as usize, "day", "days"),
+                            ghz(c.clock_mhz)
+                        )
+                    }
+                    _ => {
+                        let at = temp.map_or_else(String::new, |t| format!(" {t:.0} °C at"));
+                        format!(
+                            " At the limit it held{at} {}, against {} in the first seconds of the same all-core \
+                             runs.",
+                            ghz(c.clock_mhz),
+                            ghz(c.reference_mhz)
+                        )
+                    }
+                }
+            });
+            let mut item = TelemetryItem::new(
+                RuleKey::CrossCooling,
+                None,
+                share.min(1.0),
+                format!(
+                    "The CPU reached its temperature limit and lost clock speed in {} of the {} during which all \
+                     its cores were busy: the cooler could not remove the heat fast enough.{held}",
+                    words::pct(share.min(1.0)),
+                    words::duration(cpu_on)
+                ),
+            );
+            if let Some(c) = clocks {
+                let temp = c
+                    .temp_c
+                    .filter(|t| t.is_finite())
+                    .map_or_else(String::new, |t| format!(", package temperature {t:.0} °C"));
+                item.evidence.push(ev(
+                    "cpu.freq.actual",
+                    format!(
+                        "median {} over {} at the temperature limit with lost clock speed{temp}; {} in the first \
+                         10 s of the same all-core runs",
+                        ghz(c.clock_mhz),
+                        words::duration(c.seconds),
+                        ghz(c.reference_mhz)
+                    ),
+                ));
+                if let Some(l) = learned {
+                    item.evidence.push(ev(
+                        "cpu.freq.actual",
+                        format!(
+                            "cool-start clock {}: the 90th percentile of the first-10-s clocks of {} all-core runs \
+                             that started at least 15 °C below the temperature limit, over {}",
+                            ghz(l.mhz),
+                            l.starts,
+                            words::count(l.days as usize, "day", "days")
+                        ),
+                    ));
+                }
+            }
+            item.evidence.push(ev(
+                "label.tags",
+                format!(
+                    "at the temperature limit with lost clock speed {} of {} with all cores busy",
+                    words::duration(thermal),
+                    words::duration(cpu_on)
+                ),
+            ));
+            item.notes.push(
+                "Only seconds with a clock deficit count: a CPU at its temperature limit under all-core load is \
+                 normal on CPUs that boost to it."
+                    .to_owned(),
+            );
+            item.notes.push(
+                if learned.is_some() {
+                    "The lost clock speed is measured against the first 10 s of each all-core run, or against the \
+                     clock of the runs that started cool when it is higher."
+                } else {
+                    "The lost clock speed is measured against the first 10 s of each all-core run: a run that starts \
+                     with the CPU already hot shows a smaller loss."
+                }
+                .to_owned(),
+            );
+            item.notes.extend(cpu::cooling_notes(ctx));
+            item.notes.extend(note.clone());
+            item.actions
+                .push("Check the cooler mounting and the thermal paste.".to_owned());
+            item.actions
+                .push("Check the fan curves and the case airflow.".to_owned());
+            item.purchase = Some(Purchase {
+                text: "a cooler of a higher heat-dissipation class".to_owned(),
+                cost: Cost::Medium,
+                status: PurchaseStatus::AfterFreeFixes,
+            });
+            let unsure = settle_unchecked(
+                &mut item,
+                (Verdict { holds: true, met }, without),
+                lost_not_checked,
+                (
+                    "label.tags",
+                    "at the temperature limit with lost clock speed",
+                ),
+            );
+            let mut item = finish(
+                item,
+                ctx.severity(None, ResourceKind::CpuAll),
+                mean_conf,
+                false,
+                met && !unsure,
+            );
+            let reason = format!(
+                "{} with at least 10 min at the limit{}",
+                words::count(days, "day", "days"),
+                if met {
+                    String::new()
+                } else {
+                    format!(", fewer than the {RECURRENCE_DAYS} needed")
+                }
+            );
+            sure(
+                &mut item,
+                &if unsure {
+                    unchecked_reason(&reason, lost_not_checked)
+                } else {
+                    reason
+                },
+            );
+            out.push(item);
+        }
+    }
+    // CS-C5: a power limit set the all-core clock; the board slowed the processor.
+    cpu::cross_power(
+        ctx,
+        &clean,
+        (&clean_days, &power_days, &unchecked),
+        mean_conf,
+        note.as_ref(),
+        out,
+    );
+    cpu::cross_vrm(ctx, aggs, mean_conf, out);
+    // NVMe thermal: ≥ 3 NVMe episodes tagged nvme_thermal, on ≥ 2 days for normal advice (H1-05).
+    let nvme: Vec<&EpisodeSummary> = t
+        .episodes
+        .iter()
+        .filter(|e| e.resource.kind == ResourceKind::Disk && e.tags.contains(Tag::NvmeThermal))
+        .collect();
+    if nvme.len() >= NVME_THERMAL_EPISODES {
+        let names: BTreeSet<&str> = nvme.iter().map(|e| e.resource.name.as_str()).collect();
+        let days = episode_days(&nvme);
+        let met = days >= EPISODE_DAYS;
+        let mut item = TelemetryItem::new(
+            RuleKey::CrossNvme,
+            None,
+            episode_share(&nvme, aggs),
+            format!(
+                "The NVMe drive {} slowed itself down to cool {}: reads and writes ran slower until it cooled.",
+                names.into_iter().collect::<Vec<_>>().join(", "),
+                words::count(nvme.len(), "time", "times")
+            ),
+        );
+        item.evidence.push(ev(
+            "episode.tags",
+            format!(
+                "thermal throttling in {} on {}",
+                words::count(nvme.len(), "disk episode", "disk episodes"),
+                words::count(days, "day", "days")
+            ),
+        ));
+        item.actions
+            .push("Check the M.2 heatsink, its thermal pad and the airflow over it.".to_owned());
+        let mut item = finish(
+            item,
+            ctx.severity(None, ResourceKind::Disk),
+            mean_conf,
+            false,
+            met,
+        );
+        let reason = format!(
+            "{} on {}{}",
+            words::count(nvme.len(), "episode", "episodes"),
+            words::count(days, "day", "days"),
+            if met {
+                String::new()
+            } else {
+                format!(", fewer than the {EPISODE_DAYS} days needed")
+            }
+        );
+        sure(&mut item, &reason);
+        out.push(item);
+    }
+    // Hard disk write cliff: ≥ 2 smr_cliff episodes (H1-20); "SMR" only when the facts file says the model is.
+    let smr: Vec<&EpisodeSummary> = t
+        .episodes
+        .iter()
+        .filter(|e| e.resource.kind == ResourceKind::Disk && e.tags.contains(Tag::SmrCliff))
+        .collect();
+    if smr.len() >= HDD_CLIFF_EPISODES {
+        let names: BTreeSet<&str> = smr.iter().map(|e| e.resource.name.as_str()).collect();
+        let days = episode_days(&smr);
+        let met = days >= EPISODE_DAYS;
+        let fact = ctx
+            .inputs
+            .facts
+            .smr
+            .iter()
+            .find(|f| f.valid_on(ctx.today) && names.iter().any(|n| f.value.matches(n)));
+        let why = if fact.is_some() {
+            "it is an SMR (shingled) disk, which slows down sharply once its write cache is full"
+        } else {
+            "a hard disk slows down like this when its write cache fills or other reads compete"
+        };
+        let mut item = TelemetryItem::new(
+            RuleKey::CrossHdd,
+            None,
+            episode_share(&smr, aggs),
+            format!(
+                "Long writes to the hard disk {} slowed down sharply {}: {why}.",
+                names.iter().copied().collect::<Vec<_>>().join(", "),
+                words::count(smr.len(), "time", "times")
+            ),
+        );
+        item.evidence.push(ev(
+            "episode.tags",
+            format!(
+                "write throughput collapse in {} on {}",
+                words::count(smr.len(), "disk episode", "disk episodes"),
+                words::count(days, "day", "days")
+            ),
+        ));
+        item.actions
+            .push("Move data that is written often or in long runs to an SSD.".to_owned());
+        item.purchase = Some(Purchase {
+            text: if fact.is_some() {
+                "an SSD, or a CMR hard disk, for data written in long runs".to_owned()
+            } else {
+                "an SSD for data written in long runs".to_owned()
+            },
+            cost: Cost::Medium,
+            status: PurchaseStatus::AfterFreeFixes,
+        });
+        if let Some(f) = fact {
+            if let Some(tb) = f.value.rated_tb_per_year {
+                item.notes.push(format!(
+                    "Compare the yearly writes with the rated workload of {tb} TB per year."
+                ));
+            }
+            item.sources
+                .push(format!("fact SMR drive: {}", f.provenance()));
+        } else {
+            item.notes.push(
+                "Whether the disk records with SMR is not in the facts file, so the cause is not named.".to_owned(),
+            );
+        }
+        item.missing.push(
+            "how busy the hard disk was during interactive use (the agent does not report it yet)"
+                .to_owned(),
+        );
+        let mut item = finish(
+            item,
+            ctx.severity(None, ResourceKind::Disk),
+            mean_conf,
+            false,
+            met,
+        );
+        let reason = format!(
+            "{} on {}{}",
+            words::count(smr.len(), "episode", "episodes"),
+            words::count(days, "day", "days"),
+            if met {
+                String::new()
+            } else {
+                format!(", fewer than the {EPISODE_DAYS} days needed")
+            }
+        );
+        sure(&mut item, &reason);
+        out.push(item);
+    }
+    // Network (H1-21): only a Wi-Fi link that was weak at least 3 times gives an item (a wired link, D7); a slow
+    // Internet connection alone gives none, and is told only next to the Wi-Fi item.
+    let net = |tag: Tag| -> Vec<&EpisodeSummary> {
+        t.episodes
+            .iter()
+            .filter(|e| e.resource.kind == ResourceKind::Net && e.tags.contains(tag))
+            .collect()
+    };
+    let (degraded_eps, wan_eps) = (net(Tag::WifiDegraded), net(Tag::WanBound));
+    let (degraded, wan) = (degraded_eps.len(), wan_eps.len());
+    if degraded >= WIFI_DEGRADED_EPISODES {
+        let days = episode_days(&degraded_eps);
+        let met = days >= EPISODE_DAYS;
+        let mut item = TelemetryItem::new(
+            RuleKey::CrossNetwork,
+            None,
+            episode_share(&degraded_eps, aggs),
+            format!(
+                "The Wi-Fi link was weak {} (a low signal, or a link speed under half its usual value) while the \
+                 network limited the PC: transfers waited for the radio link.",
+                words::count(degraded, "time", "times")
+            ),
+        );
+        item.evidence.push(ev(
+            "episode.tags",
+            format!(
+                "weak Wi-Fi in {} on {}",
+                words::count(degraded, "network episode", "network episodes"),
+                words::count(days, "day", "days")
+            ),
+        ));
+        item.actions.push(
+            "Use a wired Ethernet link to the router for the affected workloads (see Network link).".to_owned(),
+        );
+        item.after.push("D7".to_owned());
+        if wan > 0 {
+            item.evidence.push(ev(
+                "episode.tags",
+                format!(
+                    "Internet connection at its rate in {}",
+                    words::count(wan, "network episode", "network episodes")
+                ),
+            ));
+            item.notes.push(format!(
+                "The Internet connection itself was the limit {}: a cable does not raise that.",
+                words::count(wan, "time", "times")
+            ));
+        }
+        let mut item = finish(
+            item,
+            ctx.severity(None, ResourceKind::Net),
+            mean_conf,
+            false,
+            met,
+        );
+        let reason = format!(
+            "{} on {}{}",
+            words::count(degraded, "episode", "episodes"),
+            words::count(days, "day", "days"),
+            if met {
+                String::new()
+            } else {
+                format!(", fewer than the {EPISODE_DAYS} days needed")
+            }
+        );
+        sure(&mut item, &reason);
+        out.push(item);
+    }
+}
+
+// Order of presentation: free fixes before purchases, then score (highest first), then rule.
+/// ADVICE-ACTION: an advised item with no free fix, no purchase and no item whose steps come first is an
+/// observation, not advice: it is shown as information (`ok`) with its finding kept.
+fn settle_steps(items: &mut [TelemetryItem]) {
+    for i in items {
+        if i.advised_without_step() {
+            i.phase = Phase::Ok;
+            i.notes.push(super::NO_STEP_NOTE.to_owned());
+        }
+    }
+}
+
+fn rank(items: &mut [TelemetryItem]) {
+    items.sort_by(|a, b| {
+        a.cost_rank()
+            .cmp(&b.cost_rank())
+            .then(b.score.total_cmp(&a.score))
+            .then(a.rule.cmp(&b.rule))
+    });
+}
+
+/// Evaluates the telemetry rules; deterministic and free of side effects.
+pub fn evaluate(inputs: &WorkloadInputs<'_>) -> WorkloadAdvice {
+    let ctx = Ctx {
+        inputs,
+        today: Date::of(inputs.now),
+    };
+    let t = inputs.telemetry;
+    let mut aggs: Vec<(Workload, Agg)> = Vec::new();
+    let mut sections = Vec::new();
+    for &w in Workload::all() {
+        let sessions = ctx.sessions(w);
+        let a = Agg::of(&t.days, w).on_session_days(&sessions);
+        if a.seconds == 0 && sessions.is_empty() {
+            continue;
+        }
+        let minimum = Minimum::of(w);
+        let session_seconds: u64 = sessions
+            .iter()
+            .fold(0u64, |s, x| s.saturating_add(u64::from(x.seconds)));
+        let seconds = a.seconds.max(session_seconds);
+        let met = minimum.is_some_and(|m| m.met(sessions.len(), seconds));
+        let mut items = Vec::new();
+        match w {
+            Workload::Game => game(&ctx, &a, met, &mut items),
+            Workload::Vr => vr(&ctx, &a, met, &mut items),
+            Workload::Build => build(&ctx, &a, met, &mut items),
+            Workload::Ai => ai(&ctx, &a, met, &mut items),
+            Workload::Render => render::render(&ctx, &a, met, &mut items),
+            Workload::Vm | Workload::Media | Workload::Other => {}
+        }
+        settle_steps(&mut items);
+        rank(&mut items);
+        super::workload_history::annotate(
+            &mut items,
+            w,
+            &t.days,
+            &t.headroom_days,
+            &sessions,
+            seconds,
+            inputs.history,
+        );
+        let mut states: Vec<(State, f64)> = [State::Limited, State::Unconstrained, State::Capped]
+            .into_iter()
+            .map(|s| (s, a.share(a.state_seconds(s))))
+            .filter(|(_, x)| *x > 0.0)
+            .collect();
+        states.sort_by(|x, y| y.1.total_cmp(&x.1));
+        let mut limiters: Vec<(ResourceRef, f64)> = a
+            .dominant
+            .iter()
+            .map(|(r, n)| (r.clone(), a.share(*n)))
+            .collect();
+        limiters.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
+        let fps = (w == Workload::Game)
+            .then(|| {
+                let mut p50: Vec<f64> = sessions.iter().filter_map(|s| s.fps_p50).collect();
+                let p1 = sessions.iter().filter_map(|s| s.fps_p1).reduce(f64::min)?;
+                p50.sort_by(f64::total_cmp);
+                let mid = p50.get(p50.len() / 2).copied()?;
+                Some((mid, p1))
+            })
+            .flatten();
+        sections.push(WorkloadSection {
+            workload: w,
+            sessions: sessions.len(),
+            seconds,
+            // LE-27 (BC-2641): the days its sessions ran on, next to the session count.
+            days: a.days.len(),
+            confidence: a.confidence(),
+            minimum,
+            minimum_met: met,
+            states,
+            limiters,
+            fps,
+            items,
+        });
+        aggs.push((w, a));
+    }
+    let mut cross_items = Vec::new();
+    cross(&ctx, &aggs, &mut cross_items);
+    settle_steps(&mut cross_items);
+    rank(&mut cross_items);
+    super::workload_history::annotate_cross(&mut cross_items, &t.days);
+    let mut versions = t.versions.clone();
+    versions.sort_unstable();
+    versions.dedup();
+    WorkloadAdvice {
+        as_of: ctx.today,
+        from: t.from,
+        to: t.to,
+        versions,
+        sections,
+        cross: cross_items,
+    }
+}
+
+impl Phase {
+    pub fn text(self) -> &'static str {
+        match self {
+            Phase::Advised => "advised",
+            Phase::Ok => "ok",
+            Phase::EarlySignal => "early signal",
+        }
+    }
+}
+
+impl PurchaseStatus {
+    pub fn text(&self) -> String {
+        match self {
+            PurchaseStatus::Queued { behind } => format!("queued behind {}", behind.join(", ")),
+            PurchaseStatus::AfterFreeFixes => {
+                "only if the limit remains after the free fixes".to_owned()
+            }
+            PurchaseStatus::Advised => "advised".to_owned(),
+        }
+    }
+}
+
+/// The resource label as rendered (`GPU 1002:7550`).
+pub fn resource_text(r: &ResourceRef) -> String {
+    if r.name.is_empty() {
+        r.kind.name().to_owned()
+    } else {
+        format!("{} {}", r.kind.name(), r.name)
+    }
+}
+
+fn render_item(out: &mut String, item: &TelemetryItem) {
+    let s = |t: &str| sanitize::text(t, MAX_TEXT);
+    let _ = writeln!(
+        out,
+        "  {} {}: {} (cost {}, score {:.3}, confidence {:?})",
+        item.rule.id(),
+        item.rule.title(),
+        item.phase.text(),
+        item.cost().map_or("-", Cost::text),
+        item.score,
+        item.confidence
+    );
+    let _ = writeln!(out, "    {}", s(&item.summary));
+    if !item.evidence.is_empty() {
+        out.push_str("    Evidence:\n");
+        for e in &item.evidence {
+            let _ = writeln!(out, "      - {}: {}", s(&e.source.text()), s(&e.value));
+        }
+    }
+    if !item.missing.is_empty() {
+        out.push_str("    Missing:\n");
+        for m in &item.missing {
+            let _ = writeln!(out, "      - {}", s(m));
+        }
+    }
+    if !item.after.is_empty() {
+        let _ = writeln!(out, "    After: {}", s(&item.after.join(", ")));
+    }
+    if !item.actions.is_empty() {
+        out.push_str("    Free fixes:\n");
+        for (n, a) in item.actions.iter().enumerate() {
+            let _ = writeln!(out, "      {}. {}", n.saturating_add(1), s(a));
+        }
+    }
+    if let Some(p) = &item.purchase {
+        let _ = writeln!(
+            out,
+            "    Purchase ({}, cost {}): {}",
+            p.status.text(),
+            p.cost.text(),
+            s(&p.text)
+        );
+    }
+    if let Some(c) = &item.ceiling {
+        let _ = writeln!(out, "    Ceiling: {}", s(c));
+    }
+    if !item.sources.is_empty() {
+        out.push_str("    Sources:\n");
+        for x in &item.sources {
+            let _ = writeln!(out, "      - {}", s(x));
+        }
+    }
+    if !item.notes.is_empty() {
+        out.push_str("    Notes:\n");
+        for n in &item.notes {
+            let _ = writeln!(out, "      - {}", s(n));
+        }
+    }
+}
+
+impl TelemetryItem {
+    /// The texts of the item the user reads on its card (advisor.md §12.7): the title, the summary, the data
+    /// period, the steps, the purchase with the titles it is queued behind (N3A-F05), the ceiling and the notes. The
+    /// evidence, missing-input and source lists are the technical detail and may name series and keys.
+    pub fn user_texts(&self) -> Vec<&str> {
+        let period = super::workload_history::DATA_PERIOD;
+        let mut out = vec![self.rule.title(), self.summary.as_str()];
+        out.extend(
+            self.evidence
+                .iter()
+                .filter(|e| matches!(&e.source, super::Source::Telemetry(s) if s == period))
+                .map(|e| e.value.as_str()),
+        );
+        out.extend(self.actions.iter().map(String::as_str));
+        if let Some(p) = &self.purchase {
+            out.push(p.text.as_str());
+            if let PurchaseStatus::Queued { behind } = &p.status {
+                out.extend(behind.iter().map(String::as_str));
+            }
+        }
+        out.extend(self.ceiling.as_deref());
+        out.extend(self.notes.iter().map(String::as_str));
+        out
+    }
+}
+
+impl WorkloadAdvice {
+    /// The rule ids of the items that are advised and offer no step ([`TelemetryItem::advised_without_step`]);
+    /// always empty after [`evaluate`].
+    pub fn without_step(&self) -> Vec<String> {
+        self.sections
+            .iter()
+            .flat_map(|s| s.items.iter())
+            .chain(self.cross.iter())
+            .filter(|i| i.advised_without_step())
+            .map(|i| i.rule.id().to_owned())
+            .collect()
+    }
+
+    /// What [`words::problems`] finds in the texts of every item ([`TelemetryItem::user_texts`]), one line per
+    /// problem: "GAME.vram: code ON in \"...\"". Empty when every text is plain language.
+    pub fn wording_problems(&self) -> Vec<String> {
+        let items = self
+            .sections
+            .iter()
+            .flat_map(|s| s.items.iter())
+            .chain(self.cross.iter());
+        let mut out = Vec::new();
+        for item in items {
+            for text in item.user_texts() {
+                for p in words::problems(text) {
+                    out.push(format!("{}: {p} in {text:?}", item.rule.id()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Plain text for the terminal and goldens; every string is sanitised.
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "Telemetry advice as of {}; data {} to {}; classifier version {}",
+            self.as_of,
+            utc_text(self.from),
+            utc_text(self.to),
+            if self.versions.is_empty() {
+                "none".to_owned()
+            } else {
+                self.versions
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        );
+        out.push_str(
+            "Per workload: free fixes first (by score), then purchases; purchases only once the evidence minimum is \
+             met.\n",
+        );
+        if self.sections.is_empty() {
+            out.push_str("\nNo labelled workload data in the window.\n");
+        }
+        for sec in &self.sections {
+            out.push('\n');
+            let w = sec.workload.name();
+            let _ = write!(
+                out,
+                "{w}: {}, {} on {}",
+                super::plural(sec.sessions, "session", "sessions"),
+                hours(sec.seconds),
+                super::plural(sec.days, "day", "days")
+            );
+            if let Some(c) = sec.confidence {
+                let _ = write!(
+                    out,
+                    ", mean confidence {c:.2} ({:?})",
+                    crate::label::class(c)
+                );
+            }
+            out.push('\n');
+            match sec.minimum {
+                Some(m) if sec.minimum_met => {
+                    let _ = writeln!(out, "  Evidence minimum {}: met", m.text(sec.workload));
+                }
+                Some(m) => {
+                    let _ = writeln!(
+                        out,
+                        "  Evidence minimum {}: not met; early signals (Low, {})",
+                        m.text(sec.workload),
+                        super::plural(sec.sessions, "session", "sessions")
+                    );
+                }
+                None => out.push_str("  No workload-specific rules in v1; the time counts in the cross-workload rules.\n"),
+            }
+            if !sec.states.is_empty() {
+                let st: Vec<String> = sec
+                    .states
+                    .iter()
+                    .map(|(s, x)| format!("{} {}", s.name(), pct(*x)))
+                    .collect();
+                let _ = writeln!(out, "  States: {}", st.join(", "));
+            }
+            if !sec.limiters.is_empty() {
+                let li: Vec<String> = sec
+                    .limiters
+                    .iter()
+                    .map(|(r, x)| format!("{} {}", sanitize::text(&resource_text(r), 128), pct(*x)))
+                    .collect();
+                let _ = writeln!(out, "  Limiters (dominant share): {}", li.join(", "));
+            }
+            if let Some((p50, p1)) = sec.fps {
+                let _ = writeln!(
+                    out,
+                    "  Frame rate: median session p50 {p50:.1} fps, lowest p1 {p1:.1} fps"
+                );
+            }
+            if sec.items.is_empty() && sec.minimum.is_some() {
+                out.push_str("  No rule fired.\n");
+            }
+            for item in &sec.items {
+                render_item(&mut out, item);
+            }
+        }
+        out.push_str("\nCross-workload:\n");
+        if self.cross.is_empty() {
+            out.push_str("  No rule fired.\n");
+        }
+        for item in &self.cross {
+            render_item(&mut out, item);
+        }
+        out
+    }
+}
+
+/// The CPU-family rules and wording (cpu-support.md §7.3).
+#[path = "workload_cpu.rs"]
+mod cpu;
+
+/// The GPU rules that read the card's own limits (#80).
+#[path = "workload_gpu.rs"]
+mod gpu;
+
+/// The RENDER rules (DEC-172).
+#[path = "workload_render.rs"]
+mod render;
+
+#[cfg(test)]
+#[path = "workload_rules_tests.rs"]
+mod tests;

@@ -1,0 +1,276 @@
+//! Behaviour tests of Sensors & coverage and Settings through AccessKit, with the in-memory trace source, in dark and
+//! light themes: source statuses with their reasons, the storage efficiency, and the Settings rows. The vendor-source
+//! tests of Sensors are in ui_sensors.rs, the Compare tests in ui_compare.rs and the Advice tests in ui_advice.rs.
+
+mod common;
+
+use common::*;
+use egui_kittest::kittest::Queryable;
+use perfy_model::status::{ReasonCode, SourceStatus};
+use perfy_wire::ui::{ServiceState, SourceEntry, StatusReply};
+
+#[test]
+fn sensors_shows_each_source_status_with_its_reason() {
+    let status = StatusReply {
+        state: ServiceState::Running,
+        config_error: false,
+        no_agent_in_session: true,
+        sources: vec![
+            SourceEntry {
+                source: perfy_model::identity::SourceName::new("pdh-cpu").expect("name"),
+                status: SourceStatus::Ok,
+            },
+            SourceEntry {
+                source: perfy_model::identity::SourceName::new("nvme").expect("name"),
+                status: SourceStatus::Degraded {
+                    reason: ReasonCode::Transient,
+                    detail: "one read timed out".to_owned(),
+                },
+            },
+            SourceEntry {
+                source: perfy_model::identity::SourceName::new("emi").expect("name"),
+                status: SourceStatus::Unavailable {
+                    reason: ReasonCode::DriverNotRunning,
+                    detail: "the energy meter driver is stopped".to_owned(),
+                },
+            },
+            SourceEntry {
+                source: perfy_model::identity::SourceName::new("rmsdk").expect("name"),
+                status: SourceStatus::Disabled {
+                    reason: ReasonCode::BuiltWithoutFeature,
+                },
+            },
+        ],
+    };
+    let mut h = source_harness(trace_source().with_status(status), DARK);
+    open(&mut h, "Sensors & coverage");
+    assert_eq!(value_of(&h, "pdh-cpu status"), "Ok");
+    assert!(!has_value(&h, "pdh-cpu reason"));
+    assert_eq!(value_of(&h, "pdh-cpu source"), "CPU counters");
+    assert_eq!(
+        value_of(&h, "pdh-cpu feeds"),
+        "CPU load, utility, clocks and parking"
+    );
+    assert_eq!(value_of(&h, "nvme status"), "Degraded");
+    assert_eq!(
+        value_of(&h, "nvme reason"),
+        "A read failed once; Perfy retries it. Detail: one read timed out"
+    );
+    assert_eq!(value_of(&h, "emi status"), "Unavailable");
+    assert_eq!(
+        value_of(&h, "emi reason"),
+        "The driver it needs is not running. Detail: the energy meter driver is stopped"
+    );
+    assert_eq!(value_of(&h, "rmsdk status"), "Disabled");
+    assert_eq!(
+        value_of(&h, "rmsdk reason"),
+        "This build of Perfy does not include it."
+    );
+    assert_eq!(value_of(&h, "Sources summary"), "1 of 4 sources Ok");
+    assert!(value_of(&h, "Agent").starts_with("No agent in this session"));
+}
+
+#[test]
+fn sensors_shows_the_storage_efficiency() {
+    let trace = trace();
+    let mut h = trace_harness(LIGHT);
+    open(&mut h, "Sensors & coverage");
+    let samples: usize = trace.frames.iter().map(|f| f.samples.len()).sum();
+    assert_eq!(
+        value_of(&h, "Stored samples"),
+        profile(LIGHT).number(samples as f64, 0)
+    );
+    // A recorded trace is not a database: no storage figures, shown as a dash rather than the trace file's size.
+    assert_eq!(value_of(&h, "Bytes per sample"), "\u{2013}");
+    assert_eq!(value_of(&h, "Database size"), "\u{2013}");
+}
+
+/// UIR-09: frames the window dropped behind the live data are a Settings diagnostics line, not a side-bar line.
+#[test]
+fn dropped_frames_show_in_settings_not_in_the_side_bar() {
+    for look in [DARK, LIGHT] {
+        let mut h = trace_harness(look);
+        h.state_mut().model.lagged_frames = 3;
+        h.run();
+        assert!(!has_value(&h, "Frames dropped"), "side bar on Now");
+        open(&mut h, "Settings");
+        assert_eq!(
+            value_of(&h, "Frames dropped"),
+            "3 live frames dropped on this connection (the window fell behind)"
+        );
+    }
+}
+
+/// With no frame dropped, the diagnostics line says so.
+#[test]
+fn settings_says_when_no_frame_was_dropped() {
+    let mut h = trace_harness(DARK);
+    open(&mut h, "Settings");
+    assert_eq!(
+        value_of(&h, "Frames dropped"),
+        "No live frame dropped on this connection"
+    );
+}
+
+/// BC-137: the connection grid's cells grew with their text, so a long pipe name or owner SID pushed the values
+/// past the right edge of the window.
+#[test]
+fn the_settings_page_fits_the_window_with_a_long_pipe_and_owner() {
+    use perfy::ui::source::pipe::Endpoint;
+    use perfy_ipc::client::{ExpectedOwner, ServerCheck, ServerPid};
+    let endpoint = Endpoint {
+        name: format!("perfy-test-{}", "0123456789abcdef".repeat(12)),
+        check: ServerCheck {
+            owner: ExpectedOwner::Sid(format!("S-1-5-80-{}", "1234567890-".repeat(16))),
+            pid: ServerPid::Service("PerfyCollectorWithAVeryLongServiceName".repeat(3)),
+        },
+    };
+    for look in [DARK, LIGHT] {
+        let feed = Box::new(perfy::ui::source::session::InlineFeed::new(trace_source()));
+        let mut h = harness(app(feed, look, None, Some(endpoint.clone())));
+        h.run();
+        open(&mut h, "Settings");
+        for name in [
+            "Pipe",
+            "Server check",
+            "Times",
+            "Units",
+            "Service version",
+            "Retention",
+        ] {
+            let right = h
+                .get_by_role_and_label(eframe::egui::accesskit::Role::Unknown, name)
+                .rect()
+                .right();
+            assert!(right <= SIZE[0], "{name} ends at {right}");
+        }
+        assert!(value_of(&h, "Pipe").starts_with("perfy-test-"));
+    }
+}
+
+/// UIR-35, UIF-49, LUI-62: the zone by its display name with its offset, the units with memory in IEC units;
+/// About lists both versions and protocols, the data folder, the retention and the database size.
+#[test]
+fn settings_shows_the_zone_and_units_and_about_lists_both_versions() {
+    for look in [DARK, LIGHT] {
+        let mut h = trace_harness(look);
+        open(&mut h, "Settings");
+        let p = profile(look);
+        assert_eq!(
+            value_of(&h, "Times"),
+            format!(
+                "Local: Amsterdam, Berlin, Bern, Rome, Stockholm, Vienna ({})",
+                p.offset_label(last_tick(&trace()))
+            )
+        );
+        assert_eq!(
+            value_of(&h, "Units"),
+            "SI, fixed (memory and VRAM in GiB and MiB, IEC)"
+        );
+        assert_eq!(
+            value_of(&h, "Window version"),
+            format!(
+                "Perfy {}, build {}, protocol {}",
+                perfy_model::build::version_text(),
+                perfy_wire::BUILD_ID,
+                perfy_wire::ui::PROTO_VERSION
+            )
+        );
+        assert_eq!(
+            value_of(&h, "Service version"),
+            format!(
+                "Perfy service, build {}, protocol {}",
+                perfy_wire::BUILD_ID,
+                perfy_wire::ui::PROTO_VERSION
+            )
+        );
+        assert_eq!(value_of(&h, "Data folder"), "None (recorded trace)");
+        assert!(value_of(&h, "Retention").starts_with("Raw samples 30 days"));
+        // A recorded trace is not a database.
+        assert_eq!(value_of(&h, "Database size"), "\u{2013}");
+    }
+}
+
+/// UIR-24 (UIR-D6), LUI-62: the units are visible rows, not a hover text: clocks read in GHz, MHz below 1 GHz and in
+/// the per-core table, and short durations in µs; in both themes.
+#[test]
+fn the_units_rows_name_ghz_clocks_and_microsecond_durations_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = trace_harness(look);
+        open(&mut h, "Settings");
+        assert_eq!(
+            value_of(&h, "Unit: Clock"),
+            "GHz, MHz below 1 GHz and in the per-core table"
+        );
+        assert!(
+            value_of(&h, "Unit: Duration").starts_with("ms, µs below 1 ms, s from 1 s")
+                // LA-29: the hours and days the pages write ("4 h 00 min", "1 d 03 h").
+                && value_of(&h, "Unit: Duration").ends_with("h and min from 1 h, d and h from 1 d"),
+            "{}",
+            value_of(&h, "Unit: Duration")
+        );
+        assert!(!has_value(&h, "Units and times"));
+    }
+}
+
+/// Item 27: a Changelog button in About opens the changelog compiled into the window, newest first, one named
+/// value per entry and per change, and closes it again, in both themes.
+#[test]
+fn about_opens_the_in_app_changelog_newest_first() {
+    let entries = perfy::ui::changelog::entries();
+    assert!(!entries.is_empty());
+    for look in [DARK, LIGHT] {
+        let mut h = trace_harness(look);
+        open(&mut h, "Settings");
+        // The About card is below the fold since the power supply card (DEC-144).
+        tall(&mut h);
+        assert!(!has_value(&h, "Changelog entry 1"), "closed at first");
+        h.get_by_label("Changelog").click();
+        h.run();
+        for (n, entry) in entries.iter().enumerate().take(2) {
+            assert_eq!(
+                value_of(&h, &format!("Changelog entry {}", n + 1)),
+                entry.heading()
+            );
+        }
+        let first = entries
+            .first()
+            .and_then(|e| e.bullets.first())
+            .expect("a change");
+        assert_eq!(
+            value_of(&h, "Changelog entry 1 item 1"),
+            format!("\u{2022} {first}")
+        );
+        h.get_by_label("Hide changelog").click();
+        h.run();
+        assert!(!has_value(&h, "Changelog entry 1"), "closed again");
+    }
+}
+
+/// ABOUT-UNRELEASED: About's changelog lists no empty "Unreleased" section (the "- Nothing yet." placeholder between
+/// two releases), keeps one that holds changes, and always lists the releases.
+#[test]
+fn about_hides_an_unreleased_section_without_a_change() {
+    use egui_kittest::Harness;
+    use perfy::ui::changelog::{parse, shown};
+    let released = "## 0.2.0 - 2026-10-20\n\n- One.\n- Two.\n- Three.\n";
+    let headings = |text: &str| -> Vec<String> {
+        let entries = shown(parse(text));
+        let mut h =
+            Harness::new_ui(|ui| perfy::ui::pages::settings::changelog_entries(ui, &entries));
+        h.run();
+        (1..4)
+            .filter_map(|n| {
+                h.query_by_role_and_label(
+                    eframe::egui::accesskit::Role::Unknown,
+                    &format!("Changelog entry {n}"),
+                )
+                .and_then(|node| node.value())
+            })
+            .collect()
+    };
+    let placeholder = format!("# Changelog\n\n## Unreleased\n\n- Nothing yet.\n\n{released}");
+    assert_eq!(headings(&placeholder), ["0.2.0 - 2026-10-20"]);
+    let changes = format!("# Changelog\n\n## Unreleased\n\n- A change.\n\n{released}");
+    assert_eq!(headings(&changes), ["Unreleased", "0.2.0 - 2026-10-20"]);
+}

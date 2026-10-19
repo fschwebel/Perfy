@@ -1,0 +1,412 @@
+//! `perfy report` (advisor.md §7-§9): goldens from the collector's documents (`common::docs`) and from a console
+//! host replaying a week of fixture builds; redaction on by default with fake identifiers (and off with
+//! `--no-redact`); Markdown safety of every string that comes from data.
+//!
+//! Goldens are compared here (the `perfy` crate has no dev-dependency on `perfy-testkit`); `PERFY_BLESS=1`
+//! rewrites them, as `perfy_testkit::golden` does.
+
+mod common;
+
+#[path = "../../perfy-analyze/tests/common/mod.rs"]
+#[allow(dead_code, unused_imports, clippy::all)]
+mod fixture_common;
+
+use common::{TempDir, docs};
+use perfy::cli::redact::Redactor;
+use perfy::cli::report::{ReportInput, render};
+use perfy_model::time::Timestamp;
+use perfy_wire::advice::{AdviceReply, EventKind, EventLine, Line};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn golden(name: &str, actual: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name);
+    if std::env::var("PERFY_BLESS").as_deref() == Ok("1") {
+        std::fs::create_dir_all(path.parent().expect("folder")).expect("golden folder");
+        std::fs::write(&path, actual).expect("golden written");
+        return;
+    }
+    let expected = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e} (run with PERFY_BLESS=1)", path.display()))
+        .replace("\r\n", "\n");
+    assert_eq!(
+        expected,
+        actual,
+        "{} differs (PERFY_BLESS=1 rewrites it)",
+        path.display()
+    );
+}
+
+fn fake_redactor() -> Redactor {
+    Redactor::new(
+        Some("Jdoe"),
+        Some("DESKTOP-ABC123"),
+        &[Path::new(r"C:\Users\Jdoe")],
+    )
+}
+
+fn report(advice: &AdviceReply, redactor: Option<&Redactor>) -> String {
+    render(&ReportInput {
+        advice,
+        status: None,
+        generated: Timestamp::from_secs(docs::AT + 60),
+        version: "0.1.0-test",
+        redactor,
+    })
+}
+
+/// The documents of `common::docs` with identifiers of every class in an annotation, an evidence value and a run.
+fn with_identifiers() -> AdviceReply {
+    let mut a = docs::advice();
+    a.events.push(EventLine {
+        at: Timestamp::from_secs(docs::AT - 600),
+        kind: EventKind::Annotation,
+        text: Line(
+            "note: Jdoe on DESKTOP-ABC123 (jdoe@example.org) changed C:\\Users\\Jdoe\\bios.txt; owner \
+             S-1-5-21-1111111111-2222222222-3333333333-1001, NIC 00:11:22:33:44:55, disk \
+             {12345678-9abc-def0-1234-56789abcdef0}"
+                .to_owned(),
+        ),
+    });
+    // CR-R10-F01: an interface alias is free text, here a person's name and a place.
+    a.events.push(EventLine {
+        at: Timestamp::from_secs(docs::AT - 300),
+        kind: EventKind::Change,
+        text: Line("net.0.alias: Ethernet -> Marie Curie VPN".to_owned()),
+    });
+    a.events.push(EventLine {
+        at: Timestamp::from_secs(docs::AT - 200),
+        kind: EventKind::Change,
+        text: Line("net.1.alias: (absent) -> Bureau de Pierre".to_owned()),
+    });
+    a.day0[0].evidence.push(perfy_wire::advice::EvidenceLine {
+        source: Line("inventory board.serial".to_owned()),
+        value: Line("12345678-9ABC-DEF0-1234-56789ABCDEF0".to_owned()),
+    });
+    a
+}
+
+const IDENTIFIERS: [&str; 9] = [
+    "Marie Curie",
+    "Bureau de Pierre",
+    "Jdoe",
+    "DESKTOP-ABC123",
+    "jdoe@example.org",
+    "S-1-5-21-1111111111",
+    "00:11:22:33:44:55",
+    "12345678-9abc-def0",
+    "12345678-9ABC-DEF0",
+];
+
+#[test]
+fn the_report_of_the_collectors_documents_matches_its_golden() {
+    let r = fake_redactor();
+    golden("report-documents.md", &report(&docs::advice(), Some(&r)));
+}
+
+/// LC-08: "After" names the item it follows by its title; an id of no item of the answer stays as received.
+#[test]
+fn the_after_line_names_items_by_title() {
+    let mut advice = docs::advice();
+    advice.cross[0].after = vec![Line("D3".to_owned()), Line("D99".to_owned())];
+    let text = report(&advice, None);
+    assert!(
+        text.contains("- After: Smart Access Memory \\(Resizable BAR\\), D99\n"),
+        "{text}"
+    );
+}
+
+/// DEC-143: the report has no section for a workload seen for less than 10 minutes without an advice item, keeps one
+/// with an item or with more time, and writes no mean confidence in any evidence line (NaN included).
+#[test]
+fn a_tiny_workload_has_no_section_and_no_evidence_line_shows_a_confidence() {
+    let mut a = docs::advice();
+    let block = |workload: u8, seconds: u64, with_item: bool| {
+        let mut w = a.workloads[1].clone();
+        w.workload = workload;
+        w.seconds = seconds;
+        w.sessions = 1;
+        w.confidence = Some(f32::NAN);
+        if !with_item {
+            w.items.clear();
+        }
+        w
+    };
+    let (vm, media, other) = (
+        block(5, 20, false),
+        block(6, 9 * 60, true),
+        block(7, 7200, false),
+    );
+    a.workloads.extend([vm, media, other]);
+    let text = report(&a, None);
+    assert!(!text.contains("## VM"), "{text}");
+    assert!(!text.contains("1 session, 20 s on"), "{text}");
+    assert!(!text.contains("VM ("), "{text}");
+    assert!(text.contains("## MEDIA"), "{text}");
+    assert!(text.contains("## OTHER"), "{text}");
+    assert!(!text.contains("mean confidence"), "{text}");
+}
+
+#[test]
+fn identifiers_are_redacted_by_default_and_kept_with_no_redact() {
+    let r = fake_redactor();
+    let redacted = report(&with_identifiers(), Some(&r));
+    for id in IDENTIFIERS {
+        assert!(!redacted.contains(id), "{id} in the redacted report");
+    }
+    for mark in [
+        "<user-name>",
+        "<computer-name>",
+        "<email>",
+        "<sid>",
+        "<mac>",
+        "<uuid>",
+        "%USERPROFILE%",
+        "<interface-alias>",
+    ] {
+        let escaped = perfy_model::sanitize::markdown(mark, 64);
+        assert!(redacted.contains(&escaped), "{mark} placeholder");
+    }
+    assert!(redacted.contains("- Redaction: on ("));
+    let plain = report(&with_identifiers(), None);
+    assert!(plain.contains("- Redaction: off (--no-redact)"));
+    assert!(plain.contains("DESKTOP-ABC123"));
+    assert!(plain.contains("S-1-5-21-1111111111"));
+    assert!(plain.contains("Marie Curie VPN"));
+}
+
+#[test]
+fn no_link_image_html_or_emphasis_comes_from_the_data() {
+    let mut a = docs::advice();
+    let payload = "[click](https://evil.example/x) ![img](http://x/i.png) <script>a</script> **b** _c_ `d` \
+                   www.example.com x@y.org &#x202e; | # ~\u{202e}";
+    a.day0[0].summary = Line(payload.to_owned());
+    a.day0[0].title = Line(payload.to_owned());
+    a.workloads[0].limiters[0].name = Line(payload.to_owned());
+    a.events[0].text = Line(payload.to_owned());
+    let text = report(&a, None);
+    // Escaped forms such as `\\<script` render as text; the loop below checks that every special is escaped.
+    for bad in ["](", "http://", "https://", "www.", "**b**", "\u{202e}"] {
+        assert!(!text.contains(bad), "{bad:?} in the report");
+    }
+    for c in ['[', ']', '<', '>', '!', '`', '*', '_', '&'] {
+        for (i, _) in text.match_indices(c) {
+            assert!(
+                text[..i].ends_with('\\'),
+                "unescaped {c:?} at {i}: {}",
+                &text[i.saturating_sub(40)..i + 1]
+            );
+        }
+    }
+}
+
+// --- End to end: a console host replaying a week of builds -------------------------------------------------
+
+fn collector_exe() -> PathBuf {
+    let exe = std::env::current_exe().expect("test executable");
+    let dir = exe
+        .parent()
+        .and_then(|deps| deps.parent())
+        .expect("target profile folder");
+    let collector = dir.join("perfy-collector.exe");
+    assert!(
+        collector.is_file(),
+        "{} is missing: build the workspace first (cargo build -p perfy-collector)",
+        collector.display()
+    );
+    collector
+}
+
+/// 2026-10-04T00:00:00Z.
+const T0: i64 = 1_791_072_000;
+const DAY: i64 = 86_400;
+
+/// Two F2 builds a day on days 0-4 and 120 s of F14 inference on days 1, 3 and 5, as a trace of the reference
+/// machine (`perfy_analyze::synth`), like the collector's replayed-week test.
+fn week_trace(path: &Path) {
+    use perfy_analyze::synth::{self, Synth};
+    use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+    use perfy_model::identity::SeriesId;
+    use perfy_model::process::{Activity, ProcessSection};
+    use perfy_replay::trace::{Origin, TraceGroup, TraceHeader, TraceSeries, TraceWriter};
+    let group = GroupId(1);
+    let series: Vec<TraceSeries> = synth::reference_series()
+        .into_iter()
+        .enumerate()
+        .map(|(i, desc)| TraceSeries {
+            id: SeriesId(u32::try_from(i).expect("ids") + 1),
+            group,
+            desc,
+        })
+        .collect();
+    let ids: std::collections::HashMap<_, _> =
+        series.iter().map(|s| (s.desc.key.clone(), s.id)).collect();
+    let header = TraceHeader {
+        origin: Origin::Synthetic,
+        note: "perfy report test: F2 builds and F14 inference over a week".to_owned(),
+        groups: vec![TraceGroup::new(group, 1_000_000).expect("group")],
+        series,
+    };
+    let f2 = fixture_common::traces::f2();
+    let f14 = fixture_common::traces::f14();
+    let shift = |i: &perfy_analyze::SecondInput, at: i64| {
+        let mut i = i.clone();
+        i.t = Timestamp::from_micros(i.t.micros() + (T0 + at) * 1_000_000);
+        i
+    };
+    let mut inputs = Vec::new();
+    for d in 0..6 {
+        if d < 5 {
+            for start in [10 * 3600, 12 * 3600] {
+                inputs.extend(f2.iter().map(|i| shift(i, d * DAY + start)));
+            }
+        }
+        if d % 2 == 1 {
+            let first = f14.first().expect("F14");
+            inputs.extend((0..120).map(|t| {
+                let mut i = shift(first, d * DAY + 14 * 3600);
+                i.t = Timestamp::from_secs(T0 + d * DAY + 14 * 3600 + t);
+                i
+            }));
+        }
+    }
+    let file = std::fs::File::create(path).expect("trace file");
+    let mut w = TraceWriter::new(std::io::BufWriter::new(file), &header).expect("header");
+    let mut s = Synth::new();
+    for i in &inputs {
+        let mut samples: Vec<(SeriesId, Sample)> = s
+            .values(i)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                Some((
+                    *ids.get(&k)?,
+                    Sample {
+                        value: v,
+                        flags: SampleFlags::NONE,
+                    },
+                ))
+            })
+            .collect();
+        samples.sort_by_key(|(id, _)| *id);
+        let section = synth::process_tick(i).map(|data| ProcessSection {
+            group,
+            tick: i.t,
+            activity: Activity::Unknown,
+            data,
+        });
+        w.write_entry(
+            &GroupFrame {
+                group,
+                tick: i.t,
+                samples,
+            },
+            section.as_ref(),
+        )
+        .expect("entry");
+    }
+    w.finish().expect("trace end").flush().expect("flush");
+}
+
+/// Waits for a stdout line of `child` containing `text`.
+fn wait_for(child: &mut std::process::Child, text: &str, limit: Duration) {
+    let stdout = child.stdout.take().expect("stdout");
+    let (send, lines) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = send.send(line);
+        }
+    });
+    let deadline = Instant::now() + limit;
+    loop {
+        match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(l) if l.contains(text) => return,
+            Ok(_) => {}
+            Err(_) => {
+                let _ = child.kill();
+                panic!("no line with {text:?}");
+            }
+        }
+    }
+}
+
+/// The replay runs without a pipe, so the host stops at the end of the trace and stores everything (the open
+/// session included); a second console host with no source then serves the stored data on a test pipe.
+#[test]
+fn os_a_replayed_week_gives_the_report_golden_through_the_pipe() {
+    let dir = TempDir::new("report-week");
+    let trace = dir.0.join("week.ptrace");
+    week_trace(&trace);
+    let data = dir.0.join("data");
+    let replay = Command::new(collector_exe())
+        .arg("--console")
+        .arg("--data-dir")
+        .arg(&data)
+        .arg("--source")
+        .arg(format!("replay:{}", trace.display()))
+        .args(["--replay-speed", "max", "--interval-s", "3600"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("the replay runs");
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let name = perfy_ipc::name::test_name();
+    let mut host = Command::new(collector_exe())
+        .arg("--console")
+        .arg("--data-dir")
+        .arg(&data)
+        .args(["--pipe", &name, "--source", "none", "--interval-s", "3600"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the collector starts");
+    wait_for(&mut host, "listening", Duration::from_secs(30));
+    let out = Command::new(env!("CARGO_BIN_EXE_perfy"))
+        .args([
+            "report",
+            "--pipe",
+            &name,
+            "--at",
+            "2026-10-11T12:00:00Z",
+            "--generated",
+            "2026-10-11T12:05:00Z",
+        ])
+        .output()
+        .expect("perfy starts");
+    if let Some(stdin) = host.stdin.as_mut() {
+        let _ = writeln!(stdin, "q");
+    }
+    let _ = host.wait();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).expect("UTF-8");
+    assert!(text.contains("## BUILD"), "{text}");
+    assert!(
+        text.contains("- Evidence minimum ≥ 10 builds or ≥ 2 h: met"),
+        "{text}"
+    );
+    assert!(text.contains("### AI.membw"), "{text}");
+    assert!(text.contains("- Redaction: on ("));
+    // The Perfy version line changes with every release: the golden keeps a placeholder.
+    let text: String = text
+        .split_inclusive('\n')
+        .map(|l| match l.strip_prefix("- Perfy version: ") {
+            Some(rest) => format!(
+                "- Perfy version: <version>;{}",
+                rest.split_once(';').map_or("", |(_, after)| after)
+            ),
+            None => l.to_owned(),
+        })
+        .collect();
+    golden("report-replayed-week.md", &text);
+}

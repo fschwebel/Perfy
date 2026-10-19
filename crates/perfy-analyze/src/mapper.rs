@@ -1,0 +1,1819 @@
+//! Input mapping (docs/design/analytics.md §3.1, M6b): one [`SecondInput`] per second from the stored series of
+//! the catalogue (`perfy_model::metrics`) and the stored process rows.
+//!
+//! The online classifier in the collector and the offline recompute (Explain, `query explain`, a replay) build
+//! their input with the same [`Mapper`], from the same data: the online path quantizes live values at the
+//! series resolution before mapping them (exactly what the store returns), and process rows are given in their
+//! stored form ([`ProcRowIn`]: CPU time in 100 ns, memory in MiB, I/O in KiB). The mapper reads only what the
+//! store keeps, so recomputing a stored second gives the label the collector stored (offline = online).
+//!
+//! - [`READS`] lists every (metric, entity form) the mapper reads; a test checks that each is in the catalogue.
+//! - [`Layout`] binds the entities of the series to the classifier's instance indexes (GPUs, disks and
+//!   interfaces in entity-key order, logical processors and CCDs in topology order) and builds the
+//!   [`Inventory`] from them and the [`MachineFacts`] of the inventory snapshot.
+//! - The busiest thread: per-thread values are not stored per process (storage.md §5), so `t` and `k` come from
+//!   the system series `cpu.thread.max_busy` and `cpu.thread.saturated` and are attached to the row with the
+//!   most CPU time among those using at least `t` CPUs (the owner of a thread at `t` uses at least `t`); when
+//!   no row qualifies, or the second has no stored rows (IDLE thinning), to a placeholder process with PID 0,
+//!   which is never attributed. The thread ID is not stored: it is 0.
+//! - Parents are resolved among the rows of the same second (the parent PID's instance created last at or
+//!   before the child), so the trees do not depend on which instances the store knew.
+//! - Slow groups (a period longer than 1 s, for example the NVMe health log every 30 s): a sample of tick `T`
+//!   and period `P` is used for the seconds in `[T + P, T + 3P)`, the newest first. The delay makes the use
+//!   independent of when the slow frame reached the collector, as long as it arrives within one period.
+//! - Frame timing (M8): the `frame.*` series of the PresentMon provider give [`FrameSignals`] (times in ms); the
+//!   presenting process is `frame.pid`, joined with the second's process rows (the instance of that PID created
+//!   last), so the classifier sees the same (PID, CreateTime) key as the workload rules. Without a row for that
+//!   PID the key keeps CreateTime 0, which no workload contains (the frames are then unusable, never wrongly
+//!   attributed). A sync interval of -1 (PresentMon could not tell) is no signal.
+//! - Per-process GPU memory (AI.1): `gpu.proc.{first,second}.{pid,local,non_local}` name the two processes with
+//!   the most GPU memory on each adapter; each PID is joined with the second's rows like `frame.pid` (the
+//!   instance created last) and becomes that row's [`ProcessSample::gpu_memory`] on the adapter. A PID without
+//!   a row gives nothing.
+//! - Counters the classifier compares between seconds are accumulated from the stored per-tick deltas:
+//!   `gpu.vram.evicted` (evicted bytes) and `disk.throttle.time` (NVMe thermal management, whole seconds).
+//! - Agent session (DEC-100 item 5): `session.interactive` gives [`SessionSignals::interactive`].
+//!   `session.game_mode` is the user's Game Mode *setting* (DEC-100 item 8), not Game Mode being active, which
+//!   is what [`SessionSignals::game_mode`] means: a setting that is off gives `Some(false)` (Game Mode cannot be
+//!   active), a setting that is on gives `None` (it may or may not be active), so the setting never makes a
+//!   second GAME by itself.
+//! - GPU values of the agent (DEC-100 item 5): `gpu.power.board` (ADLX) gives the board power,
+//!   `gpu.util.memory` (ADL PMLog, memory controller activity) the memory activity of the `vram_bw` tag, and
+//!   `gpu.vram.used` (ADLX) the local memory in use when the adapter has no `gpu.vram.dedicated` value that
+//!   second. `gpu.temp.hotspot` (ADLX) was read before. The other ADLX values (clocks, edge and memory
+//!   temperature, fan, voltage) have no classifier signal.
+//! - Overall GPU utilisation (#83): `gpu.util` is read from every source that offers it (ADLX, NVML, PDH)
+//!   and the highest value of the second is kept: a source whose counters miss the load (PDH engines read
+//!   0 under Vulkan compute) must not mask a source that sees it. [`GpuSignals::busy`] combines it with
+//!   the 3D and Compute engines.
+//!
+//! Missing inputs follow §3: a signal without a series is `None` (never zero load). Sources the classifier
+//! knows but Perfy does not collect yet are listed in [`SecondInput::unavailable`].
+
+use crate::advice::cpus::{self, CpuVendor};
+use crate::inventory::{
+    CcdInfo, CpuFacts, DiskClass, DiskInfo, DisplayInfo, GpuInfo, GpuKind, GroupKind, Inventory,
+    NetInfo, NetKind,
+};
+use crate::signals::{
+    ANY_ADAPTER, CpuSignals, DiskSignals, FrameSignals, GpuSignals, MemSignals, MsrSignals,
+    NetSignals, OtherProcesses, ProcessGpu, ProcessGpuMemory, ProcessKey, ProcessSample,
+    SdkSignals, SecondInput, SessionSignals, Source, ThreadSample, throttle_bits,
+};
+use perfy_model::identity::{EntityKey, SeriesId, SeriesKey};
+use perfy_model::inventory::Item;
+use perfy_model::metrics::EntityForm;
+use perfy_model::process::{ProcessRow, ProcessTick};
+use perfy_model::status::ReasonCode;
+use perfy_model::time::Timestamp;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+const SECOND_US: i64 = 1_000_000;
+/// 100 ns units per second (process CPU time).
+const HUNDRED_NS_PER_S: f64 = 1e7;
+const MIB: u64 = 1 << 20;
+const KIB: f64 = 1024.0;
+/// Source of the NVMe health log series (`disk_health`): a disk with one is flash storage.
+const NVME_SOURCE: &str = "nvme";
+
+use EntityForm::{CpuCcd, CpuLogical, CpuPackage, Disk, Gpu, Mem, Net, Sys};
+
+/// Every (metric, entity form) the mapper reads (analytics.md §3.1). Each pair is in the catalogue
+/// (`every_metric_the_mapper_reads_is_in_the_catalogue`).
+pub const READS: &[(&str, EntityForm)] = &[
+    ("cpu.busy", CpuLogical),
+    ("cpu.busy", CpuCcd),
+    ("cpu.parked", CpuLogical),
+    ("cpu.freq.actual", CpuPackage),
+    ("cpu.power.package", CpuPackage),
+    ("cpu.dpc", CpuPackage),
+    ("cpu.interrupt", CpuPackage),
+    ("cpu.tctl", CpuPackage),
+    ("cpu.ppt", CpuPackage),
+    ("cpu.ppt.limit", CpuPackage),
+    ("cpu.htc.limit", CpuPackage),
+    ("cpu.temp.package", CpuPackage),
+    ("cpu.temp.limit", CpuPackage),
+    ("cpu.throttle", CpuPackage),
+    ("cpu.pl1.limit", CpuPackage),
+    ("cpu.pl2.limit", CpuPackage),
+    ("cpu.pl1.time", CpuPackage),
+    ("cpu.queue.ready", Sys),
+    ("cpu.thread.max_busy", Sys),
+    ("cpu.thread.saturated", Sys),
+    ("mem.total", Mem),
+    ("mem.available", Mem),
+    ("mem.commit", Mem),
+    ("mem.commit.limit", Mem),
+    ("mem.standby", Mem),
+    ("mem.pages_input", Mem),
+    ("mem.compressed", Mem),
+    ("gpu.util.3d", Gpu),
+    ("gpu.util.compute", Gpu),
+    ("gpu.util.copy", Gpu),
+    ("gpu.util.video_codec", Gpu),
+    ("gpu.util.other", Gpu),
+    ("gpu.util", Gpu),
+    ("gpu.vram.dedicated", Gpu),
+    ("gpu.vram.evicted", Gpu),
+    ("gpu.temp.hotspot", Gpu),
+    ("gpu.power.board", Gpu),
+    ("gpu.util.memory", Gpu),
+    ("gpu.vram.used", Gpu),
+    ("gpu.proc.first.pid", Gpu),
+    ("gpu.proc.first.local", Gpu),
+    ("gpu.proc.first.non_local", Gpu),
+    ("gpu.proc.second.pid", Gpu),
+    ("gpu.proc.second.local", Gpu),
+    ("gpu.proc.second.non_local", Gpu),
+    ("gpu.power.limit", Gpu),
+    ("gpu.temp.hotspot.limit", Gpu),
+    ("disk.busy", Disk),
+    ("disk.read.bytes", Disk),
+    ("disk.write.bytes", Disk),
+    ("disk.read.ops", Disk),
+    ("disk.write.ops", Disk),
+    ("disk.read.latency", Disk),
+    ("disk.write.latency", Disk),
+    ("disk.queue", Disk),
+    ("disk.temp", Disk),
+    ("disk.throttle.time", Disk),
+    ("net.rx", Net),
+    ("net.tx", Net),
+    ("net.link.rx", Net),
+    ("net.link.tx", Net),
+    ("net.wifi.rssi", Net),
+    ("net.rx.errors", Net),
+    ("net.tx.errors", Net),
+    ("net.rx.discards", Net),
+    ("net.tx.discards", Net),
+    ("frame.time.p50", Sys),
+    ("frame.time.p99", Sys),
+    ("frame.fps", Sys),
+    ("frame.cpu.busy", Sys),
+    ("frame.cpu.wait", Sys),
+    ("frame.gpu.busy", Sys),
+    ("frame.sync_interval", Sys),
+    ("frame.present_mode", Sys),
+    ("frame.dropped", Sys),
+    ("frame.pid", Sys),
+    ("session.game_mode", Sys),
+    ("session.interactive", Sys),
+];
+
+/// The metrics of [`READS`] that only an Intel CPU stores (the broker's IntelMSR reads, cpu-support.md §4.3).
+pub const INTEL_READS: [&str; 6] = [
+    "cpu.temp.package",
+    "cpu.temp.limit",
+    "cpu.throttle",
+    "cpu.pl1.limit",
+    "cpu.pl2.limit",
+    "cpu.pl1.time",
+];
+
+/// What a series feeds, before the instance index is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    LpBusy,
+    LpParked,
+    CcdBusy,
+    Cpu(CpuField),
+    Mem(MemField),
+    Gpu(GpuField),
+    Disk(DiskField),
+    Net(NetField),
+    Session(SessionField),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CpuField {
+    Freq,
+    PackagePower,
+    Dpc,
+    Interrupt,
+    Tctl,
+    Ppt,
+    PptLimit,
+    Ready,
+    ThreadMax,
+    ThreadSaturated,
+    FrameP50,
+    FrameP99,
+    FrameFps,
+    FrameCpuBusy,
+    FrameCpuWait,
+    FrameGpuBusy,
+    FrameSync,
+    FrameMode,
+    FramePid,
+    FrameDropped,
+    // Intel IntelMSR reads through the broker (cpu-support.md §4.3).
+    PackageTemp,
+    TempLimit,
+    Throttle,
+    Pl1,
+    Pl2,
+    Pl1Time,
+    /// The SDK's cHTC limit (`cpu.htc.limit`).
+    HtcLimit,
+}
+const CPU_FIELDS: usize = 27;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemField {
+    Total,
+    Available,
+    Commit,
+    CommitLimit,
+    Standby,
+    PagesInput,
+    Compressed,
+}
+const MEM_FIELDS: usize = 7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuField {
+    Util3d,
+    Compute,
+    Copy,
+    VideoCodec,
+    Other,
+    Dedicated,
+    Evicted,
+    Hotspot,
+    BoardPower,
+    MemActivity,
+    VramUsed,
+    Util,
+    // The two processes with the most GPU memory on the adapter (AI.1): PID, local and non-local bytes.
+    FirstPid,
+    FirstLocal,
+    FirstNonLocal,
+    SecondPid,
+    SecondLocal,
+    SecondNonLocal,
+    // The limits the agent reads (#79): after the measured fields, so that limits alone are no reading of the
+    // adapter (`GPU_ADAPTER_FIELDS`).
+    PowerLimit,
+    HotspotLimit,
+}
+const GPU_FIELDS: usize = 20;
+/// The adapter's own measured fields, before the per-process ones and the limits.
+const GPU_ADAPTER_FIELDS: usize = GpuField::FirstPid as usize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionField {
+    GameModeSetting,
+    Interactive,
+}
+const SESSION_FIELDS: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskField {
+    Busy,
+    ReadBytes,
+    WriteBytes,
+    ReadOps,
+    WriteOps,
+    ReadLatency,
+    WriteLatency,
+    Queue,
+    Temp,
+    ThrottleTime,
+}
+const DISK_FIELDS: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NetField {
+    Rx,
+    Tx,
+    LinkRx,
+    LinkTx,
+    Rssi,
+    RxErrors,
+    TxErrors,
+    RxDiscards,
+    TxDiscards,
+}
+const NET_FIELDS: usize = 9;
+
+/// The field a (metric, entity form) feeds; `None` for what the mapper does not read. Agrees with [`READS`].
+fn field(metric: &str, form: EntityForm) -> Option<Field> {
+    use CpuField as C;
+    use DiskField as D;
+    use GpuField as G;
+    use MemField as M;
+    use NetField as N;
+    use SessionField as S;
+    Some(match (metric, form) {
+        ("cpu.busy", CpuLogical) => Field::LpBusy,
+        ("cpu.busy", CpuCcd) => Field::CcdBusy,
+        ("cpu.parked", CpuLogical) => Field::LpParked,
+        ("cpu.freq.actual", CpuPackage) => Field::Cpu(C::Freq),
+        ("cpu.power.package", CpuPackage) => Field::Cpu(C::PackagePower),
+        ("cpu.dpc", CpuPackage) => Field::Cpu(C::Dpc),
+        ("cpu.interrupt", CpuPackage) => Field::Cpu(C::Interrupt),
+        ("cpu.tctl", CpuPackage) => Field::Cpu(C::Tctl),
+        ("cpu.ppt", CpuPackage) => Field::Cpu(C::Ppt),
+        ("cpu.ppt.limit", CpuPackage) => Field::Cpu(C::PptLimit),
+        ("cpu.htc.limit", CpuPackage) => Field::Cpu(C::HtcLimit),
+        ("cpu.temp.package", CpuPackage) => Field::Cpu(C::PackageTemp),
+        ("cpu.temp.limit", CpuPackage) => Field::Cpu(C::TempLimit),
+        ("cpu.throttle", CpuPackage) => Field::Cpu(C::Throttle),
+        ("cpu.pl1.limit", CpuPackage) => Field::Cpu(C::Pl1),
+        ("cpu.pl2.limit", CpuPackage) => Field::Cpu(C::Pl2),
+        ("cpu.pl1.time", CpuPackage) => Field::Cpu(C::Pl1Time),
+        ("cpu.queue.ready", Sys) => Field::Cpu(C::Ready),
+        ("cpu.thread.max_busy", Sys) => Field::Cpu(C::ThreadMax),
+        ("cpu.thread.saturated", Sys) => Field::Cpu(C::ThreadSaturated),
+        ("frame.time.p50", Sys) => Field::Cpu(C::FrameP50),
+        ("frame.time.p99", Sys) => Field::Cpu(C::FrameP99),
+        ("frame.fps", Sys) => Field::Cpu(C::FrameFps),
+        ("frame.cpu.busy", Sys) => Field::Cpu(C::FrameCpuBusy),
+        ("frame.cpu.wait", Sys) => Field::Cpu(C::FrameCpuWait),
+        ("frame.gpu.busy", Sys) => Field::Cpu(C::FrameGpuBusy),
+        ("frame.sync_interval", Sys) => Field::Cpu(C::FrameSync),
+        ("frame.present_mode", Sys) => Field::Cpu(C::FrameMode),
+        ("frame.dropped", Sys) => Field::Cpu(C::FrameDropped),
+        ("frame.pid", Sys) => Field::Cpu(C::FramePid),
+        ("mem.total", Mem) => Field::Mem(M::Total),
+        ("mem.available", Mem) => Field::Mem(M::Available),
+        ("mem.commit", Mem) => Field::Mem(M::Commit),
+        ("mem.commit.limit", Mem) => Field::Mem(M::CommitLimit),
+        ("mem.standby", Mem) => Field::Mem(M::Standby),
+        ("mem.pages_input", Mem) => Field::Mem(M::PagesInput),
+        ("mem.compressed", Mem) => Field::Mem(M::Compressed),
+        ("gpu.util.3d", Gpu) => Field::Gpu(G::Util3d),
+        ("gpu.util.compute", Gpu) => Field::Gpu(G::Compute),
+        ("gpu.util.copy", Gpu) => Field::Gpu(G::Copy),
+        ("gpu.util.video_codec", Gpu) => Field::Gpu(G::VideoCodec),
+        ("gpu.util.other", Gpu) => Field::Gpu(G::Other),
+        ("gpu.vram.dedicated", Gpu) => Field::Gpu(G::Dedicated),
+        ("gpu.vram.evicted", Gpu) => Field::Gpu(G::Evicted),
+        ("gpu.temp.hotspot", Gpu) => Field::Gpu(G::Hotspot),
+        ("gpu.power.board", Gpu) => Field::Gpu(G::BoardPower),
+        ("gpu.util.memory", Gpu) => Field::Gpu(G::MemActivity),
+        ("gpu.vram.used", Gpu) => Field::Gpu(G::VramUsed),
+        ("gpu.util", Gpu) => Field::Gpu(G::Util),
+        ("gpu.proc.first.pid", Gpu) => Field::Gpu(G::FirstPid),
+        ("gpu.proc.first.local", Gpu) => Field::Gpu(G::FirstLocal),
+        ("gpu.proc.first.non_local", Gpu) => Field::Gpu(G::FirstNonLocal),
+        ("gpu.proc.second.pid", Gpu) => Field::Gpu(G::SecondPid),
+        ("gpu.proc.second.local", Gpu) => Field::Gpu(G::SecondLocal),
+        ("gpu.proc.second.non_local", Gpu) => Field::Gpu(G::SecondNonLocal),
+        ("gpu.power.limit", Gpu) => Field::Gpu(G::PowerLimit),
+        ("gpu.temp.hotspot.limit", Gpu) => Field::Gpu(G::HotspotLimit),
+        ("disk.busy", Disk) => Field::Disk(D::Busy),
+        ("disk.read.bytes", Disk) => Field::Disk(D::ReadBytes),
+        ("disk.write.bytes", Disk) => Field::Disk(D::WriteBytes),
+        ("disk.read.ops", Disk) => Field::Disk(D::ReadOps),
+        ("disk.write.ops", Disk) => Field::Disk(D::WriteOps),
+        ("disk.read.latency", Disk) => Field::Disk(D::ReadLatency),
+        ("disk.write.latency", Disk) => Field::Disk(D::WriteLatency),
+        ("disk.queue", Disk) => Field::Disk(D::Queue),
+        ("disk.temp", Disk) => Field::Disk(D::Temp),
+        ("disk.throttle.time", Disk) => Field::Disk(D::ThrottleTime),
+        ("net.rx", Net) => Field::Net(N::Rx),
+        ("net.tx", Net) => Field::Net(N::Tx),
+        ("net.link.rx", Net) => Field::Net(N::LinkRx),
+        ("net.link.tx", Net) => Field::Net(N::LinkTx),
+        ("net.wifi.rssi", Net) => Field::Net(N::Rssi),
+        ("net.rx.errors", Net) => Field::Net(N::RxErrors),
+        ("net.tx.errors", Net) => Field::Net(N::TxErrors),
+        ("net.rx.discards", Net) => Field::Net(N::RxDiscards),
+        ("net.tx.discards", Net) => Field::Net(N::TxDiscards),
+        ("session.game_mode", Sys) => Field::Session(S::GameModeSetting),
+        ("session.interactive", Sys) => Field::Session(S::Interactive),
+        _ => return None,
+    })
+}
+
+/// Where one series' value goes: the field and the instance index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Slot {
+    field: Field,
+    index: usize,
+}
+
+/// Topology numbers of a CPU entity key (`cpu/pkgP[/ccdC[/coreK[/lpN]]]`).
+fn cpu_numbers(key: &EntityKey) -> Option<Vec<u32>> {
+    let mut parts = key.as_str().split('/');
+    if parts.next() != Some("cpu") {
+        return None;
+    }
+    let prefixes = ["pkg", "ccd", "core", "lp"];
+    parts
+        .zip(prefixes)
+        .map(|(p, prefix)| p.strip_prefix(prefix)?.parse().ok())
+        .collect()
+}
+
+/// The entity of a logical processor's core (`cpu/pkgP/ccdC/coreK`).
+fn core_of(numbers: &[u32]) -> Option<(u32, u32, u32)> {
+    match numbers {
+        [p, c, k, _] => Some((*p, *c, *k)),
+        _ => None,
+    }
+}
+
+/// The binding of series to classifier inputs, and of entities to instance indexes.
+#[derive(Debug, Clone, Default)]
+pub struct Layout {
+    slots: HashMap<SeriesId, Slot>,
+    /// Logical processors in topology order, with the index of their core.
+    lp_core: Vec<usize>,
+    /// The position in `ccds` of each logical processor's CCD.
+    lp_ccd: Vec<Option<usize>>,
+    cores: usize,
+    /// CCD entities in topology order (`CpuSignals::ccd_busy`, `Inventory::ccds`).
+    pub ccds: Vec<EntityKey>,
+    /// The CPU package whose package-level series are read (the lowest package number).
+    pub package: Option<EntityKey>,
+    /// GPU, disk and interface entities in key order: the instance indexes of the classifier.
+    pub gpus: Vec<EntityKey>,
+    pub disks: Vec<EntityKey>,
+    pub nets: Vec<EntityKey>,
+    /// Disks with a series of the NVMe health log.
+    nvme: BTreeSet<usize>,
+    /// Interfaces with a Wi-Fi signal series.
+    wifi: BTreeSet<usize>,
+    /// Sources seen, for the missing-source list.
+    has: BTreeSet<&'static str>,
+}
+
+impl Layout {
+    /// Binds the series (id and key) the mapper reads; others are ignored. Each entity gets the index of its
+    /// rank among the entities of its kind, so the same series set always gives the same layout.
+    pub fn new<'a>(series: impl IntoIterator<Item = (SeriesId, &'a SeriesKey)>) -> Layout {
+        let read: Vec<(SeriesId, &SeriesKey, EntityForm, Field)> = series
+            .into_iter()
+            .filter_map(|(id, key)| {
+                let form = EntityForm::of(&key.entity)?;
+                Some((id, key, form, field(key.metric.as_str(), form)?))
+            })
+            .collect();
+        let mut lps: BTreeMap<Vec<u32>, EntityKey> = BTreeMap::new();
+        let mut ccds: BTreeMap<Vec<u32>, EntityKey> = BTreeMap::new();
+        let mut packages: BTreeMap<Vec<u32>, EntityKey> = BTreeMap::new();
+        let mut gpus = BTreeSet::new();
+        let mut disks = BTreeSet::new();
+        let mut nets = BTreeSet::new();
+        for (_, key, form, _) in &read {
+            let e = key.entity.clone();
+            match form {
+                CpuLogical => {
+                    if let Some(n) = cpu_numbers(&e) {
+                        lps.insert(n, e);
+                    }
+                }
+                CpuCcd => {
+                    if let Some(n) = cpu_numbers(&e) {
+                        ccds.insert(n, e);
+                    }
+                }
+                CpuPackage => {
+                    if let Some(n) = cpu_numbers(&e) {
+                        packages.insert(n, e);
+                    }
+                }
+                Gpu => {
+                    gpus.insert(e);
+                }
+                Disk => {
+                    disks.insert(e);
+                }
+                Net => {
+                    nets.insert(e);
+                }
+                _ => {}
+            }
+        }
+        let ccd_rank: BTreeMap<&[u32], usize> = ccds
+            .keys()
+            .enumerate()
+            .map(|(i, n)| (n.as_slice(), i))
+            .collect();
+        let lp_ccd: Vec<Option<usize>> = lps
+            .keys()
+            .map(|n| n.get(..2).and_then(|pc| ccd_rank.get(pc).copied()))
+            .collect();
+        let mut layout = Layout {
+            lp_ccd,
+            package: packages.into_values().next(),
+            ccds: ccds.into_values().collect(),
+            gpus: gpus.into_iter().collect(),
+            disks: disks.into_iter().collect(),
+            nets: nets.into_iter().collect(),
+            ..Layout::default()
+        };
+        let mut core_index: BTreeMap<(u32, u32, u32), usize> = BTreeMap::new();
+        for n in lps.keys() {
+            if let Some(c) = core_of(n) {
+                let next = core_index.len();
+                core_index.entry(c).or_insert(next);
+            }
+        }
+        layout.cores = core_index.len();
+        let lp_index: BTreeMap<&EntityKey, usize> =
+            lps.values().enumerate().map(|(i, e)| (e, i)).collect();
+        layout.lp_core = lps
+            .keys()
+            .map(|n| {
+                core_of(n)
+                    .and_then(|c| core_index.get(&c).copied())
+                    .unwrap_or(0)
+            })
+            .collect();
+        let rank = |list: &[EntityKey], e: &EntityKey| list.iter().position(|x| x == e);
+        for (id, key, form, f) in read {
+            let e = &key.entity;
+            let index = match form {
+                CpuLogical => lp_index.get(e).copied(),
+                CpuCcd => rank(&layout.ccds, e),
+                CpuPackage => (layout.package.as_ref() == Some(e)).then_some(0),
+                Gpu => rank(&layout.gpus, e),
+                Disk => rank(&layout.disks, e),
+                Net => rank(&layout.nets, e),
+                _ => Some(0),
+            };
+            let Some(index) = index else { continue };
+            match f {
+                Field::Disk(_) if key.source.as_str() == NVME_SOURCE => {
+                    layout.nvme.insert(index);
+                }
+                Field::Net(NetField::Rssi) => {
+                    layout.wifi.insert(index);
+                }
+                Field::Cpu(
+                    CpuField::Tctl | CpuField::Ppt | CpuField::PptLimit | CpuField::HtcLimit,
+                ) => {
+                    layout.has.insert("sdk");
+                }
+                Field::Cpu(
+                    CpuField::PackageTemp
+                    | CpuField::TempLimit
+                    | CpuField::Throttle
+                    | CpuField::Pl1
+                    | CpuField::Pl2
+                    | CpuField::Pl1Time,
+                ) => {
+                    layout.has.insert("msr");
+                }
+                Field::Cpu(
+                    CpuField::FrameP50
+                    | CpuField::FrameP99
+                    | CpuField::FrameFps
+                    | CpuField::FrameCpuBusy
+                    | CpuField::FrameCpuWait
+                    | CpuField::FrameGpuBusy
+                    | CpuField::FrameSync
+                    | CpuField::FrameMode
+                    | CpuField::FrameDropped
+                    | CpuField::FramePid,
+                ) => {
+                    layout.has.insert("presentmon");
+                }
+                Field::Gpu(GpuField::Hotspot | GpuField::BoardPower | GpuField::VramUsed) => {
+                    layout.has.insert("adlx");
+                }
+                Field::Gpu(GpuField::MemActivity) => {
+                    layout.has.insert("adl");
+                }
+                Field::Session(_) => {
+                    layout.has.insert("agent");
+                }
+                _ => {}
+            }
+            layout.slots.insert(id, Slot { field: f, index });
+        }
+        layout
+    }
+
+    /// Number of logical processors bound.
+    pub fn logical_processors(&self) -> usize {
+        self.lp_core.len()
+    }
+
+    /// Whether the series feeds the classifier.
+    pub fn reads(&self, id: SeriesId) -> bool {
+        self.slots.contains_key(&id)
+    }
+
+    /// The classifier's inventory: entities from the series, facts from the inventory snapshot. A GPU without
+    /// a fact is taken as discrete, with unknown dedicated memory; a disk without a fact is flash when it has
+    /// NVMe health series, else of unknown class (scored with the HDD formula, §5); an interface with a Wi-Fi
+    /// signal series is Wi-Fi. The V-Cache CCD is the CCD with the strictly largest L3 fact, none without the
+    /// facts or with symmetric L3s. Each group carries its kind and EfficiencyClass facts (none in snapshots
+    /// before them) and its logical processors in the layout; the CPU facts are the vendor and the facts table's
+    /// TjMax; each GPU's board power cap and hotspot limit priors by PCI device id (`inventory::GPU_PRIORS`, #79;
+    /// the measured `gpu.power.limit` and `gpu.temp.hotspot.limit` of the second take precedence). Not collected
+    /// yet (analytics.md §3.1): the pagefile disk, rated and learned disk and network throughput.
+    pub fn inventory(&self, facts: &MachineFacts) -> Inventory {
+        let gpu_fact = |e: &EntityKey| {
+            let device = gpu_device(e)?;
+            facts.gpus.iter().find(|g| g.device == device)
+        };
+        let disk_fact = |e: &EntityKey| {
+            let model = disk_model(e)?;
+            facts.disks.iter().find(|d| d.model == model)
+        };
+        Inventory {
+            logical_processors: u32::try_from(self.lp_core.len()).unwrap_or(u32::MAX),
+            ccds: {
+                let vcache = crate::inventory::vcache_ccd(&facts.l3_of(&self.ccds));
+                self.ccds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        let (kind, efficiency_class) =
+                            facts.ccd_groups.get(e).copied().unwrap_or((None, None));
+                        CcdInfo {
+                            vcache: vcache == Some(i),
+                            kind,
+                            efficiency_class,
+                            lps: u32::try_from(
+                                self.lp_ccd.iter().filter(|c| **c == Some(i)).count(),
+                            )
+                            .unwrap_or(u32::MAX),
+                        }
+                    })
+                    .collect()
+            },
+            ram_bytes: 0,
+            gpus: self
+                .gpus
+                .iter()
+                .map(|e| {
+                    let f = gpu_fact(e);
+                    // #79: the per-model prior from the entity key's PCI ids, a fallback for the measured limits.
+                    let prior = gpu_device(e)
+                        .as_deref()
+                        .and_then(crate::inventory::gpu_prior);
+                    GpuInfo {
+                        kind: f.and_then(|f| f.kind).unwrap_or(GpuKind::Discrete),
+                        dedicated_bytes: f.and_then(|f| f.dedicated_bytes).unwrap_or(0),
+                        hags: f.and_then(|f| f.hags).unwrap_or(false),
+                        power_cap_w: prior.map_or(0.0, |p| p.power_cap_w),
+                        hotspot_limit_c: prior.map(|p| p.hotspot_limit_c),
+                    }
+                })
+                .collect(),
+            disks: self
+                .disks
+                .iter()
+                .enumerate()
+                .map(|(i, e)| DiskInfo {
+                    class: disk_fact(e).map_or(
+                        if self.nvme.contains(&i) {
+                            DiskClass::Nvme
+                        } else {
+                            DiskClass::Unknown
+                        },
+                        |f| f.class,
+                    ),
+                    pagefile: false,
+                    rated_bytes_per_s: None,
+                    observed_p999_bytes_per_s: None,
+                })
+                .collect(),
+            nets: (0..self.nets.len())
+                .map(|i| NetInfo {
+                    kind: if self.wifi.contains(&i) {
+                        NetKind::Wifi
+                    } else {
+                        NetKind::Ethernet
+                    },
+                    learned_p999_bps: None,
+                    phy_median_7d_bps: None,
+                })
+                .collect(),
+            display: facts.display,
+            cpu: facts.cpu(),
+        }
+    }
+}
+
+/// Machine facts of the inventory snapshot (sensors.md §12) that the classifier needs.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MachineFacts {
+    pub gpus: Vec<GpuFact>,
+    pub disks: Vec<DiskFact>,
+    /// The first display's preferred refresh rate and VRR support.
+    pub display: Option<DisplayInfo>,
+    /// The L3 size of each CCD entity (`cpu.pkgP.ccdC.l3_bytes`), bytes: the V-Cache CCD is the one with the
+    /// strictly largest ([`crate::inventory::vcache_ccd`]).
+    pub ccd_l3: Vec<(EntityKey, u64)>,
+    /// `cpu.vendor` (`AuthenticAMD`, `GenuineIntel`); `None` for another or no value.
+    pub cpu_vendor: Option<CpuVendor>,
+    /// `cpu.name` (SMBIOS processor version).
+    pub cpu_name: Option<String>,
+    /// The kind and EfficiencyClass facts of each core group entity (`cpu.pkgP.ccdC.kind`, `.efficiency_class`).
+    pub ccd_groups: BTreeMap<EntityKey, (Option<GroupKind>, Option<u8>)>,
+}
+
+impl MachineFacts {
+    /// The CPU facts: the vendor from `cpu.vendor`, else from the name; TjMax from the facts table row of the name.
+    pub fn cpu(&self) -> CpuFacts {
+        let name = self.cpu_name.as_deref();
+        CpuFacts {
+            vendor: self.cpu_vendor.or_else(|| name.and_then(cpus::name_vendor)),
+            tjmax_c: name
+                .and_then(cpus::find)
+                .and_then(|m| m.spec.tjmax_c)
+                .map(f64::from),
+        }
+    }
+
+    /// The L3 size of each CCD entity of `ccds`, in that order (`None` without a fact).
+    pub fn l3_of(&self, ccds: &[EntityKey]) -> Vec<Option<u64>> {
+        ccds.iter()
+            .map(|e| self.ccd_l3.iter().find(|(k, _)| k == e).map(|(_, b)| *b))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuFact {
+    /// PCI vendor and device id, `VVVV:DDDD` in upper-case hex (`gpu.N.device`): matched against the
+    /// `VEN_` and `DEV_` fields of the GPU's entity key. Two GPUs of one model share their facts.
+    pub device: String,
+    pub kind: Option<GpuKind>,
+    /// D3DKMT dedicated segment size, bytes.
+    pub dedicated_bytes: Option<u64>,
+    pub hags: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiskFact {
+    /// The model text of the disk's entity key (`disk/<model>/<serial>`; no serial number is kept in the
+    /// inventory). Two disks of one model share their class.
+    pub model: String,
+    pub class: DiskClass,
+}
+
+/// `VVVV:DDDD` of a GPU entity key (`gpu/PCI\VEN_VVVV&DEV_DDDD&...`).
+pub fn gpu_device(entity: &EntityKey) -> Option<String> {
+    let id = entity.as_str().strip_prefix("gpu/")?;
+    let hardware = id.split('\\').nth(1)?;
+    let field = |prefix: &str| {
+        hardware
+            .split('&')
+            .find_map(|p| p.strip_prefix(prefix))
+            .and_then(|hex| hex.get(..4))
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_uppercase)
+    };
+    Some(format!("{}:{}", field("VEN_")?, field("DEV_")?))
+}
+
+/// The model text of a disk entity key (`disk/<model>/<serial>`).
+pub fn disk_model(entity: &EntityKey) -> Option<String> {
+    let mut parts = entity.as_str().split('/');
+    (parts.next() == Some("disk")).then_some(())?;
+    perfy_model::identity::unescape_part(parts.next()?)
+}
+
+impl MachineFacts {
+    /// Reads the facts from snapshot items: `gpu.N.device` (`VVVV:DDDD`), `gpu.N.kind` (`discrete`,
+    /// `integrated`), `gpu.N.dedicated_bytes` (decimal), `gpu.N.hags` (`on`, `off`), `disk.N.model`,
+    /// `disk.N.class` (`nvme`, `ssd`, `hdd`), `display.0.mode` (`<w>x<h> <rate> Hz`), `display.0.vrr`,
+    /// `cpu.pkgP.ccdC.l3_bytes` (decimal), `cpu.vendor`, `cpu.name` and `cpu.pkgP.ccdC.kind` and
+    /// `.efficiency_class` (cpu-support.md §5.2). Unknown or malformed values are left out.
+    pub fn from_items(items: &[Item]) -> MachineFacts {
+        let mut gpus: BTreeMap<u32, GpuFact> = BTreeMap::new();
+        let mut disks: BTreeMap<u32, (Option<String>, Option<DiskClass>)> = BTreeMap::new();
+        let mut refresh = None;
+        let mut vrr = None;
+        let mut ccd_l3: Vec<(EntityKey, u64)> = Vec::new();
+        let mut cpu_vendor = None;
+        let mut cpu_name = None;
+        let mut ccd_groups: BTreeMap<EntityKey, (Option<GroupKind>, Option<u8>)> = BTreeMap::new();
+        for item in items {
+            let parts: Vec<&str> = item.key.split('.').collect();
+            let v = item.value.as_str();
+            match parts.as_slice() {
+                ["gpu", n, name] => {
+                    let Ok(n) = n.parse::<u32>() else { continue };
+                    let g = gpus.entry(n).or_insert_with(|| GpuFact {
+                        device: String::new(),
+                        kind: None,
+                        dedicated_bytes: None,
+                        hags: None,
+                    });
+                    match *name {
+                        "device" => g.device = v.to_ascii_uppercase(),
+                        "kind" => {
+                            g.kind = match v {
+                                "discrete" => Some(GpuKind::Discrete),
+                                "integrated" => Some(GpuKind::Integrated),
+                                _ => None,
+                            }
+                        }
+                        "dedicated_bytes" => g.dedicated_bytes = v.parse().ok(),
+                        "hags" => {
+                            g.hags = match v {
+                                "on" => Some(true),
+                                "off" => Some(false),
+                                _ => None,
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ["disk", n, name] => {
+                    let Ok(n) = n.parse::<u32>() else { continue };
+                    let d = disks.entry(n).or_default();
+                    match *name {
+                        "model" => d.0 = Some(v.to_owned()),
+                        "class" => {
+                            d.1 = match v {
+                                "nvme" | "ssd" => Some(DiskClass::Nvme),
+                                "hdd" => Some(DiskClass::Hdd),
+                                _ => None,
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ["display", "0", "mode"] => refresh = parse_refresh(v),
+                ["display", "0", "vrr"] => vrr = Some(v.ends_with(" Hz")),
+                ["cpu", pkg, ccd, "l3_bytes"] => {
+                    let (Some(entity), Ok(bytes)) = (group_entity(pkg, ccd), v.parse::<u64>())
+                    else {
+                        continue;
+                    };
+                    if bytes > 0 && !ccd_l3.iter().any(|(e, _)| *e == entity) {
+                        ccd_l3.push((entity, bytes));
+                    }
+                }
+                ["cpu", pkg, ccd, name @ ("kind" | "efficiency_class")] => {
+                    let Some(entity) = group_entity(pkg, ccd) else {
+                        continue;
+                    };
+                    let g = ccd_groups.entry(entity).or_insert((None, None));
+                    if *name == "kind" {
+                        g.0 = g.0.or(GroupKind::parse(v));
+                    } else {
+                        g.1 = g.1.or(canonical(v).and_then(|d| d.parse().ok()));
+                    }
+                }
+                ["cpu", "vendor"] => {
+                    cpu_vendor = match v {
+                        "AuthenticAMD" => Some(CpuVendor::Amd),
+                        "GenuineIntel" => Some(CpuVendor::Intel),
+                        _ => None,
+                    }
+                }
+                ["cpu", "name"] => cpu_name = Some(v.to_owned()),
+                _ => {}
+            }
+        }
+        MachineFacts {
+            gpus: gpus
+                .into_values()
+                .filter(|g| !g.device.is_empty())
+                .collect(),
+            disks: disks
+                .into_values()
+                .filter_map(|(m, c)| {
+                    Some(DiskFact {
+                        model: m?,
+                        class: c?,
+                    })
+                })
+                .collect(),
+            display: refresh.map(|refresh_hz| DisplayInfo {
+                refresh_hz,
+                vrr: vrr.unwrap_or(false),
+            }),
+            ccd_l3,
+            cpu_vendor,
+            cpu_name,
+            ccd_groups,
+        }
+    }
+}
+
+/// A decimal written in canonical form (no sign, no leading zero), as the collector writes numbers.
+fn canonical(digits: &str) -> Option<&str> {
+    (!digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits == "0" || !digits.starts_with('0')))
+    .then_some(digits)
+}
+
+/// The group entity `cpu/pkgP/ccdC` of the key parts `pkgP` and `ccdC` (canonical decimals only, as the entity
+/// keys are written).
+fn group_entity(pkg: &str, ccd: &str) -> Option<EntityKey> {
+    let number = |part: &str, prefix: &str| -> Option<u16> {
+        canonical(part.strip_prefix(prefix)?)?.parse().ok()
+    };
+    Some(EntityKey::cpu_ccd(number(pkg, "pkg")?, number(ccd, "ccd")?))
+}
+
+/// The refresh rate of a mode text `<w>x<h> <rate> Hz` (invariant decimal point).
+fn parse_refresh(mode: &str) -> Option<f64> {
+    let rate = mode.strip_suffix(" Hz")?.rsplit(' ').next()?;
+    rate.parse::<f64>()
+        .ok()
+        .filter(|r| r.is_finite() && *r > 0.0)
+}
+
+/// One process row in its stored form (storage.md §5): the quantization of `perfy_store::procs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcRowIn {
+    pub pid: u64,
+    /// CreateTime, 100 ns since 1601.
+    pub create_time: i64,
+    pub parent_pid: u64,
+    /// Image name only (DEC-80).
+    pub image: String,
+    /// CPU time over the tick, 100 ns; `None` without a delta (RESET).
+    pub cpu_time: Option<i64>,
+    /// MiB.
+    pub working_set: i64,
+    /// MiB.
+    pub private_bytes: i64,
+    /// KiB; `None` without a delta.
+    pub io_read: Option<i64>,
+    pub io_write: Option<i64>,
+    /// GPU engine use: 3D, Compute and Video Codec in 0.1 % (M8.13); `None` without GPU data.
+    pub gpu: Option<[i64; 3]>,
+    /// In the process tree of an open `perfy run` (DEC-99 item 4): labelled BUILD.
+    pub in_run: bool,
+}
+
+/// The processes outside the rows, in stored form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OtherIn {
+    pub processes: i64,
+    /// 100 ns.
+    pub cpu_time: i64,
+    /// MiB.
+    pub private_bytes: i64,
+    /// KiB.
+    pub io_bytes: i64,
+}
+
+/// The stored process data of one second.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProcSecond {
+    pub rows: Vec<ProcRowIn>,
+    pub other: OtherIn,
+    /// The foreground row's (PID, CreateTime) (M8.13).
+    pub foreground: Option<(u64, i64)>,
+}
+
+/// One LSB of stored working set and private bytes (MiB) and of stored I/O bytes (KiB), storage.md §9.
+const MEMORY_LSB: u64 = 1 << 20;
+const IO_LSB: u64 = 1 << 10;
+/// Stored GPU engine use: LSBs per busy engine (0.1 %, `perfy_store::procs::GPU_LSB_PER_UNIT`).
+const GPU_LSB_PER_UNIT: f64 = 1000.0;
+
+/// A fraction in stored GPU LSBs (the store's `quantize_ratio`).
+fn quantize_ratio(v: f64) -> i64 {
+    if v.is_nan() {
+        return 0;
+    }
+    (v.clamp(0.0, 1.0) * GPU_LSB_PER_UNIT).round() as i64
+}
+/// Longest stored image name in UTF-8 bytes (`perfy_store::procs::MAX_IMAGE_BYTES`).
+const MAX_IMAGE_BYTES: usize = 1024;
+
+/// Bytes to LSBs, rounded half up and saturating (the store's `quantize_bytes`).
+fn quantize_bytes(bytes: u64, lsb: u64) -> i64 {
+    let q = bytes / lsb + u64::from(bytes % lsb >= lsb.div_ceil(2));
+    i64::try_from(q).unwrap_or(i64::MAX)
+}
+
+/// The stored form of a live process row: the store's quantization (`perfy_store::procs::quantize_row`; the
+/// collector's tests check that both agree) and image bound.
+pub fn stored_row(row: &ProcessRow) -> ProcRowIn {
+    let mut end = row.image.len().min(MAX_IMAGE_BYTES);
+    while !row.image.is_char_boundary(end) {
+        end -= 1;
+    }
+    ProcRowIn {
+        pid: row.pid,
+        create_time: row.create_time,
+        parent_pid: row.parent_pid,
+        image: row.image.get(..end).unwrap_or_default().to_owned(),
+        cpu_time: row.cpu_time.filter(|t| *t >= 0),
+        working_set: quantize_bytes(row.working_set, MEMORY_LSB),
+        private_bytes: quantize_bytes(row.private_bytes, MEMORY_LSB),
+        io_read: row.io_read_bytes.map(|b| quantize_bytes(b, IO_LSB)),
+        io_write: row.io_write_bytes.map(|b| quantize_bytes(b, IO_LSB)),
+        gpu: row.gpu.map(|g| {
+            [
+                quantize_ratio(g.util_3d),
+                quantize_ratio(g.util_compute),
+                quantize_ratio(g.util_video_codec),
+            ]
+        }),
+        in_run: row.in_run,
+    }
+}
+
+/// The stored form of a live process tick: rows bounded as the store bounds them (repeated instances
+/// dropped, rows beyond the maximum and rows whose PID does not fit an `i64` folded into "other").
+pub fn stored_second(tick: &ProcessTick) -> ProcSecond {
+    let mut data = tick.clone();
+    data.bound();
+    let mut other = data.other;
+    let mut rows = Vec::with_capacity(data.rows.len());
+    for row in &data.rows {
+        if i64::try_from(row.pid).is_ok() {
+            rows.push(stored_row(row));
+        } else {
+            other.absorb(row);
+        }
+    }
+    let foreground = data
+        .foreground
+        .filter(|&(pid, ct)| rows.iter().any(|r| (r.pid, r.create_time) == (pid, ct)));
+    ProcSecond {
+        rows,
+        foreground,
+        other: OtherIn {
+            processes: i64::from(other.processes),
+            cpu_time: other.cpu_time.max(0),
+            private_bytes: quantize_bytes(other.private_bytes, MEMORY_LSB),
+            io_bytes: quantize_bytes(other.io_bytes, IO_LSB),
+        },
+    }
+}
+
+/// Slow samples kept per series: a sample stays usable for three periods, so up to three overlap.
+const SLOW_KEPT: usize = 4;
+
+/// A slow-group sample waiting to be used.
+#[derive(Debug, Clone, Copy)]
+struct Slow {
+    tick: Timestamp,
+    period_us: i64,
+    value: Option<f64>,
+}
+
+/// Values of one second, by field and index.
+struct Values {
+    lp_busy: Vec<Option<f64>>,
+    lp_parked: Vec<Option<f64>>,
+    ccd_busy: Vec<Option<f64>>,
+    cpu: [Option<f64>; CPU_FIELDS],
+    mem: [Option<f64>; MEM_FIELDS],
+    gpu: Vec<[Option<f64>; GPU_FIELDS]>,
+    disk: Vec<[Option<f64>; DISK_FIELDS]>,
+    net: Vec<[Option<f64>; NET_FIELDS]>,
+    session: [Option<f64>; SESSION_FIELDS],
+}
+
+impl Values {
+    fn new(l: &Layout) -> Values {
+        Values {
+            lp_busy: vec![None; l.lp_core.len()],
+            lp_parked: vec![None; l.lp_core.len()],
+            ccd_busy: vec![None; l.ccds.len()],
+            cpu: [None; CPU_FIELDS],
+            mem: [None; MEM_FIELDS],
+            gpu: vec![[None; GPU_FIELDS]; l.gpus.len()],
+            disk: vec![[None; DISK_FIELDS]; l.disks.len()],
+            net: vec![[None; NET_FIELDS]; l.nets.len()],
+            session: [None; SESSION_FIELDS],
+        }
+    }
+
+    fn put(&mut self, slot: Slot, value: Option<f64>) {
+        let value = value.filter(|v| v.is_finite());
+        let i = slot.index;
+        let cell = match slot.field {
+            Field::LpBusy => self.lp_busy.get_mut(i),
+            Field::LpParked => self.lp_parked.get_mut(i),
+            Field::CcdBusy => self.ccd_busy.get_mut(i),
+            Field::Cpu(f) => self.cpu.get_mut(f as usize),
+            Field::Mem(f) => self.mem.get_mut(f as usize),
+            Field::Gpu(f) => self.gpu.get_mut(i).and_then(|a| a.get_mut(f as usize)),
+            Field::Disk(f) => self.disk.get_mut(i).and_then(|a| a.get_mut(f as usize)),
+            Field::Net(f) => self.net.get_mut(i).and_then(|a| a.get_mut(f as usize)),
+            Field::Session(f) => self.session.get_mut(f as usize),
+        };
+        if let Some(c) = cell {
+            // #83: several sources offer `gpu.util` for one adapter and one of them can miss the load
+            // entirely; the highest reading of the second counts, in any feed order (offline = online).
+            if slot.field == Field::Gpu(GpuField::Util) {
+                *c = match (*c, value) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+            } else {
+                *c = value;
+            }
+        }
+    }
+
+    fn cpu(&self, f: CpuField) -> Option<f64> {
+        self.cpu.get(f as usize).copied().flatten()
+    }
+
+    fn mem(&self, f: MemField) -> Option<f64> {
+        self.mem.get(f as usize).copied().flatten()
+    }
+
+    fn session(&self, f: SessionField) -> Option<f64> {
+        self.session.get(f as usize).copied().flatten()
+    }
+}
+
+/// Builds one [`SecondInput`] per second; keeps the state that spans seconds (slow samples, accumulated
+/// counters, the previous Memory Compression size).
+#[derive(Debug, Clone)]
+pub struct Mapper {
+    layout: Layout,
+    /// The last [`SLOW_KEPT`] samples of each slow series, oldest first.
+    slow: HashMap<SeriesId, Vec<Slow>>,
+    /// Slow samples already added to an accumulated counter, by series: the tick of the last one.
+    accumulated_slow: HashMap<SeriesId, Timestamp>,
+    evicted_total: Vec<f64>,
+    throttle_total: Vec<f64>,
+    prev_compressed: Option<(Timestamp, f64)>,
+}
+
+impl Mapper {
+    pub fn new(layout: Layout) -> Mapper {
+        Mapper {
+            evicted_total: vec![0.0; layout.gpus.len()],
+            throttle_total: vec![0.0; layout.disks.len()],
+            layout,
+            slow: HashMap::new(),
+            accumulated_slow: HashMap::new(),
+            prev_compressed: None,
+        }
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// A frame of a slower group (period > 1 s): kept for the seconds in `[tick + period, tick + 3·period)`.
+    pub fn slow(&mut self, tick: Timestamp, period_us: i64, samples: &[(SeriesId, Option<f64>)]) {
+        for (id, value) in samples {
+            if self.layout.reads(*id) {
+                let kept = self.slow.entry(*id).or_default();
+                if kept.iter().any(|s| s.tick >= tick) {
+                    continue;
+                }
+                kept.push(Slow {
+                    tick,
+                    period_us,
+                    value: *value,
+                });
+                if kept.len() > SLOW_KEPT {
+                    kept.remove(0);
+                }
+            }
+        }
+    }
+
+    /// One second: the samples of the 1 s group at `t` (stored values) and the stored process data of `t`
+    /// (`None` when the store keeps none for this second).
+    pub fn second(
+        &mut self,
+        t: Timestamp,
+        samples: &[(SeriesId, Option<f64>)],
+        procs: Option<&ProcSecond>,
+    ) -> SecondInput {
+        self.map(t, samples).with(procs)
+    }
+
+    /// One second without its process data (the online path decides from it whether the store keeps the
+    /// process rows of the second, then gives the classifier what the store keeps): see [`Mapped::with`].
+    pub fn map(&mut self, t: Timestamp, samples: &[(SeriesId, Option<f64>)]) -> Mapped {
+        let l = &self.layout;
+        let mut v = Values::new(l);
+        for (id, value) in samples {
+            if let Some(slot) = l.slots.get(id) {
+                v.put(*slot, *value);
+            }
+        }
+        // Per slow series, the newest sample whose window holds this second.
+        let mut due: Vec<(SeriesId, Slow)> = self
+            .slow
+            .iter()
+            .filter_map(|(id, kept)| {
+                kept.iter()
+                    .rev()
+                    .find(|s| {
+                        let from = s.tick.micros().saturating_add(s.period_us);
+                        let to = s
+                            .tick
+                            .micros()
+                            .saturating_add(s.period_us.saturating_mul(3));
+                        (from..to).contains(&t.micros())
+                    })
+                    .map(|s| (*id, *s))
+            })
+            .collect();
+        due.sort_by_key(|(id, s)| (s.tick, *id));
+        for (id, s) in &due {
+            if let Some(slot) = l.slots.get(id) {
+                let fresh = self
+                    .accumulated_slow
+                    .get(id)
+                    .is_none_or(|last| s.tick > *last);
+                if let (Field::Disk(DiskField::ThrottleTime), true) = (slot.field, fresh)
+                    && let Some(total) = self.throttle_total.get_mut(slot.index)
+                {
+                    *total += s.value.unwrap_or(0.0).max(0.0);
+                    self.accumulated_slow.insert(*id, s.tick);
+                }
+                v.put(*slot, s.value);
+            }
+        }
+        let mut input = SecondInput::empty(t);
+        input.cpu = self.cpu(&v);
+        input.mem = self.mem(t, &v);
+        input.gpus = self.gpus(&v);
+        input.disks = self.disks(&v);
+        input.nets = nets(&v);
+        input.frames = frames(&v);
+        input.session = session(&v);
+        input.unavailable = self.unavailable();
+        Mapped {
+            input,
+            gpu_memory: gpu_memory(&v),
+            thread: v.cpu(CpuField::ThreadMax).map(|t| t.clamp(0.0, 1.0)),
+            saturated: v
+                .cpu(CpuField::ThreadSaturated)
+                .map(|k| k.round().clamp(0.0, f64::from(u32::MAX)) as u32),
+        }
+    }
+
+    fn cpu(&self, v: &Values) -> CpuSignals {
+        let l = &self.layout;
+        let parked_known = v.lp_parked.iter().any(Option::is_some);
+        let is_parked = |i: usize| {
+            v.lp_parked
+                .get(i)
+                .copied()
+                .flatten()
+                .is_some_and(|p| p >= 0.5)
+        };
+        let busy: Vec<(usize, f64)> = v
+            .lp_busy
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.map(|b| (i, b)))
+            .collect();
+        let unparked: Vec<(usize, f64)> = busy
+            .iter()
+            .copied()
+            .filter(|(i, _)| !is_parked(*i))
+            .collect();
+        let mean = |xs: &[f64]| (!xs.is_empty()).then(|| xs.iter().sum::<f64>() / xs.len() as f64);
+        let u = mean(&unparked.iter().map(|(_, b)| *b).collect::<Vec<_>>());
+        let mut per_core: Vec<Option<f64>> = vec![None; l.cores];
+        for (i, b) in &unparked {
+            if let Some(c) = l.lp_core.get(*i).and_then(|c| per_core.get_mut(*c)) {
+                *c = Some(c.map_or(*b, |x: f64| x.max(*b)));
+            }
+        }
+        let u_core = mean(&per_core.iter().flatten().copied().collect::<Vec<_>>());
+        let parked_busy: Vec<f64> = busy
+            .iter()
+            .filter(|(i, _)| is_parked(*i))
+            .map(|(_, b)| *b)
+            .collect();
+        let ccd_busy: Vec<f64> = if v.ccd_busy.iter().all(Option::is_some) {
+            v.ccd_busy.iter().flatten().copied().collect()
+        } else {
+            Vec::new()
+        };
+        // A CCD is parked when each of its logical processors is (X3D-PLACEMENT).
+        let ccd_parked: Vec<bool> = if parked_known {
+            (0..l.ccds.len())
+                .map(|c| {
+                    let mut lps =
+                        (0..l.lp_ccd.len()).filter(|&i| l.lp_ccd.get(i) == Some(&Some(c)));
+                    let mut any = false;
+                    let all = lps.all(|i| {
+                        any = true;
+                        is_parked(i)
+                    });
+                    any && all
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // The share of each group's logical processors that are unparked (cpu-support.md §6.1).
+        let ccd_unparked: Vec<f64> = if parked_known {
+            (0..l.ccds.len())
+                .map(|c| {
+                    let lps: Vec<usize> = (0..l.lp_ccd.len())
+                        .filter(|&i| l.lp_ccd.get(i) == Some(&Some(c)))
+                        .collect();
+                    let unparked = lps.iter().filter(|&&i| !is_parked(i)).count();
+                    if lps.is_empty() {
+                        0.0
+                    } else {
+                        unparked as f64 / lps.len() as f64
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let msr_fields = [
+            CpuField::PackageTemp,
+            CpuField::TempLimit,
+            CpuField::Throttle,
+            CpuField::Pl1,
+            CpuField::Pl2,
+            CpuField::Pl1Time,
+        ];
+        let msr = msr_fields
+            .iter()
+            .any(|f| v.cpu(*f).is_some())
+            .then(|| MsrSignals {
+                package_temp_c: v.cpu(CpuField::PackageTemp),
+                temp_limit_c: v.cpu(CpuField::TempLimit),
+                throttle: v.cpu(CpuField::Throttle).and_then(throttle_bits),
+                pl1_w: v.cpu(CpuField::Pl1),
+                pl2_w: v.cpu(CpuField::Pl2),
+                pl1_time_s: v.cpu(CpuField::Pl1Time),
+            });
+        let sdk = [CpuField::Ppt, CpuField::PptLimit, CpuField::Tctl]
+            .iter()
+            .any(|f| v.cpu(*f).is_some())
+            .then(|| SdkSignals {
+                ppt_w: v.cpu(CpuField::Ppt),
+                ppt_limit_w: v.cpu(CpuField::PptLimit),
+                tctl_c: v.cpu(CpuField::Tctl),
+                chtc_limit_c: v.cpu(CpuField::HtcLimit),
+                ..SdkSignals::default()
+            });
+        CpuSignals {
+            busy: u,
+            busy_core: u_core,
+            ready_threads: v.cpu(CpuField::Ready),
+            unparked: parked_known
+                .then(|| {
+                    u32::try_from(
+                        v.lp_busy.len() - (0..v.lp_busy.len()).filter(|i| is_parked(*i)).count(),
+                    )
+                    .ok()
+                })
+                .flatten(),
+            parked_max_busy: parked_known.then(|| parked_busy.iter().copied().fold(0.0, f64::max)),
+            max_lp_busy: busy.iter().map(|(_, b)| *b).reduce(f64::max),
+            ccd_busy,
+            ccd_parked,
+            freq_mhz: v.cpu(CpuField::Freq).map(|hz| hz / 1e6),
+            stored_reference_mhz: None,
+
+            sdk,
+            package_power_w: v.cpu(CpuField::PackagePower),
+            dpc_time: v.cpu(CpuField::Dpc),
+            interrupt_time: v.cpu(CpuField::Interrupt),
+            whea_events: None,
+            ccd_unparked,
+            msr,
+        }
+    }
+
+    fn mem(&mut self, t: Timestamp, v: &Values) -> MemSignals {
+        let total = v.mem(MemField::Total).filter(|x| *x > 0.0);
+        let frac = |x: Option<f64>, of: Option<f64>| match (x, of) {
+            (Some(x), Some(of)) if of > 0.0 => Some(x / of),
+            _ => None,
+        };
+        let bytes = |x: Option<f64>| x.filter(|x| *x >= 0.0).map(|x| x.round() as u64);
+        let compressed = v.mem(MemField::Compressed);
+        let growth = match (self.prev_compressed, compressed) {
+            (Some((pt, pv)), Some(c)) if t.micros_since(pt) == SECOND_US => Some(c - pv),
+            _ => None,
+        };
+        self.prev_compressed = compressed.map(|c| (t, c));
+        MemSignals {
+            available: frac(v.mem(MemField::Available), total),
+            commit: frac(v.mem(MemField::Commit), v.mem(MemField::CommitLimit)),
+            commit_bytes: bytes(v.mem(MemField::Commit)),
+            commit_limit_bytes: bytes(v.mem(MemField::CommitLimit)),
+            pages_input_per_s: v.mem(MemField::PagesInput),
+            standby: frac(v.mem(MemField::Standby), total),
+            compression_growth_bytes_per_s: growth,
+            gpu_committed_bytes: None,
+            vm_commit_bytes: None,
+            vm_working_set_bytes: None,
+            // The `.wslconfig` cap is not read (only its hash is kept): the default cap, half the RAM.
+            vm_cap_bytes: total.map(|t| (t / 2.0).round() as u64),
+        }
+    }
+
+    fn gpus(&mut self, v: &Values) -> Vec<GpuSignals> {
+        let mut out = Vec::new();
+        for (i, a) in v.gpu.iter().enumerate() {
+            let get = |f: GpuField| a.get(f as usize).copied().flatten();
+            let evicted = get(GpuField::Evicted);
+            if let (Some(e), Some(total)) = (evicted, self.evicted_total.get_mut(i)) {
+                *total += e.max(0.0);
+            }
+            if a.iter().take(GPU_ADAPTER_FIELDS).all(Option::is_none) {
+                continue;
+            }
+            out.push(GpuSignals {
+                adapter: i,
+                util_3d: get(GpuField::Util3d),
+                util_compute: get(GpuField::Compute),
+                util_copy: get(GpuField::Copy),
+                util_video_codec: get(GpuField::VideoCodec),
+                util_other: get(GpuField::Other),
+                util: get(GpuField::Util),
+                local_bytes: get(GpuField::Dedicated)
+                    .or_else(|| get(GpuField::VramUsed))
+                    .filter(|b| *b >= 0.0)
+                    .map(|b| b.round() as u64),
+                evicted_bytes_total: evicted
+                    .and_then(|_| self.evicted_total.get(i))
+                    .map(|t| t.round() as u64),
+                hotspot_c: get(GpuField::Hotspot),
+                // #79: range-checked where they are read (`score::gpu_power_cap_w`, `gpu_hotspot_limit_c`).
+                power_cap_w: get(GpuField::PowerLimit),
+                hotspot_limit_c: get(GpuField::HotspotLimit),
+                board_power_w: get(GpuField::BoardPower).filter(|w| *w >= 0.0),
+                mem_activity: get(GpuField::MemActivity).map(|a| a.clamp(0.0, 1.0)),
+                ..GpuSignals::default()
+            });
+        }
+        out
+    }
+
+    fn disks(&self, v: &Values) -> Vec<DiskSignals> {
+        let mut out = Vec::new();
+        for (i, a) in v.disk.iter().enumerate() {
+            if a.iter().all(Option::is_none) {
+                continue;
+            }
+            let get = |f: DiskField| a.get(f as usize).copied().flatten();
+            let (rb, wb) = (get(DiskField::ReadBytes), get(DiskField::WriteBytes));
+            let (ro, wo) = (get(DiskField::ReadOps), get(DiskField::WriteOps));
+            let (rl, wl) = (get(DiskField::ReadLatency), get(DiskField::WriteLatency));
+            // Mean transfer latency: the latencies weighted by their operations.
+            let mut weighted = 0.0;
+            let mut ops = 0.0;
+            for (lat, n) in [(rl, ro), (wl, wo)] {
+                if let (Some(lat), Some(n)) = (lat, n)
+                    && n > 0.0
+                {
+                    weighted += lat * n;
+                    ops += n;
+                }
+            }
+            let transfers = match (ro, wo) {
+                (None, None) => None,
+                (r, w) => Some(r.unwrap_or(0.0) + w.unwrap_or(0.0)),
+            };
+            let bytes = match (rb, wb) {
+                (None, None) => None,
+                (r, w) => Some(r.unwrap_or(0.0) + w.unwrap_or(0.0)),
+            };
+            out.push(DiskSignals {
+                disk: i,
+                busy: get(DiskField::Busy),
+                latency_ms: (ops > 0.0).then(|| weighted / ops * 1000.0),
+                queue: get(DiskField::Queue),
+                read_bytes_per_s: rb,
+                write_bytes_per_s: wb,
+                avg_transfer_bytes: match (bytes, transfers) {
+                    (Some(b), Some(n)) if n > 0.0 => Some(b / n),
+                    _ => None,
+                },
+                read_latency_ms: rl.map(|s| s * 1000.0),
+                write_latency_ms: wl.map(|s| s * 1000.0),
+                nvme_thermal_events: get(DiskField::ThrottleTime)
+                    .and_then(|_| self.throttle_total.get(i))
+                    .map(|t| t.round() as u64),
+                composite_c: get(DiskField::Temp),
+                wctemp_c: None,
+            });
+        }
+        out
+    }
+
+    fn unavailable(&self) -> Vec<(Source, ReasonCode)> {
+        let mut out = Vec::new();
+        if !self.layout.has.contains("agent") {
+            out.push((Source::Agent, ReasonCode::NoAgentInSession));
+        }
+        // Neither the Ryzen Master SDK nor the broker's IntelMSR reads: the classifier names the one of the CPU's
+        // vendor (`explain::missing_sources`, N3C-F10).
+        if !self.layout.has.contains("sdk") && !self.layout.has.contains("msr") {
+            out.push((Source::RyzenMasterSdk, ReasonCode::BrokerNotRunning));
+        }
+        if !self.layout.has.contains("adlx") && !self.layout.has.contains("adl") {
+            out.push((Source::Adlx, ReasonCode::NoAgentInSession));
+        }
+        if !self.layout.has.contains("presentmon") {
+            out.push((Source::PresentMon, ReasonCode::NotPresent));
+        }
+        out
+    }
+}
+
+fn mib_bytes(mib: i64) -> u64 {
+    u64::try_from(mib).unwrap_or(0).saturating_mul(MIB)
+}
+
+fn kib_bytes(kib: Option<i64>) -> Option<f64> {
+    kib.map(|k| k.max(0) as f64 * KIB)
+}
+
+fn nets(v: &Values) -> Vec<NetSignals> {
+    let mut out = Vec::new();
+    for (i, a) in v.net.iter().enumerate() {
+        if a.iter().all(Option::is_none) {
+            continue;
+        }
+        let get = |f: NetField| a.get(f as usize).copied().flatten();
+        let phy = match (get(NetField::LinkRx), get(NetField::LinkTx)) {
+            (None, None) => None,
+            (r, t) => Some(r.unwrap_or(0.0).max(t.unwrap_or(0.0)) * 8.0),
+        };
+        let errors: Vec<f64> = [
+            NetField::RxErrors,
+            NetField::TxErrors,
+            NetField::RxDiscards,
+            NetField::TxDiscards,
+        ]
+        .iter()
+        .filter_map(|f| get(*f))
+        .collect();
+        out.push(NetSignals {
+            interface: i,
+            rx_bytes_per_s: get(NetField::Rx),
+            tx_bytes_per_s: get(NetField::Tx),
+            phy_bps: phy,
+            rssi_dbm: get(NetField::Rssi),
+            segments_sent_per_s: None,
+            segments_retransmitted_per_s: None,
+            errors_per_s: (!errors.is_empty()).then(|| errors.iter().sum()),
+        });
+    }
+    out
+}
+
+/// The agent's session facts: the Game Mode setting (only "off" is a fact about Game Mode being active, see the
+/// module documentation) and the Interactive flag.
+fn session(v: &Values) -> SessionSignals {
+    SessionSignals {
+        foreground: None,
+        game_mode: v
+            .session(SessionField::GameModeSetting)
+            .filter(|s| *s < 0.5)
+            .map(|_| false),
+        interactive: v.session(SessionField::Interactive).map(|i| i >= 0.5),
+    }
+}
+
+/// The processes holding the most GPU memory per adapter (AI.1): (adapter, PID, local bytes, non-local bytes).
+/// A rank without a valid PID is skipped; a missing byte count is 0.
+fn gpu_memory(v: &Values) -> Vec<(usize, u32, u64, u64)> {
+    let bytes = |x: Option<f64>| x.filter(|b| *b >= 0.0).map_or(0, |b| b.round() as u64);
+    let mut out = Vec::new();
+    for (i, a) in v.gpu.iter().enumerate() {
+        let get = |f: GpuField| a.get(f as usize).copied().flatten();
+        for (pid, local, nonlocal) in [
+            (
+                GpuField::FirstPid,
+                GpuField::FirstLocal,
+                GpuField::FirstNonLocal,
+            ),
+            (
+                GpuField::SecondPid,
+                GpuField::SecondLocal,
+                GpuField::SecondNonLocal,
+            ),
+        ] {
+            let Some(pid) = get(pid).filter(|p| *p >= 1.0 && *p <= f64::from(u32::MAX)) else {
+                continue;
+            };
+            out.push((i, pid as u32, bytes(get(local)), bytes(get(nonlocal))));
+        }
+    }
+    out
+}
+
+fn frames(v: &Values) -> Option<FrameSignals> {
+    let p50 = v.cpu(CpuField::FrameP50).filter(|f| *f > 0.0)?;
+    let ms = |f: CpuField| v.cpu(f).filter(|x| *x >= 0.0).map(|x| x * 1000.0);
+    let pid = v
+        .cpu(CpuField::FramePid)
+        .filter(|p| *p >= 1.0 && *p <= f64::from(u32::MAX))
+        .map_or(0, |p| p as u32);
+    Some(FrameSignals {
+        // CreateTime comes from the process rows in `Mapped::with`.
+        process: ProcessKey {
+            pid,
+            create_time: 0,
+        },
+        // SG4-F24: a stored rate outside 0 to MAX_FRAME_FPS, or a negative p99, is not used; nor is a fallback
+        // rate from the median above MAX_FRAME_FPS (R3-F02).
+        fps: v
+            .cpu(CpuField::FrameFps)
+            .filter(|f| (0.0..=perfy_model::metrics::MAX_FRAME_FPS).contains(f))
+            .or(Some(1.0 / p50).filter(|f| *f <= perfy_model::metrics::MAX_FRAME_FPS)),
+        frame_ms: Some(p50 * 1000.0),
+        frame_p99_ms: ms(CpuField::FrameP99),
+        cpu_busy_ms: ms(CpuField::FrameCpuBusy),
+        gpu_busy_ms: ms(CpuField::FrameGpuBusy),
+        cpu_wait_ms: ms(CpuField::FrameCpuWait),
+        sync_interval: v
+            .cpu(CpuField::FrameSync)
+            .filter(|s| (0.0..=4.0).contains(s))
+            .map(|s| s as u32),
+        // A code outside PresentMon's 0-7 (metrics.md) or not whole is not used.
+        present_mode: v
+            .cpu(CpuField::FrameMode)
+            .filter(|m| (0.0..=7.0).contains(m) && m.fract() == 0.0)
+            .map(|m| m as u8),
+        dropped: v.cpu(CpuField::FrameDropped).filter(|d| *d >= 0.0),
+    })
+}
+
+/// One second mapped from its series; [`Mapped::with`] adds the process data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mapped {
+    input: SecondInput,
+    /// `gpu.proc.*`: (adapter, PID, local bytes, non-local bytes), joined with the process rows in
+    /// [`Mapped::with`].
+    gpu_memory: Vec<(usize, u32, u64, u64)>,
+    /// `cpu.thread.max_busy` and `cpu.thread.saturated`.
+    thread: Option<f64>,
+    saturated: Option<u32>,
+}
+
+impl Mapped {
+    pub fn t(&self) -> Timestamp {
+        self.input.t
+    }
+
+    /// The input of the second with its stored process data (`None`: the store keeps none for it, for
+    /// example an IDLE second thinned away): the process list, the "other" bucket, the VM's commit and working
+    /// set, and the owner of the busiest thread. Pure: it may be called twice.
+    pub fn with(&self, procs: Option<&ProcSecond>) -> SecondInput {
+        let mut input = self.input.clone();
+        let vm: Option<(u64, u64)> = procs.map(|p| {
+            p.rows
+                .iter()
+                .filter(|r| crate::workload::is_vm_process(&r.image))
+                .fold((0u64, 0u64), |(private, ws), r| {
+                    (
+                        private.saturating_add(mib_bytes(r.private_bytes)),
+                        ws.saturating_add(mib_bytes(r.working_set)),
+                    )
+                })
+        });
+        input.mem.vm_commit_bytes = vm.map(|(p, _)| p);
+        input.mem.vm_working_set_bytes = vm.map(|(_, w)| w);
+        let (mut processes, other) = processes(self.thread, self.saturated, procs);
+        // GPU memory (AI.1): the instance of each `gpu.proc.*` PID created last among the second's rows.
+        if let Some(list) = processes.as_mut() {
+            for &(adapter, pid, local, nonlocal) in &self.gpu_memory {
+                if let Some(p) = list
+                    .iter_mut()
+                    .filter(|p| p.key.pid == pid)
+                    .max_by_key(|p| p.key.create_time)
+                {
+                    p.gpu_memory.push(ProcessGpuMemory {
+                        adapter,
+                        local_bytes: local,
+                        nonlocal_bytes: nonlocal,
+                    });
+                }
+            }
+        }
+        // The presenting process: the instance of `frame.pid` created last among the second's rows.
+        if let Some(f) = input.frames.as_mut()
+            && f.process.pid != 0
+        {
+            f.process.create_time = processes
+                .iter()
+                .flatten()
+                .filter(|p| p.key.pid == f.process.pid)
+                .map(|p| p.key.create_time)
+                .max()
+                .unwrap_or(0);
+        }
+        // The foreground (M8.13): the stored foreground row, when the second has its rows.
+        input.session.foreground = procs.and_then(|p| p.foreground).and_then(|(pid, ct)| {
+            let key = ProcessKey {
+                pid: u32::try_from(pid).ok()?,
+                create_time: ct,
+            };
+            processes
+                .iter()
+                .flatten()
+                .any(|p| p.key == key)
+                .then_some(key)
+        });
+        input.processes = processes;
+        input.other = other;
+        input
+    }
+}
+
+/// The process list of a second, and the "other" bucket.
+fn processes(
+    t: Option<f64>,
+    k: Option<u32>,
+    procs: Option<&ProcSecond>,
+) -> (Option<Vec<ProcessSample>>, Option<OtherProcesses>) {
+    let mut list: Vec<ProcessSample> = Vec::new();
+    if let Some(p) = procs {
+        let mut rows: Vec<&ProcRowIn> = p.rows.iter().collect();
+        rows.sort_by_key(|r| (r.pid, r.create_time));
+        for r in &rows {
+            let Ok(pid) = u32::try_from(r.pid) else {
+                continue;
+            };
+            // The parent: the parent PID's row created last at or before the child.
+            let parent = rows
+                .iter()
+                .filter(|q| {
+                    q.pid == r.parent_pid && q.create_time <= r.create_time && q.pid != r.pid
+                })
+                .max_by_key(|q| q.create_time)
+                .and_then(|q| {
+                    Some(ProcessKey {
+                        pid: u32::try_from(q.pid).ok()?,
+                        create_time: q.create_time,
+                    })
+                });
+            let io = match (kib_bytes(r.io_read), kib_bytes(r.io_write)) {
+                (None, None) => 0.0,
+                (a, b) => a.unwrap_or(0.0) + b.unwrap_or(0.0),
+            };
+            list.push(ProcessSample {
+                key: ProcessKey {
+                    pid,
+                    create_time: r.create_time,
+                },
+                parent,
+                image: r.image.clone(),
+                cpu: r
+                    .cpu_time
+                    .map_or(0.0, |c| c.max(0) as f64 / HUNDRED_NS_PER_S),
+                saturated_threads: 0,
+                top_thread: None,
+                private_bytes: mib_bytes(r.private_bytes),
+                io_bytes_per_s: io,
+                gpu: r
+                    .gpu
+                    .map(|g| ProcessGpu {
+                        adapter: ANY_ADAPTER,
+                        util_3d: g[0].max(0) as f64 / GPU_LSB_PER_UNIT,
+                        util_compute: g[1].max(0) as f64 / GPU_LSB_PER_UNIT,
+                        util_video_codec: g[2].max(0) as f64 / GPU_LSB_PER_UNIT,
+                        local_bytes: 0,
+                        nonlocal_bytes: 0,
+                    })
+                    .into_iter()
+                    .collect(),
+                // Joined from `gpu.proc.*` in `Mapped::with`.
+                gpu_memory: Vec::new(),
+                // DEC-99 item 4: `perfy run` tags its process tree BUILD.
+                label: r.in_run.then_some(crate::workload::Workload::Build),
+            });
+        }
+    }
+    if let Some(t) = t {
+        // The owner of the busiest thread: the row with the most CPU among those using at least t CPUs.
+        let owner = list
+            .iter_mut()
+            .filter(|p| p.key.pid != 0 && p.cpu + 1e-9 >= t)
+            .max_by(|a, b| a.cpu.total_cmp(&b.cpu).then(b.key.cmp(&a.key)));
+        let thread = ThreadSample { tid: 0, busy: t };
+        match owner {
+            Some(p) => {
+                p.top_thread = Some(thread);
+                p.saturated_threads = k.unwrap_or(0);
+            }
+            None => list.push(ProcessSample {
+                top_thread: Some(thread),
+                saturated_threads: k.unwrap_or(0),
+                ..ProcessSample::default()
+            }),
+        }
+    }
+    let other = procs.map(|p| OtherProcesses {
+        processes: u32::try_from(p.other.processes.max(0)).unwrap_or(u32::MAX),
+        cpu: p.other.cpu_time.max(0) as f64 / HUNDRED_NS_PER_S,
+        private_bytes: mib_bytes(p.other.private_bytes),
+        io_bytes_per_s: p.other.io_bytes.max(0) as f64 * KIB,
+    });
+    let any = procs.is_some() || t.is_some();
+    (any.then_some(list), other)
+}
+
+#[cfg(test)]
+#[path = "mapper_tests.rs"]
+mod tests;

@@ -1,0 +1,157 @@
+# Hardware compatibility without owning the hardware
+
+How Perfy grows from this machine (Ryzen 9 9950X3D, RX 9070, MSI NCT6687D-R board) to NVIDIA and Intel GPUs, Intel
+CPUs, other AMD generations and other boards, when the developer cannot buy test hardware. Coverage comes in layers
+(vendor-neutral first), and each layer has a way to be tested here: fakes at Perfy's own boundaries, fixtures from
+public register dumps and user reports, short paid cloud sessions, and testers.
+
+Status: plan, 2026-10-10; decisions C-D1 to C-D8 taken (section 8, DEC-122). Research notes with sources, dates and
+confidence: the session scratchpad `compat\gpu-apis.txt`, `cpu-board.txt`, `testing.txt` (facts marked *(unverified)*
+below were not confirmed at the source).
+
+## 1. Constraints
+
+- No hardware purchase. Tests that need a device run on rented machines, on testers' machines, or against fakes.
+- The rules stay: read-only hardware access through allow-lists (DEC-107), vendor DLLs only through the verified
+  loader (sensors.md §9), no network, no personal identifiers in captures, a licence-clean repository (AGENTS.md §7),
+  a security gate before any new privileged code runs.
+- A source Perfy cannot verify on real hardware ships as "untested" in Sensors & coverage, never as silently trusted.
+
+## 2. Priorities
+
+Steam Hardware Survey, September 2026 (Windows): Intel CPUs 52.6 %, AMD 47.4 %; all 15 most common GPUs are NVIDIA
+GeForce (RTX 5070, 5060, 5060 Ti, 4060, 3060, laptop RTX 4060/5060, GTX 1650). Order:
+
+1. NVIDIA GeForce GPUs.
+2. Intel CPUs (temperature, power, hybrid P/E cores) and the boards that carry them.
+3. Board sensor chips of the four brands (Nuvoton NCT67xx/NCT668x, ITE IT86xx/IT879x), DIMM temperatures on Intel.
+4. Other AMD generations (Zen 1-4), older Radeon.
+5. Intel integrated and Arc GPUs.
+
+## 3. Layers
+
+| Layer | What | Works on | Needs |
+|---|---|---|---|
+| L0 Vendor-neutral | PDH GPU engines and memory, D3DKMT temperature (WDDM 2.4+), Windows energy meter (EMI: AMD and Intel RAPL, within about 0.1 % of the MSR *(likely)*), CPU sets with EfficiencyClass (P/E cores), SMBIOS, storage IOCTLs | every vendor | nothing new |
+| L1 Capability-driven | every source probes, then reports Supported, Not supported (reason) or Untested; "not supported" is a normal state | every source | design rule, already the pattern |
+| L2 Vendor libraries (agent, user level) | NVML for NVIDIA; Intel IGCL or Level Zero Sysman | NVIDIA, Intel GPUs | loader extension, licence decisions |
+| L3 PawnIO modules (broker, SYSTEM) | IntelMSR (read_msr only), SmbusI801 (SPD5118 reads), AMDFamily17 for Zen 1-4, LpcIO for more Super I/O chips | Intel CPUs, Intel boards, other chips | DEC-107 allow-list entries, security gate |
+
+Measured here: through D3DKMT, the RX 9070 gives a usable temperature, but fan, power, memory clock and PCIe read 0
+or implausible values. Temperature is the only cross-vendor value worth showing; the rest comes from L2.
+
+### 3.1 NVIDIA (L2)
+
+- NVML (`nvml.dll`, shipped with the driver in System32 for DCH drivers): temperature, power and energy, clocks, fan
+  %, VRAM, utilisation including the memory controller, P-state, throttle reasons, PCIe generation, width and
+  throughput. GeForce has "limited support": every call may return NOT_SUPPORTED. No read needs administrator rights
+  per the documentation; use from Session 0 is not needed (the agent runs as the user).
+- Hand-written declarations for about 15 functions, resolved with GetProcAddress (versioned `_vN` symbols vary with the
+  driver), loaded by full path through the verified loader. The `nvml-wrapper` crate is not usable (a proc-macro
+  dependency, loading by bare name).
+- NVAPI is skipped: no power reading, and hotspot/memory temperatures only through undocumented calls.
+- The AI design (ai-inference.md) gains memory-controller use and PCIe traffic directly.
+- Implemented (CP.1, 2026-10-10, [sensors.md](sensors.md) §5.7): crate `perfy-gpu-nvidia` (agent only, DEC-123),
+  declarations written from the public documentation (C-D1), trust by signer and version range (C-D4), the agent's
+  NVIDIA source merged with the AMD one, series of source `nvml`, a fake `nvml.dll` for the tests (M1) and
+  `perfy-agent --probe-nvml <file>` for the first real run. Untested on NVIDIA hardware: the M4 session (after the
+  user's approval of its cost) runs the probe first; the version range, the signer spelling, the link count of the
+  System32 file and the modules NVML loads are confirmed or corrected from its report.
+
+### 3.2 Intel CPUs (L0, L3)
+
+- Power: EMI channels, parsed generically; the Intel channel layout is confirmed from a tester's `doctor` output.
+- Temperature: only through PawnIO IntelMSR: `IA32_THERM_STATUS` 0x19C, `IA32_PACKAGE_THERM_STATUS` 0x1B1,
+  `IA32_TEMPERATURE_TARGET` 0x1A2 (TjMax), `PERF_STATUS` 0x198, APERF/MPERF, RAPL energy. The module can also write six
+  MSRs (power limits, OC mailbox): Perfy's allow-list (`pawnio_calls.rs`) permits `read_msr` on these addresses only.
+  The call has no CPU argument: per-core temperatures pin the helper thread to each core *(likely)*.
+- Hybrid cores: EfficiencyClass 1 for P-cores and 0 for E-cores; per-class frequency from PDH needs checking against a
+  tester's report *(unverified)*.
+- No route without a driver: ACPI thermal zones report board or static values; Intel Power Gadget is discontinued and
+  Intel PCM needs its own driver.
+
+### 3.3 Board sensor chips and DIMMs (L3)
+
+- Detection is generic (ports 0x2E/0x4E, chip ID in 0x20/0x21, logical device 0x07, base in 0x60/0x61): already within
+  DEC-107. Each new chip family needs its register map and per-board scaling (voltage dividers, fan header names).
+- Brands since 2020: ASUS NCT6798D, NCT6799D, NCT6701D plus the ASUS EC; MSI NCT6686D, NCT6687D(-R); Gigabyte IT8688E,
+  IT8689E, IT8696E plus a second ITE chip at 0x4E (IT8792E, IT87952E); ASRock NCT6796D, NCT6799D, NCT6686D.
+- No datasheet is public for these chips. Facts (chip IDs, register addresses, scaling ratios, header names) are
+  restated in Perfy's own format with attribution; translating LibreHardwareMonitor's MPL-2.0 tables or the GPL Linux
+  drivers is not allowed (DEC-04, licence-clean repository).
+- Some boards need a write DEC-107 forbids: clearing the Nuvoton I/O-space lock (register 0x28 bit 4, NCT6791D to
+  NCT6701D) or enabling a disabled monitor (register 0x30). Decision C-D3.
+- DIMMs on Intel: SmbusI801 allows any address; Perfy's allow-list keeps SPD5118 temperature reads at 0x50-0x57. The
+  firmware's SPD write protection blocks writes, not reads *(likely)*. DDR4 thermal sensors (0x18-0x1F, register
+  0x05) exist on few desktop modules.
+- AMD Zen 1-4: the module already loaded (AMDFamily17 covers families 17h-1Ah); the SMN addresses per family go into
+  the allow-list.
+
+### 3.4 Intel GPUs (L2, last)
+
+- IGCL (`ControlLib.dll`, ships with the driver): temperature, energy, clocks, fans, throttle flags, each with a
+  supported flag; Intel's own issues show B580 counters reading 0. Proprietary licence ("solely for use on Intel
+  platforms"); bindings derived from its headers conflict with AGENTS.md §7. Decision C-D2.
+- Level Zero Sysman (MIT): needs administrator rights for temperature and energy on Arc B580; counters often broken.
+  Not suitable for a user-level agent.
+- Until C-D2 is decided: Intel GPUs on L0 only (PDH, D3DKMT temperature).
+
+## 4. Testing without the hardware
+
+| Method | Tests | Where | Cost |
+|---|---|---|---|
+| M1 Fake at Perfy's boundary | a test-only fake DLL exporting the NVML symbols Perfy calls (or IGCL), with scripted values, NOT_SUPPORTED, versioned symbols missing; the existing fake PawnIO executor (`Exec`, `Locks` seams) with register-map fixtures per chip | this machine, every gate | none |
+| M2 Register-map fixtures | per chip family: a register snapshot plus expected decoded values, from public dumps (LibreHardwareMonitor reports in its issues, coreboot `superiotool` dumps, `groeck/module-tests` as a format reference), scrubbed, facts restated | this machine | none |
+| M3 Error paths of L0 | the Microsoft Basic Render Driver (always present, also on GPU-less VMs) exercises the D3DKMT filter and failures | this machine, any VM | none |
+| M4 Cloud GPU session | AWS g4dn.xlarge, a whole Tesla T4, Windows Server, GRID or Gaming driver (WDDM): NVML temperature and power on real hardware, fan N/A (passive card); about USD 0.71/h *(likely)*; one scripted session of 1-2 h per milestone, results as a replay trace | rented | about USD 2 per session |
+| M5 vGPU session | Azure NVadsA10 v5 (partial A10): NVML returns NOT_SUPPORTED for sensors, utilisation only: tests the "not supported" paths | rented | about USD 0.73/h *(likely)* |
+| M6 Intel bare metal | a rented Intel desktop-class server (for example Hetzner EX44, i5-13500, monthly, no minimum term *(unverified)*): IntelMSR, EMI, hybrid cores; its board likely has a server management chip, not a consumer Super I/O chip (ask for the board model first) | rented | about EUR 39 for one month *(unverified)* |
+| M7 Testers | a hardware report command (section 5) run by friends or colleagues; each report becomes a fixture and a capability record | testers | none |
+
+No virtual machine exposes CPU temperature, MSRs, Super I/O or SMBus: CPU and board sensors are tested through M1,
+M2, M6 and M7 only. Intel Arc cannot be rented anywhere: M1 and M7 only.
+
+## 5. Hardware report (for testers)
+
+- `perfy report --hardware`: the inventory, every source's capability and status, the vendor library versions, and
+  (opt-in, with the broker) one snapshot of the detected chips' register maps; redacted by default (no serial numbers,
+  UUIDs, MAC addresses, user or computer names; LibreHardwareMonitor's report includes board serial numbers, Perfy's
+  must not).
+- `cargo xtask scrub` checks a report before it becomes a fixture; `perfy-replay` turns it into a replay trace.
+- The tester sends the file by hand; Perfy sends nothing (no network).
+
+## 6. Security and licences
+
+- NVML and IGCL load in the agent (user level) through the verified loader: full path, signer (NVIDIA, Intel), file
+  version range; no hash pin, because the driver updates them (DEC-101 keeps hash pins for SYSTEM-side code only).
+  Decision C-D4.
+- Every new PawnIO module or call: an allow-list entry, a diff review and a gate (as SG5). New writes beyond DEC-107
+  only by an explicit decision (C-D3).
+- NVML's header carries an NVIDIA royalty-free licence that requires its disclaimer in documentation and code comments;
+  hand-written declarations from the public documentation avoid copying the header. Decision C-D1.
+
+## 7. Phases
+
+| ID | Phase | Tested by | Ships as |
+|---|---|---|---|
+| CP.0 | L1 everywhere: Untested status, capability records, the hardware report and its scrubbing | M1, M3 | supported |
+| CP.1 | NVIDIA through NVML: loader, about 15 calls, mapping to the existing GPU series, AI memory-controller and PCIe | M1 (every gate), M4 once, M5 once | untested until M4 passes, then supported for the T4 path; GeForce confirmed by a tester (M7) |
+| CP.2 | Intel CPU: EMI channel parsing, hybrid cores, IntelMSR read allow-list with per-core pinning | M1, M2, M6 | untested until M6 or a tester |
+| CP.3 | Board chips: Nuvoton NCT6798D/NCT6799D/NCT6701D/NCT6686D, ITE IT8688E/IT8689E/IT8696E and the second ITE chip, per-board tables for the most common boards per brand | M1, M2, M7 | per chip: untested until one tester report matches |
+| CP.4 | DIMMs on Intel (SmbusI801 SPD5118) and Zen 1-4 SMN tables | M1, M2, M7 | untested until a tester |
+| CP.5 | Intel GPUs: L0 now; IGCL after C-D2 | M1, M7 | untested |
+
+Each phase also updates the threat model, dependencies.md (if any crate is added: none expected), and sensors.md.
+
+## 8. Decisions
+
+| ID | Question | Options | Decision (DEC-122) |
+|---|---|---|---|
+| C-D1 | NVML declarations | (a) hand-written from the public documentation, the NVIDIA disclaimer in the docs; (b) generate from `nvml.h` (licence text in the repository) | (a) |
+| C-D2 | Intel GPU library | (a) IGCL with independently written declarations, after a licence check; (b) L0 only (PDH, D3DKMT temperature); (c) Level Zero (needs admin on Arc) | (b) now, revisit (a) |
+| C-D3 | Boards whose sensor chip is locked (ASUS NCT6791D-NCT6701D) | (a) show "locked by the board" and read nothing more; (b) allow the one unlock write per chip, as a DEC-107 amendment with a gate | (a) |
+| C-D4 | Vendor DLL trust for user-level libraries | (a) signer + version range; (b) hash pins updated per driver release | (a) |
+| C-D5 | Paid cloud sessions | (a) AWS g4dn about USD 2 per milestone; (b) none, testers only | (a), and no cost is incurred without the user's explicit approval of each session |
+| C-D6 | Intel bare metal | (a) one month of a rented Intel server for CP.2; (b) testers only | (b) first; rented servers are planned where they test something testers cannot, each with its cost approved first |
+| C-D7 | Testers | (a) a few known people with the hardware report; (b) public beta later | (a) |
+| C-D8 | Order | as section 2; or Intel CPUs first (52.6 % of CPUs) | as section 2: NVIDIA first (the GPU carries most limiter decisions in games and AI) |

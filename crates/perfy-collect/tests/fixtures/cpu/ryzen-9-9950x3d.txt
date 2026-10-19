@@ -1,0 +1,22 @@
+# AMD Ryzen 9 9950X3D (this machine, sensors.md §3.2): CCD0 with 96 MiB V-Cache L3, CCD1 32 MiB
+# Measured layout of the development machine (M0b.2): 2 dies, cores 0-7 on CCD0, all EfficiencyClass 0.
+cpu vendor=AuthenticAMD family=0x1A model=0x44 stepping=0x0 name="AMD Ryzen 9 9950X3D 16-Core Processor"
+cache l2 id=0-15 kib=1024
+cache l3 id=0 kib=98304
+cache l3 id=1 kib=32768
+core lps=0,1 class=0 l2=0 l3=0 die=0
+core lps=2,3 class=0 l2=1 l3=0 die=0
+core lps=4,5 class=0 l2=2 l3=0 die=0
+core lps=6,7 class=0 l2=3 l3=0 die=0
+core lps=8,9 class=0 l2=4 l3=0 die=0
+core lps=10,11 class=0 l2=5 l3=0 die=0
+core lps=12,13 class=0 l2=6 l3=0 die=0
+core lps=14,15 class=0 l2=7 l3=0 die=0
+core lps=16,17 class=0 l2=8 l3=1 die=1
+core lps=18,19 class=0 l2=9 l3=1 die=1
+core lps=20,21 class=0 l2=10 l3=1 die=1
+core lps=22,23 class=0 l2=11 l3=1 die=1
+core lps=24,25 class=0 l2=12 l3=1 die=1
+core lps=26,27 class=0 l2=13 l3=1 die=1
+core lps=28,29 class=0 l2=14 l3=1 die=1
+core lps=30,31 class=0 l2=15 l3=1 die=1

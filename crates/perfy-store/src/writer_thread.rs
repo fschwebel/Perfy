@@ -1,0 +1,664 @@
+//! The writer thread (storage.md §6): the only owner of the write connection.
+//!
+//! It applies frames from a bounded queue (back-pressure on the samplers), answers flushes and status
+//! requests, and runs the store's maintenance on the same connection: once at start and then every
+//! [`ThreadConfig::maintenance_every`] (and on request), `Writer::seal_due(now)` seals the blocks of idle
+//! groups, and when `jobs::is_due(now)` says so (once per UTC day from 00:05 UTC) `Writer::run_daily` rolls
+//! up, compacts, applies retention and vacuums (storage.md §10). `now` comes from the injected clock; the
+//! interval is measured on the monotonic clock. On shutdown, or when every sender is gone, the pending
+//! samples are committed as a last stage row.
+//!
+//! Process sections ([`FrameSender::send_processes`]) are queued just before the frame of their tick; the
+//! thread keeps the last one and hands it to `Writer::accept_with_processes` with the next frame of its group
+//! (frames of other groups, sent by other threads, may come in between). A section not followed by its frame
+//! is dropped and counted.
+//!
+//! Lifecycle events ([`FrameSender::event`]: Suspend, Resume, clock steps) are committed with the next stage
+//! row or flush, so a Suspend followed by a flush is durable when the flush answers.
+
+use crate::catalogue;
+use crate::event::Event;
+use crate::jobs::{self, DAILY_KEY, JobPolicy, JobReport};
+use crate::labels::{EpisodeRow, SessionRow};
+use crate::writer::{ProcStats, Writer, WriterError};
+use perfy_model::frame::{GroupFrame, GroupId};
+use perfy_model::identity::{SeriesDesc, SeriesId};
+use perfy_model::inventory::Snapshot;
+use perfy_model::process::ProcessSection;
+use perfy_model::time::{Clock, Timestamp};
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Commands queued before a sender blocks.
+pub const DEFAULT_CAPACITY: usize = 1024;
+/// Time between two maintenance passes.
+pub const DEFAULT_MAINTENANCE_EVERY: Duration = Duration::from_secs(60);
+
+const STOPPED: &str = "the writer thread has stopped";
+
+/// How the writer thread runs.
+pub struct ThreadConfig {
+    /// Bound of the command queue (back-pressure).
+    pub capacity: usize,
+    /// The UTC time of maintenance passes (`seal_due` and the daily job).
+    pub clock: Arc<dyn Clock>,
+    /// A maintenance pass at start and then at this interval; `None`: only on request
+    /// ([`WriterHandle::maintain`]).
+    pub maintenance_every: Option<Duration>,
+    pub jobs: JobPolicy,
+}
+
+impl ThreadConfig {
+    /// The defaults: a queue of [`DEFAULT_CAPACITY`] commands, maintenance every
+    /// [`DEFAULT_MAINTENANCE_EVERY`], the default job policy.
+    pub fn new(clock: Arc<dyn Clock>) -> ThreadConfig {
+        ThreadConfig {
+            capacity: DEFAULT_CAPACITY,
+            clock,
+            maintenance_every: Some(DEFAULT_MAINTENANCE_EVERY),
+            jobs: JobPolicy::default(),
+        }
+    }
+}
+
+/// Requests to the writer thread.
+enum Command {
+    Frame(GroupFrame),
+    /// The process rows of the next frame's tick.
+    Processes(Box<ProcessSection>),
+    /// A lifecycle event, committed with the next stage row.
+    Event(Event),
+    /// Commit everything pending now; the answer comes after the commit.
+    Flush(mpsc::Sender<Result<FlushReport, String>>),
+    Status(mpsc::Sender<WriterStatus>),
+    /// Run a maintenance pass now.
+    Maintain(mpsc::Sender<Result<Maintenance, String>>),
+    /// Commit everything pending, then stop.
+    Shutdown(mpsc::Sender<Result<FlushReport, String>>),
+    /// An inventory snapshot, stored at once if its facts changed (with its change events).
+    Inventory(Box<Snapshot>),
+    /// The facts of some families read again, stored at once onto the latest snapshot if they changed.
+    InventoryFamilies(Box<crate::inventory::FamiliesReading>),
+    /// A limiter episode or a workload session, committed with the next stage row.
+    Episode(Box<EpisodeRow>),
+    Session(Box<SessionRow>),
+    /// Register a series described after start (device or configuration change).
+    Register(
+        Box<SeriesDesc>,
+        GroupId,
+        mpsc::Sender<Result<SeriesId, String>>,
+    ),
+    /// The relabel of one sealed label block (RELABEL), committed at once in its own transaction.
+    Relabel(
+        Box<crate::relabel::Rewrite>,
+        mpsc::Sender<Result<crate::relabel::Applied, RelabelRefusal>>,
+    ),
+}
+
+/// Why the writer did not apply a relabel rewrite (N3R-F05).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelabelRefusal {
+    /// The database is full: the block stays pending until space returns.
+    DiskFull,
+    /// The writer did not answer in time, or has stopped.
+    Unanswered(String),
+    /// The rewrite's transaction failed (a refused rewrite, a SQLite error): the cause may last.
+    Failed(String),
+}
+
+impl std::fmt::Display for RelabelRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RelabelRefusal::DiskFull => f.write_str("the database is full"),
+            RelabelRefusal::Unanswered(e) | RelabelRefusal::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+/// The answer to a flush or shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlushReport {
+    /// Samples written by this flush.
+    pub written: usize,
+    /// Frames refused or dropped since the thread started.
+    pub rejected_frames: u64,
+}
+
+/// What one maintenance pass did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Maintenance {
+    /// Blocks sealed by this pass (idle groups, and the seals of the daily job).
+    pub blocks_sealed: u64,
+    /// The daily job's report, if it was due.
+    pub daily: Option<JobReport>,
+    /// Pages released by the continuation of a vacuum that stopped at its budget (T4-F05); the daily job's
+    /// own vacuum is in `daily`.
+    pub vacuumed_pages: u64,
+    /// What this pass's share of the blob rewrite did (R2-F02).
+    pub rewrite: crate::migrate::Report,
+}
+
+/// The writer thread's counters and state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WriterStatus {
+    /// Frames applied since the thread started.
+    pub frames_accepted: u64,
+    /// Frames refused since the thread started: a tick not after the group's last one, in a sealed block,
+    /// dropped while the disk is full, or an error.
+    pub frames_rejected: u64,
+    /// Series in the catalogue.
+    pub series: u64,
+    /// Samples in memory, not yet in a stage row or a sealed block.
+    pub pending_samples: usize,
+    /// Blocks sealed since the writer was opened (on a new block's first tick, by maintenance, by the
+    /// daily job and at resume).
+    pub blocks_sealed: u64,
+    /// The UTC day of the last complete daily job.
+    pub daily_done: Option<Timestamp>,
+    /// While commits fail with SQLITE_FULL: the latest tick when the episode began.
+    pub disk_full_since: Option<Timestamp>,
+    /// The last error of a frame, a flush or a maintenance pass.
+    pub last_error: Option<String>,
+    /// When the thread last committed a stage row (its clock's UTC, after the command that committed it).
+    pub last_stage_commit: Option<Timestamp>,
+    /// Process sections and rows received, and those dropped.
+    pub processes: ProcStats,
+}
+
+struct State {
+    writer: Writer,
+    clock: Arc<dyn Clock>,
+    jobs: JobPolicy,
+    accepted: u64,
+    rejected: u64,
+    last_error: Option<String>,
+    /// The process section waiting for its frame.
+    section: Option<ProcessSection>,
+    /// Stage commits seen, and the time the last new one was seen.
+    stage_commits: u64,
+    last_stage_commit: Option<Timestamp>,
+}
+
+impl State {
+    /// Records the time of a stage commit made by the command just handled.
+    fn note_commits(&mut self) {
+        let commits = self.writer.stage_commits();
+        if commits != self.stage_commits {
+            self.stage_commits = commits;
+            self.last_stage_commit = Some(self.clock.now_utc());
+        }
+    }
+
+    fn processes(&mut self, section: ProcessSection) {
+        if self.section.replace(section).is_some() {
+            self.writer.count_dropped_section();
+        }
+    }
+
+    fn accept(&mut self, frame: &GroupFrame) {
+        // A frame of another group (sent by another thread, for example the label frames of the online
+        // classifier) leaves the section waiting for the frame of its own group.
+        let section = match &self.section {
+            Some(s) if s.group != frame.group => None,
+            _ => self.section.take(),
+        };
+        match self.writer.accept_with_processes(frame, section.as_ref()) {
+            Ok(true) => self.accepted += 1,
+            Ok(false) => self.rejected += 1,
+            Err(e) => {
+                self.rejected += 1;
+                self.last_error = Some(e.to_string());
+            }
+        }
+    }
+
+    fn flush(&mut self) -> Result<FlushReport, String> {
+        let written = self.writer.stage().map_err(|e| e.to_string());
+        if let Err(e) = &written {
+            self.last_error = Some(format!("flush: {e}"));
+        }
+        Ok(FlushReport {
+            written: written?,
+            rejected_frames: self.rejected,
+        })
+    }
+
+    fn maintain(&mut self) -> Result<Maintenance, String> {
+        let now = self.clock.now_utc();
+        let before = self.writer.sealed_blocks();
+        let (daily, vacuumed_pages) = self.maintain_at(now).map_err(|e| {
+            let e = format!("maintenance: {e}");
+            self.last_error = Some(e.clone());
+            e
+        })?;
+        // R2-F02: best effort, after the seals and the daily job; an error ends the rewrite for this run and
+        // is reported, the rest of the pass stands.
+        let rewrite = self
+            .writer
+            .continue_rewrite(self.jobs.rewrite_budget)
+            .unwrap_or_else(|e| {
+                self.last_error = Some(format!("maintenance: {e}"));
+                crate::migrate::Report::default()
+            });
+        Ok(Maintenance {
+            blocks_sealed: self.writer.sealed_blocks() - before,
+            daily,
+            vacuumed_pages,
+            rewrite,
+        })
+    }
+
+    /// Seals due blocks, then runs the daily job if it is due, or else continues its vacuum (T4-F05).
+    fn maintain_at(&mut self, now: Timestamp) -> Result<(Option<JobReport>, u64), WriterError> {
+        self.writer.seal_due(now)?;
+        if jobs::is_due(self.writer.connection(), now)? {
+            let report = self.writer.run_daily(now, &self.jobs)?;
+            if let Some(e) = &report.vacuum_error {
+                // Best effort (T4-F04): reported, and the job is done for the day.
+                self.last_error = Some(format!("maintenance: vacuum: {e}"));
+            }
+            return Ok((Some(report), 0));
+        }
+        Ok((None, self.writer.continue_vacuum(now, &self.jobs)?))
+    }
+
+    fn status(&mut self) -> WriterStatus {
+        let conn = self.writer.connection();
+        let series = catalogue::epoch(conn).map_err(|e| e.to_string());
+        let daily_done = jobs::mark(conn, DAILY_KEY).map_err(|e| e.to_string());
+        for e in [series.as_ref().err(), daily_done.as_ref().err()]
+            .into_iter()
+            .flatten()
+        {
+            self.last_error = Some(format!("status: {e}"));
+        }
+        WriterStatus {
+            frames_accepted: self.accepted,
+            frames_rejected: self.rejected,
+            series: series.unwrap_or(0),
+            pending_samples: self.writer.block().pending_samples(),
+            blocks_sealed: self.writer.sealed_blocks(),
+            daily_done: daily_done.ok().flatten(),
+            disk_full_since: self.writer.disk_full().map(|f| f.since),
+            last_error: self.last_error.clone(),
+            last_stage_commit: self.last_stage_commit,
+            processes: self.writer.proc_stats(),
+        }
+    }
+
+    fn run(mut self, receiver: mpsc::Receiver<Command>, every: Option<Duration>) {
+        let mut next = every.map(|every| {
+            let _ = self.maintain();
+            Instant::now() + every
+        });
+        loop {
+            let message = match next {
+                Some(at) => receiver.recv_timeout(at.saturating_duration_since(Instant::now())),
+                None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match message {
+                Ok(Command::Frame(frame)) => {
+                    self.accept(&frame);
+                    self.note_commits();
+                }
+                Ok(Command::Processes(section)) => self.processes(*section),
+                Ok(Command::Event(event)) => self.writer.record(event),
+                Ok(Command::Episode(e)) => {
+                    if !self.writer.record_episode(*e) {
+                        self.last_error =
+                            Some("an episode that cannot be stored was dropped".into());
+                    }
+                }
+                Ok(Command::Session(s)) => {
+                    if !self.writer.record_session(*s) {
+                        self.last_error =
+                            Some("a session that cannot be stored was dropped".into());
+                    }
+                }
+                Ok(Command::Inventory(snapshot)) => {
+                    if let Err(e) = self.writer.record_inventory(&snapshot) {
+                        self.last_error = Some(format!("inventory: {e}"));
+                    }
+                }
+                Ok(Command::InventoryFamilies(reading)) => {
+                    if let Err(e) = self.writer.record_inventory_families(&reading) {
+                        self.last_error = Some(format!("inventory: {e}"));
+                    }
+                }
+                Ok(Command::Flush(answer)) => {
+                    let report = self.flush();
+                    self.note_commits();
+                    let _ = answer.send(report);
+                }
+                Ok(Command::Status(answer)) => {
+                    let _ = answer.send(self.status());
+                }
+                Ok(Command::Maintain(answer)) => {
+                    let _ = answer.send(self.maintain());
+                }
+                Ok(Command::Shutdown(answer)) => {
+                    let _ = answer.send(self.flush());
+                    return;
+                }
+                Ok(Command::Register(desc, group, answer)) => {
+                    let now = self.clock.now_utc();
+                    let _ = answer.send(
+                        self.writer
+                            .register_series(&desc, group, now)
+                            .map_err(|e| e.to_string()),
+                    );
+                }
+                Ok(Command::Relabel(rewrite, answer)) => {
+                    let applied = self.writer.relabel_block(&rewrite).map_err(|e| match e {
+                        WriterError::DiskFull => RelabelRefusal::DiskFull,
+                        other => RelabelRefusal::Failed(other.to_string()),
+                    });
+                    if let Err(e) = &applied {
+                        self.last_error = Some(format!("relabel: {e}"));
+                    }
+                    let _ = answer.send(applied);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    // Every handle is gone: keep what is pending.
+                    let _ = self.flush();
+                    return;
+                }
+            }
+            if let (Some(at), Some(every)) = (next, every)
+                && Instant::now() >= at
+            {
+                let _ = self.maintain();
+                next = Some(Instant::now() + every);
+            }
+        }
+    }
+}
+
+/// Queues frames for the writer thread; cloneable for several samplers.
+#[derive(Clone)]
+pub struct FrameSender(mpsc::SyncSender<Command>);
+
+impl FrameSender {
+    /// Queues a frame; blocks while the queue is full. Fails once the writer thread has stopped.
+    pub fn send(&self, frame: GroupFrame) -> Result<(), String> {
+        self.0
+            .send(Command::Frame(frame))
+            .map_err(|_| STOPPED.to_owned())
+    }
+
+    /// Queues the process rows of the frame sent next (same group and tick); blocks while the queue is full.
+    pub fn send_processes(&self, section: ProcessSection) -> Result<(), String> {
+        self.0
+            .send(Command::Processes(Box::new(section)))
+            .map_err(|_| STOPPED.to_owned())
+    }
+
+    /// Queues a lifecycle event (Suspend, Resume, clock step), committed with the next stage row or flush.
+    pub fn event(&self, event: Event) -> Result<(), String> {
+        self.0
+            .send(Command::Event(event))
+            .map_err(|_| STOPPED.to_owned())
+    }
+
+    /// Queues an event without waiting: `Err` when the queue is full or the writer thread has stopped (a
+    /// caller that must not block, such as a pipe session storing an annotation).
+    pub fn try_event(&self, event: Event) -> Result<(), String> {
+        self.0.try_send(Command::Event(event)).map_err(|e| match e {
+            mpsc::TrySendError::Full(_) => "the writer queue is full".to_owned(),
+            mpsc::TrySendError::Disconnected(_) => STOPPED.to_owned(),
+        })
+    }
+
+    /// Queues a limiter episode of the online classifier, committed with the next stage row or flush.
+    pub fn episode(&self, episode: EpisodeRow) -> Result<(), String> {
+        self.0
+            .send(Command::Episode(Box::new(episode)))
+            .map_err(|_| STOPPED.to_owned())
+    }
+
+    /// Queues a workload session of the online classifier, committed with the next stage row or flush.
+    pub fn session(&self, session: SessionRow) -> Result<(), String> {
+        self.0
+            .send(Command::Session(Box::new(session)))
+            .map_err(|_| STOPPED.to_owned())
+    }
+
+    /// Queues an inventory snapshot; the writer stores it at once if its facts changed, with its change
+    /// events (sensors.md section 12).
+    pub fn inventory(&self, snapshot: Snapshot) -> Result<(), String> {
+        self.0
+            .send(Command::Inventory(Box::new(snapshot)))
+            .map_err(|_| STOPPED.to_owned())
+    }
+
+    /// Queues the facts of some families read again without waiting; the writer stores them onto the latest
+    /// snapshot if they changed, with their change events (`inventory::record_families_with`, N3L-F05). `Err` when
+    /// the queue is full or the writer thread has stopped (N3L-F04: the Advice evaluation that sends them must not
+    /// wait for a stalled writer; the reading is then not stored).
+    pub fn try_inventory_families(
+        &self,
+        reading: crate::inventory::FamiliesReading,
+    ) -> Result<(), String> {
+        self.0
+            .try_send(Command::InventoryFamilies(Box::new(reading)))
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => "the writer queue is full".to_owned(),
+                mpsc::TrySendError::Disconnected(_) => STOPPED.to_owned(),
+            })
+    }
+
+    /// Sends a request and waits for its answer at most `timeout` after it is queued.
+    fn ask<T>(
+        &self,
+        command: impl FnOnce(mpsc::Sender<Result<T, String>>) -> Command,
+        timeout: Duration,
+    ) -> Result<T, String> {
+        let (answer, wait) = mpsc::channel();
+        self.0
+            .send(command(answer))
+            .map_err(|_| STOPPED.to_owned())?;
+        wait.recv_timeout(timeout).map_err(|e| match e {
+            RecvTimeoutError::Timeout => "the writer thread did not answer in time".to_owned(),
+            RecvTimeoutError::Disconnected => STOPPED.to_owned(),
+        })?
+    }
+
+    /// Commits every frame sent before and waits at most `timeout` for the commit (before a suspend).
+    pub fn flush(&self, timeout: Duration) -> Result<FlushReport, String> {
+        self.ask(Command::Flush, timeout)
+    }
+
+    /// Applies the relabel of one sealed label block (RELABEL, `Writer::relabel_block`) and waits at most `timeout`
+    /// for its commit; a refusal says whether it may last (N3R-F05).
+    pub fn relabel(
+        &self,
+        rewrite: crate::relabel::Rewrite,
+        timeout: Duration,
+    ) -> Result<crate::relabel::Applied, RelabelRefusal> {
+        let (answer, wait) = mpsc::channel();
+        self.0
+            .send(Command::Relabel(Box::new(rewrite), answer))
+            .map_err(|_| RelabelRefusal::Unanswered(STOPPED.to_owned()))?;
+        wait.recv_timeout(timeout).map_err(|e| {
+            RelabelRefusal::Unanswered(match e {
+                RecvTimeoutError::Timeout => "the writer thread did not answer in time".to_owned(),
+                RecvTimeoutError::Disconnected => STOPPED.to_owned(),
+            })
+        })?
+    }
+
+    /// The writer thread's counters (a full disk among them), waiting at most `timeout` after the request is
+    /// queued.
+    pub fn status(&self, timeout: Duration) -> Result<WriterStatus, String> {
+        let (answer, wait) = mpsc::channel();
+        self.0
+            .send(Command::Status(answer))
+            .map_err(|_| STOPPED.to_owned())?;
+        wait.recv_timeout(timeout).map_err(|e| match e {
+            RecvTimeoutError::Timeout => "the writer thread did not answer in time".to_owned(),
+            RecvTimeoutError::Disconnected => STOPPED.to_owned(),
+        })
+    }
+
+    /// Registers a series described after start in `group` and returns its id (the same id for a known
+    /// key); waits at most `timeout`.
+    pub fn register_series(
+        &self,
+        desc: &SeriesDesc,
+        group: GroupId,
+        timeout: Duration,
+    ) -> Result<SeriesId, String> {
+        self.ask(
+            |answer| Command::Register(Box::new(desc.clone()), group, answer),
+            timeout,
+        )
+    }
+}
+
+/// The controlling side of a running writer thread.
+pub struct WriterHandle {
+    sender: mpsc::SyncSender<Command>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Starts the writer thread. With [`ThreadConfig::maintenance_every`] set, a maintenance pass runs before
+/// the first command is read.
+pub fn spawn(writer: Writer, config: ThreadConfig) -> std::io::Result<WriterHandle> {
+    let (sender, receiver) = mpsc::sync_channel::<Command>(config.capacity);
+    let state = State {
+        stage_commits: writer.stage_commits(),
+        last_stage_commit: None,
+        writer,
+        clock: config.clock,
+        jobs: config.jobs,
+        accepted: 0,
+        rejected: 0,
+        last_error: None,
+        section: None,
+    };
+    let every = config.maintenance_every;
+    let thread = std::thread::Builder::new()
+        .name("perfy-writer".to_owned())
+        .spawn(move || state.run(receiver, every))?;
+    Ok(WriterHandle {
+        sender,
+        thread: Some(thread),
+    })
+}
+
+/// A sender whose queue no writer thread reads, with room for `capacity` commands: a stalled writer as its senders
+/// see it (tests of callers that must not wait for the writer, N3L-F04). The queue stays open while the returned
+/// [`Unread`] lives.
+pub fn unread(capacity: usize) -> (FrameSender, Unread) {
+    let (sender, receiver) = mpsc::sync_channel::<Command>(capacity);
+    (FrameSender(sender), Unread(receiver))
+}
+
+/// The queue of [`unread`].
+pub struct Unread(mpsc::Receiver<Command>);
+
+impl Unread {
+    /// Takes every queued command and returns how many there were.
+    pub fn drain(&self) -> usize {
+        self.0.try_iter().count()
+    }
+}
+
+impl WriterHandle {
+    fn request<T>(
+        &self,
+        command: impl FnOnce(mpsc::Sender<T>) -> Command,
+    ) -> Result<mpsc::Receiver<T>, String> {
+        let (answer, wait) = mpsc::channel();
+        self.sender
+            .send(command(answer))
+            .map_err(|_| STOPPED.to_owned())?;
+        Ok(wait)
+    }
+
+    /// Queues a frame; blocks while the queue is full.
+    pub fn send(&self, frame: GroupFrame) -> Result<(), String> {
+        self.sender
+            .send(Command::Frame(frame))
+            .map_err(|_| STOPPED.to_owned())
+    }
+
+    /// Queues the process rows of the frame sent next (same group and tick).
+    pub fn send_processes(&self, section: ProcessSection) -> Result<(), String> {
+        self.sender
+            .send(Command::Processes(Box::new(section)))
+            .map_err(|_| STOPPED.to_owned())
+    }
+
+    /// A sender of frames for another thread.
+    pub fn sender(&self) -> FrameSender {
+        FrameSender(self.sender.clone())
+    }
+
+    /// Commits everything sent so far and waits for the commit.
+    pub fn flush(&self) -> Result<FlushReport, String> {
+        self.request(Command::Flush)?
+            .recv()
+            .map_err(|_| STOPPED.to_owned())?
+    }
+
+    /// The thread's counters once it has applied every command sent before; an error if it does not
+    /// answer within `timeout` (busy with a long daily job, or the queue is full).
+    pub fn status(&self, timeout: Duration) -> Result<WriterStatus, String> {
+        let deadline = Instant::now() + timeout;
+        let (answer, wait) = mpsc::channel();
+        let mut command = Command::Status(answer);
+        loop {
+            match self.sender.try_send(command) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Disconnected(_)) => return Err(STOPPED.to_owned()),
+                Err(mpsc::TrySendError::Full(back)) => {
+                    if Instant::now() >= deadline {
+                        return Err("the writer thread is busy".to_owned());
+                    }
+                    command = back;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        wait.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|e| match e {
+                RecvTimeoutError::Timeout => "the writer thread is busy".to_owned(),
+                RecvTimeoutError::Disconnected => STOPPED.to_owned(),
+            })
+    }
+
+    /// Runs a maintenance pass now and waits for it.
+    pub fn maintain(&self) -> Result<Maintenance, String> {
+        self.request(Command::Maintain)?
+            .recv()
+            .map_err(|_| STOPPED.to_owned())?
+    }
+
+    /// Whether the writer thread has ended (it ends only at `shutdown()`, or after a panic): nothing sent is
+    /// stored any more.
+    pub fn is_stopped(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Commits everything pending and stops the thread.
+    pub fn shutdown(mut self) -> Result<FlushReport, String> {
+        let report = self
+            .request(Command::Shutdown)?
+            .recv()
+            .map_err(|_| STOPPED.to_owned())?;
+        if let Some(thread) = self.thread.take() {
+            thread
+                .join()
+                .map_err(|_| "the writer thread panicked".to_owned())?;
+        }
+        report
+    }
+}
+
+#[cfg(test)]
+#[path = "writer_thread_tests.rs"]
+mod tests;

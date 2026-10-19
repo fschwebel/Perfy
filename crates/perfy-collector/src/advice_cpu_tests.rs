@@ -1,0 +1,267 @@
+//! CPU-TELEMETRY (next step 60) over fixture stores written through the store's own writer: the integrated GPU's
+//! 3D use in the seconds labelled in use (D12) and the broker's Intel power limits and throttle seconds (D14), and
+//! the day-0 items they give through `advice_cmd::evaluate`.
+#![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
+use super::*;
+use perfy_analyze::advice::{Check, Item, RuleId, State as Verdict};
+use perfy_collect::groups::LABEL_GROUP;
+use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+use perfy_model::identity::SeriesId;
+use perfy_model::inventory::Item as InvItem;
+use perfy_model::metrics;
+use perfy_store::db::{Access, open};
+use perfy_store::writer::{StagePolicy, Writer};
+use perfy_testkit::TestDir;
+
+/// 2026-10-01T00:00:00Z, a UTC midnight.
+const DAY0: i64 = 1_790_812_800;
+const DAY_S: i64 = 86_400;
+const H: i64 = 3_600;
+/// The evaluation time: day 6 at noon (the window starts on day -1 at noon).
+const NOW: i64 = DAY0 + 6 * DAY_S + 12 * H;
+const DISCRETE: &str = r"PCI\VEN_1002&DEV_7550&SUBSYS_1&REV_C0\4&1&0&0";
+const INTEGRATED: &str = r"PCI\VEN_1002&DEV_13C0&SUBSYS_1&REV_C1\4&2&0&0";
+const FAST: GroupId = GroupId(1);
+
+/// A Ryzen with integrated graphics reserving 2 GiB next to a discrete card, or an Intel i9-13900K without them.
+fn inventory(intel: bool) -> Vec<(&'static str, &'static str)> {
+    if intel {
+        return vec![
+            ("cpu.vendor", "GenuineIntel"),
+            ("cpu.name", "13th Gen Intel(R) Core(TM) i9-13900K"),
+            ("gpu.0.kind", "discrete"),
+            ("gpu.0.device", "1002:7550"),
+            ("gpu.0.vram", "16 GiB"),
+        ];
+    }
+    vec![
+        ("cpu.vendor", "AuthenticAMD"),
+        ("cpu.name", "AMD Ryzen 9 9950X3D 16-Core Processor"),
+        ("gpu.0.kind", "discrete"),
+        ("gpu.0.device", "1002:7550"),
+        ("gpu.0.vram", "16 GiB"),
+        ("gpu.1.kind", "integrated"),
+        ("gpu.1.device", "1002:13C0"),
+        ("gpu.1.vram", "2 GiB"),
+        ("memory.0.size", "32 GiB"),
+        ("memory.1.size", "32 GiB"),
+    ]
+}
+
+/// A store over the window: the label state and both GPUs' 3D use each second of `runs`, and the broker's
+/// Intel package series each second of `broker`.
+struct Fixture {
+    w: Writer,
+    state: SeriesId,
+    igpu: SeriesId,
+    dgpu: SeriesId,
+    /// PL1, PL2, Tau and the throttle mask.
+    intel: [SeriesId; 4],
+}
+
+impl Fixture {
+    fn new(dir: &TestDir, intel: bool) -> Fixture {
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, StagePolicy::default());
+        let items: Vec<InvItem> = inventory(intel)
+            .iter()
+            .map(|(k, v)| InvItem::new(k, v).expect("item"))
+            .collect();
+        let since = Timestamp::from_secs(DAY0 - DAY_S);
+        w.record_inventory(&Snapshot::new(since, items).expect("snapshot"))
+            .expect("inventory");
+        w.register_group(FAST, "1s", 1_000_000).expect("group");
+        let gl = LABEL_GROUP.id;
+        w.register_group(gl, LABEL_GROUP.name, LABEL_GROUP.period_us)
+            .expect("label group");
+        let mut reg = |metric: &str, entity: EntityKey, source: &str, g: GroupId| {
+            let d = metrics::desc(metric, entity, source).expect("desc");
+            w.register_series(&d, g, since).expect("series")
+        };
+        let gpu = |id: &str| EntityKey::gpu(id).expect("gpu");
+        let state = reg("label.state", EntityKey::system(), "analytics", gl);
+        let igpu = reg("gpu.util.3d", gpu(INTEGRATED), "pdh", FAST);
+        let dgpu = reg("gpu.util.3d", gpu(DISCRETE), "pdh", FAST);
+        let package = EntityKey::cpu_package(0);
+        let intel = [
+            "cpu.pl1.limit",
+            "cpu.pl2.limit",
+            "cpu.pl1.time",
+            "cpu.throttle",
+        ]
+        .map(|m| reg(m, package.clone(), "pawnio", FAST));
+        Fixture {
+            w,
+            state,
+            igpu,
+            dgpu,
+            intel,
+        }
+    }
+
+    fn put(&mut self, group: GroupId, t: i64, values: &[(SeriesId, f64)]) {
+        self.w
+            .accept(&GroupFrame {
+                group,
+                tick: Timestamp::from_secs(t),
+                samples: values
+                    .iter()
+                    .map(|&(id, v)| {
+                        (
+                            id,
+                            Sample {
+                                value: Some(v),
+                                flags: SampleFlags::NONE,
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+            .expect("accept");
+    }
+
+    /// `seconds` seconds from `start` labelled `state`, the integrated GPU at `igpu` and the discrete one at 60 %.
+    fn run(mut self, start: i64, seconds: i64, state: State, igpu: f64) -> Self {
+        for t in start..start + seconds {
+            self.put(LABEL_GROUP.id, t, &[(self.state, f64::from(state.code()))]);
+            self.put(FAST, t, &[(self.igpu, igpu), (self.dgpu, 0.6)]);
+        }
+        self
+    }
+
+    /// `seconds` seconds from `start` of the broker's PL1, PL2, Tau and throttle mask.
+    fn broker(mut self, start: i64, seconds: i64, values: [f64; 4]) -> Self {
+        for t in start..start + seconds {
+            let samples: Vec<(SeriesId, f64)> = self.intel.iter().copied().zip(values).collect();
+            self.put(FAST, t, &samples);
+        }
+        self
+    }
+
+    fn view(mut self, dir: &TestDir) -> StoreView {
+        self.w.stage().expect("stage");
+        drop(self.w);
+        StoreView::open(&dir.join("perfy.db")).expect("view")
+    }
+}
+
+fn now() -> Timestamp {
+    Timestamp::from_secs(NOW)
+}
+
+fn item(view: &StoreView, rule: RuleId) -> Item {
+    let e = crate::advice_cmd::evaluate(view, now()).expect("evaluate");
+    e.day0.item(rule, Check::DayZero).expect("item").clone()
+}
+
+/// D12: only the seconds labelled in use count; an idle hour of heavy integrated-GPU use (a screen saver on the
+/// board's output, say) does not, nor a second outside the 7 days. 2 h in use at 0.2 % is advice, with the figures.
+#[test]
+fn the_integrated_gpu_use_counts_only_the_seconds_in_use() {
+    let dir = TestDir::new("advice-cpu-igpu-unused");
+    let view = Fixture::new(&dir, false)
+        .run(NOW - 8 * DAY_S, H, State::Limited, 0.9)
+        .run(DAY0 + 2 * DAY_S + 20 * H, H, State::Limited, 0.002)
+        .run(DAY0 + 2 * DAY_S + 21 * H, H, State::Idle, 0.9)
+        .run(DAY0 + 4 * DAY_S + 20 * H, H, State::Unconstrained, 0.002)
+        .view(&dir);
+    let entries = view.series().expect("catalogue");
+    let inventory = view.latest_inventory().expect("inventory");
+    let used = igpu_use(&view, &entries, inventory.as_ref(), now()).expect("read");
+    assert_eq!(used.len(), 1, "{used:?}");
+    let u = &used[0];
+    assert_eq!(u.gpu, "1");
+    assert_eq!(u.active_seconds, 2 * 3600);
+    assert!((u.mean_3d - 0.002).abs() < 1e-9, "{}", u.mean_3d);
+    assert_eq!(u.from, Timestamp::from_secs(DAY0 + 2 * DAY_S + 20 * H));
+    assert_eq!(u.to, Timestamp::from_secs(DAY0 + 4 * DAY_S + 21 * H - 1));
+    let d12 = item(&view, RuleId::D12);
+    assert_eq!(d12.state, Verdict::Advised, "{}", d12.summary);
+    assert!(d12.summary.contains("reserve 2.0 GiB"), "{}", d12.summary);
+    assert!(
+        d12.summary.contains("2.0 h of active time"),
+        "{}",
+        d12.summary
+    );
+}
+
+/// D12: integrated graphics busy while in use are in use (Ok); without the labels their use while in use is not
+/// known (insufficient evidence, as before CPU-TELEMETRY).
+#[test]
+fn a_busy_integrated_gpu_is_in_use_and_without_labels_its_use_is_unknown() {
+    let dir = TestDir::new("advice-cpu-igpu-used");
+    let view = Fixture::new(&dir, false)
+        .run(DAY0 + 3 * DAY_S, 2 * H, State::Capped, 0.25)
+        .view(&dir);
+    assert_eq!(item(&view, RuleId::D12).state, Verdict::Ok);
+    let dir = TestDir::new("advice-cpu-igpu-no-labels");
+    let mut f = Fixture::new(&dir, false);
+    for t in DAY0..DAY0 + H {
+        let (igpu, dgpu) = (f.igpu, f.dgpu);
+        f.put(FAST, t, &[(igpu, 0.0), (dgpu, 0.6)]);
+    }
+    let view = f.view(&dir);
+    let entries = view.series().expect("catalogue");
+    let inventory = view.latest_inventory().expect("inventory");
+    assert!(
+        igpu_use(&view, &entries, inventory.as_ref(), now())
+            .expect("read")
+            .is_empty()
+    );
+    let d12 = item(&view, RuleId::D12);
+    assert_eq!(d12.state, Verdict::InsufficientEvidence, "{}", d12.summary);
+    assert!(d12.summary.contains("not recorded yet"), "{}", d12.summary);
+}
+
+/// D14 (N3B-F09): the latest PL1, PL2 and Tau of the window; only exact integer masks below 2^24 count as throttle
+/// seconds (the store keeps `cpu.throttle` in whole units, so a stored value is an integer; a negative or too large
+/// one is no mask). An unlimited board gets the D14 item.
+#[test]
+fn the_broker_power_limits_are_the_latest_and_only_masks_count() {
+    let dir = TestDir::new("advice-cpu-d14");
+    let view = Fixture::new(&dir, true)
+        .broker(DAY0 + DAY_S, 600, [125.0, 253.0, 28.0, 0.0])
+        .broker(DAY0 + 3 * DAY_S, 100, [4095.875, 4095.875, 56.0, 9.0])
+        .broker(DAY0 + 3 * DAY_S + 100, 10, [4095.875, 4095.875, 56.0, -1.0])
+        .broker(
+            DAY0 + 3 * DAY_S + 110,
+            20,
+            [4095.875, 4095.875, 56.0, 16_777_216.0],
+        )
+        .view(&dir);
+    let entries = view.series().expect("catalogue");
+    let p = power_limits(&view, &entries, now())
+        .expect("read")
+        .expect("summary");
+    assert_eq!(p.throttle_seconds, 700);
+    assert_eq!(
+        (p.pl1_w, p.pl2_w, p.tau_s),
+        (Some(4095.875), Some(4095.875), Some(56.0))
+    );
+    assert_eq!(p.from, Timestamp::from_secs(DAY0 + DAY_S));
+    assert_eq!(p.to, Timestamp::from_secs(DAY0 + 3 * DAY_S + 129));
+    let d14 = item(&view, RuleId::D14);
+    assert!(
+        matches!(d14.state, Verdict::Advised | Verdict::Alert),
+        "{:?}: {}",
+        d14.state,
+        d14.summary
+    );
+    assert!(d14.summary.contains("4095"), "{}", d14.summary);
+}
+
+/// Without broker series D14 has no summary (not applicable, CS-D7), and without an integrated GPU D12 gets no use.
+#[test]
+fn without_the_series_nothing_is_passed() {
+    let dir = TestDir::new("advice-cpu-none");
+    let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    let mut w = Writer::new(conn, StagePolicy::default());
+    w.register_group(FAST, "1s", 1_000_000).expect("group");
+    w.stage().expect("stage");
+    drop(w);
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let entries = view.series().expect("catalogue");
+    let t = cpu_telemetry(&view, &entries, None, now()).expect("read");
+    assert_eq!(t, CpuTelemetry::default());
+}

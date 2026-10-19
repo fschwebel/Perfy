@@ -1,0 +1,151 @@
+//! The broker's events (SG3B-F05, decision Q4 option B): errors, and Information events that the staged
+//! `msi-upgrade` step reads as review evidence through `Get-PerfyBrokerEvent`. Perfy never reads its own state
+//! back from the Application log (AR8); the events are evidence only.
+//!
+//! | id | level | text |
+//! |---|---|---|
+//! | [`id::STATE`] | Information | `rmsdk: Running after a passed side-effect check (<helper evidence>)`, or `rmsdk: <state> (<reason>): <detail>` when the source's state or reason changes |
+//! | [`id::CLIENT`] | Information | `broker: client admitted (protocol <n>, build <id>)` |
+//! | [`id::ERROR`] | Error | a side effect, a disabled state that cannot be persisted, a refused start, a helper run ended or limited by a flood |
+//!
+//! State events are limited to [`Budget::PER_HOUR`] per rolling hour, so a flapping helper cannot fill the
+//! log; the next event after a suppression says how many were left out. The flood errors of a helper run (its
+//! first dropped sample, a status flood) share that budget (N1r2b-L03): a helper can end a run that way about once a
+//! minute. Side-effect and persist errors are never budgeted.
+
+use perfy_win::eventlog::{EventSource, Kind};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Event ids (the broker image is the message file; the text is the event's one insertion string).
+pub mod id {
+    /// The Ryzen Master source's state: `Running` with the helper's evidence, or a changed state or reason.
+    pub const STATE: u32 = 1;
+    /// A collector connection passed the identity and `Hello` checks.
+    pub const CLIENT: u32 = 2;
+    /// Errors.
+    pub const ERROR: u32 = 3;
+}
+
+type Sink = dyn Fn(Kind, u32, &str) + Send + Sync;
+
+/// Where the broker's events go.
+#[derive(Clone)]
+pub struct Notices(Arc<Sink>);
+
+impl Notices {
+    /// Standard error, and the event source when there is one (the service).
+    pub fn log(source: Option<EventSource>) -> Notices {
+        Notices(Arc::new(move |kind, id, text| {
+            eprintln!("perfy-broker: {text}");
+            if let Some(s) = &source {
+                let _ = s.report(kind, id, text);
+            }
+        }))
+    }
+
+    /// Nothing (the server's own tests).
+    #[cfg(test)]
+    pub fn none() -> Notices {
+        Notices(Arc::new(|_, _, _| {}))
+    }
+
+    /// Any sink (tests that read the events).
+    #[cfg(test)]
+    pub fn from_fn(f: impl Fn(Kind, u32, &str) + Send + Sync + 'static) -> Notices {
+        Notices(Arc::new(f))
+    }
+
+    pub fn info(&self, id: u32, text: &str) {
+        (self.0)(Kind::Information, id, text);
+    }
+
+    pub fn error(&self, text: &str) {
+        (self.0)(Kind::Error, id::ERROR, text);
+    }
+}
+
+/// The rolling-hour budget of the state events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Budget {
+    window_start: Option<Instant>,
+    used: u32,
+    suppressed: u32,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Budget::new()
+    }
+}
+
+impl Budget {
+    /// State events per hour.
+    pub const PER_HOUR: u32 = 30;
+    const WINDOW: Duration = Duration::from_secs(3600);
+
+    pub const fn new() -> Budget {
+        Budget {
+            window_start: None,
+            used: 0,
+            suppressed: 0,
+        }
+    }
+
+    /// Whether an event may be written at `now`; `Some(n)`: yes, after `n` suppressed ones.
+    pub fn take(&mut self, now: Instant) -> Option<u32> {
+        if self
+            .window_start
+            .is_none_or(|s| now.saturating_duration_since(s) >= Self::WINDOW)
+        {
+            self.window_start = Some(now);
+            self.used = 0;
+        }
+        if self.used >= Self::PER_HOUR {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return None;
+        }
+        self.used += 1;
+        Some(std::mem::take(&mut self.suppressed))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn the_budget_allows_thirty_events_per_hour_and_counts_the_rest() {
+        let t0 = Instant::now();
+        let mut b = Budget::new();
+        for _ in 0..Budget::PER_HOUR {
+            assert_eq!(b.take(t0), Some(0));
+        }
+        assert_eq!(b.take(t0 + Duration::from_secs(10)), None);
+        assert_eq!(b.take(t0 + Duration::from_secs(20)), None);
+        assert_eq!(
+            b.take(t0 + Duration::from_secs(3600)),
+            Some(2),
+            "a new hour, two left out"
+        );
+        assert_eq!(b.take(t0 + Duration::from_secs(3601)), Some(0));
+    }
+
+    #[test]
+    fn notices_reach_their_sink_with_level_and_id() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = Arc::clone(&seen);
+        let n = Notices::from_fn(move |k, id, t| s.lock().unwrap().push((k, id, t.to_owned())));
+        n.info(id::CLIENT, "a");
+        n.error("b");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (Kind::Information, id::CLIENT, "a".to_owned()),
+                (Kind::Error, id::ERROR, "b".to_owned())
+            ]
+        );
+    }
+}

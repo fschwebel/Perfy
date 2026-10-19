@@ -1,0 +1,364 @@
+//! D10 on Dell, HP and Lenovo systems: missing, outdated and current tools, and machines of other makers. The OEM
+//! system facts are an inline `oem.tsv` and the minimums a fixed list as of 2026-10-06, so the tests do not depend
+//! on a refresh of the committed facts.
+
+#![allow(clippy::indexing_slicing)]
+
+use super::*;
+use perfy_model::inventory::{Item as InvItem, Snapshot};
+use perfy_model::time::Timestamp;
+
+/// 2026-10-06T12:00:00Z.
+const NOW: i64 = 1_791_288_000;
+
+const OEM: &str = "# as_of\tDell\t2026-10-06\tDell catalog\n\
+                   # as_of\tHP\t2026-10-06\tHP catalog\n\
+                   # as_of\tLenovo\t2026-10-06\tLenovo catalog\n\
+                   vendor\tkey\tmodel\tbios_version\tbios_date\tsource\n\
+                   Dell\t0A1F\tLatitude 7420\t1.20.0\t2026-05-14\tdownloads.dell.com\n\
+                   HP\t8870\tHP ZBook Fury 15 G8 Mobile Workstation PC\t01.25.00\t2026-06-12\tftp.hp.com\n\
+                   Lenovo\t21AH\tThinkPad T14 Gen 3\t1.48_1.28\t2026-07-01\tdownload.lenovo.com\n\
+                   Lenovo\t82XV\tLegion Pro 5 16IRX8\t1.10_1.05\t2026-06-01\tdownload.lenovo.com\n";
+
+fn day(days_after_as_of: i64) -> Date {
+    Date::new(2026, 10, 6)
+        .expect("valid")
+        .add_days(days_after_as_of)
+}
+
+fn as_of() -> Date {
+    day(0)
+}
+
+fn facts() -> PlatformFacts {
+    PlatformFacts {
+        oem: oem::parse(OEM).expect("parses"),
+        tools: builtin_minimums(as_of()),
+        ..PlatformFacts::none()
+    }
+}
+
+fn snap(pairs: &[(&str, &str)]) -> Snapshot {
+    let items = pairs
+        .iter()
+        .map(|(k, v)| InvItem::new(k, v).expect("valid item"))
+        .collect();
+    Snapshot::new(Timestamp::from_secs(NOW), items).expect("snapshot")
+}
+
+/// A Dell Latitude 7420 with a current BIOS and Dell Command | Update `dcu`.
+fn dell(dcu: &str) -> Snapshot {
+    snap(&[
+        ("system.manufacturer", "Dell Inc."),
+        ("system.sku", "0A1F"),
+        ("bios.version", "1.20.0"),
+        ("bios.date", "2026-05-14"),
+        ("oemtool.dell.dcu", dcu),
+    ])
+}
+
+fn d10_of(s: &Snapshot) -> Item {
+    d10(Inv(Some(s)), &facts(), as_of())
+}
+
+// --- Versions ---------------------------------------------------------------------------------------------
+
+#[test]
+fn versions_parse_as_one_to_four_decimal_components() {
+    assert_eq!(parse_version("5.7.1.0"), Some(vec![5, 7, 1, 0]));
+    assert_eq!(parse_version(" 9.11 "), Some(vec![9, 11]));
+    assert_eq!(parse_version("10"), Some(vec![10]));
+    for bad in [
+        "",
+        "present",
+        "absent",
+        "5..1",
+        "5.7.1.0.2",
+        "5.7a",
+        "-1",
+        "1.9999999999",
+    ] {
+        assert_eq!(parse_version(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn missing_components_count_as_zero() {
+    assert!(is_below(&[5, 7, 0, 99], &[5, 7, 1]));
+    assert!(!is_below(&[5, 7, 1, 0], &[5, 7, 1]));
+    assert!(!is_below(&[5, 7, 1], &[5, 7, 1, 0]));
+    assert!(is_below(&[9, 9, 5, 1], &[9, 11]));
+    assert!(!is_below(&[9, 11], &[9, 11, 0, 0]));
+    assert!(!is_below(&[10], &[9, 11]));
+}
+
+#[test]
+fn model_lines_tell_business_from_consumer() {
+    for (model, want) in [
+        ("HP EliteBook 840 G9 Notebook PC", Line::Business),
+        ("HP ProDesk 400 G7 Microtower PC", Line::Business),
+        ("HP Pro Mini 400 G9 Desktop PC", Line::Business),
+        ("HP ZBook Fury 15 G8 Mobile Workstation PC", Line::Business),
+        ("HP Z2 Tower G9 Workstation Desktop PC", Line::Business),
+        ("HP Pavilion Laptop 15-eg0xxx", Line::Consumer),
+        ("OMEN by HP Laptop 16-xf0xxx", Line::Consumer),
+        ("HP ENVY x360 Convertible 13-bf0xxx", Line::Consumer),
+        ("", Line::Unknown),
+    ] {
+        assert_eq!(hp_line(model), want, "{model:?}");
+    }
+    assert_eq!(lenovo_line("ThinkPad T14 Gen 3"), Line::Business);
+    assert_eq!(lenovo_line("ThinkCentre M75q Gen 2"), Line::Business);
+    assert_eq!(lenovo_line("Legion Pro 5 16IRX8"), Line::Consumer);
+    assert_eq!(lenovo_line(" "), Line::Unknown);
+}
+
+// --- Other makers and missing inputs ----------------------------------------------------------------------
+
+#[test]
+fn a_system_of_another_maker_is_not_applicable() {
+    let s = snap(&[
+        ("system.manufacturer", "Micro-Star International Co., Ltd."),
+        ("board.product", "MPG X870E CARBON WIFI (MS-7E49)"),
+    ]);
+    let i = d10_of(&s);
+    assert_eq!(i.state, State::NotApplicable);
+    assert!(i.actions.is_empty());
+}
+
+#[test]
+fn without_a_system_manufacturer_nothing_is_concluded() {
+    let i = d10(Inv(None), &facts(), as_of());
+    assert_eq!(i.state, State::InsufficientEvidence);
+    assert_eq!(i.missing, ["inventory system.manufacturer"]);
+}
+
+#[test]
+fn an_oem_snapshot_without_the_tool_keys_lacks_evidence() {
+    let s = snap(&[
+        ("system.manufacturer", "HP"),
+        ("oemtool.error", "access denied"),
+    ]);
+    let i = d10_of(&s);
+    assert_eq!(i.state, State::InsufficientEvidence);
+    assert_eq!(i.missing, ["inventory oemtool.hp.hpsa"]);
+    assert!(i.inventory_keys().any(|k| k == "oemtool.error"));
+}
+
+// --- Dell ------------------------------------------------------------------------------------------------
+
+#[test]
+fn dell_without_dcu_is_advised_to_install_it_with_medium_confidence() {
+    let i = d10_of(&dell("absent"));
+    assert_eq!(i.state, State::Advised);
+    assert_eq!(i.severity, Severity::Info);
+    assert_eq!(i.confidence, Some(ConfidenceClass::Medium));
+    assert_eq!(
+        i.actions,
+        [
+            "Install Dell Command | Update from Dell's support site to receive BIOS and driver updates."
+        ]
+    );
+}
+
+#[test]
+fn an_outdated_oem_bios_raises_the_confidence_of_the_install_advice() {
+    let s = snap(&[
+        ("system.manufacturer", "Dell Inc."),
+        ("system.sku", "0A1F"),
+        ("bios.version", "1.18.0"),
+        ("bios.date", "2026-01-10"),
+        ("oemtool.dell.dcu", "absent"),
+    ]);
+    let i = d10_of(&s);
+    assert_eq!(i.state, State::Advised);
+    assert_eq!(i.confidence, Some(ConfidenceClass::High));
+    assert!(i.summary.contains("the BIOS is older"), "{}", i.summary);
+    assert!(
+        i.evidence
+            .iter()
+            .any(|e| e.value.starts_with("1.20.0 dated 2026-05-14")),
+        "{:?}",
+        i.evidence
+    );
+}
+
+#[test]
+fn dell_with_dcu_below_the_advisory_minimum_is_advised_to_update_it() {
+    let i = d10_of(&dell("5.4.0.0"));
+    assert_eq!(i.state, State::Advised);
+    assert_eq!(i.severity, Severity::Warning);
+    assert_eq!(i.confidence, Some(ConfidenceClass::High));
+    assert_eq!(
+        i.summary,
+        "Update: Dell Command | Update 5.4.0.0 is below 5.7.1, the first version with the fixes of DSA-2026-309."
+    );
+    assert!(i.actions[0].starts_with("Update Dell Command | Update"));
+}
+
+#[test]
+fn dell_with_a_current_dcu_is_ok() {
+    let i = d10_of(&dell("5.7.2.0"));
+    assert_eq!(i.state, State::Ok);
+    assert_eq!(i.summary, "Dell Command | Update is installed.");
+    assert!(i.notes.is_empty(), "{:?}", i.notes);
+}
+
+#[test]
+fn an_old_minimum_still_flags_an_older_tool_but_only_qualifies_a_newer_one() {
+    let s = dell("5.4.0.0");
+    let late = day(400);
+    assert_eq!(d10(Inv(Some(&s)), &facts(), late).state, State::Advised);
+    let ok = d10(Inv(Some(&dell("5.7.1.0"))), &facts(), late);
+    assert_eq!(ok.state, State::Ok);
+    assert!(
+        ok.notes
+            .iter()
+            .any(|n| n.contains("a later advisory may raise it")),
+        "{:?}",
+        ok.notes
+    );
+}
+
+#[test]
+fn an_unreadable_version_is_present_but_not_compared() {
+    let i = d10_of(&dell("present"));
+    assert_eq!(i.state, State::Ok);
+    assert!(
+        i.notes.iter().any(|n| n.contains("could not be read")),
+        "{:?}",
+        i.notes
+    );
+}
+
+// --- HP ---------------------------------------------------------------------------------------------------
+
+fn hp(product: &str, hpsa: &str) -> Snapshot {
+    snap(&[
+        ("system.manufacturer", "HP"),
+        ("system.product", product),
+        ("oemtool.hp.hpsa", hpsa),
+    ])
+}
+
+#[test]
+fn an_hp_consumer_model_without_hpsa_is_advised_to_install_it() {
+    let i = d10_of(&hp("HP Pavilion Laptop 15-eg0xxx", "absent"));
+    assert_eq!(i.state, State::Advised);
+    assert_eq!(
+        i.actions,
+        ["Install HP Support Assistant from HP's support site to receive BIOS and driver updates."]
+    );
+    assert!(i.notes.is_empty());
+}
+
+#[test]
+fn an_hp_business_model_is_pointed_to_hp_image_assistant_with_a_note() {
+    let i = d10_of(&hp("HP EliteBook 840 G9 Notebook PC", "absent"));
+    assert_eq!(i.state, State::Advised);
+    assert!(i.actions[0].starts_with("Install HP Image Assistant"));
+    assert!(
+        i.notes
+            .iter()
+            .any(|n| n.contains("cannot see HP Image Assistant")),
+        "{:?}",
+        i.notes
+    );
+}
+
+#[test]
+fn hp_with_an_old_hpsa_is_advised_to_update_with_the_caveated_fact() {
+    let i = d10_of(&hp("HP Pavilion Laptop 15-eg0xxx", "9.10.42.0"));
+    assert_eq!(i.state, State::Advised);
+    assert_eq!(i.severity, Severity::Warning);
+    assert_eq!(i.confidence, Some(ConfidenceClass::Medium), "caveated fact");
+    assert!(i.summary.contains("HPSBHF03809"), "{}", i.summary);
+}
+
+#[test]
+fn hp_with_a_current_hpsa_is_ok() {
+    let i = d10_of(&hp("HP Pavilion Laptop 15-eg0xxx", "9.42.7.0"));
+    assert_eq!(i.state, State::Ok);
+    assert_eq!(i.confidence, Some(ConfidenceClass::Medium));
+}
+
+// --- Lenovo -----------------------------------------------------------------------------------------------
+
+fn lenovo(product: &str, su: &str, vantage: &str) -> Snapshot {
+    snap(&[
+        ("system.manufacturer", "LENOVO"),
+        ("system.product", product),
+        ("oemtool.lenovo.su", su),
+        ("oemtool.lenovo.vantage", vantage),
+    ])
+}
+
+#[test]
+fn a_thinkpad_without_tools_is_advised_commercial_vantage_or_system_update() {
+    let i = d10_of(&lenovo("21AHCTO1WW", "absent", "absent"));
+    assert_eq!(i.state, State::Advised);
+    assert_eq!(
+        i.actions,
+        [
+            "Install Lenovo Commercial Vantage or Lenovo System Update from Lenovo's support site to receive \
+          BIOS and driver updates."
+        ]
+    );
+}
+
+#[test]
+fn a_consumer_lenovo_without_tools_is_advised_lenovo_vantage() {
+    let i = d10_of(&lenovo("82XVCTO1WW", "absent", "absent"));
+    assert_eq!(
+        i.actions,
+        ["Install Lenovo Vantage from Lenovo's support site to receive BIOS and driver updates."]
+    );
+}
+
+#[test]
+fn either_lenovo_tool_is_enough_and_has_no_minimum_version() {
+    for (su, vantage, names) in [
+        ("5.08.03.59", "absent", "Lenovo System Update is installed."),
+        ("absent", "4.1.30.0", "Lenovo Vantage is installed."),
+        (
+            "5.08.03.59",
+            "4.1.30.0",
+            "Lenovo System Update and Lenovo Vantage are installed.",
+        ),
+    ] {
+        let i = d10_of(&lenovo("21AHCTO1WW", su, vantage));
+        assert_eq!(i.state, State::Ok, "{su} {vantage}");
+        assert_eq!(i.summary, names);
+        assert!(
+            i.notes
+                .iter()
+                .all(|n| n.starts_with("No minimum version for")),
+            "{:?}",
+            i.notes
+        );
+    }
+}
+
+#[test]
+fn a_lenovo_service_error_does_not_hide_an_installed_system_update() {
+    let s = snap(&[
+        ("system.manufacturer", "LENOVO"),
+        ("system.product", "21AHCTO1WW"),
+        ("oemtool.lenovo.su", "5.08.03.59"),
+        ("oemtool.service_error", "access denied"),
+    ]);
+    let i = d10_of(&s);
+    assert_eq!(i.state, State::Ok);
+    assert_eq!(i.missing, ["inventory oemtool.lenovo.vantage"]);
+}
+
+#[test]
+fn the_builtin_minimums_name_their_advisory_and_lenovo_has_none() {
+    let facts = PlatformFacts::builtin();
+    let tools: Vec<Tool> = facts.tools.iter().map(|f| f.value.tool).collect();
+    assert_eq!(tools, [Tool::DellCommandUpdate, Tool::HpSupportAssistant]);
+    for f in &facts.tools {
+        assert!(!f.value.advisory.is_empty());
+        assert_eq!(f.as_of.to_string(), "2026-10-06");
+    }
+}

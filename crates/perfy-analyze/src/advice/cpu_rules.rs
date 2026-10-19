@@ -1,0 +1,598 @@
+//! The CPU-family day-0 rules of cpu-support.md §7.2 (CS-C3): D12 integrated graphics memory, D13 hybrid processor
+//! setup and D14 Intel power limits. D1's Intel microcode check and D5's scope are in `rules` (CS-C2).
+//!
+//! Each rule returns one item and never fires without the evidence it cites. The inputs are the inventory facts of
+//! cpu-support.md §5.2 and sensors.md §12, the CPU facts table ([`super::cpus`]) and [`super::inputs::CpuTelemetry`],
+//! which the caller passes with [`super::evaluate_with`].
+
+use super::cpus::{self, CpuMatch, CpuVendor};
+use super::inputs::{IgpuUse, PowerLimitSummary, Telemetry};
+use super::rules::{BALANCED_GUID, Gather, Inv, NOT_READ, cpu_row, cpu_vendor};
+use super::value::{self, gib_text};
+use super::words;
+use super::{Check, Evidence, Item, RuleId, Severity, State};
+use crate::label::ConfidenceClass;
+
+const GIB: u64 = 1 << 30;
+const MIB: u64 = 1 << 20;
+
+/// D12: an integrated GPU that reserves at least this much RAM is worth a look [P].
+pub const IGPU_RESERVE_MIN: u64 = GIB;
+/// D12: below this share of 3D use over the active time, the integrated GPU counts as unused [P].
+pub const IGPU_UNUSED_SHARE: f64 = 0.01;
+/// D12: seconds of active time with the integrated GPU's use recorded before "unused" is concluded [P].
+pub const IGPU_ACTIVE_MIN_SECONDS: u64 = 3600;
+/// D14: a limit at or above this reads as "no limit" (boards write 4095.875 W, the field's maximum).
+pub const NO_LIMIT_W: f64 = 4000.0;
+/// D14: a limit counts as above Intel's figure only by more than this (the register's resolution is 0.125 W).
+pub const LIMIT_TOLERANCE_W: f64 = 0.5;
+/// The Power saver scheme (`SCHEME_MAX`).
+pub const POWER_SAVER_GUID: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
+
+// --- D12 integrated graphics memory -----------------------------------------------------------------------
+
+pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
+    let mut g = Gather::new(inv);
+    let mut item = Item::new(RuleId::D12, Check::DayZero, State::InsufficientEvidence, "");
+    let gpus = inv.indices("gpu");
+    if gpus.is_empty() {
+        g.missing.push("inventory gpu.<i>.kind".to_owned());
+        g.missing.push("inventory gpu.<i>.vram".to_owned());
+        item.summary = "No GPU is in the inventory.".to_owned();
+        return g.finish(item);
+    }
+    let kind = |i: &str| inv.get(&format!("gpu.{i}.kind"));
+    for i in gpus.iter().filter(|i| kind(i).is_none()) {
+        g.missing.push(format!("inventory gpu.{i}.kind"));
+    }
+    let integrated: Vec<&String> = gpus
+        .iter()
+        .filter(|i| kind(i) == Some("integrated"))
+        .collect();
+    let discrete = gpus.iter().any(|i| kind(i) == Some("discrete"));
+    let kinds_unknown = !g.missing.is_empty();
+    let Some(igpu) = integrated.first() else {
+        if g.missing.is_empty() {
+            item.state = State::NotApplicable;
+            item.confidence = Some(ConfidenceClass::High);
+            item.summary =
+                "No integrated graphics are active: no memory is set aside for them.".to_owned();
+        } else {
+            item.summary = "The kind of each GPU is not fully in the inventory.".to_owned();
+        }
+        for i in &gpus {
+            g.note(&format!("gpu.{i}.kind"));
+        }
+        return g.finish(item);
+    };
+    g.need(&format!("gpu.{igpu}.kind"));
+    let reserve = g.need(&format!("gpu.{igpu}.vram")).and_then(value::bytes);
+    for i in gpus.iter().filter(|i| kind(i) == Some("discrete")) {
+        g.note(&format!("gpu.{i}.kind"));
+    }
+    let Some(reserve) = reserve else {
+        if inv.get(&format!("gpu.{igpu}.vram")).is_some() {
+            g.missing
+                .push(format!("a parsable inventory gpu.{igpu}.vram"));
+        }
+        item.summary =
+            "The memory reserved for the integrated graphics is not in the inventory.".to_owned();
+        return g.finish(item);
+    };
+    let installed = installed_ram(&mut g, inv);
+    let usable = telemetry
+        .memory
+        .as_ref()
+        .map(|m| m.ram_bytes)
+        .filter(|b| *b > 0 && installed.is_none_or(|i| *b <= i));
+    if let Some(b) = usable {
+        g.evidence.push(Evidence::telemetry(
+            "mem.total",
+            format!("{} visible to Windows", gib_text(b)),
+        ));
+    }
+    let of_ram = match (installed, usable) {
+        (Some(i), Some(u)) => format!(
+            " of the {} of RAM (Windows can use {})",
+            gib_text(i),
+            gib_text(u)
+        ),
+        (Some(i), None) => format!(" of the {} of RAM", gib_text(i)),
+        _ => " of RAM".to_owned(),
+    };
+    item.confidence = Some(ConfidenceClass::High);
+    if reserve < IGPU_RESERVE_MIN {
+        item.state = State::Ok;
+        item.summary = format!(
+            "The integrated graphics reserve {}{of_ram}: less than 1 GiB, so there is nothing to gain. Nothing \
+             to change.",
+            reserve_text(reserve)
+        );
+        return g.finish(item);
+    }
+    let in_use = format!(
+        "The integrated graphics use {} of RAM reserved at start-up and borrow more while a game runs: two memory \
+         modules in dual channel at their rated speed matter more for them than for a graphics card (see Memory \
+         profile and Memory slot population). Nothing to change.",
+        gib_text(reserve)
+    );
+    if !discrete && kinds_unknown {
+        item.confidence = None;
+        item.summary = "The kind of each GPU is not fully in the inventory.".to_owned();
+        return g.finish(item);
+    }
+    if !discrete {
+        item.state = State::Ok;
+        item.summary = in_use;
+        item.notes
+            .push("No discrete graphics card is in the inventory: the integrated graphics draw the screen.".to_owned());
+        return g.finish(item);
+    }
+    let usage = igpu_use
+        .iter()
+        .find(|u| u.gpu == **igpu)
+        .filter(|u| u.usable());
+    let Some(u) = usage else {
+        g.missing.push(format!(
+            "telemetry gpu.util.3d of the integrated GPU (gpu.{igpu}) over the last 7 days"
+        ));
+        item.confidence = None;
+        item.summary = format!(
+            "The integrated graphics reserve {}{of_ram}, but their use is not recorded yet: Perfy cannot tell \
+             whether they are needed.",
+            gib_text(reserve)
+        );
+        return g.finish(item);
+    };
+    let days = u.days();
+    g.evidence.push(Evidence::telemetry(
+        "gpu.util.3d",
+        format!(
+            "integrated GPU busy {} of {} of active time over {}",
+            words::pct(u.mean_3d),
+            words::duration(u.active_seconds),
+            words::count(days, "day", "days")
+        ),
+    ));
+    if u.active_seconds < IGPU_ACTIVE_MIN_SECONDS {
+        g.missing.push(format!(
+            "at least 1 h of active time with the integrated GPU's use recorded ({} so far)",
+            words::duration(u.active_seconds)
+        ));
+        item.confidence = None;
+        item.summary = format!(
+            "The integrated graphics reserve {}{of_ram}; their use was recorded over {} of active time only, too \
+             little to tell whether they are needed.",
+            gib_text(reserve),
+            words::duration(u.active_seconds)
+        );
+        return g.finish(item);
+    }
+    if u.mean_3d >= IGPU_UNUSED_SHARE {
+        item.state = State::Ok;
+        item.summary = in_use;
+        return g.finish(item);
+    }
+    item.state = State::Advised;
+    item.summary = format!(
+        "The integrated graphics reserve {}{of_ram}: this memory is set aside at start-up, and the integrated \
+         graphics did almost no work in {} ({} of {} of active time). Confidence high: the reservation is read \
+         from the graphics driver.",
+        gib_text(reserve),
+        words::count(days, "day", "days"),
+        words::pct(u.mean_3d),
+        words::duration(u.active_seconds)
+    );
+    item.actions = vec![
+        "Set the integrated graphics memory option in the BIOS (often called UMA frame buffer size) to its \
+         minimum, or turn the integrated graphics off, if no screen is connected to the board's video outputs."
+            .to_owned(),
+    ];
+    item.ceiling = Some(format!(
+        "Up to {} more RAM for Windows, the size of the reservation.",
+        gib_text(reserve)
+    ));
+    if !g.missing.is_empty() {
+        item.notes.push(NOT_READ.to_owned());
+    }
+    g.finish(item)
+}
+
+/// A reservation in GiB from 1 GiB, otherwise in MiB.
+fn reserve_text(b: u64) -> String {
+    if b >= GIB {
+        gib_text(b)
+    } else {
+        format!("{:.0} MiB", b as f64 / MIB as f64)
+    }
+}
+
+/// The sum of `memory.<i>.size`, recorded as evidence; `None` when a module's size is missing or unparsable.
+fn installed_ram(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<u64> {
+    let modules = inv.indices("memory");
+    if modules.is_empty() {
+        return None;
+    }
+    let mut total: u64 = 0;
+    for i in &modules {
+        let size = g.note(&format!("memory.{i}.size")).and_then(value::bytes)?;
+        total = total.checked_add(size)?;
+    }
+    (total > 0).then_some(total)
+}
+
+// --- D13 hybrid processor setup ---------------------------------------------------------------------------
+
+/// Whether the processor mixes core types, and the evidence that says so.
+fn hybrid(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<bool> {
+    match g.note("cpu.hybrid").map(str::trim) {
+        Some("yes") => return Some(true),
+        Some("no") => return Some(false),
+        Some(_) => {
+            g.missing.push("a parsable inventory cpu.hybrid".to_owned());
+            return None;
+        }
+        None => {}
+    }
+    // Since cpu-support.md §5.2 the collector writes the group kinds; `cpu.hybrid` is written only as `yes`.
+    let kinds: Vec<&str> = inv
+        .keys_with_prefix("cpu.pkg")
+        .into_iter()
+        .filter(|k| k.ends_with(".kind"))
+        .collect();
+    if !kinds.is_empty() {
+        let mut mixed = false;
+        for k in kinds {
+            if let Some(v) = g.note(k) {
+                mixed |= matches!(v.trim(), "p_cores" | "e_cluster");
+            }
+        }
+        return Some(mixed);
+    }
+    if let Some(m) = cpu_row(inv) {
+        g.evidence
+            .push(Evidence::fact("CPU facts table", m.summary()));
+        return Some(m.spec.hybrid());
+    }
+    if cpu_vendor(inv) == Some(CpuVendor::Amd) {
+        if g.note("cpu.vendor").is_none() {
+            g.note("cpu.name");
+        }
+        g.evidence.push(Evidence::derived(
+            "core types",
+            "AMD desktop processors have one core type for Windows",
+        ));
+        return Some(false);
+    }
+    g.missing.push("inventory cpu.hybrid".to_owned());
+    None
+}
+
+pub(crate) fn is_power_saver(plan: &str) -> bool {
+    let p = plan.trim();
+    p.eq_ignore_ascii_case("power saver") || p.eq_ignore_ascii_case(POWER_SAVER_GUID)
+}
+
+/// The name of a well-known plan, for the ok text.
+fn plan_name(plan: &str) -> Option<&'static str> {
+    let p = plan.trim();
+    if p.eq_ignore_ascii_case("balanced") || p.eq_ignore_ascii_case(BALANCED_GUID) {
+        Some("Balanced")
+    } else if p.eq_ignore_ascii_case("high performance") {
+        Some("High performance")
+    } else if p.eq_ignore_ascii_case("ultimate performance") {
+        Some("Ultimate Performance")
+    } else {
+        None
+    }
+}
+
+/// `power.mode` names the Best power efficiency mode (agent fact, next step 4 of cpu-support.md).
+pub(crate) fn is_efficiency_mode(mode: &str) -> bool {
+    let m = mode.trim();
+    m.eq_ignore_ascii_case("best_power_efficiency")
+        || m.eq_ignore_ascii_case("best power efficiency")
+}
+
+pub fn d13(inv: Inv<'_>) -> Item {
+    let mut g = Gather::new(inv);
+    let mut item = Item::new(RuleId::D13, Check::DayZero, State::InsufficientEvidence, "");
+    let Some(mixed) = hybrid(&mut g, inv) else {
+        item.summary =
+            "Whether the processor has two types of core is not in the inventory.".to_owned();
+        return g.finish(item);
+    };
+    if !mixed {
+        item.state = State::NotApplicable;
+        item.confidence = Some(ConfidenceClass::High);
+        item.summary =
+            "The processor has one type of core: Windows has no choice of core type to make for games.".to_owned();
+        return g.finish(item);
+    }
+    let plan = g.need("power.plan");
+    let plan_guid = g.note("power.plan_guid");
+    let game_mode = g.need("game_mode");
+    let mode = g.note("power.mode");
+    let saver = plan.is_some_and(is_power_saver) || plan_guid.is_some_and(is_power_saver);
+    let mut found = Vec::new();
+    let mut why = Vec::new();
+    let mut actions = Vec::new();
+    if game_mode.map(str::trim) == Some("off") {
+        found.push("Game Mode is off");
+        why.push("Windows uses Game Mode to keep a game's threads on the P-cores");
+        actions.push("Turn Game Mode on in Settings, Gaming, Game Mode.".to_owned());
+    }
+    if saver {
+        found.push("the Power saver plan is active");
+        why.push("the Power saver plan sends more work to the E-cores and lowers the clocks");
+        actions.push("Select the Balanced power plan in Control Panel, Power Options.".to_owned());
+    }
+    if mode.is_some_and(is_efficiency_mode) {
+        found.push("the power mode is Best power efficiency");
+        why.push("this mode sends more work to the E-cores");
+        actions.push(
+            "Choose a power mode other than Best power efficiency in Settings, System, Power & battery.".to_owned(),
+        );
+    }
+    if !found.is_empty() {
+        item.state = State::Advised;
+        item.confidence = Some(ConfidenceClass::High);
+        item.summary = format!(
+            "{} on a processor with P-cores and E-cores: {}. Confidence high: read from the Windows settings.",
+            capitalise(&join_and(&found)),
+            join_and(&why)
+        );
+        item.actions = actions;
+        if !g.missing.is_empty() {
+            item.notes.push(NOT_READ.to_owned());
+        }
+        return g.finish(item);
+    }
+    if game_mode.map(str::trim) != Some("on") || plan.is_none() {
+        if game_mode.is_some() && game_mode.map(str::trim) != Some("on") {
+            g.missing
+                .push("a parsable inventory game_mode (on or off)".to_owned());
+        }
+        item.summary =
+            "The Game Mode and power plan settings are not fully in the inventory: Perfy cannot check them yet."
+                .to_owned();
+        return g.finish(item);
+    }
+    item.state = State::Ok;
+    item.confidence = Some(ConfidenceClass::High);
+    let plan_text = plan
+        .and_then(plan_name)
+        .or_else(|| plan_guid.and_then(plan_name))
+        .map_or_else(
+            || "the active power plan is not Power saver".to_owned(),
+            |n| format!("the {n} plan is active"),
+        );
+    item.summary = format!(
+        "Game Mode is on and {plan_text}: Windows can keep games on the P-cores. Nothing to change."
+    );
+    g.finish(item)
+}
+
+fn join_and(parts: &[&str]) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
+fn capitalise(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+// --- D14 Intel power limits -------------------------------------------------------------------------------
+
+/// A limit value as the texts write it: whole watts, rounded down (a board's 4095.875 W reads 4095 W).
+fn watts(v: f64) -> String {
+    format!("{:.0} W", v.floor())
+}
+
+pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
+    let mut g = Gather::new(inv);
+    let mut item = Item::new(RuleId::D14, Check::DayZero, State::InsufficientEvidence, "");
+    let written = g.note("cpu.vendor");
+    if written.is_none() {
+        g.note("cpu.name");
+    }
+    match (cpu_vendor(inv), written) {
+        (Some(CpuVendor::Intel), _) => {}
+        (Some(CpuVendor::Amd), _) | (None, Some(_)) => {
+            item.state = State::NotApplicable;
+            item.confidence = Some(ConfidenceClass::High);
+            item.summary = "The processor is not an Intel processor: this check reads the power limits of Intel \
+                            processors."
+                .to_owned();
+            return g.finish(item);
+        }
+        (None, None) => {
+            g.missing.push("inventory cpu.vendor".to_owned());
+            item.summary = "The processor's vendor is not in the inventory.".to_owned();
+            return g.finish(item);
+        }
+    }
+    let Some(l) = limits.filter(|l| l.has_data()) else {
+        // CS-D7: most Intel machines have no PawnIO; an insufficient-evidence card on each would be noise.
+        item.state = State::NotApplicable;
+        item.confidence = Some(ConfidenceClass::High);
+        item.summary =
+            "The power limits are read only through the optional PawnIO hardware access, which \
+                        recorded none: this check does not apply."
+                .to_owned();
+        return g.finish(item);
+    };
+    let pl1 = l.pl1_w.filter(|v| v.is_finite() && *v > 0.0);
+    let pl2 = l.pl2_w.filter(|v| v.is_finite() && *v > 0.0);
+    let span = format!(
+        "latest value; {} with the processor's registers read",
+        words::duration(l.throttle_seconds)
+    );
+    for (series, v) in [("cpu.pl1.limit", pl1), ("cpu.pl2.limit", pl2)] {
+        match v {
+            Some(v) => g
+                .evidence
+                .push(Evidence::telemetry(series, format!("{v:.3} W, {span}"))),
+            None => g.missing.push(format!("telemetry {series}")),
+        }
+    }
+    if let Some(t) = l.tau_s.filter(|t| t.is_finite() && *t > 0.0) {
+        g.evidence.push(Evidence::telemetry(
+            "cpu.pl1.time",
+            format!("{t:.3} s, {span}"),
+        ));
+        item.notes
+            .push(format!("The time window of PL1 (Tau) is {t:.0} s."));
+    }
+    if pl1.is_none() && pl2.is_none() {
+        item.summary =
+            "The processor's power limits were not read: its power-limit register gave no value."
+                .to_owned();
+        return g.finish(item);
+    }
+    let row = cpu_row(inv);
+    if let Some(m) = row {
+        g.evidence
+            .push(Evidence::fact("CPU facts table", m.summary()));
+    }
+    let bound = row
+        .and_then(|m| m.spec.intel_limit_bound_w())
+        .map(f64::from);
+    let unlimited = |v: Option<f64>| v.is_some_and(|v| v >= NO_LIMIT_W);
+    let above = |v: Option<f64>| match (v, bound) {
+        (Some(v), Some(b)) => v > b + LIMIT_TOLERANCE_W,
+        (Some(v), None) => v >= NO_LIMIT_W,
+        (None, _) => false,
+    };
+    let fires = above(pl1) || above(pl2);
+    if bound.is_none() && !fires {
+        g.missing.push(
+            "fact Intel's power figures for this model (not in the CPU facts table)".to_owned(),
+        );
+        item.summary = format!(
+            "The board sets {}; Perfy has no Intel figure for this processor to compare it with.",
+            limits_text(pl1, pl2)
+        );
+        return g.finish(item);
+    }
+    // The text names Intel's figure: it comes from the facts table, offline knowledge (lower confidence).
+    let figure = row.and_then(intel_figure);
+    item.confidence = Some(if row.is_some() {
+        ConfidenceClass::Medium
+    } else {
+        ConfidenceClass::High
+    });
+    let certainty = if row.is_some() {
+        "Confidence medium: the limits are read from the processor; Intel's figures for the model are not yet \
+         checked at Intel's pages."
+    } else {
+        "Confidence high: read from the processor."
+    };
+    if !fires {
+        item.state = State::Ok;
+        let within = figure.map_or_else(String::new, |(what, value)| {
+            format!(", within {what}, {value}")
+        });
+        item.summary = format!(
+            "The board sets {}{within}: nothing to change. {certainty}",
+            limits_text(pl1, pl2)
+        );
+        return g.finish(item);
+    }
+    let group = row.is_some_and(|m| m.spec.microcode.is_some());
+    item.state = State::Advised;
+    item.severity = if group && cpus::INTEL_FACTS_CONFIRMED {
+        Severity::Warning
+    } else {
+        Severity::Info
+    };
+    let no_limit = unlimited(pl1) || unlimited(pl2);
+    let effect = if no_limit {
+        "without a limit the processor draws as much power as its cooling and temperature allow"
+    } else {
+        "above Intel's figure the processor draws more power and heat for a higher clock under long all-core load"
+    };
+    let generation = if group {
+        ", and on this generation Intel advises its default profile for stability"
+    } else {
+        ""
+    };
+    // ADVICE-ACTION: the finding has a step, in the BIOS (Perfy changes nothing itself).
+    // (No setting value: Perfy names the board's own profile, not numbers to type.)
+    item.actions.push(
+        "In the BIOS, select the board's Intel default power profile (called Intel Default Settings or Intel \
+         Baseline Profile on most boards): free and reversible."
+            .to_owned(),
+    );
+    let figure = figure.map_or_else(String::new, |(what, value)| format!("; {what} is {value}"));
+    item.summary = format!(
+        "The board sets {}{figure}: {effect}{generation}. The limits are BIOS settings; Perfy does not change \
+         them. {certainty}",
+        limits_text(pl1, pl2)
+    );
+    if !g.missing.is_empty() {
+        item.notes.push(NOT_READ.to_owned());
+    }
+    if group && !cpus::INTEL_FACTS_CONFIRMED {
+        g.evidence.push(Evidence::derived(
+            "severity",
+            "Info until a facts review confirms Intel's list of affected models and its default profiles \
+             (unverified)",
+        ));
+    }
+    g.finish(item)
+}
+
+/// "PL1 and PL2 to 4095 W, no effective power limit", "PL1 to 125 W and PL2 to 253 W", "PL2 to 253 W".
+fn limits_text(pl1: Option<f64>, pl2: Option<f64>) -> String {
+    let one = |v: f64| {
+        if v >= NO_LIMIT_W {
+            format!("{}, no effective power limit", watts(v))
+        } else {
+            watts(v)
+        }
+    };
+    match (pl1, pl2) {
+        (Some(a), Some(b)) if (a - b).abs() <= LIMIT_TOLERANCE_W => {
+            format!("PL1 and PL2 to {}", one(a))
+        }
+        (Some(a), Some(b)) => format!("PL1 to {} and PL2 to {}", one(a), one(b)),
+        (Some(a), None) => format!("PL1 to {}", one(a)),
+        (None, Some(b)) => format!("PL2 to {}", one(b)),
+        (None, None) => "no power limit Perfy could read".to_owned(),
+    }
+}
+
+/// Intel's figure for the model, as (what, value): ("Intel's default for the Core i9-13900K", "253 W for both
+/// (default profile, Intel, 2024)"), or the maximum turbo power of a model without a default profile.
+fn intel_figure(m: CpuMatch) -> Option<(String, String)> {
+    match m.spec.power {
+        cpus::Power::Intel {
+            default_profile_w: Some((pl1, pl2)),
+            ..
+        } => Some((
+            format!("Intel's default for the {}", m.name()),
+            if pl1 == pl2 {
+                format!("{pl1} W for both (default profile, Intel, 2024)")
+            } else {
+                format!("{pl1} W for PL1 and {pl2} W for PL2 (default profile, Intel, 2024)")
+            },
+        )),
+        cpus::Power::Intel { turbo_w, .. } => Some((
+            format!("Intel's maximum turbo power for the {}", m.name()),
+            format!("{turbo_w} W"),
+        )),
+        cpus::Power::Amd { .. } => None,
+    }
+}
+
+#[cfg(test)]
+#[path = "cpu_rules_tests.rs"]
+mod tests;

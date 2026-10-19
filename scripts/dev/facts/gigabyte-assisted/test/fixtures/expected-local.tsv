@@ -1,0 +1,4 @@
+vendor	model	smbios_product	chipset	socket	memory_type	dimm_slots	max_memory_gib	bios_version	bios_date	source_url
+Gigabyte	B650 AORUS ELITE AX (rev. 1.0)	B650 AORUS ELITE AX	B650	AM5	DDR5	4	192	F32	2025-01-20	{{ORIGIN}}/Motherboard/B650-AORUS-ELITE-AX-rev-10/support
+Gigabyte	B650M GAMING PLUS (rev. 1.x)	B650M GAMING PLUS	B650	AM5	DDR5	2	96	-	-	{{ORIGIN}}/Motherboard/B650M-GAMING-PLUS-rev-1x/support
+Gigabyte	X870E AORUS MASTER	X870E AORUS MASTER	X870E	AM5	DDR5	4	256	F6	2025-04-11	{{ORIGIN}}/Motherboard/X870E-AORUS-MASTER/support

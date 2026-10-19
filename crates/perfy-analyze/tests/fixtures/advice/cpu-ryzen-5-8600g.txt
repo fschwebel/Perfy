@@ -1,0 +1,28 @@
+# Inventory fixture "cpu-ryzen-5-8600g": a Ryzen 5 8600G APU (one CCX, Radeon 760M) with the CPU facts of
+# cpu-support.md §5.2, the integrated graphics as the only GPU with a 2 GiB reservation, two 16 GiB modules, the
+# Balanced plan and Game Mode on. Synthetic.
+bios.date = 2026-09-03
+bios.version = 1.A93
+board.product = MPG X870E CARBON WIFI (MS-7E49)
+cpu.family = 0x19
+cpu.microcode = 0x0A705206
+cpu.model = 0x75
+cpu.name = AMD Ryzen 5 8600G w/ Radeon 760M Graphics
+cpu.pkg0.ccd0.cores = 6
+cpu.pkg0.ccd0.efficiency_class = 0
+cpu.pkg0.ccd0.kind = cores
+cpu.pkg0.ccd0.l2_bytes = 1048576
+cpu.pkg0.ccd0.l3_bytes = 16777216
+cpu.pkg0.ccd0.lps = 12
+cpu.smt = yes
+cpu.stepping = 0x2
+cpu.vendor = AuthenticAMD
+game_mode = on
+gpu.0.kind = integrated
+gpu.0.vram = 2 GiB
+gpu.count = 1
+memory.0.size = 16 GiB
+memory.1.size = 16 GiB
+memory.count = 2
+power.plan = Balanced
+power.plan_guid = 381b4222-f694-41f0-9685-ff5bb260df2e

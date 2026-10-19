@@ -1,0 +1,38 @@
+perfy-collector doctor, 2026-10-04T12:00:00Z
+
+Sources (native providers started here, not elevated)
+  provider         status                                      series
+  cpu              ok                                             171
+  wi-fi            unavailable, NotPresent: no WLAN interface       -
+  gpu temperature  unavailable, NeedsElevation: access denied       -
+
+Store (perfy.db)
+  schema: matches this build (read-only open)
+  file -, WAL -, 6 series
+  quick_check: ok
+  efficiency: - B per raw sample, - per day, - after one year
+
+Inventory
+  2 snapshot(s) stored, the last taken 2026-10-04T11:40:00Z
+  display 0: ABC 1234 3840x2160 60.00 Hz, VRR not advertised
+  gpu 0: 1002:7550, VRAM 16188.5 MiB, largest BAR 16 GiB, Resizable BAR on
+  pagefile: automatic (?:\pagefile.sys)
+  .wslconfig: absent
+  PATH: 2 entries, 1 writable by non-admins, - by service accounts only, 0 missing
+    C:\ExampleSDK\1.0\Bin: writable by non-admins: Authenticated Users (0x001301BF)
+
+Self-cost of the collector (last hour)
+  CPU: mean 4.01 ms/s, p95 5.00 ms/s over 119 s (budget: mean 15 ms/s, p95 20 ms/s)
+  latest: working set 48.0 MiB, private 31.0 MiB (budget 100 MB), 310 handles, 24 threads
+
+Gaps and events (last 24 h)
+  last sample of the 1 s timeline: 2026-10-04T11:40:59Z
+  gaps of the 1 s timeline: 1
+    2026-10-04T11:30:59Z to 2026-10-04T11:40:00Z (541 s): suspend
+  events: 1 suspend, 1 resume, 0 clock step, 0 disk full, 0 quarantine, 2 inventory change
+    2026-10-04T11:40:00Z gpu.0.bar_max: 256 MiB -> 16 GiB
+    2026-10-04T11:40:00Z gpu.0.resizable_bar: off -> on
+
+Result: 2 problem(s)
+  - source gpu temperature: NeedsElevation: access denied
+  - 1 machine PATH directory is writable by non-administrators (advice D8)

@@ -1,0 +1,853 @@
+//! The axes of a History chart (UIR-16): plot x from timestamps, calendar-aware time marks aligned to local time,
+//! 1-2-5 value marks with the unit on every mark (UIR-D13), temperature bounds on multiples of 5 °C, and which
+//! units start at zero. Everything here is a pure function of its inputs; `chart` installs the spacers and
+//! formatters on its plot.
+//!
+//! egui_plot passes a spacer the visible bounds and `base_step_size`, the value span of `grid_spacing.min` points
+//! (8 points unless the plot changes it); the spacers below derive the scale from it.
+
+use crate::ui::format::{FormatProfile, with_unit};
+use crate::ui::tz::{TimeZone, civil};
+use egui_plot::{GridInput, GridMark};
+use perfy_model::time::Timestamp;
+use std::ops::RangeInclusive;
+
+/// Points between two grid lines in egui_plot's default `grid_spacing` (the minimum of its range).
+const GRID_SPACING_MIN: f64 = 8.0;
+
+/// The least distance between two labelled time marks, in points.
+pub const TIME_LABEL_GAP: f64 = 90.0;
+
+/// The least distance between two labelled value marks, in points, and the least for a fourth one.
+const VALUE_LABEL_GAP: f64 = 40.0;
+const VALUE_LABEL_MIN: f64 = 24.0;
+
+/// Unlabelled grid lines are drawn at least this far apart and stay closer than egui_plot's label threshold
+/// (60 points on x, 20 on y), so that they never carry a label.
+const MINOR_MIN: f64 = 8.0;
+const MINOR_MAX_X: f64 = 55.0;
+const MINOR_MAX_Y: f64 = 18.0;
+
+/// A labelled time mark closer than this to either end of the plot loses its label (keeping an unlabelled grid
+/// line): egui_plot centres a label on its mark, so half of it would fall outside the plot and be cut (BC-260).
+/// Half the widest time label ("Sun 04", `HH:mm:ss`) at about 8 points per character.
+const EDGE_LABEL_ROOM: f64 = 32.0;
+
+const MINUTE: i64 = 60;
+const HOUR: i64 = 3600;
+const DAY: i64 = 86_400;
+
+/// The time steps, in seconds: 1, 2, 5, 10, 15 and 30 s; 1, 2, 5, 10, 15 and 30 min; 1, 2, 3, 6 and 12 h;
+/// 1, 2 and 7 days.
+pub const TIME_STEPS: [i64; 20] = [
+    1,
+    2,
+    5,
+    10,
+    15,
+    30,
+    MINUTE,
+    2 * MINUTE,
+    5 * MINUTE,
+    10 * MINUTE,
+    15 * MINUTE,
+    30 * MINUTE,
+    HOUR,
+    2 * HOUR,
+    3 * HOUR,
+    6 * HOUR,
+    12 * HOUR,
+    DAY,
+    2 * DAY,
+    7 * DAY,
+];
+
+/// Seconds since 1970 as the plot's x.
+pub(super) fn x_of(t: Timestamp) -> f64 {
+    t.micros() as f64 / 1e6
+}
+
+/// The labelled time step for `points_per_second`: the smallest step whose marks are at least
+/// [`TIME_LABEL_GAP`] points apart.
+pub fn time_step(points_per_second: f64) -> i64 {
+    TIME_STEPS
+        .iter()
+        .copied()
+        .find(|&s| s as f64 * points_per_second >= TIME_LABEL_GAP)
+        .unwrap_or_else(|| TIME_STEPS.last().copied().unwrap_or(7 * DAY))
+}
+
+/// The unlabelled step under `step`: the largest step that divides it and lies between 8 and 55 points.
+fn minor_time_step(step: i64, points_per_second: f64) -> Option<i64> {
+    TIME_STEPS.iter().copied().rev().find(|&m| {
+        let gap = m as f64 * points_per_second;
+        m < step && step % m == 0 && (MINOR_MIN..=MINOR_MAX_X).contains(&gap)
+    })
+}
+
+/// The UTC offset at `utc_s`, in seconds.
+fn offset_s(zone: &TimeZone, utc_s: i64) -> i64 {
+    i64::from(zone.offset_at(utc_s.saturating_mul(1_000_000)).0) * MINUTE
+}
+
+/// The UTC instant of a local wall-clock time (seconds since 1970 in local time). In the hour that repeats at the
+/// end of daylight time this is the first one; in the hour skipped at its start, the instant one offset later.
+pub(super) fn utc_of_local(zone: &TimeZone, local_s: i64) -> i64 {
+    let guess = local_s - offset_s(zone, local_s);
+    local_s - offset_s(zone, guess)
+}
+
+/// The largest magnitude of a plot bound that is treated as a time, in seconds (about 125 000 years).
+const MAX_TIME_S: f64 = 4e12;
+
+/// The instants between `from` and `to` (seconds since 1970) where the local time is a multiple of `step`: whole
+/// minutes, hours, local midnights; steps of 7 days fall on Mondays. Steps of an hour or less are taken in UTC
+/// when the zone's offsets are multiples of them, so both copies of the hour that repeats at the end of daylight
+/// time are marked.
+pub fn time_marks_at(zone: &TimeZone, from: f64, to: f64, step: i64) -> Vec<i64> {
+    // BC-763: bounds beyond about 125 000 years are not times; the marks of them could overflow.
+    if !(from.is_finite() && to.is_finite())
+        || to < from
+        || step <= 0
+        || from.abs().max(to.abs()) > MAX_TIME_S
+    {
+        return Vec::new();
+    }
+    let (from_s, to_s) = (from.floor() as i64, to.ceil() as i64);
+    // At most a few thousand marks: a bound against a degenerate scale.
+    if (to_s - from_s) / step > 10_000 {
+        return Vec::new();
+    }
+    let (off_a, off_b) = (offset_s(zone, from_s), offset_s(zone, to_s));
+    if step <= HOUR && off_a % step == 0 && off_b % step == 0 {
+        let first = from_s.div_euclid(step) * step;
+        return (0..)
+            .map(|k| first + k * step)
+            .take_while(|&t| t <= to_s)
+            .filter(|&t| (t as f64) >= from && (t as f64) <= to)
+            .collect();
+    }
+    // Local wall-clock marks; weeks start on Monday (1970-01-05 was a Monday).
+    let anchor = if step % (7 * DAY) == 0 { 4 * DAY } else { 0 };
+    let local_from = from_s + off_a.min(off_b) - step;
+    let first = (local_from - anchor).div_euclid(step) * step + anchor;
+    let local_to = to_s + off_a.max(off_b) + step;
+    let mut marks: Vec<i64> = (0..)
+        .map(|k| first + k * step)
+        .take_while(|&l| l <= local_to)
+        .map(|l| utc_of_local(zone, l))
+        .filter(|&t| (t as f64) >= from && (t as f64) <= to)
+        .collect();
+    marks.sort_unstable();
+    marks.dedup();
+    marks
+}
+
+/// The time grid of a plot spanning `from` to `to` seconds at `points_per_second`: labelled marks at least 90
+/// points apart (their `step_size` is the step) and unlabelled lines between them; a mark too close to an end of
+/// the plot for its label to fit is unlabelled ([`EDGE_LABEL_ROOM`]).
+pub fn time_grid(zone: &TimeZone, from: f64, to: f64, points_per_second: f64) -> Vec<GridMark> {
+    if !(points_per_second.is_finite() && points_per_second > 0.0) {
+        return Vec::new();
+    }
+    let step = time_step(points_per_second);
+    let major = time_marks_at(zone, from, to, step);
+    let mut marks: Vec<GridMark> = major
+        .iter()
+        .map(|&t| {
+            let room = (t as f64 - from).min(to - t as f64) * points_per_second;
+            GridMark {
+                value: t as f64,
+                // Under egui_plot's 60-point label threshold: an unlabelled line.
+                step_size: if room < EDGE_LABEL_ROOM {
+                    MINOR_MAX_X / points_per_second
+                } else {
+                    step as f64
+                },
+            }
+        })
+        .collect();
+    if let Some(minor) = minor_time_step(step, points_per_second) {
+        marks.extend(
+            time_marks_at(zone, from, to, minor)
+                .into_iter()
+                .filter(|t| major.binary_search(t).is_err())
+                .map(|t| GridMark {
+                    value: t as f64,
+                    step_size: minor as f64,
+                }),
+        );
+    }
+    marks
+}
+
+/// The time spacer of a chart, for `Plot::x_grid_spacer`.
+pub fn time_spacer(zone: TimeZone) -> impl Fn(GridInput) -> Vec<GridMark> {
+    move |input| {
+        let pps = GRID_SPACING_MIN / input.base_step_size;
+        time_grid(&zone, input.bounds.0, input.bounds.1, pps)
+    }
+}
+
+/// The text of a time mark: "Sun 04" at a local midnight, `HH:mm` on whole minutes of steps of a minute or more,
+/// `HH:mm:ss` otherwise (in the profile's time pattern). A mark of another spacer than [`time_spacer`] (its step
+/// is not one of [`TIME_STEPS`]) on a range longer than a day (`long`) keeps its date.
+pub fn time_label(
+    profile: &FormatProfile,
+    minutes: &FormatProfile,
+    long: bool,
+    mark: GridMark,
+) -> String {
+    let t = Timestamp::from_micros((mark.value * 1e6).round() as i64);
+    let step = mark.step_size.round() as i64;
+    let own = TIME_STEPS.contains(&step) && (mark.step_size - step as f64).abs() < 1e-6;
+    let local = civil(profile.zone.to_local_us(t.micros()));
+    if local.hour == 0 && local.minute == 0 && local.second == 0 {
+        let days = profile
+            .zone
+            .to_local_us(t.micros())
+            .div_euclid(DAY * 1_000_000);
+        const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        let weekday = usize::try_from((days + 4).rem_euclid(7))
+            .ok()
+            .and_then(|d| WEEKDAYS.get(d))
+            .copied()
+            .unwrap_or("");
+        return format!("{weekday} {:02}", local.day);
+    }
+    if long && !own {
+        return profile.date_time(t);
+    }
+    if step >= MINUTE && step % MINUTE == 0 && local.second == 0 {
+        minutes.time(t)
+    } else {
+        profile.time(t)
+    }
+}
+
+/// `pattern` without its seconds: `HH:mm:ss` becomes `HH:mm`, `h:mm:ss tt` becomes `h:mm tt`.
+fn without_seconds(pattern: &str) -> String {
+    match pattern.find("ss") {
+        Some(i) => {
+            let before = pattern[..i]
+                .char_indices()
+                .last()
+                .filter(|(_, c)| !c.is_ascii_alphabetic())
+                .map_or(i, |(j, _)| j);
+            format!("{}{}", &pattern[..before], &pattern[i + 2..])
+        }
+        None => pattern.to_owned(),
+    }
+}
+
+/// Labelled time marks for a time line `width` points wide over `[from, to)` (the Timeline's lanes, LUI-57): the
+/// steps and local-time alignment of the History charts ([`time_step`], [`time_marks_at`]) and their labels
+/// ([`time_label`]), as (µs since 1970, label).
+pub fn time_ticks(
+    profile: &FormatProfile,
+    (from, to): (Timestamp, Timestamp),
+    width: f32,
+) -> Vec<(i64, String)> {
+    let (a, b) = (x_of(from), x_of(to));
+    if b <= a || width <= 0.0 {
+        return Vec::new();
+    }
+    let step = time_step(f64::from(width) / (b - a));
+    let label = x_formatter(profile.clone(), b - a > DAY as f64);
+    time_marks_at(&profile.zone, a, b, step)
+        .into_iter()
+        .map(|t| {
+            let mark = GridMark {
+                value: t as f64,
+                step_size: step as f64,
+            };
+            (t * 1_000_000, label(mark, &(a..=b)))
+        })
+        .collect()
+}
+
+/// The time marks' formatter (UIR-16): see [`time_label`]; `long` is a range of more than a day.
+pub(super) fn x_formatter(
+    profile: FormatProfile,
+    long: bool,
+) -> impl Fn(GridMark, &RangeInclusive<f64>) -> String {
+    let mut minutes = profile.clone();
+    minutes.time_pattern = without_seconds(&profile.time_pattern);
+    move |mark, _| time_label(&profile, &minutes, long, mark)
+}
+
+/// The value steps: 1, 2, 2.5 and 5 times a power of ten.
+fn value_steps(around: f64) -> impl Iterator<Item = f64> {
+    let base = 10f64.powi(around.log10().floor() as i32 - 1);
+    (0..4).flat_map(move |k| {
+        let p = base * 10f64.powi(k);
+        [p, 2.0 * p, 2.5 * p, 5.0 * p]
+    })
+}
+
+/// The marks of `step` between `lo` and `hi`.
+fn value_marks_of(lo: f64, hi: f64, step: f64) -> Vec<f64> {
+    let (first, last) = mark_indexes(lo, hi, step);
+    // BC-763: a range of absurd values against a small step has no marks worth drawing (and billions of them).
+    if mark_count(lo, hi, step) > MAX_VALUE_MARKS {
+        return Vec::new();
+    }
+    (first..=last).map(|k| k as f64 * step).collect()
+}
+
+/// The indexes of the first and last mark of `step` between `lo` and `hi` (saturated).
+fn mark_indexes(lo: f64, hi: f64, step: f64) -> (i64, i64) {
+    ((lo / step).ceil() as i64, (hi / step).floor() as i64)
+}
+
+/// How many marks of `step` lie between `lo` and `hi`, without making them.
+fn mark_count(lo: f64, hi: f64, step: f64) -> usize {
+    let (first, last) = mark_indexes(lo, hi, step);
+    usize::try_from(last.saturating_sub(first).saturating_add(1)).unwrap_or(0)
+}
+
+/// The most marks of one step the value grid computes.
+const MAX_VALUE_MARKS: usize = 400;
+
+/// The value grid of a plot spanning `lo` to `hi` at `points_per_value`: labelled marks on 1-2-2.5-5 steps at
+/// least 40 points apart, 3 to 5 of them where the height allows, and unlabelled lines between them.
+pub fn value_grid(lo: f64, hi: f64, points_per_value: f64) -> Vec<GridMark> {
+    let span = hi - lo;
+    if !(span.is_finite() && span > 0.0 && points_per_value.is_finite() && points_per_value > 0.0) {
+        return Vec::new();
+    }
+    let steps: Vec<f64> = value_steps(VALUE_LABEL_GAP / points_per_value).collect();
+    let Some(last) = steps.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    // The step at `i`; the position is always inside the list.
+    let at = |i: usize| steps.get(i).or(steps.last()).copied().unwrap_or(1.0);
+    let count = |s: f64| mark_count(lo, hi, s);
+    let mut i = steps
+        .iter()
+        .position(|&s| s * points_per_value >= VALUE_LABEL_GAP)
+        .unwrap_or(last);
+    while i + 1 < steps.len() && count(at(i)) > 5 {
+        i += 1;
+    }
+    while i > 0 && count(at(i)) < 3 && at(i - 1) * points_per_value >= VALUE_LABEL_MIN {
+        if count(at(i - 1)) > 5 {
+            break;
+        }
+        i -= 1;
+    }
+    let step = at(i);
+    let major = value_marks_of(lo, hi, step);
+    let mut marks: Vec<GridMark> = major
+        .iter()
+        .map(|&v| GridMark {
+            value: v,
+            step_size: step,
+        })
+        .collect();
+    let minor = [step / 5.0, step / 2.0]
+        .into_iter()
+        .find(|m| (MINOR_MIN..=MINOR_MAX_Y).contains(&(m * points_per_value)));
+    if let Some(m) = minor {
+        marks.extend(
+            value_marks_of(lo, hi, m)
+                .into_iter()
+                .filter(|v| major.iter().all(|x| (x - v).abs() > m / 2.0))
+                .map(|v| GridMark {
+                    value: v,
+                    step_size: m,
+                }),
+        );
+    }
+    marks
+}
+
+/// The value spacer of a chart, for `Plot::y_grid_spacer`.
+pub fn value_spacer() -> impl Fn(GridInput) -> Vec<GridMark> {
+    move |input| {
+        let ppv = GRID_SPACING_MIN / input.base_step_size;
+        value_grid(input.bounds.0, input.bounds.1, ppv)
+    }
+}
+
+/// The bounds of a temperature chart: its data range widened out to multiples of 5 °C, the top strictly above the
+/// greatest value, so that a line at a multiple of 5 °C (a limit such as the HTC limit of 95 °C) is not drawn on
+/// the plot's frame, where it cannot be seen (BC-261).
+pub fn temperature_bounds(min: f64, max: f64) -> (f64, f64) {
+    ((min / 5.0).floor() * 5.0, (max / 5.0).floor() * 5.0 + 5.0)
+}
+
+/// The text of a value mark: whole marks without decimals ("70 °C"), others with at most two, and the unit
+/// `symbol` after a no-break space (UIR-D13, BC-225).
+fn mark_text(profile: &FormatProfile, decimals: usize, symbol: &str, value: f64) -> String {
+    // Marks computed through a mapping can miss a whole value by a rounding error.
+    let value = if (value - value.round()).abs() < 1e-9 {
+        value.round()
+    } else {
+        value
+    };
+    let d = if value.fract() == 0.0 {
+        0
+    } else {
+        decimals.min(2)
+    };
+    let number = profile.number(value, d);
+    if symbol.is_empty() {
+        number
+    } else {
+        with_unit(&number, symbol)
+    }
+}
+
+/// The value marks with the chart's unit `symbol` (UIR-D13).
+pub(super) fn y_formatter(
+    profile: FormatProfile,
+    decimals: usize,
+    symbol: &'static str,
+) -> impl Fn(GridMark, &RangeInclusive<f64>) -> String {
+    move |mark, _| mark_text(&profile, decimals, symbol, mark.value)
+}
+
+/// The intervals of each axis of a chart with two units (UIR-30, UIR-D14).
+pub const DUAL_INTERVALS: u32 = 4;
+
+/// One axis of a chart with two units: [`DUAL_INTERVALS`] steps of `step` from `start`, in display units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SharedAxis {
+    pub start: f64,
+    pub step: f64,
+}
+
+impl SharedAxis {
+    /// The axis's top.
+    pub fn end(self) -> f64 {
+        self.start + f64::from(DUAL_INTERVALS) * self.step
+    }
+}
+
+/// The axis of `unit` for drawn values from `lo` to `hi` on a chart with two units: the smallest 1-2-2.5-5 step
+/// whose [`DUAL_INTERVALS`] intervals from a multiple of it cover the values. Ratios span 0-100 % unless a value
+/// exceeds it; units that start at zero include it; temperatures take steps of 5 °C or more, so that both ends fall
+/// on multiples of 5 °C (UIR-16), and end above the greatest value, so that a limit is not drawn on the frame
+/// (BC-261). The two axes share their grid lines, so each of the other axis's marks reads a whole step of this one.
+pub fn shared_axis(unit: perfy_model::units::Unit, lo: f64, hi: f64) -> SharedAxis {
+    use perfy_model::units::Unit;
+    let (mut lo, mut hi) = if lo.is_finite() && hi.is_finite() && lo <= hi {
+        (lo, hi)
+    } else {
+        (0.0, 0.0)
+    };
+    if unit == Unit::Ratio {
+        lo = 0.0;
+        hi = hi.max(100.0);
+    } else if from_zero(unit) {
+        lo = lo.min(0.0);
+        hi = hi.max(0.0);
+    }
+    if hi - lo < 1e-9 {
+        hi = lo + 1.0;
+    }
+    let n = f64::from(DUAL_INTERVALS);
+    let around = (hi - lo) / n;
+    let base = 10f64.powi(around.log10().floor() as i32 - 1);
+    let steps = (0..6).flat_map(|k| {
+        let p = base * 10f64.powi(k);
+        [p, 2.0 * p, 2.5 * p, 5.0 * p]
+    });
+    for step in steps {
+        if unit == Unit::Celsius && ((step / 5.0) - (step / 5.0).round()).abs() > 1e-9 {
+            continue;
+        }
+        let start = (lo / step).floor() * step;
+        let covers = if unit == Unit::Celsius {
+            start + n * step > hi + step * 1e-9
+        } else {
+            start + n * step >= hi - step * 1e-9
+        };
+        if covers {
+            return SharedAxis { start, step };
+        }
+    }
+    SharedAxis {
+        start: lo,
+        step: (hi - lo) / n,
+    }
+}
+
+/// The grid of the left axis of a chart with two units: a labelled line at each of its [`DUAL_INTERVALS`] + 1
+/// marks, where the right axis has its marks too.
+pub(super) fn dual_spacer(axis: SharedAxis) -> impl Fn(GridInput) -> Vec<GridMark> {
+    move |_| {
+        (0..=DUAL_INTERVALS)
+            .map(|k| GridMark {
+                value: axis.start + f64::from(k) * axis.step,
+                step_size: axis.step,
+            })
+            .collect()
+    }
+}
+
+/// The marks of the right axis of a chart with two units: the left axis's marks read in the right axis's units
+/// (`right` mapped onto `left`).
+pub(super) fn right_formatter(
+    profile: FormatProfile,
+    decimals: usize,
+    symbol: &'static str,
+    left: SharedAxis,
+    right: SharedAxis,
+) -> impl Fn(GridMark, &RangeInclusive<f64>) -> String {
+    move |mark, _| {
+        let value = right.start + (mark.value - left.start) / left.step * right.step;
+        mark_text(&profile, decimals, symbol, value)
+    }
+}
+
+/// Whether a chart of `unit` starts at zero (loads, power, sizes, rates); temperatures, voltages and clocks
+/// scale to their data.
+pub(super) fn from_zero(unit: perfy_model::units::Unit) -> bool {
+    use perfy_model::units::Unit;
+    !matches!(
+        unit,
+        Unit::Celsius | Unit::Volt | Unit::Hertz | Unit::DecibelMilliwatt
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tz::days_from_civil;
+
+    fn paris() -> TimeZone {
+        TimeZone::by_windows_name("W. Europe Standard Time")
+    }
+
+    fn profile() -> FormatProfile {
+        FormatProfile::with_style(crate::ui::format::NumberStyle::Comma, paris())
+    }
+
+    /// UTC seconds of a UTC date and time.
+    fn utc(y: i64, mo: i64, d: i64, h: i64, mi: i64) -> f64 {
+        (days_from_civil(y, mo, d) * DAY + h * HOUR + mi * MINUTE) as f64
+    }
+
+    /// The labels of the labelled marks of a plot `width` points wide.
+    fn labels(from: f64, to: f64, width: f64) -> (i64, Vec<String>) {
+        let p = profile();
+        let format = x_formatter(p, to - from > 86_400.0);
+        let pps = width / (to - from);
+        let step = time_step(pps);
+        let labels = time_grid(&paris(), from, to, pps)
+            .into_iter()
+            .filter(|m| m.step_size as i64 == step)
+            .map(|m| format(m, &(from..=to)))
+            .collect();
+        (step, labels)
+    }
+
+    #[test]
+    fn steps_keep_labelled_marks_90_points_apart_from_5_minutes_to_30_days() {
+        let from = utc(2026, 10, 1, 8, 0);
+        for span in [
+            300.0,
+            3600.0,
+            6.0 * 3600.0,
+            86_400.0,
+            7.0 * 86_400.0,
+            30.0 * 86_400.0,
+        ] {
+            for width in [600.0, 1000.0, 2000.0] {
+                let pps = width / span;
+                let step = time_step(pps);
+                assert!(step as f64 * pps >= TIME_LABEL_GAP, "{span} s in {width}");
+                // The next smaller step would be closer than 90 points.
+                if let Some(i) = TIME_STEPS
+                    .iter()
+                    .position(|&s| s == step)
+                    .filter(|&i| i > 0)
+                {
+                    assert!((TIME_STEPS[i - 1] as f64) * pps < TIME_LABEL_GAP);
+                }
+                let marks = time_grid(&paris(), from, from + span, pps);
+                let major: Vec<f64> = marks
+                    .iter()
+                    .filter(|m| m.step_size as i64 == step)
+                    .map(|m| m.value)
+                    .collect();
+                assert!(!major.is_empty(), "{span} s in {width}");
+                for m in marks.iter().filter(|m| m.step_size as i64 != step) {
+                    let gap = m.step_size * pps;
+                    assert!((MINOR_MIN..=MINOR_MAX_X).contains(&gap), "minor {gap}");
+                }
+            }
+        }
+    }
+
+    /// BC-260: 11:45 to 12:00 in 1340 points has a 12:00 mark on the right edge; its label would be cut in half.
+    #[test]
+    fn a_mark_at_an_end_of_the_plot_carries_no_label() {
+        let (from, to) = (utc(2026, 10, 4, 9, 45), utc(2026, 10, 4, 10, 0));
+        let pps = 1340.0 / (to - from);
+        let marks = time_grid(&paris(), from, to, pps);
+        let at = |v: f64| marks.iter().find(|m| m.value == v).expect("a mark");
+        // The right edge: a grid line under the 60-point label threshold.
+        assert!(at(to).step_size * pps < 60.0, "{:?}", at(to));
+        // 11:58, 2 minutes in: labelled.
+        assert_eq!(at(to - 120.0).step_size as i64, time_step(pps));
+    }
+
+    #[test]
+    fn no_time_label_is_wider_than_its_spacing() {
+        // About 8 points per character of the body font, a generous bound.
+        let from = utc(2026, 10, 1, 8, 0);
+        for span in [300.0, 3600.0, 86_400.0, 7.0 * 86_400.0, 30.0 * 86_400.0] {
+            let (step, labels) = labels(from, from + span, 1000.0);
+            let spacing = step as f64 * 1000.0 / span;
+            for l in labels {
+                assert!(
+                    l.chars().count() as f64 * 8.0 <= spacing,
+                    "{l} in {spacing}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn marks_fall_on_whole_local_steps_with_minutes_or_seconds_by_step() {
+        // 15 minutes in 1000 points: 2-minute steps, labelled HH:mm.
+        let from = utc(2026, 10, 1, 11, 3);
+        let (step, l) = labels(from, from + 900.0, 1000.0);
+        assert_eq!(step, 2 * MINUTE);
+        assert_eq!(l.first().map(String::as_str), Some("13:04"));
+        // 5 minutes in 1000 points: 30-second steps, labelled HH:mm:ss; the mark at the start carries no label
+        // (BC-260).
+        let (step, l) = labels(from, from + 300.0, 1000.0);
+        assert_eq!(step, 30);
+        assert_eq!(l.first().map(String::as_str), Some("13:03:30"));
+        assert_eq!(l.get(1).map(String::as_str), Some("13:04:00"));
+    }
+
+    #[test]
+    fn day_boundaries_read_as_weekday_and_day() {
+        // 7 days from Wednesday 2026-09-30 08:00 local: daily marks at local midnight.
+        let from = utc(2026, 9, 30, 6, 0);
+        let (step, l) = labels(from, from + 7.0 * 86_400.0, 1000.0);
+        assert_eq!(step, DAY);
+        assert_eq!(l.first().map(String::as_str), Some("Thu 01"));
+        assert!(l.contains(&"Sun 04".to_owned()), "{l:?}");
+        // 30 days: weeks from Monday.
+        let (step, l) = labels(from, from + 30.0 * 86_400.0, 1000.0);
+        assert_eq!(step, 7 * DAY);
+        assert_eq!(l.first().map(String::as_str), Some("Mon 05"));
+    }
+
+    /// 2026-10-25, end of daylight time in Europe/Berlin: 03:00 CEST becomes 02:00 CET at 01:00 UTC.
+    #[test]
+    fn the_end_of_daylight_time_keeps_marks_on_local_hours() {
+        // 4 h in 1000 points: 30-minute steps in UTC; local 02:00 and 02:30 appear twice. The marks at both ends
+        // carry no label (BC-260).
+        let from = utc(2026, 10, 24, 23, 0);
+        let (step, l) = labels(from, from + 4.0 * 3600.0, 1000.0);
+        assert_eq!(step, 30 * MINUTE);
+        assert_eq!(
+            l,
+            [
+                "01:30", "02:00", "02:30", "02:00", "02:30", "03:00", "03:30"
+            ]
+        );
+        // The local day of 2026-10-25 lasts 25 h; 3-hour steps follow the local clock.
+        let from = utc(2026, 10, 24, 22, 0);
+        let (step, l) = labels(from, from + 25.0 * 3600.0, 1000.0);
+        assert_eq!(step, 3 * HOUR);
+        assert_eq!(
+            l,
+            [
+                "03:00", "06:00", "09:00", "12:00", "15:00", "18:00", "21:00"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_start_of_daylight_time_skips_the_missing_hour() {
+        // 2026-03-29: 02:00 CET becomes 03:00 CEST at 01:00 UTC; 6 h in 600 points: hourly marks, those at both
+        // ends without a label (BC-260).
+        let from = utc(2026, 3, 28, 23, 0);
+        let (step, l) = labels(from, from + 6.0 * 3600.0, 600.0);
+        assert_eq!(step, HOUR);
+        assert_eq!(l, ["01:00", "03:00", "04:00", "05:00", "06:00"]);
+    }
+
+    #[test]
+    fn a_ratio_axis_of_0_to_95_percent_in_170_points_has_marks_every_25() {
+        let marks = value_grid(0.0, 95.0, 170.0 / 95.0);
+        let step = marks.iter().map(|m| m.step_size).fold(0.0, f64::max);
+        let major: Vec<f64> = marks
+            .iter()
+            .filter(|m| m.step_size == step)
+            .map(|m| m.value)
+            .collect();
+        assert_eq!(major, [0.0, 25.0, 50.0, 75.0]);
+        assert!(
+            marks
+                .iter()
+                .all(|m| m.step_size == step || m.step_size * 170.0 / 95.0 < 20.0)
+        );
+    }
+
+    /// BC-763: the bounds of a plot come from the data, and the data may be absurd (a reading of 1e300): the grid
+    /// stays small and is computed at once. A grid over a range that no step can cover well gives no marks.
+    #[test]
+    fn value_grids_over_absurd_ranges_are_small_and_immediate() {
+        let huge = [-1e300, -1e15, -1.0, 0.0, 1e-300, 1.0, 1e15, 1e300, f64::MAX];
+        for lo in huge {
+            for hi in huge {
+                for ppv in [1e-300, 1e-9, 1.0, 1e9, 1e300] {
+                    let marks = value_grid(lo, hi, ppv);
+                    assert!(marks.len() <= 400, "{lo}..{hi} at {ppv}: {}", marks.len());
+                }
+            }
+        }
+    }
+
+    /// BC-763: the same for the time marks of a plot whose bounds are not times at all.
+    #[test]
+    fn time_marks_over_absurd_ranges_do_not_overflow() {
+        let zone = TimeZone::by_windows_name("W. Europe Standard Time");
+        let bounds = [-1e300, -9.3e18, -1.0, 0.0, 1.8e9, 9.3e18, 1e300, f64::MAX];
+        for from in bounds {
+            for to in bounds {
+                for step in [1, 60, HOUR, DAY, 7 * DAY, 30 * DAY] {
+                    let marks = time_marks_at(&zone, from, to, step);
+                    assert!(marks.len() <= 10_001, "{from}..{to} by {step}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn value_axes_have_3_to_5_labelled_marks_on_1_2_5_steps() {
+        for (lo, hi, height) in [
+            (0.0, 100.0, 170.0),
+            (35.0, 80.0, 170.0),
+            (0.0, 4096.0, 170.0),
+            (0.0, 0.73, 170.0),
+            (0.0, 100.0, 400.0),
+            (-12.0, 12.0, 170.0),
+        ] {
+            let ppv = height / (hi - lo);
+            let marks = value_grid(lo, hi, ppv);
+            let step = marks.iter().map(|m| m.step_size).fold(0.0, f64::max);
+            let major = marks.iter().filter(|m| m.step_size == step).count();
+            assert!(
+                (3..=5).contains(&major),
+                "{lo}..{hi}: {major} marks of {step}"
+            );
+            assert!(step * ppv >= VALUE_LABEL_MIN, "{lo}..{hi}");
+            let mantissa = step / 10f64.powi(step.log10().floor() as i32);
+            assert!(
+                [1.0, 2.0, 2.5, 5.0]
+                    .iter()
+                    .any(|m| (m - mantissa).abs() < 1e-9),
+                "{step}"
+            );
+        }
+    }
+
+    #[test]
+    fn temperatures_are_bounded_on_multiples_of_5() {
+        assert_eq!(temperature_bounds(41.3, 78.2), (40.0, 80.0));
+        assert_eq!(temperature_bounds(45.0, 70.0), (45.0, 75.0));
+        assert_eq!(temperature_bounds(-3.0, 4.0), (-5.0, 5.0));
+    }
+
+    /// Until a chart installs [`time_spacer`], egui_plot's own marks (powers of ten of seconds) keep the date on
+    /// ranges longer than a day.
+    #[test]
+    fn marks_of_the_default_spacer_keep_their_date_on_long_ranges() {
+        let p = profile();
+        let format = x_formatter(p.clone(), true);
+        let t = utc(2026, 10, 2, 7, 46) + 40.0;
+        let mark = GridMark {
+            value: t,
+            step_size: 100_000.0,
+        };
+        let label = format(mark, &(t..=t));
+        assert_eq!(
+            label,
+            p.date_time(Timestamp::from_micros(t as i64 * 1_000_000))
+        );
+    }
+
+    /// UIR-D13, BC-225: every value mark carries its unit after a no-break space, so that a mark never breaks
+    /// between number and unit; a count has no unit and no trailing space.
+    #[test]
+    fn value_marks_join_number_and_unit_with_a_no_break_space() {
+        let mark = |value: f64, step_size: f64| GridMark { value, step_size };
+        let celsius = y_formatter(profile(), 1, "°C");
+        assert_eq!(celsius(mark(70.0, 5.0), &(55.0..=75.0)), "70\u{a0}°C");
+        assert_eq!(celsius(mark(72.5, 2.5), &(55.0..=75.0)), "72,5\u{a0}°C");
+        let count = y_formatter(profile(), 0, "");
+        assert_eq!(count(mark(4.0, 1.0), &(0.0..=5.0)), "4");
+    }
+
+    /// UIR-30: each axis of a two-unit chart has 4 intervals on a 1-2-2.5-5 step covering its values; ratios span
+    /// 0-100 %, power starts at zero, temperatures end on multiples of 5 °C.
+    #[test]
+    fn shared_axes_cover_their_values_on_round_steps() {
+        use perfy_model::units::Unit;
+        let a = |u, lo, hi| {
+            let s = shared_axis(u, lo, hi);
+            (s.start, s.step)
+        };
+        assert_eq!(a(Unit::Ratio, 12.0, 80.0), (0.0, 25.0));
+        assert_eq!(a(Unit::Watt, 3.0, 90.0), (0.0, 25.0));
+        assert_eq!(a(Unit::Celsius, 58.2, 73.9), (55.0, 5.0));
+        assert_eq!(a(Unit::Celsius, 41.0, 95.0), (40.0, 20.0));
+        assert_eq!(a(Unit::Hertz, 4.61, 5.52), (4.5, 0.5));
+        perfy_testkit::check("history-shared-axis", 500, |rng, _| {
+            let lo = rng.unit_f64() * 200.0 - 50.0;
+            let hi = lo + rng.unit_f64() * 300.0;
+            for unit in [Unit::Celsius, Unit::Watt, Unit::Volt] {
+                let s = shared_axis(unit, lo, hi);
+                if !(s.start <= lo + 1e-9 && s.end() >= hi - 1e-9) {
+                    return Err(format!("{unit:?} {lo}..{hi}: {s:?}"));
+                }
+                let mantissa = s.step / 10f64.powi(s.step.log10().floor() as i32);
+                if ![1.0, 2.0, 2.5, 5.0]
+                    .iter()
+                    .any(|m| (m - mantissa).abs() < 1e-9)
+                {
+                    return Err(format!("{unit:?} step {}", s.step));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// UIR-30: the right axis reads the left axis's marks in its own unit.
+    #[test]
+    fn the_right_axis_reads_the_left_marks_in_its_unit() {
+        let left = SharedAxis {
+            start: 0.0,
+            step: 25.0,
+        };
+        let right = SharedAxis {
+            start: 55.0,
+            step: 5.0,
+        };
+        let f = right_formatter(profile(), 1, "°C", left, right);
+        let mark = |value: f64| GridMark {
+            value,
+            step_size: 25.0,
+        };
+        assert_eq!(f(mark(0.0), &(0.0..=100.0)), "55\u{a0}°C");
+        assert_eq!(f(mark(75.0), &(0.0..=100.0)), "70\u{a0}°C");
+        assert_eq!(f(mark(100.0), &(0.0..=100.0)), "75\u{a0}°C");
+    }
+
+    #[test]
+    fn seconds_leave_the_time_pattern() {
+        assert_eq!(without_seconds("HH:mm:ss"), "HH:mm");
+        assert_eq!(without_seconds("h:mm:ss tt"), "h:mm tt");
+        assert_eq!(without_seconds("HH:mm"), "HH:mm");
+    }
+}

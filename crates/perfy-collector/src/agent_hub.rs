@@ -1,0 +1,777 @@
+//! What the connected agents sent (ipc.md §7), checked as untrusted input (§7.3), and what the providers and the
+//! `Status` reply read from it.
+//!
+//! - Identity: each agent is registered with the session id and token user SID of its pipe client (never message
+//!   fields); one agent per session (a second one is refused while the first is connected).
+//! - Only the agent of the active console session counts (`NoAgentInSession` otherwise): its GPU values and its
+//!   session values (Interactive flag, Game Mode) are the ones the providers write; data of agents in other
+//!   sessions is kept apart and never stored.
+//! - `Gpus`: a declared GPU is kept only if its entity is one of the collector's own D3DKMT hardware GPUs (so an
+//!   agent cannot create entities); at most 256 series (the decoder's cap).
+//! - `Samples`: QPC times never go back and are at most 1 s ahead of the collector's clock; each value must be of a
+//!   declared, supported metric of a kept GPU and finite (else counted as rejected); a finite value outside the
+//!   metric's physical range is kept, and the assembler flags it IMPLAUSIBLE (DEC-125, T5-F07);
+//!   a (GPU, metric) pair twice in one message ends the connection; more than 2 values per series and second are
+//!   dropped and counted (rate limit of §7.3; the 64 KiB/s byte limit is the session's).
+//! - `InputIdle` is reduced to the Interactive flag when read (input within the last 60 s, analytics.md §2); the raw
+//!   idle time is never stored or logged.
+//! - `GameListed` (X3D-PLACEMENT) is kept only for the agent's current foreground report (same PID and CreateTime);
+//!   a listing of another process is dropped and counted, and a new foreground clears it.
+
+use perfy_model::identity::EntityKey;
+use perfy_model::status::SourceStatus;
+use perfy_wire::agent::{
+    AgentMessage, AgentMetric, Configure, CoolerSample, CoolerValue, ForegroundProcess, GameListed,
+    GameListing, GameMode, GpuDecl, Samples, Unsupported, Volume,
+};
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Values per series and second above which samples are dropped (ipc.md §7.3).
+pub const MAX_SAMPLES_PER_SERIES_S: u32 = 2;
+/// Input within this time makes the session Interactive (analytics.md §2).
+pub const INTERACTIVE_WITHIN: Duration = Duration::from_secs(60);
+/// An `InputIdle` report older than this is stale (the agent reports every second).
+pub const IDLE_REPORT_MAX_AGE: Duration = Duration::from_secs(10);
+/// How far ahead of the collector's QPC an agent's sample time may be (clock reads on two threads).
+pub const MAX_QPC_AHEAD: Duration = Duration::from_secs(1);
+
+/// The connection id of a registered agent.
+pub type AgentId = u64;
+
+/// Who an agent is (from its pipe client, never from its messages).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub session: u32,
+    pub sid: String,
+    pub pid: u32,
+}
+
+/// One GPU value the agent read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reading {
+    pub qpc: u64,
+    pub value: f64,
+}
+
+/// A declared GPU the collector knows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnownGpu {
+    pub entity: EntityKey,
+    pub supported: Vec<AgentMetric>,
+    pub unsupported: Vec<Unsupported>,
+}
+
+#[derive(Debug)]
+struct Agent {
+    id: AgentId,
+    identity: Identity,
+    /// Each declared GPU in declaration order; `None` for a GPU the collector does not know.
+    gpus: Vec<Option<KnownGpu>>,
+    /// Bumped at every `Gpus`.
+    generation: u64,
+    gpu_status: Option<SourceStatus>,
+    readings: HashMap<(EntityKey, AgentMetric), Reading>,
+    /// Per series: the QPC time its current one-second window started and the values taken in it.
+    rate: HashMap<(u8, AgentMetric), (u64, u32)>,
+    last_qpc: u64,
+    idle: Option<(Instant, u32)>,
+    game_mode: Option<GameMode>,
+    foreground: Option<ForegroundProcess>,
+    /// Whether Windows lists the current foreground image as a game (X3D-PLACEMENT).
+    game_listed: Option<GameListed>,
+    bitlocker: Option<Vec<Volume>>,
+    /// The latest finite cooler values (M9.9) and the agent QPC of their read.
+    cooler: Option<(u64, Vec<CoolerValue>)>,
+    cooler_status: Option<SourceStatus>,
+    counters: Counters,
+}
+
+/// What an agent's data cost the checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Values that are not finite, of an undeclared or unsupported metric, or of an unknown GPU.
+    pub rejected: u64,
+    /// Values above the per-series rate.
+    pub rate_dropped: u64,
+    /// Declared GPUs the collector does not know.
+    pub unknown_gpus: u64,
+    /// Game listings of another process than the current foreground report (X3D-PLACEMENT).
+    pub stale_listings: u64,
+}
+
+/// The session values of the active agent, for the `agent` provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionValues {
+    pub interactive: Option<bool>,
+    pub game_mode: Option<GameMode>,
+    /// Whether Windows lists the current foreground image as a game; `None` without a listing for it.
+    pub game_listed: Option<GameListing>,
+}
+
+/// The facts of the active agent, for the inventory (advisor.md: `game_mode`, `bitlocker.<letter>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentFacts {
+    pub game_mode: Option<GameMode>,
+    pub bitlocker: Option<Vec<Volume>>,
+}
+
+impl AgentFacts {
+    /// The inventory families these facts report (N3L-F05): a family the agent has not reported keeps its stored
+    /// facts.
+    pub fn families(&self) -> Vec<&'static str> {
+        let mut families = Vec::new();
+        if self.game_mode.is_some() {
+            families.push(GAME_MODE);
+        }
+        if self.bitlocker.is_some() {
+            families.push(BITLOCKER);
+        }
+        families
+    }
+}
+
+/// The active agent's foreground process (M8.18) with the agent's session: the session comes from the agent's
+/// pipe client, never from its messages; the PID, CreateTime and image name are the agent's untrusted report,
+/// which the collector checks against its own process snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundReport {
+    pub session: u32,
+    pub pid: u32,
+    pub create_time: i64,
+    /// Image name only (DEC-80).
+    pub image: String,
+}
+
+/// Why `register` refused an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// An agent of the same session is connected.
+    SessionTaken,
+}
+
+/// The QPC clock: current value and frequency (tests pass a fixed clock).
+pub type QpcClock = Box<dyn Fn() -> (u64, u64) + Send + Sync>;
+
+/// The settings sent to agents for a configuration: the GPU source follows `[vendors] adlx` (`off` turns it
+/// off), at the 1 s default interval.
+pub fn configure_for(config: &perfy_model::config::Config) -> Configure {
+    Configure {
+        gpu: config.vendors.adlx == perfy_model::config::VendorMode::Auto,
+        ..DEFAULT_CONFIGURE
+    }
+}
+
+/// The inventory value of a raw `System.Volume.BitLockerProtection` value *(mapping unverified beyond the values
+/// seen on this machine; advisor.md §3 keeps it open)*: 1 on, 2 off, 3 encrypting, 4 decrypting, 5 suspended,
+/// 6 locked, 8 waiting for activation; any other value `code <n>`.
+pub fn bitlocker_state(code: u8) -> String {
+    match code {
+        1 => "on".to_owned(),
+        2 => "off".to_owned(),
+        3 => "encrypting".to_owned(),
+        4 => "decrypting".to_owned(),
+        5 => "suspended".to_owned(),
+        6 => "locked".to_owned(),
+        8 => "waiting_for_activation".to_owned(),
+        other => format!("code {other}"),
+    }
+}
+
+/// The inventory snapshot with the agent's facts (advisor.md §3): `game_mode` (`on`, `off`) replaces
+/// `not_available.game_mode`, and `bitlocker.<letter>` (lower case, [`bitlocker_state`]) replaces
+/// `not_available.bitlocker`, once the console session's agent reported them. Without facts the snapshot is
+/// unchanged. [`FactsCarry::merge`], which the inventory thread uses, also keeps the last known facts while the
+/// agent is absent.
+#[cfg(test)]
+pub fn merge_facts(
+    snapshot: perfy_model::inventory::Snapshot,
+    facts: Option<AgentFacts>,
+) -> perfy_model::inventory::Snapshot {
+    FactsCarry::default().merge(snapshot, facts)
+}
+
+/// The agent's fact families: the inventory key family and whether a key belongs to it.
+const GAME_MODE: &str = "game_mode";
+const BITLOCKER: &str = "bitlocker";
+
+fn in_family(key: &str, family: &str) -> bool {
+    key == family || key.strip_prefix(family).is_some_and(|k| k.starts_with('.'))
+}
+
+/// The agent's facts last merged into a snapshot (LUI-08, BC-313). While the agent is not connected (a restart of
+/// the agent or the collector, an upgrade, before the first sign-in), its families keep these values instead of
+/// falling back to their `not_available.*` placeholders, so the stored inventory does not record
+/// `on -> (absent) -> on` for facts that never changed. Seeded at start from the last stored snapshot; the agent's
+/// next report replaces them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FactsCarry {
+    game_mode: Option<Vec<perfy_model::inventory::Item>>,
+    bitlocker: Option<Vec<perfy_model::inventory::Item>>,
+}
+
+impl FactsCarry {
+    /// The agent's families of a stored snapshot (none while it holds their placeholders).
+    pub fn from_snapshot(snapshot: &perfy_model::inventory::Snapshot) -> FactsCarry {
+        let family = |f: &str| {
+            let items: Vec<_> = snapshot
+                .items()
+                .iter()
+                .filter(|i| in_family(&i.key, f))
+                .cloned()
+                .collect();
+            let placeholder = snapshot.get(&format!("not_available.{f}")).is_some();
+            (!items.is_empty() && !placeholder).then_some(items)
+        };
+        FactsCarry {
+            game_mode: family(GAME_MODE),
+            bitlocker: family(BITLOCKER),
+        }
+    }
+
+    /// `snapshot` with the agent's reported facts, or, for a family the agent has not reported, the last known
+    /// values; a family never known keeps its placeholder.
+    pub fn merge(
+        &mut self,
+        snapshot: perfy_model::inventory::Snapshot,
+        facts: Option<AgentFacts>,
+    ) -> perfy_model::inventory::Snapshot {
+        use perfy_model::inventory::{Item, Snapshot};
+        let facts = facts.unwrap_or(AgentFacts {
+            game_mode: None,
+            bitlocker: None,
+        });
+        if let Some(mode) = facts.game_mode {
+            let value = match mode {
+                GameMode::On => "on",
+                GameMode::Off => "off",
+            };
+            self.game_mode = Some(Item::new(GAME_MODE, value).ok().into_iter().collect());
+        }
+        if let Some(volumes) = facts.bitlocker {
+            self.bitlocker = Some(
+                volumes
+                    .iter()
+                    .filter_map(|v| {
+                        let key =
+                            format!("{BITLOCKER}.{}", char::from(v.letter.to_ascii_lowercase()));
+                        Item::new(&key, &bitlocker_state(v.protection)).ok()
+                    })
+                    .collect(),
+            );
+        }
+        let mut items: Vec<Item> = snapshot.items().to_vec();
+        for (family, known) in [(GAME_MODE, &self.game_mode), (BITLOCKER, &self.bitlocker)] {
+            if let Some(known) = known {
+                let placeholder = format!("not_available.{family}");
+                items.retain(|i| i.key != placeholder && !in_family(&i.key, family));
+                items.extend(known.iter().cloned());
+            }
+        }
+        let taken_at = snapshot.taken_at;
+        Snapshot::new(taken_at, items).unwrap_or(snapshot)
+    }
+}
+
+/// Called when an agent's facts change (the host triggers an inventory snapshot).
+pub type FactsListener = Box<dyn Fn() + Send + Sync>;
+
+/// The shared registry of agents.
+pub struct AgentHub {
+    inner: Mutex<Inner>,
+    facts_listener: Mutex<Option<FactsListener>>,
+    console_session: Box<dyn Fn() -> Option<u32> + Send + Sync>,
+    known_gpus: Box<dyn Fn() -> Vec<EntityKey> + Send + Sync>,
+    /// The last D3DKMT enumeration and its QPC time ([`KNOWN_GPUS_MAX_AGE`]).
+    known_cache: Mutex<Option<(u64, Vec<EntityKey>)>>,
+    qpc: QpcClock,
+}
+
+/// How long a D3DKMT enumeration answers `Gpus` declarations (SG3A-F03): a declaration costs one enumeration per
+/// second at most, whatever the agent sends within its byte budget.
+pub const KNOWN_GPUS_MAX_AGE: Duration = Duration::from_secs(1);
+
+struct Inner {
+    next_id: AgentId,
+    agents: Vec<Agent>,
+    configure: Configure,
+    /// The cross-check verdicts of the last judged tick (SG3a-03, SG3AR-F01): every agent source of a GPU (`adlx`,
+    /// `adl`) writes its values invalid when the GPU is excluded or has no recent verdict
+    /// ([`AgentHub::set_gpu_verdicts`]).
+    verdicts: Option<GpuVerdicts>,
+}
+
+/// The D3DKMT cross-check verdicts of one tick: its QPC and, for every GPU of the active agent's declaration,
+/// whether that GPU's agent values are excluded.
+#[derive(Clone, Debug, PartialEq)]
+struct GpuVerdicts {
+    qpc: u64,
+    excluded: Vec<(EntityKey, bool)>,
+}
+
+impl std::fmt::Debug for AgentHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentHub")
+            .field("connected", &self.connected())
+            .finish_non_exhaustive()
+    }
+}
+
+fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The default settings sent to agents: GPU source on, 1 s interval (the ADLX default, sensors.md §5.4).
+pub const DEFAULT_CONFIGURE: Configure = Configure {
+    gpu: true,
+    gpu_interval_ms: 1000,
+};
+
+impl AgentHub {
+    /// The production hub: the active console session from `WTSGetActiveConsoleSessionId`, the known GPUs from
+    /// the collector's D3DKMT enumeration (`perfy_collect::providers::gpu::inventory`), QPC from the OS.
+    pub fn new(configure: Configure) -> AgentHub {
+        AgentHub::with(
+            configure,
+            Box::new(perfy_win::session::active_console_session),
+            Box::new(|| {
+                perfy_collect::providers::gpu::inventory()
+                    .map(|inv| inv.gpus.into_iter().map(|g| g.entity).collect())
+                    .unwrap_or_default()
+            }),
+            Box::new(|| {
+                (
+                    perfy_win::clock::qpc_now(),
+                    perfy_win::clock::qpc_frequency(),
+                )
+            }),
+        )
+    }
+
+    /// A hub with injected sources of the console session, the known GPUs and the QPC clock (tests).
+    pub fn with(
+        configure: Configure,
+        console_session: Box<dyn Fn() -> Option<u32> + Send + Sync>,
+        known_gpus: Box<dyn Fn() -> Vec<EntityKey> + Send + Sync>,
+        qpc: QpcClock,
+    ) -> AgentHub {
+        AgentHub {
+            inner: Mutex::new(Inner {
+                next_id: 1,
+                agents: Vec::new(),
+                configure,
+                verdicts: None,
+            }),
+            facts_listener: Mutex::new(None),
+            console_session,
+            known_gpus,
+            known_cache: Mutex::new(None),
+            qpc,
+        }
+    }
+
+    /// Registers a connected agent; refused while another agent of its session is registered.
+    pub fn register(&self, identity: Identity) -> Result<AgentId, Refused> {
+        let mut inner = lock(&self.inner);
+        if inner
+            .agents
+            .iter()
+            .any(|a| a.identity.session == identity.session)
+        {
+            return Err(Refused::SessionTaken);
+        }
+        let id = inner.next_id;
+        inner.next_id = inner.next_id.wrapping_add(1);
+        inner.agents.push(Agent {
+            id,
+            identity,
+            gpus: Vec::new(),
+            generation: 0,
+            gpu_status: None,
+            readings: HashMap::new(),
+            rate: HashMap::new(),
+            last_qpc: 0,
+            idle: None,
+            game_mode: None,
+            foreground: None,
+            game_listed: None,
+            bitlocker: None,
+            cooler: None,
+            cooler_status: None,
+            counters: Counters::default(),
+        });
+        Ok(id)
+    }
+
+    /// Forgets a disconnected agent and everything it sent.
+    pub fn unregister(&self, id: AgentId) {
+        lock(&self.inner).agents.retain(|a| a.id != id);
+    }
+
+    /// Sets the function called after an agent's Game Mode or BitLocker facts changed.
+    pub fn set_facts_listener(&self, listener: FactsListener) {
+        *self
+            .facts_listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(listener);
+    }
+
+    /// The settings to send to agents.
+    pub fn configure(&self) -> Configure {
+        lock(&self.inner).configure
+    }
+
+    /// Changes the settings (configuration reload); sessions send them at their next check.
+    pub fn set_configure(&self, configure: Configure) {
+        lock(&self.inner).configure = configure;
+    }
+
+    /// The GPUs D3DKMT knows, enumerated at most once per [`KNOWN_GPUS_MAX_AGE`].
+    fn known_now(&self, now_qpc: u64, frequency: u64) -> Vec<EntityKey> {
+        let mut cache = self
+            .known_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let max_age = KNOWN_GPUS_MAX_AGE.as_secs().saturating_mul(frequency);
+        match cache.as_ref() {
+            Some((at, gpus)) if now_qpc.saturating_sub(*at) < max_age => gpus.clone(),
+            _ => {
+                let gpus = (self.known_gpus)();
+                *cache = Some((now_qpc, gpus.clone()));
+                gpus
+            }
+        }
+    }
+
+    /// Applies one checked message of agent `id`. `Err` ends the connection (a protocol violation). Only a change
+    /// of the console session agent's facts calls the facts listener (SG3A-F03: the facts of other sessions are
+    /// never merged into the inventory, so they must not trigger snapshots).
+    pub fn apply(&self, id: AgentId, message: AgentMessage) -> Result<(), String> {
+        let (now_qpc, frequency) = (self.qpc)();
+        let known = match &message {
+            AgentMessage::Gpus(decls) if !decls.is_empty() => self.known_now(now_qpc, frequency),
+            _ => Vec::new(),
+        };
+        let console = (self.console_session)();
+        let changed = {
+            let mut inner = lock(&self.inner);
+            let agent = inner
+                .agents
+                .iter_mut()
+                .find(|a| a.id == id)
+                .ok_or("the agent is not registered")?;
+            let changed = Self::apply_to(agent, message, now_qpc, frequency, &known)?;
+            changed && Some(agent.identity.session) == console
+        };
+        if changed
+            && let Some(listener) = self
+                .facts_listener
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+        {
+            listener();
+        }
+        Ok(())
+    }
+
+    /// Applies `message` to `agent`; `Ok(true)` when its Game Mode or BitLocker facts changed.
+    fn apply_to(
+        agent: &mut Agent,
+        message: AgentMessage,
+        now_qpc: u64,
+        frequency: u64,
+        known: &[EntityKey],
+    ) -> Result<bool, String> {
+        match message {
+            AgentMessage::Hello { .. } => return Err("Hello came twice".to_owned()),
+            AgentMessage::Heartbeat => {}
+            AgentMessage::Gpus(decls) => declare(agent, decls, known),
+            AgentMessage::Samples(samples) => {
+                let ahead = MAX_QPC_AHEAD.as_secs().saturating_mul(frequency);
+                samples_in(agent, samples, now_qpc.saturating_add(ahead), frequency)?;
+            }
+            AgentMessage::Foreground(fg) => {
+                let same = |l: &GameListed| {
+                    fg.as_ref()
+                        .is_some_and(|f| (f.pid, f.create_time) == (l.pid, l.create_time))
+                };
+                if !agent.game_listed.as_ref().is_some_and(same) {
+                    agent.game_listed = None;
+                }
+                agent.foreground = fg;
+            }
+            AgentMessage::GameListed(listed) => {
+                let current = agent
+                    .foreground
+                    .as_ref()
+                    .is_some_and(|f| (f.pid, f.create_time) == (listed.pid, listed.create_time));
+                if current {
+                    agent.game_listed = Some(listed);
+                } else {
+                    agent.counters.stale_listings = agent.counters.stale_listings.saturating_add(1);
+                }
+            }
+            AgentMessage::InputIdle { idle_ms } => agent.idle = Some((Instant::now(), idle_ms)),
+            AgentMessage::GameMode(mode) => {
+                let changed = agent.game_mode != Some(mode);
+                agent.game_mode = Some(mode);
+                return Ok(changed);
+            }
+            AgentMessage::BitLocker(volumes) => {
+                let changed = agent.bitlocker.as_ref() != Some(&volumes);
+                agent.bitlocker = Some(volumes);
+                return Ok(changed);
+            }
+            AgentMessage::GpuStatus(status) => agent.gpu_status = Some(status),
+            AgentMessage::Cooler(sample) => {
+                let ahead = MAX_QPC_AHEAD.as_secs().saturating_mul(frequency);
+                cooler_in(agent, sample, now_qpc.saturating_add(ahead), frequency)?;
+            }
+            AgentMessage::CoolerStatus(status) => agent.cooler_status = Some(status),
+        }
+        Ok(false)
+    }
+
+    fn with_active<T>(&self, f: impl FnOnce(&Agent) -> T) -> Option<T> {
+        let console = (self.console_session)()?;
+        let inner = lock(&self.inner);
+        inner
+            .agents
+            .iter()
+            .find(|a| a.identity.session == console)
+            .map(f)
+    }
+
+    /// True when the active console session has no agent connection (`Status.no_agent_in_session`).
+    pub fn no_agent_in_session(&self) -> bool {
+        self.with_active(|_| ()).is_none()
+    }
+
+    /// The identity of the active session's agent.
+    pub fn active_identity(&self) -> Option<Identity> {
+        self.with_active(|a| a.identity.clone())
+    }
+
+    /// Connected agents (all sessions).
+    pub fn connected(&self) -> usize {
+        lock(&self.inner).agents.len()
+    }
+
+    /// The GPU declaration of the active agent and its generation (bumped at every declaration).
+    pub fn gpus(&self) -> Option<(u64, Vec<KnownGpu>)> {
+        self.with_active(|a| (a.generation, a.gpus.iter().flatten().cloned().collect()))
+    }
+
+    /// Records the cross-check verdicts of the tick at `qpc` for every GPU of the declaration (the `adlx` provider
+    /// judges; SG3a-03, SG3A-F02, SG3AR-F01). They replace the previous tick's verdicts.
+    pub fn set_gpu_verdicts(&self, qpc: u64, excluded: Vec<(EntityKey, bool)>) {
+        lock(&self.inner).verdicts = Some(GpuVerdicts { qpc, excluded });
+    }
+
+    /// The latest cross-check verdict of GPU `entity`: the QPC of the judged tick and whether its agent values are
+    /// excluded; `None` when the GPU was not judged at the latest judged tick.
+    pub fn gpu_verdict(&self, entity: &EntityKey) -> Option<(u64, bool)> {
+        let inner = lock(&self.inner);
+        let verdicts = inner.verdicts.as_ref()?;
+        verdicts
+            .excluded
+            .iter()
+            .find(|(e, _)| e == entity)
+            .map(|&(_, excluded)| (verdicts.qpc, excluded))
+    }
+
+    /// The active agent's GPU source status, if it sent one.
+    pub fn gpu_status(&self) -> Option<SourceStatus> {
+        self.with_active(|a| a.gpu_status.clone()).flatten()
+    }
+
+    /// The latest reading of `metric` on `entity` from the active agent.
+    pub fn reading(&self, entity: &EntityKey, metric: AgentMetric) -> Option<Reading> {
+        self.with_active(|a| a.readings.get(&(entity.clone(), metric)).copied())
+            .flatten()
+    }
+
+    /// The active agent's Interactive flag and Game Mode.
+    pub fn session_values(&self) -> Option<SessionValues> {
+        self.with_active(|a| SessionValues {
+            interactive: a
+                .idle
+                .and_then(|(at, idle_ms)| interactive(at.elapsed(), idle_ms)),
+            game_mode: a.game_mode,
+            game_listed: a.game_listed.map(|l| l.listed),
+        })
+    }
+
+    /// The active agent's latest cooler values and the QPC of their read (M9.9).
+    pub fn cooler(&self) -> Option<(u64, Vec<CoolerValue>)> {
+        self.with_active(|a| a.cooler.clone()).flatten()
+    }
+
+    /// The active agent's cooler source status, if it sent one.
+    pub fn cooler_status(&self) -> Option<SourceStatus> {
+        self.with_active(|a| a.cooler_status.clone()).flatten()
+    }
+
+    /// The active agent's foreground process and the agent's session (kept in memory only; the sink resolves
+    /// it to a row of its own process snapshot, M8.14, M8.18).
+    pub fn foreground(&self) -> Option<ForegroundReport> {
+        self.with_active(|a| {
+            a.foreground.as_ref().map(|f| ForegroundReport {
+                session: a.identity.session,
+                pid: f.pid,
+                create_time: f.create_time,
+                image: f.image.as_str().to_owned(),
+            })
+        })
+        .flatten()
+    }
+
+    /// The active agent's facts for the inventory.
+    pub fn facts(&self) -> Option<AgentFacts> {
+        self.with_active(|a| AgentFacts {
+            game_mode: a.game_mode,
+            bitlocker: a.bitlocker.clone(),
+        })
+    }
+
+    /// The counters of agent `id` (logged when it disconnects).
+    pub fn counters_of(&self, id: AgentId) -> Option<Counters> {
+        lock(&self.inner)
+            .agents
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.counters)
+    }
+}
+
+/// The Interactive flag from an idle time reported `age` ago: `None` when the report is stale.
+pub fn interactive(age: Duration, idle_ms: u32) -> Option<bool> {
+    if age > IDLE_REPORT_MAX_AGE {
+        return None;
+    }
+    let idle = Duration::from_millis(u64::from(idle_ms)).saturating_add(age);
+    Some(idle < INTERACTIVE_WITHIN)
+}
+
+fn declare(agent: &mut Agent, decls: Vec<GpuDecl>, known: &[EntityKey]) {
+    agent.gpus = decls
+        .into_iter()
+        .map(|d| {
+            let entity = d.instance.entity().clone();
+            if known.contains(&entity) {
+                Some(KnownGpu {
+                    entity,
+                    supported: d.supported,
+                    unsupported: d.unsupported,
+                })
+            } else {
+                agent.counters.unknown_gpus = agent.counters.unknown_gpus.saturating_add(1);
+                None
+            }
+        })
+        .collect();
+    agent.generation = agent.generation.wrapping_add(1);
+    agent.readings.clear();
+    agent.rate.clear();
+}
+
+/// The cooler values of one message (untrusted, ipc.md §7.3): the read time must not go back or run ahead of the
+/// collector's clock, at most two messages per second are kept (the agent sends one), NaN and infinities are
+/// counted and dropped; finite values outside their range are kept for the assembler, which flags them
+/// IMPLAUSIBLE (DEC-125).
+fn cooler_in(
+    agent: &mut Agent,
+    sample: CoolerSample,
+    latest_qpc: u64,
+    frequency: u64,
+) -> Result<(), String> {
+    let previous = agent.cooler.as_ref().map(|(q, _)| *q);
+    if previous.is_some_and(|q| sample.qpc < q) {
+        return Err("a cooler sample older than the previous one".to_owned());
+    }
+    if sample.qpc > latest_qpc {
+        return Err("a cooler sample time ahead of the collector's clock".to_owned());
+    }
+    if previous.is_some_and(|q| sample.qpc.saturating_sub(q) < frequency / 2) {
+        agent.counters.rate_dropped = agent.counters.rate_dropped.saturating_add(1);
+        return Ok(());
+    }
+    let values: Vec<CoolerValue> = sample
+        .values
+        .into_iter()
+        .filter(|v| {
+            // Finite only: a value outside the metric's range goes on to the assembler's plausibility check
+            // (DEC-125, stored IMPLAUSIBLE); NaN and infinities stop here (T5-F07).
+            let ok = v.value.is_finite();
+            if !ok {
+                agent.counters.rejected = agent.counters.rejected.saturating_add(1);
+            }
+            ok
+        })
+        .collect();
+    agent.cooler = Some((sample.qpc, values));
+    Ok(())
+}
+
+fn samples_in(
+    agent: &mut Agent,
+    samples: Samples,
+    latest_qpc: u64,
+    frequency: u64,
+) -> Result<(), String> {
+    if samples.qpc < agent.last_qpc {
+        return Err("a sample older than the previous one".to_owned());
+    }
+    if samples.qpc > latest_qpc {
+        return Err("a sample time ahead of the collector's clock".to_owned());
+    }
+    agent.last_qpc = samples.qpc;
+    let mut seen: Vec<(u8, AgentMetric)> = Vec::with_capacity(samples.values.len());
+    for v in samples.values {
+        if seen.contains(&(v.gpu, v.metric)) {
+            return Err("a GPU metric twice in one message".to_owned());
+        }
+        seen.push((v.gpu, v.metric));
+        let gpu = agent
+            .gpus
+            .get(usize::from(v.gpu))
+            .and_then(Option::as_ref)
+            .filter(|g| g.supported.contains(&v.metric));
+        let Some(gpu) = gpu else {
+            agent.counters.rejected = agent.counters.rejected.saturating_add(1);
+            continue;
+        };
+        // As for cooler values: finite, the range is the assembler's (DEC-125, T5-F07).
+        if !v.value.is_finite() {
+            agent.counters.rejected = agent.counters.rejected.saturating_add(1);
+            continue;
+        }
+        // Windows of one second of the agent's (monotonic, checked above) sample times.
+        let slot = agent
+            .rate
+            .entry((v.gpu, v.metric))
+            .or_insert((samples.qpc, 0));
+        if samples.qpc.saturating_sub(slot.0) >= frequency {
+            *slot = (samples.qpc, 0);
+        }
+        if slot.1 >= MAX_SAMPLES_PER_SERIES_S {
+            agent.counters.rate_dropped = agent.counters.rate_dropped.saturating_add(1);
+            continue;
+        }
+        slot.1 = slot.1.saturating_add(1);
+        agent.readings.insert(
+            (gpu.entity.clone(), v.metric),
+            Reading {
+                qpc: samples.qpc,
+                value: v.value,
+            },
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "agent_hub_tests.rs"]
+mod tests;

@@ -1,0 +1,57 @@
+Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
+7 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+
+D1 BIOS update: ok (Info, cost free, confidence Medium)
+  The BIOS is not older than the newest release in the facts file: current as of 2026-10-06.
+  Evidence:
+    - inventory bios.version: 1.A93
+    - inventory bios.date: 2026-09-03
+    - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
+    - inventory cpu.microcode: 0x0B404032
+    - derived BIOS age: 31 days on 2026-10-04
+    - fact newest BIOS for this board: 1.A90 dated 2026-05-12, current as of 2026-10-06 (official MSI BIOS release notes and user guides on download-2.msi.com)
+    - fact first fixed microcode for this CPU: 0x0B404032, AMD-SB-7033 (EntrySign) (ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; revision number from secondary sources)
+
+D12 Integrated graphics memory: ok (Info, cost free, confidence High)
+  The integrated graphics reserve 512 MiB of the 64.0 GiB of RAM: less than 1 GiB, so there is nothing to gain. Nothing to change.
+  Evidence:
+    - inventory gpu.0.kind: integrated
+    - inventory gpu.0.vram: 512 MiB
+    - inventory gpu.1.kind: discrete
+    - inventory memory.0.size: 32 GiB
+    - inventory memory.1.size: 32 GiB
+
+D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
+  The processor has one type of core: Windows has no choice of core type to make for games.
+  Evidence:
+    - inventory cpu.pkg0.ccd0.kind: ccd
+    - inventory cpu.pkg0.ccd1.kind: ccd
+
+D5 X3D configuration: not applicable (Info, confidence High)
+  V-Cache is on both CCDs of the Ryzen 9 9950X3D2: Windows needs no CCD preference, so there is nothing to set. Confidence high: each CCD has 96 MiB of L3, read from Windows.
+  Evidence:
+    - inventory cpu.name: AMD Ryzen 9 9950X3D2 16-Core Processor
+    - inventory cpu.pkg0.ccd0.l3_bytes: 100663296
+    - inventory cpu.pkg0.ccd1.l3_bytes: 100663296
+    - fact CPU facts table: Ryzen 9 9950X3D2 (Zen 5): 16 cores, 32 threads, 2 CCDs, V-Cache on every CCD, 192 MiB L3, TDP 200 W, integrated graphics Radeon graphics (2 compute units) (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
+
+D14 Power limits: not applicable (Info, confidence High)
+  The processor is not an Intel processor: this check reads the power limits of Intel processors.
+  Evidence:
+    - inventory cpu.vendor: AuthenticAMD
+
+D2 Memory profile (EXPO): insufficient evidence (Info, cost free)
+  No memory module is in the inventory.
+  Missing:
+    - inventory memory.<i>.part_number
+    - inventory memory.<i>.configured_speed
+
+D3 Smart Access Memory (Resizable BAR): insufficient evidence (Info, cost free, confidence High)
+  The Resizable BAR state of the discrete GPU is not known.
+  Evidence:
+    - inventory gpu.1.kind: discrete
+    - inventory gpu.1.vram: 16 GiB
+  Missing:
+    - inventory gpu.1.resizable_bar (known on or off) or gpu.1.bar_max
+  Notes:
+    - GPU 0 (unknown device) is not evaluated: the inventory marks it as not discrete.

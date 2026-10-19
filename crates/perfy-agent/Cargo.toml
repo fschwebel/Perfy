@@ -1,0 +1,22 @@
+[package]
+name = "perfy-agent"
+description = "Perfy per-user agent: AMD and NVIDIA GPU sensors, foreground app, Game Mode, tray icon."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "perfy-agent"
+path = "src/main.rs"
+
+[dependencies]
+perfy-model = { path = "../perfy-model" }
+perfy-win = { path = "../perfy-win" }
+perfy-wire = { path = "../perfy-wire" }
+perfy-ipc = { path = "../perfy-ipc" }
+perfy-gpu-amd = { path = "../perfy-gpu-amd" }
+perfy-gpu-nvidia = { path = "../perfy-gpu-nvidia" }
+
+[lints]
+workspace = true

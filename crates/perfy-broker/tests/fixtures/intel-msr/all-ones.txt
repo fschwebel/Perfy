@@ -1,0 +1,14 @@
+# all-ones: every register reads all ones
+# Synthetic register values (cpu-support.md §8.2), not a capture; bit positions unverified per model (T5).
+family 0x6
+model 0xB7
+features dts pln ptm
+threads 2
+cores 8
+pkg 0x1A2 0xFFFF_FFFF_FFFF_FFFF
+pkg 0x606 0xFFFF_FFFF_FFFF_FFFF
+pkg 0x610 0xFFFF_FFFF_FFFF_FFFF
+pkg 0x1B1 0xFFFF_FFFF_FFFF_FFFF
+pkg 0x64F 0xFFFF_FFFF_FFFF_FFFF
+core * 0x19C 0xFFFF_FFFF_FFFF_FFFF
+core * 0x198 0xFFFF_FFFF_FFFF_FFFF

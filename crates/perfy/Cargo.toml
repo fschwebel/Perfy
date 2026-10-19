@@ -1,0 +1,41 @@
+[package]
+name = "perfy"
+description = "Perfy user interface (egui) and command-line clients."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "perfy"
+path = "src/main.rs"
+
+# The README and review gallery (`cargo xtask screenshots`); its tests scan the scenes' labels (BC-262).
+[[example]]
+name = "gallery"
+path = "examples/gallery/main.rs"
+test = true
+
+[dependencies]
+perfy-model = { path = "../perfy-model" }
+perfy-win = { path = "../perfy-win" }
+perfy-wire = { path = "../perfy-wire" }
+perfy-ipc = { path = "../perfy-ipc" }
+perfy-analyze = { path = "../perfy-analyze" }
+perfy-replay = { path = "../perfy-replay" }
+# UI stack (docs/security/dependencies.md sections 2 and 10.5): minimal features, exact pins.
+eframe = { version = "=0.36.2", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+egui = { version = "=0.36.2", default-features = false, features = ["default_fonts"] }
+egui_plot = { version = "=0.37.0", default-features = false }
+
+[dev-dependencies]
+# AccessKit-driven UI tests only: no wgpu, snapshot or eframe feature (DEC-54).
+egui_kittest = { version = "=0.36.2", default-features = false }
+# Seeded property tests (cpu_view).
+perfy-testkit = { path = "../perfy-testkit" }
+# The power-energy regression test reads a real store on every tier (POWER-COVERAGE); first-party, its rusqlite is
+# already certified for the collector, and dev-only: perfy.exe links no store (graph test, normal and build edges).
+perfy-store = { path = "../perfy-store" }
+
+[lints]
+workspace = true

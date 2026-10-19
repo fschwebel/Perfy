@@ -1,0 +1,14 @@
+Compare (perfy run label "build")
+  before: 2026-10-04T00:00:00Z to 2026-10-06T00:00:00Z, 4 units, 1200 labelled seconds
+  after: 2026-10-06T00:00:00Z to 2026-10-08T00:00:00Z, 4 units, 1200 labelled seconds
+Comparable: no difference in coverage, classifier version, workload mix or coolant found.
+  not checked: coolant temperature (not measured)
+Means with 95 % bootstrap intervals over units (not seconds):
+  wall time: before 301.5 s [300.5, 302.5] (n = 4) | after 275.5 s [274.5, 276.5] (n = 4) | difference -26.0 s [-27.5, -24.5]
+  CPU time (process tree): before 9045.0 s [9015.0, 9075.0] (n = 4) | after 8265.0 s [8235.0, 8295.0] (n = 4) | difference -780.0 s [-825.0, -735.0]
+  CPU temperature (Tctl): before 82.0 °C [82.0, 82.0] (n = 4) | after 82.0 °C [82.0, 82.0] (n = 4) | difference +0.0 °C [+0.0, +0.0]
+  CPU package power: before 150.0 W [150.0, 150.0] (n = 4) | after 150.0 W [150.0, 150.0] (n = 4) | difference +0.0 W [+0.0, +0.0]
+  unit length: before 300.0 s [300.0, 300.0] (n = 4) | after 300.0 s [300.0, 300.0] (n = 4) | difference +0.0 s [+0.0, +0.0]
+Limiter shares of the units' labelled seconds:
+  CPU_ALL: before 98.7 % | after 98.7 %
+Frame-time distribution: not available (PresentMon frame timing arrives with M8).

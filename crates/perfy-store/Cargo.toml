@@ -1,0 +1,26 @@
+[package]
+name = "perfy-store"
+description = "Perfy storage: SQLite schema, writer, codecs (CRC32C, varint, FOR64), rollups, M4 queries."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+perfy-model = { path = "../perfy-model" }
+# Bundled SQLite, no default features (docs/security/dependencies.md, own audit; version pinned exactly).
+rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled"] }
+
+[features]
+# Failpoints in the write path for crash tests outside this crate's own test binary (where they are always
+# compiled). Refused in release builds; see src/failpoint.rs.
+failpoints = []
+
+[dev-dependencies]
+perfy-testkit = { path = "../perfy-testkit" }
+# The bench-format example reads lossless traces and runs the analytics idle gate (first-party crates only).
+perfy-analyze = { path = "../perfy-analyze" }
+perfy-replay = { path = "../perfy-replay" }
+
+[lints]
+workspace = true

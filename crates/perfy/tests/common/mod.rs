@@ -1,0 +1,399 @@
+//! The kittest harness of the UI tests (docs/dev/testing.md §11): fixed window size and scale (1 pixel per point),
+//! bundled fonts only, Windows as the OS, a fixed step, an injected clock and format profile, dark or light theme,
+//! and the committed scrubbed E2E trace as data. Widgets are found through AccessKit queries only.
+
+#![allow(dead_code)]
+
+use eframe::egui;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use perfy::ui::app::{App, AppConfig};
+use perfy::ui::format::{FormatProfile, NumberStyle};
+use perfy::ui::prefs::{Prefs, PrefsStore};
+use perfy::ui::source::DataSource;
+use perfy::ui::source::pipe::Endpoint;
+use perfy::ui::source::session::{Feed, InlineFeed};
+use perfy::ui::source::trace::TraceSource;
+use perfy::ui::tz::TimeZone;
+use perfy_model::identity::{SeriesId, SeriesKey};
+use perfy_model::time::{ManualClock, Timestamp};
+use perfy_replay::trace::Trace;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub mod docs;
+pub mod hostile;
+pub mod layout;
+pub mod shape;
+
+/// The committed scrubbed trace (tests/fixtures/traces/README.md).
+pub fn trace_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/traces/e2e-native-20261004.ptrace")
+}
+
+pub fn trace_bytes() -> Vec<u8> {
+    std::fs::read(trace_path()).expect("the committed trace")
+}
+
+pub fn trace() -> Trace {
+    Trace::read(trace_bytes().as_slice()).expect("the trace reads")
+}
+
+pub fn trace_source() -> TraceSource {
+    TraceSource::from_bytes(&trace_bytes()).expect("the trace reads")
+}
+
+/// The committed trace with the vendor-source fixture overlaid and the placeholder game in the foreground
+/// (`perfy::ui::fixture`).
+pub fn fixture_trace() -> Trace {
+    let merged = perfy::ui::fixture::overlay(trace()).expect("the fixture overlays the trace");
+    perfy::ui::fixture::with_foreground(merged, Timestamp::from_micros(0))
+}
+
+pub fn fixture_source() -> TraceSource {
+    TraceSource::new(fixture_trace())
+}
+
+/// Window size of every harness, in points (1 pixel per point).
+pub const SIZE: [f32; 2] = [1280.0, 900.0];
+
+/// The time zone of every harness: this machine's (W. Europe Standard Time).
+pub fn zone() -> TimeZone {
+    TimeZone::by_windows_name("W. Europe Standard Time")
+}
+
+/// The theme and number style of a run.
+#[derive(Debug, Clone, Copy)]
+pub struct Look {
+    pub theme: egui::ThemePreference,
+    pub numbers: NumberStyle,
+}
+
+pub const DARK: Look = Look {
+    theme: egui::ThemePreference::Dark,
+    numbers: NumberStyle::Comma,
+};
+pub const LIGHT: Look = Look {
+    theme: egui::ThemePreference::Light,
+    numbers: NumberStyle::Point,
+};
+
+/// The profile the app uses for `look`.
+pub fn profile(look: Look) -> FormatProfile {
+    FormatProfile::with_style(look.numbers, zone())
+}
+
+/// An app over `feed` with a clock fixed at the trace's end and the default fixed local facts (no agent, no
+/// AMD runtime, no PawnIO).
+pub fn app(
+    feed: Box<dyn Feed>,
+    look: Look,
+    store: Option<PrefsStore>,
+    endpoint: Option<Endpoint>,
+) -> App {
+    app_with(
+        feed,
+        look,
+        store,
+        endpoint,
+        Box::new(perfy::ui::local::FixedLocal::default()),
+    )
+}
+
+/// An app over `feed` with the given local facts and agent start.
+pub fn app_with_local(
+    feed: Box<dyn Feed>,
+    look: Look,
+    local: Box<dyn perfy::ui::local::Local>,
+) -> App {
+    app_with(feed, look, None, None, local)
+}
+
+fn app_with(
+    feed: Box<dyn Feed>,
+    look: Look,
+    store: Option<PrefsStore>,
+    endpoint: Option<Endpoint>,
+    local: Box<dyn perfy::ui::local::Local>,
+) -> App {
+    let end = trace().frames.last().expect("frames").tick;
+    App::new(AppConfig {
+        feed,
+        clock: Arc::new(ManualClock::new(end)),
+        zone: zone(),
+        prefs_store: store,
+        prefs: Prefs {
+            theme: look.theme,
+            number_style: look.numbers,
+        },
+        local,
+        endpoint,
+        reconnector: None,
+    })
+}
+
+/// A harness running `app` with the fixed settings.
+pub fn harness(app: App) -> Harness<'static, App> {
+    Harness::builder()
+        .with_size(egui::Vec2::from(SIZE))
+        .with_pixels_per_point(1.0)
+        .with_os(egui::os::OperatingSystem::Windows)
+        .with_step_dt(1.0 / 60.0)
+        .with_max_steps(16)
+        .build_ui_state(|ui, app: &mut App| app.ui(ui), app)
+}
+
+/// A harness over an in-memory source.
+pub fn source_harness(source: impl DataSource + 'static, look: Look) -> Harness<'static, App> {
+    let mut h = harness(app(Box::new(InlineFeed::new(source)), look, None, None));
+    h.run();
+    h
+}
+
+/// A harness over the committed trace.
+pub fn trace_harness(look: Look) -> Harness<'static, App> {
+    source_harness(trace_source(), look)
+}
+
+/// Opens a page through its side-bar entry.
+pub fn open(h: &mut Harness<'static, App>, page: &str) {
+    // ADVICE-BADGE: the Advice entry is named "Advice, 5 items to act on" while advice is to act on.
+    if h.query_all_by_label(page).next().is_none() {
+        h.get_by_label_contains(&format!("{page}, ")).click();
+        h.run();
+        return;
+    }
+    h.get_by_label(page).click();
+    h.run();
+}
+
+/// Opens Now's "n idle drives hidden" and "n idle adapters hidden" headers (UIR-21), scrolled to first as a user
+/// does, so that the rows of idle entities are in the tree.
+pub fn open_idle(h: &mut Harness<'static, App>) {
+    use egui_kittest::kittest::NodeT;
+    let headings: Vec<String> = h
+        .query_all_by_label_contains(" hidden")
+        .filter_map(|n| n.accesskit_node().label())
+        .filter(|l| l.contains(" idle "))
+        .collect();
+    for heading in headings {
+        h.get_by_label(&heading).scroll_to_me();
+        h.run();
+        h.get_by_label(&heading).click();
+        h.run();
+    }
+}
+
+/// The AccessKit value of the named value `name` (`widgets::named_value`: a node of role Unknown whose label is
+/// the name and whose value is the text shown).
+pub fn value_of(h: &Harness<'static, App>, name: &str) -> String {
+    h.get_by_role_and_label(egui::accesskit::Role::Unknown, name)
+        .value()
+        .unwrap_or_else(|| panic!("{name} has no value"))
+}
+
+/// Whether a named value `name` is shown.
+pub fn has_value(h: &Harness<'static, App>, name: &str) -> bool {
+    h.query_by_role_and_label(egui::accesskit::Role::Unknown, name)
+        .is_some()
+}
+
+/// Makes the window tall enough for the whole page to be painted (a shape outside the view is not painted).
+pub fn tall(h: &mut Harness<'static, App>) {
+    h.set_size(egui::vec2(SIZE[0], 8000.0));
+    h.run();
+}
+
+/// The visuals of the harness's theme (for the expected colours of `perfy::ui::tone::Tone::colour_in`).
+pub fn visuals(h: &Harness<'static, App>) -> egui::Visuals {
+    h.ctx.global_style().visuals.clone()
+}
+
+/// The colour of the status dot (`widgets::dot`, radius 4.5) nearest before the named value `name` on its line;
+/// `None` without one.
+pub fn dot_before(h: &Harness<'static, App>, name: &str) -> Option<egui::Color32> {
+    let label = h
+        .get_by_role_and_label(egui::accesskit::Role::Unknown, name)
+        .rect();
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Circle(d)
+                if d.radius == 4.5
+                    && d.center.x < label.left()
+                    && label.left() - d.center.x < 400.0
+                    && label.y_range().contains(d.center.y) =>
+            {
+                Some((d.center.x, d.fill))
+            }
+            _ => None,
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, fill)| fill)
+}
+
+/// The colour of the text of the named value `name`: the text shape under the centre of its node, its override
+/// colour, else its first section's colour (the fallback colour for the default text colour).
+pub fn text_colour(h: &Harness<'static, App>, name: &str) -> egui::Color32 {
+    let centre = h
+        .get_by_role_and_label(egui::accesskit::Role::Unknown, name)
+        .rect()
+        .center();
+    h.output()
+        .shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.visual_bounding_rect().contains(centre) => {
+                Some(t.override_text_color.unwrap_or_else(|| {
+                    let colour = t
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map_or(egui::Color32::PLACEHOLDER, |s| s.format.color);
+                    if colour == egui::Color32::PLACEHOLDER {
+                        t.fallback_color
+                    } else {
+                        colour
+                    }
+                }))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no text shape under {name}"))
+}
+
+/// The last valid value of every series of `trace`.
+pub fn last_values(trace: &Trace) -> BTreeMap<SeriesId, f64> {
+    let mut last = BTreeMap::new();
+    for f in &trace.frames {
+        for (id, s) in &f.samples {
+            if let Some(v) = s.value {
+                last.insert(*id, v);
+            }
+        }
+    }
+    last
+}
+
+/// The expected Now value of every series: (accessible name, formatted value), "–" when the series' last sample
+/// carries no value. Series are matched by key (metric, entity, source): a collector assigns its own series ids.
+pub fn expected_now(app: &App, trace: &Trace) -> Vec<(String, String)> {
+    let by_id = last_samples(trace);
+    let last: BTreeMap<SeriesKey, Option<f64>> = trace
+        .header
+        .series
+        .iter()
+        .map(|s| (s.desc.key.clone(), by_id.get(&s.id).copied().flatten()))
+        .collect();
+    // Only the trace's own series: a collector replaying it also stores the classifier's `label.*` series (M6b).
+    app.model
+        .series
+        .values()
+        .filter(|info| last.contains_key(&info.desc.key))
+        .map(|info| {
+            let shown = match last.get(&info.desc.key).copied().flatten() {
+                Some(v) => app.profile().quantity(info.desc.unit, info.metric(), v),
+                None => "\u{2013}".to_owned(),
+            };
+            (info.caption(), shown)
+        })
+        .collect()
+}
+
+/// The last sample of every series of `trace` (`None` when it carries no value).
+pub fn last_samples(trace: &Trace) -> BTreeMap<SeriesId, Option<f64>> {
+    let mut last = BTreeMap::new();
+    for f in &trace.frames {
+        for (id, s) in &f.samples {
+            last.insert(*id, s.value);
+        }
+    }
+    last
+}
+
+/// The trace's last tick.
+pub fn last_tick(trace: &Trace) -> Timestamp {
+    trace.frames.last().expect("frames").tick
+}
+
+/// A unique temporary directory, removed on drop.
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn new(label: &str) -> TempDir {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "perfy-ui-{label}-{}-{}-{nanos}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temporary directory");
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The frames of every History plot on the page, in chart order (from egui_plot's memory).
+pub fn history_plot_frames(h: &Harness<'static, App>) -> Vec<egui::Rect> {
+    (0..16)
+        .filter_map(|i| egui_plot::PlotMemory::load(&h.ctx, perfy::ui::pages::history::plot_id(i)))
+        .map(|m| *m.transform().frame())
+        .collect()
+}
+
+/// CPU-UI-1: the distance in points between the right edge of the column heading `head` nearest above the named
+/// value `name` (in the same column) and the right edge of that value. A right-aligned live column has none.
+pub fn heading_gap(h: &Harness<'static, App>, head: &str, name: &str) -> f32 {
+    let value = h
+        .get_by_role_and_label(egui::accesskit::Role::Unknown, name)
+        .rect();
+    let heading = h
+        .query_all_by_label(head)
+        .map(|n| n.rect())
+        .filter(|r| {
+            r.bottom() <= value.top() + 1.0
+                && r.right() > value.left() - 20.0
+                && r.left() < value.right() + 20.0
+        })
+        .max_by(|a, b| a.bottom().total_cmp(&b.bottom()))
+        .unwrap_or_else(|| panic!("no heading {head} above {name}"));
+    (heading.right() - value.right()).abs()
+}
+
+/// The fill of the headroom bar (`widgets::bar`, 4 points high, opaque where it is filled) on the line of the named
+/// value `share_name`, left of it; `None` without a filled bar there.
+pub fn bar_fill_before(h: &Harness<'static, App>, share_name: &str) -> Option<egui::Color32> {
+    let share = h
+        .get_by_role_and_label(egui::accesskit::Role::Unknown, share_name)
+        .rect();
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if (r.rect.height() - 4.0).abs() < 0.01
+                    && r.fill.a() == 255
+                    && r.rect.right() <= share.left() + 1.0
+                    && share.left() - r.rect.right() < 200.0
+                    && share.y_range().contains(r.rect.center().y) =>
+            {
+                Some((r.rect.right(), r.fill))
+            }
+            _ => None,
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, fill)| fill)
+}

@@ -1,0 +1,1835 @@
+//! The development console host (architecture.md §5): `perfy-collector --console --data-dir <dir>`.
+//!
+//! Non-elevated, in the user's session. It opens or creates the database (read-write), resumes the
+//! writer (replaying the stage rows of an earlier run), registers the providers' series, starts the writer
+//! thread ([`crate::store_thread`]) and the runtime ([`crate::runtime`], the integration point), prints a
+//! status line every interval, and stops cleanly on request: the runtime stops first, then the writer
+//! commits what is pending. Stop requests come from the caller (Ctrl+C and the other console events
+//! through `perfy_win::console`, the line `q` on standard input) or from `--duration-s`.
+//!
+//! Lifecycle test commands arrive on standard input (architecture.md §5, testing.md): `suspend` (the runtime
+//! flushes and stops ticking; acknowledged within 1.5 s), `resume` (providers re-baseline, ticks re-align),
+//! `preshutdown` (the stop path, as the service runs it at system shutdown) and `session-change` (no
+//! session-dependent provider before the agent, M3). They are never exposed on a pipe; under the SCM the
+//! service's controls send the same commands ([`crate::service`], [`run_with`] on the service layout). `reload` reads `<data-dir>\config.toml` again ([`crate::config_file`]), as SERVICE_CONTROL_PARAMCHANGE
+//! does for the service: a changed configuration reaches the runtime as `ConfigChanged`, a rejected file keeps
+//! the previous configuration and sets the `ConfigError` status of the pipe's `Status` reply.
+//!
+//! With `--pipe <name>` the host serves the UI pipe ([`crate::ipc`]) from before the runtime starts until the
+//! stop begins: a name that is already taken stops the host before anything runs ("pipe in use"), and a
+//! squatter that takes the name's instances while it runs stops the host with an error naming its PID. The stop
+//! (BC-67) sets the pipe's stop flag, stops the runtime, flushes the store, and only then waits at most
+//! [`Layout::stop_wait`] for the pipe's connections and queries: a client that reads slowly cannot delay the final
+//! flush, and the service stops within its preshutdown time.
+//!
+//! With `--source replay:<trace>` ([`crate::replay`]) the providers, the lanes' clock and the store's clock come
+//! from the trace, the data directory must hold no data at or after the trace start, and the host stops once the
+//! trace is played ("replay finished"); a corrupt trace is an error after the frames before the bad record. With
+//! `--pipe` as well, the host keeps serving the pipe after the replay (the store and the live ring's backlog of
+//! the replayed frames) until it is stopped or `--duration-s` ends.
+//!
+//! The online classifier ([`crate::analytics`], analytics.md §8) runs with the native source (console host and
+//! service) and with replays, so a replayed trace exercises the online path; not with the synthetic source.
+//!
+//! Long unattended runs ([`crate::capture`], M2c): `--lossless` adds a rotating trace of every frame, `--until`,
+//! `--min-free-gb` and `--lossless-max-gb` end the run (and keep a later start from running), and the console host
+//! stops when `<data-dir>\stop` appears. Every host, the service too, holds `<data-dir>\perfy.lock` (R2-F02). A planned end (stop file, end time)
+//! returns `Ok`; a guard (free space, size) returns an error after the clean stop.
+//!
+//! Not yet: the owner-only DACL of the data directory (the directory gets the user's default ACL).
+
+use crate::capture::{self, CaptureArgs};
+use crate::cli::ConsoleArgs;
+use crate::config_file::{ConfigFile, Reload};
+use crate::datadir;
+use crate::exits;
+use crate::format;
+use crate::ipc::{HostView, IpcServer, Limits, PipeSpec, ring::LiveRing};
+use crate::layout::{HostKind, Layout};
+use crate::logging;
+use crate::runtime;
+use crate::store_thread::{self, STATUS_TIMEOUT};
+use perfy_collect::assembler::ProviderStatus;
+use perfy_collect::provider::Lane;
+use perfy_collect::provider::{Provider, RuntimeEvent};
+use perfy_collect::schedule::StdClock;
+use perfy_model::log::{Level, Logger};
+use perfy_model::status::SourceStatus;
+use perfy_store::db::{self, Access};
+use perfy_store::writer::{StagePolicy, Writer};
+use perfy_wire::ui::ServiceState;
+use std::io::{BufRead, Write};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+/// How often the host checks for a stop request.
+const POLL: Duration = Duration::from_millis(50);
+/// How long `suspend` waits for the runtime's acknowledgement (its flush included).
+const SUSPEND_WAIT: Duration = Duration::from_millis(1_500);
+/// How often the provider statuses are published to the pipe server.
+const PUBLISH_EVERY: Duration = Duration::from_millis(500);
+/// How often the writer thread's error and disk-full state are checked for the log.
+const STORE_CHECK_EVERY: Duration = Duration::from_secs(5);
+
+/// A command line on standard input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCommand {
+    Stop,
+    Suspend,
+    Resume,
+    Preshutdown,
+    SessionChange,
+    Reload,
+}
+
+/// Parses one line of standard input: `None` for an empty line, an error naming the commands otherwise.
+pub fn parse_command(line: &str) -> Result<Option<HostCommand>, String> {
+    Ok(Some(match line.trim() {
+        "" => return Ok(None),
+        "q" | "quit" | "stop" => HostCommand::Stop,
+        "suspend" => HostCommand::Suspend,
+        "resume" => HostCommand::Resume,
+        "preshutdown" => HostCommand::Preshutdown,
+        "session-change" => HostCommand::SessionChange,
+        "reload" => HostCommand::Reload,
+        other => {
+            return Err(format!(
+                "unknown command {other:?}; q stops the host, reload reads the configuration again (test \
+                 commands: suspend, resume, preshutdown, session-change)"
+            ));
+        }
+    }))
+}
+
+/// Writes one line, sanitized (provider and store text reach it); a closed standard output does not stop the
+/// host.
+fn say(out: &mut dyn Write, text: &str) {
+    let line = perfy_model::sanitize::text(text, perfy_model::sanitize::MAX_LINE);
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+/// Runs the console host until `should_stop` returns true, a stop command arrives on `commands` or the
+/// duration ends (tests; `main` runs [`run_with`] on the console layout with its agent hub).
+#[cfg(test)]
+pub fn run(
+    args: &ConsoleArgs,
+    providers: Vec<Box<dyn Provider>>,
+    should_stop: &dyn Fn() -> bool,
+    commands: &mpsc::Receiver<HostCommand>,
+    out: &mut dyn Write,
+    log: &Arc<Logger>,
+) -> Result<(), String> {
+    run_with(
+        &Layout::console(),
+        args,
+        providers,
+        should_stop,
+        commands,
+        out,
+        log,
+    )
+}
+
+/// The stable code of a failed schema step at start (R2-F05), in the log record, the event log message and
+/// `doctor`'s report.
+pub const MIGRATE_FAILED: &str = "store-migrate-failed";
+
+/// The stable code of a failed move of `perfy.v0.db` to `perfy.db` at start (FZ-6).
+pub const RENAME_FAILED: &str = "store-rename-failed";
+
+/// FZ-6: gives an existing development store (`perfy.v0.db`) its v1 name before anything opens the store
+/// ([`datadir::adopt_legacy_store`]) and logs what it did. A failed move stops the start with a clear reason
+/// and the store untouched under its old name, logged with the stable code [`RENAME_FAILED`] (to the event log
+/// too) and recorded as an exit of cause [`exits::Cause::Rename`] (H4-02: its own cause, so that `doctor` names the
+/// rename instead of a schema migration).
+fn adopt_legacy_store(
+    data_dir: &std::path::Path,
+    db_path: &std::path::Path,
+    log: &Logger,
+) -> Result<(), String> {
+    match datadir::adopt_legacy_store(data_dir, db_path) {
+        Ok(datadir::Adoption::Nothing) => Ok(()),
+        Ok(datadir::Adoption::Moved { leftovers }) => {
+            log.info(
+                "store",
+                &format!(
+                    "the store {} was renamed to {}",
+                    datadir::LEGACY_DB_FILE,
+                    datadir::DB_FILE
+                ),
+            );
+            for note in leftovers {
+                log.warn("store", &note);
+            }
+            Ok(())
+        }
+        Ok(datadir::Adoption::LeftInPlace) => {
+            log.warn(
+                "store",
+                &format!(
+                    "both {legacy} and {db} exist: {db} is used and {legacy} was left in place",
+                    legacy = datadir::LEGACY_DB_FILE,
+                    db = datadir::DB_FILE
+                ),
+            );
+            Ok(())
+        }
+        Err(e) => {
+            let text = format!("{RENAME_FAILED}: {e}");
+            log.event(Level::Error, "store", &text, &[("code", RENAME_FAILED)]);
+            if let Err(w) = exits::record(data_dir, exits::Cause::Rename, format::utc_now()) {
+                log.warn("host", &w);
+            }
+            Err(text)
+        }
+    }
+}
+
+/// T4-F01, R2-F02: moves the store at `db_path` to this build's schema version when [`db::probe`] reports a Perfy
+/// file of an older schema version that has a migration step ([`perfy_store::migrate`]), and logs what it did.
+/// Only the schema steps run here (one short transaction each): every build decodes every older blob version,
+/// so the writer rewrites the older blobs later, in its maintenance passes, within a budget per pass, and the
+/// host serves at once. The caller holds the data directory's lock, so no other host or `perfy-collector
+/// migrate` runs on it. Any other state (no file, a current or newer version, a foreign file, a version without
+/// a step, a probe error) is left to [`db::open`], which refuses it with its own reason. A failed step stops
+/// the start: the file keeps the steps committed before it (each in its own transaction), and the next start
+/// continues.
+///
+/// R2-F05: a failed step is logged, to the event log too, with the stable code [`MIGRATE_FAILED`], and recorded
+/// as an exit of cause [`exits::Cause::Migrate`] in the data directory, which `doctor` reports.
+fn migrate_older_store(
+    data_dir: &std::path::Path,
+    db_path: &std::path::Path,
+    log: &Logger,
+) -> Result<(), String> {
+    use perfy_store::migrate;
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let Ok((app, version)) = db::probe(db_path) else {
+        return Ok(());
+    };
+    if app != db::APPLICATION_ID
+        || version >= db::SCHEMA_VERSION
+        || migrate::schema_steps(version, db::SCHEMA_VERSION).is_err()
+    {
+        return Ok(());
+    }
+    let started = Instant::now();
+    let steps = migrate::migrate_schema(db_path).map_err(|e| {
+        let text = format!(
+            "{MIGRATE_FAILED}: cannot migrate the database from schema version {version}: {e}"
+        );
+        log.event(Level::Error, "store", &text, &[("code", MIGRATE_FAILED)]);
+        if let Err(w) = exits::record(data_dir, exits::Cause::Migrate, format::utc_now()) {
+            log.warn("host", &w);
+        }
+        text
+    })?;
+    log.info(
+        "store",
+        &format!(
+            "database migrated from schema version {version} to {} in {:.2} s ({} schema step(s)); the \
+             writer rewrites the older blobs in its maintenance passes",
+            db::SCHEMA_VERSION,
+            started.elapsed().as_secs_f64(),
+            steps.len()
+        ),
+    );
+    Ok(())
+}
+
+/// Runs a host on `layout` (the console host's or the service's, [`crate::layout`]): the same start, command
+/// handling and stop path for both.
+pub fn run_with(
+    layout: &Layout,
+    args: &ConsoleArgs,
+    providers: Vec<Box<dyn Provider>>,
+    should_stop: &dyn Fn() -> bool,
+    commands: &mpsc::Receiver<HostCommand>,
+    out: &mut dyn Write,
+    log: &Arc<Logger>,
+) -> Result<(), String> {
+    let db_path = datadir::prepare(&args.data_dir, layout.data_mode)?;
+    let console = layout.kind == HostKind::Console;
+    // Every host (console or service, R2-F02) holds the lock until it returns, so `migrate` and a second host
+    // refuse the data directory meanwhile; the stop file and the capture options are watched when the console
+    // host runs or when any capture option is set.
+    let _lock = capture::lock(&args.data_dir)?;
+    let watch = console || args.capture != CaptureArgs::default();
+    let run_log = match &args.capture.lossless {
+        Some(_) => Some(capture::RunLog::open(&args.data_dir)?),
+        None => None,
+    };
+    let started_utc = format::utc_now();
+    if watch {
+        let mut seen = capture::observe(&args.data_dir, &args.capture, started_utc, true);
+        seen.stop_file &= console;
+        if let Some(end) = capture::check(&args.capture, &seen) {
+            let text = format!("not started: {}", end.describe(&args.data_dir));
+            say(out, &text);
+            if let Some(runs) = &run_log
+                && let Err(e) = runs.append(
+                    "refused",
+                    started_utc,
+                    &[("reason", end.reason().to_owned())],
+                )
+            {
+                say(out, &e);
+            }
+            return if end.planned() { Ok(()) } else { Err(text) };
+        }
+    }
+    let mut replay = match &args.source {
+        crate::cli::Source::Replay(r) => Some(crate::replay::open(r)?),
+        _ => None,
+    };
+    let providers = match &mut replay {
+        Some(r) => r.take_providers(),
+        None => providers,
+    };
+    let mut config =
+        ConfigFile::load_with(&layout.config_path(&db_path), layout.config_access.clone());
+    log.set_level(config.current().log.level);
+    if let Some(hub) = &layout.agents {
+        hub.set_configure(crate::agent_hub::configure_for(config.current()));
+    }
+    if let Err(e) = logging::attach_dir(log, &layout.log_dir(&db_path), layout.create_log_dir) {
+        log.warn("host", &format!("{e}; the log stays on standard error"));
+    }
+    match config.error() {
+        Some(_) => log.event(Level::Error, "config", &config.describe(), &[]),
+        None => log.info("config", &config.describe()),
+    }
+    // T4-F01, R2-F02: an older store with a migration step is moved to this build's schema before the writer
+    // opens it (the data directory's lock is held), so an upgraded host starts and serves; the writer rewrites
+    // its older blobs later, in its maintenance passes.
+    adopt_legacy_store(&args.data_dir, &db_path, log)?;
+    migrate_older_store(&args.data_dir, &db_path, log)?;
+    if let Some(r) = &replay {
+        r.check_store(&db_path)?;
+    }
+    let conn = db::open(&db_path, Access::ReadWrite)
+        .map_err(|e| format!("cannot open the database: {e}"))?;
+    let mut writer = Writer::resume(conn, StagePolicy::default())
+        .map_err(|e| format!("cannot resume the writer: {e}"))?;
+    // The pipe comes first: a taken name stops the host before the runtime or the writer thread runs.
+    let pipe = layout
+        .pipe
+        .clone()
+        .or_else(|| args.pipe.clone().map(PipeSpec::Console));
+    let ring = pipe.as_ref().map(|_| LiveRing::default());
+    let ipc = match (&pipe, &ring) {
+        (Some(spec), Some(ring)) => Some(IpcServer::start_spec(
+            spec,
+            db_path.clone(),
+            ring.clone(),
+            Limits::default(),
+            Arc::clone(log),
+            layout.agents.clone(),
+        )?),
+        _ => None,
+    };
+    let provider_count = providers.len();
+    let registered_at = replay.as_ref().map_or_else(
+        format::utc_now,
+        crate::replay::ReplayHost::registration_time,
+    );
+    let registration = runtime::register(&mut writer, providers, registered_at)?;
+    let series = registration
+        .providers()
+        .iter()
+        .map(|p| p.series.iter().flatten().count())
+        .sum::<usize>();
+    let mut remarks: Vec<String> = replay
+        .as_ref()
+        .map(crate::replay::ReplayHost::remarks)
+        .unwrap_or_default();
+    remarks.extend(registration.notes.iter().cloned());
+    let lanes = usize::from(
+        registration
+            .providers()
+            .iter()
+            .any(|p| p.schedulable() && p.cadence.lane == Lane::Fast),
+    ) + registration
+        .providers()
+        .iter()
+        .filter(|p| p.schedulable() && p.cadence.lane == Lane::Slow)
+        .count();
+    remarks.extend(
+        registration
+            .providers()
+            .iter()
+            .filter(|p| !p.status.is_ok())
+            .map(|p| format!("provider {} not started: {:?}", p.source, p.status)),
+    );
+    let record = args.record.clone().or_else(|| {
+        args.capture
+            .lossless
+            .map(|l| capture::record_args(&args.data_dir, &l, started_utc))
+    });
+    let recorder = match &record {
+        Some(r) => {
+            let source = match &args.source {
+                crate::cli::Source::Native => "native",
+                crate::cli::Source::None => "none",
+                crate::cli::Source::Synthetic => "synthetic",
+                crate::cli::Source::Replay(_) => "replay",
+            };
+            let lossless = if args.capture.lossless.is_some() {
+                ", lossless capture"
+            } else {
+                ""
+            };
+            let note = format!(
+                "recorded by perfy-collector {}, source {source}{lossless}",
+                perfy_model::build::version_text()
+            );
+            let header = crate::replay::record::header(&registration, note);
+            match crate::replay::record::Recorder::create(r, &header) {
+                Ok(recorder) => Some(recorder),
+                Err(e) => {
+                    if let Some(ipc) = ipc {
+                        ipc.stop();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        None => None,
+    };
+    if let (Some(runs), Some(r)) = (&run_log, &record) {
+        let exe = std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|p| capture::file_sha256(&p));
+        let trace = crate::replay::record::part_path(&r.path, 1);
+        let fields = [
+            ("pid", std::process::id().to_string()),
+            ("version", perfy_model::build::version_text()),
+            (
+                "exe_sha256",
+                exe.unwrap_or_else(|e| format!("unknown({e})")),
+            ),
+            (
+                "until",
+                args.capture
+                    .until
+                    .map_or_else(|| "-".to_owned(), format::utc),
+            ),
+            (
+                "trace",
+                trace
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+            ),
+        ];
+        if let Err(e) = runs.append("start", started_utc, &fields) {
+            log.warn("capture", &e);
+        }
+    }
+    let store_clock: Arc<dyn perfy_model::time::Clock> = match &replay {
+        Some(r) => r.clock(),
+        None => Arc::new(StdClock::new()),
+    };
+    let inventory = args.source == crate::cli::Source::Native;
+    // The online classifier runs on the native series (console host and service) and on replays (so replayed
+    // traces exercise the online path); it registers its label series before the writer thread starts.
+    // M8.15: the `[analytics]` app map; a reload changes it through this tap.
+    let mut config_tap: Option<crate::analytics::ConfigTap> = None;
+    // SG4-F13: `[vendors] presentmon`, read at start and on every reload.
+    let mut frames_switch: Option<Arc<std::sync::atomic::AtomicBool>> = None;
+    // RELABEL: the live labels the relabel pauses on; a DISK bottleneck counts on the disk of the store, by the last
+    // stored inventory snapshot (none on a first start, when nothing is to be relabelled: any disk counts).
+    let store_disk = perfy_store::inventory::latest(writer.connection())
+        .ok()
+        .flatten()
+        .and_then(|s| crate::relabel_worker::store_disk_model(&s, &db_path));
+    let relabel_live = Arc::new(crate::relabel_worker::LiveLoad::new(store_disk));
+    let analytics = match &args.source {
+        crate::cli::Source::Native | crate::cli::Source::Replay(_) => {
+            match crate::analytics::prepare(&mut writer, &registration, registered_at) {
+                Ok(mut p) => {
+                    config_tap = Some(p.set_classifier_config(
+                        crate::analytics::classifier_config(&config.current().analytics),
+                    ));
+                    p.set_live_load(Arc::clone(&relabel_live));
+                    // M8.11, M8.14: the foreground image comes from the active session's agent; the sink
+                    // stores the foreground row with the second's process rows.
+                    if let Some(hub) = &layout.agents {
+                        let hub = Arc::clone(hub);
+                        p.set_foreground(Arc::new(move || hub.foreground()));
+                    }
+                    // M8: the classifier names the PresentMon target, unless config.toml turns it off (also
+                    // after a reload, SG4-F13).
+                    if let Some(timing) = &layout.frame_timing {
+                        p.set_frame_timing(Arc::clone(timing));
+                        let on = frame_timing_on(config.current());
+                        if !on {
+                            remarks.push("frame timing disabled by config.toml ([vendors] presentmon = \"off\")".to_owned());
+                        }
+                        let switch = p.frame_timing_switch();
+                        switch.store(on, std::sync::atomic::Ordering::Release);
+                        frames_switch = Some(switch);
+                    }
+                    Some(p)
+                }
+                Err(e) => {
+                    log.warn("analytics", &format!("online classifier not started: {e}"));
+                    None
+                }
+            }
+        }
+        crate::cli::Source::Synthetic | crate::cli::Source::None => None,
+    };
+    let classifying = analytics.is_some();
+    // LUI-08: the agent's facts of the last stored snapshot are kept until the agent reports again.
+    let inventory_seed = if inventory && layout.agents.is_some() {
+        perfy_store::inventory::latest(writer.connection()).unwrap_or_else(|e| {
+            log.warn("inventory", &format!("last snapshot not read: {e}"));
+            None
+        })
+    } else {
+        None
+    };
+    let note_clock = Arc::clone(&store_clock);
+    // ADVICE-BG: inventory and settings changes ask the Advice worker for a new evaluation.
+    let advice_trigger = ipc.as_ref().and_then(IpcServer::advice_trigger);
+    let store = store_thread::spawn(writer, store_clock)
+        .map_err(|e| format!("cannot start the writer thread: {e}"))?;
+    if let Some(ipc) = &ipc {
+        ipc.set_store(crate::ipc::StoreLink {
+            sender: store.sender(),
+            clock: Arc::clone(&note_clock),
+        });
+        // LC-06: with native sources every evaluation of the advice as of now reads the volatile facts again.
+        if inventory {
+            ipc.set_refresh(crate::advice_refresh::make(
+                crate::advice_refresh::live_read(),
+                layout.agents.clone(),
+                Some(store.sender()),
+                note_clock,
+                crate::advice_refresh::LIMITS,
+                Arc::clone(log),
+            ));
+        }
+    }
+    let timebase = replay
+        .as_ref()
+        .map_or(runtime::Timebase::Live, crate::replay::ReplayHost::timebase);
+    // SG4-F07: the classifier's refusal counters for the status line.
+    let analytics_counters = analytics.as_ref().map(crate::analytics::Prepared::counters);
+    let rt = match runtime::start(
+        registration,
+        store.sender(),
+        log,
+        runtime::StartOptions {
+            ring,
+            inventory,
+            os_power: layout.os_power,
+            timebase,
+            recorder,
+            analytics,
+            agents: layout.agents.clone(),
+            inventory_seed,
+            on_inventory: advice_trigger.clone().map(|t| {
+                let watch = crate::ipc::advice_bg::InventoryWatch::new(t);
+                Box::new(move |s: &perfy_model::inventory::Snapshot| watch.seen(s))
+                    as runtime::InventoryListener
+            }),
+        },
+    )
+    .and_then(|rt| match &mut replay {
+        Some(r) => r.start(lanes).map(|()| rt),
+        None => Ok(rt),
+    }) {
+        Ok(rt) => rt,
+        Err(e) => {
+            if let Some(ipc) = ipc {
+                ipc.stop();
+            }
+            let _ = store.shutdown();
+            return Err(format!("cannot start the runtime: {e}"));
+        }
+    };
+    say(
+        out,
+        &format!(
+            "perfy-collector {} {}: data directory {}, {provider_count} provider(s), {series} series; \
+             status every {} s; stop with Ctrl+C or q and Enter",
+            perfy_model::build::version_text(),
+            layout.kind.label(),
+            args.data_dir.display(),
+            args.interval_s
+        ),
+    );
+    say(out, &config.describe());
+    for remark in &remarks {
+        say(out, remark);
+        log.warn("provider", remark);
+    }
+    log.event(
+        Level::Info,
+        "host",
+        &format!("{} started", layout.kind.label()),
+        &[
+            ("version", &perfy_model::build::version_text()),
+            ("providers", &provider_count.to_string()),
+            ("series", &series.to_string()),
+        ],
+    );
+    if let Some(spec) = &pipe {
+        say(out, &format!(r"pipe \\.\pipe\{}: listening", spec.name()));
+    }
+    // RELABEL (DEC-153): with the online classifier, the stored seconds of an older classifier version are labelled
+    // again in the background; a thread that does not start leaves everything else running (AGENTS.md §15).
+    let mut relabel = if classifying {
+        let tap = config_tap.clone();
+        let spawned = crate::relabel_worker::Worker::spawn(crate::relabel_worker::Options {
+            db: db_path.clone(),
+            sender: Arc::new(store.sender()),
+            config: Arc::new(move || tap.as_ref().map(|t| t.get().1).unwrap_or_default()),
+            live: Arc::clone(&relabel_live),
+            on_battery: Arc::new(|| {
+                perfy_win::power::on_battery()
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false)
+            }),
+            log: Arc::clone(log),
+            budget: crate::relabel_worker::BUDGET,
+            version: perfy_analyze::record::CLASSIFIER_VERSION,
+            on_pass_end: advice_trigger
+                .clone()
+                .map(|t| Box::new(move || t.changed("relabel")) as Box<dyn Fn() + Send>),
+            idle_wait: crate::relabel_worker::IDLE_WAIT,
+            // The relabel does not read while an Advice evaluation runs: their memory peaks do not add up.
+            turns: ipc.as_ref().map(IpcServer::read_turns),
+        });
+        match spawned {
+            Ok(w) => Some(w),
+            Err(e) => {
+                log.warn("relabel", &format!("the relabel did not start: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut fatal = None;
+    // The broken parts the host stays up without (R28-F02).
+    let mut degraded: Vec<(exits::Cause, String)> = Vec::new();
+    let mut replay_served = false;
+    let mut next_publish = Instant::now();
+    let mut store_watch = StoreWatch::default();
+    let mut next_store_check = Instant::now() + STORE_CHECK_EVERY;
+    let mut refusal_log = RefusalLog::default();
+    let started = Instant::now();
+    let interval = Duration::from_secs(args.interval_s);
+    let deadline = args.duration_s.map(|d| started + Duration::from_secs(d));
+    let mut next_status = started + interval;
+    let mut next_watch = started + capture::STOP_FILE_EVERY;
+    let mut next_space = started + capture::SPACE_EVERY;
+    let mut capture_end = None;
+    let events = rt.events();
+    let reason = 'host: loop {
+        if should_stop() {
+            break "stop requested";
+        }
+        if !replay_served && replay.as_ref().is_some_and(crate::replay::ReplayHost::done) {
+            if ipc.is_none() {
+                break "replay finished";
+            }
+            say(
+                out,
+                "replay finished: the pipe is served until the host is stopped",
+            );
+            replay_served = true;
+        }
+        // AGENTS.md §15: a host that can no longer sample or store exits with an error, so that the service
+        // manager restarts it (its failure actions; sensors.md §14); after repeated exits for the same cause
+        // within an hour it stays up degraded instead, with the failed part in its status (R28-F02).
+        // A degraded part is tried again once the oldest exit for its cause leaves the hour: the host then exits
+        // (recorded) and the service manager restarts it (R28b-F01, BC-682).
+        let mut exit_for = None;
+        for (cause, message) in broken(&rt, &store) {
+            let now = format::utc_now();
+            let already = degraded.iter().any(|(c, _)| *c == cause);
+            match (exits::action(&args.data_dir, cause, now), already) {
+                (exits::Action::StayUp, true) => {}
+                (exits::Action::StayUp, false) => {
+                    let text = format!(
+                        "{message}; the host stays up degraded after {} exits for this cause within an hour",
+                        exits::MAX_REPEATS
+                    );
+                    log.event(Level::Error, "host", &text, &[]);
+                    degraded.push((cause, text));
+                }
+                (exits::Action::Exit, already) => {
+                    let message = if already {
+                        format!(
+                            "{message}; the hour of degraded mode is over: the host exits to be restarted"
+                        )
+                    } else {
+                        message
+                    };
+                    if let Err(e) = exits::record(&args.data_dir, cause, now) {
+                        log.warn("host", &e);
+                    }
+                    log.event(Level::Error, "host", &message, &[]);
+                    exit_for = Some(message);
+                    break;
+                }
+            }
+        }
+        if let Some(message) = exit_for {
+            fatal = Some(message);
+            break "a part of the host stopped";
+        }
+        if let Some(ipc) = &ipc {
+            if let Some(message) = ipc.fatal() {
+                log.event(Level::Error, "ipc", &message, &[]);
+                fatal = Some(message);
+                break "pipe squatted";
+            }
+            if Instant::now() >= next_publish {
+                ipc.set_host(HostView {
+                    state: ServiceState::Running,
+                    providers: rt
+                        .statuses()
+                        .into_iter()
+                        .chain(degraded.iter().map(|(c, d)| part_status(*c, d)))
+                        .collect(),
+                    config_error: config.error().is_some(),
+                    last_stage_commit: store_watch.last_stage_commit,
+                    analytics: analytics_counters.as_deref().map(health_analytics),
+                    frame_timing: layout
+                        .frame_timing
+                        .as_ref()
+                        .map(|t| health_frame_timing(&t.totals())),
+                    disk_full: store_watch.disk_full,
+                    store_error: store_watch.last_error.is_some(),
+                });
+                next_publish = Instant::now() + PUBLISH_EVERY;
+            }
+        }
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                HostCommand::Stop => break 'host "stop requested",
+                HostCommand::Preshutdown => break 'host "preshutdown",
+                HostCommand::Suspend => {
+                    let done = events.send_and_wait(RuntimeEvent::Suspend, SUSPEND_WAIT);
+                    if let Some(ack) = &layout.suspend_ack {
+                        ack.ack();
+                    }
+                    // BC-129: the service writes `out` nowhere; a suspend without its flush is logged.
+                    if !done {
+                        log.warn("host", "suspend: not acknowledged within 1.5 s");
+                    }
+                    say(
+                        out,
+                        if done {
+                            "suspend: flushed, sampling paused until resume"
+                        } else {
+                            "suspend: not acknowledged within 1.5 s"
+                        },
+                    );
+                }
+                HostCommand::Resume => {
+                    events.send(RuntimeEvent::Resume);
+                    say(out, "resume: providers re-baseline, sampling restarts");
+                }
+                HostCommand::SessionChange => say(
+                    out,
+                    &format!(
+                        "session-change: {}",
+                        layout.agents.as_ref().map_or_else(
+                            || "no agent hub".to_owned(),
+                            |hub| match hub.active_identity() {
+                                Some(a) => format!("the console session's agent is PID {}", a.pid),
+                                None => "no agent in the console session".to_owned(),
+                            }
+                        )
+                    ),
+                ),
+                HostCommand::Reload => match config.reload() {
+                    Reload::Changed { .. } => {
+                        log.set_level(config.current().log.level);
+                        if let Some(tap) = &config_tap {
+                            tap.set(crate::analytics::classifier_config(
+                                &config.current().analytics,
+                            ));
+                        }
+                        if let Some(hub) = &layout.agents {
+                            hub.set_configure(crate::agent_hub::configure_for(config.current()));
+                        }
+                        if let Some(switch) = &frames_switch {
+                            let on = frame_timing_on(config.current());
+                            if switch.swap(on, std::sync::atomic::Ordering::AcqRel) != on {
+                                log.info(
+                                    "presentmon",
+                                    if on {
+                                        "frame timing turned on by config.toml"
+                                    } else {
+                                        "frame timing turned off by config.toml ([vendors] presentmon = \"off\")"
+                                    },
+                                );
+                            }
+                        }
+                        events.send(RuntimeEvent::ConfigChanged);
+                        if let Some(t) = &advice_trigger {
+                            t.changed("settings change");
+                        }
+                        log.info("config", &format!("reloaded: {}", config.describe()));
+                        say(out, &format!("reload: changed; {}", config.describe()));
+                    }
+                    Reload::Unchanged => say(out, "reload: configuration unchanged"),
+                    Reload::Rejected(e) => {
+                        let text =
+                            format!("reload: rejected, the previous configuration stays: {e}");
+                        log.event(Level::Error, "config", &text, &[]);
+                        say(out, &text);
+                    }
+                },
+            }
+        }
+        let now = Instant::now();
+        if deadline.is_some_and(|d| now >= d) {
+            break "duration reached";
+        }
+        if watch && now >= next_watch {
+            let space = now >= next_space;
+            if space {
+                next_space = now + capture::SPACE_EVERY;
+            }
+            let mut seen =
+                capture::observe(&args.data_dir, &args.capture, format::utc_now(), space);
+            seen.stop_file &= console;
+            if let Some(end) = capture::check(&args.capture, &seen) {
+                let reason = end.reason();
+                capture_end = Some(end);
+                break reason;
+            }
+            next_watch = now + capture::STOP_FILE_EVERY;
+        }
+        if now >= next_store_check {
+            if let Ok(st) = store.status(STATUS_TIMEOUT) {
+                store_watch.check(&st, log);
+            }
+            next_store_check = now + STORE_CHECK_EVERY;
+        }
+        // SG4-F05, SG4-F07: the capture's notes (a session stop that failed) reach the log at once.
+        if let Some(timing) = &layout.frame_timing {
+            crate::frametiming::log_notes(timing, log);
+        }
+        // R2-F01: the refusal counters reach the log too (the service's status line goes nowhere), when they
+        // changed and at most once per REFUSAL_LOG_EVERY.
+        if refusal_log.is_due(now) {
+            let summary = refusal_summary(
+                analytics_counters.as_deref(),
+                layout.frame_timing.as_ref().map(|t| t.totals()),
+            );
+            if let Some(line) = refusal_log.changed(summary, now) {
+                log.info("host", &line);
+            }
+        }
+        if now >= next_status {
+            // Whole seconds are enough for a status line.
+            let utc = format::utc_now();
+            let utc = perfy_model::time::Timestamp::from_secs(utc.micros().div_euclid(1_000_000));
+            let line = match store.status(STATUS_TIMEOUT) {
+                Ok(st) => store_thread::status_line(&st, utc, started.elapsed().as_secs()),
+                Err(e) => format!("{} {e}", format::utc(utc)),
+            };
+            let clients = ipc.as_ref().map_or_else(String::new, |i| {
+                format!(" | pipe {} client(s)", i.connections())
+            });
+            let refusals = refusal_summary(
+                analytics_counters.as_deref(),
+                layout.frame_timing.as_ref().map(|t| t.totals()),
+            );
+            say(
+                out,
+                &format!(
+                    "{line}{}{clients}{refusals}{}",
+                    provider_summary(&rt.statuses()),
+                    relabel.as_ref().map_or_else(String::new, |r| {
+                        crate::relabel_worker::status_text(&r.status())
+                    })
+                ),
+            );
+            next_status = (next_status + interval).max(now);
+        }
+        std::thread::sleep(POLL);
+    };
+    // The flush comes first: the pipe's sessions only see the stop flag here, and are waited for (bounded) after
+    // the store is shut down.
+    if let Some(ipc) = &ipc {
+        ipc.begin_stop();
+    }
+    let replayed = replay.map(crate::replay::ReplayHost::finish);
+    let mut stopped = rt.stop();
+    if let Ok(s) = &mut stopped {
+        s.sink.stop_online();
+    }
+    // The relabel ends between two steps (a commit under way is answered by the writer first).
+    if let Some(r) = &mut relabel
+        && !r.stop_within(crate::relabel_worker::STOP_WAIT)
+    {
+        log.warn(
+            "relabel",
+            "the relabel thread did not end in time; the writer's stop ends it",
+        );
+    }
+    let last = store.status(STATUS_TIMEOUT).ok();
+    // A writer that has stopped already does not keep the rest of the stop path from running.
+    let written = match store.shutdown() {
+        Ok(report) => report.written,
+        Err(e) => {
+            log.event(Level::Error, "store", &e, &[]);
+            fatal = fatal.or(Some(e));
+            0
+        }
+    };
+    say(
+        out,
+        &format!(
+            "stopped ({reason}) after {}: {} frame(s) accepted, {} rejected; the final stage row holds {written} sample(s)",
+            format::clock(started.elapsed().as_secs()),
+            last.as_ref().map_or(0, |s| s.frames_accepted),
+            last.as_ref().map_or(0, |s| s.frames_rejected),
+        ),
+    );
+    if let Some(st) = &last {
+        store_watch.check(st, log);
+    }
+    if let Some(ipc) = ipc {
+        let left = ipc.stop_within(layout.stop_wait);
+        if left > 0 {
+            log.warn(
+                "ipc",
+                &format!(
+                    "{left} pipe connection, query, Advice or inventory reading thread(s) still running {} ms after \
+                     the stop; not waited for",
+                    layout.stop_wait.as_millis()
+                ),
+            );
+        }
+    }
+    match &replayed {
+        Some(Ok(line)) => {
+            say(out, line);
+            log.info("replay", line);
+        }
+        Some(Err(e)) => say(out, e),
+        None => {}
+    }
+    log.event(
+        Level::Info,
+        "host",
+        &format!("{} stopped ({reason})", layout.kind.label()),
+        &[
+            ("written", &written.to_string()),
+            // BC-129: the stop line on `out` is not written by the service.
+            (
+                "frames_accepted",
+                &last.as_ref().map_or(0, |s| s.frames_accepted).to_string(),
+            ),
+            (
+                "frames_rejected",
+                &last.as_ref().map_or(0, |s| s.frames_rejected).to_string(),
+            ),
+        ],
+    );
+    let recorded = stopped
+        .as_mut()
+        .ok()
+        .and_then(|s| s.sink.finish_recording());
+    match &recorded {
+        Some(Ok(line)) => {
+            say(out, line);
+            log.info("record", line);
+        }
+        Some(Err(e)) => say(out, e),
+        None => {}
+    }
+    if let Some(end) = &capture_end {
+        let text = end.describe(&args.data_dir);
+        say(out, &text);
+        if end.planned() {
+            log.info("capture", &text);
+        } else {
+            log.event(Level::Error, "capture", &text, &[]);
+            fatal = fatal.or(Some(text));
+        }
+    }
+    if let Some(runs) = &run_log {
+        let fields = [
+            ("reason", reason.to_owned()),
+            ("uptime_s", started.elapsed().as_secs().to_string()),
+            (
+                "data_bytes",
+                capture::data_bytes(&args.data_dir).to_string(),
+            ),
+        ];
+        if let Err(e) = runs.append("stop", format::utc_now(), &fields) {
+            log.warn("capture", &e);
+        }
+    }
+    match stopped {
+        Ok(s) => {
+            for p in s.statuses.iter().filter(|p| !p.status.is_ok()) {
+                let line = format!("provider {}: {:?}", p.source, p.status);
+                log.warn("provider", &line);
+                say(out, &line);
+            }
+            match (fatal, replayed, recorded) {
+                (Some(e), _, _) | (None, Some(Err(e)), _) | (None, _, Some(Err(e))) => Err(e),
+                _ => Ok(()),
+            }
+        }
+        Err(e) => Err(format!("the runtime did not stop cleanly: {e}")),
+    }
+}
+
+/// Why the host can no longer work, if so: its runtime's supervisor has ended, more provider threads hung than
+/// allowed ([`RuntimeHandle::too_many_abandoned`]), or the store's writer thread has ended.
+fn broken<S>(
+    rt: &perfy_collect::runtime::RuntimeHandle<S>,
+    store: &perfy_store::writer_thread::WriterHandle,
+) -> Vec<(exits::Cause, String)> {
+    let mut out = Vec::new();
+    if !rt.is_running() {
+        out.push((
+            exits::Cause::Runtime,
+            "the runtime's supervisor thread has ended: nothing is sampled".to_owned(),
+        ));
+    }
+    if rt.too_many_abandoned() {
+        out.push((
+            exits::Cause::Hung,
+            format!(
+                "{} provider thread(s) hung and were abandoned: the host restarts",
+                rt.stats().abandoned_threads
+            ),
+        ));
+    }
+    if rt.sink_given_up() {
+        out.push((
+            exits::Cause::Sink,
+            "the frame sink panicked on every frame and was given up: nothing is stored".to_owned(),
+        ));
+    }
+    if store.is_stopped() {
+        out.push((
+            exits::Cause::Writer,
+            "the store's writer thread has ended: nothing is stored".to_owned(),
+        ));
+    }
+    out
+}
+
+/// The status entry of a part the host stays up without (R28-F02): `Unavailable{PartRestarting}` with the cause
+/// (D30, DEC-136; the part is retried when the oldest of its exits leaves the hour, `exits::action`).
+fn part_status(cause: exits::Cause, detail: &str) -> perfy_collect::assembler::ProviderStatus {
+    perfy_collect::assembler::ProviderStatus {
+        source: cause.part().to_owned(),
+        lane: perfy_collect::provider::Lane::Slow,
+        period_us: 0,
+        group: None,
+        status: perfy_model::status::SourceStatus::Unavailable {
+            reason: perfy_model::status::ReasonCode::PartRestarting,
+            detail: detail.to_owned(),
+        },
+        series: 0,
+        last_tick: None,
+        ok_calls: 0,
+        transient_errors: 0,
+        late_calls: 0,
+        stale_frames: 0,
+        over_budget: 0,
+        last_duration_us: 0,
+        max_duration_us: 0,
+        invalid_entries: 0,
+    }
+}
+
+/// Logs the writer thread's errors and disk-full transitions once each (the store thread itself has no logger;
+/// its status carries them).
+#[derive(Default)]
+struct StoreWatch {
+    last_error: Option<String>,
+    disk_full: bool,
+    /// For `Diagnostics`.
+    last_stage_commit: Option<perfy_model::time::Timestamp>,
+}
+
+impl StoreWatch {
+    fn check(&mut self, st: &perfy_store::writer_thread::WriterStatus, log: &Logger) {
+        if let Some(e) = &st.last_error
+            && st.last_error != self.last_error
+        {
+            log.error("store", e);
+        }
+        self.last_error.clone_from(&st.last_error);
+        self.last_stage_commit = st.last_stage_commit;
+        let full = st.disk_full_since.is_some();
+        if full != self.disk_full {
+            if full {
+                log.error(
+                    "store",
+                    "disk full: samples are kept in memory until space is free",
+                );
+            } else {
+                log.warn("store", "disk space is back: samples are written again");
+            }
+            self.disk_full = full;
+        }
+    }
+}
+
+/// Whether `[vendors] presentmon` lets the classifier name frame targets (SG4-F13).
+fn frame_timing_on(config: &perfy_model::config::Config) -> bool {
+    config.vendors.presentmon != perfy_model::config::VendorMode::Off
+}
+
+/// The classifier's counters for the pipe's `Health` reply (SG4-F07, R2-F01).
+fn health_analytics(c: &crate::analytics::Counters) -> perfy_wire::health::AnalyticsCounters {
+    use std::sync::atomic::Ordering::Relaxed;
+    perfy_wire::health::AnalyticsCounters {
+        queued: c.queued.load(Relaxed),
+        dropped: c.dropped.load(Relaxed),
+        written: c.written.load(Relaxed),
+        errors: c.errors.load(Relaxed),
+        foreground_refused: c.foreground_refused.load(Relaxed),
+        targets_refused: c.targets_refused.load(Relaxed),
+    }
+}
+
+/// The frame-timing capture's counters for the pipe's `Health` reply (SG4-F07, R2-F01).
+fn health_frame_timing(
+    t: &perfy_collect::frametiming::supervisor::Totals,
+) -> perfy_wire::health::FrameTimingCounters {
+    perfy_wire::health::FrameTimingCounters {
+        targets_gone: t.targets_gone,
+        unconfirmed: t.unconfirmed,
+        session_stop_failures: t.session_stop_failures,
+    }
+}
+
+/// The refusal part of a status line (SG4-F07): the classifier's refused foreground reports and frame targets,
+/// the capture's gone targets, unconfirmed rows and failed session stops; empty while all are 0.
+fn refusal_summary(
+    counters: Option<&crate::analytics::Counters>,
+    frames: Option<perfy_collect::frametiming::supervisor::Totals>,
+) -> String {
+    let mut text = String::new();
+    if let Some(r) = counters.and_then(crate::analytics::Counters::refusals) {
+        text.push_str(&format!(" | analytics {r}"));
+    }
+    if let Some(t) = frames
+        && (t.targets_gone > 0 || t.unconfirmed > 0 || t.session_stop_failures > 0)
+    {
+        text.push_str(&format!(
+            " | presentmon {} target(s) gone, {} row(s) unconfirmed, {} session stop(s) failed",
+            t.targets_gone, t.unconfirmed, t.session_stop_failures
+        ));
+    }
+    text
+}
+
+/// How often, at most, a changed refusal summary is logged (R2-F01).
+const REFUSAL_LOG_EVERY: Duration = Duration::from_secs(60);
+/// How often an unchanged refusal summary is looked at again.
+const REFUSAL_CHECK_EVERY: Duration = Duration::from_secs(1);
+
+/// The refusal summary's log line (R2-F01): the service writes its status line nowhere, so the counters are
+/// logged when they changed, at most once per [`REFUSAL_LOG_EVERY`]; nothing while they are all 0.
+#[derive(Debug, Default)]
+struct RefusalLog {
+    logged: String,
+    next: Option<Instant>,
+}
+
+impl RefusalLog {
+    /// Whether the summary should be looked at, at `now`.
+    fn is_due(&self, now: Instant) -> bool {
+        self.next.is_none_or(|t| now >= t)
+    }
+
+    /// The line to log for `summary` at `now`, if it changed since the last line; `None` otherwise.
+    fn changed(&mut self, summary: String, now: Instant) -> Option<String> {
+        if summary == self.logged {
+            self.next = Some(now + REFUSAL_CHECK_EVERY);
+            return None;
+        }
+        self.next = Some(now + REFUSAL_LOG_EVERY);
+        let line = format!("counters{summary}");
+        self.logged = summary;
+        Some(line)
+    }
+}
+
+/// The provider part of a status line: how many providers are healthy, and which are not.
+fn provider_summary(statuses: &[ProviderStatus]) -> String {
+    let ok = statuses.iter().filter(|p| p.status.is_ok()).count();
+    let mut text = format!(" | providers {ok} ok");
+    for p in statuses.iter().filter(|p| !p.status.is_ok()) {
+        let state = match &p.status {
+            SourceStatus::Degraded { .. } => "degraded",
+            SourceStatus::Unavailable { .. } => "unavailable",
+            SourceStatus::Disabled { .. } | SourceStatus::Ok => "disabled",
+        };
+        text.push_str(&format!(", {} {state}", p.source));
+    }
+    text
+}
+
+/// Reads commands from standard input on a thread of its own ([`parse_command`]). Unknown lines are
+/// reported; the end of input is ignored (a host started without a console keeps running).
+pub fn watch_stdin() -> mpsc::Receiver<HostCommand> {
+    let (send, receive) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("perfy-stdin".to_owned())
+        .spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { return };
+                match parse_command(&line) {
+                    Ok(Some(command)) => {
+                        if send.send(command).is_err() || command == HostCommand::Stop {
+                            return;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("perfy-collector: {e}"),
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("perfy-collector: standard input is not watched: {e}");
+    }
+    receive
+}
+
+#[cfg(test)]
+#[path = "host_stop_tests.rs"]
+mod stop_tests;
+
+#[cfg(test)]
+#[path = "host_fault_tests.rs"]
+mod fault_tests;
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// SG4-F07: the status line names the refusal counters once one is not 0, and nothing before.
+    #[test]
+    fn the_status_line_shows_refusals_and_failed_session_stops() {
+        let counters = crate::analytics::Counters::default();
+        assert_eq!(refusal_summary(Some(&counters), None), "");
+        counters.targets_refused.fetch_add(2, Ordering::Relaxed);
+        counters.foreground_refused.fetch_add(1, Ordering::Relaxed);
+        let frames = perfy_collect::frametiming::supervisor::Totals {
+            targets_gone: 3,
+            session_stop_failures: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            refusal_summary(Some(&counters), Some(frames)),
+            " | analytics refused: 1 foreground report(s), 2 frame target(s) | presentmon 3 target(s) gone, 0 row(s) unconfirmed, 1 session stop(s) failed"
+        );
+    }
+
+    /// R2-F01: the counters reach the log once they are not 0, again when they change but at most once a
+    /// minute, and never twice with the same values.
+    #[test]
+    fn the_refusal_counters_are_logged_on_change_at_a_bounded_rate() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut log = RefusalLog::default();
+        let mut logged = Vec::new();
+        for (s, summary) in [
+            (0, ""),
+            (1, " | presentmon 1 target(s) gone"),
+            (2, " | presentmon 1 target(s) gone"),
+            (3, " | presentmon 2 target(s) gone"),
+            (30, " | presentmon 3 target(s) gone"),
+            (61, " | presentmon 3 target(s) gone"),
+            (62, " | presentmon 3 target(s) gone"),
+            (125, " | presentmon 3 target(s) gone"),
+        ] {
+            if log.is_due(at(s))
+                && let Some(line) = log.changed(summary.to_owned(), at(s))
+            {
+                logged.push((s, line));
+            }
+        }
+        assert_eq!(
+            logged,
+            [
+                (1, "counters | presentmon 1 target(s) gone".to_owned()),
+                (61, "counters | presentmon 3 target(s) gone".to_owned()),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::cli::Query;
+    use crate::config_file;
+    use perfy_collect::provider::{Cadence, FrameWriter, Lane, ProviderError, TickCtx};
+    use perfy_model::identity::{
+        EntityKey, MetricName, SeriesDesc, SeriesKey, SeriesKind, SourceName,
+    };
+    use perfy_model::status::ReasonCode;
+    use perfy_model::units::{Resolution, Unit};
+    use perfy_testkit::TestDir;
+
+    #[derive(Clone, Copy)]
+    enum Behaviour {
+        Values,
+        Transient,
+        Unavailable,
+    }
+
+    struct Fake {
+        source: &'static str,
+        behaviour: Behaviour,
+    }
+
+    fn desc(source: &str, metric: &str, unit: Unit, lsb: f64) -> SeriesDesc {
+        SeriesDesc {
+            key: SeriesKey {
+                metric: MetricName::new(metric).expect("metric"),
+                entity: EntityKey::system(),
+                source: SourceName::new(source).expect("source"),
+            },
+            unit,
+            kind: SeriesKind::Gauge,
+            resolution: Resolution::new(lsb).expect("lsb"),
+            counter_bits: None,
+        }
+    }
+
+    impl Provider for Fake {
+        fn source(&self) -> &str {
+            self.source
+        }
+
+        fn describe(&self) -> Vec<SeriesDesc> {
+            vec![
+                desc(self.source, "test.load", Unit::Ratio, 0.001),
+                desc(self.source, "test.temperature", Unit::Celsius, 0.1),
+            ]
+        }
+
+        fn cadence(&self) -> Cadence {
+            Cadence {
+                period_us: 1_000_000,
+                lane: Lane::Fast,
+            }
+        }
+
+        fn sample(&mut self, _ctx: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
+            match self.behaviour {
+                Behaviour::Values => {
+                    out.put(0, 0.5);
+                    out.put(1, 42.0);
+                    out.put(1, 99.0); // a duplicate: the first value wins
+                    out.put(7, 1.0); // an index outside describe(): dropped
+                    Ok(())
+                }
+                Behaviour::Transient => Err(ProviderError::Transient("busy".to_owned())),
+                Behaviour::Unavailable => Err(ProviderError::Unavailable {
+                    reason: ReasonCode::NotPresent,
+                    detail: "no such device".to_owned(),
+                }),
+            }
+        }
+    }
+
+    fn fake(source: &'static str, behaviour: Behaviour) -> Box<dyn Provider> {
+        Box::new(Fake { source, behaviour })
+    }
+
+    /// A stop condition that becomes true `run_for` after its first call: the host calls it first when its loop
+    /// starts, so the run lasts `run_for` whatever the setup before took (opening the store and registering the
+    /// series take seconds under load; a window counted from before the setup left the loop less than a second
+    /// and the test failed, BC-87).
+    pub(crate) fn stop_after_loop_start(run_for: Duration) -> impl Fn() -> bool {
+        let first = std::cell::Cell::new(None::<Instant>);
+        move || {
+            let start = first.get().unwrap_or_else(|| {
+                let now = Instant::now();
+                first.set(Some(now));
+                now
+            });
+            start.elapsed() >= run_for
+        }
+    }
+
+    /// Runs the host on `dir` for `run_for` from its loop start, with a status line every second.
+    fn run_host(dir: &TestDir, providers: Vec<Box<dyn Provider>>, run_for: Duration) -> String {
+        let args = ConsoleArgs {
+            data_dir: dir.join("data"),
+            pipe: None,
+            broker_pipe: None,
+            source: crate::cli::Source::None,
+            interval_s: 1,
+            duration_s: None,
+            record: None,
+            capture: crate::capture::CaptureArgs::default(),
+            frame_target: None,
+        };
+        let stop = stop_after_loop_start(run_for);
+        let mut out = Vec::new();
+        let (_keep, commands) = mpsc::channel();
+        run(
+            &args,
+            providers,
+            &stop,
+            &commands,
+            &mut out,
+            &crate::logging::null(),
+        )
+        .expect("host runs");
+        String::from_utf8(out).expect("UTF-8")
+    }
+
+    fn query(dir: &TestDir, q: Query) -> String {
+        let db = dir.join("data").join(datadir::DB_FILE);
+        crate::query::run(&db, &q, format::utc_now()).expect("query")
+    }
+
+    #[test]
+    fn the_host_samples_providers_into_the_store_and_stops_cleanly() {
+        let dir = TestDir::new("host-values");
+        let out = run_host(
+            &dir,
+            vec![fake("fake", Behaviour::Values)],
+            Duration::from_millis(2500),
+        );
+        assert!(out.contains("1 provider(s), 2 series"), "{out}");
+        assert!(out.contains(" up 00:00:01 | series 2 | frames "), "{out}");
+        assert!(out.contains("stopped (stop requested)"), "{out}");
+        let now = query(&dir, Query::Now);
+        let rows: Vec<&str> = now.lines().skip(1).collect();
+        assert_eq!(rows.len(), 2, "{now}");
+        assert!(
+            rows[0].contains("test.load") && rows[0].contains("50.0 %"),
+            "{now}"
+        );
+        assert!(rows[1].contains("42.0 °C"), "{now}");
+        let series = query(&dir, Query::Series);
+        assert!(
+            series.starts_with("2 series in 1 sample group(s)"),
+            "{series}"
+        );
+        assert!(series.contains("1 1s (1 s)"), "{series}");
+    }
+
+    #[test]
+    fn a_restart_resumes_the_same_catalogue() {
+        let dir = TestDir::new("host-restart");
+        for _ in 0..2 {
+            run_host(
+                &dir,
+                vec![fake("fake", Behaviour::Values)],
+                Duration::from_millis(1600),
+            );
+        }
+        let series = query(&dir, Query::Series);
+        assert!(
+            series.starts_with("2 series in 1 sample group(s)"),
+            "{series}"
+        );
+        let db = dir.join("data").join(datadir::DB_FILE);
+        let conn = db::open(&db, Access::ReadOnly).expect("open");
+        let stats = perfy_store::stats::efficiency(&conn).expect("stats");
+        assert!(
+            stats.stage.rows >= 2,
+            "each run commits its samples: {stats:?}"
+        );
+    }
+
+    #[test]
+    fn provider_errors_become_invalid_samples_or_stop_the_provider() {
+        let dir = TestDir::new("host-errors");
+        let out = run_host(
+            &dir,
+            vec![
+                fake("flaky", Behaviour::Transient),
+                fake("gone", Behaviour::Unavailable),
+            ],
+            Duration::from_millis(2200),
+        );
+        assert!(out.contains("2 provider(s), 4 series"), "{out}");
+        let now = query(&dir, Query::Now);
+        let flaky: Vec<&str> = now.lines().filter(|l| l.contains("flaky")).collect();
+        assert_eq!(flaky.len(), 2, "{now}");
+        assert!(
+            flaky.iter().all(|l| l.contains("invalid  source-error")),
+            "{now}"
+        );
+        // A provider that cannot run is no longer called; its series stay in the group's frames as
+        // invalid samples without a value.
+        let gone: Vec<&str> = now.lines().filter(|l| l.contains("gone")).collect();
+        assert_eq!(gone.len(), 2, "{now}");
+        assert!(
+            gone.iter()
+                .all(|l| (l.contains("invalid") || l.contains("no data"))
+                    && !l.contains("source-error")),
+            "{now}"
+        );
+    }
+
+    #[test]
+    fn a_refused_data_directory_stops_before_anything_starts() {
+        let args = ConsoleArgs {
+            data_dir: "relative".into(),
+            pipe: None,
+            broker_pipe: None,
+            source: crate::cli::Source::None,
+            interval_s: 1,
+            duration_s: None,
+            record: None,
+            capture: crate::capture::CaptureArgs::default(),
+            frame_target: None,
+        };
+        let mut out = Vec::new();
+        let (_keep, commands) = mpsc::channel();
+        let e = run(
+            &args,
+            Vec::new(),
+            &|| true,
+            &commands,
+            &mut out,
+            &crate::logging::null(),
+        )
+        .expect_err("refused");
+        assert!(e.contains("absolute path"), "{e}");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn standard_input_commands_parse_and_unknown_lines_name_the_commands() {
+        for (line, command) in [
+            ("q", HostCommand::Stop),
+            (" stop ", HostCommand::Stop),
+            ("suspend", HostCommand::Suspend),
+            ("resume", HostCommand::Resume),
+            ("preshutdown", HostCommand::Preshutdown),
+            ("session-change", HostCommand::SessionChange),
+            ("reload", HostCommand::Reload),
+        ] {
+            assert_eq!(parse_command(line), Ok(Some(command)), "{line}");
+        }
+        assert_eq!(parse_command("  "), Ok(None));
+        let e = parse_command("hibernate").expect_err("unknown");
+        assert!(e.contains("suspend, resume, preshutdown"), "{e}");
+    }
+
+    /// `reload` reads `config.toml` again: a change reaches the providers as ConfigChanged; an unchanged file and a
+    /// rejected file do not, and a rejected file names its line and column.
+    #[test]
+    fn reload_forwards_a_changed_configuration_and_keeps_it_when_rejected() {
+        let dir = TestDir::new("host-reload");
+        let data = dir.join("data");
+        std::fs::create_dir(&data).expect("data dir");
+        let file = data.join(config_file::FILE_NAME);
+        std::fs::write(&file, "config_version = 1\n").expect("config");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let args = ConsoleArgs {
+            data_dir: data,
+            pipe: None,
+            broker_pipe: None,
+            source: crate::cli::Source::None,
+            interval_s: 3600,
+            duration_s: Some(30),
+            record: None,
+            capture: crate::capture::CaptureArgs::default(),
+            frame_target: None,
+        };
+        let (send, commands) = mpsc::channel();
+        let script = std::thread::spawn(move || {
+            let steps: [(&str, HostCommand); 4] = [
+                ("config_version = 1\n", HostCommand::Reload),
+                (
+                    "config_version = 1\n[log]\nlevel = \"debug\"\n",
+                    HostCommand::Reload,
+                ),
+                (
+                    "config_version = 1\n[log]\nlevel = \"debug\"\nsize = 1\n",
+                    HostCommand::Reload,
+                ),
+                ("", HostCommand::Stop),
+            ];
+            for (text, command) in steps {
+                std::thread::sleep(Duration::from_millis(700));
+                if !text.is_empty() {
+                    std::fs::write(&file, text).expect("config");
+                }
+                send.send(command).expect("send");
+            }
+        });
+        let mut out = Vec::new();
+        run(
+            &args,
+            vec![Box::new(Recorder(Arc::clone(&seen)))],
+            &|| false,
+            &commands,
+            &mut out,
+            &crate::logging::null(),
+        )
+        .expect("host runs");
+        script.join().expect("script");
+        let out = String::from_utf8(out).expect("UTF-8");
+        assert!(out.contains("config.toml: loaded; log level info"), "{out}");
+        assert!(out.contains("reload: configuration unchanged"), "{out}");
+        assert!(out.contains("reload: changed; configuration "), "{out}");
+        assert!(out.contains("loaded; log level debug"), "{out}");
+        assert!(
+            out.contains("reload: rejected, the previous configuration stays: ")
+                && out.contains("line 4, column 1: unknown key `size` in [log]"),
+            "{out}"
+        );
+        let changes = seen
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|s| **s == Seen::Event(RuntimeEvent::ConfigChanged))
+            .count();
+        assert_eq!(changes, 1, "only the changed file is forwarded: {out}");
+    }
+
+    /// The host logs to `<data-dir>\logs`: the start and stop events, the configuration, and a provider that
+    /// stopped, with its detail sanitized; `[log] level = "warn"` leaves the info records out.
+    #[test]
+    fn the_host_logs_to_the_data_directory() {
+        let dir = TestDir::new("host-logging");
+        let data = dir.join("data");
+        std::fs::create_dir(&data).expect("data dir");
+        let args = ConsoleArgs {
+            data_dir: data.clone(),
+            pipe: None,
+            broker_pipe: None,
+            source: crate::cli::Source::None,
+            interval_s: 3600,
+            duration_s: None,
+            record: None,
+            capture: crate::capture::CaptureArgs::default(),
+            frame_target: None,
+        };
+        let stop = stop_after_loop_start(Duration::from_millis(1600));
+        let (_keep, commands) = mpsc::channel();
+        let log = logging::console(&data);
+        run(
+            &args,
+            vec![fake("gone", Behaviour::Unavailable)],
+            &stop,
+            &commands,
+            &mut Vec::new(),
+            &log,
+        )
+        .expect("host runs");
+        let logs = data.join(logging::LOG_DIR);
+        let text: String = std::fs::read_dir(&logs)
+            .expect("log folder")
+            .map(|e| std::fs::read_to_string(e.expect("entry").path()).expect("read"))
+            .collect();
+        assert!(
+            text.contains(r"INFO  config: configuration <data>\config.toml: not present"),
+            "{text}"
+        );
+        assert!(
+            text.contains("INFO  host: console host started version="),
+            "{text}"
+        );
+        assert!(
+            text.contains("WARN  provider: provider gone: Unavailable"),
+            "{text}"
+        );
+        assert!(
+            text.contains("INFO  host: console host stopped (stop requested)"),
+            "{text}"
+        );
+        // BC-129: the frame counts of the stop line reach the log (the service writes no stop line).
+        assert!(
+            text.contains("frames_accepted=") && text.contains("frames_rejected="),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&data.display().to_string()),
+            "the data directory is redacted"
+        );
+
+        std::fs::write(
+            data.join(config_file::FILE_NAME),
+            "config_version = 1\n[log]\nlevel = \"warn\"\n",
+        )
+        .expect("config");
+        std::fs::remove_dir_all(&logs).expect("clear logs");
+        let stop = stop_after_loop_start(Duration::from_millis(300));
+        let log = logging::console(&data);
+        run(&args, Vec::new(), &stop, &commands, &mut Vec::new(), &log).expect("host runs");
+        let text: String = std::fs::read_dir(&logs)
+            .expect("log folder")
+            .map(|e| std::fs::read_to_string(e.expect("entry").path()).expect("read"))
+            .collect();
+        // Records before the level was read are kept for the file; the later info records are not written.
+        assert!(!text.contains("console host started"), "{text}");
+    }
+
+    /// The writer thread's errors and disk-full transitions are logged once each.
+    #[test]
+    fn store_errors_are_logged_once_per_change() {
+        let memory = perfy_model::log::Memory::default();
+        let log = crate::logging::null();
+        log.set_level(Level::Debug);
+        log.add_target(Box::new(memory.clone()), Level::Debug, false);
+        let mut watch = StoreWatch::default();
+        let mut st = perfy_store::writer_thread::WriterStatus::default();
+        watch.check(&st, &log);
+        st.last_error = Some("database is locked".to_owned());
+        watch.check(&st, &log);
+        watch.check(&st, &log);
+        st.disk_full_since = Some(perfy_model::time::Timestamp::from_secs(0));
+        watch.check(&st, &log);
+        st.disk_full_since = None;
+        st.last_error = Some("disk I/O error".to_owned());
+        watch.check(&st, &log);
+        let lines: Vec<String> = memory
+            .lines()
+            .iter()
+            .map(|l| {
+                l.split_once(' ')
+                    .map(|(_, r)| r.to_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "ERROR store: database is locked",
+                "ERROR store: disk full: samples are kept in memory until space is free",
+                "ERROR store: disk I/O error",
+                "WARN  store: disk space is back: samples are written again",
+            ]
+        );
+    }
+
+    /// What the recording provider saw, in order.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Seen {
+        Tick,
+        Event(RuntimeEvent),
+    }
+
+    struct Recorder(Arc<std::sync::Mutex<Vec<Seen>>>);
+
+    impl Provider for Recorder {
+        fn source(&self) -> &str {
+            "rec"
+        }
+
+        fn describe(&self) -> Vec<SeriesDesc> {
+            vec![desc("rec", "test.load", Unit::Ratio, 0.001)]
+        }
+
+        fn cadence(&self) -> Cadence {
+            Cadence::FAST_1S
+        }
+
+        fn sample(&mut self, _ctx: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
+            self.0.lock().expect("lock").push(Seen::Tick);
+            out.put(0, 0.25);
+            Ok(())
+        }
+
+        fn on_event(&mut self, event: &RuntimeEvent) {
+            self.0.lock().expect("lock").push(Seen::Event(*event));
+        }
+    }
+
+    /// testing.md "Lifecycle via stdin": suspend is acknowledged after the flush and pauses sampling; resume
+    /// reaches the provider (its re-baseline) before sampling restarts; preshutdown stops through the clean
+    /// stop path.
+    #[test]
+    fn suspend_resume_and_preshutdown_commands_drive_the_runtime() {
+        let dir = TestDir::new("host-lifecycle");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let args = ConsoleArgs {
+            data_dir: dir.join("data"),
+            pipe: None,
+            broker_pipe: None,
+            source: crate::cli::Source::None,
+            interval_s: 3600,
+            duration_s: Some(30),
+            record: None,
+            capture: crate::capture::CaptureArgs::default(),
+            frame_target: None,
+        };
+        let (send, commands) = mpsc::channel();
+        // The script follows what the provider saw, not fixed delays from before the host's setup (BC-87: under
+        // load the setup took longer than the first delay, and Suspend came before any tick).
+        let script = {
+            let seen = Arc::clone(&seen);
+            std::thread::spawn(move || {
+                let wait_for = |what: &dyn Fn(&[Seen]) -> bool| {
+                    let end = Instant::now() + Duration::from_secs(30);
+                    while !what(&seen.lock().expect("lock")) && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                };
+                wait_for(&|s| s.contains(&Seen::Tick));
+                send.send(HostCommand::Suspend).expect("send");
+                // Suspended for 2.5 s: no tick may reach the provider.
+                std::thread::sleep(Duration::from_millis(2_500));
+                send.send(HostCommand::SessionChange).expect("send");
+                send.send(HostCommand::Resume).expect("send");
+                wait_for(&|s| {
+                    s.iter()
+                        .position(|x| *x == Seen::Event(RuntimeEvent::Resume))
+                        .is_some_and(|r| s[r..].contains(&Seen::Tick))
+                });
+                send.send(HostCommand::Preshutdown).expect("send");
+            })
+        };
+        let mut out = Vec::new();
+        run(
+            &args,
+            vec![Box::new(Recorder(Arc::clone(&seen)))],
+            &|| false,
+            &commands,
+            &mut out,
+            &crate::logging::null(),
+        )
+        .expect("host runs");
+        script.join().expect("script");
+        let out = String::from_utf8(out).expect("UTF-8");
+        assert!(out.contains("suspend: flushed, sampling paused"), "{out}");
+        assert!(out.contains("session-change: no agent hub"), "{out}");
+        assert!(out.contains("stopped (preshutdown)"), "{out}");
+        let seen = seen.lock().expect("lock").clone();
+        let suspend = seen
+            .iter()
+            .position(|s| *s == Seen::Event(RuntimeEvent::Suspend))
+            .unwrap_or_else(|| panic!("no Suspend reached the provider: {seen:?}"));
+        let resume = seen
+            .iter()
+            .position(|s| *s == Seen::Event(RuntimeEvent::Resume))
+            .unwrap_or_else(|| panic!("no Resume reached the provider: {seen:?}"));
+        assert!(suspend < resume, "{seen:?}");
+        assert!(
+            !seen[suspend..resume].contains(&Seen::Tick),
+            "no tick while suspended: {seen:?}"
+        );
+        let ticks_before = seen[..resume].iter().filter(|s| **s == Seen::Tick).count();
+        let ticks_after = seen[resume..].iter().filter(|s| **s == Seen::Tick).count();
+        assert!(ticks_before >= 1 && ticks_after >= 1, "{seen:?}");
+    }
+}

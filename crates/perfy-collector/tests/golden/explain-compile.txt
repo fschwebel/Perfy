@@ -1,0 +1,57 @@
+explain 2026-10-04T00:02:30Z (recomputed from the stored data since 2026-10-03T23:57:30Z; 150 s of warm-up)
+resources: GPU 0 = 1002:7550, GPU 1 = 1002:7551, Disk 0 = A Fixture NVMe, Disk 1 = B Fixture HDD, Network 0 = {00000000...}, Network 1 = {00000000...}
+second 1791072150 s UTC
+state Limited, dominant CPU (all cores), reason highest score, confidence 0.80 (High), workload Build
+idle gate: active
+  [x] busy 0.99 >= 0.1
+  [ ] foreground thread 0.00 >= 0.5
+  [ ] g 0.00 >= 0.15: missing
+  [ ] Memory S 0.00 > 0
+workload rule: Build: compiler/linker trees hold 0.99 of CPU time >= 0.5 [P]
+resources:
+  CPU (all cores): raw 1.000, S~ 1.000, on (up 89, down 0), coverage 0.80, onsets 2
+    u = 0.990; ramp 0.8..0.97 [PAL] -> 1.000
+    u_core = 0.990; ramp 0.9..0.98 [P] -> 1.000
+    q [u >= .7] = 3.000; ramp 2..10 [PAL] -> 0.125
+    missing: SDK
+  CPU (single thread): raw 0.000, S~ 0.000, off (up 0, down 151), coverage 1.00, onsets 1, suppressed
+    t = 0.990; ramp 0.85..0.97 [P] -> 0.000
+    note: top thread 0 of cl.exe (k = 1, w = 1)
+  Memory: raw 0.000, S~ 0.000, off (up 0, down 151), coverage 0.90, onsets 0
+    1 - a = 0.500; ramp 0.9..0.95 [PAL] -> 0.000
+    h (pages input/s) = 1.000; ramp 250..2500 [P] -> 0.000
+    missing: compression
+  Commit charge: raw 0.000, S~ 0.000, off (up 0, down 151), coverage 0.90, onsets 0
+    c = 0.600; ramp 0.9..0.98 [PAL] -> 0.000
+    missing: GPU Total Committed
+  Memory bandwidth: raw 0.000, S~ 0.000, off (up 0, down 0), coverage 0.80, onsets 0
+    missing: dGPU utilisation
+  GPU 0: raw -, S~ -, off (up 0, down 0), coverage 0.00, onsets 0
+    g = max(overall, 3D, Compute) = -; ramp 0.85..0.97 [MS] -> -
+    rb = GPU busy / F = -; ramp 0.8..0.95 [P] -> -
+    missing: utilisation, ADLX
+  VRAM 0: raw 0.000, S~ 0.000, off (up 0, down 151), coverage 0.37, onsets 0
+    v [spill] = -; ramp 0.9..0.98 [P] -> -
+    s [spill] = 0.000; ramp 0.02..0.1 [P] -> 0.000
+    note: spill: s >= 0.02 false, host buffers of a CPU/GPU split false, evictions rising unknown, stutter with non-local growth false
+    missing: local
+  Disk 0: raw -, S~ -, off (up 0, down 0), coverage 0.20, onsets 0
+    L [Q >= 1] (ms) = -; ramp 2..10 [MS] -> -
+    throughput / C_obs = -; ramp 0.8..0.95 [P] -> -
+    missing: latency, busy, queue
+  Disk 1: raw -, S~ -, off (up 0, down 0), coverage 0.20, onsets 0
+    b [Q >= 1] = -; ramp 0.8..0.97 [PAL] -> -
+    L [Q > 1] (ms) = -; ramp 15..35 [G] -> -
+    missing: latency, busy, queue
+  Network 0: raw -, S~ -, off (up 0, down 0), coverage 0.00, onsets 0
+    u_net = -; ramp 0.7..0.95 [P] -> -
+    missing: throughput, capacity, errors
+  Network 1: raw -, S~ -, off (up 0, down 0), coverage 0.00, onsets 0
+    u_net = -; ramp 0.7..0.95 [P] -> -
+    missing: throughput, capacity, errors
+frames: none; F - ms, T - ms, n -, G - ms, C - ms, H -; quantised false, vsync false, app false, quantised-limited -
+confidence: coverage 0.80, margin 1.00, f 1.0, cap - -> 0.80
+tags: -
+top processes on CPU (all cores): cl.exe 3 %, cl.exe 3 %, cl.exe 3 %, cl.exe 3 %, cl.exe 3 %, cl.exe 3 %, cl.exe 3 %, cl.exe 3 %; other 73 %
+missing sources: none
+stored record: Limited, dominant CPU (all cores), workload Build, confidence 80 %

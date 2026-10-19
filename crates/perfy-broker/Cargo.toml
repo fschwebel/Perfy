@@ -1,0 +1,50 @@
+[package]
+name = "perfy-broker"
+description = "Perfy optional LocalSystem broker hosting the Ryzen Master and PawnIO helpers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# The installer's custom-action DLL (M3b, architecture.md §7.4): it lives in this package because the broker is
+# the crate where `unsafe` (the `#[unsafe(no_mangle)]` exports) and vendor FFI are allowed and whose dependency
+# graph is windows-sys only; it shares no code with the broker binaries.
+[lib]
+name = "perfy_setup"
+path = "src/setup/lib.rs"
+crate-type = ["cdylib"]
+test = true
+doctest = false
+
+[[bin]]
+name = "perfy-broker"
+path = "src/main.rs"
+
+# M0b.5 Ryzen Master capability probe (SG1-F01): the helper sequence of the design, run once as SYSTEM from
+# a staged task. Same crate, so that it uses the same shim and allow-lists as the M4b helper.
+# The MSI table lint of `cargo xtask msi` (development tool, not shipped).
+[[bin]]
+name = "perfy-msi-lint"
+path = "src/msi_lint/main.rs"
+
+[[bin]]
+name = "rm_probe"
+path = "src/rm_probe.rs"
+
+[features]
+# Ryzen Master Monitoring SDK shim (docs/design/security-architecture.md section 4). Off by default: the
+# default build and the per-commit gate need no SDK. With it on, build.rs compiles shim/*.cpp against the
+# headers under PERFY_RMSDK_DIR (development build input only). Never build with --all-features.
+rmsdk = ["dep:cc"]
+
+[dependencies]
+perfy-model = { path = "../perfy-model" }
+perfy-win = { path = "../perfy-win" }
+perfy-wire = { path = "../perfy-wire" }
+
+[build-dependencies]
+# Only with feature `rmsdk`; the version already certified for libsqlite3-sys (trusted publisher cc-rs).
+cc = { version = "=1.4.7", optional = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,484 @@
+//! Efficiency statistics (storage.md §9): bytes per sample per tier, MB per day, totals and a one-year
+//! projection, as shown by `doctor`, Diagnostics and the About page.
+//!
+//! Bytes are blob bytes (envelope included), not SQLite pages; the file size and its free pages are given
+//! separately. A raw sample is one slot of a stored chunk (one series at one tick of its group, valid or
+//! not); series without a chunk in a block (all samples invalid) cost nothing and count no samples. A
+//! rollup sample is one bucket (1440 per L1 day, 24 per L2 day). The one-year projection assumes the
+//! retention of storage.md §10 (30 days raw, 365 days of L1 and L2) at the current per-day averages, and
+//! scales the blob bytes by the current ratio of file bytes to blob bytes for the file estimate.
+//!
+//! Process data (M1b.20): the sealed process blobs count their stored rows (one process at one tick); a day of
+//! data costs its raw and process blob bytes together (the target of 100 MB per day includes processes), and
+//! process blobs are kept 30 days like raw data.
+
+use crate::rollup::{DAY_US, Level};
+use rusqlite::Connection;
+
+/// Targets of storage.md §9.
+pub const TARGET_RAW_BYTES_PER_SAMPLE: f64 = 1.0;
+pub const TARGET_MB_PER_DAY: f64 = 100.0;
+pub const TARGET_GB_PER_YEAR: f64 = 5.0;
+
+/// Rows, blob bytes and samples of one kind of row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TierStats {
+    pub rows: u64,
+    pub bytes: u64,
+    /// Raw: sample slots of the chunks (or ticks); rollups: buckets.
+    pub samples: u64,
+    /// Distinct UTC days with rows.
+    pub days: u64,
+}
+
+impl TierStats {
+    pub fn bytes_per_sample(&self) -> Option<f64> {
+        (self.samples > 0).then(|| self.bytes as f64 / self.samples as f64)
+    }
+
+    /// Blob bytes per day with rows.
+    pub fn bytes_per_day(&self) -> Option<f64> {
+        (self.days > 0).then(|| self.bytes as f64 / self.days as f64)
+    }
+}
+
+/// The efficiency of the store.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Efficiency {
+    /// Sealed chunks; `samples` = sample slots.
+    pub raw_chunks: TierStats,
+    /// Valid samples in the sealed chunks.
+    pub raw_valid_samples: u64,
+    /// Ticks rows; `samples` = ticks.
+    pub raw_ticks: TierStats,
+    /// Stage rows (crash recovery only); `samples` is not counted.
+    pub stage: TierStats,
+    /// Sealed process blobs; `samples` = process rows, `days` = UTC days with blobs.
+    pub proc_blocks: TierStats,
+    /// Rows of `proc_instance` and `proc_image`.
+    pub proc_instances: u64,
+    pub proc_images: u64,
+    pub l1: TierStats,
+    pub l2: TierStats,
+    /// `page_count × page_size`.
+    pub file_bytes: u64,
+    /// Free pages × page size (returned by the incremental vacuum).
+    pub free_bytes: u64,
+}
+
+impl Efficiency {
+    /// Raw bytes (chunks and ticks) per raw sample slot.
+    pub fn raw_bytes_per_sample(&self) -> Option<f64> {
+        (self.raw_chunks.samples > 0).then(|| {
+            (self.raw_chunks.bytes + self.raw_ticks.bytes) as f64 / self.raw_chunks.samples as f64
+        })
+    }
+
+    /// Raw megabytes (10^6 bytes) per day with raw data.
+    pub fn raw_mb_per_day(&self) -> Option<f64> {
+        (self.raw_ticks.days > 0).then(|| {
+            (self.raw_chunks.bytes + self.raw_ticks.bytes) as f64 / self.raw_ticks.days as f64 / 1e6
+        })
+    }
+
+    /// Process blob bytes per stored process row.
+    pub fn bytes_per_process_row(&self) -> Option<f64> {
+        self.proc_blocks.bytes_per_sample()
+    }
+
+    /// Process blob megabytes (10^6 bytes) per day with process data.
+    pub fn proc_mb_per_day(&self) -> Option<f64> {
+        self.proc_blocks.bytes_per_day().map(|b| b / 1e6)
+    }
+
+    /// Raw and process megabytes per day: the day's total that the 100 MB target bounds.
+    pub fn day_mb(&self) -> Option<f64> {
+        match (self.raw_mb_per_day(), self.proc_mb_per_day()) {
+            (None, None) => None,
+            (raw, procs) => Some(raw.unwrap_or(0.0) + procs.unwrap_or(0.0)),
+        }
+    }
+
+    /// Every blob byte in the database.
+    pub fn blob_bytes(&self) -> u64 {
+        self.raw_chunks.bytes
+            + self.raw_ticks.bytes
+            + self.stage.bytes
+            + self.proc_blocks.bytes
+            + self.l1.bytes
+            + self.l2.bytes
+    }
+
+    /// Blob bytes after one year at the current per-day averages: 30 days of raw and process data, 365 days
+    /// of L1 and L2 rollups.
+    pub fn projected_year_blob_bytes(&self) -> Option<f64> {
+        let day = self.day_mb()? * 1e6;
+        let l1 = self.l1.bytes_per_day().unwrap_or(0.0);
+        let l2 = self.l2.bytes_per_day().unwrap_or(0.0);
+        Some(30.0 * day + 365.0 * (l1 + l2))
+    }
+
+    /// The projected file size: the blob projection scaled by the current file-to-blob ratio.
+    pub fn projected_year_file_bytes(&self) -> Option<f64> {
+        let blobs = self.blob_bytes();
+        let projection = self.projected_year_blob_bytes()?;
+        (blobs > 0).then(|| {
+            projection * (self.file_bytes.saturating_sub(self.free_bytes)) as f64 / blobs as f64
+        })
+    }
+
+    /// Each target of storage.md §9 with whether the current data meets it (`None`: no data yet).
+    pub fn targets(&self) -> [(&'static str, Option<bool>); 3] {
+        [
+            (
+                "raw bytes per sample <= 1.0",
+                self.raw_bytes_per_sample()
+                    .map(|b| b <= TARGET_RAW_BYTES_PER_SAMPLE),
+            ),
+            (
+                "raw and process MB per day <= 100",
+                self.day_mb().map(|mb| mb <= TARGET_MB_PER_DAY),
+            ),
+            (
+                "projected GB after one year <= 5",
+                self.projected_year_file_bytes()
+                    .map(|b| b / 1e9 <= TARGET_GB_PER_YEAR),
+            ),
+        ]
+    }
+}
+
+fn u(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+fn tier(conn: &Connection, sql: &str) -> rusqlite::Result<TierStats> {
+    conn.query_row(sql, [], |r| {
+        Ok(TierStats {
+            rows: u(r.get(0)?),
+            bytes: u(r.get(1)?),
+            samples: u(r.get(2)?),
+            days: u(r.get(3)?),
+        })
+    })
+}
+
+/// Reads the statistics (a few aggregate queries; no blob is decoded).
+pub fn efficiency(conn: &Connection) -> rusqlite::Result<Efficiency> {
+    let day = DAY_US;
+    let raw_chunks = tier(
+        conn,
+        &format!(
+            "SELECT count(*), coalesce(sum(length(c.data)), 0), coalesce(sum(t.tick_count), 0), \
+             count(DISTINCT c.block_start - (c.block_start % {day})) FROM raw_chunk c \
+             JOIN series s ON s.id = c.series LEFT JOIN raw_ticks t \
+             ON t.sample_group = s.sample_group AND t.block_start = c.block_start"
+        ),
+    )?;
+    let raw_valid_samples = u(conn.query_row(
+        "SELECT coalesce(sum(valid_count), 0) FROM raw_chunk",
+        [],
+        |r| r.get(0),
+    )?);
+    let raw_ticks = tier(
+        conn,
+        &format!(
+            "SELECT count(*), coalesce(sum(length(data)), 0), coalesce(sum(tick_count), 0), \
+             count(DISTINCT block_start - (block_start % {day})) FROM raw_ticks"
+        ),
+    )?;
+    let stage = tier(
+        conn,
+        &format!(
+            "SELECT count(*), coalesce(sum(length(data)), 0), 0, \
+             count(DISTINCT t0 - (t0 % {day})) FROM stage"
+        ),
+    )?;
+    let proc_blocks = tier(
+        conn,
+        &format!(
+            "SELECT count(*), coalesce(sum(length(data)), 0), coalesce(sum(row_count), 0), \
+             count(DISTINCT block_start - (block_start % {day})) FROM proc_block"
+        ),
+    )?;
+    let count = |table: &str| {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map(u)
+    };
+    let level = |l: Level| {
+        tier(
+            conn,
+            &format!(
+                "SELECT count(*), coalesce(sum(length(data)), 0), count(*) * {}, count(DISTINCT day) \
+                 FROM rollup WHERE level = {}",
+                l.rows(),
+                l.seconds()
+            ),
+        )
+    };
+    let pragma = |name: &str| {
+        conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0))
+            .map(u)
+    };
+    let page_size = pragma("page_size")?;
+    Ok(Efficiency {
+        raw_chunks,
+        raw_valid_samples,
+        raw_ticks,
+        stage,
+        proc_blocks,
+        proc_instances: count("proc_instance")?,
+        proc_images: count("proc_image")?,
+        l1: level(Level::L1)?,
+        l2: level(Level::L2)?,
+        file_bytes: pragma("page_count")? * page_size,
+        free_bytes: pragma("freelist_count")? * page_size,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::decode_chunk;
+    use crate::jobs::JobPolicy;
+    use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, frame, ts};
+    use crate::writer::StagePolicy;
+    use perfy_model::frame::{GroupId, SampleFlags};
+    use perfy_testkit::{Rng, TestDir};
+
+    #[test]
+    fn an_empty_store_has_no_ratios() {
+        let dir = TestDir::new("stats-empty");
+        let conn =
+            crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadWrite).expect("open");
+        let e = efficiency(&conn).expect("stats");
+        assert_eq!(e.blob_bytes(), 0);
+        assert!(e.file_bytes > 0);
+        assert_eq!(e.raw_bytes_per_sample(), None);
+        assert_eq!(e.projected_year_file_bytes(), None);
+        assert_eq!(e.targets().map(|t| t.1), [None, None, None]);
+    }
+
+    /// Two days of a ±3 LSB random walk at 1 Hz on two series (one of them invalid half of the time),
+    /// rolled up and compacted: the statistics equal the counts and sizes of the stored rows.
+    #[test]
+    fn statistics_match_the_stored_rows() {
+        let dir = TestDir::new("stats-rows");
+        let policy = StagePolicy {
+            interval_us: HOUR,
+            ..StagePolicy::default()
+        };
+        let (mut w, series) = fixture(dir.path(), policy);
+        let (a, b) = (series[&GroupId(1)][0], series[&GroupId(1)][1]);
+        let mut rng = Rng::new(9);
+        let (mut x, mut y) = (0i64, 0i64);
+        for i in 0..2 * DAY / SECOND {
+            x += rng.range_i64(-3, 3);
+            y += rng.range_i64(-3, 3);
+            let valid_b = (i / 3600) % 2 == 0;
+            let f = frame(
+                GroupId(1),
+                BASE + i * SECOND,
+                &[
+                    (a, Some(x as f64), SampleFlags::NONE),
+                    (b, valid_b.then_some(y as f64), SampleFlags::NONE),
+                ],
+            );
+            w.accept(&f).expect("accept");
+        }
+        let report = w
+            .run_daily(ts(BASE + 2 * DAY + 3600 * SECOND), &JobPolicy::default())
+            .expect("daily job");
+        assert_eq!(report.compact.group_days, 2);
+        let conn = w.connection();
+        let e = efficiency(conn).expect("stats");
+        // Recount from the rows themselves.
+        let chunks: Vec<Vec<u8>> = conn
+            .prepare("SELECT data FROM raw_chunk")
+            .expect("prepare")
+            .query_map([], |r| r.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        let slots: u64 = chunks
+            .iter()
+            .map(|c| decode_chunk(c).expect("chunk").len() as u64)
+            .sum();
+        let valid: u64 = chunks
+            .iter()
+            .map(|c| {
+                decode_chunk(c)
+                    .expect("chunk")
+                    .iter()
+                    .filter(|s| s.usable().is_some())
+                    .count() as u64
+            })
+            .sum();
+        let bytes: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+        assert_eq!(
+            e.raw_chunks,
+            TierStats {
+                rows: 4,
+                bytes,
+                samples: slots,
+                days: 2
+            }
+        );
+        assert_eq!(slots, 2 * 2 * 86_400, "two series, two compacted days");
+        assert_eq!(e.raw_valid_samples, valid);
+        assert_eq!(valid, 2 * 86_400 + 86_400);
+        assert_eq!(
+            (e.raw_ticks.rows, e.raw_ticks.samples, e.raw_ticks.days),
+            (2, 2 * 86_400, 2)
+        );
+        assert_eq!((e.l1.rows, e.l1.samples, e.l1.days), (4, 4 * 1440, 2));
+        assert_eq!((e.l2.rows, e.l2.samples, e.l2.days), (4, 4 * 24, 2));
+        let raw = (e.raw_chunks.bytes + e.raw_ticks.bytes) as f64;
+        assert_eq!(e.raw_bytes_per_sample(), Some(raw / slots as f64));
+        assert_eq!(e.raw_mb_per_day(), Some(raw / 2.0 / 1e6));
+        let year = 30.0 * raw / 2.0 + 365.0 * (e.l1.bytes as f64 / 2.0 + e.l2.bytes as f64 / 2.0);
+        assert_eq!(e.projected_year_blob_bytes(), Some(year));
+        assert!(e.file_bytes > e.blob_bytes());
+        // A ±3 LSB random walk stays below the raw target of 1 byte per sample.
+        assert!(
+            e.raw_bytes_per_sample().is_some_and(|b| b < 1.0),
+            "{:?}",
+            e.raw_bytes_per_sample()
+        );
+        assert_eq!(e.targets()[0].1, Some(true));
+    }
+
+    /// Process rows of a busy machine: 24 rows per second out of 40 instances (a few new ones each
+    /// minute), CPU time in clock ticks, slowly moving memory, sparse I/O.
+    pub(crate) fn busy_section(
+        rng: &mut Rng,
+        tick: i64,
+        memory: &mut [u64],
+    ) -> perfy_model::process::ProcessSection {
+        use perfy_model::process::{GpuUse, OtherBucket, ProcessRow, ProcessSection, ProcessTick};
+        let generation = tick / (60 * SECOND);
+        let mut pids: Vec<u64> = (0..40u64).collect();
+        for i in (1..pids.len()).rev() {
+            pids.swap(i, rng.below(i as u64 + 1) as usize);
+        }
+        pids.truncate(24);
+        pids.sort_unstable();
+        let rows = pids
+            .into_iter()
+            .map(|k| {
+                let slot = &mut memory[k as usize];
+                if rng.chance(0.2) {
+                    *slot = slot.saturating_add_signed(rng.range_i64(-64, 64) * 4096);
+                }
+                // Five of the forty are short-lived: a new instance every minute.
+                let create_time = if k < 5 {
+                    generation * 100 + k as i64
+                } else {
+                    k as i64
+                };
+                ProcessRow {
+                    pid: 1000 + k,
+                    create_time,
+                    parent_pid: 4,
+                    image: std::sync::Arc::from(format!("app{}.exe", k % 25)),
+                    cpu_time: Some(rng.range_i64(0, 64) * 156_250),
+                    working_set: *slot + (8 << 20),
+                    private_bytes: *slot,
+                    io_read_bytes: Some(if rng.chance(0.1) {
+                        rng.range_i64(0, 1 << 20) as u64
+                    } else {
+                        0
+                    }),
+                    io_write_bytes: Some(if rng.chance(0.05) { 4096 } else { 0 }),
+                    threads: 10,
+                    max_thread_busy: None,
+                    busiest_thread_id: None,
+                    saturated_threads: 0,
+                    // GPU engine use (M8.13): a game-like process with a noisy 3D load, a video decode
+                    // in a browser-like process, a compositor-like process with a little 3D, zero for the
+                    // rest; values come from PDH at 0.1 % resolution.
+                    gpu: Some(match k {
+                        5 => GpuUse {
+                            util_3d: 0.55 + rng.range_i64(0, 100) as f64 / 1000.0,
+                            ..GpuUse::default()
+                        },
+                        6 => GpuUse {
+                            util_video_codec: 0.04 + rng.range_i64(0, 20) as f64 / 1000.0,
+                            ..GpuUse::default()
+                        },
+                        7 => GpuUse {
+                            util_3d: rng.range_i64(0, 30) as f64 / 1000.0,
+                            ..GpuUse::default()
+                        },
+                        _ => GpuUse::default(),
+                    }),
+                    session: None,
+                    in_run: false,
+                }
+            })
+            .collect::<Vec<ProcessRow>>();
+        // The game-like process is the foreground whenever it has a row.
+        let foreground = rows.iter().find(|r| r.pid == 1005).map(ProcessRow::key);
+        ProcessSection {
+            group: GroupId(1),
+            tick: ts(tick),
+            activity: perfy_model::process::Activity::Unknown,
+            data: ProcessTick {
+                rows,
+                other: OtherBucket {
+                    processes: 380,
+                    cpu_time: rng.range_i64(0, 200) * 156_250,
+                    private_bytes: 6 << 30,
+                    io_bytes: rng.range_i64(0, 1 << 16) as u64,
+                },
+                foreground,
+            },
+        }
+    }
+
+    /// Four hours of process rows, sealed: the statistics count the stored rows and their bytes.
+    #[test]
+    fn process_rows_are_counted_with_their_bytes() {
+        let dir = TestDir::new("stats-procs");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let a = series[&GroupId(1)][0];
+        let mut rng = Rng::new(17);
+        let mut memory: Vec<u64> = (0..40).map(|k| (20 + 30 * k) << 20).collect();
+        let ticks = 4 * HOUR / SECOND;
+        for i in 0..ticks {
+            let tick = BASE + i * SECOND;
+            let section = busy_section(&mut rng, tick, &mut memory);
+            let f = frame(GroupId(1), tick, &[(a, Some(1.0), SampleFlags::NONE)]);
+            assert!(w.accept_with_processes(&f, Some(&section)).expect("accept"));
+        }
+        w.seal_due(ts(BASE + DAY)).expect("seal");
+        let e = efficiency(w.connection()).expect("stats");
+        let bytes: i64 = w
+            .connection()
+            .query_row("SELECT sum(length(data)) FROM proc_block", [], |r| r.get(0))
+            .expect("bytes");
+        assert_eq!(
+            e.proc_blocks,
+            TierStats {
+                rows: 1,
+                bytes: bytes as u64,
+                samples: 24 * ticks as u64,
+                days: 1
+            }
+        );
+        assert_eq!(e.proc_images, 25);
+        assert_eq!(e.proc_instances, 35 + 5 * 240);
+        let per_row = e.bytes_per_process_row().expect("rows");
+        println!(
+            "process rows: {per_row:.2} B per row, {:.1} MB per day at 24 rows per second",
+            per_row * 24.0 * 86_400.0 / 1e6
+        );
+        assert!(per_row < 6.0, "{per_row} B per row");
+        assert!(
+            e.day_mb()
+                .is_some_and(|mb| mb > e.raw_mb_per_day().unwrap_or(0.0))
+        );
+    }
+}

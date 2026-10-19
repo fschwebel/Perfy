@@ -1,0 +1,1281 @@
+//! History (docs/design/ui.md §3.2): stacked egui_plot charts with linked time axes and cursor over a range preset
+//! (15 min to all), from `QuerySeries` M4 envelopes: a min/max band where a column aggregates several samples, the
+//! last value of each column as the line, and shaded gaps labelled with their cause. Every chart also carries a text
+//! summary (last, min, max) per series and one line counting its gaps per cause, because AccessKit does not expose
+//! plot contents (ui.md §6). The series picker (`picker`, UIR-31) searches every catalogue series by section (CPU,
+//! GPU, board and fans, cooler, frame timing, ...) with its display unit and adds the checked ones to a new or an
+//! existing chart; the default charts add the CPU and GPU temperatures and the frame rate when those series exist,
+//! each quantity from one source (`defaults`, UIR-21).
+//!
+//! Modules (ui-review-2026-10-06.md §6): this one holds the page state and the page layout; `range` the page range,
+//! its presets and the range bar; `navigator` the strip of the retained span under it; `query` the request and its
+//! answer, `chart` one plot, `gaps` the gaps drawn by cause, `axis` the time and value axes, `legend` the series
+//! names, gap causes and summaries, `cpu` the CPU chart of section 3.1, and `defaults` what the default charts
+//! take.
+
+mod axis;
+mod chart;
+mod compose;
+mod cpu;
+mod defaults;
+mod gaps;
+mod legend;
+mod limiters;
+mod navigator;
+mod picker;
+mod power;
+mod query;
+mod range;
+mod readout;
+mod views;
+
+pub use axis::{temperature_bounds, time_spacer, time_ticks, value_spacer};
+pub use chart::plot_id;
+pub use compose::{Chart, ChartSize};
+pub use defaults::DEFAULT_CHARTS;
+pub use legend::{
+    LegendAction, LegendRow, RowValues, at_cursor, gap_label, in_sentence, row_values, summary,
+};
+pub use navigator::NAV_PX;
+pub use power::{MAX_COLUMNS as POWER_COLUMNS, TITLE as POWER_TITLE};
+pub use query::{FIT_PX, QUERY_PX};
+pub use range::{
+    BACK_DEPTH, CUSTOM_HINT, CUSTOM_PATTERN, PageRange, RangePreset, ViewChange, WHEEL_SETTLE,
+    custom_range, custom_text, live_interval_us, parse_custom,
+};
+pub use readout::{NO_CURSOR, WHAT_LIMITED};
+pub use views::{VIEWS, names as view_names};
+
+use crate::ui::app::App;
+use crate::ui::model::{Connection, Model, SeriesInfo};
+use crate::ui::source::SourceError;
+use crate::ui::widgets;
+use eframe::egui;
+use perfy_model::identity::SeriesId;
+use perfy_model::time::Timestamp;
+use perfy_wire::ui::{SeriesEnvelope, Tier};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The data of one answered query: one chart's series over the queried range.
+#[derive(Debug, Clone)]
+pub struct HistoryData {
+    /// The id of the query this answers. A new answer has a new id, so a chart keeps what it derives from an
+    /// answer (bands, segments, heat strip) under it and derives it again only for a new answer (UIR-38).
+    pub request: u64,
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub px: u16,
+    pub tier: Tier,
+    pub envelopes: BTreeMap<SeriesId, SeriesEnvelope>,
+}
+
+/// The History page's state.
+#[derive(Debug, Clone)]
+pub struct HistoryState {
+    /// The preset, the page range while no span is chosen.
+    pub range: RangePreset,
+    /// A span chosen on a chart (UIR-15): it replaces the preset until a preset is chosen again.
+    view: Option<(Timestamp, Timestamp)>,
+    /// Previous page ranges, the latest last, at most [`BACK_DEPTH`].
+    back: Vec<PageRange>,
+    /// While wheel steps arrive: the egui time after which the page queries the range they reached.
+    wheel_until: Option<f64>,
+    /// The page range ends at the clock and moves with it (UIR-27, UIR-D20).
+    follow: bool,
+    /// While following: the clock reading at which the charts are queried again.
+    live_due: Option<Timestamp>,
+    /// The latest round was sent because following live data was due, not because the range changed.
+    live_refresh: bool,
+    /// How many times "Refresh" or F5 asked for the charts again (`query::Round::refresh`).
+    refresh: u64,
+    /// While "Custom" is open: the texts of its "From" and "To" fields (UIR-27).
+    custom: Option<(String, String)>,
+    /// Why the custom range was refused, until it is accepted or closed.
+    custom_error: Option<String>,
+    /// The navigator's queries and answer (UIR-27).
+    nav: navigator::Navigator,
+    /// The charts, in page order (UIR-30).
+    pub charts: Vec<Chart>,
+    /// The series picker (UIR-31).
+    picker: picker::Picker,
+    /// The cursor of the charts, shared by all of them (UIR-14): the time under the pointer on any chart, else the
+    /// second the readout holds (`cursor_held`, LD-11); `None` before any.
+    pub cursor_x: Option<Timestamp>,
+    /// Whether `cursor_x` stays while no chart is under the pointer: placed by a link from Bottlenecks, or left by
+    /// the pointer (LD-11); drawn on every plot.
+    cursor_pinned: bool,
+    /// The latest second the cursor was on, kept while the pointer is away so that the readout's button can be
+    /// reached (`readout`).
+    cursor_held: Option<Timestamp>,
+    /// Series hidden through the legend tables (UIR-14).
+    hidden: BTreeSet<SeriesId>,
+    /// The range, width and kind of the latest round of queries (one query per chart, UIR-04).
+    round: Option<query::Round>,
+    /// The requests awaiting their answer: request id, the chart's series and the round.
+    pending: BTreeMap<u64, (Vec<SeriesId>, query::Round)>,
+    /// The latest answer per chart, keyed by the chart's series, with the round it answers.
+    answers: BTreeMap<Vec<SeriesId>, (query::Round, Result<HistoryData, SourceError>)>,
+    /// The range to query next: the narrowed range of "All" (and whether it is another fitting pass), or the same
+    /// range at a new width.
+    narrow: Option<(Timestamp, Timestamp, bool)>,
+    /// The plot width in pixels, measured at each frame.
+    px: u16,
+    /// Once no query is pending: answered, or the first error of a chart (`App::history_answered`).
+    pub data: Option<Result<(), SourceError>>,
+    /// A new round of queries must be sent (range changed, refresh).
+    dirty: bool,
+    defaults_set: bool,
+    /// The option of the View row chosen in this session or recognised from the charts (`views`); `None`: custom.
+    chosen_view: Option<usize>,
+    /// The series of the charts when the view was chosen or recognised: the view holds while they are unchanged.
+    view_snapshot: Vec<Vec<SeriesId>>,
+    /// The list of charts last examined for a view, so that a custom layout is examined once.
+    view_checked: Option<Vec<Vec<SeriesId>>>,
+    /// The limiter shares in words of the first view, from the Timeline (`limiters`, H2-18).
+    limiters: limiters::Limiters,
+    /// The Power (estimated) section's query and answer (DEC-144).
+    pub(crate) power: power::PowerView,
+}
+
+impl Default for HistoryState {
+    fn default() -> Self {
+        HistoryState {
+            range: RangePreset::Min15,
+            view: None,
+            back: Vec::new(),
+            wheel_until: None,
+            follow: RangePreset::Min15.follows(),
+            live_due: None,
+            live_refresh: false,
+            refresh: 0,
+            custom: None,
+            custom_error: None,
+            nav: navigator::Navigator::default(),
+            charts: Vec::new(),
+            picker: picker::Picker::default(),
+            cursor_x: None,
+            cursor_pinned: false,
+            cursor_held: None,
+            hidden: BTreeSet::new(),
+            round: None,
+            pending: BTreeMap::new(),
+            answers: BTreeMap::new(),
+            narrow: None,
+            px: QUERY_PX,
+            data: None,
+            dirty: true,
+            defaults_set: false,
+            chosen_view: None,
+            view_snapshot: Vec::new(),
+            view_checked: None,
+            limiters: limiters::Limiters::default(),
+            power: power::PowerView::default(),
+        }
+    }
+}
+
+/// Half of the range "Show in Measurements" shows around a second, in seconds.
+pub const AROUND_S: i64 = 300;
+
+/// Most charts on the page.
+pub const MAX_CHARTS: usize = 10;
+
+/// Above this width, in points, the legend table stands to the right of its chart (UIR-14).
+const TABLE_RIGHT_ABOVE: f32 = 1500.0;
+
+/// The width kept for a legend table on the right of its chart, at least (BC-305: the table measured about 575
+/// points with the gallery's network series, more with values at the cursor; a wider table is measured and kept).
+const TABLE_WIDTH: f32 = 640.0;
+
+/// The narrowest a chart is drawn beside its legend table; below it the table goes under the chart.
+const CHART_BESIDE_MIN: f32 = 760.0;
+
+/// Whether the legend table of a chart stands to the right of the chart in `available` points, with `gap` points
+/// between them and `table` points kept for the table.
+pub fn table_beside(available: f32, gap: f32, table: f32) -> bool {
+    available > TABLE_RIGHT_ABOVE && available - table - gap >= CHART_BESIDE_MIN
+}
+
+impl HistoryState {
+    /// A fresh state showing `range`.
+    pub fn with_range(range: RangePreset) -> HistoryState {
+        HistoryState {
+            range,
+            follow: range.follows(),
+            ..HistoryState::default()
+        }
+    }
+
+    /// The span chosen on the page, if any.
+    pub fn span(&self) -> Option<(Timestamp, Timestamp)> {
+        self.view
+    }
+
+    /// Shows the 10 minutes around the second `at` (not after `now`), with the cursor on it: the link from
+    /// Bottlenecks' Explain panel (N25). `time` is the egui time.
+    pub fn show_second(&mut self, at: Timestamp, now: Timestamp, time: f64) {
+        let around = AROUND_S.saturating_mul(1_000_000);
+        let at =
+            Timestamp::from_micros(at.micros().div_euclid(1_000_000).saturating_mul(1_000_000));
+        let from = Timestamp::from_micros(at.micros().saturating_sub(around));
+        let after = Timestamp::from_micros(at.micros().saturating_add(1_000_000));
+        let to = Timestamp::from_micros(at.micros().saturating_add(around))
+            .min(now)
+            .max(after);
+        self.apply_view(ViewChange::Select { from, to }, time);
+        self.cursor_x = Some(at);
+        self.cursor_pinned = true;
+        self.cursor_held = Some(at);
+    }
+
+    /// Applies a click in the legend table of `chart`: a click shows or hides a series, Ctrl + click shows it
+    /// alone among the chart's series.
+    pub fn legend_click(&mut self, action: legend::LegendAction, chart: &[SeriesId]) {
+        match action {
+            legend::LegendAction::Toggle(id) => {
+                if !self.hidden.remove(&id) {
+                    self.hidden.insert(id);
+                }
+            }
+            legend::LegendAction::Isolate(id) => {
+                for other in chart {
+                    if *other == id {
+                        self.hidden.remove(other);
+                    } else {
+                        self.hidden.insert(*other);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a series is hidden through a legend table.
+    pub fn is_hidden(&self, id: SeriesId) -> bool {
+        self.hidden.contains(&id)
+    }
+
+    fn set_defaults(&mut self, model: &Model) {
+        if self.defaults_set || model.series.is_empty() {
+            return;
+        }
+        self.defaults_set = true;
+        // One source per quantity (UIR-21): the one Now shows; and the limits of PPT, TDC, EDC and Tctl (UIR-22).
+        self.charts.extend(views::charts(model, 0));
+        self.chosen_view = Some(0);
+        self.view_snapshot = self.charts.iter().map(|c| c.series.clone()).collect();
+        self.view_checked = None;
+        self.dirty = true;
+    }
+
+    /// Shows `charts` instead of the default charts (UIR-37: the shell resolves the charts stored by series key
+    /// against the catalogue); "Restore default charts" still brings the defaults back. An empty list keeps the
+    /// default charts (BC-325, LUI-15): a stored empty list is no choice of the user's (a window closed while the
+    /// catalogue was empty stored one), and removing the last chart in this session does not go through here.
+    pub(crate) fn restore_charts(&mut self, charts: Vec<Vec<SeriesId>>) {
+        if charts.is_empty() {
+            return;
+        }
+        // Stored charts keep their series; a default chart's title follows from them (`Chart::title`).
+        self.charts = charts.into_iter().map(Chart::of).collect();
+        self.defaults_set = true;
+        self.dirty = true;
+        // The View row recognises the layout once the catalogue is there.
+        self.chosen_view = None;
+        self.view_checked = None;
+    }
+}
+
+pub fn show(ui: &mut egui::Ui, app: &mut App) {
+    app.history.set_defaults(&app.model);
+    ui.heading("Measurements");
+    // Without a chart the range has nothing to act on (LUI-15): the bar is shown disabled, with the reason.
+    let charted = !app.history.charts.is_empty();
+    ui.add_enabled_ui(charted, |ui| range::bar(ui, app, charted))
+        .response
+        .on_disabled_hover_text("The range applies to the charts: add a chart first");
+    range::custom_row(ui, app);
+    views::row(ui, app);
+    navigator::request(app);
+    picker::opener(ui, app);
+    picker::show(ui, app);
+    if let Some(wait) = app.history.settle(ui.input(|i| i.time)) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+    }
+    query::request(
+        app,
+        query::plot_px(
+            chart_width(ui.available_width()),
+            ui.ctx().pixels_per_point(),
+        ),
+    );
+    picker::request(app);
+    ui.add_space(6.0);
+    let profile = app.profile.clone();
+    // The range line follows the first chart that has data.
+    let shown = app
+        .history
+        .charts
+        .iter()
+        .filter_map(|c| app.history.answer(&c.series))
+        .find_map(|a| a.as_ref().ok());
+    let first_error = app
+        .history
+        .charts
+        .iter()
+        .filter_map(|c| app.history.answer(&c.series))
+        .find_map(|a| a.as_ref().err());
+    match (shown, first_error) {
+        (None, None) => {
+            if page_state(ui, app) {
+                app.history.defaults_set = false;
+                app.history.set_defaults(&app.model);
+            }
+        }
+        (None, Some(e)) => {
+            widgets::named_value(
+                ui,
+                "Measurements error",
+                &e.page_text("The measurements could not be loaded"),
+                false,
+            );
+        }
+        (Some(data), _) => {
+            // The page range: a chosen span at once, a preset as answered, ending at the clock while it follows
+            // live data; "updating" until the charts show it.
+            let now = app.range_end();
+            let (from, to) = app.history.shown(now, (data.from, data.to));
+            range::line(
+                ui,
+                &profile,
+                (from, to),
+                data.tier,
+                app.history.is_updating(),
+            );
+            // The charts keep the last answers while the collector is away (UIR-07, DEC-119).
+            if let Some(note) = crate::ui::app::disconnected_note(&app.model.connection) {
+                widgets::named_value(ui, "Measurements note", &note, false);
+            }
+            limiters::show(ui, app, (from, to));
+            // DEC-144: the estimated whole-PC power over the page range, closed by default.
+            power::show(ui, app, (from, to));
+            ui.add_space(4.0);
+            // PA-10: the page's gaps from the charts' answers, which each chart's gap line counts too.
+            let page_gaps = gaps::page_lacking(
+                app.history
+                    .charts
+                    .iter()
+                    .filter_map(|c| app.history.answer(&c.series))
+                    .filter_map(|a| a.as_ref().ok()),
+                from,
+            );
+            let nav_change =
+                navigator::show(ui, &app.history, (from, to), now, &profile, &page_gaps);
+            readout::show(ui, app, (from, to), &profile);
+            let mut header = None;
+            let mut action = None;
+            let mut change = nav_change;
+            let mut show = None;
+            // The cursor of the chart under the pointer, shown by every legend table from that chart on (UIR-14).
+            let mut cursor = app.history.cursor_x;
+            let mut hovered = false;
+            let count = app.history.charts.len();
+            for (i, spec) in app.history.charts.clone().iter().enumerate() {
+                ui.add_space(6.0);
+                let chart = &spec.series;
+                let infos: Vec<&SeriesInfo> = chart
+                    .iter()
+                    .filter_map(|id| app.model.series.get(id))
+                    .collect();
+                if infos.is_empty() {
+                    continue;
+                }
+                // The CPU chart (UIR-13) draws its own lines, band, heat strip and legend rows.
+                let cpu = cpu::CpuChart::of(ui, &infos, &app.model);
+                let title = match (&spec.title, &cpu) {
+                    (None, Some(c)) => c.title(),
+                    _ => spec.title(&infos),
+                };
+                if let Some(a) = compose::header(ui, i, count, spec, &title, cpu.is_some()) {
+                    header = Some((i, a));
+                }
+                if spec.collapsed {
+                    // Collapsed (UIR-30): the title and one row of the values at the cursor.
+                    if let Some(Ok(data)) = app.history.answer(chart) {
+                        let rows = cpu.as_ref().map_or_else(
+                            || chart::legend_rows(&infos, ui.visuals()),
+                            cpu::CpuChart::legend_rows,
+                        );
+                        legend::cursor_row(
+                            ui,
+                            &title,
+                            &rows,
+                            data,
+                            cursor,
+                            &app.history.hidden,
+                            &profile,
+                        );
+                    }
+                    continue;
+                }
+                if let Some(note) = query::shown_note(chart) {
+                    widgets::named_value(
+                        ui,
+                        &format!("Measurements {title}: series"),
+                        &note,
+                        false,
+                    );
+                }
+                match app.history.answer(chart) {
+                    None => {
+                        widgets::named_value(
+                            ui,
+                            &format!("Measurements {title}: state"),
+                            "Loading",
+                            false,
+                        );
+                    }
+                    Some(Err(e)) => {
+                        widgets::named_value(
+                            ui,
+                            &format!("Measurements {title}: error"),
+                            &e.page_text("This chart could not be loaded"),
+                            false,
+                        );
+                    }
+                    Some(Ok(data)) => {
+                        // Hidden series are left out of the plot; colours stay by position in the chart, and the
+                        // legend rows take the styles of the lines (UIR-03).
+                        let rows = cpu.as_ref().map_or_else(
+                            || chart::legend_rows(&infos, ui.visuals()),
+                            cpu::CpuChart::legend_rows,
+                        );
+                        let view = chart::ChartView {
+                            index: i,
+                            title: &title,
+                            height: spec.size.height(),
+                            infos: &infos,
+                            data,
+                            hidden: &app.history.hidden,
+                            range: app.history.shown(now, (data.from, data.to)),
+                            profile: &profile,
+                            cursor,
+                            pinned: app.history.cursor_pinned && !hovered,
+                            live: app.history.follow.then_some(&app.model.live),
+                        };
+                        let draw = |ui: &mut egui::Ui| match &cpu {
+                            Some(c) if spec.per_core => c.draw_per_core(ui, &view),
+                            Some(c) => c.draw(ui, &view),
+                            None => chart::draw_chart(ui, &view),
+                        };
+                        let band_row = |ui: &mut egui::Ui| {
+                            if let Some(c) = &cpu {
+                                c.band_row(ui, &view);
+                            }
+                        };
+                        // BC-305: the table keeps the width it was measured at, and the chart takes the rest
+                        // after the gap between them; a table wider than kept is measured, and that pass is
+                        // discarded, so that it never runs past the window.
+                        let gap = ui.spacing().item_spacing.x;
+                        let table = legend::kept_width(ui.ctx(), TABLE_WIDTH);
+                        let wide = table_beside(ui.available_width(), gap, table);
+                        let mut clicked = None;
+                        let mut out = chart::ChartOutput::default();
+                        if wide {
+                            ui.horizontal_top(|ui| {
+                                let w = ui.available_width() - table - gap;
+                                out = ui
+                                    .allocate_ui_with_layout(
+                                        egui::vec2(w, 0.0),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        draw,
+                                    )
+                                    .inner;
+                                let taken = ui
+                                    .vertical(|ui| {
+                                        clicked = legend::table(
+                                            ui,
+                                            i,
+                                            &rows,
+                                            data,
+                                            out.hover.or(cursor),
+                                            &app.history.hidden,
+                                            &profile,
+                                            (legend::BESIDE_BASIS, false),
+                                            &app.model,
+                                        );
+                                        band_row(ui);
+                                    })
+                                    .response
+                                    .rect
+                                    .width();
+                                legend::keep_width(ui.ctx(), table, taken);
+                            });
+                        } else {
+                            out = draw(ui);
+                            // BC-305: on a narrow page the table drops its min and mean columns, measured as
+                            // Now's tables.
+                            let form = legend::form(i);
+                            let compact = !form.fits(ui);
+                            let basis = ui.available_width();
+                            let taken = ui
+                                .scope(|ui| {
+                                    clicked = legend::table(
+                                        ui,
+                                        i,
+                                        &rows,
+                                        data,
+                                        out.hover.or(cursor),
+                                        &app.history.hidden,
+                                        &profile,
+                                        (basis, compact),
+                                        &app.model,
+                                    );
+                                })
+                                .response
+                                .rect
+                                .width();
+                            if !compact {
+                                form.measured(ui, basis, taken);
+                            }
+                            band_row(ui);
+                        }
+                        if let Some(t) = out.hover {
+                            cursor = Some(t);
+                            hovered = true;
+                        }
+                        legend::gap_line(
+                            ui,
+                            &title,
+                            &gaps::chart_lacking(&infos, data, &page_gaps),
+                            (from, to),
+                            &profile,
+                        );
+                        if let Some(a) = clicked {
+                            action = Some((a, chart.clone()));
+                        }
+                        change = change.or(out.view);
+                        if let Some(id) = out.show {
+                            show = Some((id, chart.clone()));
+                        }
+                    }
+                }
+            }
+            // LD-11: the cursor follows the pointer on a chart; when the pointer leaves the charts, the cursor stays on
+            // the second the readout names (the latest the pointer was on, or the one a link placed), drawn and with
+            // its values in the legend tables, as long as the page range holds it. Before, the readout kept the
+            // second while the line went and "At cursor" read "-".
+            if hovered {
+                app.history.cursor_held = cursor;
+            }
+            let held = app.history.cursor_held.filter(|t| *t >= from && *t <= to);
+            app.history.cursor_pinned = !hovered && held.is_some();
+            app.history.cursor_x = if hovered { cursor } else { held };
+            if let Some((i, a)) = header {
+                app.history.apply_header(i, a, &app.model);
+            }
+            if let Some((a, chart)) = action {
+                app.history.legend_click(a, &chart);
+            }
+            // A CPU line added from the heat strip shows even if the legend table hid it.
+            if let Some((id, chart)) = show
+                && app.history.is_hidden(id)
+            {
+                app.history
+                    .legend_click(legend::LegendAction::Toggle(id), &chart);
+            }
+            // UIR-15: a selection, wheel step or "Back" made on a chart becomes the page range.
+            if let Some(c) = change {
+                app.history.apply_view(c, ui.input(|i| i.time));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
+/// The width of a chart in a page `available` points wide: the legend table takes its right part above 1 500 points.
+fn chart_width(available: f32) -> f32 {
+    if available > TABLE_RIGHT_ABOVE {
+        available - TABLE_WIDTH
+    } else {
+        available
+    }
+}
+
+/// The empty state of a page without a chart (LUI-15): what to do, and what the default charts are.
+pub fn no_chart_text() -> String {
+    let titles: Vec<String> = DEFAULT_CHARTS
+        .iter()
+        .enumerate()
+        .map(|(i, (title, _))| {
+            if i == 0 {
+                (*title).to_owned()
+            } else {
+                // "CPU load, CPU temperatures, frame rate": lower case unless the title starts with an acronym.
+                let acronym = title
+                    .split(' ')
+                    .next()
+                    .is_some_and(|w| w.len() > 1 && w.chars().all(|c| c.is_ascii_uppercase()));
+                if acronym {
+                    (*title).to_owned()
+                } else {
+                    title.to_lowercase()
+                }
+            }
+        })
+        .collect();
+    format!(
+        "No chart: choose \"Add series\", or restore the default charts ({})",
+        titles.join(", ")
+    )
+}
+
+/// What the page shows instead of charts (UIR-18): why there is nothing to draw and what happens next, as the named
+/// value "Measurements state". Returns whether "Restore default charts" was clicked.
+fn page_state(ui: &mut egui::Ui, app: &App) -> bool {
+    let h = &app.history;
+    let (text, restore) = match &app.model.connection {
+        Connection::Disconnected { .. } => ("Not connected: Measurements needs the service".to_owned(), false),
+        Connection::Connecting => ("Connecting to the service".to_owned(), false),
+        Connection::Connected { .. } if app.model.series.is_empty() => (
+            "No series recorded yet: the service writes its first samples within a few seconds of starting"
+                .to_owned(),
+            false,
+        ),
+        Connection::Connected { .. } if h.charts.is_empty() => (no_chart_text(), true),
+        Connection::Connected { .. } => match h.round {
+            Some(r) if h.is_pending() => (
+                format!(
+                    "Loading {} to {}",
+                    app.profile.date_time(r.from),
+                    app.profile.time(r.to)
+                ),
+                false,
+            ),
+            _ => ("No data for these charts".to_owned(), false),
+        },
+    };
+    widgets::named_value(ui, "Measurements state", &text, false);
+    restore && ui.button("Restore default charts").clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::app::AppConfig;
+    use crate::ui::format::FormatProfile;
+    use crate::ui::source::session::InlineFeed;
+    use crate::ui::source::trace::TraceSource;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use perfy_model::time::ManualClock;
+    use perfy_replay::trace::Trace;
+    use std::sync::Arc;
+
+    /// BC-305: the table stands beside its chart only while the chart keeps at least 760 points after the gap.
+    #[test]
+    fn the_table_stands_beside_its_chart_only_with_room_for_both() {
+        assert!(!table_beside(1500.0, 8.0, TABLE_WIDTH));
+        assert!(table_beside(1520.0, 8.0, TABLE_WIDTH));
+        assert!(!table_beside(1520.0, 8.0, 760.0));
+    }
+
+    const TRACE: &[u8] =
+        include_bytes!("../../../../../../tests/fixtures/traces/e2e-native-20261004.ptrace");
+
+    /// The committed trace with the vendor-source fixture: about 120 series.
+    fn fixture() -> Trace {
+        let trace = Trace::read(TRACE).expect("the trace reads");
+        crate::ui::fixture::overlay(trace).expect("the fixture overlays the trace")
+    }
+
+    /// An app over `trace`, connected, with the clock at its last tick.
+    fn app(trace: Trace) -> App {
+        app_and_clock(trace).0
+    }
+
+    /// An app over `trace`, connected, and its clock, at the trace's last tick.
+    fn app_and_clock(trace: Trace) -> (App, Arc<ManualClock>) {
+        let end = trace.frames.last().expect("frames").tick;
+        let clock = Arc::new(ManualClock::new(end));
+        let mut app = App::new(AppConfig {
+            feed: Box::new(InlineFeed::new(TraceSource::new(trace))),
+            clock: Arc::clone(&clock) as Arc<dyn perfy_model::time::Clock>,
+            zone: crate::ui::tz::TimeZone::by_windows_name("W. Europe Standard Time"),
+            prefs_store: None,
+            prefs: crate::ui::prefs::Prefs::default(),
+            local: Box::new(crate::ui::local::FixedLocal::default()),
+            endpoint: None,
+            reconnector: None,
+        });
+        app.poll();
+        assert!(app.model.is_connected());
+        (app, clock)
+    }
+
+    /// Sets `clock` to `t`.
+    fn set_clock(clock: &ManualClock, t: Timestamp) {
+        use perfy_model::time::Clock;
+        clock.advance_micros(t.micros_since(clock.now_utc()));
+    }
+
+    /// The number of queries one call of `query::request` sends.
+    fn queries(app: &mut App) -> u64 {
+        let before = app.request_id();
+        query::request(app, 1088);
+        app.request_id() - before - 1
+    }
+
+    /// UIR-27 (UIR-D20): the 15-minute preset follows live data and queries again every 15 s on the clock (span /
+    /// 60), one query per chart, with a range moved to the clock; the 1-hour preset every 60 s. These periodic
+    /// queries do not mark the range line as updating.
+    #[test]
+    fn follow_live_queries_again_every_sixtieth_of_the_span() {
+        let (mut app, clock) = app_and_clock(fixture());
+        app.history.set_defaults(&app.model);
+        let charts = app.history.charts.len() as u64;
+        assert_eq!(queries(&mut app), charts);
+        app.poll();
+        assert!(app.history.follows());
+        let first = app.history.round.expect("a round");
+        let at = |s: i64| {
+            first
+                .to
+                .checked_add_micros(s * 1_000_000)
+                .expect("in range")
+        };
+        set_clock(&clock, at(14));
+        assert_eq!(queries(&mut app), 0, "before 15 s");
+        set_clock(&clock, at(15));
+        assert_eq!(queries(&mut app), charts, "at 15 s");
+        assert!(!app.history.is_updating());
+        let round = app.history.round.expect("a round");
+        assert_eq!(
+            (round.from, round.to),
+            (
+                first.from.checked_add_micros(15_000_000).expect("in range"),
+                at(15)
+            )
+        );
+        app.poll();
+        assert_eq!(app.history.data, Some(Ok(())));
+        // The 1-hour preset: 60 s.
+        app.history
+            .set_range(PageRange::Preset(RangePreset::Hour1), true);
+        app.history.dirty = true;
+        assert_eq!(queries(&mut app), charts);
+        app.poll();
+        set_clock(&clock, at(15 + 59));
+        assert_eq!(queries(&mut app), 0, "before 60 s");
+        set_clock(&clock, at(15 + 60));
+        assert_eq!(queries(&mut app), charts, "at 60 s");
+    }
+
+    /// UIR-D20: after a selection the range no longer follows: no query however late the clock; turned on again, the
+    /// span keeps its length and ends at the clock.
+    #[test]
+    fn a_selection_stops_following_until_follow_live_is_turned_on() {
+        let (mut app, clock) = app_and_clock(fixture());
+        app.history.set_defaults(&app.model);
+        queries(&mut app);
+        app.poll();
+        let end = app.history.round.expect("a round").to;
+        let at = |s: i64| end.checked_add_micros(s * 1_000_000).expect("in range");
+        app.history.apply_view(
+            ViewChange::Select {
+                from: at(-300),
+                to: at(-60),
+            },
+            1.0,
+        );
+        assert!(!app.history.follows());
+        queries(&mut app);
+        app.poll();
+        set_clock(&clock, at(600));
+        assert_eq!(queries(&mut app), 0);
+        app.history.set_follow(true);
+        assert!(queries(&mut app) > 0);
+        let round = app.history.round.expect("a round");
+        assert_eq!((round.from, round.to), (at(600 - 240), at(600)));
+    }
+
+    /// The first `n` series of the app's catalogue.
+    fn first_series(app: &App, n: usize) -> Vec<SeriesId> {
+        let ids: Vec<SeriesId> = app.model.series.keys().copied().take(n).collect();
+        assert_eq!(ids.len(), n, "the fixture has {n} series");
+        ids
+    }
+
+    /// UIR-04 (UIF-18, BC-135): 8 charts totalling 90 series (78 distinct; the fixture has 78) get every series,
+    /// one query per chart. The former single query kept the 64 lowest ids.
+    #[test]
+    fn eight_charts_of_90_series_get_every_series_in_one_query_each() {
+        let mut app = app(fixture());
+        let ids = first_series(&app, 78);
+        let mut charts: Vec<Vec<SeriesId>> = ids.chunks(10).map(<[_]>::to_vec).collect();
+        charts[7].extend_from_slice(&ids[..12]);
+        assert_eq!(charts.len(), 8);
+        assert_eq!(charts.iter().map(Vec::len).sum::<usize>(), 90);
+        app.history.charts = charts.into_iter().map(Chart::of).collect();
+        app.history.defaults_set = true;
+        let before = app.request_id();
+        query::request(&mut app, 1088);
+        assert_eq!(app.request_id() - before, 9, "8 queries");
+        app.poll();
+        assert_eq!(app.history.data, Some(Ok(())));
+        for chart in &app.history.charts {
+            let Some(Ok(data)) = app.history.answer(&chart.series) else {
+                panic!("chart {chart:?} has no answer");
+            };
+            assert_eq!(data.px, 1088);
+            for id in &chart.series {
+                assert!(data.envelopes.contains_key(id), "{id:?}");
+            }
+        }
+    }
+
+    /// UIR-04: a chart of 70 series draws 64 of them and says so.
+    #[test]
+    fn a_chart_of_70_series_says_64_are_shown() {
+        let mut app = app(fixture());
+        app.history.charts = vec![Chart::of(first_series(&app, 70))];
+        app.history.defaults_set = true;
+        app.page = crate::ui::app::Page::History;
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1280.0, 900.0))
+            .with_pixels_per_point(1.0)
+            .build_ui_state(|ui, app: &mut App| app.ui(ui), app);
+        h.run();
+        let note = h.get_by_label_contains(": series");
+        assert_eq!(note.value().as_deref(), Some("64 of 70 series shown"));
+        let chart = h.state().history.charts[0].series.clone();
+        let Some(Ok(data)) = h.state().history.answer(&chart) else {
+            panic!("no answer");
+        };
+        assert_eq!(data.envelopes.len(), 64);
+    }
+
+    /// A chart answer of `cpu.busy` over 100 s in 100 columns: column 10 one sample of 61 %, column 20 several
+    /// samples (52 to 74 %, line 61 %), a sleep gap from 40 to 60 s.
+    fn busy_answer(app: &App) -> (SeriesInfo, HistoryData) {
+        use perfy_wire::ui::{Column, Gap, GapReason};
+        let info = app
+            .model
+            .series_of("cpu.busy")
+            .next()
+            .expect("cpu.busy")
+            .clone();
+        let t0 = Timestamp::from_micros(1_790_000_000_000_000);
+        let at = |s: i64| t0.checked_add_micros(s * 1_000_000).expect("in range");
+        let col = |index: u16, min: f32, max: f32, last: f32| Column {
+            index,
+            first: last,
+            min,
+            max,
+            last,
+        };
+        let env = SeriesEnvelope {
+            id: info.id,
+            columns: vec![col(10, 0.61, 0.61, 0.61), col(20, 0.52, 0.74, 0.61)],
+            gaps: vec![Gap {
+                from: at(40),
+                to: at(60),
+                reason: GapReason::Suspend,
+            }],
+        };
+        let data = HistoryData {
+            request: 1,
+            from: t0,
+            to: at(100),
+            px: 100,
+            tier: Tier::Raw,
+            envelopes: [(info.id, env)].into_iter().collect(),
+        };
+        (info, data)
+    }
+
+    /// UIR-14: the value at the cursor is the column under it; inside a gap, its cause and span.
+    #[test]
+    fn the_value_at_the_cursor_reads_the_column_or_the_gap() {
+        let app = app(fixture());
+        let (info, data) = busy_answer(&app);
+        let env = &data.envelopes[&info.id];
+        let p = FormatProfile::fr_fr();
+        let at = |s: f64| {
+            let x = data
+                .from
+                .checked_add_micros((s * 1e6) as i64)
+                .expect("in range");
+            at_cursor(&info, env, &data, x, &p)
+        };
+        assert_eq!(at(10.5), "61,0\u{a0}%");
+        assert_eq!(at(20.2), "61,0\u{a0}% (52,0\u{2013}74,0)");
+        let (g0, g1) = (
+            p.time(data.from.checked_add_micros(40_000_000).expect("in range")),
+            p.time(data.from.checked_add_micros(60_000_000).expect("in range")),
+        );
+        assert_eq!(
+            at(50.0),
+            format!("no data (sleep {g0}\u{2013}{g1}, 20\u{a0}s)")
+        );
+        assert_eq!(at(70.0), "no data");
+        assert_eq!(at(-1.0), "\u{2013}");
+        assert_eq!(at(100.0), "\u{2013}");
+    }
+
+    /// UIR-14: minimum, maximum and the mean of the line values, marked approximate on aggregated raw columns.
+    #[test]
+    fn a_legend_row_has_min_mean_and_max_over_the_range() {
+        let app = app(fixture());
+        let (info, mut data) = busy_answer(&app);
+        let p = FormatProfile::fr_fr();
+        let v = row_values(&info, data.envelopes.get(&info.id), &data, None, &p);
+        assert_eq!(
+            v,
+            RowValues {
+                at_cursor: "\u{2013}".to_owned(),
+                min: "52,0\u{a0}%".to_owned(),
+                mean: "\u{2248} 61,0\u{a0}%".to_owned(),
+                max: "74,0\u{a0}%".to_owned(),
+            }
+        );
+        data.tier = Tier::Minute;
+        let v = row_values(&info, data.envelopes.get(&info.id), &data, None, &p);
+        assert_eq!(v.mean, "61,0\u{a0}%");
+        let none = row_values(&info, None, &data, Some(data.from), &p);
+        assert_eq!(none.at_cursor, "no data");
+        assert_eq!(none.min, "\u{2013}");
+    }
+
+    /// A harness on the History page of `app`.
+    fn history_harness(mut app: App) -> Harness<'static, App> {
+        app.page = crate::ui::app::Page::History;
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1280.0, 900.0))
+            .with_pixels_per_point(1.0)
+            .build_ui_state(|ui, app: &mut App| app.ui(ui), app);
+        h.run();
+        h
+    }
+
+    fn range_line(h: &Harness<'static, App>) -> String {
+        h.get_by_label("Measurements range")
+            .value()
+            .expect("a range")
+    }
+
+    /// The trace's last tick minus `s` seconds.
+    fn before_end(h: &Harness<'static, App>, s: i64) -> Timestamp {
+        let end = h.state().model.latest_tick.expect("frames");
+        end.checked_add_micros(-s * 1_000_000).expect("in range")
+    }
+
+    /// UIR-15: a selection on a chart becomes the page range at once, and is queried.
+    #[test]
+    fn a_selection_sets_the_range_line_and_the_query() {
+        let mut h = history_harness(app(fixture()));
+        let (from, to) = (before_end(&h, 300), before_end(&h, 60));
+        h.state_mut()
+            .history
+            .apply_view(ViewChange::Select { from, to }, 1.0);
+        h.run();
+        h.run();
+        let p = h.state().profile.clone();
+        assert_eq!(
+            range_line(&h),
+            format!(
+                "{} to {} (4\u{a0}min\u{a0}00\u{a0}s), UTC+02:00, raw samples",
+                p.date_time(from),
+                p.time(to)
+            )
+        );
+        let chart = h.state().history.charts[0].series.clone();
+        let Some(Ok(data)) = h.state().history.answer(&chart) else {
+            panic!("no answer");
+        };
+        assert_eq!((data.from, data.to), (from, to));
+    }
+
+    /// UIR-15: "Back" (double-click) restores the previous ranges in turn, down to the preset.
+    #[test]
+    fn back_restores_the_previous_ranges_in_turn() {
+        let mut h = history_harness(app(fixture()));
+        let preset = range_line(&h);
+        let a = (before_end(&h, 600), before_end(&h, 300));
+        let b = (before_end(&h, 200), before_end(&h, 100));
+        for (from, to) in [a, b] {
+            h.state_mut()
+                .history
+                .apply_view(ViewChange::Select { from, to }, 1.0);
+            h.run();
+            h.run();
+        }
+        let p = h.state().profile.clone();
+        h.state_mut().history.apply_view(ViewChange::Back, 2.0);
+        h.run();
+        h.run();
+        assert!(
+            range_line(&h).starts_with(&format!("{} to {} ", p.date_time(a.0), p.time(a.1))),
+            "{}",
+            range_line(&h)
+        );
+        h.state_mut().history.apply_view(ViewChange::Back, 3.0);
+        h.run();
+        h.run();
+        assert_eq!(range_line(&h), preset);
+        assert_eq!(
+            h.state().history.page_range(),
+            PageRange::Preset(RangePreset::Min15)
+        );
+        // Nothing further back: the range stays.
+        h.state_mut().history.apply_view(ViewChange::Back, 4.0);
+        h.run();
+        assert_eq!(range_line(&h), preset);
+    }
+
+    /// UIR-15: a burst of wheel steps queries once, 250 ms after the last step, and is one step back.
+    #[test]
+    fn wheel_steps_query_once_after_they_settle() {
+        let mut app = app(fixture());
+        app.history.set_defaults(&app.model);
+        let charts = app.history.charts.len();
+        query::request(&mut app, 1088);
+        app.poll();
+        let end = app.model.latest_tick.expect("frames");
+        let at = |s: i64| end.checked_add_micros(-s * 1_000_000).expect("in range");
+        for (i, s) in [600, 500, 400].into_iter().enumerate() {
+            app.history.apply_view(
+                ViewChange::Wheel {
+                    from: at(s),
+                    to: at(s - 300),
+                },
+                10.0 + 0.1 * i as f64,
+            );
+            assert!(app.history.settle(10.0 + 0.1 * i as f64).is_some());
+            let before = app.request_id();
+            query::request(&mut app, 1088);
+            assert_eq!(
+                app.request_id(),
+                before + 1,
+                "no query while the wheel turns"
+            );
+            assert!(app.history.is_updating());
+        }
+        assert!(app.history.settle(10.44).is_some());
+        assert_eq!(app.history.settle(10.45), None);
+        let before = app.request_id();
+        query::request(&mut app, 1088);
+        assert_eq!(
+            app.request_id() - before,
+            charts as u64 + 1,
+            "one query per chart"
+        );
+        app.poll();
+        let Some(Ok(data)) = app.history.answer(&app.history.charts[0].series) else {
+            panic!("no answer");
+        };
+        assert_eq!((data.from, data.to), (at(400), at(100)));
+        assert_eq!(app.history.back, [PageRange::Preset(RangePreset::Min15)]);
+    }
+
+    /// UIR-15: at most 20 previous ranges are kept.
+    #[test]
+    fn back_keeps_the_last_20_ranges() {
+        let mut state = HistoryState::default();
+        for s in 1..=30 {
+            state.apply_view(
+                ViewChange::Select {
+                    from: Timestamp::from_micros(s),
+                    to: Timestamp::from_micros(s + 10),
+                },
+                0.0,
+            );
+        }
+        assert_eq!(state.back.len(), BACK_DEPTH);
+        assert_eq!(
+            state.back.last(),
+            Some(&PageRange::Span {
+                from: Timestamp::from_micros(29),
+                to: Timestamp::from_micros(39),
+            })
+        );
+    }
+
+    /// UIR-30 (UIR-D14): adding a °C series to a W chart gives it a right axis with the °C series dashed; a third
+    /// unit is refused with a message, and the chart keeps its series.
+    #[test]
+    fn a_second_unit_takes_the_right_axis_and_a_third_is_refused() {
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let mut app = app(fixture());
+            let id = |app: &App, metric: &str| {
+                app.model
+                    .series_of(metric)
+                    .next()
+                    .unwrap_or_else(|| panic!("{metric}"))
+                    .id
+            };
+            let (ppt, tctl) = (id(&app, "cpu.ppt"), id(&app, "cpu.tctl"));
+            let volts = app
+                .model
+                .series
+                .values()
+                .find(|s| s.desc.unit == perfy_model::units::Unit::Volt)
+                .expect("a voltage")
+                .id;
+            app.history.charts = vec![Chart::titled("Power", vec![ppt])];
+            app.history.defaults_set = true;
+            let model = app.model.clone();
+            app.history
+                .add_series(0, &[tctl], &model)
+                .expect("a second unit");
+            let before = app.history.charts[0].series.clone();
+            let refused = app
+                .history
+                .add_series(0, &[volts], &model)
+                .expect_err("a third unit");
+            assert!(
+                refused.starts_with(
+                    "A chart takes at most two units: Power has W and °C; not added: "
+                ),
+                "{refused}"
+            );
+            assert!(refused.ends_with("(V)"), "{refused}");
+            assert_eq!(app.history.charts[0].series, before);
+            app.page = crate::ui::app::Page::History;
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(1280.0, 900.0))
+                .with_pixels_per_point(1.0)
+                .with_theme(theme)
+                .build_ui_state(|ui, app: &mut App| app.ui(ui), app);
+            h.run();
+            assert_eq!(
+                h.get_by_label("Measurements Power: right axis")
+                    .value()
+                    .as_deref(),
+                Some("°C (dashed lines)")
+            );
+            // The left axis is W from zero; the right axis's °C marks sit on the same grid lines.
+            let t = egui_plot::PlotMemory::load(&h.ctx, plot_id(0))
+                .expect("plot memory")
+                .transform();
+            assert_eq!(t.bounds().min()[1], 0.0);
+        }
+    }
+
+    /// UIR-29: hovering a legend row emphasises its line: the chart keeps the series for its next frame.
+    #[test]
+    fn hovering_a_legend_row_emphasises_its_line() {
+        let mut h = history_harness(app(fixture()));
+        let package = h
+            .state()
+            .model
+            .series_of("cpu.busy")
+            .find(|s| s.entity_label == "CPU package 0")
+            .expect("package load")
+            .id;
+        assert_eq!(chart::emphasis(&h.ctx, 0), None);
+        h.get_by_label("CPU package 0: Load").hover();
+        h.run();
+        assert_eq!(chart::emphasis(&h.ctx, 0), Some(package));
+    }
+
+    /// UIR-04: the query width is the plot width in pixels (1 280-point window, 1 pixel per point).
+    #[test]
+    fn the_query_width_follows_the_window() {
+        let mut app = app(fixture());
+        app.page = crate::ui::app::Page::History;
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1280.0, 900.0))
+            .with_pixels_per_point(1.0)
+            .build_ui_state(|ui, app: &mut App| app.ui(ui), app);
+        h.run();
+        let chart = h.state().history.charts[0].series.clone();
+        let Some(Ok(data)) = h.state().history.answer(&chart) else {
+            panic!("no answer");
+        };
+        let px = data.px;
+        assert_eq!(px % 64, 0);
+        assert!((1024..=1152).contains(&px), "{px}");
+        h.set_size(egui::vec2(1400.0, 900.0));
+        // One frame sends the query at the new width, the next takes the answer.
+        h.run();
+        h.run();
+        let Some(Ok(wide)) = h.state().history.answer(&chart) else {
+            panic!("no answer");
+        };
+        let wide = wide.px;
+        assert_eq!(wide, px + 128, "{wide}");
+        // Above 1 500 points the legend tables take 560 points on the right of the charts.
+        h.set_size(egui::vec2(1800.0, 900.0));
+        h.run();
+        h.run();
+        let Some(Ok(wider)) = h.state().history.answer(&chart) else {
+            panic!("no answer");
+        };
+        assert!(wider.px < wide, "{}", wider.px);
+    }
+
+    /// UIR-21 (UIR-D11): the default charts take one source per quantity, the one Now shows: Tctl from the Ryzen
+    /// Master SDK, not also from PawnIO; GPU temperature from ADLX only. Other series stay.
+    #[test]
+    fn default_charts_take_one_source_per_quantity() {
+        let mut app = app(fixture());
+        app.history.set_defaults(&app.model);
+        let charted: Vec<(&str, &str)> = app
+            .history
+            .charts
+            .iter()
+            .flat_map(|c| &c.series)
+            .filter_map(|id| app.model.series.get(id))
+            .map(|s| (s.metric(), s.desc.key.source.as_str()))
+            .collect();
+        assert!(charted.contains(&("cpu.tctl", "rmsdk")), "{charted:?}");
+        assert!(!charted.contains(&("cpu.tctl", "pawnio")), "{charted:?}");
+        let gpu_temp: Vec<&str> = charted
+            .iter()
+            .filter(|(m, _)| *m == "gpu.temp")
+            .map(|(_, s)| *s)
+            .collect();
+        assert_eq!(gpu_temp, ["adlx"]);
+        assert!(
+            charted.iter().any(|(m, _)| *m == "cpu.temp.ccd"),
+            "{charted:?}"
+        );
+        // Each quantity of the preference table is charted from one source on one entity.
+        for q in crate::ui::sources::QUANTITIES {
+            let ids: Vec<&SeriesInfo> = app
+                .history
+                .charts
+                .iter()
+                .flat_map(|c| &c.series)
+                .filter_map(|id| app.model.series.get(id))
+                .filter(|s| {
+                    q.candidates
+                        .iter()
+                        .any(|(m, src)| s.metric() == *m && s.desc.key.source.as_str() == *src)
+                })
+                .collect();
+            let mut entities: Vec<&str> = ids.iter().map(|s| s.desc.key.entity.as_str()).collect();
+            entities.dedup();
+            assert_eq!(ids.len(), entities.len(), "{:?}", q.candidates);
+        }
+    }
+
+    /// Bug class of `model::tests::labels_name_catalogue_metrics`: a default chart of a metric no provider writes
+    /// never shows; the metrics of one chart share one unit.
+    #[test]
+    fn default_charts_are_catalogue_metrics_of_one_unit() {
+        for (_, chart) in DEFAULT_CHARTS {
+            let units: Vec<_> = chart
+                .iter()
+                .map(|m| {
+                    perfy_model::metrics::rows(m)
+                        .next()
+                        .unwrap_or_else(|| panic!("{m} is not in the catalogue"))
+                        .unit
+                })
+                .collect();
+            assert!(units.windows(2).all(|w| w[0] == w[1]), "{chart:?}");
+        }
+    }
+}

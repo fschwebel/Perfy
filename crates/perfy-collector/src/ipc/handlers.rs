@@ -1,0 +1,826 @@
+//! Answers to the UI requests (ipc.md §6.3, §6.4): Status from the host's state, and Diagnostics, Catalog
+//! and QuerySeries from a fresh read-only [`StoreView`] (a view sees the stage rows committed when it is
+//! opened). Store reads run on the query pool.
+
+use perfy_collect::assembler::ProviderStatus;
+use perfy_model::identity::{
+    EntityKey, MetricName, SeriesDesc, SeriesId, SeriesKey, SeriesKind, SourceName,
+};
+use perfy_model::sanitize::{self, Redaction};
+use perfy_model::status::SourceStatus;
+use perfy_model::units::{Resolution, Unit};
+use perfy_store::catalogue::SeriesEntry;
+use perfy_store::query::Tier as StoreTier;
+use perfy_store::shared_open::SharedOpenBlock;
+use perfy_store::view::StoreView;
+use perfy_wire::health::{HealthReply, PageCounts};
+use perfy_wire::model::MAX_DETAIL;
+use perfy_wire::processes::{MAX_IMAGE, MAX_INTERVAL_US, ProcessSnapshot};
+use perfy_wire::ui::{
+    CatalogEntry, CatalogReply, Column, CountColumn, CountEnvelope, DiagnosticsReply, ErrorCode,
+    Gap, GapReason, InventoryItem, InventoryKey, InventorySnapshot, MAX_GAPS, MAX_INVENTORY_ITEMS,
+    MAX_PERIOD_US, MAX_SOURCES, MeanColumn, PROTO_VERSION, ProviderDiag, QuickCheck,
+    SeriesCoverage, SeriesData, SeriesMeans, SeriesQuery, ServiceState, SourceEntry, StatusReply,
+    Tier,
+};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// An error answer: code and detail. The session redacts and sanitizes the detail before it is sent.
+pub type Refusal = (ErrorCode, String);
+
+/// A status with its detail (provider text: device names, OS error text) redacted and sanitized within the
+/// wire's 256 bytes.
+fn wire_status(status: &SourceStatus, redaction: &Redaction) -> SourceStatus {
+    let detail = |d: &str| sanitize::redacted(d, redaction, MAX_DETAIL);
+    match status {
+        SourceStatus::Degraded { reason, detail: d } => SourceStatus::Degraded {
+            reason: *reason,
+            detail: detail(d),
+        },
+        SourceStatus::Unavailable { reason, detail: d } => SourceStatus::Unavailable {
+            reason: *reason,
+            detail: detail(d),
+        },
+        other => other.clone(),
+    }
+}
+
+/// The `Status` reply. `no_agent_in_session`: the active console session has no agent connection (always true
+/// for a host without an agent hub).
+pub fn status(
+    state: ServiceState,
+    providers: &[ProviderStatus],
+    config_error: bool,
+    no_agent_in_session: bool,
+    redaction: &Redaction,
+) -> StatusReply {
+    StatusReply {
+        state,
+        config_error,
+        no_agent_in_session,
+        sources: providers
+            .iter()
+            .filter_map(|p| {
+                Some(SourceEntry {
+                    source: SourceName::new(&p.source).ok()?,
+                    status: wire_status(&p.status, redaction),
+                })
+            })
+            .take(MAX_SOURCES)
+            .collect(),
+    }
+}
+
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |m| m.len())
+}
+
+/// How long the `Diagnostics` reply reuses its stored-sample totals (N3-CPU, BC-980). They come from
+/// [`StoreView::efficiency`], which reads every raw chunk, raw tick block, process block and rollup of the store
+/// (about 13 ms per day of data, so up to about 0.4 s at the 30 days of raw data); the UI asks for `Diagnostics`
+/// every 5 s, which cost the installed service about 10 ms of CPU per second with a few days of data. The totals
+/// change at a seal (every 4 h) and with the daily job, so a value up to 10 minutes old is shown instead.
+pub const STORED_TOTALS_MAX_AGE: Duration = Duration::from_secs(600);
+
+/// The stored-sample totals of the `Diagnostics` reply (stored samples, blob bytes) and when they were read,
+/// shared by the connections; read again once [`STORED_TOTALS_MAX_AGE`] has passed. One request scans the store at
+/// a time (the `scan` lock, taken with `try_lock`); the others answer at once with the last totals, or 0 before the
+/// first scan has finished, instead of waiting up to the scan's 0.4 s (BOUND: a `Diagnostics` reply never waits on
+/// another connection's scan). The `last` lock is held only to copy the value.
+#[derive(Debug, Default)]
+pub struct StoredTotals {
+    last: Mutex<Option<(Instant, u64, u64)>>,
+    scan: Mutex<()>,
+}
+
+impl StoredTotals {
+    /// The totals as of at most [`STORED_TOTALS_MAX_AGE`] before `now`; while another request scans the store, the
+    /// last totals (0 before the first scan).
+    pub fn get(&self, db: &Path, now: Instant) -> Result<(u64, u64), Refusal> {
+        let last = *self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let fresh = |l: Option<(Instant, u64, u64)>| {
+            l.filter(|(at, _, _)| now.saturating_duration_since(*at) < STORED_TOTALS_MAX_AGE)
+        };
+        if let Some((_, samples, bytes)) = fresh(last) {
+            return Ok((samples, bytes));
+        }
+        let _scan = match self.scan.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Ok(last.map_or((0, 0), |(_, samples, bytes)| (samples, bytes)));
+            }
+        };
+        // Another request may have finished a scan between the two locks.
+        if let Some((_, samples, bytes)) =
+            fresh(*self.last.lock().unwrap_or_else(PoisonError::into_inner))
+        {
+            return Ok((samples, bytes));
+        }
+        let eff = open(db)?.efficiency().map_err(internal)?;
+        let totals = (eff.raw_valid_samples, eff.blob_bytes());
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some((now, totals.0, totals.1));
+        Ok(totals)
+    }
+
+    /// Test seam: holds the scan lock, as a request scanning the store does.
+    #[cfg(test)]
+    pub(crate) fn hold_scan(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.scan.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The `Diagnostics` reply: the last stage commit as the host last read it from the writer thread, the process's
+/// CPU time, working set and private bytes. Not measured yet (0): per-provider CPU time (the runtime measures call
+/// durations only); `quick_check` is never run (no store API yet).
+pub fn diagnostics(
+    db: &Path,
+    uptime: Duration,
+    host: &super::HostView,
+    redaction: &Redaction,
+    totals: &StoredTotals,
+    now: Instant,
+) -> Result<DiagnosticsReply, Refusal> {
+    let providers = &host.providers;
+    let memory = perfy_win::sched::process_memory().ok();
+    let (stored_samples, stored_sample_bytes) = totals.get(db, now)?;
+    let wal = db.with_file_name(format!(
+        "{}-wal",
+        db.file_name().and_then(|n| n.to_str()).unwrap_or_default()
+    ));
+    Ok(DiagnosticsReply {
+        proto_version: PROTO_VERSION,
+        build_id: perfy_ipc::client::build_id(),
+        uptime_us: u64::try_from(uptime.as_micros()).unwrap_or(u64::MAX),
+        last_stage_commit: host.last_stage_commit,
+        db_bytes: file_len(db),
+        wal_bytes: file_len(&wal),
+        quick_check: QuickCheck::NotRun,
+        providers: providers
+            .iter()
+            .filter_map(|p| {
+                Some(ProviderDiag {
+                    source: SourceName::new(&p.source).ok()?,
+                    status: wire_status(&p.status, redaction),
+                    samples: p.ok_calls,
+                    cpu_time_us: 0,
+                })
+            })
+            .take(MAX_SOURCES)
+            .collect(),
+        process_cpu_time_us: perfy_win::sched::process_cpu_time_us().unwrap_or(0),
+        working_set_bytes: memory.map_or(0, |m| m.working_set),
+        private_bytes: memory.map_or(0, |m| m.private_bytes),
+        stored_samples,
+        stored_sample_bytes,
+    })
+}
+
+/// The `Inventory` reply (UIR-23): the last stored inventory snapshot, its keys and values as the store keeps them
+/// (keys of lower-case dotted words, values of at most 1024 bytes without control characters; clients escape
+/// them). `None` before the first snapshot, and also while the store cannot be read: the UI refreshes the inventory
+/// every few seconds and treats an error as a lost connection.
+pub fn inventory(db: &Path) -> Option<InventorySnapshot> {
+    let snapshot = StoreView::open(db).ok()?.latest_inventory().ok()??;
+    Some(InventorySnapshot {
+        taken_at: snapshot.taken_at,
+        items: snapshot
+            .items()
+            .iter()
+            .filter_map(|i| {
+                Some(InventoryItem {
+                    key: InventoryKey::new(&i.key).ok()?,
+                    value: i.value.clone(),
+                })
+            })
+            .take(MAX_INVENTORY_ITEMS)
+            .collect(),
+    })
+}
+
+/// The `Health` reply (UIR-34, SG4-F07, M10.9): the page counts of a fresh view (`None` when the store cannot be
+/// read) and the counters the host published.
+pub fn health(db: &Path, host: &super::HostView) -> HealthReply {
+    let pages = StoreView::open(db)
+        .ok()
+        .and_then(|v| v.pages().ok())
+        .map(|p| PageCounts {
+            page_size: p.page_size,
+            page_count: p.page_count,
+            freelist_count: p.freelist_count,
+        });
+    HealthReply {
+        pages,
+        analytics: host.analytics,
+        frame_timing: host.frame_timing,
+        disk_full: host.disk_full,
+        store_error: host.store_error,
+    }
+}
+
+/// `text` cut at a character boundary to at most `max` bytes.
+fn cut(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    text.get(..end).unwrap_or_default()
+}
+
+fn fraction_ok(v: f64) -> bool {
+    v.is_finite() && v >= 0.0
+}
+
+/// The `Processes` reply (UIR-39): the latest tick's rows from the live ring, made to fit the wire's rules (image
+/// names cut to 260 bytes, values the wire refuses dropped, no session); `None` until a group gave two ticks.
+pub fn processes(ring: &super::ring::LiveRing) -> Option<Box<ProcessSnapshot>> {
+    let (section, interval_us) = ring.processes()?;
+    let mut data = section.data.clone();
+    data.bound();
+    for row in &mut data.rows {
+        row.session = None;
+        if row.image.len() > MAX_IMAGE {
+            row.image = Arc::from(cut(&row.image, MAX_IMAGE));
+        }
+        row.cpu_time = row.cpu_time.filter(|c| *c >= 0);
+        row.max_thread_busy = row.max_thread_busy.filter(|b| fraction_ok(*b));
+        row.gpu = row.gpu.filter(|g| {
+            [g.util_3d, g.util_compute, g.util_video_codec]
+                .into_iter()
+                .all(fraction_ok)
+        });
+    }
+    data.other.cpu_time = data.other.cpu_time.max(0);
+    Some(Box::new(ProcessSnapshot {
+        group: section.group,
+        tick: section.tick,
+        interval_us: interval_us.min(MAX_INTERVAL_US),
+        data,
+    }))
+}
+
+/// Annotations and marks dated outside this range are refused (as `QuerySeries` ranges, BC-66).
+const NOTE_RANGE_US: (i64, i64) = (946_684_800_000_000, 7_258_118_400_000_000);
+
+fn in_range(t: perfy_model::time::Timestamp) -> bool {
+    (NOTE_RANGE_US.0..NOTE_RANGE_US.1).contains(&t.micros())
+}
+
+/// The writer link, after the caller's rate limit.
+fn note_store(ctx: &super::Context, sid: &str) -> Result<super::StoreLink, Refusal> {
+    let store = ctx.store().ok_or((
+        ErrorCode::Unavailable,
+        "the store is not running yet".to_owned(),
+    ))?;
+    match ctx.admit_note(sid) {
+        Ok(()) => {}
+        Err(super::NoteLimit::Minute) => {
+            return Err((
+                ErrorCode::QuotaExceeded,
+                format!(
+                    "at most {} annotations and marks per minute",
+                    super::NOTES_PER_MINUTE
+                ),
+            ));
+        }
+        Err(super::NoteLimit::Day) => {
+            return Err((
+                ErrorCode::QuotaExceeded,
+                format!(
+                    "at most {} annotations and marks per account per UTC day; try again tomorrow",
+                    super::NOTES_PER_DAY
+                ),
+            ));
+        }
+    }
+    Ok(store)
+}
+
+fn queued(r: Result<(), String>) -> Result<(), Refusal> {
+    r.map_err(|e| (ErrorCode::Unavailable, e))
+}
+
+/// `Annotate` (ipc.md §6.2): stored as an `Annotation` event with the caller's SID; the text was checked by
+/// the decoder (1 to 120 characters without control characters).
+pub fn annotate(
+    ctx: &super::Context,
+    sid: &str,
+    a: &perfy_wire::ui::Annotation,
+) -> Result<(), Refusal> {
+    if !in_range(a.from) || !in_range(a.to) {
+        return Err((
+            ErrorCode::BadRequest,
+            "annotations lie between 2000 and 2200 UTC".to_owned(),
+        ));
+    }
+    let store = note_store(ctx, sid)?;
+    queued(
+        store
+            .sender
+            .try_event(perfy_store::event::Event::Annotation {
+                ts: a.from,
+                to: a.to,
+                kind: a.kind as u8,
+                text: a.text.as_str().to_owned(),
+                sid: sid.to_owned(),
+            }),
+    )
+}
+
+/// `Mark` (ipc.md §6.2): stored as a `Mark` event at the collector's time, with the caller's SID, the run
+/// result of a `perfy run` stop and the root of the run's process tree (DEC-99 item 4). The root must be the
+/// calling process itself (`client_pid`, from the pipe): a caller cannot name another process's tree. A start
+/// with a root opens the tree for the process provider, which marks its rows `in_run`; the stop closes it.
+pub fn mark(
+    ctx: &super::Context,
+    sid: &str,
+    client_pid: Option<u32>,
+    m: &perfy_wire::ui::Mark,
+) -> Result<(), Refusal> {
+    if let Some(root) = m.root
+        && client_pid != Some(root.pid)
+    {
+        return Err((
+            ErrorCode::BadRequest,
+            "the root of a run must be the calling process".to_owned(),
+        ));
+    }
+    let store = note_store(ctx, sid)?;
+    if let Some(root) = m.root {
+        // The process provider marks the rows of the tree from the next tick (perfy_collect::runs).
+        let key = (u64::from(root.pid), root.create_time);
+        match m.action {
+            perfy_wire::ui::MarkAction::Start => perfy_collect::runs::open(key),
+            perfy_wire::ui::MarkAction::Stop => perfy_collect::runs::close(key),
+        }
+    }
+    queued(store.sender.try_event(perfy_store::event::Event::Mark {
+        ts: store.clock.now_utc(),
+        stop: m.action == perfy_wire::ui::MarkAction::Stop,
+        label: m.label.as_str().to_owned(),
+        sid: sid.to_owned(),
+        run: m.run.map(|r| perfy_store::event::RunRecord {
+            wall_us: r.wall_us,
+            exit_code: r.exit_code,
+            cpu_us: r.cpu_us,
+        }),
+        root: m.root.map(|r| perfy_store::event::RunRoot {
+            pid: u64::from(r.pid),
+            create_time: r.create_time,
+        }),
+    }))
+}
+
+fn internal(e: impl std::fmt::Display) -> Refusal {
+    (ErrorCode::Internal, e.to_string())
+}
+
+fn open(db: &Path) -> Result<StoreView, Refusal> {
+    StoreView::open(db).map_err(|e| unavailable(db, e))
+}
+
+/// Opens a view whose open block comes from the readers' shared copy (V5.11): requests that read samples
+/// or process rows use this, so they neither copy nor rebuild the open block.
+pub(crate) fn open_shared(db: &Path, shared: &Arc<SharedOpenBlock>) -> Result<StoreView, Refusal> {
+    StoreView::open_shared(db, shared).map_err(|e| unavailable(db, e))
+}
+
+pub(crate) fn unavailable(db: &Path, e: perfy_store::view::ViewError) -> Refusal {
+    (
+        ErrorCode::Unavailable,
+        format!("the store {} cannot be read: {e}", db.display()),
+    )
+}
+
+fn kind(code: u8) -> Option<SeriesKind> {
+    Some(match code {
+        1 => SeriesKind::Gauge,
+        2 => SeriesKind::Delta,
+        3 => SeriesKind::State,
+        _ => return None,
+    })
+}
+
+/// A catalogue row as a wire entry.
+fn entry(e: &SeriesEntry) -> Option<CatalogEntry> {
+    Some(CatalogEntry {
+        id: e.id,
+        desc: SeriesDesc {
+            key: SeriesKey {
+                metric: MetricName::new(&e.metric).ok()?,
+                entity: EntityKey::parse(&e.entity).ok()?,
+                source: SourceName::new(&e.source).ok()?,
+            },
+            unit: Unit::from_code(e.unit)?,
+            kind: kind(e.kind)?,
+            resolution: Resolution::new(e.scale)?,
+            counter_bits: e.counter_bits,
+        },
+    })
+}
+
+/// The `Catalog` reply. The catalogue is append-only, so its length is its epoch.
+pub fn catalog(db: &Path, client_epoch: u64) -> Result<CatalogReply, Refusal> {
+    let rows = open(db)?.series().map_err(internal)?;
+    let epoch = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+    if epoch == client_epoch {
+        return Ok(CatalogReply::Unchanged { epoch });
+    }
+    let mut series = Vec::with_capacity(rows.len());
+    for row in &rows {
+        series
+            .push(entry(row).ok_or_else(|| {
+                internal(format!("series {} has no valid description", row.id.0))
+            })?);
+    }
+    series.sort_by_key(|e| e.id);
+    Ok(CatalogReply::Full { epoch, series })
+}
+
+fn wire_tier(t: StoreTier) -> Tier {
+    match t {
+        StoreTier::Raw => Tier::Raw,
+        StoreTier::L1 => Tier::Minute,
+        StoreTier::L2 => Tier::Hour,
+    }
+}
+
+/// An f64 as a finite f32 (saturated).
+fn f32_of(v: f64) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+    }
+}
+
+/// Checks a `QuerySeries` before any read.
+pub fn check_query(q: &SeriesQuery) -> Result<(), Refusal> {
+    if q.ids.is_empty() {
+        return Err((ErrorCode::BadRequest, "no series id".to_owned()));
+    }
+    if q.from >= q.to {
+        return Err((ErrorCode::BadRequest, "from must be before to".to_owned()));
+    }
+    // BC-66: the store computes day and block starts from these values; refuse them before any read.
+    if !perfy_store::query::range_is_valid(q.from, q.to) {
+        return Err((
+            ErrorCode::BadRequest,
+            "the range must lie within 2000-01-01 and 2200-01-01 UTC".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// The `QuerySeries` reply: one envelope per id, in request order. The wire has one tier per reply: the
+/// coarsest tier among the series.
+pub fn query_series(
+    db: &Path,
+    shared: &Arc<SharedOpenBlock>,
+    q: &SeriesQuery,
+) -> Result<SeriesData, Refusal> {
+    query_means(db, shared, q).map(|m| m.split().0)
+}
+
+/// The `QuerySeriesMeans` reply (v3, UIR-D16): the `QuerySeries` envelopes with each column's mean (an f32 within
+/// the column's f32 extremes).
+pub fn query_means(
+    db: &Path,
+    shared: &Arc<SharedOpenBlock>,
+    q: &SeriesQuery,
+) -> Result<SeriesMeans, Refusal> {
+    query_coverage(db, shared, q).map(SeriesCoverage::into_means)
+}
+
+/// The `QuerySeriesCoverage` reply (v6, POWER-COVERAGE): the `QuerySeriesMeans` envelopes with each series' sampling
+/// period (clamped to 1 µs to 1 h) and each column's sample count (saturated to u32, at least one).
+pub fn query_coverage(
+    db: &Path,
+    shared: &Arc<SharedOpenBlock>,
+    q: &SeriesQuery,
+) -> Result<SeriesCoverage, Refusal> {
+    check_query(q)?;
+    let view = open_shared(db, shared)?;
+    let known: Vec<SeriesId> = view
+        .series()
+        .map_err(internal)?
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    if let Some(unknown) = q.ids.iter().find(|id| !known.contains(id)) {
+        return Err((
+            ErrorCode::UnknownSeries,
+            format!("series {} is not in the catalogue", unknown.0),
+        ));
+    }
+    let mut tier = Tier::Raw;
+    let mut series = Vec::with_capacity(q.ids.len());
+    for &id in &q.ids {
+        let r = view
+            .query_series(id, q.from, q.to, u32::from(q.px))
+            .map_err(internal)?;
+        let t = wire_tier(r.tier);
+        if (t as u8) > (tier as u8) {
+            tier = t;
+        }
+        // H3-06 (BC-1054): a series with more gaps than the wire carries gets them merged, never a refusal of the
+        // whole chart.
+        let gaps = merge_gaps(&r.gaps, MAX_GAPS);
+        let period_us = u64::try_from(r.period_us)
+            .unwrap_or(1)
+            .clamp(1, MAX_PERIOD_US);
+        series.push(CountEnvelope {
+            id,
+            period_us,
+            columns: r
+                .columns
+                .iter()
+                .filter_map(|c| {
+                    let (min, max) = (f32_of(c.min), f32_of(c.max));
+                    Some(CountColumn {
+                        mean: MeanColumn {
+                            column: Column {
+                                index: u16::try_from(c.index).ok()?,
+                                first: f32_of(c.first),
+                                min,
+                                max,
+                                last: f32_of(c.last),
+                            },
+                            mean: f32_of(c.mean).clamp(min, max),
+                        },
+                        samples: u32::try_from(c.count).unwrap_or(u32::MAX).max(1),
+                    })
+                })
+                .collect(),
+            gaps: gaps
+                .iter()
+                .map(|g| Gap {
+                    from: g.from,
+                    to: g.to,
+                    reason: GapReason::Unknown,
+                })
+                .collect(),
+        });
+    }
+    Ok(SeriesCoverage { tier, series })
+}
+
+/// H3-06 (BC-1054): `gaps` (in time order, not overlapping) as at most `max` gaps. Over the cap, the gaps around
+/// the shortest stretches of data are joined (ties: the earlier stretch first), so every missing second stays
+/// inside a gap: a chart over a year of daily sleeps shows the short stretches of data between close gaps as
+/// missing, never a missing stretch as data. `max` of 0 gives no gap.
+pub(crate) fn merge_gaps(
+    gaps: &[perfy_store::query::Gap],
+    max: usize,
+) -> Vec<perfy_store::query::Gap> {
+    if gaps.len() <= max {
+        return gaps.to_vec();
+    }
+    if max == 0 {
+        return Vec::new();
+    }
+    // The stretch of data after gap i (between gaps i and i + 1), shortest first.
+    let mut stretches: Vec<(i64, usize)> = gaps
+        .windows(2)
+        .enumerate()
+        .filter_map(|(i, w)| match w {
+            [a, b] => Some((b.from.micros().saturating_sub(a.to.micros()), i)),
+            _ => None,
+        })
+        .collect();
+    stretches.sort_unstable();
+    let mut join = vec![false; gaps.len()];
+    for (_, i) in stretches.iter().take(gaps.len() - max) {
+        if let Some(j) = join.get_mut(*i) {
+            *j = true;
+        }
+    }
+    let mut out: Vec<perfy_store::query::Gap> = Vec::with_capacity(max);
+    let mut joining = false;
+    for (g, joined) in gaps.iter().zip(&join) {
+        match out.last_mut() {
+            Some(last) if joining => last.to = g.to,
+            _ => out.push(*g),
+        }
+        joining = *joined;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Provider details reach the wire redacted, escaped and within 256 bytes.
+    #[test]
+    fn status_details_are_redacted_and_sanitized() {
+        let r = Redaction::new(Some(Path::new(r"D:\PerfyData\run")), &[]);
+        let long = format!(
+            "device \u{1b}[2J{} at D:\\PerfyData\\run\\x",
+            "y".repeat(400)
+        );
+        let s = wire_status(
+            &SourceStatus::Unavailable {
+                reason: perfy_model::status::ReasonCode::NotPresent,
+                detail: long,
+            },
+            &r,
+        );
+        let SourceStatus::Unavailable { detail, .. } = s else {
+            panic!("{s:?}");
+        };
+        assert!(detail.len() <= MAX_DETAIL, "{detail}");
+        assert!(detail.starts_with("device \\u{1b}[2Jyyy"), "{detail}");
+        assert!(detail.ends_with('\u{2026}'), "{detail}");
+        let short = wire_status(
+            &SourceStatus::Degraded {
+                reason: perfy_model::status::ReasonCode::NotPresent,
+                detail: r"C:\Users\someone\x.dll: D:\PerfyData\run\perfy.db".to_owned(),
+            },
+            &r,
+        );
+        assert_eq!(
+            short.to_string(),
+            SourceStatus::Degraded {
+                reason: perfy_model::status::ReasonCode::NotPresent,
+                detail: r"%USERPROFILE%\x.dll: <data>\perfy.db".to_owned(),
+            }
+            .to_string()
+        );
+    }
+
+    fn row(pid: u64) -> perfy_model::process::ProcessRow {
+        perfy_model::process::ProcessRow {
+            pid,
+            create_time: 7,
+            parent_pid: 4,
+            image: Arc::from("game.exe"),
+            cpu_time: Some(10),
+            working_set: 1,
+            private_bytes: 2,
+            io_read_bytes: None,
+            io_write_bytes: None,
+            threads: 3,
+            max_thread_busy: Some(0.5),
+            busiest_thread_id: None,
+            saturated_threads: 0,
+            session: Some(1),
+            in_run: false,
+            gpu: None,
+        }
+    }
+
+    /// UIR-39: the reply fits the wire's rules whatever the provider gave: a long image name is cut at a character
+    /// boundary, values the wire refuses are left out, and the session is never sent.
+    #[test]
+    fn process_rows_are_made_to_fit_the_wire() {
+        let ring = super::super::ring::LiveRing::default();
+        let mut long = row(1);
+        long.image = Arc::from(format!("{}.exe", "é".repeat(200)).as_str());
+        long.cpu_time = Some(-5);
+        long.max_thread_busy = Some(f64::NAN);
+        long.gpu = Some(perfy_model::process::GpuUse {
+            util_3d: f64::INFINITY,
+            util_compute: 0.0,
+            util_video_codec: 0.0,
+        });
+        let tick = |secs: i64, rows: Vec<perfy_model::process::ProcessRow>| {
+            perfy_model::process::ProcessSection {
+                group: perfy_model::frame::GroupId(3),
+                tick: perfy_model::time::Timestamp::from_secs(secs),
+                activity: perfy_model::process::Activity::Active,
+                data: perfy_model::process::ProcessTick {
+                    rows,
+                    other: perfy_model::process::OtherBucket {
+                        processes: 300,
+                        cpu_time: -1,
+                        ..Default::default()
+                    },
+                    foreground: Some((2, 7)),
+                },
+            }
+        };
+        ring.set_processes(tick(10, vec![row(2)]));
+        assert!(processes(&ring).is_none(), "one tick");
+        ring.set_processes(tick(11, vec![long, row(2)]));
+        let snapshot = processes(&ring).expect("rows");
+        assert_eq!(snapshot.interval_us, 1_000_000);
+        let first = &snapshot.data.rows[0];
+        assert!(first.image.len() <= MAX_IMAGE && first.image.ends_with('é'));
+        assert_eq!(
+            (
+                first.cpu_time,
+                first.max_thread_busy,
+                first.gpu,
+                first.session
+            ),
+            (None, None, None, None)
+        );
+        assert_eq!(snapshot.data.other.cpu_time, 0);
+        assert_eq!(snapshot.data.foreground, Some((2, 7)));
+        let reply = perfy_wire::ui::ServerMessage::Reply {
+            req_id: 1,
+            reply: perfy_wire::ui::Reply::Processes(Some(snapshot)),
+        };
+        reply.to_payload().expect("the reply encodes");
+    }
+
+    #[test]
+    fn health_without_a_store_has_no_page_counts_but_the_counters() {
+        let host = super::super::HostView {
+            state: ServiceState::Running,
+            providers: Vec::new(),
+            config_error: false,
+            last_stage_commit: None,
+            analytics: Some(perfy_wire::health::AnalyticsCounters {
+                queued: 5,
+                dropped: 1,
+                written: 4,
+                errors: 0,
+                foreground_refused: 2,
+                targets_refused: 3,
+            }),
+            frame_timing: None,
+            disk_full: true,
+            store_error: false,
+        };
+        let h = health(
+            Path::new(
+                r"Z:
+o\such\perfy.db",
+            ),
+            &host,
+        );
+        assert_eq!(h.pages, None);
+        assert_eq!(
+            h.analytics
+                .map(|a| (a.foreground_refused, a.targets_refused)),
+            Some((2, 3))
+        );
+        assert!(h.disk_full);
+    }
+
+    #[test]
+    fn values_become_finite_f32() {
+        assert_eq!(f32_of(1e300), f32::MAX);
+        assert_eq!(f32_of(-1e300), f32::MIN);
+        assert_eq!(f32_of(0.5), 0.5);
+    }
+
+    fn gap(from: i64, to: i64) -> perfy_store::query::Gap {
+        perfy_store::query::Gap {
+            from: perfy_model::time::Timestamp::from_secs(from),
+            to: perfy_model::time::Timestamp::from_secs(to),
+        }
+    }
+
+    /// H3-06 (BC-1054): over the cap, the gaps around the shortest stretches of data are joined; within the cap
+    /// nothing changes.
+    #[test]
+    fn gaps_over_the_cap_are_joined_across_the_shortest_stretches_of_data() {
+        // Data stretches between the gaps: 10 s, 2 s, 5 s.
+        let gaps = [gap(0, 5), gap(15, 20), gap(22, 30), gap(35, 40)];
+        assert_eq!(merge_gaps(&gaps, 4), gaps.to_vec());
+        assert_eq!(
+            merge_gaps(&gaps, 3),
+            vec![gap(0, 5), gap(15, 30), gap(35, 40)]
+        );
+        assert_eq!(merge_gaps(&gaps, 2), vec![gap(0, 5), gap(15, 40)]);
+        assert_eq!(merge_gaps(&gaps, 1), vec![gap(0, 40)]);
+        assert_eq!(merge_gaps(&gaps, 0), Vec::new());
+    }
+
+    /// H3-06: 5000 gaps with random stretches become at most the cap, in order, without overlap, and every
+    /// original gap lies inside one of them (seeded, `perfy_testkit::check`).
+    #[test]
+    fn merged_gaps_cover_every_missing_second_within_the_cap() {
+        perfy_testkit::check("merge-gaps", 16, |rng, case| {
+            let mut gaps = Vec::new();
+            let mut t = 0i64;
+            for _ in 0..5000 {
+                t += rng.range_i64(1, 100);
+                let end = t + rng.range_i64(1, 100);
+                gaps.push(gap(t, end));
+                t = end;
+            }
+            let merged = merge_gaps(&gaps, MAX_GAPS);
+            let ordered = merged.windows(2).all(|w| match w {
+                [a, b] => a.to < b.from,
+                _ => true,
+            });
+            let covered = gaps
+                .iter()
+                .all(|g| merged.iter().any(|m| m.from <= g.from && g.to <= m.to));
+            if merged.len() == MAX_GAPS && ordered && covered {
+                Ok(())
+            } else {
+                Err(format!(
+                    "case {case}: {} gaps, ordered {ordered}, covered {covered}",
+                    merged.len()
+                ))
+            }
+        });
+    }
+}

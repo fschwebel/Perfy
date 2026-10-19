@@ -1,0 +1,18 @@
+top processes by I/O bytes, 2026-10-04T08:25:23Z to 2026-10-04T08:27:23Z (2 min), 63 tick(s) with process data
+image                instances  CPU share  avg LPs  private max       I/O
+MsMpEng.exe                  1     15.6 %     0.77    993.0 MiB   2.91 GB
+app13.exe                   38     15.5 %     0.77     81.0 MiB   1.05 GB
+rustc.exe                   23     14.1 %     0.70    915.0 MiB  566.7 MB
+SearchIndexer.exe            1      7.4 %     0.36     59.0 MiB  459.3 MB
+svchost.exe                  9      2.6 %     0.13     40.0 MiB  267.6 MB
+app06.exe                    1      0.1 %     0.01     16.0 MiB  212.4 MB
+powershell.exe               5      7.3 %     0.36    365.0 MiB   86.7 MB
+cmd.exe                      7      1.4 %     0.07      7.0 MiB   56.7 MB
+pwsh.exe                     5      5.3 %     0.26    181.0 MiB   27.9 MB
+app01.exe                    9      2.3 %     0.11    877.0 MiB   21.4 MB
+app17.exe                    2      0.0 %     0.00      3.0 MiB   21.1 MB
+System                       1      4.7 %     0.23      0.0 MiB    4.3 MB
+perfy-collector.exe          2      0.0 %     0.00      7.0 MiB    1.6 MB
+app03.exe                    4      2.0 %     0.10    875.0 MiB    1.3 MB
+app08.exe                    3      1.2 %     0.06     13.0 MiB    0.6 MB
+not listed: 13 other image(s) and the processes outside the stored top rows: 20.5 % of CPU, 162.4 MB of I/O

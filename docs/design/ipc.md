@@ -1,0 +1,642 @@
+# IPC: wire codec, pipes, authentication and message sets
+
+Perfy processes talk only over local named pipes and inherited anonymous pipes, with an in-house, strictly bounded
+binary codec. This document fixes the codec rules, the server and client authentication, the pipe security
+descriptors, the quotas and the message sets of the UI, agent, broker and helper channels.
+
+Status: v1 design, 2026-10-03 (from the planning phase)
+
+Sources: approved plan §4.5; detailed plan §3.4; security review ADV-02, ADV-03, ADV-09, LP-2, LP-6 (`wf_e7219b8e-765`);
+design review A5, VR-01, VR-05 (`wf_e72bb429-52a`). Where they differ, the approved plan wins. Related documents:
+[architecture.md](architecture.md) (accounts, service DACL, installer), [sensors.md](sensors.md) (sources behind the
+agent and broker records), [storage.md](storage.md) (queries, exports), [analytics.md](analytics.md) (Explain,
+Timeline), [../security/threat-model.md](../security/threat-model.md). Crates: `perfy-wire` (codec), `perfy-ipc`
+(pipe servers and clients, SDDL, authentication), `perfy-win` (FFI).
+
+## 1. Channels
+
+| Channel | Name | Server and pipe owner | Clients | Content |
+|---|---|---|---|---|
+| UI | `\\.\pipe\Perfy.Ui.v1` | collector, `NT SERVICE\Perfy` | `perfy.exe` UI and CLI, readers only | requests, responses, subscription pushes |
+| Agent | `\\.\pipe\Perfy.Agent.v1` | collector, `NT SERVICE\Perfy` | `perfy-agent.exe`, readers only | agent samples and session events; Configure and Shutdown from the collector |
+| Broker | `\\.\pipe\Perfy.Broker.v1` | broker, SYSTEM | collector only | fixed-layout sample and status records |
+| Helper | anonymous pipe pair per helper | broker | `--helper rmsdk`, `--helper pawnio` | fixed-layout records |
+| Console host | `perfy-dev-<pid>-<random>`, `perfy-test-<uuid>` | console host, current user | development clients and tests | UI and agent message sets |
+
+There is no other IPC: no HTTP, no sockets, no shared-memory channel. The only other named objects are the agent's
+per-session mutex `Local\Perfy.Agent` and the broker's PawnIO bus mutexes ([sensors.md](sensors.md) §10).
+
+## 2. Wire codec (`perfy-wire`)
+
+### 2.1 Framing
+
+- A frame is a length prefix followed by the payload; the prefix is a `u32` little-endian count of payload bytes (the
+  prefix itself not included), proposed by design review A5 and fixed by the M3a.1 golden snapshots. An empty payload is
+  refused.
+- Size caps are checked before any allocation: request payloads ≤ 64 KiB, response payloads ≤ 16 MiB. Channels with
+  tighter limits (agent rate limits, fixed broker records) apply them on top.
+- Every request carries a `req_id`, echoed by its response; subscription pushes carry a `sub_id`.
+
+### 2.2 Encoding rules
+
+- No serde, postcard or proc macros. `Encode` / `Decode` are written with `macro_rules!`, with explicit little-endian
+  integers.
+- Decoders bounds-check every read. The crate denies `clippy::indexing_slicing`, `clippy::arithmetic_side_effects` and
+  `clippy::unwrap_used`.
+- Counts and lengths are capped before allocating; no recursion.
+- Rejected input: trailing bytes, overlong varints, unknown tags, booleans other than 0 or 1.
+- Canonical form: for every accepted byte string `b`, `encode(decode(b)) == b`.
+- Primitives (M3a.1): unsigned integers are canonical LEB128 varints, range-checked against their Rust type; signed
+  integers and timestamps (µs UTC) are zigzag varints; `u8` fields, tags and booleans are one byte; floats are IEEE 754
+  little-endian and must be finite; an option is a marker byte (0 absent, 1 present) followed by the value; a list or
+  text is a varint count (elements or UTF-8 bytes) followed by its content. A count is refused if it exceeds its cap or
+  the remaining input, before anything is allocated. Encoders enforce the same caps and rules, so every encoded value
+  decodes.
+- Names and keys (metric, entity, source) are validated with the `perfy-model` constructors, which accept only
+  canonical forms. Text fields that carry free text (status and error details, inventory values) may contain any
+  Unicode; clients pass them through the `sanitize` module before display.
+- Tests: round-trip property tests; arbitrary-bytes campaigns of at least 10^6 cases per parser in the `slow` tier
+  (V2); golden byte snapshots per message (`perfy-testkit` golden files, rewritten with `PERFY_BLESS=1`). The decoder
+  campaigns are rerun at SG6.
+
+### 2.3 Versioning
+
+- The major protocol version is part of the pipe name (`.v1`).
+- The first message on every connection is `Hello{proto_version, build_id, client_kind}`, sent within 2 s.
+  `proto_version` and `build_id` must equal the server's values exactly, and `client_kind` must be allowed on that
+  pipe; otherwise the server answers `Error` and disconnects. All components come from one MSI with one product
+  version ([architecture.md](architecture.md) §7.6), so a mismatch means a partial or foreign installation.
+- Any wire change bumps `proto_version` and needs a `security-review` of the diff before it runs as a service.
+  Exception: a new value of an existing enum (for example a reason code) does not bump it, because the `Hello`
+  already requires an identical `build_id` (the commit is part of it), so peers of different builds never talk;
+  a peer that meets an unknown value refuses it with `DecodeError::UnknownTag` and does not panic (N2 review I-1).
+- Messages are added by the milestone that needs them (§6.3).
+- v1: `proto_version` = 1 (v2 M7b, v3 track W, v4 the Sessions page, v5 ADVICE-BG, v6 POWER-COVERAGE). `build_id` is 1 to 64 printable ASCII characters without spaces (product version and
+  revision). `client_kind`: 1 UI, 2 CLI, 3 agent. The layouts of `Hello`, `HelloAck` and `Error` (§6.4) are frozen
+  across protocol versions, so that a mismatch can always be decoded and reported.
+- Since v2 a protocol version only adds tags: the layouts of the earlier messages stay byte for byte (golden frames),
+  so a client decodes every message of an older server. The server still accepts only its own version. The UI of
+  protocol 6 that is refused by a server stating protocol 2 to 5 and the same build id (`ProtocolMismatch` detail
+  "the server speaks protocol 3, build <id>") connects again with a `Hello` of that protocol and sends only its
+  requests; the newer requests then end as `Unsupported` with a sentence that names the older service (UIR-06),
+  each checked against the protocol that brought it, not against the window's own (BC-870). This is the case
+  between an upgrade of the files and the service's restart.
+- The build id is the package's product version and short commit (`0.1.134+6477df3`), which `cargo xtask msi`
+  stamps into every binary of the package (`perfy_model::build`, BC-285); a development build sends the workspace
+  version (`0.1.0`), so a development UI is refused by an installed service and reports the mismatch.
+
+## 3. Pipe servers
+
+Rules for every Perfy pipe server:
+
+1. **Security descriptor**: explicit owner (`O:<Perfy SID>`, `O:SY`, or the current user for console hosts) and a
+   protected DACL (`D:P`). Clients get exactly `0x0012008B` (FILE_GENERIC_READ | FILE_WRITE_DATA). They never get
+   GENERIC_WRITE or FILE_APPEND_DATA, which equals FILE_CREATE_PIPE_INSTANCE. The DACL builder grants full control to
+   the token user of the creating process: the service SID or SYSTEM in production (descriptor unchanged), the current
+   user for a console host, so that a non-elevated server can create further instances.
+2. **Instances**: the first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`; every instance uses
+   `PIPE_REJECT_REMOTE_CLIENTS`; no DACL contains a NETWORK ACE.
+3. **Listening-instance rule**: at least one listening instance exists at all times. The server creates the next
+   instance before it hands a connected instance to its worker. An instance is deleted when its last handle closes, so
+   any gap would let another process create the name.
+4. **Squatters**: if the server fails to create an instance of its own name while running, it logs the squatter's PID
+   and owner SID and exits; the SCM restarts it. At start, a failed first-instance creation (ERROR_ACCESS_DENIED) means
+   the name is taken: the server reports "pipe in use" and exits.
+5. **Client identity**: taken only from a checked `ImpersonateNamedPipeClient` + `OpenThreadToken` + `RevertToSelf`
+   sequence at identification level (the connection is dropped if any step fails) and from
+   `GetNamedPipeClientSessionId`, never from message fields. Identification level needs no SeImpersonatePrivilege,
+   which the collector does not have.
+6. **Threads**: one accept thread per pipe and one thread per connection, with bounded connection counts and
+   overlapped I/O with timeouts; these threads run above normal priority (LOAD-TIMEOUT), a UI connection only
+   within its caller SID's request budget of 20 requests a second, 60 at once, shared by the SID's connections and
+   kept across reconnects, and at normal priority beyond it (T3-F02, R2-F01). Query
+   work runs on the query pool (4 threads, above-normal priority) with an SQLite interrupt on timeout (T3-F01,
+   [sensors.md](sensors.md) §14).
+
+## 4. Pipe clients
+
+Rules for every Perfy pipe client (UI, CLI, agent, collector to broker, tests):
+
+1. Open with `CreateFileW(GENERIC_READ | FILE_WRITE_DATA, …, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT |
+   SECURITY_IDENTIFICATION)`. A squatting server then obtains at most an identification-level token.
+2. Before writing any byte, authenticate the server: the owner returned by `GetSecurityInfo` on the pipe handle must be
+   - `S-1-5-80-571165717-1733123474-1306267671-3442470543-793156743` (`NT SERVICE\Perfy`) for the UI and agent pipes;
+   - `S-1-5-18` (SYSTEM) for the broker pipe;
+   - the current user's SID for console-host pipes.
+3. In production also check `GetNamedPipeServerProcessId` == `QueryServiceStatusEx(Perfy or PerfyBroker).dwProcessId`.
+   The service DACL grants interactive users and services the status right for this check.
+4. On any mismatch: close the handle, report the error (UI banner, event), retry later with backoff; never
+   send data.
+
+Implemented (M3b.8, `perfy_ipc::client`): `ServerCheck::collector_service()` (owner `NT SERVICE\Perfy`, PID of the
+running service `Perfy`) and `ServerCheck::broker_service()` (owner SYSTEM, PID of `PerfyBroker`); `ServerPid::Service`
+is resolved with `perfy_win::scm::service_process_id` (`QueryServiceStatusEx` through a handle with
+SERVICE_QUERY_STATUS only) after the pipe is opened and before any byte is written. A stopped or missing service, an
+unreadable status or another PID fails the check. Tests use a fake lookup against a real console-host pipe.
+
+Why: pipe names are free whenever their server is down (at boot, during restarts and upgrades, always for an
+uninstalled broker). Without these checks the agent would send the user's foreground and input-idle data to whoever
+owns the name and obey its Configure, the collector would ingest fake temperatures and limits from a fake broker, and a
+squatter holding SeImpersonatePrivilege (any service account) would obtain an impersonation token for the user or for
+`NT SERVICE\Perfy`.
+
+## 5. Console-host pipes
+
+- Names: `perfy-dev-<pid>-<random>` or `perfy-test-<uuid>`, selected with `--pipe` or the environment variable
+  `PERFY_PIPE`. Names starting with `Perfy.` are refused; the production names are used only by the installed services.
+- Owner: the current user. DACL: the current user and SYSTEM, no INTERACTIVE ACE.
+- Clients check the owner against the current user's SID; there is no service PID to compare.
+- Same codec and message sets as production. Used by every nextest end-to-end test
+  ([architecture.md](architecture.md) §5).
+
+## 6. UI pipe `\\.\pipe\Perfy.Ui.v1`
+
+### 6.1 Security descriptor and readers
+
+```
+O:<Perfy SID>D:P(A;;FA;;;<Perfy SID>)(A;;0x0012008B;;;SY)(A;;0x0012008B;;;BA)(A;;0x0012008B;;;<reader SID>)
+```
+
+- One reader ACE per configured reader SID. Decision: the user's account only. The reader comes from the admin-only
+  setting written by the MSI (`READER_SID`, [architecture.md](architecture.md) §7.3).
+- No INTERACTIVE ACE: INTERACTIVE is in every console, RDP and runas token, and a PC may have several enabled local
+  accounts, which would otherwise read each other's process history, presence timeline and serial numbers.
+- The BA ACE does not help the unelevated UI: Administrators is a deny-only group in the user's filtered token.
+
+### 6.2 Access model and quotas
+
+- Requests are read-only, except `Annotate` and `Mark` (text ≤ 120 characters, ≤ 10 per minute and ≤ 1000 per UTC
+  day per SID, stored with the caller SID).
+- No request changes configuration. Configuration changes are an admin edit of `config.toml` followed by
+  SERVICE_CONTROL_PARAMCHANGE, or a staged MSI run.
+- Exports and reports are streamed over the pipe and written by the client in its own security context. The collector
+  never opens a client-supplied path. Output is redacted by default and sanitized ([storage.md](storage.md) §12).
+- Quotas per caller SID: ≤ 4 connections; `Hello` within 2 s; disconnect after 10 min idle; ≤ 1 concurrent `Export` or
+  `Explain`; ≤ 2 costly store reads running on the query pool (§6.5, CR-R10-F02). Query workers run at above-normal priority, and SQLite is interrupted when a query times out.
+
+### 6.3 Message set
+
+v1 (M3a):
+
+| Request | Fields | Response |
+|---|---|---|
+| `Hello` | `proto_version`, `build_id`, `client_kind` | accepted, or `Error` and disconnect |
+| `Status` | – | per-source `SourceStatus` and `ReasonCode` ([sensors.md](sensors.md) §16), service state including `NoAgentInSession` and `ConfigError` |
+| `Diagnostics` | `quick_check` (bool, M3a.1) | protocol version, uptime, time of the last committed stage, WAL size, `quick_check` result on demand, provider status, self-cost, storage efficiency |
+| `Catalog` | `epoch` | the series catalogue (series id, metric, entity, source, unit, kind, resolution) when the client's epoch is older |
+| `Inventory` | – | the latest inventory snapshot |
+| `QuerySeries` | `ids` ≤ 64, `from`, `to`, `px` ≤ 8192 | per pixel column first / min / max / last (M4), the tier used, gaps ([storage.md](storage.md) §11; over 1024 for a series, the gaps around its shortest stretches of data are joined, H3-06) |
+| `Subscribe` | series ids or All | pushes of live samples from the 15-min live ring, tagged with `sub_id`; the ring also holds the online classifier's label frame of each second (group `labels`, after the store's queue: BC-310) |
+| `Unsubscribe` | `sub_id` | `Ack` |
+| `Cancel` | `req_id` | `Ack`; the cancelled request ends with `Error{Cancelled}` |
+| `Error` | – | error code and detail (response only) |
+
+Later messages, added by their milestones: client-side exports `ExportCsv` and `ExportTrace` (M3a onwards); `Timeline`,
+`Sessions`, `Explain` (M6b; the planned `Episodes` and `Events` are covered by `Timeline` and `Sessions`, v4 below);
+`Advice`, `Compare`, `Annotate`, `Mark` (M7b).
+
+v2 (M7b.3, `proto_version` 2): `Annotate` and `Mark`, the only requests that write. Both are answered `Ack`, stored
+as events with the caller's SID taken from its token (never from the message), and limited together to 10 per
+minute and 1000 per UTC day per caller SID (SG3a decision D3; `QuotaExceeded` beyond, with a detail that names the
+limit; nothing is stored). The counts are kept in memory, so a collector restart starts the day's count again. The session hands them to the writer thread
+without waiting on its queue (`Unavailable` when it is full or not started yet). An annotation is dated by its
+`from`, a mark by the collector's clock when it arrives; `Annotate` ranges outside 2000 to 2200 UTC get
+`BadRequest` (BC-66).
+
+| Request | Fields | Rules |
+|---|---|---|
+| `Annotate` | `from`, `to`, `kind` (1 note, 2 change), `text` | `from ≤ to`; text of 1 to 120 characters (≤ 480 B) without control, bidirectional or invisible format characters (`sanitize::needs_escape`), not blank |
+| `Mark` | `action` (1 start, 2 stop), `label`, `run` (option), `root` (option, DEC-99 item 4) | label of 1 to 64 B of ASCII letters, digits, space and `-_.:+`, no leading or trailing space; `run` (wall time µs, exit code u32, process-tree CPU µs option) only on a stop; `root` (PID u32, CreateTime i64: the root of a `perfy run` process tree) must be the calling process (`GetNamedPipeClientProcessId`), else `BadRequest` |
+| `Advice` (M7b.5) | `at` (option; none: the collector's now) | read-only; `at` within 2000-2200 UTC; reply `AdviceReply`. Without `at` (ADVICE-BG, advisor.md §12.5a): answered at once from the background worker's last result (its `at` is when it was computed; an evaluation takes turns with the relabel, waiting at most 10 s for its step, analytics.md §11.3); before the first result `Unavailable` "the advice is being prepared; retry later" (a busy refusal), or `Internal` with the error when the evaluations so far failed. With `at` (ADVICE-PARTS): evaluated by the same worker, one at a time in the order asked, with the 60 s deadline; refused as being prepared until its result is ready, then answered from it, or from its refusal when it failed, for 10 s after it ended (TIMED-SLOT); each time has a slot of its own, at most 4, so a request for another time never replaces one (all four busy: refused as being prepared, without a slot), and a due evaluation of the kept result runs between two of them. An `at` within 5 minutes of the collector's now (Refresh, LC-06) uses a slot of its own shared by every caller (N3L-F03): joined while it waits or runs, answered from its result for 10 s after it ended whatever `at` within the 5 minutes is asked, never replaced by a request for another time. Without a worker, both are evaluated on the query pool, one of the caller's costly store reads |
+| `Compare` (M7b.5) | windows A and B, `workload` code or `label` (option, not both) | each window ends after it starts, within 2000-2200 UTC, and lasts at most 31 days (SG3A-F11; `BadRequest` beyond); reply `CompareReply` |
+
+`AdviceReply` and `CompareReply` (`perfy_wire::advice`) are bounded documents: every text at most 1024 B (cut at a
+character boundary with `…`), and every list capped (48 day-0 items, 7 workload sections of at most 12 items, 16
+cross-workload items; per item 16 evidence lines, 12 missing inputs, 8 actions, 6 sources, 8 notes; 256 events).
+In the text lists (evidence lines, missing inputs, actions, sources, notes) the last kept entry says how many were
+left out; the lists of structured entries (items, workload sections, states, limiters, metrics) keep their first
+entries, and the events their most important (every setting and device change, then the newest 32 runs, then the
+annotations, the other runs and the newest minor changes; D11, DEC-134, H3-07, `perfy_model::change`), oldest
+first; the wire has no count field for them (SG3A-F18), so the count left out is an input line of `AdviceReply`
+and a note of `TimelineReply` (H3-07; a count field waits for the next wire version). A reply filled to
+every cap fits the 16 MiB frame (test
+`replies_filled_to_every_cap_fit_in_a_response_frame`). The texts are the analysis' words plus external strings
+(inventory values, image names, labels, annotation texts): clients escape them before display. The SID stored with
+an annotation or mark is never sent. Events list inventory changes, annotations and `perfy run` results of the
+telemetry window.
+
+v3 (`proto_version` 3, track W of the UI review, docs/design/ui-review-2026-10-06.md §3.5): five read-only
+requests. Layouts in §6.4.
+
+| Request | Fields | Rules |
+|---|---|---|
+| `Processes` (UIR-39) | – | the process rows of the latest tick that the runtime's sink handed to the store (top-N union, "other" bucket, foreground), with the time since the previous tick of the same group; none until a group gave two ticks. Kept in memory only (the live ring), never read from the store. A row's Windows session is never sent |
+| `Timeline` (UIR-40) | `from`, `to`, `per` (1 second, 2 minute), `workload` (option, 1-7) | the range is widened to whole seconds or minutes and lies within 2000-2200 UTC, at most 6 h per second and 31 days per minute (`BadRequest` beyond); on the query pool; reply `TimelineReply` |
+| `Explain` (UIR-40) | `at` | the second of `at` within 2000-2200 UTC; at most one `Explain` in flight per caller SID (`QuotaExceeded`; the slot is freed when the pool's job ends, also after a timeout); `BadRequest` without stored data; reply `ExplainReply` |
+| `Health` (UIR-34, SG4-F07, M10.9) | – | page size, page and freelist counts of a fresh view (none when the store cannot be read), the classifier's counters (seconds queued and dropped, label frames written and refused, refused foreground reports and frame targets), the frame-timing capture's gone targets, unconfirmed rows and failed session stops, and the store's disk-full and error flags, as the host last published them (every second); counters count since the start |
+| `QuerySeriesMeans` (UIR-D16 (i)) | as `QuerySeries` | the `QuerySeries` reply with each column's mean (raw samples weigh one, rollup buckets their sample count; within the column's f32 min and max) |
+
+`TimelineReply` and `ExplainReply` (`perfy_wire::timeline`) are bounded documents filled by the code of the console
+host's `query timeline` and `query explain` (`crate::timeline`): at most 4096 runs in time order without overlap,
+each within the reply's range (`seconds` from 1 to the run's length; state, limiter, other resources on, workload,
+mean confidence 0-1, reason and tags; over 4096, neighbouring runs are merged under the main label of each bin of
+2^k seconds or minutes so that the whole range stays covered, with a note, H3-01), the newest 256 episodes and 256
+sessions with the counts of those left out, 256 events (as `AdviceReply`) and 8 notes (with a workload filter, one
+names the time of the other workloads and idle time left out, H3-02); names of resources, reasons and tags
+are 1 to 64 B; image names and Explain lines are external text that clients escape. An Explain trace has at most 512
+lines of at most 1024 B (the last kept says how many were left out). A reply filled to every cap fits the 16 MiB
+frame (`v3_replies_filled_to_every_cap_fit_in_a_response_frame`, the largest about 13 MB).
+
+v4 (`proto_version` 4, SESSIONS-PAGE, ui.md §3.4): one read-only request. Layout in §6.4.
+
+| Request | Fields | Rules |
+|---|---|---|
+| `Sessions` | `from`, `to`, `workload` (option, 1-7) | `from < to` within 2000-2200 UTC, at most 31 days (`BadRequest` beyond, before any read); on the query pool, one of the caller's 2 costly store reads; reply `SessionsReply` |
+
+`SessionsReply` (`perfy_wire::sessions`, filled by `perfy-collector` `ipc::sessions_wire`) holds the workload sessions
+overlapping the range with their summaries and the events of the range. Caps rank by importance (BC-820): over 1024
+sessions the longest are kept (ties: the newest), sent by start, with `sessions_left_out`; over 512 events the
+setting and device changes and the store's own records (disk full, clock steps, data set aside) come first, then the
+annotations, the runs and marks, sleep and wake, then the newest minor changes, sent oldest first, with
+`events_left_out`. A session carries its seconds per state (each state once), at most 8 limiters by seconds, at
+most 8 peaks (the highest S̃ per resource, 0-1), 3 top images and the fps p50 and p1 (finite, not negative). Events
+reuse `EventLine` with six more kinds of the same enum (4 mark, 5 sleep, 6 wake, 7 clock step, 8 disk full, 9 data
+set aside; the Advice and Timeline replies never carry them): their texts are the collector's English words
+without local times, and external strings (labels, annotation texts, inventory values) that clients escape. The
+episodes of one session come from a `Timeline` per minute over its span, so `Episodes` and `Events` are not
+separate requests. The collector has no record of its own starts and stops (the `session` table is never written),
+so service restarts are not among the events. A reply filled to every cap fits the 16 MiB frame (about 5 MB;
+`v3_replies_filled_to_every_cap_fit_in_a_response_frame`).
+
+v5 (`proto_version` 5, ADVICE-BG): one read-only request, answered from memory (no store read, no pool). Layout in
+§6.4.
+
+| Request | Fields | Rules |
+|---|---|---|
+| `AdviceStatus` | – | the `at` of the result `Advice` answers with (none before the first), whether an evaluation runs now, the count of evaluations since the start, and the last evaluation of the kept result (an evaluation for a given time is counted and logged, not shown here; ADVICE-PARTS): its start, total and per-part wall times (at most 32 parts, in the order they ran: catalogue and inventory, label rollups, sessions and episodes, headroom, cross scan, AI VRAM, game VRAM, memory need, AI placement, VRAM history, X3D placement, game list, network, memory (D4), SoC voltage and disks, day-0 rules, workload rules, rest), how it ended (1 done, 2 failed, 3 past its deadline, 4 stopped) and the error text of a failed one. The part names are the collector's words; clients escape them. The service log gets one line per evaluation with the same times (`advice` key) |
+
+v6 (`proto_version` 6, POWER-COVERAGE): one read-only request. Layout in §6.4.
+
+| Request | Fields | Rules |
+|---|---|---|
+| `QuerySeriesCoverage` | as `QuerySeries` | the `QuerySeriesMeans` reply with each series' sampling period (1 µs to 1 h) and each column's sample count (raw samples count one, rollup buckets their stored count; at least one, saturated to u32). A rollup bucket with one valid sample is no gap, so the time a column's data covers is its count times the period, which the window takes for energy on every tier; on the query pool, one of the caller's costly store reads |
+
+- A window of protocol 6 connected to a service of protocol 3 to 5 asks `QuerySeriesMeans` instead and marks an
+  energy derived from minute or hour columns as approximate (each column then covers its width less its gaps, an
+  upper bound).
+
+- Subscriptions use a bounded queue per subscriber. A slow subscriber receives `Lagged` and never blocks the
+  assembler. Results have no hole or duplicate at the seam between the live ring and the store.
+- `Explain` re-runs the classifier with tracing over raw data, which is kept 30 days ([analytics.md](analytics.md)
+  §12).
+- `QuerySeries` results equal direct store reads (M3a test).
+
+### 6.4 Wire layout v1 (M3a.1)
+
+Chosen in M3a.1 where §6.3 left the layout open, as the simplest bounded design; code in `perfy-wire::ui`, golden
+frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
+
+- Client message: `tag, req_id, body`. Reply: `tag, req_id, body`. Push: `tag, sub_id, body`. Error:
+  `0xFF, req_id (option), code (u16), detail (text ≤ 256 B)`. Client tags are `0x01-0x7F` and server tags `0x80-0xFF`,
+  so a message sent in the wrong direction is an unknown tag.
+
+  | Tag | Message | Body |
+  |---|---|---|
+  | `0x01` | `Hello` | `proto_version` (u32), `build_id` (text ≤ 64 B), `client_kind` (u8) |
+  | `0x02` | `Status` | – |
+  | `0x03` | `Diagnostics` | `quick_check` (bool) |
+  | `0x04` | `Catalog` | `epoch` (u64) |
+  | `0x05` | `Inventory` | – |
+  | `0x06` | `QuerySeries` | `ids` (list ≤ 64 of u32), `from`, `to` (timestamps), `px` (u16, 1-8192) |
+  | `0x07` | `Subscribe` | selection: `1` all, or `2` and ids (list ≤ 1024) |
+  | `0x08` | `Unsubscribe` | `sub_id` (u64) |
+  | `0x09` | `Cancel` | `req_id` (u64) |
+  | `0x0A` | `Annotate` (v2) | `from`, `to` (timestamps), `kind` (u8), `text` (text ≤ 480 B) |
+  | `0x0B` | `Mark` (v2) | `action` (u8: 1 start, 2 stop; 3 start and 4 stop with a root, DEC-99 item 4), `label` (text ≤ 64 B), `run` (option of `wall_us` (u64), `exit_code` (u32), `cpu_us` (option of u64)), with codes 3 and 4 `root` (`pid` (u32), `create_time` (i64)). Codes 1 and 2 keep the M7b bytes, so protocol 2 is unchanged for M7b clients; an M7b collector refuses codes 3 and 4 and `perfy run` sends the mark again without the root |
+  | `0x0C` | `Advice` (v2) | `at` (option of timestamp) |
+  | `0x0D` | `Compare` (v2) | `a_from`, `a_to`, `b_from`, `b_to` (timestamps), `workload` (option of u8), `label` (option of label) |
+  | `0x89` | `Advice` reply (v2) | `AdviceReply`: `at`, `inventory_at` (option), `from`, `to`, versions (≤ 16), inputs (≤ 16 texts), day-0 items (≤ 48), workload blocks (≤ 7), cross-workload items (≤ 16), events (≤ 256 of time, kind u8, text) |
+  | `0x8A` | `Compare` reply (v2) | `CompareReply`: filter, sides A and B (name, from, to, units, labelled seconds), metrics (≤ 16 of name, unit, higher-is-better option, estimates A, B and B − A as n, mean, interval bounds options; f64), limiter pairs (≤ 32), warnings (≤ 16), not-checked lines (≤ 16) |
+  | `0x0E` | `Processes` (v3) | – |
+  | `0x0F` | `Timeline` (v3) | `from`, `to` (timestamps, `from < to`), `per` (u8: 1 second, 2 minute), `workload` (option of u8, 1-7) |
+  | `0x10` | `Explain` (v3) | `at` (timestamp) |
+  | `0x11` | `Health` (v3) | – |
+  | `0x12` | `QuerySeriesMeans` (v3) | as `QuerySeries` |
+  | `0x8B` | `Processes` reply (v3) | option of snapshot: group id (u16), tick, `interval_us` (u64, 1 µs to 1 h), rows (list ≤ 32, each (PID, CreateTime) once) of `pid` (u64), `create_time` (i64), `parent_pid` (u64), image (text ≤ 260 B), `cpu_time` (option of i64 ≥ 0), working set, private bytes (u64), I/O read and written (options of u64), threads (u32), busiest-thread fraction (option of finite f64 ≥ 0), busiest thread id (option of u64), saturated threads (u32), `in_run` (bool), GPU use (option of three finite f64 ≥ 0); other bucket (processes u32, CPU time i64 ≥ 0, private bytes, I/O bytes); foreground (option of `pid`, `create_time`, naming one of the rows) |
+  | `0x8C` | `Timeline` reply (v3) | `from` < `to`, `per`, `workload` (option), runs (≤ 4096) of `from` < `to`, `seconds` (u32), state (u8: 1 idle, 2 limited, 3 unconstrained, 4 capped), limiter (option of name), resources on (≤ 8 names), workload (option), confidence (option of f32 0-1), reason (option of name), tags (≤ 24 names); runs left out (u32); episodes (≤ 256) of start ≤ end, resource (name), sustained (bool), confidence (f32 0-1), workload (option), tags (≤ 24), top images (≤ 3 of text ≤ 1024 B and share); episodes left out; sessions (≤ 256) of start ≤ end, workload (1-7), seconds, limiters (≤ 8 of name and seconds), top images (≤ 3), fps p50 and p1 (options of f32); sessions left out; events (≤ 256, as `AdviceReply`); notes (≤ 8 texts). A name is 1 to 64 B |
+  | `0x8D` | `Explain` reply (v3) | `at`, `from` (≤ `at`, the warm-up start), lines (≤ 512 texts ≤ 1024 B) |
+  | `0x8E` | `Health` reply (v3) | option of page counts (page size, page count, freelist count), option of classifier counters (6 × u64), option of frame-timing counters (3 × u64), `disk_full`, `store_error` (bools) |
+  | `0x8F` | `SeriesMeans` (v3) | as `SeriesData`, each column followed by its mean (f32, min ≤ mean ≤ max) |
+  | `0x13` | `Sessions` (v4) | `from`, `to` (timestamps, `from < to`), `workload` (option of u8, 1-7) |
+  | `0x14` | `AdviceStatus` (v5) | – |
+  | `0x15` | `QuerySeriesCoverage` (v6) | as `QuerySeries` |
+  | `0x92` | `SeriesCoverage` (v6) | as `SeriesMeans`, each envelope's id followed by its `period_us` (u64, 1 µs to 1 h) and each column's mean by its sample count (u32 ≥ 1) |
+  | `0x91` | `AdviceStatus` reply (v5) | `computed_at` (option of timestamp), `running` (bool), `evaluations` (u32), `last` (option of `started` (timestamp), `total_us` (u64), `outcome` (u8 1-4), parts (≤ 32 of name (text ≤ 1024 B) and µs (u64)), `error` (option of text ≤ 1024 B)) |
+  | `0x90` | `Sessions` reply (v4) | `from` < `to`, `workload` (option; every session is of it), sessions (≤ 1024, by start) of start ≤ end, workload (1-7), seconds (u32), states (≤ 4 of state u8 and seconds, each state once), limiters (≤ 8 of name and seconds), peaks (≤ 8 of name and score f32 0-1), top images (≤ 3), fps p50 and p1 (options of f32 ≥ 0); sessions left out (u32); events (≤ 512, by time, as `AdviceReply`'s with kinds 1-9); events left out (u32); notes (≤ 8 texts) |
+  | `0x81` | `HelloAck` | the server's `proto_version` and `build_id` |
+  | `0x82` | `Status` reply | service state (u8: 1 starting, 2 running, 3 stopping), `config_error`, `no_agent_in_session` (bools), sources (list ≤ 256 of source name, `SourceStatus`) |
+  | `0x83` | `Diagnostics` reply | `proto_version`, `build_id`, `uptime_us`, `last_stage_commit` (option), `db_bytes`, `wal_bytes`, `quick_check` (1 not run, 2 ok, 3 failed + detail), providers (list ≤ 256 of source, status, samples, CPU µs), process CPU µs, working set, private bytes, stored samples, stored sample bytes (read from the store at most every 10 minutes, N3-CPU-DIAG) |
+  | `0x84` | `Catalog` reply | `1` unchanged + epoch, or `2` + epoch + entries (list ≤ 16 384, ids strictly increasing) of series id, metric, entity, source, unit (u8), kind (u8), resolution (finite f64 > 0), counter bits (option, 1-64) |
+  | `0x85` | `Inventory` reply | option of snapshot: `taken_at`, items (list ≤ 4096 of key, value); key = lower-case dotted words ≤ 96 B, value = text ≤ 1024 B |
+  | `0x86` | `SeriesData` | tier (u8: 1 raw, 2 L1, 3 L2), envelopes (list ≤ 64) of series id, columns (list ≤ 8192 of index (u16, strictly increasing, < 8192), first, min, max, last as f32), gaps (list ≤ 1024 of `from` < `to`, reason u8: 1 unknown, 2 suspend, 3 service stopped, 4 crash, 5 disk full, 6 time step) |
+  | `0x87` | `Subscribed` | `sub_id` (u64) |
+  | `0x88` | `Ack` | – |
+  | `0xC0` | live frame push | group id (u16), tick, samples (list ≤ 4096, series ids strictly increasing) of series id, flags (u8, known bits only), value (option of finite f64) |
+  | `0xC1` | `Lagged` push | frames dropped (u64) |
+  | `0xFF` | `Error` | as above |
+
+- `SourceStatus`: u8 tag (1 ok, 2 degraded, 3 unavailable, 4 disabled), then the `ReasonCode` (u16) and, for degraded
+  and unavailable, the detail (text ≤ 256 B). Unknown reason, unit, kind and error codes are refused.
+- Error codes (u16, append-only, golden `tests/golden/error-codes.txt`): 1 `ProtocolMismatch`, 2
+  `ClientKindNotAllowed`, 3 `HelloRequired`, 4 `Malformed`, 5 `TooLarge`, 6 `BadRequest`, 7 `UnknownSeries`, 8
+  `QuotaExceeded`, 9 `Timeout`, 10 `Cancelled`, 11 `Unavailable`, 12 `Internal`.
+- Every reply filled to all its caps fits in a 16 MiB frame (the largest, a full catalogue or 64 full envelopes, is
+  about 11 MB), and every request filled to its caps in a 64 KiB frame (M3a.1 tests).
+- Open: the inventory snapshot is a flat key/value list until the inventory providers fix its structure (M2b, M7a);
+  `QuerySeries` values are f32 as proposed by design review A5.
+
+### 6.5 Implementation (M3a.2-M3a.6, console host)
+
+- Crates: FFI in `perfy-win` (`pipe`, `sddl`, `token`, `sched`); names, descriptors, framed connections, the
+  `Listener` and the authenticating `Client` in `perfy-ipc`; the UI session, query pool and live ring in
+  `perfy-collector::ipc`. The console host serves the pipe with `--pipe <name>` or `PERFY_PIPE`; the pipe is created
+  before the runtime starts, so a taken name stops the host before anything runs. `--source synthetic` gives two
+  deterministic 1 Hz series for the end-to-end tests.
+- Limits: 16 connections in all (an extra connection is closed at once), 4 per caller SID (counted after the first
+  frame, which identification needs), `Hello` within 2 s, 10 min idle (a live subscription counts as activity), 5 s
+  write timeout per message plus 1 s per MiB, 8 subscriptions per connection, 64 KiB pipe buffers.
+- Requests are answered one at a time per connection, so `Cancel` always finds its request answered and returns
+  `Ack`. `Inventory` returns the last stored snapshot, read on the query pool (since track W; before, no snapshot),
+  and none before the first snapshot or while the store cannot be read: the UI refreshes it every 5 s and an error
+  would cost it the connection. Its keys include `gpu.N.name` (the D3DKMT adapter string) and `net.N.entity` with
+  `net.N.alias` (the interface alias, user text, escaped) for UIR-23. `Catalog`'s epoch is the catalogue
+  length (the catalogue is append-only). A `QuerySeries` reply carries the coarsest tier among its series, and gap
+  reasons are `Unknown` until the store records them.
+- Store reads run on 4 above-normal threads with a queue of 16 (`Unavailable` when full) and a 5 s timeout
+  (`Error{Timeout}`). The SQLite statements of a timed-out read are interrupted (`perfy_store::interrupt`,
+  T3-F01: the caller repeats the interrupt for at most 250 ms until the job ends), and a job whose caller was
+  answered `Timeout` before a thread took it is dropped unrun (BC-641). The job and its caller share one
+  deadline, and a job dropped at it is answered `Timeout`, not `Unavailable` (T3-F03). A job that panics is answered with `Error{Internal}` and its thread takes the next
+  job; `QuerySeries` ranges outside 2000-01-01 to 2200-01-01 UTC get `BadRequest` before any read (SG2 B1-F01,
+  BC-66).
+- Stop (SG2 B1-F02, BC-67): the host sets the pipe's stop flag, stops the runtime and flushes the store first, then
+  waits at most 2 s (`Layout::stop_wait`) for the connections and the query pool; sessions check the flag before
+  every push, cap their writes at 200 ms once it is set, and send at most 4 ring batches per subscription and round.
+  Queued queries are dropped at the stop. A client that reads slowly therefore cannot delay the final flush.
+- Live ring: 15 min of frames, at most 16 384 frames and 2^20 samples, fed by the runtime's sink after the writer's
+  queue. `Subscribe` starts at the ring's oldest frame (the backlog) and follows it; a client takes the store's data
+  before the first pushed tick of a group and the pushes from there (no hole or duplicate, tested with the real
+  writer). A subscriber behind the ring receives `Lagged{dropped}` and continues at the oldest frame; frames above
+  4096 samples are pushed in parts with the same group and tick.
+- Measured: `GetNamedPipeServerProcessId` and the descriptor read through a client handle describe the pipe, that is
+  its creator, not the instance that answers: a client connected to an instance that another process added still
+  sees the creator's PID and owner. The client checks therefore authenticate the name's creator, and they hold only
+  because no client ACE allows adding instances (`FILE_CREATE_PIPE_INSTANCE`). A squatter that fills the instance
+  slots of a running server's own name is reported with its PID unknown.
+- Free text (M3a.8): every error detail the session sends and every provider status detail in `Status` and
+  `Diagnostics` passes through `perfy_model::sanitize` with a `Redaction` of the data directory (`<data>`) and of
+  user-profile folders (`%USERPROFILE%`), within the 256-byte detail cap. The CLI client (`client`, `ClientError`) prints
+  server text through `sanitize::text`; it never trusts the server's escaping.
+- `Diagnostics` (M3a.11): the working set and private bytes of the host (`K32GetProcessMemoryInfo`) and the last
+  stage commit (the writer thread's clock time after the command that committed a stage row, read by the host from
+  the writer's status every 5 s, so up to 5 s old). `Status.config_error` reports a rejected `config.toml` (M3a.9).
+- Protocol 3 (track W): the runtime's sink keeps the latest process rows in the live ring (`LiveRing::set_processes`,
+  with the tick of the previous section of each group for the interval); `Processes` answers from memory without
+  the pool. `Timeline`, `Explain`, `Health` and `QuerySeriesMeans` run on the query pool; `Explain` holds a per-SID
+  slot (`Context::begin_explain`) that the pool job releases when it ends. Costly store reads (`QuerySeries`,
+  `QuerySeriesMeans`, `Timeline`, `Compare`, `Advice`, `Explain`) also take one of 2 job slots per caller SID
+  (`Limits::jobs_per_caller`, `Context::begin_job`), released when the pool job ends, also after its request timed
+  out; a third gets `Unavailable` ("2 store queries of this account are still running; retry later") without
+  reaching the pool, so one caller that re-sends a slow request on its 4 connections holds at most 2 of the 4
+  threads, and `Catalog`, `Inventory` and `Health` keep a thread (CR-R10-F02). Requests are still answered one at a time
+  per connection, so `Cancel` cannot interrupt an `Explain`: the 5 s query timeout bounds the wait, and the slot
+  bounds the work in the background to one recompute per caller. The refusals that clear by themselves (the pool
+  queue full, the job slots, a running `Explain`) end with `perfy_wire::ui::RETRY_LATER` ("retry later");
+  `ErrorReply::is_busy` is true for them and for a request's `Timeout`, and the window handles such a reply as its own
+  time-out (BUSY-1, DEC-134): the busy notice, the values kept, the request or the status refresh asked again on the
+  backoff, never a lost connection (H3-03). An error without a request (`idle for too long`) still ends the pipe.
+  Not done in v3: `Explain` of an episode id
+  (episodes carry no id on the wire; the client explains a second of the episode), gaps per cause in `Health` (no
+  machine-level gap series yet).
+- Not yet: `quick_check` on demand; per-provider CPU time (the runtime measures call durations, not thread CPU time;
+  reported as 0); the owner-only DACL of the console host's data directory.
+
+## 7. Agent pipe `\\.\pipe\Perfy.Agent.v1`
+
+### 7.1 Security descriptor and identity
+
+- Same descriptor as the UI pipe, with the same reader ACEs. A non-reader's agent is refused and exits
+  ([architecture.md](architecture.md) §6); a denied open by an agent that still passes its start check is a squatted
+  name or a configuration change, retried after a long wait (SG3A-F01).
+- The agent authenticates the server as in §4 before sending anything.
+- Agent identity = client session id (`GetNamedPipeClientSessionId`) + token user SID (checked impersonation). The
+  image path (NtQuerySystemInformation class 88, with the class-5 CreateTime unchanged after the check) is logged as a
+  diagnostic only: any process of the reader can start the real agent suspended and inject code, so the path is not
+  authentication.
+
+### 7.2 Messages
+
+| Direction | Messages | Milestone |
+|---|---|---|
+| agent → collector | `AgentHello`, `Heartbeat` | M3b (minimal agent) |
+| agent → collector | `SeriesRegister`, `Samples{qpc, values}`, `Foreground` (PID, CreateTime and image name, never a path; M8.18), `InputIdle`, `GameMode` | M4a, M8.18 |
+| collector → agent | `Shutdown`, maintenance-stop notice (MSI upgrade) | M3b |
+| collector → agent | `Configure` (enumerated settings only, never paths or strings) | M4a |
+
+Heartbeat interval and timeouts are fixed at M3b. The collector derives the Interactive flag from `InputIdle` and
+stores only that flag, never raw idle times. Window titles are never collected.
+
+Implemented (M4a.1, `perfy_wire::agent`, agent protocol version 1): the handshake reuses the frozen UI layouts (the
+agent's first message is the UI `Hello` with client kind 3, answered by the UI `HelloAck` or `Error`); later agent
+messages carry no request id. Agent to collector (tags 0x20-0x27, payload at most 16 KiB): `Heartbeat` (at least
+every 5 s), `Gpus` (the `SeriesRegister`: at most 8 GPUs by ADLX PnP instance id, each with the supported metrics of
+the closed `AgentMetric` enum and the unsupported ones with a `ReasonCode`; at most 256 series; lists in strictly
+increasing code order), `Samples{qpc, values}` (at most 256 GPU values in SI units), `Foreground` (agent protocol 2,
+M8.18: the foreground process's PID (u32), CreateTime (i64, 100 ns since 1601) and image name of 1 to 260 bytes without
+path separator, colon or control character, or none; protocol 1 carried the image name only), `InputIdle{idle_ms}`,
+`GameMode` (on,
+off), `BitLocker` (drive letter and raw `System.Volume.BitLockerProtection` value, letters in increasing order) and
+`GpuStatus` (the agent's GPU source status; since CP.1 the merged status of its AMD and NVIDIA sources: `Ok` when
+either runs, otherwise the most telling reason with each vendor's detail). Collector to agent (tags 0xA0-0xA1, at most 4 KiB): `Configure{gpu,
+gpu_interval_ms}` (a multiple of 250 ms in 250-5000) and `Shutdown{reason}` (1 stop: reconnect later; 2 maintenance
+and 3 duplicate: exit). Golden frames `perfy-wire/tests/golden/agent-*.hex`; campaigns of 10^5 cases per decoder in
+the default tier and 10^6 in `slow`.
+
+CP.1 (still agent protocol 2; agent and collector of one build only, checked at the `Hello`): `AgentMetric` codes
+13-26 carry the NVML metrics of NVIDIA GPUs (source `nvml`: utilisation, memory-controller activity, clocks, die
+temperature, board power, fan duty up to 2.0, VRAM used, P-state, clock-event reasons, PCIe throughput, generation and
+width); the agent declares the AMD GPUs first, then the NVIDIA ones, in its one `Gpus` list (sensors.md §5.7).
+
+GPU-POWER-CAP (#79, still agent protocol 3 for the same reason as CP.1): `AgentMetric` codes 27 `PowerLimit`
+(`gpu.power.limit`, W, 0-2000) and 28 `HotspotLimit` (`gpu.temp.hotspot.limit`, °C, 50-150), source `adlx`: the
+manual power limit read with the ADLX tuning getters (never a `Set*` call) and converted with the board-power sensor
+range maximum, and the hotspot sensor range maximum. Declared supported only when known at open, sent with every read,
+re-read every 60 s, none after a failed re-read. Review: docs/security/audits/N3-review-2026-10-19-gpucap.md.
+
+Agent protocol version 2 (M9.9): two more agent messages, tags 0x28 and 0x29: `Cooler{qpc, values}` (at most five
+values of the closed `CoolerMetric` enum, each metric once: coolant temperature, pump speed and duty, fan speed and
+duty, SI units) and `CoolerStatus` (the agent's cooler source status). The collector keeps only values within their
+ranges (`perfy_model::board::range`), at most two messages a second, with read times that never go back
+(`agent_hub::cooler_in`). Version 1 agents are refused like any other version.
+
+Agent protocol version 3 (X3D-PLACEMENT): one more agent message, tag 0x2A, `GameListed{pid, create_time, listed}`
+(u32, i64, u8: 1 yes, 2 no, 3 unknown): whether Windows lists the image of the agent's foreground process as a game
+(`HKCU\System\GameConfigStore\Children`, undocumented, read best effort by the agent: at most 4096 subkeys, paths of
+at most 8 KiB, only the file name compared). Entries without a path (Store titles) are counted: with any of them, an
+image that no path names is "no" only when the process is clearly not packaged (its image not under `\WindowsApps\`
+and no package identity, `GetPackageFullName`), else "unknown". The agent sends it after each `Foreground` with a
+process and when the answer changes (checked every 30 s). The earlier layouts are unchanged; version 2 agents are
+refused at the `Hello`. Golden frame `agent-game-listed.hex`.
+
+Server implemented (M4a.1, `perfy-collector/src/ipc/agent_session.rs`, `agent_hub.rs`): the service serves
+`\\.\pipe\Perfy.Agent.v1` next to the UI pipe, with the same descriptor and readers; it accepts only the agent
+client kind, and the UI pipe refuses that kind. A console-host pipe serves both message sets (§1). After the `Hello`
+(the agent protocol of this build, 2 since M9.9 and M8.18, and this build's id; an agent of another protocol or build gets
+`ProtocolMismatch` with a detail naming both versions and builds, which the agent logs before it retries, and the
+collector logs the refusal with the agent's session and PID) the agent is registered with its pipe client's session
+id, token user SID and
+PID; its image path is logged as a diagnostic. One agent per session: another one of the same session gets
+`QuotaExceeded` before `HelloAck`. Then `HelloAck`, `Configure` (`gpu` follows `[vendors] adlx`; sent again after a
+reload that changes it), and the data loop: a byte budget of 64 KiB/s with a one-second burst (`QuotaExceeded`), an
+undecodable message (`Malformed`) or one the hub refuses (`BadRequest`) closes the connection, and so does 15 s
+without a message (three heartbeats). The stop sends `Shutdown{Stop}`. `Status.no_agent_in_session` is true while
+the active console session (`WTSGetActiveConsoleSessionId`) has no registered agent.
+
+### 7.3 Agent data is untrusted input
+
+- `SeriesRegister` accepts only a closed, compiled-in metric enum, so an agent cannot add free-form names to the
+  append-only catalogue. At most 256 series per agent.
+- Rate limits: ≤ 2 samples/s per series, ≤ 64 KiB/s per agent.
+- Samples carry raw QPC values; the assembler maps them to ticks and sets LATE or STALE ([sensors.md](sensors.md) §14).
+- Hardware series (GPU sensors, NZXT Kraken) are used only from the agent of the active console session. They are
+  cross-checked against the D3DKMT temperature and the PDH GPU engine data; on disagreement they are marked Degraded
+  and excluded from advice.
+- `Foreground`, `InputIdle` and `GameMode` apply only to the sending agent's own session; a foreground outside
+  that session, or in session 0, is refused (M8.19, TM-81).
+- `GameListed` is kept only for the agent's current foreground report (same PID and CreateTime; a listing of
+  another process is dropped and counted in `stale_listings`, and a new foreground clears it). It is written as
+  `session.game_listed` (1 yes, 0 no, STALE when unknown) and changes only the wording of the GAME.cpu1t advice
+  (advisor.md §6.2); a tampered agent can make that advice show or hide its Game Bar step, nothing else.
+- `Status` reports `NoAgentInSession` when the active console session has no agent connection.
+- Implemented (M4a.1, `agent_hub.rs`): a declared GPU is kept only if `gpu/<instance>` is one of the collector's own
+  D3DKMT hardware GPUs; sample QPC times never go back and are at most 1 s ahead of the collector's clock; a value
+  of an undeclared or unsupported metric, of an unknown GPU or not finite is rejected and counted, and a finite
+  value outside the metric's physical range is kept and stored flagged IMPLAUSIBLE by the assembler (DEC-125,
+  IMPL-BOUNDARY collector side, 2026-10-12; cooler values alike); a (GPU, metric) pair twice in one message ends the connection; above 2 values per series and second the
+  value is dropped and counted. Only the console session's agent is read by the providers: the `agent` source
+  writes `session.interactive` (input within 60 s, from `InputIdle`; a report older than 10 s is STALE) and
+  `session.game_mode`, and reports `Unavailable{NoAgentInSession}` without an agent. The foreground report is kept
+  in memory; the collector's sink takes the row of the reported (PID, CreateTime) in its own process snapshot and
+  refuses the report when that row's image name differs, when the row is outside the agent's own session (the
+  session of its pipe client), in session 0, or a system process of the session (M8.19) (counted in
+  `foreground_refused`, logged with image names only; M8.18); the stored foreground is that row (M8.13). The agent's Game Mode and BitLocker facts go into the
+  inventory snapshots ([advisor.md](advisor.md) §3, M4a.2).
+- Agent sources (M4a.2, `perfy-agent/src/sources.rs`): `InputIdle` every second; `Foreground` (the foreground
+  window's process: its PID, and its CreateTime and image name from a class-5 process snapshot taken when the
+  foreground PID changes, M8.18) when it changes, checked every second; `GameMode` (`HKCU\Software\Microsoft\GameBar` `AutoGameModeEnabled`, absent = on) every 30 s when it
+  changes; `BitLocker` (shell property, fixed volumes) at each connection and every 10 minutes when it changes. All
+  are sent again after a reconnection.
+
+## 8. Broker pipe `\\.\pipe\Perfy.Broker.v1`
+
+- Owner SYSTEM; DACL: SYSTEM and `NT SERVICE\Perfy` only. Following §3:
+  `O:SYD:P(A;;FA;;;SY)(A;;0x0012008B;;;S-1-5-80-571165717-1733123474-1306267671-3442470543-793156743)` *(string
+  derived from these rules; fixed at M4b)*.
+- The broker parses only a fixed-size `Hello` and checks the client SID through a checked impersonation followed by
+  `RevertToSelf`; anything else closes the connection.
+- Records: fixed-layout sample and status records, so SYSTEM code parses no variable-length data. The collector
+  validates every record (sizes, ranges, QPC order) before use.
+- The collector, as client, applies §4: owner `S-1-5-18` and server PID equal to the `PerfyBroker` service PID. A
+  squatted broker pipe is refused (V3, M4 test). While the broker is absent or stopped, broker-backed providers report
+  `Unavailable{BrokerNotRunning}`.
+- Ryzen Master records arrive at most once per second ([sensors.md](sensors.md) §3.4).
+- Implemented (M4b.2, `crates/perfy-broker/src/broker/server.rs`): descriptor `perfy_wire::broker::pipe_sddl(SYSTEM,
+  NT SERVICE\Perfy)` = `O:S-1-5-18D:P(A;;FA;;;S-1-5-18)(A;;0x0012008B;;;S-1-5-80-571165717-1733123474-1306267671-3442470543-793156743)`
+  (the one definition, also used by `perfy_ipc::sddl::broker_pipe`; the SIDs and the client mask come from
+  `perfy_model::accounts`, BC-72); first instance with `FILE_FLAG_FIRST_PIPE_INSTANCE` ("pipe in use" stops the
+  start), listening-instance rule and squatter exit as §3; at most 2 connections. Per connection: exactly 72 bytes
+  of `Hello` within 2 s (fewer, more or none close it), then the token user from the checked identification-level
+  impersonation must be the client SID, then the `Hello` (protocol 2 since M9.3, the build id `perfy_wire::BUILD_ID`, the one
+  definition both sides use, SG3B-F07); any failure closes
+  the connection without a byte. Then `HelloAck`, the current statuses, and every status and sample the
+  supervisor publishes, numbered per connection; a byte from the client, a write that takes more than 2 s or a
+  subscriber queue of 64 records left full ends the connection. Each helper's samples reach that queue through a
+  token bucket (24 a second, burst 24, B1): a helper that floods well-formed samples loses the excess, with one
+  error event per run, instead of ending the collector's connection for both sources. Its statuses take a second
+  bucket (4 a second, burst 4, T5-F01); a status beyond it ends the run as malformed (one error event, then the
+  usual backoff), because a dropped status would leave a stale current status. A run that drops more than 240
+  samples (ten bursts) at once ends as malformed too (T5-F02); the allowance refills 4 drops a second (N1r2b-L02),
+  so drops spread over a long run never add up to an end; samples discarded while the services settle after a resume
+  take from the bucket too (N1r2b-I01); both flood error events take from the 30-an-hour budget of
+  the state events (N1r2b-L03), and the supervisor reads its helper's records through a
+  queue of 256 events, so a stalled supervisor blocks the helper's pipe instead of growing the broker. The record
+  reader stamps each record's arrival, and the buckets and the 3 s heartbeat use that time (N1r2b-L01), so records
+  that queued behind a stalled supervisor (a snapshot, an event-log write) are not taken for a flood or a hang. Console host (`perfy-broker --console --pipe
+  <perfy-test-<uuid>|perfy-dev-...>`, never a `Perfy.` name): owner the current user, client `--client-sid`
+  (default the current user).
+
+- Client implemented (M4b.3, `perfy-collector/src/broker_client.rs`): one connection thread; `connect` opens with
+  identification SQOS, runs `perfy_ipc::client::authenticate` (service: owner `S-1-5-18` and the PID of the running
+  `PerfyBroker`; console host: the current user) before the 72-byte `Hello` is written; each record must follow
+  `HelloAck` (protocol 2) with the next sequence number, statuses and samples must come from the `rmsdk` source,
+  statuses and board samples from the `pawnio` source (M9.3), and the sample QPC times of each source must not go
+  back nor be more than 1 s ahead of the collector's clock (SG5-F09, as for the agents); any failure drops the connection and the thread retries after 1 s,
+  doubling to 30 s. Test: a squatter owning a pipe of the broker's shape gets no byte
+  (`broker_client::tests::a_squatted_broker_pipe_is_refused_before_any_byte`).
+
+## 9. Helper pipes
+
+- The broker creates one anonymous pipe pair per helper with an explicit security descriptor. Only the two pipe ends
+  are inherited (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`); the helper runs in a job object with the limits of
+  [architecture.md](architecture.md) §3.2.
+- Same fixed-layout records as the broker pipe; the broker checks their size and forwards them to the collector only.
+- Supervision: a crashed helper is restarted with backoff (V3, M4); repeated crashes give `Unavailable{CrashLoop}`.
+  Design review A5 proposes killing and restarting a helper that sends no heartbeat for 3 s *(fixed at M4b)*.
+- Supervision implemented (M4b.2, `broker/supervisor.rs`): no record within 30 s of the start (or of a
+  resume) or within 3 s after `Running` kills the helper; a record of another source, out of sequence, or not
+  allowed in the helper's state (a sample before `Running`, a second `Starting` without a resume) kills it too;
+  restarts after 1 s, doubling to 60 s; 5 failures in a row give `Unavailable{CrashLoop}` (still retried every
+  60 s); a run of 60 s resets the count; a failure the helper explains with a configuration reason (allow-list,
+  signature, ACL, missing file, `Init` false) waits 10 minutes and is not a crash.
+- Implemented (M4b.1): `perfy_win::helper::spawn_piped` creates the two pipes (records: helper to broker; commands:
+  broker to helper) with the descriptor `O:<broker user>D:P(A;;FA;;;<broker user>)`, marks only the helper's two
+  ends inheritable and passes exactly those in `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`; their handle values reach the
+  helper in its environment (`PERFY_RECORDS_HANDLE`, `PERFY_COMMANDS_HANDLE`; the block is built from scratch, so no
+  inherited value can name another handle), and `ChildChannel::from_environment` accepts only open pipe handles,
+  once per process. The parent closes its copies of the helper's ends after creation, so its blocking read ends when
+  the helper exits. Layouts (`perfy_wire::broker`, protocol 2 since M9.3; protocol 1 lacked the `pawnio` source
+  and the board sample): `Hello` 72 bytes (magic `PBH1`, `u32` protocol
+  version, build id NUL-padded to 64 bytes); every record 128 bytes (magic `PBR1`, kind, source, reserved zero,
+  `u64` sequence, `u64` QPC, then a `HelloAck`, a status with state, reason code, `u32` code and 64 bytes of
+  printable ASCII, a Ryzen Master sample with a presence mask, the core count and 16 finite `f32` values, or a
+  PawnIO board sample (source `pawnio`, kind 4: group code at 24 (Super I/O temperatures,
+  voltages, fan speeds, fan duties, CPU temperatures, DIMM temperatures, then the append-only Intel package values,
+  Intel core temperatures and Intel core voltages, codes 7-9, cpu-support.md §4.3), flags at 25 (bit 0: contended, every
+  value absent), zero at 26-27, presence mask at 28, 24 `f32` values from 32; a value beyond the group's capacity
+  or not finite is refused)); a finite value outside its physical range is carried as read, and the collector
+  stores it flagged IMPLAUSIBLE (DEC-125, IMPL-BOUNDARY); commands 16 bytes (`Resume`, `Stop`). Decoders refuse non-zero reserved bytes and anything
+  outside the layout, so every accepted record is canonical (round-trip and arbitrary-byte tests; structured
+  mutations of valid `Record`, `Hello` and `Command` messages, with bit flips, fields set to edge values and changed
+  lengths, 10^5 cases per parser in the default tier and 10^6 in `slow`, each asserting that at least 5 % of the
+  mutated inputs decode and that the refusals past the magic and length are reached, SG3B-F06; slow run of
+  2026-10-04: 289 750, 248 219 and 184 498 of 10^6 decoded, 18, 3 and 3 distinct refusals, 2.5 s).
+
+## 10. Verification
+
+- DACL tests without admin rights, using restricted tokens derived from the test's own token (`CreateRestrictedToken`
+  + `ImpersonateLoggedOnUser`; no privilege needed):
+  - T1: user SID and INTERACTIVE set deny-only: opening the UI pipe is denied.
+  - T2: a stand-in reader opening with the explicit mask is allowed; GENERIC_WRITE is denied; `CreateNamedPipe` on the
+    same name is denied; a non-reader is denied on the agent pipe.
+  - T3: low integrity: denied.
+- Squat-before-start: a standard user and a service account holding SeImpersonatePrivilege create the pipe names first;
+  every client refuses, and nothing above identification level is obtained.
+- Churn: 1000 connects while another user loops `CreateNamedPipe`; the squatter never wins the name.
+- A second server using `FILE_FLAG_FIRST_PIPE_INSTANCE` fails with ERROR_ACCESS_DENIED and a clear "pipe in use"
+  message. Remote rejection: an `hw` test connects through `\\127.0.0.1\pipe\<name>` and is refused.
+- Console-host end-to-end tests with the real CLI clients: `Hello`, `Catalog`, `QuerySeries`, `Subscribe`, clean stop;
+  protocol mismatch; oversize frames; slow and silent clients; quotas; agent identity.
+- Broker (M4): only the service SID is accepted; the collector refuses a squatted broker pipe; helper crash and
+  restart.
+- Gate items: SG2 (UI and agent pipes, squatting, quotas, client-side exports) and SG3 (agent identity and limits,
+  broker pipe, helpers) in [../security/gate-checklists.md](../security/gate-checklists.md).

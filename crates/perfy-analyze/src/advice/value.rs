@@ -1,0 +1,332 @@
+//! Parsers of inventory values (external input: SMBIOS, registry and device strings as the collector wrote
+//! them). Each returns `None` on anything it does not recognise; no value is ever guessed.
+
+const KIB: u64 = 1 << 10;
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+/// A size written by the collector's `bytes_text` (`16 GiB`, `256 MiB`, `16188.5 MiB`, `1000 B`), also `KiB`
+/// and whole `GB` / `MB` (SI) as SMBIOS tools write them.
+pub fn bytes(text: &str) -> Option<u64> {
+    let (number, unit) = text.trim().split_once(' ')?;
+    let scale: u64 = match unit.trim() {
+        "B" => 1,
+        "KiB" => KIB,
+        "MiB" => MIB,
+        "GiB" => GIB,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        _ => return None,
+    };
+    let (whole, frac) = number.split_once('.').unwrap_or((number, ""));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let frac_ok = if number.contains('.') {
+        digits(frac) && frac.len() <= 3
+    } else {
+        true
+    };
+    if !digits(whole) || !frac_ok {
+        return None;
+    }
+    let whole: u64 = whole.parse().ok()?;
+    let mut out = whole.checked_mul(scale)?;
+    if !frac.is_empty() {
+        let f: u64 = frac.parse().ok()?;
+        let denominator = 10u64.checked_pow(u32::try_from(frac.len()).ok()?)?;
+        out = out.checked_add(f.checked_mul(scale)?.checked_div(denominator)?)?;
+    }
+    Some(out)
+}
+
+/// A transfer rate in MT/s: `4800`, `4800 MT/s` or `4800 MHz` (older SMBIOS tools; for DDR the SMBIOS 3.x
+/// value is MT/s). Zero means unknown in SMBIOS and gives `None`.
+pub fn mts(text: &str) -> Option<u32> {
+    let t = text.trim();
+    let number = t
+        .strip_suffix("MT/s")
+        .or_else(|| t.strip_suffix("MHz"))
+        .unwrap_or(t)
+        .trim();
+    let v: u32 = (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| number.parse().ok())
+        .flatten()?;
+    (1..=20_000).contains(&v).then_some(v)
+}
+
+/// A voltage in millivolts: `1100 mV` or `1.1 V` / `1.10 V`. Zero means unknown in SMBIOS and gives `None`.
+pub fn millivolts(text: &str) -> Option<u32> {
+    let t = text.trim();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let v = if let Some(mv) = t.strip_suffix("mV") {
+        let mv = mv.trim();
+        if !digits(mv) {
+            return None;
+        }
+        mv.parse::<u32>().ok()?
+    } else {
+        let v = t.strip_suffix('V')?.trim();
+        let (whole, frac) = v.split_once('.').unwrap_or((v, ""));
+        let frac_ok = !v.contains('.') || (digits(frac) && frac.len() <= 3);
+        if !digits(whole) || !frac_ok {
+            return None;
+        }
+        let padded = format!("{frac:0<3}");
+        whole
+            .parse::<u32>()
+            .ok()?
+            .checked_mul(1000)?
+            .checked_add(padded.parse::<u32>().ok()?)?
+    };
+    (1..=5000).contains(&v).then_some(v)
+}
+
+/// A hexadecimal revision: `0x0B404027` or `0B404027` (at most 16 digits).
+pub fn hex(text: &str) -> Option<u64> {
+    let t = text.trim();
+    let digits = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t);
+    if digits.is_empty() || digits.len() > 16 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
+}
+
+/// A non-negative decimal count.
+pub fn count(text: &str) -> Option<u64> {
+    let t = text.trim();
+    (!t.is_empty() && t.len() <= 19 && t.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| t.parse().ok())
+        .flatten()
+}
+
+/// The pagefile entries of a `custom` `pagefile.config` (`C:\pagefile.sys 20480 40960; D:\pagefile.sys 0 0`):
+/// each entry's initial and maximum size in MiB (the registry's "MB"); `None` when one entry does not parse.
+pub fn pagefile_sizes(config: &str) -> Option<Vec<(String, u64, u64)>> {
+    let mut out = Vec::new();
+    for entry in config.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        let fields: Vec<&str> = entry.split_whitespace().collect();
+        let [path, initial, maximum] = fields.as_slice() else {
+            return None;
+        };
+        out.push(((*path).to_owned(), count(initial)?, count(maximum)?));
+    }
+    Some(out)
+}
+
+/// Bytes as GiB with one decimal (`76.3 GiB`), as the UI writes memory amounts everywhere.
+pub fn gib_text(b: u64) -> String {
+    format!("{:.1} GiB", b as f64 / GIB as f64)
+}
+
+/// `n` with its digits in groups of three, separated by a narrow no-break space (U+202F), as the SI brochure
+/// writes large numbers: `229 376` (LUI-61).
+pub fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    let mut left = digits.len();
+    for c in digits.chars() {
+        if left != digits.len() && left.is_multiple_of(3) {
+            out.push('\u{202F}');
+        }
+        out.push(c);
+        left = left.saturating_sub(1);
+    }
+    out
+}
+
+/// Bytes moved per transfer by a dual-channel desktop memory system (2 × 64-bit channels).
+pub const DRAM_BYTES_PER_TRANSFER: f64 = 16.0;
+
+/// `bw_dram` (ai-inference.md §3): the theoretical system memory bandwidth, 16 B × MT/s, bytes/s (76.8 GB/s at
+/// 4800 MT/s, 96 GB/s at 6000).
+pub fn dram_bandwidth(mts: u32) -> f64 {
+    DRAM_BYTES_PER_TRANSFER * f64::from(mts) * 1e6
+}
+
+/// `bw_vram` (ai-inference.md §3) from a GPU fact's or ADLX's `VRAMBandwidth` in GB/s, bytes/s.
+pub fn vram_bandwidth(gbps: u32) -> f64 {
+    f64::from(gbps) * 1e9
+}
+
+/// The token-rate ceiling of a placement (ai-inference.md §4.4, AI-D1): one token reads every resident weight
+/// once, so with `vram_bytes` in VRAM and `ram_bytes` read from system memory
+/// `time per token ≥ vram_bytes / bw_vram + ram_bytes / bw_dram` and the ceiling is its inverse, in tokens/s.
+/// The sizes stand in for the weights (`vram_p` and `shared_p` include the KV cache), so the ceiling is a lower
+/// bound of the true ceiling. `None` without bytes, or without a positive bandwidth for a part that has bytes.
+pub fn token_ceiling(vram_bytes: u64, ram_bytes: u64, bw_vram: f64, bw_dram: f64) -> Option<f64> {
+    let part = |bytes: u64, bw: f64| match bytes {
+        0 => Some(0.0),
+        b => (bw.is_finite() && bw > 0.0).then(|| b as f64 / bw),
+    };
+    let seconds = part(vram_bytes, bw_vram)? + part(ram_bytes, bw_dram)?;
+    (seconds > 0.0).then(|| 1.0 / seconds)
+}
+
+/// The ceiling now and with each fix of ai-inference.md §4.4, tokens/s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CeilingGains {
+    pub now: f64,
+    /// Everything in VRAM (`ram_bytes` moved to VRAM): a smaller model or quantisation, a shorter context, or
+    /// closing the programs that hold VRAM. `None` when the model already is all in VRAM.
+    pub all_in_vram: Option<f64>,
+    /// EXPO: system memory bandwidth × `expo` (1.25 from DDR5-4800 to 6000). `None` without a part in system
+    /// memory.
+    pub expo: Option<f64>,
+}
+
+/// [`token_ceiling`] now and with each fix; `None` when the ceiling now has no value.
+pub fn ceiling_gains(
+    vram_bytes: u64,
+    ram_bytes: u64,
+    bw_vram: f64,
+    bw_dram: f64,
+    expo: f64,
+) -> Option<CeilingGains> {
+    let now = token_ceiling(vram_bytes, ram_bytes, bw_vram, bw_dram)?;
+    let offloaded = ram_bytes > 0;
+    Some(CeilingGains {
+        now,
+        all_in_vram: offloaded
+            .then(|| token_ceiling(vram_bytes.saturating_add(ram_bytes), 0, bw_vram, bw_dram))
+            .flatten(),
+        expo: offloaded
+            .then(|| token_ceiling(vram_bytes, ram_bytes, bw_vram, bw_dram * expo))
+            .flatten(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_numbers_are_grouped_by_three_digits() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(4096), "4\u{202F}096");
+        assert_eq!(grouped(229_376), "229\u{202F}376");
+        assert_eq!(grouped(1_234_567), "1\u{202F}234\u{202F}567");
+    }
+
+    #[test]
+    fn bytes_read_the_collector_formats() {
+        assert_eq!(bytes("16 GiB"), Some(16 * GIB));
+        assert_eq!(bytes("256 MiB"), Some(256 * MIB));
+        assert_eq!(bytes("16188.5 MiB"), Some(16188 * MIB + MIB / 2));
+        assert_eq!(bytes("2021.8 MiB"), Some(2021 * MIB + 8 * MIB / 10));
+        assert_eq!(bytes("1000 B"), Some(1000));
+        assert_eq!(bytes("32 GB"), Some(32_000_000_000));
+        for bad in [
+            "",
+            "16",
+            "16GiB",
+            "16 gib",
+            "-1 GiB",
+            "1.2.3 MiB",
+            "1. MiB",
+            ".5 MiB",
+            "1.2345 MiB",
+            "99999999999999999999 GiB",
+            "18446744073709551615 GiB",
+        ] {
+            assert_eq!(bytes(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rates_voltages_hex_and_counts() {
+        assert_eq!(mts("4800 MT/s"), Some(4800));
+        assert_eq!(mts("6000"), Some(6000));
+        assert_eq!(mts("3200 MHz"), Some(3200));
+        for bad in ["", "0", "MT/s", "48 00", "-4800", "fast", "99999"] {
+            assert_eq!(mts(bad), None, "{bad:?}");
+        }
+        assert_eq!(millivolts("1100 mV"), Some(1100));
+        assert_eq!(millivolts("1.1 V"), Some(1100));
+        assert_eq!(millivolts("1.35 V"), Some(1350));
+        for bad in ["", "0 mV", "1,1 V", "1.1", "V", "1.1234 V", "9 V", "1. V"] {
+            assert_eq!(millivolts(bad), None, "{bad:?}");
+        }
+        assert_eq!(hex("0x0B404027"), Some(0x0B40_4027));
+        assert_eq!(hex("0b404032"), Some(0x0B40_4032));
+        for bad in ["", "0x", "0xZZ", "0x11112222333344445"] {
+            assert_eq!(hex(bad), None, "{bad:?}");
+        }
+        assert_eq!(count(" 746 "), Some(746));
+        assert_eq!(count("7.5"), None);
+    }
+
+    #[test]
+    fn pagefile_sizes_parse_custom_entries_only() {
+        assert_eq!(
+            pagefile_sizes(r"C:\pagefile.sys 20480 40960; D:\pagefile.sys 0 0"),
+            Some(vec![
+                (r"C:\pagefile.sys".to_owned(), 20_480, 40_960),
+                (r"D:\pagefile.sys".to_owned(), 0, 0),
+            ])
+        );
+        assert_eq!(pagefile_sizes(r"?:\pagefile.sys"), None);
+        assert_eq!(pagefile_sizes(r"C:\pagefile.sys x 1"), None);
+        assert_eq!(pagefile_sizes(""), Some(vec![]));
+        assert_eq!(gib_text(81_940_000_000), "76.3 GiB");
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6 * b.abs().max(1.0)
+    }
+
+    /// AI.3: the bandwidths of this machine: RX 9070 640 GB/s, DDR5 at 4800 MT/s 76.8 GB/s, at 6000 96 GB/s.
+    #[test]
+    fn bandwidths_of_the_reference_machine() {
+        assert!(close(vram_bandwidth(640), 640e9));
+        assert!(close(dram_bandwidth(4800), 76.8e9));
+        assert!(close(dram_bandwidth(6000), 96e9));
+    }
+
+    /// AI.3: a 21.4 GB placement on the RX 9070, 15.1 GB in VRAM and 6.3 GB in system memory at 4800 MT/s:
+    /// 15.1 / 640 + 6.3 / 76.8 = 0.105625 s per token, about 9.5 tokens/s; all in VRAM 21.4 / 640 s, about
+    /// 29.9 tokens/s; with EXPO (96 GB/s) 0.089219 s, about 11.2 tokens/s.
+    #[test]
+    fn the_ceiling_of_a_partial_offload_and_its_fixes() {
+        let (vram, dram) = (vram_bandwidth(640), dram_bandwidth(4800));
+        let g = ceiling_gains(15_100_000_000, 6_300_000_000, vram, dram, 1.25).expect("ceiling");
+        assert!(close(g.now, 1.0 / 0.105_625), "{}", g.now);
+        assert!(close(g.all_in_vram.expect("all in VRAM"), 640.0 / 21.4));
+        assert!(close(
+            g.expo.expect("EXPO"),
+            1.0 / (15.1 / 640.0 + 6.3 / 96.0)
+        ));
+        assert!(g.now < g.expo.unwrap_or(0.0) && g.expo < g.all_in_vram);
+    }
+
+    #[test]
+    fn a_model_all_in_vram_has_the_vram_ceiling_and_no_fix() {
+        let g = ceiling_gains(
+            12_000_000_000,
+            0,
+            vram_bandwidth(640),
+            dram_bandwidth(4800),
+            1.25,
+        )
+        .expect("ceiling");
+        assert!(close(g.now, 640.0 / 12.0));
+        assert_eq!((g.all_in_vram, g.expo), (None, None));
+        // CPU inference: every byte from system memory.
+        let cpu = token_ceiling(0, 8_000_000_000, vram_bandwidth(640), dram_bandwidth(4800))
+            .expect("CPU ceiling");
+        assert!(close(cpu, 76.8 / 8.0));
+    }
+
+    #[test]
+    fn a_ceiling_needs_bytes_and_the_bandwidth_of_each_part() {
+        assert_eq!(token_ceiling(0, 0, 640e9, 76.8e9), None);
+        assert_eq!(token_ceiling(1, 0, 0.0, 76.8e9), None);
+        assert_eq!(token_ceiling(1, 1, 640e9, f64::NAN), None);
+        assert!(
+            token_ceiling(1_000_000_000, 0, 640e9, 0.0).is_some(),
+            "no RAM part"
+        );
+    }
+}

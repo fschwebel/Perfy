@@ -1,0 +1,445 @@
+//! testing.md §5 and §7: the committed, scrubbed native trace `tests/fixtures/traces/` [`TRACE`] replayed through
+//! the console host at maximum speed: the `query` outputs match their golden files, and the pipe server serves
+//! exactly the trace's frames (in-process client) and the golden `client subscribe` listing, with the online
+//! classifier's label frames between them (BC-310).
+
+use perfy_ipc::client::{Client, ExpectedOwner, ServerCheck, ServerPid};
+use perfy_ipc::name::test_name;
+use perfy_model::frame::GroupFrame;
+use perfy_model::identity::{SeriesId, SeriesKey};
+use perfy_replay::trace::Trace;
+use perfy_testkit::TestDir;
+use perfy_wire::ui::{CatalogReply, ClientKind, Push, Reply, Request, SeriesSelection};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// The committed trace (README row in `tests/fixtures/traces/README.md`).
+const TRACE: &str = "e2e-native-20261004.ptrace";
+/// One second after its last tick: the end of the query ranges.
+const END: &str = "2026-10-04T08:27:23Z";
+const WAIT: Duration = Duration::from_secs(10);
+
+fn exe() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_perfy-collector"))
+}
+
+fn trace_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/traces")
+        .join(TRACE)
+}
+
+fn trace() -> Trace {
+    Trace::from_bytes(&std::fs::read(trace_path()).expect("the committed trace")).expect("valid")
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "exit {:?}\n{}\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn golden(name: &str, actual: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("golden")
+        .join(name);
+    perfy_testkit::golden::assert_text(&path, actual);
+}
+
+fn query(data: &Path, args: &[&str]) -> String {
+    let out = exe()
+        .arg("query")
+        .arg("--data-dir")
+        .arg(data)
+        .args(args)
+        .output()
+        .expect("the binary starts");
+    assert!(out.status.success(), "{}", text(&out));
+    String::from_utf8(out.stdout).expect("UTF-8")
+}
+
+/// The fixed end of the query ranges is one second after the trace's last tick.
+#[test]
+fn the_query_end_follows_the_committed_trace() {
+    let t = trace();
+    let last = t.frames.last().expect("frames").tick;
+    let end = perfy_model::time::Timestamp::from_secs(1_791_102_443);
+    assert_eq!(last.checked_add_micros(1_000_000), Some(end), "{END}");
+}
+
+#[test]
+fn the_committed_trace_replays_into_the_query_goldens() {
+    let dir = TestDir::new("collector-replay-goldens");
+    let data = dir.join("data");
+    let out = exe()
+        .arg("--console")
+        .arg("--data-dir")
+        .arg(&data)
+        .arg("--source")
+        .arg(format!("replay:{}", trace_path().display()))
+        .args(["--replay-speed", "max", "--interval-s", "3600"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("the binary starts");
+    let all = text(&out);
+    assert!(out.status.success(), "{all}");
+    let t = trace();
+    let n = t.frames.len();
+    assert!(
+        all.contains(&format!(
+            "replay: {n} of {n} frame(s) read replayed, 0 skipped"
+        )),
+        "{all}"
+    );
+    golden("replay-series.txt", &query(&data, &["series"]));
+    golden("replay-now.txt", &query(&data, &["now"]));
+    golden(
+        "replay-history-busy.txt",
+        &query(
+            &data,
+            &[
+                "history",
+                "cpu.busy",
+                "--entity",
+                "cpu/pkg0",
+                "--minutes",
+                "2",
+                "--end",
+                END,
+            ],
+        ),
+    );
+    for by in ["cpu", "memory", "io"] {
+        golden(
+            &format!("replay-top-{by}.txt"),
+            &query(&data, &["top", "--minutes", "2", "--by", by, "--end", END]),
+        );
+    }
+}
+
+/// A console host replaying the committed trace with a pipe.
+struct Host {
+    child: std::process::Child,
+    lines: mpsc::Receiver<String>,
+    name: String,
+    _dir: TestDir,
+}
+
+impl Host {
+    fn start() -> Host {
+        let dir = TestDir::new("collector-replay-pipe");
+        let name = test_name();
+        let mut child = exe()
+            .arg("--console")
+            .arg("--data-dir")
+            .arg(dir.join("data"))
+            .args(["--pipe", &name, "--source"])
+            .arg(format!("replay:{}", trace_path().display()))
+            .args(["--replay-speed", "max", "--interval-s", "3600"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the binary starts");
+        let stdout = child.stdout.take().expect("stdout");
+        let (send, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = send.send(line);
+            }
+        });
+        let host = Host {
+            child,
+            lines,
+            name,
+            _dir: dir,
+        };
+        host.expect_line("replay finished: the pipe is served until the host is stopped");
+        host
+    }
+
+    fn expect_line(&self, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) if line.contains(text) => return,
+                Ok(_) => {}
+                Err(_) => panic!("no line with {text:?} from the console host"),
+            }
+        }
+    }
+
+    fn stop(mut self) {
+        if let Some(stdin) = self.child.stdin.as_mut() {
+            let _ = writeln!(stdin, "q");
+        }
+        let start = Instant::now();
+        while self.child.try_wait().expect("try_wait").is_none() {
+            assert!(start.elapsed() < WAIT, "the host did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.expect_line("stopped (stop requested)");
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A frame with its samples named by key, values bit for bit.
+fn keyed(f: &GroupFrame, key: impl Fn(SeriesId) -> SeriesKey) -> String {
+    let mut samples: Vec<String> = f
+        .samples
+        .iter()
+        .map(|(id, s)| {
+            format!(
+                "{:?}={:?}/{:02x}",
+                key(*id),
+                s.value.map(f64::to_bits),
+                s.flags.bits()
+            )
+        })
+        .collect();
+    samples.sort();
+    format!("{} g{} {}", f.tick.micros(), f.group.0, samples.join(" "))
+}
+
+/// The stored group of the online classifier's label frames (`perfy_collect::groups::LABEL_GROUP`).
+const LABEL_GROUP: u16 = 10;
+
+/// The pipe's subscription serves the replayed frames from the live ring: exactly the trace's frames, in order,
+/// and between them one label frame per second of the 1 s group (BC-310: the live label of UIR-08).
+#[test]
+fn os_the_pipe_serves_the_replayed_frames() {
+    let t = trace();
+    let host = Host::start();
+    let check = ServerCheck {
+        owner: ExpectedOwner::CurrentUser,
+        pid: ServerPid::Is(host.child.id()),
+    };
+    let mut c = Client::connect(&host.name, &check, ClientKind::Cli, WAIT).expect("client");
+    let Reply::Catalog(CatalogReply::Full { series, .. }) = c
+        .request(Request::Catalog { epoch: 0 }, WAIT)
+        .expect("catalog")
+    else {
+        panic!("no full catalogue");
+    };
+    let keys: BTreeMap<SeriesId, SeriesKey> =
+        series.into_iter().map(|e| (e.id, e.desc.key)).collect();
+    let Reply::Subscribed { .. } = c
+        .request(Request::Subscribe(SeriesSelection::All), WAIT)
+        .expect("subscribe")
+    else {
+        panic!("not subscribed");
+    };
+    // The classifier may still be labelling the last seconds when the replay ends: read until the pipe has
+    // been quiet for 2 s after the trace's frames.
+    let (mut frames, mut labels) = (Vec::new(), Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut quiet_since = Instant::now();
+    while Instant::now() < deadline
+        && (frames.len() < t.frames.len() || quiet_since.elapsed() < Duration::from_secs(2))
+    {
+        match c.next_push(Duration::from_millis(200)).expect("push") {
+            Some((_, Push::Frame(f))) if f.group.0 == LABEL_GROUP => {
+                labels.push(f);
+                quiet_since = Instant::now();
+            }
+            Some((_, Push::Frame(f))) => {
+                frames.push(f);
+                quiet_since = Instant::now();
+            }
+            Some((_, Push::Lagged { dropped })) => panic!("lagged by {dropped}"),
+            None => {}
+        }
+    }
+    let served: Vec<String> = frames
+        .iter()
+        .map(|f| keyed(f, |id| keys[&id].clone()))
+        .collect();
+    let expected: Vec<String> = t
+        .frames
+        .iter()
+        .map(|f| {
+            keyed(f, |id| {
+                t.header.series(id).expect("series").desc.key.clone()
+            })
+        })
+        .collect();
+    assert_eq!(served, expected);
+    let seconds: Vec<i64> = t
+        .frames
+        .iter()
+        .filter(|f| f.group.0 == 1)
+        .map(|f| f.tick.micros())
+        .collect();
+    let labelled: Vec<i64> = labels.iter().map(|f| f.tick.micros()).collect();
+    assert_eq!(labelled, seconds, "one label frame per second, in order");
+    let state = keys
+        .iter()
+        .find(|(_, k)| k.metric.as_str() == "label.state" && k.entity.as_str() == "sys")
+        .map(|(id, _)| *id)
+        .expect("label.state on sys");
+    assert!(
+        labels.iter().all(|f| f
+            .samples
+            .iter()
+            .any(|(id, s)| *id == state && s.value.is_some())),
+        "every label frame carries label.state"
+    );
+
+    // The listing of every frame in the ring, label frames left out (their place among the trace's frames
+    // depends on the classifier thread's timing).
+    let out = exe()
+        .args(["client", "--pipe", &host.name, "subscribe"])
+        .arg((t.frames.len() + labels.len()).to_string())
+        .output()
+        .expect("the binary starts");
+    assert!(out.status.success(), "{}", text(&out));
+    let listing = String::from_utf8(out.stdout).expect("UTF-8");
+    let listing: String = listing
+        .lines()
+        .filter(|l| {
+            !l.starts_with("subscription ") && !l.contains(&format!(" group {LABEL_GROUP}: "))
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    golden("replay-subscribe.txt", &listing);
+    drop(c);
+    host.stop();
+}
+
+/// UIR-39, UIR-40 (protocol 3): over a console-host pipe, `Processes` serves the rows of the trace's last process
+/// tick with the time since the tick before; `Timeline` and `Explain` answer for the replayed range, and
+/// `QuerySeriesMeans` returns the `QuerySeries` envelopes with means within each column; `QuerySeriesCoverage`
+/// (protocol 6) the same with each series' period and each column's sample count.
+#[test]
+fn os_the_pipe_serves_process_rows_timeline_and_explain_of_the_replay() {
+    use perfy_wire::timeline::{TimelinePer, TimelineRequest};
+    use perfy_wire::ui::SeriesQuery;
+    let t = trace();
+    let host = Host::start();
+    let check = ServerCheck {
+        owner: ExpectedOwner::CurrentUser,
+        pid: ServerPid::Is(host.child.id()),
+    };
+    let mut c = Client::connect(&host.name, &check, ClientKind::Ui, WAIT).expect("client");
+    let Reply::Processes(Some(p)) = c.request(Request::Processes, WAIT).expect("processes") else {
+        panic!("no process rows");
+    };
+    let mut sections: Vec<_> = t.processes.iter().filter(|s| s.group == p.group).collect();
+    sections.sort_by_key(|s| s.tick);
+    let last = sections.last().expect("the trace has process rows");
+    let before = sections[sections.len() - 2];
+    assert_eq!(p.tick, last.tick);
+    assert_eq!(
+        p.interval_us,
+        u64::try_from(last.tick.micros_since(before.tick)).expect("positive")
+    );
+    let images = |rows: &[perfy_model::process::ProcessRow]| {
+        let mut v: Vec<String> = rows.iter().map(|r| r.image.to_string()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(images(&p.data.rows), images(&last.data.rows));
+    assert!(p.data.rows.iter().all(|r| r.session.is_none()));
+
+    let first = t.frames.iter().map(|f| f.tick).min().expect("frames");
+    let end = t.frames.iter().map(|f| f.tick).max().expect("frames");
+    let to = perfy_model::time::Timestamp::from_micros(end.micros() + 1_000_000);
+    for per in [TimelinePer::Second, TimelinePer::Minute] {
+        let request = TimelineRequest {
+            from: first,
+            to,
+            per,
+            workload: None,
+        };
+        let reply = c
+            .request(Request::Timeline(request), WAIT)
+            .expect("timeline");
+        let Reply::Timeline(tl) = reply else {
+            panic!("not a timeline: {reply:?}");
+        };
+        assert!(tl.from <= first && tl.to >= to, "{per:?}");
+    }
+    match c.request(Request::Explain { at: end }, WAIT) {
+        Ok(Reply::Explain(e)) => assert!(!e.lines.is_empty()),
+        Err(perfy_ipc::client::ClientError::Server(e)) => {
+            assert_eq!(e.code, perfy_wire::ui::ErrorCode::BadRequest, "{e:?}")
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let Reply::Catalog(CatalogReply::Full { series, .. }) = c
+        .request(Request::Catalog { epoch: 0 }, WAIT)
+        .expect("catalog")
+    else {
+        panic!("no full catalogue");
+    };
+    let query = SeriesQuery {
+        ids: series.iter().take(8).map(|e| e.id).collect(),
+        from: first,
+        to,
+        px: 64,
+    };
+    // The writer commits the replay's last stage rows a few seconds after the replay ends: compare once two plain
+    // queries around the means query agree.
+    let plain = |c: &mut Client| {
+        let Reply::SeriesData(d) = c
+            .request(Request::QuerySeries(query.clone()), WAIT)
+            .expect("query")
+        else {
+            panic!("no series data");
+        };
+        d
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let before = plain(&mut c);
+        let Reply::SeriesMeans(means) = c
+            .request(Request::QuerySeriesMeans(query.clone()), WAIT)
+            .expect("means")
+        else {
+            panic!("no means");
+        };
+        // Protocol 6: the same envelopes and means with the sample counts.
+        let Reply::SeriesCoverage(coverage) = c
+            .request(Request::QuerySeriesCoverage(query.clone()), WAIT)
+            .expect("coverage")
+        else {
+            panic!("no coverage");
+        };
+        let after = plain(&mut c);
+        // Until the first stage commit both plain queries can be empty, and equal.
+        let stored = before.series.iter().any(|e| !e.columns.is_empty());
+        if before == after && stored {
+            assert_eq!(coverage.clone().into_means(), means);
+            let (data, m) = means.split();
+            assert_eq!(data, before);
+            assert!(m.iter().flatten().count() > 0, "the replay has values");
+            let (_, _, counts) = coverage.split();
+            assert!(counts.iter().all(|c| c.period_us > 0));
+            assert!(counts.iter().flat_map(|c| &c.samples).all(|n| *n > 0));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the store kept changing or stayed empty"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    drop(c);
+    host.stop();
+}

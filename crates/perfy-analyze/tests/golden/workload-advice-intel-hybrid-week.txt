@@ -1,0 +1,85 @@
+Telemetry advice as of 2026-10-04; data 2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z; classifier version none
+Per workload: free fixes first (by score), then purchases; purchases only once the evidence minimum is met.
+
+GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
+  Evidence minimum ≥ 3 sessions and ≥ 3 h: met
+  States: LIMITED 55.0 %, UNCONSTRAINED 45.0 %
+  Limiters (dominant share): GPU 1002:7550 30.0 %, CPU_1T 25.0 %
+  Frame rate: median session p50 60.0 fps, lowest p1 41.0 fps
+  GAME.cpu1t Main thread limits the game: advised (cost free, score 0.123, confidence High)
+    One CPU thread limited the game in 25 % of 16 h of gaming over 4 days: the game waited for its main thread while the other cores had time to spare. Perfy is confident: the readings behind this were clear.
+    Evidence:
+      - telemetry label.role.cpu_1t: one thread limited 25 % of gaming time
+      - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
+    Free fixes:
+      1. See Game threads ran on the E-cores first: on an E-core the main thread runs at a lower clock.
+      2. Lower the settings that load the game's main thread: view distance, crowd and traffic density, simulation and physics detail.
+    Notes:
+      - Only a CPU with faster single cores raises this limit; the graphics settings do not.
+      - Trend: one-thread limit 25 % of gaming time from 2026-10-01 to 2026-10-02, 25 % from 2026-10-03 to 2026-10-04: steady.
+  GAME.ecores Game threads ran on the E-cores: advised (cost free, score 0.080, confidence Medium)
+    In 18 % of 16 h of gaming over 4 days, the game's busy threads ran on the E-cores while the P-cores were mostly idle: E-cores run at a lower clock and do less work per clock, so frames took longer in those moments. Perfy is fairly sure at most: this limit is inferred from other readings, not measured directly.
+    Evidence:
+      - telemetry label.tags: game threads on the E-cores with the P-cores mostly idle 18 % of gaming time (inferred from the load of each core group)
+      - inventory game_mode: off
+      - inventory power.plan: Balanced
+      - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
+    Free fixes:
+      1. Keep the game in the foreground while playing: Windows gives the P-cores to the foreground window, and a game behind another window, Perfy's included, can move to the E-cores. Put Perfy on another screen.
+      2. Turn Game Mode on in Settings, Gaming, Game Mode.
+      3. Check in Xbox Game Bar (Win+G, Settings) that "Remember this is a game" is ticked while the game runs.
+    Ceiling: Moving the game back to the P-cores can speed up those moments by up to the speed difference of the two core types; the rest of the gaming time does not change.
+    Notes:
+      - Some boards can turn the E-cores off; this lowers the speed of builds and other multithreaded work, and Perfy does not advise it.
+      - Trend: game on the E-cores 18 % of gaming time from 2026-10-01 to 2026-10-02, 18 % from 2026-10-03 to 2026-10-04: steady.
+
+BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
+  Evidence minimum ≥ 10 builds or ≥ 2 h: met
+  States: LIMITED 70.0 %, UNCONSTRAINED 30.0 %
+  Limiters (dominant share): CPU_ALL 70.0 %
+  BUILD.cpu All-core CPU-bound builds: advised (cost free, score 0.402, confidence High)
+    All CPU cores were busy and limited compiling in 70 % of 3.0 h of compiling over 6 days: the build used the whole processor. Perfy is confident: the readings behind this were clear.
+    Evidence:
+      - telemetry label.role.cpu_all: all cores limited 70 % of compiling time
+      - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
+    Missing:
+      - fact: CPU line-up for this CPU
+    Free fixes:
+      1. Use a compiler cache (sccache) for repeated builds.
+    Sources:
+      - fact cpu Core i9-13900K: AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page
+    Notes:
+      - Perfy's table of processors lists none with more cores than the Core i9-13900K for its socket (LGA1700), so no CPU purchase is advised.
+      - Trend: all-core limit 70 % of compiling time from 2026-09-29 to 2026-10-01, 70 % from 2026-10-02 to 2026-10-04: steady.
+
+Cross-workload:
+  X.cooling CPU thermal limit: advised (cost free, score 0.155, confidence High)
+    The CPU reached its temperature limit and lost clock speed in 27 % of the 2.2 h during which all its cores were busy: the cooler could not remove the heat fast enough. Confidence high: 3 days with at least 10 min at the limit.
+    Evidence:
+      - telemetry label.tags: at the temperature limit with lost clock speed 35 min of 2.2 h with all cores busy
+      - telemetry data period: 19 h of use on 6 days, 2026-09-29 to 2026-10-04
+    Free fixes:
+      1. Check the cooler mounting and the thermal paste.
+      2. Check the fan curves and the case airflow.
+    Purchase (only if the limit remains after the free fixes, cost medium): a cooler of a higher heat-dissipation class
+    Notes:
+      - Only seconds with a clock deficit count: a CPU at its temperature limit under all-core load is normal on CPUs that boost to it.
+      - The lost clock speed is measured against the first 10 s of each all-core run: a run that starts with the CPU already hot shows a smaller loss.
+      - The Core i9-13900K slows itself at its maximum temperature (TjMax 100 °C); the one or two clock steps that Thermal Velocity Boost removes above 70 °C are by design and do not count here.
+  X.vrm The board slowed the processor: advised (cost free, score 0.001, confidence High)
+    On 2 days, for 1 min in all, the board told the processor to slow down (PROCHOT) while the processor itself was below its maximum temperature: this usually means the voltage regulators around the socket were too hot, or the board reached its own current limit. Confidence high: the processor reported the signal on 2 days.
+    Evidence:
+      - telemetry label.tags: slowed by the board 1 min on 2 days
+      - telemetry data period: 19 h of use on 6 days, 2026-09-29 to 2026-10-04
+    Free fixes:
+      1. Check the airflow over the heatsinks next to the processor socket (the voltage regulators).
+      2. A BIOS update can change the board's limits (see BIOS update).
+  X.power Power limit sets the all-core clock: ok (cost -, score 0.155, confidence High)
+    In 27 % of the 2.2 h during which all its cores were busy, the processor held its package power at its long-term limit (PL1): the power limit, not the cooling, set the clock. Confidence high: the processor reported the limit; 3 days with at least 10 min at a power limit.
+    Evidence:
+      - telemetry label.tags: at a power limit 35 min of 2.2 h with all cores busy (PL1 35 min)
+      - telemetry data period: 19 h of use on 6 days, 2026-09-29 to 2026-10-04
+    Notes:
+      - Nothing to change if the all-core speed is acceptable.
+      - PL1 and PL2 are BIOS settings: Intel's default profile for the Core i9-13900K (253 W for PL1, 253 W for PL2) is the upper bound Perfy describes, and on 13th and 14th generation processors staying within it is Intel's advice for stability. Perfy does not change them.
+      - Perfy found no step to offer for this finding, so it is shown as information, not as advice.

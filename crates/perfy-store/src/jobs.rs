@@ -1,0 +1,453 @@
+//! The daily job (storage.md §10): rollups of completed UTC days, day compaction, retention and the
+//! incremental vacuum. It runs once per UTC
+//! day from 00:05 UTC, catches up missed days, works in small transactions and keeps its progress in
+//! `job_state`, so a crash resumes where the last commit left off and a second run changes nothing.
+//!
+//! Progress marks (`job_state.done_until`, µs UTC):
+//! - `rollup`: every day before it has its L1 and L2 rollups; `rollup/next_series`: within the day at the
+//!   `rollup` mark, the series below this id are done. A batch of series is committed with the cursor.
+//! - `retention/raw`: raw ticks and chunks before it are deleted (only days before the `rollup` mark).
+//! - `retention/l1`: L1 rollups before it are deleted. L2 rollups are kept forever.
+//! - `compact`, `vacuum`: see [`crate::compact`].
+//! - `proc_day`: every day before it has its process aggregates ([`crate::proc_jobs`]); raw retention waits
+//!   for it, and deletes the day's process blobs and old instances with the raw rows.
+//! - `label_rollup`: every day before it has its label rollups ([`crate::label_rollup`], M6b); raw retention
+//!   waits for it.
+//! - `daily`: the UTC day of the last complete run (the job is due once per day).
+//!
+//! Every time is UTC; local time and DST play no part. The job reads sealed rows only: the caller seals
+//! every block that ended before the day it runs on first ([`crate::writer::Writer::run_daily`] does).
+
+use crate::compact::{self, CompactReport};
+use crate::failpoint;
+use crate::proc_jobs::{self, ProcJobReport};
+use crate::quarantine::CorruptRow;
+use crate::reader::{ReadError, read_samples};
+use crate::rollup::{self, DAY_US, Level, StoreError, day_start};
+use perfy_model::identity::SeriesId;
+use perfy_model::time::Timestamp;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use std::collections::BTreeSet;
+use std::fmt;
+
+pub const ROLLUP_KEY: &str = "rollup";
+pub const ROLLUP_CURSOR_KEY: &str = "rollup/next_series";
+pub const RETENTION_RAW_KEY: &str = "retention/raw";
+pub const RETENTION_L1_KEY: &str = "retention/l1";
+pub const DAILY_KEY: &str = "daily";
+
+/// The job starts this long after UTC midnight.
+pub const START_AFTER_MIDNIGHT_US: i64 = 5 * 60 * 1_000_000;
+
+/// Retention and batch sizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobPolicy {
+    /// Days of raw data kept before the current UTC day.
+    pub raw_days: i64,
+    /// Days of L1 rollups kept before the current UTC day.
+    pub l1_days: i64,
+    /// Series rolled up per transaction.
+    pub rollup_batch: usize,
+    /// Days between two incremental vacuums (1: every night, so the pages freed by sealing, compaction and
+    /// retention go back to the file system the same night; DB-FREE).
+    pub vacuum_every_days: i64,
+    /// Pages released per vacuum transaction.
+    pub vacuum_step_pages: u32,
+    /// Pages released per maintenance pass at most (T4-F05): a larger free list is released over the next
+    /// passes, so a catch-up after weeks without the service does not hold the writer thread for long.
+    pub vacuum_budget_pages: u64,
+    /// What one maintenance pass may spend on the rewrite of blobs older than this build writes (R2-F02):
+    /// [`REWRITE_BUDGET_ROWS`] rows or [`REWRITE_BUDGET_TIME`], so that the writer thread goes back to its
+    /// frames within about a quarter of a second.
+    pub rewrite_budget: crate::migrate::Budget,
+}
+
+/// Rows scanned per maintenance pass by the blob rewrite at most.
+pub const REWRITE_BUDGET_ROWS: usize = 4096;
+/// Time spent per maintenance pass by the blob rewrite at most (plus the decode of one row).
+pub const REWRITE_BUDGET_TIME: std::time::Duration = std::time::Duration::from_millis(200);
+
+impl Default for JobPolicy {
+    fn default() -> Self {
+        JobPolicy {
+            raw_days: 30,
+            l1_days: 365,
+            rollup_batch: 32,
+            vacuum_every_days: 1,
+            vacuum_step_pages: 256,
+            vacuum_budget_pages: 16_384,
+            rewrite_budget: crate::migrate::Budget {
+                rows: REWRITE_BUDGET_ROWS,
+                time: REWRITE_BUDGET_TIME,
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum JobError {
+    Sqlite(rusqlite::Error),
+    Read(ReadError),
+    Rollup(StoreError),
+    Catalogue(crate::catalogue::CatalogueError),
+}
+
+impl fmt::Display for JobError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JobError::Sqlite(e) => write!(f, "SQLite: {e}"),
+            JobError::Read(e) => write!(f, "{e}"),
+            JobError::Rollup(e) => write!(f, "{e}"),
+            JobError::Catalogue(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for JobError {}
+
+impl From<rusqlite::Error> for JobError {
+    fn from(e: rusqlite::Error) -> Self {
+        JobError::Sqlite(e)
+    }
+}
+
+impl From<ReadError> for JobError {
+    fn from(e: ReadError) -> Self {
+        JobError::Read(e)
+    }
+}
+
+impl From<StoreError> for JobError {
+    fn from(e: StoreError) -> Self {
+        JobError::Rollup(e)
+    }
+}
+
+/// What one run did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct JobReport {
+    /// Days whose rollups were completed by this run.
+    pub days_rolled_up: Vec<Timestamp>,
+    /// Series-days rolled up by this run (each gives one L1 and one L2 row).
+    pub series_days: u64,
+    /// Days whose raw rows were deleted.
+    pub raw_days_deleted: u64,
+    /// Raw ticks and chunk rows deleted.
+    pub raw_rows_deleted: u64,
+    /// L1 rollup rows deleted.
+    pub l1_rows_deleted: u64,
+    /// Day compaction.
+    pub compact: CompactReport,
+    /// Pages returned to the file system by the incremental vacuum.
+    pub vacuumed_pages: u64,
+    /// The error that stopped the vacuum (T4-F04: the vacuum is best effort; the job is still done for the
+    /// day, and the vacuum mark is left unchanged so that the next night retries).
+    pub vacuum_error: Option<String>,
+    /// The vacuum stopped at its page budget, or was skipped while the disk is full: the writer continues it
+    /// at its next maintenance passes (T4-F05).
+    pub vacuum_pending: bool,
+    /// Sealed rows that failed to decode while rolling up or compacting (their blocks are missing from the
+    /// rollups; their group-days are not compacted).
+    pub corrupt: Vec<CorruptRow>,
+    /// Process aggregates and retention.
+    pub procs: ProcJobReport,
+    /// Label rollups (M6b).
+    pub labels: crate::label_rollup::LabelJobReport,
+}
+
+/// A `job_state` mark.
+pub fn mark(conn: &Connection, key: &str) -> rusqlite::Result<Option<Timestamp>> {
+    conn.query_row(
+        "SELECT done_until FROM job_state WHERE name = ?1",
+        [key],
+        |r| r.get(0).map(Timestamp::from_micros),
+    )
+    .optional()
+}
+
+pub(crate) fn set_mark(conn: &Connection, key: &str, t: Timestamp) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO job_state (name, done_until) VALUES (?1, ?2) \
+         ON CONFLICT (name) DO UPDATE SET done_until = excluded.done_until",
+        (key, t.micros()),
+    )?;
+    Ok(())
+}
+
+/// True when the daily run of the UTC day of `now` is due: from 00:05 UTC, once per day.
+pub fn is_due(conn: &Connection, now: Timestamp) -> rusqlite::Result<bool> {
+    let today = day_start(now);
+    if now.micros() < today.micros() + START_AFTER_MIDNIGHT_US {
+        return Ok(false);
+    }
+    Ok(mark(conn, DAILY_KEY)?.is_none_or(|done| done < today))
+}
+
+/// The UTC day of the first sealed tick at or after `from`, if any.
+fn next_raw_day(conn: &Connection, from: Option<Timestamp>) -> rusqlite::Result<Option<Timestamp>> {
+    let first: Option<i64> = conn.query_row(
+        "SELECT min(block_start) FROM raw_ticks WHERE block_start >= ?1",
+        [from.map_or(i64::MIN, Timestamp::micros)],
+        |r| r.get(0),
+    )?;
+    Ok(first.map(|t| day_start(Timestamp::from_micros(t))))
+}
+
+/// Runs the daily job for the UTC day of `now`: rollups of every completed day not yet rolled up, then
+/// retention. Safe to call at any time and any number of times.
+pub fn run_daily(
+    conn: &Connection,
+    now: Timestamp,
+    policy: &JobPolicy,
+) -> Result<JobReport, JobError> {
+    run_daily_keeping(conn, now, policy, &BTreeSet::new(), false)
+}
+
+/// [`run_daily`], keeping the process instances in `keep` (those the writer still holds rows of) whatever
+/// their last committed row. While `disk_full`, the vacuum is skipped (and reported pending).
+pub fn run_daily_keeping(
+    conn: &Connection,
+    now: Timestamp,
+    policy: &JobPolicy,
+    keep: &BTreeSet<i64>,
+    disk_full: bool,
+) -> Result<JobReport, JobError> {
+    let mut report = JobReport::default();
+    roll_up(conn, now, policy, &mut report)?;
+    let today = day_start(now);
+    let oldest = Timestamp::from_micros(
+        today
+            .micros()
+            .saturating_sub(policy.raw_days.saturating_mul(DAY_US)),
+    );
+    report.compact = compact::compact_days(conn, today, oldest)?;
+    report.corrupt.append(&mut report.compact.corrupt);
+    proc_jobs::aggregate_days(conn, today, &mut report.procs, &mut report.corrupt)?;
+    crate::label_rollup::roll_up_days(conn, today, &mut report.labels, &mut report.corrupt)?;
+    retain(conn, now, policy, keep, &mut report)?;
+    if disk_full {
+        // The vacuum writes its relocated pages to the WAL first: it would fail too. The writer continues
+        // it once commits succeed again.
+        report.vacuum_pending = true;
+    } else {
+        vacuum(conn, now, policy, &mut report);
+    }
+    set_mark(conn, DAILY_KEY, day_start(now))?;
+    Ok(report)
+}
+
+/// One best-effort pass of the incremental vacuum (T4-F04, T4-F05): its pages, or its error, go to
+/// `report`, and `vacuum_pending` says whether a later pass should continue it.
+pub fn vacuum(conn: &Connection, now: Timestamp, policy: &JobPolicy, report: &mut JobReport) {
+    match compact::vacuum_if_due(
+        conn,
+        day_start(now),
+        policy.vacuum_every_days,
+        policy.vacuum_step_pages,
+        policy.vacuum_budget_pages,
+    ) {
+        Ok(pass) => {
+            report.vacuumed_pages += pass.released;
+            report.vacuum_pending = !pass.complete;
+        }
+        Err(e) => {
+            report.vacuum_error = Some(e.to_string());
+            report.vacuum_pending = false;
+        }
+    }
+}
+
+/// The series with at least one chunk in `[day, day + 1 day)`, from id `next` on, at most `limit`.
+fn series_batch(
+    conn: &Connection,
+    day: Timestamp,
+    next: i64,
+    limit: usize,
+) -> rusqlite::Result<Vec<SeriesId>> {
+    let mut st = conn.prepare(
+        "SELECT s.id FROM series s WHERE s.id >= ?1 AND EXISTS (SELECT 1 FROM raw_chunk c \
+         WHERE c.series = s.id AND c.block_start >= ?2 AND c.block_start < ?3) ORDER BY s.id LIMIT ?4",
+    )?;
+    st.query_map(
+        (next, day.micros(), day.micros() + DAY_US, limit as i64),
+        |r| r.get(0).map(SeriesId),
+    )?
+    .collect()
+}
+
+/// Computes and stores the L1 and L2 rollups of one series and day; returns the corrupt rows met.
+fn roll_up_series(
+    conn: &Connection,
+    series: SeriesId,
+    day: Timestamp,
+) -> Result<Vec<CorruptRow>, JobError> {
+    let end = Timestamp::from_micros(day.micros() + DAY_US);
+    let (meta, read) = read_samples(conn, None, series, day, end)?;
+    store_series_day(conn, series, day, meta.resolution, &read.points)?;
+    Ok(read.corrupt)
+}
+
+/// The L1 and L2 rollups of one series and day written again (the relabel, N3R-F03), only when every sealed row of
+/// the day decodes and none of the day's sealed rows is in quarantine (N3R-F18): otherwise the stored rollups stay as
+/// they are and the result is false.
+pub(crate) fn roll_up_series_again(
+    conn: &Connection,
+    series: SeriesId,
+    day: Timestamp,
+) -> Result<bool, JobError> {
+    let end = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
+    if crate::quarantine::holds_sealed_rows(conn, day, end)? {
+        return Ok(false);
+    }
+    let (meta, read) = read_samples(conn, None, series, day, end)?;
+    if !read.corrupt.is_empty() {
+        return Ok(false);
+    }
+    conn.execute(
+        "DELETE FROM rollup WHERE series = ?1 AND day = ?2",
+        (i64::from(series.0), day.micros()),
+    )?;
+    store_series_day(conn, series, day, meta.resolution, &read.points)?;
+    Ok(true)
+}
+
+/// Both levels of the rollups of one series and day from its stored samples.
+fn store_series_day(
+    conn: &Connection,
+    series: SeriesId,
+    day: Timestamp,
+    resolution: perfy_model::units::Resolution,
+    points: &[(Timestamp, crate::chunk::ChunkSample)],
+) -> Result<(), JobError> {
+    let params = rollup::series_params(conn, series)?
+        .map(|p| p.1)
+        .unwrap_or_default();
+    // IMPLAUSIBLE samples are left out of the rollups (DEC-125).
+    let valid: Vec<(Timestamp, i64)> = points
+        .iter()
+        .filter_map(|(t, s)| s.usable().map(|v| (*t, v)))
+        .collect();
+    for level in Level::ALL {
+        let r = rollup::compute(level, day, &valid, resolution, &params);
+        rollup::store(conn, series, day, &r)?;
+    }
+    Ok(())
+}
+
+fn roll_up(
+    conn: &Connection,
+    now: Timestamp,
+    policy: &JobPolicy,
+    report: &mut JobReport,
+) -> Result<(), JobError> {
+    let today = day_start(now);
+    let batch = policy.rollup_batch.max(1);
+    loop {
+        let day = match mark(conn, ROLLUP_KEY)? {
+            Some(day) => day,
+            None => match next_raw_day(conn, None)? {
+                Some(first) => first,
+                None => return Ok(()),
+            },
+        };
+        if day >= today {
+            return Ok(());
+        }
+        let next = mark(conn, ROLLUP_CURSOR_KEY)?.map_or(0, Timestamp::micros);
+        let series = series_batch(conn, day, next, batch)?;
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if let Some(last) = series.last() {
+            for s in &series {
+                report.corrupt.extend(roll_up_series(&tx, *s, day)?);
+            }
+            set_mark(
+                &tx,
+                ROLLUP_CURSOR_KEY,
+                Timestamp::from_micros(i64::from(last.0) + 1),
+            )?;
+            tx.commit()?;
+            report.series_days += series.len() as u64;
+            failpoint::hit(failpoint::ROLLUP_MID);
+        } else {
+            // The day is complete: move to the next day with raw data (empty days have nothing to roll
+            // up), or to today.
+            let following = Timestamp::from_micros(day.micros() + DAY_US);
+            let target = next_raw_day(&tx, Some(following))?.map_or(today, |d| d.min(today));
+            set_mark(&tx, ROLLUP_KEY, target.max(following))?;
+            tx.execute("DELETE FROM job_state WHERE name = ?1", [ROLLUP_CURSOR_KEY])?;
+            tx.commit()?;
+            report.days_rolled_up.push(day);
+        }
+    }
+}
+
+fn retain(
+    conn: &Connection,
+    now: Timestamp,
+    policy: &JobPolicy,
+    keep: &BTreeSet<i64>,
+    report: &mut JobReport,
+) -> Result<(), JobError> {
+    let today = day_start(now).micros();
+    // Raw data: only days that have their rollups, their process aggregates and their label rollups.
+    let rolled = mark(conn, ROLLUP_KEY)?.map_or(i64::MIN, Timestamp::micros);
+    let aggregated = proc_jobs::aggregated_until(conn, day_start(now))?;
+    let labelled = crate::label_rollup::labelled_until(conn, day_start(now))?;
+    let raw_cutoff = today
+        .saturating_sub(policy.raw_days.saturating_mul(DAY_US))
+        .min(rolled)
+        .min(aggregated)
+        .min(labelled);
+    loop {
+        let from = mark(conn, RETENTION_RAW_KEY)?;
+        let Some(day) = next_raw_day(conn, from)? else {
+            break;
+        };
+        if day.micros() >= raw_cutoff {
+            break;
+        }
+        let end = day.micros() + DAY_US;
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let chunks = tx.execute(
+            "DELETE FROM raw_chunk WHERE series IN (SELECT id FROM series) AND block_start >= ?1 AND block_start < ?2",
+            (day.micros(), end),
+        )?;
+        let ticks = tx.execute(
+            "DELETE FROM raw_ticks WHERE block_start >= ?1 AND block_start < ?2",
+            (day.micros(), end),
+        )?;
+        proc_jobs::delete_day(&tx, day.micros(), end, keep, &mut report.procs)?;
+        set_mark(&tx, RETENTION_RAW_KEY, Timestamp::from_micros(end))?;
+        failpoint::hit(failpoint::RETENTION_MID);
+        tx.commit()?;
+        report.raw_days_deleted += 1;
+        report.raw_rows_deleted += (chunks + ticks) as u64;
+    }
+    // L1 rollups: one transaction per day.
+    let l1_cutoff = today.saturating_sub(policy.l1_days.saturating_mul(DAY_US));
+    loop {
+        let from = mark(conn, RETENTION_L1_KEY)?.map_or(i64::MIN, Timestamp::micros);
+        let first: Option<i64> = conn.query_row(
+            "SELECT min(day) FROM rollup WHERE level = ?1 AND day >= ?2",
+            (Level::L1.seconds(), from),
+            |r| r.get(0),
+        )?;
+        let Some(day) = first.filter(|d| *d < l1_cutoff) else {
+            break;
+        };
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "DELETE FROM rollup WHERE level = ?1 AND day = ?2",
+            (Level::L1.seconds(), day),
+        )?;
+        set_mark(&tx, RETENTION_L1_KEY, Timestamp::from_micros(day + DAY_US))?;
+        failpoint::hit(failpoint::RETENTION_MID);
+        tx.commit()?;
+        report.l1_rows_deleted += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "jobs_tests.rs"]
+mod tests;

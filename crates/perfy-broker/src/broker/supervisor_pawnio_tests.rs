@@ -1,0 +1,353 @@
+//! M9.6: the supervisor loop for the PawnIO source, with real helper processes (this test binary running the
+//! ignored [`fake_pawnio_helper`] in a job, with the PawnIO launch's mitigation words) and a scripted machine
+//! whose source is `pawnio`. Kept apart from `supervisor_tests.rs`, which covers the loop for `rmsdk`.
+
+use super::*;
+use crate::broker::hub::Item;
+use crate::broker::settings::MemoryStore;
+use perfy_wire::broker::{BoardGroup, BoardSample, COMMAND_LEN};
+use std::sync::Mutex;
+
+const FAST: Timings = Timings {
+    init_timeout: Duration::from_secs(20),
+    heartbeat: Duration::from_millis(1500),
+    stop_wait: Duration::from_secs(5),
+    recheck: Duration::from_millis(100),
+    config_retry: Duration::from_millis(300),
+    backoff_base: Duration::from_millis(50),
+    backoff_max: Duration::from_millis(200),
+    crash_loop_after: 3,
+    stable_run: Duration::from_secs(60),
+    settle_interval: Duration::from_millis(50),
+    settle_cap: Duration::from_secs(2),
+};
+
+/// A machine of the PawnIO source: configured, pre-flight passes, empty snapshots, events kept.
+struct PawnioMachine {
+    store: MemoryStore,
+    infos: Arc<Mutex<Vec<String>>>,
+    /// `pawnio`, or `rmsdk` for a second supervisor on the same hub.
+    source: Source,
+}
+
+impl Machine for PawnioMachine {
+    fn sdk_dir(&mut self) -> Result<Option<String>, String> {
+        Ok(Some(r"C:\PerfyFakePawnIO".to_owned()))
+    }
+    fn preflight(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn snapshot(&mut self) -> Snapshot {
+        Snapshot::empty()
+    }
+    fn store(&mut self) -> &mut dyn DisabledStore {
+        &mut self.store
+    }
+    fn error_event(&mut self, text: &str) {
+        self.infos.lock().unwrap().push(text.to_owned());
+    }
+    fn info_event(&mut self, text: &str) {
+        self.infos.lock().unwrap().push(text.to_owned());
+    }
+    fn source(&self) -> Source {
+        self.source
+    }
+}
+
+fn launch(mode: &str) -> Launch {
+    let root = std::env::var("SystemRoot").unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let exe = exe.to_str().unwrap();
+    Launch {
+        exe: exe.strip_prefix("\\\\?\\").unwrap_or(exe).to_owned(),
+        args: [
+            "--exact",
+            "broker::supervisor::pawnio_tests::fake_pawnio_helper",
+            "--ignored",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        cwd: format!("{root}\\System32"),
+        env: vec![
+            ("SystemRoot".to_owned(), root.clone()),
+            ("PATH".to_owned(), format!("{root}\\System32;{root}")),
+            ("PERFY_T_PAWNIO".to_owned(), mode.to_owned()),
+        ],
+        // The PawnIO launch's words without the Win32k disable: this test binary imports user32.
+        policy: perfy_win::helper::mitigation_policy(perfy_win::helper::Optional {
+            prohibit_dynamic_code: true,
+            win32k_disable: false,
+        }),
+        cpu_percent: 50,
+        pipe_sddl: {
+            let me = perfy_win::token::process_user_sid().unwrap();
+            format!("O:{me}D:P(A;;FA;;;{me})")
+        },
+    }
+}
+
+fn start(mode: &str) -> (Supervisor, Arc<Hub>, Arc<Mutex<Vec<String>>>) {
+    let hub = Arc::new(Hub::default());
+    let infos = Arc::new(Mutex::new(Vec::new()));
+    let m = PawnioMachine {
+        store: MemoryStore::default(),
+        infos: Arc::clone(&infos),
+        source: Source::Pawnio,
+    };
+    let s = Supervisor::start(Box::new(m), launch(mode), Arc::clone(&hub), FAST, true).unwrap();
+    (s, hub, infos)
+}
+
+fn wait_until(what: &str, f: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !f() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The PawnIO helper's statuses are published under `pawnio`, its board samples reach the subscribers after the
+/// side-effect check, and its events carry the source's name.
+#[test]
+fn the_pawnio_source_publishes_its_statuses_and_board_samples() {
+    let (s, hub, infos) = start("ok");
+    let (_, rx) = hub.subscribe();
+    wait_until("Running", || {
+        hub.current(Source::Pawnio)
+            .is_some_and(|st| st.state == State::Running)
+    });
+    let end = Instant::now() + Duration::from_secs(20);
+    let board = loop {
+        assert!(Instant::now() < end, "no board sample");
+        if let Ok(Item::Board(_, b)) = rx.recv_timeout(Duration::from_millis(100)) {
+            break b;
+        }
+    };
+    assert_eq!(board.group, BoardGroup::CpuTemperature);
+    assert_eq!(board.get(0), Some(48.5));
+    assert_eq!(
+        hub.current(Source::Rmsdk),
+        None,
+        "nothing published for rmsdk"
+    );
+    s.stop();
+    let infos = infos.lock().unwrap();
+    assert!(
+        infos
+            .iter()
+            .any(|t| t.starts_with("pawnio: Running after a passed side-effect check")),
+        "{infos:?}"
+    );
+}
+
+/// M9.17: the helper's Starting detail (its devices line) is published, so the console host prints it before
+/// Running.
+#[test]
+fn the_pawnio_helper_devices_line_is_published_while_starting() {
+    let (s, hub, _) = start("devices");
+    wait_until("the devices line", || {
+        hub.current(Source::Pawnio).is_some_and(|st| {
+            st.state == State::Starting && st.detail == "devices io=D592@0A20 ccd=2 dimm=51,53"
+        })
+    });
+    s.stop();
+}
+
+/// BC-293: after the settle of the first start, the console host prints the helper's devices line although the
+/// helper sends Running right after it (as `pawnio_helper` `start` does), and again after a resume. The staged
+/// PawnIO batch of 2026-10-09 lost it: the console printed the hub's current status every 100 ms.
+#[test]
+fn the_console_prints_the_devices_line_after_the_settle_and_after_a_resume() {
+    let (s, hub, _) = start("start-sequence");
+    let mut feed = crate::broker::host::ConsoleFeed::new(Arc::clone(&hub));
+    let mut lines: Vec<String> = Vec::new();
+    let mut read_until = |what: &str, n: usize| {
+        let end = Instant::now() + Duration::from_secs(30);
+        while lines
+            .iter()
+            .filter(|l| l.as_str() == "pawnio: Running ")
+            .count()
+            < n
+        {
+            assert!(Instant::now() < end, "{what}: {lines:?}");
+            lines.extend(feed.lines(Instant::now()));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        lines.clone()
+    };
+    let devices = "pawnio: Starting devices io=D592@0A20 ccd=2 dimm=51,53";
+    let first = read_until("the first Running", 1);
+    let at = |t: &str| {
+        first
+            .iter()
+            .position(|x| x == t)
+            .unwrap_or_else(|| panic!("no {t:?} in {first:?}"))
+    };
+    let settle = at("pawnio: Starting waiting for the services to settle after the broker started");
+    assert!(settle < at(devices), "{first:?}");
+    assert!(at(devices) < at("pawnio: Running "), "{first:?}");
+    s.resume();
+    let all = read_until("Running after the resume", 2);
+    let again = &all[first.len()..];
+    assert!(
+        again.iter().any(|l| l == devices),
+        "the devices line after the resume: {again:?}"
+    );
+    s.stop();
+}
+
+/// A record of another source from the PawnIO helper kills it (a crash, retried with backoff).
+#[test]
+fn a_record_of_another_source_kills_the_pawnio_helper() {
+    let (s, hub, _) = start("wrong-source");
+    wait_until("the failure", || {
+        hub.current(Source::Pawnio).is_some_and(|st| {
+            st.state == State::Unavailable && st.detail.contains("out of sequence")
+        })
+    });
+    s.stop();
+}
+
+fn send(channel: &mut perfy_win::helper::ChildChannel, seq: &mut u64, source: Source, body: Body) {
+    let r = Record {
+        source,
+        seq: *seq,
+        qpc: perfy_win::clock::qpc_now(),
+        body,
+    };
+    *seq += 1;
+    channel.send(&r.encode().unwrap()).unwrap();
+}
+
+/// Not a test on its own: the helper process of these tests. `PERFY_T_PAWNIO` selects what it does.
+/// The fault battery (docs/dev/testing.md, "Fault battery"; AGENTS.md §15): one source's helper that crashes at
+/// every start reaches `CrashLoop` while the other source's helper and the hub keep serving: board samples still
+/// reach a subscriber and the PawnIO source stays Running.
+#[test]
+fn a_crash_looping_helper_leaves_the_other_source_and_the_hub_serving() {
+    let hub = Arc::new(Hub::default());
+    let infos = Arc::new(Mutex::new(Vec::new()));
+    let machine = |source| PawnioMachine {
+        store: MemoryStore::default(),
+        infos: Arc::clone(&infos),
+        source,
+    };
+    let pawnio = Supervisor::start(
+        Box::new(machine(Source::Pawnio)),
+        launch("ok"),
+        Arc::clone(&hub),
+        FAST,
+        true,
+    )
+    .unwrap();
+    let rmsdk = Supervisor::start(
+        Box::new(machine(Source::Rmsdk)),
+        launch("crash"),
+        Arc::clone(&hub),
+        FAST,
+        true,
+    )
+    .unwrap();
+    wait_until("rmsdk in a crash loop", || {
+        hub.current(Source::Rmsdk)
+            .is_some_and(|st| st.reason == Some(ReasonCode::CrashLoop))
+    });
+    let (_, rx) = hub.subscribe();
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut boards = 0;
+    while boards < 3 {
+        assert!(Instant::now() < end, "no board sample after the crash loop");
+        if let Ok(Item::Board(..)) = rx.recv_timeout(Duration::from_millis(100)) {
+            boards += 1;
+        }
+    }
+    let state = hub.current(Source::Pawnio).map(|st| st.state);
+    rmsdk.stop();
+    pawnio.stop();
+    assert_eq!(state, Some(State::Running));
+}
+
+#[test]
+#[ignore = "helper process of the PawnIO supervisor tests"]
+fn fake_pawnio_helper() {
+    let mode = std::env::var("PERFY_T_PAWNIO").unwrap();
+    let mut channel = perfy_win::helper::ChildChannel::from_environment().unwrap();
+    let mut seq = 0u64;
+    let st = |state| Body::Status(Status::new(state, None, 0, "fake"));
+    match mode.as_str() {
+        "devices" => {
+            let devices = Body::Status(Status::new(
+                State::Starting,
+                None,
+                0,
+                "devices io=D592@0A20 ccd=2 dimm=51,53",
+            ));
+            send(&mut channel, &mut seq, Source::Pawnio, st(State::Starting));
+            send(&mut channel, &mut seq, Source::Pawnio, devices);
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        "start-sequence" => {
+            // As pawnio_helper's load and start: the statuses back to back, and again on Resume.
+            let start = |channel: &mut perfy_win::helper::ChildChannel, seq: &mut u64| {
+                for detail in [
+                    "detecting the devices",
+                    "devices io=D592@0A20 ccd=2 dimm=51,53",
+                ] {
+                    let b = Body::Status(Status::new(State::Starting, None, 0, detail));
+                    send(channel, seq, Source::Pawnio, b);
+                }
+                send(channel, seq, Source::Pawnio, st(State::Running));
+            };
+            let loaded = "PawnIOLib loaded and audited (24 modules)";
+            let b = Body::Status(Status::new(State::Starting, None, 0, loaded));
+            send(&mut channel, &mut seq, Source::Pawnio, b);
+            start(&mut channel, &mut seq);
+            let end = Instant::now() + Duration::from_secs(60);
+            let mut command = [0u8; COMMAND_LEN];
+            while Instant::now() < end {
+                let b = BoardSample::new(BoardGroup::CpuTemperature, &[Some(48.5)]);
+                send(
+                    &mut channel,
+                    &mut seq,
+                    Source::Pawnio,
+                    Body::Board(Box::new(b)),
+                );
+                match channel.poll_command(&mut command).unwrap() {
+                    perfy_win::helper::Poll::Command => match Command::decode(&command).unwrap() {
+                        Command::Resume => start(&mut channel, &mut seq),
+                        Command::Stop => return,
+                    },
+                    perfy_win::helper::Poll::Closed => return,
+                    perfy_win::helper::Poll::Empty => {}
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        "crash" => std::process::exit(9),
+        "wrong-source" => {
+            send(&mut channel, &mut seq, Source::Pawnio, st(State::Starting));
+            send(&mut channel, &mut seq, Source::Rmsdk, st(State::Running));
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        _ => {
+            send(&mut channel, &mut seq, Source::Pawnio, st(State::Starting));
+            send(&mut channel, &mut seq, Source::Pawnio, st(State::Running));
+            let end = Instant::now() + Duration::from_secs(60);
+            let mut command = [0u8; COMMAND_LEN];
+            while Instant::now() < end {
+                let b = BoardSample::new(BoardGroup::CpuTemperature, &[Some(48.5)]);
+                send(
+                    &mut channel,
+                    &mut seq,
+                    Source::Pawnio,
+                    Body::Board(Box::new(b)),
+                );
+                match channel.poll_command(&mut command).unwrap() {
+                    perfy_win::helper::Poll::Command | perfy_win::helper::Poll::Closed => return,
+                    perfy_win::helper::Poll::Empty => {}
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}

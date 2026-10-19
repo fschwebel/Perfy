@@ -1,0 +1,6 @@
+# Exact toolchain pin (decision: Rust 1.99). Update deliberately, never implicitly.
+[toolchain]
+channel = "1.99.0"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-msvc"]
+profile = "minimal"

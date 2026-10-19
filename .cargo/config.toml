@@ -1,0 +1,25 @@
+[build]
+# Building for an explicit target keeps cargo metadata (and therefore cargo vet) limited to
+# Windows dependencies, and keeps host-only build scripts out of the hardening flags below.
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+# Control Flow Guard for Rust code, CET shadow-stack compatibility, x86-64-v3 baseline (AVX2/BMI2), and static
+# imports resolved from System32 only (/DEPENDENTLOADFLAG:0x800 = LOAD_LIBRARY_SEARCH_SYSTEM32, SG1-F10): the loader
+# resolves them before main() can call SetDefaultDllDirectories, and most of them are not KnownDLLs.
+rustflags = ["-C", "control-flow-guard", "-C", "link-arg=/CETCOMPAT", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800", "-C", "target-cpu=x86-64-v3"]
+
+[env]
+# C/C++ objects (bundled SQLite, the Ryzen Master shim) are compiled with Control Flow Guard too. `force` makes the
+# pins win over values set in the shell; `cargo xtask` rejects every other compiler-flag variable (envpins.rs).
+CFLAGS_x86_64_pc_windows_msvc = { value = "/guard:cf", force = true }
+CXXFLAGS_x86_64_pc_windows_msvc = { value = "/guard:cf", force = true }
+# SQLite (libsqlite3-sys, audited at M1a.12): always the bundled, provenance-checked source, never an external
+# sqlite3; extension loading, URI filenames, double-quoted string literals and the SQL features Perfy does not use
+# are compiled out (a -U after the crate's fixed -D wins with cl.exe). The compile-options golden test
+# (crates/perfy-store/tests/sqlite_build.rs) proves the result.
+LIBSQLITE3_SYS_USE_PKG_CONFIG = { value = "0", force = true }
+LIBSQLITE3_FLAGS = { value = "-DSQLITE_OMIT_LOAD_EXTENSION -USQLITE_ENABLE_LOAD_EXTENSION -USQLITE_USE_URI -DSQLITE_DQS=0 -DSQLITE_TRUSTED_SCHEMA=0 -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_SOUNDEX -USQLITE_ENABLE_COLUMN_METADATA -DSQLITE_OMIT_SHARED_CACHE", force = true }
+
+[alias]
+xtask = "run --quiet --package xtask --"

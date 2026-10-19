@@ -1,0 +1,37 @@
+Telemetry advice as of 2026-10-04; data 2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z; classifier version none
+Per workload: free fixes first (by score), then purchases; purchases only once the evidence minimum is met.
+
+GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
+  Evidence minimum ≥ 3 sessions and ≥ 3 h: met
+  States: LIMITED 55.0 %, UNCONSTRAINED 45.0 %
+  Limiters (dominant share): GPU 1002:7550 30.0 %, CPU_1T 25.0 %
+  Frame rate: median session p50 60.0 fps, lowest p1 41.0 fps
+  GAME.cpu1t Main thread limits the game: advised (cost free, score 0.123, confidence High)
+    One CPU thread limited the game in 25 % of 16 h of gaming over 4 days: the game waited for its main thread while the other cores had time to spare. Perfy is confident: the readings behind this were clear.
+    Evidence:
+      - telemetry label.role.cpu_1t: one thread limited 25 % of gaming time
+      - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
+    Free fixes:
+      1. See Game threads ran on the E-cores first: on an E-core the main thread runs at a lower clock.
+      2. Lower the settings that load the game's main thread: view distance, crowd and traffic density, simulation and physics detail.
+    Notes:
+      - Only a CPU with faster single cores raises this limit; the graphics settings do not.
+      - Trend: one-thread limit 25 % of gaming time from 2026-10-01 to 2026-10-02, 25 % from 2026-10-03 to 2026-10-04: steady.
+  GAME.ecores Game threads ran on the E-cores: advised (cost free, score 0.080, confidence Medium)
+    In 18 % of 16 h of gaming over 4 days, the game's busy threads ran on the E-cores while the P-cores were mostly idle: E-cores run at a lower clock and do less work per clock, so frames took longer in those moments. Perfy is fairly sure at most: this limit is inferred from other readings, not measured directly.
+    Evidence:
+      - telemetry label.tags: game threads on the E-cores with the P-cores mostly idle 18 % of gaming time (inferred from the load of each core group)
+      - inventory game_mode: off
+      - inventory power.plan: Balanced
+      - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
+    Free fixes:
+      1. Keep the game in the foreground while playing: Windows gives the P-cores to the foreground window, and a game behind another window, Perfy's included, can move to the E-cores. Put Perfy on another screen.
+      2. Turn Game Mode on in Settings, Gaming, Game Mode.
+      3. Check in Xbox Game Bar (Win+G, Settings) that "Remember this is a game" is ticked while the game runs.
+    Ceiling: Moving the game back to the P-cores can speed up those moments by up to the speed difference of the two core types; the rest of the gaming time does not change.
+    Notes:
+      - Some boards can turn the E-cores off; this lowers the speed of builds and other multithreaded work, and Perfy does not advise it.
+      - Trend: game on the E-cores 18 % of gaming time from 2026-10-01 to 2026-10-02, 18 % from 2026-10-03 to 2026-10-04: steady.
+
+Cross-workload:
+  No rule fired.

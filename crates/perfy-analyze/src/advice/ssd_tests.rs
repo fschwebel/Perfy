@@ -1,0 +1,255 @@
+//! D11 SSD fill level: unit tests over constructed drive histories (SSD-FILL).
+#![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
+use super::*;
+use crate::advice::inputs::DiskSummary;
+use perfy_model::inventory::{Item as InvItem, Snapshot};
+use perfy_model::time::Timestamp;
+
+/// 2026-10-01T00:00:00Z, a UTC midnight.
+const DAY0: i64 = 1_790_812_800;
+const MODEL: &str = "Fixture QLC SSD 2TB";
+
+fn day(n: i64) -> Timestamp {
+    Timestamp::from_secs(DAY0 + n * 86_400)
+}
+
+/// One disk `disk.0` of `model` with `class`, on `volumes`, and the NAND type when given.
+fn inventory(model: &str, class: &str, volumes: Option<&str>, nand: Option<&str>) -> Snapshot {
+    let mut pairs = vec![
+        ("disk.count".to_owned(), "1".to_owned()),
+        ("disk.0.model".to_owned(), model.to_owned()),
+        ("disk.0.class".to_owned(), class.to_owned()),
+    ];
+    if let Some(v) = volumes {
+        pairs.push(("disk.0.volumes".to_owned(), v.to_owned()));
+    }
+    if let Some(n) = nand {
+        pairs.push(("disk.0.nand".to_owned(), n.to_owned()));
+    }
+    let items = pairs
+        .iter()
+        .map(|(k, v)| InvItem::new(k, v).expect("valid item"))
+        .collect();
+    Snapshot::new(day(20), items).expect("snapshot")
+}
+
+/// A day at `fill` with `minutes` long-write minutes at `mb_s` MB/s.
+fn d(n: i64, fill: f64, minutes: usize, mb_s: f64) -> DriveDay {
+    DriveDay {
+        day: day(n),
+        fill: Some(fill),
+        long_write_rates: vec![mb_s * 1e6; minutes],
+    }
+}
+
+/// A drive filling from 60 % to 64 % over ten days with long writes at `before` MB/s, then four days at 80 % to
+/// 85 % with long writes at `after` MB/s.
+fn filling(before: f64, after: f64) -> Vec<DriveDay> {
+    let mut days: Vec<DriveDay> = (0..10)
+        .map(|n| d(n, 0.60 + 0.004 * n as f64, 3, before))
+        .collect();
+    for (n, fill) in [(10, 0.80), (11, 0.82), (12, 0.84), (13, 0.85)] {
+        days.push(d(n, fill, 4, after));
+    }
+    days
+}
+
+fn telemetry(days: Vec<DriveDay>) -> Telemetry {
+    Telemetry {
+        drive_writes: vec![DriveWrites {
+            model: MODEL.to_owned(),
+            days,
+        }],
+        ..Telemetry::default()
+    }
+}
+
+fn run(inv: &Snapshot, t: &Telemetry) -> Item {
+    d11(Inv(Some(inv)), t)
+}
+
+fn ssd() -> Snapshot {
+    inventory(MODEL, "nvme", Some("D:"), None)
+}
+
+fn assert_plain(item: &Item) {
+    for text in item.user_texts() {
+        let p = words::problems(text);
+        assert!(p.is_empty(), "{p:?} in {text:?}");
+    }
+}
+
+#[test]
+fn a_drive_that_filled_up_and_wrote_slower_is_advised_with_both_speeds_and_fill_levels() {
+    let item = run(&ssd(), &telemetry(filling(480.0, 120.0)));
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
+    for part in [
+        "The Fixture QLC SSD 2TB drive (D:) is 85 % full",
+        "120 MB/s over 16 min on 4 days at 80 % to 85 % full",
+        "480 MB/s over 30 min on 10 days at 60 % to 64 % full",
+        "Confidence medium",
+    ] {
+        assert!(item.summary.contains(part), "{part:?} in {}", item.summary);
+    }
+    assert!(
+        item.actions[0].contains("below 75 % full"),
+        "{:?}",
+        item.actions
+    );
+    assert!(item.ceiling.is_some());
+    assert!(item.missing.is_empty(), "{:?}", item.missing);
+    assert_plain(&item);
+}
+
+#[test]
+fn a_full_drive_whose_long_writes_kept_their_speed_is_ok() {
+    let item = run(&ssd(), &telemetry(filling(480.0, 450.0)));
+    assert_eq!(item.state, State::Ok, "{}", item.summary);
+    assert!(
+        item.summary.contains("kept their speed"),
+        "{}",
+        item.summary
+    );
+    assert!(item.actions.is_empty());
+    assert_plain(&item);
+}
+
+#[test]
+fn a_hard_disk_is_left_out_even_when_it_wrote_slower() {
+    let inv = inventory(MODEL, "hdd", Some("D:"), None);
+    let item = run(&inv, &telemetry(filling(200.0, 60.0)));
+    assert_eq!(item.state, State::NotApplicable, "{}", item.summary);
+    assert!(!item.state.fires());
+}
+
+#[test]
+fn without_stored_writes_or_fill_levels_nothing_is_concluded() {
+    let none = run(&ssd(), &Telemetry::default());
+    assert_eq!(none.state, State::InsufficientEvidence);
+    assert_eq!(none.confidence, None);
+    assert!(
+        none.missing[0].contains("disk.write.bytes"),
+        "{:?}",
+        none.missing
+    );
+
+    let mut days = filling(480.0, 120.0);
+    for day in &mut days {
+        day.fill = None;
+    }
+    let no_fill = run(&ssd(), &telemetry(days));
+    assert_eq!(no_fill.state, State::InsufficientEvidence);
+    assert!(
+        no_fill.missing.iter().any(|m| m.contains("disk.fill")),
+        "{:?}",
+        no_fill.missing
+    );
+    assert_plain(&no_fill);
+}
+
+#[test]
+fn without_the_inventory_an_nvme_drive_is_still_known_as_an_ssd() {
+    let mut t = telemetry(filling(480.0, 120.0));
+    t.disks.push(DiskSummary {
+        model: MODEL.to_owned(),
+        protocol: DiskProtocol::Nvme,
+        crc_errors: None,
+    });
+    let item = d11(Inv(None), &t);
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert!(
+        item.summary.contains("The Fixture QLC SSD 2TB drive is"),
+        "{}",
+        item.summary
+    );
+    let unknown = d11(Inv(None), &telemetry(filling(480.0, 120.0)));
+    assert_eq!(unknown.state, State::InsufficientEvidence);
+}
+
+#[test]
+fn a_one_off_fill_is_not_judged() {
+    let mut days: Vec<DriveDay> = (0..10).map(|n| d(n, 0.60, 3, 480.0)).collect();
+    days.push(d(10, 0.85, 8, 120.0));
+    days.push(d(11, 0.86, 8, 120.0));
+    let item = run(&ssd(), &telemetry(days));
+    assert_eq!(item.state, State::Ok, "{}", item.summary);
+    assert!(item.summary.contains("only on 2 days"), "{}", item.summary);
+
+    // Back below the threshold after the copy was moved: nothing to report either.
+    let mut moved = filling(480.0, 120.0);
+    moved.push(d(14, 0.62, 0, 0.0));
+    assert_eq!(run(&ssd(), &telemetry(moved)).state, State::Ok);
+}
+
+#[test]
+fn the_threshold_is_lower_on_a_drive_the_inventory_names_qlc() {
+    let mut days: Vec<DriveDay> = (0..10).map(|n| d(n, 0.50, 3, 480.0)).collect();
+    for n in 10..14 {
+        days.push(d(n, 0.70, 4, 120.0));
+    }
+    let tlc = run(&ssd(), &telemetry(days.clone()));
+    assert_eq!(tlc.state, State::Ok, "{}", tlc.summary);
+    let qlc = run(
+        &inventory(MODEL, "nvme", Some("D:"), Some("QLC")),
+        &telemetry(days),
+    );
+    assert_eq!(qlc.state, State::Advised, "{}", qlc.summary);
+    assert!(
+        qlc.actions[0].contains("65 % on a QLC drive"),
+        "{:?}",
+        qlc.actions
+    );
+}
+
+#[test]
+fn too_few_long_writes_or_no_emptier_period_give_no_conclusion() {
+    let mut few: Vec<DriveDay> = (0..9).map(|n| d(n, 0.60, 1, 480.0)).collect();
+    for n in 10..14 {
+        few.push(d(n, 0.85, 4, 120.0));
+    }
+    let item = run(&ssd(), &telemetry(few));
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert!(
+        item.summary.contains("fewer than the 10 min"),
+        "{}",
+        item.summary
+    );
+    assert_plain(&item);
+
+    let always_full: Vec<DriveDay> = (0..14).map(|n| d(n, 0.85, 4, 120.0)).collect();
+    let item = run(&ssd(), &telemetry(always_full));
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert!(item.summary.contains("no earlier day"), "{}", item.summary);
+    assert_plain(&item);
+}
+
+#[test]
+fn absurd_values_are_no_data_and_never_fire() {
+    let mut days = filling(480.0, 120.0);
+    for (i, day) in days.iter_mut().enumerate() {
+        day.fill = Some([f64::NAN, f64::INFINITY, -0.5, 7.0][i % 4]);
+        day.long_write_rates = vec![f64::NAN, -1.0, f64::INFINITY, 0.0];
+    }
+    let item = run(&ssd(), &telemetry(days));
+    assert!(!item.state.fires(), "{}", item.summary);
+    // Rates that cannot be readings leave the comparison without minutes.
+    let mut rates = filling(480.0, 120.0);
+    for day in &mut rates {
+        day.long_write_rates = vec![f64::NAN; 20];
+    }
+    assert_eq!(
+        run(&ssd(), &telemetry(rates)).state,
+        State::InsufficientEvidence
+    );
+}
+
+#[test]
+fn the_order_of_days_and_drives_does_not_change_the_item() {
+    let a = run(&ssd(), &telemetry(filling(480.0, 120.0)));
+    let mut days = filling(480.0, 120.0);
+    days.reverse();
+    days.swap(2, 9);
+    assert_eq!(run(&ssd(), &telemetry(days)), a);
+}

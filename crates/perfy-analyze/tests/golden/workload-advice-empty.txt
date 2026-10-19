@@ -1,0 +1,7 @@
+Telemetry advice as of 2026-10-04; data 2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z; classifier version none
+Per workload: free fixes first (by score), then purchases; purchases only once the evidence minimum is met.
+
+No labelled workload data in the window.
+
+Cross-workload:
+  No rule fired.

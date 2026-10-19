@@ -1,0 +1,557 @@
+//! The relabel after a classifier change (RELABEL, DEC-153; docs/design/analytics.md §11.3): the stored seconds of
+//! an older classifier version are labelled again from the stored measurements, in the background.
+//!
+//! [`plan_block`] computes the rewrite of one sealed block of the `labels` group: the replay of the offline
+//! recompute's label engine ([`InputStream`]) from [`WARM_UP`] before the block, over the block and on (the tail,
+//! sealed data only, at most [`MAX_TAIL`]) until the episodes and the session that began in the block have ended.
+//! A change of the stored `label.version` is a restart by another build: the engine and the session end there, as
+//! the online classifier's did at its stop. A second without a stored label was not classified online (its queue was
+//! full), so it is not stepped. The relabelled seconds take the labels of this build; a second of an older version
+//! without inputs keeps its label, and its block is recorded as kept.
+
+use crate::analytics::{ANALYSED_GROUP, episode_row, session_row};
+use crate::recompute::{InputStream, References};
+use perfy_analyze::ClassifierConfig;
+use perfy_analyze::engine::LabelEngine;
+use perfy_analyze::pipeline::{Episode, TickLabel};
+use perfy_analyze::record;
+use perfy_analyze::session::{Session, SessionTracker};
+use perfy_model::frame::SampleFlags;
+use perfy_model::identity::{EntityKey, MetricName, SeriesDesc, SeriesId, SeriesKey, SourceName};
+use perfy_model::time::Timestamp;
+use perfy_model::units::Resolution;
+use perfy_store::chunk::ChunkSample;
+use perfy_store::open_column::PackedColumn;
+use perfy_store::relabel::{self as store, LabelSeries, Patch, Rewrite};
+use perfy_store::view::StoreView;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const SECOND_US: i64 = 1_000_000;
+/// The replay starts this long before the block (analytics.md §11.3).
+pub const WARM_UP: i64 = 3600 * SECOND_US;
+/// The replay goes on at most this long after the block, for the block's episodes and session.
+pub const MAX_TAIL: i64 = 24 * 3600 * SECOND_US;
+/// Inputs are read in slices of this length, one read view each.
+pub const SLICE: i64 = 1800 * SECOND_US;
+/// Seconds stepped between two pacing checks.
+const STEPS_PER_CHECK: usize = 64;
+/// The period of the label group: a run of relabelled seconds ends where the next stored label comes later
+/// (N3R-F17).
+const LABEL_PERIOD_US: i64 = perfy_collect::groups::LABEL_GROUP.period_us;
+/// A silence after the last stored second longer than this ends every open session and episode (the session merge
+/// gap and the episode merge gap, analytics.md §8 d, §11.2).
+const SILENCE: i64 = (perfy_analyze::session::MERGE_GAP_SECONDS
+    + perfy_analyze::pipeline::EPISODE_MERGE_GAP_SECONDS
+    + 1)
+    * SECOND_US;
+
+const UNSET: ChunkSample = ChunkSample {
+    value: None,
+    flags: SampleFlags::NONE,
+};
+
+fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
+    move |e| format!("{what}: {e}")
+}
+
+/// What the planner needs from its caller.
+pub trait Host {
+    /// Called between steps of work; false stops the planner (the host stops).
+    fn pace(&mut self) -> bool;
+    /// Registers a label series the store does not have yet (a resource or a series this build adds) and
+    /// returns its id.
+    fn register(&mut self, desc: &SeriesDesc) -> Result<SeriesId, String>;
+}
+
+/// What the plan of one block found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PlanStats {
+    /// Seconds of an older version that get the labels of this build.
+    pub relabelled: u64,
+    /// Seconds of an older version that keep their labels (no stored input).
+    pub kept: u64,
+    /// Seconds the replay stepped (warm-up and tail included).
+    pub replayed: u64,
+}
+
+/// The plan of one block.
+#[derive(Debug)]
+pub enum Planned {
+    /// The rewrite for the writer.
+    Rewrite(Box<Rewrite>, PlanStats),
+    /// An episode or the session of the block is still open where the sealed data ends: after the next seal.
+    NotReady,
+    /// The block holds no second of an older version (any more), or does not exist.
+    Nothing,
+    /// The block's ticks row changed while it was planned (compaction, retention): the pending blocks are listed
+    /// again (N3R-F01).
+    Changed,
+    /// The host stopped.
+    Stopped,
+}
+
+/// Why a plan failed (N3R-F01): only an error of the block's own label rows is lasting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanError {
+    /// The block's label rows do not decode or do not fit its ticks: it cannot be relabelled, and is recorded as
+    /// kept for the version.
+    Block(String),
+    /// Anything else (a view that does not open, a read error, a registration that timed out while the daily job
+    /// holds the writer): the block stays pending for the next pass.
+    Transient(String),
+}
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlanError::Block(e) | PlanError::Transient(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<String> for PlanError {
+    fn from(e: String) -> Self {
+        PlanError::Transient(e)
+    }
+}
+
+/// The label series of the store's catalogue by key, with their id and resolution.
+fn label_catalogue(
+    view: &StoreView,
+    labels: &LabelSeries,
+) -> Result<HashMap<SeriesKey, (SeriesId, Resolution)>, String> {
+    Ok(view
+        .series()
+        .map_err(ctx("catalogue"))?
+        .into_iter()
+        .filter(|e| e.group == labels.group)
+        .filter_map(|e| {
+            let key = SeriesKey {
+                metric: MetricName::new(&e.metric).ok()?,
+                entity: EntityKey::parse(&e.entity).ok()?,
+                source: SourceName::new(&e.source).ok()?,
+            };
+            Some((key, (e.id, Resolution::new(e.scale)?)))
+        })
+        .collect())
+}
+
+/// A read error of the block's label rows: lasting when they do not decode, transient otherwise.
+fn block_error(e: perfy_store::view::ViewError) -> PlanError {
+    match e {
+        perfy_store::view::ViewError::Relabel(perfy_store::relabel::RelabelError::Corrupt(m)) => {
+            PlanError::Block(format!("label block: {m}"))
+        }
+        other => PlanError::Transient(format!("label block: {other}")),
+    }
+}
+
+/// Opens a view of the sealed data (the relabel never reads the open block).
+pub(crate) fn sealed(db: &Path) -> Result<StoreView, String> {
+    StoreView::open_sealed(db).map_err(ctx("store"))
+}
+
+/// The end of the sealed data the replay may read: the earlier of the analysed group's and the label group's
+/// sealed-until marks.
+pub(crate) fn sealed_end(
+    view: &StoreView,
+    labels: &LabelSeries,
+) -> Result<Option<Timestamp>, String> {
+    let a = view
+        .sealed_until(ANALYSED_GROUP)
+        .map_err(ctx("seal mark"))?;
+    let b = view.sealed_until(labels.group).map_err(ctx("seal mark"))?;
+    Ok(match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => None,
+    })
+}
+
+/// The replay of one block: the engine, the session tracker, the new samples and what was emitted.
+struct Replay<'a> {
+    block: &'a store::LabelBlock,
+    older: Vec<bool>,
+    a: Timestamp,
+    b: Timestamp,
+    engine: LabelEngine,
+    sessions: SessionTracker,
+    catalogue: HashMap<SeriesKey, (SeriesId, Resolution)>,
+    /// The new samples of the relabelled ticks, per label series, in tick order.
+    columns: BTreeMap<SeriesId, PackedColumn>,
+    relabelled: Vec<bool>,
+    count: usize,
+    episodes: Vec<Episode>,
+    ended: Vec<Session>,
+    last_version: Option<u32>,
+    /// The last second stepped.
+    last_t: Option<Timestamp>,
+    replayed: u64,
+}
+
+impl Replay<'_> {
+    fn in_block(&self, t: Timestamp) -> bool {
+        t >= self.a && t < self.b
+    }
+
+    /// Whether an episode run or the session that began at a relabelled second of the block is still open: only
+    /// those become the block's rows ([`Replay::owns`]); a run that began at a second of the current version is
+    /// not waited for (N3R-F10).
+    fn open_in_block(&self) -> bool {
+        self.engine.open_starts().any(|s| self.owns(s))
+            || self.sessions.open_since().is_some_and(|s| self.owns(s))
+    }
+
+    /// Ends the open episodes and session, as at a stop of the collector.
+    fn stop(&mut self) {
+        self.episodes.extend(self.engine.finish());
+        self.ended.extend(self.sessions.finish());
+    }
+
+    /// Steps one stored second whose stored label has `stored` as its version.
+    fn step(
+        &mut self,
+        input: &perfy_analyze::signals::SecondInput,
+        stored: Option<u32>,
+        host: &mut dyn Host,
+    ) -> Result<(), String> {
+        let t = input.t;
+        // A restart by another build: the stored version changes across a gap in the seconds (the service stopped,
+        // the new build started). The online classifier ended its episodes and session at its stop. A change
+        // without a gap is a block the relabel already rewrote (newest first), not a restart.
+        let gap = self
+            .last_t
+            .is_some_and(|last| t.micros_since(last) != SECOND_US);
+        if let (Some(v), Some(last)) = (stored, self.last_version)
+            && v != last
+            && gap
+        {
+            self.stop();
+        }
+        if stored.is_some() {
+            self.last_version = stored;
+        }
+        self.last_t = Some(t);
+        let label = self.engine.step(input);
+        self.replayed += 1;
+        if self.in_block(t)
+            && let Ok(i) = self.block.ticks.binary_search(&t)
+            && self.older.get(i).copied().unwrap_or(false)
+        {
+            record_label(
+                &label,
+                self.engine.bound(),
+                &mut self.catalogue,
+                &mut self.columns,
+                self.count,
+                host,
+            )?;
+            if let Some(r) = self.relabelled.get_mut(i) {
+                *r = true;
+            }
+            self.count += 1;
+        }
+        self.ended.extend(self.sessions.observe(input, &label));
+        self.episodes.extend(self.engine.take_episodes());
+        Ok(())
+    }
+
+    /// Whether a row that starts at `start` belongs to the block: it starts at a relabelled second.
+    fn owns(&self, start: Timestamp) -> bool {
+        self.block
+            .ticks
+            .binary_search(&start)
+            .is_ok_and(|i| self.relabelled.get(i).copied().unwrap_or(false))
+    }
+}
+
+/// Adds the stored form of `label` to the columns (`count` relabelled ticks before it, so a series met for the
+/// first time starts with that many invalid samples), registering the label series the store does not have yet.
+fn record_label(
+    label: &TickLabel,
+    bound: &[(perfy_analyze::score::ResourceId, EntityKey)],
+    catalogue: &mut HashMap<SeriesKey, (SeriesId, Resolution)>,
+    columns: &mut BTreeMap<SeriesId, PackedColumn>,
+    count: usize,
+    host: &mut dyn Host,
+) -> Result<(), String> {
+    let mut samples: HashMap<SeriesId, ChunkSample> = HashMap::new();
+    for (key, value) in record::values(label, bound) {
+        let (id, resolution) = match catalogue.get(&key) {
+            Some(found) => *found,
+            None => {
+                let Some(desc) = record::series(bound).into_iter().find(|d| d.key == key) else {
+                    continue;
+                };
+                let id = host.register(&desc)?;
+                catalogue.insert(key, (id, desc.resolution));
+                (id, desc.resolution)
+            }
+        };
+        columns
+            .entry(id)
+            .or_insert_with(|| PackedColumn::unset(count));
+        samples.insert(id, store::stored_sample(resolution, value));
+    }
+    for (id, column) in columns.iter_mut() {
+        column.push(samples.get(id).copied().unwrap_or(UNSET));
+    }
+    Ok(())
+}
+
+/// Computes the rewrite of the sealed label block that starts at `start` to classifier `version` (the labels of
+/// this build, configured with `cfg`).
+pub fn plan_block(
+    db: &Path,
+    start: Timestamp,
+    version: u32,
+    cfg: &ClassifierConfig,
+    host: &mut dyn Host,
+) -> Result<Planned, PlanError> {
+    let view = sealed(db)?;
+    let Some(labels) = view.label_series().map_err(ctx("label series"))? else {
+        return Ok(Planned::Nothing);
+    };
+    let Some(block) = view.label_block(&labels, start).map_err(block_error)? else {
+        return Ok(Planned::Nothing);
+    };
+    let older = block.older(version);
+    if !older.iter().any(|o| *o) {
+        return Ok(Planned::Nothing);
+    }
+    let a = block.start;
+    // The block ends at its last tick (N3R-F03): the hours of a later block gone from the day are not its own.
+    let after_last = block
+        .ticks
+        .last()
+        .map_or(a, |t| Timestamp::from_micros(t.micros().saturating_add(1)));
+    let b = view
+        .block_end(labels.group, a)
+        .map_err(ctx("block end"))?
+        .min(after_last);
+    let cap = Timestamp::from_micros(b.micros().saturating_add(MAX_TAIL));
+    let limit = sealed_end(&view, &labels)?.map_or(b, |s| s.max(b)).min(cap);
+    let w = Timestamp::from_micros(a.micros().saturating_sub(WARM_UP));
+    let (mut stream, facts) = InputStream::open(&view, w, b, limit, References::Ignore)?;
+    let catalogue = label_catalogue(&view, &labels)?;
+    drop(view);
+
+    let layout = stream.layout().clone();
+    let mut engine = LabelEngine::new(layout.clone(), facts.facts, cfg.clone());
+    for (at, f) in facts.snapshots {
+        engine.snapshot(at, f);
+    }
+    let n = block.ticks.len();
+    let mut r = Replay {
+        block: &block,
+        older,
+        a,
+        b,
+        engine,
+        sessions: SessionTracker::new(),
+        catalogue,
+        columns: labels
+            .series
+            .iter()
+            .map(|(id, _)| (*id, PackedColumn::new()))
+            .collect(),
+        relabelled: vec![false; n],
+        count: 0,
+        episodes: Vec::new(),
+        ended: Vec::new(),
+        last_version: None,
+        last_t: None,
+        replayed: 0,
+    };
+    let mut steps = 0usize;
+    let mut tail_done = false;
+    let mut from = w;
+    while from < limit && !tail_done {
+        let to = Timestamp::from_micros(from.micros().saturating_add(SLICE)).min(limit);
+        let view = sealed(db)?;
+        let inputs = stream.next(&view, to)?;
+        let versions: HashMap<i64, Option<u32>> = view
+            .read_series(labels.version, from, to)
+            .map_err(ctx("label versions"))?
+            .points
+            .iter()
+            .map(|p| {
+                let v = p
+                    .usable()
+                    .filter(|v| v.is_finite() && *v >= 0.0 && *v <= f64::from(u32::MAX))
+                    .map(|v| v.round() as u32);
+                (p.ts.micros(), v)
+            })
+            .collect();
+        drop(view);
+        for input in &inputs {
+            steps += 1;
+            if steps.is_multiple_of(STEPS_PER_CHECK) && !host.pace() {
+                return Ok(Planned::Stopped);
+            }
+            // A second without a stored label was not classified online (its queue was full): not stepped.
+            let Some(stored) = versions.get(&input.t.micros()).copied() else {
+                continue;
+            };
+            r.step(input, stored, host)?;
+            if input.t >= b && !r.open_in_block() {
+                tail_done = true;
+                break;
+            }
+        }
+        // No second for longer than a session's merge gap and an episode's after the last one stepped, past the
+        // block: the next second, whenever it comes, ends what is open (as the collector's stop did, if it
+        // stopped), so they end here and the tail need not read on.
+        if !tail_done && to >= b && r.last_t.is_none_or(|last| to.micros_since(last) > SILENCE) {
+            r.stop();
+            tail_done = true;
+        }
+        from = to;
+    }
+    if !tail_done && r.open_in_block() {
+        // At the tail's limit they end there; before it, the data that ends them is not sealed yet.
+        if limit < cap {
+            return Ok(Planned::NotReady);
+        }
+        r.stop();
+    }
+    let episodes: Vec<_> = r
+        .episodes
+        .iter()
+        .filter(|e| r.owns(e.start))
+        .filter_map(|e| episode_row(e, &layout))
+        .filter(perfy_store::labels::EpisodeRow::valid)
+        .collect();
+    let sessions: Vec<_> = r
+        .ended
+        .iter()
+        .filter(|s| r.owns(s.start))
+        .map(|s| session_row(s, &layout))
+        .filter(perfy_store::labels::SessionRow::valid)
+        .collect();
+    let mut stats = PlanStats {
+        relabelled: r.count as u64,
+        kept: 0,
+        replayed: r.replayed,
+    };
+    // Older seconds without a new label keep theirs, with their rows: only the rows that start at relabelled
+    // seconds are replaced (N3R-F03).
+    stats.kept = r
+        .older
+        .iter()
+        .zip(&r.relabelled)
+        .filter(|(o, done)| **o && !**done)
+        .count() as u64;
+    let replace_rows_in = store::runs_of(&block.ticks, &r.relabelled, LABEL_PERIOD_US);
+    // The block's new chunks, from a view in which the block is still the one planned: a block compacted or
+    // deleted meanwhile is listed again, its new chunks are never read as its old ones (N3R-F01).
+    // The old chunks are read at once and the view is dropped before any pacing: a read snapshot held across a
+    // budget sleep or a pause would keep the WAL from being checkpointed (N3R-F02).
+    let old_chunks = {
+        let view = sealed(db)?;
+        match view.ticks_row(labels.group, a).map_err(ctx("ticks row"))? {
+            Some((ticks, _)) if ticks == block.ticks_blob => {}
+            _ => return Ok(Planned::Changed),
+        }
+        let mut old = Vec::with_capacity(r.columns.len());
+        for id in r.columns.keys() {
+            old.push(view.label_chunk(*id, a).map_err(ctx("label chunk"))?);
+        }
+        old
+    };
+    let mut chunks = Vec::new();
+    for ((id, column), old) in r.columns.iter().zip(&old_chunks) {
+        if !host.pace() {
+            return Ok(Planned::Stopped);
+        }
+        match store::patch_chunk(*id, old.as_deref(), &r.relabelled, column.iter())
+            .map_err(|e| PlanError::Block(format!("label chunk: {e}")))?
+        {
+            Patch::Unchanged => {}
+            Patch::Replace(chunk, span) => {
+                let span =
+                    span.and_then(|(f, l)| Some((*block.ticks.get(f)?, *block.ticks.get(l)?)));
+                chunks.push((*id, chunk, span));
+            }
+        }
+    }
+    let mut rewrite = Rewrite::new(labels.group, a, block.ticks_blob.clone(), version);
+    rewrite.chunks = chunks;
+    rewrite.episodes = episodes;
+    rewrite.sessions = sessions;
+    rewrite.kept_for = (stats.kept > 0).then_some(version);
+    rewrite.replace_rows_in = replace_rows_in;
+    // The labels the plan read (N3R-F04): a second application of this rewrite finds them changed.
+    let version_read = r
+        .columns
+        .keys()
+        .zip(&old_chunks)
+        .find(|(id, _)| **id == labels.version)
+        .and_then(|(_, blob)| blob.clone());
+    rewrite.labels_read = Some((labels.version, version_read));
+    Ok(Planned::Rewrite(Box::new(rewrite), stats))
+}
+
+/// The line of Advice's Inputs paragraph (analytics.md §11.3) while seconds of an older version remain in
+/// `[from, to)`: the share of the labelled seconds that follow the current rules, and those that keep older labels.
+pub fn inputs_line(view: &StoreView, from: Timestamp, to: Timestamp, days: i64) -> Option<String> {
+    let labels = view.label_series().ok()??;
+    let version = record::CLASSIFIER_VERSION;
+    let counts = view.version_counts(&labels, from, to, version).ok()?;
+    inputs_text(&counts, days, version, skipped_blocks())
+}
+
+/// The blocks the relabel worker of this process skips until it restarts (N3R-F05, N3R-F19), for the Inputs line of
+/// its Advice evaluations; 0 in another process (`doctor`, `query advice`).
+static SKIPPED_BLOCKS: AtomicU64 = AtomicU64::new(0);
+
+/// Records how many blocks the relabel worker skips until the process restarts.
+pub(crate) fn set_skipped_blocks(n: usize) {
+    SKIPPED_BLOCKS.store(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+/// The blocks the relabel worker of this process skips until it restarts.
+pub(crate) fn skipped_blocks() -> u64 {
+    SKIPPED_BLOCKS.load(Ordering::Relaxed)
+}
+
+/// [`inputs_line`] from the counts and the blocks skipped until a restart. The counts come from stored columns
+/// (N3R-F11): no integer sum of them, the share is computed in `f64`.
+pub(crate) fn inputs_text(
+    counts: &store::VersionCounts,
+    days: i64,
+    version: u32,
+    skipped: u64,
+) -> Option<String> {
+    if counts.older == 0 && counts.kept == 0 {
+        return None;
+    }
+    let total = counts.current as f64 + counts.older as f64 + counts.kept as f64;
+    let pct = (counts.current as f64 / total * 100.0).floor();
+    let mut line = format!(
+        "  labels: {pct:.0} % of the labelled seconds of the last {days} days follow the current rules (version \
+         {version})"
+    );
+    if counts.older > 0 {
+        line.push_str("; Perfy relabels the others from the stored measurements, newest first");
+    }
+    if skipped > 0 {
+        line.push_str(&format!(
+            "; {skipped} block(s) of them are skipped until the service restarts (their relabel kept failing; the \
+             service log names them)"
+        ));
+    }
+    if counts.kept > 0 {
+        line.push_str(&format!(
+            "; {} s keep the labels of an older version (their measurements are gone)",
+            counts.kept
+        ));
+    }
+    line.push('\n');
+    Some(line)
+}
+
+#[cfg(test)]
+#[path = "relabel_tests.rs"]
+pub(crate) mod tests;

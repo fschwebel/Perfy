@@ -1,0 +1,312 @@
+//! The Perfy health section of Sensors & coverage (ui-review-2026-10-06.md UIR-34, wireframe §4.4): the service's
+//! build, protocol and uptime, the collector's own cost and database size (`Diagnostics`), the counters of the wire v3
+//! `Health` request (failed writes, dropped analytics seconds, refused reports, frame-timing losses, free pages),
+//! and the window's own dropped frames and the configuration flag. Over protocol 2 the counters are replaced by the
+//! "older service" sentence. Not shown yet: database growth per day and gaps of the last 7 days by cause (they need
+//! a stored history the wire does not carry).
+//!
+//! The page asks for `Health` while it is shown, at most every [`ASK_EVERY_US`], and over protocol 5 for
+//! `AdviceStatus`: how long the service's last Advice evaluation took, part by part (ADVICE-BG).
+
+use crate::ui::app::App;
+use crate::ui::format::with_unit;
+use crate::ui::source::{Command, older_service};
+use crate::ui::widgets;
+use eframe::egui;
+use perfy_model::time::Timestamp;
+use perfy_wire::health::HealthReply;
+
+/// Shortest time between two `Health` requests, µs (the session's refresh period).
+pub const ASK_EVERY_US: i64 = 5_000_000;
+/// What the "older service" sentence names.
+pub const WHAT: &str = "The health section";
+
+fn asked_id() -> egui::Id {
+    egui::Id::new("sensors-health-asked")
+}
+
+/// Asks for the counters when the last request is older than [`ASK_EVERY_US`] on the UI clock, or went over another
+/// connection (BC-1210: a new connection has no counters yet, and the previous request's time says nothing about it).
+fn ask(ui: &egui::Ui, app: &mut App) {
+    let now = app.clock.now_utc();
+    let on = app.model.connected_at;
+    let last: Option<(Option<Timestamp>, Timestamp)> = ui.ctx().data(|d| d.get_temp(asked_id()));
+    if last.is_some_and(|(was_on, t)| was_on == on && now.micros_since(t).abs() < ASK_EVERY_US) {
+        return;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(asked_id(), (on, now)));
+    app.send(Command::Health);
+    if let crate::ui::model::Connection::Connected { ack, .. } = &app.model.connection
+        && older_service(ack, 5, WHAT).is_none()
+    {
+        app.send(Command::AdviceStatus);
+    }
+}
+
+/// The Advice evaluation line of an `AdviceStatus` answer (ADVICE-BG): "Advice evaluation: last took 4.2 s
+/// (slowest part: memory (D4), 2.1 s); result computed 3 min ago". Part names are server text, escaped.
+pub fn advice_line(
+    a: &perfy_wire::advice::AdviceStatusReply,
+    p: &crate::ui::format::FormatProfile,
+    now: Timestamp,
+) -> String {
+    use perfy_wire::advice::EvaluationOutcome;
+    let secs = |us: u64| with_unit(&p.number(us as f64 / 1e6, 1), "s");
+    let last = match &a.last {
+        None if a.running => "the first one is running".to_owned(),
+        None => "none yet".to_owned(),
+        Some(l) => {
+            let ended = match l.outcome {
+                EvaluationOutcome::Done => "took",
+                EvaluationOutcome::Failed => "failed after",
+                EvaluationOutcome::DeadlinePassed => "was stopped at its deadline after",
+                EvaluationOutcome::Stopped => "was stopped with the service after",
+            };
+            let slowest = l
+                .parts
+                .iter()
+                .max_by_key(|part| part.us)
+                .map(|part| {
+                    format!(
+                        " (slowest part: {}, {})",
+                        perfy_model::sanitize::text(part.name.as_str(), 64),
+                        secs(part.us)
+                    )
+                })
+                .unwrap_or_default();
+            format!("last {ended} {}{slowest}", secs(l.total_us))
+        }
+    };
+    let result = a.computed_at.map_or_else(
+        || "no result yet".to_owned(),
+        |t| {
+            format!(
+                "result computed {} ago",
+                p.duration(now.micros_since(t).max(0) as f64 / 1e6)
+            )
+        },
+    );
+    format!("Advice evaluation: {last}; {result}")
+}
+
+/// The logical processors of this machine: from the catalogue's CPU entities, else from the OS.
+pub(crate) fn logical_processors(app: &App) -> usize {
+    let topology = crate::ui::cpu_view::Topology::from_keys(
+        app.model
+            .series
+            .values()
+            .map(|s| s.desc.key.entity.as_str()),
+    );
+    match topology.logical_count() {
+        0 => std::thread::available_parallelism().map_or(1, usize::from),
+        n => n,
+    }
+}
+
+/// The collector's share of the machine's CPU time in percent: one decimal from 0.1 %, two below, and "below
+/// 0.01 %" under that, so that a running collector never reads 0.0 % (BC-321).
+pub fn cpu_share(p: &crate::ui::format::FormatProfile, share: f64) -> String {
+    if share >= 0.1 {
+        with_unit(&p.number(share, 1), "%")
+    } else if share >= 0.01 {
+        with_unit(&p.number(share, 2), "%")
+    } else {
+        format!("below {}", with_unit(&p.number(0.01, 2), "%"))
+    }
+}
+
+/// The counter lines of a `Health` answer: (accessible name, text).
+pub fn counter_lines(
+    h: &HealthReply,
+    p: &crate::ui::format::FormatProfile,
+) -> Vec<(&'static str, String)> {
+    let n = |v: u64| p.number(v as f64, 0);
+    let store = if h.disk_full {
+        "Writes failed: the disk is full, samples are kept in memory".to_owned()
+    } else if h.store_error {
+        "Writes failed: the writer reported an error (see the service log)".to_owned()
+    } else {
+        "Writes Ok".to_owned()
+    };
+    let mut out = vec![("Health writes", store)];
+    if let Some(a) = h.analytics {
+        out.push((
+            "Health analytics",
+            format!(
+                "Workload analysis: seconds skipped (queue full) {}, labels not saved {}, foreground reports \
+                 refused {}, games kept out of frame capture {}",
+                n(a.dropped),
+                n(a.errors),
+                n(a.foreground_refused),
+                n(a.targets_refused)
+            ),
+        ));
+    }
+    if let Some(f) = h.frame_timing {
+        out.push((
+            "Health frame timing",
+            format!(
+                "Frame capture: games that exited while captured {}, frame rows dropped (game not \
+                 confirmed) {}, capture stops that failed {}",
+                n(f.targets_gone),
+                n(f.unconfirmed),
+                n(f.session_stop_failures)
+            ),
+        ));
+    }
+    if let Some(pages) = h.pages
+        && pages.page_count > 0
+    {
+        // The database's size is the Storage card's (BC-322); here only its reusable share.
+        out.push((
+            "Health pages",
+            format!(
+                "Free space inside the database {} ({}), reused before the file grows",
+                p.storage_size(pages.freelist_count.saturating_mul(pages.page_size)),
+                with_unit(
+                    &p.number(
+                        pages.freelist_count as f64 / pages.page_count as f64 * 100.0,
+                        1
+                    ),
+                    "%"
+                )
+            ),
+        ));
+    }
+    out
+}
+
+/// The Perfy health card (one call from `sensors::show`).
+pub fn show(ui: &mut egui::Ui, app: &mut App) {
+    let older = match &app.model.connection {
+        crate::ui::model::Connection::Connected { ack, .. } => Some(older_service(ack, 3, WHAT)),
+        _ => None,
+    };
+    if let Some(None) = older {
+        ask(ui, app);
+    }
+    let p = app.profile.clone();
+    crate::ui::pages::sensors::page_card(ui, "Perfy health", |ui| {
+        if let Some(d) = &app.model.diagnostics {
+            widgets::named_value(
+                ui,
+                "Health service",
+                &format!(
+                    "Service {}, protocol {}, up {}",
+                    d.build_id.as_str(),
+                    d.proto_version,
+                    p.duration(d.uptime_us as f64 / 1e6)
+                ),
+                false,
+            );
+            // Zero is what a source without these figures sends (a trace): shown as a dash.
+            let dash = || "\u{2013}".to_owned();
+            let cpu = if d.uptime_us > 0 && d.process_cpu_time_us > 0 {
+                let share = d.process_cpu_time_us as f64
+                    / d.uptime_us as f64
+                    / logical_processors(app) as f64
+                    * 100.0;
+                cpu_share(&p, share)
+            } else {
+                dash()
+            };
+            let working_set = if d.working_set_bytes > 0 {
+                p.quantity(
+                    perfy_model::units::Unit::Byte,
+                    "self.mem.working_set",
+                    d.working_set_bytes as f64,
+                )
+            } else {
+                dash()
+            };
+            widgets::named_value(
+                ui,
+                "Health collector",
+                &format!(
+                    "Collector CPU {cpu} of the machine since it started, working set {working_set}"
+                ),
+                false,
+            );
+        }
+        match (&older, &app.model.health) {
+            (Some(Some(text)), _) => {
+                widgets::named_value(ui, "Health counters", text, false);
+            }
+            (_, Some((Ok(h), _))) => {
+                for (name, text) in counter_lines(h, &p) {
+                    widgets::named_value(ui, name, &text, false);
+                }
+            }
+            (_, Some((Err(e), _))) => {
+                widgets::named_value(
+                    ui,
+                    "Health counters",
+                    &e.page_text("The health counters could not be loaded"),
+                    false,
+                );
+            }
+            (_, None) => {
+                widgets::named_value(ui, "Health counters", "Waiting for the counters", false);
+            }
+        }
+        if let Some(Ok(a)) = &app.model.advice_status {
+            let line = advice_line(a, &p, app.clock.now_utc());
+            widgets::named_value(ui, "Health advice", &line, false);
+        }
+        let config = match &app.model.status {
+            // The sentence itself is the Sources card's (`sensors::CONFIG_REJECTED`, LUI-48).
+            Some(s) if s.config_error => "config.toml rejected (see Configuration below)",
+            Some(_) => "configuration Ok",
+            None => "configuration not known yet",
+        };
+        widgets::named_value(
+            ui,
+            "Health window",
+            &format!(
+                "Live frames dropped on this connection {}; {config}",
+                p.number(app.model.lagged_frames as f64, 0)
+            ),
+            false,
+        );
+    });
+    ui.add_space(8.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perfy_wire::advice::{
+        AdviceStatusReply, EvaluationLine, EvaluationOutcome, Line, PartTime,
+    };
+
+    /// ADVICE-BG: the line names the last evaluation's total, its slowest part and the result's age.
+    #[test]
+    fn the_advice_line_names_the_total_the_slowest_part_and_the_age() {
+        let now = Timestamp::from_secs(1_791_115_200);
+        let part = |name: &str, us| PartTime {
+            name: Line(name.to_owned()),
+            us,
+        };
+        let a = AdviceStatusReply {
+            computed_at: Some(Timestamp::from_secs(1_791_115_200 - 180)),
+            running: false,
+            evaluations: 2,
+            last: Some(EvaluationLine {
+                started: Timestamp::from_secs(1_791_115_200 - 185),
+                total_us: 4_210_000,
+                outcome: EvaluationOutcome::Done,
+                parts: vec![
+                    part("cross scan", 1_500_000),
+                    part("memory (D4)", 2_100_000),
+                ],
+                error: None,
+            }),
+        };
+        let line = advice_line(&a, &crate::ui::format::FormatProfile::en_us(), now)
+            .replace(['\u{a0}', '\u{202f}'], " ");
+        assert!(
+            line.starts_with("Advice evaluation: last took 4.2 s (slowest part: memory (D4), 2.1 s); result computed 3"),
+            "{line}"
+        );
+    }
+}

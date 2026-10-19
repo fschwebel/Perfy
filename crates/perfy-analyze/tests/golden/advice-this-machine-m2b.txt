@@ -1,0 +1,92 @@
+Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
+14 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+
+D8 Machine security hygiene: advised (Warning, cost free, confidence High)
+  1 machine PATH folder is writable by non-administrators, so any user can plant DLLs that a SYSTEM or service process may load.
+  Evidence:
+    - inventory path.entries: 5
+    - inventory path.001.dir: C:\Program Files\ExampleVendor\Agent
+    - inventory path.001.acl: writable by non-admins: S-1-5-80-1111111111-2222222222-3333333333-4444444444-5555555555 (0x001F01FF)
+    - inventory path.003.dir: C:\ExampleSDK\1.0\Bin
+    - inventory path.003.acl: writable by non-admins: Authenticated Users (0x001301BF)
+    - derived inventory taken: 2026-10-04 12:00 UTC
+  Actions:
+    1. Fix the ACL of C:\ExampleSDK\1.0\Bin with the staged fix-path-acl.ps1 (it backs up the SDDL, removes the non-administrator write entry and can be reverted), or remove the folder from the machine PATH.
+  Notes:
+    - 1 PATH folder is writable by service accounts only (C:\Program Files\ExampleVendor\Agent): only that service's code could plant files there; information, not a security problem.
+    - Loaded third-party drivers with a CVE history (for example MsIo64 and NTIOLib) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+
+D3 Smart Access Memory (Resizable BAR): ok (Info, cost free, confidence Medium)
+  Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM.
+  Evidence:
+    - inventory gpu.1.device: 1002:7550
+    - inventory gpu.1.vram: 16188.5 MiB
+    - inventory gpu.1.resizable_bar: on
+    - inventory gpu.1.bar_max: 16 GiB
+  Notes:
+    - GPU 0 (1002:13C0) is not evaluated: it has less dedicated VRAM, as integrated adapters do.
+    - The discrete GPU is inferred as the adapter with the most dedicated VRAM (at least 4 GiB): Windows did not say which adapter is the discrete one.
+
+D1 BIOS update: insufficient evidence (Info, cost free)
+  The BIOS and microcode cannot be compared with known releases.
+  Missing:
+    - inventory bios.date
+    - inventory board.product
+    - inventory cpu.microcode
+
+D2 Memory profile (EXPO): insufficient evidence (Info, cost free)
+  No memory module is in the inventory.
+  Missing:
+    - inventory memory.<i>.part_number
+    - inventory memory.<i>.configured_speed
+
+D4 Commit pressure: insufficient evidence (Info, cost free)
+  No memory telemetry is stored.
+  Missing:
+    - telemetry mem.commit, mem.commit.limit, mem.available, mem.total
+
+D6 SMR hard disk and SATA link: insufficient evidence (Info, cost free)
+  No disk health telemetry is stored.
+  Missing:
+    - telemetry disk health (disk.crc_errors and disk models)
+
+D7 Network link: insufficient evidence (Info, cost free)
+  No network telemetry is stored.
+  Missing:
+    - telemetry network (net.rx, net.tx, net.wifi.rssi, NET episodes)
+
+D9 Memory slot population: insufficient evidence (Info, cost free)
+  No memory module is in the inventory.
+  Missing:
+    - inventory memory.<i>.bank or memory.<i>.locator
+
+D10 OEM update tool: insufficient evidence (Info, cost free)
+  The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies.
+  Missing:
+    - inventory system.manufacturer
+
+D11 SSD fill level: insufficient evidence (Info, cost free)
+  The write speed of the drives is not stored yet.
+  Missing:
+    - telemetry disk.write.bytes (the write rate of each drive)
+
+D12 Integrated graphics memory: insufficient evidence (Info, cost free)
+  The kind of each GPU is not fully in the inventory.
+  Missing:
+    - inventory gpu.0.kind
+    - inventory gpu.1.kind
+
+D13 Hybrid processor setup: insufficient evidence (Info, cost free)
+  Whether the processor has two types of core is not in the inventory.
+  Missing:
+    - inventory cpu.hybrid
+
+D5 X3D configuration: insufficient evidence (Info)
+  The processor model is not in the inventory.
+  Missing:
+    - inventory cpu.name
+
+D14 Power limits: insufficient evidence (Info)
+  The processor's vendor is not in the inventory.
+  Missing:
+    - inventory cpu.vendor

@@ -1,0 +1,16 @@
+[package]
+name = "perfy-wire"
+description = "Perfy IPC wire codec: bounded, canonical, length-prefixed binary encoding."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+perfy-model = { path = "../perfy-model" }
+
+[dev-dependencies]
+perfy-testkit = { path = "../perfy-testkit" }
+
+[lints]
+workspace = true

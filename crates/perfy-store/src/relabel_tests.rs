@@ -1,0 +1,1029 @@
+//! Tests of the store side of the relabel (RELABEL, DEC-153): the pending blocks, the block read, the chunk
+//! overlay, the one-transaction rewrite with its episodes, sessions and rollups, kept blocks, a crash before the
+//! commit, corrupt rows, the counts by version and the size of a relabelled store.
+
+use super::*;
+use crate::db::{self, Access};
+use crate::jobs::JobPolicy;
+use crate::reader::read_series;
+use crate::rollup::Level;
+use crate::testutil::{BASE, DAY, HOUR, SECOND, desc, fixture, frame, ts};
+use crate::writer::{StagePolicy, Writer};
+use perfy_testkit::TestDir;
+use std::path::Path;
+
+const LABELS: GroupId = GroupId(10);
+/// Seconds between two stored labels (keeps the fixture small; a minute holds 6, a 4 h block 1440).
+const STEP: i64 = 10 * SECOND;
+const OLD: u32 = 4;
+const NEW: u32 = 6;
+
+const METRICS: [(&str, f64); 6] = [
+    ("label.state", 1.0),
+    ("label.workload", 1.0),
+    ("label.reason", 1.0),
+    ("label.version", 1.0),
+    ("label.role.cpu_1t", 1.0),
+    ("label.score.cpu_1t", 0.001),
+];
+
+fn register(w: &mut Writer) -> Vec<(String, SeriesId)> {
+    w.register_group(LABELS, "labels", SECOND).expect("group");
+    METRICS
+        .iter()
+        .map(|(m, lsb)| {
+            let id = w
+                .register_series(&desc(m, *lsb), LABELS, ts(BASE))
+                .expect("series");
+            ((*m).to_owned(), id)
+        })
+        .collect()
+}
+
+fn busy(t: i64) -> bool {
+    ((t - BASE) / SECOND / 600) % 2 == 1
+}
+
+/// The label version 4 stored: LIMITED by CPU_1T (state 2, role 3) while busy (every other 10 minutes), IDLE
+/// otherwise.
+fn old_value(metric: &str, t: i64) -> Option<f64> {
+    let busy = busy(t);
+    match metric {
+        "label.state" => Some(if busy { 2.0 } else { 1.0 }),
+        "label.workload" => busy.then_some(1.0),
+        "label.reason" => busy.then_some(1.0),
+        "label.version" => Some(f64::from(OLD)),
+        "label.role.cpu_1t" => Some(if busy { 3.0 } else { 0.0 }),
+        "label.score.cpu_1t" => busy.then_some(0.9),
+        _ => None,
+    }
+}
+
+/// The label of the current rules (version 6): CAPPED (state 4, reason 9) while busy, CPU_1T ON but not dominant.
+fn new_value(metric: &str, t: i64) -> Option<f64> {
+    let busy = busy(t);
+    match metric {
+        "label.state" => Some(if busy { 4.0 } else { 1.0 }),
+        "label.reason" => busy.then_some(9.0),
+        "label.version" => Some(f64::from(NEW)),
+        "label.role.cpu_1t" => Some(if busy { 1.0 } else { 0.0 }),
+        other => old_value(other, t),
+    }
+}
+
+/// The label of the current rules as the live writer stored it, with `marker` as CPU_1T's score while busy (so
+/// that a test can tell the live seconds from the relabelled ones).
+fn live_value(metric: &str, t: i64, marker: f64) -> Option<f64> {
+    match metric {
+        "label.score.cpu_1t" => busy(t).then_some(marker),
+        other => new_value(other, t),
+    }
+}
+
+fn write(
+    w: &mut Writer,
+    series: &[(String, SeriesId)],
+    from: i64,
+    to: i64,
+    value: impl Fn(&str, i64) -> Option<f64>,
+) {
+    let mut t = from;
+    while t < to {
+        let samples: Vec<(SeriesId, Option<f64>, SampleFlags)> = series
+            .iter()
+            .map(|(m, id)| (*id, value(m, t), SampleFlags::NONE))
+            .collect();
+        assert!(w.accept(&frame(LABELS, t, &samples)).expect("frame"));
+        t += STEP;
+    }
+}
+
+/// Day 1 compacted into one day block and rolled up; day 2 sealed in 4 h blocks up to 20:00, 20:00 to 21:00 in
+/// the open block. The labels of version 4 until `upgrade` (hours from BASE), the live labels of version 6 after
+/// (CPU_1T's score `marker` while busy).
+fn store_with(
+    dir: &TestDir,
+    upgrade: i64,
+    marker: f64,
+) -> (Writer, Vec<(String, SeriesId)>, LabelSeries) {
+    // A stage row every hour of ticks: the fixture writes 15 000 frames.
+    let policy = StagePolicy {
+        interval_us: HOUR,
+        ..StagePolicy::default()
+    };
+    let (mut w, _) = fixture(dir.path(), policy);
+    let series = register(&mut w);
+    let switch = BASE + upgrade * HOUR;
+    let value = |m: &str, t: i64| {
+        if t < switch {
+            old_value(m, t)
+        } else {
+            live_value(m, t, marker)
+        }
+    };
+    write(&mut w, &series, BASE, BASE + DAY, value);
+    w.run_daily(ts(BASE + DAY + HOUR), &JobPolicy::default())
+        .expect("daily");
+    write(&mut w, &series, BASE + DAY, BASE + DAY + 21 * HOUR, value);
+    w.seal_due(ts(BASE + DAY + 21 * HOUR)).expect("seal");
+    let labels = label_series(w.connection())
+        .expect("labels")
+        .expect("label series");
+    (w, series, labels)
+}
+
+/// Version 4 until 12:00 of day 2.
+fn store(dir: &TestDir) -> (Writer, Vec<(String, SeriesId)>, LabelSeries) {
+    store_with(dir, 36, 0.9)
+}
+
+/// The rewrite of a block to the current rules, built as the relabel worker builds it.
+fn rewrite(w: &Writer, labels: &LabelSeries, series: &[(String, SeriesId)], start: i64) -> Rewrite {
+    let conn = w.connection();
+    let block = read_label_block(conn, labels, ts(start))
+        .expect("read")
+        .expect("block");
+    let mask = block.older(NEW);
+    let mut out = Rewrite::new(labels.group, ts(start), block.ticks_blob.clone(), NEW);
+    out.replace_rows_in = runs_of(&block.ticks, &mask, STEP);
+    out.labels_read = Some((
+        labels.version,
+        label_chunk(conn, labels.version, ts(start)).expect("version chunk"),
+    ));
+    for (m, id) in series {
+        let res = labels
+            .series
+            .iter()
+            .find(|(s, _)| s == id)
+            .map(|(_, r)| *r)
+            .expect("resolution");
+        let new: Vec<ChunkSample> = block
+            .ticks
+            .iter()
+            .zip(&mask)
+            .filter(|(_, m)| **m)
+            .map(|(t, _)| stored_sample(res, new_value(m, t.micros())))
+            .collect();
+        let old = label_chunk(conn, *id, ts(start)).expect("chunk");
+        match patch_chunk(*id, old.as_deref(), &mask, new).expect("patch") {
+            Patch::Unchanged => {}
+            Patch::Replace(chunk, span) => out.chunks.push((
+                *id,
+                chunk,
+                span.map(|(a, b)| (block.ticks[a], block.ticks[b])),
+            )),
+        }
+    }
+    out
+}
+
+fn values(w: &Writer, id: SeriesId, from: i64, to: i64) -> Vec<(i64, Option<f64>)> {
+    read_series(w.connection(), None, id, ts(from), ts(to))
+        .expect("read")
+        .points
+        .iter()
+        .map(|p| (p.ts.micros(), p.value))
+        .collect()
+}
+
+/// The pending blocks' starts in hours from BASE.
+fn pending(w: &Writer, labels: &LabelSeries, version: u32) -> Vec<i64> {
+    pending_blocks(w.connection(), labels, version)
+        .expect("pending")
+        .iter()
+        .map(|b| (b.start.micros() - BASE) / HOUR)
+        .collect()
+}
+
+#[test]
+fn the_pending_blocks_are_those_with_older_seconds_newest_first() {
+    let dir = TestDir::new("relabel-pending");
+    let (w, _, labels) = store(&dir);
+    assert_eq!(
+        pending(&w, &labels, NEW),
+        [32, 28, 24, 0],
+        "day 2 until 12:00 in 4 h blocks, then day 1's day block; 12:00 to 20:00 is current"
+    );
+    let all = pending_blocks(w.connection(), &labels, NEW).expect("pending");
+    assert_eq!(all[3].tick_count, 8640);
+    assert!(
+        pending(&w, &labels, OLD).is_empty(),
+        "nothing is older than version 4"
+    );
+}
+
+#[test]
+fn a_rewrite_replaces_the_older_ticks_and_the_block_is_done() {
+    let dir = TestDir::new("relabel-rewrite");
+    let (mut w, series, labels) = store(&dir);
+    let start = BASE + DAY + 8 * HOUR;
+    let state = series[0].1;
+    let before = values(&w, state, start, start + 4 * HOUR);
+    let r = rewrite(&w, &labels, &series, start);
+    let done = w.relabel_block(&r).expect("relabel");
+    assert!(
+        matches!(done, Applied::Done { chunks, .. } if chunks > 0),
+        "{done:?}"
+    );
+    let after = values(&w, state, start, start + 4 * HOUR);
+    assert_eq!(after.len(), before.len(), "the same ticks");
+    for (t, v) in &after {
+        assert_eq!(*v, new_value("label.state", *t), "tick {t}");
+    }
+    let versions = values(&w, labels.version, start, start + 4 * HOUR);
+    assert!(versions.iter().all(|(_, v)| *v == Some(f64::from(NEW))));
+    assert_eq!(pending(&w, &labels, NEW), [28, 24, 0]);
+    let again = rewrite(&w, &labels, &series, start);
+    assert!(again.chunks.is_empty(), "nothing older is left");
+}
+
+/// A block holding both versions (the upgrade at 10:00 inside the 08:00 block): the older ticks take the new
+/// labels, the live ones keep theirs.
+#[test]
+fn a_block_that_mixes_versions_keeps_its_current_seconds() {
+    let dir = TestDir::new("relabel-mixed");
+    let (mut w, series, labels) = store_with(&dir, 34, 0.75);
+    let start = BASE + DAY + 8 * HOUR;
+    let switch = BASE + DAY + 10 * HOUR;
+    let block = read_label_block(w.connection(), &labels, ts(start))
+        .expect("read")
+        .expect("block");
+    assert_eq!(
+        block.older(NEW).iter().filter(|o| **o).count(),
+        720,
+        "08:00 to 10:00"
+    );
+    let r = rewrite(&w, &labels, &series, start);
+    w.relabel_block(&r).expect("relabel");
+    let score = series[5].1;
+    for (t, v) in values(&w, score, start, start + 4 * HOUR) {
+        let expected = if t < switch {
+            new_value("label.score.cpu_1t", t)
+        } else {
+            live_value("label.score.cpu_1t", t, 0.75)
+        };
+        assert_eq!(v, expected, "tick {}", (t - start) / SECOND);
+    }
+}
+
+#[test]
+fn a_rewrite_of_a_block_compacted_since_is_stale_and_writes_nothing() {
+    let dir = TestDir::new("relabel-stale");
+    let (mut w, series, labels) = store(&dir);
+    let start = BASE + DAY;
+    let r = rewrite(&w, &labels, &series, start);
+    // The daily job of day 3 compacts day 2: the 00:00 block becomes the day block.
+    w.run_daily(ts(BASE + 2 * DAY + HOUR), &JobPolicy::default())
+        .expect("daily");
+    let before = values(&w, series[0].1, start, start + DAY);
+    assert_eq!(w.relabel_block(&r).expect("relabel"), Applied::Stale);
+    assert_eq!(values(&w, series[0].1, start, start + DAY), before);
+}
+
+fn episode(start: i64, version: u32) -> EpisodeRow {
+    EpisodeRow {
+        resource: 1,
+        entity: "cpu:0".to_owned(),
+        start: ts(start),
+        end: ts(start + 600 * SECOND),
+        sustained: true,
+        tags: 0,
+        confidence: 0.8,
+        workload: Some(1),
+        version,
+        top: Vec::new(),
+    }
+}
+
+fn session(start: i64, version: u32) -> SessionRow {
+    SessionRow {
+        workload: 1,
+        start: ts(start),
+        end: ts(start + 600 * SECOND),
+        seconds: 60,
+        version,
+        states: vec![(2, 60)],
+        limiters: vec![(1, "cpu:0".to_owned(), 60)],
+        peaks: Vec::new(),
+        means: Vec::new(),
+        top: Vec::new(),
+        fps_p50: None,
+        fps_p1: None,
+    }
+}
+
+#[test]
+fn the_older_episodes_and_sessions_of_the_block_are_replaced() {
+    let dir = TestDir::new("relabel-rows");
+    let (mut w, series, labels) = store(&dir);
+    let start = BASE + DAY + 4 * HOUR;
+    for (t, v) in [
+        (start + HOUR, OLD),
+        (start + 2 * HOUR, NEW),
+        (start - HOUR, OLD),
+    ] {
+        assert!(w.record_episode(episode(t, v)));
+        assert!(w.record_session(session(t, v)));
+    }
+    // A row of an older version that starts at a kept second (its inputs are gone) stays.
+    assert!(w.record_episode(episode(start + 3 * HOUR, OLD)));
+    w.stage().expect("stage");
+    let mut r = rewrite(&w, &labels, &series, start);
+    r.episodes = vec![episode(start + HOUR + 60 * SECOND, NEW)];
+    r.sessions = vec![session(start + HOUR + 60 * SECOND, NEW)];
+    // The seconds of 07:00 to 07:01 kept (their inputs gone): the relabelled runs leave them out.
+    let block_last = ts(start + 4 * HOUR - STEP + 1);
+    r.replace_rows_in = vec![
+        (ts(start), ts(start + 3 * HOUR)),
+        (ts(start + 3 * HOUR + 60 * SECOND), block_last),
+    ];
+    let done = w.relabel_block(&r).expect("relabel");
+    assert!(
+        matches!(
+            done,
+            Applied::Done {
+                rows_deleted: 2,
+                rows_inserted: 2,
+                ..
+            }
+        ),
+        "{done:?}"
+    );
+    let conn = w.connection();
+    let eps: Vec<(i64, u32)> = labels::episodes(conn, ts(BASE), ts(BASE + 2 * DAY))
+        .expect("episodes")
+        .rows
+        .iter()
+        .map(|e| ((e.start.micros() - start) / SECOND, e.version))
+        .collect();
+    assert_eq!(
+        eps,
+        [(-3600, OLD), (3660, NEW), (7200, NEW), (10800, OLD)],
+        "the block's older row replaced; the earlier block's, the current one and the kept one stay"
+    );
+    let ses: Vec<(i64, u32)> = labels::sessions(conn, ts(BASE), ts(BASE + 2 * DAY))
+        .expect("sessions")
+        .rows
+        .iter()
+        .map(|s| ((s.start.micros() - start) / SECOND, s.version))
+        .collect();
+    assert_eq!(ses, [(-3600, OLD), (3660, NEW), (7200, NEW)]);
+}
+
+#[test]
+fn a_rewrite_that_does_not_fit_its_block_is_refused_and_writes_nothing() {
+    let dir = TestDir::new("relabel-outside");
+    let (mut w, series, labels) = store(&dir);
+    let start = BASE + DAY + 4 * HOUR;
+    let before = values(&w, series[0].1, start, start + 4 * HOUR);
+    let mut r = rewrite(&w, &labels, &series, start);
+    r.episodes = vec![episode(start + 5 * HOUR, NEW)];
+    assert!(w.relabel_block(&r).is_err(), "a row of the next block");
+    let mut r = rewrite(&w, &labels, &series, start);
+    let short = crate::chunk::encode_chunk(&[
+        UNSET,
+        ChunkSample {
+            value: Some(1),
+            flags: SampleFlags::NONE,
+        },
+    ])
+    .expect("chunk");
+    if let Some((_, Some(c), _)) = r.chunks.first_mut() {
+        c.blob = short;
+    }
+    assert!(w.relabel_block(&r).is_err(), "a chunk of two samples");
+    let other = crate::catalogue::load(w.connection())
+        .expect("catalogue")
+        .into_iter()
+        .find(|e| e.group != LABELS)
+        .expect("a series of group 1")
+        .id;
+    let mut r = rewrite(&w, &labels, &series, start);
+    if let Some((id, c, _)) = r.chunks.first_mut() {
+        *id = other;
+        if let Some(c) = c {
+            c.series = other;
+        }
+    }
+    assert!(w.relabel_block(&r).is_err(), "a series of another group");
+    assert_eq!(values(&w, series[0].1, start, start + 4 * HOUR), before);
+}
+
+#[test]
+fn the_day_rollups_are_written_again() {
+    let dir = TestDir::new("relabel-rollups");
+    let (mut w, series, labels) = store(&dir);
+    let r = rewrite(&w, &labels, &series, BASE);
+    let done = w.relabel_block(&r).expect("relabel");
+    assert!(
+        matches!(
+            done,
+            Applied::Done {
+                label_rollup: true,
+                numeric_rollups: true,
+                ..
+            }
+        ),
+        "day 1 was rolled up: {done:?}"
+    );
+    let conn = w.connection();
+    let stored = label_rollup::load(conn, None, Level::L1, ts(BASE), ts(BASE + DAY)).expect("load");
+    let seconds = label_rollup::read_seconds(conn, None, ts(BASE), ts(BASE + DAY)).expect("read");
+    let live = label_rollup::compute(Level::L1, ts(BASE), &seconds.seconds, &seconds.resources);
+    assert_eq!(
+        stored.days,
+        std::slice::from_ref(&live),
+        "the stored rollup is the new labels'"
+    );
+    assert!(
+        live.buckets
+            .iter()
+            .any(|b| b.combos.iter().any(|(c, _)| c.state == 4)),
+        "the new labels are CAPPED"
+    );
+    assert!(
+        live.buckets.iter().all(|b| b.versions == [NEW]),
+        "every second of the day is of version 6"
+    );
+    // The numeric rollups of the label series of the day are those of the new values.
+    let state = series[0].1;
+    let rolled =
+        crate::rollup::load(conn, state, Level::L2, ts(BASE), ts(BASE + DAY)).expect("rollups");
+    assert_eq!(rolled.days.len(), 1);
+    assert_eq!(
+        rolled.days[0].1.rows[1].max, 4,
+        "01:00-02:00 holds CAPPED seconds"
+    );
+}
+
+#[test]
+fn a_kept_block_is_not_pending_until_it_changes() {
+    let dir = TestDir::new("relabel-kept");
+    let (mut w, _, labels) = store(&dir);
+    let start = BASE + DAY + 4 * HOUR;
+    let (ticks_blob, _) = ticks_row(w.connection(), labels.group, ts(start))
+        .expect("ticks")
+        .expect("row");
+    let kept = Rewrite {
+        kept_for: Some(NEW),
+        ..Rewrite::new(labels.group, ts(start), ticks_blob, NEW)
+    };
+    w.relabel_block(&kept).expect("kept");
+    assert_eq!(pending(&w, &labels, NEW), [32, 24, 0]);
+    let counts = version_counts(
+        w.connection(),
+        None,
+        &labels,
+        ts(BASE),
+        ts(BASE + 2 * DAY),
+        NEW,
+    )
+    .expect("counts");
+    assert_eq!(
+        counts,
+        VersionCounts {
+            current: 2 * 1440,
+            older: 8640 + 2 * 1440,
+            kept: 1440,
+        }
+    );
+    assert_eq!(
+        pending(&w, &labels, NEW + 1),
+        [40, 36, 32, 28, 24, 0],
+        "a raised version lists it again"
+    );
+    // Compaction gives day 2 one block with another tick count: the mark no longer applies.
+    w.run_daily(ts(BASE + 2 * DAY + HOUR), &JobPolicy::default())
+        .expect("daily");
+    assert_eq!(pending(&w, &labels, NEW), [24, 0]);
+}
+
+#[test]
+fn the_counts_by_version_cover_the_open_block() {
+    let dir = TestDir::new("relabel-counts");
+    let (mut w, series, labels) = store(&dir);
+    // 21:00 to 22:00 of day 2 joins 20:00 to 21:00 in the open block: version 4 again until 21:30.
+    let back = BASE + DAY + 21 * HOUR + 30 * 60 * SECOND;
+    write(
+        &mut w,
+        &series,
+        BASE + DAY + 21 * HOUR,
+        BASE + DAY + 22 * HOUR,
+        |m, t| {
+            if t < back {
+                old_value(m, t)
+            } else {
+                new_value(m, t)
+            }
+        },
+    );
+    w.stage().expect("stage");
+    let counts = version_counts(
+        w.connection(),
+        Some(w.block()),
+        &labels,
+        ts(BASE + 12 * HOUR),
+        ts(BASE + 2 * DAY),
+        NEW,
+    )
+    .expect("counts");
+    assert_eq!(
+        counts,
+        VersionCounts {
+            current: 2 * 1440 + 360 + 180,
+            older: 4320 + 3 * 1440 + 180,
+            kept: 0,
+        },
+        "day 1 from 12:00 and day 2 until 12:00 are older; the sealed 12:00 and 16:00 blocks and the open block's \
+         live seconds are current"
+    );
+}
+
+#[test]
+fn a_new_series_gets_its_span_from_the_rewrite() {
+    let dir = TestDir::new("relabel-span");
+    let (mut w, _, _) = store(&dir);
+    let id = w
+        .register_series(&desc("label.clock.reference", 500_000.0), LABELS, ts(BASE))
+        .expect("series");
+    let labels = label_series(w.connection()).expect("labels").expect("some");
+    let start = BASE + DAY + 4 * HOUR;
+    let block = read_label_block(w.connection(), &labels, ts(start))
+        .expect("read")
+        .expect("block");
+    let mask = block.older(NEW);
+    let res = Resolution::new(500_000.0).expect("lsb");
+    let new: Vec<ChunkSample> = block
+        .ticks
+        .iter()
+        .map(|_| stored_sample(res, Some(5.4e9)))
+        .collect();
+    let Patch::Replace(chunk, Some((a, b))) = patch_chunk(id, None, &mask, new).expect("patch")
+    else {
+        panic!("a new chunk");
+    };
+    let r = Rewrite {
+        chunks: vec![(id, chunk, Some((block.ticks[a], block.ticks[b])))],
+        ..Rewrite::new(labels.group, ts(start), block.ticks_blob.clone(), NEW)
+    };
+    w.relabel_block(&r).expect("relabel");
+    let span = w.series_span(id);
+    assert_eq!(span.first, Some(ts(start)));
+    assert_eq!(span.last, block.ticks.last().copied());
+    let stored = crate::catalogue::series_span(w.connection(), id).expect("span");
+    assert_eq!(stored, span, "written with the rewrite");
+}
+
+#[test]
+fn corrupt_label_rows_are_errors_never_panics() {
+    let dir = TestDir::new("relabel-corrupt");
+    let (w, _, labels) = store(&dir);
+    let start = BASE + DAY + 4 * HOUR;
+    w.connection()
+        .execute(
+            "UPDATE raw_chunk SET data = x'50460200' WHERE series = ?1 AND block_start = ?2",
+            (i64::from(labels.version.0), start),
+        )
+        .expect("corrupt");
+    assert!(matches!(
+        read_label_block(w.connection(), &labels, ts(start)),
+        Err(RelabelError::Corrupt(_))
+    ));
+    assert!(
+        version_counts(
+            w.connection(),
+            None,
+            &labels,
+            ts(BASE),
+            ts(BASE + DAY + 6 * HOUR),
+            NEW
+        )
+        .is_err(),
+        "a crossing block that does not decode is an error, not a count"
+    );
+    w.connection()
+        .execute(
+            "UPDATE raw_ticks SET data = x'5046030001' WHERE sample_group = 10 AND block_start = ?1",
+            [start],
+        )
+        .expect("corrupt");
+    assert!(matches!(
+        read_label_block(w.connection(), &labels, ts(start)),
+        Err(RelabelError::Corrupt(_))
+    ));
+    perfy_testkit::check("relabel-patch-garbage", 2000, |rng, _| {
+        let n = rng.below(64) as usize + 1;
+        let len = rng.below(80) as usize;
+        let blob = rng.bytes(len);
+        let mask: Vec<bool> = (0..n).map(|_| rng.chance(0.5)).collect();
+        let new = (0..n).map(|i| ChunkSample {
+            value: Some(i as i64),
+            flags: SampleFlags::NONE,
+        });
+        let _ = patch_chunk(SeriesId(1), Some(&blob), &mask, new);
+        Ok(())
+    });
+}
+
+/// A store whose older labels are all relabelled takes the bytes of a store written live with the new labels: the
+/// same chunk rows and blobs; its file grows by at most a few pages (the freed pages are reused).
+#[test]
+fn the_relabelled_store_takes_the_bytes_of_a_live_one() {
+    let dir = TestDir::new("relabel-size");
+    let (mut w, series, labels) = store(&dir);
+    let live_dir = TestDir::new("relabel-size-live");
+    let (live, _, _) = store_with(&live_dir, 0, 0.9);
+    let pages = |w: &Writer| -> (i64, i64) {
+        let count: i64 = w
+            .connection()
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .expect("pages");
+        let free: i64 = w
+            .connection()
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .expect("free");
+        (count, free)
+    };
+    let before = pages(&w);
+    for b in pending_blocks(w.connection(), &labels, NEW).expect("pending") {
+        let r = rewrite(&w, &labels, &series, b.start.micros());
+        w.relabel_block(&r).expect("relabel");
+    }
+    let chunks = |w: &Writer| -> Vec<(String, i64, i64, Vec<u8>)> {
+        let mut st = w
+            .connection()
+            .prepare(
+                "SELECT m.name, c.block_start, c.valid_count, c.data FROM raw_chunk c \
+                 JOIN series s ON s.id = c.series JOIN metric m ON m.id = s.metric \
+                 WHERE s.sample_group = 10 ORDER BY m.name, c.block_start",
+            )
+            .expect("prepare");
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    };
+    assert_eq!(
+        chunks(&w),
+        chunks(&live),
+        "the same chunk rows, byte for byte"
+    );
+    let after = pages(&w);
+    let used = |(count, free): (i64, i64)| count - free;
+    assert!(
+        used(after) <= used(before) + 2,
+        "{} used pages after, {} before",
+        used(after),
+        used(before)
+    );
+}
+
+const CHILD_DB: &str = "PERFY_STORE_RELABEL_DB";
+const CHILD_TEST: &str = "relabel::tests::relabel_child";
+
+/// The child of the crash test: applies the rewrite of the 04:00 block of day 2 to the database named by
+/// `PERFY_STORE_RELABEL_DB`.
+#[test]
+fn relabel_child() {
+    let Ok(target) = std::env::var(CHILD_DB) else {
+        return; // Only the crash test runs this as its child.
+    };
+    let conn = db::open(Path::new(&target), Access::ReadWrite).expect("open");
+    let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    let labels = label_series(w.connection()).expect("labels").expect("some");
+    let entries = crate::catalogue::load(w.connection()).expect("catalogue");
+    let series: Vec<(String, SeriesId)> = METRICS
+        .iter()
+        .filter_map(|(m, _)| {
+            let e = entries
+                .iter()
+                .find(|e| e.metric == *m && e.group == LABELS)?;
+            Some(((*m).to_owned(), e.id))
+        })
+        .collect();
+    let r = rewrite(&w, &labels, &series, BASE + DAY + 4 * HOUR);
+    let _ = w.relabel_block(&r);
+}
+
+/// A crash inside the rewrite's transaction (failpoint `relabel.before_commit`) leaves the block as it was; the
+/// next run rewrites it.
+#[test]
+fn a_crash_before_the_commit_leaves_the_block_as_it_was() {
+    let dir = TestDir::new("relabel-crash");
+    let (w, series, labels) = store(&dir);
+    let start = BASE + DAY + 4 * HOUR;
+    let before = values(&w, series[0].1, start, start + 4 * HOUR);
+    drop(w);
+    let path = dir.join("perfy.db");
+    let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([CHILD_TEST, "--exact", "--nocapture", "--test-threads", "1"])
+        .env(CHILD_DB, &path)
+        .env(
+            crate::failpoint::ENV,
+            crate::failpoint::RELABEL_BEFORE_COMMIT,
+        )
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("child");
+    assert_eq!(status.code(), Some(crate::failpoint::EXIT_CODE));
+    let conn = db::open(&path, Access::ReadWrite).expect("open");
+    let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    let integrity: String = w
+        .connection()
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .expect("integrity");
+    assert_eq!(integrity, "ok");
+    assert_eq!(values(&w, series[0].1, start, start + 4 * HOUR), before);
+    assert_eq!(pending(&w, &labels, NEW), [32, 28, 24, 0]);
+    let r = rewrite(&w, &labels, &series, start);
+    w.relabel_block(&r).expect("relabel");
+    assert_eq!(pending(&w, &labels, NEW), [32, 24, 0]);
+}
+
+/// N3R-F03: on a rolled-up day with a sealed label row that does not decode, the relabel keeps the day's stored label
+/// rollups instead of writing them from the rows that still decode; the numeric rollups of the rewritten series,
+/// whose own rows decode, are written again.
+#[test]
+fn a_day_with_a_row_that_does_not_decode_keeps_its_rollups() {
+    let dir = TestDir::new("relabel-rollups-kept");
+    let (mut w, series, labels) = store(&dir);
+    let extra = w
+        .register_series(&desc("label.headroom", 0.001), LABELS, ts(BASE))
+        .expect("series");
+    w.connection()
+        .execute(
+            "INSERT INTO raw_chunk (series, block_start, valid_count, min_value, max_value, data) \
+             VALUES (?1, ?2, 1, 0, 0, x'5046020001')",
+            (i64::from(extra.0), BASE),
+        )
+        .expect("a chunk that does not decode");
+    let blobs = |w: &Writer| -> Vec<Vec<u8>> {
+        let mut st = w
+            .connection()
+            .prepare("SELECT data FROM label_rollup WHERE day = ?1 ORDER BY level")
+            .expect("prepare");
+        st.query_map([BASE], |r| r.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    };
+    let before = blobs(&w);
+    assert_eq!(before.len(), 2);
+    let state_l2 = |w: &Writer| {
+        crate::rollup::load(
+            w.connection(),
+            series[0].1,
+            Level::L2,
+            ts(BASE),
+            ts(BASE + DAY),
+        )
+        .expect("rollups")
+        .days[0]
+            .1
+            .rows[1]
+            .max
+    };
+    assert_eq!(state_l2(&w), 2, "LIMITED before");
+    let r = rewrite(&w, &labels, &series, BASE);
+    let done = w.relabel_block(&r).expect("relabel");
+    assert!(
+        matches!(
+            done,
+            Applied::Done {
+                label_rollup: false,
+                numeric_rollups: true,
+                rollups_kept: true,
+                ..
+            }
+        ),
+        "{done:?}"
+    );
+    assert_eq!(blobs(&w), before, "the stored label rollups kept");
+    assert_eq!(
+        state_l2(&w),
+        4,
+        "label.state's own rows decode: its rollups are the new labels'"
+    );
+}
+
+/// N3R-F04: a rewrite holds the labels its plan read; applied a second time it is `Stale`, and its rows are not
+/// inserted again.
+#[test]
+fn a_second_application_of_a_rewrite_is_stale() {
+    let dir = TestDir::new("relabel-twice");
+    let (mut w, series, labels) = store(&dir);
+    let start = BASE + DAY + 4 * HOUR;
+    let mut r = rewrite(&w, &labels, &series, start);
+    r.episodes = vec![episode(start + HOUR, NEW)];
+    assert!(matches!(
+        w.relabel_block(&r).expect("first"),
+        Applied::Done {
+            rows_inserted: 1,
+            ..
+        }
+    ));
+    assert_eq!(w.relabel_block(&r).expect("second"), Applied::Stale);
+    let rows = labels::episodes(w.connection(), ts(BASE), ts(BASE + 2 * DAY))
+        .expect("episodes")
+        .rows;
+    assert_eq!(rows.len(), 1, "inserted once");
+}
+
+/// N3R-F07: the label group is pinned. Label metrics registered in an input group are not read as labels; a rewrite of
+/// another group, or of a series of the label group that is not a label series, is refused before anything is
+/// written; such a series is never in the planner's list.
+#[test]
+fn only_the_label_series_of_the_label_group_are_rewritten() {
+    let dir = TestDir::new("relabel-pinned");
+    let (mut w, groups) = fixture(dir.path(), StagePolicy::default());
+    for m in [VERSION_METRIC, STATE_METRIC] {
+        w.register_series(&desc(m, 1.0), GroupId(1), ts(BASE))
+            .expect("series");
+    }
+    assert_eq!(
+        label_series(w.connection()).expect("labels"),
+        None,
+        "label metrics in group 1 are not the label group"
+    );
+    drop(w);
+    let dir = TestDir::new("relabel-pinned-store");
+    let (mut w, series, labels) = store(&dir);
+    let start = BASE + DAY + 4 * HOUR;
+    let fake = w
+        .register_series(&desc("cpu.fake", 1.0), LABELS, ts(BASE))
+        .expect("series");
+    let labels_now = label_series(w.connection()).expect("labels").expect("some");
+    assert!(
+        labels_now.series.iter().all(|(id, _)| *id != fake),
+        "not a label series"
+    );
+    assert_eq!(labels_now.series, labels.series);
+    let before = values(&w, series[0].1, start, start + 4 * HOUR);
+    let mut r = rewrite(&w, &labels, &series, start);
+    r.group = GroupId(1);
+    assert!(w.relabel_block(&r).is_err(), "another group");
+    let mut r = rewrite(&w, &labels, &series, start);
+    if let Some((id, c, _)) = r.chunks.first_mut() {
+        *id = fake;
+        if let Some(c) = c {
+            c.series = fake;
+        }
+    }
+    assert!(
+        w.relabel_block(&r).is_err(),
+        "a series that is not a label series"
+    );
+    let mut r = rewrite(&w, &labels, &series, start);
+    r.labels_read = Some((groups[&GroupId(1)][0], None));
+    assert!(
+        w.relabel_block(&r).is_err(),
+        "labels read from another series"
+    );
+    assert_eq!(values(&w, series[0].1, start, start + 4 * HOUR), before);
+}
+
+/// N3R-F06: the delete of older episodes and sessions searches the end index; it never scans the whole table (both
+/// are kept forever, so a scan would grow every commit with the store's age).
+#[test]
+fn the_row_delete_searches_the_end_index() {
+    let dir = TestDir::new("relabel-delete-plan");
+    let (w, _, _) = store(&dir);
+    for (table, index) in [
+        ("episode", "episode_end"),
+        ("workload_session", "workload_session_end"),
+    ] {
+        let sql = format!("EXPLAIN QUERY PLAN {}", delete_older_rows_sql(table));
+        let mut stmt = w.connection().prepare(&sql).expect("plan");
+        let plan: Vec<String> = stmt
+            .query_map((ts(BASE).micros(), ts(BASE + HOUR).micros(), 6i64), |r| {
+                r.get::<_, String>(3)
+            })
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("detail");
+        assert_eq!(
+            plan,
+            [format!("SEARCH {table} USING INDEX {index} (end_ts>?)")],
+            "{table}"
+        );
+    }
+}
+
+/// N3R-F11 (BC-66): the counts of a block are plain columns outside the blobs' CRC. Chunks that claim `i64::MAX`
+/// valid samples count at most their block's ticks, so the counts do not change; with `i64::MAX` ticks as well, the
+/// sums saturate instead of panicking (overflow checks are on in release builds).
+#[test]
+fn stored_counts_near_the_limit_neither_overflow_nor_inflate_the_counts() {
+    let dir = TestDir::new("relabel-counts-limit");
+    let (w, _, labels) = store(&dir);
+    let counts = || {
+        version_counts(
+            w.connection(),
+            None,
+            &labels,
+            ts(BASE),
+            ts(BASE + 2 * DAY),
+            NEW,
+        )
+    };
+    let before = counts().expect("counts");
+    w.connection()
+        .execute("UPDATE raw_chunk SET valid_count = ?1", [i64::MAX])
+        .expect("corrupt");
+    assert_eq!(
+        counts().expect("counts"),
+        before,
+        "valid counts above the ticks"
+    );
+    w.connection()
+        .execute(
+            "UPDATE raw_ticks SET tick_count = ?1 WHERE sample_group = 10",
+            [i64::MAX],
+        )
+        .expect("corrupt");
+    assert_eq!(
+        counts().ok().map(|c| c.older),
+        Some(u64::MAX),
+        "four older blocks of i64::MAX ticks"
+    );
+}
+
+/// N3R-F17: a run of masked ticks ends at a gap longer than the group's period, so it never spans the gap.
+#[test]
+fn runs_end_at_a_gap_between_ticks() {
+    let at = |s: i64| ts(BASE + s * SECOND);
+    let ticks: Vec<Timestamp> = [0, 10, 20, 3620, 3630, 3640]
+        .iter()
+        .map(|s| at(*s))
+        .collect();
+    let after = |s: i64| ts(BASE + s * SECOND + 1);
+    assert_eq!(
+        runs_of(&ticks, &[true; 6], STEP),
+        [(at(0), after(20)), (at(3620), after(3640))]
+    );
+}
+
+/// N3R-F18: on a rolled-up day one of whose sealed rows was moved to quarantine after the daily job, the rows left all
+/// decode, but the rollups would lose that row's seconds: the relabel keeps the day's stored label and numeric
+/// rollups.
+#[test]
+fn a_day_with_a_quarantined_row_keeps_its_rollups() {
+    let dir = TestDir::new("relabel-rollups-quarantined");
+    let (mut w, series, labels) = store(&dir);
+    let extra = w
+        .register_series(&desc("label.headroom", 0.001), LABELS, ts(BASE))
+        .expect("series");
+    w.connection()
+        .execute(
+            "INSERT INTO raw_chunk (series, block_start, valid_count, min_value, max_value, data) \
+             VALUES (?1, ?2, 1, 0, 0, x'5046020001')",
+            (i64::from(extra.0), BASE),
+        )
+        .expect("a chunk that does not decode");
+    let id: i64 = w
+        .connection()
+        .query_row(
+            "SELECT id FROM raw_chunk WHERE series = ?1 AND block_start = ?2",
+            (i64::from(extra.0), BASE),
+            |r| r.get(0),
+        )
+        .expect("chunk id");
+    let moved = crate::quarantine::move_row(
+        w.connection(),
+        &crate::quarantine::CorruptRow {
+            origin: crate::quarantine::Origin::RawChunk,
+            id,
+            ts: ts(BASE),
+            reason: "test".to_owned(),
+        },
+    )
+    .expect("quarantine");
+    assert!(moved.is_some());
+    let blobs = |w: &Writer| -> Vec<Vec<u8>> {
+        let mut st = w
+            .connection()
+            .prepare("SELECT data FROM label_rollup WHERE day = ?1 ORDER BY level")
+            .expect("prepare");
+        st.query_map([BASE], |r| r.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    };
+    let before = blobs(&w);
+    let r = rewrite(&w, &labels, &series, BASE);
+    let done = w.relabel_block(&r).expect("relabel");
+    assert!(
+        matches!(
+            done,
+            Applied::Done {
+                label_rollup: false,
+                numeric_rollups: false,
+                rollups_kept: true,
+                ..
+            }
+        ),
+        "{done:?}"
+    );
+    assert_eq!(blobs(&w), before, "the stored label rollups kept");
+}

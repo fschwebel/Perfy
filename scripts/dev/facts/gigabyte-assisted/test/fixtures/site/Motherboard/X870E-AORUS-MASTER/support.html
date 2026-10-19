@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>X870E AORUS MASTER Support | Motherboard - GIGABYTE Global</title></head>
+<body>
+<!-- Synthetic fixture: the BIOS list is rendered by the page script from JSON the page loads itself. -->
+<h1>X870E AORUS MASTER</h1>
+<p>Support downloads: drivers, BIOS, manuals and utilities for this motherboard model.</p>
+<ul id="bios-list"><li>Loading...</li></ul>
+<script>
+fetch('/api/bios-X870E-AORUS-MASTER.json').then((r) => r.json()).then((d) => {
+  const ul = document.getElementById('bios-list');
+  ul.textContent = '';
+  for (const b of d.data.biosList) {
+    const li = document.createElement('li');
+    li.textContent = b.Version + ' | ' + b.ReleaseDate + ' | ' + (b.IsBeta ? 'Beta | ' : '') + b.Description;
+    ul.appendChild(li);
+  }
+});
+</script>
+</body>
+</html>

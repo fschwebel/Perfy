@@ -1,0 +1,634 @@
+//! Numeric rollups (storage.md §10): per series and UTC day, one row per 60 s bucket (level L1) or per
+//! 3600 s bucket (level L2), computed from the valid raw samples in quantized units.
+//!
+//! Statistics per row: count of valid samples, min, max, exact sum (mean = sum / count), exact
+//! nearest-rank p95 (the smallest value with at least 95 % of the samples at or below it) and n_hot
+//! (samples above the metric's hot threshold, when the metric has one). L2 adds a fixed-edge histogram
+//! when the metric has edges: bucket 0 counts values below the first edge, bucket i values in
+//! `[edge(i-1), edge(i))`, the last bucket values at or above the last edge. Histograms with the same
+//! edges merge across any range. Thresholds and edges are SI values compared with the dequantized
+//! sample; the blob records the ones it was computed with.
+//!
+//! Rollup blob: envelope kind [`BlobKind::Rollup`], format version [`VERSION`], codec byte 0 (each column
+//! carries its own codec). Payload: level (varint, 60 or 3600) | column directory: flags (u8; bit 0 n_hot,
+//! bit 1 histogram, histogram only on L2), the hot threshold (f64 LE) if n_hot, the edge count (varint,
+//! 1-64) and edges (f64 LE, finite, strictly increasing) if histogram | the count column, one value per
+//! row (86 400 / level rows; count 0 marks a gap) | for the non-empty rows only, the columns min, max,
+//! sum low 64 bits, sum high 64 bits, p95, then n_hot and the histogram buckets if present. Each column is
+//! a codec byte followed by values encoded with [`for64::encode`]. The decoder caps every count before
+//! allocating, rejects trailing bytes and checks each row (min <= p95 <= max, count * min <= sum <=
+//! count * max, n_hot <= count, histogram total = count).
+
+use crate::bytes::{DecodeError, Reader, Writer};
+use crate::envelope::{self, BlobKind, EnvelopeError};
+use crate::for64::{self, Codec};
+use crate::quarantine::{CorruptRow, Origin};
+use perfy_model::identity::SeriesId;
+use perfy_model::time::Timestamp;
+use perfy_model::units::Resolution;
+use rusqlite::{Connection, OptionalExtension};
+use std::fmt;
+
+/// Format version written by [`encode`] and accepted by [`decode`].
+pub const VERSION: u8 = 0;
+/// One UTC day in microseconds.
+pub const DAY_US: i64 = 86_400_000_000;
+/// The most histogram edges a metric may have.
+pub const MAX_EDGES: usize = 64;
+
+const FLAG_HOT: u8 = 1;
+const FLAG_HISTOGRAM: u8 = 2;
+
+/// Rollup level: the bucket length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Level {
+    /// 60 s buckets, kept 365 days.
+    L1,
+    /// 3600 s buckets, kept forever, with histograms.
+    L2,
+}
+
+impl Level {
+    pub const ALL: [Level; 2] = [Level::L1, Level::L2];
+
+    /// Bucket length in seconds (the `level` column of the `rollup` table).
+    pub const fn seconds(self) -> i64 {
+        match self {
+            Level::L1 => 60,
+            Level::L2 => 3600,
+        }
+    }
+
+    pub const fn bucket_us(self) -> i64 {
+        self.seconds() * 1_000_000
+    }
+
+    /// Rows per day: 1440 or 24.
+    pub const fn rows(self) -> usize {
+        (86_400 / self.seconds()) as usize
+    }
+
+    pub fn from_seconds(s: i64) -> Option<Level> {
+        Level::ALL.into_iter().find(|l| l.seconds() == s)
+    }
+}
+
+/// The start of the UTC day that contains `t`; within the first, partial day of the `i64` range it is the
+/// oldest representable time (BC-66: never an overflow panic).
+pub fn day_start(t: Timestamp) -> Timestamp {
+    Timestamp::from_micros(t.micros().saturating_sub(t.micros().rem_euclid(DAY_US)))
+}
+
+/// Per-metric rollup parameters (SI values).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RollupParams {
+    pub hot_threshold: Option<f64>,
+    /// Histogram edges (empty: no histogram).
+    pub edges: Vec<f64>,
+}
+
+impl RollupParams {
+    /// Checks the parameters: a finite threshold, at most [`MAX_EDGES`] finite, strictly increasing edges.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.hot_threshold.is_some_and(|t| !t.is_finite()) {
+            return Err("the hot threshold is not finite");
+        }
+        if self.edges.len() > MAX_EDGES {
+            return Err("too many histogram edges");
+        }
+        if self.edges.iter().any(|e| !e.is_finite()) || self.edges.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err("histogram edges must be finite and strictly increasing");
+        }
+        Ok(())
+    }
+
+    /// The histogram bucket of an SI value.
+    pub fn bucket(&self, si: f64) -> usize {
+        self.edges.partition_point(|e| *e <= si)
+    }
+}
+
+/// One bucket. A gap (no valid sample) has every field zero.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RollupRow {
+    pub count: u32,
+    pub min: i64,
+    pub max: i64,
+    pub sum: i128,
+    pub p95: i64,
+    /// Samples above the hot threshold (0 when the metric has none).
+    pub n_hot: u32,
+    /// Histogram bucket counts (`edges + 1` values, or empty without histogram).
+    pub hist: Vec<u32>,
+}
+
+impl RollupRow {
+    /// The mean in quantized units (`None` for a gap).
+    pub fn mean(&self) -> Option<f64> {
+        (self.count > 0).then(|| self.sum as f64 / f64::from(self.count))
+    }
+}
+
+/// The rollup of one series over one UTC day at one level.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rollup {
+    pub level: Level,
+    /// Parameters the rollup was computed with (the histogram is used on L2 only).
+    pub params: RollupParams,
+    /// [`Level::rows`] rows.
+    pub rows: Vec<RollupRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RollupError {
+    Envelope(EnvelopeError),
+    Decode(DecodeError),
+    UnknownCodec(u8),
+    /// The rollup to encode is inconsistent (wrong row count, histogram length, parameters).
+    Inconsistent(&'static str),
+}
+
+impl fmt::Display for RollupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RollupError::Envelope(e) => write!(f, "rollup envelope: {e}"),
+            RollupError::Decode(e) => write!(f, "rollup payload: {e}"),
+            RollupError::UnknownCodec(c) => write!(f, "unknown rollup column codec {c}"),
+            RollupError::Inconsistent(what) => write!(f, "inconsistent rollup: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for RollupError {}
+
+impl From<EnvelopeError> for RollupError {
+    fn from(e: EnvelopeError) -> Self {
+        RollupError::Envelope(e)
+    }
+}
+
+impl From<DecodeError> for RollupError {
+    fn from(e: DecodeError) -> Self {
+        RollupError::Decode(e)
+    }
+}
+
+/// Nearest-rank p95 of `values` (reordered in place); `values` must not be empty.
+fn p95(values: &mut [i64]) -> i64 {
+    let n = values.len();
+    // The smallest rank r with r / n >= 0.95, in integers.
+    let rank = (95 * n).div_ceil(100).max(1);
+    *values.select_nth_unstable(rank - 1).1
+}
+
+/// Computes the rollup of one day from the series' valid samples `(tick, quantized value)` in time
+/// order; samples outside `[day, day + 1 day)` are ignored.
+pub fn compute(
+    level: Level,
+    day: Timestamp,
+    samples: &[(Timestamp, i64)],
+    resolution: Resolution,
+    params: &RollupParams,
+) -> Rollup {
+    let histogram = level == Level::L2 && !params.edges.is_empty();
+    let buckets = if histogram { params.edges.len() + 1 } else { 0 };
+    let mut rows = vec![
+        RollupRow {
+            hist: vec![0; buckets],
+            ..RollupRow::default()
+        };
+        level.rows()
+    ];
+    let mut scratch: Vec<i64> = Vec::new();
+    let mut current: Option<usize> = None;
+    let flush = |row: &mut RollupRow, scratch: &mut Vec<i64>| {
+        if !scratch.is_empty() {
+            row.p95 = p95(scratch);
+            scratch.clear();
+        }
+    };
+    for &(t, q) in samples {
+        let offset = t.micros().wrapping_sub(day.micros());
+        if !(0..DAY_US).contains(&offset) {
+            continue;
+        }
+        let index = (offset / level.bucket_us()) as usize;
+        if current != Some(index) {
+            if let Some(c) = current {
+                flush(&mut rows[c], &mut scratch);
+            }
+            current = Some(index);
+        }
+        let row = &mut rows[index];
+        if row.count == 0 {
+            row.min = q;
+            row.max = q;
+        } else {
+            row.min = row.min.min(q);
+            row.max = row.max.max(q);
+        }
+        row.count += 1;
+        row.sum += i128::from(q);
+        scratch.push(q);
+        if params.hot_threshold.is_some() || histogram {
+            let si = resolution.dequantize(q);
+            if params.hot_threshold.is_some_and(|h| si > h) {
+                row.n_hot += 1;
+            }
+            if histogram {
+                row.hist[params.bucket(si)] += 1;
+            }
+        }
+    }
+    if let Some(c) = current {
+        flush(&mut rows[c], &mut scratch);
+    }
+    let params = RollupParams {
+        hot_threshold: params.hot_threshold,
+        edges: if histogram {
+            params.edges.clone()
+        } else {
+            Vec::new()
+        },
+    };
+    Rollup {
+        level,
+        params,
+        rows,
+    }
+}
+
+fn put_column(w: &mut Writer, values: &[i64]) {
+    let (codec, bytes) = for64::encode(values);
+    w.u8(codec as u8);
+    w.bytes(&bytes);
+}
+
+fn get_column(r: &mut Reader, n: usize) -> Result<Vec<i64>, RollupError> {
+    let byte = r.u8()?;
+    let codec = Codec::from_byte(byte).ok_or(RollupError::UnknownCodec(byte))?;
+    Ok(for64::decode(codec, n, r)?)
+}
+
+/// Encodes a rollup blob.
+pub fn encode(rollup: &Rollup) -> Result<Vec<u8>, RollupError> {
+    let level = rollup.level;
+    let p = &rollup.params;
+    p.validate().map_err(RollupError::Inconsistent)?;
+    if rollup.rows.len() != level.rows() {
+        return Err(RollupError::Inconsistent(
+            "row count differs from the level",
+        ));
+    }
+    if level == Level::L1 && !p.edges.is_empty() {
+        return Err(RollupError::Inconsistent("histograms exist on L2 only"));
+    }
+    let buckets = if p.edges.is_empty() {
+        0
+    } else {
+        p.edges.len() + 1
+    };
+    if rollup.rows.iter().any(|r| r.hist.len() != buckets) {
+        return Err(RollupError::Inconsistent(
+            "histogram length differs from the edges",
+        ));
+    }
+    let mut w = Writer::new();
+    w.varint(level.seconds() as u64);
+    let flags = if p.hot_threshold.is_some() {
+        FLAG_HOT
+    } else {
+        0
+    } | if buckets > 0 { FLAG_HISTOGRAM } else { 0 };
+    w.u8(flags);
+    if let Some(h) = p.hot_threshold {
+        w.bytes(&h.to_le_bytes());
+    }
+    if buckets > 0 {
+        w.varint(p.edges.len() as u64);
+        for e in &p.edges {
+            w.bytes(&e.to_le_bytes());
+        }
+    }
+    put_column(
+        &mut w,
+        &rollup
+            .rows
+            .iter()
+            .map(|r| i64::from(r.count))
+            .collect::<Vec<_>>(),
+    );
+    let full: Vec<&RollupRow> = rollup.rows.iter().filter(|r| r.count > 0).collect();
+    let column = |f: &dyn Fn(&RollupRow) -> i64| full.iter().map(|r| f(r)).collect::<Vec<i64>>();
+    put_column(&mut w, &column(&|r| r.min));
+    put_column(&mut w, &column(&|r| r.max));
+    put_column(&mut w, &column(&|r| r.sum as i64));
+    put_column(&mut w, &column(&|r| (r.sum >> 64) as i64));
+    put_column(&mut w, &column(&|r| r.p95));
+    if p.hot_threshold.is_some() {
+        put_column(&mut w, &column(&|r| i64::from(r.n_hot)));
+    }
+    for b in 0..buckets {
+        put_column(&mut w, &column(&|r| i64::from(r.hist[b])));
+    }
+    Ok(envelope::seal(BlobKind::Rollup, VERSION, 0, &w.into_vec()))
+}
+
+fn f64_le(r: &mut Reader) -> Result<f64, DecodeError> {
+    let bytes = r.bytes(8)?;
+    let mut a = [0u8; 8];
+    a.copy_from_slice(bytes);
+    Ok(f64::from_le_bytes(a))
+}
+
+fn to_u32(v: i64, what: &'static str) -> Result<u32, DecodeError> {
+    u32::try_from(v).map_err(|_| DecodeError::Invalid(what))
+}
+
+/// Verifies and decodes a rollup blob.
+pub fn decode(blob: &[u8]) -> Result<Rollup, RollupError> {
+    let opened = envelope::open(blob, BlobKind::Rollup, &[VERSION])?;
+    if opened.codec != 0 {
+        return Err(RollupError::UnknownCodec(opened.codec));
+    }
+    let mut r = Reader::new(opened.payload);
+    let seconds = r.varint()?;
+    let level = i64::try_from(seconds)
+        .ok()
+        .and_then(Level::from_seconds)
+        .ok_or(DecodeError::Invalid("unknown rollup level"))?;
+    let flags = r.u8()?;
+    if flags & !(FLAG_HOT | FLAG_HISTOGRAM) != 0 {
+        return Err(DecodeError::Invalid("unknown rollup column flags").into());
+    }
+    let hot_threshold = if flags & FLAG_HOT != 0 {
+        Some(f64_le(&mut r)?)
+    } else {
+        None
+    };
+    let mut edges = Vec::new();
+    if flags & FLAG_HISTOGRAM != 0 {
+        if level != Level::L2 {
+            return Err(DecodeError::Invalid("histograms exist on L2 only").into());
+        }
+        let k = r.count("histogram edges", MAX_EDGES as u64)?;
+        if k == 0 {
+            return Err(DecodeError::Invalid("a histogram without edges").into());
+        }
+        for _ in 0..k {
+            edges.push(f64_le(&mut r)?);
+        }
+    }
+    let params = RollupParams {
+        hot_threshold,
+        edges,
+    };
+    params
+        .validate()
+        .map_err(|_| DecodeError::Invalid("invalid hot threshold or histogram edges"))?;
+    let counts = get_column(&mut r, level.rows())?;
+    let mut rows = Vec::with_capacity(level.rows());
+    for c in counts {
+        rows.push(RollupRow {
+            count: to_u32(c, "rollup count out of range")?,
+            ..RollupRow::default()
+        });
+    }
+    let m = rows.iter().filter(|row| row.count > 0).count();
+    let mins = get_column(&mut r, m)?;
+    let maxs = get_column(&mut r, m)?;
+    let lows = get_column(&mut r, m)?;
+    let highs = get_column(&mut r, m)?;
+    let p95s = get_column(&mut r, m)?;
+    let hots = if hot_threshold.is_some() {
+        Some(get_column(&mut r, m)?)
+    } else {
+        None
+    };
+    let buckets = if params.edges.is_empty() {
+        0
+    } else {
+        params.edges.len() + 1
+    };
+    let mut hist_columns = Vec::with_capacity(buckets);
+    for _ in 0..buckets {
+        hist_columns.push(get_column(&mut r, m)?);
+    }
+    r.finish()?;
+    let mut k = 0;
+    for row in rows.iter_mut() {
+        row.hist = vec![0; buckets];
+        if row.count == 0 {
+            continue;
+        }
+        row.min = mins[k];
+        row.max = maxs[k];
+        row.sum = (i128::from(highs[k]) << 64) | i128::from(lows[k] as u64);
+        row.p95 = p95s[k];
+        if let Some(h) = &hots {
+            row.n_hot = to_u32(h[k], "n_hot out of range")?;
+        }
+        let mut total: u64 = 0;
+        for (b, column) in hist_columns.iter().enumerate() {
+            row.hist[b] = to_u32(column[k], "histogram count out of range")?;
+            total += u64::from(row.hist[b]);
+        }
+        let n = i128::from(row.count);
+        let consistent = row.min <= row.p95
+            && row.p95 <= row.max
+            && n * i128::from(row.min) <= row.sum
+            && row.sum <= n * i128::from(row.max)
+            && row.n_hot <= row.count
+            && (buckets == 0 || total == u64::from(row.count));
+        if !consistent {
+            return Err(DecodeError::Invalid("rollup row statistics are inconsistent").into());
+        }
+        k += 1;
+    }
+    Ok(Rollup {
+        level,
+        params,
+        rows,
+    })
+}
+
+/// A histogram over a range: fixed edges and merged bucket counts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Histogram {
+    pub edges: Vec<f64>,
+    pub counts: Vec<u64>,
+}
+
+impl Histogram {
+    pub fn new(edges: &[f64]) -> Histogram {
+        Histogram {
+            edges: edges.to_vec(),
+            counts: vec![0; edges.len() + 1],
+        }
+    }
+
+    /// Adds the histogram of every row; returns false (and adds nothing) if the edges differ.
+    pub fn merge(&mut self, rollup: &Rollup) -> bool {
+        if rollup.params.edges != self.edges || self.edges.is_empty() {
+            return false;
+        }
+        for row in &rollup.rows {
+            for (total, n) in self.counts.iter_mut().zip(&row.hist) {
+                *total += u64::from(*n);
+            }
+        }
+        true
+    }
+
+    /// Samples at or above edge `i` (for example, time above a threshold at 1 Hz).
+    pub fn at_or_above(&self, edge: usize) -> u64 {
+        self.counts.iter().skip(edge.saturating_add(1)).sum()
+    }
+}
+
+/// The resolution and rollup parameters of a series (from its metric).
+pub fn series_params(
+    conn: &Connection,
+    series: SeriesId,
+) -> rusqlite::Result<Option<(Resolution, RollupParams)>> {
+    let row: Option<(f64, Option<f64>, Option<Vec<u8>>)> = conn
+        .query_row(
+            "SELECT s.scale, m.hot_threshold, m.histogram_edges FROM series s \
+             JOIN metric m ON m.id = s.metric WHERE s.id = ?1",
+            [i64::from(series.0)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(scale, hot, edges)| {
+        let resolution = Resolution::new(scale)?;
+        // Parameters are validated when they are set; anything else is ignored rather than trusted.
+        let params = match edges.as_deref().map(edges_from_blob) {
+            Some(None) => None,
+            Some(Some(edges)) => Some(RollupParams {
+                hot_threshold: hot,
+                edges,
+            }),
+            None => Some(RollupParams {
+                hot_threshold: hot,
+                edges: Vec::new(),
+            }),
+        }
+        .filter(|p| p.validate().is_ok())
+        .unwrap_or_default();
+        Some((resolution, params))
+    }))
+}
+
+/// Edges as stored in `metric.histogram_edges`: f64 little-endian values.
+pub fn edges_to_blob(edges: &[f64]) -> Vec<u8> {
+    edges.iter().flat_map(|e| e.to_le_bytes()).collect()
+}
+
+/// Edges from `metric.histogram_edges`; `None` if the length is not a whole number of f64 values.
+fn edges_from_blob(blob: &[u8]) -> Option<Vec<f64>> {
+    let (values, rest) = blob.as_chunks::<8>();
+    rest.is_empty()
+        .then(|| values.iter().map(|c| f64::from_le_bytes(*c)).collect())
+}
+
+/// Inserts a rollup row; an existing row for the same level, series and day is left as it is.
+pub fn store(
+    conn: &Connection,
+    series: SeriesId,
+    day: Timestamp,
+    rollup: &Rollup,
+) -> Result<(), StoreError> {
+    let blob = encode(rollup).map_err(StoreError::Rollup)?;
+    conn.execute(
+        "INSERT INTO rollup (level, series, day, data) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT (level, series, day) DO NOTHING",
+        (
+            rollup.level.seconds(),
+            i64::from(series.0),
+            day.micros(),
+            blob,
+        ),
+    )
+    .map_err(StoreError::Sqlite)?;
+    Ok(())
+}
+
+#[derive(Debug)]
+pub enum StoreError {
+    Sqlite(rusqlite::Error),
+    Rollup(RollupError),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::Sqlite(e) => write!(f, "SQLite: {e}"),
+            StoreError::Rollup(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        StoreError::Sqlite(e)
+    }
+}
+
+/// The stored rollups of a series at one level for the days in `[from_day, to_day)`, in day order;
+/// rows that fail to decode are reported as corrupt (their days read as gaps).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StoredRollups {
+    pub days: Vec<(Timestamp, Rollup)>,
+    pub corrupt: Vec<CorruptRow>,
+}
+
+pub fn load(
+    conn: &Connection,
+    series: SeriesId,
+    level: Level,
+    from_day: Timestamp,
+    to_day: Timestamp,
+) -> rusqlite::Result<StoredRollups> {
+    let mut st = conn.prepare(
+        "SELECT id, day, data FROM rollup WHERE level = ?1 AND series = ?2 AND day >= ?3 AND day < ?4 \
+         ORDER BY day",
+    )?;
+    let rows: Vec<(i64, i64, Vec<u8>)> = st
+        .query_map(
+            (
+                level.seconds(),
+                i64::from(series.0),
+                from_day.micros(),
+                to_day.micros(),
+            ),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
+        .collect::<Result<_, _>>()?;
+    let mut out = StoredRollups::default();
+    for (id, day, blob) in rows {
+        let day = Timestamp::from_micros(day);
+        match decode(&blob) {
+            Ok(rollup) if rollup.level == level => out.days.push((day, rollup)),
+            Ok(_) => out.corrupt.push(CorruptRow {
+                origin: Origin::Rollup,
+                id,
+                ts: day,
+                reason: "rollup level differs from its row".to_owned(),
+            }),
+            Err(e) => out.corrupt.push(CorruptRow {
+                origin: Origin::Rollup,
+                id,
+                ts: day,
+                reason: e.to_string(),
+            }),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[path = "rollup_tests.rs"]
+mod tests;

@@ -1,0 +1,54 @@
+Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
+7 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+
+D1 BIOS update: ok (Info, cost free, confidence High)
+  The BIOS is not older than the newest release in the facts file: current as of 2026-10-06.
+  Evidence:
+    - inventory bios.version: 1.A93
+    - inventory bios.date: 2026-09-03
+    - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
+    - inventory cpu.microcode: 0x0A601209
+    - derived BIOS age: 31 days on 2026-10-04
+    - fact newest BIOS for this board: 1.A90 dated 2026-05-12, current as of 2026-10-06 (official MSI BIOS release notes and user guides on download-2.msi.com)
+  Notes:
+    - No microcode fact covers this CPU's family, model and stepping.
+
+D12 Integrated graphics memory: ok (Info, cost free, confidence High)
+  The integrated graphics reserve 512 MiB of the 32.0 GiB of RAM: less than 1 GiB, so there is nothing to gain. Nothing to change.
+  Evidence:
+    - inventory gpu.0.kind: integrated
+    - inventory gpu.0.vram: 512 MiB
+    - inventory gpu.1.kind: discrete
+    - inventory memory.0.size: 16 GiB
+    - inventory memory.1.size: 16 GiB
+
+D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
+  The processor has one type of core: Windows has no choice of core type to make for games.
+  Evidence:
+    - inventory cpu.pkg0.ccd0.kind: cores
+
+D5 Core placement for games: not applicable (Info, confidence High)
+  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them.
+  Evidence:
+    - inventory cpu.name: AMD Ryzen 7 7700X 8-Core Processor
+
+D14 Power limits: not applicable (Info, confidence High)
+  The processor is not an Intel processor: this check reads the power limits of Intel processors.
+  Evidence:
+    - inventory cpu.vendor: AuthenticAMD
+
+D2 Memory profile (EXPO): insufficient evidence (Info, cost free)
+  No memory module is in the inventory.
+  Missing:
+    - inventory memory.<i>.part_number
+    - inventory memory.<i>.configured_speed
+
+D3 Smart Access Memory (Resizable BAR): insufficient evidence (Info, cost free, confidence High)
+  The Resizable BAR state of the discrete GPU is not known.
+  Evidence:
+    - inventory gpu.1.kind: discrete
+    - inventory gpu.1.vram: 12 GiB
+  Missing:
+    - inventory gpu.1.resizable_bar (known on or off) or gpu.1.bar_max
+  Notes:
+    - GPU 0 (unknown device) is not evaluated: the inventory marks it as not discrete.

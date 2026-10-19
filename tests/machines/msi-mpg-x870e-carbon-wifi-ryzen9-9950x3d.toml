@@ -1,0 +1,95 @@
+# Example machine profile for the `hw` test tier (testing.md section 3, sensors.md section 13): the reference desktop
+# of the fixtures (MSI MPG X870E CARBON WIFI, Ryzen 9 9950X3D, 2 x 32 GB DDR5, Radeon RX 9070, an NVMe system SSD and
+# a SATA hard disk). It documents the format; the profile of the PC that runs the hw tests is not committed.
+#
+# The hw tests read that profile at run time from %LOCALAPPDATA%\Perfy-dev\machine.toml (the environment variable
+# PERFY_MACHINE_PROFILE overrides the path), never this file: copy it there and write that PC's values. Read by
+# tests/machines/profile.rs; its documentation lists the subset of TOML it accepts and the keys the hw tests read.
+#
+# Values are physical facts and ranges, never exact readings. No serial number, UUID, MAC address or account SID.
+
+# Format version of this file.
+profile_version = 1
+
+[board]
+vendor = "MSI"
+# The SMBIOS baseboard product without its board code.
+model = "MPG X870E CARBON WIFI"
+memory_slots = 4
+
+[cpu]
+model = "AMD Ryzen 9 9950X3D"
+packages = 1
+ccds = 2
+cores = 16
+logical_processors = 32
+# Core clocks reported by PDH (Hz).
+clock_hz_min = 400e6
+clock_hz_max = 6.5e9
+
+[cpu.energy_meters]
+# AmdPPM energy-meter channels through EMI.
+package_channels = 1
+core_channels = 16
+package_power_w_min = 3.0
+package_power_w_max = 300.0
+
+[memory]
+modules_populated = 2
+module_gib = 32
+type = "DDR5"
+pagefile = true
+
+# One [[gpu]] table per GPU: kind is "discrete" or "integrated".
+[[gpu]]
+vendor_pci_id = "1002"
+model = "AMD Radeon RX 9070"
+kind = "discrete"
+dedicated_vram_gib_max = 16.0
+bar_gib = 16
+# Board power in watts: the range maximum of ADLX's board-power sensor, and the default board power (the power cap
+# at 0 % of the tuning slider; a -30..=+10 % slider gives a sensor maximum of 1.1 times the default).
+board_power_w_max = 242.0
+board_power_w_default = 220.0
+
+[[gpu]]
+vendor_pci_id = "1002"
+kind = "integrated"
+dedicated_vram_mib = 256
+# Whether the GPU is switched on (true when the key is absent). Set it to false while it is switched off in the
+# firmware, that is while Windows (Win32_VideoController, PnP), D3DKMT and ADLX do not list it: the hw tests then
+# check that it is not listed, and check its values only while it is on.
+enabled = true
+
+# One [[disk]] table per internal drive: bus is the storage bus Windows reports ("nvme", "sata", ...).
+[[disk]]
+bus = "nvme"
+model = "WD_BLACK SN850X"
+seek_penalty = false
+temperature_c_min = 15.0
+temperature_c_max = 85.0
+
+[[disk]]
+bus = "sata"
+model = "WD80EAAZ"
+seek_penalty = true
+
+[network]
+wifi = true
+
+[power]
+# Power source, battery and sleep (LAP-05): no system battery (battery flag 128), no lid, S3 and hibernation without
+# Modern Standby, SMBIOS chassis type 3.
+system_battery = false
+lid = false
+modern_standby = false
+chassis = "desktop"
+
+[accounts]
+# Virtual account NT SERVICE\Perfy (M0b.5): sources that answer, by group state.
+virtual_account_no_group_ok = 35
+virtual_account_558_ok = 45
+virtual_account_559_ok = 45
+sources = 46
+# The sources no account can read on this machine.
+always_failing = ["storage.temperature_adapter"]

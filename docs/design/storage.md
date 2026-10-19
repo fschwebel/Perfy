@@ -1,0 +1,770 @@
+# Storage: SQLite store, codecs, rollups and retention
+
+Perfy keeps its samples in one SQLite database that only the collector reads and writes: quantised integer values in
+per-series chunks compressed with the in-house FOR64 codec, sealed every 4 h, compacted daily, rolled up to 1-min and
+1-h tiers and pruned by fixed retention. This document fixes the SQLite build and settings, write path, blob and codec
+formats, compression targets, rollups, retention, queries, robustness, exports and the M2c capture and format freeze.
+
+Status: v1 design, 2026-10-03 (from the planning phase)
+
+Sources: approved plan §3, §4.4; detailed plan §3.3; storage research and critic (`wf_79bd1fb9-077`); design review A4,
+A9, VR-07, VR-08, PA-10 (`wf_e72bb429-52a`); security review DEP-1, DEP-3 (`wf_e7219b8e-765`). Where they differ, the
+approved plan wins: the in-house FOR64 codec replaces pco, and the collector is the only database reader (the storage
+research's read-only file access by users is not used). Related documents: [architecture.md](architecture.md)
+(folders and DACLs), [sensors.md](sensors.md) (sources, time base, identity), [ipc.md](ipc.md) (queries and exports
+over the UI pipe), [analytics.md](analytics.md) (per-second records, label rollups),
+[../security/dependencies.md](../security/dependencies.md).
+
+## 1. Overview
+
+- File: `C:\ProgramData\Perfy\data\perfy.db` (with `-wal` and `-shm`) since the M2c format freeze (the development
+  store was `perfy.v0.db`; a host or `migrate` that finds only that file moves it, §13). It lives on C: (Samsung SN850X NVMe). Data
+  directories on an HDD (MediaType HDD or seek penalty) are refused, so the SMR disk D: never hosts the database.
+- Crate `perfy-store` (dependencies: `perfy-model`, `rusqlite`).
+- One writer: the collector's writer thread owns the only write connection. The collector's query pool reads. Clients
+  never open the file: users have no access to `C:\ProgramData\Perfy`, and every read goes through the UI pipe
+  ([ipc.md](ipc.md) §6). Data newer than the last stage commit reaches clients from the live ring and the open block.
+- One database file: in WAL mode, ATTACHed databases are atomic per file only.
+- Console host: `--data-dir <dir>` with an owner-only DACL ([architecture.md](architecture.md) §5).
+- A single file means a logic bug can damage everything; mitigations: a CRC32C per blob, quarantine of a corrupt
+  database (§14), a weekly `quick_check` and periodic `VACUUM INTO` copies of metadata and rollups *(research
+  proposals, confirmed at M1b)*.
+
+## 2. SQLite build and connection settings
+
+- `rusqlite` 0.40.2 with `default-features = false, features = ["bundled"]` → `libsqlite3-sys` 0.38.2, bundled SQLite
+  3.53.2. No statement cache: the 1 Hz writer prepares its statements per use. Not used: the default features
+  (`cache`, `ffi-sqlite-wasm-rs`, which add hashlink, hashbrown, foldhash and an 18-crate wasm subtree to Cargo.lock)
+  and the `session` / `preupdate_hook` features (they need build-time bindgen and libclang). The collector's shipped
+  tree is 13 crates with no proc-macro.
+- Settings on every connection: `journal_mode=WAL`, `synchronous=FULL`, `trusted_schema=OFF`, `cell_size_check=ON`,
+  `SQLITE_DBCONFIG_DEFENSIVE`. The writer asserts `journal_mode=wal` and `synchronous=2` when it opens the database
+  (tested).
+- Settings proposed by the storage research, adopted at M1a unless the benchmarks object: `page_size=4096`,
+  `wal_autocheckpoint=1000` (pages), `journal_size_limit` 64 MiB (the soak test requires a WAL ≤ 64 MB),
+  `temp_store=MEMORY`, `cache_size=-8192` (8 MiB).
+- `auto_vacuum=INCREMENTAL`, set before the first table is created, because the daily job runs an incremental vacuum
+  (§10). The research had proposed `auto_vacuum=NONE` with VACUUM only on request.
+- Read connections in the query pool: `query_only=ON`, short read transactions *(research: under 100 ms, busy timeout
+  2 s)*; long queries are interrupted on timeout. Readers that never finish would starve checkpoints and grow the WAL.
+- Why `synchronous=FULL`: the WAL is synced at every commit. With NORMAL only checkpoints sync, and a BSOD or power loss
+  could roll back everything since the last checkpoint (about 1000 pages, tens of minutes): exactly the data a monitor
+  needs after a crash.
+- Commits never run on the sampling thread (about 17,000 flushes per day). Estimated logical writes: 0.35-0.45 GB/day at
+  a 5 s stage interval, negligible against the 2,400 TBW rating of the NVMe.
+- Defender or Search may scan the constantly modified file; antivirus exclusions are left to the user.
+
+## 3. SQLite pinning and provenance
+
+- Test `sqlite_build_is_pinned`: `sqlite_version()`, the default `trusted_schema` and the full `PRAGMA compile_options`
+  list must equal a golden file (`crates/perfy-store/tests/golden/sqlite-build.txt`).
+- `.cargo/config.toml` `[env]` forces `CFLAGS_x86_64_pc_windows_msvc = "/guard:cf"` (the SQLite C objects get Control
+  Flow Guard), `LIBSQLITE3_SYS_USE_PKG_CONFIG = "0"` (always the bundled source) and `LIBSQLITE3_FLAGS`, which compiles
+  out extension loading, URI filenames, double-quoted string literals, shared cache, FTS3, FTS5, RTREE, DBSTAT, SOUNDEX
+  and column metadata, and makes `trusted_schema` default to off ([../security/dependencies.md](../security/dependencies.md)
+  §7 and §8; the golden test shows each takes effect).
+- The environment check fails on any other value of these and on every other compiler, flag, wrapper or toolchain
+  variable (`xtask/src/envpins.rs`).
+- `clippy.toml` bans `rusqlite::Connection::column_metadata` (use-after-free from safe code, found by the M1a.12 audit),
+  `busy_handler`, `expanded_sql` and the process-wide auto-extension functions.
+- Provenance: at every dependency update and at every gate, the bundled `sqlite3.c` and `sqlite3.h` are compared byte
+  for byte with sqlite.org's amalgamation of the same version (SHA3-256 published by sqlite.org). The gap to the newest
+  SQLite release is recorded with the reason it matters or not: Perfy opens no foreign database and runs no foreign
+  SQL. At research time 3.53.3 (2026-06-26) and 3.53.4 (2026-07-24) were newer than the bundled 3.53.2.
+- Audits: full safe-to-deploy cargo-vet audits of `rusqlite` 0.40.2 and `libsqlite3-sys` 0.38.2 (Rust code, build
+  script, bindings; `sqlite3.c` by provenance), recorded in [../security/dependencies.md](../security/dependencies.md).
+  SG6 repeats the provenance check.
+
+## 4. Schema (v0 sketch)
+
+Schema v0 is built in M1a and frozen as v1 at M2c; [../dev/storage-format.md](../dev/storage-format.md) states
+the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in rowid tables.
+
+| Table | Content |
+|---|---|
+| `unit` | id, SI symbol (`Cel`, `W`, `J`, `V`, `A`, `Hz`, `B`, `s`, `1`), quantity |
+| `metric` | id, name (UNIQUE, append-only; catalogue in [metrics.md](metrics.md)), unit, kind (gauge, delta, state), hot threshold, histogram edges (SI) |
+| `entity` | id, kind, stable key (UNIQUE; [sensors.md](sensors.md) §15), parent, label, attributes, first and last seen |
+| `sample_group` | id, name, period (µs), block span |
+| `series` | id, metric, entity, source, group, scale (SI value of one LSB), value type, counter bits, first and last timestamp; UNIQUE(metric, entity, source) |
+| `stage` | id (primary key; replay order), t0, t1, stage blob (§7) |
+| `raw_ticks` | group, block start, n, ticks blob; UNIQUE(group, block start) |
+| `raw_chunk` | series, block start, number of valid samples, min, max, chunk blob; UNIQUE(series, block start) |
+| `rollup` | level (60 or 3600), series, day (UTC midnight, µs), rollup blob; UNIQUE(level, series, day) |
+| `proc_image` | interned image name (UNIQUE; name only, DEC-80) |
+| `proc_instance` | PID, CreateTime (UNIQUE with PID), image, parent PID, parent instance (ON DELETE SET NULL), first and last timestamp |
+| `proc_block` | sample group, block start (UNIQUE together), tick count, row count, process blob (§7) |
+| `proc_day` | daily aggregates per UTC day and image (WITHOUT ROWID) |
+| `session` | boot id, start, end, clean shutdown |
+| `event` | timestamp, kind, entity, data: status transitions, TimeStep, gaps, change events, quarantine, disk full |
+| `inventory_snapshot` | id, timestamp, snapshot blob: inventory snapshots ([sensors.md](sensors.md) §12), stored only when their facts change (M2b.10) |
+| `job_state` | job name, done-until timestamp (also each group's sealed-until mark, `seal/<group id>`) |
+| `quarantine` | rows moved aside because they failed to decode: timestamp, origin table and row id, reason, blob (M1a.20) |
+| analytics tables | per-second records, episodes, sessions, label rollups ([analytics.md](analytics.md) §11, M6b); annotations and marks with the caller SID (M7b) |
+| `episode` | M6b: resource kind, entity key (text), start, end, sustained, tags, confidence, workload, classifier version, top images blob; committed with the next stage row |
+| `workload_session` | M6b: workload, start, end, seconds, classifier version, summary blob; committed with the next stage row |
+| `label_rollup` | M6b: level (60 or 3600), UTC day, label rollup blob (§10); UNIQUE(level, day) |
+
+- The series catalogue has an epoch that increases when series are added; clients fetch it with `Catalog{epoch}`.
+- `user_version` is 0 for v0 and 1 after the freeze.
+- Golden: `crates/perfy-store/tests/golden/schema-v0.sql` holds the schema objects `check` compares (test
+  `the_schema_matches_its_golden`). M1b.20 added the `proc_*` tables, their indexes and the `proc_block` origin
+  of `quarantine`; a database created before refuses to open with `SchemaMismatch` (schema v0 is not frozen; no
+  upgrade path before M2c). M2b.10 added `inventory_snapshot`, with the same consequence for older databases.
+  M6b added `episode`, `workload_session` and `label_rollup` (and the `labels` sample group, id 10, created by
+  the collector),
+  with the same consequence. The per-second records are series of the `labels` group
+  ([analytics.md](analytics.md) §11.1).
+- Inventory (M2b.10, `inventory.rs`): a snapshot is a sorted key/value list (`perfy_model::inventory`; keys of
+  lower-case dotted words ≤ 96 B, values ≤ 1024 B without control characters, ≤ 4096 items, the limits of the
+  `Inventory` reply). The writer stores it only when its facts differ from the last stored snapshot, and in the same
+  transaction writes one event of kind 6 `InventoryChange` per added, removed or changed key (payload: a varint with
+  bit 0 "old value follows" and bit 1 "new value follows", then the key and the values as length-prefixed UTF-8);
+  the first snapshot has no change event. Keys that record no change of the machine write no event (BC-248): an
+  indexed key whose field the previous snapshot lacked, a key without an index (other than a `*.count` or a
+  `*.error`, R18-F04: the first query error of a family is an event) that no
+  stored snapshot had (the writer reads the stored keys once and keeps them in memory, so a new key does not
+  decode the whole table again; R18-F01), and the `not_available.*` placeholders. Blob: version byte 1, item count, then each key and value
+  length-prefixed; decoding re-checks the grammar and the key order, and `latest` skips a row that fails to decode.
+  A reading of some families only (the Advice refresh, LC-06) is sent as a `FamiliesReading` and merged onto the
+  latest stored snapshot inside the writer's transaction (`record_families_with`, N3L-F05): the other facts come
+  from that snapshot, the row carries the reading's time, and nothing is stored without a stored snapshot or when
+  the latest one is newer than the reading.
+- Annotations and marks (M7b.3, `event.rs`, from the pipe requests of [ipc.md](ipc.md) §6.3 v2): kind 7
+  `Annotation` (`ts` = its start; payload: end as a zigzag varint, kind code, text ≤ 480 B and the caller's SID
+  ≤ 184 B, both length-prefixed) and kind 8 `Mark` (`ts` = arrival; payload: a varint with bit 0 "stop", bit 1 "run
+  result follows", bit 2 "CPU time follows", bit 3 "root follows" (DEC-99 item 4), the label ≤ 64 B and the SID,
+  then wall time, exit code and CPU time as varints, then the root of the `perfy run` process tree: PID (varint)
+  and CreateTime (zigzag varint)). Decoding refuses an end before the start, a run on a start mark, a CPU time without a run and
+  over-long texts. The SID identifies the account that wrote the row; reports and exports redact it.
+
+## 5. Values, quantisation and flags
+
+- Every value is stored as an i64 count of LSBs at the series resolution (§9); the SI value of one LSB is stored per
+  series (`scale`).
+- Quantisation error is at most LSB/2. NaN and ±infinity become invalid samples; values outside the representable range
+  are clamped and flagged CLAMPED.
+- The collector turns cumulative counters into per-tick deltas. Wrap-around uses the series' counter bits; a decrease or
+  an instance change sets RESET and makes that delta invalid.
+- Each sample has a validity bit and flags: RESET (1), CLAMPED (2), STALE (4), LATE (8), ESTIMATED (16),
+  SOURCE_ERROR (32) *(bit values from the storage research; fixed at M1a)*.
+- Gaps are inferred where the tick interval exceeds 1.5 × the group period, and labelled from the session and event
+  tables (suspend, crash, service stop, disk full). Implementation (M1b.24, `event.rs`): event kinds 4 `Suspend`
+  (no payload; `ts` = when the collector handled the Suspend) and 5 `Resume` (payload: a varint with bit 0
+  "assumed after the suspend timeout" and bit 1 "a Suspend time follows", then that time as a zigzag varint;
+  `ts` = when the Resume was handled), written by the collector's sink through `FrameSender::event` and
+  committed with the next stage row or flush (the Suspend therefore with the flush that acknowledges it).
+  Clock steps reported by the runtime use kind 1 without a group. `gap_cause` labels a gap (last tick before it
+  to first tick after it): a Suspend or Resume in it (or a Resume whose Suspend time is in it) makes it a suspend
+  gap, then a disk-full episode overlapping it, then a forward clock step in it; otherwise nothing explains it
+  (the collector was not running; sessions arrive later). `StoreView::events` and `StoreView::gap_causes` expose
+  them.
+- Timestamps are stored once per sample group, not per series.
+- Process data: the per-second union of the top 8 processes per resource while ACTIVE, every 10 s while IDLE; instances
+  keyed by (PID, CreateTime); image names interned (DEC-80: names, not paths). M2a.8: the process provider builds
+  the rows (at most 32 per second for four resources since M8.12, plus an "other" bucket); M2a.30 carries them to
+  the sink as
+  the `ProcessSection` of the frame of their tick ([sensors.md](sensors.md) §4.2).
+- Stored process rows (M1b.20, `procs.rs`): instance id, CPU time delta exact in 100 ns units, working set and
+  private bytes in MiB, I/O read and write deltas in KiB (the resolution table, round half up, saturating); a
+  delta the provider could not compute (RESET) is absent. The "other" bucket per tick: process count, CPU time,
+  private MiB, I/O KiB. Per-thread values (busiest thread, saturated threads) are not stored: analytics reads
+  them live. M8.13 (before the format freeze) adds two fields: per row the GPU engine use, 3D, Compute and Video
+  Codec at 0.1 % (the utilisation resolution; the process's busiest engine of each class over the hardware
+  adapters, sensors.md §4.2; absent without GPU data), and per tick the foreground row's instance id (absent
+  when the foreground is not one of the stored rows). Cost on generated data (`process_rows_are_counted_with_their_bytes`,
+  24 rows per second, three processes with GPU use, one of them the foreground): 2.44 B per row before, 2.52 B
+  per row after (+3 %), 5.1 to 5.2 MB per day at 24 rows every second.
+- IDLE thinning (M1b.22, `procs::keeps`): a section whose keep hint (`ProcessSection::activity`, the analytics idle
+  gate's verdict, analytics.md §8 a) is IDLE is stored only when its tick is on the 10 s UTC grid; ACTIVE and
+  `Unknown` sections every second; thinned sections are counted (`ProcStats::thinned_sections`), and the frame is
+  stored either way. Since M6b the collector's online classifier runs the idle gate on each second of the 1 s
+  group before its section reaches the writer (`perfy_analyze::pipeline::is_active`, the gate the classifier
+  itself uses) and sets the hint to ACTIVE or IDLE; the classifier then gets the rows the store keeps, so a
+  recompute from stored data sees the same input ([analytics.md](analytics.md) §3.1). A host without the online
+  classifier (`--source synthetic`) sends `Unknown` and every second is stored (24 rows per second at most:
+  about 5 MB per day measured on generated data, §9).
+
+## 6. Write path
+
+1. **Open block** (memory): one column buffer per series, delta-varint encoded (about 1-2 B per sample; ≤ 30 MB for
+   1,000 series × 4 h). Queries over the open window read the open block.
+2. **Stage**: one self-contained stage row is committed every 5 s, or earlier when more than 64 KiB is buffered
+   (interval configurable from 1 to 30 s *(research)*). The writer also flushes on stop and preshutdown, on suspend
+   (with acknowledgement) and on a thermal or memory alarm *(research)*. Stage rows serve crash recovery only.
+3. **Seal**: every 4 h UTC block, per series (14,400 samples at 1 Hz; groups slower than 1.4 s seal daily). One
+   transaction inserts ticks, chunks and process blocks with `ON CONFLICT DO NOTHING` and deletes the covered stage
+   rows in the same commit; re-running a seal changes nothing. Implementation (M1a.16): a group is sealed when one
+   of its ticks enters a new block (and by `seal_due(now)` for idle groups), out of the open block. The same
+   transaction raises the group's sealed-until mark (`job_state` row `seal/<group id>`); ticks before the mark are
+   refused from then on. A stage row is deleted once every group in it is sealed past its last tick in that row;
+   a row that still holds unsealed ticks of a slower group stays, and replay skips each group's ticks before its
+   mark, so a sealed sample is never restored. Series whose samples in the block are all invalid and unflagged
+   get no chunk (a missing chunk reads as invalid samples).
+4. **Day compaction**: every night, each completed UTC day is re-encoded into one chunk per series, with the codec
+   chosen again. Implementation (M1b.4, `compact.rs`, part of the daily job after the rollups): per group sealed in
+   4 h blocks and per completed day within the raw retention window, the blocks of the day are decoded and
+   re-encoded as one block starting at midnight (one ticks row, one chunk per series; a missing chunk reads as
+   invalid samples, as before), in one transaction that deletes the 4 h rows and inserts the day rows. A day block
+   is written only if it costs fewer bytes, counting its blobs plus 48 B of SQLite overhead per row (measured with the
+   bundled SQLite: 53 B per `raw_chunk` row with its index) against the same for the 4 h rows: FOR64 frames make a day's blobs
+   about as large as its blocks', so the saved rows decide, and long gaps inside a day can make the day's ticks
+   larger. Never above 2^20 ticks; a group-day with a row that fails to decode is left as it is and reported.
+   A group-day already held in one midnight block is recognised, so compaction is idempotent even without its
+   mark (`compact`). Failpoint `compact.before_commit`. The raw reader looks up blocks from the UTC day of the
+   range start, so day blocks and 4 h blocks read alike.
+5. **Startup**: stage rows are replayed into the open block, then any overdue block is sealed. Every committed sample is
+   present exactly once.
+
+- Process sections (M1b.20, `Writer::accept_with_processes`): the writer thread keeps a section queued with
+  `FrameSender::send_processes` until the next frame, which must have the same group and tick. Its rows are bounded
+  again (24 rows, repeated instances dropped), their instances interned (`proc_catalogue.rs`): an instance and its
+  image get their ids in memory and are inserted by the transaction that first commits one of their rows (stage
+  commit or seal), `last_ts` is raised in the transactions that commit later rows, so `first_ts` and `last_ts` are
+  always the first and last committed row (checked by the kill harness). The parent instance is the parent PID's
+  instance created last at or before the child among the known instances; an instance inserted later adopts the
+  known children it fits better. A row whose PID does not fit an i64 is folded into "other". The tick's rows join
+  the open block with their tick: staged in the same stage row, replayed at resume, sealed as one `proc_block` row
+  per group and block in the seal transaction (`ON CONFLICT DO NOTHING`). A section is dropped and counted
+  (`ProcStats`) when its frame is dropped, when it names another group or tick, when a second section arrives
+  before the frame, and while the disk is full once the pending rows reach half the stage-blob limit. The cache of
+  instances keeps those with rows in the open block; the others are looked up again by (PID, CreateTime).
+- Timestamps are strictly increasing per group; after a backward clock step, ticks are dropped until UTC passes the
+  last stored timestamp, and a `TimeStep` event is written ([sensors.md](sensors.md) §15). Implementation (M1a.17):
+  the writer drops a tick that is not after the group's last tick in the open block or that lies before the group's
+  sealed-until mark, and writes one `TimeStep` event per group and step (kind 1; `ts` = the last stored tick, or the
+  mark when the open block holds none of the group's ticks; data = group id + 1 and the signed step in µs, both
+  varints). Steps reported by the runtime (TIMECHANGE, step detector) are recorded without a group. Events are
+  committed in the same transaction as the next stage row. A seal stores ticks that may not be staged yet, so when
+  it has something to seal and events or labels are pending, the writer stages everything pending first: no tick is
+  stored without the events and labels queued with it (FLAKY-LOAD, BC-2500).
+- Series spans (M1b.10): `series.first_ts` and `last_ts` hold the first and the last committed tick at which the
+  series has a sample that is valid or flagged (a tick where it was missing from the frame, or invalid without a
+  flag, does not count). The stage commit and the seal update them in their own transaction, one prepared
+  `UPDATE` per series whose span grows (the writer keeps the spans in memory, loaded at resume), so a crash never
+  leaves a span ahead of or behind the committed samples (checked by the kill harness). `first_ts` stays after
+  retention deletes that sample. Databases written before M1b.10 get their spans from their next commits on.
+  Measured cost with the bundled SQLite (release, 900 series x 5 s, machine busy with other builds): stage commit
+  median 1.5-4.0 ms with the spans against 2.2-3.4 ms without, within the noise of the run.
+- The writer thread is the only owner of the write connection; its channel accepts `Frame`, `Flush{ack}` and
+  `Shutdown`. Implementation (M1b.8, `writer_thread.rs`): the bounded channel also carries `Status` (frames
+  accepted and rejected, series, pending samples, blocks sealed since the writer was opened by any path, the day
+  of the last daily job, the disk-full episode, the last error) and `Maintain`. Maintenance runs once at start
+  and then at a fixed interval (default 60 s on the monotonic clock; UTC from an injected `Clock`): `seal_due(now)`,
+  then `run_daily(now)` when `jobs::is_due(now)`. A daily job holds the queue while it runs (frames wait, up to
+  the queue capacity, then the senders block).
+- Loss bound: ≤ 5 s on a process crash (tested). On a BSOD or power loss, the loss is bounded by the last fsynced stage
+  commit, given `synchronous=FULL` and a drive that honours flushes; this cannot be tested here.
+- Disk full: sampling continues in memory, a gap and an event are recorded, and writing resumes when space returns.
+  Implementation (M1a.20): a commit that fails with SQLITE_FULL is rolled back and its samples stay pending in the
+  open block; commits (completed seals, then the stage row) are retried once per stage interval of tick time. While
+  the disk is full, a frame is dropped once the pending samples would exceed `max_pending_while_full` (default half
+  the stage-blob limit, 2^19 samples) or a group's pending ticks reach the stage-blob limit (65 536); dropped frames
+  are the gap. The first successful commit records one `DiskFull` event (kind 2; `ts` = latest tick at the first
+  failure, data = end tick and dropped-frame count). A flush answers with an error while the disk is full, so an
+  acknowledgement always means committed.
+
+## 7. Blob formats
+
+- Envelope of every blob (`perfy-store/src/envelope.rs`, M1a.7): magic `PF`, blob kind (1 stage, 2 chunk, 3 ticks,
+  4 rollup, 5 processes), format version, codec byte, payload, CRC32C (little-endian) of all previous bytes; the
+  payload length is implied by the blob length. The CRC32C implementation is in-house and tested against the RFC 3720
+  B.4 vectors and the check value 0xE3069283. A bit flip or a truncation returns an error; arbitrary bytes never
+  cause a panic. Golden: `crates/perfy-store/tests/golden/envelope-v0.hex`.
+- **Stage blob** (self-contained per flush; `stage.rs`, M1a.11): codec byte 0; group count, then per group in
+  increasing id: id, tick count, the ticks (first absolute, then zigzag-varint deltas of deltas; strictly increasing),
+  series count, and per series in increasing id: id, validity, the valid values (first absolute, then zigzag-varint
+  deltas), flag exceptions. Limits checked before allocation: 1 024 groups, 65 536 ticks, 8 192 series per group and
+  2^20 samples per blob. Format version 1 (M1b.20) appends the process section: per group in the same order, the
+  count of its process ticks (each one of the group's ticks in the blob), then per tick the tick (absolute, then
+  deltas), the "other" bucket (four zigzag varints), the row count (at most 32) and per row the instance id (delta
+  in the tick, strictly increasing), a presence byte (CPU, read, write) and the values; at most 2^18 rows per blob.
+  Format version 2 (M8.13) adds per tick the foreground (a zigzag varint after the "other" bucket: 0 or the
+  instance id of one of the tick's rows) and per row presence bit 8, followed by the 3D, Compute and Video Codec
+  values. Format version 3 (DEC-99 item 4) adds presence bit 16: the row's process is in a `perfy run` tree (no
+  value follows). Stage rows are transient, so the decoder keeps versions 0 to 2 until no such row can remain.
+  Goldens: `stage-v0.hex`, `stage-v1.hex`, `stage-v2.hex` (decoded), `stage-v3.hex` (encoder output).
+- **Process blob** (`procs.rs`, M1b.20; envelope kind 5, version 1 since M8.13, 2 since DEC-99 item 4, 3 since
+  PROC-CODEC, codec byte 0), one per sample
+  group and block: tick count T; the tick column; the "other" bucket as four columns of T values; version 1: the
+  foreground column (T values, 0 or the instance id of one of the tick's rows); the instance count and the
+  instance-id column (strictly increasing); then per instance its row count, the column of its tick indexes
+  (strictly increasing, below T), CPU time (validity, then the column of present values), working set and private
+  bytes (columns), I/O read and write (validity, then values), version 1: the GPU engine use (one validity, then
+  the 3D, Compute and Video Codec columns of the present values, each 0-1000), version 2: the `perfy run` column
+  (one value per row, 0 or 1; a CONST column of 2 bytes for an instance outside runs). Version 0 blocks still
+  decode, without foreground and GPU values, version 1 blocks without processes in a run. A column is a codec byte and values encoded by the
+  FOR64 encoder (EMPTY, CONST, RLE or FOR64), as rollup columns; the per-instance layout keeps each process's values
+  together, so slowly moving memory and idle I/O compress to a few bytes per block. Caps before allocation: 2^20
+  ticks and instances, 2^22 rows, 32 rows per tick (`MAX_ROWS`; 24 before M8.12); trailing bytes rejected.
+  Version 3 (PROC-CODEC, 2026-10-12) keeps that content and changes the layout: the columns use the process
+  column codecs of `pcol.rs` (the four FOR64 codecs plus PFOR, a patched frame of reference of the values or
+  their differences, and SPARSE, the mask of non-zero values and those values), and the instances follow in
+  segments (the instances of one encoder walk, `ENCODE_BATCH_ROWS`): their row counts, then each field as one
+  column over the rows of every instance of the segment, instance after instance, with the tick indexes as
+  gaps. On the M2c capture most instance entries of a block have one to three rows (79 004 of 178 573 have
+  one), so the per-instance columns of version 2 cost more in codec bytes and frame headers than in values;
+  re-encoding the capture's 28 blocks (3 016 885 rows) gives 10 427 583 B instead of 15 290 922 B stored
+  (5.07 to 3.46 B per row, -31.8 %; lzma at its strongest setting reaches 8 899 484 B on the stored blobs).
+  Encoding takes about 2.7 times as long as version 2 (2.70 s against 1.20 s for the week, about 0.1 s per
+  4 h block at the seal), decoding 0.35 s against 0.49 s. Goldens: `proc-block-v0.hex`, `proc-block-v1.hex`,
+  `proc-block-v2.hex`, `proc-block-v2-batches.hex` (decoded), `proc-block-v3.hex` and
+  `proc-block-v3-segments.hex` (encoder output).
+- **Raw chunk**: codec byte in the envelope (EMPTY, CONST, RLE or FOR64); payload: n (varint); validity (ALL, NONE,
+  RUNS or BITMAP, whichever is smallest; `validity.rs`, M1a.9); the valid values; flag exceptions as a count and
+  (index gap, u8) pairs with strictly increasing indices. Every count is capped before allocation (at most 2^20
+  samples per chunk: a day at 1 Hz is 86 400) and trailing bytes are rejected. Decoders accept equivalent
+  non-minimal encodings; nothing compares re-encoded bytes, and goldens pin the encoder output.
+- **Ticks** (`ticks.rs`, M1a.16): the timestamps of one group over one sealed block; codec byte = the value codec
+  chosen by FOR64's encoder over the tick microseconds; payload: n (varint, at most 2^20), then the n ticks. Regular
+  ticks become FOR64 of order 2 (delta of delta) with zero residuals: 249 B for a 4 h block at 1 Hz. The decoder
+  requires strictly increasing ticks. Sample i of every chunk of the block belongs to tick i.
+- **Rollup**: a column directory, then columns count, min, max, sum, p95, n_hot and, on L2, the histogram buckets. Rows
+  are dense; count = 0 marks a gap. Implementation (M1b.2, `rollup.rs`): one blob per series, UTC day and level;
+  envelope kind 4, format version 0, codec byte 0. Payload: level (varint, 60 or 3600); directory: flags (u8; bit 0
+  n_hot, bit 1 histogram, L2 only), the hot threshold (f64 LE) and the edges (count 1-64 as a varint, then f64 LE,
+  finite, strictly increasing) that were used; the count column with one value per row (1440 or 24 rows); then, for
+  the non-empty rows only, the columns min, max, sum (low and high 64 bits of the exact i128 sum), p95, n_hot and one
+  column per histogram bucket. Each column is a codec byte and values encoded by the FOR64 encoder (EMPTY, CONST,
+  RLE or FOR64). Values are quantized LSBs. The decoder caps every count, rejects trailing bytes and refuses a row
+  unless min ≤ p95 ≤ max, count·min ≤ sum ≤ count·max, n_hot ≤ count and the histogram total equals count. Goldens:
+  `tests/golden/rollup-l1-v0.hex`, `rollup-l2-v0.hex`.
+- The codec byte keeps the format open: a later codec can be added without rewriting existing chunks.
+- Tests: golden fixtures for every format version; property tests over constant, monotone, random-walk and bursty
+  sequences, i64 extremes, random validity masks and flags, and jittered or gapped timestamps.
+
+## 8. FOR64 codec
+
+- In-house, safe Rust (`#![forbid(unsafe_code)]`), no dependency, in `perfy-store`. Decoders follow the `perfy-wire`
+  rules ([ipc.md](ipc.md) §2.2): bounds-checked reads, caps before allocation, no recursion, trailing bytes rejected;
+  arbitrary-bytes campaigns of at least 10^6 cases.
+- Encoding of one chunk:
+  1. choose delta or delta-of-delta for the chunk, whichever encodes smaller;
+  2. divide the signed differences by their greatest common divisor (GCD factoring, for example multiples of 4 KiB;
+     a divisor above 2^62 is not used);
+  3. zigzag-map the quotients to unsigned integers;
+  4. split into frames of 128 values; each frame stores its own base and bit width, then the values minus the base,
+     bit-packed at that width.
+- Codec choice per chunk, by encoded size: EMPTY (no valid value), CONST (all values equal), RLE (run-length), FOR64.
+- Byte layout, fixed at M1a.10a (`perfy-store/src/for64.rs`) and frozen at M2c:
+  - CONST: the value (zigzag varint).
+  - RLE: run count (varint), then per run the value (zigzag varint) and its length (varint, at least 1).
+  - FOR64: order (u8, 1 or 2); first value (zigzag varint); first difference when the order is 2 (zigzag varint); GCD
+    (varint, 1 to 2^62); then per frame of up to 128 residuals: base (varint), bit width (u8, at most 64), the
+    residuals minus the base packed LSB-first, with zero padding bits up to the next byte.
+  - All arithmetic wraps, so every i64 sequence round-trips exactly; decoding rejects widths above 64, non-zero
+    padding, over-long runs and trailing bytes.
+- Measured at M1a.10a on generated data (property tests, not yet on captured data): a constant 4 h chunk of 14 400
+  values takes at most 2 B; a ±3 LSB random walk takes less than 0.5 B/sample; a counter of 14 400 values with a
+  constant step takes less than 300 B.
+- Why not pco: pco 1.0.3 would add 13 crates to the always-on service (half, zerocopy and others: about 53k lines and
+  about 190 unsafe sites, plus the zerocopy-derive proc-macro at build time), none of them audited by the imported
+  registries, for a small estimated gain (0.8-1.1 B/sample against about 1.37 for simpler codecs). M2c measures pco 1.x
+  in a scratch crate outside the workspace; it is proposed only if it cuts the projected one-year size by at least
+  30 %, after full audits of pco, better_io, dtype_dispatch and rand_xoshiro and delta audits of half and zerocopy, and
+  with the user's approval (B9).
+
+## 9. Resolution table and compression targets
+
+Resolution = max(sensor LSB, analysis step):
+
+| Quantity | Resolution |
+|---|---|
+| utilisation | 0.1 % |
+| temperature | 0.1 °C |
+| power | 0.1 W |
+| current | 0.1 A |
+| voltage | 1 mV |
+| clock | 1 MHz |
+| fan speed | 1 rpm |
+| byte rates | 1 KiB/s |
+| link speeds (capacity, not traffic) | 1 kbit/s (125 B/s), exact for every standard speed |
+| memory | 1 MiB |
+| energy deltas | 1 mJ |
+
+- A sensor with a coarser native LSB keeps its native LSB. A resolution change creates a new series. The resolution
+  of every stored metric is in [metrics.md](metrics.md).
+- One derived series is finer: `label.clock.reference` (the classifier's reference clock of a CPU_ALL run, the
+  median of clock readings stored at 1 MHz) has 0.5 MHz, which holds every such median exactly, so that a recompute
+  taking the stored value gives the online tags (N3C-F01). It is constant over a run.
+- The storage research proposed finer defaults (temperature 0.01 °C, voltage 0.1 mV, power 10 mW, bytes 1 B); the
+  approved table above applies, and M2c measures the size cost of each resolution.
+- Targets: raw ≤ 1.0 B per sample on average; a typical day ≤ 100 MB including processes; ≤ 5 GB after one year.
+- Evidence: entropy of first differences, 90 s at idle (measured): per-logical-processor `% Processor Utility` 10.0,
+  7.8 and 5.1 bits at 0.01 %, 0.1 % and 1 % resolution; memory bytes 7.5 bits (5.1 at 1 MiB); disk bytes/s 3.5-3.9 bits
+  (60 % zero differences); network bytes/s 1.9 bits (83 % zero). Each 10× of resolution costs 2.2-3 bits. The critic
+  counted about 900-1,000 series (about 560 from `Processor Information` alone), which gives 65-150 MB/day raw and
+  4-8 GB after one year before tuning (R11).
+- Means: the resolution table; CONST, RLE or FOR64 per chunk; shared timestamps per group; per-logical-processor data
+  limited to `% Processor Time` and parking (frequency per core, everything else per CCD and total;
+  [sensors.md](sensors.md) §3.1); sparse process data while IDLE; daily compaction.
+- Efficiency (B per sample, MB per day, one-year projection) is shown by `perfy-collector doctor`; `Diagnostics`
+  gives the window's Sensors & coverage page the bytes per sample and the database size.
+  Implementation (M1b.6, `stats::efficiency`, aggregate queries only): rows, blob bytes, samples and days per kind
+  (raw chunks, raw ticks, stage rows, L1, L2), valid raw samples, file and free bytes. A raw sample is one slot of
+  a stored chunk (valid or not; series without a chunk in a block count none); a rollup sample is one bucket. Raw
+  B/sample = (chunk + ticks bytes) / raw samples; raw MB/day = the same bytes / days with raw data (MB = 10^6 B);
+  the one-year blob projection is 30 × raw bytes/day + 365 × (L1 + L2 bytes/day), and the file projection scales
+  it by the current ratio of used file bytes to blob bytes. `Efficiency::targets` compares them with the targets
+  above. M1b.20 adds the sealed process blobs (rows, bytes, stored process rows, days), the instance and image
+  counts, bytes per process row and process MB/day; the day target and the one-year projection count raw and
+  process bytes together (30 days of both). Measured on generated data (`process_rows_are_counted_with_their_bytes`:
+  24 rows per second out of 40 instances, five of them replaced every minute, CPU time in clock ticks, memory
+  moving in 4 KiB steps, sparse I/O): 2.4 B per row, 5.0 MB per day at 24 rows every second.
+
+## 10. Rollups and retention
+
+- Daily job: starts at 00:05 UTC, catches up missed days through `job_state`, runs on the maintenance thread in small
+  transactions, and is idempotent (a crash mid-job resumes).
+- Numeric rollups per series and UTC day: L1 = 60 s and L2 = 3600 s, each with count, min, max, sum (mean = sum /
+  count), exact nearest-rank p95 and n_hot (samples above the metric's hot threshold). L2 adds fixed-edge histograms,
+  which merge across any range (time above a threshold, approximate percentiles).
+- Implementation of numeric rollups (M1b.2, `rollup.rs`): computed from the valid samples of the day in quantized
+  units; invalid samples are not counted, nor are samples flagged IMPLAUSIBLE (DEC-125: a value outside the metric's
+  physical range, kept in the raw chunks for display but never in a minimum, maximum, mean, count or percentile). p95 is the smallest value with at least 95 % of the bucket's samples at or
+  below it (rank ⌈0.95·n⌉). n_hot counts samples whose SI value is strictly above the metric's hot threshold; a
+  histogram bucket i holds SI values in `[edge(i-1), edge(i))`, with open-ended first and last buckets. Thresholds
+  and edges are per metric (`metric.hot_threshold`, `metric.histogram_edges` as f64 LE), set with
+  `catalogue::set_rollup_params`; a metric without them gets no n_hot column or histogram. Histograms merge across
+  rollups with identical edges (`rollup::Histogram`). The numeric rollups are checked against a naive oracle.
+- Label rollups (categorical, M6b): seconds per state × dominant × workload, ON-seconds per resource, seconds per tag,
+  mean confidence and classifier version ([analytics.md](analytics.md) §11.2). Their input is the classifier's
+  stored per-second record, which M6b defines, so they are built at M6b, not M1b. Implementation (M6b,
+  `label_rollup.rs`, part of the daily job after the process aggregates): per completed UTC day with label data
+  (sealed ticks of a group holding `label.*` series) and level, one `label_rollup` row (UNIQUE level, day)
+  whose blob holds the day's resources (kind suffix and entity key) and its non-empty buckets: seconds with a
+  valid state, the confidence count and sum (0.001 units, exact), the classifier versions, the seconds per state
+  × dominant × workload, the ON-seconds per resource and the seconds per tag. One transaction per day with the
+  mark `label_rollup` (failpoint `label_rollup.before_commit`, covered by the job crash test); a re-run writes
+  the same blobs. Raw retention waits for the mark, so labels are rolled up before their raw days go. The
+  current day is computed on the fly from raw data and the open block (`label_rollup::load`,
+  `StoreView::label_rollups`). Tested: L2 buckets are the sums of their L1 buckets, the blob round-trips and
+  survives 10^5 arbitrary inputs, the stored rollup equals the live one.
+- Relabel (RELABEL, DEC-153, [analytics.md](analytics.md) §11.3): after a raise of the classifier version, the
+  only rewrite of sealed raw rows besides compaction and the blob migration. Per sealed block of the `labels`
+  group, one transaction replaces its `label.*` chunks (same keys; the ticks row is checked, not rewritten), the
+  older-version episodes and sessions that start at its relabelled seconds, and that day's label rollups and the
+  numeric rollups of its rewritten `label.*` series when the daily job already wrote them and every row they read
+  decodes (otherwise the stored rollups stay). No schema change: the pending blocks are those whose
+  `label.version` chunk has a minimum below the version; `job_state` rows `relabel/kept/<block start µs>/<tick
+  count>` record blocks that keep older seconds because their inputs are gone.
+- Daily process aggregates (`proc_day`). Implementation (M1b.21, `proc_jobs.rs`, part of the daily job after day
+  compaction): per completed UTC day and image name, the instances seen, the stored rows, the CPU time (sum and
+  largest row, 100 ns), the largest private bytes and working set and the I/O bytes read and written (bytes), from
+  the sealed process blobs; one transaction per day with the mark `proc_day` (failpoint `proc_day.before_commit`);
+  a re-run replaces a day's rows with the same values. They sum stored rows: while IDLE thinning keeps one tick in
+  ten, a row stands for one second (the rows are not weighted).
+- "Today" is computed on the fly from raw data.
+- Retention:
+
+  | Data | Kept |
+  |---|---|
+  | raw chunks and process blocks | 30 days, deleted only once L1, L2 and the process aggregates exist for that day |
+  | process instances | until the day of their last row is deleted |
+  | L1 rollups | 365 days |
+  | L2 rollups, process aggregates and image names, label rollups, events, episodes, sessions, inventory snapshots | forever |
+
+  Annotations and marks (events 7 and 8) come from clients: kept forever, so the collector bounds them at 1000 per
+  caller SID per UTC day besides 10 per minute (SG3a decision D3, [ipc.md](ipc.md) §6.2), about 0.7 MB a day per
+  account at most.
+
+- Process retention (M1b.21): the raw retention transaction of a day also deletes that day's process blobs and
+  the instances whose last row is before the end of the day (children keep the parent PID; their parent link
+  becomes NULL), except the instances whose rows the writer still holds (`jobs::run_daily_keeping`; the writer
+  commits its pending rows before the job, so this matters only when that commit failed on a full disk). The
+  writer then forgets its committed instances and looks them up again. Image names are never deleted: `proc_day`
+  names them and they take a few kilobytes.
+
+- Implementation of the daily job (M1b.3, `jobs.rs`, `Writer::run_daily`): `jobs::is_due` is true from 00:05 UTC
+  once per UTC day (mark `daily`). The writer first seals every block that ended before the current one, so the
+  completed days are final; the job then rolls up each UTC day before the current one that has raw data and is not
+  yet rolled up, in transactions of 32 series (`JobPolicy::rollup_batch`), each committed with the cursor
+  `rollup/next_series`; a finished day moves the mark `rollup` to the next day with raw data. Day compaction
+  follows (§6 step 4). Retention then deletes
+  raw ticks and chunks of days before both the 30-day cutoff and the `rollup` mark, one day per transaction (mark
+  `retention/raw`), and L1 rollups older than 365 days, one day per transaction (mark `retention/l1`). Corrupt
+  sealed rows met by the rollups and compaction are reported and moved to quarantine. The incremental vacuum runs
+  last. Failpoints: `rollup.after_batch`,
+  `retention.before_commit`. Tested: rollups equal the rollups of an oracle of accepted frames; a second run changes
+  nothing; retention over 400 simulated days; a crash at each failpoint resumes without rolling up a series-day
+  twice and ends in the same database state as an uninterrupted run; 40 simulated days under a manual clock from
+  2026-10-01 (DST change on 2026-10-25) give the same runs, rollups and retention as 40 days from 2026-08-06 (no
+  change), the job runs once per UTC day at 00:05 UTC, and the rollup of 2026-10-25 keeps the two local 02:00-03:00
+  hours of Paris apart (UTC hours 0 and 1).
+- Explain needs raw data, so it covers the last 30 days.
+- A nightly `PRAGMA incremental_vacuum` returns freed pages. Implementation (M1b.4, `compact::vacuum_if_due`, last
+  step of the daily job): when the last vacuum (mark `vacuum`) is at least `JobPolicy::vacuum_every_days` old (1 day
+  since DB-FREE, 2026-10-12; 7 days before), free pages are released in steps of 256 pages, each its own transaction,
+  at most `vacuum_budget_pages` (16 384 pages, 64 MiB) per pass (T4-F05); the writer's next maintenance passes (every
+  60 s) continue a vacuum that stopped at its budget, and the mark is set only when the free list is empty; a writer
+  start reads the marks (a `vacuum` mark older than the `daily` mark), so a restart continues it too (track S
+  follow-up 6) instead of waiting for the next night. The vacuum
+  is best effort (T4-F04): an error is reported in `JobReport::vacuum_error` and the writer's `last_error`, the daily
+  job is still marked done for the day, and the unchanged mark makes the next night retry. While the writer is in
+  disk-full mode the vacuum is not attempted (it writes the relocated pages to the WAL first, so it would fail too);
+  it stays pending and runs at the first maintenance pass after commits succeed again. Failpoint `vacuum.after_step`.
+  On the M2c capture's store (125.1 MB at the end, one
+  day after the last weekly vacuum) the free list held 2 396 pages: an incremental vacuum brought the file to
+  115.3 MB (-7.8 %); a full `VACUUM` would reach 113.3 MB. The rest of the gap between file and blob bytes is not free
+  pages: `proc_instance` with its four indexes (17.9 MB) and the B-tree and overflow-page slack.
+- Time zone: storage is UTC. A DST test covers 2026-10-25 00:00-04:00 Europe/Berlin (UTC storage unchanged, daily jobs
+  run exactly once); the retention test runs 40 simulated days under a manual clock.
+
+## 11. Queries
+
+- IMPLAUSIBLE samples (DEC-125) enter no query tier: the raw M4 envelope skips them like invalid samples, and the
+  rollup tiers never counted them. The raw read (`reader::read_samples`, the pipe's latest values and the live ring)
+  keeps them with their flag; analyses use `RawPoint::usable` / `Sample::usable`.
+- Tier chosen by span: raw up to about 1 day, L1 up to about 2 months, L2 beyond, with at most about 50 input points
+  per pixel *(research thresholds; fixed at M1b)*. Rule fixed at M1b.5 (`query.rs`): the finest tier whose input
+  points over the range (range / sampling period for raw, range / 60 s for L1, range / 3600 s for L2) are at most
+  50 per pixel column; for a 1 Hz series in 1920 columns that is raw up to 26.7 h, L1 up to 66.7 days, L2 beyond.
+  A tier whose data before `from` was deleted (marks `retention/raw`, `retention/l1`) is replaced by the next
+  coarser one. Rollup tiers read the stored rollups of days before the `rollup` mark and compute later days
+  (today, and yesterday before the daily job ran) from raw samples and the open block with the same function; a
+  bucket enters the envelope at its start, or at `from` for a partial first bucket, with its min, max and mean.
+  Gaps: on the raw tier, intervals between consecutive ticks of the group (and the range ends) longer than 1.5
+  periods; on rollup tiers, runs of empty buckets and days without a rollup; clipped to the range and merged.
+  Tested: raw envelopes and gaps equal a naive M4 and gap oracle over random frames across seals, a restart and
+  the open block; with bucket-aligned columns, L1 and L2 give the same columns, minima and maxima as raw; the
+  on-the-fly rollups of the current day equal the stored ones after the daily job.
+- The raw reader merges sealed chunks, stage rows and the open block into (timestamp, value, flags). Implementation
+  (M1a.18, `reader.rs`): one point per tick of the series' group in `[from, to)`, the dequantized SI value (`None`
+  for an invalid sample or a tick without a sample of the series) and the flags; sealed blocks first, then the open
+  block, which holds every committed sample not yet sealed after replay, so stage rows need not be read. A reader
+  without the open block sees the sealed part only. Tested against a naive oracle across seals and restarts.
+  A reader on another connection rebuilds the writer's open block from the committed stage rows with
+  `reader::open_block_from_stage` (M1b.11; the replay code of `Writer::resume`, `OpenBlock::replay_stage_row`,
+  without writing; rows that cannot be replayed are counted, and the writer quarantines them at its next start),
+  so it sees everything up to the last stage commit. `reader::latest` returns the latest sample of a series that
+  is valid or flagged without a scan: from the open block if it holds one, else at `series.last_ts`.
+- Read handle (M1b.12, `view.rs`): `StoreView` owns a read-only connection and answers catalogue, statistics,
+  latest-sample, raw-read and tiered queries through store functions, rebuilding the open block from the stage
+  rows on the first read. Callers outside perfy-store (the console host's `query` commands, later the query pool)
+  use it instead of a connection: perfy-store does not re-export `rusqlite::Connection`, so SQLite stays an
+  implementation detail of the store and the collector needs no `rusqlite` dependency. The collector's pipe
+  requests open their views with `StoreView::open_shared` (V5.11, `shared_open.rs`): one copy of the open block
+  for every request, brought up to date inside each request's read transaction with the stage rows committed
+  since the previous one, and equal to a rebuild of that snapshot ([../dev/overhead.md](../dev/overhead.md#45-queries)).
+- Process queries (M1b.23, `proc_query.rs`): `read_procs` returns the stored process ticks of `[from, to)` from
+  the sealed blobs (blocks starting up to one day before `from`) and the open block, with the corrupt blobs met
+  (a blob that decodes to other tick or row counts than its row's `tick_count` and `row_count` is corrupt too, as
+  is a tick blob of a series read whose ticks differ from its `tick_count`, T4-F06);
+  `instances` resolves instance ids to PID, CreateTime, image name, parent and span; `top` sums the rows of each
+  image over the range (instances, rows, CPU time, largest private bytes, I/O bytes) with the totals of every
+  process including the "other" buckets (the base of shares), ordered by CPU, memory or I/O, ties by name, at most
+  100 images. `StoreView::top_processes` and `StoreView::read_procs` expose them. Tested against a naive
+  aggregation across a seal and the open block, and the view against the writer's own answers.
+- `QuerySeries{ids ≤ 64, from, to, px ≤ 8192}` returns, per pixel column, first, min, max and last (M4; returned as f32
+  on the wire, sparse columns, as fixed by the wire codec, [ipc.md](ipc.md) §6.4), plus the tier used and the gaps
+  ([ipc.md](ipc.md) §6.3).
+- M4 (Jugel et al., PVLDB 7(10), 2014) gives pixel-exact line charts that never hide spikes; it is implemented
+  in-house. LTTB is used only for thumbnails *(research)*. Implementation (M1b.1, `m4.rs`): `[from, to)` is split
+  into `px` equal columns (1 ≤ `px` ≤ 8192); an item at `ts` falls in column `floor((ts - from) · px / (to - from))`,
+  computed in 128-bit integers; items arrive in time order; columns without a value are left out. A raw sample is
+  an item with four equal values; a rollup bucket is an item with its min, max and mean (as first and last).
+  Tested against a naive per-column scan. Each column also has the mean of its samples (UIR-D16 option (i), for
+  `QuerySeriesMeans` of wire v3): a raw sample weighs one, a rollup bucket its sample count, clamped to the
+  column's min and max. It also counts its samples with the same weights, and the query result carries the
+  series' sampling period (POWER-COVERAGE, for `QuerySeriesCoverage` of wire v6): a rollup bucket with one valid
+  sample is no gap, so the time a column's data covers is its count times the period, on every tier. Old buckets
+  need no migration: every stored rollup row holds its count (§10).
+- Tested properties: per column min ≤ first, last ≤ max; global extremes kept; at most `px` columns; envelopes from a
+  coarser tier contain those from a finer tier; no hole or duplicate at the seam between live ring and store; results
+  equal direct store reads.
+- The query pool has 4 threads at above-normal priority (STRESS-Q: below normal, every query timed out under a full-load
+  stress test); when a query times out, the statements of its views are interrupted (`perfy_store::interrupt`,
+  T3-F01, 2026-10-12; repeated for at most 250 ms until the job ends), and the long readers check the interrupt at
+  the head of each series, sealed block and day, so a job also stops between statements (R2-F03).
+
+## 12. Exports
+
+- Formats: CSV in invariant culture ('.' as decimal separator, ',' as field separator, ISO-8601 UTC timestamps with
+  `Z`, header `name [unit]`) whatever the user's format profile (the user's decimal and list separators are both ',');
+  replay traces (wire-encoded frames, `perfy export --trace --from --to`).
+- Flow: the collector streams the data over the UI pipe (`ExportCsv`, `ExportTrace`); the client (`perfy export` or the
+  UI) writes the file in its own security context. The collector never opens a client-supplied path.
+- Redacted by default (serial numbers, UUIDs, MAC addresses, user names in paths, SIDs); `--no-redact` turns redaction
+  off.
+- Sanitizing (fuzzed module): CSV text cells are quoted, `"` is doubled, and cells starting with `=`, `+`, `-`, `@`, TAB,
+  CR or LF are prefixed (OWASP); numeric cells are left untouched.
+- Test traces come from real runs, scrubbed, at most 1 MB each, in `tests/fixtures/traces/` with a README (origin, date,
+  scenario, machine profile).
+- Parquet export is backlog B4.
+- M10.2 status: `perfy export --from <utc> --to <utc> [--metric <name>|<prefix>.*]... [--out <file>] [--no-redact]`
+  (`perfy::cli::export`) writes CSV from the existing `QuerySeries` request (one column per second, raw tier only,
+  windows of at most one day, chunks of 3 600 s and 16 series), so the server side is unchanged: `ExportCsv` and
+  `ExportTrace` are not implemented, nor is `--trace`. The CSV is long-form, one row per sample
+  (`utc,metric,entity,source,unit,value,text`), instead of a `name [unit]` column per series, because series of
+  different periods and many entities do not share rows; `text` names the codes of the `label.*` series. Entities
+  never carry identifiers (a disk by model, a GPU by vendor and device id, an interface by the first group of its
+  GUID) and pass through the report redaction unless `--no-redact`; text cells get the OWASP prefix. Values cross
+  the pipe as `f32`: about 7 significant digits, and a tag bitset with bits 24 places apart loses its low bits
+  (marked `+?`).
+  Tests: `crates/perfy/tests/export.rs` (a console host replays F2; the exported PPT, label names, disk entities,
+  order and the refusal to replace a file) and unit tests in the module.
+
+## 13. M2c: lossless capture, format benchmark and freeze
+
+- Timing: about 7 days, alongside M3.
+- Capture: the console host with `--lossless` collects the native series without quantisation (f64 values, bit-exact
+  round trip), so finer resolutions can still be evaluated afterwards. The data directory is under the gitignored
+  `target\captures\`. Open point (M2a.44): `--record <trace>` already writes the assembled frames as f64 values and
+  their process rows to a trace file ([architecture.md](architecture.md) §5), which replays into a store of any
+  resolution; M2c decides whether it replaces `--lossless` (a 1 Hz native trace of this machine is about 5 KB/s).
+  Decided at M2c.8: `--lossless` is that recording, made fit for a week. The store keeps its resolutions (the
+  capture also shows what they cost) and the trace keeps the f64 values and every process row before the store's
+  IDLE thinning, so `bench-format` replays the traces into stores of each resolution, seal span and process
+  cadence. The trace rotates every 256 MB, is flushed every 10 s, and the run is bounded by `--until`,
+  `--lossless-max-gb` and `--min-free-gb` ([architecture.md](architecture.md) §5). A trace header holds the series
+  registered at the start of each run; series registered later in a run (a device added) are left out and
+  counted.
+- Runner: a per-user logon scheduled task created with the user's approval, with the settings planned for the agent
+  task: ExecutionTimeLimit PT0S (the default 72 h would stop it), Priority 4 (the default 7 means below-normal CPU, I/O
+  and memory priority), MultipleInstancesPolicy Parallel, battery stop and start flags false, RestartOnFailure PT1M ×
+  999. It resumes after reboots with gap markers.
+  As built (M2c.9, `scripts/dev/capture-task.ps1`, run by the user, non-elevated): principal and logon trigger by
+  the user's SID, InteractiveToken (only while the user is logged on, never elevated, no stored password); triggers
+  at logon (30 s delay, repeated every 5 min while logged on) and 30 s after each resume (System log,
+  Microsoft-Windows-Power-Troubleshooter event 1), both ending at the capture's end time; MultipleInstancesPolicy
+  IgnoreNew instead of Parallel (the agent runs one instance per session; the capture is one host per data
+  directory, and the repeated trigger must not start a second one; the host's `perfy.lock` refuses it anyway); the
+  other settings as above. It runs a copy of a gated release build under
+  `%LOCALAPPDATA%\Perfy\capture\bin\perfy-collector-<first 12 hex of its SHA-256>.exe`, checked against the audited hash
+  before and after the copy: `target\` is rebuilt by every cargo run (a capture binary must not change under a
+  week-long run, and a running image blocks the build). The data directory is `%LOCALAPPDATA%\Perfy\capture\data`
+  instead of `target\captures\`: outside the repository (never committed), and not removed by `cargo clean` or a
+  worktree removal. A second task shows a toast (`scripts/dev/notify.ps1`) 2 min after the end time.
+- Run record: `docs/dev/runs/<id>.md` (command, start UTC, ETA, end criteria, stop procedure); the ETA is stated in the
+  conversation, and a Windows notification is sent at the end (`scripts/dev/notify.ps1`).
+- Benchmark `bench-format`, over resolution × seal span (1, 2, 4 h) × day compaction × IDLE process cadence: bytes per
+  sample, MB per day, one-year projection, encode and decode time, open-block RAM, compared with the §9 targets. pco 1.x
+  is measured in a scratch crate outside the workspace (§8).
+  Implementation (M2c.13): `cargo xtask bench-format [--from-capture [--include-newest]] [<trace or folder>...]`
+  runs the `perfy-store` example `bench_format` optimized. It replays the traces in name order through the real
+  writer (`bench_replay`: the collector's registration, `accept_with_processes`, `seal_due` every 60 s of tick
+  time, then the daily job) into one scratch store per configuration under `target\bench-format\`: the
+  resolution table, every LSB divided by 10, and every process section kept. Sections recorded without a keep
+  hint get the analytics idle gate's verdict, computed as the collector computes it. `format_stats` decodes every
+  sealed blob and reports bytes per sample by value codec and by series class (the rows of the §9 table), the
+  4 h-block and day-block sizes (day compaction), MB per 24 h of covered time, the one-year projection against
+  the targets, and the write and decode times. Not covered: the classifier's label series (not in a trace),
+  seal spans of 1 and 2 h (day compaction leaves only the current day in seal blocks), open-block RAM and pco.
+- Freeze v1: `docs/dev/storage-format.md`, golden v1 fixtures, `user_version = 1`, and `migrate` (decode v0, re-encode
+  v1, values within resolution), so data collected during M3-M5 is kept.
+  Implementation of `migrate` before the freeze (M2c.19, `perfy_store::migrate`, `perfy-collector migrate
+  --data-dir <dir> [--dry-run]`): the version checks (another application id, a newer `user_version`, or an
+  older one without a step in `SCHEMA_STEPS` is refused and nothing changes; the list is empty until the freeze
+  adds the step from v0 to v1) and the blob rewrite: every stage row, raw chunk and ticks blob, rollup, process
+  block and session summary older than the version this build writes is decoded and written again at the
+  current version, with the same values, in transactions of 256 rows; current blobs stay as they are, so a
+  second run changes nothing. A row whose blob does not decode (a failed CRC, bit rot) is moved to quarantine
+  with the reason `migration: ...` and a `Quarantine` event, and the rewrite goes on (T4-F02); a session summary,
+  which has no quarantine origin, is left as it is and listed by id; the plan (`--dry-run`) decodes the older
+  summaries and counts those apart (`Plan::undecodable`), so a plan after such a migration is a no-op (track S
+  follow-up 5); a blob newer than this build is listed as such, not as work to do. A blob whose version is newer than this build
+  writes stops the migration before any write of its batch and is not quarantined (a later build wrote it).
+  The command holds the data directory's lock file `perfy.lock`, which every host,
+  the installed service included, holds while it runs: the command refuses while the service runs (R2-F02).
+  Tested on every blob golden (each older version moves to the current one with the same decoded values, a
+  current one is left as it is) and on a store holding older blobs.
+  Automatic migration at start (T4-F01, R2-F02, freeze branch): a host (console host or service) whose store has
+  an older schema version with a step runs only the schema steps (`migrate::migrate_schema`, one short
+  transaction each) after it takes `perfy.lock` and before `Writer::resume`, logs them, and refuses to start only
+  if a step fails; any other state is left to `db::open`. The blob rewrite does not hold the start: every build
+  decodes every older blob version, so the writer rewrites the older blobs later, in its maintenance passes
+  (`Writer::continue_rewrite`, every 60 s), at most `JobPolicy::rewrite_budget` per pass (4 096 rows or 200 ms,
+  plus the decode of one row), and not while the disk is full; a STOP is read between passes. When a pass reaches
+  the end of every table it sets the `job_state` mark `migrate/blob_versions` to this build's blob versions, so
+  later starts do not scan again; until then each committed batch saves its position (`migrate/rewrite_target`
+  and `migrate/rewrite_at/<table>.<column>`, removed at the end), so a restart goes on from there instead of the
+  first row (freeze review I2); an error (a blob newer than this build) ends the rewrite until the next start
+  and is reported as the writer's last error. A schema step that fails (R2-F05: disk full during the step, a v0
+  file whose objects differ) stops the start as before, now with the stable code `store-migrate-failed` in the
+  collector log and the event log, and an exit of cause `migrate` in `host-exits.txt`; `doctor` lists it and
+  reports it as a problem while the store does not open. The host does not stay up degraded for it (it has no
+  store to serve). An upgraded service therefore starts and serves on its v0 store
+  without a separate `migrate` step or an MSI custom action. Measured on a copy of the M2c capture store
+  (125 MB, 1 548 older rows, release build, 2026-10-13): the start's schema step took 0.02 s and the host served
+  0.1 s after reading its configuration, where the full `migrate` takes 4.4 to 4.6 s; the maintenance passes then
+  rewrote the stage rows and 7 of the 28 version-0 process blocks in their first 3 passes (130 s), each pass
+  within the 200 ms budget plus one block. `perfy-collector migrate` still runs the whole rewrite at once.
+  Tested: `host::fault_tests::os_a_host_started_on_an_older_store_migrates_it_and_serves`,
+  `os_a_host_serves_an_older_store_before_its_blobs_are_rewritten`, `migrate::tests::the_writer_rewrites_older_blobs_within_its_budget_per_pass`,
+  `a_maintenance_pass_rewrites_older_blobs`.
+- Store file name (FZ-6, DEC-133): the frozen v1 store is `perfy.db` (`datadir::DB_FILE`); the development store
+  was `perfy.v0.db` (`datadir::LEGACY_DB_FILE`). While it holds the data directory's `perfy.lock`, the host (before
+  the schema step above) and `perfy-collector migrate` move an existing store: when `perfy.db` is absent and
+  `perfy.v0.db` exists, `perfy_store::db::checkpoint_truncate` folds the log into the main file (`-wal` and
+  `-shm` disappear when the connection closes), then one rename gives it the new name (a stray `-wal` or `-shm`
+  follows it); a `perfy.db-wal` or `perfy.db-shm` without `perfy.db` refuses the move, since SQLite would apply
+  it to the moved file. When both files exist the host opens `perfy.db`, logs a warning that `perfy.v0.db` was
+  left in place, and never reads or deletes the old file. A move that fails (typically another program holds
+  `perfy.v0.db` open) stops the start with the stable code `store-rename-failed` (collector log, event log,
+  exit of cause `rename`, `migrate` before H4-02); the store stays whole under its old name and the next start
+  tries again. `migrate --dry-run` says the rename would happen and plans on the old file. Queries (`query`,
+  `doctor`, `diagnostics`) read `perfy.db` only: while only `perfy.v0.db` exists they say that the store still
+  has its old name and that the next start renames it (`datadir::missing_store`, H4-01), and `doctor` reports a
+  recorded `rename` exit as the `store-rename-failed` problem with its time (H4-02). Tested: `datadir::tests`
+  (move, log in the file, both files, stray log, foreign file, the old name in `query`, `diagnostics` and `doctor`),
+  `host::fault_tests::os_a_host_started_on_the_v0_file_name_renames_it_migrates_it_and_serves`,
+  `os_a_host_with_both_store_files_uses_perfy_db_and_leaves_the_old_one`,
+  `os_a_failed_rename_refuses_the_start_and_leaves_the_store_usable`, `migrate_cmd::tests` (rename, dry run, both).
+- Vendor series (M4, M9) are benchmarked after their milestones; the codec byte allows a later codec.
+- Captures and scenario databases stay in gitignored folders; only aggregated results are committed (V8).
+
+## 14. Robustness and verification
+
+- Failpoints: feature `failpoints`, never present in release builds, armed by `PERFY_FAILPOINT=<name>`. Points: before
+  and after each stage commit; between the seal insert and the stage delete (which must be one transaction);
+  mid-rollup; mid-retention; mid-migration. The parent test checks `integrity_check`, that every acknowledged sample is
+  read exactly once, and that a restart is idempotent.
+- Ack-based kill test: after each commit the child writer prints the timestamp of its last committed sample; the parent
+  kills it at seeded random times (the seed is printed and `PERFY_TEST_SEED` replays it), waits for the process to exit
+  (`TerminateProcess` is asynchronous), reopens the database and checks that the data reaches the last acknowledged
+  sample. 200 iterations run in the `slow` tier; the crash harness of M1a also kills at 1,000 random points (20 in the
+  default profile) and checks that stage and chunk ranges never overlap. A process kill leaves the OS file cache
+  intact, so these tests cover the process-crash bound only.
+- Implementation (M1a.19): `perfy-store/src/failpoint.rs`. The points exist in the crate's own test binary and
+  with the cargo feature `failpoints`, which is a compile error without `debug_assertions`; elsewhere `hit` is an
+  empty inline function. `PERFY_FAILPOINT=<name>[@<n>]` exits the process with code 86 at the n-th hit (no
+  destructors, the database is not closed). Points: `stage.before_commit`, `stage.after_commit`,
+  `seal.before_delete` (inside the seal transaction), `seal.after_commit`; `rollup.after_batch` and
+  `retention.before_commit` (M1b.3); `compact.before_commit` and `vacuum.after_step` (M1b.4);
+  `proc_day.before_commit` (M1b.21); `label_rollup.before_commit` (M6b); `migrate.before_commit` (M2c.19, in each rewrite transaction; registered and crash-tested since BC-660); `relabel.before_commit` (RELABEL, in each relabelled block's transaction; crash-tested by `relabel::tests`). The job test
+  (`jobs::tests::a_crash_in_the_daily_job_resumes_exactly`) stops a child running the daily job at two random hits
+  of each job point and checks `integrity_check`, that the next run rolls up exactly the remaining series-days, and
+  that the end state, process blobs, instances and aggregates included, equals an uninterrupted run's (its fixture
+  carries process rows since M1b.21). The child of the kill and failpoint tests is the test binary itself, re-invoked on
+  `recovery_tests::recovery_child`; it continues a fixed timeline (1 s steps, jumps of 1-6 h so blocks seal often,
+  two groups) through the writer thread and prints `ACK <clock>` after each acknowledged flush. Checks after every
+  run: `integrity_check`, stored ticks of each group are exactly a prefix of the timeline reaching every
+  acknowledged tick, values equal the timeline's, a second restart gives the same data. Since M1b.20 every frame of
+  the first group carries a process section (three instances restarting every 90 min, two of them children of the
+  first): every stored tick of that group has exactly the timeline's rows, the stored instances are exactly those
+  the rows name, with `first_ts` and `last_ts` at their first and last stored row and the parent of the rule
+  (dropping the process rows from the stage blob makes both tests fail; checked once). Default profile: 20 kills
+  and each failpoint once; `slow_kill_harness_200_iterations`: 200 kills. Breaking the replay filter or
+  acknowledging before the commit makes these tests fail (checked once, not committed).
+- Disk full: simulated with `PRAGMA max_page_count`; sampling continues in memory, a gap and an event are recorded,
+  writing resumes when the limit is raised.
+- Corrupt database or page: the file is moved to quarantine, a fresh database is created, and an event is recorded.
+- Corrupt rows (M1a.20): at startup, a stage row that fails to decode, or names a series or group the catalogue
+  does not have, or does not follow the open block, is moved to the `quarantine` table (one transaction with a
+  `Quarantine` event, kind 3) and replay continues. The raw reader skips a sealed ticks or chunk row that fails to
+  decode (that block reads as a gap for the series) and reports it; `Writer::quarantine` moves such rows aside.
+- Installed service (V6): after a kill, the last committed sample is no earlier than the kill time − 5 s and
+  `quick_check` passes after the SCM restart; after a reboot, the last sample is at most 5 s before the shutdown event
+  in the System log; a sleep writes a gap marker.
+- Soak (M10, after a 24 h warm-up): private bytes grow by less than 5 MB per day, handle and thread counts stay flat,
+  the WAL stays ≤ 64 MB, database growth stays within ±30 % of the estimate and within the §9 targets, and the V5
+  overhead budget holds.
+- M1 done-when (V3): property tests; oracles comparing rollups, p95, histogram merges, SI scaling and wrap or reset
+  handling with naive implementations; crash matrix; disk full; quarantine; DST and clock jumps; pinned SQLite build;
+  benchmarks (chunk encode and decode, stage commit latency, 4 h, 1-day and 30-day queries) recorded in
+  [../dev/PROGRESS.md](../dev/PROGRESS.md). Implementation (M1b.7, `bench_tests.rs`): `slow_bench_*` tests time
+  each operation over repeated runs with `std::time::Instant` and print the median and p95 (no thresholds):
+  chunk encode and decode (4 h and 1 day of a ±3 LSB walk), a stage commit of 900 series × 5 s, queries of 4 h and
+  1 day (raw) and 30 days (L1) at 1920 columns, the rollup of one series-day, the compaction of one group-day of 50
+  series and the daily job. Run optimized: `cargo nextest run -p perfy-store --profile slow --cargo-profile release
+  --no-capture -E 'test(/slow_bench/)'`.

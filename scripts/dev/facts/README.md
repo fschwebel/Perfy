@@ -1,0 +1,263 @@
+# Fact fetchers (DEC-113)
+
+OEM system BIOS facts (Dell, HP, Lenovo) and retail board facts (ASUS, MSI, Colorful, Maxsun, Supermicro, EVGA,
+NZXT; Gigabyte through an assisted session); see the parts below.
+
+## OEM system BIOS fact fetchers
+
+Developer tools that read the official Dell, HP and Lenovo update catalogs and write one TSV per vendor
+(`vendor`, `key`, `model`, `bios_version`, `bios_date`, `source_url`), the input of `cargo xtask facts`, which
+builds `crates/perfy-analyze/data/oem.tsv` (DEC-113). They never run in Perfy itself, which has no network access.
+
+Status: 2026-10-06, Dell (610), HP (322) and Lenovo (1000) rows built; the Dell and Lenovo catalogs are fetched with
+the robots.txt override the user approved (DEC-113, see below). Gigabyte boards: assisted browser session written
+and tested on local fixtures, not yet run against the site (see "Gigabyte (assisted session)").
+
+### Use
+
+PowerShell 7, non-elevated, from the repository root. Output, cache and logs go to `-OutDir`, by default
+`target\facts\oem\<vendor>\` (gitignored): `raw\` (the downloaded catalogs, reused on the next run),
+`<vendor>.tsv` and `progress.txt`.
+
+| Script | Source | Refresh | Rebuild from the cache |
+|---|---|---|---|
+| `fetch-hp.ps1` | `hpia.hpcloud.hp.com/ref/platformList.cab` (Authenticode, signer `CN=HP Inc.`), `ftp.hp.com/pub/pcbios/<ID>/<ID>.xml`, signed HPIA reference CABs as fallback | `-Refresh` (about 11 minutes) | no switch |
+| `fetch-lenovo.ps1` | `download.lenovo.com/cdrt/td/catalogv2.xml` (enveloped XML signature, `CN=Lenovo, O=Lenovo`, chain built against the Windows store) | `-Refresh -OverrideRobotsTxt` | no switch |
+| `fetch-dell.ps1` | `downloads.dell.com/catalog/CatalogPC.cab` (Authenticode, signer containing `Dell`) | `-RobotsOverride` | `-Offline` |
+
+Each script waits at least one second between requests, sends a generic User-Agent and no cookies, stops on
+HTTP 403 or 429, verifies the catalog signature before reading it, expands CABs with System32 `expand.exe` and
+parses XML with DTDs prohibited and no resolver.
+
+### robots.txt
+
+`downloads.dell.com` and `download.lenovo.com` publish `Disallow: /` for every user agent, which covers both
+catalogs. `fetch-dell.ps1` and `fetch-lenovo.ps1 -Refresh` therefore stop unless the override switch is given; the
+override is the user's decision, not an agent's. The user approved it on 2026-10-06 (DEC-113) for exactly these
+two files, the signed catalogs the vendors' own update tools download: one request each, at most once per release
+refresh, with a generic User-Agent, the signature checked and the hash recorded; nothing else on those hosts is
+fetched. The first Lenovo download happened on 2026-10-06 before robots.txt had been read; the user confirmed it
+afterwards. `hpia.hpcloud.hp.com` and `ftp.hp.com` publish no robots.txt.
+
+### Scope and keys
+
+Systems released from 2020 on. The catalogs carry no launch date, so each script uses a documented heuristic,
+described in its header: Dell keeps a system ID whose earliest listed BIOS is from 2020 on; HP keeps a platform
+whose oldest listed Windows build is 17763 or later (or whose ID is 0x8700 or above) and whose earliest listed BIOS
+is from 2019-10-01 on; Lenovo keeps a model whose earliest SCCM driver pack is from 2020 on and that lists no
+Windows 10 pack for 1803 or earlier. A few late-2019 models pass.
+
+| Vendor | Key | Inventory key |
+|---|---|---|
+| Dell | system ID, 4 hexadecimal digits | `system.sku` (SMBIOS type 1 SKU) |
+| HP | platform ID, 4 hexadecimal digits | `board.product` (SMBIOS type 2 product) |
+| Lenovo | machine type, 4 characters | first 4 characters of `system.product` (SMBIOS type 1 product name) |
+
+Lenovo machine types that the catalog lists under two models with different BIOS images get `-` as BIOS
+version, date and URL: no single release applies to them.
+
+### Tests
+
+`scripts\dev\tests\OemFetchers.Tests.ps1` runs `fetch-dell.ps1` on a local catalog fixture (`-CatalogXml`), with
+no network access, in Windows PowerShell 5.1 and PowerShell 7 as part of `cargo xtask check`.
+
+## Gigabyte (assisted session)
+
+`www.gigabyte.com` answers HTTP 403 to scripted clients, so the Gigabyte board facts (DEC-113: board models released from
+2020 on, for AM4 with A520, B550, X570 and X570S, AM5, LGA1200, LGA1700, LGA1851) are read in an assisted browser session that the user watches.
+
+Sanction, as stated by the user on 2026-10-06: the user states that this access is sanctioned,
+and chose the assisted browser session with the limits below. The limits are part of that decision; a change to
+any of them is the user's decision, not an agent's.
+
+### Limits (enforced by `gigabyte-assisted/crawl.mjs`)
+
+- Plain, headed automation with `playwright-core` 1.63.0 of the user's installed Google Chrome (`channel:
+  'chrome'`, `headless: false`, no option to change either), with a persistent profile in the gitignored
+  `target\facts\gigabyte\profile\`. No stealth plugin; no fingerprint, User-Agent, navigator or WebGL change; no
+  hiding of the automation flags; no proxy; no CAPTCHA-solving service. The user passes any challenge in the window.
+- Interactive only: it refuses to start when standard input or output is not a console (pipe, redirect), when a
+  CI or build variable is set (`CI`, `GITHUB_ACTIONS`, `TF_BUILD`, `BUILD_ID` and others) or when the process is
+  elevated. It prints what it will do and waits for Enter before opening Chrome.
+- It pauses (waits for Enter; `q` then Enter stops) only on a page that looks like a challenge or an error (HTTP
+  status 400 or above, a denial or challenge title or text, a nearly empty page, a page outside the origin) or
+  that shows no data. After Enter it reads the window again. It stops after 3 consecutive pages that stay blocked
+  or show no data.
+- List pagination is walked by the tool, page by page, under the same pacing, origin guard, cache, page cap and
+  block detection: the next page is the one the page's own links name (`rel=next`, a Next label or arrow, the next
+  page number), else `<list url>&page=<n+1>`. A list ends at a later page that answers HTTP 404 or 410 or has no
+  board link (no pause), at a page that repeats the previous page's boards, or after 30 pages. The log prints, per
+  list, the pages read, the in-scope boards and why it ended.
+- `https://www.gigabyte.com` only (scheme, host and port compared exactly; no option changes it): off-origin links
+  on list pages are never followed, and any document request of the session's tab that leaves the origin, redirects
+  included, is failed by the browser before it is sent (CDP `Fetch`, documents only). New tabs or windows are
+  closed. Subresources of the pages (images, scripts, challenge frames) load as in any browser.
+- At most one page navigation per second plus a random 0-500 ms; at most 150 pages per run by default
+  (`--max-pages`, at most 400).
+- `--collect-lists` mode: the tool navigates nowhere. The user opens each chipset-group list page in the window;
+  on Enter the tool reads the window and records its address only when it is
+  `https://www.gigabyte.com/Motherboard/All-Series?fid=<n>[,<n>...]` and does not look blocked (anything else is
+  refused; a `page` parameter is dropped, so page 1 is recorded), with the socket and chipsets the user confirms or
+  types (only in-scope chipsets of that socket are accepted). The same origin guard applies to the user's
+  navigations in that tab.
+- Resumable cache: each page is saved as rendered HTML in `target\facts\gigabyte\raw\{list,spec,bios}\` with a
+  `.meta.json` sidecar (final URL, UTC time, and on BIOS pages only the JSON responses of the page itself that hold
+  BIOS releases); a cached page is never fetched again. List pages are `all-series-fid-<n>-<n>-p<page>`; a list
+  read to its end gets a `.done.json` marker and is not read again, and a list stopped earlier (page cap, block,
+  `q`) continues at its first uncached page. Pages that stay blocked are not saved. Log:
+  `target\facts\gigabyte\crawl.log` (UTC, event, origin and path only).
+
+### Navigation
+
+Gigabyte groups its board lists by chipset ("By AMD Series": AMD X870E / X870, AMD B850 / B840, AMD X670 / B650,
+...; "By Intel Series"), each at `/Motherboard/All-Series?fid=<n>,<n>` (the fid values are the site's chipset
+filters; the guessed per-socket URLs such as `/Motherboard/AM4` were 404). `gigabyte-assisted/targets.json` lists
+these pages as `{url, socket, chipsets}`, several per socket; it is seeded with AMD X870E / X870
+(`All-Series?fid=3065,3066`) and filled by `--collect-lists`. Scope: board models released from 2020 on, so AM4
+A520, B550, X570 and X570S (B450, X470 and older are out), every AM5, LGA1200, LGA1700 and LGA1851 chipset. In collect mode the socket and chipsets are proposed from
+the page's in-scope board links (`B650M-...` is a B650 board) and the user confirms with Enter or types them.
+
+The crawl reads every page of every recorded list (see Limits), keeps the boards whose slug starts with one of that page's chipsets,
+and visits a board listed on several pages once. For each board it reads `/Motherboard/<slug>/sp` (memory type,
+slot count, maximum memory) and `/Motherboard/<slug>/support#support-dl-bios` (BIOS releases; if the table is
+missing it clicks the "BIOS" tab once, then pauses).
+
+### Run steps (the user, in a normal non-administrator console)
+
+1. Once, and after each change of `package-lock.json`: `cd scripts\dev\facts\gigabyte-assisted`, then
+   `npm ci --ignore-scripts`.
+2. `node crawl.mjs --collect-lists`, then Enter: Chrome opens on an empty tab. Type
+   `https://www.gigabyte.com/Motherboard/All-Series?fid=3065,3066` in its address bar (other sites are refused in
+   that tab). For each chipset group under Motherboard, "By AMD Series" and "By Intel Series": open the group's
+   list in the window, press Enter in the console, then press Enter again to accept the proposed socket and
+   chipsets, or type them (`AM4 B550 A520`, `LGA1700 Z790 B760`), or `s` to skip an out-of-scope group (such as
+   one with B450 or X470 boards only). Type `d` then Enter when every group is recorded; targets.json is saved after each one.
+3. `node crawl.mjs` (or `node crawl.mjs --max-pages 400`). Read the plan it prints, press Enter.
+4. Chrome opens; the tool pages through each list itself. At each pause, look at the window: pass a challenge or
+   open the BIOS tab, then press Enter in the console. Type `q` then Enter to stop at any pause;
+   Ctrl+C also closes Chrome.
+5. Repeat step 3 until the log ends with "nothing left within the targets"; each run continues where the cache
+   stops. Exit code 4 means the session stopped on 3 consecutive blocked or empty pages: wait before the next run.
+6. `node crawl.mjs --parse-only` (or `node parse.mjs`) rebuilds `target\facts\gigabyte\gigabyte.tsv` and
+   `parse-report.txt` from the cache without a browser. Pages the parser cannot read stay in the cache, so a parser
+   fix needs no new fetch.
+
+### Output
+
+`gigabyte.tsv`, tab-separated, one row per board revision whose two pages are cached, sorted by socket, chipset
+and model, `-` for a fact that was not found (named in `parse-report.txt`):
+
+`vendor`, `model` (with the revision, `B650 AORUS ELITE AX (rev. 1.0)`), `smbios_product` (the model without the
+revision, as in SMBIOS type 2), `chipset`, `socket`, `memory_type` (`DDR4` or `DDR5`), `dimm_slots`,
+`max_memory_gib`, `bios_version`, `bios_date` (ISO; the newest release not marked beta) and `source_url` (the
+support page). `cargo xtask facts` reads it with the other vendors' TSVs (`-` = absent) and needs its as-of date:
+`target\facts\gigabyte\as_of.txt` (`yyyy-mm-dd`, the UTC date of the session) or `--as-of Gigabyte=<date>`.
+
+### Tests
+
+`npm test` in `gigabyte-assisted\` (Node test runner, about 60 s): the policy, the targets format and scope, the HTML
+parser and the extractors on synthetic fixtures (`test\fixtures\site\`), the offline parser command, and the crawl
+loop in the installed Chrome (headless, opened by the test itself) against a local site on `127.0.0.1` with a random
+port: list page, a list paginated over 3 pages (rel=next, page number, then page=4 answering 404), a page that
+repeats the previous one, a list resumed after the page cap without refetching, BIOS table with a newer beta row,
+BIOS list rendered from JSON the page loaded, out-of-scope and off-origin links, an off-origin redirect, a board
+listed on two list pages, list collection with simulated input (inferred, confirmed, typed and out-of-scope
+answers, a page-2 address recorded as page 1, a non-list page, an off-origin navigation), a denial page that
+pauses and is accepted once passed, 3 consecutive denials that stop the session, the page cap, the cache, the
+pacing and the refusal of a piped run. No test reaches `www.gigabyte.com`. The
+tests are not part of `cargo xtask check`.
+
+## Retail board fact fetchers
+
+One script per board vendor writes a TSV (`vendor`, `model`, `smbios_product`, `chipset`, `socket`, `memory_type`,
+`dimm_slots`, `max_memory_gib`, `bios_version`, `bios_date`, `source_url`; the newer fetchers add `smbios_verified`)
+and an `as_of.txt` (the UTC date the newest releases were observed), the input of `cargo xtask facts`, which builds
+`crates/perfy-analyze/data/boards.tsv` (DEC-113). Scope: retail desktop boards for AM4 (A520, B550, X570), AM5,
+LGA1200, LGA1700 and LGA1851, with the workstation, business and embedded chipsets of those sockets (W480, W480E,
+Q470, Q470E, W580, Q570, W680, Q670, Q670E, R680E, Q870, W880).
+
+`smbios_verified` is `yes` when `smbios_product` was read in the vendor's firmware or update tool and `no` for a
+naming convention, the model name or an empty product (`cargo xtask facts` then stores the model name). An unverified
+product is stored and matched only by an equal inventory `board.product`; its facts carry a caveat in Perfy.
+
+Status, 2026-10-06 (boards in `boards.tsv`; AM4 / AM5 / LGA1200 / LGA1700 / LGA1851; BIOS / slots / maximum):
+
+| Vendor | Script | Boards | Coverage | Product |
+|---|---|---|---|---|
+| ASUS | `fetch-asus.ps1` | 661 (70 / 176 / 122 / 228 / 65) | 99.4 % / 84.9 % / 84.3 % | verified convention |
+| MSI | `fetch-msi.ps1` | 348 (31 / 118 / 66 / 83 / 50) | 99.7 % / 61.8 % / 61.8 % | verified convention |
+| Colorful | `fetch-colorful.ps1` | 280 (16 / 45 / 67 / 126 / 26) | 99.3 % / 100 % / 100 % | unverified |
+| Maxsun | `fetch-maxsun.ps1` | 231 (13 / 36 / 38 / 107 / 37), from 262 rows | 82.3 % / 68.0 % / 51.5 % | 7 verified, the rest unverified |
+| Supermicro | `fetch-supermicro.ps1` | 38 (0 / 2 / 14 / 12 / 10), from 41 rows | 100 % / 100 % / 100 % | unverified |
+| EVGA | `fetch-evga.ps1` | 12 (2 / 0 / 6 / 4 / 0) | 100 % / 75.0 % / 75.0 % | 10 verified |
+| NZXT | `fetch-nzxt.ps1` | 11 (1 / 3 / 2 / 3 / 2) | 63.6 % / 100 % / 90.9 % | unverified (model name) |
+| Gigabyte | assisted session (above) | 0: not run yet | - | - |
+
+Blocked vendors, no fetcher:
+
+- Biostar: `www.biostar.com.tw` (except its robots.txt) and `www.biostar-usa.com` answer every request with a Cloudflare
+  managed challenge (HTTP 403, `Cf-Mitigated: challenge`) that needs JavaScript and cookies. Not circumvented; no
+  data.
+- ASRock: every host answers with an Imperva bot-protection challenge. Pending the user's sample pages to decide on
+  another route.
+- Gigabyte: `www.gigabyte.com` answers HTTP 403 to automated clients; read by the assisted session above.
+
+| Script | Source | Refresh | Rebuild from the cache |
+|---|---|---|---|
+| `fetch-asus.ps1` | `odinapi.asus.com` board list and tech specs (the APIs behind www.asus.com), `rog.asus.com` spec pages, `www.asus.com/support/webapi/ProductV2/GetPDBIOS` (the support page's BIOS list; `IsRelease=0` = beta, excluded) | `-Refresh` (board and BIOS lists re-fetched, spec pages kept; about 15 minutes) | `-ParseOnly` |
+| `fetch-msi.ps1` | `download-2.msi.com` only (www.msi.com answers HTTP 403): the release note and ROM entry in the first 4 KiB of each BIOS archive, and the user guides (text of the first 40 pages, with Git's `pdftotext`) | `-Refresh` (about 6 hours) | `-Phase parse` |
+| `fetch-colorful.ps1` | the JSON endpoints behind `www.colorfulgroup.com/en` and `www.colorful.cn` (`GetProductPageList`, `GetAttrbuteValue`, `GetProductDownload`), EN and CN merged; the BIOS archives sit behind a Referer check and are never fetched. Also writes `colorful-bios-history.tsv` (every release with its earliest date) | `-Refresh` (lists and downloads; specifications kept) | `-ParseOnly` |
+| `fetch-maxsun.ps1` | `www.maxsun.com.cn` download lists and pages (BIOS tables; GB18030) and product pages, the `www.maxsun.com` store catalogue (`products.json`) and product pages | `-Refresh` (lists and download pages; spec pages kept) | `-ParseOnly` |
+| `fetch-supermicro.ps1` | `www.supermicro.com` sitemap, product selector, product pages, BIOS download entries (build date in the file name) and the BIOS RSS feed (publication date of BIOS+BMC bundles) | `-Refresh` (lists and download entries; product pages kept) | `-ParseOnly` |
+| `fetch-nzxt.ps1` | `support.nzxt.com` help-center API (article search, Downloads and Specs articles), `nzxt.com` product pages | `-Refresh` (search and articles; product pages kept) | `-ParseOnly` |
+| `fetch-evga.ps1` | `www.evga.com` support `data.json`, the manual index and the `update.bat` of each newest BIOS package (the zip is not kept); memory from a fixed table taken from the manuals | `-Refresh` (data.json and manual index) | `-ParseOnly` |
+
+All fetch with PowerShell 7 (`-SkipHttpErrorCheck`); the offline rebuild also runs in Windows PowerShell 5.1. They
+run non-elevated, from the repository root. Output, cache and logs go to `-OutDir`, by default
+`target\facts\boards\<vendor>\` (gitignored). Each waits at least 1.1 s between requests, sends a generic
+User-Agent (`Mozilla/5.0 (Windows NT 10.0; Win64; x64)`; Supermicro `Mozilla/5.0 (compatible; facts-fetcher/1.0)`,
+since its CDN answered 403 to the other on 2026-10-06), no cookies and no Referer, and stops on HTTP 403 or 429 (MSI:
+after one 120 s back-off); a re-run resumes from the cache. robots.txt (2026-10-06): www.asus.com allows every path
+used; `odinapi.asus.com`, `download-2.msi.com`, the Colorful hosts and `www.evga.com` publish none; the Maxsun and
+NZXT files disallow no path used; Supermicro's disallows `/wftp/`, `/wdl/`, `/wdlt/` and `/Bios/`, never fetched.
+
+Vendor conventions (what the inventory's `board.manufacturer` and `board.product` show; *unverified* = not read in
+SMBIOS):
+
+| Vendor | `board.manufacturer` | `board.product` | BIOS version and date |
+|---|---|---|---|
+| ASUS | `ASUSTeK COMPUTER INC.` | the model name, as the BIOS list writes it (`ROG CROSSHAIR X870E APEX`) | `1681`; the date is the support page's release date (later than the build date SMBIOS reports) |
+| MSI | `Micro-Star International Co., Ltd.` | `<model> (MS-xxxx)` (`MPG X870E CARBON WIFI (MS-7E49)`); one MS code can carry several boards, one per BIOS line (1.x, 2.x) | `1.A90`; the date is the ROM build date, as SMBIOS reports it; versions with one extra digit (1A91) are sub-releases (beta or hotfix), excluded |
+| Colorful | `COLORFUL` *(unverified)* | the official model string with its revision (`CVN B760M FROZEN WIFI V20`; V14 AMD, V20/V21 Intel) *(unverified)* | `1012`; the earliest date either site gives the release |
+| Maxsun | `MAXSUN` (read in an official BIOS image) | 7 products read in official BIOS images (`MS-Challenger B650M`, `MS-METERSTONE H610M 2.5G`, `SK-LCB B760M`, `MS-TZZ H510M`, ...); LGA1700, AM5 and LGA1851 boards outside the Milestone series: `MS-<model>` without the revision *(unverified convention)*; older boards: empty (they report pinyin codes), stored as the model name *(unverified)* | `B2.7G`; the BIOS table's date; versions with `&` or `+` (`E1.2G&A9`) are dropped by `cargo xtask facts` |
+| Supermicro | `Supermicro` *(unverified)* | the board model without `MBD-` and `-O`/`-B` (`X13SAE-F`) *(unverified)* | `5.3`; the build date in the file name, or the RSS publication date of a BIOS+BMC bundle |
+| EVGA | `EVGA` *(unverified: update.bat checks no manufacturer)* | the `MB_Model` string EVGA's update.bat passes to its board check before flashing (`Z690 DARK KINGPIN`); the X570 boards: empty (their packages were not read) | `2.13`; the date of data.json |
+| NZXT | `NZXT` *(unverified; the boards are built by ASRock)* | empty: stored as the model name (`N7 B550`) *(unverified)* | listed as `3.90`; the firmware shows `P3.90` (ASRock Instant Flash naming, per NZXT's articles), which Perfy ignores when comparing; the article's build date |
+
+Tests, with no network access, in both shells as part of `cargo xtask check`: `scripts\dev\tests\BoardFetchers.Tests.ps1`
+rebuilds the ASUS and MSI TSVs from cache fixtures (beta and sub-release exclusion, ROM date, two boards on one MS
+code); `ColorfulFetcher`, `MaxsunFetcher`, `SupermicroFetcher`, `NzxtFetcher` and `EvgaFetcher.Tests.ps1` rebuild
+each vendor's TSV from a small synthetic cache (beta exclusion, newest release, the product rule and
+`smbios_verified`, `as_of.txt`).
+
+Known gaps (2026-10-06): ASUS states no slot count or maximum memory for about 100 older boards; MSI user guides
+were found for about 62 % of the rows; MSI release notes carry typos copied as published (`MEG X670 ACE` for the
+X670E board, `MAG Z490 TOMAHAWKI`), which Perfy's match by MS code and BIOS line tolerates for the BIOS fact.
+Colorful's 3 X570 boards are outside its script's scope (not fetched yet). Maxsun: 22 boards are only on the store
+(no BIOS), revisions sharing one product are merged and lose a differing BIOS release (262 rows, 231 boards), and
+`maxsun-notes.tsv` lists the boards without a spec page or a parsable memory spec. Supermicro: 3 boards without a
+chipset (SoC, or none stated) are dropped. NZXT: 4 articles give no build date, so no BIOS fact. EVGA: the X570
+boards have no memory facts or product yet.
+
+Refresh, then rebuild the committed file:
+
+```
+pwsh -NoProfile -File scripts\dev\facts\fetch-asus.ps1 -Refresh
+pwsh -NoProfile -File scripts\dev\facts\fetch-msi.ps1 -Refresh
+pwsh -NoProfile -File scripts\dev\facts\fetch-colorful.ps1 -Refresh
+pwsh -NoProfile -File scripts\dev\facts\fetch-maxsun.ps1 -Refresh
+pwsh -NoProfile -File scripts\dev\facts\fetch-supermicro.ps1 -Refresh
+pwsh -NoProfile -File scripts\dev\facts\fetch-nzxt.ps1 -Refresh
+pwsh -NoProfile -File scripts\dev\facts\fetch-evga.ps1 -Refresh
+cargo xtask facts
+```

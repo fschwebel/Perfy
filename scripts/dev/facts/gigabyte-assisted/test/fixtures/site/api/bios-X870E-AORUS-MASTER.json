@@ -1,0 +1,5 @@
+{"data":{"biosList":[
+ {"Version":"F7a","ReleaseDate":"2025/05/02","IsBeta":true,"Description":"Update AMD AGESA 1.2.0.3e"},
+ {"Version":"F6","ReleaseDate":"2025/04/11","IsBeta":false,"Description":"Improve system stability"},
+ {"Version":"F5","ReleaseDate":"2025/02/27","IsBeta":false,"Description":"Update AMD AGESA 1.2.0.3"}
+]}}

@@ -1,0 +1,2269 @@
+//! Supervisor tests: the real loop, real helper processes (this test binary running the ignored test
+//! [`fake_helper`] in a job, with the helper mitigation set and the two pipes), and a scripted [`Machine`].
+
+use super::*;
+use crate::broker::settings::MemoryStore;
+use perfy_wire::broker::{COMMAND_LEN, RmField, RmSample};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Test timings: short waits so that restarts and timeouts happen within seconds.
+const FAST: Timings = Timings {
+    init_timeout: Duration::from_secs(20),
+    heartbeat: Duration::from_millis(1500),
+    stop_wait: Duration::from_secs(5),
+    recheck: Duration::from_millis(100),
+    config_retry: Duration::from_millis(300),
+    backoff_base: Duration::from_millis(50),
+    backoff_max: Duration::from_millis(200),
+    crash_loop_after: 3,
+    crash_loop_retry: Duration::from_millis(400),
+    stable_run: Duration::from_secs(60),
+    settle_interval: Duration::from_millis(50),
+    settle_cap: Duration::from_secs(2),
+    // RS-3: an hour, so that only the idle tests idle.
+    idle_after: Duration::from_secs(3600),
+    listener_check: Duration::from_millis(50),
+};
+
+#[derive(Default)]
+struct Script {
+    sdk_dir: Option<Result<Option<String>, String>>,
+    preflight: Option<Result<(), String>>,
+    /// Snapshots handed out in order; then empty ones.
+    snapshots: Vec<Snapshot>,
+    snapshots_taken: u32,
+    preflights: u32,
+    events: Vec<String>,
+    infos: Vec<String>,
+    store: MemoryStore,
+    /// The next writes of the disabled state that fail (OFF-EDGE: a mark the broker cannot write).
+    failing_writes: u32,
+    /// The writes of the disabled state tried.
+    writes: u32,
+}
+
+#[derive(Clone, Default)]
+struct FakeMachine(Arc<Mutex<Script>>);
+
+impl FakeMachine {
+    fn lock(&self) -> MutexGuard<'_, Script> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The store lives in the script; the trait hands out `&mut dyn DisabledStore`, so the fake keeps a store of
+/// its own that mirrors the script's after each call.
+struct Machined {
+    shared: FakeMachine,
+    store: SharedStore,
+}
+
+struct SharedStore(FakeMachine);
+
+impl DisabledStore for SharedStore {
+    fn disabled(&mut self) -> Result<Option<String>, String> {
+        self.0.lock().store.disabled()
+    }
+    fn disable(&mut self, why: &str) -> Result<(), String> {
+        let mut s = self.0.lock();
+        s.writes += 1;
+        if s.failing_writes > 0 {
+            s.failing_writes -= 1;
+            return Err("Access is denied. (os error 5)".to_owned());
+        }
+        s.store.disable(why)
+    }
+}
+
+impl Machine for Machined {
+    fn sdk_dir(&mut self) -> Result<Option<String>, String> {
+        self.shared
+            .lock()
+            .sdk_dir
+            .clone()
+            .unwrap_or(Ok(Some(r"C:\PerfyFakeSdk\bin".to_owned())))
+    }
+    fn preflight(&mut self) -> Result<(), String> {
+        let mut s = self.shared.lock();
+        s.preflights += 1;
+        s.preflight.clone().unwrap_or(Ok(()))
+    }
+    fn snapshot(&mut self) -> Snapshot {
+        let mut s = self.shared.lock();
+        s.snapshots_taken += 1;
+        if s.snapshots.is_empty() {
+            Snapshot::empty()
+        } else {
+            s.snapshots.remove(0)
+        }
+    }
+    fn store(&mut self) -> &mut dyn DisabledStore {
+        &mut self.store
+    }
+    fn error_event(&mut self, text: &str) {
+        self.shared.lock().events.push(text.to_owned());
+    }
+    fn info_event(&mut self, text: &str) {
+        self.shared.lock().infos.push(text.to_owned());
+    }
+}
+
+fn self_exe() -> String {
+    let exe = std::env::current_exe().unwrap();
+    let exe = exe.to_str().unwrap();
+    exe.strip_prefix("\\\\?\\").unwrap_or(exe).to_owned()
+}
+
+/// The fake helper in mode `mode` (see [`fake_helper`]), with the production mitigation set and job shape.
+fn launch(mode: &str) -> Launch {
+    let root = std::env::var("SystemRoot").unwrap();
+    Launch {
+        exe: self_exe(),
+        // The SDK folder appended by the supervisor is one more (non-matching) test filter for libtest.
+        args: [
+            "--exact",
+            "broker::supervisor::tests::fake_helper",
+            "--ignored",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        cwd: format!("{root}\\System32"),
+        env: vec![
+            ("SystemRoot".to_owned(), root.clone()),
+            ("PATH".to_owned(), format!("{root}\\System32;{root}")),
+            ("PERFY_T_HELPER".to_owned(), mode.to_owned()),
+        ],
+        policy: perfy_win::helper::mitigation_policy(perfy_win::helper::Optional::default()),
+        cpu_percent: 50,
+        pipe_sddl: {
+            let me = perfy_win::token::process_user_sid().unwrap();
+            format!("O:{me}D:P(A;;FA;;;{me})")
+        },
+    }
+}
+
+fn start(mode: &str, machine: &FakeMachine) -> (Supervisor, Arc<Hub>) {
+    start_with(mode, machine, FAST)
+}
+
+fn start_with(mode: &str, machine: &FakeMachine, timings: Timings) -> (Supervisor, Arc<Hub>) {
+    let hub = Arc::new(Hub::default());
+    let m = Machined {
+        shared: machine.clone(),
+        store: SharedStore(machine.clone()),
+    };
+    let s = Supervisor::start(Box::new(m), launch(mode), Arc::clone(&hub), timings, true).unwrap();
+    (s, hub)
+}
+
+/// A snapshot holding one running driver service `name` (a new service against [`Snapshot::empty`]).
+fn with_driver(name: &str) -> Snapshot {
+    let added = perfy_win::scm::ServiceEntry {
+        name: name.to_owned(),
+        kind: 1,
+        state: perfy_win::scm::RUNNING,
+        config: Ok(("\\??\\C:\\x.sys".to_owned(), 3)),
+    };
+    Snapshot {
+        services: Ok(vec![added]),
+        ..Snapshot::empty()
+    }
+}
+
+/// The snapshots of a first start whose services are stable at once (the two settle snapshots of DEC-103, the
+/// second the reference), then an after snapshot with the new running driver service `name`.
+fn side_effect_snapshots(name: &str) -> Vec<Snapshot> {
+    vec![Snapshot::empty(), Snapshot::empty(), with_driver(name)]
+}
+
+/// The snapshots of a resume whose services are stable at once (the two settle snapshots, the second the
+/// reference), then an after snapshot with the new driver service `name`.
+fn resume_side_effect_snapshots(name: &str) -> Vec<Snapshot> {
+    vec![Snapshot::empty(), Snapshot::empty(), with_driver(name)]
+}
+
+/// SG3B-F01: the source is disabled after the side effect `name`, no helper starts again, the state is
+/// persisted and one event is written.
+fn assert_disabled_once(machine: &FakeMachine, hub: &Hub, name: &str) {
+    let status = wait_for(
+        hub,
+        "disabled",
+        is(State::Disabled, Some(ReasonCode::UnexpectedSideEffect)),
+    );
+    assert!(status.detail.contains(name), "{status:?}");
+    std::thread::sleep(FAST.recheck * 3);
+    let m = machine.lock();
+    assert_eq!(m.preflights, 1, "never started again");
+    assert!(m.store.0.as_deref().unwrap_or_default().contains(name));
+    assert_eq!(m.events.len(), 1, "{:?}", m.events);
+}
+
+/// Waits up to 30 s for the hub's rmsdk status to satisfy `f`; returns it.
+fn wait_for(hub: &Hub, what: &str, f: impl Fn(&Status) -> bool) -> Status {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(s) = hub.current(Source::Rmsdk)
+            && f(&s)
+        {
+            return s;
+        }
+        assert!(
+            Instant::now() < end,
+            "{what}: last status {:?}",
+            hub.current(Source::Rmsdk)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn is(state: State, reason: Option<ReasonCode>) -> impl Fn(&Status) -> bool {
+    move |s| s.state == state && s.reason == reason
+}
+
+/// B1: the bucket admits a burst of BURST samples, then RATE a second, and never stores more than BURST.
+#[test]
+fn the_sample_bucket_admits_a_burst_then_its_rate() {
+    let t0 = Instant::now();
+    let mut b = SampleBucket::new(t0);
+    let burst = (0..100).filter(|_| b.take(t0)).count() as u64;
+    assert_eq!(
+        (burst, b.dropped()),
+        (SampleBucket::BURST, 100 - SampleBucket::BURST)
+    );
+    let t1 = t0 + Duration::from_secs(1);
+    let second = (0..100).filter(|_| b.take(t1)).count() as u64;
+    assert_eq!(second, SampleBucket::RATE, "one second of refill");
+    let t2 = t1 + Duration::from_secs(3600);
+    let after_an_hour = (0..100).filter(|_| b.take(t2)).count() as u64;
+    assert_eq!(
+        after_an_hour,
+        SampleBucket::BURST,
+        "the refill stops at the burst"
+    );
+    // Frequent calls lose no refill: 1 000 calls 1 ms apart give one second of refill.
+    let mut b = SampleBucket::new(t0);
+    while b.take(t0) {}
+    let admitted = (1..=1000u64)
+        .filter(|ms| b.take(t0 + Duration::from_millis(*ms)))
+        .count() as u64;
+    assert_eq!(admitted, SampleBucket::RATE);
+    assert!(SampleBucket::BURST * 2 < crate::broker::hub::SUBSCRIBER_QUEUE as u64);
+}
+
+/// B1: a helper that floods well-formed samples keeps the hub's subscriber (the collector's connection): the
+/// excess is dropped at the supervisor, one error event says so, and the samples after the flood still arrive.
+#[test]
+fn a_flooding_helper_cannot_drop_the_collector_subscription() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start("flood", &machine);
+    wait_for(&hub, "running", is(State::Running, None));
+    let (_, rx) = hub.subscribe();
+    // The helper floods 1 s after its Running, then sends one sample every 500 ms; nothing is read meanwhile.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(hub.subscribers(), 1, "the subscription survived the flood");
+    let queued = rx.try_iter().count() as u64;
+    assert!(
+        (1..=crate::broker::hub::SUBSCRIBER_QUEUE as u64).contains(&queued),
+        "{queued}"
+    );
+    let after = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(
+        matches!(after, crate::broker::hub::Item::Sample(..)),
+        "{after:?}"
+    );
+    s.stop();
+    let m = machine.lock();
+    let floods: Vec<&String> = m
+        .events
+        .iter()
+        .filter(|e| e.starts_with("rmsdk: the helper sent samples faster than 24 a second"))
+        .collect();
+    assert_eq!(floods.len(), 1, "{:?}", m.events);
+}
+
+/// The number of dropped samples a run ended with ("stopped: N samples over 24 a second dropped in this run").
+fn dropped_at_the_end(detail: &str) -> Option<u64> {
+    detail
+        .strip_prefix("stopped: ")?
+        .strip_suffix(" samples over 24 a second dropped in this run")?
+        .parse()
+        .ok()
+}
+
+/// Whether a run ended as a flood: more drops than the allowance, which refills 4 a second while the flood's
+/// records arrive (one more than [`MAX_DROPPED`] when they all arrive at once; more when a loaded machine spreads
+/// them out, FLAKY-LOAD, BC-2502).
+fn ended_as_a_flood(st: &Status) -> bool {
+    st.state == State::Unavailable
+        && dropped_at_the_end(&st.detail).is_some_and(|n| n > MAX_DROPPED)
+}
+
+/// T5-F02: a helper that keeps flooding past [`MAX_DROPPED`] dropped samples is ended as malformed (it would
+/// otherwise keep the broker's reader and supervisor threads busy for as long as it runs); the subscription stays.
+#[test]
+fn a_helper_that_keeps_flooding_is_ended() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        backoff_base: Duration::from_secs(30),
+        backoff_max: Duration::from_secs(30),
+        ..FAST
+    };
+    let (s, hub) = start_with("flood-long", &machine, timings);
+    wait_for(&hub, "running", is(State::Running, None));
+    let (_, rx) = hub.subscribe();
+    let ended = wait_for(&hub, "ended", ended_as_a_flood);
+    assert_eq!(hub.subscribers(), 1, "the subscription survived the flood");
+    assert_eq!(
+        rx.try_iter().last(),
+        Some(crate::broker::hub::Item::Status(Source::Rmsdk, ended))
+    );
+    s.stop();
+}
+
+/// N1r2b-I01: samples that arrive while the services settle after a resume take from the flood limit too
+/// (they are discarded), so a helper that floods then is ended instead of keeping the broker's threads busy.
+#[test]
+fn a_helper_that_floods_while_the_services_settle_is_ended() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        settle_interval: Duration::from_secs(3),
+        backoff_base: Duration::from_secs(30),
+        backoff_max: Duration::from_secs(30),
+        ..FAST
+    };
+    let (s, hub) = start_with("flood-long", &machine, timings);
+    wait_for(&hub, "running", is(State::Running, None));
+    // The helper floods 1 s after its Running, within the settle phase of at least 6 s.
+    s.resume();
+    let ended = wait_for(&hub, "ended", |st| st.state == State::Unavailable);
+    assert!(ended_as_a_flood(&ended), "{ended:?}");
+    s.stop();
+}
+
+/// T5-F02: the queue between a helper's record reader and its supervisor is bounded, so a supervisor that stalls
+/// (a snapshot, an event-log write) blocks the reader and the helper's pipe instead of growing the broker.
+#[test]
+fn the_record_queue_is_bounded() {
+    let (tx, _rx) = events();
+    let queued = (0..RECORD_QUEUE * 2)
+        .take_while(|_| tx.try_send(Event::Control(Control::Resume)).is_ok())
+        .count();
+    assert_eq!(queued, RECORD_QUEUE);
+}
+
+/// T5-F01: a helper that floods status changes (each one differs from the last, so the hub would publish every
+/// one) keeps the collector's subscription: the run ends as malformed once the status bucket is empty, and the
+/// current status says so instead of a stale one.
+#[test]
+fn a_status_flooding_helper_cannot_drop_the_collector_subscription() {
+    let machine = FakeMachine::default();
+    // A long backoff: one flooding run within the test window.
+    let timings = Timings {
+        backoff_base: Duration::from_secs(30),
+        backoff_max: Duration::from_secs(30),
+        ..FAST
+    };
+    let (s, hub) = start_with("flood-status", &machine, timings);
+    wait_for(&hub, "running", is(State::Running, None));
+    let (_, rx) = hub.subscribe();
+    // The helper floods 1 s after its Running; nothing is read meanwhile.
+    let ended = wait_for(&hub, "ended", |st| {
+        st.state == State::Unavailable && st.detail.contains("statuses faster than 4 a second")
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(hub.subscribers(), 1, "the subscription survived the flood");
+    let queued: Vec<crate::broker::hub::Item> = rx.try_iter().collect();
+    assert_eq!(
+        queued.last(),
+        Some(&crate::broker::hub::Item::Status(Source::Rmsdk, ended)),
+        "the last status published is the current one"
+    );
+    s.stop();
+    let m = machine.lock();
+    let floods = m
+        .events
+        .iter()
+        .filter(|e| e.starts_with("rmsdk: the helper sent statuses faster than 4 a second"))
+        .count();
+    assert_eq!(floods, 1, "{:?}", m.events);
+}
+
+/// N1r2b-L01: runs the `paced-statuses` helper (6 status changes 500 ms apart, samples every 100 ms) and holds
+/// the supervisor for 3.3 s right after its `Running` (the fake machine's lock: the supervisor waits in its next
+/// event write, as it would in a slow snapshot or event-log write); returns whether the run survived: still
+/// `Running` after the stall, no restart, no error event.
+fn run_survives_a_held_supervisor(timings: Timings) -> Result<(), String> {
+    let machine = FakeMachine::default();
+    let (s, hub) = start_with("paced-statuses", &machine, timings);
+    wait_for(&hub, "running", is(State::Running, None));
+    {
+        let _held = machine.lock();
+        std::thread::sleep(Duration::from_millis(3300));
+    }
+    // The queued records are processed; the helper's last status is Running and its samples go on.
+    std::thread::sleep(Duration::from_millis(1500));
+    let current = hub.current(Source::Rmsdk);
+    s.stop();
+    let m = machine.lock();
+    if current.as_ref().map(|c| c.state) != Some(State::Running)
+        || m.preflights != 1
+        || !m.events.is_empty()
+    {
+        return Err(format!(
+            "status {current:?}, starts {}, events {:?}",
+            m.preflights, m.events
+        ));
+    }
+    Ok(())
+}
+
+/// N1r2b-L01: the status bucket is charged at each record's arrival, so statuses that queued while the
+/// supervisor was held (2 a second, within the limit of 4) do not end the run when they are processed at once.
+#[test]
+fn statuses_queued_behind_a_held_supervisor_are_charged_at_their_arrival() {
+    let timings = Timings {
+        heartbeat: Duration::from_secs(10),
+        ..FAST
+    };
+    assert_eq!(run_survives_a_held_supervisor(timings), Ok(()));
+}
+
+/// N1r2b-L01 (same class): the heartbeat is judged by when records arrived, so a supervisor held past the
+/// heartbeat with records queued does not end a helper that kept sending.
+#[test]
+fn a_supervisor_held_past_the_heartbeat_does_not_end_a_helper_that_kept_sending() {
+    assert_eq!(run_survives_a_held_supervisor(FAST), Ok(()));
+}
+
+/// T5-F01: the two flood limits together stay below the subscriber queue that both sources share, with the
+/// supervisor's own statuses of a run (starting, the end) on top.
+#[test]
+fn the_flood_limits_fit_the_subscriber_queue() {
+    let per_source = SampleBucket::BURST + StatusBucket::BURST + 2;
+    assert!(per_source * 2 < crate::broker::hub::SUBSCRIBER_QUEUE as u64);
+    let t0 = Instant::now();
+    let mut b = StatusBucket::new(t0);
+    let burst = (0..100).filter(|_| b.take(t0)).count() as u64;
+    assert_eq!(burst, StatusBucket::BURST);
+    let second = (0..100)
+        .filter(|_| b.take(t0 + Duration::from_secs(1)))
+        .count() as u64;
+    assert_eq!(second, StatusBucket::RATE);
+}
+
+/// A supervisor's loop state on `machine`, without its thread (for the tests that call its steps directly).
+fn test_run(machine: &FakeMachine) -> Run {
+    let (sender, events) = events();
+    Run {
+        source: Source::Rmsdk,
+        machine: Box::new(Machined {
+            shared: machine.clone(),
+            store: SharedStore(machine.clone()),
+        }),
+        launch: launch("ok"),
+        hub: Arc::new(Hub::default()),
+        timings: FAST,
+        events,
+        sender,
+        spawn_reader,
+        generation: 0,
+        noted: None,
+        budget: Budget::new(),
+        settle: None,
+        listening: Listening::new(Instant::now(), Audience::default()),
+    }
+}
+
+/// N1r2b-L02: drops spread over a long run (one a second for an hour, the noise of supervisor stalls) never end
+/// it; only a sustained flood does.
+#[test]
+fn drops_spread_over_a_long_run_do_not_end_it() {
+    let machine = FakeMachine::default();
+    let mut run = test_run(&machine);
+    let t0 = Instant::now();
+    let mut samples = SampleBucket::new(t0);
+    let mut drops = DropAllowance::new(t0);
+    for s in 0..3600u64 {
+        let at = t0 + Duration::from_secs(s);
+        // A burst one more than the refill of a second: one drop a second.
+        for _ in 0..=SampleBucket::BURST {
+            assert!(
+                run.admit(&mut samples, &mut drops, at).is_ok(),
+                "ended at second {s} after {} drops",
+                samples.dropped()
+            );
+        }
+    }
+    assert_eq!(samples.dropped(), 3600);
+}
+
+/// N1r2b-L02: a flood of more than the allowance at once ends the run with the total count.
+#[test]
+fn a_sustained_flood_ends_the_run() {
+    let machine = FakeMachine::default();
+    let mut run = test_run(&machine);
+    let t0 = Instant::now();
+    let mut samples = SampleBucket::new(t0);
+    let mut drops = DropAllowance::new(t0);
+    let ended = (0..1000)
+        .map(|_| run.admit(&mut samples, &mut drops, t0))
+        .find_map(Result::err);
+    assert_eq!(
+        ended.as_deref(),
+        Some("stopped: 241 samples over 24 a second dropped in this run")
+    );
+}
+
+/// N1r2b-L03: the first-drop event of each run takes from the event budget, so a helper that floods once per
+/// run writes at most [`Budget::PER_HOUR`] of them an hour (the Application log keeps the evidence events).
+#[test]
+fn sample_flood_events_are_limited_by_the_event_budget() {
+    let machine = FakeMachine::default();
+    let mut run = test_run(&machine);
+    let t0 = Instant::now();
+    for _ in 0..40 {
+        // A new run each time: a full bucket, emptied, then one drop.
+        let mut samples = SampleBucket::new(t0);
+        let mut drops = DropAllowance::new(t0);
+        for _ in 0..=SampleBucket::BURST {
+            run.admit(&mut samples, &mut drops, t0).unwrap();
+        }
+    }
+    assert_eq!(machine.lock().events.len() as u32, Budget::PER_HOUR);
+}
+
+/// N1r2b-L03: the status-flood event of each run takes from the same event budget.
+#[test]
+fn status_flood_events_are_limited_by_the_event_budget() {
+    let machine = FakeMachine::default();
+    let mut run = test_run(&machine);
+    for _ in 0..40 {
+        run.status_flood();
+    }
+    assert_eq!(machine.lock().events.len() as u32, Budget::PER_HOUR);
+}
+
+#[test]
+fn backoff_doubles_up_to_its_maximum() {
+    let t = Timings::PRODUCTION;
+    let delays: Vec<u64> = (1..=8).map(|n| t.backoff(n).as_secs()).collect();
+    assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
+    assert_eq!(t.backoff(u32::MAX), t.backoff_max);
+    assert_eq!(t.backoff(0), t.backoff_base);
+}
+
+/// A healthy helper: Running after the side-effect check, then its samples reach the subscribers; a stop
+/// ends the helper with `Stop`.
+#[test]
+fn a_healthy_helper_runs_and_its_samples_are_published() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start("ok", &machine);
+    wait_for(&hub, "running", is(State::Running, None));
+    let (_, rx) = hub.subscribe();
+    let item = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let crate::broker::hub::Item::Sample(_, sample) = item else {
+        panic!("{item:?}");
+    };
+    assert_eq!(sample.get(RmField::Temperature), Some(55.5));
+    s.stop();
+    let m = machine.lock();
+    assert_eq!(
+        (m.preflights, m.snapshots_taken),
+        (1, 3),
+        "two to settle before Init (DEC-103), one after"
+    );
+    assert!(m.events.is_empty());
+    // SG3B-F05: the settle phase of the first start, then the verified Running with the helper's evidence.
+    assert_eq!(m.infos.len(), 2, "{:?}", m.infos);
+    assert!(
+        m.infos[0].starts_with("rmsdk: the services settled ")
+            && m.infos[0].ends_with(
+                " s after the broker started (2 snapshots; two consecutive snapshots were equal)"
+            ),
+        "{:?}",
+        m.infos
+    );
+    assert_eq!(
+        m.infos[1],
+        "rmsdk: Running after a passed side-effect check (fake)"
+    );
+}
+
+/// BC-2512 (next step 86): a foreign driver service that disappears between the settled reference and
+/// `Running` (an RGB lighting utility's transient service) is named in the passed-check event and
+/// never disables the source; the pinned driver of the snapshots is `Drv`.
+#[test]
+fn a_foreign_service_that_disappears_does_not_disable_the_source() {
+    let machine = FakeMachine::default();
+    let pinned = |mut s: Snapshot| {
+        s.driver_name = "Drv".to_owned();
+        s
+    };
+    machine.lock().snapshots = vec![
+        pinned(with_driver("VendorFake")),
+        pinned(with_driver("VendorFake")),
+        pinned(Snapshot::empty()),
+    ];
+    let (s, hub) = start("ok", &machine);
+    wait_for(&hub, "running", is(State::Running, None));
+    s.stop();
+    let m = machine.lock();
+    assert_eq!(m.store.0, None, "not disabled");
+    assert!(m.events.is_empty(), "{:?}", m.events);
+    assert!(
+        m.infos
+            .iter()
+            .any(|t| t.contains("foreign changes ignored: service VendorFake disappeared")),
+        "{:?}",
+        m.infos
+    );
+}
+
+/// DEC-165, BC-2731: Windows' per-user service instance `P9RdrService_<luid>` that reports 0xF0 where it had
+/// reported 0xE0 between the settled reference and `Running` (seen live on 0.1.760, which disabled PawnIO) is
+/// named in the passed-check event and never disables the source.
+#[test]
+fn a_user_service_type_change_does_not_disable_the_source() {
+    let machine = FakeMachine::default();
+    let user_service = |kind: u32| Snapshot {
+        services: Ok(vec![perfy_win::scm::ServiceEntry {
+            name: "P9RdrService_b2af4".to_owned(),
+            kind,
+            state: 1,
+            config: Ok((
+                "C:\\WINDOWS\\system32\\svchost.exe -k P9RdrService".to_owned(),
+                3,
+            )),
+        }]),
+        ..Snapshot::empty()
+    };
+    machine.lock().snapshots = vec![user_service(0xE0), user_service(0xE0), user_service(0xF0)];
+    let (s, hub) = start("ok", &machine);
+    wait_for(&hub, "running", is(State::Running, None));
+    s.stop();
+    let m = machine.lock();
+    assert_eq!(m.store.0, None, "not disabled");
+    assert!(m.events.is_empty(), "{:?}", m.events);
+    assert!(
+        m.infos.iter().any(|t| t.contains(
+            "foreign changes ignored: service P9RdrService_b2af4 changed type (0xE0 to 0xF0, no driver bit)"
+        )),
+        "{:?}",
+        m.infos
+    );
+}
+
+/// SG3b-07: a crashing helper is restarted with backoff, and repeated crashes give `CrashLoop`.
+#[test]
+fn a_crashing_helper_is_restarted_until_crash_loop() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start("crash", &machine);
+    let status = wait_for(
+        &hub,
+        "crash loop",
+        is(State::Unavailable, Some(ReasonCode::CrashLoop)),
+    );
+    assert!(status.code >= FAST.crash_loop_after, "{status:?}");
+    // Still retried, every crash_loop_retry (#150).
+    let preflights = machine.lock().preflights;
+    std::thread::sleep(FAST.crash_loop_retry * 3);
+    assert!(machine.lock().preflights > preflights);
+    s.stop();
+}
+
+/// #150: in a crash loop the next start waits `crash_loop_retry`, not the longest backoff, so a helper that fails
+/// at every start is not restarted every minute for hours.
+#[test]
+fn a_crash_loop_waits_its_own_retry_before_the_next_start() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        crash_loop_retry: Duration::from_secs(60),
+        ..FAST
+    };
+    let (s, hub) = start_with("crash", &machine, timings);
+    wait_for(
+        &hub,
+        "crash loop",
+        is(State::Unavailable, Some(ReasonCode::CrashLoop)),
+    );
+    let preflights = machine.lock().preflights;
+    std::thread::sleep(FAST.backoff_max * 6);
+    assert_eq!(
+        machine.lock().preflights,
+        preflights,
+        "no start within the longest backoff"
+    );
+    // Review L2: a stop does not wait for the end of the long wait.
+    let stopping = Instant::now();
+    s.stop();
+    assert!(
+        stopping.elapsed() < Duration::from_secs(10),
+        "the stop took {:?}",
+        stopping.elapsed()
+    );
+}
+
+/// #150 review L1: a system resume shortens the crash loop's wait to the longest backoff, so a driver repaired by
+/// the restart or an update is tried again soon after the wake (not at once: the services settle first).
+#[test]
+fn a_resume_brings_the_next_start_of_a_crash_loop_forward() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        crash_loop_retry: Duration::from_secs(60),
+        ..FAST
+    };
+    let (s, hub) = start_with("crash", &machine, timings);
+    wait_for(
+        &hub,
+        "crash loop",
+        is(State::Unavailable, Some(ReasonCode::CrashLoop)),
+    );
+    let preflights = machine.lock().preflights;
+    s.resume();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while machine.lock().preflights == preflights && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        machine.lock().preflights > preflights,
+        "a start after the resume"
+    );
+    s.stop();
+}
+
+/// SG3b-07: a simulated side effect (a new service between the settled reference and the snapshot after Init)
+/// kills the helper, persists the disabled state, writes an error event and publishes Disabled; no further helper
+/// starts.
+#[test]
+fn a_side_effect_disables_the_sdk() {
+    let machine = FakeMachine::default();
+    {
+        let mut m = machine.lock();
+        let added = perfy_win::scm::ServiceEntry {
+            name: "EvilDrv".to_owned(),
+            kind: 1,
+            state: perfy_win::scm::RUNNING,
+            config: Ok(("\\??\\C:\\x.sys".to_owned(), 3)),
+        };
+        m.snapshots = vec![
+            Snapshot::empty(),
+            Snapshot::empty(),
+            Snapshot {
+                services: Ok(vec![added]),
+                ..Snapshot::empty()
+            },
+        ];
+    }
+    let (s, hub) = start("ok", &machine);
+    let status = wait_for(
+        &hub,
+        "disabled",
+        is(State::Disabled, Some(ReasonCode::UnexpectedSideEffect)),
+    );
+    assert!(status.detail.contains("new service EvilDrv"), "{status:?}");
+    std::thread::sleep(FAST.recheck * 3);
+    s.stop();
+    let m = machine.lock();
+    assert_eq!(m.preflights, 1, "never started again");
+    assert!(m.store.0.as_deref().unwrap().contains("EvilDrv"));
+    assert_eq!(m.events.len(), 1, "{:?}", m.events);
+    assert!(m.events[0].contains("RmsdkDisabled"));
+}
+
+/// A disabled state recorded earlier holds: no helper starts until it is cleared.
+#[test]
+fn a_disabled_sdk_stays_disabled_until_the_state_is_cleared() {
+    let machine = FakeMachine::default();
+    machine.lock().store = MemoryStore(Some("UnexpectedSideEffect: earlier".to_owned()));
+    let (s, hub) = start("ok", &machine);
+    wait_for(
+        &hub,
+        "disabled",
+        is(State::Disabled, Some(ReasonCode::UnexpectedSideEffect)),
+    );
+    std::thread::sleep(FAST.recheck * 3);
+    assert_eq!(machine.lock().preflights, 0);
+    machine.lock().store = MemoryStore(None);
+    wait_for(&hub, "running", is(State::Running, None));
+    s.stop();
+}
+
+/// The gates: no SDK folder, an untrusted setting, the driver pre-flight; none starts a helper.
+#[test]
+fn gates_hold_the_helper_back() {
+    for (dir, preflight, reason) in [
+        (Ok(None), Ok(()), ReasonCode::NotPresent),
+        (
+            Err("not admin-only".to_owned()),
+            Ok(()),
+            ReasonCode::UnsafeDirectoryAcl,
+        ),
+        (
+            Ok(Some(r"C:\X\bin".to_owned())),
+            Err("the driver service is not running".to_owned()),
+            ReasonCode::DriverNotRunning,
+        ),
+    ] {
+        let machine = FakeMachine::default();
+        {
+            let mut m = machine.lock();
+            m.sdk_dir = Some(dir);
+            m.preflight = Some(preflight);
+        }
+        let (s, hub) = start("ok", &machine);
+        wait_for(&hub, "gate", is(State::Unavailable, Some(reason)));
+        std::thread::sleep(FAST.recheck * 3);
+        assert_eq!(machine.lock().snapshots_taken, 0, "{reason:?}: no helper");
+        s.stop();
+        // SG3B-F05: the gate is one state event, however often it is checked again.
+        let infos = machine.lock().infos.clone();
+        assert_eq!(infos.len(), 1, "{infos:?}");
+        assert!(
+            infos[0].starts_with(&format!("rmsdk: Unavailable ({reason:?})")),
+            "{infos:?}"
+        );
+    }
+}
+
+/// A helper that sends nothing is stopped at the init timeout; one that sends a malformed record or a
+/// sample before Running is stopped at once; each is a crash.
+#[test]
+fn misbehaving_helpers_are_stopped() {
+    for mode in ["garbage", "sample-first", "bad-seq"] {
+        let machine = FakeMachine::default();
+        let (s, hub) = start(mode, &machine);
+        let st = wait_for(&hub, mode, |s| s.state == State::Unavailable && s.code >= 1);
+        assert!(
+            !matches!(st.reason, Some(r) if is_configuration(r)),
+            "{mode}: {st:?}"
+        );
+        s.stop();
+    }
+}
+
+/// The fault battery (docs/dev/testing.md, "Fault battery"): a helper that says Starting and then nothing is
+/// stopped at the initialisation timeout and reported Hung; `misbehaving_helpers_are_stopped` covers garbage, a
+/// sample before Running and a wrong sequence.
+#[test]
+fn a_helper_silent_before_running_is_hung_at_the_init_timeout() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        init_timeout: Duration::from_millis(800),
+        ..FAST
+    };
+    let (s, hub) = start_with("silent", &machine, timings);
+    let st = wait_for(&hub, "hung", is(State::Unavailable, Some(ReasonCode::Hung)));
+    s.stop();
+    assert!(st.detail.contains("before Running"), "{st:?}");
+}
+
+/// A record reader spawn that fails (a thread spawn cannot be made to fail for real).
+fn no_reader(_: String, _: Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>> {
+    Err(std::io::Error::other("no thread (test)"))
+}
+
+/// The supervisor of the fake helper in mode `mode` whose record readers never start, with an init timeout longer
+/// than [`wait_for`]'s wait: a run left to that timeout fails the test.
+fn start_without_reader(mode: &str, machine: &FakeMachine) -> (Supervisor, Arc<Hub>) {
+    let hub = Arc::new(Hub::default());
+    let m = Machined {
+        shared: machine.clone(),
+        store: SharedStore(machine.clone()),
+    };
+    let timings = Timings {
+        init_timeout: Duration::from_secs(60),
+        ..FAST
+    };
+    let s = Supervisor::start_inner(
+        Box::new(m),
+        launch(mode),
+        Arc::clone(&hub),
+        timings,
+        true,
+        no_reader,
+    )
+    .unwrap();
+    (s, hub)
+}
+
+/// Regression (BC-2917): a helper whose record reader cannot start fails its run at once with a detail that says
+/// so; before, the spawn error was ignored and the helper ran unread until the init timeout, then was reported
+/// Hung.
+#[test]
+fn a_helper_whose_record_reader_cannot_start_fails_at_once() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start_without_reader("ok", &machine);
+    let st = wait_for(&hub, "reader failed", |s| {
+        s.state == State::Unavailable && s.detail.contains("record reader did not start")
+    });
+    s.stop();
+    assert!(st.detail.contains("no thread (test)"), "{st:?}");
+}
+
+/// Regression (BC-2917, SG3B-F01): the run of a helper whose record reader cannot start is still compared with
+/// its reference snapshot: a side effect disables the source.
+#[test]
+fn a_helper_whose_record_reader_cannot_start_is_checked_for_side_effects() {
+    let machine = FakeMachine::default();
+    machine.lock().snapshots = side_effect_snapshots("PerfyRdr");
+    let (s, hub) = start_without_reader("ok", &machine);
+    assert_disabled_once(&machine, &hub, "PerfyRdr");
+    s.stop();
+}
+
+/// CR-R11-F01 (BC-245): the real rmsdk sampling loop (`rmsdk_helper::run` in a helper process, with the real
+/// `PciMutex` on a test name) while this test holds the PCI mutex for 5 s, with the production heartbeat (3 s).
+/// Before the fix the helper sent nothing while it skipped samples: the supervisor killed it as hung and
+/// restarted it towards a crash loop. Now the source is `Contended` during the hold, with the skipped count in
+/// the state event, and `Running` again after it, with no hung kill and no restart.
+#[test]
+fn os_a_pci_mutex_held_for_5_s_is_contended_not_hung() {
+    let me = perfy_win::token::process_user_sid().unwrap();
+    let name = format!(
+        r"Local\perfy-test-{}-{}-pci5s",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let (mutex, created) =
+        perfy_win::busmutex::BusMutex::create(&name, &format!("D:(A;;0x1F0001;;;{me})")).unwrap();
+    assert!(created);
+    let perfy_win::busmutex::Wait::Acquired(held) = mutex.wait(Duration::ZERO).unwrap() else {
+        panic!("the new test mutex is free");
+    };
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        heartbeat: Timings::PRODUCTION.heartbeat,
+        ..FAST
+    };
+    let (s, hub) = start_with(&format!("pci-held:{name}"), &machine, timings);
+    let st = wait_for(
+        &hub,
+        "contended",
+        is(State::Unavailable, Some(ReasonCode::Contended)),
+    );
+    assert!(st.detail.contains(" skipped, "), "{st:?}");
+    std::thread::sleep(Duration::from_secs(5));
+    let during = hub.current(Source::Rmsdk).unwrap();
+    assert_eq!(
+        (during.state, during.reason),
+        (State::Unavailable, Some(ReasonCode::Contended)),
+        "{during:?}"
+    );
+    drop(held);
+    wait_for(&hub, "running after the hold", is(State::Running, None));
+    s.stop();
+    let m = machine.lock();
+    assert!(m.events.is_empty(), "{:?}", m.events);
+    assert!(
+        !m.infos
+            .iter()
+            .any(|i| i.contains("Hung") || i.contains("CrashLoop") || i.contains("Transient")),
+        "{:?}",
+        m.infos
+    );
+    assert!(
+        m.infos
+            .iter()
+            .any(|i| i.starts_with("rmsdk: Unavailable (Contended): ") && i.contains(" skipped, ")),
+        "{:?}",
+        m.infos
+    );
+    assert_eq!(m.preflights, 1, "one helper start, no restart");
+}
+
+#[test]
+fn a_silent_helper_is_stopped_at_the_heartbeat() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start("silent-after-running", &machine);
+    wait_for(&hub, "running", is(State::Running, None));
+    let st = wait_for(&hub, "hung", is(State::Unavailable, Some(ReasonCode::Hung)));
+    assert!(st.detail.contains("after Running"), "{st:?}");
+    s.stop();
+}
+
+/// A configuration failure reported by the helper (an allow-list refusal) is retried after the
+/// configuration delay and is never a crash loop.
+#[test]
+fn configuration_failures_are_not_crashes() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start("config", &machine);
+    wait_for(
+        &hub,
+        "hash",
+        is(State::Unavailable, Some(ReasonCode::HashNotAllowListed)),
+    );
+    std::thread::sleep(FAST.config_retry * 4);
+    let st = hub.current(Source::Rmsdk).unwrap();
+    assert_ne!(st.reason, Some(ReasonCode::CrashLoop), "{st:?}");
+    assert!(machine.lock().preflights >= 2, "retried");
+    s.stop();
+}
+
+/// Resume (DEC-91): the services settle, the helper re-initialises on command, the snapshots are taken again
+/// around it, and a change after the settled reference (during the re-initialisation) is still a side effect.
+#[test]
+fn a_change_after_the_settled_reference_is_a_side_effect() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start("ok", &machine);
+    wait_for(&hub, "running", is(State::Running, None));
+    assert_eq!(machine.lock().snapshots_taken, 3);
+    machine.lock().snapshots = resume_side_effect_snapshots("LateDrv");
+    s.resume();
+    let st = wait_for(
+        &hub,
+        "disabled after resume",
+        is(State::Disabled, Some(ReasonCode::UnexpectedSideEffect)),
+    );
+    assert!(st.detail.contains("LateDrv"), "{st:?}");
+    assert_eq!(
+        machine.lock().snapshots_taken,
+        6,
+        "three at the first start, two to settle, one after"
+    );
+    s.stop();
+}
+
+/// DEC-91: services that are stable at once settle after two snapshots; the helper re-initialises and runs
+/// again; the settle phase is logged with its time and without the cap.
+#[test]
+fn a_resume_with_stable_services_settles_after_two_snapshots() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start("ok", &machine);
+    wait_for(&hub, "running", is(State::Running, None));
+    s.resume();
+    wait_for(&hub, "settling", |st| st.detail.contains("settle"));
+    wait_for(&hub, "running again", is(State::Running, None));
+    s.stop();
+    let m = machine.lock();
+    assert_eq!(
+        m.snapshots_taken, 6,
+        "three at the first start, two to settle, one after"
+    );
+    assert!(m.events.is_empty(), "{:?}", m.events);
+    let settled: Vec<&String> = m
+        .infos
+        .iter()
+        .filter(|i| i.contains("settled") && i.contains("after a resume"))
+        .collect();
+    assert_eq!(settled.len(), 1, "{:?}", m.infos);
+    assert!(
+        settled[0].contains("(2 snapshots; two consecutive snapshots were equal)"),
+        "{settled:?}"
+    );
+}
+
+/// DEC-91: a change between settle snapshots (a driver that Plug and Play starts after the wake) is logged and
+/// is not a side effect; the snapshot after it is the reference.
+#[test]
+fn changes_while_the_services_settle_are_logged_not_side_effects() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start("ok", &machine);
+    wait_for(&hub, "running", is(State::Running, None));
+    machine.lock().snapshots = vec![
+        Snapshot::empty(),
+        with_driver("PnpDrv"),
+        with_driver("PnpDrv"),
+        with_driver("PnpDrv"),
+    ];
+    s.resume();
+    wait_for(&hub, "settling", |st| st.detail.contains("settle"));
+    wait_for(&hub, "running again", is(State::Running, None));
+    s.stop();
+    let m = machine.lock();
+    assert!(m.store.0.is_none(), "not disabled: {:?}", m.store.0);
+    assert!(m.events.is_empty(), "{:?}", m.events);
+    let settled = m
+        .infos
+        .iter()
+        .find(|i| i.contains("settled") && i.contains("after a resume"))
+        .unwrap();
+    assert!(settled.contains("(3 snapshots;"), "{settled}");
+    assert!(
+        settled.contains("changes while settling (not side effects): new service PnpDrv"),
+        "{settled}"
+    );
+}
+
+/// DEC-91: services that keep changing end the settle phase at its cap; the last snapshot is the reference and
+/// the record says the cap was reached.
+#[test]
+fn the_settle_phase_ends_at_its_cap() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        settle_cap: Duration::ZERO,
+        ..FAST
+    };
+    let (s, hub) = start_with("ok", &machine, timings);
+    wait_for(&hub, "running", is(State::Running, None));
+    machine.lock().snapshots = vec![
+        Snapshot::empty(),
+        with_driver("BusyDrv"),
+        with_driver("BusyDrv"),
+    ];
+    s.resume();
+    wait_for(&hub, "settling", |st| st.detail.contains("settle"));
+    wait_for(&hub, "running again", is(State::Running, None));
+    s.stop();
+    let m = machine.lock();
+    assert!(m.store.0.is_none(), "not disabled: {:?}", m.store.0);
+    let settled = m
+        .infos
+        .iter()
+        .find(|i| i.contains("settled") && i.contains("after a resume"))
+        .unwrap();
+    assert!(
+        settled.contains(
+            "(2 snapshots; the cap was reached before two consecutive snapshots were equal)"
+        ),
+        "{settled}"
+    );
+    assert!(settled.contains("BusyDrv"), "{settled}");
+}
+
+/// DEC-91: while the services settle the SDK is not re-initialised, so the helper's samples are not forwarded;
+/// they are again once it re-initialised.
+#[test]
+fn samples_are_held_back_while_the_services_settle() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        settle_interval: Duration::from_millis(1500),
+        ..FAST
+    };
+    let (s, hub) = start_with("ok", &machine, timings);
+    wait_for(&hub, "running", is(State::Running, None));
+    s.resume();
+    wait_for(&hub, "settling", |st| st.detail.contains("settle"));
+    let (_, rx) = hub.subscribe();
+    let is_sample =
+        |item: &crate::broker::hub::Item| matches!(item, crate::broker::hub::Item::Sample(..));
+    let held_until = Instant::now() + Duration::from_millis(700);
+    while let Some(left) = held_until.checked_duration_since(Instant::now()) {
+        if let Ok(item) = rx.recv_timeout(left) {
+            assert!(
+                !is_sample(&item),
+                "a sample was forwarded while settling: {item:?}"
+            );
+        }
+    }
+    wait_for(&hub, "running again", is(State::Running, None));
+    let forwarded_until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = forwarded_until.saturating_duration_since(Instant::now());
+        if is_sample(
+            &rx.recv_timeout(left)
+                .expect("a sample after the re-initialisation"),
+        ) {
+            break;
+        }
+    }
+    s.stop();
+}
+
+/// The settle log line of the first start (DEC-103), if any; fails on more than one.
+fn first_start_settled(machine: &FakeMachine) -> Option<String> {
+    let m = machine.lock();
+    let lines: Vec<&String> = m
+        .infos
+        .iter()
+        .filter(|i| i.contains("settled") && i.contains("after the broker started"))
+        .collect();
+    assert!(lines.len() <= 1, "{:?}", m.infos);
+    lines.first().map(|s| (*s).clone())
+}
+
+/// The settle time in seconds that a settle log line states.
+fn settle_seconds(line: &str) -> f64 {
+    let rest = line.split("settled ").nth(1).unwrap();
+    rest.split(' ').next().unwrap().parse().unwrap()
+}
+
+/// DEC-103: at the first start the services settle before the reference snapshot; services that are stable at
+/// once take two snapshots one interval apart (no wait beyond that interval), the second is the reference, and
+/// the phase is one Information event. The status says why the start waits.
+#[test]
+fn the_first_start_settles_after_two_snapshots_when_the_services_are_stable() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        settle_interval: Duration::from_millis(400),
+        ..FAST
+    };
+    let (s, hub) = start_with("ok", &machine, timings);
+    let st = wait_for(&hub, "settling at the first start", |st| {
+        st.detail.contains("settle")
+    });
+    assert_eq!((st.state, st.reason), (State::Starting, None), "{st:?}");
+    wait_for(&hub, "running", is(State::Running, None));
+    s.stop();
+    assert_eq!(
+        machine.lock().snapshots_taken,
+        3,
+        "two to settle, one after"
+    );
+    let line = first_start_settled(&machine).expect("a settle event");
+    assert!(
+        line.contains("(2 snapshots; two consecutive snapshots were equal)"),
+        "{line}"
+    );
+    let took = settle_seconds(&line);
+    assert!((0.4..0.8).contains(&took), "one interval: {line}");
+}
+
+/// DEC-103: changes while the services settle at the first start (a driver that Plug and Play starts during
+/// the boot) are logged, not side effects; the snapshot after them is the reference and the helper runs.
+#[test]
+fn changes_while_the_services_settle_at_the_first_start_are_not_side_effects() {
+    let machine = FakeMachine::default();
+    machine.lock().snapshots = vec![
+        Snapshot::empty(),
+        with_driver("BootDrv"),
+        with_driver("BootDrv"),
+        with_driver("BootDrv"),
+    ];
+    let (s, hub) = start("ok", &machine);
+    wait_for(&hub, "running", is(State::Running, None));
+    s.stop();
+    let line = first_start_settled(&machine).expect("a settle event");
+    let m = machine.lock();
+    assert!(m.store.0.is_none(), "not disabled: {:?}", m.store.0);
+    assert!(m.events.is_empty(), "{:?}", m.events);
+    assert!(line.contains("(3 snapshots;"), "{line}");
+    assert!(
+        line.contains("changes while settling (not side effects): new service BootDrv"),
+        "{line}"
+    );
+}
+
+/// DEC-103: services that keep changing at the first start end the settle phase at its cap; the last snapshot is
+/// the reference and the event says the cap was reached.
+#[test]
+fn the_first_start_settle_phase_ends_at_its_cap() {
+    let machine = FakeMachine::default();
+    machine.lock().snapshots = vec![
+        Snapshot::empty(),
+        with_driver("BusyBootDrv"),
+        with_driver("BusyBootDrv"),
+    ];
+    let timings = Timings {
+        settle_cap: Duration::ZERO,
+        ..FAST
+    };
+    let (s, hub) = start_with("ok", &machine, timings);
+    wait_for(&hub, "running", is(State::Running, None));
+    s.stop();
+    let line = first_start_settled(&machine).expect("a settle event");
+    assert!(machine.lock().store.0.is_none(), "not disabled");
+    assert!(
+        line.contains(
+            "(2 snapshots; the cap was reached before two consecutive snapshots were equal)"
+        ),
+        "{line}"
+    );
+    assert!(line.contains("BusyBootDrv"), "{line}");
+}
+
+/// DEC-103: a change after the settled reference of the first start (during the helper's `Init`) is a side
+/// effect: the SDK is disabled.
+#[test]
+fn a_change_after_the_first_start_reference_is_a_side_effect() {
+    let machine = FakeMachine::default();
+    machine.lock().snapshots = vec![Snapshot::empty(), Snapshot::empty(), with_driver("InitDrv")];
+    let (s, hub) = start("ok", &machine);
+    assert_disabled_once(&machine, &hub, "InitDrv");
+    s.stop();
+    assert_eq!(
+        machine.lock().snapshots_taken,
+        3,
+        "two to settle, one after"
+    );
+}
+
+/// DEC-103: only the first start settles; a restart after a crash takes its snapshot right before the spawn, so a
+/// change between it and the one after the restart is a side effect (security-architecture.md §4).
+#[test]
+fn a_crash_restart_does_not_settle() {
+    let machine = FakeMachine::default();
+    machine.lock().snapshots = vec![
+        // The first start: two to settle, one after the crash.
+        Snapshot::empty(),
+        Snapshot::empty(),
+        Snapshot::empty(),
+        // The restart: before and after.
+        Snapshot::empty(),
+        with_driver("RestartDrv"),
+    ];
+    let (s, hub) = start("crash", &machine);
+    let st = wait_for(
+        &hub,
+        "disabled",
+        is(State::Disabled, Some(ReasonCode::UnexpectedSideEffect)),
+    );
+    assert!(st.detail.contains("RestartDrv"), "{st:?}");
+    s.stop();
+    let line = first_start_settled(&machine).expect("one settle event, at the first start");
+    assert!(line.contains("(2 snapshots;"), "{line}");
+    let m = machine.lock();
+    assert_eq!(
+        (m.preflights, m.snapshots_taken),
+        (2, 5),
+        "disabled at the first restart"
+    );
+}
+
+/// DEC-103: a stop while the services settle at the first start ends the supervisor without starting the helper.
+#[test]
+fn a_stop_while_settling_at_the_first_start_starts_no_helper() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        settle_interval: Duration::from_secs(20),
+        ..FAST
+    };
+    let (s, hub) = start_with("ok", &machine, timings);
+    wait_for(&hub, "settling", |st| st.detail.contains("settle"));
+    let stopping = Instant::now();
+    s.stop();
+    assert!(stopping.elapsed() < Duration::from_secs(5));
+    let m = machine.lock();
+    assert_eq!(m.snapshots_taken, 1);
+    assert!(m.store.0.is_none() && m.events.is_empty());
+    assert!(
+        hub.current(Source::Rmsdk)
+            .unwrap()
+            .detail
+            .contains("settle")
+    );
+}
+
+/// DEC-91, the settle rule: equal consecutive snapshots end the phase at once.
+#[test]
+fn a_settle_phase_with_stable_services_ends_at_the_second_snapshot() {
+    let t0 = Instant::now();
+    let step = Settle::new(t0, Snapshot::empty()).observe(
+        t0 + Duration::from_secs(1),
+        Snapshot::empty(),
+        Duration::from_secs(30),
+    );
+    let SettleStep::Done(done) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(
+        (done.took, done.snapshots, done.capped, done.changes.len()),
+        (Duration::from_secs(1), 2, false, 0)
+    );
+}
+
+/// DEC-91, the settle rule: a change keeps the phase going and is kept for the log; the snapshot after it,
+/// equal to it, is the reference.
+#[test]
+fn a_settle_phase_waits_for_two_equal_snapshots_after_a_change() {
+    let t0 = Instant::now();
+    let cap = Duration::from_secs(30);
+    let step = Settle::new(t0, Snapshot::empty()).observe(
+        t0 + Duration::from_secs(1),
+        with_driver("PnpDrv"),
+        cap,
+    );
+    let SettleStep::Wait(settle) = step else {
+        panic!("{step:?}")
+    };
+    let step = settle.observe(t0 + Duration::from_secs(2), with_driver("PnpDrv"), cap);
+    let SettleStep::Done(done) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(
+        (done.took, done.snapshots, done.capped),
+        (Duration::from_secs(2), 3, false)
+    );
+    assert_eq!(done.changes, ["new service PnpDrv"]);
+    assert!(side_effects(&with_driver("PnpDrv"), &done.reference).is_empty());
+}
+
+/// DEC-91, the settle rule: at the cap the last snapshot is the reference even though it still differs.
+#[test]
+fn a_settle_phase_ends_at_the_cap_with_the_last_snapshot() {
+    let t0 = Instant::now();
+    let cap = Duration::from_secs(30);
+    let mut settle = Settle::new(t0, Snapshot::empty());
+    for i in 1..30u64 {
+        let snap = if i % 2 == 1 {
+            with_driver("FlapDrv")
+        } else {
+            Snapshot::empty()
+        };
+        match settle.observe(t0 + Duration::from_secs(i), snap, cap) {
+            SettleStep::Wait(next) => settle = next,
+            SettleStep::Done(done) => panic!("ended before the cap at {i} s: {done:?}"),
+        }
+    }
+    // At 29 s the service was there; at 30 s it is gone again.
+    let step = settle.observe(t0 + Duration::from_secs(30), Snapshot::empty(), cap);
+    let SettleStep::Done(done) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(
+        (done.took, done.snapshots, done.capped),
+        (Duration::from_secs(30), 31, true)
+    );
+    assert!(side_effects(&Snapshot::empty(), &done.reference).is_empty());
+    assert_eq!(
+        done.changes.len(),
+        2,
+        "each change once: {:?}",
+        done.changes
+    );
+    assert!(
+        done.text("rmsdk", AFTER_RESUME)
+            .contains("the cap was reached"),
+        "{}",
+        done.text("rmsdk", AFTER_RESUME)
+    );
+}
+
+/// SG3B-F01 (BC-31): a side effect followed by a failed initialisation (`Unavailable`, then the helper
+/// exits) is compared after the helper ended and disables the source.
+#[test]
+fn a_side_effect_before_a_failed_initialisation_disables_the_sdk() {
+    let machine = FakeMachine::default();
+    machine.lock().snapshots = side_effect_snapshots("InitFailDrv");
+    let (s, hub) = start("unavailable-exit", &machine);
+    assert_disabled_once(&machine, &hub, "InitFailDrv");
+    s.stop();
+}
+
+/// SG3B-F01: a side effect followed by a crash inside the initialisation disables the source.
+#[test]
+fn a_side_effect_before_a_crash_disables_the_sdk() {
+    let machine = FakeMachine::default();
+    machine.lock().snapshots = side_effect_snapshots("CrashDrv");
+    let (s, hub) = start("crash", &machine);
+    assert_disabled_once(&machine, &hub, "CrashDrv");
+    s.stop();
+}
+
+/// SG3B-F01: a side effect followed by silence until the initialisation limit disables the source once the
+/// hung helper is killed.
+#[test]
+fn a_side_effect_before_a_hang_disables_the_sdk() {
+    let machine = FakeMachine::default();
+    machine.lock().snapshots = side_effect_snapshots("HangDrv");
+    let timings = Timings {
+        init_timeout: Duration::from_secs(2),
+        ..FAST
+    };
+    let (s, hub) = start_with("silent", &machine, timings);
+    assert_disabled_once(&machine, &hub, "HangDrv");
+    s.stop();
+}
+
+/// SG3B-F01: a side effect followed by a malformed record before Running disables the source.
+#[test]
+fn a_side_effect_before_a_malformed_record_disables_the_sdk() {
+    let machine = FakeMachine::default();
+    machine.lock().snapshots = side_effect_snapshots("GarbageDrv");
+    let (s, hub) = start("garbage", &machine);
+    assert_disabled_once(&machine, &hub, "GarbageDrv");
+    s.stop();
+}
+
+/// SG3B-F01: a side effect during a re-initialisation after a resume that fails (`Unavailable`, then the
+/// helper exits) disables the source.
+#[test]
+fn a_side_effect_before_a_failed_resume_disables_the_sdk() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start("resume-fail", &machine);
+    wait_for(&hub, "running", is(State::Running, None));
+    machine.lock().snapshots = resume_side_effect_snapshots("ResumeDrv");
+    s.resume();
+    assert_disabled_once(&machine, &hub, "ResumeDrv");
+    assert_eq!(machine.lock().snapshots_taken, 6);
+    s.stop();
+}
+
+/// SG3B-F01: a stop inside the initialisation window still compares the snapshots once the helper is gone,
+/// and persists the disabled state.
+#[test]
+fn a_side_effect_before_a_stop_is_persisted() {
+    let machine = FakeMachine::default();
+    machine.lock().snapshots = side_effect_snapshots("StopDrv");
+    let timings = Timings {
+        stop_wait: Duration::from_millis(300),
+        ..FAST
+    };
+    let (s, hub) = start_with("silent", &machine, timings);
+    // The helper's own Starting status (published since M9.17): the helper runs and has not reached Running.
+    wait_for(&hub, "starting", |st| {
+        st.state == State::Starting && st.detail == "fake"
+    });
+    s.stop();
+    let m = machine.lock();
+    assert_eq!(m.snapshots_taken, 3, "compared after the stop");
+    assert!(m.store.0.as_deref().unwrap_or_default().contains("StopDrv"));
+    assert_eq!(m.events.len(), 1, "{:?}", m.events);
+}
+
+/// OFF-EDGE (#120, BC-2862): a mark the broker cannot write holds the stop in memory with a detail that says it
+/// is not written (the window's delete command would find nothing), and is written again at every recheck; once
+/// written, the stop is the recorded one, with the usual event naming the value, and no helper starts again.
+#[test]
+fn a_mark_that_cannot_be_written_is_said_and_written_again_at_the_recheck() {
+    let machine = FakeMachine::default();
+    {
+        let mut m = machine.lock();
+        m.snapshots = side_effect_snapshots("EvilDrv");
+        m.failing_writes = 3;
+    }
+    let (s, hub) = start("ok", &machine);
+    let first = wait_for(&hub, "unwritten", |st| {
+        st.state == State::Disabled && st.detail.starts_with("RmsdkDisabled not written: ")
+    });
+    assert_eq!(first.reason, Some(ReasonCode::UnexpectedSideEffect));
+    assert!(first.detail.contains("UnexpectedSideEffect"), "{first:?}");
+    let written = wait_for(&hub, "written", |st| {
+        st.state == State::Disabled && st.detail.contains("new service EvilDrv")
+    });
+    assert!(!written.detail.contains("not written"), "{written:?}");
+    std::thread::sleep(FAST.recheck * 3);
+    s.stop();
+    let m = machine.lock();
+    assert_eq!(m.writes, 4, "three failed writes, then one that held");
+    assert!(m.store.0.as_deref().unwrap_or_default().contains("EvilDrv"));
+    assert_eq!(m.preflights, 1, "never started again");
+    assert_eq!(m.events.len(), 2, "{:?}", m.events);
+    assert!(
+        m.events[0].contains("could not be persisted")
+            && m.events[0].contains("again at every recheck")
+    );
+    assert!(m.events[1].contains("RmsdkDisabled") && m.events[1].contains("EvilDrv"));
+}
+
+/// OFF-EDGE (#120, DEC-173): the held stop carries the named code [`perfy_wire::broker::CODE_MARK_NOT_WRITTEN`], so
+/// the window can say the stop is not recorded without reading the detail; the stop once written, and the
+/// recorded stop the next rechecks read back from the store, carry 0.
+#[test]
+fn an_unwritten_stop_carries_its_code_and_the_written_one_zero() {
+    let machine = FakeMachine::default();
+    {
+        let mut m = machine.lock();
+        m.snapshots = side_effect_snapshots("EvilDrv");
+        m.failing_writes = 2;
+    }
+    let (s, hub) = start("ok", &machine);
+    let first = wait_for(&hub, "unwritten", |st| st.state == State::Disabled);
+    assert_eq!(
+        (first.reason, first.code),
+        (
+            Some(ReasonCode::UnexpectedSideEffect),
+            perfy_wire::broker::CODE_MARK_NOT_WRITTEN
+        ),
+        "{first:?}"
+    );
+    assert!(first.detail.starts_with("RmsdkDisabled not written: "));
+    let written = wait_for(&hub, "written", |st| {
+        st.state == State::Disabled && !st.detail.contains("not written")
+    });
+    assert_eq!(
+        (written.reason, written.code),
+        (Some(ReasonCode::UnexpectedSideEffect), 0),
+        "{written:?}"
+    );
+    std::thread::sleep(FAST.recheck * 3);
+    let later = hub.current(Source::Rmsdk);
+    s.stop();
+    let later = later.expect("a status");
+    assert_eq!((later.state, later.code), (State::Disabled, 0), "{later:?}");
+    assert_eq!(
+        machine.lock().writes,
+        3,
+        "two failed writes, then one that held"
+    );
+}
+
+/// ADM-SR-01: the held stop ends with the broker process, so a stop request writes the mark once more; when that
+/// write holds, the recorded event follows and the next broker finds the mark.
+#[test]
+fn a_stop_while_the_mark_is_unwritten_writes_it_once_more() {
+    let machine = FakeMachine::default();
+    {
+        let mut m = machine.lock();
+        m.snapshots = side_effect_snapshots("EvilDrv");
+        m.failing_writes = u32::MAX;
+    }
+    // No retry before the stop: the recheck is longer than the test.
+    let timings = Timings {
+        recheck: Duration::from_secs(60),
+        ..FAST
+    };
+    let (s, hub) = start_with("ok", &machine, timings);
+    wait_for(&hub, "unwritten", |st| {
+        st.state == State::Disabled && st.detail.starts_with("RmsdkDisabled not written: ")
+    });
+    machine.lock().failing_writes = 0;
+    s.stop();
+    let m = machine.lock();
+    assert_eq!(m.writes, 2, "the first write, then one at the stop");
+    assert!(m.store.0.as_deref().unwrap_or_default().contains("EvilDrv"));
+    assert_eq!(m.events.len(), 2, "{:?}", m.events);
+    assert!(
+        m.events[1].contains("disabled until an administrator deletes"),
+        "{:?}",
+        m.events
+    );
+}
+
+/// ADM-SR-01: a write that fails at the stop too says that the hold ends with this broker process.
+#[test]
+fn a_stop_whose_last_write_fails_says_the_hold_ends() {
+    let machine = FakeMachine::default();
+    {
+        let mut m = machine.lock();
+        m.snapshots = side_effect_snapshots("EvilDrv");
+        m.failing_writes = u32::MAX;
+    }
+    let timings = Timings {
+        recheck: Duration::from_secs(60),
+        ..FAST
+    };
+    let (s, hub) = start_with("ok", &machine, timings);
+    wait_for(&hub, "unwritten", |st| {
+        st.state == State::Disabled && st.detail.starts_with("RmsdkDisabled not written: ")
+    });
+    s.stop();
+    let m = machine.lock();
+    assert_eq!(m.writes, 2, "the first write, then one at the stop");
+    assert!(m.store.0.is_none());
+    assert_eq!(m.events.len(), 2, "{:?}", m.events);
+    assert!(
+        m.events[1].contains("could not be persisted at the broker's stop")
+            && m.events[1].contains("ends with this broker process"),
+        "{:?}",
+        m.events
+    );
+}
+
+/// A failed initialisation without a side effect is compared too and stays a configuration failure.
+#[test]
+fn a_failed_initialisation_without_a_side_effect_is_retried() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start("unavailable-exit", &machine);
+    wait_for(
+        &hub,
+        "not supported",
+        is(State::Unavailable, Some(ReasonCode::NotSupported)),
+    );
+    std::thread::sleep(FAST.config_retry * 3);
+    s.stop();
+    let m = machine.lock();
+    assert!(m.preflights >= 2, "retried");
+    assert!(m.snapshots_taken >= 4, "before and after each run");
+    assert!(m.store.0.is_none() && m.events.is_empty());
+}
+
+/// Without feature `rmsdk` nothing starts and the status says why.
+#[test]
+fn without_the_feature_no_helper_starts() {
+    let machine = FakeMachine::default();
+    let hub = Arc::new(Hub::default());
+    let m = Machined {
+        shared: machine.clone(),
+        store: SharedStore(machine.clone()),
+    };
+    let s = Supervisor::start(Box::new(m), launch("ok"), Arc::clone(&hub), FAST, false).unwrap();
+    wait_for(
+        &hub,
+        "feature",
+        is(State::Unavailable, Some(ReasonCode::BuiltWithoutFeature)),
+    );
+    s.stop();
+    assert_eq!(machine.lock().preflights, 0);
+}
+
+/// The production launch: this executable, `--helper rmsdk --sdk-dir`, System32-only PATH, the enabled
+/// mitigation set without dynamic-code prohibition or Win32k disable, a 25 % CPU cap, own-user pipes.
+#[test]
+fn the_production_launch_follows_the_mitigation_matrix() {
+    let l = Launch::production().unwrap();
+    assert_eq!(l.args, ["--helper", "rmsdk", "--sdk-dir"]);
+    assert_eq!(l.cpu_percent, 25);
+    let root = perfy_win::oscheck::system_root().unwrap();
+    assert_eq!(
+        l.env,
+        [
+            ("SystemRoot".to_owned(), root.clone()),
+            ("PATH".to_owned(), format!("{root}\\System32;{root}"))
+        ]
+    );
+    use perfy_win::helper::policy;
+    assert_eq!(l.policy[0] & policy::PROHIBIT_DYNAMIC_CODE, 0);
+    assert_eq!(l.policy[0] & policy::WIN32K_SYSTEM_CALL_DISABLE, 0);
+    assert_ne!(l.policy[0] & policy::STRICT_HANDLE_CHECKS, 0);
+    assert!(l.pipe_sddl.starts_with("O:S-1-") && l.pipe_sddl.contains("D:P(A;;FA;;;S-1-"));
+    assert!(!l.cwd.is_empty() && l.exe.starts_with(&l.cwd));
+}
+
+/// M9.6: the PawnIO launch adds the modules folder and the two optional mitigations to the production launch.
+#[test]
+fn the_pawnio_launch_adds_the_modules_folder_and_the_two_optional_mitigations() {
+    let l = Launch::pawnio().unwrap();
+    assert_eq!(
+        l.args,
+        [
+            "--helper".to_owned(),
+            "pawnio".to_owned(),
+            "--modules-dir".to_owned(),
+            format!("{}\\pawnio", l.cwd),
+            "--pawnio-dir".to_owned()
+        ]
+    );
+    use perfy_win::helper::policy;
+    assert_ne!(l.policy[0] & policy::PROHIBIT_DYNAMIC_CODE, 0);
+    assert_ne!(l.policy[0] & policy::WIN32K_SYSTEM_CALL_DISABLE, 0);
+    assert_eq!(l.policy[0] & policy::BLOCK_NON_MICROSOFT_BINARIES, 0);
+    assert_eq!(l.env, Launch::production().unwrap().env);
+}
+
+// RS-3 (DEC-185): the helpers idle without a listener.
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+fn audience(attached: usize, subscriptions: u64) -> Audience {
+    Audience {
+        attached,
+        subscriptions,
+    }
+}
+
+/// RS-3: the supervisor's start counts as a subscriber seen then; without one the helper is wanted for one
+/// period, not after.
+#[test]
+fn without_a_subscriber_a_helper_is_wanted_one_period_after_the_start() {
+    let t0 = Instant::now();
+    let mut l = Listening::new(t0, audience(0, 7));
+    assert!(l.observe(
+        t0 + MINUTE - Duration::from_millis(1),
+        audience(0, 7),
+        MINUTE
+    ));
+    assert!(!l.observe(t0 + MINUTE, audience(0, 7), MINUTE));
+}
+
+/// RS-3: an attached subscriber keeps the helper wanted however long; after it left, one period more.
+#[test]
+fn an_attached_subscriber_keeps_the_helper_wanted_then_one_period_more() {
+    let t0 = Instant::now();
+    let mut l = Listening::new(t0, audience(0, 0));
+    let left = t0 + 10 * MINUTE;
+    assert!(l.observe(left, audience(1, 1), MINUTE));
+    assert!(l.observe(
+        left + MINUTE - Duration::from_millis(1),
+        audience(0, 1),
+        MINUTE
+    ));
+    assert!(!l.observe(left + MINUTE, audience(0, 1), MINUTE));
+}
+
+/// RS-3: a subscriber that came and left between two looks (the subscription count changed, none attached) is a
+/// subscriber seen at the look: it wakes an idle helper and resets the period.
+#[test]
+fn a_subscriber_that_came_and_left_between_two_looks_resets_the_period() {
+    let t0 = Instant::now();
+    let mut l = Listening::new(t0, audience(0, 3));
+    let look = t0 + 5 * MINUTE;
+    assert!(!l.observe(look, audience(0, 3), MINUTE), "idle before");
+    assert!(l.observe(look + Duration::from_secs(1), audience(0, 4), MINUTE));
+    assert!(l.observe(look + MINUTE, audience(0, 4), MINUTE));
+    assert!(!l.observe(
+        look + MINUTE + Duration::from_secs(1),
+        audience(0, 4),
+        MINUTE
+    ));
+}
+
+/// RS-3, no start and stop storm: a client that connects for a moment, again and again (every 1 to 90 s, the
+/// looks once a second for two hours), never makes a run shorter than one period, so the helper starts at most
+/// once per period.
+#[test]
+fn a_client_that_connects_and_leaves_repeatedly_never_makes_a_run_shorter_than_a_period() {
+    let t0 = Instant::now();
+    let mut l = Listening::new(t0, audience(0, 0));
+    let mut subscriptions = 0u64;
+    let mut next_visit = 1u64;
+    let mut gap = 1u64;
+    let mut wanted = true;
+    let mut run_started = 0u64;
+    let mut starts = 1u64;
+    let mut shortest = u64::MAX;
+    for s in 1..=7200u64 {
+        if s == next_visit {
+            subscriptions += 1;
+            // 1, 2, 4, ... 64, then 90 s between visits, then from 1 again.
+            gap = if gap >= 90 { 1 } else { (gap * 2).min(90) };
+            next_visit = s + gap;
+        }
+        let now = t0 + Duration::from_secs(s);
+        let w = l.observe(now, audience(0, subscriptions), MINUTE);
+        if w && !wanted {
+            starts += 1;
+            run_started = s;
+        }
+        if !w && wanted {
+            shortest = shortest.min(s - run_started);
+        }
+        wanted = w;
+    }
+    assert!(shortest >= MINUTE.as_secs(), "a run of {shortest} s");
+    assert!(starts <= 7200 / MINUTE.as_secs() + 1, "{starts} starts");
+    assert!(starts > 1, "the scenario idles at least once");
+}
+
+/// The test timings of the idle tests: idle one second after the last subscriber.
+const IDLE_FAST: Timings = Timings {
+    idle_after: Duration::from_secs(1),
+    ..FAST
+};
+
+fn idle(st: &Status) -> bool {
+    st.state == State::Unavailable
+        && st.reason == Some(ReasonCode::Transient)
+        && st.detail.starts_with(IDLE_PREFIX)
+}
+
+/// The rmsdk statuses of a subscription: its current ones, then those queued.
+fn statuses(
+    rx: &crate::broker::hub::Subscription,
+    first: Vec<crate::broker::hub::Item>,
+) -> Vec<Status> {
+    first
+        .into_iter()
+        .chain(rx.try_iter())
+        .filter_map(|i| match i {
+            crate::broker::hub::Item::Status(Source::Rmsdk, s) => Some(s),
+            _ => None,
+        })
+        .collect()
+}
+
+/// RS-3: with no subscriber for the period, the running helper is stopped and the source reported idle, with a
+/// state event; it is not started again while nobody subscribes, and nothing is held against it.
+#[test]
+fn without_a_subscriber_the_helper_is_stopped_and_reported_idle() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start_with("ok", &machine, IDLE_FAST);
+    wait_for(&hub, "running", is(State::Running, None));
+    let st = wait_for(&hub, "idle", |st| st.state != State::Running);
+    assert!(idle(&st), "{st:?}");
+    assert_eq!(st.detail, "idle: no collector for 1 s");
+    std::thread::sleep(IDLE_FAST.listener_check * 10);
+    assert!(idle(&hub.current(Source::Rmsdk).unwrap()));
+    s.stop();
+    let m = machine.lock();
+    assert_eq!(m.preflights, 1, "not started again");
+    assert!(m.events.is_empty() && m.store.0.is_none(), "{:?}", m.events);
+    assert_eq!(
+        m.infos.last().unwrap(),
+        "rmsdk: Unavailable (Transient): idle: no collector for 1 s"
+    );
+}
+
+/// RS-3: an attached subscriber keeps the helper running past the period; once it left, the helper idles one
+/// period later.
+#[test]
+fn a_subscriber_keeps_the_helper_running() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start_with("ok", &machine, IDLE_FAST);
+    let (_, rx) = hub.subscribe();
+    wait_for(&hub, "running", is(State::Running, None));
+    let end = Instant::now() + IDLE_FAST.idle_after * 3;
+    while Instant::now() < end {
+        assert_eq!(
+            hub.current(Source::Rmsdk),
+            Some(Status::new(State::Running, None, 0, ""))
+        );
+        // A subscriber that keeps up (a full queue would drop it).
+        while rx.try_recv().is_ok() {}
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(rx);
+    let left = Instant::now();
+    wait_for(&hub, "idle", idle);
+    assert!(
+        left.elapsed() >= IDLE_FAST.idle_after,
+        "{:?}",
+        left.elapsed()
+    );
+    s.stop();
+    assert_eq!(machine.lock().preflights, 1);
+}
+
+/// RS-3: a subscriber wakes an idle helper: it receives the idle status first, then the start as after a failure
+/// (the gates, one snapshot before the spawn, one at Running; no settle phase), then the samples.
+#[test]
+fn a_subscriber_restarts_an_idle_helper() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start_with("ok", &machine, IDLE_FAST);
+    wait_for(&hub, "idle", idle);
+    assert_eq!(machine.lock().snapshots_taken, 3, "the first start");
+    let (first, rx) = hub.subscribe();
+    let seen = statuses(&rx, first);
+    assert!(idle(&seen[0]), "the current status first: {seen:?}");
+    let sample = loop {
+        if let crate::broker::hub::Item::Sample(_, sample) =
+            rx.recv_timeout(Duration::from_secs(30)).unwrap()
+        {
+            break sample;
+        }
+    };
+    assert_eq!(sample.get(RmField::Temperature), Some(55.5));
+    s.stop();
+    let m = machine.lock();
+    assert_eq!((m.preflights, m.snapshots_taken), (2, 5));
+    let settles = m.infos.iter().filter(|i| i.contains("settled")).count();
+    assert_eq!(settles, 1, "the first start only: {:?}", m.infos);
+}
+
+/// RS-3, DEC-91: a resume while idle makes the next start settle first (devices may still re-enumerate when a
+/// collector connects soon after the wake).
+#[test]
+fn a_resume_while_idle_makes_the_next_start_settle() {
+    let machine = FakeMachine::default();
+    let (s, hub) = start_with("ok", &machine, IDLE_FAST);
+    wait_for(&hub, "idle", idle);
+    s.resume();
+    // The supervisor takes the resume from its queue at once; the subscriber comes after it.
+    std::thread::sleep(Duration::from_millis(500));
+    let (_, _rx) = hub.subscribe();
+    wait_for(&hub, "running again", is(State::Running, None));
+    s.stop();
+    let m = machine.lock();
+    assert_eq!(
+        m.snapshots_taken, 6,
+        "the first start, then two to settle, one after"
+    );
+    let line = m
+        .infos
+        .iter()
+        .find(|i| i.contains("settled") && i.contains(" after a resume while idle "))
+        .unwrap_or_else(|| panic!("{:?}", m.infos));
+    assert!(line.starts_with("rmsdk: the services settled "), "{line}");
+}
+
+/// RS-3, SG3B-F01: an idle stop of a helper still in its start window (no Running yet) compares the services as
+/// every other end of the window: a side effect disables the source, and a subscriber does not start it again.
+#[test]
+fn an_idle_stop_in_the_start_window_takes_the_side_effect_check() {
+    let machine = FakeMachine::default();
+    machine.lock().snapshots = side_effect_snapshots("IdleDrv");
+    // The init timeout is past the wait of `wait_for`: only the idle stop ends the window in time.
+    let timings = Timings {
+        init_timeout: Duration::from_secs(60),
+        stop_wait: Duration::from_millis(200),
+        ..IDLE_FAST
+    };
+    let (s, hub) = start_with("silent", &machine, timings);
+    wait_for(
+        &hub,
+        "disabled",
+        is(State::Disabled, Some(ReasonCode::UnexpectedSideEffect)),
+    );
+    let (_, _rx) = hub.subscribe();
+    assert_disabled_once(&machine, &hub, "IdleDrv");
+    s.stop();
+}
+
+/// RS-3: a crash-looping helper idles at its next start without a subscriber (no start while idle), and keeps
+/// its failure count: the first failure after a subscriber woke it is a crash loop again, not a fresh first
+/// failure.
+#[test]
+fn a_crash_looping_helper_idles_and_keeps_its_failure_count() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        idle_after: Duration::from_secs(5),
+        ..FAST
+    };
+    let (s, hub) = start_with("crash", &machine, timings);
+    wait_for(
+        &hub,
+        "crash loop",
+        is(State::Unavailable, Some(ReasonCode::CrashLoop)),
+    );
+    wait_for(&hub, "idle", idle);
+    let preflights = machine.lock().preflights;
+    std::thread::sleep(FAST.crash_loop_retry * 3);
+    assert_eq!(machine.lock().preflights, preflights, "no start while idle");
+    let (_, _rx) = hub.subscribe();
+    let st = wait_for(&hub, "the next failure", |st| {
+        st.state == State::Unavailable && !idle(st)
+    });
+    assert_eq!(st.reason, Some(ReasonCode::CrashLoop), "{st:?}");
+    assert!(st.code > FAST.crash_loop_after, "{st:?}");
+    s.stop();
+}
+
+/// RS-3: a subscriber that arrives while the idle stop is under way is not lost: the helper starts again at once,
+/// without an idle status in between. The helper is in its start window, so the stop ends with the after
+/// snapshot; the machine is held from before the stop was due, so the supervisor waits in that snapshot, and the
+/// subscriber comes then.
+#[test]
+fn a_subscriber_arriving_while_the_helper_stops_starts_it_again() {
+    let machine = FakeMachine::default();
+    let timings = Timings {
+        init_timeout: Duration::from_secs(60),
+        stop_wait: Duration::from_millis(200),
+        ..IDLE_FAST
+    };
+    let (s, hub) = start_with("silent", &machine, timings);
+    wait_for(&hub, "in the start window", |st| st.detail == "fake");
+    let (first, rx) = {
+        let _held = machine.lock();
+        std::thread::sleep(IDLE_FAST.idle_after + Duration::from_millis(1500));
+        hub.subscribe()
+    };
+    wait_for(&hub, "started again", |st| {
+        st.detail == "fake" && machine.lock().preflights == 2
+    });
+    let seen = statuses(&rx, first);
+    assert!(!seen.iter().any(idle), "{seen:?}");
+    s.stop();
+    let m = machine.lock();
+    assert!(m.events.is_empty() && m.store.0.is_none(), "{:?}", m.events);
+}
+
+/// Sends a record of the fake helper.
+fn send(channel: &mut perfy_win::helper::ChildChannel, seq: &mut u64, body: Body) {
+    let r = Record {
+        source: Source::Rmsdk,
+        seq: *seq,
+        qpc: perfy_win::clock::qpc_now(),
+        body,
+    };
+    *seq += 1;
+    channel.send(&r.encode().unwrap()).unwrap();
+}
+
+fn status(state: State, reason: Option<ReasonCode>) -> Body {
+    Body::Status(Status::new(state, reason, 0, "fake"))
+}
+
+/// Not a test on its own: the helper process of the supervisor tests. `PERFY_T_HELPER` selects what it does.
+#[test]
+#[ignore = "helper process of the supervisor tests"]
+fn fake_helper() {
+    let mode = std::env::var("PERFY_T_HELPER").unwrap();
+    let mut channel = perfy_win::helper::ChildChannel::from_environment().unwrap();
+    let mut seq = 0u64;
+    let end = Instant::now() + Duration::from_secs(60);
+    match mode.as_str() {
+        "crash" => {
+            send(&mut channel, &mut seq, status(State::Starting, None));
+            std::process::exit(9);
+        }
+        "garbage" => {
+            channel.send(&[0x55; RECORD_LEN]).unwrap();
+        }
+        "sample-first" => {
+            let s = RmSample::from_raw(4, &[50.0; RmField::COUNT]);
+            send(&mut channel, &mut seq, Body::Sample(s));
+        }
+        "bad-seq" => {
+            seq = 5;
+            send(&mut channel, &mut seq, status(State::Starting, None));
+        }
+        "config" => {
+            send(&mut channel, &mut seq, status(State::Starting, None));
+            send(
+                &mut channel,
+                &mut seq,
+                status(State::Unavailable, Some(ReasonCode::HashNotAllowListed)),
+            );
+            return;
+        }
+        "silent-after-running" => {
+            send(&mut channel, &mut seq, status(State::Starting, None));
+            send(&mut channel, &mut seq, status(State::Running, None));
+        }
+        "silent" => {
+            send(&mut channel, &mut seq, status(State::Starting, None));
+        }
+        "flood" | "flood-long" => {
+            send(&mut channel, &mut seq, status(State::Starting, None));
+            send(&mut channel, &mut seq, status(State::Running, None));
+            let mut raw = [-1.0; RmField::COUNT];
+            raw[0] = 55.5;
+            std::thread::sleep(Duration::from_secs(1));
+            // `flood`: fewer drops than the end of the run takes; `flood-long`: more.
+            let n = if mode == "flood" { 200 } else { 2000 };
+            for _ in 0..n {
+                send(
+                    &mut channel,
+                    &mut seq,
+                    Body::Sample(RmSample::from_raw(4, &raw)),
+                );
+            }
+            let mut command = [0u8; COMMAND_LEN];
+            while Instant::now() < end {
+                if !matches!(
+                    channel.poll_command(&mut command).unwrap(),
+                    perfy_win::helper::Poll::Empty
+                ) {
+                    return;
+                }
+                send(
+                    &mut channel,
+                    &mut seq,
+                    Body::Sample(RmSample::from_raw(4, &raw)),
+                );
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            return;
+        }
+        "flood-status" => {
+            send(&mut channel, &mut seq, status(State::Starting, None));
+            send(&mut channel, &mut seq, status(State::Running, None));
+            std::thread::sleep(Duration::from_secs(1));
+            // Each status differs from the one before (state or detail), so the hub would publish every one.
+            for i in 0..2000u32 {
+                let body = if i % 2 == 0 {
+                    Body::Status(Status::new(
+                        State::Unavailable,
+                        Some(ReasonCode::Transient),
+                        i,
+                        "flapping",
+                    ))
+                } else {
+                    status(State::Running, None)
+                };
+                if channel
+                    .send(
+                        &Record {
+                            source: Source::Rmsdk,
+                            seq,
+                            qpc: perfy_win::clock::qpc_now(),
+                            body,
+                        }
+                        .encode()
+                        .unwrap(),
+                    )
+                    .is_err()
+                {
+                    // Ended by the supervisor.
+                    return;
+                }
+                seq += 1;
+            }
+        }
+        "paced-statuses" => {
+            send(&mut channel, &mut seq, status(State::Starting, None));
+            send(&mut channel, &mut seq, status(State::Running, None));
+            let raw = [50.0; RmField::COUNT];
+            let mut command = [0u8; COMMAND_LEN];
+            let mut tick = 0u32;
+            while Instant::now() < end {
+                if !matches!(
+                    channel.poll_command(&mut command).unwrap(),
+                    perfy_win::helper::Poll::Empty
+                ) {
+                    return;
+                }
+                // Every 500 ms from 500 ms on, 6 times: Unavailable and Running in turn (a contended PCI
+                // mutex and its recovery).
+                if tick > 0 && tick.is_multiple_of(5) && tick <= 30 {
+                    let body = if (tick / 5) % 2 == 1 {
+                        Body::Status(Status::new(
+                            State::Unavailable,
+                            Some(ReasonCode::Contended),
+                            0,
+                            "contended",
+                        ))
+                    } else {
+                        status(State::Running, None)
+                    };
+                    send(&mut channel, &mut seq, body);
+                }
+                send(
+                    &mut channel,
+                    &mut seq,
+                    Body::Sample(RmSample::from_raw(4, &raw)),
+                );
+                tick += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            return;
+        }
+        "unavailable-exit" => {
+            send(&mut channel, &mut seq, status(State::Starting, None));
+            send(
+                &mut channel,
+                &mut seq,
+                status(State::Unavailable, Some(ReasonCode::NotSupported)),
+            );
+            return;
+        }
+        "ok" | "resume-fail" => {
+            send(&mut channel, &mut seq, status(State::Starting, None));
+            send(&mut channel, &mut seq, status(State::Running, None));
+            let mut raw = [-1.0; RmField::COUNT];
+            raw[0] = 55.5;
+            let mut command = [0u8; COMMAND_LEN];
+            while Instant::now() < end {
+                match channel.poll_command(&mut command).unwrap() {
+                    perfy_win::helper::Poll::Command => match Command::decode(&command).unwrap() {
+                        Command::Stop => return,
+                        Command::Resume => {
+                            send(&mut channel, &mut seq, status(State::Starting, None));
+                            if mode == "resume-fail" {
+                                send(
+                                    &mut channel,
+                                    &mut seq,
+                                    status(State::Unavailable, Some(ReasonCode::NotSupported)),
+                                );
+                                return;
+                            }
+                            send(&mut channel, &mut seq, status(State::Running, None));
+                        }
+                    },
+                    perfy_win::helper::Poll::Closed => return,
+                    perfy_win::helper::Poll::Empty => {}
+                }
+                send(
+                    &mut channel,
+                    &mut seq,
+                    Body::Sample(RmSample::from_raw(4, &raw)),
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            return;
+        }
+        other if other.starts_with("pci-held:") => {
+            // The real sampling loop on a scripted SDK, with the real PCI mutex code on the test's name.
+            struct Sdk;
+            impl crate::broker::rmsdk_helper::Sdk for Sdk {
+                fn init(&mut self) -> Result<(), crate::broker::rmsdk_helper::Failure> {
+                    Ok(())
+                }
+                fn read(&mut self) -> Result<RmSample, crate::broker::rmsdk_helper::ReadError> {
+                    Ok(RmSample::from_raw(4, &[50.0; RmField::COUNT]))
+                }
+                fn shutdown(&mut self) {}
+                fn audit(&mut self) -> Result<(), crate::broker::rmsdk_helper::Failure> {
+                    Ok(())
+                }
+            }
+            let name = other.trim_start_matches("pci-held:");
+            let mut pci = crate::broker::rmsdk_helper::PciMutex::injected(name);
+            let mut channel = crate::broker::rmsdk_helper::PipeChannel(channel);
+            crate::broker::rmsdk_helper::run(
+                &mut Sdk,
+                &mut channel,
+                &crate::broker::rmsdk_helper::SystemClock,
+                &mut pci,
+            );
+            return;
+        }
+        other => panic!("unknown mode {other}"),
+    }
+    // The misbehaving modes then stay silent until they are stopped.
+    while Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

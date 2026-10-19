@@ -1,0 +1,19 @@
+# Text files use LF in the repository and working tree by default.
+* text=auto eol=lf
+
+# PowerShell and batch scripts keep CRLF for Windows PowerShell 5.1 friendliness.
+*.ps1  text eol=crlf
+*.psm1 text eol=crlf
+*.psd1 text eol=crlf
+*.cmd  text eol=crlf
+*.bat  text eol=crlf
+
+# Binary content.
+*.png binary
+*.ico binary
+*.res binary
+*.rgba binary
+*.bin binary
+*.cab binary
+*.msi binary
+*.ptrace binary

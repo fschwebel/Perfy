@@ -1,0 +1,443 @@
+//! The writer thread: acknowledged flushes, status counters, maintenance at start, on its interval and on
+//! request, and a full disk seen through the status.
+
+use super::*;
+use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, frame, ts};
+use crate::writer::StagePolicy;
+use perfy_model::frame::{GroupId, SampleFlags};
+use perfy_model::identity::SeriesId;
+use perfy_model::time::ManualClock;
+use perfy_testkit::TestDir;
+
+const G1: GroupId = GroupId(1);
+const STATUS_WAIT: Duration = Duration::from_secs(10);
+
+fn one(series: SeriesId, tick: i64) -> GroupFrame {
+    frame(G1, tick, &[(series, Some(1.0), SampleFlags::NONE)])
+}
+
+fn config(clock: &Arc<ManualClock>, every: Option<Duration>) -> ThreadConfig {
+    let clock: Arc<dyn Clock> = Arc::clone(clock) as Arc<dyn Clock>;
+    ThreadConfig {
+        maintenance_every: every,
+        ..ThreadConfig::new(clock)
+    }
+}
+
+fn clock_at(t: i64) -> Arc<ManualClock> {
+    Arc::new(ManualClock::new(ts(t)))
+}
+
+fn stage_rows(dir: &TestDir) -> i64 {
+    let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadOnly).expect("open");
+    conn.query_row("SELECT count(*) FROM stage", [], |r| r.get(0))
+        .expect("count")
+}
+
+#[test]
+fn flushes_are_acknowledged_and_the_shutdown_stages_what_is_pending() {
+    let dir = TestDir::new("thread-flush");
+    let (w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&G1][0];
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    for i in 0..3 {
+        handle.send(one(s, BASE + i * SECOND)).expect("send");
+    }
+    handle
+        .sender()
+        .send(one(s, BASE + SECOND))
+        .expect("send a stale tick");
+    let report = handle.flush().expect("flush");
+    assert_eq!((report.written, report.rejected_frames), (3, 1));
+    handle.send(one(s, BASE + 3 * SECOND)).expect("send");
+    assert_eq!(handle.shutdown().expect("shutdown").written, 1);
+    assert_eq!(stage_rows(&dir), 2);
+}
+
+/// The status gives the thread's clock time of the last stage commit: none before it, then the time of the
+/// flush that committed, unchanged by a flush with nothing pending, then the time of a commit made by the stage
+/// policy while frames arrive.
+#[test]
+fn the_status_gives_the_time_of_the_last_stage_commit() {
+    let dir = TestDir::new("thread-last-stage");
+    let (w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&G1][0];
+    let clock = clock_at(BASE);
+    let handle = spawn(w, config(&clock, None)).expect("spawn");
+    handle.send(one(s, BASE)).expect("send");
+    let at = |h: &WriterHandle| h.status(STATUS_WAIT).expect("status").last_stage_commit;
+    assert_eq!(at(&handle), None);
+    clock.advance_micros(7 * SECOND);
+    handle.flush().expect("flush");
+    assert_eq!(at(&handle), Some(ts(BASE + 7 * SECOND)));
+    clock.advance_micros(SECOND);
+    handle.flush().expect("nothing pending");
+    assert_eq!(at(&handle), Some(ts(BASE + 7 * SECOND)));
+    // The policy commits once the pending ticks span 5 s.
+    clock.advance_micros(SECOND);
+    for i in 1..=6 {
+        handle.send(one(s, BASE + i * SECOND)).expect("send");
+    }
+    assert_eq!(at(&handle), Some(ts(BASE + 9 * SECOND)));
+    handle.shutdown().expect("shutdown");
+}
+
+/// A sampler thread registers a series described after start, writes it and flushes, all through its sender.
+#[test]
+fn a_sender_registers_new_series_and_flushes() {
+    let dir = TestDir::new("thread-register");
+    let (w, series) = fixture(dir.path(), StagePolicy::default());
+    let known = series[&G1][0];
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    let sender = handle.sender();
+    let wait = Duration::from_secs(10);
+    let new = sender
+        .register_series(&crate::testutil::desc("test.added", 0.1), G1, wait)
+        .expect("register");
+    assert_ne!(new, known);
+    let again = sender
+        .register_series(&crate::testutil::desc("test.added", 0.1), G1, wait)
+        .expect("register again");
+    assert_eq!(again, new, "the same key keeps its id");
+    sender
+        .send(frame(
+            G1,
+            BASE,
+            &[
+                (known, Some(1.0), SampleFlags::NONE),
+                (new, Some(2.0), SampleFlags::NONE),
+            ],
+        ))
+        .expect("send");
+    let report = sender.flush(wait).expect("flush");
+    assert_eq!(report.written, 2);
+    assert_eq!(stage_rows(&dir), 1);
+    handle.shutdown().expect("shutdown");
+}
+
+/// Seals on a new block's first tick count as well as maintenance seals (one status for every seal). The stale
+/// frame's time-step event is pending, so the seal stages everything first (BC-2500): nothing stays pending.
+#[test]
+fn the_status_counts_frames_pending_samples_and_every_seal() {
+    let dir = TestDir::new("thread-status");
+    let (w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&G1][0];
+    let boundary = BASE + 4 * HOUR;
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    for i in (1..=3).rev() {
+        handle.send(one(s, boundary - i * SECOND)).expect("send");
+    }
+    handle.send(one(s, boundary - 2 * SECOND)).expect("stale");
+    handle.send(one(s, boundary)).expect("new block");
+    let status = handle.status(STATUS_WAIT).expect("status");
+    assert_eq!(
+        status,
+        WriterStatus {
+            frames_accepted: 4,
+            frames_rejected: 1,
+            series: 9,
+            pending_samples: 0,
+            blocks_sealed: 1,
+            daily_done: None,
+            disk_full_since: None,
+            last_error: None,
+            last_stage_commit: Some(ts(BASE)),
+            processes: Default::default(),
+        }
+    );
+    handle.shutdown().expect("shutdown");
+}
+
+fn section(tick: i64, pids: &[u64]) -> perfy_model::process::ProcessSection {
+    perfy_model::process::ProcessSection {
+        group: G1,
+        tick: crate::testutil::ts(tick),
+        activity: perfy_model::process::Activity::Unknown,
+        data: perfy_model::process::ProcessTick {
+            rows: pids
+                .iter()
+                .map(|&pid| perfy_model::process::ProcessRow {
+                    pid,
+                    create_time: 1,
+                    parent_pid: 4,
+                    image: std::sync::Arc::from("cargo.exe"),
+                    cpu_time: Some(5),
+                    working_set: 1 << 20,
+                    private_bytes: 1 << 20,
+                    io_read_bytes: None,
+                    io_write_bytes: None,
+                    threads: 1,
+                    max_thread_busy: None,
+                    busiest_thread_id: None,
+                    saturated_threads: 0,
+                    gpu: None,
+                    session: None,
+                    in_run: false,
+                })
+                .collect(),
+            other: perfy_model::process::OtherBucket::default(),
+            foreground: None,
+        },
+    }
+}
+
+/// A process section sent before its frame is stored with it; one that never meets its frame (another
+/// tick, or followed by another section) is dropped and counted.
+#[test]
+fn process_sections_are_stored_with_the_next_frame_of_their_tick() {
+    let dir = TestDir::new("writer-thread-procs");
+    let (w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&G1][0];
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    let sender = handle.sender();
+    sender
+        .send_processes(section(BASE, &[10, 11]))
+        .expect("section");
+    sender.send(one(s, BASE)).expect("frame");
+    sender
+        .send_processes(section(BASE + 5 * SECOND, &[10]))
+        .expect("other tick");
+    sender.send(one(s, BASE + SECOND)).expect("frame");
+    sender
+        .send_processes(section(BASE + 2 * SECOND, &[10]))
+        .expect("replaced");
+    sender
+        .send_processes(section(BASE + 2 * SECOND, &[10, 12]))
+        .expect("section");
+    sender.send(one(s, BASE + 2 * SECOND)).expect("frame");
+    let status = handle.status(STATUS_WAIT).expect("status");
+    assert_eq!(
+        status.processes,
+        crate::writer::ProcStats {
+            sections: 2,
+            rows: 4,
+            dropped_sections: 2,
+            unstored_rows: 0,
+            thinned_sections: 0,
+        }
+    );
+    handle.shutdown().expect("shutdown");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    let read = crate::proc_query::read_procs(
+        w.connection(),
+        Some(w.block()),
+        crate::testutil::ts(BASE),
+        crate::testutil::ts(BASE + HOUR),
+    )
+    .expect("read");
+    let ticks: Vec<(i64, usize)> = read
+        .ticks
+        .iter()
+        .map(|(_, t)| (t.tick.micros() - BASE, t.rows.len()))
+        .collect();
+    assert_eq!(ticks, [(0, 2), (2 * SECOND, 2)]);
+}
+
+/// Regression: a frame of another group sent by another thread between a section and its frame (the label
+/// frames of the online classifier, M6b) must not take the section away from its frame.
+#[test]
+fn a_frame_of_another_group_between_a_section_and_its_frame_keeps_the_section() {
+    let dir = TestDir::new("writer-thread-procs-interleaved");
+    let (w, series) = fixture(dir.path(), StagePolicy::default());
+    let s1 = series[&G1][0];
+    let g2 = GroupId(2);
+    let s2 = series[&g2][0];
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    let sender = handle.sender();
+    sender
+        .send_processes(section(BASE, &[10, 11]))
+        .expect("section");
+    sender
+        .send(frame(g2, BASE, &[(s2, Some(1.0), SampleFlags::NONE)]))
+        .expect("other group");
+    sender.send(one(s1, BASE)).expect("frame");
+    let status = handle.status(STATUS_WAIT).expect("status");
+    assert_eq!(
+        (status.processes.sections, status.processes.dropped_sections),
+        (1, 0)
+    );
+    handle.shutdown().expect("shutdown");
+}
+
+/// Samples of the previous day (accepted before the thread starts) are sealed by the pass at start, the
+/// daily job runs, and a frame in the sealed block is refused.
+#[test]
+fn maintenance_at_start_seals_idle_groups_and_runs_the_daily_job() {
+    let dir = TestDir::new("thread-start");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&G1][0];
+    let day_before = BASE + DAY - 2 * HOUR;
+    for i in 0..10 {
+        assert!(w.accept(&one(s, day_before + i * SECOND)).expect("accept"));
+    }
+    let clock = clock_at(BASE + DAY + HOUR);
+    let handle = spawn(w, config(&clock, Some(Duration::from_secs(3600)))).expect("spawn");
+    handle
+        .send(one(s, day_before + 20 * SECOND))
+        .expect("sealed");
+    handle.send(one(s, BASE + DAY + HOUR)).expect("today");
+    let status = handle.status(STATUS_WAIT).expect("status");
+    assert_eq!(status.blocks_sealed, 1, "{status:?}");
+    assert_eq!((status.frames_accepted, status.frames_rejected), (1, 1));
+    assert_eq!(status.pending_samples, 1, "sealed samples are durable");
+    assert_eq!(status.daily_done, Some(ts(BASE + DAY)));
+    assert_eq!(status.last_error, None);
+    assert_eq!(handle.shutdown().expect("shutdown").written, 1);
+}
+
+/// Maintenance repeats while no command arrives: once the clock leaves the block, the next pass seals it.
+#[test]
+fn maintenance_repeats_on_its_interval() {
+    let dir = TestDir::new("thread-interval");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&G1][0];
+    let block_end = BASE + 4 * HOUR;
+    assert!(w.accept(&one(s, block_end - 120 * SECOND)).expect("accept"));
+    let clock = clock_at(block_end - 60 * SECOND);
+    let handle = spawn(w, config(&clock, Some(Duration::from_millis(20)))).expect("spawn");
+    assert_eq!(handle.status(STATUS_WAIT).expect("status").blocks_sealed, 0);
+    clock.advance_micros(90 * SECOND);
+    let deadline = Instant::now() + STATUS_WAIT;
+    let mut status = handle.status(STATUS_WAIT).expect("status");
+    while status.blocks_sealed == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        status = handle.status(STATUS_WAIT).expect("status");
+    }
+    assert_eq!(status.blocks_sealed, 1);
+    assert_eq!(status.last_error, None);
+    assert_eq!(handle.shutdown().expect("shutdown").written, 0);
+}
+
+/// Before 00:05 UTC the daily job is not due; a pass on request seals the previous day's block.
+#[test]
+fn maintenance_on_request_reports_what_it_did() {
+    let dir = TestDir::new("thread-request");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&G1][0];
+    assert!(w.accept(&one(s, BASE + DAY - 60 * SECOND)).expect("accept"));
+    let clock = clock_at(BASE + DAY + 60 * SECOND);
+    let handle = spawn(w, config(&clock, None)).expect("spawn");
+    assert_eq!(
+        handle.maintain().expect("maintain"),
+        Maintenance {
+            blocks_sealed: 1,
+            daily: None,
+            vacuumed_pages: 0,
+            rewrite: Default::default(),
+        }
+    );
+    clock.advance_micros(5 * 60 * SECOND);
+    let pass = handle.maintain().expect("maintain");
+    assert_eq!(pass.blocks_sealed, 0);
+    assert_eq!(
+        pass.daily.map(|d| d.days_rolled_up),
+        Some(vec![ts(BASE)]),
+        "from 00:05 UTC the daily job rolls up the previous day"
+    );
+    assert_eq!(
+        handle.maintain().expect("maintain").daily,
+        None,
+        "once a day"
+    );
+    handle.shutdown().expect("shutdown");
+}
+
+/// While the disk is full, the status says so and a flush is an error (nothing unwritten is acknowledged).
+#[test]
+fn a_full_disk_shows_in_the_status_and_fails_flushes() {
+    let dir = TestDir::new("thread-full");
+    let (w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&G1][0];
+    let pages: i64 = w
+        .connection()
+        .pragma_query_value(None, "page_count", |r| r.get(0))
+        .expect("page_count");
+    w.connection()
+        .pragma_update(None, "max_page_count", pages)
+        .expect("max_page_count");
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    let mut tick = BASE;
+    let full = loop {
+        for _ in 0..50 {
+            tick += SECOND;
+            handle.send(one(s, tick)).expect("send");
+        }
+        let status = handle.status(STATUS_WAIT).expect("status");
+        if status.disk_full_since.is_some() || tick > BASE + 20_000 * SECOND {
+            break status;
+        }
+    };
+    assert!(full.disk_full_since.is_some(), "SQLITE_FULL never came");
+    assert_eq!(full.frames_rejected, 0, "samples are kept in memory");
+    let e = handle.flush().expect_err("a flush cannot commit");
+    assert!(e.contains("full"), "{e}");
+    let status = handle.status(STATUS_WAIT).expect("status");
+    assert!(
+        status
+            .last_error
+            .as_deref()
+            .is_some_and(|l| l.starts_with("flush: ")),
+        "{status:?}"
+    );
+    assert!(handle.shutdown().is_err());
+}
+
+/// A sampler sends inventory snapshots through its sender: the writer stores a changed one with its change
+/// event and skips an unchanged one (M2b.10).
+#[test]
+fn inventory_snapshots_sent_to_the_thread_are_stored_when_they_change() {
+    use perfy_model::inventory::{Item, Snapshot};
+    let dir = TestDir::new("thread-inventory");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    let snap = |t: i64, v: &str| {
+        Snapshot::new(ts(t), vec![Item::new("pagefile.mode", v).expect("item")]).expect("snapshot")
+    };
+    let sender = handle.sender();
+    sender.inventory(snap(BASE, "fixed")).expect("send");
+    sender.inventory(snap(BASE + HOUR, "fixed")).expect("send");
+    sender
+        .inventory(snap(BASE + 2 * HOUR, "system managed"))
+        .expect("send");
+    handle.shutdown().expect("shutdown");
+    let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadOnly).expect("open");
+    assert_eq!(
+        crate::inventory::summary(&conn).expect("summary"),
+        (2, Some(ts(BASE + 2 * HOUR)))
+    );
+    let events = crate::event::load_range(&conn, ts(BASE), ts(BASE + DAY)).expect("events");
+    assert_eq!(events.len(), 1, "{events:?}");
+}
+
+/// N3L-F04: a reading of some families is queued without waiting: on a full queue it is refused at once (and not
+/// queued), and once the writer is gone it is refused as stopped.
+#[test]
+fn a_families_reading_on_a_full_queue_is_refused_without_waiting() {
+    use perfy_model::inventory::{Item, Snapshot};
+    let reading = || crate::inventory::FamiliesReading {
+        families: vec!["power"],
+        reading: Snapshot::new(
+            ts(BASE),
+            vec![Item::new("power.plan", "Balanced").expect("item")],
+        )
+        .expect("snapshot"),
+    };
+    let (sender, queue) = unread(1);
+    let first = sender.try_inventory_families(reading());
+    let started = Instant::now();
+    let full = sender.try_inventory_families(reading());
+    let waited = started.elapsed();
+    let queued = queue.drain();
+    drop(queue);
+    let stopped = sender.try_inventory_families(reading());
+    assert_eq!(
+        (first, full, queued, stopped),
+        (
+            Ok(()),
+            Err("the writer queue is full".to_owned()),
+            1,
+            Err(STOPPED.to_owned())
+        )
+    );
+    assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+}

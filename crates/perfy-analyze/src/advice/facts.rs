@@ -1,0 +1,493 @@
+//! Platform facts (advisor.md §6.4): product and platform facts with an as-of date, a source and an expiry
+//! (90 days unless stated otherwise). Perfy has no network access, so these facts are the only source of "newest BIOS", "fixed microcode",
+//! official memory speeds and SMR drive models. An expired fact is not used: the rule that needs it reports
+//! insufficient evidence and names the expired entry. BIOS releases and fixed microcode revisions are lower
+//! bounds instead (DEC-113): they never expire as proof that an older installed version is outdated, and confirm
+//! "current" only while at most [`CURRENT_DAYS`] old. The retail board facts (BIOS releases, slots and maximum
+//! memory) come from the committed `data/boards.tsv` ([`super::boards`]), the OEM system facts from
+//! `data/oem.tsv`.
+
+use super::boards::{self, Vendor as BoardVendor};
+use super::date::Date;
+use super::oem::{self, OemSystem};
+use super::oemtool::{self, ToolMinimum};
+
+/// Days a fact stays valid after its as-of date, unless set otherwise with [`Fact::valid_for`].
+pub const VALID_DAYS: i64 = 90;
+
+/// Days a lower-bound fact (a BIOS release, a fixed microcode revision; DEC-113) can confirm that the installed
+/// version is current. Such a fact says "a release at least this new existed on the as-of date": it never
+/// expires as evidence that an older installed version is outdated.
+pub const CURRENT_DAYS: i64 = 120;
+
+/// One fact with its provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fact<T> {
+    pub value: T,
+    pub as_of: Date,
+    /// Source class (for example "AMD product page", "drive vendor manual").
+    pub source: String,
+    /// `Some("unverified")`, `Some("secondary sources")`, ...: shown with the fact and lowers the confidence.
+    pub caveat: Option<String>,
+    /// Days the fact stays valid after `as_of` ([`VALID_DAYS`] by default).
+    pub valid_days: i64,
+}
+
+impl<T> Fact<T> {
+    pub fn new(value: T, as_of: Date, source: &str, caveat: Option<&str>) -> Fact<T> {
+        Fact {
+            value,
+            as_of,
+            source: source.to_owned(),
+            caveat: caveat.map(str::to_owned),
+            valid_days: VALID_DAYS,
+        }
+    }
+
+    /// The fact with another validity: `days` after its as-of date.
+    pub fn valid_for(mut self, days: i64) -> Fact<T> {
+        self.valid_days = days;
+        self
+    }
+
+    /// The last day the fact may be used.
+    pub fn expires(&self) -> Date {
+        self.as_of.add_days(self.valid_days)
+    }
+
+    /// Whether the fact may be used on `today`.
+    pub fn valid_on(&self, today: Date) -> bool {
+        today <= self.expires()
+    }
+
+    /// Whether a lower-bound fact is young enough on `today` to confirm that an installed version at least as
+    /// new is current (at most [`CURRENT_DAYS`] old).
+    pub fn confirms_current_on(&self, today: Date) -> bool {
+        today <= self.as_of.add_days(CURRENT_DAYS)
+    }
+
+    /// "source, as of D", then "; caveat": the provenance of a lower-bound fact, which has no expiry.
+    pub fn lower_bound_provenance(&self) -> String {
+        let mut s = format!("{}, as of {}", self.source, self.as_of);
+        if let Some(c) = &self.caveat {
+            s.push_str(&format!("; {c}"));
+        }
+        s
+    }
+
+    /// "source", then "; caveat": for a text that states the as-of date itself.
+    pub fn source_and_caveat(&self) -> String {
+        match &self.caveat {
+            Some(c) => format!("{}; {c}", self.source),
+            None => self.source.clone(),
+        }
+    }
+
+    /// "source, as of D, valid until E", then "; caveat".
+    pub fn provenance(&self) -> String {
+        let mut s = format!(
+            "{}, as of {}, valid until {}",
+            self.source,
+            self.as_of,
+            self.expires()
+        );
+        if let Some(c) = &self.caveat {
+            s.push_str(&format!("; {c}"));
+        }
+        s
+    }
+}
+
+/// The newest non-beta BIOS release a board's vendor listed (a lower bound, DEC-113), found with
+/// [`boards::find_bios`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BiosRelease {
+    pub vendor: BoardVendor,
+    /// The SMBIOS type 2 product as the vendor reports it (`MPG X870E CARBON WIFI (MS-7E49)`).
+    pub board: String,
+    /// As SMBIOS reports it (`1.A90`, `1681`).
+    pub version: String,
+    pub date: Date,
+}
+
+/// The first microcode revision with a fix (for example AMD-SB-7033). AMD patch levels encode the CPU family,
+/// model and stepping above the low byte, so a revision is compared only with revisions sharing its upper
+/// 24 bits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicrocodeFix {
+    pub revision: u64,
+    pub advisory: String,
+}
+
+impl MicrocodeFix {
+    /// Whether `running` is a revision of the same CPU family, model and stepping.
+    pub fn comparable(&self, running: u64) -> bool {
+        running >> 8 == self.revision >> 8
+    }
+}
+
+/// The CPU's official memory speeds (MT/s) with one and two DIMMs per channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemorySpec {
+    /// Matched as a substring of the inventory `cpu.name`.
+    pub cpu: String,
+    pub one_dimm_per_channel_mts: u32,
+    pub two_dimms_per_channel_mts: u32,
+}
+
+/// A hard-disk model known to use shingled magnetic recording.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmrDrive {
+    /// Model number; matches the reported model exactly or followed by `-` (ATA models carry a suffix).
+    pub model: String,
+    /// Rated workload, TB per year.
+    pub rated_tb_per_year: Option<u32>,
+}
+
+impl SmrDrive {
+    pub fn matches(&self, reported: &str) -> bool {
+        let r = reported.trim().to_ascii_uppercase();
+        let m = self.model.to_ascii_uppercase();
+        r == m || r.strip_prefix(&m).is_some_and(|rest| rest.starts_with('-'))
+    }
+}
+
+/// The slots a board's manual prefers for two memory modules (advice D9), named by their SMBIOS device
+/// locators. On AM5 daisy-chain boards the second slot of each channel (A2, B2: the farther one from the
+/// CPU) is the usual preference for one module per channel; an entry exists only for a board whose
+/// preference has a source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotPreference {
+    /// Matched case-insensitively as a substring of the inventory `board.product`.
+    pub board: String,
+    /// The two device locators, for example `DIMMA2` and `DIMMB2`.
+    pub two_modules: [String; 2],
+}
+
+impl SlotPreference {
+    pub fn matches(&self, product: &str) -> bool {
+        !self.board.trim().is_empty()
+            && product
+                .to_ascii_uppercase()
+                .contains(&self.board.trim().to_ascii_uppercase())
+    }
+}
+
+/// A discrete GPU's memory specification (advisor.md §6.3, §6.4: the AI bandwidth ceilings), matched by the
+/// inventory `gpu.<i>.device` (`vendor:device` in hexadecimal).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuSpec {
+    /// `1002:7550`; compared case-insensitively.
+    pub device: String,
+    /// The product class, shown only while the fact is valid.
+    pub name: String,
+    pub vram_bytes: u64,
+    /// VRAM bandwidth, GB/s.
+    pub vram_bandwidth_gbps: u32,
+}
+
+impl GpuSpec {
+    pub fn matches(&self, device: &str) -> bool {
+        device.trim().eq_ignore_ascii_case(self.device.trim())
+    }
+}
+
+/// Where a CPU stands in its socket's line-up (advisor.md §6.2 BUILD: "the top Zen 5 part").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuPosition {
+    /// Matched as a substring of the inventory `cpu.name`.
+    pub cpu: String,
+    /// One sentence on the higher parts of the same socket, with product names (shown only while valid).
+    pub line_up: String,
+    /// One sentence on the socket's support horizon.
+    pub socket: String,
+}
+
+/// A board's memory capacity (advisor.md §6.4), found with [`boards::find_memory`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardMemory {
+    pub vendor: BoardVendor,
+    /// The SMBIOS type 2 product as the vendor reports it.
+    pub board: String,
+    /// `DDR4` or `DDR5`.
+    pub memory: Option<String>,
+    pub slots: Option<u32>,
+    /// Largest supported total as the vendor states it ("256GB"), GiB.
+    pub max_gib: Option<u32>,
+}
+
+/// Every fact the day-0 and telemetry rules can use.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlatformFacts {
+    /// Retail boards with their newest BIOS release (`data/boards.tsv`), lower bounds like `microcode`.
+    pub bios: Vec<Fact<BiosRelease>>,
+    pub microcode: Vec<Fact<MicrocodeFix>>,
+    pub memory: Vec<Fact<MemorySpec>>,
+    pub smr: Vec<Fact<SmrDrive>>,
+    pub slots: Vec<Fact<SlotPreference>>,
+    pub gpus: Vec<Fact<GpuSpec>>,
+    pub cpus: Vec<Fact<CpuPosition>>,
+    /// Retail boards with their slot count or maximum memory (`data/boards.tsv`), valid
+    /// [`boards::CAPACITY_DAYS`].
+    pub boards: Vec<Fact<BoardMemory>>,
+    /// Dell, HP and Lenovo systems with their newest catalog BIOS (DEC-113, `data/oem.tsv`).
+    pub oem: Vec<Fact<OemSystem>>,
+    /// The first fixed versions of the OEM update tools (D10, DEC-113), lower bounds like `bios`.
+    pub tools: Vec<Fact<ToolMinimum>>,
+}
+
+impl PlatformFacts {
+    /// No facts at all.
+    pub fn none() -> PlatformFacts {
+        PlatformFacts::default()
+    }
+
+    /// The facts of advisor.md §3 and §6.4, as of 2026-10-03 (valid until 2027-01-01), and the D9 slot
+    /// preference as of 2026-10-04 (valid until 2027-01-02). The GPU and CPU line-up facts serve the telemetry
+    /// rules (§6). The retail board facts (BIOS releases and capacities) come from the committed
+    /// `data/boards.tsv`, the OEM system facts from `data/oem.tsv` (tests check that both parse whole).
+    pub fn builtin() -> PlatformFacts {
+        let as_of = Date::new(2026, 10, 3).unwrap_or_else(|| Date::from_days(0));
+        let slots_as_of = Date::new(2026, 10, 4).unwrap_or_else(|| Date::from_days(0));
+        let (bios, boards) = boards::facts(&boards::parse(boards::BOARDS_TSV).unwrap_or_default());
+        PlatformFacts {
+            bios,
+            microcode: vec![Fact::new(
+                MicrocodeFix {
+                    revision: 0x0B40_4032,
+                    advisory: "AMD-SB-7033 (EntrySign)".to_owned(),
+                },
+                as_of,
+                "ComboAM5PI 1.2.0.3c release notes",
+                Some("revision number from secondary sources"),
+            )],
+            memory: vec![Fact::new(
+                MemorySpec {
+                    cpu: "9950X3D".to_owned(),
+                    one_dimm_per_channel_mts: 5600,
+                    two_dimms_per_channel_mts: 3600,
+                },
+                as_of,
+                "AMD product page",
+                None,
+            )],
+            smr: smr_drives(as_of),
+            slots: slot_preferences(slots_as_of),
+            gpus: vec![Fact::new(
+                GpuSpec {
+                    device: "1002:7550".to_owned(),
+                    name: "Radeon RX 9070 (reference)".to_owned(),
+                    vram_bytes: 17_179_869_184, // 16 GiB
+                    vram_bandwidth_gbps: 640,
+                },
+                as_of,
+                "AMD product page; ADLX IADLXGPU3 VRAMBandwidth",
+                None,
+            )],
+            cpus: vec![Fact::new(
+                CpuPosition {
+                    cpu: "9950X3D".to_owned(),
+                    line_up: "The 9950X3D is the top Zen 5 AM5 part; the 9950X3D2 (192 MB L3, 200 W, launched \
+                              2026-04-22) has the same memory specification and is a sidegrade."
+                        .to_owned(),
+                    socket: "AMD supports AM5 through 2029.".to_owned(),
+                },
+                as_of,
+                "AMD product pages; AMD (Computex 2026); press",
+                None,
+            )],
+            boards,
+            oem: oem::parse(oem::OEM_TSV).unwrap_or_default(),
+            tools: oemtool::builtin_minimums(Date::new(2026, 10, 6).unwrap_or_else(|| Date::from_days(0))),
+        }
+    }
+}
+
+/// The desktop hard disks their vendors list as SMR (device-managed shingled recording), as of `as_of`, named as
+/// ATA IDENTIFY reports them (Western Digital models start with `WDC `). The rated workload is stated only where
+/// a product manual was read.
+fn smr_drives(as_of: Date) -> Vec<Fact<SmrDrive>> {
+    let seagate = |model: &str, rated: Option<u32>, source: &str| {
+        Fact::new(
+            SmrDrive {
+                model: model.to_owned(),
+                rated_tb_per_year: rated,
+            },
+            as_of,
+            source,
+            None,
+        )
+    };
+    let wd = |model: &str| {
+        Fact::new(
+            SmrDrive {
+                model: model.to_owned(),
+                rated_tb_per_year: None,
+            },
+            as_of,
+            "Western Digital SMR disclosure (2020)",
+            None,
+        )
+    };
+    vec![
+        seagate("ST8000DM004", Some(55), "Seagate manual"),
+        seagate("ST4000DM004", None, "Seagate SMR disclosure (2020)"),
+        seagate("ST2000DM008", None, "Seagate SMR disclosure (2020)"),
+        wd("WDC WD20EZAZ"),
+        wd("WDC WD60EZAZ"),
+        wd("WDC WD20EFAX"),
+        wd("WDC WD30EFAX"),
+        wd("WDC WD40EFAX"),
+        wd("WDC WD60EFAX"),
+    ]
+}
+
+/// The D9 slot preference of MSI AM5 boards with four DDR5 slots, as of `as_of`: DIMMA2 and DIMMB2.
+fn slot_preferences(as_of: Date) -> Vec<Fact<SlotPreference>> {
+    [
+        "MAG B850 TOMAHAWK WIFI",
+        "MAG X870 TOMAHAWK WIFI",
+        "MAG X870E TOMAHAWK WIFI",
+        "MPG X870E CARBON WIFI",
+        "PRO X870-P WIFI",
+    ]
+    .into_iter()
+    .map(|board| {
+        Fact::new(
+            SlotPreference {
+                board: board.to_owned(),
+                two_modules: ["DIMMA2".to_owned(), "DIMMB2".to_owned()],
+            },
+            as_of,
+            "MSI AM5 user guide, DDR5 DIMM slots: \"Always insert memory modules in the DIMMA2 slot first\"",
+            Some(
+                "partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not \
+                 checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot \
+                 table image, not machine-read",
+            ),
+        )
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facts_expire_ninety_days_after_their_as_of_date() {
+        let facts = PlatformFacts::builtin();
+        let f = facts
+            .smr
+            .iter()
+            .find(|f| f.value.model == "WDC WD60EZAZ")
+            .expect("fact");
+        assert_eq!(f.expires().to_string(), "2027-01-01");
+        assert!(f.valid_on(Date::new(2027, 1, 1).expect("valid")));
+        assert!(!f.valid_on(Date::new(2027, 1, 2).expect("valid")));
+        assert_eq!(
+            f.provenance(),
+            "Western Digital SMR disclosure (2020), as of 2026-10-03, valid until 2027-01-01"
+        );
+    }
+
+    #[test]
+    fn a_lower_bound_fact_confirms_current_for_120_days_and_has_no_expiry_in_its_provenance() {
+        let facts = PlatformFacts::builtin();
+        let f = facts.microcode.first().expect("fact");
+        let as_of = Date::new(2026, 10, 3).expect("valid");
+        assert!(f.confirms_current_on(as_of.add_days(120)));
+        assert!(!f.confirms_current_on(as_of.add_days(121)));
+        assert!(
+            f.lower_bound_provenance()
+                .starts_with("ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; ")
+        );
+        assert!(!f.lower_bound_provenance().contains("valid until"));
+    }
+
+    #[test]
+    fn board_facts_come_from_the_database_with_their_vendor_source_and_validity() {
+        let facts = PlatformFacts::builtin();
+        let bios = facts
+            .bios
+            .iter()
+            .find(|f| f.value.board == "MPG X870E CARBON WIFI (MS-7E49)")
+            .expect("the reference board");
+        let memory = facts
+            .boards
+            .iter()
+            .find(|f| f.value.board == "MPG X870E CARBON WIFI (MS-7E49)")
+            .expect("the reference board");
+        assert!(bios.source.starts_with("official MSI "), "{}", bios.source);
+        assert_eq!(bios.caveat, None);
+        assert_eq!(bios.expires(), bios.as_of.add_days(CURRENT_DAYS));
+        assert_eq!(
+            memory.expires(),
+            memory.as_of.add_days(boards::CAPACITY_DAYS)
+        );
+        assert!(
+            facts.bios.len() > 500 && facts.boards.len() > 500,
+            "{} BIOS facts, {} capacity facts",
+            facts.bios.len(),
+            facts.boards.len()
+        );
+    }
+
+    #[test]
+    fn smr_models_match_with_or_without_the_ata_suffix() {
+        let facts = PlatformFacts::builtin();
+        let smr = |reported: &str| facts.smr.iter().any(|f| f.value.matches(reported));
+        assert!(smr("WDC WD60EZAZ"));
+        assert!(smr(" wdc wd60ezaz-00SF3B0 "));
+        assert!(!smr("WDC WD60EZAZ5"));
+        assert!(!smr("WDC WD60EFRX-68L0BN1"), "a CMR WD Red");
+        assert!(!smr("WDC WD80EAAZ-00BXBB0"), "a CMR WD Blue");
+    }
+
+    #[test]
+    fn the_slot_preference_is_scoped_to_its_board_and_marked_partially_verified() {
+        let facts = PlatformFacts::builtin();
+        let matching = |product: &str| {
+            facts
+                .slots
+                .iter()
+                .filter(|f| f.value.matches(product))
+                .count()
+        };
+        assert_eq!(matching("MPG X870E CARBON WIFI (MS-7E49)"), 1);
+        assert_eq!(matching("MPG X870E CARBON MAX WIFI (MS-7E49)"), 0);
+        assert_eq!(matching("MAG B850 TOMAHAWK MAX WIFI (MS-7E62)"), 0);
+        assert_eq!(matching("PRO X870E-P WIFI(MS-7E70)"), 0);
+        assert!(facts.slots.len() > 1);
+        for f in &facts.slots {
+            assert_eq!(f.value.two_modules, ["DIMMA2", "DIMMB2"]);
+            assert!(
+                f.caveat
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("partially verified"))
+            );
+            assert_eq!(f.expires().to_string(), "2027-01-02");
+        }
+    }
+
+    #[test]
+    fn gpu_facts_match_their_inventory_strings() {
+        let facts = PlatformFacts::builtin();
+        let gpu = &facts.gpus.first().expect("fact").value;
+        assert!(gpu.matches("1002:7550"));
+        assert!(gpu.matches(" 1002:7550 "));
+        assert!(!gpu.matches("1002:13C0"), "the integrated GPU");
+        assert_eq!(
+            facts.cpus.first().expect("fact").expires().to_string(),
+            "2027-01-01"
+        );
+    }
+
+    #[test]
+    fn microcode_is_compared_within_one_family_model_and_stepping() {
+        let facts = PlatformFacts::builtin();
+        let fix = &facts.microcode.first().expect("fact").value;
+        assert!(fix.comparable(0x0B40_4027));
+        assert!(!fix.comparable(0x0A60_1209));
+    }
+}

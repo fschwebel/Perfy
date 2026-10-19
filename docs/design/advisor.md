@@ -1,0 +1,1254 @@
+# Upgrade advisor and reports
+
+The advisor turns inventory facts and the per-workload limiter labels of [analytics.md](analytics.md) into ranked
+advice: free fixes first, purchases only after enough evidence per workload, each item with its evidence, an as-of
+date and a ceiling rather than a promise. This document specifies the day-0 rules D1-D14, the per-workload telemetry
+rules, scoring, the stability watch, Compare statistics and the Markdown report.
+
+Status: v1 design, 2026-10-03 (from the planning phase)
+
+Sources: approved plan §4.6 and §8; detailed plan §3.6; design review PA-1 and PA-5 to PA-13 (`wf_e72bb429-52a`);
+analytics research track §7 (`wf_79bd1fb9-077`); security review ADV-01 and ADV-10 (`wf_e7219b8e-765`). Milestones:
+M7a (inventory facts, change events, day-0 rules, stability watch), M7b (telemetry rules,
+Advice page, report, Annotate/Mark, Compare statistics).
+
+## 1. Principles
+
+- **Free fixes first.** Purchase advice for a resource stays queued until that resource's free fixes are done or do
+  not apply.
+- **Evidence for every item**: the facts or episodes behind it, the confidence, and an as-of date. Rules that rest on
+  secondary sources say so.
+- **Ceilings, not promises.** Gains are shown as upper bounds (Amdahl form, §6.3), with their inputs.
+- **Category and spec level.** Advice names a category and specification (capacity, rank, speed, refresh rate, VRAM
+  class), not products. Product names appear only from the platform-facts file while its entries are valid (§6.4).
+- **No online checks.** Perfy has no network access; BIOS, driver and product facts come from the local facts file
+  with as-of dates.
+- **Never recommends disabling HVCI, VBS or Defender** for performance. It may show their measured cost.
+- **The user decides.** BIOS, EXPO, Re-Size BAR and pagefile changes stay the user's decisions; Perfy records them as
+  change events and measures before and after (Compare).
+- **Scope** includes the display and the network, not only parts inside the PC.
+- Report text follows [../dev/report-style.md](../dev/report-style.md): factual, SI units, evidence and an as-of date
+  for each claim, no idioms.
+
+## 2. Inputs
+
+- Inventory snapshots and change events (§4): SMBIOS, PCIe links, BAR size, EDID/DisplayID (maximum refresh, VRR),
+  BIOS version and date, microcode, drivers, Windows build, power plan, HAGS, VBS/HVCI state, pagefile configuration,
+  `.wslconfig` hash, PATH-directory ACLs, BitLocker state (agent, shell property `System.Volume.BitLockerProtection`).
+- Label rollups, episodes and sessions from the classifier.
+- System-log events for the stability watch (§5).
+- Part-number decoder (Corsair, G.Skill, Kingston, Crucial, TeamGroup): SMBIOS reports only the JEDEC speed, so the
+  rated EXPO profile comes from the part number.
+- Platform-facts file (§6.4).
+
+## 3. Day-0 rules (inventory only)
+
+Day-0 rules run from the first inventory snapshot and need no telemetry. Evidence below is this machine's state as of
+2026-10-03; at runtime each rule re-reads it.
+
+| ID | Trigger | Evidence here | Advice | Cost |
+|---|---|---|---|---|
+| D1 | BIOS older than the facts file's newest version, or microcode below the fixed revision | BIOS 1.A50 dated 2025-02-14 (655 days); microcode 0x0B404027 | Update the BIOS first, after the BitLocker steps below | free |
+| D2 | memory runs below its rated EXPO profile | 2×32 GB F5-6000J3040G32GX2-FX5 (DDR5-6000 30-36-36-76, 1.40 V, EXPO) at 4800 MT/s, 1.1 V | Enable EXPO after D1, with a stress test and the 14-day stability watch | free |
+| D3 | Smart Access Memory (Resizable BAR) inactive | dGPU BAR 256 MiB; no ≥ 16 GiB range in `Win32_DeviceMemoryAddress`; Above-4G decoding on | Enable Re-Size BAR in the BIOS after D1 | free |
+| D4 | commit-only pressure | commit peaked at 99.6 % of its limit (81.94 of 82.25 GB); available stayed 18.9-35.1 GB; pagefile peak use 3 % of 5 091 MB (system-managed) | Fixed pagefile, WSL memory cap, unload idle LLMs; no RAM purchase | free |
+| D5 | X3D configuration check | Balanced plan; `amd3dvcacheSvc` running (Automatic); V-Cache Optimizer driver 1.0.0.12; Game Mode on by default; Xbox Game Bar present | Configuration is correct; alert on any change | - |
+| D6 | games on an SMR HDD; SATA CRC count | D: "Games" = Western Digital WD80EAAZ 8 TB SMR; UDMA CRC count (SMART C7) 746 | Watch D: during GAME; alert on the CRC count only if it increases | free |
+| D7 | Wi-Fi primary, Ethernet unused | Wi-Fi 7 Wi-Fi 6E adapter at 1.44 Gbit/s; Ethernet disconnected | Suggest a wired link only after `wifi_degraded` episodes | free |
+| D8 | machine security hygiene | A folder in the machine PATH that Authenticated Users can modify; a board vendor utility's drivers with a CVE history | Fix the PATH ACL with the staged `fix-path-acl.ps1`; driver note for information | free |
+| D9 | memory slot population (DEC-87) | 2 modules in DIMMA2 (P0 CHANNEL A) and DIMMB2 (P0 CHANNEL B) of 4 slots: dual channel in the slots the board's manual prefers *(preference unverified)* | None (ok) | free |
+| D10 | OEM update tool missing, or older than the minimum of the vendor's security advisories (DEC-113) | not applicable here (MSI desktop board, no OEM system) | Install the vendor's tool, or update it | free |
+| D11 | an SSD above its fill threshold whose long writes became slower than when it was emptier (next step 47, SSD-FILL) | insufficient evidence until `disk.fill` (DEC-147) has recorded emptier and full days | Free space on the drive, or move large files to another drive | free |
+| D12 | integrated graphics that reserve at least 1 GiB of RAM and did no work next to a discrete card (CS-C3) | insufficient evidence: 2.0 GiB reserved by the Radeon graphics, their use not passed to the advisor yet | Set the UMA frame buffer to its minimum, or turn the integrated graphics off | free |
+| D13 | a processor with P-cores and E-cores with Game Mode off, the Power saver plan or the Best power efficiency mode (CS-C3) | not applicable (one core type) | Turn Game Mode on; Balanced plan; another power mode | free |
+| D14 | Intel PL1 or PL2 above Intel's figure for the model, or no effective limit (CS-C3) | not applicable (AMD) | Information: the limits are BIOS settings the user decides | - |
+
+### D1 BIOS update
+
+- Evidence: BIOS 1.A50 is dated 2025-02-14. The running microcode 0x0B404027 is below 0x0B404032, the Granite Ridge
+  microcode reportedly shipped in ComboAM5PI 1.2.0.3c with the EntrySign fix (AMD-SB-7033) *(microcode number from
+  secondary sources)*. Exploitation needs local admin. The board facts (§6.4) list 1.A90 (ROM built 2026-05-12) as the
+  newest non-beta BIOS of the MPG X870E CARBON WIFI on MSI's download server as of 2026-10-06; the advice still tells
+  the user to confirm on MSI's support page.
+- Facts as lower bounds (DEC-113): a BIOS fact of any age still proves an older installed BIOS outdated; it confirms
+  "current" only while at most 120 days old (§6.4). The same applies to the fixed-microcode fact.
+- Order: update the BIOS before enabling EXPO (D2) and Re-Size BAR (D3), because flashing loads BIOS defaults.
+- Safety, BitLocker (when it protects a drive): before flashing, keep the recovery key (Microsoft account) and suspend
+  BitLocker for one reboot (`Suspend-BitLocker -MountPoint C: -RebootCount 1` in an administrator PowerShell; the
+  action names the command). Perfy runs no BitLocker command: the staged helper `prepare-bios-update.ps1` and a
+  doctor check of BitLocker left suspended were dropped from V1 (DEC-148 item 1; SG6-04), and the advice text is the
+  only step (BC-2400).
+- Safety, fTPM: the flash may reset the AMD fTPM; the Windows Hello PIN may need to be set up again.
+- Post-flash checklist for the user: re-enable EXPO, Re-Size BAR and SVM Mode (needed by WSL2 and VBS/HVCI); restore
+  fan curves.
+- After the reboot Perfy checks: BIOS and microcode changed; VBS and HVCI still running; BAR size; configured memory
+  speed. Any regression raises an alert.
+- Intel (CS-C2, decision CS-D6 option a, [cpu-support.md](cpu-support.md) §7.2): a processor whose CPU facts row
+  (§6.4) is in the 13th and 14th generation desktop group (i5-13600K to i9-14900K), with `cpu.model` 0xB7 or 0xBF
+  when written, is compared with Intel's 2024 fix of the voltage increase, revision 0x12F, a lower bound like the AMD
+  fix. Below it: "Update the BIOS: the processor runs microcode 0x12B, older than 0x12F, the revision Intel released
+  for 13th and 14th generation desktop processors to stop a voltage increase that can make them unstable over time."
+  The revision and the list of models are *unverified* (offline knowledge) until a facts review: the evidence says
+  so and the finding is Info, not Warning (`cpus::INTEL_FACTS_CONFIRMED`). A model of the table on another CPUID
+  model, a 12th generation or Core Ultra part, and an Intel part outside the table get a note instead. On an Intel
+  processor (`cpu.vendor` `GenuineIntel`, else the name) the flash steps say "firmware TPM (Intel PTT)", "XMP" and
+  "Intel VT-x" instead of "AMD fTPM", "EXPO" and "SVM Mode", and Re-Size BAR points to "Resizable BAR"; AMD
+  texts are unchanged.
+- Family titles and names (CS-C6, next step 60): an item may carry a title for the processor's family
+  (`Item::family_title`; the window, the wire and the report use `Item::title`). On Intel: D2 "Memory profile (XMP)",
+  a kit with both profiles enabled as XMP, no UCLK step and no SoC-voltage note (both AMD); D3 "Resizable BAR" with
+  no "Smart Access Memory" in its summary; the post-BIOS check, the stability watch, D9's slot note and AI.membw's
+  step say XMP instead of EXPO. One function gives these titles (`advice::family_title`), for the cards and for the
+  texts that name a card: AI.membw's purchase is "queued behind Memory profile (XMP)" on Intel (N3A-F05). X.power's
+  evidence names only the vendor's limits that held (PL1 and PL2 on Intel, PPT on AMD). The never-say tests read
+  the evidence lines and the titles a purchase is queued behind as well (`TelemetryItem::user_texts` includes the
+  latter).
+
+### D2 EXPO
+
+- Expected effect: +25 % theoretical bandwidth (DRAM bandwidth = 16 B × MT/s: 76.8 GB/s → 96 GB/s). Per workload:
+  CPU-side LLM tokens/s up to ≈ +25 %; small gain for X3D gaming; modest for builds.
+- Two dual-rank DIMMs: AMD's official speed is DDR5-5600, so 6000 MT/s is an overclock.
+- Safety: the first boot may train memory for several minutes; do not power off. Run a dedicated memory stress test
+  for several hours, then the 14-day stability watch (§5) runs automatically. While the System log is not read (no
+  source yet), the step instead tells the user which events to look for in Event Viewer over 14 days (H1-08,
+  BC-1013).
+- The user confirms UCLK = MEMCLK (1:1) in the BIOS; the public SDK exposes FCLK only.
+- Alert if the SoC voltage (SDK `dSocVoltage`) exceeds 1.30 V: the collector summarises the stored `cpu.voltage.soc`
+  series of the `rmsdk` source over the last 30 days (usable samples only; an IMPLAUSIBLE sample is left out), with
+  the time of the peak and the peak of the last 24 h. A peak above 1.30 V (compared in millivolts) gives the Warning
+  item "D2 SoC voltage" with the peak's date; when the last 24 h has samples and all stayed at or below 1.30 V, the
+  item is information ("... Nothing to do.", state ok), not a standing Warning (BC-590); with no sample in the last
+  24 h the Warning stays. A summary that cannot be a reading (not finite, zero or negative, above 5 V) is no data.
+  The D2 card always says what was measured ("SoC voltage peak 1.03 V over 30 days, below the 1.30 V limit.") or
+  "SoC voltage not recorded yet (Ryzen Master SDK).".
+- Rollback: 5600 MT/s or JEDEC.
+
+### D3 Smart Access Memory
+
+- Enable Re-Size BAR in the BIOS after the update. Perfy verifies through the BAR size after the reboot (change event).
+
+### D4 Commit-only pressure
+
+- Fixed pagefile on C: with initial size ≥ 1.25 × (typical peak commit − RAM) ≈ 20 GB here ((81.94 − 66.09) × 1.25),
+  maximum ≥ 2 × that, both at most the size of RAM. Free and reversible.
+- The typical peak (DEC-142, D4-ROBUST) is the second-highest of the daily (UTC) commit peaks of the 7-day
+  window, the highest when one day only has data; a day needs 1 h of data to count unless no day has. Seconds in
+  which a known stress tool runs (`workload::is_stress_tool`: OCCT, Prime95, AIDA64, y-cruncher, FurMark,
+  Cinebench, Linpack, LinX, HCI MemTest, TestMem5, Karhu; prefix rules refuse installers and updaters, BC-314) are
+  left out of the daily peaks and of the 90 % seconds. They are found in the process rows of the same second; a
+  second without process rows is not a stress second. The rows of at most 48 hours are read (BC-975), the hours
+  of the daily peak candidates first: a peak candidate in another hour is not checked and not used, a high second
+  in another hour counts as high, and the Inputs paragraph gives the count. An hour whose rows do not read is
+  treated the same way, as unknown (L3, BC-977), and the Inputs paragraph names the error. One extreme day cannot size the
+  advice (BC-950).
+- Above the cap: when 1.25 × (typical peak − RAM) exceeds the RAM, D4 advises no pagefile. It says the commit peak
+  is unusual and names the process with the most private bytes in that second ("Commit reached 249.5 GiB while
+  occt.exe held 190.0 GiB: a stress test or a leak; no pagefile change advised."): information, not a fix.
+- Only stress-tool seconds at 90 % of the limit (the typical peak and the other seconds are below): D4 is ok and
+  says that a stress test pressed commit; nothing is advised. Pressure on one day only (typical peak below 90 %
+  of the limit) is ok too: it does not recur.
+- Cap WSL memory: WSL2 Fedora runs without a `.wslconfig`, so its default cap is 50 % of RAM.
+- Unload idle LLMs (Ollama `keep_alive`, LM Studio unload); models resident in VRAM likely raise system commit, since
+  every WDDM allocation has a committed backing store.
+- These two steps follow the stored labels of the 30-day telemetry window (`Telemetry::workload_use`, H1-22,
+  BC-1012): named when AI or VM seconds exist, left out when the labels show none, worded as a condition ("If you use
+  WSL2, ...") when no labels were read. While the WSL VM runs at its cap (`vm_at_cap` ≥ 60 s), D4 advises no lower
+  cap and points to BUILD.vmcap (H1-07, BC-1011). Without a usable `mem.available` sample D4 says available memory
+  was not measured instead of "commit-only pressure" (H1-15, BC-1013).
+- RAM purchase only through the MEM rule of §6.2 (physical pressure), never for COMMIT alone.
+
+### D5 X3D setup
+
+- CCD0 (LP 0-15, 96 MiB L3) carries the V-Cache. The configuration that lets Windows park CCD1 for games (Balanced
+  plan, Game Mode, V-Cache driver) is in place. These requirements come from community guidance; no AMD document was
+  found (confidence Medium).
+- Alert when the power plan changes, the service stops, the driver is removed or Game Mode is turned off.
+- Scope (CS-C2): the V-Cache layout comes from the inventory's L3 size per CCD (`cpu.pkg0.ccdC.l3_bytes`: one CCD of
+  at least 64 MiB, two equal CCDs of at least 64 MiB, or two different with the larger at least 64 MiB), else from
+  the CPU facts table (§6.4). V-Cache on the only CCD (5800X3D, 7800X3D, 9800X3D, ...) or on both CCDs (9950X3D2) is
+  not applicable and says why: "V-Cache is on every core of the Ryzen 7 9800X3D: Windows needs no CCD preference,
+  so there is nothing to set. Confidence high: the only CCD has 96 MiB of L3, read from Windows." An X3D name with
+  neither gives insufficient evidence (the layout is missing). Only one V-Cache CCD of two runs the configuration
+  check, with this machine's texts unchanged.
+- No V-Cache (CS-C6, cpu-support.md §7.1, §8.3): a processor whose name has no X3D model is not applicable under the
+  title "Core placement for games" ("Nothing to check: this configuration concerns only some AMD Ryzen 9
+  processors, and this processor is not one of them."): no text names V-Cache or X3D on such a processor, Intel
+  included.
+
+### D6 SMR HDD and SATA link
+
+- D: holds games on an SMR drive (rated workload < 55 TB/year). Telemetry rules (`stutter_disk`, DISK D: during GAME,
+  `smr_cliff`) decide whether moving games to NVMe is advised.
+- The CRC count of 746 may be historical; an increase while Perfy is monitoring suggests the SATA cable or connection.
+
+### D7 Network
+
+- No advice from the link type alone. `wifi_degraded` episodes lead to wired advice; `wan_bound` leads to "ISP limit"
+  and never to Ethernet advice.
+
+### D8 Machine security hygiene
+
+- PATH directories writable by non-admins let any user plant DLLs that a SYSTEM or service process may load (the C:\
+  root grants Authenticated Users inheritable Modify on folders created there; `vcruntime140.dll` is not a KnownDLL).
+  The staged `fix-path-acl.ps1` (M0b.4) backs up the SDDL, removes the non-admin write ACE and is reversible. Inventory
+  re-checks PATH hygiene (V9).
+- A machine PATH folder that does not exist (DEC-85, option B) is judged on its nearest existing parent: a Warning
+  when a non-administrator can create a subfolder there (add-subfolder, WRITE_DAC, WRITE_OWNER, GENERIC_ALL or
+  GENERIC_WRITE for a trustee other than SYSTEM, Administrators or TrustedInstaller, or an untrusted owner), since
+  whoever creates the first missing folder owns it and can create the rest; Info when only administrators (or only
+  service accounts) can; "not checked" with the reason when the parent's ACL cannot be read or no ancestor exists.
+  The advised fix is to remove the PATH entry; a folder created as an administrator in a drive root still needs an
+  administrators-only ACL, because it inherits Modify for Authenticated Users.
+- A PATH entry on the network (UNC path or network drive) is never opened, since Perfy has no network access (BC-74):
+  it is listed as not checked (Info, confidence Medium) with the action to remove network folders from the machine
+  PATH, since whoever controls the share can plant DLLs there. Device and relative entries are not checked either,
+  with the action to replace them with absolute folders.
+- MSI Center drivers with a CVE history: information only.
+- Candidate check, adopted with DD3 at M3b (MSI security research): weakened Windows Installer policies.
+  `AlwaysInstallElevated` in HKLM → Critical; `EnableUserControl`, `DisableLUAInRepair`, `SecureRepairPolicy` = 2 or
+  allow-list keys, `AllowLockdownBrowse/Media/Patch`, `DisableRollback` → Warning; repairs of Perfy by non-admin users
+  (MsiInstaller event 11728) → information. None was set on 2026-10-03.
+
+### D9 Memory slot population
+
+- Decided 2026-10-04 (DEC-87, option A). The channel of each module comes from its SMBIOS Bank Locator (type 17
+  offset 0x11, `memory.<i>.bank`), else from its device locator (`memory.<i>.locator`); the board's slots and
+  their channels from `memory.slot.<j>.{locator,bank,populated}` (M7a.14).
+- Recognised forms (`advice::slots`): bank `P0 CHANNEL A` (AMD AGESA, measured here) and `CHANNEL A` /
+  `CHANNELA` elsewhere in the string *(unverified)*; device locator `DIMMA2` (MSI, measured here; channel A, slot
+  2), `DIMM_A2` (ASUS-style), `DDR5_A1` (ASRock-style), `ChannelA-DIMM0` and `Controller0-ChannelA-DIMM1` (Intel
+  client, channel "controller 0 channel A") *(all unverified)*. Intel boards write `BANK 0`, `BANK 1` as bank
+  locators, which name no channel. Any other text, or a bank and a device locator that disagree, leaves the
+  channel unknown: the rule never guesses. A channel read from an unverified form gives confidence Medium.
+- Verdicts:
+  - Warning when every module sits on one channel and the board has slots on another ("single channel: half the
+    memory bandwidth"); the action names the slots: the board's preferred slots for two modules when the facts
+    file has them, else the empty slots of the other channel(s). With one module the fix is a second module, a
+    purchase: the item then has no cost class. Ceiling: 8 B per transfer per channel, up to 2 x.
+  - Info when two modules run dual channel outside the slots the board's manual prefers for two modules.
+  - Ok when dual channel in the preferred slots, or on several channels when no preference applies (3 or 4
+    modules; an unbalanced population gets a note).
+  - Not applicable when every slot of the board is on one channel.
+  - Insufficient evidence ("not checked") when a module's channel is unknown (the reason is listed), or when every
+    module is on one channel and the board's slots or their channels are not known.
+- Slot preference facts (`PlatformFacts::slots`, 90-day validity like the other facts): AM5 boards with
+  daisy-chained slots usually prefer the second slot of each channel (A2 and B2) for two modules. Only boards with a
+  source get an entry; today one: MPG X870E CARBON WIFI, DIMMA2 and DIMMB2, from the MSI user guide's memory
+  installation recommendation *(unverified: from offline knowledge of MSI AM5 board manuals; the manual itself was
+  not read, since Perfy's development has no network access in this step)*. The item cites the fact with its
+  caveat, lowers its confidence to Medium, and asks the user to confirm in the manual.
+
+### D10 OEM update tool
+
+- Decided 2026-10-06 (DEC-113 (3)). On a Dell, HP or Lenovo system (`system.manufacturer`, matched like the OEM
+  system facts of §6.4) the vendor's tool for BIOS and driver updates should be installed: Dell Command | Update; HP
+  Support Assistant (consumer models) or HP Image Assistant (business models); Lenovo Vantage (Commercial Vantage on
+  Think models) or Lenovo System Update. Any other maker: not applicable.
+- Detection (collector, [sensors.md](sensors.md) §12): installed applications are never enumerated. Each tool is
+  looked for at its documented install path under the two Program Files folders the registry names, and its main
+  executable's file version is recorded; the keys exist only on a system of that vendor.
+
+  | Key | Path (under `Program Files` or `Program Files (x86)`) | Source (read 2026-10-06) |
+  |---|---|---|
+  | `oemtool.dell.dcu` | `Dell\CommandUpdate\dcu-cli.exe` | Dell Command \| Update 5.x Reference Guide and User's Guide, "Dell Command \| Update CLI": "go to %Program Files (x86)%\Dell\CommandUpdate and run the dcu-cli.exe command"; Dell KB 000497911 |
+  | `oemtool.hp.hpsa` | `HP\HP Support Framework\HPSF.exe`, older `Hewlett-Packard\HP Support Framework\HPSF.exe` | HP Support Community posts and deployment notes *(unverified: support.hp.com pages did not load; no HP document found)* |
+  | `oemtool.lenovo.su` | `Lenovo\System Update\tvsu.exe` | Lenovo CDRT System Update Deployment Guide ch. 2 ("%ProgramFiles%\Lenovo\System Update") and System Update FAQ ("C:\Program Files (x86)\Lenovo\System Update\tvsu.exe /CM") |
+  | `oemtool.lenovo.vantage` | the image of the service `VantageService` (one SCM query by name) | Lenovo CDRT Commercial Vantage FAQ ("Restart-Service -Name VantageService"); the Vantage app itself is a Store package, whose per-user queries do not answer for the service account |
+
+  HP Image Assistant is a SoftPaq extracted to a folder the user chooses (HP's HPIA page), so Perfy cannot see it:
+  the advice for an HP business model says so.
+- Minimum versions (`PlatformFacts::tools`, lower bounds like the BIOS facts, DEC-113: a version below one is
+  outdated whatever the fact's age; at or above it the item is ok, with a note once the fact is older than 120 days):
+
+  | Tool | Minimum | Advisory | Provenance |
+  |---|---|---|---|
+  | Dell Command \| Update | 5.7.1 | DSA-2026-309 (11 CVEs) | dell.com KB 000501378, published 2026-08-18: "Versions prior to 5.7.1" affected (DSA-2026-190 before it: 5.7.0) |
+  | HP Support Assistant | 9.11 | HPSBHF03809 rev. 2 (CVE-2022-38395) | released 2022-09-06: "versions earlier than 9.11"; HPSBGN03762 (2022-01-21) gives the same bound. *Caveat: read from search-engine excerpts of the support.hp.com bulletins, which did not load; the HPSF.exe file version is taken as the product version* (confidence Medium) |
+  | HP Image Assistant | none | - | HP's HPIA page notes "Fixes a potential security vulnerability" in 5.3.3 (2025-11-17) without a bulletin ID; HPIA is not detected anyway |
+  | Lenovo System Update, Lenovo Vantage | none | - | Lenovo's advisory pages (support.lenovo.com) refuse automated reads (HTTP 403) and download.lenovo.com disallows robots, so no fixed version was read from an official page; the Vantage Service version is not the Vantage app or add-in version the advisories list |
+
+- Verdicts:
+  - Advised (Info) when none of the vendor's tools is installed: "Install <tool> from <vendor>'s support site to
+    receive BIOS and driver updates", with the tool chosen by the model line (HP: EliteBook, EliteDesk, EliteOne, Elite,
+    ProBook, ProDesk, ProOne, Pro, ZBook and Z workstations are business models, read from `system.product`; Lenovo:
+    Think models, read from the OEM system fact's model name; otherwise both tools are named). Confidence Medium,
+    High when the OEM BIOS facts show the installed BIOS older than a listed release (§6.4).
+  - Advised (Warning) when an installed tool is below its minimum: "Update <tool>" with the advisory. Confidence High,
+    Medium for a caveated fact.
+  - Ok when a tool is installed and not below its minimum, or has none (noted); an unreadable version (`present`) is
+    noted as not compared.
+  - Insufficient evidence without `system.manufacturer`, or when an OEM system's tool keys are missing and none
+    shows an installed tool (`oemtool.error`, `oemtool.service_error` are cited).
+
+### D11 SSD fill level
+
+- Next step 47 (SSD-FILL, the user's request of 2026-10-14). An SSD writes fast into a cache of fast flash taken
+  from its free space; on most TLC and QLC drives that cache shrinks as the drive fills, so long writes on a nearly
+  full drive run at the slower native speed of its flash. Module `perfy_analyze::advice::ssd`.
+- Inputs (`Telemetry::drive_writes`, read by `perfy-collector`'s `advice_drive`): per physical disk with a
+  `disk.write.bytes` series (keyed by its entity, so two disks of one model are two drives; passed by model, never
+  the serial), per UTC day of the last 90 days, the day's highest `disk.fill` (one envelope column per day) and the
+  mean rate of each minute of its long writes: a minute every second of which wrote at least 50 MB/s [P] (its
+  1-min envelope holds a sample per second and its minimum is at least that), in a run of at least 2 such minutes
+  [P]. BOUND (BC-975): the history of at most 64 drives in (model, entity) order (FILL-HARDEN I2, the providers'
+  disk-number bound; the others are passed without days and counted in the Inputs paragraph); at most 180 days of
+  write minutes over all drives, newest first, with the job's interrupt
+  checked before each read; the writes of a drive the inventory names a hard disk are not read; a day served only
+  by hour rollups gives no minutes. A store error on one drive's history passes that drive without days and the
+  Inputs paragraph names it (its model and the error); the other drives keep theirs (FILL-HARDEN I3). The inventory's `disk.<i>.class` decides the medium (`nvme`, `ssd`; `hdd` is left out; without a class,
+  NVMe health series mean an SSD; otherwise the drive is not judged and a note says so); `disk.<i>.volumes` names
+  the drive letters, and `disk.<i>.nand` (`qlc`) lowers the threshold. Letters and the NAND type are used only when
+  one disk has the model.
+- Thresholds [P]: 75 % full (65 % on a QLC drive). A drive counts as full when its latest fill is at or above the
+  threshold and it was on at least 3 days; fewer days is a one-off fill (a large copy moved away again) and is not
+  judged. The emptier side is the earlier days, before the first full day, at least 10 points below the threshold.
+  Each side needs 10 min of long writes; the typical speed of a side is the median of its minute rates.
+- Verdicts: advised (Info, confidence Medium) when the full side's speed is at least 30 % [P] below the emptier
+  side's, with both speeds, their minutes, days and fill ranges ("The ... drive (C:) is 85 % full, and its long
+  writes ran at 120 MB/s over 16 min on 4 days at 80 % to 85 % full, against 480 MB/s over 30 min on 10 days at 60 %
+  to 64 % full when it was emptier: ..."); the steps free space below the threshold or move large files, and the
+  ceiling is the speed of the emptier side. Confidence Medium because the speed of a long write also depends on the
+  data's source, which is not recorded. Ok when no SSD is above the threshold, the fill was a one-off, or the speed
+  held. Insufficient evidence when a full SSD has no emptier earlier days or too few long-write minutes, or no fill
+  level is recorded. Not applicable when the only drives with write rates are hard disks.
+- Fill level (DEC-147): the gauge series `disk.fill` (used share of the disk's fixed volumes, 0 to 1) per physical
+  disk, sampled every 60 s from `GetDiskFreeSpaceExW` over the letters of `disk.<i>.volumes` (sensors.md §6.3). A
+  store without it (data recorded before it existed) gives D11 insufficient evidence. No inventory source writes
+  `disk.<i>.nand` yet.
+
+### D12 Integrated graphics memory
+
+- [cpu-support.md](cpu-support.md) §7.2, CS-C3, module `advice::cpu_rules`. Integrated graphics take a frame buffer
+  from RAM at start-up (UMA) and borrow shared memory at run time. Inputs: `gpu.<i>.kind` and `gpu.<i>.vram` (the
+  dedicated segment of the adapter whose kind is `integrated`), `memory.<i>.size`, `mem.total` (memory summary), and
+  `CpuTelemetry::igpu_use`: the adapter's `gpu.util.3d` over the telemetry window, taken while the machine was in use.
+- Verdicts: a reservation below 1 GiB [P] is ok. With no discrete card the integrated graphics draw the screen: ok
+  with the in-use text ("The integrated graphics use 2.0 GiB of RAM reserved at start-up and borrow more while a
+  game runs: two memory modules in dual channel at their rated speed matter more for them than for a graphics card
+  (see Memory profile and Memory slot population). Nothing to change."). Next to a discrete card: advised (Info,
+  free, confidence High) when the 3D use stayed below 1 % [P] of at least 1 h [P] of active time ("The integrated
+  graphics reserve 2.0 GiB of the 32.0 GiB of RAM (Windows can use 29.8 GiB): this memory is set aside at start-up,
+  and the integrated graphics did almost no work in 7 days (0.1 % of 9.0 h of active time). Confidence high: ...";
+  step: the UMA frame buffer option to its minimum, or the integrated graphics off when no screen uses the board's
+  outputs; ceiling: the size of the reservation); ok when used; insufficient evidence without the use, with less
+  than 1 h of it, or with a GPU whose kind is not written. Not applicable without integrated graphics.
+- The collector passes `igpu_use` over the last 7 days (CPU-TELEMETRY, §11 "Rules D12-D14"): the samples of the
+  seconds whose `label.state` is not IDLE. On this machine D12 gives a verdict once the store holds an hour of such
+  seconds with the integrated GPU's `gpu.util.3d` (2.0 GiB reserved); without the labels it stays insufficient
+  evidence.
+
+### D13 Hybrid processor setup
+
+- CS-C3. Inputs: `cpu.hybrid` (`yes`; cpu-support.md §5.2), else the group kinds `cpu.pkgP.ccdC.kind` (`p_cores` or
+  `e_cluster` mean hybrid), else the CPU facts table, else an AMD vendor (one core type); `power.plan`,
+  `power.plan_guid`, `game_mode`, and `power.mode` when the agent writes it (cpu-support.md next step 4).
+- Advised (Info, free, confidence High) on a hybrid part with Game Mode off, the Power saver plan or the Best power
+  efficiency mode: "Game Mode is off on a processor with P-cores and E-cores: Windows uses Game Mode to keep a game's
+  threads on the P-cores. Confidence high: read from the Windows settings." with one step per finding. Ok with Game
+  Mode on and another plan. Not applicable with one core type (the text names no core type). Insufficient evidence
+  when the core types or the settings are not in the inventory; the Power saver plan alone is enough to advise.
+
+### D14 Power limits
+
+- CS-C3, decision CS-D7 option a. Inputs: `cpu.vendor` (else the name), `CpuTelemetry::power_limits`: the latest
+  `cpu.pl1.limit`, `cpu.pl2.limit` and `cpu.pl1.time` of the window and the seconds with `cpu.throttle` (the broker
+  read the package registers; cpu-support.md §4.3), and the CPU facts table's figure: the 2024 default profile on
+  13th and 14th generation, else the maximum turbo power.
+- Not applicable on AMD (or any other vendor) and on Intel without broker data: most Intel machines have no PawnIO,
+  and an always-present insufficient-evidence card would be noise. Advised (Info; cost "-", BIOS settings the user
+  decides) when PL1 or PL2 exceeds Intel's figure by more than 0.5 W, or reads 4000 W or more (no effective limit):
+  "The board sets PL1 and PL2 to 4095 W, no effective power limit; Intel's default for the Core i9-13900K is 253 W
+  for both (default profile, Intel, 2024): without a limit the processor draws as much power as its cooling and
+  temperature allow, and on this generation Intel advises its default profile for stability. The limits are BIOS
+  settings; Perfy does not change them. Confidence medium: ..." Confidence Medium when the text names the table's
+  unverified figure, High for "no effective limit" without a row. Ok within the figure. Insufficient evidence
+  without the vendor, without a usable limit, or with a limit below 4000 W and no figure for the model. An absent
+  limit is never read as "no limit" (not read and disabled look the same).
+- Warning instead of Info on the 13th and 14th generation models once a facts review confirms the figures
+  (`cpus::INTEL_FACTS_CONFIRMED`). The lock bit of `MSR_PKG_POWER_LIMIT` has no series and is not shown.
+- The collector does not pass `power_limits` yet (the broker series are planned, track B).
+
+## 4. Change events and post-change checks
+
+The service diffs the inventory at start, at resume and hourly, and records changes to: BIOS version and date,
+microcode; configured memory speed and voltage (EXPO); GPU BAR size; GPU driver and Adrenalin version; chipset and
+`amd3dvcache` drivers; Windows build, power plan, HAGS, VBS/HVCI state; pagefile settings, `.wslconfig` hash, display
+mode and refresh; Ryzen Master SDK and PawnIO installs. Change events appear as Timeline markers and in Sessions &
+events, and each one can open Compare across it.
+
+## 5. Stability watch (after a memory change)
+
+- Starts when a change event shows a new memory configuration (for example EXPO enabled); runs 14 days.
+- Reads the **System log only**: WHEA-Logger 17/18/19/47, Kernel-Power 41, BugCheck 1001. Any of these raises an
+  alert with the rollback path.
+- The Application Error 1000 rate against the 14 days before is advisory only: the Application log can be written by
+  any interactive user and by AppContainer apps, so it needs System-log corroboration and never triggers advice alone.
+  Perfy never takes status from its own Application-log events.
+- No events is not proof of stability: non-ECC DDR5 DRAM errors are not reported to Windows. The result says so, and
+  the advice keeps the stress-test step.
+- SoC voltage above 1.30 V raises an alert (needs the Ryzen Master helper).
+
+## 6. Telemetry rules per workload
+
+### 6.1 Evidence minima and early signals
+
+| Workload | Minimum evidence for normal advice |
+|---|---|
+| GAME | ≥ 3 sessions / 3 h |
+| BUILD | ≥ 10 builds or 2 h |
+| AI | ≥ 3 sessions / 1 h |
+| VR | ≥ 2 sessions / 1 h |
+
+Before the minimum is met, the Advice page shows "Early signals (Low, n sessions)" for that workload from its first
+session. MEDIA, VM and OTHER have no workload-specific rules in v1; their time counts in the cross-workload rules of
+§6.2 (proposed).
+
+### 6.2 Rules (free fixes listed before purchases)
+
+**GAME**
+
+- Display (item title "Frame rate is capped"): CAPPED covers ≥ 30 % of GAME time and the median headroom H of the capped time gives a gain 1 / (1 − H)
+  of at least 1.10 [P] (SPIN-CAP, DEC-150; H ≥ 0.3 before) → "the 60 Hz display without VRR limits gaming; a ≥ 120 Hz
+  VRR 4K display would allow up to 1 / (1 − H) times the frame rate". Below that gain the graphics card is close to
+  its own limit: nothing to change (state ok, no action, no purchase; the summary says a higher-refresh display or a
+  higher cap would give less than 10 % more frames). GPU-tier advice is suppressed while the rule advises. The
+  sessions' median `fps_p50` against the refresh rate decides the step (H1-12): at ≥ 95 % of the refresh [P] on a
+  ≥ 120 Hz VRR display, nothing to change (state ok, no action); at the refresh of another display, the display
+  purchase, the summary saying that the game is held at N fps by a frame cap or vsync and the N Hz display and that
+  the card could deliver about N / (1 − H) fps, the ceiling the gain with that frame rate "before the graphics card
+  limits", and a note to raise the game's cap with the new display; clearly below the refresh, raise or remove the
+  game's or the driver's frame cap (the summary says the display is not the limit and that the card could deliver
+  about N fps, up to the display's N Hz), with the gain bounded by
+  refresh / fps; frame rate or refresh unknown, the cap step worded as a condition (VRR) or the display purchase.
+  The gain 1 / (1 − H) is capped at 2 × [P] (H1-11: the processor's time per frame is not measured), and H is
+  worded as the GPU's idle share of each frame. With a spin-waiting limiter H comes from GPU busy (analytics.md
+  §7.2): the 2026-10-14 evidence (60 fps on 60 Hz, GPU busy 14.4 of 16.7 ms) gives about 70 fps, up to about 16 %
+  more frames.
+- `vsync_quantised` on ≥ 10 % of GAME time → lower settings, or a VRR display.
+- VRAM spill: (1) close the background VRAM holders the collector saw: the programs other than the game that held
+  ≥ 2 GiB of GPU memory during the GAME seconds read for the sizing (`gpu.proc.*` with the stored instance's image,
+  `WorkloadTelemetry::game_vram_holders`, H1-10); "none seen" is said, and only without the per-process series is the
+  step generic, naming an inference runtime only when one ran during GAME; (2) lower textures or resolution; (3) then
+  the VRAM class of the game's need.
+- GPU ON ≥ 50 % of GAME time and not CAPPED → FSR and settings first, then a higher GPU tier.
+- CPU_1T → only the step that applies (X3D-PLACEMENT). Placed: the V-Cache CCD ran the game (`x3d_misplaced` on no
+  second, and the CCD without V-Cache parked during ≥ 50 % of the measured GAME seconds [P]) → "The V-Cache CCD
+  ran the game: CCD1 was parked n % of the game's time.", no action, state ok. Misplaced (`x3d_misplaced` on some
+  seconds) → the Game Bar step ("Remember this is a game") only if Windows does not list the game (as a check
+  when the listing is unknown), and the D5 configuration step only if D5 is not ok. Unknown (no V-Cache CCD in the
+  inventory, or too few parked flags) → both steps worded as checks. Only on a part D5 applies to (D5 advised, ok or
+  watching, placement data, or an X3D model when D5 has no conclusion); on any other CPU the step is to lower the
+  settings that load the main thread, with no X3D or V-Cache step (H1-09). Family wording (CS-C5): on a hybrid part
+  whose game also ran on the E-cores (GAME.ecores) the first step is "See Game threads ran on the E-cores first";
+  on an AMD part with `ccd_split_game` seconds a note gives their share and says that threads on different CCDs
+  exchange data through the I/O die, that Windows and the chipset driver usually keep a game on the first CCD, and
+  that nothing is to be set (confidence low, inferred).
+- GAME.ecores (CS-C4, [cpu-support.md](cpu-support.md) §7.3, module `advice::workload_cpu`): `ecore_misplaced` on
+  ≥ 5 % of GAME time [P] (a hybrid processor; inferred from the load of each core group, so the certainty says
+  inferred and the confidence is at most Medium) → "Game threads ran on the E-cores": the summary gives the share
+  of the gaming time; steps in order: keep the game in the foreground (a game behind another window, Perfy's
+  included, can move to the E-cores), Game Mode on (only when `game_mode` is off), Game Bar's "Remember this is a
+  game" (a check unless the listing shows the game unlisted), the Balanced plan and a power mode other than Best
+  power efficiency (only when one of them is set); the ceiling is worded without a number (the clocks per core
+  group are not in the summaries); a note says that turning E-cores off is not advised. No purchase.
+- HDD dominant ≥ 5 % of GAME time, or `stutter_disk` ≥ 60 s [P] → move the games of the sessions the HDD limited
+  (their main process) to the NVMe drive, or to an SSD when the inventory lists no NVMe disk (H1-23).
+
+**VR**
+
+- `encoder_bound` → Link encode resolution, bitrate and codec; never a GPU purchase.
+- GPU (VR) → render resolution and refresh rate first, then a GPU tier.
+- `air_link` + NET → wire the PC to the router, or use 6 GHz.
+
+**BUILD**
+
+- `MsMpEng` ≥ 10 % of BUILD CPU → Dev Drive (Defender performance mode) or exclusions.
+- Link-phase CPU_1T ≥ 20 % of BUILD time → `lld-link` / `rust-lld` unless the sessions' top images already show an
+  lld linker (H1-17); review LTO and codegen units.
+- `sccache`.
+- `vm_at_cap` → raise the `.wslconfig` memory cap; without the file, create it with a `memory` line of three
+  quarters of the RAM (the default cap is half), with the file, raise its line (H1-07).
+- Then: the 9950X3D is already the top Zen 5 part; wait for the next AM5 generation (AM5 supported through 2029; the
+  9950X3D2 is a sidegrade). RAM purchase only through the memory rule below. Without a CPU line-up fact (CS-F03,
+  CS-C5, N3A-F04) the purchase names the family's category, never a model, and only when the CPU facts table lists
+  a processor of the same vendor with more cores for the same socket (§6.4, cpu-support.md §7.5): "a processor with
+  more cores for the same socket (AM5)", on Intel "(LGA1700; E-cores also speed up builds)". A processor with the
+  most cores of its socket gets the note "Perfy's table of processors lists none with more cores than the Ryzen 9
+  7950X for its socket (AM5), so no CPU purchase is advised." (N3V-F03: the table, not every part); one outside the table (its
+  socket unknown) a note and no purchase; none when the vendor is unknown.
+
+**AI**
+
+- VRAM need = 1.15 × (peak dedicated + non-local growth of the AI process), rounded up to the 24 / 32 / 48 GB class.
+- Model already fits (no MEM_BW): tokens/s ≤ VRAM bandwidth / model bytes → advise a bandwidth class, not more
+  capacity.
+- MEM_BW → free fixes first (a smaller quantisation or a shorter context), then EXPO (D2), then VRAM per the sizing
+  above ([ai-inference.md](ai-inference.md) §5, AI.5). The placement (`offload` share, the AI process's VRAM and
+  system-memory parts) is evidence, and the ceiling is the formula of ai-inference.md §4.4: now, all in VRAM and
+  with EXPO.
+- The AI tags of ai-inference.md §4.5, each on ≥ 5 % of AI seconds [P], give a free fix and no purchase:
+  `wrong_gpu` → select the discrete GPU in the runtime; `vram_taken` → close the programs holding VRAM (Explain names
+  them) or unload the other model; `kv_growth` → a shorter context or a smaller KV cache type; `cpu_split` (AI-D3, a
+  hint) → fewer CPU threads may help when the part in system memory dominates.
+- 2×64 GB only for CPU-offloaded models, shown with the ceiling tokens/s ≤ DRAM bandwidth / CPU-resident bytes.
+- Software-stack support is the selection criterion, worded for any vendor ("choose one that the inference runtime
+  you use supports", H1-19). No product names.
+
+**Cross-workload**
+
+- Memory: COMMIT ON while MEM is OFF → free fixes only (D4). Recommend 2×64 GB only when MEM (physical pressure:
+  available < 10 %, pages input, compression growth) is ON for ≥ 5 % of a workload's time on ≥ 3 days, after the free
+  fixes. Buy 2×64 GB dual-rank (128 GB, keeps two-DIMM speeds) rather than adding 2×32 GB (four dual-rank DIMMs:
+  official DDR5-3600); maximum 256 GB.
+- CPU cooling: `thermal_limit` on ≥ 20 % of CPU-bound time on ≥ 3 days → check cooler mount, paste, fan curves and
+  airflow, then consider a better cooler. Family notes (CS-C5, `advice::workload_cpu::cooling_notes`; notes only, the
+  summary is shared): a Zen 4 or Zen 5 part without V-Cache "boosts until 95 °C by design (AMD): ... the loss is clock
+  speed, not a fault"; an Intel part "slows itself at its maximum temperature (TjMax 100 °C)", with the Thermal
+  Velocity Boost steps named as designed on the i9 rows, and, when D14 advises, "The board sets power limits above
+  Intel's figure (see Power limits): the processor reaches its maximum temperature before a power limit applies."
+  X3D parts (this machine) get no note.
+- Power (X.power, CS-C5, "Power limit sets the all-core clock"): `pl1_limit`, `pl2_limit`, `ppt_limit` and
+  `probable_power_limit` together on ≥ 20 % of CPU-bound time [P], normal advice with ≥ 3 days of ≥ 10 min, else an
+  early signal. A second at several of them counts once (N3A-F01): the cross scan counts the seconds it read, and
+  the hours it did not read count per minute bucket the larger of PL1 and PL2 plus PPT and the inferred limit (a
+  lower bound: PPT and the inferred limit never hold with another of them); without the scan, the same bound of the
+  day's tags. The summary names the limit that held most (PL1 long-term, PL2 short-term, PPT power allowance), or
+  "probably held a power limit" when the plateau rule inferred it (no limit named, confidence at most Medium). The
+  plateau rule takes a missing temperature for one below the limit, so the cross scan counts the inferred seconds
+  whose package temperature and its limit were read (`CrossDay::probable_read`, `probable_temp`; N3V-F05: a stored
+  `cpu.temp.limit` or `cpu.htc.limit`, or the CPU facts table's TjMax, as the rule needs both); below 90 % [P] of them, or
+  without the scan (N3A-F03, user decision 2026-10-15): "a power or temperature limit probably held the all-core
+  clock: ... its temperature was not read, so Perfy cannot tell the two apart" (without the scan's rows "whether its
+  temperature was read could not be checked", N3V-F06), confidence Low (its score a Low item's), the ceiling names a
+  higher power limit and a cooler that removes more heat, and a note names the temperature sources. No
+  step and no purchase (cost "-"): the notes say nothing changes if the speed is acceptable, that PL1 and PL2 are
+  BIOS settings with Intel's default profile as the upper bound Perfy describes (with Intel's stability advice only
+  on the 13th and 14th generation rows, which have a default profile; other rows name their maximum turbo power), or
+  that Precision Boost Overdrive raises the AMD allowance; Perfy changes none of them. The ceiling: a higher limit
+  lets long all-core work run faster, with more heat and power; for a measured PL1 or PL2 (N3A-F08) only while the
+  broker's reading (`WorkloadInputs::power_limits`, the summary D14 reads) is below Intel's figure for the model
+  (default profile, else maximum turbo power), "PL1 is already at or above Intel's default profile for the ...:
+  Perfy describes no higher limit." at or above it, and no ceiling without the reading or the model. On Intel the
+  inferred limit's ceiling (N3V-F07; it comes without the broker's reads) names a higher limit only up to Intel's
+  figure for the model, "if the board's limit is below it" while no reading says where the board is, and the same
+  "already at or above" text when a reading does.
+- Board (X.vrm, CS-C5, "The board slowed the processor"): `prochot` ≥ 60 s [P] over the window on ≥ 2 days [P] (one
+  day: early signal) → check the airflow over the voltage-regulator heatsinks next to the socket; a BIOS update can
+  change the board's limits.
+- NVMe: `nvme_thermal` on ≥ 3 DISK C: episodes → check the M.2 heatsink, thermal pad and airflow (free). Otherwise
+  advise on NVMe only for capacity (< 10 % free [PAL]).
+- HDD: `smr_cliff` on ≥ 2 episodes, or HDD busy ≥ 50 % during Interactive use → move often-written data to an SSD;
+  the disk is a purchase (an SSD, or a CMR HDD when the facts file names the model SMR); compare yearly writes with
+  the 55 TB rating. The text says "SMR" only when the facts file does (H1-20).
+- Network: `wifi_degraded` on ≥ 3 episodes → wired link (D7); `wan_bound` alone gives no item (nothing to do), and is
+  a note of the Wi-Fi item: the Internet connection is the limit, a cable does not raise it (H1-21).
+- Evidence minima of the cross items (bug hunt H1-05, BC-1010): a workload counts for the memory and commit shares
+  only with ≥ 10 min of seconds (as DEC-143); X.memory, X.commit and X.cooling need ≥ 3 days with ≥ 10 min of their
+  condition, the episode items (X.nvme, X.hdd, X.network) episodes on ≥ 2 days; below, the item is an early signal
+  with confidence Low. X.commit refers to the D4 pagefile fix only while D4 is advised; otherwise it gives its own
+  check of the pagefile settings and says why no size is given (H1-06, BC-1011).
+
+### 6.3 Scoring and ceilings
+
+- Per workload and resource the advisor computes: time share as dominant, severity (mean S̃), recurrence (days with
+  ≥ 10 min), number of sustained episodes, tag shares, mean confidence.
+- `score = share × severity × confidence / (1 + cost)`, with cost classes 0 free, 1 low, 2 medium, 3 high. Items are
+  ranked per workload; free fixes come before purchases, and a purchase stays queued until the free fixes for the same
+  resource are done or do not apply.
+- Ceiling: `1 / ((1 − x) + x / k)`, where x is the share of time limited by the component and k its speed-up.
+- Bandwidth ceilings (AI): DRAM bandwidth = 16 B × MT/s (76.8 GB/s now, 96 GB/s with EXPO); x ≈ 1 − dGPU busy during
+  the AI session; EXPO tokens/s gain ≤ `1 / ((1 − x) + x / 1.25)`; "model fits in VRAM" gain ≤
+  `1 / ((1 − x) + x / k)` with k = VRAM bandwidth (640 GB/s, ADLX `IADLXGPU3` `VRAMBandwidth`) / DRAM bandwidth.
+- Display ceiling: up to `1 / (1 − H)` times the frame rate.
+
+### 6.4 Platform facts
+
+A local facts file holds platform and product facts, each with an as-of date, a source URL and a 90-day expiry.
+Expired entries hide product names and keep only the category and specification. BIOS releases and fixed microcode
+revisions are lower bounds instead (DEC-113): a fact means "a release at least this new (version V, date D) existed on
+the as-of date" and never expires. Rule D1 uses it as follows:
+
+| Installed BIOS (or microcode) | Fact at most 120 days old | Fact older than 120 days |
+|---|---|---|
+| older than D (below the fixed revision) | outdated (advised) | outdated (advised): "at least V dated D existed on <as-of>; a newer one may exist" |
+| D or newer (at or above the fixed revision) | current as of <as-of> (ok) | cannot confirm it is current (insufficient evidence; the fact's age is listed as missing evidence) |
+
+**OEM systems (DEC-113).** A Dell, HP or Lenovo PC carries the vendor's own board, whose SMBIOS type 2 product is not a
+retail board name, so its BIOS fact is matched by system manufacturer plus the key of the vendor's update catalog
+(`perfy_analyze::advice::oem`). A recognised OEM system never falls back to the board facts.
+
+| Vendor | `system.manufacturer` | Key (inventory) | Catalog | Rows (as of 2026-10-06) |
+|---|---|---|---|---|
+| Dell | starts with `Dell` | system ID, 4 hexadecimal digits (`system.sku`, SMBIOS type 1 SKU) | `downloads.dell.com/catalog/CatalogPC.cab` (Authenticode, signer Dell Technologies Inc.) | 610 systems as of 2026-10-06; robots.txt disallows the catalog, fetched with the override the user approved (DEC-113) |
+| HP | `HP`, or starts with `HP ` or `Hewlett-Packard` | platform ID, 4 hexadecimal digits (`board.product`) | HP Image Assistant `platformList.cab` (Authenticode) and `ftp.hp.com/pub/pcbios/<ID>/<ID>.xml` | 322 platforms, 320 with a BIOS release |
+| Lenovo | `LENOVO` | machine type, first 4 characters of `system.product` | CDRT `catalogv2.xml` (XML signature), Think-branded products only | 1,000 machine types, 997 with a BIOS release |
+
+- Scope: systems released from 2020 on. The catalogs carry no launch date, so each fetcher applies a documented
+  heuristic ([scripts/dev/facts/README.md](../../scripts/dev/facts/README.md)); a few late-2019 models pass. Lenovo
+  consumer lines (IdeaPad, Yoga, Legion, LOQ) are not in the catalog.
+- Data: `crates/perfy-analyze/data/oem.tsv` (vendor, key, model, BIOS version, BIOS date, source domain; one
+  `# as_of` line per vendor), at most 256 KB (108 KB today), built by `cargo xtask facts` with every row validated
+  (key form per vendor, ISO dates, ASCII-printable text within length caps, `https` sources on the vendor's catalog
+  domains); an invalid row fails the build, none is dropped. A row with `-` as BIOS fields names the system without a
+  BIOS claim: a Lenovo machine type listed under two models with different BIOS images (13E1, 30FR, 30H3), or a BIOS
+  dated after the as-of date (HP 8F81 and 8F92 list 2026-10-30; a `# future_bios` header line names them).
+- Rule: the lower-bound table above, with one addition: catalog dates can be package dates, days after the ROM date
+  that `bios.date` reports, so an installed `bios.version` that shows the listed release as a whole word (HP
+  `T95 Ver. 01.25.00`; ThinkPad `N3BET48W (1.48 )` for `1.48_1.28`; ThinkCentre `M2WKT65A` for `M2WKT65A_1.101`) is
+  never called older. The actions name the vendor's update tool (Dell Command | Update; HP Support Assistant or HP
+  Image Assistant; Lenovo Vantage or Lenovo System Update).
+- Update tools: rule D10 (§3) checks that the vendor's update tool is installed and not older than the minimum
+  version of the vendor's security advisories (`PlatformFacts::tools`, lower bounds).
+- Unverified on real machines *(no Dell, HP or Lenovo PC here)*: that Windows reports the HP platform ID as the type 2
+  product, the Lenovo machine type at the start of the type 1 product name, and the Dell system ID as the type 1 SKU
+  (vendor documentation and a Dell community post), and the SMBIOS version forms above.
+- Refresh: run the fetchers (`pwsh -NoProfile -File scripts\dev\facts\fetch-<vendor>.ps1`, non-elevated; output in
+  `target\facts\oem\<vendor>\`), then `cargo xtask facts`, review the diff of `oem.tsv` and commit it. A vendor without
+  fresh input keeps its committed rows and as-of date. `fetch-lenovo.ps1 -Refresh` and `fetch-dell.ps1` stop at
+  robots.txt unless the override switch is passed; the user approved it for these two catalog files only (DEC-113,
+  2026-10-06), at most once per release refresh.
+
+**Retail boards (DEC-113).** Any other machine is matched by its board in the retail board facts database,
+`crates/perfy-analyze/data/boards.tsv` (`perfy_analyze::advice::boards`), which also holds each board's memory
+capacity for the telemetry rules.
+
+- Scope: retail desktop boards for AM4 (A520, B550, X570: the 2020+ boards), AM5 (A620, B650(E), X670(E), B840,
+  B850, X870(E)), LGA1200 (400 and 500 series), LGA1700 (600 and 700 series) and LGA1851 (800 series), with the
+  workstation, business and embedded chipsets of those sockets (W480, W480E, Q470, Q470E, W580, Q570, W680, Q670,
+  Q670E, R680E, Q870, W880). W790 and other server or HEDT sockets are out of scope; a board without a chipset (an
+  AM5 or LGA1700 SoC board) is dropped.
+- Fields, one row per board: vendor, SMBIOS type 2 product as the vendor reports it, chipset, socket, memory type
+  (DDR4 or DDR5), DIMM slots, maximum memory (GiB, as the specification states it), the newest non-beta BIOS version
+  (as SMBIOS reports it) and its date, and `product_verified` (`no` when the product is a naming convention or the
+  model name that nobody has read in SMBIOS); `-` = not stated. One `# as_of` header line per vendor gives the as-of
+  date (the date the newest releases were observed) and the official sources. No model text beyond the product, no
+  URL and no vendor prose is stored.
+- Sources, official only, as of 2026-10-06:
+
+  | Vendor | Sources | Boards (AM4 / AM5 / LGA1200 / LGA1700 / LGA1851) | BIOS / slots / maximum |
+  |---|---|---|---|
+  | ASUS | www.asus.com listing and tech-spec APIs, rog.asus.com spec pages, the support page's BIOS list (betas excluded); release dates | 661 (70 / 176 / 122 / 228 / 65) | 99.4 % / 84.9 % / 84.3 % |
+  | MSI | download-2.msi.com only (www.msi.com answers HTTP 403): BIOS release notes and ROM entries in the BIOS archives, user guides; sub-releases (1A91) excluded; ROM build dates | 348 (31 / 118 / 66 / 83 / 50) | 99.7 % / 61.8 % / 61.8 % |
+  | Colorful | the JSON endpoints behind www.colorfulgroup.com/en and www.colorful.cn (list, specification, downloads); the BIOS archives sit behind a Referer check and are not fetched | 280 (16 / 45 / 67 / 126 / 26) | 99.3 % / 100 % / 100 % |
+  | Maxsun | www.maxsun.com.cn download and product pages, the www.maxsun.com store catalogue | 231 (13 / 36 / 38 / 107 / 37) | 82.3 % / 68.0 % / 51.5 % |
+  | Supermicro | www.supermicro.com product pages, BIOS download entries (build date in the file name) and the BIOS RSS feed (publication date of BIOS+BMC bundles) | 38 (0 / 2 / 14 / 12 / 10) | 100 % / 100 % / 100 % |
+  | EVGA | www.evga.com data.json, manuals (memory, as a fixed table: EVGA no longer makes boards) and the update.bat of each BIOS package | 12 (2 / 0 / 6 / 4 / 0) | 100 % / 75.0 % / 75.0 % |
+  | NZXT | support.nzxt.com Downloads and Specs articles | 11 (1 / 3 / 2 / 3 / 2) | 63.6 % / 100 % / 90.9 % |
+  | Gigabyte | none yet: www.gigabyte.com answers HTTP 403 to automated clients; the assisted browser session of `scripts/dev/facts/gigabyte-assisted` (the user's decision) writes the same input format, not run yet | 0 | - |
+  | ASRock | none yet: every host answers with an Imperva bot-protection challenge; pending sample pages from the user | 0 | - |
+  | Biostar | none: every host (www.biostar.com.tw, www.biostar-usa.com) answers with a Cloudflare challenge; no fetcher | 0 | - |
+
+- Matching: the vendor from `board.manufacturer` (an absent manufacturer admits every vendor, any other manufacturer
+  has no board facts), then `board.product` compared without case or white space, never as a substring. The vendor
+  conventions (*unverified* = not read in SMBIOS; such a product is stored but only an equal inventory product finds
+  it, and its facts carry the caveat "board product name not verified in SMBIOS", which lowers the confidence):
+
+  | Vendor | `board.manufacturer` starts with | `board.product` |
+  |---|---|---|
+  | ASUS | `ASUSTeK` (or is `ASUS`) | the model name as the BIOS list writes it |
+  | MSI | `Micro-Star` (or is `MSI`) | `<model> (MS-xxxx)` |
+  | Gigabyte | `Gigabyte` | the model name without the revision |
+  | ASRock | `ASRock` | the model name |
+  | Colorful | `COLORFUL` *(unverified)* | the official model string with its revision, `CVN B760M FROZEN WIFI V20` *(unverified)* |
+  | Maxsun | `MAXSUN` (read in a BIOS image) | 7 boards read in official BIOS images (`MS-Challenger B650M`, `SK-LCB B760M` for the Milestone B760M D5, `MS-TZZ H510M` for the Challenger H510M V3); LGA1700, AM5 and LGA1851 boards outside the Milestone series: `MS-<model>` without the revision *(unverified convention)*; older boards: the model name *(unverified; they report pinyin codes)* |
+  | Supermicro | `Supermicro` or `Super Micro` *(unverified)* | the board model without `MBD-` and `-O`/`-B`, `X13SAE-F` *(unverified)* |
+  | EVGA | `EVGA` *(unverified: the update tool checks no manufacturer)* | the product EVGA's BIOS update checks before flashing (`MB_Model` in update.bat), `Z690 DARK KINGPIN`; the X570 boards: the model name *(unverified)* |
+  | NZXT | `NZXT` *(unverified; the boards are built by ASRock)* | the model name, `N7 B550` *(unverified)* |
+ MSI reports `<model> (MS-xxxx)` and one MS code can carry several
+  boards, one per BIOS line (`1.x`, `2.x`): the BIOS fact of an MSI board is found by MS code and the installed BIOS
+  line (from `bios.version`), so a release-note typo in the product (`MEG X670 ACE` for the X670E board) still finds
+  its BIOS family; D1 then names the match as evidence. The capacity facts match by product only. An unknown board
+  gets "no fact for this board in the facts file" (insufficient evidence).
+- Rule: the lower-bound table above. An installed `bios.version` equal to the listed version is never called older:
+  ASUS lists release dates, later than the build date SMBIOS reports for the same release (MSI rows carry the ROM
+  build date). NZXT firmware shows a `P` prefix that the Downloads tables omit (`P3.90` = `3.90`, per NZXT's own
+  articles; not yet seen in an SMBIOS dump): the comparison ignores it on NZXT boards.
+- Expiry: a BIOS fact confirms "current" for 120 days after its as-of date and stays a lower bound afterwards; a
+  capacity fact (slots, maximum memory) is valid 2 years (a BIOS update can raise the supported maximum).
+- Size budget: at most 256 KB, checked by `cargo xtask facts` (113,587 bytes today for 1,581 boards, about 72 bytes
+  per board). The file is
+  compiled into `perfy-analyze` and so into `perfy-collector`.
+- Validation (`cargo xtask facts`): the input's structure is strict (header, 11 fields or 12 with `smbios_verified`
+  `yes`/`no`, vendor, at most 4,000 rows and 4 MiB; a violation fails the build); a row without an SMBIOS product is
+  stored under its model name, unverified; content is normalised and filtered with every drop reported: a product that is
+  not a plain ASCII board name of at most 64 characters, a chipset outside the fixed list, a socket that is not the
+  chipset's, or a source that is not `https` on the vendor's domains drops the row; an implausible memory type, slot
+  count (1 to 8) or maximum (4 to 1,024 GiB, a whole module size per slot) empties the field (the ASUS page's
+  "196 GB" for ROG STRIX B660-F GAMING WIFI); a BIOS release with a malformed version, a date before 2019 or after the
+  as-of date is dropped from its row (Maxsun's `E1.2G&A9`). Rows with the same product are merged, differing fields
+  emptied (MSI's PRO B660M-A CEC WIFI DDR4 sits on two BIOS lines: no single release; Maxsun board revisions share
+  one product: 262 rows give 231 boards), verified when any of them is. In Perfy the parser is bounded (1 MiB,
+  20,000 lines, 128-byte fields) and a property test feeds it mutated windows of the file.
+- Gaps: ASUS states no slot count or maximum for about 100 older boards; MSI user guides were found for about 62 % of
+  the rows; boards whose early MSI BIOS files were removed from the server can be missing (MS-7D76); MSI's beta status
+  of sub-releases is inferred from the version form, not read on the blocked support page. Colorful's 3 X570 boards
+  are outside its fetcher's scope (not fetched yet); 22 Maxsun boards are only on the store (no BIOS) and their
+  revisions merged under one product lose their BIOS release; 4 NZXT articles give no build date; Supermicro BIOS+BMC
+  bundles carry the RSS publication date, which moves when only the BMC part changes; EVGA's X570 boards have no
+  memory facts. Most products of Colorful, Maxsun, Supermicro and NZXT are unverified (see Matching): a board whose
+  SMBIOS product differs simply has no fact.
+- Refresh ([scripts/dev/facts/README.md](../../scripts/dev/facts/README.md)): `pwsh -NoProfile -File
+  scripts\dev\facts\fetch-asus.ps1 -Refresh` (about 15 minutes), `fetch-msi.ps1 -Refresh` (about 6 hours) and the
+  same for `fetch-colorful.ps1`, `fetch-maxsun.ps1`, `fetch-supermicro.ps1`, `fetch-nzxt.ps1` and `fetch-evga.ps1`,
+  non-elevated, output in `target\facts\boards\<vendor>\`; then `cargo xtask facts`, review the diff of
+  `boards.tsv`, re-bless the advice goldens (`PERFY_BLESS=1`: the D1 fact lines of the MSI fixtures change) and
+  commit. A vendor without fresh input keeps its committed rows and as-of date.
+
+ Facts used today (as of 2026-10-03):
+
+| Fact | Source class |
+|---|---|
+| 9950X3D: base 4.3 GHz, up to 5.7 GHz, TDP 170 W, stock PPT 200 W / TDC 160 A / EDC 225 A, Tjmax 95 °C, 128 MB L3, max memory 256 GB; DDR5-5600 with 2 DIMMs (1R or 2R), DDR5-3600 with 4 DIMMs | AMD product page; reviewer for PPT |
+| AM5 supported through 2029 | AMD (Computex 2026) |
+| 9950X3D2 (192 MB L3, 200 W, launched 2026-04-22) is the only higher Zen 5 AM5 part, with the same memory specification | AMD product page; press |
+| MPG X870E CARBON WIFI: two modules go in DIMMA2 and DIMMB2 (D9; as of 2026-10-04) *(unverified: offline knowledge of MSI AM5 manuals, the manual not read)* | MSI user guide |
+| WD80EAAZ: SMR, up to 190 MB/s, 256 MB cache, rated workload < 55 TB/year | Western Digital manual |
+| RX 9070 reference: 304 W board power, 16 GB, 64 compute units; VRAM bandwidth 640 GB/s | AMD product page; ADLX |
+| Samsung SN850X: PCIe 5.0 x4, up to 14 800 / 13 400 MB/s | Samsung |
+
+**CPU facts table (CS-C1).** `perfy_analyze::advice::cpus` holds the rows of
+[cpu-support.md](cpu-support.md) §7.5, compiled in, plus the X3D models D5 names (5600X3D, 5700X3D, 5800X3D,
+7600X3D, 7900X3D, 9900X3D, 9950X3D2) and the i5-14600K of D1's Intel group: 32 rows. Each row gives the vendor,
+generation, P-cores and E-cores, threads, CCDs, V-Cache layout (`none`, `only_ccd`, `one_of_two`, `every_ccd`), L3,
+AMD TDP and PPT or Intel base power, maximum turbo power, Tau and the 2024 default profile (13th and 14th generation),
+TjMax, Thermal Velocity Boost, the integrated graphics and the D1 microcode group.
+
+- Matching (`cpus::find`): the vendor from whole words of `cpu.name` (`AMD` or `Ryzen`; `Intel`; never `Core`,
+  which AMD names carry in `16-Core Processor`), then a word equal to a row's token of that vendor (`9800X3D`;
+  Intel words without their `i3-` to `i9-` prefix, `13900K`, `285K`). A trailing `F` on an Intel word (`13900KF`,
+  `12400F`) matches the row without integrated graphics. No part of a word matches (`13900KS` and `7600` find no row).
+- Provenance: "AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor
+  page" on every row until a facts review with network access (next step 5 of cpu-support.md). Specifications never
+  expire (CS-D8). The Intel default profiles and the D1 microcode fix (0x12F, `MicrocodeGroup::RaptorLakeVmin`,
+  CPUID models 0xB7 and 0xBF) are lower bounds; while `cpus::INTEL_FACTS_CONFIRMED` is false (CS-D6), D1's Intel
+  finding and D14 stay Info and say "unverified" in their evidence.
+- Tests (`advice/cpus_tests.rs`): names as Windows writes them, texts that find no row, F variants, unique tokens,
+  per-family consistency (AMD SMT threads, V-Cache layouts against CCDs and L3, Intel threads with and without
+  Hyper-Threading, base power at most the maximum turbo power, default profiles and the D1 group exactly on 13th and
+  14th generation, TjMax 100 °C or 105 °C on Arrow Lake), the 9950X3D row against the facts above, and arbitrary
+  names (no panic).
+
+## 7. Outputs
+
+- **Advice page** ([ui.md](ui.md) §3.7): day-0 cards; per-workload ranked items with score, confidence, cost class,
+  ceiling and as-of date; evidence chips that open the episodes or sessions behind each item; early signals.
+- **Session summary**: when a GAME, VR, BUILD or AI session ends: duration, limiter shares, peaks, top processes, fps
+  p50 / p1 for games. Shown in Sessions & events; optional agent toast (opt-in).
+- **Annotations and marks**: `Annotate{from, to, kind, text ≤ 120 chars}` and `Mark{start|stop, label}` (≤ 10/min per
+  SID, stored with the caller SID); CLI `perfy mark start|stop <label>`; `perfy run --label <l> -- <cmd…>` records wall
+  time, exit code, process-tree CPU time and limiter shares for repeatable build and LLM benchmarks.
+- **Compare statistics**: two windows, or the two sides of a change event, filtered by workload and process (same game,
+  same `perfy run` label). Distributions: frame-time CDF, fps p50 / p1, build wall time, temperatures, power; limiter
+  shares. 95 % confidence intervals come from a bootstrap over sessions, not seconds, because seconds are
+  autocorrelated. A "not comparable" warning appears when coverage, classifier version, workload mix or coolant
+  temperature differ.
+- **`perfy report`**: one Markdown section per workload, plus day-0 items, stability watch and change events. Layout
+  (proposed): header with generation time (UTC), Perfy and classifier versions, data window, coverage and redaction
+  state; per workload (none for a workload seen for less than 10 minutes with no advice item, DEC-143): evidence (sessions,
+  hours, days), limiter shares, ranked advice with ceilings, sources and
+  as-of dates; appendix with sensor coverage and missing sources.
+
+## 8. Redaction and sanitising
+
+- The report and exports are produced by the client: the collector streams data over the UI pipe and the client writes
+  the file in its own context. The collector never opens a client-supplied path.
+- Redacted by default (`--no-redact` turns it off): Windows user name, computer name, SMBIOS UUID and serial numbers,
+  asset tags, disk serial numbers, MAC addresses, SIDs, git author email, network interface aliases (the user's free
+  text: both values of a `net.N.alias` change event become `<interface-alias>`, CR-R10-F01). User-profile paths become
+  `%USERPROFILE%\…`. Image names of processes are kept (decision: process names kept). The same rules apply to exports
+  ([storage.md](storage.md) §12).
+- Every output goes through the fuzzed `sanitize` module: Markdown escapes `[]()<>!*_` and backticks and never emits
+  links or images taken from data; CSV quotes text cells, escapes `"` and prefixes cells starting with `= + - @`, TAB,
+  CR or LF (OWASP); CLI output escapes C0/C1 controls and the bidi controls U+202A-U+202E and U+2066-U+2069. Strings
+  that other users or devices influence (process names, annotations, USB, SMBIOS, EDID and disk strings) are treated
+  as untrusted.
+- CSV uses the invariant format ('.' decimal separator, ',' field separator) whatever the user's locale.
+
+## 9. Verification (M7)
+
+- Day-0 rules on inventory fixtures with an injected date: this machine (scrubbed) plus variants (EXPO on, 4 DIMMs, no
+  HDD).
+- Telemetry rules on rollups produced by the real rollup job from ≥ 7 days of replayed trace under a manual clock.
+- Report goldens (`perfy-testkit` `golden::assert_text`); redaction tests with fixture inventories carrying fake
+  identifiers; sanitize campaigns (≥ 10^6 cases, `slow` tier); part-number decoder tables.
+- Enabling EXPO produces a change event and a Compare across it.
+
+## 10. Open items and resolved inconsistencies
+
+1. Analytics research proposed opt-in online currency checks for BIOS and drivers; the approved plan has no network
+   access, so v1 has no online checks (facts file only).
+2. Research used a global window (≥ 7 days with ≥ 10 h ACTIVE, Interactive seconds counted twice); PA-1 replaced it by
+   the per-workload minima of §6.1, which the plan adopted.
+3. Research mapped "RAM / commit → 2×64 GB"; PA-6 restricts RAM advice to physical pressure (MEM) after free fixes.
+4. The research draft's "watch WHEA errors" for EXPO is replaced by the stress test plus the System-log watch (§5).
+5. The Installer-policy check under D8 comes from the MSI security research and is not yet in the approved plan; it is
+   decided with DD3 at M3b.
+6. Detecting "BitLocker still suspended" relies on a shell-property value that M7a must confirm.
+
+## 11. Implementation (M7a)
+
+Module `perfy_analyze::advice` (pure, safe Rust; parsers deny indexing, unchecked arithmetic and `unwrap`). The CPU
+facts table is `advice::cpus` (§6.4, CS-C1).
+
+- Model (M7a.1): one `Item` per check of a rule (day-0 rule, post-BIOS checks, stability watch) with
+  its state (alert, advised, watching, ok, not applicable, insufficient evidence), severity on the machine-check
+  scale (Info, Warning, Critical), cost class, confidence, summary, evidence lines (source key and value), missing
+  inputs, ordered actions, ceiling, notes and the rules that must come first. Items are ordered: alerts, advice
+  (free fixes first, D1 before D2 and D3), watches, passed checks, not applicable, insufficient evidence. The text
+  rendering passes every string through `sanitize`.
+- Part-number decoder (M7a.2, `advice::part`): table-driven decoding of the rated speed, CAS latency, module size,
+  kit size and profile kind (EXPO, XMP, both, JEDEC, or unknown when the number does not state it) for the series
+  listed in the module documentation: Corsair (Vengeance, Vengeance RGB, Dominator), G.Skill DDR5 and DDR4,
+  Kingston FURY and ValueRAM, Crucial (CT JEDEC, CP Pro), TeamGroup (T-Force, T-Create, Elite). Any other number,
+  or a known prefix with an unexpected field or an implausible value, decodes to "unknown"; the decoder never
+  guesses. Covered by a table test, a refusal table, a property test and a `slow` campaign of 10^6 arbitrary inputs.
+- Rules D1-D9 (M7a.3, `advice::rules`, `advice::slots` for D9, `advice::evaluate`): inputs are the latest inventory snapshot, the inventory
+  change events, summary telemetry (`advice::inputs`: memory and commit statistics, disk models with their
+  `disk.crc_errors` span, the primary network link with `wifi_degraded` and `wan_bound` episode counts, System-log
+  events) and the platform facts (`advice::facts`, 90-day validity, BIOS and microcode facts as lower bounds; `PlatformFacts::builtin()` holds the §3 and §6.4
+  entries as of 2026-10-03, the D9 slot preference as of 2026-10-04, and the retail board and OEM system facts of
+  `data/boards.tsv` and `data/oem.tsv`). A rule whose inputs are absent reports "insufficient evidence" and lists them.
+
+  | Rule | Inventory keys | Telemetry and facts | Fires when | Thresholds |
+  |---|---|---|---|---|
+  | D1 | `bios.version`, `bios.date`, `board.{manufacturer,product}`, `system.{manufacturer,product,sku}`, `cpu.microcode`, `bitlocker.*`; `cpu.name`, `cpu.vendor`, `cpu.model` for Intel | facts: newest BIOS per board or per Dell, HP or Lenovo system (§6.4), first fixed microcode (same upper 24 bits of the AMD patch level; Intel 13th and 14th generation desktop: 0x12F from the CPU facts table, Info while unverified); both are lower bounds (DEC-113) | BIOS date older than the facts' release, or microcode below the fixed revision (Warning), whatever the fact's age; "current" (ok) needs a fact at most 120 days old, otherwise insufficient evidence ("cannot confirm it is current") | 120 days |
+  | D2 | `memory.<i>.{part_number,size,speed,configured_speed,configured_voltage}`, `cpu.name` | part-number decoder; facts: official speed per DIMM count | configured speed below the decoded rated speed of every module (an undecoded part, or a decoded size that differs from `memory.<i>.size`, gives insufficient evidence); with more than two modules (two per channel on a two-channel desktop) the target is the CPU's official speed for that count, never the rated profile, and without that fact the rule reports insufficient evidence; after a stability-watch alert the advice says to retry lower | - |
+  | D3 | `gpu.<i>.{device,vram,bar_max,resizable_bar,kind}` | - | the discrete GPU's `resizable_bar` is `off`, or unknown with a 256 MiB BAR; without `gpu.<i>.kind` the discrete GPU is the adapter with the most VRAM, at least 4 GiB [P] (confidence Medium), so the integrated GPU's 256 MiB BAR never fires the rule | 4 GiB [P] |
+  | D4 | `pagefile.{mode,config}`, `wsl.config` | `mem.commit`, `mem.commit.limit`, `mem.available`, `mem.total`, `mem.pagefile.usage` | commit ≥ 90 % of the limit for ≥ 60 s outside stress-tool seconds, and a typical peak (second-highest daily peak) ≥ 90 % [P]; "ok" needs ≥ 1 h of data [P]; fixed pagefile initial ≥ 1.25 × (typical peak commit − RAM), at least 4 GiB [P], maximum 2 × that, both at most the RAM; above that cap, no pagefile advice and the holder of the peak is named (DEC-142) | 60 s, 1 h, 4 GiB [P] |
+  | D5 | `cpu.name`, `cpu.pkg0.ccdC.l3_bytes`, `power.plan`, `x3d.service`, `x3d.driver`, `game_mode`, `game_bar` | CPU facts table (V-Cache layout) | a dual-CCD X3D part with one V-Cache CCD (7900X3D, 7950X3D, 9900X3D, 9950X3D, or measured so) without the Balanced plan, the running service, the driver or Game Mode; V-Cache on every CCD (single-CCD X3D, 9950X3D2) is not applicable | 64 MiB L3 |
+  | D6 | - | disk models and `disk.crc_errors` (first and latest value); facts: SMR models | the CRC count rose in the stored window (Warning); an SMR disk or a stable non-zero count gives a watch | - |
+  | D7 | - | primary link, `net.wifi.rssi`, `wifi_degraded` and `wan_bound` episodes | Wi-Fi primary with ≥ 3 `wifi_degraded` episodes [P]; `wan_bound` never leads to Ethernet advice; without stored NET episodes (before M6b) a Wi-Fi link gives insufficient evidence | 3 episodes [P] |
+  | D8 | `path.<nnn>.{dir,acl,parent,parent_acl}`, `path.entries`, `path.error` | - | a folder writable by a non-administrator trustee, or a missing folder whose nearest existing parent lets a non-administrator create it (`parent_acl` `creatable by non-admins`), is a Warning; other missing folders give Info advice, with "not checked" and the reason when `parent_acl` is `unreadable`, `no existing parent folder` or absent (snapshots before M7a.13; confidence Medium); service-SID writers or creators (`writable by service accounts only`, `creatable by service accounts only`, or `S-1-5-80-` in older snapshots) are information only; `network path: not checked`, `device path: not checked` and `relative path: not checked` entries give Info advice (remove or replace them) and are listed as not checked (BC-74) | - |
+  | D9 | `memory.<i>.{locator,bank}`, `memory.slot.<j>.{locator,bank,populated}`, `memory.slots`, `board.product` | facts: slots preferred for two modules per board | every module on one channel of a board with slots on another (Warning); two modules dual channel outside the preferred slots (Info); a module's channel unknown, or one channel without the board's slot channels: insufficient evidence | - |
+
+  Inventory keys: the M2b inventory has `display.*`, `gpu.*`, `pagefile.*`, `wsl.config` and
+  `path.*`. Since M2b.20-M2b.26 the collector also writes, in the formats these rules parse
+  ([sensors.md](sensors.md) §12): `bios.{vendor,version,date}`, `board.{manufacturer,product}`, `cpu.name`,
+  `memory.slots`, `memory.count`, `memory.<i>.{locator,bank,type,size,speed,configured_speed,configured_voltage,
+  manufacturer,part_number}` and `memory.slot.<j>.{locator,bank,populated}` (SMBIOS types 0, 2, 4 and 17; `bank`
+  and the slot keys since M7a.14), `cpu.microcode` (`Update Revision`, `0x0B404027`),
+  `power.plan` and `power.plan_guid` (`Balanced`, or `custom` without the GUID), `x3d.{service,service_start,
+  driver,driver_state}`, `vbs.state` and `hvci.state` (code-integrity options, no WMI) and `gpu.<i>.kind`
+  (`integrated` or `discrete`, so D3 no longer infers the discrete GPU from its VRAM). A source that fails gives
+  `<source>.error`. `game_mode`, `game_bar` and `bitlocker.*` are per-user or shell facts that the agent reads
+  (M4a); the collector writes `not_available.game_mode` and `not_available.bitlocker` instead of a placeholder value,
+  so D5 lists `game_mode` as missing and D1 keeps its BitLocker note. Keys proposed for the agent: `game_mode`
+  (`on` or `off`), `game_bar` (`present` or `absent`), `bitlocker.<drive letter>` (the protection state of that
+  volume, for example `bitlocker.c = on`) *(value mapping of `System.Volume.BitLockerProtection` to confirm at
+  M4a)*. Implemented (M4a.2): the collector merges the console session agent's facts into each inventory snapshot
+  (`agent_hub::merge_facts`; a change of them triggers a snapshot, at most one per 10 minutes, SG3AR-F02): `game_mode` (`on` or `off`) and
+  `bitlocker.<letter>` for each fixed volume with a value replace `not_available.game_mode` and
+  `not_available.bitlocker`. Values: 1 `on`, 2 `off`, 3 `encrypting`, 4 `decrypting`, 5 `suspended`, 6 `locked`,
+  8 `waiting_for_activation`, otherwise `code <n>`; only 1 is confirmed (C: and D: of this machine, protected, read
+  1 on 2026-10-04), the others *(unverified)*. `game_bar` is not read yet. While the agent is not connected (its
+  restart, a collector start or upgrade), each family keeps its last known values (`agent_hub::FactsCarry`, seeded
+  from the last stored snapshot; LUI-08, BC-313), so a restart writes no `on -> (absent) -> on` change events; a
+  family never reported keeps its placeholder.
+- Rules D12-D14 (CS-C3, `advice::cpu_rules`; §3): `advice::evaluate_with(inputs, &CpuTelemetry)` evaluates every
+  rule with the CPU-family telemetry (`inputs::IgpuUse`, `inputs::PowerLimitSummary`); `advice::evaluate` passes
+  none. The collector reads it over the last 7 days (`perfy-collector` `advice_cpu`, CPU-TELEMETRY) and calls
+  `evaluate_with`: per integrated GPU of the inventory (matched to its `gpu.util.3d` series by `gpu.<i>.device`),
+  its 3D use in the seconds whose `label.state` is not IDLE, each sample clamped to 0 to 1 (no labels: no use, so
+  D12 says the use is not recorded); the latest `cpu.pl1.limit`, `cpu.pl2.limit` and `cpu.pl1.time` of source
+  `pawnio` on `cpu/pkg0`, and the seconds with a `cpu.throttle` sample that is an exact integer below 2^24
+  (N3B-F09); no such series: no summary (D14 not applicable). A read error leaves both out and is named in the
+  Inputs paragraph, which names these inputs only when the store holds them. Moving `CpuTelemetry` into
+  `Telemetry` is left for later.
+
+  | Rule | Inventory keys | Telemetry and facts | Fires when | Thresholds |
+  |---|---|---|---|---|
+  | D12 | `gpu.<i>.{kind,vram}`, `memory.<i>.size` | `mem.total`; `gpu.util.3d` of the integrated GPU while in use | an integrated GPU reserves ≥ 1 GiB, a discrete card exists, and the 3D use is < 1 % of ≥ 1 h of active time | 1 GiB, 1 %, 1 h [P] |
+  | D13 | `cpu.hybrid`, `cpu.pkgP.ccdC.kind`, `cpu.name`, `cpu.vendor`, `power.plan`, `power.plan_guid`, `game_mode`, `power.mode` | CPU facts table | a hybrid processor with Game Mode off, the Power saver plan or the Best power efficiency mode | - |
+  | D14 | `cpu.vendor`, `cpu.name` | `cpu.pl1.limit`, `cpu.pl2.limit`, `cpu.pl1.time`, `cpu.throttle` seconds; CPU facts table (default profile or maximum turbo power) | PL1 or PL2 above Intel's figure + 0.5 W, or ≥ 4000 W; not applicable without broker data (CS-D7) | 0.5 W, 4000 W |
+
+- Post-change checks (M7a.4, `advice::watch`) over `InventoryChange` events; the value a key had before an event is
+  the `old` value of its earliest change at or after the event, else its current value:
+  - D1 post-BIOS checks, after the latest `bios.version` or `bios.date` change: microcode changed or not (Info),
+    `vbs.state` and `hvci.state` no longer running, any `gpu.<i>.resizable_bar` from `on` to another value, any
+    `memory.<i>.configured_speed` lower than before. A regression is an alert (Warning) with its fix; keys absent
+    before and after are listed as not checked.
+  - D2 stability watch, after the latest change that raises a `memory.<i>.configured_speed` or
+    `configured_voltage` or replaces a `memory.<i>.part_number` (keys that appear or disappear, and lower speeds,
+    do not start it: a newer collector adds keys, and a rollback is the safe direction): 14
+    days of System-log events WHEA-Logger 17, 18, 19 and 47, Kernel-Power 41 and BugCheck 1001; any event is an
+    alert with the rollback path (and a note when the configuration has changed since); otherwise "watching until" the end date, then ok. Without a System-log source the
+    watch reports insufficient evidence. The Application log is not used.
+  - D5 change history, inside the D5 X3D configuration card (one card; BC-590), while D5 applies: within the last
+    7 days [P], a power-plan change, the V-Cache service leaving `running`, the driver removed, or Game Mode turned
+    off; a key not read in one snapshot is no change by itself (BC-313): each value is compared with the last value
+    known before it, across such gaps (R18-F02: `running -> (absent) -> stopped` is listed, its evidence marked
+    "not read in between"), and a first value with nothing known before it lists nothing. Each change is one
+    evidence line and one note in UTC ("The V-Cache service was stopped on 2026-10-09 19:09 UTC and is running again;
+    nothing to do." or "... and is still not running."). The card's state and severity come from the current values
+    only: a Warning stays only while the current value is still the bad one; an undone change is information.
+- Never-say checks (CS-C6, cpu-support.md §7.1, §8.3): `words::problems` also finds a value given for a setting the
+  user decides (N3A-F06): a clause that names the setting (PL1, PL2, Tau, ICCmax, PBO or Precision Boost Overdrive,
+  Curve Optimizer, a voltage, voltage offset or offset other than the SoC voltage, Vcore, an undervolt, a power
+  limit by any of its names, PPT, TDC or EDC), holds a number with a unit (W, A, V, mV, MHz, GHz, s, °C, %) or a
+  signed number ("-20", "negative 20"), and has an imperative verb at its start or after a comma, "and", "or" or
+  "then", unless it opens as a description ("The board", "The processor", "Intel's", "Perfy", an article); or a
+  number right after Curve Optimizer, PBO or a voltage offset. So `wording_problems` refuses "Set PL1 to 253 W",
+  "Set the long-term limit (PL1) to 125 W", "Undervolt the processor by 50 mV" and "Lower the core voltage to
+  1.25 V", and keeps "The board sets PL1 and PL2 to 4095 W" and D2's SoC voltage bound. The tests
+  `day_0_texts_on_other_cpus_never_name_what_the_family_lacks` (`tests/advice.rs`) and
+  `workload_texts_on_other_cpus_never_name_what_the_family_lacks` (`tests/workload_advice.rs`) evaluate the CPU
+  fixtures with and without CPU telemetry: no Intel text (titles included) names a CCD, SMT, V-Cache, X3D, EXPO,
+  Smart Access Memory, fTPM, SVM or Ryzen Master; no AMD text names an E-core, a P-core, Intel PTT or VT-x; no text
+  on a processor without V-Cache names V-Cache, X3D or the V-Cache service.
+- Fixtures (M7a.9, `crates/perfy-analyze/tests/advice.rs`): scrubbed inventories in `tests/fixtures/advice/`
+  (`this-machine-m2b`: the keys the M2b collector wrote, measured 2026-10-04 and generalised;
+  `this-machine-collector`: every key the collector writes after M2b.26, measured 2026-10-04 and generalised
+  (D1 and D2 advised, D3 ok with confidence High, D5 missing only the agent's `game_mode`); `this-machine`: the
+  same plus the agent's proposed `game_mode` and `game_bar` with the §3 values; `after-bios-flash`; `clean`;
+  `edge-rebar-off`; `edge-four-dimms`; `edge-single-channel`, two modules in DIMMA1 and DIMMA2, D9 Warning; the CPU
+  fixtures of CS-C2 to CS-C6, `cpu-i9-13900k`, `cpu-i5-12400f`, `cpu-core-ultra-9-285k`, `cpu-ryzen-7-7700x`,
+  `cpu-ryzen-9-7950x`, `cpu-ryzen-7-9800x3d`, `cpu-ryzen-9-9950x3d2` and `cpu-ryzen-5-8600g`, synthetic with the
+  facts of cpu-support.md §5.2, whose goldens hold only D1, D2, D3, D5 and D12-D14,
+  plus `cpu-i9-13900k-pawnio` (PL1 and PL2 at 4095 W) and `cpu-ryzen-5-8600g-with-card` (unused integrated graphics))
+  with goldens `tests/golden/advice-*.txt`, and three property tests:
+  every cited input exists and every firing item has evidence and a confidence; a rule or check whose input family
+  is removed never fires; shuffled inventory items, disks, change events and System-log events give the same text.
+
+## 12. Implementation (M7b)
+
+### 12.1 Telemetry rules (M7b.1)
+
+Module `perfy_analyze::advice::workload_rules` (pure; the same lint denials as §11). `evaluate(WorkloadInputs)`
+reads a `WorkloadTelemetry` summary that the collector builds from the store (label rollups per UTC day and
+workload, sessions, episodes, the median headroom of CAPPED seconds, the adapter VRAM peak during AI sessions),
+the day-0 `Advice` (whether D2, D4, D5 and D7 are still advised), the inventory snapshot and the platform facts.
+Entity names are identifier-free labels (GPU vendor and device id, disk model, interface kind).
+
+- Rules and their stable IDs: GAME `GAME.display`, `GAME.vsync`, `GAME.vram`, `GAME.gpu`, `GAME.cpu1t`,
+  `GAME.disk`; VR `VR.encoder`, `VR.gpu`, `VR.airlink`; BUILD `BUILD.defender`, `BUILD.link`, `BUILD.cpu`,
+  `BUILD.vmcap`; AI `AI.membw`, `AI.vram`, `AI.bandwidth`, and since AI.5 `AI.wronggpu`, `AI.vramtaken`,
+  `AI.kvgrowth`, `AI.cpusplit`; cross-workload `X.memory`, `X.commit`, `X.cooling`,
+  `X.nvme`, `X.hdd`, `X.network`. Thresholds are those of §6.2; where §6.2 gives none they are [P] constants
+  of the module (VRAM ON ≥ 5 %, CPU_1T dominant ≥ 20 % in GAME, HDD dominant ≥ 5 % in GAME, `encoder_bound`
+  ≥ 10 % of VR time, MEM_BW ON ≥ 20 % of AI time, the 1.5 × GPU-tier speed-up that illustrates a ceiling).
+- Evidence minima (§6.1): "≥ 3 sessions / 3 h" is read as both conditions; BUILD needs either (§6.1 says "or");
+  the BUILD count is its sessions. Below the minimum every item is an early signal: confidence Low, free fixes
+  only, the purchase replaced by the note "Purchase advice waits for the evidence minimum". MEDIA, VM and OTHER
+  get a section with their time shares and no items. The cross-workload rules use their own recurrence: MEM and
+  `thermal_limit` need ≥ 3 days with ≥ 10 min (§6.3), else they are early signals.
+- An item lists its free fixes first; its purchase is a separate part at category and specification level with a
+  status: queued behind the day-0 items still advised (`AI.membw` behind D2, `X.memory` behind D4), "only if the
+  limit remains after the free fixes" when those are settings Perfy cannot observe, or advised when the item has
+  no free fix (`GAME.display`, `AI.bandwidth`). `X.commit` never carries a purchase; `VR.encoder` blocks the VR
+  GPU purchase; `GAME.display` suppresses `GAME.gpu`.
+- Score `share × severity × confidence / (1 + cost)`: share is the time share of the item's condition in the
+  workload's seconds (an episode rule: the share of labelled seconds its episodes cover); severity is the mean S̃
+  of the resource over its ON seconds in the workload's sessions, each ON second weighing the same (stored per
+  session since the M2c format freeze, DEC-99 item 5; sessions stored before it give the mean of their peak S̃;
+  0.6 without either);
+  confidence the workload's mean label confidence, capped at Medium for MEM_BW and VR. Items are ranked by cost
+  class (free first, items without free fix or purchase last), then score.
+- Approximations, all stated in the item text: label rollups keep tags and ON-seconds per 60 s bucket, not per
+  workload, so the collector shares them among a bucket's workloads in proportion to their seconds; the AI VRAM
+  sizing uses the AI process's peak of local + non-local memory when the store has the per-process series (AI.1,
+  AI.5); the adapter's dedicated-memory peak, its fallback, is a lower bound and sizes nothing (H1-03, §12.2b); the
+  HDD busy during Interactive use needs an input that does not exist yet and is listed as missing.
+- GAME.cpu1t (X3D-PLACEMENT) reads two summaries the collector builds from the store (`StoredHistory`), each over
+  the most recent 20 h of the GAME seconds it needs, read one hour at a time (BC-975: the query time-out is 5 s):
+  the seconds with every logical processor of the CCD without V-Cache parked (`cpu.parked`; the V-Cache CCD is the
+  one with the larger L3 of the inventory, `cpu.pkgP.ccdC.l3_bytes`), and, per misplaced game (the main process of a
+  GAME session that an `x3d_misplaced` episode overlaps, M2, BC-976), the seconds at which Windows listed it as a
+  game and did not (`session.game_listed`, from the agent's read of `HKCU\System\GameConfigStore\Children`,
+  undocumented), counted only while that game is the stored foreground process; an unknown second is not counted. A
+  game is "not listed" when its not-listed seconds are at least its listed ones; the Game Bar step is given when one
+  misplaced game is not listed, the check when a listing is unknown, nothing when every one is listed.
+- Platform facts added for these rules (as of 2026-10-03, 90 days): the RX 9070 VRAM bandwidth (640 GB/s), the
+  9950X3D line-up and the AM5 horizon, the MPG X870E CARBON WIFI capacity (256 GB, unverified). Product names
+  appear only while the fact is valid; then the item keeps the category.
+- Tests: unit tests per rule (`workload_rules_tests.rs`); goldens `tests/golden/workload-advice-*.txt` for a
+  generalised week of this machine, early signals and no data; property tests: shuffled inputs give the same
+  text, and on random summaries no early signal carries a purchase or a confidence above Low, every item cites
+  evidence, free fixes rank before purchases, `X.commit` never buys and MEM_BW and VR items stay at most Medium.
+
+### 12.2 Telemetry summary from the store (M7b.2)
+
+`perfy-collector` `workload_cmd::telemetry` builds the `WorkloadTelemetry` of the last 30 days [P] read-only;
+`query advice` prints it after the day-0 advice (`advice_cmd::evaluate` returns both, for the later pipe
+request).
+
+- Per UTC day and workload, from the L1 label rollups (stored days, and days computed from raw data after the
+  `label_rollup` mark): seconds, seconds per state and per dominant resource come exactly from the state ×
+  dominant × workload combinations; ON-seconds, tag seconds and the confidence are shared among a bucket's
+  workloads in proportion to their seconds (tags over the bucket's active share). IDLE seconds are left out.
+- Sessions and episodes of the window; the median `label.headroom` over each workload's CAPPED seconds (raw data);
+  the highest `gpu.vram.dedicated` of the discrete GPU (inventory `gpu.N.kind`) during AI sessions; and the AI
+  placement (AI.5): per second of an AI session, the GPU memory of the `gpu.proc.{first,second}` holder that counts
+  for the AI workload, on the adapter where it holds the most; the peak of local + non-local and the medians over
+  the seconds whose `label.tags` hold `offload`. Without such a second the placement is absent and AI.vram keeps the
+  adapter-level peak (R24-F03, BC-470; tests `the_ai_placement_comes_from_the_stored_per_process_series`,
+  `a_game_holding_more_vram_is_not_the_ai_placement`). Bound (next step 45, BC-975): only the most recent 20 h of AI
+  seconds are read, in hour slices with an interrupt check; each holder PID of a session is tested once from its
+  stored instance and its ancestors' images (`perfy_analyze::workload::ai_image_chain`: the compiled default app
+  map, else an inference runtime or `python*` in the tree; the per-second compute test of `python*` of
+  `ai_members` is left out, since no process block is decoded).
+- Names: GPU vendor and device id, disk model with its medium from the inventory's `disk.N.class` (else SSD when
+  the disk has NVMe health series), `Wi-Fi` or `wired` for an interface.
+- D7 now gets the stored NET episodes tagged `wifi_degraded` and `wan_bound`, but only when the window has labels:
+  a store without labels keeps D7 at insufficient evidence.
+- Test (`workload_cmd_tests.rs`, about 12 s): fixture seconds over 8 UTC days (ten F2 builds, three 120 s F14
+  inference runs, four 120 s F5b commit runs, the F6 SMR copy) written as a trace, replayed by the console host
+  at maximum speed, then the real daily job under an injected "now"; the per-day seconds and dominant seconds
+  from the rollups equal those of the per-second records, and the advice gives `BUILD.cpu` (minimum met),
+  `AI.membw` and `X.commit` as early signals, and no `X.hdd` (one write cliff, H1-20) (golden
+  `tests/golden/advice-replayed-week.txt`).
+  GAME and VR cannot be replayed yet (Game Mode, foreground and PresentMon inputs are not stored), so their rules
+  are tested on constructed summaries only.
+- Severity uses only the sessions in which the resource reached the ON onset (a peak below 0.6 says nothing about
+  how hard it limits).
+
+### 12.2a History on the telemetry items (ADV-H)
+
+`perfy_analyze::advice::workload_history` adds, with no wire or store change, to the items of `workload_rules`:
+
+- Every workload item cites a `telemetry data period` evidence line ("GAME 16.0 h in 4 sessions on 4 days,
+  2026-09-27 to 2026-10-04"); cross-workload items cite "all workloads 22.3 h on 6 days, ...". The Advice page shows
+  it as "Based on ..." under the item's summary.
+- A trend note for the rules whose condition is a share of the workload's seconds (state, tag, ON or dominant
+  resource: `GAME.display`, `.vsync`, `.vram`, `.gpu`, `.cpu1t`, `.disk`, `VR.encoder`, `VR.gpu`, `BUILD.cpu`, `.link`,
+  `.vmcap`, `AI.membw`, `AI.vram`): the share over the first and over the second half of the workload's days with
+  data, with their dates, "rising" or "falling" from 10 points, else "steady". Nothing is told below 4 days with
+  data or 1 h in a half.
+- `GAME.vram` and `AI.vram` add the peak dedicated VRAM by main process: the collector (`advice_cmd::vram_peaks`)
+  reads `gpu.vram.dedicated` of the discrete GPU over the GAME and AI sessions of the window (the 400 most recent)
+  and groups the peaks by the image with the largest CPU share of the session. The adapter is read, not the
+  process (per-process GPU memory is not collected), and Perfy stores no model name, so "per model" is the
+  inference runtime's image. A failing read leaves the line out and nothing else.
+- A headroom trend on `GAME.display` (D25, DEC-135): the collector's `workload_cmd::headroom` also gives the median
+  H per UTC day over the CAPPED seconds (`WorkloadTelemetry::headroom_days`), and the item's note compares the
+  median of the per-day medians over the first and the second half of the days with a value ("Headroom trend:
+  median H 0.25 over CAPPED GAME seconds from ... to ..., 0.50 from ... to ... (per-day medians): rising."), with
+  the share trend's thresholds (4 days, 1 h per half, 0.10). No store or wire change: it is a note of the item.
+- Not done: an exact range per item (needs a range on the wire item, T2 PD-2, with the next wire version): the
+  page links the whole telemetry window of the reply instead.
+
+### 12.2b Stress tools and robust purchase sizes (bug hunt 2026-10-13, H1-01 to H1-04)
+
+- Stress seconds (H1-04, BC-990): `X.memory`, `X.commit`, `X.cooling` and `X.power` (N3A-F02: a stress test reaches
+  the power limit by design) leave out the seconds in which a known stress or burn-in tool
+  (`perfy_analyze::workload::is_stress_tool`, the D4 seed list) ran in the process rows of the same second, from
+  both sides of their shares and from their recurrence days, and name the tools in a note. The collector
+  (`workload_cmd::cross_scan`) reads the per-second records and process rows of the hours whose L1 buckets hold MEM
+  ON, COMMIT ON, `thermal_limit` or power-limit seconds (X.power's tags, N3A-F01), the busiest 48 hours at most
+  (BC-975, with an interrupt check per hour;
+  the process rows through `advice_cmd::StressHours`, shared with D4 and H1-01) (`WorkloadTelemetry::cross_days`);
+  the hours left unread keep their stress seconds on both sides of a share, and the Inputs paragraph counts them and
+  the hours that did not read.
+- `X.cooling` counts only the `thermal_limit` seconds that also have `clock_deficit`: Tctl at its limit under
+  all-core load is designed behaviour on CPUs that boost to it. Seconds the collector did not read count
+  `min(thermal_limit, clock_deficit)` of their day. Since COOLING-REF (DEC-152) `clock_deficit` compares the clock
+  with the first 10 s of the same all-core run (analytics.md §6), so `X.cooling` fires on stored data. Its text states
+  the measured clocks when the cross scan read them ("At the limit it held 95 °C at 4.8 GHz, against 5.4 GHz in the
+  first seconds of the same all-core runs."; evidence `cpu.freq.actual`): `workload_cmd::cross_scan` also reads
+  `cpu.freq.actual` and the package temperatures (`cpu.tctl`, `cpu.temp.package`) of each scanned 4 h block, from
+  15 min before it, rebuilds each second's episode reference from the stored CPU_ALL score (`tags::EpisodeClock`) and
+  gives the medians over the `thermal_limit` seconds with `clock_deficit` and no stress tool
+  (`WorkloadTelemetry::cooling`); a clock read error leaves the clocks out and is named in the Inputs paragraph. A
+  note says that a run that starts hot shows a smaller loss.
+- Cool-start clock (DEC-152, `workload_cmd::cool_start_clock`): before the cross scan, the collector reads the first
+  10 s of the most recent 100 CPU_ALL episodes of the 30 days, from after the last CPU or BIOS change event
+  (`bios.*`, `cpu.name`, `cpu.vendor`, `cpu.family`, `cpu.model`, `cpu.stepping`, `cpu.microcode`), one UTC day at a
+  time with the interrupt check (package actual frequency, `cpu.tctl` and `cpu.temp.package`, `cpu.htc.limit` and
+  `cpu.temp.limit`). A run is a cool start when its first temperature reading is at least 15 °C below the limit
+  (the stored cHTC or Intel limit, else the model's TjMax); its start clock is the median of at least 5 sane
+  readings (0 to 20 GHz). The learned clock is the 90th percentile of the cool starts' clocks, from at least 5 of
+  them. The cross scan then counts a `thermal_limit` second with a clock and an episode reference as lost clock
+  speed when the clock is below 0.9 × max(the reference, the learned clock), and the stored `clock_deficit` tag
+  otherwise; the classifier's per-second tag keeps the per-episode reference. A `thermal_limit` second in which a
+  measured power or current limit holds (`ppt_limit`, `tdc_limit`, `edc_limit`, `pl1_limit`, `pl2_limit`,
+  `current_limit`; `workload_rules::MEASURED_POWER_LIMITS`) never counts (N3C-F03, BC-1400): that limit, not the
+  cooler, set the clock, and the cool starts of a lighter load would otherwise blame the cooler for it; in hours the
+  scan did not read, the `min(thermal_limit, clock_deficit)` bound loses, per minute bucket, the smallest of its
+  thermal-limit, clock-deficit and largest single-limit seconds (N3A-F07: a second at PPT and EDC counts once, and
+  power-limit seconds outside the thermal seconds take nothing off; without the collector's rows, the same of the
+  day's tags); the Inputs paragraph gives both times ("thermal limit: 10 min at a measured power or current limit
+  ... left out of the lost clock speed", "thermal limit: up to 5 min of the hours not read estimated at a measured
+  power or current limit ...").
+  The item then reads "From a cool
+  start it reaches about 5.4 GHz (the 90th percentile of 12 all-core runs that started cool over 30 days); held at
+  95 °C, it ran at 4.8 GHz." (N3C-F12: nine in ten cool starts ran at or below a 90th percentile, so not "usually")
+  with an evidence line; the Inputs paragraph names the runs read, the cool
+  starts and the clock ("none (fewer than 5)"), and a read error, which leaves the per-episode reference alone.
+- RAM kit (H1-01, BC-991): `X.memory` sizes its purchase from the need, 1.15 × the typical daily peak of memory
+  use: per UTC day the highest minute of the larger of `mem.commit` and in-use memory (`mem.total` −
+  `mem.available`, per-minute envelopes), skipping minutes with a stress tool, then the second-highest day (the
+  highest with one day; `WorkloadTelemetry::memory_need`, `workload_cmd::memory_need`). The stress-tool check reads
+  the process rows of at most 48 hours (BC-975; the hours are shared with D4 and H1-04, `advice_cmd::StressHours`);
+  a minute of another hour, or of an hour that did not read, is not a peak candidate, and the Inputs paragraph
+  counts them. The kit is the smallest
+  two-module kit of the installed type (`memory.N.type`; DDR5 modules up to 64 GB, DDR4 up to 32 GB) that holds the
+  need, else the smallest four-module kit on a board with four slots (`memory.slots`), replacing the installed
+  modules (`memory.count`, `memory.N.size`). No purchase, with a note, when the need fits in the installed RAM, the
+  kit exceeds the board's maximum (board facts), no kit holds it, or the memory is soldered (LPDDR); without the
+  peaks or the module sizes the item lists the missing input.
+- Game VRAM (H1-02): `GAME.vram` needs `spill` on ≥ 1 % of GAME seconds besides VRAM ON ≥ 5 %. Its purchase is
+  sized per game: the collector (`workload_cmd::game_vram`) reads, over the most recent 20 h of GAME seconds of
+  the 200 most recent GAME sessions, one hour at a time (BC-975), the highest local + non-local GPU memory of the
+  session's main process (the image with the largest CPU share; the `gpu.proc.*` holder whose PID had that image at
+  that second, from the stored process instances, checking the 16 highest seconds at most). The need is 1.15 × the second-highest session peak of the game with the highest one (≥ 2
+  sessions); no purchase, with a note, when it fits in the installed VRAM (`gpu.N.vram`: the settings or other
+  VRAM holders cause the spill) or exceeds every class; without the per-process data the item lists it as missing.
+- AI VRAM (H1-03): `AI.vram` sizes from the AI process's local + non-local GPU memory per AI session
+  (`AiPlacement::sessions`): 1.15 × the second-highest session peak, with ≥ 2 sessions, compared with the installed
+  VRAM. No purchase, with a note pointing to `AI.vramtaken` and `AI.kvgrowth`, when the need fits; a session whose
+  peak is above the need is named as a one-off. Without the per-process series the adapter's dedicated memory per
+  session (`WorkloadTelemetry::ai_vram_sessions`) is shown as evidence only: it cannot exceed the installed VRAM, so
+  it is a lower bound of the need and sizes nothing.
+
+### 12.3 Annotate and Mark (M7b.3)
+
+- Wire v2 requests `Annotate` and `Mark` ([ipc.md](ipc.md) §6.3), stored as events 7 and 8 with the caller's
+  SID ([storage.md](storage.md) §4), 10 per minute per SID.
+- `perfy mark start|stop <label>` and `perfy run --label <label> -- <command> [<argument>...]` (`perfy` crate,
+  `cli` module; `--pipe <name>` for a console host in debug builds only). `perfy run` sends a start mark, enters
+  a job object without limits (`perfy_win::accounting`) so that the command's whole process tree is accounted,
+  runs the command with the console inherited (the first Ctrl+C is left to the command), then sends a stop mark
+  with the wall time, the exit code and the tree's CPU time minus its own, and exits with the command's code. The
+  command runs even when the collector cannot be reached; standard error then says which mark is missing. Each
+  mark uses a new connection, since a long build outlives the 10-minute idle limit.
+- The limiter shares of a run are computed from the stored labels of the window between its marks when it is
+  compared or reported (§12.4, §12.6); they are not sent by the client. Both marks of `perfy run` carry the root of
+  its process tree (DEC-99 item 4): `perfy` itself (PID and CreateTime), checked by the collector against the
+  pipe's client process and stored with the mark; the process provider marks the rows of the tree while the run
+  is open and the classifier tags them BUILD (analytics.md §4).
+- Tests: wire round trips, goldens and decoder refusals (control and bidi characters, 121 characters, a run on a
+  start mark, labels); store payload round trips and refusals; an `os` test of the console host storing ten
+  requests with the caller's SID and refusing the eleventh (`QuotaExceeded`); `perfy` CLI tests against a console
+  host (marks stored, `cmd /c exit 7` gives exit code 7 with a measured CPU time, the command still runs without
+  a collector, usage errors).
+
+### 12.4 Compare statistics (M7b.4)
+
+- `perfy_analyze::compare` (pure): two sides of units (workload sessions, or `perfy run` runs of one label), per
+  metric the mean of each side with a 95 % bootstrap interval over units (2000 resamples [P], percentile
+  interval, generator seeded per metric so that the numbers are reproducible), and the difference B − A with its
+  interval; no interval with fewer than 2 units on a side. Metrics: fps p50 and p1 (GAME sessions), wall time
+  and process-tree CPU time (runs), mean Tctl, discrete-GPU temperature and package power, unit length. Limiter
+  shares are over the units' labelled seconds. "Not comparable" when the mean unit coverage differs by more than
+  10 points [P], the classifier rules that labelled the units differ (H4-03: per stored label, the newest
+  `CLASSIFIER_VERSION` raise that can change its workload, `compare_cmd::LABEL_CHANGES`; a BUILD unit before and
+  after the GAME change of version 3 is comparable), a workload's share of the labelled time differs by more than
+  20 points [P], or the mean coolant temperature differs by more than 2 °C [P]; a check without input is listed
+  as not checked (coolant: no series yet). The frame-time CDF waits for PresentMon (M8).
+- `perfy-collector query compare` (`compare_cmd`): `--a <from>/<to> --b <from>/<to>`, or `--around <utc>
+  [--days N]` for the two sides of a change event (the days before and after it, the second side ending at "now"
+  at the latest); `--workload W` or `--label L`. Runs pair a stop mark carrying a result with the latest start
+  mark of the same label (else the stop minus the wall time); per-unit coverage is labelled seconds over the
+  unit's length, and the workload mix comes from the L1 label rollups.
+- Tests: unit tests (a clear speed-up gives an interval below zero, identical sides an interval around zero, one
+  unit no interval, determinism, each not-comparable reason, limiter shares, escaping); a replayed store of eight
+  F2 builds with run marks whose wall time drops after day 2 (`compare_cmd_tests.rs`, golden
+  `tests/golden/compare-runs.txt`).
+
+### 12.5 Advice and Compare over the pipe (M7b.5)
+
+- Wire v2 requests `Advice{at}` and `Compare{a, b, workload | label}` ([ipc.md](ipc.md) §6.3), answered on the
+  query pool from a read-only view: `ipc::advice_wire` turns the day-0 items, the telemetry advice and the
+  comparison into the bounded documents of `perfy_wire::advice` (texts cut at 1024 B, lists capped with a "... and
+  n more" line), and adds the inventory changes, annotations and runs of the window (never the stored SID).
+- The UI's `DataSource` has `advice` and `compare`; the in-memory trace source answers them from documents a test
+  or the screenshot builder gives it (a trace has no store).
+- Tests: wire round trips, goldens, random campaigns and the 16 MiB bound with every cap filled; decoder refusals
+  for compare windows and texts above their cap; evidence capping; an `os` test asking a console host for advice
+  (D1-D9 present, no workload section without labels, a 1970 time refused) and a comparison (no unit, warning).
+
+### 12.5a Advice computed in the background (ADVICE-BG, 2026-10-14)
+
+On 0.1.313 with 13 days of games and AI sessions the evaluation took longer than the 5 s query
+time-out, so the Advice page and `perfy report` failed. The evaluation now runs off the request path
+(`ipc::advice_bg`):
+
+- A worker evaluates on a below-normal thread of its own (not the query pool), one evaluation at a time, 15 s after
+  the start, 10 minutes after each evaluation, and 5 s after an inventory snapshot with other facts or a changed
+  `config.toml` (at most one such evaluation per minute). An evaluation still running after 60 s, or when the
+  service stops, is interrupted (the store reads' interrupt, BC-975); the previous result stays. Its memory is
+  that of one evaluation, whose reads are bounded (BOUND), plus the last result, a bounded `AdviceReply`.
+- `Advice` without a time answers at once from the last result; its `at` is when it was computed, which the window
+  shows as the result's age. Before the first result the request is refused with "the advice is being prepared;
+  retry later" (`perfy_wire::ui::ADVICE_PREPARING`, a busy refusal) and brings the first evaluation forward; when
+  the evaluations so far failed, with their error. `Advice` with a time is evaluated by the same worker
+  (ADVICE-PARTS; on the query pool it timed out on a large store): each time goes in a slot of its own (TIMED-SLOT, at
+  most 4; with all four waiting, running or holding an answer not yet read, a request for a fifth time is refused
+  as being prepared without a slot, and its next request tries again), evaluated one at a time in the order
+  asked with the same 60 s deadline, a due evaluation of the kept result between two of them; the request is
+  refused as being prepared until its result is ready, then answered from it, or from its refusal when it failed
+  (not evaluated again at every retry), for 10 s after it ended; a later request evaluates it again. A time within 5 minutes of the service's now (the
+  Refresh button, LC-06) has a slot of its own shared by every reader (N3L-F03): a request while that evaluation
+  waits or runs joins it, a request within 10 s after it ended gets its result, whatever time within the 5 minutes
+  it carries, so these evaluations start at least 10 s apart and a request for another time never replaces a
+  Refresh. Without a worker both run on the query pool. The console host's `query advice` computes directly. `perfy report` waits up to 150 s for the result (with `--at`,
+  the evaluation for that time may follow one already running).
+- `AdviceStatus` shows the worker's evaluations of the kept result; the evaluations for a given time are counted and
+  logged, and the running ones are counted, so one kind never clears the other's "running" (ADVICE-PARTS).
+- Each evaluation's parts are timed (`advice_timing`): one service-log line per evaluation, and the last one in
+  the protocol 5 `AdviceStatus` reply (Perfy health card, `perfy-collector client diagnostics`). Measured times:
+  [overhead.md](../dev/overhead.md).
+
+### 12.6 Report and Markdown sanitising (M7b.7)
+
+- `perfy report [--out <file>] [--no-redact] [--at <utc>]` (`perfy::cli::report`): the client asks the collector
+  for `Advice` and `Status` and writes the Markdown in its own context, to standard output or to a new file
+  (`perfy_win::outfile::write_new`: an existing file, a link or a network path is refused). Layout: title,
+  summary (items to act on, the first one, the workloads with data), as-of line with the data window, header
+  (generation time UTC, Perfy and classifier versions, inventory time, coverage, redaction state, order), the
+  day-0 checks, one section per workload (evidence, minimum or early signals with "no purchase is advised yet",
+  state and limiter shares, frame rates, the ranked items), the cross-workload items, a table of the window's
+  changes, annotations and runs, and an appendix with the inputs read and the sources' statuses. Numbers keep the
+  collector's `.` decimal point (the injected `FormatProfile` of report-style.md §4 is not applied: open item).
+- Redaction (`perfy::cli::redact`, on by default): user-profile paths, e-mail addresses (the git author e-mail
+  class), account SIDs (`S-1-` with at least four sub-authorities; well-known SIDs such as `S-1-5-18` stay), UUIDs
+  and GUIDs, MAC addresses, and the user and computer names as whole words, each replaced by a placeholder naming
+  its class; image names are kept. `--no-redact` turns it off and the header says so.
+- `perfy_model::sanitize::markdown`: every string from data is defanged (`hxxp://`, `www[.]`, `[@]`) so that no
+  GitHub autolink forms, escaped as by `sanitize::text`, then every Markdown special (`\` `` ` `` `*_[]()<>!#|~{}&`)
+  gets a backslash; bounded, escapes never split. Property test of 10^5 cases in the default tier and a `slow_`
+  campaign of 10^6 cases.
+- Tests (`crates/perfy/tests/report.rs`): a golden of the report of the documents of `tests/common/docs.rs`;
+  redaction with fake identifiers of every class (none left; all kept with `--no-redact`); no link, image, HTML,
+  emphasis or bidirectional character from data; an `os` end-to-end golden: a week of fixture builds and inference
+  replayed by a console host (without a pipe, so that the store holds everything), then served by a second host
+  with no source, and `perfy report` over the pipe (`tests/golden/report-replayed-week.md`, the version replaced
+  by `<version>`). The `perfy` crate compares its goldens itself (no dev-dependency on `perfy-testkit`, so
+  `Cargo.lock` is unchanged); `PERFY_BLESS=1` rewrites them.
+
+### 12.7 Writing rules for item texts (bug hunt 2026-10-13, H1-13, H1-14; the user's request of 2026-10-14)
+
+Every item text a user reads (title, summary, data period, steps, purchase, ceiling and notes; `user_texts` of
+`TelemetryItem` and of the day-0 `Item`) follows four rules, in this order:
+
+- (a) What was measured, with its denominator: "in 32 % of 9.8 h of gaming over 6 days", "3 times", "for 3 min
+  while compiling" (`words::pct`, `words::time_of`, `words::duration`, `words::count`). Shares are whole percents
+  from 10 %, one decimal below.
+- (b) Why it limits the user, in one clause after a colon: "the game waited for its main thread while the other
+  cores had time to spare".
+- (c) What to expect from the fix as a range or a bound in user terms, never a formula: "at most about 82 % more
+  frames per second (1.82 ×)" (`words::gain`), "the model needs about 23 GiB, its typical session peak plus 15 %".
+- (d) How sure Perfy is and why, as the summary's last sentence: `words::certainty` for workload items (below the
+  evidence minimum, an inferred limit, or the classifier's confidence in the seconds), the item's own reason for
+  the cross-workload items ("Confidence high: 3 days with at least 10 min at the limit").
+
+Never in these texts: classifier states and resource codes (`CPU_1T`, `CAPPED`, `ON`), workload codes (`GAME
+seconds`), tag names (`stutter_disk`), rule and plan ids (`D4`, `GAME.vram`, `M7b`, `DD3`), the planning marker
+[P], formulas (`=`, `1 / (1 − H)`, `16 B × 6000 MT/s`), design-document references (`advisor.md §6.2`) and
+inventory key templates (`gpu.<i>.kind`). Another item is named by its title ("see Memory profile"). File names
+(`fix-path-acl.ps1`, `MsMpEng.exe`) and settings names the user types (`keep_alive`, `q8_0`) are allowed. The
+evidence, missing-input and source lists are the technical detail and keep series names and keys.
+
+`words::problems` finds the forbidden forms; `WorkloadAdvice::wording_problems` and `Advice::wording_problems`
+apply it to every item text. The `workload_advice` and `advice` golden tests, the unit test
+`generated_item_texts_carry_no_codes_formulas_or_markers` and the collector's replayed week assert that they are
+empty.
+
+An item that is advised (or alerting) offers something to do (ADVICE-ACTION, user report 2026-10-15): at least one
+free step, a purchase, or an item whose steps come first. An item that has none is an observation: `evaluate` shows
+it as information (`ok`) with its finding kept and the note `NO_STEP_NOTE`, and it is not counted in "To act on" nor
+in the badge. An alert is never lowered (N3L-F06): an alert without a step is a rule bug and stays an alert.
+`Advice::without_step` and `WorkloadAdvice::without_step` list what is left, advised items and alerts (always
+empty); the `golden` helpers of the `advice` and `workload_advice` tests assert it on every fixture, so a rule that
+ends advised without a step shows as a note in its golden, and one that raises an alert without a step fails the
+test. D2 and D3 wait for D1 (`after`) only when D1 is still advised after this rule.

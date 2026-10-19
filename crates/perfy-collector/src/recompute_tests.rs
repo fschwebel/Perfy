@@ -1,0 +1,489 @@
+//! Offline = online (analytics.md §14, M6b): every fixture trace F1-F15 goes through the online path (frames
+//! and process sections into the frame sink's online classifier, records through the writer thread into the
+//! store); the offline recompute from the store gives the stored record of every second and the stored
+//! episodes exactly. The test also reports how close the stored labels come to the offline classifier on the
+//! original fixture inputs, which carry signals the store does not keep yet (analytics.md §3.1).
+//!
+//! The fixtures written for the classifier changes after M6b.1-M6b.9 go the same way, each with a check that
+//! its stored labels show the rule it was written for: F10d (DEC-150, CAPPED_SPIN), the COOLING-REF runs (DEC-152,
+//! `clock_deficit` against the run's reference clock, stored as `label.clock.reference`), the AI fixtures
+//! (DEC-135), a 15 fps game (GAME-LOWFPS, DEC-140) and the CPU support fixtures F16-F21 with the CS-F01 and
+//! N3C-F06 regressions on the 7950X and i9-13900K layouts (`synth::Machine`, tag codes 38-43). Every fixture whose
+//! labels store a reference clock is also recomputed with the stored reference clocks ignored, as the relabel does
+//! (DEC-153), which must give the same records.
+
+use super::*;
+use crate::analytics::episode_row;
+use crate::analytics::tests::{Harness, T0, quantized, stored_labels};
+use perfy_analyze::inventory::Inventory;
+use perfy_analyze::label::{LabelReason, State, Tag};
+use perfy_analyze::pipeline::classify;
+use perfy_analyze::record::StoredLabel;
+use perfy_analyze::synth::Machine;
+use perfy_analyze::workload::Workload;
+
+#[path = "../../perfy-analyze/tests/common/mod.rs"]
+#[allow(dead_code, unused_imports, clippy::all)]
+mod fixture_common;
+
+use fixture_common::{ai, cpu, traces};
+
+/// A fixture trace moved to the harness's day (fixtures start at second 0).
+fn shifted(inputs: &[SecondInput]) -> Vec<SecondInput> {
+    inputs
+        .iter()
+        .map(|i| {
+            let mut i = i.clone();
+            i.t = Timestamp::from_micros(i.t.micros() + T0 * 1_000_000);
+            i
+        })
+        .collect()
+}
+
+/// (state, dominant kind, workload) of a second, the verdict compared with the original fixture.
+type Verdict = (
+    State,
+    Option<perfy_analyze::score::ResourceKind>,
+    Option<perfy_analyze::workload::Workload>,
+);
+
+/// Fixtures whose signals all have a catalogued series or a stored process field (per-process GPU use and the
+/// foreground since M8.13): the stored labels are the original ones. The others rely on Game Mode, PresentMon
+/// frame timing (CPU and GPU busy per frame), per-process GPU memory, ADLX board power or the learned frequency
+/// reference, which the store does not hold yet.
+const REPRESENTABLE: [&str; 15] = [
+    "F1",
+    "F2",
+    "F4c",
+    "F4d",
+    "F5",
+    "F5b",
+    "F6",
+    "F7",
+    "F7 without SDK",
+    "F8",
+    "F12",
+    "F13",
+    "F13b",
+    "F14",
+    "F15",
+];
+
+/// The stored input of `[from, to)` read as the relabel reads it: the stored reference clocks ignored, so that a
+/// CPU_ALL run's reference is rebuilt from its own first seconds (DEC-153).
+fn read_without_references(view: &StoreView, from: Timestamp, to: Timestamp) -> Stored {
+    let (mut stream, facts) =
+        InputStream::open(view, from, to, to, References::Ignore).expect("stream");
+    let inputs = stream.next(view, to).expect("inputs");
+    Stored {
+        layout: stream.layout,
+        facts: facts.facts,
+        snapshots: facts.snapshots,
+        inputs,
+        cfg: ClassifierConfig::default(),
+    }
+}
+
+/// A recomputed second's label with the engine's resource binding at that second.
+type BoundLabel = (
+    perfy_analyze::pipeline::TickLabel,
+    Vec<(perfy_analyze::score::ResourceId, EntityKey)>,
+);
+
+/// The labels of every second with the engine's resource binding at each, and the episodes of the range (those
+/// still open at its end included, as when the collector stops), from one pass of the label engine.
+fn labels_and_episodes(
+    offline: &Stored,
+) -> (Vec<BoundLabel>, Vec<perfy_analyze::pipeline::Episode>) {
+    let mut engine = offline.engine();
+    let mut labels = Vec::with_capacity(offline.inputs.len());
+    let mut episodes = Vec::new();
+    for i in &offline.inputs {
+        let l = engine.step(i);
+        labels.push((l, engine.bound().to_vec()));
+        episodes.extend(engine.take_episodes());
+    }
+    episodes.extend(engine.finish());
+    (labels, episodes)
+}
+
+/// The episodes of a recompute and of the store, sorted and rounded as the store keeps them.
+fn same_episodes(
+    name: &str,
+    offline: &Stored,
+    episodes: &[perfy_analyze::pipeline::Episode],
+    stored: &[perfy_store::labels::EpisodeRow],
+) {
+    let mut recomputed: Vec<_> = episodes
+        .iter()
+        .filter_map(|e| episode_row(e, &offline.layout))
+        .collect();
+    recomputed.sort_by_key(|e| (e.start, e.resource, e.entity.clone()));
+    let mut stored_sorted = stored.to_vec();
+    stored_sorted.sort_by_key(|e| (e.start, e.resource, e.entity.clone()));
+    let rounded = |rows: &[perfy_store::labels::EpisodeRow]| -> Vec<_> {
+        rows.iter()
+            .map(|e| {
+                (
+                    e.resource,
+                    e.entity.clone(),
+                    e.start,
+                    e.end,
+                    e.tags,
+                    (e.confidence * 1e6).round() as i64,
+                    e.workload,
+                    e.top
+                        .iter()
+                        .map(|(i, s)| (i.clone(), (s * 1e4).round() as i64))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        rounded(&recomputed),
+        rounded(&stored_sorted),
+        "{name}: episodes"
+    );
+}
+
+/// One fixture through the online path and back.
+struct Replayed {
+    /// The fixture moved to the harness's day.
+    inputs: Vec<SecondInput>,
+    /// The records the online classifier stored.
+    stored: Vec<StoredLabel>,
+    /// The offline recompute's labels (stored reference clocks read).
+    offline: Vec<BoundLabel>,
+    episodes: usize,
+}
+
+/// Feeds `original` through the online path on `machine` (with its inventory snapshot stored before the start)
+/// and asserts that the offline recompute gives the stored record of every second and the stored episodes,
+/// with the stored reference clocks read (Explain, `query explain`) and, where a second stored one, ignored (the
+/// relabel; without a stored reference clock both reads give the same inputs).
+fn online_then_offline(
+    name: &str,
+    harness: &str,
+    machine: Machine,
+    original: &[SecondInput],
+) -> Replayed {
+    let inputs = shifted(original);
+    let mut h = Harness::on(harness, true, machine);
+    for i in &inputs {
+        h.feed(i);
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let from = Timestamp::from_secs(T0);
+    let to = Timestamp::from_micros(inputs.last().expect("seconds").t.micros() + 1_000_000);
+    let stored = stored_labels(&view, from, to);
+    assert_eq!(stored.len(), inputs.len(), "{name}: one record per second");
+    let stored_episodes = view.episodes(from, to).expect("episodes").rows;
+    let mut offline_labels = Vec::new();
+    let mut modes = vec![(
+        "stored references",
+        read(&view, from, to).expect("recompute"),
+    )];
+    if stored.iter().any(|s| s.reference_mhz.is_some()) {
+        modes.push((
+            "rebuilt references",
+            read_without_references(&view, from, to),
+        ));
+    }
+    for (mode, offline) in modes {
+        let (labels, episodes) = labels_and_episodes(&offline);
+        assert_eq!(labels.len(), stored.len(), "{name}: one input per second");
+        for ((label, bound), s) in labels.iter().zip(&stored) {
+            assert_eq!(
+                &quantized(label, bound),
+                s,
+                "{name}, {mode}: second {} differs offline",
+                label.t.micros() / 1_000_000 - T0
+            );
+        }
+        same_episodes(
+            &format!("{name}, {mode}"),
+            &offline,
+            &episodes,
+            &stored_episodes,
+        );
+        if offline_labels.is_empty() {
+            offline_labels = labels;
+        }
+    }
+    Replayed {
+        inputs,
+        stored,
+        offline: offline_labels,
+        episodes: stored_episodes.len(),
+    }
+}
+
+#[test]
+fn the_offline_recompute_equals_the_online_records_on_fixtures_f1_to_f15() {
+    let mut report = Vec::new();
+    for (n, (name, original)) in traces::all().into_iter().enumerate() {
+        let r = online_then_offline(
+            name,
+            &format!("offline-online-{n}"),
+            Machine::reference(),
+            &original,
+        );
+        // X3D-PLACEMENT: the stored labels take the V-Cache CCD from the inventory's L3 facts and CCD1's parked
+        // flags from the stored series.
+        let x3d = r.stored.iter().any(|s| s.tags.contains(Tag::X3dMisplaced));
+        match name {
+            "F4c" => assert!(x3d, "F4c: the unparked CCD1 ran the game"),
+            "F4d" => assert!(!x3d, "F4d: CCD1 parked, the game placed"),
+            _ => {}
+        }
+
+        // How close the stored labels come to the classifier on the original inputs.
+        let (reference, _) = classify(
+            &original,
+            &Inventory::reference_machine(),
+            &perfy_analyze::ClassifierConfig::default(),
+        );
+        let verdict = |l: &perfy_analyze::pipeline::TickLabel| -> Verdict {
+            (l.state, l.dominant.map(|d| d.kind), l.workload)
+        };
+        let pairs: Vec<(Verdict, Verdict)> = r
+            .offline
+            .iter()
+            .zip(&reference)
+            .map(|((online, _), offline)| (verdict(online), verdict(offline)))
+            .collect();
+        let limiter = pairs
+            .iter()
+            .filter(|(a, b)| (a.0, a.1) == (b.0, b.1))
+            .count();
+        let workload = pairs.iter().filter(|(a, b)| a.2 == b.2).count();
+        let pct = |n: usize| 100.0 * n as f64 / pairs.len() as f64;
+        report.push(format!(
+            "{name:<15} {:>5} s {:>2} episode(s) | state and dominant {:>5.1} % | workload {:>5.1} %",
+            r.inputs.len(),
+            r.episodes,
+            pct(limiter),
+            pct(workload),
+        ));
+        if REPRESENTABLE.contains(&name) {
+            assert_eq!(
+                (limiter, workload),
+                (pairs.len(), pairs.len()),
+                "{name}: the stored data carries this fixture's signals"
+            );
+        }
+    }
+    println!("{}", report.join("\n"));
+}
+
+/// What the stored labels of a later fixture must show: the rule it was written for, read back from the store.
+type Shows = fn(&[StoredLabel]) -> bool;
+
+fn any_tag(labels: &[StoredLabel], tag: Tag) -> bool {
+    labels.iter().any(|l| l.tags.contains(tag))
+}
+
+fn no_tag(labels: &[StoredLabel], tag: Tag) -> bool {
+    !any_tag(labels, tag)
+}
+
+/// The last stored second's workload is GAME.
+fn ends_in_game(labels: &[StoredLabel]) -> bool {
+    labels
+        .last()
+        .is_some_and(|l| l.workload == Some(Workload::Game))
+}
+
+/// Runs each fixture with [`online_then_offline`] and checks what its stored labels show.
+fn later(prefix: &str, fixtures: Vec<(&str, Machine, Vec<SecondInput>, &str, Shows)>) {
+    for (n, (name, machine, inputs, rule, shows)) in fixtures.into_iter().enumerate() {
+        let r = online_then_offline(name, &format!("{prefix}-{n}"), machine, &inputs);
+        assert!(shows(&r.stored), "{name}: the stored labels show {rule}");
+    }
+}
+
+/// DEC-150 and DEC-152 on the reference machine: the spin-waiting limiter of F10d, the cooling runs with their
+/// reference clock, and GAME-LOWFPS (DEC-140).
+#[test]
+fn the_offline_recompute_equals_the_online_records_on_the_limiter_and_cooling_fixtures() {
+    let weak = traces::cooling(|t| Some(if t < 15 { 5400.0 } else { 4800.0 }));
+    let hot_start = traces::cooling(|t| Some(if t < 15 { 4900.0 } else { 4700.0 }));
+    let low_fps: Vec<SecondInput> = (0..30)
+        .map(|t| {
+            let mut i = traces::presenting_second(t, 66.7, 60.0, 0.5);
+            i.session.game_mode = Some(false);
+            if let Some(f) = i.frames.as_mut() {
+                f.present_mode = Some(traces::HARDWARE_INDEPENDENT_FLIP);
+            }
+            i
+        })
+        .collect();
+    later(
+        "offline-online-later",
+        vec![
+            (
+                "F10d",
+                Machine::reference(),
+                traces::f10d(),
+                "CAPPED_SPIN",
+                |l| {
+                    l.iter().any(|l| {
+                        l.state == Some(State::Capped) && l.reason == Some(LabelReason::CappedSpin)
+                    })
+                },
+            ),
+            (
+                "cooling, weak cooler",
+                Machine::reference(),
+                weak,
+                "clock_deficit with a stored reference clock",
+                |l| {
+                    l.iter().any(|l| {
+                        l.tags.contains(Tag::ClockDeficit)
+                            && l.tags.contains(Tag::ThermalLimit)
+                            && l.reference_mhz.is_some()
+                    })
+                },
+            ),
+            (
+                "cooling, well cooled",
+                Machine::reference(),
+                traces::cooling(|_| Some(5400.0)),
+                "thermal_limit without clock_deficit",
+                |l| any_tag(l, Tag::ThermalLimit) && no_tag(l, Tag::ClockDeficit),
+            ),
+            (
+                "cooling, hot start",
+                Machine::reference(),
+                hot_start,
+                "thermal_limit without clock_deficit",
+                |l| any_tag(l, Tag::ThermalLimit) && no_tag(l, Tag::ClockDeficit),
+            ),
+            (
+                "GAME-LOWFPS 15 fps in flip mode",
+                Machine::reference(),
+                low_fps,
+                "GAME",
+                ends_in_game,
+            ),
+        ],
+    );
+}
+
+/// DEC-135: the AI fixtures (ai-inference.md §4), each with the AI workload at some second.
+#[test]
+fn the_offline_recompute_equals_the_online_records_on_the_ai_fixtures() {
+    later(
+        "offline-online-ai",
+        ai::all()
+            .into_iter()
+            .map(
+                |(name, inputs)| -> (&str, Machine, Vec<SecondInput>, &str, Shows) {
+                    (name, Machine::reference(), inputs, "the AI workload", |l| {
+                        l.iter().any(|l| l.workload == Some(Workload::Ai))
+                    })
+                },
+            )
+            .collect(),
+    );
+}
+
+/// The CPU support fixtures (cpu-support.md §8.3) on their layouts: tag codes 38-43 through the store.
+#[test]
+fn the_offline_recompute_equals_the_online_records_on_the_cpu_support_fixtures() {
+    let intel = Machine::i9_13900k;
+    later(
+        "offline-online-cpu",
+        vec![
+            ("F16", intel(), cpu::f16(), "ecore_misplaced", |l| {
+                any_tag(l, Tag::EcoreMisplaced) && no_tag(l, Tag::X3dMisplaced)
+            }),
+            (
+                "F17",
+                intel(),
+                cpu::f17(),
+                "GAME without ecore_misplaced",
+                |l| ends_in_game(l) && no_tag(l, Tag::EcoreMisplaced),
+            ),
+            ("F18", intel(), cpu::f18(), "pl1_limit", |l| {
+                any_tag(l, Tag::Pl1Limit) && no_tag(l, Tag::Pl2Limit)
+            }),
+            ("F19", intel(), cpu::f19(), "probable_power_limit", |l| {
+                any_tag(l, Tag::ProbablePowerLimit)
+            }),
+            (
+                "F19 TVB step",
+                intel(),
+                cpu::f19_tvb(),
+                "no power tag",
+                |l| no_tag(l, Tag::ProbablePowerLimit),
+            ),
+            ("CS-F01", intel(), cpu::cs_f01(), "no power tag", |l| {
+                [
+                    Tag::ProbablePowerLimit,
+                    Tag::PptLimit,
+                    Tag::Pl1Limit,
+                    Tag::Pl2Limit,
+                ]
+                .into_iter()
+                .all(|t| no_tag(l, t))
+            }),
+            (
+                "F20",
+                Machine::ryzen_7950x(),
+                cpu::f20(),
+                "ccd_split_game",
+                |l| any_tag(l, Tag::CcdSplitGame) && no_tag(l, Tag::X3dMisplaced),
+            ),
+            (
+                "F21",
+                intel(),
+                cpu::f21(),
+                "prochot without thermal_limit",
+                |l| any_tag(l, Tag::Prochot) && no_tag(l, Tag::ThermalLimit),
+            ),
+            (
+                "N3C-F06",
+                intel(),
+                cpu::n3c_f06(),
+                "pl1_limit, then probable_power_limit once the broker's reads stop",
+                |l| any_tag(l, Tag::Pl1Limit) && any_tag(l, Tag::ProbablePowerLimit),
+            ),
+        ],
+    );
+}
+
+/// The replay path (`--source replay:` at maximum speed through the console host) runs the online classifier
+/// too: replayed fixture traces give one record per second, and the offline recompute equals them.
+#[test]
+fn replayed_fixtures_give_the_records_the_offline_recompute_gives() {
+    use crate::analytics::tests::{replay, write_trace};
+    for (name, original) in traces::all()
+        .into_iter()
+        .filter(|(n, _)| ["F1", "F2", "F6", "F14"].contains(n))
+    {
+        let inputs = shifted(&original);
+        let dir = perfy_testkit::TestDir::new(&format!("replay-offline-{name}"));
+        let trace = write_trace(&dir, &inputs);
+        let db = replay(&dir, &trace);
+        let view = StoreView::open(&db).expect("view");
+        let from = Timestamp::from_secs(T0);
+        let to = Timestamp::from_micros(inputs.last().expect("seconds").t.micros() + 1_000_000);
+        let stored = stored_labels(&view, from, to);
+        assert_eq!(
+            stored.len(),
+            inputs.len(),
+            "{name}: one record per replayed second"
+        );
+        let labels = read(&view, from, to).expect("recompute").labels();
+        for ((label, bound), s) in labels.iter().zip(&stored) {
+            assert_eq!(
+                &quantized(label, bound),
+                s,
+                "{name}: replayed second differs offline"
+            );
+        }
+    }
+}

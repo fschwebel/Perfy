@@ -1,0 +1,480 @@
+//! Analytics tables (storage.md §4, analytics.md §11.2, M6b): limiter episodes and workload sessions written by
+//! the collector's online classifier. The per-second records are series of the `labels` sample group.
+//!
+//! Rows reach the writer as [`EpisodeRow`] and [`SessionRow`] and are committed with the next stage row or
+//! flush, in its transaction (like the events), so a crash loses at most the rows of the last stage interval.
+//! They are kept forever (storage.md §10). The writer checks a row before queuing it ([`EpisodeRow::valid`],
+//! [`SessionRow::valid`]), so a bad row can never make a stage commit fail.
+//!
+//! Blobs (no envelope; like the inventory snapshot): a version byte (1), then varints and length-prefixed UTF-8.
+//! - `episode.top`: the count of images (at most [`MAX_LIST`]), then per image its name (at most
+//!   [`MAX_TEXT`] bytes) and its share in units of 0.01 %.
+//! - `workload_session.summary`: states (count, then code byte and seconds), limiters (count, then kind byte,
+//!   entity key and seconds), peaks (count, then kind byte, entity key and S̃ in 0.01 %), version 2 (DEC-99
+//!   item 5, before the format freeze): means (count, then kind byte, entity key, the mean S̃ over the ON
+//!   seconds in 0.01 % and the number of ON seconds), then top images (as an episode's), then a byte with bit 0
+//!   "fps p50 follows" and bit 1 "fps p1 follows" and those rates in 0.001 fps. Version 1 summaries (written
+//!   before) decode without means.
+//!
+//! Decoding is bounded (every count capped before allocation, trailing bytes rejected) and never panics.
+
+use crate::bytes::{DecodeError, Reader, Writer};
+use perfy_model::time::Timestamp;
+use rusqlite::Connection;
+
+/// Version byte of the episode blob and of version 1 session summaries.
+const VERSION: u8 = 1;
+/// Version byte of the session summary since DEC-99 item 5 (the means over ON seconds).
+pub const SUMMARY_VERSION: u8 = 2;
+/// Items of one list at most.
+pub const MAX_LIST: usize = 64;
+/// Bytes of one text (image name, entity key) at most.
+pub const MAX_TEXT: usize = 1024;
+/// Rows returned by one range query at most.
+pub const MAX_ROWS: usize = 10_000;
+/// Shares and scores are stored in units of 0.01 % (this many per 1).
+const SHARE_PER_ONE: f64 = 10_000.0;
+/// Frame rates are stored in units of 0.001 fps (this many per fps).
+const FPS_PER_ONE: f64 = 1_000.0;
+
+/// A limiter episode (analytics.md §8 d, §11.2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EpisodeRow {
+    /// Resource kind code (analytics `ResourceKind`).
+    pub resource: u8,
+    /// Entity key of the resource (the entity of its label series).
+    pub entity: String,
+    pub start: Timestamp,
+    /// Exclusive.
+    pub end: Timestamp,
+    pub sustained: bool,
+    /// Tag bitset.
+    pub tags: u64,
+    /// 0-1.
+    pub confidence: f64,
+    /// Workload code, if one was the most frequent.
+    pub workload: Option<u8>,
+    /// Classifier version.
+    pub version: u32,
+    /// Image names with their share of the resource, highest first.
+    pub top: Vec<(String, f64)>,
+}
+
+/// A workload session and its summary (analytics.md §11.2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionRow {
+    /// Workload code.
+    pub workload: u8,
+    pub start: Timestamp,
+    /// Exclusive.
+    pub end: Timestamp,
+    /// Seconds labelled with the workload.
+    pub seconds: u32,
+    pub version: u32,
+    /// Seconds per state code.
+    pub states: Vec<(u8, u32)>,
+    /// Seconds per dominant resource (kind code, entity key).
+    pub limiters: Vec<(u8, String, u32)>,
+    /// Highest S̃ per resource (kind code, entity key, 0-1).
+    pub peaks: Vec<(u8, String, f64)>,
+    /// Mean S̃ per resource over its ON seconds (kind code, entity key, 0-1, ON seconds); empty in summaries
+    /// of version 1.
+    pub means: Vec<(u8, String, f64, u32)>,
+    /// Image names with their share of the session's CPU time.
+    pub top: Vec<(String, f64)>,
+    pub fps_p50: Option<f64>,
+    pub fps_p1: Option<f64>,
+}
+
+fn text_ok(t: &str) -> bool {
+    t.len() <= MAX_TEXT
+}
+
+fn share_ok(s: f64) -> bool {
+    s.is_finite() && (0.0..=1.0).contains(&s)
+}
+
+impl EpisodeRow {
+    /// Whether the row can be stored: a non-empty range, finite values in range, bounded lists and texts.
+    pub fn valid(&self) -> bool {
+        self.end > self.start
+            && !self.entity.is_empty()
+            && text_ok(&self.entity)
+            && share_ok(self.confidence)
+            && i64::try_from(self.tags).is_ok()
+            && self.top.len() <= MAX_LIST
+            && self.top.iter().all(|(i, s)| text_ok(i) && share_ok(*s))
+    }
+}
+
+impl SessionRow {
+    /// Whether the row can be stored (as [`EpisodeRow::valid`]).
+    pub fn valid(&self) -> bool {
+        let fps_ok = |f: Option<f64>| f.is_none_or(|f| f.is_finite() && (0.0..1e6).contains(&f));
+        self.end > self.start
+            && self.seconds > 0
+            && self.workload > 0
+            && self.states.len() <= MAX_LIST
+            && self.limiters.len() <= MAX_LIST
+            && self.limiters.iter().all(|(_, e, _)| text_ok(e))
+            && self.peaks.len() <= MAX_LIST
+            && self
+                .peaks
+                .iter()
+                .all(|(_, e, s)| text_ok(e) && share_ok(*s))
+            && self.means.len() <= MAX_LIST
+            && self
+                .means
+                .iter()
+                .all(|(_, e, s, n)| text_ok(e) && share_ok(*s) && *n > 0)
+            && self.top.len() <= MAX_LIST
+            && self.top.iter().all(|(i, s)| text_ok(i) && share_ok(*s))
+            && fps_ok(self.fps_p50)
+            && fps_ok(self.fps_p1)
+    }
+}
+
+fn put_text(w: &mut Writer, t: &str) {
+    w.varint(t.len() as u64);
+    w.bytes(t.as_bytes());
+}
+
+fn get_text(r: &mut Reader<'_>, what: &'static str) -> Result<String, DecodeError> {
+    let n = r.count(what, MAX_TEXT as u64)?;
+    String::from_utf8(r.bytes(n)?.to_vec()).map_err(|_| DecodeError::Invalid(what))
+}
+
+fn units(v: f64, per_one: f64) -> u64 {
+    (v * per_one).round().max(0.0) as u64
+}
+
+fn put_shares(w: &mut Writer, list: &[(String, f64)]) {
+    w.varint(list.len() as u64);
+    for (name, share) in list {
+        put_text(w, name);
+        w.varint(units(*share, SHARE_PER_ONE));
+    }
+}
+
+fn get_shares(r: &mut Reader<'_>) -> Result<Vec<(String, f64)>, DecodeError> {
+    let n = r.count("images", MAX_LIST as u64)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let name = get_text(r, "image name")?;
+        let share = r.varint()? as f64 / SHARE_PER_ONE;
+        out.push((name, share));
+    }
+    Ok(out)
+}
+
+/// Encodes an episode's top images.
+pub fn encode_top(top: &[(String, f64)]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(VERSION);
+    put_shares(&mut w, top);
+    w.into_vec()
+}
+
+/// Decodes an episode's top images.
+pub fn decode_top(data: &[u8]) -> Result<Vec<(String, f64)>, DecodeError> {
+    let mut r = Reader::new(data);
+    if r.u8()? != VERSION {
+        return Err(DecodeError::Invalid("episode blob version"));
+    }
+    let top = get_shares(&mut r)?;
+    r.finish()?;
+    Ok(top)
+}
+
+/// Encodes a session's summary.
+pub fn encode_summary(s: &SessionRow) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(SUMMARY_VERSION);
+    w.varint(s.states.len() as u64);
+    for (code, n) in &s.states {
+        w.u8(*code);
+        w.varint(u64::from(*n));
+    }
+    w.varint(s.limiters.len() as u64);
+    for (kind, entity, n) in &s.limiters {
+        w.u8(*kind);
+        put_text(&mut w, entity);
+        w.varint(u64::from(*n));
+    }
+    w.varint(s.peaks.len() as u64);
+    for (kind, entity, peak) in &s.peaks {
+        w.u8(*kind);
+        put_text(&mut w, entity);
+        w.varint(units(*peak, SHARE_PER_ONE));
+    }
+    w.varint(s.means.len() as u64);
+    for (kind, entity, mean, n) in &s.means {
+        w.u8(*kind);
+        put_text(&mut w, entity);
+        w.varint(units(*mean, SHARE_PER_ONE));
+        w.varint(u64::from(*n));
+    }
+    put_shares(&mut w, &s.top);
+    w.u8(u8::from(s.fps_p50.is_some()) | (u8::from(s.fps_p1.is_some()) << 1));
+    for f in [s.fps_p50, s.fps_p1].into_iter().flatten() {
+        w.varint(units(f, FPS_PER_ONE));
+    }
+    w.into_vec()
+}
+
+fn seconds(r: &mut Reader<'_>) -> Result<u32, DecodeError> {
+    u32::try_from(r.varint()?).map_err(|_| DecodeError::Invalid("seconds"))
+}
+
+/// Decodes a session's summary (version 1 or 2) into `row` (whose columns are already set).
+pub(crate) fn decode_summary(row: &mut SessionRow, data: &[u8]) -> Result<(), DecodeError> {
+    let mut r = Reader::new(data);
+    let version = r.u8()?;
+    if version != VERSION && version != SUMMARY_VERSION {
+        return Err(DecodeError::Invalid("session blob version"));
+    }
+    let n = r.count("states", MAX_LIST as u64)?;
+    for _ in 0..n {
+        let code = r.u8()?;
+        row.states.push((code, seconds(&mut r)?));
+    }
+    let n = r.count("limiters", MAX_LIST as u64)?;
+    for _ in 0..n {
+        let kind = r.u8()?;
+        let entity = get_text(&mut r, "entity key")?;
+        row.limiters.push((kind, entity, seconds(&mut r)?));
+    }
+    let n = r.count("peaks", MAX_LIST as u64)?;
+    for _ in 0..n {
+        let kind = r.u8()?;
+        let entity = get_text(&mut r, "entity key")?;
+        row.peaks
+            .push((kind, entity, r.varint()? as f64 / SHARE_PER_ONE));
+    }
+    if version >= SUMMARY_VERSION {
+        let n = r.count("means", MAX_LIST as u64)?;
+        for _ in 0..n {
+            let kind = r.u8()?;
+            let entity = get_text(&mut r, "entity key")?;
+            let mean = r.varint()? as f64 / SHARE_PER_ONE;
+            let on = seconds(&mut r)?;
+            if on == 0 {
+                return Err(DecodeError::Invalid("a mean over no ON second"));
+            }
+            row.means.push((kind, entity, mean, on));
+        }
+    }
+    row.top = get_shares(&mut r)?;
+    let flags = r.u8()?;
+    if flags & !3 != 0 {
+        return Err(DecodeError::Invalid("frame rate flags"));
+    }
+    if flags & 1 != 0 {
+        row.fps_p50 = Some(r.varint()? as f64 / FPS_PER_ONE);
+    }
+    if flags & 2 != 0 {
+        row.fps_p1 = Some(r.varint()? as f64 / FPS_PER_ONE);
+    }
+    r.finish()
+}
+
+/// Inserts an episode (in the caller's transaction).
+pub fn insert_episode(conn: &Connection, e: &EpisodeRow) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO episode (resource, entity, start_ts, end_ts, sustained, tags, confidence, workload, \
+         version, top) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        rusqlite::params![
+            i64::from(e.resource),
+            e.entity,
+            e.start.micros(),
+            e.end.micros(),
+            i64::from(e.sustained),
+            i64::try_from(e.tags).unwrap_or(0),
+            e.confidence,
+            e.workload.map(i64::from),
+            i64::from(e.version),
+            encode_top(&e.top),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Inserts a session (in the caller's transaction).
+pub fn insert_session(conn: &Connection, s: &SessionRow) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO workload_session (workload, start_ts, end_ts, seconds, version, summary) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            i64::from(s.workload),
+            s.start.micros(),
+            s.end.micros(),
+            i64::from(s.seconds),
+            i64::from(s.version),
+            encode_summary(s),
+        ],
+    )?;
+    Ok(())
+}
+
+/// What a range query read, with the rows whose blob did not decode (left out, by id).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Read<T> {
+    pub rows: Vec<T>,
+    pub corrupt: Vec<i64>,
+}
+
+impl<T> Default for Read<T> {
+    fn default() -> Self {
+        Read {
+            rows: Vec::new(),
+            corrupt: Vec::new(),
+        }
+    }
+}
+
+/// The episodes overlapping `[from, to)`, by start (at most [`MAX_ROWS`]).
+pub fn episodes(
+    conn: &Connection,
+    from: Timestamp,
+    to: Timestamp,
+) -> rusqlite::Result<Read<EpisodeRow>> {
+    let mut st = conn.prepare(
+        "SELECT id, resource, entity, start_ts, end_ts, sustained, tags, confidence, workload, version, top \
+         FROM episode WHERE end_ts > ?1 AND start_ts < ?2 ORDER BY start_ts, id LIMIT ?3",
+    )?;
+    let mut out = Read::default();
+    let mut rows = st.query((from.micros(), to.micros(), MAX_ROWS as i64))?;
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        let blob: Vec<u8> = r.get(10)?;
+        let Ok(top) = decode_top(&blob) else {
+            out.corrupt.push(id);
+            continue;
+        };
+        out.rows.push(EpisodeRow {
+            resource: u8::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+            entity: r.get(2)?,
+            start: Timestamp::from_micros(r.get(3)?),
+            end: Timestamp::from_micros(r.get(4)?),
+            sustained: r.get::<_, i64>(5)? != 0,
+            tags: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+            confidence: r.get(7)?,
+            workload: r
+                .get::<_, Option<i64>>(8)?
+                .and_then(|w| u8::try_from(w).ok()),
+            version: u32::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+            top,
+        });
+    }
+    Ok(out)
+}
+
+/// The sessions overlapping `[from, to)`, by start (at most [`MAX_ROWS`]).
+pub fn sessions(
+    conn: &Connection,
+    from: Timestamp,
+    to: Timestamp,
+) -> rusqlite::Result<Read<SessionRow>> {
+    let mut st = conn.prepare(
+        "SELECT id, workload, start_ts, end_ts, seconds, version, summary FROM workload_session \
+         WHERE end_ts > ?1 AND start_ts < ?2 ORDER BY start_ts, id LIMIT ?3",
+    )?;
+    let mut out = Read::default();
+    let mut rows = st.query((from.micros(), to.micros(), MAX_ROWS as i64))?;
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        let mut row = session_row(r)?;
+        let blob: Vec<u8> = r.get(6)?;
+        match decode_summary(&mut row, &blob) {
+            Ok(()) => out.rows.push(row),
+            Err(_) => out.corrupt.push(id),
+        }
+    }
+    Ok(out)
+}
+
+/// What [`longest_sessions`] read: at most `cap` sessions and the count of every matching row.
+#[derive(Debug, Default)]
+pub struct Ranked {
+    pub read: Read<SessionRow>,
+    /// Every session of the range with one of the workloads, the ones not returned included.
+    pub total: u64,
+}
+
+/// The longest `cap` sessions overlapping `[from, to)` whose workload is one of `workloads` (ties: the later
+/// start), in that order, and the count of every such session (Sessions review Info item: the ranking runs over
+/// all rows of the range, not over the first [`MAX_ROWS`] by start). One statement, so the rows and the count
+/// come from one snapshot (BC-99); the workload codes are bound parameters.
+pub fn longest_sessions(
+    conn: &Connection,
+    from: Timestamp,
+    to: Timestamp,
+    workloads: &[u8],
+    cap: usize,
+) -> rusqlite::Result<Ranked> {
+    let mut out = Ranked::default();
+    let mut codes = workloads.to_vec();
+    codes.sort_unstable();
+    codes.dedup();
+    if codes.is_empty() || cap == 0 {
+        return Ok(out);
+    }
+    let mut st = conn.prepare(&longest_sql(codes.len()))?;
+    let limit = i64::try_from(cap).unwrap_or(i64::MAX);
+    let mut params: Vec<i64> = vec![from.micros(), to.micros(), limit];
+    params.extend(codes.iter().map(|&w| i64::from(w)));
+    let mut rows = st.query(rusqlite::params_from_iter(params))?;
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        out.total = u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0);
+        let mut row = session_row(r)?;
+        let blob: Vec<u8> = r.get(6)?;
+        match decode_summary(&mut row, &blob) {
+            Ok(()) => out.read.rows.push(row),
+            Err(_) => out.read.corrupt.push(id),
+        }
+    }
+    Ok(out)
+}
+
+/// The statement of [`longest_sessions`] for `n` distinct workload codes, bound as `?4` to `?(n + 3)` (only
+/// placeholders enter the text). SOAK-REVIEW-FIX L1 (BC-942): the ids of the longest `?3` are ranked first
+/// (the sort holds ids and keys, not summaries), only those rows are read, and the count is a scalar subquery
+/// of the same statement. A window count (`count(*) OVER ()`) would materialise every row of the range,
+/// summary blobs included, before the limit.
+fn longest_sql(n: usize) -> String {
+    let codes = (4..n.saturating_add(4))
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let range = format!("end_ts > ?1 AND start_ts < ?2 AND workload IN ({codes})");
+    format!(
+        "SELECT id, workload, start_ts, end_ts, seconds, version, summary, \
+         (SELECT count(*) FROM workload_session WHERE {range}) FROM workload_session WHERE id IN \
+         (SELECT id FROM workload_session WHERE {range} ORDER BY seconds DESC, start_ts DESC, id DESC LIMIT ?3) \
+         ORDER BY seconds DESC, start_ts DESC, id DESC"
+    )
+}
+
+/// The columns 1 to 5 of a `workload_session` row (workload, start, end, seconds, version); the summary is
+/// decoded by the caller.
+fn session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
+    Ok(SessionRow {
+        workload: u8::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+        start: Timestamp::from_micros(r.get(2)?),
+        end: Timestamp::from_micros(r.get(3)?),
+        seconds: u32::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+        version: u32::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+        states: Vec::new(),
+        limiters: Vec::new(),
+        peaks: Vec::new(),
+        means: Vec::new(),
+        top: Vec::new(),
+        fps_p50: None,
+        fps_p1: None,
+    })
+}
+
+#[cfg(test)]
+#[path = "labels_tests.rs"]
+pub(crate) mod tests;

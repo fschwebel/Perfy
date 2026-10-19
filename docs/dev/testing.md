@@ -1,0 +1,662 @@
+# Test strategy
+
+How Perfy is verified: the per-commit gate, test tiers selected by test-name prefix, the test toolkit, replay and
+recovery tests, security, installer and UI tests, the acceptance scenarios S1-S7 and the operational checks V5-V9.
+Section 17 lists what "done" means for the open milestones; section 18 describes the fault battery (AGENTS.md §15).
+Sources: the approved plan (V1-V9) and the verification review amendments VR-01 to VR-17, as amended by the
+security review (ADV-*, LP-*, DEP-*).
+
+Status: v1, revised 2026-11-07
+
+## 1. Principles
+
+- Test behaviour, not implementation; one clear assertion target per test; deterministic inputs; no shared mutable
+  state between tests (each test gets its own `TestDir`, pipe name and data directory).
+- Avoid mocks. Tests use the real store in a temporary directory, real pipes with random names and real child
+  processes (the console host). The only injected inputs are replay traces, the clock, the `FormatProfile` and global
+  object names. `ScenarioBuilder` data is allowed only under the policy in section 5.
+- Verify by running: a claim about behaviour, cost or compatibility is stated as fact only after a test or a recorded
+  measurement shows it. Results that come from the user's machine are recorded in [PROGRESS.md](PROGRESS.md) or in
+  the run records under `runs/`.
+- Tests run in parallel (one thread per logical CPU in the default profile). Global names are random per test, so
+  concurrent runs from another session cannot collide.
+- No test credentials exist in the design; any credential a test needs is generated randomly per run and never
+  committed.
+
+## 2. Per-commit gate (V1)
+
+`cargo xtask check` runs these 14 steps in this order, reports every failure at the end, and every step must pass
+before a commit ([conventions.md](conventions.md), AGENTS.md §2). Source: `xtask/src/check.rs`.
+
+| # | Step | Command or check |
+|---|---|---|
+| 1 | env pins | The variables, Cargo configuration files and toolchain overrides listed in `xtask/src/envpins.rs` are absent or equal to the pin: `CFLAGS_x86_64_pc_windows_msvc` and `CXXFLAGS_x86_64_pc_windows_msvc` are `/guard:cf` (forced in `.cargo/config.toml`); `rustc --version` reports the channel of `rust-toolchain.toml`. Also run before `hardening`, `manifests` and `stage` |
+| 2 | fmt | `cargo fmt --all -- --check` |
+| 3 | clippy | `cargo clippy --workspace --all-targets --locked --quiet -- -D warnings` |
+| 4 | tests | `cargo nextest run --workspace --locked` (default profile); fails when the filter selects no test |
+| 5 | doctests | `cargo test --doc --workspace --locked --quiet` (nextest does not run doctests) |
+| 6 | graph | each binary links only its crate allow-list; no proc-macro, UI-only or exempted crate in the collector, broker or agent; no shipped tree enables a test feature (`fault-battery`, `failpoints`) |
+| 7 | manifests | each binary embeds its manifest; no `requireAdministrator`, `highestAvailable` or `uiAccess="true"`; each binary imports only the DLLs of its allow-list (`xtask/src/hardening.rs`, checked on the debug build); the icon resource of `perfy` and `perfy-agent` |
+| 8 | elevated test names | the name check of `xtask/src/elevnames.rs` on the working tree of `crates/perfy-elevated-tests` (section 9, DEC-169), and the crate's debug test binary `--list` equal to the names it found |
+| 9 | powershell | every tracked `.ps1`/`.psm1`/`.psd1` is ASCII-only, parses with zero errors under `powershell.exe` and `pwsh`, and is clean under PSScriptAnalyzer (`PSScriptAnalyzerSettings.psd1`); every `*.Tests.ps1` behaviour test passes in both shells |
+| 10 | cargo deny | `cargo deny --frozen check` |
+| 11 | cargo vet | `cargo vet --locked --frozen --cargo-arg=--filter-platform=x86_64-pc-windows-msvc` (only the Windows graph is built; cargo-vet 0.10.2 ignores `[build] target`) |
+| 12 | dependency count | the count of vetted third-party crates for the Windows target equals `vetted-crates: N` in [../security/dependencies.md](../security/dependencies.md) |
+| 13 | leakcheck | `cargo xtask leakcheck`: no machine or user identifier in a tracked or staged file |
+| 14 | licence | `cargo xtask licence`: no vendor header, stray binary or missing licence text; no C0 control character other than tab, LF and CR in text files (BC-38); each binary under `assets/` is listed with its SHA-256, and the icon files `cargo xtask icon` generates equal a fresh build from the indexed PNGs |
+
+- The gate checks the working tree. It ends with a note listing every path that differs from the index (unstaged
+  edits, untracked files), because a commit of the index alone was not checked (BC-20). Commit only when the command
+  itself exits 0.
+- One gate runs at a time per target directory (`CARGO_TARGET_DIR`, else the checkout's `target`): the gate holds
+  `xtask-check.lock` there until its process ends (the operating system releases it if the process dies). A second
+  `cargo xtask check` exits non-zero at once, before any step, with `another cargo xtask check is running in this
+  checkout (pid N, started <UTC>); wait for it or stop it`; the details come from `xtask-check.owner`. An orphaned
+  gate left by a killed shell is therefore found (stop that process) instead of colliding with the next one (DLL
+  initialisation failures 0xc0000142 in test processes; BC-2916). Gates in different worktrees do not block each
+  other.
+- PSScriptAnalyzer (step 9) intermittently throws a `NullReferenceException` on a file that passes on a re-run. A
+  throw is not a finding: that file is analysed once more and the gate prints `powershell: PSScriptAnalyzer crashed
+  on <file> (<message>); re-run once`, also when the step passes. A second throw on the same file fails the step with
+  both messages; a finding is never retried (BC-2915).
+- `cargo deny fetch` and `cargo vet` without `--frozen` (network) run only at sub-milestone ends and gates.
+- The gate does not build the MSI. When `installer/` or the setup crates change, run `cargo xtask msi` by hand before
+  committing (section 10).
+- Start the gate from Bash, not from the Claude Code PowerShell tool: Windows PowerShell 5.1 started there gives
+  child processes an input stream that reads as ended, which fails the process-tree tests of `MsiStep.Tests.ps1` and
+  `ProbeBatch.Tests.ps1` in 5.1 only (PROGRESS.md, FLAKY-TESTS).
+
+## 3. Test tiers (V2)
+
+All test code always compiles (no cargo features gate tests), so `clippy --all-targets` checks every tier. A tier is
+selected by a prefix of the test function's name, or for `elevated` by its crate (DEC-76).
+
+| Tier | Where the tests live | Scope | Runs |
+|---|---|---|---|
+| default | every test not selected below | pure tests, and `os` tests that hold on any Windows 11 PC | every commit (V1) |
+| `hw` | test functions named `hw_*`, in any crate (unit or integration tests) | this machine, non-elevated: physical ranges and cross-source agreement; never exact readings | end of each series of provider commits |
+| `elevated` | crate `perfy-elevated-tests`; no dev-dependencies | needs admin or SYSTEM; run only by the staged runner (section 9); its `user_*` tests need neither and also run in the default tier; its `pawnio_*` tests run only in a PawnIO batch | in staged batches, after the gate that covers the code |
+| `slow` | test functions named `slow_*`, in any crate | crash matrix, decoder and sanitize campaigns (≥ 10^6 cases per parser), overhead | end of each milestone |
+
+nextest configuration (`.config/nextest.toml`, which holds the exact filters and timeouts):
+
+- The default profile excludes `hw_*`, `slow_*` and every `perfy-elevated-tests` test that is not `user_*`. Profiles
+  `hw` (`cargo nextest run --profile hw`) and `slow` select their own prefix. There is no nextest profile for
+  `elevated`: those binaries are never run elevated through cargo or nextest. Overrides in the default profile also
+  apply to the custom profiles.
+- Test groups with `max-threads = 1` for exclusive resources. `etw` is assigned (the PresentMon ETW tests and the 3D
+  window test, which must not run beside each other). `amd-smu`, `superio-smbus` and `hid-kraken` are declared, and no
+  override assigns a test to them yet; assign one when a test touches that resource.
+- `threads-required = "num-test-threads"` gives the two heavy-gamer Advice 2 s tests of the `slow` profile every
+  thread, so nothing runs beside them (BC-1050).
+- Timeouts: the default profile marks a test slow after 60 s and terminates it after 2 periods (120 s); the `slow`
+  profile uses 600 s periods and terminates after 6 (1 h). Exception: three fsync-bound `perfy-store` tests (the
+  crash matrix of the daily job and two oracle tests) terminate after 5 periods (300 s), since their time is disk
+  wait that other writers multiply (BC-87).
+
+Rules per tier:
+
+- **Machine profile** (`hw`): the profile of the PC that runs the hw tier is not committed. `tests/machines/profile.rs`
+  reads it at run time from `%LOCALAPPDATA%\Perfy-dev\machine.toml` (the environment variable `PERFY_MACHINE_PROFILE`
+  overrides the path; no detection) and fails the test with a message naming that path when it is missing;
+  `tests/machines/example-desktop.toml` documents the format with the fixtures' reference desktop, and tests outside
+  the hw tier read only that example. Only a few `hw_*` tests read the profile (the integrated-GPU state, the
+  discrete GPU's board power, the disk buses, the `[power]` facts); the others carry their physical ranges in their
+  own code (examples: VRAM from the registry, D3DKMT and ADLX within 1 %; the sum of per-core energy ≤ package
+  energy; Tctl between 15 and 105 °C).
+- **Elevated guard**: an `elevated` test started without elevation fails at once with a message naming the staged
+  runner.
+- **Injected global names**: tests inject every global name as `perfy-test-<uuid>`: pipe names, ETW session names and
+  `Global\Access_*` mutex names. Injected mutex names are allowed only with a fake bus, never against real hardware
+  (ADV-11). Tests therefore never block board vendor utilities, HWiNFO or AMD's own capture.
+
+## 4. Test toolkit and test doubles
+
+- **`perfy-testkit`** (std only, dev-only, `#![forbid(unsafe_code)]`):
+  - `golden::assert_text` and `golden::assert_bytes` compare output with a committed golden file (`hex_dump` for
+    binary data); `PERFY_BLESS=1` rewrites the goldens. Formats: hex dumps for blobs and wire frames, text for
+    reports and `doctor` output. Blessed changes are reviewed as a diff ([conventions.md](conventions.md#1-commits)).
+  - `TestDir::new(label)`: unique directory under the system temporary folder, named from the label, the process
+    id, a per-process counter and the current time; removed on drop. Databases created by tests live there, so
+    parallel runs never share a file.
+  - `check(name, cases, |rng, case| ...)`: deterministic property runner (DEC-77). `Rng` is xoshiro256** seeded
+    through SplitMix64, with helpers for ranges, edge-biased integers (`edgy_i64`) and random bytes. The base seed
+    is derived from the property name, so runs are reproducible; a failure panics with the seed and the case index.
+- **Dev-dependencies**: only `egui_kittest` (`default-features = false`; no `wgpu`, `snapshot` or `eframe` feature).
+  `proptest`, `insta`, `tempfile`, `criterion` and `wgpu` are not used (DEC-77). Dev-dependencies need cargo-vet
+  `safe-to-run`; build scripts and proc-macros need `safe-to-deploy` (AGENTS.md §7).
+- **Seeds and scale**: `PERFY_TEST_SEED=<seed> PERFY_TEST_CASE=<index>` replays one failing case;
+  `PERFY_TEST_CASES_SCALE=<n>` multiplies every case count (the `slow` campaigns use it to reach ≥ 10^6 cases per
+  parser). There is no shrinking: generators bias towards small and edge values instead, and the failure message
+  prints the input.
+- **Benchmarks**: in-house (DEC-77), no criterion. `slow_` tests time a closure over repeated runs with
+  `std::time::Instant` and report the median and p95 (for example `crates/perfy-store/src/bench_tests.rs`); the
+  harness is per test, not a `perfy-testkit` module. Results that gate a decision are recorded with the method,
+  conditions and sample count ([report-style.md](report-style.md#4-evidence-dates-and-numbers)).
+- **Clock and locale**: a manual clock (`perfy_model::time::ManualClock`) and explicit `FormatProfile` values; tests
+  never sleep to wait for time to pass.
+- **Runtime test providers**: scheduler and watchdog tests may use purpose-built providers that hang, panic or run
+  slowly (`perfy_collect::fault`, the fault battery of section 18). They exercise the runtime, not hardware data, and
+  never stand in for a sensor in analytics or UI tests.
+
+## 5. Replay traces, ScenarioBuilder and classifier fixtures
+
+- **Replay traces** (VR-09): in the `perfy-replay` format (`crates/perfy-replay/src/trace.rs` holds the layout and
+  the version history): the magic `PERFYTRC`, then length-prefixed records (a header with the origin, a note, the
+  sample groups and the series catalogue; frames encoded like the live frame push,
+  [ipc.md](../design/ipc.md#64-wire-layout-v1-m3a1), in strictly increasing (tick, group) order; process rows; an
+  end record). The writer writes the current version
+  (6); the reader still reads versions 1 to 5, pinned by the golden files `trace-*.hex` in
+  `crates/perfy-replay/tests/golden/`. The reader caps the header record at 16 MiB and every other record at 64 KiB,
+  and refuses trailing data and non-canonical input (round-trip and arbitrary-bytes campaigns: 10^5 cases in the
+  default tier, 10^6 in `slow`).
+- **Sources of traces**: a recording of a real run (`perfy-collector --console --record target\captures\<name>.ptrace
+  [--record-max-mb <n>]`, writing assembled f64 frames and process rows,
+  [architecture.md](../design/architecture.md) §5), or the lossless capture. Raw recordings hold this machine's
+  identifiers (disk serial numbers, interface GUIDs, image names) and stay under the gitignored `target\captures\`.
+  A committed trace is scrubbed ([conventions.md](conventions.md#4-fixtures-captures-and-redaction)), holds only the
+  series the classifier uses, is at most 1 MB, and has a row in `tests/fixtures/traces/README.md` with origin, date,
+  scenario and machine profile. `perfy export` has no `--trace` option.
+- **Scrubbing**: `cargo run -p perfy-replay --example trace -- scrub <in> <out> --note <text> [--keep
+  <metric>[@<entity>],...] [--seconds <n>]` replaces GPU, disk and network identifiers with placeholders and image
+  names outside a list of Windows and toolchain names with `appNN.exe`, and cuts the trace to the fixture's series
+  and window (rules: `tests/fixtures/traces/README.md`). Tests: `crates/perfy-replay/tests/scrub.rs`.
+- **Replay in the console host**: `perfy-collector --console --data-dir <fresh dir> --source replay:<trace>
+  [--replay-speed recorded|max]` plays the frames and process rows of a trace through the replay provider, the
+  lanes, the assembler, the store and the pipe, with the recorded UTC ticks, and stops at the end. At `max` speed the
+  clock is a `ManualClock` moved from one trace tick to the next once the lane is idle, so the store receives exactly
+  the trace's samples, with no LATE flag and no skipped tick, and two replays give the same store contents; at the
+  recorded pace a busy machine may flag LATE or skip a tick. Tests: `perfy-collect` `providers/replay_tests.rs`
+  (runtime path, frame for frame), `perfy-collector` `tests/replay.rs` (process, store contents, pace, refused data
+  directory, corrupt and foreign files, a replay recorded again gives back its trace bit for bit, a native run is
+  recorded and replays).
+- **End-to-end replay fixture**: `tests/fixtures/traces/e2e-native-20261004.ptrace`, 90 s of the development machine
+  scrubbed to 18 series and the process rows. `crates/perfy-collector/tests/replay_e2e.rs` replays it at `max` speed
+  into a `TestDir` and compares `query series`, `now`, `history cpu.busy` and `top --by cpu|memory|io` with the golden
+  files `crates/perfy-collector/tests/golden/replay-*.txt`; a subscription receives exactly the trace's frames.
+  Re-recording the fixture changes every golden: bless them with `PERFY_BLESS=1` and update the README row and the
+  `END` constant.
+- **ScenarioBuilder** (`perfy_replay::scenario`): only for states that are unsafe or impractical to produce on this
+  machine, each with a one-line reason in code. Named scenarios (1 Hz): `tctl_95c` (F8), `vram_spill_game`
+  (F9 shape), `retransmit_storm`, `sensor_dropout` (STALE and SOURCE_ERROR samples, a 30 s slow-lane group) and
+  `threshold_flapping`. The reason is stored in the trace note (`<name>: <reason>`) with the origin `Synthetic`;
+  jitter is a hash of the scenario name, series id and tick index, so a scenario always gives the same bytes (pinned
+  by `crates/perfy-replay/tests/golden/scenarios.txt`).
+- **Fixtures F1-F21**: inputs and expected outputs are specified in
+  [../design/analytics.md](../design/analytics.md#13-fixtures-f1-f21). Where each one comes from (VR-09):
+  - recorded from a scenario run: F1 (S1), F2 (S2), F3 (S3a), F5 (S5), F6 (S6), F7 (S7), F9 (S4, full offload),
+    F10 (S3b), F11 (S4 control run with partial offload);
+  - recorded when the user plays such a game: F4;
+  - `ScenarioBuilder`: F8 (thermal limit, unsafe to produce);
+  - the other variants and fixtures: recorded when a real session produces them, otherwise `ScenarioBuilder` with
+    its reason.
+- F2 and F7 use the 200 W stock PPT (critic, PA-13). Offline recomputation of a trace must give the same per-second
+  records as the online run (M6b).
+
+## 6. Storage and recovery tests (M1)
+
+- **Property tests and oracles**: codec round-trips (`i64::MIN`/`MAX`, constant, monotone, random walk); quantisation
+  error ≤ LSB/2, NaN and infinities become invalid, out-of-range values set CLAMPED; blob envelope (bit flips and
+  truncation return errors, arbitrary bytes never panic); M4 envelopes (per column min ≤ first, last ≤ max; global
+  extremes kept); rollups (count, min, max, sum, p95, histogram merges) and the raw reader across a seal boundary,
+  each against a naive in-memory oracle; cumulative-counter wrap and reset handling.
+- **CRC32C**: RFC 3720 appendix B.4 vectors and the check value `0xE3069283` for ASCII `123456789`.
+- **Pinned SQLite**: `sqlite_build_is_pinned` (`crates/perfy-store/tests/sqlite_build.rs`) compares
+  `sqlite_version()` and the full `PRAGMA compile_options` with a golden file. The writer connection reports
+  `journal_mode=wal` and `synchronous=2` (FULL).
+- **Time**: seal, rollup and retention under a manual clock over 40 simulated days, including the DST change of
+  2026-10-25 00:00-04:00 Europe/Berlin: UTC storage unchanged, the local axis shows the repeated hour, daily jobs run
+  exactly once. Wall-clock jumps of ±1 h keep sample order and flag the affected samples. A QPC jump of 8 h (sleep)
+  yields one gap and no catch-up ticks.
+- **Failpoints**: named points armed by `PERFY_FAILPOINT=<name>`, compiled only with cargo feature `failpoints`, never
+  in release builds. They abort the process before and after each stage commit, between the seal insert and the stage
+  delete (one transaction), mid-rollup, mid-retention and mid-migration. The parent test then checks `integrity_check`
+  = ok, that every acknowledged sample is readable exactly once, and that a restart is idempotent.
+- **Ack-based kill harness** (VR-08): the child writer prints the timestamp of the last committed sample after each
+  commit; the parent kills it at seeded random times, waits for the process to exit (`TerminateProcess` is
+  asynchronous) and reopens the database. Recovered data must reach at least the last acknowledged sample. 200
+  iterations run in the `slow` tier (`crates/perfy-store/src/recovery_tests.rs`).
+- **Disk full** (simulated with `PRAGMA max_page_count`): sampling continues in memory, a gap and an event are
+  recorded, and writing resumes when the limit is raised. **Corrupt page**: the database moves to quarantine, a fresh
+  one is created, an event is recorded.
+- **Scope of the crash claim**: kill tests prove "≤ 5 s loss on a process crash". On BSOD or power loss the loss is
+  bounded by the last fsynced stage commit (synchronous=FULL, a drive that honours flushes); this is not testable
+  here.
+- **Migrations**: `migrate` (v0 → v1) is tested against committed synthetic fixture databases; golden v1 decode
+  fixtures.
+
+## 7. Console host and end-to-end tests
+
+- Every end-to-end test runs against the console host, never the installed service:
+  `perfy-collector.exe --console --data-dir <TestDir> --pipe perfy-test-<uuid> [--source native|replay:<trace>]
+  [--duration <s>]`, non-elevated. Its pipe DACL is the creating user plus SYSTEM; broker-backed providers report
+  `Unavailable{BrokerNotRunning}`.
+- Native providers: a console-host smoke test; `os` invariants (own PID present in the process snapshot,
+  logical-processor count = `GetActiveProcessorCount`, cumulative counters monotonic).
+- Pipe: the real clients (`perfy-collector client <request>`, `perfy report`, `perfy export`) and the UI `DataSource`
+  drive the host: Hello, Status, Diagnostics, Catalog, QuerySeries, Subscribe, clean stop; protocol version mismatch;
+  oversize frames; slow and silent clients (per-SID quotas of [ipc.md](../design/ipc.md#10-verification)); no hole or
+  duplicate at the ring/store seam; a query timeout returns Error.
+- **Lifecycle via stdin**: the console host reads `suspend`, `resume`, `preshutdown` and `session-change` commands on
+  stdin (never exposed on a pipe, absent under the SCM). Tests check the flush, the gap marker, the counter re-baseline
+  and provider re-initialisation.
+- **Wire and config**: golden byte dumps per message; round-trip and arbitrary-bytes campaigns; the TOML subset
+  rejects every construct outside the subset with line and column, checked against hand-written expected outputs (the
+  differential test against the `toml` crate is not done: the dependency is not certified for it,
+  `crates/perfy-model/src/toml_subset_tests.rs`).
+- **Agent**: identity = session id + token user SID; closed metric enum; caps (≤ 256 series, ≤ 2 samples/s per
+  series, ≤ 64 KiB/s); hardware series from a non-console session are ignored; `Configure` carries no paths or
+  strings. The agent supervisor (`perfy-agent --supervise`) needs no elevation, so worker restart with backoff,
+  crash-loop limits and the exit of a non-reader or elevated agent are tested in the default tier.
+
+## 8. Security tests
+
+Specifications of the controls under test:
+[../security/threat-model.md](../security/threat-model.md#9-control-specifications) (section 9) and
+[../design/ipc.md](../design/ipc.md#10-verification); gate items in `docs/security/gate-checklists.md`.
+
+- **Pipe DACLs with restricted tokens** (default tier, no admin; VR-05 as amended by ADV-03,
+  `crates/perfy-ipc/tests/dacl.rs`): the test process runs in the user's session with the INTERACTIVE SID and
+  impersonates restricted tokens derived from its own token (`CreateRestrictedToken` + `ImpersonateLoggedOnUser`; no
+  SeImpersonatePrivilege needed). Against the UI and agent pipe DACL built with the test's own SID as reader:
+  - user SID set deny-only (a non-reader, even with INTERACTIVE enabled): open denied;
+  - reader with the explicit mask `GENERIC_READ | FILE_WRITE_DATA` (server grants `0x0012008B`): allowed;
+  - reader with `GENERIC_WRITE`: denied (`FILE_APPEND_DATA` equals `FILE_CREATE_PIPE_INSTANCE`);
+  - `CreateNamedPipe` on the same name: denied, so the pipe cannot be squatted by adding an instance;
+  - low integrity: denied.
+- **First instance**: a second server using `FILE_FLAG_FIRST_PIPE_INSTANCE` fails with `ERROR_ACCESS_DENIED` and a
+  clear "pipe in use" message. **Remote clients** (`hw`): a connection through `\\127.0.0.1\pipe\<name>` is refused.
+- **Pipe squatting** (ADV-02): squat-before-start by a standard user and by a service account holding
+  SeImpersonatePrivilege: every client (UI, CLI, agent, collector to broker) refuses before writing a byte (owner SID
+  check; server PID check in production) and nothing above Identification level is obtained (SQOS). Churn: 1000
+  connects while another account loops `CreateNamedPipe` on the name; the squatter never wins it. A server that cannot
+  create an instance of its own name mid-run logs the squatter's PID and owner SID and exits. The collector refuses a
+  squatted broker pipe. Variants that need a second account or a service account run in the elevated tier.
+- **ProgramData**: the production DACL applied to a `TestDir` denies listing to the non-elevated user (access restored
+  through the owner's WRITE_DAC in a drop guard); creation with owner Administrators (`O:BA`) is tested in the elevated
+  tier. Planting fixtures created by a standard user before install (pre-created root, junction, hard link to a
+  protected file, planted `config.toml`): the tree is moved aside untouched and nothing outside it changes (MSI-T10 and
+  MSI-T11, [msi-tests.md](msi-tests.md)).
+- **Vendor loader**: planted DLL, reparse point, hard link, ancestor ACL, share mode, and hash, version and signer
+  mismatch are each refused; a catalog-signed ADLX DLL is accepted, an unsigned copy, a wrong version or a
+  user-writable folder are refused; the post-load module audit fails closed on a foreign module; no network access
+  during verification; `xtask check` fails if `AdlxHelper` is referenced (`cargo xtask licence`).
+- **Ryzen Master helper**: refuses to start when the allow-listed driver service is not RUNNING (`DriverNotRunning`);
+  a new service or changed ImagePath/Start value after SDK init kills the helper and persists
+  `Disabled{UnexpectedSideEffect}`; the COM security preset is in place before any vendor DLL loads.
+- **Staged flow** (SG1, V9): a DLL (`VCRUNTIME140.dll`) planted in `target\`, a payload swapped after the audit and a
+  junction at the results path each leave the staged run unaffected; a manifest-hash mismatch aborts and deletes the
+  staging folder.
+- **Output injection**: the `sanitize` module is tested with an injection corpus (CSV cells starting with
+  `= + - @` TAB CR LF, embedded quotes; Markdown `[]()<>!*_` and backticks, links and images from data; C0/C1 and bidi
+  controls; CR/LF inside log fields) and fuzzed in the `slow` tier (≥ 10^6 cases). PresentMon rows with a wrong column
+  count or non-numeric fields are dropped and counted.
+- **Store blob and process-name decoders** (SG4-F14): the stage blob, the process blob, the process column codec
+  (`pcol.rs`) and the PDH `GPU Engine` instance-name parser each run mutation campaigns of valid inputs (bit flips,
+  edge bytes, extreme varints such as the zigzag form of `i64::MIN`, truncation, wrong value counts; mutated grammar
+  tokens and edge numbers for the names) and arbitrary-bytes campaigns: 10^5 cases in the default tier and 10^6 in
+  `slow` (`slow_mutated_blobs_never_panic_in_a_million_cases` in `stage.rs` and `procs.rs`,
+  `slow_arbitrary_instance_names_never_panic_in_a_million_cases`,
+  `slow_pcol_arbitrary_bytes_never_panic_in_a_million_cases`,
+  `slow_mutated_long_columns_never_panic_in_a_million_cases`). Each campaign guards that both accepted and refused
+  inputs occur, and a panic is reported with its replay seed.
+- **Build hardening**: `cargo xtask hardening` on every release exe (DYNAMIC_BASE, HIGH_ENTROPY_VA, NX and GUARD_CF
+  from DllCharacteristics; CETCOMPAT from debug-directory type 20; `DependentLoadFlags` with
+  LOAD_LIBRARY_SEARCH_SYSTEM32 from the load configuration, `/DEPENDENTLOADFLAG:0x800`; no test-double code; imports
+  and delay imports against the per-exe allow-list; the elevated tests' name check before the release test binaries
+  are built, and the record that `cargo xtask stage` requires, section 9; no test binary is run).
+  `Get-ProcessMitigation -Id` output matches the mitigation matrix for every running Perfy process
+  (`scripts/dev/process-mitigations.ps1`).
+- **PawnIO**: buses are touched only under the real `Global\Access_*` mutexes; the non-admin collector cannot open
+  the PawnIO device (otherwise `PawnIoExposedToNonAdmins` and SG5 is blocked).
+
+## 9. Staged elevated runner
+
+- Claude, non-elevated, builds the `perfy-elevated-tests` test binaries and the payload with `--locked --offline` in a
+  fresh target directory, audits them and records their SHA-256 in the bundle manifest. The user pastes the bootstrap
+  ([AGENTS.md](../../AGENTS.md#6-privileged-execution),
+  [../security/threat-model.md](../security/threat-model.md#97-staged-admin-flow)); the bootstrap copies the binaries
+  into the admin-only staging folder and verifies the hash.
+- The staged entry script (`scripts/admin/steps/run-elevated-tests.ps1`) runs each test binary directly with libtest:
+  `<test exe> --exact <test name>`, with the staging folder as working folder. Nothing is compiled as admin; cargo,
+  nextest and dev-dependencies are never involved (ADV-01, ADV-07). Results (transcript, result JSON, test output) go
+  to the staging folder's `results\`, readable by the reader SID; Claude reads the result JSON.
+- **Selection** (`Select-PerfyElevatedTestName`): the `v9_*` tests only, by an allow-list of the name's last segment,
+  case-sensitive. `user_*` tests are non-elevated by design, `pawnio_*` tests start the staged broker's PawnIO helper
+  on real hardware and are selected only by a PawnIO batch after its gate (none does today; each also refuses to start
+  the broker unless the staged step is in `PAWNIO_TEST_STEPS`, empty), and a test with any other prefix is not run.
+- **Payload refusal** (`Assert-PerfyElevatedTestPayload`, also with `-WhatIf`): before any test is listed, the step
+  refuses a payload that holds `perfy-broker.exe`, `rm_probe.exe`, a PawnIO module, an MSI package, a reparse point or
+  a file that is neither a test binary nor named by the calling step. A `v9_` test therefore finds no broker, SDK
+  probe or PawnIO module in its staging folder. A broker installed under `C:\Program Files\Perfy` stays reachable, so
+  the review of each `v9_` test before its batch is staged is the control for that case.
+- **Name check** (`xtask/src/elevnames.rs`, DEC-169): reads the crate's source as Rust tokens and keeps every test
+  name on one of the three prefixes; names of the broker, PawnIO, the module's step functions and the SDK probe appear
+  in a `pawnio_` test only; no test calls another, no name is defined twice, no `impl` block or macro in a test body,
+  no `current_exe` outside the planted-DLL test, no process arguments, no value compiled in from another file or the
+  build environment (`include_str!`/`include_bytes!` other than the module text of the `user_` tests, `env!`,
+  `option_env!`, a build script). The complete rule list, and the forms the lint cannot see, are in the header of
+  `crates/perfy-elevated-tests/src/lib.rs`. Where it runs: gate step 8; `cargo xtask hardening`, which writes
+  `target\hardening\<file>.names.json` for each release test binary that passes (SHA-256, commit, whether the inputs
+  were clean before and after the build); `cargo xtask stage`, which accepts a `perfy_elevated_tests*` payload only
+  with that record for its SHA-256 from the current commit and a clean tree, and checks the source of that commit
+  again. Neither runs a built binary. The record binds a hash to a commit against mistakes, not against a process of
+  the same user.
+- `ElevatedRunner.Tests.ps1` checks the step's call of the selection on the parsed module (one call, `-Name` only,
+  nothing splatted) and the payload refusals in both shells.
+- Elevated tests include: creation of the ProgramData root with owner Administrators and the protected DACL; helper
+  readings (Tctl in range, PPT limit equal to the capability record); PresentMon child against a small test app
+  presenting with vsync off (`etw` group): frame times plausible, and after a kill the `Perfy_PM` session is reclaimed
+  through `--stop_existing_session`; PawnIO modules with the real mutexes; squatting variants that need another
+  account.
+
+## 10. Installer (MSI) tests
+
+A table-lint test reads the built MSI through `msi.dll` and asserts exactly the expected custom actions, conditions,
+permissions and services; install, major upgrade, repair by a standard user and uninstall are tested in staged runs;
+the standard-user repair test proves that nothing runs as SYSTEM besides Windows Installer's own engine. Package and
+custom-action rules and the lint rules MSI-C1 to MSI-C21 are specified in
+[../design/architecture.md](../design/architecture.md#78-table-lint-and-installer-tests) and
+[../security/threat-model.md](../security/threat-model.md#98-msi-package-and-custom-actions); the cases MSI-T1 to
+MSI-T16 (procedure, pass criterion, what is scripted) are in [msi-tests.md](msi-tests.md); gate items are in
+`docs/security/gate-checklists.md`.
+
+- **When**: `cargo xtask msi` (build, ICE validation, table lint with golden diff, artefact leak check) is run by hand
+  when `installer/` or the setup crates change, and always at sub-milestone ends and gates. The MSI-T suite runs
+  staged for the first install, for the Broker feature before its gate, for the FrameTiming toggle (admin
+  reconfigure), and again at SG6. The T6 silent-repair test is rerun at every gate, because OS servicing changed
+  repair behaviour several times.
+- **Before every staged MSI run** (MSI-C1): abort if `HKLM` or `HKCU\Software\Policies\Microsoft\Windows\Installer`
+  contains `AlwaysInstallElevated`, `EnableUserControl`, `DisableLUAInRepair`, `SecureRepairPolicy`,
+  `SecureRepairAllowlist`/`Whitelist`, `AllowLockdownBrowse`/`Media`/`Patch`, `DisableRollback` or `Logging`; record the
+  `msi.dll` version and OS build in the result JSON. Only exit codes 0 and 3010 count as success.
+- **Lint** (`cargo xtask msi`, `perfy-msi-lint`): the tables are read read-only through `msi.dll` and diffed with
+  `installer/expected/tables.txt`; the embedded cabinet is expanded with System32 `expand.exe` and every file compared
+  with the build; the hardening check runs on the built executables and on `perfy_setup.dll`; leakcheck runs on the
+  package streams and the files it binds. The rules are unit-tested on the golden tables and on forbidden variants of
+  them; the custom actions are unit-tested on scratch trees and `HKEY_CURRENT_USER` keys (planted root, junction root,
+  junction in `data`, hard-linked `config.toml`, upgrade, injected failure with rollback, purge refusal), and their
+  `CustomActionData` parser runs 10^5 cases per commit and 10^6 in the `slow` tier.
+- **Condition truth table**: `scripts/dev/msi-truth-table.ps1` evaluates the conditions of every custom action with the
+  real engine (`OpenPackage(path, 1)` plus `Session.EvaluateCondition`, one session per process). Every deferred custom
+  action runs on first install, major upgrade, admin reconfigure and real uninstall, and never on repair
+  (`REINSTALL`), on maintenance with only user-passable properties, or on an uninstall with `UPGRADINGPRODUCTCODE`
+  set.
+- **Version consistency**: every installed binary reports the MSI product version and commit (`perfy_model::build`,
+  BC-285); `xtask msi` stamps a monotonically increasing `0.<minor>.<build>` version, so each development build
+  upgrades the previous one; after an upgrade the IPC `Hello` exact-match check never sees mixed versions.
+
+## 11. UI tests and screenshots
+
+- **Behaviour**: `egui_kittest` drives the UI through AccessKit queries only; there are no GPU pixel-snapshot tests
+  and no `wgpu` (DEP-5). Details: [../design/ui.md](../design/ui.md#6-accessibility-and-accesskit-testing).
+- **Harness** (`crates/perfy/tests/common/`): dark and light themes; fixed pixels-per-point (1.0), window size and
+  frame step; bundled fonts only; injected clock and `FormatProfile`. Every widget has an AccessKit label. The
+  missing-glyph check stays on, to catch °, µ, ≤ and the U+00A0/U+202F group separators. A test checks that the
+  "System" theme preference follows an injected OS theme.
+- **Inputs**: UI state built from replay traces, never live data. Separate integration tests run the real pipe client
+  against the console host (`crates/perfy/tests/ui_console_host.rs`) and check results through AccessKit queries.
+- **Formatting**: three profiles: a custom profile (decimal comma, space grouping), a day-first profile (no-break space
+  grouping) and plain en-US; they cover °C, W, MHz and bytes. CSV export always uses `.` and `,` whatever the profile.
+- **Screenshots**: `cargo xtask screenshots` runs `examples/gallery --readme` (eframe glow, in-memory synthetic
+  sources, 1280 × 800 at scale 1, cropped to the content's height), sends `ViewportCommand::Screenshot` and writes PNG
+  files with the `image` crate already in the UI tree; eframe's `__screenshot` feature is never enabled. README
+  screenshots (seven pages, #205) are dark theme, English, UTC, rendered from the gallery's synthetic data into
+  `docs/screenshots/`, reviewed by eye and committed separately from code changes. Renders of live data stay in the
+  gitignored `target\screens\`. Procedure: [../design/ui.md](../design/ui.md#7-screenshots-procedure).
+  `cargo xtask screenshots --gallery [--only <text>]` renders the UI review gallery (every page and state, dark and
+  light, four window sizes including 960 × 1000 at 150 %, the window's minimum width being 640 points) into the
+  gitignored `target\ui-review\`; interactions are pointer events injected through `raw_input_hook` at positions found
+  by AccessKit queries on a kittest twin; synthetic data only, never committed.
+- **Manual checks** (recorded in PROGRESS.md): starting `perfy.exe` from Explorer opens no console; the agent tray
+  icon (not built yet).
+
+Live look at the installed window: capture it from a per-monitor DPI-aware process
+(`SetThreadDpiAwarenessContext(-4)`, else the capture is clipped) with `PrintWindow(hwnd, hdc, 2)` into a bitmap of
+`GetWindowRect`'s size, and only while no other window covers it: `PrintWindow` returns a stale frame of Perfy's
+OpenGL window when it is covered. `perfy.exe report --hardware --out <path>` and `perfy.exe export` need an absolute
+Windows path.
+
+## 12. Acceptance scenarios S1-S7 (V4)
+
+Protocol (VR-10), driven by `scripts/dev/scenarios.ps1 -Scenario <S1|S2|S3a|S3b|S4|S4c|S5|S6|S7> -Run <A|B>`
+(`-List`, `-WhatIf`, `-StartDelay`, `-Unattended`; behaviour tests `scripts/dev/tests/Scenarios.Tests.ps1`):
+
+1. The script guides the user through one scenario: preconditions, a start and a stop mark with the label
+   `M10 <id> <run> <UTC>` (`perfy mark`; `perfy run --label` around the S2 build), the timer, then `perfy export` of
+   the window as CSV, and writes the result JSON `target\scenarios\<id>-<run>-<UTC>.json` (window, expected labels,
+   workload, steps). It starts only the S2 build (after a typed confirmation) and the S6 write (`-CapGb`, the approved
+   cap, into a new `-TargetDir`, deleted afterwards); the user starts the other workloads.
+2. `cargo xtask calibrate` reads the latest run A of each scenario and writes a proposal
+   `target\scenarios\calibration-<UTC>.md` (each expectation met or not, per [P] threshold a decision; analytics.md
+   §14). `cargo xtask calibrate --accept` compares the latest run B with run A (`acceptance-<UTC>.md`, exit code 1
+   unless every scenario with a run B is accepted).
+3. Each scenario runs twice. Run A calibrates the thresholds. Run B is the acceptance run: it must match within ±10
+   percentage points, and becomes a committed (scrubbed) regression trace that checks its label shares within ±10
+   points. Results are recorded in a run record under `docs/dev/runs/`.
+
+Rules: no stress test writes to an SSD (DEC-108). S6 refuses a `-TargetDir` whose volume is not entirely on physical
+HDDs (`scripts/dev/ScenarioDisk.psm1`; exit code 2, also under `-WhatIf`, before any mark or write). S5 and S7 use
+stress modes that keep their data in memory (`stress-ng --vm --vm-keep` within physical memory and the WSL VM limit;
+the y-cruncher stress test or the Prime95 torture test). `-StartDelay` (0 to 600 s) lets the user switch to a
+full-screen workload before the window starts; S3a and S3b default to 45 s in an attended run, and `-StartDelay`
+above 0 for S1, S2 or S6 is a failed precondition. Stress tools are dev-only and never part of `perfy.exe`. Claude
+runs S1, S2, S4, S5 and S6 once the service is installed; S3 and S7 need the user and the board sensors. The user
+picks the benchmark for S3 and the model for S4, approves the write cap on D: for S6, and enables HWiNFO CSV logging
+for V7.
+
+| ID | Procedure | Pass criterion |
+|---|---|---|
+| S1 | Idle 10 min, user away | IDLE in ≥ 90 % of seconds; no episode of 10 s or more |
+| S2 | `cargo build --release -j32 --offline` of the Perfy workspace into a separate, freshly cleaned target directory | CPU_ALL in ≥ 60 % of active seconds (CPU_1T allowed while linking); GPU, VRAM, NET or DISK dominant in ≤ 5 % |
+| S3a | GPU benchmark at 3840×2160, vsync, FRTC and Radeon Chill off (user present) | GPU ≥ 70 % |
+| S3b | The same with vsync on | CAPPED ≥ 70 % |
+| S4 | LM Studio or Ollama, full GPU offload of a model plus context larger than 16 GB; control run with partial offload | VRAM ≥ 50 % with more than 1 GB non-local GPU memory; control run CPU_ALL or MEM_BW, never VRAM |
+| S5 | Memory stress (WSL or a dev-only tool) keeping available memory below 5 % for 60 s | MEM, plus COMMIT if commit exceeds 90 %; vmmem labelled VM |
+| S6 | Sequential write to `D:\perfy-scenario\` until throughput falls below 50 % of its start value or the approved cap; data deleted afterwards | DISK D: dominant; SMR tag only if the cliff appears |
+| S7 | Dev-only all-core AVX-512 stress for 120 s, installed service with the SDK, after the capability record confirms PPT reaches its limit | CPU_ALL + power-limit tag |
+
+The shares the table leaves open are recorded as provisional in `scripts/dev/scenarios.ps1` (S4c, S5, S6, S7).
+
+Supplementary sessions, recorded in the same run records: Quest Link game → VR; 60 Hz vsync game → GAME/CAPPED;
+Ollama model > 16 GB → AI; `perfy run -- cargo build -r` → BUILD natively and VM inside WSL2; 4K60 video → MEDIA;
+which engine (3D or Compute 0) carries Ollama ROCm and LM Studio Vulkan inference, and agreement with ADLX
+`GPUUsage`; when the user enables EXPO: a change event and a Compare across it.
+
+## 13. Overhead (V5)
+
+- **Method**: CPU time = `QueryProcessCycleTime` summed over all Perfy processes (collector, agent, broker, helpers,
+  PresentMon child), divided by a TSC frequency calibrated against QPC at start; cross-checked with
+  `GetProcessTimes` over at least 10 min. Report per-second p50 and p95 and the window mean.
+- **Conditions**: idle desktop (S1) and compile (S2), each with 60 s warm-up and a 10 min window.
+- **Pass**: mean ≤ 15 ms CPU per second (1.5 % of one core, DEC-81) in both conditions; p95 ≤ 20 ms/s; private bytes
+  < 100 MB per process.
+- **Separate budgets**: PresentMon ≤ 1.5 % of one core at 60 Hz; the UI is measured but excluded (on demand).
+- **Implementation**: `slow_v5_overhead_of_the_console_host` (`crates/perfy-collector/tests/overhead.rs`; settings
+  `PERFY_V5_EXE`, `PERFY_V5_WARMUP_S`, `PERFY_V5_WINDOW_S`) runs the console host for 11 min without elevation;
+  `slow_native_providers_cpu_per_sample` (`crates/perfy-collector/src/runtime.rs`) benchmarks one collection per
+  provider. Results and history: [overhead.md](overhead.md). The 24 h run repeats the measurement from the stored
+  self-cost series; the figure of 4-6 ms/s from the early research is an estimate from API probes (±50 %), not a
+  measurement.
+
+## 14. Elevated end-to-end and soak (V6)
+
+After each staged install, Claude checks without elevation:
+
+- `sc qc|qfailure|qprivs|qsidtype|sdshow|showsid` for `Perfy` and `PerfyBroker`: account `NT SERVICE\Perfy`
+  (`S-1-5-80-571165717-1733123474-1306267671-3442470543-793156743`) or LocalSystem; required privileges exactly
+  SeChangeNotifyPrivilege; failure actions RESTART only (5 s / 30 s / 60 s, reset 1 day); SID type unrestricted;
+  service DACL `D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCLORC;;;IU)(A;;CCLCLORC;;;SU)`
+  (no user-defined-control or write right for IU and SU); quoted image path under `C:\Program Files\Perfy\`.
+- Tokens of the collector, broker and helpers: the collector's start check refuses any privilege but
+  SeChangeNotifyPrivilege, the broker checks its helpers', and the staged steps read the required privileges back;
+  SeImpersonatePrivilege anywhere is a gate failure.
+- Group membership by SID: `S-1-5-32-558` always; `S-1-5-32-559` only while frame timing (PresentMon) is enabled;
+  never Administrators.
+- Agent autostart: the HKLM Run value starts `perfy-agent.exe --supervise`; a non-reader session exits at once; the
+  supervisor restarts a crashed worker with backoff.
+
+Staged or user-run checks:
+
+| Check | Pass criterion |
+|---|---|
+| Kill the agent | back within 2 min |
+| Kill the collector | last committed sample reported by Diagnostics ≥ kill time − 5 s; `quick_check` ok after the SCM restart |
+| Reboot (user) | last sample at most 5 s before the shutdown event in the System log |
+| Sleep (user: Start, Power, Sleep, ≥ 60 s; never `rundll32`) | gap marker written; ADLX and Ryzen Master re-initialised within 10 s of resume |
+| No network (24 h run, including helper start) | `Get-NetTCPConnection` and `Get-NetUDPEndpoint` filtered by Perfy PIDs stay empty; no DNS lookup by a Perfy PID (`scripts/dev/network-watch.ps1`, below) |
+| Process churn script (short GPU-using processes) | PDH GPU Engine instance churn and process interning handled without errors or growth |
+| Clean uninstall | no service (`sc query perfy` returns 1060), autostart entry, event source, group membership of the service SID, staging folder, pipe, ETW session, Exploit-protection entry or readers configuration; data kept or removed as requested |
+
+**72 h soak**, criteria after a 24 h warm-up: private bytes grow by less than 5 MB/day; handle and thread counts
+flat; WAL ≤ 64 MB; database growth within ±30 % of the estimate and within the storage targets (≤ 1.0 B/sample,
+≤ 100 MB on a typical day); V5 met. The 24 h run and the soak each have a run record in `docs/dev/runs/<id>.md`
+(template: [runs/M10-soak.md](runs/M10-soak.md)). The agent's handle count and private bytes are part of these
+criteria: an agent source that panics is rebuilt once per 10 min for ever, and one whose drop panics too leaks what it
+held, so such a source is not built again after `MAX_LEAKS` (6) such drops, and its status says so
+(`crates/perfy-agent/src/contain.rs`).
+
+- `scripts/dev/soak-monitor.ps1` samples the Perfy processes once a minute, non-elevated, from the Windows process
+  counters into a CSV, and `-Summarize` checks the criteria the counters can show (growth per process by least
+  squares, the 100 MB limit, flat handles and threads, restarts except PresentMon's, the CPU of all Perfy processes:
+  mean and p95); storage sizes come from the UI's Diagnostics page and data loss from `perfy export`. Behaviour tests:
+  `scripts/dev/tests/SoakMonitor.Tests.ps1`.
+- `perfy-collector diagnostics --data-dir <dir>` prints the database file and WAL sizes, the page size and the page and
+  freelist counts, in the invariant number format (exit code 1 when the folder holds no database). It reads a console
+  host's data directory as the user; the installed service's `C:\ProgramData\Perfy\data` is closed to users, so the
+  soak reads the database and WAL sizes from the UI's Diagnostics page.
+- `scripts/dev/network-watch.ps1` runs non-elevated for 24 h: every 10 s it lists the Perfy processes and the TCP and
+  UDP endpoints they own, every 60 s it reads the DNS Client operational log and keeps only the number of events per
+  Perfy process, never a name queried. The staged steps `dns-log-enable` and `dns-log-disable` switch the log on and
+  restore its recorded state (marker `C:\ProgramData\PerfyAdmin-state\dns-log.json`). Do not run the standard-account
+  cases ([msi-tests.md](msi-tests.md) section 7) during the watch: their logon may read the log. `-Summarize`
+  requires 24 h covered by one run with no gap of more than two DNS reads (120 s) and no restart, every endpoint and
+  DNS read successful, no event lost in the circular log, the log enabled for the whole watch, events that name their
+  querying process, no endpoint and no query by a Perfy process. Behaviour tests:
+  `scripts/dev/tests/NetworkWatch.Tests.ps1` and `scripts/admin/tests/PerfyAdmin.Tests.ps1`.
+
+## 15. Sensor cross-check against HWiNFO (V7)
+
+`cargo xtask compare-hwinfo <hwinfo.csv> --perfy <export.csv> [--from <utc>] [--to <utc>]` (`xtask/src/hwinfo.rs`)
+compares Perfy's series with an HWiNFO 8.22 sensor CSV logged by the user during S2, S3 and S7, and the `perfy export`
+CSV of the same window. It reads UTF-8 or Windows-1252, `,` or `;` as separator and either decimal separator, converts
+local time with `--tz europe` (CET/CEST with the EU rules, the default), `utc` or a fixed `+hh:mm`, and compares 60 s
+buckets under steady load. The pairs and tolerances are the committed table `xtask/src/hwinfo_map.txt` (26 pairs);
+`--list-columns` prints the log's header and `--map <file>` takes an edited copy of the table. A pair passes when every
+steady bucket (Perfy's 10-90 % range within twice the tolerance, at least 3 samples per side) is within its tolerance;
+a pair without column, series or steady bucket is reported as missing; exit code 1 when a pair fails. HWiNFO column
+names are *(unverified)* until the first log. The user's part: HWiNFO in sensors-only mode, polling period 1 000 ms,
+Logging Start (CSV file) before the scenario and Logging Stop after it. Results go to `docs/hardware/cross-check.md`
+(created by the first comparison); Task Manager and the Adrenalin overlay remain manual spot checks. Tests: synthetic
+logs in both notations, EU time changes, number and date forms, steady and unsteady buckets (`hwinfo::tests`).
+
+| Pair | Tolerance |
+|---|---|
+| Tctl | ±2 °C |
+| Per-CCD temperatures | ±2 °C |
+| GPU edge, hotspot and memory temperatures | ±2 °C |
+| GPU board power | ±5 % |
+| SDK PPT vs HWiNFO "CPU PPT" | ±5 % |
+| Fan and pump speeds | ±5 % |
+| RAPL vs HWiNFO "CPU Package Power" | ratio reported, no pass or fail (they measure different things) |
+
+## 16. Privacy (V8) and security (V9) checks
+
+- **V8**: leakcheck on tracked and staged files (identifiers read at run time, never stored); captured fixtures
+  scrubbed; captures only in the gitignored `target\captures\`; reports and exports redacted by default, tested with
+  fixture inventories that contain fake identifiers; logs redact user-profile paths; no personal identifier in any
+  outbound request by Claude or its agents (generic User-Agent); MSI artefacts leak-checked before publication.
+- **V9**: SG0-SG6 reports with every finding fixed or accepted in writing (`docs/security/audits/`); cargo-deny and
+  cargo-vet clean; graph test; no `unsafe` outside the crates allowed by AGENTS.md §7; `cargo xtask hardening` on all
+  release exes; `Get-ProcessMitigation` matches the matrix; vendor-loader, staged-flow, squatting and DACL tests;
+  SQLite provenance (bundled `sqlite3.c`/`sqlite3.h` byte-identical to sqlite.org's amalgamation of the same version,
+  SHA3-256); sanitize campaigns; PATH hygiene re-check; MSI lint and MSI-T results. Gate checklists:
+  `docs/security/gate-checklists.md`.
+
+## 17. Done when, per milestone (V3)
+
+Open milestones only; the finished ones (M0, M1, the closed parts of M0b, M3a, M4, M6a) are in the Done table of
+[PROGRESS.md](PROGRESS.md), whose "Required" column refines these rows.
+
+| Milestone | Done when |
+|---|---|
+| M0b | `docs/hardware/capabilities.md` final (M0b.7), with the machine profile |
+| M2 | parsers on scrubbed captures (SMBIOS, PDH instance names, NVMe log 0x02, ATA statistics, NtQSI buffers); `os` invariants; console-host smoke; `doctor` golden with redacted values; `hw` checks; benchmarks; V5 overhead; M2c: storage targets measured, format v1 frozen with golden and migration tests |
+| M3 | console-host E2E; restricted-token DACL tests; squat-before-start and churn tests; ProgramData planting fixtures; agent identity tests; lifecycle via stdin; MSI lint and MSI-T suite; staged elevated E2E (V6) |
+| M4 | manual check of the agent tray icon (not built yet); the other criteria are met |
+| M5 | kittest behaviour tests; UI against the console host through AccessKit; screenshots rendered and reviewed |
+| M6 | F1-F21 and variants pass; offline recomputation equals the online records; property tests of the pipeline |
+| M7 | day-0 rules on inventory fixtures with an injected date (this machine scrubbed, and variants: EXPO on, 4 DIMMs, no HDD); telemetry rules on rollups produced by the real rollup job from ≥ 7 days of replayed trace under a manual clock; report goldens; sanitize and redaction tests; part-number decoder tables |
+| M8 | PresentMon parser on captured output; staged PresentMon run with the test app; session reclaim after a kill; PresentMon budget (≤ 1.5 % of one core at 60 Hz) |
+| M9 | nothing is sent to the Kraken: the HID handle is read-only and there is no cooler command encoder (source scans `the_agent_and_the_hid_layer_never_write_to_a_device` and `the_cooler_module_has_no_output_encoder`; the agent reads passively, DEC-105 Q6, DEC-107 D4); parsers on captured reports; PawnIO with the real mutexes on hardware (fake bus only for injected names); exposure check |
+| M10 | V4-V9: S1-S7 runs A and B; 72 h soak; HWiNFO cross-check within 2 °C (temperatures), 5 % (power) and 5 % (fan and pump speeds); MSI-T rerun; clean uninstall; SG6 closed |
+
+## 18. Fault battery (AGENTS.md §15)
+
+The fault battery shows that one failing source, device, vendor library or helper leaves every other part working:
+the other sources keep sampling, the store keeps writing, the classifier keeps labelling and the pipes answer. It runs
+in the default tier (every commit); its `os_` tests need any Windows 11 PC, nothing else. The restart, backoff and
+watchdog limits are defined in the header of `crates/perfy-collect/src/runtime.rs` (collector),
+`crates/perfy-agent/src/contain.rs` (agent: backoff 1 s doubling to 60 s, once per 10 min after 5 restarts without a
+quiet 10 min, hang reported after 30 s) and `crates/perfy/src/ui/guard.rs` (window: retry after 1 s doubling to 30 s).
+
+### 18.1 What it covers
+
+| Boundary | Faults | Tests |
+|---|---|---|
+| Collector runtime (`perfy-collect`) | panic in `sample()`, `on_event()`, `describe()`; hang in `sample()`, `on_event()` and `describe()` (watchdog; a Hung provider comes back once its call returns); each `ProviderError` with every `ReasonCode`; NaN, infinities, largest finite values, negatives, indexes out of range and duplicated; flapping; description churn; a frame sink that panics (given up after repeated panics, then offered one frame per `panic_forget_us`); around the user's hold (#88 "stop recording"): a call hung across the Hold (abandoned, its restarts call nothing while held, back after the Release), a provider waiting for its panic restart over an hour held (not called, samples after the Release), a panic in the `Resume` a Release delivers; a start whose second lane or supervisor thread fails to spawn, and a handle dropped without `stop()`, leave no lane running (BC-2917; the failure is injected through `start_inner`). The hold itself (no call and no frame while held, Hold and Release around a Suspend and Resume in every order, no timeout across an assumed Resume, a start held, the delta restart, a tick cut short by a Hold) is in `runtime_hold_tests.rs` | `crates/perfy-collect/src/runtime_fault_tests.rs`, `runtime_hold_tests.rs` |
+| Console host (`perfy-collector`) | this machine's native providers next to providers that panic, hang, write absurd values, flap and are absent: the pipe's `Status` answers with the right reasons, the native sources stay Ok, the store holds the CPU samples and the classifier's records; every optional source absent (no agent, broker, frame-timing target); more hung providers than allowed end the host with an error, and after 3 such exits within an hour (`exits.rs`) the host stays up degraded with the failed part in its status | `host_fault_tests.rs` (`os_faulty_sources_next_to_the_native_ones_leave_the_pipe_the_store_and_the_classifier_working`), `exits.rs` |
+| Classifier thread | a panic while handling one message: the following seconds are still labelled | `analytics_tests.rs`: `a_classifier_panic_is_contained_and_the_following_seconds_are_labelled` |
+| Disk fill level (`providers::disk_fill`) | a volume that is missing or refused, absurd sizes (no size, more free than size, above 2^60 bytes, a seeded campaign), a disk gone: only that disk's sample is left out with its reason, the other disks are written | `providers/disk_fill_tests.rs` |
+| Power state (`providers::power_mode`) | on fakes of its OS boundary (`ModeOs`): no callback yet, a registration that fails (retried after 60 ticks), an Energy saver read that fails, both failing, out-of-range codes; the real provider wrapped with `FaultProvider::wrap` on its own slow lane: panic, garbage, flap, every error kind, and a hang (given up after 2 s with `Unavailable{Hung}`); the other source keeps writing | `providers/power_mode_tests.rs`, `runtime_fault_tests.rs`: `a_faulty_power_source_leaves_the_other_sources_sampling`, `a_hung_power_source_is_given_up_and_the_other_sources_keep_sampling` |
+| Battery (`providers::battery`) | on fakes of its OS boundary (`BatteryOs`): no battery, a battery that appears and disappears, two batteries, a UPS and a peripheral battery, every sentinel, a drained battery, garbage values, a composite state or power status that fails, a static read refused, a query that fails after the open; the real provider wrapped with `FaultProvider::wrap` on its own 5 s lane and a static read that blocks (given up after 10 s with `Unavailable{Hung}`) | `providers/battery_tests.rs`, `runtime_fault_tests.rs`: `a_faulty_battery_source_leaves_the_other_sources_sampling`, `a_battery_read_that_blocks_hangs_only_the_battery_source` |
+| GPU adapter placement (`providers::gpu::place`) | adapters whose type, PnP key, entity or PCI base class cannot be read, duplicates, compute-only adapters with and without RenderSupported, an adapter list that changes (an NPU dropped), any list of 0-64 adapters with random flags (20 000 seeded cases; 10^6 in `slow`): each adapter placed once, the GPUs next to them unaffected; the Advice checks raise no alert across the shift; the `doctor` adapter lines print `-` for unknown fields and still print the other sections (golden `crates/perfy-collector/tests/golden/doctor-adapters.txt`) | `providers/gpu_place_tests.rs`, `providers/process_gpu.rs`: `a_compute_only_adapter_adds_nothing_to_a_process`, `doctor_tests.rs`: `unknown_adapters_print_dashes_and_the_other_sections_still_print` |
+| Frame timing, inventory | a panic of the frame-timing supervisor (reported `Absent{Panicked}`); a child whose reader thread cannot start (stopped with its job, `Transient`; `frametiming/adopt_tests.rs`, BC-2917); an inventory snapshot that panics (skipped) or hangs (the stop waits at most 5 s); a battery read that blocks or never returns, battery listing and interface errors, hostile battery names, capabilities that cannot be read; bounded reads that panic (each gives its place back) | `crates/perfy-collect/tests/frametiming_child.rs`, `inventory_tests.rs`, `inventory_battery_tests.rs` |
+| Broker client | a broker that never answers the Hello; a broken or out-of-order stream; no broker | `broker_client_tests.rs`: `a_broker_that_never_answers_the_hello_is_left_and_reported` and the stream tests |
+| Store (`perfy-store`) | absurd values through staging, sealing, rollups, compaction and reads; unknown unit and kind codes and a negative scale in the catalogue | `fault_tests.rs`; the decoders' mutation campaigns (section 8) |
+| Classifier and advice (`perfy-analyze`) | random missing and absurd signals; absurd inventory values, unknown keys, change events and telemetry | `tests/properties.rs` (`hostile_and_missing_inputs_never_panic`), `tests/advice.rs` (`absurd_inputs_never_panic_and_give_well_formed_advice`) |
+| Agent (`perfy-agent`) | a source that panics (status `Unavailable{Panicked}`, sent again to a new connection while the source is down), hangs (reported `Unavailable{Hung}`, and again to each new connection while it stays in its call), cannot be built; a message that cannot be encoded; messages of an earlier connection | `contain_tests.rs`, `link.rs` (`os_a_message_that_cannot_be_encoded_is_dropped_and_the_connection_stays`) |
+| Broker supervisor (`perfy-broker`) | a helper that crashes (restart, crash loop), hangs before or after Running, sends garbage, a wrong sequence or another source's records; one helper in a crash loop while the other source's helper keeps publishing; the real PawnIO helper loop over a simulated Intel board whose start must fit the status burst | `broker/supervisor_tests.rs`, `broker/supervisor_pawnio_tests.rs` |
+| PawnIO helper on Intel (`perfy-broker`) | an IntelMSR module that refuses every read or returns garbage, a model without one MSR, a model outside the list with no MSR to read, an affinity restore that the OS refuses at the start or in the loop, an executor without the AMD modules that refuses every SMN and SMBus call as fatal: the Super I/O cycles keep their period, no Unavailable status, the failure named on the devices line | `broker/pawnio_helper_tests.rs`, `broker/intel_msr_tests.rs` |
+| Window (`perfy`) | a page that panics (caught at its boundary: a notice with "Try again now" replaces it, the others and the chrome keep working, drawn again after a back-off); every page over no connection, no data, any subset of the series, unknown metrics, sources, entities, units, state and tag codes, flags in every combination, absurd values (NaN, infinities, negatives, 1e300, `f64::MAX`), process rows at their extremes, and advice, comparison, timeline and health replies with absurd numbers, texts and times (the buttons of each page pressed, at 640, 1 280 and 2 560 points, both themes) | `crates/perfy/tests/ui_faults.rs` (`a_page_that_panics_shows_a_notice_while_the_other_pages_keep_working`, `every_page_draws_hostile_data`, `slow_every_page_draws_hostile_data_campaign`, `every_page_draws_with_no_data_at_all`, `every_page_draws_with_no_connection`); the generator is `tests/common/hostile.rs`; `ui::guard::tests` |
+
+The window's part is extended by adding a field to `tests/common/hostile.rs` (and the page that shows it is then
+covered by the same campaign), not by a new harness. The guard hides a panic from a plain test, so the tests read
+`App::page_fault`; a hang cannot be caught and is found by the campaign's time limit (BC-764).
+
+### 18.2 The shared fault provider
+
+`perfy_collect::fault` (test support, never registered by a host) holds the battery's provider. It is compiled only
+in `perfy-collect`'s own tests and with the `fault-battery` feature, which only `perfy-collector`'s
+`[dev-dependencies]` entry enables; the gate's graph step fails when a shipped tree resolves a test feature
+(`fault-battery`, `failpoints`; R28-F01), and a release build with it does not compile. So the battery runs in
+the dev and test profiles only: `cargo check --release -p perfy-collector --tests` stops at that `compile_error!`
+by design, and nothing in the gate builds those tests in release (R28b-F04).
+
+- `FaultProvider::new(source, cadence, series, fault)` writes `series` gauges of its own source while
+  `Fault::None` is set; `FaultProvider::wrap(provider, fault)` wraps a real provider and forwards every call while
+  no fault is set.
+- `FaultControl` (cloneable) switches the `Fault` while the runtime runs (`set`), counts the `sample()` calls
+  (`calls`, `wait_calls`), waits for a hung call (`wait_hanging`) and releases hung calls (`release`; call it before
+  the test ends so that abandoned threads exit).
+- `Fault`: `Panic`, `PanicInEvent`, `HangInEvent`, `PanicInDescribe`, `Hang`, `Error(ProviderError)`, `Garbage` (the
+  `GARBAGE` values, an index out of range, a duplicate), `Flap`, `Churn`.
+
+### 18.3 Extending it for a new source
+
+A new source, device path or vendor library adds its fault tests here, next to the existing ones, instead of copying
+a harness:
+
+1. Collector provider: wrap it in the runtime battery (`FaultProvider::wrap(Box::new(real), fault)` in
+   `runtime_fault_tests.rs`), or add it next to the faulty providers of
+   `host_fault_tests.rs::os_faulty_sources_next_to_the_native_ones_leave_the_pipe_the_store_and_the_classifier_working`
+   when its absence or failure changes what the host serves.
+2. Its own failure modes, in its module's tests: absent (the factory's `Err` or `ProviderError::Absent`),
+   unsupported (`Unavailable` with the reason), error, garbage values from its parser (a seeded `perfy_testkit::check`
+   campaign over arbitrary bytes, 10^6 cases in the `slow` tier), and a hang in any call that can block (its
+   lane's watchdog, or a bounded wait of its own).
+3. Agent source: a `contain::Spec` with the status message it reports through; extend `contain::tests` when it
+   adds a call into the source.
+4. Broker helper: a mode of the fake helper (`PERFY_T_HELPER`, `PERFY_T_PAWNIO`) for each misbehaviour.
+5. Each test asserts what keeps working (the other sources' values on every tick, the store, the classifier or the
+   pipe), not only that the faulty source fails.

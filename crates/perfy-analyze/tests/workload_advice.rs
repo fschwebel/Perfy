@@ -1,0 +1,1673 @@
+//! Per-workload telemetry advice (advisor.md §6, §9) on constructed label summaries: goldens for a month of
+//! this machine's workloads (generalised), early signals and no data, plus the properties "no purchase before
+//! the evidence minimum", "free fixes before purchases", "every item cites evidence" and "the order of the
+//! inputs does not change the output".
+//!
+//! The summaries are built here from plain values (the collector builds them from the store; that path is
+//! tested in `perfy-collector` on a replayed week). Each scenario states what it represents.
+
+// Fixture times are small constants, far from overflow.
+#![allow(clippy::arithmetic_side_effects)]
+
+use perfy_analyze::advice::date::Date;
+use perfy_analyze::advice::workload_rules::{
+    AiPlacement, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, Media, Peaks, Phase,
+    ResourceRef, SessionSummary, TelemetryItem, WorkloadAdvice, WorkloadInputs, WorkloadTelemetry,
+    evaluate,
+};
+use perfy_analyze::advice::{Advice, Inputs, PlatformFacts, Telemetry};
+use perfy_analyze::label::{ConfidenceClass, State, Tag, Tags};
+use perfy_analyze::score::ResourceKind;
+use perfy_analyze::workload::Workload;
+use perfy_model::inventory::{Item, Snapshot};
+use perfy_model::time::Timestamp;
+use perfy_testkit::rng::Rng;
+use std::path::{Path, PathBuf};
+
+/// 2026-10-04T12:00:00Z.
+const NOW: i64 = 1_791_115_200;
+const DAY: i64 = 86_400;
+
+fn dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")
+}
+
+fn ts(days_ago: i64, seconds: i64) -> Timestamp {
+    Timestamp::from_secs(NOW - days_ago * DAY + seconds)
+}
+
+fn inventory() -> Snapshot {
+    let path = dir().join("fixtures/advice/this-machine.txt");
+    let text = std::fs::read_to_string(path).expect("fixture");
+    let items = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let (k, v) = l.split_once(" = ").expect("key = value");
+            Item::new(k, v).expect("valid item")
+        })
+        .collect();
+    Snapshot::new(ts(0, 0), items).expect("snapshot")
+}
+
+fn day0(inv: &Snapshot) -> Advice {
+    perfy_analyze::advice::evaluate(&Inputs {
+        now: ts(0, 0),
+        inventory: Some(inv),
+        changes: &[],
+        telemetry: &Telemetry::default(),
+        facts: &PlatformFacts::builtin(),
+    })
+}
+
+fn r(kind: ResourceKind, name: &str) -> ResourceRef {
+    ResourceRef::new(kind, name)
+}
+
+fn gpu() -> ResourceRef {
+    r(ResourceKind::Gpu, "1002:7550")
+}
+
+fn hdd() -> ResourceRef {
+    ResourceRef::disk("WDC WD60EZAZ-00SF3B0", Some(Media::Hdd))
+}
+
+fn nvme() -> ResourceRef {
+    ResourceRef::disk("WD_BLACK SN850X 2000GB", Some(Media::Ssd))
+}
+
+struct Day {
+    w: Workload,
+    n: i64,
+    seconds: u64,
+    capped: u64,
+    dominant: Vec<(ResourceRef, u64)>,
+    on: Vec<(ResourceRef, u64)>,
+    tags: Vec<(Tag, u64)>,
+}
+
+fn day(w: Workload, n: i64, seconds: u64) -> Day {
+    Day {
+        w,
+        n,
+        seconds,
+        capped: 0,
+        dominant: Vec::new(),
+        on: Vec::new(),
+        tags: Vec::new(),
+    }
+}
+
+impl Day {
+    fn build(self) -> DayAggregate {
+        let limited: u64 = self.dominant.iter().map(|(_, s)| *s).sum();
+        let mut states = vec![(State::Limited, limited)];
+        if self.capped > 0 {
+            states.push((State::Capped, self.capped));
+        }
+        let rest = self.seconds.saturating_sub(limited + self.capped);
+        if rest > 0 {
+            states.push((State::Unconstrained, rest));
+        }
+        DayAggregate {
+            workload: self.w,
+            day: Date::of(ts(self.n, 0)),
+            seconds: self.seconds,
+            confidence_sum: 0.82 * self.seconds as f64,
+            confidence_n: self.seconds,
+            states,
+            dominant: self.dominant,
+            on: self.on,
+            tags: self.tags,
+        }
+    }
+}
+
+fn session(w: Workload, n: i64, seconds: u32, top: &[(&str, f64)]) -> SessionSummary {
+    SessionSummary {
+        workload: w,
+        start: ts(n, 3600),
+        end: ts(n, 3600 + i64::from(seconds)),
+        seconds,
+        limiters: Vec::new(),
+        peaks: vec![
+            (gpu(), 0.93),
+            (r(ResourceKind::CpuAll, ""), 0.88),
+            (r(ResourceKind::MemBw, ""), 1.0),
+        ],
+        means: vec![
+            (gpu(), 0.86, seconds / 2),
+            (r(ResourceKind::CpuAll, ""), 0.7, 60),
+        ],
+        top: top.iter().map(|(i, s)| ((*i).to_owned(), *s)).collect(),
+        fps_p50: (w == Workload::Game).then_some(58.0 + n as f64),
+        fps_p1: (w == Workload::Game).then_some(41.0 + n as f64),
+    }
+}
+
+fn episode(resource: ResourceRef, n: i64, tags: &[Tag]) -> EpisodeSummary {
+    let mut t = Tags::EMPTY;
+    for tag in tags {
+        t.insert(*tag);
+    }
+    EpisodeSummary {
+        resource,
+        start: ts(n, 7200),
+        end: ts(n, 7500),
+        sustained: true,
+        tags: t,
+        workload: None,
+    }
+}
+
+/// A week of this machine's workloads (generalised from advisor.md §3 and §6): four 60 Hz GAME evenings
+/// (GPU-bound 30 %, CAPPED 40 % with H = 0.45, a little VRAM spill and HDD stutter), twelve builds (CPU_ALL,
+/// a CPU_1T link phase, Defender at 12 %, WSL at its cap), four LLM sessions with partial offload (MEM_BW,
+/// VRAM, commit-only pressure), CPU thermal limits on three days, three NVMe thermal episodes, two SMR write
+/// cliffs on D: and four degraded Wi-Fi episodes.
+fn this_machine_week() -> WorkloadTelemetry {
+    let mut days = Vec::new();
+    let mut sessions = Vec::new();
+    for n in 0..4 {
+        let mut g = day(Workload::Game, n, 4 * 3600);
+        g.capped = 5760;
+        g.dominant = vec![
+            (gpu(), 4320),
+            (r(ResourceKind::Cpu1T, ""), 720),
+            (hdd(), 800),
+        ];
+        g.on = vec![(r(ResourceKind::Vram, "1002:7550"), 900)];
+        g.tags = vec![
+            (Tag::Spill, 300),
+            (Tag::StutterDisk, 45),
+            (Tag::VsyncQuantised, 1600),
+        ];
+        days.push(g.build());
+        sessions.push(session(Workload::Game, n, 4 * 3600, &[("Game.exe", 0.9)]));
+    }
+    for n in 0..6 {
+        let mut b = day(Workload::Build, n, 1800);
+        b.dominant = vec![
+            (r(ResourceKind::CpuAll, ""), 1260),
+            (r(ResourceKind::Cpu1T, ""), 400),
+        ];
+        b.on = vec![(r(ResourceKind::CpuAll, ""), 1300)];
+        b.tags = vec![
+            (Tag::VmAtCap, 30),
+            (Tag::ThermalLimit, if n < 3 { 700 } else { 0 }),
+            // H1-04: X.cooling counts the thermal-limit seconds that also lost clock.
+            (Tag::ClockDeficit, if n < 3 { 700 } else { 0 }),
+        ];
+        days.push(b.build());
+        for k in 0..2 {
+            sessions.push(session(
+                Workload::Build,
+                n,
+                900,
+                &[
+                    ("cl.exe", 0.7),
+                    ("MsMpEng.exe", 0.12 + 0.01 * k as f64),
+                    ("lld-link.exe", 0.08),
+                ],
+            ));
+        }
+    }
+    for n in 1..5 {
+        let mut a = day(Workload::Ai, n, 1200);
+        a.dominant = vec![(r(ResourceKind::MemBw, ""), 600), (gpu(), 300)];
+        a.on = vec![
+            (r(ResourceKind::MemBw, ""), 600),
+            (r(ResourceKind::Vram, "1002:7550"), 400),
+            (r(ResourceKind::Commit, ""), 240),
+        ];
+        days.push(a.build());
+        sessions.push(session(Workload::Ai, n, 1200, &[("ollama.exe", 0.85)]));
+    }
+    let mut o = day(Workload::Other, 2, 7200);
+    o.dominant = vec![(nvme(), 120)];
+    days.push(o.build());
+    let mut episodes = vec![
+        episode(hdd(), 3, &[Tag::SmrCliff]),
+        episode(hdd(), 5, &[Tag::SmrCliff]),
+    ];
+    for n in 0..3 {
+        episodes.push(episode(nvme(), n, &[Tag::NvmeThermal]));
+    }
+    for n in 0..4 {
+        episodes.push(episode(
+            r(ResourceKind::Net, "Wi-Fi"),
+            n,
+            &[Tag::WifiDegraded],
+        ));
+    }
+    WorkloadTelemetry {
+        from: ts(7, 0),
+        to: ts(0, 0),
+        days,
+        sessions,
+        episodes,
+        headroom: vec![(Workload::Game, 0.45)],
+        headroom_days: Vec::new(),
+        ai_vram_peak_bytes: Some(15_800_000_000),
+        ai_vram_sessions: None,
+        ai_placement: None,
+        versions: vec![1],
+        cross_days: Vec::new(),
+        stress_tools: Vec::new(),
+        memory_need: None,
+        game_vram: Vec::new(),
+        game_vram_holders: None,
+        cooling: None,
+    }
+}
+
+fn run(t: &WorkloadTelemetry, inv: Option<&Snapshot>, day0: Option<&Advice>) -> WorkloadAdvice {
+    evaluate(&WorkloadInputs {
+        now: ts(0, 0),
+        telemetry: t,
+        day0,
+        inventory: inv,
+        facts: &PlatformFacts::builtin(),
+        history: None,
+        power_limits: None,
+    })
+}
+
+/// Compares with the golden file, and checks the writing rules of advisor.md §12.7 on every item text of the
+/// scenario: no classifier code, rule id, formula or planning marker.
+fn golden(name: &str, a: &WorkloadAdvice) {
+    assert_eq!(a.wording_problems(), Vec::<String>::new(), "{name}");
+    // ADVICE-ACTION: no item asks for action and gives nothing to do.
+    assert_eq!(a.without_step(), Vec::<String>::new(), "{name}");
+    perfy_testkit::golden::assert_text(
+        &dir().join(format!("golden/workload-advice-{name}.txt")),
+        &a.render(),
+    );
+}
+
+#[test]
+fn a_week_of_this_machine_gives_free_fixes_first_and_queued_purchases() {
+    let inv = inventory();
+    let d0 = day0(&inv);
+    let a = run(&this_machine_week(), Some(&inv), Some(&d0));
+    let ids = |w: Workload| -> Vec<&str> {
+        a.sections
+            .iter()
+            .find(|s| s.workload == w)
+            .map(|s| s.items.iter().map(|i| i.rule.id()).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        ids(Workload::Game),
+        ["GAME.vsync", "GAME.vram", "GAME.disk", "GAME.display"],
+        "the display rule holds, so no GPU-tier item"
+    );
+    assert_eq!(
+        ids(Workload::Build),
+        ["BUILD.cpu", "BUILD.link", "BUILD.defender", "BUILD.vmcap"]
+    );
+    assert_eq!(ids(Workload::Ai), ["AI.membw", "AI.vram"]);
+    let cross: Vec<&str> = a.cross.iter().map(|i| i.rule.id()).collect();
+    assert_eq!(
+        cross,
+        ["X.cooling", "X.commit", "X.network", "X.nvme", "X.hdd"]
+    );
+    golden("this-machine-week", &a);
+}
+
+#[test]
+fn a_few_sessions_give_early_signals_only() {
+    let mut t = this_machine_week();
+    t.sessions.retain(|s| s.start >= ts(1, 0));
+    t.days.retain(|d| d.day >= Date::of(ts(1, 0)));
+    t.episodes.clear();
+    let a = run(&t, Some(&inventory()), None);
+    for s in &a.sections {
+        assert!(!s.minimum_met || s.minimum.is_none(), "{:?}", s.workload);
+        assert!(
+            s.items
+                .iter()
+                .all(|i| i.phase == Phase::EarlySignal && i.purchase.is_none())
+        );
+    }
+    golden("early-signals", &a);
+}
+
+/// AI.5: the week's AI days with the AI tags of ai-inference.md §4.5 and the stored placement of the AI
+/// process (15.1 GB in VRAM and 6.3 GB in system memory while offloaded, 21.4 GB at its peak).
+fn ai_week() -> WorkloadTelemetry {
+    let mut t = this_machine_week();
+    for d in t.days.iter_mut().filter(|d| d.workload == Workload::Ai) {
+        d.tags = vec![
+            (Tag::Offload, 600),
+            (Tag::Generate, 700),
+            (Tag::VramTaken, 240),
+            (Tag::KvGrowth, 120),
+            (Tag::CpuSplit, 90),
+            (Tag::WrongGpu, 30),
+        ];
+    }
+    t.ai_placement = Some(AiPlacement {
+        peak_bytes: 21_400_000_000,
+        // Two sessions at the same peak: the typical session is 21.4 GB.
+        sessions: Peaks::of(&[(ts(1, 0), 21_400_000_000), (ts(2, 0), 21_400_000_000)]),
+        offload: Some((15_100_000_000, 6_300_000_000)),
+    });
+    t
+}
+
+fn ai_items(a: &WorkloadAdvice) -> Vec<&TelemetryItem> {
+    a.sections
+        .iter()
+        .find(|s| s.workload == Workload::Ai)
+        .map(|s| s.items.iter().collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn ai_tags_give_free_fixes_without_purchases() {
+    let inv = inventory();
+    let a = run(&ai_week(), Some(&inv), Some(&day0(&inv)));
+    let items = ai_items(&a);
+    let ids: Vec<&str> = items.iter().map(|i| i.rule.id()).collect();
+    assert_eq!(
+        ids,
+        [
+            "AI.membw",
+            "AI.vram",
+            "AI.vramtaken",
+            "AI.cpusplit",
+            "AI.kvgrowth"
+        ],
+        "every item has a free fix, ranked by score; wrong_gpu at 2.5 % of AI seconds is below 5 %"
+    );
+    for i in items
+        .iter()
+        .filter(|i| ["AI.vramtaken", "AI.kvgrowth", "AI.cpusplit"].contains(&i.rule.id()))
+    {
+        assert!(
+            i.purchase.is_none() && !i.actions.is_empty(),
+            "{}",
+            i.rule.id()
+        );
+    }
+    let taken = items
+        .iter()
+        .find(|i| i.rule.id() == "AI.vramtaken")
+        .expect("vram_taken");
+    assert!(taken.actions[0].starts_with("Close the programs that hold VRAM"));
+    assert!(taken.summary.contains("in 20 % of "), "{}", taken.summary);
+}
+
+/// AI.5 with the AI.3 formula: the RX 9070 (640 GB/s) and DDR5 at 4800 MT/s (76.8 GB/s) give about 9 tokens/s
+/// for 15.1 GB in VRAM and 6.3 GB in system memory, 30 all in VRAM and 11 with EXPO; the VRAM need is 1.15 × the
+/// AI process's 21.4 GB peak, the 24 GB class.
+#[test]
+fn the_ai_placement_gives_the_ceiling_and_the_vram_size() {
+    let inv = inventory();
+    let a = run(&ai_week(), Some(&inv), Some(&day0(&inv)));
+    let items = ai_items(&a);
+    let membw = items
+        .iter()
+        .find(|i| i.rule.id() == "AI.membw")
+        .expect("membw");
+    assert_eq!(
+        membw.ceiling.as_deref(),
+        Some(
+            "At most about 9 tokens per second as the model is placed now (15.1 GB in graphics memory, 6.3 GB in \
+             system memory at 76.8 GB/s; a cautious figure: its whole memory counts as the model); at most about 30 \
+             with the whole model in graphics memory; at most about 11 with the memory profile."
+        )
+    );
+    assert_eq!(
+        membw.actions,
+        [
+            "Use a smaller quantisation or a shorter context so that the model fits in VRAM.",
+            "Then enable the memory profile (EXPO, see Memory profile), after the BIOS update."
+        ],
+        "free fixes, then EXPO"
+    );
+    let vram = items
+        .iter()
+        .find(|i| i.rule.id() == "AI.vram")
+        .expect("vram");
+    let purchase = vram.purchase.as_ref().expect("purchase");
+    assert!(
+        purchase
+            .text
+            .starts_with("a GPU of the 24 GB VRAM class: the model needs about 22.9 GiB, its typical session peak of 19.9 GiB plus 15 %; now "),
+        "{}",
+        purchase.text
+    );
+    assert!(vram.missing.is_empty() && vram.notes.is_empty(), "{vram:?}");
+}
+
+#[test]
+fn a_model_on_the_integrated_gpu_is_advised_to_select_the_discrete_gpu() {
+    let mut t = ai_week();
+    for d in t.days.iter_mut().filter(|d| d.workload == Workload::Ai) {
+        d.tags = vec![(Tag::WrongGpu, 900)];
+    }
+    let inv = inventory();
+    let a = run(&t, Some(&inv), Some(&day0(&inv)));
+    let item = ai_items(&a)
+        .into_iter()
+        .find(|i| i.rule.id() == "AI.wronggpu")
+        .expect("wrong_gpu");
+    assert_eq!(
+        item.actions,
+        ["Select the discrete GPU in the runtime's GPU or device setting, then reload the model."]
+    );
+    assert!(item.purchase.is_none());
+}
+
+#[test]
+fn no_data_gives_no_items() {
+    let a = run(&WorkloadTelemetry::empty(ts(7, 0), ts(0, 0)), None, None);
+    assert!(a.sections.is_empty() && a.cross.is_empty());
+    golden("empty", &a);
+}
+
+fn shuffle<T>(rng: &mut Rng, v: &mut [T]) {
+    for i in (1..v.len()).rev() {
+        let j = rng.below(i as u64 + 1) as usize;
+        v.swap(i, j);
+    }
+}
+
+#[test]
+fn the_order_of_the_inputs_does_not_change_the_advice() {
+    let inv = inventory();
+    let d0 = day0(&inv);
+    let reference = run(&this_machine_week(), Some(&inv), Some(&d0)).render();
+    perfy_testkit::check("workload-advice-shuffle", 64, |rng, _| {
+        let mut t = this_machine_week();
+        shuffle(rng, &mut t.days);
+        shuffle(rng, &mut t.sessions);
+        shuffle(rng, &mut t.episodes);
+        for d in &mut t.days {
+            shuffle(rng, &mut d.dominant);
+            shuffle(rng, &mut d.on);
+            shuffle(rng, &mut d.tags);
+        }
+        let text = run(&t, Some(&inv), Some(&d0)).render();
+        (text == reference)
+            .then_some(())
+            .ok_or_else(|| "the rendered advice changed".to_owned())
+    });
+}
+
+const KINDS: [ResourceKind; 9] = [
+    ResourceKind::CpuAll,
+    ResourceKind::Cpu1T,
+    ResourceKind::Mem,
+    ResourceKind::Commit,
+    ResourceKind::MemBw,
+    ResourceKind::Gpu,
+    ResourceKind::Vram,
+    ResourceKind::Disk,
+    ResourceKind::Net,
+];
+
+fn random_telemetry(rng: &mut Rng) -> WorkloadTelemetry {
+    let mut days = Vec::new();
+    let mut sessions = Vec::new();
+    let pick = |rng: &mut Rng| -> ResourceRef {
+        let k = KINDS[rng.below(KINDS.len() as u64) as usize];
+        if k == ResourceKind::Disk {
+            if rng.chance(0.5) { hdd() } else { nvme() }
+        } else {
+            r(k, "x")
+        }
+    };
+    for _ in 0..rng.below(12) {
+        let w = Workload::all()[rng.below(7) as usize];
+        let seconds = rng.below(4 * 3600) + 1;
+        let mut d = day(w, rng.range_i64(0, 7), seconds);
+        d.capped = rng.below(seconds / 2 + 1);
+        for _ in 0..rng.below(4) {
+            d.dominant.push((pick(rng), rng.below(seconds / 4 + 1)));
+            d.on.push((pick(rng), rng.below(seconds + 1)));
+        }
+        for _ in 0..rng.below(4) {
+            let tag = Tag::all()[rng.below(Tag::all().len() as u64) as usize];
+            d.tags.push((tag, rng.below(seconds + 1)));
+        }
+        days.push(d.build());
+        if rng.chance(0.7) {
+            sessions.push(session(
+                w,
+                rng.range_i64(0, 7),
+                rng.below(7200) as u32 + 60,
+                &[("MsMpEng.exe", rng.unit_f64())],
+            ));
+        }
+    }
+    let mut episodes = Vec::new();
+    for _ in 0..rng.below(6) {
+        let tag = Tag::all()[rng.below(Tag::all().len() as u64) as usize];
+        episodes.push(episode(pick(rng), rng.range_i64(0, 7), &[tag]));
+    }
+    WorkloadTelemetry {
+        from: ts(7, 0),
+        to: ts(0, 0),
+        days,
+        sessions,
+        episodes,
+        headroom: if rng.chance(0.5) {
+            vec![(Workload::Game, rng.unit_f64())]
+        } else {
+            Vec::new()
+        },
+        headroom_days: Vec::new(),
+        ai_vram_peak_bytes: rng.chance(0.5).then(|| rng.below(64_000_000_000)),
+        ai_vram_sessions: None,
+        ai_placement: None,
+        versions: vec![1],
+        cross_days: Vec::new(),
+        stress_tools: Vec::new(),
+        memory_need: None,
+        game_vram: Vec::new(),
+        game_vram_holders: None,
+        // COOLING-REF: any clocks, absurd ones included, give valid texts.
+        cooling: rng.chance(0.5).then(|| {
+            let mut clock = || match rng.below(4) {
+                0 => f64::NAN,
+                1 => -1.0,
+                2 => 1e12,
+                _ => rng.unit_f64() * 6000.0,
+            };
+            let (clock_mhz, reference_mhz, temp) = (clock(), clock(), clock());
+            CoolingClocks {
+                seconds: rng.below(100_000),
+                clock_mhz,
+                reference_mhz,
+                temp_c: rng.chance(0.5).then_some(temp),
+                learned: rng.chance(0.5).then_some(
+                    perfy_analyze::advice::workload_rules::LearnedClock {
+                        mhz: clock_mhz * 1.1,
+                        starts: 5,
+                        days: 30,
+                    },
+                ),
+            }
+        }),
+    }
+}
+
+#[test]
+fn advice_never_buys_early_ranks_free_fixes_first_and_cites_evidence() {
+    let inv = inventory();
+    let d0 = day0(&inv);
+    perfy_testkit::check("workload-advice-invariants", 512, |rng, _| {
+        let t = random_telemetry(rng);
+        let a = run(&t, Some(&inv), Some(&d0));
+        let all = a
+            .sections
+            .iter()
+            .flat_map(|s| s.items.iter())
+            .chain(a.cross.iter());
+        for i in all {
+            if i.evidence.is_empty() {
+                return Err(format!("{} has no evidence", i.rule.id()));
+            }
+            if i.phase == Phase::EarlySignal
+                && (i.purchase.is_some() || i.confidence != ConfidenceClass::Low)
+            {
+                return Err(format!(
+                    "{} early signal with a purchase or confidence",
+                    i.rule.id()
+                ));
+            }
+            if i.rule.id() == "X.commit" && i.purchase.is_some() {
+                return Err("commit-only pressure led to a purchase".to_owned());
+            }
+            let capped = i.workload == Some(Workload::Vr) || i.rule.id() == "AI.membw";
+            if capped && i.confidence == ConfidenceClass::High {
+                return Err(format!("{} above Medium", i.rule.id()));
+            }
+            if !(i.score.is_finite() && i.score >= 0.0) {
+                return Err(format!("{} score {}", i.rule.id(), i.score));
+            }
+        }
+        for s in &a.sections {
+            let costs: Vec<u8> = s.items.iter().map(|i| i.cost_rank()).collect();
+            if costs.windows(2).any(|w| w[0] > w[1]) {
+                return Err(format!("{:?}: purchases before free fixes", s.workload));
+            }
+            if s.minimum.is_none() && !s.items.is_empty() {
+                return Err(format!("{:?} has items without rules", s.workload));
+            }
+        }
+        Ok(())
+    });
+}
+
+// --- CPU families (cpu-support.md §7.3, §8.3) -------------------------------------------------------------
+
+/// An inventory fixture of `tests/fixtures/advice/`, with `extra` items replacing or adding keys.
+fn cpu_inventory(name: &str, extra: &[(&str, &str)]) -> Snapshot {
+    let path = dir().join(format!("fixtures/advice/{name}.txt"));
+    let text = std::fs::read_to_string(path).expect("fixture");
+    let mut items: Vec<Item> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let (k, v) = l.split_once(" = ").expect("key = value");
+            Item::new(k, v).expect("valid item")
+        })
+        .collect();
+    for (k, v) in extra {
+        items.retain(|i| i.key != *k);
+        if !v.is_empty() {
+            items.push(Item::new(k, v).expect("valid item"));
+        }
+    }
+    Snapshot::new(ts(0, 0), items).expect("snapshot")
+}
+
+/// Four GAME evenings of 4 h on a hybrid processor: GPU-bound 30 %, the main thread 25 %, and the game's threads on
+/// the E-cores `ecore_seconds` a day (inferred by the classifier from the load of each core group).
+fn hybrid_game_week(ecore_seconds: u64) -> WorkloadTelemetry {
+    let mut days = Vec::new();
+    let mut sessions = Vec::new();
+    for n in 0..4 {
+        let mut g = day(Workload::Game, n, 4 * 3600);
+        g.dominant = vec![(gpu(), 4320), (r(ResourceKind::Cpu1T, ""), 3600)];
+        g.tags = vec![(Tag::EcoreMisplaced, ecore_seconds)];
+        days.push(g.build());
+        sessions.push(session(Workload::Game, n, 4 * 3600, &[("Game.exe", 0.9)]));
+    }
+    WorkloadTelemetry {
+        days,
+        sessions,
+        ..WorkloadTelemetry::empty(ts(7, 0), ts(0, 0))
+    }
+}
+
+fn item<'a>(a: &'a WorkloadAdvice, id: &str) -> Option<&'a TelemetryItem> {
+    a.sections
+        .iter()
+        .flat_map(|s| s.items.iter())
+        .chain(a.cross.iter())
+        .find(|i| i.rule.id() == id)
+}
+
+/// CS-C4: GAME.ecores on the i9-13900K fixture (Game Mode off): the foreground step, Game Mode, the Game Bar check,
+/// an inferred certainty; GAME.cpu1t points to it first (CS-C5 adds the pointer).
+#[test]
+fn a_game_on_the_e_cores_gets_the_placement_steps() {
+    let inv = cpu_inventory("cpu-i9-13900k", &[]);
+    let d0 = day0(&inv);
+    let a = run(&hybrid_game_week(2600), Some(&inv), Some(&d0));
+    let e = item(&a, "GAME.ecores").expect("GAME.ecores");
+    assert_eq!(e.phase, Phase::Advised);
+    assert_eq!(
+        e.confidence,
+        ConfidenceClass::Medium,
+        "inferred: at most Medium"
+    );
+    assert!(
+        e.summary
+            .starts_with("In 18 % of 16 h of gaming over 4 days,"),
+        "{}",
+        e.summary
+    );
+    assert_eq!(e.actions.len(), 3, "{:?}", e.actions);
+    assert!(e.actions[0].starts_with("Keep the game in the foreground"));
+    assert!(e.actions[1].starts_with("Turn Game Mode on"));
+    assert!(e.actions[2].starts_with("Check in Xbox Game Bar"));
+    assert!(e.purchase.is_none());
+    golden("intel-hybrid-ecores", &a);
+}
+
+#[test]
+fn game_mode_on_and_the_balanced_plan_leave_only_the_foreground_and_game_bar_steps() {
+    let inv = cpu_inventory("cpu-i9-13900k", &[("game_mode", "on")]);
+    let a = run(&hybrid_game_week(2600), Some(&inv), None);
+    let e = item(&a, "GAME.ecores").expect("GAME.ecores");
+    assert_eq!(e.actions.len(), 2, "{:?}", e.actions);
+    let saver = cpu_inventory(
+        "cpu-i9-13900k",
+        &[
+            ("game_mode", "on"),
+            ("power.plan", "Power saver"),
+            ("power.plan_guid", ""),
+        ],
+    );
+    let a = run(&hybrid_game_week(2600), Some(&saver), None);
+    let e = item(&a, "GAME.ecores").expect("GAME.ecores");
+    assert!(
+        e.actions
+            .last()
+            .is_some_and(|s| s.starts_with("Use the Balanced power plan")),
+        "{:?}",
+        e.actions
+    );
+}
+
+#[test]
+fn a_game_on_the_e_cores_below_five_percent_or_without_the_tag_gives_no_item() {
+    let inv = cpu_inventory("cpu-i9-13900k", &[]);
+    for seconds in [0, 500] {
+        let a = run(&hybrid_game_week(seconds), Some(&inv), None);
+        assert!(item(&a, "GAME.ecores").is_none(), "{seconds} s a day");
+    }
+    let amd = cpu_inventory("cpu-ryzen-9-7950x", &[]);
+    let a = run(&hybrid_game_week(0), Some(&amd), None);
+    assert!(item(&a, "GAME.ecores").is_none());
+}
+
+#[test]
+fn a_game_on_the_e_cores_in_two_sessions_is_an_early_signal() {
+    let mut t = hybrid_game_week(2600);
+    t.days.truncate(2);
+    t.sessions.truncate(2);
+    let inv = cpu_inventory("cpu-i9-13900k", &[]);
+    let a = run(&t, Some(&inv), None);
+    let e = item(&a, "GAME.ecores").expect("GAME.ecores");
+    assert_eq!(
+        (e.phase, e.confidence),
+        (Phase::EarlySignal, ConfidenceClass::Low)
+    );
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+}
+
+/// N3C-F03 (BC-1400): the week's builds at the thermal limit with lost clock speed, but with PPT held in the same
+/// seconds, from rollups the collector's scan did not read: the power limit set the clock, so no X.cooling.
+#[test]
+fn a_thermal_limit_at_a_measured_power_limit_is_not_a_cooling_item() {
+    let mut t = this_machine_week();
+    for d in t.days.iter_mut().filter(|d| d.workload == Workload::Build) {
+        let thermal = d
+            .tags
+            .iter()
+            .find(|(tag, _)| *tag == Tag::ThermalLimit)
+            .map_or(0, |(_, n)| *n);
+        d.tags.push((Tag::PptLimit, thermal));
+    }
+    let inv = inventory();
+    let a = run(&t, Some(&inv), Some(&day0(&inv)));
+    let cross: Vec<&str> = a.cross.iter().map(|i| i.rule.id()).collect();
+    assert!(!cross.contains(&"X.cooling"), "{cross:?}");
+}
+
+/// Six BUILD days of 30 min with all cores busy 21 min: the power-limit seconds on the last three days, the thermal
+/// seconds (which also lost clock speed) on the first three, so that the two never share a day (N3C-F03 leaves a
+/// day's power-limit seconds out of its cooling count), and PROCHOT on the first `prochot_days`.
+fn build_days(
+    power: (Tag, u64),
+    thermal: u64,
+    prochot_days: i64,
+    prochot: u64,
+) -> Vec<DayAggregate> {
+    (0..6)
+        .map(|n| {
+            let mut b = day(Workload::Build, n, 1800);
+            b.dominant = vec![(r(ResourceKind::CpuAll, ""), 1260)];
+            b.on = vec![(r(ResourceKind::CpuAll, ""), 1300)];
+            b.tags = vec![
+                (power.0, if n >= 3 { power.1 } else { 0 }),
+                (Tag::ThermalLimit, if n < 3 { thermal } else { 0 }),
+                (Tag::ClockDeficit, if n < 3 { thermal } else { 0 }),
+                (Tag::Prochot, if n < prochot_days { prochot } else { 0 }),
+            ];
+            b.build()
+        })
+        .collect()
+}
+
+fn build_sessions() -> Vec<SessionSummary> {
+    (0..6)
+        .flat_map(|n| (0..2).map(move |_| session(Workload::Build, n, 900, &[("cl.exe", 0.8)])))
+        .collect()
+}
+
+/// CS-C5 on the i9-13900K: a week of games on the E-cores and main-thread bound, builds at PL1 with the thermal
+/// limit and PROCHOT from the board on two days.
+fn intel_week() -> WorkloadTelemetry {
+    let mut t = hybrid_game_week(2600);
+    t.days.extend(build_days((Tag::Pl1Limit, 700), 700, 2, 40));
+    t.sessions.extend(build_sessions());
+    t
+}
+
+#[test]
+fn an_intel_week_gives_the_power_limit_board_and_family_texts() {
+    let inv = cpu_inventory("cpu-i9-13900k", &[]);
+    let a = run(&intel_week(), Some(&inv), Some(&day0(&inv)));
+    let power = item(&a, "X.power").expect("X.power");
+    assert!(
+        power.summary.contains("long-term limit (PL1)"),
+        "{}",
+        power.summary
+    );
+    // ADVICE-ACTION: information only, so shown as information and not as advice.
+    assert_eq!(power.phase, Phase::Ok);
+    assert!(
+        power.actions.is_empty() && power.purchase.is_none(),
+        "information only"
+    );
+    let vrm = item(&a, "X.vrm").expect("X.vrm");
+    assert!(
+        vrm.summary.starts_with("On 2 days, for 1 min in all,"),
+        "{}",
+        vrm.summary
+    );
+    let cooling = item(&a, "X.cooling").expect("X.cooling");
+    assert!(
+        cooling
+            .notes
+            .iter()
+            .any(|n| n.contains("TjMax 100 °C") && n.contains("Thermal Velocity Boost")),
+        "{:?}",
+        cooling.notes
+    );
+    let cpu1t = item(&a, "GAME.cpu1t").expect("GAME.cpu1t");
+    assert!(
+        cpu1t.actions[0].starts_with("See Game threads ran on the E-cores"),
+        "{:?}",
+        cpu1t.actions
+    );
+    // N3A-F04 (BC-1620): the i9-13900K has the most cores of the LGA1700 processors; N3V-F03: of those Perfy's table
+    // lists.
+    let build = item(&a, "BUILD.cpu").expect("BUILD.cpu");
+    assert_eq!(build.purchase, None);
+    assert!(
+        build.notes.iter().any(|n| n.starts_with(
+            "Perfy's table of processors lists none with more cores than the Core i9-13900K for its socket (LGA1700)"
+        )),
+        "{:?}",
+        build.notes
+    );
+    golden("intel-hybrid-week", &a);
+}
+
+#[test]
+fn a_board_without_power_limits_is_named_in_the_cooling_item() {
+    use perfy_analyze::advice::inputs::PowerLimitSummary;
+    use perfy_analyze::advice::{CpuTelemetry, evaluate_with};
+    let inv = cpu_inventory("cpu-i9-13900k", &[]);
+    let cpu = CpuTelemetry {
+        power_limits: Some(PowerLimitSummary {
+            from: ts(7, 0),
+            to: ts(0, 0),
+            throttle_seconds: 600_000,
+            pl1_w: Some(4095.875),
+            pl2_w: Some(4095.875),
+            tau_s: None,
+        }),
+        ..CpuTelemetry::default()
+    };
+    let d0 = evaluate_with(
+        &Inputs {
+            now: ts(0, 0),
+            inventory: Some(&inv),
+            changes: &[],
+            telemetry: &Telemetry::default(),
+            facts: &PlatformFacts::builtin(),
+        },
+        &cpu,
+    );
+    let a = run(&intel_week(), Some(&inv), Some(&d0));
+    let cooling = item(&a, "X.cooling").expect("X.cooling");
+    assert!(
+        cooling
+            .notes
+            .iter()
+            .any(|n| n.contains("(see Power limits)")),
+        "{:?}",
+        cooling.notes
+    );
+}
+
+/// CS-C5 on the Ryzen 9 7950X: games main-thread bound with their threads on both CCDs, builds at the PPT allowance
+/// and at 95 °C with a clock loss.
+#[test]
+fn a_ryzen_week_gives_the_ppt_ccd_split_and_designed_limit_texts() {
+    let mut t = hybrid_game_week(0);
+    for d in t.days.iter_mut() {
+        d.tags = vec![(Tag::CcdSplitGame, 1500)];
+    }
+    t.days.extend(build_days((Tag::PptLimit, 800), 700, 0, 0));
+    t.sessions.extend(build_sessions());
+    let inv = cpu_inventory("cpu-ryzen-9-7950x", &[]);
+    let a = run(&t, Some(&inv), Some(&day0(&inv)));
+    let power = item(&a, "X.power").expect("X.power");
+    assert!(
+        power.summary.contains("power allowance (PPT)"),
+        "{}",
+        power.summary
+    );
+    assert!(
+        power
+            .notes
+            .iter()
+            .any(|n| n.starts_with("Precision Boost Overdrive"))
+    );
+    let cpu1t = item(&a, "GAME.cpu1t").expect("GAME.cpu1t");
+    assert!(
+        cpu1t.notes.iter().any(|n| n.contains("ran on both CCDs")),
+        "{:?}",
+        cpu1t.notes
+    );
+    assert!(!cpu1t.actions.iter().any(|s| s.contains("E-cores")));
+    let cooling = item(&a, "X.cooling").expect("X.cooling");
+    assert!(
+        cooling
+            .notes
+            .iter()
+            .any(|n| n.starts_with("The Ryzen 9 7950X boosts until 95 °C by design")),
+        "{:?}",
+        cooling.notes
+    );
+    // N3A-F04 (BC-1620): no AM5 processor has more than the 7950X's 16 cores.
+    let build = item(&a, "BUILD.cpu").expect("BUILD.cpu");
+    assert_eq!(build.purchase, None);
+    assert!(
+        build.notes.iter().any(|n| n.starts_with(
+            "Perfy's table of processors lists none with more cores than the Ryzen 9 7950X for its socket (AM5)"
+        )),
+        "{:?}",
+        build.notes
+    );
+    assert!(item(&a, "X.vrm").is_none());
+    golden("ryzen-9-7950x-week", &a);
+}
+
+/// N3A-F04 (BC-1620): BUILD.cpu names more cores only where the socket has them: the Ryzen 7 7700X (8 cores, AM5)
+/// and the Core i9-12900K (16 cores, LGA1700) get the category, the Ryzen 9 9950X and the Core Ultra 9 285K (the
+/// most cores of AM5 and LGA1851) get none, and a processor outside the table gets none either (its socket is
+/// unknown).
+#[test]
+fn a_cpu_purchase_is_named_only_when_the_socket_has_more_cores() {
+    let mut t = hybrid_game_week(0);
+    t.days.extend(build_days((Tag::PptLimit, 0), 0, 0, 0));
+    t.sessions.extend(build_sessions());
+    let purchase = |name: &str| {
+        let inv = cpu_inventory("cpu-ryzen-7-7700x", &[("cpu.name", name)]);
+        let a = run(&t, Some(&inv), None);
+        let build = item(&a, "BUILD.cpu").expect("BUILD.cpu").clone();
+        assert_eq!(a.wording_problems(), Vec::<String>::new(), "{name}");
+        build
+    };
+    let b = purchase("AMD Ryzen 7 7700X 8-Core Processor");
+    assert_eq!(
+        b.purchase.map(|p| p.text),
+        Some("a processor with more cores for the same socket (AM5)".to_owned())
+    );
+    assert!(
+        b.sources.iter().any(|s| s.contains("offline knowledge")),
+        "{:?}",
+        b.sources
+    );
+    for name in [
+        "AMD Ryzen 9 9950X 16-Core Processor",
+        "AMD Ryzen 9 5950X 16-Core Processor",
+    ] {
+        let b = purchase(name);
+        assert_eq!(b.purchase, None, "{name}");
+        assert!(
+            b.notes
+                .iter()
+                .any(|n| n.contains("lists none with more cores")),
+            "{name}: {:?}",
+            b.notes
+        );
+    }
+    let b = purchase("AMD Ryzen 7 5800X3D 8-Core Processor");
+    assert_eq!(
+        b.purchase.map(|p| p.text),
+        Some("a processor with more cores for the same socket (AM4)".to_owned())
+    );
+    let b = purchase("AMD Ryzen 5 7600 6-Core Processor");
+    assert_eq!(b.purchase, None);
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n.starts_with("Perfy's table of processors does not list this one")),
+        "{:?}",
+        b.notes
+    );
+    for (name, want) in [
+        (
+            "12th Gen Intel(R) Core(TM) i9-12900K",
+            Some(
+                "a processor with more cores for the same socket (LGA1700; E-cores also speed up builds)",
+            ),
+        ),
+        ("Intel(R) Core(TM) Ultra 9 285K", None),
+    ] {
+        let inv = cpu_inventory("cpu-core-ultra-9-285k", &[("cpu.name", name)]);
+        let a = run(&t, Some(&inv), None);
+        let build = item(&a, "BUILD.cpu").expect("BUILD.cpu");
+        assert_eq!(
+            build.purchase.as_ref().map(|p| p.text.as_str()),
+            want,
+            "{name}"
+        );
+    }
+}
+
+/// CS-C6: the telemetry texts of the Intel and Ryzen weeks never name what the family lacks, and give no value
+/// for a setting the user decides; N3A-F05 (BC-1630): the evidence lines and the titles a purchase is queued behind
+/// included (the X.power evidence named PL1 and PL2 on AMD and PPT on Intel).
+#[test]
+fn workload_texts_on_other_cpus_never_name_what_the_family_lacks() {
+    let mut ryzen = hybrid_game_week(0);
+    for d in ryzen.days.iter_mut() {
+        d.tags = vec![(Tag::CcdSplitGame, 1500)];
+    }
+    ryzen
+        .days
+        .extend(build_days((Tag::PptLimit, 800), 700, 0, 0));
+    ryzen.sessions.extend(build_sessions());
+    for (name, t, forbidden) in [
+        (
+            "cpu-i9-13900k",
+            intel_week(),
+            &[
+                "CCD",
+                "SMT",
+                "V-Cache",
+                "X3D",
+                "EXPO",
+                "Precision Boost",
+                "PPT",
+                "Smart Access Memory",
+            ][..],
+        ),
+        (
+            "cpu-core-ultra-9-285k",
+            intel_week(),
+            &["CCD", "SMT", "V-Cache", "X3D", "EXPO", "PPT"][..],
+        ),
+        (
+            "cpu-ryzen-9-7950x",
+            ryzen,
+            &["E-core", "P-core", "V-Cache", "X3D", "PL1", "PL2"][..],
+        ),
+    ] {
+        let inv = cpu_inventory(name, &[]);
+        let a = run(&t, Some(&inv), Some(&day0(&inv)));
+        assert_eq!(a.wording_problems(), Vec::<String>::new(), "{name}");
+        for i in a
+            .sections
+            .iter()
+            .flat_map(|s| s.items.iter())
+            .chain(a.cross.iter())
+        {
+            let evidence = i.evidence.iter().map(|e| e.value.as_str());
+            for text in i.user_texts().into_iter().chain(evidence) {
+                for word in forbidden {
+                    assert!(
+                        !text.contains(word),
+                        "{name}: {word:?} in {}: {text}",
+                        i.rule.id()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// N3A-F05 (BC-1630): AI.membw on the i9-13900K with the memory profile advised queues its purchase behind the
+/// card's Intel title (it named the AMD title "Memory profile (EXPO)", which no card had).
+#[test]
+fn a_purchase_queued_behind_the_memory_profile_names_the_intel_card_on_intel() {
+    use perfy_analyze::advice::{Check, Item as Day0Item, RuleId, State as Day0State};
+    let inv = cpu_inventory("cpu-i9-13900k", &[]);
+    let d0 = Advice::new(
+        Date::of(ts(0, 0)),
+        None,
+        vec![Day0Item::new(
+            RuleId::D2,
+            Check::DayZero,
+            Day0State::Advised,
+            "Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (XMP).",
+        )],
+    );
+    let a = run(&ai_week(), Some(&inv), Some(&d0));
+    let membw = item(&a, "AI.membw").expect("AI.membw");
+    assert_eq!(
+        membw.purchase.as_ref().map(|p| p.status.text()),
+        Some("queued behind Memory profile (XMP)".to_owned())
+    );
+    for text in membw.user_texts() {
+        assert!(!text.contains("EXPO"), "{text}");
+    }
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+}
+
+/// An inferred limit whose seconds had a temperature reading (the collector's rows): "probably held a power limit",
+/// confidence at most Medium.
+#[test]
+fn an_inferred_power_limit_says_probably_and_stays_at_medium_at_most() {
+    let mut t = hybrid_game_week(0);
+    t.days = build_days((Tag::ProbablePowerLimit, 700), 0, 0, 0);
+    t.sessions = build_sessions();
+    t.cross_days = t
+        .days
+        .iter()
+        .map(|d| {
+            let n = d
+                .tags
+                .iter()
+                .find(|(tag, _)| *tag == Tag::ProbablePowerLimit)
+                .map_or(0, |(_, n)| *n);
+            CrossDay {
+                probable_read: n,
+                probable_temp: n,
+                ..power_row(d, n)
+            }
+        })
+        .collect();
+    let inv = cpu_inventory("cpu-i9-13900k", &[]);
+    let a = run(&t, Some(&inv), None);
+    let power = item(&a, "X.power").expect("X.power");
+    assert!(
+        power.summary.contains("probably held a power limit")
+            && power
+                .summary
+                .contains("its temperature stayed below its limit"),
+        "{}",
+        power.summary
+    );
+    assert!(
+        !power.summary.contains("PL1"),
+        "no limit named when inferred"
+    );
+    assert_ne!(power.confidence, ConfidenceClass::High);
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+}
+
+/// N3A-F03 (BC-1610): an inferred limit without a temperature reading (no Ryzen Master SDK and no PawnIO: the
+/// plateau rule takes the missing temperature for one below the limit) says a power or temperature limit probably
+/// held the clock, at low confidence, and names a higher power limit and more cooling as its ceiling; it never says
+/// that the temperature stayed below its limit.
+#[test]
+fn an_inferred_limit_without_a_temperature_says_power_or_temperature_at_low_confidence() {
+    let mut t = hybrid_game_week(0);
+    t.days = build_days((Tag::ProbablePowerLimit, 700), 0, 0, 0);
+    t.sessions = build_sessions();
+    for name in ["cpu-ryzen-9-7950x", "cpu-i9-13900k"] {
+        let inv = cpu_inventory(name, &[]);
+        for rows in [false, true] {
+            t.cross_days = if rows {
+                t.days
+                    .iter()
+                    .map(|d| CrossDay {
+                        probable_read: 700,
+                        probable_temp: 0,
+                        ..power_row(d, 700)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let a = run(&t, Some(&inv), None);
+            let power = item(&a, "X.power").expect("X.power");
+            assert!(
+                power
+                    .summary
+                    .contains("a power or temperature limit probably held the all-core clock"),
+                "{name}: {}",
+                power.summary
+            );
+            assert!(
+                !power.summary.contains("temperature stayed below"),
+                "{name}: {}",
+                power.summary
+            );
+            assert_eq!(power.confidence, ConfidenceClass::Low, "{name}");
+            assert!(
+                power
+                    .ceiling
+                    .as_deref()
+                    .is_some_and(|c| c.contains("a cooler that removes more heat")),
+                "{name}: {:?}",
+                power.ceiling
+            );
+            assert_eq!(a.wording_problems(), Vec::<String>::new(), "{name}");
+            // N3V-F06: without the scan's rows Perfy does not know whether the temperature was read.
+            let unread = if rows {
+                "its temperature was not read"
+            } else {
+                "whether its temperature was read could not be checked"
+            };
+            assert!(power.summary.contains(unread), "{name}: {}", power.summary);
+        }
+    }
+}
+
+/// N3V-F06: the score of an X.power item whose cause Perfy cannot tell is that of a Low item: below the score of
+/// the same item with the temperature read (Medium), not equal to it as before.
+#[test]
+fn an_unknown_cause_scores_as_a_low_item() {
+    let mut t = hybrid_game_week(0);
+    t.days = build_days((Tag::ProbablePowerLimit, 700), 0, 0, 0);
+    t.sessions = build_sessions();
+    let inv = cpu_inventory("cpu-ryzen-9-7950x", &[]);
+    let score = |temp: u64| {
+        let t = WorkloadTelemetry {
+            cross_days: t
+                .days
+                .iter()
+                .map(|d| CrossDay {
+                    probable_read: 700,
+                    probable_temp: temp,
+                    ..power_row(d, 700)
+                })
+                .collect(),
+            ..t.clone()
+        };
+        let a = run(&t, Some(&inv), None);
+        let p = item(&a, "X.power").expect("X.power").clone();
+        (p.confidence, p.score)
+    };
+    let (known, unknown) = (score(700), score(0));
+    assert_eq!(
+        (known.0, unknown.0),
+        (ConfidenceClass::Medium, ConfidenceClass::Low)
+    );
+    assert!(
+        unknown.1 > 0.0 && unknown.1 < known.1,
+        "{known:?} {unknown:?}"
+    );
+}
+
+#[test]
+fn power_limits_and_prochot_below_their_thresholds_give_no_item_or_an_early_signal() {
+    let inv = cpu_inventory("cpu-i9-13900k", &[]);
+    let mut t = hybrid_game_week(0);
+    t.days = build_days((Tag::Pl1Limit, 100), 0, 1, 30);
+    t.sessions = build_sessions();
+    let a = run(&t, Some(&inv), None);
+    assert!(
+        item(&a, "X.power").is_none(),
+        "below 20 % of the all-core time"
+    );
+    assert!(item(&a, "X.vrm").is_none(), "30 s of PROCHOT");
+    t.days = build_days((Tag::Pl1Limit, 1000), 0, 1, 120);
+    if let Some(d) = t.days.last_mut() {
+        d.tags.retain(|(tag, _)| *tag != Tag::Pl1Limit);
+    }
+    let a = run(&t, Some(&inv), None);
+    let power = item(&a, "X.power").expect("X.power");
+    assert_eq!(
+        power.phase,
+        Phase::EarlySignal,
+        "two days of the three needed"
+    );
+    let vrm = item(&a, "X.vrm").expect("X.vrm");
+    assert_eq!(vrm.phase, Phase::EarlySignal, "one day of the two needed");
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+}
+
+/// The collector's cross day of `d` with `power_read` seconds read at a power limit and nothing else.
+fn power_row(d: &DayAggregate, power_read: u64) -> CrossDay {
+    CrossDay {
+        workload: d.workload,
+        day: d.day,
+        stress_seconds: 0,
+        stress_mem_on: 0,
+        stress_commit_on: 0,
+        stress_cpu_on: 0,
+        stress_thermal: 0,
+        stress_power: [0; 4],
+        thermal_read: 0,
+        thermal_deficit: 0,
+        power_read,
+        power_unread: 0,
+        thermal_power_unread: 0,
+        probable_read: 0,
+        probable_temp: 0,
+    }
+}
+
+/// Six BUILD days of 3000 s with all cores busy 2600 s, `pl` of them at PL1 and `pl` at PL2.
+fn pl_days(pl: u64) -> Vec<DayAggregate> {
+    (0..6)
+        .map(|n| {
+            let mut b = day(Workload::Build, n, 3000);
+            b.dominant = vec![(r(ResourceKind::CpuAll, ""), 2400)];
+            b.on = vec![(r(ResourceKind::CpuAll, ""), 2600)];
+            b.tags = vec![(Tag::Pl1Limit, pl), (Tag::Pl2Limit, pl)];
+            b.build()
+        })
+        .collect()
+}
+
+/// N3A-F01 (BC-1600): on the i9-13900K at Intel's default profile (PL1 = PL2) six days with 450 s a day at PL1 and
+/// PL2 in the same seconds are 17 % of the all-core time and under 10 min a day: no X.power (the sum of the two tags
+/// gave "In 35 % of the 4.3 h ...", Advised). With the collector's count of the seconds it read, that count decides:
+/// PL1 and PL2 in different seconds, 900 s a day, are X.power.
+#[test]
+fn a_second_at_pl1_and_pl2_counts_once_in_x_power() {
+    let inv = cpu_inventory("cpu-i9-13900k", &[]);
+    let mut t = hybrid_game_week(0);
+    t.days = pl_days(450);
+    t.sessions = build_sessions();
+    let a = run(&t, Some(&inv), None);
+    assert!(item(&a, "X.power").is_none(), "17 % of the all-core time");
+
+    t.cross_days = t.days.iter().map(|d| power_row(d, 900)).collect();
+    let a = run(&t, Some(&inv), None);
+    let power = item(&a, "X.power").expect("X.power");
+    assert_eq!(power.phase, Phase::Ok, "information only");
+    assert!(
+        power.summary.starts_with("In 35 % of the 4.3 h"),
+        "{}",
+        power.summary
+    );
+    assert!(
+        power
+            .evidence
+            .iter()
+            .any(|e| e.value.contains("a second at both PL1 and PL2 counts once")),
+        "{:?}",
+        power.evidence
+    );
+}
+
+/// N3A-F01 (BC-1600), the same class in the ON-seconds: the VRAM of two GPUs full 400 s a day each over four 4 h
+/// evenings (2.8 % of gaming each) is not 5.6 % of gaming with full VRAM; the busiest GPU's 2.8 % is below GAME.vram's
+/// 5 %. The discrete GPU alone at 900 s a day (6.3 %) is GAME.vram.
+#[test]
+fn the_vram_of_two_gpus_full_in_the_same_seconds_counts_once() {
+    let week = |on: Vec<(ResourceRef, u64)>| {
+        let mut t = hybrid_game_week(0);
+        for d in t.days.iter_mut() {
+            d.on = on.clone();
+            d.tags = vec![(Tag::Spill, 300)];
+        }
+        t
+    };
+    let dgpu = r(ResourceKind::Vram, "1002:7550");
+    let igpu = r(ResourceKind::Vram, "1002:13c0");
+    let a = run(&week(vec![(dgpu.clone(), 400), (igpu, 400)]), None, None);
+    assert!(item(&a, "GAME.vram").is_none());
+    let a = run(&week(vec![(dgpu, 900)]), None, None);
+    assert!(item(&a, "GAME.vram").is_some());
+}
+
+/// Three BUILD days of 3000 s with all cores busy 2600 s, 700 s of them at the temperature limit with lost clock
+/// speed, and `tags` added.
+fn cooling_days(tags: &[(Tag, u64)]) -> Vec<DayAggregate> {
+    (0..3)
+        .map(|n| {
+            let mut b = day(Workload::Build, n, 3000);
+            b.dominant = vec![(r(ResourceKind::CpuAll, ""), 2400)];
+            b.on = vec![(r(ResourceKind::CpuAll, ""), 2600)];
+            b.tags = vec![(Tag::ThermalLimit, 700), (Tag::ClockDeficit, 700)];
+            b.tags.extend_from_slice(tags);
+            b.build()
+        })
+        .collect()
+}
+
+/// N3A-F07 (BC-1600): the rollup bound of X.cooling takes a second at PPT and EDC off once (150 s a day at both leave
+/// 550 s of 2600 s, 21 %: X.cooling; the sum of the two took 300 s off and left 15 %, no item), and with the
+/// collector's rows only its per-minute bound within the thermal seconds (power-limit seconds outside them take
+/// nothing off).
+#[test]
+fn the_cooling_bound_takes_a_second_at_several_limits_off_once() {
+    let inv = inventory();
+    let mut t = hybrid_game_week(0);
+    t.days = cooling_days(&[(Tag::PptLimit, 150), (Tag::EdcLimit, 150)]);
+    t.sessions = build_sessions();
+    let a = run(&t, Some(&inv), None);
+    let cooling = item(&a, "X.cooling").expect("X.cooling");
+    assert!(
+        cooling.summary.contains(" in 21 % of the 2.2 h"),
+        "{}",
+        cooling.summary
+    );
+
+    t.days = cooling_days(&[(Tag::PptLimit, 600)]);
+    t.cross_days = t.days.iter().map(|d| power_row(d, 0)).collect();
+    let a = run(&t, Some(&inv), None);
+    let cooling = item(&a, "X.cooling").expect("X.cooling");
+    assert!(
+        cooling.summary.contains(" in 27 % of the 2.2 h"),
+        "{}",
+        cooling.summary
+    );
+}
+
+/// N3A-F02 (BC-990): with the collector's rows, X.power's per-limit counts lose the stress seconds as its share and
+/// its denominator do: three days with 2200 s at PPT, 1500 s of them under a stress tool, name 35 min at PPT (700 s a
+/// day), not 1.8 h.
+#[test]
+fn x_power_names_the_limit_seconds_without_the_stress_seconds() {
+    let inv = cpu_inventory("cpu-ryzen-9-7950x", &[]);
+    let mut t = hybrid_game_week(0);
+    t.days = (0..3)
+        .map(|n| {
+            let mut b = day(Workload::Build, n, 3600);
+            b.dominant = vec![(r(ResourceKind::CpuAll, ""), 3000)];
+            b.on = vec![(r(ResourceKind::CpuAll, ""), 3000)];
+            b.tags = vec![(Tag::PptLimit, 2200)];
+            b.build()
+        })
+        .collect();
+    t.sessions = build_sessions();
+    t.cross_days = t
+        .days
+        .iter()
+        .map(|d| CrossDay {
+            stress_seconds: 1500,
+            stress_cpu_on: 1500,
+            stress_power: [0, 0, 1500, 0],
+            ..power_row(d, 700)
+        })
+        .collect();
+    t.stress_tools = vec!["prime95.exe".to_owned()];
+    let a = run(&t, Some(&inv), None);
+    let power = item(&a, "X.power").expect("X.power");
+    assert!(
+        power
+            .evidence
+            .iter()
+            .any(|e| e.value.starts_with("at a power limit 35 min of ")
+                && e.value.ends_with("(PPT 35 min)")),
+        "{:?}",
+        power.evidence
+    );
+    assert!(
+        power
+            .notes
+            .iter()
+            .any(|n| n.contains("(prime95.exe) left out")),
+        "{:?}",
+        power.notes
+    );
+}
+
+/// N3V-F09: when PL2, the short-term limit, held most, X.power's ceiling names its time window instead of long
+/// all-core work, which a short-term limit does not sustain.
+#[test]
+fn x_power_words_a_higher_pl2_by_its_time_window() {
+    use perfy_analyze::advice::inputs::PowerLimitSummary;
+    let mut t = hybrid_game_week(0);
+    t.days = build_days((Tag::Pl2Limit, 700), 0, 0, 0);
+    t.sessions = build_sessions();
+    let limits = PowerLimitSummary {
+        from: ts(7, 0),
+        to: ts(0, 0),
+        throttle_seconds: 4200,
+        pl1_w: Some(125.0),
+        pl2_w: Some(200.0),
+        tau_s: Some(56.0),
+    };
+    let inv = cpu_inventory("cpu-i9-13900k", &[]);
+    let a = evaluate(&WorkloadInputs {
+        now: ts(0, 0),
+        telemetry: &t,
+        day0: None,
+        inventory: Some(&inv),
+        facts: &PlatformFacts::builtin(),
+        history: None,
+        power_limits: Some(&limits),
+    });
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+    assert_eq!(
+        item(&a, "X.power").expect("X.power").ceiling.as_deref(),
+        Some(
+            "A higher PL2, up to Intel's default profile for the Core i9-13900K, would let all-core work run faster \
+             within the short-term time window (Tau), with more heat and power."
+        )
+    );
+}
+
+/// N3A-F08 (BC-1650): X.power's ceiling names a higher PL1 only below Intel's figure for the model: on the i9-13900K
+/// a board at 125 W gets "A higher PL1, up to Intel's default profile ...", a board at the profile's 253 W "PL1 is
+/// already at or above ...", and without the broker's reading no ceiling (it named a higher PL1 whatever the board's
+/// PL1). The stability clause stays on the 13th and 14th generation (rows with a default profile): the Core Ultra 9
+/// 285K's note names its maximum turbo power and no stability advice.
+#[test]
+fn x_power_names_a_higher_pl1_only_below_intels_figure() {
+    use perfy_analyze::advice::inputs::PowerLimitSummary;
+    let mut t = hybrid_game_week(0);
+    t.days = build_days((Tag::Pl1Limit, 700), 0, 0, 0);
+    t.sessions = build_sessions();
+    let limits = |pl1: f64| PowerLimitSummary {
+        from: ts(7, 0),
+        to: ts(0, 0),
+        throttle_seconds: 4200,
+        pl1_w: Some(pl1),
+        pl2_w: Some(253.0),
+        tau_s: Some(56.0),
+    };
+    let power = |name: &str, l: Option<&PowerLimitSummary>| {
+        let inv = cpu_inventory(name, &[]);
+        let a = evaluate(&WorkloadInputs {
+            now: ts(0, 0),
+            telemetry: &t,
+            day0: None,
+            inventory: Some(&inv),
+            facts: &PlatformFacts::builtin(),
+            history: None,
+            power_limits: l,
+        });
+        assert_eq!(a.wording_problems(), Vec::<String>::new(), "{name}");
+        item(&a, "X.power").expect("X.power").clone()
+    };
+    let p = power("cpu-i9-13900k", Some(&limits(125.0)));
+    assert_eq!(
+        p.ceiling.as_deref(),
+        Some(
+            "A higher PL1, up to Intel's default profile for the Core i9-13900K, would let long all-core work run up \
+             to the clock of its first seconds, with more heat and power."
+        )
+    );
+    assert!(
+        p.notes
+            .iter()
+            .any(|n| n.contains("Intel's advice for stability")),
+        "{:?}",
+        p.notes
+    );
+    let p = power("cpu-i9-13900k", Some(&limits(253.0)));
+    assert_eq!(
+        p.ceiling.as_deref(),
+        Some(
+            "PL1 is already at or above Intel's default profile for the Core i9-13900K: Perfy describes no higher \
+             limit."
+        )
+    );
+    assert_eq!(power("cpu-i9-13900k", None).ceiling, None);
+    let p = power("cpu-core-ultra-9-285k", Some(&limits(125.0)));
+    assert!(
+        p.ceiling.as_deref().is_some_and(
+            |c| c.contains("up to Intel's maximum turbo power for the Core Ultra 9 285K")
+        ),
+        "{:?}",
+        p.ceiling
+    );
+    assert!(
+        p.notes.iter().all(|n| !n.contains("stability"))
+            && p.notes.iter().any(
+                |n| n.contains("Intel's maximum turbo power for the Core Ultra 9 285K (250 W)")
+            ),
+        "{:?}",
+        p.notes
+    );
+}
+
+/// N3V-F07 (BC-1650): on Intel without the broker's reads (the board's PL1 is not known), the inferred limit's
+/// ceiling names a higher power limit only up to Intel's figure for the model and only if the board's limit is below
+/// it, with or without a temperature reading; a reading at the figure gives no higher limit; AMD keeps its ceiling.
+#[test]
+fn x_power_inferred_on_intel_names_a_higher_limit_only_up_to_intels_figure() {
+    use perfy_analyze::advice::inputs::PowerLimitSummary;
+    let mut t = hybrid_game_week(0);
+    t.days = build_days((Tag::ProbablePowerLimit, 700), 0, 0, 0);
+    t.sessions = build_sessions();
+    let ceiling = |t: &WorkloadTelemetry, name: &str, limits: Option<&PowerLimitSummary>| {
+        let inv = cpu_inventory(name, &[]);
+        let a = evaluate(&WorkloadInputs {
+            now: ts(0, 0),
+            telemetry: t,
+            day0: None,
+            inventory: Some(&inv),
+            facts: &PlatformFacts::builtin(),
+            history: None,
+            power_limits: limits,
+        });
+        assert_eq!(a.wording_problems(), Vec::<String>::new(), "{name}");
+        item(&a, "X.power").expect("X.power").ceiling.clone()
+    };
+    let with = |temp: u64| WorkloadTelemetry {
+        cross_days: t
+            .days
+            .iter()
+            .map(|d| CrossDay {
+                probable_read: 700,
+                probable_temp: temp,
+                ..power_row(d, 700)
+            })
+            .collect(),
+        ..t.clone()
+    };
+    let (read, unread) = (with(700), with(0));
+    assert_eq!(
+        ceiling(&read, "cpu-i9-13900k", None).as_deref(),
+        Some(
+            "A higher power limit, up to Intel's default profile for the Core i9-13900K, would let long all-core work \
+             run faster, with more heat and power, if the board's limit is below it (Perfy reads the board's limits \
+             through PawnIO)."
+        )
+    );
+    assert_eq!(
+        ceiling(&unread, "cpu-i9-13900k", None).as_deref(),
+        Some(
+            "If a power limit held the clock, a higher one, up to Intel's default profile for the Core i9-13900K, \
+             would let long all-core work run faster, with more heat and power, if the board's limit is below it; if \
+             the temperature limit held it, a cooler that removes more heat would."
+        )
+    );
+    let at_profile = PowerLimitSummary {
+        from: ts(7, 0),
+        to: ts(0, 0),
+        throttle_seconds: 4200,
+        pl1_w: Some(253.0),
+        pl2_w: Some(253.0),
+        tau_s: Some(56.0),
+    };
+    assert_eq!(
+        ceiling(&read, "cpu-i9-13900k", Some(&at_profile)).as_deref(),
+        Some(
+            "PL1 is already at or above Intel's default profile for the Core i9-13900K: Perfy describes no higher \
+             limit."
+        )
+    );
+    assert_eq!(
+        ceiling(&read, "cpu-ryzen-9-7950x", None).as_deref(),
+        Some(
+            "A higher power limit would let long all-core work run faster, with more heat and power."
+        )
+    );
+}

@@ -1,0 +1,13 @@
+{
+  "note": "Chipset-group list pages of the assisted Gigabyte session (DEC-113), recorded by node crawl.mjs --collect-lists: each is a www.gigabyte.com/Motherboard/All-Series?fid=... page with its socket and the in-scope chipsets it lists (AM4: A520, B550, X570, X570S; every AM5, LGA1200, LGA1700 and LGA1851 chipset).",
+  "lists": [
+    {
+      "url": "https://www.gigabyte.com/Motherboard/All-Series?fid=3065,3066",
+      "socket": "AM5",
+      "chipsets": [
+        "X870",
+        "X870E"
+      ]
+    }
+  ]
+}

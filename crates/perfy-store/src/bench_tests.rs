@@ -1,0 +1,429 @@
+//! Benchmarks (storage.md §14, M1 done-when; DEC-77): `slow_` tests that time an operation over repeated
+//! runs with `std::time::Instant` and print the median and p95. They report numbers only (storage.md sets
+//! no time thresholds). Meaningful numbers need an optimized build:
+//! `cargo nextest run -p perfy-store --profile slow --cargo-profile release --no-capture -E 'test(/slow_bench/)'`.
+
+use crate::chunk::{ChunkSample, decode_chunk, encode_chunk};
+use crate::compact::compact_days;
+use crate::jobs::{JobPolicy, run_daily};
+use crate::open_block::Columns;
+use crate::query::{Tier, query_series};
+use crate::rollup::{self, Level, RollupParams};
+use crate::seal::{encode_block, insert_block};
+use crate::testutil::{BASE, DAY, HOUR, SECOND, desc, frame, ts};
+use crate::writer::{StagePolicy, Writer};
+use perfy_model::frame::{GroupId, SampleFlags};
+use perfy_model::identity::SeriesId;
+use perfy_model::time::Timestamp;
+use perfy_model::units::Resolution;
+use perfy_testkit::{Rng, TestDir};
+use std::time::{Duration, Instant};
+
+/// Median and p95 (nearest rank) of the timed runs.
+struct Timing {
+    median: Duration,
+    p95: Duration,
+}
+
+/// Runs `run` `runs` times; each run returns the duration of its timed part (see [`timed`]). Prints and
+/// returns the median and p95.
+fn bench(name: &str, runs: usize, mut run: impl FnMut() -> Duration) -> Timing {
+    let mut times: Vec<Duration> = (0..runs).map(|_| run()).collect();
+    times.sort_unstable();
+    let rank = |q: usize| times[((q * runs).div_ceil(100)).max(1) - 1];
+    let timing = Timing {
+        median: rank(50),
+        p95: rank(95),
+    };
+    println!(
+        "BENCH {name}: median {:.3} ms, p95 {:.3} ms ({runs} runs, {} build)",
+        timing.median.as_secs_f64() * 1e3,
+        timing.p95.as_secs_f64() * 1e3,
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        }
+    );
+    timing
+}
+
+/// The duration of `f`.
+fn timed(f: impl FnOnce()) -> Duration {
+    let start = Instant::now();
+    f();
+    start.elapsed()
+}
+
+/// A ±3 LSB random walk with 1 % invalid samples, continuing from `*v`.
+fn walk_from(rng: &mut Rng, v: &mut i64, n: usize) -> Vec<ChunkSample> {
+    (0..n)
+        .map(|_| {
+            *v += rng.range_i64(-3, 3);
+            ChunkSample {
+                value: (!rng.chance(0.01)).then_some(*v),
+                flags: SampleFlags::NONE,
+            }
+        })
+        .collect()
+}
+
+fn walk(rng: &mut Rng, n: usize) -> Vec<ChunkSample> {
+    walk_from(rng, &mut 0, n)
+}
+
+#[test]
+fn slow_bench_chunk_codec() {
+    let mut rng = Rng::new(1);
+    for (label, n) in [("4 h", 14_400), ("1 day", 86_400)] {
+        let samples = walk(&mut rng, n);
+        let blob = encode_chunk(&samples).expect("encode");
+        println!(
+            "BENCH chunk {label}: {} samples, {} B, {:.3} B/sample",
+            n,
+            blob.len(),
+            blob.len() as f64 / n as f64
+        );
+        bench(&format!("chunk encode {label}"), 50, || {
+            timed(|| {
+                std::hint::black_box(encode_chunk(&samples).expect("encode"));
+            })
+        });
+        bench(&format!("chunk decode {label}"), 50, || {
+            timed(|| {
+                std::hint::black_box(decode_chunk(&blob).expect("decode"));
+            })
+        });
+    }
+}
+
+/// A writer with `n` series in one 1 Hz group.
+fn wide_writer(dir: &TestDir, n: usize, policy: StagePolicy) -> (Writer, Vec<SeriesId>) {
+    let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadWrite).expect("open");
+    let mut w = Writer::new(conn, policy);
+    w.register_group(GroupId(1), "1 Hz", SECOND).expect("group");
+    let ids = (0..n)
+        .map(|i| {
+            w.register_series(&desc(&format!("m{i}"), 0.1), GroupId(1), ts(BASE))
+                .expect("series")
+        })
+        .collect();
+    (w, ids)
+}
+
+/// One stage commit of 5 s of 900 series at 1 Hz (4,500 samples, synchronous=FULL).
+#[test]
+fn slow_bench_stage_commit() {
+    let dir = TestDir::new("bench-stage");
+    let policy = StagePolicy {
+        interval_us: i64::MAX,
+        max_pending_samples: usize::MAX,
+        ..StagePolicy::default()
+    };
+    let (mut w, ids) = wide_writer(&dir, 900, policy);
+    let mut rng = Rng::new(2);
+    let mut t = BASE;
+    bench("stage commit, 900 series x 5 s", 50, || {
+        for _ in 0..5 {
+            let samples: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    (
+                        *id,
+                        Some(rng.range_i64(0, 1000) as f64 / 10.0),
+                        SampleFlags::NONE,
+                    )
+                })
+                .collect();
+            w.accept(&frame(GroupId(1), t, &samples)).expect("accept");
+            t += SECOND;
+        }
+        timed(|| assert_eq!(w.stage().expect("stage"), 4_500))
+    });
+}
+
+/// Seals `days` days of 1 Hz random walks for `series` directly (4 h blocks), without the writer; each
+/// series' walk continues across blocks.
+fn sealed_days(w: &Writer, series: &[SeriesId], from_day: i64, days: i64, rng: &mut Rng) {
+    let mut values = vec![0i64; series.len()];
+    for block in 0..days * 6 {
+        let start = from_day + block * 4 * HOUR;
+        let ticks: Vec<Timestamp> = (0..14_400).map(|i| ts(start + i * SECOND)).collect();
+        let columns: Columns = series
+            .iter()
+            .zip(values.iter_mut())
+            .map(|(s, v)| (*s, walk_from(rng, v, 14_400)))
+            .collect();
+        let sealed = encode_block(GroupId(1), ts(start), &ticks, &columns).expect("block");
+        insert_block(w.connection(), &sealed).expect("insert");
+    }
+}
+
+/// Queries of one 1 Hz series at 1920 columns over 4 h and 1 day (raw tier) and 30 days (L1 tier), on 31
+/// days of data for 3 series, rolled up and compacted by the daily job.
+#[test]
+fn slow_bench_queries() {
+    let dir = TestDir::new("bench-query");
+    let (mut w, ids) = wide_writer(&dir, 3, StagePolicy::default());
+    sealed_days(&w, &ids, BASE, 31, &mut Rng::new(3));
+    let job = Instant::now();
+    let report = w
+        .run_daily(ts(BASE + 31 * DAY + HOUR), &JobPolicy::default())
+        .expect("daily job");
+    println!(
+        "BENCH daily job, 31 days x 3 series: {:.1} ms ({} series-days, {} group-days compacted)",
+        job.elapsed().as_secs_f64() * 1e3,
+        report.series_days,
+        report.compact.group_days
+    );
+    let end = BASE + 31 * DAY;
+    for (label, span, tier) in [
+        ("4 h", 4 * HOUR, Tier::Raw),
+        ("1 day", DAY, Tier::Raw),
+        ("30 days", 30 * DAY, Tier::L1),
+    ] {
+        let result = query_series(
+            w.connection(),
+            Some(w.block()),
+            ids[0],
+            ts(end - span),
+            ts(end),
+            1920,
+        )
+        .expect("query");
+        assert_eq!(result.tier, tier, "{label}");
+        bench(&format!("query {label} ({tier:?}), 1920 px"), 30, || {
+            timed(|| {
+                std::hint::black_box(
+                    query_series(
+                        w.connection(),
+                        Some(w.block()),
+                        ids[0],
+                        ts(end - span),
+                        ts(end),
+                        1920,
+                    )
+                    .expect("query"),
+                );
+            })
+        });
+    }
+}
+
+/// Rollup of one series-day at 1 Hz (both levels, with a hot threshold and 8 histogram edges) and the
+/// compaction of one group-day of 50 series.
+#[test]
+fn slow_bench_rollup_and_compaction() {
+    let mut rng = Rng::new(4);
+    let samples: Vec<(Timestamp, i64)> = walk(&mut rng, 86_400)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.value.map(|v| (ts(BASE + i as i64 * SECOND), v)))
+        .collect();
+    let params = RollupParams {
+        hot_threshold: Some(5.0),
+        edges: (0..8).map(|e| f64::from(e) * 2.0 - 8.0).collect(),
+    };
+    let resolution = Resolution::new(0.1).expect("lsb");
+    bench("rollup compute, 1 series-day (L1 + L2)", 30, || {
+        timed(|| {
+            for level in Level::ALL {
+                std::hint::black_box(rollup::compute(
+                    level,
+                    ts(BASE),
+                    &samples,
+                    resolution,
+                    &params,
+                ));
+            }
+        })
+    });
+    let mut n = 0;
+    bench("compaction, 1 group-day of 50 series", 10, || {
+        n += 1;
+        let dir = TestDir::new("bench-compact");
+        let (w, ids) = wide_writer(&dir, 50, StagePolicy::default());
+        sealed_days(&w, &ids, BASE, 1, &mut Rng::new(n));
+        timed(|| {
+            let report = compact_days(w.connection(), ts(BASE + DAY), ts(BASE)).expect("compact");
+            assert_eq!(report.group_days, 1);
+        })
+    });
+    let dir = TestDir::new("bench-job");
+    let (w, ids) = wide_writer(&dir, 50, StagePolicy::default());
+    sealed_days(&w, &ids, BASE, 1, &mut Rng::new(5));
+    let start = Instant::now();
+    let report =
+        run_daily(w.connection(), ts(BASE + DAY + HOUR), &JobPolicy::default()).expect("job");
+    println!(
+        "BENCH daily job, 1 day x 50 series: {:.1} ms ({} series-days)",
+        start.elapsed().as_secs_f64() * 1e3,
+        report.series_days
+    );
+}
+
+/// One tick of a 1 Hz group of `ids` (a third nearly constant, a third ±100 LSB, a third random in
+/// 0-1,000 LSB, as `open_block`'s memory test) with 16 process rows (an idle desktop, overhead.md §4.2).
+fn desktop_tick(w: &mut Writer, rng: &mut Rng, ids: &[SeriesId], values: &mut [i64], tick: i64) {
+    for (k, v) in values.iter_mut().enumerate() {
+        *v = match k % 3 {
+            0 => (*v + rng.range_i64(-1, 1)).clamp(0, 1_000),
+            1 => (*v + rng.range_i64(-100, 100)).clamp(0, 1_000),
+            _ => rng.range_i64(0, 1_000),
+        };
+    }
+    let samples: Vec<_> = ids
+        .iter()
+        .zip(values.iter())
+        .map(|(id, v)| (*id, Some(*v as f64 / 10.0), SampleFlags::NONE))
+        .collect();
+    const IMAGES: [&str; 4] = ["a.exe", "b.exe", "c.exe", "d.exe"];
+    let rows: Vec<crate::testutil::TestRow> = (0..16u64)
+        .map(|p| {
+            (
+                100 + p,
+                1_000 + p as i64,
+                4,
+                IMAGES[p as usize % 4],
+                tick / 10 + rng.range_i64(0, 1_000),
+                1 << 20,
+                rng.range_i64(0, 4_096) as u64,
+            )
+        })
+        .collect();
+    let section = crate::testutil::proc_section(GroupId(1), tick, &rows);
+    w.accept_with_processes(&frame(GroupId(1), tick, &samples), Some(&section))
+        .expect("accept");
+}
+
+/// A read-only connection in a read transaction (the snapshot of a `StoreView`).
+fn reader_snapshot(dir: &TestDir) -> rusqlite::Connection {
+    let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadOnly).expect("reader");
+    conn.execute_batch("BEGIN").expect("begin");
+    conn.query_row("SELECT count(*) FROM stage", [], |r| r.get::<_, i64>(0))
+        .expect("read");
+    conn
+}
+
+/// V5.11 (overhead.md §4.7 P1): a store request's open block near the end of a 4 h block (277 series at
+/// 1 Hz and 16 process rows per tick, 3 h 30 min, staged every 5 s): rebuilt from the stage rows for each
+/// request, against the readers' shared copy (the same snapshot, a stage commit since the previous
+/// request, and four requests at once).
+#[test]
+fn slow_bench_shared_open_block() {
+    use crate::reader::open_block_from_stage;
+    use crate::shared_open::SharedOpenBlock;
+    const SERIES: usize = 277;
+    let dir = TestDir::new("bench-shared-open");
+    let (mut w, ids) = wide_writer(&dir, SERIES, StagePolicy::default());
+    let mut rng = Rng::new(7);
+    let mut values = vec![500i64; SERIES];
+    let mut t = BASE;
+    let fill = Instant::now();
+    while t < BASE + 3 * HOUR + 30 * 60 * SECOND {
+        desktop_tick(&mut w, &mut rng, &ids, &mut values, t);
+        t += SECOND;
+    }
+    w.stage().expect("stage");
+    println!(
+        "BENCH shared open block: filled 3 h 30 min in {:.1} s; writer's open block {:.1} MB",
+        fill.elapsed().as_secs_f64(),
+        w.block().heap_bytes() as f64 / 1e6
+    );
+    let mut held = 0;
+    bench(
+        "open block per request: rebuild from the stage rows",
+        10,
+        || {
+            let conn = reader_snapshot(&dir);
+            let start = Instant::now();
+            let replay = open_block_from_stage(&conn).expect("replay");
+            let elapsed = start.elapsed();
+            held = replay.block.heap_bytes();
+            elapsed
+        },
+    );
+    println!(
+        "BENCH open block per request: rebuild holds {:.1} MB per request",
+        held as f64 / 1e6
+    );
+    let shared = SharedOpenBlock::new();
+    let first = timed(|| {
+        shared.read(&reader_snapshot(&dir)).expect("first");
+    });
+    println!(
+        "BENCH shared open block: first request (a rebuild) {:.1} ms",
+        first.as_secs_f64() * 1e3
+    );
+    bench(
+        "shared open block: request without a commit since the last",
+        30,
+        || {
+            let conn = reader_snapshot(&dir);
+            timed(|| {
+                std::hint::black_box(shared.read(&conn).expect("same"));
+            })
+        },
+    );
+    bench(
+        "shared open block: request after one stage commit (5 s)",
+        30,
+        || {
+            for _ in 0..5 {
+                desktop_tick(&mut w, &mut rng, &ids, &mut values, t);
+                t += SECOND;
+            }
+            w.stage().expect("stage");
+            let conn = reader_snapshot(&dir);
+            timed(|| {
+                std::hint::black_box(shared.read(&conn).expect("extend"));
+            })
+        },
+    );
+    let (heap, shared_bytes) = shared.held_bytes().expect("a version");
+    println!(
+        "BENCH shared open block: version {:.1} MB, of which {:.2} MB its own (not shared with other versions)",
+        heap as f64 / 1e6,
+        (heap - shared_bytes) as f64 / 1e6
+    );
+    let stats = shared.stats();
+    assert_eq!(stats.rebuilt, 1, "{stats:?}");
+    assert_eq!(stats.extended, 30, "{stats:?}");
+    // Four requests at once, after a stage commit, for both paths.
+    for rebuild in [true, false] {
+        for _ in 0..5 {
+            desktop_tick(&mut w, &mut rng, &ids, &mut values, t);
+            t += SECOND;
+        }
+        w.stage().expect("stage");
+        let times: Vec<Duration> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let conn = reader_snapshot(&dir);
+                        timed(|| {
+                            if rebuild {
+                                std::hint::black_box(open_block_from_stage(&conn).expect("replay"));
+                            } else {
+                                std::hint::black_box(shared.read(&conn).expect("shared"));
+                            }
+                        })
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|h| h.join().expect("thread"))
+                .collect()
+        });
+        let ms: Vec<String> = times
+            .iter()
+            .map(|d| format!("{:.1}", d.as_secs_f64() * 1e3))
+            .collect();
+        println!(
+            "BENCH four requests at once, {}: {} ms",
+            if rebuild { "rebuild" } else { "shared" },
+            ms.join(", ")
+        );
+    }
+}

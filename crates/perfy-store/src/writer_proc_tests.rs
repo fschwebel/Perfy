@@ -1,0 +1,241 @@
+//! Writer tests of process sections: idle thinning, sections that do not match their frame, rows outside the
+//! store's range, and the stored quantized values.
+
+use super::*;
+use crate::proc_query::read_procs;
+use crate::testutil::{BASE, SECOND, fixture, frame, proc_section, ts};
+use perfy_model::process::Activity;
+use perfy_testkit::TestDir;
+
+const G1: GroupId = GroupId(1);
+
+fn stored_ticks(w: &Writer) -> Vec<i64> {
+    read_procs(w.connection(), Some(w.block()), ts(i64::MIN), ts(i64::MAX))
+        .expect("read")
+        .ticks
+        .iter()
+        .map(|(_, t)| (t.tick.micros() - BASE) / SECOND)
+        .collect()
+}
+
+/// IDLE sections are stored on the 10 s grid only; ACTIVE and Unknown ones every second.
+#[test]
+fn idle_sections_are_thinned_to_the_10_s_grid() {
+    let dir = TestDir::new("writer-procs-thin");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&G1][0];
+    for i in 0..40 {
+        let tick = BASE + i * SECOND;
+        let mut section = proc_section(G1, tick, &[(7, 1, 4, "svchost.exe", 0, 1 << 20, 0)]);
+        section.activity = match i {
+            0..10 => Activity::Active,
+            10..30 => Activity::Idle,
+            _ => Activity::Unknown,
+        };
+        let f = frame(G1, tick, &[(s, Some(1.0), SampleFlags::NONE)]);
+        assert!(w.accept_with_processes(&f, Some(&section)).expect("accept"));
+    }
+    let mut expected: Vec<i64> = (0..10).collect();
+    expected.extend([10, 20]);
+    expected.extend(30..40);
+    assert_eq!(stored_ticks(&w), expected);
+    assert_eq!(w.proc_stats().thinned_sections, 18);
+    assert_eq!(w.proc_stats().sections, 22);
+    // Every frame is stored whatever the hint.
+    assert_eq!(
+        w.block()
+            .tick_range(G1)
+            .map(|(a, b)| (b.micros() - a.micros()) / SECOND),
+        Some(39)
+    );
+}
+
+/// A section for another tick or group is dropped, the frame is kept; a refused frame drops its section.
+#[test]
+fn sections_that_do_not_match_their_frame_are_dropped() {
+    let dir = TestDir::new("writer-procs-mismatch");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&G1][0];
+    let rows = [(7, 1, 4, "svchost.exe", 0, 1 << 20, 0)];
+    let f = |t: i64| frame(G1, t, &[(s, Some(1.0), SampleFlags::NONE)]);
+    assert!(
+        w.accept_with_processes(&f(BASE), Some(&proc_section(G1, BASE + SECOND, &rows)))
+            .expect("accept")
+    );
+    assert!(
+        w.accept_with_processes(
+            &f(BASE + SECOND),
+            Some(&proc_section(GroupId(3), BASE + SECOND, &rows))
+        )
+        .expect("accept")
+    );
+    assert!(
+        !w.accept_with_processes(&f(BASE), Some(&proc_section(G1, BASE, &rows)))
+            .expect("refused frame")
+    );
+    assert!(stored_ticks(&w).is_empty());
+    assert_eq!(w.proc_stats().dropped_sections, 3);
+    assert_eq!(
+        w.block().tick_range(G1).map(|(_, b)| b),
+        Some(ts(BASE + SECOND))
+    );
+}
+
+/// Values are quantized at the resolution table, and a PID outside the store's range goes to "other".
+#[test]
+fn rows_are_quantized_and_out_of_range_pids_go_to_other() {
+    let dir = TestDir::new("writer-procs-values");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&G1][0];
+    let mut section = proc_section(
+        G1,
+        BASE,
+        &[
+            (7, 1, 4, "svchost.exe", 156_250, (3 << 20) + 600_000, 1536),
+            (u64::MAX, 1, 4, "odd.exe", 10, 5 << 20, 0),
+        ],
+    );
+    section.data.other.private_bytes = 1 << 30;
+    let f = frame(G1, BASE, &[(s, Some(1.0), SampleFlags::NONE)]);
+    assert!(w.accept_with_processes(&f, Some(&section)).expect("accept"));
+    let read =
+        read_procs(w.connection(), Some(w.block()), ts(BASE), ts(BASE + SECOND)).expect("read");
+    let (_, t) = &read.ticks[0];
+    assert_eq!(t.rows.len(), 1);
+    assert_eq!(
+        (
+            t.rows[0].cpu_time,
+            t.rows[0].private_bytes,
+            t.rows[0].io_read,
+            t.rows[0].io_write
+        ),
+        (Some(156_250), 4, Some(2), None),
+        "3.57 MiB rounds to 4, 1.5 KiB to 2"
+    );
+    assert_eq!(
+        t.other,
+        crate::procs::ProcOther {
+            processes: 101,
+            cpu_time: 10,
+            private_bytes: 1024 + 5,
+            io_bytes: 0,
+        }
+    );
+    assert_eq!(w.proc_stats().unstored_rows, 1);
+}
+
+/// GPU engine use and the foreground (M8.13) are stored with their tick, staged and sealed; a foreground whose
+/// row goes to "other" is not stored.
+#[test]
+fn gpu_use_and_the_foreground_are_stored_staged_and_sealed() {
+    let dir = TestDir::new("writer-procs-gpu");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&G1][0];
+    let gpu = perfy_model::process::GpuUse {
+        util_3d: 0.6254,
+        util_compute: 0.0,
+        util_video_codec: 0.05,
+    };
+    for i in 0..3 {
+        let tick = BASE + i * SECOND;
+        let mut section = proc_section(
+            G1,
+            tick,
+            &[
+                (7, 1, 4, "game.exe", 156_250, 1 << 30, 0),
+                (9, 1, 4, "svchost.exe", 0, 1 << 20, 0),
+                (u64::MAX, 1, 4, "odd.exe", 10, 5 << 20, 0),
+            ],
+        );
+        section.data.rows[0].gpu = Some(gpu);
+        section.data.foreground = Some(if i == 2 { (u64::MAX, 1) } else { (7, 1) });
+        let f = frame(G1, tick, &[(s, Some(1.0), SampleFlags::NONE)]);
+        assert!(w.accept_with_processes(&f, Some(&section)).expect("accept"));
+    }
+    let check = |w: &Writer, what: &str| {
+        let read = read_procs(
+            w.connection(),
+            Some(w.block()),
+            ts(BASE),
+            ts(BASE + 3 * SECOND),
+        )
+        .expect("read");
+        let ticks: Vec<&crate::procs::ProcTick> = read.ticks.iter().map(|(_, t)| t).collect();
+        assert_eq!(ticks.len(), 3, "{what}");
+        let game = ticks[0]
+            .rows
+            .iter()
+            .find(|r| r.gpu.is_some())
+            .expect("game row");
+        assert_eq!(game.gpu, Some([625, 0, 50]), "{what}");
+        assert_eq!(ticks[0].foreground, Some(game.instance), "{what}");
+        assert_eq!(ticks[1].foreground, Some(game.instance), "{what}");
+        assert_eq!(ticks[2].foreground, None, "{what}: its row went to other");
+        let svchost = ticks[0]
+            .rows
+            .iter()
+            .find(|r| r.instance != game.instance)
+            .expect("svchost");
+        assert_eq!(svchost.gpu, None, "{what}");
+    };
+    check(&w, "open block");
+    w.stage().expect("stage");
+    let blob: Vec<u8> = w
+        .connection()
+        .query_row("SELECT data FROM stage ORDER BY id DESC LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .expect("stage row");
+    let staged = crate::stage::decode_stage(&blob).expect("decode");
+    let procs = &staged.iter().find(|g| g.group == G1).expect("group").procs;
+    assert_eq!(procs.len(), 3);
+    assert!(procs[0].foreground.is_some() && procs[2].foreground.is_none());
+    assert!(procs[0].rows.iter().any(|r| r.gpu == Some([625, 0, 50])));
+    w.seal_due(ts(BASE + 86_400 * SECOND)).expect("seal");
+    check(&w, "sealed");
+}
+
+/// CR-R5-F01 (BC-152): a packed process segment that no longer decodes fails the seal; nothing is committed
+/// and the stage rows that hold those ticks stay (before the fix, the segment read as empty and the block was
+/// sealed without its ticks, then their stage rows were deleted).
+#[test]
+fn a_packed_segment_that_does_not_decode_fails_the_seal_and_keeps_the_stage_rows() {
+    use crate::testutil::HOUR;
+    let dir = TestDir::new("writer-procs-corrupt-segment");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&G1][0];
+    let boundary = BASE + 4 * HOUR;
+    let rows = [(7, 1, 4, "svchost.exe", 0, 1 << 20, 0)];
+    let accept = |w: &mut Writer, tick: i64| {
+        let f = frame(G1, tick, &[(s, Some(1.0), SampleFlags::NONE)]);
+        w.accept_with_processes(&f, Some(&proc_section(G1, tick, &rows)))
+    };
+    for i in -100..0 {
+        assert!(accept(&mut w, boundary + i * SECOND).expect("accept"));
+    }
+    let count = |w: &Writer, table: &str| -> i64 {
+        w.connection()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .expect("count")
+    };
+    let stage_rows = count(&w, "stage");
+    assert!(stage_rows > 0);
+    assert!(
+        w.block_mut().corrupt_packed_procs(G1),
+        "a segment is packed"
+    );
+    let sealed = accept(&mut w, boundary);
+    assert!(
+        matches!(
+            sealed,
+            Err(WriterError::Procs(crate::procs::ProcBlockError::Decode(_)))
+        ),
+        "{sealed:?}"
+    );
+    assert_eq!(count(&w, "stage"), stage_rows, "the stage rows stay");
+    assert_eq!(
+        (count(&w, "proc_block"), count(&w, "raw_ticks")),
+        (0, 0),
+        "nothing is sealed"
+    );
+}

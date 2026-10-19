@@ -1,0 +1,460 @@
+//! Explain (docs/design/analytics.md §12): re-runs the classifier with tracing over the raw data around one
+//! second and reports why it got its label: per-resource raw S, S̃, ON/OFF and hysteresis counters; every
+//! contributing signal with its value, thresholds and provenance; the rule path (idle gate, workload rule,
+//! causality marks, suppressions, tie-break, CAPPED tests); the confidence breakdown; missing sources with
+//! their `Unavailable` reason; and the error signals that create no score.
+//!
+//! The rendered trace is read by users (Timeline's Explain panel, `perfy explain`): resources, states, reasons and
+//! workloads are written with the display names of the UI glossary (`perfy/src/ui/glossary.rs`: "CPU (single
+//! thread)", "Capped", "vsync", "Game"), not as classifier codes; per-device resources carry the classifier's
+//! index ("GPU 0", "Disk 1"), which the collector's trace header maps to the device. Signal symbols (`u`, `g`,
+//! `S~`) and provenance tags stay: they are the formulas of analytics.md.
+
+use crate::inventory::{ClassifierConfig, Inventory};
+use crate::label::{CappedTest, Confidence, LabelReason, Mark, State, class};
+use crate::pipeline::{Classifier, Detail, TickLabel};
+use crate::score::{ResourceId, ResourceKind, Term};
+use crate::signals::{SecondInput, Source, finite, ratio};
+use crate::workload::Workload;
+use perfy_model::status::ReasonCode;
+use perfy_model::time::Timestamp;
+use std::fmt::Write as _;
+
+/// `% DPC Time` > 10 % and `% Interrupt Time` > 5 % are reported as errors [PAL].
+pub const DPC_ERROR: f64 = 0.10;
+pub const INTERRUPT_ERROR: f64 = 0.05;
+
+/// One condition of the idle gate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GateCheck {
+    pub condition: String,
+    pub holds: bool,
+}
+
+/// Why one resource has its score and state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResourceExplain {
+    pub resource: ResourceId,
+    pub raw: Option<f64>,
+    pub smoothed: Option<f64>,
+    pub on: bool,
+    /// Consecutive samples with S̃ ≥ .6 and with S̃ < .4.
+    pub up: u32,
+    pub down: u32,
+    pub coverage: f64,
+    pub missing: Vec<&'static str>,
+    pub terms: Vec<Term>,
+    pub onsets: u32,
+    pub notes: Vec<String>,
+    pub marks: Vec<Mark>,
+}
+
+/// The trace of one second.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Explanation {
+    pub label: TickLabel,
+    pub active: bool,
+    pub gate: Vec<GateCheck>,
+    pub workload_rule: Option<String>,
+    pub resources: Vec<ResourceExplain>,
+    pub capped: CappedTest,
+    pub frames_usable: bool,
+    pub vr: bool,
+    /// The resource forced to S = 1 by the quantisation rule, if any.
+    pub quantised_override: Option<ResourceId>,
+    pub dominant_notes: Vec<String>,
+    pub confidence: Option<Confidence>,
+    pub tag_notes: Vec<String>,
+    /// AI inference (ai-inference.md §4): placement, phase and the limiter rule that decided.
+    pub ai_notes: Vec<String>,
+    pub missing_sources: Vec<(Source, ReasonCode)>,
+    pub errors: Vec<String>,
+}
+
+impl Classifier {
+    /// Classifies one second and returns its trace.
+    pub fn step_explained(&mut self, input: &SecondInput) -> Explanation {
+        let (label, detail) = self.step_detailed(input);
+        let mut e = build(label, detail, input);
+        e.missing_sources = missing_sources(&input.unavailable, self.inventory());
+        e
+    }
+}
+
+/// The missing sources of a second for the CPU's vendor (N3C-F10): without either the Ryzen Master SDK or the
+/// broker's IntelMSR reads, an Intel CPU misses the IntelMSR reads, not an AMD tool.
+pub fn missing_sources(
+    unavailable: &[(Source, ReasonCode)],
+    inv: &Inventory,
+) -> Vec<(Source, ReasonCode)> {
+    let intel = inv.cpu.vendor == Some(crate::advice::cpus::CpuVendor::Intel);
+    unavailable
+        .iter()
+        .map(|(s, r)| match s {
+            Source::RyzenMasterSdk if intel => (Source::IntelMsr, *r),
+            _ => (*s, *r),
+        })
+        .collect()
+}
+
+/// Re-runs the classifier over `frames` (the raw data around `at`, oldest first) and explains the second `at`.
+/// Returns `None` when `at` is not in `frames`. The frames before `at` warm up smoothing, hysteresis and the
+/// run counters; Explain gives the online result only when they cover the same history (at least the longest
+/// window, 60 s).
+pub fn explain(
+    frames: &[SecondInput],
+    inventory: &Inventory,
+    cfg: &ClassifierConfig,
+    at: Timestamp,
+) -> Option<Explanation> {
+    let end = frames.iter().position(|f| f.t == at)?;
+    let mut c = Classifier::new(inventory.clone(), cfg.clone());
+    let (before, rest) = frames.split_at(end);
+    for f in before {
+        c.step(f);
+    }
+    rest.first().map(|f| c.step_explained(f))
+}
+
+fn build(label: TickLabel, d: Detail, input: &SecondInput) -> Explanation {
+    let resources = d
+        .tracks
+        .iter()
+        .map(|(r, raw, smoothed, tr)| {
+            let sc = d.scores.iter().find(|s| s.resource == *r);
+            ResourceExplain {
+                resource: *r,
+                raw: *raw,
+                smoothed: *smoothed,
+                on: tr.on,
+                up: tr.up,
+                down: tr.down,
+                coverage: sc.map_or(0.0, |s| s.coverage.value()),
+                missing: sc.map_or_else(Vec::new, |s| s.coverage.missing.clone()),
+                terms: sc.map_or_else(Vec::new, |s| s.terms.clone()),
+                onsets: sc.map_or(0, |s| s.onsets),
+                notes: sc.map_or_else(Vec::new, |s| s.notes.clone()),
+                marks: label
+                    .marks
+                    .iter()
+                    .filter(|(id, _)| id == r)
+                    .map(|(_, m)| *m)
+                    .collect(),
+            }
+        })
+        .collect();
+    Explanation {
+        active: d.active,
+        gate: d
+            .gate
+            .into_iter()
+            .map(|(condition, holds)| GateCheck { condition, holds })
+            .collect(),
+        workload_rule: d
+            .workload
+            .map(|w| rule_text(w.workload, &w.rule.to_string())),
+        resources,
+        capped: d.capped,
+        frames_usable: d.frames_usable,
+        vr: d.vr,
+        quantised_override: d.quantised_override,
+        dominant_notes: d.dominant_note,
+        confidence: d.confidence,
+        tag_notes: d.tag_notes,
+        ai_notes: d.ai.map(|a| a.notes).unwrap_or_default(),
+        missing_sources: input.unavailable.clone(),
+        errors: errors(input),
+        label,
+    }
+}
+
+fn errors(input: &SecondInput) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(n) = input.cpu.whea_events.filter(|n| *n > 0) {
+        out.push(format!("{n} WHEA-Logger event(s)"));
+    }
+    if let Some(d) = ratio(input.cpu.dpc_time).filter(|d| *d > DPC_ERROR) {
+        out.push(format!("% DPC Time {:.1} % > 10 % [PAL]", d * 100.0));
+    }
+    if let Some(i) = ratio(input.cpu.interrupt_time).filter(|i| *i > INTERRUPT_ERROR) {
+        out.push(format!("% Interrupt Time {:.1} % > 5 % [PAL]", i * 100.0));
+    }
+    for n in &input.nets {
+        if let Some(e) = finite(n.errors_per_s).filter(|e| *e > 0.0) {
+            out.push(format!(
+                "Network {} packet errors or discards {e:.1}/s > 0 [PAL]",
+                n.interface
+            ));
+        }
+    }
+    out
+}
+
+// --- Words for the trace (the UI glossary's display names, `perfy/src/ui/glossary.rs`) ---------------------
+
+/// The display name of a resource kind, as the UI glossary writes it ("CPU (single thread)" for `CPU_1T`).
+pub fn kind_text(kind: ResourceKind) -> &'static str {
+    match kind {
+        ResourceKind::CpuAll => "CPU (all cores)",
+        ResourceKind::Cpu1T => "CPU (single thread)",
+        ResourceKind::Mem => "Memory",
+        ResourceKind::Commit => "Commit charge",
+        ResourceKind::MemBw => "Memory bandwidth",
+        ResourceKind::Gpu => "GPU",
+        ResourceKind::Vram => "VRAM",
+        ResourceKind::Disk => "Disk",
+        ResourceKind::Net => "Network",
+    }
+}
+
+/// A resource in words: the kind's display name, with the classifier's index for a per-device kind ("GPU 0",
+/// "Disk 1"; the collector's trace header names the device of each index).
+pub fn resource_text(r: ResourceId) -> String {
+    match r.kind {
+        ResourceKind::Gpu | ResourceKind::Vram | ResourceKind::Disk | ResourceKind::Net => {
+            format!("{} {}", kind_text(r.kind), r.index)
+        }
+        _ => kind_text(r.kind).to_owned(),
+    }
+}
+
+/// The display name of a label state ("Capped").
+pub fn state_text(s: State) -> &'static str {
+    match s {
+        State::Idle => "Idle",
+        State::Limited => "Limited",
+        State::Unconstrained => "Unconstrained",
+        State::Capped => "Capped",
+    }
+}
+
+/// The display name of a label reason ("vsync" for `CAPPED_VSYNC`).
+pub fn reason_text(r: LabelReason) -> &'static str {
+    match r {
+        LabelReason::DominantMax => "highest score",
+        LabelReason::TieBreak => "tie broken by priority",
+        LabelReason::Suppressed => "caused by another resource",
+        LabelReason::CappedVsync => "vsync",
+        LabelReason::CappedApp => "app limiter",
+        LabelReason::VsyncQuantised => "vsync steps",
+        LabelReason::VrNoFrames => "VR without frame data",
+        LabelReason::LowCoverage => "few signals",
+        LabelReason::CappedSpin => "spin-waiting frame limiter",
+    }
+}
+
+/// The display name of a workload ("Virtual machine" for `VM`).
+pub fn workload_text(w: Workload) -> &'static str {
+    match w {
+        Workload::Vr => "VR",
+        Workload::Game => "Game",
+        Workload::Build => "Build",
+        Workload::Ai => "AI",
+        Workload::Vm => "Virtual machine",
+        Workload::Media => "Media",
+        Workload::Other => "Other",
+    }
+}
+
+/// A resource mark in words ("caused by Memory").
+fn mark_text(m: Mark) -> String {
+    match m {
+        Mark::Suppressed => "suppressed".to_owned(),
+        Mark::CausedBy(r) => format!("caused by {}", resource_text(r)),
+        Mark::CausedByVm => "caused by a virtual machine".to_owned(),
+        Mark::Frames(v) => format!("excluded by frame timing ({})", v.name()),
+    }
+}
+
+/// The workload rule with the workload's display name in place of its code ("Game: Game Mode is active").
+fn rule_text(w: Workload, rule: &str) -> String {
+    match rule.split_once(": ") {
+        Some((code, rest)) if code == w.name() => format!("{}: {rest}", workload_text(w)),
+        _ => rule.to_owned(),
+    }
+}
+
+fn opt(v: Option<f64>, digits: usize) -> String {
+    v.map_or_else(|| "-".into(), |v| format!("{v:.digits$}"))
+}
+
+impl Explanation {
+    /// Plain-text rendering (CLI and tests); the UI draws the same fields.
+    pub fn render(&self) -> String {
+        let l = &self.label;
+        let mut s = String::new();
+        let _ = writeln!(s, "second {} s UTC", l.t.micros().div_euclid(1_000_000));
+        let _ = writeln!(
+            s,
+            "state {}, dominant {}, reason {}, confidence {:.2} ({:?}), workload {}",
+            state_text(l.state),
+            l.dominant.map_or_else(|| "-".into(), resource_text),
+            l.reason.map_or("-", reason_text),
+            l.confidence,
+            class(l.confidence),
+            l.workload.map_or("-", workload_text),
+        );
+        let _ = writeln!(
+            s,
+            "idle gate: {}",
+            if self.active { "active" } else { "idle" }
+        );
+        for g in &self.gate {
+            let _ = writeln!(s, "  [{}] {}", if g.holds { "x" } else { " " }, g.condition);
+        }
+        if let Some(rule) = &self.workload_rule {
+            let _ = writeln!(s, "workload rule: {rule}");
+        }
+        if self.active {
+            let _ = writeln!(s, "resources:");
+        }
+        for r in self.resources.iter().filter(|_| self.active) {
+            let _ = writeln!(
+                s,
+                "  {}: raw {}, S~ {}, {} (up {}, down {}), coverage {:.2}, onsets {}{}",
+                resource_text(r.resource),
+                opt(r.raw, 3),
+                opt(r.smoothed, 3),
+                if r.on { "on" } else { "off" },
+                r.up,
+                r.down,
+                r.coverage,
+                r.onsets,
+                if r.marks.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", {}",
+                        r.marks
+                            .iter()
+                            .map(|m| mark_text(*m))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            );
+            for t in &r.terms {
+                let _ = writeln!(
+                    s,
+                    "    {} = {}; ramp {}..{} {} -> {}",
+                    t.signal,
+                    opt(t.value, 3),
+                    t.lo,
+                    t.hi,
+                    t.provenance.tag(),
+                    opt(t.contribution, 3)
+                );
+            }
+            for n in &r.notes {
+                let _ = writeln!(s, "    note: {n}");
+            }
+            if !r.missing.is_empty() {
+                let _ = writeln!(s, "    missing: {}", r.missing.join(", "));
+            }
+        }
+        for n in &self.dominant_notes {
+            let _ = writeln!(s, "dominant: {n}");
+        }
+        if self.active {
+            let c = &self.capped;
+            let _ = writeln!(
+                s,
+                "frames: {}; F {} ms, T {} ms, n {}, G {} ms, C {} ms, H {}; quantised {}, vsync {}, app {}, quantised-limited {}",
+                if self.vr {
+                    "ignored (VR)"
+                } else if self.frames_usable {
+                    "usable"
+                } else {
+                    "none"
+                },
+                opt(c.f, 2),
+                opt(c.t, 2),
+                c.n.map_or_else(|| "-".into(), |n| n.to_string()),
+                opt(c.g, 2),
+                opt(c.c, 2),
+                opt(c.headroom, 2),
+                c.quantised,
+                c.vsync,
+                c.app,
+                self.quantised_override
+                    .map_or_else(|| "-".into(), resource_text),
+            );
+            if let Some(sp) = c.spin {
+                let _ = writeln!(
+                    s,
+                    "frames: spin-waiting limiter: target {:.2} ms ({:.0} fps), this second {}, {} of the last {} s pinned, CPU busy ≥ {:.0} % of the frame; {}",
+                    sp.target_ms,
+                    sp.fps,
+                    if sp.excursion {
+                        "an excursion"
+                    } else {
+                        "pinned"
+                    },
+                    sp.pinned,
+                    crate::label::SPIN_RUN_SECONDS,
+                    crate::label::SPIN_CPU_BUSY * 100.0,
+                    if sp.excursion {
+                        "excluded from CPU and GPU limits by the run, not CAPPED_SPIN"
+                    } else if c.headroom.is_some() {
+                        "H from GPU busy"
+                    } else {
+                        "H not measured (no GPU busy)"
+                    }
+                );
+            }
+        }
+        if let Some(c) = &self.confidence {
+            let _ = writeln!(
+                s,
+                "confidence: coverage {:.2}, margin {:.2}, f {:.1}, cap {} -> {:.2}",
+                c.coverage,
+                c.margin,
+                c.f,
+                opt(c.cap, 2),
+                c.value
+            );
+        }
+        let _ = writeln!(
+            s,
+            "tags: {}",
+            if l.tags.is_empty() {
+                "-".into()
+            } else {
+                l.tags.to_string()
+            }
+        );
+        for n in &self.tag_notes {
+            let _ = writeln!(s, "  {n}");
+        }
+        for n in &self.ai_notes {
+            let _ = writeln!(s, "AI inference: {n}");
+        }
+        for top in &l.top {
+            let list: Vec<String> = top
+                .processes
+                .iter()
+                .map(|p| match p.tid {
+                    Some(tid) => format!("{} (thread {tid}) {:.0} %", p.image, p.share * 100.0),
+                    None => format!("{} {:.0} %", p.image, p.share * 100.0),
+                })
+                .collect();
+            let _ = writeln!(
+                s,
+                "top processes on {}: {}; other {:.0} %",
+                resource_text(top.resource),
+                list.join(", "),
+                top.other * 100.0
+            );
+        }
+        if self.missing_sources.is_empty() {
+            let _ = writeln!(s, "missing sources: none");
+        }
+        for (src, reason) in &self.missing_sources {
+            let _ = writeln!(s, "missing source: {} ({})", src.name(), reason.describe());
+        }
+        for e in &self.errors {
+            let _ = writeln!(s, "error: {e}");
+        }
+        s
+    }
+}

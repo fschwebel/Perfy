@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Perfy</title>
+  <!-- Perfy application icon, full artwork (32 px and above): a teal P on a night tile, "erfy" drawn as an
+       amber square wave. Designed in this project (proposal 6, variant E); same licence as the repository. -->
+  <defs>
+    <linearGradient id="gNight" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2a3442"/>
+      <stop offset="1" stop-color="#121821"/>
+    </linearGradient>
+    <linearGradient id="gAmber" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#f08a24"/>
+      <stop offset="1" stop-color="#f8c33a"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#gNight)"/>
+  <path d="M13 55 V9.5 H24.5 A9.5 9.5 0 0 1 24.5 28.5 H13" fill="none" stroke="#1fd1b9" stroke-width="5.5"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- A gradient stroke on a path whose bounding box has no height or width is not painted
+       (objectBoundingBox): every gradient path below spans both axes; the f crossbar is a solid colour. -->
+  <path d="M20 45 H28 V40.5 H21 V49 H30.5 V40.5 H34.5 V43 H36.5 V49 H38.5 V32.5 H44 V35.5 H45.5 V48 H51.5 V40.5"
+        fill="none" stroke="url(#gAmber)" stroke-width="2.8" stroke-linecap="square" stroke-linejoin="miter"
+        stroke-miterlimit="2.2"/>
+  <path d="M51.5 40.5 V57 H47" fill="none" stroke="url(#gAmber)" stroke-width="2.8" stroke-linecap="square"
+        stroke-linejoin="miter" stroke-miterlimit="2.2"/>
+  <path d="M36.5 38.5 H42.5" fill="none" stroke="#f4a52c" stroke-width="2.4" stroke-linecap="square"/>
+</svg>

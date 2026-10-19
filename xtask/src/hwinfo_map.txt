@@ -1,0 +1,44 @@
+# Sensor pairs of `cargo xtask compare-hwinfo` (M10.4, docs/dev/testing.md section 15): a Perfy series of a
+# `perfy export` CSV against a column of an HWiNFO 8.x sensor log (CSV logging).
+#
+# Fields, separated by `|`:
+#   1. name of the pair in the report
+#   2. Perfy metric
+#   3. Perfy entity as `perfy export` writes it (no serial numbers: a GPU is gpu/<vendor>:<device>)
+#   4. Perfy source (`-`: any source; the first one found is used)
+#   5. HWiNFO column names with their unit, as in the log header; alternatives separated by `;` (the first one
+#      present wins); `@n` selects the n-th column of that name when a name repeats (one per DIMM, for example)
+#   6. check: `abs <x>` (|Perfy - HWiNFO| <= x in the unit), `rel <x>` (<= x % of the HWiNFO value), or `ratio`
+#      (the Perfy / HWiNFO ratio is reported, no pass or fail: the two measure different things)
+#
+# Tolerances: 2 degC for temperatures, 5 % for power and fan or pump speeds (DEC-108, testing.md section 15).
+# HWiNFO column names are those of
+# HWiNFO 8.22 on this class of machine *(unverified until the first log: `--list-columns` prints the header, and
+# `--map <file>` takes an edited copy of this table)*. Board fan numbering (nct6687d-r.fanN) follows sensors.md
+# (CPU_FAN1, PUMP_SYS1, SYS_FAN1-6) *(unverified)*.
+CPU Tctl (Ryzen Master SDK)      | cpu.tctl          | cpu/pkg0          | rmsdk  | CPU (Tctl/Tdie) [°C]                                   | abs 2
+CPU Tctl (SMN through PawnIO)    | cpu.tctl          | cpu/pkg0          | pawnio | CPU (Tctl/Tdie) [°C]                                   | abs 2
+CCD 1 temperature                | cpu.temp.ccd      | cpu/pkg0/ccd0     | -      | CPU CCD1 (Tdie) [°C]                                   | abs 2
+CCD 2 temperature                | cpu.temp.ccd      | cpu/pkg0/ccd1     | -      | CPU CCD2 (Tdie) [°C]                                   | abs 2
+CPU PPT (Ryzen Master SDK)       | cpu.ppt           | cpu/pkg0          | rmsdk  | CPU PPT [W]                                            | rel 5
+CPU package power (RAPL)         | cpu.power.package | cpu/pkg0          | -      | CPU Package Power [W]                                  | ratio
+GPU edge temperature             | gpu.temp          | gpu/1002:7550     | adlx   | GPU Temperature [°C]                                   | abs 2
+GPU hotspot temperature          | gpu.temp.hotspot  | gpu/1002:7550     | adlx   | GPU Hot Spot Temperature [°C];GPU Hotspot Temperature [°C] | abs 2
+GPU memory temperature           | gpu.temp.memory   | gpu/1002:7550     | adlx   | GPU Memory Temperature [°C]                            | abs 2
+GPU board power                  | gpu.power.board   | gpu/1002:7550     | adlx   | Total Board Power (TBP) [W];GPU Total Board Power [W];GPU Power [W] | rel 5
+GPU fan speed                    | gpu.fan.speed     | gpu/1002:7550     | adlx   | GPU Fan [RPM]                                          | rel 5
+CPU fan (CPU_FAN1)               | board.fan.speed   | chip/nct6687d-r.fan0 | -   | CPU Fan [RPM];CPU [RPM]                                | rel 5
+Pump fan header (PUMP_SYS1)      | board.fan.speed   | chip/nct6687d-r.fan1 | -   | Pump Fan [RPM];Pump [RPM]@1                           | rel 5
+System fan 1 (SYS_FAN1)          | board.fan.speed   | chip/nct6687d-r.fan2 | -   | System Fan #1 [RPM]                                    | rel 5
+System fan 2 (SYS_FAN2)          | board.fan.speed   | chip/nct6687d-r.fan3 | -   | System Fan #2 [RPM]                                    | rel 5
+System fan 3 (SYS_FAN3)          | board.fan.speed   | chip/nct6687d-r.fan4 | -   | System Fan #3 [RPM]                                    | rel 5
+System fan 4 (SYS_FAN4)          | board.fan.speed   | chip/nct6687d-r.fan5 | -   | System Fan #4 [RPM]                                    | rel 5
+System fan 5 (SYS_FAN5)          | board.fan.speed   | chip/nct6687d-r.fan6 | -   | System Fan #5 [RPM]                                    | rel 5
+System fan 6 (SYS_FAN6)          | board.fan.speed   | chip/nct6687d-r.fan7 | -   | System Fan #6 [RPM]                                    | rel 5
+DIMM 1 temperature (SPD5118 0x50) | mem.dimm.temp    | chip/spd5118-50   | -      | SPD Hub Temperature [°C]@1                             | abs 2
+DIMM 2 temperature (SPD5118 0x51) | mem.dimm.temp    | chip/spd5118-51   | -      | SPD Hub Temperature [°C]@2                             | abs 2
+DIMM 3 temperature (SPD5118 0x52) | mem.dimm.temp    | chip/spd5118-52   | -      | SPD Hub Temperature [°C]@3                             | abs 2
+DIMM 4 temperature (SPD5118 0x53) | mem.dimm.temp    | chip/spd5118-53   | -      | SPD Hub Temperature [°C]@4                             | abs 2
+Coolant temperature (Kraken)     | cooler.temp.coolant | chip/kraken     | -      | Coolant Temperature [°C];Liquid Temperature [°C];Coolant [°C] | abs 2
+Pump speed (Kraken)              | cooler.pump.speed | chip/kraken       | -      | Pump Speed [RPM];Pump [RPM]@2;Pump [RPM]              | rel 5
+Radiator fan speed (Kraken)      | cooler.fan.speed  | chip/kraken       | -      | Fan Speed [RPM];Fan [RPM]                              | rel 5

@@ -1,0 +1,1309 @@
+//! The writer: the single owner of the write connection. It registers series in the catalogue, applies
+//! frames to the open block and commits a stage row (one stage blob) when the pending samples span the stage
+//! interval (5 s of tick time by default) or exceed a sample count, or when asked to flush. With
+//! `synchronous=FULL`, a committed stage row survives a process crash; the loss bound is therefore the stage
+//! interval. Stage rows are replayed in id order after a crash.
+//!
+//! Sealing (storage.md §6): when a group's tick enters a new UTC block, every earlier block of that group
+//! is sealed out of the open block in one transaction: the ticks and chunk rows, the group's sealed-until
+//! mark in `job_state`, and the deletion of the stage rows whose groups are all sealed past their last
+//! tick. A stage row that still holds unsealed ticks of another group stays; replay skips the ticks of
+//! each group before its sealed-until mark, so sealed samples are never restored twice. Ticks before a
+//! group's mark are refused from then on.
+//!
+//! Monotonic timestamps (storage.md §6, sensors.md §15): ticks are strictly increasing per group. After a
+//! backward clock step, every tick that is not after the group's last stored tick (or that lies before its
+//! sealed-until mark) is dropped until UTC passes it again, and one `TimeStep` event is written per group
+//! and step. A forward step leaves a gap. Events are committed with the next stage row.
+//!
+//! Disk full (storage.md §6): when a commit fails with SQLITE_FULL, nothing is lost: the samples stay in the
+//! open block (pending), sampling continues in memory, and commits are retried once per stage interval of
+//! tick time. While the disk is full, frames beyond a memory bound are dropped (a gap). The first commit
+//! that succeeds records a `DiskFull` event (from, until, dropped frames). A flush answers with an error
+//! while the disk is full, so nothing unwritten is acknowledged.
+//!
+//! Quarantine: at startup, a stage row that fails to decode or contradicts the catalogue is moved to the
+//! `quarantine` table with a `Quarantine` event, and replay continues with the other rows.
+//!
+//! Process data (M1b.20): [`Writer::accept_with_processes`] takes the process section of a frame's tick with
+//! the frame. Its rows are quantized ([`crate::procs`]), their instances interned ([`ProcCatalogue`]) and the
+//! tick's rows attached to the open block, so they are staged, replayed and sealed with their tick: stage
+//! rows carry them (stage format version 1) and a seal writes one `proc_block` row per group and block. The
+//! instance and image rows they need are written in the same transaction as the rows, and `last_ts` follows
+//! the committed rows. A section is dropped when its frame is, when it does not match the frame's group and
+//! tick, and while the disk is full once the pending rows reach half the stage-blob limit.
+//!
+//! Idle thinning (M1b.22, storage.md §5): a section whose keep hint (`ProcessSection::activity`) says IDLE is
+//! stored only on the 10 s UTC grid ([`procs::IDLE_GRID_US`]); ACTIVE and Unknown sections are stored every
+//! tick. The hint comes from the analytics idle gate, which the collector's online classifier runs on each
+//! second before the section reaches the writer (M6b); a host without it sends Unknown and every second is
+//! kept.
+
+use crate::catalogue::{self, CatalogueError, SeriesSpan};
+use crate::chunk::ChunkSample;
+use crate::db::DbError;
+use crate::event::{self, Event};
+use crate::failpoint;
+use crate::jobs::{self, JobError, JobPolicy, JobReport};
+use crate::labels::{self, EpisodeRow, SessionRow};
+use crate::open_block::{BlockError, OpenBlock, SeriesInfo, last_ticks};
+use crate::proc_catalogue::ProcCatalogue;
+use crate::procs::{self, ProcBlockError, ProcTick, ProcTicks};
+use crate::quarantine::{self, CorruptRow, Origin};
+use crate::seal::{self, SealError, block_span_us, block_start, encode_block_from, insert_block};
+use crate::stage::{self, StageError, encode_stage};
+use perfy_model::frame::{GroupFrame, GroupId, SampleFlags};
+use perfy_model::identity::{SeriesDesc, SeriesId};
+use perfy_model::process::ProcessSection;
+use perfy_model::time::Timestamp;
+use perfy_model::units::Resolution;
+use rusqlite::{Connection, TransactionBehavior};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+
+/// An analytics row waiting for the next stage commit.
+#[derive(Debug, Clone, PartialEq)]
+enum LabelRow {
+    Episode(EpisodeRow),
+    Session(SessionRow),
+}
+
+/// When the writer commits a stage row on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagePolicy {
+    /// Commit once the pending ticks span this many microseconds.
+    pub interval_us: i64,
+    /// Commit once this many samples are pending (about 64 KiB of stage blob at worst).
+    pub max_pending_samples: usize,
+    /// While the disk is full, frames are dropped once this many samples are pending (memory bound).
+    pub max_pending_while_full: usize,
+}
+
+impl Default for StagePolicy {
+    fn default() -> Self {
+        StagePolicy {
+            interval_us: 5_000_000,
+            max_pending_samples: 32_768,
+            max_pending_while_full: stage::MAX_SAMPLES / 2,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum WriterError {
+    Db(DbError),
+    Catalogue(CatalogueError),
+    Block(BlockError),
+    Stage(StageError),
+    Seal(SealError),
+    /// A frame or a stage row names a sample group that is not registered.
+    UnknownGroup(GroupId),
+    /// A commit failed with SQLITE_FULL; the samples are kept in memory.
+    DiskFull,
+    /// The daily job failed (its committed progress is kept; the next run resumes).
+    Job(JobError),
+    /// A continued vacuum pass failed (best effort: nothing else stops).
+    Vacuum(String),
+    /// A pass of the blob rewrite failed (R2-F02; best effort: the rewrite stops until the next start).
+    Rewrite(String),
+    /// The relabel of a block failed (RELABEL; nothing of the block was written).
+    Relabel(String),
+    /// Process rows that cannot be encoded.
+    Procs(ProcBlockError),
+}
+
+impl fmt::Display for WriterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WriterError::Db(e) => write!(f, "{e}"),
+            WriterError::Catalogue(e) => write!(f, "{e}"),
+            WriterError::Block(e) => write!(f, "{e}"),
+            WriterError::Stage(e) => write!(f, "{e}"),
+            WriterError::Seal(e) => write!(f, "{e}"),
+            WriterError::UnknownGroup(g) => write!(f, "sample group {} is not registered", g.0),
+            WriterError::DiskFull => {
+                f.write_str("the database is full; samples are kept in memory until space returns")
+            }
+            WriterError::Job(e) => write!(f, "daily job: {e}"),
+            WriterError::Vacuum(e) => write!(f, "vacuum: {e}"),
+            WriterError::Rewrite(e) => write!(f, "blob rewrite: {e}"),
+            WriterError::Relabel(e) => write!(f, "relabel: {e}"),
+            WriterError::Procs(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for WriterError {}
+
+impl From<rusqlite::Error> for WriterError {
+    fn from(e: rusqlite::Error) -> Self {
+        WriterError::Db(DbError::Sqlite(e))
+    }
+}
+
+impl From<CatalogueError> for WriterError {
+    fn from(e: CatalogueError) -> Self {
+        WriterError::Catalogue(e)
+    }
+}
+
+impl From<BlockError> for WriterError {
+    fn from(e: BlockError) -> Self {
+        WriterError::Block(e)
+    }
+}
+
+impl From<StageError> for WriterError {
+    fn from(e: StageError) -> Self {
+        WriterError::Stage(e)
+    }
+}
+
+impl From<SealError> for WriterError {
+    fn from(e: SealError) -> Self {
+        WriterError::Seal(e)
+    }
+}
+
+impl From<ProcBlockError> for WriterError {
+    fn from(e: ProcBlockError) -> Self {
+        WriterError::Procs(e)
+    }
+}
+
+/// Counters of the process sections the writer received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProcStats {
+    /// Sections whose rows are in the open block (or committed).
+    pub sections: u64,
+    /// Rows of those sections.
+    pub rows: u64,
+    /// Sections dropped: their frame was refused, they did not match the frame's group and tick, or the
+    /// disk was full and the pending rows reached their bound.
+    pub dropped_sections: u64,
+    /// Rows left out because their PID does not fit the store's range (folded into "other").
+    pub unstored_rows: u64,
+    /// IDLE sections not stored because their tick is off the 10 s grid.
+    pub thinned_sections: u64,
+}
+
+impl WriterError {
+    /// SQLITE_FULL becomes [`WriterError::DiskFull`]; other errors are kept.
+    fn classify(self) -> WriterError {
+        match self {
+            WriterError::Db(DbError::Sqlite(rusqlite::Error::SqliteFailure(e, _)))
+                if e.code == rusqlite::ErrorCode::DiskFull =>
+            {
+                WriterError::DiskFull
+            }
+            other => other,
+        }
+    }
+}
+
+/// A disk-full episode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskFullState {
+    /// The latest tick when the first commit failed.
+    pub since: Timestamp,
+    /// Frames dropped because the memory bound was reached.
+    pub dropped_frames: u64,
+    /// The next commit attempt waits for a tick at or after this.
+    retry_at: Timestamp,
+}
+
+/// What the writer knows about a sample group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GroupMeta {
+    span_us: i64,
+    /// Every tick before this is sealed.
+    sealed_until: Option<Timestamp>,
+}
+
+pub struct Writer {
+    conn: Connection,
+    block: OpenBlock,
+    policy: StagePolicy,
+    groups: BTreeMap<GroupId, GroupMeta>,
+    /// Committed stage rows: row id, then the last tick of each group the row holds.
+    stage_rows: BTreeMap<i64, Vec<(GroupId, Timestamp)>>,
+    /// Frames refused because their tick was not after the group's last stored tick.
+    refused: u64,
+    /// Groups refusing ticks since a backward clock step (one event per group and step).
+    stepping: BTreeSet<GroupId>,
+    /// Events committed with the next stage row.
+    pending_events: Vec<Event>,
+    /// Episodes and sessions of the online classifier, committed with the next stage row.
+    pending_labels: Vec<LabelRow>,
+    disk_full: Option<DiskFullState>,
+    /// The last daily job's vacuum stopped at its page budget or was skipped on a full disk: maintenance
+    /// passes continue it ([`Writer::continue_vacuum`]).
+    vacuum_pending: bool,
+    /// Where the rewrite of older blobs stands (R2-F02), while the store may hold blobs older than this build
+    /// writes: maintenance passes continue it ([`Writer::continue_rewrite`]).
+    rewrite: Option<crate::migrate::Cursor>,
+    /// Blocks sealed since the writer was opened.
+    sealed: u64,
+    /// Stage rows committed since the writer was opened.
+    stage_commits: u64,
+    /// The committed span of each series (`series.first_ts` and `last_ts`).
+    spans: HashMap<SeriesId, SeriesSpan>,
+    /// Process instances and images.
+    procs: ProcCatalogue,
+    proc_stats: ProcStats,
+    /// The keys of the stored inventory snapshots, read once (R18-F01).
+    inventory_keys: crate::inventory::KeysSeen,
+}
+
+impl Writer {
+    /// Takes ownership of the write connection (opened with [`crate::db::open`]).
+    pub fn new(conn: Connection, policy: StagePolicy) -> Writer {
+        Writer {
+            conn,
+            block: OpenBlock::new(),
+            policy,
+            groups: BTreeMap::new(),
+            stage_rows: BTreeMap::new(),
+            refused: 0,
+            stepping: BTreeSet::new(),
+            pending_events: Vec::new(),
+            pending_labels: Vec::new(),
+            disk_full: None,
+            vacuum_pending: false,
+            rewrite: None,
+            sealed: 0,
+            stage_commits: 0,
+            spans: HashMap::new(),
+            procs: ProcCatalogue::new(),
+            proc_stats: ProcStats::default(),
+            inventory_keys: crate::inventory::KeysSeen::new(),
+        }
+    }
+
+    pub fn register_group(
+        &mut self,
+        id: GroupId,
+        name: &str,
+        period_us: i64,
+    ) -> Result<(), WriterError> {
+        catalogue::register_group(&self.conn, id, name, period_us)?;
+        self.load_group(id, period_us)
+    }
+
+    fn load_group(&mut self, id: GroupId, period_us: i64) -> Result<(), WriterError> {
+        let sealed_until = seal::sealed_until(&self.conn, id)?;
+        self.groups.insert(
+            id,
+            GroupMeta {
+                span_us: block_span_us(period_us),
+                sealed_until,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn register_series(
+        &mut self,
+        desc: &SeriesDesc,
+        group: GroupId,
+        now: Timestamp,
+    ) -> Result<SeriesId, WriterError> {
+        let id = catalogue::register_series(&self.conn, desc, group, now)?;
+        if !self.spans.contains_key(&id) {
+            let span = catalogue::series_span(&self.conn, id)?;
+            self.spans.insert(id, span);
+        }
+        self.block.register(
+            id,
+            SeriesInfo {
+                group,
+                resolution: desc.resolution,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Applies one frame; seals the group's earlier blocks when the frame starts a new block, and commits
+    /// a stage row if the policy says so. Returns `Ok(false)` if the frame was dropped: its tick was not
+    /// after the group's last tick, or lies in a sealed block (a backward clock step).
+    pub fn accept(&mut self, frame: &GroupFrame) -> Result<bool, WriterError> {
+        self.accept_with_processes(frame, None)
+    }
+
+    /// Applies one frame with the process section of its tick (see [`Writer::accept`]). The section is
+    /// dropped and counted when the frame is dropped or when it names another group or tick.
+    pub fn accept_with_processes(
+        &mut self,
+        frame: &GroupFrame,
+        section: Option<&ProcessSection>,
+    ) -> Result<bool, WriterError> {
+        let mut section = section;
+        if section.is_some_and(|s| s.group != frame.group || s.tick != frame.tick) {
+            self.proc_stats.dropped_sections += 1;
+            section = None;
+        }
+        if section.is_some_and(|s| !procs::keeps(s.activity, s.tick)) {
+            self.proc_stats.thinned_sections += 1;
+            section = None;
+        }
+        let accepted = self.accept_inner(frame, section)?;
+        if !accepted && section.is_some() {
+            self.proc_stats.dropped_sections += 1;
+        }
+        Ok(accepted)
+    }
+
+    /// The stored form of a section: rows bounded, instances interned, values quantized.
+    fn proc_tick(&mut self, section: &ProcessSection) -> Result<ProcTick, WriterError> {
+        let mut data = section.data.clone();
+        data.bound();
+        let mut rows = Vec::with_capacity(data.rows.len());
+        let mut other = data.other;
+        let mut foreground = None;
+        for row in &data.rows {
+            match self.procs.intern(&self.conn, row, section.tick)? {
+                Some(id) => {
+                    if data.foreground == Some(row.key()) {
+                        foreground = Some(id);
+                    }
+                    rows.push(procs::quantize_row(row, id));
+                }
+                None => {
+                    other.absorb(row);
+                    self.proc_stats.unstored_rows += 1;
+                }
+            }
+        }
+        rows.sort_by_key(|r| r.instance);
+        Ok(ProcTick {
+            tick: section.tick,
+            other: procs::quantize_other(&other),
+            rows,
+            foreground,
+        })
+    }
+
+    fn accept_inner(
+        &mut self,
+        frame: &GroupFrame,
+        mut section: Option<&ProcessSection>,
+    ) -> Result<bool, WriterError> {
+        let meta = *self
+            .groups
+            .get(&frame.group)
+            .ok_or(WriterError::UnknownGroup(frame.group))?;
+        let last = self.block.tick_range(frame.group).map(|(_, last)| last);
+        let in_sealed = meta.sealed_until.is_some_and(|s| frame.tick < s);
+        let not_after_last = last.is_some_and(|l| frame.tick <= l);
+        if in_sealed || not_after_last {
+            self.refused += 1;
+            if self.stepping.insert(frame.group) {
+                // The stored timeline continues from the last tick (or from the sealed-until mark
+                // when the open block holds none of the group's ticks).
+                let reference = last.or(meta.sealed_until).unwrap_or(frame.tick);
+                self.pending_events.push(Event::TimeStep {
+                    ts: reference,
+                    group: Some(frame.group),
+                    delta_us: frame.tick.micros().saturating_sub(reference.micros()),
+                });
+            }
+            return Ok(false);
+        }
+        self.stepping.remove(&frame.group);
+        if self.disk_full.is_some_and(|f| frame.tick >= f.retry_at) {
+            // Retry the commits once per stage interval: seal what is complete, then stage.
+            self.tolerate_full(Writer::seal_completed)?;
+            self.tolerate_full(Writer::stage)?;
+        }
+        if let Some(full) = &mut self.disk_full {
+            let samples = self.block.pending_samples() + frame.samples.len().max(1);
+            if samples > self.policy.max_pending_while_full
+                || self.block.pending_ticks(frame.group) >= stage::MAX_TICKS
+            {
+                full.dropped_frames += 1;
+                return Ok(false);
+            }
+            if section.is_some() && self.block.pending_proc_rows() >= stage::MAX_PROC_ROWS / 2 {
+                self.proc_stats.dropped_sections += 1;
+                section = None;
+            }
+        }
+        let procs = section.map(|s| self.proc_tick(s)).transpose()?;
+        if !self.block.push(frame)? {
+            return Ok(false);
+        }
+        if let Some(p) = procs {
+            self.proc_stats.rows += p.rows.len() as u64;
+            self.proc_stats.sections += 1;
+            self.block.attach_procs(frame.group, p)?;
+        }
+        if self.disk_full.is_some() {
+            return Ok(true);
+        }
+        let current = block_start(frame.tick, meta.span_us);
+        if self
+            .block
+            .tick_range(frame.group)
+            .is_some_and(|(first, _)| first < current)
+        {
+            self.tolerate_full(|w| w.seal_group(frame.group, current))?;
+        }
+        let due = self.block.pending_span().is_some_and(|(first, last)| {
+            last.micros().saturating_sub(first.micros()) >= self.policy.interval_us
+        }) || self.block.pending_samples() >= self.policy.max_pending_samples;
+        if due {
+            self.tolerate_full(Writer::stage)?;
+        }
+        Ok(true)
+    }
+
+    /// Runs a commit; SQLITE_FULL is not an error here (the samples stay in memory).
+    fn tolerate_full<T>(
+        &mut self,
+        commit: impl FnOnce(&mut Writer) -> Result<T, WriterError>,
+    ) -> Result<(), WriterError> {
+        match commit(self) {
+            Ok(_) | Err(WriterError::DiskFull) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Notes a commit that failed with SQLITE_FULL.
+    fn note_disk_full(&mut self) {
+        let latest = self
+            .block
+            .group_ids()
+            .into_iter()
+            .filter_map(|g| self.block.tick_range(g).map(|(_, last)| last))
+            .max()
+            .unwrap_or(Timestamp::from_micros(0));
+        let retry_at =
+            Timestamp::from_micros(latest.micros().saturating_add(self.policy.interval_us));
+        match &mut self.disk_full {
+            Some(full) => full.retry_at = retry_at,
+            None => {
+                self.disk_full = Some(DiskFullState {
+                    since: latest,
+                    dropped_frames: 0,
+                    retry_at,
+                })
+            }
+        }
+    }
+
+    /// The current disk-full episode, if commits are failing with SQLITE_FULL.
+    pub fn disk_full(&self) -> Option<DiskFullState> {
+        self.disk_full
+    }
+
+    /// Frames dropped since the writer started: ticks not after the group's last tick, or in a sealed
+    /// block. Frames dropped while the disk is full are counted in [`Writer::disk_full`].
+    pub fn dropped_frames(&self) -> u64 {
+        self.block.dropped() + self.refused
+    }
+
+    /// Counters of the process sections received since the writer was opened.
+    pub fn proc_stats(&self) -> ProcStats {
+        self.proc_stats
+    }
+
+    /// Counts a process section that never met its frame.
+    pub fn count_dropped_section(&mut self) {
+        self.proc_stats.dropped_sections += 1;
+    }
+
+    /// Blocks sealed since the writer was opened: on a new block's first tick, by [`Writer::seal_due`],
+    /// by the daily job and at resume.
+    pub fn sealed_blocks(&self) -> u64 {
+        self.sealed
+    }
+
+    /// Stage rows committed since the writer was opened (by the stage policy, a flush or a shutdown).
+    pub fn stage_commits(&self) -> u64 {
+        self.stage_commits
+    }
+
+    /// Records a wall-clock step reported by the runtime (TIMECHANGE or the step detector): `delta_us`
+    /// is the step, `at` the UTC time after it. Committed with the next stage row.
+    pub fn time_step(&mut self, at: Timestamp, delta_us: i64) {
+        self.pending_events.push(Event::TimeStep {
+            ts: at,
+            group: None,
+            delta_us,
+        });
+    }
+
+    /// Records a lifecycle event of the collector (Suspend, Resume; storage.md §5 gap labels), committed with
+    /// the next stage row or flush.
+    pub fn record(&mut self, event: Event) {
+        self.pending_events.push(event);
+    }
+
+    /// Queues a limiter episode, committed with the next stage row or flush. Returns false (and keeps
+    /// nothing) for a row that cannot be stored ([`EpisodeRow::valid`]).
+    pub fn record_episode(&mut self, episode: EpisodeRow) -> bool {
+        let ok = episode.valid();
+        if ok {
+            self.pending_labels.push(LabelRow::Episode(episode));
+        }
+        ok
+    }
+
+    /// Queues a workload session, committed with the next stage row or flush ([`SessionRow::valid`]).
+    pub fn record_session(&mut self, session: SessionRow) -> bool {
+        let ok = session.valid();
+        if ok {
+            self.pending_labels.push(LabelRow::Session(session));
+        }
+        ok
+    }
+
+    /// Commits everything pending (samples as one stage row, and the pending events) in one transaction;
+    /// returns the number of samples written (0: no samples were pending, no row). Fails with
+    /// [`WriterError::DiskFull`] while the database is full; the samples then stay pending.
+    pub fn stage(&mut self) -> Result<usize, WriterError> {
+        let result = self.stage_inner().map_err(WriterError::classify);
+        if matches!(result, Err(WriterError::DiskFull)) {
+            self.note_disk_full();
+        }
+        result
+    }
+
+    fn stage_inner(&mut self) -> Result<usize, WriterError> {
+        let span = self.block.pending_span();
+        if span.is_none()
+            && self.pending_events.is_empty()
+            && self.pending_labels.is_empty()
+            && self.disk_full.is_none()
+        {
+            return Ok(0);
+        }
+        let groups = self.block.pending();
+        let samples = self.block.pending_samples();
+        let spans = self.grown_spans(groups.iter().flat_map(|g| {
+            g.series
+                .iter()
+                .map(|s| (s.id, column_span(&g.ticks, &s.samples)))
+        }));
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        catalogue::extend_spans(&tx, &spans)?;
+        let instances = self
+            .procs
+            .write(&tx, groups.iter().flat_map(|g| g.procs.iter()))?;
+        let mut row = None;
+        if let Some((t0, t1)) = span {
+            let blob = encode_stage(&groups)?;
+            tx.execute(
+                "INSERT INTO stage (t0, t1, data) VALUES (?1, ?2, ?3)",
+                (t0.micros(), t1.micros(), blob),
+            )?;
+            row = Some(tx.last_insert_rowid());
+        }
+        for e in &self.pending_events {
+            event::insert(&tx, e)?;
+        }
+        for row in &self.pending_labels {
+            match row {
+                LabelRow::Episode(e) => labels::insert_episode(&tx, e)?,
+                LabelRow::Session(s) => labels::insert_session(&tx, s)?,
+            }
+        }
+        if let Some(full) = self.disk_full {
+            let until = span.map_or(full.since, |(_, t1)| t1);
+            event::insert(
+                &tx,
+                &Event::DiskFull {
+                    ts: full.since,
+                    until,
+                    dropped_frames: full.dropped_frames,
+                },
+            )?;
+        }
+        failpoint::hit(failpoint::STAGE_BEFORE_COMMIT);
+        tx.commit()?;
+        failpoint::hit(failpoint::STAGE_AFTER_COMMIT);
+        self.procs.committed(instances);
+        self.spans.extend(spans);
+        self.pending_events.clear();
+        self.pending_labels.clear();
+        self.disk_full = None;
+        if let Some(id) = row {
+            self.stage_rows.insert(id, last_ticks(&groups));
+            self.block.mark_staged();
+            self.stage_commits = self.stage_commits.saturating_add(1);
+            Ok(samples)
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Seals every block of `group` that ends at or before `limit` (a block boundary): one transaction
+    /// inserts the rows, raises the sealed-until mark to `limit` and deletes the stage rows that no longer
+    /// hold an unsealed tick. Returns the number of blocks sealed.
+    ///
+    /// BC-2500: the seal stores ticks that may not be staged yet, while the events and labels queued with them commit
+    /// only with a stage row; so when something is to be sealed and such rows are pending, everything pending is
+    /// staged first (one more commit), and no tick is ever stored without the rows queued with it.
+    fn seal_group(&mut self, group: GroupId, limit: Timestamp) -> Result<usize, WriterError> {
+        let to_seal = self
+            .block
+            .group(group)
+            .is_some_and(|(ticks, _)| ticks.first().is_some_and(|t| *t < limit));
+        if to_seal && !(self.pending_labels.is_empty() && self.pending_events.is_empty()) {
+            self.stage()?;
+        }
+        let result = self.seal_inner(group, limit).map_err(WriterError::classify);
+        if matches!(result, Err(WriterError::DiskFull)) {
+            self.note_disk_full();
+        }
+        result
+    }
+
+    fn seal_inner(&mut self, group: GroupId, limit: Timestamp) -> Result<usize, WriterError> {
+        let meta = *self
+            .groups
+            .get(&group)
+            .ok_or(WriterError::UnknownGroup(group))?;
+        let Some((ticks, columns)) = self.block.group(group) else {
+            return Ok(0);
+        };
+        let n = ticks.partition_point(|t| *t < limit);
+        if n == 0 {
+            return Ok(0);
+        }
+        let spans = self.grown_spans(columns.iter().map(|(id, column)| {
+            let span = column
+                .set_bounds(n)
+                .and_then(|(first, last)| Some((*ticks.get(first)?, *ticks.get(last)?)));
+            (*id, span)
+        }));
+        // The sealed ticks' process rows stay packed: the encoder and the catalogue walk them (V5).
+        let mut proc_spans = crate::proc_catalogue::Spans::new();
+        if let Some(sealed) = self
+            .block
+            .proc_range(group, Timestamp::from_micros(i64::MIN), limit)
+        {
+            sealed.visit(&mut |t| crate::proc_catalogue::add_spans(&mut proc_spans, t))?;
+        }
+        let mut blocks = Vec::new();
+        let mut proc_blocks = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let start = block_start(ticks[i], meta.span_us);
+            let end = start.micros().saturating_add(meta.span_us);
+            let j = i + ticks[i..n].partition_point(|t| t.micros() < end);
+            // One column decoded at a time (V5).
+            let slices = columns
+                .iter()
+                .map(|(id, column)| (*id, column.range_vec(i, j)));
+            blocks.push(encode_block_from(group, start, &ticks[i..j], slices)?);
+            let to = Timestamp::from_micros(end).min(limit);
+            if let Some(in_block) = self.block.proc_range(group, start, to) {
+                let (mut tick_count, mut row_count) = (0, 0);
+                in_block.visit(&mut |t| {
+                    tick_count += 1;
+                    row_count += t.rows.len();
+                })?;
+                if tick_count > 0 {
+                    proc_blocks.push(seal::SealedProcs {
+                        group,
+                        block_start: start,
+                        tick_count,
+                        row_count,
+                        blob: procs::encode_proc_block_from(&in_block)?,
+                    });
+                }
+            }
+            i = j;
+        }
+        let covered: Vec<i64> = self
+            .stage_rows
+            .iter()
+            .filter(|(_, row)| {
+                row.iter().all(|(g, last)| {
+                    let until = if *g == group {
+                        Some(limit)
+                    } else {
+                        self.groups.get(g).and_then(|m| m.sealed_until)
+                    };
+                    until.is_some_and(|u| *last < u)
+                })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        for b in &blocks {
+            insert_block(&tx, b)?;
+        }
+        let instances = self.procs.write_spans(&tx, &proc_spans)?;
+        for p in &proc_blocks {
+            seal::insert_procs(&tx, p)?;
+        }
+        catalogue::extend_spans(&tx, &spans)?;
+        seal::set_sealed_until(&tx, group, limit)?;
+        failpoint::hit(failpoint::SEAL_BEFORE_DELETE);
+        {
+            let mut delete = tx.prepare("DELETE FROM stage WHERE id = ?1")?;
+            for id in &covered {
+                delete.execute([id])?;
+            }
+        }
+        tx.commit()?;
+        failpoint::hit(failpoint::SEAL_AFTER_COMMIT);
+        self.procs.committed(instances);
+        self.sealed += blocks.len() as u64;
+        self.spans.extend(spans);
+        self.block.take_front(group, n);
+        let oldest = self
+            .block
+            .group_ids()
+            .into_iter()
+            .filter_map(|g| self.block.first_proc_tick(g))
+            .min();
+        self.procs.evict(oldest);
+        if let Some(m) = self.groups.get_mut(&group) {
+            m.sealed_until = Some(m.sealed_until.map_or(limit, |s| s.max(limit)));
+        }
+        for id in covered {
+            self.stage_rows.remove(&id);
+        }
+        Ok(blocks.len())
+    }
+
+    /// Seals, for every group, the blocks that ended at or before `now` (startup after a long stop, or a
+    /// group that stopped producing frames). Returns the number of blocks sealed.
+    pub fn seal_due(&mut self, now: Timestamp) -> Result<usize, WriterError> {
+        let mut sealed = 0;
+        for group in self.block.group_ids() {
+            let meta = *self
+                .groups
+                .get(&group)
+                .ok_or(WriterError::UnknownGroup(group))?;
+            sealed += self.seal_group(group, block_start(now, meta.span_us))?;
+        }
+        Ok(sealed)
+    }
+
+    /// Seals the blocks that end before each group's last tick (a block whose seal did not commit before
+    /// a crash).
+    fn seal_completed(&mut self) -> Result<usize, WriterError> {
+        let mut sealed = 0;
+        for group in self.block.group_ids() {
+            let meta = *self
+                .groups
+                .get(&group)
+                .ok_or(WriterError::UnknownGroup(group))?;
+            if let Some((_, last)) = self.block.tick_range(group) {
+                sealed += self.seal_group(group, block_start(last, meta.span_us))?;
+            }
+        }
+        Ok(sealed)
+    }
+
+    /// Opens the writer on an existing database after a restart or a crash: every catalogued group and
+    /// series is registered, the stage rows are replayed into the open block in id order (skipping the
+    /// ticks each group has already sealed), and blocks that were complete but not yet sealed are sealed.
+    /// The open block then holds every committed sample that is not sealed, exactly once.
+    pub fn resume(conn: Connection, policy: StagePolicy) -> Result<Writer, WriterError> {
+        // A new epoch before anything else: a reader's shared open block built under an earlier writer is
+        // not reused (R8-F02).
+        bump_epoch(&conn)?;
+        let mut w = Writer::new(conn, policy);
+        for group in catalogue::load_groups(&w.conn)? {
+            w.load_group(group.id, group.period_us)?;
+        }
+        for entry in catalogue::load(&w.conn)? {
+            w.spans.insert(
+                entry.id,
+                SeriesSpan {
+                    first: entry.first_ts,
+                    last: entry.last_ts,
+                },
+            );
+            let resolution = Resolution::new(entry.scale).ok_or(WriterError::Db(
+                DbError::SettingNotApplied("series scale must be positive"),
+            ))?;
+            w.block.register(
+                entry.id,
+                SeriesInfo {
+                    group: entry.group,
+                    resolution,
+                },
+            );
+        }
+        let rows: Vec<(i64, i64, Vec<u8>)> = {
+            let mut statement = w
+                .conn
+                .prepare("SELECT id, t0, data FROM stage ORDER BY id")?;
+            statement
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        for (id, t0, blob) in rows {
+            let groups = &w.groups;
+            match w
+                .block
+                .replay_stage_row(&blob, |g| groups.get(&g).map(|m| m.sealed_until))
+            {
+                Ok(last) => {
+                    w.stage_rows.insert(id, last);
+                }
+                Err(reason) => {
+                    let row = CorruptRow {
+                        origin: Origin::Stage,
+                        id,
+                        ts: Timestamp::from_micros(t0),
+                        reason,
+                    };
+                    quarantine::move_row(&w.conn, &row)?;
+                }
+            }
+        }
+        w.seal_completed()?;
+        // R2-F02: a store migrated at start keeps its older blobs (every version decodes); maintenance passes
+        // rewrite them, unless the mark says this build's versions are reached.
+        if crate::migrate::rewrite_needed(&w.conn)? {
+            // Freeze review I2: from the position of the last committed batch, not from the first row.
+            w.rewrite = Some(crate::migrate::saved_cursor(&w.conn)?);
+        }
+        // Track S follow-up 6: a vacuum the last daily job left unfinished (stopped at its budget, skipped on a
+        // full disk, or failed) is continued after a restart too: its mark is set only once the free list is
+        // empty, so it is older than the daily mark. `continue_vacuum` checks again whether it is due.
+        w.vacuum_pending = match crate::jobs::mark(&w.conn, crate::jobs::DAILY_KEY)? {
+            Some(daily) => crate::jobs::mark(&w.conn, crate::compact::VACUUM_KEY)?
+                .is_none_or(|vacuum| vacuum < daily),
+            None => false,
+        };
+        Ok(w)
+    }
+
+    /// Moves rows that a reader found corrupt (sealed ticks or chunks) to the quarantine table; returns
+    /// how many were moved (rows already moved are skipped).
+    pub fn quarantine(&mut self, rows: &[CorruptRow]) -> Result<usize, WriterError> {
+        let mut moved = 0;
+        for row in rows {
+            if quarantine::move_row(&self.conn, row)?.is_some() {
+                moved += 1;
+            }
+        }
+        Ok(moved)
+    }
+
+    /// The daily job (storage.md §10): seals every block that ended before the block of `now`, so the
+    /// completed days are final, then runs rollups and retention ([`jobs::run_daily`]) and moves the
+    /// corrupt rows the rollups met to quarantine.
+    pub fn run_daily(
+        &mut self,
+        now: Timestamp,
+        policy: &JobPolicy,
+    ) -> Result<JobReport, WriterError> {
+        // Commit the pending rows first (their instances get their latest `last_ts`); retention keeps the
+        // instances the open block still names in any case (a commit that failed on a full disk).
+        self.tolerate_full(Writer::stage)?;
+        self.seal_due(now)?;
+        let mut keep: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+        for g in self.block.group_ids() {
+            self.block
+                .for_each_proc(g, |t| keep.extend(t.rows.iter().map(|r| r.instance)))
+                .map_err(|e| WriterError::Procs(ProcBlockError::Decode(e)))?;
+        }
+        let report =
+            jobs::run_daily_keeping(&self.conn, now, policy, &keep, self.disk_full.is_some())
+                .map_err(WriterError::Job)?;
+        self.vacuum_pending = report.vacuum_pending;
+        self.quarantine(&report.corrupt)?;
+        // Retention may have deleted instances: look the committed ones up again from now on.
+        self.procs.forget_committed();
+        Ok(report)
+    }
+
+    /// Continues the vacuum of the last daily job if it stopped at its page budget or was skipped on a full
+    /// disk (T4-F05): one more pass of at most `policy.vacuum_budget_pages` pages, not while the disk is
+    /// full. Returns the pages released; an error ends the continuation (the next night retries).
+    pub fn continue_vacuum(
+        &mut self,
+        now: Timestamp,
+        policy: &JobPolicy,
+    ) -> Result<u64, WriterError> {
+        if !self.vacuum_pending || self.disk_full.is_some() {
+            return Ok(0);
+        }
+        let mut report = JobReport::default();
+        jobs::vacuum(&self.conn, now, policy, &mut report);
+        self.vacuum_pending = report.vacuum_pending;
+        match report.vacuum_error {
+            Some(e) => Err(WriterError::Vacuum(e)),
+            None => Ok(report.vacuumed_pages),
+        }
+    }
+
+    /// Continues the rewrite of blobs older than this build writes (R2-F02): one pass within `budget`, not
+    /// while the disk is full. Returns what the pass did; the rewrite ends when every table is done, or at its
+    /// first error (best effort: the next writer start begins it again).
+    pub fn continue_rewrite(
+        &mut self,
+        budget: crate::migrate::Budget,
+    ) -> Result<crate::migrate::Report, WriterError> {
+        let mut report = crate::migrate::Report::default();
+        let Some(mut cursor) = self.rewrite else {
+            return Ok(report);
+        };
+        if self.disk_full.is_some() {
+            return Ok(report);
+        }
+        match crate::migrate::rewrite_pass(&self.conn, &mut cursor, budget, &mut report) {
+            Ok(done) => {
+                self.rewrite = (!done).then_some(cursor);
+                Ok(report)
+            }
+            Err(e) => {
+                self.rewrite = None;
+                Err(WriterError::Rewrite(e.to_string()))
+            }
+        }
+    }
+
+    /// Applies the relabel of one sealed block of the label group (RELABEL, DEC-153; [`crate::relabel::apply`]):
+    /// its label chunks, the spans of their series, its older episodes and sessions and the day's rollups, in one
+    /// transaction. Not while the disk is full (the block stays pending).
+    pub fn relabel_block(
+        &mut self,
+        rewrite: &crate::relabel::Rewrite,
+    ) -> Result<crate::relabel::Applied, WriterError> {
+        if self.disk_full.is_some() {
+            return Err(WriterError::DiskFull);
+        }
+        let spans = self.grown_spans(rewrite.chunks.iter().map(|(id, _, span)| (*id, *span)));
+        match crate::relabel::apply(&self.conn, rewrite, &spans) {
+            Ok(applied) => {
+                if matches!(applied, crate::relabel::Applied::Done { .. }) {
+                    self.spans.extend(spans);
+                }
+                Ok(applied)
+            }
+            Err(e) if e.is_disk_full() => Err(WriterError::DiskFull),
+            Err(e) => Err(WriterError::Relabel(e.to_string())),
+        }
+    }
+
+    /// True while blobs older than this build's may wait for the rewrite of the next maintenance passes.
+    pub fn rewrite_pending(&self) -> bool {
+        self.rewrite.is_some()
+    }
+
+    /// True while a vacuum stopped at its budget waits for the next maintenance pass.
+    pub fn vacuum_pending(&self) -> bool {
+        self.vacuum_pending
+    }
+
+    /// The spans of `columns` merged into the known spans, for the series whose span grows (the rows to
+    /// update with the next commit).
+    fn grown_spans(
+        &self,
+        columns: impl Iterator<Item = (SeriesId, Option<(Timestamp, Timestamp)>)>,
+    ) -> Vec<(SeriesId, SeriesSpan)> {
+        columns
+            .filter_map(|(id, span)| {
+                let (first, last) = span?;
+                let known = self.spans.get(&id).copied().unwrap_or_default();
+                let grown = known.cover(first, last);
+                (grown != known).then_some((id, grown))
+            })
+            .collect()
+    }
+
+    /// The committed span of a series (`series.first_ts` and `last_ts`).
+    pub fn series_span(&self, id: SeriesId) -> SeriesSpan {
+        self.spans.get(&id).copied().unwrap_or_default()
+    }
+
+    pub fn block(&self) -> &OpenBlock {
+        &self.block
+    }
+
+    /// Test seam: the open block, to corrupt it in place.
+    #[cfg(test)]
+    pub(crate) fn block_mut(&mut self) -> &mut OpenBlock {
+        &mut self.block
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Stores an inventory snapshot if its facts changed, with its change events, in a transaction of its
+    /// own ([`crate::inventory::record_with`]; the stored keys are read once per writer, R18-F01).
+    pub fn record_inventory(
+        &mut self,
+        snapshot: &perfy_model::inventory::Snapshot,
+    ) -> Result<crate::inventory::Recorded, WriterError> {
+        crate::inventory::record_with(&mut self.conn, snapshot, &mut self.inventory_keys)
+            .map_err(|e| WriterError::from(e).classify())
+    }
+
+    /// Stores the facts of some families read again onto the latest stored snapshot, with its change events, in a
+    /// transaction of its own ([`crate::inventory::record_families_with`], N3L-F05).
+    pub fn record_inventory_families(
+        &mut self,
+        reading: &crate::inventory::FamiliesReading,
+    ) -> Result<crate::inventory::Recorded, WriterError> {
+        crate::inventory::record_families_with(&mut self.conn, reading, &mut self.inventory_keys)
+            .map_err(|e| WriterError::from(e).classify())
+    }
+}
+
+/// A sample that is invalid and unflagged: the series had no sample at that tick.
+/// The `job_state` name of the writer epoch (R8-F02): a counter (not a timestamp) that every writer start
+/// ([`Writer::resume`]) and every quarantined stage row increments, in the transaction that changes the stage
+/// rows outside the seal. The readers' shared open block ([`crate::shared_open`]) is reused only within one
+/// epoch: stage rows keep their identity only while one writer deletes them, and only through the seal.
+pub const EPOCH_KEY: &str = "writer/epoch";
+
+/// Increments the writer epoch ([`EPOCH_KEY`]); call it inside the transaction that changes the stage rows.
+pub(crate) fn bump_epoch(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO job_state (name, done_until) VALUES (?1, 1) \
+         ON CONFLICT (name) DO UPDATE SET done_until = done_until + 1",
+        [EPOCH_KEY],
+    )?;
+    Ok(())
+}
+
+/// The writer epoch ([`EPOCH_KEY`]; `None`: no writer of this build has started on the database).
+pub fn epoch(conn: &Connection) -> rusqlite::Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT done_until FROM job_state WHERE name = ?1",
+        [EPOCH_KEY],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+const UNSET: ChunkSample = ChunkSample {
+    value: None,
+    flags: SampleFlags::NONE,
+};
+
+/// The first and the last tick at which a column holds a sample that is valid or flagged.
+fn column_span(ticks: &[Timestamp], column: &[ChunkSample]) -> Option<(Timestamp, Timestamp)> {
+    let first = column.iter().position(|s| *s != UNSET)?;
+    let last = column.iter().rposition(|s| *s != UNSET)?;
+    Some((*ticks.get(first)?, *ticks.get(last)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{Access, open};
+    use crate::stage::decode_stage;
+    use perfy_model::frame::{Sample, SampleFlags};
+    use perfy_model::identity::{EntityKey, MetricName, SeriesKey, SeriesKind, SourceName};
+    use perfy_model::units::{Resolution, Unit};
+    use perfy_testkit::TestDir;
+
+    fn writer(dir: &TestDir, policy: StagePolicy) -> (Writer, SeriesId) {
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, policy);
+        w.register_group(GroupId(1), "1 Hz", 1_000_000)
+            .expect("group");
+        let desc = SeriesDesc {
+            key: SeriesKey {
+                metric: MetricName::new("cpu.busy").expect("metric"),
+                entity: EntityKey::cpu_package(0),
+                source: SourceName::new("pdh").expect("source"),
+            },
+            unit: Unit::Ratio,
+            kind: SeriesKind::Gauge,
+            resolution: Resolution::new(0.001).expect("resolution"),
+            counter_bits: None,
+        };
+        let id = w
+            .register_series(&desc, GroupId(1), Timestamp::from_micros(0))
+            .expect("series");
+        (w, id)
+    }
+
+    fn frame(id: SeriesId, second: i64, value: f64) -> GroupFrame {
+        GroupFrame {
+            group: GroupId(1),
+            tick: Timestamp::from_micros(second * 1_000_000),
+            samples: vec![(
+                id,
+                Sample {
+                    value: Some(value),
+                    flags: SampleFlags::NONE,
+                },
+            )],
+        }
+    }
+
+    fn stage_rows(w: &Writer) -> Vec<(i64, i64, Vec<u8>)> {
+        let mut st = w
+            .connection()
+            .prepare("SELECT t0, t1, data FROM stage ORDER BY id")
+            .expect("prepare");
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    }
+
+    #[test]
+    fn a_stage_row_is_committed_once_the_interval_is_covered() {
+        let dir = TestDir::new("writer-interval");
+        let (mut w, id) = writer(&dir, StagePolicy::default());
+        for s in 0..5 {
+            w.accept(&frame(id, s, 0.5)).expect("accept");
+        }
+        assert!(stage_rows(&w).is_empty(), "4 s of ticks: not due yet");
+        w.accept(&frame(id, 5, 0.25)).expect("accept");
+        let rows = stage_rows(&w);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].0, rows[0].1), (0, 5_000_000));
+        let groups = decode_stage(&rows[0].2).expect("decode");
+        assert_eq!(groups[0].ticks.len(), 6);
+        assert_eq!(groups[0].series[0].samples[5].value, Some(250));
+        // The next row holds only the new ticks.
+        w.accept(&frame(id, 6, 1.0)).expect("accept");
+        assert_eq!(w.stage().expect("flush"), 1);
+        let rows = stage_rows(&w);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(decode_stage(&rows[1].2).expect("decode")[0].ticks.len(), 1);
+        assert_eq!(w.stage().expect("nothing pending"), 0);
+        assert_eq!(stage_rows(&w).len(), 2);
+    }
+
+    #[test]
+    fn the_sample_cap_commits_early() {
+        let dir = TestDir::new("writer-cap");
+        let policy = StagePolicy {
+            interval_us: i64::MAX,
+            max_pending_samples: 3,
+            ..StagePolicy::default()
+        };
+        let (mut w, id) = writer(&dir, policy);
+        for s in 0..3 {
+            w.accept(&frame(id, s, 0.1)).expect("accept");
+        }
+        assert_eq!(stage_rows(&w).len(), 1);
+    }
+
+    #[test]
+    fn resume_replays_every_committed_sample() {
+        let dir = TestDir::new("writer-resume");
+        let expected = {
+            let (mut w, id) = writer(&dir, StagePolicy::default());
+            for s in 0..8 {
+                w.accept(&frame(id, s, s as f64 / 10.0)).expect("accept");
+            }
+            w.stage().expect("flush");
+            let (ticks, columns) = w.block().group(GroupId(1)).expect("group");
+            (ticks.to_vec(), columns.clone())
+        };
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("reopen");
+        let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+        let (ticks, columns) = w.block().group(GroupId(1)).expect("group");
+        assert_eq!((ticks.to_vec(), columns.clone()), expected);
+        assert!(w.block().pending().is_empty());
+        // The series is registered again: new frames continue the block.
+        let id = expected.1.keys().next().copied().expect("series");
+        assert!(w.accept(&frame(id, 8, 0.9)).expect("accept"));
+        assert!(!w.accept(&frame(id, 7, 0.9)).expect("stale"));
+    }
+
+    fn span(w: &Writer, id: SeriesId) -> (Option<i64>, Option<i64>) {
+        let entry = crate::catalogue::load(w.connection())
+            .expect("catalogue")
+            .into_iter()
+            .find(|e| e.id == id)
+            .expect("series");
+        assert_eq!(
+            w.series_span(id),
+            crate::catalogue::SeriesSpan {
+                first: entry.first_ts,
+                last: entry.last_ts
+            },
+            "the writer's span is the stored one"
+        );
+        (
+            entry.first_ts.map(|t| t.micros() / 1_000_000),
+            entry.last_ts.map(|t| t.micros() / 1_000_000),
+        )
+    }
+
+    /// `first_ts` and `last_ts` follow the committed samples that are valid or flagged; ticks without a
+    /// sample of the series do not move them, and a restart keeps them.
+    #[test]
+    fn series_spans_follow_the_committed_samples() {
+        let dir = TestDir::new("writer-spans");
+        let (mut w, id) = writer(&dir, StagePolicy::default());
+        assert_eq!(span(&w, id), (None, None));
+        for s in 2..5 {
+            w.accept(&frame(id, s, 0.5)).expect("accept");
+        }
+        assert_eq!(span(&w, id), (None, None), "nothing committed yet");
+        w.stage().expect("flush");
+        assert_eq!(span(&w, id), (Some(2), Some(4)));
+        let empty = |second: i64| GroupFrame {
+            group: GroupId(1),
+            tick: Timestamp::from_micros(second * 1_000_000),
+            samples: Vec::new(),
+        };
+        w.accept(&empty(5)).expect("accept");
+        w.stage().expect("flush");
+        assert_eq!(span(&w, id), (Some(2), Some(4)), "no sample at tick 5");
+        let mut flagged = frame(id, 6, 0.0);
+        flagged.samples[0].1 = Sample {
+            value: None,
+            flags: SampleFlags::STALE,
+        };
+        w.accept(&flagged).expect("accept");
+        w.accept(&empty(7)).expect("accept");
+        w.stage().expect("flush");
+        assert_eq!(span(&w, id), (Some(2), Some(6)), "a flagged sample counts");
+        drop(w);
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("reopen");
+        let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+        assert_eq!(span(&w, id), (Some(2), Some(6)));
+        w.accept(&frame(id, 8, 0.5)).expect("accept");
+        w.stage().expect("flush");
+        assert_eq!(span(&w, id), (Some(2), Some(8)));
+    }
+
+    /// Only committed stage rows survive the loss of the process (the open block is memory only).
+    #[test]
+    fn committed_rows_survive_and_pending_samples_do_not() {
+        let dir = TestDir::new("writer-crash");
+        {
+            let (mut w, id) = writer(&dir, StagePolicy::default());
+            for s in 0..7 {
+                w.accept(&frame(id, s, 0.5)).expect("accept");
+            }
+            // Ticks 0-5 were staged at tick 5; tick 6 is pending when the writer goes away.
+        }
+        let conn = open(&dir.join("perfy.db"), Access::ReadOnly).expect("reopen");
+        let (n, t1): (i64, i64) = conn
+            .query_row("SELECT count(*), max(t1) FROM stage", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .expect("count");
+        assert_eq!((n, t1), (1, 5_000_000));
+    }
+}
+
+#[cfg(test)]
+#[path = "writer_seal_tests.rs"]
+mod seal_tests;
+
+#[cfg(test)]
+#[path = "writer_time_tests.rs"]
+mod time_tests;
+
+#[cfg(test)]
+#[path = "writer_full_tests.rs"]
+mod full_tests;
+
+#[cfg(test)]
+#[path = "writer_proc_tests.rs"]
+mod proc_tests;

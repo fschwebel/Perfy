@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Perfy (small)</title>
+  <!-- Perfy application icon, small artwork (24 px and below): the P and a short amber graph line. Designed in
+       this project (proposal 6, small artwork); same licence as the repository.
+       Pixel grid: 8 units are 2 px at 16 px and 3 px at 24 px. The tile fills the whole square, and the P
+       strokes are 8 units wide with their straight edges on multiples of 8 units (stem centre x = 20, bars
+       y = 12 and 36), so they cover whole pixels at both sizes. The graph line is 4 units wide (1 px at
+       16 px) with its flat segment centred on y = 50 (a pixel centre at 16 px). -->
+  <defs>
+    <linearGradient id="gNight" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2a3442"/>
+      <stop offset="1" stop-color="#121821"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="64" height="64" rx="14" fill="url(#gNight)"/>
+  <path d="M20 52 V12 H32 A12 12 0 0 1 32 36 H20" fill="none" stroke="#1fd1b9" stroke-width="8"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <polyline points="29,50 36,50 41,44 47,56 55,38" fill="none" stroke="#f5a524" stroke-width="4"
+            stroke-linecap="square" stroke-linejoin="miter"/>
+</svg>

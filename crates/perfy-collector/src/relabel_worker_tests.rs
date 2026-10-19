@@ -1,0 +1,752 @@
+//! Tests of the relabel worker (RELABEL, DEC-153): the pacer's budget, its pauses and stop, the live-load window,
+//! and the worker thread through the writer thread, a planner panic included (the fault battery).
+
+use super::*;
+use crate::analytics::tests::T0;
+use crate::relabel::tests::{age, copy, live, pending_starts};
+use perfy_analyze::label::Tags;
+use perfy_model::time::{Clock, ManualClock};
+use perfy_store::writer::Writer;
+use perfy_store::writer_thread::{self, ThreadConfig};
+use perfy_testkit::TestDir;
+use std::sync::atomic::AtomicU32;
+
+fn label(t: i64, state: State, workload: Option<Workload>) -> TickLabel {
+    TickLabel {
+        t: Timestamp::from_secs(T0 + t),
+        state,
+        dominant: None,
+        on: Vec::new(),
+        smoothed: Vec::new(),
+        tags: Tags::EMPTY,
+        confidence: 1.0,
+        reason: None,
+        workload,
+        headroom: None,
+        marks: Vec::new(),
+        top: Vec::new(),
+        reference_mhz: None,
+    }
+}
+
+/// A LIMITED second whose bottleneck is `r`.
+fn limited_by(r: ResourceId) -> TickLabel {
+    TickLabel {
+        dominant: Some(r),
+        ..label(0, State::Limited, Some(Workload::Build))
+    }
+}
+
+/// N3R-F16 (option C, accepted from the reviewer's recommendation): GAME and VR seconds, and seconds LIMITED by
+/// memory, commit or the store's disk pause the relabel; a second LIMITED by the CPU or by another disk, and calm
+/// seconds, do not.
+#[test]
+fn the_pause_follows_games_vr_and_the_resources_the_relabel_competes_for() {
+    let store = EntityKey::disk("Model A", "S1").expect("disk");
+    let other = EntityKey::disk("Model B", "S2").expect("disk");
+    let bound = [(ResourceId::disk(0), store), (ResourceId::disk(1), other)];
+    let live = LiveLoad::new(Some("Model A".to_owned()));
+    let cases = [
+        ("idle", label(0, State::Idle, None), false),
+        (
+            "unconstrained build",
+            label(0, State::Unconstrained, Some(Workload::Build)),
+            false,
+        ),
+        ("game", label(0, State::Capped, Some(Workload::Game)), true),
+        (
+            "vr",
+            label(0, State::Unconstrained, Some(Workload::Vr)),
+            true,
+        ),
+        ("mem", limited_by(ResourceId::MEM), true),
+        ("commit", limited_by(ResourceId::COMMIT), true),
+        ("cpu", limited_by(ResourceId::CPU_ALL), false),
+        ("store disk", limited_by(ResourceId::disk(0)), true),
+        ("other disk", limited_by(ResourceId::disk(1)), false),
+        ("unbound disk", limited_by(ResourceId::disk(2)), true),
+    ];
+    let got: Vec<(&str, bool)> = cases
+        .iter()
+        .map(|(name, l, _)| (*name, live.loads(l, &bound)))
+        .collect();
+    let want: Vec<(&str, bool)> = cases.iter().map(|(name, _, w)| (*name, *w)).collect();
+    assert_eq!(got, want);
+    assert!(
+        LiveLoad::default().loads(&limited_by(ResourceId::disk(1)), &bound),
+        "the store's disk unknown: any disk"
+    );
+}
+
+/// A loaded second pauses the relabel for [`LOAD_WINDOW`] on the monotonic clock; the label's own time does not
+/// count, so a second labelled before a backward step of the system clock (N3R-F16) pauses no longer, and an
+/// earlier note does not move the end back.
+#[test]
+fn a_loaded_second_pauses_for_a_minute_whatever_the_system_clock() {
+    let live = LiveLoad::default();
+    let origin = Instant::now();
+    let s = |n: u64| origin + Duration::from_secs(n);
+    live.note_at(&label(0, State::Idle, None), &[], s(1));
+    assert!(!live.loaded_at(s(2)), "an IDLE second");
+    // Labelled an hour ahead of the clock, which then steps back.
+    live.note_at(
+        &label(3600, State::Capped, Some(Workload::Game)),
+        &[],
+        s(10),
+    );
+    live.note_at(&label(5, State::Capped, Some(Workload::Game)), &[], s(5));
+    assert_eq!(
+        (
+            live.loaded_at(s(10) + LOAD_WINDOW),
+            live.loaded_at(s(11) + LOAD_WINDOW)
+        ),
+        (true, false)
+    );
+}
+
+/// The store's disk is the inventory disk whose volumes hold the data directory's drive letter.
+#[test]
+fn the_store_disk_is_found_by_its_drive_letter() {
+    let item = |k: &str, v: &str| perfy_model::inventory::Item {
+        key: k.to_owned(),
+        value: v.to_owned(),
+    };
+    let snapshot = Snapshot::new(
+        Timestamp::from_secs(T0),
+        vec![
+            item("disk.0.model", "Model A"),
+            item("disk.0.volumes", "C: D:"),
+            item("disk.1.model", "Model B"),
+            item("disk.1.volumes", "E:"),
+            item("disk.2.model", "Model C"),
+        ],
+    )
+    .expect("snapshot");
+    let model = |p: &str| store_disk_model(&snapshot, Path::new(p));
+    assert_eq!(
+        [
+            model(r"D:\ProgramData\Perfy\perfy.db"),
+            model(r"e:\data\perfy.db"),
+            model(r"\\?\E:\data\perfy.db"),
+            model(r"F:\perfy.db"),
+            model(r"\\server\share\perfy.db"),
+        ],
+        [
+            Some("Model A".to_owned()),
+            Some("Model B".to_owned()),
+            Some("Model B".to_owned()),
+            None,
+            None
+        ]
+    );
+}
+
+/// The pacer keeps the busy time within its budget: at 20 ms per second, 0.2 s of work takes at least 10 s minus a
+/// step, and the CPU time of the thread doing it stays within the budget's share of the wall time. FLAKY-LOAD
+/// (BC-2505): the thread's time, not the process's, which `cargo test` charges with every test running beside it.
+#[test]
+fn the_pacer_keeps_the_work_within_its_budget() {
+    let stop = AtomicBool::new(false);
+    let never: &PauseCheck<'_> = &|| None;
+    let budget = Budget {
+        ms_per_s: 20,
+        step_ms: 20,
+    };
+    let mut turn = Turn::new(None);
+    let mut pacer = Pacer::new(budget, &stop, never, &mut turn);
+    let cpu0 = perfy_win::sched::thread_cpu_time_us().expect("cpu");
+    let started = Instant::now();
+    let mut worked = Duration::ZERO;
+    while worked < Duration::from_millis(200) {
+        let t = Instant::now();
+        let mut x = 0u64;
+        while t.elapsed() < Duration::from_millis(1) {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        }
+        std::hint::black_box(x);
+        worked += t.elapsed();
+        assert!(pacer.pace());
+    }
+    assert!(pacer.end_step());
+    let wall = started.elapsed();
+    let cpu = Duration::from_micros(
+        perfy_win::sched::thread_cpu_time_us()
+            .expect("cpu")
+            .saturating_sub(cpu0),
+    );
+    assert!(
+        wall >= Duration::from_millis(9_500),
+        "{wall:?} for {worked:?} of work at 20 ms/s"
+    );
+    let share = cpu.as_secs_f64() / wall.as_secs_f64();
+    assert!(
+        share < 0.03,
+        "{cpu:?} of CPU over {wall:?} ({:.2} %)",
+        share * 100.0
+    );
+    assert!(pacer.busy >= worked, "{:?} busy for {worked:?}", pacer.busy);
+}
+
+/// A pause condition holds the pacer until it ends, without counting as busy time; a stop ends it at once.
+#[test]
+fn a_pause_holds_the_work_and_a_stop_ends_it() {
+    let stop = AtomicBool::new(false);
+    let calls = AtomicU32::new(0);
+    let paused: &PauseCheck<'_> = &|| (calls.fetch_add(1, Ordering::Relaxed) < 2).then_some("test");
+    let mut turn = Turn::new(None);
+    let mut pacer = Pacer::new(
+        Budget {
+            ms_per_s: 1000,
+            step_ms: 0,
+        },
+        &stop,
+        paused,
+        &mut turn,
+    );
+    let t = Instant::now();
+    assert!(pacer.pace());
+    assert!(t.elapsed() >= Duration::from_secs(2), "two pause polls");
+    assert!(pacer.busy < Duration::from_millis(500), "{:?}", pacer.busy);
+    stop.store(true, Ordering::Relaxed);
+    assert!(!pacer.pace());
+    assert!(!pacer.wait_while_paused());
+}
+
+/// The worker relabels an aged store through the writer thread and ends its pass (the Advice trigger); a planner
+/// panic (the fault battery: the first pause check inside a plan panics) records that block as kept and the worker
+/// goes on with the next; a stop ends the thread.
+#[test]
+fn the_worker_relabels_through_the_writer_thread_and_survives_a_panic() {
+    let inputs = crate::relabel::tests::f10d(4 * 3600 - 1500);
+    let h = live("relabel-worker-live", &inputs, false);
+    let dir = TestDir::new("relabel-worker");
+    let db = copy(&h.dir.join("perfy.db"), &dir);
+    age(&db);
+    assert_eq!(pending_starts(&db).len(), 2);
+    let w = Writer::resume(
+        perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open"),
+        perfy_store::writer::StagePolicy::default(),
+    )
+    .expect("writer");
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_secs(T0 + 86_400)));
+    let handle = writer_thread::spawn(
+        w,
+        ThreadConfig {
+            maintenance_every: None,
+            ..ThreadConfig::new(clock)
+        },
+    )
+    .expect("writer thread");
+    // The battery check: the first one (before the newest block) passes, the second (inside its plan) panics.
+    let calls = Arc::new(AtomicU32::new(0));
+    let battery = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move || {
+            assert!(
+                calls.fetch_add(1, Ordering::Relaxed) != 1,
+                "injected fault: relabel"
+            );
+            false
+        })
+    };
+    let ended = Arc::new(AtomicBool::new(false));
+    let mut worker = Worker::spawn(Options {
+        db: db.clone(),
+        sender: Arc::new(handle.sender()),
+        config: Arc::new(ClassifierConfig::default),
+        live: Arc::new(LiveLoad::default()),
+        on_battery: battery,
+        log: crate::logging::null(),
+        budget: Budget {
+            ms_per_s: 1000,
+            step_ms: 1,
+        },
+        version: perfy_analyze::record::CLASSIFIER_VERSION,
+        on_pass_end: Some({
+            let ended = Arc::clone(&ended);
+            Box::new(move || ended.store(true, Ordering::Relaxed))
+        }),
+        idle_wait: Duration::from_millis(100),
+        turns: None,
+    })
+    .expect("worker");
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while !ended.load(Ordering::Relaxed) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let status = worker.status();
+    worker.stop();
+    handle.shutdown().expect("shutdown");
+    assert!(ended.load(Ordering::Relaxed), "the pass ended: {status:?}");
+    assert_eq!(
+        (status.totals.failed, status.totals.blocks),
+        (1, 1),
+        "{status:?}"
+    );
+    assert!(
+        pending_starts(&db).is_empty(),
+        "the block of the panic is kept, the other relabelled"
+    );
+}
+
+/// A stop ends a worker that waits for older blocks within a few hundred milliseconds.
+#[test]
+fn a_stop_ends_an_idle_worker_promptly() {
+    let dir = TestDir::new("relabel-worker-idle");
+    let path = dir.join("perfy.db");
+    let w = Writer::resume(
+        perfy_store::db::open(&path, perfy_store::db::Access::ReadWrite).expect("open"),
+        perfy_store::writer::StagePolicy::default(),
+    )
+    .expect("writer");
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_secs(T0)));
+    let handle = writer_thread::spawn(
+        w,
+        ThreadConfig {
+            maintenance_every: None,
+            ..ThreadConfig::new(clock)
+        },
+    )
+    .expect("writer thread");
+    let mut worker = Worker::spawn(Options {
+        db: path,
+        sender: Arc::new(handle.sender()),
+        config: Arc::new(ClassifierConfig::default),
+        live: Arc::new(LiveLoad::default()),
+        on_battery: Arc::new(|| false),
+        log: crate::logging::null(),
+        budget: BUDGET,
+        version: perfy_analyze::record::CLASSIFIER_VERSION,
+        on_pass_end: None,
+        idle_wait: Duration::from_secs(600),
+        turns: None,
+    })
+    .expect("worker");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        worker.status().phase,
+        Phase::Idle,
+        "no label series: nothing to do"
+    );
+    let t = Instant::now();
+    worker.stop();
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    handle.shutdown().expect("shutdown");
+}
+
+/// N3R-F01: `keep` records only the block the plan read. A block compacted since is `Stale` and stays pending.
+#[test]
+fn keep_records_only_the_block_that_was_planned() {
+    let inputs = crate::relabel::tests::f10d(4 * 3600 - 1500);
+    let h = live("relabel-keep-live", &inputs, false);
+    let dir = TestDir::new("relabel-keep");
+    let db = copy(&h.dir.join("perfy.db"), &dir);
+    age(&db);
+    let planned = planned_block(&db, Timestamp::from_secs(T0))
+        .expect("read")
+        .expect("block");
+    let w = Writer::resume(
+        perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open"),
+        perfy_store::writer::StagePolicy::default(),
+    )
+    .expect("writer");
+    let clock: Arc<dyn Clock> =
+        Arc::new(ManualClock::new(Timestamp::from_secs(T0 + 86_400 + 3600)));
+    let handle = writer_thread::spawn(
+        w,
+        ThreadConfig {
+            maintenance_every: None,
+            ..ThreadConfig::new(clock)
+        },
+    )
+    .expect("writer thread");
+    // The daily job of the next day compacts the day after the plan read the 00:00 block.
+    handle.maintain().expect("maintenance");
+    let kept = keep(
+        &handle.sender(),
+        perfy_analyze::record::CLASSIFIER_VERSION,
+        &planned,
+    );
+    handle.shutdown().expect("shutdown");
+    assert_eq!(kept, Ok(Applied::Stale));
+    assert_eq!(
+        pending_starts(&db),
+        [Timestamp::from_secs(T0)],
+        "the day block stays pending"
+    );
+}
+
+/// The writer thread with injected refusals: the rewrites of `block` (not its kept record) are refused for a reason
+/// that may last, and `full` reports a full disk.
+struct Refusing {
+    inner: FrameSender,
+    block: Timestamp,
+    full: AtomicBool,
+    calls: AtomicU32,
+    refused: AtomicU32,
+}
+
+impl Refusing {
+    fn new(inner: FrameSender, block: Timestamp, full: bool) -> Arc<Refusing> {
+        Arc::new(Refusing {
+            inner,
+            block,
+            full: AtomicBool::new(full),
+            calls: AtomicU32::new(0),
+            refused: AtomicU32::new(0),
+        })
+    }
+}
+
+impl Committer for Refusing {
+    fn relabel(&self, rewrite: Rewrite) -> Result<Applied, RelabelRefusal> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if rewrite.start == self.block && rewrite.kept_for.is_none() {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+            return Err(RelabelRefusal::Failed(
+                "injected fault: CHECK constraint failed".to_owned(),
+            ));
+        }
+        Committer::relabel(&self.inner, rewrite)
+    }
+
+    fn disk_full(&self) -> bool {
+        self.full.load(Ordering::Relaxed)
+    }
+
+    fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String> {
+        Committer::register(&self.inner, desc)
+    }
+}
+
+/// An aged store behind a writer thread whose clock is an hour into the next day (its daily job compacts the day),
+/// for a worker.
+struct Rig {
+    _dir: TestDir,
+    db: PathBuf,
+    handle: Option<writer_thread::WriterHandle>,
+    ended: Arc<AtomicBool>,
+    /// The read turns the worker shares with an Advice evaluation (`None`: no Advice worker).
+    turns: Option<Arc<crate::read_turns::ReadTurns>>,
+}
+
+impl Rig {
+    /// The aged F10d store, the 00:00 and 04:00 blocks pending.
+    fn new(name: &str) -> Rig {
+        let inputs = crate::relabel::tests::f10d(4 * 3600 - 1500);
+        let h = live(&format!("{name}-live"), &inputs, false);
+        let dir = TestDir::new(name);
+        let db = copy(&h.dir.join("perfy.db"), &dir);
+        age(&db);
+        assert_eq!(pending_starts(&db).len(), 2);
+        Rig::open(dir, db)
+    }
+
+    fn open(dir: TestDir, db: PathBuf) -> Rig {
+        let w = Writer::resume(
+            perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open"),
+            perfy_store::writer::StagePolicy::default(),
+        )
+        .expect("writer");
+        let clock: Arc<dyn Clock> =
+            Arc::new(ManualClock::new(Timestamp::from_secs(T0 + 86_400 + 3600)));
+        let handle = writer_thread::spawn(
+            w,
+            ThreadConfig {
+                maintenance_every: None,
+                ..ThreadConfig::new(clock)
+            },
+        )
+        .expect("writer thread");
+        Rig {
+            _dir: dir,
+            db,
+            handle: Some(handle),
+            ended: Arc::new(AtomicBool::new(false)),
+            turns: None,
+        }
+    }
+
+    fn sender(&self) -> FrameSender {
+        self.handle.as_ref().expect("running").sender()
+    }
+
+    fn worker(&self, committer: Arc<dyn Committer>) -> Worker {
+        Worker::spawn(Options {
+            db: self.db.clone(),
+            sender: committer,
+            config: Arc::new(ClassifierConfig::default),
+            live: Arc::new(LiveLoad::default()),
+            on_battery: Arc::new(|| false),
+            log: crate::logging::null(),
+            budget: Budget {
+                ms_per_s: 1000,
+                step_ms: 1,
+            },
+            version: perfy_analyze::record::CLASSIFIER_VERSION,
+            on_pass_end: Some({
+                let ended = Arc::clone(&self.ended);
+                Box::new(move || ended.store(true, Ordering::Relaxed))
+            }),
+            idle_wait: Duration::from_millis(100),
+            turns: self.turns.clone(),
+        })
+        .expect("worker")
+    }
+
+    /// Waits until the pass ends (at most 300 s); true when it did.
+    fn wait_for_the_end(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while !self.ended.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.ended.load(Ordering::Relaxed)
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(h) = self.handle.take() {
+            h.shutdown().expect("shutdown");
+        }
+    }
+}
+
+/// N3R-F05: a rewrite the store refuses for a reason that may last is tried [`REFUSALS`] times, then its block is
+/// recorded as failed (kept) and the pass goes on and ends; the other block is relabelled.
+#[test]
+fn a_rewrite_the_store_keeps_refusing_fails_its_block_and_the_pass_ends() {
+    let mut rig = Rig::new("relabel-refused");
+    let refusing = Refusing::new(rig.sender(), Timestamp::from_secs(T0 + 4 * 3600), false);
+    let mut worker = rig.worker(Arc::clone(&refusing) as Arc<dyn Committer>);
+    let ended = rig.wait_for_the_end();
+    let status = worker.status();
+    worker.stop();
+    rig.shutdown();
+    assert!(ended, "the pass ended: {status:?}");
+    assert_eq!(
+        (
+            refusing.refused.load(Ordering::Relaxed),
+            status.totals.refused,
+            status.totals.failed,
+            status.totals.blocks
+        ),
+        (REFUSALS, u64::from(REFUSALS), 1, 1),
+        "{status:?}"
+    );
+    assert!(
+        pending_starts(&rig.db).is_empty(),
+        "the refused block is kept, the other relabelled"
+    );
+}
+
+/// N3R-F05: while the writer reports a full disk no block is planned (no busy time, no rewrite sent) and the worker
+/// says why it waits; once space returns, the pass runs and ends.
+#[test]
+fn no_block_is_planned_while_the_disk_is_full() {
+    let mut rig = Rig::new("relabel-full");
+    let full = Refusing::new(rig.sender(), Timestamp::from_secs(0), true);
+    let mut worker = rig.worker(Arc::clone(&full) as Arc<dyn Committer>);
+    std::thread::sleep(Duration::from_secs(1));
+    let waiting = worker.status();
+    let sent = full.calls.load(Ordering::Relaxed);
+    full.full.store(false, Ordering::Relaxed);
+    let ended = rig.wait_for_the_end();
+    let status = worker.status();
+    worker.stop();
+    rig.shutdown();
+    assert_eq!(
+        (waiting.phase, waiting.totals.busy, sent),
+        (Phase::Paused("the store's disk is full"), Duration::ZERO, 0),
+        "{waiting:?}"
+    );
+    assert!(
+        ended && pending_starts(&rig.db).is_empty(),
+        "relabelled once space returned: {status:?}"
+    );
+}
+
+/// N3R-F10: a block not ready (a session open at the end of the sealed data) that the daily job then merges into its
+/// day block is not waited for: the worker relabels the day block and ends the pass. Before the fix the merged
+/// block stayed in the worker's list of blocks not ready, and the pass never ended.
+#[test]
+fn a_block_not_ready_then_compacted_does_not_hold_the_pass() {
+    let inputs = crate::relabel::tests::f10d(8 * 3600 - 1500);
+    let h = crate::relabel::tests::live_unsealed("relabel-merged-live", &inputs);
+    let dir = TestDir::new("relabel-merged");
+    let db = copy(&h.dir.join("perfy.db"), &dir);
+    age(&db);
+    assert_eq!(
+        pending_starts(&db),
+        [Timestamp::from_secs(T0 + 4 * 3600)],
+        "the 08:00 block is open"
+    );
+    let mut rig = Rig::open(dir, db);
+    let mut worker = rig.worker(Arc::new(rig.sender()));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while worker.status().totals.not_ready == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let waiting = worker.status();
+    rig.handle
+        .as_ref()
+        .expect("running")
+        .maintain()
+        .expect("daily job");
+    let ended = rig.wait_for_the_end();
+    let status = worker.status();
+    worker.stop();
+    rig.shutdown();
+    assert_eq!(
+        (
+            waiting.totals.not_ready,
+            ended,
+            pending_starts(&rig.db).is_empty()
+        ),
+        (1, true, true),
+        "{status:?}"
+    );
+}
+
+/// The writer thread that applies nothing: every rewrite is `Stale`, so the blocks stay pending and the worker plans
+/// them again and again (a pass that keeps reading).
+struct Discarding(FrameSender);
+
+impl Committer for Discarding {
+    fn relabel(&self, _rewrite: Rewrite) -> Result<Applied, RelabelRefusal> {
+        Ok(Applied::Stale)
+    }
+
+    fn disk_full(&self) -> bool {
+        false
+    }
+
+    fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String> {
+        Committer::register(&self.0, desc)
+    }
+}
+
+/// RELABEL (after N3R-F08): a pass and an Advice evaluation never hold their read phases at the same time. The
+/// worker keeps planning the aged store's blocks while evaluations run through the Advice worker's own wrapper
+/// (`advice_bg::taking_turns`); inside each evaluation a probe writes a row and checkpoints the WAL in full without
+/// waiting, which fails while any read view of the relabel is open. No evaluation finds one, and the relabel
+/// still plans its blocks between the evaluations.
+#[test]
+fn a_pass_and_an_advice_evaluation_never_read_at_the_same_time() {
+    use crate::ipc::advice_bg;
+    let mut rig = Rig::new("relabel-turns");
+    let turns = Arc::new(crate::read_turns::ReadTurns::default());
+    rig.turns = Some(Arc::clone(&turns));
+    let mut worker = rig.worker(Arc::new(Discarding(rig.sender())));
+    let blocked = Arc::new(AtomicU32::new(0));
+    let probed = Arc::new(AtomicU32::new(0));
+    let probe: advice_bg::Evaluate = {
+        let (db, blocked, probed) = (rig.db.clone(), Arc::clone(&blocked), Arc::clone(&probed));
+        Arc::new(move |_job: &advice_bg::Job| {
+            let conn =
+                perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open");
+            conn.busy_timeout(Duration::ZERO).expect("busy timeout");
+            let n = probed.fetch_add(1, Ordering::Relaxed);
+            conn.execute(
+                "INSERT INTO job_state (name, done_until) VALUES ('test/advice', ?1) \
+                 ON CONFLICT (name) DO UPDATE SET done_until = excluded.done_until",
+                [i64::from(n)],
+            )
+            .expect("write");
+            let busy: i64 = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                .expect("checkpoint");
+            if busy != 0 {
+                blocked.fetch_add(1, Ordering::Relaxed);
+            }
+            // An evaluation reads for a while.
+            std::thread::sleep(Duration::from_millis(20));
+            Err((perfy_wire::ui::ErrorCode::Internal, "probe".to_owned()))
+        })
+    };
+    let evaluate = advice_bg::taking_turns(probe, Arc::clone(&turns));
+    let job = advice_bg::Job {
+        db: rig.db.clone(),
+        shared: Arc::new(perfy_store::shared_open::SharedOpenBlock::new()),
+        at: Timestamp::from_secs(T0 + 86_400),
+        refresh: None,
+    };
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while (probed.load(Ordering::Relaxed) < 40 || worker.status().totals.stale < 4)
+        && Instant::now() < deadline
+    {
+        let _ = evaluate(&job);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let status = worker.status();
+    worker.stop();
+    rig.shutdown();
+    assert_eq!(
+        (
+            blocked.load(Ordering::Relaxed),
+            probed.load(Ordering::Relaxed) >= 40,
+            status.totals.stale >= 4
+        ),
+        (0, true, true),
+        "{} evaluations, {status:?}",
+        probed.load(Ordering::Relaxed)
+    );
+}
+
+/// The writer thread that refuses every registration of a label series (a lasting cause the planner classes as
+/// transient, like a damaged page of an input read).
+struct NoRegistration(FrameSender);
+
+impl Committer for NoRegistration {
+    fn relabel(&self, rewrite: Rewrite) -> Result<Applied, RelabelRefusal> {
+        Committer::relabel(&self.0, rewrite)
+    }
+
+    fn disk_full(&self) -> bool {
+        false
+    }
+
+    fn register(&self, _desc: &SeriesDesc) -> Result<SeriesId, String> {
+        Err("injected fault: the registration is refused".to_owned())
+    }
+}
+
+/// N3R-F19: a block whose plans keep meeting a transient error (here every plan needs a label series registered,
+/// which the writer refuses) is skipped after [`TRANSIENTS`] errors in a row until the process restarts, so the pass
+/// ends; the Advice Inputs line of the process says how many blocks are skipped.
+#[test]
+fn a_block_that_keeps_meeting_transient_errors_is_skipped_and_the_pass_ends() {
+    let mut rig = Rig::new("relabel-transient");
+    {
+        let conn =
+            perfy_store::db::open(&rig.db, perfy_store::db::Access::ReadWrite).expect("open");
+        let moved = conn
+            .execute(
+                "UPDATE series SET sample_group = 1 WHERE metric = \
+                 (SELECT id FROM metric WHERE name = 'label.confidence')",
+                [],
+            )
+            .expect("move");
+        assert_eq!(moved, 1, "label.confidence is no longer a label series");
+    }
+    let mut worker = rig.worker(Arc::new(NoRegistration(rig.sender())));
+    let ended = rig.wait_for_the_end();
+    let status = worker.status();
+    worker.stop();
+    rig.shutdown();
+    let line = crate::relabel::inputs_line(
+        &perfy_store::view::StoreView::open(&rig.db).expect("view"),
+        Timestamp::from_secs(T0),
+        Timestamp::from_secs(T0 + 86_400),
+        30,
+    )
+    .unwrap_or_default();
+    assert_eq!(
+        (
+            ended,
+            status.totals.transient,
+            crate::relabel::skipped_blocks(),
+            line.contains("; 2 block(s) of them are skipped until the service restarts")
+        ),
+        (true, 2 * u64::from(TRANSIENTS), 2, true),
+        "{status:?}\n{line}"
+    );
+}

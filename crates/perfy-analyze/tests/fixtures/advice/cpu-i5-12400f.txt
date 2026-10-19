@@ -1,0 +1,29 @@
+# Inventory fixture "cpu-i5-12400f": a Core i5-12400F (six P-cores, no E-cores, no integrated graphics) with the CPU
+# facts of cpu-support.md §5.2, an ASUS B760 board without a board fact, Alder Lake microcode (outside Intel's 2024
+# fix), one discrete card, the Power saver plan and Game Mode off. Synthetic.
+bios.date = 2025-11-20
+bios.version = 1663
+board.manufacturer = ASUSTeK COMPUTER INC.
+board.product = SYNTHETIC B760 BOARD
+cpu.family = 0x6
+cpu.microcode = 0x00000037
+cpu.model = 0x97
+cpu.name = 12th Gen Intel(R) Core(TM) i5-12400F
+cpu.pkg0.ccd0.cores = 6
+cpu.pkg0.ccd0.efficiency_class = 0
+cpu.pkg0.ccd0.kind = cores
+cpu.pkg0.ccd0.l2_bytes = 1310720
+cpu.pkg0.ccd0.l3_bytes = 18874368
+cpu.pkg0.ccd0.lps = 12
+cpu.smt = yes
+cpu.stepping = 0x5
+cpu.vendor = GenuineIntel
+game_mode = off
+gpu.0.kind = discrete
+gpu.0.vram = 8 GiB
+gpu.count = 1
+memory.0.size = 16 GiB
+memory.1.size = 16 GiB
+memory.count = 2
+power.plan = Power saver
+power.plan_guid = a1841308-3541-4fab-bc81-f71556f20b4a

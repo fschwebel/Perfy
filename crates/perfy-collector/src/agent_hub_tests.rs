@@ -1,0 +1,599 @@
+//! The hub's checks of untrusted agent data (ipc.md §7.3, SG2-08).
+
+use super::*;
+use perfy_wire::agent::{CoolerMetric, GpuInstance, GpuValue};
+use perfy_wire::ui::{BuildId, ClientKind, Hello};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const KNOWN: &str = r"PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_C0\4&1&0&0";
+const OTHER: &str = r"PCI\VEN_10DE&DEV_2684\4&3&0&0";
+const FREQ: u64 = 10_000_000;
+
+struct Fixture {
+    hub: AgentHub,
+    qpc: Arc<AtomicU64>,
+}
+
+fn fixture(console: Option<u32>) -> Fixture {
+    let qpc = Arc::new(AtomicU64::new(1_000 * FREQ));
+    let clock = Arc::clone(&qpc);
+    Fixture {
+        hub: AgentHub::with(
+            DEFAULT_CONFIGURE,
+            Box::new(move || console),
+            Box::new(|| vec![EntityKey::gpu(KNOWN).unwrap()]),
+            Box::new(move || (clock.load(Ordering::SeqCst), FREQ)),
+        ),
+        qpc,
+    }
+}
+
+fn identity(session: u32) -> Identity {
+    Identity {
+        session,
+        sid: "S-1-5-21-1-2-3-1001".to_owned(),
+        pid: 100 + session,
+    }
+}
+
+fn decl(instance: &str, supported: Vec<AgentMetric>) -> GpuDecl {
+    GpuDecl {
+        instance: GpuInstance::new(instance).unwrap(),
+        supported,
+        unsupported: Vec::new(),
+    }
+}
+
+fn samples(qpc: u64, values: &[(u8, AgentMetric, f64)]) -> AgentMessage {
+    AgentMessage::Samples(Samples {
+        qpc,
+        values: values
+            .iter()
+            .map(|&(gpu, metric, value)| GpuValue { gpu, metric, value })
+            .collect(),
+    })
+}
+
+fn known() -> EntityKey {
+    EntityKey::gpu(KNOWN).unwrap()
+}
+
+/// A hub with one agent in session 1 (the console) that declared the known GPU (index 1) after an unknown one
+/// (index 0), both with usage and temperature.
+fn declared() -> (Fixture, AgentId) {
+    let f = fixture(Some(1));
+    let id = f.hub.register(identity(1)).unwrap();
+    let both = vec![AgentMetric::Usage, AgentMetric::Temperature];
+    f.hub
+        .apply(
+            id,
+            AgentMessage::Gpus(vec![decl(OTHER, both.clone()), decl(KNOWN, both)]),
+        )
+        .unwrap();
+    (f, id)
+}
+
+#[test]
+fn one_agent_per_session_and_a_free_slot_after_it_leaves() {
+    let f = fixture(Some(1));
+    let first = f.hub.register(identity(1)).unwrap();
+    assert_eq!(f.hub.register(identity(1)), Err(Refused::SessionTaken));
+    let other = f.hub.register(identity(2)).unwrap();
+    assert_ne!(first, other);
+    assert_eq!(f.hub.connected(), 2);
+    f.hub.unregister(first);
+    assert!(f.hub.register(identity(1)).is_ok());
+}
+
+#[test]
+fn only_the_console_session_agent_counts() {
+    let f = fixture(Some(1));
+    assert!(f.hub.no_agent_in_session());
+    let other = f.hub.register(identity(2)).unwrap();
+    f.hub
+        .apply(other, AgentMessage::GameMode(GameMode::On))
+        .unwrap();
+    assert!(f.hub.no_agent_in_session());
+    assert_eq!(f.hub.session_values(), None);
+    let mine = f.hub.register(identity(1)).unwrap();
+    assert!(!f.hub.no_agent_in_session());
+    assert_eq!(f.hub.active_identity().unwrap().pid, 101);
+    assert_eq!(
+        f.hub.session_values(),
+        Some(SessionValues {
+            interactive: None,
+            game_mode: None,
+            game_listed: None
+        })
+    );
+    f.hub.unregister(mine);
+    // No console session at all (a session switch in progress).
+    let none = fixture(None);
+    none.hub.register(identity(1)).unwrap();
+    assert!(none.hub.no_agent_in_session());
+}
+
+#[test]
+fn a_second_hello_ends_the_connection() {
+    let f = fixture(Some(1));
+    let id = f.hub.register(identity(1)).unwrap();
+    let hello = AgentMessage::Hello {
+        req_id: 2,
+        hello: Hello {
+            proto_version: 1,
+            build_id: BuildId::new("x").unwrap(),
+            client_kind: ClientKind::Agent,
+        },
+    };
+    assert!(f.hub.apply(id, hello).is_err());
+    assert!(
+        f.hub.apply(id + 1, AgentMessage::Heartbeat).is_err(),
+        "unknown id"
+    );
+}
+
+#[test]
+fn only_gpus_the_collector_knows_are_kept() {
+    let (f, id) = declared();
+    let (generation, gpus) = f.hub.gpus().unwrap();
+    assert_eq!(generation, 1);
+    assert_eq!(gpus.len(), 1);
+    assert_eq!(gpus[0].entity, known());
+    assert_eq!(f.hub.counters_of(id).unwrap().unknown_gpus, 1);
+}
+
+/// Values are kept only for a declared GPU and metric; a finite value outside the metric's range is kept for the
+/// assembler's plausibility check (DEC-125, stored IMPLAUSIBLE).
+#[test]
+fn values_are_kept_only_when_declared_supported_and_finite() {
+    let (f, id) = declared();
+    let t = 1_000 * FREQ;
+    f.hub
+        .apply(
+            id,
+            samples(
+                t,
+                &[
+                    (1, AgentMetric::Usage, 0.5),
+                    // The unknown GPU, an undeclared metric.
+                    (0, AgentMetric::Usage, 0.5),
+                    (1, AgentMetric::Clock, 1e9),
+                    // Out of range: kept.
+                    (1, AgentMetric::Temperature, 400.0),
+                    // A GPU index beyond the declaration.
+                    (7, AgentMetric::Temperature, 40.0),
+                ],
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            f.hub.reading(&known(), AgentMetric::Usage),
+            f.hub.reading(&known(), AgentMetric::Temperature),
+            f.hub.counters_of(id).unwrap().rejected
+        ),
+        (
+            Some(Reading { qpc: t, value: 0.5 }),
+            Some(Reading {
+                qpc: t,
+                value: 400.0
+            }),
+            3
+        )
+    );
+}
+
+/// T5-F07: the hub is the trust boundary for agent values: NaN and infinities are counted and dropped, the
+/// largest finite values are kept (the assembler flags them IMPLAUSIBLE).
+#[test]
+fn non_finite_gpu_values_are_dropped_and_extreme_finite_ones_kept() {
+    for (value, kept) in [
+        (f64::NAN, false),
+        (f64::INFINITY, false),
+        (f64::NEG_INFINITY, false),
+        (f64::MAX, true),
+        (-f64::MAX, true),
+    ] {
+        let (f, id) = declared();
+        let t = 1_000 * FREQ;
+        f.hub
+            .apply(id, samples(t, &[(1, AgentMetric::Temperature, value)]))
+            .unwrap();
+        assert_eq!(
+            (
+                f.hub
+                    .reading(&known(), AgentMetric::Temperature)
+                    .map(|r| r.value.to_bits()),
+                f.hub.counters_of(id).unwrap().rejected
+            ),
+            if kept {
+                (Some(value.to_bits()), 0)
+            } else {
+                (None, 1)
+            },
+            "{value}"
+        );
+    }
+}
+
+/// T5-F07: the same for cooler values.
+#[test]
+fn non_finite_cooler_values_are_dropped_and_extreme_finite_ones_kept() {
+    for (value, kept) in [
+        (f64::NAN, false),
+        (f64::INFINITY, false),
+        (f64::NEG_INFINITY, false),
+        (f64::MAX, true),
+        (-f64::MAX, true),
+        (350.0, true),
+    ] {
+        let f = fixture(Some(1));
+        let id = f.hub.register(identity(1)).unwrap();
+        let t = 1_000 * FREQ;
+        f.hub
+            .apply(
+                id,
+                AgentMessage::Cooler(CoolerSample {
+                    qpc: t,
+                    values: vec![CoolerValue {
+                        metric: CoolerMetric::CoolantTemperature,
+                        value,
+                    }],
+                }),
+            )
+            .unwrap();
+        let held = f
+            .hub
+            .cooler()
+            .map(|(_, v)| v.iter().map(|c| c.value.to_bits()).collect::<Vec<_>>());
+        assert_eq!(
+            (held, f.hub.counters_of(id).unwrap().rejected),
+            if kept {
+                (Some(vec![value.to_bits()]), 0)
+            } else {
+                (Some(Vec::new()), 1)
+            },
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn time_must_not_go_back_or_run_ahead_and_a_pair_comes_once() {
+    let (f, id) = declared();
+    let t = 1_000 * FREQ;
+    f.hub
+        .apply(id, samples(t, &[(1, AgentMetric::Usage, 0.1)]))
+        .unwrap();
+    assert!(
+        f.hub
+            .apply(id, samples(t - 1, &[(1, AgentMetric::Usage, 0.1)]))
+            .is_err()
+    );
+    assert!(
+        f.hub
+            .apply(id, samples(t + 2 * FREQ, &[(1, AgentMetric::Usage, 0.1)]))
+            .is_err(),
+        "2 s ahead"
+    );
+    assert!(
+        f.hub
+            .apply(
+                id,
+                samples(
+                    t,
+                    &[(1, AgentMetric::Usage, 0.1), (1, AgentMetric::Usage, 0.2)]
+                )
+            )
+            .is_err()
+    );
+    f.qpc.store(t + 5 * FREQ, Ordering::SeqCst);
+    assert!(
+        f.hub
+            .apply(id, samples(t + 5 * FREQ, &[(1, AgentMetric::Usage, 0.3)]))
+            .is_ok()
+    );
+}
+
+#[test]
+fn more_than_two_values_per_series_and_second_are_dropped() {
+    let (f, id) = declared();
+    let t = 1_000 * FREQ;
+    for (i, v) in [0.1, 0.2, 0.3].into_iter().enumerate() {
+        f.hub
+            .apply(id, samples(t + i as u64, &[(1, AgentMetric::Usage, v)]))
+            .unwrap();
+    }
+    assert_eq!(
+        f.hub.reading(&known(), AgentMetric::Usage).unwrap().value,
+        0.2
+    );
+    assert_eq!(f.hub.counters_of(id).unwrap().rate_dropped, 1);
+}
+
+#[test]
+fn a_new_declaration_forgets_the_old_readings() {
+    let (f, id) = declared();
+    f.hub
+        .apply(id, samples(1_000 * FREQ, &[(1, AgentMetric::Usage, 0.5)]))
+        .unwrap();
+    f.hub
+        .apply(
+            id,
+            AgentMessage::Gpus(vec![decl(KNOWN, vec![AgentMetric::Usage])]),
+        )
+        .unwrap();
+    assert_eq!(f.hub.reading(&known(), AgentMetric::Usage), None);
+    assert_eq!(f.hub.gpus().unwrap().0, 2);
+}
+
+#[test]
+fn the_interactive_flag_needs_input_within_60_s_and_a_fresh_report() {
+    assert_eq!(interactive(Duration::ZERO, 0), Some(true));
+    assert_eq!(interactive(Duration::ZERO, 59_999), Some(true));
+    assert_eq!(interactive(Duration::ZERO, 60_000), Some(false));
+    assert_eq!(interactive(Duration::from_secs(5), 56_000), Some(false));
+    assert_eq!(interactive(Duration::from_secs(11), 0), None);
+}
+
+#[test]
+fn session_facts_follow_the_last_report() {
+    let f = fixture(Some(1));
+    let id = f.hub.register(identity(1)).unwrap();
+    let volumes = vec![Volume {
+        letter: b'C',
+        protection: 1,
+    }];
+    f.hub
+        .apply(id, AgentMessage::BitLocker(volumes.clone()))
+        .unwrap();
+    f.hub
+        .apply(id, AgentMessage::GameMode(GameMode::On))
+        .unwrap();
+    f.hub
+        .apply(
+            id,
+            AgentMessage::Foreground(Some(perfy_wire::agent::ForegroundProcess {
+                pid: 4242,
+                create_time: 77,
+                image: perfy_wire::agent::ImageName::new("cargo.exe").unwrap(),
+            })),
+        )
+        .unwrap();
+    assert_eq!(
+        f.hub.facts(),
+        Some(AgentFacts {
+            game_mode: Some(GameMode::On),
+            bitlocker: Some(volumes)
+        })
+    );
+    assert_eq!(
+        f.hub.foreground(),
+        Some(ForegroundReport {
+            session: 1,
+            pid: 4242,
+            create_time: 77,
+            image: "cargo.exe".to_owned(),
+        }),
+        "the session is the pipe client's"
+    );
+    f.hub.apply(id, AgentMessage::Foreground(None)).unwrap();
+    assert_eq!(f.hub.foreground(), None);
+}
+
+#[test]
+fn the_gpu_source_status_is_the_last_one_sent() {
+    let f = fixture(Some(1));
+    let id = f.hub.register(identity(1)).unwrap();
+    assert_eq!(f.hub.gpu_status(), None);
+    let refused = SourceStatus::Unavailable {
+        reason: perfy_model::status::ReasonCode::HashNotAllowListed,
+        detail: "amdadlx64.dll".to_owned(),
+    };
+    f.hub
+        .apply(id, AgentMessage::GpuStatus(refused.clone()))
+        .unwrap();
+    assert_eq!(f.hub.gpu_status(), Some(refused));
+}
+
+#[test]
+fn facts_replace_the_not_available_items_of_the_inventory() {
+    use perfy_model::inventory::{Item, Snapshot};
+    use perfy_model::time::Timestamp;
+    let base = Snapshot::new(
+        Timestamp::from_secs(1),
+        vec![
+            Item::new("not_available.game_mode", "agent").unwrap(),
+            Item::new("not_available.bitlocker", "agent").unwrap(),
+            Item::new("cpu.name", "x").unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(merge_facts(base.clone(), None), base);
+    let merged = merge_facts(
+        base.clone(),
+        Some(AgentFacts {
+            game_mode: Some(GameMode::On),
+            bitlocker: Some(vec![
+                Volume {
+                    letter: b'C',
+                    protection: 1,
+                },
+                Volume {
+                    letter: b'D',
+                    protection: 9,
+                },
+            ]),
+        }),
+    );
+    assert_eq!(merged.get("game_mode"), Some("on"));
+    assert_eq!(merged.get("bitlocker.c"), Some("on"));
+    assert_eq!(merged.get("bitlocker.d"), Some("code 9"));
+    assert_eq!(merged.get("not_available.game_mode"), None);
+    assert_eq!(merged.get("not_available.bitlocker"), None);
+    assert_eq!(merged.get("cpu.name"), Some("x"));
+    assert_eq!(merged.taken_at, base.taken_at);
+    // Only the reported family replaces its placeholder.
+    let partial = merge_facts(
+        base,
+        Some(AgentFacts {
+            game_mode: Some(GameMode::Off),
+            bitlocker: None,
+        }),
+    );
+    assert_eq!(partial.get("game_mode"), Some("off"));
+    assert!(partial.get("not_available.bitlocker").is_some());
+}
+
+#[test]
+fn a_fact_change_calls_the_listener_once() {
+    let f = fixture(Some(1));
+    let calls = Arc::new(AtomicU64::new(0));
+    let c = Arc::clone(&calls);
+    f.hub.set_facts_listener(Box::new(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+    }));
+    let id = f.hub.register(identity(1)).unwrap();
+    f.hub
+        .apply(id, AgentMessage::GameMode(GameMode::On))
+        .unwrap();
+    f.hub
+        .apply(id, AgentMessage::GameMode(GameMode::On))
+        .unwrap();
+    f.hub
+        .apply(id, AgentMessage::InputIdle { idle_ms: 5 })
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    f.hub
+        .apply(id, AgentMessage::BitLocker(Vec::new()))
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// SG3A-F03: only the console session agent's facts reach the inventory, so only they call the listener.
+#[test]
+fn facts_of_another_session_do_not_call_the_listener() {
+    let f = fixture(Some(1));
+    let calls = Arc::new(AtomicU64::new(0));
+    let c = Arc::clone(&calls);
+    f.hub.set_facts_listener(Box::new(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+    }));
+    let other = f.hub.register(identity(2)).unwrap();
+    for mode in [GameMode::On, GameMode::Off, GameMode::On] {
+        f.hub.apply(other, AgentMessage::GameMode(mode)).unwrap();
+    }
+    f.hub
+        .apply(other, AgentMessage::BitLocker(Vec::new()))
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let console = f.hub.register(identity(1)).unwrap();
+    f.hub
+        .apply(console, AgentMessage::GameMode(GameMode::On))
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// SG3A-F03: GPU declarations enumerate D3DKMT at most once a second (an empty declaration never does).
+#[test]
+fn gpu_declarations_enumerate_d3dkmt_at_most_once_a_second() {
+    let qpc = Arc::new(AtomicU64::new(1_000 * FREQ));
+    let enumerations = Arc::new(AtomicU64::new(0));
+    let hub = {
+        let (clock, n) = (Arc::clone(&qpc), Arc::clone(&enumerations));
+        AgentHub::with(
+            DEFAULT_CONFIGURE,
+            Box::new(|| Some(1)),
+            Box::new(move || {
+                n.fetch_add(1, Ordering::SeqCst);
+                vec![EntityKey::gpu(KNOWN).unwrap()]
+            }),
+            Box::new(move || (clock.load(Ordering::SeqCst), FREQ)),
+        )
+    };
+    let id = hub.register(identity(1)).unwrap();
+    let gpus = || AgentMessage::Gpus(vec![decl(KNOWN, vec![AgentMetric::Usage])]);
+    for _ in 0..100 {
+        hub.apply(id, gpus()).unwrap();
+        hub.apply(id, AgentMessage::Gpus(Vec::new())).unwrap();
+    }
+    assert_eq!(enumerations.load(Ordering::SeqCst), 1);
+    qpc.fetch_add(FREQ, Ordering::SeqCst);
+    hub.apply(id, gpus()).unwrap();
+    assert_eq!(enumerations.load(Ordering::SeqCst), 2);
+    assert_eq!(hub.gpus().unwrap().1.len(), 1, "the declaration is kept");
+}
+
+/// A collector snapshot before the agent's facts: the two placeholders and one fact of the collector.
+fn placeholders(secs: i64) -> perfy_model::inventory::Snapshot {
+    use perfy_model::inventory::{Item, Snapshot};
+    Snapshot::new(
+        perfy_model::time::Timestamp::from_secs(secs),
+        vec![
+            Item::new("not_available.game_mode", "agent").unwrap(),
+            Item::new("not_available.bitlocker", "agent").unwrap(),
+            Item::new("cpu.name", "x").unwrap(),
+        ],
+    )
+    .unwrap()
+}
+
+fn reported(mode: GameMode, volumes: &[(u8, u8)]) -> Option<AgentFacts> {
+    Some(AgentFacts {
+        game_mode: Some(mode),
+        bitlocker: Some(
+            volumes
+                .iter()
+                .map(|&(letter, protection)| Volume { letter, protection })
+                .collect(),
+        ),
+    })
+}
+
+/// BC-313 (LUI-08): while the agent is absent (a restart of the agent or the collector), its families keep the
+/// last known values, so the stored inventory writes no `on -> (absent) -> on` change events; the next report
+/// replaces them, and a family never reported keeps its placeholder.
+#[test]
+fn the_agents_facts_are_kept_while_it_is_absent() {
+    let dir = perfy_testkit::TestDir::new("collector-facts-carry");
+    let mut conn =
+        perfy_store::db::open(&dir.join("perfy.db"), perfy_store::db::Access::ReadWrite).unwrap();
+    let mut carry = FactsCarry::default();
+    assert_eq!(carry.merge(placeholders(1), None), placeholders(1));
+    let first = carry.merge(
+        placeholders(2),
+        reported(GameMode::On, &[(b'C', 1), (b'D', 1)]),
+    );
+    perfy_store::inventory::record(&mut conn, &first).unwrap();
+    // The agent restarts: the next snapshot is taken before it reports again.
+    let absent = carry.merge(placeholders(3), None);
+    assert_eq!(absent.get("game_mode"), Some("on"));
+    assert_eq!(absent.get("bitlocker.d"), Some("on"));
+    assert_eq!(absent.get("not_available.bitlocker"), None);
+    assert_eq!(
+        perfy_store::inventory::record(&mut conn, &absent).unwrap(),
+        perfy_store::inventory::Recorded::default(),
+        "same facts: nothing stored"
+    );
+    // The collector restarts: the carry comes from the last stored snapshot.
+    let mut restarted =
+        FactsCarry::from_snapshot(&perfy_store::inventory::latest(&conn).unwrap().unwrap());
+    assert_eq!(
+        restarted.merge(placeholders(4), None).items(),
+        absent.items()
+    );
+    // A real change is still recorded: Game Mode off, drive D: removed.
+    let changed = restarted.merge(placeholders(5), reported(GameMode::Off, &[(b'C', 1)]));
+    assert_eq!(changed.get("bitlocker.d"), None);
+    assert_eq!(
+        perfy_store::inventory::record(&mut conn, &changed)
+            .unwrap()
+            .changes,
+        2
+    );
+    assert_eq!(
+        FactsCarry::from_snapshot(&placeholders(6)),
+        FactsCarry::default()
+    );
+}

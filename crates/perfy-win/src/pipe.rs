@@ -1,0 +1,820 @@
+//! Named pipes (ipc.md §3-§5): server instances and client handles in byte mode with overlapped I/O and
+//! timeouts, and the identity checks of both ends.
+//!
+//! - Server instances: `CreateNamedPipeW` with an explicit security descriptor, `PIPE_REJECT_REMOTE_CLIENTS`,
+//!   byte mode, bounded buffers, and `FILE_FLAG_FIRST_PIPE_INSTANCE` for the first instance (a name held by
+//!   another process then fails with `ERROR_ACCESS_DENIED`).
+//! - Clients: `CreateFileW` with `GENERIC_READ | FILE_WRITE_DATA` and `SECURITY_SQOS_PRESENT |
+//!   SECURITY_IDENTIFICATION`, so a squatting server obtains at most an identification-level token.
+//! - Server authentication by the client: the owner of the pipe ([`Pipe::owner_sid`], the descriptor read
+//!   through the handle) and the server process id ([`Pipe::server_process_id`]).
+//! - Client identity on the server: [`Pipe::client_token`], a checked `ImpersonateNamedPipeClient` +
+//!   `OpenThreadToken` + `RevertToSelf` sequence (the token is identification level at most), and
+//!   [`Pipe::client_session_id`].
+//!
+//! Every read and write has a timeout; an operation still pending when the handle is dropped is cancelled
+//! and waited for before its buffer and `OVERLAPPED` are freed.
+
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used
+)]
+
+use crate::bytes::wide_z;
+use crate::error::{CodeKind, Error, Result};
+use crate::sddl::SecurityDescriptor;
+use crate::secdesc;
+use crate::token::{Token, revert_or_abort};
+use std::cell::UnsafeCell;
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{
+    ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+    GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::{SECURITY_ATTRIBUTES, TOKEN_QUERY};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
+    FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT, WriteFile,
+};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    GetNamedPipeClientSessionId, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentThread, OpenThreadToken, WaitForSingleObject,
+};
+
+/// Prefix of local pipe paths.
+pub const LOCAL_PREFIX: &str = r"\\.\pipe\";
+/// Access requested by every Perfy client: `GENERIC_READ | FILE_WRITE_DATA` (never `GENERIC_WRITE`, whose
+/// `FILE_APPEND_DATA` bit is `FILE_CREATE_PIPE_INSTANCE`).
+pub const CLIENT_ACCESS: u32 = GENERIC_READ | FILE_WRITE_DATA;
+/// Longest pipe name accepted (without the prefix).
+pub const MAX_NAME: usize = 200;
+/// Largest single read.
+pub const READ_CHUNK: usize = 64 * 1024;
+/// How long one wait step lasts while a connect or a client open polls for a stop request or a free
+/// instance.
+const POLL: Duration = Duration::from_millis(50);
+
+/// Settings of a server instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerOptions {
+    /// `FILE_FLAG_FIRST_PIPE_INSTANCE`: fail if the name exists.
+    pub first_instance: bool,
+    /// `nMaxInstances` (1-254); must be the same for every instance of a name.
+    pub max_instances: u32,
+    /// Output buffer size in bytes (advisory).
+    pub out_buffer: u32,
+    /// Input buffer size in bytes (advisory).
+    pub in_buffer: u32,
+}
+
+/// True for the codes a pipe gives once the other end is gone.
+pub fn is_disconnect(e: &Error) -> bool {
+    matches!(
+        e.code(),
+        Some((
+            CodeKind::Win32,
+            ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED
+        ))
+    )
+}
+
+/// What a read gave.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadOutcome<'a> {
+    /// Bytes received (possibly empty).
+    Data(&'a [u8]),
+    /// Nothing arrived within the timeout; the read stays pending and is continued by the next call.
+    TimedOut,
+    /// The other end closed the pipe.
+    Closed,
+}
+
+fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > MAX_NAME || name.contains(['\0', '\\', '/']) {
+        return Err(Error::Malformed {
+            api: "CreateNamedPipeW",
+            what: "pipe name empty, too long or with a separator",
+        });
+    }
+    Ok(())
+}
+
+/// `now + timeout`, saturated at about a year.
+pub(crate) fn deadline_after(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout)
+        .or_else(|| now.checked_add(Duration::from_secs(365 * 86_400)))
+        .unwrap_or(now)
+}
+
+fn millis(d: Duration) -> u32 {
+    u32::try_from(d.as_millis())
+        .unwrap_or(u32::MAX - 1)
+        .min(u32::MAX - 1)
+}
+
+/// One overlapped operation slot: its `OVERLAPPED`, manual-reset event and buffer. The `OVERLAPPED` is boxed
+/// so that its address stays fixed while an operation is pending; neither it nor the buffer is touched from
+/// Rust until the operation has completed.
+struct Op {
+    ov: Box<UnsafeCell<OVERLAPPED>>,
+    event: OwnedHandle,
+    buf: Vec<u8>,
+    pending: bool,
+}
+
+impl Op {
+    fn new(capacity: usize) -> Result<Op> {
+        // SAFETY: no security attributes and no name; a manual-reset event, initially non-signalled.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(Error::last("CreateEventW"));
+        }
+        Ok(Op {
+            ov: Box::new(UnsafeCell::new(OVERLAPPED::default())),
+            // SAFETY: `event` is a handle just created and owned by nobody else.
+            event: unsafe { OwnedHandle::from_raw_handle(event) },
+            buf: vec![0; capacity],
+            pending: false,
+        })
+    }
+
+    /// Prepares the `OVERLAPPED` for a new operation. An operation still pending on this slot is cancelled
+    /// and waited for first, so that its `OVERLAPPED` and buffer are never reused while the kernel holds
+    /// them (SG1A-F11).
+    fn fresh(&mut self, handle: HANDLE) -> *mut OVERLAPPED {
+        self.cancel(handle);
+        *self.ov.get_mut() = OVERLAPPED {
+            hEvent: self.event.as_raw_handle(),
+            ..OVERLAPPED::default()
+        };
+        self.ov.get()
+    }
+
+    /// Waits up to `timeout` for the event; true once signalled.
+    fn wait(&self, timeout: Duration) -> Result<bool> {
+        // SAFETY: the event handle is owned by `self` and live.
+        let r = unsafe { WaitForSingleObject(self.event.as_raw_handle(), millis(timeout)) };
+        match r {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(Error::last("WaitForSingleObject")),
+        }
+    }
+
+    /// The result of the completed (or, with `block`, the pending) operation: bytes transferred or the
+    /// Win32 error code. Marks the slot free, unless the operation is still in progress
+    /// (`ERROR_IO_INCOMPLETE` without `block`): it then stays pending (SG1A-F10).
+    fn result(&mut self, handle: HANDLE, block: bool) -> std::result::Result<u32, u32> {
+        let mut n = 0u32;
+        // SAFETY: `handle` is the pipe the operation was started on and `ov` its OVERLAPPED, still at the same
+        // address; with `block` the call waits for the operation to finish, otherwise the event was signalled.
+        let ok = unsafe { GetOverlappedResult(handle, self.ov.get(), &mut n, i32::from(block)) };
+        if ok == 0 {
+            // SAFETY: reads the calling thread's last-error value; no preconditions.
+            let code = unsafe { GetLastError() };
+            if block || code != ERROR_IO_INCOMPLETE {
+                self.pending = false;
+            }
+            Err(code)
+        } else {
+            self.pending = false;
+            Ok(n)
+        }
+    }
+
+    /// Cancels a pending operation and waits until the OS no longer uses its buffer.
+    fn cancel(&mut self, handle: HANDLE) {
+        if !self.pending {
+            return;
+        }
+        // SAFETY: `handle` is live and `ov` identifies the pending operation; a failure (already completed)
+        // is harmless because the blocking result below waits for completion either way.
+        unsafe { CancelIoEx(handle, self.ov.get()) };
+        let _ = self.result(handle, true);
+    }
+}
+
+// SAFETY: the raw pointer inside OVERLAPPED is the event handle owned by the same `Op`; kernel handles and
+// the boxed OVERLAPPED and buffer may be used from any thread, and `Op` has no thread-affine state. It is not
+// `Sync`: operations take `&mut self`.
+unsafe impl Send for Op {}
+
+/// A named-pipe handle, server instance or client, with one read and one write slot.
+pub struct Pipe {
+    handle: OwnedHandle,
+    read: Op,
+    write: Op,
+}
+
+impl Pipe {
+    fn from_handle(handle: HANDLE) -> Result<Pipe> {
+        // SAFETY: `handle` is a valid pipe handle just opened or created and owned by nobody else.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        Ok(Pipe {
+            handle,
+            read: Op::new(READ_CHUNK)?,
+            write: Op::new(0)?,
+        })
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.handle.as_raw_handle()
+    }
+
+    /// The handle, for descriptor reads.
+    pub fn handle(&self) -> BorrowedHandle<'_> {
+        self.handle.as_handle()
+    }
+
+    /// Creates a server instance of `\\.\pipe\<name>` with the descriptor `sd` (`None`: the default
+    /// descriptor of the caller's token, for squatter tests only).
+    pub fn create_server(
+        name: &str,
+        sd: Option<&mut SecurityDescriptor>,
+        options: &ServerOptions,
+    ) -> Result<Pipe> {
+        check_name(name)?;
+        let path = wide_z(&format!("{LOCAL_PREFIX}{name}"));
+        let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+        if options.first_instance {
+            open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+        }
+        let pipe_mode =
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+        let attributes: Option<SECURITY_ATTRIBUTES> = sd.map(|sd| sd.attributes());
+        let sa_ptr = attributes
+            .as_ref()
+            .map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: `path` is a NUL-terminated UTF-16 string; `sa_ptr` is null or points to attributes whose
+        // descriptor is borrowed (through `sd`) for the whole call; the other arguments are plain values.
+        let h = unsafe {
+            CreateNamedPipeW(
+                path.as_ptr(),
+                open_mode,
+                pipe_mode,
+                options.max_instances.clamp(1, 254),
+                options.out_buffer,
+                options.in_buffer,
+                0,
+                sa_ptr,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            return Err(Error::last("CreateNamedPipeW"));
+        }
+        Pipe::from_handle(h)
+    }
+
+    /// Waits for a client on a server instance. Returns false if `stop` became true first (the wait is
+    /// cancelled). `ERROR_NO_DATA` (a client connected and left already) is returned as an error; the caller
+    /// calls [`Pipe::disconnect`] and connects again.
+    pub fn connect(&mut self, stop: &dyn Fn() -> bool) -> Result<bool> {
+        let h = self.raw();
+        let ov = self.read.fresh(h);
+        // SAFETY: the handle is a live server instance in overlapped mode; `ov` stays at a fixed address and
+        // is not touched until the operation completes or is cancelled.
+        let ok = unsafe { ConnectNamedPipe(self.raw(), ov) };
+        if ok == 0 {
+            // SAFETY: reads the calling thread's last-error value; no preconditions.
+            match unsafe { GetLastError() } {
+                ERROR_PIPE_CONNECTED => return Ok(true),
+                ERROR_IO_PENDING => {}
+                code => return Err(Error::win32("ConnectNamedPipe", code)),
+            }
+        }
+        self.read.pending = true;
+        loop {
+            if self.read.wait(POLL)? {
+                let h = self.raw();
+                return match self.read.result(h, false) {
+                    Ok(_) => Ok(true),
+                    Err(code) => Err(Error::win32("ConnectNamedPipe", code)),
+                };
+            }
+            if stop() {
+                let h = self.raw();
+                self.read.cancel(h);
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Ends the current connection of a server instance (unread data is discarded).
+    pub fn disconnect(&mut self) -> Result<()> {
+        let h = self.raw();
+        self.read.cancel(h);
+        self.write.cancel(h);
+        // SAFETY: the handle is a live server instance.
+        let ok = unsafe { DisconnectNamedPipe(h) };
+        if ok == 0 {
+            return Err(Error::last("DisconnectNamedPipe"));
+        }
+        Ok(())
+    }
+
+    /// Opens `\\.\pipe\<name>` as a client with [`CLIENT_ACCESS`], waiting up to `timeout` for a free
+    /// instance.
+    pub fn open_client(name: &str, timeout: Duration) -> Result<Pipe> {
+        check_name(name)?;
+        Pipe::open_path(&format!("{LOCAL_PREFIX}{name}"), CLIENT_ACCESS, timeout)
+    }
+
+    /// Opens a full pipe path (`\\<server>\pipe\<name>`) as a client with `access`, always with
+    /// identification-level SQOS; tests use it for the remote-rejection and access-mask checks.
+    pub fn open_path(path: &str, access: u32, timeout: Duration) -> Result<Pipe> {
+        let wide = wide_z(path);
+        let deadline = deadline_after(timeout);
+        loop {
+            // SAFETY: `wide` is a NUL-terminated UTF-16 string; no security attributes and no template; the
+            // flags request overlapped I/O and an identification-level token for the server.
+            let h = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    access,
+                    FILE_SHARE_NONE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                return Pipe::from_handle(h);
+            }
+            let e = Error::last("CreateFileW");
+            let now = Instant::now();
+            if e.code() != Some((CodeKind::Win32, ERROR_PIPE_BUSY)) || now >= deadline {
+                return Err(e);
+            }
+            let wait = deadline.saturating_duration_since(now).min(POLL);
+            // SAFETY: `wide` is a NUL-terminated UTF-16 string; a timeout is not an error here.
+            unsafe { WaitNamedPipeW(wide.as_ptr(), millis(wait).max(1)) };
+        }
+    }
+
+    /// Reads what is available, waiting up to `timeout`. A read that times out stays pending and is
+    /// continued by the next call.
+    pub fn read(&mut self, timeout: Duration) -> Result<ReadOutcome<'_>> {
+        let h = self.raw();
+        if !self.read.pending {
+            let ov = self.read.fresh(h);
+            let cap = u32::try_from(self.read.buf.len()).unwrap_or(u32::MAX);
+            // SAFETY: the buffer holds `cap` writable bytes and, like `ov`, is not touched until the read
+            // completes or is cancelled (Drop cancels and waits); the handle is live.
+            let ok =
+                unsafe { ReadFile(h, self.read.buf.as_mut_ptr(), cap, std::ptr::null_mut(), ov) };
+            if ok == 0 {
+                // SAFETY: reads the calling thread's last-error value; no preconditions.
+                match unsafe { GetLastError() } {
+                    ERROR_IO_PENDING => {}
+                    ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA => {
+                        return Ok(ReadOutcome::Closed);
+                    }
+                    code => return Err(Error::win32("ReadFile", code)),
+                }
+            }
+            self.read.pending = true;
+        }
+        if !self.read.wait(timeout)? {
+            return Ok(ReadOutcome::TimedOut);
+        }
+        match self.read.result(h, false) {
+            Ok(n) => {
+                let n = usize::try_from(n).unwrap_or(0).min(self.read.buf.len());
+                Ok(ReadOutcome::Data(self.read.buf.get(..n).unwrap_or(&[])))
+            }
+            Err(
+                ERROR_BROKEN_PIPE
+                | ERROR_PIPE_NOT_CONNECTED
+                | ERROR_NO_DATA
+                | ERROR_OPERATION_ABORTED,
+            ) => Ok(ReadOutcome::Closed),
+            Err(code) => Err(Error::win32("ReadFile", code)),
+        }
+    }
+
+    /// Writes all of `data` within `timeout`. On a timeout the write is cancelled and
+    /// `Error::Timeout{WriteFile}` returned; the stream may then hold a partial frame, so the caller closes
+    /// the pipe.
+    pub fn write_all(&mut self, data: &[u8], timeout: Duration) -> Result<()> {
+        let h = self.raw();
+        let deadline = deadline_after(timeout);
+        // A write left pending (none should be) is cancelled and waited for before its buffer is reused
+        // (SG1A-F10).
+        self.write.cancel(h);
+        self.write.buf.clear();
+        self.write.buf.extend_from_slice(data);
+        let mut done = 0usize;
+        while done < self.write.buf.len() {
+            let rest = self.write.buf.get(done..).unwrap_or(&[]);
+            let len = u32::try_from(rest.len()).unwrap_or(u32::MAX);
+            let ptr = rest.as_ptr();
+            let ov = self.write.fresh(h);
+            // SAFETY: `ptr` points to `len` readable bytes of the slot's buffer, which is not modified until
+            // the write completes or is cancelled; `ov` stays at a fixed address; the handle is live.
+            let ok = unsafe { WriteFile(h, ptr, len, std::ptr::null_mut(), ov) };
+            if ok == 0 {
+                // SAFETY: reads the calling thread's last-error value; no preconditions.
+                match unsafe { GetLastError() } {
+                    ERROR_IO_PENDING => {}
+                    code => return Err(Error::win32("WriteFile", code)),
+                }
+            }
+            self.write.pending = true;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // A failed wait leaves no write in flight on the buffer (SG1A-F10).
+            let signalled = match self.write.wait(remaining) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.write.cancel(h);
+                    return Err(e);
+                }
+            };
+            if !signalled {
+                self.write.cancel(h);
+                return Err(Error::Timeout { api: "WriteFile" });
+            }
+            match self.write.result(h, false) {
+                Ok(0) => {
+                    return Err(Error::Malformed {
+                        api: "WriteFile",
+                        what: "no byte written",
+                    });
+                }
+                Ok(n) => done = done.saturating_add(usize::try_from(n).unwrap_or(0)),
+                Err(code) => return Err(Error::win32("WriteFile", code)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Process id of the server end (client side).
+    pub fn server_process_id(&self) -> Result<u32> {
+        let mut pid = 0u32;
+        // SAFETY: the handle is a live pipe handle; `pid` is a valid out pointer.
+        let ok = unsafe { GetNamedPipeServerProcessId(self.raw(), &mut pid) };
+        if ok == 0 {
+            return Err(Error::last("GetNamedPipeServerProcessId"));
+        }
+        Ok(pid)
+    }
+
+    /// Process id of the client end (server side; diagnostics only, never authentication).
+    pub fn client_process_id(&self) -> Result<u32> {
+        let mut pid = 0u32;
+        // SAFETY: the handle is a live pipe handle; `pid` is a valid out pointer.
+        let ok = unsafe { GetNamedPipeClientProcessId(self.raw(), &mut pid) };
+        if ok == 0 {
+            return Err(Error::last("GetNamedPipeClientProcessId"));
+        }
+        Ok(pid)
+    }
+
+    /// Session id of the client end (server side).
+    pub fn client_session_id(&self) -> Result<u32> {
+        let mut session = 0u32;
+        // SAFETY: the handle is a live pipe handle; `session` is a valid out pointer.
+        let ok = unsafe { GetNamedPipeClientSessionId(self.raw(), &mut session) };
+        if ok == 0 {
+            return Err(Error::last("GetNamedPipeClientSessionId"));
+        }
+        Ok(session)
+    }
+
+    /// The owner SID of the pipe, from its security descriptor read through this handle (the client
+    /// opened it with `GENERIC_READ`, which includes `READ_CONTROL`).
+    pub fn owner_sid(&self) -> Result<String> {
+        let bytes = secdesc::read(self.handle())?;
+        secdesc::parse(&bytes)
+            .and_then(|d| d.owner)
+            .ok_or(Error::Malformed {
+                api: "GetKernelObjectSecurity",
+                what: "no owner in the pipe's descriptor",
+            })
+    }
+
+    /// The client's token (server side), through a checked `ImpersonateNamedPipeClient` + `OpenThreadToken` +
+    /// `RevertToSelf` sequence. The client must have written data first (`ERROR_CANNOT_IMPERSONATE`
+    /// otherwise). A client that opened with identification SQOS yields an identification-level token.
+    pub fn client_token(&self) -> Result<Token> {
+        // SAFETY: the handle is a live, connected server instance; the impersonation is reverted below on
+        // every path before this function returns.
+        let ok = unsafe { ImpersonateNamedPipeClient(self.raw()) };
+        if ok == 0 {
+            return Err(Error::last("ImpersonateNamedPipeClient"));
+        }
+        let mut raw: HANDLE = std::ptr::null_mut();
+        // SAFETY: returns the pseudo-handle of the calling thread; no preconditions.
+        let thread = unsafe { GetCurrentThread() };
+        // SAFETY: the pseudo-handle of the current thread is valid; the token is opened with the process's
+        // own security context (OpenAsSelf), as an identification-level token cannot open objects; `raw` is
+        // a valid out pointer.
+        let ok = unsafe { OpenThreadToken(thread, TOKEN_QUERY, 1, &mut raw) };
+        let opened = if ok == 0 {
+            Err(Error::last("OpenThreadToken"))
+        } else {
+            // SAFETY: `raw` is a token handle just opened and owned by nobody else.
+            Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+        };
+        revert_or_abort();
+        opened.map(Token::from_owned)
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        let h = self.raw();
+        self.read.cancel(h);
+        self.write.cancel(h);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::token::{ImpersonationLevel, process_user_sid};
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GENERIC_WRITE};
+
+    /// A unique test pipe name (`perfy-test-<random>`).
+    fn test_name() -> String {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(Instant::now().elapsed().as_nanos());
+        h.write_u32(std::process::id());
+        let a = h.finish();
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(a);
+        format!("perfy-test-{a:016x}{:016x}", h.finish())
+    }
+
+    fn console_sd(me: &str) -> SecurityDescriptor {
+        SecurityDescriptor::from_sddl(&format!(
+            "O:{me}D:P(A;;FA;;;{me})(A;;0x0012008B;;;S-1-5-18)"
+        ))
+        .unwrap()
+    }
+
+    const OPTIONS: ServerOptions = ServerOptions {
+        first_instance: true,
+        max_instances: 4,
+        out_buffer: 4096,
+        in_buffer: 4096,
+    };
+
+    fn server(name: &str) -> Pipe {
+        let me = process_user_sid().unwrap();
+        Pipe::create_server(name, Some(&mut console_sd(&me)), &OPTIONS).unwrap()
+    }
+
+    /// Accepts one client on another thread and returns the server instance.
+    fn accept(mut s: Pipe) -> std::thread::JoinHandle<Pipe> {
+        std::thread::spawn(move || {
+            assert!(s.connect(&|| false).unwrap());
+            s
+        })
+    }
+
+    fn read_exact(p: &mut Pipe, n: usize) -> Vec<u8> {
+        let mut got = Vec::new();
+        while got.len() < n {
+            match p.read(Duration::from_secs(5)).unwrap() {
+                ReadOutcome::Data(d) => got.extend_from_slice(d),
+                other => panic!("{other:?} after {} bytes", got.len()),
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn os_bytes_cross_in_both_directions_and_both_ends_identify_each_other() {
+        let name = test_name();
+        let accepted = accept(server(&name));
+        let mut client = Pipe::open_client(&name, Duration::from_secs(5)).unwrap();
+        let mut srv = accepted.join().unwrap();
+        client.write_all(b"hello", Duration::from_secs(5)).unwrap();
+        assert_eq!(read_exact(&mut srv, 5), b"hello");
+        let big = vec![7u8; 200_000];
+        let writer = std::thread::spawn(move || {
+            srv.write_all(&big, Duration::from_secs(10)).unwrap();
+            srv
+        });
+        assert_eq!(read_exact(&mut client, 200_000).len(), 200_000);
+        let srv = writer.join().unwrap();
+        let me = process_user_sid().unwrap();
+        assert_eq!(client.owner_sid().unwrap(), me);
+        assert_eq!(client.server_process_id().unwrap(), std::process::id());
+        assert_eq!(srv.client_process_id().unwrap(), std::process::id());
+        let token = srv.client_token().unwrap();
+        assert_eq!(token.user_sid().unwrap(), me);
+        assert_eq!(
+            token.impersonation_level().unwrap(),
+            ImpersonationLevel::Identification,
+            "SQOS identification: the server never gets more"
+        );
+        srv.client_session_id().unwrap();
+        drop(srv);
+        assert_eq!(
+            client.read(Duration::from_secs(5)).unwrap(),
+            ReadOutcome::Closed
+        );
+    }
+
+    #[test]
+    fn os_a_second_first_instance_is_refused_with_access_denied() {
+        let name = test_name();
+        let _first = server(&name);
+        let me = process_user_sid().unwrap();
+        let e = Pipe::create_server(&name, Some(&mut console_sd(&me)), &OPTIONS)
+            .err()
+            .unwrap();
+        assert_eq!(
+            e.code(),
+            Some((CodeKind::Win32, ERROR_ACCESS_DENIED)),
+            "{e}"
+        );
+        let more = ServerOptions {
+            first_instance: false,
+            ..OPTIONS
+        };
+        Pipe::create_server(&name, Some(&mut console_sd(&me)), &more)
+            .expect("the owner may add instances");
+    }
+
+    #[test]
+    fn os_a_read_times_out_and_continues() {
+        let name = test_name();
+        let accepted = accept(server(&name));
+        let mut client = Pipe::open_client(&name, Duration::from_secs(5)).unwrap();
+        let mut srv = accepted.join().unwrap();
+        assert_eq!(
+            srv.read(Duration::from_millis(50)).unwrap(),
+            ReadOutcome::TimedOut
+        );
+        client.write_all(b"x", Duration::from_secs(5)).unwrap();
+        assert_eq!(read_exact(&mut srv, 1), b"x");
+    }
+
+    /// Regression (SG1A-F11): connecting while a read is pending (after a timed-out read) cancels the read
+    /// before its OVERLAPPED is reused; the data sent afterwards is read normally.
+    #[test]
+    fn os_connect_after_a_timed_out_read_cancels_the_read() {
+        let name = test_name();
+        let accepted = accept(server(&name));
+        let mut client = Pipe::open_client(&name, Duration::from_secs(5)).unwrap();
+        let mut srv = accepted.join().unwrap();
+        assert_eq!(
+            srv.read(Duration::from_millis(50)).unwrap(),
+            ReadOutcome::TimedOut
+        );
+        assert!(srv.read.pending);
+        assert!(srv.connect(&|| false).unwrap(), "already connected");
+        assert!(!srv.read.pending, "the pending read was cancelled");
+        client.write_all(b"y", Duration::from_secs(5)).unwrap();
+        assert_eq!(read_exact(&mut srv, 1), b"y");
+    }
+
+    /// Regression (SG1A-F10): a read still in progress stays pending when its result is asked without
+    /// waiting (ERROR_IO_INCOMPLETE), so no second read is started on the same OVERLAPPED.
+    #[test]
+    fn os_an_incomplete_result_keeps_the_operation_pending() {
+        let name = test_name();
+        let accepted = accept(server(&name));
+        let mut client = Pipe::open_client(&name, Duration::from_secs(5)).unwrap();
+        let mut srv = accepted.join().unwrap();
+        assert_eq!(
+            client.read(Duration::from_millis(50)).unwrap(),
+            ReadOutcome::TimedOut
+        );
+        let h = client.raw();
+        assert_eq!(client.read.result(h, false), Err(ERROR_IO_INCOMPLETE));
+        assert!(client.read.pending, "still pending");
+        srv.write_all(b"z", Duration::from_secs(5)).unwrap();
+        assert_eq!(read_exact(&mut client, 1), b"z");
+    }
+
+    /// Regression (SG1A-F10): `write_all` cancels and waits for a write left pending before it reuses the
+    /// write buffer; the new data arrives after whatever part of the old write went through.
+    #[test]
+    fn os_write_all_cancels_a_pending_write_before_reusing_its_buffer() {
+        let name = test_name();
+        let accepted = accept(server(&name));
+        let mut client = Pipe::open_client(&name, Duration::from_secs(5)).unwrap();
+        let mut srv = accepted.join().unwrap();
+        let h = srv.raw();
+        srv.write.buf = vec![5u8; 1 << 20];
+        let len = u32::try_from(srv.write.buf.len()).unwrap();
+        let ptr = srv.write.buf.as_ptr();
+        let ov = srv.write.fresh(h);
+        // SAFETY: `ptr` points to `len` readable bytes of the slot's buffer, which stays untouched until the
+        // write completes or is cancelled (write_all below cancels and waits first); `ov` is the slot's boxed
+        // OVERLAPPED; the handle is live.
+        let ok = unsafe { WriteFile(h, ptr, len, std::ptr::null_mut(), ov) };
+        // SAFETY: reads the calling thread's last-error value; no preconditions.
+        assert!(ok == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING);
+        srv.write.pending = true;
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            let end = Instant::now() + Duration::from_secs(20);
+            while !got.ends_with(b"after") && Instant::now() < end {
+                if let ReadOutcome::Data(d) = client.read(Duration::from_millis(200)).unwrap() {
+                    got.extend_from_slice(d);
+                }
+            }
+            got
+        });
+        srv.write_all(b"after", Duration::from_secs(10)).unwrap();
+        assert!(!srv.write.pending);
+        let got = reader.join().unwrap();
+        assert!(got.ends_with(b"after"), "{} bytes", got.len());
+        assert!(got[..got.len() - 5].iter().all(|&b| b == 5));
+    }
+
+    #[test]
+    fn os_a_write_to_a_client_that_never_reads_times_out() {
+        let name = test_name();
+        let accepted = accept(server(&name));
+        let _client = Pipe::open_client(&name, Duration::from_secs(5)).unwrap();
+        let mut srv = accepted.join().unwrap();
+        let e = srv
+            .write_all(&vec![1u8; 1 << 20], Duration::from_millis(300))
+            .err()
+            .unwrap();
+        assert_eq!(e, Error::Timeout { api: "WriteFile" });
+    }
+
+    #[test]
+    fn os_connect_returns_false_on_stop() {
+        let mut s = server(&test_name());
+        assert!(!s.connect(&|| true).unwrap());
+    }
+
+    #[test]
+    fn os_a_missing_pipe_is_not_found() {
+        let e = Pipe::open_client(&test_name(), Duration::from_millis(100))
+            .err()
+            .unwrap();
+        assert_eq!(e.code(), Some((CodeKind::Win32, 2)), "{e}");
+    }
+
+    #[test]
+    fn os_generic_write_is_denied_by_the_client_mask_dacl() {
+        // A descriptor of the production shape with this user as a reader only (ipc.md §6.1).
+        let me = process_user_sid().unwrap();
+        let mut sd = SecurityDescriptor::from_sddl(&format!(
+            "O:{me}D:P(A;;FA;;;S-1-5-18)(A;;0x0012008B;;;{me})"
+        ))
+        .unwrap();
+        let name = test_name();
+        let _s = Pipe::create_server(&name, Some(&mut sd), &OPTIONS).unwrap();
+        let path = format!("{LOCAL_PREFIX}{name}");
+        let e = Pipe::open_path(&path, GENERIC_READ | GENERIC_WRITE, Duration::from_secs(1))
+            .err()
+            .unwrap();
+        assert!(e.is_access_denied(), "{e}");
+        let more = ServerOptions {
+            first_instance: false,
+            ..OPTIONS
+        };
+        let e = Pipe::create_server(&name, Some(&mut sd), &more)
+            .err()
+            .unwrap();
+        assert!(e.is_access_denied(), "a reader cannot add an instance: {e}");
+        Pipe::open_client(&name, Duration::from_secs(1)).expect("the reader mask is granted");
+    }
+
+    /// ipc.md §10: a connection through the loopback SMB path is refused (`PIPE_REJECT_REMOTE_CLIENTS`).
+    /// Needs the Server service, hence the `hw` tier.
+    #[test]
+    fn hw_a_remote_client_is_refused() {
+        let name = test_name();
+        let _s = server(&name);
+        let e = Pipe::open_path(
+            &format!(r"\\127.0.0.1\pipe\{name}"),
+            CLIENT_ACCESS,
+            Duration::from_secs(2),
+        )
+        .err()
+        .expect("refused");
+        // ERROR_BAD_NETPATH would mean the Server service is off and prove nothing.
+        assert!(e.is_access_denied(), "{e}");
+        Pipe::open_client(&name, Duration::from_secs(2)).expect("a local client is accepted");
+    }
+
+    #[test]
+    fn names_with_separators_are_refused() {
+        for bad in ["", "a\\b", "a/b", "a\0b"] {
+            assert!(Pipe::open_client(bad, Duration::ZERO).is_err(), "{bad:?}");
+        }
+    }
+}

@@ -1,0 +1,211 @@
+# cpu-layout ryzen-9-9950x3d: AMD Ryzen 9 9950X3D 16-Core Processor
+group cpu/pkg0/ccd0 kind=ccd class=0 cores=8 lps=16 core_ranks=0,1,2,3,4,5,6,7
+group cpu/pkg0/ccd1 kind=ccd class=0 cores=8 lps=16 core_ranks=8,9,10,11,12,13,14,15
+group cpu/pkg0 kind=package class=0 cores=16 lps=32 core_ranks=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+lp 0,0 cpu/pkg0/ccd0/core0/lp0
+lp 0,1 cpu/pkg0/ccd0/core0/lp1
+lp 0,2 cpu/pkg0/ccd0/core1/lp2
+lp 0,3 cpu/pkg0/ccd0/core1/lp3
+lp 0,4 cpu/pkg0/ccd0/core2/lp4
+lp 0,5 cpu/pkg0/ccd0/core2/lp5
+lp 0,6 cpu/pkg0/ccd0/core3/lp6
+lp 0,7 cpu/pkg0/ccd0/core3/lp7
+lp 0,8 cpu/pkg0/ccd0/core4/lp8
+lp 0,9 cpu/pkg0/ccd0/core4/lp9
+lp 0,10 cpu/pkg0/ccd0/core5/lp10
+lp 0,11 cpu/pkg0/ccd0/core5/lp11
+lp 0,12 cpu/pkg0/ccd0/core6/lp12
+lp 0,13 cpu/pkg0/ccd0/core6/lp13
+lp 0,14 cpu/pkg0/ccd0/core7/lp14
+lp 0,15 cpu/pkg0/ccd0/core7/lp15
+lp 0,16 cpu/pkg0/ccd1/core8/lp16
+lp 0,17 cpu/pkg0/ccd1/core8/lp17
+lp 0,18 cpu/pkg0/ccd1/core9/lp18
+lp 0,19 cpu/pkg0/ccd1/core9/lp19
+lp 0,20 cpu/pkg0/ccd1/core10/lp20
+lp 0,21 cpu/pkg0/ccd1/core10/lp21
+lp 0,22 cpu/pkg0/ccd1/core11/lp22
+lp 0,23 cpu/pkg0/ccd1/core11/lp23
+lp 0,24 cpu/pkg0/ccd1/core12/lp24
+lp 0,25 cpu/pkg0/ccd1/core12/lp25
+lp 0,26 cpu/pkg0/ccd1/core13/lp26
+lp 0,27 cpu/pkg0/ccd1/core13/lp27
+lp 0,28 cpu/pkg0/ccd1/core14/lp28
+lp 0,29 cpu/pkg0/ccd1/core14/lp29
+lp 0,30 cpu/pkg0/ccd1/core15/lp30
+lp 0,31 cpu/pkg0/ccd1/core15/lp31
+fact cpu.vendor = AuthenticAMD
+fact cpu.family = 0x1A
+fact cpu.model = 0x44
+fact cpu.stepping = 0x0
+fact cpu.pkg0.ccd0.kind = ccd
+fact cpu.pkg0.ccd0.efficiency_class = 0
+fact cpu.pkg0.ccd0.cores = 8
+fact cpu.pkg0.ccd0.lps = 16
+fact cpu.pkg0.ccd0.l2_bytes = 1048576
+fact cpu.pkg0.ccd0.l3_bytes = 100663296
+fact cpu.pkg0.ccd1.kind = ccd
+fact cpu.pkg0.ccd1.efficiency_class = 0
+fact cpu.pkg0.ccd1.cores = 8
+fact cpu.pkg0.ccd1.lps = 16
+fact cpu.pkg0.ccd1.l2_bytes = 1048576
+fact cpu.pkg0.ccd1.l3_bytes = 33554432
+fact cpu.hybrid = no
+fact cpu.smt = yes
+series cpu.busy cpu/pkg0/ccd0/core0/lp0 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core0/lp0 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd0/core0/lp1 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core0/lp1 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd0/core1/lp2 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core1/lp2 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd0/core1/lp3 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core1/lp3 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd0/core2/lp4 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core2/lp4 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd0/core2/lp5 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core2/lp5 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd0/core3/lp6 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core3/lp6 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd0/core3/lp7 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core3/lp7 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd0/core4/lp8 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core4/lp8 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd0/core4/lp9 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core4/lp9 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd0/core5/lp10 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core5/lp10 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd0/core5/lp11 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core5/lp11 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd0/core6/lp12 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core6/lp12 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd0/core6/lp13 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core6/lp13 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd0/core7/lp14 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core7/lp14 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd0/core7/lp15 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd0/core7/lp15 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core8/lp16 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core8/lp16 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core8/lp17 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core8/lp17 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core9/lp18 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core9/lp18 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core9/lp19 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core9/lp19 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core10/lp20 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core10/lp20 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core10/lp21 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core10/lp21 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core11/lp22 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core11/lp22 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core11/lp23 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core11/lp23 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core12/lp24 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core12/lp24 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core12/lp25 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core12/lp25 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core13/lp26 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core13/lp26 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core13/lp27 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core13/lp27 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core14/lp28 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core14/lp28 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core14/lp29 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core14/lp29 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core15/lp30 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core15/lp30 pdh-cpu Count State 1
+series cpu.busy cpu/pkg0/ccd1/core15/lp31 pdh-cpu Ratio Gauge 0.001
+series cpu.parked cpu/pkg0/ccd1/core15/lp31 pdh-cpu Count State 1
+series cpu.freq.actual cpu/pkg0/ccd0/core0 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd0/core0 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.actual cpu/pkg0/ccd0/core1 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd0/core1 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.actual cpu/pkg0/ccd0/core2 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd0/core2 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.actual cpu/pkg0/ccd0/core3 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd0/core3 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.actual cpu/pkg0/ccd0/core4 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd0/core4 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.actual cpu/pkg0/ccd0/core5 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd0/core5 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.actual cpu/pkg0/ccd0/core6 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd0/core6 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.actual cpu/pkg0/ccd0/core7 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd0/core7 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.actual cpu/pkg0/ccd1/core8 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd1/core8 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.actual cpu/pkg0/ccd1/core9 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd1/core9 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.actual cpu/pkg0/ccd1/core10 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd1/core10 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.actual cpu/pkg0/ccd1/core11 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd1/core11 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.actual cpu/pkg0/ccd1/core12 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd1/core12 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.actual cpu/pkg0/ccd1/core13 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd1/core13 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.actual cpu/pkg0/ccd1/core14 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd1/core14 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.actual cpu/pkg0/ccd1/core15 pdh-cpu Hertz Gauge 1000000
+series cpu.freq.effective cpu/pkg0/ccd1/core15 pdh-cpu Hertz Gauge 1000000
+series cpu.busy cpu/pkg0/ccd0 pdh-cpu Ratio Gauge 0.001
+series cpu.utility cpu/pkg0/ccd0 pdh-cpu Ratio Gauge 0.001
+series cpu.privileged cpu/pkg0/ccd0 pdh-cpu Ratio Gauge 0.001
+series cpu.dpc cpu/pkg0/ccd0 pdh-cpu Ratio Gauge 0.001
+series cpu.interrupt cpu/pkg0/ccd0 pdh-cpu Ratio Gauge 0.001
+series cpu.performance cpu/pkg0/ccd0 pdh-cpu Ratio Gauge 0.001
+series cpu.freq.actual cpu/pkg0/ccd0 pdh-cpu Hertz Gauge 1000000
+series cpu.busy cpu/pkg0/ccd1 pdh-cpu Ratio Gauge 0.001
+series cpu.utility cpu/pkg0/ccd1 pdh-cpu Ratio Gauge 0.001
+series cpu.privileged cpu/pkg0/ccd1 pdh-cpu Ratio Gauge 0.001
+series cpu.dpc cpu/pkg0/ccd1 pdh-cpu Ratio Gauge 0.001
+series cpu.interrupt cpu/pkg0/ccd1 pdh-cpu Ratio Gauge 0.001
+series cpu.performance cpu/pkg0/ccd1 pdh-cpu Ratio Gauge 0.001
+series cpu.freq.actual cpu/pkg0/ccd1 pdh-cpu Hertz Gauge 1000000
+series cpu.busy cpu/pkg0 pdh-cpu Ratio Gauge 0.001
+series cpu.utility cpu/pkg0 pdh-cpu Ratio Gauge 0.001
+series cpu.privileged cpu/pkg0 pdh-cpu Ratio Gauge 0.001
+series cpu.dpc cpu/pkg0 pdh-cpu Ratio Gauge 0.001
+series cpu.interrupt cpu/pkg0 pdh-cpu Ratio Gauge 0.001
+series cpu.performance cpu/pkg0 pdh-cpu Ratio Gauge 0.001
+series cpu.freq.actual cpu/pkg0 pdh-cpu Hertz Gauge 1000000
+series cpu.performance.limit cpu/pkg0 pdh-cpu Ratio Gauge 0.001
+series cpu.performance.limit.flags cpu/pkg0 pdh-cpu Count State 1
+series cpu.power.package cpu/pkg0 emi Watt Gauge 0.1
+series cpu.energy.package cpu/pkg0 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd0/core0 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd0/core0 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd0/core1 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd0/core1 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd0/core2 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd0/core2 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd0/core3 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd0/core3 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd0/core4 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd0/core4 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd0/core5 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd0/core5 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd0/core6 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd0/core6 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd0/core7 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd0/core7 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd1/core8 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd1/core8 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd1/core9 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd1/core9 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd1/core10 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd1/core10 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd1/core11 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd1/core11 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd1/core12 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd1/core12 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd1/core13 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd1/core13 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd1/core14 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd1/core14 emi Joule Delta 0.001
+series cpu.power.core cpu/pkg0/ccd1/core15 emi Watt Gauge 0.1
+series cpu.energy.core cpu/pkg0/ccd1/core15 emi Joule Delta 0.001
+series cpu.power.cores cpu/pkg0/ccd0 emi Watt Gauge 0.1
+series cpu.power.cores cpu/pkg0/ccd1 emi Watt Gauge 0.1
+series cpu.power.cores cpu/pkg0 emi Watt Gauge 0.1
+series cpu.power.noncore cpu/pkg0 emi Watt Gauge 0.1

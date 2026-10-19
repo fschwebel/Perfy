@@ -1,0 +1,7 @@
+5 series in 1 sample group(s)
+id  metric             entity         source   unit  kind   resolution  group
+ 1  cpu.busy           cpu/pkg0       pdh-cpu  %     gauge       0.1 %  1 fast (1 s)
+ 2  cpu.busy           cpu/pkg0/ccd1  pdh-cpu  %     gauge       0.1 %  1 fast (1 s)
+ 3  cpu.tctl           cpu/pkg0       rmsdk    °C    gauge    0.125 °C  1 fast (1 s)
+ 4  mem.used           mem            pdh-mem  B     gauge   1048576 B  1 fast (1 s)
+ 5  cpu.power.package  cpu/pkg0       emi      W     gauge       0.1 W  1 fast (1 s)

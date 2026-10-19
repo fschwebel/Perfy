@@ -1,0 +1,782 @@
+//! Inventory snapshots (docs/design/storage.md section 4, sensors.md section 12): the `inventory_snapshot`
+//! table holds a snapshot only when its facts differ from the last stored one, and each differing key gets an
+//! `InventoryChange` event in the same transaction, so the change events and the snapshots never disagree.
+//!
+//! Blob format (version 1): a version byte, the item count (varint, at most `inventory::MAX_ITEMS`), then per
+//! item the key and the value, each as a byte length (varint) and UTF-8 bytes. Decoding is bounded like every
+//! blob and re-checks the key grammar, the value rules and the key order.
+
+use crate::bytes::{DecodeError, Reader, Writer};
+use crate::event::{self, Event};
+use perfy_model::inventory::{self, Item, Snapshot};
+use perfy_model::time::Timestamp;
+use rusqlite::{Connection, OptionalExtension};
+
+/// Version byte of the snapshot blob.
+const VERSION: u8 = 1;
+
+/// Encodes a snapshot's items.
+pub fn encode(snapshot: &Snapshot) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(VERSION);
+    w.varint(snapshot.items().len() as u64);
+    for item in snapshot.items() {
+        for text in [&item.key, &item.value] {
+            w.varint(text.len() as u64);
+            w.bytes(text.as_bytes());
+        }
+    }
+    w.into_vec()
+}
+
+fn text(r: &mut Reader<'_>, what: &'static str, max: usize) -> Result<String, DecodeError> {
+    let n = r.count(what, max as u64)?;
+    String::from_utf8(r.bytes(n)?.to_vec()).map_err(|_| DecodeError::Invalid(what))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Snapshots decoded on this thread (R18-F01: the writer must not decode the whole table per snapshot).
+    static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Decodes a stored snapshot taken at `ts`.
+pub fn decode(ts: Timestamp, data: &[u8]) -> Result<Snapshot, DecodeError> {
+    #[cfg(test)]
+    DECODED.with(|d| d.set(d.get() + 1));
+    let mut r = Reader::new(data);
+    if r.u8()? != VERSION {
+        return Err(DecodeError::Invalid("inventory snapshot version"));
+    }
+    let n = r.count("inventory items", inventory::MAX_ITEMS as u64)?;
+    let mut items = Vec::with_capacity(n);
+    for _ in 0..n {
+        let key = text(&mut r, "inventory key", inventory::MAX_KEY)?;
+        let value = text(&mut r, "inventory value", inventory::MAX_VALUE)?;
+        items.push(Item { key, value });
+    }
+    r.finish()?;
+    Snapshot::from_sorted(ts, items).map_err(|_| DecodeError::Invalid("inventory item"))
+}
+
+/// The last stored snapshot that decodes (a row that does not decode is skipped), or `None`.
+pub fn latest(conn: &Connection) -> rusqlite::Result<Option<Snapshot>> {
+    let mut st =
+        conn.prepare("SELECT ts, data FROM inventory_snapshot ORDER BY id DESC LIMIT 16")?;
+    let rows = st
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .find_map(|(ts, data)| decode(Timestamp::from_micros(ts), &data).ok()))
+}
+
+/// Snapshots stored within `[from, to)` at most (a burst of device changes stores a few).
+pub const MAX_HISTORY: usize = 1000;
+
+/// The snapshots in effect over `[from, to)`: the last one taken before `from` and those taken within the
+/// range (by time, at most [`MAX_HISTORY`]); rows that do not decode are skipped.
+pub fn history(
+    conn: &Connection,
+    from: Timestamp,
+    to: Timestamp,
+) -> rusqlite::Result<(Option<Snapshot>, Vec<Snapshot>)> {
+    // The lower bound of the first query is i64::MIN: the snapshots before `from`, newest first.
+    let decoded = |sql: &str, lo: i64, hi: i64, limit: i64| -> rusqlite::Result<Vec<Snapshot>> {
+        let mut st = conn.prepare(sql)?;
+        let rows = st
+            .query_map((lo, hi, limit), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(ts, data)| decode(Timestamp::from_micros(ts), &data).ok())
+            .collect())
+    };
+    let before = decoded(
+        "SELECT ts, data FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts DESC, id DESC LIMIT ?3",
+        i64::MIN,
+        from.micros(),
+        16,
+    )?
+    .into_iter()
+    .next();
+    let within = decoded(
+        "SELECT ts, data FROM inventory_snapshot WHERE ts >= ?1 AND ts < ?2 ORDER BY ts, id LIMIT ?3",
+        from.micros(),
+        to.micros(),
+        MAX_HISTORY as i64,
+    )?;
+    Ok((before, within))
+}
+
+/// The number of stored snapshots and the time of the last one.
+pub fn summary(conn: &Connection) -> rusqlite::Result<(u64, Option<Timestamp>)> {
+    let (n, last): (i64, Option<i64>) = conn.query_row(
+        "SELECT count(*), max(ts) FROM inventory_snapshot",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((
+        u64::try_from(n).unwrap_or(0),
+        last.map(Timestamp::from_micros),
+    ))
+}
+
+/// What [`record`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Recorded {
+    /// A snapshot row was written (its facts differ from the last stored snapshot, or none was stored).
+    pub stored: bool,
+    /// Change events written (none for the first snapshot).
+    pub changes: usize,
+}
+
+/// The keys of every stored snapshot, read from the table once and then kept up to date by the snapshots
+/// [`record_with`] stores (R18-F01): the check of keys new to the inventory decodes the table once per writer,
+/// not once per snapshot that adds a key. In memory only; no schema change.
+#[derive(Debug, Default)]
+pub struct KeysSeen(Option<std::collections::BTreeSet<String>>);
+
+impl KeysSeen {
+    pub fn new() -> KeysSeen {
+        KeysSeen(None)
+    }
+
+    /// The keys, read from every stored snapshot on the first call (rows that do not decode are skipped).
+    fn get(&mut self, conn: &Connection) -> rusqlite::Result<&std::collections::BTreeSet<String>> {
+        if self.0.is_none() {
+            let mut keys = std::collections::BTreeSet::new();
+            let mut st = conn.prepare("SELECT ts, data FROM inventory_snapshot")?;
+            let mut rows = st.query([])?;
+            while let Some(row) = rows.next()? {
+                let (ts, data): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
+                if let Ok(s) = decode(Timestamp::from_micros(ts), &data) {
+                    keys.extend(s.items().iter().map(|i| i.key.clone()));
+                }
+            }
+            self.0 = Some(keys);
+        }
+        Ok(self.0.get_or_insert_default())
+    }
+
+    /// Adds the keys of a snapshot that was stored.
+    fn add(&mut self, snapshot: &Snapshot) {
+        if let Some(keys) = &mut self.0 {
+            keys.extend(snapshot.items().iter().map(|i| i.key.clone()));
+        }
+    }
+}
+
+/// [`record_with`] with keys read from the table for this call only (tests, one-off callers).
+pub fn record(conn: &mut Connection, snapshot: &Snapshot) -> rusqlite::Result<Recorded> {
+    record_with(conn, snapshot, &mut KeysSeen::new())
+}
+
+/// Stores `snapshot` if its facts differ from the last stored snapshot, with one `InventoryChange` event per
+/// differing key, in one transaction. No event for: an indexed key that appears while no key of the previous
+/// snapshot has its field ([`new_field`]); a key without an index that appears for the first time in any stored
+/// snapshot ([`new_key`], LUI-08: a release that adds `system.manufacturer`; `seen` holds the stored keys); a
+/// `not_available.*` placeholder ([`is_placeholder`]), which records why a fact is missing, not a fact.
+pub fn record_with(
+    conn: &mut Connection,
+    snapshot: &Snapshot,
+    seen: &mut KeysSeen,
+) -> rusqlite::Result<Recorded> {
+    let tx = conn.transaction()?;
+    let previous = latest(&tx)?;
+    store_after(tx, previous, snapshot, seen)
+}
+
+/// The facts of some families read again, to be stored onto the latest stored snapshot (LC-06, N3L-F05).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FamiliesReading {
+    /// The families read again (`perfy_model::inventory::in_any_family`, with their `not_available.<family>`
+    /// placeholders).
+    pub families: Vec<&'static str>,
+    /// A snapshot that holds the facts of these families as read, taken at the time of the reading; its other
+    /// facts are not stored.
+    pub reading: Snapshot,
+}
+
+/// Stores the facts of `reading.families` onto the latest stored snapshot, in one transaction: every other fact
+/// comes from that snapshot, so a reading built on an older one never stores the older facts again as change
+/// events (N3L-F05), and the row is stamped with the reading's time. Nothing is stored without a stored snapshot,
+/// when the latest stored snapshot is newer than the reading (its facts are newer), or when the merged facts are
+/// those of the latest; otherwise as [`record_with`].
+pub fn record_families_with(
+    conn: &mut Connection,
+    reading: &FamiliesReading,
+    seen: &mut KeysSeen,
+) -> rusqlite::Result<Recorded> {
+    let tx = conn.transaction()?;
+    let Some(previous) = latest(&tx)? else {
+        return Ok(Recorded::default());
+    };
+    if previous.taken_at > reading.reading.taken_at {
+        return Ok(Recorded::default());
+    }
+    let merged = previous.with_families_replaced(
+        &reading.families,
+        reading.reading.items(),
+        reading.reading.taken_at,
+    );
+    store_after(tx, Some(previous), &merged, seen)
+}
+
+/// The body of [`record_with`]: stores `snapshot` after `previous` (the latest stored, read in `tx`) when its facts
+/// differ, with its change events, and commits.
+fn store_after(
+    tx: rusqlite::Transaction<'_>,
+    previous: Option<Snapshot>,
+    snapshot: &Snapshot,
+    seen: &mut KeysSeen,
+) -> rusqlite::Result<Recorded> {
+    if previous.as_ref().is_some_and(|p| p.same_facts(snapshot)) {
+        return Ok(Recorded::default());
+    }
+    let changes = match previous {
+        None => Vec::new(),
+        Some(p) => {
+            let known = fields(&p);
+            let candidates: Vec<inventory::Change> = inventory::diff(&p, snapshot)
+                .into_iter()
+                .filter(|c| !new_field(&known, c) && !is_placeholder(&c.key))
+                .collect();
+            // The stored keys are read only when a key without an index appears (R19-F01: reading them for
+            // every changed snapshot decoded the whole table once per writer, at each service start).
+            if candidates.iter().any(new_key) {
+                let stored = seen.get(&tx)?;
+                candidates
+                    .into_iter()
+                    .filter(|c| !(new_key(c) && !stored.contains(&c.key)))
+                    .collect()
+            } else {
+                candidates
+            }
+        }
+    };
+    tx.execute(
+        "INSERT INTO inventory_snapshot (ts, data) VALUES (?1, ?2)",
+        (snapshot.taken_at.micros(), encode(snapshot)),
+    )?;
+    for c in &changes {
+        event::insert(
+            &tx,
+            &Event::InventoryChange {
+                ts: snapshot.taken_at,
+                key: c.key.clone(),
+                old: c.old.clone(),
+                new: c.new.clone(),
+            },
+        )?;
+    }
+    tx.commit()?;
+    seen.add(snapshot);
+    Ok(Recorded {
+        stored: true,
+        changes: changes.len(),
+    })
+}
+
+/// The field of an indexed key, its numeric segments replaced by `#` (`net.0.alias` -> `net.#.alias`); `None`
+/// for a key without an index (`net.count`, `pagefile.mode`).
+fn field(key: &str) -> Option<String> {
+    let mut indexed = false;
+    let parts: Vec<&str> = key
+        .split('.')
+        .map(|p| {
+            if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+                indexed = true;
+                "#"
+            } else {
+                p
+            }
+        })
+        .collect();
+    indexed.then(|| parts.join("."))
+}
+
+/// The fields of the indexed keys of `snapshot`.
+fn fields(snapshot: &Snapshot) -> std::collections::BTreeSet<String> {
+    snapshot
+        .items()
+        .iter()
+        .filter_map(|i| field(&i.key))
+        .collect()
+}
+
+/// An indexed key added while no key of the previous snapshot had its field: the collector learned a new fact
+/// (a release that adds `gpu.N.name` or `net.N.alias`), not a hardware change, so no event is written (CR-R10-F01:
+/// the first snapshot after the upgrade wrote one `(absent) -> <alias>` event per interface). The device counts
+/// (`gpu.count`, `net.count`) and keys without an index keep their events, so a first device of a kind is still
+/// recorded by its count.
+fn new_field(known: &std::collections::BTreeSet<String>, c: &inventory::Change) -> bool {
+    c.old.is_none() && field(&c.key).is_some_and(|f| !known.contains(&f))
+}
+
+/// A `not_available.<family>` key: the collector's note that the agent has not reported the family yet (LUI-08).
+fn is_placeholder(key: &str) -> bool {
+    key.starts_with("not_available.")
+}
+
+/// Whether `c` adds a key without an index other than a device count (`gpu.count`) or a query error
+/// (`x3d.error`, `power.error`; R18-F04: the first error of a family is an event): such a key is new to the
+/// inventory (a release that starts collecting it) unless an earlier snapshot had it.
+fn new_key(c: &inventory::Change) -> bool {
+    c.old.is_none()
+        && field(&c.key).is_none()
+        && !c.key.ends_with(".count")
+        && !c.key.ends_with(".error")
+}
+
+/// The id of the last snapshot row, for tests and diagnostics.
+pub fn last_id(conn: &Connection) -> rusqlite::Result<Option<i64>> {
+    conn.query_row("SELECT max(id) FROM inventory_snapshot", [], |r| r.get(0))
+        .optional()
+        .map(Option::flatten)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{Access, open};
+    use perfy_testkit::TestDir;
+    use perfy_testkit::check;
+
+    fn snap(secs: i64, items: &[(&str, &str)]) -> Snapshot {
+        Snapshot::new(
+            Timestamp::from_secs(secs),
+            items
+                .iter()
+                .map(|(k, v)| Item::new(k, v).expect("item"))
+                .collect(),
+        )
+        .expect("snapshot")
+    }
+
+    #[test]
+    fn snapshots_round_trip_and_bad_blobs_are_errors() {
+        let s = snap(5, &[("gpu.0.bar_max", "256 MiB"), ("wsl.config", "absent")]);
+        let blob = encode(&s);
+        assert_eq!(decode(s.taken_at, &blob), Ok(s.clone()));
+        let mut longer = blob.clone();
+        longer.push(0);
+        assert!(decode(s.taken_at, &longer).is_err());
+        assert!(decode(s.taken_at, &blob[..blob.len() - 1]).is_err());
+        assert!(decode(s.taken_at, &[2, 0]).is_err(), "unknown version");
+        // Keys out of order are refused.
+        let swapped = [1, 2, 1, b'b', 0, 1, b'a', 0];
+        assert!(decode(s.taken_at, &swapped).is_err());
+        // An item count above the limit is refused before any allocation.
+        assert!(decode(s.taken_at, &[1, 0x81, 0x80, 0x01]).is_err());
+    }
+
+    /// N3L-F05: a reading of the power family built on an older snapshot is stored onto the latest one: the memory
+    /// speed that changed since stays, and the only event is the power plan's.
+    #[test]
+    fn a_reading_of_some_families_is_stored_onto_the_latest_snapshot_without_its_older_facts() {
+        let dir = TestDir::new("store-inventory-families");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let base = [
+            ("memory.0.configured_speed", "4800"),
+            ("power.plan", "Balanced"),
+        ];
+        record(&mut conn, &snap(10, &base)).expect("first");
+        let newer = [
+            ("memory.0.configured_speed", "6000"),
+            ("power.plan", "Balanced"),
+        ];
+        record(&mut conn, &snap(20, &newer)).expect("newer");
+        let reading = FamiliesReading {
+            families: vec!["power"],
+            reading: snap(
+                30,
+                &[
+                    ("memory.0.configured_speed", "4800"),
+                    ("power.plan", "High performance"),
+                ],
+            ),
+        };
+        let recorded =
+            record_families_with(&mut conn, &reading, &mut KeysSeen::new()).expect("reading");
+        assert_eq!((recorded.stored, recorded.changes), (true, 1));
+        let stored = latest(&conn).expect("latest").expect("a snapshot");
+        assert_eq!(
+            stored,
+            snap(
+                30,
+                &[
+                    ("memory.0.configured_speed", "6000"),
+                    ("power.plan", "High performance")
+                ]
+            )
+        );
+        let events =
+            crate::event::load_range(&conn, Timestamp::from_secs(25), Timestamp::from_secs(40))
+                .expect("events");
+        let keys: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::InventoryChange { key, .. } => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, ["power.plan"]);
+    }
+
+    /// N3L-F05: a reading is not stored without a stored snapshot to put it on, nor when the latest stored
+    /// snapshot is newer than the reading.
+    #[test]
+    fn a_reading_older_than_the_latest_snapshot_or_without_one_stores_nothing() {
+        let dir = TestDir::new("store-inventory-families-none");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let reading = |secs| FamiliesReading {
+            families: vec!["power"],
+            reading: snap(secs, &[("power.plan", "High performance")]),
+        };
+        let mut seen = KeysSeen::new();
+        let empty = record_families_with(&mut conn, &reading(15), &mut seen).expect("empty store");
+        record(&mut conn, &snap(20, &[("power.plan", "Balanced")])).expect("snapshot");
+        let older = record_families_with(&mut conn, &reading(15), &mut seen).expect("older");
+        assert_eq!((empty.stored, older.stored), (false, false));
+        assert_eq!(
+            summary(&conn).expect("summary"),
+            (1, Some(Timestamp::from_secs(20)))
+        );
+    }
+
+    #[test]
+    fn snapshot_decoding_never_panics_on_arbitrary_bytes() {
+        check("inventory-blob", 5_000, |rng, _| {
+            let n = rng.below(300) as usize;
+            let mut b = rng.bytes(n);
+            if let Some(first) = b.first_mut() {
+                *first = VERSION;
+            }
+            let _ = decode(Timestamp::from_secs(0), &b);
+            Ok(())
+        });
+    }
+
+    /// R18-F01: the check of keys new to the inventory reads the stored snapshots once per writer, not once
+    /// per snapshot that adds a key: after 200 stored snapshots, 20 snapshots that each add a new key decode
+    /// the 200 rows at most once more (plus the latest snapshot of each record), and still write no event for
+    /// the new keys.
+    #[test]
+    fn new_keys_are_checked_without_decoding_every_stored_snapshot_again() {
+        let dir = TestDir::new("store-inventory-keys");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = crate::writer::Writer::resume(conn, crate::writer::StagePolicy::default())
+            .expect("writer");
+        for t in 0..200 {
+            w.record_inventory(&snap(t, &[("wsl.config", &format!("v{t}"))]))
+                .expect("record");
+        }
+        DECODED.with(|d| d.set(0));
+        let mut keys = vec![("wsl.config".to_owned(), "v199".to_owned())];
+        let mut changes = 0;
+        for (i, c) in ('a'..='t').enumerate() {
+            keys.push((format!("new{c}.state"), "on".to_owned()));
+            let items: Vec<(&str, &str)> =
+                keys.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let r = w
+                .record_inventory(&snap(1000 + i as i64, &items))
+                .expect("record");
+            assert!(r.stored);
+            changes += r.changes;
+        }
+        assert_eq!(changes, 0, "a key new to the inventory writes no event");
+        let decoded = DECODED.with(std::cell::Cell::get);
+        assert!(decoded <= 200 + 20 + 20, "{decoded} snapshots decoded");
+    }
+
+    /// R19-F01: a new writer (a service start) whose first changed snapshot adds no key without an index does not
+    /// read the stored keys, so it decodes no more than the latest snapshots, however many are stored.
+    #[test]
+    fn a_change_of_known_keys_does_not_read_every_stored_snapshot() {
+        let dir = TestDir::new("store-inventory-known");
+        let path = dir.join("perfy.db");
+        {
+            let conn = open(&path, Access::ReadWrite).expect("open");
+            let mut w = crate::writer::Writer::resume(conn, crate::writer::StagePolicy::default())
+                .expect("writer");
+            for t in 0..200 {
+                w.record_inventory(&snap(t, &[("wsl.config", &format!("v{t}"))]))
+                    .expect("record");
+            }
+        }
+        let conn = open(&path, Access::ReadWrite).expect("open");
+        let mut w = crate::writer::Writer::resume(conn, crate::writer::StagePolicy::default())
+            .expect("writer");
+        DECODED.with(|d| d.set(0));
+        let r = w
+            .record_inventory(&snap(1000, &[("wsl.config", "changed")]))
+            .expect("record");
+        assert_eq!((r.stored, r.changes), (true, 1));
+        let decoded = DECODED.with(std::cell::Cell::get);
+        assert!(decoded <= 16, "{decoded} snapshots decoded");
+    }
+
+    /// The history of a range: the last snapshot before it and those within it, by time.
+    #[test]
+    fn the_history_of_a_range_starts_with_the_snapshot_in_effect() {
+        let dir = TestDir::new("store-inventory-history");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        for (t, v) in [(10, "a"), (20, "b"), (30, "c"), (40, "d")] {
+            record(&mut conn, &snap(t, &[("wsl.config", v)])).expect("record");
+        }
+        let (before, within) =
+            history(&conn, Timestamp::from_secs(25), Timestamp::from_secs(40)).expect("history");
+        assert_eq!(before.map(|s| s.taken_at), Some(Timestamp::from_secs(20)));
+        let at: Vec<Timestamp> = within.iter().map(|s| s.taken_at).collect();
+        assert_eq!(at, [Timestamp::from_secs(30)], "the end is exclusive");
+        let (before, within) =
+            history(&conn, Timestamp::from_secs(0), Timestamp::from_secs(15)).expect("history");
+        assert!(before.is_none() && within.len() == 1);
+    }
+
+    /// The first snapshot is stored without events; an identical one is not stored again; a difference stores
+    /// the snapshot with one change event per key, in the same transaction.
+    #[test]
+    fn only_differing_snapshots_are_stored_with_one_event_per_change() {
+        let dir = TestDir::new("store-inventory");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let a = snap(
+            10,
+            &[
+                ("gpu.0.bar_max", "256 MiB"),
+                ("pagefile.mode", "system managed"),
+                ("wsl.config", "present"),
+            ],
+        );
+        assert_eq!(
+            record(&mut conn, &a).expect("record"),
+            Recorded {
+                stored: true,
+                changes: 0
+            }
+        );
+        let same = snap(
+            20,
+            &[
+                ("gpu.0.bar_max", "256 MiB"),
+                ("pagefile.mode", "system managed"),
+                ("wsl.config", "present"),
+            ],
+        );
+        assert_eq!(
+            record(&mut conn, &same).expect("record"),
+            Recorded::default()
+        );
+        let b = snap(30, &[("gpu.0.bar_max", "16 GiB"), ("wsl.config", "absent")]);
+        assert_eq!(
+            record(&mut conn, &b).expect("record"),
+            Recorded {
+                stored: true,
+                changes: 3
+            }
+        );
+        assert_eq!(latest(&conn).expect("latest"), Some(b.clone()));
+        assert_eq!(
+            summary(&conn).expect("summary"),
+            (2, Some(Timestamp::from_secs(30)))
+        );
+        let events = event::load_range(&conn, Timestamp::from_secs(0), Timestamp::from_secs(60))
+            .expect("events");
+        assert_eq!(
+            events,
+            [
+                Event::InventoryChange {
+                    ts: b.taken_at,
+                    key: "gpu.0.bar_max".to_owned(),
+                    old: Some("256 MiB".to_owned()),
+                    new: Some("16 GiB".to_owned()),
+                },
+                Event::InventoryChange {
+                    ts: b.taken_at,
+                    key: "pagefile.mode".to_owned(),
+                    old: Some("system managed".to_owned()),
+                    new: None,
+                },
+                Event::InventoryChange {
+                    ts: b.taken_at,
+                    key: "wsl.config".to_owned(),
+                    old: Some("present".to_owned()),
+                    new: Some("absent".to_owned()),
+                },
+            ]
+        );
+    }
+
+    /// CR-R10-F01 (BC-248): a release that adds per-device fields (`gpu.N.name`, `net.N.entity`, `net.N.alias`)
+    /// wrote one `(absent) -> value` event per device at the first snapshot after the upgrade. Now only the
+    /// unindexed `net.count` gets one; a field the previous snapshot already had keeps its events (a second
+    /// interface, a renamed one, a removed one).
+    fn change_keys(conn: &Connection) -> Vec<String> {
+        event::load_range(conn, Timestamp::from_secs(0), Timestamp::from_secs(1000))
+            .expect("events")
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::InventoryChange { key, old, new, .. } => Some(format!(
+                    "{key}: {} -> {}",
+                    old.as_deref().unwrap_or("(absent)"),
+                    new.as_deref().unwrap_or("(absent)")
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// R18-F04: the first query error of a family (`x3d.error`, `power.error`) is an event, although no stored
+    /// snapshot had the key: an error is no field a release starts to collect.
+    #[test]
+    fn the_first_error_of_a_family_writes_its_event() {
+        let dir = TestDir::new("store-inventory-first-error");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        record(&mut conn, &snap(10, &[("x3d.service", "running")])).expect("record");
+        record(
+            &mut conn,
+            &snap(20, &[("x3d.error", "the service query failed")]),
+        )
+        .expect("record");
+        assert_eq!(
+            change_keys(&conn),
+            [
+                "x3d.error: (absent) -> the service query failed",
+                "x3d.service: running -> (absent)"
+            ]
+        );
+    }
+
+    /// LUI-08 (BC-248): after an upgrade, keys without an index that no stored snapshot had (`system.manufacturer`)
+    /// write no event; the agent's first report replaces its `not_available.*` placeholder without an event; a
+    /// key seen before still writes its events, and so does a device count.
+    #[test]
+    fn keys_new_to_every_snapshot_and_placeholders_write_no_event() {
+        let dir = TestDir::new("store-inventory-new-keys");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let placeholder = (
+            "not_available.game_mode",
+            "per-user setting, read by the agent",
+        );
+        record(
+            &mut conn,
+            &snap(10, &[placeholder, ("wsl.config", "absent")]),
+        )
+        .expect("record");
+        record(
+            &mut conn,
+            &snap(
+                20,
+                &[
+                    placeholder,
+                    ("system.manufacturer", "Micro-Star International Co., Ltd."),
+                    ("usb.count", "3"),
+                    ("wsl.config", "absent"),
+                ],
+            ),
+        )
+        .expect("record");
+        assert_eq!(change_keys(&conn), ["usb.count: (absent) -> 3"]);
+        let reported = [
+            ("game_mode", "on"),
+            ("system.manufacturer", "Micro-Star International Co., Ltd."),
+            ("usb.count", "3"),
+            ("wsl.config", "absent"),
+        ];
+        record(&mut conn, &snap(30, &reported)).expect("record");
+        assert_eq!(change_keys(&conn).len(), 1, "{:?}", change_keys(&conn));
+        let mut off = reported;
+        off[0] = ("game_mode", "off");
+        record(&mut conn, &snap(40, &off)).expect("record");
+        let mut gone = off.to_vec();
+        gone.remove(0);
+        record(&mut conn, &snap(50, &gone)).expect("record");
+        record(&mut conn, &snap(60, &off)).expect("record");
+        assert_eq!(
+            change_keys(&conn),
+            [
+                "usb.count: (absent) -> 3",
+                "game_mode: on -> off",
+                "game_mode: off -> (absent)",
+                "game_mode: (absent) -> off",
+            ]
+        );
+    }
+
+    #[test]
+    fn fields_new_to_the_inventory_write_no_event() {
+        let dir = TestDir::new("store-inventory-new-fields");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        record(
+            &mut conn,
+            &snap(10, &[("gpu.0.bar_max", "256 MiB"), ("gpu.count", "1")]),
+        )
+        .expect("record");
+        let upgraded = [
+            ("gpu.0.bar_max", "256 MiB"),
+            ("gpu.0.name", "AMD Radeon RX 7900 XTX"),
+            ("gpu.count", "1"),
+            ("net.0.alias", "Marie Curie VPN"),
+            ("net.0.entity", "net/{12345678-9abc-def0-1234-56789abcdef0}"),
+            ("net.count", "1"),
+        ];
+        assert_eq!(
+            record(&mut conn, &snap(20, &upgraded)).expect("record"),
+            Recorded {
+                stored: true,
+                changes: 1
+            }
+        );
+        let mut later = upgraded.to_vec();
+        later[3] = ("net.0.alias", "Ethernet");
+        later.extend([
+            ("net.1.alias", "Wi-Fi"),
+            ("net.1.entity", "net/{22345678-9abc-def0-1234-56789abcdef0}"),
+        ]);
+        later[5] = ("net.count", "2");
+        assert_eq!(
+            record(&mut conn, &snap(30, &later)).expect("record"),
+            Recorded {
+                stored: true,
+                changes: 4
+            }
+        );
+        let keys: Vec<String> =
+            event::load_range(&conn, Timestamp::from_secs(0), Timestamp::from_secs(60))
+                .expect("events")
+                .into_iter()
+                .filter_map(|e| match e {
+                    Event::InventoryChange { key, .. } => Some(key),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(
+            keys,
+            [
+                "net.count",
+                "net.0.alias",
+                "net.1.alias",
+                "net.1.entity",
+                "net.count"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_undecodable_row_is_skipped_by_latest() {
+        let dir = TestDir::new("store-inventory-bad");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let a = snap(10, &[("a.b", "1")]);
+        record(&mut conn, &a).expect("record");
+        conn.execute(
+            "INSERT INTO inventory_snapshot (ts, data) VALUES (20, x'09')",
+            [],
+        )
+        .expect("bad row");
+        assert_eq!(latest(&conn).expect("latest"), Some(a));
+        assert_eq!(last_id(&conn).expect("id"), Some(2));
+    }
+}

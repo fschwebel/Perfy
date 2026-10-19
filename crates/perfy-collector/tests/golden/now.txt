@@ -1,0 +1,6 @@
+id  metric             entity         source      value  flags         time (UTC)
+ 1  cpu.busy           cpu/pkg0       pdh-cpu    74.2 %                2026-10-04T08:09:59Z
+ 2  cpu.busy           cpu/pkg0/ccd1  pdh-cpu    10.0 %                2026-10-04T08:09:59Z
+ 3  cpu.tctl           cpu/pkg0       rmsdk     invalid  source-error  2026-10-04T08:09:59Z
+ 4  mem.used           mem            pdh-mem  9.17 GiB                2026-10-04T08:09:59Z
+ 5  cpu.power.package  cpu/pkg0       emi        61.3 W                2026-10-04T08:09:59Z

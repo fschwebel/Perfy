@@ -1,0 +1,12 @@
+[package]
+name = "perfy-elevated-tests"
+description = "Perfy elevated-tier tests, run only by the staged runner (no dev-dependencies)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

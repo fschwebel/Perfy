@@ -1,0 +1,408 @@
+//! Test support shared by the writer, seal, reader and recovery tests: catalogue fixtures, frames, a naive
+//! oracle of accepted samples, and a dump of everything the store holds (sealed rows and open block).
+
+use crate::chunk::{ChunkSample, decode_chunk};
+use crate::db::{Access, open};
+use crate::ticks::decode_ticks;
+use crate::writer::{StagePolicy, Writer};
+use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+use perfy_model::identity::{
+    EntityKey, MetricName, SeriesDesc, SeriesId, SeriesKey, SeriesKind, SourceName,
+};
+use perfy_model::time::Timestamp;
+use perfy_model::units::{Quantized, Resolution, Unit};
+use rusqlite::Connection;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub const SECOND: i64 = 1_000_000;
+pub const HOUR: i64 = 3600 * SECOND;
+pub const DAY: i64 = 24 * HOUR;
+/// A UTC midnight (2024-10-04) used as the time origin of the tests.
+pub const BASE: i64 = 20_000 * DAY;
+
+pub fn ts(micros: i64) -> Timestamp {
+    Timestamp::from_micros(micros)
+}
+
+/// A gauge series named `metric` with an LSB of `lsb`.
+pub fn desc(metric: &str, lsb: f64) -> SeriesDesc {
+    SeriesDesc {
+        key: SeriesKey {
+            metric: MetricName::new(metric).expect("metric"),
+            entity: EntityKey::cpu_package(0),
+            source: SourceName::new("test").expect("source"),
+        },
+        unit: Unit::Ratio,
+        kind: SeriesKind::Gauge,
+        resolution: Resolution::new(lsb).expect("resolution"),
+        counter_bits: None,
+    }
+}
+
+/// The groups of the fixture: (id, period). Group 1: 1 Hz; group 2: 0.5 Hz (daily blocks); group 3: 2 Hz.
+pub const GROUPS: [(u16, i64); 3] = [(1, SECOND), (2, 2 * SECOND), (3, SECOND / 2)];
+
+/// Series per fixture group, with an LSB of 1.
+pub const SERIES_PER_GROUP: usize = 3;
+
+/// Opens (or resumes) the fixture database in `dir` and registers its groups and series. Returns the
+/// writer and the series of each group.
+pub fn fixture(dir: &Path, policy: StagePolicy) -> (Writer, BTreeMap<GroupId, Vec<SeriesId>>) {
+    let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    let mut w = Writer::resume(conn, policy).expect("resume");
+    let mut series = BTreeMap::new();
+    for (g, period) in GROUPS {
+        w.register_group(GroupId(g), &format!("g{g}"), period)
+            .expect("group");
+        let ids = (0..SERIES_PER_GROUP)
+            .map(|i| {
+                w.register_series(&desc(&format!("g{g}.s{i}"), 1.0), GroupId(g), ts(BASE))
+                    .expect("series")
+            })
+            .collect();
+        series.insert(GroupId(g), ids);
+    }
+    (w, series)
+}
+
+pub fn frame(
+    group: GroupId,
+    tick: i64,
+    samples: &[(SeriesId, Option<f64>, SampleFlags)],
+) -> GroupFrame {
+    GroupFrame {
+        group,
+        tick: ts(tick),
+        samples: samples
+            .iter()
+            .map(|(id, value, flags)| {
+                (
+                    *id,
+                    Sample {
+                        value: *value,
+                        flags: *flags,
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+/// Per group, the stored ticks with the samples that are valid or flagged (invalid unflagged samples are
+/// left out, so a missing chunk and an all-invalid chunk compare equal).
+pub type Stored = BTreeMap<GroupId, Vec<(Timestamp, BTreeMap<SeriesId, ChunkSample>)>>;
+
+const UNSET: ChunkSample = ChunkSample {
+    value: None,
+    flags: SampleFlags::NONE,
+};
+
+fn push_tick(
+    out: &mut Stored,
+    group: GroupId,
+    tick: Timestamp,
+    samples: BTreeMap<SeriesId, ChunkSample>,
+) {
+    out.entry(group).or_default().push((tick, samples));
+}
+
+/// Everything the store holds: every sealed block (decoded from the database) followed by the open block.
+pub fn stored(w: &Writer) -> Stored {
+    let conn = w.connection();
+    let mut out = Stored::new();
+    let blocks: Vec<(i64, i64, Vec<u8>)> = {
+        let mut st = conn
+            .prepare("SELECT sample_group, block_start, data FROM raw_ticks ORDER BY sample_group, block_start")
+            .expect("prepare");
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    };
+    for (group, start, blob) in blocks {
+        let group = GroupId(u16::try_from(group).expect("group id"));
+        let ticks = decode_ticks(&blob).expect("ticks blob");
+        let mut columns: BTreeMap<SeriesId, Vec<ChunkSample>> = BTreeMap::new();
+        let mut st = conn
+            .prepare(
+                "SELECT c.series, c.data FROM raw_chunk c JOIN series s ON s.id = c.series \
+                 WHERE s.sample_group = ?1 AND c.block_start = ?2",
+            )
+            .expect("prepare");
+        let chunks: Vec<(u32, Vec<u8>)> = st
+            .query_map((i64::from(group.0), start), |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        for (series, blob) in chunks {
+            let samples = decode_chunk(&blob).expect("chunk blob");
+            assert_eq!(samples.len(), ticks.len(), "chunk and ticks of one block");
+            columns.insert(SeriesId(series), samples);
+        }
+        for (i, tick) in ticks.iter().enumerate() {
+            let samples = columns
+                .iter()
+                .map(|(id, c)| (*id, c[i]))
+                .filter(|(_, s)| *s != UNSET)
+                .collect();
+            push_tick(&mut out, group, *tick, samples);
+        }
+    }
+    for group in w.block().group_ids() {
+        let (ticks, columns) = w.block().group(group).expect("group");
+        let columns: Vec<(SeriesId, Vec<ChunkSample>)> =
+            columns.iter().map(|(id, c)| (*id, c.to_vec())).collect();
+        for (i, tick) in ticks.iter().enumerate() {
+            let samples = columns
+                .iter()
+                .map(|(id, c)| (*id, c[i]))
+                .filter(|(_, s)| *s != UNSET)
+                .collect();
+            push_tick(&mut out, group, *tick, samples);
+        }
+    }
+    out
+}
+
+/// Per series, the first and the last tick of `data` at which it has a sample (valid or flagged).
+pub fn spans_of(data: &Stored) -> BTreeMap<SeriesId, (Timestamp, Timestamp)> {
+    let mut spans: BTreeMap<SeriesId, (Timestamp, Timestamp)> = BTreeMap::new();
+    for ticks in data.values() {
+        for (tick, samples) in ticks {
+            for id in samples.keys() {
+                spans
+                    .entry(*id)
+                    .and_modify(|(_, last)| *last = *tick)
+                    .or_insert((*tick, *tick));
+            }
+        }
+    }
+    spans
+}
+
+/// The spans stored in the catalogue (`series.first_ts` and `last_ts`), for the series that have one.
+pub fn stored_spans(conn: &Connection) -> BTreeMap<SeriesId, (Timestamp, Timestamp)> {
+    crate::catalogue::load(conn)
+        .expect("catalogue")
+        .into_iter()
+        .filter_map(|e| Some((e.id, (e.first_ts?, e.last_ts?))))
+        .collect()
+}
+
+/// The naive oracle: frames accepted in order (a tick must be after the group's last accepted tick), with
+/// values quantized at an LSB of 1.
+#[derive(Debug, Default, Clone)]
+pub struct Oracle {
+    pub data: Stored,
+}
+
+impl Oracle {
+    /// Records a frame the writer is expected to accept; returns false if the oracle refuses it.
+    pub fn accept(&mut self, frame: &GroupFrame) -> bool {
+        let ticks = self.data.entry(frame.group).or_default();
+        if ticks.last().is_some_and(|(last, _)| *last >= frame.tick) {
+            return false;
+        }
+        let one = Resolution::new(1.0).expect("lsb");
+        let samples = frame
+            .samples
+            .iter()
+            .map(|(id, s)| {
+                let stored = match s.value.map(|v| one.quantize(v)) {
+                    Some(Quantized::Value(q)) => ChunkSample {
+                        value: Some(q),
+                        flags: s.flags,
+                    },
+                    Some(Quantized::Clamped(q)) => ChunkSample {
+                        value: Some(q),
+                        flags: s.flags.with(SampleFlags::CLAMPED),
+                    },
+                    Some(Quantized::Invalid) | None => ChunkSample {
+                        value: None,
+                        flags: s.flags,
+                    },
+                };
+                (*id, stored)
+            })
+            .filter(|(_, s)| *s != UNSET)
+            .collect();
+        ticks.push((frame.tick, samples));
+        true
+    }
+}
+
+/// A random frame for `group`: some series present, values small integers, some invalid or flagged.
+pub fn random_frame(
+    rng: &mut perfy_testkit::Rng,
+    group: GroupId,
+    tick: i64,
+    series: &[SeriesId],
+) -> GroupFrame {
+    let mut samples: Vec<(SeriesId, Option<f64>, SampleFlags)> = Vec::new();
+    for id in series {
+        if !rng.chance(0.85) {
+            continue;
+        }
+        let value = (!rng.chance(0.1)).then(|| rng.range_i64(-1000, 1000) as f64);
+        let flags = if rng.chance(0.05) {
+            SampleFlags::STALE
+        } else {
+            SampleFlags::NONE
+        };
+        samples.push((*id, value, flags));
+    }
+    frame(group, tick, &samples)
+}
+
+/// Every row of the tables the job writes or deletes, for comparisons.
+pub fn dump(conn: &Connection) -> Vec<String> {
+    let mut out = Vec::new();
+    for sql in [
+        "SELECT 'rollup', level, series, day, hex(data) FROM rollup ORDER BY level, series, day",
+        "SELECT 'chunk', series, block_start, valid_count, min_value, max_value, hex(data) FROM raw_chunk \
+         ORDER BY series, block_start",
+        "SELECT 'ticks', sample_group, block_start, tick_count, hex(data) FROM raw_ticks \
+         ORDER BY sample_group, block_start",
+        "SELECT 'job', name, done_until FROM job_state WHERE name != 'writer/epoch' ORDER BY name",
+        "SELECT 'label_rollup', level, day, hex(data) FROM label_rollup ORDER BY level, day",
+    ] {
+        let mut st = conn.prepare(sql).expect("prepare");
+        let n = st.column_count();
+        let rows = st
+            .query_map([], |r| {
+                (0..n)
+                    .map(|i| {
+                        r.get::<_, rusqlite::types::Value>(i)
+                            .map(|v| format!("{v:?}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|v| v.join("|"))
+            })
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows");
+        out.extend(rows);
+    }
+    out.extend(dump_procs(conn));
+    out
+}
+
+/// One process row of a test section: PID, CreateTime, parent PID, image name, CPU time (100 ns), private
+/// bytes and I/O read bytes.
+pub type TestRow = (u64, i64, u64, &'static str, i64, u64, u64);
+
+/// A process section of `group` at `tick` with `rows`; working set = private bytes, no write I/O.
+pub fn proc_section(
+    group: GroupId,
+    tick: i64,
+    rows: &[TestRow],
+) -> perfy_model::process::ProcessSection {
+    use perfy_model::process::{Activity, OtherBucket, ProcessRow, ProcessSection, ProcessTick};
+    ProcessSection {
+        group,
+        tick: ts(tick),
+        activity: Activity::Unknown,
+        data: ProcessTick {
+            rows: rows
+                .iter()
+                .map(
+                    |&(pid, create_time, parent_pid, image, cpu, private, read)| ProcessRow {
+                        pid,
+                        create_time,
+                        parent_pid,
+                        image: std::sync::Arc::from(image),
+                        cpu_time: Some(cpu),
+                        working_set: private,
+                        private_bytes: private,
+                        io_read_bytes: Some(read),
+                        io_write_bytes: None,
+                        threads: 1,
+                        max_thread_busy: None,
+                        busiest_thread_id: None,
+                        saturated_threads: 0,
+                        gpu: None,
+                        session: None,
+                        in_run: false,
+                    },
+                )
+                .collect(),
+            other: OtherBucket {
+                processes: 100,
+                ..OtherBucket::default()
+            },
+            foreground: None,
+        },
+    }
+}
+
+/// The process rows of the jobs fixtures at `tick`: `cargo.exe` restarted every day and `rustc.exe`, its child,
+/// restarted every five days.
+pub fn daily_rows(tick: i64) -> [TestRow; 2] {
+    let day = tick.div_euclid(DAY);
+    let s = tick.div_euclid(SECOND);
+    [
+        (
+            500,
+            day * 10,
+            4,
+            "cargo.exe",
+            s.rem_euclid(7) * 156_250,
+            64 << 20,
+            4096,
+        ),
+        (
+            501,
+            day.div_euclid(5) * 50 + 1,
+            500,
+            "rustc.exe",
+            1_000_000,
+            ((s.rem_euclid(3) + 1) as u64) << 20,
+            0,
+        ),
+    ]
+}
+
+/// Every process row the jobs write or delete, for comparisons.
+pub fn dump_procs(conn: &Connection) -> Vec<String> {
+    let mut out = Vec::new();
+    for sql in [
+        "SELECT 'proc_block', sample_group, block_start, tick_count, row_count, hex(data) FROM proc_block \
+         ORDER BY sample_group, block_start",
+        "SELECT 'proc_instance', id, pid, create_time, image, parent_pid, parent, first_ts, last_ts \
+         FROM proc_instance ORDER BY id",
+        "SELECT 'proc_day', day, image, instances, rows, cpu_time, cpu_time_max, private_max, working_set_max, \
+         io_bytes FROM proc_day ORDER BY day, image",
+    ] {
+        let mut st = conn.prepare(sql).expect("prepare");
+        let n = st.column_count();
+        let rows = st
+            .query_map([], |r| {
+                (0..n)
+                    .map(|i| {
+                        r.get::<_, rusqlite::types::Value>(i)
+                            .map(|v| format!("{v:?}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|v| v.join("|"))
+            })
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows");
+        out.extend(rows);
+    }
+    out
+}
+
+/// The `detail` lines of `EXPLAIN QUERY PLAN sql` (parameters unbound, so NULL).
+pub fn query_plan(conn: &Connection, sql: &str) -> Vec<String> {
+    let mut st = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .expect("explain");
+    let mut rows = st.raw_query();
+    let mut out = Vec::new();
+    while let Some(r) = rows.next().expect("plan row") {
+        out.push(r.get::<_, String>(3).expect("detail"));
+    }
+    out
+}

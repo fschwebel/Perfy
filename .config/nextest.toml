@@ -1,0 +1,52 @@
+# Test tiers (see docs/dev/testing.md). Tiers are selected by test-name prefix:
+#   hw_    — needs this machine's hardware, not elevated (cargo nextest run --profile hw)
+#   slow_  — long-running or exclusive tests (cargo nextest run --profile slow)
+# Elevated tests live in the perfy-elevated-tests crate and run only through the staged runner; its user_
+# tests (no staging folder needed) also run in the default profile.
+
+[profile.default]
+default-filter = "not (test(/(^|::)hw_/) | test(/(^|::)slow_/) | (package(perfy-elevated-tests) & not test(/(^|::)user_/)))"
+test-threads = "num-cpus"
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 2 }
+
+# The store's crash matrix and oracle tests run full daily jobs with synchronous=FULL (one fsync per commit): their
+# time is disk wait, measured from 25 s alone to over 120 s while other test binaries or builds write to the same
+# disk (BC-87). They keep the production durability and a hang limit, 5 periods (300 s), instead of 120 s.
+[[profile.default.overrides]]
+filter = "package(perfy-store) & (test(=jobs::tests::a_crash_in_the_daily_job_resumes_exactly) | test(=query::tests::raw_queries_equal_the_m4_oracle) | test(=jobs::tests::rollups_of_completed_days_equal_the_oracle_and_a_second_run_changes_nothing))"
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[profile.hw]
+default-filter = "test(/(^|::)hw_/)"
+fail-fast = false
+
+[profile.slow]
+default-filter = "test(/(^|::)slow_/)"
+fail-fast = false
+slow-timeout = { period = "600s", terminate-after = 6 }
+
+# BC-1050 (FLAKY-LOAD): the 2 s bounds of the heavy-gamer Advice read hold when the test runs alone, so each takes
+# every test thread of the slow tier (no other test beside it; the slow tier runs one test per logical CPU, and the
+# crash matrix and the campaigns beside it took the evaluation past 2 s). Builds of other sessions still count.
+[[profile.slow.overrides]]
+filter = "package(perfy-collector) & (test(=workload_cmd::tests::slow_the_advice_of_a_heavy_gamer_under_constant_memory_pressure_stays_under_2_s) | test(=workload_cmd::tests::slow_the_game_vram_read_of_a_heavy_gamer_stays_under_2_s))"
+threads-required = "num-test-threads"
+
+# Exclusive hardware resources: at most one test at a time touches each of them.
+[test-groups]
+amd-smu = { max-threads = 1 }
+superio-smbus = { max-threads = 1 }
+hid-kraken = { max-threads = 1 }
+etw = { max-threads = 1 }
+
+# PresentMon ETW sessions (M8): one capture at a time.
+[[profile.default.overrides]]
+filter = 'binary(presentmon_hw)'
+test-group = 'etw'
+
+# M8.16: the 3D test window is large and topmost; it would cover the PresentMon test window (which then renders
+# below the display rate), so it runs in the same one-at-a-time group.
+[[profile.default.overrides]]
+filter = 'test(/hw_a_3d_window_in_the_foreground_is_named_the_frame_target/)'
+test-group = 'etw'

@@ -1,0 +1,629 @@
+# Perfy MSI tables (cargo xtask msi). Masked: <version>, <product code>, <size>, <hash>, <stream>.
+
+[AdminExecuteSequence]
+columns: Action:s72 | Condition:S255 | Sequence:I2
+row: CostFinalize |  | 1000
+row: CostInitialize |  | 800
+row: FileCost |  | 900
+row: InstallAdminPackage |  | 3900
+row: InstallFiles |  | 4000
+row: InstallFinalize |  | 6600
+row: InstallInitialize |  | 1500
+row: InstallValidate |  | 1400
+
+[AdminUISequence]
+columns: Action:s72 | Condition:S255 | Sequence:I2
+row: CostFinalize |  | 1000
+row: CostInitialize |  | 800
+row: ExecuteAction |  | 1300
+row: FileCost |  | 900
+row: PerfyExitDlg |  | -1
+row: PerfyFatalErrorDlg |  | -3
+row: PerfyProgressDlg |  | 1299
+row: PerfyUserExitDlg |  | -2
+
+[AdvtExecuteSequence]
+columns: Action:s72 | Condition:S255 | Sequence:I2
+row: CostFinalize |  | 1000
+row: CostInitialize |  | 800
+row: CreateShortcuts |  | 4500
+row: InstallFinalize |  | 6600
+row: InstallInitialize |  | 1500
+row: InstallValidate |  | 1400
+row: PublishFeatures |  | 6300
+row: PublishProduct |  | 6400
+
+[AppSearch]
+columns: Property:s72 | Signature_:s72
+row: PERFY_OS_BUILD | PerfyOsBuildSearch
+row: PERFY_RMSDK_DEVICE | PerfyRmsdkDeviceFile
+row: PERFY_RMSDK_PLATFORM | PerfyRmsdkPlatformFile
+row: PERFY_VCRUNTIME140 | PerfyVcRuntimeFile
+
+[Binary]
+columns: Name:s72 | Data:v0
+row: PerfySetup | <stream>
+
+[Component]
+columns: Component:s72 | ComponentId:S38 | Directory_:s72 | Attributes:i2 | Condition:S255 | KeyPath:S72
+row: Agent | {05379459-FDA5-504E-98E8-ED5C928EAEEA} | INSTALLFOLDER | 256 |  | PerfyAgentExe
+row: Broker | {B17E5DA8-BBCA-53E3-8550-8E3D3BB1DDAB} | INSTALLFOLDER | 256 |  | PerfyBrokerExe
+row: Collector | {E0EFE831-0A22-5783-B4C7-B60027EF215A} | INSTALLFOLDER | 256 |  | PerfyCollectorExe
+row: FrameTimingMarker | {030B9C5A-B13A-52DF-A617-A4C977EB93A8} | INSTALLFOLDER | 260 |  | regZKwloB_l_N7aHvpDLZsVGsy70d8
+row: PawnioAmdFamily17 | {B785C048-A97A-57C5-84D9-57C05832540D} | PAWNIOFOLDER | 256 |  | PawnioAmdFamily17Bin
+row: PawnioCopying | {51B6749D-4C01-5E16-98BA-F50829A6471F} | PAWNIOFOLDER | 256 |  | PawnioCopying
+row: PawnioLpcIo | {820118BF-E273-53ED-92B9-97D42E02E883} | PAWNIOFOLDER | 256 |  | PawnioLpcIoBin
+row: PawnioSmbusPiix4 | {E45B0055-7DE2-5F9B-BE34-F5BF29407E7E} | PAWNIOFOLDER | 256 |  | PawnioSmbusPiix4Bin
+row: PresentMon | {BF01E350-45D9-53C7-8631-B80F00D6CA6F} | INSTALLFOLDER | 256 |  | PresentMonExe
+row: PresentMonLicence | {8D9946B7-DEB2-526B-ABB8-9626DE5C576F} | INSTALLFOLDER | 256 |  | PresentMonLicence
+row: StartMenu | {889069BA-5ECB-5FE2-8B4C-5C0C090A41FA} | ProgramMenuFolder | 260 |  | regzkCk0n2TDBIKOb1uY0YvgNfCuU0
+row: Ui | {F8459EF9-2B8E-5B75-ADE6-5ED3A7507FB1} | INSTALLFOLDER | 256 |  | PerfyExe
+
+[Control]
+columns: Dialog_:s72 | Control:s50 | Type:s20 | X:i2 | Y:i2 | Width:i2 | Height:i2 | Attributes:I4 | Property:S72 | Text:L0 | Control_Next:S50 | Help:L50
+row: FilesInUse | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
+row: FilesInUse | Exit | PushButton | 304 | 243 | 56 | 17 | 3 |  | E&xit | Retry | 
+row: FilesInUse | Ignore | PushButton | 236 | 243 | 56 | 17 | 3 |  | &Ignore | Exit | 
+row: FilesInUse | List | ListBox | 15 | 78 | 340 | 140 | 7 | FileInUseProcess |  |  | 
+row: FilesInUse | Retry | PushButton | 168 | 243 | 56 | 17 | 3 |  | &Retry | Ignore | 
+row: FilesInUse | Text | Text | 15 | 44 | 340 | 28 | 131075 |  | These applications use files that setup must change. Close them (Perfy's window and agent among them), then click Retry. |  | 
+row: FilesInUse | Title | Text | 15 | 10 | 340 | 18 | 131075 |  | {\\PerfyTitleFont}Files in use |  | 
+row: FilesInUse | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
+row: PerfyErrorDlg | A | PushButton | 100 | 80 | 56 | 17 | 3 |  | Abort | C | 
+row: PerfyErrorDlg | C | PushButton | 100 | 80 | 56 | 17 | 3 |  | Cancel | I | 
+row: PerfyErrorDlg | ErrorText | Text | 15 | 15 | 240 | 60 | 131075 |  | Information text | A | 
+row: PerfyErrorDlg | I | PushButton | 100 | 80 | 56 | 17 | 3 |  | Ignore | N | 
+row: PerfyErrorDlg | N | PushButton | 100 | 80 | 56 | 17 | 3 |  | No | O | 
+row: PerfyErrorDlg | O | PushButton | 100 | 80 | 56 | 17 | 3 |  | OK | R | 
+row: PerfyErrorDlg | R | PushButton | 100 | 80 | 56 | 17 | 3 |  | Retry | Y | 
+row: PerfyErrorDlg | Y | PushButton | 100 | 80 | 56 | 17 | 3 |  | Yes | ErrorText | 
+row: PerfyExitDlg | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
+row: PerfyExitDlg | Done | Text | 15 | 50 | 340 | 40 | 131075 |  | Windows Installer finished the changes to Perfy. |  | 
+row: PerfyExitDlg | Finish | PushButton | 304 | 243 | 56 | 17 | 3 |  | &Finish |  | 
+row: PerfyExitDlg | Title | Text | 15 | 10 | 340 | 18 | 131075 |  | {\\PerfyTitleFont}Perfy setup completed |  | 
+row: PerfyExitDlg | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
+row: PerfyFatalErrorDlg | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
+row: PerfyFatalErrorDlg | Failed | Text | 15 | 50 | 340 | 40 | 131075 |  | Windows Installer rolled the changes back. A verbose log (msiexec /l*vx) names the cause; docs\\install.md, section 7, lists the usual ones. |  | 
+row: PerfyFatalErrorDlg | Finish | PushButton | 304 | 243 | 56 | 17 | 3 |  | &Finish |  | 
+row: PerfyFatalErrorDlg | Title | Text | 15 | 10 | 340 | 18 | 131075 |  | {\\PerfyTitleFont}Perfy setup ended with an error |  | 
+row: PerfyFatalErrorDlg | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
+row: PerfyProgressDlg | ActionText | Text | 15 | 90 | 340 | 24 | 131075 |  |  |  | 
+row: PerfyProgressDlg | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
+row: PerfyProgressDlg | Cancel | PushButton | 304 | 243 | 56 | 17 | 3 |  | Cancel |  | 
+row: PerfyProgressDlg | Progress | ProgressBar | 15 | 120 | 340 | 12 | 65537 |  | Progress |  | 
+row: PerfyProgressDlg | Title | Text | 15 | 10 | 340 | 18 | 131075 |  | {\\PerfyTitleFont}Perfy setup |  | 
+row: PerfyProgressDlg | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
+row: PerfyProgressDlg | Wait | Text | 15 | 50 | 340 | 24 | 131075 |  | Please wait while Windows Installer changes Perfy on this computer. |  | 
+row: PerfySdkDlg | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
+row: PerfySdkDlg | Broker | Text | 15 | 134 | 340 | 36 | 131075 |  | These sensors are read by the optional hardware broker (Broker feature). A double-clicked setup never adds it (an upgrade keeps it when installed). Once the SDK is installed, an administrator adds it with the staged step of docs\\install.md, section 4, which also checks the SDK. |  | 
+row: PerfySdkDlg | Cancel | PushButton | 304 | 243 | 56 | 17 | 3 |  | Cancel | Download | 
+row: PerfySdkDlg | Download | Hyperlink | 15 | 174 | 340 | 12 | 2 |  | <a href="https://www.amd.com/en/developer/ryzen-master-monitoring-sdk.html">Download page: open AMD's Ryzen Master Monitoring SDK page in your browser</a> | Install | 
+row: PerfySdkDlg | DownloadAddress | Text | 15 | 188 | 340 | 12 | 131074 |  | https://www.amd.com/en/developer/ryzen-master-monitoring-sdk.html |  | 
+row: PerfySdkDlg | Install | PushButton | 236 | 243 | 56 | 17 | 3 |  | &Install | Cancel | 
+row: PerfySdkDlg | Intro | Text | 15 | 44 | 340 | 40 | 131075 |  | Perfy reads the AMD CPU temperature, the PPT, TDC and EDC power limits and the per-core voltages through AMD's Ryzen Master Monitoring SDK. AMD does not allow Perfy to include it: you install it from AMD. The other sensors do not need it. |  | 
+row: PerfySdkDlg | NoReader | Text | 15 | 206 | 340 | 24 | 131074 |  | This dialog only shows the SDK state: Perfy is first installed with the staged step of docs\\install.md, which passes the reader account (READER_SID). Click Cancel. |  | 
+row: PerfySdkDlg | SdkFolder | Text | 15 | 114 | 340 | 12 | 131075 |  | C:\\Program Files\\AMD\\RyzenMasterMonitoringSDK\\bin |  | 
+row: PerfySdkDlg | SdkFound | Text | 15 | 90 | 340 | 24 | 131074 |  | Ryzen Master Monitoring SDK: found in the one folder Perfy accepts: |  | 
+row: PerfySdkDlg | SdkMissing | Text | 15 | 90 | 340 | 24 | 131074 |  | Ryzen Master Monitoring SDK: not found in the one folder Perfy accepts, so the AMD CPU sensors will be unavailable: |  | 
+row: PerfySdkDlg | Title | Text | 15 | 10 | 340 | 18 | 131075 |  | {\\PerfyTitleFont}AMD CPU sensors (optional) |  | 
+row: PerfySdkDlg | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
+row: PerfySdkDlg | UpgradeHere | Text | 15 | 206 | 340 | 24 | 131074 |  | Install upgrades the installed Perfy and keeps its features, reader account, settings and data. Windows asks for administrator approval. |  | 
+row: PerfyUserExitDlg | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
+row: PerfyUserExitDlg | Cancelled | Text | 15 | 50 | 340 | 40 | 131075 |  | Nothing was changed on this computer. |  | 
+row: PerfyUserExitDlg | Finish | PushButton | 304 | 243 | 56 | 17 | 3 |  | &Finish |  | 
+row: PerfyUserExitDlg | Title | Text | 15 | 10 | 340 | 18 | 131075 |  | {\\PerfyTitleFont}Perfy setup was cancelled |  | 
+row: PerfyUserExitDlg | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
+
+[ControlCondition]
+columns: Dialog_:s72 | Control_:s50 | Action:s50 | Condition:s255
+row: PerfySdkDlg | Download | Hide | (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) OR MsiRunningElevated
+row: PerfySdkDlg | Download | Show | NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) AND NOT MsiRunningElevated
+row: PerfySdkDlg | DownloadAddress | Hide | PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE
+row: PerfySdkDlg | DownloadAddress | Show | NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE)
+row: PerfySdkDlg | Install | Disable | NOT (READER_SID OR WIX_UPGRADE_DETECTED)
+row: PerfySdkDlg | Install | Enable | READER_SID OR WIX_UPGRADE_DETECTED
+row: PerfySdkDlg | NoReader | Hide | READER_SID OR WIX_UPGRADE_DETECTED
+row: PerfySdkDlg | NoReader | Show | NOT READER_SID AND NOT WIX_UPGRADE_DETECTED
+row: PerfySdkDlg | SdkFound | Hide | NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE)
+row: PerfySdkDlg | SdkFound | Show | PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE
+row: PerfySdkDlg | SdkMissing | Hide | PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE
+row: PerfySdkDlg | SdkMissing | Show | NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE)
+row: PerfySdkDlg | UpgradeHere | Hide | READER_SID OR NOT WIX_UPGRADE_DETECTED
+row: PerfySdkDlg | UpgradeHere | Show | NOT READER_SID AND WIX_UPGRADE_DETECTED
+
+[ControlEvent]
+columns: Dialog_:s72 | Control_:s50 | Event:s50 | Argument:s255 | Condition:S255 | Ordering:I2
+row: FilesInUse | Exit | EndDialog | Exit | 1 | 1
+row: FilesInUse | Ignore | EndDialog | Ignore | 1 | 1
+row: FilesInUse | Retry | EndDialog | Retry | 1 | 1
+row: PerfyErrorDlg | A | EndDialog | ErrorAbort | 1 | 1
+row: PerfyErrorDlg | C | EndDialog | ErrorCancel | 1 | 1
+row: PerfyErrorDlg | I | EndDialog | ErrorIgnore | 1 | 1
+row: PerfyErrorDlg | N | EndDialog | ErrorNo | 1 | 1
+row: PerfyErrorDlg | O | EndDialog | ErrorOk | 1 | 1
+row: PerfyErrorDlg | R | EndDialog | ErrorRetry | 1 | 1
+row: PerfyErrorDlg | Y | EndDialog | ErrorYes | 1 | 1
+row: PerfyExitDlg | Finish | EndDialog | Return | 1 | 1
+row: PerfyFatalErrorDlg | Finish | EndDialog | Exit | 1 | 1
+row: PerfyProgressDlg | Cancel | EndDialog | Exit | 1 | 1
+row: PerfySdkDlg | Cancel | EndDialog | Exit | 1 | 1
+row: PerfySdkDlg | Install | EndDialog | Return | 1 | 1
+row: PerfyUserExitDlg | Finish | EndDialog | Exit | 1 | 1
+
+[CustomAction]
+columns: Action:s72 | Type:i2 | Source:S72 | Target:S255 | ExtendedType:I4
+row: PerfyBrokerOff | 3073 | PerfySetup | PerfyBrokerOff | 
+row: PerfyBrokerOffRollback | 3329 | PerfySetup | PerfyBrokerOffRollback | 
+row: PerfyBrokerOn | 3073 | PerfySetup | PerfyBrokerOn | 
+row: PerfyBrokerOnRollback | 3329 | PerfySetup | PerfyBrokerOnRollback | 
+row: PerfyCommit | 3585 | PerfySetup | PerfyCommit | 
+row: PerfyConfigure | 3073 | PerfySetup | PerfyConfigure | 
+row: PerfyConfigureRollback | 3329 | PerfySetup | PerfyConfigureRollback | 
+row: PerfyFrameTimingOff | 3073 | PerfySetup | PerfyFrameTimingOff | 
+row: PerfyFrameTimingOffRollback | 3329 | PerfySetup | PerfyFrameTimingOffRollback | 
+row: PerfyFrameTimingOn | 3073 | PerfySetup | PerfyFrameTimingOn | 
+row: PerfyFrameTimingOnRollback | 3329 | PerfySetup | PerfyFrameTimingOnRollback | 
+row: PerfyPurge | 3585 | PerfySetup | PerfyPurge | 
+row: PerfyRefuseCoreRemoval | 19 |  | Perfy's core feature cannot be removed on its own; uninstall Perfy instead. | 
+row: PerfyRefuseUnreconfiguredChange | 19 |  | Perfy's features change only in an administrator's feature change with PERFY_RECONFIGURE=1 and without REINSTALL; the hardware broker also needs the SDK folder. | 
+row: PerfyUnconfigure | 3073 | PerfySetup | PerfyUnconfigure | 
+row: PerfyUnconfigureRollback | 3329 | PerfySetup | PerfyUnconfigureRollback | 
+row: SetPerfyBrokerOn | 51 | PerfyBrokerOn | v=1;rmsdk=[RMSDK_DIR];pawnio=[PAWNIO_DIR] | 
+row: SetPerfyCommitKeep | 51 | PerfyCommit | v=1;remove=0 | 
+row: SetPerfyCommitRemove | 51 | PerfyCommit | v=1;remove=1 | 
+row: SetPerfyConfigure | 51 | PerfyConfigure | v=1;root=[CommonAppDataFolder]Perfy;install=[INSTALLFOLDER];reader=[READER_SID] | 
+row: SetPerfyPurge | 51 | PerfyPurge | v=1;root=[CommonAppDataFolder]Perfy | 
+
+[Dialog]
+columns: Dialog:s72 | HCentering:i2 | VCentering:i2 | Width:i2 | Height:i2 | Attributes:I4 | Title:L128 | Control_First:s50 | Control_Default:S50 | Control_Cancel:S50
+row: FilesInUse | 50 | 50 | 370 | 270 | 23 | Perfy setup | Retry | Retry | Exit
+row: PerfyErrorDlg | 50 | 50 | 270 | 105 | 65543 | Perfy setup | ErrorText |  | Y
+row: PerfyExitDlg | 50 | 50 | 370 | 270 | 7 | Perfy setup | Finish | Finish | Finish
+row: PerfyFatalErrorDlg | 50 | 50 | 370 | 270 | 7 | Perfy setup | Finish | Finish | Finish
+row: PerfyProgressDlg | 50 | 50 | 370 | 270 | 5 | Perfy setup | Cancel |  | Cancel
+row: PerfySdkDlg | 50 | 50 | 370 | 270 | 7 | Perfy setup | Install | Install | Cancel
+row: PerfyUserExitDlg | 50 | 50 | 370 | 270 | 7 | Perfy setup | Finish | Finish | Finish
+
+[Directory]
+columns: Directory:s72 | Directory_Parent:S72 | DefaultDir:l255
+row: INSTALLFOLDER | ProgramFiles64Folder | Perfy
+row: PAWNIOFOLDER | INSTALLFOLDER | pawnio
+row: ProgramFiles64Folder | TARGETDIR | PFiles64
+row: ProgramMenuFolder | TARGETDIR | PMenu
+row: TARGETDIR |  | SourceDir
+
+[DrLocator]
+columns: Signature_:s72 | Parent:S72 | Path:S255 | Depth:I2
+row: PerfyRmsdkDeviceDir |  | C:\\Program Files\\AMD\\RyzenMasterMonitoringSDK\\bin | 0
+row: PerfyRmsdkDeviceFile | PerfyRmsdkDeviceDir |  | 
+row: PerfyRmsdkPlatformDir |  | C:\\Program Files\\AMD\\RyzenMasterMonitoringSDK\\bin | 0
+row: PerfyRmsdkPlatformFile | PerfyRmsdkPlatformDir |  | 
+row: PerfySystem64Search |  | [System64Folder] | 0
+row: PerfyVcRuntimeFile | PerfySystem64Search |  | 
+
+[EventMapping]
+columns: Dialog_:s72 | Control_:s50 | Event:s50 | Attribute:s50
+row: PerfyProgressDlg | ActionText | ActionText | Text
+row: PerfyProgressDlg | Progress | SetProgress | Progress
+
+[Feature]
+columns: Feature:s38 | Feature_Parent:S38 | Title:L64 | Description:L255 | Display:I2 | Level:i2 | Directory_:S72 | Attributes:i2
+row: Broker |  | Hardware broker |  | 6 | 1000 |  | 8
+row: Core |  | Perfy |  | 2 | 1 |  | 24
+row: FrameTiming |  | Frame timing |  | 4 | 1 |  | 8
+
+[FeatureComponents]
+columns: Feature_:s38 | Component_:s72
+row: Broker | Broker
+row: Broker | PawnioAmdFamily17
+row: Broker | PawnioCopying
+row: Broker | PawnioLpcIo
+row: Broker | PawnioSmbusPiix4
+row: Core | Agent
+row: Core | Collector
+row: Core | StartMenu
+row: Core | Ui
+row: FrameTiming | FrameTimingMarker
+row: FrameTiming | PresentMon
+row: FrameTiming | PresentMonLicence
+
+[File]
+columns: File:s72 | Component_:s72 | FileName:l255 | FileSize:i4 | Version:S72 | Language:S20 | Attributes:I2 | Sequence:i4
+row: PawnioAmdFamily17Bin | PawnioAmdFamily17 | lxkindnu.bin\|AMDFamily17.bin | <size> |  |  | 512 | 7
+row: PawnioCopying | PawnioCopying | COPYING | <size> |  |  | 512 | 8
+row: PawnioLpcIoBin | PawnioLpcIo | LpcIO.bin | <size> |  |  | 512 | 9
+row: PawnioSmbusPiix4Bin | PawnioSmbusPiix4 | igvqvzoe.bin\|SmbusPIIX4.bin | <size> |  |  | 512 | 10
+row: PerfyAgentExe | Agent | 95vtrciq.exe\|perfy-agent.exe | <size> |  |  | 512 | 3
+row: PerfyBrokerExe | Broker | -fvvg7zp.exe\|perfy-broker.exe | <size> |  |  | 512 | 4
+row: PerfyCollectorExe | Collector | dp3dpqlq.exe\|perfy-collector.exe | <size> |  |  | 512 | 5
+row: PerfyExe | Ui | perfy.exe | <size> |  |  | 512 | 6
+row: PresentMonExe | PresentMon | 5hbiahni.exe\|PresentMon-2.5.1-x64.exe | <size> |  |  | 512 | 1
+row: PresentMonLicence | PresentMonLicence | _ltdvu6w.txt\|PresentMon-LICENSE.txt | <size> |  |  | 512 | 2
+
+[Icon]
+columns: Name:s72 | Data:v0
+row: perfy.ico | <stream>
+
+[InstallExecuteSequence]
+columns: Action:s72 | Condition:S255 | Sequence:I2
+row: AppSearch |  | 50
+row: CostFinalize |  | 1000
+row: CostInitialize |  | 800
+row: CreateFolders |  | 3700
+row: CreateShortcuts |  | 4500
+row: DeleteServices | VersionNT | 2000
+row: FileCost |  | 900
+row: FindRelatedProducts |  | 25
+row: InstallFiles |  | 4000
+row: InstallFinalize |  | 6600
+row: InstallInitialize |  | 1500
+row: InstallServices | VersionNT | 5800
+row: InstallValidate |  | 1400
+row: LaunchConditions |  | 100
+row: MigrateFeatureStates |  | 1200
+row: MsiConfigureServices | VersionNT>=600 | 5850
+row: PerfyBrokerOff | (NOT Installed AND NOT (&Broker=3)) OR ((&Broker=2) AND (!Broker=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5863
+row: PerfyBrokerOffRollback | (NOT Installed AND NOT (&Broker=3)) OR ((&Broker=2) AND (!Broker=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5862
+row: PerfyBrokerOn | (&Broker=3) AND NOT (!Broker=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5861
+row: PerfyBrokerOnRollback | (&Broker=3) AND NOT (!Broker=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5860
+row: PerfyCommit | NOT Installed OR (REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE) OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 6599
+row: PerfyConfigure | NOT Installed | 5854
+row: PerfyConfigureRollback | NOT Installed | 5853
+row: PerfyFrameTimingOff | (NOT Installed AND NOT (&FrameTiming=3)) OR ((&FrameTiming=2) AND (!FrameTiming=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5858
+row: PerfyFrameTimingOffRollback | (NOT Installed AND NOT (&FrameTiming=3)) OR ((&FrameTiming=2) AND (!FrameTiming=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5857
+row: PerfyFrameTimingOn | (&FrameTiming=3) AND NOT (!FrameTiming=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5856
+row: PerfyFrameTimingOnRollback | (&FrameTiming=3) AND NOT (!FrameTiming=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5855
+row: PerfyPurge | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" | 6598
+row: PerfyRefuseCoreRemoval | Installed AND NOT REMOVE~="ALL" AND (&Core=2) | 1001
+row: PerfyRefuseUnreconfiguredChange | Installed AND NOT REMOVE~="ALL" AND (NOT PERFY_RECONFIGURE="1" OR REINSTALL) AND (((&FrameTiming=3) AND NOT (!FrameTiming=3)) OR ((&FrameTiming=2) AND (!FrameTiming=3)) OR ((&Broker=3) AND NOT (!Broker=3)) OR ((&Broker=2) AND (!Broker=3))) | 1002
+row: PerfyUnconfigure | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE | 1904
+row: PerfyUnconfigureRollback | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE | 1903
+row: ProcessComponents |  | 1600
+row: PublishFeatures |  | 6300
+row: PublishProduct |  | 6400
+row: RegisterProduct |  | 6100
+row: RegisterUser |  | 6000
+row: RemoveExistingProducts |  | 1501
+row: RemoveFiles |  | 3500
+row: RemoveFolders |  | 3600
+row: RemoveRegistryValues |  | 2600
+row: RemoveShortcuts |  | 3200
+row: SetPerfyBrokerOn | (&Broker=3) AND NOT (!Broker=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5859
+row: SetPerfyCommitKeep | NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5852
+row: SetPerfyCommitRemove | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE | 1902
+row: SetPerfyConfigure | NOT Installed | 5851
+row: SetPerfyPurge | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" | 1901
+row: StartServices | VersionNT | 5900
+row: StopServices | VersionNT | 1900
+row: UnpublishFeatures |  | 1800
+row: ValidateProductID |  | 700
+row: WriteRegistryValues |  | 5000
+
+[InstallUISequence]
+columns: Action:s72 | Condition:S255 | Sequence:I2
+row: AppSearch |  | 50
+row: CostFinalize |  | 1000
+row: CostInitialize |  | 800
+row: ExecuteAction |  | 1300
+row: FileCost |  | 900
+row: FindRelatedProducts |  | 25
+row: LaunchConditions |  | 100
+row: MigrateFeatureStates |  | 1200
+row: PerfyExitDlg |  | -1
+row: PerfyFatalErrorDlg |  | -3
+row: PerfyProgressDlg |  | 1299
+row: PerfySdkDlg | NOT Installed | 1298
+row: PerfyUserExitDlg |  | -2
+row: ValidateProductID |  | 700
+
+[LaunchCondition]
+columns: Condition:s255 | Description:l255
+row: Installed OR PERFY_VCRUNTIME140 | Perfy needs the Microsoft Visual C++ 2015-2022 runtime (x64), version 14.51.36247.0 or newer.
+row: NOT RollbackDisabled | Windows Installer rollback is disabled by policy; Perfy is not installed without it.
+row: NOT WIX_DOWNGRADE_DETECTED | A newer version of Perfy is already installed.
+row: Privileged | Perfy must be installed by an administrator.
+row: VersionNT64 AND PERFY_OS_BUILD >= 22000 | Perfy needs 64-bit Windows 11 (build 22000 or later).
+
+[ListBox]
+columns: Property:s72 | Order:i2 | Value:s64 | Text:L64
+
+[Media]
+columns: DiskId:i2 | LastSequence:i4 | DiskPrompt:L64 | Cabinet:S255 | VolumeLabel:S32 | Source:S72
+row: 1 | 10 |  | #cab1.cab |  | 
+
+[MsiFileHash]
+columns: File_:s72 | Options:i2 | HashPart1:i4 | HashPart2:i4 | HashPart3:i4 | HashPart4:i4
+row: PawnioAmdFamily17Bin | 0 | <hash> | <hash> | <hash> | <hash>
+row: PawnioCopying | 0 | <hash> | <hash> | <hash> | <hash>
+row: PawnioLpcIoBin | 0 | <hash> | <hash> | <hash> | <hash>
+row: PawnioSmbusPiix4Bin | 0 | <hash> | <hash> | <hash> | <hash>
+row: PerfyAgentExe | 0 | <hash> | <hash> | <hash> | <hash>
+row: PerfyBrokerExe | 0 | <hash> | <hash> | <hash> | <hash>
+row: PerfyCollectorExe | 0 | <hash> | <hash> | <hash> | <hash>
+row: PerfyExe | 0 | <hash> | <hash> | <hash> | <hash>
+row: PresentMonExe | 0 | <hash> | <hash> | <hash> | <hash>
+row: PresentMonLicence | 0 | <hash> | <hash> | <hash> | <hash>
+
+[MsiLockPermissionsEx]
+columns: MsiLockPermissionsEx:s72 | LockObject:s72 | Table:s32 | SDDLText:s0 | Condition:S255
+row: pme.Z9Ff6QFSMjbEoVUmWXLlh0Xyn4 | PerfyService | ServiceInstall | D:(A;;CCLCSWRPWPDTLOCRRC;;;S-1-5-18)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;S-1-5-32-544)(A;;CCLCLORC;;;S-1-5-4)(A;;CCLCLORC;;;S-1-5-6) | 
+row: pmeyrOW9LGEko1Re79whI3yS5cWVgM | PerfyBrokerService | ServiceInstall | D:(A;;CCLCSWRPWPDTLOCRRC;;;S-1-5-18)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;S-1-5-32-544)(A;;CCLCLORC;;;S-1-5-4)(A;;CCLCLORC;;;S-1-5-6) | 
+
+[MsiServiceConfig]
+columns: MsiServiceConfig:s72 | Name:l255 | Event:i2 | ConfigType:i4 | Argument:S0 | Component_:s72
+row: Perfy.FA | Perfy | 5 | 4 | 1 | Collector
+row: Perfy.PD | Perfy | 5 | 7 | 10000 | Collector
+row: Perfy.RP | Perfy | 5 | 6 | SeChangeNotifyPrivilege | Collector
+row: Perfy.SS | Perfy | 5 | 5 | 1 | Collector
+row: PerfyBroker.FA | PerfyBroker | 5 | 4 | 1 | Broker
+row: PerfyBroker.PD | PerfyBroker | 5 | 7 | 10000 | Broker
+row: PerfyBroker.RP | PerfyBroker | 5 | 6 | SeChangeNotifyPrivilege | Broker
+row: PerfyBroker.SS | PerfyBroker | 5 | 5 | 1 | Broker
+
+[Property]
+columns: Property:s72 | Value:l0
+row: ALLUSERS | 1
+row: ARPNOMODIFY | 1
+row: ARPNOREPAIR | 1
+row: ARPPRODUCTICON | perfy.ico
+row: DefaultUIFont | PerfyFont
+row: ErrorDialog | PerfyErrorDlg
+row: Manufacturer | Perfy
+row: ProductCode | <product code>
+row: ProductLanguage | 1033
+row: ProductName | Perfy
+row: ProductVersion | <version>
+row: SecureCustomProperties | WIX_DOWNGRADE_DETECTED;WIX_UPGRADE_DETECTED
+row: UpgradeCode | {C369DA8C-23C8-403C-84DD-C049264E65D2}
+
+[RegLocator]
+columns: Signature_:s72 | Root:i2 | Key:s255 | Name:S255 | Type:I2
+row: PerfyOsBuildSearch | 2 | SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion | CurrentBuildNumber | 18
+
+[Registry]
+columns: Registry:s72 | Root:i2 | Key:l255 | Name:L255 | Value:L0 | Component_:s72
+row: reg0PBg9F.FRggTlJ6l9waF7eOdzTA | 2 | SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\PerfyBroker | - |  | Broker
+row: regDS8fHEfusKErVfhnllQEDHtsQ0I | 2 | SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\Perfy | TypesSupported | #7 | Collector
+row: regMXADK8_co_8DQXZqTdv3qIBY4W8 | 2 | SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\PerfyBroker | EventMessageFile | C:\\Program Files\\Perfy\\perfy-broker.exe | Broker
+row: regSdINoprF5IK4boHP92c2p_k4aJM | 2 | SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\PerfyBroker | TypesSupported | #7 | Broker
+row: regYpkc2LG8rhU25Fh.9r9EAknUAcA | 2 | SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\Perfy | - |  | Collector
+row: regZKwloB_l_N7aHvpDLZsVGsy70d8 | 2 | Software\\Perfy | FrameTiming | #1 | FrameTimingMarker
+row: regaU4oww7FCu9ie3hWFHoWlVCXJ.E | 2 | Software\\Microsoft\\Windows\\CurrentVersion\\Run | Perfy | "C:\\Program Files\\Perfy\\perfy-agent.exe" --supervise | Agent
+row: reggg29vO_BqoU2bonF29PL7PbpCEQ | 2 | SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\Perfy | EventMessageFile | C:\\Program Files\\Perfy\\perfy-collector.exe | Collector
+row: regzkCk0n2TDBIKOb1uY0YvgNfCuU0 | -1 | Software\\Perfy | StartMenuShortcut | #1 | StartMenu
+
+[ServiceControl]
+columns: ServiceControl:s72 | Name:l255 | Event:i2 | Arguments:L255 | Wait:I2 | Component_:s72
+row: PerfyBrokerServiceControl | PerfyBroker | 163 |  | 1 | Broker
+row: PerfyServiceControl | Perfy | 163 |  | 1 | Collector
+
+[ServiceInstall]
+columns: ServiceInstall:s72 | Name:s255 | DisplayName:L255 | ServiceType:i4 | StartType:i4 | ErrorControl:i4 | LoadOrderGroup:S255 | Dependencies:S255 | StartName:S255 | Password:S255 | Arguments:S255 | Component_:s72 | Description:L255
+row: PerfyBrokerService | PerfyBroker | Perfy hardware broker | 16 | 2 | 32769 |  |  | LocalSystem |  | --service | Broker | Perfy optional hardware broker
+row: PerfyService | Perfy | Perfy | 16 | 2 | 32769 |  |  | NT SERVICE\\Perfy |  | --service | Collector | Perfy hardware and performance collector
+
+[Shortcut]
+columns: Shortcut:s72 | Directory_:s72 | Name:l128 | Component_:s72 | Target:s72 | Arguments:S255 | Description:L255 | Hotkey:I2 | Icon_:S72 | IconIndex:I2 | ShowCmd:I2 | WkDir:S72 | DisplayResourceDLL:S255 | DisplayResourceId:I2 | DescriptionResourceDLL:S255 | DescriptionResourceId:I2
+row: PerfyStartMenu | ProgramMenuFolder | Perfy | StartMenu | [#PerfyExe] |  | Perfy hardware and performance monitor |  | perfy.ico |  |  |  |  |  |  | 
+
+[Signature]
+columns: Signature:s72 | FileName:s255 | MinVersion:S20 | MaxVersion:S20 | MinSize:I4 | MaxSize:I4 | MinDate:I4 | MaxDate:I4 | Languages:S255
+row: PerfyRmsdkDeviceFile | Device.dll |  |  |  |  |  |  | 
+row: PerfyRmsdkPlatformFile | Platform.dll |  |  |  |  |  |  | 
+row: PerfyVcRuntimeFile | vcruntime140.dll | 14.51.36246.65535 |  |  |  |  |  | 
+
+[TextStyle]
+columns: TextStyle:s72 | FaceName:s32 | Size:i2 | Color:I4 | StyleBits:I2
+row: PerfyFont | Segoe UI | 9 |  | 
+row: PerfyTitleFont | Segoe UI | 12 |  | 1
+
+[Upgrade]
+columns: UpgradeCode:s38 | VersionMin:S20 | VersionMax:S20 | Language:S255 | Attributes:i4 | Remove:S255 | ActionProperty:s72
+row: {C369DA8C-23C8-403C-84DD-C049264E65D2} |  | <version> | 1033 | 513 |  | WIX_UPGRADE_DETECTED
+row: {C369DA8C-23C8-403C-84DD-C049264E65D2} | <version> |  | 1033 | 2 |  | WIX_DOWNGRADE_DETECTED
+
+[_Validation]
+columns: Table:s32 | Column:s32 | Nullable:s4 | MinValue:I4 | MaxValue:I4 | KeyTable:S255 | KeyColumn:I2 | Category:S32 | Set:S255 | Description:S255
+row: AdminExecuteSequence | Action | N |  |  |  |  | Identifier |  | Name of action to invoke, either in the engine or the handler DLL.
+row: AdminExecuteSequence | Condition | Y |  |  |  |  | Condition |  | Optional expression which skips the action if evaluates to expFalse.If the expression syntax is invalid, the engine will terminate, returning iesBadActionData.
+row: AdminExecuteSequence | Sequence | Y | -4 | 32767 |  |  |  |  | Number that determines the sort order in which the actions are to be executed.  Leave blank to suppress action.
+row: AdminUISequence | Action | N |  |  |  |  | Identifier |  | Name of action to invoke, either in the engine or the handler DLL.
+row: AdminUISequence | Condition | Y |  |  |  |  | Condition |  | Optional expression which skips the action if evaluates to expFalse.If the expression syntax is invalid, the engine will terminate, returning iesBadActionData.
+row: AdminUISequence | Sequence | Y | -4 | 32767 |  |  |  |  | Number that determines the sort order in which the actions are to be executed.  Leave blank to suppress action.
+row: AdvtExecuteSequence | Action | N |  |  |  |  | Identifier |  | Name of action to invoke, either in the engine or the handler DLL.
+row: AdvtExecuteSequence | Condition | Y |  |  |  |  | Condition |  | Optional expression which skips the action if evaluates to expFalse.If the expression syntax is invalid, the engine will terminate, returning iesBadActionData.
+row: AdvtExecuteSequence | Sequence | Y | -4 | 32767 |  |  |  |  | Number that determines the sort order in which the actions are to be executed.  Leave blank to suppress action.
+row: AppSearch | Property | N |  |  |  |  | Identifier |  | The property associated with a Signature
+row: AppSearch | Signature_ | N |  |  | Signature;RegLocator;IniLocator;DrLocator;CompLocator | 1 | Identifier |  | The Signature_ represents a unique file signature and is also the foreign key in the Signature,  RegLocator, IniLocator, CompLocator and the DrLocator tables.
+row: Binary | Data | N |  |  |  |  | Binary |  | The unformatted binary data.
+row: Binary | Name | N |  |  |  |  | Identifier |  | Unique key identifying the binary data.
+row: Component | Attributes | N |  |  |  |  |  |  | Remote execution option, one of irsEnum
+row: Component | Component | N |  |  |  |  | Identifier |  | Primary key used to identify a particular component record.
+row: Component | ComponentId | Y |  |  |  |  | Guid |  | A string GUID unique to this component, version, and language.
+row: Component | Condition | Y |  |  |  |  | Condition |  | A conditional statement that will disable this component if the specified condition evaluates to the 'True' state. If a component is disabled, it will not be installed, regardless of the 'Action' state associated with the component.
+row: Component | Directory_ | N |  |  | Directory | 1 | Identifier |  | Required key of a Directory table record. This is actually a property name whose value contains the actual path, set either by the AppSearch action or with the default setting obtained from the Directory table.
+row: Component | KeyPath | Y |  |  | File;Registry;ODBCDataSource | 1 | Identifier |  | Either the primary key into the File table, Registry table, or ODBCDataSource table. This extract path is stored when the component is installed, and is used to detect the presence of the component and to return the path to it.
+row: Control | Attributes | Y | 0 | 2147483647 |  |  |  |  | A 32-bit word that specifies the attribute flags to be applied to this control.
+row: Control | Control | N |  |  |  |  | Identifier |  | Name of the control. This name must be unique within a dialog, but can repeat on different dialogs.
+row: Control | Control_Next | Y |  |  | Control | 2 | Identifier |  | The name of an other control on the same dialog. This link defines the tab order of the controls. The links have to form one or more cycles!
+row: Control | Dialog_ | N |  |  | Dialog | 1 | Identifier |  | External key to the Dialog table, name of the dialog.
+row: Control | Height | N | 0 | 32767 |  |  |  |  | Height of the bounding rectangle of the control.
+row: Control | Help | Y |  |  |  |  | Text |  | The help strings used with the button. The text is optional. 
+row: Control | Property | Y |  |  |  |  | Identifier |  | The name of a defined property to be linked to this control. 
+row: Control | Text | Y |  |  |  |  | Formatted |  | A string used to set the initial text contained within a control (if appropriate).
+row: Control | Type | N |  |  |  |  | Identifier |  | The type of the control.
+row: Control | Width | N | 0 | 32767 |  |  |  |  | Width of the bounding rectangle of the control.
+row: Control | X | N | 0 | 32767 |  |  |  |  | Horizontal coordinate of the upper left corner of the bounding rectangle of the control.
+row: Control | Y | N | 0 | 32767 |  |  |  |  | Vertical coordinate of the upper left corner of the bounding rectangle of the control.
+row: ControlCondition | Action | N |  |  |  |  |  | Default;Disable;Enable;Hide;Show | The desired action to be taken on the specified control.
+row: ControlCondition | Condition | N |  |  |  |  | Condition |  | A standard conditional statement that specifies under which conditions the action should be triggered.
+row: ControlCondition | Control_ | N |  |  | Control | 2 | Identifier |  | A foreign key to the Control table, name of the control.
+row: ControlCondition | Dialog_ | N |  |  | Dialog | 1 | Identifier |  | A foreign key to the Dialog table, name of the dialog.
+row: ControlEvent | Argument | N |  |  |  |  | Formatted |  | A value to be used as a modifier when triggering a particular event.
+row: ControlEvent | Condition | Y |  |  |  |  | Condition |  | A standard conditional statement that specifies under which conditions an event should be triggered.
+row: ControlEvent | Control_ | N |  |  | Control | 2 | Identifier |  | A foreign key to the Control table, name of the control
+row: ControlEvent | Dialog_ | N |  |  | Dialog | 1 | Identifier |  | A foreign key to the Dialog table, name of the dialog.
+row: ControlEvent | Event | N |  |  |  |  | Formatted |  | An identifier that specifies the type of the event that should take place when the user interacts with control specified by the first two entries.
+row: ControlEvent | Ordering | Y | 0 | 2147483647 |  |  |  |  | An integer used to order several events tied to the same control. Can be left blank.
+row: CustomAction | Action | N |  |  |  |  | Identifier |  | Primary key, name of action, normally appears in sequence table unless private use.
+row: CustomAction | ExtendedType | Y | 0 | 2147483647 |  |  |  |  | A numeric custom action type that extends code type or option flags of the Type column.
+row: CustomAction | Source | Y |  |  |  |  | CustomSource |  | The table reference of the source of the code.
+row: CustomAction | Target | Y |  |  |  |  | Formatted |  | Excecution parameter, depends on the type of custom action
+row: CustomAction | Type | N | 1 | 32767 |  |  |  |  | The numeric custom action type, consisting of source location, code type, entry, option flags.
+row: Dialog | Attributes | Y | 0 | 2147483647 |  |  |  |  | A 32-bit word that specifies the attribute flags to be applied to this dialog.
+row: Dialog | Control_Cancel | Y |  |  | Control | 2 | Identifier |  | Defines the cancel control. Hitting escape or clicking on the close icon on the dialog is equivalent to pushing this button.
+row: Dialog | Control_Default | Y |  |  | Control | 2 | Identifier |  | Defines the default control. Hitting return is equivalent to pushing this button.
+row: Dialog | Control_First | N |  |  | Control | 2 | Identifier |  | Defines the control that has the focus when the dialog is created.
+row: Dialog | Dialog | N |  |  |  |  | Identifier |  | Name of the dialog.
+row: Dialog | HCentering | N | 0 | 100 |  |  |  |  | Horizontal position of the dialog on a 0-100 scale. 0 means left end, 100 means right end of the screen, 50 center.
+row: Dialog | Height | N | 0 | 32767 |  |  |  |  | Height of the bounding rectangle of the dialog.
+row: Dialog | Title | Y |  |  |  |  | Formatted |  | A text string specifying the title to be displayed in the title bar of the dialog's window.
+row: Dialog | VCentering | N | 0 | 100 |  |  |  |  | Vertical position of the dialog on a 0-100 scale. 0 means top end, 100 means bottom end of the screen, 50 center.
+row: Dialog | Width | N | 0 | 32767 |  |  |  |  | Width of the bounding rectangle of the dialog.
+row: Directory | DefaultDir | N |  |  |  |  | DefaultDir |  | The default sub-path under parent's path.
+row: Directory | Directory | N |  |  |  |  | Identifier |  | Unique identifier for directory entry, primary key. If a property by this name is defined, it contains the full path to the directory.
+row: Directory | Directory_Parent | Y |  |  | Directory | 1 | Identifier |  | Reference to the entry in this table specifying the default parent directory. A record parented to itself or with a Null parent represents a root of the install tree.
+row: DrLocator | Depth | Y | 0 | 32767 |  |  |  |  | The depth below the path to which the Signature_ is recursively searched. If absent, the depth is assumed to be 0.
+row: DrLocator | Parent | Y |  |  |  |  | Identifier |  | The parent file signature. It is also a foreign key in the Signature table. If null and the Path column does not expand to a full path, then all the fixed drives of the user system are searched using the Path.
+row: DrLocator | Path | Y |  |  |  |  | AnyPath |  | The path on the user system. This is a either a subpath below the value of the Parent or a full path. The path may contain properties enclosed within [ ] that will be expanded.
+row: DrLocator | Signature_ | N |  |  |  |  | Identifier |  | The Signature_ represents a unique file signature and is also the foreign key in the Signature table.
+row: EventMapping | Attribute | N |  |  |  |  | Identifier |  | The name of the control attribute, that is set when this event is received.
+row: EventMapping | Control_ | N |  |  | Control | 2 | Identifier |  | A foreign key to the Control table, name of the control.
+row: EventMapping | Dialog_ | N |  |  | Dialog | 1 | Identifier |  | A foreign key to the Dialog table, name of the Dialog.
+row: EventMapping | Event | N |  |  |  |  | Identifier |  | An identifier that specifies the type of the event that the control subscribes to.
+row: Feature | Attributes | N |  |  |  |  |  | 0;1;2;4;5;6;8;9;10;16;17;18;20;21;22;24;25;26;32;33;34;36;37;38;48;49;50;52;53;54 | Feature attributes
+row: Feature | Description | Y |  |  |  |  | Text |  | Longer descriptive text describing a visible feature item.
+row: Feature | Directory_ | Y |  |  | Directory | 1 | UpperCase |  | The name of the Directory that can be configured by the UI. A non-null value will enable the browse button.
+row: Feature | Display | Y | 0 | 32767 |  |  |  |  | Numeric sort order, used to force a specific display ordering.
+row: Feature | Feature | N |  |  |  |  | Identifier |  | Primary key used to identify a particular feature record.
+row: Feature | Feature_Parent | Y |  |  | Feature | 1 | Identifier |  | Optional key of a parent record in the same table. If the parent is not selected, then the record will not be installed. Null indicates a root item.
+row: Feature | Level | N | 0 | 32767 |  |  |  |  | The install level at which record will be initially selected. An install level of 0 will disable an item and prevent its display.
+row: Feature | Title | Y |  |  |  |  | Text |  | Short text identifying a visible feature item.
+row: FeatureComponents | Component_ | N |  |  | Component | 1 | Identifier |  | Foreign key into Component table.
+row: FeatureComponents | Feature_ | N |  |  | Feature | 1 | Identifier |  | Foreign key into Feature table.
+row: File | Attributes | Y | 0 | 32767 |  |  |  |  | Integer containing bit flags representing file attributes (with the decimal value of each bit position in parentheses)
+row: File | Component_ | N |  |  | Component | 1 | Identifier |  | Foreign key referencing Component that controls the file.
+row: File | File | N |  |  |  |  | Identifier |  | Primary key, non-localized token, must match identifier in cabinet.  For uncompressed files, this field is ignored.
+row: File | FileName | N |  |  |  |  | Filename |  | File name used for installation, may be localized.  This may contain a "short name\|long name" pair.
+row: File | FileSize | N | 0 | 2147483647 |  |  |  |  | Size of file in bytes (long integer).
+row: File | Language | Y |  |  |  |  | Language |  | List of decimal language Ids, comma-separated if more than one.
+row: File | Sequence | N | 1 | 2147483647 |  |  |  |  | Sequence with respect to the media images; order must track cabinet order.
+row: File | Version | Y |  |  | File | 1 | Version |  | Version string for versioned files;  Blank for unversioned files.
+row: Icon | Data | N |  |  |  |  | Binary |  | Binary stream. The binary icon data in PE (.DLL or .EXE) or icon (.ICO) format.
+row: Icon | Name | N |  |  |  |  | Identifier |  | Primary key. Name of the icon file.
+row: InstallExecuteSequence | Action | N |  |  |  |  | Identifier |  | Name of action to invoke, either in the engine or the handler DLL.
+row: InstallExecuteSequence | Condition | Y |  |  |  |  | Condition |  | Optional expression which skips the action if evaluates to expFalse. If the expression syntax is invalid, the engine will terminate, returning iesBadActionData.
+row: InstallExecuteSequence | Sequence | Y | -4 | 32767 |  |  |  |  | Number that determines the sort order in which the actions are to be executed. Leave blank to suppress action.
+row: InstallUISequence | Action | N |  |  |  |  | Identifier |  | Name of action to invoke, either in the engine or the handler DLL.
+row: InstallUISequence | Condition | Y |  |  |  |  | Condition |  | Optional expression which skips the action if evaluates to expFalse. If the expression syntax is invalid, the engine will terminate, returning iesBadActionData.
+row: InstallUISequence | Sequence | Y | -4 | 32767 |  |  |  |  | Number that determines the sort order in which the actions are to be executed. Leave blank to suppress action.
+row: LaunchCondition | Condition | N |  |  |  |  | Condition |  | Expression which must evaluate to TRUE in order for install to commence.
+row: LaunchCondition | Description | N |  |  |  |  | Formatted |  | Localizable text to display when condition fails and install must abort.
+row: ListBox | Order | N | 1 | 32767 |  |  |  |  | A positive integer used to determine the ordering of the items within one list..The integers do not have to be consecutive.
+row: ListBox | Property | N |  |  |  |  | Identifier |  | A named property to be tied to this item. All the items tied to the same property become part of the same listbox.
+row: ListBox | Text | Y |  |  |  |  | Text |  | The visible text to be assigned to the item. Optional. If this entry or the entire column is missing, the text is the same as the value.
+row: ListBox | Value | N |  |  |  |  | Formatted |  | The value string associated with this item. Selecting the line will set the associated property to this value.
+row: Media | Cabinet | Y |  |  |  |  | Cabinet |  | If some or all of the files stored on the media are compressed in a cabinet, the name of that cabinet.
+row: Media | DiskId | N | 1 | 32767 |  |  |  |  | Primary key, integer to determine sort order for table.
+row: Media | DiskPrompt | Y |  |  |  |  | Text |  | Disk name: the visible text actually printed on the disk.  This will be used to prompt the user when this disk needs to be inserted.
+row: Media | LastSequence | N | 0 | 2147483647 |  |  |  |  | File sequence number for the last file for this media.
+row: Media | Source | Y |  |  |  |  | Property |  | The property defining the location of the cabinet file.
+row: Media | VolumeLabel | Y |  |  |  |  | Text |  | The label attributed to the volume.
+row: MsiFileHash | File_ | N |  |  | File | 1 | Identifier |  | Primary key, foreign key into File table referencing file with this hash
+row: MsiFileHash | HashPart1 | N |  |  |  |  |  |  | Size of file in bytes (long integer).
+row: MsiFileHash | HashPart2 | N |  |  |  |  |  |  | Size of file in bytes (long integer).
+row: MsiFileHash | HashPart3 | N |  |  |  |  |  |  | Size of file in bytes (long integer).
+row: MsiFileHash | HashPart4 | N |  |  |  |  |  |  | Size of file in bytes (long integer).
+row: MsiFileHash | Options | N | 0 | 32767 |  |  |  |  | Various options and attributes for this hash.
+row: MsiLockPermissionsEx | Condition | Y |  |  |  |  | Formatted |  | Expression which must evaluate to TRUE in order for this set of permissions to be applied
+row: MsiLockPermissionsEx | LockObject | N |  |  |  |  | Identifier |  | Foreign key into Registry, File, CreateFolder, or ServiceInstall table
+row: MsiLockPermissionsEx | MsiLockPermissionsEx | N |  |  |  |  | Identifier |  | Primary key, non-localized token
+row: MsiLockPermissionsEx | SDDLText | N |  |  |  |  | FormattedSDDLText |  | String to indicate permissions to be applied to the LockObject
+row: MsiLockPermissionsEx | Table | N |  |  |  |  | Identifier | CreateFolder;File;Registry;ServiceInstall | Reference to another table name
+row: MsiServiceConfig | Argument | Y |  |  |  |  | Text |  | Argument(s) for service configuration. Value depends on the content of the ConfigType field
+row: MsiServiceConfig | Component_ | N |  |  | Component | 1 | Identifier |  | Required foreign key into the Component Table that controls the configuration of the service
+row: MsiServiceConfig | ConfigType | N | -2147483647 | 2147483647 |  |  |  |  | Service Configuration Option
+row: MsiServiceConfig | Event | N | 0 | 7 |  |  |  |  | Bit field:   0x1 = Install, 0x2 = Uninstall, 0x4 = Reinstall
+row: MsiServiceConfig | MsiServiceConfig | N |  |  |  |  | Identifier |  | Primary key, non-localized token.
+row: MsiServiceConfig | Name | N |  |  |  |  | Formatted |  | Name of a service. /, \\, comma and space are invalid
+row: Property | Property | N |  |  |  |  | Identifier |  | Name of property, uppercase if settable by launcher or loader.
+row: Property | Value | N |  |  |  |  | Text |  | String value for property.  Never null or empty.
+row: RegLocator | Key | N |  |  |  |  | RegPath |  | The key for the registry value.
+row: RegLocator | Name | Y |  |  |  |  | Formatted |  | The registry value name.
+row: RegLocator | Root | N | 0 | 3 |  |  |  |  | The predefined root key for the registry value, one of rrkEnum.
+row: RegLocator | Signature_ | N |  |  |  |  | Identifier |  | The table key. The Signature_ represents a unique file signature and is also the foreign key in the Signature table. If the type is 0, the registry values refers a directory, and _Signature is not a foreign key.
+row: RegLocator | Type | Y | 0 | 18 |  |  |  |  | An integer value that determines if the registry value is a filename or a directory location or to be used as is w/o interpretation.
+row: Registry | Component_ | N |  |  | Component | 1 | Identifier |  | Foreign key into the Component table referencing component that controls the installing of the registry value.
+row: Registry | Key | N |  |  |  |  | RegPath |  | The key for the registry value.
+row: Registry | Name | Y |  |  |  |  | Formatted |  | The registry value name.
+row: Registry | Registry | N |  |  |  |  | Identifier |  | Primary key, non-localized token.
+row: Registry | Root | N | -1 | 3 |  |  |  |  | The predefined root key for the registry value, one of rrkEnum.
+row: Registry | Value | Y |  |  |  |  | Formatted |  | The registry value.
+row: ServiceControl | Arguments | Y |  |  |  |  | Formatted |  | Arguments for the service.  Separate by [~].
+row: ServiceControl | Component_ | N |  |  | Component | 1 | Identifier |  | Required foreign key into the Component Table that controls the startup of the service
+row: ServiceControl | Event | N | 0 | 187 |  |  |  |  | Bit field:  Install:  0x1 = Start, 0x2 = Stop, 0x8 = Delete, Uninstall: 0x10 = Start, 0x20 = Stop, 0x80 = Delete
+row: ServiceControl | Name | N |  |  |  |  | Formatted |  | Name of a service. /, \\, comma and space are invalid
+row: ServiceControl | ServiceControl | N |  |  |  |  | Identifier |  | Primary key, non-localized token.
+row: ServiceControl | Wait | Y | 0 | 1 |  |  |  |  | Boolean for whether to wait for the service to fully start
+row: ServiceInstall | Arguments | Y |  |  |  |  | Formatted |  | Arguments to include in every start of the service, passed to WinMain
+row: ServiceInstall | Component_ | N |  |  | Component | 1 | Identifier |  | Required foreign key into the Component Table that controls the startup of the service
+row: ServiceInstall | Dependencies | Y |  |  |  |  | Formatted |  | Other services this depends on to start.  Separate by [~], and end with [~][~]
+row: ServiceInstall | Description | Y |  |  |  |  | Text |  | Description of service.
+row: ServiceInstall | DisplayName | Y |  |  |  |  | Formatted |  | External Name of the Service
+row: ServiceInstall | ErrorControl | N | -2147483647 | 2147483647 |  |  |  |  | Severity of error if service fails to start
+row: ServiceInstall | LoadOrderGroup | Y |  |  |  |  | Formatted |  | LoadOrderGroup
+row: ServiceInstall | Name | N |  |  |  |  | Formatted |  | Internal Name of the Service
+row: ServiceInstall | Password | Y |  |  |  |  | Formatted |  | password to run service with.  (with StartName)
+row: ServiceInstall | ServiceInstall | N |  |  |  |  | Identifier |  | Primary key, non-localized token.
+row: ServiceInstall | ServiceType | N | -2147483647 | 2147483647 |  |  |  |  | Type of the service
+row: ServiceInstall | StartName | Y |  |  |  |  | Formatted |  | User or object name to run service as
+row: ServiceInstall | StartType | N | 0 | 4 |  |  |  |  | Type of the service
+row: Shortcut | Arguments | Y |  |  |  |  | Formatted |  | The command-line arguments for the shortcut.
+row: Shortcut | Component_ | N |  |  | Component | 1 | Identifier |  | Foreign key into the Component table denoting the component whose selection gates the the shortcut creation/deletion.
+row: Shortcut | Description | Y |  |  |  |  | Text |  | The description for the shortcut.
+row: Shortcut | DescriptionResourceDLL | Y |  |  |  |  | Formatted |  | The Formatted string providing the full path to the language neutral file containing the MUI Manifest.
+row: Shortcut | DescriptionResourceId | Y | 0 | 32767 |  |  |  |  | The description name index for the shortcut. This must be a non-negative number.
+row: Shortcut | Directory_ | N |  |  | Directory | 1 | Identifier |  | Foreign key into the Directory table denoting the directory where the shortcut file is created.
+row: Shortcut | DisplayResourceDLL | Y |  |  |  |  | Formatted |  | The Formatted string providing the full path to the language neutral file containing the MUI Manifest.
+row: Shortcut | DisplayResourceId | Y | 0 | 32767 |  |  |  |  | The display name index for the shortcut. This must be a non-negative number.
+row: Shortcut | Hotkey | Y | 0 | 32767 |  |  |  |  | The hotkey for the shortcut. It has the virtual-key code for the key in the low-order byte, and the modifier flags in the high-order byte. 
+row: Shortcut | IconIndex | Y | -32767 | 32767 |  |  |  |  | The icon index for the shortcut.
+row: Shortcut | Icon_ | Y |  |  | Icon | 1 | Identifier |  | Foreign key into the File table denoting the external icon file for the shortcut.
+row: Shortcut | Name | N |  |  |  |  | Filename |  | The name of the shortcut to be created.
+row: Shortcut | Shortcut | N |  |  |  |  | Identifier |  | Primary key, non-localized token.
+row: Shortcut | ShowCmd | Y |  |  |  |  |  | 1;3;7 | The show command for the application window.The following values may be used.
+row: Shortcut | Target | N |  |  |  |  | Shortcut |  | The shortcut target. This is usually a property that is expanded to a file or a folder that the shortcut points to.
+row: Shortcut | WkDir | Y |  |  |  |  | Identifier |  | Name of property defining location of working directory.
+row: Signature | FileName | N |  |  |  |  | Text |  | The name of the file. This may contain a "short name\|long name" pair.
+row: Signature | Languages | Y |  |  |  |  | Language |  | The languages supported by the file.
+row: Signature | MaxDate | Y | 0 | 2147483647 |  |  |  |  | The maximum creation date of the file.
+row: Signature | MaxSize | Y | 0 | 2147483647 |  |  |  |  | The maximum size of the file. 
+row: Signature | MaxVersion | Y |  |  |  |  | Text |  | The maximum version of the file.
+row: Signature | MinDate | Y | 0 | 2147483647 |  |  |  |  | The minimum creation date of the file.
+row: Signature | MinSize | Y | 0 | 2147483647 |  |  |  |  | The minimum size of the file.
+row: Signature | MinVersion | Y |  |  |  |  | Text |  | The minimum version of the file.
+row: Signature | Signature | N |  |  |  |  | Identifier |  | The table key. The Signature represents a unique file signature.
+row: TextStyle | Color | Y | 0 | 16777215 |  |  |  |  | A long integer indicating the color of the string in the RGB format (Red, Green, Blue each 0-255, RGB = R + 256*G + 256^2*B).
+row: TextStyle | FaceName | N |  |  |  |  | Text |  | A string indicating the name of the font used. Required. The string must be at most 31 characters long.
+row: TextStyle | Size | N | 0 | 32767 |  |  |  |  | The size of the font used. This size is given in our units (1/12 of the system font height). Assuming that the system font is set to 12 point size, this is equivalent to the point size.
+row: TextStyle | StyleBits | Y | 0 | 15 |  |  |  |  | A combination of style bits.
+row: TextStyle | TextStyle | N |  |  |  |  | Identifier |  | Name of the style. The primary key of this table. This name is embedded in the texts to indicate a style change.
+row: Upgrade | ActionProperty | N |  |  |  |  | UpperCase |  | The property to set when a product in this set is found.
+row: Upgrade | Attributes | N | 0 | 2147483647 |  |  |  |  | The attributes of this product set.
+row: Upgrade | Language | Y |  |  |  |  | Language |  | A comma-separated list of languages for either products in this set or products not in this set.
+row: Upgrade | Remove | Y |  |  |  |  | Formatted |  | The list of features to remove when uninstalling a product from this set.  The default is "ALL".
+row: Upgrade | UpgradeCode | N |  |  |  |  | Guid |  | The UpgradeCode GUID belonging to the products in this set.
+row: Upgrade | VersionMax | Y |  |  |  |  | Text |  | The maximum ProductVersion of the products in this set.  The set may or may not include products with this particular version.
+row: Upgrade | VersionMin | Y |  |  |  |  | Text |  | The minimum ProductVersion of the products in this set.  The set may or may not include products with this particular version.
+row: _SummaryInformation | PropertyId | N |  |  |  |  |  |  | 
+row: _SummaryInformation | Value | N |  |  |  |  |  |  | 
+row: _Validation | Category | Y |  |  |  |  |  | Text;Formatted;Template;Condition;Guid;Path;Version;Language;Identifier;Binary;UpperCase;LowerCase;Filename;Paths;AnyPath;WildCardFilename;RegPath;CustomSource;Property;Cabinet;Shortcut;FormattedSDDLText;Integer;DoubleInteger;TimeDate;DefaultDir | String category
+row: _Validation | Column | N |  |  |  |  | Identifier |  | Name of column
+row: _Validation | Description | Y |  |  |  |  | Text |  | Description of column
+row: _Validation | KeyColumn | Y | 1 | 32 |  |  |  |  | Column to which foreign key connects
+row: _Validation | KeyTable | Y |  |  |  |  | Identifier |  | For foreign key, Name of table to which data must link
+row: _Validation | MaxValue | Y | -2147483647 | 2147483647 |  |  |  |  | Maximum value allowed
+row: _Validation | MinValue | Y | -2147483647 | 2147483647 |  |  |  |  | Minimum value allowed
+row: _Validation | Nullable | N |  |  |  |  |  | Y;N | Whether the column is nullable
+row: _Validation | Set | Y |  |  |  |  | Text |  | Set of values that are permitted
+row: _Validation | Table | N |  |  |  |  | Identifier |  | Name of table

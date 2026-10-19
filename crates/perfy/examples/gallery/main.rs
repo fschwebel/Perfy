@@ -1,0 +1,2357 @@
+//! The UI review gallery (`cargo xtask screenshots --gallery`): every page and the states that matter, in dark and
+//! light, at 1280 × 800, 1920 × 1080, 2560 × 1440 at 150 % and 1024 × 768, rendered by the real eframe glow window
+//! over synthetic data only (`machine.rs`, built from the metric catalogue, and the M5.10 vendor-source fixture):
+//! never this machine's data or the installed collector. Feeds are in memory; no pipe is opened.
+//!
+//! With `--readme` (`cargo xtask screenshots`), it renders the README images instead: one scene per main page
+//! ([`README_SCENES`]), at 1600 × 1000 pixels, in one theme (dark unless `--theme light`), times in UTC, written as
+//! `<out>/<page>-<theme>.png` without an index. eframe's `__screenshot` feature is never used: images come from
+//! `ViewportCommand::Screenshot` and are encoded with the PNG encoder of the `image` crate already in the UI tree.
+//!
+//! Interactions (a menu open, a hover, a click, a zoom) are pointer events injected through
+//! `eframe::App::raw_input_hook` (the real pointer's events are dropped), at positions found by AccessKit queries
+//! on an identical `egui_kittest` harness of the same size and scale. Long pages are captured in parts by injected
+//! wheel scrolls until the page stops moving.
+//!
+//! Writes `<out>/<page>-<state>-<theme>-<size>.png` (parts after the first: `<state>-p2`, ...) and
+//! `<out>/images.tsv` (file, description).
+//!
+//! Usage: `gallery --out <dir> [--only <substring>]` or `gallery --readme --out <dir> [--theme dark|light]`
+
+#![forbid(unsafe_code)]
+
+#[path = "../../tests/common/docs.rs"]
+mod docs;
+mod machine;
+
+use eframe::egui::{self, Event, Pos2, Vec2};
+use eframe::icon_data::IconDataExt;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use perfy::ui::app::{App, AppConfig, Page};
+use perfy::ui::format::NumberStyle;
+use perfy::ui::pages::history::RangePreset;
+use perfy::ui::prefs::Prefs;
+use perfy::ui::source::session::{Feed, InlineFeed};
+use perfy::ui::source::trace::TraceSource;
+use perfy::ui::source::{DataSource, ErrorKind, SourceError, TopProcesses};
+use perfy::ui::tz::TimeZone;
+use perfy_model::identity::SourceName;
+use perfy_model::status::{ReasonCode, SourceStatus};
+use perfy_model::time::{ManualClock, Timestamp};
+use perfy_replay::trace::Trace;
+use perfy_wire::ui::{
+    CatalogReply, DiagnosticsReply, Gap, HelloAck, InventorySnapshot, Push, SeriesData,
+    SeriesQuery, SeriesSelection, ServiceState, SourceEntry, StatusReply,
+};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// A window size: file token, pixels, and scale (pixels per point).
+struct Size {
+    token: &'static str,
+    px: [u32; 2],
+    scale: f32,
+}
+
+impl Size {
+    fn points(&self) -> Vec2 {
+        egui::vec2(
+            self.px[0] as f32 / self.scale,
+            self.px[1] as f32 / self.scale,
+        )
+    }
+}
+
+const SIZES: [Size; 4] = [
+    Size {
+        token: "1280x800",
+        px: [1280, 800],
+        scale: 1.0,
+    },
+    Size {
+        token: "1920x1080",
+        px: [1920, 1080],
+        scale: 1.0,
+    },
+    Size {
+        token: "2560x1440s150",
+        px: [2560, 1440],
+        scale: 1.5,
+    },
+    Size {
+        token: "1024x768",
+        px: [1024, 768],
+        scale: 1.0,
+    },
+];
+
+const THEMES: [(egui::ThemePreference, &str); 2] = [
+    (egui::ThemePreference::Dark, "dark"),
+    (egui::ThemePreference::Light, "light"),
+];
+
+/// The size of the README images (`--readme`).
+const README_SIZES: [Size; 1] = [Size {
+    token: "1600x1000",
+    px: [1600, 1000],
+    scale: 1.0,
+}];
+
+/// The README images (`--readme`), in README order: (page token, state token) of a scene, one image per main page,
+/// written as `<page>-<theme>.png`.
+const README_SCENES: [(&str, &str); 9] = [
+    ("now", "full"),
+    ("history", "full-15min"),
+    ("timeline", "full"),
+    ("sessions", "full"),
+    ("compare", "full-result"),
+    ("components", "full"),
+    ("advice", "full"),
+    ("sensors", "full"),
+    ("settings", "full"),
+];
+
+/// How long the frames have stopped in the stale state, in µs.
+const STALE_FOR_US: i64 = 30_000_000;
+
+/// Most parts of one scrolled page.
+const MAX_PARTS: u32 = 8;
+
+/// The data states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Every source, a game running, the advice and a comparison.
+    Full,
+    /// A new install: the collector runs, nothing stored yet.
+    Empty,
+    NotRunning,
+    /// The service runs an older protocol than this window (Hello refused).
+    Mismatch,
+    /// The service runs a newer protocol than this window (Hello refused).
+    MismatchNewer,
+    /// Full data, but the frames stopped 30 s ago while the clock went on (a stalled collector).
+    Stale,
+    Denied,
+    /// Connected with data, then the connection closed.
+    Lost,
+    /// No agent in this session for the last 10 minutes.
+    NoAgent,
+    /// The broker stopped 10 minutes ago.
+    NoBroker,
+    /// Seven days at one sample per minute.
+    Week,
+    /// Full data, but the process top-N answered as the production pipe does today (`Unsupported`).
+    FullPipeV1,
+}
+
+/// A user action, located on the kittest twin.
+#[derive(Debug, Clone, Copy)]
+enum Action {
+    Click(&'static str),
+    Hover(&'static str),
+    /// Hover inside the chart under the title.
+    HoverChart(&'static str),
+    /// Zoom (ctrl + wheel) by a factor inside the chart under the title.
+    ZoomChart(&'static str, f32),
+    /// Wait this many seconds.
+    Pause(f64),
+}
+
+/// An injected input.
+#[derive(Debug, Clone, Copy)]
+enum Input {
+    Click(Pos2),
+    Hover(Pos2),
+    Zoom(Pos2, f32),
+    Pause(f64),
+}
+
+struct Scene {
+    page: Page,
+    page_token: &'static str,
+    state: State,
+    state_token: &'static str,
+    range: Option<RangePreset>,
+    actions: &'static [Action],
+    scroll: bool,
+    /// Decimal comma instead of the default number style.
+    comma: bool,
+    /// A README image: Settings shows the preferences saved, as an installed window does.
+    readme: bool,
+    what: &'static str,
+}
+
+const fn scene(
+    page: Page,
+    page_token: &'static str,
+    state: State,
+    state_token: &'static str,
+    what: &'static str,
+) -> Scene {
+    Scene {
+        page,
+        page_token,
+        state,
+        state_token,
+        range: None,
+        actions: &[],
+        scroll: true,
+        comma: false,
+        readme: false,
+        what,
+    }
+}
+
+fn scenes() -> Vec<Scene> {
+    use Page::*;
+    use State::*;
+    let mut v = vec![
+        scene(
+            Now,
+            "now",
+            Full,
+            "full",
+            "Now, full data: every source, 16 cores / 32 threads, 3 disks, 2 network adapters, 2 GPUs, a game with frame timing, process top-N",
+        ),
+        Scene {
+            range: Some(RangePreset::Hour1),
+            ..scene(
+                History,
+                "history",
+                Full,
+                "full",
+                "Measurements, full data, range 1 h, default charts (CPU load draws 35 series: package, 2 CCDs, 32 threads)",
+            )
+        },
+        scene(
+            Compare,
+            "compare",
+            Full,
+            "full",
+            "Compare, before any comparison is asked for",
+        ),
+        Scene {
+            actions: &[Action::Click("Compare the windows")],
+            ..scene(
+                Compare,
+                "compare",
+                Full,
+                "full-result",
+                "Compare after clicking 'Compare the windows' (synthetic reply for the windows asked: four metrics, comparable)",
+            )
+        },
+        scene(
+            Advice,
+            "advice",
+            Full,
+            "full",
+            "Advice, full advice document (day-0 items, GAME and BUILD workloads, cross-workload item, events), headers collapsed",
+        ),
+        Scene {
+            actions: &[
+                Action::Click("Evidence of BIOS update (3)"),
+                Action::Click("Evidence of Frame rate is capped (5)"),
+            ],
+            ..scene(
+                Advice,
+                "advice",
+                Full,
+                "full-expanded",
+                "Advice with the evidence of D1 and GAME.display expanded",
+            )
+        },
+        scene(
+            Sensors,
+            "sensors",
+            Full,
+            "full",
+            "Sensors & coverage, every source Ok, agent present, inventory",
+        ),
+        scene(
+            Settings,
+            "settings",
+            Full,
+            "full",
+            "Settings, connected (release build: no developer pipe field)",
+        ),
+        Scene {
+            range: Some(RangePreset::Min15),
+            ..scene(
+                History,
+                "history",
+                Full,
+                "full-15min",
+                "Measurements, full data, range 15 min, default charts",
+            )
+        },
+        Scene {
+            range: Some(RangePreset::Hour1),
+            actions: &[Action::Click("Add series")],
+            scroll: false,
+            ..scene(
+                History,
+                "history",
+                Full,
+                "full-picker-open",
+                "Measurements with the series picker (Add a chart) open",
+            )
+        },
+        Scene {
+            range: Some(RangePreset::Hour1),
+            actions: &[Action::HoverChart("CPU load")],
+            scroll: false,
+            ..scene(
+                History,
+                "history",
+                Full,
+                "full-chart-hover",
+                "Measurements with the pointer over the CPU load chart (cursor linked across charts)",
+            )
+        },
+        Scene {
+            actions: &[Action::Click("Bottlenecks lanes")],
+            scroll: false,
+            ..scene(
+                Timeline,
+                "timeline",
+                Full,
+                "full",
+                "Bottlenecks, last hour: game, capped and build runs, episodes, sessions, a mark; the second in the middle explained",
+            )
+        },
+        scene(
+            Sessions,
+            "sessions",
+            Full,
+            "full",
+            "Sessions & events, last 24 h: game and build sessions newest first, the events of the range",
+        ),
+        scene(
+            Components,
+            "components",
+            Full,
+            "full",
+            "Components, one card per component of this PC with its inventory facts and live values",
+        ),
+        Scene {
+            range: Some(RangePreset::Min15),
+            actions: &[Action::ZoomChart("CPU load", 3.0)],
+            scroll: false,
+            ..scene(
+                History,
+                "history",
+                Full,
+                "zoom-5min",
+                "Measurements, range 15 min zoomed 3x to about 5 min (ctrl + wheel over the CPU load chart; axes linked)",
+            )
+        },
+        scene(
+            Now,
+            "now",
+            Empty,
+            "empty",
+            "Now on a new install: collector running, no series yet",
+        ),
+        scene(
+            History,
+            "history",
+            Empty,
+            "empty",
+            "Measurements on a new install",
+        ),
+        scene(
+            Compare,
+            "compare",
+            Empty,
+            "empty",
+            "Compare on a new install",
+        ),
+        scene(
+            Advice,
+            "advice",
+            Empty,
+            "empty",
+            "Advice on a new install (empty advice document)",
+        ),
+        scene(
+            Sensors,
+            "sensors",
+            Empty,
+            "empty",
+            "Sensors & coverage on a new install (sources Ok, no samples, no inventory yet)",
+        ),
+        scene(
+            Settings,
+            "settings",
+            Empty,
+            "empty",
+            "Settings on a new install",
+        ),
+        scene(
+            Now,
+            "now",
+            NotRunning,
+            "collector-not-running",
+            "Now when the collector service is not running (never connected)",
+        ),
+        scene(
+            History,
+            "history",
+            NotRunning,
+            "collector-not-running",
+            "Measurements when the collector is not running",
+        ),
+        scene(
+            Compare,
+            "compare",
+            NotRunning,
+            "collector-not-running",
+            "Compare when the collector is not running",
+        ),
+        scene(
+            Advice,
+            "advice",
+            NotRunning,
+            "collector-not-running",
+            "Advice when the collector is not running",
+        ),
+        scene(
+            Sensors,
+            "sensors",
+            NotRunning,
+            "collector-not-running",
+            "Sensors & coverage when the collector is not running",
+        ),
+        scene(
+            Settings,
+            "settings",
+            NotRunning,
+            "collector-not-running",
+            "Settings when the collector is not running",
+        ),
+        scene(
+            Now,
+            "now",
+            Mismatch,
+            "protocol-mismatch",
+            "Now when the Perfy service is older than this window (Hello refused)",
+        ),
+        scene(
+            Now,
+            "now",
+            MismatchNewer,
+            "protocol-mismatch-service-newer",
+            "Now when the Perfy service is newer than this window (Hello refused)",
+        ),
+        scene(
+            Now,
+            "now",
+            Stale,
+            "stale",
+            "Now, full data, with no frame for the last 30 s while the clock goes on (values demoted with their age)",
+        ),
+        scene(
+            Settings,
+            "settings",
+            Mismatch,
+            "protocol-mismatch",
+            "Settings with a protocol mismatch",
+        ),
+        scene(
+            Now,
+            "now",
+            Denied,
+            "access-denied",
+            "Now when the pipe denies this account (not a Perfy reader)",
+        ),
+        Scene {
+            actions: &[Action::Pause(2.5)],
+            ..scene(
+                Now,
+                "now",
+                Lost,
+                "connection-lost",
+                "Now after the connection closed: the last data stays, banner on top",
+            )
+        },
+        Scene {
+            range: Some(RangePreset::Hour1),
+            actions: &[Action::Pause(2.5)],
+            ..scene(
+                History,
+                "history",
+                Lost,
+                "connection-lost",
+                "Measurements loaded, then the connection closed",
+            )
+        },
+        scene(
+            Now,
+            "now",
+            NoAgent,
+            "no-agent",
+            "Now with no agent in this session for 10 min (ADLX, ADL, Kraken and session values stale)",
+        ),
+        scene(
+            Sensors,
+            "sensors",
+            NoAgent,
+            "no-agent",
+            "Sensors & coverage with no agent: the 'Start Perfy agent' offer",
+        ),
+        Scene {
+            actions: &[Action::Hover("Start Perfy agent")],
+            scroll: false,
+            ..scene(
+                Sensors,
+                "sensors",
+                NoAgent,
+                "no-agent-start-tooltip",
+                "Sensors & coverage, pointer over 'Start Perfy agent' (tooltip)",
+            )
+        },
+        scene(
+            Now,
+            "now",
+            NoBroker,
+            "no-broker",
+            "Now with the broker stopped 10 min ago (Ryzen Master SDK and PawnIO values stale)",
+        ),
+        scene(
+            Sensors,
+            "sensors",
+            NoBroker,
+            "no-broker",
+            "Sensors & coverage with the broker not running",
+        ),
+        Scene {
+            range: Some(RangePreset::Day7),
+            ..scene(
+                History,
+                "history",
+                Week,
+                "7days",
+                "Measurements, range 7 days over a week at 1 sample/min, nightly sleep gaps and one service stop",
+            )
+        },
+        Scene {
+            range: Some(RangePreset::Day7),
+            actions: &[Action::HoverChart("CPU load")],
+            scroll: false,
+            ..scene(
+                History,
+                "history",
+                Week,
+                "7days-chart-hover",
+                "Measurements 7 days with the pointer over the CPU load chart",
+            )
+        },
+        scene(
+            Now,
+            "now",
+            FullPipeV1,
+            "full-pipe-v1",
+            "Now, full data, with the process top-N answered as the production UI pipe v1 does today (Unsupported): no foreground application, no process table",
+        ),
+        Scene {
+            comma: true,
+            ..scene(
+                Now,
+                "now",
+                Full,
+                "full-decimal-comma",
+                "Now, full data, number style set to decimal comma (Settings)",
+            )
+        },
+        Scene {
+            comma: true,
+            range: Some(RangePreset::Hour1),
+            ..scene(
+                History,
+                "history",
+                Full,
+                "full-decimal-comma",
+                "Measurements, full data, range 1 h, decimal comma",
+            )
+        },
+    ];
+    v.dedup_by(|a, b| a.page_token == b.page_token && a.state_token == b.state_token);
+    v
+}
+
+/// The data every state is built from (built once).
+struct Data {
+    live: Trace,
+    week: Trace,
+    week_gaps: Vec<Gap>,
+    /// The zone the window shows times in.
+    zone: TimeZone,
+}
+
+/// A source that never connects.
+struct Unreachable(SourceError);
+
+impl DataSource for Unreachable {
+    fn describe(&self) -> String {
+        "pipe".to_owned()
+    }
+    fn connect(&mut self) -> Result<HelloAck, SourceError> {
+        Err(self.0.clone())
+    }
+    fn disconnect(&mut self) {}
+    fn status(&mut self) -> Result<StatusReply, SourceError> {
+        Err(self.0.clone())
+    }
+    fn diagnostics(&mut self) -> Result<DiagnosticsReply, SourceError> {
+        Err(self.0.clone())
+    }
+    fn catalog(&mut self, _epoch: u64) -> Result<CatalogReply, SourceError> {
+        Err(self.0.clone())
+    }
+    fn inventory(&mut self) -> Result<Option<InventorySnapshot>, SourceError> {
+        Err(self.0.clone())
+    }
+    fn query_series(&mut self, _query: &SeriesQuery) -> Result<SeriesData, SourceError> {
+        Err(self.0.clone())
+    }
+    fn subscribe(&mut self, _selection: SeriesSelection) -> Result<u64, SourceError> {
+        Err(self.0.clone())
+    }
+    fn next_push(&mut self, _timeout: Duration) -> Result<Option<(u64, Push)>, SourceError> {
+        Err(self.0.clone())
+    }
+    fn top_processes(&mut self) -> Result<Option<TopProcesses>, SourceError> {
+        Err(self.0.clone())
+    }
+    fn advice(
+        &mut self,
+        _at: Option<Timestamp>,
+    ) -> Result<perfy_wire::advice::AdviceReply, SourceError> {
+        Err(self.0.clone())
+    }
+    fn compare(
+        &mut self,
+        _request: &perfy_wire::advice::CompareRequest,
+    ) -> Result<perfy_wire::advice::CompareReply, SourceError> {
+        Err(self.0.clone())
+    }
+}
+
+/// A trace source described as the service pipe (as the window shows it in production); with `drop_at`, its
+/// connection closes at that instant.
+struct Served {
+    inner: TraceSource,
+    /// When the connection closes.
+    drop_at: Option<std::time::Instant>,
+    dropped: bool,
+    /// Answers the process top-N as the production pipe source does (`Unsupported`).
+    pipe_v1: bool,
+}
+
+impl Served {
+    fn new(inner: TraceSource) -> Served {
+        Served {
+            inner,
+            drop_at: None,
+            dropped: false,
+            pipe_v1: false,
+        }
+    }
+}
+
+impl DataSource for Served {
+    fn describe(&self) -> String {
+        format!("pipe {}", perfy_ipc::name::UI_PIPE)
+    }
+    fn connect(&mut self) -> Result<HelloAck, SourceError> {
+        if self.dropped {
+            return Err(SourceError::new(
+                ErrorKind::NotRunning,
+                "the pipe does not exist (os error 2)",
+            ));
+        }
+        self.inner.connect()
+    }
+    fn disconnect(&mut self) {
+        self.inner.disconnect();
+    }
+    fn status(&mut self) -> Result<StatusReply, SourceError> {
+        self.inner.status()
+    }
+    fn diagnostics(&mut self) -> Result<DiagnosticsReply, SourceError> {
+        self.inner.diagnostics().map(with_service_figures)
+    }
+    fn catalog(&mut self, epoch: u64) -> Result<CatalogReply, SourceError> {
+        self.inner.catalog(epoch)
+    }
+    fn inventory(&mut self) -> Result<Option<InventorySnapshot>, SourceError> {
+        self.inner.inventory()
+    }
+    fn query_series(&mut self, query: &SeriesQuery) -> Result<SeriesData, SourceError> {
+        self.inner.query_series(query)
+    }
+    fn subscribe(&mut self, selection: SeriesSelection) -> Result<u64, SourceError> {
+        self.inner.subscribe(selection)
+    }
+    fn next_push(&mut self, timeout: Duration) -> Result<Option<(u64, Push)>, SourceError> {
+        if self
+            .drop_at
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            self.drop_at = None;
+            self.dropped = true;
+            return Err(SourceError::new(
+                ErrorKind::Closed,
+                "the pipe has been ended (os error 109)",
+            ));
+        }
+        self.inner.next_push(timeout)
+    }
+    fn top_processes(&mut self) -> Result<Option<TopProcesses>, SourceError> {
+        if self.pipe_v1 {
+            // What the production pipe source answers today (wire v1 has no process message).
+            return Err(SourceError::new(
+                ErrorKind::Unsupported,
+                "TopProcesses is not part of UI pipe v1",
+            ));
+        }
+        self.inner.top_processes()
+    }
+    fn advice(
+        &mut self,
+        at: Option<Timestamp>,
+    ) -> Result<perfy_wire::advice::AdviceReply, SourceError> {
+        self.inner.advice(at)
+    }
+    fn compare(
+        &mut self,
+        request: &perfy_wire::advice::CompareRequest,
+    ) -> Result<perfy_wire::advice::CompareReply, SourceError> {
+        self.inner.compare(request)?;
+        Ok(comparison_for(request))
+    }
+    fn timeline(
+        &mut self,
+        _: &perfy_wire::timeline::TimelineRequest,
+    ) -> Result<perfy_wire::timeline::TimelineReply, SourceError> {
+        Ok(timeline_hour())
+    }
+    fn explain(
+        &mut self,
+        at: Timestamp,
+    ) -> Result<perfy_wire::timeline::ExplainReply, SourceError> {
+        Ok(explain_gpu(at))
+    }
+    fn sessions(
+        &mut self,
+        request: &perfy_wire::sessions::SessionsRequest,
+    ) -> Result<perfy_wire::sessions::SessionsReply, SourceError> {
+        Ok(sessions_day(request))
+    }
+    fn health(&mut self) -> Result<perfy_wire::health::HealthReply, SourceError> {
+        Ok(perfy_wire::health::HealthReply {
+            pages: Some(perfy_wire::health::PageCounts {
+                page_size: 4096,
+                page_count: 300_000,
+                freelist_count: 1200,
+            }),
+            analytics: Some(perfy_wire::health::AnalyticsCounters {
+                queued: 86_400,
+                dropped: 0,
+                written: 86_400,
+                errors: 0,
+                foreground_refused: 0,
+                targets_refused: 0,
+            }),
+            frame_timing: Some(perfy_wire::health::FrameTimingCounters {
+                targets_gone: 2,
+                unconfirmed: 0,
+                session_stop_failures: 0,
+            }),
+            disk_full: false,
+            store_error: false,
+        })
+    }
+}
+
+/// The comparison the collector would answer to `request`, from synthetic sessions: its filter and windows are
+/// the request's, both windows were classified by the same version (comparable), and the change is the memory
+/// speed of the Advice reply's change event (4800 to 6000 MT/s): frame rates rise a little, the CPU runs warmer.
+fn comparison_for(
+    request: &perfy_wire::advice::CompareRequest,
+) -> perfy_wire::advice::CompareReply {
+    use perfy_wire::advice::{CompareReply, EstimateLine, LimiterPair, Line, MetricLine, SideLine};
+    let filter = match (&request.label, request.workload) {
+        (Some(l), _) => format!("perfy run label {:?}", l.as_str()),
+        (None, Some(code)) => perfy_analyze::workload::Workload::from_code(code).map_or_else(
+            || format!("workload {code} sessions"),
+            |w| format!("{} sessions", w.name()),
+        ),
+        (None, None) => "all workload sessions".to_owned(),
+    };
+    let est = |n, mean, lo, hi| EstimateLine {
+        n,
+        mean,
+        lo: Some(lo),
+        hi: Some(hi),
+    };
+    let metric = |name: &str, unit: &str, better, a, b, diff| MetricLine {
+        name: Line(name.to_owned()),
+        unit: Line(unit.to_owned()),
+        higher_better: better,
+        a: Some(a),
+        b: Some(b),
+        diff: Some(diff),
+    };
+    let side = |name: &str, from, to, units, seconds| SideLine {
+        name: Line(name.to_owned()),
+        from,
+        to,
+        units,
+        seconds,
+    };
+    CompareReply {
+        filter: Line(filter),
+        a: side("A", request.a_from, request.a_to, 6, 21_600),
+        b: side("B", request.b_from, request.b_to, 7, 25_200),
+        metrics: vec![
+            metric(
+                "frame rate p50",
+                "fps",
+                Some(true),
+                est(6, 128.4, 126.9, 129.8),
+                est(7, 136.9, 135.2, 138.4),
+                est(0, 8.5, 6.3, 10.7),
+            ),
+            metric(
+                "frame rate p1",
+                "fps",
+                Some(true),
+                est(6, 88.2, 85.1, 91.0),
+                est(7, 95.6, 92.8, 98.3),
+                est(0, 7.4, 3.6, 11.2),
+            ),
+            metric(
+                "CPU temperature (Tctl)",
+                "°C",
+                None,
+                est(6, 74.1, 73.5, 74.7),
+                est(7, 75.0, 74.4, 75.6),
+                est(0, 0.9, 0.1, 1.7),
+            ),
+            metric(
+                "unit length",
+                "s",
+                None,
+                est(6, 3600.0, 3240.0, 3960.0),
+                est(7, 3600.0, 3300.0, 3900.0),
+                est(0, 0.0, -460.0, 460.0),
+            ),
+        ],
+        limiters: vec![
+            LimiterPair {
+                name: Line("GPU 1002:7550".to_owned()),
+                a: 0.652,
+                b: 0.688,
+            },
+            LimiterPair {
+                name: Line("CPU_1T".to_owned()),
+                a: 0.104,
+                b: 0.071,
+            },
+        ],
+        warnings: Vec::new(),
+        not_checked: vec![Line("coolant temperature (not measured)".to_owned())],
+    }
+}
+
+/// The trace source's diagnostics with the figures only a service has (a trace has no database or process): a
+/// database of 30 days (the 300 000 pages of 4 KiB of the Health reply, about 2.8 bytes per stored sample), the
+/// collector at about 0.2 % of the 32 logical processors with a 42 MiB working set, the last stage committed a
+/// second ago.
+fn with_service_figures(mut d: DiagnosticsReply) -> DiagnosticsReply {
+    d.db_bytes = 300_000 * 4096;
+    d.wal_bytes = 4 * 1024 * 1024;
+    d.quick_check = perfy_wire::ui::QuickCheck::Ok;
+    d.last_stage_commit = end().checked_add_micros(-1_000_000);
+    d.process_cpu_time_us = d.uptime_us * 32 * 21 / 10_000;
+    d.working_set_bytes = 42 * 1024 * 1024;
+    d.private_bytes = 33 * 1024 * 1024;
+    d.stored_samples = 412_563_840;
+    d.stored_sample_bytes = 1_151_053_000;
+    d
+}
+
+/// Workload codes (perfy-analyze `Workload`).
+const GAME: u8 = 2;
+const BUILD: u8 = 3;
+
+/// The last hour of the full state on the Timeline: a game limited by the GPU (the middle of the range), capped
+/// by V-Sync, then a mark and a build limited by the CPU, then the game again, capped by V-Sync as on Now.
+fn timeline_hour() -> perfy_wire::timeline::TimelineReply {
+    use perfy_wire::advice::{EventKind, EventLine, Line, Share};
+    use perfy_wire::timeline::*;
+    let t = |s: i64| Timestamp::from_secs(machine::END_S - i64::from(machine::LIVE_S) + s);
+    let n = |x: &str| Name::cut(x).expect("name");
+    let run =
+        |a: i64, b: i64, st: LabelState, lim: Option<&str>, w: Option<u8>, c: f32| TimelineRun {
+            from: t(a),
+            to: t(b),
+            seconds: u32::try_from(b - a).expect("short run"),
+            state: st,
+            limiter: lim.map(n),
+            also_on: Vec::new(),
+            workload: w,
+            confidence: Some(c),
+            reason: None,
+            tags: Vec::new(),
+        };
+    let share = |x: &str, v: f32| Share {
+        name: Line::cut(x),
+        share: v,
+    };
+    let gpu = "GPU 1002:7550";
+    let mut game = run(420, 2100, LabelState::Limited, Some(gpu), Some(GAME), 0.86);
+    game.also_on = vec![n("VRAM 1002:7550")];
+    game.reason = Some(n("DOMINANT_MAX"));
+    let capped = |a, b| {
+        let mut r = run(a, b, LabelState::Capped, None, Some(GAME), 0.8);
+        r.reason = Some(n("CAPPED_VSYNC"));
+        r
+    };
+    TimelineReply {
+        from: t(0),
+        to: t(3600),
+        per: TimelinePer::Second,
+        workload: None,
+        runs: vec![
+            run(0, 300, LabelState::Idle, None, None, 0.75),
+            run(300, 420, LabelState::Unconstrained, None, Some(GAME), 0.7),
+            game,
+            capped(2100, 2460),
+            run(
+                2460,
+                2580,
+                LabelState::Limited,
+                Some("VRAM 1002:7550"),
+                Some(GAME),
+                0.6,
+            ),
+            run(2580, 2650, LabelState::Idle, None, None, 0.75),
+            run(
+                2650,
+                3300,
+                LabelState::Limited,
+                Some("CPU_ALL"),
+                Some(BUILD),
+                0.8,
+            ),
+            capped(3300, 3600),
+        ],
+        runs_left_out: 0,
+        episodes: vec![
+            EpisodeLine {
+                start: t(420),
+                end: t(2100),
+                resource: n(gpu),
+                sustained: true,
+                confidence: 0.86,
+                workload: Some(GAME),
+                tags: Vec::new(),
+                top: vec![share("game.exe", 0.91)],
+            },
+            EpisodeLine {
+                start: t(2650),
+                end: t(3300),
+                resource: n("CPU_ALL"),
+                sustained: true,
+                confidence: 0.8,
+                workload: Some(BUILD),
+                tags: Vec::new(),
+                top: vec![share("cl.exe", 0.27)],
+            },
+        ],
+        episodes_left_out: 0,
+        sessions: vec![
+            SessionLine {
+                start: t(300),
+                end: t(2580),
+                workload: GAME,
+                seconds: 2280,
+                limiters: vec![
+                    NameSeconds {
+                        name: n(gpu),
+                        seconds: 1680,
+                    },
+                    NameSeconds {
+                        name: n("VRAM 1002:7550"),
+                        seconds: 120,
+                    },
+                ],
+                top: vec![share("game.exe", 0.91)],
+                fps_p50: Some(142.0),
+                fps_p1: Some(97.0),
+            },
+            SessionLine {
+                start: t(2650),
+                end: t(3300),
+                workload: BUILD,
+                seconds: 650,
+                limiters: vec![NameSeconds {
+                    name: n("CPU_ALL"),
+                    seconds: 650,
+                }],
+                top: vec![share("cl.exe", 0.27)],
+                fps_p50: None,
+                fps_p1: None,
+            },
+            SessionLine {
+                start: t(3300),
+                end: t(3600),
+                workload: GAME,
+                seconds: 300,
+                limiters: Vec::new(),
+                top: vec![share("game.exe", 0.9)],
+                fps_p50: Some(60.0),
+                fps_p1: Some(55.0),
+            },
+        ],
+        sessions_left_out: 0,
+        events: vec![EventLine {
+            at: t(2640),
+            kind: EventKind::Annotation,
+            text: Line::cut("mark build-start"),
+        }],
+        notes: Vec::new(),
+    }
+}
+
+/// The sessions and events of the last 24 hours (Sessions & events), newest first as the service sends them;
+/// the sessions of the last hour are those of `timeline_hour`.
+fn sessions_day(
+    request: &perfy_wire::sessions::SessionsRequest,
+) -> perfy_wire::sessions::SessionsReply {
+    use perfy_wire::advice::{EventKind, EventLine, Line, Share};
+    use perfy_wire::sessions::{Peak, SessionSummary, SessionsReply, StateSeconds};
+    use perfy_wire::timeline::{LabelState, Name, NameSeconds};
+    let h = machine::END_S - 3_600;
+    let t = |s: i64| Timestamp::from_secs(h + s);
+    let n = |x: &str| Name::cut(x).expect("name");
+    let share = |x: &str, v: f32| Share {
+        name: Line::cut(x),
+        share: v,
+    };
+    let gpu = "GPU 1002:7550";
+    let state = |state, seconds| StateSeconds { state, seconds };
+    let lim = |x: &str, seconds| NameSeconds {
+        name: n(x),
+        seconds,
+    };
+    let peak = |x: &str, score| Peak { name: n(x), score };
+    let sessions = vec![
+        SessionSummary {
+            start: t(3_300),
+            end: t(3_600),
+            workload: GAME,
+            seconds: 300,
+            states: vec![state(LabelState::Capped, 300)],
+            limiters: Vec::new(),
+            peaks: vec![peak(gpu, 0.71)],
+            top: vec![share("game.exe", 0.9)],
+            fps_p50: Some(60.0),
+            fps_p1: Some(55.0),
+        },
+        SessionSummary {
+            start: t(2_650),
+            end: t(3_300),
+            workload: BUILD,
+            seconds: 650,
+            states: vec![state(LabelState::Limited, 650)],
+            limiters: vec![lim("CPU_ALL", 650)],
+            peaks: vec![peak("CPU_ALL", 0.93)],
+            top: vec![share("cl.exe", 0.27)],
+            fps_p50: None,
+            fps_p1: None,
+        },
+        SessionSummary {
+            start: t(300),
+            end: t(2_580),
+            workload: GAME,
+            seconds: 2_280,
+            states: vec![
+                state(LabelState::Limited, 1_800),
+                state(LabelState::Capped, 360),
+                state(LabelState::Unconstrained, 120),
+            ],
+            limiters: vec![lim(gpu, 1_680), lim("VRAM 1002:7550", 120)],
+            peaks: vec![peak(gpu, 0.97), peak("VRAM 1002:7550", 0.71)],
+            top: vec![share("game.exe", 0.91)],
+            fps_p50: Some(142.0),
+            fps_p1: Some(97.0),
+        },
+        SessionSummary {
+            start: t(-14_400),
+            end: t(-10_800),
+            workload: BUILD,
+            seconds: 3_600,
+            states: vec![
+                state(LabelState::Limited, 2_900),
+                state(LabelState::Unconstrained, 700),
+            ],
+            limiters: vec![lim("CPU_ALL", 2_900)],
+            peaks: vec![peak("CPU_ALL", 0.95)],
+            top: vec![share("rustc.exe", 0.41), share("link.exe", 0.12)],
+            fps_p50: None,
+            fps_p1: None,
+        },
+    ];
+    // Earlier days of the week: one session each, so that the list reads as a week.
+    let earlier = |day: i64, workload, from: i64, seconds: i64, lim_name: &str, top: &str| {
+        let start = t(-day * 86_400 + from);
+        SessionSummary {
+            start,
+            end: Timestamp::from_micros(start.micros() + seconds * 1_000_000),
+            workload,
+            seconds: u32::try_from(seconds).expect("short session"),
+            states: vec![state(
+                LabelState::Limited,
+                u32::try_from(seconds * 3 / 4).expect("short session"),
+            )],
+            limiters: vec![lim(
+                lim_name,
+                u32::try_from(seconds * 3 / 4).expect("short session"),
+            )],
+            peaks: vec![peak(lim_name, 0.9)],
+            top: vec![share(top, 0.6)],
+            fps_p50: (workload == GAME).then_some(118.0),
+            fps_p1: (workload == GAME).then_some(81.0),
+        }
+    };
+    let mut sessions = sessions;
+    sessions.extend([
+        earlier(1, GAME, -7_200, 5_400, gpu, "game.exe"),
+        earlier(2, BUILD, -3_600, 1_800, "CPU_ALL", "cl.exe"),
+        earlier(3, GAME, -10_800, 7_200, gpu, "game.exe"),
+        earlier(5, BUILD, -20_000, 2_400, "CPU_ALL", "rustc.exe"),
+    ]);
+    sessions.retain(|x| x.start >= request.from && x.end <= request.to);
+    let event = |at, kind, text: &str| EventLine {
+        at: t(at),
+        kind,
+        text: Line::cut(text),
+    };
+    SessionsReply {
+        from: request.from,
+        to: request.to,
+        workload: request.workload,
+        sessions: sessions
+            .into_iter()
+            .filter(|x| request.workload.is_none_or(|w| w == x.workload))
+            .collect(),
+        sessions_left_out: 0,
+        events: vec![
+            event(2_640, EventKind::Annotation, "mark build-start"),
+            event(-9_000, EventKind::Wake, "the PC woke up"),
+            event(-9_600, EventKind::Sleep, "the PC went to sleep"),
+        ],
+        events_left_out: 0,
+        notes: Vec::new(),
+    }
+}
+
+/// The Explain trace of a second of the GPU-limited game run.
+fn explain_gpu(at: Timestamp) -> perfy_wire::timeline::ExplainReply {
+    perfy_wire::timeline::ExplainReply {
+        at,
+        from: at.checked_add_micros(-300_000_000).unwrap_or(at),
+        lines: [
+            "state LIMITED, dominant GPU[0], reason DOMINANT_MAX, confidence 0.86 (High), workload GAME",
+            "idle gate: ACTIVE",
+            "  [x] foreground thread 0.92 >= 0.5",
+            "  [x] g 0.97 >= 0.15",
+            "resources:",
+            "  GPU[0]: raw 0.960, S~ 0.940, ON (up 89, down 0), coverage 0.92, onsets 1",
+            "    g = max(3D, Compute) = 0.970; ramp 0.85..0.97 [MS] -> 1.000",
+            "  VRAM[0]: raw 0.710, S~ 0.660, ON, caused GPU[0]",
+            "  CPU_1T: raw 0.420, S~ 0.400, OFF (up 0, down 120), coverage 1.00, onsets 0",
+            "  CPU_ALL: raw 0.000, S~ 0.000, OFF (up 0, down 300), coverage 0.80, onsets 0",
+            "confidence: coverage 0.92, margin 0.27, f 1.0 -> 0.86",
+        ]
+        .iter()
+        .map(|l| perfy_wire::advice::Line((*l).to_owned()))
+        .collect(),
+    }
+}
+
+fn end() -> Timestamp {
+    Timestamp::from_secs(machine::END_S)
+}
+
+/// Every source of `trace`, Ok except those in `down`.
+fn status_of(trace: &Trace, down: &[(&str, ReasonCode, &str)], no_agent: bool) -> StatusReply {
+    let mut sources: BTreeSet<String> = trace
+        .header
+        .series
+        .iter()
+        .map(|s| s.desc.key.source.as_str().to_owned())
+        .collect();
+    for (s, _, _) in down {
+        sources.insert((*s).to_owned());
+    }
+    StatusReply {
+        state: ServiceState::Running,
+        config_error: false,
+        no_agent_in_session: no_agent,
+        sources: sources
+            .into_iter()
+            .map(|s| {
+                let status = down.iter().find(|(d, _, _)| *d == s).map_or(
+                    SourceStatus::Ok,
+                    |(_, reason, detail)| SourceStatus::Unavailable {
+                        reason: *reason,
+                        detail: (*detail).to_owned(),
+                    },
+                );
+                SourceEntry {
+                    source: SourceName::new(&s).unwrap_or_else(|e| panic!("source {s}: {e:?}")),
+                    status,
+                }
+            })
+            .collect(),
+    }
+}
+
+/// `trace` without the samples of `sources` in its last `seconds`.
+fn silence(mut trace: Trace, sources: &[&str], seconds: i64) -> Trace {
+    let ids: BTreeSet<_> = trace
+        .header
+        .series
+        .iter()
+        .filter(|s| sources.contains(&s.desc.key.source.as_str()))
+        .map(|s| s.id)
+        .collect();
+    let from = end()
+        .checked_add_micros(-seconds * 1_000_000)
+        .unwrap_or(end());
+    for f in trace.frames.iter_mut().filter(|f| f.tick >= from) {
+        f.samples.retain(|(id, _)| !ids.contains(id));
+    }
+    trace
+}
+
+fn full_source(trace: Trace) -> TraceSource {
+    TraceSource::new(trace)
+        .with_inventory(machine::inventory())
+        .with_advice(docs::advice())
+        .with_comparison(docs::comparison())
+}
+
+fn empty_advice() -> perfy_wire::advice::AdviceReply {
+    perfy_wire::advice::AdviceReply {
+        at: end(),
+        inventory_at: None,
+        from: end()
+            .checked_add_micros(-30 * 86_400_000_000)
+            .unwrap_or(end()),
+        to: end(),
+        versions: vec![1],
+        inputs: Vec::new(),
+        day0: Vec::new(),
+        workloads: Vec::new(),
+        cross: Vec::new(),
+        events: Vec::new(),
+    }
+}
+
+fn feed(state: State, data: &Data) -> Box<dyn Feed> {
+    let unreachable = |kind, detail: &str| -> Box<dyn Feed> {
+        Box::new(InlineFeed::new(Unreachable(SourceError::new(kind, detail))))
+    };
+    const AGENT: [&str; 4] = ["adlx", "adl", "kraken", "agent"];
+    const BROKER: [&str; 2] = ["rmsdk", "pawnio"];
+    match state {
+        State::Full => Box::new(InlineFeed::new(Served::new(full_source(data.live.clone())))),
+        State::FullPipeV1 => Box::new(InlineFeed::new(Served {
+            pipe_v1: true,
+            ..Served::new(full_source(data.live.clone()))
+        })),
+        State::Empty => {
+            let mut empty = data.live.clone();
+            let status = status_of(&empty, &[], false);
+            empty.header.series.clear();
+            empty.header.groups.clear();
+            empty.frames.clear();
+            empty.processes.clear();
+            Box::new(InlineFeed::new(Served::new(
+                TraceSource::new(empty)
+                    .with_now(end())
+                    .with_status(status)
+                    .with_advice(empty_advice()),
+            )))
+        }
+        State::NotRunning => unreachable(
+            ErrorKind::NotRunning,
+            "the pipe Perfy.Ui.v1 does not exist (os error 2)",
+        ),
+        // The refusal as the pipe client reports it (`SourceError::mismatch` reads its direction from it).
+        State::Mismatch => unreachable(
+            ErrorKind::ProtocolMismatch,
+            &format!(
+                "server error ProtocolMismatch: the server speaks protocol {}, build 0.9.0",
+                perfy_wire::ui::PROTO_VERSION - 1
+            ),
+        ),
+        State::MismatchNewer => unreachable(
+            ErrorKind::ProtocolMismatch,
+            &format!(
+                "server error ProtocolMismatch: the server speaks protocol {}, build 9.0.0",
+                perfy_wire::ui::PROTO_VERSION + 1
+            ),
+        ),
+        State::Stale => Box::new(InlineFeed::new(Served::new(full_source(data.live.clone())))),
+        State::Denied => unreachable(ErrorKind::Denied, "Access is denied. (os error 5)"),
+        State::Lost => Box::new(InlineFeed::new(Served {
+            drop_at: Some(std::time::Instant::now() + Duration::from_millis(2500)),
+            ..Served::new(full_source(data.live.clone()))
+        })),
+        State::NoAgent => {
+            let mut trace = silence(data.live.clone(), &AGENT, 600);
+            for p in &mut trace.processes {
+                p.data.foreground = None;
+            }
+            let down: Vec<_> = AGENT
+                .iter()
+                .map(|s| (*s, ReasonCode::NoAgentInSession, ""))
+                .collect();
+            let status = status_of(&trace, &down, true);
+            Box::new(InlineFeed::new(Served::new(
+                full_source(trace).with_status(status),
+            )))
+        }
+        State::NoBroker => {
+            let trace = silence(data.live.clone(), &BROKER, 600);
+            let down: Vec<_> = BROKER
+                .iter()
+                .map(|s| {
+                    (
+                        *s,
+                        ReasonCode::BrokerNotRunning,
+                        "the broker service is not running",
+                    )
+                })
+                .collect();
+            let status = status_of(&trace, &down, false);
+            Box::new(InlineFeed::new(Served::new(
+                full_source(trace).with_status(status),
+            )))
+        }
+        State::Week => {
+            let mut source = TraceSource::new(data.week.clone())
+                .with_inventory(machine::inventory())
+                .with_advice(docs::advice());
+            for s in &data.week.header.series {
+                for g in &data.week_gaps {
+                    source = source.with_gap(s.id, *g);
+                }
+            }
+            Box::new(InlineFeed::new(Served::new(source)))
+        }
+    }
+}
+
+fn local() -> perfy::ui::local::FixedLocal {
+    use perfy::ui::local::{AgentOffer, LocalFacts, RuntimeState};
+    perfy::ui::local::FixedLocal::new(LocalFacts {
+        agent: AgentOffer::Available,
+        runtimes: vec![
+            (
+                perfy_model::amd_runtime::ADLX_DLL.to_owned(),
+                RuntimeState::Audited("32.0.31041.3013".to_owned()),
+            ),
+            (
+                perfy_model::amd_runtime::ADL_DLL.to_owned(),
+                RuntimeState::Audited("32.0.31041.3013".to_owned()),
+            ),
+        ],
+        pawnio: perfy_win::exposure::Exposure::NotExposed,
+    })
+}
+
+fn build_app(scene: &Scene, theme: egui::ThemePreference, data: &Data) -> App {
+    let mut app = App::new(AppConfig {
+        feed: feed(scene.state, data),
+        // The stale state: the clock is 30 s past the last frame.
+        clock: Arc::new(ManualClock::new(if scene.state == State::Stale {
+            end().checked_add_micros(STALE_FOR_US).unwrap_or(end())
+        } else {
+            end()
+        })),
+        // A fixed zone (see `run`); never read from this machine.
+        zone: data.zone.clone(),
+        prefs_store: None,
+        prefs: Prefs {
+            theme,
+            number_style: if scene.comma {
+                NumberStyle::Comma
+            } else {
+                Prefs::default().number_style
+            },
+        },
+        local: Box::new(local()),
+        endpoint: Some(perfy::ui::source::pipe::Endpoint::service()),
+        reconnector: None,
+    });
+    if let Some(range) = scene.range {
+        app.set_history_range(range);
+    }
+    if scene.readme {
+        app.show_prefs_as_saved();
+    }
+    // DEC-144: the gallery machine's power supply is set, so that Now, History and Sessions show the estimate.
+    app.set_power_setting(perfy::ui::prefs::PowerSetting {
+        psu: perfy::ui::prefs::PsuChoice::Certified {
+            certification: perfy_model::power::Certification::Plus80(
+                perfy_model::power::Tier::Gold,
+            ),
+            rated_w: 850,
+        },
+        price_per_kwh: Some(0.25),
+        price_unit: "EUR".to_owned(),
+    });
+    // The window opens on Now and replays the live ring; the page is opened once that is done (as a user would),
+    // so that History's first query ends at the latest sample.
+    app.page = Page::Now;
+    app
+}
+
+/// Finds the positions of the scene's actions on a kittest twin of the same size and scale.
+fn locate(
+    scene: &Scene,
+    size: &Size,
+    theme: egui::ThemePreference,
+    data: &Data,
+) -> Result<Vec<Input>, String> {
+    if scene.actions.iter().all(|a| matches!(a, Action::Pause(_))) {
+        return Ok(scene
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Pause(s) => Some(Input::Pause(*s)),
+                _ => None,
+            })
+            .collect());
+    }
+    twin(scene, size, theme, data).map(|(_, inputs)| inputs)
+}
+
+/// A kittest twin of the scene at `size`, after its actions, with the inputs that performed them.
+fn twin(
+    scene: &Scene,
+    size: &Size,
+    theme: egui::ThemePreference,
+    data: &Data,
+) -> Result<(Harness<'static, App>, Vec<Input>), String> {
+    let points = size.points();
+    let mut h = Harness::builder()
+        .with_size(points)
+        .with_pixels_per_point(size.scale)
+        .with_os(egui::os::OperatingSystem::Windows)
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(
+            |ui, app: &mut App| app.ui(ui),
+            build_app(scene, theme, data),
+        );
+    h.run_steps(20);
+    if scene.readme {
+        h.state_mut().dismiss_support_for_screenshots();
+    }
+    h.state_mut().page = scene.page;
+    h.run_steps(20);
+    let mut inputs = Vec::new();
+    for action in scene.actions {
+        let label = match action {
+            Action::Click(l)
+            | Action::Hover(l)
+            | Action::HoverChart(l)
+            | Action::ZoomChart(l, _) => *l,
+            Action::Pause(s) => {
+                inputs.push(Input::Pause(*s));
+                continue;
+            }
+        };
+        let rect = match action {
+            Action::HoverChart(_) | Action::ZoomChart(..) => {
+                h.query_all_by_label_contains(label).next()
+            }
+            _ => h.query_all_by_label(label).next(),
+        }
+        .map(|n| n.rect())
+        .ok_or_else(|| format!("no node labelled {label:?}"))?;
+        let in_chart = egui::pos2(
+            rect.left() + (points.x - rect.left()) * 0.55,
+            rect.bottom() + 95.0,
+        );
+        let input = match action {
+            Action::Click(_) => Input::Click(rect.center()),
+            Action::Hover(_) => Input::Hover(rect.center()),
+            Action::HoverChart(_) => Input::Hover(in_chart),
+            Action::ZoomChart(_, f) => Input::Zoom(in_chart, *f),
+            Action::Pause(s) => Input::Pause(*s),
+        };
+        for events in input_frames(input) {
+            for e in events {
+                h.event(e);
+            }
+            h.run_steps(1);
+        }
+        h.run_steps(20);
+        inputs.push(input);
+    }
+    Ok((h, inputs))
+}
+
+/// The events of an input, frame by frame.
+fn input_frames(input: Input) -> Vec<Vec<Event>> {
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    match input {
+        Input::Click(p) => vec![
+            vec![Event::PointerMoved(p)],
+            vec![button(p, true)],
+            vec![button(p, false)],
+            vec![Event::PointerGone],
+        ],
+        Input::Hover(p) => vec![vec![Event::PointerMoved(p)]],
+        Input::Zoom(p, f) => vec![
+            vec![Event::PointerMoved(p)],
+            vec![Event::Zoom(f)],
+            vec![Event::PointerGone],
+        ],
+        Input::Pause(_) => Vec::new(),
+    }
+}
+
+/// One image to take.
+struct Job {
+    scene: usize,
+    size: usize,
+    theme: usize,
+    inputs: Vec<Input>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    Start,
+    /// Waiting until a time (seconds of egui input time) and a frame count, then going to the next step.
+    Wait(f64, u32, &'static str),
+    /// Injecting input `i`, frame `k`.
+    /// Opening the scene's page.
+    Page,
+    Act(usize, usize),
+    Shoot(u32),
+    Awaiting(u32),
+    ScrollDone(u32),
+    Done,
+}
+
+struct Gallery {
+    data: Data,
+    scenes: Vec<Scene>,
+    jobs: Vec<Job>,
+    job: usize,
+    app: Option<App>,
+    step: Step,
+    next_after_wait: Step,
+    events: Vec<Event>,
+    current_size: Option<usize>,
+    previous: Option<Arc<egui::ColorImage>>,
+    out: PathBuf,
+    written: Vec<(String, String)>,
+    notes: Vec<String>,
+    sink: Outcome,
+    /// The sizes the jobs index ([`SIZES`] or [`README_SIZES`]).
+    sizes: &'static [Size],
+    /// README images: named `<page>-<theme>.png`.
+    readme: bool,
+}
+
+type Outcome = Arc<std::sync::Mutex<Option<Result<(Vec<(String, String)>, Vec<String>), String>>>>;
+
+impl Gallery {
+    fn wait(&mut self, ctx: &egui::Context, seconds: f64, frames: u32, then: Step) {
+        let now = ctx.input(|i| i.time);
+        self.step = Step::Wait(now + seconds, frames, "");
+        self.next_after_wait = then;
+    }
+
+    fn file(&self, part: u32) -> (String, String) {
+        let job = &self.jobs[self.job];
+        let scene = &self.scenes[job.scene];
+        let state = if part > 1 {
+            format!("{}-p{part}", scene.state_token)
+        } else {
+            scene.state_token.to_owned()
+        };
+        let name = if self.readme {
+            format!("{}-{}.png", scene.page_token, THEMES[job.theme].1)
+        } else {
+            format!(
+                "{}-{}-{}-{}.png",
+                scene.page_token, state, THEMES[job.theme].1, self.sizes[job.size].token
+            )
+        };
+        let size = &self.sizes[job.size];
+        let what = format!(
+            "{}; {} theme; {} px at {} % scale{}",
+            scene.what,
+            THEMES[job.theme].1,
+            format_args!("{}x{}", size.px[0], size.px[1]),
+            (size.scale * 100.0).round(),
+            if part > 1 {
+                format!("; part {part} (scrolled)")
+            } else {
+                String::new()
+            }
+        );
+        (name, what)
+    }
+
+    fn save(&mut self, part: u32, image: &egui::ColorImage) -> Result<(), String> {
+        let (name, what) = self.file(part);
+        let size = &self.sizes[self.jobs[self.job].size];
+        if image.size != [size.px[0] as usize, size.px[1] as usize] {
+            self.notes.push(format!(
+                "{name}: captured {}x{} instead of {}x{}",
+                image.size[0], image.size[1], size.px[0], size.px[1]
+            ));
+        }
+        let icon = egui::IconData {
+            rgba: image.as_raw().to_vec(),
+            width: u32::try_from(image.size[0]).map_err(|e| e.to_string())?,
+            height: u32::try_from(image.size[1]).map_err(|e| e.to_string())?,
+        };
+        let png = icon.to_png_bytes()?;
+        let path = self.out.join(&name);
+        std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!("wrote {name}");
+        self.written.push((name, what));
+        Ok(())
+    }
+
+    fn advance(
+        &mut self,
+        ctx: &egui::Context,
+        shot: Option<Arc<egui::ColorImage>>,
+    ) -> Result<(), String> {
+        match self.step {
+            Step::Start => {
+                if self.job >= self.jobs.len() {
+                    self.step = Step::Done;
+                    return Ok(());
+                }
+                let (scene, size, theme) = {
+                    let j = &self.jobs[self.job];
+                    (j.scene, j.size, j.theme)
+                };
+                self.app = Some(build_app(&self.scenes[scene], THEMES[theme].0, &self.data));
+                self.previous = None;
+                // A fresh window state: no scroll offset, plot bounds or open popup of the previous image.
+                ctx.memory_mut(|m| {
+                    let options = m.options.clone();
+                    *m = egui::Memory::default();
+                    m.options = options;
+                });
+                self.events.push(Event::PointerGone);
+                let resized = self.current_size != Some(size);
+                if resized {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                        self.sizes[size].points(),
+                    ));
+                    self.current_size = Some(size);
+                }
+                self.wait(ctx, if resized { 1.2 } else { 0.6 }, 20, Step::Page);
+            }
+            Step::Page => {
+                let page = self.scenes[self.jobs[self.job].scene].page;
+                let readme = self.readme;
+                if let Some(app) = self.app.as_mut() {
+                    if readme {
+                        // The README images show no support line on Now (Sensors keeps the assessment).
+                        app.dismiss_support_for_screenshots();
+                    }
+                    app.page = page;
+                }
+                self.wait(ctx, 0.8, 20, Step::Act(0, 0));
+            }
+            Step::Wait(until, frames, _) => {
+                if frames > 0 {
+                    self.step = Step::Wait(until, frames - 1, "");
+                } else if ctx.input(|i| i.time) >= until {
+                    self.step = self.next_after_wait;
+                }
+            }
+            Step::Act(i, k) => {
+                let inputs = &self.jobs[self.job].inputs;
+                match inputs.get(i).copied() {
+                    None => self.step = Step::Shoot(1),
+                    Some(input) => {
+                        let frames = input_frames(input);
+                        match frames.get(k) {
+                            Some(events) => {
+                                self.events.extend(events.iter().cloned());
+                                self.step = Step::Act(i, k + 1);
+                            }
+                            None => {
+                                let delay = match input {
+                                    Input::Hover(_) => 1.4,
+                                    Input::Pause(s) => s,
+                                    _ => 0.9,
+                                };
+                                self.wait(ctx, delay, 10, Step::Act(i + 1, 0));
+                            }
+                        }
+                    }
+                }
+            }
+            Step::Shoot(part) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                self.step = Step::Awaiting(part);
+            }
+            Step::Awaiting(part) => {
+                if let Some(image) = shot {
+                    let same = self
+                        .previous
+                        .as_ref()
+                        .is_some_and(|p| p.pixels == image.pixels);
+                    let scroll = self.scenes[self.jobs[self.job].scene].scroll;
+                    if same {
+                        self.next_job();
+                    } else {
+                        self.save(part, &image)?;
+                        self.previous = Some(image);
+                        if scroll && part < MAX_PARTS {
+                            let points = self.sizes[self.jobs[self.job].size].points();
+                            let centre = egui::pos2(points.x * 0.6, points.y * 0.55);
+                            self.events.push(Event::PointerMoved(centre));
+                            self.events.push(Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0.0, -(points.y * 0.7)),
+                                phase: egui::TouchPhase::Move,
+                                modifiers: egui::Modifiers::NONE,
+                            });
+                            self.wait(ctx, 0.9, 20, Step::ScrollDone(part + 1));
+                        } else {
+                            self.next_job();
+                        }
+                    }
+                }
+            }
+            Step::ScrollDone(part) => {
+                self.events.push(Event::PointerGone);
+                self.wait(ctx, 0.3, 6, Step::Shoot(part));
+            }
+            Step::Done => {}
+        }
+        Ok(())
+    }
+
+    fn next_job(&mut self) {
+        self.job += 1;
+        self.step = Step::Start;
+    }
+}
+
+impl eframe::App for Gallery {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // The real pointer never reaches the pages: only injected input does.
+        raw_input.events.retain(|e| {
+            !matches!(
+                e,
+                Event::PointerMoved(_)
+                    | Event::MouseMoved(_)
+                    | Event::PointerButton { .. }
+                    | Event::PointerGone
+                    | Event::MouseWheel { .. }
+                    | Event::Zoom(_)
+                    | Event::Touch { .. }
+                    | Event::Key { .. }
+                    | Event::Text(_)
+            )
+        });
+        raw_input.events.append(&mut self.events);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let native = ctx.native_pixels_per_point().unwrap_or(1.0);
+        let scale = self
+            .jobs
+            .get(self.job)
+            .map_or(1.0, |j| self.sizes[j.size].scale);
+        if (ctx.zoom_factor() - scale / native).abs() > f32::EPSILON {
+            ctx.set_zoom_factor(scale / native);
+        }
+        let shot = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                Event::Screenshot { image, .. } => Some(Arc::clone(image)),
+                _ => None,
+            })
+        });
+        if let Err(e) = self.advance(&ctx, shot) {
+            self.notes.push(format!("error: {e}"));
+            self.step = Step::Done;
+        }
+        if let Some(app) = self.app.as_mut() {
+            app.ui(ui);
+        }
+        if self.step == Step::Done {
+            if let Ok(mut slot) = self.sink.lock() {
+                *slot = Some(Ok((self.written.clone(), self.notes.clone())));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        ctx.request_repaint();
+    }
+}
+
+struct Args {
+    out: PathBuf,
+    only: Option<String>,
+    /// The README images instead of the gallery, in this theme (index in [`THEMES`]).
+    readme: Option<usize>,
+}
+
+fn parse() -> Result<Args, String> {
+    let mut out = None;
+    let mut only = None;
+    let mut readme = false;
+    let mut theme = 0;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--out" => out = args.next().map(PathBuf::from),
+            "--only" => only = args.next(),
+            "--readme" => readme = true,
+            "--theme" => {
+                let name = args.next().unwrap_or_default();
+                theme = THEMES
+                    .iter()
+                    .position(|(_, t)| *t == name)
+                    .ok_or("--theme takes dark or light")?;
+            }
+            _ => return Err(format!("unknown argument {a:?}")),
+        }
+    }
+    if readme && only.is_some() {
+        return Err("--only is for the gallery".to_owned());
+    }
+    Ok(Args {
+        out: out.ok_or("--out is required")?,
+        only,
+        readme: readme.then_some(theme),
+    })
+}
+
+/// The README scenes in README order, each captured without scrolling.
+fn readme_scenes() -> Result<Vec<Scene>, String> {
+    let mut all = scenes();
+    README_SCENES
+        .iter()
+        .map(|(page, state)| {
+            let i = all
+                .iter()
+                .position(|s| s.page_token == *page && s.state_token == *state)
+                .ok_or_else(|| format!("no gallery scene {page}-{state}"))?;
+            Ok(Scene {
+                scroll: false,
+                readme: true,
+                ..all.swap_remove(i)
+            })
+        })
+        .collect()
+}
+
+fn run(args: Args) -> Result<(), String> {
+    perfy::ui::check_environment()?;
+    std::fs::create_dir_all(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
+    let live = machine::live_hour();
+    let (week, week_gaps) = machine::week();
+    let data = Data {
+        live,
+        week,
+        week_gaps,
+        // Published README images show UTC; the review gallery a Central European zone (UTC+1/+2), as in the UI
+        // tests.
+        zone: if args.readme.is_some() {
+            TimeZone::utc()
+        } else {
+            TimeZone::by_windows_name("W. Europe Standard Time")
+        },
+    };
+    let (scenes, sizes): (Vec<Scene>, &'static [Size]) = match args.readme {
+        Some(_) => (readme_scenes()?, &README_SIZES),
+        None => (scenes(), &SIZES),
+    };
+    let mut jobs = Vec::new();
+    let mut notes = Vec::new();
+    // Grouped by size, so the window is resized once per size.
+    for (size_i, size) in sizes.iter().enumerate() {
+        for (theme_i, (theme, theme_token)) in THEMES.iter().enumerate() {
+            if args.readme.is_some_and(|t| t != theme_i) {
+                continue;
+            }
+            for (scene_i, scene) in scenes.iter().enumerate() {
+                let stem = format!(
+                    "{}-{}-{theme_token}-{}",
+                    scene.page_token, scene.state_token, size.token
+                );
+                if args
+                    .only
+                    .as_ref()
+                    .is_some_and(|o| !stem.contains(o.as_str()))
+                {
+                    continue;
+                }
+                match locate(scene, size, *theme, &data) {
+                    Ok(inputs) => jobs.push(Job {
+                        scene: scene_i,
+                        size: size_i,
+                        theme: theme_i,
+                        inputs,
+                    }),
+                    Err(e) => notes.push(format!("{stem}: not captured: {e}")),
+                }
+            }
+        }
+    }
+    println!("{} images to take", jobs.len());
+    let mut options = perfy::ui::native_options();
+    options.viewport = options
+        .viewport
+        .with_title("Perfy UI gallery")
+        .with_inner_size([1280.0, 800.0]);
+    let result: Outcome = Arc::default();
+    let sink = Arc::clone(&result);
+    let out = args.out.clone();
+    eframe::run_native(
+        "Perfy UI gallery",
+        options,
+        Box::new(move |_cc| {
+            Ok(Box::new(Gallery {
+                data,
+                scenes,
+                jobs,
+                job: 0,
+                app: None,
+                step: Step::Start,
+                next_after_wait: Step::Start,
+                events: Vec::new(),
+                current_size: None,
+                previous: None,
+                out,
+                written: Vec::new(),
+                notes,
+                sink,
+                sizes,
+                readme: args.readme.is_some(),
+            }))
+        }),
+    )
+    .map_err(|e| e.to_string())?;
+    let outcome = result
+        .lock()
+        .map_err(|_| "result lock poisoned".to_owned())?
+        .take()
+        .unwrap_or_else(|| Err("the window closed before the gallery was taken".to_owned()))?;
+    let (written, notes) = outcome;
+    if args.readme.is_some() {
+        // The README folder holds the images only; every image must be taken at its size.
+        for n in &notes {
+            eprintln!("note: {n}");
+        }
+        if !notes.is_empty() || written.len() != README_SCENES.len() {
+            return Err(format!(
+                "{} of {} README images written, {} note(s)",
+                written.len(),
+                README_SCENES.len(),
+                notes.len()
+            ));
+        }
+        println!("{} images written", written.len());
+        return Ok(());
+    }
+    let mut tsv = String::new();
+    for (name, what) in &written {
+        tsv.push_str(&format!("{name}\t{what}\n"));
+    }
+    for n in &notes {
+        tsv.push_str(&format!("#note\t{n}\n"));
+        eprintln!("note: {n}");
+    }
+    let index = args.out.join("images.tsv");
+    let mut previous = std::fs::read_to_string(&index).unwrap_or_default();
+    if args.only.is_some() {
+        // Keep the lines of images not taken again.
+        let names: BTreeSet<&str> = written.iter().map(|(n, _)| n.as_str()).collect();
+        previous = previous
+            .lines()
+            .filter(|l| {
+                !l.starts_with("#note") && !names.contains(l.split('\t').next().unwrap_or_default())
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+        tsv.insert_str(0, &previous);
+    }
+    std::fs::write(&index, tsv).map_err(|e| format!("{}: {e}", index.display()))?;
+    println!("{} images written", written.len());
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    if let Err(e) = perfy_win::dll::restrict_dll_search_to_system32() {
+        eprintln!("gallery: cannot restrict the DLL search path: {e}");
+        return ExitCode::FAILURE;
+    }
+    match parse().and_then(run) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("gallery: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::kittest::NodeT;
+
+    /// Raw identifiers in `text`: three or more dot-separated words of lower-case letters, digits and underscores,
+    /// the first starting with a letter (`gpu.util.compute`, `memory.0.configured_speed`), as the catalogue's
+    /// metric names and the inventory's keys are written. Version numbers start with a digit; file names have
+    /// two words.
+    fn raw_ids(text: &str) -> Vec<String> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+            .map(|t| t.trim_matches('.'))
+            .filter(|t| {
+                let words: Vec<&str> = t.split('.').collect();
+                words.len() >= 3
+                    && words[0].starts_with(|c: char| c.is_ascii_lowercase())
+                    && words.iter().all(|w| {
+                        !w.is_empty()
+                            && w.bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    })
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn raw_ids_are_found_and_versions_and_file_names_are_not() {
+        assert_eq!(
+            raw_ids("gpu.util.compute 1.0 %; Change: memory.0.configured_speed: 4800 MT/s"),
+            ["gpu.util.compute", "memory.0.configured_speed"]
+        );
+        assert!(
+            raw_ids("Perfy 0.1.0, build 32.0.31041.3013; ui.toml; game.exe; Perfy.Ui.v1")
+                .is_empty()
+        );
+    }
+
+    /// The labels and values of every AccessKit node of the gallery scenes of `page` (all pages but the nine
+    /// main ones for `None`), in the dark theme at 1280 x 800, after each scene's actions, that hold a raw
+    /// identifier (BC-262).
+    fn raw_ids_on(page: Option<&str>) -> Vec<String> {
+        const MAIN: [&str; 9] = [
+            "now",
+            "history",
+            "timeline",
+            "sessions",
+            "compare",
+            "components",
+            "advice",
+            "sensors",
+            "settings",
+        ];
+        let data = data();
+        let mut found = Vec::new();
+        for scene in scenes().iter().filter(|s| match page {
+            Some(p) => s.page_token == p,
+            None => !MAIN.contains(&s.page_token),
+        }) {
+            let (h, _) = twin(scene, &SIZES[0], egui::ThemePreference::Dark, &data)
+                .unwrap_or_else(|e| panic!("{}-{}: {e}", scene.page_token, scene.state_token));
+            for node in h.query_all_by(|_| true) {
+                let n = node.accesskit_node();
+                for text in [n.label(), n.value()].into_iter().flatten() {
+                    for id in raw_ids(&text) {
+                        found.push(format!(
+                            "{}-{}: {id} in {text:?}",
+                            scene.page_token, scene.state_token
+                        ));
+                    }
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    /// The gallery's data, times in UTC as in the README images.
+    fn data() -> Data {
+        let (week, week_gaps) = machine::week();
+        Data {
+            live: machine::live_hour(),
+            week,
+            week_gaps,
+            zone: TimeZone::utc(),
+        }
+    }
+
+    /// The README scene of `page`: its twin at the README size, after its actions.
+    fn readme_twin(page: &str) -> Harness<'static, App> {
+        let data = data();
+        let scenes = readme_scenes().expect("README scenes");
+        let scene = scenes
+            .iter()
+            .find(|s| s.page_token == page)
+            .expect("a README scene");
+        twin(scene, &README_SIZES[0], egui::ThemePreference::Dark, &data)
+            .expect("the scene's actions")
+            .0
+    }
+
+    /// BC-301: on the Now page each GPU is its own block, named after the inventory's GPU, discrete first, whose
+    /// 15-minute cells line up under its own column headings and belong to that GPU only.
+    #[test]
+    fn each_gpu_block_holds_its_own_columns() {
+        use egui_kittest::kittest::Queryable;
+        let h = readme_twin("now");
+        let blocks: Vec<_> = h
+            .query_all_by_role(egui::accesskit::Role::Group)
+            .filter(|b| {
+                b.accesskit_node()
+                    .label()
+                    .is_some_and(|l| l.contains(" GPU"))
+            })
+            .collect();
+        let names: Vec<String> = blocks
+            .iter()
+            .filter_map(|b| b.accesskit_node().label())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Discrete GPU 16 GB (discrete)",
+                "Integrated GPU (integrated)"
+            ]
+        );
+        for block in &blocks {
+            for (heading, column) in [("Min", "Min (15 min)"), ("Max", "Max (15 min)")] {
+                let heading = block.get_by_label(heading).rect().left();
+                // BC-600: the cells are right-aligned in cells of one width, so a column is the cells' right edge,
+                // which lies under the heading's width: at most one bleed to its left.
+                let cells: Vec<(String, f32)> = block
+                    .query_all_by_label_contains(&format!(": {column}"))
+                    .map(|n| {
+                        (
+                            n.accesskit_node().label().unwrap_or_default(),
+                            n.rect().right(),
+                        )
+                    })
+                    .collect();
+                assert!(!cells.is_empty(), "{names:?}");
+                let gpus: std::collections::BTreeSet<&str> = cells
+                    .iter()
+                    .filter_map(|(l, _)| l.split(": ").next())
+                    .collect();
+                assert_eq!(gpus.len(), 1, "{cells:?}");
+                let first = cells[0].1;
+                for (label, right) in &cells {
+                    assert!(
+                        (right - first).abs() < 0.5,
+                        "{label} ends at {right}, not {first}"
+                    );
+                    assert!(*right > heading, "{label} ends left of its heading");
+                }
+            }
+        }
+    }
+
+    /// The README's Compare result answers the windows and units asked for and is comparable.
+    #[test]
+    fn the_compare_result_answers_the_windows_asked() {
+        let h = readme_twin("compare");
+        let value = |name: &str| {
+            h.query_all_by_label(name)
+                .next()
+                .and_then(|n| n.value())
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        let result = value("Result for");
+        assert!(
+            result.starts_with("Result for all workload sessions; "),
+            "{result}"
+        );
+        for window in ["Window A", "Window B"] {
+            let shown = value(window);
+            assert!(result.contains(&shown), "{window} {shown} not in {result}");
+        }
+        assert!(value("Comparability").starts_with("Comparable"));
+    }
+
+    /// The README's Settings shows the preferences saved, as an installed window does; the review gallery keeps
+    /// the session's note.
+    #[test]
+    fn the_readme_settings_show_the_preferences_saved() {
+        let note = |h: &Harness<'static, App>| {
+            h.query_all_by_label("Preferences saved")
+                .next()
+                .and_then(|n| n.value())
+                .expect("the note")
+        };
+        let h = readme_twin("settings");
+        assert_eq!(note(&h), r"Saved per user in %APPDATA%\Perfy\ui.toml");
+        let scene = scenes()
+            .into_iter()
+            .find(|s| s.page_token == "settings")
+            .expect("a Settings scene");
+        let (h, _) = twin(&scene, &SIZES[0], egui::ThemePreference::Dark, &data()).expect("twin");
+        assert_eq!(note(&h), "Not saved (test or screenshot session)");
+    }
+
+    /// The README's Sensors & coverage and Settings show the collector's figures, not dashes.
+    #[test]
+    fn health_and_settings_show_the_service_figures() {
+        let value = |h: &Harness<'static, App>, name: &str| {
+            h.query_all_by_label(name)
+                .next()
+                .and_then(|n| n.value())
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        let sensors = readme_twin("sensors");
+        for name in ["Health collector", "Database size", "Bytes per sample"] {
+            let v = value(&sensors, name);
+            assert!(!v.contains('\u{2013}'), "{name}: {v}");
+        }
+        let settings = readme_twin("settings");
+        let v = value(&settings, "Database size");
+        assert!(!v.contains('\u{2013}'), "Settings: {v}");
+    }
+
+    /// The README's Sessions & events lists the sessions of the week and its events, and Components its cards.
+    #[test]
+    fn the_readme_shows_sessions_and_components() {
+        let sessions = readme_twin("sessions");
+        let headings = sessions
+            .query_all_by(|n| {
+                n.label().is_some_and(|l| {
+                    l.starts_with("Gaming \u{b7} ") || l.starts_with("Compiling \u{b7} ")
+                })
+            })
+            .count();
+        assert_eq!(headings, 8, "the eight sessions of the fixture");
+        assert!(
+            sessions
+                .query_all_by_label_contains("Events (3)")
+                .next()
+                .is_some()
+        );
+        let components = readme_twin("components");
+        for card in ["BIOS and board", "CPU"] {
+            assert!(
+                components.query_all_by_label(card).next().is_some(),
+                "{card}"
+            );
+        }
+    }
+
+    /// The README's generic machine has CPU facts (assessed Partial, not Not supported); Now's support line is
+    /// dismissed there, while Sensors & coverage keeps the assessment.
+    #[test]
+    fn the_readme_dismisses_the_support_line_but_sensors_keeps_the_assessment() {
+        use egui_kittest::kittest::Queryable;
+        let now = readme_twin("now");
+        assert!(
+            now.query_all_by_label("Show hardware support")
+                .next()
+                .is_none(),
+            "Now shows no hardware support line"
+        );
+        let sensors = readme_twin("sensors");
+        let cpu = sensors
+            .query_all_by_label("CPU support")
+            .next()
+            .and_then(|n| n.accesskit_node().value());
+        assert_eq!(
+            cpu.as_deref(),
+            Some("Partial"),
+            "the card says Partial for the generic CPU"
+        );
+        assert!(
+            sensors
+                .query_all_by_label_contains("Not supported")
+                .next()
+                .is_none(),
+            "no component is Not supported"
+        );
+    }
+
+    #[test]
+    fn now_shows_no_raw_identifier() {
+        let found = raw_ids_on(Some("now"));
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn history_shows_no_raw_identifier() {
+        let found = raw_ids_on(Some("history"));
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn timeline_shows_no_raw_identifier() {
+        let found = raw_ids_on(Some("timeline"));
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn compare_shows_no_raw_identifier() {
+        let found = raw_ids_on(Some("compare"));
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn advice_shows_no_raw_identifier() {
+        let found = raw_ids_on(Some("advice"));
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn sensors_shows_no_raw_identifier() {
+        let found = raw_ids_on(Some("sensors"));
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn settings_shows_no_raw_identifier() {
+        let found = raw_ids_on(Some("settings"));
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn other_scenes_show_no_raw_identifier() {
+        let found = raw_ids_on(None);
+        assert!(found.is_empty(), "{found:#?}");
+    }
+}

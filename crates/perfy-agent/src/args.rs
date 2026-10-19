@@ -1,0 +1,197 @@
+//! Command line of `perfy-agent` (architecture.md §6): the Run value starts `perfy-agent.exe --supervise`; the
+//! supervisor starts `--worker`. Development and tests add `--pipe <name>` (a console host's pipe, never a
+//! `Perfy.` name). Arguments are external input: every value is checked here.
+
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used
+)]
+
+/// Which collector the agent talks to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// The installed service on `Perfy.Agent.v1` (owner `NT SERVICE\Perfy`, PID of the running service).
+    Service,
+    /// A console host's pipe (`perfy-dev-<pid>-<random>` or `perfy-test-<uuid>`), owned by the current user.
+    Console(String),
+}
+
+impl Target {
+    /// The pipe name.
+    pub fn pipe(&self) -> &str {
+        match self {
+            Target::Service => perfy_ipc::name::AGENT_PIPE,
+            Target::Console(name) => name,
+        }
+    }
+
+    /// The single-instance mutex of the session: `Local\Perfy.Agent` for the service, `Local\<pipe name>` for a
+    /// console host (so tests with their own pipes do not block each other or the installed agent).
+    pub fn mutex(&self) -> String {
+        match self {
+            Target::Service => r"Local\Perfy.Agent".to_owned(),
+            Target::Console(name) => format!(r"Local\{name}"),
+        }
+    }
+}
+
+/// What to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Version,
+    Help,
+    /// The parent loop the Run value starts.
+    Supervise(Target),
+    /// The worker the supervisor starts.
+    Worker(Target),
+    /// The read-only NVML probe (CP.1): writes its redacted JSON report to a new file at this absolute path.
+    ProbeNvml(String),
+}
+
+/// The usage text.
+pub const USAGE: &str = "usage: perfy-agent --supervise [--pipe <console pipe>]
+       perfy-agent --worker [--pipe <console pipe>]      (started by the supervisor)
+       perfy-agent --probe-nvml <new file>                (NVIDIA: one read-only NVML report)
+       perfy-agent --version | --help
+
+The Run value starts the supervisor, which starts the worker and restarts it after a crash. Without --pipe the
+agent talks to the installed service (pipe Perfy.Agent.v1); --pipe names a development console host's pipe
+(perfy-dev-<pid>-<random> or perfy-test-<uuid>). --probe-nvml loads nvml.dll through the verified loader, reads
+every value of every NVIDIA GPU once and writes a redacted JSON report to a file that must not exist yet.";
+
+/// A usage error with its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageError(pub String);
+
+/// Parses the arguments after the program name.
+pub fn parse(args: &[String]) -> Result<Command, UsageError> {
+    let mut iter = args.iter();
+    let first = match iter.next() {
+        None => return Ok(Command::Help),
+        Some(a) => a.as_str(),
+    };
+    let mode = match first {
+        "--version" | "-V" => return no_more(iter, Command::Version),
+        "--help" | "-h" => return no_more(iter, Command::Help),
+        "--probe-nvml" => {
+            let path = iter
+                .next()
+                .ok_or_else(|| UsageError("--probe-nvml needs a file path".to_owned()))?;
+            return no_more(iter, Command::ProbeNvml(path.clone()));
+        }
+        "--supervise" => true,
+        "--worker" => false,
+        other => {
+            return Err(UsageError(format!("unknown argument {other:?}")));
+        }
+    };
+    let mut target = Target::Service;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--pipe" if target == Target::Service => {
+                let name = iter
+                    .next()
+                    .ok_or_else(|| UsageError("--pipe needs a name".to_owned()))?;
+                perfy_ipc::name::check_console_name(name)
+                    .map_err(|e| UsageError(format!("--pipe {name:?}: {e}")))?;
+                target = Target::Console(name.clone());
+            }
+            other => return Err(UsageError(format!("unexpected argument {other:?}"))),
+        }
+    }
+    Ok(if mode {
+        Command::Supervise(target)
+    } else {
+        Command::Worker(target)
+    })
+}
+
+fn no_more<'a>(
+    mut rest: impl Iterator<Item = &'a String>,
+    command: Command,
+) -> Result<Command, UsageError> {
+    match rest.next() {
+        None => Ok(command),
+        Some(extra) => Err(UsageError(format!("unexpected argument {extra:?}"))),
+    }
+}
+
+/// The worker's command line for a target (the supervisor passes it).
+pub fn worker_args(target: &Target) -> Vec<String> {
+    let mut args = vec!["--worker".to_owned()];
+    if let Target::Console(name) = target {
+        args.push("--pipe".to_owned());
+        args.push(name.clone());
+    }
+    args
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn p(args: &[&str]) -> Result<Command, UsageError> {
+        parse(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn the_nvml_probe_takes_one_file() {
+        assert_eq!(
+            p(&["--probe-nvml", r"C:\out\nvml.json"]),
+            Ok(Command::ProbeNvml(r"C:\out\nvml.json".to_owned()))
+        );
+        assert!(p(&["--probe-nvml"]).is_err());
+        assert!(p(&["--probe-nvml", "a", "b"]).is_err());
+    }
+
+    #[test]
+    fn modes_and_targets_parse() {
+        assert_eq!(p(&[]), Ok(Command::Help));
+        assert_eq!(p(&["--version"]), Ok(Command::Version));
+        assert_eq!(p(&["--supervise"]), Ok(Command::Supervise(Target::Service)));
+        let name = "perfy-test-01234567-89ab-cdef-0123-456789abcdef";
+        assert_eq!(
+            p(&["--worker", "--pipe", name]),
+            Ok(Command::Worker(Target::Console(name.to_owned())))
+        );
+        assert_eq!(
+            parse(&worker_args(&Target::Console(name.to_owned()))),
+            Ok(Command::Worker(Target::Console(name.to_owned())))
+        );
+        assert_eq!(
+            parse(&worker_args(&Target::Service)),
+            Ok(Command::Worker(Target::Service))
+        );
+    }
+
+    #[test]
+    fn production_names_and_stray_arguments_are_refused() {
+        for bad in [
+            &["--supervise", "--pipe", "Perfy.Agent.v1"][..],
+            &["--supervise", "--pipe"],
+            &[
+                "--supervise",
+                "--pipe",
+                "perfy-dev-1-0123abcd",
+                "--pipe",
+                "perfy-dev-1-0123abcd",
+            ],
+            &["--supervise", "extra"],
+            &["--version", "x"],
+            &["--run"],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn mutex_names_follow_the_target() {
+        assert_eq!(Target::Service.mutex(), r"Local\Perfy.Agent");
+        assert_eq!(
+            Target::Console("perfy-dev-1-0123abcd".to_owned()).mutex(),
+            r"Local\perfy-dev-1-0123abcd"
+        );
+    }
+}

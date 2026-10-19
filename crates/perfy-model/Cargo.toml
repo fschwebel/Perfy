@@ -1,0 +1,15 @@
+[package]
+name = "perfy-model"
+description = "Perfy core data model: ids, SI units, time base, flags, config, reason codes, logger, sanitizing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+perfy-testkit = { path = "../perfy-testkit" }
+
+[lints]
+workspace = true

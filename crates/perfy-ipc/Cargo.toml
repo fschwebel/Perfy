@@ -1,0 +1,15 @@
+[package]
+name = "perfy-ipc"
+description = "Perfy named-pipe IPC: servers, clients, security descriptors, peer authentication."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+perfy-model = { path = "../perfy-model" }
+perfy-win = { path = "../perfy-win" }
+perfy-wire = { path = "../perfy-wire" }
+
+[lints]
+workspace = true

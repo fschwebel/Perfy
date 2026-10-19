@@ -1,0 +1,827 @@
+//! A read-only view of the store for queries outside the writer thread: the console host's `query`
+//! commands, later the query pool (storage.md §11).
+//!
+//! The view owns a connection opened with [`Access::ReadOnly`] and answers through store functions, so a
+//! caller never names a SQLite type. The writer's open block is rebuilt from the committed stage rows on
+//! first use ([`reader::open_block_from_stage`]), so reads and queries include every sample up to the last
+//! stage commit; catalogue and statistics queries do not need it. A view opened with
+//! [`StoreView::open_shared`] takes it from the readers' shared copy instead, brought up to date with the
+//! stage rows committed since the previous request ([`SharedOpenBlock`], V5.11): one copy for every view
+//! and milliseconds per request instead of a rebuild.
+//!
+//! One snapshot (BC-99): the view holds one read transaction from [`StoreView::open`] until it is dropped, so
+//! every answer, the stage replay and the sealed blocks alike, comes from the database as it was when the view
+//! opened. Read separately, a seal committed between the stage replay and a block read would show the sealed
+//! ticks twice (out of time order). Open a new view to see later commits, and drop a view promptly: an open
+//! read transaction keeps the WAL from being checkpointed past it.
+
+use crate::catalogue::{self, CatalogueError, GroupEntry, SeriesEntry};
+use crate::db::{self, Access, DbError};
+use crate::event::{self, Event, GapCause};
+use crate::open_block::OpenBlock;
+use crate::proc_query::{self, ProcRead, TopBy, TopProcesses};
+use crate::query::{self, Gap, QueryError, QueryResult};
+use crate::reader::{self, RawRead, ReadError};
+use crate::shared_open::{OpenRead, SharedOpenBlock};
+use crate::stats::{self, Efficiency};
+use perfy_model::identity::SeriesId;
+use perfy_model::time::Timestamp;
+use rusqlite::Connection;
+use std::cell::OnceCell;
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+#[derive(Debug)]
+pub enum ViewError {
+    Db(DbError),
+    Catalogue(CatalogueError),
+    Read(ReadError),
+    Query(QueryError),
+    Job(crate::jobs::JobError),
+    /// The job's caller gave up ([`crate::interrupt`]).
+    Interrupted,
+    /// A label block of the relabel that does not decode ([`crate::relabel`]).
+    Relabel(crate::relabel::RelabelError),
+}
+
+impl fmt::Display for ViewError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ViewError::Db(e) => write!(f, "{e}"),
+            ViewError::Catalogue(e) => write!(f, "{e}"),
+            ViewError::Read(e) => write!(f, "{e}"),
+            ViewError::Query(e) => write!(f, "{e}"),
+            ViewError::Job(e) => write!(f, "{e}"),
+            ViewError::Interrupted => write!(f, "the read was interrupted: its caller timed out"),
+            ViewError::Relabel(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for ViewError {}
+
+impl From<DbError> for ViewError {
+    fn from(e: DbError) -> Self {
+        ViewError::Db(e)
+    }
+}
+
+impl From<CatalogueError> for ViewError {
+    fn from(e: CatalogueError) -> Self {
+        ViewError::Catalogue(e)
+    }
+}
+
+impl From<ReadError> for ViewError {
+    fn from(e: ReadError) -> Self {
+        ViewError::Read(e)
+    }
+}
+
+impl From<QueryError> for ViewError {
+    fn from(e: QueryError) -> Self {
+        ViewError::Query(e)
+    }
+}
+
+impl From<rusqlite::Error> for ViewError {
+    fn from(e: rusqlite::Error) -> Self {
+        ViewError::Db(DbError::Sqlite(e))
+    }
+}
+
+impl From<crate::relabel::RelabelError> for ViewError {
+    fn from(e: crate::relabel::RelabelError) -> Self {
+        ViewError::Relabel(e)
+    }
+}
+
+/// The page counts of the database file ([`StoreView::pages`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pages {
+    /// Bytes per page.
+    pub page_size: u64,
+    /// Pages of the database, free pages included.
+    pub page_count: u64,
+    /// Free pages (kept by incremental auto-vacuum until a vacuum step).
+    pub freelist_count: u64,
+}
+
+/// A read-only view of one database.
+pub struct StoreView {
+    conn: Connection,
+    /// The readers' shared copy of the open block (`None`: the view rebuilds its own).
+    shared: Option<Arc<SharedOpenBlock>>,
+    replay: OnceCell<OpenRead>,
+}
+
+impl StoreView {
+    /// Opens the database at `path` read-only (it must exist and be a Perfy database of this schema).
+    pub fn open(path: &Path) -> Result<StoreView, ViewError> {
+        StoreView::open_with(path, None)
+    }
+
+    /// Opens the database at `path` read-only; the open block comes from `shared`, the copy that every
+    /// view of this database opened this way uses (the collector keeps one for its pipe requests).
+    pub fn open_shared(path: &Path, shared: &Arc<SharedOpenBlock>) -> Result<StoreView, ViewError> {
+        StoreView::open_with(path, Some(Arc::clone(shared)))
+    }
+
+    /// Opens the database at `path` read-only without the open block: every read sees the sealed data only, and
+    /// no stage row is replayed (the relabel's views, RELABEL, which read sealed blocks).
+    pub fn open_sealed(path: &Path) -> Result<StoreView, ViewError> {
+        let view = StoreView::open_with(path, None)?;
+        let _ = view
+            .replay
+            .set(OpenRead::Own(reader::StageReplay::default()));
+        Ok(view)
+    }
+
+    fn open_with(
+        path: &Path,
+        shared: Option<Arc<SharedOpenBlock>>,
+    ) -> Result<StoreView, ViewError> {
+        let conn = db::open(path, Access::ReadOnly)?;
+        // Inside a job's interrupt scope, the job's caller can stop this view's statements (T3-F01).
+        if !crate::interrupt::register(&conn) {
+            return Err(ViewError::Interrupted);
+        }
+        // A deferred transaction takes its snapshot at its first read: read now, so that the snapshot is the
+        // database at opening, whatever is asked first.
+        conn.execute_batch("BEGIN")?;
+        conn.query_row("SELECT count(*) FROM sample_group", [], |r| {
+            r.get::<_, i64>(0)
+        })?;
+        Ok(StoreView {
+            conn,
+            shared,
+            replay: OnceCell::new(),
+        })
+    }
+
+    /// Every series of the catalogue, by id.
+    pub fn series(&self) -> Result<Vec<SeriesEntry>, ViewError> {
+        Ok(catalogue::load(&self.conn)?)
+    }
+
+    /// Every sample group, by id.
+    pub fn groups(&self) -> Result<Vec<GroupEntry>, ViewError> {
+        Ok(catalogue::load_groups(&self.conn)?)
+    }
+
+    /// Row, byte and sample counts per tier.
+    pub fn efficiency(&self) -> Result<Efficiency, ViewError> {
+        Ok(stats::efficiency(&self.conn)?)
+    }
+
+    /// The open block as of the view's snapshot (at the first call): from the shared copy, or rebuilt from
+    /// the stage rows.
+    fn replay(&self) -> Result<&OpenRead, ViewError> {
+        if let Some(replay) = self.replay.get() {
+            return Ok(replay);
+        }
+        let replay = match &self.shared {
+            Some(shared) => shared.read(&self.conn)?,
+            None => OpenRead::Own(reader::open_block_from_stage(&self.conn)?),
+        };
+        Ok(self.replay.get_or_init(|| replay))
+    }
+
+    /// The open block as of the view's snapshot.
+    fn block(&self) -> Result<&OpenBlock, ViewError> {
+        Ok(self.replay()?.block())
+    }
+
+    /// Stage rows that could not be replayed into the open block (the writer quarantines them at its
+    /// next start).
+    pub fn skipped_stage_rows(&self) -> Result<usize, ViewError> {
+        Ok(self.replay()?.skipped())
+    }
+
+    /// The latest sample of a series that is valid or flagged ([`reader::latest`]).
+    pub fn latest(&self, series: SeriesId) -> Result<RawRead, ViewError> {
+        let block = self.block()?;
+        Ok(reader::latest(&self.conn, Some(block), series)?)
+    }
+
+    /// The samples of a series over `[from, to)` ([`reader::read_series`]).
+    pub fn read_series(
+        &self,
+        series: SeriesId,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<RawRead, ViewError> {
+        let block = self.block()?;
+        Ok(reader::read_series(
+            &self.conn,
+            Some(block),
+            series,
+            from,
+            to,
+        )?)
+    }
+
+    /// The images with the most CPU time, private bytes or I/O over `[from, to)`, at most `limit`
+    /// ([`proc_query::top`]).
+    pub fn top_processes(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+        by: TopBy,
+        limit: usize,
+    ) -> Result<TopProcesses, ViewError> {
+        let block = self.block()?;
+        Ok(proc_query::top(
+            &self.conn,
+            Some(block),
+            from,
+            to,
+            by,
+            limit,
+        )?)
+    }
+
+    /// `PRAGMA quick_check`: the rows SQLite reports, `["ok"]` for a healthy database.
+    pub fn quick_check(&self) -> Result<Vec<String>, ViewError> {
+        let mut st = self.conn.prepare("PRAGMA quick_check")?;
+        let rows = st
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// `PRAGMA page_size`, `page_count` and `freelist_count` in the view's snapshot (pages still in the WAL
+    /// included).
+    pub fn pages(&self) -> Result<Pages, ViewError> {
+        let pragma = |name: &str| -> Result<u64, ViewError> {
+            let v = self
+                .conn
+                .pragma_query_value(None, name, |r| r.get::<_, i64>(0))?;
+            Ok(u64::try_from(v).unwrap_or(0))
+        };
+        Ok(Pages {
+            page_size: pragma("page_size")?,
+            page_count: pragma("page_count")?,
+            freelist_count: pragma("freelist_count")?,
+        })
+    }
+
+    /// The last stored inventory snapshot ([`crate::inventory::latest`]).
+    pub fn latest_inventory(&self) -> Result<Option<perfy_model::inventory::Snapshot>, ViewError> {
+        Ok(crate::inventory::latest(&self.conn)?)
+    }
+
+    /// The inventory snapshots in effect over `[from, to)` ([`crate::inventory::history`]).
+    pub fn inventory_history(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<
+        (
+            Option<perfy_model::inventory::Snapshot>,
+            Vec<perfy_model::inventory::Snapshot>,
+        ),
+        ViewError,
+    > {
+        Ok(crate::inventory::history(&self.conn, from, to)?)
+    }
+
+    /// The number of stored inventory snapshots and the time of the last one.
+    pub fn inventory_summary(&self) -> Result<(u64, Option<Timestamp>), ViewError> {
+        Ok(crate::inventory::summary(&self.conn)?)
+    }
+
+    /// The events of `[from, to]` ([`event::load_range`]).
+    pub fn events(&self, from: Timestamp, to: Timestamp) -> Result<Vec<Event>, ViewError> {
+        Ok(event::load_range(&self.conn, from, to)?)
+    }
+
+    /// The events of `[from, to]` with the count of older rows left out beyond [`event::MAX_EVENT_ROWS`]
+    /// ([`event::load_range_capped`]).
+    pub fn events_read(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<event::EventRead, ViewError> {
+        Ok(event::load_range_capped(
+            &self.conn,
+            from,
+            to,
+            event::MAX_EVENT_ROWS,
+        )?)
+    }
+
+    /// The cause of each gap ([`event::gap_cause`]), from the events around them.
+    pub fn gap_causes(&self, gaps: &[Gap]) -> Result<Vec<GapCause>, ViewError> {
+        let (Some(from), Some(to)) = (
+            gaps.iter().map(|g| g.from).min(),
+            gaps.iter().map(|g| g.to).max(),
+        ) else {
+            return Ok(Vec::new());
+        };
+        let events = self.events(from, to)?;
+        Ok(gaps
+            .iter()
+            .map(|g| event::gap_cause(&events, g.from, g.to))
+            .collect())
+    }
+
+    /// The episodes overlapping `[from, to)` ([`crate::labels::episodes`]).
+    pub fn episodes(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<crate::labels::Read<crate::labels::EpisodeRow>, ViewError> {
+        Ok(crate::labels::episodes(&self.conn, from, to)?)
+    }
+
+    /// The workload sessions overlapping `[from, to)` ([`crate::labels::sessions`]).
+    pub fn sessions(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<crate::labels::Read<crate::labels::SessionRow>, ViewError> {
+        Ok(crate::labels::sessions(&self.conn, from, to)?)
+    }
+
+    /// The longest `cap` sessions of `[from, to)` among `workloads`, ranked over every row of the range
+    /// ([`crate::labels::longest_sessions`]).
+    pub fn longest_sessions(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+        workloads: &[u8],
+        cap: usize,
+    ) -> Result<crate::labels::Ranked, ViewError> {
+        Ok(crate::labels::longest_sessions(
+            &self.conn, from, to, workloads, cap,
+        )?)
+    }
+
+    /// The label rollups of the UTC days overlapping `[from, to)` ([`crate::label_rollup::load`]).
+    pub fn label_rollups(
+        &self,
+        level: crate::rollup::Level,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<crate::label_rollup::LabelRead, ViewError> {
+        let block = self.block()?;
+        crate::label_rollup::load(&self.conn, Some(block), level, from, to).map_err(ViewError::Job)
+    }
+
+    /// The process instances of `ids` ([`proc_query::instances`]).
+    pub fn instances(
+        &self,
+        ids: impl IntoIterator<Item = i64>,
+    ) -> Result<std::collections::BTreeMap<i64, proc_query::InstanceInfo>, ViewError> {
+        Ok(proc_query::instances(&self.conn, ids)?)
+    }
+
+    /// The stored instances of `pid` with a stored row around `at` ([`proc_query::instances_at`]).
+    pub fn instances_at(
+        &self,
+        pid: i64,
+        at: Timestamp,
+    ) -> Result<Vec<proc_query::InstanceInfo>, ViewError> {
+        Ok(proc_query::instances_at(&self.conn, pid, at)?)
+    }
+
+    /// The stored process rows over `[from, to)` ([`proc_query::read_procs`]).
+    pub fn read_procs(&self, from: Timestamp, to: Timestamp) -> Result<ProcRead, ViewError> {
+        let block = self.block()?;
+        Ok(proc_query::read_procs(&self.conn, Some(block), from, to)?)
+    }
+
+    /// The envelope of a series over `[from, to)` in `px` columns ([`query::query_series`]).
+    pub fn query_series(
+        &self,
+        series: SeriesId,
+        from: Timestamp,
+        to: Timestamp,
+        px: u32,
+    ) -> Result<QueryResult, ViewError> {
+        let block = self.block()?;
+        Ok(query::query_series(
+            &self.conn,
+            Some(block),
+            series,
+            from,
+            to,
+            px,
+        )?)
+    }
+
+    /// The label series of the store (RELABEL; `None` before the online classifier registered them).
+    pub fn label_series(&self) -> Result<Option<crate::relabel::LabelSeries>, ViewError> {
+        Ok(crate::relabel::label_series(&self.conn)?)
+    }
+
+    /// The sealed label blocks with seconds of a version below `version`, newest first
+    /// ([`crate::relabel::pending_blocks`]).
+    pub fn pending_relabel(
+        &self,
+        labels: &crate::relabel::LabelSeries,
+        version: u32,
+    ) -> Result<Vec<crate::relabel::PendingBlock>, ViewError> {
+        Ok(crate::relabel::pending_blocks(&self.conn, labels, version)?)
+    }
+
+    /// A sealed label block as the relabel reads it ([`crate::relabel::read_label_block`]).
+    pub fn label_block(
+        &self,
+        labels: &crate::relabel::LabelSeries,
+        start: Timestamp,
+    ) -> Result<Option<crate::relabel::LabelBlock>, ViewError> {
+        Ok(crate::relabel::read_label_block(&self.conn, labels, start)?)
+    }
+
+    /// The chunk blob of a series in the block starting at `start` (`None`: no chunk).
+    pub fn label_chunk(
+        &self,
+        series: SeriesId,
+        start: Timestamp,
+    ) -> Result<Option<Vec<u8>>, ViewError> {
+        Ok(crate::relabel::label_chunk(&self.conn, series, start)?)
+    }
+
+    /// The ticks row of a sealed block: its blob and tick count.
+    pub fn ticks_row(
+        &self,
+        group: perfy_model::frame::GroupId,
+        start: Timestamp,
+    ) -> Result<Option<(Vec<u8>, u64)>, ViewError> {
+        Ok(crate::relabel::ticks_row(&self.conn, group, start)?)
+    }
+
+    /// The end of a sealed block ([`crate::relabel::block_end`]).
+    pub fn block_end(
+        &self,
+        group: perfy_model::frame::GroupId,
+        start: Timestamp,
+    ) -> Result<Timestamp, ViewError> {
+        Ok(crate::relabel::block_end(&self.conn, group, start)?)
+    }
+
+    /// A group's sealed-until mark: every tick before it is sealed.
+    pub fn sealed_until(
+        &self,
+        group: perfy_model::frame::GroupId,
+    ) -> Result<Option<Timestamp>, ViewError> {
+        Ok(crate::seal::sealed_until(&self.conn, group)?)
+    }
+
+    /// The labelled seconds of `[from, to)` by version, the open block included
+    /// ([`crate::relabel::version_counts`]).
+    pub fn version_counts(
+        &self,
+        labels: &crate::relabel::LabelSeries,
+        from: Timestamp,
+        to: Timestamp,
+        version: u32,
+    ) -> Result<crate::relabel::VersionCounts, ViewError> {
+        let block = self.block()?;
+        Ok(crate::relabel::version_counts(
+            &self.conn,
+            Some(block),
+            labels,
+            from,
+            to,
+            version,
+        )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{BASE, HOUR, SECOND, fixture, frame, ts};
+    use crate::writer::StagePolicy;
+    use perfy_model::frame::{GroupId, SampleFlags};
+    use perfy_testkit::TestDir;
+
+    const G1: GroupId = GroupId(1);
+
+    /// Answers equal the writer's own reads once everything is staged, across a sealed block and the
+    /// stage rows.
+    #[test]
+    fn the_view_answers_like_the_writer() {
+        let dir = TestDir::new("view-answers");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let s = series[&G1][0];
+        let boundary = BASE + 4 * HOUR;
+        for i in -30..30 {
+            let f = frame(
+                G1,
+                boundary + i * SECOND,
+                &[(s, Some(i as f64), SampleFlags::NONE)],
+            );
+            w.accept(&f).expect("accept");
+        }
+        w.stage().expect("flush");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        assert_eq!(view.series().expect("series").len(), 9);
+        assert_eq!(view.groups().expect("groups").len(), 3);
+        assert_eq!(view.skipped_stage_rows().expect("replay"), 0);
+        let (from, to) = (ts(boundary - 20 * SECOND), ts(boundary + 20 * SECOND));
+        assert_eq!(
+            view.read_series(s, from, to).expect("read"),
+            reader::read_series(w.connection(), Some(w.block()), s, from, to).expect("read")
+        );
+        assert_eq!(
+            view.query_series(s, from, to, 8).expect("query").columns,
+            query::query_series(w.connection(), Some(w.block()), s, from, to, 8)
+                .expect("query")
+                .columns
+        );
+        let latest = view.latest(s).expect("latest");
+        assert_eq!(
+            latest.points.iter().map(|p| p.ts).collect::<Vec<_>>(),
+            [ts(boundary + 29 * SECOND)]
+        );
+        assert_eq!(
+            view.efficiency().expect("stats").raw_ticks.rows,
+            1,
+            "one sealed block"
+        );
+    }
+
+    /// T3-F01: inside an interrupt scope, an interrupt from another thread stops the view's running
+    /// statement (an endless recursive query here) within a second, and a later view of the job is refused.
+    #[test]
+    fn an_interrupt_stops_the_running_statement_of_a_scoped_view() {
+        use crate::interrupt::{self, Interrupt};
+        let dir = TestDir::new("view-interrupt");
+        let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+        w.stage().expect("flush");
+        let db = dir.join("perfy.db");
+        let job = Interrupt::new();
+        // BC-2511: the stopper interrupts once the view is open, not after a fixed sleep: under load the open can
+        // take longer than any such sleep, and the job then refuses the open itself instead of the statement. It
+        // keeps interrupting until the scope ends: a SQLite interrupt is not latched, so one fired between the open
+        // and the statement's start would be lost and the endless statement would never stop.
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel::<()>();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopper = {
+            let job = Arc::clone(&job);
+            let done = std::sync::Arc::clone(&done);
+            std::thread::spawn(move || {
+                let _ = opened_rx.recv();
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    job.interrupt();
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            })
+        };
+        let started = std::time::Instant::now();
+        let (endless, again) = interrupt::scope(&job, || {
+            let view = StoreView::open(&db).expect("view");
+            let _ = opened_tx.send(());
+            let endless = view.conn.query_row(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
+                 SELECT count(*) FROM c WHERE x < 0",
+                [],
+                |r| r.get::<_, i64>(0),
+            );
+            (endless, StoreView::open(&db).err())
+        });
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        stopper.join().expect("stopper");
+        assert_eq!(
+            (
+                endless.map_err(|e| e.sqlite_error_code()),
+                started.elapsed() < std::time::Duration::from_secs(10),
+                matches!(again, Some(ViewError::Interrupted)),
+            ),
+            (
+                Err(Some(rusqlite::ErrorCode::OperationInterrupted)),
+                true,
+                true
+            )
+        );
+    }
+
+    /// The open block is rebuilt only when a read needs it: a stage row that cannot be replayed does not
+    /// disturb catalogue queries, and is counted once a read runs.
+    #[test]
+    fn the_open_block_is_rebuilt_on_first_use() {
+        let dir = TestDir::new("view-lazy");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let s = series[&G1][0];
+        w.accept(&frame(G1, BASE, &[(s, Some(1.0), SampleFlags::NONE)]))
+            .expect("accept");
+        w.stage().expect("flush");
+        w.connection()
+            .execute(
+                "INSERT INTO stage (t0, t1, data) VALUES (?1, ?1, ?2)",
+                (BASE + HOUR, vec![0xffu8; 12]),
+            )
+            .expect("insert a broken row");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        assert_eq!(view.series().expect("series").len(), 9);
+        assert!(view.replay.get().is_none());
+        assert_eq!(view.latest(s).expect("latest").points.len(), 1);
+        assert_eq!(view.skipped_stage_rows().expect("replay"), 1);
+    }
+
+    /// A gap with a Suspend and a Resume record is a suspend gap; a gap without a record is unexplained.
+    #[test]
+    fn gaps_are_labelled_from_the_lifecycle_events() {
+        let dir = TestDir::new("view-gaps");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let s = series[&G1][0];
+        let one = |t: i64| frame(G1, t, &[(s, Some(1.0), SampleFlags::NONE)]);
+        for i in 0..10 {
+            w.accept(&one(BASE + i * SECOND)).expect("accept");
+        }
+        // Asleep from 9.4 s to 300.2 s.
+        w.record(Event::Suspend {
+            ts: ts(BASE + 9_400_000),
+        });
+        w.stage().expect("flush before the sleep");
+        w.record(Event::Resume {
+            ts: ts(BASE + 300_200_000),
+            suspended_at: Some(ts(BASE + 9_400_000)),
+            assumed: false,
+        });
+        for i in 301..310 {
+            w.accept(&one(BASE + i * SECOND)).expect("accept");
+        }
+        // The collector was stopped from 310 s to 600 s.
+        for i in 600..610 {
+            w.accept(&one(BASE + i * SECOND)).expect("accept");
+        }
+        w.stage().expect("flush");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let result = view
+            .query_series(s, ts(BASE), ts(BASE + 610 * SECOND), 61)
+            .expect("query");
+        assert_eq!(result.gaps.len(), 2, "{:?}", result.gaps);
+        assert_eq!(
+            view.gap_causes(&result.gaps).expect("causes"),
+            [GapCause::Suspend, GapCause::Unknown]
+        );
+        assert_eq!(
+            view.events(ts(BASE), ts(BASE + HOUR))
+                .expect("events")
+                .len(),
+            2
+        );
+        assert!(view.gap_causes(&[]).expect("none").is_empty());
+    }
+
+    /// Process queries of a view equal the writer's own, across a sealed block and the stage rows.
+    #[test]
+    fn the_view_answers_process_queries_like_the_writer() {
+        let dir = TestDir::new("view-procs");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let s = series[&G1][0];
+        let boundary = BASE + 4 * HOUR;
+        for i in -30..30 {
+            let tick = boundary + i * SECOND;
+            let rows = crate::testutil::daily_rows(tick);
+            let f = frame(G1, tick, &[(s, Some(1.0), SampleFlags::NONE)]);
+            let section = crate::testutil::proc_section(G1, tick, &rows);
+            w.accept_with_processes(&f, Some(&section)).expect("accept");
+        }
+        w.stage().expect("flush");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let (from, to) = (ts(boundary - 20 * SECOND), ts(boundary + 20 * SECOND));
+        let mine = proc_query::read_procs(w.connection(), Some(w.block()), from, to).expect("read");
+        assert_eq!(view.read_procs(from, to).expect("read"), mine);
+        assert_eq!(mine.ticks.len(), 40);
+        let top = view.top_processes(from, to, TopBy::Cpu, 5).expect("top");
+        assert_eq!(
+            top,
+            proc_query::top(w.connection(), Some(w.block()), from, to, TopBy::Cpu, 5).expect("top")
+        );
+        assert_eq!(
+            top.entries
+                .iter()
+                .map(|e| e.image.as_str())
+                .collect::<Vec<_>>(),
+            ["rustc.exe", "cargo.exe"]
+        );
+    }
+
+    #[test]
+    fn a_missing_database_is_an_error() {
+        let dir = TestDir::new("view-missing");
+        assert!(matches!(
+            StoreView::open(&dir.join("absent.db")),
+            Err(ViewError::Db(_))
+        ));
+    }
+
+    /// BC-99: a seal committed while a view is open must not show the sealed ticks twice (once from the stage
+    /// rows the view replayed, once from the sealed block): the whole view reads one snapshot, taken when it
+    /// opens. Before the fix, the query failed with "items are not in time order".
+    #[test]
+    fn a_seal_during_the_life_of_a_view_is_not_seen_twice() {
+        for replay_first in [true, false] {
+            let dir = TestDir::new("view-one-snapshot");
+            let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+            let s = series[&G1][0];
+            let boundary = BASE + 4 * HOUR;
+            for i in -30..0 {
+                let f = frame(
+                    G1,
+                    boundary + i * SECOND,
+                    &[(s, Some(i as f64), SampleFlags::NONE)],
+                );
+                w.accept(&f).expect("accept");
+            }
+            w.stage().expect("flush");
+            let (from, to) = (ts(boundary - 40 * SECOND), ts(boundary + 10 * SECOND));
+            let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+            if replay_first {
+                assert_eq!(view.skipped_stage_rows().expect("replay"), 0);
+            }
+            // A tick of the next block seals the first one and deletes its stage rows.
+            let f = frame(G1, boundary, &[(s, Some(0.0), SampleFlags::NONE)]);
+            w.accept(&f).expect("accept");
+            w.stage().expect("flush");
+            assert_eq!(w.sealed_blocks(), 1);
+            let read = view.read_series(s, from, to).expect("read");
+            let mut ticks: Vec<Timestamp> = read.points.iter().map(|p| p.ts).collect();
+            assert_eq!(
+                ticks.len(),
+                30,
+                "replay first {replay_first}: the snapshot before the seal"
+            );
+            ticks.dedup();
+            assert_eq!(ticks.len(), 30, "no tick twice");
+            view.query_series(s, from, to, 8).expect("query");
+            drop(view);
+            let after = StoreView::open(&dir.join("perfy.db")).expect("view");
+            assert_eq!(
+                after.read_series(s, from, to).expect("read").points.len(),
+                31,
+                "a view opened after the seal sees it"
+            );
+        }
+    }
+
+    /// BC-99 with the shared open block (V5.11): a view opened before a seal reads the block of its own
+    /// snapshot, whether it took the shared copy before the seal, after the seal without a newer view, or
+    /// after a newer view brought the shared copy past the seal.
+    #[test]
+    fn a_seal_during_the_life_of_a_shared_view_is_not_seen_twice() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Order {
+            BeforeTheSeal,
+            AfterTheSeal,
+            AfterANewerView,
+        }
+        for order in [
+            Order::BeforeTheSeal,
+            Order::AfterTheSeal,
+            Order::AfterANewerView,
+        ] {
+            let dir = TestDir::new("view-shared-snapshot");
+            let db = dir.join("perfy.db");
+            let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+            let s = series[&G1][0];
+            let boundary = BASE + 4 * HOUR;
+            for i in -30..0 {
+                let f = frame(
+                    G1,
+                    boundary + i * SECOND,
+                    &[(s, Some(i as f64), SampleFlags::NONE)],
+                );
+                w.accept(&f).expect("accept");
+            }
+            w.stage().expect("flush");
+            let (from, to) = (ts(boundary - 40 * SECOND), ts(boundary + 10 * SECOND));
+            let shared = Arc::new(SharedOpenBlock::new());
+            let view = StoreView::open_shared(&db, &shared).expect("view");
+            if order == Order::BeforeTheSeal {
+                assert_eq!(view.skipped_stage_rows().expect("replay"), 0);
+            }
+            let f = frame(G1, boundary, &[(s, Some(0.0), SampleFlags::NONE)]);
+            w.accept(&f).expect("accept");
+            w.stage().expect("flush");
+            assert_eq!(w.sealed_blocks(), 1);
+            if order == Order::AfterANewerView {
+                let newer = StoreView::open_shared(&db, &shared).expect("view");
+                assert_eq!(
+                    newer.read_series(s, from, to).expect("read").points.len(),
+                    31
+                );
+            }
+            let read = view.read_series(s, from, to).expect("read");
+            let mut ticks: Vec<Timestamp> = read.points.iter().map(|p| p.ts).collect();
+            assert_eq!(ticks.len(), 30, "{order:?}: the snapshot before the seal");
+            ticks.dedup();
+            assert_eq!(ticks.len(), 30, "{order:?}: no tick twice");
+            view.query_series(s, from, to, 8).expect("query");
+            drop(view);
+            let after = StoreView::open_shared(&db, &shared).expect("view");
+            assert_eq!(
+                after.read_series(s, from, to).expect("read").points.len(),
+                31,
+                "{order:?}: a view opened after the seal sees it"
+            );
+        }
+    }
+}

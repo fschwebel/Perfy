@@ -1,0 +1,2241 @@
+//! The store side of the per-workload telemetry advice (advisor.md §6, §12.1; M7b.2): builds the
+//! [`WorkloadTelemetry`] summary that `perfy_analyze::advice::workload_rules` reads, read-only, over the last
+//! [`WORKLOAD_DAYS`] days:
+//!
+//! - per UTC day and workload, from the L1 label rollups (stored for rolled-up days, computed from raw data for
+//!   the later ones): seconds, seconds per state and per dominant resource (exact, from the state × dominant ×
+//!   workload combinations), ON-seconds per resource and seconds per tag (kept per 60 s bucket, not per
+//!   workload: shared among the bucket's workloads in proportion to their seconds), the confidence sum;
+//! - the workload sessions and limiter episodes of the window;
+//! - the median `label.headroom` over the CAPPED seconds of each workload (raw data, 30 days);
+//! - the highest `gpu.vram.dedicated` of the discrete GPU during each AI session (adapter level);
+//! - the AI model's placement (AI.5): the GPU memory of the AI process among the `gpu.proc.*` holders (AI.1) over
+//!   the most recent [`AI_PLACEMENT_SECONDS_MAX`] AI seconds, its highest local + non-local memory (overall and per
+//!   session) and its median local and non-local memory over the seconds tagged `offload`;
+//! - per UTC day and workload, the seconds in which a known stress tool ran and the `thermal_limit` seconds with a
+//!   clock deficit (H1-04), from the per-second records and process rows of the hours whose buckets hold MEM ON,
+//!   COMMIT ON or `thermal_limit` seconds, at most [`MAX_SCAN_HOURS`] of them;
+//! - per UTC day, the highest minute of memory use (commit or in use) outside stress-tool minutes (H1-01);
+//! - per game, the session peaks of its main process's GPU memory, local + non-local (H1-02).
+//!
+//! Resources are named without identifiers: GPU vendor and device id, disk model, `Wi-Fi` or `wired` for an
+//! interface; a disk's medium comes from the inventory's `disk.N.class` (by model), else from its NVMe health
+//! series.
+
+use crate::advice_timing::mark;
+use perfy_analyze::advice::date::Date;
+use perfy_analyze::advice::workload_rules::{
+    AiPlacement, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, GameVram, HeadroomDay,
+    LearnedClock, MAX_STRESS_TOOLS, Media, POWER_TAGS, Peaks, ResourceRef, SessionSummary,
+    VramHolder, WorkloadTelemetry, power_union_bound,
+};
+use perfy_analyze::inventory::DiskClass;
+use perfy_analyze::label::{State, Tag, Tags};
+use perfy_analyze::mapper::{MachineFacts, disk_model, gpu_device};
+use perfy_analyze::record;
+use perfy_analyze::score::ResourceKind;
+use perfy_analyze::signals::{clock_mhz, temperature_limit_c};
+use perfy_analyze::workload::Workload;
+use perfy_model::identity::EntityKey;
+use perfy_model::sanitize;
+use perfy_model::time::Timestamp;
+use perfy_store::catalogue::SeriesEntry;
+use perfy_store::label_rollup::{LabelBucket, LabelRollup};
+use perfy_store::rollup::Level;
+use perfy_store::view::StoreView;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Days of labels the telemetry advice reads [P].
+pub const WORKLOAD_DAYS: i64 = 30;
+
+const DAY_US: i64 = 86_400_000_000;
+const HOUR_US: i64 = 3_600_000_000;
+/// Hours of per-second records and process rows the stress scan reads at most, those with the most MEM ON, COMMIT
+/// ON, `thermal_limit` and power-limit seconds first: a stress test fills its hours, and the scan stays bounded on a
+/// machine that is always under pressure (the hours left unread keep their stress seconds on both sides of a share:
+/// in the denominators, which lowers the memory and cooling shares, and in X.power's power-limit seconds as well).
+/// BOUND (BC-975): 48, as D4's stress check; a week of hours of process rows did not fit the 5 s query time-out.
+pub const MAX_SCAN_HOURS: usize = 48;
+
+fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
+    move |e| format!("{what}: {e}")
+}
+
+/// How resources are named: the inventory's disk classes and the interfaces with a Wi-Fi signal series.
+pub(crate) struct Names {
+    disks: MachineFacts,
+    nvme_entities: BTreeSet<String>,
+    wifi_entities: BTreeSet<String>,
+}
+
+impl Names {
+    pub(crate) fn new(view: &StoreView, entries: &[SeriesEntry]) -> Result<Names, String> {
+        let inventory = view.latest_inventory().map_err(ctx("inventory"))?;
+        let disks = inventory
+            .as_ref()
+            .map(|s| MachineFacts::from_items(s.items()))
+            .unwrap_or_default();
+        let set = |pred: &dyn Fn(&SeriesEntry) -> bool| -> BTreeSet<String> {
+            entries
+                .iter()
+                .filter(|e| pred(e))
+                .map(|e| e.entity.clone())
+                .collect()
+        };
+        Ok(Names {
+            disks,
+            nvme_entities: set(&|e| e.source == "nvme"),
+            wifi_entities: set(&|e| e.metric == "net.wifi.rssi"),
+        })
+    }
+
+    pub(crate) fn resource(&self, kind: ResourceKind, entity: &str) -> ResourceRef {
+        let Ok(key) = EntityKey::parse(entity) else {
+            return ResourceRef::new(kind, "");
+        };
+        match kind {
+            ResourceKind::Gpu | ResourceKind::Vram => {
+                ResourceRef::new(kind, &gpu_device(&key).unwrap_or_default())
+            }
+            ResourceKind::Disk => {
+                let model = disk_model(&key).unwrap_or_default();
+                let class = self
+                    .disks
+                    .disks
+                    .iter()
+                    .find(|d| d.model == model)
+                    .map(|d| d.class);
+                let media = match class {
+                    Some(DiskClass::Hdd) => Some(Media::Hdd),
+                    Some(DiskClass::Nvme) => Some(Media::Ssd),
+                    Some(DiskClass::Unknown) | None => {
+                        self.nvme_entities.contains(entity).then_some(Media::Ssd)
+                    }
+                };
+                ResourceRef::disk(&sanitize::text(&model, 64), media)
+            }
+            ResourceKind::Net => ResourceRef::new(
+                kind,
+                if self.wifi_entities.contains(entity) {
+                    "Wi-Fi"
+                } else {
+                    "wired"
+                },
+            ),
+            _ => ResourceRef::new(kind, ""),
+        }
+    }
+
+    pub(crate) fn of_code(&self, code: u8, entity: &str) -> Option<ResourceRef> {
+        Some(self.resource(record::kind_of_code(code)?, entity))
+    }
+}
+
+/// Per (day, workload) accumulators, in f64 for the shared bucket values.
+#[derive(Default)]
+struct Acc {
+    seconds: u64,
+    confidence_sum: f64,
+    confidence_n: f64,
+    states: BTreeMap<u8, u64>,
+    dominant: BTreeMap<ResourceRef, u64>,
+    on: BTreeMap<ResourceRef, f64>,
+    tags: BTreeMap<u8, f64>,
+}
+
+/// The active (not IDLE) seconds of each workload code in a bucket.
+fn active_seconds(b: &LabelBucket) -> BTreeMap<u8, u64> {
+    let mut per_w: BTreeMap<u8, u64> = BTreeMap::new();
+    for (c, n) in &b.combos {
+        let Some(w) = c.workload else { continue };
+        if State::from_code(c.state).is_none_or(|s| s == State::Idle) {
+            continue;
+        }
+        let e = per_w.entry(w).or_default();
+        *e = e.saturating_add(u64::from(*n));
+    }
+    per_w
+}
+
+/// The part of a bucket's tag seconds that a workload with `n` of the bucket's `total` active seconds gets: tags are
+/// counted over every second of the bucket, IDLE included, so only the active part is shared, in proportion.
+fn tag_share(n: u64, total: u64, b: &LabelBucket) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    let all = f64::from(b.seconds.max(1));
+    n as f64 / total as f64 * (total as f64 / all).min(1.0)
+}
+
+fn days(
+    names: &Names,
+    rollups: &[LabelRollup],
+    out: &mut Vec<DayAggregate>,
+    versions: &mut BTreeSet<u32>,
+) {
+    for r in rollups {
+        let resources: Vec<Option<ResourceRef>> = r
+            .resources
+            .iter()
+            .map(|(suffix, entity)| {
+                record::resource_metric(&format!("label.role.{suffix}"))
+                    .map(|(k, _)| names.resource(k, entity))
+            })
+            .collect();
+        let mut by_workload: BTreeMap<u8, Acc> = BTreeMap::new();
+        for b in &r.buckets {
+            versions.extend(b.versions.iter().copied());
+            let mut per_w: BTreeMap<u8, u64> = BTreeMap::new();
+            for (c, n) in &b.combos {
+                let Some(w) = c.workload else { continue };
+                if State::from_code(c.state).is_none_or(|s| s == State::Idle) {
+                    continue;
+                }
+                *per_w.entry(w).or_default() += u64::from(*n);
+                let acc = by_workload.entry(w).or_default();
+                acc.seconds += u64::from(*n);
+                *acc.states.entry(c.state).or_default() += u64::from(*n);
+                if let Some(res) = c.dominant.and_then(|i| resources.get(i).cloned().flatten()) {
+                    *acc.dominant.entry(res).or_default() += u64::from(*n);
+                }
+            }
+            let total: u64 = per_w.values().sum();
+            if total == 0 {
+                continue;
+            }
+            for (w, n) in per_w {
+                let share = n as f64 / total as f64;
+                let acc = by_workload.entry(w).or_default();
+                // The bucket's confidence is the mean over all its seconds; each workload gets its seconds' part.
+                if let Some(c) = b.mean_confidence() {
+                    acc.confidence_sum += c * n as f64;
+                    acc.confidence_n += n as f64;
+                }
+                for (i, on) in &b.on {
+                    if let Some(res) = resources.get(*i).cloned().flatten() {
+                        *acc.on.entry(res).or_default() += f64::from(*on) * share;
+                    }
+                }
+                let part = tag_share(n, total, b);
+                for (bit, s) in &b.tags {
+                    *acc.tags.entry(*bit).or_default() += f64::from(*s) * part;
+                }
+            }
+        }
+        let day = Date::of(r.day);
+        for (w, acc) in by_workload {
+            let Some(workload) = Workload::from_code(w) else {
+                continue;
+            };
+            if acc.seconds == 0 {
+                continue;
+            }
+            out.push(DayAggregate {
+                workload,
+                day,
+                seconds: acc.seconds,
+                confidence_sum: acc.confidence_sum,
+                confidence_n: acc.confidence_n.round() as u64,
+                states: acc
+                    .states
+                    .into_iter()
+                    .filter_map(|(s, n)| Some((State::from_code(s)?, n)))
+                    .collect(),
+                dominant: acc.dominant.into_iter().collect(),
+                on: acc
+                    .on
+                    .into_iter()
+                    .map(|(r, v)| (r, v.round() as u64))
+                    .filter(|(_, v)| *v > 0)
+                    .collect(),
+                tags: acc
+                    .tags
+                    .into_iter()
+                    .filter_map(|(bit, v)| Some((tag_of_bit(bit)?, v.round() as u64)))
+                    .filter(|(_, v)| *v > 0)
+                    .collect(),
+            });
+        }
+    }
+}
+
+/// The seconds of a bucket tagged `t`.
+fn bucket_tag(b: &LabelBucket, t: Tag) -> u64 {
+    let bit = t as u8;
+    b.tags
+        .iter()
+        .filter(|(x, _)| *x == bit)
+        .fold(0u64, |a, (_, n)| a.saturating_add(u64::from(*n)))
+}
+
+/// A lower bound of a bucket's seconds at one or more of X.power's limits (N3A-F01, BC-1600), at most the bucket's
+/// length.
+fn bucket_power(r: &LabelRollup, b: &LabelBucket) -> u64 {
+    let length = u64::try_from(r.level.seconds()).unwrap_or(u64::MAX);
+    power_union_bound(
+        bucket_tag(b, Tag::Pl1Limit),
+        bucket_tag(b, Tag::Pl2Limit),
+        bucket_tag(b, Tag::PptLimit),
+        bucket_tag(b, Tag::ProbablePowerLimit),
+    )
+    .min(length)
+}
+
+/// The hours (start, µs) whose L1 buckets hold MEM ON, COMMIT ON, `thermal_limit` or power-limit seconds (X.power's
+/// tags, N3A-F01: their union per second is read from the labels), at most [`MAX_SCAN_HOURS`], and how many hours hold
+/// such seconds in all. N3V-F04: the hours rank by their MEM ON, COMMIT ON and `thermal_limit` seconds first (what a
+/// stress tool's seconds are left out of), then by their power-limit seconds, so long power-limited builds take only
+/// the reads the other hours leave (they no longer push a short stress-tool hour out).
+fn scan_hours(rollups: &[LabelRollup]) -> (Vec<i64>, usize) {
+    // Per hour: the stress-relevant seconds, then the power-limit seconds.
+    let mut by_hour: BTreeMap<i64, (u64, u64)> = BTreeMap::new();
+    for r in rollups {
+        let wanted: BTreeSet<usize> = r
+            .resources
+            .iter()
+            .enumerate()
+            .filter(|(_, (suffix, _))| {
+                record::resource_metric(&format!("label.role.{suffix}"))
+                    .is_some_and(|(k, _)| matches!(k, ResourceKind::Mem | ResourceKind::Commit))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for b in &r.buckets {
+            let on =
+                b.on.iter()
+                    .filter(|(i, _)| wanted.contains(i))
+                    .fold(0u64, |a, (_, n)| a.saturating_add(u64::from(*n)));
+            let stress = on.saturating_add(bucket_tag(b, Tag::ThermalLimit));
+            let power = bucket_power(r, b);
+            if stress > 0 || power > 0 {
+                let hour = r.bucket_start(b).micros().div_euclid(HOUR_US);
+                let e = by_hour.entry(hour).or_default();
+                *e = (e.0.saturating_add(stress), e.1.saturating_add(power));
+            }
+        }
+    }
+    let mut hours: Vec<(i64, (u64, u64))> = by_hour.into_iter().collect();
+    let all = hours.len();
+    hours.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    hours.truncate(MAX_SCAN_HOURS);
+    let hours = hours
+        .into_iter()
+        .map(|(h, _)| h.saturating_mul(HOUR_US))
+        .collect();
+    (hours, all)
+}
+
+/// What H1-04's scan covered, for the Inputs paragraph.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct ScanRead {
+    /// Hours with MEM ON, COMMIT ON, `thermal_limit` or power-limit seconds, and those read ([`MAX_SCAN_HOURS`]).
+    pub hours: usize,
+    pub read: usize,
+    /// Hours whose labels or process rows did not read (left out), and the first error.
+    pub unreadable: usize,
+    pub error: Option<String>,
+    /// The first error of the clock reads of X.cooling's measured clocks (COOLING-REF); the hours still count.
+    pub clock_error: Option<String>,
+    /// N3C-F03 (BC-1400): `thermal_limit` seconds without a stress tool in which a measured power or current limit
+    /// held (`workload_rules::MEASURED_POWER_LIMITS`): left out of the lost clock speed, whatever the reference (the
+    /// learned cool-start clock included).
+    pub power_held: u64,
+    /// N3A-F07 (BC-1600): the thermal-limit seconds with lost clock speed of the hours not read that a measured power or
+    /// current limit may explain, from the minute buckets (`CrossDay::thermal_power_unread`), taken off the lost clock
+    /// speed.
+    pub power_bound: u64,
+}
+
+/// One cross-workload day being counted.
+fn cross_day(w: Workload, day: Date) -> CrossDay {
+    CrossDay {
+        workload: w,
+        day,
+        stress_seconds: 0,
+        stress_mem_on: 0,
+        stress_commit_on: 0,
+        stress_cpu_on: 0,
+        stress_thermal: 0,
+        stress_power: [0; 4],
+        thermal_read: 0,
+        thermal_deficit: 0,
+        power_read: 0,
+        power_unread: 0,
+        thermal_power_unread: 0,
+        probable_read: 0,
+        probable_temp: 0,
+    }
+}
+
+/// H1-04 (BC-990): per UTC day and workload, the seconds in which a known stress tool ran in the process rows
+/// (`perfy_analyze::workload::is_stress_tool`, as D4 reads them) and the `thermal_limit` seconds, read from the
+/// hours of [`scan_hours`] (process rows through the shared stress-tool hours, [`crate::advice_cmd::StressHours`]);
+/// and the stress tools seen. A read error leaves the hour out and is counted: the scan is an optional input, never a
+/// reason to lose the advice; an interrupted read ends the evaluation (BOUND, BC-975).
+///
+/// ADVICE-PARTS (BC-1111): the labels are read once per 4 h block for the scanned hours it holds (from the first to
+/// the last of them), not once per hour: each one-hour read decoded the whole block (4 h, or the compacted day) of
+/// every label series again. At most 4 h of labels are held at once.
+///
+/// COOLING-REF (DEC-152): with the labels, the block's package actual frequency and package temperatures are read;
+/// each labelled second gets the episode reference clock the classifier used: the one stored with the labels
+/// (`label.clock.reference`, N3C-F01), and for labels written before that series existed the one rebuilt from the
+/// stored CPU_ALL score (`tags::EpisodeClock`, from [`COOLING_PREROLL_US`] before the block's first hour, so that an
+/// all-core run that began shortly before it has its first seconds). The `thermal_limit` seconds with
+/// `clock_deficit` and without a stress tool give the medians of [`CoolingClocks`]. A clock read error leaves the
+/// clocks out, not the hour. N3V-F05: `tjmax_known` says that the CPU facts table gives the processor's TjMax; else
+/// the stored temperature limits of each block are read too.
+fn cross_scan(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    rollups: &[LabelRollup],
+    shared: &crate::advice_cmd::StressHours,
+    (learned, tjmax_known): (Option<f64>, bool),
+) -> Result<CrossScan, String> {
+    let mut count = CrossCount {
+        learned,
+        tjmax_known,
+        ..CrossCount::default()
+    };
+    let clock_ids = ClockSeries::of(entries);
+    let since = reference_since(entries);
+    let (hours, all) = scan_hours(rollups);
+    let mut read = ScanRead {
+        hours: all,
+        ..ScanRead::default()
+    };
+    // The hours (index, UTC) whose labels and process rows were read.
+    let mut read_hours: BTreeSet<i64> = BTreeSet::new();
+    let mut by_block: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for start in hours {
+        by_block
+            .entry(start.div_euclid(SCAN_BLOCK_US))
+            .or_default()
+            .push(start);
+    }
+    for mut starts in by_block.into_values() {
+        crate::advice_cmd::checkpoint()?;
+        starts.sort_unstable();
+        let (Some(&first), Some(&last)) = (starts.first(), starts.last()) else {
+            continue;
+        };
+        // N3C-F15: labels that carry the stored reference need no preroll.
+        let preroll = if since.is_some_and(|s| s <= first) {
+            0
+        } else {
+            COOLING_PREROLL_US
+        };
+        let from = Timestamp::from_micros(first.saturating_sub(preroll));
+        let to = Timestamp::from_micros(last.saturating_add(HOUR_US));
+        let labels =
+            match crate::advice_cmd::optional(crate::timeline::stored_in(view, entries, from, to))?
+            {
+                Ok(labels) => labels,
+                Err(e) => {
+                    read.read += starts.len();
+                    read.unreadable += starts.len();
+                    read.error.get_or_insert(e);
+                    continue;
+                }
+            };
+        // A clock read error leaves the block without clocks (the stored tags count; N3A-F03: its inferred
+        // power-limit seconds say nothing about the temperature).
+        count.clocks = match crate::advice_cmd::optional(clock_ids.read(view, from, to))? {
+            Ok(clocks) => {
+                let references = episode_references(&labels, &clocks, since);
+                Some((clocks, references))
+            }
+            Err(e) => {
+                read.clock_error.get_or_insert(e);
+                None
+            }
+        };
+        // N3V-F05: without a TjMax, a second's temperature counts only with a stored limit; a read error leaves
+        // none (the inferred limit is then worded as a power or a temperature limit).
+        count.limits = if tjmax_known || count.clocks.is_none() {
+            BTreeSet::new()
+        } else {
+            match crate::advice_cmd::optional(clock_ids.limit_seconds(view, from, to))? {
+                Ok(limits) => limits,
+                Err(e) => {
+                    read.clock_error.get_or_insert(e);
+                    BTreeSet::new()
+                }
+            }
+        };
+        for start in starts {
+            read.read += 1;
+            let stress =
+                match crate::advice_cmd::optional(shared.get(view, start.div_euclid(HOUR_US)))? {
+                    Ok(s) => s,
+                    Err(e) => {
+                        read.unreadable += 1;
+                        read.error.get_or_insert(e);
+                        continue;
+                    }
+                };
+            let end = start.saturating_add(HOUR_US);
+            let lo = labels.partition_point(|l| l.t.micros() < start);
+            let hi = labels.partition_point(|l| l.t.micros() < end);
+            count.hour(labels.get(lo..hi).unwrap_or_default(), &stress);
+            read_hours.insert(start.div_euclid(HOUR_US));
+        }
+    }
+    // N3A-F01, N3A-F07: the hours not read (beyond the bound, or unreadable) count their power-limit seconds, and the
+    // lost-clock seconds a measured limit may explain, from their minute buckets.
+    read.power_bound = unread_buckets(rollups, &read_hours, &mut count.out);
+    let cooling = count.cooling.summary();
+    read.power_held = count.power_held;
+    Ok((
+        count.out.into_values().collect(),
+        count.tools.into_iter().collect(),
+        read,
+        cooling,
+    ))
+}
+
+/// For the hours the scan did not read, from their minute buckets, shared among a bucket's workloads as [`days`]
+/// shares its tags and added to the cross day of each workload (a day without a scanned hour gets a row of its own):
+/// X.power's seconds at a power limit ([`bucket_power`], a lower bound of the union; N3A-F01), and X.cooling's
+/// thermal seconds with lost clock speed that a measured power or current limit may explain ([`bucket_thermal_power`];
+/// N3A-F07). Returns the latter's total, for the Inputs paragraph.
+fn unread_buckets(
+    rollups: &[LabelRollup],
+    read_hours: &BTreeSet<i64>,
+    out: &mut BTreeMap<(Date, u8), CrossDay>,
+) -> u64 {
+    let mut acc: BTreeMap<(Date, u8), (f64, f64)> = BTreeMap::new();
+    for r in rollups {
+        let day = Date::of(r.day);
+        for b in &r.buckets {
+            if read_hours.contains(&r.bucket_start(b).micros().div_euclid(HOUR_US)) {
+                continue;
+            }
+            let power = bucket_power(r, b);
+            let thermal_power = bucket_thermal_power(b);
+            if power == 0 && thermal_power == 0 {
+                continue;
+            }
+            let per_w = active_seconds(b);
+            let total: u64 = per_w.values().sum();
+            for (w, n) in per_w {
+                let part = tag_share(n, total, b);
+                let e = acc.entry((day, w)).or_default();
+                e.0 += power as f64 * part;
+                e.1 += thermal_power as f64 * part;
+            }
+        }
+    }
+    let mut thermal_power_total = 0u64;
+    for ((day, code), (p, tp)) in acc {
+        let Some(w) = Workload::from_code(code) else {
+            continue;
+        };
+        let (p, tp) = (p.round() as u64, tp.round() as u64);
+        if p > 0 || tp > 0 {
+            let c = out.entry((day, code)).or_insert_with(|| cross_day(w, day));
+            c.power_unread = c.power_unread.saturating_add(p);
+            c.thermal_power_unread = c.thermal_power_unread.saturating_add(tp);
+            thermal_power_total = thermal_power_total.saturating_add(tp);
+        }
+    }
+    thermal_power_total
+}
+
+/// N3A-F07 (BC-1600): a bucket's `thermal_limit` seconds with `clock_deficit` that a measured power or current limit
+/// may explain: the smallest of its thermal-limit, clock-deficit and largest single-limit seconds. The largest limit
+/// is a lower bound of their union (a second at PPT and EDC counts once), and the result never exceeds the bucket's
+/// lost-clock seconds (power-limit seconds outside them, or in another bucket, take nothing off).
+fn bucket_thermal_power(b: &LabelBucket) -> u64 {
+    let largest = perfy_analyze::advice::workload_rules::MEASURED_POWER_LIMITS
+        .iter()
+        .map(|t| bucket_tag(b, *t))
+        .max()
+        .unwrap_or(0);
+    bucket_tag(b, Tag::ThermalLimit)
+        .min(bucket_tag(b, Tag::ClockDeficit))
+        .min(largest)
+}
+
+/// What [`cross_scan`] gives: the cross days, the stress tools seen, what it read, and X.cooling's clocks.
+type CrossScan = (Vec<CrossDay>, Vec<String>, ScanRead, Option<CoolingClocks>);
+
+/// The labels of a read covering the scanned hours of one 4 h block (ADVICE-PARTS).
+const SCAN_BLOCK_US: i64 = 4 * HOUR_US;
+
+/// COOLING-REF: the clocks are read from this long before a block's first scanned hour (15 min), so that the first
+/// seconds of an all-core run that began then are known; a run that began earlier has no reference.
+const COOLING_PREROLL_US: i64 = 15 * 60 * 1_000_000;
+
+/// The package clock and temperature series the cross scan reads (COOLING-REF, DEC-152).
+#[derive(Debug, Default)]
+struct ClockSeries {
+    freq: Vec<perfy_model::identity::SeriesId>,
+    temp: Vec<perfy_model::identity::SeriesId>,
+    /// N3V-F05: the temperature limits the plateau rule compares the temperature with: Intel's `cpu.temp.limit`
+    /// (broker) and the Ryzen Master SDK's cHTC limit `cpu.htc.limit`.
+    limit: Vec<perfy_model::identity::SeriesId>,
+}
+
+/// Per UTC second: the package actual frequency (MHz) and the highest package temperature read (°C).
+type Clocks = BTreeMap<i64, (Option<f64>, Option<f64>)>;
+
+impl ClockSeries {
+    /// `cpu.freq.actual` of package 0, and its temperatures: Tctl (Ryzen Master SDK or PawnIO) and Intel's
+    /// `cpu.temp.package`, and their limits.
+    fn of(entries: &[SeriesEntry]) -> ClockSeries {
+        let pkg = |e: &SeriesEntry| e.entity == "cpu/pkg0";
+        let ids = |metrics: &[&str]| {
+            entries
+                .iter()
+                .filter(|e| pkg(e) && metrics.contains(&e.metric.as_str()))
+                .map(|e| e.id)
+                .collect()
+        };
+        ClockSeries {
+            freq: ids(&["cpu.freq.actual"]),
+            temp: ids(&["cpu.tctl", "cpu.temp.package"]),
+            limit: ids(&["cpu.temp.limit", "cpu.htc.limit"]),
+        }
+    }
+
+    /// N3V-F05: the seconds of `[from, to)` with a temperature limit in the plausible range, as the plateau rule
+    /// takes it (`signals::temperature_limit_c`).
+    fn limit_seconds(
+        &self,
+        view: &StoreView,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<BTreeSet<i64>, String> {
+        let mut out = BTreeSet::new();
+        for id in &self.limit {
+            for p in view
+                .read_series(*id, from, to)
+                .map_err(ctx("temperature limits"))?
+                .points
+            {
+                if temperature_limit_c(p.usable()).is_some() {
+                    out.insert(p.ts.micros().div_euclid(1_000_000));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The usable values of `[from, to)` by second; a value outside a physical range (a clock outside
+    /// `signals::clock_mhz`, as the classifier reads it, N3C-F05; a temperature outside −40 to 200 °C) or not finite
+    /// is no reading.
+    fn read(&self, view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Clocks, String> {
+        self.read_kept(view, from, to, true, |_| true)
+    }
+
+    /// [`ClockSeries::read`], keeping only the seconds `keep` accepts (N3C-F11), and the frequency only with `freq`.
+    fn read_kept(
+        &self,
+        view: &StoreView,
+        from: Timestamp,
+        to: Timestamp,
+        freq: bool,
+        keep: impl Fn(i64) -> bool,
+    ) -> Result<Clocks, String> {
+        let mut out = Clocks::new();
+        let none = Vec::new();
+        let freq_ids = if freq { &self.freq } else { &none };
+        for (ids, is_freq) in [(freq_ids, true), (&self.temp, false)] {
+            for id in ids {
+                for p in view
+                    .read_series(*id, from, to)
+                    .map_err(ctx("clocks"))?
+                    .points
+                {
+                    let second = p.ts.micros().div_euclid(1_000_000);
+                    if !keep(second) {
+                        continue;
+                    }
+                    let Some(v) = p.usable().filter(|v| v.is_finite()) else {
+                        continue;
+                    };
+                    let e = out.entry(second).or_default();
+                    if is_freq {
+                        if let Some(mhz) = perfy_analyze::signals::clock_mhz(Some(v / 1e6)) {
+                            e.0 = Some(mhz);
+                        }
+                    } else if (-40.0..=200.0).contains(&v) {
+                        e.1 = Some(e.1.map_or(v, |t: f64| t.max(v)));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The first tick (µs) from which the labels carry the stored reference clock (`label.clock.reference`, N3C-F01):
+/// its series' first stored value; `None` without the series (labels of older builds only).
+fn reference_since(entries: &[SeriesEntry]) -> Option<i64> {
+    entries
+        .iter()
+        .filter(|e| {
+            e.group == perfy_collect::groups::LABEL_GROUP.id
+                && e.metric == record::REFERENCE_METRIC
+                && e.entity == "cpu/pkg0"
+        })
+        .filter_map(|e| e.first_ts.map(|t| t.micros()))
+        .min()
+}
+
+/// The episode reference clock of each labelled second, as the classifier used it: from `since` on the one stored
+/// with the labels (N3C-F01); before it (labels of older builds) rebuilt with `tags::EpisodeClock` over the stored
+/// CPU_ALL score (an episode is a run of ACTIVE seconds with S̃ ≥ .6; a missing second or an IDLE second ends it).
+fn episode_references(
+    labels: &[record::StoredLabel],
+    clocks: &Clocks,
+    since: Option<i64>,
+) -> BTreeMap<i64, f64> {
+    let mut out = BTreeMap::new();
+    let mut clock = perfy_analyze::tags::EpisodeClock::default();
+    let mut previous: Option<i64> = None;
+    for l in labels {
+        let second = l.t.micros().div_euclid(1_000_000);
+        if since.is_some_and(|s| l.t.micros() >= s) {
+            if let Some(r) = l.reference_mhz {
+                out.insert(second, r);
+            }
+            continue;
+        }
+        if previous.is_some_and(|p| p.saturating_add(1) != second) {
+            clock = perfy_analyze::tags::EpisodeClock::default();
+        }
+        previous = Some(second);
+        let active = l.state.is_some_and(|s| s != State::Idle);
+        let gate = active
+            && l.resources.iter().any(|r| {
+                r.kind == ResourceKind::CpuAll
+                    && r.score.is_some_and(|s| s >= perfy_analyze::score::ONSET)
+            });
+        clock.observe(gate, clocks.get(&second).and_then(|c| c.0));
+        if let Some(r) = clock.reference_mhz() {
+            out.insert(second, r);
+        }
+    }
+    out
+}
+
+/// The clocks of the counted `thermal_limit` seconds with `clock_deficit` (COOLING-REF).
+#[derive(Default)]
+struct CoolingCount {
+    clock: Vec<f64>,
+    reference: Vec<f64>,
+    temp: Vec<f64>,
+}
+
+/// The median of `v` (the mean of the two middle values for an even count, as `tags::EpisodeClock`).
+fn cooling_median(v: &mut [f64]) -> Option<f64> {
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    let mid = n / 2;
+    match n {
+        0 => None,
+        _ if n % 2 == 1 => v.get(mid).copied(),
+        _ => Some((v.get(mid - 1)? + v.get(mid)?) / 2.0),
+    }
+}
+
+impl CoolingCount {
+    fn summary(mut self) -> Option<CoolingClocks> {
+        Some(CoolingClocks {
+            seconds: self.clock.len() as u64,
+            clock_mhz: cooling_median(&mut self.clock)?,
+            reference_mhz: cooling_median(&mut self.reference)?,
+            temp_c: cooling_median(&mut self.temp),
+            learned: None,
+        })
+    }
+}
+
+/// DEC-152: the cool-start clock reads at most this many all-core runs, the most recent first.
+pub(crate) const COOL_STARTS_MAX: usize = 100;
+/// A cool start: the run's first temperature reading at least this far below the temperature limit [P].
+pub(crate) const COOL_START_MARGIN_C: f64 = 15.0;
+/// The cool-start clock needs this many cool starts.
+pub(crate) const COOL_STARTS_MIN: usize = 5;
+/// The first seconds of a run whose median clock is its start clock (as `tags::EpisodeClock`).
+const START_US: i64 = 10 * 1_000_000;
+
+/// What the cool-start clock read, for the Inputs paragraph.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct CoolRead {
+    /// The window's start (30 days, or the last CPU or BIOS change), and whether a change set it.
+    pub since: Option<Timestamp>,
+    pub after_change: bool,
+    /// All-core runs in the window, those read, and among them the cool starts with a start clock.
+    pub runs: usize,
+    pub read: usize,
+    pub cool: usize,
+    pub learned: Option<f64>,
+    pub error: Option<String>,
+}
+
+/// One all-core run's start: the median clock of its first 10 s (MHz, from at least 5 sane readings), its first
+/// temperature reading and the temperature limit read in those seconds (°C).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct RunStart {
+    pub clock_mhz: Option<f64>,
+    pub temp_c: Option<f64>,
+    pub limit_c: Option<f64>,
+}
+
+/// The learned clock of `starts` (DEC-152): the 90th percentile of the start clocks of the runs whose first
+/// temperature is at least [`COOL_START_MARGIN_C`] below their limit (`limit_c`, else `tjmax_c`); `None` with fewer than
+/// [`COOL_STARTS_MIN`] such runs. Returns it with the count of cool starts.
+pub(crate) fn learned_clock(starts: &[RunStart], tjmax_c: Option<f64>) -> (Option<f64>, usize) {
+    let mut clocks: Vec<f64> = starts
+        .iter()
+        .filter(|s| {
+            // N3C-F04: a limit outside the plausible range is none, so the next source counts.
+            let limit = temperature_limit_c(s.limit_c).or(temperature_limit_c(tjmax_c));
+            matches!((s.temp_c, limit), (Some(t), Some(l)) if t <= l - COOL_START_MARGIN_C)
+        })
+        .filter_map(|s| clock_mhz(s.clock_mhz))
+        .collect();
+    let n = clocks.len();
+    if n < COOL_STARTS_MIN {
+        return (None, n);
+    }
+    clocks.sort_by(f64::total_cmp);
+    let idx = ((n as f64 - 1.0) * 0.9).round() as usize;
+    (clocks.get(idx.min(n - 1)).copied(), n)
+}
+
+/// Whether an inventory change of `key` is a CPU or BIOS change, which restarts the cool-start window (DEC-152).
+pub(crate) fn is_cpu_or_bios_change(key: &str) -> bool {
+    key.starts_with("bios.")
+        || matches!(
+            key,
+            "cpu.name"
+                | "cpu.vendor"
+                | "cpu.family"
+                | "cpu.model"
+                | "cpu.stepping"
+                | "cpu.microcode"
+        )
+}
+
+/// N3C-F01: the classifier's run that begins with a stored CPU_ALL episode is looked for from this many seconds
+/// before the episode's start to this many after it (the S̃ ≥ .6 run begins a few seconds after the raw-score run
+/// of the episode; its reference is stored from its 11th second).
+const RUN_BEFORE_S: i64 = 15;
+const RUN_AFTER_S: i64 = 70;
+
+/// N3C-F11: the seconds of `windows` (sorted `[start, end)` ranges, merged) that contain `s`.
+fn in_windows(windows: &[(i64, i64)], s: i64) -> bool {
+    let i = windows.partition_point(|(a, _)| *a <= s);
+    i > 0 && windows.get(i - 1).is_some_and(|(_, b)| s < *b)
+}
+
+/// The TjMax of the CPU facts table for the stored inventory's processor (`inv.cpu.tjmax_c`, the limit the tag rules
+/// take without a limit series), °C; `None` for a processor outside the table.
+fn table_tjmax(view: &StoreView) -> Result<Option<f64>, String> {
+    Ok(view
+        .latest_inventory()
+        .map_err(ctx("inventory"))?
+        .and_then(|s| {
+            s.items()
+                .iter()
+                .find(|i| i.key == "cpu.name")
+                .map(|i| i.value.clone())
+        })
+        .and_then(|name| perfy_analyze::advice::cpus::find(&name))
+        .and_then(|m| m.spec.tjmax_c)
+        .map(f64::from))
+}
+
+/// The cool-start clock of X.cooling (DEC-152) over `[from, now]`, from after the last CPU or BIOS change event:
+/// the starts of the most recent [`COOL_STARTS_MAX`] CPU_ALL episodes, read one UTC day at a time (with the
+/// interrupt check per day). A run's start clock is the reference clock the classifier stored with its labels
+/// (`label.clock.reference`, N3C-F01: the median of the S̃ ≥ .6 run's first 10 s), with the first package
+/// temperature and the temperature limit of those 10 s; for runs before that series existed, the median package
+/// actual frequency of the episode's first 10 s. Only the seconds around each start are kept while reading
+/// (N3C-F11). The limit is the stored cHTC (`cpu.htc.limit`) or Intel limit (`cpu.temp.limit`), else the model's
+/// TjMax of the CPU facts table, each only in the plausible range of `signals::temperature_limit_c` (N3C-F04: a
+/// 200 °C limit made every run a cool start).
+fn cool_start_clock(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    episodes: &[EpisodeSummary],
+    from: Timestamp,
+    now: Timestamp,
+) -> Result<(Option<LearnedClock>, CoolRead), String> {
+    let mut read = CoolRead::default();
+    let change = view
+        .events(from, now)
+        .map_err(ctx("events"))?
+        .into_iter()
+        .filter_map(|e| match e {
+            perfy_store::event::Event::InventoryChange { ts, key, .. }
+                if is_cpu_or_bios_change(&key) =>
+            {
+                Some(ts)
+            }
+            _ => None,
+        })
+        .max();
+    let since = change.map_or(from, |c| {
+        Timestamp::from_micros(c.micros().max(from.micros()))
+    });
+    read.since = Some(since);
+    read.after_change = change.is_some_and(|c| c.micros() >= from.micros());
+    let tjmax = table_tjmax(view)?;
+    let mut runs: Vec<Timestamp> = episodes
+        .iter()
+        .filter(|e| e.resource.kind == ResourceKind::CpuAll && e.start.micros() >= since.micros())
+        .map(|e| e.start)
+        .collect();
+    read.runs = runs.len();
+    runs.sort_by_key(|t| std::cmp::Reverse(t.micros()));
+    runs.truncate(COOL_STARTS_MAX);
+    let ids = ClockSeries::of(entries);
+    let limits: Vec<perfy_model::identity::SeriesId> = entries
+        .iter()
+        .filter(|e| {
+            e.entity == "cpu/pkg0"
+                && matches!(e.metric.as_str(), "cpu.htc.limit" | "cpu.temp.limit")
+        })
+        .map(|e| e.id)
+        .collect();
+    let stored_from = reference_since(entries);
+    let reference_ids: Vec<perfy_model::identity::SeriesId> = entries
+        .iter()
+        .filter(|e| {
+            e.group == perfy_collect::groups::LABEL_GROUP.id
+                && e.metric == record::REFERENCE_METRIC
+                && e.entity == "cpu/pkg0"
+        })
+        .map(|e| e.id)
+        .collect();
+    let mut by_day: BTreeMap<i64, Vec<Timestamp>> = BTreeMap::new();
+    for t in runs {
+        by_day
+            .entry(t.micros().div_euclid(DAY_US))
+            .or_default()
+            .push(t);
+    }
+    let first_seconds = perfy_analyze::tags::EPISODE_REFERENCE_SECONDS;
+    let mut starts = Vec::new();
+    for day in by_day.into_values() {
+        crate::advice_cmd::checkpoint()?;
+        // The seconds kept: around each start, merged (N3C-F11).
+        let mut windows: Vec<(i64, i64)> = day
+            .iter()
+            .map(|t| {
+                let s0 = t.micros().div_euclid(1_000_000);
+                (
+                    s0.saturating_sub(RUN_BEFORE_S + 1),
+                    s0.saturating_add(RUN_AFTER_S),
+                )
+            })
+            .collect();
+        windows.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(windows.len());
+        for (a, b) in windows {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        let (Some(&(lo, _)), Some(&(_, hi))) = (merged.first(), merged.last()) else {
+            continue;
+        };
+        let lo = Timestamp::from_micros(lo.saturating_mul(1_000_000));
+        let hi = Timestamp::from_micros(hi.saturating_mul(1_000_000));
+        let keep = |s: i64| in_windows(&merged, s);
+        let mut references: BTreeMap<i64, f64> = BTreeMap::new();
+        for id in &reference_ids {
+            for p in view
+                .read_series(*id, lo, hi)
+                .map_err(ctx("reference clock"))?
+                .points
+            {
+                let s = p.ts.micros().div_euclid(1_000_000);
+                if let Some(mhz) = clock_mhz(p.usable().map(|hz| hz / 1e6)).filter(|_| keep(s)) {
+                    references.insert(s, mhz);
+                }
+            }
+        }
+        // The frequency only for runs of labels written before the stored reference.
+        let fallback = day
+            .iter()
+            .any(|t| stored_from.is_none_or(|f| t.micros() < f));
+        let clocks = ids.read_kept(view, lo, hi, fallback, keep)?;
+        let mut limit_at: BTreeMap<i64, f64> = BTreeMap::new();
+        for id in &limits {
+            for p in view.read_series(*id, lo, hi).map_err(ctx("limits"))?.points {
+                let s = p.ts.micros().div_euclid(1_000_000);
+                if let Some(v) = temperature_limit_c(p.usable()).filter(|_| keep(s)) {
+                    limit_at.insert(s, v);
+                }
+            }
+        }
+        for start in day {
+            read.read += 1;
+            let s0 = start.micros().div_euclid(1_000_000);
+            // The classifier's run: its reference first stored at its 11th second, not continuing an earlier run.
+            let run = references
+                .range(s0.saturating_sub(RUN_BEFORE_S)..s0.saturating_add(RUN_AFTER_S))
+                .find(|(s, _)| !references.contains_key(&s.saturating_sub(1)))
+                .map(|(s, r)| (*s, *r));
+            let (window, clock_mhz) = match run {
+                Some((s, r)) => (s.saturating_sub(i64::from(first_seconds))..s, Some(r)),
+                None if stored_from.is_some_and(|f| start.micros() >= f) => {
+                    (s0..s0.saturating_add(START_US / 1_000_000), None)
+                }
+                None => {
+                    let window = s0..s0.saturating_add(START_US / 1_000_000);
+                    let mut freq: Vec<f64> = clocks
+                        .range(window.clone())
+                        .filter_map(|(_, c)| c.0)
+                        .collect();
+                    let clock = (freq.len() >= perfy_analyze::tags::EPISODE_REFERENCE_MIN_SAMPLES)
+                        .then(|| cooling_median(&mut freq))
+                        .flatten();
+                    (window, clock)
+                }
+            };
+            starts.push(RunStart {
+                clock_mhz,
+                temp_c: clocks.range(window.clone()).find_map(|(_, c)| c.1),
+                limit_c: limit_at.range(window).map(|(_, l)| *l).next(),
+            });
+        }
+    }
+    let (mhz, cool) = learned_clock(&starts, tjmax);
+    read.cool = cool;
+    read.learned = mhz;
+    let days = u32::try_from(
+        now.micros()
+            .saturating_sub(since.micros())
+            .div_euclid(DAY_US),
+    )
+    .unwrap_or(u32::MAX)
+    .max(1);
+    Ok((
+        mhz.map(|mhz| LearnedClock {
+            mhz,
+            starts: u32::try_from(cool).unwrap_or(u32::MAX),
+            days,
+        }),
+        read,
+    ))
+}
+
+/// [`cross_scan`]'s counts: per UTC day and workload, and the stress tools seen.
+#[derive(Default)]
+struct CrossCount {
+    out: BTreeMap<(Date, u8), CrossDay>,
+    tools: BTreeSet<String>,
+    /// The current block's clocks and episode references (COOLING-REF).
+    clocks: Option<(Clocks, BTreeMap<i64, f64>)>,
+    cooling: CoolingCount,
+    /// The learned cool-start clock, MHz (DEC-152).
+    learned: Option<f64>,
+    /// N3C-F03: `thermal_limit` seconds at a measured power or current limit, left out of the deficit.
+    power_held: u64,
+    /// N3V-F05: the CPU facts table gives the processor's TjMax, the limit the plateau rule takes without a limit
+    /// series.
+    tjmax_known: bool,
+    /// N3V-F05: the current block's seconds with a stored temperature limit ([`ClockSeries::limit_seconds`]).
+    limits: BTreeSet<i64>,
+}
+
+impl CrossCount {
+    /// Counts the labels of one scanned hour with its stress-tool seconds.
+    fn hour(&mut self, labels: &[record::StoredLabel], stress: &crate::advice_cmd::HourRows) {
+        let thermal_bit = Tag::ThermalLimit;
+        for l in labels {
+            let (Some(state), Some(w)) = (l.state, l.workload) else {
+                continue;
+            };
+            if state == State::Idle {
+                continue;
+            }
+            let day = Date::of(l.t);
+            let c = self
+                .out
+                .entry((day, w.code()))
+                .or_insert_with(|| cross_day(w, day));
+            let thermal = l.tags.contains(thermal_bit);
+            c.thermal_read += u64::from(thermal);
+            let stressed = stress.get(&l.t.micros().div_euclid(1_000_000));
+            if stressed.is_none() {
+                // N3A-F01 (BC-1600): a second at one or more of X.power's limits counts once; N3A-F02 (BC-990):
+                // a stress second does not count.
+                c.power_read += u64::from(POWER_TAGS.iter().any(|t| l.tags.contains(*t)));
+                // N3A-F03 (BC-1610): whether the plateau rule had a temperature for its inferred limit; N3V-F05:
+                // and the limit to compare it with (a stored limit, or the facts table's TjMax), as the rule
+                // needs both to tell a temperature limit apart.
+                if l.tags.contains(Tag::ProbablePowerLimit)
+                    && let Some((clocks, _)) = &self.clocks
+                {
+                    let second = l.t.micros().div_euclid(1_000_000);
+                    let temperature = clocks.get(&second).is_some_and(|(_, temp)| temp.is_some());
+                    let limit = self.tjmax_known || self.limits.contains(&second);
+                    c.probable_read += 1;
+                    c.probable_temp += u64::from(temperature && limit);
+                }
+            }
+            match stressed {
+                Some(tool) => {
+                    if self.tools.len() < MAX_STRESS_TOOLS {
+                        self.tools.insert(tool.image.clone());
+                    }
+                    let on = |k: ResourceKind| u64::from(l.on().any(|r| r.kind == k));
+                    c.stress_seconds += 1;
+                    c.stress_mem_on += on(ResourceKind::Mem);
+                    c.stress_commit_on += on(ResourceKind::Commit);
+                    c.stress_cpu_on += on(ResourceKind::CpuAll);
+                    c.stress_thermal += u64::from(thermal);
+                    // N3A-F02: X.power's tags of the stress second, so that its counts lose them.
+                    for (n, t) in c.stress_power.iter_mut().zip(POWER_TAGS) {
+                        *n += u64::from(l.tags.contains(t));
+                    }
+                }
+                None if thermal
+                    && perfy_analyze::advice::workload_rules::MEASURED_POWER_LIMITS
+                        .iter()
+                        .any(|t| l.tags.contains(*t)) =>
+                {
+                    // N3C-F03: the power or current limit set the clock in this second, not the cooler.
+                    self.power_held += 1;
+                }
+                None => {
+                    // DEC-152: with the second's clock and episode reference, the deficit is counted against
+                    // max(the reference, the learned cool-start clock); without them the stored tag counts.
+                    let second = l.t.micros().div_euclid(1_000_000);
+                    let measured = self.clocks.as_ref().and_then(|(clocks, references)| {
+                        let at = clocks.get(&second).copied().unwrap_or((None, None));
+                        Some((at.0?, *references.get(&second)?, at.1))
+                    });
+                    let deficit = match measured {
+                        Some((mhz, own, temp)) if thermal => {
+                            let reference = self.learned.map_or(own, |l| own.max(l));
+                            let low = mhz < perfy_analyze::tags::CLOCK_DEFICIT_RATIO * reference;
+                            if low {
+                                self.cooling.clock.push(mhz);
+                                self.cooling.reference.push(own);
+                                self.cooling.temp.extend(temp);
+                            }
+                            low
+                        }
+                        _ => thermal && l.tags.contains(Tag::ClockDeficit),
+                    };
+                    c.thermal_deficit += u64::from(deficit);
+                }
+            }
+        }
+    }
+}
+
+/// Minutes of a UTC day.
+const DAY_MINUTES: u32 = 1440;
+/// A day needs this many minutes of memory data to give a daily peak, unless no day has that many (as D4).
+const DAY_MIN_MINUTES: usize = 60;
+
+/// Whether a stress tool ran in a minute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MinuteStress {
+    Tool,
+    None,
+    /// The minute's hour was not read ([`crate::advice_cmd::STRESS_HOURS_MAX`] other hours were).
+    NotChecked,
+    /// The process rows of the minute's hour did not read: unknown, never "no stress tool".
+    Unreadable,
+}
+
+/// What the stress-minute check of [`memory_need`] covered, for the Inputs paragraph.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct MinutesRead {
+    /// Hours of process rows read.
+    pub hours: usize,
+    /// Peak-candidate minutes whose hour was not read, or did not read (and the first error).
+    pub not_checked: u64,
+    pub unreadable: u64,
+    pub error: Option<String>,
+}
+
+/// The minutes (µs of their start) in which a stress tool ran, from the shared stress-tool hours
+/// ([`crate::advice_cmd::StressHours`]), only for the hours a peak candidate falls in and at most
+/// [`crate::advice_cmd::STRESS_HOURS_MAX`] of them (BOUND, BC-975, as D4).
+struct StressMinutes<'a> {
+    view: &'a StoreView,
+    shared: &'a crate::advice_cmd::StressHours,
+    /// Per UTC hour: the minutes with a stress tool, or `None` when the hour did not read.
+    hours: BTreeMap<i64, Option<BTreeSet<i64>>>,
+    read: MinutesRead,
+}
+
+impl StressMinutes<'_> {
+    /// Whether a stress tool ran in `minute`; an interrupted read ends the evaluation (`Err`).
+    fn at(&mut self, minute: i64) -> Result<MinuteStress, String> {
+        let hour = minute.div_euclid(HOUR_US);
+        if !self.hours.contains_key(&hour) {
+            if self.hours.len() >= crate::advice_cmd::STRESS_HOURS_MAX {
+                self.read.not_checked += 1;
+                return Ok(MinuteStress::NotChecked);
+            }
+            let minutes = match crate::advice_cmd::optional(self.shared.get(self.view, hour))? {
+                Ok(rows) => Some(
+                    rows.keys()
+                        .map(|s| {
+                            s.saturating_mul(1_000_000)
+                                .div_euclid(60_000_000)
+                                .saturating_mul(60_000_000)
+                        })
+                        .collect(),
+                ),
+                Err(e) => {
+                    self.read.error.get_or_insert(e);
+                    None
+                }
+            };
+            self.hours.insert(hour, minutes);
+            self.read.hours = self.hours.len();
+        }
+        Ok(match self.hours.get(&hour) {
+            Some(Some(m)) if m.contains(&minute) => MinuteStress::Tool,
+            Some(Some(_)) => MinuteStress::None,
+            Some(None) => {
+                self.read.unreadable += 1;
+                MinuteStress::Unreadable
+            }
+            None => MinuteStress::NotChecked,
+        })
+    }
+}
+
+/// H1-01 (BC-991): per UTC day of `[from, to)`, the highest minute of memory use, the larger of `mem.commit` and
+/// in-use memory (`mem.total` − `mem.available`), read as per-minute envelopes; minutes in which a stress tool ran
+/// are skipped (the day's next-highest minute counts). Days with fewer than [`DAY_MIN_MINUTES`] minutes of data are
+/// left out when another day has that many.
+fn memory_need(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    from: Timestamp,
+    to: Timestamp,
+    shared: &crate::advice_cmd::StressHours,
+) -> Result<(Option<Peaks>, MinutesRead), String> {
+    let Some(commit) = find(entries, "mem.commit", "mem") else {
+        return Ok((None, MinutesRead::default()));
+    };
+    let (total, available) = (
+        find(entries, "mem.total", "mem"),
+        find(entries, "mem.available", "mem"),
+    );
+    let minutes = |e: &SeriesEntry, day: i64, pick: fn(&perfy_store::m4::Column) -> f64| {
+        view.query_series(
+            e.id,
+            Timestamp::from_micros(day),
+            Timestamp::from_micros(day.saturating_add(DAY_US)),
+            DAY_MINUTES,
+        )
+        .map_err(ctx("memory"))
+        .map(|r| {
+            r.columns
+                .iter()
+                .filter(|c| pick(c).is_finite())
+                .map(|c| (c.index, pick(c)))
+                .collect::<BTreeMap<u32, f64>>()
+        })
+    };
+    let mut stress = StressMinutes {
+        view,
+        shared,
+        hours: BTreeMap::new(),
+        read: MinutesRead::default(),
+    };
+    let first = from.micros().div_euclid(DAY_US);
+    let last = to.micros().saturating_sub(1).div_euclid(DAY_US);
+    let mut days: Vec<(i64, Vec<(i64, f64)>)> = Vec::new();
+    for d in first..=last {
+        let day = d.saturating_mul(DAY_US);
+        let c = minutes(commit, day, |c| c.max)?;
+        if c.is_empty() {
+            continue;
+        }
+        let t = match total {
+            Some(e) => minutes(e, day, |c| c.max)?,
+            None => BTreeMap::new(),
+        };
+        let a = match available {
+            Some(e) => minutes(e, day, |c| c.min)?,
+            None => BTreeMap::new(),
+        };
+        let mut v: Vec<(i64, f64)> = c
+            .iter()
+            .map(|(i, commit)| {
+                let in_use = t.get(i).zip(a.get(i)).map_or(0.0, |(t, a)| t - a);
+                let start = day.saturating_add(i64::from(*i).saturating_mul(60_000_000));
+                (start, commit.max(in_use))
+            })
+            .filter(|(_, v)| v.is_finite() && *v > 0.0)
+            .collect();
+        v.sort_by(|x, y| y.1.total_cmp(&x.1));
+        days.push((day, v));
+    }
+    let full = days.iter().any(|(_, v)| v.len() >= DAY_MIN_MINUTES);
+    let mut peaks: Vec<(Timestamp, u64)> = Vec::new();
+    for (_, v) in days {
+        if full && v.len() < DAY_MIN_MINUTES {
+            continue;
+        }
+        // The day's highest minute without a stress tool; a minute whose stress tool is unknown is not a candidate.
+        for (t, b) in v {
+            if stress.at(t)? == MinuteStress::None {
+                peaks.push((Timestamp::from_micros(t), b as u64));
+                break;
+            }
+        }
+    }
+    Ok((Peaks::of(&peaks), stress.read))
+}
+
+/// The valid samples of a series over `[from, to)`, by tick.
+fn values(
+    view: &StoreView,
+    e: &SeriesEntry,
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<BTreeMap<i64, f64>, String> {
+    Ok(view
+        .read_series(e.id, from, to)
+        .map_err(ctx("read"))?
+        .points
+        .iter()
+        .filter_map(|p| p.usable().map(|v| (p.ts.micros(), v)))
+        .collect())
+}
+
+fn find<'a>(entries: &'a [SeriesEntry], metric: &str, entity: &str) -> Option<&'a SeriesEntry> {
+    entries
+        .iter()
+        .find(|e| e.metric == metric && e.entity == entity)
+}
+
+/// The median headroom over the CAPPED seconds of each workload, and the same median per UTC day (D25, DEC-135).
+type Headroom = (Vec<(Workload, f64)>, Vec<HeadroomDay>);
+
+/// The upper median, as the headroom has always been reported.
+fn upper_median(mut v: Vec<f64>) -> Option<f64> {
+    v.sort_by(f64::total_cmp);
+    v.get(v.len() / 2).copied()
+}
+
+fn headroom(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<Headroom, String> {
+    let sys = EntityKey::system();
+    let (Some(h), Some(s), Some(w)) = (
+        find(entries, "label.headroom", sys.as_str()),
+        find(entries, "label.state", sys.as_str()),
+        find(entries, "label.workload", sys.as_str()),
+    ) else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let h = values(view, h, from, to)?;
+    if h.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let (s, w) = (values(view, s, from, to)?, values(view, w, from, to)?);
+    let capped = f64::from(State::Capped.code());
+    let mut by: BTreeMap<u8, Vec<f64>> = BTreeMap::new();
+    let mut by_day: BTreeMap<(u8, Date), Vec<f64>> = BTreeMap::new();
+    for (t, v) in h {
+        if s.get(&t) == Some(&capped)
+            && let Some(code) = w
+                .get(&t)
+                .filter(|c| c.fract() == 0.0 && (0.0..=255.0).contains(*c))
+            && v.is_finite()
+        {
+            let code = *code as u8;
+            by.entry(code).or_default().push(v);
+            by_day
+                .entry((code, Date::of(Timestamp::from_micros(t))))
+                .or_default()
+                .push(v);
+        }
+    }
+    let overall = by
+        .into_iter()
+        .filter_map(|(code, v)| Some((Workload::from_code(code)?, upper_median(v)?)))
+        .collect();
+    let days = by_day
+        .into_iter()
+        .filter_map(|((code, day), v)| {
+            let seconds = u64::try_from(v.len()).unwrap_or(u64::MAX);
+            Some(HeadroomDay {
+                workload: Workload::from_code(code)?,
+                day,
+                median: upper_median(v)?,
+                seconds,
+            })
+        })
+        .collect();
+    Ok((overall, days))
+}
+
+/// The series of `metric` on the discrete GPUs (inventory `gpu.N.kind`; every GPU when the inventory names none).
+fn discrete_series<'a>(
+    view: &StoreView,
+    entries: &'a [SeriesEntry],
+    metric: &str,
+) -> Result<Vec<&'a SeriesEntry>, String> {
+    let inventory = view.latest_inventory().map_err(ctx("inventory"))?;
+    let facts = inventory
+        .as_ref()
+        .map(|s| MachineFacts::from_items(s.items()))
+        .unwrap_or_default();
+    let discrete: Vec<&str> = facts
+        .gpus
+        .iter()
+        .filter(|g| g.kind == Some(perfy_analyze::inventory::GpuKind::Discrete))
+        .map(|g| g.device.as_str())
+        .collect();
+    Ok(entries
+        .iter()
+        .filter(|e| e.metric == metric)
+        .filter(|e| {
+            EntityKey::parse(&e.entity)
+                .ok()
+                .and_then(|k| gpu_device(&k))
+                .is_some_and(|d| discrete.is_empty() || discrete.contains(&d.as_str()))
+        })
+        .collect())
+}
+
+/// The highest dedicated VRAM of the discrete GPU during each AI session (H1-03: per session, for a typical peak).
+fn ai_vram_peak(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    sessions: &[SessionSummary],
+) -> Result<Option<Peaks>, String> {
+    let gpus = discrete_series(view, entries, "gpu.vram.dedicated")?;
+    let mut peaks: Vec<(Timestamp, u64)> = Vec::new();
+    for s in sessions.iter().filter(|s| s.workload == Workload::Ai) {
+        let mut peak: Option<f64> = None;
+        for e in &gpus {
+            for v in values(view, e, s.start, s.end)?.into_values() {
+                peak = Some(peak.map_or(v, |p| p.max(v)));
+            }
+        }
+        if let Some(p) = peak.filter(|p| p.is_finite() && *p > 0.0) {
+            peaks.push((s.start, p as u64));
+        }
+    }
+    Ok(Peaks::of(&peaks))
+}
+
+/// The median of `v` (the lower middle value for an even count).
+fn median(mut v: Vec<f64>) -> Option<f64> {
+    v.sort_by(f64::total_cmp);
+    v.get(v.len().checked_sub(1)? / 2).copied()
+}
+
+/// The `gpu.proc.*` series of one GPU entity: per rank, PID, local and non-local bytes.
+struct Holders<'a> {
+    ranks: [(
+        &'a SeriesEntry,
+        Option<&'a SeriesEntry>,
+        Option<&'a SeriesEntry>,
+    ); 2],
+}
+
+fn holders(entries: &[SeriesEntry]) -> Vec<Holders<'_>> {
+    entries
+        .iter()
+        .filter(|e| e.metric == "gpu.proc.first.pid")
+        .filter_map(|first| {
+            let second = find(entries, "gpu.proc.second.pid", &first.entity)?;
+            let of = |rank: &str, what: &str| {
+                find(entries, &format!("gpu.proc.{rank}.{what}"), &first.entity)
+            };
+            Some(Holders {
+                ranks: [
+                    (first, of("first", "local"), of("first", "non_local")),
+                    (second, of("second", "local"), of("second", "non_local")),
+                ],
+            })
+        })
+        .collect()
+}
+
+/// GAME sessions whose GPU memory is read for the VRAM sizing: the most recent ones (a bound on the reads).
+const GAME_VRAM_SESSIONS: usize = 200;
+/// GAME seconds whose holder series are read for the VRAM sizing: the most recent ones, at most 20 h (BOUND,
+/// BC-975: 200 sessions of whole-session reads did not fit the 5 s query time-out), as the X3D read.
+pub const GAME_VRAM_SECONDS_MAX: i64 = 20 * 3600;
+/// Seconds of one session kept as candidates for its GPU memory peak, the highest first.
+const PEAK_CANDIDATES: usize = 16;
+
+/// The image with the largest CPU share of a session: its main process.
+fn main_image(s: &SessionSummary) -> Option<&str> {
+    s.top
+        .iter()
+        .filter(|(_, share)| share.is_finite())
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(image, _)| image.as_str())
+}
+
+/// What the GAME VRAM read covered, for the Inputs paragraph.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct GameVramRead {
+    /// GAME sessions whose holder series were read.
+    pub sessions: u64,
+    /// Candidate seconds whose holder's process instance did not read, and the first error.
+    pub unreadable: u64,
+    pub error: Option<String>,
+}
+
+/// Fills `buf` (one slot per second of the slice from `from`) with the valid values of `e` over `[from, to)`, and
+/// `ticks` with their ticks when given; NaN where there is none.
+fn fill_slice(
+    view: &StoreView,
+    e: Option<&SeriesEntry>,
+    from: i64,
+    to: i64,
+    buf: &mut [f64],
+    mut ticks: Option<&mut [i64]>,
+) -> Result<(), String> {
+    buf.fill(f64::NAN);
+    let Some(e) = e else { return Ok(()) };
+    let read = view
+        .read_series(
+            e.id,
+            Timestamp::from_micros(from),
+            Timestamp::from_micros(to),
+        )
+        .map_err(ctx("read"))?;
+    for p in &read.points {
+        let (Some(v), Some(i)) = (p.usable(), crate::advice_cmd::slot(p.ts.micros(), from)) else {
+            continue;
+        };
+        if let Some(b) = buf.get_mut(i) {
+            *b = v;
+        }
+        if let Some(t) = ticks.as_deref_mut().and_then(|t| t.get_mut(i)) {
+            *t = p.ts.micros();
+        }
+    }
+    Ok(())
+}
+
+/// Keeps the [`PEAK_CANDIDATES`] highest `(value, tick, pid, slice)` entries.
+fn keep_top(top: &mut Vec<(f64, i64, u64, usize)>, c: (f64, i64, u64, usize)) {
+    if top.len() < PEAK_CANDIDATES {
+        top.push(c);
+        return;
+    }
+    let lowest = top
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
+        .map(|(i, v)| (i, v.0));
+    if let Some((i, v)) = lowest
+        && c.0 > v
+        && let Some(slot) = top.get_mut(i)
+    {
+        *slot = c;
+    }
+}
+
+/// Other holders of GPU memory followed per session for the background-holder test (H1-10): at most this many PIDs.
+const OTHER_PIDS: usize = 8;
+/// GPU memory from which another program counts as a background holder during gaming (§6.2: ≥ 2 GB) [P].
+pub const BACKGROUND_HOLDER_BYTES: f64 = 2.0 * (1u64 << 30) as f64;
+
+/// What [`proc_gpu_peak`] found in one session: the member's peak, and the other programs that held at least
+/// [`BACKGROUND_HOLDER_BYTES`] (image, highest bytes).
+struct SessionGpu {
+    peak: Option<u64>,
+    others: Vec<(String, u64)>,
+}
+
+/// The highest local + non-local GPU memory, in one second of the session's `slices` (µs, at most one hour each),
+/// of a `gpu.proc.{first,second}` holder whose stored process instance at that second has an image `member`
+/// accepts; `None` when no member held GPU memory. Each slice is read into fixed one-slot-per-second buffers with an
+/// interrupt check before it; at most [`PEAK_CANDIDATES`] seconds are kept, highest first, and each is checked with
+/// one instance lookup ([`StoreView::instances_at`]) instead of a read of the process rows. H1-10: the highest second
+/// of each other PID that held at least [`BACKGROUND_HOLDER_BYTES`] (at most [`OTHER_PIDS`]) is looked up the same
+/// way, and the ones that are not a member are the session's background holders.
+fn proc_gpu_peak(
+    view: &StoreView,
+    gpus: &[Holders<'_>],
+    slices: &[(i64, i64)],
+    member: impl Fn(&str) -> bool,
+    read: &mut GameVramRead,
+) -> Result<SessionGpu, String> {
+    use crate::advice_cmd::SLICE_SECONDS;
+    let mut top: Vec<(f64, i64, u64, usize)> = Vec::with_capacity(PEAK_CANDIDATES);
+    let mut big: BTreeMap<u64, (f64, i64)> = BTreeMap::new();
+    let (mut pid, mut local, mut nonlocal) = (
+        vec![f64::NAN; SLICE_SECONDS],
+        vec![f64::NAN; SLICE_SECONDS],
+        vec![f64::NAN; SLICE_SECONDS],
+    );
+    let mut ticks = vec![0i64; SLICE_SECONDS];
+    for (k, &(from, to)) in slices.iter().enumerate() {
+        crate::advice_cmd::checkpoint()?;
+        for g in gpus {
+            for (p, l, n) in g.ranks {
+                fill_slice(view, Some(p), from, to, &mut pid, Some(&mut ticks))?;
+                fill_slice(view, l, from, to, &mut local, None)?;
+                fill_slice(view, n, from, to, &mut nonlocal, None)?;
+                for (((p, lv), nv), tick) in pid.iter().zip(&local).zip(&nonlocal).zip(&ticks) {
+                    if !(p.is_finite() && *p >= 1.0 && lv.is_finite() && *lv >= 0.0) {
+                        continue;
+                    }
+                    let nv = if nv.is_finite() && *nv >= 0.0 {
+                        *nv
+                    } else {
+                        0.0
+                    };
+                    let v = lv + nv;
+                    if v > 0.0 {
+                        keep_top(&mut top, (v, *tick, *p as u64, k));
+                    }
+                    if v >= BACKGROUND_HOLDER_BYTES {
+                        let key = *p as u64;
+                        let room = big.len() < OTHER_PIDS;
+                        match big.get_mut(&key) {
+                            Some(b) if v > b.0 => *b = (v, *tick),
+                            Some(_) => {}
+                            None if room => {
+                                big.insert(key, (v, *tick));
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    top.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // The holder's image at that second from the stored process instances: one indexed lookup per candidate, no
+    // process block decoded (a block of 4 h of rows takes about 140 ms to decode in a debug build).
+    let image_at = |pid: u64, tick: i64, read: &mut GameVramRead| -> Result<Vec<String>, String> {
+        let Ok(pid_key) = i64::try_from(pid) else {
+            return Ok(Vec::new());
+        };
+        match view.instances_at(pid_key, Timestamp::from_micros(tick)) {
+            Ok(found) => Ok(found.into_iter().map(|i| i.image).collect()),
+            Err(e) => {
+                if perfy_store::interrupt::interrupted() {
+                    return Err(format!("process instances: {e}"));
+                }
+                read.unreadable += 1;
+                read.error
+                    .get_or_insert_with(|| format!("process instances: {e}"));
+                Ok(Vec::new())
+            }
+        }
+    };
+    let mut peak = None;
+    for (v, tick, pid, _) in top {
+        if image_at(pid, tick, read)?.iter().any(|i| member(i)) {
+            peak = Some(v as u64);
+            break;
+        }
+    }
+    let mut others: Vec<(String, u64)> = Vec::new();
+    for (pid, (v, tick)) in big {
+        let images = image_at(pid, tick, read)?;
+        if let Some(image) = images.first().filter(|_| !images.iter().any(|i| member(i))) {
+            others.push((sanitize::text(image, 64), v as u64));
+        }
+    }
+    Ok(SessionGpu { peak, others })
+}
+
+/// What [`game_vram`] found: per game its session peaks, the background holders (`None`: no holder series) and what
+/// the read covered.
+type GameVramFound = (Vec<GameVram>, Option<Vec<VramHolder>>, GameVramRead);
+
+/// H1-02 (BC-950): per game, the session peaks of the GPU memory of its main process (the image with the largest
+/// CPU share of the GAME session) over the most recent [`GAME_VRAM_SECONDS_MAX`] seconds of the most recent
+/// [`GAME_VRAM_SESSIONS`] GAME sessions (BOUND, BC-975), with what the read covered. H1-10 (BC-1014): the other
+/// programs that held at least [`BACKGROUND_HOLDER_BYTES`] of GPU memory during those seconds, highest first; `None`
+/// when no holder series exist.
+fn game_vram(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    sessions: &[SessionSummary],
+) -> Result<GameVramFound, String> {
+    let mut read = GameVramRead::default();
+    let gpus = holders(entries);
+    if gpus.is_empty() {
+        return Ok((Vec::new(), None, read));
+    }
+    let mut wanted: Vec<&SessionSummary> = sessions
+        .iter()
+        .filter(|s| s.workload == Workload::Game)
+        .collect();
+    wanted.sort_by_key(|s| std::cmp::Reverse(s.start));
+    wanted.truncate(GAME_VRAM_SESSIONS);
+    let mut left = GAME_VRAM_SECONDS_MAX;
+    let mut by_image: BTreeMap<String, Vec<(Timestamp, u64)>> = BTreeMap::new();
+    let mut others: BTreeMap<String, (u64, u32)> = BTreeMap::new();
+    for s in wanted {
+        if left <= 0 {
+            break;
+        }
+        let Some(image) = main_image(s) else {
+            continue;
+        };
+        let slices = crate::advice_cmd::recent_slices(&[s], left);
+        let covered: i64 = slices.iter().map(|(a, b)| b.saturating_sub(*a)).sum();
+        left = left.saturating_sub(covered.div_euclid(1_000_000));
+        read.sessions += 1;
+        let key = perfy_analyze::signals::image_stem(image);
+        let member = |image: &str| perfy_analyze::signals::image_stem(image) == key;
+        let found = proc_gpu_peak(view, &gpus, &slices, member, &mut read)?;
+        if let Some(peak) = found.peak {
+            by_image
+                .entry(sanitize::text(image, 64))
+                .or_default()
+                .push((s.start, peak));
+        }
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for (other, bytes) in found.others {
+            let e = others.entry(other.clone()).or_insert((0, 0));
+            e.0 = e.0.max(bytes);
+            if seen.insert(other) {
+                e.1 = e.1.saturating_add(1);
+            }
+        }
+    }
+    let games = by_image
+        .into_iter()
+        .filter_map(|(image, v)| {
+            Some(GameVram {
+                image,
+                peaks: Peaks::of(&v)?,
+            })
+        })
+        .collect();
+    let mut holders: Vec<VramHolder> = others
+        .into_iter()
+        .map(|(image, (peak_bytes, sessions))| VramHolder {
+            image,
+            peak_bytes,
+            sessions,
+        })
+        .collect();
+    holders.sort_by(|a, b| b.peak_bytes.cmp(&a.peak_bytes).then(a.image.cmp(&b.image)));
+    Ok((games, Some(holders), read))
+}
+
+/// AI seconds whose holder series are read for the placement: the most recent ones, at most 20 h (BOUND, BC-975, next
+/// step 45), as the GAME VRAM and X3D reads.
+pub const AI_PLACEMENT_SECONDS_MAX: i64 = 20 * 3600;
+/// Ancestors of a holder looked up for its AI test.
+const AI_CHAIN_MAX: usize = 16;
+
+/// One holder rank of one slice: PID values with their ticks, local and non-local bytes, one slot per second.
+struct RankSlice {
+    pid: Vec<f64>,
+    ticks: Vec<i64>,
+    local: Vec<f64>,
+    nonlocal: Vec<f64>,
+}
+
+/// Whether the process `pid` at `tick` counts for the AI workload, from its stored instance and its ancestors' images
+/// (`perfy_analyze::workload::ai_image_chain`): indexed lookups, no process block decoded. A lookup that fails counts
+/// as not AI (the placement is an optional input); an interrupted one ends the read.
+fn ai_holder(
+    view: &StoreView,
+    pid: u64,
+    tick: i64,
+    cfg: &perfy_analyze::ClassifierConfig,
+) -> Result<bool, String> {
+    let interrupted = |e: String| {
+        if perfy_store::interrupt::interrupted() {
+            Err(format!("process instances: {e}"))
+        } else {
+            Ok(false)
+        }
+    };
+    let Ok(pid) = i64::try_from(pid) else {
+        return Ok(false);
+    };
+    let found = match view.instances_at(pid, Timestamp::from_micros(tick)) {
+        Ok(found) => found,
+        Err(e) => return interrupted(e.to_string()),
+    };
+    let Some(first) = found.into_iter().next() else {
+        return Ok(false);
+    };
+    let mut parent = first.parent;
+    let mut chain = vec![first.image];
+    while let Some(id) = parent {
+        if chain.len() >= AI_CHAIN_MAX {
+            break;
+        }
+        match view.instances([id]) {
+            Ok(mut m) => match m.remove(&id) {
+                Some(i) => {
+                    parent = i.parent;
+                    chain.push(i.image);
+                }
+                None => break,
+            },
+            Err(e) => return interrupted(e.to_string()),
+        }
+    }
+    let images: Vec<&str> = chain.iter().map(String::as_str).collect();
+    Ok(perfy_analyze::workload::ai_image_chain(&images, cfg))
+}
+
+/// The AI model's placement during the AI sessions (AI.5): per second, the GPU memory (local + non-local) of the
+/// AI process, that is of a `gpu.proc.{first,second}` holder that counts for the AI workload ([`ai_holder`]: an
+/// inference runtime or `python*`, or a child of one, as the compiled default app map decides), on the adapter where
+/// it holds the most (R24-F03: a game, a browser or a program on another GPU never counts); its highest value
+/// (overall and per session), and the medians of its local and non-local memory over the seconds whose `label.tags`
+/// hold `offload`. `None` when no AI process held GPU memory: the advice then keeps the adapter-level peak.
+///
+/// BOUND (BC-975, next step 45): only the most recent [`AI_PLACEMENT_SECONDS_MAX`] AI seconds are read, one hour at a
+/// time into fixed one-slot-per-second buffers with an interrupt check before each hour; each holder PID of a session
+/// is tested once, with indexed instance lookups instead of the process rows (reading every AI session's rows in full
+/// did not fit the query time-out).
+fn ai_placement(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    sessions: &[SessionSummary],
+) -> Result<Option<AiPlacement>, String> {
+    use crate::advice_cmd::SLICE_SECONDS;
+    let sys = EntityKey::system();
+    let tags = find(entries, "label.tags", sys.as_str());
+    let gpus = holders(entries);
+    if gpus.is_empty() {
+        return Ok(None);
+    }
+    let cfg = perfy_analyze::ClassifierConfig::default();
+    let offload_bit = 1u64 << (Tag::Offload as u8);
+    let mut wanted: Vec<&SessionSummary> = sessions
+        .iter()
+        .filter(|s| s.workload == Workload::Ai)
+        .collect();
+    wanted.sort_by_key(|s| std::cmp::Reverse(s.start));
+    let mut left = AI_PLACEMENT_SECONDS_MAX;
+    let mut peak: u64 = 0;
+    let mut session_peaks: Vec<(Timestamp, u64)> = Vec::new();
+    let (mut local_off, mut nonlocal_off) = (Vec::new(), Vec::new());
+    let mut ranks: Vec<RankSlice> = (0..gpus.len().saturating_mul(2))
+        .map(|_| RankSlice {
+            pid: vec![f64::NAN; SLICE_SECONDS],
+            ticks: vec![0i64; SLICE_SECONDS],
+            local: vec![f64::NAN; SLICE_SECONDS],
+            nonlocal: vec![f64::NAN; SLICE_SECONDS],
+        })
+        .collect();
+    let mut t = vec![f64::NAN; SLICE_SECONDS];
+    for s in wanted {
+        if left <= 0 {
+            break;
+        }
+        let slices = crate::advice_cmd::recent_slices(&[s], left);
+        let covered: i64 = slices.iter().map(|(a, b)| b.saturating_sub(*a)).sum();
+        left = left.saturating_sub(covered.div_euclid(1_000_000));
+        let mut session_peak: u64 = 0;
+        // The AI test of each holder PID of the session, made at its first second.
+        let mut members: BTreeMap<u64, bool> = BTreeMap::new();
+        for &(from, to) in &slices {
+            crate::advice_cmd::checkpoint()?;
+            let mut buffers = ranks.iter_mut();
+            for g in &gpus {
+                for (pid, local, nonlocal) in g.ranks {
+                    let Some(r) = buffers.next() else {
+                        continue;
+                    };
+                    fill_slice(view, Some(pid), from, to, &mut r.pid, Some(&mut r.ticks))?;
+                    fill_slice(view, local, from, to, &mut r.local, None)?;
+                    fill_slice(view, nonlocal, from, to, &mut r.nonlocal, None)?;
+                }
+            }
+            fill_slice(view, tags, from, to, &mut t, None)?;
+            for slot in 0..SLICE_SECONDS {
+                let mut best: Option<(f64, f64)> = None;
+                for r in &ranks {
+                    let (Some(p), Some(tick)) = (r.pid.get(slot), r.ticks.get(slot)) else {
+                        continue;
+                    };
+                    if !(p.is_finite() && *p >= 1.0) {
+                        continue;
+                    }
+                    let Some(lv) = r
+                        .local
+                        .get(slot)
+                        .copied()
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                    else {
+                        continue;
+                    };
+                    let nv = r
+                        .nonlocal
+                        .get(slot)
+                        .copied()
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .unwrap_or(0.0);
+                    let pid = *p as u64;
+                    let member = match members.get(&pid) {
+                        Some(m) => *m,
+                        None => {
+                            let m = ai_holder(view, pid, *tick, &cfg)?;
+                            members.insert(pid, m);
+                            m
+                        }
+                    };
+                    if member && best.is_none_or(|b| lv + nv > b.0 + b.1) {
+                        best = Some((lv, nv));
+                    }
+                }
+                let Some((lv, nv)) = best else { continue };
+                peak = peak.max((lv + nv) as u64);
+                session_peak = session_peak.max((lv + nv) as u64);
+                let offload = t
+                    .get(slot)
+                    .filter(|b| b.is_finite() && **b >= 0.0 && **b < 2f64.powi(63))
+                    .is_some_and(|b| (*b as u64) & offload_bit != 0);
+                if offload {
+                    local_off.push(lv);
+                    nonlocal_off.push(nv);
+                }
+            }
+        }
+        if session_peak > 0 {
+            session_peaks.push((s.start, session_peak));
+        }
+    }
+    if peak == 0 {
+        return Ok(None);
+    }
+    Ok(Some(AiPlacement {
+        peak_bytes: peak,
+        sessions: Peaks::of(&session_peaks),
+        offload: median(local_off)
+            .zip(median(nonlocal_off))
+            .map(|(l, n)| (l as u64, n as u64)),
+    }))
+}
+
+/// What the optional reads of [`telemetry_read`] did not cover or could not read, for the Inputs paragraph.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct ReadNotes {
+    /// H1-02: what the GAME VRAM read covered, and the error that ended it (GAME.vram then names the missing input).
+    pub game_vram: GameVramRead,
+    pub game_vram_error: Option<String>,
+    /// H1-04: what the stress and thermal scan covered.
+    pub scan: ScanRead,
+    /// H1-01: what the stress-minute check of the memory need covered, and the error that ended the memory need.
+    pub minutes: MinutesRead,
+    pub memory_need_error: Option<String>,
+    /// DEC-152: what the cool-start clock of X.cooling read.
+    pub cool: CoolRead,
+}
+
+/// The Inputs line of the cool-start clock (DEC-152): what it read and what it learned; empty after a read error
+/// (named by [`notes_lines`]).
+pub(crate) fn cool_line(k: &CoolRead) -> String {
+    if k.error.is_some() {
+        return String::new();
+    }
+    let since = k
+        .since
+        .map(|s| {
+            format!(
+                "{}{}",
+                if k.after_change {
+                    "the CPU or BIOS change of "
+                } else {
+                    ""
+                },
+                Date::of(s)
+            )
+        })
+        .unwrap_or_default();
+    if k.runs == 0 {
+        return format!("  cool-start clock of the CPU: no all-core run since {since}\n");
+    }
+    format!(
+        "  cool-start clock of the CPU: first 10 s of {} of {} all-core runs since {since} (at most \
+         {COOL_STARTS_MAX}), {} started at least {COOL_START_MARGIN_C:.0} °C below the temperature limit: {}\n",
+        k.read,
+        k.runs,
+        k.cool,
+        match k.learned {
+            Some(mhz) => format!("{:.1} GHz", mhz / 1000.0),
+            None => format!("none (fewer than {COOL_STARTS_MIN})"),
+        }
+    )
+}
+
+/// The Inputs lines of [`ReadNotes`]: only for what was left out or did not read.
+pub(crate) fn notes_lines(n: &ReadNotes) -> String {
+    let mut out = String::new();
+    if let Some(e) = &n.cool.error {
+        out.push_str(&format!(
+            "  cool-start clock of the CPU: read error ({e})\n"
+        ));
+    }
+    let c = &n.scan;
+    if c.hours > c.read {
+        out.push_str(&format!(
+            "  stress tools, thermal and power limits: {} of {} hours with memory pressure or a thermal or power \
+             limit not checked (at most {MAX_SCAN_HOURS} h read; their power-limit seconds are estimated per minute)\n",
+            c.hours - c.read,
+            c.hours
+        ));
+    }
+    if let Some(e) = &c.error {
+        out.push_str(&format!(
+            "  stress tools, thermal and power limits: {} h left out, their labels or process rows did not read \
+             ({e})\n",
+            c.unreadable
+        ));
+    }
+    if let Some(e) = &c.clock_error {
+        out.push_str(&format!(
+            "  CPU clocks at the thermal limit: read error ({e}); the item gives no clocks\n"
+        ));
+    }
+    if c.power_held > 0 {
+        out.push_str(&format!(
+            "  thermal limit: {} at a measured power or current limit (PPT, TDC, EDC, PL1, PL2 or current) left out \
+             of the lost clock speed: the limit, not the cooler, set the clock\n",
+            perfy_analyze::advice::words::duration(c.power_held)
+        ));
+    }
+    if c.power_bound > 0 {
+        out.push_str(&format!(
+            "  thermal limit: up to {} of the hours not read estimated at a measured power or current limit (per \
+             minute, the largest single limit within the thermal-limit seconds with lost clock speed) left out of the \
+             lost clock speed\n",
+            perfy_analyze::advice::words::duration(c.power_bound)
+        ));
+    }
+    if let Some(e) = &n.memory_need_error {
+        out.push_str(&format!("  daily memory peaks: read error ({e})\n"));
+    }
+    let m = &n.minutes;
+    if m.not_checked > 0 {
+        out.push_str(&format!(
+            "  daily memory peaks: {} peak-candidate minutes not checked for a stress tool (process rows read for \
+             {} h, at most {})\n",
+            m.not_checked,
+            m.hours,
+            crate::advice_cmd::STRESS_HOURS_MAX
+        ));
+    }
+    if let Some(e) = &m.error {
+        out.push_str(&format!(
+            "  daily memory peaks: {} peak-candidate minutes unknown, their process rows did not read ({e})\n",
+            m.unreadable
+        ));
+    }
+    let g = &n.game_vram;
+    if let Some(e) = &n.game_vram_error {
+        out.push_str(&format!(
+            "  GPU memory of the games' main processes: read error ({e})\n"
+        ));
+    }
+    if let Some(e) = &g.error {
+        out.push_str(&format!(
+            "  GPU memory of the games' main processes: {} peak seconds whose process did not read ({e})\n",
+            g.unreadable
+        ));
+    }
+    out
+}
+
+/// The telemetry summary over `[now − WORKLOAD_DAYS, now]` (the tests' entry; the Advice reads [`telemetry_read`]).
+#[cfg(test)]
+pub(crate) fn telemetry(view: &StoreView, now: Timestamp) -> Result<WorkloadTelemetry, String> {
+    telemetry_read(view, now, &crate::advice_cmd::StressHours::default()).map(|(t, _)| t)
+}
+
+/// The telemetry summary over `[now − WORKLOAD_DAYS, now]`, with what its optional reads did not cover
+/// ([`ReadNotes`]). An interrupted read ends it.
+pub(crate) fn telemetry_read(
+    view: &StoreView,
+    now: Timestamp,
+    stress: &crate::advice_cmd::StressHours,
+) -> Result<(WorkloadTelemetry, ReadNotes), String> {
+    let from = Timestamp::from_micros(now.micros().saturating_sub(WORKLOAD_DAYS * DAY_US));
+    let to = Timestamp::from_micros(now.micros().saturating_add(1));
+    let entries = view.series().map_err(ctx("catalogue"))?;
+    let names = Names::new(view, &entries)?;
+    let rollups = view
+        .label_rollups(Level::L1, from, to)
+        .map_err(ctx("label rollups"))?;
+    mark("telemetry: label rollups");
+    let mut out = Vec::new();
+    let mut versions = BTreeSet::new();
+    days(&names, &rollups.days, &mut out, &mut versions);
+    let sessions: Vec<SessionSummary> = view
+        .sessions(from, to)
+        .map_err(ctx("sessions"))?
+        .rows
+        .into_iter()
+        .filter_map(|s| {
+            versions.insert(s.version);
+            Some(SessionSummary {
+                workload: Workload::from_code(s.workload)?,
+                start: s.start,
+                end: s.end,
+                seconds: s.seconds,
+                limiters: s
+                    .limiters
+                    .iter()
+                    .filter_map(|(k, e, n)| Some((names.of_code(*k, e)?, *n)))
+                    .collect(),
+                peaks: s
+                    .peaks
+                    .iter()
+                    .filter_map(|(k, e, p)| Some((names.of_code(*k, e)?, *p)))
+                    .collect(),
+                means: s
+                    .means
+                    .iter()
+                    .filter_map(|(k, e, m, n)| Some((names.of_code(*k, e)?, *m, *n)))
+                    .collect(),
+                top: s.top,
+                fps_p50: s.fps_p50,
+                fps_p1: s.fps_p1,
+            })
+        })
+        .collect();
+    let episodes: Vec<EpisodeSummary> = view
+        .episodes(from, to)
+        .map_err(ctx("episodes"))?
+        .rows
+        .into_iter()
+        .filter_map(|e| {
+            Some(EpisodeSummary {
+                resource: names.of_code(e.resource, &e.entity)?,
+                start: e.start,
+                end: e.end,
+                sustained: e.sustained,
+                tags: Tags::from_bits(e.tags),
+                workload: e.workload.and_then(Workload::from_code),
+            })
+        })
+        .collect();
+    mark("telemetry: sessions and episodes");
+    let (headroom, headroom_days) = headroom(view, &entries, from, to)?;
+    mark("telemetry: headroom");
+    // DEC-152: the cool-start clock first, an optional input (a read error leaves the per-episode reference alone).
+    let (learned, cool) = match crate::advice_cmd::optional(cool_start_clock(
+        view, &entries, &episodes, from, now,
+    ))? {
+        Ok(x) => x,
+        Err(e) => (
+            None,
+            CoolRead {
+                error: Some(e),
+                ..CoolRead::default()
+            },
+        ),
+    };
+    mark("cool-start clock");
+    // N3V-F05: an inventory read error leaves the TjMax unknown (the stored limits decide).
+    let tjmax_known = crate::advice_cmd::optional(table_tjmax(view))?
+        .ok()
+        .flatten()
+        .is_some();
+    let (cross_days, stress_tools, scan, cooling) = cross_scan(
+        view,
+        &entries,
+        &rollups.days,
+        stress,
+        (learned.map(|l| l.mhz), tjmax_known),
+    )?;
+    let cooling = cooling.map(|c| CoolingClocks { learned, ..c });
+    mark("cross scan");
+    let ai_vram = ai_vram_peak(view, &entries, &sessions)?;
+    mark("telemetry: AI VRAM");
+    let mut notes = ReadNotes {
+        scan,
+        cool,
+        ..ReadNotes::default()
+    };
+    // An optional input as well: without it GAME.vram names the missing input and buys nothing; the Inputs paragraph
+    // names the error, and an interrupted read ends the evaluation (BC-975).
+    let (game_vram, game_vram_holders) =
+        match crate::advice_cmd::optional(game_vram(view, &entries, &sessions))? {
+            Ok((games, holders, read)) => {
+                notes.game_vram = read;
+                (games, holders)
+            }
+            Err(e) => {
+                notes.game_vram_error = Some(e);
+                (Vec::new(), None)
+            }
+        };
+    mark("game VRAM");
+    // An optional input: a failing read leaves the RAM purchase unsized, nothing else; the Inputs paragraph names it.
+    let memory_need =
+        match crate::advice_cmd::optional(memory_need(view, &entries, from, to, stress))? {
+            Ok((peaks, read)) => {
+                notes.minutes = read;
+                peaks
+            }
+            Err(e) => {
+                notes.memory_need_error = Some(e);
+                None
+            }
+        };
+    mark("telemetry: memory need");
+    let telemetry = WorkloadTelemetry {
+        from,
+        to: now,
+        headroom,
+        headroom_days,
+        ai_vram_peak_bytes: ai_vram.map(|p| p.highest),
+        ai_vram_sessions: ai_vram,
+        ai_placement: ai_placement(view, &entries, &sessions)?,
+        days: out,
+        sessions,
+        episodes,
+        versions: versions.into_iter().collect(),
+        cross_days,
+        stress_tools,
+        memory_need,
+        game_vram,
+        game_vram_holders,
+        cooling,
+    };
+    mark("AI placement");
+    Ok((telemetry, notes))
+}
+
+/// One line naming what [`telemetry_read`] read.
+pub fn inputs_line(t: &WorkloadTelemetry) -> String {
+    let seconds: u64 = t.days.iter().map(|d| d.seconds).sum();
+    let days: BTreeSet<Date> = t.days.iter().map(|d| d.day).collect();
+    let n = |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
+    format!(
+        "  labels over the last {WORKLOAD_DAYS} days: {seconds} labelled active seconds on {}, {}, {}\n",
+        n(days.len(), "day", "days"),
+        n(t.sessions.len(), "session", "sessions"),
+        n(t.episodes.len(), "episode", "episodes")
+    )
+}
+
+/// Tag of a stored tag bit, if known.
+pub fn tag_of_bit(bit: u8) -> Option<Tag> {
+    Tag::all().iter().copied().find(|t| *t as u8 == bit)
+}
+
+#[cfg(test)]
+#[path = "workload_cmd_tests.rs"]
+mod tests;

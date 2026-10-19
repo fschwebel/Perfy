@@ -1,0 +1,293 @@
+//! The "Power (estimated)" tile of Now's summary strip (DEC-144, sensors.md §17), after Network: the estimated wall
+//! power of the whole PC from the CPU and graphics card power, the rest-of-PC allowance and the power supply's
+//! efficiency, as the headline (the mean of the last 5 s, DEC-145; this second's estimate in the hover text); the DC split (CPU, graphics card, rest of the PC), today's energy (and its
+//! cost with a price set) and the 15-minute sparkline of the estimate below it. Not set in Settings, the headline
+//! says "Not set" and a line points to Settings, Power supply; a missing input is named, never guessed. The
+//! efficiency used is in the hover text. Today's energy is derived from the stored inputs' column means
+//! (`QuerySeriesMeans`, asked by [`ask_today`] only while a power supply is set).
+
+use super::strip::with_sparkline;
+use crate::ui::app::App;
+use crate::ui::format::{FormatProfile, with_unit};
+use crate::ui::model::Model;
+use crate::ui::power::{self, Asked, Sources};
+use crate::ui::prefs::PowerSetting;
+use crate::ui::source::Command;
+use crate::ui::widgets::tile::{Secondary, Tile};
+use perfy_model::power::{Bound, Estimate, Psu};
+use perfy_model::time::Timestamp;
+use perfy_model::units::Unit;
+
+/// The tile's title.
+pub const TITLE: &str = "Power (estimated)";
+
+/// The headline while no power supply is set.
+pub const NOT_SET: &str = "Not set";
+
+/// The line under it.
+pub const NOT_SET_HINT: &str = "Choose your power supply in Settings, Power supply.";
+
+/// The headline while an input is missing; the line under it names it.
+pub const NO_ESTIMATE: &str = "No estimate";
+
+/// The click target of the tile while no power supply is set, and once it is.
+pub const OPEN_SETTINGS: &str = "Open Settings, Power supply";
+pub const OPEN_HISTORY: &str = "Open Measurements, Power (estimated)";
+
+const DASH: &str = "\u{2013}";
+
+/// The efficiency line's notes while most of the last 15 minutes were below the curve's lowest point, or above the
+/// rated power.
+pub const BELOW_NOTE: &str = "; for most of the last 15\u{a0}min the load was below the curve's lowest point, where \
+                              the supply is less efficient, so the estimate is low";
+pub const ABOVE_NOTE: &str =
+    "; for most of the last 15\u{a0}min the load was above the rated power";
+
+/// What the headline is (DEC-145, [`power::LIVE_MEAN_US`]).
+pub const MEAN_WORDS: &str = "the mean of the last 5\u{a0}s";
+
+/// The DC split: "DC load 460 W: CPU 120 W, graphics card 280 W, rest of the PC 60 W (under load)"; the parts are
+/// rounded so that they add up to the DC load shown (LD-06, `power::whole_parts`).
+pub fn split_text(p: &FormatProfile, e: &Estimate, s: &Sources) -> String {
+    let [cpu_w, gpu_w, rest_w] = match power::whole_parts(&[e.cpu_w, e.gpu_w, e.rest_w])[..] {
+        [c, g, r] => [c, g, r],
+        _ => [e.cpu_w, e.gpu_w, e.rest_w],
+    };
+    let mut parts = vec![format!("CPU {}", power::watts(p, cpu_w))];
+    match s.cards.len() {
+        0 => {}
+        1 => parts.push(format!("graphics card {}", power::watts(p, gpu_w))),
+        n => parts.push(format!("{n} graphics cards {}", power::watts(p, gpu_w))),
+    }
+    // DEC-145: the allowance rises with the load between the idle and the load figures.
+    let activity = if e.rest_w <= perfy_model::power::IDLE_ALLOWANCE_W {
+        "idle"
+    } else if e.rest_w >= perfy_model::power::LOAD_ALLOWANCE_W {
+        "under load"
+    } else {
+        "light load"
+    };
+    parts.push(format!(
+        "rest of the PC {} ({activity})",
+        power::watts(p, rest_w)
+    ));
+    format!("DC load {}: {}", power::watts(p, e.dc_w), parts.join(", "))
+}
+
+/// "Efficiency 95.7 % at 46 % of 1000 W (80 PLUS Titanium)", with a note when the load of most of the
+/// last 15 minutes was outside the curve's points (`side`, [`power::ring_bound`], N6 F8: the latest tick's side
+/// would come and go every second around the lowest point). `since`: where the window's rings start while they hold
+/// less than 15 minutes (`Model::ring_start`, LD-03), which the note names instead.
+pub fn efficiency_text(
+    p: &FormatProfile,
+    e: &Estimate,
+    psu: &Psu,
+    (side, since): (Bound, Option<Timestamp>),
+) -> String {
+    let rated = psu.rated_w();
+    let load = if rated > 0.0 { e.dc_w / rated } else { 0.0 };
+    let name = psu.certification.label();
+    let mut text = format!(
+        "Efficiency {} at {} of {} ({name})",
+        with_unit(&p.number(e.efficiency.value * 100.0, 1), "%"),
+        with_unit(&p.number((load * 100.0).clamp(0.0, 1e6), 0), "%"),
+        power::watts(p, rated)
+    );
+    let note = match side {
+        Bound::Inside => return text,
+        Bound::BelowFirst => BELOW_NOTE,
+        Bound::AboveLast => ABOVE_NOTE,
+    };
+    match since {
+        Some(t) => text.push_str(&note.replace(
+            "the last 15\u{a0}min",
+            &format!("the time since {}", p.time(t)),
+        )),
+        None => text.push_str(note),
+    }
+    text
+}
+
+/// The reason of a missing input as a sentence: "The board power of AMD Radeon RX 9070 has no value".
+fn reason_sentence(m: perfy_model::power::Missing, s: &Sources) -> String {
+    let reason = power::missing_reason(m, s);
+    let mut chars = reason.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+/// Asks the store for the inputs of the local day so far, while a power supply is set and the collector is
+/// connected; again only when the day's columns or the inputs change (every 120 s at most).
+pub(super) fn ask_today(app: &mut App) {
+    if app.power_setting().psu.psu().is_none() || !app.model.is_connected() {
+        return;
+    }
+    let Some(base) = power::today_grid(&app.profile, app.model.latest_tick) else {
+        return;
+    };
+    // N6 F3: wider columns once the store answered from a coarser tier.
+    let floor = app.now_power.floor_us(&base);
+    let grid =
+        power::today_grid_at_least(&app.profile, app.model.latest_tick, floor).unwrap_or(base);
+    let ids = power::sources(&app.model).all_ids();
+    if ids.is_empty() {
+        return;
+    }
+    let key = (grid, ids);
+    if app.now_power.wants(&key) {
+        let request = app.request_id();
+        let query = grid.query(&key.1);
+        app.now_power.sent(request, key, base);
+        app.send(Command::QueryMeans { request, query });
+    }
+}
+
+/// "Today 3.21 kWh, about 0.99 EUR", or why there is no figure yet.
+fn today_text(
+    model: &Model,
+    p: &FormatProfile,
+    setting: &PowerSetting,
+    psu: &Psu,
+    s: &Sources,
+    asked: &Asked,
+) -> String {
+    let (Some(latest), Some(((grid, _), answer))) = (model.latest_tick, asked.answer()) else {
+        return "Today: loading".to_owned();
+    };
+    if answer.is_err() {
+        return "Today: not available".to_owned();
+    }
+    // An answer from before midnight is not today's.
+    let last_column = Timestamp::from_micros(grid.to().micros().saturating_sub(1));
+    if p.date(last_column) != p.date(latest) {
+        return "Today: loading".to_owned();
+    }
+    match power::today_energy(p, latest, psu, s, grid, answer) {
+        Some(e) if power::approximate(answer) => format!(
+            "Today {} ({})",
+            power::energy_and_cost(p, &e, setting),
+            power::APPROXIMATE
+        ),
+        Some(e) => format!("Today {}", power::energy_and_cost(p, &e, setting)),
+        None => "Today: no estimate".to_owned(),
+    }
+}
+
+/// The tile. `today` is the answer [`ask_today`] asked for.
+pub fn tile(model: &Model, profile: &FormatProfile, setting: &PowerSetting, today: &Asked) -> Tile {
+    let mut t = Tile {
+        title: TITLE.to_owned(),
+        value: DASH.to_owned(),
+        stale: !model.is_connected(),
+        ..Tile::default()
+    };
+    let Some(psu) = setting.psu.psu() else {
+        t.value = NOT_SET.to_owned();
+        t.secondary.push(Secondary::sentence("Hint", NOT_SET_HINT));
+        t.open = Some(OPEN_SETTINGS.to_owned());
+        return t;
+    };
+    t.open = Some(OPEN_HISTORY.to_owned());
+    let s = power::sources(model);
+    let estimates = power::ring_estimates(model, &psu, &s);
+    let ring: Vec<(i64, f64)> = estimates.iter().map(|(t, e)| (*t, e.wall_w)).collect();
+    // DEC-119: while disconnected no value looks current; the shell's banner says why. The sparkline, dated
+    // history, stays (drawn weak).
+    if model.live_values_shown() && model.waiting_for_data() {
+        // LC-15: a connection just made has no current value yet: the tile reads as the others do (a dash for each
+        // value) and keeps the lines it has with values, so that the row and the page below do not move; it is not
+        // "No estimate" with a reason about a CPU power that is only not there yet.
+        t.secondary
+            .push(Secondary::new("CPU", format!("CPU {DASH}")));
+        match s.cards.len() {
+            0 => {}
+            1 => t
+                .secondary
+                .push(Secondary::new("Graphics card", format!("Graphics {DASH}"))),
+            n => t
+                .secondary
+                .push(Secondary::new("Graphics card", format!("{n} cards {DASH}"))),
+        }
+        t.secondary.push(Secondary::new(
+            "Rest of the PC",
+            format!("Rest of PC {DASH}"),
+        ));
+        t.secondary.push(Secondary::new(
+            "Power supply loss",
+            format!("PSU loss {DASH}"),
+        ));
+        t.secondary.push(
+            Secondary::new(
+                "Energy today",
+                today_text(model, profile, setting, &psu, &s, today),
+            )
+            .lines(2),
+        );
+    } else if model.live_values_shown() {
+        match power::live(model, &psu, &s) {
+            Ok(now) => {
+                // DEC-145: the headline and its split are the mean of the last 5 s; this second's in the hover.
+                let e = power::recent_mean(&estimates).unwrap_or(now);
+                let w = |v: f64| power::watts(profile, v);
+                t.value = w(e.wall_w);
+                // LD-06: the lines are rounded so that they add up to the headline (largest remainder).
+                let loss_w = (e.wall_w - e.dc_w).max(0.0);
+                let [cpu_w, gpu_w, rest_w, loss_w] =
+                    match power::whole_parts(&[e.cpu_w, e.gpu_w, e.rest_w, loss_w])[..] {
+                        [c, g, r, l] => [c, g, r, l],
+                        _ => [e.cpu_w, e.gpu_w, e.rest_w, loss_w],
+                    };
+                t.secondary
+                    .push(Secondary::new("CPU", format!("CPU {}", w(cpu_w))));
+                match s.cards.len() {
+                    0 => {}
+                    1 => t.secondary.push(Secondary::new(
+                        "Graphics card",
+                        format!("Graphics {}", w(gpu_w)),
+                    )),
+                    n => t.secondary.push(Secondary::new(
+                        "Graphics card",
+                        format!("{n} cards {}", w(gpu_w)),
+                    )),
+                }
+                t.secondary.push(Secondary::new(
+                    "Rest of the PC",
+                    format!("Rest of PC {}", w(rest_w)),
+                ));
+                // LC-11: the split is the DC load of the parts and the headline the wall power, so that the lines sum
+                // to the headline the supply's loss is a line of its own.
+                t.secondary.push(Secondary::new(
+                    "Power supply loss",
+                    format!("PSU loss {}", w(loss_w)),
+                ));
+                t.secondary.push(
+                    Secondary::new(
+                        "Energy today",
+                        today_text(model, profile, setting, &psu, &s, today),
+                    )
+                    .lines(2),
+                );
+                t.hover = Some(format!(
+                    "Wall power, {}: {MEAN_WORDS}.\n{}\nThis second: {} at the wall; {}\n{}",
+                    power::ESTIMATED,
+                    split_text(profile, &e, &s),
+                    w(now.wall_w),
+                    split_text(profile, &now, &s),
+                    efficiency_text(
+                        profile,
+                        &now,
+                        &psu,
+                        (power::ring_bound(&estimates), model.ring_start())
+                    )
+                ));
+            }
+            Err(m) => {
+                t.value = NO_ESTIMATE.to_owned();
+                t.secondary
+                    .push(Secondary::sentence("Reason", reason_sentence(m, &s)));
+            }
+        }
+    }
+    with_sparkline(t, (model, profile), Unit::Watt, "power.wall", ring, None)
+}

@@ -1,0 +1,151 @@
+Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
+14 items, 4 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+
+D1 BIOS update: advised (Warning, cost free, confidence Medium)
+  Update the BIOS: the BIOS is older than a release known in the facts file, and the running microcode is below the first fixed revision.
+  Evidence:
+    - inventory bios.version: 1.A50
+    - inventory bios.date: 2025-02-14
+    - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
+    - inventory cpu.microcode: 0x0B404027
+    - derived BIOS age: 656 days on 2026-10-04
+    - inventory board.manufacturer: Micro-Star International Co., Ltd.
+    - fact BIOS release known for this board: at least 1.A90 dated 2026-05-12 existed on 2026-10-06; a newer one may exist (official MSI BIOS release notes and user guides on download-2.msi.com)
+    - fact first fixed microcode for this CPU: 0x0B404032, AMD-SB-7033 (EntrySign) (ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; revision number from secondary sources)
+  Actions:
+    1. Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network access; the facts file can be outdated).
+    2. Before flashing, keep the BitLocker recovery key at hand and suspend BitLocker for one reboot (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell).
+    3. Flash the BIOS. The flash may reset the AMD fTPM: the Windows Hello PIN may need to be set up again.
+    4. The flash loads BIOS defaults: re-enable EXPO (see Memory profile), Re-Size BAR (see Smart Access Memory) and SVM Mode (needed by WSL2 and VBS/HVCI), and restore the fan curves.
+  Notes:
+    - After the reboot Perfy compares the BIOS and microcode, VBS and HVCI, the GPU BAR size and the configured memory speed with their values before the flash, and says what the flash reset.
+    - The BitLocker state is not in the inventory: follow the BitLocker step if a volume is protected.
+
+D2 Memory profile (EXPO): advised (Info, cost free, confidence High)
+  Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (EXPO).
+  Evidence:
+    - inventory memory.0.part_number: F5-6000J3040G32GX2-FX5
+    - inventory memory.0.size: 32 GiB
+    - inventory memory.0.configured_speed: 4800 MT/s
+    - inventory memory.0.speed: 4800 MT/s
+    - inventory memory.0.configured_voltage: 1100 mV
+    - derived decoded memory.0.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
+    - inventory memory.1.part_number: F5-6000J3040G32GX2-FX5
+    - inventory memory.1.size: 32 GiB
+    - inventory memory.1.configured_speed: 4800 MT/s
+    - inventory memory.1.speed: 4800 MT/s
+    - inventory memory.1.configured_voltage: 1100 mV
+    - derived decoded memory.1.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
+    - fact official memory speed of this CPU: 5600 MT/s with 2 DIMMs (AMD product page, as of 2026-10-03, valid until 2027-01-01)
+  After: D1
+  Actions:
+    1. Enable the EXPO profile in the BIOS. The first boot may train memory for several minutes: do not power off.
+    2. Confirm in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1).
+    3. Run a dedicated memory stress test for several hours.
+    4. Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, System) for WHEA-Logger events 17, 18, 19 or 47, Kernel-Power 41 and BugCheck 1001; on any of them, roll back to 5600 MT/s or JEDEC (profile disabled).
+  Ceiling: Dual-channel memory moves at most 76.8 GB/s at 4800 MT/s and 96.0 GB/s at 6000 MT/s: up to 25 % more; programs that wait on memory gain at most that, local language models that run from system memory the most, games and builds less.
+  Notes:
+    - 6000 MT/s is above the CPU's official 5600 MT/s with 2 DIMMs: running it is an overclock.
+    - SoC voltage not recorded yet (Ryzen Master SDK).
+
+D8 Machine security hygiene: advised (Warning, cost free, confidence High)
+  1 machine PATH folder is writable by non-administrators, so any user can plant DLLs that a SYSTEM or service process may load.
+  Evidence:
+    - inventory path.entries: 5
+    - inventory path.001.dir: C:\Program Files\ExampleVendor\Agent
+    - inventory path.001.acl: writable by service accounts only: S-1-5-80-1111111111-2222222222-3333333333-4444444444-5555555555
+    - inventory path.003.dir: C:\ExampleSDK\1.0\Bin
+    - inventory path.003.acl: writable by non-admins: Authenticated Users (0x001301BF)
+    - derived inventory taken: 2026-10-04 12:00 UTC
+  Actions:
+    1. Fix the ACL of C:\ExampleSDK\1.0\Bin with the staged fix-path-acl.ps1 (it backs up the SDDL, removes the non-administrator write entry and can be reverted), or remove the folder from the machine PATH.
+  Notes:
+    - 1 PATH folder is writable by service accounts only (C:\Program Files\ExampleVendor\Agent): only that service's code could plant files there; information, not a security problem.
+    - Loaded third-party drivers with a CVE history (for example MsIo64 and NTIOLib) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+
+D9 Memory slot population: advised (Warning, cost free, confidence Medium)
+  Both modules run on channel A (single channel) on a board with slots on 2 channels: half the memory bandwidth of dual channel.
+  Evidence:
+    - inventory memory.0.locator: DIMMA1
+    - inventory memory.0.bank: P0 CHANNEL A
+    - inventory memory.1.locator: DIMMA2
+    - inventory memory.1.bank: P0 CHANNEL A
+    - inventory memory.slots: 4
+    - derived board slots from memory.slot.<j>.{locator,bank,populated}: DIMMA1 (channel A, populated); DIMMA2 (channel A, populated); DIMMB1 (channel B, empty); DIMMB2 (channel B, empty)
+    - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
+    - fact slots the board prefers for two modules: DIMMA2 and DIMMB2 (MSI MPG X870E CARBON WIFI user guide, p. 31, DDR5 DIMM slots: "Always insert memory modules in the DIMMA2 slot first", as of 2026-10-04, valid until 2027-01-02; partially verified: DIMMA2 first is the guide's text (read 2026-10-04); the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read)
+  Actions:
+    1. Shut down, switch off the power supply and move the modules to DIMMA2 and DIMMB2 (one per channel, the slots the board manual recommends for two modules).
+    2. The first boot after the move retrains the memory and can take several minutes: do not power off.
+  Ceiling: theoretical DRAM bandwidth (8 B per transfer per channel) 38.4 GB/s on one channel, 76.8 GB/s on two at 4800 MT/s: up to 2 x; memory-bound work (CPU-side LLM inference, integrated graphics) gains most, games and builds less
+  Notes:
+    - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the guide's text (read 2026-10-04); the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
+
+D3 Smart Access Memory (Resizable BAR): ok (Info, cost free, confidence High)
+  Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM.
+  Evidence:
+    - inventory gpu.1.device: 1002:7550
+    - inventory gpu.1.kind: discrete
+    - inventory gpu.1.vram: 16188.5 MiB
+    - inventory gpu.1.resizable_bar: on
+    - inventory gpu.1.bar_max: 16 GiB
+  Notes:
+    - GPU 0 (1002:13C0) is not evaluated: the inventory marks it as not discrete.
+
+D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
+  The processor has one type of core: Windows has no choice of core type to make for games.
+  Evidence:
+    - fact CPU facts table: Ryzen 9 9950X3D (Zen 5): 16 cores, 32 threads, 2 CCDs, V-Cache on one, 128 MiB L3, TDP 170 W, PPT 200 W, TjMax 95 °C, integrated graphics Radeon graphics (2 compute units) (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
+
+D14 Power limits: not applicable (Info, confidence High)
+  The processor is not an Intel processor: this check reads the power limits of Intel processors.
+  Evidence:
+    - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
+
+D4 Commit pressure: insufficient evidence (Info, cost free)
+  No memory telemetry is stored.
+  Missing:
+    - telemetry mem.commit, mem.commit.limit, mem.available, mem.total
+
+D6 SMR hard disk and SATA link: insufficient evidence (Info, cost free)
+  No disk health telemetry is stored.
+  Missing:
+    - telemetry disk health (disk.crc_errors and disk models)
+
+D7 Network link: insufficient evidence (Info, cost free)
+  No network telemetry is stored.
+  Missing:
+    - telemetry network (net.rx, net.tx, net.wifi.rssi, NET episodes)
+
+D10 OEM update tool: insufficient evidence (Info, cost free)
+  The system manufacturer is not in the inventory: Perfy cannot tell whether an OEM update tool applies.
+  Missing:
+    - inventory system.manufacturer
+
+D11 SSD fill level: insufficient evidence (Info, cost free)
+  The write speed of the drives is not stored yet.
+  Missing:
+    - telemetry disk.write.bytes (the write rate of each drive)
+
+D12 Integrated graphics memory: insufficient evidence (Info, cost free)
+  The integrated graphics reserve 2.0 GiB of the 64.0 GiB of RAM, but their use is not recorded yet: Perfy cannot tell whether they are needed.
+  Evidence:
+    - inventory gpu.0.kind: integrated
+    - inventory gpu.0.vram: 2021.8 MiB
+    - inventory gpu.1.kind: discrete
+    - inventory memory.0.size: 32 GiB
+    - inventory memory.1.size: 32 GiB
+  Missing:
+    - telemetry gpu.util.3d of the integrated GPU (gpu.0) over the last 7 days
+
+D5 X3D configuration: insufficient evidence (Info)
+  The X3D configuration is not fully in the inventory.
+  Evidence:
+    - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
+    - inventory power.plan: Balanced
+    - inventory x3d.service: running
+    - inventory x3d.driver: 1.0.0.12
+    - inventory x3d.service_start: automatic
+    - derived inventory taken: 2026-10-04 12:00 UTC
+  Missing:
+    - inventory game_mode

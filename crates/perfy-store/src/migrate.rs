@@ -1,0 +1,655 @@
+//! Format migration (storage.md §13, docs/dev/storage-format.md §10-§11): what `perfy-collector migrate` does to
+//! a database before a build of another format opens it.
+//!
+//! Two levels:
+//! - Schema: the file's `user_version` against this build's [`db::SCHEMA_VERSION`]. An older version is moved
+//!   forward by the steps of [`SCHEMA_STEPS`], one per version, each in one transaction; a newer version (a
+//!   later build wrote the file) or another application id is refused, and nothing is changed. Until the M2c
+//!   freeze there was no step: schema v0 changed without migration. The freeze added the step from v0 to v1,
+//!   which keeps every schema object (v1 is v0 as it stood at the freeze, checked against the build's schema
+//!   by [`db::open_older`]) and sets `user_version` to 1. Each step runs in its own transaction, with
+//!   `user_version` set in the same transaction, so a crash leaves either version.
+//! - Blobs: every stored blob whose format version is older than the version this build writes is decoded and
+//!   written again at the current version ([`reencode`]); a blob already at the current version is left as it
+//!   is, so a second run changes nothing. The values are the decoded values (the quantized LSBs do not change),
+//!   so the migrated store reads exactly as before. Covered: stage rows, raw chunks and ticks, rollups, process
+//!   blocks and session summaries; the other blobs (inventory, label rollups, episode top images, event
+//!   payloads) have one version only. Quarantined rows are left as they are.
+//!
+//! The rewrite runs table by table in transactions of at most [`BATCH`] rows on a connection of this build's
+//! schema ([`db::open`], which refuses a file of another schema), in passes bounded by a [`Budget`]
+//! ([`rewrite_pass`]). `perfy-collector migrate` runs the schema steps and the whole rewrite with no writer on
+//! the file (it holds `perfy.lock`). A host at start runs only the schema steps ([`migrate_schema`], R2-F02):
+//! every build decodes every older blob version, so nothing needs the rewrite before the host serves, and the
+//! writer continues it in its maintenance passes on its own connection, with a row and time budget per pass,
+//! until the [`REWRITE_KEY`] mark says this build's versions are reached. Failpoint `migrate.before_commit`.
+
+use crate::chunk::{decode_chunk, encode_chunk};
+use crate::db::{self, Access, DbError};
+use crate::envelope::BlobKind;
+use crate::failpoint;
+use crate::labels::{self, SessionRow};
+use crate::procs::{self, decode_proc_block, encode_proc_block};
+use crate::quarantine::{self, CorruptRow, Origin};
+use crate::rollup;
+use crate::stage::{self, decode_stage, encode_stage};
+use crate::ticks::{decode_ticks, encode_ticks};
+use perfy_model::time::Timestamp;
+use rusqlite::Connection;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// Rows rewritten per transaction.
+pub const BATCH: usize = 256;
+/// Failpoint inside each rewrite transaction, before its commit (a registered name, BC-660).
+pub const FAILPOINT: &str = failpoint::MIGRATE_BEFORE_COMMIT;
+
+/// One schema step: from `from` to `from + 1`, in the transaction it is given.
+pub struct SchemaStep {
+    pub from: i64,
+    pub what: &'static str,
+    pub apply: fn(&Connection) -> rusqlite::Result<()>,
+}
+
+/// The schema steps, in version order.
+pub const SCHEMA_STEPS: &[SchemaStep] = &[SchemaStep {
+    from: 0,
+    what: "schema v0 to v1 (the format frozen at M2c: the same objects, user_version 1)",
+    apply: v0_to_v1,
+}];
+
+/// v0 to v1: no object changes (the objects were checked by [`db::open_older`]).
+fn v0_to_v1(_conn: &Connection) -> rusqlite::Result<()> {
+    Ok(())
+}
+
+/// A kind of stored blob that has more than one format version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Blob {
+    Stage,
+    Chunk,
+    Ticks,
+    Rollup,
+    Processes,
+    SessionSummary,
+}
+
+impl Blob {
+    pub const ALL: [Blob; 6] = [
+        Blob::Stage,
+        Blob::Chunk,
+        Blob::Ticks,
+        Blob::Rollup,
+        Blob::Processes,
+        Blob::SessionSummary,
+    ];
+
+    /// The table and column that hold it.
+    pub fn column(self) -> (&'static str, &'static str) {
+        match self {
+            Blob::Stage => ("stage", "data"),
+            Blob::Chunk => ("raw_chunk", "data"),
+            Blob::Ticks => ("raw_ticks", "data"),
+            Blob::Rollup => ("rollup", "data"),
+            Blob::Processes => ("proc_block", "data"),
+            Blob::SessionSummary => ("workload_session", "summary"),
+        }
+    }
+
+    /// The format version this build writes.
+    pub fn current(self) -> u8 {
+        match self {
+            Blob::Stage => stage::VERSION,
+            Blob::Chunk => crate::chunk::VERSION,
+            Blob::Ticks => crate::ticks::VERSION,
+            Blob::Rollup => rollup::VERSION,
+            Blob::Processes => procs::BLOCK_VERSION,
+            Blob::SessionSummary => labels::SUMMARY_VERSION,
+        }
+    }
+
+    /// Where a row whose blob does not decode goes, and the column that places it on the timeline; `None`
+    /// for the session summaries, which have no quarantine origin.
+    fn origin(self) -> Option<(Origin, &'static str)> {
+        match self {
+            Blob::Stage => Some((Origin::Stage, "t0")),
+            Blob::Chunk => Some((Origin::RawChunk, "block_start")),
+            Blob::Ticks => Some((Origin::RawTicks, "block_start")),
+            Blob::Rollup => Some((Origin::Rollup, "day")),
+            Blob::Processes => Some((Origin::ProcBlock, "block_start")),
+            Blob::SessionSummary => None,
+        }
+    }
+
+    fn kind(self) -> Option<BlobKind> {
+        match self {
+            Blob::Stage => Some(BlobKind::Stage),
+            Blob::Chunk => Some(BlobKind::Chunk),
+            Blob::Ticks => Some(BlobKind::Ticks),
+            Blob::Rollup => Some(BlobKind::Rollup),
+            Blob::Processes => Some(BlobKind::Processes),
+            Blob::SessionSummary => None,
+        }
+    }
+
+    /// The format version a stored blob says it has (the envelope's version byte, or the first byte of a
+    /// summary); `None` for bytes too short or of another envelope kind.
+    pub fn version_of(self, bytes: &[u8]) -> Option<u8> {
+        match self.kind() {
+            Some(kind) => (bytes.get(..2) == Some(b"PF".as_slice())
+                && bytes.get(2) == Some(&(kind as u8)))
+            .then(|| bytes.get(3).copied())
+            .flatten(),
+            None => bytes.first().copied(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum MigrateError {
+    Db(DbError),
+    /// The file is not a Perfy database.
+    Foreign(i64),
+    /// A later build wrote the file: this build cannot read or migrate it.
+    Newer {
+        file: i64,
+        build: i64,
+    },
+    /// No step moves the schema on from this version.
+    NoStep(i64),
+    /// A blob of a format version newer than this build writes (a later build wrote it): the migration stops
+    /// before any write of its batch, and the row is not quarantined.
+    NewerBlob {
+        blob: Blob,
+        row: i64,
+        version: u8,
+    },
+}
+
+impl fmt::Display for MigrateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MigrateError::Db(e) => write!(f, "{e}"),
+            MigrateError::Foreign(id) => write!(f, "not a Perfy database (application id {id:#x})"),
+            MigrateError::Newer { file, build } => write!(
+                f,
+                "the database has schema version {file}, newer than this build's {build}: use a later build"
+            ),
+            MigrateError::NoStep(v) => write!(f, "no migration from schema version {v}"),
+            MigrateError::NewerBlob { blob, row, version } => write!(
+                f,
+                "{blob:?} row {row} has format version {version}, newer than this build's {}: use a later build",
+                blob.current()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MigrateError {}
+
+impl From<DbError> for MigrateError {
+    fn from(e: DbError) -> Self {
+        MigrateError::Db(e)
+    }
+}
+
+impl From<rusqlite::Error> for MigrateError {
+    fn from(e: rusqlite::Error) -> Self {
+        MigrateError::Db(DbError::Sqlite(e))
+    }
+}
+
+/// The blob written again at the current version, or `None` when it is at the current version already (a
+/// no-op: the bytes stay). An error names why the blob does not decode.
+pub fn reencode(blob: Blob, bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    if blob.version_of(bytes) == Some(blob.current()) {
+        return Ok(None);
+    }
+    let e = |e: &dyn fmt::Display| e.to_string();
+    let out = match blob {
+        Blob::Stage => encode_stage(&decode_stage(bytes).map_err(|x| e(&x))?).map_err(|x| e(&x))?,
+        Blob::Chunk => encode_chunk(&decode_chunk(bytes).map_err(|x| e(&x))?).map_err(|x| e(&x))?,
+        Blob::Ticks => encode_ticks(&decode_ticks(bytes).map_err(|x| e(&x))?).map_err(|x| e(&x))?,
+        Blob::Rollup => {
+            rollup::encode(&rollup::decode(bytes).map_err(|x| e(&x))?).map_err(|x| e(&x))?
+        }
+        Blob::Processes => {
+            encode_proc_block(&decode_proc_block(bytes).map_err(|x| e(&x))?).map_err(|x| e(&x))?
+        }
+        Blob::SessionSummary => {
+            // The summary holds the lists only; the columns of the row are not part of the blob.
+            let mut row = SessionRow {
+                workload: 1,
+                start: Timestamp::from_micros(0),
+                end: Timestamp::from_micros(1),
+                seconds: 1,
+                version: 0,
+                states: Vec::new(),
+                limiters: Vec::new(),
+                peaks: Vec::new(),
+                means: Vec::new(),
+                top: Vec::new(),
+                fps_p50: None,
+                fps_p1: None,
+            };
+            labels::decode_summary(&mut row, bytes).map_err(|x| e(&x))?;
+            labels::encode_summary(&row)
+        }
+    };
+    Ok(Some(out))
+}
+
+/// What a database holds and what a migration would do.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Plan {
+    pub file_version: i64,
+    pub build_version: i64,
+    /// The schema steps to apply.
+    pub steps: Vec<&'static str>,
+    /// Rows per blob kind and format version.
+    pub blobs: BTreeMap<(Blob, Option<u8>), u64>,
+    /// Older rows that do not decode and that the migration leaves as they are, per blob kind: the kinds
+    /// without a quarantine origin (session summaries; the other kinds' undecodable rows are moved to
+    /// quarantine by the migration). Counted apart, so that the plan after a migration that skipped them is a
+    /// no-op (track S follow-up 5).
+    pub undecodable: BTreeMap<Blob, u64>,
+}
+
+impl Plan {
+    /// Rows whose blob is older than the current version (or of no readable version), less those the migration
+    /// leaves as they are ([`Plan::undecodable`]). A blob newer than this build is not work: the migration stops
+    /// at it ([`Plan::newer`], freeze review I5).
+    pub fn to_rewrite(&self) -> u64 {
+        let older: u64 = self
+            .blobs
+            .iter()
+            .filter(|((blob, v), _)| v.is_none_or(|v| v < blob.current()))
+            .map(|(_, n)| *n)
+            .sum();
+        older.saturating_sub(self.undecodable.values().sum())
+    }
+
+    /// Rows whose blob a later build wrote: the migration stops at the first of them ([`MigrateError::NewerBlob`]).
+    pub fn newer(&self) -> u64 {
+        self.blobs
+            .iter()
+            .filter(|((blob, v), _)| v.is_some_and(|v| v > blob.current()))
+            .map(|(_, n)| *n)
+            .sum()
+    }
+
+    /// Whether the migration has nothing to do and nothing that stops it.
+    pub fn is_noop(&self) -> bool {
+        self.steps.is_empty() && self.to_rewrite() == 0 && self.newer() == 0
+    }
+}
+
+/// The schema version check: the steps from the file's version to this build's, or why there is none.
+pub fn schema_steps(file: i64, build: i64) -> Result<Vec<&'static SchemaStep>, MigrateError> {
+    if file > build {
+        return Err(MigrateError::Newer { file, build });
+    }
+    (file..build)
+        .map(|v| {
+            SCHEMA_STEPS
+                .iter()
+                .find(|s| s.from == v)
+                .ok_or(MigrateError::NoStep(v))
+        })
+        .collect()
+}
+
+fn checked(path: &Path) -> Result<(i64, Vec<&'static SchemaStep>), MigrateError> {
+    let (app, version) = db::probe(path)?;
+    if app != db::APPLICATION_ID {
+        return Err(MigrateError::Foreign(app));
+    }
+    Ok((version, schema_steps(version, db::SCHEMA_VERSION)?))
+}
+
+fn count_blobs(conn: &Connection, plan: &mut Plan) -> Result<(), MigrateError> {
+    for blob in Blob::ALL {
+        let (table, column) = blob.column();
+        let mut st = conn.prepare(&format!("SELECT {column} FROM {table}"))?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let bytes: Vec<u8> = r.get(0)?;
+            let version = blob.version_of(&bytes);
+            *plan.blobs.entry((blob, version)).or_default() += 1;
+            // Only a kind with no quarantine origin is decoded here (session summaries, small): the migration
+            // leaves its undecodable rows in place, so they are not work to do.
+            if blob.origin().is_none()
+                && version.is_none_or(|v| v < blob.current())
+                && reencode(blob, &bytes).is_err()
+            {
+                *plan.undecodable.entry(blob).or_default() += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads what a migration of the database at `path` would do, without changing it.
+pub fn plan(path: &Path) -> Result<Plan, MigrateError> {
+    let (file_version, steps) = checked(path)?;
+    let mut plan = Plan {
+        file_version,
+        build_version: db::SCHEMA_VERSION,
+        steps: steps.iter().map(|s| s.what).collect(),
+        blobs: BTreeMap::new(),
+        undecodable: BTreeMap::new(),
+    };
+    let conn = if steps.is_empty() {
+        db::open(path, Access::ReadOnly)?
+    } else {
+        db::open_older(path, Access::ReadOnly)?
+    };
+    count_blobs(&conn, &mut plan)?;
+    Ok(plan)
+}
+
+/// What a migration did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Report {
+    pub steps: Vec<&'static str>,
+    /// Rows rewritten per blob kind.
+    pub rewritten: BTreeMap<Blob, u64>,
+    /// Rows whose blob does not decode, moved to quarantine, per blob kind (T4-F02).
+    pub quarantined: BTreeMap<Blob, u64>,
+    /// Rows whose blob does not decode and that have no quarantine origin (session summaries), left as they
+    /// are: their ids per blob kind.
+    pub skipped: BTreeMap<Blob, Vec<i64>>,
+}
+
+/// The `job_state` mark of the blob rewrite (R2-F02): set when a rewrite pass reached the end of every table,
+/// to [`versions_mark`] (the blob versions this build writes, not a time). A writer whose store holds this
+/// build's mark skips the rewrite; a build that writes a newer blob version has another mark, so its writer
+/// rewrites once.
+pub const REWRITE_KEY: &str = "migrate/blob_versions";
+
+/// The blob versions this build writes, one byte per kind of [`Blob::ALL`], as the value of [`REWRITE_KEY`].
+pub fn versions_mark() -> i64 {
+    Blob::ALL
+        .iter()
+        .fold(0i64, |mark, blob| (mark << 8) | i64::from(blob.current()))
+}
+
+/// True when the store's blobs may be older than this build's: the rewrite mark is missing or another
+/// build's.
+pub fn rewrite_needed(conn: &Connection) -> rusqlite::Result<bool> {
+    Ok(crate::jobs::mark(conn, REWRITE_KEY)?.is_none_or(|m| m.micros() != versions_mark()))
+}
+
+/// Where a blob rewrite stands: the kind of [`Blob::ALL`] it is at and the last row id it scanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cursor {
+    kind: usize,
+    last_id: i64,
+}
+
+impl Cursor {
+    /// Before the first row of the first kind.
+    pub const START: Cursor = Cursor {
+        kind: 0,
+        last_id: i64::MIN,
+    };
+}
+
+/// The `job_state` key holding the blob versions ([`versions_mark`]) the saved rewrite position leads to (freeze
+/// review I2): a position saved by a build that writes other versions is not used.
+pub const POSITION_TARGET_KEY: &str = "migrate/rewrite_target";
+
+/// The `job_state` key of the last row id the rewrite scanned in `blob`'s table, `i64::MAX` once that table is
+/// done (freeze review I2; keyed by table and column, so that the order of [`Blob::ALL`] does not matter).
+fn position_key(blob: Blob) -> String {
+    let (table, column) = blob.column();
+    format!("{POSITION_PREFIX}{table}.{column}")
+}
+
+/// Where an unfinished rewrite towards this build's blob versions stopped (freeze review I2: a restart goes on
+/// from the last committed batch instead of rescanning from the first row); [`Cursor::START`] without a saved
+/// position or with one saved for other versions.
+pub fn saved_cursor(conn: &Connection) -> rusqlite::Result<Cursor> {
+    let target = crate::jobs::mark(conn, POSITION_TARGET_KEY)?;
+    if target.map(Timestamp::micros) != Some(versions_mark()) {
+        return Ok(Cursor::START);
+    }
+    for (kind, blob) in Blob::ALL.iter().enumerate() {
+        match crate::jobs::mark(conn, &position_key(*blob))?.map(Timestamp::micros) {
+            Some(i64::MAX) => continue,
+            Some(last_id) => return Ok(Cursor { kind, last_id }),
+            None => {
+                return Ok(Cursor {
+                    kind,
+                    last_id: i64::MIN,
+                });
+            }
+        }
+    }
+    Ok(Cursor {
+        kind: Blob::ALL.len(),
+        last_id: i64::MIN,
+    })
+}
+
+/// Saves `cursor` (the tables before its kind done, its table scanned up to its last id) in one transaction, after
+/// the batch it covers was committed; a crash between the two rescans that one batch, which rewrites nothing twice.
+fn save_position(conn: &Connection, cursor: Cursor) -> rusqlite::Result<()> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| -> rusqlite::Result<()> {
+        let target = crate::jobs::mark(conn, POSITION_TARGET_KEY)?.map(Timestamp::micros);
+        if target != Some(versions_mark()) {
+            clear_position(conn)?;
+            crate::jobs::set_mark(
+                conn,
+                POSITION_TARGET_KEY,
+                Timestamp::from_micros(versions_mark()),
+            )?;
+        }
+        for (kind, blob) in Blob::ALL.iter().enumerate() {
+            let at = match kind.cmp(&cursor.kind) {
+                std::cmp::Ordering::Less => i64::MAX,
+                std::cmp::Ordering::Equal => cursor.last_id,
+                std::cmp::Ordering::Greater => break,
+            };
+            crate::jobs::set_mark(conn, &position_key(*blob), Timestamp::from_micros(at))?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => conn.execute_batch("COMMIT"),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+const POSITION_PREFIX: &str = "migrate/rewrite_at/";
+
+/// Removes the saved position (the rewrite is done, or a position of other versions is replaced).
+fn clear_position(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM job_state WHERE name = ?1 OR substr(name, 1, length(?2)) = ?2",
+        [POSITION_TARGET_KEY, POSITION_PREFIX],
+    )?;
+    Ok(())
+}
+
+/// What one rewrite pass may use (R2-F02): it stops after `rows` scanned rows or once `time` has passed,
+/// whichever comes first, and always scans at least one row, so that every pass makes progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    pub rows: usize,
+    pub time: Duration,
+}
+
+impl Budget {
+    /// No limit: the whole rewrite in one call (`perfy-collector migrate`, no writer running).
+    pub const UNLIMITED: Budget = Budget {
+        rows: usize::MAX,
+        time: Duration::MAX,
+    };
+}
+
+/// Runs only the schema steps of the database at `path` (R2-F02: what a host does at start, before the writer
+/// opens the store); returns the steps applied. Each step runs in its own transaction with its `user_version`.
+pub fn migrate_schema(path: &Path) -> Result<Vec<&'static str>, MigrateError> {
+    let (_, steps) = checked(path)?;
+    let mut done = Vec::new();
+    if steps.is_empty() {
+        return Ok(done);
+    }
+    // The steps run on a connection of the older schema (db::open refuses it).
+    let conn = db::open_older(path, Access::ReadWrite)?;
+    db::keep_logs_on_close(&conn)?;
+    for step in steps {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> rusqlite::Result<()> {
+            (step.apply)(&conn)?;
+            conn.pragma_update(None, "user_version", step.from.saturating_add(1))?;
+            failpoint::hit(FAILPOINT);
+            Ok(())
+        })();
+        match result {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e.into());
+            }
+        }
+        done.push(step.what);
+    }
+    db::fold_log(&conn)?;
+    Ok(done)
+}
+
+/// Migrates the database at `path` to this build's format: the schema steps, then every older blob. No writer
+/// may run on it. A second run does nothing.
+pub fn migrate(path: &Path) -> Result<Report, MigrateError> {
+    let mut report = Report {
+        steps: migrate_schema(path)?,
+        ..Report::default()
+    };
+    let conn = db::open(path, Access::ReadWrite)?;
+    db::keep_logs_on_close(&conn)?;
+    let mut cursor = Cursor::START;
+    while !rewrite_pass(&conn, &mut cursor, Budget::UNLIMITED, &mut report)? {}
+    db::fold_log(&conn)?;
+    Ok(report)
+}
+
+/// One bounded pass of the blob rewrite on a connection of this build's schema (the writer's, in its
+/// maintenance passes, R2-F02; or [`migrate`]'s): rewrites the older blobs from `cursor` on, within `budget`,
+/// adding to `report`, and moves `cursor` past the rows it scanned. Returns true once every table is done: the
+/// [`REWRITE_KEY`] mark is then set. A crash or an error leaves every committed batch; the rows of the batch in
+/// progress keep their older blob, which a later pass rewrites.
+pub fn rewrite_pass(
+    conn: &Connection,
+    cursor: &mut Cursor,
+    budget: Budget,
+    report: &mut Report,
+) -> Result<bool, MigrateError> {
+    let started = Instant::now();
+    let mut scanned = 0usize;
+    while let Some(&blob) = Blob::ALL.get(cursor.kind) {
+        if scanned > 0 && (scanned >= budget.rows || started.elapsed() >= budget.time) {
+            return Ok(false);
+        }
+        let (table, column) = blob.column();
+        let limit = BATCH.min(budget.rows.saturating_sub(scanned)).max(1);
+        let batch: Vec<(i64, Vec<u8>)> = {
+            let mut st = conn.prepare(&format!(
+                "SELECT id, {column} FROM {table} WHERE id > ?1 ORDER BY id LIMIT ?2"
+            ))?;
+            st.query_map((cursor.last_id, limit as i64), |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?
+        };
+        if batch.is_empty() {
+            *cursor = Cursor {
+                kind: cursor.kind.saturating_add(1),
+                last_id: i64::MIN,
+            };
+            save_position(conn, *cursor)?;
+            continue;
+        }
+        let mut changes = Vec::new();
+        let mut corrupt = Vec::new();
+        let mut last = cursor.last_id;
+        for (id, bytes) in &batch {
+            if let Some(version) = blob.version_of(bytes).filter(|v| *v > blob.current()) {
+                return Err(MigrateError::NewerBlob {
+                    blob,
+                    row: *id,
+                    version,
+                });
+            }
+            match reencode(blob, bytes) {
+                Ok(Some(new)) => changes.push((*id, new)),
+                Ok(None) => {}
+                // T4-F02: one undecodable row must not stop the rewrite of every later row for good.
+                Err(why) => corrupt.push((*id, why)),
+            }
+            last = *id;
+            scanned = scanned.saturating_add(1);
+            // One decode can take a tenth of a second (a 4 h process block): the time is checked per row.
+            if started.elapsed() >= budget.time {
+                break;
+            }
+        }
+        for (id, why) in corrupt {
+            match blob.origin() {
+                Some((origin, time)) => {
+                    let ts: i64 = conn.query_row(
+                        &format!("SELECT {time} FROM {table} WHERE id = ?1"),
+                        [id],
+                        |r| r.get(0),
+                    )?;
+                    let row = CorruptRow {
+                        origin,
+                        id,
+                        ts: Timestamp::from_micros(ts),
+                        reason: format!("migration: {why}"),
+                    };
+                    if quarantine::move_row(conn, &row)?.is_some() {
+                        *report.quarantined.entry(blob).or_default() += 1;
+                    }
+                }
+                None => report.skipped.entry(blob).or_default().push(id),
+            }
+        }
+        if !changes.is_empty() {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let result = (|| -> rusqlite::Result<()> {
+                let mut up =
+                    conn.prepare(&format!("UPDATE {table} SET {column} = ?1 WHERE id = ?2"))?;
+                for (id, new) in &changes {
+                    up.execute((new, id))?;
+                }
+                failpoint::hit(FAILPOINT);
+                Ok(())
+            })();
+            match result {
+                Ok(()) => conn.execute_batch("COMMIT")?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e.into());
+                }
+            }
+            *report.rewritten.entry(blob).or_default() += changes.len() as u64;
+        }
+        cursor.last_id = last;
+        save_position(conn, *cursor)?;
+    }
+    crate::jobs::set_mark(conn, REWRITE_KEY, Timestamp::from_micros(versions_mark()))?;
+    clear_position(conn)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+#[path = "migrate_tests.rs"]
+mod tests;

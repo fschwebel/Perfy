@@ -1,0 +1,423 @@
+# Changelog
+
+The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
+package; the date is the day the package was built (UTC). The window shows this file under Settings, About.
+
+## Unreleased
+
+- Settings, History and recording: the default history choice "All" is now called "Keep summaries", since it keeps
+  the per-second data 30 days and the minute data a year. Its size reads as it is after one year, then what it adds
+  each year, and every choice says what it keeps.
+- A new history choice, Keep everything, keeps the per-second and minute data forever too. Settings shows what it
+  adds each year and warns that its disk use grows without bound; going back to a shorter choice asks first and
+  waits 12 hours, as every shortening does.
+- If the service cannot read its settings file at start, it still keeps at least what the last saved choice keeps.
+- Perfy looks for the NZXT Kraken 2023 Elite, Kraken 2024 Elite RGB, Kraken 2024 Plus and Kraken Z53/Z63/Z73 as
+  well as the Kraken 2023 (not every model confirmed yet). A cooler that sends no reading without being asked,
+  which Perfy never does, is named and shown as waiting, not as an error.
+- On every MSI 800-series board, AMD or Intel, the board note says that the input names follow the layout of those
+  boards, checked against HWiNFO on one of them; other MSI boards keep the "unverified" note.
+- The Storage tile shows an SSD's read and write rate and its latency instead of its active time, which reads
+  100 % on an NVMe drive far below its throughput; the disk card names an SSD's active time "Requests outstanding".
+  Hard disks keep active time.
+- Compare, the Timeline, Advice and the report name workloads as the window does ("Gaming sessions",
+  "local AI sessions"); a DDR4 module's rating names XMP instead of "EXPO or XMP".
+- Compare's change list leaves out changes of minor churn only (an agent restart, adapters renumbered); a
+  "Show minor changes" box brings them back.
+- The integrated-graphics advice says how to get a picture back if the graphics card stays black once the
+  integrated graphics are off: restart, the BIOS screen, Safe Mode, clearing the CMOS.
+
+## 0.1.900 - 2026-11-07
+
+- The SoC voltage advice ignores the hours in which the Ryzen Master readings were impossible (0 V, spikes),
+  so a blocked SDK no longer raises a false Alert; the SoC voltage's plausible range is 0.5 to 2.0 V.
+
+## 0.1.899 - 2026-11-07
+
+- After an upgrade, opening Perfy starts the Perfy agent by itself: no more click on Start Perfy agent, unless the
+  agent is turned off in Windows' Startup apps.
+- The Processes card on Now ends with an Open Task Manager button, for every process and its details.
+
+## 0.1.897 - 2026-11-07
+
+- Now's cards stand in two columns at most: a wide window gives wider cards instead of a third column.
+
+## 0.1.885 - 2026-11-06
+
+- Now's cards stand in columns set by the window width alone: one below a window of about 1 530 points, two from
+  there and three from about 2 150. Resizing the window no longer makes the columns jump, and every card keeps its
+  full form.
+- The upgrade check no longer fails an installation when the Ryzen Master readings are blocked by another program
+  (AMD Software); the result records it instead.
+
+## 0.1.878 - 2026-11-06
+
+- Now is easier to take in at a glance: the time, workload, limiter and session in one line under the title, and
+  larger tiles with the number in large type and the 5-minute chart as a line under the text.
+- Now's detail cards stack in columns without gaps, and each 15-minute range is one "minimum - maximum" column.
+- A helper that keeps failing is restarted every 10 minutes instead of every minute, and its line says it keeps
+  failing rather than crashing.
+- Ryzen Master readings that the SDK reports with impossible limits (for example a power limit under 1 W) are
+  refused instead of being shown and stored.
+- When the Ryzen Master readings fail, Sensors & coverage names the likely cause: AMD Software's own CPU metrics
+  (CPUMetricsServer.exe), which use the same SDK.
+
+## 0.1.859 - 2026-11-05
+
+- A new look: the Inter font with clear text sizes, cards, icons beside each page in the side bar, and an accent
+  colour that follows the one chosen in Windows Settings (Settings, Appearance, "Accent colour" switches to Perfy's
+  own). In a narrow window the side bar shows its icons only.
+- Know your PC is easier to read: topics as cards per subject with a short summary, lessons in larger text with
+  this PC's own values in bold and gathered under "On your PC", and Previous and Next to go through the topics.
+- Status lines with a coloured dot wrap under their text instead of under the dot, and the processor card shows
+  power and current limits above 100 W or 100 A in full.
+- Settings, About names the Inter font and the Lucide icons with their licences ("Font licences").
+- A safety stop of PawnIO whose mark the service could not write now says so, instead of showing a command that
+  would find nothing.
+- A graphics card or adapter that was removed is named by its model, not by its PCI id.
+- Advice ranks an item by its place among the items shown.
+- The safety guard of the Ryzen Master and PawnIO readings no longer turns them off for a change that other software
+  makes on its own at the same moment (Windows at startup, WSL, another vendor's updater); a new driver still does.
+- Perfy's entries in the Windows Event Viewer show their text instead of "The description for Event ID ... cannot be
+  found".
+
+## 0.1.836 - 2026-11-04
+
+- Now takes its second and third columns back by itself when a wide card narrows again, without resizing the window;
+  the wide forms of its tables and the table beside the Measurements charts do the same.
+- Unplugged drives, adapters and GPUs share one calm line per card, "Not connected: ...", with each device's detail
+  on hover, instead of one line each ("no activity data") or blocks of stale rows that a drive read only a few
+  seconds could keep for hours.
+
+## 0.1.818 - 2026-11-04
+
+- New workload "Rendering": Perfy recognises 3D renderers, video editors and encoders by what they use (processor,
+  graphics card or video encoder), shows them on every page and gives render advice; `perfy run --workload render`
+  marks a render you start.
+- Perfy recognises 86 more build tools, and after the upgrade it relabels the stored history once in the background;
+  the own-cost card shows how far that relabel is, the time left, and that it pauses while a game runs.
+- A second whose data is missing stays unlabelled instead of being counted as idle, and a short stall no longer cuts a
+  build or a render in two.
+- Components has a Battery card on laptops; the sources summary counts a desktop's missing battery, Wi-Fi or SATA
+  drives apart ("3 have no device here") instead of as problems.
+- Hard disks no longer show an amber "Wear - no value" line: each drive gets only the values it reports.
+- Clearer advice: the memory profile is named XMP, DOCP or EXPO for this PC, the WSL memory advice no longer assumes
+  a .wslconfig file, and a tool or file Perfy could not check is said so instead of being reported as a finding.
+- The window fits a 640 pt wide window, says "Not limited" everywhere, groups one second's changes per device, shows
+  times with Windows' own time zone rules, and a wide cursor label no longer breaks Measurements.
+- Upgrades: an upgrade with PawnIO already switched off no longer fails, and the broker writes its safety stop again
+  when it could not record it; the admin steps refuse to run while such a stop is not recorded.
+
+## 0.1.798 - 2026-11-03
+
+- New page "Know your PC": 43 short lessons on how the parts of this PC work, chosen from its own hardware and
+  quoting its own values; Advice items and Hardware support rows open the lesson behind them with "Why?".
+- A sensor source that Perfy switched off after a safety check now shows as one calm "Off" notice with the command that
+  turns it back on, instead of an error on every reading; the Hardware support card no longer calls it partial.
+- PawnIO is no longer switched off when Windows changes the type of a per-user service such as WSL's file sharing.
+- The frame rate no longer drops to 0 fps for one second when the capture delivers frames in bursts.
+- An empty PawnIO reading no longer erases the processor temperature of the Ryzen Master SDK; after the upgrade Perfy
+  relabels the stored history once in the background.
+- Laptops: Perfy records the power source, the battery's capacity, wear and charge, Energy saver, the effective power
+  mode, the chassis, the lid and Modern Standby, and shows the battery on the Hardware support card and in
+  Measurements.
+- Drives: each drive's bus is recorded and shown, a drive with no health source is named on the Hardware support card,
+  and the wear of SATA SSDs is read from their statistics.
+- The cooling advice counts the hours not checked for stress tools exactly and never writes "0 hours"; Diagnostics
+  answers at once while Perfy counts the stored samples in the background.
+- AMD processors with two core types are labelled "Core group" instead of P-cores and E-cores; with Windows in
+  Chinese, Japanese or Korean the window draws that script with a Windows font; it shows the version of nvml.dll.
+- Safer and clearer: the admin steps stop on any failed write, the staging checks run on the exact bytes staged,
+  redacted reports also hide names next to an underscore, and the README and install guide are rewritten in plain
+  words.
+
+## 0.1.760 - 2026-11-01
+
+- Perfy is now free software under the GNU General Public License, version 3 or later; Settings, About shows the
+  licence and the legal notices.
+- The graphics card's power and hotspot limit marks now reach the live labels, and after the upgrade Perfy relabels
+  the stored history once in the background (some processor use for a while).
+- Perfy's own processor use is right after the PC wakes from sleep (it read up to 140 times too high), and the health
+  card counts awake time only.
+- Compare compares the workload of the sessions it compares: one game session against one build is no longer called
+  comparable.
+- Advice matches devices by what they are, not by their position, so turning off the integrated graphics no longer
+  raises "Resizable BAR is off again"; every concluded check says how sure Perfy is, and no purchase is advised from
+  time that could not be checked for stress tests.
+- Advice explains a graphics card held at its power limit in games and VR, names the upscaler of the card's maker, and
+  the local-AI memory history names the program that runs the model, with its own memory.
+- New "perfy report --hardware" writes a redacted hardware report for a support request, and the Hardware support card
+  copies its lines with one button.
+- Window fixes: the chart cursor reads the nearest sample, also of slow sensors; exports keep every tag of a second
+  written by a service of this version; counts, tables and the CPU heat strip fit narrow windows and large text sizes;
+  a renamed graphics card stays one device in the change lists.
+- Better support for more PCs: processors with several processor groups or memory nodes, two graphics cards, AMD
+  processors with two kinds of cores, Intel processors on Now, Timeline and the charts, and NPUs no longer counted as
+  graphics cards.
+- Safer: the window starts the agent and Explorer without passing its own handles, the board-sensor helper loads only
+  the modules the processor needs, and release builds carry no build-machine paths.
+
+## 0.1.448 - 2026-10-19
+
+- A graphics card running at its power limit is now marked "power" on the Timeline and in Explain, and one at its
+  hotspot temperature limit "thermal"; these marks could not appear before.
+- On AMD cards Perfy reads the power limit set in AMD Software, read only; for the RX 9070 family it falls back to
+  the standard values of the RX 9070 family.
+- A local AI model that runs entirely on the graphics card is no longer labelled idle.
+- An AI model split between the processor and the graphics card is no longer reported as running out of graphics
+  memory.
+- Advice words limits more carefully: a higher short-term Intel limit is described within its time window, Intel
+  power ceilings stop at Intel's figure for the model, and Perfy says when it could not check a temperature.
+- Disk fill-level advice keeps the other drives' history when one drive cannot be read.
+- Smaller fixes: the wall-power lines add up to the headline, a disk lane on Bottlenecks is named by its drive
+  letters, the Support card names the connected network adapters, and the chart cursor stays when the pointer
+  leaves.
+
+## 0.1.392 - 2026-10-17
+
+- The wall-power estimate works again on a PC whose integrated graphics are switched off: it no longer waits
+  for a reading from a graphics card that is not there.
+- Board sensors through PawnIO (motherboard temperatures and fans) no longer switch themselves off when
+  another program, such as a peripheral vendor's utility, starts or removes one of its own services while Perfy starts.
+- If the board sensors were already switched off that way, they stay off until an administrator switches them
+  back on; this release brings the step that does that and checks they run again.
+
+## 0.1.382 - 2026-10-16
+
+- On Bottlenecks, the 5 min and 30 min strips now apply to the Workload and Not recorded lanes too, not only Limited
+  by, with each bin's shares in the hover. The Details button is now clearly highlighted when on.
+- Compare's result table now fits the window at any size: a long text wraps in its column instead of pushing the
+  second column off the right edge.
+- A drive whose health Perfy reads every 10 minutes no longer looks broken in a window opened in between: its rows
+  say when the reading is due, and warn only when one is really missing.
+- The statistics over the last 15 minutes say "Since 08:05:12" while a freshly opened window holds less than that,
+  so a minimum, maximum or mean never claims minutes it does not have.
+- While Perfy updates older data to the current rules after an upgrade, Advice says so at the top, with how far it
+  is; the advice may change when it ends.
+- Perfy measures per-process values again on the newest Windows 11 builds (build 26300): it checks each new build
+  before trusting it, and pauses those measurements until it has.
+- A rare case is fixed where the service, stopped at one exact moment while writing, could keep a second's
+  measurements but lose the session or episode record that belongs to them.
+
+## 0.1.361 - 2026-10-16
+
+- After an upgrade that changes how Perfy reads what limited each second, the service relabels the stored seconds in
+  the background, newest first and at low priority, so that Advice, Bottlenecks and Compare follow today's rules for
+  your past data too. Advice shows how far it is.
+- The relabel pauses while you play or use VR, while memory or the data disk is the limit, and on battery, and it
+  never reads the stored data at the same time as an Advice evaluation, so Perfy stays within its memory budget.
+- Perfy's own cost on Sensors & coverage and in doctor names the time spent relabelling while it runs.
+
+## 0.1.358 - 2026-10-15
+
+- The Now tile graphs show the last 5 minutes as the tile background: one filled area through every second, on a
+  scale that starts at zero and moves in steps of 1, 2 or 5. Drawn values no longer jump; tile texts are brighter and
+  never cut.
+- History and Timeline are now Measurements and Bottlenecks, linked both ways ("Show in Measurements", "What
+  limited this?"). On Bottlenecks, "Details" is an on/off button, each workload has its own colour, and both toggles
+  start off and are remembered.
+- A drive, network adapter or graphics card that stopped reporting (an unplugged USB stick) is one calm line instead
+  of rows of warnings, and comes back by itself.
+- Refresh on Advice reads again what you can fix (services, power plan, pagefile, Game Mode): starting a stopped
+  service clears its item at once. Every advised item now says what to do, or is shown as information.
+- The Hardware support card saves the redacted report to your Documents folder with one button, instead of a
+  command to type.
+- The Power tile has a power supply loss line, so that its parts add up to the wall power; after Reconnect it and the
+  session line keep their layout while current data arrives.
+- Compare starts on the change that can affect performance and names devices instead of raw ids; Components hides
+  unconnected board inputs and its columns fit the numbers.
+- The CPU card names its table columns more clearly, shows clocks below 1 GHz in MHz and explains why a CCD can
+  read above Tctl.
+
+## 0.1.352 - 2026-10-15
+
+- Perfy now knows Intel processors and Ryzen processors without V-Cache: P-cores, E-core clusters and CCDs are named
+  as such, Intel temperatures and power limits are prepared (read once PawnIO's Intel module is on), and the
+  classifier names long- and short-term power limits, current limit and PROCHOT.
+- Sensors & coverage starts with Hardware support: for each component, whether Perfy supports it fully, in part or
+  not, what is missing and why, and how to report it on Perfy's GitHub project page. Now shows a line you can
+  dismiss while support is partial.
+- Advice knows more processors: Intel microcode, unused integrated graphics memory, Game Mode and the power plan on
+  P-core and E-core processors, games on the E-cores, power limits and PROCHOT, with wording per processor family.
+- Advice says when the cooling lowers the all-core clock, with the clock at the start, the clock at the temperature
+  limit and what the processor reaches from a cool start; time at a power limit is not blamed on the cooler.
+- A game held steady by its own frame limiter is shown as capped, not as limited by one processor thread. Advice
+  suggests a higher-refresh display only when it would give at least 10 % more frames per second.
+- The side bar shows how many pieces of advice are to act on next to Advice, for example "Advice (5)", in the warning
+  colour when one of them is an alert.
+- The 15-minute graphs under the tiles on Now are labelled "15 min" and "now" and show the time and value under the
+  pointer; the Storage tile follows the drive with the highest average activity over the 15 minutes.
+- After Reconnect or a service restart the window waits for current data instead of showing stale ages; About no
+  longer shows an empty Unreleased section; the power cost reads in EUR when no unit is set.
+
+## 0.1.333 - 2026-10-15
+
+- The estimated wall power is a tile on Now (a 5-second mean, its split, today's energy and cost), and its History and
+  session energy are now the same in every view and over every range. The rest-of-PC allowance rises smoothly with load.
+- Describe your power supply in Settings by its rated power and its certification (80 PLUS or Cybenetics ETA); Perfy
+  uses the generic efficiency curve of that certification.
+- The 3D V-Cache CCD is marked "CCD 0 (V-Cache)" wherever Perfy names a CCD: hovers, tables, tiles, charts and
+  Components.
+- Advice is prepared about three times faster on a few weeks of data, and `perfy report --at <time>` no longer times
+  out.
+- Advice has a new SSD check: it says when a nearly full SSD writes slower than it did when emptier, with both speeds
+  and fill levels. Perfy now records how full each drive is, every minute.
+
+## 0.1.327 - 2026-10-14
+
+- Advice opens at once instead of timing out after a few weeks of data: the service prepares it in the background
+  every 10 minutes, and the page says how old it is. Each item says in plain language what was measured, why it
+  limits you, what to expect and how sure Perfy is.
+- Choose your power supply in Settings to see the PC's estimated wall power on Now, its energy per day in History
+  and per session in Sessions & events, with an optional price per kWh.
+- Sensors & coverage shows Perfy's own cost: the collector's CPU in ms per second, as a share of one core and of the
+  whole CPU, with its memory.
+- Change lists show setting changes, notes and runs first, fold minor changes and say how many they leave out.
+  Compare names each change by what changed.
+- Drive health reads in words. Components and the Timeline list the discrete graphics card first, and the History
+  heat strip marks the CCD with the 3D V-Cache.
+- The Timeline covers the whole range when it holds many short runs and shows other workloads as filtered out when
+  you choose one. Filters list only the kinds of use you have.
+- Errors from the service read as sentences on every page, and the command-line checks say when the store still has
+  its old name.
+
+## 0.1.313 - 2026-10-14
+
+- Purchase advice is sized to your machine: RAM from your typical daily peak, installed memory type and modules;
+  graphics memory from what a game or model used in a typical session. Nothing is advised when the need fits, or
+  when one try or a stress test such as OCCT made the peak.
+- The pagefile advice uses the second-highest daily commit peak of the week, never exceeds your RAM, and names the
+  program behind an unusual peak. Memory, commit and cooler advice leave out the time a stress test runs.
+- Advice for games held back by one thread says whether the 3D V-Cache die ran the game and shows only the fix that
+  applies. Games are recognised while you look at Perfy on another screen, and from 10 fps when they draw full
+  screen or keep the graphics card near full load.
+- Advice no longer lists a workload seen for less than 10 minutes without advice, drops the mean confidence from the
+  evidence line, and keeps loading after many hours of games.
+- The service uses much less CPU while the window is open, and a busy service is shown as busy (values kept, asked
+  again) instead of an error. A sensor source that keeps failing is tried again every 10 minutes.
+- Compare names each change by what changed ("Memory speed 4800 -> 6000 MT/s, 2 modules"), and Sessions lists the
+  longest sessions of the whole range.
+- On Now, headings align with their values and the small graphs and bars span their tile. Sensors & coverage warns
+  when a part of the collector keeps failing and shows each CCD's level 3 cache, with the 3D V-Cache CCD marked.
+- Settings lists every unit the window writes. A store file held open by another program is named as the reason when
+  it cannot be renamed.
+
+## 0.1.302 - 2026-10-13
+
+- Advice no longer shows progress bars for every kind of use: each card says how much it is based on while
+  that is still short, and kinds of use Perfy has not seen are not mentioned.
+- The tiles at the top of Now have one height per row, and their main value is never cut: memory reads
+  "37.2 / 61.6 GiB".
+- A new Sessions & events page lists each session with what limited it, its peaks, top programs, frame rates and
+  episodes, and the changes, notes, runs and sleeps of the period. Advice items have a Show sessions button.
+- The Timeline no longer lists runs, episodes and sessions under the lanes. Click a part of a lane, or step with
+  Left and Right, to see its time span, workload, limiter, confidence and top programs in the Explain panel, with a
+  button that opens it in Sessions & events.
+- The window now opens fully on screen: the first time it takes about 80 % of the screen it starts on, centred, and
+  after that it reopens where you left it, also maximized, as long as enough of it would be visible on a connected
+  screen.
+- The cards on Now (CPU, graphics card, memory, frame timing, drives, network) now have the same height within a row
+  and no longer change height as values change.
+
+## 0.1.299 - 2026-10-13
+
+- Now has a Pause button that holds the shown values until you resume. Its tables and tiles keep their shape while
+  values change, NVIDIA graphics cards are shown next to AMD ones, and a dedicated graphics card is listed before an
+  integrated one.
+- History has a View row: an Overview and views that each answer one question about the PC. Its graphs share the
+  same left and right edges. On the Timeline, the Runs section scrolls with the page and the longest range works.
+- A new Components page shows each part of the PC with its description, live values and health. Settings, About
+  has a Changelog button that shows this list.
+- Perfy recognises local AI inference: where the model sits (video memory or spilling into system memory), what
+  limits it, and what to change first. Now shows an AI card and the Timeline an AI phase lane.
+- Advice shows the period behind each item, how shares and headroom changed over the days, peak video memory per
+  game, a link to the matching range in History, and a warning when the SoC voltage peak exceeds 1.30 V. Compare keeps
+  BIOS and memory changes ahead of minor ones.
+- Under full load the window says "The service is busy", keeps the last values and the connection, and asks again.
+  A page that fails to draw shows a short notice while the other pages keep working.
+- Storage moves to its final format (v1, file perfy.db) at the first start after the upgrade: the service starts
+  at once and converts older data in the background. Process data takes about 30 % less space, and unused space is
+  given back to the disk every night.
+- The hardware parts are hardened: implausible readings are kept apart from statistics, floods of records and
+  requests are limited, a part that keeps failing is retried with a pause, and a slow query no longer holds the
+  service.
+
+## 0.1.233 - 2026-10-10
+
+Summary of the releases after 0.1.220 up to 0.1.233.
+
+- Advice and the top bar read more clearly: GiB with one decimal, MHz below 1 GHz, a steady top-bar text and
+  lower-case confidence words.
+- The Timeline gets a Strip selector (per second, 1, 5 and 30 minutes) with the limiter shares of each strip on hover.
+- Compare uses only like quantities over 60-second means, and Sensors & coverage lists lasting gaps.
+- Settings moves into the side bar after a separator, and workloads are named in plain words everywhere.
+- The live limiter line shows labelled fields, with the drive by letter and medium and the name of the limiting device.
+- Sources that are listed as working but have no data are flagged, and a series without a reading says why. Disks, GPUs
+  and Wi-Fi adapters that appear or reconnect later are described again.
+- Colours follow the reason of a source: a warning is a coloured dot with plain text, an NVMe critical warning or low
+  spare is coloured, and early signals stay out of the warning colour.
+- Now, History, Advice and Compare fit in a window 640 points wide.
+
+## 0.1.220 - 2026-10-10
+
+Summary of the releases after 0.1.143 up to 0.1.220.
+
+- Each graphics card and each drive is a named block on Now with its own columns. The discrete GPU is shown first.
+- Memory, storage, network and frame tiles say what they show: installed and reserved memory, the drive, both network
+  directions, and why nothing is captured. Drive amounts are in GB and MB.
+- Times, durations and large numbers are written as people read them, with a real minus sign and a named time zone and
+  unit rows in Settings. Ctrl+digit page shortcuts work on non-QWERTY keyboards, and the text size can be set to
+  100, 115 or 130 %.
+- The Timeline shows default charts when none are stored, names GPU and disk lanes, and can follow the clock. Followed
+  ranges ask again as time passes.
+- Frame capture no longer restarts during a game, and the reason of each stop or target change is logged.
+- Advice and Compare name GPUs and disks, group changes by second and device, and say which condition of an evidence
+  minimum a workload misses.
+- Motherboard readings are retried once when another monitor holds the hardware bus, and the last reading is kept
+  through one busy cycle.
+- Explain traces and event texts are worded for users, and an expected absence is said once, naming what is missing.
+
+## 0.1.143 - 2026-10-06
+
+Summary of the releases after 0.1.134 up to 0.1.143.
+
+- About, the command line and the report show the version and the build, for example 0.1.143 (5dd5f34).
+- With the optional hardware module, Perfy reads motherboard fan speeds and voltages, per-core-complex CPU temperatures
+  and memory module temperatures. The motherboard values were checked against HWiNFO, and inputs that are not
+  connected are hidden.
+- Capturing frame timings in a game costs the service less processor time.
+- Advice uses a database of BIOS and microcode facts, and knows more about the machine from its system information.
+- The installer can be upgraded by a double-click from any folder, and its setup dialog shows whether the AMD
+  monitoring SDK is present.
+
+## 0.1.134 - 2026-10-06
+
+Summary of the releases from 0.1.123 to 0.1.134.
+
+- The window gets a review pass: navigation with keyboard shortcuts, a History range bar with a navigator and gap
+  marks, a unit picker, a per-core CPU chart, and a Timeline and Explain page showing what limited the PC and when.
+- Games are detected from the per-process GPU use, and the foreground app of the signed-in user names the frame-timing
+  target.
+- Detail cards on Now for the CPU limits, per-core-complex values, memory modules, GPU, board, fans, cooler and frame
+  timing.
+- The agent restarts correctly after an upgrade, and the broker keeps its access to hardware readings only while it
+  needs them.
+- A Health section reports the size of the database and the service's own cost.
+
+## 0.1.113 - 2026-10-05
+
+Summary of the releases 0.1.86 to 0.1.113.
+
+- First releases. A background service records CPU, memory, GPU, disks, network and per-process values once per
+  second into a compact local database, with day and hour summaries and a retention limit. Nothing leaves the PC.
+- The window opens over a protected pipe and has Now, History, Sensors & coverage, Settings and Compare pages, with
+  automatic, dark and light colour modes.
+- Day-0 advice checks memory speed and timings, BIOS and microcode age, power plan, large-address (BAR) setting, disk
+  and PATH hygiene, and a report command writes a redacted Markdown report.
+- The service labels the workload (game, VR, build, AI model) and the limiting part once per second, and keeps limiter
+  episodes and workload sessions.
+- The service, the helper tools and the window never open a path that can reach the network.
+- A per-user agent adds the foreground app, input idle time and AMD graphics sensors.
+- Optional features: frame timing in games with a bundled, hash-checked PresentMon, and a hardware broker for Ryzen
+  CPU limits and per-core-complex values.
+- The installer is a per-machine package with the features Core, FrameTiming and Broker.

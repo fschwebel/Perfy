@@ -1,0 +1,86 @@
+Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
+7 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+
+D1 BIOS update: advised (Info, cost free, confidence Medium)
+  Update the BIOS: the processor runs microcode 0x12B, older than 0x12F, the revision Intel released for 13th and 14th generation desktop processors to stop a voltage increase that can make them unstable over time.
+  Evidence:
+    - inventory bios.version: 1836
+    - inventory bios.date: 2026-05-08
+    - inventory board.product: PRIME Z790-A WIFI
+    - inventory cpu.microcode: 0x0000012B
+    - derived BIOS age: 149 days on 2026-10-04
+    - inventory board.manufacturer: ASUSTeK COMPUTER INC.
+    - derived installed BIOS: bios.version shows the listed release 1836
+    - fact newest BIOS for this board: 1836 dated 2026-05-08, current as of 2026-10-06 (official ASUS support pages on www.asus.com and rog.asus.com)
+    - inventory cpu.vendor: GenuineIntel
+    - fact CPU facts table: Core i9-13900K (Raptor Lake, 13th generation): 8P + 16E cores, 32 threads, 36 MiB L3, base power 125 W, maximum turbo power 253 W, default profile PL1 253 W and PL2 253 W, TjMax 100 °C, integrated graphics UHD Graphics 770 (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
+    - inventory cpu.model: 0xB7
+    - fact first fixed microcode for this CPU: 0x0000012F, Intel's fix of the voltage increase of 13th and 14th generation desktop processors (2024) (Intel statements of 2024, as of 2026-10-15; unverified: the revision and the list of models are to be confirmed at a facts review)
+  Actions:
+    1. Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network access; the facts file can be outdated).
+    2. Before flashing, keep the BitLocker recovery key at hand and suspend BitLocker for one reboot (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell).
+    3. Flash the BIOS. The flash may reset the firmware TPM (Intel PTT): the Windows Hello PIN may need to be set up again.
+    4. The flash loads BIOS defaults: re-enable XMP (see Memory profile), Re-Size BAR (see Resizable BAR) and Intel VT-x, which WSL2 and VBS/HVCI need, and restore the fan curves.
+  Notes:
+    - After the reboot Perfy compares the BIOS and microcode, VBS and HVCI, the GPU BAR size and the configured memory speed with their values before the flash, and says what the flash reset.
+    - The BitLocker state is not in the inventory: follow the BitLocker step if a volume is protected.
+
+D2 Memory profile (XMP): advised (Info, cost free, confidence Medium)
+  Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (profile kind unknown).
+  Evidence:
+    - inventory memory.0.part_number: F5-6000J2836G16GX2-XY9Q
+    - inventory memory.0.size: 16 GiB
+    - inventory memory.0.configured_speed: 4800 MT/s
+    - inventory memory.0.speed: 4800 MT/s
+    - derived decoded memory.0.part_number: G.Skill DDR5-6000 CL28, kit of 2 x 16 GB (profile kind unknown)
+    - inventory memory.1.part_number: F5-6000J2836G16GX2-XY9Q
+    - inventory memory.1.size: 16 GiB
+    - inventory memory.1.configured_speed: 4800 MT/s
+    - inventory memory.1.speed: 4800 MT/s
+    - derived decoded memory.1.part_number: G.Skill DDR5-6000 CL28, kit of 2 x 16 GB (profile kind unknown)
+  After: D1
+  Actions:
+    1. Enable the modules' rated profile (XMP) in the BIOS. The first boot may train memory for several minutes: do not power off.
+    2. Run a dedicated memory stress test for several hours.
+    3. Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, System) for WHEA-Logger events 17, 18, 19 or 47, Kernel-Power 41 and BugCheck 1001; on any of them, roll back to JEDEC (profile disabled).
+  Ceiling: Dual-channel memory moves at most 76.8 GB/s at 4800 MT/s and 96.0 GB/s at 6000 MT/s: up to 25 % more; programs that wait on memory gain at most that, local language models that run from system memory the most, games and builds less.
+
+D13 Hybrid processor setup: advised (Info, cost free, confidence High)
+  Game Mode is off on a processor with P-cores and E-cores: Windows uses Game Mode to keep a game's threads on the P-cores. Confidence high: read from the Windows settings.
+  Evidence:
+    - inventory cpu.hybrid: yes
+    - inventory power.plan: Balanced
+    - inventory power.plan_guid: 381b4222-f694-41f0-9685-ff5bb260df2e
+    - inventory game_mode: off
+    - derived inventory taken: 2026-10-04 12:00 UTC
+  Actions:
+    1. Turn Game Mode on in Settings, Gaming, Game Mode.
+
+D12 Integrated graphics memory: ok (Info, cost free, confidence High)
+  The integrated graphics reserve 128 MiB of the 32.0 GiB of RAM: less than 1 GiB, so there is nothing to gain. Nothing to change.
+  Evidence:
+    - inventory gpu.0.kind: integrated
+    - inventory gpu.0.vram: 128 MiB
+    - inventory gpu.1.kind: discrete
+    - inventory memory.0.size: 16 GiB
+    - inventory memory.1.size: 16 GiB
+
+D5 Core placement for games: not applicable (Info, confidence High)
+  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them.
+  Evidence:
+    - inventory cpu.name: 13th Gen Intel(R) Core(TM) i9-13900K
+
+D14 Power limits: not applicable (Info, confidence High)
+  The power limits are read only through the optional PawnIO hardware access, which recorded none: this check does not apply.
+  Evidence:
+    - inventory cpu.vendor: GenuineIntel
+
+D3 Resizable BAR: insufficient evidence (Info, cost free, confidence High)
+  The Resizable BAR state of the discrete GPU is not known.
+  Evidence:
+    - inventory gpu.1.kind: discrete
+    - inventory gpu.1.vram: 16 GiB
+  Missing:
+    - inventory gpu.1.resizable_bar (known on or off) or gpu.1.bar_max
+  Notes:
+    - GPU 0 (unknown device) is not evaluated: the inventory marks it as not discrete.

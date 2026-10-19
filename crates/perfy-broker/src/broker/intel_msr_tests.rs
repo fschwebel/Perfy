@@ -1,0 +1,835 @@
+//! The IntelMSR lane against a fake IntelMSR module (cpu-support.md §8.2): the fake answers `ioctl_read_msr` per
+//! (logical processor of the calling thread, MSR) from a register fixture of `tests/fixtures/intel-msr/` and records
+//! the logical processor of each call; the fake pinning moves that "calling thread". Nothing opens a device.
+
+use super::*;
+use crate::broker::pawnio_calls::{Bus, SmnRegister};
+use crate::broker::pawnio_helper::Budget;
+use perfy_model::board::intel_msr::throttle;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+/// A register fixture: the CPU and the value (or failure) of each MSR, per package or per core rank.
+#[derive(Debug, Clone)]
+struct Fixture {
+    family: u32,
+    model: u32,
+    features: ThermalFeatures,
+    /// Logical processors per core (2 with Hyper-Threading).
+    threads: u8,
+    cores: usize,
+    package: BTreeMap<u32, Option<u64>>,
+    /// Per-core values: `None` key is every core, `Some(rank)` one core (it wins).
+    core: BTreeMap<(Option<usize>, u32), Option<u64>>,
+}
+
+fn number(s: &str) -> u64 {
+    let s = s.replace('_', "");
+    let s = s.strip_prefix("0x").unwrap_or(&s).to_owned();
+    u64::from_str_radix(&s, 16).unwrap_or_else(|e| panic!("{s}: {e}"))
+}
+
+/// Parses a fixture: `family`, `model`, `features` (`dts`, `pln`, `ptm`), `threads`, `cores`, then
+/// `pkg <msr> <value|fail>` and `core <*|rank> <msr> <value|fail>`; `#` starts a comment.
+fn fixture(text: &str) -> Fixture {
+    let mut f = Fixture {
+        family: 6,
+        model: 0xB7,
+        features: ThermalFeatures::from_eax(0x51),
+        threads: 2,
+        cores: 8,
+        package: BTreeMap::new(),
+        core: BTreeMap::new(),
+    };
+    let value = |v: &str| (v != "fail").then(|| number(v));
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap().trim();
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            [] => {}
+            ["family", v] => f.family = u32::try_from(number(v)).unwrap(),
+            ["model", v] => f.model = u32::try_from(number(v)).unwrap(),
+            ["threads", v] => f.threads = v.parse().unwrap(),
+            ["cores", v] => f.cores = v.parse().unwrap(),
+            ["features", rest @ ..] => {
+                f.features = ThermalFeatures {
+                    dts: rest.contains(&"dts"),
+                    pln: rest.contains(&"pln"),
+                    ptm: rest.contains(&"ptm"),
+                }
+            }
+            ["pkg", m, v] => {
+                f.package
+                    .insert(u32::try_from(number(m)).unwrap(), value(v));
+            }
+            ["core", which, m, v] => {
+                let rank = (*which != "*").then(|| which.parse().unwrap());
+                f.core
+                    .insert((rank, u32::try_from(number(m)).unwrap()), value(v));
+            }
+            other => panic!("fixture line {other:?}"),
+        }
+    }
+    f
+}
+
+fn scenario(name: &str) -> Fixture {
+    let text = match name {
+        "idle" => include_str!("../../tests/fixtures/intel-msr/idle.txt"),
+        "thermal-throttle" => include_str!("../../tests/fixtures/intel-msr/thermal-throttle.txt"),
+        "pl1-sustained" => include_str!("../../tests/fixtures/intel-msr/pl1-sustained.txt"),
+        "pl2-burst" => include_str!("../../tests/fixtures/intel-msr/pl2-burst.txt"),
+        "prochot-vrm" => include_str!("../../tests/fixtures/intel-msr/prochot-vrm.txt"),
+        "unlimited-board" => include_str!("../../tests/fixtures/intel-msr/unlimited-board.txt"),
+        "no-64f" => include_str!("../../tests/fixtures/intel-msr/no-64f.txt"),
+        "invalid-reading" => include_str!("../../tests/fixtures/intel-msr/invalid-reading.txt"),
+        "all-ones" => include_str!("../../tests/fixtures/intel-msr/all-ones.txt"),
+        "arrow-lake-tjmax-105" => {
+            include_str!("../../tests/fixtures/intel-msr/arrow-lake-tjmax-105.txt")
+        }
+        "core-count-30" => include_str!("../../tests/fixtures/intel-msr/core-count-30.txt"),
+        other => panic!("no scenario {other}"),
+    };
+    fixture(text)
+}
+
+impl Fixture {
+    /// The first logical processor of core `rank` (P-cores first, as Windows numbers them *(likely)*).
+    fn lp(&self, rank: usize) -> Lp {
+        let n = rank * usize::from(self.threads);
+        Lp {
+            group: u16::try_from(n / 64).unwrap(),
+            number: u8::try_from(n % 64).unwrap(),
+        }
+    }
+
+    fn rank_of(&self, lp: Lp) -> Option<usize> {
+        (0..self.cores).find(|&r| self.lp(r) == lp)
+    }
+
+    fn config(&self) -> IntelConfig {
+        IntelConfig {
+            family: self.family,
+            model: self.model,
+            features: self.features,
+            cores: (0..self.cores).map(|r| self.lp(r)).collect(),
+        }
+    }
+}
+
+/// The fake IntelMSR module: one call at a time on the "calling thread" whose processor is `current`.
+struct FakeMsr {
+    fixture: Fixture,
+    current: Rc<Cell<Option<Lp>>>,
+    /// Every call with the processor it ran on.
+    calls: Vec<(Call, Option<Lp>)>,
+    /// Virtual time, advanced by slow reads.
+    time: Rc<Cell<Duration>>,
+    /// Core ranks whose reads take 3 ms each (6 ms per core: over [`SLOW_READ`]).
+    slow: Vec<usize>,
+    /// Every read fails (a module that refuses everything).
+    fail_all: bool,
+    /// Transient failures: (core rank or `None` for a package MSR, MSR, failures left).
+    flaky: Vec<(Option<usize>, IntelMsr, u32)>,
+}
+
+impl FakeMsr {
+    fn new(fixture: Fixture, current: Rc<Cell<Option<Lp>>>) -> FakeMsr {
+        FakeMsr {
+            fixture,
+            current,
+            calls: Vec::new(),
+            time: Rc::new(Cell::new(Duration::ZERO)),
+            slow: Vec::new(),
+            fail_all: false,
+            flaky: Vec::new(),
+        }
+    }
+
+    fn reads_of(&self, m: IntelMsr) -> usize {
+        self.calls
+            .iter()
+            .filter(|(c, _)| *c == Call::ReadMsr(m))
+            .count()
+    }
+}
+
+impl Exec for FakeMsr {
+    fn call(&mut self, call: Call) -> Result<[u64; 3], CallError> {
+        let lp = self.current.get();
+        self.calls.push((call, lp));
+        let Call::ReadMsr(m) = call else {
+            panic!("{call:?} reached the IntelMSR fake");
+        };
+        let fail = || CallError {
+            code: 0x8007_001F,
+            detail: format!("{m:?}: simulated general-protection fault"),
+            fatal: false,
+        };
+        if self.fail_all {
+            return Err(fail());
+        }
+        let per_core = matches!(m, IntelMsr::ThermStatus | IntelMsr::PerfStatus);
+        let at = per_core.then(|| lp.and_then(|lp| self.fixture.rank_of(lp)));
+        if let Some(f) = self
+            .flaky
+            .iter_mut()
+            .find(|(r, x, left)| *x == m && *left > 0 && at.is_none_or(|a| a == *r))
+        {
+            f.2 -= 1;
+            return Err(CallError {
+                code: 0x8000_000A,
+                detail: format!("{m:?}: simulated transient error"),
+                fatal: false,
+            });
+        }
+        let address = m.address();
+        let value = if per_core {
+            let rank = lp.and_then(|lp| self.fixture.rank_of(lp));
+            let rank =
+                rank.unwrap_or_else(|| panic!("{m:?} on {lp:?}, not a core's first processor"));
+            if self.slow.contains(&rank) {
+                self.time.set(self.time.get() + Duration::from_millis(3));
+            }
+            self.fixture
+                .core
+                .get(&(Some(rank), address))
+                .or_else(|| self.fixture.core.get(&(None, address)))
+                .copied()
+                .unwrap_or(Some(0))
+        } else {
+            self.fixture
+                .package
+                .get(&address)
+                .copied()
+                .unwrap_or(Some(0))
+        };
+        value.map(|v| [v, 0, 0]).ok_or_else(fail)
+    }
+}
+
+/// The fake pinning: moves the fake module's calling thread; can refuse a pin or move the thread during a read.
+struct FakePinning {
+    current: Rc<Cell<Option<Lp>>>,
+    pins: Rc<RefCell<Vec<Lp>>>,
+    restores: Rc<Cell<u32>>,
+    refuse: Vec<Lp>,
+    /// Processors whose thread moves away after the first check (the second `current` differs).
+    migrate: Vec<Lp>,
+    checks: u32,
+}
+
+impl Pinning for FakePinning {
+    fn pin(&mut self, lp: Lp) -> Result<(), String> {
+        self.pins.borrow_mut().push(lp);
+        self.checks = 0;
+        if self.refuse.contains(&lp) {
+            return Err("simulated refusal".to_owned());
+        }
+        self.current.set(Some(lp));
+        Ok(())
+    }
+
+    fn current(&mut self) -> Option<Lp> {
+        self.checks += 1;
+        let now = self.current.get();
+        if self.checks >= 2 && now.is_some_and(|lp| self.migrate.contains(&lp)) {
+            let away = Lp {
+                group: 7,
+                number: 63,
+            };
+            self.current.set(Some(away));
+            return Some(away);
+        }
+        now
+    }
+
+    fn restore(&mut self) -> Result<(), String> {
+        self.restores.set(self.restores.get() + 1);
+        self.current.set(None);
+        Ok(())
+    }
+}
+
+/// One lane over a fixture, with handles on the fake's records.
+struct Rig {
+    exec: FakeMsr,
+    pinning: FakePinning,
+    cpu: IntelCpu,
+    budget: Budget,
+    start: Instant,
+    pins: Rc<RefCell<Vec<Lp>>>,
+    restores: Rc<Cell<u32>>,
+}
+
+fn rig(f: Fixture) -> Rig {
+    let current = Rc::new(Cell::new(None));
+    let pins = Rc::new(RefCell::new(Vec::new()));
+    let restores = Rc::new(Cell::new(0));
+    let cpu = IntelCpu::new(&f.config());
+    Rig {
+        exec: FakeMsr::new(f, Rc::clone(&current)),
+        pinning: FakePinning {
+            current,
+            pins: Rc::clone(&pins),
+            restores: Rc::clone(&restores),
+            refuse: Vec::new(),
+            migrate: Vec::new(),
+            checks: 0,
+        },
+        cpu,
+        budget: Budget::for_tests(),
+        start: Instant::now(),
+        pins,
+        restores,
+    }
+}
+
+impl Rig {
+    /// One cycle at `at` seconds of virtual time.
+    fn cycle(&mut self, at: f64) -> Result<Vec<BoardSample>, CallError> {
+        let base = self.start + Duration::from_secs_f64(at);
+        let time = Rc::clone(&self.exec.time);
+        time.set(Duration::ZERO);
+        let now = move || base + time.get();
+        let mut s = Session::for_tests(&mut self.exec, None, &mut self.budget, base);
+        read_cycle(&mut s, &mut self.pinning, &mut self.cpu, &now)
+    }
+}
+
+fn group(samples: &[BoardSample], g: BoardGroup) -> Option<&BoardSample> {
+    samples.iter().find(|s| s.group == g)
+}
+
+/// The package values: temperature, limit, mask, PL1, PL2, Tau.
+fn package(samples: &[BoardSample]) -> [Option<f32>; 6] {
+    let p = group(samples, BoardGroup::IntelPackage).unwrap();
+    std::array::from_fn(|i| p.get(i))
+}
+
+fn mask(bits: u32) -> Option<f32> {
+    #[allow(clippy::cast_precision_loss)]
+    Some(bits as f32)
+}
+
+/// §8.2 `idle`: 0x19C readout 60 at TjMax 100 is 40 °C on every core; the package at 40 °C, no throttle bit; PL1
+/// 125 W, PL2 253 W, Tau 28 s; VID 1.125 V.
+#[test]
+fn the_idle_scenario_gives_the_series_of_section_4_3() {
+    let mut r = rig(scenario("idle"));
+    let s = r.cycle(0.0).unwrap();
+    assert_eq!(
+        package(&s),
+        [
+            Some(40.0),
+            Some(100.0),
+            mask(0),
+            Some(125.0),
+            Some(253.0),
+            Some(28.0)
+        ]
+    );
+    let temps = group(&s, BoardGroup::IntelCoreTemperature).unwrap();
+    assert!((0..8).all(|i| temps.get(i) == Some(40.0)), "{temps:?}");
+    assert_eq!(temps.get(8), None);
+    let vid = group(&s, BoardGroup::IntelCoreVoltage).unwrap();
+    assert!((0..8).all(|i| vid.get(i) == Some(1.125)), "{vid:?}");
+}
+
+/// The throttle scenarios set the bits of the §4.3 table, and the readout gives the temperature.
+#[test]
+fn each_throttle_scenario_sets_its_bits() {
+    use throttle::*;
+    for (name, temp, bits) in [
+        ("thermal-throttle", Some(100.0), THERMAL),
+        ("pl1-sustained", Some(70.0), PL1 | POWER),
+        ("pl2-burst", Some(75.0), PL2 | POWER),
+        ("prochot-vrm", Some(65.0), PROCHOT),
+    ] {
+        let s = rig(scenario(name)).cycle(0.0).unwrap();
+        let p = package(&s);
+        assert_eq!((p[0], p[2]), (temp, mask(bits)), "{name}");
+    }
+}
+
+/// `unlimited-board`: PL1 = PL2 = 4095.875 W, kept as read (the board sets no effective limit).
+#[test]
+fn an_unlimited_board_reports_the_fifteen_bit_maximum() {
+    let s = rig(scenario("unlimited-board")).cycle(0.0).unwrap();
+    let p = package(&s);
+    assert_eq!((p[3], p[4]), (Some(4095.875), Some(4095.875)));
+}
+
+/// `no-64f` (N3B-F06): the limit-reasons read fails; after three failed reads in a row the MSR is held back for
+/// 60 s, then read once again (and held back again when it still fails). The status bits still give the mask
+/// and nothing else is lost (failure per MSR, AGENTS.md §15); the devices line names the MSR.
+#[test]
+fn a_failing_msr_is_held_back_after_three_failures_and_read_again_a_minute_later() {
+    let mut r = rig(scenario("no-64f"));
+    let mut sent = Vec::new();
+    for at in 0..62 {
+        sent.push(r.cycle(f64::from(at)).unwrap());
+        let expected = if at < 2 { at + 1 } else { 3 };
+        assert_eq!(
+            r.exec.reads_of(IntelMsr::PerfLimitReasons),
+            usize::try_from(expected).unwrap(),
+            "at {at} s"
+        );
+    }
+    for s in &sent {
+        assert_eq!(package(s)[2], mask(throttle::POWER), "the 0x1B1 power bit");
+        assert_eq!(package(s)[0], Some(70.0));
+        assert!(
+            group(s, BoardGroup::IntelCoreTemperature)
+                .unwrap()
+                .get(7)
+                .is_some()
+        );
+    }
+    // Held back from the third failure (2 s) until 62 s.
+    r.cycle(62.0).unwrap();
+    assert_eq!(r.exec.reads_of(IntelMsr::PerfLimitReasons), 4, "read again");
+    r.cycle(63.0).unwrap();
+    assert_eq!(
+        r.exec.reads_of(IntelMsr::PerfLimitReasons),
+        4,
+        "held back again"
+    );
+    assert_eq!(r.cpu.failed_msrs(), [IntelMsr::PerfLimitReasons]);
+    let f = &r.cpu.failing[&(IntelMsr::PerfLimitReasons, None)];
+    assert_eq!(f.failures, 4);
+    assert!(f.error.contains("general-protection"), "{}", f.error);
+    let mut lane = IntelLane::new(
+        Box::new(ThreadPinning::default()),
+        scenario("no-64f").config(),
+        true,
+    );
+    lane.detect();
+    if let Device::Present(cpu) = &mut lane.device {
+        *cpu = r.cpu.clone();
+    }
+    assert_eq!(lane.evidence(), " msr=8");
+    assert_eq!(lane.failures().as_deref(), Some("msr failed=1:64F"));
+}
+
+/// N3B-F06: a transient error on one core's 0x19C leaves only that core's temperature out of that cycle; the other
+/// cores keep the MSR, the same core reads it again the next second, and a package MSR that fails once is read
+/// again the next second too.
+#[test]
+fn a_transient_failure_on_one_core_leaves_the_other_cores_and_recovers() {
+    let mut r = rig(scenario("idle"));
+    r.exec.flaky = vec![
+        (Some(3), IntelMsr::ThermStatus, 1),
+        (None, IntelMsr::PackageThermStatus, 1),
+    ];
+    let first = r.cycle(0.0).unwrap();
+    let temps = group(&first, BoardGroup::IntelCoreTemperature).unwrap();
+    for rank in 0..8 {
+        assert_eq!(temps.get(rank).is_some(), rank != 3, "core {rank}");
+    }
+    assert_eq!(
+        group(&first, BoardGroup::IntelCoreVoltage).unwrap().get(3),
+        Some(1.125),
+        "0x198 of the same core is read"
+    );
+    assert_eq!(package(&first)[0], None, "0x1B1 failed once");
+    assert_eq!(
+        r.cpu.failed_msrs(),
+        [IntelMsr::ThermStatus, IntelMsr::PackageThermStatus]
+    );
+    let second = r.cycle(1.0).unwrap();
+    let temps = group(&second, BoardGroup::IntelCoreTemperature).unwrap();
+    assert!(
+        (0..8).all(|rank| temps.get(rank) == Some(40.0)),
+        "{temps:?}"
+    );
+    assert_eq!(package(&second)[0], Some(40.0));
+    assert!(r.cpu.failing.is_empty(), "{:?}", r.cpu.failing);
+    assert_eq!(r.exec.reads_of(IntelMsr::ThermStatus), 16);
+}
+
+/// N3B-F06: a per-core MSR that keeps failing on one core is held back on that core only.
+#[test]
+fn a_per_core_msr_failing_on_one_core_is_held_back_on_that_core_only() {
+    let mut r = rig(scenario("idle"));
+    r.exec.flaky = vec![(Some(5), IntelMsr::PerfStatus, u32::MAX)];
+    for at in 0..10 {
+        let s = r.cycle(f64::from(at)).unwrap();
+        let vid = group(&s, BoardGroup::IntelCoreVoltage).unwrap();
+        for rank in 0..8 {
+            assert_eq!(vid.get(rank).is_some(), rank != 5, "core {rank} at {at} s");
+        }
+    }
+    let reads_on_5 = r
+        .exec
+        .calls
+        .iter()
+        .filter(|(c, lp)| {
+            *c == Call::ReadMsr(IntelMsr::PerfStatus) && *lp == Some(r.exec.fixture.lp(5))
+        })
+        .count();
+    assert_eq!(reads_on_5, 3, "held back after three failures");
+    assert_eq!(r.exec.reads_of(IntelMsr::PerfStatus), 10 * 7 + 3);
+    assert_eq!(r.cpu.failing.len(), 1);
+    assert!(r.cpu.failing.contains_key(&(IntelMsr::PerfStatus, Some(5))));
+}
+
+/// `invalid-reading`: bit 31 clear on core 2 gives no temperature for that core only; its throttle bits and VID
+/// still count.
+#[test]
+fn an_invalid_readout_leaves_only_that_core_out() {
+    let s = rig(scenario("invalid-reading")).cycle(0.0).unwrap();
+    let temps = group(&s, BoardGroup::IntelCoreTemperature).unwrap();
+    assert_eq!(
+        (temps.get(1), temps.get(2), temps.get(3)),
+        (Some(40.0), None, Some(40.0))
+    );
+    assert_eq!(package(&s)[2], mask(throttle::THERMAL), "core 2's bit 0");
+}
+
+/// `all-ones`: every register reads all ones: no value at all, no panic, and the helper keeps reading.
+#[test]
+fn all_ones_registers_give_no_value() {
+    let mut r = rig(scenario("all-ones"));
+    for at in [0.0, 1.0] {
+        let s = r.cycle(at).unwrap();
+        assert_eq!(package(&s), [None; 6]);
+        for g in [
+            BoardGroup::IntelCoreTemperature,
+            BoardGroup::IntelCoreVoltage,
+        ] {
+            assert!(group(&s, g).unwrap().values.iter().all(Option::is_none));
+        }
+    }
+}
+
+/// `arrow-lake-tjmax-105`: model C6h, no Hyper-Threading, TjMax 105 °C: readout 60 is 45 °C.
+#[test]
+fn arrow_lake_counts_from_tjmax_105() {
+    let mut r = rig(scenario("arrow-lake-tjmax-105"));
+    let s = r.cycle(0.0).unwrap();
+    assert_eq!(package(&s)[1], Some(105.0));
+    let temps = group(&s, BoardGroup::IntelCoreTemperature).unwrap();
+    assert!((0..24).all(|i| temps.get(i) == Some(45.0)), "{temps:?}");
+    assert_eq!(
+        r.pins.borrow()[1],
+        Lp {
+            group: 0,
+            number: 1
+        },
+        "one processor per core"
+    );
+}
+
+/// `core-count-30`: 24 cores fit the record; the six beyond are never pinned or read, and the devices line says
+/// so.
+#[test]
+fn cores_beyond_the_record_are_not_read() {
+    let f = scenario("core-count-30");
+    let beyond: Vec<Lp> = (24..30).map(|r| f.lp(r)).collect();
+    let mut r = rig(f);
+    let s = r.cycle(0.0).unwrap();
+    assert_eq!(r.cpu.cores.len(), 24);
+    assert_eq!(r.cpu.beyond, 6);
+    assert!(r.pins.borrow().iter().all(|lp| !beyond.contains(lp)));
+    let temps = group(&s, BoardGroup::IntelCoreTemperature).unwrap();
+    assert!((0..24).all(|i| temps.get(i).is_some()));
+    let mut lane = IntelLane::new(
+        Box::new(ThreadPinning::default()),
+        scenario("core-count-30").config(),
+        true,
+    );
+    lane.detect();
+    assert_eq!(lane.evidence(), " msr=24+6");
+}
+
+/// Every per-core read ran on its core's first logical processor, each core once per cycle in rank order, and
+/// the affinity was restored once per cycle.
+#[test]
+fn per_core_reads_run_pinned_to_their_core() {
+    let f = scenario("idle");
+    let mut r = rig(f.clone());
+    r.cycle(0.0).unwrap();
+    r.cycle(1.0).unwrap();
+    for (call, lp) in &r.exec.calls {
+        if let Call::ReadMsr(IntelMsr::ThermStatus | IntelMsr::PerfStatus) = call {
+            assert!(
+                lp.and_then(|lp| f.rank_of(lp)).is_some(),
+                "{call:?} on {lp:?}"
+            );
+        }
+    }
+    let ranks: Vec<usize> = r
+        .exec
+        .calls
+        .iter()
+        .filter(|(c, _)| *c == Call::ReadMsr(IntelMsr::ThermStatus))
+        .map(|(_, lp)| f.rank_of(lp.unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        ranks,
+        [(0..8).collect::<Vec<_>>(), (0..8).collect()].concat()
+    );
+    assert_eq!(r.restores.get(), 2);
+    assert_eq!(r.cpu.discarded, 0);
+}
+
+/// A read during which the thread left its processor is discarded (that core only), and so is a core whose pin
+/// was refused; both are counted.
+#[test]
+fn a_read_off_its_processor_is_discarded() {
+    let f = scenario("idle");
+    let mut r = rig(f.clone());
+    r.pinning.migrate = vec![f.lp(2)];
+    r.pinning.refuse = vec![f.lp(5)];
+    let s = r.cycle(0.0).unwrap();
+    let temps = group(&s, BoardGroup::IntelCoreTemperature).unwrap();
+    let vid = group(&s, BoardGroup::IntelCoreVoltage).unwrap();
+    for rank in 0..8 {
+        let expected = ![2, 5].contains(&rank);
+        assert_eq!(temps.get(rank).is_some(), expected, "core {rank}");
+        assert_eq!(vid.get(rank).is_some(), expected, "core {rank}");
+    }
+    assert_eq!(r.cpu.discarded, 2);
+    assert_eq!(r.restores.get(), 1);
+}
+
+/// A core whose reads exceed 5 ms in two cycles in a row is skipped for 60 s, then read again.
+#[test]
+fn a_slow_core_is_skipped_for_a_minute() {
+    let mut r = rig(scenario("idle"));
+    r.exec.slow = vec![3];
+    let reads_of_3 = |r: &Rig| {
+        r.exec
+            .calls
+            .iter()
+            .filter(|(c, lp)| {
+                *c == Call::ReadMsr(IntelMsr::ThermStatus) && *lp == Some(r.exec.fixture.lp(3))
+            })
+            .count()
+    };
+    r.cycle(0.0).unwrap();
+    r.cycle(1.0).unwrap();
+    assert_eq!(reads_of_3(&r), 2);
+    // On hold from the second slow cycle (1 s) for 60 s.
+    for at in 2..61 {
+        let s = r.cycle(f64::from(at)).unwrap();
+        let temps = group(&s, BoardGroup::IntelCoreTemperature).unwrap();
+        assert_eq!(temps.get(3), None, "skipped at {at} s");
+        assert_eq!(temps.get(4), Some(40.0));
+    }
+    assert_eq!(reads_of_3(&r), 2);
+    r.cycle(61.0).unwrap();
+    assert_eq!(reads_of_3(&r), 3, "read again after 60 s");
+    assert_eq!(r.cpu.held_back, 1);
+}
+
+/// The target, unit and power-limit MSRs are read every 10 s; the package and cores every second.
+#[test]
+fn slow_msrs_are_read_every_ten_seconds() {
+    let mut r = rig(scenario("idle"));
+    for at in 0..25 {
+        let s = r.cycle(f64::from(at)).unwrap();
+        assert_eq!(package(&s)[3], Some(125.0), "PL1 sent every second");
+    }
+    assert_eq!(r.exec.reads_of(IntelMsr::TemperatureTarget), 3);
+    assert_eq!(r.exec.reads_of(IntelMsr::PkgPowerLimit), 3);
+    assert_eq!(r.exec.reads_of(IntelMsr::PackageThermStatus), 25);
+    assert_eq!(r.exec.reads_of(IntelMsr::ThermStatus), 25 * 8);
+}
+
+/// A model outside the list gets the architectural MSRs only (0x19C, 0x1B1, 0x198): without 0x1A2 no temperature
+/// is computed, the throttle bits and VID still are.
+#[test]
+fn an_unlisted_model_reads_the_architectural_msrs_only() {
+    let mut f = scenario("thermal-throttle");
+    f.model = 0xAA;
+    let mut r = rig(f);
+    let s = r.cycle(0.0).unwrap();
+    let read: std::collections::BTreeSet<IntelMsr> = r
+        .exec
+        .calls
+        .iter()
+        .filter_map(|(c, _)| match c {
+            Call::ReadMsr(m) => Some(*m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        read.into_iter().collect::<Vec<_>>(),
+        [
+            IntelMsr::ThermStatus,
+            IntelMsr::PackageThermStatus,
+            IntelMsr::PerfStatus
+        ]
+    );
+    let p = package(&s);
+    assert_eq!((p[0], p[1], p[2]), (None, None, mask(throttle::THERMAL)));
+    assert!(!r.cpu.listed);
+}
+
+/// CPUID gates: without the digital thermal sensor no 0x19C read and no core temperature group; without package
+/// thermal management no 0x1B1; without power limit notification the power-limitation bits are not used.
+#[test]
+fn cpuid_bits_gate_the_thermal_msrs() {
+    let mut f = scenario("pl1-sustained");
+    f.features = ThermalFeatures {
+        dts: false,
+        pln: false,
+        ptm: true,
+    };
+    let mut r = rig(f);
+    let s = r.cycle(0.0).unwrap();
+    assert_eq!(r.exec.reads_of(IntelMsr::ThermStatus), 0);
+    assert!(group(&s, BoardGroup::IntelCoreTemperature).is_none());
+    assert_eq!(
+        package(&s)[2],
+        mask(throttle::PL1),
+        "0x64F only: no power bit without PLN"
+    );
+    let mut f = scenario("idle");
+    f.features.ptm = false;
+    let mut r = rig(f);
+    let s = r.cycle(0.0).unwrap();
+    assert_eq!(r.exec.reads_of(IntelMsr::PackageThermStatus), 0);
+    assert_eq!(package(&s)[0], None);
+    assert_eq!(
+        ThermalFeatures::from_eax(0x51),
+        ThermalFeatures {
+            dts: true,
+            pln: true,
+            ptm: true
+        }
+    );
+}
+
+/// A fatal error (a call the session refuses) ends the cycle, and the affinity is still restored.
+#[test]
+fn a_fatal_error_still_restores_the_affinity() {
+    let mut r = rig(scenario("idle"));
+    let base = r.start;
+    // A session of the PCI bus refuses MSR reads (fatal), as a session without a bus refuses SMN reads.
+    let mut s = Session::for_tests(&mut r.exec, Some(Bus::Pci), &mut r.budget, base);
+    let e = read_cycle(&mut s, &mut r.pinning, &mut r.cpu, &|| base).unwrap_err();
+    assert!(e.fatal, "{e:?}");
+    assert_eq!(r.restores.get(), 1);
+    assert!(r.exec.calls.is_empty());
+    let mut s = Session::for_tests(&mut r.exec, None, &mut r.budget, base);
+    let e = s
+        .sequence(1, |s| s.call(Call::ReadSmn(SmnRegister::Tctl)))
+        .unwrap_err();
+    assert!(e.fatal && r.exec.calls.is_empty(), "{e:?}");
+}
+
+/// A module that refuses every read: each MSR (on each core) is held back after three failed reads in a row,
+/// cycles then make no call (no pin either) until the minute is over, and every cycle still sends the package
+/// group (all absent).
+#[test]
+fn a_module_that_refuses_everything_stops_calling_and_keeps_sending() {
+    let mut r = rig(scenario("idle"));
+    r.exec.fail_all = true;
+    let mut sent = vec![
+        r.cycle(0.0).unwrap(),
+        r.cycle(1.0).unwrap(),
+        r.cycle(2.0).unwrap(),
+    ];
+    let calls = r.exec.calls.len();
+    let pins = r.pins.borrow().len();
+    // Three reads of each package MSR read every second (two) and of each per-core MSR on each of the 8 cores;
+    // the three slow MSRs once (at 0 s).
+    assert_eq!(calls, 3 * (2 + 2 * 8) + 3, "{calls}");
+    sent.push(r.cycle(10.0).unwrap());
+    sent.push(r.cycle(30.0).unwrap());
+    sent.push(r.cycle(50.0).unwrap());
+    // Only the slow MSRs, at 10 s and 30 s (their second and third failures); at 50 s they are held back too.
+    assert_eq!(r.exec.calls.len(), calls + 6);
+    assert_eq!(r.pins.borrow().len(), pins, "no core is pinned");
+    for s in &sent {
+        assert_eq!(package(s), [None; 6]);
+    }
+    assert_eq!(r.cpu.failed_msrs().len(), 7);
+}
+
+/// Random register values (garbage) never panic and give finite values (DEC-125: kept as read, flagged by the
+/// collector).
+#[test]
+fn garbage_registers_never_panic() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    for case in 0..200 {
+        let mut f = scenario("idle");
+        for v in f.package.values_mut().chain(f.core.values_mut()) {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *v = Some(seed);
+        }
+        let s = rig(f).cycle(0.0).unwrap();
+        for b in &s {
+            assert!(
+                b.values.iter().flatten().all(|v| v.is_finite()),
+                "case {case}"
+            );
+        }
+    }
+}
+
+/// The lane without the module (IntelMSR has no pin) makes no call and says `msr=none`; detection resets the
+/// session state.
+#[test]
+fn without_the_module_the_lane_is_absent() {
+    let mut lane = IntelLane::new(
+        Box::new(ThreadPinning::default()),
+        scenario("idle").config(),
+        false,
+    );
+    assert_eq!(lane.evidence(), " msr=?");
+    lane.detect();
+    assert!(matches!(&lane.device, Device::Absent(why) if why.starts_with("NotPinned")));
+    assert_eq!(lane.evidence(), " msr=none");
+    let mut lane = IntelLane::new(
+        Box::new(ThreadPinning::default()),
+        scenario("idle").config(),
+        true,
+    );
+    lane.detect();
+    assert_eq!(lane.evidence(), " msr=8");
+}
+
+/// The window names the Intel models read in part from `perfy_model::board::intel_msr::LISTED_MODELS` (ui.md
+/// §3.8.1): the broker's list is the same, model by model.
+#[test]
+fn the_window_names_the_models_the_broker_reads_in_full() {
+    for family in [0x5, 0x6, 0xF, 0x13, 0x19] {
+        for model in 0..=0xFF {
+            assert_eq!(
+                model_listed(family, model),
+                perfy_model::board::intel_msr::model_listed(family, model),
+                "family {family:#x}, model {model:#x}"
+            );
+        }
+    }
+}
+
+/// The model list of §4.2 and the MSR sets.
+#[test]
+fn the_model_list_chooses_the_msrs() {
+    for model in [0x97, 0x9A, 0xB7, 0xBA, 0xBF, 0xC5, 0xC6] {
+        assert!(model_listed(6, model), "{model:#x}");
+    }
+    assert!(!model_listed(6, 0xAA) && !model_listed(0x19, 0x97));
+    let all = ThermalFeatures::from_eax(0x51);
+    assert_eq!(msrs_for(true, all).len(), 7);
+    assert_eq!(
+        msrs_for(false, all),
+        [
+            IntelMsr::ThermStatus,
+            IntelMsr::PackageThermStatus,
+            IntelMsr::PerfStatus
+        ]
+    );
+    assert_eq!(
+        msrs_for(false, ThermalFeatures::default()),
+        [IntelMsr::PerfStatus]
+    );
+}

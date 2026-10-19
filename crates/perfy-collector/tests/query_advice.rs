@@ -1,0 +1,482 @@
+//! `perfy-collector query advice` against a database filled through the store's own APIs: two inventory
+//! snapshots (their change events included), an hour of memory, disk health and network samples, read-only.
+//! Synthetic values shaped like this machine (docs/design/advisor.md §3): commit near its limit, a rising SATA
+//! CRC count on an SMR disk, Wi-Fi primary; the serial in the disk entity key is a placeholder and never
+//! printed.
+
+use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+use perfy_model::identity::{EntityKey, SeriesId};
+use perfy_model::inventory::{Item, Snapshot};
+use perfy_model::metrics;
+use perfy_model::time::Timestamp;
+use perfy_store::db::{Access, open};
+use perfy_store::writer::{StagePolicy, Writer};
+use perfy_testkit::TestDir;
+use std::path::Path;
+use std::process::{Command, Output};
+
+/// 2026-10-04T12:00:00Z, the "as of" time given with --end.
+const NOW_S: i64 = 1_791_115_200;
+/// One hour of 1 Hz samples ending 100 s before NOW.
+const TICKS: i64 = 3600;
+const START_S: i64 = NOW_S - 100 - TICKS;
+const GB: f64 = 1e9;
+
+fn snapshot(at_s: i64, pairs: &[(&str, &str)]) -> Snapshot {
+    let items = pairs
+        .iter()
+        .map(|(k, v)| Item::new(k, v).expect("valid item"))
+        .collect();
+    Snapshot::new(Timestamp::from_secs(at_s), items).expect("snapshot")
+}
+
+const BASE: &[(&str, &str)] = &[
+    ("gpu.0.bar_max", "16 GiB"),
+    ("gpu.0.device", "1002:7550"),
+    ("gpu.0.vram", "16188.5 MiB"),
+    ("pagefile.config", "?:\\pagefile.sys"),
+    ("pagefile.mode", "automatic"),
+    ("path.000.acl", "admin-only"),
+    ("path.000.dir", "C:\\WINDOWS\\system32"),
+    (
+        "path.001.acl",
+        "writable by non-admins: Authenticated Users (0x001301BF)",
+    ),
+    ("path.001.dir", "C:\\ExampleSDK\\1.0\\Bin"),
+    ("path.entries", "2"),
+    ("wsl.config", "absent"),
+];
+
+fn fill(dir: &TestDir) -> &Path {
+    let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    let mut w = Writer::new(conn, StagePolicy::default());
+    // Two snapshots: Resizable BAR turned on between them (one change event).
+    let mut first: Vec<(&str, &str)> = BASE.to_vec();
+    first.push(("gpu.0.resizable_bar", "off"));
+    let mut second: Vec<(&str, &str)> = BASE.to_vec();
+    second.push(("gpu.0.resizable_bar", "on"));
+    w.record_inventory(&snapshot(NOW_S - 2 * 86_400, &first))
+        .expect("first snapshot");
+    w.record_inventory(&snapshot(NOW_S - 3_600, &second))
+        .expect("second snapshot");
+
+    let g = GroupId(1);
+    w.register_group(g, "fast", 1_000_000).expect("group");
+    let t0 = Timestamp::from_secs(START_S);
+    let disk = EntityKey::disk("WDC WD60EZAZ-00SF3B0", "PLACEHOLDER").expect("disk key");
+    let wifi = EntityKey::net("{00000000-0000-0000-0000-000000000001}").expect("net key");
+    let mut reg = |metric: &str, entity: EntityKey, source: &str| -> SeriesId {
+        let d = metrics::desc(metric, entity, source).expect("catalogued series");
+        w.register_series(&d, g, t0).expect("series")
+    };
+    let total = reg("mem.total", EntityKey::memory(), "pdh-mem");
+    let available = reg("mem.available", EntityKey::memory(), "pdh-mem");
+    let commit = reg("mem.commit", EntityKey::memory(), "pdh-mem");
+    let limit = reg("mem.commit.limit", EntityKey::memory(), "pdh-mem");
+    let pagefile = reg("mem.pagefile.usage", EntityKey::memory(), "pdh-mem");
+    let crc = reg("disk.crc_errors", disk, "ata");
+    let rx = reg("net.rx", wifi.clone(), "iphlp");
+    let tx = reg("net.tx", wifi.clone(), "iphlp");
+    let rssi = reg("net.wifi.rssi", wifi, "wlan");
+    let sample = |v: f64| Sample {
+        value: Some(v),
+        flags: SampleFlags::NONE,
+    };
+    for i in 0..TICKS {
+        // Commit at 99.6 % of its limit for the last 10 minutes.
+        let c = if i >= TICKS - 600 { 81.94 } else { 50.0 };
+        let samples = vec![
+            (total, sample(66.09 * GB)),
+            (available, sample(18.9 * GB)),
+            (commit, sample(c * GB)),
+            (limit, sample(82.25 * GB)),
+            (pagefile, sample(0.03)),
+            (crc, sample(if i < TICKS / 2 { 746.0 } else { 751.0 })),
+            (rx, sample(2_000_000.0)),
+            (tx, sample(100_000.0)),
+            (rssi, sample(-58.0)),
+        ];
+        w.accept(&GroupFrame {
+            group: g,
+            tick: Timestamp::from_secs(START_S + i),
+            samples,
+        })
+        .expect("accept");
+    }
+    w.stage().expect("stage");
+    dir.path()
+}
+
+fn run(dir: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_perfy-collector"))
+        .args(["query", "--data-dir"])
+        .arg(dir)
+        .args(["advice", "--end", "2026-10-04T12:00:00Z"])
+        .output()
+        .expect("the binary starts")
+}
+
+#[test]
+fn advice_reads_the_inventory_changes_and_telemetry_of_the_store() {
+    let dir = TestDir::new("collector-query-advice");
+    let out = run(fill(&dir));
+    assert!(
+        out.status.success(),
+        "exit {:?}, stderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).expect("UTF-8 output");
+    assert!(
+        !text.contains("PLACEHOLDER"),
+        "the disk serial is never printed"
+    );
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/advice.txt");
+    perfy_testkit::golden::assert_text(&golden, &text);
+}
+
+#[test]
+fn advice_on_an_empty_data_directory_is_an_error() {
+    let dir = TestDir::new("collector-query-advice-empty");
+    let out = run(dir.path());
+    assert_eq!(out.status.code(), Some(1));
+}
+
+/// SOC-ALERT (BC-591): a data directory holding `cpu.voltage.soc` samples of the `rmsdk` source and nothing
+/// else. Each sample is (seconds before the "as of" time, value, flags), oldest first.
+fn fill_soc<'a>(dir: &'a TestDir, samples: &[(i64, f64, SampleFlags)]) -> &'a Path {
+    let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    let mut w = Writer::new(conn, StagePolicy::default());
+    w.record_inventory(&snapshot(NOW_S - 3_600, BASE))
+        .expect("snapshot");
+    let g = GroupId(1);
+    w.register_group(g, "slow", 1_000_000).expect("group");
+    let d = metrics::desc("cpu.voltage.soc", EntityKey::cpu_package(0), "rmsdk").expect("series");
+    let soc = w
+        .register_series(&d, g, Timestamp::from_secs(NOW_S - 40 * 86_400))
+        .expect("series");
+    for (before, value, flags) in samples {
+        w.accept(&GroupFrame {
+            group: g,
+            tick: Timestamp::from_secs(NOW_S - before),
+            samples: vec![(
+                soc,
+                Sample {
+                    value: Some(*value),
+                    flags: *flags,
+                },
+            )],
+        })
+        .expect("accept");
+    }
+    w.stage().expect("stage");
+    dir.path()
+}
+
+fn advice_text(dir: &Path) -> String {
+    let out = run(dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("UTF-8 output")
+}
+
+#[test]
+fn a_soc_voltage_peak_above_the_limit_is_a_warning_and_an_implausible_sample_is_ignored() {
+    let ok = SampleFlags::NONE;
+    let dir = TestDir::new("collector-query-advice-soc-high");
+    let text = advice_text(fill_soc(
+        &dir,
+        &[
+            (40, 1.02, ok),
+            (30, 1.35, ok),
+            (20, 2.9, SampleFlags::IMPLAUSIBLE),
+            (10, 1.1, ok),
+        ],
+    ));
+    assert!(
+        text.contains("D2 Memory profile (EXPO) SoC voltage: alert (Warning"),
+        "{text}"
+    );
+    assert!(text.contains("peak 1.35 V"), "{text}");
+    assert!(
+        text.contains("SoC voltage over the last 30 days: 3 s"),
+        "usable samples only: {text}"
+    );
+    assert!(
+        !text.contains("2.9"),
+        "an IMPLAUSIBLE sample is not used: {text}"
+    );
+
+    // Below the limit: no alert, and the implausible 2.9 V is still ignored.
+    let dir = TestDir::new("collector-query-advice-soc-low");
+    let text = advice_text(fill_soc(
+        &dir,
+        &[
+            (30, 1.02, ok),
+            (20, 1.03, ok),
+            (10, 2.9, SampleFlags::IMPLAUSIBLE),
+        ],
+    ));
+    assert!(!text.contains("SoC voltage: alert"), "{text}");
+}
+
+/// BC-590: a peak from before the last day, with only values within the limit since, is information; a peak
+/// whose last day has no sample keeps the Warning.
+#[test]
+fn a_soc_voltage_peak_older_than_a_day_is_information_when_the_last_day_is_within_the_limit() {
+    let ok = SampleFlags::NONE;
+    let day = 86_400;
+    let dir = TestDir::new("collector-query-advice-soc-back");
+    let text = advice_text(fill_soc(
+        &dir,
+        &[
+            (5 * day, 1.02, ok),
+            (4 * day, 1.38, ok),
+            (3_600, 1.05, ok),
+            (60, 1.04, ok),
+        ],
+    ));
+    assert!(
+        text.contains("D2 Memory profile (EXPO) SoC voltage: ok (Info"),
+        "{text}"
+    );
+    assert!(!text.contains("SoC voltage: alert"), "{text}");
+    assert!(text.contains("(peak 1.05 V)"), "{text}");
+
+    let dir = TestDir::new("collector-query-advice-soc-unknown");
+    let text = advice_text(fill_soc(&dir, &[(5 * day, 1.02, ok), (4 * day, 1.38, ok)]));
+    assert!(
+        text.contains("D2 Memory profile (EXPO) SoC voltage: alert (Warning"),
+        "{text}"
+    );
+}
+
+// --- D4-ROBUST (DEC-142): the commit peak is the second-highest daily peak, without stress-tool seconds ---
+
+const GIB: f64 = (1u64 << 30) as f64;
+/// Decimal gigabytes in GiB, to write the figures of advisor.md section 3 (82.25 GB limit).
+const GB_IN_GIB: f64 = 1e9 / GIB;
+const DAY_S: i64 = 86_400;
+/// Seconds of data per fixture day (a day needs an hour to count as a typical day).
+const DAY_TICKS: i64 = 3700;
+
+/// One UTC day of the commit fixture: `ago` days before the "as of" day, a base commit all day, and a burst of
+/// 120 s at `burst_gib` that holds `holder` (image, private GiB) in the process rows when given.
+struct Day {
+    ago: i64,
+    base_gib: f64,
+    burst_gib: f64,
+    holder: Option<(&'static str, u64)>,
+}
+
+fn day(ago: i64, base_gib: f64, burst_gib: f64, holder: Option<(&'static str, u64)>) -> Day {
+    Day {
+        ago,
+        base_gib,
+        burst_gib,
+        holder,
+    }
+}
+
+fn process_row(pid: u64, image: &str, private_mib: u64) -> perfy_model::process::ProcessRow {
+    perfy_model::process::ProcessRow {
+        pid,
+        create_time: pid as i64,
+        parent_pid: 4,
+        image: std::sync::Arc::from(image),
+        cpu_time: Some(156_250),
+        working_set: private_mib << 20,
+        private_bytes: private_mib << 20,
+        io_read_bytes: Some(0),
+        io_write_bytes: Some(0),
+        threads: 4,
+        max_thread_busy: None,
+        busiest_thread_id: None,
+        saturated_threads: 0,
+        gpu: None,
+        session: None,
+        in_run: false,
+    }
+}
+
+/// A store of `days` (each from 06:00 UTC on its day) with 61.6 GiB of RAM and a commit limit of `limit_gib`.
+fn fill_days<'a>(dir: &'a TestDir, days: &[Day], limit_gib: f64) -> &'a Path {
+    use perfy_model::process::{Activity, OtherBucket, ProcessSection, ProcessTick};
+    let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    let mut w = Writer::new(conn, StagePolicy::default());
+    w.record_inventory(&snapshot(NOW_S - 3_600, BASE))
+        .expect("snapshot");
+    let g = GroupId(1);
+    w.register_group(g, "fast", 1_000_000).expect("group");
+    let first = days.iter().map(|d| d.ago).max().unwrap_or(0);
+    let t0 = Timestamp::from_secs(NOW_S - first * DAY_S - 6 * 3_600);
+    let mut reg = |metric: &str| -> SeriesId {
+        let d = metrics::desc(metric, EntityKey::memory(), "pdh-mem").expect("catalogued series");
+        w.register_series(&d, g, t0).expect("series")
+    };
+    let total = reg("mem.total");
+    let available = reg("mem.available");
+    let commit = reg("mem.commit");
+    let limit = reg("mem.commit.limit");
+    let sample = |v: f64| Sample {
+        value: Some(v),
+        flags: SampleFlags::NONE,
+    };
+    let mut ordered: Vec<&Day> = days.iter().collect();
+    ordered.sort_by_key(|d| std::cmp::Reverse(d.ago));
+    for day in ordered {
+        let start = NOW_S - day.ago * DAY_S - 6 * 3_600;
+        for i in 0..DAY_TICKS {
+            let burst = (1_000..1_120).contains(&i);
+            let c = if burst { day.burst_gib } else { day.base_gib };
+            let tick = Timestamp::from_secs(start + i);
+            let mut rows = vec![process_row(800, "svchost.exe", 30)];
+            if let Some((image, gib)) = day.holder.filter(|_| burst) {
+                rows.push(process_row(5000, image, gib * 1024));
+            }
+            let section = ProcessSection {
+                group: g,
+                tick,
+                activity: Activity::Unknown,
+                data: ProcessTick {
+                    rows,
+                    other: OtherBucket {
+                        processes: 100,
+                        cpu_time: 1_000_000,
+                        private_bytes: 4 << 30,
+                        io_bytes: 0,
+                    },
+                    foreground: None,
+                },
+            };
+            w.accept_with_processes(
+                &GroupFrame {
+                    group: g,
+                    tick,
+                    samples: vec![
+                        (total, sample(61.6 * GIB)),
+                        (available, sample(30.0 * GIB)),
+                        (commit, sample(c * GIB)),
+                        (limit, sample(limit_gib * GIB)),
+                    ],
+                },
+                Some(&section),
+            )
+            .expect("accept");
+        }
+    }
+    w.stage().expect("stage");
+    dir.path()
+}
+
+/// The D4 item of the advice text: its heading line and the lines up to the next item.
+fn d4_text(text: &str) -> String {
+    let start = text.find("D4 Commit pressure").expect("a D4 item");
+    let rest = &text[start..];
+    let end = rest.find("\n\n").unwrap_or(rest.len());
+    rest[..end].to_owned()
+}
+
+/// DEC-142: a stress-test run committed 249.5 GiB on one day with 61.6 GiB of RAM; the other days stayed near
+/// 40 GiB. Nothing is advised and the tool is named.
+#[test]
+fn a_stress_test_spike_advises_nothing_and_names_the_tool() {
+    let dir = TestDir::new("collector-advice-d4-stress");
+    let text = advice_text(fill_days(
+        &dir,
+        &[
+            day(3, 40.0, 41.0, None),
+            day(2, 40.0, 249.5, Some(("occt.exe", 190))),
+            day(1, 40.0, 42.0, None),
+            day(0, 40.0, 41.5, None),
+        ],
+        260.0,
+    ));
+    let d4 = d4_text(&text);
+    assert!(d4.contains("D4 Commit pressure: ok"), "{d4}");
+    assert!(
+        d4.contains(
+            "Commit reached 249.5 GiB while occt.exe held 190.0 GiB: a stress test; no pagefile change advised."
+        ),
+        "{d4}"
+    );
+    assert!(!d4.contains("Set a fixed pagefile"), "{d4}");
+}
+
+/// The same spike made by a program the seed list does not know, on two days: the typical peak is the spike, the
+/// size would exceed the RAM, so D4 names the holder and advises no pagefile.
+#[test]
+fn a_recurring_unusual_peak_names_the_holder_and_advises_no_pagefile() {
+    let dir = TestDir::new("collector-advice-d4-leak");
+    let text = advice_text(fill_days(
+        &dir,
+        &[
+            day(2, 40.0, 249.5, Some(("leakyapp.exe", 190))),
+            day(1, 40.0, 249.5, Some(("leakyapp.exe", 190))),
+            day(0, 40.0, 41.0, None),
+        ],
+        260.0,
+    ));
+    let d4 = d4_text(&text);
+    assert!(d4.contains("D4 Commit pressure: ok"), "{d4}");
+    assert!(
+        d4.contains(
+            "Commit reached 249.5 GiB while leakyapp.exe held 190.0 GiB: a stress test or a leak; no pagefile change advised."
+        ),
+        "{d4}"
+    );
+    assert!(!d4.contains("Set a fixed pagefile"), "{d4}");
+}
+
+/// Pressure on every normal day sizes the pagefile from the second-highest day (80 GB), not the highest
+/// (81.94 GB), and its maximum stays at the RAM.
+#[test]
+fn recurring_pressure_sizes_the_pagefile_from_the_second_highest_day() {
+    let dir = TestDir::new("collector-advice-d4-recurring");
+    let text = advice_text(fill_days(
+        &dir,
+        &[
+            day(3, 50.0, 75.0 * GB_IN_GIB, None),
+            day(2, 50.0, 78.0 * GB_IN_GIB, None),
+            day(1, 50.0, 80.0 * GB_IN_GIB, None),
+            day(0, 50.0, 81.94 * GB_IN_GIB, None),
+        ],
+        82.25 * GB_IN_GIB,
+    ));
+    let d4 = d4_text(&text);
+    assert!(d4.contains("D4 Commit pressure: advised"), "{d4}");
+    assert!(
+        d4.contains("typical peak (second-highest of 4 daily peaks)"),
+        "{d4}"
+    );
+    // 80 GB = 74.5 GiB with 61.6 GiB of RAM: 1.25 x 12.9 GiB = 16.2 GiB, rounded up to 17; maximum 2 x 17.
+    assert!(d4.contains("(peak 74.5 GiB with 61.6 GiB of RAM)"), "{d4}");
+    assert!(d4.contains("an initial size of at least 17 GiB"), "{d4}");
+    assert!(d4.contains("a maximum of at least 34 GiB"), "{d4}");
+}
+
+/// One day of data: that day is the typical peak.
+#[test]
+fn a_single_day_uses_that_day() {
+    let dir = TestDir::new("collector-advice-d4-single");
+    let text = advice_text(fill_days(&dir, &[day(0, 50.0, 76.3, None)], 80.0));
+    let d4 = d4_text(&text);
+    assert!(d4.contains("D4 Commit pressure: advised"), "{d4}");
+    assert!(d4.contains("(peak 76.3 GiB with 61.6 GiB of RAM)"), "{d4}");
+}
+
+/// An installer image is not a stress tool (BC-314): its seconds still count.
+#[test]
+fn an_installer_image_is_not_a_stress_tool() {
+    let dir = TestDir::new("collector-advice-d4-installer");
+    let text = advice_text(fill_days(
+        &dir,
+        &[day(0, 50.0, 76.3, Some(("OCCT-Setup.exe", 190)))],
+        80.0,
+    ));
+    let d4 = d4_text(&text);
+    assert!(d4.contains("D4 Commit pressure: advised"), "{d4}");
+}

@@ -1,0 +1,499 @@
+//! The series picker of History (UIR-31): a window opened by "Add series" above the charts, or by "+ Series" in a
+//! chart's header with that chart as the target.
+//!
+//! - A search field (named after its label) matches words in any order, ignoring case, in each series' section,
+//!   caption, unit, source and metric: "gpu hot" finds the GPU's hotspot temperature.
+//! - The series are listed by section (CPU, GPU, ...), then by entity, each with a check box named after the series
+//!   and its unit ("CPU package 0: PPT (W)"). A metric measured on many logical processors or cores is one row
+//!   ("Logical processors: Load") with "aggregate" (the package's series) and "all N".
+//! - A series without data in the page range is greyed and its name ends with ", no data in range": when the
+//!   picker opens or the range changes, it queries every series over the range at one column, at most 64 per query.
+//! - "Add n series" adds the checked series, with their limits, to the target ("New chart" or an existing chart);
+//!   a selection that would give a chart a third unit is refused with the reason (UIR-D14), and the picker stays
+//!   open with it.
+
+use super::HistoryState;
+use crate::ui::app::App;
+use crate::ui::cpu_view::{self, CpuEntity};
+use crate::ui::format::display_scale;
+use crate::ui::model::{Domain, Model, SeriesInfo};
+use crate::ui::source::{Command, SourceError};
+use crate::ui::widgets;
+use eframe::egui::{self, RichText, WidgetInfo, WidgetType};
+use perfy_model::identity::SeriesId;
+use perfy_model::time::Timestamp;
+use perfy_wire::ui::{MAX_QUERY_IDS, SeriesData, SeriesQuery};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The height of the series list inside the window, points: what the window leaves above the buttons and the note
+/// (H2-08; it was a fixed 380, so a larger window gained nothing), never below [`MIN_LIST_HEIGHT`].
+pub fn list_height(available: f32) -> f32 {
+    if available.is_finite() {
+        (available - FOOTER_HEIGHT).max(MIN_LIST_HEIGHT)
+    } else {
+        MIN_LIST_HEIGHT
+    }
+}
+
+/// The room kept under the list for the "Add n series" row and the note, points.
+const FOOTER_HEIGHT: f32 = 64.0;
+/// The least height of the series list, points.
+pub const MIN_LIST_HEIGHT: f32 = 200.0;
+/// The window's first height, points; the list takes what is left of it.
+const WINDOW_HEIGHT: f32 = 600.0;
+
+/// The least number of logical processors or cores of one metric listed as one row.
+pub const FAMILY_MIN: usize = 4;
+
+/// What the picker shows and what is checked.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Picker {
+    pub open: bool,
+    pub search: String,
+    /// The chart the checked series go to; `None` for a new chart.
+    pub target: Option<usize>,
+    /// The checked series, in the order checked.
+    pub checked: Vec<SeriesId>,
+    /// Why the latest "Add" was refused.
+    pub note: Option<String>,
+    presence: Presence,
+}
+
+/// Which series have data in the page range, from one-column queries.
+#[derive(Debug, Clone, Default)]
+struct Presence {
+    range: Option<(Timestamp, Timestamp)>,
+    pending: BTreeMap<u64, Vec<SeriesId>>,
+    answered: BTreeSet<SeriesId>,
+    with_data: BTreeSet<SeriesId>,
+}
+
+impl Picker {
+    /// Opens the picker with `target` (`None`: a new chart), keeping what is checked.
+    pub fn open_for(&mut self, target: Option<usize>) {
+        self.open = true;
+        self.target = target;
+        self.note = None;
+    }
+
+    /// Takes the answer of a presence query; `false` if the request is not one.
+    pub fn accept(&mut self, request: u64, result: &Result<SeriesData, SourceError>) -> bool {
+        let Some(ids) = self.presence.pending.remove(&request) else {
+            return false;
+        };
+        if let Ok(data) = result {
+            self.presence.answered.extend(ids);
+            self.presence.with_data.extend(
+                data.series
+                    .iter()
+                    .filter(|e| !e.columns.is_empty())
+                    .map(|e| e.id),
+            );
+        }
+        true
+    }
+
+    /// Whether `id` is known to have no data in the page range.
+    pub fn no_data(&self, id: SeriesId) -> bool {
+        self.presence.answered.contains(&id) && !self.presence.with_data.contains(&id)
+    }
+}
+
+/// Whether every word of `query` is in `haystack`, ignoring case; an empty query matches everything.
+pub fn matches(query: &str, haystack: &str) -> bool {
+    let haystack = haystack.to_lowercase();
+    query
+        .split_whitespace()
+        .all(|w| haystack.contains(&w.to_lowercase()))
+}
+
+/// The display unit of a series for the picker (`°C`, `W`, `GiB`, ...); empty for counts and states.
+pub fn unit_hint(info: &SeriesInfo) -> &'static str {
+    use perfy_model::units::Unit;
+    match info.desc.unit {
+        // Memory switches between MiB and GiB with the value; network rates between kbit/s and Gbit/s.
+        Unit::Byte => "MiB, GiB",
+        Unit::BytePerSecond if info.metric().starts_with("net.") => "bit/s",
+        unit => display_scale(unit, info.metric(), 0.0).symbol,
+    }
+}
+
+/// The text the search reads for a series: section, caption, unit, source and metric.
+fn haystack(info: &SeriesInfo) -> String {
+    format!(
+        "{} {} {} {} {}",
+        info.domain.title(),
+        info.caption(),
+        unit_hint(info),
+        info.desc.key.source.as_str(),
+        info.metric()
+    )
+}
+
+/// A series' name in the picker: "CPU package 0: PPT (W)".
+pub fn series_name(info: &SeriesInfo) -> String {
+    let unit = unit_hint(info);
+    if unit.is_empty() {
+        info.caption()
+    } else {
+        format!("{} ({unit})", info.caption())
+    }
+}
+
+/// One row of the list.
+#[derive(Debug, Clone)]
+enum Row<'a> {
+    Series(&'a SeriesInfo),
+    /// One metric on many logical processors or cores: its name ("Logical processors: Load"), its members and the
+    /// package's series of the metric, if any.
+    Family {
+        name: String,
+        members: Vec<&'a SeriesInfo>,
+        aggregate: Option<&'a SeriesInfo>,
+    },
+}
+
+/// The kind of a CPU entity listed as a family.
+fn family_kind(info: &SeriesInfo) -> Option<&'static str> {
+    match cpu_view::parse_entity(info.desc.key.entity.as_str()) {
+        Some(CpuEntity::Logical { .. }) => Some("Logical processors"),
+        Some(CpuEntity::Core { .. }) => Some("Cores"),
+        _ => None,
+    }
+}
+
+/// The rows of one section matching `query`, grouped under their entity (or family) heading, in catalogue order.
+fn rows<'a>(model: &'a Model, domain: Domain, query: &str) -> Vec<(String, Vec<Row<'a>>)> {
+    let infos: Vec<&SeriesInfo> = model
+        .series
+        .values()
+        .filter(|s| s.domain == domain)
+        .collect();
+    // Families: one metric and source on at least FAMILY_MIN logical processors or cores.
+    let mut families: BTreeMap<(&str, &str, &str), Vec<&SeriesInfo>> = BTreeMap::new();
+    for i in &infos {
+        if let Some(kind) = family_kind(i) {
+            families
+                .entry((kind, i.metric(), i.desc.key.source.as_str()))
+                .or_default()
+                .push(i);
+        }
+    }
+    families.retain(|_, members| members.len() >= FAMILY_MIN);
+    let in_family = |i: &SeriesInfo| {
+        family_kind(i)
+            .is_some_and(|k| families.contains_key(&(k, i.metric(), i.desc.key.source.as_str())))
+    };
+    let mut groups: Vec<(String, Vec<Row<'a>>)> = Vec::new();
+    let mut push =
+        |heading: String, row: Row<'a>| match groups.iter_mut().find(|(h, _)| *h == heading) {
+            Some((_, rows)) => rows.push(row),
+            None => groups.push((heading, vec![row])),
+        };
+    for i in &infos {
+        if in_family(i) || !matches(query, &haystack(i)) {
+            continue;
+        }
+        push(i.entity_label.clone(), Row::Series(i));
+    }
+    for ((kind, metric, source), members) in families {
+        let Some(&first) = members.first() else {
+            continue;
+        };
+        let name = format!("{kind}: {}", first.metric_label);
+        let text = format!(
+            "{name} {} {source} {metric} {}",
+            unit_hint(first),
+            domain.title()
+        );
+        if !matches(query, &text) {
+            continue;
+        }
+        let aggregate = infos.iter().copied().find(|s| {
+            s.metric() == metric
+                && s.desc.key.source.as_str() == source
+                && matches!(
+                    cpu_view::parse_entity(s.desc.key.entity.as_str()),
+                    Some(CpuEntity::Package { .. })
+                )
+        });
+        push(
+            kind.to_owned(),
+            Row::Family {
+                name,
+                members,
+                aggregate,
+            },
+        );
+    }
+    groups
+}
+
+/// A check box named `name` that shows `text`, greyed when `weak`; returns whether it was toggled.
+fn check(ui: &mut egui::Ui, on: bool, text: &str, name: &str, weak: bool) -> bool {
+    let mut value = on;
+    let text = if weak {
+        RichText::new(text).weak()
+    } else {
+        RichText::new(text)
+    };
+    let r = ui.checkbox(&mut value, text);
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, on, name));
+    r.clicked()
+}
+
+/// Checks `id` if unchecked, unchecks it otherwise.
+fn toggle(checked: &mut Vec<SeriesId>, id: SeriesId) {
+    if let Some(i) = checked.iter().position(|c| *c == id) {
+        checked.remove(i);
+    } else {
+        checked.push(id);
+    }
+}
+
+/// The "Add series" button above the charts.
+pub(super) fn opener(ui: &mut egui::Ui, app: &mut App) {
+    if ui.button("Add series").clicked() {
+        app.history.picker.open_for(None);
+    }
+}
+
+/// Sends the presence queries for the page range when the picker is open and the range changed.
+pub(super) fn request(app: &mut App) {
+    if !app.history.picker.open || !app.model.is_connected() {
+        return;
+    }
+    let Some(round) = app.history.round else {
+        return;
+    };
+    let range = (round.from, round.to);
+    if app.history.picker.presence.range == Some(range) {
+        return;
+    }
+    app.history.picker.presence = Presence {
+        range: Some(range),
+        ..Presence::default()
+    };
+    let ids: Vec<SeriesId> = app.model.series.keys().copied().collect();
+    for chunk in ids.chunks(MAX_QUERY_IDS) {
+        let request = app.request_id();
+        let query = SeriesQuery {
+            ids: chunk.to_vec(),
+            from: round.from,
+            to: round.to,
+            px: 1,
+        };
+        app.history
+            .picker
+            .presence
+            .pending
+            .insert(request, chunk.to_vec());
+        app.send(Command::Query { request, query });
+    }
+}
+
+/// The name of target `t` in the target list.
+fn target_text(state: &HistoryState, model: &Model, t: Option<usize>) -> String {
+    match t.and_then(|i| state.charts.get(i).map(|c| (i, c))) {
+        Some((i, chart)) => {
+            let infos: Vec<&SeriesInfo> = chart
+                .series
+                .iter()
+                .filter_map(|id| model.series.get(id))
+                .collect();
+            format!("Add to {} (chart {})", chart.title(&infos), i + 1)
+        }
+        None => "New chart".to_owned(),
+    }
+}
+
+/// Draws the picker window while it is open.
+pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
+    if !app.history.picker.open {
+        return;
+    }
+    let mut open = true;
+    let mut add = false;
+    let model = &app.model;
+    let state = &mut app.history;
+    if state.picker.target.is_some_and(|t| t >= state.charts.len()) {
+        state.picker.target = None;
+    }
+    egui::Window::new("Add series")
+        .id(egui::Id::new("history-picker"))
+        .open(&mut open)
+        .default_width(520.0)
+        .default_height(WINDOW_HEIGHT)
+        .show(ui.ctx(), |ui| {
+            ui.horizontal(|ui| {
+                let label = ui.label("Search:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.picker.search)
+                        .hint_text("words in any order")
+                        .desired_width(320.0),
+                )
+                .labelled_by(label.id);
+            });
+            ui.horizontal(|ui| {
+                let label = ui.label("Target:");
+                let selected = target_text(state, model, state.picker.target);
+                let mut target = state.picker.target;
+                egui::ComboBox::from_id_salt("history-picker-target")
+                    .selected_text(selected)
+                    .width(320.0)
+                    .show_ui(ui, |ui| {
+                        let new = target_text(state, model, None);
+                        ui.selectable_value(&mut target, None, new);
+                        for i in 0..state.charts.len() {
+                            let text = target_text(state, model, Some(i));
+                            ui.selectable_value(&mut target, Some(i), text);
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+                state.picker.target = target;
+            });
+            // H2-08: the list takes the height the window has, so that a larger window shows more series.
+            egui::ScrollArea::vertical()
+                .id_salt("history-picker-list")
+                .auto_shrink([false, false])
+                .max_height(list_height(ui.available_height()))
+                .show(ui, |ui| {
+                    let query = state.picker.search.clone();
+                    let mut any = false;
+                    for domain in Domain::ALL {
+                        let groups = rows(model, domain, &query);
+                        if groups.is_empty() {
+                            continue;
+                        }
+                        any = true;
+                        ui.label(RichText::new(domain.title()).strong());
+                        for (heading, rows) in groups {
+                            ui.label(RichText::new(heading).weak());
+                            ui.indent(("history-picker", domain.title()), |ui| {
+                                for row in rows {
+                                    show_row(ui, &mut state.picker, row);
+                                }
+                            });
+                        }
+                    }
+                    if !any {
+                        widgets::named_value(
+                            ui,
+                            "Measurements picker list",
+                            "No series matches",
+                            false,
+                        );
+                    }
+                });
+            ui.horizontal(|ui| {
+                let n = state.picker.checked.len();
+                let text = if n == 1 {
+                    "Add 1 series".to_owned()
+                } else {
+                    format!("Add {n} series")
+                };
+                add = ui.add_enabled(n > 0, egui::Button::new(text)).clicked();
+                if ui.add_enabled(n > 0, egui::Button::new("Clear")).clicked() {
+                    state.picker.checked.clear();
+                }
+            });
+            if let Some(note) = &state.picker.note {
+                widgets::named_value(ui, "Measurements picker note", note, true);
+            }
+        });
+    if add {
+        let ids = app.history.picker.checked.clone();
+        let result = match app.history.picker.target {
+            Some(i) => app.history.add_series(i, &ids, &app.model),
+            None => app.history.new_chart(&ids, &app.model),
+        };
+        match result {
+            Ok(()) => {
+                app.history.picker.checked.clear();
+                app.history.picker.note = None;
+                open = false;
+            }
+            Err(why) => app.history.picker.note = Some(why),
+        }
+    }
+    app.history.picker.open = open;
+}
+
+/// Draws one row of the list and applies its check boxes.
+fn show_row(ui: &mut egui::Ui, picker: &mut Picker, row: Row<'_>) {
+    match row {
+        Row::Series(info) => {
+            let empty = picker.no_data(info.id);
+            let mut name = series_name(info);
+            let mut text = match unit_hint(info) {
+                "" => info.metric_label.clone(),
+                unit => format!("{} ({unit})", info.metric_label),
+            };
+            if empty {
+                name.push_str(", no data in range");
+                text.push_str(" \u{2014} no data in range");
+            }
+            let on = picker.checked.contains(&info.id);
+            if check(ui, on, &text, &name, empty) {
+                toggle(&mut picker.checked, info.id);
+            }
+        }
+        Row::Family {
+            name,
+            members,
+            aggregate,
+        } => {
+            ui.horizontal_wrapped(|ui| {
+                let unit = members.first().map_or("", |m| unit_hint(m));
+                if unit.is_empty() {
+                    ui.label(&name);
+                } else {
+                    ui.label(format!("{name} ({unit})"));
+                }
+                if let Some(a) = aggregate {
+                    let on = picker.checked.contains(&a.id);
+                    if check(ui, on, "aggregate", &format!("{name}: aggregate"), false) {
+                        toggle(&mut picker.checked, a.id);
+                    }
+                }
+                let all = members.iter().all(|m| picker.checked.contains(&m.id));
+                let text = format!("all {}", members.len());
+                if check(ui, all, &text, &format!("{name}: {text}"), false) {
+                    for m in &members {
+                        let has = picker.checked.contains(&m.id);
+                        if all == has {
+                            toggle(&mut picker.checked, m.id);
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_list_takes_the_height_the_window_leaves_with_a_floor() {
+        assert_eq!(list_height(500.0), 500.0 - FOOTER_HEIGHT);
+        assert!(
+            list_height(2000.0) > 1900.0,
+            "a larger window gives a longer list"
+        );
+        assert_eq!(list_height(100.0), MIN_LIST_HEIGHT);
+        assert_eq!(list_height(f32::NAN), MIN_LIST_HEIGHT);
+        assert_eq!(list_height(f32::INFINITY), MIN_LIST_HEIGHT);
+    }
+
+    #[test]
+    fn words_match_in_any_order_ignoring_case() {
+        let h = "GPU Radeon RX: Hotspot temperature °C adlx gpu.temp.hotspot";
+        assert!(matches("gpu hot", h));
+        assert!(matches("HOT gpu", h));
+        assert!(matches("", h));
+        assert!(!matches("gpu cold", h));
+    }
+}

@@ -1,0 +1,742 @@
+//! The migration: every older blob version of the goldens moves to the current one with the same values, a
+//! current blob is left as it is, a database is migrated once, and the version checks refuse what this build
+//! cannot migrate.
+
+use super::*;
+use crate::labels::tests::{golden_session, session};
+use crate::testutil::{BASE, HOUR, SECOND, fixture, frame};
+use crate::writer::StagePolicy;
+use perfy_model::frame::{GroupId, SampleFlags};
+use perfy_testkit::TestDir;
+use perfy_testkit::golden::from_hex_dump;
+
+fn golden(name: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("golden")
+        .join(name);
+    from_hex_dump(&std::fs::read_to_string(path).expect("golden"))
+}
+
+/// Every blob golden of the store: its kind and the format version it has.
+const GOLDENS: &[(Blob, &str, u8)] = &[
+    (Blob::Stage, "stage-v0.hex", 0),
+    (Blob::Stage, "stage-v1.hex", 1),
+    (Blob::Stage, "stage-v2.hex", 2),
+    (Blob::Stage, "stage-v3.hex", 3),
+    (Blob::Chunk, "chunk-v0-empty.hex", 0),
+    (Blob::Chunk, "chunk-v0-const.hex", 0),
+    (Blob::Chunk, "chunk-v0-rle.hex", 0),
+    (Blob::Chunk, "chunk-v0-for64.hex", 0),
+    (Blob::Ticks, "ticks-v0.hex", 0),
+    (Blob::Rollup, "rollup-l1-v0.hex", 0),
+    (Blob::Rollup, "rollup-l2-v0.hex", 0),
+    (Blob::Processes, "proc-block-v0.hex", 0),
+    (Blob::Processes, "proc-block-v1.hex", 1),
+    (Blob::Processes, "proc-block-v2.hex", 2),
+    (Blob::Processes, "proc-block-v3.hex", 3),
+    (Blob::SessionSummary, "session-summary-v1.hex", 1),
+    (Blob::SessionSummary, "session-summary-v2.hex", 2),
+];
+
+/// The decoded content of a blob, for comparison.
+fn decoded(blob: Blob, bytes: &[u8]) -> String {
+    match blob {
+        Blob::Stage => format!("{:?}", decode_stage(bytes).expect("stage")),
+        Blob::Chunk => format!("{:?}", decode_chunk(bytes).expect("chunk")),
+        Blob::Ticks => format!("{:?}", decode_ticks(bytes).expect("ticks")),
+        Blob::Rollup => format!("{:?}", rollup::decode(bytes).expect("rollup")),
+        Blob::Processes => format!("{:?}", decode_proc_block(bytes).expect("processes")),
+        Blob::SessionSummary => {
+            let mut row = golden_session();
+            row.states.clear();
+            row.limiters.clear();
+            row.peaks.clear();
+            row.means.clear();
+            row.top.clear();
+            row.fps_p50 = None;
+            row.fps_p1 = None;
+            labels::decode_summary(&mut row, bytes).expect("summary");
+            format!("{row:?}")
+        }
+    }
+}
+
+#[test]
+fn every_golden_moves_to_the_current_version_with_the_same_values() {
+    for blob in Blob::ALL {
+        assert!(
+            GOLDENS
+                .iter()
+                .any(|(b, _, v)| *b == blob && *v == blob.current()),
+            "{blob:?}: a golden of the current version"
+        );
+    }
+    for &(blob, name, version) in GOLDENS {
+        let old = golden(name);
+        assert_eq!(blob.version_of(&old), Some(version), "{name}");
+        let out = reencode(blob, &old).expect(name);
+        if version == blob.current() {
+            assert_eq!(out, None, "{name}: a current blob is left as it is");
+            continue;
+        }
+        let new = out.unwrap_or_else(|| panic!("{name}: an older blob is written again"));
+        assert_eq!(blob.version_of(&new), Some(blob.current()), "{name}");
+        assert_eq!(decoded(blob, &new), decoded(blob, &old), "{name}: values");
+        assert_eq!(reencode(blob, &new), Ok(None), "{name}: once only");
+    }
+}
+
+#[test]
+fn an_undecodable_blob_is_an_error_not_a_panic() {
+    let mut bad = golden("proc-block-v1.hex");
+    if let Some(b) = bad.get_mut(10) {
+        *b ^= 0xFF;
+    }
+    assert!(reencode(Blob::Processes, &bad).is_err(), "the CRC fails");
+    assert!(reencode(Blob::SessionSummary, &[9]).is_err());
+}
+
+#[test]
+fn the_schema_version_check_refuses_newer_files_and_missing_steps() {
+    assert!(matches!(schema_steps(0, 0), Ok(steps) if steps.is_empty()));
+    assert!(matches!(schema_steps(1, 1), Ok(steps) if steps.is_empty()));
+    assert!(matches!(
+        schema_steps(2, 1),
+        Err(MigrateError::Newer { file: 2, build: 1 })
+    ));
+    assert!(matches!(schema_steps(0, 1), Ok(steps) if steps.len() == 1 && steps[0].from == 0));
+    assert!(matches!(schema_steps(1, 2), Err(MigrateError::NoStep(1))));
+}
+
+/// The version of the file and the rows of the tables, read without the store's checks.
+fn raw(path: &Path) -> (i64, Vec<String>) {
+    let c =
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("raw");
+    let v: i64 = c
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .expect("version");
+    // The process blobs are compared decoded: the migration writes them again at the current version. The
+    // rewrite's own mark (R2-F02) is the one row a migration adds.
+    let mark = format!(r#"Text("job")|Text("{REWRITE_KEY}")"#);
+    let rows = crate::testutil::dump(&c)
+        .into_iter()
+        .filter(|row| !row.starts_with(r#"Text("proc_block")"#) && !row.starts_with(&mark))
+        .collect();
+    (v, rows)
+}
+
+/// The freeze (M2c): a v0 database written by the current writer (v1 kept the objects of v0; only
+/// `user_version` was 0) is refused by `db::open`, moves to v1 with its older blobs re-encoded and the same
+/// rows, and a second run changes nothing.
+#[test]
+fn a_v0_database_moves_to_v1_once_with_the_same_values() {
+    let dir = TestDir::new("migrate-v0");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&GroupId(1)][0];
+    for i in 0..20 {
+        let f = frame(
+            GroupId(1),
+            BASE + 4 * HOUR - 10 * SECOND + i * SECOND,
+            &[(s, Some(i as f64), SampleFlags::NONE)],
+        );
+        w.accept(&f).expect("accept");
+    }
+    assert!(w.record_session(session(0, 600)));
+    w.stage().expect("stage");
+    let conn = w.connection();
+    conn.execute(
+        "INSERT INTO proc_block (sample_group, block_start, tick_count, row_count, data) VALUES (1, 0, 2, 4, ?1)",
+        [golden("proc-block-v2.hex")],
+    )
+    .expect("older process block");
+    conn.pragma_update(None, "user_version", 0)
+        .expect("a v0 file");
+    drop(w);
+    let path = dir.join("perfy.db");
+    let (version, before) = raw(&path);
+    assert_eq!(version, 0);
+    assert!(matches!(
+        db::open(&path, Access::ReadOnly),
+        Err(DbError::UnsupportedVersion(0))
+    ));
+    let planned = plan(&path).expect("plan");
+    assert_eq!(planned.steps.len(), 1, "{planned:?}");
+    assert_eq!(planned.to_rewrite(), 1, "{planned:?}");
+    let report = migrate(&path).expect("migrate");
+    assert_eq!(report.steps.len(), 1);
+    assert_eq!(report.rewritten, BTreeMap::from([(Blob::Processes, 1)]));
+    let conn = db::open(&path, Access::ReadOnly).expect("a v1 file opens");
+    let blob: Vec<u8> = conn
+        .query_row(
+            "SELECT data FROM proc_block WHERE block_start = 0",
+            [],
+            |r| r.get(0),
+        )
+        .expect("process block");
+    assert_eq!(
+        Blob::Processes.version_of(&blob),
+        Some(procs::BLOCK_VERSION)
+    );
+    assert_eq!(
+        decode_proc_block(&blob).expect("current"),
+        decode_proc_block(&golden("proc-block-v2.hex")).expect("v2"),
+        "the process rows"
+    );
+    drop(conn);
+    let (version, after) = raw(&path);
+    assert_eq!(version, 1);
+    assert_eq!(after, before, "the same rows and samples");
+    assert!(plan(&path).expect("plan").is_noop());
+    assert_eq!(migrate(&path).expect("again"), Report::default());
+}
+
+/// A crash inside the v0 to v1 step (failpoint `migrate.before_commit`, BC-660) leaves the file at version
+/// 0, and the next run moves it to version 1.
+#[test]
+fn a_crash_in_the_schema_step_leaves_version_0() {
+    let dir = TestDir::new("migrate-v0-crash");
+    let path = dir.join("perfy.db");
+    {
+        let conn = db::open(&path, Access::ReadWrite).expect("create");
+        conn.pragma_update(None, "user_version", 0).expect("v0");
+    }
+    assert_eq!(crash_migration(&path), Some(crate::failpoint::EXIT_CODE));
+    assert_eq!(db::probe(&path).expect("probe").1, 0, "still version 0");
+    assert_eq!(migrate(&path).expect("migrate").steps.len(), 1);
+    assert_eq!(db::probe(&path).expect("probe").1, 1);
+}
+
+#[test]
+fn a_foreign_file_is_refused_unchanged() {
+    let dir = TestDir::new("migrate-foreign");
+    let path = dir.join("other.db");
+    {
+        let c = Connection::open(&path).expect("create");
+        c.execute_batch("CREATE TABLE t (x INTEGER); PRAGMA application_id = 7;")
+            .expect("schema");
+    }
+    let before = std::fs::read(&path).expect("read");
+    assert!(matches!(plan(&path), Err(MigrateError::Foreign(7))));
+    assert!(matches!(migrate(&path), Err(MigrateError::Foreign(7))));
+    assert_eq!(std::fs::read(&path).expect("read"), before);
+}
+
+/// A store with blobs of older versions (written by earlier builds: the goldens put in place of the current
+/// ones) is migrated to the current versions; the plan shows it before and nothing after; a second run is a
+/// no-op.
+#[test]
+fn a_database_with_older_blobs_is_migrated_once() {
+    let dir = TestDir::new("migrate-db");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&GroupId(1)][0];
+    for i in 0..20 {
+        let f = frame(
+            GroupId(1),
+            BASE + 4 * HOUR - 10 * SECOND + i * SECOND,
+            &[(s, Some(i as f64), SampleFlags::NONE)],
+        );
+        w.accept(&f).expect("accept");
+    }
+    assert!(w.record_session(session(0, 600)));
+    w.stage().expect("stage");
+    let conn = w.connection();
+    conn.execute(
+        "INSERT INTO proc_block (sample_group, block_start, tick_count, row_count, data) VALUES (1, 0, 2, 4, ?1)",
+        [golden("proc-block-v1.hex")],
+    )
+    .expect("older process block");
+    conn.execute(
+        "UPDATE workload_session SET summary = ?1",
+        [golden("session-summary-v1.hex")],
+    )
+    .expect("older summary");
+    conn.execute(
+        "UPDATE stage SET data = ?1 WHERE id = (SELECT min(id) FROM stage)",
+        [golden("stage-v2.hex")],
+    )
+    .expect("older stage row");
+    drop(w);
+    let path = dir.join("perfy.db");
+    let before = plan(&path).expect("plan");
+    assert_eq!(before.to_rewrite(), 3, "{before:?}");
+    assert!(!before.is_noop());
+    let report = migrate(&path).expect("migrate");
+    assert_eq!(
+        report.rewritten,
+        BTreeMap::from([
+            (Blob::Stage, 1),
+            (Blob::Processes, 1),
+            (Blob::SessionSummary, 1)
+        ])
+    );
+    let after = plan(&path).expect("plan");
+    assert!(after.is_noop(), "{after:?}");
+    assert!(
+        after
+            .blobs
+            .keys()
+            .all(|(blob, v)| *v == Some(blob.current())),
+        "{after:?}"
+    );
+    assert!(migrate(&path).expect("again").rewritten.is_empty());
+    let read = crate::labels::sessions(
+        &db::open(&path, Access::ReadOnly).expect("open"),
+        Timestamp::from_micros(0),
+        Timestamp::from_micros(i64::MAX),
+    )
+    .expect("sessions");
+    assert_eq!(read.rows[0].peaks, golden_session().peaks, "values kept");
+    assert!(
+        read.rows[0].means.is_empty(),
+        "a version 1 summary has no means"
+    );
+}
+
+const CHILD_DB: &str = "PERFY_STORE_MIGRATE_DB";
+const CHILD_TEST: &str = "migrate::tests::migrate_child";
+
+/// The child of the crash tests: migrates the database named by `PERFY_STORE_MIGRATE_DB`.
+#[test]
+fn migrate_child() {
+    let Ok(target) = std::env::var(CHILD_DB) else {
+        return; // Only a crash test runs this as its child.
+    };
+    let _ = migrate(Path::new(&target));
+}
+
+/// Runs [`migrate_child`] on `path` with the migration failpoint armed; returns its exit code.
+fn crash_migration(path: &Path) -> Option<i32> {
+    std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([CHILD_TEST, "--exact", "--nocapture", "--test-threads", "1"])
+        .env(CHILD_DB, path)
+        .env(crate::failpoint::ENV, FAILPOINT)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("child")
+        .code()
+}
+
+/// BC-660: the migration's failpoint can be armed (it is a registered failpoint name), and a crash inside a
+/// rewrite transaction leaves the older blob, which the next run rewrites.
+#[test]
+fn a_crash_in_the_blob_rewrite_leaves_the_older_blob() {
+    let dir = TestDir::new("migrate-crash");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    w.connection()
+        .execute(
+            "INSERT INTO proc_block (sample_group, block_start, tick_count, row_count, data) VALUES (1, 0, 2, 4, ?1)",
+            [golden("proc-block-v1.hex")],
+        )
+        .expect("older process block");
+    drop(w);
+    let path = dir.join("perfy.db");
+    assert_eq!(
+        crash_migration(&path),
+        Some(crate::failpoint::EXIT_CODE),
+        "the child stopped at the failpoint"
+    );
+    assert_eq!(
+        plan(&path).expect("plan").to_rewrite(),
+        1,
+        "nothing committed"
+    );
+    assert_eq!(
+        migrate(&path).expect("migrate").rewritten,
+        BTreeMap::from([(Blob::Processes, 1)])
+    );
+}
+
+/// T4-F02: a blob that does not decode (here a process block whose CRC fails, between two older blocks) does
+/// not stop the migration: it is moved to quarantine, every other older blob of its table and of the later
+/// tables is rewritten, and the next run is a no-op. A session summary cannot be quarantined: it is skipped
+/// and counted.
+#[test]
+fn an_undecodable_blob_is_quarantined_and_the_migration_goes_on() {
+    let dir = TestDir::new("migrate-corrupt");
+    let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    assert!(w.record_session(session(0, 600)));
+    assert!(w.record_session(session(600, 1200)));
+    w.stage().expect("stage");
+    let mut bad = golden("proc-block-v1.hex");
+    if let Some(b) = bad.get_mut(10) {
+        *b ^= 0xFF;
+    }
+    let conn = w.connection();
+    for (start, data) in [
+        (0, golden("proc-block-v1.hex")),
+        (1, bad),
+        (2, golden("proc-block-v1.hex")),
+    ] {
+        conn.execute(
+            "INSERT INTO proc_block (sample_group, block_start, tick_count, row_count, data) VALUES (1, ?1, 2, 4, ?2)",
+            (start, data),
+        )
+        .expect("process block");
+    }
+    conn.execute(
+        "UPDATE workload_session SET summary = ?1 WHERE id = (SELECT min(id) FROM workload_session)",
+        [golden("session-summary-v1.hex")],
+    )
+    .expect("older summary");
+    conn.execute(
+        "UPDATE workload_session SET summary = X'01FFFF' WHERE id = (SELECT max(id) FROM workload_session)",
+        [],
+    )
+    .expect("undecodable summary");
+    drop(w);
+    let path = dir.join("perfy.db");
+    let report = migrate(&path).expect("the migration goes on");
+    assert_eq!(
+        (
+            report.rewritten,
+            report.quarantined,
+            report.skipped.keys().copied().collect::<Vec<_>>()
+        ),
+        (
+            BTreeMap::from([(Blob::Processes, 2), (Blob::SessionSummary, 1)]),
+            BTreeMap::from([(Blob::Processes, 1)]),
+            vec![Blob::SessionSummary]
+        )
+    );
+    let conn = db::open(&path, Access::ReadOnly).expect("open");
+    let quarantined: (String, i64) = conn
+        .query_row("SELECT origin, count(*) FROM quarantine", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("quarantine");
+    assert_eq!(quarantined, ("proc_block".to_owned(), 1));
+    drop(conn);
+    let again = migrate(&path).expect("again");
+    assert_eq!(
+        (
+            again.rewritten.len(),
+            again.quarantined.len(),
+            again.skipped.len()
+        ),
+        (0, 0, 1),
+        "a second run rewrites nothing and skips the summary again"
+    );
+    // Track S follow-up 5: the plan counts the summary it cannot rewrite apart, so it reports a no-op.
+    let after = plan(&path).expect("plan");
+    assert_eq!(
+        (
+            after.is_noop(),
+            after.undecodable.clone(),
+            after.to_rewrite()
+        ),
+        (true, BTreeMap::from([(Blob::SessionSummary, 1)]), 0),
+        "{after:?}"
+    );
+}
+/// T4-F02: a blob newer than this build writes is not taken for a corrupt one: the migration stops before any
+/// write of its batch, and nothing is quarantined.
+#[test]
+fn a_newer_blob_stops_the_migration_and_is_not_quarantined() {
+    let dir = TestDir::new("migrate-newer-blob");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    let mut newer = golden("proc-block-v1.hex");
+    if let Some(v) = newer.get_mut(3) {
+        *v = procs::BLOCK_VERSION + 1;
+    }
+    for (start, data) in [(0, golden("proc-block-v1.hex")), (1, newer)] {
+        w.connection()
+            .execute(
+                "INSERT INTO proc_block (sample_group, block_start, tick_count, row_count, data) VALUES (1, ?1, 2, 4, ?2)",
+                (start, data),
+            )
+            .expect("process block");
+    }
+    drop(w);
+    let path = dir.join("perfy.db");
+    let before = plan(&path).expect("plan");
+    let stopped = migrate(&path);
+    assert!(
+        matches!(stopped, Err(MigrateError::NewerBlob { blob: Blob::Processes, version, .. }) if version == procs::BLOCK_VERSION + 1),
+        "{stopped:?}"
+    );
+    assert_eq!(
+        plan(&path).expect("plan"),
+        before,
+        "nothing of the batch was written"
+    );
+    let conn = db::open(&path, Access::ReadOnly).expect("open");
+    let quarantined: i64 = conn
+        .query_row("SELECT count(*) FROM quarantine", [], |r| r.get(0))
+        .expect("quarantine");
+    assert_eq!(quarantined, 0);
+}
+
+/// Freeze review I5: a blob newer than this build is not counted as rows to rewrite; the plan counts it apart
+/// and is not a no-op, since the migration stops at it.
+#[test]
+fn a_newer_blob_is_counted_apart_from_the_rows_to_rewrite() {
+    let dir = TestDir::new("migrate-newer-plan");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    let mut newer = golden("proc-block-v1.hex");
+    if let Some(v) = newer.get_mut(3) {
+        *v = procs::BLOCK_VERSION + 1;
+    }
+    w.connection()
+        .execute(
+            "INSERT INTO proc_block (sample_group, block_start, tick_count, row_count, data) VALUES (1, 0, 2, 4, ?1)",
+            [newer],
+        )
+        .expect("process block");
+    drop(w);
+    let p = plan(&dir.join("perfy.db")).expect("plan");
+    assert_eq!((p.to_rewrite(), p.newer(), p.is_noop()), (0, 1, false));
+}
+
+/// T4-F07: a file with Perfy's application id and schema version 0 whose objects differ from this build's (an
+/// extra trigger, an extra view, a table with an added column) is refused by `db::open_older`, so neither the
+/// plan nor the migration reads or changes it.
+#[test]
+fn an_older_file_with_changed_objects_is_refused_unchanged() {
+    for (name, change) in [
+        (
+            "trigger",
+            "CREATE TRIGGER extra AFTER INSERT ON event BEGIN SELECT 1; END;",
+        ),
+        ("view", "CREATE VIEW extra AS SELECT 1;"),
+        ("column", "ALTER TABLE event ADD COLUMN extra INTEGER;"),
+    ] {
+        let dir = TestDir::new(&format!("migrate-objects-{name}"));
+        let path = dir.join("perfy.db");
+        drop(db::open(&path, Access::ReadWrite).expect("create"));
+        {
+            let raw = Connection::open(&path).expect("raw");
+            raw.execute_batch(&format!("{change} PRAGMA user_version = 0;"))
+                .expect("change");
+        }
+        assert_eq!(
+            db::probe(&path).expect("probe"),
+            (db::APPLICATION_ID, 0),
+            "{name}"
+        );
+        let before = std::fs::read(&path).expect("read");
+        for access in [Access::ReadOnly, Access::ReadWrite] {
+            assert!(
+                matches!(
+                    db::open_older(&path, access),
+                    Err(db::DbError::SchemaMismatch(_))
+                ),
+                "{name} {access:?}"
+            );
+        }
+        assert!(
+            matches!(
+                plan(&path),
+                Err(MigrateError::Db(db::DbError::SchemaMismatch(_)))
+            ),
+            "{name}: plan"
+        );
+        assert!(
+            matches!(
+                migrate(&path),
+                Err(MigrateError::Db(db::DbError::SchemaMismatch(_)))
+            ),
+            "{name}: migrate"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read"),
+            before,
+            "{name}: unchanged"
+        );
+    }
+}
+
+/// The store of [`fixture`] with three process blocks of version 1 and its writer dropped.
+fn store_with_older_blocks(dir: &TestDir) -> std::path::PathBuf {
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    for start in 0..3 {
+        w.connection()
+            .execute(
+                "INSERT INTO proc_block (sample_group, block_start, tick_count, row_count, data) VALUES (1, ?1, 2, 4, ?2)",
+                (start, golden("proc-block-v1.hex")),
+            )
+            .expect("older process block");
+    }
+    drop(w);
+    dir.join("perfy.db")
+}
+
+/// R2-F02: a writer opened on a store with older blobs rewrites them in its maintenance passes, never more
+/// than its budget allows per pass (one row here, by count or by time), and sets the mark at the end, so the
+/// next writer start does not scan again.
+#[test]
+fn the_writer_rewrites_older_blobs_within_its_budget_per_pass() {
+    use crate::writer::Writer;
+    let dir = TestDir::new("migrate-writer-budget");
+    let path = store_with_older_blocks(&dir);
+    let mut w = Writer::resume(
+        db::open(&path, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("resume");
+    assert!(w.rewrite_pending(), "no mark yet");
+    let budgets = [
+        Budget {
+            rows: 1,
+            time: Duration::MAX,
+        },
+        Budget {
+            rows: usize::MAX,
+            time: Duration::ZERO,
+        },
+    ];
+    let mut per_pass = Vec::new();
+    while w.rewrite_pending() && per_pass.len() < 10_000 {
+        let budget = budgets[per_pass.len() % 2];
+        let report = w.continue_rewrite(budget).expect("pass");
+        per_pass.push(report.rewritten.values().sum::<u64>());
+    }
+    assert_eq!(
+        (
+            per_pass.iter().all(|n| *n <= 1),
+            per_pass.iter().sum::<u64>(),
+            w.rewrite_pending()
+        ),
+        (true, 3, false),
+        "{per_pass:?}"
+    );
+    drop(w);
+    assert!(plan(&path).expect("plan").is_noop());
+    let again = Writer::resume(
+        db::open(&path, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("resume");
+    assert!(!again.rewrite_pending(), "the mark ends the rewrite");
+}
+
+/// R2-F02: the writer thread's maintenance pass carries the rewrite with the configured budget: its rows finish it
+/// in one pass on this small store. FLAKY-LOAD (BC-2501): the budget's time is unlimited here, since 200 ms can end
+/// a pass after one row on a loaded machine; the time limit has its own test above.
+#[test]
+fn a_maintenance_pass_rewrites_older_blobs() {
+    use crate::writer::Writer;
+    use crate::writer_thread::{ThreadConfig, spawn};
+    let dir = TestDir::new("migrate-writer-thread");
+    let path = store_with_older_blocks(&dir);
+    let w = Writer::resume(
+        db::open(&path, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("resume");
+    let clock = std::sync::Arc::new(perfy_model::time::ManualClock::new(Timestamp::from_micros(
+        BASE,
+    )));
+    let mut config = ThreadConfig::new(clock);
+    config.maintenance_every = None;
+    config.jobs.rewrite_budget = Budget {
+        rows: crate::jobs::REWRITE_BUDGET_ROWS,
+        time: Duration::MAX,
+    };
+    let handle = spawn(w, config).expect("spawn");
+    let pass = handle.maintain().expect("maintain");
+    handle.shutdown().expect("shutdown");
+    assert_eq!(
+        pass.rewrite.rewritten,
+        BTreeMap::from([(Blob::Processes, 3)])
+    );
+}
+
+/// Passes of one row until `n` blobs are rewritten; returns the passes' rewritten counts.
+fn rewrite_until(w: &mut crate::writer::Writer, n: u64) -> u64 {
+    let budget = Budget {
+        rows: 1,
+        time: Duration::MAX,
+    };
+    let mut done = 0;
+    for _ in 0..10_000 {
+        if done >= n || !w.rewrite_pending() {
+            break;
+        }
+        done += w
+            .continue_rewrite(budget)
+            .expect("pass")
+            .rewritten
+            .values()
+            .sum::<u64>();
+    }
+    done
+}
+
+/// The first process block back at version 1 (a probe: a rewrite that starts again from the first row rewrites
+/// it once more).
+fn reset_first_block(path: &std::path::Path) {
+    let conn = db::open(path, Access::ReadWrite).expect("open");
+    conn.execute(
+        "UPDATE proc_block SET data = ?1 WHERE id = (SELECT min(id) FROM proc_block)",
+        [golden("proc-block-v1.hex")],
+    )
+    .expect("probe");
+}
+
+/// Freeze review I2: the rewrite saves its position in `job_state` at each committed batch, so a writer
+/// restarted after one block was rewritten goes on from there instead of rescanning from the first row.
+#[test]
+fn a_restarted_writer_continues_the_blob_rewrite_at_its_saved_position() {
+    use crate::writer::Writer;
+    let dir = TestDir::new("migrate-rewrite-position");
+    let path = store_with_older_blocks(&dir);
+    let resume = || {
+        Writer::resume(
+            db::open(&path, Access::ReadWrite).expect("open"),
+            StagePolicy::default(),
+        )
+        .expect("resume")
+    };
+    let mut w = resume();
+    let first = rewrite_until(&mut w, 1);
+    drop(w);
+    reset_first_block(&path);
+    let mut w = resume();
+    let rest = rewrite_until(&mut w, u64::MAX);
+    let pending = w.rewrite_pending();
+    drop(w);
+    let left: i64 = db::open(&path, Access::ReadOnly)
+        .expect("open")
+        .query_row(
+            "SELECT count(*) FROM job_state WHERE name LIKE 'migrate/rewrite_%'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count");
+    assert_eq!(
+        (first, rest, pending, left),
+        (1, 2, false, 0),
+        "the restart rewrites only the two blocks after the saved position; the position is removed at the end"
+    );
+}
+
+/// Freeze review I2: a position saved towards other blob versions (another build) is not used: the rewrite
+/// starts from the first row.
+#[test]
+fn a_position_saved_for_other_blob_versions_is_not_used() {
+    use crate::writer::Writer;
+    let dir = TestDir::new("migrate-rewrite-other-target");
+    let path = store_with_older_blocks(&dir);
+    let resume = || {
+        Writer::resume(
+            db::open(&path, Access::ReadWrite).expect("open"),
+            StagePolicy::default(),
+        )
+        .expect("resume")
+    };
+    let mut w = resume();
+    assert_eq!(rewrite_until(&mut w, 1), 1);
+    drop(w);
+    reset_first_block(&path);
+    db::open(&path, Access::ReadWrite)
+        .expect("open")
+        .execute(
+            "UPDATE job_state SET done_until = done_until + 1 WHERE name = ?1",
+            [POSITION_TARGET_KEY],
+        )
+        .expect("other target");
+    let mut w = resume();
+    assert_eq!(rewrite_until(&mut w, u64::MAX), 3);
+}

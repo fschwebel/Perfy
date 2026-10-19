@@ -1,0 +1,51 @@
+id  metric                 entity                                                           source           value  flags  time (UTC)
+ 1  cpu.busy               cpu/pkg0                                                         pdh-cpu          7.6 %         2026-10-04T08:27:22Z
+ 2  mem.available          mem                                                              pdh-mem      41.67 GiB         2026-10-04T08:27:22Z
+ 3  mem.used               mem                                                              pdh-mem      19.88 GiB         2026-10-04T08:27:22Z
+ 4  mem.commit             mem                                                              pdh-mem      25.38 GiB         2026-10-04T08:27:22Z
+ 5  cpu.power.package      cpu/pkg0                                                         emi             65.1 W         2026-10-04T08:27:22Z
+ 6  proc.count             sys                                                              nt-proc            307         2026-10-04T08:27:22Z
+ 7  gpu.util.3d            gpu/PCI\VEN_1002&DEV_13C0&SUBSYS_00000000&REV_00\0&0&0&00000001  pdh              0.0 %         2026-10-04T08:27:22Z
+ 8  gpu.vram.dedicated     gpu/PCI\VEN_1002&DEV_13C0&SUBSYS_00000000&REV_00\0&0&0&00000001  pdh            3.0 MiB         2026-10-04T08:27:22Z
+ 9  gpu.util.3d            gpu/PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_00\0&0&0&00000002  pdh              0.1 %         2026-10-04T08:27:22Z
+10  gpu.vram.dedicated     gpu/PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_00\0&0&0&00000002  pdh           1.28 GiB         2026-10-04T08:27:22Z
+11  disk.read.bytes        disk/WDC WD80EAZZ-00BKLB0/SERIAL-1                                 pdh           0.0 kB/s         2026-10-04T08:27:22Z
+12  disk.write.bytes       disk/WDC WD80EAZZ-00BKLB0/SERIAL-1                                 pdh           0.0 kB/s         2026-10-04T08:27:22Z
+13  disk.read.bytes        disk/Samsung%20SSD%209100%20PRO%204TB/SERIAL-2                   pdh           0.0 kB/s         2026-10-04T08:27:22Z
+14  disk.write.bytes       disk/Samsung%20SSD%209100%20PRO%204TB/SERIAL-2                   pdh         114.7 kB/s         2026-10-04T08:27:22Z
+15  net.rx                 net/{00000000-0000-0000-0000-000000000001}                       iphlp      41.0 kbit/s         2026-10-04T08:27:22Z
+16  net.tx                 net/{00000000-0000-0000-0000-000000000001}                       iphlp      16.4 kbit/s         2026-10-04T08:27:22Z
+17  disk.temp              disk/Samsung%20SSD%209100%20PRO%204TB/SERIAL-2                   nvme             43 °C         2026-10-04T08:27:00Z
+18  disk.temp              disk/WDC WD80EAZZ-00BKLB0/SERIAL-1                                 ata            no data         -
+19  label.state            sys                                                              analytics            1         2026-10-04T08:27:22Z
+20  label.workload         sys                                                              analytics            7         2026-10-04T08:27:14Z
+21  label.reason           sys                                                              analytics            8         2026-10-04T08:27:14Z
+22  label.confidence       sys                                                              analytics       42.9 %         2026-10-04T08:27:22Z
+23  label.headroom         sys                                                              analytics      no data         -
+24  label.tags             sys                                                              analytics            0         2026-10-04T08:27:22Z
+25  label.version          sys                                                              analytics            7         2026-10-04T08:27:22Z
+26  label.score.cpu_all    cpu/pkg0                                                         analytics        0.0 %         2026-10-04T08:27:14Z
+27  label.role.cpu_all     cpu/pkg0                                                         analytics            0         2026-10-04T08:27:22Z
+28  label.score.cpu_1t     cpu/pkg0                                                         analytics        0.0 %         2026-10-04T08:27:14Z
+29  label.role.cpu_1t      cpu/pkg0                                                         analytics            0         2026-10-04T08:27:22Z
+30  label.score.mem        mem                                                              analytics        0.0 %         2026-10-04T08:27:14Z
+31  label.role.mem         mem                                                              analytics            0         2026-10-04T08:27:22Z
+32  label.score.commit     mem                                                              analytics        0.0 %         2026-10-04T08:27:14Z
+33  label.role.commit      mem                                                              analytics            0         2026-10-04T08:27:22Z
+34  label.score.mem_bw     mem                                                              analytics        0.0 %         2026-10-04T08:27:14Z
+35  label.role.mem_bw      mem                                                              analytics            0         2026-10-04T08:27:22Z
+36  label.score.gpu        gpu/PCI\VEN_1002&DEV_13C0&SUBSYS_00000000&REV_00\0&0&0&00000001  analytics        0.0 %         2026-10-04T08:27:14Z
+37  label.role.gpu         gpu/PCI\VEN_1002&DEV_13C0&SUBSYS_00000000&REV_00\0&0&0&00000001  analytics            0         2026-10-04T08:27:22Z
+38  label.score.vram       gpu/PCI\VEN_1002&DEV_13C0&SUBSYS_00000000&REV_00\0&0&0&00000001  analytics        0.0 %         2026-10-04T08:27:14Z
+39  label.role.vram        gpu/PCI\VEN_1002&DEV_13C0&SUBSYS_00000000&REV_00\0&0&0&00000001  analytics            0         2026-10-04T08:27:22Z
+40  label.score.gpu        gpu/PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_00\0&0&0&00000002  analytics        0.0 %         2026-10-04T08:27:14Z
+41  label.role.gpu         gpu/PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_00\0&0&0&00000002  analytics            0         2026-10-04T08:27:22Z
+42  label.score.vram       gpu/PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_00\0&0&0&00000002  analytics        0.0 %         2026-10-04T08:27:14Z
+43  label.role.vram        gpu/PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_00\0&0&0&00000002  analytics            0         2026-10-04T08:27:22Z
+44  label.score.disk       disk/WDC WD80EAZZ-00BKLB0/SERIAL-1                                 analytics        0.0 %         2026-10-04T08:27:14Z
+45  label.role.disk        disk/WDC WD80EAZZ-00BKLB0/SERIAL-1                                 analytics            0         2026-10-04T08:27:22Z
+46  label.score.disk       disk/Samsung%20SSD%209100%20PRO%204TB/SERIAL-2                   analytics        0.0 %         2026-10-04T08:27:14Z
+47  label.role.disk        disk/Samsung%20SSD%209100%20PRO%204TB/SERIAL-2                   analytics            0         2026-10-04T08:27:22Z
+48  label.score.net        net/{00000000-0000-0000-0000-000000000001}                       analytics        0.0 %         2026-10-04T08:27:14Z
+49  label.role.net         net/{00000000-0000-0000-0000-000000000001}                       analytics            0         2026-10-04T08:27:22Z
+50  label.clock.reference  cpu/pkg0                                                         analytics      no data         -

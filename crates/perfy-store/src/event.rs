@@ -1,0 +1,888 @@
+//! Rows of the `event` table written by the store: clock steps, disk-full episodes, quarantined data, and the
+//! collector's suspend and resume records (M1b.24).
+//!
+//! The kind codes are stable and append-only (a stored code never changes meaning). The `data` column holds
+//! a small payload of varints (`bytes.rs`), decoded with the same bounds checks as every blob; the event's
+//! `ts` places it on the stored timeline.
+//!
+//! Gap labels (storage.md §5): [`gap_cause`] names why a gap of the timeline has no samples from the events
+//! around it: a suspend, a disk-full episode, a clock step, or nothing known (the collector was not running).
+
+use crate::bytes::{DecodeError, Reader, Writer};
+use perfy_model::frame::GroupId;
+use perfy_model::inventory;
+use perfy_model::time::Timestamp;
+use rusqlite::Connection;
+
+/// Stable codes of the `event.kind` column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EventKind {
+    TimeStep = 1,
+    DiskFull = 2,
+    Quarantine = 3,
+    Suspend = 4,
+    Resume = 5,
+    InventoryChange = 6,
+    /// A short annotation of a reader (ipc.md §6.2, M7b).
+    Annotation = 7,
+    /// A start or stop mark of a reader, with a `perfy run` result on a stop (ipc.md §6.2, M7b).
+    Mark = 8,
+}
+
+impl EventKind {
+    pub fn from_code(code: i64) -> Option<EventKind> {
+        [
+            EventKind::TimeStep,
+            EventKind::DiskFull,
+            EventKind::Quarantine,
+            EventKind::Suspend,
+            EventKind::Resume,
+            EventKind::InventoryChange,
+            EventKind::Annotation,
+            EventKind::Mark,
+        ]
+        .into_iter()
+        .find(|k| *k as i64 == code)
+    }
+}
+
+/// An event and its payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// The wall clock stepped by `delta_us` (negative: backwards). With a group: the writer refused a
+    /// tick of that group that was not after its last stored tick (`ts`), and keeps refusing until UTC
+    /// passes it. Without a group: a step reported by the runtime (TIMECHANGE or the step detector).
+    TimeStep {
+        ts: Timestamp,
+        group: Option<GroupId>,
+        delta_us: i64,
+    },
+    /// Commits failed with SQLITE_FULL from `ts` until `until`; samples were kept in memory, and
+    /// `dropped_frames` frames were dropped because the memory bound was reached.
+    DiskFull {
+        ts: Timestamp,
+        until: Timestamp,
+        dropped_frames: u64,
+    },
+    /// A stored row that failed to decode was moved to the `quarantine` table (row `quarantine_id`).
+    Quarantine { ts: Timestamp, quarantine_id: i64 },
+    /// The machine was about to sleep (UTC when the collector handled the Suspend); no tick until it resumes.
+    Suspend { ts: Timestamp },
+    /// The machine resumed (UTC when the collector handled the Resume), after a Suspend at `suspended_at` if
+    /// one was seen; `assumed`: no Resume arrived within the suspend timeout.
+    Resume {
+        ts: Timestamp,
+        suspended_at: Option<Timestamp>,
+        assumed: bool,
+    },
+    /// An inventory fact changed between two stored snapshots (`crate::inventory`): added (`old` empty),
+    /// removed (`new` empty) or changed; `ts` is when the newer snapshot was taken.
+    InventoryChange {
+        ts: Timestamp,
+        key: String,
+        old: Option<String>,
+        new: Option<String>,
+    },
+    /// A reader's annotation of `[ts, to]` (`ts` is its start): kind code (1 note, 2 change), text and the
+    /// caller's SID from its token. The text is the caller's input: shown escaped, redacted in reports.
+    Annotation {
+        ts: Timestamp,
+        to: Timestamp,
+        kind: u8,
+        text: String,
+        sid: String,
+    },
+    /// A reader's mark at `ts` (the collector's clock when it was received): start or stop of `label`, the
+    /// caller's SID, on a stop sent by `perfy run` its result, and on the marks of `perfy run` the root of its
+    /// process tree (DEC-99 item 4).
+    Mark {
+        ts: Timestamp,
+        stop: bool,
+        label: String,
+        sid: String,
+        run: Option<RunRecord>,
+        root: Option<RunRoot>,
+    },
+}
+
+/// The root process of a `perfy run` tree: PID and CreateTime (FILETIME, 100 ns since 1601), the instance key
+/// of the process rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RunRoot {
+    pub pid: u64,
+    pub create_time: i64,
+}
+
+/// What `perfy run` measured (stored with its stop mark).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunRecord {
+    pub wall_us: u64,
+    pub exit_code: u32,
+    /// CPU time of the process tree; `None` when job accounting was not available.
+    pub cpu_us: Option<u64>,
+}
+
+/// Longest annotation text in bytes (120 characters of up to 4 bytes).
+pub const MAX_ANNOTATION_BYTES: usize = 480;
+/// Longest mark label in bytes.
+pub const MAX_LABEL_BYTES: usize = 64;
+/// Longest SID text (`S-1-` and up to 15 sub-authorities of 10 digits).
+pub const MAX_SID_BYTES: usize = 184;
+
+/// Writes a text as its byte length and UTF-8 bytes.
+fn text(w: &mut Writer, t: &str) {
+    w.varint(t.len() as u64);
+    w.bytes(t.as_bytes());
+}
+
+/// Reads a text of at most `max` bytes.
+fn read_text(r: &mut Reader<'_>, what: &'static str, max: usize) -> Result<String, DecodeError> {
+    let n = r.count(what, max as u64)?;
+    let bytes = r.bytes(n)?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| DecodeError::Invalid(what))
+}
+
+impl Event {
+    pub fn ts(&self) -> Timestamp {
+        match self {
+            Event::TimeStep { ts, .. }
+            | Event::DiskFull { ts, .. }
+            | Event::Quarantine { ts, .. }
+            | Event::Suspend { ts }
+            | Event::Resume { ts, .. }
+            | Event::InventoryChange { ts, .. }
+            | Event::Annotation { ts, .. }
+            | Event::Mark { ts, .. } => *ts,
+        }
+    }
+
+    pub fn kind(&self) -> EventKind {
+        match self {
+            Event::TimeStep { .. } => EventKind::TimeStep,
+            Event::DiskFull { .. } => EventKind::DiskFull,
+            Event::Quarantine { .. } => EventKind::Quarantine,
+            Event::Suspend { .. } => EventKind::Suspend,
+            Event::Resume { .. } => EventKind::Resume,
+            Event::InventoryChange { .. } => EventKind::InventoryChange,
+            Event::Annotation { .. } => EventKind::Annotation,
+            Event::Mark { .. } => EventKind::Mark,
+        }
+    }
+
+    /// The `data` payload.
+    pub fn payload(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        match self {
+            Event::TimeStep {
+                group, delta_us, ..
+            } => {
+                // 0: no group; otherwise the group id plus one.
+                w.varint(group.map_or(0, |g| u64::from(g.0) + 1));
+                w.zigzag(*delta_us);
+            }
+            Event::DiskFull {
+                until,
+                dropped_frames,
+                ..
+            } => {
+                w.zigzag(until.micros());
+                w.varint(*dropped_frames);
+            }
+            Event::Quarantine { quarantine_id, .. } => w.zigzag(*quarantine_id),
+            Event::Suspend { .. } => {}
+            Event::Resume {
+                suspended_at,
+                assumed,
+                ..
+            } => {
+                // Bit 0: assumed; bit 1: a Suspend time follows.
+                w.varint(u64::from(*assumed) | (u64::from(suspended_at.is_some()) << 1));
+                if let Some(at) = suspended_at {
+                    w.zigzag(at.micros());
+                }
+            }
+            Event::InventoryChange { key, old, new, .. } => {
+                // Bit 0: an old value follows; bit 1: a new value follows.
+                w.varint(u64::from(old.is_some()) | (u64::from(new.is_some()) << 1));
+                text(&mut w, key);
+                for value in [old, new].into_iter().flatten() {
+                    text(&mut w, value);
+                }
+            }
+            Event::Annotation {
+                to,
+                kind,
+                text: t,
+                sid,
+                ..
+            } => {
+                w.zigzag(to.micros());
+                w.varint(u64::from(*kind));
+                text(&mut w, t);
+                text(&mut w, sid);
+            }
+            Event::Mark {
+                stop,
+                label,
+                sid,
+                run,
+                root,
+                ..
+            } => {
+                // Bit 0: stop; bit 1: a run result follows; bit 2: the run has a CPU time; bit 3: the root of
+                // the run's process tree follows (DEC-99 item 4).
+                let cpu = run.and_then(|r| r.cpu_us);
+                w.varint(
+                    u64::from(*stop)
+                        | (u64::from(run.is_some()) << 1)
+                        | (u64::from(cpu.is_some()) << 2)
+                        | (u64::from(root.is_some()) << 3),
+                );
+                text(&mut w, label);
+                text(&mut w, sid);
+                if let Some(r) = run {
+                    w.varint(r.wall_us);
+                    w.varint(u64::from(r.exit_code));
+                    if let Some(c) = cpu {
+                        w.varint(c);
+                    }
+                }
+                if let Some(root) = root {
+                    w.varint(root.pid);
+                    w.zigzag(root.create_time);
+                }
+            }
+        }
+        w.into_vec()
+    }
+
+    /// Decodes a stored event row.
+    pub fn decode(ts: i64, kind: i64, data: &[u8]) -> Result<Event, DecodeError> {
+        let ts = Timestamp::from_micros(ts);
+        let mut r = Reader::new(data);
+        let event = match EventKind::from_code(kind) {
+            Some(EventKind::TimeStep) => {
+                let group = match r.varint()? {
+                    0 => None,
+                    g => Some(GroupId(
+                        u16::try_from(g - 1)
+                            .map_err(|_| DecodeError::Invalid("group id above u16"))?,
+                    )),
+                };
+                Event::TimeStep {
+                    ts,
+                    group,
+                    delta_us: r.zigzag()?,
+                }
+            }
+            Some(EventKind::DiskFull) => Event::DiskFull {
+                ts,
+                until: Timestamp::from_micros(r.zigzag()?),
+                dropped_frames: r.varint()?,
+            },
+            Some(EventKind::Quarantine) => Event::Quarantine {
+                ts,
+                quarantine_id: r.zigzag()?,
+            },
+            Some(EventKind::Suspend) => Event::Suspend { ts },
+            Some(EventKind::Resume) => {
+                let bits = r.varint()?;
+                if bits > 3 {
+                    return Err(DecodeError::Invalid("unknown resume event bits"));
+                }
+                let suspended_at = if bits & 2 != 0 {
+                    Some(Timestamp::from_micros(r.zigzag()?))
+                } else {
+                    None
+                };
+                Event::Resume {
+                    ts,
+                    suspended_at,
+                    assumed: bits & 1 != 0,
+                }
+            }
+            Some(EventKind::InventoryChange) => {
+                let bits = r.varint()?;
+                if bits > 3 || bits == 0 {
+                    return Err(DecodeError::Invalid("inventory change bits"));
+                }
+                let key = read_text(&mut r, "inventory key", inventory::MAX_KEY)?;
+                if !inventory::is_valid_key(&key) {
+                    return Err(DecodeError::Invalid("inventory key"));
+                }
+                let mut value = |present: bool| -> Result<Option<String>, DecodeError> {
+                    if !present {
+                        return Ok(None);
+                    }
+                    let v = read_text(&mut r, "inventory value", inventory::MAX_VALUE)?;
+                    if inventory::is_valid_value(&v) {
+                        Ok(Some(v))
+                    } else {
+                        Err(DecodeError::Invalid("inventory value"))
+                    }
+                };
+                let old = value(bits & 1 != 0)?;
+                let new = value(bits & 2 != 0)?;
+                Event::InventoryChange { ts, key, old, new }
+            }
+            Some(EventKind::Annotation) => {
+                let to = Timestamp::from_micros(r.zigzag()?);
+                if to < ts {
+                    return Err(DecodeError::Invalid("annotation ends before it starts"));
+                }
+                let kind = u8::try_from(r.varint()?)
+                    .map_err(|_| DecodeError::Invalid("annotation kind"))?;
+                Event::Annotation {
+                    ts,
+                    to,
+                    kind,
+                    text: read_text(&mut r, "annotation text", MAX_ANNOTATION_BYTES)?,
+                    sid: read_text(&mut r, "caller SID", MAX_SID_BYTES)?,
+                }
+            }
+            Some(EventKind::Mark) => {
+                let bits = r.varint()?;
+                if bits > 15 || (bits & 4 != 0 && bits & 2 == 0) || (bits & 2 != 0 && bits & 1 == 0)
+                {
+                    return Err(DecodeError::Invalid("mark bits"));
+                }
+                let label = read_text(&mut r, "mark label", MAX_LABEL_BYTES)?;
+                let sid = read_text(&mut r, "caller SID", MAX_SID_BYTES)?;
+                let run = if bits & 2 != 0 {
+                    let wall_us = r.varint()?;
+                    let exit_code = u32::try_from(r.varint()?)
+                        .map_err(|_| DecodeError::Invalid("exit code above u32"))?;
+                    let cpu_us = if bits & 4 != 0 {
+                        Some(r.varint()?)
+                    } else {
+                        None
+                    };
+                    Some(RunRecord {
+                        wall_us,
+                        exit_code,
+                        cpu_us,
+                    })
+                } else {
+                    None
+                };
+                let root = if bits & 8 != 0 {
+                    Some(RunRoot {
+                        pid: r.varint()?,
+                        create_time: r.zigzag()?,
+                    })
+                } else {
+                    None
+                };
+                Event::Mark {
+                    ts,
+                    stop: bits & 1 != 0,
+                    label,
+                    sid,
+                    run,
+                    root,
+                }
+            }
+            None => return Err(DecodeError::Invalid("unknown event kind")),
+        };
+        r.finish()?;
+        Ok(event)
+    }
+}
+
+/// Inserts an event row.
+pub fn insert(conn: &Connection, event: &Event) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO event (ts, kind, data) VALUES (?1, ?2, ?3)",
+        (event.ts().micros(), event.kind() as i64, event.payload()),
+    )?;
+    Ok(())
+}
+
+/// Event rows one read loads at most (Sessions review Info item): a range with more keeps the newest, and the
+/// reader says how many it left out. Events are rare (changes, annotations, marks, sleeps); 50 000 rows of a
+/// 31-day range is far beyond what a PC writes (an annotation flood is limited to 1000 a day per user).
+pub const MAX_EVENT_ROWS: usize = 50_000;
+
+/// What [`load_range_capped`] read.
+#[derive(Debug, Default)]
+pub struct EventRead {
+    /// In id order.
+    pub events: Vec<Event>,
+    /// Older rows of the range beyond the cap, not read.
+    pub left_out: u64,
+}
+
+/// The events whose `ts` lies in `[from, to]`, plus disk-full episodes that started earlier and reach into
+/// it, in id order; rows that fail to decode are left out. At most [`MAX_EVENT_ROWS`] rows of the range, the
+/// newest ([`load_range_capped`]).
+pub fn load_range(
+    conn: &Connection,
+    from: Timestamp,
+    to: Timestamp,
+) -> rusqlite::Result<Vec<Event>> {
+    Ok(load_range_capped(conn, from, to, MAX_EVENT_ROWS)?.events)
+}
+
+/// The statement of [`load_range_capped`] (SOAK-REVIEW-FIX L1, BC-942): the newest `?4` rows of the range (their
+/// ids picked from the `ts` index, so only those rows' payloads are read), every disk-full row from before it
+/// (one per episode; the ones that end before `from` are dropped after decoding), and one row with no id that
+/// carries the count of the range rows, read from the `ts` index alone. A window count (`count(*) OVER ()`)
+/// would materialise every row of the range, payloads included, before the limit.
+const RANGE_CAPPED_SQL: &str = "SELECT id, ts, kind, coalesce(data, x''), NULL FROM event WHERE id IN \
+     (SELECT id FROM event WHERE ts >= ?1 AND ts <= ?2 ORDER BY id DESC LIMIT ?4) \
+     UNION ALL SELECT id, ts, kind, coalesce(data, x''), NULL FROM event WHERE kind = ?3 AND ts < ?1 \
+     UNION ALL SELECT NULL, NULL, NULL, NULL, count(*) FROM event WHERE ts >= ?1 AND ts <= ?2";
+
+/// One row of [`RANGE_CAPPED_SQL`]: an event (id, ts, kind, payload) or the count row.
+type CappedRow = (
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<Vec<u8>>,
+    Option<i64>,
+);
+
+/// [`load_range`] with at most `cap` rows of the range: the newest are read and the older ones counted (one
+/// statement, so the rows and the count come from one snapshot, BC-99). Disk-full episodes from before `from`
+/// that reach into the range are read beside them and are not counted against the cap.
+pub fn load_range_capped(
+    conn: &Connection,
+    from: Timestamp,
+    to: Timestamp,
+    cap: usize,
+) -> rusqlite::Result<EventRead> {
+    let mut st = conn.prepare(RANGE_CAPPED_SQL)?;
+    let limit = i64::try_from(cap).unwrap_or(i64::MAX);
+    let rows = st
+        .query_map(
+            (
+                from.micros(),
+                to.micros(),
+                EventKind::DiskFull as i64,
+                limit,
+            ),
+            |r| -> rusqlite::Result<CappedRow> {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut total = 0u64;
+    let mut read_in_range = 0u64;
+    let mut events: Vec<(i64, i64, i64, Vec<u8>)> = Vec::with_capacity(rows.len());
+    for (id, ts, kind, data, count) in rows {
+        match (id, ts, kind, count) {
+            (Some(id), Some(ts), Some(kind), _) => {
+                if ts >= from.micros() {
+                    read_in_range = read_in_range.saturating_add(1);
+                }
+                events.push((id, ts, kind, data.unwrap_or_default()));
+            }
+            (None, _, _, Some(n)) => total = u64::try_from(n).unwrap_or(0),
+            _ => {}
+        }
+    }
+    events.sort_unstable_by_key(|e| e.0);
+    Ok(EventRead {
+        events: events
+            .into_iter()
+            .filter_map(|(_, ts, kind, data)| Event::decode(ts, kind, &data).ok())
+            .filter(|e| match e {
+                Event::DiskFull { until, .. } => *until >= from,
+                _ => true,
+            })
+            .collect(),
+        left_out: total.saturating_sub(read_in_range),
+    })
+}
+
+/// Why a gap of the timeline has no samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapCause {
+    /// The machine slept: a Suspend or Resume record lies in the gap.
+    Suspend,
+    /// Commits failed with SQLITE_FULL and frames were dropped.
+    DiskFull,
+    /// The wall clock stepped forward.
+    ClockStep,
+    /// No record explains it (the collector was not running, or crashed).
+    Unknown,
+}
+
+impl GapCause {
+    pub fn label(self) -> &'static str {
+        match self {
+            GapCause::Suspend => "suspend",
+            GapCause::DiskFull => "disk full",
+            GapCause::ClockStep => "clock step",
+            GapCause::Unknown => "no data",
+        }
+    }
+}
+
+/// The cause of the gap `[from, to]` (from the last tick before it to the first tick after it) according to
+/// `events`, in this order: a Suspend or Resume in the gap (or a Resume whose Suspend is in it), a disk-full
+/// episode overlapping it, a forward clock step in it.
+pub fn gap_cause(events: &[Event], from: Timestamp, to: Timestamp) -> GapCause {
+    let inside = |t: Timestamp| t >= from && t <= to;
+    let suspend = events.iter().any(|e| match e {
+        Event::Suspend { ts } => inside(*ts),
+        Event::Resume {
+            ts, suspended_at, ..
+        } => inside(*ts) || suspended_at.is_some_and(inside),
+        _ => false,
+    });
+    if suspend {
+        return GapCause::Suspend;
+    }
+    let full = events.iter().any(|e| match e {
+        Event::DiskFull { ts, until, .. } => *ts <= to && *until >= from,
+        _ => false,
+    });
+    if full {
+        return GapCause::DiskFull;
+    }
+    let step = events
+        .iter()
+        .any(|e| matches!(e, Event::TimeStep { ts, delta_us, .. } if inside(*ts) && *delta_us > 0));
+    if step {
+        return GapCause::ClockStep;
+    }
+    GapCause::Unknown
+}
+
+/// Every event in id order (rows that fail to decode are returned as errors in place).
+pub fn load(conn: &Connection) -> rusqlite::Result<Vec<Result<Event, DecodeError>>> {
+    let mut st = conn.prepare("SELECT ts, kind, coalesce(data, x'') FROM event ORDER BY id")?;
+    let rows = st
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .map(|(ts, kind, data)| Event::decode(ts, kind, &data))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_codes_are_stable() {
+        assert_eq!(
+            [
+                EventKind::TimeStep,
+                EventKind::DiskFull,
+                EventKind::Quarantine,
+                EventKind::Suspend,
+                EventKind::Resume,
+                EventKind::InventoryChange,
+                EventKind::Annotation,
+                EventKind::Mark,
+            ]
+            .map(|k| k as u8),
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(EventKind::from_code(0), None);
+        assert_eq!(EventKind::from_code(9), None);
+    }
+
+    #[test]
+    fn events_round_trip_and_bad_payloads_are_errors() {
+        let t = Timestamp::from_micros(-5);
+        for event in [
+            Event::TimeStep {
+                ts: t,
+                group: Some(GroupId(u16::MAX)),
+                delta_us: i64::MIN,
+            },
+            Event::TimeStep {
+                ts: t,
+                group: None,
+                delta_us: 3_600_000_000,
+            },
+            Event::DiskFull {
+                ts: t,
+                until: Timestamp::from_micros(i64::MAX),
+                dropped_frames: u64::MAX,
+            },
+            Event::Quarantine {
+                ts: t,
+                quarantine_id: 7,
+            },
+            Event::Resume {
+                ts: t,
+                suspended_at: Some(Timestamp::from_micros(i64::MIN)),
+                assumed: true,
+            },
+            Event::Resume {
+                ts: t,
+                suspended_at: None,
+                assumed: false,
+            },
+            Event::InventoryChange {
+                ts: t,
+                key: "gpu.0.bar_max".to_owned(),
+                old: Some("256 MiB".to_owned()),
+                new: Some("16 GiB".to_owned()),
+            },
+            Event::InventoryChange {
+                ts: t,
+                key: "display.1.mode".to_owned(),
+                old: None,
+                new: Some(String::new()),
+            },
+            Event::InventoryChange {
+                ts: t,
+                key: "path.03.dir".to_owned(),
+                old: Some(r"C:\Tools".to_owned()),
+                new: None,
+            },
+            Event::Annotation {
+                ts: t,
+                to: Timestamp::from_micros(i64::MAX),
+                kind: 2,
+                text: "EXPO enabled in the BIOS".to_owned(),
+                sid: "S-1-5-21-1-2-3-1001".to_owned(),
+            },
+            Event::Mark {
+                ts: t,
+                stop: false,
+                label: "cargo build".to_owned(),
+                sid: "S-1-5-21-1-2-3-1001".to_owned(),
+                run: None,
+                root: Some(RunRoot {
+                    pid: 4242,
+                    create_time: 134_041_368_000_000_000,
+                }),
+            },
+            Event::Mark {
+                ts: t,
+                stop: true,
+                label: "cargo build".to_owned(),
+                sid: "S-1-5-21-1-2-3-1001".to_owned(),
+                run: Some(RunRecord {
+                    wall_us: u64::MAX,
+                    exit_code: u32::MAX,
+                    cpu_us: Some(7),
+                }),
+                root: Some(RunRoot {
+                    pid: u64::MAX,
+                    create_time: i64::MIN,
+                }),
+            },
+            Event::Mark {
+                ts: t,
+                stop: true,
+                label: "x".to_owned(),
+                sid: String::new(),
+                run: Some(RunRecord {
+                    wall_us: 1,
+                    exit_code: 0,
+                    cpu_us: None,
+                }),
+                root: None,
+            },
+        ] {
+            let payload = event.payload();
+            assert_eq!(
+                Event::decode(t.micros(), event.kind() as i64, &payload),
+                Ok(event.clone())
+            );
+            let mut longer = payload.clone();
+            longer.push(0);
+            assert!(Event::decode(t.micros(), event.kind() as i64, &longer).is_err());
+            assert!(
+                Event::decode(
+                    t.micros(),
+                    event.kind() as i64,
+                    &payload[..payload.len() - 1]
+                )
+                .is_err()
+            );
+        }
+        assert!(Event::decode(0, 9, &[]).is_err());
+        assert_eq!(
+            Event::decode(3, 4, &[]),
+            Ok(Event::Suspend {
+                ts: Timestamp::from_micros(3)
+            })
+        );
+        assert!(
+            Event::decode(3, 4, &[0]).is_err(),
+            "a suspend has no payload"
+        );
+        assert!(Event::decode(3, 5, &[4]).is_err(), "unknown resume bits");
+        // Inventory changes: no value at all, a bad key, a control character or an over-long key are refused.
+        assert!(
+            Event::decode(0, 6, &[0, 1, b'a']).is_err(),
+            "neither old nor new"
+        );
+        assert!(
+            Event::decode(0, 6, &[2, 1, b'A', 0]).is_err(),
+            "upper-case key"
+        );
+        assert!(
+            Event::decode(0, 6, &[2, 1, b'a', 1, 7]).is_err(),
+            "control character"
+        );
+        let mut long = vec![2, 97];
+        long.extend(std::iter::repeat_n(b'a', 97));
+        long.push(0);
+        assert!(Event::decode(0, 6, &long).is_err(), "key above 96 bytes");
+        // Annotations end at or after their start; marks: a run belongs to a stop, a CPU time to a run.
+        assert!(
+            Event::decode(10, 7, &[9, 1, 1, b'a', 0]).is_err(),
+            "ends before it starts"
+        );
+        assert!(
+            Event::decode(0, 8, &[2, 1, b'a', 0, 1, 0]).is_err(),
+            "run on a start"
+        );
+        assert!(
+            Event::decode(0, 8, &[5, 1, b'a', 0]).is_err(),
+            "CPU time without a run"
+        );
+        assert!(
+            Event::decode(0, 8, &[8, 1, b'a', 0]).is_err(),
+            "unknown mark bits"
+        );
+        let mut long = vec![1, 65];
+        long.extend(std::iter::repeat_n(b'a', 65));
+        long.push(0);
+        assert!(Event::decode(0, 8, &long).is_err(), "label above 64 bytes");
+        // Group id 65536 + 1 does not fit.
+        assert!(Event::decode(0, 1, &[0x81, 0x80, 0x04, 0]).is_err());
+    }
+
+    /// Sessions review Info item: over the cap the newest rows are read, in id order, with the count left out.
+    #[test]
+    fn a_capped_read_keeps_the_newest_rows_and_counts_the_rest() {
+        let dir = perfy_testkit::TestDir::new("event-cap");
+        let conn = crate::db::open(&dir.join("e.db"), crate::db::Access::ReadWrite).expect("open");
+        for s in 1..=5 {
+            insert(
+                &conn,
+                &Event::Suspend {
+                    ts: Timestamp::from_secs(s),
+                },
+            )
+            .expect("insert");
+        }
+        let (from, to) = (Timestamp::from_secs(0), Timestamp::from_secs(10));
+        let read = load_range_capped(&conn, from, to, 3).expect("read");
+        assert_eq!(
+            (read.events, read.left_out),
+            (
+                (3..=5)
+                    .map(|s| Event::Suspend {
+                        ts: Timestamp::from_secs(s)
+                    })
+                    .collect(),
+                2
+            )
+        );
+        let all = load_range_capped(&conn, from, to, 10).expect("read");
+        assert_eq!((all.events.len(), all.left_out), (5, 0));
+        let none = load_range_capped(&conn, Timestamp::from_secs(20), Timestamp::from_secs(30), 3)
+            .expect("read");
+        assert_eq!((none.events.len(), none.left_out), (0, 0));
+    }
+
+    /// SOAK-REVIEW-FIX L1 (BC-942): over the cap, the note counts only the range rows left out, never a disk-full
+    /// episode from before the range that ended before it; one that reaches into the range is read.
+    #[test]
+    fn the_cap_note_counts_only_range_rows_left_out() {
+        let dir = perfy_testkit::TestDir::new("event-cap-note");
+        let conn = crate::db::open(&dir.join("e.db"), crate::db::Access::ReadWrite).expect("open");
+        let s = Timestamp::from_secs;
+        let full = |ts, until| Event::DiskFull {
+            ts: s(ts),
+            until: s(until),
+            dropped_frames: 1,
+        };
+        insert(&conn, &full(1, 2)).expect("insert");
+        insert(&conn, &full(3, 150)).expect("insert");
+        for t in 100..120 {
+            insert(&conn, &Event::Suspend { ts: s(t) }).expect("insert");
+        }
+        insert(&conn, &full(4, 5)).expect("insert");
+        let read = load_range_capped(&conn, s(100), s(200), 5).expect("read");
+        let mut want = vec![full(3, 150)];
+        want.extend((115..120).map(|t| Event::Suspend { ts: s(t) }));
+        assert_eq!((read.events, read.left_out), (want, 15));
+    }
+
+    /// SOAK-REVIEW-FIX L1 (BC-942): the count and the choice of the newest rows come from the `ts` index alone
+    /// (no payload), and no part of the statement scans the whole table.
+    #[test]
+    fn the_capped_read_counts_from_the_index() {
+        let dir = perfy_testkit::TestDir::new("event-cap-plan");
+        let conn = crate::db::open(&dir.join("e.db"), crate::db::Access::ReadWrite).expect("open");
+        let plan = crate::testutil::query_plan(&conn, RANGE_CAPPED_SQL);
+        assert_eq!(
+            plan.iter()
+                .filter(|l| l.contains("USING COVERING INDEX event_ts (ts>? AND ts<?)"))
+                .count(),
+            2,
+            "the count and the choice of the newest ids: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|l| l.starts_with("SCAN event") && !l.contains("INDEX")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn gap_causes_follow_the_events_in_and_around_the_gap() {
+        let t = Timestamp::from_micros;
+        let (from, to) = (t(100), t(200));
+        let cause = |events: &[Event]| gap_cause(events, from, to);
+        assert_eq!(cause(&[]), GapCause::Unknown);
+        assert_eq!(cause(&[Event::Suspend { ts: t(150) }]), GapCause::Suspend);
+        assert_eq!(cause(&[Event::Suspend { ts: t(250) }]), GapCause::Unknown);
+        let resume = |ts: i64, suspended_at: Option<i64>| Event::Resume {
+            ts: t(ts),
+            suspended_at: suspended_at.map(t),
+            assumed: false,
+        };
+        assert_eq!(cause(&[resume(199, None)]), GapCause::Suspend);
+        assert_eq!(
+            cause(&[resume(260, Some(120))]),
+            GapCause::Suspend,
+            "the Suspend time of a later Resume"
+        );
+        let full = |ts, until| Event::DiskFull {
+            ts: t(ts),
+            until: t(until),
+            dropped_frames: 3,
+        };
+        assert_eq!(cause(&[full(50, 120)]), GapCause::DiskFull);
+        assert_eq!(cause(&[full(50, 90)]), GapCause::Unknown);
+        let step = |ts, delta_us| Event::TimeStep {
+            ts: t(ts),
+            group: None,
+            delta_us,
+        };
+        assert_eq!(cause(&[step(150, 60)]), GapCause::ClockStep);
+        assert_eq!(
+            cause(&[step(150, -60)]),
+            GapCause::Unknown,
+            "a backward step leaves no gap"
+        );
+        assert_eq!(
+            cause(&[step(150, 60), full(50, 120), Event::Suspend { ts: t(110) }]),
+            GapCause::Suspend,
+            "a suspend explains the gap first"
+        );
+        assert_eq!(GapCause::Suspend.label(), "suspend");
+    }
+}

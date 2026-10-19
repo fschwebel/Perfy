@@ -1,0 +1,953 @@
+//! The fault battery of the collector runtime (docs/dev/testing.md, "Fault battery"; AGENTS.md §15): one
+//! [`FaultProvider`] next to a healthy provider; for each fault, the healthy provider writes a value on every
+//! tick, the faulty source shows the expected status and reason, and the runtime restarts it where designed.
+
+use super::*;
+use crate::fault::{Fault, FaultControl, FaultProvider};
+use perfy_model::frame::{Sample, SampleFlags};
+
+/// Runs a healthy `a` (series 1) and the faulty `f` (series 2 and 3) on the fast lane with `fault` set from
+/// the start, for `ticks` seconds; returns every frame and the stopped runtime.
+fn battery(fault: Fault, ticks: i64) -> (Vec<GroupFrame>, Stopped<ChannelSink>, FaultControl) {
+    battery_config(fault, ticks, RuntimeConfig::default())
+}
+
+fn battery_config(
+    fault: Fault,
+    ticks: i64,
+    config: RuntimeConfig,
+) -> (Vec<GroupFrame>, Stopped<ChannelSink>, FaultControl) {
+    let (f, control) = FaultProvider::new("f", Cadence::FAST_1S, 2, fault);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, config, false);
+    let mut frames = Vec::new();
+    h.advance(1, 600_000);
+    frames.push(h.frame());
+    for _ in 1..ticks {
+        h.advance(1, S);
+        frames.push(h.frame());
+    }
+    (frames, h.stop(), control)
+}
+
+/// The status of provider `index` once the supervisor has published it: it publishes the statuses after handing
+/// the frames to the sink, so a test that just received a frame waits for the status that is not `Ok` (the
+/// clock does not move meanwhile, so nothing else changes it).
+fn published_status(h: &Harness, index: usize) -> SourceStatus {
+    let start = Instant::now();
+    loop {
+        let status = h
+            .handle
+            .statuses()
+            .get(index)
+            .map_or(SourceStatus::Ok, |s| s.status.clone());
+        if !status.is_ok() || start.elapsed() > Duration::from_secs(2) {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The healthy provider's value in every frame, one frame per second from 1 s.
+fn healthy_every_tick(frames: &[GroupFrame]) -> bool {
+    frames.iter().zip(1..).all(|(f, second)| {
+        f.tick == at(second * S)
+            && f.samples.first()
+                == Some(&(
+                    SeriesId(1),
+                    Sample {
+                        value: Some(second as f64),
+                        flags: SampleFlags::NONE,
+                    },
+                ))
+    })
+}
+
+/// The samples of the faulty provider's first series, frame by frame.
+fn faulty(frames: &[GroupFrame]) -> Vec<Option<Sample>> {
+    frames
+        .iter()
+        .map(|f| {
+            f.samples
+                .iter()
+                .find(|(id, _)| *id == SeriesId(2))
+                .map(|(_, s)| *s)
+        })
+        .collect()
+}
+
+#[test]
+fn a_provider_that_panics_once_is_restarted_after_the_backoff_and_samples_again() {
+    let (f, control) = FaultProvider::new("f", Cadence::FAST_1S, 2, Fault::Panic);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let config = RuntimeConfig {
+        restart_backoff_us: 2 * S,
+        ..RuntimeConfig::default()
+    };
+    let h = Harness::start_boxed(providers, ticker, config, false);
+    h.advance(1, 600_000);
+    let first = h.frame();
+    control.set(Fault::None);
+    h.advance(1, S);
+    let waiting = h.frame();
+    let status = published_status(&h, 1);
+    h.advance(1, S);
+    let restarted = h.frame();
+    let stopped = h.stop();
+    assert_eq!(
+        (
+            faulty(&[first, waiting]),
+            status,
+            faulty(&[restarted]),
+            control.calls(),
+            stopped.statuses[1].status.clone(),
+        ),
+        (
+            vec![
+                Some(Sample {
+                    value: None,
+                    flags: SampleFlags::SOURCE_ERROR
+                });
+                2
+            ],
+            SourceStatus::Unavailable {
+                reason: ReasonCode::Panicked,
+                detail: "panicked in sample: injected fault: sample; restart 1 of 5 in 2000 ms"
+                    .into()
+            },
+            vec![Some(Sample {
+                value: Some((T0 / S + 3) as f64),
+                flags: SampleFlags::NONE
+            })],
+            2,
+            SourceStatus::Ok,
+        ),
+        "SOURCE_ERROR while waiting (not called), then values again after the 2 s backoff"
+    );
+}
+
+#[test]
+fn a_provider_that_keeps_panicking_is_restarted_with_a_doubling_backoff_then_slowly() {
+    let (frames, stopped, control) = battery(Fault::Panic, 40);
+    assert!(healthy_every_tick(&frames), "a wrote every tick");
+    // Calls at 1 s, then after 1, 2, 4, 8 and 16 s: 2, 4, 8, 16 and 32 s; after the sixth panic the next call
+    // waits `panic_forget_us` (10 min, BC-682).
+    assert_eq!(
+        (control.calls(), stopped.statuses[1].status.clone()),
+        (
+            6,
+            SourceStatus::Unavailable {
+                reason: ReasonCode::Panicked,
+                detail: "panicked in sample: injected fault: sample; 5 restarts used up, tried again in 600 s"
+                    .into()
+            }
+        )
+    );
+}
+
+#[test]
+fn a_panic_long_after_the_previous_one_starts_the_restart_count_again() {
+    let config = RuntimeConfig {
+        max_provider_restarts: 1,
+        panic_forget_us: 5 * S,
+        ..RuntimeConfig::default()
+    };
+    let (f, control) = FaultProvider::new("f", Cadence::FAST_1S, 2, Fault::Panic);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, config, false);
+    h.advance(1, 600_000);
+    h.frame();
+    control.set(Fault::None);
+    for _ in 0..7 {
+        h.advance(1, S);
+        h.frame();
+    }
+    // 7 s after the first panic: this one counts as the first again, so the provider is restarted.
+    control.set(Fault::Panic);
+    h.advance(1, S);
+    h.frame();
+    let stopped = h.stop();
+    assert_eq!(
+        stopped.statuses[1].status,
+        SourceStatus::Unavailable {
+            reason: ReasonCode::Panicked,
+            detail: "panicked in sample: injected fault: sample; restart 1 of 1 in 1000 ms".into()
+        }
+    );
+}
+
+#[test]
+fn a_panic_in_on_event_restarts_the_provider_and_the_others_keep_sampling() {
+    let (f, control) = FaultProvider::new("f", Cadence::FAST_1S, 2, Fault::PanicInEvent);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, RuntimeConfig::default(), false);
+    let mut frames = Vec::new();
+    h.advance(1, 600_000);
+    frames.push(h.frame());
+    h.handle.broadcast(RuntimeEvent::DeviceChange);
+    h.advance(1, S);
+    frames.push(h.frame());
+    control.set(Fault::None);
+    h.advance(1, S);
+    frames.push(h.frame());
+    let stopped = h.stop();
+    assert!(healthy_every_tick(&frames));
+    assert_eq!(
+        (
+            faulty(&frames)[1],
+            faulty(&frames)[2],
+            stopped.statuses[1].status.clone()
+        ),
+        (
+            Some(Sample {
+                value: None,
+                flags: SampleFlags::SOURCE_ERROR
+            }),
+            Some(Sample {
+                value: Some((T0 / S + 3) as f64),
+                flags: SampleFlags::NONE
+            }),
+            SourceStatus::Ok
+        ),
+        "the tick after the panic reports SOURCE_ERROR; after the 1 s backoff the provider samples again"
+    );
+}
+
+#[test]
+fn a_panic_in_describe_restarts_the_provider_and_the_others_keep_sampling() {
+    let (f, control) = FaultProvider::new("f", Cadence::FAST_1S, 2, Fault::None);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, RuntimeConfig::default(), false);
+    let mut frames = Vec::new();
+    h.advance(1, 600_000);
+    frames.push(h.frame());
+    control.set(Fault::PanicInDescribe);
+    h.advance(1, S);
+    frames.push(h.frame());
+    let status = published_status(&h, 1);
+    control.set(Fault::None);
+    h.advance(1, S);
+    frames.push(h.frame());
+    let stopped = h.stop();
+    assert!(healthy_every_tick(&frames));
+    assert_eq!(
+        (
+            status,
+            faulty(&frames)[2],
+            stopped.statuses[1].status.clone()
+        ),
+        (
+            SourceStatus::Unavailable {
+                reason: ReasonCode::Panicked,
+                detail: "panicked in describe: injected fault: describe; restart 1 of 5 in 1000 ms"
+                    .into()
+            },
+            Some(Sample {
+                value: Some((T0 / S + 3) as f64),
+                flags: SampleFlags::NONE
+            }),
+            SourceStatus::Ok
+        )
+    );
+}
+
+#[test]
+fn a_hung_sample_is_abandoned_and_the_others_keep_sampling() {
+    let (f, control) = FaultProvider::new("f", Cadence::FAST_1S, 2, Fault::Hang);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, RuntimeConfig::default(), false);
+    h.advance(1, 600_000);
+    assert!(control.wait_hanging(WAIT), "the call hangs");
+    h.ticker.advance_micros(2_100_000);
+    h.wait_for_log("fast lane abandoned", 1);
+    let first = h.frame();
+    h.ticker.advance_micros(S);
+    h.advance(1, 900_000);
+    let after = h.frame();
+    control.release();
+    let stopped = h.stop();
+    assert_eq!(
+        (
+            ids(&first),
+            (after.tick, ids(&after)),
+            stopped.statuses[1].status.clone()
+        ),
+        (
+            vec![1],
+            (at(5 * S), vec![1]),
+            SourceStatus::Unavailable {
+                reason: ReasonCode::Hung,
+                detail: "sample() did not return within 2000 ms".into()
+            }
+        )
+    );
+}
+
+#[test]
+fn a_hang_in_describe_is_seen_by_the_watchdog() {
+    /// Blocks in `describe()` while `hang` is set, after setting `entered`.
+    struct HangsInDescribe {
+        hang: Arc<std::sync::atomic::AtomicBool>,
+        entered: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Provider for HangsInDescribe {
+        fn source(&self) -> &str {
+            "f"
+        }
+        fn describe(&self) -> Vec<SeriesDesc> {
+            while self.hang.load(Ordering::SeqCst) {
+                self.entered.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            crate::fault::gauge("f", "fault.m0").into_iter().collect()
+        }
+        fn cadence(&self) -> Cadence {
+            Cadence::FAST_1S
+        }
+        fn sample(&mut self, _: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
+            out.put(0, 1.0);
+            Ok(())
+        }
+    }
+    let hang = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let f = HangsInDescribe {
+        hang: Arc::clone(&hang),
+        entered: Arc::clone(&entered),
+    };
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, RuntimeConfig::default(), false);
+    h.advance(1, 600_000);
+    h.frame();
+    hang.store(true, Ordering::SeqCst);
+    h.handle.broadcast(RuntimeEvent::DeviceChange);
+    h.advance(1, S);
+    let start = Instant::now();
+    while !entered.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < WAIT, "describe() was not called");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    h.ticker.advance_micros(10_100_000);
+    h.wait_for_log("fast lane abandoned", 1);
+    hang.store(false, Ordering::SeqCst);
+    let stopped = h.stop();
+    assert_eq!(
+        stopped.statuses[1].status,
+        SourceStatus::Unavailable {
+            reason: ReasonCode::Hung,
+            detail: "describe() did not return within 10000 ms".into()
+        }
+    );
+}
+
+#[test]
+fn garbage_values_become_invalid_samples_or_are_dropped_and_the_others_keep_sampling() {
+    let (frames, stopped, _) = battery(Fault::Garbage, 8);
+    assert!(healthy_every_tick(&frames));
+    let all_kept_finite = frames.iter().all(|f| {
+        f.samples
+            .iter()
+            .filter(|(id, _)| id.0 > 1)
+            .all(|(_, s)| s.value.is_none_or(f64::is_finite))
+    });
+    let non_finite_flagged = faulty(&frames)
+        .iter()
+        .flatten()
+        .filter(|s| s.value.is_none())
+        .all(|s| s.flags.contains(SampleFlags::IMPLAUSIBLE));
+    assert_eq!(
+        (
+            all_kept_finite,
+            non_finite_flagged,
+            stopped.statuses[1].status.is_ok(),
+            stopped.statuses[1].invalid_entries,
+        ),
+        (true, true, true, 16),
+        "two out-of-range indexes per tick are counted; duplicates are dropped"
+    );
+}
+
+#[test]
+fn each_error_reason_gives_its_status_and_the_others_keep_sampling() {
+    for &reason in ReasonCode::all() {
+        let detail = String::from("injected");
+        let cases = [
+            (
+                ProviderError::Transient(detail.clone()),
+                SourceStatus::Degraded {
+                    reason: ReasonCode::Transient,
+                    detail: detail.clone(),
+                },
+                3,
+            ),
+            (
+                ProviderError::Absent {
+                    reason,
+                    detail: detail.clone(),
+                },
+                SourceStatus::Unavailable {
+                    reason,
+                    detail: detail.clone(),
+                },
+                3,
+            ),
+            (
+                ProviderError::Unavailable {
+                    reason,
+                    detail: detail.clone(),
+                },
+                SourceStatus::Unavailable {
+                    reason,
+                    detail: detail.clone(),
+                },
+                1,
+            ),
+        ];
+        for (error, status, calls) in cases {
+            let (frames, stopped, control) = battery(Fault::Error(error.clone()), 3);
+            assert!(healthy_every_tick(&frames), "{error:?}");
+            assert_eq!(
+                (stopped.statuses[1].status.clone(), control.calls()),
+                (status, calls),
+                "{error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_flapping_provider_follows_its_state_and_the_others_keep_sampling() {
+    let (frames, stopped, control) = battery(Fault::Flap, 9);
+    assert!(healthy_every_tick(&frames));
+    let values: Vec<bool> = faulty(&frames)
+        .iter()
+        .map(|s| s.is_some_and(|s| s.value.is_some()))
+        .collect();
+    assert_eq!(
+        (values, control.calls(), stopped.statuses[1].status.reason()),
+        (
+            vec![false, false, true, false, false, true, false, false, true],
+            9,
+            None
+        ),
+        "a value every third call; the last call returned values (status Ok)"
+    );
+}
+
+#[test]
+fn description_churn_reuses_the_series_ids_and_the_others_keep_sampling() {
+    let (frames, stopped, _) = battery(Fault::Churn, 6);
+    assert!(healthy_every_tick(&frames));
+    let ids: std::collections::BTreeSet<u32> = frames
+        .iter()
+        .flat_map(|f| f.samples.iter().map(|(id, _)| id.0))
+        .filter(|id| *id > 1)
+        .collect();
+    assert_eq!(
+        (
+            ids.len(),
+            stopped.stats.redescribed,
+            stopped.statuses[1].status.clone()
+        ),
+        (4, 6, SourceStatus::Ok),
+        "two sets of two series: switching back reuses the ids"
+    );
+}
+
+/// A sink that panics on every frame of one tick (for example the classifier's mapper in the host's sink).
+#[test]
+fn a_sink_that_panics_is_contained_and_the_sampling_goes_on() {
+    struct Panicky(ChannelSink, i64);
+    impl FrameSink for Panicky {
+        #[allow(clippy::panic)]
+        fn frame(&mut self, frame: GroupFrame) -> Result<(), SinkError> {
+            self.1 += 1;
+            if self.1 == 2 {
+                panic!("sink bug");
+            }
+            self.0.frame(frame)
+        }
+        fn log(&mut self, line: &str) {
+            self.0.log(line);
+        }
+    }
+    let mut registrar = crate::register::tests::MemRegistrar::default();
+    let registration = register(vec![Box::new(ticking("a", 1))], &mut registrar).expect("register");
+    let (tx, rx) = mpsc::channel();
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let sink = Panicky(
+        ChannelSink {
+            frames: tx,
+            logs: Arc::clone(&logs),
+            trace: Vec::new(),
+            registrar,
+            refuse_registration: false,
+        },
+        0,
+    );
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(Arc::clone(&clock)));
+    let handle = start(
+        registration,
+        clock,
+        Arc::clone(&ticker) as Arc<dyn Ticker>,
+        sink,
+        RuntimeConfig::default(),
+    )
+    .expect("start");
+    let mut ticks = Vec::new();
+    assert!(ticker.wait_for_idle(1, WAIT));
+    ticker.advance_micros(600_000);
+    for _ in 0..3 {
+        assert!(ticker.wait_for_idle(1, WAIT));
+        ticker.advance_micros(S);
+    }
+    for _ in 0..3 {
+        ticks.push(rx.recv_timeout(WAIT).expect("a frame").tick);
+    }
+    let stopped = handle.stop().expect("stop");
+    assert_eq!(
+        (ticks, stopped.stats.sink_panics, stopped.stats.sink_errors),
+        (vec![at(S), at(3 * S), at(4 * S)], 1, 1),
+        "the frame of 2 s is lost, the others are delivered"
+    );
+    assert!(
+        lock(&logs)
+            .iter()
+            .any(|l| l.contains("the frame sink panicked in frame: sink bug")),
+        "{:?}",
+        lock(&logs)
+    );
+}
+
+/// R28-F03: `on_event()` (a device change re-enumerating slow disks) gets the event limit, not the fast lane's
+/// 2 s: a 3 s call is not a hang, and the other providers resume after it.
+#[test]
+fn a_slow_on_event_under_the_event_limit_is_not_a_hang() {
+    let (f, control) = FaultProvider::new("f", Cadence::FAST_1S, 2, Fault::None);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, RuntimeConfig::default(), false);
+    h.advance(1, 600_000);
+    h.frame();
+    control.set(Fault::HangInEvent);
+    h.handle.broadcast(RuntimeEvent::DeviceChange);
+    h.advance(1, S);
+    assert!(control.wait_hanging(WAIT), "on_event() was called");
+    h.ticker.advance_micros(3_100_000);
+    // The supervisor checks every 20 ms; give it time to (wrongly) give the call up.
+    std::thread::sleep(Duration::from_millis(300));
+    let abandoned_early = lock(&h.logs).iter().any(|l| l.contains("abandoned"));
+    control.set(Fault::None);
+    h.advance(1, S);
+    // FLAKY-LOAD (BC-2506): the frames of 2 s to 5 s are past their grace once the call returns, so each closes with
+    // the reports that reached the supervisor before its next look (scheduling decides); the frame of 6 s, the first
+    // tick after the call, is the one that shows both providers back.
+    let after = loop {
+        let f = h.frame();
+        if f.tick >= at(6 * S) {
+            break f;
+        }
+    };
+    let stopped = h.stop();
+    assert_eq!(
+        (
+            abandoned_early,
+            stopped.stats.abandoned_threads,
+            stopped.statuses[1].status.clone(),
+            after.tick,
+            ids(&after)
+        ),
+        (false, 0, SourceStatus::Ok, at(6 * S), vec![1, 2, 3])
+    );
+}
+
+/// R28-F03: a provider marked Hung comes back once its call returns: its old thread exits (counted as
+/// recovered, so it no longer counts towards the host's exit) and it samples again after the restart backoff.
+#[test]
+fn a_hung_provider_comes_back_once_its_call_returns() {
+    let (f, control) = FaultProvider::new("f", Cadence::FAST_1S, 2, Fault::Hang);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, RuntimeConfig::default(), false);
+    h.advance(1, 600_000);
+    assert!(control.wait_hanging(WAIT), "the call hangs");
+    h.ticker.advance_micros(2_100_000);
+    h.wait_for_log("fast lane abandoned", 1);
+    control.set(Fault::None);
+    h.wait_for_log("its hung call returned; restart in 1000 ms", 1);
+    let mut back = None;
+    for _ in 0..30 {
+        h.ticker.advance_micros(S);
+        if let Ok(frame) = h.frames.recv_timeout(Duration::from_secs(2)) {
+            let value = frame
+                .samples
+                .iter()
+                .find(|(id, _)| *id == SeriesId(2))
+                .and_then(|(_, s)| s.value);
+            if value.is_some() {
+                back = Some(frame.tick);
+                break;
+            }
+        }
+    }
+    let stopped = h.stop();
+    assert_eq!(
+        (
+            back.is_some(),
+            stopped.stats.abandoned_threads,
+            stopped.stats.recovered_threads,
+            stopped.stats.stuck_threads(),
+            stopped.statuses[1].status.clone()
+        ),
+        (true, 1, 1, 0, SourceStatus::Ok)
+    );
+}
+
+/// R28-F05: a sink that panics on every frame is given up after `max_sink_panics` panics in a row: no frame is
+/// offered to it any more (each is counted as a sink error), and the runtime says so for the host.
+#[test]
+fn a_sink_that_always_panics_is_given_up_after_the_threshold() {
+    struct AlwaysPanics(Arc<std::sync::atomic::AtomicUsize>, Arc<Mutex<Vec<String>>>);
+    impl FrameSink for AlwaysPanics {
+        #[allow(clippy::panic)]
+        fn frame(&mut self, _: GroupFrame) -> Result<(), SinkError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("sink bug");
+        }
+        fn log(&mut self, line: &str) {
+            lock(&self.1).push(line.to_owned());
+        }
+    }
+    let mut registrar = crate::register::tests::MemRegistrar::default();
+    let registration = register(vec![Box::new(ticking("a", 1))], &mut registrar).expect("register");
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(Arc::clone(&clock)));
+    let config = RuntimeConfig {
+        max_sink_panics: 3,
+        ..RuntimeConfig::default()
+    };
+    let handle = start(
+        registration,
+        clock,
+        Arc::clone(&ticker) as Arc<dyn Ticker>,
+        AlwaysPanics(Arc::clone(&calls), Arc::clone(&logs)),
+        config,
+    )
+    .expect("start");
+    assert!(ticker.wait_for_idle(1, WAIT));
+    ticker.advance_micros(600_000);
+    for _ in 0..5 {
+        assert!(ticker.wait_for_idle(1, WAIT));
+        ticker.advance_micros(S);
+    }
+    let start_wait = Instant::now();
+    while !handle.sink_given_up() {
+        assert!(start_wait.elapsed() < WAIT, "not given up");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ticker.wait_for_idle(1, WAIT));
+    ticker.advance_micros(S);
+    let stopped = handle.stop().expect("stop");
+    assert_eq!(
+        (
+            calls.load(Ordering::SeqCst),
+            stopped.stats.sink_panics,
+            stopped.stats.sink_given_up,
+            stopped.stats.sink_errors >= 4,
+        ),
+        (3, 3, true, true),
+        "three panics, then no frame offered"
+    );
+    assert!(
+        lock(&logs)
+            .iter()
+            .any(|l| l.contains("panicked 3 times in a row")),
+        "{:?}",
+        lock(&logs)
+    );
+}
+
+/// BC-682: a provider that keeps panicking uses up its restarts (1 s doubling), then is not given up but called
+/// again once per `panic_forget_us`: here every 20 s after the sixth panic at 32 s, so at 52 s and 72 s.
+#[test]
+fn a_provider_that_keeps_panicking_is_tried_again_once_per_quiet_window_after_the_restarts() {
+    let config = RuntimeConfig {
+        panic_forget_us: 20 * S,
+        ..RuntimeConfig::default()
+    };
+    let (frames, stopped, control) = battery_config(Fault::Panic, 80, config);
+    assert!(healthy_every_tick(&frames), "a wrote every tick");
+    assert_eq!(
+        (control.calls(), stopped.statuses[1].status.clone()),
+        (
+            8,
+            SourceStatus::Unavailable {
+                reason: ReasonCode::Panicked,
+                detail:
+                    "panicked in sample: injected fault: sample; 5 restarts used up, tried again in 20 s"
+                        .into()
+            }
+        )
+    );
+}
+
+/// BC-682: once the cause is gone, the slow retry brings the provider back.
+#[test]
+fn a_provider_past_its_restarts_samples_again_once_the_fault_is_gone() {
+    let config = RuntimeConfig {
+        panic_forget_us: 20 * S,
+        ..RuntimeConfig::default()
+    };
+    let (f, control) = FaultProvider::new("f", Cadence::FAST_1S, 2, Fault::Panic);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, config, false);
+    h.advance(1, 600_000);
+    let mut frames = vec![h.frame()];
+    for second in 2..=60 {
+        if second == 40 {
+            control.set(Fault::None);
+        }
+        h.advance(1, S);
+        frames.push(h.frame());
+    }
+    let stopped = h.stop();
+    // The sixth panic at 32 s uses up the restarts; the retry at 52 s finds the fault gone.
+    assert_eq!(
+        (
+            faulty(&frames[53..])
+                .iter()
+                .all(|s| s.is_some_and(|s| s.value.is_some())),
+            stopped.statuses[1].status.clone()
+        ),
+        (true, SourceStatus::Ok)
+    );
+}
+
+/// BC-682: a sink given up after `max_sink_panics` panics in a row is offered one frame per `panic_forget_us`;
+/// a frame it takes ends the give-up.
+#[test]
+fn a_given_up_sink_is_offered_a_frame_again_once_per_quiet_window() {
+    struct PanicsThenWorks(Arc<std::sync::atomic::AtomicUsize>, Arc<Mutex<Vec<String>>>);
+    impl FrameSink for PanicsThenWorks {
+        #[allow(clippy::panic)]
+        fn frame(&mut self, _: GroupFrame) -> Result<(), SinkError> {
+            if self.0.fetch_add(1, Ordering::SeqCst) < 4 {
+                panic!("sink bug");
+            }
+            Ok(())
+        }
+        fn log(&mut self, line: &str) {
+            lock(&self.1).push(line.to_owned());
+        }
+    }
+    let mut registrar = crate::register::tests::MemRegistrar::default();
+    let registration = register(vec![Box::new(ticking("a", 1))], &mut registrar).expect("register");
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(Arc::clone(&clock)));
+    let config = RuntimeConfig {
+        max_sink_panics: 3,
+        panic_forget_us: 5 * S,
+        ..RuntimeConfig::default()
+    };
+    let handle = start(
+        registration,
+        clock,
+        Arc::clone(&ticker) as Arc<dyn Ticker>,
+        PanicsThenWorks(Arc::clone(&calls), Arc::clone(&logs)),
+        config,
+    )
+    .expect("start");
+    // Every frame handled is either offered (a call) or dropped while given up (a sink error that is no panic).
+    let handled = |handle: &RuntimeHandle<PanicsThenWorks>| {
+        let stats = handle.stats();
+        (calls.load(Ordering::SeqCst) as u64)
+            .saturating_add(stats.sink_errors)
+            .saturating_sub(stats.sink_panics)
+    };
+    assert!(ticker.wait_for_idle(1, WAIT));
+    ticker.advance_micros(600_000);
+    // Frames of 1 s to 3 s panic (given up); 8 s is offered and panics (the fourth); 13 s is taken.
+    for second in 1..=16 {
+        let start_wait = Instant::now();
+        while handled(&handle) < second {
+            assert!(start_wait.elapsed() < WAIT, "frame {second} not handled");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ticker.wait_for_idle(1, WAIT));
+        ticker.advance_micros(S);
+    }
+    let start_wait = Instant::now();
+    while handle.sink_given_up() || calls.load(Ordering::SeqCst) < 6 {
+        assert!(
+            start_wait.elapsed() < WAIT,
+            "the sink was not taken back: {} calls, {:?}",
+            calls.load(Ordering::SeqCst),
+            lock(&logs)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let stopped = handle.stop().expect("stop");
+    assert_eq!(
+        (stopped.stats.sink_panics, stopped.stats.sink_given_up),
+        (4, false),
+        "{:?}",
+        lock(&logs)
+    );
+    assert!(
+        lock(&logs)
+            .iter()
+            .any(|l| l.contains("the frame sink takes frames again")),
+        "{:?}",
+        lock(&logs)
+    );
+}
+
+/// BC-682: a hung provider whose call returns after its restarts are used up is restarted once per
+/// `panic_forget_us` instead of never.
+#[test]
+fn a_hung_provider_past_its_restarts_is_tried_again_after_the_quiet_window() {
+    let (f, control) = FaultProvider::new("f", Cadence::FAST_1S, 2, Fault::Hang);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let config = RuntimeConfig {
+        max_provider_restarts: 0,
+        panic_forget_us: 4 * S,
+        ..RuntimeConfig::default()
+    };
+    let h = Harness::start_boxed(providers, ticker, config, false);
+    h.advance(1, 600_000);
+    assert!(control.wait_hanging(WAIT), "the call hangs");
+    h.ticker.advance_micros(2_100_000);
+    h.wait_for_log("fast lane abandoned", 1);
+    control.set(Fault::None);
+    h.wait_for_log("its hung call returned; restart in 4000 ms", 1);
+    h.stop();
+}
+
+/// SOAK-REVIEW-FIX L2 (BC-943): a provider that hangs past the watchdog and returns, revived again and again,
+/// reuses the finished lane entry of its previous run: the supervisor's lane list stays bounded.
+#[test]
+fn a_provider_revived_many_times_keeps_the_lane_list_bounded() {
+    let (f, control) = FaultProvider::new("f", Cadence::FAST_1S, 2, Fault::Hang);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let config = RuntimeConfig {
+        max_provider_restarts: 100,
+        restart_backoff_max_us: S,
+        ..RuntimeConfig::default()
+    };
+    let h = Harness::start_boxed(providers, ticker, config, false);
+    h.advance(1, 600_000);
+    const CYCLES: u32 = 6;
+    let mut lanes = Vec::new();
+    for cycle in 1..=CYCLES {
+        // The clock moves only while a lane waits for it (BC-1003): a step of 2 s or more made while the healthy
+        // provider's call is in progress, on a loaded machine, makes the watchdog judge it hung.
+        let mut hanging = control.wait_hanging(Duration::from_millis(100));
+        for _ in 0..40 {
+            if hanging {
+                break;
+            }
+            if h.ticker.wait_for_idle(1, Duration::from_millis(200)) {
+                h.ticker.advance_micros(S / 2);
+            }
+            hanging = control.wait_hanging(Duration::from_millis(200));
+        }
+        assert!(hanging, "cycle {cycle}: the call hangs");
+        if cycle > 1 {
+            // The clock passed the restart of the healthy provider's lane while the hang was awaited.
+            h.wait_for_log("fast lane restarted without the hung provider", 1);
+            assert!(
+                h.ticker.wait_for_idle(1, WAIT),
+                "cycle {cycle}: the healthy lane is idle"
+            );
+        }
+        h.ticker.advance_micros(2_100_000);
+        let start = Instant::now();
+        while h.handle.stats().abandoned_threads < cycle {
+            assert!(start.elapsed() < WAIT, "cycle {cycle}: no watchdog");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        control.set(Fault::None);
+        // The revival's own line: the status-change line "f: unavailable: ... (its hung call returned; restart
+        // 5 of 100 ...)" also contains the shorter text, and the status log is timing-dependent (BC-1003).
+        h.wait_for_log("f: its hung call returned; restart in", cycle as usize);
+        control.set(Fault::Hang);
+        // The counters of the supervisor pass that revived it (published together).
+        let start = Instant::now();
+        let stats = loop {
+            let stats = h.handle.stats();
+            if stats.recovered_threads >= cycle {
+                break stats;
+            }
+            assert!(start.elapsed() < WAIT, "cycle {cycle}: not published");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        lanes.push(stats.lanes);
+    }
+    control.release();
+    let stopped = h.stop();
+    assert_eq!(
+        (lanes, stopped.stats.recovered_threads),
+        (vec![2; CYCLES as usize], CYCLES)
+    );
+}
+
+/// BC-682: the fast lane abandoned after its restarts are used up is restarted once per `panic_forget_us`
+/// (bounded by `max_abandoned_threads`), so the healthy provider samples again.
+#[test]
+fn the_fast_lane_past_its_restarts_is_restarted_after_the_quiet_window() {
+    let (hung, entered, release) = hanging("h");
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let config = RuntimeConfig {
+        max_fast_lane_restarts: 0,
+        panic_forget_us: 3 * S,
+        ..RuntimeConfig::default()
+    };
+    let h = Harness::start_config(vec![ticking("a", 1), hung], ticker, config);
+    h.advance(1, 600_000);
+    entered.recv_timeout(WAIT).expect("the hung call started");
+    h.ticker.advance_micros(2_100_000);
+    h.wait_for_log("fast lane abandoned; restart 1 in 3000 ms", 1);
+    // Abandoned at 3.1 s; restarted at 6.1 s; the next tick is 7 s.
+    h.ticker.advance_micros(3_000_000);
+    h.advance(1, 900_000);
+    let f = loop {
+        let f = h.frame();
+        if f.tick >= at(7 * S) {
+            break f;
+        }
+    };
+    release.send(()).expect("release");
+    let stopped = h.stop();
+    assert_eq!(
+        (f.tick, ids(&f), stopped.statuses[0].status.clone()),
+        (at(7 * S), vec![1], SourceStatus::Ok)
+    );
+}

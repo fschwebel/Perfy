@@ -1,0 +1,12 @@
+labels from 2026-10-04T00:00:00Z to 2026-10-04T00:04:00Z (4 min, per minute)
+minute   s  main label             its s  other labels             confidence  tags (s)
+00:00   60  IDLE -                    60  -                              75 %  -
+00:01   60  LIMITED CPU_ALL BUILD     56  UNCONSTRAINED BUILD 4 s        79 %  -
+00:02   60  LIMITED CPU_ALL BUILD     60  -                              80 %  -
+00:03   60  IDLE -                    60  -                              75 %  -
+episodes (1):
+start                 end                     s  resource  sustained  confidence  workload  tags  top images
+2026-10-04T00:01:00Z  2026-10-04T00:03:00Z  120  CPU_ALL   yes              79 %  BUILD     -     cl.exe 27 %
+sessions (1):
+start                 end                   workload    s  limiters (share of its seconds)  top images   fps p50/p1
+2026-10-04T00:01:00Z  2026-10-04T00:03:00Z  BUILD     120  CPU_ALL 97 %                     cl.exe 27 %  -

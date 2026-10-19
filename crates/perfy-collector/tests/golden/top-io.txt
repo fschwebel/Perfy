@@ -1,0 +1,7 @@
+top processes by I/O bytes, 2026-10-04T07:50:00Z to 2026-10-04T08:10:00Z (20 min), 1170 tick(s) with process data
+image        instances  CPU share  avg LPs  private max      I/O
+svchost.exe          1      1.9 %     0.02     30.0 MiB  2.34 GB
+rustc.exe            5     62.9 %     0.50    900.0 MiB  39.3 MB
+cargo.exe            1      6.4 %     0.05    200.0 MiB   0.0 MB
+msedge.exe           1      3.9 %     0.03     1.76 GiB   0.0 MB
+not listed: 0 other image(s) and the processes outside the stored top rows: 24.9 % of CPU, 0.0 MB of I/O

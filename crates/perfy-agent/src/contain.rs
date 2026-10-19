@@ -1,0 +1,421 @@
+//! Failure isolation of the agent's sources (AGENTS.md §15): each source runs on a thread of its own, so a source
+//! that panics or hangs (a vendor library, a shell property store, a HID read) leaves the others and the
+//! connection to the collector working.
+//!
+//! - A [`Runner`] builds its source on its thread ([`Spec::make`]; a vendor session never changes threads), polls
+//!   it every [`POLL`] while the agent is connected, and hands the messages to the connection thread tagged with
+//!   the connection's generation (messages produced for an earlier connection are dropped).
+//! - Every call into the source runs inside `catch_unwind`. A panic drops the source, reports it through
+//!   [`Spec::status`] (`Unavailable{Panicked}`), and builds it again after a backoff of 1 s doubling to 60 s,
+//!   then replays the last `Configure` and `connected()`; after [`MAX_RESTARTS`] restarts without a quiet
+//!   [`FORGET`] (a run that long since its last build), the source is built again only once per [`FORGET`], so a
+//!   transient cause recovers and a persistent one costs one attempt every 10 minutes (R28b-F01). A rebuild that
+//!   returns `Err` is tried again after [`FORGET`] too, and its error replaces the panic report (T5-F03). A
+//!   drop that panics after a panic leaks what its `Drop::drop` body had not released yet (the unwind still drops
+//!   the source's fields); after [`MAX_LEAKS`] of them the source is not built again until the agent restarts, and
+//!   its status says so (T5-F04). A field drop that panics during that unwind aborts the agent process: Rust
+//!   aborts on a panic while panicking, which `catch_unwind` cannot catch (N1r2b-I02; residual AR13 in
+//!   threat-model.md; `perfy-agent --supervise` restarts the worker).
+//! - The connection thread asks each runner for a hang ([`Runner::hang`]): a call longer than the limit is
+//!   logged and reported as `Unavailable{Hung}` once; the thread is left in its call, and when the call returns,
+//!   the source is connected again (everything is sent again).
+//! - A new connection learns the state of a source that is down (R28b-F02): a source waiting for its rebuild
+//!   after a panic sends its last `Unavailable{Panicked}` status again, and a source still in a hung call is
+//!   reported `Unavailable{Hung}` again, so the collector never shows such a source as merely silent.
+
+use perfy_model::log::Logger;
+use perfy_model::status::{ReasonCode, SourceStatus};
+use perfy_wire::agent::{AgentMessage, Configure};
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::link::Source;
+
+/// How often a connected source is polled.
+pub const POLL: Duration = Duration::from_millis(100);
+/// The first and the longest wait before a source that panicked is built again.
+pub const BACKOFF_FIRST: Duration = Duration::from_secs(1);
+pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Restarts after panics before the source is retried only once per [`FORGET`].
+pub const MAX_RESTARTS: u32 = 5;
+/// A source that ran this long since its last build without a panic starts the restart count again; it is also
+/// the wait before each attempt once the restarts are used up (R28b-F01).
+pub const FORGET: Duration = Duration::from_secs(600);
+/// Panics whose drop of the source panicked too (leaking what that drop had not released) before the source is not
+/// built again
+/// (T5-F04): the at most 6 builds per worker lifetime of the rule before R28b-F01. Panics with clean drops keep
+/// their slow retries.
+pub const MAX_LEAKS: u32 = 6;
+/// A call into a source longer than this is a hang.
+pub const HANG_LIMIT: Duration = Duration::from_secs(30);
+
+/// Builds a source on its runner's thread; `Err` says why it cannot run here (logged once, not retried). An `Err`
+/// from a rebuild after a panic is retried after [`FORGET`] and reported (T5-F03).
+pub type Make = Box<dyn FnMut() -> Result<Box<dyn Source>, String> + Send>;
+
+/// One source of the agent.
+pub struct Spec {
+    /// Short name for the log.
+    pub name: &'static str,
+    pub make: Make,
+    /// The status message of this source (`GpuStatus`, `CoolerStatus`), if it has one: a panic or a hang is
+    /// reported through it.
+    pub status: Option<fn(SourceStatus) -> AgentMessage>,
+}
+
+enum Command {
+    Connected(u64),
+    Disconnected,
+    Configure(Configure),
+}
+
+/// The call in progress and when it started (read by the connection thread).
+type Beat = Arc<Mutex<Option<(&'static str, Instant)>>>;
+
+/// A source on its own thread.
+pub struct Runner {
+    name: &'static str,
+    commands: Sender<Command>,
+    messages: Receiver<(u64, Vec<AgentMessage>)>,
+    beat: Beat,
+    status: Option<fn(SourceStatus) -> AgentMessage>,
+    /// The call reported hung, until it returns.
+    hung: Option<&'static str>,
+    /// The detail of that report, and the connection it was last sent to.
+    hung_detail: String,
+    hung_for: Option<u64>,
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| String::from("non-text panic"))
+}
+
+impl Runner {
+    /// Starts the thread of `spec`.
+    pub fn start(spec: Spec, log: &Arc<Logger>) -> std::io::Result<Runner> {
+        let (commands, command_rx) = mpsc::channel();
+        let (message_tx, messages) = mpsc::channel();
+        let beat: Beat = Arc::default();
+        let status = spec.status;
+        let name = spec.name;
+        {
+            let (beat, log) = (Arc::clone(&beat), Arc::clone(log));
+            std::thread::Builder::new()
+                .name(format!("perfy-agent-{name}"))
+                .spawn(move || {
+                    let mut thread = SourceThread {
+                        spec,
+                        source: None,
+                        log,
+                        beat,
+                        out: message_tx,
+                        generation: None,
+                        configure: None,
+                        panics: 0,
+                        up_since: None,
+                        build_at: Some(Instant::now()),
+                        failure: None,
+                        leaks: 0,
+                    };
+                    thread.run(&command_rx);
+                })?;
+        }
+        Ok(Runner {
+            name,
+            commands,
+            messages,
+            beat,
+            status,
+            hung: None,
+            hung_detail: String::new(),
+            hung_for: None,
+        })
+    }
+
+    /// A new connection (`generation`): the source sends everything again.
+    pub fn connected(&self, generation: u64) {
+        let _ = self.commands.send(Command::Connected(generation));
+    }
+
+    /// The connection ended: the source is not polled until the next one.
+    pub fn disconnected(&self) {
+        let _ = self.commands.send(Command::Disconnected);
+    }
+
+    pub fn configure(&self, settings: &Configure) {
+        let _ = self.commands.send(Command::Configure(*settings));
+    }
+
+    /// Appends the messages produced for `generation`; those of earlier connections are dropped.
+    pub fn drain(&self, generation: u64, out: &mut Vec<AgentMessage>) {
+        while let Ok((g, batch)) = self.messages.try_recv() {
+            if g == generation {
+                out.extend(batch);
+            }
+        }
+    }
+
+    /// Checks for a call that has lasted longer than `limit` at `now`: returns the log line and the status
+    /// message to send, once per hang and connection (a new `generation` is told again, R28b-F02). When a hung
+    /// call returns, the source is connected again (`generation`).
+    pub fn hang(
+        &mut self,
+        now: Instant,
+        limit: Duration,
+        generation: Option<u64>,
+    ) -> Option<(String, Option<AgentMessage>)> {
+        let calling = *self.beat.lock().unwrap_or_else(PoisonError::into_inner);
+        match (calling, self.hung) {
+            (Some((call, since)), None) if now.saturating_duration_since(since) > limit => {
+                self.hung = Some(call);
+                self.hung_for = generation;
+                let detail = format!("{call}() did not return within {} ms", limit.as_millis());
+                let line = format!("source {}: {detail}", self.name);
+                self.hung_detail.clone_from(&detail);
+                let status = self.status.map(|s| {
+                    s(SourceStatus::Unavailable {
+                        reason: ReasonCode::Hung,
+                        detail,
+                    })
+                });
+                Some((line, status))
+            }
+            (Some(_), Some(call)) if generation.is_some() && generation != self.hung_for => {
+                self.hung_for = generation;
+                let line = format!(
+                    "source {}: {call}() is still in its call; reported to the new connection",
+                    self.name
+                );
+                let status = self.status.map(|s| {
+                    s(SourceStatus::Unavailable {
+                        reason: ReasonCode::Hung,
+                        detail: self.hung_detail.clone(),
+                    })
+                });
+                Some((line, status))
+            }
+            (None, Some(call)) => {
+                self.hung = None;
+                self.hung_for = None;
+                if let Some(g) = generation {
+                    self.connected(g);
+                }
+                Some((
+                    format!("source {}: the hung {call}() returned", self.name),
+                    None,
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The state of one runner's thread.
+struct SourceThread {
+    spec: Spec,
+    source: Option<Box<dyn Source>>,
+    log: Arc<Logger>,
+    beat: Beat,
+    out: Sender<(u64, Vec<AgentMessage>)>,
+    /// The current connection, while connected.
+    generation: Option<u64>,
+    configure: Option<Configure>,
+    panics: u32,
+    /// When the source was last built, while it runs (cleared by a panic): a run of [`FORGET`] resets `panics`.
+    up_since: Option<Instant>,
+    /// When to build the source (again); `None`: it cannot run here, or it is being built.
+    build_at: Option<Instant>,
+    /// The last panic report while the source is down, sent again to a new connection (R28b-F02).
+    failure: Option<SourceStatus>,
+    /// Drops after a panic that panicked too, leaking what the `drop` body had not released (T5-F04).
+    leaks: u32,
+}
+
+impl SourceThread {
+    fn run(&mut self, commands: &Receiver<Command>) {
+        loop {
+            match commands.recv_timeout(POLL) {
+                Ok(command) => {
+                    self.command(command);
+                    // Everything queued before the next poll.
+                    while let Ok(command) = commands.try_recv() {
+                        self.command(command);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                // The connection thread has ended.
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            let now = Instant::now();
+            if self.source.is_none() && self.build_at.is_some_and(|at| now >= at) {
+                self.build();
+            }
+            if let Some(generation) = self.generation {
+                let mut batch = Vec::new();
+                self.call("poll", |s| s.poll(now, &mut batch));
+                if !batch.is_empty() && self.out.send((generation, batch)).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn command(&mut self, command: Command) {
+        match command {
+            Command::Connected(g) => {
+                self.generation = Some(g);
+                if self.source.is_none() {
+                    // R28b-F02: a source down after a panic tells the new connection so.
+                    if let (Some(status), Some(failure)) = (self.spec.status, self.failure.clone())
+                    {
+                        let _ = self.out.send((g, vec![status(failure)]));
+                    }
+                }
+                self.call("connected", |s| s.connected());
+            }
+            Command::Disconnected => self.generation = None,
+            Command::Configure(c) => {
+                self.configure = Some(c);
+                self.call("configure", |s| s.configure(&c));
+            }
+        }
+    }
+
+    /// Builds the source, then gives it the last settings and a connection.
+    fn build(&mut self) {
+        self.build_at = None;
+        let make = &mut self.spec.make;
+        *self.beat.lock().unwrap_or_else(PoisonError::into_inner) = Some(("build", Instant::now()));
+        let built = catch_unwind(AssertUnwindSafe(make));
+        *self.beat.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        match built {
+            Ok(Ok(source)) => {
+                self.source = Some(source);
+                self.up_since = Some(Instant::now());
+                self.failure = None;
+            }
+            Ok(Err(why)) => {
+                self.log.warn(
+                    "source",
+                    &format!("source {} not started: {why}", self.spec.name),
+                );
+                if self.failure.is_some() {
+                    // T5-F03: a rebuild after a panic. The source ran here before, so the error may be
+                    // transient: tried again after FORGET, and the replayed status says what happened.
+                    self.build_at = Instant::now().checked_add(FORGET);
+                    let failure = SourceStatus::Unavailable {
+                        reason: ReasonCode::Panicked,
+                        detail: format!(
+                            "rebuilt after a panic, not started: {why}; tried again in {} s",
+                            FORGET.as_secs()
+                        ),
+                    };
+                    if let (Some(status), Some(g)) = (self.spec.status, self.generation) {
+                        let _ = self.out.send((g, vec![status(failure.clone())]));
+                    }
+                    self.failure = Some(failure);
+                }
+                return;
+            }
+            Err(payload) => {
+                self.panicked("build", &*payload);
+                return;
+            }
+        }
+        if let Some(c) = self.configure {
+            self.call("configure", |s| s.configure(&c));
+        }
+        self.call("connected", |s| s.connected());
+    }
+
+    /// Calls `f` on the source inside `catch_unwind`, with the call visible to the connection thread.
+    fn call(&mut self, call: &'static str, f: impl FnOnce(&mut dyn Source)) {
+        let Some(source) = self.source.as_mut() else {
+            return;
+        };
+        *self.beat.lock().unwrap_or_else(PoisonError::into_inner) = Some((call, Instant::now()));
+        let result = catch_unwind(AssertUnwindSafe(|| f(&mut **source)));
+        *self.beat.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        if let Err(payload) = result {
+            self.panicked(call, &*payload);
+        }
+    }
+
+    /// Drops the source after a panic in `call`, reports it and plans its restart.
+    fn panicked(&mut self, call: &str, payload: &(dyn Any + Send)) {
+        self.panicked_at(call, payload, Instant::now());
+    }
+
+    /// [`SourceThread::panicked`] at `now`.
+    fn panicked_at(&mut self, call: &str, payload: &(dyn Any + Send), now: Instant) {
+        // Dropping a source in an unknown state may panic too: what its `drop` body had not released leaks (the
+        // unwind still drops its fields), T5-F04. A field drop that panics during that unwind aborts the process
+        // (N1r2b-I02, AR13).
+        if let Some(source) = self.source.take()
+            && catch_unwind(AssertUnwindSafe(move || drop(source))).is_err()
+        {
+            self.leaks = self.leaks.saturating_add(1);
+        }
+        if self
+            .up_since
+            .take()
+            .is_some_and(|t| now.saturating_duration_since(t) > FORGET)
+        {
+            self.panics = 0;
+        }
+        let message = format!("panicked in {call}: {}", panic_message(payload));
+        let detail = if self.leaks >= MAX_LEAKS {
+            // T5-F04: every rebuild would leak again (vendor sessions, handles, threads): the one give-up.
+            self.build_at = None;
+            format!(
+                "{message}; its drop panicked {} times (resources leaked): not built again until the agent \
+                 restarts",
+                self.leaks
+            )
+        } else if self.panics >= MAX_RESTARTS {
+            // R28b-F01: not given up for good; one attempt per FORGET while it keeps panicking.
+            self.build_at = now.checked_add(FORGET);
+            format!(
+                "{message}; {} restarts used up, tried again in {} s",
+                self.panics,
+                FORGET.as_secs()
+            )
+        } else {
+            let wait = backoff(self.panics);
+            self.panics = self.panics.saturating_add(1);
+            self.build_at = now.checked_add(wait);
+            format!(
+                "{message}; restart {} of {MAX_RESTARTS} in {} s",
+                self.panics,
+                wait.as_secs()
+            )
+        };
+        self.log
+            .error("source", &format!("source {}: {detail}", self.spec.name));
+        let failure = SourceStatus::Unavailable {
+            reason: ReasonCode::Panicked,
+            detail,
+        };
+        if let (Some(status), Some(g)) = (self.spec.status, self.generation) {
+            let _ = self.out.send((g, vec![status(failure.clone())]));
+        }
+        self.failure = Some(failure);
+    }
+}
+
+/// The wait before restart number `n` (0 for the first): [`BACKOFF_FIRST`] doubling, up to [`BACKOFF_MAX`].
+pub fn backoff(n: u32) -> Duration {
+    let factor = 1u32.checked_shl(n.min(31)).unwrap_or(u32::MAX);
+    BACKOFF_FIRST.saturating_mul(factor).min(BACKOFF_MAX)
+}
+
+#[cfg(test)]
+#[path = "contain_tests.rs"]
+mod tests;

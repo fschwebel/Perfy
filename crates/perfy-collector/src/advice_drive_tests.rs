@@ -1,0 +1,367 @@
+//! D11 inputs over real stores (SSD-FILL): the per-minute long writes and daily fill levels read from the store
+//! give the advice the SSD fill rule computes.
+#![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
+use super::*;
+use perfy_analyze::advice::{Check, Item, RuleId, State};
+use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+use perfy_model::identity::{EntityKey, SeriesId};
+use perfy_model::inventory::Item as InvItem;
+use perfy_model::metrics;
+use perfy_store::db::{Access, open};
+use perfy_store::writer::{StagePolicy, Writer};
+use perfy_testkit::TestDir;
+
+/// 2026-10-01T00:00:00Z, a UTC midnight.
+const DAY0: i64 = 1_790_812_800;
+const DAY_S: i64 = 86_400;
+const MODEL: &str = "Fixture TLC SSD 2TB";
+const MB: f64 = 1e6;
+
+fn column(index: u32, min: f64, mean: f64, count: u64) -> Column {
+    Column {
+        index,
+        first: min,
+        min,
+        max: mean,
+        last: mean,
+        mean,
+        count,
+    }
+}
+
+#[test]
+fn long_writes_are_full_minutes_above_the_rate_in_runs_of_two() {
+    let fast = |i| column(i, 60.0 * MB, 400.0 * MB, 60);
+    let cols = [
+        // A lone fast minute is not a long write.
+        fast(0),
+        column(1, 1.0 * MB, 300.0 * MB, 60),
+        // Two in a row are.
+        fast(5),
+        fast(6),
+        // A minute missing a second breaks the run.
+        fast(8),
+        column(9, 60.0 * MB, 400.0 * MB, 59),
+        fast(10),
+        // A gap in the indexes too.
+        fast(20),
+        fast(22),
+        // Absurd values are no data.
+        column(30, f64::NAN, 400.0 * MB, 60),
+        column(31, 60.0 * MB, f64::INFINITY, 60),
+        // Three in a row.
+        fast(40),
+        fast(41),
+        column(42, 70.0 * MB, 200.0 * MB, 60),
+    ];
+    assert_eq!(
+        long_write_rates(&cols, 60),
+        [400.0 * MB, 400.0 * MB, 400.0 * MB, 400.0 * MB, 200.0 * MB]
+    );
+    assert!(long_write_rates(&cols, 0).is_empty(), "no sampling period");
+    assert!(long_write_rates(&[], 60).is_empty());
+}
+
+/// A store with one disk: its daily fill levels (one `disk.fill` sample at noon) and, each day, a run of
+/// `minutes` long-write minutes at `mb_s` from 13:00 (1 Hz `disk.write.bytes`), and an inventory naming the disk
+/// `class`.
+struct Fixture {
+    w: Writer,
+    fill: SeriesId,
+    writes: SeriesId,
+}
+
+const FAST: GroupId = GroupId(1);
+const MINUTE: GroupId = GroupId(4);
+
+impl Fixture {
+    fn new(dir: &TestDir, class: &str, with_fill: bool) -> Fixture {
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let mut w = Writer::new(conn, StagePolicy::default());
+        let items: Vec<InvItem> = [
+            ("disk.count", "1"),
+            ("disk.0.model", MODEL),
+            ("disk.0.class", class),
+            ("disk.0.volumes", "D:"),
+        ]
+        .iter()
+        .map(|(k, v)| InvItem::new(k, v).expect("item"))
+        .collect();
+        w.record_inventory(&Snapshot::new(Timestamp::from_secs(DAY0), items).expect("snapshot"))
+            .expect("inventory");
+        w.register_group(FAST, "1s", 1_000_000).expect("group");
+        w.register_group(MINUTE, "1min", 60_000_000).expect("group");
+        let t0 = Timestamp::from_secs(DAY0);
+        let disk = EntityKey::disk(MODEL, "SN-PLACEHOLDER").expect("key");
+        let writes = w
+            .register_series(
+                &metrics::desc("disk.write.bytes", disk.clone(), "pdh").expect("desc"),
+                FAST,
+                t0,
+            )
+            .expect("series");
+        let fill = if with_fill {
+            w.register_series(
+                &metrics::desc("disk.fill", disk, "volume").expect("desc"),
+                MINUTE,
+                t0,
+            )
+            .expect("series")
+        } else {
+            SeriesId(u32::MAX)
+        };
+        Fixture { w, fill, writes }
+    }
+
+    fn day(&mut self, n: i64, fill: Option<f64>, minutes: i64, mb_s: f64) {
+        let day = DAY0 + n * DAY_S;
+        if let Some(f) = fill {
+            self.w
+                .accept(&GroupFrame {
+                    group: MINUTE,
+                    tick: Timestamp::from_secs(day + 12 * 3600),
+                    samples: vec![(
+                        self.fill,
+                        Sample {
+                            value: Some(f),
+                            flags: SampleFlags::NONE,
+                        },
+                    )],
+                })
+                .expect("fill");
+        }
+        for s in 0..minutes * 60 {
+            self.w
+                .accept(&GroupFrame {
+                    group: FAST,
+                    tick: Timestamp::from_secs(day + 13 * 3600 + s),
+                    samples: vec![(
+                        self.writes,
+                        Sample {
+                            value: Some(mb_s * MB),
+                            flags: SampleFlags::NONE,
+                        },
+                    )],
+                })
+                .expect("writes");
+        }
+    }
+
+    /// Ten days filling from 60 % to 64 % with 3 min of long writes at `before` MB/s, then four days at 80 % to
+    /// 85 % with 4 min at `after` MB/s.
+    fn filling(mut self, before: f64, after: f64) -> Self {
+        for n in 0..10 {
+            self.day(n, Some(0.60 + 0.004 * n as f64), 3, before);
+        }
+        for (n, f) in [(10, 0.80), (11, 0.82), (12, 0.84), (13, 0.85)] {
+            self.day(n, Some(f), 4, after);
+        }
+        self
+    }
+
+    /// The D11 item as of day 14 at noon.
+    fn d11(mut self, dir: &TestDir) -> Item {
+        self.w.stage().expect("stage");
+        drop(self.w);
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let now = Timestamp::from_secs(DAY0 + 14 * DAY_S + 12 * 3600);
+        let e = crate::advice_cmd::evaluate(&view, now).expect("evaluate");
+        e.day0
+            .item(RuleId::D11, Check::DayZero)
+            .expect("D11")
+            .clone()
+    }
+}
+
+#[test]
+fn a_drive_that_filled_up_and_wrote_slower_is_advised_with_both_figures() {
+    let dir = TestDir::new("advice-drive-filling");
+    let item = Fixture::new(&dir, "nvme", true)
+        .filling(480.0, 120.0)
+        .d11(&dir);
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    for part in [
+        "The Fixture TLC SSD 2TB drive (D:) is 85 % full",
+        "120 MB/s over 16 min on 4 days at 80 % to 85 % full",
+        "480 MB/s over 30 min on 10 days at 60 % to 64 % full",
+    ] {
+        assert!(item.summary.contains(part), "{part:?} in {}", item.summary);
+    }
+    assert!(!item.summary.contains("SN-PLACEHOLDER"));
+}
+
+#[test]
+fn a_full_drive_without_a_drop_is_ok() {
+    let dir = TestDir::new("advice-drive-no-drop");
+    let item = Fixture::new(&dir, "nvme", true)
+        .filling(480.0, 470.0)
+        .d11(&dir);
+    assert_eq!(item.state, State::Ok, "{}", item.summary);
+    assert!(item.summary.contains("85 % full"), "{}", item.summary);
+}
+
+#[test]
+fn a_hard_disk_is_not_applicable() {
+    let dir = TestDir::new("advice-drive-hdd");
+    let item = Fixture::new(&dir, "hdd", true)
+        .filling(200.0, 60.0)
+        .d11(&dir);
+    assert_eq!(item.state, State::NotApplicable, "{}", item.summary);
+}
+
+#[test]
+fn missing_fill_levels_give_insufficient_evidence() {
+    let dir = TestDir::new("advice-drive-no-fill");
+    let mut f = Fixture::new(&dir, "nvme", false);
+    for n in 0..14 {
+        f.day(n, None, 4, 300.0);
+    }
+    let item = f.d11(&dir);
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert!(
+        item.missing.iter().any(|m| m.contains("disk.fill")),
+        "{:?}",
+        item.missing
+    );
+}
+
+/// Two disks of one model are two drives (keyed by entity, passed by model, never with the serial); a disk
+/// without a write rate is not passed.
+#[test]
+fn two_disks_of_one_model_are_two_drives() {
+    let dir = TestDir::new("advice-drive-two");
+    let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    let mut w = Writer::new(conn, StagePolicy::default());
+    w.register_group(FAST, "1s", 1_000_000).expect("group");
+    let t0 = Timestamp::from_secs(DAY0);
+    for (metric, model, serial) in [
+        ("disk.write.bytes", MODEL, "SN-A"),
+        ("disk.write.bytes", MODEL, "SN-B"),
+        ("disk.write.bytes", "Other", "SN-C"),
+        ("disk.read.bytes", "Fixture HDD", "SN-D"),
+    ] {
+        let key = EntityKey::disk(model, serial).expect("key");
+        let d = metrics::desc(metric, key, "pdh").expect("desc");
+        w.register_series(&d, FAST, t0).expect("register");
+    }
+    w.stage().expect("stage");
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let read = drive_writes(
+        &view,
+        &view.series().expect("catalogue"),
+        None,
+        Timestamp::from_secs(DAY0 + DAY_S),
+    )
+    .expect("read");
+    let models: Vec<&str> = read.drives.iter().map(|d| d.model.as_str()).collect();
+    assert_eq!(models, [MODEL, MODEL, "Other"]);
+    assert!(read.drives.iter().all(|d| d.days.is_empty()));
+}
+
+/// BOUND (BC-975): at most [`DRIVE_WRITE_DAYS_MAX`] day reads of write minutes, the newest first; an interrupted
+/// job ends the read.
+#[test]
+fn the_write_minutes_are_read_for_a_bounded_number_of_days_and_stop_when_interrupted() {
+    let dir = TestDir::new("advice-drive-bound");
+    let mut f = Fixture::new(&dir, "nvme", true);
+    for n in 0..20 {
+        f.day(n, Some(0.5), 2, 300.0);
+    }
+    f.w.stage().expect("stage");
+    drop(f.w);
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let entries = view.series().expect("catalogue");
+    let now = Timestamp::from_secs(DAY0 + 19 * DAY_S + 20 * 3600);
+    let read = read_drives(&view, &entries, None, now, (DRIVES_MAX, 5)).expect("read");
+    assert_eq!(
+        (read.fill_days, read.write_days, read.not_read),
+        (20, 5, 15)
+    );
+    let with_rates: Vec<i64> = read.drives[0]
+        .days
+        .iter()
+        .filter(|d| !d.long_write_rates.is_empty())
+        .map(|d| (d.day.micros() / 1_000_000 - DAY0) / DAY_S)
+        .collect();
+    assert_eq!(with_rates, [15, 16, 17, 18, 19], "the newest days");
+    assert_eq!(read.drives[0].days[19].long_write_rates.len(), 2);
+    let interrupt = perfy_store::interrupt::Interrupt::new();
+    interrupt.interrupt();
+    let r = perfy_store::interrupt::scope(&interrupt, || drive_writes(&view, &entries, None, now));
+    assert!(r.is_err(), "{r:?}");
+}
+
+/// The fixture's store with five days of fill levels and long writes, and its catalogue with a second drive of
+/// another model appended, whose `disk.fill` entry names no stored series (its read is a store error).
+fn with_a_failing_drive(dir: &TestDir) -> (StoreView, Vec<SeriesEntry>, Timestamp) {
+    let mut f = Fixture::new(dir, "nvme", true);
+    for n in 0..5 {
+        f.day(n, Some(0.5), 2, 300.0);
+    }
+    f.w.stage().expect("stage");
+    drop(f.w);
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let mut entries = view.series().expect("catalogue");
+    let other = EntityKey::disk("Fixture QLC SSD 1TB", "SN-PLACEHOLDER")
+        .expect("key")
+        .to_string();
+    let copies: Vec<SeriesEntry> = entries
+        .iter()
+        .filter(|e| matches!(e.metric.as_str(), "disk.write.bytes" | "disk.fill"))
+        .map(|e| SeriesEntry {
+            id: if e.metric == "disk.fill" {
+                SeriesId(u32::MAX - 1)
+            } else {
+                e.id
+            },
+            entity: other.clone(),
+            ..e.clone()
+        })
+        .collect();
+    entries.extend(copies);
+    (
+        view,
+        entries,
+        Timestamp::from_secs(DAY0 + 4 * DAY_S + 20 * 3600),
+    )
+}
+
+/// FILL-HARDEN (N2-review-2026-10-14-fill I3, AGENTS.md §15): a store error on one drive's history leaves that
+/// drive without days and names it; the other drive keeps its fill levels and long writes (before, the first error
+/// passed every drive without days).
+#[test]
+fn a_store_error_on_one_drive_leaves_the_other_drives_their_days() {
+    let dir = TestDir::new("advice-drive-one-error");
+    let (view, entries, now) = with_a_failing_drive(&dir);
+    let read = drive_writes(&view, &entries, None, now).expect("read");
+    let days: Vec<(&str, usize)> = read
+        .drives
+        .iter()
+        .map(|d| (d.model.as_str(), d.days.len()))
+        .collect();
+    assert_eq!(days, [("Fixture QLC SSD 1TB", 0), (MODEL, 5)]);
+    assert_eq!((read.fill_days, read.write_days), (5, 5));
+    assert_eq!(read.errors.len(), 1, "{:?}", read.errors);
+    assert!(
+        read.errors[0].starts_with("Fixture QLC SSD 1TB: disk.fill: "),
+        "{:?}",
+        read.errors
+    );
+}
+
+/// FILL-HARDEN (I2): the history of at most [`DRIVES_MAX`] drives is read, in (model, entity) order; the others are
+/// passed without days and counted.
+#[test]
+fn the_history_of_a_bounded_number_of_drives_is_read() {
+    let dir = TestDir::new("advice-drive-cap");
+    let (view, entries, now) = with_a_failing_drive(&dir);
+    let read = read_drives(&view, &entries, None, now, (1, DRIVE_WRITE_DAYS_MAX)).expect("read");
+    let days: Vec<usize> = read.drives.iter().map(|d| d.days.len()).collect();
+    assert_eq!(
+        (days, read.drives_not_read, read.errors.len()),
+        (vec![0, 0], 1, 1),
+        "the first drive in order is read (and fails), the second is not"
+    );
+    assert_eq!(DRIVES_MAX, 64);
+}

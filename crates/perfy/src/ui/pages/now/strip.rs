@@ -1,0 +1,871 @@
+//! The summary strip at the top of Now (UIR-12, ui-review-2026-10-06.md §4.1): seven tiles of equal width (two rows
+//! of four and three below 1 000 points), CPU, GPU, Memory, Frames, Storage, Network and Power (estimated, after
+//! Network: `power_tile`), each with its main value, secondary values, a 15-minute sparkline on a fixed scale
+//! (UIR-25) and, where a limit applies, a bar. A click on a tile scrolls to its card; the Power tile has none and
+//! opens Settings (no power supply set) or History.
+//! CPU load is Load (`cpu.busy`, UIR-D3) and clocks are in GHz (the plan text of UIR-12).
+
+use super::cards::{absence_reason, delivers, frame_state_text};
+use crate::ui::cpu_view::{CpuEntity, GroupKind, parse_entity};
+use crate::ui::format::{FormatProfile, UNIT_SPACE, with_unit};
+use crate::ui::model::{Domain, Model, RingStats, SeriesInfo};
+use crate::ui::widgets::Thresholds;
+use crate::ui::widgets::tile::{self, Secondary, Tile, sparkline_range};
+use eframe::egui;
+use perfy_model::identity::{SeriesId, unescape_part};
+use perfy_model::time::Timestamp;
+use perfy_model::units::Unit;
+use std::collections::BTreeMap;
+
+/// Content width below which the tiles take two rows (four, then three). Seven tiles need about 1 000 points to be
+/// as wide as six did at 900.
+pub const TWO_ROWS_BELOW: f32 = 1000.0;
+
+/// Tiles in a row of the strip below [`TWO_ROWS_BELOW`]; the last row has fewer, in columns of the same width.
+const TILES_PER_NARROW_ROW: usize = 4;
+
+/// Least height of a tile's content; a row is as high as its tallest tile (TILE-2).
+const TILE_HEIGHT: f32 = 128.0;
+
+/// The memory key of the card a tile click asks Now to scroll to.
+pub(super) fn scroll_target() -> egui::Id {
+    egui::Id::new("perfy-now-scroll-to")
+}
+
+/// The six tiles and the card each one leads to.
+pub fn tiles(model: &Model, profile: &FormatProfile) -> Vec<(Domain, Tile)> {
+    let mut all = vec![
+        (Domain::Cpu, cpu(model, profile)),
+        (Domain::Gpu, gpu(model, profile)),
+        (Domain::Memory, memory(model, profile)),
+        (Domain::Frames, frames(model, profile)),
+        (Domain::Disk, storage(model, profile)),
+        (Domain::Network, network(model, profile)),
+    ];
+    // While disconnected the values read as a dash (DEC-119) and the sparklines, dated history, are drawn weak.
+    for (_, t) in &mut all {
+        t.stale = !model.is_connected();
+    }
+    all
+}
+
+/// Draws the strip: the six tiles of [`tiles`], then `power` (the Power (estimated) tile, which has no card on Now).
+/// Returns whether the power tile was clicked.
+pub(super) fn show(
+    ui: &mut egui::Ui,
+    model: &Model,
+    profile: &FormatProfile,
+    power: &Tile,
+) -> bool {
+    let all = tiles(model, profile);
+    let all: Vec<(Option<Domain>, &Tile)> = all
+        .iter()
+        .map(|(d, t)| (Some(*d), t))
+        .chain(std::iter::once((None, power)))
+        .collect();
+    let per_row = if ui.available_width() < TWO_ROWS_BELOW {
+        TILES_PER_NARROW_ROW
+    } else {
+        all.len()
+    };
+    let mut power_clicked = false;
+    for chunk in all.chunks(per_row) {
+        let tiles: Vec<&Tile> = chunk.iter().map(|(_, t)| *t).collect();
+        // TILE-2: every tile of a row has the height of the tallest of it.
+        let responses = tile::row(ui, &tiles, per_row, TILE_HEIGHT);
+        for ((domain, _), response) in chunk.iter().zip(responses) {
+            if response.clicked() {
+                match domain {
+                    Some(domain) => {
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(scroll_target(), *domain));
+                    }
+                    None => power_clicked = true,
+                }
+            }
+        }
+        ui.add_space(6.0);
+    }
+    power_clicked
+}
+
+/// `37.2 / 61.6 GiB`: `used` against `total`, the unit said once when both carry the same one (TILE-2: the
+/// headline of the Memory tile must fit the tile without a cut).
+pub fn used_of_total(used: &str, total: &str) -> String {
+    let unit = |text: &str| {
+        text.rsplit_once(UNIT_SPACE)
+            .map(|(n, u)| (n.to_owned(), u.to_owned()))
+    };
+    match (unit(used), unit(total)) {
+        (Some((number, a)), Some((_, b))) if a == b => format!("{number} / {total}"),
+        _ => format!("{used} / {total}"),
+    }
+}
+
+const DASH: &str = "\u{2013}";
+
+fn value_text(model: &Model, profile: &FormatProfile, info: Option<&SeriesInfo>) -> String {
+    info.and_then(|s| {
+        model
+            .last_value(s.id)
+            .map(|v| profile.quantity(s.desc.unit, s.metric(), v))
+    })
+    .unwrap_or_else(|| DASH.to_owned())
+}
+
+fn ring(model: &Model, id: SeriesId) -> Vec<(i64, f64)> {
+    model
+        .live
+        .get(&id)
+        .map(|l| l.ring.iter().copied().collect())
+        .unwrap_or_default()
+}
+
+/// The sum of several rings, tick by tick (series of one group share their ticks).
+fn summed_ring(model: &Model, ids: &[SeriesId]) -> Vec<(i64, f64)> {
+    let mut sum: BTreeMap<i64, f64> = BTreeMap::new();
+    for id in ids {
+        for (t, v) in ring(model, *id) {
+            *sum.entry(t).or_default() += v;
+        }
+    }
+    sum.into_iter().collect()
+}
+
+/// The model and profile a tile's sparkline is built with.
+pub(super) type Context<'a> = (&'a Model, &'a FormatProfile);
+
+/// `t` with its chart of `points` (values of `metric` in `unit`; UIR-25): the last [`tile::CHART_SPAN_US`] (5 minutes)
+/// up to the latest tick, the only samples it keeps and the only ones its stepped range ([`sparkline_range`]) is
+/// computed on (TILE-SCALE, TILE-SPAN), its description, the threshold colours at 80 % and 95 % of `limit`, and the
+/// statistics in words, over all of `points` (the 15-minute ring, as the cards' columns).
+pub(super) fn with_sparkline(
+    mut t: Tile,
+    (model, profile): Context,
+    unit: Unit,
+    metric: &str,
+    mut points: Vec<(i64, f64)>,
+    limit: Option<f64>,
+) -> Tile {
+    // LD-03: the span the window holds ("Since 08:05:12" while it holds less than 15 minutes).
+    let span = super::cards::ring_span_start(model, profile);
+    t.trend = trend_text(&span, profile, unit, metric, &points);
+    t.window = model.latest_tick.map(|end| {
+        (
+            end.micros().saturating_sub(tile::CHART_SPAN_US),
+            end.micros(),
+        )
+    });
+    if let Some((from, _)) = t.window {
+        points.retain(|(at, _)| *at >= from);
+    }
+    let values: Vec<f64> = points.iter().map(|(_, v)| *v).collect();
+    t.range = sparkline_range(unit, metric, &values, limit);
+    t.scale_range = t
+        .range
+        .map(|(lo, hi)| profile.range_compact(unit, metric, lo, hi));
+    t.thresholds = limit
+        .filter(|l| l.is_finite() && *l > 0.0)
+        .map(Thresholds::of_limit);
+    t.sparkline = points;
+    t
+}
+
+/// "15 min: min 2.6 %, max 65.3 %, mean 20.1 %, last at 13:59:59": the statistics of a tile's sparkline over its
+/// valid samples (UIR-25) over `span` (`cards::ring_span_start`: "Since 08:05:12" in a window that holds less than 15
+/// minutes, LD-03); `None` without one.
+pub fn trend_text(
+    span: &str,
+    profile: &FormatProfile,
+    unit: Unit,
+    metric: &str,
+    points: &[(i64, f64)],
+) -> Option<String> {
+    let stats = RingStats::of(points.iter().map(|(_, v)| *v))?;
+    let last = points.iter().rev().find(|(_, v)| v.is_finite())?.0;
+    let q = |v: f64| profile.quantity(unit, metric, v);
+    Some(format!(
+        "{span}: min {}, max {}, mean {}, last at {}",
+        q(stats.min),
+        q(stats.max),
+        q(stats.mean),
+        profile.time(Timestamp::from_micros(last))
+    ))
+}
+
+/// The series of `metric` on CPU entities of the given level, in catalogue order.
+fn cpu_level<'a>(
+    model: &'a Model,
+    metric: &'a str,
+    level: fn(&CpuEntity) -> bool,
+) -> impl Iterator<Item = (CpuEntity, &'a SeriesInfo)> + 'a {
+    model.series_of(metric).filter_map(move |s| {
+        parse_entity(s.desc.key.entity.as_str())
+            .filter(level)
+            .map(|e| (e, s))
+    })
+}
+
+/// `5.55 GHz`: a clock as every view but the per-core table writes it (UIR-D6).
+pub fn ghz(profile: &FormatProfile, hertz: f64) -> String {
+    profile.quantity(Unit::Hertz, "cpu.freq.effective", hertz)
+}
+
+fn cpu(model: &Model, profile: &FormatProfile) -> Tile {
+    let package = cpu_level(model, "cpu.busy", |e| {
+        matches!(e, CpuEntity::Package { .. })
+    })
+    .map(|(_, s)| s)
+    .next();
+    let mut secondary = Vec::new();
+    let mut ccds: Vec<(u16, String)> =
+        cpu_level(model, "cpu.busy", |e| matches!(e, CpuEntity::Ccd { .. }))
+            .filter_map(|(e, s)| match e {
+                CpuEntity::Ccd { ccd, .. } => model
+                    .last_value(s.id)
+                    .map(|v| (ccd, profile.quantity(s.desc.unit, s.metric(), v))),
+                _ => None,
+            })
+            .collect();
+    ccds.sort_by_key(|(c, _)| *c);
+    // One group of all cores is no level to list: the tile's headline is its load.
+    let facts = model.cpu_facts();
+    let all_cores = matches!(ccds.as_slice(), [(c, _)] if facts.kind(0, *c) == GroupKind::Cores);
+    if !ccds.is_empty() && !all_cores {
+        let vcache = model.vcache_ccd();
+        let text: Vec<String> = ccds
+            .iter()
+            // No break inside a group's own text ("CCD 0 (V-Cache) 35.0 %"): a wrapped line breaks after the comma.
+            .map(|(c, v)| {
+                format!("{} {v}", facts.group_label(0, *c, vcache)).replace(' ', "\u{a0}")
+            })
+            .collect();
+        // "CCD load" where the groups are CCDs, else "Group load" (P-cores, E-cores 1, ...).
+        let has_ccd = ccds
+            .iter()
+            .any(|(c, _)| facts.kind(0, *c) == GroupKind::Ccd);
+        let name = if has_ccd { "CCD load" } else { "Group load" };
+        // LC-09: two rows reserved, the load of each group does not fit one row in a tile.
+        secondary.push(Secondary::new(name, text.join(", ")).lines(2));
+    }
+    let max_clock = cpu_level(model, "cpu.freq.effective", |_| true)
+        .filter_map(|(_, s)| model.last_value(s.id))
+        .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))));
+    if let Some(hz) = max_clock {
+        secondary.push(Secondary::new(
+            "Max effective clock",
+            format!("{} max", ghz(profile, hz)),
+        ));
+    }
+    // BC-330: the source the CPU card shows (the preferred fresh one), not the first in catalogue order.
+    let tctls: Vec<&SeriesInfo> = model.series_of("cpu.tctl").collect();
+    let preferred = crate::ui::sources::resolve(model, &tctls)
+        .first()
+        .map(|r| r.shown);
+    if let Some((s, v)) = preferred
+        .into_iter()
+        .chain(tctls.iter().copied())
+        .find_map(|s| model.last_value(s.id).map(|v| (s, v)))
+    {
+        secondary.push(Secondary::new(
+            "Tctl",
+            format!("Tctl {}", profile.quantity(s.desc.unit, s.metric(), v)),
+        ));
+    }
+    let t = Tile {
+        title: "CPU".to_owned(),
+        value: value_text(model, profile, package),
+        secondary,
+        ..Tile::default()
+    };
+    let points = package.map(|s| ring(model, s.id)).unwrap_or_default();
+    with_sparkline(t, (model, profile), Unit::Ratio, "cpu.busy", points, None)
+}
+
+/// `1002:7550` from a GPU entity key (`gpu/PCI\VEN_1002&DEV_7550&...`), the form of the inventory's
+/// `gpu.N.device`.
+pub fn pci_id(entity: &str) -> Option<String> {
+    let id = unescape_part(entity.strip_prefix("gpu/")?)?.to_ascii_uppercase();
+    let field = |name: &str| {
+        id.split(['\\', '&'])
+            .find_map(|f| f.strip_prefix(name))
+            .map(|v| v.chars().take(4).collect::<String>())
+    };
+    Some(format!("{}:{}", field("VEN_")?, field("DEV_")?))
+}
+
+/// The inventory field `gpu.N.<field>` of the GPU with PCI id `pci` (joined on `gpu.N.device`); `None` without an
+/// inventory, a GPU of that id or the field.
+pub fn gpu_item<'a>(model: &'a Model, pci: &str, field: &str) -> Option<&'a str> {
+    let snapshot = model.inventory.as_ref()?.as_ref()?;
+    let index = snapshot.items.iter().find_map(|i| {
+        let rest = i.key.as_str().strip_prefix("gpu.")?;
+        let (n, name) = rest.split_once('.')?;
+        (name == "device" && i.value.eq_ignore_ascii_case(pci)).then_some(n)
+    })?;
+    let key = format!("gpu.{index}.{field}");
+    snapshot
+        .items
+        .iter()
+        .find(|i| i.key.as_str() == key)
+        .map(|i| i.value.as_str())
+}
+
+/// The dedicated VRAM of the GPU with PCI id `pci`, from the inventory (`gpu.N.device`, `gpu.N.dedicated_bytes`).
+pub fn dedicated_vram(model: &Model, pci: &str) -> Option<f64> {
+    gpu_item(model, pci, "dedicated_bytes")?
+        .parse::<u64>()
+        .ok()
+        .map(|b| b as f64)
+}
+
+/// The inventory field `disk.N.<field>` of the drive whose model is `model_text` (joined on `disk.N.model`, the
+/// model part of the disk's entity key).
+pub fn disk_item<'a>(model: &'a Model, model_text: &str, field: &str) -> Option<&'a str> {
+    let snapshot = model.inventory.as_ref()?.as_ref()?;
+    let index = snapshot.items.iter().find_map(|i| {
+        let rest = i.key.as_str().strip_prefix("disk.")?;
+        let (n, name) = rest.split_once('.')?;
+        (name == "model" && i.value == model_text).then_some(n)
+    })?;
+    let key = format!("disk.{index}.{field}");
+    snapshot
+        .items
+        .iter()
+        .find(|i| i.key.as_str() == key)
+        .map(|i| i.value.as_str())
+}
+
+/// The entity keys of the GPUs in the catalogue, in catalogue order.
+fn gpu_entities(model: &Model) -> Vec<&str> {
+    let mut keys: Vec<&str> = Vec::new();
+    for s in model.series.values().filter(|s| s.domain == Domain::Gpu) {
+        let key = s.desc.key.entity.as_str();
+        if key.starts_with("gpu/") && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// What ranks a GPU for the GPU tile, in order of weight.
+#[derive(Debug, Clone, Copy)]
+struct GpuRank {
+    /// The inventory's `gpu.N.kind` is "discrete".
+    discrete: bool,
+    /// The inventory's dedicated VRAM, bytes (0 without).
+    vram: f64,
+    /// It has ADLX series.
+    vendor: bool,
+    /// The mean load over the 15-minute ring (0-1).
+    load: f64,
+}
+
+/// The GPU the GPU tile shows (BC-330): the discrete GPU of the inventory (`gpu.N.kind`), then the one with the
+/// most dedicated VRAM (inventory), then one with vendor sensors (ADLX), then the busiest over the 15-minute ring
+/// (mean load), then the first in catalogue order. ADLX also reports the integrated GPU, whose series may come
+/// first in the catalogue.
+pub fn primary_gpu(model: &Model) -> Option<String> {
+    let rank = |entity: &str| {
+        let pci = pci_id(entity);
+        let discrete = pci
+            .as_deref()
+            .and_then(|p| gpu_item(model, p, "kind"))
+            .is_some_and(|k| k == "discrete");
+        let vram = pci
+            .as_deref()
+            .and_then(|p| dedicated_vram(model, p))
+            .unwrap_or(0.0);
+        let on = |s: &&SeriesInfo| s.desc.key.entity.as_str() == entity;
+        let vendor = model
+            .series
+            .values()
+            .filter(on)
+            .any(|s| matches!(s.desc.key.source.as_str(), "adlx" | "nvml"));
+        let load = model
+            .series_of("gpu.util")
+            .chain(model.series_of("gpu.util.3d"))
+            .filter(on)
+            .filter_map(|s| model.ring_stats(s.id).map(|r| r.mean))
+            .fold(0.0, f64::max);
+        GpuRank {
+            discrete,
+            vram,
+            vendor,
+            load,
+        }
+    };
+    let mut best: Option<(&str, GpuRank)> = None;
+    for entity in gpu_entities(model) {
+        let r = rank(entity);
+        let better = best.is_none_or(|(_, b)| {
+            r.discrete
+                .cmp(&b.discrete)
+                .then(r.vram.total_cmp(&b.vram))
+                .then(r.vendor.cmp(&b.vendor))
+                .then(r.load.total_cmp(&b.load))
+                .is_gt()
+        });
+        if better {
+            best = Some((entity, r));
+        }
+    }
+    best.map(|(e, _)| e.to_owned())
+}
+
+/// The name of the GPU `entity` on its tile: the inventory's `gpu.N.name`, else "GPU VEN:DEV".
+fn gpu_name(model: &Model, entity: &str) -> String {
+    let pci = pci_id(entity);
+    pci.as_deref()
+        .and_then(|p| gpu_item(model, p, "name"))
+        .map(str::to_owned)
+        .or_else(|| pci.map(|p| format!("GPU {p}")))
+        .unwrap_or_else(|| "GPU".to_owned())
+}
+
+fn gpu(model: &Model, profile: &FormatProfile) -> Tile {
+    // Of one metric on the GPU, the ADLX series first.
+    let on = |entity: &str, metric: &'static str| {
+        model
+            .series_of(metric)
+            .filter(|s| s.desc.key.entity.as_str() == entity)
+            .find(|s| s.desc.key.source.as_str() == "adlx")
+            .or_else(|| {
+                model
+                    .series_of(metric)
+                    .find(|s| s.desc.key.entity.as_str() == entity)
+            })
+    };
+    let Some(entity) = primary_gpu(model) else {
+        return Tile {
+            title: "GPU".to_owned(),
+            value: DASH.to_owned(),
+            ..Tile::default()
+        };
+    };
+    let load = on(&entity, "gpu.util").or_else(|| on(&entity, "gpu.util.3d"));
+    let mut secondary = Vec::new();
+    // With several GPUs, the tile names the one it shows (BC-330).
+    if gpu_entities(model).len() > 1 {
+        secondary.push(Secondary::sentence("Device", gpu_name(model, &entity)));
+    }
+    for (metric, name, prefix) in [
+        ("gpu.temp.hotspot", "Hotspot", "Hotspot "),
+        ("gpu.power.board", "Board power", ""),
+    ] {
+        if let Some(s) = on(&entity, metric).filter(|s| model.last_value(s.id).is_some()) {
+            let mut text = format!("{prefix}{}", value_text(model, profile, Some(s)));
+            // UIR-22 (UIR-D12): the hotspot has no documented limit, so no bar; its 15-minute maximum instead.
+            if metric == "gpu.temp.hotspot"
+                && let Some(r) = model.ring_stats(s.id)
+            {
+                text.push_str(&format!(
+                    " (max {})",
+                    profile.quantity(s.desc.unit, metric, r.max)
+                ));
+            }
+            // LC-09: the hotspot line, with its maximum, wraps to a second row in a narrow tile.
+            secondary.push(Secondary::new(name, text));
+        }
+    }
+    let used = on(&entity, "gpu.vram.used").and_then(|s| model.last_value(s.id).map(|v| (s, v)));
+    let dedicated = pci_id(&entity).and_then(|p| dedicated_vram(model, &p));
+    let mut bar = None;
+    if let Some((s, v)) = used {
+        let q = |x: f64| profile.quantity(s.desc.unit, s.metric(), x);
+        let text = match dedicated {
+            Some(d) if d > 0.0 => {
+                bar = Some((v / d) as f32);
+                format!("VRAM {}", used_of_total(&q(v), &q(d)))
+            }
+            _ => format!("VRAM {}", q(v)),
+        };
+        secondary.push(Secondary::new("VRAM", text));
+    }
+    let t = Tile {
+        title: "GPU".to_owned(),
+        value: value_text(model, profile, load),
+        secondary,
+        bar,
+        ..Tile::default()
+    };
+    let points = load.map(|s| ring(model, s.id)).unwrap_or_default();
+    with_sparkline(t, (model, profile), Unit::Ratio, "gpu.util", points, None)
+}
+
+fn memory(model: &Model, profile: &FormatProfile) -> Tile {
+    let last = |metric: &'static str| {
+        model
+            .series_of(metric)
+            .find_map(|s| model.last_value(s.id).map(|v| (s, v)))
+    };
+    let used = last("mem.used");
+    let total = last("mem.total").map(|(_, v)| v).or_else(|| {
+        let (_, u) = used?;
+        last("mem.available").map(|(_, a)| u + a)
+    });
+    let mut t = Tile {
+        title: "Memory".to_owned(),
+        value: DASH.to_owned(),
+        ..Tile::default()
+    };
+    if let Some((s, u)) = used {
+        let q = |x: f64| profile.quantity(s.desc.unit, s.metric(), x);
+        t.value = match total {
+            Some(total) if total > 0.0 => {
+                t.bar = Some((u / total) as f32);
+                used_of_total(&q(u), &q(total))
+            }
+            _ => q(u),
+        };
+    }
+    if let (Some((_, c)), Some((_, l))) = (last("mem.commit"), last("mem.commit.limit"))
+        && l > 0.0
+    {
+        t.secondary.push(Secondary::new(
+            "Commit",
+            format!(
+                "Commit {}",
+                with_unit(&profile.number(c / l * 100.0, 0), "%")
+            ),
+        ));
+    }
+    // LUI-56: the installed capacity, from the inventory's modules, and what Windows cannot use of it.
+    let modules = installed_modules(model);
+    if !modules.is_empty() {
+        let q = |x: f64| profile.quantity(Unit::Byte, "mem.total", x);
+        let installed: u64 = modules.iter().sum();
+        let mut line = format!("{} installed", q(installed as f64));
+        let reserved = total.map(|t| installed as f64 - t).filter(|r| *r > 0.0);
+        if let Some(r) = reserved {
+            line.push_str(&format!(", {} reserved", q(r)));
+        }
+        t.secondary.push(Secondary::sentence("Installed", line));
+        let first = modules.first().copied().unwrap_or(0);
+        let layout = if modules.iter().all(|m| *m == first) {
+            format!("{} \u{d7} {}", modules.len(), q(first as f64))
+        } else {
+            let sizes: Vec<String> = modules.iter().map(|m| q(*m as f64)).collect();
+            sizes.join(" + ")
+        };
+        let mut hover = format!("Installed: {} ({layout}).", q(installed as f64));
+        if let (Some(total), Some(r)) = (total, reserved) {
+            hover.push_str(&format!(
+                " Windows can use {}; the {} reserved are held by the firmware and the hardware, the integrated \
+                 GPU's memory included.",
+                q(total),
+                q(r)
+            ));
+        }
+        t.hover = Some(hover);
+    }
+    let points = used.map(|(s, _)| ring(model, s.id)).unwrap_or_default();
+    with_sparkline(t, (model, profile), Unit::Byte, "mem.used", points, total)
+}
+
+/// The sizes in bytes of the memory modules the inventory lists (`memory.N.size`: "32 GiB", "512 MiB",
+/// "524288 B"), in inventory order; a size that does not parse is left out.
+pub fn installed_modules(model: &Model) -> Vec<u64> {
+    let Some(Some(snapshot)) = model.inventory.as_ref() else {
+        return Vec::new();
+    };
+    snapshot
+        .items
+        .iter()
+        .filter(|i| {
+            i.key
+                .as_str()
+                .strip_prefix("memory.")
+                .and_then(|r| r.split_once('.'))
+                .is_some_and(|(n, field)| field == "size" && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter_map(|i| size_bytes(&i.value))
+        .collect()
+}
+
+/// "32 GiB" as bytes; `None` for any other form.
+fn size_bytes(text: &str) -> Option<u64> {
+    let (n, unit) = text.split_once(' ')?;
+    let n: u64 = n.parse().ok()?;
+    let shift = match unit {
+        "B" => 0,
+        "KiB" => 10,
+        "MiB" => 20,
+        "GiB" => 30,
+        "TiB" => 40,
+        _ => return None,
+    };
+    n.checked_mul(1u64 << shift)
+}
+
+/// The Frames tile's value while PresentMon delivers no frame.
+pub const NO_CAPTURE: &str = "No capture";
+
+/// Why no frame arrives (LUI-16): with PresentMon running, no game is in the foreground (a game in the background is
+/// not captured); otherwise the source's state, as the Frame timing card words it.
+fn no_capture_reason(model: &Model) -> String {
+    if matches!(
+        model.source_status("presentmon"),
+        Some(perfy_model::status::SourceStatus::Ok)
+    ) {
+        return "No game in the foreground".to_owned();
+    }
+    let reason = absence_reason(model, "presentmon");
+    let mut chars = reason.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+fn frames(model: &Model, profile: &FormatProfile) -> Tile {
+    let fps = model.series_of("frame.fps").next();
+    // DEC-119: while disconnected, whether a game is captured is not known; the sparkline stays.
+    if !model.live_values_shown() {
+        let t = Tile {
+            title: "Frames".to_owned(),
+            value: DASH.to_owned(),
+            ..Tile::default()
+        };
+        let points = fps.map(|s| ring(model, s.id)).unwrap_or_default();
+        return with_sparkline(
+            t,
+            (model, profile),
+            Unit::PerSecond,
+            "frame.fps",
+            points,
+            None,
+        );
+    }
+    if !delivers(model, Domain::Frames, "presentmon") {
+        let mut secondary = vec![Secondary::sentence("Reason", no_capture_reason(model))];
+        // The end of the last capture in the 15-minute ring, if any: the card below still lists its values.
+        let last = fps.and_then(|s| {
+            ring(model, s.id)
+                .into_iter()
+                .rev()
+                .find(|(_, v)| v.is_finite() && *v > 0.0)
+        });
+        if let Some((tick, _)) = last {
+            secondary.push(Secondary::sentence(
+                "Last capture",
+                format!(
+                    "Last capture ended {}",
+                    profile.time(Timestamp::from_micros(tick))
+                ),
+            ));
+        }
+        return Tile {
+            title: "Frames".to_owned(),
+            value: NO_CAPTURE.to_owned(),
+            secondary,
+            ..Tile::default()
+        };
+    }
+    let mut secondary = Vec::new();
+    if let Some(s) = model.series_of("frame.time.p99").next()
+        && model.last_value(s.id).is_some()
+    {
+        secondary.push(Secondary::new(
+            "p99 frame time",
+            format!("p99 {}", value_text(model, profile, Some(s))),
+        ));
+    }
+    if let Some(state) = frame_state_text(model) {
+        secondary.push(Secondary::new("State", state));
+    }
+    let t = Tile {
+        title: "Frames".to_owned(),
+        value: value_text(model, profile, fps),
+        secondary,
+        ..Tile::default()
+    };
+    let points = fps.map(|s| ring(model, s.id)).unwrap_or_default();
+    with_sparkline(
+        t,
+        (model, profile),
+        Unit::PerSecond,
+        "frame.fps",
+        points,
+        None,
+    )
+}
+
+/// The sum of the latest values of `metric` over its entities, and the series summed.
+fn total(model: &Model, metric: &str) -> Option<(f64, Vec<SeriesId>)> {
+    let series: Vec<&SeriesInfo> = model
+        .series_of(metric)
+        .filter(|s| model.last_value(s.id).is_some())
+        .collect();
+    if series.is_empty() {
+        return None;
+    }
+    let sum = series.iter().filter_map(|s| model.last_value(s.id)).sum();
+    Some((sum, series.iter().map(|s| s.id).collect()))
+}
+
+/// The drive the Storage tile follows (TILE-CHART, TILE-DRIVE): [`Model::followed_disk`], with its active time now.
+pub fn followed_drive(model: &Model) -> Option<(&SeriesInfo, f64)> {
+    let info = model.series.get(&model.followed_disk()?)?;
+    model.last_value(info.id).map(|v| (info, v))
+}
+
+fn storage(model: &Model, profile: &FormatProfile) -> Tile {
+    let busiest = followed_drive(model);
+    let mut t = Tile {
+        title: "Storage".to_owned(),
+        value: DASH.to_owned(),
+        ..Tile::default()
+    };
+    // LUI-17: the value is the followed drive's active time, named with its drive; the rates are those of all drives.
+    if let Some((s, v)) = busiest {
+        t.value = profile.quantity(s.desc.unit, s.metric(), v);
+        let heading = super::cards::entity_heading(
+            model,
+            Domain::Disk,
+            &s.entity_label,
+            s.desc.key.entity.as_str(),
+        );
+        let drive = match heading.tag {
+            Some(tag) => format!("{} ({tag})", heading.title),
+            None => heading.title,
+        };
+        t.secondary
+            .push(Secondary::new("Drive", format!("Active time \u{b7} {drive}")).lines(2));
+    }
+    let rates: Vec<String> = [("disk.read.bytes", "read"), ("disk.write.bytes", "write")]
+        .into_iter()
+        .filter_map(|(metric, name)| {
+            total(model, metric).map(|(sum, _)| {
+                format!(
+                    "{name} {}",
+                    profile.quantity(Unit::BytePerSecond, metric, sum)
+                )
+            })
+        })
+        .collect();
+    if !rates.is_empty() {
+        t.secondary.push(
+            Secondary::new("All drives", format!("All drives: {}", rates.join(", "))).lines(2),
+        );
+    }
+    let points = busiest.map(|(s, _)| ring(model, s.id)).unwrap_or_default();
+    with_sparkline(t, (model, profile), Unit::Ratio, "disk.busy", points, None)
+}
+
+fn network(model: &Model, profile: &FormatProfile) -> Tile {
+    let mut t = Tile {
+        title: "Network".to_owned(),
+        value: DASH.to_owned(),
+        ..Tile::default()
+    };
+    let mut points = Vec::new();
+    let received = total(model, "net.rx");
+    if let Some((rx, ids)) = &received {
+        t.value = profile.quantity(Unit::BytePerSecond, "net.rx", *rx);
+        points = summed_ring(model, ids);
+    }
+    // One line under the value (UIR-12, LUI-55): both directions, so the value is named too.
+    let rate = |metric: &str| {
+        total(model, metric).map(|(v, _)| profile.quantity(Unit::BytePerSecond, metric, v))
+    };
+    if let Some(line) = network_line(rate("net.rx").as_deref(), rate("net.tx").as_deref()) {
+        t.secondary.push(Secondary::new("Direction", line).lines(2));
+    }
+    // LA-17: a dash says why, as the card's absence lines (DEC-119: not while disconnected, the banner says why).
+    if received.is_none() && model.live_values_shown() {
+        t.secondary.push(Secondary::sentence(
+            "Reason",
+            absence_reason(model, "iphlp"),
+        ));
+    }
+    with_sparkline(
+        t,
+        (model, profile),
+        Unit::BytePerSecond,
+        "net.rx",
+        points,
+        None,
+    )
+}
+
+/// The line under the Network tile's value (the received rate): "Received 11.2 kbit/s · sent 4.2 kbit/s", so the
+/// value is named and both directions read alike; one direction alone when the other has no value. The bundled
+/// fonts have no arrows.
+pub fn network_line(received: Option<&str>, sent: Option<&str>) -> Option<String> {
+    match (received, sent) {
+        (Some(rx), Some(tx)) => Some(format!("Received {rx} \u{b7} sent {tx}")),
+        (Some(rx), None) => Some(format!("Received {rx}")),
+        (None, Some(tx)) => Some(format!("Sent {tx}")),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_entity_keys_give_the_inventory_pci_id() {
+        assert_eq!(
+            pci_id(r"gpu/PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_00\0&0&0&00000002").as_deref(),
+            Some("1002:7550")
+        );
+        assert_eq!(pci_id("gpu/other"), None);
+        assert_eq!(pci_id("cpu/pkg0"), None);
+    }
+
+    /// M5.315 (LUI-55): received then sent, each named; one direction alone says which it is.
+    #[test]
+    fn the_network_line_names_both_directions() {
+        assert_eq!(
+            network_line(Some("11.2 kbit/s"), Some("4.2 kbit/s")).as_deref(),
+            Some("Received 11.2 kbit/s \u{b7} sent 4.2 kbit/s")
+        );
+        assert_eq!(
+            network_line(Some("1 kbit/s"), None).as_deref(),
+            Some("Received 1 kbit/s")
+        );
+        assert_eq!(
+            network_line(None, Some("2 kbit/s")).as_deref(),
+            Some("Sent 2 kbit/s")
+        );
+        assert_eq!(network_line(None, None), None);
+    }
+
+    #[test]
+    fn module_sizes_parse_in_iec_units() {
+        assert_eq!(size_bytes("32 GiB"), Some(34_359_738_368));
+        assert_eq!(size_bytes("512 MiB"), Some(536_870_912));
+        assert_eq!(size_bytes("524288 B"), Some(524_288));
+        assert_eq!(size_bytes("32GiB"), None);
+        assert_eq!(size_bytes("32 GB"), None);
+    }
+
+    /// TILE-2: the unit is said once when both sides carry it; otherwise both are written out.
+    #[test]
+    fn a_used_of_total_text_says_its_unit_once() {
+        assert_eq!(
+            used_of_total("37.2\u{a0}GiB", "61.6\u{a0}GiB"),
+            "37.2 / 61.6\u{a0}GiB"
+        );
+        assert_eq!(
+            used_of_total("37,2\u{a0}GiB", "61,6\u{a0}GiB"),
+            "37,2 / 61,6\u{a0}GiB"
+        );
+        assert_eq!(
+            used_of_total("512\u{a0}MiB", "61.6\u{a0}GiB"),
+            "512\u{a0}MiB / 61.6\u{a0}GiB"
+        );
+        assert_eq!(used_of_total("5", "6"), "5 / 6");
+        assert_eq!(
+            used_of_total("\u{2013}", "6\u{a0}GiB"),
+            "\u{2013} / 6\u{a0}GiB"
+        );
+    }
+
+    #[test]
+    fn clocks_read_in_ghz_with_two_decimals() {
+        let p = FormatProfile::en_us();
+        assert_eq!(ghz(&p, 5.551e9), "5.55\u{a0}GHz");
+    }
+}

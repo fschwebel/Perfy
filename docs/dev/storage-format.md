@@ -1,0 +1,361 @@
+# Storage format v1
+
+The complete on-disk format of Perfy's store (`perfy.db`; `perfy.v0.db` until the M2c freeze) and of the
+lossless replay trace: SQLite settings, every table, the blob envelope, every blob kind and version, the value
+codecs, the rollups, the label series and the event payloads, with the compatibility rules and what the freeze
+fixes. [../design/storage.md](../design/storage.md) gives the design reasons; this document states the bytes.
+
+Status: frozen v1 (M2c, 2026-10-12); the freeze decisions FZ-1 to FZ-6
+([runs/M2c-capture.md](runs/M2c-capture.md) §7.1) approved by the user on 2026-10-13 (DEC-133) and the freeze
+merged on `main` (86202081). From v1 on, a change is a new blob version or a new schema step (§10).
+
+## 1. Conventions
+
+- Integers in blobs are LEB128 varints (`bytes.rs`): canonical only (no overlong form, no overflow above
+  u64). Signed values use zigzag (`0, -1, 1, -2, ...` → `0, 1, 2, 3, ...`). Fixed-width integers and f64 are
+  little-endian.
+- Text in blobs is a varint byte length followed by UTF-8 bytes, with a per-field cap.
+- Timestamps are i64 microseconds since 1970-01-01 UTC, in columns and blobs alike. A "day" is a UTC day; its
+  start is midnight UTC.
+- A quantized value is an i64 count of LSBs; the SI value of one LSB is the series' `scale` (§2).
+- Every decoder is bounded: each count is checked against its cap before any allocation, every read is
+  bounds-checked, trailing bytes are an error, and arbitrary input never causes a panic.
+- Sample flags (one byte): RESET 1, CLAMPED 2, STALE 4, LATE 8, ESTIMATED 16, SOURCE_ERROR 32, IMPLAUSIBLE 64
+  (DEC-125); bit 7 unused and refused. SOURCE_ERROR means the read failed (no value); IMPLAUSIBLE means the read
+  gave a value outside the metric's physical range (kept as read) or a non-finite one (no value). The same byte is
+  used in stage rows, chunk flag exceptions, the replay trace and the pipe protocol.
+- IMPLAUSIBLE is additive (§10 rules 2 and 3): it was added before the v1 freeze, no layout, version byte or
+  `user_version` changes, data written before never has bit 6 and decodes unchanged, and this build reads it.
+  A build from before DEC-125 refuses a stage row, chunk, trace frame or pipe frame holding bit 6 ("unknown flag
+  bits") instead of misreading it; the collector and the UI ship together, and no downgrade of a store is
+  supported.
+
+## 2. Database file
+
+- One SQLite file (bundled SQLite 3.53.2, [../design/storage.md](../design/storage.md) §2-§3) plus `-wal` and
+  `-shm`. `page_size` 4096 (the SQLite default), `auto_vacuum=INCREMENTAL` (set before the first table), `journal_mode=WAL`,
+  `synchronous=FULL`.
+- `PRAGMA application_id` = `0x50524659` ("PRFY"). `PRAGMA user_version` = 0 for the development schema v0, 1
+  since the freeze (`perfy_store::db::SCHEMA_VERSION`). Schema v1 has the objects of v0 as they stood at the
+  freeze; `perfy-collector migrate` moves a v0 file to v1 (§11).
+- A file is opened only if its application id is Perfy's, its `user_version` is this build's and its schema
+  objects (type, name, SQL text, SQLite's own objects left out) equal this build's exactly; anything else is
+  refused unchanged (`ForeignDatabase`, `UnsupportedVersion`, `SchemaMismatch`). The golden
+  `crates/perfy-store/tests/golden/schema-v1.sql` holds the objects; `schema-v0.sql` stays as the reference of
+  v0 and is checked to be the same text.
+- All tables are STRICT; blobs live only in rowid tables; there are no triggers or views.
+
+## 3. Tables
+
+| Table | Columns (constraints) | Written by | Kept |
+|---|---|---|---|
+| `unit` | id (unit code), symbol UNIQUE | creation: codes 1 `1` (ratio), 2 `°C`, 3 `W`, 4 `J`, 5 `V`, 6 `A`, 7 `Hz`, 8 `B`, 9 `B/s`, 10 `s`, 11 `count`, 12 `1/s`, 13 `rpm`, 14 `dBm` (append-only) | forever |
+| `metric` | id, name UNIQUE, unit → `unit`, kind (1 gauge, 2 delta, 3 state), hot_threshold REAL NULL, histogram_edges BLOB NULL (f64 LE each, 1-64, finite, increasing) | catalogue | forever |
+| `entity` | id, stable_key UNIQUE (sensors.md §15 grammar), first_seen, last_seen | catalogue | forever |
+| `sample_group` | id 0-65535, name UNIQUE, period_us > 0 | catalogue; ids 1 `1s`, 2 `30s`, 3 `10s`, 4 `1min`, 5 `5min`, 6 `10min`, 7 `1h`, 8 `2s`, 9 `5s` (the collector's cadences, `perfy_collect::groups`), 10 `labels` | forever |
+| `series` | id 0-2^32-1, metric, entity, source TEXT, sample_group, scale REAL > 0 (SI value of one LSB), counter_bits 1-64 NULL, first_ts NULL, last_ts NULL; UNIQUE (metric, entity, source) | catalogue; spans by the writer | forever |
+| `stage` | id (replay order), t0, t1 ≥ t0, data = stage blob (§5.2) | writer, every 5 s | until sealed |
+| `raw_ticks` | id, sample_group, block_start, tick_count ≥ 0, data = ticks blob (§5.4); UNIQUE (sample_group, block_start) | seal, day compaction | 30 days |
+| `raw_chunk` | id, series, block_start, valid_count ≥ 0 (samples with a value, IMPLAUSIBLE ones not counted), min_value, max_value (quantized, over the same samples, NULL without one; DEC-125), data = chunk blob (§5.3, which keeps the IMPLAUSIBLE samples); UNIQUE (series, block_start) | seal, day compaction | 30 days |
+| `rollup` | id, level (60, 3600), series, day, data = rollup blob (§6.1); UNIQUE (level, series, day) | daily job | L1 365 days, L2 forever |
+| `proc_image` | id, name UNIQUE (image name only, ≤ 1024 B) | writer | forever |
+| `proc_instance` | id > 0, pid ≥ 0, create_time (FILETIME 100 ns), image, parent_pid ≥ 0, parent → `proc_instance` ON DELETE SET NULL, first_ts, last_ts ≥ first_ts; UNIQUE (pid, create_time); indexes on image, parent, parent_pid | writer | until the day of its last row is deleted |
+| `proc_block` | id, sample_group, block_start, tick_count, row_count, data = process blob (§5.5); UNIQUE (sample_group, block_start) | seal | 30 days |
+| `proc_day` | day, image, instances > 0, rows > 0, cpu_time, cpu_time_max (100 ns), private_max, working_set_max, io_bytes (bytes); PRIMARY KEY (day, image), WITHOUT ROWID | daily job | forever |
+| `session` | id, boot, start_ts, end_ts NULL, clean_shutdown 0/1 | (reserved; not written yet) | forever |
+| `event` | id, ts, kind, entity NULL → `entity`, data BLOB NULL (§7); index on ts | writer | forever |
+| `inventory_snapshot` | id, ts, data = snapshot blob (§5.7) | writer, when facts change | forever |
+| `job_state` | name PRIMARY KEY, done_until; WITHOUT ROWID | jobs (§8) | forever |
+| `quarantine` | id, ts, origin (`stage`, `raw_ticks`, `raw_chunk`, `rollup`, `proc_block`), origin_id, reason, data | writer, jobs | forever |
+| `episode` | id, resource 0-255, entity TEXT, start_ts, end_ts > start_ts, sustained 0/1, tags ≥ 0, confidence 0-1, workload 0-255 NULL, version ≥ 0, top = episode blob (§6.3); index on end_ts | writer (classifier) | forever |
+| `workload_session` | id, workload 1-255, start_ts, end_ts > start_ts, seconds > 0, version ≥ 0, summary = session blob (§6.3); index on end_ts | writer (classifier) | forever |
+| `label_rollup` | id, level (60, 3600), day, data = label rollup blob (§6.2); UNIQUE (level, day) | daily job | forever |
+
+- A sealed block of a group starts at a multiple of its block span: 4 h for periods up to 1.4 s, one day for
+  slower groups (`seal::block_span_us`); after day compaction a completed day is one block starting at midnight.
+  Sample `i` of every chunk of a block belongs to tick `i` of the group's ticks row of the same `block_start`. A
+  series without a chunk in a block reads as invalid samples there.
+- `series.first_ts` and `last_ts` are the first and last committed tick with a valid or flagged sample.
+
+## 4. Blob envelope
+
+Every blob of kinds 1-5 is wrapped (`envelope.rs`):
+
+```text
+"PF" (2 bytes) | kind (u8) | format version (u8) | codec (u8) | payload | CRC-32C of all previous bytes (u32 LE)
+```
+
+| Kind | Blob | Current version | Versions decoded | Codec byte |
+|---|---|---|---|---|
+| 1 | stage | 3 | 0, 1, 2, 3 | 0 |
+| 2 | chunk | 0 | 0 | value codec (§5.1) |
+| 3 | ticks | 0 | 0 | value codec |
+| 4 | rollup | 0 | 0 | 0 (columns carry their own) |
+| 5 | processes | 3 | 0, 1, 2, 3 | 0 |
+
+The payload length is the blob length minus 9. CRC-32C (Castagnoli, reflected, initial and final XOR
+0xFFFFFFFF; check value 0xE3069283) is in-house and tested against RFC 3720 B.4. Golden:
+`tests/golden/envelope-v0.hex`. The inventory, label rollup, episode and session blobs have no envelope: they
+start with their own version byte.
+
+## 5. Raw data blobs
+
+### 5.1 Value codecs
+
+A value column of `n` quantized i64 values is a codec byte and a body (`for64.rs`); the encoder takes the
+smallest:
+
+| Code | Codec | Body |
+|---|---|---|
+| 0 | EMPTY | nothing (`n` = 0) |
+| 1 | CONST | the value (zigzag) |
+| 2 | RLE | run count, then per run the value (zigzag) and its length (varint ≥ 1); lengths sum to `n` |
+| 3 | FOR64 | order (u8: 1 delta, 2 delta of delta), first value (zigzag), first difference if order 2 (zigzag), GCD (varint, 1 to 2^62), then per frame of up to 128 residuals: base (varint), bit width (u8 ≤ 64), the zigzagged residuals divided by the GCD minus the base, bit-packed LSB-first, zero-padded to a byte |
+
+Arithmetic wraps, so every i64 sequence round-trips. Order 2 needs at least 3 values. The decoder refuses widths
+above 64, non-zero padding, over-long runs and trailing bytes; it accepts non-minimal but valid encodings (the
+goldens pin the encoder's output).
+
+Process blobs of version 3 (§5.5) use two more codes in their columns (`pcol.rs`); chunks, ticks and rollups
+keep codes 0-3. Both need at least one value; the residuals are the values (order 0) or the first value and then
+the wrapping differences (order 1), as many as values.
+
+| Code | Codec | Body |
+|---|---|---|
+| 4 | PFOR | order (u8: 0 or 1), then per frame of up to 128 zigzagged residuals: base (varint, the frame minimum), bit width (u8 ≤ 63), exception count (varint ≤ frame length), the low `width` bits of each residual minus the base, bit-packed LSB-first and zero-padded to a byte, then per exception its position (varint: the first from 0, each next one from the previous position + 1, inside the frame) and its high part (varint ≠ 0, `(residual - base) >> width`, fitting in 64 bits with the low part) |
+| 5 | SPARSE | order (u8: 0 or 1), the validity (§5.3) of the residuals that are not 0, then those residuals as a column of codes 0-4 (none is 0) |
+
+The encoder tries every code and keeps the smallest, the lowest code on a tie; a frame's width is the one with
+the fewest bytes, the smallest on a tie.
+
+### 5.2 Stage blob (kind 1)
+
+Self-contained per stage commit (`stage.rs`):
+
+```text
+group count
+per group (increasing id): id, tick count n, ticks (first absolute zigzag, then zigzag delta of delta),
+    series count, per series (increasing id): id, validity of n samples (§5.3), valid values (first absolute
+    zigzag, then zigzag deltas), flag exceptions (§5.3)
+version >= 1, per group in the same order: process tick count, per tick:
+    tick (first absolute zigzag, then zigzag delta), other bucket (processes, CPU time 100 ns, private MiB,
+    I/O KiB: 4 zigzag), version >= 2: foreground (zigzag: 0 or an instance id of the tick's rows),
+    row count (≤ 32), per row: instance id (zigzag delta from the previous row, strictly increasing),
+    presence byte (1 CPU, 2 read, 4 write, version >= 2: 8 GPU, version >= 3: 16 in a `perfy run` tree with no
+    value), CPU time if bit 1, working set MiB,
+    private MiB, read KiB if bit 2, write KiB if bit 4, 3D, Compute, Video Codec in 0.1 % if bit 8 (zigzag each)
+```
+
+Caps: 1 024 groups, 65 536 ticks per group, 8 192 series per group, 2^20 samples and 2^18 process rows per blob.
+Unknown presence bits are refused. Goldens: `stage-v0.hex`, `stage-v1.hex`, `stage-v2.hex` (decoded),
+`stage-v3.hex` (encoder output).
+
+### 5.3 Chunk blob (kind 2)
+
+```text
+n (varint ≤ 2^20) | validity | valid values (codec of the envelope) | flag exceptions
+validity: 0 ALL | 1 NONE | 2 RUNS: run count, run lengths alternating valid/invalid, starting with a valid run
+          that may be empty | 3 BITMAP: ceil(n/8) bytes, bit i%8 of byte i/8 set when valid
+flag exceptions: count, then per sample with flags: index gap (varint, from the previous index + 1), flag byte
+```
+
+The encoder takes the smaller of RUNS and BITMAP. Goldens: `chunk-v0-{empty,const,rle,for64}.hex`.
+
+### 5.4 Ticks blob (kind 3)
+
+`n` (varint ≤ 2^20), then the `n` tick microseconds as a value column whose codec is the envelope's codec byte.
+Ticks are strictly increasing. Regular 1 Hz ticks are FOR64 order 2 with zero residuals: 249 B for a 4 h block.
+Golden: `ticks-v0.hex`.
+
+### 5.5 Process blob (kind 5)
+
+One per sample group and block (`procs.rs`). Every "column" is a value column (§5.1): codes 0-3 up to version 2,
+codes 0-5 in version 3. Versions 0-2:
+
+```text
+tick count T | tick column (µs, strictly increasing) | other bucket: 4 columns of T values (processes,
+CPU time 100 ns, private MiB, I/O KiB) | version >= 1: foreground column (T values: 0 or an instance id of
+the tick's rows) | instance count I | instance id column (strictly increasing, > 0) |
+per instance: row count, tick index column (strictly increasing, < T), CPU time (validity, column of present
+values), working set MiB column, private MiB column, read KiB (validity, column), write KiB (validity, column),
+version >= 1: GPU (one validity, then 3D, Compute and Video Codec columns of the present values, 0-1000),
+version >= 2: the `perfy run` column (one value per row, 0 or 1; DEC-99 item 4)
+```
+
+Version 3 (PROC-CODEC): the same header up to the instance id column, then segments until every instance is
+placed:
+
+```text
+segment = instance count K (≥ 1, at most the instances left) | row count column (K values, each 1 to T) |
+    then one column per field over the R rows of the segment (R = the sum of the counts), the rows of each
+    instance in tick order, instance after instance: tick gaps (tick index + 1 for an instance's first row,
+    then the difference to its previous row; ≥ 1, indexes < T) | CPU time (validity of R, column of the present
+    values) | working set MiB | private MiB | read KiB (validity, column) | write KiB (validity, column) |
+    GPU (one validity of R, then 3D, Compute and Video Codec columns of the present values) | `perfy run` column
+```
+
+The encoder writes one segment per walk over the ticks (instances in id order, at most `ENCODE_BATCH_ROWS`
+= 32 768 rows unless one instance has more), so a segment holds at most 2^20 rows, the validity cap
+(`MAX_SEGMENT_ROWS`; a compile-time assertion ties `ENCODE_BATCH_ROWS` and the tick cap to it). The decoder
+refuses a segment whose counts sum above it before it decodes any row column (T4-F06).
+
+Caps: 2^20 ticks and instances, 2^22 rows, 32 rows per tick. Version 0 (before M8.13) decodes without foreground
+and GPU values, version 1 (before DEC-99 item 4) without processes in a run, version 2 (before PROC-CODEC) with
+the per-instance layout. Goldens: `proc-block-v0.hex`, `proc-block-v1.hex`, `proc-block-v2.hex`,
+`proc-block-v2-batches.hex` (decoded), `proc-block-v3.hex`, `proc-block-v3-segments.hex` (encoder output).
+
+### 5.6 Quantization
+
+| Data | LSB | Rule |
+|---|---|---|
+| series values | the series' `scale` ([../design/storage.md](../design/storage.md) §9 table, per metric in [../design/metrics.md](../design/metrics.md)) | nearest; NaN and ±inf invalid with IMPLAUSIBLE; out of i64 range clamped with CLAMPED |
+| process CPU time | 100 ns | exact; a negative delta is absent |
+| process memory | 1 MiB | round half up, saturating |
+| process I/O | 1 KiB | round half up, saturating |
+| process GPU engine use | 0.1 % | clamped to 0-100 % |
+
+### 5.7 Inventory snapshot
+
+No envelope: version byte 1, item count (≤ 4096), then per item the key (≤ 96 B, lower-case dotted words) and
+the value (≤ 1024 B, no control character) as texts, keys strictly increasing.
+
+## 6. Derived blobs
+
+### 6.1 Rollup blob (kind 4)
+
+```text
+level (varint 60 | 3600) | flags (u8: bit 0 n_hot, bit 1 histogram, L2 only) | hot threshold (f64 LE) if bit 0 |
+edge count (1-64) and edges (f64 LE, finite, increasing) if bit 1 | count column (86 400 / level values; 0 = gap) |
+for the non-empty rows only: min, max, sum low 64 bits, sum high 64 bits, p95 columns, n_hot column if bit 0,
+one column per histogram bucket (edges + 1) if bit 1
+```
+
+Values are quantized LSBs; the sum is the exact i128 sum. Rows count the valid samples that are not IMPLAUSIBLE
+(DEC-125); rollups stored before DEC-125 counted every valid sample, which then had no IMPLAUSIBLE flag. The decoder checks per row min ≤ p95 ≤ max,
+count·min ≤ sum ≤ count·max, n_hot ≤ count and histogram total = count. Goldens: `rollup-l1-v0.hex`,
+`rollup-l2-v0.hex`.
+
+### 6.2 Label rollup blob
+
+No envelope (`label_rollup.rs`): version byte 1, level (varint), resource count (≤ 1024) and per resource its
+`label.role.<kind>` suffix and entity key (texts ≤ 512 B), bucket count, then per non-empty bucket: index (varint
+delta from the previous index + 1), seconds, confidence count, confidence sum (0.001 units), version count (≤ 16)
+and versions, combination count (≤ 4096) and per combination state (u8), dominant (varint: 0 none, else resource
+index + 1), workload (u8, 0 none) and seconds, ON count and per entry resource index and seconds, tag count and per
+entry tag bit (u8) and seconds.
+
+### 6.3 Episode and session blobs
+
+No envelope (`labels.rs`); shares and scores in 0.01 % units (varint), frame rates in 0.001 fps.
+
+- `episode.top` (version 1): image count (≤ 64), then per image its name (≤ 1024 B) and share.
+- `workload_session.summary` (version 2 since DEC-99 item 5; version 1 decodes without means): states (count,
+  then state code u8 and seconds), limiters (count, then resource kind u8, entity key text and seconds), peaks
+  (count, then kind u8, entity key and the highest S̃), version 2: means (count ≤ 64, then kind u8, entity key,
+  the mean S̃ over the resource's ON seconds and the number of those seconds, at least 1), top images (as an
+  episode's), a byte with bit 0 "fps p50 follows" and bit 1 "fps p1 follows", then those rates. Goldens:
+  `session-summary-v1.hex` (decoded), `session-summary-v2.hex` (encoder output).
+
+### 6.4 Label series
+
+The classifier's per-second record is stored as series of sample group 10 `labels` (period 1 s), source
+`analytics` (`perfy_analyze::record`, the `label.*` rows of [../design/metrics.md](../design/metrics.md)):
+`label.state`, `label.workload`, `label.reason`, `label.confidence`, `label.headroom`, `label.tags`,
+`label.version`, and per resource `label.score.<kind>` (S̃, 0.1 % LSB) and `label.role.<kind>` (0 OFF, 1 ON, 2 ON
+but excluded, 3 dominant). They are ordinary series: staged, sealed, compacted, rolled up and retained like the
+others.
+
+## 7. Events
+
+`event.kind` codes are append-only; `data` is a varint payload decoded with the blob rules.
+
+| Kind | Name | `ts` | Payload |
+|---|---|---|---|
+| 1 | TimeStep | last stored tick (or the seal mark), or the step time without a group | group id + 1 (0: none), step µs (zigzag) |
+| 2 | DiskFull | latest tick at the first failure | end tick (zigzag), dropped frames |
+| 3 | Quarantine | when moved | quarantine row id (zigzag) |
+| 4 | Suspend | when handled | none |
+| 5 | Resume | when handled | bits (0 assumed after the timeout, 1 a Suspend time follows), Suspend time (zigzag) |
+| 6 | InventoryChange | newer snapshot | bits (0 old value follows, 1 new value follows; not 0), key, values (texts) |
+| 7 | Annotation | its start | end (zigzag, ≥ start), kind code, text (≤ 480 B), caller SID (≤ 184 B) |
+| 8 | Mark | arrival | bits (0 stop, 1 run result follows, 2 CPU time follows, 3 root follows; 2 needs 1, 1 needs 0), label (≤ 64 B), SID (≤ 184 B), wall µs, exit code, CPU µs, root PID (varint) and CreateTime (zigzag) of the `perfy run` process tree (DEC-99 item 4) |
+
+## 8. Job marks
+
+`job_state` rows: `seal/<group id>` (sealed-until per group), `daily` (last daily job), `rollup` and
+`rollup/next_series` (numeric rollups), `compact` (day compaction), `proc_day`, `label_rollup`, `retention/raw`,
+`retention/l1`, `vacuum`, `migrate/blob_versions`, `relabel/kept/<block start µs>/<tick count>`. Each holds a
+timestamp (µs), except `writer/epoch`: a counter
+incremented by every writer start and every quarantined stage row (R8-F02, V5.14), which tells the readers'
+shared open block that the stage rows may have changed outside the seal; and `migrate/blob_versions` (R2-F02):
+the blob versions of the build whose rewrite reached the end of every table, one byte per kind (stage, chunk,
+ticks, rollup, processes, session summary, the last in the low byte), which a writer start compares with its
+own to decide whether its maintenance passes rewrite older blobs; and the `relabel/kept/*` rows (RELABEL, DEC-153,
+N3R-F12): the classifier version for which the sealed label block that starts at that µs with that tick count
+keeps older labels (its seconds' measurements are gone, or it could not be relabelled), so that the relabel skips
+it until a newer version; a block whose tick count changed (compaction) is pending again (storage.md §10,
+analytics.md §11.3). These are names within the frozen `job_state` table, not a schema change.
+
+## 9. Replay trace (lossless capture)
+
+`perfy-replay::trace`, version 6, written by `--record` and `--lossless` and by `perfy export --trace`. Not part of
+the database, but the capture format of M2c and of the test traces.
+
+```text
+file = "PERFYTRC" record*      record = length (u32 LE) payload (perfy-wire framing)
+payload: 0x01 header | 0x02 frame | 0x03 end | 0x04 processes
+header = version (u16, 1-6), origin (1 recorded, 2 synthetic), note (1-256 printable ASCII), groups (≤ 64:
+         id, period µs ≤ 1 day), series (≤ 16 384: id, group id, series description as in the UI catalogue)
+frame = group frame (group id, tick, samples as f64 with flags)
+processes = group id, tick, activity (0 unknown, 1 active, 2 idle), rows (≤ 32: pid, create time, parent
+            pid, image name ≤ 1024 B, cpu time, working set, private bytes, io read, io write, threads, max
+            thread busy, busiest thread id, saturated threads, version >= 3: GPU use, version >= 5: session,
+            version >= 6: in a `perfy run` tree (bool)),
+            other bucket, version >= 4: foreground
+end = number of frame records
+```
+
+The header record is capped at 16 MiB and every later record at 64 KiB. The reader accepts versions 1-6 (older
+files gain the absent markers when written again) and refuses everything else. Goldens:
+`crates/perfy-replay/tests/golden/trace-v{2,3,4,5,6}-*.hex`. The M2c capture writes version 2. Traces hold image names: captured traces are never
+committed; committed fixtures are scrubbed.
+
+## 10. Compatibility rules
+
+1. Nothing stored is rewritten in place to change its format. A new layout is a new format version (envelope
+   blobs) or version byte (other blobs); decoders keep every version that can still be on disk.
+2. Codes are append-only: unit codes, metric kinds, blob kinds, value codecs, validity forms, flag bits, event
+   kinds, presence bits, workload, state and resource codes keep their meaning forever.
+3. Optional fields are added behind presence bits or flag bits that older payloads leave at 0, and decoders
+   refuse unknown bits, so an old build never misreads a new payload.
+4. The schema changes only with a new `user_version` and a migration (`perfy-collector migrate`); a build refuses
+   a file of another schema or version unchanged.
+5. Stage rows are transient: an older stage version is decoded until no such row can remain (the next seal after
+   an upgrade).
+6. Every format version has a golden fixture of the encoder's output, and the decoder of the current build is
+   tested on the goldens of every older version.
+
+## 11. The freeze
+
+Before the freeze, schema v0 (`user_version` 0) changed without migration: a database of an older v0 schema was
+refused and recreated. On the freeze day (M2c, 2026-10-12, after the capture ended 2026-10-11 20:00 UTC):
+
+- the format described here, with the tuning the benchmark (`cargo xtask bench-format`) justifies, becomes v1:
+  `user_version` 1, golden v1 fixtures, `perfy.db`;
+- `perfy-collector migrate` converts a v0 database into v1 (decode every blob version present, re-encode at the
+  current version, values within one LSB of the series resolution), so the data collected since M3 is kept. The
+  version checks and the blob rewrite exist since M2c.19 (`perfy_store::migrate`); the freeze added the schema
+  step from v0 to v1 to `SCHEMA_STEPS`: the schema objects are checked against v1's (`db::open_older`) and
+  `user_version` becomes 1 in one transaction (crash-tested at `migrate.before_commit`). The file is named
+  `perfy.db` since decision FZ-6: the host and `migrate` move an existing `perfy.v0.db` to that name, with its log
+  folded in first (storage.md §13);
+- the v1 reference goldens, the encoder output of each blob kind at the freeze: stage version 3 (`stage-v3.hex`),
+  chunk version 0 (`chunk-v0-{empty,const,rle,for64}.hex`), ticks version 0 (`ticks-v0.hex`), rollup version 0
+  (`rollup-l1-v0.hex`, `rollup-l2-v0.hex`), process blob version 3 (`proc-block-v3.hex`,
+  `proc-block-v3-segments.hex`; version 2 if decision FZ-5 keeps it), session summary version 2
+  (`session-summary-v2.hex`), the schema (`schema-v1.sql`) and the replay trace version 6
+  (`crates/perfy-replay/tests/golden/trace-v6-*.hex`). Older goldens stay as decoder tests (§10 rule 6);
+- from then on, a format change is only a new blob version (rule 1) or a new `user_version` with its migration
+  step (rule 4): v1 data stays readable by every later build.
+
+The checklist of the freeze day is in [runs/M2c-capture.md](runs/M2c-capture.md) §7.

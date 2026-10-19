@@ -1,0 +1,1535 @@
+use super::*;
+use crate::advice::boards::Vendor as BoardVendor;
+use crate::advice::facts::{BiosRelease, CURRENT_DAYS, Fact, PlatformFacts, SmrDrive};
+use crate::advice::inputs::{
+    CommitHolder, CounterSpan, DiskSummary, MemorySummary, NetworkSummary, StressCommit,
+};
+use perfy_model::inventory::{Item as InvItem, Snapshot};
+use perfy_model::time::Timestamp;
+
+/// 2026-10-04T12:00:00Z.
+const NOW: i64 = 1_791_115_200;
+
+fn today() -> Date {
+    Date::of(Timestamp::from_secs(NOW))
+}
+
+fn snap(pairs: &[(&str, &str)]) -> Snapshot {
+    let items = pairs
+        .iter()
+        .map(|(k, v)| InvItem::new(k, v).expect("valid item"))
+        .collect();
+    Snapshot::new(Timestamp::from_secs(NOW), items).expect("snapshot")
+}
+
+fn keys(item: &Item) -> Vec<&str> {
+    item.inventory_keys().collect()
+}
+
+// --- D1 ---
+
+fn bios(date: &str, microcode: &str) -> Snapshot {
+    snap(&[
+        ("bios.version", "1.A50"),
+        ("bios.date", date),
+        ("board.product", "MPG X870E CARBON WIFI (MS-7E49)"),
+        ("cpu.microcode", microcode),
+    ])
+}
+
+/// The built-in facts with one pinned board BIOS fact (1.A93 dated 2026-09-03, as of 2026-10-03), so that the D1
+/// tests do not depend on the refreshed `data/boards.tsv`.
+fn pinned() -> PlatformFacts {
+    let mut f = PlatformFacts::builtin();
+    f.bios = vec![
+        Fact::new(
+            BiosRelease {
+                vendor: BoardVendor::Msi,
+                board: "MPG X870E CARBON WIFI (MS-7E49)".to_owned(),
+                version: "1.A93".to_owned(),
+                date: Date::new(2026, 9, 3).expect("valid"),
+            },
+            Date::new(2026, 10, 3).expect("valid"),
+            "test source",
+            None,
+        )
+        .valid_for(CURRENT_DAYS),
+    ];
+    f
+}
+
+#[test]
+fn d1_advises_an_update_when_the_bios_is_older_than_the_facts() {
+    let s = bios("2025-02-14", "0x0B404027");
+    let item = d1(Inv(Some(&s)), &pinned(), today());
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(item.severity, Severity::Warning, "microcode below the fix");
+    assert_eq!(
+        item.confidence,
+        Some(ConfidenceClass::Medium),
+        "the microcode fact carries a caveat"
+    );
+    assert!(keys(&item).contains(&"bios.date"));
+    assert!(item.actions.iter().any(|a| a.contains("Suspend-BitLocker")));
+}
+
+/// The `.ps1` names in a source text: each word of letters, digits, `-`, `_` and `.` that ends in `.ps1` after a
+/// name (a sentence's full stop left out).
+fn script_names(src: &str) -> Vec<String> {
+    src.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .map(|word| word.trim_end_matches('.'))
+        .filter(|word| {
+            word.strip_suffix(".ps1")
+                .is_some_and(|stem| !stem.is_empty())
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The file names of every `.ps1` and `.psm1` file under `dir`.
+fn script_files(dir: &std::path::Path, out: &mut Vec<String>) {
+    for entry in std::fs::read_dir(dir).expect("scripts folder") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            script_files(&path, out);
+        } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            out.push(name.to_owned());
+        }
+    }
+}
+
+/// BC-2400 (SG6D-F04): every script a text of a shipped crate names exists: D1 named the staged
+/// prepare-bios-update.ps1, which was never written and which DEC-148 dropped from V1.
+#[test]
+fn every_script_a_shipped_text_names_exists() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates folder");
+    let mut scripts = Vec::new();
+    script_files(&crates.join("..").join("scripts"), &mut scripts);
+    assert!(
+        scripts.iter().any(|s| s == "fix-path-acl.ps1"),
+        "{scripts:?}"
+    );
+    assert_eq!(
+        script_names("run fix-path-acl.ps1, then `a_b.ps1`; .ps1 alone"),
+        ["fix-path-acl.ps1", "a_b.ps1"]
+    );
+    let mut checked = 0usize;
+    for name in [
+        "perfy",
+        "perfy-analyze",
+        "perfy-collector",
+        "perfy-collect",
+        "perfy-agent",
+        "perfy-broker",
+        "perfy-store",
+        "perfy-model",
+    ] {
+        let mut stack = vec![crates.join(name).join("src")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("source folder") {
+                let path = entry.expect("entry").path();
+                let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if path.is_dir() {
+                    stack.push(path);
+                } else if file.ends_with(".rs") && !file.ends_with("_tests.rs") {
+                    let src = std::fs::read_to_string(&path).expect("source");
+                    for script in script_names(&src) {
+                        checked = checked.saturating_add(1);
+                        assert!(
+                            scripts.contains(&script),
+                            "{} names {script}, which is not in scripts/",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 0, "the scan found the scripts the sources name");
+}
+
+#[test]
+fn d1_is_ok_for_a_current_bios_and_microcode() {
+    let s = bios("2026-09-03", "0x0B404032");
+    let item = d1(Inv(Some(&s)), &pinned(), today());
+    assert_eq!(item.state, State::Ok);
+}
+
+#[test]
+fn d1_without_facts_has_insufficient_evidence_but_states_the_bios_age() {
+    let s = bios("2025-02-14", "0x0B404027");
+    let item = d1(Inv(Some(&s)), &PlatformFacts::none(), today());
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert!(
+        item.evidence
+            .iter()
+            .any(|e| e.value == "656 days on 2026-10-04")
+    );
+}
+
+/// The built-in BIOS and microcode facts are as of 2026-10-03; `today()` is 2026-10-04.
+fn days_after_as_of(days: i64) -> Date {
+    Date::new(2026, 10, 3).expect("valid").add_days(days)
+}
+
+fn has_evidence(item: &Item, text: &str) -> bool {
+    item.evidence.iter().any(|e| e.value.contains(text))
+}
+
+#[test]
+fn d1_uses_a_121_day_old_fact_to_confirm_an_outdated_bios() {
+    let s = bios("2025-02-14", "0x0B404032");
+    let item = d1(Inv(Some(&s)), &pinned(), days_after_as_of(121));
+    assert_eq!(item.state, State::Advised);
+}
+
+#[test]
+fn d1_states_an_old_bios_fact_as_a_lower_bound() {
+    let s = bios("2025-02-14", "0x0B404032");
+    let item = d1(Inv(Some(&s)), &pinned(), days_after_as_of(121));
+    assert!(has_evidence(
+        &item,
+        "at least 1.A93 dated 2026-09-03 existed on 2026-10-03; a newer one may exist"
+    ));
+}
+
+#[test]
+fn d1_uses_a_fact_of_any_age_to_confirm_an_outdated_bios() {
+    let s = bios("2025-02-14", "0x0B404032");
+    let item = d1(Inv(Some(&s)), &pinned(), days_after_as_of(3650));
+    assert_eq!(item.state, State::Advised);
+}
+
+#[test]
+fn d1_cannot_confirm_a_current_bios_from_a_fact_older_than_120_days() {
+    let s = bios("2026-09-03", "0x0B404032");
+    let item = d1(Inv(Some(&s)), &pinned(), days_after_as_of(121));
+    assert_eq!(
+        (item.state, item.summary.as_str()),
+        (
+            State::InsufficientEvidence,
+            "The BIOS is at least as new as the release known on 2026-10-03, but that fact is older than 120 \
+              days: Perfy cannot confirm it is current."
+        )
+    );
+}
+
+#[test]
+fn d1_names_the_age_of_a_fact_too_old_to_confirm_a_current_bios() {
+    let s = bios("2026-09-03", "0x0B404032");
+    let item = d1(Inv(Some(&s)), &pinned(), days_after_as_of(121));
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m.contains("at most 120 days old (the facts file's is 121 days old)"))
+    );
+}
+
+#[test]
+fn d1_confirms_a_current_bios_from_a_fact_exactly_120_days_old() {
+    let s = bios("2026-09-03", "0x0B404032");
+    let item = d1(Inv(Some(&s)), &pinned(), days_after_as_of(120));
+    assert_eq!(item.state, State::Ok);
+}
+
+#[test]
+fn d1_states_a_fresh_fact_as_current_as_of_its_date() {
+    let s = bios("2026-09-03", "0x0B404032");
+    let item = d1(Inv(Some(&s)), &pinned(), today());
+    assert!(has_evidence(
+        &item,
+        "1.A93 dated 2026-09-03, current as of 2026-10-03"
+    ));
+}
+
+#[test]
+fn d1_uses_an_old_microcode_fact_to_confirm_microcode_below_the_fix() {
+    let s = bios("2026-09-03", "0x0B404027");
+    let item = d1(Inv(Some(&s)), &pinned(), days_after_as_of(400));
+    assert_eq!(
+        (item.state, item.severity),
+        (State::Advised, Severity::Warning)
+    );
+}
+
+#[test]
+fn d1_does_not_call_microcode_current_from_a_microcode_fact_older_than_120_days() {
+    let s = bios("2026-09-03", "0x0B404032");
+    let item = d1(Inv(Some(&s)), &pinned(), days_after_as_of(121));
+    assert!(item.notes.iter().any(|n| n
+        == "The microcode includes the AMD-SB-7033 (EntrySign) fix, but the microcode fact is 121 days old: \
+             a later advisory may need a newer revision."));
+}
+
+#[test]
+fn d1_matches_the_users_board_in_the_board_facts_database() {
+    let s = snap(&[
+        ("bios.version", "1.A50"),
+        ("bios.date", "2025-02-14"),
+        ("board.manufacturer", "Micro-Star International Co., Ltd."),
+        ("board.product", "MPG X870E CARBON WIFI (MS-7E49)"),
+    ]);
+    let item = d1(Inv(Some(&s)), &PlatformFacts::builtin(), today());
+    assert_eq!(item.state, State::Advised);
+    assert!(
+        item.evidence.iter().any(|e| e.source
+            == Source::Fact("BIOS release known for this board".to_owned())
+            && e.value.contains("official MSI ")),
+        "{:#?}",
+        item.evidence
+    );
+}
+
+#[test]
+fn d1_has_no_fact_for_an_unknown_board() {
+    let s = snap(&[
+        ("bios.version", "0401"),
+        ("bios.date", "2025-02-14"),
+        ("board.manufacturer", "ASUSTeK COMPUTER INC."),
+        ("board.product", "PRIME X999-NOT A BOARD"),
+    ]);
+    let item = d1(Inv(Some(&s)), &PlatformFacts::builtin(), today());
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m.contains("no fact for this board")),
+        "{:?}",
+        item.missing
+    );
+}
+
+#[test]
+fn d1_never_calls_the_listed_release_outdated_when_its_listed_date_is_later_than_the_build_date() {
+    // ASUS lists the release date; SMBIOS reports the earlier build date of the same release.
+    let s = snap(&[
+        ("bios.version", "1.A93"),
+        ("bios.date", "2026-08-20"),
+        ("board.product", "MPG X870E CARBON WIFI (MS-7E49)"),
+    ]);
+    let item = d1(Inv(Some(&s)), &pinned(), today());
+    assert_eq!(item.state, State::Ok);
+}
+
+#[test]
+fn d1_reads_an_nzxt_p_version_as_the_listed_release_and_names_the_unverified_product() {
+    // NZXT lists 3.90 and dates it later than the build date; the firmware reports P3.90. The board product is
+    // the model name, not verified in SMBIOS: a caveat, Medium confidence.
+    let mut facts = PlatformFacts::builtin();
+    facts.bios = vec![
+        Fact::new(
+            BiosRelease {
+                vendor: BoardVendor::Nzxt,
+                board: "N7 B550".to_owned(),
+                version: "3.90".to_owned(),
+                date: Date::new(2025, 9, 9).expect("valid"),
+            },
+            Date::new(2026, 10, 3).expect("valid"),
+            "test source",
+            Some(crate::advice::boards::UNVERIFIED),
+        )
+        .valid_for(CURRENT_DAYS),
+    ];
+    let s = snap(&[
+        ("bios.version", "P3.90"),
+        ("bios.date", "2025-08-28"),
+        ("board.manufacturer", "NZXT"),
+        ("board.product", "N7 B550"),
+    ]);
+    let item = d1(Inv(Some(&s)), &facts, today());
+    assert_eq!(item.state, State::Ok);
+    assert!(has_evidence(
+        &item,
+        "bios.version shows the listed release 3.90"
+    ));
+    assert!(has_evidence(&item, crate::advice::boards::UNVERIFIED));
+    assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
+}
+
+#[test]
+fn d1_without_inventory_names_the_missing_keys() {
+    let item = d1(Inv(None), &pinned(), today());
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert_eq!(
+        item.missing,
+        [
+            "inventory bios.date",
+            "inventory board.product",
+            "inventory cpu.microcode"
+        ]
+    );
+}
+
+// --- D2 ---
+
+fn dimms(part: &str, configured: &str, count: usize) -> Snapshot {
+    let mut pairs: Vec<(String, String)> = vec![(
+        "cpu.name".to_owned(),
+        "AMD Ryzen 9 9950X3D 16-Core Processor".to_owned(),
+    )];
+    for i in 0..count {
+        pairs.push((format!("memory.{i}.part_number"), part.to_owned()));
+        pairs.push((format!("memory.{i}.size"), "32 GiB".to_owned()));
+        pairs.push((format!("memory.{i}.speed"), "4800 MT/s".to_owned()));
+        pairs.push((
+            format!("memory.{i}.configured_speed"),
+            configured.to_owned(),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    snap(&refs)
+}
+
+#[test]
+fn d2_advises_expo_when_memory_runs_below_its_rating() {
+    let s = dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 2);
+    let item = d2(
+        Inv(Some(&s)),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    );
+    assert_eq!(item.state, State::Advised);
+    assert!(item.actions.first().is_some_and(|a| a.contains("EXPO")));
+    assert_eq!(
+        item.ceiling
+            .as_deref()
+            .map(|c| c.contains("76.8 GB/s") && c.contains("96.0 GB/s")),
+        Some(true)
+    );
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.contains("above the CPU's official 5600 MT/s"))
+    );
+}
+
+/// A 30-day window whose peak was read 10 days ago; the last day peaked at the same value.
+fn soc(peak_volts: f64) -> SocVoltageSummary {
+    SocVoltageSummary {
+        from: Timestamp::from_secs(NOW - 30 * 86_400),
+        to: Timestamp::from_secs(NOW),
+        seconds: 2_000_000,
+        peak_volts,
+        peak_at: Timestamp::from_secs(NOW - 10 * 86_400),
+        recent_peak_volts: Some(peak_volts),
+    }
+}
+
+/// [`soc`] with the peak of the last day given (`None`: no sample in the last day).
+fn soc_recently(peak_volts: f64, recent: Option<f64>) -> SocVoltageSummary {
+    SocVoltageSummary {
+        recent_peak_volts: recent,
+        ..soc(peak_volts)
+    }
+}
+
+/// BC-591: the D2 card says what was measured, or that nothing is recorded yet; never "not available yet".
+#[test]
+fn d2_tells_the_measured_soc_voltage_peak_or_that_none_is_recorded() {
+    let s = dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 2);
+    let note = |soc: Option<&SocVoltageSummary>| {
+        d2(
+            Inv(Some(&s)),
+            &PlatformFacts::builtin(),
+            today(),
+            &with_soc(soc),
+        )
+        .notes
+        .into_iter()
+        .find(|n| n.contains("SoC voltage"))
+        .expect("a SoC voltage note")
+    };
+    assert_eq!(
+        note(Some(&soc(1.03))),
+        "SoC voltage peak 1.03 V over 30 days, below the 1.30 V limit."
+    );
+    assert_eq!(
+        note(Some(&soc(1.30))),
+        "SoC voltage peak 1.30 V over 30 days, at the 1.30 V limit."
+    );
+    assert!(note(Some(&soc(1.35))).contains("above the 1.30 V limit"));
+    assert_eq!(
+        note(None),
+        "SoC voltage not recorded yet (Ryzen Master SDK)."
+    );
+}
+
+#[test]
+fn the_soc_alert_is_a_warning_only_above_the_limit() {
+    assert!(soc_alert(None).is_none());
+    assert!(soc_alert(Some(&soc(1.30))).is_none());
+    assert!(soc_alert(Some(&soc(1.2999999999))).is_none());
+    let item = soc_alert(Some(&soc(1.31))).expect("an alert");
+    assert_eq!(item.state, State::Alert);
+    assert_eq!(item.severity, Severity::Warning);
+    assert_eq!(item.name(), "D2 SoC voltage");
+    assert!(item.summary.contains("1.31 V on 2026-"), "{}", item.summary);
+    assert!(item.summary.contains("(highest over 30 days)"));
+}
+
+/// BC-590: a peak that the last day shows back within the limit is information, not a standing Warning; with no
+/// sample in the last day the current state is unknown and the Warning stays.
+#[test]
+fn a_soc_peak_that_is_back_within_the_limit_is_information() {
+    let item = soc_alert(Some(&soc_recently(1.35, Some(1.10)))).expect("an item");
+    assert_eq!(item.state, State::Ok);
+    assert_eq!(item.severity, Severity::Info);
+    assert!(item.actions.is_empty());
+    assert!(
+        item.summary
+            .contains("the last 24 h stayed at or below 1.30 V (peak 1.10 V)"),
+        "{}",
+        item.summary
+    );
+    assert_eq!(
+        soc_alert(Some(&soc_recently(1.35, Some(1.33))))
+            .expect("an alert")
+            .state,
+        State::Alert
+    );
+    let unknown = soc_alert(Some(&soc_recently(1.35, None))).expect("an alert");
+    assert_eq!(unknown.state, State::Alert);
+    let s = dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 2);
+    let note = d2(
+        Inv(Some(&s)),
+        &PlatformFacts::builtin(),
+        today(),
+        &with_soc(Some(&soc_recently(1.35, Some(1.10)))),
+    )
+    .notes
+    .into_iter()
+    .find(|n| n.contains("SoC voltage"))
+    .expect("a SoC voltage note");
+    assert!(note.contains("above the 1.30 V limit;"), "{note}");
+    assert!(note.contains("(peak 1.10 V)"), "{note}");
+}
+
+/// Section 15: a summary that cannot be a reading is no data, never an alert or a number in a note.
+#[test]
+fn an_absurd_soc_summary_is_taken_as_no_data() {
+    for v in [f64::NAN, f64::INFINITY, -1.5, 0.0, 1.0e9] {
+        assert!(soc_alert(Some(&soc(v))).is_none(), "{v}");
+        let s = dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 2);
+        let item = d2(
+            Inv(Some(&s)),
+            &PlatformFacts::builtin(),
+            today(),
+            &with_soc(Some(&soc(v))),
+        );
+        assert!(
+            item.notes
+                .iter()
+                .any(|n| n == "SoC voltage not recorded yet (Ryzen Master SDK)."),
+            "{v}"
+        );
+    }
+    // A finite recent peak is read; a NaN one counts as unknown.
+    let nan_recent = soc_alert(Some(&soc_recently(1.35, Some(f64::NAN)))).expect("an alert");
+    assert_eq!(nan_recent.state, State::Alert);
+}
+
+#[test]
+fn d2_is_ok_at_the_rated_speed() {
+    let s = dimms("F5-6000J3040G32GX2-FX5", "6000 MT/s", 2);
+    let item = d2(
+        Inv(Some(&s)),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    );
+    assert_eq!(item.state, State::Ok);
+}
+
+#[test]
+fn d2_never_guesses_an_unknown_part() {
+    let s = dimms("ACME-DDR5-FAST", "4800 MT/s", 2);
+    let item = d2(
+        Inv(Some(&s)),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    );
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert!(item.missing.iter().any(|m| m.contains("decoder tables")));
+}
+
+#[test]
+fn d2_refuses_a_decode_that_contradicts_the_module_size() {
+    // 2 x 16 GB kit number on modules SMBIOS reports as 32 GiB.
+    let s = dimms("CMK32GX5M2B6000Z30", "4800 MT/s", 2);
+    let item = d2(
+        Inv(Some(&s)),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    );
+    assert_eq!(item.state, State::InsufficientEvidence);
+}
+
+#[test]
+fn d2_with_four_dimms_is_ok_at_the_official_two_per_channel_speed() {
+    let s = dimms("F5-6000J3040G32GX2-FX5", "3600 MT/s", 4);
+    let item = d2(
+        Inv(Some(&s)),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    );
+    assert_eq!(item.state, State::Ok);
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.contains("does not advise the modules' rated 6000 MT/s"))
+    );
+}
+
+#[test]
+fn d2_with_four_dimms_below_the_official_speed_targets_that_speed() {
+    let s = dimms("F5-6000J3040G32GX2-FX5", "3200 MT/s", 4);
+    let item = d2(
+        Inv(Some(&s)),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    );
+    assert_eq!(item.state, State::Advised);
+    assert!(
+        item.actions
+            .first()
+            .is_some_and(|a| a.starts_with("Set the memory speed to 3600 MT/s"))
+    );
+}
+
+#[test]
+fn d2_with_four_dimms_needs_the_official_speed_fact() {
+    let s = dimms("F5-6000J3040G32GX2-FX5", "3600 MT/s", 4);
+    let item = d2(
+        Inv(Some(&s)),
+        &PlatformFacts::none(),
+        today(),
+        &Telemetry::default(),
+    );
+    assert_eq!(item.state, State::InsufficientEvidence);
+}
+
+// --- D3 ---
+
+fn gpus(dgpu_bar: &str, dgpu_state: &str) -> Snapshot {
+    snap(&[
+        ("gpu.count", "2"),
+        ("gpu.0.device", "1002:13C0"),
+        ("gpu.0.vram", "2021.8 MiB"),
+        ("gpu.0.bar_max", "256 MiB"),
+        ("gpu.0.resizable_bar", "off"),
+        ("gpu.1.device", "1002:7550"),
+        ("gpu.1.vram", "16188.5 MiB"),
+        ("gpu.1.bar_max", dgpu_bar),
+        ("gpu.1.resizable_bar", dgpu_state),
+    ])
+}
+
+#[test]
+fn d3_is_ok_when_the_discrete_bar_maps_the_vram_and_ignores_the_integrated_gpu() {
+    let s = gpus("16 GiB", "on");
+    let item = d3(Inv(Some(&s)), &[]);
+    assert_eq!(item.state, State::Ok);
+    assert!(!keys(&item).contains(&"gpu.0.resizable_bar"));
+}
+
+#[test]
+fn d3_advises_re_size_bar_for_a_256_mib_discrete_bar() {
+    let s = gpus("256 MiB", "off");
+    let item = d3(Inv(Some(&s)), &[]);
+    assert_eq!(item.state, State::Advised);
+    assert!(keys(&item).contains(&"gpu.1.resizable_bar"));
+}
+
+#[test]
+fn d3_treats_an_unknown_state_with_a_256_mib_bar_as_off() {
+    let s = gpus("256 MiB", "unknown");
+    assert_eq!(d3(Inv(Some(&s)), &[]).state, State::Advised);
+}
+
+#[test]
+fn d3_uses_the_explicit_kind_when_the_inventory_has_it() {
+    let s = snap(&[
+        ("gpu.0.kind", "integrated"),
+        ("gpu.0.bar_max", "256 MiB"),
+        ("gpu.0.resizable_bar", "off"),
+        ("gpu.0.vram", "8 GiB"),
+    ]);
+    let item = d3(Inv(Some(&s)), &[]);
+    assert_eq!(item.state, State::NotApplicable);
+    assert_eq!(item.confidence, Some(ConfidenceClass::High));
+}
+
+#[test]
+fn d3_without_a_large_adapter_finds_no_discrete_gpu() {
+    let s = snap(&[
+        ("gpu.0.vram", "512 MiB"),
+        ("gpu.0.bar_max", "256 MiB"),
+        ("gpu.0.resizable_bar", "off"),
+    ]);
+    assert_eq!(d3(Inv(Some(&s)), &[]).state, State::NotApplicable);
+}
+
+/// Telemetry with only a SoC voltage summary.
+fn with_soc(soc: Option<&SocVoltageSummary>) -> Telemetry {
+    Telemetry {
+        soc_voltage: soc.cloned(),
+        ..Telemetry::default()
+    }
+}
+
+// --- D4 ---
+
+fn memory(commit_peak: u64, high_seconds: u64, pressure_seconds: u64) -> Telemetry {
+    Telemetry {
+        memory: Some(MemorySummary {
+            from: Timestamp::from_secs(NOW - 7 * 86_400),
+            to: Timestamp::from_secs(NOW),
+            seconds: 7 * 86_400,
+            ram_bytes: 66_090_000_000,
+            commit_peak_bytes: commit_peak,
+            commit_limit_at_peak_bytes: 82_250_000_000,
+            commit_high_seconds: high_seconds,
+            peak_days: 1,
+            peak_holder: None,
+            stress: None,
+            available_min_bytes: Some(18_900_000_000),
+            physical_pressure_seconds: pressure_seconds,
+            pagefile_usage_peak: Some(0.03),
+        }),
+        ..Telemetry::default()
+    }
+}
+
+fn pagefile(mode: &str, config: &str) -> Snapshot {
+    snap(&[
+        ("pagefile.mode", mode),
+        ("pagefile.config", config),
+        ("wsl.config", "absent"),
+    ])
+}
+
+#[test]
+fn d4_advises_a_fixed_pagefile_sized_from_the_commit_peak() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let item = d4(Inv(Some(&s)), &memory(81_940_000_000, 3_600, 0));
+    assert_eq!(item.state, State::Advised);
+    // 1.25 x (81.94 - 66.09) GB = 19.81 GB = 18.45 GiB, rounded up to 19 GiB (LUI-61: GiB first, then the MiB
+    // value of the Windows dialog with grouped digits).
+    assert!(
+        item.actions.iter().any(|a| a
+            .contains("at least 19 GiB (19\u{202F}456 MiB) and a maximum of at least 38 GiB (38\u{202F}912 MiB)")),
+        "{:?}",
+        item.actions
+    );
+    assert!(
+        item.summary
+            .contains("(peak 76.3 GiB with 61.6 GiB of RAM)"),
+        "{}",
+        item.summary
+    );
+    assert!(item.actions.iter().any(|a| a.contains(".wslconfig")));
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n == "No RAM purchase for commit pressure alone.")
+    );
+}
+
+/// H1-15 (BC-1013): without an available-memory sample D4 says it was not measured, never "commit-only pressure".
+#[test]
+fn d4_without_available_memory_does_not_claim_commit_only_pressure() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let mut t = memory(81_940_000_000, 3_600, 0);
+    if let Some(m) = t.memory.as_mut() {
+        m.available_min_bytes = None;
+    }
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(item.state, State::Advised);
+    assert!(
+        item.summary.contains("was not measured"),
+        "{}",
+        item.summary
+    );
+    assert!(
+        !item.summary.contains("stayed available"),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.notes.iter().all(|n| !n.contains("No RAM purchase")),
+        "{:?}",
+        item.notes
+    );
+}
+
+/// H1-22, H1-07 (BC-1011): D4 names WSL and local language models only for a user who runs them, as a condition when
+/// the labels were not read, and advises no lower WSL cap while the VM already runs at its cap.
+#[test]
+fn d4_names_wsl_and_local_models_only_when_they_ran() {
+    use crate::advice::inputs::WorkloadUse;
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let with = |u: Option<WorkloadUse>| {
+        let mut t = memory(81_940_000_000, 3_600, 0);
+        t.workload_use = u;
+        d4(Inv(Some(&s)), &t)
+    };
+    let none = with(Some(WorkloadUse::default()));
+    assert_eq!(
+        none.actions.len(),
+        1,
+        "the pagefile only: {:?}",
+        none.actions
+    );
+    let unknown = with(None);
+    assert!(
+        unknown
+            .actions
+            .iter()
+            .any(|a| a.starts_with("If you use WSL2, cap"))
+            && unknown
+                .actions
+                .iter()
+                .any(|a| a.starts_with("If you run local language models, unload")),
+        "{:?}",
+        unknown.actions
+    );
+    let ran = with(Some(WorkloadUse {
+        ai_seconds: 600,
+        vm_seconds: 600,
+        vm_at_cap_seconds: 0,
+    }));
+    assert!(
+        ran.actions
+            .iter()
+            .any(|a| a.starts_with("WSL2 ran in the window"))
+            && ran
+                .actions
+                .iter()
+                .any(|a| a.starts_with("Local language models ran in the window")),
+        "{:?}",
+        ran.actions
+    );
+    let at_cap = with(Some(WorkloadUse {
+        ai_seconds: 0,
+        vm_seconds: 600,
+        vm_at_cap_seconds: 120,
+    }));
+    assert!(
+        at_cap.actions.iter().all(|a| !a.contains(".wslconfig")),
+        "{:?}",
+        at_cap.actions
+    );
+    assert!(
+        at_cap
+            .notes
+            .iter()
+            .any(|n| n.contains("no lower cap is advised")),
+        "{:?}",
+        at_cap.notes
+    );
+}
+
+/// H1-08 (BC-1013): the 14-day watch is promised only while Perfy reads the System log; otherwise the step names the
+/// events to look for in Event Viewer.
+#[test]
+fn d2_promises_the_stability_watch_only_when_the_system_log_is_read() {
+    let s = dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 2);
+    let last = |t: &Telemetry| {
+        d2(Inv(Some(&s)), &PlatformFacts::builtin(), today(), t)
+            .actions
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let unread = last(&Telemetry::default());
+    assert!(
+        unread.starts_with("Perfy cannot read the System log yet")
+            && unread.contains("WHEA-Logger"),
+        "{unread}"
+    );
+    let read = last(&Telemetry {
+        system_log: Some(Vec::new()),
+        ..Telemetry::default()
+    });
+    assert!(
+        read.starts_with("Perfy then watches the System log"),
+        "{read}"
+    );
+}
+
+#[test]
+fn d4_keeps_a_large_enough_custom_pagefile() {
+    let s = pagefile("custom", "C:\\pagefile.sys 20480 40960");
+    let item = d4(Inv(Some(&s)), &memory(81_940_000_000, 3_600, 0));
+    assert!(!item.actions.iter().any(|a| a.contains("fixed pagefile")));
+}
+
+#[test]
+fn d4_is_ok_without_sustained_commit_pressure() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let item = d4(Inv(Some(&s)), &memory(40_000_000_000, 30, 0));
+    assert_eq!(item.state, State::Ok);
+}
+
+#[test]
+fn d4_needs_memory_telemetry() {
+    let item = d4(Inv(None), &Telemetry::default());
+    assert_eq!(item.state, State::InsufficientEvidence);
+}
+
+#[test]
+fn d4_with_physical_pressure_defers_ram_to_the_mem_rule() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let item = d4(Inv(Some(&s)), &memory(81_940_000_000, 3_600, 600));
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.contains("Physical memory pressure item"))
+    );
+}
+
+const GIB_B: u64 = 1 << 30;
+
+fn gib(v: f64) -> u64 {
+    (v * GIB_B as f64) as u64
+}
+
+fn memory_with(change: impl FnOnce(&mut MemorySummary)) -> Telemetry {
+    let mut t = memory(81_940_000_000, 3_600, 0);
+    if let Some(m) = t.memory.as_mut() {
+        change(m);
+    }
+    t
+}
+
+fn holder(image: &str, gib: u64) -> CommitHolder {
+    CommitHolder {
+        image: image.to_owned(),
+        bytes: gib.saturating_mul(GIB_B),
+    }
+}
+
+/// DEC-142: a stress-test run committed 249.5 GiB on one day with 61.6 GiB of RAM; the other days stayed near 40 GiB.
+/// The collector leaves the stress-tool seconds out, so the typical peak is 40 GiB.
+#[test]
+fn d4_advises_nothing_when_only_a_stress_tool_pressed_commit() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let t = memory_with(|m| {
+        m.commit_peak_bytes = 40 * GIB_B;
+        m.commit_high_seconds = 0;
+        m.peak_days = 5;
+        m.stress = Some(StressCommit {
+            commit_bytes: gib(249.5),
+            high_seconds: 900,
+            tool: holder("occt.exe", 190),
+        });
+    });
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(item.state, State::Ok);
+    assert!(item.actions.is_empty(), "{:?}", item.actions);
+    assert!(
+        item.summary.contains("while occt.exe held 190.0 GiB")
+            && item
+                .summary
+                .contains("a stress test; no pagefile change advised"),
+        "{}",
+        item.summary
+    );
+}
+
+#[test]
+fn d4_sizes_recurring_pressure_from_the_typical_peak_and_stays_within_the_ram() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    // 100 GB of commit on the second-highest day, 66.09 GB of RAM: 1.25 x 33.91 GB = 39.5 GiB, rounded to 40.
+    let t = memory_with(|m| {
+        m.commit_peak_bytes = 100_000_000_000;
+        m.commit_limit_at_peak_bytes = 105_000_000_000;
+        m.peak_days = 4;
+    });
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(item.state, State::Advised);
+    let action = item.actions.first().expect("the pagefile action");
+    // The maximum is capped at the 61 whole GiB of RAM instead of 2 x 40 GiB.
+    assert!(
+        action.contains("at least 40 GiB (40\u{202F}960 MiB) and a maximum of at least 61 GiB (62\u{202F}464 MiB)"),
+        "{action}"
+    );
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.contains("second-highest of 4 daily peaks")),
+        "{:?}",
+        item.notes
+    );
+    assert!(
+        item.evidence.iter().any(|e| e
+            .value
+            .contains("typical peak (second-highest of 4 daily peaks)")),
+        "{:?}",
+        item.evidence
+    );
+}
+
+#[test]
+fn d4_names_the_holder_and_advises_no_pagefile_above_the_cap() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let t = memory_with(|m| {
+        m.commit_peak_bytes = gib(249.5);
+        m.commit_limit_at_peak_bytes = m.commit_peak_bytes + GIB_B;
+        m.peak_days = 1;
+        m.peak_holder = Some(holder("occt.exe", 190));
+    });
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(item.state, State::Ok);
+    assert!(item.actions.is_empty(), "{:?}", item.actions);
+    assert!(
+        item.summary.starts_with("Commit reached 249.5 GiB while occt.exe held 190.0 GiB: a stress test or a leak; no pagefile change advised."),
+        "{}",
+        item.summary
+    );
+}
+
+#[test]
+fn d4_without_a_holder_still_advises_no_pagefile_above_the_cap() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let t = memory_with(|m| m.commit_peak_bytes = gib(249.5));
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(item.state, State::Ok);
+    assert!(item.actions.is_empty());
+    assert!(
+        item.summary.contains("no pagefile change advised"),
+        "{}",
+        item.summary
+    );
+}
+
+#[test]
+fn d4_does_not_fire_on_pressure_that_one_day_only_shows() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    // 5400 s at 90 % on the highest day, but the typical (second-highest) peak is 40 GB of 82.25 GB.
+    let t = memory_with(|m| {
+        m.commit_peak_bytes = 40_000_000_000;
+        m.peak_days = 3;
+    });
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(item.state, State::Ok);
+    assert!(item.summary.contains("does not recur"), "{}", item.summary);
+}
+
+#[test]
+fn d4_renders_absurd_values_without_a_panic() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    for ram in [0, 1, u64::MAX] {
+        for peak in [0, 1, u64::MAX, u64::MAX / 2] {
+            for limit in [0, u64::MAX] {
+                let t = memory_with(|m| {
+                    m.ram_bytes = ram;
+                    m.commit_peak_bytes = peak;
+                    m.commit_limit_at_peak_bytes = limit;
+                    m.commit_high_seconds = u64::MAX;
+                    m.peak_days = u32::MAX;
+                    m.stress = Some(StressCommit {
+                        commit_bytes: u64::MAX,
+                        high_seconds: u64::MAX,
+                        tool: holder("occt.exe", 0),
+                    });
+                });
+                let item = d4(Inv(Some(&s)), &t);
+                assert!(!item.summary.is_empty());
+            }
+        }
+    }
+    let t = memory_with(|m| m.ram_bytes = 0);
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(item.state, State::Ok, "zero RAM: no size can be advised");
+}
+
+// --- D5 ---
+
+fn x3d(cpu: &str, plan: &str, service: &str, game_mode: &str) -> Snapshot {
+    snap(&[
+        ("cpu.name", cpu),
+        ("power.plan", plan),
+        ("x3d.service", service),
+        ("x3d.driver", "1.0.0.12"),
+        ("game_mode", game_mode),
+    ])
+}
+
+#[test]
+fn d5_is_ok_for_the_documented_configuration() {
+    let s = x3d(
+        "AMD Ryzen 9 9950X3D 16-Core Processor",
+        "Balanced",
+        "running",
+        "on",
+    );
+    assert_eq!(
+        d5(Inv(Some(&s)), &[], Timestamp::from_secs(NOW)).state,
+        State::Ok
+    );
+}
+
+#[test]
+fn d5_lists_each_wrong_setting() {
+    let s = x3d(
+        "AMD Ryzen 9 9950X3D 16-Core Processor",
+        "High performance",
+        "stopped",
+        "on",
+    );
+    let item = d5(Inv(Some(&s)), &[], Timestamp::from_secs(NOW));
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(item.actions.len(), 2);
+}
+
+/// LUI-45: a stopped service whose start type is already Automatic only needs to be started.
+#[test]
+fn d5_words_the_service_action_from_its_start_type() {
+    let with_start = |start: &str| {
+        let s = snap(&[
+            ("cpu.name", "AMD Ryzen 9 9950X3D 16-Core Processor"),
+            ("game_mode", "on"),
+            ("power.plan", "Balanced"),
+            ("x3d.driver", "1.0.0.12"),
+            ("x3d.service", "stopped"),
+            ("x3d.service_start", start),
+        ]);
+        d5(Inv(Some(&s)), &[], Timestamp::from_secs(NOW)).actions
+    };
+    assert_eq!(
+        with_start("automatic"),
+        ["Start the amd3dvcacheSvc service (its start type is already Automatic)."]
+    );
+    assert_eq!(
+        with_start("manual"),
+        ["Start the amd3dvcacheSvc service and set it to Automatic."]
+    );
+}
+
+#[test]
+fn d5_does_not_apply_to_single_ccd_or_non_x3d_processors() {
+    for cpu in [
+        "AMD Ryzen 7 9800X3D 8-Core Processor",
+        "AMD Ryzen 9 9950X 16-Core Processor",
+    ] {
+        let s = x3d(cpu, "Balanced", "stopped", "off");
+        assert_eq!(
+            d5(Inv(Some(&s)), &[], Timestamp::from_secs(NOW)).state,
+            State::NotApplicable,
+            "{cpu}"
+        );
+    }
+}
+
+// --- D6 ---
+
+fn hdd(first: u64, last: u64) -> Telemetry {
+    Telemetry {
+        disks: vec![
+            DiskSummary {
+                model: "WDC WD60EZAZ-00SF3B0".to_owned(),
+                protocol: DiskProtocol::Ata,
+                crc_errors: Some(CounterSpan {
+                    first,
+                    first_at: Timestamp::from_secs(NOW - 3 * 86_400),
+                    last,
+                    last_at: Timestamp::from_secs(NOW),
+                }),
+            },
+            DiskSummary {
+                model: "WD_BLACK SN850X 2000GB".to_owned(),
+                protocol: DiskProtocol::Nvme,
+                crc_errors: None,
+            },
+        ],
+        ..Telemetry::default()
+    }
+}
+
+#[test]
+fn d6_watches_an_smr_disk_with_a_stable_crc_count() {
+    let item = d6(&hdd(746, 746), &PlatformFacts::builtin(), today());
+    assert_eq!(item.state, State::Watching { until: None });
+    assert!(item.summary.contains("SMR"));
+    assert!(item.summary.contains("historical"));
+}
+
+#[test]
+fn d6_advises_the_cable_when_the_crc_count_rises() {
+    let item = d6(&hdd(746, 751), &PlatformFacts::builtin(), today());
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(item.severity, Severity::Warning);
+}
+
+#[test]
+fn d6_does_not_call_a_drive_smr_without_a_fact() {
+    let item = d6(&hdd(0, 0), &PlatformFacts::none(), today());
+    assert_eq!(item.state, State::Ok);
+    assert!(item.notes.iter().any(|n| n.contains("SMR unknown")));
+}
+
+#[test]
+fn d6_uses_only_valid_smr_facts() {
+    let mut facts = PlatformFacts::none();
+    facts.smr.push(Fact::new(
+        SmrDrive {
+            model: "WD80EAAZ".to_owned(),
+            rated_tb_per_year: None,
+        },
+        today().add_days(-200),
+        "Western Digital manual",
+        None,
+    ));
+    let item = d6(&hdd(0, 0), &facts, today());
+    assert_eq!(item.state, State::Ok);
+}
+
+// --- D7 ---
+
+fn wifi(degraded: u32, wan: u32) -> Telemetry {
+    Telemetry {
+        network: Some(NetworkSummary {
+            from: Timestamp::from_secs(NOW - 86_400),
+            to: Timestamp::from_secs(NOW),
+            primary: LinkKind::WiFi,
+            wifi_rssi_median_dbm: Some(-58),
+            wifi_degraded_episodes: Some(degraded),
+            wan_bound_episodes: Some(wan),
+        }),
+        ..Telemetry::default()
+    }
+}
+
+#[test]
+fn d7_gives_no_advice_from_the_link_type_alone() {
+    assert_eq!(d7(&wifi(0, 0)).state, State::Ok);
+    assert_eq!(d7(&wifi(2, 0)).state, State::Ok);
+}
+
+#[test]
+fn d7_advises_a_wired_link_after_degraded_episodes() {
+    let item = d7(&wifi(3, 0));
+    assert_eq!(item.state, State::Advised);
+}
+
+#[test]
+fn d7_never_advises_ethernet_for_an_internet_limit() {
+    let item = d7(&wifi(0, 5));
+    assert_eq!(item.state, State::Ok);
+    assert!(item.summary.contains("from the Internet connection"));
+}
+
+// --- D8 ---
+
+fn path(acls: &[&str]) -> Snapshot {
+    let mut pairs = vec![("path.entries".to_owned(), acls.len().to_string())];
+    for (i, acl) in acls.iter().enumerate() {
+        pairs.push((format!("path.{i:03}.dir"), format!("C:\\Dir{i}")));
+        pairs.push((format!("path.{i:03}.acl"), (*acl).to_owned()));
+    }
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    snap(&refs)
+}
+
+#[test]
+fn d8_advises_fixing_a_folder_writable_by_authenticated_users() {
+    let s = path(&[
+        "admin-only",
+        "writable by non-admins: Authenticated Users (0x001301BF)",
+    ]);
+    let item = d8(Inv(Some(&s)));
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(item.severity, Severity::Warning);
+    assert!(keys(&item).contains(&"path.001.acl"));
+}
+
+#[test]
+fn d8_treats_service_sid_writers_as_information() {
+    for acl in [
+        "writable by service accounts only: S-1-5-80-1-2-3-4-5",
+        "writable by non-admins: S-1-5-80-1-2-3-4-5 (0x001F01FF)",
+    ] {
+        let s = path(&["admin-only", acl]);
+        let item = d8(Inv(Some(&s)));
+        assert_eq!(item.state, State::Ok, "{acl}");
+        assert!(
+            item.notes
+                .iter()
+                .any(|n| n.contains("service accounts only"))
+        );
+    }
+}
+
+/// One missing PATH folder `dir` whose nearest existing parent is `parent` with `parent_acl` (absent keys
+/// when `None`, as in snapshots before M7a.13), after an admin-only one.
+fn missing_folder(dir: &str, parent: Option<(&str, &str)>) -> Snapshot {
+    let mut pairs = vec![
+        ("path.entries", "2"),
+        ("path.000.dir", "C:\\WINDOWS\\system32"),
+        ("path.000.acl", "admin-only"),
+        ("path.001.dir", dir),
+        ("path.001.acl", "missing"),
+    ];
+    if let Some((p, acl)) = parent {
+        pairs.push(("path.001.parent", p));
+        pairs.push(("path.001.parent_acl", acl));
+    }
+    snap(&pairs)
+}
+
+#[test]
+fn d8_warns_about_a_missing_folder_a_non_administrator_can_create() {
+    // Nested: C:\Tools does not exist either; its parent C:\ lets Authenticated Users create folders.
+    let s = missing_folder(
+        "C:\\Tools\\bin",
+        Some((
+            "C:\\",
+            "creatable by non-admins: Authenticated Users (0x00000004)",
+        )),
+    );
+    let item = d8(Inv(Some(&s)));
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(item.severity, Severity::Warning);
+    assert_eq!(item.confidence, Some(ConfidenceClass::High));
+    assert_eq!(
+        item.summary,
+        "1 machine PATH folder does not exist and a non-administrator can create it, so any user can plant \
+         DLLs that a SYSTEM or service process may load."
+    );
+    assert!(
+        item.actions.first().is_some_and(
+            |a| a.contains("C:\\Tools\\bin (in C:\\: Authenticated Users (0x00000004))")
+        )
+    );
+    assert!(keys(&item).contains(&"path.001.parent_acl"));
+}
+
+#[test]
+fn d8_gives_information_for_a_missing_folder_only_administrators_can_create() {
+    let s = missing_folder(
+        "C:\\Program Files\\Vendor\\bin",
+        Some(("C:\\Program Files", "admin-only")),
+    );
+    let item = d8(Inv(Some(&s)));
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(item.severity, Severity::Info);
+    assert_eq!(item.confidence, Some(ConfidenceClass::High));
+    assert_eq!(
+        item.summary,
+        "1 machine PATH folder does not exist; only administrators can create it."
+    );
+    assert!(keys(&item).contains(&"path.001.parent"));
+}
+
+#[test]
+fn d8_does_not_check_a_missing_folder_whose_parent_acl_is_unreadable() {
+    let s = missing_folder(
+        "C:\\Locked\\bin",
+        Some(("C:\\Locked", "unreadable: access denied")),
+    );
+    let item = d8(Inv(Some(&s)));
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(item.severity, Severity::Info);
+    assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
+    assert!(item.summary.contains("was not checked"));
+    assert!(item.notes.iter().any(|n| n.contains(
+        "Not checked: whether a non-administrator can create C:\\Locked\\bin: the ACL of its nearest existing \
+         parent could not be read (access denied)."
+    )));
+}
+
+#[test]
+fn d8_does_not_check_missing_folders_without_a_parent_or_from_older_snapshots() {
+    for (parent, why) in [
+        (
+            Some(("", "no existing parent folder")),
+            "no parent folder exists",
+        ),
+        (None, "the ACL of its parent folder is not in the inventory"),
+    ] {
+        let s = match parent {
+            Some((_, acl)) => snap(&[
+                ("path.entries", "1"),
+                ("path.001.dir", "Q:\\bin"),
+                ("path.001.acl", "missing"),
+                ("path.001.parent_acl", acl),
+            ]),
+            None => missing_folder("Q:\\bin", None),
+        };
+        let item = d8(Inv(Some(&s)));
+        assert_eq!(item.severity, Severity::Info, "{why}");
+        assert!(item.notes.iter().any(|n| n.contains(why)), "{why}");
+    }
+}
+
+#[test]
+fn d8_treats_a_parent_only_services_can_create_in_as_information() {
+    let s = missing_folder(
+        "C:\\ProgramData\\Vendor\\bin",
+        Some((
+            "C:\\ProgramData\\Vendor",
+            "creatable by service accounts only: S-1-5-80-1-2-3-4-5",
+        )),
+    );
+    let item = d8(Inv(Some(&s)));
+    assert_eq!(item.severity, Severity::Info);
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.contains("can be created only by administrators and service accounts"))
+    );
+}
+
+#[test]
+fn parent_acl_texts_are_parsed_and_unknown_ones_are_not_checked() {
+    assert_eq!(parent_verdict("admin-only"), ParentVerdict::AdminOnly);
+    assert_eq!(
+        parent_verdict("creatable by non-admins: Users (0x00000004)"),
+        ParentVerdict::Creatable("Users (0x00000004)".to_owned())
+    );
+    assert!(matches!(
+        parent_verdict("writable by non-admins: Users"),
+        ParentVerdict::NotChecked(_)
+    ));
+}
+
+#[test]
+fn d8_cannot_conclude_on_unreadable_folders() {
+    let s = path(&["admin-only", "unreadable: access denied"]);
+    assert_eq!(d8(Inv(Some(&s))).state, State::InsufficientEvidence);
+}
+
+#[test]
+fn indices_are_numeric_and_unique() {
+    let s = snap(&[
+        ("gpu.10.vram", "1 GiB"),
+        ("gpu.2.vram", "1 GiB"),
+        ("gpu.2.bar_max", "1 GiB"),
+        ("gpu.count", "2"),
+        ("gpu.x.vram", "1 GiB"),
+    ]);
+    assert_eq!(Inv(Some(&s)).indices("gpu"), ["2", "10"]);
+}
+
+/// BC-48: the latest change is chosen by its time, not by its position in the input.
+#[test]
+fn d3_cites_the_latest_bar_change_whatever_the_input_order() {
+    let s = gpus("16 GiB", "on");
+    let change = |secs: i64, old: &str, new: &str| ChangeEvent {
+        at: Timestamp::from_secs(secs),
+        key: "gpu.1.resizable_bar".to_owned(),
+        old: Some(old.to_owned()),
+        new: Some(new.to_owned()),
+    };
+    let newest = change(NOW - 86_400, "off", "on");
+    let older = change(NOW - 10 * 86_400, "on", "off");
+    for changes in [[newest.clone(), older.clone()], [older, newest]] {
+        let item = d3(Inv(Some(&s)), &changes);
+        let cited: Vec<&Source> = item
+            .evidence
+            .iter()
+            .map(|e| &e.source)
+            .filter(|s| matches!(s, Source::Change { .. }))
+            .collect();
+        assert_eq!(
+            cited,
+            [&Source::Change {
+                key: "gpu.1.resizable_bar".to_owned(),
+                at: Timestamp::from_secs(NOW - 86_400)
+            }]
+        );
+    }
+}
+
+#[test]
+fn d7_without_stored_episodes_cannot_judge_a_wifi_link() {
+    let mut t = wifi(0, 0);
+    if let Some(n) = t.network.as_mut() {
+        n.wifi_degraded_episodes = None;
+        n.wan_bound_episodes = None;
+    }
+    let item = d7(&t);
+    assert_eq!(item.state, State::InsufficientEvidence);
+    assert!(item.evidence.iter().any(|e| e.value == "median -58 dBm"));
+}
+
+/// BC-74: PATH entries the collector never opens are listed as not checked (Info), with the action to
+/// remove network folders.
+#[test]
+fn d8_lists_network_path_entries_as_not_checked() {
+    let s = snap(&[
+        ("path.entries", "3"),
+        ("path.000.dir", "C:\\WINDOWS\\system32"),
+        ("path.000.acl", "admin-only"),
+        ("path.001.dir", "\\\\127.0.0.1\\c$\\Tools"),
+        ("path.001.acl", "network path: not checked"),
+        ("path.002.dir", "bin"),
+        ("path.002.acl", "relative path: not checked"),
+    ]);
+    let item = d8(Inv(Some(&s)));
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(item.severity, Severity::Info);
+    assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
+    assert_eq!(
+        item.summary,
+        "1 machine PATH folder is on the network and was not checked; 1 machine PATH entry is not an absolute \
+         drive path and was not checked."
+    );
+    assert!(item.actions.iter().any(|a| a.starts_with(
+        "Remove the network folders from the machine PATH (\\\\127.0.0.1\\c$\\Tools): whoever controls the share"
+    )));
+    assert!(item.actions.iter().any(|a| a.contains("(bin)")));
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.contains("a network path, which Perfy never opens"))
+    );
+}
+
+#[test]
+fn d8_keeps_a_writable_folder_a_warning_next_to_a_network_entry() {
+    let s = path(&[
+        "writable by non-admins: Authenticated Users (0x001301BF)",
+        "network path: not checked",
+    ]);
+    let item = d8(Inv(Some(&s)));
+    assert_eq!(item.severity, Severity::Warning);
+    assert!(
+        item.actions
+            .iter()
+            .any(|a| a.starts_with("Remove the network folders"))
+    );
+}
+
+#[test]
+fn d8_ok_names_service_only_folders_in_its_summary() {
+    let s = path(&[
+        "admin-only",
+        "writable by service accounts only: S-1-5-80-1-2-3-4-5",
+    ]);
+    let item = d8(Inv(Some(&s)));
+    assert_eq!(item.state, State::Ok);
+    assert_eq!(
+        item.summary,
+        "No machine PATH folder is writable by a non-administrator user; 1 is writable by service accounts only."
+    );
+    let s = path(&["admin-only"]);
+    assert_eq!(
+        d8(Inv(Some(&s))).summary,
+        "Every machine PATH folder is writable by administrators only."
+    );
+}
