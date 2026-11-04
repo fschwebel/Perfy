@@ -356,6 +356,7 @@ fn process(
         session: Some(1),
         gpu: None,
         in_run: false,
+        run_render: false,
     }
 }
 
@@ -399,6 +400,16 @@ fn processes(tick: Timestamp) -> ProcessSection {
 
 /// One hour at 1 s while the placeholder game runs, with the vendor-source fixture overlaid.
 pub fn live_hour() -> Trace {
+    live_hour_with(false)
+}
+
+/// [`live_hour`] with the collector's own cost and a relabel after a classifier upgrade paused by the game
+/// (RELABEL-PROGRESS, DEC-170): 62 % of the stored data done, about 40 min of running time left.
+pub fn live_hour_relabel() -> Trace {
+    live_hour_with(true)
+}
+
+fn live_hour_with(relabel: bool) -> Trace {
     let start = Timestamp::from_secs(END_S - i64::from(LIVE_S));
     let mut b = ScenarioBuilder::new(
         "ui_gallery_desktop",
@@ -410,6 +421,25 @@ pub fn live_hour() -> Trace {
     b.group(FAST, 1_000_000)
         .unwrap_or_else(|e| panic!("group: {e:?}"));
     desktop(&mut b, FAST, Pattern::Live, false);
+    if relabel {
+        let sys = EntityKey::system();
+        for (metric, value) in [
+            ("self.cpu.time", 0.0121),
+            ("self.mem.private", 31.0 * 1024.0 * 1024.0),
+            ("self.relabel.busy", 0.0021),
+            ("self.relabel.done", 1_607_040.0),
+            ("self.relabel.pending", 984_960.0),
+            ("self.relabel.pause", 1.0),
+            ("self.relabel.time_left", 2_400.0),
+        ] {
+            b.series(
+                FAST,
+                desc_from(metric, &sys, "collector"),
+                Signal::constant(value),
+            )
+            .unwrap_or_else(|e| panic!("synthetic series: {e:?}"));
+        }
+    }
     let mut base = b.build().unwrap_or_else(|e| panic!("build: {e:?}"));
     // Process rows every 5 s (the UI shows the latest).
     base.processes = base

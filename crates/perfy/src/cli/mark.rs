@@ -63,6 +63,7 @@ pub fn main(args: &[String]) -> ExitCode {
             label: args.label.clone(),
             run: None,
             root: None,
+            workload: None,
         }),
     ) {
         Ok(Reply::Ack) => {

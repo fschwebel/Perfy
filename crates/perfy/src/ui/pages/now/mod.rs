@@ -29,7 +29,7 @@ pub use cards::{
     TOP_ROWS, UNIDENTIFIED_INPUTS, absence_reason, amount_label, count_growth, cpu_percent,
     gone_name, gone_text, health_tone, is_idle, lifetime_count, logical_processors, machine_share,
     other_count, processes_unsupported, ranked, reason_phrase, ring_hover, ring_names, ring_span,
-    ring_span_heading, ring_span_start, ring_span_words,
+    ring_span_heading, ring_span_start, ring_span_words, ring_text,
 };
 pub use cpu_card::{CCD_MAX, CCD_TEMP_TOOLTIP, PACKAGE_POWER, TCTL_NOTE, clock_text, tctl_text};
 pub use power_tile::{
@@ -145,7 +145,8 @@ impl Fit {
 fn shown(model: &Model, domain: Domain) -> bool {
     match domain {
         Domain::Process => !processes_unsupported(model),
-        Domain::Session | Domain::Other => false,
+        // LAP-D2: no Now card for the power source and the battery yet (Measurements only).
+        Domain::Session | Domain::Other | Domain::Power => false,
         // H2-16: the cooler is drawn when it has values or something to say; a PC without an NZXT Kraken has neither.
         Domain::Cooling => cards::has_content(model, domain),
         d => EXPECTED.iter().any(|e| e.domain == d) || !model.by_domain(d).is_empty(),
@@ -206,9 +207,12 @@ fn pause_row(ui: &mut egui::Ui, app: &mut App) {
 
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     ui.heading("Now");
-    // Not connected and nothing received: the shell's banner says why; no line here would be true (UIR-18).
+    // Not connected and nothing received: one line, in the wording of every page (LE-28); the shell's banner says why.
     if app.model.latest_tick.is_none() && !app.model.is_connected() {
         app.now_pause = None;
+        if let Some(text) = crate::ui::app::not_connected_text(&app.model.connection, "Now") {
+            widgets::named_value(ui, "Now status", &text, false);
+        }
         return;
     }
     if app.model.latest_tick.is_none() {
@@ -226,6 +230,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     no_agent_banner(ui, app);
     // DEC-151: one dismissible line while a component is supported only in part, linking to its card.
     crate::ui::pages::support::now_line(ui, app);
+    // DEC-166: one notice per source that Perfy's safety check switched off.
+    crate::ui::off::now_notices(ui, app);
     let held = app.now_pause.as_ref();
     let (model, profile) = (held.map_or(&app.model, |p| &*p.model), &app.profile);
     ui.add_space(8.0);
@@ -300,10 +306,15 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
 /// Time without a sample after which the empty state says so (UIR-18).
 pub const NO_SAMPLE_AFTER_US: i64 = 10_000_000;
 
+/// The text while connected without a sample and the service busy (a request timed out, LE-24): the values are not
+/// missing, they wait for the service.
+pub const BUSY_WAITING: &str = "The service is busy; the values follow once it answers.";
+
 /// The text while connected without a sample: "Waiting for the first sample (normally within 2 s)" for the first
-/// 10 s, then "No sample after 10 s".
-pub fn waiting_text(waited_us: Option<i64>) -> &'static str {
+/// 10 s, then "No sample after 10 s"; [`BUSY_WAITING`] while the service is busy.
+pub fn waiting_text(waited_us: Option<i64>, busy: bool) -> &'static str {
     match waited_us {
+        _ if busy => BUSY_WAITING,
         Some(w) if w > NO_SAMPLE_AFTER_US => {
             "No sample after 10 s: the service is connected but sends no values"
         }
@@ -317,9 +328,11 @@ fn waiting_for_samples(ui: &mut egui::Ui, app: &mut App) {
         (Some(at), Some(now)) => Some(now.micros_since(at)),
         _ => None,
     };
-    let text = waiting_text(waited);
+    let busy = app.model.busy.is_some();
+    let text = waiting_text(waited, busy);
     widgets::named_value(ui, "Now status", text, false);
-    if waited.is_some_and(|w| w > NO_SAMPLE_AFTER_US)
+    if !busy
+        && waited.is_some_and(|w| w > NO_SAMPLE_AFTER_US)
         && ui.button("Open Sensors & coverage").clicked()
     {
         app.page = crate::ui::app::Page::Sensors;

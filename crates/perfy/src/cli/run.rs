@@ -1,6 +1,6 @@
-//! `perfy run --label <label> [--pipe <name>] -- <command> [<argument>...]` (advisor.md §7): a start mark, the
-//! command, then a stop mark carrying its wall time, exit code and the CPU time of its process tree, for
-//! repeatable build and LLM benchmarks (Compare filters on the label).
+//! `perfy run [--workload render] --label <label> [--pipe <name>] -- <command> [<argument>...]` (advisor.md §7): a
+//! start mark, the command, then a stop mark carrying its wall time, exit code and the CPU time of its process tree,
+//! for repeatable build, render and LLM benchmarks (Compare filters on the label).
 //!
 //! - The CPU time comes from a job object that `perfy` enters before it starts the command
 //!   (`perfy_win::accounting`): every process of the tree is counted, also those that exit early. `perfy`'s
@@ -13,9 +13,13 @@
 //! - Both marks carry the root of the command's process tree (DEC-99 item 4): `perfy` itself (PID and
 //!   CreateTime), whose descendants are the command's processes, so the collector can tag the tree BUILD. A
 //!   collector that does not know marks with a root (M7b) refuses them; the mark is then sent again without it.
+//! - `--workload render` (DEC-172) makes the start mark name RENDER for the tree instead (a mark of code 5); the
+//!   option takes no other value, and without it the tree is BUILD. The retry without a root drops it too.
 
 use super::{endpoint, request, usage};
-use perfy_wire::ui::{Mark, MarkAction, MarkLabel, Reply, Request, RunResult, RunRoot};
+use perfy_wire::ui::{
+    Mark, MarkAction, MarkLabel, Reply, Request, RunResult, RunRoot, RunWorkload,
+};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -24,14 +28,18 @@ use std::time::Instant;
 pub struct RunArgs {
     pub label: MarkLabel,
     pub pipe: Option<String>,
+    /// `--workload render`; `None`: BUILD.
+    pub workload: Option<RunWorkload>,
     pub command: String,
     pub arguments: Vec<String>,
 }
 
-/// Parses `--label <label> [--pipe <name>] -- <command> [<argument>...]`.
+/// Parses `[--workload render] --label <label> [--pipe <name>] -- <command> [<argument>...]` (the options in any
+/// order, each once).
 pub fn parse(args: &[String]) -> Result<RunArgs, String> {
     let mut label = None;
     let mut pipe = None;
+    let mut workload = None;
     let mut it = args.iter();
     loop {
         match it.next().map(String::as_str) {
@@ -41,6 +49,18 @@ pub fn parse(args: &[String]) -> Result<RunArgs, String> {
             }
             Some("--pipe") if pipe.is_none() => {
                 pipe = Some(it.next().ok_or("--pipe needs a pipe name")?.clone());
+            }
+            Some("--workload") if workload.is_none() => {
+                workload = match it.next().map(String::as_str) {
+                    Some("render") => Some(RunWorkload::Render),
+                    Some(other) => {
+                        return Err(format!(
+                            "unknown workload {:?} (--workload takes render; without it the run is a build)",
+                            perfy_model::sanitize::text(other, 64)
+                        ));
+                    }
+                    None => return Err("--workload needs a workload (render)".to_owned()),
+                };
             }
             Some("--") => break,
             Some(other) => {
@@ -55,6 +75,7 @@ pub fn parse(args: &[String]) -> Result<RunArgs, String> {
     Ok(RunArgs {
         label: label.ok_or("--label is required")?,
         pipe,
+        workload,
         command,
         arguments: it.cloned().collect(),
     })
@@ -67,14 +88,24 @@ fn send_once(endpoint: &crate::ui::source::pipe::Endpoint, mark: Mark) -> Result
     }
 }
 
-/// Sends a mark; a mark with a root that fails is sent again without the root (a collector of M7b).
+/// Sends a mark; a mark with a root that fails is sent again without the root and the workload (a collector of M7b),
+/// which is said on standard error.
 fn send(endpoint: &crate::ui::source::pipe::Endpoint, mark: Mark) -> Result<(), String> {
     let retry = mark.root.is_some().then(|| Mark {
         root: None,
+        workload: None,
         ..mark.clone()
     });
     match (send_once(endpoint, mark), retry) {
-        (Err(_), Some(plain)) => send_once(endpoint, plain),
+        (Err(e), Some(plain)) => {
+            let sent = send_once(endpoint, plain);
+            if sent.is_ok() {
+                eprintln!(
+                    "perfy run: the mark was stored without the process tree ({e}), so the tree is not tagged"
+                );
+            }
+            sent
+        }
         (result, _) => result,
     }
 }
@@ -112,6 +143,8 @@ pub fn main(args: &[String]) -> ExitCode {
             label: args.label.clone(),
             run: None,
             root,
+            // A workload belongs to a start mark with a root (`Mark`): without a root the run is not tagged.
+            workload: root.and(args.workload),
         },
     );
     if let Err(e) = &started {
@@ -158,6 +191,7 @@ pub fn main(args: &[String]) -> ExitCode {
                 cpu_us,
             }),
             root,
+            workload: None,
         },
     );
     let marks = match (&started, &stopped) {
@@ -200,6 +234,40 @@ mod tests {
             "-- cmd",
             "--label a;b -- cmd",
             "cmd --label x",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+    /// DEC-172 (Q4): `--workload render` names RENDER, before or after the label; without it the run is a build,
+    /// and any other value, a missing value or a second `--workload` is refused.
+    #[test]
+    fn the_workload_option_takes_render_only() {
+        let a = parse(&args(
+            "--workload render --label clip -- ffmpeg -i in.mkv out.mp4",
+        ))
+        .expect("valid");
+        assert_eq!(a.workload, Some(RunWorkload::Render));
+        assert_eq!(a.command, "ffmpeg");
+        let a = parse(&args(
+            "--label clip --workload render -- blender -b scene.blend",
+        ))
+        .expect("valid");
+        assert_eq!(a.workload, Some(RunWorkload::Render));
+        assert_eq!(
+            parse(&args("--label b -- cargo build"))
+                .expect("valid")
+                .workload,
+            None
+        );
+        let a =
+            parse(&args("--label b -- tool --workload game")).expect("an argument of the command");
+        assert_eq!((a.workload, a.arguments.len()), (None, 2));
+        for bad in [
+            "--workload build --label b -- cargo build",
+            "--workload game --label b -- x",
+            "--workload Render --label b -- x",
+            "--label b --workload",
+            "--workload render --workload render --label b -- x",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }

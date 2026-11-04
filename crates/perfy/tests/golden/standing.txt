@@ -1,0 +1,24 @@
+ 1 NotPresent: NotHere, Weak
+ 2 NotSupported: NotHere, Weak
+ 3 NeedsElevation: Fault, Failure
+ 4 NeedsUserSession: NotHere, Weak
+ 5 NoUserLoggedOn: NotHere, Weak
+ 6 NoAgentInSession: NotHere, Weak
+ 7 VendorRuntimeMissing: NotHere, Weak
+ 8 VersionNotAllowListed: Fault, Failure
+ 9 SignatureInvalid: Fault, Failure
+10 HashNotAllowListed: Fault, Failure
+11 UnsafeDirectoryAcl: Fault, Failure
+12 DriverNotRunning: Fault, Failure
+13 UnexpectedSideEffect: Off, Weak
+14 BrokerNotRunning: Fault, Failure
+15 DisabledByConfig: Off, Weak
+16 BuiltWithoutFeature: NotHere, Weak
+17 OsBuildNotAllowed: Fault, Failure
+18 Hung: Passing, Attention
+19 Panicked: Passing, Attention
+20 CrashLoop: Fault, Failure
+21 Contended: Passing, Attention
+22 Transient: Passing, Attention
+23 ExposedToNonAdmins: Fault, Failure
+24 PartRestarting: Passing, Attention

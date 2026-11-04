@@ -5,6 +5,8 @@
 //! seeded generator of `common::hostile`; a page that panics is caught by the guard, so these tests read the guard's
 //! record (`App::page_fault`) instead of waiting for a crash.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -20,7 +22,7 @@ use perfy::ui::source::trace::TraceSource;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The pages the window builds, in side-bar order.
-const PAGES: [Page; 9] = [
+const PAGES: [Page; 10] = [
     Page::Now,
     Page::History,
     Page::Timeline,
@@ -29,6 +31,7 @@ const PAGES: [Page; 9] = [
     Page::Components,
     Page::Advice,
     Page::Sensors,
+    Page::Learn,
     Page::Settings,
 ];
 
@@ -198,12 +201,23 @@ fn failed_pages(h: &mut Harness<'static, App>, width: f32, buttons: usize) -> Ve
 }
 
 fn hostile_case(rng: &mut perfy_testkit::Rng, case: u64, buttons: usize) -> Result<(), String> {
-    let mut trace = hostile::trace(rng, fixture_trace());
+    // LAP-06: on a laptop the battery and power-mode series join the others, as hostile as they are.
+    let base = if rng.chance(0.4) {
+        perfy::ui::fixture::laptop_overlay(fixture_trace()).expect("the laptop overlay")
+    } else {
+        fixture_trace()
+    };
+    let at = last_tick(&base);
+    let mut trace = hostile::trace(rng, base);
     if rng.chance(0.1) {
         trace.frames.clear();
         trace.processes.clear();
     }
     let mut source = TraceSource::new(trace).with_status(hostile::status(rng));
+    // LAP-06: an inventory with battery facts whose values and count are not what a collector writes.
+    if rng.chance(0.6) {
+        source = source.with_inventory(hostile::inventory(rng, at));
+    }
     if rng.chance(0.7) {
         source = source
             .with_timeline(hostile::timeline(rng))

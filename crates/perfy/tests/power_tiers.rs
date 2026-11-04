@@ -8,6 +8,8 @@
 //! The answers are built from the store as the collector's `QuerySeriesCoverage` handler builds them (the collector is
 //! a binary, not a library): the store's columns with their mean, sample count and the series period.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy::ui::format::FormatProfile;
 use perfy::ui::power::{self, Answer, Card, Derived, Grid, Sources};
 use perfy::ui::source::{ColumnMeans, query_means_in_parts};
@@ -104,6 +106,7 @@ fn fixture(label: &str, t0: i64) -> Fixture {
     let s = Sources {
         cpu: vec![ppt],
         cpu_load: Some(busy),
+        intel: false,
         cards: vec![Card {
             entity: gpu.as_str().to_owned(),
             name: "Card".to_owned(),

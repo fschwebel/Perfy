@@ -5,6 +5,8 @@
 //! store keeps per-second medians only, so the trace repeats a 20 s pattern with those percentiles instead of
 //! replaying the recorded hour.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::traces::{

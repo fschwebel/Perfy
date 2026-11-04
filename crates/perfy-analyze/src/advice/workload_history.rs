@@ -1,8 +1,9 @@
 //! History on the telemetry items (ADV-H, ui.md 3.7): the data and period each item rests on, the share trend over
-//! the stored days, and the peak dedicated VRAM per main process. Pure functions over what the collector read; the
-//! store is not touched here.
+//! the stored days, and the peak dedicated VRAM (the graphics card's by the GAME sessions' main process, the AI
+//! process's own for the AI sessions). Pure functions over what the collector read; the store is not touched here.
 //!
-//! - Data period (every item): the workload's hours, sessions and days with data, with the first and last day.
+//! - Data period (every item): the workload's hours, its sessions and the days they ran on, with the first and last
+//!   day (LE-27: the days and the range are the sessions', the labelled days only without a stored session).
 //! - Trend (items whose condition is a share of the workload's seconds): the condition's share over the first half
 //!   and over the second half of the workload's days with data, with their dates; rising or falling from
 //!   [`TREND_STEP`] points, else steady. Nothing is said below [`TREND_MIN_DAYS`] days or [`TREND_MIN_HALF_SECONDS`]
@@ -10,16 +11,19 @@
 //! - Headroom trend (`GAME.display`, D25, DEC-135): the median of the per-day median headroom H over the CAPPED
 //!   seconds, over the first and the second half of the days with a value, with the same day, seconds and step
 //!   thresholds as the share trend.
-//! - VRAM peaks (`GAME.vram`, `AI.vram`): the highest dedicated VRAM of the discrete GPU during the sessions whose
-//!   main process (the image with the largest CPU share) was a given image. This line reads the adapter (the
-//!   per-process series size the purchases, `WorkloadTelemetry::game_vram` and `ai_placement`), and Perfy stores no
-//!   model name: the main process stands for a game or an inference runtime.
+//! - VRAM peaks (`GAME.vram`, `AI.vram`): for GAME, the highest dedicated VRAM of the discrete GPU during the
+//!   sessions whose main process (the image with the largest CPU share) was a given image; this line reads the
+//!   adapter, every program's memory on it, and says so (LE-08: it read as that program's own). For AI, the
+//!   collector files each session under its inference process (the `gpu.proc.*` holder that counts for AI) with
+//!   that process's own highest local memory (LE-08), and the line says it is the process's own memory. The
+//!   per-process series size the purchases (`WorkloadTelemetry::game_vram` and `ai_placement`), and Perfy stores no
+//!   model name: the image stands for a game or an inference runtime.
 
 use super::date::Date;
 use super::workload_rules::{
-    DayAggregate, HeadroomDay, Media, ResourceRef, RuleKey, TelemetryItem,
+    DayAggregate, HeadroomDay, Media, ResourceRef, RuleKey, SessionSummary, TelemetryItem,
 };
-use super::{Evidence, plural, words};
+use super::{Evidence, Source, plural, words};
 use crate::label::{State, Tag};
 use crate::score::ResourceKind;
 use crate::workload::Workload;
@@ -41,8 +45,9 @@ const IMAGE_MAX: usize = 64;
 
 const GIB: f64 = (1u64 << 30) as f64;
 
-/// The highest dedicated VRAM of the discrete GPU over the sessions of one workload whose main process was
-/// `image`.
+/// The highest dedicated VRAM over the sessions of one workload filed under `image`: for AI, the sessions' AI process
+/// and its own local memory (the collector's AI placement read, LE-08); for the other workloads, the sessions' main
+/// process and the discrete GPU's memory, with every program's.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VramPeak {
     pub workload: Workload,
@@ -155,6 +160,12 @@ fn condition(rule: RuleKey) -> Option<(Cond, &'static str)> {
         RuleKey::AiMemBw => (Cond::On(ResourceKind::MemBw), "memory bandwidth limit"),
         RuleKey::AiVram => (Cond::On(ResourceKind::Vram), "graphics memory full"),
         RuleKey::GameEcores => (Cond::Tag(Tag::EcoreMisplaced), "game on the E-cores"),
+        RuleKey::GameGpuPower | RuleKey::VrGpuPower => {
+            (Cond::Tag(Tag::Power), "graphics card at its power limit")
+        }
+        RuleKey::RenderCpu => (Cond::Dominant(ResourceKind::CpuAll), "all-core limit"),
+        RuleKey::RenderGpu => (Cond::Dominant(ResourceKind::Gpu), "GPU limit"),
+        RuleKey::RenderVram => (Cond::On(ResourceKind::Vram), "graphics memory full"),
         _ => return None,
     })
 }
@@ -214,23 +225,69 @@ fn days_with_data(days: &[DayAggregate], w: Workload) -> Vec<(Date, u64, Vec<&Da
         .collect()
 }
 
-/// "16 h of gaming in 4 sessions on 4 days, 2026-09-27 to 2026-10-04"; `None` without data.
+/// Days one session is counted on at most [P]: a session whose times are absurd (years apart) does not make the
+/// period's loop long.
+const SESSION_DAYS_MAX: i64 = 31;
+
+/// The UTC days the sessions ran on: each session's days from its start to its end (the end excluded, so a session
+/// that ends at midnight does not count the next day).
+pub fn session_days(sessions: &[&SessionSummary]) -> BTreeSet<Date> {
+    let mut out = BTreeSet::new();
+    for s in sessions {
+        let last = Date::of(
+            s.end
+                .checked_add_micros(-1)
+                .filter(|e| *e >= s.start)
+                .unwrap_or(s.start),
+        );
+        let mut d = Date::of(s.start);
+        for _ in 0..SESSION_DAYS_MAX {
+            out.insert(d);
+            if d >= last {
+                break;
+            }
+            d = d.add_days(1);
+        }
+    }
+    out
+}
+
+/// "2026-09-27 to 2026-10-04"; one day is named once ("2026-10-16", LE-27).
+fn range_text(first: Date, last: Date) -> String {
+    if first == last {
+        first.to_string()
+    } else {
+        format!("{first} to {last}")
+    }
+}
+
+/// "16 h of gaming in 4 sessions on 4 days, 2026-09-27 to 2026-10-04", "47 min of local AI use in 14 sessions on 1
+/// day, 2026-10-16"; `None` without data. The days and their range are those of the workload's sessions (LE-27,
+/// BC-2641: the days with any labelled second counted stray seconds of days without a session, "14 sessions on 8
+/// days, 2026-10-06 to 2026-10-31" for 14 sessions of one day); without a stored session, the labelled days.
 pub fn data_period(
     days: &[DayAggregate],
     w: Workload,
-    sessions: usize,
+    sessions: &[&SessionSummary],
     seconds: u64,
 ) -> Option<Evidence> {
-    let rows = days_with_data(days, w);
-    let (first, last) = (rows.first()?.0, rows.last()?.0);
+    let dates: BTreeSet<Date> = if sessions.is_empty() {
+        days_with_data(days, w)
+            .into_iter()
+            .map(|(d, _, _)| d)
+            .collect()
+    } else {
+        session_days(sessions)
+    };
+    let range = range_text(*dates.first()?, *dates.last()?);
     Some(Evidence::telemetry(
         DATA_PERIOD,
         format!(
-            "{} of {} in {} on {}, {first} to {last}",
+            "{} of {} in {} on {}, {range}",
             words::duration(seconds),
             words::activity(w),
-            plural(sessions, "session", "sessions"),
-            plural(rows.len(), "day", "days"),
+            plural(sessions.len(), "session", "sessions"),
+            plural(dates.len(), "day", "days"),
         ),
     ))
 }
@@ -350,11 +407,30 @@ pub fn vram_peaks(history: &StoredHistory, w: Workload) -> Option<Evidence> {
         return None;
     }
     let more = peaks.len().saturating_sub(VRAM_IMAGES_SHOWN);
-    let mut text = format!("peak dedicated VRAM by main process: {}", shown.join("; "));
+    // LE-08: an AI peak is the inference process's own local memory (the collector's AI placement read of
+    // `gpu.proc.*`); any other peak is the card's, with every program's memory, by the sessions' busiest program.
+    let (series, mut text) = if w == Workload::Ai {
+        (
+            "gpu.proc.first.local",
+            format!(
+                "peak dedicated VRAM of the AI process during the sessions (its own memory): {}",
+                shown.join("; ")
+            ),
+        )
+    } else {
+        (
+            "gpu.vram.dedicated",
+            format!(
+                "peak dedicated VRAM of the graphics card (all programs) during the sessions, by their busiest \
+                 program: {}",
+                shown.join("; ")
+            ),
+        )
+    };
     if more > 0 {
         text.push_str(&format!("; {more} more"));
     }
-    Some(Evidence::telemetry("gpu.vram.dedicated", text))
+    Some(Evidence::telemetry(series, text))
 }
 
 /// Adds the history lines to the items of one workload.
@@ -363,7 +439,7 @@ pub fn annotate(
     w: Workload,
     days: &[DayAggregate],
     headroom_days: &[HeadroomDay],
-    sessions: usize,
+    sessions: &[&SessionSummary],
     seconds: u64,
     history: Option<&StoredHistory>,
 ) {
@@ -390,7 +466,26 @@ pub fn annotate(
     }
 }
 
-/// Adds the data period to the cross-workload items: every workload's hours over the window's days.
+/// The data period of a cross-workload item whose finding is a share of one workload's time (X.commit, X.memory):
+/// "47 min of local AI use on 1 day, 2026-10-16", over `dates`, the days its share is counted on; `None` without a
+/// day. [`annotate_cross`] adds the whole use after it, so the period line names the time the finding's share is of
+/// (LV-12, BC-2883).
+pub fn focus_period(w: Workload, seconds: u64, dates: &BTreeSet<Date>) -> Option<Evidence> {
+    let range = range_text(*dates.first()?, *dates.last()?);
+    Some(Evidence::telemetry(
+        DATA_PERIOD,
+        format!(
+            "{} of {} on {}, {range}",
+            words::duration(seconds),
+            words::activity(w),
+            plural(dates.len(), "day", "days"),
+        ),
+    ))
+}
+
+/// Adds the data period to the cross-workload items: every workload's hours over the window's days. An item that
+/// already has one ([`focus_period`]) keeps it, followed by the whole use: "47 min of local AI use on 1 day,
+/// 2026-10-16 (of 150 h of use on 19 days, 2026-10-04 to 2026-11-03)".
 pub fn annotate_cross(items: &mut [TelemetryItem], days: &[DayAggregate]) {
     let set: BTreeSet<Date> = days
         .iter()
@@ -404,13 +499,21 @@ pub fn annotate_cross(items: &mut [TelemetryItem], days: &[DayAggregate]) {
     let line = Evidence::telemetry(
         DATA_PERIOD,
         format!(
-            "{} of use on {}, {first} to {last}",
+            "{} of use on {}, {}",
             words::duration(seconds),
             plural(set.len(), "day", "days"),
+            range_text(*first, *last),
         ),
     );
     for item in items {
-        item.evidence.push(line.clone());
+        match item
+            .evidence
+            .iter_mut()
+            .find(|e| matches!(&e.source, Source::Telemetry(s) if s == DATA_PERIOD))
+        {
+            Some(own) => own.value = format!("{} (of {})", own.value, line.value),
+            None => item.evidence.push(line.clone()),
+        }
     }
 }
 

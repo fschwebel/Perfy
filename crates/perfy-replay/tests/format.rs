@@ -1,5 +1,7 @@
 //! Behaviour of the trace writer and reader: round trips, every rule of the format, caps and streaming.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod fixtures;
 
 use fixtures::*;

@@ -1,5 +1,6 @@
-//! Drives a [`DataSource`]: connects, sends the initial requests (Catalog, Status, Diagnostics, Inventory, the
-//! process top-N, Subscribe all), forwards live pushes, refreshes status every [`REFRESH`], answers the UI's
+//! Drives a [`DataSource`]: connects, subscribes to every live series, sends the initial requests (Catalog, Status,
+//! Diagnostics, Inventory, the process top-N; a time-out there keeps the pipe and the subscription, LE-24), forwards
+//! live pushes, refreshes status every [`REFRESH`], answers the UI's
 //! commands, and reconnects with exponential backoff (1 s to [`MAX_BACKOFF`]) after any connection failure. Of
 //! several queued Timeline or Explain commands only the newest is sent (UIR-40: one Explain in flight; a newer
 //! click replaces an older one that has not left yet).
@@ -397,19 +398,25 @@ impl<S: DataSource> Session<S> {
 
     fn open(&mut self, now: Duration, out: &mut Vec<Event>) {
         out.push(Event::Connecting);
-        let result = self.source.connect().and_then(|ack| {
+        // LE-24: the live pushes are asked for right after the Hello, before the status refresh. Under load the
+        // refresh can time out (its diagnostics read the stored totals), and the pipe it closed then brought no live
+        // value until a later round's refresh answered. Once subscribed the pipe is open: a refresh that times out
+        // makes the service busy and keeps the pipe and the subscription (BUSY-BANNER), as for a connected session.
+        let opened = self.source.connect().and_then(|ack| {
             out.push(Event::Connected {
                 ack,
                 description: self.source.describe(),
             });
             self.epoch = 0;
-            self.refresh(now, out)?;
-            self.source.subscribe(SeriesSelection::All)?;
-            Ok(())
+            self.source.subscribe(SeriesSelection::All)
         });
-        match result {
+        if let Err(e) = opened {
+            self.refresh_failed(now, e, out);
+            return;
+        }
+        self.connected = true;
+        match self.refresh(now, out) {
             Ok(()) => {
-                self.connected = true;
                 // Within a busy spell the backoff goes on doubling: a query that times out again is asked less often.
                 if self.busy_since.is_none() {
                     self.backoff = MIN_BACKOFF;
@@ -1275,7 +1282,8 @@ mod tests {
         error: SourceError,
         refusals: usize,
         closed: usize,
-        /// Set by the subscription that ends opening the pipe: refusals start after it.
+        /// Set by the process rows that end the first status refresh: refusals start after the pipe is open and
+        /// refreshed once.
         armed: bool,
     }
 
@@ -1322,7 +1330,6 @@ mod tests {
             self.refuse(|s| s.query_series(q))
         }
         fn subscribe(&mut self, s: SeriesSelection) -> Result<u64, SourceError> {
-            self.armed = true;
             self.inner.subscribe(s)
         }
         fn next_push(&mut self, t: Duration) -> Result<Option<(u64, Push)>, SourceError> {
@@ -1331,6 +1338,7 @@ mod tests {
         fn top_processes(
             &mut self,
         ) -> Result<Option<crate::ui::source::TopProcesses>, SourceError> {
+            self.armed = true;
             self.inner.top_processes()
         }
         fn advice(
@@ -1511,5 +1519,114 @@ mod tests {
             shown.is_some_and(|e| e.cause().contains("times in a row")),
             "the busy notice names the error"
         );
+    }
+
+    /// The committed trace whose `diagnostics` (part of the status refresh) time out `left` times: the stored totals
+    /// it reads are slow while the disk is at full load (LE-24).
+    struct SlowDiagnostics {
+        inner: TraceSource,
+        left: usize,
+        closed: usize,
+    }
+
+    impl DataSource for SlowDiagnostics {
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn connect(&mut self) -> Result<perfy_wire::ui::HelloAck, SourceError> {
+            self.inner.connect()
+        }
+        fn disconnect(&mut self) {
+            self.closed += 1;
+            self.inner.disconnect();
+        }
+        fn status(&mut self) -> Result<perfy_wire::ui::StatusReply, SourceError> {
+            self.inner.status()
+        }
+        fn diagnostics(&mut self) -> Result<perfy_wire::ui::DiagnosticsReply, SourceError> {
+            if self.left > 0 {
+                self.left -= 1;
+                return timeout();
+            }
+            self.inner.diagnostics()
+        }
+        fn catalog(&mut self, epoch: u64) -> Result<CatalogReply, SourceError> {
+            self.inner.catalog(epoch)
+        }
+        fn inventory(&mut self) -> Result<Option<perfy_wire::ui::InventorySnapshot>, SourceError> {
+            self.inner.inventory()
+        }
+        fn query_series(
+            &mut self,
+            q: &perfy_wire::ui::SeriesQuery,
+        ) -> Result<perfy_wire::ui::SeriesData, SourceError> {
+            self.inner.query_series(q)
+        }
+        fn subscribe(&mut self, s: SeriesSelection) -> Result<u64, SourceError> {
+            self.inner.subscribe(s)
+        }
+        fn next_push(&mut self, t: Duration) -> Result<Option<(u64, Push)>, SourceError> {
+            self.inner.next_push(t)
+        }
+        fn top_processes(
+            &mut self,
+        ) -> Result<Option<crate::ui::source::TopProcesses>, SourceError> {
+            self.inner.top_processes()
+        }
+        fn advice(
+            &mut self,
+            at: Option<Timestamp>,
+        ) -> Result<perfy_wire::advice::AdviceReply, SourceError> {
+            self.inner.advice(at)
+        }
+        fn compare(
+            &mut self,
+            r: &perfy_wire::advice::CompareRequest,
+        ) -> Result<perfy_wire::advice::CompareReply, SourceError> {
+            self.inner.compare(r)
+        }
+    }
+
+    /// LE-24: a status refresh that times out while the pipe opens keeps the pipe and the live subscription: the live
+    /// frames arrive with the busy notice in the first round, the pipe is not closed, and the refresh asked again on
+    /// the backoff ends the busy spell. The session subscribed only after the refresh, so a refresh that timed out
+    /// closed the pipe and no live value came until a later round's refresh answered.
+    #[test]
+    fn live_frames_flow_while_the_first_status_refresh_times_out() {
+        let mut session = Session::new(SlowDiagnostics {
+            inner: TraceSource::from_bytes(E2E).expect("reads"),
+            left: 1,
+            closed: 0,
+        });
+        let mut first = Vec::new();
+        session.pump(Duration::ZERO, Duration::ZERO, &mut first);
+        assert!(session.is_connected(), "{first:?}");
+        assert!(
+            first.iter().any(|e| matches!(e, Event::Busy { .. })),
+            "{first:?}"
+        );
+        assert!(
+            first.iter().any(|e| matches!(e, Event::Frame(_))),
+            "{first:?}"
+        );
+        assert!(
+            !first
+                .iter()
+                .any(|e| matches!(e, Event::Disconnected { .. })),
+            "{first:?}"
+        );
+        assert_eq!(session.source().closed, 0);
+        let mut later = Vec::new();
+        session.pump(Duration::from_secs(2), Duration::ZERO, &mut later);
+        assert!(
+            later.iter().any(|e| matches!(e, Event::Recovered)),
+            "{later:?}"
+        );
+        assert!(
+            later.iter().any(|e| matches!(e, Event::Diagnostics(_))),
+            "{later:?}"
+        );
+        assert_eq!(session.source().closed, 0, "the pipe stays open");
+        assert!(session.is_connected());
     }
 }

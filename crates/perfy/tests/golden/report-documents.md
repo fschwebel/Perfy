@@ -52,8 +52,8 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 
 - Evidence: 4 sessions, 16.0 h on 4 days
 - Evidence minimum ≥ 3 sessions and ≥ 3 h: met
-- States: LIMITED 40.6 %, CAPPED 40.0 %
-- Limiters (share of the workload's seconds as dominant): GPU 1002:7550 30.0 %
+- States: Limited 40.6 %, Capped 40.0 %
+- Limiters (share of the workload's seconds as dominant): GPU 30.0 %
 - Frame rate: median session p50 60.0 fps, lowest p1 41.0 fps
 
 ### GAME.vram VRAM spill
@@ -88,7 +88,7 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 
 - Evidence: 4 sessions, 1.0 h on 2 days
 - Early signals (Low, 4 sessions): evidence minimum ≥ 10 builds or ≥ 2 h not met; no purchase is advised yet
-- Limiters (share of the workload's seconds as dominant): CPU\_ALL 70.0 %
+- Limiters (share of the workload's seconds as dominant): CPU \(all cores\) 70.0 %
 
 ### BUILD.cpu All-core CPU-bound builds
 

@@ -194,8 +194,10 @@ impl AgentMetric {
         }
     }
 
-    /// The physical range `[min, max]` in SI units, judged by the collector's agent hub. The agent sends every
-    /// finite value it read, inside the range or not (DEC-125).
+    /// The physical range `[min, max]` in SI units, as documented for the wire. The collector does not apply it: its
+    /// agent hub keeps every finite value, and the assembler flags one outside the catalogue's plausible range
+    /// IMPLAUSIBLE (`perfy_model::metrics::plausible_range`, DEC-125). The agent sends every finite value it read,
+    /// inside the range or not, except the two limits it derives (codes 27 and 28), which it sends only inside it.
     pub const fn range(self) -> (f64, f64) {
         match self {
             AgentMetric::Usage
@@ -212,9 +214,9 @@ impl AgentMetric {
             | AgentMetric::MemoryTemperature
             | AgentMetric::NvmlTemperature => (-40.0, 150.0),
             AgentMetric::HotspotLimit => (50.0, 150.0),
-            AgentMetric::BoardPower | AgentMetric::NvmlBoardPower | AgentMetric::PowerLimit => {
-                (0.0, 2000.0)
-            }
+            AgentMetric::BoardPower | AgentMetric::NvmlBoardPower => (0.0, 2000.0),
+            // The agent's conversion bound (`perfy_gpu_amd::monitor::power_cap_w`): below 1 W is no limit.
+            AgentMetric::PowerLimit => (1.0, 2000.0),
             AgentMetric::FanSpeed => (0.0, 20_000.0),
             AgentMetric::VramUsed | AgentMetric::NvmlVramUsed => (0.0, 1_099_511_627_776.0),
             AgentMetric::Voltage => (0.0, 3.0),
@@ -475,8 +477,10 @@ impl CoolerMetric {
         }
     }
 
-    /// The physical range `[min, max]` (`perfy_model::board::range`), judged by the collector's agent hub. The
-    /// agent sends every finite value the cooler reported, inside the range or not (DEC-125).
+    /// The physical range `[min, max]` (`perfy_model::board::range`), as documented for the wire. The collector does
+    /// not apply it: its agent hub keeps every finite value, and the assembler flags one outside the catalogue's
+    /// plausible range IMPLAUSIBLE (DEC-125). The agent sends every finite value the cooler reported, inside the
+    /// range or not.
     pub fn range(self) -> (f64, f64) {
         use perfy_model::board::range;
         let (lo, hi) = match self {

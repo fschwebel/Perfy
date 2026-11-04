@@ -3,6 +3,8 @@
 //! page in both themes, at the widths where a row holds one, two and three cards. Each card's frame is the node
 //! `Card: <title>` (`widgets::card_name`).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;

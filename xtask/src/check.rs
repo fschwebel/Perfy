@@ -1,5 +1,5 @@
 //! The per-commit gate (`cargo xtask check`): formatting, lints, tests, doctests, the dependency
-//! graph, embedded manifests, the build-environment pins and the PowerShell checks.
+//! graph, embedded manifests, the elevated-test names, the build-environment pins and the PowerShell checks.
 //!
 //! The gate checks the working tree. When paths differ from the index (unstaged edits, untracked
 //! files), a commit of the index alone was not checked, so the gate lists them.
@@ -100,6 +100,12 @@ pub fn run() -> bool {
                     .then_some(())
                     .ok_or_else(|| "see above".to_owned())
             }),
+        ),
+        (
+            // DEC-169: which elevated test may run in which staged batch, read from the crate's source, and the
+            // debug test binary's own list compared with it.
+            "elevated test names",
+            Box::new(|| from_problems(crate::elevnames::gate(&repo))),
         ),
         (
             "powershell",

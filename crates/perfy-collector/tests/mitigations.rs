@@ -2,6 +2,8 @@
 //! console host is started as a child process and its policies are read back with `GetProcessMitigationPolicy`
 //! through the child's handle while it serves its pipe.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::{Host, WAIT, cli};

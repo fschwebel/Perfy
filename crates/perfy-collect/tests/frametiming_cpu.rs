@@ -8,6 +8,8 @@
 //!
 //! Slow tier. `PERFY_FRAME_CPU_S` (default 20) sets the window per rate, after 3 s of warm-up.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_collect::frametiming::check::SnapshotCheck;
 use perfy_collect::frametiming::child::{self, Child, LaunchError, Launcher};
 use perfy_collect::frametiming::provider::FrameProvider;

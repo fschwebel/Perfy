@@ -171,14 +171,33 @@ fn os_a_tool_behind_a_junction_or_with_a_second_link_is_not_read() {
 fn the_highest_version_wins_when_both_folders_hold_the_tool() {
     let low = Found::Present(Some(FileVersion([5, 4, 0, 0])));
     let high = Found::Present(Some(FileVersion([5, 7, 1, 0])));
-    assert_eq!(low.max(high), high);
-    assert_eq!(high.max(low), high);
-    assert_eq!(Found::Present(None).max(high), high);
+    assert_eq!(low.clone().max(high.clone()), high);
+    assert_eq!(high.clone().max(low), high);
+    assert_eq!(Found::Present(None).max(high.clone()), high);
     assert_eq!(
         Found::Absent.max(Found::Present(None)),
         Found::Present(None)
     );
     assert_eq!(Found::Absent.max(Found::Absent), Found::Absent);
+}
+
+/// BC-2840: a folder not checked leaves the tool unknown unless another folder holds it.
+#[test]
+fn a_folder_not_checked_wins_over_absence_only() {
+    let busy = || Found::NotChecked(NotRead::Busy);
+    assert_eq!(Found::Absent.max(busy()), busy());
+    assert_eq!(busy().max(Found::Absent), busy());
+    assert_eq!(busy().max(Found::Present(None)), Found::Present(None));
+    assert_eq!(Found::Present(None).max(busy()), Found::Present(None));
+}
+
+/// BC-2840: a path that is not a plain absolute drive path is never opened, so nothing is known of the tool.
+#[test]
+fn a_tool_path_that_is_not_a_drive_path_is_not_checked() {
+    assert_eq!(
+        probe_file(Path::new(r"Lenovo\System Update\tvsu.exe")),
+        Found::NotChecked(NotRead::InvalidPath("not an absolute X:\\ path"))
+    );
 }
 
 #[test]
@@ -244,4 +263,55 @@ fn os_program_files_folders_are_local_existing_and_distinct() {
             "{roots:?}"
         );
     }
+}
+
+/// Holds the place of the OEM tool reads with a read that waits on `blocked` (an oplock whose holder never
+/// acknowledges the break, R14-F01), so that the next OEM tool read does not run.
+fn hold_the_oem_tool_read_place(blocked: std::sync::mpsc::Receiver<()>) {
+    let held = crate::inventory::wait_for(
+        &crate::inventory::OEM_TOOL_READS,
+        std::time::Duration::from_millis(50),
+        move || {
+            let _ = blocked.recv();
+        },
+    );
+    assert_eq!(held, Err(crate::inventory::Waited::TimedOut));
+}
+
+fn wait_until_the_oem_tool_read_place_is_free() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while crate::inventory::OEM_TOOL_READS.waiting() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// BC-2840 regression test: a tool whose file read did not happen (the place of the OEM tool reads held by a read
+/// still waiting) is not reported as installed. Under empty folders it was `present`; the key is now left out and
+/// `oemtool.error` says that the tool was not checked.
+#[test]
+fn a_tool_whose_read_did_not_happen_is_not_reported_present() {
+    let (a, b) = (
+        TestDir::new("oemtool-busy-a"),
+        TestDir::new("oemtool-busy-b"),
+    );
+    let roots = [a.path().to_owned(), b.path().to_owned()];
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    hold_the_oem_tool_read_place(blocked);
+    let mut f = Facts::default();
+    tool_items(&mut f, OemVendor::Lenovo, &roots);
+    drop(release);
+    wait_until_the_oem_tool_read_place_is_free();
+    let mut again = Facts::default();
+    tool_items(&mut again, OemVendor::Lenovo, &roots);
+    assert_eq!(
+        (items(&f), items(&again)),
+        (
+            vec![(
+                "oemtool.error".to_owned(),
+                "oemtool.lenovo.su: not checked, an earlier read of the same kind is still waiting"
+                    .to_owned()
+            )],
+            vec![("oemtool.lenovo.su".to_owned(), "absent".to_owned())]
+        )
+    );
 }

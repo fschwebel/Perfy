@@ -355,6 +355,32 @@ mod tests {
                 },
                 current_pct: -100,
             },
+            // A range entirely below -100 % (N4-GPUCAP-03): both factors are negative, so without the
+            // `range.max <= -100` guard the cap would read 334 W, 668 W and 334 W.
+            PowerLimit {
+                range: IntRange {
+                    min: -200,
+                    max: -150,
+                    step: 1,
+                },
+                current_pct: -150,
+            },
+            PowerLimit {
+                range: IntRange {
+                    min: -200,
+                    max: -150,
+                    step: 1,
+                },
+                current_pct: -200,
+            },
+            PowerLimit {
+                range: IntRange {
+                    min: -300,
+                    max: -101,
+                    step: 1,
+                },
+                current_pct: -101,
+            },
         ] {
             assert_eq!(power_cap_w(&bad, 334.0), None, "{bad:?}");
         }
@@ -482,5 +508,72 @@ mod tests {
         assert!(!dgpu.supported.contains(&35), "THROTTLER_STATUS");
         let v = m.read(dgpu.index, PMLOG_ACTIVITY_MEM).unwrap().unwrap();
         assert!((0..=100).contains(&v), "{v}");
+    }
+
+    /// N4-GPUCAP-05, this machine (hw tier): the ADLX tuning getters of #79 answer as the conversion expects. The
+    /// RX 9070 supports manual power tuning and its slider range holds 0 % and the current value; converted with
+    /// its board-power sensor maximum, the 0 % cap is the card's default board power (304 W typical, this
+    /// machine's 303-304 W plateau: 295-315 W; 220.0 W probed 2026-10-17 and 2026-10-31, GP-02, GP-06) and the cap
+    /// at the current setting lies between the stock -30 % and +10 % values (212-335 W), whatever the slider is
+    /// set to. Another GPU (the iGPU, when it is enabled) answers unsupported or an error, without a panic; the PnP
+    /// ids are those of the GPU list, in order. A driver that changes the sensor range (0-304 W would give a 276 W
+    /// default) or the tuning answer fails here first.
+    #[test]
+    fn hw_the_rx_9070_xt_power_limit_converts_within_its_slider_range() {
+        let m = Monitor::open(&Options::for_this_process().unwrap()).unwrap();
+        let gpus = m.gpus().unwrap();
+        let limits = m.power_limits().unwrap();
+        let order: Vec<Option<String>> = gpus.iter().map(|g| Some(g.pnp.clone())).collect();
+        let read: Vec<Option<String>> = limits.iter().map(|l| l.pnp.clone()).collect();
+        assert_eq!(
+            read, order,
+            "the PnP ids of the read are those of the list at open"
+        );
+        assert!(
+            gpus.iter().any(|g| g.pnp.contains("DEV_7550")),
+            "the RX 9070"
+        );
+        for (g, l) in gpus.iter().zip(&limits) {
+            eprintln!("{}: {:?}", hardware_id(&g.pnp), l.limit);
+            if !g.pnp.contains("DEV_7550") {
+                assert!(matches!(l.limit, Ok(None) | Err(_)), "{:?}", l.limit);
+                continue;
+            }
+            let limit = l
+                .limit
+                .as_ref()
+                .expect("the tuning read")
+                .expect("manual power tuning supported");
+            let slider = limit.range.min..=limit.range.max;
+            assert!(
+                slider.contains(&0) && slider.contains(&limit.current_pct),
+                "{limit:?}"
+            );
+            let sensor_max = g
+                .support
+                .iter()
+                .find(|s| s.metric == "GPUTotalBoardPower")
+                .and_then(|s| s.range.as_ref())
+                .and_then(|r| r.as_ref().ok())
+                .map(|(_, hi)| f64::from(*hi))
+                .expect("the board-power sensor range");
+            let default = PowerLimit {
+                current_pct: 0,
+                ..limit
+            };
+            let default_w = power_cap_w(&default, sensor_max).expect("a plausible default");
+            let cap = power_cap_w(&limit, sensor_max).expect("a plausible cap");
+            eprintln!(
+                "cap {cap:.1} W (default {default_w:.1} W) from {limit:?} and a {sensor_max} W sensor maximum"
+            );
+            assert!(
+                (295.0..=315.0).contains(&default_w),
+                "{default_w} W at 0 % from {limit:?} and {sensor_max} W"
+            );
+            assert!(
+                (212.0..=335.0).contains(&cap),
+                "{cap} W from {limit:?} and {sensor_max} W"
+            );
+        }
     }
 }

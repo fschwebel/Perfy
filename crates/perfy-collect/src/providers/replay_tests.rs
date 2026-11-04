@@ -69,6 +69,7 @@ fn row(pid: u64, image: &str, cpu: i64) -> ProcessRow {
         gpu: None,
         session: None,
         in_run: false,
+        run_render: false,
     }
 }
 

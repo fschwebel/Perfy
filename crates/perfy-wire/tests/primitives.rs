@@ -1,5 +1,7 @@
 //! Codec primitives and framing: canonical varints, markers, floats, caps and frame boundaries.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_testkit::check;
 use perfy_wire::codec::{
     DecodeError, EncodeError, Reader, Wire, Writer, decode_list, decode_text, encode_list,

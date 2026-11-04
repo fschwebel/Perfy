@@ -10,6 +10,7 @@
 //! `scrub` writes a new file (never an existing one); see `perfy_replay::scrub` for what it replaces. Run
 //! `cargo xtask leakcheck` on the staged result before committing it.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
 use perfy_replay::scrub::{ScrubOptions, scrub};

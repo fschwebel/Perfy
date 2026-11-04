@@ -351,7 +351,7 @@ mod tests {
         let ok = SessionsRequest {
             from: t(0),
             to: t(1),
-            workload: Some(7),
+            workload: Some(8),
         };
         assert_eq!(
             from_bytes::<SessionsRequest>(&to_bytes(&ok).expect("encodes")),
@@ -360,7 +360,7 @@ mod tests {
         assert!(to_bytes(&SessionsRequest { to: t(0), ..ok }).is_err());
         assert!(
             to_bytes(&SessionsRequest {
-                workload: Some(8),
+                workload: Some(9),
                 ..ok
             })
             .is_err()

@@ -69,6 +69,14 @@ fn run(inv: &Snapshot, t: &Telemetry) -> Item {
     d11(Inv(Some(inv)), t)
 }
 
+/// The summary as `evaluate` gives it: with the certainty sentence of writing rule d (#42) last.
+fn full(item: &Item) -> String {
+    match item.certainty() {
+        Some(c) => format!("{} {c}", item.summary),
+        None => item.summary.clone(),
+    }
+}
+
 fn ssd() -> Snapshot {
     inventory(MODEL, "nvme", Some("D:"), None)
 }
@@ -91,7 +99,7 @@ fn a_drive_that_filled_up_and_wrote_slower_is_advised_with_both_speeds_and_fill_
         "480 MB/s over 30 min on 10 days at 60 % to 64 % full",
         "Confidence medium",
     ] {
-        assert!(item.summary.contains(part), "{part:?} in {}", item.summary);
+        assert!(full(&item).contains(part), "{part:?} in {}", full(&item));
     }
     assert!(
         item.actions[0].contains("below 75 % full"),

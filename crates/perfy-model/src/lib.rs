@@ -4,7 +4,7 @@
 //! Allowed dependencies: none (std only). This crate runs in every process, including privileged ones.
 
 #![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// The panic lints (unwrap_used, expect_used, panic) are denied in [workspace.lints] (DEC-136, LINT-2).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 // LINT-1 (b), DEC-136: no unchecked indexing in shipped code (AGENTS.md section 15).
 #![deny(clippy::indexing_slicing)]
@@ -23,9 +23,11 @@ pub mod identity;
 pub mod inventory;
 pub mod log;
 pub mod metrics;
+pub mod nvml_runtime;
 pub mod power;
 pub mod power_curves;
 pub mod process;
+pub mod relabel;
 pub mod sanitize;
 pub mod status;
 pub mod time;

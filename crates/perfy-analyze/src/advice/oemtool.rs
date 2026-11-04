@@ -299,6 +299,7 @@ pub fn d10(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             "Not a Dell, HP or Lenovo system: no OEM update tool applies.",
         );
         item.confidence = Some(ConfidenceClass::High);
+        item.why = Some("the system manufacturer is read from the firmware".to_owned());
         return g.finish(item);
     };
     let tools = Tool::of_vendor(vendor);
@@ -347,6 +348,15 @@ pub fn d10(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
         } else {
             ConfidenceClass::Medium
         });
+        item.why = Some(
+            if behind {
+                "the installed programs are read from Windows, and the vendor's BIOS release from the facts file"
+            } else {
+                "the installed programs are read from Windows; without a newer BIOS in the facts file, Perfy cannot \
+                 tell whether the tool has an update to bring"
+            }
+            .to_owned(),
+        );
         item.actions = vec![action];
         item.notes.extend(note);
         return g.finish(item);
@@ -355,6 +365,8 @@ pub fn d10(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
     let mut actions: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let mut caveats = false;
+    let mut partial = false;
+    let error = inv.get("oemtool.error");
     for (tool, version) in &present {
         let Some(f) = facts.tools.iter().find(|f| f.value.tool == *tool) else {
             notes.push(format!(
@@ -380,6 +392,20 @@ pub fn d10(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                 "The {} version could not be read: not compared with {min}.",
                 tool.name()
             )),
+            // OEM-SR-01 (BC-2880): a version found while another folder of the tool was not read is partial
+            // evidence (a newer copy may be there), so it gives a note, never "Update".
+            Some(v)
+                if is_below(v, &f.value.version) && unchecked_reason(error, *tool).is_some() =>
+            {
+                partial = true;
+                notes.push(format!(
+                    "Perfy found {} {}, below {min}, but did not read every folder it may be installed in ({}): \
+                     no update is advised from this partial reading.",
+                    tool.name(),
+                    version_text(v),
+                    unchecked_reason(error, *tool).unwrap_or_default()
+                ));
+            }
             Some(v) if is_below(v, &f.value.version) => {
                 outdated.push(format!(
                     "{} {} is below {min}, the first version with the fixes of {}",
@@ -416,7 +442,7 @@ pub fn d10(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                 if names.len() == 1 { "is" } else { "are" }
             ),
         );
-        i.confidence = Some(fact_confidence(caveats));
+        i.confidence = Some(fact_confidence(caveats || partial));
         i
     } else {
         let mut i = new(State::Advised, &format!("Update: {}.", outdated.join("; ")));
@@ -425,8 +451,26 @@ pub fn d10(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
         i.actions = actions;
         i
     };
+    item.why = Some(super::rules::facts_why(
+        "the installed tools and their versions are read from Windows and compared with the facts file",
+        caveats,
+    ));
+    if partial {
+        g.note("oemtool.error");
+    }
     item.notes = notes;
     g.finish(item)
+}
+
+/// The reason of the `oemtool.error` entry that names `tool` (`<key>: <reason>`, entries joined by `; `), when there
+/// is one: Perfy found the tool, but did not read every folder it may be in (OEM-SR-01).
+fn unchecked_reason(error: Option<&str>, tool: Tool) -> Option<&str> {
+    error?.split(';').find_map(|e| {
+        e.trim()
+            .strip_prefix(tool.key())
+            .and_then(|r| r.strip_prefix(':'))
+            .map(str::trim)
+    })
 }
 
 fn fact_confidence(caveats: bool) -> ConfidenceClass {

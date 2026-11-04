@@ -3,6 +3,8 @@
 //! mode, or when the dGPU is near full load (a GPU-bound game at 15 fps). Synthetic: no recorded trace of a low
 //! frame-rate game exists.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::traces::{GAME, presenting_second};

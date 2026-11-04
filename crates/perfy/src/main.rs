@@ -3,7 +3,7 @@
 //! as the Start-menu shortcut does (it carries no arguments, SG2-30; B2-F04).
 
 #![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// The panic lints (unwrap_used, expect_used, panic) are denied in [workspace.lints] (DEC-136, LINT-2).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 // LINT-1 (b), DEC-136: no unchecked indexing in shipped code (AGENTS.md section 15).
 #![deny(clippy::indexing_slicing)]

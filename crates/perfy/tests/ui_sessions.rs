@@ -2,6 +2,8 @@
 //! headings, an opened session's summary, events and episodes, the events of the range, the left-out lines, a
 //! source without the request, and the evidence link from Advice (ui.md §12).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -265,6 +267,167 @@ fn an_opened_session_shows_its_summary_events_and_episodes_in_both_themes() {
         h.run();
         assert!(has_value(&h, "Session 1 time"));
         assert!(!has_value(&h, &format!("{n} states")));
+    }
+}
+
+/// DEC-172 (Q5): an opened Rendering session says what it ran on, from the tags of the Timeline runs of its span;
+/// the heading names the workload "Rendering". In both themes.
+#[test]
+fn an_opened_render_session_says_what_it_ran_on_in_both_themes() {
+    use perfy_wire::timeline::TimelineRun;
+    let render = SessionSummary {
+        workload: 8,
+        ..build()
+    };
+    let run = |from: i64, seconds: u32, tag: &str| TimelineRun {
+        from: at(from),
+        to: at(from + i64::from(seconds)),
+        seconds,
+        state: LabelState::Limited,
+        limiter: Some(name("GPU_3D")),
+        also_on: Vec::new(),
+        workload: Some(8),
+        confidence: Some(0.9),
+        reason: None,
+        tags: vec![name(tag)],
+    };
+    let timeline = TimelineReply {
+        from: at(7_200),
+        to: at(7_320),
+        workload: Some(8),
+        runs: vec![run(7_200, 90, "render_gpu"), run(7_290, 30, "render_hwenc")],
+        episodes: Vec::new(),
+        episodes_left_out: 0,
+        ..episodes()
+    };
+    for look in [DARK, LIGHT] {
+        let source = trace_source()
+            .with_sessions(SessionsReply {
+                sessions: vec![render.clone()],
+                ..reply()
+            })
+            .with_timeline(timeline.clone());
+        let mut h = page(source, look);
+        tall(&mut h);
+        let heading = heading(&h, "Rendering");
+        h.get_by_label(&heading).click();
+        h.run();
+        h.run();
+        h.run();
+        assert_eq!(
+            value_of(&h, "Session 1 render"),
+            "Rendered on: graphics card 75\u{a0}%, video encoder 25\u{a0}%"
+        );
+    }
+}
+
+/// Bug class BC-2851 (LV-05): at the narrowest window a session heading longer than the page ends with an ellipsis
+/// inside it (it ran past the page edge, "(1 min 04 s as Compil"); its accessible name keeps the whole heading,
+/// and it still opens the session. In both themes.
+#[test]
+fn a_long_session_heading_is_cut_inside_the_narrowest_window() {
+    for look in [DARK, LIGHT] {
+        let mut h = page(
+            trace_source()
+                .with_sessions(reply())
+                .with_timeline(episodes()),
+            look,
+        );
+        let width = perfy::ui::MIN_WINDOW_SIZE[0];
+        h.set_size(egui::vec2(width, 8000.0));
+        h.run_steps(3);
+        let game = heading(&h, "Gaming");
+        assert!(game.contains("Limited by: CPU (all cores) 75"), "{game}");
+        let node = h.get_by_label(&game);
+        assert!(node.rect().right() <= width + 1.0, "{:?}", node.rect());
+        // The drawn text: the galley that starts with the workload, cut with an ellipsis inside the window.
+        let drawn: Vec<(String, f32)> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("Gaming \u{b7}") => {
+                    Some((t.galley.text().to_owned(), t.pos.x + t.galley.size().x))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            drawn
+                .iter()
+                .any(|(t, right)| t.ends_with('\u{2026}') && *right <= width + 1.0),
+            "{drawn:?}"
+        );
+        node.click();
+        h.run();
+        h.run();
+        h.run();
+        assert!(has_value(&h, "Session 2 states"), "the session opened");
+    }
+}
+
+/// LE-20 (the user's decision U34 A): one display unplug is one row per device, "Display ... removed: ...", not one
+/// line per inventory key with "... -> not recorded" (9 events, 7 of them "not recorded"); the display count keeps
+/// its row. In the session's events and in the range's, in both themes.
+#[test]
+fn a_display_unplug_is_one_row_per_device_in_both_themes() {
+    let change = |text: &str| EventLine {
+        at: at(1_800),
+        kind: EventKind::Change,
+        text: Line(text.to_owned()),
+    };
+    for look in [DARK, LIGHT] {
+        let mut r = reply();
+        r.events = vec![
+            change("display.1.monitor: SAM7254 -> (absent)"),
+            change("display.1.name: LS32R75 -> (absent)"),
+            change("display.1.mode: 3840x2160 60.00 Hz -> (absent)"),
+            change("display.1.vrr: not advertised -> (absent)"),
+            change("display.1.refresh_rates: 30.00, 60.00 Hz -> (absent)"),
+            change("display.1.edid: 1.4 -> (absent)"),
+            change("display.1.vertical_range: 24-75 Hz -> (absent)"),
+            change("display.0.refresh_rates: 60.00 Hz -> 60.00, 144.00 Hz"),
+            change("display.count: 2 -> 1"),
+        ];
+        let mut h = page(
+            trace_source().with_sessions(r).with_timeline(episodes()),
+            look,
+        );
+        tall(&mut h);
+        let rows: Vec<String> = (1..=9)
+            .map(|i| format!("Event {i}"))
+            .filter(|n| has_value(&h, n))
+            .map(|n| value_of(&h, &n))
+            .collect();
+        assert!(rows.len() <= 3, "{rows:?}");
+        assert!(rows.iter().all(|t| !t.contains("not recorded")), "{rows:?}");
+        let removed: Vec<&String> = rows.iter().filter(|t| t.contains(" removed")).collect();
+        assert_eq!(removed.len(), 1, "{rows:?}");
+        assert!(removed[0].contains("LS32R75"), "{rows:?}");
+        assert!(rows.iter().any(|t| t.contains("2 -> 1")), "{rows:?}");
+        assert!(
+            h.query_all_by_label_contains(&format!("Events ({})", rows.len()))
+                .next()
+                .is_some(),
+            "the count is of rows"
+        );
+        let game = heading(&h, "Gaming");
+        h.get_by_label(&game).click();
+        h.run();
+        h.run();
+        let in_session: Vec<String> = (1..=9)
+            .map(|i| format!("Session 2 event {i}"))
+            .filter(|n| has_value(&h, n))
+            .map(|n| value_of(&h, &n))
+            .collect();
+        assert!(
+            in_session.iter().any(|t| t.contains(" removed")),
+            "{in_session:?}"
+        );
+        assert!(
+            in_session.iter().all(|t| !t.contains("not recorded")),
+            "{in_session:?}"
+        );
     }
 }
 

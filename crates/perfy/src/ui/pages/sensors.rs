@@ -8,7 +8,7 @@
 
 use crate::ui::app::App;
 use crate::ui::format::{FormatProfile, with_unit};
-use crate::ui::local::{AgentOffer, LocalFacts, RuntimeState};
+use crate::ui::local::{AgentOffer, LocalFacts, NvmlState, PawnioCheck, RuntimeState};
 use crate::ui::source_names;
 use crate::ui::widgets;
 use eframe::egui::{self, RichText};
@@ -17,25 +17,102 @@ use perfy_win::exposure::Exposure;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, mpsc};
 
-/// The status word of a source.
+/// The status word of a source, by its standing (DEC-166, [`crate::ui::tone::standing`]): "Ok", "Off" (switched
+/// off by Perfy's safety check or in the configuration), "Degraded", "Retrying" (a passing state), "Failed" (a
+/// fault) and "Unavailable" (not installed, not present or not in this session).
 pub fn status_word(s: &SourceStatus) -> &'static str {
-    match s {
-        SourceStatus::Ok => "Ok",
-        SourceStatus::Degraded { .. } => "Degraded",
-        SourceStatus::Unavailable { .. } => "Unavailable",
-        SourceStatus::Disabled { .. } => "Disabled",
+    use crate::ui::tone::Standing;
+    match (s, crate::ui::tone::standing(s)) {
+        (SourceStatus::Ok, _) => "Ok",
+        (_, Standing::Off) => "Off",
+        (SourceStatus::Degraded { .. }, _) => "Degraded",
+        (_, Standing::Passing) => "Retrying",
+        (_, Standing::Fault) => "Failed",
+        (_, Standing::NotHere | Standing::Reads) => "Unavailable",
     }
 }
 
 /// The colour of a status dot (the status word is always written next to it), from the status and its reason
-/// (BC-480, [`crate::ui::tone::status_tone`]): a source absent for an expected reason is weak, not red, and
-/// another tool holding the bus is a warning, as on Now; weak while disconnected (DEC-119: the status is the last
-/// one received).
+/// (BC-480, [`crate::ui::tone::action_tone`]): a source absent for an expected reason is weak, not red, another
+/// tool holding the bus is a warning, as on Now, and a safety stop is to look at (its row says how to turn it back
+/// on, DEC-166); weak while disconnected (DEC-119: the status is the last one received).
 fn status_colour(ui: &egui::Ui, live: bool, s: &SourceStatus) -> egui::Color32 {
     if live {
-        crate::ui::tone::status_tone(s).colour(ui)
+        crate::ui::tone::action_tone(s).colour(ui)
     } else {
         crate::ui::tone::Tone::Weak.colour(ui)
+    }
+}
+
+/// The key of the request to scroll to a source's row (set by Now's off notice).
+fn row_scroll_id() -> egui::Id {
+    egui::Id::new("perfy-sensors-row-scroll")
+}
+
+/// Asks Sensors & coverage to scroll to the row of `source` when it is next drawn.
+pub fn request_row_scroll(ctx: &egui::Context, source: &str) {
+    ctx.data_mut(|d| d.insert_temp(row_scroll_id(), source.to_owned()));
+}
+
+/// A label with an accessible name and its text as value.
+fn named_label(ui: &mut egui::Ui, name: &str, text: RichText, value: &str) -> egui::Response {
+    let r = ui.add(egui::Label::new(text).wrap());
+    r.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+        info.current_text_value = Some(value.to_owned());
+        info
+    });
+    r
+}
+
+/// The lines under the row of a source that Perfy's safety check switched off (DEC-166): what happened and that
+/// the hardware is fine, the command that removes the mark with "Copy the command" and how to run it, then the
+/// broker's detail verbatim in weak text. A source without a known mark has no command.
+fn off_lines(ui: &mut egui::Ui, id: &str, status: &SourceStatus) {
+    use crate::ui::off;
+    let explanation = off::stop_explanation(id);
+    named_label(
+        ui,
+        &format!("{id} reason"),
+        RichText::new(&explanation),
+        &explanation,
+    );
+    if let Some(command) = off::command(id) {
+        named_label(
+            ui,
+            &format!("{id} command"),
+            RichText::new(&command).monospace(),
+            &command,
+        );
+        let copied_id = egui::Id::new(("perfy-off-copied", id));
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(off::COPY_COMMAND)
+                .on_hover_text("Copies the command to the clipboard")
+                .clicked()
+            {
+                ui.ctx().copy_text(command.clone());
+                ui.ctx().data_mut(|d| d.insert_temp(copied_id, true));
+            }
+            ui.label(off::RUN_AS_ADMIN);
+        });
+        if ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(copied_id))
+            .unwrap_or(false)
+        {
+            ui.label(RichText::new(off::COPIED).weak());
+        }
+    }
+    let detail = off::detail(status);
+    if !detail.is_empty() {
+        let text = format!("Detail: {detail}");
+        named_label(
+            ui,
+            &format!("{id} detail"),
+            RichText::new(&text).weak(),
+            &text,
+        );
     }
 }
 
@@ -93,6 +170,159 @@ pub fn relabel_text(p: &crate::ui::format::FormatProfile, ms: f64, span: &str) -
          in the background and stops once they follow the current rules.",
         crate::ui::format::with_unit(&p.number(ms, 1), "ms/s")
     )
+}
+
+/// The relabel's whole-store progress as the collector publishes it (RELABEL-PROGRESS, DEC-170: `self.relabel.done`,
+/// `self.relabel.pending`, `self.relabel.pause`, `self.relabel.time_left`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RelabelState {
+    /// The collector publishes no progress (an older service, no relabel worker, or its thread ended): the card
+    /// falls back to the busy time alone.
+    Unknown,
+    /// Nothing is left: no relabel line.
+    Done,
+    Left(RelabelProgress),
+}
+
+/// What is left of the relabel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RelabelProgress {
+    /// The share of the stored data done, whole percent, at most 99 while something is left (`None`: not known).
+    pub done_percent: Option<f64>,
+    pub pause: perfy_model::relabel::RelabelPause,
+    /// Running time left in seconds, pauses not counted (`None`: not known yet).
+    pub time_left: Option<f64>,
+}
+
+/// The longest stored count or time the card reads (the catalogue's plausible range); beyond it is not a reading.
+const RELABEL_MAX_S: f64 = 1e10;
+
+/// The relabel's progress from the latest recent values of its series on `sys`; absurd values (NaN, infinities,
+/// negatives, beyond 10^10 s, unknown pause codes) count as not known.
+pub fn relabel_progress(model: &crate::ui::model::Model) -> RelabelState {
+    use perfy_model::relabel::RelabelPause;
+    let recent = |metric: &str| {
+        model
+            .series_of(metric)
+            .find(|s| s.desc.key.entity.as_str() == "sys")
+            .and_then(|s| model.recent_value(s.id))
+    };
+    let seconds = |v: f64| (v.is_finite() && (0.0..=RELABEL_MAX_S).contains(&v)).then_some(v);
+    let Some(pending) = recent("self.relabel.pending").and_then(seconds) else {
+        return RelabelState::Unknown;
+    };
+    if pending < 0.5 {
+        return RelabelState::Done;
+    }
+    let done_percent = recent("self.relabel.done")
+        .and_then(seconds)
+        .map(|done| (done / (done + pending) * 100.0).floor().clamp(0.0, 99.0));
+    RelabelState::Left(RelabelProgress {
+        done_percent,
+        pause: recent("self.relabel.pause")
+            .and_then(RelabelPause::from_value)
+            .unwrap_or(RelabelPause::None),
+        time_left: recent("self.relabel.time_left")
+            .and_then(seconds)
+            .filter(|t| *t > 0.0),
+    })
+}
+
+/// A rough running time left: "less than a minute", "about 40 min", "about 3 h 20 min" (to 5 min), "about 2 d 4 h"
+/// (to the hour), every number and its unit joined by a no-break space (BC-225).
+pub fn rough_time_left(seconds: f64) -> String {
+    use crate::ui::format::with_unit;
+    let s = seconds.max(0.0);
+    if s < 60.0 {
+        return "less than a minute".to_owned();
+    }
+    let minutes = (s / 60.0).ceil();
+    if minutes < 60.0 {
+        return format!("about {}", with_unit(&format!("{minutes:.0}"), "min"));
+    }
+    let five = (s / 300.0).round() * 5.0;
+    if five < 24.0 * 60.0 {
+        let (h, m) = ((five / 60.0).floor(), five % 60.0);
+        return if m == 0.0 {
+            format!("about {}", with_unit(&format!("{h:.0}"), "h"))
+        } else {
+            format!(
+                "about {} {}",
+                with_unit(&format!("{h:.0}"), "h"),
+                with_unit(&format!("{m:02.0}"), "min")
+            )
+        };
+    }
+    let hours = (s / 3600.0).round();
+    let (d, h) = ((hours / 24.0).floor(), hours % 24.0);
+    if h == 0.0 {
+        format!("about {}", with_unit(&format!("{d:.0}"), "d"))
+    } else {
+        format!(
+            "about {} {}",
+            with_unit(&format!("{d:.0}"), "d"),
+            with_unit(&format!("{h:.0}"), "h")
+        )
+    }
+}
+
+/// The cost card's relabel line from its progress (DEC-170), with the mean busy time over `span` when it is at least
+/// [`RELABEL_SHOWN_MS_PER_S`]. The time left is running time: pauses are not counted (N125-SR-05).
+pub fn relabel_progress_text(
+    p: &crate::ui::format::FormatProfile,
+    r: &RelabelProgress,
+    busy_ms: Option<f64>,
+    span: &str,
+) -> String {
+    use perfy_model::relabel::RelabelPause;
+    let mut text = String::from("Relabel after a classifier upgrade: ");
+    text.push_str(&r.done_percent.map_or_else(
+        || "relabelling the stored data".to_owned(),
+        |pct| {
+            format!(
+                "{} of the stored data done",
+                crate::ui::format::with_unit(&p.number(pct, 0), "%")
+            )
+        },
+    ));
+    let pause = match r.pause {
+        RelabelPause::None => None,
+        RelabelPause::Game => Some("paused while a game runs"),
+        RelabelPause::Vr => Some("paused while a VR app runs"),
+        RelabelPause::Limited => {
+            Some("paused while memory, commit or the store's disk is saturated")
+        }
+        RelabelPause::Battery => Some("paused while the PC runs on battery"),
+        RelabelPause::DiskFull => Some("paused: the store's disk is full"),
+        RelabelPause::Waiting => {
+            Some("the rest waits for newer data to be sealed (within 4\u{a0}h)")
+        }
+    };
+    // Waiting for a seal, the pace says nothing about when the rest is done.
+    if r.pause != RelabelPause::Waiting {
+        text.push_str(", ");
+        text.push_str(&r.time_left.map_or_else(
+            || "time left not known yet".to_owned(),
+            |t| {
+                format!(
+                    "{} left at the recent pace, not counting pauses",
+                    rough_time_left(t)
+                )
+            },
+        ));
+    }
+    if let Some(pause) = pause {
+        text.push_str("; ");
+        text.push_str(pause);
+    }
+    if let Some(ms) = busy_ms.filter(|ms| *ms >= RELABEL_SHOWN_MS_PER_S) {
+        text.push_str(&format!(
+            "; up to {} (mean, {span})",
+            crate::ui::format::with_unit(&p.number(ms, 1), "ms/s")
+        ));
+    }
+    text.push('.');
+    text
 }
 
 /// ms of CPU time per second of wall time of a per-tick delta of `seconds` over a tick of `period_us`; `None` for
@@ -235,37 +465,79 @@ fn own_cost(ui: &mut egui::Ui, app: &App) {
     } else {
         crate::ui::tone::Tone::Weak
     };
+    // LD-03: the shown heading names the span the window holds ("Mean, 10 min" in a window just opened); the
+    // accessible names keep the column's name.
+    let span = crate::ui::pages::now::ring_span_heading(&app.model);
     page_card(ui, OWN_COST, |ui| {
-        egui::Grid::new("sensors-own-cost")
-            .num_columns(columns.len() + 2)
-            .spacing([14.0, 4.0])
-            .show(ui, |ui| {
-                ui.label("");
-                // LD-03: the shown heading names the span the window holds ("Mean, 10 min" in a window just
-                // opened); the accessible names keep the column's name.
-                let span = crate::ui::pages::now::ring_span_heading(&app.model);
-                for ((head, _), width) in columns.iter().zip(&widths) {
-                    widgets::live::head(ui, &head.replace("15 min", &span), *width);
+        // LV-05 (the user's pick B, BC-2851): the figures in one row of columns while it fits the card; below that
+        // width one line per figure, the budget beside the mean, so that nothing runs past the page.
+        let spacing = 14.0;
+        let row = widgets::live::texts_width(ui, ["Collector"])
+            + widths.iter().sum::<f32>()
+            + widgets::live::texts_width(ui, [budget.as_str()])
+            + spacing * (columns.len() + 1) as f32;
+        if row <= ui.available_width() {
+            egui::Grid::new("sensors-own-cost")
+                .num_columns(columns.len() + 2)
+                .spacing([spacing, 4.0])
+                .show(ui, |ui| {
+                    ui.label("");
+                    for ((head, _), width) in columns.iter().zip(&widths) {
+                        widgets::live::head(ui, &head.replace("15 min", &span), *width);
+                    }
+                    ui.end_row();
+                    ui.label("Collector");
+                    for (((head, _), width), text) in columns.iter().zip(&widths).zip(&cells) {
+                        widgets::live::cell(ui, *width, |ui| {
+                            widgets::named_value(ui, &cost_name("Collector", head), text, false)
+                        });
+                    }
+                    widgets::named_value_coloured(
+                        ui,
+                        &cost_name("Collector", "budget"),
+                        &budget,
+                        tone.colour(ui),
+                    );
+                    ui.end_row();
+                });
+        } else {
+            ui.label(RichText::new("Collector").strong());
+            let value_width = widths.iter().copied().fold(0.0, f32::max);
+            egui::Grid::new("sensors-own-cost-lines")
+                .num_columns(3)
+                .spacing([spacing, 4.0])
+                .show(ui, |ui| {
+                    for ((head, _), text) in columns.iter().zip(&cells) {
+                        ui.label(head.replace("15 min", &span));
+                        widgets::live::cell(ui, value_width, |ui| {
+                            widgets::named_value(ui, &cost_name("Collector", head), text, false)
+                        });
+                        if head.starts_with("Mean") {
+                            widgets::named_value_coloured(
+                                ui,
+                                &cost_name("Collector", "budget"),
+                                &budget,
+                                tone.colour(ui),
+                            );
+                        }
+                        ui.end_row();
+                    }
+                });
+        }
+        // N3R-F09: what raises the cost after an upgrade that changes the classifier (DEC-153), and, from a service
+        // that publishes it, how far the relabel is and why it pauses (DEC-170).
+        let span = crate::ui::pages::now::ring_span(&app.model, p);
+        match relabel_progress(&app.model) {
+            RelabelState::Left(r) => {
+                let text = relabel_progress_text(p, &r, cost.relabel, &span);
+                widgets::named_value(ui, RELABEL_NAME, &text, false);
+            }
+            RelabelState::Done => {}
+            RelabelState::Unknown => {
+                if let Some(ms) = cost.relabel.filter(|ms| *ms >= RELABEL_SHOWN_MS_PER_S) {
+                    widgets::named_value(ui, RELABEL_NAME, &relabel_text(p, ms, &span), false);
                 }
-                ui.end_row();
-                ui.label("Collector");
-                for (((head, _), width), text) in columns.iter().zip(&widths).zip(&cells) {
-                    widgets::live::cell(ui, *width, |ui| {
-                        widgets::named_value(ui, &cost_name("Collector", head), text, false)
-                    });
-                }
-                widgets::named_value_coloured(
-                    ui,
-                    &cost_name("Collector", "budget"),
-                    &budget,
-                    tone.colour(ui),
-                );
-                ui.end_row();
-            });
-        // N3R-F09: what raises the cost after an upgrade that changes the classifier (DEC-153).
-        if let Some(ms) = cost.relabel.filter(|ms| *ms >= RELABEL_SHOWN_MS_PER_S) {
-            let span = crate::ui::pages::now::ring_span(&app.model, p);
-            widgets::named_value(ui, RELABEL_NAME, &relabel_text(p, ms, &span), false);
+            }
         }
         ui.label(RichText::new(COST_NOTE).weak());
     });
@@ -324,9 +596,37 @@ pub fn runtime_text(state: &RuntimeState) -> String {
     }
 }
 
+/// The line of the NVIDIA runtime (HR-5): its version as read without loading it; whether the agent loads it is
+/// the agent's own check.
+pub fn nvml_text(state: &NvmlState) -> String {
+    match state {
+        NvmlState::Read(v) => {
+            format!("{v}; the agent checks its signer and version before it loads it")
+        }
+        NvmlState::Missing => "not installed (no NVIDIA display driver)".to_owned(),
+        NvmlState::Refused(why) => format!(
+            "not read ({}): the agent refuses it too",
+            perfy_model::sanitize::text(why, perfy_model::sanitize::MAX_DETAIL)
+        ),
+    }
+}
+
+/// The text of a privileged window's PawnIO line (BC-2401): the device always opens for SYSTEM and administrators,
+/// so it is not opened. "As a standard user" covers what a standard window cannot (UAC off, the built-in
+/// Administrator, N3-SG5R-05).
+pub const PAWNIO_NOT_CHECKED: &str = "not checked: this window runs as administrator, which the device always \
+     admits; open Perfy from a standard window, or as a standard user, to check it";
+
 /// The PawnIO exposure line.
-pub fn pawnio_text(e: Exposure) -> String {
-    match e {
+pub fn pawnio_text(check: &PawnioCheck) -> String {
+    let (exposure, unclassified) = match check {
+        PawnioCheck::Privileged => return PAWNIO_NOT_CHECKED.to_owned(),
+        PawnioCheck::Opened {
+            exposure,
+            unclassified,
+        } => (*exposure, unclassified),
+    };
+    let text = match exposure {
         Exposure::NotExposed => {
             "closed to this account (only administrators can open it)".to_owned()
         }
@@ -337,6 +637,14 @@ pub fn pawnio_text(e: Exposure) -> String {
         }
         Exposure::Absent => "not installed (no PawnIO device)".to_owned(),
         Exposure::Unknown(code) => format!("check failed (Win32 error {code})"),
+    };
+    match unclassified {
+        None => text,
+        // As doctor (SG5-F08): the open was made, and the line says that the account was not classified.
+        Some(e) => format!(
+            "{text} (this window's rights could not be read: {})",
+            perfy_model::sanitize::text(e, perfy_model::sanitize::MAX_DETAIL)
+        ),
     }
 }
 
@@ -622,16 +930,35 @@ fn local_checks(ui: &mut egui::Ui, app: &mut App, checking: bool) {
                 colour,
             );
         }
-        let colour = match facts.pawnio {
-            Exposure::Exposed => widgets::error_colour(ui),
-            Exposure::Unknown(_) => widgets::warn_colour(ui),
+        // HR-5: nvml.dll's version; a refusal is in the error colour, as an AMD runtime's.
+        let colour = match &facts.nvml {
+            NvmlState::Refused(_) => widgets::error_colour(ui),
+            NvmlState::Missing | NvmlState::Read(_) => ui.visuals().text_color(),
+        };
+        row(
+            ui,
+            "NVIDIA runtime nvml.dll",
+            "nvml.dll version",
+            &nvml_text(&facts.nvml),
+            colour,
+        );
+        // A privileged window's line (BC-2401) is no finding: it keeps the text colour.
+        let colour = match &facts.pawnio {
+            PawnioCheck::Opened {
+                exposure: Exposure::Exposed,
+                ..
+            } => widgets::error_colour(ui),
+            PawnioCheck::Opened {
+                exposure: Exposure::Unknown(_),
+                ..
+            } => widgets::warn_colour(ui),
             _ => ui.visuals().text_color(),
         };
         row(
             ui,
             "PawnIO device",
             "PawnIO device",
-            &pawnio_text(facts.pawnio),
+            &pawnio_text(&facts.pawnio),
             colour,
         );
         if ui
@@ -745,18 +1072,29 @@ pub fn part_notices(entries: &[perfy_wire::ui::SourceEntry]) -> Vec<PartNotice> 
         .collect()
 }
 
-/// "13 of 16 sources Ok; 3 need the agent", each source name counted once.
+/// "13 of 16 sources Ok; 2 have no device on this computer; 3 need the agent", each source name counted once. A
+/// source whose device this computer does not have ([`crate::ui::support::no_device`], DEC-167) is counted apart,
+/// not in the "of 16".
 pub fn sources_summary(status: &perfy_wire::ui::StatusReply) -> String {
     let sources = merged_sources(&status.sources);
-    let total = sources.len();
+    let absent = sources
+        .iter()
+        .filter(|e| crate::ui::support::no_device(e.source.as_str(), &e.status))
+        .count();
+    let total = sources.len().saturating_sub(absent);
     let ok = sources.iter().filter(|e| e.status.is_ok()).count();
     let agent = sources
         .iter()
         .filter(|e| e.status.reason() == Some(ReasonCode::NoAgentInSession))
         .count();
     let mut text = format!("{ok} of {total} sources Ok");
+    if absent > 0 {
+        let verb = if absent == 1 { "has" } else { "have" };
+        text.push_str(&format!("; {absent} {verb} no device on this computer"));
+    }
     if agent > 0 {
-        text.push_str(&format!("; {agent} need the agent"));
+        let verb = if agent == 1 { "needs" } else { "need" };
+        text.push_str(&format!("; {agent} {verb} the agent"));
     }
     text
 }
@@ -834,6 +1172,8 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
             .is_some_and(|f| f.agent == AgentOffer::Available);
     page_card(ui, "Sources", |ui| {
         widgets::named_value(ui, "Sources summary", &sources_summary(&status), false);
+        // DEC-166: a source back from a safety stop says so once.
+        crate::ui::off::back_lines(ui, &app.model);
         ui.add_space(4.0);
         // BC-406: the columns fit the card at every window width: below `NARROW_SOURCES` the feeds take a line of
         // their own under the row. Before, the table kept 560 points in a horizontal scroll area whose bar is
@@ -895,9 +1235,14 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
                         .iter()
                         .any(|other| *other != id && metrics.contains_key(*other)))
         };
+        // DEC-166: Now's off notice asks for the row of its source.
+        let scroll_to = ui
+            .ctx()
+            .data_mut(|d| d.remove_temp::<String>(row_scroll_id()));
         for entry in &merged_sources(&status.sources) {
             let id = entry.source.as_str();
             let known = source_names::lookup(id);
+            let row_top = ui.cursor().top();
             ui.horizontal_top(|ui| {
                 cell(ui, col(0), |ui| {
                     let name = source_names::display_name(id);
@@ -956,7 +1301,12 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
             }
             let reason = reason_line(&entry.status)
                 .or_else(|| silent(id, &entry.status).then(|| OK_WITHOUT_SERIES.to_owned()));
-            if let Some(reason) = reason {
+            if crate::ui::tone::safety_stop(&entry.status) {
+                ui.horizontal_top(|ui| {
+                    ui.add_space(16.0);
+                    ui.vertical(|ui| off_lines(ui, id, &entry.status));
+                });
+            } else if let Some(reason) = reason {
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(16.0);
                     let r = ui.label(RichText::new(&reason).weak());
@@ -978,6 +1328,13 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
                 });
             }
             ui.add_space(2.0);
+            if scroll_to.as_deref() == Some(id) {
+                let rect = egui::Rect::from_x_y_ranges(
+                    ui.max_rect().x_range(),
+                    row_top..=ui.cursor().top(),
+                );
+                ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+            }
         }
     });
     let model = &app.model;
@@ -1085,6 +1442,7 @@ pub const GROUPS: [(&str, &[&str]); 8] = [
         &[
             "os",
             "power",
+            "sleep",
             "vbs",
             "hvci",
             "wsl",
@@ -1104,6 +1462,8 @@ const KEY_LABELS: &[(&str, &str)] = &[
     ("system.manufacturer", "System maker"),
     ("system.product", "System model"),
     ("system.sku", "System SKU"),
+    ("system.chassis", "Chassis"),
+    ("system.lid", "Lid"),
     ("oemtool.dell.dcu", "Dell Command | Update"),
     ("oemtool.hp.hpsa", "HP Support Assistant"),
     ("oemtool.lenovo.su", "Lenovo System Update"),
@@ -1126,6 +1486,8 @@ const KEY_LABELS: &[(&str, &str)] = &[
     ("display.count", "Displays"),
     ("disk.count", "Disks"),
     ("net.count", "Network adapters"),
+    ("battery.count", "Batteries"),
+    ("sleep.modern_standby", "Modern Standby"),
     ("os.build", "Windows build"),
     ("os.edition", "Windows edition"),
     ("os.version", "Windows version"),
@@ -1161,7 +1523,7 @@ const KEY_LABELS: &[(&str, &str)] = &[
 ];
 
 /// Display names of key families, for keys without a label of their own (`gpu.error` -> "GPU error").
-const FAMILY_NAMES: [(&str, &str); 22] = [
+const FAMILY_NAMES: [(&str, &str); 24] = [
     ("bios", "BIOS"),
     ("system", "System"),
     ("board", "Board"),
@@ -1176,6 +1538,8 @@ const FAMILY_NAMES: [(&str, &str); 22] = [
     ("display", "Display"),
     ("disk", "Disk"),
     ("net", "Network"),
+    ("battery", "Battery"),
+    ("sleep", "Sleep"),
     ("os", "Windows"),
     ("power", "Power plan"),
     ("vbs", "Virtualization-based security"),
@@ -1194,7 +1558,7 @@ struct Family {
     fields: &'static [(&'static str, &'static str)],
 }
 
-const FAMILIES: [Family; 8] = [
+const FAMILIES: [Family; 9] = [
     Family {
         prefix: "cpu",
         label: "CPU",
@@ -1249,12 +1613,24 @@ const FAMILIES: [Family; 8] = [
     Family {
         prefix: "disk",
         label: "Disk",
-        fields: &[("model", ""), ("class", "")],
+        fields: &[("model", ""), ("class", ""), ("bus", "")],
     },
     Family {
         prefix: "net",
         label: "Network adapter",
         fields: &[("alias", "")],
+    },
+    Family {
+        prefix: "battery",
+        label: "Battery",
+        fields: &[
+            ("name", ""),
+            ("maker", ""),
+            ("kind", ""),
+            ("chemistry", ""),
+            ("design", "design "),
+            ("units", ""),
+        ],
     },
     Family {
         prefix: "path",
@@ -1384,6 +1760,40 @@ fn shown_value(profile: &FormatProfile, key: &str, field: &str, value: &str) -> 
             "unknown" => "unknown medium".to_owned(),
             other => other.to_owned(),
         },
+        // PG-03: the drive's bus (`perfy_win::storage::bus_name`) in words.
+        ("disk", "bus") => match value {
+            "nvme" => "NVMe bus",
+            "sata" => "SATA bus",
+            "ata" => "ATA bus",
+            "raid" => "RAID controller",
+            "scsi" => "SCSI bus",
+            "sas" => "SAS bus",
+            "usb" => "USB",
+            "spaces" => "Storage Spaces",
+            "sd" => "SD card",
+            "mmc" => "MMC card",
+            "virtual" => "virtual disk",
+            "file-backed" => "file-backed virtual disk",
+            "other" => "other bus",
+            other => other,
+        }
+        .to_owned(),
+        // LAP-06: a system battery or a UPS; capacities in mWh are the norm, so only relative units are said.
+        ("battery", "kind") => match value {
+            "system" => "system battery".to_owned(),
+            "ups" => "UPS".to_owned(),
+            other => other.to_owned(),
+        },
+        ("battery", "units") => match value {
+            "mWh" => return None,
+            "relative" => "relative capacity units".to_owned(),
+            other => other.to_owned(),
+        },
+        _ if key == "system.chassis" => match value {
+            "all_in_one" => "all-in-one".to_owned(),
+            "mini_pc" => "mini PC".to_owned(),
+            other => other.to_owned(),
+        },
         ("memory", "manufacturer") if value.is_empty() || value.eq_ignore_ascii_case("unknown") => {
             return None;
         }
@@ -1437,9 +1847,10 @@ fn l3_size(profile: &FormatProfile, value: &str) -> String {
 
 /// The label of a CPU fact of the inventory that depends on the CPU: "L3 cache, CCD 0 (V-Cache)" for
 /// `cpu.pkg0.ccd0.l3_bytes` when CCD 0 is the V-Cache CCD (by `facts`, else the relative rule `vcache`; package 0
-/// only); "L3 cache, package 1 CCD 0" on a second package; the other facts of a core group (L2 size, kind, cores,
-/// logical processors, efficiency class) name the group the same way, with "P-cores" and "E-cores 1" on a hybrid
-/// part and no group name when there is one ("L3 cache"); "Hyper-Threading" for `cpu.smt` on an Intel CPU.
+/// only); "L3 cache, package 1 CCD 0" on a second package; the other facts of a core group (L2 size as "L2 cache
+/// per core" or, for an E-core cluster, "per cluster", kind, cores, logical processors, efficiency class) name the
+/// group the same way, with "P-cores" and "E-cores 1" on a hybrid part and no group name when there is one ("L3
+/// cache"); "Hyper-Threading" for `cpu.smt` on an Intel CPU.
 fn cpu_fact_label(
     key: &str,
     facts: &crate::ui::cpu_view::CpuFacts,
@@ -1456,7 +1867,10 @@ fn cpu_fact_label(
     let (package, ccd, field) = crate::ui::cpu_view::group_key(key)?;
     let what = match field {
         "l3_bytes" => "L3 cache",
-        "l2_bytes" => "L2 cache",
+        // LV-06 (BC-2852): `.l2_bytes` is the L2 of the group's first core, or an E-core cluster's shared L2
+        // (sensors.md §3.2), not the group's total as the L3 beside it is: the label says which.
+        "l2_bytes" if facts.kind(package, ccd) == GroupKind::ECluster => "L2 cache per cluster",
+        "l2_bytes" => "L2 cache per core",
         "kind" => "Core group kind",
         "cores" => "Cores",
         "lps" => "Logical processors",
@@ -1516,9 +1930,10 @@ fn in_gib(profile: &FormatProfile, text: &str) -> String {
 
 /// `text` with the space between a number and its unit made a no-break space, so that "1100 mV" never wraps
 /// between the two.
-fn units_kept(text: &str) -> String {
-    const UNITS: [&str; 11] = [
-        "mV", "V", "MT/s", "MHz", "Hz", "KiB", "MiB", "GiB", "TiB", "GB", "TB",
+pub(crate) fn units_kept(text: &str) -> String {
+    // LAP-06: a battery's design capacity in Wh.
+    const UNITS: [&str; 12] = [
+        "mV", "V", "MT/s", "MHz", "Hz", "KiB", "MiB", "GiB", "TiB", "GB", "TB", "Wh",
     ];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -1574,6 +1989,12 @@ fn instance(key: &str) -> Option<(&'static Family, u32, &str)> {
         let (n, field) = rest.split_once('.')?;
         Some((f, n.parse().ok()?, field))
     })
+}
+
+/// The family prefix, the family's label, the index and the field of an instance key (`gpu.1.device` → "gpu",
+/// "GPU", 1, "device"), for the change rows that name devices by identity (85b); `None` for another key.
+pub(crate) fn key_instance(key: &str) -> Option<(&'static str, &'static str, u32, &str)> {
+    instance(key).map(|(f, n, field)| (f.prefix, f.label, n, field))
 }
 
 /// "Slots" for `memory.slots`, "BitLocker C:" for `bitlocker.c`; else the family's name and the key's other words
@@ -1701,6 +2122,36 @@ fn disk_positions(items: &[(String, String)]) -> std::collections::BTreeMap<u32,
         .collect()
 }
 
+/// The words of a core group's kind fact on a CPU that is not Intel's (BC-2752, cpu-support.md §5.4 and §7.1): the
+/// collector's `p_cores` and `e_cluster` only say "the highest efficiency class" and "a cluster of a lower class",
+/// so an AMD part with compact cores reads "faster cores" and "slower cores", never "P-cores" or "E-core cluster";
+/// `None` for any other key or value (Intel keeps its words in `shown_value`).
+fn kind_words(key: &str, value: &str, facts: &crate::ui::cpu_view::CpuFacts) -> Option<String> {
+    let kind = crate::ui::cpu_view::group_key(key).is_some_and(|(_, _, field)| field == "kind");
+    if !kind || facts.vendor() == crate::ui::cpu_view::Vendor::Intel {
+        return None;
+    }
+    match value {
+        "p_cores" => Some("faster cores".to_owned()),
+        "e_cluster" => Some("slower cores".to_owned()),
+        _ => None,
+    }
+}
+
+/// The group of the battery facts (`battery.*`) on a computer with a battery ([`has_battery`], DEC-168); without
+/// one they stay in "Other".
+pub const BATTERY_GROUP: &str = "Battery";
+
+/// Whether the inventory says this computer has a battery: `battery.count` is a whole number above 0. Absent, 0 or
+/// unparsable is no battery (the collector leaves the count out when it could not read every battery, LAP-05).
+pub fn has_battery(items: &[(String, String)]) -> bool {
+    items
+        .iter()
+        .find(|(k, _)| k == "battery.count")
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        .is_some_and(|n| n > 0)
+}
+
 /// The inventory as groups of rows (UIR-41): instance keys (`memory.0.*`) become one row per instance with the
 /// rated and configured speeds side by side; single keys keep a row each. Values are escaped.
 pub fn inventory_groups(
@@ -1708,7 +2159,12 @@ pub fn inventory_groups(
     items: &[(String, String)],
 ) -> Vec<(&'static str, Vec<InventoryRow>)> {
     use std::collections::BTreeMap;
-    let order: Vec<&'static str> = GROUPS.iter().map(|g| g.0).chain(["Other"]).collect();
+    let order: Vec<&'static str> = GROUPS
+        .iter()
+        .map(|g| g.0)
+        .chain([BATTERY_GROUP, "Other"])
+        .collect();
+    let battery = has_battery(items);
     let gpu_at = gpu_positions(items);
     let disk_at = disk_positions(items);
     let vcache =
@@ -1725,12 +2181,17 @@ pub fn inventory_groups(
         let value = if key.starts_with("not_available.") {
             NOT_READ_NO_AGENT.to_owned()
         } else {
-            received.clone()
+            kind_words(key, &received, &cpu_facts).unwrap_or_else(|| received.clone())
+        };
+        // DEC-168: the battery facts have a group of their own only on a computer with a battery.
+        let name = match group_of(key) {
+            "Other" if battery && key.split('.').next() == Some("battery") => BATTERY_GROUP,
+            g => g,
         };
         let group = order
             .iter()
-            .position(|g| *g == group_of(key))
-            .unwrap_or(order.len() - 1);
+            .position(|g| *g == name)
+            .unwrap_or(order.len().saturating_sub(1));
         let (row, label, field) = match instance(key) {
             Some((f, n, field)) => {
                 // GPU-ORDER, LB-13: a GPU's and a disk's number is its display position.
@@ -1931,6 +2392,39 @@ mod tests {
         );
     }
 
+    /// Bug class BC-2852 (LV-06): a core group's L2 size is one core's, or an E-core cluster's shared L2, so its
+    /// label says so ("L2 cache, CCD 0 (V-Cache): 1 MiB" read as the CCD's L2 beside its 96 MiB L3, while the CCD has
+    /// 8 MiB of L2); the L3 beside it is the group's and keeps its label.
+    #[test]
+    fn the_l2_size_of_a_core_group_is_labelled_per_core_or_per_cluster() {
+        let amd = crate::ui::cpu_view::CpuFacts::from_items([
+            ("cpu.vendor", "AuthenticAMD"),
+            ("cpu.pkg0.ccd0.kind", "ccd"),
+            ("cpu.pkg0.ccd0.l3_bytes", "100663296"),
+            ("cpu.pkg0.ccd1.kind", "ccd"),
+            ("cpu.pkg0.ccd1.l3_bytes", "33554432"),
+        ]);
+        let label = |facts, key| cpu_fact_label(key, facts, None);
+        assert_eq!(
+            label(&amd, "cpu.pkg0.ccd0.l2_bytes").as_deref(),
+            Some("L2 cache per core, CCD 0 (V-Cache)")
+        );
+        assert_eq!(
+            label(&amd, "cpu.pkg0.ccd0.l3_bytes").as_deref(),
+            Some("L3 cache, CCD 0 (V-Cache)")
+        );
+        let hybrid = crate::ui::cpu_view::CpuFacts::from_items([
+            ("cpu.vendor", "GenuineIntel"),
+            ("cpu.hybrid", "yes"),
+            ("cpu.pkg0.ccd0.kind", "p_cores"),
+            ("cpu.pkg0.ccd1.kind", "e_cluster"),
+        ]);
+        let p = label(&hybrid, "cpu.pkg0.ccd0.l2_bytes").unwrap_or_default();
+        let e = label(&hybrid, "cpu.pkg0.ccd1.l2_bytes").unwrap_or_default();
+        assert!(p.starts_with("L2 cache per core, "), "{p}");
+        assert!(e.starts_with("L2 cache per cluster, "), "{e}");
+    }
+
     /// BC-1035: the sizes and voltages the inventory rows rewrite follow the profile's number style (a decimal
     /// comma for this user, a point for en-US), never a hard-coded point.
     #[test]
@@ -2061,6 +2555,55 @@ mod tests {
         assert_eq!(group_of("oemtool.hp.hpsa"), "BIOS and board");
     }
 
+    /// BC-2752: the kind fact of a core group reads "P-cores" on Intel and "faster cores" on an AMD part with compact
+    /// cores in two efficiency classes; the group is named neutrally there.
+    #[test]
+    fn the_core_group_kind_is_worded_by_the_vendor() {
+        let kinds = |vendor: &str| {
+            let groups = inventory_groups(
+                &FormatProfile::en_us(),
+                &items(&[
+                    ("cpu.vendor", vendor),
+                    ("cpu.pkg0.ccd0.kind", "p_cores"),
+                    ("cpu.pkg0.ccd1.kind", "e_cluster"),
+                ]),
+            );
+            let mut rows: Vec<(String, String)> = groups
+                .iter()
+                .flat_map(|(_, rows)| rows)
+                .filter(|r| r.label.starts_with("Core group kind"))
+                .map(|r| (r.label.clone(), r.text.clone()))
+                .collect();
+            rows.sort();
+            rows
+        };
+        let amd = kinds("AuthenticAMD");
+        assert_eq!(
+            amd,
+            [
+                (
+                    "Core group kind, Core group 0".to_owned(),
+                    "faster cores".to_owned()
+                ),
+                (
+                    "Core group kind, Core group 1".to_owned(),
+                    "slower cores".to_owned()
+                ),
+            ]
+        );
+        let intel = kinds("GenuineIntel");
+        assert_eq!(
+            intel,
+            [
+                (
+                    "Core group kind, E-cores 1".to_owned(),
+                    "E-core cluster".to_owned()
+                ),
+                ("Core group kind, P-cores".to_owned(), "P-cores".to_owned()),
+            ]
+        );
+    }
+
     /// LC-19: the page file's mode, setting and files are one row "Page file", in words, whatever its mode; the keys
     /// stay in the row's hover text.
     #[test]
@@ -2150,6 +2693,75 @@ mod tests {
             .find(|r| r.label == "Disk 1")
             .expect("disk 1");
         assert!(first.raw.contains(&"disk.3.model = System".to_owned()));
+    }
+
+    /// The labels of the rows of `group` in `groups`.
+    fn labels_in<'g>(groups: &'g [(&'static str, Vec<InventoryRow>)], group: &str) -> Vec<&'g str> {
+        groups
+            .iter()
+            .filter(|(g, _)| *g == group)
+            .flat_map(|(_, rows)| rows.iter().map(|r| r.label.as_str()))
+            .collect()
+    }
+
+    /// DEC-168 (#123): with a battery the battery facts are a Battery group, between Network and Other; the
+    /// chassis, the lid and Modern Standby stay with the board and the OS.
+    #[test]
+    fn the_battery_facts_are_a_group_of_their_own_on_a_computer_with_a_battery() {
+        let groups = inventory_groups(
+            &FormatProfile::en_us(),
+            &items(&[
+                ("battery.count", "1"),
+                ("battery.0.name", "Laptop battery"),
+                ("battery.0.design", "72.0 Wh"),
+                ("battery.error", "one interface not read"),
+                ("net.count", "1"),
+                ("system.chassis", "notebook"),
+                ("sleep.modern_standby", "yes"),
+                ("future.key", "x"),
+            ]),
+        );
+        let names: Vec<&str> = groups.iter().map(|(g, _)| *g).collect();
+        assert_eq!(
+            names,
+            ["BIOS and board", "Network", "OS", "Battery", "Other"]
+        );
+        assert_eq!(
+            labels_in(&groups, "Battery"),
+            ["Battery 1", "Batteries", "Battery error"]
+        );
+        assert_eq!(labels_in(&groups, "Other"), ["Future key"]);
+    }
+
+    /// DEC-168: without a battery count above 0 (absent, 0, negative, not a number, markup, beyond u64) the battery
+    /// facts stay in Other, none is lost and no Battery group exists.
+    #[test]
+    fn without_a_battery_the_battery_facts_stay_in_other() {
+        for count in [
+            None,
+            Some("0"),
+            Some("-1"),
+            Some("NaN"),
+            Some("1.5"),
+            Some("<b>2</b>"),
+            Some("99999999999999999999999"),
+            Some(""),
+        ] {
+            let mut list = vec![
+                ("battery.0.name", "Laptop battery"),
+                ("battery.error", "timed out"),
+            ];
+            if let Some(c) = count {
+                list.push(("battery.count", c));
+            }
+            let all = items(&list);
+            assert!(!has_battery(&all), "{count:?}");
+            let groups = inventory_groups(&FormatProfile::en_us(), &all);
+            assert!(groups.iter().all(|(g, _)| *g != BATTERY_GROUP), "{count:?}");
+            let other = labels_in(&groups, "Other");
+            assert_eq!(other.len(), list.len(), "{count:?}: {other:?}");
+        }
+        assert!(has_battery(&items(&[("battery.count", " 2 ")])));
     }
 
     /// UIR-41, UIF-66: rated and configured memory speeds on one row, rows grouped by component in a fixed order.

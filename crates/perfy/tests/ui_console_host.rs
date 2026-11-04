@@ -6,6 +6,8 @@
 //! The collector executable is the workspace build's `perfy-collector.exe` next to this test's `deps` folder
 //! (`cargo nextest run --workspace` builds it); the test fails with a clear message when it is missing.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;

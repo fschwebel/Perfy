@@ -31,11 +31,13 @@ pub const DEFAULT_CHARTS: [(&str, &[&str]); 7] = [
 ];
 
 /// The value metrics whose chart draws a limit, with the limit's metric (UIR-22).
-pub const LIMITS: [(&str, &str); 4] = [
+pub const LIMITS: [(&str, &str); 5] = [
     ("cpu.ppt", "cpu.ppt.limit"),
     ("cpu.tdc", "cpu.tdc.limit"),
     ("cpu.edc", "cpu.edc.limit"),
     ("cpu.tctl", "cpu.htc.limit"),
+    // CP2-11 G5: Intel's package temperature with TjMax.
+    ("cpu.temp.package", "cpu.temp.limit"),
 ];
 
 /// Whether `metric` is a limit drawn with its value ([`LIMITS`]).
@@ -66,7 +68,8 @@ pub fn preferred(model: &Model, ids: &[SeriesId]) -> Vec<SeriesId> {
         .collect()
 }
 
-/// `ids` and, after them, the limit series of their PPT, TDC, EDC and Tctl series on the same entity, each once.
+/// `ids` and, after them, the limit series of their PPT, TDC, EDC, Tctl and package temperature series on the same
+/// entity, each once.
 pub fn with_limits(model: &Model, ids: &[SeriesId]) -> Vec<SeriesId> {
     let mut out = ids.to_vec();
     for id in ids {

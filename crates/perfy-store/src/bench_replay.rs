@@ -271,6 +271,7 @@ mod tests {
                     saturated_threads: 0,
                     session: None,
                     in_run: false,
+                    run_render: false,
                     gpu: None,
                 }],
                 other: OtherBucket::default(),

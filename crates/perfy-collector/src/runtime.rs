@@ -11,9 +11,10 @@ use crate::ipc::ring::LiveRing;
 use crate::replay::record::Recorder;
 use perfy_collect::groups::GroupSpec;
 use perfy_collect::inventory::InventoryTask;
-use perfy_collect::provider::{Factory, Provider, RuntimeEvent};
+use perfy_collect::provider::{Factory, Provider, RuntimeEvent, Unstarted};
 use perfy_collect::providers::{
-    cpu, disk, disk_fill, disk_health, gpu, memory, net, power, process, self_cost,
+    battery, cpu, disk, disk_fill, disk_health, gpu, memory, net, power, power_mode, process,
+    self_cost,
 };
 use perfy_collect::register::{self, Registration, SeriesRegistrar, SinkError};
 use perfy_collect::runtime::{
@@ -37,7 +38,7 @@ use std::time::Duration;
 const SUSPEND_ACK: Duration = Duration::from_millis(1_500);
 
 /// The native providers, by name for the messages of providers that cannot run here.
-const NATIVE: [(&str, Factory); 13] = [
+const NATIVE: [(&str, Factory); 15] = [
     ("cpu", cpu::factory),
     ("memory", memory::factory),
     ("cpu power", power::factory),
@@ -50,7 +51,29 @@ const NATIVE: [(&str, Factory); 13] = [
     ("disk fill", disk_fill::factory),
     ("network", net::factory),
     ("wi-fi", net::wlan_factory),
+    ("power mode", power_mode::factory),
+    ("battery", battery::factory),
     ("self-cost", self_cost::factory),
+];
+
+/// The source name each provider of [`NATIVE`] reports, in the same order: the source of its status when its
+/// factory fails (SIDE-01; `every_native_factory_reports_the_source_of_its_row` keeps the two in step).
+const NATIVE_SOURCES: [&str; 15] = [
+    cpu::SOURCE,
+    memory::SOURCE,
+    power::SOURCE,
+    process::SOURCE,
+    gpu::SOURCE_PDH,
+    gpu::SOURCE_D3DKMT,
+    disk::SOURCE,
+    disk_health::NVME_SOURCE,
+    disk_health::ATA_SOURCE,
+    disk_fill::SOURCE,
+    net::SOURCE,
+    net::SOURCE_WLAN,
+    power_mode::SOURCE,
+    battery::SOURCE,
+    self_cost::SOURCE,
 ];
 
 /// The native provider factories with their names (the `doctor` runs each once).
@@ -58,23 +81,50 @@ pub fn native_factories() -> &'static [(&'static str, Factory)] {
     &NATIVE
 }
 
-/// Builds the providers of `source`. A native provider that cannot run on this machine is left out, with
-/// one line in `skipped`. A replay's providers come from its trace ([`crate::replay`], opened by the host).
+/// Builds the providers of `source`. A native provider that cannot run on this machine keeps a status:
+/// [`from_factories`]. A replay's providers come from its trace ([`crate::replay`], opened by the host).
 pub fn providers(source: &Source, skipped: &mut Vec<String>) -> Vec<Box<dyn Provider>> {
     match source {
         Source::None | Source::Replay(_) => Vec::new(),
         Source::Synthetic => vec![Box::new(crate::synthetic::Synthetic)],
-        Source::Native => NATIVE
-            .iter()
-            .filter_map(|(name, factory)| match factory() {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    skipped.push(format!("provider {name} not started: {e}"));
-                    None
-                }
-            })
-            .collect(),
+        Source::Native => from_factories(
+            NATIVE
+                .iter()
+                .zip(NATIVE_SOURCES)
+                .map(|((name, factory), source)| (*name, source, *factory)),
+            skipped,
+        ),
     }
+}
+
+/// The providers of `factories` (name, source name, factory). A factory that fails gives its source an
+/// [`Unstarted`] provider, which reports the factory's error as the source's `Unavailable` status with its reason
+/// (SIDE-01: a source without a status read as "not known" in the window), and one line in `skipped`. N4-COL-04
+/// (BC-405): not when a provider that started reports the same source name (the GPU and the disk counters are
+/// both `pdh`): that source has its status, and the window keeps the worse one of a shared name.
+pub fn from_factories<'a>(
+    factories: impl IntoIterator<Item = (&'a str, &'a str, Factory)>,
+    skipped: &mut Vec<String>,
+) -> Vec<Box<dyn Provider>> {
+    let built: Vec<_> = factories
+        .into_iter()
+        .map(|(name, source, factory)| (name, source, factory()))
+        .collect();
+    let started: std::collections::HashSet<String> = built
+        .iter()
+        .filter_map(|(_, _, r)| r.as_ref().ok().map(|p| p.source().to_owned()))
+        .collect();
+    built
+        .into_iter()
+        .filter_map(|(name, source, built)| match built {
+            Ok(p) => Some(p),
+            Err(e) => {
+                skipped.push(format!("provider {name} not started: {e}"));
+                (!started.contains(source))
+                    .then(|| Box::new(Unstarted::new(source, &e)) as Box<dyn Provider>)
+            }
+        })
+        .collect()
 }
 
 /// Registers groups and series with the writer before its thread starts.
@@ -142,6 +192,29 @@ impl Sink {
         if let Some(online) = &mut self.online {
             online.stop();
         }
+    }
+
+    /// A sink with the online classifier `online` and no ring, logger or recorder: the analytics tests' harness
+    /// holds its classifier in one, so that a series registered after the start goes through
+    /// [`FrameSink::register_series`] as on the service (N4-COL-03).
+    #[cfg(test)]
+    pub(crate) fn with_online(store: StoreSink, online: Online) -> Sink {
+        Sink {
+            online: Some(online),
+            ..Sink::new(store, None, crate::logging::null())
+        }
+    }
+
+    /// The online classifier, if any (tests).
+    #[cfg(test)]
+    pub(crate) fn online(&self) -> Option<&Online> {
+        self.online.as_ref()
+    }
+
+    /// The online classifier, if any (tests).
+    #[cfg(test)]
+    pub(crate) fn online_mut(&mut self) -> Option<&mut Online> {
+        self.online.as_mut()
     }
 
     /// Ends the recording, if any: its summary line, or an error when the file is incomplete.
@@ -232,15 +305,21 @@ impl FrameSink for Sink {
             .map_err(SinkError)
     }
 
-    /// Series described after a device or configuration change.
+    /// Series described after a device or configuration change, or by an agent that declared them; the online
+    /// classifier binds those it reads from its next second (LE-02).
     fn register_series(
         &mut self,
         desc: &SeriesDesc,
         group: GroupId,
     ) -> Result<SeriesId, SinkError> {
-        self.store
+        let id = self
+            .store
             .register_series(desc, group, REGISTER_TIMEOUT)
-            .map_err(SinkError)
+            .map_err(SinkError)?;
+        if let Some(online) = &mut self.online {
+            online.register(id, desc);
+        }
+        Ok(id)
     }
 
     /// Suspend, resume and clock-step records become store events (committed with the next stage row or
@@ -483,6 +562,7 @@ mod tests {
                     gpu: None,
                     session: None,
                     in_run: false,
+                    run_render: false,
                 }],
                 other: OtherBucket::default(),
                 foreground: None,
@@ -572,6 +652,91 @@ mod tests {
     /// Provider series that still differ from their catalogue row, as (metric, source): the provider change is
     /// listed in docs/design/metrics.md §4. Remove an entry when its provider follows the catalogue.
     const PENDING: &[(&str, &str)] = &[];
+
+    fn absent() -> Result<Box<dyn Provider>, perfy_collect::provider::ProviderError> {
+        Err(perfy_collect::provider::ProviderError::Unavailable {
+            reason: perfy_model::status::ReasonCode::NotPresent,
+            detail: "no such device (injected)".to_owned(),
+        })
+    }
+
+    fn present() -> Result<Box<dyn Provider>, perfy_collect::provider::ProviderError> {
+        Ok(Box::new(crate::synthetic::Synthetic))
+    }
+
+    /// SIDE-01: a factory that fails gives its source an entry that reports the failure with its reason at every
+    /// call (the window named a source without a status "not known"), and a line in `skipped`; a factory that
+    /// works gives its provider.
+    #[test]
+    fn a_failing_factory_leaves_its_source_with_its_reason() {
+        let mut skipped = Vec::new();
+        let mut got = from_factories(
+            [
+                ("wi-fi", "wlan", absent as Factory),
+                ("synthetic", "synthetic", present as Factory),
+            ],
+            &mut skipped,
+        );
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(
+            skipped[0].starts_with("provider wi-fi not started:"),
+            "{skipped:?}"
+        );
+        let sources: Vec<String> = got.iter().map(|p| p.source().to_owned()).collect();
+        assert_eq!(sources, ["wlan", "synthetic"]);
+        let ctx = perfy_collect::provider::TickCtx {
+            tick: Timestamp::from_secs(T0),
+            qpc: perfy_model::time::QpcInstant(0),
+            qpc_frequency: 10_000_000,
+        };
+        let mut out = perfy_collect::provider::FrameWriter::new();
+        let wlan = got.first_mut().expect("wlan");
+        assert!(wlan.describe().is_empty());
+        assert!(matches!(
+            wlan.sample(&ctx, &mut out),
+            Err(perfy_collect::provider::ProviderError::Unavailable {
+                reason: perfy_model::status::ReasonCode::NotPresent,
+                ..
+            })
+        ));
+    }
+
+    /// N4-COL-04 (BC-405): a factory that fails under a source name that a started provider reports (the GPU
+    /// counters' `pdh` next to the disk counters') adds no entry: the started provider's status stands for the
+    /// name, in either order, and the failure is still a line in `skipped`.
+    #[test]
+    fn a_failing_factory_under_a_started_providers_source_name_adds_no_status() {
+        for order in [
+            [
+                ("gpu", "synthetic", absent as Factory),
+                ("synthetic", "synthetic", present as Factory),
+            ],
+            [
+                ("synthetic", "synthetic", present as Factory),
+                ("gpu", "synthetic", absent as Factory),
+            ],
+        ] {
+            let mut skipped = Vec::new();
+            let got = from_factories(order, &mut skipped);
+            assert_eq!(skipped.len(), 1, "{skipped:?}");
+            assert_eq!(got.len(), 1, "only the started provider");
+            assert!(
+                !got.iter().any(|p| p.describe().is_empty()),
+                "no Unstarted entry (it describes no series)"
+            );
+        }
+    }
+
+    /// SIDE-01: each native factory that runs here reports the source name of its row, so a failing one is
+    /// reported under the name the window knows.
+    #[test]
+    fn os_every_native_factory_reports_the_source_of_its_row() {
+        for ((name, factory), source) in NATIVE.iter().zip(NATIVE_SOURCES) {
+            if let Ok(p) = factory() {
+                assert_eq!(p.source(), source, "{name}");
+            }
+        }
+    }
 
     /// Every series the native providers describe on this machine is in the metric catalogue with the
     /// catalogue's unit, kind, resolution, source and entity form.

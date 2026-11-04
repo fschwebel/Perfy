@@ -5,6 +5,8 @@
 //! CAPPED (app limiter) labels, their reasons and the headroom with the HAGS bias must equal those of the
 //! original inputs: the classifier's frame rules see the same frame signals through the store.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::traces;

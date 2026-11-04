@@ -8,8 +8,11 @@
 //!   of `cpu.tctl`, the discrete GPU's `gpu.temp` and `cpu.power.package` over the unit; its limiter seconds
 //!   and coverage from the per-second records (labelled seconds over the unit's length) and its classifier
 //!   versions.
-//! - Per side: the labelled seconds per workload over the window (the workload mix, from the L1 label
-//!   rollups). No coolant series exists yet, so the coolant check is reported as not checked.
+//! - Per side: the workload mix of its units: the labelled seconds per workload of every unit compared (ACTIVE
+//!   seconds with a stored label, from the per-second records read for the limiters), so that the mix check
+//!   compares what is compared. The mix of every labelled second of the window called one Gaming session
+//!   against one Compiling session comparable when both windows were mostly general use (LE-05). No coolant
+//!   series exists yet, so the coolant check is reported as not checked.
 
 use crate::workload_cmd::Names;
 use perfy_analyze::compare::{self, Comparison, Metric, Side, Unit};
@@ -21,7 +24,6 @@ use perfy_model::identity::EntityKey;
 use perfy_model::time::Timestamp;
 use perfy_store::catalogue::SeriesEntry;
 use perfy_store::event::Event;
-use perfy_store::rollup::Level;
 use perfy_store::view::StoreView;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -45,9 +47,17 @@ fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
 /// `g` includes the overall GPU utilisation) can move IDLE seconds of a GPU-only load into any workload and
 /// make the GPU dominant in any of them (AI-OFFLOAD-SPILL, #84, and the GPU `power` and `thermal` tags of
 /// GPU-POWER-CAP, #79, joined it: the first moves GPU seconds to another resource, the second changes tags and
-/// the GPU score's confidence only). A raise needs its row here
+/// the GPU score's confidence only), and v8 (PG-06: with two or more discrete GPUs the frame-related rules read the
+/// card the frames are drawn on, and the AI rule, the MEM_BW offload rule and the COMMIT and MEM_BW causes the card
+/// the model is on) can move seconds between OTHER, GAME and AI and change the dominant resource in any workload, on
+/// machines with two or more discrete GPUs only (PG-05 joined it: no V-Cache CCD among groups whose kind is not
+/// `ccd`, a tag change only), and v9 (TCTL, FPS-F01: the Tctl of a second from the Ryzen Master SDK, else PawnIO,
+/// and never erased by a source without a value) changes tags only, and v10 (DEC-172: the BUILD list, the RENDER
+/// workload ordered before AI, VM and MEDIA, rendering programs out of the GAME fallback; LV-03: IDLE seconds the gate
+/// cannot judge become unlabelled) can move seconds between GAME, BUILD, RENDER, AI, VM, MEDIA and OTHER; VR is left
+/// out (rule 1 is unchanged and first, and LV-03 changes only seconds without a workload). A raise needs its row here
 /// (`every_classifier_version_has_its_row`).
-const LABEL_CHANGES: [(u32, &[Workload]); 6] = [
+const LABEL_CHANGES: [(u32, &[Workload]); 9] = [
     (2, &[Workload::Ai, Workload::Other]),
     (3, &[Workload::Game, Workload::Other]),
     (4, &[]),
@@ -59,6 +69,31 @@ const LABEL_CHANGES: [(u32, &[Workload]); 6] = [
             Workload::Vr,
             Workload::Game,
             Workload::Build,
+            Workload::Ai,
+            Workload::Vm,
+            Workload::Media,
+            Workload::Other,
+        ],
+    ),
+    (
+        8,
+        &[
+            Workload::Vr,
+            Workload::Game,
+            Workload::Build,
+            Workload::Ai,
+            Workload::Vm,
+            Workload::Media,
+            Workload::Other,
+        ],
+    ),
+    (9, &[]),
+    (
+        10,
+        &[
+            Workload::Game,
+            Workload::Build,
+            Workload::Render,
             Workload::Ai,
             Workload::Vm,
             Workload::Media,
@@ -171,12 +206,14 @@ fn mean_of(
     Ok((n > 0).then(|| sum / n as f64))
 }
 
-/// Fills the means, limiters, coverage and versions of `u` from the store.
+/// Fills the means, limiters, coverage and versions of `u` from the store, and adds the unit's ACTIVE labelled
+/// seconds per workload (code) to `mix`.
 fn complete(
     view: &StoreView,
     names: &Names,
     sources: &Sources<'_>,
     u: &mut Unit,
+    mix: &mut BTreeMap<u8, u64>,
 ) -> Result<(), String> {
     for (m, series) in [
         (Metric::CpuTemp, &sources.cpu_temp),
@@ -200,6 +237,10 @@ fn complete(
             continue;
         }
         active += 1;
+        if let Some(w) = l.workload {
+            let n = mix.entry(w.code()).or_default();
+            *n = n.saturating_add(1);
+        }
         if let Some(d) = l.dominant() {
             let r = names.resource(d.kind, d.entity.as_str());
             *limiters
@@ -317,34 +358,6 @@ fn sessions(
         .collect())
 }
 
-/// Labelled seconds per workload over `[from, to)`.
-fn mix(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Vec<(Workload, u64)>, String> {
-    let read = view
-        .label_rollups(Level::L1, from, to)
-        .map_err(ctx("label rollups"))?;
-    let mut by: BTreeMap<u8, u64> = BTreeMap::new();
-    for r in &read.days {
-        for b in &r.buckets {
-            let start = r.bucket_start(b);
-            if start < from || start >= to {
-                continue;
-            }
-            for (c, n) in &b.combos {
-                if State::from_code(c.state).is_none_or(|s| s == State::Idle) {
-                    continue;
-                }
-                if let Some(w) = c.workload {
-                    *by.entry(w).or_default() += u64::from(*n);
-                }
-            }
-        }
-    }
-    Ok(by
-        .into_iter()
-        .filter_map(|(w, n)| Some((Workload::from_code(w)?, n)))
-        .collect())
-}
-
 fn side(
     view: &StoreView,
     names: &Names,
@@ -360,15 +373,20 @@ fn side(
     if units.len() > MAX_UNITS {
         units.drain(..units.len() - MAX_UNITS);
     }
+    // LE-05: the mix of the units compared, not of every labelled second of the window.
+    let mut mix: BTreeMap<u8, u64> = BTreeMap::new();
     for u in &mut units {
-        complete(view, names, sources, u)?;
+        complete(view, names, sources, u, &mut mix)?;
     }
     Ok(Side {
         name: name.to_owned(),
         from,
         to,
         units,
-        mix: mix(view, from, to)?,
+        mix: mix
+            .into_iter()
+            .filter_map(|(w, n)| Some((Workload::from_code(w)?, n)))
+            .collect(),
         coolant_c: None,
     })
 }

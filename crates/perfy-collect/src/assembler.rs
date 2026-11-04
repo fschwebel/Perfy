@@ -1048,6 +1048,7 @@ mod tests {
                     gpu: None,
                     session: None,
                     in_run: false,
+                    run_render: false,
                 })
                 .collect(),
             other: perfy_model::process::OtherBucket::default(),

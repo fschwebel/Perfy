@@ -699,7 +699,9 @@ fn memory(commit_peak: u64, high_seconds: u64, pressure_seconds: u64) -> Telemet
             commit_peak_bytes: commit_peak,
             commit_limit_at_peak_bytes: 82_250_000_000,
             commit_high_seconds: high_seconds,
+            commit_high_not_checked: 0,
             peak_days: 1,
+            peak_days_not_checked: 0,
             peak_holder: None,
             stress: None,
             available_min_bytes: Some(18_900_000_000),
@@ -945,6 +947,110 @@ fn d4_advises_nothing_when_only_a_stress_tool_pressed_commit() {
         "{}",
         item.summary
     );
+}
+
+/// N4-COL-01 (BC-2686): the summary a spent bound of process-row reads gives (no day's peak checked, so a typical
+/// peak of 0) is "not known", never "the pressure does not recur"; with two of seven days not checked and the other
+/// days below 90 %, the same.
+#[test]
+fn d4_with_peaks_not_checked_does_not_say_that_the_pressure_does_not_recur() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    for (peak, days, not_checked) in [(0, 0, 7), (60_000_000_000, 5, 2)] {
+        let t = memory_with(|m| {
+            m.commit_peak_bytes = peak;
+            m.peak_days = days;
+            m.peak_days_not_checked = not_checked;
+        });
+        let item = d4(Inv(Some(&s)), &t);
+        assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+        assert!(
+            item.summary.contains("were not checked for a stress tool")
+                && !item.summary.contains("does not recur"),
+            "{}",
+            item.summary
+        );
+        assert!(
+            item.missing
+                .iter()
+                .any(|m| m.contains("process rows of the commit peaks")),
+            "{:?}",
+            item.missing
+        );
+    }
+}
+
+/// N4-COL-01: a lower bound of the typical peak that already reaches 90 % of the limit shows recurring pressure; the
+/// advice says that the size comes from the days checked.
+#[test]
+fn d4_with_a_checked_typical_peak_at_the_limit_still_advises_and_names_the_days_not_checked() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let t = memory_with(|m| {
+        m.peak_days = 5;
+        m.peak_days_not_checked = 2;
+    });
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.contains("The peaks of 2 days were not checked for a stress tool")),
+        "{:?}",
+        item.notes
+    );
+}
+
+/// N4-DSR-F-02 (BC-2686, delta review F probe P2): with days not checked, the peak of the one day checked is no lower
+/// bound of the typical peak, as it may be the one extreme day (BC-950): insufficient evidence, never a pagefile size
+/// from it.
+#[test]
+fn d4_with_one_checked_day_and_days_not_checked_gives_insufficient_evidence() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let t = memory_with(|m| {
+        m.peak_days = 1;
+        m.peak_days_not_checked = 2;
+    });
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(item.state, State::InsufficientEvidence, "{}", item.summary);
+    assert!(item.actions.is_empty(), "{:?}", item.actions);
+    assert!(
+        item.summary
+            .contains("the peaks of 2 days were not checked for a stress tool"),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m.contains("process rows of the commit peaks of 2 days")),
+        "{:?}",
+        item.missing
+    );
+}
+
+/// N4-DSR-F-01 class sweep (BC-2730): the 60 s of commit at 90 % that D4 needs do not rest on seconds whose hour no
+/// stress-tool check covered: with 40 s checked and 60 s not checked, insufficient evidence; with 70 s checked, the
+/// advice as before.
+#[test]
+fn d4_needs_its_60_s_of_pressure_from_seconds_checked_for_a_stress_tool() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    for (not_checked, state) in [(60, State::InsufficientEvidence), (30, State::Advised)] {
+        let t = memory_with(|m| {
+            m.peak_days = 3;
+            m.commit_high_seconds = 100;
+            m.commit_high_not_checked = not_checked;
+        });
+        let item = d4(Inv(Some(&s)), &t);
+        assert_eq!(item.state, state, "{not_checked}: {}", item.summary);
+        if state == State::InsufficientEvidence {
+            assert!(
+                item.summary
+                    .contains("60 s of them were not checked for a stress tool")
+                    && item.actions.is_empty(),
+                "{}",
+                item.summary
+            );
+        }
+    }
 }
 
 #[test]
@@ -1455,6 +1561,53 @@ fn d3_cites_the_latest_bar_change_whatever_the_input_order() {
     }
 }
 
+/// #85 (BC-04): after the integrated GPU was turned off, the discrete GPU moved from `gpu.1` to `gpu.0`; D3 cites
+/// the discrete GPU's own Resizable BAR change (made at `gpu.1`), not the "off -> on" that the move wrote at `gpu.0`.
+#[test]
+fn d3_cites_the_discrete_gpu_s_own_bar_change_after_it_moved() {
+    let s = snap(&[
+        ("gpu.count", "1"),
+        ("gpu.0.bar_max", "16 GiB"),
+        ("gpu.0.device", "1002:7550"),
+        ("gpu.0.kind", "discrete"),
+        ("gpu.0.resizable_bar", "on"),
+        ("gpu.0.vram", "16188.5 MiB"),
+    ]);
+    let change = |days: i64, key: &str, old: Option<&str>, new: Option<&str>| ChangeEvent {
+        at: Timestamp::from_secs(NOW.saturating_sub(days.saturating_mul(86_400))),
+        key: key.to_owned(),
+        old: old.map(str::to_owned),
+        new: new.map(str::to_owned),
+    };
+    let changes = [
+        change(9, "gpu.1.resizable_bar", Some("off"), Some("on")),
+        change(2, "gpu.0.device", Some("1002:13C0"), Some("1002:7550")),
+        change(2, "gpu.0.kind", Some("integrated"), Some("discrete")),
+        change(2, "gpu.0.resizable_bar", Some("off"), Some("on")),
+        change(2, "gpu.1.device", Some("1002:7550"), None),
+        change(2, "gpu.1.kind", Some("discrete"), None),
+        change(2, "gpu.1.resizable_bar", Some("on"), None),
+    ];
+    let item = d3(Inv(Some(&s)), &changes);
+    assert_eq!(item.state, State::Ok);
+    let cited: Vec<(&Source, &str)> = item
+        .evidence
+        .iter()
+        .filter(|e| matches!(e.source, Source::Change { .. }))
+        .map(|e| (&e.source, e.value.as_str()))
+        .collect();
+    assert_eq!(
+        cited,
+        [(
+            &Source::Change {
+                key: "gpu.1.resizable_bar".to_owned(),
+                at: Timestamp::from_secs(NOW - 9 * 86_400)
+            },
+            "off -> on"
+        )]
+    );
+}
+
 #[test]
 fn d7_without_stored_episodes_cannot_judge_a_wifi_link() {
     let mut t = wifi(0, 0);
@@ -1531,5 +1684,99 @@ fn d8_ok_names_service_only_folders_in_its_summary() {
     assert_eq!(
         d8(Inv(Some(&s))).summary,
         "Every machine PATH folder is writable by administrators only."
+    );
+}
+
+// --- Memory profile name (#113 D2-DOCP) ---
+
+/// A processor `cpu` (`cpu.name`) with two modules of `kind` (`memory.<i>.type`, empty: not written).
+fn platform(cpu: &str, kind: &str) -> Snapshot {
+    let mut pairs = vec![("cpu.name", cpu)];
+    if !kind.is_empty() {
+        pairs.push(("memory.0.type", kind));
+        pairs.push(("memory.1.type", kind));
+    }
+    snap(&pairs)
+}
+
+fn d2_title(s: &Snapshot) -> &'static str {
+    crate::advice::family_title(RuleId::D2, Inv(Some(s)))
+}
+
+/// #113 (BC-2881): an AM5 processor with DDR5 names EXPO.
+#[test]
+fn the_memory_profile_is_expo_on_am5_with_ddr5() {
+    let s = platform("AMD Ryzen 9 9950X3D 16-Core Processor", "DDR5");
+    assert_eq!(d2_title(&s), "Memory profile (EXPO)");
+}
+
+/// #113 (BC-2881): an AM4 processor with DDR4 names XMP or DOCP, from the memory type or, without it, from the
+/// processor's socket; never EXPO, which DDR4 has not.
+#[test]
+fn the_memory_profile_is_xmp_or_docp_on_am4_with_ddr4() {
+    let titles = [
+        d2_title(&platform("AMD Ryzen 7 5800X3D 8-Core Processor", "DDR4")),
+        d2_title(&platform("AMD Ryzen 7 5800X3D 8-Core Processor", "")),
+        // A processor the facts do not list: the memory type alone tells the generation.
+        d2_title(&platform("AMD Ryzen 5 3600 6-Core Processor", "DDR4")),
+    ];
+    assert_eq!(titles, ["Memory profile (XMP or DOCP)"; 3]);
+}
+
+/// #113: Intel names XMP with DDR4 and DDR5.
+#[test]
+fn the_memory_profile_is_xmp_on_intel() {
+    let titles = [
+        d2_title(&platform("13th Gen Intel(R) Core(TM) i9-13900K", "DDR5")),
+        d2_title(&platform("12th Gen Intel(R) Core(TM) i5-12400F", "DDR4")),
+    ];
+    assert_eq!(titles, ["Memory profile (XMP)"; 2]);
+}
+
+/// #113: without the processor's vendor, or on AMD without the memory generation and a listed processor, the title
+/// names no profile.
+#[test]
+fn an_unknown_platform_names_no_memory_profile() {
+    let titles = [
+        d2_title(&snap(&[])),
+        d2_title(&platform("AMD Ryzen 5 3600 6-Core Processor", "")),
+        d2_title(&platform("AMD Ryzen 5 3600 6-Core Processor", "LPDDR5")),
+    ];
+    assert_eq!(titles, ["Memory profile"; 3]);
+}
+
+/// #113 (BC-2881): D2's step on AM4 with a DDR4 kit names XMP and DOCP, never EXPO.
+#[test]
+fn d2_on_am4_names_xmp_or_docp_and_never_expo() {
+    let mut pairs: Vec<(String, String)> = vec![(
+        "cpu.name".to_owned(),
+        "AMD Ryzen 7 5800X3D 8-Core Processor".to_owned(),
+    )];
+    for i in 0..2 {
+        for (k, v) in [
+            ("part_number", "F4-3600C16D-32GTZNC"),
+            ("size", "16 GiB"),
+            ("speed", "2133 MT/s"),
+            ("configured_speed", "2133 MT/s"),
+            ("type", "DDR4"),
+        ] {
+            pairs.push((format!("memory.{i}.{k}"), v.to_owned()));
+        }
+    }
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let s = snap(&refs);
+    let item = d2(
+        Inv(Some(&s)),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    );
+    let texts = item.user_texts().join("\n");
+    assert!(
+        item.state == State::Advised && texts.contains("DOCP") && !texts.contains("EXPO"),
+        "{item:?}"
     );
 }

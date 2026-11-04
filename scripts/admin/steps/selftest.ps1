@@ -44,11 +44,11 @@ try {
     $modeText = if ($mode) { [string]$mode.Value } else { 'absent' }
     Add-PerfyStep -Result $result -Name 'admin-approval-mode' -Ok $true -Detail ('TypeOfAdminApprovalMode=' + $modeText)
 
-    Remove-PerfyOldStaging -Keep $Staging
-    Add-PerfyStep -Result $result -Name 'old-staging-cleanup' -Ok $true
+    Remove-PerfyOldStaging -Keep $Staging -Result $result
 
     foreach ($step in $result.steps) {
-        if (-not $step.ok) { $exitCode = 1 }
+        # W2S-F05: a staging folder left (staging-cleanup) is shown, the step's own work sets the exit code.
+        if ((-not $step.ok) -and ($step.name -cne 'staging-cleanup')) { $exitCode = 1 }
     }
 }
 catch {

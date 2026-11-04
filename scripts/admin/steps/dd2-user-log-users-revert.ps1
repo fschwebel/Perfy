@@ -1,11 +1,14 @@
 #Requires -RunAsAdministrator
-# Staged step DD2 revert (DEC-96, M8.8): adds the reader's own account (by its SID, -ReaderSid) back to Performance
-# Log Users (S-1-5-32-559), reads the membership back by SID, and records the result: the undo of
-# dd2-user-log-users.ps1 (its -Revert switch, as an entry script of its own because the staged bootstrap passes
-# only -Staging and -ReaderSid).
+# Staged step DD2 revert (DEC-96, M8.8; BC-2620): restores the Performance Log Users (S-1-5-32-559) membership of
+# the reader's own account (by its SID, -ReaderSid) that dd2-user-log-users.ps1 recorded before its removal in
+# C:\ProgramData\PerfyAdmin-state\dd2-log-users-<SID>.json: a reader that was a member is added back and read back
+# by SID; one that was not stays as it is. Without a marker that passes its checks (owner and DACL of the folder;
+# kind, group, member and state of the file) the membership is left as it is and the step fails. The marker is
+# removed once the membership reads back as recorded. The undo of dd2-user-log-users.ps1 (its -Revert switch, as an
+# entry script of its own because the staged bootstrap passes only -Staging and -ReaderSid).
 # The service account's own 559 membership (FrameTiming feature) is only read. Effective at the account's
-# next sign-in. Run only after PresentMon works inside the service (after gate SG4). Runs only from
-# <staging>\bundle (see PerfyAdmin.psm1); -WhatIf records the plan without changing any membership.
+# next sign-in. Runs only from <staging>\bundle (see PerfyAdmin.psm1); -WhatIf records the plan without changing
+# any membership.
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory)][string]$Staging,
@@ -39,9 +42,10 @@ $result = Initialize-PerfyResult -Name $name
 $exitCode = 0
 try {
     Invoke-PerfyUserLogUsersStep -Result $result -ReaderSid $ReaderSid -Revert -WhatIf:$WhatIfPreference
-    Remove-PerfyOldStaging -Keep $Staging -WhatIf:$WhatIfPreference
+    Remove-PerfyOldStaging -Keep $Staging -Result $result -WhatIf:$WhatIfPreference
     foreach ($step in $result.steps) {
-        if (-not $step.ok) { $exitCode = 1 }
+        # W2S-F05: a staging folder left (staging-cleanup) is shown, the step's own work sets the exit code.
+        if ((-not $step.ok) -and ($step.name -cne 'staging-cleanup')) { $exitCode = 1 }
     }
 }
 catch {

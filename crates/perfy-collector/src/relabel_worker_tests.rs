@@ -39,42 +39,79 @@ fn limited_by(r: ResourceId) -> TickLabel {
 
 /// N3R-F16 (option C, accepted from the reviewer's recommendation): GAME and VR seconds, and seconds LIMITED by
 /// memory, commit or the store's disk pause the relabel; a second LIMITED by the CPU or by another disk, and calm
-/// seconds, do not.
+/// seconds, do not. RELABEL-PROGRESS (DEC-170): each pause says its kind.
 #[test]
 fn the_pause_follows_games_vr_and_the_resources_the_relabel_competes_for() {
     let store = EntityKey::disk("Model A", "S1").expect("disk");
     let other = EntityKey::disk("Model B", "S2").expect("disk");
     let bound = [(ResourceId::disk(0), store), (ResourceId::disk(1), other)];
     let live = LiveLoad::new(Some("Model A".to_owned()));
+    let (game, vr, limited) = (
+        Some(RelabelPause::Game),
+        Some(RelabelPause::Vr),
+        Some(RelabelPause::Limited),
+    );
     let cases = [
-        ("idle", label(0, State::Idle, None), false),
+        ("idle", label(0, State::Idle, None), None),
         (
             "unconstrained build",
             label(0, State::Unconstrained, Some(Workload::Build)),
-            false,
+            None,
         ),
-        ("game", label(0, State::Capped, Some(Workload::Game)), true),
+        ("game", label(0, State::Capped, Some(Workload::Game)), game),
         (
-            "vr",
-            label(0, State::Unconstrained, Some(Workload::Vr)),
-            true,
+            "limited game",
+            TickLabel {
+                workload: Some(Workload::Game),
+                ..limited_by(ResourceId::MEM)
+            },
+            game,
         ),
-        ("mem", limited_by(ResourceId::MEM), true),
-        ("commit", limited_by(ResourceId::COMMIT), true),
-        ("cpu", limited_by(ResourceId::CPU_ALL), false),
-        ("store disk", limited_by(ResourceId::disk(0)), true),
-        ("other disk", limited_by(ResourceId::disk(1)), false),
-        ("unbound disk", limited_by(ResourceId::disk(2)), true),
+        ("vr", label(0, State::Unconstrained, Some(Workload::Vr)), vr),
+        ("mem", limited_by(ResourceId::MEM), limited),
+        ("commit", limited_by(ResourceId::COMMIT), limited),
+        ("cpu", limited_by(ResourceId::CPU_ALL), None),
+        ("store disk", limited_by(ResourceId::disk(0)), limited),
+        ("other disk", limited_by(ResourceId::disk(1)), None),
+        ("unbound disk", limited_by(ResourceId::disk(2)), limited),
     ];
-    let got: Vec<(&str, bool)> = cases
+    let got: Vec<(&str, Option<RelabelPause>)> = cases
         .iter()
-        .map(|(name, l, _)| (*name, live.loads(l, &bound)))
+        .map(|(name, l, _)| (*name, live.load(l, &bound)))
         .collect();
-    let want: Vec<(&str, bool)> = cases.iter().map(|(name, _, w)| (*name, *w)).collect();
+    let want: Vec<(&str, Option<RelabelPause>)> =
+        cases.iter().map(|(name, _, w)| (*name, *w)).collect();
     assert_eq!(got, want);
-    assert!(
-        LiveLoad::default().loads(&limited_by(ResourceId::disk(1)), &bound),
+    assert_eq!(
+        LiveLoad::default().load(&limited_by(ResourceId::disk(1)), &bound),
+        limited,
         "the store's disk unknown: any disk"
+    );
+}
+
+/// RELABEL-PROGRESS (DEC-170): the pause names the kind of the loaded seconds of the last [`LOAD_WINDOW`], a game
+/// before a VR app before a LIMITED second, and each kind ends on its own.
+#[test]
+fn the_pause_names_a_game_then_vr_then_a_limited_second() {
+    let live = LiveLoad::default();
+    let origin = Instant::now();
+    let s = |n: u64| origin + Duration::from_secs(n);
+    live.note_at(&limited_by(ResourceId::MEM), &[], s(30));
+    live.note_at(&label(0, State::Capped, Some(Workload::Vr)), &[], s(20));
+    live.note_at(&label(0, State::Capped, Some(Workload::Game)), &[], s(10));
+    assert_eq!(
+        [
+            live.pause_at(s(10) + LOAD_WINDOW),
+            live.pause_at(s(20) + LOAD_WINDOW),
+            live.pause_at(s(30) + LOAD_WINDOW),
+            live.pause_at(s(31) + LOAD_WINDOW),
+        ],
+        [
+            Some(RelabelPause::Game),
+            Some(RelabelPause::Vr),
+            Some(RelabelPause::Limited),
+            None
+        ]
     );
 }
 
@@ -87,7 +124,7 @@ fn a_loaded_second_pauses_for_a_minute_whatever_the_system_clock() {
     let origin = Instant::now();
     let s = |n: u64| origin + Duration::from_secs(n);
     live.note_at(&label(0, State::Idle, None), &[], s(1));
-    assert!(!live.loaded_at(s(2)), "an IDLE second");
+    assert_eq!(live.pause_at(s(2)), None, "an IDLE second");
     // Labelled an hour ahead of the clock, which then steps back.
     live.note_at(
         &label(3600, State::Capped, Some(Workload::Game)),
@@ -97,10 +134,10 @@ fn a_loaded_second_pauses_for_a_minute_whatever_the_system_clock() {
     live.note_at(&label(5, State::Capped, Some(Workload::Game)), &[], s(5));
     assert_eq!(
         (
-            live.loaded_at(s(10) + LOAD_WINDOW),
-            live.loaded_at(s(11) + LOAD_WINDOW)
+            live.pause_at(s(10) + LOAD_WINDOW),
+            live.pause_at(s(11) + LOAD_WINDOW)
         ),
-        (true, false)
+        (Some(RelabelPause::Game), None)
     );
 }
 
@@ -187,12 +224,38 @@ fn the_pacer_keeps_the_work_within_its_budget() {
     assert!(pacer.busy >= worked, "{:?} busy for {worked:?}", pacer.busy);
 }
 
+/// Regression (BC-2680): a step that spans a sleep of the PC (`Instant` counts the time slept) counts at most
+/// `STEP_COUNTED_MAX` as busy time, so the rest after it stays bounded; whole, a 12-day step gave a rest of 228 days
+/// at the default budget. A normal step counts its wall time.
+#[test]
+fn a_step_that_spans_a_sleep_counts_at_most_the_step_bound() {
+    let (busy, rest) = step_cost(Duration::from_secs(12 * 86_400), BUDGET);
+    assert_eq!(
+        (busy, rest),
+        (STEP_COUNTED_MAX, STEP_COUNTED_MAX * 19),
+        "{rest:?}"
+    );
+    assert_eq!(
+        step_cost(Duration::from_millis(60), BUDGET),
+        (Duration::from_millis(60), Duration::from_millis(1_140))
+    );
+    let zero = Budget {
+        ms_per_s: 0,
+        step_ms: 0,
+    };
+    assert_eq!(
+        step_cost(Duration::MAX, zero),
+        (STEP_COUNTED_MAX, STEP_COUNTED_MAX * 999)
+    );
+}
+
 /// A pause condition holds the pacer until it ends, without counting as busy time; a stop ends it at once.
 #[test]
 fn a_pause_holds_the_work_and_a_stop_ends_it() {
     let stop = AtomicBool::new(false);
     let calls = AtomicU32::new(0);
-    let paused: &PauseCheck<'_> = &|| (calls.fetch_add(1, Ordering::Relaxed) < 2).then_some("test");
+    let paused: &PauseCheck<'_> =
+        &|| (calls.fetch_add(1, Ordering::Relaxed) < 2).then_some(RelabelPause::Battery);
     let mut turn = Turn::new(None);
     let mut pacer = Pacer::new(
         Budget {
@@ -472,12 +535,22 @@ impl Rig {
     }
 
     fn worker(&self, committer: Arc<dyn Committer>) -> Worker {
+        self.worker_with(committer, Arc::new(LiveLoad::default()), Arc::new(|| false))
+    }
+
+    /// A worker with its live load and battery check.
+    fn worker_with(
+        &self,
+        committer: Arc<dyn Committer>,
+        live: Arc<LiveLoad>,
+        on_battery: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Worker {
         Worker::spawn(Options {
             db: self.db.clone(),
             sender: committer,
             config: Arc::new(ClassifierConfig::default),
-            live: Arc::new(LiveLoad::default()),
-            on_battery: Arc::new(|| false),
+            live,
+            on_battery,
             log: crate::logging::null(),
             budget: Budget {
                 ms_per_s: 1000,
@@ -555,7 +628,7 @@ fn no_block_is_planned_while_the_disk_is_full() {
     rig.shutdown();
     assert_eq!(
         (waiting.phase, waiting.totals.busy, sent),
-        (Phase::Paused("the store's disk is full"), Duration::ZERO, 0),
+        (Phase::Paused(RelabelPause::DiskFull), Duration::ZERO, 0),
         "{waiting:?}"
     );
     assert!(
@@ -727,6 +800,7 @@ fn a_block_that_keeps_meeting_transient_errors_is_skipped_and_the_pass_ends() {
             .expect("move");
         assert_eq!(moved, 1, "label.confidence is no longer a label series");
     }
+    let pending: u64 = listing(&rig.db).blocks.iter().map(|b| b.tick_count).sum();
     let mut worker = rig.worker(Arc::new(NoRegistration(rig.sender())));
     let ended = rig.wait_for_the_end();
     let status = worker.status();
@@ -744,9 +818,242 @@ fn a_block_that_keeps_meeting_transient_errors_is_skipped_and_the_pass_ends() {
             ended,
             status.totals.transient,
             crate::relabel::skipped_blocks(),
-            line.contains("; 2 block(s) of them are skipped until the service restarts")
+            line.contains("; 2 block(s) of them are skipped until the service restarts"),
+            // RELABEL-PROGRESS: the skipped blocks are neither done nor left.
+            status.progress.map(|p| (p.left(), p.skipped)),
         ),
-        (true, 2 * u64::from(TRANSIENTS), 2, true),
+        (true, 2 * u64::from(TRANSIENTS), 2, true, Some((0, pending))),
         "{status:?}\n{line}"
+    );
+}
+
+/// The listing of `db` for this build's version.
+fn listing(db: &Path) -> Listing {
+    pending(db, perfy_analyze::record::CLASSIFIER_VERSION).expect("listing")
+}
+
+/// RELABEL-PROGRESS (DEC-170): a listing's progress counts the ticks of the pending blocks as left and those of the
+/// skipped ones apart, out of every sealed label tick; absurd stored counts saturate and the total is never below
+/// what is left.
+#[test]
+fn the_progress_of_a_listing_counts_pending_and_skipped_ticks() {
+    let rig = Rig::new("relabel-progress-listing");
+    let found = listing(&rig.db);
+    let ticks: Vec<u64> = found.blocks.iter().map(|b| b.tick_count).collect();
+    let skipped: HashSet<i64> = found
+        .blocks
+        .iter()
+        .take(1)
+        .map(|b| b.start.micros())
+        .collect();
+    let absurd = Listing {
+        blocks: vec![
+            PendingBlock {
+                start: Timestamp::from_secs(T0),
+                tick_count: u64::MAX,
+            },
+            PendingBlock {
+                start: Timestamp::from_secs(T0 + 3600),
+                tick_count: 5,
+            },
+        ],
+        sealed_to: None,
+        total: 3,
+    };
+    assert_eq!(
+        [
+            listed_progress(&found, &HashSet::new()),
+            listed_progress(&found, &skipped),
+            listed_progress(&absurd, &HashSet::new()),
+        ],
+        [
+            Progress {
+                total: found.total,
+                pending: ticks.iter().sum(),
+                skipped: 0,
+                in_block: 0
+            },
+            Progress {
+                total: found.total,
+                pending: ticks[1],
+                skipped: ticks[0],
+                in_block: 0
+            },
+            Progress {
+                total: u64::MAX,
+                pending: u64::MAX,
+                skipped: 0,
+                in_block: 0
+            },
+        ],
+        "{ticks:?} of {}",
+        found.total
+    );
+}
+
+/// RELABEL-PROGRESS (DEC-170): what the self-cost series show of the worker's state: nothing before the first
+/// listing; the progress in the block counts as done; a worker idle with blocks left waits, one with nothing left
+/// shows no pause; absurd counts give no negative or overflowing value.
+#[test]
+fn the_published_progress_follows_the_state_and_clamps_absurd_counts() {
+    let progress = |total, pending, skipped, in_block| {
+        Some(Progress {
+            total,
+            pending,
+            skipped,
+            in_block,
+        })
+    };
+    let state = |phase, progress| Status {
+        phase,
+        progress,
+        ..Status::default()
+    };
+    let note = |done, pending, in_block, pause| {
+        Some(RelabelNote {
+            done,
+            pending,
+            in_block,
+            pause,
+        })
+    };
+    let cases = [
+        state(Phase::Working, None),
+        state(Phase::Working, progress(100, 40, 10, 15)),
+        state(Phase::Paused(RelabelPause::Game), progress(100, 40, 0, 0)),
+        state(Phase::Idle, progress(100, 40, 0, 0)),
+        state(Phase::Idle, progress(100, 0, 0, 0)),
+        state(Phase::Working, progress(10, 40, 30, 50)),
+        state(Phase::Idle, progress(u64::MAX, u64::MAX, u64::MAX, 0)),
+    ];
+    assert_eq!(
+        cases.iter().map(published).collect::<Vec<_>>(),
+        [
+            None,
+            note(65, 25, 15, RelabelPause::None),
+            note(60, 40, 0, RelabelPause::Game),
+            note(60, 40, 0, RelabelPause::Waiting),
+            note(100, 0, 0, RelabelPause::None),
+            note(0, 0, 40, RelabelPause::None),
+            note(0, u64::MAX, 0, RelabelPause::Waiting),
+        ]
+    );
+}
+
+/// RELABEL-PROGRESS (DEC-170): on a real store the worker starts from the listing, never goes back while it works
+/// through the blocks, and ends the pass with nothing left and every sealed tick done.
+#[test]
+fn the_worker_counts_the_store_down_to_nothing_left() {
+    let mut rig = Rig::new("relabel-progress-pass");
+    let at_start = listed_progress(&listing(&rig.db), &HashSet::new());
+    let mut worker = rig.worker(Arc::new(rig.sender()));
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while !rig.ended.load(Ordering::Relaxed) && Instant::now() < deadline {
+        if let Some(p) = worker.status().progress {
+            seen.push(p.left());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let status = worker.status();
+    worker.stop();
+    rig.shutdown();
+    assert!(at_start.pending > 0 && at_start.total >= at_start.pending);
+    assert_eq!(
+        (
+            seen.first().is_none_or(|first| *first <= at_start.pending),
+            seen.windows(2).all(|w| w[1] <= w[0]),
+            status.progress,
+            published(&status).map(|n| (n.done, n.pending)),
+        ),
+        (
+            true,
+            true,
+            Some(Progress {
+                pending: 0,
+                ..at_start
+            }),
+            Some((at_start.total, 0)),
+        ),
+        "{status:?}, {} readings",
+        seen.len()
+    );
+}
+
+/// RELABEL-PROGRESS (DEC-170): a worker held by a game in the last minute, or by the battery, says so with its
+/// progress (everything pending still left) and does no work meanwhile.
+#[test]
+fn a_worker_held_by_a_game_or_the_battery_says_why_with_its_progress() {
+    let mut rig = Rig::new("relabel-progress-paused");
+    let at_start = listed_progress(&listing(&rig.db), &HashSet::new());
+    let game = Arc::new(LiveLoad::default());
+    game.note(&label(0, State::Capped, Some(Workload::Game)), &[]);
+    let held = |live: Arc<LiveLoad>, battery: bool| {
+        let mut worker = rig.worker_with(Arc::new(rig.sender()), live, Arc::new(move || battery));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while matches!(worker.status().phase, Phase::Idle | Phase::Working)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = worker.status();
+        worker.stop();
+        (published(&status), status.totals.busy)
+    };
+    let by_game = held(game, false);
+    let by_battery = held(Arc::new(LiveLoad::default()), true);
+    rig.shutdown();
+    let note = |pause| {
+        Some(RelabelNote {
+            done: at_start.done(),
+            pending: at_start.pending,
+            in_block: 0,
+            pause,
+        })
+    };
+    assert_eq!(
+        [by_game, by_battery],
+        [
+            (note(RelabelPause::Game), Duration::ZERO),
+            (note(RelabelPause::Battery), Duration::ZERO)
+        ]
+    );
+}
+
+/// Regression (N125-SR-02): the progress the worker published is withdrawn when its thread ends, so the series are
+/// not written on as if it still ran; the guard also clears it when the thread unwinds. One process per test
+/// (nextest), so the process-wide note is this test's own.
+#[test]
+fn the_progress_is_withdrawn_when_the_relabel_thread_ends() {
+    use perfy_collect::providers::self_cost::{note_relabel, relabel_note};
+    let mut rig = Rig::new("relabel-progress-ends");
+    let live = Arc::new(LiveLoad::default());
+    // Held by a game: the worker publishes its progress, then waits.
+    live.note(&label(0, State::Capped, Some(Workload::Game)), &[]);
+    let mut worker = rig.worker_with(Arc::new(rig.sender()), live, Arc::new(|| false));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while relabel_note().is_none_or(|n| n.pause != RelabelPause::Game) && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let running = relabel_note().map(|n| n.pause);
+    worker.stop();
+    let stopped = relabel_note();
+    rig.shutdown();
+    note_relabel(RelabelNote {
+        done: 1,
+        pending: 1,
+        in_block: 0,
+        pause: RelabelPause::None,
+    });
+    let unwound = std::thread::spawn(|| {
+        let _clear = ClearNote;
+        panic!("injected fault: the relabel thread");
+    })
+    .join()
+    .is_err();
+    assert_eq!(
+        (running, stopped, unwound, relabel_note()),
+        (Some(RelabelPause::Game), None, true, None)
     );
 }

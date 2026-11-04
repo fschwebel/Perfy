@@ -165,7 +165,11 @@ for the orchestrator to number (this report does not edit PROGRESS.md).
 
 ### M10A-F05 The result of S3a, S3b and S4 depends on a manual trim (Minor)
 
-- Status: open, proposed (no number)
+- Status: fixed in part by 87fb4cb6 (#81 SCENARIO-DELAY, 2026-11-01): the S3a and S3b windows start 45 s after Enter
+  by default (`scenarios.ps1 -StartDelay`), so they start after the scene when the loading screen and the switch to
+  the benchmark take less (the S3a loading screen took 26 s on 2026-10-16). Nothing checks that the scene runs when
+  the window starts, so a longer loading screen is still inside the window. Open for S4, whose window starts at
+  Enter.
 - Finding: the scenario windows start when the user presses Enter, before the scene or the first token. The orchestrator
   trimmed each window by a stated rule (loading screen all IDLE; seconds with frame data; seconds of generation). The
   untrimmed shares are 55 % (S3a, needs 70), 37 % (S3b, needs 70) and 18 % (S4, needs 50), so the trim decides pass or

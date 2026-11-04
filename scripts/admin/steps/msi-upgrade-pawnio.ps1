@@ -3,7 +3,9 @@
 # passes PAWNIO_DIR="C:\Program Files\PawnIO" (PerfyAdmin $PerfyPawnioDir, equal to setup/plan.rs PAWNIO_DIR), so the
 # custom action writes PawnioDir and the broker starts its PawnIO helper with the pinned modules the Broker feature
 # installs into C:\Program Files\Perfy\pawnio. Extra checks: PawnioDir is the pinned folder after the upgrade, no
-# PawnioDisabled, the PawnIO driver state is recorded, and every running helper's mitigations are checked.
+# PawnioDisabled set by this upgrade, the PawnIO driver state is recorded, and every running helper's mitigations are
+# checked. A PawnioDisabled set before the step is a prior state (step prior-PawnioDisabled, UPGRADE-PRIOR-OFF): the
+# helper stays off and is recorded, not judged; pawnio-reenable.ps1 clears the mark and proves the helper's start.
 # FrameTiming as in msi-upgrade.ps1 (-RemoveFrameTiming over an installed FrameTiming needs a package with the SG4-F08 fix, R4-F03).
 # DEC-121: a routine upgrade like msi-upgrade.ps1: no agent wait, no frame-timing evidence (frame-timing-evidence.ps1).
 # Payload: payload/perfy-<version>-x64.msi and its lint record (lint ok, clean tree, broker_features rmsdk, the
@@ -37,6 +39,8 @@ try {
     if (-not (Test-PerfyPawnioFolder)) { throw 'the pinned PawnIO folder lacks PawnIOLib.dll' }
     $squatted = Get-PerfyBrokerPipeProblem
     if ($squatted -ne '') { throw $squatted }
+    # ADM-SR-01: the upgrade restarts the broker, which would end a safety stop it holds only in memory.
+    Assert-PerfyNoUnwrittenHold -Events @(Get-PerfyBrokerHoldEvent) -Marks (Get-PerfyDisabledMark)
 }
 catch {
     Write-Output ('precondition failed, nothing was changed: ' + $_.Exception.Message)
@@ -51,9 +55,10 @@ $result = Initialize-PerfyResult -Name 'msi-upgrade-pawnio'
 $exitCode = 0
 try {
     Invoke-PerfyMsiUpgradeStep -Result $result -Staging $Staging -ReaderSid $ReaderSid -ResultFolder $results -WithPawnio -AddFrameTiming:$AddFrameTiming -RemoveFrameTiming:$RemoveFrameTiming -WhatIf:$WhatIfPreference
-    Remove-PerfyOldStaging -Keep $Staging -WhatIf:$WhatIfPreference
+    Remove-PerfyOldStaging -Keep $Staging -Result $result -WhatIf:$WhatIfPreference
     foreach ($step in $result.steps) {
-        if (-not $step.ok) { $exitCode = 1 }
+        # W2S-F05: a staging folder left (staging-cleanup) is shown, the step's own work sets the exit code.
+        if ((-not $step.ok) -and ($step.name -cne 'staging-cleanup')) { $exitCode = 1 }
     }
     if (($exitCode -eq 0) -and $result.Contains('msiexec') -and $result.msiexec.reboot) { $exitCode = 3010 }
 }

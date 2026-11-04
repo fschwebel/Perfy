@@ -115,6 +115,35 @@ pub fn cpu_share(p: &crate::ui::format::FormatProfile, share: f64) -> String {
     }
 }
 
+/// The collector's CPU on the "Perfy health" card (LE-21): its share of the machine over the awake time of this
+/// connection ("Collector CPU 0.31 % of the machine over the last 12 min"; a sleep starts the measurement again,
+/// [`crate::ui::model::Model::collector_cpu`]), "measured after 30 s of this connection" before that, and a dash for
+/// a source without CPU figures (a trace). The share since the service started counted every sleep in its uptime.
+pub fn collector_cpu_text(
+    p: &crate::ui::format::FormatProfile,
+    model: &crate::ui::model::Model,
+    logical: usize,
+) -> String {
+    let none = "Collector CPU \u{2013}".to_owned();
+    let Some(d) = &model.diagnostics else {
+        return none;
+    };
+    if d.process_cpu_time_us == 0 || d.uptime_us == 0 {
+        return none;
+    }
+    match model.collector_cpu() {
+        Some((per_processor, over_us)) => format!(
+            "Collector CPU {} of the machine over the last {}",
+            cpu_share(p, per_processor / logical.max(1) as f64 * 100.0),
+            p.duration((over_us / 1_000_000) as f64)
+        ),
+        None => format!(
+            "Collector CPU measured after {} of this connection",
+            p.duration((crate::ui::model::CPU_SHARE_AFTER_US / 1_000_000) as f64)
+        ),
+    }
+}
+
 /// The counter lines of a `Health` answer: (accessible name, text).
 pub fn counter_lines(
     h: &HealthReply,
@@ -201,15 +230,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             );
             // Zero is what a source without these figures sends (a trace): shown as a dash.
             let dash = || "\u{2013}".to_owned();
-            let cpu = if d.uptime_us > 0 && d.process_cpu_time_us > 0 {
-                let share = d.process_cpu_time_us as f64
-                    / d.uptime_us as f64
-                    / logical_processors(app) as f64
-                    * 100.0;
-                cpu_share(&p, share)
-            } else {
-                dash()
-            };
+            let cpu = collector_cpu_text(&p, &app.model, logical_processors(app));
             let working_set = if d.working_set_bytes > 0 {
                 p.quantity(
                     perfy_model::units::Unit::Byte,
@@ -222,9 +243,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             widgets::named_value(
                 ui,
                 "Health collector",
-                &format!(
-                    "Collector CPU {cpu} of the machine since it started, working set {working_set}"
-                ),
+                &format!("{cpu}, working set {working_set}"),
                 false,
             );
         }

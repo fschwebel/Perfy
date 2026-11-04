@@ -23,7 +23,12 @@
 //! `<data>`, user-profile folders (`<drive>:\Users\<name>`, the profile of this process and any profile given)
 //! become `%USERPROFILE%`, also under an NT device root (`\Device\HarddiskVolume3\Users\<name>`), a UNC share
 //! (`\\host\C$\Users\<name>`) and the long UNC, MUP and volume forms (`\\?\UNC\`, `\??\UNC\`, `\Device\Mup\`,
-//! `\\?\Volume{<GUID>}\`). Matching ignores case and treats `\` and `/` alike, as Windows does.
+//! `\\?\Volume{<GUID>}\`). Matching ignores case and treats `\` and `/` alike, as Windows does. A folder name runs
+//! through an apostrophe that a name character follows (`O'Brien`), as in the report scrub (BC-19); a host, share or
+//! volume name of a root also through apostrophes before its separator (`share'\`, N4-W2P-04). Two apostrophes, or
+//! an apostrophe before a space, end a profile folder's name in both scanners (whether they should continue it is
+//! open with SG2-B1-F06). A given profile that only starts a `\Users\<name>` folder's name is redacted with the
+//! whole name.
 
 #![deny(
     clippy::indexing_slicing,
@@ -215,6 +220,20 @@ fn continues_name(c: char) -> bool {
     !(is_separator(c) || c.is_whitespace() || "\"'`<>|:;,()[]{}*?".contains(c) || needs_escape(c))
 }
 
+/// Whether a folder name that reaches `text[i]` continues there: a name character ([`continues_name`]), or an
+/// apostrophe followed by one (`O'Brien`, N4-TLS-05: the report scrub's rule, BC-19). An apostrophe before
+/// anything else (a separator, a space, a quote, the end) ends the name, as a closing quote does.
+fn name_continues_at(text: &[char], i: usize) -> bool {
+    match text.get(i) {
+        Some('\'') => i
+            .checked_add(1)
+            .and_then(|next| text.get(next))
+            .is_some_and(|&c| continues_name(c)),
+        Some(&c) => continues_name(c),
+        None => false,
+    }
+}
+
 /// Length in chars of `needle` at `text[at..]` if it matches. With `boundary`, the match must also end the folder
 /// name (`D:\data` does not match in `D:\data2`); profiles match without it, because a longer name that starts
 /// with the user's name would still show that name.
@@ -236,7 +255,8 @@ const MAX_NAME_SPACES: usize = 3;
 /// Where a folder name that starts at `text[start]` ends when it may contain spaces (SG2 B1-F06): the name runs
 /// through spaces (at most [`MAX_NAME_SPACES`]) only when the run ends at a separator (`C:\Users\a b\x`) or at the
 /// quote that opened the path (`'C:\Users\a b'`). Otherwise `None`: an unquoted name that ends the text or is
-/// followed by other words cannot be told apart from the message around it.
+/// followed by other words cannot be told apart from the message around it. An apostrophe inside a word belongs to
+/// the name ([`name_continues_at`]).
 fn spaced_name_end(text: &[char], start: usize, quote: Option<char>) -> Option<usize> {
     let mut end = start;
     let mut spaces = 0usize;
@@ -246,7 +266,7 @@ fn spaced_name_end(text: &[char], start: usize, quote: Option<char>) -> Option<u
             if spaces > MAX_NAME_SPACES {
                 return None;
             }
-        } else if !continues_name(c) {
+        } else if !name_continues_at(text, end) {
             let closes = is_separator(c) || quote == Some(c);
             return (spaces > 0 && closes).then_some(end);
         }
@@ -267,11 +287,25 @@ fn prefix_at(text: &[char], at: usize, prefix: &str) -> Option<usize> {
     Some(i)
 }
 
-/// The index after one non-empty folder name at `text[at..]` (no separator, no space).
+/// The index after one non-empty folder name at `text[at..]`: a host, share or volume name of a root (no separator,
+/// no space). An apostrophe inside it belongs to it (a share named `it's`), and so does a run of apostrophes that a
+/// name character or a separator follows (`it''s`, `share'\`): such a name is read up to its separator, so the root
+/// and the profile path under it are still found (N4-W2P-04; the report scrub reads it the same way, BC-19).
 fn component_end(text: &[char], at: usize) -> Option<usize> {
     let mut end = at;
-    while text.get(end).is_some_and(|&c| continues_name(c)) {
-        end = end.checked_add(1)?;
+    loop {
+        if name_continues_at(text, end) {
+            end = end.checked_add(1)?;
+            continue;
+        }
+        let mut run = end;
+        while text.get(run) == Some(&'\'') {
+            run = run.checked_add(1)?;
+        }
+        match text.get(run) {
+            Some(&c) if run > end && (continues_name(c) || is_separator(c)) => end = run,
+            _ => break,
+        }
     }
     (end > at).then_some(end)
 }
@@ -349,25 +383,48 @@ fn users_root_at(text: &[char], at: usize) -> Option<usize> {
     share_root(text, host)
 }
 
+/// The quote that opens a path at `text[at]`, if the character before it is one.
+fn opening_quote(text: &[char], at: usize) -> Option<char> {
+    at.checked_sub(1)
+        .and_then(|before| text.get(before))
+        .copied()
+        .filter(|c| "'\"`".contains(*c))
+}
+
+/// Length in chars of the given profile folder `profile` at `text[at..]`. When the text continues the profile's
+/// last folder name (`D:\Profiles\Mary` in `D:\Profiles\Maryann` or `D:\Profiles\Mary'Ann`, a profiles folder
+/// outside `\Users\`), the match runs to the end of that name by the rule of [`users_folder_at`], so no part of the
+/// longer name is left after the mark (W2PR-F04).
+fn given_profile_at(text: &[char], at: usize, profile: &[char]) -> Option<usize> {
+    let n = match_at(text, at, profile, false)?;
+    let mut end = at.checked_add(n)?;
+    let name_start = match profile.iter().rposition(|&c| is_separator(c)) {
+        Some(sep) => at.checked_add(sep)?.checked_add(1)?,
+        None => at,
+    };
+    match spaced_name_end(text, name_start, opening_quote(text, at)) {
+        Some(spaced) => end = end.max(spaced),
+        None => {
+            while name_continues_at(text, end) {
+                end = end.checked_add(1)?;
+            }
+        }
+    }
+    end.checked_sub(at)
+}
+
 /// Length in chars of a `<root>\Users\<name>` folder at `text[at..]` ([`users_root_at`]: a drive, an NT device
 /// or a UNC share); `Public` and `Default` stay. A name with spaces is taken whole when a separator or the opening
-/// quote ends it ([`spaced_name_end`]).
+/// quote ends it ([`spaced_name_end`]); a name with an apostrophe inside a word (`O'Brien`) is taken whole in any
+/// case ([`name_continues_at`]).
 fn users_folder_at(text: &[char], at: usize) -> Option<usize> {
     let root = users_root_at(text, at)?;
     let p_end = prefix_at(text, root, r"Users\")?;
-    let quote = at
-        .checked_sub(1)
-        .and_then(|before| text.get(before))
-        .copied()
-        .filter(|c| "'\"`".contains(*c));
-    let end = match spaced_name_end(text, p_end, quote) {
+    let end = match spaced_name_end(text, p_end, opening_quote(text, at)) {
         Some(end) => end,
         None => {
             let mut end = p_end;
-            while let Some(&c) = text.get(end) {
-                if !continues_name(c) {
-                    break;
-                }
+            while name_continues_at(text, end) {
                 end = end.checked_add(1)?;
             }
             end
@@ -426,12 +483,17 @@ impl Redaction {
                 .and_then(|d| match_at(&chars, i, d, true))
                 .map(|n| (n, DATA_DIR_MARK))
                 .or_else(|| {
-                    self.profiles
+                    // The longer of a given profile and a `\Users\<name>` folder here: a given profile that only
+                    // starts the folder's name (`C:\Users\Mary` in `C:\Users\Mary'Ann`) leaves none of it (N4-W2P-04),
+                    // and outside `\Users\` the given profile's match runs to the end of the name it starts (W2PR-F04).
+                    let profile = self
+                        .profiles
                         .iter()
-                        .find_map(|p| match_at(&chars, i, p, false))
+                        .find_map(|p| given_profile_at(&chars, i, p));
+                    profile
+                        .max(users_folder_at(&chars, i))
                         .map(|n| (n, PROFILE_MARK))
-                })
-                .or_else(|| users_folder_at(&chars, i).map(|n| (n, PROFILE_MARK)));
+                });
             match found {
                 Some((n, mark)) if n > 0 => {
                     out.push_str(mark);

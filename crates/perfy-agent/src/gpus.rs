@@ -427,6 +427,35 @@ mod tests {
         assert!(poll(&mut merged).is_empty(), "nothing new");
     }
 
+    /// N4-GPUCAP-02: a vendor that declares its GPUs again (a limit first known after open) has the merged
+    /// declaration sent again, before the samples of the same poll, which use it.
+    #[test]
+    fn a_vendor_declaration_that_changes_is_sent_again_before_its_samples() {
+        let (mut merged, amd, nv) = sources();
+        amd.send(AgentMessage::Gpus(vec![decl(
+            AMD,
+            &[AgentMetric::Temperature],
+        )]));
+        amd.send(AgentMessage::GpuStatus(SourceStatus::Ok));
+        nv.send(AgentMessage::Gpus(Vec::new()));
+        nv.send(AgentMessage::GpuStatus(SourceStatus::Ok));
+        assert_eq!(poll(&mut merged).len(), 2);
+        let more = vec![decl(
+            AMD,
+            &[AgentMetric::Temperature, AgentMetric::PowerLimit],
+        )];
+        let read = Samples {
+            qpc: 20,
+            values: vec![value(0, AgentMetric::PowerLimit)],
+        };
+        amd.send(AgentMessage::Gpus(more.clone()));
+        amd.send(AgentMessage::Samples(read.clone()));
+        assert_eq!(
+            poll(&mut merged),
+            [AgentMessage::Gpus(more), AgentMessage::Samples(read)]
+        );
+    }
+
     /// A new connection sends the merged declaration and status again once both vendors sent theirs again, and a
     /// resume reaches every vendor.
     #[test]

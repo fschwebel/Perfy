@@ -3,8 +3,8 @@
 //!
 //! The store's thread applies frames from a bounded queue, answers status requests, and runs the
 //! maintenance (`seal_due` for idle groups, the daily job when it is due) at start and every
-//! [`MAINTENANCE_EVERY`] on the clock it is given (storage.md §6 and §10). On shutdown it commits what is
-//! pending as a last stage row.
+//! [`MAINTENANCE_EVERY`] on the clock it is given (storage.md §6 and §10); a replay at maximum speed runs it at start
+//! only ([`Cadence::AtStart`]). On shutdown it commits what is pending as a last stage row.
 
 use crate::format;
 use perfy_model::time::{Clock, Timestamp};
@@ -20,16 +20,43 @@ pub const QUEUE_CAPACITY: usize = 1024;
 /// How long a status request waits for the writer thread (busy during a long daily job).
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Starts the writer thread; it runs a maintenance pass at once, then every [`MAINTENANCE_EVERY`].
-pub fn spawn(writer: Writer, clock: Arc<dyn Clock>) -> std::io::Result<WriterHandle> {
-    writer_thread::spawn(
+/// When the writer thread runs its maintenance passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cadence {
+    /// A pass at once, then one at this wall-clock interval (native sources, a replay at recorded pace).
+    Every(Duration),
+    /// A pass at once and none after it (a replay at maximum speed, BC-2890): its clock jumps from one trace tick
+    /// to the next as soon as the lanes are idle, while the online classifier's label frames and the writer's queue
+    /// still follow, up to hours of trace time behind it. A pass on a wall-clock interval sealed the blocks and ran
+    /// the daily job as of that clock, before the frames still queued: a replay that outlasted the interval (under
+    /// load) lost the labels of whole days.
+    AtStart,
+}
+
+/// Starts the writer thread with the maintenance `cadence` (the host's: [`Cadence::Every`] [`MAINTENANCE_EVERY`], or
+/// [`Cadence::AtStart`] for a replay at maximum speed).
+pub fn spawn(
+    writer: Writer,
+    clock: Arc<dyn Clock>,
+    cadence: Cadence,
+) -> std::io::Result<WriterHandle> {
+    let handle = writer_thread::spawn(
         writer,
         ThreadConfig {
             capacity: QUEUE_CAPACITY,
-            maintenance_every: Some(MAINTENANCE_EVERY),
+            maintenance_every: match cadence {
+                Cadence::Every(every) => Some(every),
+                Cadence::AtStart => None,
+            },
             ..ThreadConfig::new(clock)
         },
-    )
+    )?;
+    if cadence == Cadence::AtStart {
+        // The pass at start of `Cadence::Every`, answered before anything else is queued; as there, its error is
+        // kept in the thread's status (`last_error`), and a thread that stopped is found by the host's checks.
+        let _ = handle.maintain();
+    }
+    Ok(handle)
 }
 
 /// One status line.
@@ -122,7 +149,12 @@ mod tests {
         for s in 0..10 {
             assert!(w.accept(&frame(id, today - 7200 + s)).expect("accept"));
         }
-        let store = spawn(w, Arc::new(ManualClock::new(after_midnight()))).expect("spawn");
+        let store = spawn(
+            w,
+            Arc::new(ManualClock::new(after_midnight())),
+            Cadence::Every(MAINTENANCE_EVERY),
+        )
+        .expect("spawn");
         store.sender().send(frame(id, today)).expect("send");
         let status = store.status(STATUS_TIMEOUT).expect("status");
         assert_eq!(status.blocks_sealed, 1, "{status:?}");

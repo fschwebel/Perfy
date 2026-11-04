@@ -184,6 +184,11 @@ impl ReplayHost {
         Arc::clone(&self.clock)
     }
 
+    /// Whether the trace is replayed at maximum speed (its clock moves with the lanes, not with the wall clock).
+    pub fn at_max_speed(&self) -> bool {
+        self.speed == ReplaySpeed::Max
+    }
+
     /// The lanes' clock and ticker, taken right before the runtime starts: this starts the recorded-pace clock,
     /// which stood half a second before the first trace tick while the host was starting.
     pub fn timebase(&self) -> Timebase {

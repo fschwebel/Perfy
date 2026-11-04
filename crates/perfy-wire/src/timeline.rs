@@ -33,8 +33,8 @@ pub const MAX_SESSION_LIMITERS: usize = 8;
 pub const MAX_TIMELINE_NOTES: usize = 8;
 /// Lines of an Explain trace at most.
 pub const MAX_EXPLAIN_LINES: usize = 512;
-/// The highest workload code (analytics.md §4: 1 VR, 2 GAME, 3 BUILD, 4 AI, 5 VM, 6 MEDIA, 7 OTHER).
-pub const MAX_WORKLOAD: u8 = 7;
+/// The highest workload code (analytics.md §4: 1 VR, 2 GAME, 3 BUILD, 4 AI, 5 VM, 6 MEDIA, 7 OTHER, 8 RENDER).
+pub const MAX_WORKLOAD: u8 = 8;
 
 /// A name of 1 to [`MAX_NAME`] bytes (a resource such as `GPU 1002:7550`, a reason, a tag).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

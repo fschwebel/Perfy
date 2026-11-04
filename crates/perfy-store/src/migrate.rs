@@ -98,7 +98,18 @@ impl Blob {
         }
     }
 
-    /// The format version this build writes.
+    /// The newest format version this build writes: a blob above it comes from a later build. Above [`Blob::current`]
+    /// only where a version is written for some contents alone (DEC-172: a stage blob or a process block with a row in
+    /// a RENDER run); a blob of such a version needs no rewrite.
+    pub fn newest(self) -> u8 {
+        match self {
+            Blob::Stage => stage::RENDER_VERSION,
+            Blob::Processes => procs::BLOCK_RENDER_VERSION,
+            other => other.current(),
+        }
+    }
+
+    /// The format version this build writes (for every contents); an older blob is rewritten.
     pub fn current(self) -> u8 {
         match self {
             Blob::Stage => stage::VERSION,
@@ -181,7 +192,7 @@ impl fmt::Display for MigrateError {
             MigrateError::NewerBlob { blob, row, version } => write!(
                 f,
                 "{blob:?} row {row} has format version {version}, newer than this build's {}: use a later build",
-                blob.current()
+                blob.newest()
             ),
         }
     }
@@ -201,10 +212,14 @@ impl From<rusqlite::Error> for MigrateError {
     }
 }
 
-/// The blob written again at the current version, or `None` when it is at the current version already (a
-/// no-op: the bytes stay). An error names why the blob does not decode.
+/// The blob written again at the current version, or `None` when it is at a version this build writes already,
+/// [`Blob::current`] to [`Blob::newest`] (a no-op: the bytes stay; RND-SR-02: a version 4 process block or stage
+/// row of a RENDER run is current). An error names why the blob does not decode.
 pub fn reencode(blob: Blob, bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    if blob.version_of(bytes) == Some(blob.current()) {
+    if blob
+        .version_of(bytes)
+        .is_some_and(|v| (blob.current()..=blob.newest()).contains(&v))
+    {
         return Ok(None);
     }
     let e = |e: &dyn fmt::Display| e.to_string();
@@ -275,7 +290,7 @@ impl Plan {
     pub fn newer(&self) -> u64 {
         self.blobs
             .iter()
-            .filter(|((blob, v), _)| v.is_some_and(|v| v > blob.current()))
+            .filter(|((blob, v), _)| v.is_some_and(|v| v > blob.newest()))
             .map(|(_, n)| *n)
             .sum()
     }
@@ -581,7 +596,7 @@ pub fn rewrite_pass(
         let mut corrupt = Vec::new();
         let mut last = cursor.last_id;
         for (id, bytes) in &batch {
-            if let Some(version) = blob.version_of(bytes).filter(|v| *v > blob.current()) {
+            if let Some(version) = blob.version_of(bytes).filter(|v| *v > blob.newest()) {
                 return Err(MigrateError::NewerBlob {
                     blob,
                     row: *id,

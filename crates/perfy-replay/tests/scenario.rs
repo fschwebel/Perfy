@@ -1,5 +1,7 @@
 //! Behaviour of `ScenarioBuilder` and of the named synthetic scenarios.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_model::identity::{EntityKey, MetricName, SeriesDesc, SeriesKey, SeriesKind, SourceName};
 use perfy_model::metrics;

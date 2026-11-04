@@ -16,7 +16,7 @@
 //! Tests run against a first-party fake (`examples/fake_nvml`, built as `perfy_fake_nvml.dll`), loaded through
 //! `perfy_win::vendor::load_test_dll` in test builds only; no NVIDIA hardware or file is needed.
 
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// The panic lints (unwrap_used, expect_used, panic) are denied in [workspace.lints] (DEC-136, LINT-2).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod codes;

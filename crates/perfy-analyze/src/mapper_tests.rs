@@ -48,6 +48,7 @@ fn row(pid: u64, image: &str, cpu_s: f64) -> ProcRowIn {
         io_write: Some(0),
         gpu: None,
         in_run: false,
+        run_render: false,
     }
 }
 
@@ -199,6 +200,53 @@ fn the_v_cache_ccd_comes_from_the_l3_facts() {
         "a size missing"
     );
     assert_eq!(vcache(&MachineFacts::default()), [false, false]);
+}
+
+/// PG-05: on a part with two core types (a Ryzen AI 9 HX 370: a Zen 5 CCX with 16 MiB of L3 and a Zen 5c CCX with
+/// 8 MiB, the groups `p_cores` and `e_cluster` when Windows reports two efficiency classes) the larger L3 is no
+/// V-Cache: only CCDs take part. CCDs keep the relative rule (this machine's 9950X3D), with or without kind facts.
+#[test]
+fn only_ccds_can_hold_the_v_cache() {
+    let l = layout(&two_ccd_keys());
+    let facts = |groups: &[(u16, u64, Option<&str>)]| {
+        let mut items: Vec<Item> = Vec::new();
+        for (c, bytes, kind) in groups {
+            items
+                .push(Item::new(&format!("cpu.pkg0.ccd{c}.l3_bytes"), &bytes.to_string()).unwrap());
+            if let Some(k) = kind {
+                items.push(Item::new(&format!("cpu.pkg0.ccd{c}.kind"), k).unwrap());
+            }
+        }
+        MachineFacts::from_items(&items)
+    };
+    let vcache =
+        |f: &MachineFacts| -> Vec<bool> { l.inventory(f).ccds.iter().map(|c| c.vcache).collect() };
+    let hx370 = facts(&[
+        (0, 16 << 20, Some("p_cores")),
+        (1, 8 << 20, Some("e_cluster")),
+    ]);
+    assert_eq!(vcache(&hx370), [false, false], "two core types");
+    let x3d = facts(&[(0, 96 << 20, Some("ccd")), (1, 32 << 20, Some("ccd"))]);
+    assert_eq!(vcache(&x3d), [true, false]);
+    let one_kind = facts(&[(0, 96 << 20, Some("ccd")), (1, 32 << 20, None)]);
+    assert_eq!(
+        vcache(&one_kind),
+        [true, false],
+        "a missing kind is no veto"
+    );
+    let unknown = facts(&[(0, 96 << 20, Some("quantum")), (1, 32 << 20, Some("ccd"))]);
+    assert_eq!(
+        vcache(&unknown),
+        [true, false],
+        "an unknown kind is no fact"
+    );
+    assert_eq!(
+        crate::inventory::vcache_group(
+            &[Some(96 << 20), Some(32 << 20)],
+            &[Some(GroupKind::Cores), None]
+        ),
+        None
+    );
 }
 
 #[test]
@@ -377,6 +425,7 @@ fn stored_rows_quantize_like_the_store() {
         gpu: None,
         session: None,
         in_run: false,
+        run_render: false,
     };
     let r = stored_row(&live);
     assert_eq!(r.cpu_time, None, "a negative delta is not a delta");
@@ -879,6 +928,7 @@ fn stored_seconds_keep_gpu_use_and_a_foreground_whose_row_is_kept() {
         }),
         session: None,
         in_run: false,
+        run_render: false,
     };
     assert_eq!(
         stored_row(&live).gpu,
@@ -1030,6 +1080,8 @@ fn the_live_path_tags_a_gpu_at_its_power_or_hotspot_limit() {
             frames: None,
             frames_applicable: false,
             vram: &[],
+            render_gpu: inv.dgpu(),
+            model_gpu: inv.dgpu(),
         };
         let capped = crate::label::CappedTest::default();
         let ti = crate::tags::TagInputs {
@@ -1055,6 +1107,12 @@ fn the_live_path_tags_a_gpu_at_its_power_or_hotspot_limit() {
     for bad in [f64::NAN, 0.0, -5.0, 1e9] {
         let t = tags([Some(303.0), Some(80.0), Some(bad), None, busy], &inv);
         assert!(t.contains(Tag::Power), "{bad}: {t}");
+    }
+    // ... and below .97 x the prior, a zero or sub-watt measured limit gives no tag (N4-GPUCAP-03): the prior
+    // decides, so the lower bound of GPU_POWER_CAP_W is what keeps such a value from forcing the tag.
+    for bad in [0.0, 0.5, -5.0] {
+        let t = tags([Some(200.0), Some(80.0), Some(bad), None, busy], &inv);
+        assert!(!t.contains(Tag::Power), "{bad}: {t}");
     }
     // Hotspot at its limit: measured, then the prior; a garbage measured limit falls back to the prior.
     for limit in [Some(110.0), None, Some(0.0), Some(f64::INFINITY)] {
@@ -1141,6 +1199,37 @@ fn rows_of_a_perfy_run_tree_are_labelled_build() {
     );
 }
 
+/// DEC-172: a stored row of a `perfy run --workload render` tree is labelled RENDER; the flag without the run flag
+/// labels nothing.
+#[test]
+fn rows_of_a_render_run_are_labelled_render() {
+    let mut m = Mapper::new(layout(&[]));
+    let mut tool = row(40, "myrenderer.exe", 4.0);
+    tool.in_run = true;
+    tool.run_render = true;
+    let mut stray = row(42, "other.exe", 1.0);
+    stray.run_render = true;
+    let procs = ProcSecond {
+        rows: vec![tool, row(41, "chrome.exe", 1.0), stray],
+        ..ProcSecond::default()
+    };
+    let i = m.second(Timestamp::from_secs(3), &[], Some(&procs));
+    let labels: Vec<(u32, Option<crate::workload::Workload>)> = i
+        .processes
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|p| (p.key.pid, p.label))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            (40, Some(crate::workload::Workload::Render)),
+            (41, None),
+            (42, None)
+        ]
+    );
+}
 /// SG4-F24: a stored frame second with an implausible fps or a negative p99 does not reach the classifier as
 /// such: the fps falls back to the median's, the p99 is absent (as the other frame times).
 #[test]
@@ -1184,5 +1273,96 @@ fn the_overall_gpu_utilisation_is_the_highest_of_its_sources() {
         let g = input.gpus.first().expect("one adapter");
         assert_eq!(g.util, Some(0.97));
         assert_eq!(g.busy(), Some(0.97));
+    }
+}
+
+/// TCTL (BC-2740): `cpu.tctl` arrives from rmsdk and pawnio on the same package. A source without a value in a
+/// second (pawnio off: SOURCE_ERROR; a contended cycle) does not erase the other source's reading, in either
+/// feed order. Failed before the fix: `None` when the pawnio sample came later.
+#[test]
+fn a_source_without_a_value_does_not_erase_another_sources_tctl() {
+    let pkg = EntityKey::cpu_package(0);
+    let tctl = |source: &str| SeriesKey {
+        metric: MetricName::new("cpu.tctl").expect("name"),
+        entity: pkg.clone(),
+        source: SourceName::new(source).expect("source"),
+    };
+    let keys = vec![tctl("rmsdk"), tctl("pawnio")];
+    for samples in [
+        vec![(SeriesId(0), Some(88.5)), (SeriesId(1), None)],
+        vec![(SeriesId(1), None), (SeriesId(0), Some(88.5))],
+        vec![(SeriesId(0), Some(88.5)), (SeriesId(1), Some(f64::NAN))],
+    ] {
+        let mut m = Mapper::new(layout(&keys));
+        let input = m.second(Timestamp::from_secs(0), &samples, None);
+        assert_eq!(
+            input.cpu.sdk.and_then(|s| s.tctl_c),
+            Some(88.5),
+            "{samples:?}"
+        );
+    }
+}
+
+/// The same rule for another field fed by two sources (`disk.temp` from nvme and ata): a missing reading never
+/// erases a present one of the same second.
+#[test]
+fn a_second_source_without_a_value_does_not_erase_a_disk_temperature() {
+    let disk = synth::disk_entities()[0].clone();
+    let temp = |source: &str| SeriesKey {
+        metric: MetricName::new("disk.temp").expect("name"),
+        entity: disk.clone(),
+        source: SourceName::new(source).expect("source"),
+    };
+    let keys = vec![temp("nvme"), temp("ata")];
+    let mut m = Mapper::new(layout(&keys));
+    let input = m.second(
+        Timestamp::from_secs(0),
+        &[(SeriesId(0), Some(41.0)), (SeriesId(1), None)],
+        None,
+    );
+    assert_eq!(input.disks.first().and_then(|d| d.composite_c), Some(41.0));
+}
+
+/// FPS-F01: when rmsdk and pawnio both have a `cpu.tctl` in a second, the Ryzen Master SDK's counts, whatever the
+/// series IDs (registration order) and the feed order; pawnio's counts when the SDK has none. Failed before the fix:
+/// 91.0 (pawnio's) when the pawnio series came later.
+#[test]
+fn the_sdk_tctl_counts_over_pawnio_in_the_same_second_in_any_order() {
+    let pkg = EntityKey::cpu_package(0);
+    let tctl = |source: &str| SeriesKey {
+        metric: MetricName::new("cpu.tctl").expect("name"),
+        entity: pkg.clone(),
+        source: SourceName::new(source).expect("source"),
+    };
+    for keys in [
+        vec![tctl("rmsdk"), tctl("pawnio")],
+        vec![tctl("pawnio"), tctl("rmsdk")],
+    ] {
+        let id = |source: &str| {
+            SeriesId(
+                keys.iter()
+                    .position(|k| k.source.as_str() == source)
+                    .expect("series") as u32,
+            )
+        };
+        let (sdk, pawnio) = (id("rmsdk"), id("pawnio"));
+        for (samples, expected) in [
+            (vec![(sdk, Some(88.5)), (pawnio, Some(91.0))], Some(88.5)),
+            (vec![(pawnio, Some(91.0)), (sdk, Some(88.5))], Some(88.5)),
+            (vec![(sdk, None), (pawnio, Some(91.0))], Some(91.0)),
+            (vec![(pawnio, Some(91.0)), (sdk, None)], Some(91.0)),
+            (
+                vec![(pawnio, Some(91.0)), (sdk, Some(f64::NAN))],
+                Some(91.0),
+            ),
+        ] {
+            let mut m = Mapper::new(layout(&keys));
+            let input = m.second(Timestamp::from_secs(0), &samples, None);
+            assert_eq!(
+                input.cpu.sdk.and_then(|s| s.tctl_c),
+                expected,
+                "{keys:?} {samples:?}"
+            );
+        }
     }
 }

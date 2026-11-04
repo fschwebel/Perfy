@@ -2,7 +2,8 @@
 //! [`crate::ui::cpu_view`]:
 //!
 //! - Now ([`now`]): one 14 x 14-point cell per logical processor, grouped per CCD under a "CCD 0" label, one column
-//!   per core with the SMT siblings stacked. Each cell is an AccessKit node (`CPU 11: load`).
+//!   per core with the SMT siblings stacked. The groups wrap to the width the strip is given, and a group wider
+//!   than it wraps its cores (PG-08). Each cell is an AccessKit node (`CPU 11: load`).
 //! - History ([`history`]): one row per logical processor in the order CCD > core > SMT, a 1-point separator between
 //!   CCDs, a row-group label ("CCD 0", "cores 0–7") per CCD left of the cells, and one column per query column,
 //!   placed by the caller under the chart's time axis. The cells are an image built once per answer
@@ -90,6 +91,8 @@ pub const NOW_GAP: f32 = 2.0;
 pub const NOW_LABEL: f32 = 16.0;
 /// Space between two Now groups.
 pub const NOW_GROUP_GAP: f32 = 14.0;
+/// Space between two rows of Now groups, and between the rows of cores of a group that wraps (PG-08).
+pub const NOW_ROW_GAP: f32 = 6.0;
 
 /// The Now layout, relative to the strip's top-left corner.
 #[derive(Debug, Clone, PartialEq)]
@@ -101,24 +104,46 @@ pub struct NowLayout {
     pub size: Vec2,
 }
 
-/// The Now layout of `t`: CCD groups side by side, each with one column per core and one row per SMT rank.
-pub fn now_layout(t: &Topology) -> NowLayout {
+/// The Now layout of `t` within `max_width` points (PG-08): the groups left to right, each with one column per core
+/// and one row per SMT rank, and its label above it. A group that does not fit beside the previous ones starts a new
+/// row of groups; a group wider than `max_width` wraps its cores in rows of as many columns as fit, at least one.
+/// `f32::INFINITY` lays every group in one row.
+pub fn now_layout(t: &Topology, max_width: f32) -> NowLayout {
     let step = NOW_CELL + NOW_GAP;
+    let max_width = if max_width.is_nan() {
+        f32::INFINITY
+    } else {
+        max_width
+    };
+    // The columns of one group that fit: floor((max_width + gap) / step), at least one (the cast saturates).
+    let fit = ((max_width + NOW_GAP) / step).floor().max(1.0) as usize;
     let mut layout = NowLayout {
         cells: Vec::new(),
         labels: Vec::new(),
         size: Vec2::ZERO,
     };
-    let mut x0 = 0.0;
-    for (g, ccd) in t.ccds.iter().enumerate() {
-        if g > 0 {
+    // The left edge of the next group, the top and height of the current row of groups, and whether it has one.
+    let (mut x0, mut y0, mut row_height, mut in_row) = (0.0f32, 0.0f32, 0.0f32, false);
+    for ccd in &t.ccds {
+        let ranks = ccd.cores.iter().map(|k| k.lps.len()).max().unwrap_or(0);
+        let columns = ccd.cores.len().min(fit);
+        let per_row = columns.max(1);
+        let core_rows = ccd.cores.len().div_ceil(per_row);
+        let width = (columns as f32 * step - NOW_GAP).max(0.0);
+        // One row of cores: its SMT ranks and the gap to the next row of cores.
+        let block = ranks as f32 * step + NOW_ROW_GAP;
+        let height = NOW_LABEL + (core_rows as f32 * block - NOW_ROW_GAP - NOW_GAP).max(0.0);
+        if in_row && x0 + NOW_GROUP_GAP + width > max_width {
+            y0 += row_height + NOW_ROW_GAP;
+            (x0, row_height, in_row) = (0.0, 0.0, false);
+        }
+        if in_row {
             x0 += NOW_GROUP_GAP;
         }
-        layout.labels.push((ccd.ccd, vec2(x0, 0.0)));
-        let rows = ccd.cores.iter().map(|k| k.lps.len()).max().unwrap_or(0);
-        layout.size.y = layout.size.y.max(NOW_LABEL + rows as f32 * step - NOW_GAP);
-        for (column, core) in ccd.cores.iter().enumerate() {
-            let x = x0 + column as f32 * step;
+        layout.labels.push((ccd.ccd, vec2(x0, y0)));
+        for (i, core) in ccd.cores.iter().enumerate() {
+            let x = x0 + (i % per_row) as f32 * step;
+            let top = y0 + NOW_LABEL + (i / per_row) as f32 * block;
             for (row, &lp) in core.lps.iter().enumerate() {
                 let logical = Logical {
                     package: ccd.package,
@@ -129,12 +154,15 @@ pub fn now_layout(t: &Topology) -> NowLayout {
                 };
                 layout
                     .cells
-                    .push((logical, vec2(x, NOW_LABEL + row as f32 * step)));
+                    .push((logical, vec2(x, top + row as f32 * step)));
             }
         }
-        x0 += (ccd.cores.len() as f32 * step - NOW_GAP).max(0.0);
+        x0 += width;
+        layout.size.x = layout.size.x.max(x0);
+        row_height = row_height.max(height);
+        in_row = true;
     }
-    layout.size.x = x0;
+    layout.size.y = y0 + row_height;
     layout
 }
 
@@ -146,7 +174,8 @@ pub fn now(
     profile: &FormatProfile,
     cell_of: impl Fn(&Logical) -> (Cell, String),
 ) -> Response {
-    let layout = now_layout(t);
+    // PG-08: the groups wrap to the width left in the card (24 cores in five groups take 430 points in one row).
+    let layout = now_layout(t, ui.available_width());
     let (rect, response) = ui.allocate_exact_size(layout.size, Sense::hover());
     let painter = ui.painter_at(rect.expand(1.0));
     let ink = ui.visuals().text_color();
@@ -513,7 +542,7 @@ mod tests {
 
     #[test]
     fn now_cells_stack_smt_siblings_in_one_column_per_core() {
-        let layout = now_layout(&topology());
+        let layout = now_layout(&topology(), f32::INFINITY);
         assert_eq!(layout.cells.len(), 32);
         assert_eq!(layout.labels.len(), 2);
         let at = |lp: u16| {
@@ -532,6 +561,150 @@ mod tests {
         assert_eq!(at(16).expect("CPU 16").x, ccd0_end + NOW_GROUP_GAP);
         assert_eq!(layout.labels[1].1.x, at(16).expect("CPU 16").x);
         assert_eq!(layout.size.y, NOW_LABEL + 2.0 * NOW_CELL + NOW_GAP);
+    }
+
+    /// A topology of `groups`, each `(cores, logical processors per core)`, numbered in order.
+    fn topology_of(groups: &[(u16, u16)]) -> Topology {
+        let mut keys = Vec::new();
+        let (mut core, mut lp) = (0u16, 0u16);
+        for (g, &(cores, threads)) in groups.iter().enumerate() {
+            for _ in 0..cores {
+                for _ in 0..threads {
+                    keys.push(format!("cpu/pkg0/ccd{g}/core{core}/lp{lp}"));
+                    lp += 1;
+                }
+                core += 1;
+            }
+        }
+        Topology::from_keys(keys.iter().map(String::as_str))
+    }
+
+    /// The CPUs of the window's fixtures (`tests/ui_cpu_families.rs`), two groups of two core types (PG-05), and
+    /// the many-core parts of PG-08: 64 and 96 cores in CCDs of 8, and in two and three groups of 32.
+    fn many_topologies() -> Vec<(&'static str, Topology)> {
+        let ccds = |n: usize| vec![(8, 2); n];
+        let hybrid = |p_threads: u16| [(8, p_threads), (4, 1), (4, 1), (4, 1), (4, 1)];
+        vec![
+            ("Ryzen 9 9950X3D", topology_of(&ccds(2))),
+            ("Ryzen 7 7700X", topology_of(&ccds(1))),
+            ("Ryzen 5 8600G", topology_of(&[(6, 2)])),
+            ("i9-13900K", topology_of(&hybrid(2))),
+            ("Core Ultra 9 285K", topology_of(&hybrid(1))),
+            ("two core types", topology_of(&[(4, 2), (8, 2)])),
+            ("64 cores in 8 CCDs", topology_of(&ccds(8))),
+            ("96 cores in 12 CCDs", topology_of(&ccds(12))),
+            ("64 cores in 2 groups", topology_of(&[(32, 2); 2])),
+            ("96 cores in 3 groups", topology_of(&[(32, 2); 3])),
+        ]
+    }
+
+    /// PG-08: at every width from 200 to 2 000 points, every cell lies inside the width and below its group's
+    /// label, with one cell per logical processor; no two cells overlap and no group, its label included, overlaps
+    /// another. Before, the groups stood side by side whatever the width: 430 points for 24 cores, 1 666 for 96.
+    #[test]
+    fn the_now_layout_fits_any_width_with_one_cell_per_processor() {
+        let cell = |o: Vec2| Rect::from_min_size(pos2(o.x, o.y), Vec2::splat(NOW_CELL));
+        for (name, t) in many_topologies() {
+            let mut want: Vec<u16> = t
+                .ccds
+                .iter()
+                .flat_map(|c| &c.cores)
+                .flat_map(|k| k.lps.iter().copied())
+                .collect();
+            want.sort_unstable();
+            for width in (200..=2000).step_by(50).map(|w| w as f32) {
+                let layout = now_layout(&t, width);
+                let at = format!("{name} at {width}");
+                let mut drawn: Vec<u16> = layout.cells.iter().map(|(l, _)| l.lp).collect();
+                drawn.sort_unstable();
+                assert_eq!(drawn, want, "{at}: one cell per logical processor");
+                assert!(layout.size.x <= width, "{at}: {} wide", layout.size.x);
+                for (l, o) in &layout.cells {
+                    let r = cell(*o);
+                    let label = layout.labels.iter().find(|(c, _)| *c == l.ccd);
+                    assert!(
+                        r.min.x >= 0.0
+                            && r.max.x <= width
+                            && r.max.y <= layout.size.y
+                            && label.is_some_and(|(_, p)| r.min.y >= p.y + NOW_LABEL),
+                        "{at}: CPU {} at {r:?}",
+                        l.lp
+                    );
+                }
+                for (i, (a, oa)) in layout.cells.iter().enumerate() {
+                    for (b, ob) in layout.cells.iter().skip(i + 1) {
+                        assert!(
+                            !cell(*oa).intersects(cell(*ob)),
+                            "{at}: CPU {} over CPU {}",
+                            a.lp,
+                            b.lp
+                        );
+                    }
+                }
+                // Each group from its label's corner to its last cell.
+                let groups: Vec<(u16, Rect)> = layout
+                    .labels
+                    .iter()
+                    .map(|(ccd, p)| {
+                        let label = Rect::from_min_size(pos2(p.x, p.y), vec2(1.0, NOW_LABEL));
+                        let extent = layout
+                            .cells
+                            .iter()
+                            .filter(|(l, _)| l.ccd == *ccd)
+                            .fold(label, |r, (_, o)| r.union(cell(*o)));
+                        (*ccd, extent)
+                    })
+                    .collect();
+                for (i, (a, ra)) in groups.iter().enumerate() {
+                    for (b, rb) in groups.iter().skip(i + 1) {
+                        assert!(
+                            !ra.intersects(*rb),
+                            "{at}: group {a} {ra:?} over group {b} {rb:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// PG-08: a group that does not fit beside the previous one starts a row under it; a group wider than the width
+    /// wraps its cores, each core keeping its SMT siblings in one column; the i9-13900K's groups fit in one row of
+    /// exactly 430 points.
+    #[test]
+    fn a_group_moves_to_a_new_row_and_a_wide_group_wraps_its_cores() {
+        let step = NOW_CELL + NOW_GAP;
+        let at = |layout: &NowLayout, lp: u16| {
+            layout
+                .cells
+                .iter()
+                .find(|(l, _)| l.lp == lp)
+                .map(|(_, o)| *o)
+        };
+        // Two CCDs of 8 cores at 200 points: CCD 1 under CCD 0.
+        let two = now_layout(&topology(), 200.0);
+        let below = NOW_LABEL + 2.0 * step - NOW_GAP + NOW_ROW_GAP;
+        assert_eq!(
+            (two.labels[1].1, at(&two, 16)),
+            (vec2(0.0, below), Some(vec2(0.0, below + NOW_LABEL)))
+        );
+        // One group of 32 cores at 200 points: 12 columns; core 12 (CPU 24 and 25) starts the second row of cores.
+        let wide = now_layout(&topology_of(&[(32, 2)]), 200.0);
+        let second = NOW_LABEL + 2.0 * step + NOW_ROW_GAP;
+        assert_eq!(
+            (at(&wide, 24), at(&wide, 25), wide.size),
+            (
+                Some(vec2(0.0, second)),
+                Some(vec2(0.0, second + step)),
+                vec2(
+                    12.0 * step - NOW_GAP,
+                    NOW_LABEL + 3.0 * (2.0 * step + NOW_ROW_GAP) - NOW_ROW_GAP - NOW_GAP
+                )
+            )
+        );
+        // 24 cores in five groups: one row of 430 points, the fourth E-core cluster under the first group at 429.
+        let intel = topology_of(&[(8, 2), (4, 1), (4, 1), (4, 1), (4, 1)]);
+        assert_eq!(now_layout(&intel, 430.0).size.x, 430.0);
+        assert_eq!(now_layout(&intel, 429.0).labels[4].1, vec2(0.0, below));
     }
 
     #[test]

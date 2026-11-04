@@ -17,8 +17,10 @@
 //! | `oemtool.lenovo.vantage` | the image of the service `VantageService` (Lenovo Vantage Service) |
 //!
 //! A value is the executable's file version (`5.7.1.0`), `present` when the file exists without a readable
-//! version resource, or `absent`. HP Image Assistant runs from the folder it is extracted to and has no fixed
-//! path, so it is not looked for.
+//! version resource or not read (R14-F01), or `absent`. A tool whose file read did not happen (an earlier read
+//! still waiting, no read thread, a timeout, an open error that does not show a file there) gets no key: the
+//! reason is in `oemtool.error`, as for a source that could not be read (BC-2840). HP Image Assistant runs from the
+//! folder it is extracted to and has no fixed path, so it is not looked for.
 
 #![deny(
     clippy::indexing_slicing,
@@ -26,7 +28,7 @@
     clippy::unwrap_used
 )]
 
-use super::{Facts, FileRead};
+use super::{Facts, FileRead, NotRead};
 use perfy_model::inventory::OemVendor;
 use perfy_win::pe::{self, FileVersion};
 use perfy_win::reg;
@@ -76,40 +78,50 @@ const PROGRAM_FILES_VALUES: [&str; 2] = ["ProgramFilesDir", "ProgramFilesDir (x8
 const MAX_IMAGE: usize = 64 << 20;
 
 /// What a probe found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
     Absent,
+    /// Nothing is known: the file's read did not happen (BC-2840).
+    NotChecked(NotRead),
     /// The file exists; its version when the version resource could be read.
     Present(Option<FileVersion>),
 }
 
 impl Found {
-    /// The inventory value: the version, `present` or `absent`.
-    pub fn text(self) -> String {
+    /// The inventory value: the version, `present` or `absent` (`not checked`, which is never stored: the tool
+    /// then gets no key, [`tool_items`]).
+    pub fn text(&self) -> String {
         match self {
             Found::Absent => "absent".to_owned(),
+            Found::NotChecked(_) => "not checked".to_owned(),
             Found::Present(Some(v)) => v.to_string(),
             Found::Present(None) => "present".to_owned(),
         }
     }
 
-    /// The better of two findings: a found file over none, a readable version over none, the higher version.
+    /// The better of two findings: a found file over the others, a readable version over none, the higher
+    /// version; a file not checked over none found (one folder not checked leaves the tool unknown).
     fn max(self, other: Found) -> Found {
         match (self, other) {
-            (Found::Absent, o) | (o, Found::Absent) => o,
             (Found::Present(a), Found::Present(b)) => Found::Present(a.max(b)),
+            (p @ Found::Present(_), _) | (_, p @ Found::Present(_)) => p,
+            (n @ Found::NotChecked(_), _) | (_, n @ Found::NotChecked(_)) => n,
+            (Found::Absent, Found::Absent) => Found::Absent,
         }
     }
 }
 
 /// The file at `path`: `Absent` when nothing or a folder is there; its version is read through one bounded read
 /// (`None` for a file larger than [`MAX_IMAGE`], without a version resource, or not read: a reparse point, a
-/// second link, another final path, or not read within [`super::FILE_WAIT`]; R14-F01).
+/// second link, another final path, an open denied; R14-F01). `NotChecked` when the read did not happen: not
+/// done within [`super::FILE_WAIT`], an earlier read still waiting, no read thread, or an open error that does
+/// not show a file there (BC-2840).
 pub fn probe_file(path: &Path) -> Found {
-    match super::read_file_no_follow(&path.to_string_lossy(), MAX_IMAGE) {
+    match super::read_file_no_follow(&super::OEM_TOOL_READS, &path.to_string_lossy(), MAX_IMAGE) {
         FileRead::Absent | FileRead::NotAFile => Found::Absent,
         FileRead::Bytes(bytes) => Found::Present(pe::file_version(&bytes)),
-        FileRead::TooLarge | FileRead::Refused(_) | FileRead::TimedOut => Found::Present(None),
+        FileRead::TooLarge | FileRead::Refused(_) => Found::Present(None),
+        FileRead::NotRead(why) => Found::NotChecked(why),
     }
 }
 
@@ -122,10 +134,20 @@ pub fn probe_tool(tool: &Tool, roots: &[PathBuf]) -> Found {
         .fold(Found::Absent, Found::max)
 }
 
-/// The items of the tools of `vendor` in [`TOOLS`] under `roots`.
+/// The items of the tools of `vendor` in [`TOOLS`] under `roots`. A tool not checked gets no key, and
+/// `oemtool.error` names it with the reason, so that nothing reads it as installed or as absent (BC-2840).
 pub fn tool_items(facts: &mut Facts, vendor: OemVendor, roots: &[PathBuf]) {
+    let mut not_checked: Vec<String> = Vec::new();
     for tool in TOOLS.iter().filter(|t| t.vendor == vendor) {
-        facts.put(tool.key, &probe_tool(tool, roots).text());
+        match probe_tool(tool, roots) {
+            Found::NotChecked(why) => {
+                not_checked.push(format!("{}: not checked, {}", tool.key, why.text()));
+            }
+            found => facts.put(tool.key, &found.text()),
+        }
+    }
+    if !not_checked.is_empty() {
+        facts.put("oemtool.error", &not_checked.join("; "));
     }
 }
 
@@ -191,7 +213,8 @@ pub fn vendor_of(facts: &Facts) -> Option<OemVendor> {
 }
 
 /// The OEM tool items of this machine when it is a Dell, HP or Lenovo system (after [`super::platform::smbios`]),
-/// or `oemtool.error` (Program Files folders unreadable) and `oemtool.service_error` (service query failed).
+/// or `oemtool.error` (Program Files folders unreadable, or a tool not checked) and `oemtool.service_error`
+/// (service query failed).
 pub fn oem_tools(facts: &mut Facts) {
     let Some(vendor) = vendor_of(facts) else {
         return;
@@ -211,7 +234,8 @@ pub fn oem_tools(facts: &mut Facts) {
                 .filter(|exe| perfy_win::netpath::check(exe).is_ok())
                 .and_then(|exe| match probe_file(Path::new(&exe)) {
                     Found::Present(v) => v,
-                    Found::Absent => None,
+                    // The service exists whatever its image read says: `present` without a version.
+                    Found::Absent | Found::NotChecked(_) => None,
                 });
             vantage_items(facts, service.as_ref(), version);
         }

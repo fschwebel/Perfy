@@ -12,7 +12,9 @@
 //!
 //! Identity: GPUs come from the D3DKMT inventory, filtered to hardware render adapters (no Microsoft Basic Render
 //! Driver, no indirect-display virtual monitors, which alias a real GPU's data), and are keyed
-//! `gpu/<PnP instance id>`. The LUID is only a per-boot join key with the PDH instance names: it is remapped when
+//! `gpu/<PnP instance id>`. A compute-only (MCDM) adapter such as an NPU is never a GPU, whatever RenderSupported
+//! says, except a PCI display controller that sets RenderSupported (a GPU in MCDM mode, [`place`]); its LUID is
+//! ignored like the filtered ones (NPU-EXCLUDE). The LUID is only a per-boot join key with the PDH instance names: it is remapped when
 //! an unknown LUID appears (driver restart, TDR) or a D3DKMT query fails, at most once every
 //! [`REINVENTORY_TICKS`] ticks.
 //!
@@ -37,7 +39,7 @@ use perfy_model::frame::SampleFlags;
 use perfy_model::identity::{EntityKey, MetricName, SeriesDesc, SeriesKey, SeriesKind, SourceName};
 use perfy_model::status::ReasonCode;
 use perfy_model::units::{Resolution, Unit, deci_celsius_to_celsius};
-use perfy_win::{d3dkmt, pdh};
+use perfy_win::{d3dkmt, pci, pdh};
 use std::collections::HashMap;
 
 /// Source name of the PDH provider.
@@ -422,37 +424,265 @@ pub struct Gpu {
     pub adapter: d3dkmt::Adapter,
 }
 
-/// Hardware GPUs (deduplicated by entity) and the LUIDs of the adapters filtered out.
+/// The adapters of one D3DKMT enumeration, placed by [`place`]: the GPUs (deduplicated by entity), the compute-only
+/// adapters (NPUs and other accelerators, never a GPU: NPU-EXCLUDE) and the LUIDs of the adapters filtered out.
 pub struct Inventory {
     pub gpus: Vec<Gpu>,
+    /// Compute-only adapters: the key of the PnP instance id in the GPU form (an identity for diagnostics only:
+    /// no series and no `gpu.N` fact is ever written for it) and the LUID.
+    pub compute: Vec<(EntityKey, u64)>,
     pub ignored_luids: Vec<u64>,
 }
 
-/// Enumerates adapters and keeps hardware render adapters with a PnP instance id (sensors.md section 5.1).
-pub fn inventory() -> Result<Inventory, perfy_win::Error> {
-    let mut gpus: Vec<Gpu> = Vec::new();
-    let mut ignored_luids = Vec::new();
-    for adapter in d3dkmt::adapters()? {
-        let luid = adapter.luid_u64();
-        let entity = adapter
-            .adapter_type()
+impl Inventory {
+    /// The LUIDs of every adapter that is not a GPU, compute-only ones included: a PDH item of one of them belongs
+    /// to no GPU, and it is known, so it never asks for a re-enumeration (`GpuPdh`, `process_gpu`).
+    pub fn non_gpu_luids(&self) -> Vec<u64> {
+        self.ignored_luids
+            .iter()
+            .copied()
+            .chain(self.compute.iter().map(|&(_, luid)| luid))
+            .collect()
+    }
+}
+
+/// PCI base class of a display controller (PCI-SIG class codes; `perfy_win::pci::base_class`).
+pub const PCI_DISPLAY_CONTROLLER: u8 = 0x03;
+
+/// What decides where one D3DKMT adapter goes ([`place`]); read by [`inventory`], built from fixtures in tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterFacts {
+    pub luid: u64,
+    /// `D3DKMT_ADAPTERTYPE` bits; `None` when the query failed.
+    pub flags: Option<u32>,
+    /// The PnP instance id of the adapter's PnP key (`PCI\VEN_...\...`); `None` when it was not read or could not
+    /// be.
+    pub instance: Option<String>,
+    /// The PCI base class (read for compute-only adapters only); `None` when not read, absent or unreadable.
+    pub pci_base_class: Option<u8>,
+}
+
+/// Where an adapter goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Placement {
+    /// A GPU: a `gpu/` entity with its series and `gpu.N` facts.
+    Gpu(EntityKey),
+    /// A compute-only adapter (an NPU): never a GPU; its LUID is ignored by the PDH sources.
+    Compute(EntityKey),
+    /// Not a GPU, or not readable: its LUID is ignored by the PDH sources.
+    Ignored,
+}
+
+/// Places each adapter, in order (NPU-EXCLUDE, sensors.md section 5.1), by its class
+/// ([`d3dkmt::classify`]):
+/// - [`d3dkmt::AdapterClass::Gpu`]: a GPU.
+/// - [`d3dkmt::AdapterClass::Compute`]: compute-only, never a GPU, except a PCI display controller (base class
+///   0x03) that also sets RenderSupported: a GPU running an MCDM driver (a datacenter card), which stays a GPU so
+///   that its vendor library's series stay matched.
+/// - every other class, unreadable flags, a missing instance id, an entity that cannot be built, or an entity that
+///   an earlier adapter of the list took already (the first one keeps it): ignored.
+pub fn place(adapters: &[AdapterFacts]) -> Vec<Placement> {
+    let mut taken: Vec<EntityKey> = Vec::new();
+    adapters
+        .iter()
+        .map(|a| {
+            let Some(flags) = a.flags else {
+                return Placement::Ignored;
+            };
+            let gpu = match d3dkmt::classify(flags) {
+                d3dkmt::AdapterClass::Gpu => true,
+                d3dkmt::AdapterClass::Compute => {
+                    a.pci_base_class == Some(PCI_DISPLAY_CONTROLLER)
+                        && flags & d3dkmt::adapter_type::RENDER_SUPPORTED != 0
+                }
+                d3dkmt::AdapterClass::Software
+                | d3dkmt::AdapterClass::IndirectDisplay
+                | d3dkmt::AdapterClass::DisplayOnly => return Placement::Ignored,
+            };
+            let entity = a.instance.as_deref().and_then(|id| EntityKey::gpu(id).ok());
+            match entity {
+                Some(e) if !taken.contains(&e) => {
+                    taken.push(e.clone());
+                    if gpu {
+                        Placement::Gpu(e)
+                    } else {
+                        Placement::Compute(e)
+                    }
+                }
+                _ => Placement::Ignored,
+            }
+        })
+        .collect()
+}
+
+/// The facts [`place`] needs of one open adapter: its PnP key only for the GPU and compute classes, its PCI base
+/// class only for a compute-only adapter (one configuration-manager read per compute adapter per enumeration,
+/// never per tick).
+fn adapter_facts(adapter: &d3dkmt::Adapter) -> AdapterFacts {
+    let flags = adapter.adapter_type().ok();
+    let class = flags.map(d3dkmt::classify);
+    let instance = matches!(
+        class,
+        Some(d3dkmt::AdapterClass::Gpu | d3dkmt::AdapterClass::Compute)
+    )
+    .then(|| adapter.pnp_key(0).ok())
+    .flatten()
+    .map(|key| d3dkmt::instance_id_from_key(&key).to_owned());
+    let pci_base_class = match (class, instance.as_deref()) {
+        (Some(d3dkmt::AdapterClass::Compute), Some(id)) => pci::locate(id)
             .ok()
-            .filter(|&flags| d3dkmt::is_hardware_render(flags))
-            .and_then(|_| adapter.pnp_key(0).ok())
-            .and_then(|key| EntityKey::gpu(d3dkmt::instance_id_from_key(&key)).ok());
-        match entity {
-            Some(entity) if !gpus.iter().any(|g| g.entity == entity) => gpus.push(Gpu {
+            .and_then(|node| pci::base_class(node).ok().flatten()),
+        _ => None,
+    };
+    AdapterFacts {
+        luid: adapter.luid_u64(),
+        flags,
+        instance,
+        pci_base_class,
+    }
+}
+
+/// Enumerates the adapters and places them ([`place`]): hardware render adapters with a PnP instance id are the
+/// GPUs, compute-only adapters are listed apart (sensors.md section 5.1).
+pub fn inventory() -> Result<Inventory, perfy_win::Error> {
+    let adapters = d3dkmt::adapters()?;
+    let facts: Vec<AdapterFacts> = adapters.iter().map(adapter_facts).collect();
+    let mut inv = Inventory {
+        gpus: Vec::new(),
+        compute: Vec::new(),
+        ignored_luids: Vec::new(),
+    };
+    for ((adapter, facts), placement) in adapters.into_iter().zip(&facts).zip(place(&facts)) {
+        match placement {
+            Placement::Gpu(entity) => inv.gpus.push(Gpu {
                 entity,
-                luid,
+                luid: facts.luid,
                 adapter,
             }),
-            _ => ignored_luids.push(luid),
+            Placement::Compute(entity) => inv.compute.push((entity, facts.luid)),
+            Placement::Ignored => inv.ignored_luids.push(facts.luid),
         }
     }
-    Ok(Inventory {
-        gpus,
-        ignored_luids,
-    })
+    Ok(inv)
+}
+
+// --- adapter rows for doctor (ADAPTER-DOCTOR) ----------------------------------------------------------------
+
+/// Most engine type names listed per adapter ([`engine_names`]).
+pub const MAX_ENGINE_NAMES: usize = 16;
+/// Longest engine type name listed, in bytes after escaping.
+pub const MAX_ENGINE_NAME_TEXT: usize = 32;
+/// Most distinct engine type names kept per adapter while reading (a bound on hostile instance lists).
+const ENGINE_NAMES_READ: usize = 256;
+
+/// The engine type names of each adapter LUID (physical adapter 0) in `GPU Engine` instance names: escaped
+/// (`perfy_model::sanitize::text`) and cut to [`MAX_ENGINE_NAME_TEXT`] bytes, deduplicated, sorted, at most
+/// [`MAX_ENGINE_NAMES`] per adapter (the first in that order). Names outside the instance grammar are skipped.
+pub fn engine_names<'a>(names: impl IntoIterator<Item = &'a str>) -> HashMap<u64, Vec<String>> {
+    let mut by_luid: HashMap<u64, std::collections::BTreeSet<String>> = HashMap::new();
+    for name in names {
+        let Some(inst) = parse_engine_name(name) else {
+            continue;
+        };
+        if inst.phys != 0 {
+            continue;
+        }
+        let set = by_luid.entry(inst.luid).or_default();
+        if set.len() < ENGINE_NAMES_READ {
+            set.insert(perfy_model::sanitize::text(
+                inst.engtype,
+                MAX_ENGINE_NAME_TEXT,
+            ));
+        }
+    }
+    by_luid
+        .into_iter()
+        .map(|(luid, set)| (luid, set.into_iter().take(MAX_ENGINE_NAMES).collect()))
+        .collect()
+}
+
+/// One D3DKMT adapter as `perfy-collector doctor` lists it for testers (ADAPTER-DOCTOR, npu.md section 5.2): what
+/// decides its placement and what a tester's capture confirms or corrects. It holds no LUID, no PnP instance part
+/// beyond the PCI vendor and device ids, and no serial number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterRow {
+    /// PCI vendor and device ids from the PnP instance id; `None` for a non-PCI adapter or a key that cannot be
+    /// read.
+    pub ven_dev: Option<(u16, u16)>,
+    /// `D3DKMT_ADAPTERTYPE` bits; `None` when the query failed.
+    pub flags: Option<u32>,
+    /// Perfy's placement ([`place`]): `gpu`, `compute` or `ignored`.
+    pub placed: &'static str,
+    /// The PCI base class; `None` when absent or unreadable.
+    pub pci_base_class: Option<u8>,
+    /// The most recent device power state (`DEVPKEY_Device_PowerData`); `None` when absent or unreadable.
+    pub power: Option<pci::DevicePower>,
+    /// The engine type names of its LUID in PDH ([`engine_names`]).
+    pub engines: Vec<String>,
+}
+
+/// The name of a placement, for [`AdapterRow::placed`].
+pub fn placement_name(p: &Placement) -> &'static str {
+    match p {
+        Placement::Gpu(_) => "gpu",
+        Placement::Compute(_) => "compute",
+        Placement::Ignored => "ignored",
+    }
+}
+
+/// The engine type names of every adapter now, from one `GPU Engine(*)\Running Time` query (as
+/// `discover_classes`); `None` when PDH fails.
+fn engine_names_now() -> Option<HashMap<u64, Vec<String>>> {
+    let mut q = pdh::Query::open().ok()?;
+    let c = q.add_english(ENGINE_LIST_PATH).ok()?;
+    q.collect().ok()?;
+    let items = q.read_raw_array(c).ok()?;
+    Some(engine_names(items.iter().map(|i| i.instance.as_str())))
+}
+
+/// Every D3DKMT adapter now, in enumeration order, as [`AdapterRow`]s (`perfy-collector doctor`, a one-off read by
+/// the user: the PCI base class and the power state are read for every adapter with a PnP key). A query that fails
+/// leaves its field unknown.
+pub fn adapter_rows() -> Result<Vec<AdapterRow>, perfy_win::Error> {
+    let adapters = d3dkmt::adapters()?;
+    let engines = engine_names_now().unwrap_or_default();
+    let mut facts = Vec::with_capacity(adapters.len());
+    let mut rest = Vec::with_capacity(adapters.len());
+    for a in &adapters {
+        let instance = a
+            .pnp_key(0)
+            .ok()
+            .map(|key| d3dkmt::instance_id_from_key(&key).to_owned())
+            .filter(|id| !id.is_empty());
+        let node = instance.as_deref().and_then(|id| pci::locate(id).ok());
+        let power = node.and_then(|n| pci::power_state(n).ok().flatten());
+        let ven_dev = instance.as_deref().and_then(pci::parse_ven_dev);
+        let luid = a.luid_u64();
+        facts.push(AdapterFacts {
+            luid,
+            flags: a.adapter_type().ok(),
+            instance,
+            pci_base_class: node.and_then(|n| pci::base_class(n).ok().flatten()),
+        });
+        rest.push((
+            ven_dev,
+            power,
+            engines.get(&luid).cloned().unwrap_or_default(),
+        ));
+    }
+    Ok(place(&facts)
+        .iter()
+        .zip(facts)
+        .zip(rest)
+        .map(|((p, f), (ven_dev, power, engines))| AdapterRow {
+            ven_dev,
+            flags: f.flags,
+            placed: placement_name(p),
+            pci_base_class: f.pci_base_class,
+            power,
+            engines,
+        })
+        .collect())
 }
 
 /// New LUID of each described entity after a re-enumeration (`None` when the GPU is gone). Matching is by
@@ -650,8 +880,10 @@ impl GpuPdh {
         Ok(provider)
     }
 
-    /// Replaces the described GPUs and their engine classes (construction and device change).
+    /// Replaces the described GPUs and their engine classes (construction and device change); every other adapter's
+    /// LUID, compute-only ones included (NPU-EXCLUDE), is ignored.
     fn adopt(&mut self, inv: Inventory) {
+        self.ignored = inv.non_gpu_luids();
         let present = discover_classes().unwrap_or_default();
         let classes: Vec<[bool; 5]> = inv
             .gpus
@@ -668,7 +900,6 @@ impl GpuPdh {
                 index,
             })
             .collect();
-        self.ignored = inv.ignored_luids;
         self.since_inventory = 0;
     }
 
@@ -699,7 +930,7 @@ impl GpuPdh {
             for (slot, luid) in self.gpus.iter_mut().zip(remap_luids(&described, &found)) {
                 slot.luid = luid;
             }
-            self.ignored = inv.ignored_luids;
+            self.ignored = inv.non_gpu_luids();
         }
         for &luid in unknown {
             if !self.known(luid) {
@@ -1038,6 +1269,10 @@ impl Provider for GpuTemperature {
 pub fn temperature_factory() -> Result<Box<dyn Provider>, ProviderError> {
     Ok(Box::new(GpuTemperature::new()?))
 }
+
+#[cfg(test)]
+#[path = "gpu_place_tests.rs"]
+mod place_tests;
 
 #[cfg(test)]
 #[allow(

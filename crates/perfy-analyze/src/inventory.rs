@@ -105,6 +105,18 @@ pub fn vcache_ccd(l3_bytes: &[Option<u64>]) -> Option<usize> {
     unique.then_some(best)
 }
 
+/// The V-Cache CCD among the core groups of the inventory (PG-05, cpu-support.md §5.4): [`vcache_ccd`] over their L3
+/// sizes, unless a group's kind fact says it is not a CCD. The groups of a part with two core types (`p_cores` and
+/// `e_cluster`: an AMD part with Zen 4 and Zen 4c or Zen 5 and Zen 5c cores, whose CCXs differ in L3 without any
+/// V-Cache, or an Intel hybrid part) and a single group of every core (`cores`) have none; groups without kind facts
+/// (snapshots before them) keep the relative rule. `kinds` is in the order of `l3_bytes`.
+pub fn vcache_group(l3_bytes: &[Option<u64>], kinds: &[Option<GroupKind>]) -> Option<usize> {
+    if kinds.iter().any(|k| k.is_some_and(|k| k != GroupKind::Ccd)) {
+        return None;
+    }
+    vcache_ccd(l3_bytes)
+}
+
 impl Inventory {
     /// The V-Cache CCD and the other CCDs, when one CCD carries the V-Cache (indexes of [`Inventory::ccds`]).
     pub fn vcache_split(&self) -> Option<(usize, Vec<usize>)> {
@@ -127,7 +139,7 @@ pub struct GpuInfo {
     pub dedicated_bytes: u64,
     /// Hardware-accelerated GPU scheduling enabled (`WDDM_2_7_CAPS`).
     pub hags: bool,
-    /// Board power cap fallback, W: the prior of [`GPU_POWER_CAP_PRIORS`] for the GPU's PCI device id, 0 for an
+    /// Board power cap fallback, W: the prior of [`GPU_PRIORS`] for the GPU's PCI device id, 0 for an
     /// unknown model (no `power` tag from it). The measured cap of the second
     /// ([`crate::signals::GpuSignals::power_cap_w`], #79) takes precedence; nothing is learned.
     pub power_cap_w: f64,
@@ -153,6 +165,11 @@ pub struct GpuPrior {
 /// (capabilities.md §6; other boards unverified). On an RX 9070 or GRE (220 W, AMD) board power stays below
 /// 294.9 W, so the prior misses the tag there and never invents it; a partner XT with a higher stock limit is
 /// tagged early until the measured cap is there. The measured values replace the prior wherever ADLX answers.
+/// The power prior is the cap at the default power slider (0 %). While the measured cap is missing (no agent, the
+/// seconds before its first read, after a failed tuning read until a good re-read, 60 s apart), a slider moved
+/// from 0 % is judged against the default cap: at +10 % (334 W on the XT) a second between 294.9 and 324 W is
+/// tagged though below .97 × the cap, at -30 % (212.5 W) a power-limited second (206-213 W) is not tagged
+/// (N4-GPUCAP-01).
 /// A model outside the table has no prior: no `power` or `thermal` tag from board power or hotspot alone.
 pub const GPU_PRIORS: [GpuPrior; 1] = [GpuPrior {
     device: "1002:7550",
@@ -228,9 +245,60 @@ impl DisplayInfo {
 }
 
 impl Inventory {
-    /// The first discrete adapter ("the dGPU" of the workload and MEM_BW rules).
+    /// The first discrete adapter in entity order: the fallback of [`Inventory::render_gpu`] and of the model's
+    /// adapter, and "the dGPU" of the rules that read a value summed over adapters (the per-process engine use).
     pub fn dgpu(&self) -> Option<usize> {
         self.gpus.iter().position(|g| g.kind == GpuKind::Discrete)
+    }
+
+    /// The discrete adapters, in index order.
+    pub fn discrete_gpus(&self) -> impl Iterator<Item = usize> + '_ {
+        self.gpus
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.kind == GpuKind::Discrete)
+            .map(|(i, _)| i)
+    }
+
+    /// The GPU the second's game draws on (PG-06, analytics.md §4, §5.3): with two or more discrete adapters, the one
+    /// on which the presenting process (the frame data's, else the foreground process) holds the most local memory
+    /// (its `gpu.proc.*` memory, [`crate::signals::ProcessSample::gpu_on`]), else the busiest
+    /// ([`crate::signals::GpuSignals::busy`]), else [`Inventory::dgpu`]; ties go to the lower index. With one
+    /// discrete adapter it is that one, without one `None`. PresentMon's GPU busy belongs to the adapter that draws
+    /// the frames, not to the first one in entity order (`gpu/<PnP instance id>` sorts `VEN_1002` before `VEN_10DE`).
+    pub fn render_gpu(&self, input: &crate::signals::SecondInput) -> Option<usize> {
+        let discrete: Vec<usize> = self.discrete_gpus().collect();
+        if discrete.len() < 2 {
+            return self.dgpu();
+        }
+        let presenter = input
+            .frames
+            .as_ref()
+            .map(|f| f.process)
+            .or(input.session.foreground)
+            .and_then(|k| input.process(k));
+        if let Some(p) = presenter {
+            let held = discrete
+                .iter()
+                .map(|&d| (p.gpu_on(d).local_bytes, d))
+                .filter(|(b, _)| *b > 0)
+                .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+            if let Some((_, d)) = held {
+                return Some(d);
+            }
+        }
+        discrete
+            .iter()
+            .filter_map(|&d| {
+                input
+                    .gpu(d)
+                    .and_then(crate::signals::GpuSignals::busy)
+                    .filter(|b| b.is_finite())
+                    .map(|b| (b, d))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)))
+            .map(|(_, d)| d)
+            .or_else(|| self.dgpu())
     }
 
     /// The development machine of the plan: Ryzen 9 9950X3D (32 LPs, CCD0 with V-Cache), 64 GiB, RX 9070

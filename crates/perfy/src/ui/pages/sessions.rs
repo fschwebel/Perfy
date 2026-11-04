@@ -632,13 +632,66 @@ pub fn summary_lines(
     lines
 }
 
-/// An event: "12 Oct 18:02:00  Sleep: the PC went to sleep" (the text escaped; a change names its key in words).
-pub fn event_text(e: &EventLine, p: &FormatProfile) -> String {
+/// What a Rendering session ran on (DEC-172), from the Timeline runs of its span: "Rendered on: graphics card 92 %,
+/// processor 8 %"; the video encoder when an export used it. A run counts its seconds for every kind of render its
+/// tags name (`render_gpu`, `render_cpu`, `render_hwenc`, analytics.md §6), so the shares of a hybrid render add up to
+/// more than 100 %; per-minute runs hold the tags of their minutes. `None` for another workload or without such runs.
+pub fn render_split(
+    s: &SessionSummary,
+    reply: &TimelineReply,
+    p: &FormatProfile,
+) -> Option<String> {
+    const RENDER: u8 = 8;
+    if s.workload != RENDER {
+        return None;
+    }
+    let runs: Vec<_> = reply
+        .runs
+        .iter()
+        .filter(|r| r.workload == Some(RENDER))
+        .collect();
+    let total: u64 = runs.iter().map(|r| u64::from(r.seconds)).sum();
+    if total == 0 {
+        return None;
+    }
+    let parts: Vec<String> = [
+        ("render_gpu", "graphics card"),
+        ("render_cpu", "processor"),
+        ("render_hwenc", "video encoder"),
+    ]
+    .into_iter()
+    .filter_map(|(tag, word)| {
+        let seconds: u64 = runs
+            .iter()
+            .filter(|r| r.tags.iter().any(|t| t.as_str() == tag))
+            .map(|r| u64::from(r.seconds))
+            .sum();
+        (seconds > 0).then(|| format!("{word} {}", percent(p, seconds as f64 / total as f64)))
+    })
+    .collect();
+    (!parts.is_empty()).then(|| format!("Rendered on: {}", parts.join(", ")))
+}
+
+/// The rows of `events`, newest second first (LE-20, the user's decision U34 A; U24 a): the changes of one second
+/// grouped per device as Advice and Compare list them ("Display LS32R75 removed: 3840 x 2160, 60 Hz" in place of
+/// one line per inventory key, seven of them "... -> not recorded"); annotations and runs keep a row each. The texts
+/// are escaped.
+pub fn event_rows<'a>(events: impl IntoIterator<Item = &'a EventLine>) -> Vec<glossary::EventRow> {
+    let texts: Vec<(Timestamp, perfy_wire::advice::EventKind, String)> = events
+        .into_iter()
+        .map(|e| (e.at, e.kind, safe(&e.text.0)))
+        .collect();
+    glossary::event_rows(texts.iter().map(|(at, k, t)| (*at, *k, t.as_str())))
+}
+
+/// A row of an event list: "12 Oct 18:02:00  Sleep: the PC went to sleep", "12 Oct 18:02:00  Change: Display
+/// LS32R75 removed: ..." (a change names its keys in words).
+pub fn row_text(r: &glossary::EventRow, p: &FormatProfile) -> String {
     format!(
         "{}  {}: {}",
-        when(p, e.at),
-        glossary::event_kind(e.kind),
-        glossary::event_text(e.kind, &safe(&e.text.0))
+        when(p, r.at),
+        glossary::event_kind(r.kind),
+        r.text
     )
 }
 
@@ -759,7 +812,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             return;
         }
         None => {
-            status(ui, "Waiting for the connection to the service");
+            // LE-28: the wording of every page.
+            let text =
+                crate::ui::app::not_connected_text(&app.model.connection, "Sessions & events")
+                    .unwrap_or_else(|| crate::ui::app::CONNECTING.to_owned());
+            status(ui, &text);
             return;
         }
         Some(Err(e)) if e.kind == ErrorKind::Unsupported => {
@@ -799,10 +856,16 @@ fn sessions_part(ui: &mut egui::Ui, app: &mut App, reply: &SessionsReply) {
         let key: SessionKey = (s.start, s.end, s.workload);
         let open = app.sessions.open == Some(key);
         let heading = session_heading(s, &app.profile, &app.sessions.devices);
-        let shown = egui::CollapsingHeader::new(heading)
+        // LV-05 (BC-2851): a heading wider than the page ends with an ellipsis (egui draws a header on one line
+        // whatever its width); the accessible name and the hover text keep it whole.
+        let shown_text = widgets::header_text(ui, &heading);
+        let shown = egui::CollapsingHeader::new(shown_text.clone())
             .id_salt(("session", s.start.micros(), s.end.micros(), s.workload, i))
             .open(Some(open))
             .show(ui, |ui| session_body(ui, app, reply, s, n, key));
+        if shown_text != heading {
+            widgets::whole_header_name(&shown.header_response, &heading);
+        }
         if shown.header_response.clicked() {
             toggled = Some(key);
         }
@@ -840,6 +903,17 @@ fn session_body(
     for (part, line) in summary_lines(s, p, &app.sessions.devices) {
         widgets::named_value(ui, &format!("Session {n} {part}"), &line, false);
     }
+    // DEC-172: what a render ran on, from the Timeline of its span (asked with the episodes below).
+    if let Some(line) = app
+        .sessions
+        .detail
+        .as_ref()
+        .filter(|(k, _)| *k == key)
+        .and_then(|(_, r)| r.as_ref().ok())
+        .and_then(|r| render_split(s, r, p))
+    {
+        widgets::named_value(ui, &format!("Session {n} render"), &line, false);
+    }
     // DEC-144: the estimated energy of the session.
     widgets::named_value(
         ui,
@@ -847,20 +921,21 @@ fn session_body(
         &energy_line(app, key),
         false,
     );
-    let events = session_events(reply, s);
-    if !events.is_empty() {
-        ui.label(RichText::new(format!("Events ({})", events.len())).strong());
+    let rows = event_rows(session_events(reply, s));
+    if !rows.is_empty() {
+        ui.label(RichText::new(format!("Events ({})", rows.len())).strong());
         // H2-15: the minor changes are folded after the others.
-        let (main, minor) = glossary::split_minor(events, |e| (e.kind, e.text.0.as_str()));
-        for (k, e) in main.iter().enumerate() {
+        let (main, minor): (Vec<&glossary::EventRow>, Vec<&glossary::EventRow>) =
+            rows.iter().partition(|r| !r.is_minor());
+        for (k, r) in main.iter().enumerate() {
             widgets::named_value(
                 ui,
                 &format!("Session {n} event {}", k + 1),
-                &event_text(e, p),
+                &row_text(r, p),
                 false,
             );
         }
-        let minor: Vec<String> = minor.iter().map(|e| event_text(e, p)).collect();
+        let minor: Vec<String> = minor.iter().map(|r| row_text(r, p)).collect();
         widgets::minor_changes(
             ui,
             &format!("session-minor-{n}"),
@@ -877,12 +952,10 @@ fn session_body(
         .map(|(_, r)| r);
     match detail {
         None => {
-            let text = if app.model.is_connected() {
-                "Loading the episodes from the service"
-            } else {
-                "Waiting for the connection to the service"
-            };
-            widgets::named_value(ui, &format!("Session {n} episodes"), text, false);
+            let text =
+                crate::ui::app::not_connected_text(&app.model.connection, "Sessions & events")
+                    .unwrap_or_else(|| "Loading the episodes from the service".to_owned());
+            widgets::named_value(ui, &format!("Session {n} episodes"), &text, false);
         }
         Some(Err(e)) => {
             let text = if e.kind == ErrorKind::Unsupported {
@@ -922,25 +995,26 @@ fn session_body(
 }
 
 fn events_part(ui: &mut egui::Ui, app: &App, reply: &SessionsReply) {
-    egui::CollapsingHeader::new(format!("Events ({})", reply.events.len()))
+    let rows = event_rows(reply.events.iter().rev());
+    egui::CollapsingHeader::new(format!("Events ({})", rows.len()))
         .id_salt("sessions-events")
         .default_open(true)
         .show(ui, |ui| {
-            if reply.events.is_empty() {
+            if rows.is_empty() {
                 widgets::named_value(ui, "Events", "No event in this period", false);
             }
             // H2-15: the minor changes (Game Mode, BitLocker, list positions) are folded after the others.
-            let (main, minor) =
-                glossary::split_minor(reply.events.iter().rev(), |e| (e.kind, e.text.0.as_str()));
-            for (i, e) in main.iter().enumerate() {
+            let (main, minor): (Vec<&glossary::EventRow>, Vec<&glossary::EventRow>) =
+                rows.iter().partition(|r| !r.is_minor());
+            for (i, r) in main.iter().enumerate() {
                 widgets::named_value(
                     ui,
                     &format!("Event {}", i + 1),
-                    &event_text(e, &app.profile),
+                    &row_text(r, &app.profile),
                     false,
                 );
             }
-            let minor: Vec<String> = minor.iter().map(|e| event_text(e, &app.profile)).collect();
+            let minor: Vec<String> = minor.iter().map(|r| row_text(r, &app.profile)).collect();
             widgets::minor_changes(ui, "sessions-minor-events", "Minor event", &minor);
             if reply.events_left_out > 0 {
                 widgets::named_value(
@@ -999,6 +1073,65 @@ mod tests {
         );
     }
 
+    /// DEC-172: a Rendering session says what it ran on, from the tags of its Timeline runs; another workload, or a
+    /// span without RENDER runs, gets no line.
+    #[test]
+    fn a_render_session_says_what_it_ran_on() {
+        use perfy_wire::timeline::{Name, TimelineRun};
+        let t = |s: i64| Timestamp::from_secs(1_790_000_040 + s);
+        let session = |workload| SessionSummary {
+            start: t(0),
+            end: t(600),
+            workload,
+            seconds: 600,
+            states: Vec::new(),
+            limiters: Vec::new(),
+            peaks: Vec::new(),
+            top: Vec::new(),
+            fps_p50: None,
+            fps_p1: None,
+        };
+        let run = |from: i64, seconds: u32, tags: &[&str]| TimelineRun {
+            from: t(from),
+            to: t(from + i64::from(seconds)),
+            seconds,
+            state: LabelState::Limited,
+            limiter: None,
+            also_on: Vec::new(),
+            workload: Some(8),
+            confidence: None,
+            reason: None,
+            tags: tags.iter().filter_map(|n| Name::cut(n)).collect(),
+        };
+        let reply = TimelineReply {
+            from: t(0),
+            to: t(600),
+            per: TimelinePer::Minute,
+            workload: Some(8),
+            runs: vec![
+                run(0, 540, &["render_gpu"]),
+                run(540, 60, &["render_cpu", "thermal_limit"]),
+            ],
+            runs_left_out: 0,
+            episodes: Vec::new(),
+            episodes_left_out: 0,
+            sessions: Vec::new(),
+            sessions_left_out: 0,
+            events: Vec::new(),
+            notes: Vec::new(),
+        };
+        let p = FormatProfile::user_custom();
+        assert_eq!(
+            render_split(&session(8), &reply, &p).as_deref(),
+            Some("Rendered on: graphics card 90\u{a0}%, processor 10\u{a0}%")
+        );
+        assert_eq!(render_split(&session(3), &reply, &p), None, "a build");
+        let untagged = TimelineReply {
+            runs: vec![run(0, 600, &[])],
+            ..reply
+        };
+        assert_eq!(render_split(&session(8), &untagged, &p), None);
+    }
     /// The episodes of a session are asked per minute over its span, at least a minute and at most 31 days, with
     /// its workload only when the code is known; any times give a valid request.
     #[test]

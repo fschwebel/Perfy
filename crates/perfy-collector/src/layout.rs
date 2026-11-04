@@ -65,6 +65,10 @@ pub struct Layout {
     /// The PresentMon capture whose target the online classifier sets (M8; the service with the FrameTiming
     /// feature). `None`: no capture, or one with a fixed target (the console host's `--frame-target`).
     pub frame_timing: Option<std::sync::Arc<perfy_collect::frametiming::supervisor::FrameTiming>>,
+    /// The wall-clock interval of the writer thread's maintenance passes after the one at start
+    /// ([`crate::store_thread::MAINTENANCE_EVERY`]; the tests pass their own). A replay at maximum speed runs the pass
+    /// at start only (BC-2890).
+    pub maintenance_every: Duration,
 }
 
 /// The default [`Layout::stop_wait`]: with the runtime stop and the flush it stays well within the service's
@@ -87,6 +91,7 @@ impl Layout {
             stop_wait: STOP_WAIT,
             agents: None,
             frame_timing: None,
+            maintenance_every: crate::store_thread::MAINTENANCE_EVERY,
         }
     }
 
@@ -105,6 +110,7 @@ impl Layout {
             stop_wait: STOP_WAIT,
             agents: None,
             frame_timing: None,
+            maintenance_every: crate::store_thread::MAINTENANCE_EVERY,
         }
     }
 

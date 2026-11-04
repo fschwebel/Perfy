@@ -9,7 +9,9 @@
 //! 2. removes every privilege but SeChangeNotifyPrivilege;
 //! 3. loads `PawnIOLib.dll` from the PawnIO folder through the vendor loader with the pinned SHA-256, version and
 //!    signer ([`super::pins::PAWNIO`]; it imports `ntdll` and `kernel32` only) and audits the modules;
-//! 4. reads the three pinned module files through held handles (admin-only file and folders, size, SHA-256);
+//! 4. reads the pinned module files of the buses it uses on this CPU ([`modules_to_load`] through
+//!    [`Devices::served`]: LpcIO on any vendor, AMDFamily17 on `AuthenticAMD` families 17h-1Ah, SmbusPIIX4 on
+//!    `AuthenticAMD`; N3B-F03, N4-BRK-02) through held handles (admin-only file and folders, size, SHA-256);
 //! 5. opens the bus mutexes the broker created (`Global\Access_ISABUS.HTP.Method`, `Global\Access_PCI`,
 //!    `Global\Access_SMBUS.HTP.Method`; production names only, nothing can inject another name);
 //! 6. opens one PawnIO executor per module and loads its module while holding that module's bus mutex (the
@@ -17,8 +19,13 @@
 //!    [`CONTENDED_RETRY`] later, [`with_bus_retried`]);
 //! 7. detects the devices, each under its bus mutex: the NCT6687D Super I/O and its monitor base, the CPU's Tctl
 //!    and valid CCD registers, the SPD5118 hubs on SMBus port 0 (a detection whose mutex wait timed out is tried
-//!    once more [`CONTENDED_RETRY`] later, DEC-118); audits the modules again, sends the devices line and reports
-//!    `Running` with its evidence (the detection's values are not sent; each bus's next cycle is one period later);
+//!    once more [`CONTENDED_RETRY`] later, DEC-118); a bus whose module does not serve the CPU (SMN and the FCH
+//!    SMBus on another vendor than `AuthenticAMD`, SMN outside families 17h-1Ah) is never waited for and its
+//!    device is absent with the reason ([`Devices::served`], N3B-F03); audits the modules again, sends the
+//!    devices line and reports `Running` with its evidence (the detection's values are not sent; each bus's next
+//!    cycle is one period later).
+//!    With load's status, the first start sends four statuses, the supervisor's whole status burst, and a `Resume`
+//!    three (N3F-F01), the first of them [`RESUME_QUIET`] after the helper's last status (N4-BRK-03);
 //! 8. reads at most every [`SUPERIO_PERIOD`], [`CPU_PERIOD`] and [`DIMM_PERIOD`], each cycle under its bus mutex
 //!    with a bounded wait ([`LOCK_WAIT`]; after a timeout the cycle is tried once more [`CONTENDED_RETRY`] later
 //!    when that try's wait ends before the bus's next cycle ([`retry_time`]), and a timeout that is not retried
@@ -26,13 +33,16 @@
 //!    a call budget ([`MAX_CALLS_PER_SECOND`], a fuse against a loop, checked for each whole sequence before its
 //!    first call: a slot's detection, one EC register, a CPU or DIMM cycle); audits the modules every
 //!    [`AUDIT_EVERY`];
-//! 9. on `Resume` detects every device again, once the running budget second has ended; on `Stop` or a closed broker end: audit, close the executors, exit.
+//! 9. on `Resume` detects every device again, once the running budget second has ended and [`RESUME_QUIET`] has
+//!    passed since the helper's last status; on `Stop` or a closed broker end: audit, close the executors, exit.
 //!
 //! On a `GenuineIntel` CPU an IntelMSR lane ([`super::intel_msr`]) reads seven MSRs every [`intel_msr::MSR_PERIOD`]
 //! without a bus mutex (its first cycle runs in step 7, after the bus detections, so that the devices line names
-//! the MSRs that fail); AMDFamily17 is loaded only on `AuthenticAMD` and the CPU bus detects nothing on another
-//! vendor. IntelMSR has no pin yet, so the lane's device stays absent and the lane makes no call. On an AMD CPU
-//! there is no lane: the helper's calls and records are those of M9 (`the_amd_run_matches_the_golden_...`).
+//! the MSRs that fail, as the mask after `msr=<cores>!`); AMDFamily17 and SmbusPIIX4 are loaded only on
+//! `AuthenticAMD` (AMDFamily17 only on families 17h-1Ah), and the CPU and SMBus buses are not waited for on another
+//! vendor. IntelMSR has no pin yet, so the
+//! lane's device stays absent and the lane makes no call. On an AMD CPU there is no lane: the helper's calls and
+//! records are those of M9 (`the_amd_run_matches_the_golden_...`).
 //!
 //! Every module call is a [`Call`] of the compile-time allow-list ([`super::pawnio_calls`]), made through a
 //! [`Session`] that exists only while its bus mutex is held and refuses a call of another bus. The only hardware
@@ -89,6 +99,13 @@ pub const MAX_FAILED_CYCLES: u32 = 5;
 pub const AUDIT_EVERY: Duration = Duration::from_secs(600);
 /// How often the helper looks for a command while it waits.
 pub const COMMAND_POLL: Duration = Duration::from_millis(100);
+/// The least time from the helper's last status to a `Resume`'s first (N4-BRK-03, BC-2650): the time the supervisor's
+/// status bucket takes to fill again from empty (`StatusBucket`: 4 a second, burst 4, so 1 s). The loop can send a
+/// status per bus in one pass, so without it a `Resume`'s three statuses could follow two loop statuses within a
+/// quarter of a second and exceed the burst; after it they fit, with one status to spare.
+pub const RESUME_QUIET: Duration = Duration::from_micros(
+    1_000_000 / super::supervisor::StatusBucket::RATE * super::supervisor::StatusBucket::BURST,
+);
 
 /// A failed module call: the HRESULT (or 0) and what was called.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,6 +402,37 @@ impl Devices {
         }
     }
 
+    /// Whether the module of `bus` serves this CPU (N3B-F03): the Super I/O (LpcIO) on any vendor, SMN
+    /// (AMDFamily17) on an `AuthenticAMD` CPU of families 17h-1Ah, the FCH SMBus (SmbusPIIX4) on `AuthenticAMD`.
+    /// `Err` holds the reason a bus is not used, which its device's evidence keeps. The same predicate chooses the
+    /// modules to load ([`modules_to_load`], N4-BRK-02), so a module is loaded exactly for the buses that are used.
+    pub fn served(&self, bus: Bus) -> Result<(), String> {
+        let vendor = || {
+            format!(
+                "CPU vendor {}",
+                perfy_model::sanitize::text(&self.vendor, 16)
+            )
+        };
+        let family = self.cpu_id.0;
+        match bus {
+            Bus::Isa => Ok(()),
+            Bus::Pci if !Module::AmdFamily17.serves(&self.vendor) => Err(vendor()),
+            Bus::Pci if !smn_family(family) => Err(format!("CPU family {family:#x}")),
+            Bus::Smbus if !Module::SmbusPiix4.serves(&self.vendor) => Err(vendor()),
+            Bus::Pci | Bus::Smbus => Ok(()),
+        }
+    }
+
+    /// Marks the device of `bus` absent with `why` when it is not known yet.
+    fn absent(&mut self, bus: Bus, why: String) {
+        match bus {
+            Bus::Isa if self.superio == Device::Unknown => self.superio = Device::Absent(why),
+            Bus::Pci if self.cpu == Device::Unknown => self.cpu = Device::Absent(why),
+            Bus::Smbus if self.dimms == Device::Unknown => self.dimms = Device::Absent(why),
+            Bus::Isa | Bus::Pci | Bus::Smbus => {}
+        }
+    }
+
     /// The devices found, in at most 64 characters (the detail of the `Starting` status sent just before
     /// `Running`): `devices io=D592@0A20 ccd=2 dimm=51,53`; `none` for an absent device, `?` for one that was
     /// contended at the start through the detection's retry (DEC-118).
@@ -545,8 +593,14 @@ pub fn read_superio<E: Exec>(
     ]))
 }
 
+/// Whether AMDFamily17's SMN reads serve CPU family `family` (17h to 1Ah).
+fn smn_family(family: u32) -> bool {
+    (0x17..=0x1A).contains(&family)
+}
+
 /// CPU detection: an `AuthenticAMD` CPU of families 17h-1Ah only (not Hygon family 18h, cpu-support.md §4.2), with
-/// no call otherwise; Tctl must decode to a plausible temperature (`board::plausible`); the CCD registers of a
+/// no call otherwise (a second barrier: [`Hardware::cycle`] does not even wait for the bus of another CPU,
+/// [`Devices::served`]); Tctl must decode to a plausible temperature (`board::plausible`); the CCD registers of a
 /// known layout (`ccd_offset`: a checked one, [`Devices::ccd_offset`]) whose valid bit is set and whose
 /// temperature is plausible. Once detected, readings are sent as decoded, inside the range or not (DEC-125).
 pub fn detect_cpu<E: Exec>(
@@ -561,7 +615,7 @@ pub fn detect_cpu<E: Exec>(
             perfy_model::sanitize::text(vendor, 16)
         )));
     }
-    if !(0x17..=0x1A).contains(&family) {
+    if !smn_family(family) {
         return Ok(Device::Absent(format!("CPU family {family:#x}")));
     }
     s.sequence(calls(1 + zen_thermal::MAX_CCDS), |s| {
@@ -771,8 +825,14 @@ impl<E: Exec, L: Locks> Hardware<E, L> {
         intel_msr::read_cycle(&mut s, pinning.as_mut(), cpu, &|| clock.now()).map(Cycle::Samples)
     }
 
-    /// One cycle of `bus` at `now`: detection first when the device is unknown (or the mutex was abandoned).
+    /// One cycle of `bus` at `now`: detection first when the device is unknown (or the mutex was abandoned). A bus
+    /// whose module does not serve this CPU ([`Devices::served`]) is not waited for and makes no call: its device is
+    /// absent with the reason (N3B-F03; the next start or `Resume` forgets it and finds the same).
     fn cycle(&mut self, bus: Bus, now: Instant) -> Result<Cycle, CallError> {
+        if let Err(why) = self.devices.served(bus) {
+            self.devices.absent(bus, why);
+            return Ok(Cycle::Nothing);
+        }
         let Hardware {
             exec,
             locks,
@@ -851,6 +911,8 @@ struct Out<'a, C: Channel, K: Clock> {
     channel: &'a mut C,
     clock: &'a K,
     seq: u64,
+    /// When this `Out` last sent a status (none yet): a `Resume`'s start sends its first one [`RESUME_QUIET`] later.
+    last_status: Option<Instant>,
 }
 
 impl<C: Channel, K: Clock> Out<'_, C, K> {
@@ -873,6 +935,7 @@ impl<C: Channel, K: Clock> Out<'_, C, K> {
         code: u32,
         detail: &str,
     ) -> Result<(), String> {
+        self.last_status = Some(self.clock.now());
         self.record(Body::Status(Status::new(state, reason, code, detail)))
     }
 
@@ -901,6 +964,7 @@ pub fn run<E: Exec, L: Locks, C: Channel, K: Clock>(
         channel,
         clock,
         seq: first_seq,
+        last_status: None,
     };
     let code = sample_loop(hw, audit, &mut out).unwrap_or(exit::OK);
     if let Err(f) = audit.audit() {
@@ -915,9 +979,17 @@ fn start<E: Exec, L: Locks, C: Channel, K: Clock>(
     audit: &mut impl Audit,
     out: &mut Out<'_, C, K>,
 ) -> Result<Result<(), u8>, String> {
+    // On Resume, nothing is sent or read before two waits end: the detection reads every bus, so not in a budget
+    // second that already holds a loop cycle (R16-F01); and the start's statuses come RESUME_QUIET after the loop's
+    // last status, when the supervisor's status bucket is full again whatever the loop sent before the command
+    // (N4-BRK-03, BC-2650). The first start waits for neither: no call and no status of this loop precedes it.
+    let now = out.clock.now();
+    let quiet = out
+        .last_status
+        .and_then(|at| at.checked_add(RESUME_QUIET))
+        .map_or(Duration::ZERO, |end| end.saturating_duration_since(now));
+    out.clock.sleep(hw.budget.left(now).max(quiet));
     out.status(State::Starting, None, 0, "detecting the devices")?;
-    // The detection reads every bus: on Resume, not in a budget second that already holds a loop cycle (R16-F01).
-    out.clock.sleep(hw.budget.left(out.clock.now()));
     for bus in Bus::ALL {
         hw.devices.forget(bus);
         // A first read under the mutex detects the device; its values are not sent before Running.
@@ -946,8 +1018,8 @@ fn start<E: Exec, L: Locks, C: Channel, K: Clock>(
     }
     // N3B-F06: a first IntelMSR cycle (no mutex; like the buses' first reads, its values are not sent before
     // Running) finds the MSRs that fail, so that the start names them. Without a lane, or with its device
-    // absent, it makes no call. A fatal error stops the start as a failed bus detection does; any other error is
-    // left to the loop's cycles.
+    // absent, it makes no call. The cycle has only fatal errors (a failed affinity restore is counted in the lane
+    // and named by bit 7 of the devices line's mask, N3F-F04); one stops the start as a failed bus detection does.
     if let Err(e) = hw.msr_cycle(out.clock.now(), out.clock)
         && e.fatal
     {
@@ -963,11 +1035,10 @@ fn start<E: Exec, L: Locks, C: Channel, K: Clock>(
         out.failure(&f)?;
         return Ok(Err(exit::FAILED));
     }
+    // The devices line names the failed MSRs of that first cycle too (its `!<mask>`), and Running follows it: the
+    // first start sends 4 statuses with load's, the supervisor's whole status burst, and a Resume 3 (N3F-F01,
+    // `the_start_fits_the_supervisors_status_burst`). A status added here needs a burst check first (BC-2650).
     out.status(State::Starting, None, 0, &hw.evidence())?;
-    // The failed MSRs of that first cycle, on their own line: the devices line nearly fills a status detail.
-    if let Some(failed) = hw.intel.as_ref().and_then(IntelLane::failures) {
-        out.status(State::Starting, None, 0, &failed)?;
-    }
     let evidence = audit.evidence();
     out.status(State::Running, None, 0, &evidence)?;
     Ok(Ok(()))
@@ -1110,6 +1181,8 @@ fn sample_loop<E: Exec, L: Locks, C: Channel, K: Clock>(
                 }
                 // No mutex: an MSR cycle is never contended or timed out.
                 Ok(Cycle::Nothing | Cycle::Contended | Cycle::TimedOut) => {}
+                // A fatal error ends the helper. The cycle has no other error (N3B-F02: a failed affinity restore
+                // keeps the samples and is counted in the lane); the status for one is kept as a defence.
                 Err(e) => {
                     failed = failed.saturating_add(1);
                     out.status(
@@ -1390,12 +1463,12 @@ pub fn parse_args(args: &[String]) -> Result<(String, String), String> {
     }
 }
 
-/// Steps 2 to 6: privileges, PawnIOLib, the modules, the mutexes, the executors.
+/// Steps 2 to 6: privileges, PawnIOLib, the modules of the buses `devices` serves, the mutexes, the executors.
 fn load<C: Channel, K: Clock>(
     lib_dir: &str,
     modules_dir: &str,
     install_dir: &str,
-    vendor: &str,
+    devices: &Devices,
     out: &mut Out<'_, C, K>,
 ) -> Result<(ModuleExec, BusLocks, ModuleAudit), Failure> {
     perfy_win::privilege::remove_all_except(&[perfy_win::privilege::KEPT])
@@ -1421,9 +1494,11 @@ fn load<C: Channel, K: Clock>(
         ),
     );
     let mut blobs = Vec::new();
-    // Only the modules that serve this CPU's vendor (AMDFamily17 on AuthenticAMD only, cpu-support.md §4.2); a
-    // module without a pin (IntelMSR until the gate) is never read or loaded.
-    for pin in modules_to_load(vendor) {
+    // Only the modules of the buses the helper uses on this CPU (`Devices::served`: AMDFamily17 on AuthenticAMD
+    // families 17h-1Ah, SmbusPIIX4 on AuthenticAMD; cpu-support.md §4.2, N3B-F03, N4-BRK-02: SmbusPIIX4's
+    // initialisation reads PCI 00:14.0, an xHCI controller on Intel boards); a module without a pin (IntelMSR until
+    // the gate) is never read or loaded. A load failure stays fatal.
+    for pin in modules_to_load(devices) {
         blobs.push((pin.module, read_module(modules_dir, pin)?));
     }
     let mut locks = BusLocks::production()
@@ -1475,20 +1550,26 @@ fn load<C: Channel, K: Clock>(
 pub fn intel_lane(cpu: &perfy_win::cpu::CpuIdentity, loaded: bool) -> Option<IntelLane> {
     Module::IntelMsr.serves(&cpu.vendor).then(|| {
         IntelLane::new(
-            Box::new(intel_msr::ThreadPinning::default()),
+            Box::new(intel_msr::ThreadPinning::new(intel_msr::Win32Affinity)),
             intel_msr::IntelConfig::read(cpu.family, cpu.model),
             loaded,
         )
     })
 }
 
-/// The pinned modules the helper reads and loads on a CPU of `vendor`: those that serve the vendor (AMDFamily17 on
-/// `AuthenticAMD` only); a module without a pin (IntelMSR until the gate) is never among them.
-pub fn modules_to_load(vendor: &str) -> Vec<&'static super::pins::ModulePin> {
+/// The pinned modules the helper reads and loads on the CPU of `devices`: a module with a bus where the helper uses
+/// that bus ([`Devices::served`], the predicate of the bus cycles: LpcIO on any vendor, AMDFamily17 on `AuthenticAMD`
+/// families 17h-1Ah, SmbusPIIX4 on `AuthenticAMD`, so `[LpcIo]` on an Intel CPU; N3B-F03, N4-BRK-02), a module without
+/// a bus where it serves the vendor ([`Module::serves`]). A module without a pin (IntelMSR until the gate) is never
+/// among them.
+pub fn modules_to_load(devices: &Devices) -> Vec<&'static super::pins::ModulePin> {
     PAWNIO
         .modules
         .iter()
-        .filter(|p| p.module.serves(vendor))
+        .filter(|p| match p.module.bus() {
+            Some(bus) => devices.served(bus).is_ok(),
+            None => p.module.serves(&devices.vendor),
+        })
         .collect()
 }
 
@@ -1529,6 +1610,7 @@ pub fn main(args: &[String]) -> u8 {
         channel: &mut channel,
         clock: &clock,
         seq: 0,
+        last_status: None,
     };
     let (lib_dir, modules_dir) = match parse_args(args) {
         Ok(d) => d,
@@ -1547,8 +1629,10 @@ pub fn main(args: &[String]) -> u8 {
         return exit::FAILED;
     };
     let cpu = perfy_win::cpu::identity();
+    // One `Devices` chooses the modules to load and, in the loop, the buses to use (N4-BRK-02).
+    let devices = Devices::new(&cpu.vendor, (cpu.family, cpu.model));
     let (exec, locks, mut audit) =
-        match load(&lib_dir, &modules_dir, &install_dir, &cpu.vendor, &mut out) {
+        match load(&lib_dir, &modules_dir, &install_dir, &devices, &mut out) {
             Ok(parts) => parts,
             Err(f) => {
                 let _ = out.failure(&f);
@@ -1557,11 +1641,7 @@ pub fn main(args: &[String]) -> u8 {
         };
     let seq = out.seq;
     let loaded = exec.executors.iter().any(|(m, _)| *m == Module::IntelMsr);
-    let mut hw = Hardware::new(
-        exec,
-        locks,
-        Devices::new(&cpu.vendor, (cpu.family, cpu.model)),
-    );
+    let mut hw = Hardware::new(exec, locks, devices);
     if let Some(lane) = intel_lane(&cpu, loaded) {
         hw = hw.with_intel(lane);
     }

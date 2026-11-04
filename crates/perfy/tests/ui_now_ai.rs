@@ -2,6 +2,8 @@
 //! says local AI, `gpu.proc.*` gives the placement, `label.tags` the phase and the hidden slow-downs, in dark and
 //! light themes. The card is hidden for any other workload, and draws whatever the series hold.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -322,5 +324,42 @@ fn absurd_values_are_drawn_without_failing_the_other_cards() {
             has_value(&h, "AI placement"),
             "NaN and negative sizes read as zero"
         );
+    }
+}
+
+/// LE-14: a process id is a name, not an amount: the GPU's largest memory user reads "4242", not "4 242" (the frame
+/// target already read without grouping). In both themes.
+#[test]
+fn process_ids_are_not_digit_grouped_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let h = harness(&Session::ai(&[], (GIB, 0)), look);
+        let pid = h
+            .query_all_by_label_contains("Largest GPU memory user (PID)")
+            .find_map(|n| {
+                (egui_kittest::kittest::NodeT::accesskit_node(&n).role()
+                    == egui::accesskit::Role::Unknown)
+                    .then(|| n.value())
+                    .flatten()
+            })
+            .expect("the largest GPU memory user");
+        assert_eq!(pid, PID.to_string());
+    }
+}
+
+/// Bug class BC-2853 (LV-09): a process id has no minimum or maximum: the 15-minute cells of a PID row are dashes
+/// ("2892 | 2892 | 38128" read as a range of process ids). In both themes.
+#[test]
+fn process_ids_have_no_minimum_or_maximum_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let h = harness(&Session::ai(&[], (GIB, 0)), look);
+        let cells: Vec<(String, String)> = h
+            .query_all_by_label_contains("Largest GPU memory user (PID): ")
+            .filter_map(|n| {
+                let label = egui_kittest::kittest::NodeT::accesskit_node(&n).label()?;
+                Some((label, n.value()?))
+            })
+            .collect();
+        assert_eq!(cells.len(), 2, "{cells:?}");
+        assert!(cells.iter().all(|(_, v)| v == "\u{2013}"), "{cells:?}");
     }
 }

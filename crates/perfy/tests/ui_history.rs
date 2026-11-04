@@ -3,6 +3,8 @@
 //! and frame-rate charts, a series added from the picker, units in the summaries, and a gap where a source stopped,
 //! with the vendor-source fixture of `perfy::ui::fixture` as the data.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;

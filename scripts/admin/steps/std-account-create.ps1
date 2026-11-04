@@ -4,8 +4,9 @@
 # package from the payload, and prints the runas command. The random password is shown once in this window, after the
 # transcript has stopped: no file, transcript or result JSON holds it. Stage with
 #   cargo xtask stage std-account-create --payload scripts\dev\msi-standard-user.ps1=<sha256> --payload <package>=<sha256>
-# Afterwards std-account-remove deletes the account, its profile and the folder. Runs only from <staging>\bundle;
-# -WhatIf records the plan without creating anything.
+# Afterwards std-account-remove deletes the account, its profile and the folder. A check that fails deletes the case
+# folder and the account again before the step stops (std-rollback); the result names std-account-remove only when
+# that did not complete. Runs only from <staging>\bundle; -WhatIf records the plan without creating anything.
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory)][string]$Staging,
@@ -41,9 +42,10 @@ $exitCode = 0
 $password = $null
 try {
     $password = New-PerfyStandardTestAccount -Result $result -Bundle $PSScriptRoot -WhatIf:$WhatIfPreference
-    Remove-PerfyOldStaging -Keep $Staging -WhatIf:$WhatIfPreference
+    Remove-PerfyOldStaging -Keep $Staging -Result $result -WhatIf:$WhatIfPreference
     foreach ($step in $result.steps) {
-        if (-not $step.ok) { $exitCode = 1 }
+        # W2S-F05: a staging folder left (staging-cleanup) is shown, the step's own work sets the exit code.
+        if ((-not $step.ok) -and ($step.name -cne 'staging-cleanup')) { $exitCode = 1 }
     }
 }
 catch {

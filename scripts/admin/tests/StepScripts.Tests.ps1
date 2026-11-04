@@ -232,8 +232,20 @@ Assert-That ($upgradeOrder -cnotcontains 'Get-PerfyBrokerHelper') 'the upgrade l
 # R25b-F01: the routine step (no -WithPawnio) expects the PawnIO helper from the configuration and the driver too, and
 # waits for its event when the driver runs.
 $upgradeCalls = @($functions['Invoke-PerfyMsiUpgradeStep'].Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
-$roleCall = @($upgradeCalls | Where-Object { $_.GetCommandName() -ceq 'Get-PerfyExpectedHelperRole' } | ForEach-Object { $_.Extent.Text })
-Assert-That (($roleCall.Count -eq 1) -and $roleCall[0].Contains('-PawnioConfigured:$pawnioConfigured') -and $roleCall[0].Contains('-PawnioDriver')) ('the upgrade expects a configured PawnIO helper: ' + ($roleCall -join ' | '))
+$roleCall = @($upgradeCalls | Where-Object { $_.GetCommandName() -ceq 'Get-PerfyHelperExpectation' } | ForEach-Object { $_.Extent.Text })
+Assert-That (($roleCall.Count -eq 1) -and $roleCall[0].Contains('-PawnioConfigured:$pawnioConfigured') -and $roleCall[0].Contains('-PawnioDriver') -and $roleCall[0].Contains('-PawnioDisabled:')) ('the upgrade expects a configured PawnIO helper unless PawnioDisabled holds: ' + ($roleCall -join ' | '))
+# UPGRADE-PRIOR-OFF (BC-2860, BC-2861): the marks set before the upgrade are recorded before msiexec, and the helper
+# check names why each role is expected.
+$priorAt = [Array]::IndexOf($upgradeOrder, 'Add-PerfyPriorMarkStep')
+Assert-That (($priorAt -ge 0) -and ($priorAt -lt [Array]::IndexOf($upgradeOrder, 'Invoke-PerfyMsiexec'))) ('the upgrade records the prior marks before msiexec: ' + $priorAt)
+$checkCall = @($upgradeCalls | Where-Object { $_.GetCommandName() -ceq 'Invoke-PerfyHelperMitigationCheck' } | ForEach-Object { $_.Extent.Text })
+Assert-That (($checkCall.Count -eq 1) -and $checkCall[0].Contains('-Reason $expectation')) ('the helper check gets the reasons: ' + ($checkCall -join ' | '))
+# ADM-SR-02: a listed helper under its prior mark is judged after the listing.
+$markedAt = [Array]::IndexOf($upgradeOrder, 'Add-PerfyMarkedHelperProblem')
+Assert-That (($markedAt -gt [Array]::IndexOf($upgradeOrder, 'Invoke-PerfyHelperMitigationCheck')) -and ([Array]::IndexOf($upgradeOrder, 'Invoke-PerfyHelperMitigationCheck') -ge 0)) ('the upgrade judges a listed helper under its mark after the listing: ' + $markedAt)
+# ADM-SR-08: the helpers are listed once more after the log check and before the broker's last read.
+$lateAt = [Array]::IndexOf($upgradeOrder, 'Add-PerfyLateMarkedHelperProblem')
+Assert-That (($lateAt -gt [Array]::IndexOf($upgradeOrder, 'Get-PerfyMsiLogProblem')) -and ($lateAt -lt [Array]::LastIndexOf($upgradeOrder, 'Get-PerfyBrokerEndProblem'))) ('the upgrade lists the helpers again before the broker''s last read: ' + $lateAt)
 $waitCall = @($upgradeCalls | Where-Object { $_.GetCommandName() -ceq 'Wait-PerfyBrokerEvidence' } | ForEach-Object { $_.Extent.Text })
 Assert-That (($waitCall.Count -eq 1) -and $waitCall[0].Contains('-Pawnio:($WithPawnio -or $pawnioRuns)')) ('the upgrade waits for the PawnIO event when its driver runs: ' + ($waitCall -join ' | '))
 # R25-F06: the broker state is judged again after the last check (BC-500).
@@ -272,6 +284,22 @@ if (Test-Path -LiteralPath $frameStep -PathType Leaf) {
     $frameText = [System.IO.File]::ReadAllText($frameStep)
     Assert-That ($frameText.Contains('[CmdletBinding(SupportsShouldProcess)]') -and $frameText.Contains('-WhatIf:$WhatIfPreference')) 'frame-timing-evidence.ps1 supports -WhatIf'
 }
+
+# W2S-F05: every step that removes old staging folders records a folder left as the step staging-cleanup
+# (-Result $result), and its exit code leaves that step out: the step's own work decides it.
+$cleanups = 0
+foreach ($script in @(Get-ChildItem -LiteralPath $steps -Filter '*.ps1' -File)) {
+    $parseTokens = $null
+    $parseErrors = $null
+    $scriptAst = [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$parseTokens, [ref]$parseErrors)
+    $calls = @($scriptAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst]) -and ($n.GetCommandName() -ceq 'Remove-PerfyOldStaging') }, $true))
+    if ($calls.Count -eq 0) { continue }
+    $cleanups += 1
+    $withResult = @($calls | Where-Object { $_.Extent.Text -cmatch ' -Result \$result( |\z)' })
+    $text = [System.IO.File]::ReadAllText($script.FullName)
+    Assert-That (($withResult.Count -eq $calls.Count) -and $text.Contains("(`$step.name -cne 'staging-cleanup')")) ($script.Name + ': the old staging cleanup is recorded with -Result and left out of the exit code')
+}
+Assert-That ($cleanups -ge 20) ('the steps that remove old staging folders: ' + $cleanups)
 
 if ($failures.Count -gt 0) {
     foreach ($f in $failures) { Write-Output ('FAILED: ' + $f) }

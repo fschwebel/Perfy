@@ -4,8 +4,7 @@
 //! Allowed dependencies: `perfy-model`, `rusqlite` (bundled, minimal features).
 
 #![forbid(unsafe_code)]
-// DEC-136: no panicking construct in shipped service code (AGENTS.md section 15); tests may use them.
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// The panic lints (unwrap_used, expect_used, panic) are denied in [workspace.lints] (DEC-136, LINT-2).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod bench_replay;

@@ -103,24 +103,26 @@ pub fn save_new(
 
 /// The user's Documents folder: `%USERPROFILE%\Documents` (perfy-win has no known-folder lookup), refused when it
 /// lies in Program Files, ProgramData or the Windows folder (a window started as a service account) or does not
-/// exist. The error names no user folder.
+/// exist. The Windows folder is the one the system names (`GetSystemWindowsDirectoryW`), not the `SystemRoot`
+/// variable (BC-74, N4-PRIV-03). The error names no user folder.
 pub fn documents_dir() -> Result<String, String> {
     let profile = std::env::var("USERPROFILE")
         .map_err(|_| "the user folder is not known (USERPROFILE is not set)".to_owned())?;
     let dir = format!("{}\\Documents", profile.trim_end_matches('\\'));
     let lower = dir.to_ascii_lowercase();
-    for var in [
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramData",
-        "SystemRoot",
-    ] {
-        if let Ok(system) = std::env::var(var)
+    let folders = [
+        ("ProgramFiles", std::env::var("ProgramFiles").ok()),
+        ("ProgramFiles(x86)", std::env::var("ProgramFiles(x86)").ok()),
+        ("ProgramData", std::env::var("ProgramData").ok()),
+        ("the Windows folder", perfy_win::oscheck::system_root().ok()),
+    ];
+    for (name, folder) in folders {
+        if let Some(system) = folder
             && !system.is_empty()
             && lower.starts_with(&system.trim_end_matches('\\').to_ascii_lowercase())
         {
             return Err(format!(
-                "this window's Documents folder is inside {var}: open Perfy as the signed-in user"
+                "this window's Documents folder is inside {name}: open Perfy as the signed-in user"
             ));
         }
     }
@@ -187,6 +189,7 @@ fn save(app: &mut App, advice: &perfy_wire::advice::AdviceReply) -> ReportSave {
     let text = render(&ReportInput {
         advice,
         status: app.model.status.as_ref(),
+        inventory: app.model.inventory.as_ref().and_then(Option::as_ref),
         generated: now,
         version: &perfy_model::build::version_text(),
         redactor: Some(&redactor),

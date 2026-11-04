@@ -1,10 +1,13 @@
 #Requires -RunAsAdministrator
-# Staged step DD2 (DEC-96, M8.8): removes the reader's own account (by its SID, -ReaderSid) from Performance Log
-# Users (S-1-5-32-559), reads the membership back by SID, and records the result; with -Revert it adds the account
-# back (also staged as dd2-user-log-users-revert.ps1, since the bootstrap passes only -Staging and -ReaderSid).
+# Staged step DD2 (DEC-96, M8.8): records the Performance Log Users (S-1-5-32-559) membership of the reader's own
+# account (by its SID, -ReaderSid) in the admin-only marker C:\ProgramData\PerfyAdmin-state\dd2-log-users-<SID>.json
+# (BC-2620; refused while a state recorded by an earlier run was not reverted), removes the account from the group,
+# reads the membership back by SID, and records the result; with -Revert it restores the recorded membership (also
+# staged as dd2-user-log-users-revert.ps1, since the bootstrap passes only -Staging and -ReaderSid).
 # The service account's own 559 membership (FrameTiming feature) is only read. Effective at the account's
 # next sign-in. Run only after PresentMon works inside the service (after gate SG4). Runs only from
-# <staging>\bundle (see PerfyAdmin.psm1); -WhatIf records the plan without changing any membership.
+# <staging>\bundle (see PerfyAdmin.psm1); -WhatIf records the plan without writing the marker or changing any
+# membership.
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory)][string]$Staging,
@@ -39,9 +42,10 @@ $result = Initialize-PerfyResult -Name $name
 $exitCode = 0
 try {
     Invoke-PerfyUserLogUsersStep -Result $result -ReaderSid $ReaderSid -Revert:$Revert -WhatIf:$WhatIfPreference
-    Remove-PerfyOldStaging -Keep $Staging -WhatIf:$WhatIfPreference
+    Remove-PerfyOldStaging -Keep $Staging -Result $result -WhatIf:$WhatIfPreference
     foreach ($step in $result.steps) {
-        if (-not $step.ok) { $exitCode = 1 }
+        # W2S-F05: a staging folder left (staging-cleanup) is shown, the step's own work sets the exit code.
+        if ((-not $step.ok) -and ($step.name -cne 'staging-cleanup')) { $exitCode = 1 }
     }
 }
 catch {

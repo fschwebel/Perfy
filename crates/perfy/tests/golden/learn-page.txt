@@ -1,0 +1,13 @@
+Know your PC intro: How the parts of this PC work, with its own values as examples. Advice says what to change.
+Lesson: 3D V-Cache: the large cache and the CCDs
+Lesson paragraph 1: An AMD processor with 3D V-Cache has an extra layer of level-3 cache, L3, stacked with a CCD, the die that holds its cores. A cache keeps recently used data next to the cores, so they wait less for the memory. A game whose working data fits in a large cache runs faster with it.
+Lesson paragraph 2: Your processor has 2 CCDs of 8 cores each.
+Lesson paragraph 3: CCD 0 has 96 MiB of L3 with the extra layer. CCD 1 has 32 MiB, without it, and usually boosts to a higher clock.
+Lesson paragraph 4: So the two CCDs suit different work: a game whose data fits the large cache runs faster on CCD 0, and work that uses every core, such as compiling, uses both.
+More detail heading 1: How a game stays on the V-Cache CCD
+More detail paragraph 1: AMD's 3D V-Cache Performance Optimizer driver chooses the CCD for a game. While Game Mode reports a game, it parks the cores of CCD 1: parked cores run no threads, so the game's threads stay on CCD 0.
+More detail paragraph 2: Windows has to know that the program is a game; the Xbox Game Bar keeps that list. When Windows does not know it, nothing is parked, and the game's threads can run on both CCDs. Threads on two CCDs exchange data through the I/O die, which is slower than within one CCD.
+More detail paragraph 3: The Bottlenecks page marks the seconds in which a CCD was parked: "CCD parked".
+More detail heading 2: What a cache does
+More detail paragraph 4: The cores of one CCD share its L3. Data that is not in a cache comes from the memory, which takes many times longer to answer, and a core waits for it. The more of a program's data fits in the L3, the less often that happens.
+Lesson sources: Based on this PC's facts as Perfy reads them and general knowledge.

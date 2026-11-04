@@ -13,7 +13,7 @@
     clippy::unwrap_used
 )]
 
-use crate::error::{Error, Result};
+use crate::error::{CodeKind, Error, Result};
 use crate::pci;
 use crate::reg::{self, Key};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -26,9 +26,13 @@ use windows_sys::Win32::System::Registry::HKEY;
 pub struct Monitor {
     /// Device instance id (`DISPLAY\<model>\<instance>`); an identifier of the port, never stored.
     pub instance_id: String,
-    /// The EDID value, `None` when the monitor has none.
-    pub edid: Option<Vec<u8>>,
+    /// The EDID value: `Ok(None)` when the monitor has none (no hardware key, or no `EDID` value in it), `Err`
+    /// when it could not be read (BC-2840: an error is not a monitor without an EDID).
+    pub edid: Result<Option<Vec<u8>>>,
 }
+
+/// `CR_NO_SUCH_REGISTRY_KEY`: the device has no hardware key, so no EDID.
+const CR_NO_SUCH_REGISTRY_KEY: u32 = 0x2E;
 
 /// Opens the hardware key (`Device Parameters`) of device node `node` for queries.
 fn hardware_key(node: u32) -> Result<Key> {
@@ -56,15 +60,25 @@ fn hardware_key(node: u32) -> Result<Key> {
 pub fn monitors() -> Result<Vec<Monitor>> {
     let mut out = Vec::new();
     for instance_id in pci::known_device_ids("DISPLAY")? {
-        let edid = pci::locate_known(&instance_id)
-            .and_then(hardware_key)
-            .and_then(|key| reg::query_binary(&key, "EDID"))
-            .unwrap_or(None);
+        let edid = no_key_is_no_edid(
+            pci::locate_known(&instance_id)
+                .and_then(hardware_key)
+                .and_then(|key| reg::query_binary(&key, "EDID")),
+        );
         out.push(Monitor { instance_id, edid });
     }
     out.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
     out.dedup_by(|b, a| a.instance_id == b.instance_id);
     Ok(out)
+}
+
+/// An EDID read whose only failure is a device without a hardware key is a monitor without an EDID; every other
+/// failure stays an error (BC-2840).
+fn no_key_is_no_edid(read: Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
+    match read {
+        Err(e) if e.code() == Some((CodeKind::ConfigRet, CR_NO_SUCH_REGISTRY_KEY)) => Ok(None),
+        read => read,
+    }
 }
 
 #[cfg(test)]
@@ -77,10 +91,26 @@ mod tests {
     #[test]
     fn os_monitor_edids_are_readable_without_privileges() {
         for m in monitors().unwrap() {
-            if let Some(edid) = &m.edid {
+            if let Ok(Some(edid)) = &m.edid {
                 assert!(edid.len() >= 128, "EDID of {} bytes", edid.len());
                 assert_eq!(&edid[..8], &[0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0]);
             }
         }
+    }
+
+    /// BC-2840: a device without a hardware key has no EDID; any other failure of the read stays an error (it was
+    /// read as a monitor without an EDID).
+    #[test]
+    fn only_a_missing_hardware_key_reads_as_no_edid() {
+        assert_eq!(
+            no_key_is_no_edid(Err(Error::cr(
+                "CM_Open_DevNode_Key",
+                CR_NO_SUCH_REGISTRY_KEY
+            ))),
+            Ok(None)
+        );
+        let denied = Error::cr("CM_Open_DevNode_Key", 0x33);
+        assert_eq!(no_key_is_no_edid(Err(denied.clone())), Err(denied));
+        assert_eq!(no_key_is_no_edid(Ok(None)), Ok(None));
     }
 }

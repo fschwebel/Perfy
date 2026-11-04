@@ -3,6 +3,8 @@
 //! "pipe in use" start refusal (a squatter that took the name first), the reserved `Perfy.` names, and
 //! `--service` outside the SCM. No SDK folder is ever given, so no helper starts.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_model::status::ReasonCode;
 use perfy_win::pipe::{CLIENT_ACCESS, LOCAL_PREFIX, Pipe, ReadOutcome};
 use perfy_win::token::{Token, process_user_sid};

@@ -2,6 +2,8 @@
 //! golden file (docs/security/dependencies.md section 7). A change of `libsqlite3-sys`, of the pinned
 //! `LIBSQLITE3_FLAGS` or of the C compiler flags shows up here.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::path::Path;
 
 #[test]

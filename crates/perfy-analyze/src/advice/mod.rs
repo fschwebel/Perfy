@@ -19,6 +19,7 @@ pub mod boards;
 pub mod cpu_rules;
 pub mod cpus;
 pub mod date;
+mod devices;
 pub mod facts;
 pub mod inputs;
 pub mod oem;
@@ -108,7 +109,7 @@ impl RuleId {
     pub fn title(self) -> &'static str {
         match self {
             RuleId::D1 => "BIOS update",
-            RuleId::D2 => "Memory profile (EXPO)",
+            RuleId::D2 => "Memory profile",
             RuleId::D3 => "Smart Access Memory (Resizable BAR)",
             RuleId::D4 => "Commit pressure",
             RuleId::D5 => "X3D configuration",
@@ -323,7 +324,11 @@ pub struct Item {
     pub cost: Option<Cost>,
     /// `None` when nothing is concluded (insufficient evidence).
     pub confidence: Option<ConfidenceClass>,
-    /// One sentence: what was found.
+    /// Why Perfy is that sure, without the class (writing rule d, advisor.md §12.7, #42): "read from the Windows
+    /// settings". [`evaluate_with`] ends the summary of every concluded item with [`Item::certainty`].
+    pub why: Option<String>,
+    /// What was found; after [`evaluate_with`] its last sentence says how sure Perfy is and why
+    /// ([`Item::certainty`]).
     pub summary: String,
     pub evidence: Vec<Evidence>,
     /// The inputs the rule needs and did not get (inventory keys, telemetry series, facts).
@@ -363,6 +368,7 @@ impl Item {
             severity: Severity::Info,
             cost: rule.cost(),
             confidence: None,
+            why: None,
             summary: summary.into(),
             evidence: Vec::new(),
             missing: Vec::new(),
@@ -382,6 +388,20 @@ impl Item {
     /// The item's name, for example `D1` or `D1 post-BIOS checks`.
     pub fn name(&self) -> String {
         format!("{}{}", self.rule.code(), self.check.suffix())
+    }
+
+    /// Whether the item concludes something: a confidence, and a state other than insufficient evidence (a D3
+    /// whose BAR state is unknown keeps the confidence of its GPU's kind).
+    pub fn concludes(&self) -> bool {
+        self.confidence.is_some() && self.state != State::InsufficientEvidence
+    }
+
+    /// The certainty sentence of writing rule d (advisor.md §12.7, #42): "Confidence high: read from the Windows
+    /// settings."; `None` while nothing is concluded ([`Item::concludes`]) or the rule gave no reason.
+    pub fn certainty(&self) -> Option<String> {
+        let class = self.confidence.filter(|_| self.concludes())?;
+        let why = self.why.as_deref()?;
+        Some(format!("Confidence {}: {why}.", words::confidence(class)))
     }
 
     /// The inventory keys the evidence cites.
@@ -430,6 +450,17 @@ impl Advice {
         self.items
             .iter()
             .filter(|i| i.advised_without_step() || i.alert_without_step())
+            .map(Item::name)
+            .collect()
+    }
+
+    /// The names of the concluded items ([`Item::concludes`]) whose rule gave no reason for their confidence
+    /// ([`Item::why`]): writing rule d (#42). Empty after [`evaluate`] while every rule gives each conclusion its
+    /// reason; the golden tests of the day-0 fixtures assert it.
+    pub fn without_certainty(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|i| i.concludes() && i.why.is_none())
             .map(Item::name)
             .collect()
     }
@@ -547,15 +578,21 @@ pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// The card title of a day-0 rule on the processor's family (CS-C6): Intel names the memory profile XMP and has no
-/// Smart Access Memory (AMD's name of Resizable BAR). The one source of these titles, for the cards and for the texts
-/// that point to a card, such as a purchase queued behind it (N3A-F05, BC-1630). D5's title on a processor without
-/// V-Cache follows the rule's own result (`rules::NO_VCACHE_TITLE`); no text points to that card.
+/// The card title of a day-0 rule on the processor's family (CS-C6): the memory profile is named as the platform
+/// names it ([`rules::memory_profile`]: XMP on Intel, EXPO on AM5 with DDR5, XMP or DOCP on AM4 with DDR4, no name
+/// when the inventory tells neither, #113), and Smart Access Memory is AMD's name of Resizable BAR with an AMD
+/// processor and an AMD graphics card (PG-10, [`rules::smart_access_memory`]): any other pair reads "Resizable BAR".
+/// The one source of these titles, for the cards and for the texts that point to a card, such as a purchase queued
+/// behind it (N3A-F05, BC-1630). D5's title on a processor without V-Cache follows the rule's own result
+/// (`rules::NO_VCACHE_TITLE`); no text points to that card.
 pub(crate) fn family_title(rule: RuleId, inv: rules::Inv<'_>) -> &'static str {
-    let intel = rules::cpu_vendor(inv) == Some(cpus::CpuVendor::Intel);
     match rule {
-        RuleId::D2 if intel => "Memory profile (XMP)",
-        RuleId::D3 if intel => "Resizable BAR",
+        // #113 D2-DOCP (BC-2881): the profile's name follows the platform and the memory generation, not the
+        // processor's vendor alone.
+        RuleId::D2 => {
+            rules::memory_profile(inv).map_or("Memory profile", rules::MemoryProfile::title)
+        }
+        RuleId::D3 if !rules::smart_access_memory(inv) => "Resizable BAR",
         _ => rule.title(),
     }
 }
@@ -624,6 +661,13 @@ pub fn evaluate_with(inputs: &Inputs<'_>, cpu: &CpuTelemetry) -> Advice {
         let title = family_title(i.rule, inv);
         if title != i.rule.title() {
             i.family_title = Some(title);
+        }
+    }
+    // Writing rule d (advisor.md §12.7, #42): how sure Perfy is and why, as the summary's last sentence.
+    for i in &mut items {
+        if let Some(sentence) = i.certainty() {
+            i.summary.push(' ');
+            i.summary.push_str(&sentence);
         }
     }
     settle_steps(&mut items);
@@ -815,6 +859,68 @@ mod tests {
              \x20 Notes:\n\
              \x20   - A note.\n"
         );
+    }
+
+    /// Writing rule d (#42): `evaluate` ends the summary of every concluded item with one certainty sentence, with the
+    /// class word and the rule's reason; an item that concludes nothing (no confidence, or insufficient evidence)
+    /// gets none, and a rule's reason is never written twice.
+    #[test]
+    fn every_concluded_summary_ends_with_one_certainty_sentence() {
+        use perfy_model::inventory::{Item as InvItem, Snapshot};
+        let now = Timestamp::from_secs(1_791_115_200);
+        let items = [
+            ("cpu.name", "13th Gen Intel(R) Core(TM) i9-13900K"),
+            ("cpu.vendor", "GenuineIntel"),
+            ("gpu.0.device", "1002:7550"),
+            ("gpu.0.kind", "discrete"),
+            ("gpu.0.vram", "16188.5 MiB"),
+            ("power.plan", "Balanced"),
+            ("game_mode", "off"),
+            ("cpu.hybrid", "yes"),
+        ]
+        .iter()
+        .map(|(k, v)| InvItem::new(k, v).expect("valid"))
+        .collect();
+        let snapshot = Snapshot::new(now, items).expect("snapshot");
+        let advice = evaluate(&Inputs {
+            now,
+            inventory: Some(&snapshot),
+            changes: &[],
+            telemetry: &Telemetry::default(),
+            facts: &PlatformFacts::none(),
+        });
+        assert_eq!(advice.without_certainty(), Vec::<String>::new());
+        let mut concluded = 0;
+        for i in advice.items() {
+            let count = i.summary.matches("Confidence ").count();
+            if i.concludes() {
+                concluded += 1;
+                let sentence = i.certainty().expect("a reason");
+                assert!(i.summary.ends_with(&sentence), "{}", i.summary);
+                assert_eq!(count, 1, "{}", i.summary);
+                let class = words::confidence(i.confidence.expect("concluded"));
+                assert!(sentence.starts_with(&format!("Confidence {class}: ")));
+            } else {
+                assert_eq!(count, 0, "{}: {}", i.name(), i.summary);
+            }
+        }
+        assert!(concluded >= 3, "{concluded} concluded items");
+        // D13's reason, formerly written by the rule itself, is the same sentence once.
+        let d13 = advice.item(RuleId::D13, Check::DayZero).expect("D13");
+        assert!(
+            d13.summary
+                .ends_with(". Confidence high: read from the Windows settings."),
+            "{}",
+            d13.summary
+        );
+        // A D3 without a known BAR state keeps the confidence of its GPU's kind but concludes nothing.
+        let d3 = advice.item(RuleId::D3, Check::DayZero).expect("D3");
+        assert_eq!(d3.state, State::InsufficientEvidence);
+        assert!(d3.certainty().is_none() && !d3.summary.contains("Confidence "));
+        let mut bare = item(RuleId::D8, Check::DayZero, State::Ok);
+        bare.confidence = Some(ConfidenceClass::High);
+        let without = Advice::new(advice.as_of, None, vec![bare]);
+        assert_eq!(without.without_certainty(), ["D8"]);
     }
 
     #[test]

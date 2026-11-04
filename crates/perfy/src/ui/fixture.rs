@@ -569,13 +569,12 @@ fn adlx_gpu(base: &Trace) -> Result<EntityKey, ScenarioError> {
     }
 }
 
-/// `base` with the fixture's series over its span (from its first multiple of 10 s to its last tick): new groups
-/// and series ids after those of `base`, frames merged in (tick, group) order, process rows unchanged.
-pub fn overlay(base: Trace) -> Result<Trace, ScenarioError> {
+/// The span of `base` on the grid of every fixture group (2 s, 5 s and 10 s: from its first multiple of 10 s to its
+/// last tick), as (start, seconds).
+fn span(base: &Trace) -> Result<(Timestamp, u32), ScenarioError> {
     let (Some(first), Some(last)) = (base.frames.first(), base.frames.last()) else {
         return Err(invalid("the base trace has no frames"));
     };
-    // The first tick on the grid of every fixture group (2 s and 5 s: a multiple of 10 s).
     let align = 10 * SECOND;
     let start_us = first.tick.micros().div_euclid(align) * align
         + if first.tick.micros().rem_euclid(align) == 0 {
@@ -586,16 +585,20 @@ pub fn overlay(base: Trace) -> Result<Trace, ScenarioError> {
     let start = Timestamp::from_micros(start_us);
     let seconds = u32::try_from(last.tick.micros_since(start).div_euclid(SECOND) + 1)
         .map_err(|_| invalid("the base trace spans more than a day"))?;
+    Ok((start, seconds))
+}
+
+/// `base` with the groups, series and frames of `extra`: series ids after those of `base`, frames merged in (tick,
+/// group) order, process rows unchanged. Fails when `base` already uses one of `extra`'s groups.
+fn merged(base: Trace, extra: Trace) -> Result<Trace, ScenarioError> {
     if base
         .header
         .groups
         .iter()
-        .any(|g| [FAST, BOARD, DIMM].contains(&g.id))
+        .any(|g| extra.header.groups.iter().any(|e| e.id == g.id))
     {
         return Err(invalid("the base trace already uses the fixture's groups"));
     }
-    let gpu = adlx_gpu(&base)?;
-    let extra = scenario(start, seconds, &gpu)?.build()?;
     let offset = base.header.series.iter().map(|s| s.id.0).max().unwrap_or(0);
     let renumber = |id: SeriesId| SeriesId(id.0.saturating_add(offset));
     let mut merged = base;
@@ -627,6 +630,97 @@ pub fn overlay(base: Trace) -> Result<Trace, ScenarioError> {
     Ok(merged)
 }
 
+/// `base` with the fixture's series over its span (from its first multiple of 10 s to its last tick): new groups
+/// and series ids after those of `base`, frames merged in (tick, group) order, process rows unchanged.
+pub fn overlay(base: Trace) -> Result<Trace, ScenarioError> {
+    let (start, seconds) = span(&base)?;
+    let gpu = adlx_gpu(&base)?;
+    let extra = scenario(start, seconds, &gpu)?.build()?;
+    merged(base, extra)
+}
+
+/// Group of the laptop's battery and power-mode series (LAP-04, LAP-03: the collector reads them every second).
+pub const BATTERY: GroupId = GroupId(44);
+
+/// The laptop overlay's metrics (LAP-06), as (metric, source): the battery and power-mode rows of the catalogue.
+pub const LAPTOP_METRICS: &[(&str, &str)] = &[
+    ("power.ac", "battery"),
+    ("battery.charge", "battery"),
+    ("battery.energy", "battery"),
+    ("battery.rate", "battery"),
+    ("battery.capacity.full", "battery"),
+    ("battery.capacity.design", "battery"),
+    ("battery.cycles", "battery"),
+    ("power.saver", "power"),
+    ("power.effective_mode", "power"),
+];
+
+/// The laptop's battery facts (LAP-05 keys, generic names): one system battery of 72 Wh.
+pub const LAPTOP_FACTS: &[(&str, &str)] = &[
+    ("battery.count", "1"),
+    ("battery.0.name", "Laptop battery"),
+    ("battery.0.maker", "Cell maker"),
+    ("battery.0.kind", "system"),
+    ("battery.0.chemistry", "LiP"),
+    ("battery.0.design", "72.0 Wh"),
+    ("battery.0.units", "mWh"),
+    ("system.chassis", "notebook"),
+    ("system.lid", "yes"),
+    ("sleep.modern_standby", "yes"),
+];
+
+/// The laptop scenario over `seconds` seconds from `start`: on battery, the charge falling from 64 % at a
+/// discharge of about 24 W, Energy saver off, the balanced power mode. Plausible levels chosen by hand.
+pub fn laptop_scenario(start: Timestamp, seconds: u32) -> Result<ScenarioBuilder, ScenarioError> {
+    let mut b = ScenarioBuilder::new(
+        "ui_laptop_battery",
+        "impractical: this desktop has no battery",
+        start,
+        seconds,
+    )?;
+    b.group(BATTERY, SECOND)?;
+    let sys = EntityKey::system();
+    let full_j = 70.0 * 3600.0;
+    let span_s = f64::from(seconds);
+    for (metric, source, signal) in [
+        ("power.ac", "battery", Signal::constant(0.0)),
+        (
+            "battery.charge",
+            "battery",
+            Signal::ramp(0.64, 0.64 - span_s * 24.0 / full_j, 0.0, span_s),
+        ),
+        (
+            "battery.energy",
+            "battery",
+            Signal::ramp(0.64 * full_j, 0.64 * full_j - span_s * 24.0, 0.0, span_s),
+        ),
+        (
+            "battery.rate",
+            "battery",
+            Signal::constant(-24.0).jitter(1.5),
+        ),
+        ("battery.capacity.full", "battery", Signal::constant(full_j)),
+        (
+            "battery.capacity.design",
+            "battery",
+            Signal::constant(72.0 * 3600.0),
+        ),
+        ("battery.cycles", "battery", Signal::constant(118.0)),
+        ("power.saver", "power", Signal::constant(0.0)),
+        ("power.effective_mode", "power", Signal::constant(2.0)),
+    ] {
+        b.series(BATTERY, desc(metric, sys.clone(), source)?, signal)?;
+    }
+    Ok(b)
+}
+
+/// `base` with the laptop's battery and power-mode series over its span (LAP-06), merged as [`overlay`] merges.
+pub fn laptop_overlay(base: Trace) -> Result<Trace, ScenarioError> {
+    let (start, seconds) = span(&base)?;
+    let extra = laptop_scenario(start, seconds)?.build()?;
+    merged(base, extra)
+}
+
 /// Marks a placeholder game ([`GAME_IMAGE`], PID [`GAME_PID`], session 1, driving the 3D engine) as the
 /// foreground process of every process section of `trace` from `from` on, adding its row to those sections.
 pub fn with_foreground(mut trace: Trace, from: Timestamp) -> Trace {
@@ -651,6 +745,7 @@ pub fn with_foreground(mut trace: Trace, from: Timestamp) -> Trace {
                 saturated_threads: 0,
                 session: Some(1),
                 in_run: false,
+                run_render: false,
                 gpu: Some(perfy_model::process::GpuUse {
                     util_3d: 0.71,
                     util_compute: 0.02,
@@ -675,6 +770,60 @@ mod tests {
 
     fn gpu() -> EntityKey {
         EntityKey::gpu(scenarios::GPU_ID).expect("gpu key")
+    }
+
+    /// LAP-06: the laptop overlay holds a catalogue row for every metric it lists, in the catalogue's plausible
+    /// ranges, merged after a base trace's series and frames.
+    #[test]
+    fn the_laptop_overlay_builds_every_listed_battery_series() {
+        let trace = laptop_scenario(start(), 120)
+            .expect("scenario")
+            .build()
+            .expect("trace");
+        let built: BTreeSet<(String, String)> = trace
+            .header
+            .series
+            .iter()
+            .map(|s| {
+                metrics::check(&s.desc).expect("catalogued");
+                (
+                    s.desc.key.metric.as_str().to_owned(),
+                    s.desc.key.source.as_str().to_owned(),
+                )
+            })
+            .collect();
+        let listed: BTreeSet<(String, String)> = LAPTOP_METRICS
+            .iter()
+            .map(|(m, s)| ((*m).to_owned(), (*s).to_owned()))
+            .collect();
+        assert_eq!(built, listed);
+        for frame in &trace.frames {
+            for (id, sample) in &frame.samples {
+                let desc = &trace
+                    .header
+                    .series
+                    .iter()
+                    .find(|s| s.id == *id)
+                    .expect("series")
+                    .desc;
+                let v = sample.value.expect("a value");
+                if let Some(r) = metrics::plausible_range(desc.key.metric.as_str()) {
+                    assert!(
+                        (r.min..=r.max).contains(&v),
+                        "{}: {v}",
+                        desc.key.metric.as_str()
+                    );
+                }
+            }
+        }
+        let base = scenario(start(), 60, &gpu())
+            .expect("scenario")
+            .build()
+            .expect("trace");
+        let series = base.header.series.len();
+        let laptop = laptop_overlay(base).expect("overlay");
+        assert_eq!(laptop.header.series.len(), series + LAPTOP_METRICS.len());
+        assert!(laptop.frames.windows(2).all(|w| w[0].tick <= w[1].tick));
     }
 
     #[test]

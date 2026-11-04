@@ -2,6 +2,8 @@
 //! with code 1063 (ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) and a message naming the console host, before
 //! touching any file.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::process::Command;
 
 #[test]

@@ -298,8 +298,9 @@ impl FrameView {
             return None;
         }
         let f = finite(fr.frame_ms).filter(|f| *f > 0.0)?;
+        // PG-06: the HAGS state of the card that draws the frames.
         let hags = inv
-            .dgpu()
+            .render_gpu(input)
             .and_then(|d| inv.gpus.get(d))
             .is_some_and(|g| g.hags);
         let bias = if hags { HAGS_BIAS_MS } else { 0.0 };
@@ -353,6 +354,12 @@ pub struct ScoreContext<'a> {
     pub frames_applicable: bool,
     /// Per adapter, indexed like `Inventory::gpus`.
     pub vram: &'a [VramEvidence],
+    /// The adapter the second's frames are drawn on ([`Inventory::render_gpu`], PG-06): the one PresentMon's GPU
+    /// busy and coverage belong to.
+    pub render_gpu: Option<usize>,
+    /// The discrete adapter the local model holds its memory on (the AI state's, from its last AI second), else
+    /// [`Inventory::dgpu`] (PG-06): the one the MEM_BW offload rule reads.
+    pub model_gpu: Option<usize>,
 }
 
 /// The busiest thread of the second and the facts CPU_1T needs about its process (§5.1).
@@ -463,11 +470,12 @@ pub fn cpu_1t(input: &SecondInput, ctx: &ScoreContext) -> Score {
     let mut sc = Score::new(ResourceId::CPU_1T);
     let top = top_thread(input, ctx.workload);
     let u = ratio(input.cpu.busy);
-    let contribution = top.as_ref().map(|tt| {
+    // BC-2820: `u` is the term's gate input; without it the term is dropped (§5), not taken as an idle CPU.
+    let contribution = top.as_ref().and_then(|tt| {
         if tt.k > 2 {
-            0.0
+            Some(0.0)
         } else {
-            ramp(tt.t, 0.85, 0.97) * (1.0 - u.map_or(0.0, |u| ramp(u, 0.6, 0.8))) * tt.w
+            u.map(|u| ramp(tt.t, 0.85, 0.97) * (1.0 - ramp(u, 0.6, 0.8)) * tt.w)
         }
     });
     sc.term(
@@ -487,6 +495,8 @@ pub fn cpu_1t(input: &SecondInput, ctx: &ScoreContext) -> Score {
             sc.notes.push(
                 "k > 2: CPU (single thread) not allowed (thread_pool on CPU (all cores))".into(),
             );
+        } else if u.is_none() {
+            sc.notes.push("u missing: the t term is dropped".into());
         }
     }
     if let Some(fv) = ctx.frames
@@ -625,7 +635,8 @@ pub fn mem_bw_rules(input: &SecondInput, ctx: &ScoreContext) -> MemBwRules {
     let Some(procs) = input.processes.as_deref() else {
         return out;
     };
-    if let Some(d) = ctx.inv.dgpu()
+    // PG-06: the discrete card the model is on, not the first one in entity order.
+    if let Some(d) = ctx.model_gpu
         && let Some(info) = ctx.inv.gpus.get(d)
         && info.dedicated_bytes > 0
     {
@@ -692,13 +703,13 @@ pub fn mem_bw(
         ));
     }
     let [w_threads, w_vram, w_gpu, w_core] = MEM_BW_WEIGHTS;
-    let dgpu = ctx.inv.dgpu().and_then(|d| input.gpu(d));
+    let dgpu = ctx.model_gpu.and_then(|d| input.gpu(d));
     sc.coverage
         .add("thread times", w_threads, input.processes.is_some());
     sc.coverage.add(
         "per-process VRAM",
         w_vram,
-        input.processes.is_some() && ctx.inv.dgpu().is_some(),
+        input.processes.is_some() && ctx.model_gpu.is_some(),
     );
     sc.coverage.add(
         "dGPU utilisation",
@@ -723,7 +734,8 @@ pub fn gpu(g: &GpuSignals, ctx: &ScoreContext) -> Score {
         Provenance::Ms,
         util.map(|u| ramp(u, 0.85, 0.97)),
     );
-    let is_dgpu = ctx.inv.dgpu() == Some(g.adapter);
+    // PG-06: PresentMon's GPU busy and coverage belong to the card that draws the frames.
+    let is_dgpu = ctx.render_gpu == Some(g.adapter);
     let rb = ctx
         .frames
         .filter(|_| is_dgpu)
@@ -754,7 +766,9 @@ pub fn gpu(g: &GpuSignals, ctx: &ScoreContext) -> Score {
 /// GPU `power` tag: board power ≥ .97 × the cap [P].
 pub const GPU_POWER_CAP_RATIO: f64 = 0.97;
 
-/// The plausible board power cap, W (#79): the agent's agrees with `AgentMetric::PowerLimit`'s conversion bound.
+/// The plausible board power cap, W (#79): the bound of the agent's conversion (`perfy_gpu_amd::monitor::power_cap_w`)
+/// and the range of `AgentMetric::PowerLimit`, which agree. The store's own bound is the catalogue's generic power
+/// range (`perfy_model::metrics::PLAUSIBLE`, 0-3000 W), so a stored limit outside this one is no limit here.
 pub const GPU_POWER_CAP_W: std::ops::RangeInclusive<f64> = 1.0..=2000.0;
 
 /// The board power cap of the adapter this second, W (#79): the measured limit (`gpu.power.limit`) when it is
@@ -838,7 +852,7 @@ pub fn vram(g: &GpuSignals, ctx: &ScoreContext) -> (Score, bool) {
     sc.corroborator(ev.evictions_rising == Some(true));
     sc.coverage.add("local", 0.5, v.is_some());
     sc.coverage.add("non-local", 0.3, s.is_some());
-    if ctx.frames_applicable && ctx.inv.dgpu() == Some(g.adapter) {
+    if ctx.frames_applicable && ctx.render_gpu == Some(g.adapter) {
         sc.coverage.add("PresentMon", 0.2, ctx.frames.is_some());
     }
     (sc, spill)
@@ -988,6 +1002,8 @@ mod tests {
             frames: None,
             frames_applicable: false,
             vram: &[],
+            render_gpu: inv.dgpu(),
+            model_gpu: inv.dgpu(),
         }
     }
 

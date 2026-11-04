@@ -10,6 +10,16 @@ use perfy_model::time::ManualClock;
 use perfy_testkit::TestDir;
 use std::sync::Mutex;
 
+// The bounded-read tests of this file share the process-wide places of the file reads (`WSLCONFIG_READS` and the
+// others): each assumes a process of its own, as nextest runs every test (the gate V1 and the hw profile). Under
+// libtest's threads in one process they would race, a stuck read of one holding the place another expects free
+// (W2CR-F04).
+
+/// This machine's profile (`tests/machines/`), for the hw tests of the inventory and its battery facts (one copy per
+/// crate: the module is loaded once).
+#[path = "../../../tests/machines/profile.rs"]
+pub(super) mod machine_profile;
+
 /// The EDID facts of this machine's monitor as parsed (scrubbed: generic manufacturer and product).
 fn edid_4k60() -> Edid {
     Edid {
@@ -57,18 +67,12 @@ fn machine_like() -> Snapshot {
         Some(16 * GIB),
         Some(256 * MIB),
     );
-    gpu_class_items(
-        &mut f,
-        0,
-        gpu_kind(Some(0x3), Some(16 * GIB)),
-        Some(16 * GIB),
-        Some(true),
-    );
+    gpu_class_items(&mut f, 0, Some("discrete"), Some(16 * GIB), Some(true));
     disk_items(
         &mut f,
         &[
-            ("WD_BLACK SN850X 4000GB".to_owned(), "nvme"),
-            ("WDC WD60EZAZ-00SF3B0".to_owned(), "hdd"),
+            ("WD_BLACK SN850X 4000GB".to_owned(), "nvme", "nvme"),
+            ("WDC WD60EZAZ-00SF3B0".to_owned(), "hdd", "sata"),
         ],
     );
     disk_volume_items(
@@ -140,6 +144,25 @@ fn display_items_say_when_there_is_no_edid_or_no_vrr_range() {
     assert_eq!(s.get("display.2.refresh_rates"), Some("60.00, 29.97 Hz"));
 }
 
+/// BC-2840 regression test: an EDID that could not be read gives an error for that monitor, not `absent` (a
+/// monitor without an EDID); a monitor without one is still `absent`.
+#[test]
+fn a_monitor_whose_edid_read_failed_is_not_without_an_edid() {
+    let mut f = Facts::default();
+    let failed = Err(perfy_win::Error::cr("CM_Open_DevNode_Key", 0x33));
+    monitor_items(&mut f, 0, &failed);
+    monitor_items(&mut f, 1, &Ok(None));
+    let s = f.into_snapshot(Timestamp::from_secs(0));
+    assert_eq!(
+        (s.get("display.0.edid"), s.get("display.1.edid")),
+        (None, Some("absent"))
+    );
+    assert!(
+        s.get("display.0.error")
+            .is_some_and(|e| e.contains("CM_Open_DevNode_Key"))
+    );
+}
+
 #[test]
 fn resizable_bar_is_on_only_when_one_bar_maps_the_whole_vram() {
     let state = |vram, bar| {
@@ -161,20 +184,40 @@ fn resizable_bar_is_on_only_when_one_bar_maps_the_whole_vram() {
     assert_eq!(bytes_text(16_974_905_344), "16188.5 MiB");
 }
 
+/// The `gpu.N` facts follow the entity order, whatever order the enumeration lists the GPUs in; an adapter that
+/// leaves the list moves the ones after it down one index (NPU-EXCLUDE drops an NPU that passed the old filter).
 #[test]
-fn hybrid_flags_decide_the_gpu_kind_before_the_memory_size() {
-    use perfy_win::d3dkmt::adapter_type::{HYBRID_DISCRETE, HYBRID_INTEGRATED};
-    assert_eq!(
-        gpu_kind(Some(HYBRID_INTEGRATED), Some(8 * GIB)),
-        Some("integrated")
-    );
-    assert_eq!(
-        gpu_kind(Some(HYBRID_DISCRETE), Some(512 * MIB)),
-        Some("discrete")
-    );
-    assert_eq!(gpu_kind(Some(0x3), Some(256 * MIB)), Some("integrated"));
-    assert_eq!(gpu_kind(None, Some(INTEGRATED_BELOW)), Some("discrete"));
-    assert_eq!(gpu_kind(Some(0x3), None), None);
+fn gpu_facts_are_indexed_in_entity_order() {
+    let read = |id: &str, ven_dev: (u16, u16), kind: &'static str| GpuRead {
+        entity: perfy_model::identity::EntityKey::gpu(id).unwrap(),
+        ven_dev: Some(ven_dev),
+        vram: Some(16 * GIB),
+        largest_bar: Some(256 * MIB),
+        kind: Some(kind),
+        hags: Some(true),
+        name: Some("GPU".to_owned()),
+    };
+    let igpu = read(r"PCI\VEN_8086&DEV_64A0\3", (0x8086, 0x64A0), "integrated");
+    let npu = read(r"PCI\VEN_8086&DEV_643E\3", (0x8086, 0x643E), "discrete");
+    let dgpu = read(r"PCI\VEN_10DE&DEV_28E0\4", (0x10DE, 0x28E0), "discrete");
+    let facts_of = |gpus: &[GpuRead]| {
+        let mut f = Facts::default();
+        gpu_facts(&mut f, gpus);
+        f.into_snapshot(Timestamp::from_secs(0))
+    };
+    let all = facts_of(&[igpu.clone(), npu, dgpu.clone()]);
+    let devices = |s: &Snapshot| -> Vec<String> {
+        (0..4)
+            .filter_map(|i| s.get(&format!("gpu.{i}.device")).map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(all.get("gpu.count"), Some("3"));
+    assert_eq!(devices(&all), ["10DE:28E0", "8086:643E", "8086:64A0"]);
+    assert_eq!(all.get("gpu.2.kind"), Some("integrated"));
+    let without_npu = facts_of(&[igpu, dgpu]);
+    assert_eq!(without_npu.get("gpu.count"), Some("2"));
+    assert_eq!(devices(&without_npu), ["10DE:28E0", "8086:64A0"]);
+    assert_eq!(without_npu.get("gpu.1.kind"), Some("integrated"));
 }
 
 /// UIR-23: the GPU name and the network alias are escaped and bounded; blank names give no item; each interface
@@ -377,19 +420,23 @@ fn a_blocked_file_read_is_given_up_and_waiting_reads_are_bounded() {
     let started = std::time::Instant::now();
     for _ in 0..MAX_WAITING_READS {
         let blocked = Arc::clone(&blocked);
-        let read = read_with_wait(Duration::from_millis(50), move || {
+        let read = read_with_wait(&WSLCONFIG_READS, Duration::from_millis(50), move || {
             let _ = blocked.lock().map(|rx| rx.recv());
             FileRead::Absent
         });
-        assert_eq!(read, FileRead::TimedOut);
+        assert_eq!(read, FileRead::NotRead(NotRead::TimedOut));
     }
     let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = Arc::clone(&ran);
-    let read = read_with_wait(FILE_WAIT, move || {
+    let read = read_with_wait(&WSLCONFIG_READS, FILE_WAIT, move || {
         flag.store(true, Ordering::SeqCst);
         FileRead::Absent
     });
-    assert_eq!(read, FileRead::TimedOut, "skipped while two reads wait");
+    assert_eq!(
+        read,
+        FileRead::NotRead(NotRead::Busy),
+        "skipped while the source's place is held"
+    );
     assert!(!ran.load(Ordering::SeqCst), "the skipped read did not run");
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -398,13 +445,159 @@ fn a_blocked_file_read_is_given_up_and_waiting_reads_are_bounded() {
     );
     drop(release);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while WAITING_READS.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
+    while WSLCONFIG_READS.waiting() > 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(
-        read_with_wait(FILE_WAIT, || FileRead::Absent),
+        read_with_wait(&WSLCONFIG_READS, FILE_WAIT, || FileRead::Absent),
         FileRead::Absent
     );
+}
+
+/// BC-2700 regression test: a read that panics gives its place back among the waiting reads (the count is a guard
+/// moved into the worker), so after more panicking reads than [`MAX_WAITING_READS`] a read still runs, with its
+/// typed result.
+#[test]
+fn a_read_that_panics_frees_its_place_among_the_waiting_reads() {
+    for _ in 0..=MAX_WAITING_READS {
+        let read = wait_for(&WSLCONFIG_READS, FILE_WAIT, || -> u32 {
+            panic!("an injected read panic")
+        });
+        assert!(matches!(read, Err(Waited::Thread(_))), "{read:?}");
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while WSLCONFIG_READS.waiting() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(wait_for(&WSLCONFIG_READS, FILE_WAIT, || 7_u32), Ok(7));
+    assert_eq!(
+        read_with_wait(&WSLCONFIG_READS, FILE_WAIT, || FileRead::Absent),
+        FileRead::Absent
+    );
+}
+
+/// W2CR-F01 regression test (BC-2701): `.wslconfig` reads that never return (a user's oplock whose break is never
+/// acknowledged, R14-F01), in two snapshots, hold the place of the `.wslconfig` reads only: the next `.wslconfig`
+/// read is skipped (`not checked`), while the driver image read (the X3D driver's version) and the OEM tool read still
+/// run, and `.wslconfig` is read again once the stuck read ends. With one set of places for every file read, the two
+/// stuck reads took both and the other two sources timed out.
+#[test]
+fn a_stuck_wslconfig_read_leaves_the_driver_image_and_oem_tool_reads_working() {
+    let dir = TestDir::new("inventory-stuck-wsl");
+    let profile = dir.path().to_str().unwrap().to_owned();
+    std::fs::write(dir.join(".wslconfig"), "[wsl2]\n").unwrap();
+    // A copy of an image with a version resource, with one link (inbox images have a second one, which the OEM
+    // tool read refuses).
+    let windows = perfy_win::oscheck::system_root().unwrap();
+    let image = dir.join("tool.exe");
+    std::fs::copy(format!(r"{windows}\System32\cmd.exe"), &image).unwrap();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let blocked = Arc::new(Mutex::new(blocked));
+    let stuck: Vec<FileRead> = (0..2)
+        .map(|_| {
+            let blocked = Arc::clone(&blocked);
+            read_with_wait(&WSLCONFIG_READS, Duration::from_millis(50), move || {
+                let _ = blocked.lock().map(|rx| rx.recv());
+                FileRead::Absent
+            })
+        })
+        .collect();
+    let wsl_while_stuck = wslconfig_value(Some(&profile));
+    let driver = platform::read_driver_image(image.to_str().unwrap().to_owned());
+    let tool = oemtool::probe_file(&image);
+    drop(release);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while WSLCONFIG_READS.waiting() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let wsl_after = wslconfig_value(Some(&profile));
+    assert_eq!(
+        stuck,
+        vec![
+            FileRead::NotRead(NotRead::TimedOut),
+            FileRead::NotRead(NotRead::Busy)
+        ]
+    );
+    // BC-2840: a skipped read does not say that a file is there.
+    assert_eq!(wsl_while_stuck, "not checked");
+    assert!(
+        matches!(&driver, FileRead::Bytes(b) if b.starts_with(b"MZ")),
+        "the driver image read runs: {:?}",
+        std::mem::discriminant(&driver)
+    );
+    assert!(
+        matches!(tool, oemtool::Found::Present(Some(_))),
+        "the OEM tool read runs: {tool:?}"
+    );
+    assert!(wsl_after.starts_with("sha256:"), "{wsl_after}");
+}
+
+/// BC-2841 regression test: a read's place is free once its result has arrived, also while its worker thread has
+/// not ended yet (preempted after the send, as under build load), so the next read of the same source runs. The
+/// place was released after the send, and the next read was skipped as busy: `oemtool.lenovo.su` was `present`
+/// under empty folders (BC-2840).
+#[test]
+fn a_read_gives_its_place_back_before_its_result_arrives() {
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let first = wait_for_then(
+        &WSLCONFIG_READS,
+        FILE_WAIT,
+        || 1_u32,
+        move || {
+            let _ = blocked.recv();
+        },
+    );
+    let second = wait_for(&WSLCONFIG_READS, FILE_WAIT, || 2_u32);
+    drop(release);
+    assert_eq!((first, second), (Ok(1), Ok(2)));
+}
+
+/// BC-2840 regression test: an open that fails without showing a file there (here `ERROR_INVALID_NAME`) is a read
+/// that did not happen, not an absent file; a missing file is still absent. Both were `Absent`.
+#[test]
+fn os_a_driver_image_whose_open_fails_is_not_read_rather_than_absent() {
+    let dir = TestDir::new("inventory-driver-open");
+    let missing = dir.join("missing.sys");
+    assert_eq!(
+        platform::read_driver_image(missing.to_str().unwrap().to_owned()),
+        FileRead::Absent
+    );
+    let invalid = format!("{}\\in<valid>.sys", dir.path().to_str().unwrap());
+    let read = platform::read_driver_image(invalid);
+    assert!(
+        matches!(&read, FileRead::NotRead(NotRead::Open(_))),
+        "{read:?}"
+    );
+}
+
+/// W2S-F02 regression test (BC-2701): the driver image reads have a place for each thread that reads the X3D
+/// driver's version (the inventory snapshot and the Advice refresh): while one read is in progress on another
+/// thread, a second one still reads the image (with one place it was skipped as timed out).
+#[test]
+fn a_driver_image_read_during_another_still_reads_the_image() {
+    let dir = TestDir::new("inventory-driver-overlap");
+    let windows = perfy_win::oscheck::system_root().unwrap();
+    let image = dir.join("driver.sys");
+    std::fs::copy(format!(r"{windows}\System32\cmd.exe"), &image).unwrap();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::spawn(move || {
+        read_with_wait(&DRIVER_IMAGE_READS, FILE_WAIT, move || {
+            let _ = started_tx.send(());
+            let _ = blocked.recv();
+            FileRead::Absent
+        })
+    });
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let second = platform::read_driver_image(image.to_str().unwrap().to_owned());
+    drop(release);
+    let first = other.join().unwrap();
+    assert!(
+        matches!(&second, FileRead::Bytes(b) if b.starts_with(b"MZ")),
+        "the second read runs: {:?}",
+        std::mem::discriminant(&second)
+    );
+    assert_eq!(first, FileRead::Absent);
 }
 
 #[test]
@@ -677,8 +870,10 @@ fn os_snapshot_reads_every_source_without_privileges() {
     assert!(s.items().iter().all(|i| !i.value.contains("S-1-5-21-")));
 }
 
-/// This machine: a 4K monitor at 60 Hz (known even while switched off), the RX 9070 with its BAR and VRAM
-/// next to the integrated GPU, and a PATH whose entries were all checked. Prints the snapshot without the PATH folders (they may name software installed here).
+/// This machine: a 4K monitor at 60 Hz (known even while switched off), the RX 9070 with its BAR and VRAM,
+/// the integrated GPU while the machine profile says it is on (and none while it says it is switched off), and a
+/// PATH whose entries were all checked. Prints the snapshot without the PATH folders (they may name software
+/// installed here).
 #[test]
 fn hw_this_machines_inventory() {
     let start = std::time::Instant::now();
@@ -703,16 +898,20 @@ fn hw_this_machines_inventory() {
         Some("on" | "off")
     ));
     assert_eq!(s.get(&format!("gpu.{dgpu}.kind")), Some("discrete"));
-    let igpu = (0..4)
-        .find(|i| s.get(&format!("gpu.{i}.device")) == Some("1002:13C0"))
-        .expect("the integrated GPU");
-    assert_eq!(s.get(&format!("gpu.{igpu}.kind")), Some("integrated"));
+    let igpu = (0..4).find(|i| s.get(&format!("gpu.{i}.device")) == Some("1002:13C0"));
+    let integrated = (0..4).any(|i| s.get(&format!("gpu.{i}.kind")) == Some("integrated"));
+    if machine_profile::this_machine().integrated_gpu_on() {
+        let igpu = igpu.expect("the integrated GPU");
+        assert_eq!(s.get(&format!("gpu.{igpu}.kind")), Some("integrated"));
+        assert!(integrated, "the integrated GPU");
+    } else {
+        assert!(
+            igpu.is_none() && !integrated,
+            "the machine profile says the integrated GPU is switched off, but it is listed: set `enabled` in \
+             tests/machines/msi-mpg-x870e-carbon-wifi-ryzen9-9950x3d.toml"
+        );
+    }
     assert!(s.get("path.000.acl").is_some());
-    assert_eq!(s.get(&format!("gpu.{dgpu}.kind")), Some("discrete"));
-    assert!(
-        (0..4).any(|i| s.get(&format!("gpu.{i}.kind")) == Some("integrated")),
-        "the integrated GPU"
-    );
     let classes: Vec<&str> = (0..8)
         .filter_map(|i| s.get(&format!("disk.{i}.class")))
         .collect();
@@ -734,6 +933,14 @@ fn hw_this_machines_inventory() {
             .is_some_and(|v| v.split(' ').any(|l| l == "D:"))
     );
     assert_eq!(s.get(&format!("disk.{hdd}.system")), None);
+    // PG-03: the buses of the profile's fixed drives.
+    assert_eq!(
+        (
+            s.get(&format!("disk.{nvme}.bus")),
+            s.get(&format!("disk.{hdd}.bus"))
+        ),
+        (Some("nvme"), Some("sata"))
+    );
     assert!(s.get("cpu.name").is_some_and(|c| c.contains("9950X3D")));
     assert_eq!(s.get("memory.count"), Some("2"));
 }

@@ -3,6 +3,13 @@
 //! - [`prepare`] (before the writer thread starts, while the host still owns the `Writer`): binds the registered
 //!   series to the classifier's inputs ([`Layout`]), reads the machine facts of the last stored inventory
 //!   snapshot, registers the `labels` sample group and the label series of the resources.
+//! - Series registered later (the agent's GPU series once an agent declares them, the board series of the
+//!   broker's first samples, a device that appears): the frame sink hands each to [`Online::register`], and the
+//!   next frame of the analysed group binds the ones the classifier reads ([`extended_layout`], LE-02): the new
+//!   layout keeps every instance index of the old one (a new GPU, disk or interface that ranks after all of its
+//!   kind takes the next index; any other new entity is left out until the service restarts, and logged), the
+//!   mapper is rebuilt with the recent frames of the slower groups, and the analytics thread restarts its engine
+//!   with the new layout as after a change of facts (its state is lost, as in a gap; the open session goes on).
 //! - [`Online`] runs on the runtime's supervisor thread inside the frame sink, for every frame of the 1 s group
 //!   (and its process section): it quantizes the live values at their series resolution (what the store
 //!   keeps), maps them ([`Mapper::map`]), runs the idle gate ([`is_active`]) to set the keep hint of the process
@@ -54,7 +61,7 @@
 
 use crate::ipc::ring::LiveRing;
 use perfy_analyze::engine::LabelEngine;
-use perfy_analyze::mapper::{Layout, MachineFacts, Mapper, stored_second};
+use perfy_analyze::mapper::{Layout, MachineFacts, Mapper, READS, stored_second};
 use perfy_analyze::pipeline::Episode;
 use perfy_analyze::pipeline::{TickLabel, is_active};
 use perfy_analyze::record;
@@ -70,9 +77,10 @@ use perfy_collect::groups::LABEL_GROUP;
 use perfy_collect::register::Registration;
 use perfy_model::config::{AnalyticsSettings, AppWorkload};
 use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
-use perfy_model::identity::{SeriesDesc, SeriesId, SeriesKey};
+use perfy_model::identity::{EntityKey, SeriesDesc, SeriesId, SeriesKey};
 use perfy_model::inventory::Snapshot;
 use perfy_model::log::Logger;
+use perfy_model::metrics::EntityForm;
 use perfy_model::process::{Activity, ProcessRow, ProcessSection, ProcessTick};
 use perfy_model::time::Timestamp;
 use perfy_model::units::{Quantized, Resolution};
@@ -80,7 +88,7 @@ use perfy_store::labels::{EpisodeRow, SessionRow};
 use perfy_store::procs;
 use perfy_store::writer::Writer;
 use perfy_store::writer_thread::FrameSender as StoreSink;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -96,10 +104,17 @@ pub const QUEUE: usize = 64;
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(30);
 /// A dropped second is logged once, then every this many.
 const DROP_LOG_EVERY: u64 = 1000;
+/// Frames of each slower group kept for a rebuilt mapper (LE-02), as many as the mapper keeps per slow series.
+const RECENT_SLOW_FRAMES: usize = 4;
+
+/// A frame of a slower group as the mapper takes it: its tick and its stored values.
+type SlowFrame = (Timestamp, Vec<(SeriesId, Option<f64>)>);
 
 /// What [`prepare`] found and registered.
 pub struct Prepared {
     layout: Layout,
+    /// The series the layout was built from (id and key), which a rebind extends (LE-02).
+    keys: Vec<(SeriesId, SeriesKey)>,
     resolutions: HashMap<SeriesId, Resolution>,
     periods: HashMap<GroupId, i64>,
     facts: MachineFacts,
@@ -131,6 +146,7 @@ pub fn classifier_config(settings: &AnalyticsSettings) -> ClassifierConfig {
             AppWorkload::Media => Workload::Media,
             AppWorkload::Vm => Workload::Vm,
             AppWorkload::Other => Workload::Other,
+            AppWorkload::Render => Workload::Render,
             AppWorkload::Never => {
                 cfg.never.push(name.clone());
                 continue;
@@ -193,6 +209,7 @@ impl Prepared {
         let resolutions = series.iter().map(|(id, d)| (*id, d.resolution)).collect();
         Prepared {
             layout,
+            keys: series.iter().map(|(id, d)| (*id, d.key.clone())).collect(),
             resolutions,
             periods,
             facts,
@@ -306,6 +323,9 @@ pub struct Counters {
     pub dropped: AtomicU64,
     /// Label frames sent to the writer thread.
     pub written: AtomicU64,
+    /// Of them, the frames of seconds without a label (LV-03: the idle gate could not judge them), which carry no
+    /// sample (LV-SR-07: a lasting unjudged condition shows in the stop line, not only as Timeline gaps).
+    pub unlabelled: AtomicU64,
     /// Label frames or registrations the writer thread refused.
     pub errors: AtomicU64,
     /// Foreground reports refused (M8.18, M8.19): the row of the reported (PID, CreateTime) has another image
@@ -314,6 +334,8 @@ pub struct Counters {
     /// Frame targets withheld because their row is outside the agent's session (M8.19; with the foreground
     /// check in place this stays 0). Logged the first time, then every [`DROP_LOG_EVERY`]th (SG4-F07).
     pub targets_refused: AtomicU64,
+    /// Rebinds of the layout to series registered after the start (LE-02).
+    pub rebinds: AtomicU64,
 }
 
 impl Counters {
@@ -330,6 +352,9 @@ enum Msg {
     Second(Box<SecondInput>),
     Facts(Timestamp, MachineFacts),
     Config(Box<ClassifierConfig>),
+    /// The layout extended by series registered after the start (LE-02), sent before the first second mapped
+    /// with it.
+    Layout(Box<Layout>),
     Stop,
     /// The fault battery: the worker panics while handling it.
     #[cfg(test)]
@@ -356,6 +381,18 @@ pub struct Online {
     periods: HashMap<GroupId, i64>,
     /// The idle gate's inventory (the gate reads no fact that changes its verdict, so the start facts do).
     gate_inventory: Inventory,
+    /// The start facts, for the idle gate's inventory of a rebound layout.
+    gate_facts: MachineFacts,
+    /// Every series known by id: those of the start and those registered later ([`Online::register`]).
+    keys: HashMap<SeriesId, SeriesKey>,
+    /// A series was registered since the last binding: the next frame of the analysed group binds it.
+    unbound: bool,
+    /// The series registered after the start ([`Online::register`]): the only ones a binding names as held out.
+    late: HashSet<SeriesId>,
+    /// Entities whose series are left out of the binding (they would move an instance index), logged once each.
+    held_out: BTreeSet<EntityKey>,
+    /// The last [`RECENT_SLOW_FRAMES`] frames of each slower group, for a rebuilt mapper.
+    recent_slow: HashMap<GroupId, VecDeque<SlowFrame>>,
     cfg: ClassifierConfig,
     /// A reloaded configuration not yet queued for the worker (its queue was full).
     pending_config: Option<Box<ClassifierConfig>>,
@@ -497,6 +534,80 @@ impl Misses {
     }
 }
 
+/// What [`extended_layout`] gives.
+#[derive(Debug)]
+pub struct Extension {
+    /// The extended layout; `None` when it would read no series that the current one does not (or, defensively,
+    /// when it would move an instance index).
+    pub layout: Option<Layout>,
+    /// Entities of series registered after the start that are left out: a new CPU entity, or a GPU, disk or
+    /// interface that would rank before one of its kind already bound. The series of the start are never named:
+    /// the start's layout chose what it reads (a second CPU package, N4-COL-06).
+    pub held_out: BTreeSet<EntityKey>,
+}
+
+/// The binding of `keys` that extends `current` without moving any of its instance indexes (LE-02, BC-2681),
+/// so that the analytics thread's open session and the stored episodes keep their resources. Admitted: every
+/// series of an entity `current` reads, of `sys`, `mem` and chips (one instance each), and of a new GPU, disk or
+/// network interface that ranks after every entity of its kind in `current` (it takes the next index; the
+/// layout ranks entities in key order). Left out: the series of any other new entity, in particular a new CPU
+/// entity (the topology is read at start) or a device that would rank before a bound one; only those of `late`,
+/// the series registered after the start, are named in [`Extension::held_out`].
+pub fn extended_layout(
+    current: &Layout,
+    keys: &HashMap<SeriesId, SeriesKey>,
+    late: &HashSet<SeriesId>,
+) -> Extension {
+    let read: HashSet<&EntityKey> = keys
+        .iter()
+        .filter(|(id, _)| current.reads(**id))
+        .map(|(_, k)| &k.entity)
+        .collect();
+    let after = |list: &[EntityKey], e: &EntityKey| list.last().is_none_or(|last| e > last);
+    let mut held_out = BTreeSet::new();
+    let mut admitted: Vec<(SeriesId, &SeriesKey)> = Vec::new();
+    for (id, key) in keys {
+        let e = &key.entity;
+        let form = EntityForm::of(e);
+        let admit = read.contains(e)
+            || match form {
+                Some(EntityForm::Gpu) => after(&current.gpus, e),
+                Some(EntityForm::Disk) => after(&current.disks, e),
+                Some(EntityForm::Net) => after(&current.nets, e),
+                Some(
+                    EntityForm::CpuPackage
+                    | EntityForm::CpuCcd
+                    | EntityForm::CpuCore
+                    | EntityForm::CpuLogical,
+                ) => false,
+                Some(EntityForm::Sys | EntityForm::Mem | EntityForm::Chip) | None => true,
+            };
+        if admit {
+            admitted.push((*id, key));
+        } else if late.contains(id)
+            && form.is_some_and(|f| READS.contains(&(key.metric.as_str(), f)))
+        {
+            // Only a late series the classifier would read makes the entity worth naming.
+            held_out.insert(e.clone());
+        }
+    }
+    admitted.sort_by_key(|(id, _)| *id);
+    let layout = Layout::new(admitted.iter().map(|(id, k)| (*id, *k)));
+    let keeps = layout.gpus.starts_with(&current.gpus)
+        && layout.disks.starts_with(&current.disks)
+        && layout.nets.starts_with(&current.nets)
+        && layout.ccds == current.ccds
+        && layout.package == current.package
+        && layout.logical_processors() == current.logical_processors();
+    let reads_more = admitted
+        .iter()
+        .any(|(id, _)| layout.reads(*id) && !current.reads(*id));
+    Extension {
+        layout: (keeps && reads_more).then_some(layout),
+        held_out,
+    }
+}
+
 impl Online {
     /// Starts the analytics thread; label frames go to `store`, then to `ring` (the pipe server's live ring)
     /// when there is one. With `lossless` (a replay), a full queue makes the sink wait instead of dropping the
@@ -531,6 +642,12 @@ impl Online {
             config: p.config.clone(),
             config_version,
             gate_inventory: p.layout.inventory(&p.facts),
+            gate_facts: p.facts.clone(),
+            keys: p.keys.into_iter().collect(),
+            unbound: false,
+            late: HashSet::new(),
+            held_out: BTreeSet::new(),
+            recent_slow: HashMap::new(),
             mapper: Mapper::new(p.layout),
             resolutions: p.resolutions,
             periods: p.periods,
@@ -547,6 +664,94 @@ impl Online {
 
     pub fn facts_tap(&self) -> FactsTap {
         FactsTap(self.tx.clone())
+    }
+
+    /// A series registered after the start (LE-02): the runtime calls the sink's `register_series` for each
+    /// series a provider describes after its first description (an agent's declaration, a device change). Its
+    /// samples are quantized at its resolution from now on, and the next frame of the analysed group binds it
+    /// when the classifier reads it. A known id changes nothing.
+    pub fn register(&mut self, id: SeriesId, desc: &SeriesDesc) {
+        self.resolutions.insert(id, desc.resolution);
+        if let std::collections::hash_map::Entry::Vacant(v) = self.keys.entry(id) {
+            v.insert(desc.key.clone());
+            self.late.insert(id);
+            self.unbound = true;
+        }
+    }
+
+    /// Binds the series registered since the last binding ([`extended_layout`]): the analytics thread gets the
+    /// new layout first (it restarts its engine with it), then the mapper is rebuilt with it and the recent
+    /// frames of the slower groups. Live sampling never waits for the worker: while its queue is full the binding
+    /// is tried again at the next frame, with the old layout meanwhile. Entities left out are logged once each.
+    fn bind_registered(&mut self) {
+        if !self.unbound {
+            return;
+        }
+        let ext = extended_layout(self.mapper.layout(), &self.keys, &self.late);
+        for e in ext.held_out {
+            if self.held_out.insert(e.clone()) {
+                // Identifier-free: a disk's key holds its serial number, an interface's its GUID.
+                let what = match crate::timeline::entity_label(&e) {
+                    label if label.is_empty() => e.kind().to_owned(),
+                    label => format!("{} {label}", e.kind()),
+                };
+                self.log.warn(
+                    "analytics",
+                    &format!(
+                        "the series of {what} registered after the start are not read by the online classifier \
+                         until the service restarts: binding them would move the instance index of another \
+                         device or of the processor"
+                    ),
+                );
+            }
+        }
+        let Some(layout) = ext.layout else {
+            self.unbound = false;
+            return;
+        };
+        let msg = Msg::Layout(Box::new(layout.clone()));
+        let sent = if self.lossless {
+            self.tx
+                .send(msg)
+                .map_err(|e| TrySendError::Disconnected(e.0))
+        } else {
+            self.tx.try_send(msg)
+        };
+        if let Err(TrySendError::Full(_)) = sent {
+            return;
+        }
+        self.unbound = false;
+        let before = self
+            .keys
+            .keys()
+            .filter(|id| self.mapper.layout().reads(**id))
+            .count();
+        let mut mapper = Mapper::new(layout);
+        for (group, frames) in &self.recent_slow {
+            let Some(&period) = self.periods.get(group) else {
+                continue;
+            };
+            for (tick, samples) in frames {
+                mapper.slow(*tick, period, samples);
+            }
+        }
+        self.gate_inventory = mapper.layout().inventory(&self.gate_facts);
+        let after = self
+            .keys
+            .keys()
+            .filter(|id| mapper.layout().reads(**id))
+            .count();
+        self.mapper = mapper;
+        let n = self.counters.rebinds.fetch_add(1, Ordering::Relaxed);
+        self.log.info(
+            "analytics",
+            &format!(
+                "the online classifier reads {} more series, registered after its start ({after} in all; binding \
+                 {}); it starts again as after a gap",
+                after.saturating_sub(before),
+                n.saturating_add(1)
+            ),
+        );
     }
 
     /// Marks the foreground row of a process section of the analysed group, from the foreground process the
@@ -652,6 +857,7 @@ impl Online {
                 self.pending_config = Some(cfg);
             }
         }
+        self.bind_registered();
         let mut out = Vec::new();
         let section = match self.section.take() {
             Some(s) if s.group == frame.group && s.tick == frame.tick => Some(s),
@@ -865,12 +1071,16 @@ impl Online {
         } else {
             Activity::Idle
         };
-        // The classifier gets what the store keeps: no rows for an IDLE second off the 10 s grid.
+        // The classifier gets what the store keeps: no rows for an IDLE second off the 10 s grid, marked as thinned so
+        // that the gate still judges it (`SecondInput::processes_thinned`, LV-SR-01, RND-SR-01); a replay marks the
+        // same seconds from their stored IDLE label (`recompute`).
         let kept = section.is_some() && procs::keeps(activity, frame.tick);
         let input = if kept || section.is_none() {
             input
         } else {
-            mapped.with(None)
+            let mut thinned = mapped.with(None);
+            thinned.processes_thinned = true;
+            thinned
         };
         let msg = Msg::Second(Box::new(input));
         let sent = if self.lossless {
@@ -907,7 +1117,8 @@ impl Online {
         out
     }
 
-    /// A frame of another group: kept for the mapper's slow window when its period is longer than 1 s.
+    /// A frame of another group: kept for the mapper's slow window when its period is longer than 1 s, and among
+    /// the group's recent frames for a rebuilt mapper (LE-02).
     pub fn other(&mut self, frame: &GroupFrame) {
         let Some(&period) = self.periods.get(&frame.group) else {
             return;
@@ -917,6 +1128,11 @@ impl Online {
         }
         let samples = self.live_values(frame);
         self.mapper.slow(frame.tick, period, &samples);
+        let recent = self.recent_slow.entry(frame.group).or_default();
+        recent.push_back((frame.tick, samples));
+        while recent.len() > RECENT_SLOW_FRAMES {
+            recent.pop_front();
+        }
     }
 
     /// Stops the analytics thread after it has classified the queued seconds and sent their records; the
@@ -933,11 +1149,12 @@ impl Online {
             self.log.info(
                 "analytics",
                 &format!(
-                    "stopped: {} second(s) classified, {} dropped, {} label frame(s) written, {} error(s); \
-                     refused: {} foreground report(s), {} frame target(s)",
+                    "stopped: {} second(s) classified, {} dropped, {} label frame(s) written ({} without a label), \
+                     {} error(s); refused: {} foreground report(s), {} frame target(s)",
                     self.counters.queued.load(Ordering::Relaxed),
                     self.counters.dropped.load(Ordering::Relaxed),
                     self.counters.written.load(Ordering::Relaxed),
+                    self.counters.unlabelled.load(Ordering::Relaxed),
                     self.counters.errors.load(Ordering::Relaxed),
                     self.counters.foreground_refused.load(Ordering::Relaxed),
                     self.counters.targets_refused.load(Ordering::Relaxed),
@@ -1025,7 +1242,14 @@ struct Worker {
     log: Arc<Logger>,
     /// Where each label is noted for the relabel's pause (RELABEL).
     live: Option<Arc<crate::relabel_worker::LiveLoad>>,
+    /// The facts in force and the snapshots not applied yet, by the engine's rule (a snapshot applies from the
+    /// first second after it was taken), so that an engine restarted with a new layout (LE-02) has the same.
+    facts: MachineFacts,
+    pending_facts: VecDeque<(Timestamp, MachineFacts)>,
 }
+
+/// Snapshots kept for an engine restart, at most (they wait for the next second; a few in practice).
+const PENDING_FACTS_MAX: usize = 16;
 
 impl Worker {
     fn new(
@@ -1045,6 +1269,44 @@ impl Worker {
             counters,
             log,
             live: p.live.clone(),
+            facts: p.facts.clone(),
+            pending_facts: VecDeque::new(),
+        }
+    }
+
+    /// An inventory snapshot's facts for the engine, kept until they apply.
+    fn snapshot(&mut self, at: Timestamp, facts: MachineFacts) {
+        if self.pending_facts.len() >= PENDING_FACTS_MAX
+            && let Some((_, oldest)) = self.pending_facts.pop_front()
+        {
+            self.facts = oldest;
+        }
+        self.pending_facts.push_back((at, facts.clone()));
+        self.engine.snapshot(at, facts);
+    }
+
+    /// The snapshots that apply at `t` (strictly after they were taken, as in the engine) are in force.
+    fn facts_at(&mut self, t: Timestamp) {
+        while self.pending_facts.front().is_some_and(|(at, _)| t > *at) {
+            if let Some((_, facts)) = self.pending_facts.pop_front() {
+                self.facts = facts;
+            }
+        }
+    }
+
+    /// A layout extended by series registered after the start (LE-02): the engine starts again with it, with the
+    /// facts in force and the pending snapshots, as after a change of facts (its state is lost, as in a gap);
+    /// the old engine's open episodes end here with their resources of the old layout. The open session goes on:
+    /// the new layout keeps every instance index ([`extended_layout`]).
+    fn rebind(&mut self, layout: Layout) {
+        let mut engine = LabelEngine::new(layout, self.facts.clone(), self.engine.config().clone());
+        for (at, facts) in &self.pending_facts {
+            engine.snapshot(*at, facts.clone());
+        }
+        let mut old = std::mem::replace(&mut self.engine, engine);
+        let old_layout = old.layout().clone();
+        for e in old.finish() {
+            self.send_episode(&e, &old_layout);
         }
     }
 
@@ -1058,9 +1320,13 @@ impl Worker {
                 break;
             }
             let handled = catch_unwind(AssertUnwindSafe(|| match msg {
-                Msg::Second(input) => self.second(&input),
-                Msg::Facts(at, facts) => self.engine.snapshot(at, facts),
+                Msg::Second(input) => {
+                    self.facts_at(input.t);
+                    self.second(&input);
+                }
+                Msg::Facts(at, facts) => self.snapshot(at, facts),
                 Msg::Config(cfg) => self.engine.set_config(*cfg),
+                Msg::Layout(layout) => self.rebind(*layout),
                 Msg::Stop => {}
                 #[cfg(test)]
                 Msg::Panic => std::panic::panic_any("injected fault: analytics"),
@@ -1185,6 +1451,9 @@ impl Worker {
         match self.store.send(frame) {
             Ok(()) => {
                 self.counters.written.fetch_add(1, Ordering::Relaxed);
+                if !label.is_labelled() {
+                    self.counters.unlabelled.fetch_add(1, Ordering::Relaxed);
+                }
                 // After the writer's queue, as the runtime's frames (the ring/store seam of ipc.md §6.3).
                 if let (Some(ring), Some(frame)) = (&self.ring, pushed) {
                     ring.push(frame);

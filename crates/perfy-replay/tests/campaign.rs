@@ -7,6 +7,8 @@
 //! layout of that version, and is written as the canonical layout of the current one). The default tier runs 100 000 cases; the `slow_` campaign runs
 //! 1 000 000 cases, multiplied by `PERFY_TEST_CASES_SCALE`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod fixtures;
 
 use perfy_replay::trace::{FORMAT_VERSION, MAGIC, Trace, TraceReader};

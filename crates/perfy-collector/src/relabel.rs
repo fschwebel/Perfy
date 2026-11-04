@@ -63,6 +63,9 @@ pub trait Host {
     /// Registers a label series the store does not have yet (a resource or a series this build adds) and
     /// returns its id.
     fn register(&mut self, desc: &SeriesDesc) -> Result<SeriesId, String>;
+    /// The ticks of the block the replay has passed, at each pacing check (RELABEL-PROGRESS, DEC-170: the
+    /// relabel's progress within its block); ignored by default.
+    fn progress(&mut self, _ticks: u64) {}
 }
 
 /// What the plan of one block found.
@@ -74,6 +77,9 @@ pub struct PlanStats {
     pub kept: u64,
     /// Seconds the replay stepped (warm-up and tail included).
     pub replayed: u64,
+    /// Of the relabelled seconds, those whose new result is no label (LV-03: the idle gate cannot judge them; their
+    /// label series get no value). Counted in `relabelled` too (LV-SR-10).
+    pub unlabelled: u64,
 }
 
 /// The plan of one block.
@@ -182,6 +188,8 @@ struct Replay<'a> {
     columns: BTreeMap<SeriesId, PackedColumn>,
     relabelled: Vec<bool>,
     count: usize,
+    /// Of `count`, the seconds the new rules leave without a label.
+    unlabelled: u64,
     episodes: Vec<Episode>,
     ended: Vec<Session>,
     last_version: Option<u32>,
@@ -251,6 +259,9 @@ impl Replay<'_> {
                 *r = true;
             }
             self.count += 1;
+            if !label.is_labelled() {
+                self.unlabelled += 1;
+            }
         }
         self.ended.extend(self.sessions.observe(input, &label));
         self.episodes.extend(self.engine.take_episodes());
@@ -358,6 +369,7 @@ pub fn plan_block(
             .collect(),
         relabelled: vec![false; n],
         count: 0,
+        unlabelled: 0,
         episodes: Vec::new(),
         ended: Vec::new(),
         last_version: None,
@@ -387,8 +399,12 @@ pub fn plan_block(
         drop(view);
         for input in &inputs {
             steps += 1;
-            if steps.is_multiple_of(STEPS_PER_CHECK) && !host.pace() {
-                return Ok(Planned::Stopped);
+            if steps.is_multiple_of(STEPS_PER_CHECK) {
+                let passed = block.ticks.partition_point(|t| *t < input.t);
+                host.progress(u64::try_from(passed).unwrap_or(u64::MAX));
+                if !host.pace() {
+                    return Ok(Planned::Stopped);
+                }
             }
             // A second without a stored label was not classified online (its queue was full): not stepped.
             let Some(stored) = versions.get(&input.t.micros()).copied() else {
@@ -434,6 +450,7 @@ pub fn plan_block(
         relabelled: r.count as u64,
         kept: 0,
         replayed: r.replayed,
+        unlabelled: r.unlabelled,
     };
     // Older seconds without a new label keep theirs, with their rows: only the rows that start at relabelled
     // seconds are replaced (N3R-F03).

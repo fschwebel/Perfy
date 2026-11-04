@@ -5,8 +5,18 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 
-[lints]
-workspace = true
+# This crate ships nothing (test helpers): the workspace lints without the panic lints of shipped code, which
+# `[lints] workspace = true` cannot leave out (LINT-2). perfy-model tests/lint_guard.rs keeps these tables
+# in step with [workspace.lints] of the root Cargo.toml.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+dbg_macro = "deny"

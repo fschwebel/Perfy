@@ -540,6 +540,12 @@ pub mod intel_msr {
         family == 6 && LISTED_MODELS.contains(&model)
     }
 
+    /// Whether the broker holds a pin for PawnIO's IntelMSR module, so that its PawnIO helper loads it (CP2-08A):
+    /// false until the CP.2 gate takes the pin from the official release file (cpu-support.md §4.4). The window
+    /// reads it for its hardware support card, which cannot link the broker; the CP.2 pin commit sets it to true,
+    /// and the broker test `the_window_knows_whether_intel_msr_is_pinned` keeps the two equal.
+    pub const MODULE_PINNED: bool = false;
+
     fn bit(v: u64, n: u32) -> bool {
         (v >> n) & 1 == 1
     }

@@ -7,6 +7,8 @@
 //! header with the feature on is a build error. No SDK library is linked: the helper loads the verified
 //! DLLs itself (perfy_win::vendor) and hands the shim the address of `GetPlatform`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {

@@ -2,11 +2,17 @@
 //! Win32 services with their state, image path and start type, one service's configuration and state, and
 //! the difference between two snapshots. The Ryzen Master helper sequence takes a snapshot before, between
 //! and after its helper runs: `Device.dll` imports `CreateServiceW` and `StartServiceW`, and a SYSTEM
-//! process could register, reconfigure or start a driver through the SCM. A new or vanished service, a
-//! changed type, image path or start type of any service or driver, and a state change of any driver are
-//! side effects that disable the SDK (SG1A-F03). State changes of Win32 services are recorded apart: they
-//! also happen without the SDK (trigger-start services), and starting an existing Win32 service runs no
-//! new code.
+//! process could register, reconfigure or start a driver through the SCM. A new service, the pinned
+//! driver's disappearance, a changed image path or start type of any service or driver, a type change with
+//! a driver bit before or after, and a state change of any driver are side effects that disable the SDK
+//! (SG1A-F03); here a driver is any service whose type is not Win32-only (a Win32 bit, and no driver or
+//! undocumented bit, `is_win32_only`). State changes of Win32 services are recorded apart: they also
+//! happen without the SDK (trigger-start services), and starting an existing Win32 service runs no new
+//! code. So are a foreign service's disappearance (BC-2512) and the type change of a service that is
+//! Win32-only before and after: Windows sets the bits of its per-user service instances itself
+//! (`P9RdrService_<luid>` from 0xE0 to 0xF0), and such a change loads no kernel code (DEC-165, BC-2731).
+//! The exemption covers the type the SCM reports only: a changed registry `Type` value stays a side effect
+//! (`crate::svcreg`).
 //!
 //! Every handle is opened with query rights only (`SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE`,
 //! `SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS`); nothing is ever started, stopped or changed.
@@ -23,8 +29,8 @@ use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
     OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, QueryServiceStatusEx,
     SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
-    SC_STATUS_PROCESS_INFO, SERVICE_DRIVER, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
-    SERVICE_STATE_ALL, SERVICE_STATUS_PROCESS, SERVICE_WIN32,
+    SC_STATUS_PROCESS_INFO, SERVICE_ADAPTER, SERVICE_DRIVER, SERVICE_QUERY_CONFIG,
+    SERVICE_QUERY_STATUS, SERVICE_STATE_ALL, SERVICE_STATUS_PROCESS, SERVICE_WIN32,
 };
 
 /// `SERVICE_RUNNING`.
@@ -36,6 +42,23 @@ const ERROR_MORE_DATA: u32 = 234;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 /// Largest SCM buffer accepted.
 const MAX_BUFFER: usize = 8 << 20;
+
+/// The service-type bits a Win32-only type may hold (winsvc.h): `SERVICE_WIN32_OWN_PROCESS` 0x10,
+/// `SERVICE_WIN32_SHARE_PROCESS` 0x20, `SERVICE_USER_SERVICE` 0x40, `SERVICE_USERSERVICE_INSTANCE` 0x80,
+/// `SERVICE_INTERACTIVE_PROCESS` 0x100 and `SERVICE_PKG_SERVICE` 0x200.
+const WIN32_ONLY_BITS: u32 = 0x3F0;
+// None of the driver bits (`SERVICE_KERNEL_DRIVER`, `SERVICE_FILE_SYSTEM_DRIVER` and
+// `SERVICE_RECOGNIZER_DRIVER` in `SERVICE_DRIVER`, and `SERVICE_ADAPTER`) is among them.
+const _: () = assert!(WIN32_ONLY_BITS & (SERVICE_DRIVER | SERVICE_ADAPTER) == 0);
+
+/// Whether a service type is a Win32 service with no driver bit: `SERVICE_WIN32_OWN_PROCESS` or
+/// `SERVICE_WIN32_SHARE_PROCESS` set, and no bit outside `WIN32_ONLY_BITS`, so none of the driver bits
+/// (`SERVICE_KERNEL_DRIVER`, `SERVICE_FILE_SYSTEM_DRIVER`, `SERVICE_ADAPTER`, `SERVICE_RECOGNIZER_DRIVER`)
+/// and no undocumented bit (fail closed, SVC-F03). A change between two such types loads no kernel code
+/// (DEC-165).
+fn is_win32_only(kind: u32) -> bool {
+    kind & !WIN32_ONLY_BITS == 0 && kind & SERVICE_WIN32 != 0
+}
 
 /// One service of a snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,13 +76,18 @@ pub struct ServiceEntry {
 /// The differences between two snapshots.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotDiff {
-    /// Side effects: new services, a vanished pinned driver, changed types, image paths or start types of
-    /// any service or driver, driver state changes, configurations that became readable or unreadable.
+    /// Side effects: new services, a vanished pinned driver, changed image paths or start types of any
+    /// service or driver, type changes with a driver bit before or after, driver state changes,
+    /// configurations that became readable or unreadable. A driver is any type that is not Win32-only
+    /// (`is_win32_only`).
     pub side_effects: Vec<String>,
-    /// Vanished services other than the pinned driver (recorded, not side effects): loading a driver does
-    /// not delete a foreign service, and other vendors' transient services come and go on their own (BC-2512).
+    /// Changes not attributed to the vendor component (recorded, not side effects): vanished services other
+    /// than the pinned driver, since loading a driver does not delete a foreign service and other vendors'
+    /// transient services come and go on their own (BC-2512); and type changes of a service that is a Win32
+    /// service with no driver bit before and after, which Windows makes itself for its per-user service
+    /// instances and which load no kernel code (DEC-165, BC-2731).
     pub foreign_changes: Vec<String>,
-    /// State changes of Win32 services (recorded, not side effects).
+    /// State changes of Win32 services with no driver bit before and after (recorded, not side effects).
     pub service_state_changes: Vec<String>,
 }
 
@@ -324,7 +352,8 @@ pub fn service_process_id(name: &str) -> Result<Option<u32>> {
 
 /// The differences between two snapshots (see [`SnapshotDiff`]). `pinned_driver` is the driver service
 /// the vendor component is expected to use: its disappearance is a side effect, a foreign service's
-/// disappearance is a foreign change (BC-2512, names compared case-insensitively).
+/// disappearance is a foreign change (BC-2512, names compared case-insensitively). A type change is a
+/// foreign change when both types are Win32-only (`is_win32_only`, DEC-165) and a side effect otherwise.
 pub fn diff(before: &[ServiceEntry], after: &[ServiceEntry], pinned_driver: &str) -> SnapshotDiff {
     let mut out = SnapshotDiff::default();
     for a in after {
@@ -333,8 +362,15 @@ pub fn diff(before: &[ServiceEntry], after: &[ServiceEntry], pinned_driver: &str
             continue;
         };
         if b.kind != a.kind {
-            out.side_effects
-                .push(format!("service {} changed type", a.name));
+            if is_win32_only(b.kind) && is_win32_only(a.kind) {
+                out.foreign_changes.push(format!(
+                    "service {} changed type (0x{:X} to 0x{:X}, no driver bit)",
+                    a.name, b.kind, a.kind
+                ));
+            } else {
+                out.side_effects
+                    .push(format!("service {} changed type", a.name));
+            }
         }
         match (&b.config, &a.config) {
             (Ok((bp, bs)), Ok((ap, as_))) => {
@@ -360,10 +396,10 @@ pub fn diff(before: &[ServiceEntry], after: &[ServiceEntry], pinned_driver: &str
                 "service {} changed state ({} to {})",
                 a.name, b.state, a.state
             );
-            if a.kind & SERVICE_DRIVER != 0 || b.kind & SERVICE_DRIVER != 0 {
-                out.side_effects.push(text);
-            } else {
+            if is_win32_only(b.kind) && is_win32_only(a.kind) {
                 out.service_state_changes.push(text);
+            } else {
+                out.side_effects.push(text);
             }
         }
     }
@@ -524,11 +560,11 @@ mod tests {
             "Win32 state changes are not side effects"
         );
         after.push(entry("NewDrv", 1));
-        after[1].kind = 32;
+        after[0].kind = 2;
         let found = diff(&before, &after, "B");
         assert_eq!(
             found.side_effects,
-            ["service B changed type", "new service NewDrv"]
+            ["service A changed type", "new service NewDrv"]
         );
         // BC-2512: the pinned driver's disappearance is a side effect (any case), a foreign service's is a
         // foreign change.
@@ -550,6 +586,133 @@ mod tests {
         d.start_type = 3;
         d.image_path = "y".to_owned();
         assert_eq!(config_diff(&c, &d).len(), 2);
+    }
+
+    /// The type of `name` changed from `from` to `to`, nothing else.
+    fn type_change(name: &str, from: u32, to: u32) -> SnapshotDiff {
+        let before = vec![entry(name, from), entry("Other", 0x10)];
+        let mut after = before.clone();
+        after[0].kind = to;
+        diff(&before, &after, "PinnedDrv")
+    }
+
+    /// DEC-165, BC-2731: a type change between two Win32-only types is recorded, not a side effect. Seen live
+    /// on 0.1.760: Windows' per-user Plan 9 redirector instance `P9RdrService_<luid>` reported 0xF0 where it
+    /// had reported 0xE0, and the broker disabled PawnIO.
+    #[test]
+    fn a_win32_only_type_change_is_recorded_not_a_side_effect() {
+        for (from, to) in [
+            (0xE0, 0xF0),
+            (0xF0, 0xE0),
+            (0x10, 0x20),
+            (0x60, 0x50),
+            (0x10, 0x110),
+            (0x210, 0x10),
+            (0x120, 0x320),
+        ] {
+            let d = type_change("P9RdrService_b2af4", from, to);
+            assert_eq!(
+                (d.side_effects, d.foreign_changes),
+                (
+                    Vec::<String>::new(),
+                    vec![format!(
+                        "service P9RdrService_b2af4 changed type (0x{from:X} to 0x{to:X}, no driver bit)"
+                    )]
+                ),
+                "0x{from:X} to 0x{to:X}"
+            );
+        }
+    }
+
+    /// SVC-F03: a type change to or from a type with an undocumented bit (above 0x200), or with only the
+    /// interactive or packaged bit and no Win32 bit, stays a side effect (fail closed).
+    #[test]
+    fn a_type_change_with_an_undocumented_bit_or_no_win32_bit_is_a_side_effect() {
+        for (from, to) in [
+            (0x10, 0x8000_0010),
+            (0x8000_0010, 0x10),
+            (0x0001_0020, 0x20),
+            (0xF0, 0xFFFF_FFF0),
+            (0x10, 0x400),
+            (0x10, 0x100),
+            (0x200, 0x210),
+        ] {
+            let d = type_change("Svc", from, to);
+            assert_eq!(
+                (d.side_effects, d.foreign_changes),
+                (vec!["service Svc changed type".to_owned()], Vec::new()),
+                "0x{from:X} to 0x{to:X}"
+            );
+        }
+    }
+
+    /// DEC-165: a type change with a driver bit (kernel, file system, adapter or recognizer) before or after,
+    /// or with no Win32 bit on one side, stays a side effect.
+    #[test]
+    fn a_type_change_with_a_driver_bit_is_a_side_effect() {
+        for (from, to) in [
+            (0x10, 0x01),
+            (0xE0, 0xE1),
+            (0x01, 0x10),
+            (0x01, 0x02),
+            (0x02, 0x08),
+            (0x20, 0x24),
+            (0xF0, 0xF8),
+            (0x10, 0x00),
+            (0x00, 0x10),
+        ] {
+            let d = type_change("Svc", from, to);
+            assert_eq!(
+                (d.side_effects, d.foreign_changes),
+                (vec!["service Svc changed type".to_owned()], Vec::new()),
+                "0x{from:X} to 0x{to:X}"
+            );
+        }
+    }
+
+    /// BC-2731: the state change of a service with the adapter bit, which `SERVICE_DRIVER` (0xB) leaves out,
+    /// with no Win32 bit or with an undocumented bit, is a side effect like a driver's; a Win32-only service's is
+    /// recorded.
+    #[test]
+    fn a_state_change_of_a_type_that_is_not_win32_only_is_a_side_effect() {
+        for kind in [0x14, 0x04, 0x01, 0x00, 0x8000_0010] {
+            let before = vec![entry("Svc", kind)];
+            let mut after = before.clone();
+            after[0].state = STOPPED;
+            assert_eq!(
+                diff(&before, &after, "PinnedDrv").side_effects,
+                ["service Svc changed state (4 to 1)"],
+                "0x{kind:X}"
+            );
+        }
+        let before = vec![entry("Svc", 0xE0)];
+        let mut after = before.clone();
+        after[0].state = STOPPED;
+        let d = diff(&before, &after, "PinnedDrv");
+        assert_eq!(
+            (d.side_effects, d.service_state_changes),
+            (
+                Vec::new(),
+                vec!["service Svc changed state (4 to 1)".to_owned()]
+            )
+        );
+    }
+
+    /// DEC-165: a user service's image path and start type stay guarded, also next to a recorded type change.
+    #[test]
+    fn a_user_service_image_path_or_start_type_change_is_a_side_effect() {
+        let before = vec![entry("P9RdrService_b2af4", 0xE0)];
+        let mut after = before.clone();
+        after[0].kind = 0xF0;
+        after[0].config = Ok(("C:\\Users\\x\\evil.exe".to_owned(), 2));
+        let d = diff(&before, &after, "PinnedDrv");
+        assert_eq!(
+            d.side_effects,
+            [
+                "service P9RdrService_b2af4 changed its image path",
+                "service P9RdrService_b2af4 changed its start type (3 to 2)"
+            ]
+        );
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! UI message set: round trips, canonical form, caps and the rules each decoder enforces.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod fixtures;
 
 use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
@@ -519,6 +521,7 @@ fn requests_filled_to_every_cap_fit_in_a_request_frame() {
                 pid: u32::MAX,
                 create_time: i64::MIN,
             }),
+            workload: None,
         }),
     ];
     for request in requests {
@@ -952,6 +955,7 @@ fn labels_are_plain_ascii_and_a_run_result_belongs_to_a_stop() {
             cpu_us: None,
         }),
         root: None,
+        workload: None,
     };
     assert!(
         ClientMessage {
@@ -1035,6 +1039,7 @@ fn the_run_root_follows_its_own_action_codes() {
             label: MarkLabel::new("build").expect("valid"),
             run: None,
             root,
+            workload: None,
         }),
     };
     let root = RunRoot {
@@ -1063,8 +1068,54 @@ fn the_run_root_follows_its_own_action_codes() {
         );
     }
     let mut unknown = without.clone();
-    unknown[2] = 5;
+    unknown[2] = 6;
     assert!(ClientMessage::from_payload(&unknown).is_err());
+    // DEC-172: code 5 is a start with its root and a workload byte; the other codes are unchanged.
+    let render = |action, root| ClientMessage {
+        req_id: 3,
+        request: Request::Mark(Mark {
+            action,
+            label: MarkLabel::new("build").expect("valid"),
+            run: None,
+            root,
+            workload: Some(RunWorkload::Render),
+        }),
+    };
+    let r = render(MarkAction::Start, Some(root))
+        .to_payload()
+        .expect("encodes");
+    assert_eq!(r[2], 5);
+    assert_eq!(
+        r[3..with.len()],
+        with[3..],
+        "the layout of code 3, then the workload"
+    );
+    assert_eq!(r.len(), with.len() + 1);
+    assert_eq!(r.last(), Some(&8), "the workload code of RENDER");
+    assert_eq!(
+        ClientMessage::from_payload(&r),
+        Ok(render(MarkAction::Start, Some(root)))
+    );
+    assert!(
+        render(MarkAction::Start, None).to_payload().is_err(),
+        "a workload needs a root"
+    );
+    assert!(
+        render(MarkAction::Stop, Some(root)).to_payload().is_err(),
+        "a workload belongs to a start"
+    );
+    let mut build = r.clone();
+    if let Some(last) = build.last_mut() {
+        *last = 3;
+    }
+    assert!(
+        ClientMessage::from_payload(&build).is_err(),
+        "BUILD is the mark without a workload, so 3 is no run workload"
+    );
+    assert!(
+        ClientMessage::from_payload(&r[..r.len() - 1]).is_err(),
+        "the workload cut"
+    );
 }
 
 /// ADVICE-BG: the "being prepared" refusal of `Advice` is a busy reply for every client and is told apart only by

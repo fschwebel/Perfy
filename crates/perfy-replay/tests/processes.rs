@@ -1,6 +1,8 @@
 //! Process rows in traces (format version 2, GPU use from version 3): the processes record before its frame,
 //! its rules on both sides, the streaming reader's entries, and version 1 and 2 traces that still read.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod fixtures;
 
 use fixtures::*;

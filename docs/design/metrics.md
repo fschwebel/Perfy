@@ -19,7 +19,8 @@ Related documents: [sensors.md](sensors.md) (sources, entity identity §15), [st
 - **Names**: `<domain>.<quantity>[.<qualifier>...]`, lower-case words separated by dots, `_` inside a word
   (`gpu.util.video_codec`, `mem.page_faults`); at most 96 bytes (`MetricName`). The domain is the entity kind or the
   data family (`cpu`, `mem`, `gpu`, `disk`, `net`, `frame`, `self`, `label` for the classifier's per-second
-  labels, and `session` for the console session's values from the agent); qualifiers narrow the quantity (`cpu.power.package`,
+  labels, `session` for the console session's values from the agent, `power` for the power source and Windows'
+  power state, and `battery` for the system batteries); qualifiers narrow the quantity (`cpu.power.package`,
   `net.rx.errors`); a limit is the quantity followed by `.limit` (`mem.commit.limit`, `cpu.ppt.limit`). The unit is
   metadata, never part of the name: no `_ms`, `_per_s` or `_mib` suffixes (`bytes` and `ops` in `disk.read.bytes` and
   `disk.read.ops` name what is counted).
@@ -32,7 +33,9 @@ Related documents: [sensors.md](sensors.md) (sources, entity identity §15), [st
 - **Sources**: short lower-case names of the API or component that produced the value (`SourceName`): `pdh-cpu`,
   `pdh-mem`, `pdh`, `emi`, `d3dkmt`, `iphlp`, `wlan`, `nvme`, `ata`, `nt-proc`, `collector`, `analytics` (the
   online classifier, [analytics.md](analytics.md) §11.1), `rmsdk` (Ryzen Master SDK through the broker, M4b), `agent`
-  (the console session's agent, M4a); planned `adlx`, `presentmon`.
+  (the console session's agent, M4a); planned `adlx`, `presentmon`; planned for laptop support (LAP-03, LAP-04):
+  `power` (Windows' power state: effective power mode and Energy saver) and `battery` (the power manager's battery
+  state and the battery class driver's static information; written only while a system battery is present).
 - **Entities** (column "Entities"): `sys`, `mem`, `pkg` = `cpu/pkgP`, `ccd` = `cpu/pkgP/ccdC`, `core` =
   `cpu/pkgP/ccdC/coreK`, `lp` = `cpu/pkgP/ccdC/coreK/lpN`, `gpu` = `gpu/<PnP instance id>`, `disk` =
   `disk/<model>/<serial>`, `net` = `net/<interface GUID>`, `chip` = `chip/<name>`. Processes are not series (process
@@ -161,8 +164,8 @@ broker (`perfy-collector/src/broker_client.rs`), or the planned component.
 | `gpu.temp.hotspot` | gpu | °C | 0.1 °C | -40 °C to 200 °C | gauge | `adlx` | agent ADLX | M4a | hotspot (junction) temperature (ADLX `GPUHotspotTemperature`) |
 | `gpu.temp.memory` | gpu | °C | 0.1 °C | -40 °C to 200 °C | gauge | `adlx` | agent ADLX | M4a | memory temperature (ADLX `GPUMemoryTemperature`) |
 | `gpu.power.board` | gpu | W | 0.1 W | 0 W to 3000 W | gauge | `adlx` | agent ADLX | M4a | total board power (ADLX `GPUTotalBoardPower`) |
-| `gpu.power.limit` | gpu | W | 0.1 W | 0 W to 3000 W | gauge | `adlx` | agent ADLX | M4a | board power limit in effect (ADLX manual power tuning percentage converted with the board-power sensor range; #79) |
-| `gpu.temp.hotspot.limit` | gpu | °C | 0.1 °C | -40 °C to 200 °C | gauge | `adlx` | agent ADLX | M4a | hotspot temperature limit (maximum of the ADLX `GPUHotspotTemperature` range; #79) |
+| `gpu.power.limit` | gpu | W | 0.1 W | 0 W to 3000 W | gauge | `adlx` | agent ADLX | GPU-POWER-CAP | board power limit in effect (ADLX manual power tuning percentage converted with the board-power sensor range; #79) |
+| `gpu.temp.hotspot.limit` | gpu | °C | 0.1 °C | -40 °C to 200 °C | gauge | `adlx` | agent ADLX | GPU-POWER-CAP | hotspot temperature limit (maximum of the ADLX `GPUHotspotTemperature` range; #79) |
 | `gpu.fan.speed` | gpu | rpm | 1 rpm | 0 rpm to 30000 rpm | gauge | `adlx` | agent ADLX | M4a | fan speed (ADLX `GPUFanSpeed`; 0 in zero-rpm mode) |
 | `gpu.fan.duty` | gpu | 1 | 1 % | -5 % to 200 % | gauge | `adlx` | agent ADLX | M4a | fan duty (ADLX `GPUFanDuty`, native LSB 1 %) |
 | `gpu.vram.used` | gpu | B | 1 MiB | 0 B to 1 EiB | gauge | `adlx` | agent ADLX | M4a | VRAM in use (ADLX `GPUVRAM`; ADLX MB are MiB) |
@@ -203,6 +206,7 @@ broker (`perfy-collector/src/broker_client.rs`), or the planned component.
 | `disk.pending` | disk | count | 1 | 0 to 9.007199254740992e15 | gauge | `ata` | disk_health | M2b | sectors pending reallocation (SMART 197 raw) |
 | `disk.uncorrectable` | disk | count | 1 | 0 to 9.007199254740992e15 | gauge | `ata` | disk_health | M2b | offline uncorrectable sectors (SMART 198 raw) |
 | `disk.crc_errors` | disk | count | 1 | 0 to 9.007199254740992e15 | gauge | `ata` | disk_health | M2b | UDMA CRC errors on the link (SMART 199 raw, lifetime count) |
+| `disk.wear` | disk | 1 | 1 % | 0 % to 255 % | gauge | `ata` | disk_health | PG-03 | ATA Percentage Used Endurance Indicator of the rated endurance (Device Statistics page 7; above 1 once used up) |
 | `net.rx` | net | B/s | 1 KiB/s | 0 B/s to 1 PiB/s | gauge | `iphlp` | net | M2b | received bytes per second (octet counter deltas) |
 | `net.tx` | net | B/s | 1 KiB/s | 0 B/s to 1 PiB/s | gauge | `iphlp` | net | M2b | sent bytes per second (octet counter deltas) |
 | `net.rx.errors` | net | count | 1 | 0 to 9.007199254740992e15 | delta | `iphlp` | net | M2b | receive errors per tick (64-bit counter) |
@@ -219,6 +223,10 @@ broker (`perfy-collector/src/broker_client.rs`), or the planned component.
 | `self.handles` | sys | count | 1 | 0 to 9.007199254740992e15 | gauge | `collector` | self_cost | M2b | open handles of the collector process |
 | `self.threads` | sys | count | 1 | 0 to 9.007199254740992e15 | gauge | `collector` | self_cost | M2b | threads of the collector process |
 | `self.relabel.busy` | sys | s | 1 µs | 0 s to 1000000 s | delta | `collector` | self_cost | RELABEL | busy time of the background relabel after a classifier upgrade per tick (the wall time of its steps, an upper bound of its CPU time, part of self.cpu.time; 0 when it does not run) |
+| `self.relabel.done` | sys | s | 1 s | 0 s to 1e10 s | gauge | `collector` | self_cost | RELABEL-PROGRESS | stored seconds of the sealed label blocks the relabel after a classifier upgrade need not do (they follow the current classifier version or keep their labels for it; DEC-170); written once the relabel has listed the store |
+| `self.relabel.pending` | sys | s | 1 s | 0 s to 1e10 s | gauge | `collector` | self_cost | RELABEL-PROGRESS | stored seconds of the sealed label blocks the relabel has still to do, the part of the current block already replayed taken off (blocks skipped until the service restarts left out); 0 when nothing is left (DEC-170) |
+| `self.relabel.pause` | sys | count | 1 | any finite | state | `collector` | self_cost | RELABEL-PROGRESS | why the relabel does not progress: 0 it runs or nothing is left, 1 a game ran in the last minute, 2 a VR app, 3 memory, commit or the store's disk saturated (a LIMITED second), 4 on battery, 5 the store's disk is full, 6 blocks wait for newer data to be sealed or for a retry (DEC-170) |
+| `self.relabel.time_left` | sys | s | 1 s | 0 s to 1e10 s | gauge | `collector` | self_cost | RELABEL-PROGRESS | running time the relabel still needs at the pace of its last 15 min of running time; 0 when nothing is left; no value before 5 min of running time, without progress, or beyond 10^10 s (DEC-170) |
 | `session.interactive` | sys | count | 1 | 0 to 1 | state | `agent` | agent session | M4a | 1 when the console session had keyboard or mouse input in the last 60 s, else 0 (from the agent's input idle time, never stored) |
 | `session.game_mode` | sys | count | 1 | 0 to 1 | state | `agent` | agent session | M4a | Game Mode setting of the console session's user: 1 on, 0 off |
 | `session.game_listed` | sys | count | 1 | 0 to 1 | state | `agent` | agent session | X3D-PLACEMENT | whether Windows lists the foreground image as a game (GameConfigStore, read by the agent): 1 listed, 0 not listed; no value when unknown |
@@ -263,6 +271,15 @@ broker (`perfy-collector/src/broker_client.rs`), or the planned component.
 | `frame.capture.cpu` | sys | 1 | 0.1 % | 0 % to 204800 % | gauge | `presentmon` | frametiming | M8 | CPU use of the PresentMon child, in logical processors (budget 0.015) |
 | `frame.capture.rejected` | sys | count | 1 | 0 to 9.007199254740992e15 | gauge | `presentmon` | frametiming | M8 | PresentMon rows rejected in the second (malformed, another process, over the rate limit) |
 | `disk.fill` | disk | 1 | 0.1 % | 0 % to 100 % | gauge | `volume` | disk_fill | SSD-FILL | used share of the disk's fixed volumes (size minus free bytes over size, `GetDiskFreeSpaceExW`) |
+| `power.effective_mode` | sys | count | 1 | any finite | state | `power` | power_mode | LAP-03 | Windows' effective power mode (`EFFECTIVE_POWER_MODE`): 0 battery saver, 1 better battery, 2 balanced, 3 high performance, 4 max performance, 5 game mode, 6 mixed reality |
+| `power.saver` | sys | count | 1 | 0 to 1 | state | `power` | power_mode | LAP-03 | 1 while Energy saver (battery saver) is on, else 0 (`GetSystemPowerStatus` SystemStatusFlag) |
+| `power.ac` | sys | count | 1 | 0 to 1 | state | `battery` | battery | LAP-04 | 1 on AC power, 0 on battery (`GetSystemPowerStatus` ACLineStatus); written only while a system battery is present |
+| `battery.charge` | sys | 1 | 1 % | 0 % to 100 % | gauge | `battery` | battery | LAP-04 | charge of the system batteries (`GetSystemPowerStatus` BatteryLifePercent, native LSB 1 %) |
+| `battery.energy` | sys | J | 3.6 J | 0 J to 3.6e7 J | gauge | `battery` | battery | LAP-04 | remaining energy of the system batteries (`SystemBatteryState` RemainingCapacity, no documented unit, mWh assumed; 1 mWh = 3.6 J) |
+| `battery.rate` | sys | W | 0.1 W | -10000 W to 10000 W | gauge | `battery` | battery | LAP-04 | charge (+) or discharge (-) power of the system batteries (`SystemBatteryState` Rate in mW, signed by the charging flags) |
+| `battery.capacity.full` | sys | J | 3.6 J | 0 J to 3.6e7 J | gauge | `battery` | battery | LAP-04 | full-charge capacity, sum over the system batteries (`BATTERY_INFORMATION` FullChargedCapacity in mWh) |
+| `battery.capacity.design` | sys | J | 3.6 J | 0 J to 3.6e7 J | gauge | `battery` | battery | LAP-04 | design capacity, sum over the system batteries (`BATTERY_INFORMATION` DesignedCapacity in mWh) |
+| `battery.cycles` | sys | count | 1 | 0 to 1000000 | gauge | `battery` | battery | LAP-04 | charge cycles of the system battery when there is exactly one (`BATTERY_INFORMATION` CycleCount) |
 <!-- metrics:end -->
 
 ## 3. Checks

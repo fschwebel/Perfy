@@ -3,6 +3,8 @@
 //! without SYSTEM, because the helpers restrict their DLL search; with `wkscli.dll` preloaded from System32
 //! (P2, P4) or the default search (U4) both levels return 0. Nothing elevated, no vendor code.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::path::PathBuf;
 use std::process::Command;
 

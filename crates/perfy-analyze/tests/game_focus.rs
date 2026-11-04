@@ -2,6 +2,8 @@
 //! keeps GAME while Perfy's own window is in front on another screen, as long as the game keeps presenting frames;
 //! another foreground keeps it for a short grace only. Synthetic: no recorded trace of a two-screen session exists.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::traces::presenting_second;

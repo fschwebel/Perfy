@@ -42,6 +42,12 @@ pub struct SecondInput {
     /// collector stores the top 8 per resource and an "other" bucket, analytics.md §10). It counts in the
     /// totals that shares are computed against; `None` when `processes` holds every process.
     pub other: Option<OtherProcesses>,
+    /// The store thinned this second's process section (RND-SR-01): an IDLE second off the 10 s process grid, as the
+    /// online idle gate judged it, so `processes` is absent by design, not missing, and the gate may judge the second
+    /// ([`crate::pipeline::judged`]). Set by the online sink when it thins the section, and by a replay of stored data
+    /// when the stored label of such a second is IDLE with a confidence above 0. A stall (no process section was
+    /// collected) never sets it.
+    pub processes_thinned: bool,
     /// Sources that are not available, with their reason (shown by Explain).
     pub unavailable: Vec<(Source, ReasonCode)>,
 }
@@ -437,6 +443,7 @@ impl SecondInput {
             session: SessionSignals::default(),
             processes: None,
             other: None,
+            processes_thinned: false,
             unavailable: Vec::new(),
         }
     }

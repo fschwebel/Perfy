@@ -1532,9 +1532,14 @@ mod tests {
             },
             evaluate,
         );
+        // BC-2891: the readers ask for at least 1.5 s and until three evaluations ended (at most 60 s): a fixed
+        // 1.5 s window held fewer than two evaluations when the worker was starved under load.
         let start = Instant::now();
+        let evaluations = || times.lock().unwrap_or_else(PoisonError::into_inner).len();
         let mut k = 0;
-        while start.elapsed() < Duration::from_millis(1500) {
+        while (start.elapsed() < Duration::from_millis(1500) || evaluations() < 3)
+            && start.elapsed() < Duration::from_secs(60)
+        {
             let _ = w.timed(Timestamp::from_secs(T0 + k % 250), Timestamp::from_secs(T0));
             k += 1;
             std::thread::sleep(Duration::from_millis(1));
@@ -1548,7 +1553,7 @@ mod tests {
             })
             .collect();
         assert!(
-            t.len() >= 2 && gaps.iter().all(|g| *g >= gap),
+            t.len() >= 3 && gaps.iter().all(|g| *g >= gap),
             "{} evaluations, gaps {gaps:?}",
             t.len()
         );

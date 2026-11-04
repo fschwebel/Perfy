@@ -12,8 +12,9 @@
 
 use super::*;
 use crate::frametiming::check::{CheckError, SnapshotCheck, TargetCheck};
-use crate::frametiming::provider::{FrameProvider, SERIES};
+use crate::frametiming::provider::{FrameProvider, SERIES, START_HOLD_TICKS};
 use crate::provider::{FrameWriter, Provider, TickCtx};
+use perfy_model::frame::SampleFlags;
 use perfy_model::time::{QpcInstant, Timestamp};
 use perfy_win::selfproc;
 use std::fmt::Write as _;
@@ -516,4 +517,202 @@ fn rows_of_a_new_target_are_not_handed_over_on_the_previous_targets_check() {
     let r = timing.take();
     assert_eq!(r.rows.len(), 1, "B's row, on B's own check");
     assert_eq!(r.rows[0].pid, b.pid);
+}
+
+/// One fast-lane tick of [`ticks`]: the stream rows read before it, and whether a new child started before
+/// those reads (the supervisor's `adopt`: the start count goes up and the pending rows are discarded).
+#[derive(Clone, Copy)]
+struct Tick {
+    rows: usize,
+    restart: bool,
+}
+
+const fn rows(rows: usize) -> Tick {
+    Tick {
+        rows,
+        restart: false,
+    }
+}
+
+const EMPTY: Tick = rows(0);
+
+/// A tick in which no row arrives, after a new child started.
+const RESTART: Tick = Tick {
+    rows: 0,
+    restart: true,
+};
+
+/// What the provider wrote in one tick, by metric name (the capture's own CPU use is left out: it is measured).
+type Written = Vec<(&'static str, Option<f64>, SampleFlags)>;
+
+/// Feeds the synthetic 60 fps stream through the reader loop in the bursts of `schedule` and samples the
+/// provider once per tick; returns what it wrote in each tick.
+fn ticks(schedule: &[Tick]) -> Vec<Written> {
+    let target = Target {
+        pid: 4242,
+        create_time: 1,
+        session: 1,
+    };
+    let (head, stream_rows) = stream(60, target.pid);
+    let timing = capture(target, Box::new(Pass));
+    let mut provider = FrameProvider::new(Arc::clone(&timing));
+    let ctx = TickCtx {
+        tick: Timestamp::from_secs(1),
+        qpc: QpcInstant(0),
+        qpc_frequency: perfy_win::clock::qpc_frequency(),
+    };
+    let ends: Vec<usize> = schedule
+        .iter()
+        .scan(0, |end, t| {
+            *end += t.rows;
+            Some(*end)
+        })
+        .collect();
+    let mut written = Vec::new();
+    let mut header_sent = false;
+    let mut tick = 0usize;
+    let mut restarted = 0usize;
+    let mut next = 0usize;
+    let mut out = FrameWriter::new();
+    read_rows(&timing.shared, target.pid, Duration::ZERO, |buf| {
+        if !header_sent {
+            header_sent = true;
+            return give(buf, &head);
+        }
+        while let (Some(t), Some(&end)) = (schedule.get(tick), ends.get(tick)) {
+            if t.restart && restarted <= tick {
+                restarted = tick + 1;
+                let mut g = lock(&timing.shared);
+                g.totals.starts += 1;
+                g.second.take();
+            }
+            if next < end {
+                break;
+            }
+            out.clear();
+            provider
+                .sample(&ctx, &mut out)
+                .expect("the provider samples");
+            written.push(
+                out.entries()
+                    .iter()
+                    .map(|(i, v, f)| (SERIES.get(*i).copied().unwrap_or("?"), *v, *f))
+                    .filter(|(name, _, _)| *name != "frame.capture.cpu")
+                    .collect(),
+            );
+            tick += 1;
+        }
+        match (schedule.get(tick), stream_rows.get(next)) {
+            (Some(_), Some(r)) => {
+                next += 1;
+                give(buf, r)
+            }
+            _ => 0,
+        }
+    });
+    assert_eq!(written.len(), schedule.len(), "every tick sampled");
+    written
+}
+
+/// `frame.fps` of each tick: `Some(value)`, or `None` for no value (then flagged STALE).
+fn fps_of(written: &[Written]) -> Vec<Option<f64>> {
+    written
+        .iter()
+        .map(|w| {
+            let (_, v, flags) = w
+                .iter()
+                .find(|(name, _, _)| *name == "frame.fps")
+                .copied()
+                .expect("frame.fps written in every tick of a running capture");
+            assert_eq!(
+                flags,
+                if v.is_some() {
+                    SampleFlags::NONE
+                } else {
+                    SampleFlags::STALE
+                },
+                "{w:?}"
+            );
+            v
+        })
+        .collect()
+}
+
+/// About 60 fps (the synthetic stream's intervals are jittered by ±20 % with 1 % stutters).
+fn sixty(v: Option<f64>) -> bool {
+    v.is_some_and(|f| (50.0..=70.0).contains(&f))
+}
+
+/// FPS-GAP, BC-2733: PresentMon's redirected output arrives in bursts (sensors.md §8: 0-112 rows per second at a
+/// steady 60 fps). A tick that falls between two bursts reads no row although the game presented about 60 frames
+/// in that second; the next tick reads about two seconds of rows. That second has no value, never 0
+/// (0.1.760: five single 0 s in 13 min of a game at a 60 fps cap). Failed before the fix: `Some(0.0)`.
+#[test]
+fn a_tick_between_two_output_bursts_of_a_steady_game_writes_no_zero_rate() {
+    let fps = fps_of(&ticks(&[rows(60), EMPTY, rows(120), rows(60)]));
+    assert!(sixty(fps[0]) && sixty(fps[2]) && sixty(fps[3]), "{fps:?}");
+    assert_eq!(fps[1], None, "{fps:?}");
+}
+
+/// A real stall of 2 s (or a capture whose output stops): the first empty tick is held, the second one reads 0.
+#[test]
+fn a_two_second_stall_reads_no_value_then_zero() {
+    let fps = fps_of(&ticks(&[rows(60), EMPTY, EMPTY, rows(60)]));
+    assert_eq!(fps[1..3], [None, Some(0.0)], "{fps:?}");
+    assert!(sixty(fps[3]), "{fps:?}");
+}
+
+/// The game exits (the export's 09:44:02-04): no value, then 0 for every further empty tick.
+#[test]
+fn a_game_that_stops_presenting_reads_no_value_then_zero() {
+    let fps = fps_of(&ticks(&[rows(60), rows(60), EMPTY, EMPTY, EMPTY, EMPTY]));
+    assert_eq!(fps[2..], [None, Some(0.0), Some(0.0), Some(0.0)], "{fps:?}");
+}
+
+/// The start-up allowance is bounded: a child whose PresentMon writes no row reads no value for
+/// `START_HOLD_TICKS` ticks, then 0; first frames within the allowance read their rate.
+#[test]
+fn the_start_up_allowance_is_bounded_then_reads_zero() {
+    let never = fps_of(&ticks(&[EMPTY; 6]));
+    let hold = START_HOLD_TICKS as usize;
+    assert!(never[..hold].iter().all(Option::is_none), "{never:?}");
+    assert!(never[hold..].iter().all(|v| *v == Some(0.0)), "{never:?}");
+    let late = fps_of(&ticks(&[EMPTY, EMPTY, rows(60), rows(60)]));
+    assert_eq!(late[..2], [None, None], "{late:?}");
+    assert!(sixty(late[2]) && sixty(late[3]), "{late:?}");
+}
+
+/// A restart mid-capture (the child ended and a new one started for the same target) gets the start-up
+/// allowance again, not the one-tick hold of the child before it.
+#[test]
+fn a_restart_mid_capture_gets_the_start_up_allowance_again() {
+    let mut schedule = vec![rows(60), rows(60), RESTART];
+    schedule.extend([EMPTY; 4]);
+    let fps = fps_of(&ticks(&schedule));
+    let hold = START_HOLD_TICKS as usize;
+    assert!(fps[2..2 + hold].iter().all(Option::is_none), "{fps:?}");
+    assert!(fps[2 + hold..].iter().all(|v| *v == Some(0.0)), "{fps:?}");
+}
+
+/// A held tick writes no other frame value: only the target's PID, the rejected rows and `frame.fps` without a
+/// value (flagged STALE).
+#[test]
+fn a_held_tick_invents_no_frame_value() {
+    let written = ticks(&[rows(60), EMPTY]);
+    let held: Vec<_> = written[1].iter().map(|(name, v, _)| (*name, *v)).collect();
+    assert_eq!(
+        held,
+        [
+            ("frame.pid", Some(4242.0)),
+            ("frame.capture.rejected", Some(0.0)),
+            ("frame.fps", None),
+        ],
+        "{:?}",
+        written[1]
+    );
+    assert!(
+        written[0].len() > held.len(),
+        "the tick with frames writes their values: {:?}",
+        written[0]
+    );
 }

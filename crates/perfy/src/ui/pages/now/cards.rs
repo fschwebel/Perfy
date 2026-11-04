@@ -309,6 +309,8 @@ pub fn absence_reason(model: &Model, source: &str) -> String {
                 },
             }
         }
+        // DEC-166: a safety stop is one weak "off" line; Now's off notice says why and how to turn it back on.
+        Some(st) if crate::ui::tone::safety_stop(st) => crate::ui::off::short_state(source),
         // PA-07: the source by its display name, as in the Ok case.
         Some(st) => format!(
             "{}: {}",
@@ -323,6 +325,31 @@ pub fn absence_reason(model: &Model, source: &str) -> String {
 /// (PA-02: they read "source error" in the error colour). The list is the tone's ([`crate::ui::tone`], BC-480).
 pub fn expected_absence(model: &Model, source: &str) -> bool {
     crate::ui::tone::expected_absence(model, source)
+}
+
+/// Whether the row of `info` is left to its card's absence line (PA-02, generalised by DEC-166, BC-2750): it has
+/// no recent value and its source is absent for an expected reason, or is off or faulty while its card has a line
+/// for that source ([`EXPECTED`]), which says why once instead of a "source error" on every row. A source in a
+/// passing state keeps its rows (values carried as estimated).
+pub fn left_to_line(model: &Model, info: &SeriesInfo) -> bool {
+    use crate::ui::tone::Standing;
+    if model.recently_valid(info.id) {
+        return false;
+    }
+    let source = info.desc.key.source.as_str();
+    if expected_absence(model, source) {
+        return true;
+    }
+    let lined = EXPECTED
+        .iter()
+        .any(|e| e.domain == info.domain && e.source == source);
+    lined
+        && model.source_status(source).is_some_and(|st| {
+            matches!(
+                crate::ui::tone::standing(st),
+                Standing::Off | Standing::Fault
+            )
+        })
 }
 
 /// A part of an expected source's line and the metric prefixes that bring it.
@@ -361,7 +388,9 @@ pub fn missing_what(model: &Model, e: &Expected) -> Option<String> {
             use crate::ui::cpu_view::{GroupKind, Vendor};
             let facts = model.cpu_facts();
             if facts.vendor() == Vendor::Intel {
-                return Some("Package and core temperatures".to_owned());
+                return Some(
+                    "Package and core temperatures, throttle reasons and power limits".to_owned(),
+                );
             }
             if facts.kind(0, 0) == GroupKind::Cores {
                 return Some("CPU temperatures".to_owned());
@@ -572,7 +601,12 @@ pub fn board_note_text(model: &Model) -> &'static str {
 
 /// The note under the board's values.
 fn board_note(ui: &mut egui::Ui, model: &Model) {
-    if !model.by_domain(Domain::Board).is_empty() {
+    // DEC-166: no note about the names of rows that are left to the card's line.
+    let shown = model
+        .series
+        .values()
+        .any(|s| s.domain == Domain::Board && !left_to_line(model, s));
+    if shown {
         ui.label(RichText::new(board_note_text(model)).weak());
     }
 }
@@ -644,6 +678,7 @@ fn board_inputs(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
                 && !is_fan(s)
                 && !model.is_unconnected(s)
                 && !model.not_collected(s)
+                && !left_to_line(model, s)
         })
         .collect();
     let (unnamed, named): (Vec<&SeriesInfo>, Vec<&SeriesInfo>) =
@@ -688,11 +723,9 @@ fn fan_table(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
     type Fan<'a> = (&'a str, Option<&'a SeriesInfo>, Option<&'a SeriesInfo>);
     let mut fans: Vec<Fan> = Vec::new();
     // BC-2000 (LC-01): a header the service collects nothing for now is not a row.
-    for info in model
-        .series
-        .values()
-        .filter(|s| s.domain == Domain::Board && is_fan(s) && !model.not_collected(s))
-    {
+    for info in model.series.values().filter(|s| {
+        s.domain == Domain::Board && is_fan(s) && !model.not_collected(s) && !left_to_line(model, s)
+    }) {
         let entity = info.desc.key.entity.as_str();
         let at = match fans.iter().position(|(e, _, _)| *e == entity) {
             Some(at) => at,
@@ -753,8 +786,12 @@ fn fan_table(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
                             response.on_hover_text(NO_FAN_DUTY_HOVER);
                         }
                         Some(info) => value_only(ui, model, profile, (info, width)),
+                        // LE-26: in its column, right-aligned as the values; it sat by the speed.
                         None => {
-                            ui.label(DASH);
+                            let column = FAN_COLUMNS.get(i + 1).copied().unwrap_or_default();
+                            widgets::live::cell(ui, width, |ui| {
+                                weak_value(ui, &format!("{}: {column}", board_label(any)), DASH)
+                            });
                         }
                     }
                 }
@@ -875,12 +912,22 @@ fn device_not_present(model: &Model, source: &str) -> bool {
             .is_some_and(|st| st.reason() == Some(ReasonCode::NotPresent))
 }
 
+/// Whether `e` brings nothing on this CPU (CP2-11 G2, G3; H2-16: Now says nothing about what the PC cannot have):
+/// on Intel the Ryzen Master SDK, AMD's (cpu-support.md §4.5), and PawnIO's DIMM temperatures, which Perfy reads
+/// through AMD chipsets only so far. Sensors & coverage keeps the reasons; an unknown vendor keeps the lines.
+fn not_for_this_cpu(intel: bool, e: &Expected) -> bool {
+    intel && (e.source == "rmsdk" || (e.domain == Domain::Memory && e.source == "pawnio"))
+}
+
 /// The expected sources of `domain` whose absence Now says in a line: they deliver nothing fresh, the capture did not
-/// just end, something is missing from them, and they are not a device the PC does not have.
+/// just end, something is missing from them, and they are not a device the PC does not have, nor a source that
+/// brings nothing on this CPU ([`not_for_this_cpu`]).
 fn absent_sources(model: &Model, domain: Domain) -> Vec<(&'static Expected, String)> {
+    let intel = model.cpu_facts().vendor() == crate::ui::cpu_view::Vendor::Intel;
     EXPECTED
         .iter()
         .filter(|e| e.domain == domain)
+        .filter(|e| !not_for_this_cpu(intel, e))
         .filter(|e| !delivers(model, domain, e.source))
         // BC-302: the line about the capture that ended says it.
         .filter(|e| !(e.source == "presentmon" && capture_ended(model).is_some()))
@@ -1058,10 +1105,7 @@ pub(super) fn domain_rows_where(
                 series
                     .into_iter()
                     .filter(|s| keep(s) && !model.is_unconnected(s))
-                    .filter(|s| {
-                        model.recently_valid(s.id)
-                            || !expected_absence(model, s.desc.key.source.as_str())
-                    })
+                    .filter(|s| !left_to_line(model, s))
                     .collect::<Vec<_>>(),
             )
         })
@@ -1769,7 +1813,7 @@ pub fn ring_names(caption: &str) -> [String; 2] {
 
 /// The 15-minute statistics of `info` in words (UIR-26): "15 min: min 52.0 %, max 74.0 %, mean 61.0 %", "Since
 /// 08:05:12: ..." while the window holds less ([`ring_span_start`], LD-03); `None` without a valid sample or for a
-/// state series (Game Mode, vsync, ...), whose codes have no range.
+/// state series (Game Mode, vsync, ...) or a process id, which have no range.
 pub fn ring_text(model: &Model, profile: &FormatProfile, info: &SeriesInfo) -> Option<String> {
     let stats = model.ring_stats(info.id)?;
     stats_text(&ring_span_start(model, profile), profile, info, &stats)
@@ -1782,7 +1826,7 @@ pub fn stats_text(
     info: &SeriesInfo,
     stats: &RingStats,
 ) -> Option<String> {
-    if crate::ui::format::state_text(info.metric(), stats.min).is_some() {
+    if !crate::ui::format::has_range(info.metric(), stats.min) {
         return None;
     }
     let q = |v: f64| profile.quantity(info.desc.unit, info.metric(), v);
@@ -1809,9 +1853,10 @@ fn ring_cells(
         .iter()
         .zip([stats.map(|s| s.min), stats.map(|s| s.max)])
     {
-        // A state's code (P2, a mask of clock reasons) has no minimum or maximum (as in [`stats_text`]).
+        // A state's code (P2, a mask of clock reasons) and a process id (LV-09) have no minimum or maximum (as in
+        // [`stats_text`]).
         let text = v
-            .filter(|v| crate::ui::format::state_text(info.metric(), *v).is_none())
+            .filter(|v| crate::ui::format::has_range(info.metric(), *v))
             .map_or_else(
                 || "\u{2013}".to_owned(),
                 |v| profile.quantity(info.desc.unit, info.metric(), v),
@@ -2612,7 +2657,9 @@ pub fn process_count_at(model: &Model, tick: perfy_model::time::Timestamp) -> Op
     })
 }
 
-/// The shown rows in two side-by-side tables (ranks 1-4 and 5-8) when the card is wide enough, else one.
+/// The shown rows in two side-by-side tables (ranks 1-4 and 5-8) when both tables and a gap of [`TABLES_GAP`] fit
+/// the card's width, measured from their columns (LE-07: a fixed check, more than 700 points, let them touch at a
+/// 1000-point window, "I/OImage"), else one.
 fn process_table(
     ui: &mut egui::Ui,
     model: &Model,
@@ -2623,16 +2670,18 @@ fn process_table(
     let rows = ranked(top);
     let shown: Vec<(usize, &ProcessRow)> =
         rows.iter().take(TOP_ROWS).copied().enumerate().collect();
-    if ui.available_width() > 700.0 && shown.len() > 1 {
+    let widths = ProcessWidths::of(ui, profile);
+    let gap = ui.spacing().item_spacing.x;
+    if shown.len() > 1 && ui.available_width() >= 2.0 * widths.table() + TABLES_GAP + gap {
         let (left, right) = shown.split_at(shown.len().div_ceil(2));
         ui.columns(2, |cols| {
             if let [a, b] = cols {
-                process_grid(a, "now-processes-1", profile, top, logical, left);
-                process_grid(b, "now-processes-2", profile, top, logical, right);
+                process_grid(a, "now-processes-1", profile, top, logical, left, &widths);
+                process_grid(b, "now-processes-2", profile, top, logical, right, &widths);
             }
         });
     } else {
-        process_grid(ui, "now-processes", profile, top, logical, &shown);
+        process_grid(ui, "now-processes", profile, top, logical, &shown, &widths);
     }
     let other = other_count(
         rows.len(),
@@ -2658,12 +2707,83 @@ fn process_table(
 /// The characters of an image name the process table shows before it cuts the name with an ellipsis (BC-600).
 const IMAGE_CHARS: usize = 24;
 
+/// The space between the columns of a process table.
+const GRID_GAP: f32 = 12.0;
+
+/// The least space between the two process tables (LE-07).
+const TABLES_GAP: f32 = 16.0;
+
 /// The live-value widths of the process table's columns (BC-600).
 struct ProcessWidths {
     image: f32,
     cpu: f32,
     private: f32,
     io: f32,
+}
+
+impl ProcessWidths {
+    fn of(ui: &egui::Ui, profile: &FormatProfile) -> ProcessWidths {
+        ProcessWidths {
+            image: widgets::live::texts_width(ui, ["0".repeat(IMAGE_CHARS)]),
+            cpu: widgets::live::texts_width(
+                ui,
+                [with_unit(&profile.number(100.0, 1), "%"), "CPU".into()],
+            ),
+            private: widgets::live::unit_width(
+                ui,
+                profile,
+                perfy_model::units::Unit::Byte,
+                "proc.private",
+            )
+            .max(widgets::live::texts_width(ui, ["Private"])),
+            io: widgets::live::unit_width(
+                ui,
+                profile,
+                perfy_model::units::Unit::BytePerSecond,
+                "disk.io",
+            )
+            .max(widgets::live::texts_width(ui, ["I/O"])),
+        }
+    }
+
+    /// The width of one table: its four columns and the gaps between them.
+    fn table(&self) -> f32 {
+        self.image + self.cpu + self.private + self.io + 3.0 * GRID_GAP
+    }
+}
+
+/// An image name as the process table shows it in a column `width` points wide (LE-13): a hashed name shortened as
+/// on the Timeline (`timeline::image_name`, "perfy_store-e25bb0d3….exe"), and when that is still wider than the
+/// column, the longest start of the original name that fits with one "…" and its extension, measured, so that the
+/// cell never cuts it a second time ("perfy_collector-fa9d65d2…...…" had two ellipses). Other names are left to the
+/// cell's single ellipsis.
+fn process_image_name(ui: &egui::Ui, name: &str, width: f32) -> String {
+    let short = crate::ui::pages::timeline::image_name(name);
+    if short == name || widgets::live::texts_width(ui, [&short]) <= width {
+        return short;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.chars().count() <= 4 => {
+            (stem, format!(".{ext}"))
+        }
+        _ => (name, String::new()),
+    };
+    let chars: Vec<char> = stem.chars().collect();
+    let cut = |keep: usize| {
+        let start: String = chars.iter().take(keep).collect();
+        format!("{start}\u{2026}{ext}")
+    };
+    // The longest start that fits: the width grows with the characters kept.
+    let (mut fits, mut wide) = (0usize, chars.len());
+    while fits + 1 < wide {
+        let keep = fits + (wide - fits) / 2;
+        if widgets::live::texts_width(ui, [cut(keep)]) <= width {
+            fits = keep;
+        } else {
+            wide = keep;
+        }
+    }
+    cut(fits)
 }
 
 /// One table of process rows, each with its rank (0-based).
@@ -2674,34 +2794,14 @@ fn process_grid(
     top: &TopProcesses,
     logical: usize,
     rows: &[(usize, &ProcessRow)],
+    widths: &ProcessWidths,
 ) {
     // BC-600: the rows change every second, so every column has a fixed width: the image names are cut with an
     // ellipsis (their full name in the hover text), the values are right-aligned live-value cells.
-    let widths = ProcessWidths {
-        image: widgets::live::texts_width(ui, ["0".repeat(IMAGE_CHARS)]),
-        cpu: widgets::live::texts_width(
-            ui,
-            [with_unit(&profile.number(100.0, 1), "%"), "CPU".into()],
-        ),
-        private: widgets::live::unit_width(
-            ui,
-            profile,
-            perfy_model::units::Unit::Byte,
-            "proc.private",
-        )
-        .max(widgets::live::texts_width(ui, ["Private"])),
-        io: widgets::live::unit_width(
-            ui,
-            profile,
-            perfy_model::units::Unit::BytePerSecond,
-            "disk.io",
-        )
-        .max(widgets::live::texts_width(ui, ["I/O"])),
-    };
     egui::Grid::new(id)
         .num_columns(4)
         .striped(true)
-        .spacing([12.0, 2.0])
+        .spacing([GRID_GAP, 2.0])
         .show(ui, |ui| {
             ui.label(RichText::new("Image").strong());
             // CPU-UI-1: the headings of the live columns end at the edge of their values.
@@ -2716,8 +2816,8 @@ fn process_grid(
                 } else {
                     name
                 };
-                // PA-22 (LUI-59): a hashed image name shortened as on the Timeline, in full in the hover text.
-                let short = crate::ui::pages::timeline::image_name(&name);
+                // PA-22 (LUI-59), LE-13: a hashed image name shortened to fit the column, in full in the hover text.
+                let short = process_image_name(ui, &name, widths.image);
                 ui.allocate_ui_with_layout(
                     egui::vec2(widths.image, ui.text_style_height(&egui::TextStyle::Body)),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -2794,6 +2894,49 @@ mod interval_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LE-13: a hashed image name still wider than the column after the Timeline's shortening is cut once to fit,
+    /// keeping its extension: "perfy_collector-fa9d65d2…...…" had two ellipses. A shortened name that fits, and plain
+    /// names, are unchanged.
+    #[test]
+    fn a_long_hashed_image_name_gets_a_single_ellipsis() {
+        let ctx = egui::Context::default();
+        let mut checked = false;
+        for _ in 0..2 {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let width = widgets::live::texts_width(ui, ["0".repeat(IMAGE_CHARS)]);
+                for name in [
+                    "perfy_collector-fa9d65d2e6602fa1.exe",
+                    "x-0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "wwwwwwwwwwwwwwwwwwwwwwww-0123456789abcdef0123.exe",
+                ] {
+                    let shown = process_image_name(ui, name, width);
+                    assert_eq!(shown.matches('\u{2026}').count(), 1, "{shown}");
+                    assert!(widgets::live::texts_width(ui, [&shown]) <= width, "{shown}");
+                }
+                let cut = process_image_name(ui, "perfy_collector-fa9d65d2e6602fa1.exe", width);
+                assert!(
+                    cut.starts_with("perfy_collector-") && cut.ends_with("\u{2026}.exe"),
+                    "{cut}"
+                );
+                assert_eq!(
+                    process_image_name(ui, "perfy_store-e25bb0d3e6602fa1.exe", width),
+                    "perfy_store-e25bb0d3\u{2026}.exe"
+                );
+                for plain in [
+                    "svchost.exe",
+                    "MicrosoftEdgeUpdateBrokerService.exe",
+                    "",
+                    "PID 4",
+                ] {
+                    assert_eq!(process_image_name(ui, plain, width), plain);
+                }
+                checked = true;
+            });
+            output.drop_without_applying_deltas();
+        }
+        assert!(checked);
+    }
 
     #[test]
     fn rows_beyond_the_shown_ones_count_as_other_processes() {

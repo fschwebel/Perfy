@@ -5,9 +5,10 @@
 //!
 //! - Gating: the lane exists only on `GenuineIntel`. Family 6 models 97h, 9Ah (Alder Lake), B7h, BAh, BFh (Raptor
 //!   Lake), C5h and C6h (Arrow Lake) *(model numbers unverified)* get the seven MSRs; any other model gets the
-//!   architectural ones (0x19C, 0x1B1, 0x198) only (`ModelNotChecked`, untested). 0x19C needs CPUID.06H:EAX[0]
-//!   (digital thermal sensor), 0x1B1 CPUID.06H:EAX[6] (package thermal management); the power-limitation bits are
-//!   used only with CPUID.06H:EAX[4] (power limit notification).
+//!   architectural thermal ones only, 0x19C and 0x1B1 (`ModelNotChecked`, untested; not 0x198, whose VID field is
+//!   model-specific, N3B-F04). 0x19C needs CPUID.06H:EAX[0] (digital thermal sensor), 0x1B1 CPUID.06H:EAX[6]
+//!   (package thermal management); the power-limitation bits are used only with CPUID.06H:EAX[4] (power limit
+//!   notification). A CPU with no MSR to read (a model outside the list without either bit) has no lane device.
 //! - The IntelMSR module has no pin yet (`Module::IntelMsr`): the helper never loads it, so the lane's device stays
 //!   absent (`NotPinned`) and it makes no call. Everything below is exercised with the fake module of the tests.
 //! - No bus mutex: an MSR read has no index or data register shared with other tools (DEC-107); the calls go
@@ -16,22 +17,28 @@
 //!   core (rank order: by lowest logical processor, `perfy_win::affinity::core_first_lps`), the helper pins its
 //!   thread to the core's first logical processor, checks the processor it runs on before and after the reads,
 //!   and discards the core's values when either differs (the core's inputs are absent: SOURCE_ERROR in the
-//!   collector). The affinity is restored after the cores, on every path. A core whose reads take more than
-//!   [`SLOW_READ`] twice in a row is skipped for [`SLOW_SKIP`].
+//!   collector). The affinity the thread had before the lane's first pin is set back after the cores, on every
+//!   path; a restore that fails keeps the cycle's verified samples, is counted
+//!   ([`IntelCpu::restore_failures`], bit 7 of the devices line's mask) and is tried again after the next cycle
+//!   ([`ThreadPinning`], N3B-F02, N3F-F04). A core whose reads take more than [`SLOW_READ`] twice in a row is
+//!   skipped for [`SLOW_SKIP`].
 //! - Failure per MSR, and per core for the per-core MSRs (0x19C, 0x198): a read the module refuses (for example a
 //!   general-protection fault on an MSR the model lacks, or a transient error) leaves that value absent; after
 //!   [`FAIL_LIMIT`] failed reads in a row the MSR (on that core) is held back for [`FAIL_RETRY`], then read once
-//!   again, and a read that succeeds clears it (N3B-F06). The other MSRs and cores continue (AGENTS.md §15). The
-//!   MSRs whose last read failed at the start (or a `Resume`) are named on a line after the devices line
-//!   (`msr failed=<count>:<addresses>`, [`IntelLane::failures`]). Only a fatal error (a call the helper may not
-//!   make, the call budget) ends the cycle.
+//!   again; each failed retry doubles the hold-back, up to [`FAIL_RETRY_MAX`] ([`hold_back`], N3F-F02: 8 reads in
+//!   the first hour, then one an hour), and a read that succeeds clears it (N3B-F06). A start or `Resume` arms it
+//!   again (a new [`IntelCpu`]). The other MSRs and cores continue (AGENTS.md §15). The
+//!   MSRs whose last read failed at the start (or a `Resume`) are named on the devices line itself, as a mask
+//!   after `!` (`msr=8!40`: 0x64F; [`IntelLane::evidence`]), so that the start sends no status beyond the
+//!   supervisor's burst (N3F-F01). Only a fatal error (a call the helper may not make, the call budget) ends the
+//!   cycle.
 //! - Cadence: the package and per-core status every [`MSR_PERIOD`]; 0x1A2, 0x606 and 0x610 every [`SLOW_PERIOD`]
 //!   (they change only through firmware or tuning tools), their last values sent every second.
 
 use super::pawnio_calls::{Call, IntelMsr};
 use super::pawnio_helper::{CallError, Device, Exec, Session};
 use perfy_model::board::intel_msr as msr;
-use perfy_win::affinity::Lp;
+use perfy_win::affinity::{Affinity, Lp};
 use perfy_wire::broker::{BOARD_VALUES, BoardGroup, BoardSample};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -45,45 +52,100 @@ pub const SLOW_READ: Duration = Duration::from_millis(5);
 pub const SLOW_SKIP: Duration = Duration::from_secs(60);
 /// Failed reads in a row after which an MSR (on one core, for the per-core MSRs) is held back for [`FAIL_RETRY`].
 pub const FAIL_LIMIT: u8 = 3;
-/// How long a failing MSR is held back before it is read again.
+/// How long a failing MSR is held back the first time before it is read again; each failed retry doubles it, up to
+/// [`FAIL_RETRY_MAX`] ([`hold_back`]).
 pub const FAIL_RETRY: Duration = Duration::from_secs(60);
+/// The longest hold-back of a failing MSR (N3F-F02).
+pub const FAIL_RETRY_MAX: Duration = Duration::from_secs(3600);
+/// Bit 7 of the devices line's mask: an affinity restore failed ([`IntelCpu::restore_failures`]); bits 0 to 6 are
+/// the failed MSRs ([`IntelCpu::problems`]).
+pub const RESTORE_FAILED: u8 = 0x80;
 
-/// Pins the reading thread to one logical processor at a time (production: [`ThreadPinning`]; tests: a fake that
-/// moves the fake module's "current processor").
+/// Pins the reading thread to one logical processor at a time (production: [`ThreadPinning`] over
+/// [`Win32Affinity`]; tests: a fake that moves the fake module's "current processor").
 pub trait Pinning {
     /// Pins the calling thread to `lp`.
     fn pin(&mut self, lp: Lp) -> Result<(), String>;
     /// The logical processor the calling thread runs on now.
     fn current(&mut self) -> Option<Lp>;
-    /// Restores the affinity the thread had before the first pin since the last restore.
+    /// Sets back the affinity the thread had before the lane's first pin, when a pin was made since the last
+    /// restore that succeeded; after a failed restore the next one tries again (N3B-F02).
     fn restore(&mut self) -> Result<(), String>;
 }
 
-/// The production pinning: the helper's own thread, through `perfy_win::affinity`.
-#[derive(Debug, Default)]
-pub struct ThreadPinning {
-    saved: Option<perfy_win::affinity::Affinity>,
+/// The thread-affinity calls of [`ThreadPinning`] (production: [`Win32Affinity`]; tests: a fake thread).
+pub trait AffinityOs {
+    /// Pins the calling thread to `lp`; returns the affinity it had before.
+    fn pin(&mut self, lp: Lp) -> Result<Affinity, String>;
+    /// Sets the calling thread's affinity.
+    fn set(&mut self, to: Affinity) -> Result<(), String>;
+    /// The logical processor the calling thread runs on now.
+    fn current(&mut self) -> Option<Lp>;
 }
 
-impl Pinning for ThreadPinning {
-    fn pin(&mut self, lp: Lp) -> Result<(), String> {
-        let previous = perfy_win::affinity::pin_thread(lp).map_err(|e| e.to_string())?;
-        if self.saved.is_none() {
-            self.saved = Some(previous);
-        }
-        Ok(())
+/// The production calls: the helper's own thread, through `perfy_win::affinity`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Win32Affinity;
+
+impl AffinityOs for Win32Affinity {
+    fn pin(&mut self, lp: Lp) -> Result<Affinity, String> {
+        perfy_win::affinity::pin_thread(lp).map_err(|e| e.to_string())
+    }
+
+    fn set(&mut self, to: Affinity) -> Result<(), String> {
+        perfy_win::affinity::set_thread_affinity(to)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     fn current(&mut self) -> Option<Lp> {
         perfy_win::affinity::current_processor()
     }
+}
+
+/// The lane's pinning (N3B-F02): the affinity the thread had before the lane's first pin is kept for the lane's
+/// life (`original`, taken once and never replaced, so a later pin never saves a one-processor affinity in its
+/// place), and a restore after a pin sets it back. A restore that fails keeps both fields, so the next restore tries
+/// again. On Windows 11 with more than 64 logical processors a pin confines the thread to one processor group, and
+/// the restore returns it to that group's earlier mask, not to a multi-group default *(inferred, unverified)*.
+#[derive(Debug, Default)]
+pub struct ThreadPinning<O: AffinityOs> {
+    os: O,
+    original: Option<Affinity>,
+    /// A pin was made since the last restore that succeeded.
+    pinned: bool,
+}
+
+impl<O: AffinityOs> ThreadPinning<O> {
+    pub fn new(os: O) -> ThreadPinning<O> {
+        ThreadPinning {
+            os,
+            original: None,
+            pinned: false,
+        }
+    }
+}
+
+impl<O: AffinityOs> Pinning for ThreadPinning<O> {
+    fn pin(&mut self, lp: Lp) -> Result<(), String> {
+        let previous = self.os.pin(lp)?;
+        self.original.get_or_insert(previous);
+        self.pinned = true;
+        Ok(())
+    }
+
+    fn current(&mut self) -> Option<Lp> {
+        self.os.current()
+    }
 
     fn restore(&mut self) -> Result<(), String> {
-        match self.saved.take() {
-            Some(a) => perfy_win::affinity::set_thread_affinity(a)
-                .map(|_| ())
-                .map_err(|e| e.to_string()),
-            None => Ok(()),
+        match self.original {
+            Some(original) if self.pinned => {
+                self.os.set(original)?;
+                self.pinned = false;
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -122,16 +184,16 @@ pub fn model_listed(family: u32, model: u32) -> bool {
     family == 6 && matches!(model, 0x97 | 0x9A | 0xB7 | 0xBA | 0xBF | 0xC5 | 0xC6)
 }
 
-/// The MSRs read on a CPU: a listed model gets the seven, any other the architectural ones; 0x19C and 0x1B1 each
-/// behind its CPUID bit.
+/// The MSRs read on a CPU: 0x19C and 0x1B1, each behind its CPUID bit, and on a listed model the five others
+/// (N3B-F04: the VID field of 0x198 is model-specific, so an unlisted model does not read it).
 pub fn msrs_for(listed: bool, f: ThermalFeatures) -> Vec<IntelMsr> {
     IntelMsr::ALL
         .into_iter()
         .filter(|m| match m {
             IntelMsr::ThermStatus => f.dts,
             IntelMsr::PackageThermStatus => f.ptm,
-            IntelMsr::PerfStatus => true,
-            IntelMsr::TemperatureTarget
+            IntelMsr::PerfStatus
+            | IntelMsr::TemperatureTarget
             | IntelMsr::RaplPowerUnit
             | IntelMsr::PkgPowerLimit
             | IntelMsr::PerfLimitReasons => listed,
@@ -173,11 +235,22 @@ fn per_core(m: IntelMsr) -> bool {
 pub struct Failing {
     /// Failed reads in a row.
     pub failures: u8,
+    /// Hold-backs so far; the next one lasts [`hold_back`] of it (N3F-F02).
+    pub holds: u8,
     /// Not read before this time: set after [`FAIL_LIMIT`] failed reads in a row, and after each failed read
     /// once held back.
     pub until: Option<Instant>,
     /// The module's error of the last failed read.
     pub error: String,
+}
+
+/// The hold-back of a failing MSR after `holds` earlier ones: [`FAIL_RETRY`], doubled for each earlier hold-back, at
+/// most [`FAIL_RETRY_MAX`] (60 s, 120 s, 240 s, 480 s, 960 s, 1920 s, then 3600 s; N3F-F02).
+pub fn hold_back(holds: u8) -> Duration {
+    let factor = 1u32
+        .checked_shl(u32::from(holds.min(6)))
+        .unwrap_or(u32::MAX);
+    FAIL_RETRY.saturating_mul(factor).min(FAIL_RETRY_MAX)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -203,6 +276,8 @@ pub struct IntelCpu {
     pub discarded: u64,
     /// Times a core was put on hold for [`SLOW_SKIP`].
     pub held_back: u64,
+    /// Cycles whose affinity restore failed (N3B-F02): their samples were kept, and the next cycle restored again.
+    pub restore_failures: u64,
     slow: Vec<Slow>,
     last_slow: Option<Instant>,
     target: Option<msr::TemperatureTarget>,
@@ -224,6 +299,7 @@ impl IntelCpu {
             failing: BTreeMap::new(),
             discarded: 0,
             held_back: 0,
+            restore_failures: 0,
             last_slow: None,
             target: None,
             unit: None,
@@ -250,20 +326,23 @@ impl IntelCpu {
                 .is_none_or(|f| f.until.is_none_or(|u| now >= u))
     }
 
-    /// A failed read at `now`: held back for [`FAIL_RETRY`] from the [`FAIL_LIMIT`]-th failure in a row.
+    /// A failed read at `now`: from the [`FAIL_LIMIT`]-th failure in a row the MSR is held back, for
+    /// [`FAIL_RETRY`] first and twice as long after each failed retry, up to [`FAIL_RETRY_MAX`] (N3F-F02).
     fn failed(&mut self, m: IntelMsr, rank: usize, error: String, now: Instant) {
         let f = self
             .failing
             .entry(IntelCpu::key(m, rank))
             .or_insert(Failing {
                 failures: 0,
+                holds: 0,
                 until: None,
                 error: String::new(),
             });
         f.failures = f.failures.saturating_add(1);
         f.error = error;
         if f.failures >= FAIL_LIMIT {
-            f.until = now.checked_add(FAIL_RETRY);
+            f.until = now.checked_add(hold_back(f.holds));
+            f.holds = f.holds.saturating_add(1);
         }
     }
 
@@ -278,6 +357,25 @@ impl IntelCpu {
         v.sort_by_key(|m| m.address());
         v.dedup();
         v
+    }
+
+    /// The lane's problems as the mask of the devices line (N3F-F01): bit `i` is set when the last read of
+    /// `perfy_model::board::intel_msr::ADDRESSES[i]` failed on any core, so bit 0 is 0x198, then 0x19C, 0x1A2,
+    /// 0x1B1, 0x606, 0x610, and bit 6 is 0x64F; bit 7 when an affinity restore failed (N3B-F02, N3F-F04).
+    fn problems(&self) -> u8 {
+        let msrs = self.failed_msrs().iter().fold(0, |mask, m| {
+            msr::ADDRESSES
+                .iter()
+                .position(|a| *a == m.address())
+                .and_then(|i| u32::try_from(i).ok())
+                .and_then(|i| 1u8.checked_shl(i))
+                .map_or(mask, |bit| mask | bit)
+        });
+        if self.restore_failures > 0 {
+            msrs | RESTORE_FAILED
+        } else {
+            msrs
+        }
     }
 
     /// The most calls one cycle makes: three slow MSRs, two package MSRs, two per core.
@@ -308,43 +406,48 @@ impl IntelLane {
         }
     }
 
-    /// Detection (at the start and on `Resume`): no call; the first cycle finds which MSRs answer.
+    /// Detection (at the start and on `Resume`): no call; the first cycle finds which MSRs answer. A CPU with no
+    /// MSR to read (a model outside the list whose CPUID leaf 6 reports neither thermal sensor) has no device, so
+    /// the lane never pins the thread nor sends a package group without values (N3B-F04).
     pub fn detect(&mut self) {
         self.device = if !self.loaded {
             Device::Absent("NotPinned: the IntelMSR module has no pin and is not loaded".to_owned())
         } else if self.config.cores.is_empty() {
             Device::Absent("no core in the processor topology".to_owned())
         } else {
-            Device::Present(IntelCpu::new(&self.config))
+            let cpu = IntelCpu::new(&self.config);
+            if cpu.msrs.is_empty() {
+                Device::Absent(
+                    "no MSR to read: a model outside the list, and CPUID leaf 6 reports no thermal sensor"
+                        .to_owned(),
+                )
+            } else {
+                Device::Present(cpu)
+            }
         };
     }
 
-    /// The lane's part of the devices line: ` msr=<cores>` (`+<n>` cores beyond the record), `none` or `?`.
+    /// The lane's part of the devices line: ` msr=<cores>` (`+<n>` cores beyond the record), then `!` and the
+    /// problem mask in two upper-case hexadecimal digits when it is not 0 ([`IntelCpu::problems`]; `msr=8!40`:
+    /// 0x64F failed); `none` or `?` without a detected CPU. The start sends no other status for the lane, so it
+    /// stays within the supervisor's status burst (N3F-F01).
     pub fn evidence(&self) -> String {
         match &self.device {
-            Device::Present(c) if c.beyond > 0 => format!(" msr={}+{}", c.cores.len(), c.beyond),
-            Device::Present(c) => format!(" msr={}", c.cores.len()),
+            Device::Present(c) => {
+                let beyond = if c.beyond > 0 {
+                    format!("+{}", c.beyond)
+                } else {
+                    String::new()
+                };
+                let problems = match c.problems() {
+                    0 => String::new(),
+                    mask => format!("!{mask:02X}"),
+                };
+                format!(" msr={}{beyond}{problems}", c.cores.len())
+            }
             Device::Absent(_) => " msr=none".to_owned(),
             Device::Unknown => " msr=?".to_owned(),
         }
-    }
-
-    /// The line that follows the devices line when the last read of an MSR failed on any core (N3B-F06):
-    /// `msr failed=<count>:<addresses>` (hexadecimal, in address order; at most 41 characters, within a status
-    /// detail's 64, which the devices line alone nearly fills on an Intel board); `None` when nothing failed.
-    pub fn failures(&self) -> Option<String> {
-        let Device::Present(c) = &self.device else {
-            return None;
-        };
-        let failed = c.failed_msrs();
-        if failed.is_empty() {
-            return None;
-        }
-        let names: Vec<String> = failed
-            .iter()
-            .map(|m| format!("{:X}", m.address()))
-            .collect();
-        Some(format!("msr failed={}:{}", failed.len(), names.join(",")))
     }
 }
 
@@ -449,7 +552,9 @@ fn read_cores<E: Exec>(
 
 /// One cycle as one budgeted sequence: the slow MSRs when due, the package status and limit reasons, then each
 /// core on its own logical processor. The thread's affinity is restored after the sequence on every path (a fatal
-/// error included). Returns the samples of the groups this CPU has.
+/// error included). A restore that fails is counted in [`IntelCpu::restore_failures`] and keeps the cycle's
+/// samples, each verified on its processor; the next cycle restores again (N3B-F02). Returns the samples of the
+/// groups this CPU has, or the sequence's fatal error, the cycle's only error.
 pub fn read_cycle<E: Exec>(
     s: &mut Session<'_, E>,
     pin: &mut dyn Pinning,
@@ -485,14 +590,10 @@ pub fn read_cycle<E: Exec>(
         let cores = read_cores(s, pin, cpu, start, now)?;
         Ok(samples(cpu, package, reasons, &cores))
     });
-    let restored = pin.restore();
-    let samples = outcome?;
-    restored.map_err(|e| CallError {
-        code: 0,
-        detail: format!("the thread affinity was not restored: {e}"),
-        fatal: false,
-    })?;
-    Ok(samples)
+    if pin.restore().is_err() {
+        cpu.restore_failures = cpu.restore_failures.saturating_add(1);
+    }
+    outcome
 }
 
 /// The samples of one cycle.

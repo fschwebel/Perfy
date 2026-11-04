@@ -150,6 +150,7 @@ impl Wire for ProcessRow {
             saturated_threads: u32::decode(r)?,
             session: None,
             in_run: bool::decode(r)?,
+            run_render: false,
             gpu: Option::<GpuUse>::decode(r)?,
         })
     }
@@ -273,6 +274,7 @@ mod tests {
             saturated_threads: 1,
             session: None,
             in_run: false,
+            run_render: false,
             gpu: Some(GpuUse {
                 util_3d: 0.97,
                 util_compute: 0.0,

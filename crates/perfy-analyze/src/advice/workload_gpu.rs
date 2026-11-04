@@ -1,0 +1,137 @@
+//! The GPU telemetry rules that read the graphics card's own limits (#80 GPU-ADVICE): GAME.gpupower and VR.gpupower,
+//! an information item when the discrete GPU held its board power at its limit in GPU-bound gaming or VR time. A
+//! child of `workload_rules`, as `workload_cpu` is.
+//!
+//! The evidence is the GPU `power` tag (#79: board power at 0.97 × the cap the graphics driver reports, else the
+//! per-model prior), counted in the workload's label rollups: the rule reads the stored labels, whether the live
+//! classifier stored them or the relabel (DEC-153) recomputed them. The `power` and `thermal` tags are set on every
+//! scored GPU whenever their condition holds, GPU-bound or not (analytics.md §6; unlike `vram_bw`, they do not test
+//! GPU ON), and the rollups count every second that has them (N4-ANL-07): the item's share is of all the workload's
+//! time (advisor.md §6.2), not of its GPU-bound time.
+//!
+//! The item explains and does not push (the user's choice of 2026-10-16; wording W2 with the rollback sentence of
+//! W3, docs/design/review-notes/gpu-power-tag-2026-10-16.md §6): the power budget, not the heat, set the clock; the
+//! power limit is the user's setting in the vendor's software, with its costs (power draw, heat, fan noise), the
+//! likely gain (estimated, not measured) and how to undo it. It names no value to type, has no step and is
+//! information (`ok`): not counted in "To act on" nor in the side-bar badge.
+
+use super::super::rules::{GpuVendor, gpu_vendor};
+use super::*;
+
+/// GAME.gpupower and VR.gpupower: share of the workload's seconds with the GPU `power` tag [P] (as X.power's 20 % of
+/// CPU-bound time for the processor).
+pub const GPU_POWER_SHARE: f64 = 0.20;
+/// The item needs the hotspot limit (`thermal` tag) in less than this share of the `power` seconds [P]: when the
+/// heat limits as well, a higher power limit gives little, and "not by heat" would be false.
+pub const GPU_POWER_THERMAL_MAX: f64 = 0.10;
+
+/// GAME.gpupower and VR.gpupower (#80): the graphics card held its board power at its limit in at least
+/// [`GPU_POWER_SHARE`] of the workload's seconds, while the hotspot limit held in less than [`GPU_POWER_THERMAL_MAX`]
+/// of those seconds. Only with the evidence minimum met (an early signal would count in "To act on").
+pub(super) fn gpu_power(
+    ctx: &Ctx<'_>,
+    a: &Agg,
+    w: Workload,
+    met: bool,
+    out: &mut Vec<TelemetryItem>,
+) {
+    if !met {
+        return;
+    }
+    let power = a.tag_seconds(Tag::Power);
+    let share = a.share(power);
+    if share < GPU_POWER_SHARE {
+        return;
+    }
+    let thermal = a.tag_seconds(Tag::Thermal);
+    if thermal as f64 >= GPU_POWER_THERMAL_MAX * power as f64 {
+        return;
+    }
+    let rule = if w == Workload::Vr {
+        RuleKey::VrGpuPower
+    } else {
+        RuleKey::GameGpuPower
+    };
+    let activity = words::activity(w);
+    let mut item = TelemetryItem::new(
+        rule,
+        Some(w),
+        share,
+        format!(
+            "The graphics card held its board power at its limit in {} of {}, while its hotspot temperature stayed \
+             below its limit: the power budget, not the temperature, set its clock in those seconds.",
+            words::pct(share),
+            words::time_of(w, a.seconds, a.days.len())
+        ),
+    );
+    item.evidence.push(ev(
+        "label.tags",
+        format!(
+            "board power at its limit {} of {activity} time",
+            words::pct(share)
+        ),
+    ));
+    let gpu = a.share(a.dominant_seconds(kind(ResourceKind::Gpu)));
+    item.evidence.push(ev(
+        "label.role.gpu",
+        format!("GPU limited {} of {activity} time", words::pct(gpu)),
+    ));
+    item.evidence.push(ev(
+        "label.tags",
+        format!(
+            "hotspot at its limit {} of {activity} time",
+            words::pct(a.share(thermal))
+        ),
+    ));
+    let frames = if w == Workload::Vr {
+        "frames per second in VR"
+    } else {
+        "frames per second"
+    };
+    item.ceiling = Some(format!(
+        "A higher power limit lets the card hold higher clocks under load: at most about 1-3 % more {frames} \
+         (estimated from published tests of similar cards, not measured on this PC), with more power draw, heat and \
+         fan noise."
+    ));
+    // The setting's place by the vendor of the primary GPU (the window's order: discrete, then the most VRAM).
+    if gpu_vendor(ctx.inv()) == Some(GpuVendor::Amd) {
+        item.notes.push(
+            "The power limit is a setting of the card in AMD Software (Performance, Tuning); changing it is your \
+             choice, and Perfy does not change it."
+                .to_owned(),
+        );
+        item.notes.push(
+            "To undo it, return the power limit slider to its default (Reset in the same page); do so as well if \
+             the fans become too loud."
+                .to_owned(),
+        );
+    } else {
+        item.notes.push(
+            "The power limit is a setting of the card in its vendor's tuning software; changing it is your choice, \
+             and Perfy does not change it."
+                .to_owned(),
+        );
+        item.notes.push(
+            "To undo it, return the power limit to its default in the same software; do so as well if the fans \
+             become too loud."
+                .to_owned(),
+        );
+    }
+    // Decision 5 of the spec: the classifier's confidence class, not capped in GAME; VR items stay at Medium at most,
+    // as every VR item. Either way without the "inferred from other readings" sentence (N4-ANL-06): the limit is the
+    // driver's reading or the card model's prior.
+    let mut item = finish_as(
+        item,
+        ctx.severity(Some(w), ResourceKind::Gpu),
+        a.confidence(),
+        w == Workload::Vr,
+        false,
+        met,
+    );
+    item.phase = Phase::Ok;
+    out.push(item);
+}
+
+#[cfg(test)]
+#[path = "workload_gpu_tests.rs"]
+mod tests;

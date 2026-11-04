@@ -3,6 +3,7 @@
 //! usage: `adl_dump [--out <new file>]` (default: standard output). Exit code 0 also when ADL is missing or
 //! refused (the document says why); 1 on a usage or write error.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
 use perfy_gpu_amd::dump::{self, Options};

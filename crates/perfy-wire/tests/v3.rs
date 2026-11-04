@@ -2,6 +2,8 @@
 //! both directions, and earlier messages keep their bytes (a client of protocol 4 decodes a protocol 2 or 3
 //! server).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod fixtures;
 
 use perfy_model::frame::GroupId;
@@ -180,6 +182,7 @@ fn max_row(pid: u64) -> ProcessRow {
         saturated_threads: u32::MAX,
         session: None,
         in_run: true,
+        run_render: false,
         gpu: Some(GpuUse {
             util_3d: f64::MAX,
             util_compute: f64::MAX,

@@ -7,7 +7,12 @@
 //! too: every subkey with its last-write time and the raw data of the four values above (no expansion of
 //! `REG_EXPAND_SZ`). A new or vanished key, a changed value, a key that became readable or unreadable, and a
 //! last-write time that changed while the four values did not (another value of the key, such as
-//! `FailureCommand`, was written, or a subkey was created or deleted) are side effects. Measured on
+//! `FailureCommand`, was written, or a subkey was created or deleted) are side effects; a vanished key is
+//! one only for the pinned driver (BC-2512). A changed `Type` value is a side effect even between two
+//! Win32-only types: DEC-165 exempts only the type the SCM reports, which Windows changed in memory without a
+//! registry write in the case seen live (`P9RdrService_<luid>`, registry `Type` 0xE0 while the SCM reported
+//! 0xF0); an exempted registry `Type` change would matter only when its write left the last-write time
+//! unchanged (set back after the write), so it would add a blind spot and fix no case (SVC-F01). Measured on
 //! 2026-10-04, non-elevated: 849 keys, all readable, no last-write time changed in 180 s of idle.
 //!
 //! Every key is opened with `KEY_ENUMERATE_SUB_KEYS` or `KEY_QUERY_VALUE` only; nothing is ever written.
@@ -389,5 +394,25 @@ mod tests {
         after[0].name = "a".to_owned();
         let same = diff(&before, &after, "B");
         assert!(same.side_effects.is_empty() && same.foreign_changes.is_empty());
+    }
+
+    /// DEC-165, SVC-F01: a registry `Type` change between two Win32-only types (a per-user service instance,
+    /// 0xE0 to 0xF0) stays a side effect, also with an unchanged last-write time; only the SCM's reported type
+    /// is exempted.
+    #[test]
+    fn a_win32_only_type_value_change_is_a_side_effect() {
+        let mut user = key("P9RdrService_b2af4");
+        user.values[2] = dword(0xE0);
+        let before = vec![user];
+        let mut after = before.clone();
+        after[0].values[2] = dword(0xF0);
+        let d = diff(&before, &after, "PinnedDrv");
+        assert_eq!(
+            (d.side_effects, d.foreign_changes),
+            (
+                vec!["service key P9RdrService_b2af4 changed its Type".to_owned()],
+                Vec::new()
+            )
+        );
     }
 }

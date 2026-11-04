@@ -8,7 +8,10 @@ ADLX manual power tuning (read only) with a per-model prior as fallback (option 
 
 Status: GP-01, GP-04 and GP-06 fixed by #79 (2026-10-19: the agent's measured limits, the per-model priors,
 BC-2515); GP-02 and GP-03 closed by the design text (nothing is learned; RDNA 4 offers no throttle status); GP-05
-needed no change; GP-07 accepted (per-second rule kept, nothing learned from maxima; see GP-07).
+needed no change; GP-07 accepted (per-second rule kept, nothing learned from maxima; see GP-07). The advice item of
+section 6 is built as `GAME.gpupower` and `VR.gpupower` (#80, 2026-11-01): wording W2 with the rollback sentence of
+W3, information only, the classifier's confidence without the Medium cap in GAME (advisor.md §6.2), and no
+`words.rs` exception (none is needed).
 
 As of: 2026-10-16 (data window 2026-10-10T00:00:00Z to 2026-10-16T10:50Z; code at commit fd5b76cc)
 

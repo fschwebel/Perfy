@@ -2,7 +2,7 @@
 //! of an all-core compile, an idle minute (goldens in `tests/golden/`).
 
 use super::*;
-use crate::analytics::tests::{Harness, T0, second};
+use crate::analytics::tests::{Harness, T0, at_power_limit, second};
 use std::path::Path;
 
 const SECONDS: i64 = 240;
@@ -190,7 +190,7 @@ fn a_tag_difference_is_noted_with_the_stored_tags() {
 #[test]
 fn a_difference_names_an_older_classifier_version_instead_of_history() {
     let current = perfy_analyze::record::CLASSIFIER_VERSION;
-    let older = difference_cause(Some(current - 1));
+    let older = difference_cause(Some(current - 1), &[]);
     assert!(
         older.contains(&format!(
             "labelled by an older version of Perfy's classifier (version {})",
@@ -199,15 +199,50 @@ fn a_difference_names_an_older_classifier_version_instead_of_history() {
             && !older.contains("history"),
         "{older}"
     );
-    let newer = difference_cause(Some(current + 1));
+    let newer = difference_cause(Some(current + 1), &[]);
     assert!(newer.contains("a newer version"), "{newer}");
     for same in [Some(current), None] {
         assert!(
-            difference_cause(same).contains("the stored record had more history"),
+            difference_cause(same, &[]).contains("the stored record had more history"),
             "{same:?}"
         );
     }
     assert!(!older.contains("  "), "one sentence: {older}");
+    let missing = difference_cause(Some(current), &[Tag::Power, Tag::VramBw]);
+    assert!(
+        missing.contains("lacks power, vram_bw, from the GPU readings of Perfy's agent")
+            && !missing.contains("history"),
+        "{missing}"
+    );
+    assert_eq!(
+        missing_agent_tags(
+            Tags::from_bits(1 << (Tag::Stutter as u8)),
+            Tags::from_bits((1 << (Tag::Power as u8)) | (1 << (Tag::Stutter as u8)))
+        ),
+        [Tag::Power]
+    );
+}
+
+/// Regression (LE-02, BC-2681): a game stored while the agent's GPU series were not bound (the store kept their
+/// values, the online classifier could not read them, as on 0.1.448): the explanation finds the GPU `power` tag
+/// that the stored record lacks, and the note names the missing readings instead of more history.
+#[test]
+fn a_missing_agent_tag_is_put_down_to_the_missing_readings() {
+    let mut h = Harness::late("timeline-explain-agent", &["adlx", "adl"]);
+    h.store_late_unbound();
+    for t in 0..120 {
+        h.feed(&at_power_limit(t));
+    }
+    h.stop();
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let text = render_explain(&view, at(100), &perfy_analyze::ClassifierConfig::default())
+        .expect("explain");
+    assert!(
+        text.contains(
+            "(differs: the stored record lacks power, from the GPU readings of Perfy's agent"
+        ) && !text.contains("more history"),
+        "{text}"
+    );
 }
 
 #[test]

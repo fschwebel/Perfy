@@ -8,7 +8,7 @@
 use crate::json::{Json, hex32, obj};
 use crate::redact::redact_sid;
 use perfy_win::{
-    Error, cpu, d3dkmt, emi, net, nt, pci, pdh, power, process, smbios, storage, wlan,
+    Error, battery, cpu, d3dkmt, emi, net, nt, pci, pdh, power, process, smbios, storage, wlan,
 };
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -198,8 +198,21 @@ pub fn os_version(phase: Phase) -> ProbeResult {
         p.fact("minor", v.minor);
         p.fact("build", v.build);
         p.fact("layout_allowed", nt::layout_allowed(v.build));
+        p.fact("layout_check", layout_check_fact(nt::check_own_layout()));
         Ok(())
     })
+}
+
+/// The `layout_check` fact (PG-02): whether the hand-written class-5 layout reads a snapshot of this build by the
+/// facts every build holds (`nt::check_own_layout`), on any build, so a tester on a build outside the allow-list
+/// (`layout_allowed` false) reports whether the process source could read it: `passed`, the stable name of the first
+/// check that failed, or why the snapshot was not read. Its failure is a fact, never the probe's error.
+fn layout_check_fact(check: Result<nt::LayoutCheck, Error>) -> String {
+    match check {
+        Ok(nt::LayoutCheck::Passed { .. }) => "passed".to_owned(),
+        Ok(nt::LayoutCheck::Failed(item)) => format!("failed: {}", item.name()),
+        Err(e) => format!("not read: {e}"),
+    }
 }
 
 pub fn token(phase: Phase) -> ProbeResult {
@@ -775,6 +788,8 @@ pub fn d3dkmt(phase: Phase) -> Vec<ProbeResult> {
                 Ok(flags) => list.push(obj([
                     ("index", i.into()),
                     ("type_flags", hex32(flags)),
+                    ("type_bits", d3dkmt::adapter_type::names(flags).into()),
+                    ("class", d3dkmt::classify(flags).name().into()),
                     ("hardware_render", d3dkmt::is_hardware_render(flags).into()),
                     ("sources", a.sources.into()),
                 ])),
@@ -1380,6 +1395,102 @@ pub fn power_mode(phase: Phase) -> ProbeResult {
     })
 }
 
+/// The power source, the battery state and the power capabilities from the power manager, and each battery
+/// interface's static information (LAP-07): the first evidence from a laptop and from the service account. Battery
+/// names, makers, serial numbers, unique IDs and manufacture dates are never read.
+pub fn power_and_battery(phase: Phase) -> Vec<ProbeResult> {
+    vec![
+        run("power.system_status", phase, |p| {
+            let s = p.time(power::system_status)?;
+            p.fact("ac_line", s.ac_line);
+            p.fact("battery_flag", s.battery_flag);
+            p.fact("life_percent", s.life_percent);
+            p.fact("saver", s.saver);
+            p.fact("ac", s.ac());
+            p.fact("no_system_battery", s.no_system_battery());
+            Ok(())
+        }),
+        run("power.battery_state", phase, |p| {
+            let s = p.time(battery::battery_state)?;
+            p.fact("ac_on_line", s.ac_on_line);
+            p.fact("present", s.present);
+            p.fact("charging", s.charging);
+            p.fact("discharging", s.discharging);
+            p.fact("remaining_mwh", s.remaining_mwh());
+            p.fact("max_mwh", s.max_mwh());
+            p.fact("rate_mw", s.rate_mw());
+            p.fact("estimated_s", s.estimated_s());
+            Ok(())
+        }),
+        run("power.capabilities", phase, |p| {
+            let c = p.time(battery::capabilities)?;
+            p.fact("lid", c.lid);
+            p.fact("s3", c.s3);
+            p.fact("modern_standby", c.modern_standby);
+            p.fact("batteries_present", c.batteries_present);
+            p.fact("short_term", c.short_term);
+            p.fact("ups_present", c.ups_present);
+            Ok(())
+        }),
+        run("battery.interfaces", phase, |p| {
+            let paths = p.time(battery::interface_paths)?;
+            p.fact("count", paths.len());
+            let mut list = Vec::new();
+            for (i, path) in paths.iter().enumerate() {
+                let item = match p.time(|| battery::Battery::open(path)) {
+                    Err(e) => {
+                        let ej = p.item_error(&e);
+                        obj([("index", i.into()), ("opened", false.into()), ("error", ej)])
+                    }
+                    Ok(None) => obj([
+                        ("index", i.into()),
+                        ("opened", true.into()),
+                        ("tag", false.into()),
+                    ]),
+                    Ok(Some(b)) => match p.time(|| b.information()) {
+                        Err(e) => {
+                            let ej = p.item_error(&e);
+                            obj([
+                                ("index", i.into()),
+                                ("opened", true.into()),
+                                ("tag", true.into()),
+                                ("error", ej),
+                            ])
+                        }
+                        Ok(info) => battery_json(i, &info),
+                    },
+                };
+                list.push(item);
+            }
+            p.fact("batteries", Json::Arr(list));
+            Ok(())
+        }),
+    ]
+}
+
+/// One battery's static information, without its strings.
+fn battery_json(index: usize, info: &battery::Info) -> Json {
+    let kind = match (info.system(), info.short_term()) {
+        (_, true) => "ups",
+        (true, false) => "system",
+        (false, false) => "other",
+    };
+    let units = if info.relative() { "relative" } else { "mWh" };
+    obj([
+        ("index", index.into()),
+        ("opened", true.into()),
+        ("tag", true.into()),
+        ("capabilities", hex32(info.capabilities)),
+        ("kind", kind.into()),
+        ("units", units.into()),
+        ("rechargeable", info.rechargeable().into()),
+        ("chemistry", info.chemistry_text().into()),
+        ("design", info.designed_capacity().into()),
+        ("full", info.full_capacity().into()),
+        ("cycles", info.cycle_count().into()),
+    ])
+}
+
 /// Applies the collector's mitigation set to this process, one result per policy.
 pub fn apply_mitigations() -> Vec<ProbeResult> {
     process::COLLECTOR_MITIGATIONS
@@ -1419,6 +1530,7 @@ pub fn all_sources(phase: Phase, interval: Duration, provider_free: bool) -> Vec
     out.push(smbios(phase));
     out.push(pci_links(phase));
     out.push(power_mode(phase));
+    out.extend(power_and_battery(phase));
     out
 }
 
@@ -1472,6 +1584,38 @@ mod tests {
         let text = crate::json::to_string(&r.to_json(), &crate::redact::Redactor::new(&[]));
         assert!(text.contains("\"code\": \"0xC0000022\""), "{text}");
         assert!(text.contains("\"phase\": \"mitigated\""));
+    }
+
+    /// PG-02: the `layout_check` fact names the outcome of the layout self-check: `passed`, the first check that
+    /// failed by its stable name, or why no snapshot was read.
+    #[test]
+    fn the_layout_check_fact_names_the_outcome() {
+        assert_eq!(
+            layout_check_fact(Ok(nt::LayoutCheck::Passed { processes: 200 })),
+            "passed"
+        );
+        assert_eq!(
+            layout_check_fact(Ok(nt::LayoutCheck::Failed(nt::LayoutItem::ThreadsOwned))),
+            "failed: threads-owned"
+        );
+        let refused = layout_check_fact(Err(Error::win32("NtQuerySystemInformation", 5)));
+        assert!(refused.starts_with("not read: "), "{refused}");
+    }
+
+    /// PG-02: on this build (in the allow-list) the probe's `os.version` result says the layout check passed, beside
+    /// `layout_allowed`.
+    #[test]
+    fn os_the_layout_check_fact_passes_on_this_build() {
+        let r = os_version(Phase::Baseline);
+        assert!(r.ok, "{:?}", r.error);
+        let fact = |k: &str| {
+            r.facts
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(fact("layout_allowed"), Some(Json::Bool(true)));
+        assert_eq!(fact("layout_check"), Some(Json::Str("passed".to_owned())));
     }
 
     #[test]

@@ -22,9 +22,9 @@ fn describe(plan: &Plan) -> String {
     for ((blob, version), n) in &plan.blobs {
         let v = version.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
         let state = match version {
-            Some(v) if *v == blob.current() => "current",
+            Some(v) if (blob.current()..=blob.newest()).contains(v) => "current",
             // The migration stops at such a row (a later build wrote it): not work it would do.
-            Some(v) if *v > blob.current() => "newer than this build",
+            Some(v) if *v > blob.newest() => "newer than this build",
             _ => "to rewrite",
         };
         let _ = writeln!(out, "{blob:?} version {v}: {n} row(s), {state}");
@@ -274,7 +274,7 @@ mod tests {
             b'P',
             b'F',
             perfy_store::envelope::BlobKind::Processes as u8,
-            perfy_store::procs::BLOCK_VERSION + 1,
+            perfy_store::procs::BLOCK_RENDER_VERSION + 1,
             0,
             0,
         ];

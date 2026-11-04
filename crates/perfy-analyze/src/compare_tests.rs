@@ -151,3 +151,105 @@ fn an_empty_side_is_not_comparable_and_rendering_escapes_names() {
     );
     assert!(text.contains("No unit on B"));
 }
+
+/// A GAME (70 °C) or BUILD (88 °C) session `i` of `seconds` labelled seconds: every game and every build has the same
+/// temperature on both sides, so no change has an effect.
+fn session(i: i64, workload: Workload, seconds: u64) -> Unit {
+    let start = Timestamp::from_secs(T + i * 86_400);
+    Unit {
+        start,
+        end: Timestamp::from_micros(start.micros() + seconds as i64 * 1_000_000),
+        workload: Some(workload),
+        label: None,
+        values: vec![(
+            Metric::CpuTemp,
+            if workload == Workload::Game {
+                70.0
+            } else {
+                88.0
+            },
+        )],
+        limiters: Vec::new(),
+        seconds,
+        coverage: Some(1.0),
+        versions: vec![1],
+    }
+}
+
+/// A side of `games` sessions of `game_s` seconds and `builds` of `build_s`, with the mix by time as `compare_cmd`
+/// builds it (the units' labelled seconds per workload).
+fn sessions(name: &str, (games, game_s): (i64, u64), (builds, build_s): (i64, u64)) -> Side {
+    let mut units: Vec<Unit> = (0..games)
+        .map(|i| session(i, Workload::Game, game_s))
+        .collect();
+    units.extend((0..builds).map(|i| session(games + i, Workload::Build, build_s)));
+    let mut s = side(name, units);
+    s.mix = vec![
+        (Workload::Build, builds as u64 * build_s),
+        (Workload::Game, games as u64 * game_s),
+    ];
+    s
+}
+
+/// N4-COL-02 (BC-2682): the means weigh units, so sides whose labelled time has the same mix but whose units do not
+/// (2 games of 3 h and 10 builds of 3 min against 12 games of 30 min and the same builds: 92 % GAME by time on both,
+/// 17 % against 55 % of the units) are not comparable: their Tctl means differ by the unit population alone.
+#[test]
+fn sides_with_the_same_time_mix_and_another_unit_mix_are_not_comparable() {
+    let a = sessions("A", (2, 10_800), (10, 180));
+    let b = sessions("B", (12, 1_800), (10, 180));
+    let c = compare(&a, &b, "all sessions");
+    assert!(!c.comparable(), "{}", c.render());
+    let text = c.warnings.join("\n");
+    assert!(
+        text.contains(
+            "Workload mix differs: Gaming 17 % of the compared units on A against 55 % on B, Compiling 83 % \
+             against 45 %."
+        ) && !text.contains("of the labelled time"),
+        "{text}"
+    );
+}
+
+/// LV-07 (BC-2882): the workloads whose share differs are worded in one warning, by the window's display names, the
+/// sides named once (live audit of 0.1.798, frame `r4-cmp-01`: one "Workload mix differs: GAME is ..." per workload).
+#[test]
+fn a_mix_that_differs_in_several_workloads_is_one_warning_with_display_names() {
+    let mut a = walls("A", &[10.0, 11.0]);
+    let mut b = walls("B", &[10.0, 11.0]);
+    a.mix = vec![
+        (Workload::Game, 82),
+        (Workload::Build, 8),
+        (Workload::Other, 10),
+    ];
+    b.mix = vec![(Workload::Build, 69), (Workload::Other, 31)];
+    let c = compare(&a, &b, "x");
+    let mix: Vec<&String> = c
+        .warnings
+        .iter()
+        .filter(|w| w.starts_with("Workload mix differs"))
+        .collect();
+    assert_eq!(
+        mix,
+        [
+            "Workload mix differs: Gaming 82 % of the labelled time on A against 0 % on B, Compiling 8 % against \
+             69 %, General use 10 % against 31 %."
+        ]
+    );
+}
+
+/// N4-COL-02: the mix by time is still checked (the more cautious of the review's options, B): the same units with
+/// longer games on B (50 % against 80 % GAME by time) stay not comparable, by their time only.
+#[test]
+fn sides_with_the_same_unit_mix_and_another_time_mix_stay_not_comparable_by_their_time() {
+    let a = sessions("A", (5, 1_800), (5, 1_800));
+    let b = sessions("B", (5, 7_200), (5, 1_800));
+    let c = compare(&a, &b, "all sessions");
+    let text = c.warnings.join("\n");
+    assert!(
+        text.contains("Gaming 50 % of the labelled time on A against 80 % on B")
+            && !text.contains("of the compared units"),
+        "{text}"
+    );
+    // The same units in the same proportion and length: comparable.
+    assert!(compare(&a, &a.clone(), "all sessions").comparable());
+}

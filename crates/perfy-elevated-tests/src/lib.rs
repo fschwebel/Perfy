@@ -11,9 +11,31 @@
 //! (`.config/nextest.toml` selects them) and check how the module calls are built, with the module text
 //! compiled into the binary (no repository path is read at run time).
 //!
-//! Tests named `pawnio_*` start the staged broker's PawnIO helper on real hardware. The staged runner skips
-//! them (`Select-PerfyElevatedTestName` without `-IncludePawnio`, N3B-F01), so they run only in a PawnIO batch
-//! after its security gate.
+//! The staged runner runs the `v9_*` tests only (`Select-PerfyElevatedTestName`, an allow-list of the name's
+//! last segment, N3F-F03), and before it lists any it refuses a payload that holds the broker, `rm_probe.exe`, a
+//! PawnIO module, an MSI package or a file its step does not name (`Assert-PerfyElevatedTestPayload`,
+//! N4-DSR-B-01): a `v9_` test finds no broker, SDK probe or PawnIO module in its staging folder, however it builds
+//! the name. That refusal covers the staging folder only: a broker installed under `C:\Program Files\Perfy`, or
+//! built in a repository, stays on the machine (N4-W2P-03). Tests named `pawnio_*` start the staged broker's PawnIO
+//! helper on real hardware (N3B-F01): only a PawnIO batch selects them, with a function of its own after its
+//! security gate (none does today), and each one first checks that the staged step is in `PAWNIO_TEST_STEPS`
+//! (empty today).
+//!
+//! Which test may run in which batch is checked outside this crate, on its source, by `xtask`
+//! (`xtask/src/elevnames.rs`, DEC-169): in the gate (step `elevated test names`, which also compares this binary's
+//! `--list` with the names it found), in `cargo xtask hardening` before it hashes a release build, and in
+//! `cargo xtask stage` before it accepts a test binary as a payload. So this crate holds neither the names that only
+//! a `pawnio_` test may use nor a helper that builds them, and no check runs a staged binary. Its rules, in short: every test is named `v9_`, `user_` or
+//! `pawnio_` and is in this file (the library is the only target); only a `pawnio_` test names the broker, PawnIO,
+//! a step function of the module or the SDK probe; no code calls a test, each test name is defined once, and no test
+//! body declares an `impl` block or a macro; no test but `v9_planted_dll_next_to_a_staged_exe_is_not_loaded` uses
+//! `current_exe`, none reads the process arguments, and no literal holds a test's or the test binary's name; nothing
+//! is compiled in from another file but the module text, no `env!`, and no build script. It is a lint of the tokens
+//! and catches the listed forms only: a name split anywhere but at its separator, built from characters, reversed,
+//! or read from a file at run or compile time is not seen, and a test can still find its own binary another way (by
+//! listing the payload folder, or through its process ID). The payload refusal of the staged runner and the
+//! `PAWNIO_TEST_STEPS` check below remain the controls, and for an executable outside the staging folder the review
+//! of each `v9_` test before its batch is staged (N4-W2P-03).
 //!
 //! V9 staged-flow attack tests (SG1-05): a DLL planted next to a staged executable is not loaded; a
 //! payload swapped after hashing is refused by the bundle check of the staged module; a junction at the
@@ -396,15 +418,36 @@ mod tests {
         assert!(v.bytes().all(|b| b.is_ascii_alphanumeric()), "{v}");
     }
 
+    /// The staged steps whose batch may run the `pawnio_*` tests (N3F-F03, defence in depth behind the runner's
+    /// allow-list): none yet. The CP.2 batch step adds its own name once it exists, so no text names a step that
+    /// does not (BC-2400).
+    const PAWNIO_TEST_STEPS: [&str; 0] = [];
+
+    /// The step of this staged run: the `step: ` line of `<staging>\bundle\STAGE.txt` (`cargo xtask stage`).
+    fn staged_step() -> Option<String> {
+        let manifest = std::fs::read_to_string(staging().join("bundle").join("STAGE.txt")).ok()?;
+        manifest
+            .lines()
+            .find_map(|l| l.strip_prefix("step: "))
+            .map(|s| s.trim().to_owned())
+    }
+
     /// cpu-support.md §8.2 and §9.2 (CS-B6; compiled by every gate, run only in a staged PawnIO batch after the
-    /// CP.2 gate): the staged broker's PawnIO helper on this machine's real CPU. The `pawnio_` prefix keeps it out
-    /// of every other batch: the staged runner skips `pawnio_*` tests unless `-IncludePawnio` is given (N3B-F01).
+    /// CP.2 gate): the staged broker's PawnIO helper on this machine's real CPU. The staged runner selects the
+    /// `v9_*` tests only (N3F-F03), so only a PawnIO batch can select this one; it also refuses to start the broker
+    /// unless the staged step is one of `PAWNIO_TEST_STEPS` (N3B-F01, N3F-F03).
     /// While IntelMSR has no pin, no Intel board group is ever printed, and the devices line has an IntelMSR part
     /// only on `GenuineIntel`, where it reads `msr=none`; on `AuthenticAMD` the line is the M9 one. Needs the staged
     /// PawnIO batch layout
     /// (`payload\perfy-broker.exe` with the pinned modules in `payload\pawnio\`).
     #[test]
     fn pawnio_intel_msr_is_never_loaded_without_its_pin() {
+        let step = staged_step();
+        assert!(
+            step.as_deref()
+                .is_some_and(|s| PAWNIO_TEST_STEPS.contains(&s)),
+            "not a PawnIO batch (staged step {step:?}): the broker is not started"
+        );
         let payload = staging().join("bundle").join("payload");
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

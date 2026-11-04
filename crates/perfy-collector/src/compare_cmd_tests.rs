@@ -120,6 +120,97 @@ fn runs_before_and_after_a_change_compare_with_intervals_and_limiter_shares() {
     assert!(compare(&view, (b.1, b.0), a, &filter, ("x", "y")).is_err());
 }
 
+/// The store of LE-05: day 0 holds 15 min of general use, the F3 game (2 min) and 15 min of general use; day 1 the
+/// same with the F2 build (5 min of compiling) instead of the game.
+fn game_then_build(dir: &TestDir) -> std::path::PathBuf {
+    use fixture_common::{add, base, process, trace, traces};
+    let general = trace(900, |t| {
+        let mut i = base(t);
+        i.cpu.busy = Some(0.3);
+        i.cpu.busy_core = Some(0.3);
+        add(&mut i, [process(700, "editor.exe", 3.0)]);
+        i
+    });
+    let mut inputs = Vec::new();
+    for (day, unit) in [(0, traces::f3()), (DAY, traces::f2())] {
+        let n = unit.len() as i64;
+        inputs.extend(at(&general, day));
+        inputs.extend(at(&unit, day + 900));
+        inputs.extend(at(&general, day + 900 + n));
+    }
+    replay(dir, &write_trace(dir, &inputs))
+}
+
+/// Regression (LE-05, BC-2682): one Gaming session against one Compiling session, each in a day of mostly general
+/// use, compared over all sessions: the units' workloads differ, so the sides are not comparable. The mix of every
+/// labelled second of the windows (about 94 % and 86 % general use) found no difference of more than 20 points
+/// and called them comparable, so the rows beside it read as effects of the change.
+#[test]
+fn units_of_different_workloads_are_not_comparable_whatever_the_window_mix() {
+    let dir = TestDir::new("compare-unit-mix");
+    let view = StoreView::open(&game_then_build(&dir)).expect("view");
+    let c = compare(
+        &view,
+        (Timestamp::from_secs(T0), Timestamp::from_secs(T0 + DAY)),
+        (
+            Timestamp::from_secs(T0 + DAY),
+            Timestamp::from_secs(T0 + 2 * DAY),
+        ),
+        &Filter::default(),
+        ("A", "B"),
+    )
+    .expect("compare");
+    assert_eq!((c.a.units, c.b.units), (1, 1), "one session a side");
+    let mix: Vec<&String> = c
+        .warnings
+        .iter()
+        .filter(|w| w.starts_with("Workload mix differs"))
+        .collect();
+    // LV-07 (BC-2882): Gaming and Compiling both differ, in one warning that names them as the window does.
+    assert!(
+        mix.len() == 1
+            && mix
+                .iter()
+                .all(|w| w.contains("Gaming 100 %") && w.contains("Compiling 0 % against 100 %")),
+        "{:?}",
+        c.warnings
+    );
+    assert!(!c.comparable());
+}
+
+/// LE-05: two sides of units of one workload are comparable on the mix whatever else the windows hold, and a side
+/// without a labelled unit second leaves the check not checked.
+#[test]
+fn the_mix_of_one_workload_units_is_comparable() {
+    let dir = TestDir::new("compare-unit-mix-same");
+    let view = StoreView::open(&game_then_build(&dir)).expect("view");
+    let day = |d: i64| {
+        (
+            Timestamp::from_secs(T0 + d * DAY),
+            Timestamp::from_secs(T0 + (d + 1) * DAY),
+        )
+    };
+    let builds = Filter {
+        workload: Some(Workload::Build),
+        label: None,
+    };
+    let c = compare(&view, day(1), day(1), &builds, ("A", "B")).expect("compare");
+    assert!(
+        !c.warnings
+            .iter()
+            .any(|w| w.starts_with("Workload mix differs")),
+        "{:?}",
+        c.warnings
+    );
+    let c = compare(&view, day(0), day(1), &builds, ("A", "B")).expect("compare");
+    assert_eq!((c.a.units, c.b.units), (0, 1));
+    assert!(
+        c.not_checked.iter().any(|n| n.starts_with("workload mix")),
+        "{:?}",
+        c.not_checked
+    );
+}
+
 /// DEC-125 (BC-550): the means Compare reports leave IMPLAUSIBLE samples out (before: 6553.5 entered the mean).
 #[test]
 fn compare_means_ignore_implausible_samples() {

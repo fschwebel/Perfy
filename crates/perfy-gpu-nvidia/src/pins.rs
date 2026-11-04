@@ -21,8 +21,8 @@ use perfy_win::pe::FileVersion;
 use perfy_win::trust::SignatureKind;
 use perfy_win::vendor::{Links, SignerRange};
 
-/// The library's file name.
-pub const NVML_DLL: &str = "nvml.dll";
+/// The library's file name, recorded once in `perfy_model` for the window's local check (HR-5).
+pub use perfy_model::nvml_runtime::NVML_DLL;
 /// The NVSMI folder below the 64-bit Program Files folder.
 pub const NVSMI_DIR: &str = "NVIDIA Corporation\\NVSMI";
 /// The leaf signer of the embedded signature.

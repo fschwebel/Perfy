@@ -5,6 +5,8 @@
 //! then refuses a modules folder that is not admin-only. It stops there: no bus mutex is opened, the PawnIO device
 //! is never opened and no module reaches the driver.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_model::status::ReasonCode;
 use perfy_win::helper::{Job, JobLimits, Optional, mitigation_policy, spawn_piped};
 use perfy_wire::broker::{Body, RECORD_LEN, Record, State, Status};

@@ -90,6 +90,7 @@ pub(crate) fn proc_seconds(
                         io_write: r.io_write,
                         gpu: r.gpu,
                         in_run: r.in_run,
+                        run_render: r.run_render,
                     })
                 })
                 .collect(),
@@ -168,6 +169,9 @@ pub struct InputStream {
     first: bool,
     /// The reference clock series of the layout's package, when they are read.
     references: Option<Vec<SeriesEntry>>,
+    /// The stored `label.state` and `label.confidence` series of the system (RND-SR-01): a second without stored
+    /// process rows whose stored label is IDLE with a confidence above 0 was thinned by the store's IDLE grid.
+    idle_labels: (Option<SeriesId>, Option<SeriesId>),
 }
 
 impl InputStream {
@@ -235,6 +239,20 @@ impl InputStream {
                 .cloned()
                 .collect()
         });
+        let label_series = |metric: &str| {
+            entries
+                .iter()
+                .find(|e| {
+                    e.group == LABEL_GROUP.id
+                        && e.metric == metric
+                        && EntityKey::parse(&e.entity).is_ok_and(|k| k == EntityKey::system())
+                })
+                .map(|e| e.id)
+        };
+        let idle_labels = (
+            label_series("label.state"),
+            label_series("label.confidence"),
+        );
         let (before, within) = view
             .inventory_history(from, facts_to)
             .map_err(ctx("inventory"))?;
@@ -257,6 +275,7 @@ impl InputStream {
                 next: from,
                 first: true,
                 references,
+                idle_labels,
             },
             facts,
         ))
@@ -296,6 +315,7 @@ impl InputStream {
             }
         }
         let rows = proc_seconds(view, from, to)?;
+        let thinned = self.thinned_seconds(view, from, to)?;
         let (references, references_since) = match &self.references {
             Some(entries) => stored_references(view, entries, from, to)?,
             None => (HashMap::new(), None),
@@ -314,6 +334,7 @@ impl InputStream {
             let mut input = self
                 .mapper
                 .second(Timestamp::from_micros(t), &samples, rows.get(&t));
+            input.processes_thinned = !rows.contains_key(&t) && thinned.contains(&t);
             input.cpu.stored_reference_mhz = references_since
                 .filter(|since| t >= *since)
                 .map(|_| references.get(&t).copied());
@@ -322,6 +343,42 @@ impl InputStream {
         self.next = to;
         self.first = false;
         Ok(inputs)
+    }
+
+    /// The ticks (µs) of `[from, to)` off the IDLE process grid whose stored label is IDLE with a confidence above 0:
+    /// the online gate judged them IDLE and the store thinned their process rows (`SecondInput::processes_thinned`,
+    /// RND-SR-01). A stall second has no stored label, and one an older build stored as IDLE at confidence 0 (before
+    /// LV-03) is no such second.
+    fn thinned_seconds(
+        &self,
+        view: &StoreView,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<std::collections::HashSet<i64>, String> {
+        let (Some(state), Some(confidence)) = self.idle_labels else {
+            return Ok(std::collections::HashSet::new());
+        };
+        let idle = f64::from(perfy_analyze::label::State::Idle.code());
+        let off_grid = |t: i64| t.rem_euclid(perfy_analyze::pipeline::PROCESS_IDLE_GRID_US) != 0;
+        let idle_ticks: std::collections::HashSet<i64> = view
+            .read_series(state, from, to)
+            .map_err(ctx("stored label states"))?
+            .points
+            .into_iter()
+            .filter(|p| p.usable() == Some(idle) && off_grid(p.ts.micros()))
+            .map(|p| p.ts.micros())
+            .collect();
+        if idle_ticks.is_empty() {
+            return Ok(idle_ticks);
+        }
+        Ok(view
+            .read_series(confidence, from, to)
+            .map_err(ctx("stored label confidences"))?
+            .points
+            .into_iter()
+            .filter(|p| p.usable().is_some_and(|c| c > 0.0) && idle_ticks.contains(&p.ts.micros()))
+            .map(|p| p.ts.micros())
+            .collect())
     }
 }
 

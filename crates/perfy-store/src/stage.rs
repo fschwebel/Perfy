@@ -14,7 +14,9 @@
 //! the row count and the rows. Every process tick must be one of the group's ticks in the same blob, and a
 //! blob holds at most [`MAX_PROC_ROWS`] rows. Format version 2 (M8.13) adds each tick's foreground (0 or the
 //! instance id of one of its rows) and, behind presence bit 8, each row's GPU engine use. Format version 3
-//! (DEC-99 item 4) adds presence bit 16: the row's process is in a `perfy run` tree (no value follows). The
+//! (DEC-99 item 4) adds presence bit 16: the row's process is in a `perfy run` tree (no value follows). Format
+//! version 4 (DEC-172) adds presence bit 32, set only with bit 16: that run is a RENDER run; the encoder writes
+//! version 3 for a blob without such a row. The
 //! decoder still accepts versions 0 (no process section), 1 (no foreground, no GPU values) and 2 (no `perfy
 //! run` bit): stage rows are transient, but one written before the upgrade may remain until its block is
 //! sealed.
@@ -29,10 +31,13 @@ use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
 use std::fmt;
 
-/// Format version written by [`encode_stage`].
+/// Format version written by [`encode_stage`] for a blob without a process row in a RENDER run.
 pub const VERSION: u8 = 3;
+/// The format version written for a blob with a process row in a RENDER run (DEC-172: presence bit 32). The newest
+/// version this build writes.
+pub const RENDER_VERSION: u8 = 4;
 /// Format versions accepted by [`decode_stage`].
-pub const ACCEPTED_VERSIONS: [u8; 4] = [0, 1, 2, 3];
+pub const ACCEPTED_VERSIONS: [u8; 5] = [0, 1, 2, 3, 4];
 
 /// Upper bounds, checked before any allocation. A flush holds at most 30 s of samples: at 10 Hz and
 /// 1,000 series that is 300,000 samples, so the total bound leaves a margin of about 3.5.
@@ -193,7 +198,14 @@ pub fn encode_stage(groups: &[StageGroup]) -> Result<Vec<u8>, StageError> {
     for g in groups {
         procs::encode_stage_ticks(&g.procs, &mut w);
     }
-    Ok(envelope::seal(BlobKind::Stage, VERSION, 0, &w.into_vec()))
+    // The oldest version that holds the rows: version 3 unless a row is in a RENDER run (DEC-172).
+    let render = groups
+        .iter()
+        .flat_map(|g| g.procs.iter())
+        .flat_map(|t| t.rows.iter())
+        .any(|r| r.in_run && r.run_render);
+    let version = if render { RENDER_VERSION } else { VERSION };
+    Ok(envelope::seal(BlobKind::Stage, version, 0, &w.into_vec()))
 }
 
 /// Verifies and decodes a stage blob.
@@ -336,6 +348,43 @@ mod tests {
         groups
     }
 
+    /// DEC-172: a stage blob with a row in a RENDER run is written at version 4 and reads back; one without keeps
+    /// version 3; presence bit 32 without bit 16 is refused.
+    #[test]
+    fn a_render_run_row_is_staged_at_version_4() {
+        let group = |render: bool| {
+            let mut procs = crate::procs::tests::random_ticks(&mut Rng::new(7), 1);
+            procs[0].tick = Timestamp::from_micros(1_000_000);
+            procs[0].rows.truncate(1);
+            procs[0].foreground = None;
+            if let Some(r) = procs[0].rows.first_mut() {
+                r.in_run = render;
+                r.run_render = render;
+            }
+            vec![StageGroup {
+                group: GroupId(1),
+                ticks: vec![Timestamp::from_micros(1_000_000)],
+                series: Vec::new(),
+                procs,
+            }]
+        };
+        let version = |b: &[u8]| {
+            envelope::open(b, BlobKind::Stage, &ACCEPTED_VERSIONS)
+                .map(|o| o.version)
+                .ok()
+        };
+        let plain = encode_stage(&group(false)).expect("encode");
+        assert_eq!(version(&plain), Some(VERSION));
+        let render = encode_stage(&group(true)).expect("encode");
+        assert_eq!(version(&render), Some(RENDER_VERSION));
+        assert_eq!(decode_stage(&render).expect("decode"), group(true));
+        let opened = envelope::open(&render, BlobKind::Stage, &ACCEPTED_VERSIONS).expect("open");
+        let as_v3 = envelope::seal(BlobKind::Stage, VERSION, 0, opened.payload);
+        assert!(
+            decode_stage(&as_v3).is_err(),
+            "bit 32 is unknown in version 3"
+        );
+    }
     #[test]
     fn stage_blobs_round_trip() {
         check("stage-round-trip", 10_000, |rng, _| {
@@ -419,6 +468,7 @@ mod tests {
                     io_write: None,
                     gpu: None,
                     in_run: false,
+                    run_render: false,
                 },
                 crate::procs::ProcRow {
                     instance: 8,
@@ -429,6 +479,7 @@ mod tests {
                     io_write: None,
                     gpu: None,
                     in_run: false,
+                    run_render: false,
                 },
             ],
             foreground: None,
@@ -585,6 +636,7 @@ mod tests {
                         io_write: None,
                         gpu: None,
                         in_run: false,
+                        run_render: false,
                     }],
                     foreground: None,
                 }],

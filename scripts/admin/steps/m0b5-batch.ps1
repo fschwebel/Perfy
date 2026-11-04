@@ -9,8 +9,10 @@
 # a bad pin set spends nothing, SG1A-F09); check them against the files first, non-elevated, with
 # scripts/dev/check-rm-probe-pins.ps1 (rm_probe --check-pins, SG1A-F02).
 # Payload: payload/perfy-probe.exe, payload/rm_probe.exe and payload/perfy_elevated_tests-<hash>.exe. Each
-# part adds its steps to one result JSON. Runs only from <staging>\bundle (see PerfyAdmin.psm1); -WhatIf
-# creates, runs and changes nothing.
+# part adds its steps to one result JSON. As composed, part 4 always fails after parts 1 to 3 have run: the
+# elevated-test step refuses a payload that holds rm_probe.exe (N4-DSR-B-01, N4-W2P-05, W2PR-F05), so the
+# elevated tests run from a bundle of their own (run-elevated-tests). Runs only from <staging>\bundle (see
+# PerfyAdmin.psm1); -WhatIf creates, runs and changes nothing.
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory)][string]$Staging,
@@ -67,9 +69,10 @@ try {
     )
     # An unexpected side effect of rm_probe stops the batch before the elevated tests (SG1A-F03).
     Invoke-PerfyBatchPart -Result $result -Part $parts
-    Remove-PerfyOldStaging -Keep $Staging -WhatIf:$WhatIfPreference
+    Remove-PerfyOldStaging -Keep $Staging -Result $result -WhatIf:$WhatIfPreference
     foreach ($step in $result.steps) {
-        if (-not $step.ok) { $exitCode = 1 }
+        # W2S-F05: a staging folder left (staging-cleanup) is shown, the step's own work sets the exit code.
+        if ((-not $step.ok) -and ($step.name -cne 'staging-cleanup')) { $exitCode = 1 }
     }
 }
 catch {

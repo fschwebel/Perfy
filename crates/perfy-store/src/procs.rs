@@ -8,7 +8,9 @@
 //! I/O read and write bytes in KiB (round half up, saturating), GPU engine use per class (3D, Compute, Video
 //! Codec) at 0.1 % (M8.13; absent without GPU data). Deltas that the provider could not compute (RESET) are
 //! absent. A tick may name its foreground row (M8.13). A row says whether its process is in the tree of an
-//! open `perfy run` (DEC-99 item 4; stage format version 3, process blob version 2).
+//! open `perfy run` (DEC-99 item 4; stage format version 3, process blob version 2), and whether that run is a
+//! RENDER run (DEC-172; stage format version 4, process blob version 4, whose `perfy run` column holds 0, 1 or 2
+//! for no run, a BUILD run and a RENDER run; the encoder writes version 3 for a block without a RENDER run).
 //!
 //! Process blob (envelope kind 5, format version 3 since PROC-CODEC, codec byte 0), one per sample group and
 //! block. Version 3 has the header of version 2 (below), with every column in the codecs of [`crate::pcol`],
@@ -43,10 +45,13 @@ use perfy_model::process::{Activity, GpuUse, MAX_ROWS, OtherBucket, ProcessRow};
 use perfy_model::time::Timestamp;
 use std::fmt;
 
-/// Format version of the process blob written by [`encode_proc_block`].
+/// Format version of the process blob written by [`encode_proc_block`] for a block without a row in a RENDER run.
 pub const BLOCK_VERSION: u8 = 3;
 /// Format versions [`decode_proc_block`] accepts (0: before M8.13, without foreground and GPU values).
-pub const BLOCK_VERSIONS: [u8; 4] = [0, 1, 2, 3];
+pub const BLOCK_VERSIONS: [u8; 5] = [0, 1, 2, 3, 4];
+/// The process blob version written for a block with a row in a RENDER run (DEC-172): its `perfy run` column may
+/// hold 2. The newest version this build writes.
+pub const BLOCK_RENDER_VERSION: u8 = 4;
 /// One LSB of GPU engine use: 0.1 % (storage.md §9, ratios); 1000 is a busy engine.
 pub const GPU_LSB_PER_UNIT: i64 = 1000;
 /// One LSB of working set and private bytes: 1 MiB (storage.md §9, memory).
@@ -93,6 +98,8 @@ pub struct ProcRow {
     pub gpu: Option<[i64; 3]>,
     /// In the process tree of an open `perfy run` (DEC-99 item 4).
     pub in_run: bool,
+    /// That run is a `perfy run --workload render` (DEC-172); only with `in_run`.
+    pub run_render: bool,
 }
 
 /// The processes outside the stored rows, quantized like the rows.
@@ -151,6 +158,7 @@ pub fn quantize_row(row: &ProcessRow, instance: i64) -> ProcRow {
         io_write: row.io_write_bytes.map(|b| quantize_bytes(b, IO_LSB_B)),
         gpu: row.gpu.as_ref().map(quantize_gpu),
         in_run: row.in_run,
+        run_render: row.in_run && row.run_render,
     }
 }
 
@@ -234,10 +242,14 @@ const HAS_WRITE: u8 = 4;
 const HAS_GPU: u8 = 8;
 /// Stage format version 3 (DEC-99 item 4): the row's process is in a `perfy run` tree (no value follows).
 const IN_RUN: u8 = 16;
+/// Stage format version 4 (DEC-172): the row's `perfy run` is a RENDER run (only with [`IN_RUN`]).
+const RUN_RENDER: u8 = 32;
 /// The first stage format version with GPU values and the foreground.
 pub(crate) const STAGE_GPU_VERSION: u8 = 2;
 /// The first stage format version with the `perfy run` bit.
 pub(crate) const STAGE_RUN_VERSION: u8 = 3;
+/// The first stage format version with the RENDER run bit.
+pub(crate) const STAGE_RENDER_VERSION: u8 = crate::stage::RENDER_VERSION;
 
 /// Appends the process section of one stage group (stage format version 3): tick count, then per tick the
 /// tick (absolute for the first, then the delta), the other bucket, the foreground (0 or its instance id),
@@ -267,7 +279,12 @@ pub(crate) fn encode_stage_ticks(ticks: &[ProcTick], w: &mut Writer) {
                 | (if r.io_read.is_some() { HAS_READ } else { 0 })
                 | (if r.io_write.is_some() { HAS_WRITE } else { 0 })
                 | (if r.gpu.is_some() { HAS_GPU } else { 0 })
-                | (if r.in_run { IN_RUN } else { 0 });
+                | (if r.in_run { IN_RUN } else { 0 })
+                | (if r.in_run && r.run_render {
+                    RUN_RENDER
+                } else {
+                    0
+                });
             w.u8(bits);
             for v in [
                 r.cpu_time,
@@ -303,6 +320,11 @@ pub(crate) fn decode_stage_ticks(
             IN_RUN
         } else {
             0
+        }
+        | if version >= STAGE_RENDER_VERSION {
+            RUN_RENDER
+        } else {
+            0
         };
     let n = r.count("stage process ticks", max_ticks as u64)?;
     let mut ticks = Vec::with_capacity(n);
@@ -334,6 +356,9 @@ pub(crate) fn decode_stage_ticks(
             if bits & !known != 0 {
                 return Err(DecodeError::Invalid("unknown process row presence bits"));
             }
+            if bits & RUN_RENDER != 0 && bits & IN_RUN == 0 {
+                return Err(DecodeError::Invalid("a RENDER run bit without the run bit"));
+            }
             let optional = |bit: u8, r: &mut Reader| -> Result<Option<i64>, DecodeError> {
                 if bits & bit != 0 {
                     r.zigzag().map(Some)
@@ -360,6 +385,7 @@ pub(crate) fn decode_stage_ticks(
                 io_write,
                 gpu,
                 in_run: bits & IN_RUN != 0,
+                run_render: bits & RUN_RENDER != 0,
             });
         }
         ticks.push(ProcTick {
@@ -547,6 +573,7 @@ fn encode_in_batches(
     let ids: Vec<i64> = counts.keys().copied().collect();
     pcol::put(&mut w, &ids);
     // Then one walk per batch of instances (in id order), holding only that batch's rows.
+    let mut render = false;
     let mut first = 0;
     while first < ids.len() {
         let mut last = first;
@@ -561,6 +588,7 @@ fn encode_in_batches(
         let mut index = 0i64;
         ticks.visit(&mut |t| {
             for r in t.rows.iter().filter(|r| (lo..=hi).contains(&r.instance)) {
+                render |= r.in_run && r.run_render;
                 let e = instances.entry(r.instance).or_default();
                 e.ticks.push(index);
                 e.cpu.push(r.cpu_time);
@@ -569,16 +597,27 @@ fn encode_in_batches(
                 e.read.push(r.io_read);
                 e.write.push(r.io_write);
                 e.gpu.push(r.gpu);
-                e.in_run.push(i64::from(r.in_run));
+                // 0 no run, 1 a BUILD run, 2 a RENDER run (version 4, DEC-172).
+                e.in_run.push(match (r.in_run, r.run_render) {
+                    (false, _) => 0,
+                    (true, false) => 1,
+                    (true, true) => 2,
+                });
             }
             index += 1;
         })?;
         put_segment(&mut w, &instances);
         first = last + 1;
     }
+    // The oldest version that holds the rows: version 3 unless a row is in a RENDER run (DEC-172), so blocks without
+    // one keep the bytes of version 3.
     Ok(envelope::seal(
         BlobKind::Processes,
-        BLOCK_VERSION,
+        if render {
+            BLOCK_RENDER_VERSION
+        } else {
+            BLOCK_VERSION
+        },
         0,
         &w.into_vec(),
     ))
@@ -655,11 +694,13 @@ fn push_row(ticks: &mut [ProcTick], index: i64, row: ProcRow) -> Result<(), Proc
     Ok(())
 }
 
-/// The instances of a version 3 blob, segment by segment, into `ticks`.
+/// The instances of a version 3 or 4 blob, segment by segment, into `ticks`; `render`: version 4, whose `perfy run`
+/// column may hold 2 (a RENDER run).
 fn decode_segments(
     r: &mut Reader,
     ids: &[i64],
     ticks: &mut [ProcTick],
+    render: bool,
 ) -> Result<(), ProcBlockError> {
     let n = ticks.len();
     let mut budget = MAX_BLOCK_ROWS;
@@ -704,10 +745,9 @@ fn decode_segments(
             get_v3(r, present)?,
         ];
         let in_run = get_v3(r, rows)?;
-        if in_run.iter().any(|v| !(0..=1).contains(v)) {
-            return Err(ProcBlockError::Invalid(
-                "a perfy run flag other than 0 or 1",
-            ));
+        let highest = if render { 2 } else { 1 };
+        if in_run.iter().any(|v| !(0..=highest).contains(v)) {
+            return Err(ProcBlockError::Invalid("a perfy run flag out of its range"));
         }
         // Every row column holds `rows` values (checked by the column decoders) and the GPU columns `present`.
         let mut gpu_rows = gpu_valid.iter().scan(0usize, |next, &v| {
@@ -736,7 +776,8 @@ fn decode_segments(
                     io_read: read.get(at).copied().flatten(),
                     io_write: write.get(at).copied().flatten(),
                     gpu: gpu_rows.next().flatten(),
-                    in_run: in_run.get(at).copied() == Some(1),
+                    in_run: in_run.get(at).is_some_and(|v| *v >= 1),
+                    run_render: in_run.get(at).copied() == Some(2),
                 };
                 push_row(ticks, index, row)?;
                 at += 1;
@@ -783,7 +824,12 @@ pub fn decode_proc_block(blob: &[u8]) -> Result<Vec<ProcTick>, ProcBlockError> {
     let instance_count = r.count("process block instances", MAX_BLOCK_TICKS as u64)?;
     let ids = column(&mut r, instance_count)?;
     if v3 {
-        decode_segments(&mut r, &ids, &mut ticks)?;
+        decode_segments(
+            &mut r,
+            &ids,
+            &mut ticks,
+            opened.version >= BLOCK_RENDER_VERSION,
+        )?;
         r.finish()?;
         valid_ticks(&ticks).map_err(ProcBlockError::Invalid)?;
         return Ok(ticks);
@@ -851,6 +897,7 @@ pub fn decode_proc_block(blob: &[u8]) -> Result<Vec<ProcTick>, ProcBlockError> {
                     io_write: write[k],
                     gpu: gpu[k],
                     in_run: in_run[k] == 1,
+                    run_render: false,
                 },
             )?;
         }
@@ -901,7 +948,7 @@ pub(crate) mod tests {
             ids.dedup();
             let foreground = (!ids.is_empty() && rng.chance(0.5))
                 .then(|| ids[rng.below(ids.len() as u64) as usize]);
-            let rows = ids
+            let mut rows: Vec<ProcRow> = ids
                 .into_iter()
                 .map(|instance| ProcRow {
                     instance,
@@ -922,8 +969,13 @@ pub(crate) mod tests {
                         ]
                     }),
                     in_run: rng.chance(0.1),
+                    run_render: false,
                 })
                 .collect();
+            // DEC-172: some runs are RENDER runs.
+            for r in &mut rows {
+                r.run_render = r.in_run && rng.chance(0.3);
+            }
             out.push(ProcTick {
                 tick: Timestamp::from_micros(t),
                 other: ProcOther {
@@ -964,8 +1016,9 @@ pub(crate) mod tests {
             let bytes = w.into_vec();
             let mut r = Reader::new(&bytes);
             let mut budget = MAX_STAGE_ROWS;
-            let back = decode_stage_ticks(&mut r, 1 << 16, &mut budget, crate::stage::VERSION)
-                .map_err(|e| e.to_string())?;
+            let back =
+                decode_stage_ticks(&mut r, 1 << 16, &mut budget, crate::stage::RENDER_VERSION)
+                    .map_err(|e| e.to_string())?;
             r.finish().map_err(|e| e.to_string())?;
             if back == ticks {
                 Ok(())
@@ -985,6 +1038,7 @@ pub(crate) mod tests {
             io_write: io.map(|v| v * 2),
             gpu: None,
             in_run: false,
+            run_render: false,
         };
         vec![
             ProcTick {
@@ -1122,6 +1176,7 @@ pub(crate) mod tests {
                         io_write: ((i + 2 * k) % 5 != 0).then_some(k * 3),
                         gpu: (k % 2 == 0).then_some([(i * k) % 1_000, 0, k % 3 * 10]),
                         in_run: k % 5 == 0,
+                        run_render: false,
                     })
                     .collect();
                 let foreground = rows.get((i % 3) as usize).map(|r| r.instance);
@@ -1215,6 +1270,31 @@ pub(crate) mod tests {
         );
     }
 
+    /// DEC-172: a row in a RENDER run round-trips in a version 4 block; a block without one keeps version 3 and its
+    /// bytes; a version 3 block whose run column holds 2 is refused.
+    #[test]
+    fn a_render_run_row_needs_version_4_and_only_it_writes_it() {
+        let plain = encode_proc_block(&fixed()).expect("encode");
+        let version = |b: &[u8]| {
+            envelope::open(b, BlobKind::Processes, &BLOCK_VERSIONS)
+                .map(|o| o.version)
+                .ok()
+        };
+        assert_eq!(version(&plain), Some(BLOCK_VERSION));
+        let mut render = fixed();
+        render[1].rows[0].in_run = true;
+        render[1].rows[0].run_render = true;
+        render[1].rows[1].in_run = true;
+        let blob = encode_proc_block(&render).expect("encode");
+        assert_eq!(version(&blob), Some(BLOCK_RENDER_VERSION));
+        assert_eq!(decode_proc_block(&blob).expect("decode"), render);
+        let opened = envelope::open(&blob, BlobKind::Processes, &BLOCK_VERSIONS).expect("open");
+        let as_v3 = envelope::seal(BlobKind::Processes, BLOCK_VERSION, 0, opened.payload);
+        assert!(
+            decode_proc_block(&as_v3).is_err(),
+            "a RENDER run in a version 3 block"
+        );
+    }
     #[test]
     fn arbitrary_payloads_never_panic() {
         check("proc-block-arbitrary-payload", 100_000, |rng, _| {
@@ -1289,6 +1369,7 @@ pub(crate) mod tests {
                 io_write: None,
                 gpu: None,
                 in_run: false,
+                run_render: false,
             }],
             foreground: None,
         };
@@ -1480,6 +1561,7 @@ pub(crate) mod tests {
             gpu: None,
             session: None,
             in_run: false,
+            run_render: false,
         };
         assert_eq!(
             quantize_row(&row, 9),
@@ -1492,6 +1574,7 @@ pub(crate) mod tests {
                 io_write: None,
                 gpu: None,
                 in_run: false,
+                run_render: false,
             }
         );
     }
@@ -1534,6 +1617,7 @@ pub(crate) mod tests {
             gpu: None,
             session: None,
             in_run: false,
+            run_render: false,
         }
     }
 

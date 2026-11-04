@@ -1,6 +1,8 @@
 //! `--source replay:<trace>` end to end: the console host process replays a trace file through the replay
 //! providers, the runtime and the store, with the recorded UTC ticks, and stops at the end of the trace.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_model::frame::GroupId;
 use perfy_model::identity::SeriesKey;
 use perfy_model::process::{Activity, OtherBucket, ProcessRow, ProcessSection, ProcessTick};
@@ -37,6 +39,7 @@ fn row(pid: u64, image: &str, cpu: i64, private_mib: u64) -> ProcessRow {
         gpu: None,
         session: None,
         in_run: false,
+        run_render: false,
     }
 }
 

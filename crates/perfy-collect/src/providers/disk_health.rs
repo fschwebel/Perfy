@@ -38,8 +38,9 @@ pub const NVME_SOURCE: &str = "nvme";
 /// Source of the ATA statistics and SMART series.
 pub const ATA_SOURCE: &str = "ata";
 
-/// Disk numbers probed (`\\.\PhysicalDrive0` to `31`; the M0b probe found two here).
-const MAX_DISKS: u32 = 32;
+/// Disk numbers probed: the PDH disk provider's and the inventory's bound (`\\.\PhysicalDrive0` to `63`, PG-03),
+/// so that every disk the inventory lists can have its health series.
+const MAX_DISKS: u32 = super::disk::MAX_DISK_NUMBER;
 
 /// `STORAGE_BUS_TYPE` values (winioctl.h).
 const BUS_ATA: u32 = 3;
@@ -79,12 +80,13 @@ pub const NVME_METRICS: [&str; 8] = [
     "disk.throttle.time",
 ];
 /// ATA series, in this order.
-pub const ATA_METRICS: [&str; 5] = [
+pub const ATA_METRICS: [&str; 6] = [
     "disk.temp",
     "disk.reallocated",
     "disk.pending",
     "disk.uncorrectable",
     "disk.crc_errors",
+    "disk.wear",
 ];
 
 impl Protocol {
@@ -202,10 +204,11 @@ fn attribute(smart: &PredictFailure, id: u8) -> Option<u64> {
     smart.attributes.iter().find(|a| a.id == id).map(|a| a.raw)
 }
 
-/// The five ATA series from the Device Statistics pages and the SMART attributes (`None`: that read failed).
-/// The temperature comes from statistics page 5, else from the low byte of SMART attribute 194. An attribute
-/// the drive does not report is invalid without a flag.
-pub fn ata_values(stats: Option<&AtaStatistics>, smart: Option<&PredictFailure>) -> [Out; 5] {
+/// The six ATA series from the Device Statistics pages and the SMART attributes (`None`: that read failed).
+/// The temperature comes from statistics page 5, else from the low byte of SMART attribute 194; the wear is page
+/// 7's Percentage Used Endurance Indicator as a ratio, like NVMe's (PG-03). An attribute or a page the drive does
+/// not report (a hard disk lists no page 7) is invalid without a flag.
+pub fn ata_values(stats: Option<&AtaStatistics>, smart: Option<&PredictFailure>) -> [Out; 6] {
     let from_smart = smart
         .and_then(|s| attribute(s, SMART_TEMPERATURE))
         .map(|raw| i16::from((raw & 0xFF) as u8 as i8));
@@ -229,6 +232,12 @@ pub fn ata_values(stats: Option<&AtaStatistics>, smart: Option<&PredictFailure>)
         attr(SMART_PENDING),
         attr(SMART_UNCORRECTABLE),
         attr(SMART_CRC_ERRORS),
+        match stats {
+            None => Out::Invalid(SampleFlags::SOURCE_ERROR),
+            Some(s) => s
+                .percentage_used
+                .map_or(Out::Invalid(SampleFlags::NONE), percent),
+        },
     ]
 }
 
@@ -238,6 +247,63 @@ pub struct Found {
     pub number: u32,
     pub entity: EntityKey,
     pub protocol: Protocol,
+}
+
+/// Position of `disk.temp` in both metric lists.
+const TEMP: usize = 0;
+/// Position of `disk.wear` in [`ATA_METRICS`].
+const ATA_WEAR: usize = 5;
+/// ATA series position to the SMART attribute that feeds it.
+const ATA_ATTRIBUTES: [(usize, u8); 4] = [
+    (1, SMART_REALLOCATED),
+    (2, SMART_PENDING),
+    (3, SMART_UNCORRECTABLE),
+    (4, SMART_CRC_ERRORS),
+];
+
+/// The NVMe series a drive offers, by position (BC-2870). Every field of the health log exists on every drive;
+/// the composite temperature is the one a drive may leave at the "not reported" sentinel of 0 K (BC-08), which
+/// would leave its series described and never written. `None` (the read failed) offers everything.
+pub fn nvme_offered(health: Option<&NvmeHealth>) -> Vec<usize> {
+    (0..NVME_METRICS.len())
+        .filter(|&k| !(k == TEMP && health.is_some_and(|h| h.composite_kelvin == 0)))
+        .collect()
+}
+
+/// Whether the statistics offer the wear figure of page 7.
+fn offers_page_7(stats: &AtaStatistics) -> bool {
+    stats.percentage_used.is_some()
+        || stats
+            .listed
+            .is_some_and(|l| l.contains(storage::ATA_PAGE_SOLID_STATE))
+}
+
+/// The ATA series a drive offers, by position (LV-01, BC-2870).
+///
+/// - `disk.wear` comes from statistics page 7, which only solid-state drives list: it is offered when the drive is
+///   solid-state or its statistics offer the page. A hard disk gets no wear series (a described series without a
+///   value reads as a source problem on `Now`).
+/// - A series fed by data that a successful read did not contain is not offered: a SMART attribute the drive does
+///   not report, and the temperature when neither statistics page 5 nor SMART attribute 194 gives one. A read that
+///   failed or was not made (a spun-down drive) says nothing, so those series stay offered.
+pub fn ata_offered(
+    solid_state: Option<bool>,
+    stats: Option<&AtaStatistics>,
+    smart: Option<&PredictFailure>,
+) -> Vec<usize> {
+    let temperature_absent = stats.zip(smart).is_some_and(|(st, sm)| {
+        st.current_celsius.is_none() && attribute(sm, SMART_TEMPERATURE).is_none()
+    });
+    (0..ATA_METRICS.len())
+        .filter(|&k| match k {
+            TEMP => !temperature_absent,
+            ATA_WEAR => solid_state == Some(true) || stats.is_some_and(offers_page_7),
+            _ => ATA_ATTRIBUTES
+                .iter()
+                .find(|&&(position, _)| position == k)
+                .is_none_or(|&(_, id)| smart.is_none_or(|s| attribute(s, id).is_some())),
+        })
+        .collect()
 }
 
 /// The disks with a health protocol, by number; the first disk of each entity wins (as in the PDH provider).
@@ -270,6 +336,9 @@ fn enumerate() -> Vec<Found> {
 struct Slot {
     entity: EntityKey,
     prev: Option<NvmeCounters>,
+    /// Positions in the protocol's metric list that this drive offers and that are therefore described
+    /// (LV-01, BC-2870): a series is described per device capability, not per protocol.
+    offered: Vec<usize>,
 }
 
 /// Health series of every disk of one protocol.
@@ -307,6 +376,32 @@ fn read(protocol: Protocol, number: u32) -> Result<Reading, perfy_win::Error> {
     })
 }
 
+/// Whether the disk has no seek penalty (a solid-state drive); `None` when that cannot be read. Asked once for a
+/// disk that is not yet described, never at every enumeration.
+fn solid_state(number: u32) -> Option<bool> {
+    let disk = storage::Disk::open(number).ok()?;
+    disk.seek_penalty().ok().map(|penalty| !penalty)
+}
+
+/// The series positions the disk `found` offers, from one read of it (`None`: the read failed).
+fn offered_by(found: &Found, reading: Option<&Reading>) -> Vec<usize> {
+    match found.protocol {
+        Protocol::Nvme => match reading {
+            Some(Reading::Nvme(Ok(h))) => nvme_offered(Some(h)),
+            _ => nvme_offered(None),
+        },
+        Protocol::Ata => {
+            let solid_state = solid_state(found.number);
+            match reading {
+                Some(Reading::Ata { stats, smart }) => {
+                    ata_offered(solid_state, stats.as_ref(), smart.as_ref())
+                }
+                _ => ata_offered(solid_state, None, None),
+            }
+        }
+    }
+}
+
 impl DiskHealth {
     /// The provider for `protocol`: `Unavailable{NotPresent}` without such a disk, `Unavailable` with the
     /// error's reason when no disk of that protocol answers its health query (BC-21: never a provider that
@@ -324,15 +419,23 @@ impl DiskHealth {
         }
         let mut last_error = None;
         let mut answering = false;
-        for f in &found {
-            match read(protocol, f.number) {
+        let mut disks = Vec::with_capacity(found.len());
+        for f in found {
+            let reading = read(protocol, f.number);
+            match &reading {
                 Ok(Reading::Nvme(Ok(_)) | Reading::SpunDown) => answering = true,
                 Ok(Reading::Ata { stats, smart }) if stats.is_some() || smart.is_some() => {
                     answering = true;
                 }
-                Ok(Reading::Nvme(Err(e))) | Err(e) => last_error = Some(e),
+                Ok(Reading::Nvme(Err(e))) | Err(e) => last_error = Some(e.clone()),
                 Ok(Reading::Ata { .. }) => {}
             }
+            let offered = offered_by(&f, reading.as_ref().ok());
+            disks.push(Slot {
+                entity: f.entity,
+                prev: None,
+                offered,
+            });
         }
         if !answering {
             return Err(match last_error {
@@ -345,41 +448,48 @@ impl DiskHealth {
         }
         Ok(DiskHealth {
             protocol,
-            disks: found
-                .into_iter()
-                .map(|f| Slot {
-                    entity: f.entity,
-                    prev: None,
-                })
-                .collect(),
+            disks,
             changed: false,
         })
     }
 
-    /// Replaces the described disks with `found` (of this protocol, non-empty), keeping the previous read of
-    /// those that stay.
-    fn rebuild(&mut self, found: Vec<EntityKey>) {
+    /// Replaces the described disks with `found` (of this protocol, non-empty), keeping the previous read and the
+    /// offered series of those that stay; a disk that arrives is read once to learn what it offers.
+    fn rebuild(&mut self, found: Vec<Found>) {
         let mut disks: Vec<Slot> = Vec::with_capacity(found.len());
-        for entity in found {
-            let prev = self
-                .disks
-                .iter()
-                .find(|d| d.entity == entity)
-                .and_then(|d| d.prev);
-            disks.push(Slot { entity, prev });
+        for f in found {
+            let kept = self.disks.iter().find(|d| d.entity == f.entity);
+            let (prev, offered) = match kept {
+                Some(d) => (d.prev, d.offered.clone()),
+                None => {
+                    let reading = read(self.protocol, f.number);
+                    (None, offered_by(&f, reading.as_ref().ok()))
+                }
+            };
+            disks.push(Slot {
+                entity: f.entity,
+                prev,
+                offered,
+            });
         }
         self.disks = disks;
     }
 
-    fn write(&self, out: &mut FrameWriter, disk: usize, values: &[Out]) {
-        let base = disk.saturating_mul(self.protocol.metrics().len());
-        for (k, o) in values.iter().enumerate() {
+    /// Writes the values of one disk (one per entry of the protocol's list) for the series it offers, from the
+    /// local index `base`; returns the first index after them.
+    fn write(&self, out: &mut FrameWriter, disk: usize, base: usize, values: &[Out]) -> usize {
+        let Some(slot) = self.disks.get(disk) else {
+            return base;
+        };
+        for (k, &position) in slot.offered.iter().enumerate() {
             let index = base.saturating_add(k);
-            match *o {
-                Out::Value(v, f) => out.put_flagged(index, v, f),
-                Out::Invalid(f) => out.invalid(index, f),
+            match values.get(position) {
+                Some(&Out::Value(v, f)) => out.put_flagged(index, v, f),
+                Some(&Out::Invalid(f)) => out.invalid(index, f),
+                None => out.invalid(index, SampleFlags::SOURCE_ERROR),
             }
         }
+        base.saturating_add(slot.offered.len())
     }
 }
 
@@ -391,7 +501,11 @@ impl Provider for DiskHealth {
     fn describe(&self) -> Vec<SeriesDesc> {
         let mut out = Vec::new();
         for d in &self.disks {
-            for metric in self.protocol.metrics() {
+            for metric in d
+                .offered
+                .iter()
+                .filter_map(|&position| self.protocol.metrics().get(position))
+            {
                 // Every (metric, source) pair is a catalogue row (checked by the tests).
                 if let Ok(mut desc) =
                     metrics::desc(metric, d.entity.clone(), self.protocol.source())
@@ -417,6 +531,7 @@ impl Provider for DiskHealth {
     fn sample(&mut self, _ctx: &TickCtx, out: &mut FrameWriter) -> Result<(), ProviderError> {
         let found = enumerate();
         let n = self.protocol.metrics().len();
+        let mut base = 0;
         for i in 0..self.disks.len() {
             let Some(slot) = self.disks.get(i) else {
                 continue;
@@ -441,20 +556,20 @@ impl Provider for DiskHealth {
                 }
                 Some(Ok(Reading::SpunDown)) => (vec![Out::Invalid(SampleFlags::NONE); n], None),
             };
-            self.write(out, i, &values);
+            base = self.write(out, i, base, &values);
             if let Some(slot) = self.disks.get_mut(i) {
                 slot.prev = prev;
             }
         }
         // A disk of this protocol found but not described (it arrived after the last device change was
         // handled, BC-460): rebuilt after the tick is written; the runtime describes again before the next.
-        let mine: Vec<EntityKey> = found
+        let mine: Vec<Found> = found
             .into_iter()
             .filter(|f| f.protocol == self.protocol)
-            .map(|f| f.entity)
             .collect();
+        let mine_entities: Vec<EntityKey> = mine.iter().map(|f| f.entity.clone()).collect();
         let described: Vec<EntityKey> = self.disks.iter().map(|d| d.entity.clone()).collect();
-        if super::adds_entity(&described, &mine) {
+        if super::adds_entity(&described, &mine_entities) {
             self.rebuild(mine);
             self.changed = true;
         }
@@ -469,10 +584,9 @@ impl Provider for DiskHealth {
                 }
             }
             RuntimeEvent::DeviceChange => {
-                let found: Vec<EntityKey> = enumerate()
+                let found: Vec<Found> = enumerate()
                     .into_iter()
                     .filter(|f| f.protocol == self.protocol)
-                    .map(|f| f.entity)
                     .collect();
                 if found.is_empty() {
                     return;

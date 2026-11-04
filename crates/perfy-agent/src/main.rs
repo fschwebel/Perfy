@@ -10,7 +10,7 @@
 //! Allowed dependencies: `perfy-model`, `perfy-win`, `perfy-wire`, `perfy-ipc`, `perfy-gpu-amd`, `perfy-gpu-nvidia`.
 
 #![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// The panic lints (unwrap_used, expect_used, panic) are denied in [workspace.lints] (DEC-136, LINT-2).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 #![windows_subsystem = "windows"]
 
@@ -27,6 +27,11 @@ mod sources;
 mod supervisor;
 mod worker;
 
+/// The process-creation scanner of the collector's scan, one copy for the scans of the shipped binaries
+/// (`supervisor::tests`, BC-2610, N4-PRIV-02).
+#[cfg(test)]
+#[path = "../../perfy-collector/tests/support/process_scan.rs"]
+mod process_scan;
 #[cfg(test)]
 mod source_scan_tests;
 

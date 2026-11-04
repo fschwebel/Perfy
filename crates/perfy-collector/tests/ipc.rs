@@ -2,6 +2,8 @@
 //! §6, §10): `perfy-collector --console --data-dir <TestDir> --pipe perfy-test-<uuid> --source synthetic`,
 //! non-elevated, driven by the in-process client of `perfy-ipc` and by `perfy-collector client`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::{Host, WAIT, cli, code, series_id};
@@ -472,6 +474,7 @@ fn os_annotations_and_marks_are_stored_with_the_caller_sid_and_rate_limited() {
             label: label.clone(),
             run: None,
             root: None,
+            workload: None,
         }),
         Request::Mark(Mark {
             action: MarkAction::Stop,
@@ -482,6 +485,7 @@ fn os_annotations_and_marks_are_stored_with_the_caller_sid_and_rate_limited() {
                 cpu_us: Some(1_500_000),
             }),
             root: None,
+            workload: None,
         }),
     ];
     for n in 0..7 {
@@ -572,6 +576,7 @@ fn os_a_run_root_must_be_the_calling_process() {
             label: MarkLabel::new("build").expect("label"),
             run: None,
             root: Some(root),
+            workload: None,
         })
     };
     assert_eq!(c.request(mark(own), WAIT).expect("stored"), Reply::Ack);

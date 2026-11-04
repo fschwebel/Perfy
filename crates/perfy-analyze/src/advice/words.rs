@@ -49,6 +49,23 @@ pub fn activity(w: Workload) -> &'static str {
         Workload::Vm => "virtual machine use",
         Workload::Media => "media playback",
         Workload::Other => "general use",
+        Workload::Render => "rendering",
+    }
+}
+
+/// The display name of a workload, as the window names it everywhere the user sees one (DEC-129, DEC-172; `perfy`
+/// `ui::glossary::workload`): "Gaming" for `GAME`, "Compiling" for `BUILD`, "General use" for `OTHER`. The texts
+/// built here (Compare's warnings, LV-07) use it in place of the code.
+pub fn workload_name(w: Workload) -> &'static str {
+    match w {
+        Workload::Vr => "VR",
+        Workload::Game => "Gaming",
+        Workload::Build => "Compiling",
+        Workload::Ai => "Local AI",
+        Workload::Vm => "Virtual machine",
+        Workload::Media => "Media",
+        Workload::Other => "General use",
+        Workload::Render => "Rendering",
     }
 }
 
@@ -404,7 +421,8 @@ fn doubled_words(text: &str) -> Vec<String> {
 /// Words of a user-facing text that the advice must not show (H1-13, H1-14, H1-16): classifier states and resource
 /// codes, ON/OFF, tag names (`snake_case`), rule ids (`D4`, `GAME.vram`), milestone and decision ids, the planning
 /// marker `[P]`, design-document references, inventory key templates, formulas, values for the settings Perfy
-/// leaves to the user (CS-C6), and an article or a short word written twice (N3A-F09). Returns one line per problem.
+/// leaves to the user (CS-C6), an article or a short word written twice (N3A-F09), and a time "over 0 days" (days
+/// taken from other records than the time, N4-DSR-D-04, BC-2641). Returns one line per problem.
 pub fn problems(text: &str) -> Vec<String> {
     const CODES: [&str; 17] = [
         "CPU_1T",
@@ -429,6 +447,9 @@ pub fn problems(text: &str) -> Vec<String> {
     const MARKERS: [&str; 8] = ["[P]", "§", ".md", "<i>", "x (", "× (", " = ", "≤"];
     let mut out = setting_values(text);
     out.extend(doubled_words(text));
+    if text.contains("over 0 days") {
+        out.push("a time over 0 days".to_owned());
+    }
     for m in MARKERS {
         if text.contains(m) {
             out.push(format!("marker {m:?}"));
@@ -490,6 +511,29 @@ pub fn problems(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LV-07 (BC-2882): every stored workload code, RENDER (8) included, has the window's display name, never its
+    /// code.
+    #[test]
+    fn every_workload_code_has_the_windows_display_name() {
+        let names: Vec<(u8, &str)> = (1..=8)
+            .filter_map(Workload::from_code)
+            .map(|w| (w.code(), workload_name(w)))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (1, "VR"),
+                (2, "Gaming"),
+                (3, "Compiling"),
+                (4, "Local AI"),
+                (5, "Virtual machine"),
+                (6, "Media"),
+                (7, "General use"),
+                (8, "Rendering"),
+            ]
+        );
+    }
 
     #[test]
     fn shares_and_durations_read_with_their_precision() {
@@ -632,6 +676,20 @@ mod tests {
             "Enable the modules' rated profile (XMP) in the BIOS.",
             "Set it in. In the BIOS, the option is under Memory.",
             "The option to to-do lists is not a doubled word.",
+        ] {
+            assert_eq!(problems(good), Vec::<String>::new(), "{good}");
+        }
+    }
+
+    /// N4-DSR-D-04 (BC-2641): a time is spread over at least one day; a count of days that meet a condition may be 0.
+    #[test]
+    fn a_time_over_no_day_is_found_and_a_count_of_no_day_passes() {
+        let bad =
+            "Windows' commit limit was nearly reached in 50 % of 40 min of gaming over 0 days.";
+        assert_eq!(problems(bad), ["a time over 0 days"]);
+        for good in [
+            "Confidence low: 0 days with at least 10 min near the limit, fewer than the 3 needed.",
+            "One CPU thread limited the game in 32 % of 9.8 h of gaming over 10 days.",
         ] {
             assert_eq!(problems(good), Vec::<String>::new(), "{good}");
         }

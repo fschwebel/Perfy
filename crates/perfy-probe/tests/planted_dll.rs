@@ -6,6 +6,8 @@
 //! next to it is never loaded. The planted files are not PE images: if the loader reached one, the
 //! process would fail to start (STATUS_INVALID_IMAGE_FORMAT) instead of printing its version.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_testkit::TestDir;
 use std::process::Command;
 

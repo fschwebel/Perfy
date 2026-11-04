@@ -98,7 +98,11 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   (`Item::family_title`; the window, the wire and the report use `Item::title`). On Intel: D2 "Memory profile (XMP)",
   a kit with both profiles enabled as XMP, no UCLK step and no SoC-voltage note (both AMD); D3 "Resizable BAR" with
   no "Smart Access Memory" in its summary; the post-BIOS check, the stability watch, D9's slot note and AI.membw's
-  step say XMP instead of EXPO. One function gives these titles (`advice::family_title`), for the cards and for the
+  step say XMP instead of EXPO. The memory profile follows the memory generation as well (#113 D2-DOCP,
+  `rules::memory_profile`): EXPO on AMD with DDR5 (AM5), "XMP or DOCP" on AMD with DDR4 (AM4, where some boards
+  call XMP DOCP; D2's step reads "the XMP profile (DOCP on some boards)"), from `memory.<i>.type`, else the socket
+  of the CPU facts row; when neither tells it, the title is "Memory profile" and the texts say "the memory
+  profile". One function gives these titles (`advice::family_title`), for the cards and for the
   texts that name a card: AI.membw's purchase is "queued behind Memory profile (XMP)" on Intel (N3A-F05). X.power's
   evidence names only the vendor's limits that held (PL1 and PL2 on Intel, PPT on AMD). The never-say tests read
   the evidence lines and the titles a purchase is queued behind as well (`TelemetryItem::user_texts` includes the
@@ -127,6 +131,13 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 ### D3 Smart Access Memory
 
 - Enable Re-Size BAR in the BIOS after the update. Perfy verifies through the BAR size after the reboot (change event).
+- Names (PG-10): "Smart Access Memory" is AMD's name for Resizable BAR with an AMD processor and an AMD graphics
+  card. The card's title is "Smart Access Memory (Resizable BAR)", the summary says "Resizable BAR (Smart Access
+  Memory) is off" and D1's flash step points to "see Smart Access Memory" only when the processor (`cpu.vendor`,
+  else the name) and the primary GPU (the window's order over every GPU: discrete first, then the most VRAM; PCI
+  vendor `1002`) are both AMD (`rules::smart_access_memory`); the summary also needs every GPU it names to be AMD.
+  Any other pair (an NVIDIA or Intel card, a primary GPU without a device id, no GPU, an unknown processor) reads
+  "Resizable BAR"; a primary GPU without a device id is not replaced by the next GPU that has one (N4-ANL-02).
 
 ### D4 Commit-only pressure
 
@@ -137,11 +148,21 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   which a known stress tool runs (`workload::is_stress_tool`: OCCT, Prime95, AIDA64, y-cruncher, FurMark,
   Cinebench, Linpack, LinX, HCI MemTest, TestMem5, Karhu; prefix rules refuse installers and updaters, BC-314) are
   left out of the daily peaks and of the 90 % seconds. They are found in the process rows of the same second; a
-  second without process rows is not a stress second. The rows of at most 48 hours are read (BC-975), the hours
-  of the daily peak candidates first: a peak candidate in another hour is not checked and not used, a high second
-  in another hour counts as high, and the Inputs paragraph gives the count. An hour whose rows do not read is
-  treated the same way, as unknown (L3, BC-977), and the Inputs paragraph names the error. One extreme day cannot size the
-  advice (BC-950).
+  second without process rows is not a stress second. The rows of at most 48 hours are read (BC-975), within the
+  evaluation's bound of 48 four-hour block reads shared with H1-04 and H1-01 (`advice_cmd::STRESS_BLOCKS_MAX`,
+  BOUND-FOLLOW, next step 45; the Inputs paragraph names it when it left hours not checked). D4 reads first (its 7
+  days span at most 43 blocks), then H1-01, then H1-04 (N4-COL-01). The hours of the daily peak candidates come
+  first: a peak candidate in another hour is not checked and the day gives no peak (N4-COL-01, BC-2686:
+  `MemorySummary::peak_days_not_checked`; a lower second of that day would understate it), a high second in
+  another hour counts as high, apart (`MemorySummary::commit_high_not_checked`, with the high seconds whose rows did
+  not read), and the Inputs paragraph gives the count; when the 60 s rest on such seconds, D4 gives insufficient
+  evidence (N4-DSR-F-01, BC-2730). With a day not checked, D4 does not say
+  that the pressure does not recur (insufficient evidence, the missing process rows named), and a size from the
+  other days carries a note that it may be too small. The other days give a typical peak only when two or more were
+  checked: one checked day's peak may be the one extreme day, so with one, D4 gives insufficient evidence too
+  (N4-DSR-F-02). An hour whose rows do not read is unknown (L3, BC-977): its
+  seconds are not peak candidates, the day's peak falls to the next second of a readable hour, and the Inputs
+  paragraph names the error. One extreme day cannot size the advice (BC-950).
 - Above the cap: when 1.25 × (typical peak − RAM) exceeds the RAM, D4 advises no pagefile. It says the commit peak
   is unusual and names the process with the most private bytes in that second ("Commit reached 249.5 GiB while
   occt.exe held 190.0 GiB: a stress test or a leak; no pagefile change advised."): information, not a fix.
@@ -277,7 +298,9 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   - Advised (Warning) when an installed tool is below its minimum: "Update <tool>" with the advisory. Confidence High,
     Medium for a caveated fact.
   - Ok when a tool is installed and not below its minimum, or has none (noted); an unreadable version (`present`) is
-    noted as not compared.
+    noted as not compared. A version below the minimum while `oemtool.error` names the tool (`<key>: ...`, another
+    folder of the tool was not read) is partial evidence: a note says so, no update is advised, and the confidence
+    is Medium (OEM-SR-01, BC-2880; the collector's flag for a partly checked tool is a later item).
   - Insufficient evidence without `system.manufacturer`, or when an OEM system's tool keys are missing and none
     shows an installed tool (`oemtool.error`, `oemtool.service_error` are cited).
 
@@ -377,9 +400,52 @@ microcode; configured memory speed and voltage (EXPO); GPU BAR size; GPU driver 
 mode and refresh; Ryzen Master SDK and PawnIO installs. Change events appear as Timeline markers and in Sessions &
 events, and each one can open Compare across it.
 
+Devices are matched by identity, not by inventory index (#85, live audit LE-03, BC-04). Inventory indices are
+positions in one snapshot: turning the integrated GPU off moved the discrete GPU from `gpu.1` to `gpu.0`, and the
+post-BIOS check compared `gpu.1` before with an absent `gpu.1` now and raised a false "Resizable BAR is off again".
+The checks that compare one device at two times (`advice::devices`) pair the devices of the two times by a
+serial-free identity: a GPU by `gpu.<i>.device` (PCI `VVVV:DDDD`), else `name`; a memory module by its slot
+(`locator` and `bank`); a disk by `model`, a network interface by `entity`, a display by `monitor`. Equal
+identities pair in index order (two cards of one model, which Perfy cannot tell apart without a serial number), and
+devices without an identity on both sides by equal index, as before #85: a guess, since such a module is one whose
+SMBIOS locator string is empty (the collector stores no empty string) and such a GPU one whose PCI id and name reads
+failed. The post-BIOS check does not compare such a pair when a field read on both sides differs (another part number,
+manufacturer, size or type: two modules, N4-AFX-05), and the stability watch keeps it (§5). An identity built from
+optional keys changes when a key appears or is not read in one snapshot (N4-ANL-01: `memory.<i>.bank` is stored since
+M7a.14, so a BIOS change older than it lists each slot by `locator` alone), so the devices left are paired next by the
+identity keys read on both sides: a GPU by `name` when one side has no `device`, a module by `locator` when one side has
+no `bank`. Last, when as many devices are left on each side, two devices of one index pair if a field that names the
+hardware (a GPU's `device` or `name`, a module's `part_number`, a disk's `model`, an interface's `entity`, a display's
+`monitor`) is read on both sides with one value, or if one side has none of the identity and naming fields (a module
+whose SMBIOS strings are empty, a GPU whose reads failed: the collector stores a module's slot labels and part number,
+and a GPU's PCI id, with their first keys, N4-AFX-08), and never if a field read on both sides differs: one of those, or
+a module's `manufacturer`, `size` or `type`, which keep apart two kits that share one part number text that names no
+model (N4-DSR-D-01). A module's `part_number` or `manufacturer` that reads a firmware placeholder ("Unknown",
+"Undefined" or "NOT AVAILABLE", in any case and padding) is not read: it names no model and no maker, so it neither
+pairs nor separates two modules. The reference machine's firmware reports the maker of its Corsair kit as "Unknown", so
+a BIOS update that names the maker does not split the kit (N4-AFX-01), and two kits that both report "Undefined" are not
+one model (N4-AFX-02). A slot label is an SMBIOS string that the firmware supplies and a BIOS update can rewrite, so it
+neither pairs nor separates two modules: without a part number on both sides, the modules of one index in other slots
+may be another kit and are not compared. The speeds and the voltage never separate two modules: the checks compare them,
+and `memory.<i>.speed` moved with `configured_speed` when EXPO was enabled in a test. The
+post-BIOS check compares each pair (the value before at the old index, now at the new one): a GPU listed before and not
+now is not compared, with a note naming it by its name in the earlier snapshot, its PCI ids when no name was read then
+("The graphics adapter AMD Radeon(TM) Graphics was listed before the BIOS change and is not listed now; it was not
+compared.", LV-08), as is a memory module gone from its slot; only `off` now is a Resizable BAR
+regression (an `unknown` or absent state gets a "not known now" note). D3's change evidence is the latest change of the
+GPU's own state, made while it sat at the changed key's index; the change that a move wrote at an index (the integrated
+GPU's `off` replaced by the discrete GPU's `on`) is not cited.
+
 ## 5. Stability watch (after a memory change)
 
-- Starts when a change event shows a new memory configuration (for example EXPO enabled); runs 14 days.
+- Starts when a change event shows a new memory configuration (for example EXPO enabled); runs 14 days. A configuration
+  is new for a slot: at each time of a `memory.<i>` change, newest first, the modules just before and just after are
+  paired by slot (§4), and a module that got another part number or a higher configured speed or voltage starts the
+  watch. Modules without a slot label pair by their index (§4), so a module replaced at its index starts the watch
+  (N4-AFX-05). A key that appears or disappears starts no watch, nor does a part number that reads a firmware
+  placeholder on one side (§4, N4-AFX-01). A module removed from an earlier slot moves the later modules down one index,
+  which starts no watch by itself (#85); a module that moved and changed at once is compared at its old and its new
+  index.
 - Reads the **System log only**: WHEA-Logger 17/18/19/47, Kernel-Power 41, BugCheck 1001. Any of these raises an
   alert with the rollback path.
 - The Application Error 1000 rate against the 14 days before is advisory only: the Application log can be written by
@@ -399,6 +465,7 @@ events, and each one can open Compare across it.
 | BUILD | ≥ 10 builds or 2 h |
 | AI | ≥ 3 sessions / 1 h |
 | VR | ≥ 2 sessions / 1 h |
+| RENDER | ≥ 3 renders or 2 h (DEC-172: one long render is evidence) |
 
 Before the minimum is met, the Advice page shows "Early signals (Low, n sessions)" for that workload from its first
 session. MEDIA, VM and OTHER have no workload-specific rules in v1; their time counts in the cross-workload rules of
@@ -431,7 +498,23 @@ session. MEDIA, VM and OTHER have no workload-specific rules in v1; their time c
   `WorkloadTelemetry::game_vram_holders`, H1-10); "none seen" is said, and only without the per-process series is the
   step generic, naming an inference runtime only when one ran during GAME; (2) lower textures or resolution; (3) then
   the VRAM class of the game's need.
-- GPU ON ≥ 50 % of GAME time and not CAPPED → FSR and settings first, then a higher GPU tier.
+- GPU ON ≥ 50 % of GAME time and not CAPPED → upscaling and settings first, then a higher GPU tier. The upscaling
+  step names the upscaler of the primary GPU's vendor with FSR, which runs on any card (PG-10): "Enable FSR
+  (upscaling) ..." on AMD, "Enable DLSS or FSR ..." on NVIDIA, "Enable XeSS or FSR ..." on Intel, and "Enable
+  upscaling (FSR, DLSS or XeSS) ..." for another vendor or an unknown GPU.
+- Board power limit (`GAME.gpupower`, #80, module `advice::workload_gpu`; the user's choice of 2026-10-16, wording
+  W2 with the rollback sentence of W3, [review note](review-notes/gpu-power-tag-2026-10-16.md) §6): with the
+  evidence minimum met, the GPU `power` tag (#79) on ≥ 20 % of GAME time [P] and the hotspot limit (`thermal` tag)
+  on less than 10 % of those seconds [P] → an information item (state ok, no step, no purchase, not counted in "To
+  act on" nor in the badge, ranked after the items with a cost, N4-ANL-10): the board power, not the temperature,
+  set the clock; the power limit is a setting of the card in AMD Software (Performance, Tuning) on an AMD card, else
+  in its vendor's tuning software, and the user's choice; the ceiling is about 1-3 % more frames (estimated from
+  published tests of similar cards, not measured) with more power draw, heat and fan noise; the rollback is the
+  slider back to its default, also when the fans become too loud. No value to type. The confidence is the
+  classifier's class without a Medium cap (the cap is the driver's reading or the model's prior, so "inferred" would
+  be false). The tags are counted in the label rollups, so the item reads the stored labels, whether the live
+  classifier stored them or the relabel (DEC-153) recomputed them. No early signal: it would count in "To act on".
+  AI is left out: token generation is mostly bound by VRAM bandwidth, and the estimate comes from game tests.
 - CPU_1T → only the step that applies (X3D-PLACEMENT). Placed: the V-Cache CCD ran the game (`x3d_misplaced` on no
   second, and the CCD without V-Cache parked during ≥ 50 % of the measured GAME seconds [P]) → "The V-Cache CCD
   ran the game: CCD1 was parked n % of the game's time.", no action, state ok. Misplaced (`x3d_misplaced` on some
@@ -459,6 +542,9 @@ session. MEDIA, VM and OTHER have no workload-specific rules in v1; their time c
 
 - `encoder_bound` → Link encode resolution, bitrate and codec; never a GPU purchase.
 - GPU (VR) → render resolution and refresh rate first, then a GPU tier.
+- Board power limit (`VR.gpupower`, #80): as `GAME.gpupower` over VR time, at most Medium as every VR item, with the
+  certainty sentence of its class, not the "inferred" one: the limit is the driver's reading or the model's prior
+  (N4-ANL-06).
 - `air_link` + NET → wire the PC to the router, or use 6 GHz.
 
 **BUILD**
@@ -468,7 +554,9 @@ session. MEDIA, VM and OTHER have no workload-specific rules in v1; their time c
   lld linker (H1-17); review LTO and codegen units.
 - `sccache`.
 - `vm_at_cap` → raise the `.wslconfig` memory cap; without the file, create it with a `memory` line of three
-  quarters of the RAM (the default cap is half), with the file, raise its line (H1-07).
+  quarters of the RAM (the default cap is half), with the file, raise its line (H1-07); when `wsl.config` shows
+  neither (`not checked`, `no user profile`, `network path: not checked`, no value), create or edit the file with
+  that line (OEM-SR-02, BC-2880).
 - Then: the 9950X3D is already the top Zen 5 part; wait for the next AM5 generation (AM5 supported through 2029; the
   9950X3D2 is a sidegrade). RAM purchase only through the memory rule below. Without a CPU line-up fact (CS-F03,
   CS-C5, N3A-F04) the purchase names the family's category, never a model, and only when the CPU facts table lists
@@ -494,6 +582,26 @@ session. MEDIA, VM and OTHER have no workload-specific rules in v1; their time c
 - 2×64 GB only for CPU-offloaded models, shown with the ceiling tokens/s ≤ DRAM bandwidth / CPU-resident bytes.
 - Software-stack support is the selection criterion, worded for any vendor ("choose one that the inference runtime
   you use supports", H1-19). No product names.
+
+**RENDER** (DEC-172; `advice/workload_render.rs`, a child of `workload_rules`)
+
+- CPU (`RENDER.cpu`): CPU_ALL dominant ≥ 50 % of RENDER time [P] with CPU-render seconds (`render_cpu`) → when a 3D
+  renderer that can render on a graphics card is among the sessions' busiest programs, GPU rendering is under 5 % of
+  the rendering time [P] and the inventory lists a GPU: "Render on the graphics card if your renderer supports it"
+  (with Blender's setting place when `blender.exe` is among them); when an encoder or an editor that exports is among
+  them and the hardware encoder is under 5 %: use the graphics card's video encoder, named by the primary GPU's vendor
+  (AMF, NVENC, Quick Sync; PG-10) "when its quality is enough for the use". Then the purchase of `BUILD.cpu` (the CPU
+  line-up fact, else `cpu::build_purchase`: a category with more cores for the same socket, never a model). No
+  ceiling in numbers: the speed-up of another device or part is not measured.
+- GPU (`RENDER.gpu`): GPU dominant ≥ 50 % of RENDER time [P] with GPU-render seconds (`render_gpu`) → no free fix;
+  the purchase is a faster graphics card "that the renderer you use supports" (H1-19: some renderers run on one
+  vendor's cards). No ceiling in numbers.
+- Graphics memory (`RENDER.vram`): VRAM on ≥ 5 % of RENDER time and spill ≥ 1 % (the `GAME.vram` thresholds) →
+  close the other programs that hold graphics memory before rendering, reduce texture sizes or set the renderer's
+  texture memory limit; then a card with more graphics memory than the current one (its size named when the
+  inventory has it) that the renderer supports.
+- Not given to RENDER: the board power limit item (its 1-3 % estimate comes from game tests), Defender and the link
+  step (BUILD's), an item for the video encoder at full load. The cross-workload rules apply as to every workload.
 
 **Cross-workload**
 
@@ -742,12 +850,17 @@ TjMax, Thermal Velocity Boost, the integrated graphics and the D1 microcode grou
   same `perfy run` label). Distributions: frame-time CDF, fps p50 / p1, build wall time, temperatures, power; limiter
   shares. 95 % confidence intervals come from a bootstrap over sessions, not seconds, because seconds are
   autocorrelated. A "not comparable" warning appears when coverage, classifier version, workload mix or coolant
-  temperature differ.
+  temperature differ. The workload mix is one warning, by time, then one by units, each naming the workloads that
+  differ by the window's display names: "Workload mix differs: Gaming 82 % of the labelled time on A against 0 % on
+  B, Compiling 8 % against 69 %." (LV-07, `advice::words::workload_name`).
 - **`perfy report`**: one Markdown section per workload, plus day-0 items, stability watch and change events. Layout
   (proposed): header with generation time (UTC), Perfy and classifier versions, data window, coverage and redaction
   state; per workload (none for a workload seen for less than 10 minutes with no advice item, DEC-143): evidence (sessions,
   hours, days), limiter shares, ranked advice with ceilings, sources and
   as-of dates; appendix with sensor coverage and missing sources.
+- **`perfy report --hardware`** (compatibility.md §5, HR-1): this computer's hardware support for an issue, without
+  the advice: the Hardware support rows, each source's status, reads and metrics, the AMD runtimes, and the
+  inventory's hardware families; redacted and escaped as below.
 
 ## 8. Redaction and sanitising
 
@@ -755,7 +868,8 @@ TjMax, Thermal Velocity Boost, the integrated graphics and the D1 microcode grou
   the file in its own context. The collector never opens a client-supplied path.
 - Redacted by default (`--no-redact` turns it off): Windows user name, computer name, SMBIOS UUID and serial numbers,
   asset tags, disk serial numbers, MAC addresses, SIDs, git author email, network interface aliases (the user's free
-  text: both values of a `net.N.alias` change event become `<interface-alias>`, CR-R10-F01). User-profile paths become
+  text: both values of a `net.N.alias` change event become `<interface-alias>`, CR-R10-F01, and so does a `net.N.alias`
+  inventory value in the hardware report). User-profile paths become
   `%USERPROFILE%\…`. Image names of processes are kept (decision: process names kept). The same rules apply to exports
   ([storage.md](storage.md) §12).
 - Every output goes through the fuzzed `sanitize` module: Markdown escapes `[]()<>!*_` and backticks and never emits
@@ -921,9 +1035,10 @@ the day-0 `Advice` (whether D2, D4, D5 and D7 are still advised), the inventory 
 Entity names are identifier-free labels (GPU vendor and device id, disk model, interface kind).
 
 - Rules and their stable IDs: GAME `GAME.display`, `GAME.vsync`, `GAME.vram`, `GAME.gpu`, `GAME.cpu1t`,
-  `GAME.disk`; VR `VR.encoder`, `VR.gpu`, `VR.airlink`; BUILD `BUILD.defender`, `BUILD.link`, `BUILD.cpu`,
+  `GAME.disk`, and since #80 `GAME.gpupower`; VR `VR.encoder`, `VR.gpu`, `VR.airlink`, `VR.gpupower`; BUILD
+  `BUILD.defender`, `BUILD.link`, `BUILD.cpu`,
   `BUILD.vmcap`; AI `AI.membw`, `AI.vram`, `AI.bandwidth`, and since AI.5 `AI.wronggpu`, `AI.vramtaken`,
-  `AI.kvgrowth`, `AI.cpusplit`; cross-workload `X.memory`, `X.commit`, `X.cooling`,
+  `AI.kvgrowth`, `AI.cpusplit`; RENDER `RENDER.cpu`, `RENDER.gpu`, `RENDER.vram` (DEC-172); cross-workload `X.memory`, `X.commit`, `X.cooling`,
   `X.nvme`, `X.hdd`, `X.network`. Thresholds are those of §6.2; where §6.2 gives none they are [P] constants
   of the module (VRAM ON ≥ 5 %, CPU_1T dominant ≥ 20 % in GAME, HDD dominant ≥ 5 % in GAME, `encoder_bound`
   ≥ 10 % of VR time, MEM_BW ON ≥ 20 % of AI time, the 1.5 × GPU-tier speed-up that illustrates a ceiling).
@@ -1007,18 +1122,38 @@ request).
 `perfy_analyze::advice::workload_history` adds, with no wire or store change, to the items of `workload_rules`:
 
 - Every workload item cites a `telemetry data period` evidence line ("GAME 16.0 h in 4 sessions on 4 days,
-  2026-09-27 to 2026-10-04"); cross-workload items cite "all workloads 22.3 h on 6 days, ...". The Advice page shows
-  it as "Based on ..." under the item's summary.
+  2026-09-27 to 2026-10-04"); cross-workload items cite "all workloads 22.3 h on 6 days, ...", and those whose
+  share is of one workload's time (X.commit, X.memory) name that time first, as their finding does: "47 min of
+  local AI use on 1 day, 2026-10-16 (of 150 h of use on 19 days, 2026-10-04 to 2026-11-03)" (LV-12, BC-2883; the
+  share over the whole use was not chosen, as it would hide where the condition occurs). The days and the range
+  are the days the workload's sessions ran on (a session over midnight counts both days), the labelled days only
+  when no session is stored (LE-27, BC-2641); the workload section's day count and the "over N days" of a share in
+  the workload items ("in 50 % of 47 min of local AI use over 1 day") are the same days. A cross-workload item that
+  names a workload's time leaves out the stress-tool seconds, so its "over N days" keeps only the session days with
+  seconds left (a day whose sessions ran only a stress tool is no day of it, N4-ANL-04), and takes the days with
+  seconds left when no session day has any (every session ran a stress tool only, or the workload's seconds left
+  lie on other days than its sessions, N4-DSR-D-04): a time is never "over 0 days", but these days can differ from
+  the section's ("of 40 min of gaming over 3 days" beside a GAME section of 2 sessions on 2 days). The recurrence
+  of X.memory and X.commit counts the days with at least 10 min of the condition (X.memory in any workload,
+  X.commit in the workload named), with or without a session, so it can count other days than the "over N days"
+  beside it (N4-AFX-03, N4-AFX-04: which records give a cross item's days is open). One day is named once
+  ("on 1 day, 2026-10-16"). The Advice page shows it as "Based on ..." under the item's summary.
 - A trend note for the rules whose condition is a share of the workload's seconds (state, tag, ON or dominant
   resource: `GAME.display`, `.vsync`, `.vram`, `.gpu`, `.cpu1t`, `.disk`, `VR.encoder`, `VR.gpu`, `BUILD.cpu`, `.link`,
   `.vmcap`, `AI.membw`, `AI.vram`): the share over the first and over the second half of the workload's days with
   data, with their dates, "rising" or "falling" from 10 points, else "steady". Nothing is told below 4 days with
   data or 1 h in a half.
-- `GAME.vram` and `AI.vram` add the peak dedicated VRAM by main process: the collector (`advice_cmd::vram_peaks`)
-  reads `gpu.vram.dedicated` of the discrete GPU over the GAME and AI sessions of the window (the 400 most recent)
-  and groups the peaks by the image with the largest CPU share of the session. The adapter is read, not the
-  process (per-process GPU memory is not collected), and Perfy stores no model name, so "per model" is the
-  inference runtime's image. A failing read leaves the line out and nothing else.
+- `GAME.vram` and `AI.vram` add the peak dedicated VRAM, by main process for GAME and by AI process for AI: the
+  collector (`advice_cmd::vram_peaks`) reads, over the GAME sessions of the window (the 400 most recent),
+  `gpu.vram.dedicated` of the discrete GPU and groups the peaks by the image with the largest CPU share of the session.
+  The adapter is read, not the process, and the line says so (LE-08): "peak dedicated VRAM of the graphics card (all
+  programs) during the sessions, by their busiest program: ...". For the AI sessions (LE-08) it takes the AI process of
+  each session from the AI placement read (`workload_cmd::ai_placement_read`: the `gpu.proc.*` holder that counts for
+  the AI workload) and that process's own highest local memory, and the line says that it is the process's own memory;
+  an AI session without such a holder (CPU inference, or beyond the placement's 20 h of the most recent AI seconds) is
+  left out. The adapter's memory under the busiest CPU process named Defender, xtask and test binaries as holding 14 GiB
+  while a model ran (live audit of 0.1.448). Perfy stores no model name, so "per model" is the inference runtime's
+  image. A failing read leaves the line out and nothing else.
 - A headroom trend on `GAME.display` (D25, DEC-135): the collector's `workload_cmd::headroom` also gives the median
   H per UTC day over the CAPPED seconds (`WorkloadTelemetry::headroom_days`), and the item's note compares the
   median of the per-day medians over the first and the second half of the days with a value ("Headroom trend:
@@ -1036,12 +1171,22 @@ request).
   (`workload_cmd::cross_scan`) reads the per-second records and process rows of the hours whose L1 buckets hold MEM
   ON, COMMIT ON, `thermal_limit` or power-limit seconds (X.power's tags, N3A-F01), the busiest 48 hours at most
   (BC-975, with an interrupt check per hour;
-  the process rows through `advice_cmd::StressHours`, shared with D4 and H1-01) (`WorkloadTelemetry::cross_days`);
-  the hours left unread keep their stress seconds on both sides of a share, and the Inputs paragraph counts them and
-  the hours that did not read.
+  the process rows through `advice_cmd::StressHours`, shared with D4 and H1-01, within the evaluation's bound of 48
+  block reads, which the scan reads last (N4-COL-01), its hours in rank order, so that the bound refuses the
+  lowest-ranked ones; an hour beyond it is not read, as one beyond the 48 hours) (`WorkloadTelemetry::cross_days`).
+  No stress-tool check covers the hours left unread, refused or not readable (N4-DSR-F-01, BC-2730): their seconds
+  count in the shares and days as the rollups give them, and the collector passes their MEM ON, COMMIT ON, lost-clock
+  and power-limit seconds and those hours apart (`CrossDay::unchecked`). A cross item whose verdict (it holds, or
+  meets its 3 days) changes when those seconds are left out as stress seconds would be gives no purchase and is an
+  early signal at confidence Low; its evidence and missing inputs name the time and the hours not checked (the hours
+  only when there are some, never "0 hours"; N4-F01-02). The Inputs paragraph counts the hours left unread and the
+  hours that did not read.
 - `X.cooling` counts only the `thermal_limit` seconds that also have `clock_deficit`: Tctl at its limit under
-  all-core load is designed behaviour on CPUs that boost to it. Seconds the collector did not read count
-  `min(thermal_limit, clock_deficit)` of their day. Since COOLING-REF (DEC-152) `clock_deficit` compares the clock
+  all-core load is designed behaviour on CPUs that boost to it. The hours the collector read count their seconds
+  from their labels; the hours it did not read count, per minute bucket, the smaller of its `thermal_limit` and
+  `clock_deficit` seconds (`Unchecked::lost_clock`, as not checked for a stress tool; N4-F01-02, N4-F01R-01,
+  BC-2730: a day aggregate's share of a mixed bucket is never set against the label count, and the read hours'
+  deficit seconds never bound the unread hours' thermal seconds). Since COOLING-REF (DEC-152) `clock_deficit` compares the clock
   with the first 10 s of the same all-core run (analytics.md §6), so `X.cooling` fires on stored data. Its text states
   the measured clocks when the cross scan read them ("At the limit it held 95 °C at 4.8 GHz, against 5.4 GHz in the
   first seconds of the same all-core runs."; evidence `cpu.freq.actual`): `workload_cmd::cross_scan` also reads
@@ -1078,9 +1223,11 @@ request).
   use: per UTC day the highest minute of the larger of `mem.commit` and in-use memory (`mem.total` −
   `mem.available`, per-minute envelopes), skipping minutes with a stress tool, then the second-highest day (the
   highest with one day; `WorkloadTelemetry::memory_need`, `workload_cmd::memory_need`). The stress-tool check reads
-  the process rows of at most 48 hours (BC-975; the hours are shared with D4 and H1-04, `advice_cmd::StressHours`);
-  a minute of another hour, or of an hour that did not read, is not a peak candidate, and the Inputs paragraph
-  counts them. The kit is the smallest
+  the process rows of at most 48 hours (BC-975; the hours are shared with D4 and H1-04, `advice_cmd::StressHours`,
+  within the evaluation's bound of 48 block reads, read after D4 and before H1-04, N4-COL-01);
+  a minute of an hour that did not read is not a peak candidate, and the Inputs paragraph counts them. A peak
+  minute that a bound leaves unchecked leaves the need unsized (no kit, the daily peaks named as missing; N4-COL-01,
+  BC-2686): the peaks of the other days would understate it, and the Inputs paragraph says so. The kit is the smallest
   two-module kit of the installed type (`memory.N.type`; DDR5 modules up to 64 GB, DDR4 up to 32 GB) that holds the
   need, else the smallest four-module kit on a board with four slots (`memory.slots`), replacing the installed
   modules (`memory.count`, `memory.N.size`). No purchase, with a note, when the need fits in the installed RAM, the
@@ -1104,9 +1251,9 @@ request).
 
 - Wire v2 requests `Annotate` and `Mark` ([ipc.md](ipc.md) §6.3), stored as events 7 and 8 with the caller's
   SID ([storage.md](storage.md) §4), 10 per minute per SID.
-- `perfy mark start|stop <label>` and `perfy run --label <label> -- <command> [<argument>...]` (`perfy` crate,
-  `cli` module; `--pipe <name>` for a console host in debug builds only). `perfy run` sends a start mark, enters
-  a job object without limits (`perfy_win::accounting`) so that the command's whole process tree is accounted,
+- `perfy mark start|stop <label>` and `perfy run [--workload render] --label <label> -- <command> [<argument>...]`
+  (`perfy` crate, `cli` module; `--pipe <name>` for a console host in debug builds only). `perfy run` sends a
+  start mark, enters a job object without limits (`perfy_win::accounting`) so that the command's whole process tree is accounted,
   runs the command with the console inherited (the first Ctrl+C is left to the command), then sends a stop mark
   with the wall time, the exit code and the tree's CPU time minus its own, and exits with the command's code. The
   command runs even when the collector cannot be reached; standard error then says which mark is missing. Each
@@ -1115,7 +1262,8 @@ request).
   compared or reported (§12.4, §12.6); they are not sent by the client. Both marks of `perfy run` carry the root of
   its process tree (DEC-99 item 4): `perfy` itself (PID and CreateTime), checked by the collector against the
   pipe's client process and stored with the mark; the process provider marks the rows of the tree while the run
-  is open and the classifier tags them BUILD (analytics.md §4).
+  is open and the classifier tags them BUILD, or RENDER after `--workload render`, whose start mark carries the
+  workload (DEC-172; a mark sent again without its root drops it, which standard error says; analytics.md §4).
 - Tests: wire round trips, goldens and decoder refusals (control and bidi characters, 121 characters, a run on a
   start mark, labels); store payload round trips and refusals; an `os` test of the console host storing ten
   requests with the caller's SID and refusing the eleventh (`QuotaExceeded`); `perfy` CLI tests against a console
@@ -1132,14 +1280,19 @@ request).
   shares are over the units' labelled seconds. "Not comparable" when the mean unit coverage differs by more than
   10 points [P], the classifier rules that labelled the units differ (H4-03: per stored label, the newest
   `CLASSIFIER_VERSION` raise that can change its workload, `compare_cmd::LABEL_CHANGES`; a BUILD unit before and
-  after the GAME change of version 3 is comparable), a workload's share of the labelled time differs by more than
-  20 points [P], or the mean coolant temperature differs by more than 2 °C [P]; a check without input is listed
+  after the GAME change of version 3 is comparable), a workload's share of the units' labelled time, or of the
+  compared units themselves (sessions; a run has no workload of its own), differs by more than 20 points [P]
+  (N4-COL-02: the means and intervals weigh units, so 2 long games and 10 short builds against 12 short games and the
+  same builds have the same mix by time and still differ in the units averaged), or the mean coolant
+  temperature differs by more than 2 °C [P]; a check without input is listed
   as not checked (coolant: no series yet). The frame-time CDF waits for PresentMon (M8).
 - `perfy-collector query compare` (`compare_cmd`): `--a <from>/<to> --b <from>/<to>`, or `--around <utc>
   [--days N]` for the two sides of a change event (the days before and after it, the second side ending at "now"
   at the latest); `--workload W` or `--label L`. Runs pair a stop mark carrying a result with the latest start
   mark of the same label (else the stop minus the wall time); per-unit coverage is labelled seconds over the
-  unit's length, and the workload mix comes from the L1 label rollups.
+  unit's length, and the workload mix is that of the units compared: their ACTIVE labelled seconds per workload,
+  from the per-second records (LE-05; the mix of every labelled second of the window, from the L1 label rollups,
+  called a Gaming session against a Compiling session comparable when both windows were mostly general use).
 - Tests: unit tests (a clear speed-up gives an interval below zero, identical sides an interval around zero, one
   unit no interval, determinism, each not-comparable reason, limiter shares, escaping); a replayed store of eight
   F2 builds with run marks whose wall time drops after day 2 (`compare_cmd_tests.rs`, golden
@@ -1230,7 +1383,15 @@ Every item text a user reads (title, summary, data period, steps, purchase, ceil
   frames per second (1.82 ×)" (`words::gain`), "the model needs about 23 GiB, its typical session peak plus 15 %".
 - (d) How sure Perfy is and why, as the summary's last sentence: `words::certainty` for workload items (below the
   evidence minimum, an inferred limit, or the classifier's confidence in the seconds), the item's own reason for
-  the cross-workload items ("Confidence high: 3 days with at least 10 min at the limit").
+  the cross-workload items ("Confidence high: 3 days with at least 10 min at the limit"), and for the setup checks
+  (#42) "Confidence <class>: <reason>." from the rule's `Item::why` (what the conclusion was read from, and the
+  reason of a Medium: "Confidence high: read from the Windows settings.", "Confidence medium: the BAR size is read
+  from the card's resources, but the discrete GPU is told apart by its memory size."). `evaluate_with` appends it
+  to every concluded item (a confidence and a state other than insufficient evidence, `Item::concludes`), passed
+  and not-applicable checks included; the rules that wrote the sentence themselves (D5's scope, D11, D12 to D14)
+  give their reason as `why`, so their texts are unchanged and one code path writes every sentence.
+  `Advice::without_certainty` names a concluded item without a reason; the `advice` golden tests assert it is
+  empty on every fixture.
 
 Never in these texts: classifier states and resource codes (`CPU_1T`, `CAPPED`, `ON`), workload codes (`GAME
 seconds`), tag names (`stutter_disk`), rule and plan ids (`D4`, `GAME.vram`, `M7b`, `DD3`), the planning marker
@@ -1242,7 +1403,10 @@ evidence, missing-input and source lists are the technical detail and keep serie
 `words::problems` finds the forbidden forms; `WorkloadAdvice::wording_problems` and `Advice::wording_problems`
 apply it to every item text. The `workload_advice` and `advice` golden tests, the unit test
 `generated_item_texts_carry_no_codes_formulas_or_markers` and the collector's replayed week assert that they are
-empty.
+empty; since #80 the workload property test asserts it on random summaries too. The power-limit items
+(`GAME.gpupower`, `VR.gpupower`, #80) name the setting and give no value to type, so they pass `words::problems`
+without an exception (reviewed 2026-11-01: `words.rs` unchanged); the check still refuses "Raise the power limit
+slider to +10 %." and "Set the power limit to 330 W." (`workload_gpu::tests`).
 
 An item that is advised (or alerting) offers something to do (ADVICE-ACTION, user report 2026-10-15): at least one
 free step, a purchase, or an item whose steps come first. An item that has none is an observation: `evaluate` shows

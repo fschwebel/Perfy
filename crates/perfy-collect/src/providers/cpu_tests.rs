@@ -1,6 +1,7 @@
 use super::*;
 use perfy_model::time::{QpcInstant, Timestamp};
 use perfy_win::cpu::{Cache, Core, GroupMask, Topology};
+use std::collections::BTreeMap;
 
 fn mask(bits: u64) -> Vec<GroupMask> {
     vec![GroupMask {
@@ -200,15 +201,49 @@ fn a_second_processor_group_continues_the_numbering() {
 
 // --- PDH instances --------------------------------------------------------------------------------------------
 
+/// PG-07: a pair is any two numbers ("0,64" and "0,127" name processors of one node over two groups); signs, spaces,
+/// other characters, a third part and a number beyond its type are refused.
 #[test]
 fn instance_names_are_parsed() {
-    assert_eq!(parse_instance("0,5"), Instance::Lp(0, 5));
-    assert_eq!(parse_instance("1,63"), Instance::Lp(1, 63));
+    assert_eq!(parse_instance("0,5"), Instance::Pair(0, 5));
+    assert_eq!(parse_instance("1,63"), Instance::Pair(1, 63));
+    assert_eq!(parse_instance("0,64"), Instance::Pair(0, 64));
+    assert_eq!(parse_instance("0,127"), Instance::Pair(0, 127));
     assert_eq!(parse_instance("0,_Total"), Instance::GroupTotal(0));
     assert_eq!(parse_instance("_Total"), Instance::Total);
-    for other in ["", "0", "0,64", "0,+1", "x,1", "0,1,2", "0,-1"] {
-        assert_eq!(parse_instance(other), Instance::Other, "{other}");
+    for other in [
+        "",
+        "0",
+        "0,+1",
+        "+0,1",
+        "x,1",
+        "0,1,2",
+        "0,-1",
+        " 0,1",
+        "0, 1",
+        ",1",
+        "0,",
+        "65536,0",
+        "0,4294967296",
+        "0,_total",
+    ] {
+        assert_eq!(parse_instance(other), Instance::Other, "{other:?}");
     }
+}
+
+/// Fault battery (AGENTS.md §15): no instance string makes the parser panic.
+#[test]
+fn any_instance_string_parses_without_a_panic() {
+    perfy_testkit::check("cpu-instance-parse", 20_000, |rng, _| {
+        let alphabet = b"0123456789,_Total+- x\xff";
+        let len = rng.below(12) as usize;
+        let bytes: Vec<u8> = (0..len)
+            .map(|_| alphabet[rng.below(alphabet.len() as u64) as usize])
+            .collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let _ = parse_instance(&text);
+        Ok(())
+    });
 }
 
 #[test]
@@ -225,7 +260,7 @@ fn per_lp_keeps_valid_items_of_known_processors_only() {
         item("0,7", f64::NAN),
         item("0,6", 60.0),
     ];
-    let v = per_lp(&l.lookup(), 8, &samples);
+    let v = per_lp(&InstanceMap::by_group(&l), 8, &samples);
     assert_eq!(
         v,
         [Some(10.0), None, None, None, None, None, Some(60.0), None]
@@ -318,7 +353,7 @@ fn raw_readings_keep_valid_items_of_known_processors_only() {
         status,
     };
     let v = raw_per_lp(
-        &l.lookup(),
+        &InstanceMap::by_group(&l),
         l.lps.len(),
         &[
             raw("0,0", 0),
@@ -669,9 +704,12 @@ fn os_resume_makes_the_next_rate_sample_invalid() {
 
 /// This machine (Ryzen 9 9950X3D): 32 logical processors, 16 cores, 2 CCDs; clocks within physical range.
 /// Prints the sample() duration (run with `--no-capture`).
+/// PG-07: one processor group and one NUMA node, so the instances are read by group and name all 32 processors.
 #[test]
 fn hw_cpu_layout_and_clock_ranges() {
     let mut p = CpuProvider::new().unwrap();
+    assert_eq!(p.instances.scheme, Scheme::Group);
+    assert_eq!(p.instances.len(), 32);
     assert_eq!(p.layout.lps.len(), 32);
     assert_eq!(p.layout.cores.len(), 16);
     assert_eq!(p.layout.ccds.len(), 2);
@@ -706,4 +744,253 @@ fn hw_cpu_layout_and_clock_ranges() {
         times[times.len() / 2],
         times[times.len() - 1]
     );
+}
+
+// --- PDH instance schemes (PG-07) -------------------------------------------------------------------------------
+
+/// A topology of single-thread cores: `sizes[g]` logical processors in processor group `g`, the NUMA node of each
+/// one given by `node` from its position in (group, number) order. The fixtures of PG-07 (several groups, several
+/// NUMA nodes) come from it.
+fn grouped(sizes: &[u8], node: impl Fn(usize) -> u32) -> Topology {
+    let mut cores = Vec::new();
+    let mut nodes: BTreeMap<u32, BTreeMap<u16, u64>> = BTreeMap::new();
+    let mut k = 0usize;
+    for (g, &size) in sizes.iter().enumerate() {
+        let group = u16::try_from(g).unwrap();
+        for n in 0..size {
+            cores.push(Core {
+                smt: false,
+                efficiency_class: 0,
+                processors: vec![GroupMask {
+                    group,
+                    mask: 1u64 << n,
+                }],
+            });
+            *nodes.entry(node(k)).or_default().entry(group).or_default() |= 1u64 << n;
+            k += 1;
+        }
+    }
+    Topology {
+        cores,
+        numa_nodes: nodes
+            .into_iter()
+            .map(|(id, masks)| {
+                (
+                    id,
+                    masks
+                        .into_iter()
+                        .map(|(group, mask)| GroupMask { group, mask })
+                        .collect(),
+                )
+            })
+            .collect(),
+        ..Topology::default()
+    }
+}
+
+/// The instance names `"A,B"` of `pairs`.
+fn names(pairs: impl IntoIterator<Item = (u32, u32)>) -> Vec<String> {
+    pairs.into_iter().map(|(a, b)| format!("{a},{b}")).collect()
+}
+
+/// The layout positions `map` gives `names`, in order.
+fn positions(map: &InstanceMap, names: &[String]) -> Vec<Option<usize>> {
+    names.iter().map(|n| map.position(n)).collect()
+}
+
+/// One group and one NUMA node (this machine's case): every scheme gives the same names; the group reading is kept.
+#[test]
+fn one_group_and_one_node_keep_the_group_reading() {
+    let t = grouped(&[32], |_| 0);
+    let l = Layout::from_topology(&t).unwrap();
+    let all = names((0..32).map(|n| (0, n)));
+    let m = InstanceMap::choose(all.iter().map(String::as_str), &l, &t);
+    assert_eq!(m.scheme, Scheme::Group);
+    assert_eq!(positions(&m, &all), (0..32).map(Some).collect::<Vec<_>>());
+}
+
+/// PG-07: two processor groups of 64 and one NUMA node, the instances named by group ("0,0" to "1,63"): every
+/// processor of the second group gets its values (before, "1,x" mapped, but see the next test for "0,64").
+#[test]
+fn two_groups_named_by_group_map_every_processor() {
+    let t = grouped(&[64, 64], |_| 0);
+    let l = Layout::from_topology(&t).unwrap();
+    let all = names((0..2).flat_map(|g| (0..64).map(move |n| (g, n))));
+    let m = InstanceMap::choose(all.iter().map(String::as_str), &l, &t);
+    assert_eq!(m.scheme, Scheme::Group);
+    assert_eq!(positions(&m, &all), (0..128).map(Some).collect::<Vec<_>>());
+}
+
+/// Regression (PG-07, BC-2685): one NUMA node over two groups of 64, the instances named "0,0" to "0,127" (node,
+/// index in the node): the processors from 64 on map to the second group; before, "0,64" was refused and those 64
+/// processors had no `cpu.busy`.
+#[test]
+fn one_node_over_two_groups_named_by_node_index_maps_the_second_group() {
+    let t = grouped(&[64, 64], |_| 0);
+    let l = Layout::from_topology(&t).unwrap();
+    let all = names((0..128).map(|k| (0, k)));
+    let m = InstanceMap::choose(all.iter().map(String::as_str), &l, &t);
+    assert_eq!(m.scheme, Scheme::NodeIndex);
+    assert_eq!(m.position("0,64"), l.lookup().get(&(1, 0)).copied());
+    assert_eq!(positions(&m, &all), (0..128).map(Some).collect::<Vec<_>>());
+}
+
+/// Regression (PG-07, BC-2685): two NUMA nodes of 16 in one group, the instances named by node and index in the
+/// node ("1,0" to "1,15" for the second node): the second node's processors get their values; before, "1,x" named
+/// a group that does not exist and those 16 processors had none.
+#[test]
+fn two_nodes_in_one_group_named_by_node_index() {
+    let t = grouped(&[32], |k| u32::from(k >= 16));
+    let l = Layout::from_topology(&t).unwrap();
+    let all = names((0..2).flat_map(|node| (0..16).map(move |k| (node, k))));
+    let m = InstanceMap::choose(all.iter().map(String::as_str), &l, &t);
+    assert_eq!(m.scheme, Scheme::NodeIndex);
+    assert_eq!(m.position("1,0"), Some(16));
+    assert_eq!(positions(&m, &all), (0..32).map(Some).collect::<Vec<_>>());
+}
+
+/// PG-07: the same two nodes named by node and number in the group ("1,16" to "1,31").
+#[test]
+fn two_nodes_in_one_group_named_by_node_and_number() {
+    let t = grouped(&[32], |k| u32::from(k >= 16));
+    let l = Layout::from_topology(&t).unwrap();
+    let all = names((0..32).map(|n| (u32::from(n >= 16), n)));
+    let m = InstanceMap::choose(all.iter().map(String::as_str), &l, &t);
+    assert_eq!(m.scheme, Scheme::NodeNumber);
+    assert_eq!(positions(&m, &all), (0..32).map(Some).collect::<Vec<_>>());
+}
+
+/// PG-07: two balanced groups of 56 with one NUMA node each (a 112-processor part): the readings agree, every
+/// processor maps once.
+#[test]
+fn two_balanced_groups_of_56_map_every_processor() {
+    let t = grouped(&[56, 56], |k| u32::from(k >= 56));
+    let l = Layout::from_topology(&t).unwrap();
+    let all = names((0..2).flat_map(|g| (0..56).map(move |n| (g, n))));
+    let m = InstanceMap::choose(all.iter().map(String::as_str), &l, &t);
+    assert_eq!(positions(&m, &all), (0..112).map(Some).collect::<Vec<_>>());
+}
+
+/// Garbage (AGENTS.md §15): duplicate names, missing names, more names than processors, numbers above u32, totals
+/// only, an empty list, a topology without NUMA records: a partial map (or today's reading), never a panic, and a
+/// name never maps to a position outside the layout.
+#[test]
+fn garbage_instance_names_give_a_partial_map() {
+    let t = grouped(&[8], |_| 0);
+    let l = Layout::from_topology(&t).unwrap();
+    let lists: [&[&str]; 6] = [
+        &["0,0", "0,0", "0,1"],
+        &["0,3"],
+        &[
+            "0,0", "0,1", "0,2", "0,3", "0,4", "0,5", "0,6", "0,7", "0,8", "0,9", "7,7",
+        ],
+        &["0,4294967296", "65536,0", "-1,0", "0,+1", "0,1,2", ","],
+        &["_Total", "0,_Total"],
+        &[],
+    ];
+    for list in lists {
+        let m = InstanceMap::choose(list.iter().copied(), &l, &t);
+        for name in list {
+            assert!(m.position(name).is_none_or(|i| i < l.lps.len()), "{name}");
+        }
+    }
+    let bare = Topology {
+        numa_nodes: Vec::new(),
+        ..grouped(&[8], |_| 0)
+    };
+    let m = InstanceMap::choose(["0,0", "0,1"], &l, &bare);
+    assert_eq!(m.scheme, Scheme::Group);
+    assert_eq!(m.position("0,1"), Some(1));
+}
+
+/// PG-07, property: on random topologies (1 to 3 groups of 1 to 64 processors, 1 to 4 NUMA nodes as contiguous runs
+/// of the (group, number) order, cores listed in any order) and the names of a random scheme, the chosen map gives
+/// every name the processor the scheme names and maps each processor once. As Windows forms groups, a node that
+/// spans groups holds them whole (a node splits only when it is larger than a group); a topology where a node
+/// holds part of a group and part of another is not generated, since there two schemes can name every processor
+/// differently (found by this test: groups of 43 and 8, nodes of 8 and 43).
+#[test]
+fn the_chosen_map_recovers_the_scheme_of_the_names() {
+    perfy_testkit::check("cpu-instance-schemes", 3000, |rng, _| {
+        let groups = 1 + rng.below(3) as usize;
+        let sizes: Vec<u8> = (0..groups).map(|_| 1 + rng.below(64) as u8).collect();
+        let total: usize = sizes.iter().map(|s| usize::from(*s)).sum();
+        let node_count = (1 + rng.below(4) as usize).min(total);
+        let mut cuts: Vec<usize> = (1..total).collect();
+        let mut chosen: Vec<usize> = Vec::new();
+        while chosen.len() + 1 < node_count {
+            let i = rng.below(cuts.len() as u64) as usize;
+            chosen.push(cuts.swap_remove(i));
+        }
+        chosen.sort_unstable();
+        let node_of = |k: usize| chosen.iter().filter(|c| **c <= k).count() as u32;
+        let mut t = grouped(&sizes, node_of);
+        let n = t.cores.len();
+        for i in (1..n).rev() {
+            let j = rng.below(i as u64 + 1) as usize;
+            t.cores.swap(i, j);
+        }
+        let l = Layout::from_topology(&t).map_err(|e| e.to_string())?;
+        // (group, number) in order, with the node of each.
+        let lps: Vec<(u16, u8, u32)> = sizes
+            .iter()
+            .enumerate()
+            .flat_map(|(g, &s)| (0..s).map(move |num| (g as u16, num)))
+            .enumerate()
+            .map(|(k, (g, num))| (g, num, node_of(k)))
+            .collect();
+        let mut groups_of: BTreeMap<u32, std::collections::BTreeSet<u16>> = BTreeMap::new();
+        for &(g, _, node) in &lps {
+            groups_of.entry(node).or_default().insert(g);
+        }
+        let whole = groups_of.iter().all(|(node, gs)| {
+            gs.len() == 1 || lps.iter().all(|&(g, _, n)| !gs.contains(&g) || n == *node)
+        });
+        if !whole {
+            return Ok(());
+        }
+        let scheme = match rng.below(3) {
+            0 => Scheme::Group,
+            1 => Scheme::NodeIndex,
+            _ => Scheme::NodeNumber,
+        };
+        let mut index_in_node: BTreeMap<u32, u32> = BTreeMap::new();
+        let pairs: Vec<((u32, u32), (u16, u8))> = lps
+            .iter()
+            .map(|&(g, num, node)| {
+                let k = index_in_node.entry(node).or_default();
+                let pair = match scheme {
+                    Scheme::Group => (u32::from(g), u32::from(num)),
+                    Scheme::NodeIndex => (node, *k),
+                    Scheme::NodeNumber => (node, u32::from(num)),
+                };
+                *k += 1;
+                (pair, (g, num))
+            })
+            .collect();
+        let mut distinct: Vec<(u32, u32)> = pairs.iter().map(|(p, _)| *p).collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        if distinct.len() != pairs.len() {
+            return Ok(()); // this scheme cannot name this machine (a node with two processors of one number)
+        }
+        let all = names(pairs.iter().map(|(p, _)| *p));
+        let m = InstanceMap::choose(all.iter().map(String::as_str), &l, &t);
+        let lookup = l.lookup();
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, (_, lp)) in all.iter().zip(&pairs) {
+            let want = lookup.get(lp).copied();
+            let got = m.position(name);
+            if got != want {
+                return Err(format!(
+                    "{scheme:?} {sizes:?} nodes {chosen:?}: {name} gave {got:?}, want {want:?} ({:?})",
+                    m.scheme
+                ));
+            }
+            if !seen.insert(got) {
+                return Err(format!("{name} maps a processor twice"));
+            }
+        }
+        Ok(())
+    });
 }

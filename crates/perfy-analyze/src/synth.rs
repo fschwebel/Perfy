@@ -713,7 +713,11 @@ pub fn process_tick(i: &SecondInput) -> Option<ProcessTick> {
             // The reference machine's processes run in the console session.
             session: Some(1),
             // A `perfy run` tree (DEC-99 item 4) is stored as its rows' run flag.
-            in_run: p.label == Some(crate::workload::Workload::Build),
+            in_run: matches!(
+                p.label,
+                Some(crate::workload::Workload::Build | crate::workload::Workload::Render)
+            ),
+            run_render: p.label == Some(crate::workload::Workload::Render),
             gpu: Some(p.gpu.iter().fold(GpuUse::default(), |a, g| GpuUse {
                 util_3d: a.util_3d.max(g.util_3d),
                 util_compute: a.util_compute.max(g.util_compute),

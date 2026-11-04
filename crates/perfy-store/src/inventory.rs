@@ -177,7 +177,8 @@ pub fn record(conn: &mut Connection, snapshot: &Snapshot) -> rusqlite::Result<Re
 /// Stores `snapshot` if its facts differ from the last stored snapshot, with one `InventoryChange` event per
 /// differing key, in one transaction. No event for: an indexed key that appears while no key of the previous
 /// snapshot has its field ([`new_field`]); a key without an index that appears for the first time in any stored
-/// snapshot ([`new_key`], LUI-08: a release that adds `system.manufacturer`; `seen` holds the stored keys); a
+/// snapshot, device counts included ([`new_key`], LUI-08: a release that adds `system.manufacturer`; DEC-171,
+/// LV-02: 0.1.798 adding `battery.count`; `seen` holds the stored keys); a
 /// `not_available.*` placeholder ([`is_placeholder`]), which records why a fact is missing, not a fact.
 pub fn record_with(
     conn: &mut Connection,
@@ -309,9 +310,9 @@ fn fields(snapshot: &Snapshot) -> std::collections::BTreeSet<String> {
 
 /// An indexed key added while no key of the previous snapshot had its field: the collector learned a new fact
 /// (a release that adds `gpu.N.name` or `net.N.alias`), not a hardware change, so no event is written (CR-R10-F01:
-/// the first snapshot after the upgrade wrote one `(absent) -> <alias>` event per interface). The device counts
-/// (`gpu.count`, `net.count`) and keys without an index keep their events, so a first device of a kind is still
-/// recorded by its count.
+/// the first snapshot after the upgrade wrote one `(absent) -> <alias>` event per interface). A key without an
+/// index follows [`new_key`]; the collector writes each device count whenever its listing succeeds, 0 included, so
+/// a first device of a kind changes a count already recorded, which keeps its event.
 fn new_field(known: &std::collections::BTreeSet<String>, c: &inventory::Change) -> bool {
     c.old.is_none() && field(&c.key).is_some_and(|f| !known.contains(&f))
 }
@@ -321,14 +322,13 @@ fn is_placeholder(key: &str) -> bool {
     key.starts_with("not_available.")
 }
 
-/// Whether `c` adds a key without an index other than a device count (`gpu.count`) or a query error
-/// (`x3d.error`, `power.error`; R18-F04: the first error of a family is an event): such a key is new to the
-/// inventory (a release that starts collecting it) unless an earlier snapshot had it.
+/// Whether `c` adds a key without an index other than a query error (`x3d.error`, `power.error`; R18-F04: the
+/// first error of a family is a change of state, so an event): such a key is new to the inventory (a release that
+/// starts collecting it) unless an earlier snapshot had it, and sets its baseline without an event. Device counts
+/// follow the rule (DEC-171, LV-02: the 0.1.798 upgrade wrote `battery.count: (absent) -> 0`); a count recorded
+/// before that disappears or comes back keeps its events.
 fn new_key(c: &inventory::Change) -> bool {
-    c.old.is_none()
-        && field(&c.key).is_none()
-        && !c.key.ends_with(".count")
-        && !c.key.ends_with(".error")
+    c.old.is_none() && field(&c.key).is_none() && !c.key.ends_with(".error")
 }
 
 /// The id of the last snapshot row, for tests and diagnostics.
@@ -611,9 +611,9 @@ mod tests {
     }
 
     /// CR-R10-F01 (BC-248): a release that adds per-device fields (`gpu.N.name`, `net.N.entity`, `net.N.alias`)
-    /// wrote one `(absent) -> value` event per device at the first snapshot after the upgrade. Now only the
-    /// unindexed `net.count` gets one; a field the previous snapshot already had keeps its events (a second
-    /// interface, a renamed one, a removed one).
+    /// wrote one `(absent) -> value` event per device at the first snapshot after the upgrade. Now none does, the
+    /// new `net.count` included (DEC-171); a field the previous snapshot already had keeps its events (a second
+    /// interface, a renamed one, a removed one), and so does a count recorded before.
     fn change_keys(conn: &Connection) -> Vec<String> {
         event::load_range(conn, Timestamp::from_secs(0), Timestamp::from_secs(1000))
             .expect("events")
@@ -651,8 +651,8 @@ mod tests {
     }
 
     /// LUI-08 (BC-248): after an upgrade, keys without an index that no stored snapshot had (`system.manufacturer`)
-    /// write no event; the agent's first report replaces its `not_available.*` placeholder without an event; a
-    /// key seen before still writes its events, and so does a device count.
+    /// write no event, a device count included (DEC-171); the agent's first report replaces its `not_available.*`
+    /// placeholder without an event; a key seen before still writes its events.
     #[test]
     fn keys_new_to_every_snapshot_and_placeholders_write_no_event() {
         let dir = TestDir::new("store-inventory-new-keys");
@@ -679,7 +679,7 @@ mod tests {
             ),
         )
         .expect("record");
-        assert_eq!(change_keys(&conn), ["usb.count: (absent) -> 3"]);
+        assert!(change_keys(&conn).is_empty(), "{:?}", change_keys(&conn));
         let reported = [
             ("game_mode", "on"),
             ("system.manufacturer", "Micro-Star International Co., Ltd."),
@@ -687,7 +687,7 @@ mod tests {
             ("wsl.config", "absent"),
         ];
         record(&mut conn, &snap(30, &reported)).expect("record");
-        assert_eq!(change_keys(&conn).len(), 1, "{:?}", change_keys(&conn));
+        assert!(change_keys(&conn).is_empty(), "{:?}", change_keys(&conn));
         let mut off = reported;
         off[0] = ("game_mode", "off");
         record(&mut conn, &snap(40, &off)).expect("record");
@@ -698,7 +698,6 @@ mod tests {
         assert_eq!(
             change_keys(&conn),
             [
-                "usb.count: (absent) -> 3",
                 "game_mode: on -> off",
                 "game_mode: off -> (absent)",
                 "game_mode: (absent) -> off",
@@ -727,7 +726,7 @@ mod tests {
             record(&mut conn, &snap(20, &upgraded)).expect("record"),
             Recorded {
                 stored: true,
-                changes: 1
+                changes: 0
             }
         );
         let mut later = upgraded.to_vec();
@@ -755,12 +754,51 @@ mod tests {
                 .collect();
         assert_eq!(
             keys,
+            ["net.0.alias", "net.1.alias", "net.1.entity", "net.count"]
+        );
+    }
+
+    /// LV-02 (DEC-171, BC-248): the 0.1.798 upgrade recorded batteries for the first time and wrote
+    /// `battery.count: (absent) -> 0` as a hardware change. A count that no stored snapshot had sets its baseline
+    /// without an event; a later change of its value is an event.
+    #[test]
+    fn a_count_recorded_for_the_first_time_sets_its_baseline() {
+        let dir = TestDir::new("store-inventory-first-count");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        record(&mut conn, &snap(10, &[("cpu.name", "AMD Ryzen 9 9950X3D")])).expect("record");
+        let upgraded = [("battery.count", "0"), ("cpu.name", "AMD Ryzen 9 9950X3D")];
+        assert_eq!(
+            record(&mut conn, &snap(20, &upgraded)).expect("record"),
+            Recorded {
+                stored: true,
+                changes: 0
+            }
+        );
+        let mut ups = upgraded;
+        ups[0] = ("battery.count", "1");
+        record(&mut conn, &snap(30, &ups)).expect("record");
+        assert_eq!(change_keys(&conn), ["battery.count: 0 -> 1"]);
+    }
+
+    /// LV-02 (DEC-171): a count recorded before that disappears or comes back keeps its events.
+    #[test]
+    fn a_count_recorded_then_removed_keeps_its_events() {
+        let dir = TestDir::new("store-inventory-count-gone");
+        let mut conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let cpu = ("cpu.name", "AMD Ryzen 9 9950X3D");
+        record(&mut conn, &snap(10, &[cpu])).expect("record");
+        record(&mut conn, &snap(20, &[("battery.count", "0"), cpu])).expect("record");
+        record(&mut conn, &snap(30, &[cpu, ("disk.count", "3")])).expect("record");
+        record(
+            &mut conn,
+            &snap(40, &[("battery.count", "0"), cpu, ("disk.count", "3")]),
+        )
+        .expect("record");
+        assert_eq!(
+            change_keys(&conn),
             [
-                "net.count",
-                "net.0.alias",
-                "net.1.alias",
-                "net.1.entity",
-                "net.count"
+                "battery.count: 0 -> (absent)",
+                "battery.count: (absent) -> 0"
             ]
         );
     }

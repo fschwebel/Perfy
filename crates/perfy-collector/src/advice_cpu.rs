@@ -1,6 +1,6 @@
 //! The CPU-family telemetry of the day-0 rules D12 and D14 (cpu-support.md §7.2, advisor.md §3; next step 60,
-//! CPU-TELEMETRY), read from the store over the last [`CPU_DAYS`] days one UTC-day slice at a time (at most 86,400
-//! samples of one series per read), folded as they are read:
+//! CPU-TELEMETRY), read from the store over the last [`CPU_DAYS`] days in 24 h slices ending now (at most 86 400
+//! points of a 1 s series per read; `read_series` has no cap of its own, N3F-F06), folded as they are read:
 //!
 //! - D12, per integrated GPU of the inventory (`gpu.<i>.kind` `integrated`, matched to its `gpu.util.3d` series by
 //!   the PCI vendor and device `gpu.<i>.device`): its 3D use in the seconds the classifier labelled in use

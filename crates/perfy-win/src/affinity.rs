@@ -15,9 +15,10 @@
 use crate::cpu::{GroupMask, Topology};
 use crate::error::{Error, Result};
 use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::System::Kernel::PROCESSOR_NUMBER;
 use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessorNumber, GetCurrentThread, GetThreadGroupAffinity, SetThreadGroupAffinity,
+    GetCurrentProcessorNumberEx, GetCurrentThread, GetThreadGroupAffinity, SetThreadGroupAffinity,
 };
 
 /// A logical processor: its processor group and its number in the group (0-63).
@@ -124,16 +125,17 @@ pub fn pin_thread(lp: Lp) -> Result<Affinity> {
     })
 }
 
-/// The logical processor the calling thread runs on now: the thread's group (a thread with a group affinity runs
-/// only in that group) and `GetCurrentProcessorNumber`, its number in that group *(Microsoft Learn, from
-/// knowledge)*. `None` when the group cannot be read.
+/// The logical processor the calling thread runs on now: its group and its number in that group, both from one
+/// `GetCurrentProcessorNumberEx` call (N3B-F07; cpu-support.md section 4.2). `None` for a number of 64 or more,
+/// which a processor group cannot have.
 pub fn current_processor() -> Option<Lp> {
-    let group = thread_affinity().ok()?.group;
-    // SAFETY: no arguments, no preconditions.
-    let number = unsafe { GetCurrentProcessorNumber() };
-    Some(Lp {
-        group,
-        number: u8::try_from(number).ok()?,
+    let mut p = PROCESSOR_NUMBER::default();
+    // SAFETY: `p` is a writable PROCESSOR_NUMBER (integer fields only, any bytes valid) that outlives the call; the
+    // function has no other precondition and no failure return.
+    unsafe { GetCurrentProcessorNumberEx(&mut p) };
+    (p.Number < 64).then_some(Lp {
+        group: p.Group,
+        number: p.Number,
     })
 }
 
@@ -194,5 +196,55 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    /// N3B-F07: pinned to each logical processor of its group in turn, the thread reads that processor back,
+    /// group included, from `GetCurrentProcessorNumberEx` (the sleep makes the scheduler move it first).
+    #[test]
+    fn os_the_current_processor_is_the_pinned_one_in_its_group() {
+        let before = thread_affinity().unwrap();
+        let mut checked = Vec::new();
+        for number in 0..64u8 {
+            if before.mask & 1u64.checked_shl(u32::from(number)).unwrap_or(0) == 0 {
+                continue;
+            }
+            let lp = Lp {
+                group: before.group,
+                number,
+            };
+            pin_thread(lp).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            assert_eq!(current_processor(), Some(lp));
+            checked.push(lp);
+        }
+        set_thread_affinity(before).unwrap();
+        assert!(!checked.is_empty());
+    }
+
+    /// N4-WIN-04: `current_processor` takes the group and the number from one `GetCurrentProcessorNumberEx` call
+    /// (N3B-F07). With one processor group, as on this machine, the os_ test above also passes with the old two
+    /// reads (the thread's affinity group and `GetCurrentProcessorNumber`), so this scan keeps them out of the
+    /// function's body.
+    #[test]
+    fn current_processor_reads_its_group_and_number_from_one_call() {
+        let src = include_str!("affinity.rs");
+        let start = src
+            .find("pub fn current_processor() -> Option<Lp> {")
+            .unwrap();
+        assert!(
+            start < src.find("mod tests {").unwrap(),
+            "the function, not this test"
+        );
+        let rest = &src[start..];
+        let body = &rest[..rest.find("\n}\n").unwrap()];
+        assert_eq!(
+            body.matches("GetCurrentProcessorNumber").count(),
+            1,
+            "{body}"
+        );
+        assert!(body.contains("GetCurrentProcessorNumberEx("), "{body}");
+        for old in ["GetThreadGroupAffinity", "thread_affinity("] {
+            assert!(!body.contains(old), "{old} in current_processor: {body}");
+        }
     }
 }

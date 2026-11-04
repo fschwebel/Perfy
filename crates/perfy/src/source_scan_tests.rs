@@ -1,8 +1,9 @@
 //! Test support of the source scans (BC-2402): a Rust source without its `#[cfg(test)]` items, each left out up
 //! to its own end, so the production code after a test item is scanned. Used by `ui::tests` (Debug formatting,
-//! small text) and, through `#[path]`, by the `ui_shell` (literal glyphs) and `ui_wording` (planning ids, CCD
-//! names) tests. Each crate with a source scan has its own copy (the same as `perfy-broker`'s; `perfy-collector`'s
-//! `tests/process_creation.rs` has its own variant); nothing is shared across crates.
+//! small text), `ui::local::tests` (the Windows folder, BC-74) and, through `#[path]`, by the `ui_shell` (literal
+//! glyphs) and `ui_wording` (planning ids, CCD names) tests. Each crate with a source scan has its own copy (the
+//! same as `perfy-broker`'s); the process-creation scan (`ui::local::tests`, BC-2610) uses the collector's scanner
+//! instead, `perfy-collector/tests/support/process_scan.rs`, through `#[path]` (N4-PRIV-02).
 
 /// The attribute whose item is left out.
 const MARKER: &str = "#[cfg(test)]";

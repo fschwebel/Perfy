@@ -6,6 +6,7 @@
 //!
 //! usage: `power_cap_probe` (standard output only). Exit code 0 also when ADLX is missing or refused.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
 use perfy_gpu_amd::dump::Options;

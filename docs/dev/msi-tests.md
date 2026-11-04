@@ -14,7 +14,7 @@ variant; the other cases are plan lines.
 |---|---|
 | `scripts/admin/steps/msi-install.ps1` | staged install: SG2-39 policy re-read, msiexec `/i` with `READER_SID` and `ADDLOCAL=Core,FrameTiming`, pre/post machine state, post-install checks (§7.10 "Staged install steps") |
 | `scripts/admin/steps/msi-upgrade.ps1` (M4b.9) | staged major upgrade of the one installed product with `ADDLOCAL=Core,FrameTiming,Broker` and `RMSDK_DIR="C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin"` (the one folder `PerfyBrokerOn` accepts); preconditions: one installed product, the SDK's `Device.dll` and `Platform.dll` in that folder, a lint record with `broker_features: rmsdk`; post-upgrade checks of both services and the MSI-T4 checks (below) |
-| `scripts/admin/steps/msi-upgrade-pawnio.ps1` (M9.14, after SG5) | `msi-upgrade` with `PAWNIO_DIR="C:\Program Files\PawnIO"` (the one folder `PerfyBrokerOn` accepts for it); extra precondition `PawnIOLib.dll` in that folder; `PawnioDir` checked after the upgrade. Both upgrade steps check the PawnIO modules in `C:\Program Files\Perfy\pawnio\` against the pins |
+| `scripts/admin/steps/msi-upgrade-pawnio.ps1` (M9.14, after SG5) | `msi-upgrade` with `PAWNIO_DIR="C:\Program Files\PawnIO"` (the one folder `PerfyBrokerOn` accepts for it); extra precondition `PawnIOLib.dll` in that folder; `PawnioDir` checked after the upgrade. A `PawnioDisabled` (or `RmsdkDisabled`) set before the step is a prior state with its own passed step `prior-<mark>`: while it stays set, its helper check records the state instead of judging it (and fails if a helper of that source is reported Running or listed, after the evidence wait or again at the end of the checks, ADM-SR-02, ADM-SR-08), `machine-state` does not count it and no PawnIO helper process is expected; `pawnio-reenable` clears it (UPGRADE-PRIOR-OFF). Both upgrade steps refuse to start (precondition, exit code 2) while the running broker's error events show a safety stop it could not write (a `could not be persisted` event since its start while its mark is not in `HKLM\SOFTWARE\Perfy`, or a read that reaches the cap of 200 events; ADM-SR-01, ADM-SR-07: events never clear a hold): the broker restart would end it. `pawnio-reenable` clears nothing in that state (step `unwritten-hold`). Both upgrade steps check the PawnIO modules in `C:\Program Files\Perfy\pawnio\` against the pins |
 | `scripts/admin/steps/msi-uninstall.ps1`, `msi-uninstall-purge.ps1` | staged uninstall of the one installed product, without and with `PERFY_PURGE=1`, removal checks |
 | `scripts/admin/reader-sid.ps1` | the reader SID from the user's non-elevated session |
 | `Get-PerfyMachineState` (PerfyAdmin) | filtered pre/post snapshot: Perfy* services, service SID in 544/558/559, `HKLM\SOFTWARE\Perfy`, Run value, both event sources, install folder, `C:\ProgramData\Perfy*`, products of the UpgradeCode; since SG6D-F06 also the staging folders, the IFEO (Exploit protection) keys of Perfy's images, the `Perfy.` pipes, `Perfy_PM`, the ARP entries, the products' cached packages and which cached packages read before are still on disk |
@@ -295,15 +295,26 @@ restart when it asks for one, `sandbox-msi-tests.ps1` with the release package a
 package's launch condition needs the runtime; a Sandbox has none), the user opens the `.wsb` (about 15 minutes).
 The temporary account's password is shown once in the elevated window, after the transcript stopped; no file,
 transcript or result JSON holds it (it is written straight to the console, never passed to a function), and it is
-shown only when the membership, expiry and package-hash checks passed. Type it at the `runas` prompt rather than
-pasting it (clipboard history), and close the elevated window after use. The account expires one day ahead, and the
-account, its profile and its case folder are deleted by `std-account-remove`, which copies `results\` first (plain
-files owned by the account only). `std-account-remove` processes only the case folders this tool created (owned by
-Administrators with the protected DACL); any other `PerfyStd-*` folder is reported and left untouched.
+shown only when the membership, expiry and package-hash checks passed; a check that fails deletes the case folder and
+the account again before the step stops (`std-rollback`), and the result names `std-account-remove` only when that
+did not complete. Type it at the `runas` prompt rather than pasting it (clipboard history), and close the elevated
+window after use. The account expires one day ahead.
+`std-account-remove` deletes the account, ends its processes and removes its profile first; only once the account, its
+processes, its profile and its Users membership all read back gone does it copy `results\` (plain files owned by the
+account only, at most 64 MiB per case folder; a file past that is named in the result and not copied) and delete the
+case folder. A case folder whose account, processes or profile are still there is kept and reported
+(`std-folder-kept`): close every window of the account (the `runas` window), then run `std-account-remove` again.
+A test account that no case folder names loses its processes and profile first and is deleted last, so it stays the
+record of its SID until they are gone. `std-account-remove` processes only the case folders this tool created (owned
+by Administrators with the protected DACL, with or without their `results\`); any other `PerfyStd-*` folder is
+reported and left untouched.
 
-`sandbox-feature-enable` leaves the Windows Sandbox optional feature enabled. To disable it again after the tests,
-in an elevated window: `dism /Online /Disable-Feature /FeatureName:Containers-DisposableClientVM /Quiet /NoRestart`,
-then restart. The step runs `dism` with `/LimitAccess`, so it makes no Windows Update request; if the feature payload
+`sandbox-feature-enable` records the state of the Windows Sandbox optional feature before it changes anything
+(`sandbox.before` in its result) and the command that restores that state (`sandbox.undo`, BC-2620), and leaves the
+feature enabled. When the step enabled the feature, it prints that command: after the tests, run it in an elevated
+window (`dism /Online /Disable-Feature /FeatureName:Containers-DisposableClientVM /Quiet /NoRestart`), then restart.
+When the feature was enabled before the step, the step changes nothing, records no command and says that the feature
+stays enabled. The step runs `dism` with `/LimitAccess`, so it makes no Windows Update request; if the feature payload
 is not present locally, the step reports a non-zero `dism` exit and the feature can be added from local media.
 
 Not covered: MSI-T6 with the source deleted is covered by `T6-repair-by-product-code` (1612 without a source), and

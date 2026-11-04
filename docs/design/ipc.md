@@ -231,7 +231,7 @@ requests. Layouts in §6.4.
 | Request | Fields | Rules |
 |---|---|---|
 | `Processes` (UIR-39) | – | the process rows of the latest tick that the runtime's sink handed to the store (top-N union, "other" bucket, foreground), with the time since the previous tick of the same group; none until a group gave two ticks. Kept in memory only (the live ring), never read from the store. A row's Windows session is never sent |
-| `Timeline` (UIR-40) | `from`, `to`, `per` (1 second, 2 minute), `workload` (option, 1-7) | the range is widened to whole seconds or minutes and lies within 2000-2200 UTC, at most 6 h per second and 31 days per minute (`BadRequest` beyond); on the query pool; reply `TimelineReply` |
+| `Timeline` (UIR-40) | `from`, `to`, `per` (1 second, 2 minute), `workload` (option, 1-8) | the range is widened to whole seconds or minutes and lies within 2000-2200 UTC, at most 6 h per second and 31 days per minute (`BadRequest` beyond); on the query pool; reply `TimelineReply` |
 | `Explain` (UIR-40) | `at` | the second of `at` within 2000-2200 UTC; at most one `Explain` in flight per caller SID (`QuotaExceeded`; the slot is freed when the pool's job ends, also after a timeout); `BadRequest` without stored data; reply `ExplainReply` |
 | `Health` (UIR-34, SG4-F07, M10.9) | – | page size, page and freelist counts of a fresh view (none when the store cannot be read), the classifier's counters (seconds queued and dropped, label frames written and refused, refused foreground reports and frame targets), the frame-timing capture's gone targets, unconfirmed rows and failed session stops, and the store's disk-full and error flags, as the host last published them (every second); counters count since the start |
 | `QuerySeriesMeans` (UIR-D16 (i)) | as `QuerySeries` | the `QuerySeries` reply with each column's mean (raw samples weigh one, rollup buckets their sample count; within the column's f32 min and max) |
@@ -251,7 +251,7 @@ v4 (`proto_version` 4, SESSIONS-PAGE, ui.md §3.4): one read-only request. Layou
 
 | Request | Fields | Rules |
 |---|---|---|
-| `Sessions` | `from`, `to`, `workload` (option, 1-7) | `from < to` within 2000-2200 UTC, at most 31 days (`BadRequest` beyond, before any read); on the query pool, one of the caller's 2 costly store reads; reply `SessionsReply` |
+| `Sessions` | `from`, `to`, `workload` (option, 1-8) | `from < to` within 2000-2200 UTC, at most 31 days (`BadRequest` beyond, before any read); on the query pool, one of the caller's 2 costly store reads; reply `SessionsReply` |
 
 `SessionsReply` (`perfy_wire::sessions`, filled by `perfy-collector` `ipc::sessions_wire`) holds the workload sessions
 overlapping the range with their summaries and the events of the range. Caps rank by importance (BC-820): over 1024
@@ -312,30 +312,30 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   | `0x08` | `Unsubscribe` | `sub_id` (u64) |
   | `0x09` | `Cancel` | `req_id` (u64) |
   | `0x0A` | `Annotate` (v2) | `from`, `to` (timestamps), `kind` (u8), `text` (text ≤ 480 B) |
-  | `0x0B` | `Mark` (v2) | `action` (u8: 1 start, 2 stop; 3 start and 4 stop with a root, DEC-99 item 4), `label` (text ≤ 64 B), `run` (option of `wall_us` (u64), `exit_code` (u32), `cpu_us` (option of u64)), with codes 3 and 4 `root` (`pid` (u32), `create_time` (i64)). Codes 1 and 2 keep the M7b bytes, so protocol 2 is unchanged for M7b clients; an M7b collector refuses codes 3 and 4 and `perfy run` sends the mark again without the root |
+  | `0x0B` | `Mark` (v2) | `action` (u8: 1 start, 2 stop; 3 start and 4 stop with a root, DEC-99 item 4; 5 start with a root and a workload, DEC-172), `label` (text ≤ 64 B), `run` (option of `wall_us` (u64), `exit_code` (u32), `cpu_us` (option of u64)), with codes 3 to 5 `root` (`pid` (u32), `create_time` (i64)), with code 5 then `workload` (u8 workload code: 8 RENDER only; `perfy run --workload render`; a start without it is BUILD; a new value of an existing message, so no protocol raise: the build ids must match, §2). Codes 1 and 2 keep the M7b bytes, so protocol 2 is unchanged for M7b clients; an M7b collector refuses codes 3 and 4 and `perfy run` sends the mark again without the root |
   | `0x0C` | `Advice` (v2) | `at` (option of timestamp) |
   | `0x0D` | `Compare` (v2) | `a_from`, `a_to`, `b_from`, `b_to` (timestamps), `workload` (option of u8), `label` (option of label) |
-  | `0x89` | `Advice` reply (v2) | `AdviceReply`: `at`, `inventory_at` (option), `from`, `to`, versions (≤ 16), inputs (≤ 16 texts), day-0 items (≤ 48), workload blocks (≤ 7), cross-workload items (≤ 16), events (≤ 256 of time, kind u8, text) |
+  | `0x89` | `Advice` reply (v2) | `AdviceReply`: `at`, `inventory_at` (option), `from`, `to`, versions (≤ 16), inputs (≤ 16 texts), day-0 items (≤ 48), workload blocks (≤ 8), cross-workload items (≤ 16), events (≤ 256 of time, kind u8, text) |
   | `0x8A` | `Compare` reply (v2) | `CompareReply`: filter, sides A and B (name, from, to, units, labelled seconds), metrics (≤ 16 of name, unit, higher-is-better option, estimates A, B and B − A as n, mean, interval bounds options; f64), limiter pairs (≤ 32), warnings (≤ 16), not-checked lines (≤ 16) |
   | `0x0E` | `Processes` (v3) | – |
-  | `0x0F` | `Timeline` (v3) | `from`, `to` (timestamps, `from < to`), `per` (u8: 1 second, 2 minute), `workload` (option of u8, 1-7) |
+  | `0x0F` | `Timeline` (v3) | `from`, `to` (timestamps, `from < to`), `per` (u8: 1 second, 2 minute), `workload` (option of u8, 1-8) |
   | `0x10` | `Explain` (v3) | `at` (timestamp) |
   | `0x11` | `Health` (v3) | – |
   | `0x12` | `QuerySeriesMeans` (v3) | as `QuerySeries` |
   | `0x8B` | `Processes` reply (v3) | option of snapshot: group id (u16), tick, `interval_us` (u64, 1 µs to 1 h), rows (list ≤ 32, each (PID, CreateTime) once) of `pid` (u64), `create_time` (i64), `parent_pid` (u64), image (text ≤ 260 B), `cpu_time` (option of i64 ≥ 0), working set, private bytes (u64), I/O read and written (options of u64), threads (u32), busiest-thread fraction (option of finite f64 ≥ 0), busiest thread id (option of u64), saturated threads (u32), `in_run` (bool), GPU use (option of three finite f64 ≥ 0); other bucket (processes u32, CPU time i64 ≥ 0, private bytes, I/O bytes); foreground (option of `pid`, `create_time`, naming one of the rows) |
-  | `0x8C` | `Timeline` reply (v3) | `from` < `to`, `per`, `workload` (option), runs (≤ 4096) of `from` < `to`, `seconds` (u32), state (u8: 1 idle, 2 limited, 3 unconstrained, 4 capped), limiter (option of name), resources on (≤ 8 names), workload (option), confidence (option of f32 0-1), reason (option of name), tags (≤ 24 names); runs left out (u32); episodes (≤ 256) of start ≤ end, resource (name), sustained (bool), confidence (f32 0-1), workload (option), tags (≤ 24), top images (≤ 3 of text ≤ 1024 B and share); episodes left out; sessions (≤ 256) of start ≤ end, workload (1-7), seconds, limiters (≤ 8 of name and seconds), top images (≤ 3), fps p50 and p1 (options of f32); sessions left out; events (≤ 256, as `AdviceReply`); notes (≤ 8 texts). A name is 1 to 64 B |
+  | `0x8C` | `Timeline` reply (v3) | `from` < `to`, `per`, `workload` (option), runs (≤ 4096) of `from` < `to`, `seconds` (u32), state (u8: 1 idle, 2 limited, 3 unconstrained, 4 capped), limiter (option of name), resources on (≤ 8 names), workload (option), confidence (option of f32 0-1), reason (option of name), tags (≤ 24 names); runs left out (u32); episodes (≤ 256) of start ≤ end, resource (name), sustained (bool), confidence (f32 0-1), workload (option), tags (≤ 24), top images (≤ 3 of text ≤ 1024 B and share); episodes left out; sessions (≤ 256) of start ≤ end, workload (1-8), seconds, limiters (≤ 8 of name and seconds), top images (≤ 3), fps p50 and p1 (options of f32); sessions left out; events (≤ 256, as `AdviceReply`); notes (≤ 8 texts). A name is 1 to 64 B |
   | `0x8D` | `Explain` reply (v3) | `at`, `from` (≤ `at`, the warm-up start), lines (≤ 512 texts ≤ 1024 B) |
   | `0x8E` | `Health` reply (v3) | option of page counts (page size, page count, freelist count), option of classifier counters (6 × u64), option of frame-timing counters (3 × u64), `disk_full`, `store_error` (bools) |
   | `0x8F` | `SeriesMeans` (v3) | as `SeriesData`, each column followed by its mean (f32, min ≤ mean ≤ max) |
-  | `0x13` | `Sessions` (v4) | `from`, `to` (timestamps, `from < to`), `workload` (option of u8, 1-7) |
+  | `0x13` | `Sessions` (v4) | `from`, `to` (timestamps, `from < to`), `workload` (option of u8, 1-8) |
   | `0x14` | `AdviceStatus` (v5) | – |
   | `0x15` | `QuerySeriesCoverage` (v6) | as `QuerySeries` |
   | `0x92` | `SeriesCoverage` (v6) | as `SeriesMeans`, each envelope's id followed by its `period_us` (u64, 1 µs to 1 h) and each column's mean by its sample count (u32 ≥ 1) |
   | `0x91` | `AdviceStatus` reply (v5) | `computed_at` (option of timestamp), `running` (bool), `evaluations` (u32), `last` (option of `started` (timestamp), `total_us` (u64), `outcome` (u8 1-4), parts (≤ 32 of name (text ≤ 1024 B) and µs (u64)), `error` (option of text ≤ 1024 B)) |
-  | `0x90` | `Sessions` reply (v4) | `from` < `to`, `workload` (option; every session is of it), sessions (≤ 1024, by start) of start ≤ end, workload (1-7), seconds (u32), states (≤ 4 of state u8 and seconds, each state once), limiters (≤ 8 of name and seconds), peaks (≤ 8 of name and score f32 0-1), top images (≤ 3), fps p50 and p1 (options of f32 ≥ 0); sessions left out (u32); events (≤ 512, by time, as `AdviceReply`'s with kinds 1-9); events left out (u32); notes (≤ 8 texts) |
+  | `0x90` | `Sessions` reply (v4) | `from` < `to`, `workload` (option; every session is of it), sessions (≤ 1024, by start) of start ≤ end, workload (1-8), seconds (u32), states (≤ 4 of state u8 and seconds, each state once), limiters (≤ 8 of name and seconds), peaks (≤ 8 of name and score f32 0-1), top images (≤ 3), fps p50 and p1 (options of f32 ≥ 0); sessions left out (u32); events (≤ 512, by time, as `AdviceReply`'s with kinds 1-9); events left out (u32); notes (≤ 8 texts) |
   | `0x81` | `HelloAck` | the server's `proto_version` and `build_id` |
   | `0x82` | `Status` reply | service state (u8: 1 starting, 2 running, 3 stopping), `config_error`, `no_agent_in_session` (bools), sources (list ≤ 256 of source name, `SourceStatus`) |
-  | `0x83` | `Diagnostics` reply | `proto_version`, `build_id`, `uptime_us`, `last_stage_commit` (option), `db_bytes`, `wal_bytes`, `quick_check` (1 not run, 2 ok, 3 failed + detail), providers (list ≤ 256 of source, status, samples, CPU µs), process CPU µs, working set, private bytes, stored samples, stored sample bytes (read from the store at most every 10 minutes, N3-CPU-DIAG) |
+  | `0x83` | `Diagnostics` reply | `proto_version`, `build_id`, `uptime_us`, `last_stage_commit` (option), `db_bytes`, `wal_bytes`, `quick_check` (1 not run, 2 ok, 3 failed + detail), providers (list ≤ 256 of source, status, samples, CPU µs), process CPU µs, working set, private bytes, stored samples, stored sample bytes (read from the store at most every 10 minutes, N3-CPU-DIAG, by a below-normal thread of its own off the request path, N4-F01-04: a request answers at once with the last totals, and before the first totals of a service start waits for that read instead of answering 0, next step 45, for at most 1 s, then answers 0 with the rest of the reply, N4-COL-05; the read is interrupted after 30 s, N4-DSR-F-03, and one cut short or failed stores no totals, is logged once per run of failures, N4-F01-03, and is retried 1, 2, 4 and 8 minutes later, then every 10 minutes; the service stop interrupts it and starts no other, N4-F01R-02) |
   | `0x84` | `Catalog` reply | `1` unchanged + epoch, or `2` + epoch + entries (list ≤ 16 384, ids strictly increasing) of series id, metric, entity, source, unit (u8), kind (u8), resolution (finite f64 > 0), counter bits (option, 1-64) |
   | `0x85` | `Inventory` reply | option of snapshot: `taken_at`, items (list ≤ 4096 of key, value); key = lower-case dotted words ≤ 96 B, value = text ≤ 1024 B |
   | `0x86` | `SeriesData` | tier (u8: 1 raw, 2 L1, 3 L2), envelopes (list ≤ 64) of series id, columns (list ≤ 8192 of index (u16, strictly increasing, < 8192), first, min, max, last as f32), gaps (list ≤ 1024 of `from` < `to`, reason u8: 1 unknown, 2 suspend, 3 service stopped, 4 crash, 5 disk full, 6 time step) |
@@ -468,15 +468,22 @@ temperature, board power, fan duty up to 2.0, VRAM used, P-state, clock-event re
 width); the agent declares the AMD GPUs first, then the NVIDIA ones, in its one `Gpus` list (sensors.md §5.7).
 
 GPU-POWER-CAP (#79, still agent protocol 3 for the same reason as CP.1): `AgentMetric` codes 27 `PowerLimit`
-(`gpu.power.limit`, W, 0-2000) and 28 `HotspotLimit` (`gpu.temp.hotspot.limit`, °C, 50-150), source `adlx`: the
+(`gpu.power.limit`, W, 1-2000) and 28 `HotspotLimit` (`gpu.temp.hotspot.limit`, °C, 50-150), source `adlx`: the
 manual power limit read with the ADLX tuning getters (never a `Set*` call) and converted with the board-power sensor
-range maximum, and the hotspot sensor range maximum. Declared supported only when known at open, sent with every read,
-re-read every 60 s, none after a failed re-read. Review: docs/security/audits/N3-review-2026-10-19-gpucap.md.
+range maximum, and the hotspot sensor range maximum. The agent sends a limit only within those bounds
+(`monitor::power_cap_w`, `monitor::hotspot_limit_c`); the collector keeps any finite value, and the assembler flags
+one outside the catalogue's plausible range (0-3000 W, -40-200 °C; [metrics.md](metrics.md)) IMPLAUSIBLE, as for
+every metric (DEC-125); the classifier uses a limit only within 1-2000 W and 50-150 °C (`score::GPU_POWER_CAP_W`,
+`signals::temperature_limit_c`). Declared supported when known at open, or at the first re-read
+that gives it (a new `Gpus` right before that read's `Samples`; a declared limit is never withdrawn), sent with every
+read, re-read every 60 s; after a failed re-read no power limit is sent until a good one, while the hotspot limit, which
+needs no tuning read, still is (N4-GPUCAP-02). Review: docs/security/audits/N3-review-2026-10-19-gpucap.md.
 
 Agent protocol version 2 (M9.9): two more agent messages, tags 0x28 and 0x29: `Cooler{qpc, values}` (at most five
 values of the closed `CoolerMetric` enum, each metric once: coolant temperature, pump speed and duty, fan speed and
-duty, SI units) and `CoolerStatus` (the agent's cooler source status). The collector keeps only values within their
-ranges (`perfy_model::board::range`), at most two messages a second, with read times that never go back
+duty, SI units) and `CoolerStatus` (the agent's cooler source status). The collector keeps every finite value (a
+value outside the catalogue's plausible range is stored flagged IMPLAUSIBLE, DEC-125; `perfy_model::board::range` is
+the wire's documented range, not applied), at most two messages a second, with read times that never go back
 (`agent_hub::cooler_in`). Version 1 agents are refused like any other version.
 
 Agent protocol version 3 (X3D-PLACEMENT): one more agent message, tag 0x2A, `GameListed{pid, create_time, listed}`
@@ -546,6 +553,10 @@ the active console session (`WTSGetActiveConsoleSessionId`) has no registered ag
   `RevertToSelf`; anything else closes the connection.
 - Records: fixed-layout sample and status records, so SYSTEM code parses no variable-length data. The collector
   validates every record (sizes, ranges, QPC order) before use.
+- New `BoardGroup` codes of the broker channel follow the exception of §2.3 (an identical `build_id`): groups 7-9
+  (`IntelPackage`, `IntelCoreTemperature`, `IntelCoreVoltage`) were added without a `proto_version` bump. An MSI
+  upgrade cannot mix the builds (the broker admits only its own `build_id`); an older development collector, which
+  shares the build id `0.1.0`, refuses a new group with a decode error and reconnects, without a panic (N3B-F08).
 - The collector, as client, applies §4: owner `S-1-5-18` and server PID equal to the `PerfyBroker` service PID. A
   squatted broker pipe is refused (V3, M4 test). While the broker is absent or stopped, broker-backed providers report
   `Unavailable{BrokerNotRunning}`.
@@ -564,9 +575,15 @@ the active console session (`WTSGetActiveConsoleSessionId`) has no registered ag
   token bucket (24 a second, burst 24, B1): a helper that floods well-formed samples loses the excess, with one
   error event per run, instead of ending the collector's connection for both sources. Its statuses take a second
   bucket (4 a second, burst 4, T5-F01); a status beyond it ends the run as malformed (one error event, then the
-  usual backoff), because a dropped status would leave a stale current status. A run that drops more than 240
+  usual backoff), because a dropped status would leave a stale current status. The PawnIO helper's first start
+  uses the whole burst (load, "detecting the devices", the devices line, `Running`), and
+  `the_start_fits_the_supervisors_status_burst` keeps it so (N3F-F01, BC-2650). A `Resume`'s start sends three, the
+  first of them at least 1 s after the helper's last status (`RESUME_QUIET`, the bucket's refill time), so they fit
+  whatever the loop sent just before the command (N4-BRK-03). A run that drops more than 240
   samples (ten bursts) at once ends as malformed too (T5-F02); the allowance refills 4 drops a second (N1r2b-L02),
-  so drops spread over a long run never add up to an end; samples discarded while the services settle after a resume
+  so drops spread over a long run never add up to an end: a helper may send up to 28 samples a second (24 delivered,
+  4 dropped) for as long as it runs without its run ending, each excess sample costing one decode and one bucket check
+  (N1r3-I01); samples discarded while the services settle after a resume
   take from the bucket too (N1r2b-I01); both flood error events take from the 30-an-hour budget of
   the state events (N1r2b-L03), and the supervisor reads its helper's records through a
   queue of 256 events, so a stalled supervisor blocks the helper's pipe instead of growing the broker. The record
@@ -599,8 +616,9 @@ the active console session (`WTSGetActiveConsoleSessionId`) has no registered ag
   60 s); a run of 60 s resets the count; a failure the helper explains with a configuration reason (allow-list,
   signature, ACL, missing file, `Init` false) waits 10 minutes and is not a crash.
 - Implemented (M4b.1): `perfy_win::helper::spawn_piped` creates the two pipes (records: helper to broker; commands:
-  broker to helper) with the descriptor `O:<broker user>D:P(A;;FA;;;<broker user>)`, marks only the helper's two
-  ends inheritable and passes exactly those in `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`; their handle values reach the
+  broker to helper) with the descriptor `O:<broker user>D:P(A;;FA;;;<broker user>)`, non-inheritable, then marks
+  only the helper's two ends inheritable (the broker's ends never are, BC-2610) and passes exactly those in
+  `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`; their handle values reach the
   helper in its environment (`PERFY_RECORDS_HANDLE`, `PERFY_COMMANDS_HANDLE`; the block is built from scratch, so no
   inherited value can name another handle), and `ChildChannel::from_environment` accepts only open pipe handles,
   once per process. The parent closes its copies of the helper's ends after creation, so its blocking read ends when

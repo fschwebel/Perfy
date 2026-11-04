@@ -15,7 +15,7 @@ D12 Integrated graphics memory: advised (Info, cost free, confidence High)
   Ceiling: Up to 2.0 GiB more RAM for Windows, the size of the reservation.
 
 D1 BIOS update: ok (Info, cost free, confidence High)
-  The BIOS is not older than the newest release in the facts file: current as of 2026-10-06.
+  The BIOS is not older than the newest release in the facts file: current as of 2026-10-06. Confidence high: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file.
   Evidence:
     - inventory bios.version: 1.A93
     - inventory bios.date: 2026-09-03
@@ -27,17 +27,17 @@ D1 BIOS update: ok (Info, cost free, confidence High)
     - No microcode fact covers this CPU's family, model and stepping.
 
 D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
-  The processor has one type of core: Windows has no choice of core type to make for games.
+  The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the core types are read from Windows.
   Evidence:
     - inventory cpu.pkg0.ccd0.kind: cores
 
 D5 Core placement for games: not applicable (Info, confidence High)
-  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them.
+  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
   Evidence:
     - inventory cpu.name: AMD Ryzen 5 8600G w/ Radeon 760M Graphics
 
 D14 Power limits: not applicable (Info, confidence High)
-  The processor is not an Intel processor: this check reads the power limits of Intel processors.
+  The processor is not an Intel processor: this check reads the power limits of Intel processors. Confidence high: the processor's vendor is read from the processor.
   Evidence:
     - inventory cpu.vendor: AuthenticAMD
 
@@ -47,7 +47,7 @@ D2 Memory profile (EXPO): insufficient evidence (Info, cost free)
     - inventory memory.<i>.part_number
     - inventory memory.<i>.configured_speed
 
-D3 Smart Access Memory (Resizable BAR): insufficient evidence (Info, cost free, confidence High)
+D3 Resizable BAR: insufficient evidence (Info, cost free, confidence High)
   The Resizable BAR state of the discrete GPU is not known.
   Evidence:
     - inventory gpu.1.kind: discrete

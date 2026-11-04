@@ -344,6 +344,154 @@ fn a_game_holding_more_vram_is_not_the_ai_placement() {
     assert_eq!(t.ai_placement, None);
 }
 
+/// N4-COL-08 (BC-2683): two AI runtimes hold GPU memory at once, ollama.exe with 1 GB local and 8 GB non-local (the
+/// largest holder by total, ranked first) and llama-server.exe with 6 GB local: the session's AI process is the one
+/// with the most local memory, llama-server.exe with its 6 GB (it was ollama.exe with 1 GB).
+#[test]
+fn the_ai_process_of_a_session_is_the_holder_with_the_most_local_memory() {
+    let dir = TestDir::new("workload-ai-two-models");
+    let view = replayed(&dir, &two_models());
+    let now = Timestamp::from_secs(T0 + 3 * 3600);
+    let (t, notes) =
+        telemetry_read(&view, now, &crate::advice_cmd::StressHours::default()).expect("telemetry");
+    assert_eq!(
+        t.sessions
+            .iter()
+            .filter(|s| s.workload == Workload::Ai)
+            .count(),
+        1,
+        "{:?}",
+        t.sessions
+    );
+    let close = |bytes: u64| (bytes as f64 - 6.0e9).abs() <= 6.0 * (1u64 << 20) as f64;
+    assert!(
+        matches!(notes.ai_processes.as_slice(), [p] if p.image == "llama-server.exe" && close(p.local_bytes)),
+        "{:?}",
+        notes.ai_processes
+    );
+}
+
+/// 90 s of AI inference by two runtimes on the dGPU: ollama.exe with 1 GB local and 8 GB non-local (a model
+/// offloaded to shared memory) and llama-server.exe with 6 GB local; then ten idle minutes.
+fn two_models() -> Vec<SecondInput> {
+    use fixture_common::{add, base, on_dgpu, threaded};
+    use perfy_analyze::signals::ProcessGpu;
+    const GB: u64 = 1_000_000_000;
+    let session: Vec<SecondInput> = (0..90)
+        .map(|t| {
+            let mut i = base(t);
+            i.cpu.busy = Some(0.3);
+            i.cpu.busy_core = Some(0.4);
+            let offloaded = on_dgpu(
+                threaded(1000, "ollama.exe", 1.0, 1.0, 1),
+                ProcessGpu {
+                    util_compute: 0.6,
+                    local_bytes: GB,
+                    nonlocal_bytes: 8 * GB,
+                    ..ProcessGpu::default()
+                },
+            );
+            let resident = on_dgpu(
+                threaded(2000, "llama-server.exe", 1.0, 1.0, 1),
+                ProcessGpu {
+                    util_compute: 0.6,
+                    local_bytes: 6 * GB,
+                    ..ProcessGpu::default()
+                },
+            );
+            add(&mut i, [offloaded, resident]);
+            if let Some(g) = i.gpus.first_mut() {
+                g.local_bytes = Some(16 * GB);
+            }
+            i
+        })
+        .collect();
+    let mut out = at(&session, 3600);
+    out.extend(hold(&base(0), 3600 + 90, 600));
+    out
+}
+
+/// 90 s of AI inference by ollama.exe, which holds 2 GB of the dGPU's 16 GB, while Defender (MsMpEng.exe) uses more
+/// CPU, then ten idle minutes.
+fn defender_and_model() -> Vec<SecondInput> {
+    use fixture_common::{add, base, on_dgpu, process, threaded};
+    use perfy_analyze::signals::ProcessGpu;
+    const GB: u64 = 1_000_000_000;
+    let session: Vec<SecondInput> = (0..90)
+        .map(|t| {
+            let mut i = base(t);
+            i.cpu.busy = Some(0.3);
+            i.cpu.busy_core = Some(0.4);
+            let ollama = on_dgpu(
+                threaded(1000, "ollama.exe", 1.0, 1.0, 1),
+                ProcessGpu {
+                    util_compute: 0.6,
+                    local_bytes: 2 * GB,
+                    ..ProcessGpu::default()
+                },
+            );
+            add(&mut i, [process(3000, "MsMpEng.exe", 6.0), ollama]);
+            if let Some(g) = i.gpus.first_mut() {
+                g.local_bytes = Some(16 * GB);
+            }
+            i
+        })
+        .collect();
+    let mut out = at(&session, 3600);
+    out.extend(hold(&base(0), 3600 + 90, 600));
+    out
+}
+
+/// Regression (LE-08, BC-2683): an AI session whose busiest CPU process is Defender: the placement read names
+/// ollama.exe as its AI process with its own 2 GB, and the VRAM history files the session under it, not under
+/// MsMpEng.exe with the adapter's 16 GB (the history read named Defender, xtask and test binaries as holding 14 GiB).
+#[test]
+fn the_ai_vram_history_names_the_inference_process_and_its_own_memory() {
+    let dir = TestDir::new("workload-ai-vram-process");
+    let view = replayed(&dir, &defender_and_model());
+    let now = Timestamp::from_secs(T0 + 3 * 3600);
+    let (t, notes) =
+        telemetry_read(&view, now, &crate::advice_cmd::StressHours::default()).expect("telemetry");
+    let ai: Vec<&SessionSummary> = t
+        .sessions
+        .iter()
+        .filter(|s| s.workload == Workload::Ai)
+        .collect();
+    assert_eq!(ai.len(), 1, "{:?}", t.sessions);
+    let busiest = ai.first().and_then(|s| {
+        s.top
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(image, _)| image.as_str())
+    });
+    assert_eq!(
+        busiest,
+        Some("MsMpEng.exe"),
+        "the premise: Defender is busier"
+    );
+    let close = |bytes: u64| (bytes as f64 - 2.0e9).abs() <= 2.0 * (1u64 << 20) as f64;
+    assert!(
+        matches!(notes.ai_processes.as_slice(), [p] if p.image == "ollama.exe" && close(p.local_bytes)),
+        "{:?}",
+        notes.ai_processes
+    );
+    let entries = view.series().expect("catalogue");
+    let inventory = view.latest_inventory().expect("inventory");
+    let peaks = crate::advice_cmd::vram_peaks(
+        &view,
+        &entries,
+        inventory.as_ref(),
+        &t.sessions,
+        &notes.ai_processes,
+    )
+    .expect("peaks");
+    assert!(
+        matches!(peaks.as_slice(), [p] if p.workload == Workload::Ai && p.image == "ollama.exe"
+            && close(p.peak_bytes) && p.sessions == 1),
+        "{peaks:?}"
+    );
+}
+
 /// D25 (DEC-135): the headroom is also summarised per UTC day, from the same CAPPED seconds as the window's
 /// median: two days of the F10 capped game give two days, each with its seconds.
 #[test]
@@ -1193,6 +1341,7 @@ fn heavy_store_holding(
         gpu: None,
         session: None,
         in_run: false,
+        run_render: false,
     };
     let game_from = now - game_hours * h;
     let pressure_from = now - pressure_days * DAY;
@@ -1482,9 +1631,10 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
         game_vram_error: Some("read: database is locked".to_owned()),
         minutes: MinutesRead {
             hours: 48,
-            not_checked: 7,
+            not_checked: 1,
             unreadable: 0,
             error: None,
+            days_not_checked: 7,
         },
         memory_need_error: None,
         scan: ScanRead {
@@ -1494,12 +1644,14 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
             error: Some("labels: disk I/O error".to_owned()),
             clock_error: None,
             power_held: 0,
+            not_checked: 0,
             power_bound: 0,
         },
         cool: CoolRead {
             error: Some("clocks: disk I/O error".to_owned()),
             ..CoolRead::default()
         },
+        ai_processes: Vec::new(),
     };
     let text = notes_lines(&notes);
     assert!(
@@ -1518,7 +1670,10 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
         "{text}"
     );
     assert!(
-        text.contains("7 peak-candidate minutes not checked for a stress tool (process rows read for 48 h, at most 48)"),
+        text.contains(
+            "daily memory peaks: the peaks of 7 days not checked for a stress tool, so the RAM need is not sized \
+             (process rows read for 48 h, at most 48)"
+        ),
         "{text}"
     );
     assert!(
@@ -1553,6 +1708,7 @@ fn the_cross_scan_of_a_week_of_pressure_reads_at_most_the_bound_of_hours() {
             clock_error: None,
             power_held: 0,
             power_bound: 0,
+            not_checked: 0,
         }
     );
     let from = Timestamp::from_micros(now.micros() - WORKLOAD_DAYS * DAY_US);
@@ -1602,6 +1758,7 @@ fn the_stress_minute_check_reads_at_most_the_bound_of_hours() {
             not_checked: 1,
             unreadable: 0,
             error: None,
+            days_not_checked: 0,
         }
     );
 }
@@ -1636,6 +1793,118 @@ fn advice_of_a_heavy_gamer_under_memory_pressure(bound: Bound) {
         ),
         "{}",
         e.inputs
+    );
+    // BOUND-FOLLOW: the evaluation's readers of process rows share one bound of block reads.
+    let shared = crate::advice_cmd::StressHours::default();
+    telemetry_read(&view, now, &shared).expect("telemetry");
+    assert!(
+        shared.blocks() <= crate::advice_cmd::STRESS_BLOCKS_MAX,
+        "{} block reads",
+        shared.blocks()
+    );
+}
+
+/// BOUND-FOLLOW (next step 45): once the evaluation's bound of block reads is spent, the cross scan leaves the
+/// hours it could not read out as "not checked" (their estimate comes from the rollups) instead of reading more.
+#[test]
+fn the_cross_scan_stops_at_the_evaluations_bound_of_block_reads() {
+    let dir = TestDir::new("workload-cross-scan-budget");
+    let (view, now) = heavy_store(&dir, 0, 0, 7);
+    let shared = crate::advice_cmd::StressHours::with_budget(2);
+    let (_, notes) = telemetry_read(&view, now, &shared).expect("telemetry");
+    assert_eq!(shared.blocks(), 2);
+    assert_eq!(
+        (notes.scan.read, notes.scan.not_checked),
+        (8, MAX_SCAN_HOURS - 8),
+        "two 4 h blocks read: {:?}",
+        notes.scan
+    );
+    // The scan's own line counts only the hours beyond its bound of 48; the 40 of the evaluation's bound are named
+    // once, by the evaluation's line.
+    let text = notes_lines(&notes);
+    assert!(
+        text.contains(
+            "120 of 168 hours with memory pressure or a thermal or power limit not checked"
+        ),
+        "{text}"
+    );
+    assert!(
+        crate::advice_cmd::stress_bound_line(&shared).contains("2 four-hour blocks read"),
+        "{}",
+        crate::advice_cmd::stress_bound_line(&shared)
+    );
+}
+
+/// N4-COL-01 (BC-975, BC-2686): the readers without a fallback read their process rows first, D4 then H1-01, so that
+/// the readers after them cannot spend their share of the evaluation's bound of block reads. On 14 days of pressure
+/// (each day's peak in its first block): with 7 blocks, D4 reads its 7 days' peaks and keeps the verdict of an
+/// unbounded read, where H1-01 (oldest day first) or the cross scan (the earliest 48 hours) would spend the 7 on the
+/// days before D4's window; with 24, H1-01 still sizes the need after D4's 17 reads, where the cross scan would take
+/// the 7 left. With no block read at all, D4 says that it does not know, never that the pressure does not recur.
+#[test]
+fn d4_and_the_memory_need_keep_their_reads_when_the_cross_scan_could_spend_the_bound() {
+    use perfy_analyze::advice::{Check, RuleId, State as Verdict};
+    let dir = TestDir::new("workload-advice-d4-first");
+    let (view, now) = heavy_store(&dir, 0, 0, 14);
+    let evaluate = |budget: usize| {
+        let shared = crate::advice_cmd::StressHours::with_budget(budget);
+        let e = crate::advice_cmd::evaluate_bounded(&view, now, None, &shared).expect("advice");
+        let item = e.day0.item(RuleId::D4, Check::DayZero).expect("D4").clone();
+        (item.state, item.summary, e.inputs)
+    };
+    let unbounded = evaluate(usize::MAX);
+    assert_ne!(
+        unbounded.0,
+        Verdict::InsufficientEvidence,
+        "{}",
+        unbounded.1
+    );
+    let d4_first = evaluate(7);
+    assert_eq!((&d4_first.0, &d4_first.1), (&unbounded.0, &unbounded.1));
+    let need = "so the RAM need is not sized";
+    assert!(!unbounded.2.contains(need), "{}", unbounded.2);
+    assert!(
+        d4_first.2.contains(need),
+        "D4 took the 7 reads: {}",
+        d4_first.2
+    );
+    let need_next = evaluate(24).2;
+    assert!(!need_next.contains(need), "{need_next}");
+    let starved = evaluate(0);
+    assert_eq!(starved.0, Verdict::InsufficientEvidence, "{}", starved.1);
+    assert!(
+        starved.1.contains("were not checked for a stress tool"),
+        "{}",
+        starved.1
+    );
+}
+
+/// N4-COL-01 (BC-2686): a peak minute that the bound of block reads leaves unchecked gives no memory need at all (the
+/// purchase is not sized), never the peaks of the days that were checked; the Inputs line says so.
+#[test]
+fn a_memory_peak_not_checked_for_a_stress_tool_leaves_the_need_unsized() {
+    let dir = TestDir::new("workload-memory-need-bound");
+    let (view, now) = heavy_store(&dir, 0, 0, 2);
+    let entries = view.series().expect("catalogue");
+    let from = Timestamp::from_micros(now.micros() - WORKLOAD_DAYS * DAY_US);
+    let need = |budget: usize| {
+        let shared = crate::advice_cmd::StressHours::with_budget(budget);
+        memory_need(&view, &entries, from, now, &shared).expect("read")
+    };
+    let (all, _) = need(usize::MAX);
+    assert_eq!(all.map(|p| p.n), Some(2));
+    let (peaks, read) = need(1);
+    assert!(peaks.is_none(), "{peaks:?}");
+    assert_eq!(read.days_not_checked, 1, "{read:?}");
+    let text = notes_lines(&ReadNotes {
+        minutes: read,
+        ..ReadNotes::default()
+    });
+    assert!(
+        text.contains(
+            "the peaks of 1 day not checked for a stress tool, so the RAM need is not sized"
+        ),
+        "{text}"
     );
 }
 
@@ -1999,4 +2268,395 @@ fn power_limited_hours_do_not_push_a_thermal_hour_out_of_the_scan() {
         (all, hours.len(), hours.first().copied()),
         (61, MAX_SCAN_HOURS, Some(thermal_hour))
     );
+}
+
+/// The seconds of `run` from `start` (seconds since `T0`), with the process `image` (8 GiB) running as `pid` (one
+/// PID per image: the store keeps the image of an instance's first rows).
+fn run_under(run: &[SecondInput], start: i64, (pid, image): (u32, &str)) -> Vec<SecondInput> {
+    run.iter()
+        .enumerate()
+        .map(|(k, s)| {
+            let mut i = s.clone();
+            let mut p = fixture_common::process(pid, image, 2.0);
+            p.private_bytes = 8 << 30;
+            fixture_common::add(&mut i, [p]);
+            i.t = Timestamp::from_secs(T0 + start + k as i64);
+            i
+        })
+        .collect()
+}
+
+/// F5's memory pressure (commit at 93 % of its limit) with blender.exe, not a stress tool, holding 8 GiB.
+fn pressure_under_blender() -> SecondInput {
+    let mut pressure = traces::f5()[0].clone();
+    let mut p = fixture_common::process(951, "blender.exe", 2.0);
+    p.private_bytes = 8 << 30;
+    fixture_common::add(&mut pressure, [p]);
+    pressure
+}
+
+/// A weakly cooled all-core run: 95 °C from its 15th second, the clock 11 % below its first seconds.
+fn weak_run(n: i64) -> Vec<SecondInput> {
+    traces::cooling_run(n, |t| Some(if t < 15 { 5400.0 } else { 4800.0 }))
+}
+
+/// The store of the delta review F probe P1d (N4-DSR-F-01) with the given durations, in seconds: a machine at its
+/// commit limit in every 4 h block of the last week (`block` s of F5 at 01, 05, 09, 13, 17 and 21 h under
+/// blender.exe), its daily memory peak at 02:00 on days 0 to 5 (`peak` s), and on days 3 to 5 a weakly cooled
+/// all-core run of `occt` s at 10:00 under OCCT.exe. Replayed one UTC day per run into one data folder (one replay of
+/// the long sparse trace lost its middle days in the review's harness). Returns the view and "now".
+fn p1d_store(dir: &TestDir, (peak, occt, block): (i64, i64, i64)) -> (StoreView, Timestamp) {
+    let pressure = pressure_under_blender();
+    let weak = weak_run(occt);
+    let db = dir.join("data").join(crate::datadir::DB_FILE);
+    std::fs::create_dir_all(dir.join("data")).expect("data directory");
+    {
+        let conn = open(&db, Access::ReadWrite).expect("open");
+        let mut w = Writer::resume(conn, StagePolicy::default()).expect("writer");
+        let snapshot = Snapshot::new(Timestamp::from_secs(T0 - 1), synth::reference_facts())
+            .expect("snapshot");
+        w.record_inventory(&snapshot).expect("inventory");
+    }
+    for d in 0..13i64 {
+        let mut inputs = Vec::new();
+        if d <= 5 {
+            inputs.extend(hold(&pressure, d * DAY + 2 * 3600, peak));
+        }
+        if (3..=5).contains(&d) {
+            inputs.extend(run_under(&weak, d * DAY + 10 * 3600, (950, "OCCT.exe")));
+        }
+        for h in [1i64, 5, 9, 13, 17, 21] {
+            let at = d * DAY + h * 3600;
+            if (5 * DAY + 12 * 3600..12 * DAY + 12 * 3600).contains(&at) {
+                inputs.extend(hold(&pressure, at, block));
+            }
+        }
+        inputs.sort_by_key(|i| i.t);
+        if inputs.is_empty() {
+            continue;
+        }
+        let trace = write_trace(dir, &inputs);
+        assert_eq!(replay(dir, &trace), db);
+        std::fs::remove_file(&trace).expect("trace removed");
+    }
+    (
+        StoreView::open(&db).expect("view"),
+        Timestamp::from_secs(T0 + 12 * DAY + 12 * 3600),
+    )
+}
+
+/// The P1d checks: unbounded, the OCCT seconds are left out and there is no X.cooling, as before the fix; with the
+/// default bound of 48 block reads, D4 (42 blocks) and H1-01 (6) spend it and the cross scan is refused the three
+/// OCCT hours, whose seconds count as the rollups give them: X.cooling holds only on hours not checked for a stress
+/// tool, so it is an early signal that names them, with no purchase (before the fix: a cooler at confidence High).
+fn p1d_checks(view: &StoreView, now: Timestamp) {
+    let cooling = |budget: usize| {
+        let shared = crate::advice_cmd::StressHours::with_budget(budget);
+        let e = crate::advice_cmd::evaluate_bounded(view, now, None, &shared).expect("advice");
+        let item = e
+            .workload
+            .cross
+            .iter()
+            .find(|i| i.rule.id() == "X.cooling")
+            .cloned();
+        (item, shared.refused())
+    };
+    let (unbounded, refused) = cooling(usize::MAX);
+    assert_eq!(refused, 0);
+    assert!(unbounded.is_none(), "{unbounded:?}");
+    let (bounded, refused) = cooling(crate::advice_cmd::STRESS_BLOCKS_MAX);
+    assert_eq!(refused, 3, "the three OCCT hours");
+    let item = bounded.expect("X.cooling from the seconds not checked");
+    assert_eq!(
+        (&item.purchase, item.confidence, item.phase),
+        (
+            &None,
+            perfy_analyze::label::ConfidenceClass::Low,
+            Phase::EarlySignal
+        ),
+        "{item:?}"
+    );
+    assert!(
+        item.evidence.iter().any(|e| e
+            .value
+            .ends_with("in 3 hours not checked for a stress tool")),
+        "{:?}",
+        item.evidence
+    );
+    assert!(
+        item.summary.contains("not checked for a stress tool"),
+        "{}",
+        item.summary
+    );
+    // The shipped entry (StressHours::default()) gives the same.
+    let e = crate::advice_cmd::evaluate(view, now).expect("advice");
+    assert!(
+        e.workload
+            .cross
+            .iter()
+            .filter(|i| i.rule.id() == "X.cooling")
+            .all(|i| i.purchase.is_none()),
+        "{:?}",
+        e.workload.cross
+    );
+}
+
+/// N4-DSR-F-01 (BC-2730): the P1d store with shorter runs ([`p1d_store`]: 120 s peaks, OCCT runs of 700 s, 30 s per
+/// block), so that it fits the default tier; the bound, the blocks read and the hours refused are those of P1d.
+#[test]
+fn a_stress_test_in_hours_the_bound_refused_gives_no_cooling_purchase() {
+    let dir = TestDir::new("workload-cross-refused-stress");
+    let (view, now) = p1d_store(&dir, (120, 700, 30));
+    p1d_checks(&view, now);
+}
+
+/// N4-DSR-F-01 (BC-2730): the review's P1d store as it was measured (700 s peaks, OCCT runs of 1800 s, 120 s per
+/// block). It took 44 s alone in a debug build, near the default tier's 60 s warning with other tests beside it, so
+/// it runs in the slow tier.
+#[test]
+fn slow_the_review_p1d_store_gives_no_cooling_purchase_from_a_stress_test() {
+    let dir = TestDir::new("workload-cross-refused-stress-p1d");
+    let (view, now) = p1d_store(&dir, (700, 1800, 120));
+    p1d_checks(&view, now);
+}
+
+/// N4-DSR-F-01 (BC-2730): a bound that refuses only hours without lost-clock seconds leaves X.cooling's verdict as
+/// an unbounded read gives it. Three days of a weakly cooled all-core run under blender.exe at 10:00 (700 s), with
+/// memory pressure at 02:00 (700 s, the daily memory peak) and at 18:00 (300 s). With 6 block reads, H1-01 reads the
+/// 02:00 blocks and the scan the 10:00 ones; the three 18:00 hours, MEM ON only, are refused.
+#[test]
+fn hours_refused_without_lost_clock_seconds_keep_the_cooling_verdict() {
+    use perfy_analyze::advice::workload_rules::{WorkloadInputs, evaluate};
+    let pressure = pressure_under_blender();
+    let weak = weak_run(700);
+    let mut inputs = Vec::new();
+    for d in 0..3i64 {
+        inputs.extend(hold(&pressure, d * DAY + 2 * 3600, 700));
+        inputs.extend(run_under(&weak, d * DAY + 10 * 3600, (952, "blender.exe")));
+        inputs.extend(hold(&pressure, d * DAY + 18 * 3600, 300));
+    }
+    inputs.sort_by_key(|i| i.t);
+    let dir = TestDir::new("workload-cross-refused-no-lost-clock");
+    let view = replayed(&dir, &inputs);
+    let now = Timestamp::from_secs(T0 + 3 * DAY + 12 * 3600);
+    let inventory = view.latest_inventory().expect("inventory");
+    let facts = perfy_analyze::advice::PlatformFacts::builtin();
+    let advice = |budget: usize| {
+        let shared = crate::advice_cmd::StressHours::with_budget(budget);
+        let (t, _) = telemetry_read(&view, now, &shared).expect("telemetry");
+        let a = evaluate(&WorkloadInputs {
+            now,
+            telemetry: &t,
+            day0: None,
+            inventory: inventory.as_ref(),
+            facts: &facts,
+            history: None,
+            power_limits: None,
+        });
+        let unchecked: Vec<(u64, u32)> = t
+            .cross_days
+            .iter()
+            .map(|c| (c.unchecked.mem_on, c.unchecked.thermal_hours))
+            .collect();
+        (a, shared.refused(), unchecked)
+    };
+    let verdict = |a: &perfy_analyze::advice::workload_rules::WorkloadAdvice, id: &str| {
+        a.cross
+            .iter()
+            .find(|i| i.rule.id() == id)
+            .map(|i| (i.phase, i.confidence, i.purchase.clone()))
+    };
+    let (all, refused, _) = advice(usize::MAX);
+    assert_eq!(refused, 0);
+    let cooling = verdict(&all, "X.cooling");
+    assert!(
+        cooling.as_ref().is_some_and(|c| c.2.is_some()),
+        "a cooling purchase from the read seconds: {cooling:?}"
+    );
+    let (bounded, refused, unchecked) = advice(6);
+    assert_eq!(refused, 3, "the 18:00 hours");
+    assert!(
+        unchecked.iter().any(|(mem, _)| *mem > 0) && unchecked.iter().all(|(_, hours)| *hours == 0),
+        "MEM ON seconds, no lost clock, in the hours not checked: {unchecked:?}"
+    );
+    assert_eq!(verdict(&bounded, "X.cooling"), cooling);
+    assert_eq!(verdict(&bounded, "X.memory"), verdict(&all, "X.memory"));
+}
+
+/// N4-F01R-01 (BC-2730, security review probe Q1): the `thermal_limit` seconds of an hour not read count as lost
+/// clock speed only up to the clock-deficit seconds of their own minute buckets, never up to the day's, which hold
+/// the read hours' deficit seconds already counted from their labels. Three BUILD days of 3300 s with all cores busy:
+/// 10:00, read, 600 s at the limit with lost clock speed (its labels); 14:00, not read, 600 s at the limit without
+/// lost clock speed; 18:00, 2100 s cool. 600 s of 3300 s (18 %) is below X.cooling's 20 %: no item. Before the fix
+/// the 14:00 seconds counted as lost clock speed up to the 10:00 deficit: Advised, High, a cooler.
+#[test]
+fn hours_not_read_count_lost_clock_only_up_to_their_own_clock_deficit() {
+    use perfy_analyze::advice::workload_rules::{WorkloadInputs, WorkloadTelemetry, evaluate};
+    use perfy_store::label_rollup::Combo;
+    let bucket = |index: usize, thermal: u32, deficit: u32| LabelBucket {
+        index,
+        seconds: 60,
+        confidence_n: 60,
+        confidence_sum: 48_000,
+        versions: vec![1],
+        combos: vec![(
+            Combo {
+                state: State::Limited.code(),
+                dominant: None,
+                workload: Some(Workload::Build.code()),
+            },
+            60,
+        )],
+        on: vec![(0, 60)],
+        tags: [(Tag::ThermalLimit, thermal), (Tag::ClockDeficit, deficit)]
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(t, n)| (t as u8, n))
+            .collect(),
+    };
+    let mut rollups = Vec::new();
+    let mut rows = BTreeMap::new();
+    let mut read_hours = BTreeSet::new();
+    for d in 0..3i64 {
+        let start = T0 + d * DAY;
+        let mut buckets: Vec<LabelBucket> = (600..610).map(|m| bucket(m, 60, 60)).collect();
+        buckets.extend((840..850).map(|m| bucket(m, 60, 0)));
+        buckets.extend((1080..1115).map(|m| bucket(m, 0, 0)));
+        rollups.push(LabelRollup {
+            level: Level::L1,
+            day: Timestamp::from_secs(start),
+            resources: vec![("cpu_all".to_owned(), String::new())],
+            buckets,
+        });
+        // The read hour, as `CrossCount::hour` counts its labels.
+        read_hours.insert((start + 10 * 3600) / 3600);
+        let day = Date::of(Timestamp::from_secs(start));
+        rows.insert(
+            (day, Workload::Build.code()),
+            CrossDay {
+                thermal_read: 600,
+                thermal_deficit: 600,
+                ..cross_day(Workload::Build, day)
+            },
+        );
+    }
+    unread_buckets(&rollups, &read_hours, &mut rows);
+    let names = Names {
+        disks: MachineFacts::default(),
+        nvme_entities: BTreeSet::new(),
+        wifi_entities: BTreeSet::new(),
+    };
+    let (mut days_out, mut versions) = (Vec::new(), BTreeSet::new());
+    days(&names, &rollups, &mut days_out, &mut versions);
+    let now = Timestamp::from_secs(T0 + 3 * DAY);
+    let t = WorkloadTelemetry {
+        days: days_out,
+        versions: versions.into_iter().collect(),
+        cross_days: rows.into_values().collect(),
+        ..WorkloadTelemetry::empty(Timestamp::from_secs(T0 - DAY), now)
+    };
+    let a = evaluate(&WorkloadInputs {
+        now,
+        telemetry: &t,
+        day0: None,
+        inventory: None,
+        facts: &perfy_analyze::advice::PlatformFacts::builtin(),
+        history: None,
+        power_limits: None,
+    });
+    let cooling = a
+        .cross
+        .iter()
+        .find(|i| i.rule.id() == "X.cooling")
+        .map(|i| (i.phase, i.confidence, i.purchase.clone()));
+    assert_eq!(cooling, None, "{:?}", t.cross_days);
+}
+
+/// N4-DSR-F-01 (BC-2730): the cross scan reads its hours in rank order, the most MEM ON, COMMIT ON and
+/// `thermal_limit` seconds first, so that a short bound refuses the least relevant hours: 100 s of a weakly cooled
+/// run at 10:00 on days 0 and 1 under blender.exe, and 700 s of it under OCCT.exe at 10:00 on day 2. With one block
+/// read, the scan reads day 2's hour and finds the stress tool; in block order it read day 0's.
+#[test]
+fn the_cross_scan_reads_its_highest_ranked_hours_first() {
+    let weak = weak_run(700);
+    let short: Vec<SecondInput> = weak.iter().take(100).cloned().collect();
+    let mut inputs = run_under(&short, 10 * 3600, (952, "blender.exe"));
+    inputs.extend(run_under(&short, DAY + 10 * 3600, (952, "blender.exe")));
+    inputs.extend(run_under(&weak, 2 * DAY + 10 * 3600, (950, "OCCT.exe")));
+    let dir = TestDir::new("workload-cross-scan-rank");
+    let view = replayed(&dir, &inputs);
+    let now = Timestamp::from_secs(T0 + 3 * DAY + 12 * 3600);
+    let from = Timestamp::from_micros(now.micros() - WORKLOAD_DAYS * DAY_US);
+    let rollups = view
+        .label_rollups(Level::L1, from, now)
+        .expect("label rollups");
+    let (cross, tools, read, _) = cross_scan(
+        &view,
+        &view.series().expect("catalogue"),
+        &rollups.days,
+        &crate::advice_cmd::StressHours::with_budget(1),
+        (None, false),
+    )
+    .expect("scan");
+    assert_eq!(
+        (read.hours, read.read, read.not_checked),
+        (3, 1, 2),
+        "{read:?}"
+    );
+    assert_eq!(tools, ["OCCT.exe"]);
+    let stress: u64 = cross.iter().map(|c| c.stress_seconds).sum();
+    assert!(stress >= 600, "{cross:?}");
+}
+
+/// N4-DSR-F-01 (BC-2730): an hour not read is named for X.cooling when it holds lost-clock seconds, the seconds that
+/// `cross_days` counts for the hours not read (N4-F01R-01: per bucket the smaller of its `thermal_limit` and
+/// `clock_deficit` seconds): 30 s at the limit with 20 s of clock deficit in the bucket of 10:00 mark that hour and
+/// pass 20 s not checked, so that an item that counts them names their hour (never "0 hours"); 30 s at the limit
+/// without a clock deficit at 12:00 pass and mark nothing; MEM ON seconds mark their hour for X.memory.
+#[test]
+fn the_hours_not_read_are_named_by_their_thermal_and_memory_seconds() {
+    use perfy_store::label_rollup::Combo;
+    let bucket = |index: usize, tags: Vec<(u8, u32)>, on: Vec<(usize, u32)>| LabelBucket {
+        index,
+        seconds: 60,
+        combos: vec![(
+            Combo {
+                state: State::Limited.code(),
+                dominant: None,
+                workload: Some(Workload::Build.code()),
+            },
+            60,
+        )],
+        tags,
+        on,
+        ..LabelBucket::default()
+    };
+    let rollup = LabelRollup {
+        level: Level::L1,
+        day: Timestamp::from_secs(T0),
+        resources: vec![("mem".to_owned(), "mem".to_owned())],
+        buckets: vec![
+            bucket(
+                600,
+                vec![(Tag::ThermalLimit as u8, 30), (Tag::ClockDeficit as u8, 20)],
+                Vec::new(),
+            ),
+            bucket(12 * 60, vec![(Tag::ThermalLimit as u8, 30)], Vec::new()),
+            bucket(14 * 60, Vec::new(), vec![(0, 40)]),
+        ],
+    };
+    let mut out = BTreeMap::new();
+    unread_buckets(std::slice::from_ref(&rollup), &BTreeSet::new(), &mut out);
+    let rows: Vec<(u32, u64, u32, u64)> = out
+        .values()
+        .map(|c| {
+            (
+                c.unchecked.thermal_hours,
+                c.unchecked.lost_clock,
+                c.unchecked.mem_hours,
+                c.unchecked.mem_on,
+            )
+        })
+        .collect();
+    assert_eq!(rows, [(1 << 10, 20, 1 << 14, 40)]);
 }

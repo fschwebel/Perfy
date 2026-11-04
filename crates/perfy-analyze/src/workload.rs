@@ -1,6 +1,6 @@
 //! Workloads and workload tagging (docs/design/analytics.md §4).
 //!
-//! Each ACTIVE second gets one workload; the first matching rule wins (VR, GAME, BUILD, AI, VM, MEDIA,
+//! Each ACTIVE second gets one workload; the first matching rule wins (VR, GAME, BUILD, RENDER, AI, VM, MEDIA,
 //! OTHER). Labels from `perfy run --label` and the admin app→workload map apply to a process and its
 //! descendants (process trees come from parent keys, (PID, CreateTime)). The map overrides the automatic
 //! rules both ways (M8.15): a mapped process counts for its own workload's rule only, the seed lists and the
@@ -22,12 +22,16 @@ pub enum Workload {
     Vm = 5,
     Media = 6,
     Other = 7,
+    /// Rendering and encoding (DEC-172): 3D renderers, video editors' exports and encoders.
+    Render = 8,
 }
 
-const ALL_WORKLOADS: [Workload; 7] = [
+/// Every workload in the rule order (§4), which is also the order of the window's lists; codes are not in order.
+const ALL_WORKLOADS: [Workload; 8] = [
     Workload::Vr,
     Workload::Game,
     Workload::Build,
+    Workload::Render,
     Workload::Ai,
     Workload::Vm,
     Workload::Media,
@@ -57,6 +61,7 @@ impl Workload {
             Workload::Vm => "VM",
             Workload::Media => "MEDIA",
             Workload::Other => "OTHER",
+            Workload::Render => "RENDER",
         }
     }
 }
@@ -92,10 +97,169 @@ pub const MEDIA_VIDEO_CODEC_BUSY: f64 = 0.05;
 pub const MEDIA_MAX_3D: f64 = 0.20;
 /// VR members: processes with at least this dGPU 3D render for the headset [P].
 pub const VR_MEMBER_3D: f64 = 0.05;
+/// RENDER CPU route (DEC-172): besides [`CPU_SHARE_RULE`] of the CPU time, the members use at least this share of
+/// the logical processors, and at least [`RENDER_MIN_CPUS`] CPUs [P]. The floor keeps editing out: modelling,
+/// scrubbing or a preview in an editor holds most of the CPU time of a quiet PC on a few cores.
+pub const RENDER_CPU_LOAD: f64 = 0.25;
+/// RENDER CPU route: the lowest load floor in CPUs [P].
+pub const RENDER_MIN_CPUS: f64 = 2.0;
+/// RENDER GPU route: the members' Compute engine use (CUDA, OptiX, HIP, oneAPI) [P].
+pub const RENDER_GPU_COMPUTE: f64 = 0.50;
+/// RENDER GPU route for raster renderers: the members' 3D engine use, held for [`RENDER_3D_SECONDS`] seconds, so
+/// that a viewport which redraws on input stays out [P].
+pub const RENDER_GPU_3D: f64 = 0.80;
+pub const RENDER_3D_SECONDS: u32 = 30;
+/// RENDER hardware-encode route: the members' Video Codec engine use (a 4K60 decode uses a few percent, an export
+/// encode most of the engine) [P].
+pub const RENDER_VIDEO_CODEC: f64 = 0.20;
+/// RENDER after its last passing second: the seconds that pass no route and stay RENDER while a process of that
+/// second is still running (the saves and scene loads between the frames of an animation; as GAME, BC-316) [P].
+pub const RENDER_GRACE_SECONDS: u32 = 10;
 
-/// Compiler and linker family (BUILD): exact stems, and stems starting with `clang`.
-const BUILD_EXACT: [&str; 8] = [
-    "cl", "link", "lld-link", "rustc", "cargo", "msbuild", "ninja", "cmake",
+/// Compiler, linker and build-tool family (BUILD; docs/design/workload-coverage.md §3, DEC-172): exact stems,
+/// sorted (the lookup is a binary search). Compilers and linkers that only ever run under one of these are listed
+/// too, so a build started from a shell or an IDE counts, and so do the processes that outlive the tool that
+/// started them (`mspdbsrv`, the C# compiler server `vbcscompiler`, the `sccache` server: BC-2830). Ambiguous
+/// hosts (`java`, `node`, `dotnet`, `python`) are not listed: they count inside a listed tool's tree only.
+const BUILD_EXACT: [&str; 94] = [
+    "as",
+    "bazel",
+    "bazelisk",
+    "bee_backend",
+    "buck2",
+    "buildcache",
+    "buildconsole",
+    "c++",
+    "cabal",
+    "cargo",
+    "cargo-clippy",
+    "cc1",
+    "cc1plus",
+    "ccache",
+    "cicc",
+    "cl",
+    "clippy-driver",
+    "cmake",
+    "collect2",
+    "csc",
+    "cudafe++",
+    "cvtres",
+    "dcc32",
+    "dcc64",
+    "dune",
+    "dxc",
+    "fatbinary",
+    "fxc",
+    "g++",
+    "gcc",
+    "ghc",
+    "glslangvalidator",
+    "glslc",
+    "gmake",
+    "go",
+    "il2cpp",
+    "iscc",
+    "javac",
+    "jom",
+    "ld",
+    "ld.bfd",
+    "ld.gold",
+    "ld.lld",
+    "ld64.lld",
+    "lib",
+    "link",
+    "lld",
+    "lld-link",
+    "lto-wrapper",
+    "lto1",
+    "make",
+    "makeappx",
+    "makensis",
+    "meson",
+    "midl",
+    "mingw32-make",
+    "ml",
+    "ml64",
+    "moc",
+    "mold",
+    "msbuild",
+    "msbuildtaskhost",
+    "mspdbsrv",
+    "mt",
+    "ninja",
+    "nmake",
+    "nvcc",
+    "nvlink",
+    "ocamlc",
+    "ocamlc.opt",
+    "ocamlopt",
+    "ocamlopt.opt",
+    "protoc",
+    "ptxas",
+    "qmake",
+    "rc",
+    "rcc",
+    "rust-lld",
+    "rustc",
+    "rustdoc",
+    "sccache",
+    "shadercompileworker",
+    "stack",
+    "swift-build",
+    "swift-frontend",
+    "swiftc",
+    "uic",
+    "unrealbuildtool",
+    "vbc",
+    "vbcscompiler",
+    "wasm-ld",
+    "wix",
+    "xgconsole",
+    "zig",
+];
+/// BUILD stem prefixes, matched through [`prefix_candidate`] (installers and `.tmp` images never match):
+/// `clang*`, versioned GCC drivers (`gcc-14`, `g++-14`, `gcc-ar`) and versioned GHC (`ghc-9.8.2`).
+const BUILD_PREFIXES: [&str; 4] = ["clang", "gcc-", "g++-", "ghc-"];
+/// BUILD stem suffixes, matched through [`prefix_candidate`]: GCC cross drivers (`x86_64-w64-mingw32-gcc`).
+const BUILD_SUFFIXES: [&str; 2] = ["-gcc", "-g++"];
+/// Renderers, editors that export and encoders (RENDER; docs/design/workload-coverage.md §4, DEC-172): exact stems,
+/// sorted (binary search). Not listed: Maya's `Render.exe` (too generic a name), Unreal Editor (editing, playing,
+/// cooking and rendering in one process) and screen capture (OBS: encoding while a game runs belongs to the game).
+const RENDER_EXACT: [&str; 34] = [
+    "3dsmax",
+    "3dsmaxcmd",
+    "adobe media encoder",
+    "adobe premiere pro",
+    "aerender",
+    "afterfx",
+    "blender",
+    "cinema 4d",
+    "commandline",
+    "ffmpeg",
+    "handbrake",
+    "handbrake.worker",
+    "handbrakecli",
+    "houdini",
+    "houdinicore",
+    "houdinifx",
+    "husk",
+    "hython",
+    "keyshot",
+    "keyshot_network_worker",
+    "kick",
+    "maya",
+    "mayabatch",
+    "melt",
+    "octane",
+    "octane-cli",
+    "qmelt",
+    "redshiftcmdline",
+    "redshiftusdcmdline",
+    "resolve",
+    "svtav1encapp",
+    "vray",
+    "x264",
+    "x265",
 ];
 /// Inference runtimes (AI): stem prefixes, and the exact stem `lms`.
 const AI_PREFIXES: [&str; 4] = ["ollama", "llama-", "lm studio", "koboldcpp"];
@@ -151,10 +315,23 @@ fn prefix_candidate(image: &str) -> Option<String> {
     (!installer).then_some(stem)
 }
 
+/// A compiler, linker or build tool of the BUILD seed list ([`BUILD_EXACT`], [`BUILD_PREFIXES`],
+/// [`BUILD_SUFFIXES`]).
 pub fn is_build_tool(image: &str) -> bool {
     let stem = image_stem(image);
-    BUILD_EXACT.contains(&stem.as_str())
-        || prefix_candidate(image).is_some_and(|s| s.starts_with("clang"))
+    BUILD_EXACT.binary_search(&stem.as_str()).is_ok()
+        || prefix_candidate(image).is_some_and(|s| {
+            BUILD_PREFIXES.iter().any(|p| s.starts_with(p))
+                || BUILD_SUFFIXES.iter().any(|x| s.ends_with(x))
+        })
+}
+
+/// A renderer, an editor that exports or an encoder of the RENDER seed list ([`RENDER_EXACT`]). Such a program is
+/// never a GAME candidate of the presenting fallback nor a PresentMon target (DEC-172), as browsers and players.
+pub fn is_render_app(image: &str) -> bool {
+    RENDER_EXACT
+        .binary_search(&image_stem(image).as_str())
+        .is_ok()
 }
 
 pub fn is_inference_runtime(image: &str) -> bool {
@@ -189,14 +366,34 @@ fn is_ovr_server(image: &str) -> bool {
 /// Which rule chose the workload, with the values it tested (shown by Explain).
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkloadRule {
-    VrLinkStreaming { codec_share: f64 },
+    VrLinkStreaming {
+        codec_share: f64,
+    },
     GameMode,
     GameUserMapped,
-    GamePresenting { fps_seconds: u32 },
-    BuildCpuShare { share: f64 },
-    AiRuntime { image: String, top_vram: bool },
-    VmCpuShare { share: f64 },
-    MediaCodec { image: String, codec: f64 },
+    GamePresenting {
+        fps_seconds: u32,
+    },
+    BuildCpuShare {
+        share: f64,
+    },
+    /// RENDER by measured use of the rendering programs' trees (DEC-172).
+    Render(RenderUse),
+    /// RENDER kept after its last passing second ([`RENDER_GRACE_SECONDS`]).
+    RenderHeld {
+        seconds: u32,
+    },
+    AiRuntime {
+        image: String,
+        top_vram: bool,
+    },
+    VmCpuShare {
+        share: f64,
+    },
+    MediaCodec {
+        image: String,
+        codec: f64,
+    },
     Other,
 }
 
@@ -218,6 +415,38 @@ impl fmt::Display for WorkloadRule {
             WorkloadRule::BuildCpuShare { share } => write!(
                 f,
                 "BUILD: compiler/linker trees hold {share:.2} of CPU time >= {CPU_SHARE_RULE} [P]"
+            ),
+            WorkloadRule::Render(u) => {
+                let mut parts = Vec::new();
+                if u.routes.cpu {
+                    parts.push(format!(
+                        "rendering programs hold {:.2} of CPU time >= {CPU_SHARE_RULE} and use {:.1} CPUs >= {:.1}",
+                        u.share, u.cpus, u.floor
+                    ));
+                }
+                if u.compute >= RENDER_GPU_COMPUTE {
+                    parts.push(format!(
+                        "GPU Compute {:.2} >= {RENDER_GPU_COMPUTE}",
+                        u.compute
+                    ));
+                }
+                if u.three_d_seconds >= RENDER_3D_SECONDS {
+                    parts.push(format!(
+                        "GPU 3D {:.2} >= {RENDER_GPU_3D} for {} s",
+                        u.three_d, u.three_d_seconds
+                    ));
+                }
+                if u.routes.encode {
+                    parts.push(format!(
+                        "Video Codec {:.2} >= {RENDER_VIDEO_CODEC}",
+                        u.codec
+                    ));
+                }
+                write!(f, "RENDER: {} [P]", parts.join("; "))
+            }
+            WorkloadRule::RenderHeld { seconds } => write!(
+                f,
+                "RENDER: kept {seconds} s after the render's last busy second (at most {RENDER_GRACE_SECONDS} s) [P]"
             ),
             WorkloadRule::AiRuntime { image, top_vram } => write!(
                 f,
@@ -343,6 +572,97 @@ pub fn cpu_share(processes: &[ProcessSample], member: impl Fn(&ProcessSample) ->
     part / total
 }
 
+/// The RENDER routes a second passed (DEC-172); each is a tag of the second (`render_cpu`, `render_gpu`,
+/// `render_hwenc`), so a CPU, GPU or hardware-encoder render is told apart by measured use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RenderRoutes {
+    /// The CPU route: [`CPU_SHARE_RULE`] of the CPU time and the load floor.
+    pub cpu: bool,
+    /// The GPU routes: Compute ≥ [`RENDER_GPU_COMPUTE`], or 3D ≥ [`RENDER_GPU_3D`] for [`RENDER_3D_SECONDS`].
+    pub gpu: bool,
+    /// The hardware encoder: Video Codec ≥ [`RENDER_VIDEO_CODEC`].
+    pub encode: bool,
+}
+
+impl RenderRoutes {
+    pub fn any(self) -> bool {
+        self.cpu || self.gpu || self.encode
+    }
+}
+
+/// What the RENDER rule measured in one second: the members' share of the listed CPU time, their CPUs and the load
+/// floor, and their engine use (summed over the members, at most 1 each).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RenderUse {
+    pub routes: RenderRoutes,
+    pub share: f64,
+    pub cpus: f64,
+    pub floor: f64,
+    pub compute: f64,
+    pub three_d: f64,
+    /// Consecutive seconds with 3D ≥ [`RENDER_GPU_3D`], this one included.
+    pub three_d_seconds: u32,
+    pub codec: f64,
+}
+
+/// A use ratio of one engine (0 to 1); not finite or negative is 0.
+fn ratio01(v: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// The most a process used of each engine on any adapter: (Compute, 3D, Video Codec).
+fn engine_use(p: &ProcessSample) -> (f64, f64, f64) {
+    p.gpu.iter().fold((0.0, 0.0, 0.0), |(c, t, v), g| {
+        (
+            c.max(ratio01(g.util_compute)),
+            t.max(ratio01(g.util_3d)),
+            v.max(ratio01(g.util_video_codec)),
+        )
+    })
+}
+
+/// The load floor of the RENDER CPU route for `logical` logical processors (0 when unknown).
+pub fn render_cpu_floor(logical: u32) -> f64 {
+    (f64::from(logical) * RENDER_CPU_LOAD).max(RENDER_MIN_CPUS)
+}
+
+/// The RENDER measurements of the processes matching `member`, before the 3D streak (`three_d_seconds` 0).
+pub fn render_use(
+    processes: &[ProcessSample],
+    logical: u32,
+    member: impl Fn(&ProcessSample) -> bool,
+) -> RenderUse {
+    let members: Vec<&ProcessSample> = processes.iter().filter(|p| member(p)).collect();
+    let cpus: f64 = members.iter().filter(|p| counted(p)).map(|p| p.cpu).sum();
+    let (compute, three_d, codec) = members
+        .iter()
+        .map(|p| engine_use(p))
+        .fold((0.0, 0.0, 0.0), |(c, t, v), (pc, pt, pv)| {
+            (c + pc, t + pt, v + pv)
+        });
+    let share = cpu_share(processes, &member);
+    let floor = render_cpu_floor(logical);
+    let (compute, three_d, codec) = (ratio01(compute), ratio01(three_d), ratio01(codec));
+    RenderUse {
+        routes: RenderRoutes {
+            cpu: share >= CPU_SHARE_RULE && cpus >= floor,
+            gpu: compute >= RENDER_GPU_COMPUTE,
+            encode: codec >= RENDER_VIDEO_CODEC,
+        },
+        share,
+        cpus,
+        floor,
+        compute,
+        three_d,
+        three_d_seconds: 0,
+        codec,
+    }
+}
+
 /// Whether a PresentMon present-mode code (`frame.present_mode`, metrics.md) is a flip or full-screen mode: 1
 /// hardware legacy flip, 2 hardware legacy copy (full screen), 3 hardware independent flip, 4 composed flip, 5
 /// hardware composed independent flip. 0 other and 6-7 composed copy (a windowed GDI or blt present) are not.
@@ -373,6 +693,11 @@ pub struct WorkloadTagger {
     /// The GAME process of the last second, and its seconds out of the foreground with another app than Perfy's
     /// window in front (GAME-FOCUS).
     game: Option<(ProcessKey, u32)>,
+    /// RENDER: consecutive ACTIVE seconds whose rendering programs kept the 3D engine at ≥ [`RENDER_GPU_3D`].
+    render_3d: u32,
+    /// RENDER: the members of the last second that passed a route, and the seconds since that passed none
+    /// ([`RENDER_GRACE_SECONDS`]).
+    render_hold: Option<(Vec<ProcessKey>, u32)>,
 }
 
 /// Rule 4's AI process test: an inference runtime, or `python*` using the dGPU's compute engine, as the
@@ -436,6 +761,8 @@ impl WorkloadTagger {
     pub fn reset(&mut self) {
         self.streak = None;
         self.game = None;
+        self.render_3d = 0;
+        self.render_hold = None;
     }
 
     /// The process the GAME rule tests as the foreground (GAME-FOCUS): the foreground, or the GAME process of
@@ -471,13 +798,42 @@ impl WorkloadTagger {
         inv: &Inventory,
         cfg: &ClassifierConfig,
     ) -> WorkloadDecision {
+        let decision = self.decide(input, inv, cfg);
+        // The RENDER grace follows RENDER seconds only: another workload in between ends it.
+        if decision.workload != Workload::Render {
+            self.render_hold = None;
+        }
+        decision
+    }
+
+    fn decide(
+        &mut self,
+        input: &SecondInput,
+        inv: &Inventory,
+        cfg: &ClassifierConfig,
+    ) -> WorkloadDecision {
         let procs: &[ProcessSample] = input.processes.as_deref().unwrap_or(&[]);
         let tree = Tree::new(procs);
         let dgpu = inv.dgpu();
         let (fg_key, away) = self.game_foreground(input);
         self.game = None;
         let fg = fg_key.and_then(|k| input.process(k));
-        self.update_streak(input, fg_key, dgpu, &tree, cfg);
+        // PG-06: GAME-LOWFPS reads the load of the card the frames are drawn on.
+        self.update_streak(input, fg_key, inv.render_gpu(input), &tree, cfg);
+        // RENDER's measurements, and its 3D streak, every ACTIVE second whichever rule decides.
+        let render_member = |p: &ProcessSample| {
+            tree.counts_for(p, cfg, Workload::Render, |q| {
+                tree.in_tree(q, |a| is_render_app(&a.image))
+            })
+        };
+        let mut render = render_use(procs, inv.logical_processors, render_member);
+        self.render_3d = if render.three_d >= RENDER_GPU_3D {
+            self.render_3d.saturating_add(1)
+        } else {
+            0
+        };
+        render.three_d_seconds = self.render_3d;
+        render.routes.gpu |= self.render_3d >= RENDER_3D_SECONDS;
         let vr_runtime =
             |p: &ProcessSample| tree.counts_for(p, cfg, Workload::Vr, |q| is_ovr_server(&q.image));
 
@@ -566,20 +922,52 @@ impl WorkloadTagger {
             };
         }
 
-        // 4. AI: the top VRAM or CPU consumer is an inference runtime.
-        let ai_proc = |p: &ProcessSample| ai_process(&tree, p, dgpu, cfg);
-        let top_vram = dgpu.and_then(|d| {
-            procs
+        // 4. RENDER: the rendering programs' trees load the CPU, a GPU engine or the video encoder (DEC-172).
+        if render.routes.any() {
+            let members: Vec<ProcessKey> = procs
                 .iter()
-                .filter(|p| {
-                    let g = p.gpu_on(d);
-                    g.local_bytes.saturating_add(g.nonlocal_bytes) > 0
-                })
-                .max_by_key(|p| {
+                .filter(|p| render_member(p))
+                .map(|p| p.key)
+                .collect();
+            self.render_hold = Some((members.clone(), 0));
+            return WorkloadDecision {
+                workload: Workload::Render,
+                rule: WorkloadRule::Render(render),
+                members,
+            };
+        }
+        if let Some((held, misses)) = self.render_hold.take()
+            && misses < RENDER_GRACE_SECONDS
+        {
+            let members: Vec<ProcessKey> = held
+                .iter()
+                .copied()
+                .filter(|k| input.process(*k).is_some())
+                .collect();
+            if !members.is_empty() {
+                let seconds = misses.saturating_add(1);
+                self.render_hold = Some((held, seconds));
+                return WorkloadDecision {
+                    workload: Workload::Render,
+                    rule: WorkloadRule::RenderHeld { seconds },
+                    members,
+                };
+            }
+        }
+
+        // 5. AI: the top VRAM or CPU consumer is an inference runtime.
+        let ai_proc = |p: &ProcessSample| ai_process(&tree, p, dgpu, cfg);
+        // PG-06: the top holder of GPU memory on any discrete card, not on the first one in entity order only.
+        let held = |p: &ProcessSample| {
+            inv.discrete_gpus()
+                .map(|d| {
                     let g = p.gpu_on(d);
                     g.local_bytes.saturating_add(g.nonlocal_bytes)
                 })
-        });
+                .max()
+                .unwrap_or(0)
+        };
+        let top_vram = procs.iter().filter(|p| held(p) > 0).max_by_key(|p| held(p));
         let top_cpu = procs
             .iter()
             .filter(|p| counted(p))
@@ -599,7 +987,7 @@ impl WorkloadTagger {
             }
         }
 
-        // 5. VM
+        // 6. VM
         let vm_member =
             |p: &ProcessSample| tree.counts_for(p, cfg, Workload::Vm, |q| is_vm_process(&q.image));
         let share = cpu_share(procs, vm_member);
@@ -615,7 +1003,7 @@ impl WorkloadTagger {
             };
         }
 
-        // 6. MEDIA: a browser or media player keeps a Video Codec engine busy while 3D stays low.
+        // 7. MEDIA: a browser or media player keeps a Video Codec engine busy while 3D stays low.
         for p in procs
             .iter()
             .filter(|p| tree.counts_for(p, cfg, Workload::Media, |q| is_browser_or_media(&q.image)))
@@ -659,7 +1047,7 @@ impl WorkloadTagger {
         &mut self,
         input: &SecondInput,
         fg: Option<ProcessKey>,
-        dgpu: Option<usize>,
+        render: Option<usize>,
         tree: &Tree<'_>,
         cfg: &ClassifierConfig,
     ) {
@@ -669,9 +1057,9 @@ impl WorkloadTagger {
                 return None;
             }
             let p = input.process(fg)?;
-            // GAME-LOWFPS (DEC-140): from 10 fps when the present mode is flip or full screen, or the dGPU is near
-            // full load (a GPU-bound game at 15 fps).
-            let gpu_bound = dgpu
+            // GAME-LOWFPS (DEC-140): from 10 fps when the present mode is flip or full screen, or the card the frames
+            // are drawn on is near full load (a GPU-bound game at 15 fps; PG-06: the render GPU).
+            let gpu_bound = render
                 .and_then(|d| input.gpu(d))
                 .and_then(|g| crate::signals::ratio(g.util_3d))
                 .is_some_and(|u| u >= GAME_GPU_BOUND_3D);
@@ -680,10 +1068,13 @@ impl WorkloadTagger {
                     || (f >= GAME_LOW_MIN_FPS
                         && (flip_or_full_screen(fr.present_mode) || gpu_bound))
             });
-            let gpu_ok = dgpu.is_some_and(|d| p.gpu_on(d).util_3d >= GAME_MIN_3D);
+            let gpu_ok = render.is_some_and(|d| p.gpu_on(d).util_3d >= GAME_MIN_3D);
             // The automatic rule applies to unmapped processes only (a user map decides both ways).
             let unmapped = tree.effective_mapping(p, cfg).is_none();
-            (fps_ok && gpu_ok && unmapped && !is_browser_or_media(&p.image)).then_some(fg)
+            // DEC-172: a rendering program's viewport is not a game (nor a browser's or a player's video).
+            let not_a_game =
+                is_browser_or_media(&p.image) || tree.in_tree(p, |a| is_render_app(&a.image));
+            (fps_ok && gpu_ok && unmapped && !not_a_game).then_some(fg)
         });
         self.streak = match (candidate, self.streak) {
             (Some(k), Some((prev, n, _))) if prev == k => Some((k, n.saturating_add(1), 0)),
@@ -700,7 +1091,7 @@ impl WorkloadTagger {
 }
 
 /// The PresentMon target (§4): the foreground process when it is mapped GAME, or when it is unmapped, has dGPU
-/// 3D ≥ 0.30 and is not a browser or media player. Desktop video and IDE presents therefore never feed CAPPED. A
+/// 3D ≥ 0.30 and is not a browser, a media player or a rendering program (DEC-172). Desktop video and IDE presents therefore never feed CAPPED. A
 /// process mapped `never` is never a target. Game Mode names no target (SG4-F04, DEC-106 D2): it is a per-user
 /// setting, On by default, reported by the untrusted agent.
 pub fn presentmon_target(
@@ -727,6 +1118,8 @@ pub enum NoTarget {
     Below3d { image: String, util_3d: f64 },
     /// The foreground is a browser or a media player.
     BrowserOrMedia { image: String },
+    /// The foreground is a rendering program or runs in one's tree (DEC-172).
+    RenderApp { image: String },
 }
 
 impl NoTarget {
@@ -739,6 +1132,7 @@ impl NoTarget {
             NoTarget::NoDiscreteGpu { .. } => "no-dgpu",
             NoTarget::Below3d { .. } => "below-3d",
             NoTarget::BrowserOrMedia { .. } => "browser-or-media",
+            NoTarget::RenderApp { .. } => "render-app",
         }
     }
 }
@@ -763,6 +1157,9 @@ impl fmt::Display for NoTarget {
             ),
             NoTarget::BrowserOrMedia { image } => {
                 write!(f, "the foreground {image} is a browser or media player")
+            }
+            NoTarget::RenderApp { image } => {
+                write!(f, "the foreground {image} is a rendering program")
             }
         }
     }
@@ -804,6 +1201,9 @@ pub fn presentmon_target_or_why(
     }
     if is_browser_or_media(&fg.image) {
         return Err(NoTarget::BrowserOrMedia { image: image() });
+    }
+    if tree.in_tree(fg, |a| is_render_app(&a.image)) {
+        return Err(NoTarget::RenderApp { image: image() });
     }
     Ok(fg_key)
 }
@@ -1040,6 +1440,372 @@ mod tests {
         assert_eq!(tag(&i).workload, Workload::Build);
     }
 
+    /// The lookup is a binary search: the list must stay sorted, each stem once, lower case without `.exe`.
+    #[test]
+    fn the_build_seed_list_is_sorted_and_unique() {
+        assert!(
+            BUILD_EXACT.windows(2).all(|w| w[0] < w[1]),
+            "BUILD_EXACT is sorted and has no duplicate"
+        );
+        for stem in BUILD_EXACT {
+            assert_eq!(image_stem(stem), stem, "{stem}");
+            assert!(is_build_tool(&format!("{stem}.exe")), "{stem}");
+        }
+    }
+
+    /// DEC-172 (workload-coverage.md §3): the build tools of each ecosystem count by their own image, also when a
+    /// shell or an IDE started them.
+    #[test]
+    fn build_tools_of_every_ecosystem_are_recognised() {
+        for image in [
+            "VBCSCompiler.exe",
+            "csc.exe",
+            "MSBuildTaskHost.exe",
+            "mspdbsrv.exe",
+            "lib.exe",
+            "ml64.exe",
+            "mingw32-make.exe",
+            "make.exe",
+            "nmake.exe",
+            "jom.exe",
+            "gcc.exe",
+            "g++.exe",
+            "cc1plus.exe",
+            "x86_64-w64-mingw32-gcc.exe",
+            "x86_64-w64-mingw32-g++.exe",
+            "gcc-14.exe",
+            "ld.lld.exe",
+            "mold.exe",
+            "rust-lld.exe",
+            "clippy-driver.exe",
+            "go.exe",
+            "javac.exe",
+            "nvcc.exe",
+            "ptxas.exe",
+            "cudafe++.exe",
+            "fxc.exe",
+            "dxc.exe",
+            "ShaderCompileWorker.exe",
+            "UnrealBuildTool.exe",
+            "il2cpp.exe",
+            "bee_backend.exe",
+            "BuildConsole.exe",
+            "sccache.exe",
+            "zig.exe",
+            "swift-frontend.exe",
+            "ghc-9.8.2.exe",
+            "ocamlopt.opt.exe",
+            "dcc64.exe",
+            "moc.exe",
+            "protoc.exe",
+            "makensis.exe",
+            "clang-cl.exe",
+        ] {
+            assert!(is_build_tool(image), "{image}");
+        }
+    }
+
+    /// Ambiguous hosts count only inside a build tool's tree (workload-coverage.md §5); prefix and suffix forms
+    /// refuse installers and temporary images (BC-314).
+    #[test]
+    fn ambiguous_hosts_and_installers_are_not_build_tools() {
+        for image in [
+            "java.exe",
+            "javaw.exe",
+            "node.exe",
+            "dotnet.exe",
+            "python.exe",
+            "pwsh.exe",
+            "compile.exe",
+            "Render.exe",
+            "gcc-14-setup.exe",
+            "x86_64-w64-mingw32-gcc.tmp",
+            "ghc-9.8.2-installer.exe",
+            "golang-update.exe",
+            "explorer.exe",
+            "makemkv.exe",
+        ] {
+            assert!(!is_build_tool(image), "{image}");
+        }
+    }
+
+    /// BC-2830: the C# compiler server outlives the build that started it (`dotnet build` on this PC left
+    /// `VBCSCompiler.exe` without a parent), so the tree rule never reached it and a .NET build was OTHER.
+    #[test]
+    fn a_detached_compiler_server_is_build() {
+        let mut server = proc(30, "VBCSCompiler.exe", 6.0);
+        server.parent = Some(key(29));
+        let i = input(vec![
+            server,
+            proc(31, "dotnet.exe", 0.4),
+            proc(4, "chrome.exe", 1.0),
+        ]);
+        let d = tag(&i);
+        assert_eq!(d.workload, Workload::Build);
+        assert_eq!(d.members, vec![key(30)], "dotnet.exe is not a build tool");
+    }
+
+    fn gpu_use(
+        p: ProcessSample,
+        util_compute: f64,
+        util_3d: f64,
+        util_video_codec: f64,
+    ) -> ProcessSample {
+        with_gpu(
+            p,
+            ProcessGpu {
+                util_compute,
+                util_3d,
+                util_video_codec,
+                ..ProcessGpu::default()
+            },
+        )
+    }
+
+    /// The reference machine has 32 logical processors: the CPU route's floor is 8 CPUs.
+    #[test]
+    fn a_cpu_render_needs_half_the_cpu_time_and_the_load_floor() {
+        assert_eq!(render_cpu_floor(32), 8.0);
+        assert_eq!(render_cpu_floor(4), RENDER_MIN_CPUS, "at least 2 CPUs");
+        assert_eq!(render_cpu_floor(0), RENDER_MIN_CPUS, "unknown processors");
+        let render = input(vec![
+            proc(5, "blender.exe", 30.0),
+            proc(6, "chrome.exe", 1.0),
+        ]);
+        let d = tag(&render);
+        assert_eq!(d.workload, Workload::Render);
+        assert!(
+            matches!(d.rule, WorkloadRule::Render(u) if u.routes == RenderRoutes { cpu: true, gpu: false, encode: false })
+        );
+        assert_eq!(d.members, vec![key(5)]);
+        // Modelling: most of a quiet PC's CPU time, on a few cores.
+        let modelling = input(vec![
+            proc(5, "blender.exe", 1.5),
+            proc(6, "chrome.exe", 0.2),
+        ]);
+        assert_eq!(tag(&modelling).workload, Workload::Other);
+        // A busy PC where the renderer holds less than half of the CPU time.
+        let shared = input(vec![proc(5, "blender.exe", 9.0), proc(6, "game.exe", 10.0)]);
+        assert_eq!(tag(&shared).workload, Workload::Other);
+    }
+
+    #[test]
+    fn a_gpu_render_and_a_hardware_export_are_render() {
+        let optix = input(vec![gpu_use(proc(5, "blender.exe", 1.0), 0.95, 0.05, 0.0)]);
+        let d = tag(&optix);
+        assert!(matches!(d.rule, WorkloadRule::Render(u) if u.routes.gpu && !u.routes.cpu));
+        let nvenc = input(vec![gpu_use(
+            proc(7, "HandBrake.Worker.exe", 1.0),
+            0.0,
+            0.1,
+            0.6,
+        )]);
+        let d = tag(&nvenc);
+        assert!(matches!(d.rule, WorkloadRule::Render(u) if u.routes.encode && !u.routes.gpu));
+        // A 4K60 decode in an editor's preview is not an export.
+        let preview = input(vec![gpu_use(proc(8, "Resolve.exe", 1.0), 0.1, 0.2, 0.08)]);
+        assert_eq!(tag(&preview).workload, Workload::Other);
+    }
+
+    /// Two members on one engine add up; a member's use counts once even with several adapter entries.
+    #[test]
+    fn engine_use_adds_members_and_takes_each_members_busiest_adapter() {
+        let mut worker = gpu_use(proc(9, "ffmpeg.exe", 0.5), 0.0, 0.0, 0.12);
+        worker.parent = Some(key(8));
+        let mut twice = gpu_use(proc(8, "HandBrake.exe", 0.1), 0.0, 0.0, 0.12);
+        twice.gpu.push(ProcessGpu {
+            adapter: 1,
+            util_video_codec: 0.1,
+            ..ProcessGpu::default()
+        });
+        let u = render_use(&[worker, twice], 32, |p| is_render_app(&p.image));
+        assert!((u.codec - 0.24).abs() < 1e-9, "{u:?}");
+        assert!(u.routes.encode);
+        let garbage = gpu_use(
+            proc(3, "blender.exe", f64::NAN),
+            f64::NAN,
+            f64::INFINITY,
+            -1.0,
+        );
+        let u = render_use(&[garbage], 0, |p| is_render_app(&p.image));
+        assert_eq!(
+            (u.cpus, u.compute, u.three_d, u.codec),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        assert!(!u.routes.any());
+    }
+
+    /// A raster render (Eevee) keeps the 3D engine busy for 30 s; a viewport that redraws on input does not.
+    #[test]
+    fn the_3d_route_needs_thirty_seconds() {
+        let eevee = input(vec![gpu_use(proc(5, "blender.exe", 1.0), 0.0, 0.9, 0.0)]);
+        let inv = Inventory::reference_machine();
+        let cfg = ClassifierConfig::default();
+        let mut tagger = WorkloadTagger::new();
+        let seen: Vec<Workload> = (0..31)
+            .map(|_| tagger.tag(&eevee, &inv, &cfg).workload)
+            .collect();
+        assert_eq!(seen[28], Workload::Other);
+        assert_eq!(seen[29], Workload::Render, "the 30th second");
+        assert_eq!(seen[30], Workload::Render);
+        tagger.reset();
+        assert_eq!(
+            tagger.tag(&eevee, &inv, &cfg).workload,
+            Workload::Other,
+            "an IDLE second restarts it"
+        );
+    }
+
+    /// The saves between the frames of an animation stay RENDER for up to 10 s while the renderer runs; another
+    /// workload or the renderer's exit ends the grace.
+    #[test]
+    fn a_render_keeps_render_through_a_short_pause() {
+        let busy = input(vec![
+            proc(5, "blender.exe", 30.0),
+            proc(6, "explorer.exe", 0.1),
+        ]);
+        let saving = input(vec![
+            proc(5, "blender.exe", 0.8),
+            proc(6, "explorer.exe", 0.1),
+        ]);
+        let gone = input(vec![proc(6, "explorer.exe", 0.1)]);
+        let inv = Inventory::reference_machine();
+        let cfg = ClassifierConfig::default();
+        let mut tagger = WorkloadTagger::new();
+        let mut run = |i: &SecondInput| tagger.tag(i, &inv, &cfg);
+        run(&busy);
+        let pause: Vec<WorkloadDecision> = (0..11).map(|_| run(&saving)).collect();
+        assert!(
+            pause[..10].iter().all(|d| d.workload == Workload::Render),
+            "{pause:?}"
+        );
+        assert_eq!(pause[9].rule, WorkloadRule::RenderHeld { seconds: 10 });
+        assert_eq!(pause[10].workload, Workload::Other, "after the grace");
+        run(&busy);
+        assert_eq!(run(&gone).workload, Workload::Other, "the renderer exited");
+        run(&busy);
+        let build = input(vec![proc(5, "blender.exe", 0.8), proc(7, "cl.exe", 20.0)]);
+        assert_eq!(run(&build).workload, Workload::Build);
+        assert_eq!(
+            run(&saving).workload,
+            Workload::Other,
+            "BUILD in between ends the grace"
+        );
+    }
+
+    /// DEC-172 (Q3): a rendering program's viewport is never GAME by presenting and never a PresentMon target;
+    /// a `game` mapping still decides.
+    #[test]
+    fn a_rendering_program_is_never_a_game_by_presenting() {
+        let mut i = input(vec![three_d(7, "blender.exe", 0.6)]);
+        i.session.foreground = Some(key(7));
+        i.frames = Some(frames(7, 60.0));
+        let inv = Inventory::reference_machine();
+        let auto = ClassifierConfig::default();
+        let mut tagger = WorkloadTagger::new();
+        for _ in 0..20 {
+            assert_ne!(tagger.tag(&i, &inv, &auto).workload, Workload::Game);
+        }
+        assert_eq!(
+            presentmon_target_or_why(&i, &inv, &auto).map_err(|e| (e.key(), e.to_string())),
+            Err((
+                "render-app",
+                "the foreground blender.exe is a rendering program".to_owned()
+            ))
+        );
+        let game = mapped(&[("blender", Workload::Game)], &[]);
+        assert_eq!(presentmon_target(&i, &inv, &game), Some(key(7)));
+        assert_eq!(
+            WorkloadTagger::new().tag(&i, &inv, &game).workload,
+            Workload::Game
+        );
+    }
+
+    /// The rule order: BUILD before RENDER, RENDER before AI and MEDIA; a `render` mapping counts an unknown
+    /// tool, a mapping elsewhere or `never` removes a seed.
+    #[test]
+    fn render_takes_its_place_in_the_rule_order_and_follows_the_map() {
+        let inv = Inventory::reference_machine();
+        let tag_with = |i: &SecondInput, cfg: &ClassifierConfig| {
+            WorkloadTagger::new().tag(i, &inv, cfg).workload
+        };
+        let auto = ClassifierConfig::default();
+        let gpu_render_and_build = input(vec![
+            gpu_use(proc(5, "blender.exe", 0.5), 0.9, 0.0, 0.0),
+            proc(6, "cl.exe", 20.0),
+        ]);
+        assert_eq!(tag_with(&gpu_render_and_build, &auto), Workload::Build);
+        let ollama = with_gpu(
+            proc(9, "ollama.exe", 0.2),
+            ProcessGpu {
+                local_bytes: 15 << 30,
+                ..ProcessGpu::default()
+            },
+        );
+        let render_and_ai = input(vec![ollama, proc(5, "blender.exe", 30.0)]);
+        assert_eq!(tag_with(&render_and_ai, &auto), Workload::Render);
+        let export_and_video = input(vec![
+            gpu_use(proc(7, "ffmpeg.exe", 1.0), 0.0, 0.0, 0.5),
+            gpu_use(proc(8, "msedge.exe", 0.3), 0.0, 0.04, 0.08),
+        ]);
+        assert_eq!(tag_with(&export_and_video, &auto), Workload::Render);
+        let tool = input(vec![proc(2, "MyRenderer.exe", 30.0)]);
+        assert_eq!(tag_with(&tool, &auto), Workload::Other);
+        assert_eq!(
+            tag_with(&tool, &mapped(&[("myrenderer", Workload::Render)], &[])),
+            Workload::Render
+        );
+        let blender = input(vec![proc(5, "blender.exe", 30.0)]);
+        assert_eq!(
+            tag_with(&blender, &mapped(&[], &["blender.exe"])),
+            Workload::Other
+        );
+        assert_eq!(
+            tag_with(&blender, &mapped(&[("blender", Workload::Build)], &[])),
+            Workload::Build
+        );
+    }
+
+    /// DEC-172: `perfy run --workload render` labels its tree RENDER: an unknown tool counts for RENDER (with a route's
+    /// load), never for BUILD.
+    #[test]
+    fn a_render_run_counts_its_tree_for_render() {
+        let mut tool = proc(2, "mytool.exe", 30.0);
+        tool.label = Some(Workload::Render);
+        let mut child = proc(3, "cl.exe", 1.0);
+        child.parent = Some(key(2));
+        child.label = Some(Workload::Render);
+        let d = tag(&input(vec![tool, child]));
+        assert_eq!(d.workload, Workload::Render);
+        assert_eq!(d.members, vec![key(2), key(3)]);
+    }
+    /// Every seed counts, through its tree as well; the list stays sorted for the binary search.
+    #[test]
+    fn the_render_seed_list_is_sorted_and_counts_children() {
+        assert!(RENDER_EXACT.windows(2).all(|w| w[0] < w[1]));
+        for stem in RENDER_EXACT {
+            assert!(is_render_app(&format!("{stem}.exe")), "{stem}");
+            assert!(
+                !is_build_tool(&format!("{stem}.exe")),
+                "{stem} is not a build tool"
+            );
+        }
+        for image in [
+            "Render.exe",
+            "UnrealEditor.exe",
+            "obs64.exe",
+            "blender-setup.exe",
+        ] {
+            assert!(!is_render_app(image), "{image}");
+        }
+        let mut child = proc(6, "python.exe", 30.0);
+        child.parent = Some(key(5));
+        let i = input(vec![proc(5, "aerender.exe", 0.1), child]);
+        let d = tag(&i);
+        assert_eq!(d.workload, Workload::Render);
+        assert_eq!(d.members, vec![key(5), key(6)]);
+    }
+
     #[test]
     fn compiler_below_half_the_cpu_is_not_build() {
         let i = input(vec![
@@ -1194,7 +1960,15 @@ mod tests {
             assert_eq!(Workload::from_code(w.code()), Some(w));
         }
         assert_eq!(Workload::from_code(0), None);
-        assert_eq!(Workload::from_code(8), None);
+        assert_eq!(Workload::from_code(8), Some(Workload::Render));
+        assert_eq!(Workload::from_code(9), None);
+        let mut codes: Vec<u8> = Workload::all().iter().map(|w| w.code()).collect();
+        codes.sort_unstable();
+        assert_eq!(
+            codes,
+            (1..=8).collect::<Vec<u8>>(),
+            "codes 1 to 8, each once"
+        );
     }
 
     fn mapped(apps: &[(&str, Workload)], never: &[&str]) -> ClassifierConfig {

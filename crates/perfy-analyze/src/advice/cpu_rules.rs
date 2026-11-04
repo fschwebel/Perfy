@@ -55,6 +55,7 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
         if g.missing.is_empty() {
             item.state = State::NotApplicable;
             item.confidence = Some(ConfidenceClass::High);
+            item.why = Some("the kind of each GPU is read from the graphics driver".to_owned());
             item.summary =
                 "No integrated graphics are active: no memory is set aside for them.".to_owned();
         } else {
@@ -101,6 +102,7 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
         _ => " of RAM".to_owned(),
     };
     item.confidence = Some(ConfidenceClass::High);
+    item.why = Some("the reservation is read from the graphics driver".to_owned());
     if reserve < IGPU_RESERVE_MIN {
         item.state = State::Ok;
         item.summary = format!(
@@ -176,8 +178,7 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
     item.state = State::Advised;
     item.summary = format!(
         "The integrated graphics reserve {}{of_ram}: this memory is set aside at start-up, and the integrated \
-         graphics did almost no work in {} ({} of {} of active time). Confidence high: the reservation is read \
-         from the graphics driver.",
+         graphics did almost no work in {} ({} of {} of active time).",
         gib_text(reserve),
         words::count(days, "day", "days"),
         words::pct(u.mean_3d),
@@ -223,11 +224,16 @@ fn installed_ram(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<u64> {
 
 // --- D13 hybrid processor setup ---------------------------------------------------------------------------
 
-/// Whether the processor mixes core types, and the evidence that says so.
-fn hybrid(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<bool> {
+/// D13's certainty reason when it judges the settings (writing rule d, #42).
+const SETTINGS_READ: &str = "read from the Windows settings";
+
+/// Whether the processor mixes core types, with the evidence that says so and, for the certainty sentence (writing
+/// rule d, #42), where that comes from.
+fn hybrid(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<(bool, &'static str)> {
+    const WINDOWS: &str = "the core types are read from Windows";
     match g.note("cpu.hybrid").map(str::trim) {
-        Some("yes") => return Some(true),
-        Some("no") => return Some(false),
+        Some("yes") => return Some((true, WINDOWS)),
+        Some("no") => return Some((false, WINDOWS)),
         Some(_) => {
             g.missing.push("a parsable inventory cpu.hybrid".to_owned());
             return None;
@@ -247,12 +253,15 @@ fn hybrid(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<bool> {
                 mixed |= matches!(v.trim(), "p_cores" | "e_cluster");
             }
         }
-        return Some(mixed);
+        return Some((mixed, WINDOWS));
     }
     if let Some(m) = cpu_row(inv) {
         g.evidence
             .push(Evidence::fact("CPU facts table", m.summary()));
-        return Some(m.spec.hybrid());
+        return Some((
+            m.spec.hybrid(),
+            "the processor's specification gives its core types",
+        ));
     }
     if cpu_vendor(inv) == Some(CpuVendor::Amd) {
         if g.note("cpu.vendor").is_none() {
@@ -262,7 +271,10 @@ fn hybrid(g: &mut Gather<'_>, inv: Inv<'_>) -> Option<bool> {
             "core types",
             "AMD desktop processors have one core type for Windows",
         ));
-        return Some(false);
+        return Some((
+            false,
+            "AMD desktop processors have one core type for Windows",
+        ));
     }
     g.missing.push("inventory cpu.hybrid".to_owned());
     None
@@ -297,7 +309,7 @@ pub(crate) fn is_efficiency_mode(mode: &str) -> bool {
 pub fn d13(inv: Inv<'_>) -> Item {
     let mut g = Gather::new(inv);
     let mut item = Item::new(RuleId::D13, Check::DayZero, State::InsufficientEvidence, "");
-    let Some(mixed) = hybrid(&mut g, inv) else {
+    let Some((mixed, source)) = hybrid(&mut g, inv) else {
         item.summary =
             "Whether the processor has two types of core is not in the inventory.".to_owned();
         return g.finish(item);
@@ -305,6 +317,7 @@ pub fn d13(inv: Inv<'_>) -> Item {
     if !mixed {
         item.state = State::NotApplicable;
         item.confidence = Some(ConfidenceClass::High);
+        item.why = Some(source.to_owned());
         item.summary =
             "The processor has one type of core: Windows has no choice of core type to make for games.".to_owned();
         return g.finish(item);
@@ -314,31 +327,57 @@ pub fn d13(inv: Inv<'_>) -> Item {
     let game_mode = g.need("game_mode");
     let mode = g.note("power.mode");
     let saver = plan.is_some_and(is_power_saver) || plan_guid.is_some_and(is_power_saver);
+    // PG-05 (cpu-support.md §7.1, BC-1504): "P-cores" and "E-cores" are Intel's names. An AMD part with two core
+    // types (Zen 4c, Zen 5c) reads the neutral names, at Medium: how Windows places a game's threads on its two core
+    // types is known from Intel's hybrid parts only.
+    let intel = cpu_vendor(inv) == Some(CpuVendor::Intel);
+    let (cores, fast, slow) = if intel {
+        ("P-cores and E-cores", "the P-cores", "the E-cores")
+    } else {
+        ("two types of core", "the faster cores", "the slower cores")
+    };
+    let (class, reason) = if intel {
+        (ConfidenceClass::High, SETTINGS_READ.to_owned())
+    } else {
+        (
+            ConfidenceClass::Medium,
+            "the settings are read from Windows, but their effect on this processor's two core types is known from \
+             Intel's hybrid processors only"
+                .to_owned(),
+        )
+    };
     let mut found = Vec::new();
     let mut why = Vec::new();
     let mut actions = Vec::new();
     if game_mode.map(str::trim) == Some("off") {
-        found.push("Game Mode is off");
-        why.push("Windows uses Game Mode to keep a game's threads on the P-cores");
+        found.push("Game Mode is off".to_owned());
+        why.push(format!(
+            "Windows uses Game Mode to keep a game's threads on {fast}"
+        ));
         actions.push("Turn Game Mode on in Settings, Gaming, Game Mode.".to_owned());
     }
     if saver {
-        found.push("the Power saver plan is active");
-        why.push("the Power saver plan sends more work to the E-cores and lowers the clocks");
+        found.push("the Power saver plan is active".to_owned());
+        why.push(format!(
+            "the Power saver plan sends more work to {slow} and lowers the clocks"
+        ));
         actions.push("Select the Balanced power plan in Control Panel, Power Options.".to_owned());
     }
     if mode.is_some_and(is_efficiency_mode) {
-        found.push("the power mode is Best power efficiency");
-        why.push("this mode sends more work to the E-cores");
+        found.push("the power mode is Best power efficiency".to_owned());
+        why.push(format!("this mode sends more work to {slow}"));
         actions.push(
             "Choose a power mode other than Best power efficiency in Settings, System, Power & battery.".to_owned(),
         );
     }
+    let found: Vec<&str> = found.iter().map(String::as_str).collect();
+    let why: Vec<&str> = why.iter().map(String::as_str).collect();
     if !found.is_empty() {
         item.state = State::Advised;
-        item.confidence = Some(ConfidenceClass::High);
+        item.confidence = Some(class);
+        item.why = Some(reason);
         item.summary = format!(
-            "{} on a processor with P-cores and E-cores: {}. Confidence high: read from the Windows settings.",
+            "{} on a processor with {cores}: {}.",
             capitalise(&join_and(&found)),
             join_and(&why)
         );
@@ -359,7 +398,8 @@ pub fn d13(inv: Inv<'_>) -> Item {
         return g.finish(item);
     }
     item.state = State::Ok;
-    item.confidence = Some(ConfidenceClass::High);
+    item.confidence = Some(class);
+    item.why = Some(reason);
     let plan_text = plan
         .and_then(plan_name)
         .or_else(|| plan_guid.and_then(plan_name))
@@ -368,7 +408,7 @@ pub fn d13(inv: Inv<'_>) -> Item {
             |n| format!("the {n} plan is active"),
         );
     item.summary = format!(
-        "Game Mode is on and {plan_text}: Windows can keep games on the P-cores. Nothing to change."
+        "Game Mode is on and {plan_text}: Windows can keep games on {fast}. Nothing to change."
     );
     g.finish(item)
 }
@@ -408,6 +448,14 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
         (Some(CpuVendor::Amd), _) | (None, Some(_)) => {
             item.state = State::NotApplicable;
             item.confidence = Some(ConfidenceClass::High);
+            item.why = Some(
+                if written.is_some() {
+                    "the processor's vendor is read from the processor"
+                } else {
+                    "the processor's name is read from the firmware"
+                }
+                .to_owned(),
+            );
             item.summary = "The processor is not an Intel processor: this check reads the power limits of Intel \
                             processors."
                 .to_owned();
@@ -423,6 +471,7 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
         // CS-D7: most Intel machines have no PawnIO; an insufficient-evidence card on each would be noise.
         item.state = State::NotApplicable;
         item.confidence = Some(ConfidenceClass::High);
+        item.why = Some("Perfy's records hold no power-limit reading".to_owned());
         item.summary =
             "The power limits are read only through the optional PawnIO hardware access, which \
                         recorded none: this check does not apply."
@@ -489,19 +538,22 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
     } else {
         ConfidenceClass::High
     });
-    let certainty = if row.is_some() {
-        "Confidence medium: the limits are read from the processor; Intel's figures for the model are not yet \
-         checked at Intel's pages."
-    } else {
-        "Confidence high: read from the processor."
-    };
+    item.why = Some(
+        if row.is_some() {
+            "the limits are read from the processor; Intel's figures for the model are not yet checked at Intel's \
+             pages"
+        } else {
+            "read from the processor"
+        }
+        .to_owned(),
+    );
     if !fires {
         item.state = State::Ok;
         let within = figure.map_or_else(String::new, |(what, value)| {
             format!(", within {what}, {value}")
         });
         item.summary = format!(
-            "The board sets {}{within}: nothing to change. {certainty}",
+            "The board sets {}{within}: nothing to change.",
             limits_text(pl1, pl2)
         );
         return g.finish(item);
@@ -534,7 +586,7 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
     let figure = figure.map_or_else(String::new, |(what, value)| format!("; {what} is {value}"));
     item.summary = format!(
         "The board sets {}{figure}: {effect}{generation}. The limits are BIOS settings; Perfy does not change \
-         them. {certainty}",
+         them.",
         limits_text(pl1, pl2)
     );
     if !g.missing.is_empty() {

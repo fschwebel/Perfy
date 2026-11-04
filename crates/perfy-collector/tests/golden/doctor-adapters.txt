@@ -1,0 +1,12 @@
+this desktop
+  adapter 0: 1002:7550, flags 0x00000342 (display, indirect-display, acg, set-timings), class indirect_display, placed ignored, PCI class 0x03, power D0, engines: -
+  adapter 1: 1002:7550, flags 0x0000230B (render, display, post, acg, set-timings, runtime-pm), class gpu, placed gpu, PCI class 0x03, power D0, engines: 3D, Compute 0, Copy, Security 1, Timer 0, Video Codec Engine, Video JPEG 0
+  adapter 2: -, flags 0x00000105 (render, software, acg), class software, placed ignored, PCI class -, power D0, engines: 3D
+an Intel laptop with an NPU
+  adapter 0: 8086:64A0, flags 0x00002303 (render, display, acg, set-timings, runtime-pm), class gpu, placed gpu, PCI class 0x03, power D0, engines: 3D, Compute, Copy, Video Decode
+  adapter 1: 8086:643E, flags 0x00002901 (render, acg, compute-only, runtime-pm), class compute, placed compute, PCI class 0x12, power D0, engines: Compute
+a hybrid laptop with its discrete GPU asleep
+  adapter 0: 8086:7D55, flags 0x00002323 (render, display, hybrid-integrated, acg, set-timings, runtime-pm), class gpu, placed gpu, PCI class 0x03, power D0, engines: 3D, Copy
+  adapter 1: 10DE:28E0, flags 0x00002311 (render, hybrid-discrete, acg, set-timings, runtime-pm), class gpu, placed gpu, PCI class 0x03, power D3, engines: 3D, Compute_0
+  adapter 2: 8086:7D1D, flags 0x00002900 (acg, compute-only, runtime-pm), class compute, placed compute, PCI class 0x12, power D0, engines: Compute
+  adapter 3: 1414:0001, flags 0x00014002 (display, reserved 0x00014000), class display_only, placed ignored, PCI class -, power -, engines: -

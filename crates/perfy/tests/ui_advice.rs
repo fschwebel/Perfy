@@ -3,6 +3,8 @@
 //! the state order, the "To act on" filter, the status chips, ranks instead of raw scores, the answer's age, and a
 //! golden of the page's text (UIR-42).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -668,7 +670,9 @@ fn event_burst() -> Vec<perfy_wire::advice::EventLine> {
 
 /// LUI-46, LUI-09: the change list is collapsed by default with its row count, newest first, a device's changes of
 /// one second on one row and an added device named as such, with a filter per kind; before, it listed one row per
-/// key, oldest first, always open.
+/// key, oldest first, always open. 85b (BC-04): the stick inserted before the hard disk shifted the disk's index; the
+/// stick is named by its model, and the hard disk, which only moved, has no row (it read "Disk 1: model
+/// WDC WD80EAZZ-00BKLB0 -> SanDisk Ultra USB 3.0; class hdd -> unknown" and "Disk 2 added").
 #[test]
 fn the_change_list_is_grouped_newest_first_collapsed_and_filtered_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -678,7 +682,7 @@ fn the_change_list_is_grouped_newest_first_collapsed_and_filtered_in_both_themes
         open(&mut h, "Advice");
         h.run();
         assert!(!has_value(&h, "Event 1"), "collapsed by default");
-        click_below(&mut h, "Changes, annotations and runs (5)");
+        click_below(&mut h, "Changes, annotations and runs (4)");
         // H2-15: the setting changes and runs first, newest first; the minor changes (Game Mode, BitLocker and the
         // disks' list positions) folded after them.
         assert!(
@@ -688,8 +692,8 @@ fn the_change_list_is_grouped_newest_first_collapsed_and_filtered_in_both_themes
         );
         assert!(value_of(&h, "Event 2").contains("Run: cargo build -r"));
         assert!(!has_value(&h, "Event 3"));
-        click_below(&mut h, "Minor changes (3)");
-        let rows: Vec<String> = (1..=3)
+        click_below(&mut h, "Minor changes (2)");
+        let rows: Vec<String> = (1..=2)
             .map(|n| value_of(&h, &format!("Minor event {n}")))
             .collect();
         assert!(
@@ -699,13 +703,13 @@ fn the_change_list_is_grouped_newest_first_collapsed_and_filtered_in_both_themes
             "{}",
             rows[0]
         );
-        assert!(rows[1].ends_with("Change: Disk 1: model WDC WD80EAZZ-00BKLB0 -> SanDisk Ultra USB 3.0; class hdd -> unknown"), "{}", rows[1]);
         assert!(
-            rows[2].ends_with("Change: Disk 2 added: WDC WD80EAZZ-00BKLB0, hdd"),
+            rows[1].ends_with("Change: Disk SanDisk Ultra USB 3.0 added: unknown"),
             "{}",
-            rows[2]
+            rows[1]
         );
-        click_below(&mut h, "Changes (4)");
+        assert!(!has_value(&h, "Minor event 3"));
+        click_below(&mut h, "Changes (3)");
         assert!(value_of(&h, "Event 1").contains("Run: cargo build -r"));
         assert!(!has_value(&h, "Event 2"));
     }
@@ -744,6 +748,41 @@ fn a_setting_change_is_not_buried_among_minor_changes_in_both_themes() {
         assert!(!has_value(&h, "Minor event 1"), "folded by default");
         click_below(&mut h, "Minor changes (50)");
         assert!(value_of(&h, "Minor event 50").contains("Game Mode"));
+    }
+}
+
+/// N4-UI-01 (BC-04): the vendor driver installed over Microsoft Basic Display Adapter renames the GPU at its PCI id;
+/// the change list shows one row of that GPU's fields, where it read "GPU Microsoft Basic Display Adapter removed:
+/// integrated, 0 B" and "GPU AMD Radeon RX 9070 added: discrete, 15 GiB" (review probe P1). In both themes.
+#[test]
+fn a_gpu_driver_install_is_one_change_row_in_both_themes() {
+    use perfy_wire::advice::{EventKind, EventLine, Line};
+    let at = perfy_model::time::Timestamp::from_secs(docs::AT - 3600);
+    let line = |text: &str| EventLine {
+        at,
+        kind: EventKind::Change,
+        text: Line(text.to_owned()),
+    };
+    for look in [DARK, LIGHT] {
+        let mut advice = docs::advice();
+        advice.events = vec![
+            line("gpu.0.kind: integrated -> discrete"),
+            line("gpu.0.name: Microsoft Basic Display Adapter -> AMD Radeon RX 9070"),
+            line("gpu.0.vram: 0 B -> 15 GiB"),
+        ];
+        let mut h = source_harness(trace_source().with_advice(advice), look);
+        open(&mut h, "Advice");
+        h.run();
+        click_below(&mut h, "Changes, annotations and runs (");
+        let row = value_of(&h, "Event 1");
+        assert!(
+            row.ends_with(
+                "Change: GPU 1: name Microsoft Basic Display Adapter -> AMD Radeon RX 9070; kind \
+                 integrated -> discrete; vram 0 B -> 15 GiB"
+            ),
+            "{row}"
+        );
+        assert!(!has_value(&h, "Event 2"), "{}", value_of(&h, "Event 2"));
     }
 }
 
@@ -1281,5 +1320,51 @@ fn a_running_relabel_is_said_at_the_top_of_advice_in_both_themes() {
         );
         assert!(!has_value(&with_line(finished), RELABEL_NOTICE));
         assert!(!has_value(&advice_harness(look), RELABEL_NOTICE));
+    }
+}
+
+/// LE-15, LE-16: the inputs list counts every input, the capped ones included ("Inputs read (16)" over 15 lines and
+/// "... and 2 more"), and writes the service's UTC times in the page's local time to the second
+/// ("2026-10-31T21:48:47.562131Z"); the inventory line names the snapshot Components shows and when the advice read
+/// the facts a user fixes again, where it gave the second time only. In both themes.
+#[test]
+fn the_inputs_count_every_input_and_read_their_times_locally_in_both_themes() {
+    use perfy_wire::advice::Line;
+    for look in [DARK, LIGHT] {
+        let p = profile(look);
+        let mut advice = docs::advice();
+        let snapshot = perfy_model::time::Timestamp::from_secs(docs::AT - 3600);
+        advice.inventory_at = Some(perfy_model::time::Timestamp::from_secs(docs::AT));
+        let stamp = perfy::cli::report::parse_utc("2026-10-31T21:48:47Z").expect("time");
+        advice.inputs = std::iter::once(Line(
+            "inventory snapshot of 2026-10-31T21:48:47.562131Z (412 items)".to_owned(),
+        ))
+        .chain((2..=15).map(|i| Line(format!("input {i}"))))
+        .chain(std::iter::once(Line("... and 2 more".to_owned())))
+        .collect();
+        let inventory = perfy_wire::ui::InventorySnapshot {
+            taken_at: snapshot,
+            items: Vec::new(),
+        };
+        let mut h = source_harness(
+            trace_source().with_advice(advice).with_inventory(inventory),
+            look,
+        );
+        open(&mut h, "Advice");
+        h.run();
+        assert_eq!(
+            value_of(&h, "Inventory"),
+            format!(
+                "Inventory of {}; power plan, V-Cache service, page file and PATH read again at {}",
+                p.date_time(snapshot),
+                p.date_time(perfy_model::time::Timestamp::from_secs(docs::AT))
+            )
+        );
+        click_below(&mut h, "Inputs read (17)");
+        let first = value_of(&h, "Input 1");
+        assert_eq!(
+            first,
+            format!("inventory snapshot of {} (412 items)", p.date_time(stamp))
+        );
     }
 }

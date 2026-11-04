@@ -160,6 +160,7 @@ pub fn process_row(pid: u64, create_time: i64, image: &str) -> ProcessRow {
         gpu: None,
         session: None,
         in_run: false,
+        run_render: false,
     }
 }
 
@@ -431,6 +432,7 @@ pub fn process_section(rng: &mut Rng, frame: &GroupFrame) -> ProcessSection {
                 saturated_threads: rng.below(64) as u32,
                 session: rng.chance(0.7).then(|| rng.below(1 << 32) as u32),
                 in_run: rng.chance(0.2),
+                run_render: false,
                 gpu: rng.chance(0.5).then(|| GpuUse {
                     util_3d: rng.unit_f64(),
                     util_compute: if rng.chance(0.5) { 0.0 } else { 1.0 },

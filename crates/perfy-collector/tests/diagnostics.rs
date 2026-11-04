@@ -2,6 +2,8 @@
 //! and freelist counts of a data directory, read-only, against a database made by the store while its writing
 //! connection is still open (so the WAL holds pages).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_store::db::{Access, open};
 use perfy_testkit::TestDir;
 use std::process::{Command, Output};

@@ -33,6 +33,10 @@ pub const HIGH_RATES: [&str; 6] = [
     "disk.write.ops",
 ];
 
+/// The counts whose ordinary values reach hundreds of thousands (LE-06): the system's handles (170 000 to 182 000 on
+/// the reference machine) and threads; seven digits.
+pub const HIGH_COUNTS: [&str; 2] = ["proc.handles", "proc.threads"];
+
 /// The widest ordinary stored values of `unit` (negative ones where the unit has them), in stored units.
 fn ordinary(unit: Unit, metric: &str) -> &'static [f64] {
     const GIB: f64 = 1_073_741_824.0;
@@ -50,6 +54,8 @@ fn ordinary(unit: Unit, metric: &str) -> &'static [f64] {
         Unit::BytePerSecond if metric.starts_with("net.") => &[99.99e9 / 8.0, 999.9e6 / 8.0],
         Unit::BytePerSecond => &[99_999.9e6],
         Unit::Second => &[0.0999, 59.9],
+        // LE-06 (BC-2001): the system's handles were cut "Handles 170..." at the four digits of the other counts.
+        Unit::Count if HIGH_COUNTS.contains(&metric) => &[9_999_999.0],
         Unit::Count => &[9_999.0],
         // LC-10 (BC-2001): system calls, context switches and page faults run in the millions per second on a
         // busy PC; their columns cut "1 533 79..." at the five digits of the other rates.
@@ -442,6 +448,32 @@ mod tests {
         assert!(other < text, "{other} >= {text}");
         assert!(storage >= nvme, "{storage} < {nvme}");
         for metric in HIGH_RATES {
+            assert!(perfy_model::metrics::is_known(metric), "{metric}");
+        }
+    }
+
+    /// LE-06 (BC-2001): the system's handles run in the hundreds of thousands, so handles and threads are sized for
+    /// seven digits ("250 000" whole, it was cut "170..."); the other counts keep four.
+    #[test]
+    fn handle_counts_in_the_hundreds_of_thousands_are_sized_for_seven_digits() {
+        let ctx = egui::Context::default();
+        let profile = FormatProfile::en_us();
+        let mut widths = (0.0, 0.0, 0.0);
+        for _ in 0..2 {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let handles = profile.quantity(Unit::Count, "proc.handles", 250_000.0);
+                widths = (
+                    unit_width(ui, &profile, Unit::Count, "proc.handles"),
+                    texts_width(ui, [handles]),
+                    unit_width(ui, &profile, Unit::Count, "proc.count"),
+                );
+            });
+            output.drop_without_applying_deltas();
+        }
+        let (high, text, other) = widths;
+        assert!(high >= text, "{high} < {text}");
+        assert!(other < text, "{other} >= {text}");
+        for metric in HIGH_COUNTS {
             assert!(perfy_model::metrics::is_known(metric), "{metric}");
         }
     }

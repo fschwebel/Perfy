@@ -125,7 +125,8 @@ fn os_a_slow_subscriber_gets_lagged_with_the_exact_count() {
 }
 
 /// An error detail that names the store reaches the client with the data directory as `<data>` and no part of
-/// the user's profile path (the test directory is under %TEMP%, inside the profile).
+/// the user's profile path (the test directory is under %TEMP%, inside the profile). `Catalog`: `Diagnostics`
+/// answers without its totals when the store does not read (N4-F01-03).
 #[test]
 fn os_store_errors_reach_the_client_redacted() {
     let dir = TestDir::new("ipc-redacted-error");
@@ -137,7 +138,7 @@ fn os_store_errors_reach_the_client_redacted() {
     );
     let mut c = client(&name);
     let e = c
-        .request(Request::Diagnostics { quick_check: false }, WAIT)
+        .request(Request::Catalog { epoch: 0 }, WAIT)
         .expect_err("no database");
     let ClientError::Server(reply) = e else {
         panic!("not a server error: {e}");
@@ -304,8 +305,12 @@ fn the_ring_and_the_store_meet_without_hole_or_duplicate() {
         .register_series(&desc, GroupId(1), Timestamp::from_secs(0))
         .expect("series");
     let t0 = 1_791_100_000i64;
-    let store = store_thread::spawn(w, Arc::new(ManualClock::new(Timestamp::from_secs(t0))))
-        .expect("writer thread");
+    let store = store_thread::spawn(
+        w,
+        Arc::new(ManualClock::new(Timestamp::from_secs(t0))),
+        store_thread::Cadence::Every(store_thread::MAINTENANCE_EVERY),
+    )
+    .expect("writer thread");
     let ring = LiveRing::new(10_000_000, 1000, 100_000);
     let mut sink = Sink::new(store.sender(), Some(ring.clone()), crate::logging::null());
     for s in 0..60 {
@@ -445,6 +450,7 @@ fn process_section(secs: i64) -> perfy_model::process::ProcessSection {
                 saturated_threads: 0,
                 session: Some(1),
                 in_run: false,
+                run_render: false,
                 gpu: None,
             }],
             other: perfy_model::process::OtherBucket {
@@ -747,7 +753,8 @@ fn add_chunk(db: &std::path::Path, series: i64, valid: i64) {
 
 /// N3-CPU (BC-980): the Diagnostics reply's stored-sample totals scan every raw chunk, process block and rollup
 /// of the store (about 13 ms per day of data); the UI asks for Diagnostics every 5 s, so they are computed at
-/// most once per `STORED_TOTALS_MAX_AGE` and reused in between.
+/// most once per `STORED_TOTALS_MAX_AGE` and reused in between. N4-F01-04: the request that finds them stale
+/// answers with the last ones; the scan it starts stores the new ones.
 #[test]
 fn diagnostics_reuse_the_stored_totals_for_their_max_age() {
     let dir = TestDir::new("ipc-diag-totals");
@@ -763,53 +770,422 @@ fn diagnostics_reuse_the_stored_totals_for_their_max_age() {
         disk_full: false,
         store_error: false,
     };
-    let totals = handlers::StoredTotals::default();
+    let totals = handlers::StoredTotals::new(crate::logging::null());
     let t0 = std::time::Instant::now();
     let samples = |at: std::time::Instant| {
         handlers::diagnostics(&db, Duration::ZERO, &host, &Redaction::none(), &totals, at)
             .expect("diagnostics")
             .stored_samples
     };
-    assert_eq!(samples(t0), 100);
+    let first = totals.get_waiting(&db, t0, Duration::from_secs(30));
     add_chunk(&db, 2, 50);
     let reused = samples(t0 + Duration::from_secs(60));
+    let stale = samples(t0 + handlers::STORED_TOTALS_MAX_AGE);
+    let idle = totals.wait_idle();
     let refreshed = samples(t0 + handlers::STORED_TOTALS_MAX_AGE);
-    assert_eq!((reused, refreshed), (100, 150));
+    assert_eq!(
+        (first.map(|t| t.0), reused, stale, idle, refreshed),
+        (Ok(100), 100, 100, true, 150)
+    );
 }
 
-/// BOUND: while one request scans the store for the stored-sample totals, another `Diagnostics` reply does not wait
-/// for it: it answers at once with the last totals, or 0 before the first scan; once the scan is over, a stale value
-/// is read again.
+/// A totals scan that waits while the file `slow-scan` lies next to the database (at most 20 s), then reads the
+/// store; interrupted, it fails as a scan cut short.
+fn scan_after_marker(db: &std::path::Path) -> Result<(u64, u64), handlers::Refusal> {
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while db.with_file_name("slow-scan").exists() && std::time::Instant::now() < until {
+        if perfy_store::interrupt::interrupted() {
+            return Err((ErrorCode::Internal, "the scan was interrupted".to_owned()));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    handlers::scan_store(db)
+}
+
+/// BOUND, N4-F01-04 (BC-1001): no `Diagnostics` reply waits for the scan of the stored-sample totals once totals
+/// exist: a request that finds them stale answers at once with the last totals while the scan thread reads the
+/// store, and a request after that scan gets its totals. Regression (next step 45): before the first totals, a
+/// request waits for the scan in progress and answers with its real totals, never 0, which the window showed as an
+/// empty store. Event-driven (FLAKY-LOAD): the scan is released once the request waits.
 #[test]
 fn diagnostics_do_not_wait_for_another_requests_scan_of_the_totals() {
     let dir = TestDir::new("ipc-diag-totals-busy");
     let db = dir.join("perfy.db");
+    let marker = dir.join("slow-scan");
     add_chunk(&db, 1, 100);
-    let totals = handlers::StoredTotals::default();
+    std::fs::write(&marker, b"").expect("marker");
+    let totals = handlers::StoredTotals::with_scan(
+        Duration::from_secs(60),
+        scan_after_marker,
+        crate::logging::null(),
+    );
     let t0 = std::time::Instant::now();
-    {
-        let _scan = totals.hold_scan();
-        assert_eq!(
-            totals.get(&db, t0),
-            Ok((0, 0)),
-            "pending before the first scan"
-        );
-    }
-    let (samples, _) = totals.get(&db, t0).expect("scan");
-    assert_eq!(samples, 100);
+    let first = std::thread::scope(|s| {
+        let request = s.spawn(|| totals.get_waiting(&db, t0, Duration::from_secs(60)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while totals.waiting() == 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        std::fs::remove_file(&marker).expect("marker removed");
+        request.join().expect("request").map(|t| t.0)
+    });
     add_chunk(&db, 2, 50);
+    std::fs::write(&marker, b"").expect("marker");
     let stale = t0 + handlers::STORED_TOTALS_MAX_AGE;
-    {
-        let _scan = totals.hold_scan();
-        let started = std::time::Instant::now();
-        assert_eq!(
-            totals.get(&db, stale).map(|t| t.0),
-            Ok(100),
-            "the last totals"
-        );
-        assert!(started.elapsed() < Duration::from_millis(100), "no wait");
+    let during = totals.get(&db, stale).map(|t| t.0);
+    std::fs::remove_file(&marker).expect("marker removed");
+    let idle = totals.wait_idle();
+    let after = totals.get(&db, stale).map(|t| t.0);
+    assert_eq!(
+        (first, during, idle, after),
+        (Ok(100), Ok(100), true, Ok(150)),
+        "the first totals, the last ones during the scan, the scan's"
+    );
+}
+
+/// N4-COL-05 (BC-1001): before the first totals, a request that meets a scan which does not end (a scan longer than
+/// the query time-out) waits at most its bound and answers with 0 totals, so the rest of the `Diagnostics` reply
+/// still arrives; the scan, once it ends, stores its totals for the next request.
+#[test]
+fn a_request_before_the_first_totals_waits_for_another_scan_at_most_its_bound() {
+    let dir = TestDir::new("ipc-diag-totals-bound");
+    let db = dir.join("perfy.db");
+    let marker = dir.join("slow-scan");
+    add_chunk(&db, 1, 100);
+    std::fs::write(&marker, b"").expect("marker");
+    let totals = handlers::StoredTotals::with_scan(
+        Duration::from_secs(60),
+        scan_after_marker,
+        crate::logging::null(),
+    );
+    let t0 = std::time::Instant::now();
+    let got = totals.get_waiting(&db, t0, Duration::from_millis(50));
+    std::fs::remove_file(&marker).expect("marker removed");
+    let idle = totals.wait_idle();
+    assert_eq!(
+        (got, idle, totals.get(&db, t0).map(|t| t.0)),
+        (Ok((0, 0)), true, Ok(100)),
+        "an answer without totals while the scan goes on, then its totals"
+    );
+}
+
+/// A totals scan that runs until its job is interrupted (at most 120 s, longer than every time-out of the tests that
+/// use it) while the file `slow-scan` lies next to the database, as a scan of a large store on a slow disk does; the
+/// store's own scan otherwise.
+fn slow_while_marked(db: &std::path::Path) -> Result<(u64, u64), handlers::Refusal> {
+    if db.with_file_name("slow-scan").exists() {
+        let until = std::time::Instant::now() + Duration::from_secs(120);
+        while !perfy_store::interrupt::interrupted() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        return Err((ErrorCode::Internal, "the scan was interrupted".to_owned()));
     }
-    assert_eq!(totals.get(&db, stale).map(|t| t.0), Ok(150), "read again");
+    handlers::scan_store(db)
+}
+
+/// N4-DSR-F-03 (BC-1001): a request before the first totals answers within the query time-out even when the scan
+/// would outlast it: the scan is interrupted at its bound, and the `Diagnostics` reply comes with 0 totals and the
+/// rest of its fields. The scan stores nothing, so a later scan that finishes ([`handlers::TOTALS_RETRY`] after it,
+/// N4-F01-04) stores the totals. Before, the request itself timed out (and the window's refresh stopped at
+/// `Diagnostics`). BC-2891: the query time-out is 100 times the scan's bound and shorter than the scan unbounded, so
+/// that load cannot change the answer; the later scan is asked for once the cut-short one has ended (its thread runs
+/// below normal priority, and a request while it still runs starts no scan).
+#[test]
+fn a_totals_scan_longer_than_the_query_time_out_still_gives_a_diagnostics_reply() {
+    let dir = TestDir::new("ipc-diag-totals-slow-scan");
+    let db = dir.join("perfy.db");
+    add_chunk(&db, 1, 100);
+    std::fs::write(dir.join("slow-scan"), b"").expect("marker");
+    let totals = Arc::new(handlers::StoredTotals::with_scan(
+        Duration::from_millis(200),
+        slow_while_marked,
+        crate::logging::null(),
+    ));
+    let host = HostView {
+        state: perfy_wire::ui::ServiceState::Running,
+        providers: Vec::new(),
+        config_error: false,
+        last_stage_commit: None,
+        analytics: None,
+        frame_timing: None,
+        disk_full: false,
+        store_error: false,
+    };
+    let pool = pool::QueryPool::start(1, 1, crate::logging::null()).expect("pool");
+    let (t, path) = (Arc::clone(&totals), db.clone());
+    // A query time-out of 20 s, 100 times the scan's bound.
+    let reply = pool.run(Duration::from_secs(20), move || {
+        handlers::diagnostics(
+            &path,
+            Duration::ZERO,
+            &host,
+            &Redaction::none(),
+            &t,
+            std::time::Instant::now(),
+        )
+        .map(|r| (r.stored_samples, r.proto_version, r.db_bytes > 0))
+    });
+    assert_eq!(
+        reply,
+        Ok(Ok((0, perfy_wire::ui::PROTO_VERSION, true))),
+        "a reply with 0 totals and the rest of its fields"
+    );
+    std::fs::remove_file(dir.join("slow-scan")).expect("marker removed");
+    assert!(totals.wait_idle(), "the cut-short scan ended");
+    let now = std::time::Instant::now() + handlers::TOTALS_RETRY;
+    assert_eq!(totals.get(&db, now).map(|t| t.0), Ok(100), "a later scan");
+    add_chunk(&db, 2, 50);
+    assert_eq!(
+        totals.get(&db, now).map(|t| t.0),
+        Ok(100),
+        "the later scan stored its totals"
+    );
+    assert_eq!(pool.stop_within(Duration::from_secs(5)), 0);
+}
+
+/// The scans of [`cut_short_every_time`].
+static CUT_SHORT_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A totals scan that never finishes within its bound (a large store on a slow disk): it runs until it is
+/// interrupted (at most 20 s).
+fn cut_short_every_time(_: &std::path::Path) -> Result<(u64, u64), handlers::Refusal> {
+    CUT_SHORT_SCANS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while !perfy_store::interrupt::interrupted() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Err((ErrorCode::Internal, "the scan was interrupted".to_owned()))
+}
+
+/// N4-F01-04 (BC-980, review probe PR4): a store whose totals scan is always cut short is not scanned again by each
+/// `Diagnostics` request (the window asks every 5 s): the requests answer 0 totals and one scan runs. Before, every
+/// request without fresh totals scanned for the whole bound (4 scans of 4 requests).
+#[test]
+fn a_totals_scan_always_cut_short_is_not_run_again_by_every_request() {
+    let dir = TestDir::new("ipc-diag-totals-cut-short");
+    let db = dir.join("perfy.db");
+    add_chunk(&db, 1, 100);
+    let totals = handlers::StoredTotals::with_scan(
+        Duration::from_millis(300),
+        cut_short_every_time,
+        crate::logging::null(),
+    );
+    let t0 = std::time::Instant::now();
+    let replies: Vec<_> = (0..4u64)
+        .map(|n| totals.get(&db, t0 + Duration::from_secs(5 * n)))
+        .collect();
+    let scans = CUT_SHORT_SCANS.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!((replies, scans), (vec![Ok((0, 0)); 4], 1));
+}
+
+/// N4-F01-05 (review probe PR3): the totals scan is not request work. A `Diagnostics` request that finds the
+/// totals stale while their scan would outlast its time-out (10 s against the scan's 60 s bound) answers with the
+/// last totals, and its query thread is free for the next job at once, so the pool's bound (a request's time-out
+/// plus `INTERRUPT_REPEAT`) holds. Before, the request scanned in its own interrupt scope, which the job's time-out
+/// did not reach: it was answered `Timeout` and its thread stayed in the scan until the scan's bound. BC-2891: the
+/// time-outs were 300 ms against a 2 s bound, which a loaded machine could exceed without any scan in the way.
+#[test]
+fn a_stale_totals_scan_holds_no_query_thread() {
+    let dir = TestDir::new("ipc-diag-totals-no-thread");
+    let db = dir.join("perfy.db");
+    add_chunk(&db, 1, 100);
+    let totals = Arc::new(handlers::StoredTotals::with_scan(
+        Duration::from_secs(60),
+        slow_while_marked,
+        crate::logging::null(),
+    ));
+    let t0 = std::time::Instant::now();
+    let first = totals.get_waiting(&db, t0, Duration::from_secs(30));
+    std::fs::write(dir.join("slow-scan"), b"").expect("marker");
+    let host = HostView {
+        state: perfy_wire::ui::ServiceState::Running,
+        providers: Vec::new(),
+        config_error: false,
+        last_stage_commit: None,
+        analytics: None,
+        frame_timing: None,
+        disk_full: false,
+        store_error: false,
+    };
+    let pool = pool::QueryPool::start(1, 1, crate::logging::null()).expect("pool");
+    let (t, path) = (Arc::clone(&totals), db.clone());
+    let stale = t0 + handlers::STORED_TOTALS_MAX_AGE;
+    let reply = pool.run(Duration::from_secs(10), move || {
+        handlers::diagnostics(&path, Duration::ZERO, &host, &Redaction::none(), &t, stale)
+            .map(|r| r.stored_samples)
+    });
+    // The next job gets the thread within its own 10 s, while the scan runs on.
+    let next = pool.run(Duration::from_secs(10), || 1u8);
+    std::fs::remove_file(dir.join("slow-scan")).expect("marker removed");
+    assert_eq!(
+        (first.map(|t| t.0), reply, next),
+        (Ok(100), Ok(Ok(100)), Ok(1))
+    );
+    assert_eq!(pool.stop_within(Duration::from_secs(5)), 0);
+    assert_eq!(
+        totals.stop_within(Duration::from_secs(10)),
+        0,
+        "the scan ends at the stop"
+    );
+}
+
+/// The scans of [`runs_until_stopped`].
+static STOPPED_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A totals scan that runs until it is interrupted (at most 20 s).
+fn runs_until_stopped(_: &std::path::Path) -> Result<(u64, u64), handlers::Refusal> {
+    STOPPED_SCANS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while !perfy_store::interrupt::interrupted() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Err((ErrorCode::Internal, "the scan was interrupted".to_owned()))
+}
+
+/// N4-F01R-02: the service stop interrupts the totals scan in progress (its bound is 30 s, and before the scan left
+/// the query pool its thread was waited for and counted), and a request after the stop starts no scan. Before, the
+/// scan read on until its bound and a queued `Diagnostics` started a new one.
+#[test]
+fn the_stop_interrupts_the_totals_scan_and_starts_no_other() {
+    let dir = TestDir::new("ipc-diag-totals-stop");
+    let db = dir.join("perfy.db");
+    add_chunk(&db, 1, 100);
+    let totals = handlers::StoredTotals::with_scan(
+        Duration::from_secs(60),
+        runs_until_stopped,
+        crate::logging::null(),
+    );
+    let t0 = std::time::Instant::now();
+    let before = totals.get_waiting(&db, t0, Duration::from_millis(50));
+    let left = totals.stop_within(Duration::from_secs(10));
+    let scanning = totals.scanning();
+    // Due again, long after the scan that stored nothing.
+    let after = totals.get_waiting(&db, t0 + handlers::STORED_TOTALS_MAX_AGE, Duration::ZERO);
+    let scans = STOPPED_SCANS.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        (before, left, scanning, after, scans),
+        (Ok((0, 0)), 0, false, Ok((0, 0)), 1)
+    );
+}
+
+/// A log target that panics on every record: a fault outside the totals scan's own panic boundary.
+struct PanickingTarget;
+
+impl perfy_model::log::LogWriter for PanickingTarget {
+    fn write_record(&mut self, _: Timestamp, _: &str) -> std::io::Result<()> {
+        panic!("the log target failed")
+    }
+}
+
+/// The scans of [`fails_then_seven`].
+static PANIC_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A totals scan that fails the first time, then gives 7 samples of 70 bytes.
+fn fails_then_seven(_: &std::path::Path) -> Result<(u64, u64), handlers::Refusal> {
+    if PANIC_SCANS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+        return Err((ErrorCode::Internal, "disk I/O error".to_owned()));
+    }
+    Ok((7, 70))
+}
+
+/// N4-F01R-03: a panic in the totals scan thread outside the scan itself (here in the log of its failure) still ends
+/// the scan: the waiting request answers, and a later one starts a scan that stores the totals. Before, `running`
+/// stayed set for the service's lifetime: no scan started again, and every request before the first totals waited
+/// its whole bound.
+#[test]
+fn a_panic_in_the_totals_scan_thread_still_ends_the_scan() {
+    let dir = TestDir::new("ipc-diag-totals-panic");
+    let db = dir.join("perfy.db");
+    add_chunk(&db, 1, 100);
+    let log = crate::logging::null();
+    log.set_level(perfy_model::log::Level::Warn);
+    log.add_target(
+        Box::new(PanickingTarget),
+        perfy_model::log::Level::Warn,
+        false,
+    );
+    let totals = handlers::StoredTotals::with_scan(Duration::from_secs(60), fails_then_seven, log);
+    let t0 = std::time::Instant::now();
+    let first = totals.get_waiting(&db, t0, Duration::from_secs(2));
+    let idle = totals.wait_idle();
+    // BC-2891: the wait ends when the scan does; 1 s was too short for a below-normal scan thread under load.
+    let later = totals.get_waiting(
+        &db,
+        t0 + handlers::STORED_TOTALS_MAX_AGE,
+        Duration::from_secs(30),
+    );
+    assert_eq!((first, idle, later), (Ok((0, 0)), true, Ok((7, 70))));
+}
+
+/// The scans of [`fails_but_the_third_time`].
+static FAILING_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A totals scan that fails without an interrupt (an SQLite I/O or corruption error), except the third time, which
+/// gives 7 samples of 70 bytes.
+fn fails_but_the_third_time(_: &std::path::Path) -> Result<(u64, u64), handlers::Refusal> {
+    if FAILING_SCANS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+        return Ok((7, 70));
+    }
+    Err((
+        ErrorCode::Internal,
+        "database disk image is malformed".to_owned(),
+    ))
+}
+
+/// N4-F01-03 (BC-1001, review probe PR2): a totals scan that fails without an interrupt does not fail the
+/// `Diagnostics` reply: it comes with the last totals (0 before the first ones) and the rest of its fields, nothing
+/// is stored, and the error is logged once per run of failed scans. Before, the request was answered `Internal`
+/// and the window dropped its connection, to scan again on the next one.
+#[test]
+fn a_failed_totals_scan_still_gives_a_diagnostics_reply() {
+    let dir = TestDir::new("ipc-diag-totals-failed-scan");
+    let db = dir.join("perfy.db");
+    add_chunk(&db, 1, 100);
+    let memory = perfy_model::log::Memory::default();
+    let log = crate::logging::null();
+    log.set_level(perfy_model::log::Level::Warn);
+    log.add_target(
+        Box::new(memory.clone()),
+        perfy_model::log::Level::Warn,
+        false,
+    );
+    let totals = handlers::StoredTotals::with_scan(
+        Duration::from_secs(3),
+        fails_but_the_third_time,
+        Arc::clone(&log),
+    );
+    let host = HostView {
+        state: perfy_wire::ui::ServiceState::Running,
+        providers: Vec::new(),
+        config_error: false,
+        last_stage_commit: None,
+        analytics: None,
+        frame_timing: None,
+        disk_full: false,
+        store_error: false,
+    };
+    let t0 = std::time::Instant::now();
+    // Each request finds no fresh totals: failed, failed, the totals, failed.
+    let replies: Vec<_> = (0..4u32)
+        .map(|n| {
+            let at = t0 + handlers::STORED_TOTALS_MAX_AGE * n;
+            handlers::diagnostics(&db, Duration::ZERO, &host, &Redaction::none(), &totals, at)
+                .map(|r| (r.stored_samples, r.db_bytes > 0))
+        })
+        .collect();
+    assert!(totals.wait_idle(), "the last scan ended");
+    let logged = memory
+        .lines()
+        .iter()
+        .filter(|l| l.contains("database disk image is malformed"))
+        .count();
+    assert_eq!(
+        (replies, logged),
+        (
+            vec![Ok((0, true)), Ok((0, true)), Ok((7, true)), Ok((7, true))],
+            2
+        )
+    );
 }
 
 /// H3-06 (BC-1054): a series with 2000 gaps in the range (a 1 s series with two samples, then three seconds
@@ -1063,6 +1439,84 @@ fn os_advice_answers_from_the_background_result_within_100_ms() {
         .min()
         .unwrap_or(Duration::MAX);
     assert!(fastest < Duration::from_millis(100), "took {fastest:?}");
+    drop(c);
+    server.stop();
+}
+
+/// RND-SR-04 (DEC-172): a code-5 start mark of the caller's own process opens a render root, a code-3 one a BUILD
+/// root, and a code-5 mark naming another process is refused without opening anything (the root rule of DEC-99
+/// item 4). The run table is process-wide; nextest runs each test in a process of its own.
+#[test]
+fn a_render_start_mark_opens_a_render_root_of_the_caller_only() {
+    use perfy_wire::ui::{Mark, MarkAction, MarkLabel, RunRoot, RunWorkload};
+    let dir = TestDir::new("ipc-render-root");
+    let db = dir.join("perfy.db");
+    let w = Writer::resume(
+        open(&db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    let clock = Arc::new(ManualClock::new(Timestamp::from_secs(1_791_100_000)));
+    let store = store_thread::spawn(
+        w,
+        clock.clone(),
+        store_thread::Cadence::Every(store_thread::MAINTENANCE_EVERY),
+    )
+    .expect("writer thread");
+    let (server, name) = start(
+        Limits::default(),
+        LiveRing::new(10_000_000, 1000, 100_000),
+        db,
+    );
+    server.set_store(StoreLink {
+        sender: store.sender(),
+        clock,
+    });
+    let mut c = client(&name);
+    let own = RunRoot {
+        pid: std::process::id(),
+        create_time: perfy_win::selfproc::creation_time(perfy_win::selfproc::current())
+            .expect("own creation time"),
+    };
+    let mark = |root: RunRoot, workload| {
+        Request::Mark(Mark {
+            action: MarkAction::Start,
+            label: MarkLabel::new("render").expect("label"),
+            run: None,
+            root: Some(root),
+            workload,
+        })
+    };
+    let key = (u64::from(own.pid), own.create_time);
+    let other = RunRoot {
+        pid: own.pid.wrapping_add(4),
+        ..own
+    };
+    let refused = c
+        .request(mark(other, Some(RunWorkload::Render)), WAIT)
+        .expect_err("not the caller");
+    assert_eq!(code(refused), ErrorCode::BadRequest);
+    assert!(
+        perfy_collect::runs::roots().is_empty(),
+        "a refused mark opens nothing"
+    );
+    assert_eq!(
+        c.request(mark(own, Some(RunWorkload::Render)), WAIT)
+            .expect("stored"),
+        Reply::Ack
+    );
+    assert_eq!(perfy_collect::runs::roots(), [(key, true)]);
+    perfy_collect::runs::close(key);
+    assert_eq!(
+        c.request(mark(own, None), WAIT).expect("stored"),
+        Reply::Ack
+    );
+    assert_eq!(
+        perfy_collect::runs::roots(),
+        [(key, false)],
+        "a start without a workload is BUILD"
+    );
+    perfy_collect::runs::close(key);
     drop(c);
     server.stop();
 }

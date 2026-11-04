@@ -88,16 +88,6 @@ impl<'a> FakeChannel<'a> {
             })
             .unwrap_or_default()
     }
-    /// The detail of the `Starting` status that names the failed MSRs (N3B-F06); empty without one.
-    fn msr_failed(&self) -> String {
-        self.sent
-            .iter()
-            .find_map(|(_, r)| match &r.body {
-                Body::Status(s) if s.detail.starts_with("msr failed=") => Some(s.detail.clone()),
-                _ => None,
-            })
-            .unwrap_or_default()
-    }
 }
 
 impl Channel for FakeChannel<'_> {
@@ -973,6 +963,12 @@ fn a_detection_timed_out_at_start_is_retried_before_the_devices_line() {
         (devices_line(&sent).as_str(), devices_at(&sent)),
         ("devices io=D592@0A20 ccd=2 dimm=51,53", Some(350))
     );
+    // The retried detection adds no status: the start stays within the supervisor's status burst (N3F-F01).
+    let statuses = sent
+        .iter()
+        .filter(|(_, r)| matches!(r.body, Body::Status(_)))
+        .count();
+    assert_eq!(statuses, 3, "detecting, devices, Running");
     assert_eq!(
         records(&sent, BoardGroup::CpuTemperature),
         [(1350, false), (2350, false), (3350, false)]
@@ -1498,6 +1494,9 @@ struct IntelBoard {
     msr: fn(IntelMsr) -> Result<u64, CallError>,
     /// Every MSR read: the MSR, the processor it ran on, the bus mutex held at that time.
     msr_calls: Vec<(IntelMsr, Option<perfy_win::affinity::Lp>, Option<Bus>)>,
+    /// No AMDFamily17 or SmbusPIIX4 executor: an SMN or SMBus call is refused as fatal, as `ModuleExec::call` refuses
+    /// a call whose module was not loaded.
+    without_amd_modules: bool,
 }
 
 impl Exec for IntelBoard {
@@ -1507,6 +1506,17 @@ impl Exec for IntelBoard {
                 self.msr_calls
                     .push((m, self.current.get(), self.board.held.get()));
                 (self.msr)(m).map(|v| [v, 0, 0])
+            }
+            other
+                if self.without_amd_modules
+                    && matches!(other.bus(), Some(Bus::Pci | Bus::Smbus)) =>
+            {
+                self.board.calls.push((other, self.board.held.get()));
+                Err(CallError {
+                    code: 0,
+                    detail: format!("no executor for {:?}", other.module()),
+                    fatal: true,
+                })
             }
             other => self.board.call(other),
         }
@@ -1528,6 +1538,44 @@ impl crate::broker::intel_msr::Pinning for SimplePinning {
         self.0.set(None);
         Ok(())
     }
+}
+
+/// [`SimplePinning`] whose restores fail at the given restore numbers (from 1), as a `SetThreadGroupAffinity` that
+/// the OS refuses: the thread stays on the last processor it was pinned to.
+struct FlakyPinning {
+    current: Rc<Cell<Option<perfy_win::affinity::Lp>>>,
+    restores: u32,
+    fail_at: Vec<u32>,
+}
+
+impl crate::broker::intel_msr::Pinning for FlakyPinning {
+    fn pin(&mut self, lp: perfy_win::affinity::Lp) -> Result<(), String> {
+        self.current.set(Some(lp));
+        Ok(())
+    }
+    fn current(&mut self) -> Option<perfy_win::affinity::Lp> {
+        self.current.get()
+    }
+    fn restore(&mut self) -> Result<(), String> {
+        self.restores += 1;
+        if self.fail_at.contains(&self.restores) {
+            return Err("SetThreadGroupAffinity failed: simulated refusal".to_owned());
+        }
+        self.current.set(None);
+        Ok(())
+    }
+}
+
+/// The Intel hardware of [`intel_hardware`] with an idle module, whose affinity restores fail at `fail_at`.
+fn intel_hardware_failing_restores(fail_at: Vec<u32>) -> Hardware<IntelBoard, FakeLocks> {
+    let mut hw = intel_hardware(idle_msr);
+    let current = Rc::clone(&hw.exec.current);
+    hw.intel.as_mut().unwrap().pinning = Box::new(FlakyPinning {
+        current,
+        restores: 0,
+        fail_at,
+    });
+    hw
 }
 
 /// Idle register values of a Raptor Lake part (cpu-support.md §8.2 `idle`).
@@ -1554,6 +1602,14 @@ fn refusing_msr(m: IntelMsr) -> Result<u64, CallError> {
 /// Values that are no register's (DEC-125: decoded as read, never a panic).
 fn garbage_msr(m: IntelMsr) -> Result<u64, CallError> {
     Ok(0xDEAD_BEEF_F00D_CAFE_u64.rotate_left(m.address()))
+}
+
+/// A module on a model without 0x64F: that read fails, the other six answer as [`idle_msr`].
+fn no_64f(m: IntelMsr) -> Result<u64, CallError> {
+    match m {
+        IntelMsr::PerfLimitReasons => refusing_msr(m),
+        other => idle_msr(other),
+    }
 }
 
 /// An Intel PC with the Super I/O and two DIMMs of [`Board`] and two cores, with its IntelMSR lane (the module
@@ -1588,6 +1644,7 @@ fn intel_hardware(msr: fn(IntelMsr) -> Result<u64, CallError>) -> Hardware<Intel
             current,
             msr,
             msr_calls: Vec::new(),
+            without_amd_modules: false,
         },
         FakeLocks::new(held),
         Devices::new("GenuineIntel", (6, 0xB7)),
@@ -1603,7 +1660,6 @@ fn run_intel(hw: &mut Hardware<IntelBoard, FakeLocks>, stop_at: f64) -> (u8, Fak
     let log = FakeChannelLog {
         states: channel.states(),
         devices: channel.devices(),
-        msr_failed: channel.msr_failed(),
         boards: BoardGroup::ALL
             .into_iter()
             .map(|g| (g, channel.boards(g)))
@@ -1616,7 +1672,6 @@ fn run_intel(hw: &mut Hardware<IntelBoard, FakeLocks>, stop_at: f64) -> (u8, Fak
 struct FakeChannelLog {
     states: Vec<(State, Option<ReasonCode>)>,
     devices: String,
-    msr_failed: String,
     boards: Vec<(BoardGroup, Vec<(Duration, BoardSample)>)>,
 }
 
@@ -1630,18 +1685,16 @@ impl FakeChannelLog {
     }
 }
 
-/// cpu-support.md §4.2 and §4.5: on an Intel CPU the CPU bus reads no SMN register (AMDFamily17 is AMD-only),
-/// the IntelMSR lane sends the package, core temperature and core voltage groups every second without any bus
-/// mutex, each core read on its own processor, and the Super I/O and DIMMs keep their periods.
+/// cpu-support.md §4.2 and §4.5: on an Intel CPU the CPU bus reads no SMN register and the SMBus no DIMM
+/// (AMDFamily17 and SmbusPIIX4 are AMD-only, N3B-F03), the IntelMSR lane sends the package, core temperature and
+/// core voltage groups every second without any bus mutex, each core read on its own processor, and the Super I/O
+/// keeps its period.
 #[test]
 fn an_intel_cpu_gets_the_msr_lane_and_no_smn_read() {
     let mut hw = intel_hardware(idle_msr);
     let (code, log) = run_intel(&mut hw, 4.5);
     assert_eq!(code, exit::OK);
-    assert_eq!(
-        log.devices,
-        "devices io=D592@0A20 ccd=none dimm=51,53 msr=2"
-    );
+    assert_eq!(log.devices, "devices io=D592@0A20 ccd=none dimm=none msr=2");
     assert!(
         !hw.exec
             .board
@@ -1685,19 +1738,26 @@ fn an_intel_cpu_gets_the_msr_lane_and_no_smn_read() {
         }
     }
     assert_eq!(log.of(BoardGroup::SuperIoTemperature).len(), 2);
-    assert_eq!(
-        log.of(BoardGroup::DimmTemperature).len(),
-        0,
-        "first DIMM cycle at 5 s"
+    assert!(
+        log.of(BoardGroup::DimmTemperature).is_empty(),
+        "no SMBus on Intel"
+    );
+    assert!(
+        !hw.exec
+            .board
+            .calls
+            .iter()
+            .any(|(c, _)| c.bus() == Some(Bus::Smbus))
     );
     assert!(log.of(BoardGroup::CpuTemperature).is_empty());
     assert_eq!(log.states.last(), Some(&(State::Running, None)));
 }
 
 /// Fault battery (testing.md §18, AGENTS.md §15): an IntelMSR module that refuses every read, or returns garbage,
-/// leaves the Super I/O and DIMM cycles working and the helper Running; the refusing module is read at most
-/// `FAIL_LIMIT` times per MSR and core (the start's first cycle included), then held back, the line after the
-/// devices line names every MSR as failed, and every Intel value it sends is absent (N3B-F06).
+/// leaves the Super I/O cycles working (the only bus an Intel board has, N3B-F03) and the helper Running; the
+/// refusing module is read at most
+/// `FAIL_LIMIT` times per MSR and core (the start's first cycle included), then held back, the devices line's mask
+/// names every MSR as failed (`!7F`, N3F-F01), and every Intel value it sends is absent (N3B-F06).
 #[test]
 fn a_failing_or_garbage_msr_module_leaves_the_other_buses_working() {
     for (msr, refusing) in [
@@ -1709,14 +1769,10 @@ fn a_failing_or_garbage_msr_module_leaves_the_other_buses_working() {
         assert_eq!(code, exit::OK);
         assert_eq!(
             log.devices,
-            "devices io=D592@0A20 ccd=none dimm=51,53 msr=2"
-        );
-        assert_eq!(
-            log.msr_failed,
             if refusing {
-                "msr failed=7:198,19C,1A2,1B1,606,610,64F"
+                "devices io=D592@0A20 ccd=none dimm=none msr=2!7F"
             } else {
-                ""
+                "devices io=D592@0A20 ccd=none dimm=none msr=2"
             }
         );
         assert!(
@@ -1725,7 +1781,7 @@ fn a_failing_or_garbage_msr_module_leaves_the_other_buses_working() {
             log.states
         );
         assert_eq!(log.of(BoardGroup::SuperIoTemperature).len(), 5);
-        assert_eq!(log.of(BoardGroup::DimmTemperature).len(), 2);
+        assert!(log.of(BoardGroup::DimmTemperature).is_empty());
         assert_eq!(log.of(BoardGroup::IntelPackage).len(), 10);
         for (_, b) in log.of(BoardGroup::IntelPackage) {
             assert!(b.values.iter().flatten().all(|v| v.is_finite()));
@@ -1753,24 +1809,17 @@ fn a_failing_or_garbage_msr_module_leaves_the_other_buses_working() {
     }
 }
 
-/// A module without one MSR (a model lacking 0x64F): the line after the devices line names it, the other MSRs keep
-/// their values every second and the helper stays Running (N3B-F06).
+/// A module without one MSR (a model lacking 0x64F): the devices line names it in its mask (`!40`, bit 6, N3F-F01),
+/// the other MSRs keep their values every second and the helper stays Running (N3B-F06).
 #[test]
-fn a_model_without_one_msr_names_it_after_the_devices_line() {
-    fn no_64f(m: IntelMsr) -> Result<u64, CallError> {
-        match m {
-            IntelMsr::PerfLimitReasons => refusing_msr(m),
-            other => idle_msr(other),
-        }
-    }
+fn a_model_without_one_msr_names_it_on_the_devices_line() {
     let mut hw = intel_hardware(no_64f);
     let (code, log) = run_intel(&mut hw, 4.5);
     assert_eq!(code, exit::OK);
     assert_eq!(
         log.devices,
-        "devices io=D592@0A20 ccd=none dimm=51,53 msr=2"
+        "devices io=D592@0A20 ccd=none dimm=none msr=2!40"
     );
-    assert_eq!(log.msr_failed, "msr failed=1:64F");
     let package = log.of(BoardGroup::IntelPackage);
     assert_eq!(package.len(), 4);
     assert!(
@@ -1781,47 +1830,387 @@ fn a_model_without_one_msr_names_it_after_the_devices_line() {
     assert_eq!(log.states.last(), Some(&(State::Running, None)));
 }
 
+/// N3B-F04 (BC-2652), fault battery: an Intel model outside the list whose CPUID leaf 6 reports no thermal sensor
+/// has no MSR to read: the lane is absent (`msr=none`), makes no MSR call and sends no Intel group, and the Super I/O
+/// keeps its period with the helper Running.
+#[test]
+fn an_unlisted_model_without_a_thermal_sensor_makes_no_msr_call() {
+    let mut hw = intel_hardware(idle_msr);
+    let lane = hw.intel.as_mut().unwrap();
+    lane.config.model = 0xAA;
+    lane.config.features = crate::broker::intel_msr::ThermalFeatures::default();
+    let (code, log) = run_intel(&mut hw, 4.5);
+    assert_eq!(code, exit::OK);
+    assert_eq!(
+        log.devices,
+        "devices io=D592@0A20 ccd=none dimm=none msr=none"
+    );
+    assert!(hw.exec.msr_calls.is_empty(), "{:?}", hw.exec.msr_calls);
+    for g in [
+        BoardGroup::IntelPackage,
+        BoardGroup::IntelCoreTemperature,
+        BoardGroup::IntelCoreVoltage,
+    ] {
+        assert!(log.of(g).is_empty(), "{g:?}");
+    }
+    assert_eq!(log.of(BoardGroup::SuperIoTemperature).len(), 2);
+    assert_eq!(log.states.last(), Some(&(State::Running, None)));
+}
+
+/// N3F-F04, N3B-F02 (BC-2651), fault battery: an affinity restore that fails in the start's IntelMSR cycle is named
+/// by bit 7 of the devices line's mask; nothing is sent as Unavailable, the helper reports Running, and the
+/// package group comes every second.
+#[test]
+fn a_failed_affinity_restore_at_the_start_is_named_on_the_devices_line() {
+    let mut hw = intel_hardware_failing_restores(vec![1]);
+    let (code, log) = run_intel(&mut hw, 4.5);
+    assert_eq!(code, exit::OK);
+    assert_eq!(
+        log.devices,
+        "devices io=D592@0A20 ccd=none dimm=none msr=2!80"
+    );
+    assert!(
+        log.states.iter().all(|(s, _)| *s != State::Unavailable),
+        "{:?}",
+        log.states
+    );
+    assert_eq!(log.states.last(), Some(&(State::Running, None)));
+    assert_eq!(
+        log.of(BoardGroup::IntelPackage).len(),
+        4,
+        "every second from 1 s"
+    );
+}
+
+/// N3B-F02 (BC-2651), fault battery: an affinity restore that fails in a loop cycle (the second, at 2 s) keeps that
+/// cycle's samples, each verified on its processor, sends no Unavailable status for the helper (the collector would
+/// clear every board group) and leaves the Super I/O and IntelMSR cycles at their periods.
+#[test]
+fn a_failed_affinity_restore_in_the_loop_leaves_every_source_running() {
+    let mut hw = intel_hardware_failing_restores(vec![3]);
+    let (code, log) = run_intel(&mut hw, 10.5);
+    assert_eq!(code, exit::OK);
+    assert!(
+        log.states.iter().all(|(s, _)| *s != State::Unavailable),
+        "{:?}",
+        log.states
+    );
+    assert_eq!(
+        log.of(BoardGroup::IntelPackage).len(),
+        10,
+        "every second from 1 s"
+    );
+    let temps = log.of(BoardGroup::IntelCoreTemperature);
+    assert!(
+        temps
+            .iter()
+            .all(|(_, t)| t.get(0) == Some(40.0) && t.get(1) == Some(40.0)),
+        "{temps:?}"
+    );
+    assert_eq!(log.of(BoardGroup::SuperIoTemperature).len(), 5);
+}
+
+/// N3F-F01: the longest Intel devices line, every MSR failing and an affinity restore failed (every bit of the mask)
+/// on a CPU with 24 cores read and 999 beyond the record, keeps its whole mask within a status detail
+/// (`DETAIL_LEN`). Every part but the lane's has a fixed width
+/// on an Intel board: the CPU bus has no device there, and `dimm` lists no address (SmbusPIIX4 detects only the AMD
+/// FCH controller, `smbus_ready`).
+#[test]
+fn the_longest_intel_devices_line_fits_a_status_detail() {
+    use crate::broker::intel_msr::{Failing, IntelConfig, IntelLane, ThermalFeatures};
+    use perfy_win::affinity::Lp;
+    let cores = (0..1023u16)
+        .map(|n| Lp {
+            group: n / 64,
+            number: u8::try_from(n % 64).unwrap(),
+        })
+        .collect();
+    let mut lane = IntelLane::new(
+        Box::new(SimplePinning(Rc::new(Cell::new(None)))),
+        IntelConfig {
+            family: 6,
+            model: 0xB7,
+            features: ThermalFeatures::from_eax(0x51),
+            cores,
+        },
+        true,
+    );
+    lane.detect();
+    let Device::Present(cpu) = &mut lane.device else {
+        panic!("no lane device");
+    };
+    for m in IntelMsr::ALL {
+        let failing = Failing {
+            failures: 1,
+            holds: 0,
+            until: None,
+            error: "refused".to_owned(),
+        };
+        cpu.failing.insert((m, Some(0)), failing);
+    }
+    cpu.restore_failures = 1;
+    let held = Rc::new(Cell::new(None));
+    let mut devices = Devices::new("GenuineIntel", (6, 0xB7));
+    devices.superio = Device::Present(SuperIo {
+        slot: Slot::First,
+        base: MonitorBase::new(0x0A20).unwrap(),
+        chip: 0xD592,
+    });
+    devices.cpu = Device::Absent("CPU vendor GenuineIntel".to_owned());
+    devices.dimms = Device::Absent("SMBus controller 0x8086 at 0xefa0".to_owned());
+    let hw =
+        Hardware::new(Board::new(Rc::clone(&held)), FakeLocks::new(held), devices).with_intel(lane);
+    let line = hw.evidence();
+    assert_eq!(
+        line,
+        "devices io=D592@0A20 ccd=none dimm=none msr=24+999!FF"
+    );
+    assert!(
+        line.len() <= perfy_wire::broker::DETAIL_LEN,
+        "{}",
+        line.len()
+    );
+    assert_eq!(Status::new(State::Starting, None, 0, &line).detail, line);
+}
+
+/// The statuses of a run with a `Resume` at 2.5 s and a `Stop` at 4.5 s, with their virtual times.
+fn start_statuses<E: Exec>(hw: &mut Hardware<E, FakeLocks>) -> Vec<(Duration, Status)> {
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock)
+        .at(2.5, Command::Resume)
+        .at(4.5, Command::Stop);
+    let mut audit = CountAudit::default();
+    assert_eq!(run(hw, &mut audit, &mut channel, &clock, 1), exit::OK);
+    channel
+        .sent
+        .into_iter()
+        .filter_map(|(t, r)| match r.body {
+            Body::Status(s) => Some((t, s)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// N3F-F01 (BC-2650): the supervisor charges every status of a helper run to `StatusBucket` (a burst of
+/// `StatusBucket::BURST`), and a status beyond it ends the run as a flood. The first start sends load's status
+/// ("PawnIOLib loaded and audited") and then the start's statuses up to `Running`, back to back; a `Resume`'s
+/// start may follow a failed or recovered cycle's status in the same second. Both fit the burst on the AMD board
+/// and on the Intel board with an idle module, a module without 0x64F and a module that refuses every MSR.
+#[test]
+fn the_start_fits_the_supervisors_status_burst() {
+    use crate::broker::supervisor::StatusBucket;
+    let burst = usize::try_from(StatusBucket::BURST).unwrap();
+    let check = |name: &str, statuses: &[(Duration, Status)]| {
+        let running = |from: usize| {
+            statuses
+                .iter()
+                .skip(from)
+                .position(|(_, s)| s.state == State::Running)
+                .map(|i| from + i)
+        };
+        let details: Vec<&str> = statuses.iter().map(|(_, s)| s.detail.as_str()).collect();
+        // Load's status, then the start's statuses up to and including Running.
+        let first = running(0).unwrap_or_else(|| panic!("{name}: no Running in {details:?}"));
+        let start = 1 + first + 1;
+        assert!(
+            start <= burst,
+            "{name}: {start} statuses at the first start: {details:?}"
+        );
+        let t0 = Instant::now();
+        let mut bucket = StatusBucket::new(t0);
+        assert!(
+            (0..start).all(|_| bucket.take(t0)),
+            "{name}: the first start at one instant: {details:?}"
+        );
+        // A Resume's start, after at most one status of a cycle in the preceding second.
+        let resumed = statuses
+            .iter()
+            .position(|(t, _)| *t >= Duration::from_millis(2500))
+            .unwrap_or_else(|| panic!("{name}: nothing after the Resume: {details:?}"));
+        let again =
+            running(resumed).unwrap_or_else(|| panic!("{name}: no Running after the Resume"));
+        let resume = 1 + (again - resumed) + 1;
+        assert!(
+            resume <= burst,
+            "{name}: {resume} statuses at the Resume: {details:?}"
+        );
+    };
+    check("AMD", &start_statuses(&mut hardware()));
+    for (name, msr) in [
+        (
+            "Intel, idle",
+            idle_msr as fn(IntelMsr) -> Result<u64, CallError>,
+        ),
+        ("Intel without 0x64F", no_64f),
+        ("Intel, every MSR refused", refusing_msr),
+    ] {
+        check(name, &start_statuses(&mut intel_hardware(msr)));
+    }
+}
+
+/// N4-BRK-03 (BC-2650), the review's timeline: two loop statuses late in a budget second (a failed Super I/O cycle
+/// at 0.85 s and a recovery at 0.90 s, in a budget second opened at 0 s by another bus's cycle) and the `Resume`
+/// handled at 0.95 s. Every status, replayed with its virtual time into the supervisor's `StatusBucket`, is admitted,
+/// because the start's first status waits [`RESUME_QUIET`] after the loop's last. Before the fix, "detecting the
+/// devices" came at 0.95 s and `Running` at 1.00 s with 0.15 s of credit, which the supervisor ends as a status flood.
+#[test]
+fn a_resume_after_two_late_loop_statuses_fits_the_status_burst() {
+    use crate::broker::supervisor::StatusBucket;
+    let clock = FakeClock::new();
+    let mut channel = FakeChannel::new(&clock);
+    let mut hw = hardware();
+    let mut audit = CountAudit::default();
+    {
+        let mut out = Out {
+            channel: &mut channel,
+            clock: &clock,
+            seq: 0,
+            last_status: None,
+        };
+        assert!(hw.budget.reserve(clock.now(), 100));
+        clock.sleep(Duration::from_millis(850));
+        out.status(
+            State::Unavailable,
+            Some(ReasonCode::Transient),
+            0,
+            "the Super I/O monitor registers all read 0xFF (no answer)",
+        )
+        .unwrap();
+        clock.sleep(Duration::from_millis(50));
+        out.status(State::Running, None, 0, "").unwrap();
+        clock.sleep(Duration::from_millis(50));
+        assert_eq!(start(&mut hw, &mut audit, &mut out), Ok(Ok(())));
+    }
+    let statuses: Vec<(Duration, String)> = channel
+        .sent
+        .iter()
+        .filter_map(|(t, r)| match &r.body {
+            Body::Status(s) => Some((*t, s.detail.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(statuses.len(), 5, "{statuses:?}");
+    let mut bucket = StatusBucket::new(clock.start);
+    let refused: Vec<&(Duration, String)> = statuses
+        .iter()
+        .filter(|(t, _)| !bucket.take(clock.start + *t))
+        .collect();
+    assert!(refused.is_empty(), "refused {refused:?} of {statuses:?}");
+}
+
+/// Not a test on its own: the helper process of
+/// `broker::supervisor::pawnio_tests::the_intel_helper_start_fits_the_status_burst` (N3F-F01). As `main` does, it
+/// sends load's status first, then runs the real loop over the simulated Intel board whose module lacks 0x64F,
+/// through the real child channel, on the system clock.
+#[test]
+#[ignore = "helper process of the PawnIO supervisor tests"]
+fn fake_intel_pawnio_helper() {
+    let mut channel = PipeChannel(perfy_win::helper::ChildChannel::from_environment().unwrap());
+    let clock = SystemClock;
+    let mut out = Out {
+        channel: &mut channel,
+        clock: &clock,
+        seq: 0,
+        last_status: None,
+    };
+    out.status(
+        State::Starting,
+        None,
+        0,
+        "PawnIOLib loaded and audited (24 modules)",
+    )
+    .unwrap();
+    let seq = out.seq;
+    let mut audit = CountAudit::default();
+    run(
+        &mut intel_hardware(no_64f),
+        &mut audit,
+        &mut channel,
+        &clock,
+        seq,
+    );
+}
+
 /// §8.2: on this machine (an AMD CPU) there is no IntelMSR lane and the IntelMSR module is never among the modules
-/// read and loaded; on an Intel CPU the lane exists and, without a pin, is absent (`msr=none`). Uses this machine's
-/// real CPU identity.
+/// read and loaded; on an Intel CPU the lane exists and, without a pin, is absent (`msr=none`), and only LpcIO is
+/// loaded (N3B-F03: SmbusPIIX4 is the AMD FCH's module). Uses this machine's real CPU identity.
 #[test]
 fn os_the_real_cpu_identity_chooses_the_lane_and_the_modules() {
     let cpu = perfy_win::cpu::identity();
     let lane = intel_lane(&cpu, false);
-    let modules: Vec<Module> = modules_to_load(&cpu.vendor)
-        .iter()
-        .map(|p| p.module)
-        .collect();
+    let modules = modules_for(&cpu.vendor, cpu.family);
     assert!(!modules.contains(&Module::IntelMsr));
     match cpu.vendor.as_str() {
         "AuthenticAMD" => {
             assert!(lane.is_none());
-            assert_eq!(
-                modules,
-                [Module::LpcIo, Module::AmdFamily17, Module::SmbusPiix4]
-            );
+            let expected: &[Module] = if (0x17..=0x1A).contains(&cpu.family) {
+                &[Module::LpcIo, Module::AmdFamily17, Module::SmbusPiix4]
+            } else {
+                &[Module::LpcIo, Module::SmbusPiix4]
+            };
+            assert_eq!(modules, expected, "family {:#x}", cpu.family);
         }
         "GenuineIntel" => {
             let mut lane = lane.unwrap();
             lane.detect();
             assert_eq!(lane.evidence(), " msr=none");
-            assert_eq!(modules, [Module::LpcIo, Module::SmbusPiix4]);
+            assert_eq!(modules, [Module::LpcIo]);
         }
         other => assert!(lane.is_none(), "{other}"),
     }
-    let intel: Vec<Module> = modules_to_load("GenuineIntel")
-        .iter()
-        .map(|p| p.module)
-        .collect();
-    assert_eq!(intel, [Module::LpcIo, Module::SmbusPiix4]);
-    assert!(
-        modules_to_load("HygonGenuine")
-            .iter()
-            .all(|p| p.module != Module::AmdFamily17)
+    assert_eq!(modules_for("GenuineIntel", 0x06), [Module::LpcIo]);
+    assert_eq!(modules_for("HygonGenuine", 0x18), [Module::LpcIo]);
+    assert_eq!(
+        modules_for("AuthenticAMD", 0x1A),
+        [Module::LpcIo, Module::AmdFamily17, Module::SmbusPiix4]
     );
 }
 
-/// The CPU bus of a Hygon (family 18h) or Intel CPU makes no SMN call: AMDFamily17 serves `AuthenticAMD` only.
+/// The modules [`modules_to_load`] chooses for a CPU of `vendor` and `family`.
+fn modules_for(vendor: &str, family: u32) -> Vec<Module> {
+    modules_to_load(&Devices::new(vendor, (family, 0x01)))
+        .iter()
+        .map(|p| p.module)
+        .collect()
+}
+
+/// N4-BRK-02 (BC-2653): AMDFamily17 is loaded only where the helper reads SMN, on `AuthenticAMD` families 17h-1Ah,
+/// and for any vendor and family the modules loaded are exactly those of the buses the helper uses
+/// (`Devices::served`): no module is loaded for a bus that is never read, and no bus that is read lacks its module.
+#[test]
+fn amd_family17_loads_only_where_the_helper_reads_smn() {
+    for family in [0x15, 0x16, 0x1B] {
+        assert_eq!(
+            modules_for("AuthenticAMD", family),
+            [Module::LpcIo, Module::SmbusPiix4],
+            "family {family:#x}"
+        );
+    }
+    for family in 0x17..=0x1A {
+        assert_eq!(
+            modules_for("AuthenticAMD", family),
+            [Module::LpcIo, Module::AmdFamily17, Module::SmbusPiix4],
+            "family {family:#x}"
+        );
+    }
+    for vendor in ["AuthenticAMD", "GenuineIntel", "HygonGenuine", ""] {
+        for family in [0x06, 0x0F, 0x10, 0x15, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0xFF] {
+            let devices = Devices::new(vendor, (family, 0x01));
+            let loaded: Vec<Bus> = modules_to_load(&devices)
+                .iter()
+                .filter_map(|p| p.module.bus())
+                .collect();
+            let served: Vec<Bus> = Bus::ALL
+                .into_iter()
+                .filter(|b| devices.served(*b).is_ok())
+                .collect();
+            assert_eq!(loaded, served, "{vendor:?} family {family:#x}");
+        }
+    }
+}
+
+/// The CPU bus of a Hygon (family 18h) or Intel CPU makes no SMN call and waits for no mutex: AMDFamily17 serves
+/// `AuthenticAMD` only (N3B-F03).
 #[test]
 fn the_cpu_bus_reads_smn_on_amd_only() {
     for vendor in ["HygonGenuine", "GenuineIntel"] {
@@ -1835,7 +2224,83 @@ fn the_cpu_bus_reads_smn_on_amd_only() {
         assert!(matches!(hw.cycle(Bus::Pci, now), Ok(Cycle::Nothing)));
         assert!(matches!(&hw.devices.cpu, Device::Absent(why) if why.contains("vendor")));
         assert!(hw.exec.calls.is_empty(), "{vendor}");
+        assert!(hw.locks.waits.is_empty(), "{vendor}: {:?}", hw.locks.waits);
     }
+}
+
+/// N3B-F03 (BC-2653): Hygon gets neither the CPU nor the SMBus bus (no wait, no call, both devices absent with the
+/// vendor); an AMD CPU of family 15h, outside 17h-1Ah, gets no CPU-bus wait and keeps its SMBus.
+#[test]
+fn buses_whose_module_does_not_serve_the_cpu_are_never_waited_for() {
+    let run = |vendor: &str, family: u32| {
+        let held = Rc::new(Cell::new(None));
+        let mut hw = Hardware::new(
+            Board::new(Rc::clone(&held)),
+            FakeLocks::new(held),
+            Devices::new(vendor, (family, 0x01)),
+        );
+        let now = Instant::now();
+        for bus in Bus::ALL {
+            assert!(hw.cycle(bus, now).is_ok(), "{vendor} {bus:?}");
+        }
+        (hw.locks.waits.clone(), hw.devices.evidence(), hw.devices)
+    };
+    let (waits, evidence, devices) = run("HygonGenuine", 0x18);
+    assert_eq!(waits, [Bus::Isa], "{evidence}");
+    assert_eq!(evidence, "devices io=D592@0A20 ccd=none dimm=none");
+    assert!(matches!(&devices.dimms, Device::Absent(why) if why == "CPU vendor HygonGenuine"));
+    let (waits, evidence, devices) = run("AuthenticAMD", 0x15);
+    assert_eq!(waits, [Bus::Isa, Bus::Smbus], "{evidence}");
+    assert_eq!(evidence, "devices io=D592@0A20 ccd=none dimm=51,53");
+    assert!(matches!(&devices.cpu, Device::Absent(why) if why == "CPU family 0x15"));
+}
+
+/// N3B-F03 (BC-2653): an Intel run waits for the Super I/O mutex only; the PCI and SMBus mutexes, whose modules
+/// (AMDFamily17, SmbusPIIX4) do not serve the CPU, are never waited for, and the devices line names both absent.
+#[test]
+fn an_intel_run_waits_for_no_pci_or_smbus_mutex() {
+    let mut hw = intel_hardware(idle_msr);
+    let (code, log) = run_intel(&mut hw, 10.5);
+    assert_eq!(code, exit::OK);
+    assert!(
+        hw.locks.waits.iter().all(|b| *b == Bus::Isa),
+        "{:?}",
+        hw.locks.waits
+    );
+    assert_eq!(
+        hw.locks.waits.len(),
+        6,
+        "the detection and 5 Super I/O cycles"
+    );
+    assert_eq!(log.devices, "devices io=D592@0A20 ccd=none dimm=none msr=2");
+}
+
+/// N3B-F03 (BC-2653), fault battery: on an Intel board the helper loads neither AMDFamily17 nor SmbusPIIX4, and the
+/// production executor refuses a call of a module it did not load as fatal (`ModuleExec::call`: no executor). With
+/// an executor that does that, the helper reports Running and exits OK at the Stop, and the Super I/O and the
+/// IntelMSR lane keep their periods: no SMN or SMBus call is ever made.
+#[test]
+fn an_intel_board_without_the_amd_modules_never_calls_them() {
+    let mut hw = intel_hardware(idle_msr);
+    hw.exec.without_amd_modules = true;
+    let (code, log) = run_intel(&mut hw, 10.5);
+    assert_eq!(code, exit::OK);
+    assert!(
+        log.states.iter().all(|(s, _)| *s != State::Unavailable),
+        "{:?}",
+        log.states
+    );
+    assert_eq!(log.states.last(), Some(&(State::Running, None)));
+    assert_eq!(log.of(BoardGroup::SuperIoTemperature).len(), 5);
+    assert_eq!(log.of(BoardGroup::IntelPackage).len(), 10);
+    assert!(
+        hw.exec
+            .board
+            .calls
+            .iter()
+            .all(|(c, _)| c.bus() == Some(Bus::Isa)),
+        "an SMN or SMBus call was made"
+    );
 }
 
 /// cpu-support.md §3.2 (CS-B5): the Zen 2 to Zen 4 CCD layouts are known but unchecked, so a Zen 4 desktop CPU

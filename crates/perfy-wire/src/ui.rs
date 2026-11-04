@@ -380,11 +380,21 @@ wire_struct!(RunRoot {
     create_time: plain,
 });
 
+wire_enum! {
+    /// The workload a `perfy run` start mark names for its tree (DEC-172); without one the tree is BUILD. The codes
+    /// are the workload codes of analytics.md §4.
+    pub enum RunWorkload: u8, "run workload" {
+        Render = 8,
+    }
+}
+
 /// `Mark{start|stop, label}` (ipc.md §6.2); a stop sent by `perfy run` carries the run's result, and both marks
-/// of `perfy run` carry the root of its process tree (DEC-99 item 4).
+/// of `perfy run` carry the root of its process tree (DEC-99 item 4); the start mark of `perfy run --workload
+/// render` carries the workload (DEC-172).
 ///
-/// Wire layout: the action code (1 start, 2 stop; 3 start with root, 4 stop with root), the label, the run
-/// result option, then the root when the code says so. Codes 1 and 2 are the marks of M7b unchanged, so a client
+/// Wire layout: the action code (1 start, 2 stop; 3 start with root, 4 stop with root; 5 start with root and a
+/// workload), the label, the run result option, then the root when the code says so, then the workload for code
+/// 5. A workload belongs to a start mark with a root. Codes 1 and 2 are the marks of M7b unchanged, so a client
 /// of M7b and this build agree on protocol 2; a collector of M7b refuses codes 3 and 4 as an unknown action,
 /// and `perfy run` then sends its mark again without the root. Every value has one encoding, and no message
 /// is a prefix of another.
@@ -394,6 +404,8 @@ pub struct Mark {
     pub label: MarkLabel,
     pub run: Option<RunResult>,
     pub root: Option<RunRoot>,
+    /// `None`: BUILD, the workload of every run before DEC-172.
+    pub workload: Option<RunWorkload>,
 }
 
 impl Wire for Mark {
@@ -401,17 +413,26 @@ impl Wire for Mark {
         if self.action == MarkAction::Start && self.run.is_some() {
             return Err(EncodeError::Invalid("a run result belongs to a stop mark"));
         }
-        let code: u8 = match (self.action, self.root.is_some()) {
-            (MarkAction::Start, false) => 1,
-            (MarkAction::Stop, false) => 2,
-            (MarkAction::Start, true) => 3,
-            (MarkAction::Stop, true) => 4,
+        if self.workload.is_some() && (self.action != MarkAction::Start || self.root.is_none()) {
+            return Err(EncodeError::Invalid(
+                "a run workload belongs to a start mark with a root",
+            ));
+        }
+        let code: u8 = match (self.action, self.root.is_some(), self.workload.is_some()) {
+            (MarkAction::Start, true, true) => 5,
+            (MarkAction::Start, false, _) => 1,
+            (MarkAction::Stop, false, _) => 2,
+            (MarkAction::Start, true, false) => 3,
+            (MarkAction::Stop, true, _) => 4,
         };
         w.u8(code);
         self.label.encode(w)?;
         self.run.encode(w)?;
-        match &self.root {
-            Some(root) => root.encode(w),
+        if let Some(root) = &self.root {
+            root.encode(w)?;
+        }
+        match self.workload {
+            Some(workload) => workload.encode(w),
             None => Ok(()),
         }
     }
@@ -421,7 +442,7 @@ impl Wire for Mark {
         let (action, with_root) = match code {
             1 => (MarkAction::Start, false),
             2 => (MarkAction::Stop, false),
-            3 => (MarkAction::Start, true),
+            3 | 5 => (MarkAction::Start, true),
             4 => (MarkAction::Stop, true),
             other => {
                 return Err(DecodeError::UnknownTag {
@@ -440,11 +461,17 @@ impl Wire for Mark {
         } else {
             None
         };
+        let workload = if code == 5 {
+            Some(RunWorkload::decode(r)?)
+        } else {
+            None
+        };
         Ok(Mark {
             action,
             label,
             run,
             root,
+            workload,
         })
     }
 }

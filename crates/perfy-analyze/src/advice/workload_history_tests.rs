@@ -129,22 +129,114 @@ fn absurd_aggregates_never_panic_or_give_a_share_above_100_percent() {
     }
     let t = trend(&days, Workload::Game, RuleKey::GameGpu).expect("trend");
     assert!(t.contains("100 %") && t.ends_with("steady."), "{t}");
-    let p = data_period(&days, Workload::Game, usize::MAX, u64::MAX).expect("period");
-    assert!(p.value.contains("sessions"), "{}", p.value);
+    // Sessions with absurd times (the whole range of a timestamp, an end before the start) are counted on at most a
+    // month of days each.
+    let mut huge = session(Workload::Game, 0, 0, 1);
+    huge.start = Timestamp::from_micros(i64::MIN);
+    huge.end = Timestamp::from_micros(i64::MAX);
+    let mut reversed = session(Workload::Game, 1, 0, 1);
+    reversed.end = Timestamp::from_micros(reversed.start.micros() - 1);
+    let p = data_period(&days, Workload::Game, &[&huge, &reversed], u64::MAX).expect("period");
+    assert!(p.value.contains("2 sessions on 32 days"), "{}", p.value);
+}
+
+/// A session of `w` `n` days ago, starting `hour` hours after the fixture's noon, `seconds` long.
+fn session(w: Workload, n: i64, hour: i64, seconds: i64) -> SessionSummary {
+    let start = Timestamp::from_secs(NOW - n * DAY + hour * 3600);
+    SessionSummary {
+        workload: w,
+        start,
+        end: Timestamp::from_secs(start.micros() / 1_000_000 + seconds),
+        seconds: u32::try_from(seconds).unwrap_or(u32::MAX),
+        limiters: Vec::new(),
+        peaks: Vec::new(),
+        means: Vec::new(),
+        top: Vec::new(),
+        fps_p50: None,
+        fps_p1: None,
+    }
 }
 
 #[test]
 fn the_data_period_names_hours_sessions_days_and_the_first_and_last_day() {
-    let p = data_period(&six_days(0, 0), Workload::Game, 4, 43_200).expect("period");
+    let sessions: Vec<SessionSummary> = [6, 4, 3, 1]
+        .iter()
+        .map(|n| session(Workload::Game, *n, 1, 10_800))
+        .collect();
+    let refs: Vec<&SessionSummary> = sessions.iter().collect();
+    let p = data_period(&six_days(0, 0), Workload::Game, &refs, 43_200).expect("period");
     assert_eq!(
         p.value,
         format!(
-            "12 h of gaming in 4 sessions on 6 days, {} to {}",
+            "12 h of gaming in 4 sessions on 4 days, {} to {}",
             day(6),
             day(1)
         )
     );
-    assert!(data_period(&six_days(0, 0), Workload::Build, 0, 0).is_none());
+    assert!(data_period(&six_days(0, 0), Workload::Build, &[], 0).is_none());
+}
+
+/// LE-27 (live audit of 0.1.448, BC-2641): 14 local AI sessions on one day, and AI-labelled seconds on seven other
+/// days without a session; the period counts the days of the sessions, not every day with a labelled second.
+#[test]
+fn the_data_period_counts_the_days_of_the_sessions() {
+    let ai_day = |n: i64, seconds: u64| DayAggregate {
+        workload: Workload::Ai,
+        ..game(n, seconds, 0)
+    };
+    let mut days: Vec<DayAggregate> = (1..8).map(|n| ai_day(n, 2)).collect();
+    days.push(ai_day(15, 2_806));
+    let sessions: Vec<SessionSummary> = (0..14)
+        .map(|k| session(Workload::Ai, 15, k % 10, 200))
+        .collect();
+    let refs: Vec<&SessionSummary> = sessions.iter().collect();
+    let p = data_period(&days, Workload::Ai, &refs, 2_820).expect("period");
+    assert_eq!(
+        p.value,
+        format!(
+            "47 min of local AI use in 14 sessions on 1 day, {}",
+            day(15)
+        )
+    );
+    // A session over midnight counts both days.
+    let late = session(Workload::Ai, 3, 11, 7_200);
+    let p = data_period(&days, Workload::Ai, &[&late], 7_200).expect("period");
+    assert_eq!(
+        p.value,
+        format!(
+            "2.0 h of local AI use in 1 session on 2 days, {} to {}",
+            day(3),
+            day(2)
+        )
+    );
+    // Without a stored session, the labelled days.
+    let p = data_period(&days, Workload::Ai, &[], 2_820).expect("period");
+    assert!(p.value.contains("in 0 sessions on 8 days"), "{}", p.value);
+}
+
+/// The cross-workload data period names a single day once, as the workload items do (LE-27).
+#[test]
+fn the_cross_workload_period_of_one_day_names_the_day_once() {
+    let mut items = vec![TelemetryItem {
+        rule: RuleKey::CrossNvme,
+        workload: None,
+        phase: crate::advice::workload_rules::Phase::Advised,
+        share: 0.5,
+        score: 0.5,
+        confidence: crate::label::ConfidenceClass::Medium,
+        summary: String::new(),
+        evidence: Vec::new(),
+        missing: Vec::new(),
+        actions: Vec::new(),
+        purchase: None,
+        ceiling: None,
+        sources: Vec::new(),
+        after: Vec::new(),
+        notes: Vec::new(),
+    }];
+    annotate_cross(&mut items, &[game(2, 7_200, 0)]);
+    let period = items[0].evidence.last().expect("the data period");
+    assert_eq!(period.value, format!("2.0 h of use on 1 day, {}", day(2)));
 }
 
 fn peak(workload: Workload, image: &str, gib: u64, sessions: u32) -> VramPeak {
@@ -169,11 +261,73 @@ fn vram_peaks_list_the_highest_main_processes_of_the_workload_first() {
         game_listed: None,
     };
     let e = vram_peaks(&history, Workload::Game).expect("a line");
+    // LE-08: the card's peak with every program's memory, by the sessions' busiest program, never that program's own.
     assert_eq!(
         e.value,
-        "peak dedicated VRAM by main process: big.exe 14.0 GiB in 3 sessions; small.exe 6.0 GiB in 1 session"
+        "peak dedicated VRAM of the graphics card (all programs) during the sessions, by their busiest program: \
+         big.exe 14.0 GiB in 3 sessions; small.exe 6.0 GiB in 1 session"
     );
     assert!(vram_peaks(&history, Workload::Build).is_none());
+}
+
+#[test]
+fn an_ai_line_gives_the_inference_process_own_memory() {
+    let history = StoredHistory {
+        vram_peaks: vec![
+            peak(Workload::Ai, "ollama.exe", 22, 5),
+            peak(Workload::Game, "big.exe", 14, 3),
+        ],
+        x3d: None,
+        game_listed: None,
+    };
+    let e = vram_peaks(&history, Workload::Ai).expect("a line");
+    // LE-08: the collector files an AI session under its inference process with that process's own local memory,
+    // so the line never calls it the card's memory of every program.
+    assert_eq!(
+        e.value,
+        "peak dedicated VRAM of the AI process during the sessions (its own memory): ollama.exe 22.0 GiB in 5 sessions"
+    );
+    assert_eq!(
+        e.source,
+        crate::advice::Source::Telemetry("gpu.proc.first.local".to_owned())
+    );
+}
+
+/// The VRAM line and the data period forms (one day, a range, no stored session) pass the wording check
+/// (advisor.md §12.7); the VRAM line is evidence that `user_texts` does not cover.
+#[test]
+fn the_history_texts_pass_the_wording_check() {
+    let history = StoredHistory {
+        vram_peaks: vec![
+            peak(Workload::Ai, "llama-server.exe", 14, 2),
+            peak(Workload::Game, "game.exe", 10, 3),
+        ],
+        x3d: None,
+        game_listed: None,
+    };
+    let one = session(Workload::Ai, 2, 0, 600);
+    let late = session(Workload::Ai, 3, 11, 7_200);
+    let days = six_days(0, 0);
+    let texts = [
+        vram_peaks(&history, Workload::Ai).expect("a line").value,
+        // N4-DSR-G-01: the GAME text is a separate text since LE-08 and needs its own check.
+        vram_peaks(&history, Workload::Game).expect("a line").value,
+        data_period(&days, Workload::Ai, &[&one], 600)
+            .expect("one day")
+            .value,
+        data_period(&days, Workload::Ai, &[&late], 7_200)
+            .expect("a range")
+            .value,
+        data_period(&days, Workload::Game, &[], 43_200)
+            .expect("labelled days")
+            .value,
+    ];
+    let problems: Vec<(String, Vec<String>)> = texts
+        .iter()
+        .map(|t| (t.clone(), crate::advice::words::problems(t)))
+        .filter(|(_, p)| !p.is_empty())
+        .collect();
+    assert!(problems.is_empty(), "{problems:?}");
 }
 
 #[test]

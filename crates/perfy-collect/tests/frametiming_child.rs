@@ -6,6 +6,8 @@
 //! of `presentmon_hw.rs`; this file replaces only the launcher's verification step, through
 //! `child::spawn_unverified_for_tests`, which starts the child as the production `child::spawn` does.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_collect::frametiming::check::{self, CheckError, Seen, SnapshotCheck, TargetCheck};
 use perfy_collect::frametiming::child::{self, Child, LaunchError, Launcher};
 use perfy_collect::frametiming::provider::{FrameProvider, SERIES};

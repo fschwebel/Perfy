@@ -4,6 +4,8 @@
 //! (435 s)" or "stale: no sample for 7 min". Driven through the real session, the real pages and the Settings
 //! "Reconnect" button, in both themes.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;

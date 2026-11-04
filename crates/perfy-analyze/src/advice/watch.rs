@@ -2,14 +2,18 @@
 //! stability watch after a memory change (D2, advisor.md §5) and the D5 change history.
 //!
 //! The value a key had before a change event is the `old` value of the earliest change of that key at or
-//! after the event; with no such change, the key had its current value.
+//! after the event; with no such change, the key had its current value. The checks that compare one device at two
+//! times (a GPU's Resizable BAR, a module's speed, part number or voltage) pair the devices of the two times by
+//! identity ([`super::devices`], #85), not by inventory index.
 
-use super::date::{Date, utc_minute_text};
+use super::date::{Date, utc_minute_text, utc_text};
+use super::devices::{self, Device, Family, When};
 use super::inputs::{ChangeEvent, SystemLogEvent};
 use super::{Check, Evidence, Item, RuleId, Severity, Source, State, plural};
 use crate::label::ConfidenceClass;
 use perfy_model::inventory::Snapshot;
 use perfy_model::time::Timestamp;
+use std::collections::BTreeSet;
 
 /// Length of the stability watch.
 pub const STABILITY_DAYS: i64 = 14;
@@ -84,16 +88,60 @@ fn indexed_keys(
     keys
 }
 
-/// The memory profile's name on the processor's platform: XMP on Intel, EXPO otherwise (CS-C6).
-fn profile_name(current: Option<&Snapshot>) -> &'static str {
-    match super::rules::cpu_vendor(super::rules::Inv(current)) {
-        Some(super::cpus::CpuVendor::Intel) => "XMP",
-        _ => "EXPO",
-    }
+/// The memory profile's name on the platform (CS-C6, #113): XMP on Intel, EXPO on AM5, XMP or DOCP on AM4; `None`
+/// when the inventory tells neither ([`super::rules::memory_profile`]).
+fn profile_name(current: Option<&Snapshot>) -> Option<&'static str> {
+    super::rules::memory_profile(super::rules::Inv(current)).map(super::rules::MemoryProfile::name)
 }
 
 fn running(v: Option<&str>) -> bool {
     v.is_some_and(|v| v.eq_ignore_ascii_case("running") || v.eq_ignore_ascii_case("on"))
+}
+
+/// A GPU as the texts name it: its name in the snapshot it was read from (`gpu.<i>.name`; for a GPU listed before
+/// the change only, the earlier one; LV-08, BC-2858), else its PCI ids, else its index.
+fn gpu_name(d: &Device) -> String {
+    d.fields
+        .iter()
+        .find(|(f, v)| *f == "name" && !v.trim().is_empty())
+        .map(|(_, v)| v.clone())
+        .or_else(|| d.id.clone())
+        .unwrap_or_else(|| d.index.clone())
+}
+
+/// A memory module as the texts name it, by its slot as D9 does ("in DIMMA2 (P0 CHANNEL A)"), else by its index.
+fn module_name(modules: &Family<'_>, d: &Device, when: When) -> String {
+    match (
+        modules.value(&d.index, "locator", when),
+        modules.value(&d.index, "bank", when),
+    ) {
+        (Some(l), Some(b)) => format!("in {l} ({b})"),
+        (Some(l), None) => format!("in {l}"),
+        _ => d.index.clone(),
+    }
+}
+
+/// The index a device had before, when it moved (" (as gpu.1)"); empty when it kept its index.
+fn moved(before: &Device, now: &Device, family: &str) -> String {
+    if before.index == now.index {
+        String::new()
+    } else {
+        format!(" (as {family}.{})", before.index)
+    }
+}
+
+/// The note on the devices listed before the BIOS change and not now (#85): they are not compared.
+fn gone_note(names: &[String], one: &str, many: &str) -> Option<String> {
+    match names {
+        [] => None,
+        [name] => Some(format!(
+            "The {one} {name} was listed before the BIOS change and is not listed now; it was not compared."
+        )),
+        _ => Some(format!(
+            "The {many} {} were listed before the BIOS change and are not listed now; they were not compared.",
+            devices::and_list(names)
+        )),
+    }
 }
 
 /// D1 post-BIOS checks after the latest BIOS change event; `None` without one.
@@ -145,53 +193,97 @@ pub fn post_bios(current: Option<&Snapshot>, changes: &[ChangeEvent]) -> Option<
         }
     }
 
-    let bars = indexed_keys(current, changes, "gpu", "resizable_bar");
-    if bars.is_empty() {
+    // Each GPU is compared with itself, paired by identity (#85): a GPU listed before the change and not now (the
+    // integrated GPU turned off, which moves the discrete GPU down one index) is not compared, and only a state
+    // read as off now is a regression.
+    if indexed_keys(current, changes, "gpu", "resizable_bar").is_empty() {
         unchecked.push("the Resizable BAR state".to_owned());
     }
-    for key in bars {
-        let (before, after) = (value_before(current, changes, &key, at), now(&key));
-        if before.as_deref() == Some("on") && after.as_deref() != Some("on") {
-            item.evidence.push(Evidence::inventory(
-                &key,
-                format!("on before, {} now", after.as_deref().unwrap_or("(absent)")),
-            ));
-            let text = "Resizable BAR is off again: re-enable Re-Size BAR in the BIOS.".to_owned();
-            if !regressions.contains(&text) {
-                regressions.push(text);
+    let gpus = Family::new("gpu", current, changes);
+    let (gpus_then, gpus_now) = (gpus.devices(When::Before(at)), gpus.devices(When::Now));
+    let mut gone = Vec::new();
+    for p in devices::pairs(&gpus_then, &gpus_now) {
+        let (b, n) = match (p.before, p.after) {
+            (Some(b), Some(n)) => (b, n),
+            (Some(b), None) => {
+                gone.push(gpu_name(b));
+                continue;
             }
+            _ => continue,
+        };
+        let before = gpus.value(&b.index, "resizable_bar", When::Before(at));
+        let after = gpus.value(&n.index, "resizable_bar", When::Now);
+        if before != Some("on") || after == Some("on") {
+            continue;
+        }
+        if after != Some("off") {
+            item.notes.push(format!(
+                "The Resizable BAR state of the graphics adapter {} is not known now; it was not compared.",
+                gpu_name(n)
+            ));
+            continue;
+        }
+        item.evidence.push(Evidence::inventory(
+            &gpus.key(&n.index, "resizable_bar"),
+            format!("on before{}, off now", moved(b, n, "gpu")),
+        ));
+        let text = "Resizable BAR is off again: re-enable Re-Size BAR in the BIOS.".to_owned();
+        if !regressions.contains(&text) {
+            regressions.push(text);
         }
     }
+    item.notes
+        .extend(gone_note(&gone, "graphics adapter", "graphics adapters"));
 
-    let speeds = indexed_keys(current, changes, "memory", "configured_speed");
-    if speeds.is_empty() {
+    if indexed_keys(current, changes, "memory", "configured_speed").is_empty() {
         unchecked.push("the memory speed".to_owned());
     }
-    for key in speeds {
-        let before = value_before(current, changes, &key, at);
-        let after = now(&key);
-        let (Some(b), Some(a)) = (
-            before.as_deref().and_then(super::value::mts),
-            after.as_deref().and_then(super::value::mts),
-        ) else {
+    let modules = Family::new("memory", current, changes);
+    let (modules_then, modules_now) = (
+        modules.devices(When::Before(at)),
+        modules.devices(When::Now),
+    );
+    let mut gone = Vec::new();
+    for p in devices::pairs(&modules_then, &modules_now) {
+        let (b, n) = match (p.before, p.after) {
+            // N4-AFX-05: two modules without a slot label that only their index paired, whose part number,
+            // manufacturer, size or type differs, are two modules: the one before is gone, not compared.
+            (Some(b), Some(n)) if !devices::index_pair_differs(b, n) => (b, n),
+            (Some(b), _) => {
+                gone.push(module_name(&modules, b, When::Before(at)));
+                continue;
+            }
+            _ => continue,
+        };
+        let speed = |d: &Device, when| {
+            modules
+                .value(&d.index, "configured_speed", when)
+                .and_then(super::value::mts)
+        };
+        let (Some(was), Some(is)) = (speed(b, When::Before(at)), speed(n, When::Now)) else {
             continue;
         };
-        if a < b {
+        if is < was {
             item.evidence.push(Evidence::inventory(
-                &key,
-                format!("{b} MT/s before, {a} MT/s now"),
+                &modules.key(&n.index, "configured_speed"),
+                format!("{was} MT/s before{}, {is} MT/s now", moved(b, n, "memory")),
             ));
             let text = format!(
-                "Memory runs at {a} MT/s instead of {b} MT/s: the flash reset the memory profile; re-enable {}.",
-                profile_name(current)
+                "Memory runs at {is} MT/s instead of {was} MT/s: the flash reset the memory profile; re-enable {}.",
+                profile_name(current).unwrap_or("it")
             );
             if !regressions.contains(&text) {
                 regressions.push(text);
             }
         }
     }
+    item.notes
+        .extend(gone_note(&gone, "memory module", "memory modules"));
 
     item.confidence = Some(ConfidenceClass::High);
+    item.why = Some(
+        "the values before and after the change come from the inventory Perfy stored at each change".to_owned(),
+    );
     let date = Date::of(at);
     if regressions.is_empty() {
         item.summary = format!("No regression after the BIOS change on {date}.");
@@ -215,7 +307,8 @@ pub fn post_bios(current: Option<&Snapshot>, changes: &[ChangeEvent]) -> Option<
 
 /// Whether a change starts the stability watch: a module's part number changed, or its configured speed or
 /// voltage rose. A key that appears or disappears does not (a newer collector adds keys; a rollback to JEDEC
-/// is the safe direction).
+/// is the safe direction), nor does a part number that reads a firmware placeholder on one side
+/// ([`devices::placeholder`]: "Unknown" is no part number, so it is a key not read; N4-AFX-01, BC-08).
 fn starts_watch(c: &ChangeEvent) -> bool {
     let Some(rest) = c.key.strip_prefix("memory.") else {
         return false;
@@ -234,28 +327,136 @@ fn starts_watch(c: &ChangeEvent) -> bool {
         _ => old != new,
     };
     match name {
-        "part_number" => old != new,
+        "part_number" => old != new && !devices::placeholder(old) && !devices::placeholder(new),
         "configured_speed" => rose(super::value::mts),
         "configured_voltage" => rose(super::value::millivolts),
         _ => false,
     }
 }
 
-/// The D2 stability watch after the latest memory change that [`starts_watch`]; `None` without one.
+/// The memory change that starts the stability watch.
+struct WatchStart {
+    at: Timestamp,
+    evidence: Evidence,
+    /// The key of the changed field at the slot's index after the change, and the value set then.
+    key: String,
+    new: Option<String>,
+    /// The slot's index now; `None` when it is not listed now.
+    index_now: Option<String>,
+    field: String,
+}
+
+/// The latest memory change that starts the watch: at the newest time of a `memory.<i>` change at which a module
+/// of the same slot ([`devices::pairs`] by `locator` and `bank`) got another part number or a higher configured
+/// speed or voltage ([`starts_watch`]; ties: the smallest key). A slot that kept its index cites its own change
+/// event; one that moved (a module removed from an earlier slot) is compared at its old and its new index, so the
+/// shift of the later modules starts no watch by itself (#85, BC-04). Only a time with a change that starts the watch
+/// at its own index, or with a slot label that changed (modules that moved), can start it, so the other times are
+/// not paired (N4-ANL-05: a field that flaps adds no work per change).
+fn watch_start(current: Option<&Snapshot>, changes: &[ChangeEvent]) -> Option<WatchStart> {
+    const FIELDS: [&str; 3] = ["configured_speed", "configured_voltage", "part_number"];
+    let modules = Family::new("memory", current, changes);
+    let candidates: BTreeSet<Timestamp> = changes
+        .iter()
+        .filter(|c| {
+            starts_watch(c)
+                || modules
+                    .field_of(&c.key)
+                    .is_some_and(|f| f == "locator" || f == "bank")
+        })
+        .map(|c| c.at)
+        .collect();
+    let now = modules.devices(When::Now);
+    for t in modules.times_newest_first() {
+        if !candidates.contains(&t) {
+            continue;
+        }
+        let (then, after) = (
+            modules.devices(When::Before(t)),
+            modules.devices(When::After(t)),
+        );
+        let mut found: Option<WatchStart> = None;
+        for p in devices::pairs(&then, &after) {
+            let (Some(b), Some(a)) = (p.before, p.after) else {
+                continue;
+            };
+            for field in FIELDS {
+                let key = modules.key(&a.index, field);
+                let start = if b.index == a.index {
+                    modules
+                        .changes_at(&key, t)
+                        .iter()
+                        .find(|c| starts_watch(c))
+                        .map(|c| (change_evidence(c), c.new.clone()))
+                } else {
+                    let old = modules.value(&b.index, field, When::Before(t));
+                    let new = modules.value(&a.index, field, When::After(t));
+                    let synthetic = ChangeEvent {
+                        at: t,
+                        key: key.clone(),
+                        old: old.map(str::to_owned),
+                        new: new.map(str::to_owned),
+                    };
+                    starts_watch(&synthetic).then(|| {
+                        let evidence = Evidence::derived(
+                            &format!(
+                                "change of the memory module {} at {}",
+                                module_name(&modules, a, When::After(t)),
+                                utc_text(t)
+                            ),
+                            format!(
+                                "{} -> {} ({} before, {key} after)",
+                                old.unwrap_or("(absent)"),
+                                new.unwrap_or("(absent)"),
+                                modules.key(&b.index, field)
+                            ),
+                        );
+                        (evidence, synthetic.new)
+                    })
+                };
+                let Some((evidence, new)) = start else {
+                    continue;
+                };
+                if found.as_ref().is_some_and(|f| f.key <= key) {
+                    continue;
+                }
+                let index_now = devices::pairs(&after, &now)
+                    .iter()
+                    .find(|p| p.before.is_some_and(|x| x.index == a.index))
+                    .and_then(|p| p.after)
+                    .map(|n| n.index.clone());
+                found = Some(WatchStart {
+                    at: t,
+                    evidence,
+                    key,
+                    new,
+                    index_now,
+                    field: field.to_owned(),
+                });
+            }
+        }
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// The D2 stability watch after the latest memory change that starts it ([`watch_start`]); `None` without one.
 pub fn stability_watch(
     current: Option<&Snapshot>,
     changes: &[ChangeEvent],
     system_log: Option<&[SystemLogEvent]>,
     now: Timestamp,
 ) -> Option<Item> {
-    let change = latest(changes, starts_watch)?;
+    let change = watch_start(current, changes)?;
     let start = change.at;
     let end = start
         .checked_add_micros(STABILITY_DAYS.saturating_mul(DAY_US))
         .unwrap_or(start);
     let until = Date::of(start).add_days(STABILITY_DAYS);
     let mut item = Item::new(RuleId::D2, Check::StabilityWatch, State::Ok, "");
-    item.evidence.push(change_evidence(change));
+    item.evidence.push(change.evidence);
     item.notes.push(
         "No event is not proof of stability: non-ECC DDR5 memory errors are not reported to Windows, so the \
          stress test stays necessary."
@@ -282,6 +483,9 @@ pub fn stability_watch(
         .collect();
     events.sort();
     item.confidence = Some(ConfidenceClass::Medium);
+    item.why = Some(
+        "the System log is read, but non-ECC memory errors are not reported to Windows".to_owned(),
+    );
     for e in &events {
         item.evidence.push(Evidence {
             source: Source::SystemLog(e.at),
@@ -300,7 +504,11 @@ pub fn stability_watch(
             ),
             Date::of(start)
         );
-        let now_value = current.and_then(|s| s.get(&change.key));
+        // The slot's value now, at its index now (#85).
+        let now_value = change
+            .index_now
+            .as_deref()
+            .and_then(|i| current.and_then(|s| s.get(&format!("memory.{i}.{}", change.field))));
         if now_value != change.new.as_deref() {
             item.notes.push(format!(
                 "{} is now {}: the events concern the configuration set on {}.",
@@ -312,7 +520,7 @@ pub fn stability_watch(
         item.actions = vec![
             format!(
                 "Roll back the memory configuration: the CPU's official speed or JEDEC (disable {}).",
-                profile_name(current)
+                profile_name(current).unwrap_or("the memory profile")
             ),
             "Run the memory stress test again before trying a higher speed.".to_owned(),
         ];

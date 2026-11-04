@@ -1,6 +1,6 @@
 //! Components (docs/design/ui.md section 3.6, UIR-44; DEC-134 P6 B): what is in this PC. One card per component, in the
-//! order of the inventory groups (BIOS and board, CPU, Memory, GPU, Display, Storage, Network, Cooling, OS, Other),
-//! each headed by the inventory facts of its group, which moved here from Sensors & coverage, and followed by the
+//! order of the inventory groups (BIOS and board, CPU, Memory, GPU, Display, Storage, Network, Battery, Cooling, OS,
+//! Other), each headed by the inventory facts of its group, which moved here from Sensors & coverage, and followed by the
 //! component's live values (the latest value and the 15-minute minimum and maximum) and, for the drives, their
 //! health. Sensors & coverage keeps the sources, the coverage and Perfy's own health.
 //!
@@ -56,7 +56,9 @@ fn facts_only(_: &SeriesInfo) -> bool {
 }
 
 /// The sections, in page order: the title (an inventory group, or "Cooling" which has no facts) and its live series.
-const SECTIONS: [(&str, Pick); 10] = [
+/// Battery has facts only (DEC-168: its series stay in Measurements), and only on a computer with a battery
+/// ([`sensors::has_battery`]); without one its facts stay in Other.
+const SECTIONS: [(&str, Pick); 11] = [
     ("BIOS and board", board),
     ("CPU", cpu),
     ("Memory", memory),
@@ -64,6 +66,7 @@ const SECTIONS: [(&str, Pick); 10] = [
     ("Display", facts_only),
     ("Storage", storage),
     ("Network", network),
+    (sensors::BATTERY_GROUP, facts_only),
     ("Cooling", cooling),
     ("OS", facts_only),
     ("Other", facts_only),
@@ -74,7 +77,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     ui.heading("Components");
     let groups = match &model.inventory {
         None => {
-            widgets::named_value(ui, "Inventory", "Waiting for the inventory", false);
+            // LE-28: while not connected, the wording of every page.
+            let text = if model.is_connected() {
+                "Waiting for the inventory".to_owned()
+            } else {
+                crate::ui::app::not_connected_text(&model.connection, "Components")
+                    .unwrap_or_else(|| crate::ui::app::CONNECTING.to_owned())
+            };
+            widgets::named_value(ui, "Inventory", &text, false);
             Vec::new()
         }
         Some(None) => {
@@ -126,7 +136,21 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 .then_with(|| natural_cmp(&a.entity_label, &b.entity_label))
                 .then_with(|| natural_cmp(&a.metric_label, &b.metric_label))
         });
-        if facts.is_empty() && live.is_empty() {
+        // DEC-166 (BC-2750): the rows of an off source without a recent value are one weak line per source, not a
+        // dash per row.
+        let (off_rows, live): (Vec<&SeriesInfo>, Vec<&SeriesInfo>) =
+            live.into_iter().partition(|s| {
+                !model.recently_valid(s.id)
+                    && crate::ui::off::is_off(model, s.desc.key.source.as_str())
+            });
+        let mut off_ids: Vec<&str> = Vec::new();
+        for s in &off_rows {
+            let id = s.desc.key.source.as_str();
+            if !off_ids.contains(&id) {
+                off_ids.push(id);
+            }
+        }
+        if facts.is_empty() && live.is_empty() && off_ids.is_empty() {
             continue;
         }
         // LC-02 (LUI-20, as on Now): the board inputs without a name in the board's profile are not checked; they
@@ -139,11 +163,21 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             if title == "Storage" {
                 drive_health(ui, model, profile, &live);
             }
-            if !live.is_empty() || !unnamed.is_empty() {
+            if !live.is_empty() || !unnamed.is_empty() || !off_ids.is_empty() {
                 if !facts.is_empty() {
                     ui.add_space(6.0);
                 }
                 ui.label(RichText::new("Live values").strong());
+            }
+            for id in &off_ids {
+                let text = crate::ui::off::short_sentence(id);
+                let name = format!("{title}: {id} off");
+                let r = ui.add(egui::Label::new(RichText::new(&text).weak()).wrap());
+                r.widget_info(|| {
+                    let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name);
+                    info.current_text_value = Some(text.clone());
+                    info
+                });
             }
             if !live.is_empty() {
                 live_table(ui, model, profile, title, &live);
@@ -260,13 +294,15 @@ fn drive_health(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile, live:
         if !reports {
             continue;
         }
+        // LE-23: the visible text starts with the drive; two drives read the same line, named in the accessible
+        // name only.
         let text = if problems.is_empty() {
             format!(
-                "No warning, and no growth of the error counters {}",
+                "{label}: no warning, and no growth of the error counters {}",
                 now::ring_span_words(model, profile)
             )
         } else {
-            problems.join("; ")
+            format!("{label}: {}", problems.join("; "))
         };
         ui.horizontal_wrapped(|ui| {
             if let Some(t) = tone {
@@ -331,6 +367,13 @@ fn value_column_width(
     })
 }
 
+/// The space between two columns of a live table, in points.
+const COLUMN_GAP: f32 = 12.0;
+
+/// The most of a name the live tables keep the Min and Max columns for (LV-05): a longer name is cut rather than
+/// dropping the ranges at a width where the ordinary names fit (about 40 characters).
+const NAME_ROOM: f32 = 280.0;
+
 /// The table of live values: name, latest value, 15-minute minimum and maximum, in fixed-width cells that end at one
 /// edge with their headings (BC-600, CPU-UI-1), as wide as the values they show (LC-10). A value that is not a finite
 /// number is a dash.
@@ -351,26 +394,35 @@ fn live_table(
                     |v| profile.quantity(s.desc.unit, s.metric(), v),
                 )
             };
+            // As on Now: a state code and a process id have no minimum or maximum (LV-09, BC-2853).
+            let ranged =
+                |v: Option<f64>| v.filter(|v| crate::ui::format::has_range(s.metric(), *v));
             let stats = model.ring_stats(s.id);
             [
                 text(model.last_value(s.id)),
-                text(stats.map(|r| r.min)),
-                text(stats.map(|r| r.max)),
+                text(ranged(stats.map(|r| r.min))),
+                text(ranged(stats.map(|r| r.max))),
             ]
         })
         .collect();
     let width = value_column_width(ui, profile, section, series, &texts);
-    // The name column takes what the three value columns leave (a long name is cut, in full in the hover text), so
-    // that the table fits the narrowest window.
-    let name_width = (ui.available_width() - 3.0 * (width + 12.0) - 8.0).max(80.0);
+    // LV-05 (the user's pick B, BC-2851): the Min and Max columns are kept while the names fit beside them (up to
+    // [`NAME_ROOM`] points of them); below that width they are dropped, the range moving to the name's hover text.
+    // The name column takes what the value columns leave; a name that still does not fit is cut with an ellipsis
+    // (in full in the hover text), so that the table never runs past the page.
+    let room = ui.available_width();
+    let widest = widgets::live::texts_width(ui, series.iter().map(|s| s.caption())).min(NAME_ROOM);
+    let ranges = widest + 3.0 * (width + COLUMN_GAP) + 8.0 <= room;
+    let values = if ranges { 3.0 } else { 1.0 };
+    let name_width = (room - values * (width + COLUMN_GAP) - 8.0).max(40.0);
     egui::Grid::new(("components-live", section))
-        .num_columns(4)
+        .num_columns(if ranges { 4 } else { 2 })
         .striped(true)
-        .spacing([12.0, 2.0])
+        .spacing([COLUMN_GAP, 2.0])
         .show(ui, |ui| {
             ui.label(RichText::new("Name").strong());
             widgets::live::head(ui, "Value", width);
-            for (i, heading) in now::RING_HEADINGS.iter().enumerate() {
+            for (i, heading) in now::RING_HEADINGS.iter().enumerate().filter(|_| ranges) {
                 let hover = now::ring_hover(model, profile, i).unwrap_or_default();
                 widgets::live::head(ui, heading, width)
                     .on_hover_text(hover.replace("value", "reading"));
@@ -378,10 +430,14 @@ fn live_table(
             ui.end_row();
             for (s, [value, min, max]) in series.iter().zip(&texts) {
                 let caption = s.caption();
+                let hover = match now::ring_text(model, profile, s).filter(|_| !ranges) {
+                    Some(range) => format!("{caption}\n{range}"),
+                    None => caption.clone(),
+                };
                 ui.scope(|ui| {
                     ui.set_max_width(name_width);
                     ui.add(egui::Label::new(&caption).truncate())
-                        .on_hover_text(&caption);
+                        .on_hover_text(&hover);
                 });
                 widgets::live::cell(ui, width, |ui| match now::health_tone(model, s) {
                     Some(tone) => {
@@ -397,7 +453,11 @@ fn live_table(
                         widgets::named_value(ui, &caption, value, false);
                     }
                 });
-                for (name, shown) in now::ring_names(&caption).into_iter().zip([min, max]) {
+                for (name, shown) in now::ring_names(&caption)
+                    .into_iter()
+                    .zip([min, max])
+                    .filter(|_| ranges)
+                {
                     widgets::live::cell(ui, width, |ui| {
                         widgets::named_value(ui, &name, shown, false)
                     });
@@ -411,6 +471,17 @@ fn live_table(
 mod tests {
     use super::natural_cmp;
     use std::cmp::Ordering;
+
+    /// DEC-168: every group the inventory rows can fall in has a card, so that no fact disappears from the page (a
+    /// group without a section was not drawn at all).
+    #[test]
+    fn every_inventory_group_has_a_card() {
+        use crate::ui::pages::sensors::{BATTERY_GROUP, GROUPS};
+        let titles: Vec<&str> = super::SECTIONS.iter().map(|(t, _)| *t).collect();
+        for group in GROUPS.iter().map(|g| g.0).chain([BATTERY_GROUP, "Other"]) {
+            assert!(titles.contains(&group), "{group} has no card");
+        }
+    }
 
     /// LC-02: the board inputs read in their numbers' order.
     #[test]

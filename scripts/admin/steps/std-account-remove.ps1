@@ -1,8 +1,12 @@
 #Requires -RunAsAdministrator
-# Staged step SG6D-F07 (DEC-148 item 4): after the standard-user cases, copies each case folder's results\ into
-# this step's results folder, then deletes every temporary test account perfytest<hex>, its profile (through
-# Win32_UserProfile) and its case folder C:\ProgramData\PerfyStd-* (item by item, refused when it holds a reparse
-# point), and reads all three back. Runs only from <staging>\bundle; -WhatIf records the plan without deleting.
+# Staged step SG6D-F07 (DEC-148 item 4): after the standard-user cases, deletes every temporary test account
+# perfytest<hex>, ends its processes and removes its profile (through Win32_UserProfile); only once all three read back
+# gone does it copy the case folder's results\ into this step's results folder and delete the case folder
+# C:\ProgramData\PerfyStd-* (item by item, refused when it holds a reparse point). A case folder whose account,
+# processes or profile are still there is kept and reported: close every window of the account and run the step
+# again. An account that no case folder names loses its processes and profile first and is deleted last, so it stays
+# the record of its SID until they are gone. Runs only from <staging>\bundle; -WhatIf records the plan without
+# deleting.
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory)][string]$Staging,
@@ -36,9 +40,10 @@ $result = Initialize-PerfyResult -Name $name
 $exitCode = 0
 try {
     Remove-PerfyStandardTestAccount -Result $result -ResultFolder $results -WhatIf:$WhatIfPreference
-    Remove-PerfyOldStaging -Keep $Staging -WhatIf:$WhatIfPreference
+    Remove-PerfyOldStaging -Keep $Staging -Result $result -WhatIf:$WhatIfPreference
     foreach ($step in $result.steps) {
-        if (-not $step.ok) { $exitCode = 1 }
+        # W2S-F05: a staging folder left (staging-cleanup) is shown, the step's own work sets the exit code.
+        if ((-not $step.ok) -and ($step.name -cne 'staging-cleanup')) { $exitCode = 1 }
     }
 }
 catch {

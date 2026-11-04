@@ -162,6 +162,112 @@ try {
     Assert-That ($dataCreated.Count -eq 2) 'the probe folders are recorded as they are created'
     $null = Invoke-PerfyCleanup -Action @(Get-PerfyFolderCleanupAction -Created $dataCreated.ToArray())
     Assert-That (@(Get-ChildItem -LiteralPath $dataRoot -Force).Count -eq 0) 'the recorded probe folders are removed'
+
+    # --- BC-2620: the item found at the root goes back once the step's own folders are removed ------------------------
+    # A folder with its content (the data root of an installed or uninstalled Perfy): moved aside, recorded as soon as
+    # it moved, and renamed back by the last cleanup action.
+    $restoreRoot = Join-Path $root 'ProgramData3'
+    $null = New-Item -ItemType Directory -Path (Join-Path $restoreRoot 'Perfy\data')
+    [System.IO.File]::WriteAllText((Join-Path $restoreRoot 'Perfy\data\kept.db'), 'kept')
+    $made = New-Object System.Collections.ArrayList
+    $moved = New-Object System.Collections.ArrayList
+    $null = Initialize-PerfyProbeFolder -Root $restoreRoot -AdminSid $me -Created $made -Quarantined $moved
+    Assert-That ($moved.Count -eq 1) 'the folder moved aside is recorded as soon as it moved'
+    $lines = @(Invoke-PerfyCleanup -Action (@(Get-PerfyFolderCleanupAction -Created $made.ToArray()) + @(Get-PerfyQuarantineRestoreAction -Path (Join-Path $restoreRoot 'Perfy') -Quarantined $moved.ToArray())))
+    Assert-That ((@($lines | Where-Object { -not $_.EndsWith(': ok') }).Count -eq 0) -and ($lines[-1] -ceq ('restore ' + (Join-Path $restoreRoot 'Perfy') + ': ok'))) ('the probe folders are removed, then the folder found before is put back: ' + ($lines -join '; '))
+    Assert-That ([System.IO.File]::ReadAllText((Join-Path $restoreRoot 'Perfy\data\kept.db')) -ceq 'kept') 'the folder found before is back with its content'
+    Assert-That (@(Get-ChildItem -LiteralPath $restoreRoot -Force).Count -eq 1) 'nothing stays moved aside'
+    # A junction found at the root goes back as the junction itself; its target is never entered.
+    $linkRoot = Join-Path $root 'ProgramData4'
+    $linkTarget = Join-Path $root 'link-target'
+    $null = New-Item -ItemType Directory -Path $linkRoot
+    $null = New-Item -ItemType Directory -Path $linkTarget
+    [System.IO.File]::WriteAllText((Join-Path $linkTarget 'target.txt'), 'target')
+    $null = New-Item -ItemType Junction -Path (Join-Path $linkRoot 'Perfy') -Target $linkTarget
+    $made = New-Object System.Collections.ArrayList
+    $moved = New-Object System.Collections.ArrayList
+    $null = Initialize-PerfyProbeFolder -Root $linkRoot -AdminSid $me -Created $made -Quarantined $moved
+    $lines = @(Invoke-PerfyCleanup -Action (@(Get-PerfyFolderCleanupAction -Created $made.ToArray()) + @(Get-PerfyQuarantineRestoreAction -Path (Join-Path $linkRoot 'Perfy') -Quarantined $moved.ToArray())))
+    $back = Get-Item -LiteralPath (Join-Path $linkRoot 'Perfy') -Force
+    Assert-That ((@($lines | Where-Object { -not $_.EndsWith(': ok') }).Count -eq 0) -and [bool]($back.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) ('the junction found before is back as a junction: ' + ($lines -join '; '))
+    Assert-That ((@(Get-ChildItem -LiteralPath $linkTarget -Force).Count -eq 1) -and ([System.IO.File]::ReadAllText((Join-Path $linkTarget 'target.txt')) -ceq 'target')) 'the junction target is untouched'
+    [System.IO.Directory]::Delete((Join-Path $linkRoot 'Perfy'))
+    # A step folder that cannot be removed keeps the name taken: the restore is skipped and the item stays moved aside;
+    # a name taken again by another item is never replaced.
+    $busyRoot = Join-Path $root 'ProgramData5'
+    $null = New-Item -ItemType Directory -Path (Join-Path $busyRoot 'Perfy')
+    $made = New-Object System.Collections.ArrayList
+    $moved = New-Object System.Collections.ArrayList
+    $busy = Initialize-PerfyProbeFolder -Root $busyRoot -AdminSid $me -Created $made -Quarantined $moved
+    $null = New-Item -ItemType Directory -Path (Join-Path $busy.probe 'sub')
+    $lines = @(Invoke-PerfyCleanup -Action (@(Get-PerfyFolderCleanupAction -Created $made.ToArray()) + @(Get-PerfyQuarantineRestoreAction -Path $busy.root -Quarantined $moved.ToArray())))
+    Assert-That ($lines[-1] -ceq ('restore ' + $busy.root + ': skipped, remove ' + $busy.root + ' failed')) ('the restore waits for the removal of the step folder: ' + ($lines -join '; '))
+    Assert-That (Test-Path -LiteralPath @($moved)[0]) 'the item stays moved aside while the name is taken'
+    Assert-That (Test-ErrorMessage { Restore-PerfyQuarantine -Path @($moved)[0] -Destination $busy.root } 'exists again') 'a name taken again is never replaced'
+    Remove-Item -LiteralPath (Join-Path $busy.probe 'sub')
+    Remove-PerfyCreatedFolder -Path $busy.probe -Sddl $busy.probeSddl
+    Remove-PerfyCreatedFolder -Path $busy.root -Sddl $busy.rootSddl
+    Restore-PerfyQuarantine -Path @($moved)[0] -Destination $busy.root -WhatIf
+    Assert-That ((Test-Path -LiteralPath @($moved)[0]) -and -not (Test-Path -LiteralPath $busy.root)) 'Restore-PerfyQuarantine -WhatIf renames nothing'
+    Restore-PerfyQuarantine -Path @($moved)[0] -Destination $busy.root
+    Assert-That ((Test-Path -LiteralPath $busy.root -PathType Container) -and -not (Test-Path -LiteralPath @($moved)[0])) 'a free name is taken back'
+    Assert-That (Test-ErrorMessage { Restore-PerfyQuarantine -Path @($moved)[0] -Destination (Join-Path $busyRoot 'other') } 'is gone') 'an item no longer moved aside is reported'
+    # Only the first item moved aside was there before the step; one that appeared while it ran stays moved aside.
+    $two = @(Get-PerfyQuarantineRestoreAction -Path 'C:\x\Perfy' -Quarantined @('C:\x\Perfy.quarantine-1', 'C:\x\Perfy.quarantine-2'))
+    Assert-That (($two.Count -eq 1) -and ($two[0].from -ceq 'C:\x\Perfy.quarantine-1') -and ($two[0].after -ceq 'remove C:\x\Perfy')) 'only the first item moved aside is put back, after the removal of the root'
+    Assert-That (@(Get-PerfyQuarantineRestoreAction -Path 'C:\x\Perfy' -Quarantined @()).Count -eq 0) 'nothing moved aside, nothing to put back'
+    # -WhatIf moves nothing, so nothing is recorded to put back.
+    $moved = New-Object System.Collections.ArrayList
+    $planned = Initialize-PerfyProbeFolder -Root $busyRoot -AdminSid $me -Quarantined $moved -WhatIf
+    Assert-That (($moved.Count -eq 0) -and (@($planned.quarantined).Count -eq 1) -and (Test-Path -LiteralPath $busy.root -PathType Container)) 'Initialize-PerfyProbeFolder -WhatIf records no move to undo'
+    # N4-PS-05: the end of the three parts (Invoke-PerfyProbeFolderCleanup) judges the leftovers after the restore and
+    # does not count the item found before as a folder of the part: with the root put back, holding a probe folder of
+    # its own, nothing is reported left, where a check by path alone counts both.
+    $endRoot = Join-Path $root 'ProgramData6'
+    $null = New-Item -ItemType Directory -Path (Join-Path $endRoot 'Perfy\probe')
+    [System.IO.File]::WriteAllText((Join-Path $endRoot 'Perfy\probe\kept.json'), 'kept')
+    $made = New-Object System.Collections.ArrayList
+    $moved = New-Object System.Collections.ArrayList
+    $null = Initialize-PerfyProbeFolder -Root $endRoot -AdminSid $me -Created $made -Quarantined $moved
+    $first = @{ name = 'first'; block = { param($action) $null = $action } }
+    $end = Invoke-PerfyProbeFolderCleanup -Before @($first) -Created $made.ToArray() -Path (Join-Path $endRoot 'Perfy') -Quarantined $moved.ToArray()
+    Assert-That ((@($end.cleanup | Where-Object { -not $_.EndsWith(': ok') }).Count -eq 0) -and ($end.cleanup[0] -ceq 'first: ok') -and (@($end.left).Count -eq 0)) ('the actions of the part run first, and after the restore nothing of the part is left: ' + (@($end.cleanup) -join '; ') + '; left: ' + (@($end.left) -join ', '))
+    Assert-That ([System.IO.File]::ReadAllText((Join-Path $endRoot 'Perfy\probe\kept.json')) -ceq 'kept') 'the folder found before is back with its own probe folder'
+    Assert-That (@(Get-PerfyLeftFolder -Created $made.ToArray()).Count -eq 2) 'a check by path alone counts the folder found before as left'
+    # A folder of the part that cannot be removed is still reported, and the root it took stays moved aside.
+    $keptRoot = Join-Path $root 'ProgramData7'
+    $null = New-Item -ItemType Directory -Path (Join-Path $keptRoot 'Perfy')
+    $made = New-Object System.Collections.ArrayList
+    $moved = New-Object System.Collections.ArrayList
+    $kept = Initialize-PerfyProbeFolder -Root $keptRoot -AdminSid $me -Created $made -Quarantined $moved
+    $null = New-Item -ItemType Directory -Path (Join-Path $kept.probe 'sub')
+    $end = Invoke-PerfyProbeFolderCleanup -Created $made.ToArray() -Path $kept.root -Quarantined $moved.ToArray()
+    Assert-That (((@($end.left) -join '|') -ceq ($kept.root + '|' + $kept.probe)) -and (Test-Path -LiteralPath @($moved)[0])) ('a folder of the part that is left is reported, and the root stays moved aside: ' + (@($end.left) -join ', '))
+    # Nothing moved aside: the leftovers are the created folders still there, as before.
+    $plainRoot = Join-Path $root 'ProgramData8'
+    $null = New-Item -ItemType Directory -Path $plainRoot
+    $made = New-Object System.Collections.ArrayList
+    $null = Initialize-PerfyProbeFolder -Root $plainRoot -AdminSid $me -Created $made
+    $end = Invoke-PerfyProbeFolderCleanup -Created $made.ToArray() -Path (Join-Path $plainRoot 'Perfy')
+    Assert-That ((@($end.left).Count -eq 0) -and (@(Get-ChildItem -LiteralPath $plainRoot -Force).Count -eq 0)) ('without a folder found before, the part removes its own and reports nothing left: ' + (@($end.cleanup) -join '; '))
+    # Each step that moves the root aside records it, and ends in its finally block with Invoke-PerfyProbeFolderCleanup,
+    # which puts the root back and judges the leftovers after that (N4-PS-05); none calls the restore or the leftover
+    # check by itself.
+    $tokens = $null
+    $errors = $null
+    $module = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path -Parent $PSScriptRoot) 'PerfyAdmin.psm1'), [ref]$tokens, [ref]$errors)
+    foreach ($stepName in 'Invoke-PerfyProbeServiceStep', 'Invoke-PerfyRmProbeStep', 'Invoke-PerfyWkstaSystemStep') {
+        $fn = @($module.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($n.Name -ceq $stepName) }, $true))
+        $init = @(if ($fn.Count -eq 1) { $fn[0].FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst]) -and ($n.GetCommandName() -ceq 'Initialize-PerfyProbeFolder') }, $true) })
+        $passes = ($init.Count -eq 1) -and (@($init[0].CommandElements | Where-Object { ($_ -is [System.Management.Automation.Language.CommandParameterAst]) -and ($_.ParameterName -ceq 'Quarantined') }).Count -eq 1)
+        $ends = @(if ($fn.Count -eq 1) {
+                $fn[0].FindAll({ param($n) ($n -is [System.Management.Automation.Language.TryStatementAst]) -and ($null -ne $n.Finally) }, $true) | ForEach-Object {
+                    $_.Finally.FindAll({ param($c) ($c -is [System.Management.Automation.Language.CommandAst]) -and ($c.GetCommandName() -ceq 'Invoke-PerfyProbeFolderCleanup') -and (@($c.CommandElements | Where-Object { ($_ -is [System.Management.Automation.Language.CommandParameterAst]) -and ($_.ParameterName -ceq 'Quarantined') }).Count -eq 1) }, $true)
+                }
+            })
+        $direct = @(if ($fn.Count -eq 1) { $fn[0].FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst]) -and (@('Get-PerfyLeftFolder', 'Get-PerfyQuarantineRestoreAction') -ccontains $n.GetCommandName()) }, $true) })
+        Assert-That ($passes -and ($ends.Count -eq 1) -and ($direct.Count -eq 0)) ($stepName + ' records the folder it moves aside, and puts it back and judges the leftovers through Invoke-PerfyProbeFolderCleanup in finally')
+    }
     $image = Install-PerfyProbeImage -Source $src -ExpectedSha256 $hash -ProgramFiles $files -AdminSid $me
     Assert-That ((Get-FileHash -Algorithm SHA256 -LiteralPath $image.image).Hash -ceq $hash) 'the installed image has the staged hash'
     Assert-That ((Get-Sddl $image.folder) -ceq ('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;' + $me + ')(A;OICI;0x1200a9;;;' + $serviceSid + ')')) 'the image folder grants the service read and execute only'
@@ -525,11 +631,19 @@ try {
         $list = Get-PerfyStagedProcessList -Path $loop
         Assert-That ((@($list.wrappers).Count -eq 1) -and (@($list.staged).Count -eq 2)) ('the listing has the wrapper and the two staged processes: ' + ($list | ConvertTo-Json -Compress -Depth 4))
         $inner = @($list.staged | Where-Object { [int]$_.parentId -ne $wrapper.Id })
-        $list.staged = @($list.staged) + @((& $gone 3 ([int]$inner[0].id)), (& $gone 7 4))
-        $ended = Stop-PerfyListedProcess -List $list
-        Assert-That ($ended -cmatch ', 3(,|\z)') ('a gone child of a tree this call ended is reported: ' + $ended)
-        Assert-That ($ended -cnotmatch ', 7(,|\z)') ('a gone process outside every tree this call ended is not reported: ' + $ended)
-        Assert-That ($ended.Contains([string]$wrapper.Id)) ('the wrapper is ended: ' + $ended)
+        # W2PR-F06: a listing without the inner staged process (a tree not started within the 20 s of startTree, seen
+        # under load in Windows PowerShell 5.1) fails this case like the assertion above, instead of an index error
+        # that ends the file before its later checks.
+        if ($inner.Count -eq 0) {
+            Assert-That $false ('the listing has the inner staged process: ' + ($list | ConvertTo-Json -Compress -Depth 4))
+        }
+        else {
+            $list.staged = @($list.staged) + @((& $gone 3 ([int]$inner[0].id)), (& $gone 7 4))
+            $ended = Stop-PerfyListedProcess -List $list
+            Assert-That ($ended -cmatch ', 3(,|\z)') ('a gone child of a tree this call ended is reported: ' + $ended)
+            Assert-That ($ended -cnotmatch ', 7(,|\z)') ('a gone process outside every tree this call ended is not reported: ' + $ended)
+            Assert-That ($ended.Contains([string]$wrapper.Id)) ('the wrapper is ended: ' + $ended)
+        }
     }
     finally {
         if (-not $wrapper.HasExited) { $null = Stop-PerfyProcessTree -Process $wrapper }
@@ -728,6 +842,32 @@ try {
     $cimReads = @($moduleAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst]) -and (@('Get-CimInstance', 'Get-CimAssociatedInstance') -contains $n.GetCommandName()) }, $true))
     $loose = @($cimReads | Where-Object { $_.Extent.Text -cnotmatch ' -ErrorAction Stop\z' } | ForEach-Object { $_.Extent.StartLineNumber })
     Assert-That (($cimReads.Count -ge 7) -and ($loose.Count -eq 0)) ('every CIM read in the module stops on an error (' + $cimReads.Count + ' reads; without: lines ' + ($loose -join ', ') + ')')
+    # N4-W2P-02 (BC-2711): the same for the file-system reads (Get-ChildItem, Get-Item, Get-FileHash, Get-Acl): each
+    # names its error action, Stop, or SilentlyContinue where a missing object is a valid answer and the code checks
+    # for it; in the checks a staged step relies on (Assert-Perfy*) and in the elevated-test step, Stop only.
+    $fsReads = @($moduleAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst]) -and (@('Get-ChildItem', 'Get-Item', 'Get-FileHash', 'Get-Acl') -contains $n.GetCommandName()) }, $true))
+    $readAction = {
+        param($Command)
+        $elements = @($Command.CommandElements)
+        for ($k = 0; $k -lt ($elements.Count - 1); $k++) {
+            if (($elements[$k] -is [System.Management.Automation.Language.CommandParameterAst]) -and ($elements[$k].ParameterName -ceq 'ErrorAction')) { return $elements[$k + 1].Extent.Text }
+        }
+        return ''
+    }
+    $unnamed = @($fsReads | Where-Object { @('Stop', 'SilentlyContinue') -cnotcontains (& $readAction $_) } | ForEach-Object { $_.Extent.StartLineNumber })
+    $guarded = @($fsReads | Where-Object {
+            $f = $_.Parent
+            while (($null -ne $f) -and -not ($f -is [System.Management.Automation.Language.FunctionDefinitionAst])) { $f = $f.Parent }
+            ($null -ne $f) -and (($f.Name -clike 'Assert-Perfy*') -or ($f.Name -ceq 'Invoke-PerfyElevatedTestStep'))
+        })
+    $soft = @($guarded | Where-Object { (& $readAction $_) -cne 'Stop' } | ForEach-Object { $_.Extent.StartLineNumber })
+    Assert-That (($fsReads.Count -ge 40) -and ($unnamed.Count -eq 0)) ('every file-system read in the module names its error action (' + $fsReads.Count + ' reads; without: lines ' + ($unnamed -join ', ') + ')')
+    Assert-That (($guarded.Count -ge 9) -and ($soft.Count -eq 0)) ('the reads of the staged checks stop on an error (' + $guarded.Count + ' reads; not Stop: lines ' + ($soft -join ', ') + ')')
+    # W2PR-F01 (BC-2711): the writes too (Copy-Item, Remove-Item, New-Item, New-Service): each names -ErrorAction
+    # Stop, so a failed copy, deletion or creation stops the function instead of being counted as done.
+    $writes = @($moduleAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst]) -and (@('Copy-Item', 'Remove-Item', 'New-Item', 'New-Service') -contains $n.GetCommandName()) }, $true))
+    $softWrites = @($writes | Where-Object { (& $readAction $_) -cne 'Stop' } | ForEach-Object { $_.Extent.StartLineNumber })
+    Assert-That (($writes.Count -ge 8) -and ($softWrites.Count -eq 0)) ('every write in the module stops on an error (' + $writes.Count + ' writes; not Stop: lines ' + ($softWrites -join ', ') + ')')
     # BC-34 (SG5-F02): a process is ended only with every process it started. Process.Kill appears only in
     # Stop-PerfyProcessTree (net.exe, for example, runs net1.exe as its child).
     $killCalls = @($moduleAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst]) -and ($n.Member.Extent.Text -ceq 'Kill') }, $true))
@@ -758,6 +898,25 @@ try {
     )
     $names = @($result.steps | ForEach-Object { $_.name }) -join ','
     Assert-That (($ran.Count -eq 0) -and ($names -ceq 'probe-service-exception,batch-stopped') -and ([string]$result['stopBatch']).StartsWith('probe-service failed: ')) ('a probe-service exception stops the batch: ' + $names + '; ' + $result['stopBatch'])
+    # N4-W2P-05 (BC-146): every Invoke-Perfy*Step that a step script runs as a batch part ({name; block}) stops the
+    # batch on an exception: its function has a trap that calls Add-PerfyBatchStop.
+    $partSteps = @{}
+    foreach ($script in @(Get-ChildItem -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'steps') -Filter '*.ps1' -File)) {
+        $scriptAst = [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$errors)
+        foreach ($table in @($scriptAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $true))) {
+            $block = @($table.KeyValuePairs | Where-Object { $_.Item1.Extent.Text -ceq 'block' } | ForEach-Object { $_.Item2 })
+            if (@($table.KeyValuePairs | Where-Object { $_.Item1.Extent.Text -ceq 'name' }).Count -ne 1 -or $block.Count -ne 1) { continue }
+            foreach ($call in @($block[0].FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst]) -and ([string]$n.GetCommandName() -clike 'Invoke-Perfy*Step') }, $true))) {
+                $partSteps[$call.GetCommandName()] = $true
+            }
+        }
+    }
+    $untrapped = @($partSteps.Keys | Where-Object {
+            $name = $_
+            $traps = @($moduleAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($n.Name -ceq $name) }, $true) | ForEach-Object { @($_.Body.EndBlock.Traps) } | Where-Object { $null -ne $_ })
+            @($traps | Where-Object { @($_.Body.FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst]) -and ($n.GetCommandName() -ceq 'Add-PerfyBatchStop') }, $true)).Count -gt 0 }).Count -eq 0
+        } | Sort-Object)
+    Assert-That (($partSteps.Count -ge 5) -and ($untrapped.Count -eq 0)) ('every batch part stops the batch on an exception (' + $partSteps.Count + ' part steps; without: ' + ($untrapped -join ', ') + ')')
 }
 finally {
     Grant-TestOwnerAccess -Path $root -Sid $me

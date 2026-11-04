@@ -159,7 +159,7 @@ fn column_text(
     max: f32,
 ) -> String {
     let (unit, metric) = (info.desc.unit, info.metric());
-    if min >= max || state_text(metric, f64::from(last)).is_some() {
+    if min >= max || !crate::ui::format::has_range(metric, f64::from(last)) {
         return profile.quantity(unit, metric, f64::from(last));
     }
     let scale = display_scale(unit, metric, f64::from(min.abs().max(max.abs())));
@@ -175,8 +175,9 @@ fn column_text(
     format!("{line} ({}\u{2013}{})", n(min), n(max))
 }
 
-/// The value of a series at time `x` of a chart's answer: its pixel column's value, "no data (<cause>
-/// <from>\u{2013}<to>, <duration>)" inside a gap (UIR-28), "no data" in a column without samples, "\u{2013}" outside the range.
+/// The value of a series at time `x` of a chart's answer: the value of its pixel column, or of the nearest column with
+/// a sample within one sample period (`chart::column_at`, LE-12), "no data (<cause> <from>\u{2013}<to>, <duration>)"
+/// inside a gap (UIR-28), "no data" farther from any sample, "\u{2013}" outside the range.
 pub fn at_cursor(
     info: &SeriesInfo,
     env: &SeriesEnvelope,
@@ -188,14 +189,8 @@ pub fn at_cursor(
     if x < data.from || x >= data.to || span <= 0 {
         return NONE.to_owned();
     }
-    let col = i128::from(x.micros_since(data.from)) * i128::from(data.px) / span;
-    let col = u16::try_from(col).unwrap_or(u16::MAX);
-    if let Some(c) = env
-        .columns
-        .binary_search_by_key(&col, |c| c.index)
-        .ok()
-        .and_then(|i| env.columns.get(i))
-    {
+    let period = perfy_model::metrics::slow_period_us(info.desc.key.source.as_str());
+    if let Some(c) = super::chart::column_at(env, data, x, period) {
         return column_text(info, profile, c.last, c.min, c.max);
     }
     match env.gaps.iter().find(|g| g.from <= x && x < g.to) {
@@ -249,14 +244,23 @@ pub fn row_values(
     } else {
         q(mean)
     };
+    // LV-09 (BC-2853): a process id has no minimum, mean or maximum.
+    let ranged = !crate::ui::format::is_identifier(metric);
+    let range = |v: f32| {
+        if ranged {
+            q(f64::from(v))
+        } else {
+            NONE.to_owned()
+        }
+    };
     RowValues {
         at_cursor: cursor.map_or_else(
             || NONE.to_owned(),
             |x| at_cursor(info, env, data, x, profile),
         ),
-        min: q(f64::from(min)),
-        mean,
-        max: q(f64::from(max)),
+        min: range(min),
+        mean: if ranged { mean } else { NONE.to_owned() },
+        max: range(max),
     }
 }
 
@@ -468,9 +472,13 @@ pub(super) fn table(
             },
             RowWidths::widest,
         );
+    // BC-2856 (LE-17): the table keeps its height wherever the page is scrolled; without a minimum egui gave it
+    // only the part of the view left below it, at least 64 points.
+    let height = table_height(ui);
     egui::ScrollArea::vertical()
         .id_salt(("history-legend", index))
-        .max_height(table_height(ui))
+        .max_height(height)
+        .min_scrolled_height(height)
         .show(ui, |ui| {
             egui::Grid::new(("history-legend-grid", index))
                 .striped(true)

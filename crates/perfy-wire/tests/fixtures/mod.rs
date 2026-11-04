@@ -455,6 +455,7 @@ fn process_row(rng: &mut Rng, pid: u64) -> perfy_model::process::ProcessRow {
         saturated_threads: u32v(rng),
         session: None,
         in_run: rng.chance(0.3),
+        run_render: false,
         gpu: opt(rng, |r| perfy_model::process::GpuUse {
             util_3d: frac(r),
             util_compute: frac(r),
@@ -821,6 +822,7 @@ pub fn request(rng: &mut Rng) -> Request {
                     pid: u32v(rng),
                     create_time: i64::try_from(u64v(rng) >> 1).unwrap_or(0),
                 }),
+                workload: None,
             })
         }
         10 => Request::Advice {

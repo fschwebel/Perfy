@@ -44,6 +44,14 @@ fn no_problems(item: &Item) {
     }
 }
 
+/// The summary as `evaluate` gives it: with the certainty sentence of writing rule d (#42) last.
+fn full(item: &Item) -> String {
+    match item.certainty() {
+        Some(c) => format!("{} {c}", item.summary),
+        None => item.summary.clone(),
+    }
+}
+
 // --- D12 --------------------------------------------------------------------------------------------------
 
 /// An 8600G-class APU with 2 GiB reserved, a discrete card and two 16 GiB modules.
@@ -77,8 +85,10 @@ fn ram(bytes: u64) -> Telemetry {
             commit_peak_bytes: 0,
             commit_limit_at_peak_bytes: 0,
             peak_days: 0,
+            peak_days_not_checked: 0,
             peak_holder: None,
             commit_high_seconds: 0,
+            commit_high_not_checked: 0,
             stress: None,
             available_min_bytes: None,
             physical_pressure_seconds: 0,
@@ -103,7 +113,7 @@ fn d12_advises_giving_back_an_unused_reservation() {
         )
     );
     assert_eq!(
-        item.summary,
+        full(&item),
         "The integrated graphics reserve 2.0 GiB of the 32.0 GiB of RAM (Windows can use 29.8 GiB): this memory \
          is set aside at start-up, and the integrated graphics did almost no work in 7 days (0.2 % of 6.0 h of \
          active time). Confidence high: the reservation is read from the graphics driver."
@@ -240,7 +250,7 @@ fn d13_advises_game_mode_and_a_plan_that_keep_games_on_the_p_cores() {
         (State::Advised, Severity::Info)
     );
     assert_eq!(
-        item.summary,
+        full(&item),
         "Game Mode is off on a processor with P-cores and E-cores: Windows uses Game Mode to keep a game's threads \
          on the P-cores. Confidence high: read from the Windows settings."
     );
@@ -279,6 +289,47 @@ fn d13_passes_with_game_mode_on_and_the_balanced_plan() {
         item.summary,
         "Game Mode is on and the Balanced plan is active: Windows can keep games on the P-cores. Nothing to change."
     );
+    no_problems(&item);
+}
+
+/// PG-05 (cpu-support.md §7.1, BC-1504): an AMD part with two core types (a Ryzen AI 9 HX 370 whose Zen 5 and Zen 5c
+/// cores Windows reports in two efficiency classes) never reads "P-cores" or "E-cores"; the effect of the settings
+/// on its two core types is known from Intel's hybrid parts only, so the conclusion is at Medium.
+#[test]
+fn d13_on_an_amd_part_with_two_core_types_uses_neutral_names() {
+    let amd = [
+        ("cpu.name", "AMD Ryzen AI 9 HX 370 w/ Radeon 890M"),
+        ("cpu.vendor", "AuthenticAMD"),
+        ("cpu.pkg0.ccd0.kind", "p_cores"),
+        ("cpu.pkg0.ccd1.kind", "e_cluster"),
+        ("power.plan", "Power saver"),
+        ("game_mode", "off"),
+    ];
+    let item = d13(Inv(Some(&snap(&amd))));
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
+    assert_eq!(
+        full(&item),
+        "Game Mode is off and the Power saver plan is active on a processor with two types of core: Windows uses \
+         Game Mode to keep a game's threads on the faster cores and the Power saver plan sends more work to the \
+         slower cores and lowers the clocks. Confidence medium: the settings are read from Windows, but their effect \
+         on this processor's two core types is known from Intel's hybrid processors only."
+    );
+    let ok = with(&amd, &[("power.plan", "Balanced"), ("game_mode", "on")]);
+    let item = d13(Inv(Some(&ok)));
+    assert_eq!(item.state, State::Ok);
+    assert!(
+        item.summary
+            .ends_with("Windows can keep games on the faster cores. Nothing to change."),
+        "{}",
+        item.summary
+    );
+    for text in [full(&item)].iter().chain(item.actions.iter()) {
+        assert!(
+            !text.contains("P-core") && !text.contains("E-core"),
+            "{text}"
+        );
+    }
     no_problems(&item);
 }
 
@@ -367,7 +418,7 @@ fn d14_says_when_the_board_sets_no_effective_limit() {
     );
     assert_eq!(item.cost, None, "information on BIOS settings");
     assert_eq!(
-        item.summary,
+        full(&item),
         "The board sets PL1 and PL2 to 4095 W, no effective power limit; Intel's default for the Core i9-13900K is \
          253 W for both (default profile, Intel, 2024): without a limit the processor draws as much power as its \
          cooling and temperature allow, and on this generation Intel advises its default profile for stability. \
@@ -397,7 +448,7 @@ fn d14_passes_within_intels_figure() {
     let item = d14(Inv(Some(&s)), Some(&limits(Some(125.0), Some(253.0))));
     assert_eq!(item.state, State::Ok);
     assert_eq!(
-        item.summary,
+        full(&item),
         "The board sets PL1 to 125 W and PL2 to 253 W, within Intel's default for the Core i9-13900K, 253 W for \
          both (default profile, Intel, 2024): nothing to change. Confidence medium: the limits are read from the \
          processor; Intel's figures for the model are not yet checked at Intel's pages."

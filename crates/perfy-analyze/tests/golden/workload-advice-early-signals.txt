@@ -103,7 +103,7 @@ AI: 1 session, 0.3 h on 1 day, mean confidence 0.82 (High)
     Evidence:
       - telemetry label.role.mem_bw: memory speed limited 50 % of local AI time (inferred)
       - inventory memory.0.configured_speed: 4800 MT/s: about 76.8 GB/s of dual-channel memory bandwidth
-      - telemetry data period: 20 min of local AI use in 1 session on 1 day, 2026-10-03 to 2026-10-03
+      - telemetry data period: 20 min of local AI use in 1 session on 1 day, 2026-10-03
     Free fixes:
       1. Use a smaller quantisation or a shorter context so that the model fits in VRAM.
     Notes:
@@ -114,7 +114,7 @@ AI: 1 session, 0.3 h on 1 day, mean confidence 0.82 (High)
     Evidence:
       - telemetry label.role.vram: graphics memory full 33 % of local AI time
       - telemetry gpu.vram.dedicated: 14.7 GiB in a typical AI session, highest 14.7 GiB (adapter level)
-      - telemetry data period: 20 min of local AI use in 1 session on 1 day, 2026-10-03 to 2026-10-03
+      - telemetry data period: 20 min of local AI use in 1 session on 1 day, 2026-10-03
     Free fixes:
       1. Use a smaller quantisation or a shorter context.
     Notes:
@@ -138,7 +138,7 @@ Cross-workload:
     Evidence:
       - telemetry label.role.commit: commit near its limit 20 % of local AI use time
       - telemetry label.role.mem: memory short 0 % of local AI use time
-      - telemetry data period: 9.3 h of use on 2 days, 2026-10-03 to 2026-10-04
+      - telemetry data period: 20 min of local AI use on 1 day, 2026-10-03 (of 9.3 h of use on 2 days, 2026-10-03 to 2026-10-04)
     Free fixes:
       1. Check that the pagefile is not turned off or capped small (System, Advanced system settings, Performance, Virtual memory): let Windows manage it, or give it a fixed size.
     Notes:

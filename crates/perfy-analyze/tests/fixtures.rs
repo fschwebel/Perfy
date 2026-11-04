@@ -5,6 +5,8 @@
 //! Each fixture states its reason. Episode bounds are checked within ±2 samples (§13). The input traces are in
 //! `common/traces.rs`, shared with the collector's offline = online test.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -12,6 +14,7 @@ use perfy_analyze::inventory::{ClassifierConfig, Inventory};
 use perfy_analyze::label::{ConfidenceClass, FrameVerdict, LabelReason, Mark, State, Tag, class};
 use perfy_analyze::pipeline::{Episode, TickLabel};
 use perfy_analyze::score::ResourceId;
+use perfy_analyze::signals::{ANY_ADAPTER, GpuSignals, ProcessGpu, ProcessGpuMemory, SecondInput};
 use perfy_analyze::workload::{Workload, presentmon_target};
 use perfy_model::time::Timestamp;
 
@@ -430,4 +433,118 @@ fn f15_background_spinner_on_an_idle_desktop() {
         assert!(l.tags.contains(Tag::BgSpinner));
     }
     assert!(episodes.is_empty());
+}
+
+// F22, F22b (PG-06) — two discrete GPUs; synthetic: this machine has one discrete GPU, and two-card desktops and AI
+// rigs are the case (platform gaps PG-06).
+
+/// The reference machine with its integrated adapter (index 1) replaced by a second discrete card of the same size.
+fn two_discrete_gpus() -> Inventory {
+    let mut inv = Inventory::reference_machine();
+    if let Some(g) = inv.gpus.get_mut(1) {
+        g.kind = perfy_analyze::inventory::GpuKind::Discrete;
+        g.dedicated_bytes = DGPU_BYTES;
+    }
+    inv
+}
+
+/// The reference adapter's signals as adapter `index`.
+fn adapter(i: &SecondInput, index: usize) -> GpuSignals {
+    let mut g = i.gpus.first().cloned().expect("the reference adapter");
+    g.adapter = index;
+    g
+}
+
+/// F22: GPU 0 idles (3D .03); GPU 1 draws the game at 3D .98, PresentMon's GPU busy equal to the frame time; the game
+/// holds 6 GiB of local memory on GPU 1, and its engine use is on any adapter, as the mapper gives it.
+fn f22_second(t: i64) -> SecondInput {
+    let mut i = base(t);
+    i.session.foreground = Some(key(traces::GAME));
+    i.session.game_mode = Some(true);
+    let mut game = threaded(traces::GAME, "game.exe", 6.0, 0.6, 0);
+    game.gpu.push(ProcessGpu {
+        adapter: ANY_ADAPTER,
+        util_3d: 0.97,
+        ..ProcessGpu::default()
+    });
+    game.gpu_memory.push(ProcessGpuMemory {
+        adapter: 1,
+        local_bytes: 6 * GIB,
+        nonlocal_bytes: GIB / 4,
+    });
+    add(&mut i, [game]);
+    i.cpu.busy = Some(0.25);
+    i.cpu.busy_core = Some(0.3);
+    i.frames = Some(frames(traces::GAME, 8.3, 4.0, 8.3));
+    let mut g1 = adapter(&i, 1);
+    g1.util_3d = Some(0.98);
+    g1.util = Some(0.98);
+    g1.board_power_w = Some(300.0);
+    g1.local_bytes = Some(10 * GIB);
+    i.gpus.push(g1);
+    i
+}
+
+/// PG-06: the frame data go to the card that draws the frames, not to the first discrete card in entity order.
+#[test]
+fn f22_the_game_on_the_second_discrete_gpu_is_credited_to_it() {
+    let inv = two_discrete_gpus();
+    let (labels, _) = perfy_analyze::pipeline::classify(
+        &trace(120, f22_second),
+        &inv,
+        &ClassifierConfig::default(),
+    );
+    let l = at(&labels, 60);
+    assert_eq!(l.workload, Some(Workload::Game));
+    assert_eq!(l.dominant, Some(ResourceId::gpu(1)), "{l:?}");
+    assert!(
+        !l.is_on(ResourceId::gpu(0)),
+        "the idle card is not credited with the frames: {l:?}"
+    );
+    let second = f22_second(60);
+    assert_eq!(inv.render_gpu(&second), Some(1));
+    // Without the game's memory, the busiest discrete card; with one discrete card, that one.
+    let mut no_memory = second.clone();
+    if let Some(procs) = no_memory.processes.as_mut() {
+        for p in procs {
+            p.gpu_memory.clear();
+        }
+    }
+    assert_eq!(inv.render_gpu(&no_memory), Some(1));
+    assert_eq!(Inventory::reference_machine().render_gpu(&second), Some(0));
+}
+
+/// F22b: a local model on GPU 1 (10 GiB, its compute engines busy) while a browser uses more CPU: the AI rule finds
+/// the runtime by its memory on any discrete card.
+fn f22b_second(t: i64) -> SecondInput {
+    let mut i = base(t);
+    let mut llm = process(700, "ollama_llama_server.exe", 0.3);
+    llm.gpu.push(ProcessGpu {
+        adapter: ANY_ADAPTER,
+        util_compute: 0.9,
+        ..ProcessGpu::default()
+    });
+    llm.gpu_memory.push(ProcessGpuMemory {
+        adapter: 1,
+        local_bytes: 10 * GIB,
+        nonlocal_bytes: GIB / 4,
+    });
+    add(&mut i, [llm, process(701, "chrome.exe", 1.5)]);
+    let mut g1 = adapter(&i, 1);
+    g1.util_compute = Some(0.9);
+    g1.util = Some(0.9);
+    g1.local_bytes = Some(11 * GIB);
+    i.gpus.push(g1);
+    i
+}
+
+#[test]
+fn f22b_a_model_on_the_second_discrete_gpu_is_ai_by_its_memory() {
+    let (labels, _) = perfy_analyze::pipeline::classify(
+        &trace(60, f22b_second),
+        &two_discrete_gpus(),
+        &ClassifierConfig::default(),
+    );
+    let l = at(&labels, 30);
+    assert_eq!(l.workload, Some(Workload::Ai), "{l:?}");
 }

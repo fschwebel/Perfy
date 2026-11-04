@@ -1,6 +1,8 @@
 //! Golden byte snapshots: one complete frame (length prefix and payload) per message type, in
 //! `tests/golden/ui-<name>.hex`. `PERFY_BLESS=1` rewrites them; any change is a wire change (ipc.md §2.3).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod fixtures;
 
 use perfy_testkit::golden;

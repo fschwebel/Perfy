@@ -191,6 +191,8 @@ pub struct AiState {
     /// P held GPU memory in its last second with a row, and that second.
     held_memory: bool,
     last_seen: Option<Timestamp>,
+    /// P's adapter in its last AI second (PG-06), for the rules that run before a second's AI evaluation.
+    adapter: Option<usize>,
 }
 
 /// GPU memory of a process on an adapter (local + non-local).
@@ -211,6 +213,18 @@ impl AiState {
     /// A gap in the input: P and its references restart.
     pub fn reset(&mut self) {
         *self = AiState::default();
+    }
+
+    /// The discrete adapter the model is on, from its last AI second, else the first discrete adapter (PG-06): the
+    /// MEM_BW offload rule and the COMMIT and MEM_BW causes read it, not the first card in entity order.
+    pub fn model_gpu(&self, inv: &Inventory) -> Option<usize> {
+        self.adapter
+            .filter(|a| {
+                inv.gpus
+                    .get(*a)
+                    .is_some_and(|g| g.kind == crate::inventory::GpuKind::Discrete)
+            })
+            .or_else(|| inv.dgpu())
     }
 
     /// The AI second of an ACTIVE second of the AI workload; `None` for another workload or when no member of
@@ -279,10 +293,12 @@ impl AiState {
                 kv_reference: None,
                 held_memory: false,
                 last_seen: None,
+                adapter: None,
             };
         }
         self.held_memory = memory(p) > 0;
         self.last_seen = Some(input.t);
+        self.adapter = adapter;
         let on = adapter.map(|a| p.gpu_on(a));
         let vram = on.map_or(0, |g| g.local_bytes);
         let shared_raw = on.map_or(0, |g| g.nonlocal_bytes);

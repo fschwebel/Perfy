@@ -120,7 +120,9 @@ pub enum RuntimeEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderError {
     /// The source cannot work here (missing device, missing rights, missing vendor runtime); the runtime marks
-    /// it Unavailable with this reason and stops calling it until a device or config change.
+    /// it Unavailable with this reason and stops calling it until its lane starts again (at the runtime's start,
+    /// or when the watchdog restarts the lane after a hung call): a device or configuration change does not call
+    /// it again (N4-COL-09).
     Unavailable { reason: ReasonCode, detail: String },
     /// This tick failed; the next one is tried normally. The runtime writes SOURCE_ERROR samples.
     Transient(String),
@@ -173,9 +175,102 @@ pub trait Provider: Send {
 /// Builds a provider, or says why it cannot run on this machine.
 pub type Factory = fn() -> Result<Box<dyn Provider>, ProviderError>;
 
+/// A source whose factory or start failed (SIDE-01): it describes no series and answers every call with the
+/// failure as `Unavailable`, so the source has a status with its reason, as a source that runs and fails does,
+/// instead of being missing from the status list (the window then read it as "not known"). The runtime stops
+/// calling it after its first answer, as any `Unavailable` source: the factory is not retried before the service
+/// restarts (N4-COL-09).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unstarted {
+    source: String,
+    reason: ReasonCode,
+    detail: String,
+}
+
+impl Unstarted {
+    /// The status of `source` after its factory gave `error`: an `Unavailable` or `Absent` error keeps its reason,
+    /// a `Transient` one is `Transient`.
+    pub fn new(source: &str, error: &ProviderError) -> Unstarted {
+        let (reason, detail) = match error {
+            ProviderError::Unavailable { reason, detail }
+            | ProviderError::Absent { reason, detail } => (*reason, detail.clone()),
+            ProviderError::Transient(detail) => (ReasonCode::Transient, detail.clone()),
+        };
+        Unstarted {
+            source: source.to_owned(),
+            reason,
+            detail,
+        }
+    }
+}
+
+impl Provider for Unstarted {
+    fn source(&self) -> &str {
+        &self.source
+    }
+
+    fn describe(&self) -> Vec<SeriesDesc> {
+        Vec::new()
+    }
+
+    fn cadence(&self) -> Cadence {
+        Cadence::FAST_1S
+    }
+
+    fn sample(&mut self, _ctx: &TickCtx, _out: &mut FrameWriter) -> Result<(), ProviderError> {
+        Err(ProviderError::Unavailable {
+            reason: self.reason,
+            detail: self.detail.clone(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SIDE-01: an unstarted source keeps its factory's reason (a transient one reads as Transient), describes no
+    /// series and answers every sample with it.
+    #[test]
+    fn an_unstarted_source_reports_its_factory_error_at_every_sample() {
+        let ctx = TickCtx {
+            tick: Timestamp::from_secs(1),
+            qpc: QpcInstant(0),
+            qpc_frequency: 10_000_000,
+        };
+        let cases = [
+            (
+                ProviderError::Unavailable {
+                    reason: ReasonCode::NotPresent,
+                    detail: "no WLAN interface".into(),
+                },
+                ReasonCode::NotPresent,
+            ),
+            (
+                ProviderError::Absent {
+                    reason: ReasonCode::BrokerNotRunning,
+                    detail: "the broker service is not installed".into(),
+                },
+                ReasonCode::BrokerNotRunning,
+            ),
+            (
+                ProviderError::Transient("busy".into()),
+                ReasonCode::Transient,
+            ),
+        ];
+        for (error, reason) in cases {
+            let mut p = Unstarted::new("wlan", &error);
+            assert_eq!((p.source(), p.describe().len()), ("wlan", 0));
+            let mut out = FrameWriter::new();
+            for _ in 0..2 {
+                match p.sample(&ctx, &mut out) {
+                    Err(ProviderError::Unavailable { reason: r, .. }) => assert_eq!(r, reason),
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert!(out.entries().is_empty());
+        }
+    }
 
     #[test]
     fn the_frame_writer_keeps_values_flags_and_order() {

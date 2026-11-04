@@ -416,6 +416,7 @@ mod tests {
                     }),
                     session: None,
                     in_run: false,
+                    run_render: false,
                 }
             })
             .collect::<Vec<ProcessRow>>();

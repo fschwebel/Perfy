@@ -75,6 +75,8 @@ const MIB: u64 = 1 << 20;
 const KIB: f64 = 1024.0;
 /// Source of the NVMe health log series (`disk_health`): a disk with one is flash storage.
 const NVME_SOURCE: &str = "nvme";
+/// Source of the Ryzen Master SDK series: its `cpu.tctl` counts over PawnIO's in the same second (FPS-F01).
+const RMSDK_SOURCE: &str = "rmsdk";
 
 use EntityForm::{CpuCcd, CpuLogical, CpuPackage, Disk, Gpu, Mem, Net, Sys};
 
@@ -393,6 +395,9 @@ fn field(metric: &str, form: EntityForm) -> Option<Field> {
 struct Slot {
     field: Field,
     index: usize,
+    /// A present value of this series counts over those of the other sources of a CPU field in the same second,
+    /// in any feed order (FPS-F01: the Ryzen Master SDK's `cpu.tctl` over PawnIO's).
+    preferred: bool,
 }
 
 /// Topology numbers of a CPU entity key (`cpu/pkgP[/ccdC[/coreK[/lpN]]]`).
@@ -584,7 +589,15 @@ impl Layout {
                 }
                 _ => {}
             }
-            layout.slots.insert(id, Slot { field: f, index });
+            let preferred = f == Field::Cpu(CpuField::Tctl) && key.source.as_str() == RMSDK_SOURCE;
+            layout.slots.insert(
+                id,
+                Slot {
+                    field: f,
+                    index,
+                    preferred,
+                },
+            );
         }
         layout
     }
@@ -603,7 +616,8 @@ impl Layout {
     /// a fact is taken as discrete, with unknown dedicated memory; a disk without a fact is flash when it has
     /// NVMe health series, else of unknown class (scored with the HDD formula, §5); an interface with a Wi-Fi
     /// signal series is Wi-Fi. The V-Cache CCD is the CCD with the strictly largest L3 fact, none without the
-    /// facts or with symmetric L3s. Each group carries its kind and EfficiencyClass facts (none in snapshots
+    /// facts, with symmetric L3s or when a group's kind fact is not `ccd` (two core types, PG-05:
+    /// [`crate::inventory::vcache_group`]). Each group carries its kind and EfficiencyClass facts (none in snapshots
     /// before them) and its logical processors in the layout; the CPU facts are the vendor and the facts table's
     /// TjMax; each GPU's board power cap and hotspot limit priors by PCI device id (`inventory::GPU_PRIORS`, #79;
     /// the measured `gpu.power.limit` and `gpu.temp.hotspot.limit` of the second take precedence). Not collected
@@ -620,7 +634,12 @@ impl Layout {
         Inventory {
             logical_processors: u32::try_from(self.lp_core.len()).unwrap_or(u32::MAX),
             ccds: {
-                let vcache = crate::inventory::vcache_ccd(&facts.l3_of(&self.ccds));
+                let kinds: Vec<Option<GroupKind>> = self
+                    .ccds
+                    .iter()
+                    .map(|e| facts.ccd_groups.get(e).and_then(|g| g.0))
+                    .collect();
+                let vcache = crate::inventory::vcache_group(&facts.l3_of(&self.ccds), &kinds);
                 self.ccds
                     .iter()
                     .enumerate()
@@ -939,8 +958,10 @@ pub struct ProcRowIn {
     pub io_write: Option<i64>,
     /// GPU engine use: 3D, Compute and Video Codec in 0.1 % (M8.13); `None` without GPU data.
     pub gpu: Option<[i64; 3]>,
-    /// In the process tree of an open `perfy run` (DEC-99 item 4): labelled BUILD.
+    /// In the process tree of an open `perfy run` (DEC-99 item 4): labelled BUILD, or RENDER with `run_render`.
     pub in_run: bool,
+    /// That run is a `perfy run --workload render` (DEC-172): labelled RENDER.
+    pub run_render: bool,
 }
 
 /// The processes outside the rows, in stored form.
@@ -1011,6 +1032,7 @@ pub fn stored_row(row: &ProcessRow) -> ProcRowIn {
             ]
         }),
         in_run: row.in_run,
+        run_render: row.in_run && row.run_render,
     }
 }
 
@@ -1060,6 +1082,8 @@ struct Values {
     lp_parked: Vec<Option<f64>>,
     ccd_busy: Vec<Option<f64>>,
     cpu: [Option<f64>; CPU_FIELDS],
+    /// Whether the CPU field holds a present value of a preferred series ([`Slot::preferred`]).
+    cpu_preferred: [bool; CPU_FIELDS],
     mem: [Option<f64>; MEM_FIELDS],
     gpu: Vec<[Option<f64>; GPU_FIELDS]>,
     disk: Vec<[Option<f64>; DISK_FIELDS]>,
@@ -1074,6 +1098,7 @@ impl Values {
             lp_parked: vec![None; l.lp_core.len()],
             ccd_busy: vec![None; l.ccds.len()],
             cpu: [None; CPU_FIELDS],
+            cpu_preferred: [false; CPU_FIELDS],
             mem: [None; MEM_FIELDS],
             gpu: vec![[None; GPU_FIELDS]; l.gpus.len()],
             disk: vec![[None; DISK_FIELDS]; l.disks.len()],
@@ -1084,6 +1109,16 @@ impl Values {
 
     fn put(&mut self, slot: Slot, value: Option<f64>) {
         let value = value.filter(|v| v.is_finite());
+        // FPS-F01: a present value of the preferred source (rmsdk's Tctl) is not replaced by another source's
+        // present value of the same second, whichever series comes first.
+        if let (Field::Cpu(f), Some(_)) = (slot.field, value)
+            && let Some(held) = self.cpu_preferred.get_mut(f as usize)
+        {
+            if *held && !slot.preferred {
+                return;
+            }
+            *held |= slot.preferred;
+        }
         let i = slot.index;
         let cell = match slot.field {
             Field::LpBusy => self.lp_busy.get_mut(i),
@@ -1105,7 +1140,9 @@ impl Values {
                     (a, b) => a.or(b),
                 };
             } else {
-                *c = value;
+                // TCTL (BC-2740): a metric fed by two sources (`cpu.tctl` from rmsdk and pawnio) gets a sample of
+                // each; one without a value (a source off or skipping a cycle) never erases the other's reading.
+                *c = value.or(*c);
             }
         }
     }
@@ -1780,8 +1817,12 @@ fn processes(
                     .collect(),
                 // Joined from `gpu.proc.*` in `Mapped::with`.
                 gpu_memory: Vec::new(),
-                // DEC-99 item 4: `perfy run` tags its process tree BUILD.
-                label: r.in_run.then_some(crate::workload::Workload::Build),
+                // DEC-99 item 4: `perfy run` tags its process tree BUILD; DEC-172: RENDER for `--workload render`.
+                label: r.in_run.then_some(if r.run_render {
+                    crate::workload::Workload::Render
+                } else {
+                    crate::workload::Workload::Build
+                }),
             });
         }
     }

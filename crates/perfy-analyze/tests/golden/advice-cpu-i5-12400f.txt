@@ -2,22 +2,22 @@ Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 7 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
 
 D12 Integrated graphics memory: not applicable (Info, cost free, confidence High)
-  No integrated graphics are active: no memory is set aside for them.
+  No integrated graphics are active: no memory is set aside for them. Confidence high: the kind of each GPU is read from the graphics driver.
   Evidence:
     - inventory gpu.0.kind: discrete
 
 D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
-  The processor has one type of core: Windows has no choice of core type to make for games.
+  The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the core types are read from Windows.
   Evidence:
     - inventory cpu.pkg0.ccd0.kind: cores
 
 D5 Core placement for games: not applicable (Info, confidence High)
-  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them.
+  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
   Evidence:
     - inventory cpu.name: 12th Gen Intel(R) Core(TM) i5-12400F
 
 D14 Power limits: not applicable (Info, confidence High)
-  The power limits are read only through the optional PawnIO hardware access, which recorded none: this check does not apply.
+  The power limits are read only through the optional PawnIO hardware access, which recorded none: this check does not apply. Confidence high: Perfy's records hold no power-limit reading.
   Evidence:
     - inventory cpu.vendor: GenuineIntel
 

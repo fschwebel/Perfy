@@ -316,7 +316,7 @@ fn ranges_beyond_their_limits_are_refused() {
         workload: None,
     });
     bad_request(request(0, 10, Some(0)));
-    bad_request(request(0, 10, Some(8)));
+    bad_request(request(0, 10, Some(9)));
     let ok = ask(&db, &request(0, MAX_SESSIONS_RANGE_S, None)).expect("31 days");
     assert!(ok.sessions.is_empty() && ok.events.is_empty());
 }

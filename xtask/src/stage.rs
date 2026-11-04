@@ -181,7 +181,20 @@ struct Bundle {
     listing: String,
 }
 
+/// The reader SID: the signed-in user of this non-elevated session. An elevated session (under Administrator
+/// protection a separate system-managed account) is refused rather than printed (AGENTS.md section 6).
+fn reader_sid() -> Result<String, String> {
+    pwsh(
+        "$i = [System.Security.Principal.WindowsIdentity]::GetCurrent(); if ((New-Object System.Security.Principal.WindowsPrincipal($i)).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'elevated' }; $i.User.Value",
+    )
+    .map_err(|_| {
+        "cannot read the reader SID: run cargo xtask stage from the user's own non-elevated session".to_owned()
+    })
+}
+
 fn build(repo: &Path, step: &str, payload: &[(PathBuf, String)]) -> Result<Bundle, String> {
+    // W2S-F01: an elevated session is refused before anything is read (no payload check runs a binary, DEC-169).
+    let reader_sid = reader_sid()?;
     let step_path = format!("scripts/admin/steps/{step}.ps1");
     git(repo, &["ls-files", "--error-unmatch", &step_path])
         .map_err(|_| format!("{step_path} is not committed"))?;
@@ -238,8 +251,10 @@ fn build(repo: &Path, step: &str, payload: &[(PathBuf, String)]) -> Result<Bundl
             record_member = record.map(|r| (format!("{name}.lint.json"), r.into_bytes()));
         }
         if data.starts_with(b"MZ") {
-            // The same checks as `cargo xtask hardening`: flags, per-binary DLL list, manifest (SG1-F03).
-            let problems = crate::hardening::payload_problems(&base, &data);
+            // The same checks as `cargo xtask hardening`: flags, per-binary DLL list, manifest (SG1-F03), and for an
+            // elevated test binary the record of its hardening build at this commit and the name check of the
+            // committed source (DEC-169; nothing is run, W2S-F01, W2S-F07).
+            let problems = crate::hardening::staged_payload_problems(repo, &commit, &base, &data);
             if !problems.is_empty() {
                 return Err(format!("{base}: {}", problems.join("; ")));
             }
@@ -279,14 +294,6 @@ fn build(repo: &Path, step: &str, payload: &[(PathBuf, String)]) -> Result<Bundl
     file.write_all(&tar)
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    // The reader is the signed-in user of this non-elevated session; an elevated session (under Administrator
-    // protection a separate system-managed account) is refused rather than printed (AGENTS.md section 6).
-    let reader_sid = pwsh(
-        "$i = [System.Security.Principal.WindowsIdentity]::GetCurrent(); if ((New-Object System.Security.Principal.WindowsPrincipal($i)).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'elevated' }; $i.User.Value",
-    )
-    .map_err(|_| {
-        "cannot read the reader SID: run cargo xtask stage from the user's own non-elevated session".to_owned()
-    })?;
     Ok(Bundle {
         path,
         sha256: hex(&sha256(&tar)),

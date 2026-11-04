@@ -1,8 +1,9 @@
 //! `cargo xtask screenshots` (docs/design/ui.md §7): runs the `perfy` example `gallery` with `--readme` (release
 //! profile), which opens the real eframe glow window over the gallery's synthetic data (English, UTC, decimal point,
-//! 1600 × 1000 pixels at 1 pixel per point) and writes `<page>-<theme>.png` for Now, History, Timeline, Sessions &
-//! events, Compare, Components, Advice, Sensors & coverage and Settings through `ViewportCommand::Screenshot`. The
-//! default output is `docs/screenshots/` in dark theme, the README's images.
+//! a 1280 × 800 window at 1 pixel per point, each image cropped to its content's height) and writes
+//! `<page>-<theme>.png` for Now, History, Timeline, Sessions & events, Compare, Components, Advice, Sensors &
+//! coverage and Settings through `ViewportCommand::Screenshot`. The default output is `docs/screenshots/` in dark
+//! theme, the README's images.
 //!
 //! Review the images by eye, then run `cargo xtask leakcheck` and `cargo xtask licence` before committing them
 //! (separately from code changes).

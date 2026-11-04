@@ -4,6 +4,8 @@
 //! CRC count on an SMR disk, Wi-Fi primary; the serial in the disk entity key is a placeholder and never
 //! printed.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
 use perfy_model::identity::{EntityKey, SeriesId};
 use perfy_model::inventory::{Item, Snapshot};
@@ -197,7 +199,7 @@ fn a_soc_voltage_peak_above_the_limit_is_a_warning_and_an_implausible_sample_is_
         ],
     ));
     assert!(
-        text.contains("D2 Memory profile (EXPO) SoC voltage: alert (Warning"),
+        text.contains("D2 Memory profile SoC voltage: alert (Warning"),
         "{text}"
     );
     assert!(text.contains("peak 1.35 V"), "{text}");
@@ -240,7 +242,7 @@ fn a_soc_voltage_peak_older_than_a_day_is_information_when_the_last_day_is_withi
         ],
     ));
     assert!(
-        text.contains("D2 Memory profile (EXPO) SoC voltage: ok (Info"),
+        text.contains("D2 Memory profile SoC voltage: ok (Info"),
         "{text}"
     );
     assert!(!text.contains("SoC voltage: alert"), "{text}");
@@ -249,7 +251,7 @@ fn a_soc_voltage_peak_older_than_a_day_is_information_when_the_last_day_is_withi
     let dir = TestDir::new("collector-query-advice-soc-unknown");
     let text = advice_text(fill_soc(&dir, &[(5 * day, 1.02, ok), (4 * day, 1.38, ok)]));
     assert!(
-        text.contains("D2 Memory profile (EXPO) SoC voltage: alert (Warning"),
+        text.contains("D2 Memory profile SoC voltage: alert (Warning"),
         "{text}"
     );
 }
@@ -299,6 +301,7 @@ fn process_row(pid: u64, image: &str, private_mib: u64) -> perfy_model::process:
         gpu: None,
         session: None,
         in_run: false,
+        run_render: false,
     }
 }
 

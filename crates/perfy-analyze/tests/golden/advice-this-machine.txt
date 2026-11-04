@@ -2,7 +2,7 @@ Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 14 items, 4 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
 
 D1 BIOS update: advised (Warning, cost free, confidence Medium)
-  Update the BIOS: the BIOS is older than a release known in the facts file, and the running microcode is below the first fixed revision.
+  Update the BIOS: the BIOS is older than a release known in the facts file, and the running microcode is below the first fixed revision. Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
   Evidence:
     - inventory bios.version: 1.A50
     - inventory bios.date: 2025-02-14
@@ -22,7 +22,7 @@ D1 BIOS update: advised (Warning, cost free, confidence Medium)
     - The BitLocker state is not in the inventory: follow the BitLocker step if a volume is protected.
 
 D2 Memory profile (EXPO): advised (Info, cost free, confidence High)
-  Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (EXPO).
+  Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.
   Evidence:
     - inventory memory.0.part_number: F5-6000J3040G32GX2-FX5
     - inventory memory.0.size: 32 GiB
@@ -49,7 +49,7 @@ D2 Memory profile (EXPO): advised (Info, cost free, confidence High)
     - SoC voltage peak 1.03 V over 30 days, below the 1.30 V limit.
 
 D4 Commit pressure: advised (Warning, cost free, confidence High)
-  Commit reached 99.6 % of its limit (peak 76.3 GiB with 61.6 GiB of RAM) while at least 17.6 GiB stayed available: the commit limit, not the RAM, ran short.
+  Commit reached 99.6 % of its limit (peak 76.3 GiB with 61.6 GiB of RAM) while at least 17.6 GiB stayed available: the commit limit, not the RAM, ran short. Confidence high: the commit charge and the available memory are read from Windows every second.
   Evidence:
     - telemetry mem.commit: peak 76.3 GiB of a 76.6 GiB limit (99.6 %); 5400 s at 90 % or more, 2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z
     - telemetry mem.available: minimum 17.6 GiB of 61.6 GiB RAM; 0 s below 10 % of RAM
@@ -66,7 +66,7 @@ D4 Commit pressure: advised (Warning, cost free, confidence High)
     - No RAM purchase for commit pressure alone.
 
 D8 Machine security hygiene: advised (Warning, cost free, confidence High)
-  1 machine PATH folder is writable by non-administrators, so any user can plant DLLs that a SYSTEM or service process may load.
+  1 machine PATH folder is writable by non-administrators, so any user can plant DLLs that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.
   Evidence:
     - inventory path.entries: 5
     - inventory path.001.dir: C:\Program Files\ExampleVendor\Agent
@@ -81,14 +81,14 @@ D8 Machine security hygiene: advised (Warning, cost free, confidence High)
     - Loaded third-party drivers with a CVE history (for example MsIo64 and NTIOLib) are not in the inventory yet, and the Windows Installer policies are not checked yet.
 
 D6 SMR hard disk and SATA link: watching (Info, cost free, confidence High)
-  WDC WD60EZAZ-00SF3B0 uses shingled recording (SMR); Perfy watches it while you play and write to it, and the gaming and disk advice decide whether moving games to the NVMe drive is advised; the CRC count of WDC WD60EZAZ-00SF3B0 (746, unchanged since 2026-09-27) is historical; Perfy alerts only if it rises.
+  WDC WD60EZAZ-00SF3B0 uses shingled recording (SMR); Perfy watches it while you play and write to it, and the gaming and disk advice decide whether moving games to the NVMe drive is advised; the CRC count of WDC WD60EZAZ-00SF3B0 (746, unchanged since 2026-09-27) is historical; Perfy alerts only if it rises. Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
   Evidence:
     - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-09-27, 746 on 2026-10-04
     - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
     - fact SMR drive WD80EAAZ: rated workload < 55 TB/year (Western Digital manual, as of 2026-10-03, valid until 2027-01-01)
 
 D3 Smart Access Memory (Resizable BAR): ok (Info, cost free, confidence High)
-  Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM.
+  Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence high: the BAR size is read from the card's resources, and Windows reports which adapter is discrete.
   Evidence:
     - inventory gpu.1.device: 1002:7550
     - inventory gpu.1.kind: discrete
@@ -99,14 +99,14 @@ D3 Smart Access Memory (Resizable BAR): ok (Info, cost free, confidence High)
     - GPU 0 (1002:13C0) is not evaluated: the inventory marks it as not discrete.
 
 D7 Network link: ok (Info, cost free, confidence High)
-  The PC uses Wi-Fi, and the link was weak fewer than 3 times: no advice from the link type alone.
+  The PC uses Wi-Fi, and the link was weak fewer than 3 times: no advice from the link type alone. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
   Evidence:
     - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
     - telemetry net.wifi.rssi: median -58 dBm
     - telemetry NET episodes: 0 wifi_degraded, 0 wan_bound
 
 D9 Memory slot population: ok (Info, cost free, confidence Medium)
-  The two modules run dual channel (channels A and B) in the slots the board prefers for two modules (DIMMA2 and DIMMB2).
+  The two modules run dual channel (channels A and B) in the slots the board prefers for two modules (DIMMA2 and DIMMB2). Confidence medium: the slots and their channels are read from the firmware, and the board's slot preference from the facts file; that preference comes with a caveat (see the notes).
   Evidence:
     - inventory memory.0.locator: DIMMA2
     - inventory memory.0.bank: P0 CHANNEL A
@@ -120,7 +120,7 @@ D9 Memory slot population: ok (Info, cost free, confidence Medium)
     - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the guide's text (read 2026-10-04); the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
 
 D5 X3D configuration: ok (Info, confidence Medium)
-  The 9950X3D configuration that lets Windows park the second CCD for games is in place.
+  The 9950X3D configuration that lets Windows park the second CCD for games is in place. Confidence medium: the settings are read from Windows, and the requirements come from community guidance, not from an AMD document.
   Evidence:
     - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
     - inventory power.plan: Balanced
@@ -135,12 +135,12 @@ D5 X3D configuration: ok (Info, confidence Medium)
     - Perfy lists on this card a change to the power plan, the V-Cache service or driver, or Game Mode made in the last 7 days.
 
 D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
-  The processor has one type of core: Windows has no choice of core type to make for games.
+  The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the processor's specification gives its core types.
   Evidence:
     - fact CPU facts table: Ryzen 9 9950X3D (Zen 5): 16 cores, 32 threads, 2 CCDs, V-Cache on one, 128 MiB L3, TDP 170 W, PPT 200 W, TjMax 95 °C, integrated graphics Radeon graphics (2 compute units) (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
 
 D14 Power limits: not applicable (Info, confidence High)
-  The processor is not an Intel processor: this check reads the power limits of Intel processors.
+  The processor is not an Intel processor: this check reads the power limits of Intel processors. Confidence high: the processor's name is read from the firmware.
   Evidence:
     - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
 

@@ -9,8 +9,10 @@
 //!   (`YYYY-MM-DDTHH:MM:SSZ`); `value` uses `.` as the decimal separator and no grouping, whatever the locale
 //!   (ui.md: CSV export is invariant); `text` names the code of a `label.*` series (state, role, workload,
 //!   reason, tags joined with `+`) and is empty otherwise. Values travel as `f32` on the wire, so a tag bitset
-//!   with a bit at 2^24 or above and bits more than 24 places below it loses the low bits: such a text ends in
-//!   `+?`.
+//!   with a bit at 2^24 or above and bits more than 24 places below it loses the low bits (LE-25: every second
+//!   with a local-AI tag); for such a value the export asks the per-second Timeline of the chunk once, whose runs
+//!   name each second's tags exactly, and writes those names and the exact bitset ([`tag_names`]). The text ends in
+//!   `+?` only when that answer is missing or does not give the stored value (an older service).
 //! - Entities never carry identifiers ([`entity_text`]: a disk by model, never its serial number; a GPU by
 //!   vendor and device id; an interface by the first group of its GUID). Redaction is also on by default, as
 //!   for reports ([`super::redact`]): the entity texts pass through it; `--no-redact` skips that pass.
@@ -22,7 +24,7 @@ use super::report::parse_utc;
 use super::{endpoint, usage};
 use crate::ui::source::pipe::{Endpoint, REQUEST_TIMEOUT};
 use perfy_analyze::advice::date::utc_text;
-use perfy_analyze::label::{LabelReason, State, Tags};
+use perfy_analyze::label::{LabelReason, State, Tag, Tags};
 use perfy_analyze::mapper::{disk_model, gpu_device};
 use perfy_analyze::record::Role;
 use perfy_analyze::workload::Workload;
@@ -169,6 +171,65 @@ pub fn label_text(metric: &str, value: f64) -> Option<String> {
         }),
         _ => None,
     }
+}
+
+/// The smallest tag bitset an `f32` may not carry exactly: 2^24 (24 significant bits).
+const TAGS_EXACT_BELOW: f64 = 16_777_216.0;
+
+/// The tags of each labelled second of `[from, to)` by the service's names, keyed by the second since the UNIX
+/// epoch, from the per-second Timeline (protocol 3): its runs group consecutive seconds with the same state, limiter,
+/// workload, reason and tags, so a run's names are each of its seconds' (LE-25). `None` when the Timeline is not
+/// answered, or may not be exact: runs merged or left out over its cap. A run whose list is at the cap of names is
+/// skipped (it may be cut).
+fn tag_names(
+    ask: &mut dyn FnMut(Request) -> Result<Reply, String>,
+    from: Timestamp,
+    to: Timestamp,
+) -> Option<BTreeMap<i64, Vec<String>>> {
+    use perfy_wire::timeline::{MAX_TAGS, TimelinePer, TimelineRequest};
+    let request = TimelineRequest {
+        from,
+        to,
+        per: TimelinePer::Second,
+        workload: None,
+    };
+    let Ok(Reply::Timeline(reply)) = ask(Request::Timeline(request)) else {
+        return None;
+    };
+    if reply.runs_left_out > 0 || reply.notes.iter().any(|n| n.as_str().contains("merged")) {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    for run in reply.runs.iter().filter(|r| r.tags.len() < MAX_TAGS) {
+        let names: Vec<String> = run.tags.iter().map(|t| t.as_str().to_owned()).collect();
+        let first = run.from.micros().div_euclid(1_000_000);
+        let end = run.to.micros().div_euclid(1_000_000);
+        // A run lies within the asked range, at most a chunk of seconds.
+        for second in first..end.min(first.saturating_add(CHUNK_SECONDS)) {
+            out.insert(second, names.clone());
+        }
+    }
+    Some(out)
+}
+
+/// The exact bitset of tag `names` and its text, when every name is one this build knows and the bitset is the
+/// stored value `v` as the wire carries it (the same `f32`); `None` otherwise, so that names of another second or
+/// of a newer build never replace a value.
+fn exact_tags(names: &[String], v: f32) -> Option<(u64, String)> {
+    let mut tags = Tags::EMPTY;
+    for n in names {
+        let tag = Tag::all().iter().find(|t| t.name() == n.as_str())?;
+        tags.insert(*tag);
+    }
+    let bits = tags.bits();
+    // Both sides are the same rounding of one integer below 2^53 (u64 to f32 rounds to nearest, as the store's f64
+    // to the wire's f32 does), so equality is the test.
+    #[allow(clippy::float_cmp)]
+    let same = (bits as f32) == v;
+    same.then(|| {
+        let shown: Vec<&str> = tags.iter().map(|t| t.name()).collect();
+        (bits, shown.join("+"))
+    })
 }
 
 /// A CSV text field (storage.md §12): a cell starting with `=`, `+`, `-`, `@`, TAB, CR or LF gets a `'` prefix,
@@ -320,12 +381,26 @@ pub fn export(
             }
         }
         rows.sort_by_key(|&(second, at, _)| (second, at));
+        // LE-25: the chunk's tags by name, asked once and only for a tags value beyond the float's precision.
+        let mut names: Option<Option<BTreeMap<i64, Vec<String>>>> = None;
         for (second, at, v) in rows {
             let Some(s) = selected.get(at) else {
                 return Err("the reply names a series that was not asked for".to_owned());
             };
             let t = Timestamp::from_secs(from.micros() / 1_000_000 + i64::from(second));
-            let text = label_text(&s.metric, f64::from(v)).unwrap_or_default();
+            let mut value = value_text(v);
+            let mut text = label_text(&s.metric, f64::from(v)).unwrap_or_default();
+            if s.metric == "label.tags" && f64::from(v) >= TAGS_EXACT_BELOW {
+                let by_second = names.get_or_insert_with(|| tag_names(&mut *ask, from, to));
+                if let Some((bits, shown)) = by_second
+                    .as_ref()
+                    .and_then(|m| m.get(&t.micros().div_euclid(1_000_000)))
+                    .and_then(|n| exact_tags(n, v))
+                {
+                    value = bits.to_string();
+                    text = shown;
+                }
+            }
             writeln!(
                 out,
                 "{},{},{},{},{},{},{}",
@@ -334,7 +409,7 @@ pub fn export(
                 field(&s.entity),
                 field(&s.source),
                 field(&s.unit),
-                value_text(v),
+                value,
                 field(&text)
             )
             .map_err(io)?;
@@ -538,5 +613,133 @@ mod tests {
         assert_eq!(value_text(0.1), "0.1");
         assert_eq!(value_text(1.5e9), "1500000000");
         assert_eq!(value_text(-3.0), "-3");
+    }
+
+    /// A service with one `label.tags` series whose second 5 of the window holds `bits` (as `f32`, the wire's type);
+    /// `timeline`: whether it answers the per-second Timeline (an older service does not), naming `names` as that
+    /// second's tags.
+    fn tags_service(
+        bits: u64,
+        names: &[&str],
+        timeline: bool,
+    ) -> impl FnMut(Request) -> Result<Reply, String> {
+        use perfy_model::identity::{MetricName, SeriesDesc, SeriesKey, SeriesKind, SourceName};
+        use perfy_model::units::{Resolution, Unit};
+        use perfy_wire::timeline::{LabelState, Name, TimelineReply, TimelineRun};
+        use perfy_wire::ui::{Column, SeriesData, SeriesEnvelope};
+        let names: Vec<Name> = names.iter().filter_map(|n| Name::cut(n)).collect();
+        move |r: Request| match r {
+            Request::Catalog { .. } => Ok(Reply::Catalog(CatalogReply::Full {
+                epoch: 1,
+                series: vec![CatalogEntry {
+                    id: SeriesId(1),
+                    desc: SeriesDesc {
+                        key: SeriesKey {
+                            metric: MetricName::new("label.tags").expect("metric"),
+                            entity: EntityKey::system(),
+                            source: SourceName::new("analytics").expect("source"),
+                        },
+                        unit: Unit::Count,
+                        kind: SeriesKind::State,
+                        resolution: Resolution::new(1.0).expect("resolution"),
+                        counter_bits: None,
+                    },
+                }],
+            })),
+            Request::QuerySeries(q) => {
+                let v = bits as f32;
+                Ok(Reply::SeriesData(SeriesData {
+                    tier: Tier::Raw,
+                    series: vec![SeriesEnvelope {
+                        id: q.ids.first().copied().unwrap_or(SeriesId(1)),
+                        columns: vec![Column {
+                            index: 5,
+                            first: v,
+                            min: v,
+                            max: v,
+                            last: v,
+                        }],
+                        gaps: Vec::new(),
+                    }],
+                }))
+            }
+            Request::Timeline(t) if timeline => {
+                let at = Timestamp::from_micros(t.from.micros() + 5_000_000);
+                Ok(Reply::Timeline(Box::new(TimelineReply {
+                    from: t.from,
+                    to: t.to,
+                    per: t.per,
+                    workload: None,
+                    runs: vec![TimelineRun {
+                        from: at,
+                        to: Timestamp::from_micros(at.micros() + 1_000_000),
+                        seconds: 1,
+                        state: LabelState::Unconstrained,
+                        limiter: None,
+                        also_on: Vec::new(),
+                        workload: Some(7),
+                        confidence: None,
+                        reason: None,
+                        tags: names.clone(),
+                    }],
+                    runs_left_out: 0,
+                    episodes: Vec::new(),
+                    episodes_left_out: 0,
+                    sessions: Vec::new(),
+                    sessions_left_out: 0,
+                    events: Vec::new(),
+                    notes: Vec::new(),
+                })))
+            }
+            _ => Err("not answered".to_owned()),
+        }
+    }
+
+    /// The CSV rows of an export of `ask` over 2026-10-16T09:52:00Z to 09:53:00Z, without the header.
+    fn export_rows(ask: &mut dyn FnMut(Request) -> Result<Reply, String>) -> Vec<String> {
+        let a = parse(&args(
+            "--from 2026-10-16T09:52:00Z --to 2026-10-16T09:53:00Z --metric label.tags",
+        ))
+        .expect("valid");
+        let mut out = Vec::new();
+        export(ask, &a, None, &mut out).expect("export");
+        String::from_utf8(out)
+            .expect("UTF-8")
+            .lines()
+            .skip(1)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// LE-25: values travel as `f32` (24 significant bits), so a second with a local-AI tag (bit 31 and above) lost
+    /// its low tags and read "offload+vram_taken+?". The export takes such a second's tags from the per-second
+    /// Timeline, whose names are exact, and writes them and the exact bitset; without a Timeline answer, or with names
+    /// that do not give the stored value, it keeps the `f32` decoding and its "?".
+    #[test]
+    fn tags_above_the_float_precision_are_exported_exactly() {
+        use perfy_analyze::label::{Tag, Tags};
+        let mut tags = Tags::EMPTY;
+        for t in [Tag::BgSpinner, Tag::Offload, Tag::VramTaken] {
+            tags.insert(t);
+        }
+        let bits = tags.bits();
+        assert_ne!((bits as f32) as u64, bits, "the float loses a bit");
+        let names = ["bg_spinner", "offload", "vram_taken"];
+        let rows = export_rows(&mut tags_service(bits, &names, true));
+        assert_eq!(
+            rows,
+            [format!(
+                "2026-10-16T09:52:05Z,label.tags,sys,analytics,count,{bits},bg_spinner+offload+vram_taken"
+            )]
+        );
+        let older = export_rows(&mut tags_service(bits, &names, false));
+        assert_eq!(older.len(), 1);
+        assert!(older[0].ends_with(",offload+vram_taken+?"), "{older:?}");
+        let other = export_rows(&mut tags_service(bits, &["power"], true));
+        assert!(other[0].ends_with(",offload+vram_taken+?"), "{other:?}");
+        // A value within the float's precision is exact without asking.
+        let small = Tags::from_bits(1 << 16 | 1 << 8).bits();
+        let rows = export_rows(&mut tags_service(small, &[], false));
+        assert!(rows[0].ends_with(",bg_spinner+power"), "{rows:?}");
     }
 }

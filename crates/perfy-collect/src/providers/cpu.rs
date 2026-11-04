@@ -10,6 +10,11 @@
 //! Every PDH counter used here is a rate: the first sample after construction or resume is invalid with RESET
 //! (bug class BC-02), never zero.
 //!
+//! The `Processor Information` instances are named `A,B`; on a machine with several processor groups or NUMA nodes
+//! the pair may be (group, number in the group), (NUMA node, index in the node) or (NUMA node, number in the group),
+//! which Windows does not document (PG-07). [`InstanceMap::choose`] takes the scheme under which the baseline's
+//! names map every processor once; before, "0,64" was refused and a second node's "1,x" matched no processor.
+//!
 //! Busy comes from the raw `% Processor Time` data (idle time and timestamp, 100 ns): busy = 1 - Δidle / Δtime.
 //! Idle time is accounted at timer-tick granularity (15.6 ms) and can exceed the elapsed time on a nearly idle
 //! processor; PDH then marks the formatted item invalid (BC-23), which made idle processors SOURCE_ERROR. The
@@ -23,7 +28,7 @@ use perfy_model::identity::{EntityKey, SeriesDesc, SeriesKind};
 use perfy_model::status::ReasonCode;
 use perfy_model::units::Unit;
 use perfy_win::{cpu, pdh};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Source name of every series of this provider.
 pub const SOURCE: &str = "pdh-cpu";
@@ -477,12 +482,12 @@ pub(crate) struct GroupFacts {
 // ---------------------------------------------------------------------------------------------------------------
 // PDH instances and derivations
 
-/// A `Processor Information` instance name: `G,N` (processor group, number in the group; on machines with one
-/// group and one NUMA node the two readings of the first part agree *(unverified on multi-group machines)*),
-/// `G,_Total` or `_Total`.
+/// A `Processor Information` instance name: `A,B`, `A,_Total` or `_Total`. What `A` and `B` name depends on the
+/// machine ([`Scheme`], PG-07): Windows documents neither the (processor group, number in the group) reading nor
+/// the (NUMA node, ...) one for machines with several groups or nodes, and with one group and one node they agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Instance {
-    Lp(u16, u8),
+    Pair(u16, u32),
     GroupTotal(u16),
     Total,
     Other,
@@ -492,33 +497,156 @@ pub(crate) fn parse_instance(name: &str) -> Instance {
     if name == "_Total" {
         return Instance::Total;
     }
-    let Some((g, n)) = name.split_once(',') else {
+    let Some((a, b)) = name.split_once(',') else {
         return Instance::Other;
     };
-    let Ok(group) = g.parse::<u16>() else {
+    // Digits only: no sign, no space, no second comma.
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    if !digits(a) {
         return Instance::Other;
-    };
-    if n == "_Total" {
-        return Instance::GroupTotal(group);
     }
-    match n.parse::<u8>() {
-        Ok(number) if number < 64 && !n.starts_with('+') => Instance::Lp(group, number),
-        _ => Instance::Other,
+    let Ok(first) = a.parse::<u16>() else {
+        return Instance::Other;
+    };
+    if b == "_Total" {
+        return Instance::GroupTotal(first);
+    }
+    if !digits(b) {
+        return Instance::Other;
+    }
+    match b.parse::<u32>() {
+        Ok(second) => Instance::Pair(first, second),
+        Err(_) => Instance::Other,
+    }
+}
+
+/// How the instance pairs `A,B` name the logical processors (PG-07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scheme {
+    /// (processor group, number in the group): the reading of every machine with one group and one node.
+    Group,
+    /// (NUMA node, index of the processor among the node's processors in (group, number) order).
+    NodeIndex,
+    /// (NUMA node, number in the group).
+    NodeNumber,
+}
+
+impl Scheme {
+    /// The schemes in the order a tie is decided.
+    const ALL: [Scheme; 3] = [Scheme::Group, Scheme::NodeIndex, Scheme::NodeNumber];
+}
+
+/// The positions in the layout of the processors the instance pairs name, under one [`Scheme`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstanceMap {
+    pub scheme: Scheme,
+    map: HashMap<(u16, u32), usize>,
+}
+
+impl InstanceMap {
+    /// The pairs of `scheme` over `layout` (the NUMA nodes from `nodes`); a pair two processors would take (a scheme
+    /// that does not fit the machine) names neither.
+    fn of(scheme: Scheme, layout: &Layout, nodes: &[(u32, Vec<cpu::GroupMask>)]) -> InstanceMap {
+        let position = layout.lookup();
+        let mut pairs: Vec<((u16, u32), usize)> = Vec::new();
+        match scheme {
+            Scheme::Group => {
+                for (i, lp) in layout.lps.iter().enumerate() {
+                    pairs.push(((lp.group, u32::from(lp.number)), i));
+                }
+            }
+            Scheme::NodeIndex | Scheme::NodeNumber => {
+                for (node, masks) in nodes {
+                    let Ok(node) = u16::try_from(*node) else {
+                        continue;
+                    };
+                    for ((group, number), k) in members(masks).into_iter().zip(0u32..) {
+                        let Some(&i) = position.get(&(group, number)) else {
+                            continue;
+                        };
+                        let second = match scheme {
+                            Scheme::NodeIndex => k,
+                            _ => u32::from(number),
+                        };
+                        pairs.push(((node, second), i));
+                    }
+                }
+            }
+        }
+        let mut map: HashMap<(u16, u32), usize> = HashMap::new();
+        let mut twice: Vec<(u16, u32)> = Vec::new();
+        for (pair, i) in pairs {
+            if map.insert(pair, i).is_some_and(|j| j != i) {
+                twice.push(pair);
+            }
+        }
+        for pair in twice {
+            map.remove(&pair);
+        }
+        InstanceMap { scheme, map }
+    }
+
+    /// The (group, number) reading, for a provider that has not seen the instance names yet.
+    pub(crate) fn by_group(layout: &Layout) -> InstanceMap {
+        InstanceMap::of(Scheme::Group, layout, &[])
+    }
+
+    /// The scheme the instance `names` follow: the first of [`Scheme::ALL`] under which every pair names a distinct
+    /// processor and every processor is named; else the one under which the most pairs name distinct processors
+    /// (ties in [`Scheme::ALL`] order). A processor no pair names gets no value, as before.
+    pub(crate) fn choose<'a>(
+        names: impl IntoIterator<Item = &'a str>,
+        layout: &Layout,
+        t: &cpu::Topology,
+    ) -> InstanceMap {
+        let pairs: Vec<(u16, u32)> = names
+            .into_iter()
+            .filter_map(|n| match parse_instance(n) {
+                Instance::Pair(a, b) => Some((a, b)),
+                _ => None,
+            })
+            .collect();
+        let mut best: Option<(usize, InstanceMap)> = None;
+        for scheme in Scheme::ALL {
+            let m = InstanceMap::of(scheme, layout, &t.numa_nodes);
+            let mut seen: HashSet<usize> = HashSet::new();
+            for p in &pairs {
+                if let Some(&i) = m.map.get(p) {
+                    seen.insert(i);
+                }
+            }
+            let mapped = seen.len();
+            if mapped == pairs.len() && mapped == layout.lps.len() {
+                return m;
+            }
+            if best.as_ref().is_none_or(|(n, _)| mapped > *n) {
+                best = Some((mapped, m));
+            }
+        }
+        best.map_or_else(|| InstanceMap::by_group(layout), |(_, m)| m)
+    }
+
+    /// The position in the layout of the processor the instance `name` names, if any.
+    pub(crate) fn position(&self, name: &str) -> Option<usize> {
+        match parse_instance(name) {
+            Instance::Pair(a, b) => self.map.get(&(a, b)).copied(),
+            _ => None,
+        }
+    }
+
+    /// The processors this map names.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
     }
 }
 
 /// The values of one counter array per logical processor (layout order); `None` for an absent instance or an
 /// item whose status is not valid.
-pub(crate) fn per_lp(
-    lookup: &HashMap<(u16, u8), usize>,
-    n: usize,
-    samples: &[pdh::Sample],
-) -> Vec<Option<f64>> {
+pub(crate) fn per_lp(map: &InstanceMap, n: usize, samples: &[pdh::Sample]) -> Vec<Option<f64>> {
     let mut out = vec![None; n];
     for s in samples {
-        if let Instance::Lp(g, num) = parse_instance(&s.instance)
-            && let Some(slot) = lookup.get(&(g, num)).and_then(|&i| out.get_mut(i))
-        {
+        if let Some(slot) = map.position(&s.instance).and_then(|i| out.get_mut(i)) {
             *slot = (s.is_valid() && s.value.is_finite()).then_some(s.value);
         }
     }
@@ -530,15 +658,13 @@ pub(crate) type RawTime = (i64, i64);
 
 /// Raw readings per logical processor (layout order); `None` for an absent instance or a non-valid item.
 pub(crate) fn raw_per_lp(
-    lookup: &HashMap<(u16, u8), usize>,
+    map: &InstanceMap,
     n: usize,
     samples: &[pdh::RawSample],
 ) -> Vec<Option<RawTime>> {
     let mut out = vec![None; n];
     for s in samples {
-        if let Instance::Lp(g, num) = parse_instance(&s.instance)
-            && let Some(slot) = lookup.get(&(g, num)).and_then(|&i| out.get_mut(i))
-        {
+        if let Some(slot) = map.position(&s.instance).and_then(|i| out.get_mut(i)) {
             *slot = s.is_valid().then_some((s.first, s.second));
         }
     }
@@ -879,7 +1005,12 @@ pub struct CpuProvider {
     /// The counters of `LIMIT_COUNTERS` that could be added.
     limit_counters: [Option<pdh::CounterId>; 2],
     layout: Layout,
+    /// Position in the layout by (group, number): the CPU sets' key.
     lookup: HashMap<(u16, u8), usize>,
+    /// Position in the layout by PDH instance name (PG-07), chosen from the names of the instances.
+    instances: InstanceMap,
+    /// The topology the instance scheme is chosen against, until it is chosen from real names.
+    topology: Option<cpu::Topology>,
     series: Vec<SeriesDesc>,
     index: SeriesIndex,
     /// A collection since construction or resume exists, so the next rate values are valid.
@@ -910,17 +1041,38 @@ impl CpuProvider {
         let (series, index) = describe_layout(&layout, limit_counters.map(|c| c.is_some()))?;
         let lookup = layout.lookup();
         let previous = vec![None; layout.lps.len()];
-        Ok(CpuProvider {
+        let mut p = CpuProvider {
             query,
             counters,
             limit_counters,
+            instances: InstanceMap::by_group(&layout),
             layout,
             lookup,
+            topology: Some(topology),
             series,
             index,
             primed: false,
             previous,
-        })
+        };
+        // PG-07: the scheme of the baseline's instance names; without them, at the first collection that has them.
+        if let Some(Ok(samples)) = p.counters.get(C_TIME).map(|c| p.query.read_raw_array(*c)) {
+            p.choose_instances(&samples);
+        }
+        Ok(p)
+    }
+
+    /// Chooses the instance scheme from the names of a `% Processor Time` array, once.
+    fn choose_instances(&mut self, samples: &[pdh::RawSample]) {
+        if samples.is_empty() {
+            return;
+        }
+        if let Some(t) = self.topology.take() {
+            self.instances = InstanceMap::choose(
+                samples.iter().map(|s| s.instance.as_str()),
+                &self.layout,
+                &t,
+            );
+        }
     }
 }
 
@@ -948,7 +1100,10 @@ impl Provider for CpuProvider {
             .get(C_TIME)
             .map(|c| self.query.read_raw_array(*c))
         {
-            Some(Ok(samples)) => raw_per_lp(&self.lookup, n, &samples),
+            Some(Ok(samples)) => {
+                self.choose_instances(&samples);
+                raw_per_lp(&self.instances, n, &samples)
+            }
             _ => vec![None; n],
         };
         let previous = std::mem::replace(&mut self.previous, raw);
@@ -962,7 +1117,7 @@ impl Provider for CpuProvider {
                         .collect();
                 }
                 match self.counters.get(c).map(|id| self.query.read_array(*id)) {
-                    Some(Ok(samples)) => per_lp(&self.lookup, n, &samples),
+                    Some(Ok(samples)) => per_lp(&self.instances, n, &samples),
                     _ => vec![None; n],
                 }
             };
@@ -970,7 +1125,7 @@ impl Provider for CpuProvider {
             derive(&self.layout, &self.index, &readings, &mut slots);
             let read_limit = |c: Option<pdh::CounterId>| -> Vec<Option<f64>> {
                 match c.map(|id| self.query.read_array(id)) {
-                    Some(Ok(samples)) => per_lp(&self.lookup, n, &samples),
+                    Some(Ok(samples)) => per_lp(&self.instances, n, &samples),
                     _ => vec![None; n],
                 }
             };

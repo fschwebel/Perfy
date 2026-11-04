@@ -7,6 +7,10 @@
 #   (the repository, target, TEMP, user profiles).
 # - It writes results only under <staging>\results, readable by the reader SID.
 # - Module autoloading is off: the bootstrap imports the Microsoft modules it needs from $PSHOME.
+# - Every CIM and file-system read names its error action (-ErrorAction Stop unless a missing object is a
+#   valid answer): module functions do not see the step script's $ErrorActionPreference, so a read error would
+#   otherwise be skipped and read as nothing (SG1S-F02, N4-W2P-02, BC-2711). Every Copy-Item, Remove-Item,
+#   New-Item and New-Service names -ErrorAction Stop, so a failed write is never counted as done (W2PR-F01).
 # This file is ASCII only and runs on Windows PowerShell 5.1 and PowerShell 7.
 
 Set-StrictMode -Version 3.0
@@ -81,13 +85,13 @@ function Assert-PerfyStaging {
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root'
     if (-not (Test-PerfySid -Sid $ReaderSid)) { throw 'ReaderSid is not a local or domain account SID' }
-    $item = Get-Item -LiteralPath $Staging -Force
+    $item = Get-Item -LiteralPath $Staging -Force -ErrorAction Stop
     if (-not $item.PSIsContainer) { throw 'the staging path is not a folder' }
     if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw 'the staging folder is a reparse point' }
     if ($item.Name -cnotmatch $script:StagingPattern) { throw 'the staging folder name is not a staging name' }
     $parent = [System.IO.Path]::GetFullPath($item.Parent.FullName).TrimEnd('\')
     if ($parent -ne [System.IO.Path]::GetFullPath($Root).TrimEnd('\')) { throw 'the staging folder is not directly under ProgramData' }
-    $acl = Get-Acl -LiteralPath $item.FullName
+    $acl = Get-Acl -LiteralPath $item.FullName -ErrorAction Stop
     if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $script:AdministratorsSid) {
         throw 'the staging folder is not owned by Administrators'
     }
@@ -111,7 +115,7 @@ function Assert-PerfyBundle {
     }
     if ($expected.Count -eq 0) { throw 'STAGE.txt lists no file' }
     $seen = @{}
-    foreach ($item in (Get-ChildItem -LiteralPath $root -Recurse -Force)) {
+    foreach ($item in (Get-ChildItem -LiteralPath $root -Recurse -Force -ErrorAction Stop)) {
         if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
             throw ('reparse point in the bundle: ' + $item.Name)
         }
@@ -119,7 +123,7 @@ function Assert-PerfyBundle {
         $relative = $item.FullName.Substring($root.Length + 1).Replace('\', '/')
         if ($relative -ceq 'STAGE.txt') { continue }
         if (-not $expected.ContainsKey($relative)) { throw ('file not listed in STAGE.txt: ' + $relative) }
-        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName).Hash
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName -ErrorAction Stop).Hash
         if ($hash -cne $expected[$relative]) { throw ('SHA-256 differs from STAGE.txt: ' + $relative) }
         $seen[$relative] = $true
     }
@@ -209,9 +213,9 @@ function New-PerfyProtectedFolder {
         [System.IO.Directory]::Delete($temporary)
         throw ('the folder already exists: refusing to reuse it: ' + $Path)
     }
-    $item = Get-Item -LiteralPath $Path -Force
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
     if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw ('the new folder is a reparse point: ' + $Path) }
-    $acl = Get-Acl -LiteralPath $Path
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
     if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $owner.Value) {
         throw ('the new folder is not owned by ' + $owner.Value + ': ' + $Path)
     }
@@ -286,29 +290,43 @@ function Remove-PerfyOldStaging {
     Removes PerfyAdmin-* staging folders older than the given number of days.
     .DESCRIPTION
     Only exact staging-folder names are considered, never reparse points, and only folders owned by
-    Administrators (S-1-5-32-544) or LocalSystem (S-1-5-18).
+    Administrators (S-1-5-32-544) or LocalSystem (S-1-5-18). A folder whose owner cannot be read or that cannot
+    be removed is left and the next ones are still removed; the folders left are recorded in Result as the step
+    staging-cleanup (not ok, with the reason of each), which the entry scripts leave out of their exit code: a
+    housekeeping failure never turns a step that did its work into a failed one (W2S-F05). Without Result they
+    are written as a warning. -Root and -OwnerSid (the owners accepted) are the test seams.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [ValidateNotNullOrEmpty()][string]$Root = (Get-PerfyKnownFolder -Name ProgramData),
         [int]$Days = 7,
-        [string]$Keep = ''
+        [string]$Keep = '',
+        $Result = $null,
+        [string[]]$OwnerSid = @($script:AdministratorsSid, 'S-1-5-18')
     )
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
-    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root'
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'OwnerSid'
     $limit = [DateTime]::UtcNow.AddDays(-$Days)
+    $left = New-Object System.Collections.ArrayList
     foreach ($dir in (Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue)) {
         if ($dir.Name -cnotmatch $script:StagingPattern) { continue }
         if ($Keep -and ($dir.FullName -eq $Keep)) { continue }
         if ($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
         if ($dir.CreationTimeUtc -gt $limit) { continue }
-        # Well-known SIDs, never localized account names.
-        $owner = (Get-Acl -LiteralPath $dir.FullName).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-        if ($owner -notin @($script:AdministratorsSid, 'S-1-5-18')) { continue }
-        if ($PSCmdlet.ShouldProcess($dir.FullName, 'remove old staging folder')) {
-            Remove-Item -LiteralPath $dir.FullName -Recurse -Force
+        try {
+            # Well-known SIDs, never localized account names.
+            $folderOwner = (Get-Acl -LiteralPath $dir.FullName -ErrorAction Stop).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+            if ($folderOwner -notin $OwnerSid) { continue }
+            if ($PSCmdlet.ShouldProcess($dir.FullName, 'remove old staging folder')) {
+                Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction Stop
+            }
         }
+        catch { $null = $left.Add($dir.Name + ': ' + $_.Exception.Message) }
     }
+    if ($left.Count -eq 0) { return }
+    $detail = 'old staging folders left: ' + ($left -join '; ')
+    if ($null -ne $Result) { Add-PerfyStep -Result $Result -Name 'staging-cleanup' -Ok $false -Detail $detail }
+    else { Write-Warning $detail }
 }
 
 # --- PATH ACL fix (M0b.4, TM-16, DEC-66) -------------------------------------------------------------------
@@ -736,7 +754,7 @@ function Open-PerfyPathHold {
         foreach ($child in $children) {
             if ($child.PSIsContainer -or ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { continue }
             $stream = New-Object System.IO.FileStream($child.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-            if ((Get-Item -LiteralPath $child.FullName -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            if ((Get-Item -LiteralPath $child.FullName -Force -ErrorAction Stop).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
                 $stream.Dispose()
                 throw ('the file held below the target became a reparse point: ' + $child.FullName)
             }
@@ -1277,8 +1295,10 @@ function Invoke-PerfyPathAclRestoreHeld {
 #   (S-1-5-80 + SHA-1 of the upper-case name) and compared with the threat model value before anything else.
 # - An existing C:\ProgramData\Perfy is always moved aside (quarantine by rename, contents untouched, at most 3
 #   times); it is not taken over first, because the rename needs only FILE_DELETE_CHILD on ProgramData and
-#   taking ownership would need SeTakeOwnershipPrivilege enabled in the elevated session. An existing
-#   C:\Program Files\Perfy stops the step (Program Files is admin-only: it would be an install).
+#   taking ownership would need SeTakeOwnershipPrivilege enabled in the elevated session. The cleanup renames the
+#   item found there back once the step's own folders are removed (BC-2620: it may be the data root of an
+#   installed or uninstalled Perfy). An existing C:\Program Files\Perfy stops the step (Program Files is
+#   admin-only: it would be an install).
 # - One service per run: created, started once, deleted, so each run gets a fresh token and no binPath is
 #   ever changed in place. The service is created with New-Service (the binary path goes to CreateServiceW
 #   as one string, with no command-line quoting by PowerShell), then sc.exe sets the account, the SID type
@@ -1356,7 +1376,7 @@ function Get-PerfyFolderProblem {
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
     if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return 'reparse point' }
     if (-not $item.PSIsContainer) { return 'not a folder' }
-    $acl = Get-Acl -LiteralPath $Path
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
     $expected = New-Object System.Security.AccessControl.DirectorySecurity
     $expected.SetSecurityDescriptorSddlForm($Sddl)
     $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
@@ -1385,6 +1405,61 @@ function Move-PerfyQuarantine {
     return $target
 }
 
+function Test-PerfyNameTaken {
+    # Whether a file, folder or link of that name exists, read from the name's own attributes (a junction or a link
+    # whose target is gone still takes the name).
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][string]$Path)
+    try { $null = [System.IO.File]::GetAttributes($Path); return $true }
+    catch [System.IO.FileNotFoundException] { return $false }
+    catch [System.IO.DirectoryNotFoundException] { return $false }
+}
+
+function Restore-PerfyQuarantine {
+    <#
+    .SYNOPSIS
+    BC-2620: renames an item that Move-PerfyQuarantine moved aside back to its original path, without reading,
+    changing or following it (a rename moves a junction itself), and only while that path is free: an item at the
+    path is never replaced; the moved item then stays where it is and the call fails with both names.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Destination
+    )
+    if (Test-PerfyNameTaken -Path $Destination) { throw ($Destination + ' exists again, so ' + $Path + ' stays where it is') }
+    if (-not (Test-PerfyNameTaken -Path $Path)) { throw ('the item moved aside is gone: ' + $Path) }
+    if ($PSCmdlet.ShouldProcess($Path, 'rename back to ' + $Destination)) {
+        if ([System.IO.File]::Exists($Path)) { [System.IO.File]::Move($Path, $Destination) }
+        else { [System.IO.Directory]::Move($Path, $Destination) }
+    }
+}
+
+function Get-PerfyQuarantineRestoreAction {
+    <#
+    .SYNOPSIS
+    BC-2620: the Invoke-PerfyCleanup action that puts back the item Initialize-PerfyProbeFolder found at -Path and
+    moved aside (the first one of -Quarantined; any later one appeared while the step ran and stays moved aside). It
+    runs after the step's own folders were removed ('after' the removal of -Path) and renames the item back with
+    Restore-PerfyQuarantine; its restored field is then set from a read-back (the item at -Path again, nothing left
+    moved aside), so the leftover check that follows knows what is at -Path (Invoke-PerfyProbeFolderCleanup,
+    N4-PS-05). No action when nothing was moved aside.
+    #>
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [AllowEmptyCollection()][object[]]$Quarantined = @()
+    )
+    if (@($Quarantined).Count -eq 0) { return @() }
+    $block = {
+        param($action)
+        Restore-PerfyQuarantine -Path $action.from -Destination $action.path
+        $action.restored = (Test-PerfyNameTaken -Path $action.path) -and -not (Test-PerfyNameTaken -Path $action.from)
+    }
+    return @(@{ name = ('restore ' + $Path); after = ('remove ' + $Path); path = $Path; from = [string]@($Quarantined)[0]; restored = $false; block = $block })
+}
+
 function Initialize-PerfyProbeFolder {
     <#
     .SYNOPSIS
@@ -1396,7 +1471,8 @@ function Initialize-PerfyProbeFolder {
     -Root defaults to ProgramData. -AdminSid (owner, full control in place of Administrators) is for the
     non-elevated tests only: a standard user cannot make Administrators the owner nor act as one. Each folder
     is appended to -Created ({path, sddl}) as soon as it exists, so that a failure after the first one still
-    lets the caller remove it (SG1A-F07).
+    lets the caller remove it (SG1A-F07), and each item moved aside to -Quarantined as soon as it is moved, so
+    that the caller's cleanup puts the first one back (Get-PerfyQuarantineRestoreAction, BC-2620).
     #>
     [CmdletBinding(SupportsShouldProcess)]
     [OutputType([pscustomobject])]
@@ -1404,7 +1480,8 @@ function Initialize-PerfyProbeFolder {
         [ValidateNotNullOrEmpty()][string]$Root = (Get-PerfyKnownFolder -Name ProgramData),
         [string]$ServiceSid = $script:PerfyServiceSid,
         [string]$AdminSid = $script:AdministratorsSid,
-        [AllowEmptyCollection()][System.Collections.ArrayList]$Created = (New-Object System.Collections.ArrayList)
+        [AllowEmptyCollection()][System.Collections.ArrayList]$Created = (New-Object System.Collections.ArrayList),
+        [AllowEmptyCollection()][System.Collections.ArrayList]$Quarantined = (New-Object System.Collections.ArrayList)
     )
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'ServiceSid'
@@ -1415,11 +1492,15 @@ function Initialize-PerfyProbeFolder {
     $probe = Join-Path $perfy 'probe'
     $rootSddl = 'O:' + $AdminSid + 'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;' + $AdminSid + ')(A;;0x1200a9;;;' + $ServiceSid + ')'
     $probeSddl = 'O:' + $AdminSid + 'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;' + $AdminSid + ')(A;OICI;0x1301bf;;;' + $ServiceSid + ')'
-    $quarantined = New-Object System.Collections.ArrayList
+    # The moves of this call (a planned one under -WhatIf); -Quarantined gets the real ones only (PowerShell names are
+    # case-insensitive, so the two lists need different names).
+    $moves = New-Object System.Collections.ArrayList
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         if (-not (Test-Path -LiteralPath $perfy)) { break }
-        $null = $quarantined.Add((Move-PerfyQuarantine -Path $perfy))
+        $moved = Move-PerfyQuarantine -Path $perfy
+        $null = $moves.Add($moved)
         if ($WhatIfPreference) { break }
+        $null = $Quarantined.Add($moved)
     }
     if (-not $WhatIfPreference) {
         if (Test-Path -LiteralPath $perfy) { throw ('cannot move aside ' + $perfy + ' after 3 attempts') }
@@ -1428,7 +1509,7 @@ function Initialize-PerfyProbeFolder {
         $null = New-PerfyProtectedFolder -Path $probe -Sddl $probeSddl
         $null = $Created.Add([pscustomobject]@{ path = $probe; sddl = $probeSddl })
     }
-    return [pscustomobject]@{ root = $perfy; probe = $probe; quarantined = $quarantined.ToArray(); rootSddl = $rootSddl; probeSddl = $probeSddl }
+    return [pscustomobject]@{ root = $perfy; probe = $probe; quarantined = $moves.ToArray(); rootSddl = $rootSddl; probeSddl = $probeSddl }
 }
 
 function Remove-PerfyCreatedFolder {
@@ -1445,13 +1526,13 @@ function Remove-PerfyCreatedFolder {
     if (-not (Test-Path -LiteralPath $Path)) { return }
     $problem = Get-PerfyFolderProblem -Path $Path -Sddl $Sddl
     if ($problem) { throw ('refusing to remove ' + $Path + ': ' + $problem) }
-    foreach ($child in @(Get-ChildItem -LiteralPath $Path -Force)) {
+    foreach ($child in @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) {
         if ($child.PSIsContainer -or ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
             throw ('refusing to remove ' + $Path + ': it holds ' + $child.Name)
         }
     }
     if ($PSCmdlet.ShouldProcess($Path, 'delete its files and the folder')) {
-        foreach ($child in @(Get-ChildItem -LiteralPath $Path -Force)) { [System.IO.File]::Delete($child.FullName) }
+        foreach ($child in @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) { [System.IO.File]::Delete($child.FullName) }
         [System.IO.Directory]::Delete($Path)
     }
 }
@@ -1520,7 +1601,7 @@ function Install-PerfyProbeImage {
     $null = $Created.Add([pscustomobject]@{ path = $folder; sddl = $sddl })
     $hash = Copy-PerfyFileNew -Source $Source -Destination $image -MaxBytes 64MB
     if ($hash -cne $ExpectedSha256) { throw 'the staged probe does not have the SHA-256 listed in STAGE.txt' }
-    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $image).Hash -cne $ExpectedSha256) { throw 'the installed probe differs from the staged one' }
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $image -ErrorAction Stop).Hash -cne $ExpectedSha256) { throw 'the installed probe differs from the staged one' }
     return $record
 }
 
@@ -1643,7 +1724,7 @@ function New-PerfyProbeService {
     $commandLine = ConvertTo-PerfyCommandLine -Path $Image -Arguments $Arguments -Expanding
     if ($null -ne (Get-PerfyServiceConfig)) { throw 'a service named Perfy already exists' }
     if ($PSCmdlet.ShouldProcess($script:PerfyServiceName, 'create the probe service: ' + $Display)) {
-        $null = New-Service -Name $script:PerfyServiceName -BinaryPathName $commandLine -StartupType Manual -DisplayName 'Perfy probe (M0b.5, temporary)'
+        $null = New-Service -Name $script:PerfyServiceName -BinaryPathName $commandLine -StartupType Manual -DisplayName 'Perfy probe (M0b.5, temporary)' -ErrorAction Stop
         Invoke-PerfySc -Arguments @('config', $script:PerfyServiceName, 'obj=', $script:PerfyServiceAccount, 'type=', 'own')
         Invoke-PerfySc -Arguments @('sidtype', $script:PerfyServiceName, 'unrestricted')
         Invoke-PerfySc -Arguments @('privs', $script:PerfyServiceName, 'SeChangeNotifyPrivilege')
@@ -2352,12 +2433,43 @@ function Get-PerfyFolderCleanupAction {
 function Get-PerfyLeftFolder {
     <#
     .SYNOPSIS
-    Returns the paths of the created folders ({path, sddl}) that still exist (SG1A-F07).
+    Returns the paths of the created folders ({path, sddl}) that still exist (SG1A-F07), except those at or under a
+    path of -Restored, where Restore-PerfyQuarantine put the item found before back once the folder created there was
+    removed: what is there now is that item, not a folder of the step (Invoke-PerfyProbeFolderCleanup, N4-PS-05).
     #>
     [CmdletBinding()]
     [OutputType([string[]])]
-    param([AllowEmptyCollection()][object[]]$Created)
-    return [string[]]@($Created | Where-Object { Test-Path -LiteralPath $_.path } | ForEach-Object { $_.path })
+    param([AllowEmptyCollection()][object[]]$Created, [AllowEmptyCollection()][string[]]$Restored = @())
+    $back = @($Restored | Where-Object { -not [string]::IsNullOrEmpty($_) } | ForEach-Object { $_.TrimEnd('\') })
+    return [string[]]@($Created | Where-Object {
+            $path = [string]$_.path
+            $restoredThere = @($back | Where-Object { ($path -ieq $_) -or $path.StartsWith($_ + '\', [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+            (-not $restoredThere) -and (Test-Path -LiteralPath $path)
+        } | ForEach-Object { $_.path })
+}
+
+function Invoke-PerfyProbeFolderCleanup {
+    <#
+    .SYNOPSIS
+    The end of the probe-service, rm-probe and wksta-system parts (SG1A-F07, BC-2620): runs -Before (the part's own
+    cleanup actions), then removes the folders the part created (-Created, deepest first) and puts back the item it
+    moved aside from -Path (-Quarantined, Get-PerfyQuarantineRestoreAction). Returns {cleanup, left}: one line per
+    action (Invoke-PerfyCleanup) and the created folders still there, judged after the restore: a folder at or under
+    -Path where the item found before was put back is not counted, since the restore ran only once the removal of the
+    folder created there passed and found the name free (Get-PerfyLeftFolder -Restored, N4-PS-05).
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [AllowEmptyCollection()][object[]]$Before = @(),
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Created,
+        [Parameter(Mandatory)][string]$Path,
+        [AllowEmptyCollection()][object[]]$Quarantined = @()
+    )
+    $restore = @(Get-PerfyQuarantineRestoreAction -Path $Path -Quarantined $Quarantined)
+    $lines = @(Invoke-PerfyCleanup -Action (@($Before) + @(Get-PerfyFolderCleanupAction -Created $Created) + $restore))
+    $restored = [string[]]@($restore | Where-Object { $_.restored } | ForEach-Object { [string]$_.path })
+    return [pscustomobject]@{ cleanup = [string[]]$lines; left = [string[]]@(Get-PerfyLeftFolder -Created $Created -Restored $restored) }
 }
 
 function Invoke-PerfyCleanup {
@@ -2401,8 +2513,9 @@ function Invoke-PerfyProbeServiceStep {
     The probe-service part of the M0b.5 batch (SG1-07 to SG1-09): installs the staged probe under Program
     Files, creates the probe folder, runs the probe as NT SERVICE\Perfy in three group states (none, +558,
     +559) and once from a SYSTEM task with --drop-privileges, copies each result JSON into results\, and
-    removes the memberships, the service, the image and the folders; then asserts that no member with the
-    service SID remains and that the service is gone. Adds its steps and a probe record to the result.
+    removes the memberships, the service, the image and the folders, and puts back the folder it moved aside
+    (BC-2620); then asserts that no member with the service SID remains and that the service is gone. Adds its
+    steps and a probe record to the result.
     An exception, or a SYSTEM task that did not end cleanly, stops the batch (stopBatch, SG1S-F02).
     .DESCRIPTION
     -ProgramData and -ProgramFiles are for the non-elevated -WhatIf tests only.
@@ -2432,11 +2545,13 @@ function Invoke-PerfyProbeServiceStep {
         if ($membership.member) { throw ('the service SID is already a member of ' + $groupSid + ', or that cannot be read: ' + $membership.detail) }
     }
     if ($null -ne (Get-PerfyServiceConfig)) { throw 'a service named Perfy already exists' }
-    # Every folder is recorded as soon as it exists and removed in finally, whatever failed (SG1A-F07).
+    # Every folder is recorded as soon as it exists and removed in finally, whatever failed (SG1A-F07); the folder found
+    # at the root is recorded as soon as it is moved aside and put back in finally (BC-2620).
     $created = New-Object System.Collections.ArrayList
+    $quarantined = New-Object System.Collections.ArrayList
+    $record.quarantined = $quarantined
     try {
-        $folders = Initialize-PerfyProbeFolder -Root $ProgramData -Created $created
-        $record.quarantined = $folders.quarantined
+        $folders = Initialize-PerfyProbeFolder -Root $ProgramData -Created $created -Quarantined $quarantined
         Add-PerfyStep -Result $Result -Name 'probe-folder' -Ok $true -Detail ($folders.probe + '; moved aside: ' + ($folders.quarantined -join ', '))
         $image = Install-PerfyProbeImage -Source $source -ExpectedSha256 $sha -ProgramFiles $ProgramFiles -Created $created
         Add-PerfyStep -Result $Result -Name 'probe-image' -Ok $true -Detail $image.image
@@ -2492,8 +2607,10 @@ function Invoke-PerfyProbeServiceStep {
                 }
             },
             @{ name = 'service'; after = 'memberships'; block = { Remove-PerfyProbeService } }
-        ) + @(Get-PerfyFolderCleanupAction -Created $created.ToArray())
-        $record.cleanup = @(Invoke-PerfyCleanup -Action $actions)
+        )
+        # The folders and the folder found at the root go back last, and the leftovers are judged after that (N4-PS-05).
+        $end = Invoke-PerfyProbeFolderCleanup -Before $actions -Created $created.ToArray() -Path (Join-Path $ProgramData 'Perfy') -Quarantined $quarantined.ToArray()
+        $record.cleanup = @($end.cleanup)
         # The final assertions are recorded on the failure paths too (SG1A-F07).
         $left = @()
         foreach ($g in $script:PerformanceMonitorUsersSid, $script:PerformanceLogUsersSid) {
@@ -2501,7 +2618,7 @@ function Invoke-PerfyProbeServiceStep {
             if ($membership.member) { $left += ($g + ' (' + $membership.detail + ')') }
         }
         $failedCleanup = @($record.cleanup | Where-Object { -not $_.EndsWith(': ok') })
-        $leftFolders = @(Get-PerfyLeftFolder -Created $created.ToArray())
+        $leftFolders = @($end.left)
         Add-PerfyStep -Result $Result -Name 'cleanup' -Ok ($failedCleanup.Count -eq 0) -Detail ($record.cleanup -join '; ')
         Add-PerfyStep -Result $Result -Name 'no-service-sid-member' -Ok ($left.Count -eq 0) -Detail ($left -join ', ')
         Add-PerfyStep -Result $Result -Name 'service-removed' -Ok ($null -eq (Get-PerfyServiceConfig))
@@ -2650,8 +2767,8 @@ function Invoke-PerfyRmProbeStep {
     .SYNOPSIS
     The rm_probe part of the M0b.5 batch: creates the probe folder, runs the staged rm_probe.exe once as
     SYSTEM from a one-shot task (it removes its privileges, checks the pinned driver, snapshots the services,
-    runs its helpers in a job and reports side effects), copies its result files into results\ and removes
-    the folder. Adds its steps and an rmProbe record to the result.
+    runs its helpers in a job and reports side effects), copies its result files into results\, removes the
+    folder and puts back the one it moved aside (BC-2620). Adds its steps and an rmProbe record to the result.
     .DESCRIPTION
     rm_probe exit codes: 0 ok (a diagnostic variant succeeded), 4 DriverNotRunning (DD1: the SDK was not
     loaded), 5 unexpected side effect (Disabled{UnexpectedSideEffect}), 6 no diagnostic variant succeeded.
@@ -2678,11 +2795,12 @@ function Invoke-PerfyRmProbeStep {
     $problems = @(Test-PerfyRmProbeVariant -Variant $Variant)
     if ($problems.Count -gt 0) { throw ('the rm_probe variants are not usable: ' + ($problems -join '; ')) }
     $exe = Join-Path $Staging 'bundle\payload\rm_probe.exe'
-    $record = [ordered]@{ task = $null; variants = @($Variant); copied = New-Object System.Collections.ArrayList; cleanup = @() }
+    $quarantined = New-Object System.Collections.ArrayList
+    $record = [ordered]@{ task = $null; variants = @($Variant); copied = New-Object System.Collections.ArrayList; quarantined = $quarantined; cleanup = @() }
     $Result['rmProbe'] = $record
     $created = New-Object System.Collections.ArrayList
     try {
-        $folders = Initialize-PerfyProbeFolder -Root $ProgramData -Created $created
+        $folders = Initialize-PerfyProbeFolder -Root $ProgramData -Created $created -Quarantined $quarantined
         Add-PerfyStep -Result $Result -Name 'rm-probe-folder' -Ok $true -Detail ($folders.probe + '; moved aside: ' + ($folders.quarantined -join ', '))
         $arguments = Get-PerfyRmProbeArgument -Pins $Pins -OutDir $folders.probe -IdleSeconds $IdleSeconds -LoadSeconds $LoadSeconds -Variant $Variant
         # rm_probe waits at most (its seconds + 60) for each helper.
@@ -2705,9 +2823,11 @@ function Invoke-PerfyRmProbeStep {
         Add-PerfyStep -Result $Result -Name 'rm-probe' -Ok ((Test-PerfyStagedTaskRecord -Record $task) -or [bool]$WhatIfPreference) -Detail ($text + '; ' + ($task | ConvertTo-Json -Compress))
     }
     finally {
-        # Recorded on the failure paths too (SG1A-F07).
-        $record.cleanup = @(Invoke-PerfyCleanup -Action @(Get-PerfyFolderCleanupAction -Created $created.ToArray()))
-        $leftFolders = @(Get-PerfyLeftFolder -Created $created.ToArray())
+        # Recorded on the failure paths too (SG1A-F07); the folder found at the root goes back (BC-2620), and the
+        # leftovers are judged after that (N4-PS-05).
+        $end = Invoke-PerfyProbeFolderCleanup -Created $created.ToArray() -Path (Join-Path $ProgramData 'Perfy') -Quarantined $quarantined.ToArray()
+        $record.cleanup = @($end.cleanup)
+        $leftFolders = @($end.left)
         Add-PerfyStep -Result $Result -Name 'rm-probe-cleanup' -Ok ((@($record.cleanup | Where-Object { -not $_.EndsWith(': ok') }).Count -eq 0) -and ($leftFolders.Count -eq 0)) -Detail (($record.cleanup -join '; ') + '; left: ' + ($leftFolders -join ', '))
     }
 }
@@ -2737,9 +2857,10 @@ function Invoke-PerfyBatchPart {
     .SYNOPSIS
     Runs the parts of a batch in order ({name; block}). An exception of a part is recorded as a failed
     <name>-exception step and the next part runs, unless the part set $Result['stopBatch']: an unexpected
-    side effect of rm_probe (SG1A-F03), a SYSTEM task that did not end cleanly, or an exception in a part
-    that starts tasks (the probe-service and rm-probe steps, SG1S-F02) stops the batch: the remaining parts
-    are skipped and recorded as one failed batch-stopped step.
+    side effect of rm_probe (SG1A-F03), a SYSTEM task that did not end cleanly, a failed elevated test
+    (M0b5B-F01), or an exception in a part that starts tasks or elevated programs (every Invoke-Perfy*Step a step
+    script runs as a part: probe-service, rm-probe and wksta, SG1S-F02; elevated-tests, N4-W2P-05) stops the
+    batch: the remaining parts are skipped and recorded as one failed batch-stopped step.
     #>
     [CmdletBinding()]
     param(
@@ -2816,8 +2937,8 @@ function Invoke-PerfyWkstaSystemStep {
     .SYNOPSIS
     The SYSTEM part of batch 3 (M0b.5c): creates the probe folder, runs the staged rm_probe.exe once as SYSTEM
     from a one-shot task with --wksta-diag (the configurations, then with -Sweep one helper per privilege of the
-    task's token), copies wksta-system.json into results\ and removes the folder. Adds its steps and a
-    wkstaSystem record to the result.
+    task's token), copies wksta-system.json into results\, removes the folder and puts back the one it moved
+    aside (BC-2620). Adds its steps and a wkstaSystem record to the result.
     .DESCRIPTION
     rm_probe --wksta-diag exits 0 once its result is written, whatever the calls returned. A task that did not
     end cleanly and any exception stop the batch (stopBatch, SG1S-F02). -ProgramData is for the non-elevated
@@ -2838,11 +2959,12 @@ function Invoke-PerfyWkstaSystemStep {
     $problems = @(Test-PerfyWkstaConfig -Config $Config -Part System)
     if ($problems.Count -gt 0) { throw ('the wksta configurations are not usable: ' + ($problems -join '; ')) }
     $exe = Join-Path $Staging 'bundle\payload\rm_probe.exe'
-    $record = [ordered]@{ task = $null; configs = @($Config); sweep = [bool]$Sweep; copied = New-Object System.Collections.ArrayList; cleanup = @() }
+    $quarantined = New-Object System.Collections.ArrayList
+    $record = [ordered]@{ task = $null; configs = @($Config); sweep = [bool]$Sweep; copied = New-Object System.Collections.ArrayList; quarantined = $quarantined; cleanup = @() }
     $Result['wkstaSystem'] = $record
     $created = New-Object System.Collections.ArrayList
     try {
-        $folders = Initialize-PerfyProbeFolder -Root $ProgramData -Created $created
+        $folders = Initialize-PerfyProbeFolder -Root $ProgramData -Created $created -Quarantined $quarantined
         Add-PerfyStep -Result $Result -Name 'wksta-system-folder' -Ok $true -Detail ($folders.probe + '; moved aside: ' + ($folders.quarantined -join ', '))
         $out = Join-Path $folders.probe 'wksta-system.json'
         $arguments = Get-PerfyWkstaDiagArgument -OutFile $out -Config $Config -Part System -Sweep:$Sweep
@@ -2859,9 +2981,11 @@ function Invoke-PerfyWkstaSystemStep {
         Add-PerfyStep -Result $Result -Name 'wksta-system' -Ok $ok -Detail ('exit code ' + $task.exitCode + '; ' + ($task | ConvertTo-Json -Compress))
     }
     finally {
-        # Recorded on the failure paths too (SG1A-F07).
-        $record.cleanup = @(Invoke-PerfyCleanup -Action @(Get-PerfyFolderCleanupAction -Created $created.ToArray()))
-        $leftFolders = @(Get-PerfyLeftFolder -Created $created.ToArray())
+        # Recorded on the failure paths too (SG1A-F07); the folder found at the root goes back (BC-2620), and the
+        # leftovers are judged after that (N4-PS-05).
+        $end = Invoke-PerfyProbeFolderCleanup -Created $created.ToArray() -Path (Join-Path $ProgramData 'Perfy') -Quarantined $quarantined.ToArray()
+        $record.cleanup = @($end.cleanup)
+        $leftFolders = @($end.left)
         Add-PerfyStep -Result $Result -Name 'wksta-system-cleanup' -Ok ((@($record.cleanup | Where-Object { -not $_.EndsWith(': ok') }).Count -eq 0) -and ($leftFolders.Count -eq 0)) -Detail (($record.cleanup -join '; ') + '; left: ' + ($leftFolders -join ', '))
     }
 }
@@ -2964,21 +3088,17 @@ function Get-PerfyLibtestName {
 function Select-PerfyElevatedTestName {
     <#
     .SYNOPSIS
-    The tests the staged runner runs: every listed test except the user_* tests, which are written for a
-    non-elevated session (they exercise test hooks that refuse to run elevated; M0b5B-F02), and the
-    pawnio_* tests, which start the staged broker's PawnIO helper on real hardware and belong to the
-    PawnIO batch after its gate (N3B-F01). -IncludePawnio keeps the pawnio_* tests; no step passes it
-    today, so no elevated-test batch runs them.
+    The tests the staged runner runs: the v9_* tests only, chosen by an allow-list of the name's last
+    segment, case-sensitive (N3F-F03). The user_* tests are written for a non-elevated session (they
+    exercise test hooks that refuse to run elevated; M0b5B-F02), the pawnio_* tests start the staged
+    broker's PawnIO helper on real hardware and belong to the PawnIO batch after its gate (N3B-F01), and a
+    test with any other prefix is not run either. A batch that needs other tests selects them with a
+    function of its own, after its gate; no step does today.
     #>
     [CmdletBinding()]
     [OutputType([string[]])]
-    param(
-        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Name,
-        [switch]$IncludePawnio
-    )
-    $skip = '(\A|::)(user|pawnio)_'
-    if ($IncludePawnio) { $skip = '(\A|::)user_' }
-    return [string[]]@($Name | Where-Object { $_ -cnotmatch $skip })
+    param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Name)
+    return [string[]]@($Name | Where-Object { $_ -cmatch '(\A|::)v9_[A-Za-z0-9_]*\z' })
 }
 
 function Stop-PerfyProcessTree {
@@ -3114,13 +3234,82 @@ function Get-PerfyElevatedTestEnvironment {
     }
 }
 
+# N4-DSR-B-01 (BC-1190): the file names the elevated-test step refuses in its payload whatever its calling step names:
+# the broker and the M0b SDK probe, which a v9_ test could start as SYSTEM (compared without case).
+$script:ElevatedTestRefusedName = @('perfy-broker.exe', 'rm_probe.exe')
+# The first bytes of a compound file: an MSI package, which installs the broker and starts its service.
+$script:CompoundFileSignature = 'D0-CF-11-E0-A1-B1-1A-E1'
+
+function Assert-PerfyElevatedTestPayload {
+    <#
+    .SYNOPSIS
+    N4-DSR-B-01 (BC-1190): throws, before any test is listed or run, unless every file of the payload folder is a test
+    binary (perfy_elevated_tests-<hash>.exe, directly in the folder) or a file the calling step names in -OtherFile
+    (its path under the payload as STAGE.txt lists it, '/' between folders); and whatever -OtherFile names, when the
+    payload holds perfy-broker.exe or rm_probe.exe (in any folder), a PawnIO module (a .bin file, a folder named
+    pawnio, or a file with the SHA-256 of a pinned module), an MSI package (a .msi file, or a file that starts with
+    the compound-file signature), a reparse point, or a name that Windows would change (a trailing dot or space).
+    Names compare without case, as Windows opens them; folders are walked one level at a time and a reparse point is
+    never followed. A folder it cannot list or a file it cannot hash or read stops it with that error, whatever the
+    caller's error preference (N4-W2P-02). A v9_ test can then start as SYSTEM no executable its step did not name,
+    and never the broker or the SDK probe: a batch that needs them runs the elevated tests from a bundle of their own
+    first. -PinnedSha256 is the test seam (default: the PawnIO module pins).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Payload,
+        [AllowEmptyCollection()][string[]]$OtherFile = @(),
+        [AllowEmptyCollection()][string[]]$PinnedSha256 = @($script:PerfyPawnioModules.Values)
+    )
+    # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'PinnedSha256'
+    $named = @{}
+    foreach ($n in $OtherFile) {
+        if ($n -cnotmatch '\A[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\z') { throw ('the step names a payload file in another form than STAGE.txt: ' + $n) }
+        $named[$n.ToLowerInvariant()] = $true
+    }
+    $pinned = @{}
+    foreach ($h in $PinnedSha256) { $pinned[([string]$h).ToUpperInvariant()] = $true }
+    $refuse = 'the elevated tests refuse a payload that holds '
+    $root = [System.IO.Path]::GetFullPath($Payload).TrimEnd('\')
+    if ((Get-Item -LiteralPath $root -Force -ErrorAction Stop).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw ($refuse + 'a reparse point: the payload folder') }
+    $folders = New-Object System.Collections.Stack
+    $folders.Push($root)
+    while ($folders.Count -gt 0) {
+        foreach ($item in @(Get-ChildItem -LiteralPath ([string]$folders.Pop()) -Force -ErrorAction Stop)) {
+            $relative = $item.FullName.Substring($root.Length + 1).Replace('\', '/')
+            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw ($refuse + 'a reparse point: ' + $relative) }
+            if ($item.Name -cne $item.Name.TrimEnd('. ')) { throw ($refuse + 'a name with a trailing dot or space: ' + $relative) }
+            if ($item.PSIsContainer) {
+                if ($item.Name -ieq 'pawnio') { throw ($refuse + 'a PawnIO module folder: ' + $relative) }
+                $folders.Push($item.FullName)
+                continue
+            }
+            if ($script:ElevatedTestRefusedName -icontains $item.Name) { throw ($refuse + $item.Name + ', which a v9_ test could start as SYSTEM: ' + $relative) }
+            if ($item.Extension -ieq '.bin') { throw ($refuse + 'a PawnIO module: ' + $relative) }
+            if ($item.Extension -ieq '.msi') { throw ($refuse + 'an MSI package: ' + $relative) }
+            if ($pinned.ContainsKey((Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName -ErrorAction Stop).Hash)) { throw ($refuse + 'a PawnIO module under another name: ' + $relative) }
+            $head = New-Object byte[] 8
+            $stream = [System.IO.File]::OpenRead($item.FullName)
+            try { $read = $stream.Read($head, 0, 8) } finally { $stream.Dispose() }
+            if (($read -eq 8) -and ([System.BitConverter]::ToString($head) -ceq $script:CompoundFileSignature)) { throw ($refuse + 'an MSI package under another name: ' + $relative) }
+            $isTest = ($relative -cnotmatch '/') -and ($item.Name -cmatch $script:ElevatedTestPattern)
+            if ($isTest -or $named.ContainsKey($relative.ToLowerInvariant())) { continue }
+            throw ($refuse + 'a file its step does not name: ' + $relative)
+        }
+    }
+}
+
 function Invoke-PerfyElevatedTestStep {
     <#
     .SYNOPSIS
-    Runs every test of every staged perfy_elevated_tests-<hash>.exe with libtest --exact, one at a time, and
-    writes each test's output into results\ (CreateNew). The tests get the environment of
-    Get-PerfyElevatedTestEnvironment, TEMP/TMP in <staging>\tmp (created protected). Adds its steps and an
-    elevatedTests record to the result. -WhatIf runs nothing.
+    Runs the v9_* tests (Select-PerfyElevatedTestName) of every staged perfy_elevated_tests-<hash>.exe with
+    libtest --exact, one at a time, and writes each test's output into results\ (CreateNew). The tests get the
+    environment of Get-PerfyElevatedTestEnvironment, TEMP/TMP in <staging>\tmp (created protected). Adds its steps
+    and an elevatedTests record to the result. -WhatIf runs nothing. First, also with -WhatIf, the payload must
+    hold only the test binaries and the files the calling step names in -OtherFile, and never the broker, the SDK
+    probe, a PawnIO module or an MSI package (Assert-PerfyElevatedTestPayload, N4-DSR-B-01). An exception, a refused
+    payload included, stops the batch (stopBatch, N4-W2P-05), as a failed test does (M0b5B-F01).
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -3128,11 +3317,16 @@ function Invoke-PerfyElevatedTestStep {
         [Parameter(Mandatory)][string]$Staging,
         [Parameter(Mandatory)][string]$ReaderSid,
         [Parameter(Mandatory)][string]$ResultFolder,
+        [AllowEmptyCollection()][string[]]$OtherFile = @(),
         [ValidateRange(10, 3600)][int]$TimeoutSeconds = 600
     )
+    # This part runs programs elevated, as the other batch parts do: an exception in it stops the batch, then
+    # propagates, so no later part (m0b5b runs rm_probe next) runs as SYSTEM after tests that did not run (BC-146).
+    trap { Add-PerfyBatchStop -Result $Result -Reason ('elevated-tests failed: ' + $_.Exception.Message); break }
     if (-not (Test-PerfySid -Sid $ReaderSid)) { throw 'ReaderSid is not a local or domain account SID' }
     $payload = Join-Path $Staging 'bundle\payload'
-    $exes = @(Get-ChildItem -LiteralPath $payload -File -Force | Where-Object { $_.Name -cmatch $script:ElevatedTestPattern } | Sort-Object -Property Name)
+    Assert-PerfyElevatedTestPayload -Payload $payload -OtherFile $OtherFile
+    $exes = @(Get-ChildItem -LiteralPath $payload -File -Force -ErrorAction Stop | Where-Object { $_.Name -cmatch $script:ElevatedTestPattern } | Sort-Object -Property Name)
     if ($exes.Count -eq 0) { throw 'the bundle carries no perfy_elevated_tests-<hash>.exe' }
     $record = [ordered]@{ tests = New-Object System.Collections.ArrayList; tmp = '' }
     $Result['elevatedTests'] = $record
@@ -3165,7 +3359,7 @@ function Invoke-PerfyElevatedTestStep {
             $null = $record.tests.Add([ordered]@{ binary = $exe.Name; test = $name; exitCode = $run.exitCode; timedOut = $run.timedOut; output = [System.IO.Path]::GetFileName($outFile) })
         }
     }
-    $left = @(Get-ChildItem -LiteralPath $tmp -Force)
+    $left = @(Get-ChildItem -LiteralPath $tmp -Force -ErrorAction Stop)
     Add-PerfyStep -Result $Result -Name 'elevated-tests' -Ok ($failed -eq 0) -Detail ([string]$record.tests.Count + ' tests run, ' + $failed + ' failed')
     # M0b5B-F01: a failed elevated test (staging protections, planted DLL, swapped payload) stops the batch, so no
     # later part runs as SYSTEM from a staging folder whose protections did not hold.
@@ -3655,7 +3849,7 @@ function Get-PerfyStagedPackage {
     $recordPath = $package + '.lint.json'
     if (-not (Test-Path -LiteralPath $recordPath -PathType Leaf)) { throw 'the bundle carries no lint record for the package' }
     $record = Read-PerfyLintRecord -Path $recordPath
-    $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $package).Hash
+    $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $package -ErrorAction Stop).Hash
     foreach ($check in @(
             @('sha256', $sha), @('lint', 'ok'), @('tree', 'clean'), @('package', $msis[0].Name))) {
         if (-not $record.Contains($check[0]) -or ($record[$check[0]] -ne $check[1])) {
@@ -3725,7 +3919,7 @@ function Get-PerfyFileProblem {
     $null = $queue.Add([pscustomobject]@{ path = $Folder; prefix = '' })
     for ($q = 0; $q -lt $queue.Count; $q++) {
         $prefix = $queue[$q].prefix
-        foreach ($item in (Get-ChildItem -LiteralPath $queue[$q].path -Force)) {
+        foreach ($item in (Get-ChildItem -LiteralPath $queue[$q].path -Force -ErrorAction Stop)) {
             $name = $prefix + $item.Name
             if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { $null = $out.Add('reparse point ' + $name); continue }
             if ($item.PSIsContainer -and ($prefix -eq '') -and $subfolders.ContainsKey($item.Name)) {
@@ -3734,7 +3928,7 @@ function Get-PerfyFileProblem {
             }
             if ($item.PSIsContainer -or -not $Expected.Contains($name)) { $null = $out.Add('unexpected ' + $name); continue }
             $seen[$name] = $true
-            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName).Hash
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName -ErrorAction Stop).Hash
             if ($hash -ne $Expected[$name]) { $null = $out.Add($name + ' has SHA-256 ' + $hash + ', the audited build ' + $Expected[$name]) }
         }
     }
@@ -3823,7 +4017,7 @@ function Get-PerfyDataTreeProblem {
         if ($null -eq $item) { $null = $out.Add('missing ' + $path); continue }
         if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { $null = $out.Add('reparse point ' + $path); continue }
         if ($item.PSIsContainer -ne ($entry[1] -cne 'Config')) { $null = $out.Add('wrong kind of object ' + $path); continue }
-        $acl = Get-Acl -LiteralPath $path
+        $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
         $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
         if ($Owners -notcontains $owner) { $null = $out.Add($path + ' is owned by ' + $owner) }
         $want = ConvertTo-PerfyCanonicalDacl -Sddl (Get-PerfyDataTreeDacl -Entry $entry[1] -Admins $Admins -Service $Service)
@@ -4136,8 +4330,10 @@ function Get-PerfyInstalledStateProblem {
     Perfy service (PerfyBroker only with Broker), 558 always, 559 with FrameTiming only, 544 never, ReaderSid the
     reader, no Setup subkey, the key's protected DACL, the Run value, the event source, one product. With Broker:
     RmsdkDir the pinned SDK folder, PawnioDir exactly -PawnioDir ('' = absent; M9.14), no RmsdkDisabled and no
-    PawnioDisabled. Without Broker: no PerfyBroker event source, and RmsdkDir and PawnioDir absent (SG5-F14;
-    RmsdkDisabled and PawnioDisabled, an administrator's record of a side effect, may stay).
+    PawnioDisabled, except a mark named in -PriorMarks (set before the step: a recorded prior state with its own
+    step prior-<mark>, Add-PerfyPriorMarkStep, not a side effect of this step; UPGRADE-PRIOR-OFF, BC-2860). Without
+    Broker: no PerfyBroker event source, and RmsdkDir and PawnioDir absent (SG5-F14; RmsdkDisabled and
+    PawnioDisabled, an administrator's record of a side effect, may stay).
     #>
     [CmdletBinding()]
     [OutputType([string[]])]
@@ -4145,7 +4341,8 @@ function Get-PerfyInstalledStateProblem {
         [Parameter(Mandatory)][System.Collections.IDictionary]$State,
         [Parameter(Mandatory)][string]$ReaderSid,
         [string[]]$Features = @(),
-        [string]$PawnioDir = ''
+        [string]$PawnioDir = '',
+        [AllowEmptyCollection()][string[]]$PriorMarks = @()
     )
     $out = New-Object System.Collections.ArrayList
     $services = @('Perfy')
@@ -4178,14 +4375,14 @@ function Get-PerfyInstalledStateProblem {
         if ($null -ne $key) {
             if ($key.rmsdkDir -cne $script:PerfyRmsdkDir) { $null = $out.Add('RmsdkDir is ' + $key.rmsdkDir + ', not ' + $script:PerfyRmsdkDir) }
             # SG3b-07: an SDK side effect makes the broker write RmsdkDisabled.
-            if (@($key.values) -ccontains 'RmsdkDisabled') { $null = $out.Add('RmsdkDisabled is set: the broker disabled the SDK after a side effect') }
+            if ((@($key.values) -ccontains 'RmsdkDisabled') -and (@($PriorMarks) -cnotcontains 'RmsdkDisabled')) { $null = $out.Add('RmsdkDisabled is set: the broker disabled the SDK after a side effect') }
             $pawnio = if ($key.Contains('pawnioDir')) { [string]$key.pawnioDir } else { '' }
             if ($pawnio -cne $PawnioDir) {
                 $have = if ($pawnio -eq '') { 'absent' } else { $pawnio }
                 $want = if ($PawnioDir -eq '') { 'absent' } else { $PawnioDir }
                 $null = $out.Add('PawnioDir is ' + $have + ', not ' + $want)
             }
-            if (@($key.values) -ccontains 'PawnioDisabled') { $null = $out.Add('PawnioDisabled is set: the broker disabled PawnIO after a side effect') }
+            if ((@($key.values) -ccontains 'PawnioDisabled') -and (@($PriorMarks) -cnotcontains 'PawnioDisabled')) { $null = $out.Add('PawnioDisabled is set: the broker disabled PawnIO after a side effect') }
         }
     }
     else {
@@ -4724,14 +4921,46 @@ function Get-PerfyBrokerHelperId {
     return [int[]]@(Get-CimInstance -ClassName Win32_Process -Filter $filter -ErrorAction Stop | ForEach-Object { [int]$_.ProcessId })
 }
 
+function Get-PerfyHelperExpectation {
+    <#
+    .SYNOPSIS
+    R25-F01: the helper roles whose process must be found and judged after an upgrade, each with the reason it is
+    expected (an ordered role -> reason map, for the failure text of Invoke-PerfyHelperMitigationCheck): 'Helper' when
+    the broker events show a verified rmsdk start whose newest state is still Running, 'PawnioHelper' likewise for the
+    pawnio source (Get-PerfyRmsdkEvidence records). R25b-F01: 'PawnioHelper' also when -PawnioConfigured (PawnioDir is
+    set after the upgrade) and -PawnioDriver (Get-PerfyDriverState) runs, whatever the events say, so a PawnIO helper
+    whose event is not read yet, or hidden by a newer forged state event (TM-67), is still waited for and judged;
+    UPGRADE-PRIOR-OFF (BC-2861): not when -PawnioDisabled (PawnioDisabled is set in the admin-only key after the
+    upgrade, read from the registry, never from an event), since the broker then starts no PawnIO helper by design.
+    A verified Running start in the events is expected whatever the mark says. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Collections.Specialized.OrderedDictionary])]
+    param(
+        [AllowNull()][System.Collections.IDictionary]$Rmsdk,
+        [AllowNull()][System.Collections.IDictionary]$Pawnio,
+        [switch]$PawnioConfigured,
+        [AllowNull()][System.Collections.IDictionary]$PawnioDriver = $null,
+        [switch]$PawnioDisabled
+    )
+    $out = [ordered]@{}
+    foreach ($pair in @(@($Rmsdk, 'rmsdk', 'Helper'), @($Pawnio, 'pawnio', 'PawnioHelper'))) {
+        $e = $pair[0]
+        if (($null -ne $e) -and [bool]$e['running'] -and ([string]$e['state']).StartsWith($pair[1] + ': Running', [System.StringComparison]::Ordinal)) {
+            $out[$pair[2]] = 'the broker events show a verified ' + $pair[1] + ' helper start that is still Running'
+        }
+    }
+    $driverRuns = ($null -ne $PawnioDriver) -and [bool]$PawnioDriver['exists'] -and ([string]$PawnioDriver['state'] -ceq 'Running')
+    if ($PawnioConfigured -and $driverRuns -and (-not $PawnioDisabled) -and (-not $out.Contains('PawnioHelper'))) {
+        $out['PawnioHelper'] = 'PawnioDir is set and the PawnIO driver runs (R25b-F01), whatever the broker events say'
+    }
+    return $out
+}
+
 function Get-PerfyExpectedHelperRole {
     <#
     .SYNOPSIS
-    R25-F01: the helper roles whose process must be found and judged after an upgrade: 'Helper' when the broker
-    events show a verified rmsdk start whose newest state is still Running, 'PawnioHelper' likewise for the pawnio
-    source (Get-PerfyRmsdkEvidence records). R25b-F01: 'PawnioHelper' also when -PawnioConfigured (PawnioDir is set
-    after the upgrade) and -PawnioDriver (Get-PerfyDriverState) runs, whatever the events say, so a PawnIO helper whose
-    event is not read yet, or hidden by a newer forged state event (TM-67), is still waited for and judged. Pure.
+    R25-F01: the roles of Get-PerfyHelperExpectation (same parameters), without their reasons. Pure.
     #>
     [CmdletBinding()]
     [OutputType([string[]])]
@@ -4739,16 +4968,11 @@ function Get-PerfyExpectedHelperRole {
         [AllowNull()][System.Collections.IDictionary]$Rmsdk,
         [AllowNull()][System.Collections.IDictionary]$Pawnio,
         [switch]$PawnioConfigured,
-        [AllowNull()][System.Collections.IDictionary]$PawnioDriver = $null
+        [AllowNull()][System.Collections.IDictionary]$PawnioDriver = $null,
+        [switch]$PawnioDisabled
     )
-    $out = New-Object System.Collections.ArrayList
-    foreach ($pair in @(@($Rmsdk, 'rmsdk', 'Helper'), @($Pawnio, 'pawnio', 'PawnioHelper'))) {
-        $e = $pair[0]
-        if (($null -ne $e) -and [bool]$e['running'] -and ([string]$e['state']).StartsWith($pair[1] + ': Running', [System.StringComparison]::Ordinal)) { $null = $out.Add($pair[2]) }
-    }
-    $driverRuns = ($null -ne $PawnioDriver) -and [bool]$PawnioDriver['exists'] -and ([string]$PawnioDriver['state'] -ceq 'Running')
-    if ($PawnioConfigured -and $driverRuns -and ($out -cnotcontains 'PawnioHelper')) { $null = $out.Add('PawnioHelper') }
-    return [string[]]@($out)
+    $map = Get-PerfyHelperExpectation -Rmsdk $Rmsdk -Pawnio $Pawnio -PawnioConfigured:$PawnioConfigured -PawnioDriver $PawnioDriver -PawnioDisabled:$PawnioDisabled
+    return [string[]]@($map.Keys)
 }
 
 function Get-PerfyBrokerEndProblem {
@@ -4782,8 +5006,10 @@ function Invoke-PerfyHelperMitigationCheck {
     R25-F01 (SG3b-04, SG5-F11): lists the broker's helpers (Get-PerfyBrokerHelper) until a process of each role in
     -ExpectedRoles is listed or -Seconds (10) pass, polling every -PollMilliseconds (500), then judges every listed
     helper's mitigations against its own role's set (step helper-mitigations-<id>; a helper whose command line names
-    no known role fails). Each expected role without a listed process fails step helper-mitigations-<role>: the
-    broker events show it Running, so its mitigations must not go unjudged. Records $Result.helpers and
+    no known role fails). Each expected role without a listed process fails step helper-mitigations-<role>: a helper
+    the step expects must not go unjudged; the detail names why it was expected (-Reason, role -> text from
+    Get-PerfyHelperExpectation; without one, the events, BC-2861). Records $Result.helperRoles (every listed role,
+    ADM-SR-02), $Result.helpers and
     $Result.helperWaitedSeconds, and $Result.helperNote when no helper runs and none is expected. -List (the helper
     listing), -Mitigation (the mitigation read) and -PollMilliseconds are the test seams; -Seconds other than 10 is
     refused in an elevated session.
@@ -4793,6 +5019,7 @@ function Invoke-PerfyHelperMitigationCheck {
         [Parameter(Mandatory)]$Result,
         [Parameter(Mandatory)][int]$BrokerId,
         [AllowEmptyCollection()][string[]]$ExpectedRoles = @(),
+        [AllowNull()][System.Collections.IDictionary]$Reason = $null,
         [ValidateRange(0, 120)][int]$Seconds = $script:HelperListSeconds,
         [scriptblock]$List = $null,
         [scriptblock]$Mitigation = $null,
@@ -4817,6 +5044,8 @@ function Invoke-PerfyHelperMitigationCheck {
         }
     }
     $Result.helperWaitedSeconds = [int]$clock.Elapsed.TotalSeconds
+    # ADM-SR-02: the roles of every listed helper, also one whose mitigations could not be read.
+    $Result.helperRoles = [string[]]@($helpers | ForEach-Object { [string]$_.role })
     $Result.helpers = [ordered]@{}
     foreach ($h in $helpers) {
         $id = [int]$h.id
@@ -4830,7 +5059,9 @@ function Invoke-PerfyHelperMitigationCheck {
         catch { Add-PerfyStep -Result $Result -Name ('helper-mitigations-' + $id) -Ok $false -Detail $_.Exception.Message }
     }
     foreach ($role in $missing) {
-        Add-PerfyStep -Result $Result -Name ('helper-mitigations-' + $role) -Ok $false -Detail ('the broker events show this helper Running, but no ' + $role + ' process of the broker was listed within ' + $Seconds + ' s, so its mitigations were not judged')
+        # BC-2861: the detail names the rule that expected the helper (the events, or the configuration and driver).
+        $why = if (($null -ne $Reason) -and $Reason.Contains($role) -and ([string]$Reason[$role] -ne '')) { [string]$Reason[$role] } else { 'the broker events show this helper Running' }
+        Add-PerfyStep -Result $Result -Name ('helper-mitigations-' + $role) -Ok $false -Detail ('expected because ' + $why + ', but no ' + $role + ' process of the broker was listed within ' + $Seconds + ' s, so its mitigations were not judged')
     }
     if (($helpers.Count -eq 0) -and (@($ExpectedRoles).Count -eq 0)) { $Result.helperNote = 'no helper running and none expected (driver pre-flight, disabled state or restart backoff; see the broker events)' }
 }
@@ -5104,6 +5335,101 @@ function Get-PerfyBrokerEvent {
         })
 }
 
+# ADM-SR-07: the most error events Get-PerfyBrokerHoldEvent reads; a read that returns this many may have lost the
+# broker's own event behind forged ones, so it counts as a hold (Get-PerfyUnwrittenHoldProblem).
+$script:BrokerHoldEventCap = 200
+
+function Get-PerfyBrokerHoldEvent {
+    <#
+    .SYNOPSIS
+    ADM-SR-01: the PerfyBroker error events (id 3) of the running broker process, newest first, at most
+    $script:BrokerHoldEventCap (200): those written since its start (CIM creation time; since the last boot when that
+    cannot be read). They carry the evidence of a safety stop the broker holds in memory because it could not write
+    its mark (Get-PerfyUnwrittenHoldProblem). Empty when the broker does not run. A log read that fails for another
+    reason than "no event" stops the caller. The Application log is writable by interactive users, so these events
+    can be forged (ADM-SR-07): they may only block a step, never clear a hold. Read-only.
+    #>
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param()
+    $runtime = Get-PerfyServiceRuntime -Name 'PerfyBroker' -SettleSeconds 0
+    if ((-not [bool]$runtime['exists']) -or ([int]$runtime['processId'] -le 0)) { return @() }
+    $since = Get-PerfyLogLineTime -Line (Get-PerfyProcessStartUtc -Id ([int]$runtime['processId']))
+    if ($null -eq $since) {
+        Import-Module ($PSHOME + '\Modules\CimCmdlets')
+        $since = ([datetime](Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime).ToUniversalTime()
+    }
+    Import-Module ($PSHOME + '\Modules\Microsoft.PowerShell.Diagnostics')
+    $utc = $since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture)
+    $xpath = "*[System[Provider[@Name='PerfyBroker'] and (EventID=3) and TimeCreated[@SystemTime>='" + $utc + "']]]"
+    try { $events = @(Get-WinEvent -LogName 'Application' -FilterXPath $xpath -MaxEvents $script:BrokerHoldEventCap -ErrorAction Stop) }
+    catch {
+        if ([string]$_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { return @() }
+        throw
+    }
+    return @($events | ForEach-Object {
+            [ordered]@{ id = $_.Id; level = [string]$_.LevelDisplayName; timeUtc = $_.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture); text = (@($_.Properties | ForEach-Object { [string]$_.Value }) -join ' | ') }
+        })
+}
+
+function Get-PerfyUnwrittenHoldProblem {
+    <#
+    .SYNOPSIS
+    ADM-SR-01, ADM-SR-07 (BC-2862): the safety stops the running broker may hold only in memory. A source (rmsdk,
+    pawnio) with an error event "<source>: the disabled state could not be persisted ..." among -Events (the
+    running broker's error events, Get-PerfyBrokerHoldEvent) is a hold unless its mark (RmsdkDisabled, PawnioDisabled)
+    is in -Marks (Get-PerfyDisabledMark: HKLM\SOFTWARE\Perfy read now, admin-only). Whether the stop is recorded comes
+    only from that key, never from an event: the Application log can be forged, so an event may block a step but never
+    clear a hold. -Events of -Cap (200) or more is a hold too: the read may have lost the broker's own event behind
+    forged ones. A broker restart would end a hold and start the helper whose side effect was detected, and deleting
+    the mark cannot end it, so the upgrade and pawnio-reenable steps refuse to run; the events count from the broker's
+    start, so a hold whose mark was deleted later keeps the steps blocked until the broker restarts (fail closed).
+    -Source limits the sources judged (pawnio-reenable judges pawnio only). Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [AllowNull()][AllowEmptyCollection()][object[]]$Events = @(),
+        [AllowNull()][System.Collections.IDictionary]$Marks = $null,
+        [ValidateSet('rmsdk', 'pawnio')][string[]]$Source = @('rmsdk', 'pawnio'),
+        [ValidateRange(1, 100000)][int]$Cap = $script:BrokerHoldEventCap
+    )
+    $out = New-Object System.Collections.ArrayList
+    $blocked = 'this check stays failed until the broker restarts (its events count from its start). Make HKLM\SOFTWARE\Perfy writable for SYSTEM so that the broker records the mark (it retries at every recheck), then run the step again; or restart PerfyBroker yourself, knowing that the helper then starts again'
+    $list = @(@($Events) | Where-Object { $null -ne $_ })
+    if ($list.Count -ge $Cap) {
+        $null = $out.Add('the broker''s error events since its start reach the read''s cap of ' + $Cap + ', so a safety stop it holds only in memory cannot be ruled out (ADM-SR-07); ' + $blocked)
+    }
+    foreach ($one in @($Source)) {
+        $mark = @($script:PerfyDisabledMarks.Keys | Where-Object { [string]$script:PerfyDisabledMarks[$_]['source'] -ceq $one })[0]
+        if (($null -ne $Marks) -and $Marks.Contains($mark)) { continue }
+        foreach ($e in $list) {
+            $text = [string]$e['text']
+            if ($text.StartsWith($one + ': ', [System.StringComparison]::Ordinal) -and $text.Contains('the disabled state could not be persisted')) {
+                $null = $out.Add('the broker may hold a ' + $one + ' safety stop in memory that it could not write (event of ' + [string]$e['timeUtc'] + ', and ' + $mark + ' is not in HKLM\SOFTWARE\Perfy): a broker restart would end it and start the helper again, and deleting the mark cannot end it; ' + $blocked)
+                break
+            }
+        }
+    }
+    return [string[]]@($out)
+}
+
+function Assert-PerfyNoUnwrittenHold {
+    <#
+    .SYNOPSIS
+    ADM-SR-01: throws the problems of Get-PerfyUnwrittenHoldProblem over -Events (the broker's error events) and
+    -Marks (the marks in HKLM\SOFTWARE\Perfy now), so a step stops before it changes anything while the broker may
+    hold a safety stop it could not record.
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyCollection()][object[]]$Events = @(),
+        [AllowNull()][System.Collections.IDictionary]$Marks = $null
+    )
+    $problems = @(Get-PerfyUnwrittenHoldProblem -Events $Events -Marks $Marks)
+    if ($problems.Count -gt 0) { throw ($problems -join '; ') }
+}
+
 function Get-PerfyRmsdkEvidence {
     <#
     .SYNOPSIS
@@ -5260,6 +5586,154 @@ function Get-PerfyPawnioDisabledState {
     finally { $key.Dispose() }
 }
 
+# UPGRADE-PRIOR-OFF (BC-2860): the broker's side-effect marks in HKLM\SOFTWARE\Perfy (broker::settings), the helper
+# source each one keeps off, the upgrade step that judges that helper, and how the mark is cleared.
+$script:PerfyDisabledMarks = [ordered]@{
+    RmsdkDisabled  = [ordered]@{ source = 'rmsdk'; step = 'helper-running'; clear = 'an administrator deletes the value to turn the source back on (no staged step clears it)' }
+    PawnioDisabled = [ordered]@{ source = 'pawnio'; step = 'pawnio-helper-running'; clear = 'run the staged step pawnio-reenable to turn PawnIO back on' }
+}
+
+function Get-PerfyDisabledMark {
+    <#
+    .SYNOPSIS
+    UPGRADE-PRIOR-OFF: the broker's side-effect marks set in HKLM\SOFTWARE\Perfy (64-bit view, read-only): an ordered
+    map of each present mark (RmsdkDisabled, PawnioDisabled) to its text, '' for a value that is not a string. Empty
+    when the key does not exist.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Collections.Specialized.OrderedDictionary])]
+    param()
+    $out = [ordered]@{}
+    $lm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    $key = $lm.OpenSubKey($script:PerfyKey)
+    if ($null -eq $key) { return $out }
+    try {
+        $names = @($key.GetValueNames())
+        foreach ($name in @($script:PerfyDisabledMarks.Keys)) {
+            if ($names -cnotcontains $name) { continue }
+            $value = $key.GetValue($name, '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $out[$name] = if ($value -is [string]) { $value } else { '' }
+        }
+    }
+    finally { $key.Dispose() }
+    return $out
+}
+
+function Add-PerfyPriorMarkStep {
+    <#
+    .SYNOPSIS
+    UPGRADE-PRIOR-OFF (BC-2860): records the side-effect marks set before a step (-Marks, Get-PerfyDisabledMark) in
+    $Result.priorMarks and adds one passed step prior-<mark> for each: a prior state, not a side effect of the step,
+    with the helper it keeps off, the check that records instead of judging it, and how to clear it (pawnio-reenable
+    for PawnioDisabled). Names other than RmsdkDisabled and PawnioDisabled are ignored. Returns the recorded names.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Result,
+        [AllowNull()][System.Collections.IDictionary]$Marks
+    )
+    $Result.priorMarks = [ordered]@{}
+    if ($null -eq $Marks) { return [string[]]@() }
+    foreach ($name in @($script:PerfyDisabledMarks.Keys)) {
+        if (-not $Marks.Contains($name)) { continue }
+        $text = [string]$Marks[$name]
+        $Result.priorMarks[$name] = $text
+        $info = $script:PerfyDisabledMarks[$name]
+        $shown = if ($text -ne '') { $text } else { 'no text' }
+        Add-PerfyStep -Result $Result -Name ('prior-' + $name) -Ok $true -Detail ($name + ' was set before this step (' + $shown + '): a prior state, not a side effect of this step. The ' + $info.source + ' helper stays off by design while it is set, so ' + $info.step + ' records its state instead of judging it and machine-state does not count the mark; ' + $info.clear + '.')
+    }
+    return [string[]]@($Result.priorMarks.Keys)
+}
+
+function Get-PerfyPriorMarkHelperJudgement {
+    <#
+    .SYNOPSIS
+    UPGRADE-PRIOR-OFF (BC-2860): the judgement of a helper whose side-effect mark (-Mark) was set before the step
+    (-PriorMarks) and is still set after it (-AfterValues, the value names of HKLM\SOFTWARE\Perfy read after the
+    upgrade): {ok, detail}, passed with its last state recorded, failed when the events (-Evidence,
+    Get-PerfyRmsdkEvidence) show a verified start of that helper although the mark held it off. $null when the mark
+    was not set before or is gone after: the helper is judged as usual (Get-PerfyHelperRunningProblem). Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Collections.Specialized.OrderedDictionary])]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Evidence,
+        [Parameter(Mandatory)][ValidateSet('RmsdkDisabled', 'PawnioDisabled')][string]$Mark,
+        [AllowEmptyCollection()][string[]]$PriorMarks = @(),
+        [AllowEmptyCollection()][string[]]$AfterValues = @()
+    )
+    if ((@($PriorMarks) -cnotcontains $Mark) -or (@($AfterValues) -cnotcontains $Mark)) { return $null }
+    $info = $script:PerfyDisabledMarks[$Mark]
+    $state = if ([string]$Evidence['state'] -ne '') { [string]$Evidence['state'] } else { 'no ' + $info.source + ' event' }
+    if ([bool]$Evidence['running']) {
+        return [ordered]@{ ok = $false; detail = ('the ' + $info.source + ' helper started although ' + $Mark + ' was set before and after the upgrade; last state: ' + $state) }
+    }
+    return [ordered]@{ ok = $true; detail = ('recorded, not judged: ' + $Mark + ' was set before the upgrade and is still set (step prior-' + $Mark + '); last state: ' + $state) }
+}
+
+function Add-PerfyMarkedHelperProblem {
+    <#
+    .SYNOPSIS
+    ADM-SR-02 (BC-2860): after the helper listing (Invoke-PerfyHelperMitigationCheck), fails helper-running when a
+    Helper process of the broker is listed (-Roles, $Result.helperRoles) while RmsdkDisabled was set before and after
+    the upgrade, and pawnio-helper-running likewise for PawnioHelper and PawnioDisabled: the broker starts no helper of
+    a marked source, so such a process is a defect even when no Running event was read. The step is added when the
+    step did not judge that helper (pawnio-helper-running without -WithPawnio). Returns the problems.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Result,
+        [AllowNull()][AllowEmptyCollection()][string[]]$Roles = @(),
+        [AllowEmptyCollection()][string[]]$PriorMarks = @(),
+        [AllowEmptyCollection()][string[]]$AfterValues = @()
+    )
+    $out = New-Object System.Collections.ArrayList
+    foreach ($rule in @(@('Helper', 'RmsdkDisabled', 'helper-running'), @('PawnioHelper', 'PawnioDisabled', 'pawnio-helper-running'))) {
+        $role = $rule[0]; $mark = $rule[1]; $name = $rule[2]
+        if ((@($PriorMarks) -cnotcontains $mark) -or (@($AfterValues) -cnotcontains $mark) -or (@($Roles) -cnotcontains $role)) { continue }
+        $problem = 'a ' + $role + ' process of the broker is listed although ' + $mark + ' was set before and after the upgrade (ADM-SR-02)'
+        $null = $out.Add($problem)
+        $step = @($Result.steps | Where-Object { [string]$_['name'] -ceq $name }) | Select-Object -First 1
+        if ($null -eq $step) {
+            Add-PerfyStep -Result $Result -Name $name -Ok $false -Detail $problem
+        }
+        else {
+            $step['ok'] = $false
+            $step['detail'] = $(if ([string]$step['detail'] -ne '') { [string]$step['detail'] + '; ' + $problem } else { $problem })
+        }
+    }
+    return [string[]]@($out)
+}
+function Add-PerfyLateMarkedHelperProblem {
+    <#
+    .SYNOPSIS
+    ADM-SR-08: at the end of the upgrade checks, when a side-effect mark was set before the upgrade (-PriorMarks), lists
+    the broker's helpers once more (Get-PerfyBrokerHelper; -List is the test seam, refused in an elevated session),
+    records their roles in $Result.helperRolesEnd and applies Add-PerfyMarkedHelperProblem to them, so a helper of a
+    marked source that started after the first listing is seen too. A listing that fails is a failed step
+    helper-list-end. Nothing is listed without a prior mark or a broker process.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Result,
+        [Parameter(Mandatory)][int]$BrokerId,
+        [AllowEmptyCollection()][string[]]$PriorMarks = @(),
+        [AllowEmptyCollection()][string[]]$AfterValues = @(),
+        [scriptblock]$List = $null
+    )
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'List'
+    if ((@($PriorMarks).Count -eq 0) -or ($BrokerId -le 0)) { return }
+    if ($null -eq $List) { $List = { param($Id) Get-PerfyBrokerHelper -BrokerId $Id } }
+    try { $roles = [string[]]@(@(& $List $BrokerId) | ForEach-Object { [string]$_.role }) }
+    catch {
+        Add-PerfyStep -Result $Result -Name 'helper-list-end' -Ok $false -Detail ('the helpers could not be listed again: ' + $_.Exception.Message)
+        return
+    }
+    $Result.helperRolesEnd = $roles
+    $null = Add-PerfyMarkedHelperProblem -Result $Result -Roles $roles -PriorMarks $PriorMarks -AfterValues $AfterValues
+}
 function Clear-PerfyPawnioDisabled {
     <#
     .SYNOPSIS
@@ -5321,8 +5795,10 @@ function Invoke-PerfyPawnioReenableStep {
     the broker did not disable it again; PawnioDir unchanged). A PawnioDir that is not the pinned folder
     ends the step before any delete (nothing is re-enabled into a folder the broker refuses). Records
     before, clearedAtUtc, evidence {pawnio, events, waitedSeconds} and after in -Result. -WhatIf deletes
-    nothing and waits for nothing (a 'whatif' step records that). -ReadState, -ClearMark, -WaitEvidence and
-    -ReadDriver are the test seams (refused in an elevated session).
+    nothing and waits for nothing (a 'whatif' step records that). ADM-SR-01: a PawnIO stop the broker holds only in
+    memory (Get-PerfyUnwrittenHoldProblem over -ReadHold, Get-PerfyBrokerHoldEvent) fails step unwritten-hold before
+    any delete. -ReadState, -ClearMark, -WaitEvidence, -ReadDriver and -ReadHold are the test seams (refused in an
+    elevated session).
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -5331,10 +5807,12 @@ function Invoke-PerfyPawnioReenableStep {
         [scriptblock]$ReadState,
         [scriptblock]$ClearMark,
         [scriptblock]$WaitEvidence,
-        [scriptblock]$ReadDriver
+        [scriptblock]$ReadDriver,
+        [scriptblock]$ReadHold
     )
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
-    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'ReadState', 'ClearMark', 'WaitEvidence', 'ReadDriver'
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'ReadState', 'ClearMark', 'WaitEvidence', 'ReadDriver', 'ReadHold'
+    if ($null -eq $ReadHold) { $ReadHold = { Get-PerfyBrokerHoldEvent } }
     if ($null -eq $ReadState) { $ReadState = { Get-PerfyPawnioDisabledState } }
     if ($null -eq $ClearMark) { $ClearMark = { Clear-PerfyPawnioDisabled } }
     if ($null -eq $WaitEvidence) { $WaitEvidence = { param($since) Wait-PerfyPawnioEvidence -Since $since -TimeoutSeconds $TimeoutSeconds } }
@@ -5348,6 +5826,14 @@ function Invoke-PerfyPawnioReenableStep {
     if (-not [bool]$before.keyExists) { return }
     if ([string]$before.pawnioDir -cne $script:PerfyPawnioDir) {
         Add-PerfyStep -Result $Result -Name 'pawnio-dir' -Ok $false -Detail ('PawnioDir is ' + [string]$before.pawnioDir + ', not ' + $script:PerfyPawnioDir + ': nothing was cleared; run msi-upgrade-pawnio first')
+        return
+    }
+    # ADM-SR-01: a PawnIO stop the broker holds only in memory is not ended by deleting the mark; nothing is cleared.
+    # ADM-SR-07: whether the stop is recorded comes from the key read above, never from an event.
+    $present = if ([bool]$before.disabledPresent) { [ordered]@{ PawnioDisabled = [string]$before.disabledText } } else { [ordered]@{} }
+    $hold = @(Get-PerfyUnwrittenHoldProblem -Events @(& $ReadHold) -Marks $present -Source pawnio)
+    if ($hold.Count -gt 0) {
+        Add-PerfyStep -Result $Result -Name 'unwritten-hold' -Ok $false -Detail (($hold -join '; ') + '; nothing was cleared')
         return
     }
     $clearedAt = [DateTime]::UtcNow.AddSeconds(-5)
@@ -6292,6 +6778,11 @@ function Invoke-PerfyMsiUpgradeStep {
     Invoke-PerfyHelperMitigationCheck); with
     -WithPawnio the PawnIO helper must reach Running after a passed side-effect check while the PawnIO driver
     runs (pawnio-helper-running).
+    UPGRADE-PRIOR-OFF (BC-2860): a side-effect mark (RmsdkDisabled, PawnioDisabled) set before the upgrade
+    (-PriorMarks, read before msiexec) is a prior state: its own passed step prior-<mark> (Add-PerfyPriorMarkStep),
+    and while it is still set after the upgrade its helper's check (helper-running, pawnio-helper-running) records
+    the state instead of judging it (failing only if that helper started anyway), machine-state does not count it,
+    and a PawnioDisabled set after the upgrade expects no PawnIO helper process (BC-2861).
     The Broker feature always installs the pinned PawnIO modules into <install folder>\pawnio (checked by hash);
     -WithPawnio also passes PAWNIO_DIR (the pinned PawnIO folder, step msi-upgrade-pawnio, only after SG5), and
     without it PawnioDir must stay as it was before the upgrade (M9.14, DEC-105).
@@ -6300,7 +6791,10 @@ function Invoke-PerfyMsiUpgradeStep {
     DEC-106 D3); the installed features must be readable (Core reported) unless -AddFrameTiming names the change
     (Get-PerfyFeatureReadProblem). -RemoveFrameTiming over an installed FrameTiming is refused before msiexec unless
     the staged package carries the SG4-F08 fix (R4-F03, Test-PerfyPackageRemovesFrameTiming, Get-PerfyFeatureDropProblem).
-    -PolicyLocation, -Products, -InstalledFeatures, -BrokerPipe and -BrokerService are the test seams
+    ADM-SR-01: the step stops before anything is read or changed when the running broker's error events show a
+    safety stop it holds only in memory (-HoldEvents, Get-PerfyBrokerHoldEvent; Assert-PerfyNoUnwrittenHold): the
+    upgrade's broker restart would end it.
+    -PolicyLocation, -Products, -InstalledFeatures, -BrokerPipe, -PriorMarks, -HoldEvents and -BrokerService are the test seams
     (-BrokerService is refused in an elevated session unless it is PerfyBroker).
     #>
     [CmdletBinding(SupportsShouldProcess)]
@@ -6316,10 +6810,14 @@ function Invoke-PerfyMsiUpgradeStep {
         [switch]$WithPawnio,
         [AllowEmptyCollection()][string[]]$InstalledFeatures = @(Get-PerfyInstalledFeature -Products $Products),
         [switch]$AddFrameTiming,
-        [switch]$RemoveFrameTiming
+        [switch]$RemoveFrameTiming,
+        [AllowNull()][System.Collections.IDictionary]$PriorMarks = (Get-PerfyDisabledMark),
+        [AllowNull()][AllowEmptyCollection()][object[]]$HoldEvents = @(Get-PerfyBrokerHoldEvent)
     )
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
-    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'PolicyLocation', 'Products', 'InstalledFeatures', 'BrokerPipe'
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'PolicyLocation', 'Products', 'InstalledFeatures', 'BrokerPipe', 'PriorMarks', 'HoldEvents'
+    # ADM-SR-01: the upgrade restarts the broker, which would end a safety stop it holds only in memory.
+    Assert-PerfyNoUnwrittenHold -Events $HoldEvents -Marks $PriorMarks
     # A test seam only: the real step always judges the installed PerfyBroker service.
     if (($BrokerService -cne 'PerfyBroker') -and (Test-PerfyElevated)) { throw 'BrokerService is for non-elevated tests only' }
     # SG4-F10: the installed FrameTiming state is kept unless the step names a change; an unreadable feature state
@@ -6360,6 +6858,9 @@ function Invoke-PerfyMsiUpgradeStep {
     $Result.rmsdkDir = $script:PerfyRmsdkDir
     $Result.pawnioDir = if ($WithPawnio) { $script:PerfyPawnioDir } else { '' }
     $Result.before = Get-PerfyMachineState
+    # UPGRADE-PRIOR-OFF (BC-2860): a side-effect mark set before the upgrade is a recorded prior state with its own
+    # step, not a failure of the helper, mitigation and machine-state checks below.
+    $prior = @(Add-PerfyPriorMarkStep -Result $Result -Marks $PriorMarks)
     # Without -WithPawnio the custom action keeps a stored PawnioDir (an empty PAWNIO_DIR keeps it), so the
     # expected value after the upgrade is the one before it.
     $before = $Result.before.perfyKey
@@ -6439,28 +6940,47 @@ function Invoke-PerfyMsiUpgradeStep {
     $Result.brokerEvents = @($waited.events)
     $Result.rmsdk = $waited.evidence
     $Result.helperPrivileges = $waited.evidence.privileges
-    $helper = @(Get-PerfyHelperRunningProblem -Evidence $waited.evidence -Driver $Result.driver)
-    $helperDetail = if ($helper.Count -gt 0) { $helper -join '; ' } else { 'last state: ' + [string]$waited.evidence.state }
-    if (($helper.Count -eq 0) -and (@($waited.contendedSeen) -contains 'rmsdk')) { $helperDetail += '; a contended state was seen and recovered (BC-350)' }
-    Add-PerfyStep -Result $Result -Name 'helper-running' -Ok ($helper.Count -eq 0) -Detail $helperDetail
+    # The value names of HKLM\SOFTWARE\Perfy after the upgrade (read after broker-running): whether a mark still holds.
+    $afterValues = [string[]]@(if (($null -ne $Result.after) -and ($null -ne $Result.after['perfyKey'])) { @($Result.after['perfyKey']['values']) })
+    $marked = Get-PerfyPriorMarkHelperJudgement -Evidence $waited.evidence -Mark RmsdkDisabled -PriorMarks $prior -AfterValues $afterValues
+    if ($null -ne $marked) {
+        Add-PerfyStep -Result $Result -Name 'helper-running' -Ok ([bool]$marked.ok) -Detail ([string]$marked.detail)
+    }
+    else {
+        $helper = @(Get-PerfyHelperRunningProblem -Evidence $waited.evidence -Driver $Result.driver)
+        $helperDetail = if ($helper.Count -gt 0) { $helper -join '; ' } else { 'last state: ' + [string]$waited.evidence.state }
+        if (($helper.Count -eq 0) -and (@($waited.contendedSeen) -contains 'rmsdk')) { $helperDetail += '; a contended state was seen and recovered (BC-350)' }
+        Add-PerfyStep -Result $Result -Name 'helper-running' -Ok ($helper.Count -eq 0) -Detail $helperDetail
+    }
     if ($WithPawnio) {
-        # SG5-F11: the upgrade that turns PawnIO on proves that its helper runs.
+        # SG5-F11: the upgrade that turns PawnIO on proves that its helper runs, unless PawnioDisabled held it off
+        # before and after the upgrade (UPGRADE-PRIOR-OFF: recorded; pawnio-reenable then proves the start).
         $Result.pawnio = $waited.pawnio
-        $p = @(Get-PerfyHelperRunningProblem -Evidence $waited.pawnio -Driver $Result.pawnioDriver)
-        $pDetail = if ($p.Count -gt 0) { $p -join '; ' } else { 'last state: ' + [string]$waited.pawnio.state }
-        if (($p.Count -eq 0) -and (@($waited.contendedSeen) -contains 'pawnio')) { $pDetail += '; a contended state was seen and recovered (BC-350)' }
-        Add-PerfyStep -Result $Result -Name 'pawnio-helper-running' -Ok ($p.Count -eq 0) -Detail $pDetail
+        $marked = Get-PerfyPriorMarkHelperJudgement -Evidence $waited.pawnio -Mark PawnioDisabled -PriorMarks $prior -AfterValues $afterValues
+        if ($null -ne $marked) {
+            Add-PerfyStep -Result $Result -Name 'pawnio-helper-running' -Ok ([bool]$marked.ok) -Detail ([string]$marked.detail)
+        }
+        else {
+            $p = @(Get-PerfyHelperRunningProblem -Evidence $waited.pawnio -Driver $Result.pawnioDriver)
+            $pDetail = if ($p.Count -gt 0) { $p -join '; ' } else { 'last state: ' + [string]$waited.pawnio.state }
+            if (($p.Count -eq 0) -and (@($waited.contendedSeen) -contains 'pawnio')) { $pDetail += '; a contended state was seen and recovered (BC-350)' }
+            Add-PerfyStep -Result $Result -Name 'pawnio-helper-running' -Ok ($p.Count -eq 0) -Detail $pDetail
+        }
     }
     Add-PerfyStep -Result $Result -Name 'collector-admitted' -Ok ([bool]$waited.evidence.admitted) -Detail ('broker event 2 after ' + $waited.waitedSeconds + ' s')
     # R25-F01: the helpers are listed and judged after the broker events, waiting (bounded) for a process of each role
     # whose verified start the events show; a role the events show Running without a judged process fails.
     $pawnioEvidence = if ($WithPawnio -or $pawnioRuns) { $waited.pawnio } else { Get-PerfyRmsdkEvidence -Events @($waited.events) -Source pawnio }
-    $expected = @(Get-PerfyExpectedHelperRole -Rmsdk $waited.evidence -Pawnio $pawnioEvidence -PawnioConfigured:$pawnioConfigured -PawnioDriver $Result['pawnioDriver'])
-    Invoke-PerfyHelperMitigationCheck -Result $Result -BrokerId ([int]$Result.broker['processId']) -ExpectedRoles $expected
+    # UPGRADE-PRIOR-OFF (BC-2861): a PawnioDisabled set after the upgrade (registry, not an event) starts no PawnIO
+    # helper, so the configuration-and-driver rule expects none; each role carries the reason it is expected.
+    $expectation = Get-PerfyHelperExpectation -Rmsdk $waited.evidence -Pawnio $pawnioEvidence -PawnioConfigured:$pawnioConfigured -PawnioDriver $Result['pawnioDriver'] -PawnioDisabled:($afterValues -ccontains 'PawnioDisabled')
+    Invoke-PerfyHelperMitigationCheck -Result $Result -BrokerId ([int]$Result.broker['processId']) -ExpectedRoles ([string[]]@($expectation.Keys)) -Reason $expectation
+    # ADM-SR-02: a listed helper of a source whose mark held before and after the upgrade fails its helper step.
+    $null = Add-PerfyMarkedHelperProblem -Result $Result -Roles @($Result['helperRoles']) -PriorMarks $prior -AfterValues $afterValues
     $tree = @(Get-PerfyDataTreeProblem)
     Add-PerfyStep -Result $Result -Name 'data-tree' -Ok ($tree.Count -eq 0) -Detail ($tree -join '; ')
     $Result.after = Get-PerfyMachineState
-    $state = @(Get-PerfyInstalledStateProblem -State $Result.after -ReaderSid $ReaderSid -Features $features -PawnioDir $wantPawnio)
+    $state = @(Get-PerfyInstalledStateProblem -State $Result.after -ReaderSid $ReaderSid -Features $features -PawnioDir $wantPawnio -PriorMarks $prior)
     Add-PerfyStep -Result $Result -Name 'machine-state' -Ok ($state.Count -eq 0) -Detail ($state -join '; ')
     $upgrade = @(Get-PerfyUpgradeProblem -Before $Result.before -After $Result.after -NewProductCode $Result.package.properties['ProductCode'])
     Add-PerfyStep -Result $Result -Name 'upgrade' -Ok ($upgrade.Count -eq 0) -Detail ($upgrade -join '; ')
@@ -6469,6 +6989,8 @@ function Invoke-PerfyMsiUpgradeStep {
     Add-PerfyStep -Result $Result -Name 'msi-log' -Ok ($logProblems.Count -eq 0) -Detail ($logProblems -join '; ')
     # R25-F06 (BC-500): broker-running was read about 1 s after the broker started; at the end of the checks the
     # broker must still run as the same process.
+    # ADM-SR-08: under a prior mark, the helpers are listed once more at the end, so a late helper is seen too.
+    Add-PerfyLateMarkedHelperProblem -Result $Result -BrokerId ([int]$Result.broker['processId']) -PriorMarks $prior -AfterValues $afterValues
     $Result.brokerEnd = Get-PerfyServiceRuntime -Name 'PerfyBroker' -SettleSeconds 0
     $brokerEnd = @(Get-PerfyBrokerEndProblem -First $Result.broker -Last $Result.brokerEnd)
     Add-PerfyStep -Result $Result -Name 'broker-still-running' -Ok ($brokerEnd.Count -eq 0) -Detail ($brokerEnd -join '; ')
@@ -6617,9 +7139,9 @@ Export-ModuleMember -Function Test-PerfyReaderSidShape, Get-PerfyReaderSid, Get-
     Get-PerfyUninstallEntry, Get-PerfyLocalPackage, Get-PerfyMsiexecEnvironment, Invoke-PerfyScQuery,
     Get-PerfyServiceRuntime, Invoke-PerfyMsiexec, Assert-PerfyInstallerPolicyClear, Invoke-PerfyMsiInstallStep,
     Invoke-PerfyMsiUninstallStep, ConvertTo-PerfyMsiexecArgumentLine, Get-PerfyMsiexecCommandLine, Get-PerfyServiceControl,
-    Get-PerfyBrokerRuntimeProblem, Get-PerfyProcessMitigation, Get-PerfyMitigationProblem, Add-PerfyCollectorMitigationStep, Get-PerfyHelperRole, Get-PerfyBrokerHelper, Get-PerfyBrokerHelperId, Get-PerfyExpectedHelperRole, Invoke-PerfyHelperMitigationCheck, Get-PerfyBrokerEndProblem,
+    Get-PerfyBrokerRuntimeProblem, Get-PerfyProcessMitigation, Get-PerfyMitigationProblem, Add-PerfyCollectorMitigationStep, Get-PerfyHelperRole, Get-PerfyBrokerHelper, Get-PerfyBrokerHelperId, Get-PerfyHelperExpectation, Get-PerfyExpectedHelperRole, Invoke-PerfyHelperMitigationCheck, Get-PerfyBrokerEndProblem,
     Get-PerfyPipeInstanceCount, Get-PerfyBrokerPipeProblem, Wait-PerfyBrokerClient, Wait-PerfyServiceStarted, Get-PerfyServiceStartedProblem, Test-PerfyCollectorStartRecord, Get-PerfyUpgradeProblem, Get-PerfyMsiLogProblem, Get-PerfyBrokerEvent,
-    Get-PerfyRmsdkEvidence, Get-PerfyHelperRunningProblem, Test-PerfyEvidenceContended, Wait-PerfyBrokerEvidence, Get-PerfyPawnioDisabledState, Clear-PerfyPawnioDisabled, Wait-PerfyPawnioEvidence, Invoke-PerfyPawnioReenableStep, Test-PerfyRmsdkFolder, Get-PerfyDriverState, Invoke-PerfyMsiUpgradeStep,
+    Get-PerfyRmsdkEvidence, Get-PerfyHelperRunningProblem, Test-PerfyEvidenceContended, Wait-PerfyBrokerEvidence, Get-PerfyPawnioDisabledState, Clear-PerfyPawnioDisabled, Get-PerfyDisabledMark, Get-PerfyBrokerHoldEvent, Get-PerfyUnwrittenHoldProblem, Assert-PerfyNoUnwrittenHold, Add-PerfyPriorMarkStep, Get-PerfyPriorMarkHelperJudgement, Add-PerfyMarkedHelperProblem, Add-PerfyLateMarkedHelperProblem, Wait-PerfyPawnioEvidence, Invoke-PerfyPawnioReenableStep, Test-PerfyRmsdkFolder, Get-PerfyDriverState, Invoke-PerfyMsiUpgradeStep,
     Test-PerfyPawnioFolder, Get-PerfyAgentProcess, Get-PerfyAgentArgument, Get-PerfyInstalledReaderSid, ConvertTo-PerfyReaderList, Get-PerfyAgentSummary, Get-PerfyAgentProblem, Test-PerfyAgentImage,
     Get-PerfyAgentRequest, Get-PerfyAgentUpgradeNote, Read-PerfyAgentAfterUpgrade, Invoke-PerfyAgentConnectedStep, Get-PerfyFrameTimingSkip, Invoke-PerfyFrameTimingStep
 #endregion MSI install and uninstall
@@ -6632,14 +7154,20 @@ Export-ModuleMember -Function Test-PerfyElevated, Test-PerfySid, Get-PerfyStagin
     Read-PerfyPathAclBackup, Restore-PerfyPathAcl, Invoke-PerfyPathAclRestoreStep, Get-PerfyFileId,
     Get-PerfyVolumeSerial, Get-PerfyChainIdentity, Assert-PerfyChainIdentity, Open-PerfyPathHold, Assert-PerfyHost,
     New-PerfyProtectedFolder,
-    Get-PerfyServiceSid, Get-PerfyReaderName, Get-PerfyFolderProblem, Move-PerfyQuarantine, Initialize-PerfyProbeFolder, Remove-PerfyCreatedFolder, Copy-PerfyFileNew, Install-PerfyProbeImage, ConvertTo-PerfyCommandLine, Get-PerfyServiceConfig, Test-PerfyProbeServiceConfig, New-PerfyProbeService, Wait-PerfyServiceStopped, Remove-PerfyProbeService, Get-PerfyGroupMemberSid, Get-PerfyGroupMemberSidCim, Get-PerfyAccountName, Test-PerfyGroupMember, ConvertTo-PerfyAdsiSidPath, Set-PerfyGroupMember, Invoke-PerfyCleanup, Get-PerfyFolderCleanupAction, Get-PerfyLeftFolder, Get-PerfyTaskDefinition, Wait-PerfyTaskRun, Get-PerfyStagedProcessList, Stop-PerfyListedProcess, Stop-PerfyStagedProcess, Invoke-PerfyStagedTask, Test-PerfyStagedTaskRecord, Get-PerfyTaskStopReason, Invoke-PerfyProbeServiceStep,
+    Get-PerfyServiceSid, Get-PerfyReaderName, Get-PerfyFolderProblem, Move-PerfyQuarantine, Restore-PerfyQuarantine, Get-PerfyQuarantineRestoreAction, Initialize-PerfyProbeFolder, Remove-PerfyCreatedFolder, Copy-PerfyFileNew, Install-PerfyProbeImage, ConvertTo-PerfyCommandLine, Get-PerfyServiceConfig, Test-PerfyProbeServiceConfig, New-PerfyProbeService, Wait-PerfyServiceStopped, Remove-PerfyProbeService, Get-PerfyGroupMemberSid, Get-PerfyGroupMemberSidCim, Get-PerfyAccountName, Test-PerfyGroupMember, ConvertTo-PerfyAdsiSidPath, Set-PerfyGroupMember, Invoke-PerfyCleanup, Get-PerfyFolderCleanupAction, Get-PerfyLeftFolder, Invoke-PerfyProbeFolderCleanup, Get-PerfyTaskDefinition, Wait-PerfyTaskRun, Get-PerfyStagedProcessList, Stop-PerfyListedProcess, Stop-PerfyStagedProcess, Invoke-PerfyStagedTask, Test-PerfyStagedTaskRecord, Get-PerfyTaskStopReason, Invoke-PerfyProbeServiceStep,
     Test-PerfyRmProbePin, Test-PerfyRmProbeVariant, Get-PerfyRmProbeResultFile, Get-PerfyRmProbePinBlock, Assert-PerfyPathAclHeld, Invoke-PerfyBatchPart, Get-PerfyRmProbeArgument, Invoke-PerfyRmProbeStep,
-    Get-PerfyLibtestName, Select-PerfyElevatedTestName, Stop-PerfyProcessTree, Invoke-PerfyProcess, Get-PerfyElevatedTestEnvironment, Invoke-PerfyElevatedTestStep,
+    Get-PerfyLibtestName, Select-PerfyElevatedTestName, Stop-PerfyProcessTree, Invoke-PerfyProcess, Get-PerfyElevatedTestEnvironment, Assert-PerfyElevatedTestPayload, Invoke-PerfyElevatedTestStep,
     Test-PerfyWkstaConfig, Get-PerfyWkstaDiagArgument, Invoke-PerfyWkstaSystemStep, Get-PerfyWkstaEnvironment, Invoke-PerfyWkstaAdminStep
 # --- DD2 (DEC-96, M8.8): the user's own Performance Log Users membership ----------------------------------------
 # Once PresentMon runs inside the service (after SG4), the reader's own account leaves Performance Log Users
 # (S-1-5-32-559): user-level code can then no longer start or stop ETW sessions such as Perfy_PM (TM-64). The
 # service's own 559 membership (FrameTiming feature) is not touched. Effective at the account's next sign-in.
+# BC-2620: dd2-user-log-users records the reader's membership it finds, before any change, in an admin-only marker of
+# the state folder of the DNS log steps (<ProgramData>\PerfyAdmin-state\dd2-log-users-<SID>.json,
+# Save-PerfyAdminStateMarker); dd2-user-log-users-revert restores that state: a reader that was a member is added back,
+# one that was not stays as it is. Without a marker that passes its checks the revert changes nothing and fails.
+$script:LogUsersStateKind = 'perfy-dd2-log-users-state'
+$script:LogUsersStateLabel = 'Performance Log Users state'
 
 function Set-PerfyUserLogUsersMember {
     <#
@@ -6653,8 +7181,10 @@ function Set-PerfyUserLogUsersMember {
     accepted. The change runs net.exe localgroup with the localized group name resolved from its SID and the
     account name resolved from the member SID and mapped back to it; a removal falls back to ADSI by SID
     (WinNT://<SID>) when the member is still listed or the name does not resolve. A member still listed after a
-    removal, not listed after an add, or a membership that cannot be read, is an error (fail closed). -WhatIf
-    returns the plan and changes nothing. -TestSeam (Get-PerfyGroupCommand) is for the non-elevated tests only.
+    removal, not listed after an add, or a membership that cannot be read, is an error (fail closed). The add
+    restores a recorded membership: Invoke-PerfyUserLogUsersStep runs it only when the removal recorded the account
+    as a member (BC-2620). -WhatIf returns the plan and changes nothing. -TestSeam (Get-PerfyGroupCommand) is for
+    the non-elevated tests only.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     [OutputType([pscustomobject])]
@@ -6706,50 +7236,237 @@ function Set-PerfyUserLogUsersMember {
     throw ($MemberSid + ' is still a member of ' + $group + ' (' + $record.attempts + '; ' + $state.detail + ')')
 }
 
+function Get-PerfyLogUsersStateName {
+    <#
+    .SYNOPSIS
+    The marker of a reader's recorded Performance Log Users membership, dd2-log-users-<SID>.json, for an account SID
+    of the reader's shape only (Test-PerfyReaderSidShape: digits and dashes), so the name is one file of the folder.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$MemberSid)
+    if (-not (Test-PerfyReaderSidShape -Sid $MemberSid)) { throw 'the member must be an account SID of the form S-1-5-21-<a>-<b>-<c>-<rid>' }
+    return ('dd2-log-users-' + $MemberSid + '.json')
+}
+
+function Save-PerfyLogUsersState {
+    <#
+    .SYNOPSIS
+    Records the reader's Performance Log Users (S-1-5-32-559) membership that dd2-user-log-users found before its
+    change in <state folder>\dd2-log-users-<SID>.json (Save-PerfyAdminStateMarker: created new, never reused, read
+    back); returns its path. -Root and -Admin are test seams.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][string]$MemberSid,
+        [Parameter(Mandatory)][bool]$ListedBefore,
+        [ValidateNotNullOrEmpty()][string]$Root = (Get-PerfyKnownFolder -Name ProgramData),
+        [ValidateNotNullOrEmpty()][string]$Admin = $script:AdministratorsSid
+    )
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'Admin'
+    $seam = Get-PerfySeamSplat -Bound $PSBoundParameters -Name 'Root', 'Admin'
+    $name = Get-PerfyLogUsersStateName -MemberSid $MemberSid
+    $state = [ordered]@{ kind = $script:LogUsersStateKind; version = 1; group = $script:PerformanceLogUsersSid; member = $MemberSid; listedBefore = $ListedBefore; createdUtc = [DateTime]::UtcNow.ToString('o') }
+    $action = 'record the Performance Log Users membership of ' + $MemberSid + ' (member: ' + $ListedBefore + ')'
+    return (Save-PerfyAdminStateMarker -Name $name -State $state -Label $script:LogUsersStateLabel -Action $action @seam -WhatIf:$WhatIfPreference)
+}
+
+function Read-PerfyLogUsersState {
+    <#
+    .SYNOPSIS
+    Reads the marker written by Save-PerfyLogUsersState for the SID: $null when the state folder or the marker does
+    not exist, {path, member, listedBefore, createdUtc} when it passes its checks, an error otherwise (the checks of
+    Read-PerfyAdminStateMarker, then a marker of another group or member, or without a boolean state). -Root and
+    -Admin are test seams.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][string]$MemberSid,
+        [ValidateNotNullOrEmpty()][string]$Root = (Get-PerfyKnownFolder -Name ProgramData),
+        [ValidateNotNullOrEmpty()][string]$Admin = $script:AdministratorsSid
+    )
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'Admin'
+    $seam = Get-PerfySeamSplat -Bound $PSBoundParameters -Name 'Root', 'Admin'
+    $name = Get-PerfyLogUsersStateName -MemberSid $MemberSid
+    $label = $script:LogUsersStateLabel
+    $marker = Read-PerfyAdminStateMarker -Name $name -Kind $script:LogUsersStateKind -Label $label @seam
+    if ($null -eq $marker) { return $null }
+    if ((Get-PerfyAdminStateField -Marker $marker -Name 'group') -cne $script:PerformanceLogUsersSid) { throw ('the ' + $label + ' names another group: ' + $marker.path) }
+    if ((Get-PerfyAdminStateField -Marker $marker -Name 'member') -cne $MemberSid) { throw ('the ' + $label + ' names another member: ' + $marker.path) }
+    $listed = Get-PerfyAdminStateField -Marker $marker -Name 'listedBefore'
+    if ($listed -isnot [bool]) { throw ('the ' + $label + ' holds no boolean state: ' + $marker.path) }
+    $created = Get-PerfyAdminStateField -Marker $marker -Name 'createdUtc'
+    return [pscustomobject]@{ path = $marker.path; member = $MemberSid; listedBefore = $listed; createdUtc = [string]$created }
+}
+
+function Remove-PerfyLogUsersState {
+    <#
+    .SYNOPSIS
+    Deletes the marker read by Read-PerfyLogUsersState for the SID (the state folder stays), once the restore read
+    back as recorded. -Root and -Admin are test seams.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)][string]$MemberSid,
+        [ValidateNotNullOrEmpty()][string]$Root = (Get-PerfyKnownFolder -Name ProgramData),
+        [ValidateNotNullOrEmpty()][string]$Admin = $script:AdministratorsSid
+    )
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'Admin'
+    $seam = Get-PerfySeamSplat -Bound $PSBoundParameters -Name 'Root', 'Admin'
+    $state = Read-PerfyLogUsersState -MemberSid $MemberSid @seam
+    if ($null -eq $state) { return }
+    if ($PSCmdlet.ShouldProcess($state.path, 'remove the recorded Performance Log Users membership')) { [System.IO.File]::Delete($state.path) }
+}
+
+function Get-PerfyLogUsersRestorePlan {
+    <#
+    .SYNOPSIS
+    What dd2-user-log-users-revert does with a recorded state ($null: none, or none that passed its checks): 'add'
+    (the reader was a member before the removal: add it back), 'keep' (it was not: the removal changed nothing, so the
+    revert changes nothing) or 'unknown' (leave the membership as it is and fail).
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowNull()]$State)
+    if ($null -eq $State) { return 'unknown' }
+    if ($State.listedBefore) { return 'add' }
+    return 'keep'
+}
+
 function Invoke-PerfyUserLogUsersStep {
     <#
     .SYNOPSIS
-    The DD2 step (DEC-96): removes the reader's own account from Performance Log Users, or with -Revert adds it
-    back; adds the record 'logUsers' and the steps 'membership' (the read-back matches the request) and
-    'service-membership' (NT SERVICE\Perfy's own 559 membership, read only, unchanged) to the result.
+    The DD2 step (DEC-96): records the reader's Performance Log Users membership (Save-PerfyLogUsersState), then
+    removes the reader's own account from the group; with -Revert restores the recorded membership
+    (Get-PerfyLogUsersRestorePlan) and removes the marker once the membership reads back as recorded. Adds the record
+    'logUsers' and the steps 'membership' (the read-back matches the request), 'membership-state' (the marker written
+    or removed) and 'service-membership' (NT SERVICE\Perfy's own 559 membership, read only, unchanged) to the result.
     .DESCRIPTION
-    -WhatIf records the plan only. The change applies to the account's tokens from its next sign-in; the result
-    says so. -TestSeam is for the non-elevated tests only.
+    Removal: a state recorded by an earlier removal that was not reverted is refused (nothing changed: run
+    dd2-user-log-users-revert first); a state folder or marker that fails its checks stops the step before any change;
+    a reader that is not a member is only recorded. Revert (BC-2620): 'add' adds the reader back and reads it back;
+    'keep' leaves the membership as it is; without a marker that passes its checks (missing, planted or invalid) the
+    membership is left as it is and the step fails. The marker is kept when the restore did not read back as
+    recorded, so a rerun finishes it. -WhatIf records the plan only and writes no marker. The change applies to the
+    account's tokens from its next sign-in; the result says so. -TestSeam (the group commands), -Root and -Admin (the
+    state folder) are for the non-elevated tests only.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)]$Result,
         [Parameter(Mandatory)][string]$ReaderSid,
         [switch]$Revert,
-        [System.Collections.IDictionary]$TestSeam = $null
+        [System.Collections.IDictionary]$TestSeam = $null,
+        [ValidateNotNullOrEmpty()][string]$Root = (Get-PerfyKnownFolder -Name ProgramData),
+        [ValidateNotNullOrEmpty()][string]$Admin = $script:AdministratorsSid
     )
-    $service = Test-PerfyGroupMember -GroupSid $script:PerformanceLogUsersSid -MemberSid $script:PerfyServiceSid -TestSeam $TestSeam
-    $change = Set-PerfyUserLogUsersMember -MemberSid $ReaderSid -Revert:$Revert -TestSeam $TestSeam -WhatIf:$WhatIfPreference
-    $Result['logUsers'] = [ordered]@{
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'Admin'
+    $seam = Get-PerfySeamSplat -Bound $PSBoundParameters -Name 'Root', 'Admin'
+    $group = $script:PerformanceLogUsersSid
+    $service = Test-PerfyGroupMember -GroupSid $group -MemberSid $script:PerfyServiceSid -TestSeam $TestSeam
+    $record = [ordered]@{
         reader          = $ReaderSid
-        request         = $(if ($Revert) { 'add back' } else { 'remove' })
-        before          = $change.before
-        after           = $change.after
-        by              = $change.by
-        attempts        = $change.attempts
-        plan            = $change.plan
+        request         = $(if ($Revert) { 'restore' } else { 'remove' })
+        recorded        = $null
+        plan            = ''
+        before          = ''
+        after           = ''
+        by              = ''
+        attempts        = ''
         effective       = 'at the next sign-in of the account'
         serviceListed   = [bool]$service.listed
         serviceReadback = $service.detail
     }
-    if ($WhatIfPreference) {
-        Add-PerfyStep -Result $Result -Name 'membership' -Ok $true -Detail ('plan only: ' + $(if ($change.plan) { $change.plan } else { 'nothing to change (' + $change.before + ')' }))
+    $Result['logUsers'] = $record
+    if (-not $Revert) {
+        # A bad state folder or marker throws here, before anything changes.
+        $earlier = Read-PerfyLogUsersState -MemberSid $ReaderSid @seam
+        if ($null -ne $earlier) {
+            $record.recorded = $earlier.listedBefore
+            $record.plan = 'refused'
+            Add-PerfyStep -Result $Result -Name 'membership' -Ok $false -Detail ('a membership recorded by an earlier dd2-user-log-users (' + $earlier.createdUtc + ', member before: ' + $earlier.listedBefore + ') was not reverted: run dd2-user-log-users-revert first; nothing was changed')
+        }
+        else {
+            $found = Test-PerfyGroupMember -GroupSid $group -MemberSid $ReaderSid -TestSeam $TestSeam
+            if ($found.failed) { throw ('the membership of ' + $ReaderSid + ' in ' + $group + ' cannot be read: ' + $found.detail) }
+            $record.recorded = [bool]$found.listed
+            $record.before = $found.detail
+            $record.after = $found.detail
+            if ($WhatIfPreference) {
+                $change = Set-PerfyUserLogUsersMember -MemberSid $ReaderSid -TestSeam $TestSeam -WhatIf
+                $record.plan = $change.plan
+                Add-PerfyStep -Result $Result -Name 'membership' -Ok $true -Detail ('plan only: record member before: ' + [bool]$found.listed + ' in ' + (Get-PerfyLogUsersStateName -MemberSid $ReaderSid) + ', then ' + $(if ($change.plan) { $change.plan } else { 'nothing to change (' + $change.before + ')' }))
+            }
+            else {
+                $marker = Save-PerfyLogUsersState -MemberSid $ReaderSid -ListedBefore ([bool]$found.listed) @seam
+                $record.marker = $marker
+                Add-PerfyStep -Result $Result -Name 'membership-state' -Ok $true -Detail ('recorded: member before the removal ' + [bool]$found.listed + ' (' + $marker + ')')
+                $change = Set-PerfyUserLogUsersMember -MemberSid $ReaderSid -TestSeam $TestSeam
+                $record.plan = $change.plan
+                $record.by = $change.by
+                $record.attempts = $change.attempts
+                $after = Test-PerfyGroupMember -GroupSid $group -MemberSid $ReaderSid -TestSeam $TestSeam
+                $record.after = $after.detail
+                $ok = (-not $after.failed) -and (-not $after.listed)
+                Add-PerfyStep -Result $Result -Name 'membership' -Ok $ok -Detail ('reader ' + $(if ($after.listed) { 'is' } else { 'is not' }) + ' a member of S-1-5-32-559 (' + $after.detail + '); by ' + $(if ($change.by) { $change.by } else { 'nothing (already so)' }))
+            }
+        }
     }
     else {
-        $after = Test-PerfyGroupMember -GroupSid $script:PerformanceLogUsersSid -MemberSid $ReaderSid -TestSeam $TestSeam
-        $ok = (-not $after.failed) -and ($after.listed -eq [bool]$Revert)
-        Add-PerfyStep -Result $Result -Name 'membership' -Ok $ok -Detail ('reader ' + $(if ($after.listed) { 'is' } else { 'is not' }) + ' a member of S-1-5-32-559 (' + $after.detail + '); by ' + $(if ($change.by) { $change.by } else { 'nothing (already so)' }))
+        $problem = ''
+        try { $state = Read-PerfyLogUsersState -MemberSid $ReaderSid @seam }
+        catch {
+            $state = $null
+            $problem = $_.Exception.Message
+        }
+        $plan = Get-PerfyLogUsersRestorePlan -State $state
+        $record.plan = $plan
+        $now = Test-PerfyGroupMember -GroupSid $group -MemberSid $ReaderSid -TestSeam $TestSeam
+        $record.before = $now.detail
+        $record.after = $now.detail
+        if ($null -ne $state) { $record.recorded = $state.listedBefore }
+        if ($plan -ceq 'unknown') {
+            $why = if ($problem) { $problem } else { 'no membership recorded by dd2-user-log-users for ' + $ReaderSid }
+            Add-PerfyStep -Result $Result -Name 'membership' -Ok $false -Detail ($why + ': the membership is left as it is (' + $now.detail + ')')
+        }
+        elseif ($plan -ceq 'keep') {
+            if (-not $PSCmdlet.ShouldProcess($state.path, 'leave the membership as it is and remove the recorded state')) {
+                Add-PerfyStep -Result $Result -Name 'membership' -Ok $true -Detail 'WhatIf: the reader was not a member before dd2-user-log-users: the membership is left as it is'
+            }
+            else {
+                Remove-PerfyLogUsersState -MemberSid $ReaderSid @seam
+                Add-PerfyStep -Result $Result -Name 'membership' -Ok $true -Detail ('the reader was not a member before dd2-user-log-users: left as it is (' + $now.detail + ')')
+                Add-PerfyStep -Result $Result -Name 'membership-state' -Ok $true -Detail ('removed ' + $state.path)
+            }
+        }
+        else {
+            # 'add': the removal took the reader out of the group, so the revert puts it back.
+            $change = Set-PerfyUserLogUsersMember -MemberSid $ReaderSid -Revert -TestSeam $TestSeam -WhatIf:$WhatIfPreference
+            $record.by = $change.by
+            $record.attempts = $change.attempts
+            if ($WhatIfPreference) {
+                Add-PerfyStep -Result $Result -Name 'membership' -Ok $true -Detail ('plan only: the reader was a member before dd2-user-log-users: ' + $(if ($change.plan) { $change.plan } else { 'nothing to change (' + $change.before + ')' }))
+            }
+            else {
+                $after = Test-PerfyGroupMember -GroupSid $group -MemberSid $ReaderSid -TestSeam $TestSeam
+                $record.after = $after.detail
+                $ok = (-not $after.failed) -and $after.listed
+                Add-PerfyStep -Result $Result -Name 'membership' -Ok $ok -Detail ('the reader was a member before dd2-user-log-users: it ' + $(if ($after.listed) { 'is' } else { 'is not' }) + ' a member of S-1-5-32-559 (' + $after.detail + '); by ' + $(if ($change.by) { $change.by } else { 'nothing (already so)' }))
+                if ($ok) {
+                    Remove-PerfyLogUsersState -MemberSid $ReaderSid @seam
+                    Add-PerfyStep -Result $Result -Name 'membership-state' -Ok $true -Detail ('removed ' + $state.path)
+                }
+            }
+        }
     }
-    $serviceAfter = Test-PerfyGroupMember -GroupSid $script:PerformanceLogUsersSid -MemberSid $script:PerfyServiceSid -TestSeam $TestSeam
+    $serviceAfter = Test-PerfyGroupMember -GroupSid $group -MemberSid $script:PerfyServiceSid -TestSeam $TestSeam
     Add-PerfyStep -Result $Result -Name 'service-membership' -Ok ($serviceAfter.listed -eq $service.listed) -Detail ('NT SERVICE\Perfy in S-1-5-32-559: ' + $serviceAfter.detail + ' (unchanged by this step)')
 }
 
-Export-ModuleMember -Function Set-PerfyUserLogUsersMember, Invoke-PerfyUserLogUsersStep
+Export-ModuleMember -Function Set-PerfyUserLogUsersMember, Get-PerfyLogUsersStateName, Save-PerfyLogUsersState, Read-PerfyLogUsersState,
+    Remove-PerfyLogUsersState, Get-PerfyLogUsersRestorePlan, Invoke-PerfyUserLogUsersStep
 
 #region M9 staged PawnIO batch (M9.18; security-architecture.md 6.2, SG5; DEC-105 Q4)
 #
@@ -6829,7 +7546,7 @@ function Get-PerfyPawnioPayloadProblem {
     foreach ($n in $Expected.Keys) {
         $path = Join-Path $Payload $n
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $null = $out.Add('the payload lacks ' + $n); continue }
-        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path -ErrorAction Stop).Hash
         if ($hash -cne $Expected[$n]) { $null = $out.Add($n + ' has SHA-256 ' + $hash + ', not the pin ' + $Expected[$n]) }
     }
     return [string[]]@($out)
@@ -6896,7 +7613,7 @@ function Get-PerfyDriverImageHash {
     if ($null -eq $key) { return '' }
     try { $image = [string]$key.GetValue('ImagePath', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
     finally { $key.Dispose() }
-    return (Get-FileHash -Algorithm SHA256 -LiteralPath (Resolve-PerfyDriverImagePath -ImagePath $image)).Hash
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath (Resolve-PerfyDriverImagePath -ImagePath $image) -ErrorAction Stop).Hash
 }
 
 function Get-PerfyPawnioDriverProblem {
@@ -6934,7 +7651,7 @@ function Get-PerfyPawnioLibProblem {
     if ((($Folder -cne $script:PerfyPawnioDir) -or ($Sha256 -cne $script:PawnioLibSha256)) -and (Test-PerfyElevated)) { throw 'Folder and Sha256 are for non-elevated tests only' }
     $lib = Join-Path $Folder 'PawnIOLib.dll'
     if (-not (Test-Path -LiteralPath $lib -PathType Leaf)) { return ('PawnIOLib.dll is missing in ' + $Folder) }
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $lib).Hash
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $lib -ErrorAction Stop).Hash
     if ($hash -cne $Sha256) { return ('PawnIOLib.dll has SHA-256 ' + $hash + ', not the pinned build') }
     return ''
 }
@@ -6958,11 +7675,11 @@ function Get-PerfyPawnioStageCommand {
     if (-not (Test-Path -LiteralPath $Broker -PathType Leaf)) { throw ('no perfy-broker.exe at ' + $Broker) }
     $arguments = New-Object System.Collections.ArrayList
     $null = $arguments.Add('--payload')
-    $null = $arguments.Add([System.IO.Path]::GetFullPath($Broker) + '=' + (Get-FileHash -Algorithm SHA256 -LiteralPath $Broker).Hash)
+    $null = $arguments.Add([System.IO.Path]::GetFullPath($Broker) + '=' + (Get-FileHash -Algorithm SHA256 -LiteralPath $Broker -ErrorAction Stop).Hash)
     foreach ($n in $Expected.Keys) {
         $path = [System.IO.Path]::GetFullPath((Join-Path $Modules $n))
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw ('the module folder lacks ' + $n) }
-        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path -ErrorAction Stop).Hash
         if ($hash -cne $Expected[$n]) { throw ($n + ' has SHA-256 ' + $hash + ', not the pin') }
         $null = $arguments.Add('--payload')
         $null = $arguments.Add($path + '=' + $hash)
@@ -7479,11 +8196,100 @@ function Get-PerfySeamSplat {
     return $out
 }
 
+# The markers of the state folder, shared by every staged step that restores a state it recorded (N3-F07R-03): one
+# file per recorded state, named by -Name (letters, digits, dots and dashes, ending in .json), a JSON object whose kind
+# and version 1 identify it. -Label names the marker in errors ('DNS log state').
+
+function Save-PerfyAdminStateMarker {
+    <#
+    .SYNOPSIS
+    Writes a state record that a later staged step restores into <state folder>\<Name> (the folder is created when
+    missing, Get-PerfyAdminStateFolder -Create; the file is created new, never reused: an existing marker or any file
+    at its name is an error) and reads it back; returns its path. -State is the record, its kind and version first;
+    -Action is the text of the ShouldProcess request. -Root and -Admin are test seams.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][ValidatePattern('\A[A-Za-z0-9][A-Za-z0-9.-]{0,120}\.json\z')][string]$Name,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$State,
+        [Parameter(Mandatory)][string]$Label,
+        [Parameter(Mandatory)][string]$Action,
+        [ValidateNotNullOrEmpty()][string]$Root = (Get-PerfyKnownFolder -Name ProgramData),
+        [ValidateNotNullOrEmpty()][string]$Admin = $script:AdministratorsSid
+    )
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'Admin'
+    $seam = Get-PerfySeamSplat -Bound $PSBoundParameters -Name 'Root', 'Admin'
+    $folder = Get-PerfyAdminStateFolder -Create @seam -WhatIf:$WhatIfPreference
+    $path = Join-Path $folder $Name
+    if (-not $PSCmdlet.ShouldProcess($path, $Action)) { return $path }
+    $json = ConvertTo-Json -InputObject $State -Depth 2
+    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($json)
+    # CreateNew: a marker of an earlier step (or a file at its name) is never replaced.
+    $stream = New-Object System.IO.FileStream($path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    }
+    finally { $stream.Dispose() }
+    if ([System.IO.File]::ReadAllText($path) -cne $json) { throw ('the ' + $Label + ' read back differs from the one written') }
+    return $path
+}
+
+function Read-PerfyAdminStateMarker {
+    <#
+    .SYNOPSIS
+    Reads a marker written by Save-PerfyAdminStateMarker: $null when the state folder or the marker does not exist,
+    {path, label, data} when it is a regular file of at most 64 KiB holding a JSON object of the given kind and
+    version 1, an error naming -Label otherwise (a state folder that fails its checks, a marker that is a folder or a
+    reparse point, larger than 64 KiB, not valid JSON, not an object, of another kind or version). The caller checks
+    the other fields (Get-PerfyAdminStateField). -Root and -Admin are test seams.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][ValidatePattern('\A[A-Za-z0-9][A-Za-z0-9.-]{0,120}\.json\z')][string]$Name,
+        [Parameter(Mandatory)][string]$Kind,
+        [Parameter(Mandatory)][string]$Label,
+        [ValidateNotNullOrEmpty()][string]$Root = (Get-PerfyKnownFolder -Name ProgramData),
+        [ValidateNotNullOrEmpty()][string]$Admin = $script:AdministratorsSid
+    )
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'Admin'
+    $seam = Get-PerfySeamSplat -Bound $PSBoundParameters -Name 'Root', 'Admin'
+    $folder = Get-PerfyAdminStateFolder @seam
+    if ($folder -eq '') { return $null }
+    $path = Join-Path $folder $Name
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    $file = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if ($file.PSIsContainer -or ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw ('the ' + $Label + ' is not a regular file: ' + $path) }
+    if ($file.Length -gt 64KB) { throw ('the ' + $Label + ' is larger than 64 KiB: ' + $path) }
+    try { $data = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($path)) }
+    catch { throw ('the ' + $Label + ' is not valid JSON: ' + $path) }
+    if ($data -isnot [System.Management.Automation.PSCustomObject]) { throw ('the ' + $Label + ' is not an object: ' + $path) }
+    $marker = [pscustomobject]@{ path = $path; label = $Label; data = $data }
+    if ((Get-PerfyAdminStateField -Marker $marker -Name 'kind') -cne $Kind) { throw ('the file is not a ' + $Label + ': ' + $path) }
+    if ((Get-PerfyAdminStateField -Marker $marker -Name 'version') -ne 1) { throw ('unsupported ' + $Label + ' version: ' + $path) }
+    return $marker
+}
+
+function Get-PerfyAdminStateField {
+    <#
+    .SYNOPSIS
+    A field of a marker read by Read-PerfyAdminStateMarker; a missing field is an error that names the marker.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Marker, [Parameter(Mandatory)][string]$Name)
+    $p = $Marker.data.PSObject.Properties[$Name]
+    if ($null -eq $p) { throw ('the ' + $Marker.label + ' has no ' + $Name + ': ' + $Marker.path) }
+    return $p.Value
+}
+
 function Save-PerfyDnsLogState {
     <#
     .SYNOPSIS
     Records the DNS Client log's state found by dns-log-enable in <state folder>\dns-log.json (created new, never
-    reused: an existing marker is an error) and reads it back; returns its path. -Root and -Admin are test seams.
+    reused: an existing marker is an error) and reads it back (Save-PerfyAdminStateMarker); returns its path. -Root
+    and -Admin are test seams.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     [OutputType([string])]
@@ -7494,21 +8300,9 @@ function Save-PerfyDnsLogState {
     )
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'Admin'
     $seam = Get-PerfySeamSplat -Bound $PSBoundParameters -Name 'Root', 'Admin'
-    $folder = Get-PerfyAdminStateFolder -Create @seam -WhatIf:$WhatIfPreference
-    $path = Join-Path $folder $script:DnsLogStateFile
     $state = [ordered]@{ kind = $script:DnsLogStateKind; version = 1; log = $script:DnsClientLog; enabledBefore = $EnabledBefore; createdUtc = [DateTime]::UtcNow.ToString('o') }
-    if (-not $PSCmdlet.ShouldProcess($path, 'record the DNS Client log state (enabled: ' + $EnabledBefore + ')')) { return $path }
-    $json = ConvertTo-Json -InputObject $state -Depth 2
-    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($json)
-    # CreateNew: a marker of an earlier enable (or a file at its name) is never replaced.
-    $stream = New-Object System.IO.FileStream($path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-    try {
-        $stream.Write($bytes, 0, $bytes.Length)
-        $stream.Flush($true)
-    }
-    finally { $stream.Dispose() }
-    if ([System.IO.File]::ReadAllText($path) -cne $json) { throw 'the DNS log state read back differs from the one written' }
-    return $path
+    $action = 'record the DNS Client log state (enabled: ' + $EnabledBefore + ')'
+    return (Save-PerfyAdminStateMarker -Name $script:DnsLogStateFile -State $state -Label 'DNS log state' -Action $action @seam -WhatIf:$WhatIfPreference)
 }
 
 function Read-PerfyDnsLogState {
@@ -7517,7 +8311,7 @@ function Read-PerfyDnsLogState {
     Reads the marker written by Save-PerfyDnsLogState: $null when the state folder or the marker does not exist,
     {path, enabledBefore, createdUtc} when it passes its checks, an error otherwise (a state folder that fails its
     checks, a marker that is a folder or a reparse point, larger than 64 KiB, not valid JSON, of another kind,
-    version or log, or without a boolean state). -Root and -Admin are test seams.
+    version or log, or without a boolean state; Read-PerfyAdminStateMarker). -Root and -Admin are test seams.
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -7527,29 +8321,13 @@ function Read-PerfyDnsLogState {
     )
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'Admin'
     $seam = Get-PerfySeamSplat -Bound $PSBoundParameters -Name 'Root', 'Admin'
-    $folder = Get-PerfyAdminStateFolder @seam
-    if ($folder -eq '') { return $null }
-    $path = Join-Path $folder $script:DnsLogStateFile
-    if (-not (Test-Path -LiteralPath $path)) { return $null }
-    $file = Get-Item -LiteralPath $path -Force -ErrorAction Stop
-    if ($file.PSIsContainer -or ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw ('the DNS log state is not a regular file: ' + $path) }
-    if ($file.Length -gt 64KB) { throw ('the DNS log state is larger than 64 KiB: ' + $path) }
-    try { $data = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($path)) }
-    catch { throw ('the DNS log state is not valid JSON: ' + $path) }
-    if ($data -isnot [System.Management.Automation.PSCustomObject]) { throw ('the DNS log state is not an object: ' + $path) }
-    $field = {
-        param([string]$Name)
-        $p = $data.PSObject.Properties[$Name]
-        if ($null -eq $p) { throw ('the DNS log state has no ' + $Name + ': ' + $path) }
-        return $p.Value
-    }
-    if ((& $field 'kind') -cne $script:DnsLogStateKind) { throw ('the file is not a DNS log state: ' + $path) }
-    if ((& $field 'version') -ne 1) { throw ('unsupported DNS log state version: ' + $path) }
-    if ((& $field 'log') -cne $script:DnsClientLog) { throw ('the DNS log state names another log: ' + $path) }
-    $enabled = & $field 'enabledBefore'
-    if ($enabled -isnot [bool]) { throw ('the DNS log state holds no boolean state: ' + $path) }
-    $created = & $field 'createdUtc'
-    return [pscustomobject]@{ path = $path; enabledBefore = $enabled; createdUtc = [string]$created }
+    $marker = Read-PerfyAdminStateMarker -Name $script:DnsLogStateFile -Kind $script:DnsLogStateKind -Label 'DNS log state' @seam
+    if ($null -eq $marker) { return $null }
+    if ((Get-PerfyAdminStateField -Marker $marker -Name 'log') -cne $script:DnsClientLog) { throw ('the DNS log state names another log: ' + $marker.path) }
+    $enabled = Get-PerfyAdminStateField -Marker $marker -Name 'enabledBefore'
+    if ($enabled -isnot [bool]) { throw ('the DNS log state holds no boolean state: ' + $marker.path) }
+    $created = Get-PerfyAdminStateField -Marker $marker -Name 'createdUtc'
+    return [pscustomobject]@{ path = $marker.path; enabledBefore = $enabled; createdUtc = [string]$created }
 }
 
 function Remove-PerfyDnsLogState {
@@ -7733,8 +8511,8 @@ function Invoke-PerfyDnsLogStep {
     Add-PerfyStep -Result $Result -Name 'dns-log-state' -Ok $true -Detail ('removed ' + $state.path)
 }
 
-Export-ModuleMember -Function Get-PerfyAdminStateFolder, Save-PerfyDnsLogState, Read-PerfyDnsLogState, Remove-PerfyDnsLogState, Get-PerfyDnsLogRestorePlan,
-    Get-PerfyDnsLogEnabled, Get-PerfyDnsLogRecordCount, Invoke-PerfyDnsLogStep
+Export-ModuleMember -Function Get-PerfyAdminStateFolder, Save-PerfyAdminStateMarker, Read-PerfyAdminStateMarker, Get-PerfyAdminStateField, Save-PerfyDnsLogState, Read-PerfyDnsLogState,
+    Remove-PerfyDnsLogState, Get-PerfyDnsLogRestorePlan, Get-PerfyDnsLogEnabled, Get-PerfyDnsLogRecordCount, Invoke-PerfyDnsLogStep
 #endregion SG6-09 DNS Client log
 
 #region SG6 standard-user cases (SG6D-F07; DEC-148 item 4: MSI-T2c, T6 to T9)
@@ -7742,9 +8520,9 @@ Export-ModuleMember -Function Get-PerfyAdminStateFolder, Save-PerfyDnsLogState, 
 # step std-account-create makes it (Users only, a random password shown once in the elevated window and never written
 # to a file, a transcript or a result) and a case folder C:\ProgramData\PerfyStd-<UTC>-<hex> that holds the case script
 # and the package (the account reads them, writes only results\). The user starts the case script with runas; the
-# staged step std-account-remove copies results\ into its own results folder and deletes the account (SAM), its profile
-# (through Win32_UserProfile, the operating system's own removal) and the case folder (item by item after a check for
-# reparse points).
+# staged step std-account-remove deletes the account (SAM), ends its processes and removes its profile (through
+# Win32_UserProfile, the operating system's own removal), and only once all three read back gone copies results\ into
+# its own results folder and deletes the case folder (item by item after a check for reparse points).
 $script:StandardAccountPattern = '\Aperfytest[0-9a-f]{8}\z'
 $script:StandardFolderPattern = '\APerfyStd-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\z'
 $script:UsersSid = 'S-1-5-32-545'
@@ -7848,9 +8626,13 @@ function New-PerfyStandardTestAccount {
     case script and the package from the bundle's payload, and the runas command. Returns the password, which the
     caller shows once and forgets; $Result.standard holds the account, its SID, the folder, the ProductCode and the
     runas command, never the password. Throws (so the password is never shown) when the Users membership is not
-    confirmed, an Administrators membership is found or the copied package's hash differs (N3-F07R-10). Refuses when
-    a genuine case folder this tool created exists already; a foreign PerfyStd-* folder is ignored (N3-F07R-14).
-    -WhatIf records the plan and returns $null. -Root, -Stamp, -Hex, -Products and -Admin are the test seams.
+    confirmed, an Administrators membership is found or the copied package's hash differs (N3-F07R-10); before the
+    error goes on, what this call made is deleted again, the case folder and then the account (std-rollback,
+    N4-PS-03, BC-145), so nothing is left that only std-account-remove could find, and the error names
+    std-account-remove only when that rollback did not complete. Refuses when a test account or a genuine case folder
+    this tool created exists already; a foreign PerfyStd-* folder is ignored (N3-F07R-14). -WhatIf records the plan
+    and returns $null. -Root, -Stamp, -Hex, -Products, -Admin and -TestSeam (the account calls,
+    Get-PerfyStandardCommand) are the test seams.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     [OutputType([string])]
@@ -7861,17 +8643,19 @@ function New-PerfyStandardTestAccount {
         [string]$Stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture),
         [string]$Hex = [guid]::NewGuid().ToString('N').Substring(0, 8),
         [AllowEmptyCollection()][string[]]$Products = @(Get-PerfyRelatedProduct),
-        [string]$Admin = 'BA'
+        [string]$Admin = 'BA',
+        [System.Collections.IDictionary]$TestSeam = $null
     )
-    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'Stamp', 'Hex', 'Products', 'Admin'
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'Stamp', 'Hex', 'Products', 'Admin', 'TestSeam'
+    $command = Get-PerfyStandardCommand -TestSeam $TestSeam
     if (@($Products).Count -ne 1) { throw ('expected exactly one installed Perfy product, found ' + @($Products).Count) }
     $name = 'perfytest' + $Hex
     $folderName = 'PerfyStd-' + $Stamp + '-' + $Hex
     if (($name -cnotmatch $script:StandardAccountPattern) -or ($folderName -cnotmatch $script:StandardFolderPattern)) { throw 'the account or folder name is not well formed' }
-    if (@(Get-PerfyStandardTestAccount).Count -gt 0) { throw 'a temporary test account exists already; run std-account-remove first' }
+    if (@(& $command.accounts).Count -gt 0) { throw 'a temporary test account exists already; run std-account-remove first' }
     # Only a genuine case folder this tool created (owner Administrators, protected DACL) blocks a new batch; a folder
     # a standard user planted in ProgramData is ignored (N3-F07R-14).
-    $priorFolders = @(Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -cmatch $script:StandardFolderPattern })
+    $priorFolders = @(Get-PerfyStandardFolderCandidate -Root $Root)
     $prior = @($priorFolders | Where-Object { $null -ne (Test-PerfyStandardFolder -Path $_.FullName -Admin $Admin) })
     if (@($prior).Count -gt 0) { throw ('a case folder exists already; run std-account-remove first: ' + (@($prior | ForEach-Object { $_.Name }) -join ', ')) }
     $ignored = @($priorFolders | Where-Object { $null -eq (Test-PerfyStandardFolder -Path $_.FullName -Admin $Admin) } | ForEach-Object { $_.Name })
@@ -7894,52 +8678,86 @@ function New-PerfyStandardTestAccount {
         return $null
     }
     $password = Get-PerfyRandomPassword
-    $computer = [ADSI]('WinNT://' + [System.Environment]::MachineName + ',computer')
-    $user = $computer.Create('User', $name)
-    $user.SetPassword($password)
-    $user.Put('Description', 'Perfy SG6 standard-user cases, temporary: std-account-remove deletes it')
-    $user.Put('UserFlags', $script:StandardAccountFlags)
-    $user.SetInfo()
-    # N3-F07R-11: the account expires one day ahead, so an un-removed account cannot linger.
-    $expiry = (Get-Date).AddDays(1)
-    $user.Put('AccountExpirationDate', $expiry)
-    $user.SetInfo()
-    $readExpiry = $null
-    try { $readExpiry = [datetime]$user.AccountExpirationDate.Value } catch { $readExpiry = $null }
-    $sid = (New-Object System.Security.Principal.NTAccount($name)).Translate([System.Security.Principal.SecurityIdentifier]).Value
-    $Result.standard.sid = $sid
-    $Result.standard.expiry = $(if ($null -ne $readExpiry) { $readExpiry.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture) } else { 'unread' })
-    $users = Test-PerfyGroupMember -GroupSid $script:UsersSid -MemberSid $sid
-    if (-not $users.listed) {
-        $group = (New-Object System.Security.Principal.SecurityIdentifier($script:UsersSid)).Translate([System.Security.Principal.NTAccount]).Value.Split('\')[-1]
-        ([ADSI]('WinNT://' + [System.Environment]::MachineName + '/' + $group + ',group')).Add('WinNT://' + [System.Environment]::MachineName + '/' + $name + ',user')
+    # N4-PS-03 (BC-145): what this call made, recorded as soon as it exists, so the failure path deletes it again.
+    $made = @{ account = $false; folder = $false }
+    try {
+        $user = & $command.newUser $name
+        # The password goes to the account object's method, never to a command or function parameter (N3-F07R-09).
+        $null = $user.SetPassword($password)
+        $null = $user.Put('Description', 'Perfy SG6 standard-user cases, temporary: std-account-remove deletes it')
+        $null = $user.Put('UserFlags', $script:StandardAccountFlags)
+        $null = $user.SetInfo()
+        $made.account = $true
+        # N3-F07R-11: the account expires one day ahead, so an un-removed account cannot linger.
+        $expiry = (Get-Date).AddDays(1)
+        $null = $user.Put('AccountExpirationDate', $expiry)
+        $null = $user.SetInfo()
+        $readExpiry = $null
+        try { $readExpiry = [datetime]$user.AccountExpirationDate.Value } catch { $readExpiry = $null }
+        $sid = [string](& $command.accountSid $name)
+        $Result.standard.sid = $sid
+        $Result.standard.expiry = $(if ($null -ne $readExpiry) { $readExpiry.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture) } else { 'unread' })
+        $users = & $command.member $sid
+        if (-not $users.listed) { $null = & $command.addUsers $name }
+        # BC-2623: not $admin, which is the -Admin parameter (PowerShell names ignore case) that the SDDL below needs.
+        $inAdministrators = & $command.adminMember $sid
+        $users = & $command.member $sid
+        $expiryOk = ($null -ne $readExpiry) -and ($readExpiry.ToUniversalTime() -le [DateTime]::UtcNow.AddDays(1).AddHours(1))
+        Add-PerfyStep -Result $Result -Name 'std-account' -Ok ($users.listed -and -not $inAdministrators.member -and $expiryOk) -Detail ('Users ' + $users.listed + ', Administrators ' + $inAdministrators.member + ', expiry ' + $Result.standard.expiry)
+        # N3-F07R-10: a bad membership or expiry stops here, before the case folder and before the password is shown.
+        if (-not ($users.listed -and -not $inAdministrators.member -and $expiryOk)) { throw ('the account membership or expiry is wrong (Users ' + $users.listed + ', Administrators ' + $inAdministrators.member + ', expiry ' + $Result.standard.expiry + ')') }
+        $null = New-PerfyProtectedFolder -Path $folder -Sddl (Get-PerfyStandardFolderSddl -AccountSid $sid -Admin $Admin)
+        $made.folder = $true
+        $null = New-PerfyProtectedFolder -Path (Join-Path $folder 'results') -Sddl (Get-PerfyStandardFolderSddl -AccountSid $sid -Results -Admin $Admin)
+        Copy-Item -LiteralPath $case -Destination (Join-Path $folder $script:StandardCaseScript) -ErrorAction Stop
+        Copy-Item -LiteralPath $staged.package -Destination (Join-Path $folder $packageName) -ErrorAction Stop
+        $copied = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $folder $packageName) -ErrorAction Stop).Hash
+        Add-PerfyStep -Result $Result -Name 'std-folder' -Ok ($copied -ceq $staged.sha256) -Detail $folder
+        if ($copied -cne $staged.sha256) { throw ('the copied package hash differs from the audited one (' + $copied + ' != ' + $staged.sha256 + ')') }
     }
-    $admin = Test-PerfyGroupMember -GroupSid $script:AdministratorsSid -MemberSid $sid
-    $users = Test-PerfyGroupMember -GroupSid $script:UsersSid -MemberSid $sid
-    $expiryOk = ($null -ne $readExpiry) -and ($readExpiry.ToUniversalTime() -le [DateTime]::UtcNow.AddDays(1).AddHours(1))
-    Add-PerfyStep -Result $Result -Name 'std-account' -Ok ($users.listed -and -not $admin.member -and $expiryOk) -Detail ('Users ' + $users.listed + ', Administrators ' + $admin.member + ', expiry ' + $Result.standard.expiry)
-    # N3-F07R-10: a bad membership or expiry stops here, before the case folder and before the password is shown.
-    if (-not ($users.listed -and -not $admin.member -and $expiryOk)) { throw ('the account membership or expiry is wrong (Users ' + $users.listed + ', Administrators ' + $admin.member + ', expiry ' + $Result.standard.expiry + '): run std-account-remove') }
-    $null = New-PerfyProtectedFolder -Path $folder -Sddl (Get-PerfyStandardFolderSddl -AccountSid $sid -Admin $Admin)
-    $null = New-PerfyProtectedFolder -Path (Join-Path $folder 'results') -Sddl (Get-PerfyStandardFolderSddl -AccountSid $sid -Results -Admin $Admin)
-    Copy-Item -LiteralPath $case -Destination (Join-Path $folder $script:StandardCaseScript)
-    Copy-Item -LiteralPath $staged.package -Destination (Join-Path $folder $packageName)
-    $copied = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $folder $packageName)).Hash
-    Add-PerfyStep -Result $Result -Name 'std-folder' -Ok ($copied -ceq $staged.sha256) -Detail $folder
-    if ($copied -cne $staged.sha256) { throw ('the copied package hash differs from the audited one (' + $copied + ' != ' + $staged.sha256 + '): run std-account-remove') }
+    catch {
+        $why = $_.Exception.Message
+        $password = $null
+        # N4-PS-03 (BC-145): the case folder, then the account, are deleted again before the error goes on. The
+        # password was never shown, so no logon as the account can have happened and nothing else writes the folder.
+        $undo = New-Object System.Collections.ArrayList
+        if ($made.folder) {
+            try { $null = Remove-PerfyTreeItemByItem -Path $folder -WhatIf:$false; $null = $undo.Add('case folder deleted') }
+            catch { $null = $undo.Add('case folder left: ' + $_.Exception.Message) }
+        }
+        $exists = $made.account
+        if (-not $exists) { try { $exists = @(@(& $command.accounts) | Where-Object { [string]$_.name -ceq $name }).Count -gt 0 } catch { $exists = $true } }
+        if ($exists) {
+            try {
+                $null = & $command.deleteAccount $name
+                if (@(@(& $command.accounts) | Where-Object { [string]$_.name -ceq $name }).Count -gt 0) { throw 'the account is still listed after its deletion' }
+                $null = $undo.Add('account deleted')
+            }
+            catch { $null = $undo.Add('account left: ' + $_.Exception.Message) }
+        }
+        $left = @($undo | Where-Object { $_.Contains(' left: ') })
+        $detail = if ($undo.Count -eq 0) { 'nothing was made' } else { $undo -join '; ' }
+        Add-PerfyStep -Result $Result -Name 'std-rollback' -Ok ($left.Count -eq 0) -Detail $detail
+        if ($left.Count -eq 0) { throw ($why + '; nothing of it is left (' + $detail + ')') }
+        throw ($why + '; the rollback did not complete (' + $detail + '): run std-account-remove')
+    }
     return $password
 }
 
-function Show-PerfySecretOnce {
+function Get-PerfyStandardFolderCandidate {
     <#
     .SYNOPSIS
-    Writes lines straight to the console window, outside the PowerShell host, so that no transcript, result or log
-    records them (the caller also stops its transcript around the call). Used once, for a test account's password.
+    The folders under Root named like a case folder (PerfyStd-*): none when Root does not exist; a listing that
+    fails stops the caller (W2PR-F01, BC-2711), so a root it cannot read is never taken for a root without case
+    folders. Only a root that does not exist reads as empty: Test-Path read a root whose attributes cannot be read
+    as missing in PowerShell 7 (and threw in 5.1), so the root is read with Get-Item and only its
+    ItemNotFoundException is taken as missing, the same in both shells (W2S-F04).
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string[]]$Line)
-    foreach ($l in $Line) { [System.Console]::Out.WriteLine($l) }
-    [System.Console]::Out.Flush()
+    param([Parameter(Mandatory)][string]$Root)
+    try { $null = Get-Item -LiteralPath $Root -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return }
+    Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction Stop | Where-Object { $_.Name -cmatch $script:StandardFolderPattern }
 }
 
 function Test-PerfyStandardFolder {
@@ -7947,11 +8765,11 @@ function Test-PerfyStandardFolder {
     .SYNOPSIS
     Whether a PerfyStd-* folder is a genuine case folder this tool created, and the account SID embedded in it:
     not a reparse point, a real directory owned by Administrators (S-1-5-32-544), its DACL exactly
-    Get-PerfyStandardFolderSddl for an account SID, and its results\ subfolder likewise. Returns {path, accountSid}
-    when it is, $null otherwise. A standard user cannot create a folder owned by Administrators, so this proves the
-    folder is Perfy's; the embedded SID is the durable record of the account, read before the account is deleted
-    (N3-F07R-02, BC-14). -Admin is the test seam (the current user in place of Administrators, as owner and as the
-    full-control ACE).
+    Get-PerfyStandardFolderSddl for an account SID, and its results\ subfolder, when there, likewise (N4-PS-03).
+    Returns {path, accountSid} when it is, $null otherwise. A standard user cannot create a folder owned by
+    Administrators, so this proves the folder is Perfy's; the embedded SID is the durable record of the account, read
+    before the account is deleted (N3-F07R-02, BC-14). -Admin is the test seam (the current user in place of
+    Administrators, as owner and as the full-control ACE).
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -7969,12 +8787,19 @@ function Test-PerfyStandardFolder {
     if ($access -cnotmatch '\(A;OICI;0x1200a9;;;(S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+)\)') { return $null }
     $sid = $Matches[1]
     if ((Get-PerfySddlDacl -Sddl $access) -cne (Get-PerfySddlDacl -Sddl (Get-PerfyStandardFolderSddl -AccountSid $sid -Admin $Admin))) { return $null }
+    # N4-PS-03: a case folder whose results\ is gone (moved out or deleted by the account, which holds DELETE on it, or
+    # a deletion that stopped part way) is still this tool's, as its owner and DACL prove, and the account cannot add
+    # anything back to it (read and execute only). A results\ that is there must pass the same checks; a listing that
+    # fails refuses the folder.
     $results = Join-Path $Path 'results'
-    $ritem = Get-Item -LiteralPath $results -Force -ErrorAction SilentlyContinue
-    if (($null -eq $ritem) -or -not $ritem.PSIsContainer -or ($ritem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return $null }
-    $racl = Get-Acl -LiteralPath $results -ErrorAction SilentlyContinue
-    if (($null -eq $racl) -or ($racl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -cne $ownerSid)) { return $null }
-    if ((Get-PerfySddlDacl -Sddl $racl.GetSecurityDescriptorSddlForm('Access')) -cne (Get-PerfySddlDacl -Sddl (Get-PerfyStandardFolderSddl -AccountSid $sid -Results -Admin $Admin))) { return $null }
+    try { $entries = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop | Where-Object { $_.Name -ieq 'results' }) } catch { return $null }
+    if ($entries.Count -gt 0) {
+        $ritem = $entries[0]
+        if (-not $ritem.PSIsContainer -or ($ritem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return $null }
+        $racl = Get-Acl -LiteralPath $results -ErrorAction SilentlyContinue
+        if (($null -eq $racl) -or ($racl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -cne $ownerSid)) { return $null }
+        if ((Get-PerfySddlDacl -Sddl $racl.GetSecurityDescriptorSddlForm('Access')) -cne (Get-PerfySddlDacl -Sddl (Get-PerfyStandardFolderSddl -AccountSid $sid -Results -Admin $Admin))) { return $null }
+    }
     return [pscustomobject]@{ path = $item.FullName; accountSid = $sid }
 }
 
@@ -7993,53 +8818,145 @@ function Get-PerfyStandardResultFile {
     $out = New-Object System.Collections.ArrayList
     foreach ($f in @(Get-ChildItem -LiteralPath $Results -File -Force -ErrorAction SilentlyContinue)) {
         if ($f.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
-        $owner = (Get-Acl -LiteralPath $f.FullName).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        $owner = (Get-Acl -LiteralPath $f.FullName -ErrorAction Stop).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
         if ($owner -cne $AccountSid) { continue }
         $null = $out.Add([pscustomobject]@{ path = $f.FullName; name = $f.Name; length = [long]$f.Length })
     }
     return @($out)
 }
 
-function Get-PerfyAccountProcessId {
+# The operating-system calls of std-account-create and std-account-remove: the test accounts, a new account object
+# and the deletion of one (SAM, through ADSI), an account's SID, the processes of an account and the end of one, its
+# profile and the removal of one (Win32_UserProfile), its Users and Administrators memberships and the Users add, and
+# the result files it owns. -TestSeam (Get-PerfyStandardCommand) puts other calls in their place in the non-elevated
+# tests only, so the order of the steps, their gates and their rollback run on the production code path while nothing
+# of this machine is read, created, changed or ended through them (N4-PS-03, N4-PS-04, N4-PS-11, BC-2622). The
+# password never goes through these calls: only the account object's SetPassword method gets it (N3-F07R-09).
+$script:StandardCommand = @{
+    accounts      = { Get-PerfyStandardTestAccount }
+    newUser       = { param([string]$Name) ([ADSI]('WinNT://' + [System.Environment]::MachineName + ',computer')).Create('User', $Name) }
+    accountSid    = { param([string]$Name) (New-Object System.Security.Principal.NTAccount($Name)).Translate([System.Security.Principal.SecurityIdentifier]).Value }
+    addUsers      = {
+        param([string]$Name)
+        $group = (New-Object System.Security.Principal.SecurityIdentifier($script:UsersSid)).Translate([System.Security.Principal.NTAccount]).Value.Split('\')[-1]
+        ([ADSI]('WinNT://' + [System.Environment]::MachineName + '/' + $group + ',group')).Add('WinNT://' + [System.Environment]::MachineName + '/' + $Name + ',user')
+    }
+    adminMember   = { param([string]$Sid) Test-PerfyGroupMember -GroupSid $script:AdministratorsSid -MemberSid $Sid }
+    deleteAccount = { param([string]$Name) ([ADSI]('WinNT://' + [System.Environment]::MachineName + ',computer')).Delete('User', $Name) }
+    processes     = { param([string]$Sid) Get-PerfyAccountProcess -Sid $Sid }
+    stopProcess   = { param([int]$Id, $Created) Stop-PerfyProcessIfSame -Id $Id -Created $Created }
+    profiles      = { param([string]$Sid) Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $Sid + "'") -ErrorAction Stop }
+    removeProfile = { param($UserProfile) Remove-CimInstance -InputObject $UserProfile -ErrorAction Stop }
+    member        = { param([string]$Sid) Test-PerfyGroupMember -GroupSid $script:UsersSid -MemberSid $Sid }
+    resultFiles   = { param([string]$Results, [string]$AccountSid) Get-PerfyStandardResultFile -Results $Results -AccountSid $AccountSid }
+}
+
+function Get-PerfyStandardCommand {
+    # The calls of $script:StandardCommand with the entries of -TestSeam in their place. -TestSeam is refused in an
+    # elevated session (BC-171), so a staged step always makes the real calls.
+    [OutputType([hashtable])]
+    param([System.Collections.IDictionary]$TestSeam)
+    if (($null -ne $TestSeam) -and (Test-PerfyElevated)) { throw 'TestSeam is for non-elevated tests only' }
+    $command = @{}
+    foreach ($key in $script:StandardCommand.Keys) { $command[$key] = $script:StandardCommand[$key] }
+    if ($null -ne $TestSeam) {
+        foreach ($key in $TestSeam.Keys) {
+            if (-not $command.ContainsKey($key)) { throw ('unknown standard-account command: ' + $key) }
+            $command[$key] = $TestSeam[$key]
+        }
+    }
+    return $command
+}
+
+function Get-PerfyAccountProcess {
     <#
     .SYNOPSIS
-    The process IDs whose token owner SID is $Sid, from Win32_Process and its GetOwnerSid method (the owner a process
-    cannot rewrite, BC-192). -Processes is the test seam (objects with processId and ownerSid).
+    The processes whose token owner SID is $Sid, as {id, created}: from Win32_Process and its GetOwnerSid method (the
+    owner a process cannot rewrite, BC-192), with the creation time (UTC) that binds a later end to the process read
+    here (Stop-PerfyProcessIfSame, BC-148). A failed list throws, so the caller reports it instead of counting no
+    process. -Processes is the test seam (objects with processId, ownerSid and created).
     #>
     [CmdletBinding()]
-    [OutputType([int[]])]
+    [OutputType([object[]])]
     param([Parameter(Mandatory)][string]$Sid, [object[]]$Processes = $null)
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Processes'
     $out = New-Object System.Collections.ArrayList
     if ($null -ne $Processes) {
-        foreach ($p in @($Processes)) { if ([string]$p.ownerSid -ceq $Sid) { $null = $out.Add([int]$p.processId) } }
-        return [int[]]@($out)
+        foreach ($p in @($Processes)) { if ([string]$p.ownerSid -ceq $Sid) { $null = $out.Add([pscustomobject]@{ id = [int]$p.processId; created = $p.created }) } }
+        return @($out)
     }
     Import-Module ($PSHOME + '\Modules\CimCmdlets')
     # A failed list throws: the caller reports it instead of counting no process.
     foreach ($p in @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)) {
         $owner = ''
         try { $owner = [string](Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction Stop).Sid } catch { $owner = '' }
-        if ($owner -ceq $Sid) { $null = $out.Add([int]$p.ProcessId) }
+        if ($owner -ceq $Sid) {
+            $created = $null
+            if ($null -ne $p.CreationDate) { $created = ([datetime]$p.CreationDate).ToUniversalTime() }
+            $null = $out.Add([pscustomobject]@{ id = [int]$p.ProcessId; created = $created })
+        }
     }
-    return [int[]]@($out)
+    return @($out)
+}
+
+function Stop-PerfyProcessIfSame {
+    <#
+    .SYNOPSIS
+    Ends the process $Id only while it is the process created at $Created (UTC, as Get-PerfyAccountProcess read it)
+    and returns what happened: 'ended'; 'gone' (no process holds the ID, or it exited); 'reused' (the process that
+    holds the ID started later, so the ID was reused since the listing: never ended, R4-F07, BC-148); 'unbound' (no
+    creation time to compare, nothing ended); 'not ended' (still running 10 s after the end); 'kept' (-WhatIf). The
+    process is opened once and that handle kept (Process.Handle), so the creation time read, the exit check and the
+    end all apply to that one process, not to whatever holds the ID at each call (N4-PS-07). It is ended with every
+    process it started (Stop-PerfyProcessTree, BC-34).
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][int]$Id, [AllowNull()][object]$Created)
+    if ($null -eq $Created) { return 'unbound' }
+    $process = $null
+    try { $process = [System.Diagnostics.Process]::GetProcessById($Id) } catch { return 'gone' }
+    try {
+        # The open fails when the process exited since it was found; any other failure goes to the caller.
+        try { $null = $process.Handle } catch { if ($process.HasExited) { return 'gone' } throw }
+        if ($process.HasExited) { return 'gone' }
+        if ($process.StartTime.ToUniversalTime() -gt ([datetime]$Created).ToUniversalTime().AddSeconds(1)) { return 'reused' }
+        if (-not $PSCmdlet.ShouldProcess([string]$Id, 'end the process and every process it started')) { return 'kept' }
+        # Kill() throws under Windows PowerShell 5.1 when the process has just exited (BC-1170).
+        try { $null = Stop-PerfyProcessTree -Process $process -WhatIf:$false } catch [System.InvalidOperationException] { return 'gone' }
+        if ($process.WaitForExit(10000)) { return 'ended' }
+        return 'not ended'
+    }
+    finally { $process.Dispose() }
 }
 
 function Stop-PerfyAccountProcess {
     <#
     .SYNOPSIS
-    Ends every process of the account $Sid (Get-PerfyAccountProcessId) and returns the number still running
-    afterwards. -WhatIf ends none. -Processes is the test seam.
+    Ends every process of the account $Sid, each only while it is the process listed (Stop-PerfyProcessIfSame, bound
+    to its creation time, BC-148), then lists the processes of the account again. Returns {listed, ended, outcomes,
+    still}: still is the number listed after the ends, the count std-account-remove gates its copy and deletion on
+    (N4-PS-01). A failed list throws. -WhatIf ends none (still is then the number listed). -TestSeam puts other calls
+    in place of the list and the end (Get-PerfyStandardCommand), in the non-elevated tests only.
     #>
     [CmdletBinding(SupportsShouldProcess)]
-    [OutputType([int])]
-    param([Parameter(Mandatory)][string]$Sid, [object[]]$Processes = $null)
-    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Processes'
-    $ids = if ($null -ne $Processes) { Get-PerfyAccountProcessId -Sid $Sid -Processes $Processes } else { Get-PerfyAccountProcessId -Sid $Sid }
-    if (-not $PSCmdlet.ShouldProcess($Sid, 'end ' + @($ids).Count + ' process(es) of the account')) { return @($ids).Count }
-    foreach ($id in @($ids)) { try { Stop-Process -Id $id -Force -ErrorAction Stop } catch { $null = $_ } }
-    if ($null -ne $Processes) { return 0 }
-    return @(Get-PerfyAccountProcessId -Sid $Sid).Count
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][string]$Sid, [System.Collections.IDictionary]$TestSeam = $null)
+    $command = Get-PerfyStandardCommand -TestSeam $TestSeam
+    $listed = @(& $command.processes $Sid)
+    if (-not $PSCmdlet.ShouldProcess($Sid, 'end ' + $listed.Count + ' process(es) of the account')) {
+        return [pscustomobject]@{ listed = $listed.Count; ended = 0; outcomes = ''; still = $listed.Count }
+    }
+    $ended = 0
+    $outcomes = New-Object System.Collections.ArrayList
+    foreach ($p in $listed) {
+        try { $outcome = [string](& $command.stopProcess ([int]$p.id) $p.created) }
+        catch { $outcome = 'not ended: ' + $_.Exception.Message }
+        if ($outcome -ceq 'ended') { $ended++ }
+        $null = $outcomes.Add([string]$p.id + ' ' + $outcome)
+    }
+    $still = @(& $command.processes $Sid).Count
+    return [pscustomobject]@{ listed = $listed.Count; ended = $ended; outcomes = ($outcomes -join ', '); still = $still }
 }
 
 function Remove-PerfyTreeItemByItem {
@@ -8058,9 +8975,97 @@ function Remove-PerfyTreeItemByItem {
     Add-PerfyTreeItem -Folder $Path -List $items
     if (-not $PSCmdlet.ShouldProcess($Path, 'delete ' + $items.Count + ' item(s) one by one, then the folder')) { return 0 }
     $ordered = @($items | Sort-Object -Property @{ Expression = { $_.path.Length } } -Descending)
-    foreach ($i in $ordered) { Remove-Item -LiteralPath $i.path -Force }
-    Remove-Item -LiteralPath $Path -Force
+    foreach ($i in $ordered) { Remove-Item -LiteralPath $i.path -Force -ErrorAction Stop }
+    Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
     return ($ordered.Count + 1)
+}
+
+function Remove-PerfyStandardAccountState {
+    # One account SID of std-account-remove, each part recorded as a step of $Result named after $Label: deletes the
+    # account first when it is listed, so no new logon as it starts (N3-F07R-02), and reads the accounts back; ends its
+    # processes and lists them again (Stop-PerfyAccountProcess); removes its profile unless it is loaded and lists the
+    # profiles again (N3-F07R-04); reads back its Users membership. With -AccountLast (an account that no case folder
+    # names, so the account is the only record of its SID, N4-PS-03) the account is deleted after its processes and
+    # its profile, and only once both read back gone; otherwise it is kept for a rerun. Returns what of the SID is
+    # left: '' only when the account, its processes, its profile and its membership all read back gone (N4-PS-01,
+    # N4-PS-02).
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)]$Result,
+        [Parameter(Mandatory)][string]$Label,
+        [Parameter(Mandatory)][string]$Sid,
+        [AllowEmptyCollection()][object[]]$Accounts = @(),
+        [switch]$AccountLast,
+        [System.Collections.IDictionary]$TestSeam = $null
+    )
+    $command = Get-PerfyStandardCommand -TestSeam $TestSeam
+    $seam = @{}
+    if ($null -ne $TestSeam) { $seam['TestSeam'] = $TestSeam }
+    if (-not $PSCmdlet.ShouldProcess($Sid, 'delete the test account, end its processes and remove its profile')) { return 'nothing (-WhatIf)' }
+    $left = New-Object System.Collections.ArrayList
+    $names = @($Accounts | Where-Object { [string]$_.sid -ceq $Sid } | ForEach-Object { [string]$_.name })
+    $removeAccount = {
+        if ($names.Count -ge 1) {
+            try {
+                $null = & $command.deleteAccount $names[0]
+                if (@(@(& $command.accounts) | Where-Object { [string]$_.sid -ceq $Sid }).Count -gt 0) { throw 'the account is still listed after its deletion' }
+                Add-PerfyStep -Result $Result -Name ('std-account-removed ' + $Label) -Ok $true -Detail $names[0]
+            }
+            catch {
+                $null = $left.Add('the account')
+                Add-PerfyStep -Result $Result -Name ('std-account-removed ' + $Label) -Ok $false -Detail ($names[0] + ': ' + $_.Exception.Message)
+            }
+        }
+        else { Add-PerfyStep -Result $Result -Name ('std-account-removed ' + $Label) -Ok $true -Detail ('already gone (by SID ' + $Sid + ')') }
+    }
+    # 1. the account first: no new logon as it during the copy and the deletion.
+    if (-not $AccountLast) { . $removeAccount }
+    # 2. every process of the account ended, and none listed again.
+    try {
+        $stop = Stop-PerfyAccountProcess -Sid $Sid @seam
+        if ($stop.still -ne 0) { $null = $left.Add([string]$stop.still + ' process(es)') }
+        $detail = [string]$stop.listed + ' listed, ' + $stop.ended + ' ended, ' + $stop.still + ' still running'
+        if ($stop.outcomes -ne '') { $detail += ' (' + $stop.outcomes + ')' }
+        Add-PerfyStep -Result $Result -Name ('std-processes ' + $Label) -Ok ($stop.still -eq 0) -Detail $detail
+    }
+    catch {
+        $null = $left.Add('processes not listed')
+        Add-PerfyStep -Result $Result -Name ('std-processes ' + $Label) -Ok $false -Detail ('the process list could not be read: ' + $_.Exception.Message)
+    }
+    # 3. the profile by SID, not while it is loaded; a list that cannot be read removes nothing.
+    try {
+        $profiles = @()
+        try { $profiles = @(& $command.profiles $Sid) } catch { throw ('the profile list could not be read: ' + $_.Exception.Message) }
+        if (@($profiles | Where-Object { $_.Loaded }).Count -gt 0) { throw 'the profile is still loaded; not removed' }
+        foreach ($p in $profiles) { $null = & $command.removeProfile $p }
+        $after = @(& $command.profiles $Sid).Count
+        if ($after -gt 0) { throw ([string]$after + ' profile(s) still listed after the removal') }
+        Add-PerfyStep -Result $Result -Name ('std-profile-removed ' + $Label) -Ok $true -Detail ([string]$profiles.Count + ' profile(s)')
+    }
+    catch {
+        $null = $left.Add('the profile')
+        Add-PerfyStep -Result $Result -Name ('std-profile-removed ' + $Label) -Ok $false -Detail $_.Exception.Message
+    }
+    # -AccountLast: the account goes once its processes and its profile are gone; until then it is the record of the SID.
+    if ($AccountLast) {
+        if ($left.Count -eq 0) { . $removeAccount }
+        else {
+            Add-PerfyStep -Result $Result -Name ('std-account-removed ' + $Label) -Ok $false -Detail ('kept, the only record of its SID, while ' + ($left -join ', ') + ' of the account remain; close every window of the account, then run std-account-remove again')
+            $null = $left.Add('the account')
+        }
+    }
+    # 4. the Users membership of the SID, read back.
+    $gone = $false
+    try {
+        $member = & $command.member $Sid
+        $gone = (-not $member.failed) -and (-not $member.listed)
+        $memberDetail = 'in Users: ' + $member.detail
+    }
+    catch { $memberDetail = 'the membership could not be read: ' + $_.Exception.Message }
+    if (-not $gone) { $null = $left.Add('the Users membership') }
+    Add-PerfyStep -Result $Result -Name ('std-membership ' + $Label) -Ok $gone -Detail $memberDetail
+    return ($left -join ', ')
 }
 
 function Remove-PerfyStandardTestAccount {
@@ -8068,25 +9073,33 @@ function Remove-PerfyStandardTestAccount {
     .SYNOPSIS
     SG6D-F07, staged step std-account-remove. For each genuine case folder this tool created
     (Test-PerfyStandardFolder, owner Administrators and the protected DACL; others are reported and left untouched,
-    N3-F07R-02, N3-F07R-14): deletes the account first so no new logon starts (SAM, through ADSI), ends every process
-    of the account (Stop-PerfyAccountProcess), removes its profile by the SID recorded in the folder's DACL unless it
-    is loaded (N3-F07R-04), copies results\ (plain files owned by the account only, at most 64 MiB in all) into
-    ResultFolder\standard\<folder>\, and deletes the folder item by item (Remove-PerfyTreeItemByItem). The final check
-    reads back accounts, folders, profiles and the Users membership. -WhatIf records the plan. -Root, -Accounts,
-    -Processes and -Admin are the test seams.
+    N3-F07R-02, N3-F07R-14), in this order (Remove-PerfyStandardAccountState): deletes the account first so no new
+    logon starts (SAM, through ADSI), ends every process of the account (Stop-PerfyAccountProcess, each end bound to
+    the creation time read), removes its profile by the SID recorded in the folder's DACL unless it is loaded
+    (N3-F07R-04), and reads back the Users membership. Only when the account, its processes, its profile and its
+    membership all read back gone does it copy results\ (plain files owned by the account only, at most 64 MiB per
+    folder; the files past that are named, not copied) into ResultFolder\standard\<folder>\ and delete the folder item
+    by item (Remove-PerfyTreeItemByItem). Otherwise the folder, the durable record of the SID, is kept and reported
+    for a rerun (N4-PS-01, N4-PS-02); a folder whose results cannot be copied is kept too. A test account that no
+    genuine case folder names (a creation that stopped before its folder, or a folder taken out of shape) is the only
+    record of its SID: its processes and its profile go first and the account last (-AccountLast, N4-PS-03). The final
+    check reads back accounts, folders, profiles and the Users membership. -WhatIf records the plan. -Root, -Admin and
+    -TestSeam (the operating-system calls, Get-PerfyStandardCommand) are the test seams.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)]$Result,
         [Parameter(Mandatory)][string]$ResultFolder,
         [string]$Root = (Get-PerfyKnownFolder -Name ProgramData),
-        [object[]]$Accounts = $null,
-        [object[]]$Processes = $null,
-        [string]$Admin = 'BA'
+        [string]$Admin = 'BA',
+        [System.Collections.IDictionary]$TestSeam = $null
     )
-    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'Accounts', 'Processes', 'Admin'
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Root', 'Admin', 'TestSeam'
+    $command = Get-PerfyStandardCommand -TestSeam $TestSeam
+    $seam = @{}
+    if ($null -ne $TestSeam) { $seam['TestSeam'] = $TestSeam }
     Import-Module ($PSHOME + '\Modules\CimCmdlets')
-    $candidates = @(Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -cmatch $script:StandardFolderPattern })
+    $candidates = @(Get-PerfyStandardFolderCandidate -Root $Root)
     $genuine = New-Object System.Collections.ArrayList
     $ignored = New-Object System.Collections.ArrayList
     foreach ($dir in $candidates) {
@@ -8094,73 +9107,51 @@ function Remove-PerfyStandardTestAccount {
         if ($null -ne $check) { $null = $genuine.Add([pscustomobject]@{ name = $dir.Name; path = $check.path; accountSid = $check.accountSid }) }
         else { $null = $ignored.Add($dir.Name) }
     }
-    $accountList = if ($null -eq $Accounts) { @(Get-PerfyStandardTestAccount) } else { @(Get-PerfyStandardTestAccount -Accounts $Accounts) }
+    $accountList = @(& $command.accounts)
+    $folderSids = @($genuine | ForEach-Object { [string]$_.accountSid })
+    $withoutFolder = @($accountList | Where-Object { $folderSids -cnotcontains [string]$_.sid })
     $Result.standardRemoval = [ordered]@{
-        accounts = [string[]]@($accountList | ForEach-Object { $_.name })
-        folders  = [string[]]@($genuine | ForEach-Object { $_.name })
-        ignored  = [string[]]@($ignored)
+        accounts      = [string[]]@($accountList | ForEach-Object { $_.name })
+        folders       = [string[]]@($genuine | ForEach-Object { $_.name })
+        withoutFolder = [string[]]@($withoutFolder | ForEach-Object { $_.name })
+        ignored       = [string[]]@($ignored)
     }
     if (@($ignored).Count -gt 0) { Add-PerfyStep -Result $Result -Name 'std-foreign-folder' -Ok $true -Detail ('left untouched (not a Perfy case folder): ' + (@($ignored) -join ', ')) }
     $plan = (@($Result.standardRemoval.accounts) + @($Result.standardRemoval.folders)) -join ', '
-    if (-not $PSCmdlet.ShouldProcess($plan, 'copy the results, then delete the test accounts, their profiles and the case folders')) {
+    if (-not $PSCmdlet.ShouldProcess($plan, 'delete the test accounts, end their processes and remove their profiles, then copy the results and delete the case folders')) {
         Add-PerfyStep -Result $Result -Name 'std-removal' -Ok $true -Detail ('WhatIf: ' + $plan)
         return
     }
-    $copiedBytes = [long]0
     $processedSids = New-Object System.Collections.ArrayList
     foreach ($folder in $genuine) {
         $sid = $folder.accountSid
         $null = $processedSids.Add($sid)
-        $accountName = @($accountList | Where-Object { $_.sid -ceq $sid } | ForEach-Object { $_.name })
-        # 1. delete the account first: no new logon as it during the copy and the deletion.
-        if (@($accountName).Count -ge 1) {
-            try {
-                ([ADSI]('WinNT://' + [System.Environment]::MachineName + ',computer')).Delete('User', [string]$accountName[0])
-                Add-PerfyStep -Result $Result -Name ('std-account-removed ' + $folder.name) -Ok $true -Detail ([string]$accountName[0])
-            }
-            catch { Add-PerfyStep -Result $Result -Name ('std-account-removed ' + $folder.name) -Ok $false -Detail $_.Exception.Message }
+        # 1 to 4: the account, its processes, its profile and its membership.
+        $left = Remove-PerfyStandardAccountState -Result $Result -Label $folder.name -Sid $sid -Accounts $accountList @seam
+        # N4-PS-01, N4-PS-02: the copy and the deletion run only once nothing of the account is left, so no token of the
+        # account can swap the tree while it is copied and deleted (N3-F07R-02); otherwise the folder stays, the durable
+        # record of the SID, for a rerun.
+        if ($left -ne '') {
+            Add-PerfyStep -Result $Result -Name ('std-folder-kept ' + $folder.name) -Ok $false -Detail ('not copied or deleted while ' + $left + ' of the account remain; close every window of the account, then run std-account-remove again')
+            continue
         }
-        else { Add-PerfyStep -Result $Result -Name ('std-account-removed ' + $folder.name) -Ok $true -Detail ('already gone (by SID ' + $sid + ')') }
-        # 2. end every process of the account and confirm none remains.
-        try {
-            $still = if ($null -ne $Processes) { Stop-PerfyAccountProcess -Sid $sid -Processes $Processes } else { Stop-PerfyAccountProcess -Sid $sid }
-            Add-PerfyStep -Result $Result -Name ('std-processes ' + $folder.name) -Ok ($still -eq 0) -Detail ([string]$still + ' process(es) of the account still running')
-        }
-        catch { Add-PerfyStep -Result $Result -Name ('std-processes ' + $folder.name) -Ok $false -Detail ('the process list could not be read: ' + $_.Exception.Message) }
-        # 3. remove the profile by SID, not while it is loaded; a list that cannot be read removes nothing.
-        $profiles = @()
-        $profilesRead = $true
-        try { $profiles = @(Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $sid + "'") -ErrorAction Stop) }
-        catch {
-            $profilesRead = $false
-            Add-PerfyStep -Result $Result -Name ('std-profile-removed ' + $folder.name) -Ok $false -Detail ('the profile list could not be read: ' + $_.Exception.Message)
-        }
-        if ($profilesRead) {
-            $loaded = @($profiles | Where-Object { $_.Loaded })
-            if (@($loaded).Count -gt 0) {
-                Add-PerfyStep -Result $Result -Name ('std-profile-removed ' + $folder.name) -Ok $false -Detail 'the profile is still loaded; not removed'
-            }
-            else {
-                try {
-                    foreach ($p in $profiles) { Remove-CimInstance -InputObject $p -ErrorAction Stop }
-                    Add-PerfyStep -Result $Result -Name ('std-profile-removed ' + $folder.name) -Ok $true -Detail ([string]@($profiles).Count + ' profile(s)')
-                }
-                catch { Add-PerfyStep -Result $Result -Name ('std-profile-removed ' + $folder.name) -Ok $false -Detail $_.Exception.Message }
-            }
-        }
-        # 4. read back the Users membership of the account SID.
-        $member = Test-PerfyGroupMember -GroupSid $script:UsersSid -MemberSid $sid
-        Add-PerfyStep -Result $Result -Name ('std-membership ' + $folder.name) -Ok ((-not $member.failed) -and (-not $member.listed)) -Detail ('in Users: ' + $member.detail)
-        # 5. copy results\ (plain files owned by the account only).
+        # 5. copy results\ (plain files owned by the account only), at most 64 MiB per folder (N4-PS-06).
         $into = Join-Path (Join-Path $ResultFolder 'standard') $folder.name
-        $null = New-Item -ItemType Directory -Force -Path $into
-        $stopped = $false
-        foreach ($file in @(Get-PerfyStandardResultFile -Results (Join-Path $folder.path 'results') -AccountSid $sid)) {
-            $copiedBytes += $file.length
-            if ($copiedBytes -gt 64MB) { Add-PerfyStep -Result $Result -Name 'std-results' -Ok $false -Detail 'the results exceed 64 MiB; the rest is not copied'; $stopped = $true; break }
-            Copy-Item -LiteralPath $file.path -Destination (Join-Path $into $file.name)
+        $copiedBytes = [long]0
+        $notCopied = New-Object System.Collections.ArrayList
+        try {
+            $null = New-Item -ItemType Directory -Force -Path $into -ErrorAction Stop
+            foreach ($file in @(& $command.resultFiles (Join-Path $folder.path 'results') $sid)) {
+                if (($copiedBytes + [long]$file.length) -gt 64MB) { $null = $notCopied.Add($file.name); continue }
+                Copy-Item -LiteralPath $file.path -Destination (Join-Path $into $file.name) -ErrorAction Stop
+                $copiedBytes += [long]$file.length
+            }
         }
-        if ($stopped) { break }
+        catch {
+            Add-PerfyStep -Result $Result -Name ('std-folder-kept ' + $folder.name) -Ok $false -Detail ('the results could not be copied, so the folder is kept: ' + $_.Exception.Message)
+            continue
+        }
+        if ($notCopied.Count -gt 0) { Add-PerfyStep -Result $Result -Name ('std-results ' + $folder.name) -Ok $false -Detail ('the results exceed 64 MiB; not copied: ' + ($notCopied -join ', ')) }
         # 6. delete the case folder item by item.
         try {
             $n = Remove-PerfyTreeItemByItem -Path $folder.path
@@ -8168,25 +9159,41 @@ function Remove-PerfyStandardTestAccount {
         }
         catch { Add-PerfyStep -Result $Result -Name ('std-folder-removed ' + $folder.name) -Ok $false -Detail $_.Exception.Message }
     }
-    # Final check: no genuine case folder, no test account, no profile and no Users membership of a processed SID left.
-    $accountsLeft = @(Get-PerfyStandardTestAccount).Count
-    $foldersLeft = @(@(Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -cmatch $script:StandardFolderPattern }) | Where-Object { $null -ne (Test-PerfyStandardFolder -Path $_.FullName -Admin $Admin) }).Count
+    # N4-PS-03: a test account that no genuine case folder names is the only record of its SID, so it goes last.
+    foreach ($account in $withoutFolder) {
+        $sid = [string]$account.sid
+        if (-not (Test-PerfySid -Sid $sid)) {
+            Add-PerfyStep -Result $Result -Name ('std-account-removed ' + $account.name) -Ok $false -Detail ('not an account SID, left: ' + $sid)
+            continue
+        }
+        $null = $processedSids.Add($sid)
+        $null = Remove-PerfyStandardAccountState -Result $Result -Label ([string]$account.name) -Sid $sid -Accounts $accountList -AccountLast @seam
+    }
+    # Final check: no genuine case folder, no test account, no profile and no Users membership of a processed SID left;
+    # a read that fails counts as something left (the check fails closed).
+    $accountsLeft = 0
+    try { $accountsLeft = @(& $command.accounts).Count } catch { $accountsLeft = 1 }
+    $foldersLeft = 0
+    try { $foldersLeft = @(@(Get-PerfyStandardFolderCandidate -Root $Root) | Where-Object { $null -ne (Test-PerfyStandardFolder -Path $_.FullName -Admin $Admin) }).Count }
+    catch { $foldersLeft = 1 }
     $profilesLeft = 0
     $membersLeft = 0
     foreach ($sid in @($processedSids | Sort-Object -Unique)) {
-        # A profile list that cannot be read counts as a profile left (the check fails closed).
-        try { $profilesLeft += @(Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $sid + "'") -ErrorAction Stop).Count }
+        try { $profilesLeft += @(& $command.profiles $sid).Count }
         catch { $profilesLeft += 1 }
-        $m = Test-PerfyGroupMember -GroupSid $script:UsersSid -MemberSid $sid
-        if ($m.failed -or $m.listed) { $membersLeft += 1 }
+        try {
+            $m = & $command.member $sid
+            if ($m.failed -or $m.listed) { $membersLeft += 1 }
+        }
+        catch { $membersLeft += 1 }
     }
     $left = $accountsLeft + $foldersLeft + $profilesLeft + $membersLeft
     Add-PerfyStep -Result $Result -Name 'std-removal' -Ok ($left -eq 0) -Detail ([string]$accountsLeft + ' account(s), ' + $foldersLeft + ' folder(s), ' + $profilesLeft + ' profile(s), ' + $membersLeft + ' membership(s) left')
 }
 
 Export-ModuleMember -Function Get-PerfyRandomPassword, Get-PerfyStandardFolderSddl, Get-PerfyStandardTestAccount, Get-PerfyStandardRunasCommand,
-    New-PerfyStandardTestAccount, Show-PerfySecretOnce, Test-PerfyStandardFolder, Get-PerfyStandardResultFile, Get-PerfyAccountProcessId,
-    Stop-PerfyAccountProcess, Remove-PerfyTreeItemByItem, Remove-PerfyStandardTestAccount
+    New-PerfyStandardTestAccount, Test-PerfyStandardFolder, Get-PerfyStandardResultFile, Get-PerfyAccountProcess,
+    Stop-PerfyProcessIfSame, Stop-PerfyAccountProcess, Remove-PerfyTreeItemByItem, Remove-PerfyStandardTestAccount
 #endregion SG6 standard-user cases
 
 #region SG6 Windows Sandbox (SG6D-F07; DEC-148 items 2 and 4: MSI-T10, T11 and T13 in Windows Sandbox)
@@ -8217,6 +9224,37 @@ function Get-PerfySandboxFeatureState {
     }
 }
 
+function Get-PerfySandboxUndo {
+    <#
+    .SYNOPSIS
+    BC-2620: the command that restores the state of the Windows Sandbox feature that sandbox-feature-enable found
+    before its change: '' when the feature was Enabled (the step changes nothing, so nothing is undone), otherwise
+    System32 dism.exe /Online /Disable-Feature /FeatureName:Containers-DisposableClientVM /Quiet /NoRestart. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Before)
+    if ($Before -ceq 'Enabled') { return '' }
+    $dism = Join-Path ([System.Environment]::SystemDirectory) 'dism.exe'
+    return (ConvertTo-PerfyCommandLine -Path $dism -Arguments @('/Online', '/Disable-Feature', ('/FeatureName:' + $script:SandboxFeature), '/Quiet', '/NoRestart'))
+}
+
+function Get-PerfySandboxUndoNote {
+    <#
+    .SYNOPSIS
+    The line sandbox-feature-enable prints about the way back (BC-2620), from its sandbox record: for a feature the
+    step enabled (dism returned 0 or 3010), the state found before and the recorded undo command; for a feature that
+    was enabled before, that it stays enabled; '' otherwise (-WhatIf, a failed dism). Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowNull()][System.Collections.IDictionary]$Sandbox)
+    if ($null -eq $Sandbox) { return '' }
+    if ([string]$Sandbox['before'] -ceq 'Enabled') { return 'Windows Sandbox was enabled before this step: it stays enabled after the tests.' }
+    if ((-not $Sandbox.Contains('exitCode')) -or (@(0, 3010) -notcontains [int]$Sandbox['exitCode'])) { return '' }
+    return ('Windows Sandbox was ' + [string]$Sandbox['before'] + ' before this step: to restore that after the tests, run ' + [string]$Sandbox['undo'] + ' in an elevated window, then restart Windows.')
+}
+
 function Invoke-PerfySandboxFeatureStep {
     <#
     .SYNOPSIS
@@ -8224,15 +9262,17 @@ function Invoke-PerfySandboxFeatureStep {
     dism.exe (/Online /Enable-Feature /LimitAccess /NoRestart /Quiet; exit 0 done, 3010 done after a restart) and
     records the state before and after; an enabled feature is left as it is. /LimitAccess keeps dism off Windows
     Update, so the step makes no network request (N3-F07R-12); if the feature payload is not local, dism fails and the
-    state is reported. The step's output says that Windows must restart before Windows Sandbox opens, and how to
-    disable the feature again (msi-tests.md section 7). -WhatIf records the command only.
+    state is reported. The record also holds the command that restores the state found before (undo,
+    Get-PerfySandboxUndo, BC-2620). The step's output says that Windows must restart before Windows Sandbox opens,
+    and the way back to the state found before (Get-PerfySandboxUndoNote; msi-tests.md section 7). -WhatIf records
+    the command only.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param([Parameter(Mandatory)]$Result, [Parameter(Mandatory)][string]$Tmp)
     $before = Get-PerfySandboxFeatureState
     $dism = Join-Path ([System.Environment]::SystemDirectory) 'dism.exe'
     $arguments = @('/Online', '/Enable-Feature', ('/FeatureName:' + $script:SandboxFeature), '/All', '/LimitAccess', '/NoRestart', '/Quiet')
-    $Result.sandbox = [ordered]@{ feature = $script:SandboxFeature; before = $before; command = (ConvertTo-PerfyCommandLine -Path $dism -Arguments $arguments) }
+    $Result.sandbox = [ordered]@{ feature = $script:SandboxFeature; before = $before; command = (ConvertTo-PerfyCommandLine -Path $dism -Arguments $arguments); undo = (Get-PerfySandboxUndo -Before $before) }
     if ($before -ceq 'Enabled') {
         Add-PerfyStep -Result $Result -Name 'sandbox-feature' -Ok $true -Detail 'already enabled; nothing changed'
         return
@@ -8248,5 +9288,5 @@ function Invoke-PerfySandboxFeatureStep {
     Add-PerfyStep -Result $Result -Name 'sandbox-feature' -Ok (@(0, 3010) -contains $r.exitCode) -Detail ('dism exit ' + $r.exitCode + ', state ' + $before + ' -> ' + $Result.sandbox.after)
 }
 
-Export-ModuleMember -Function Get-PerfySandboxFeatureState, Invoke-PerfySandboxFeatureStep
+Export-ModuleMember -Function Get-PerfySandboxFeatureState, Get-PerfySandboxUndo, Get-PerfySandboxUndoNote, Invoke-PerfySandboxFeatureStep
 #endregion SG6 Windows Sandbox

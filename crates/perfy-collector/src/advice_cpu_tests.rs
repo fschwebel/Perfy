@@ -251,6 +251,24 @@ fn the_broker_power_limits_are_the_latest_and_only_masks_count() {
     assert!(d14.summary.contains("4095"), "{}", d14.summary);
 }
 
+/// N3F-F05 (CP2-10): the Inputs line counts the seconds with the package registers read, a mask of 0 (no throttle
+/// reason) included, as D14's evidence does; it no longer calls them "seconds with throttle reasons".
+#[test]
+fn the_inputs_line_counts_the_seconds_with_the_package_registers_read() {
+    let dir = TestDir::new("advice-cpu-d14-inputs");
+    let view = Fixture::new(&dir, true)
+        .broker(DAY0 + DAY_S, 600, [125.0, 253.0, 28.0, 0.0])
+        .view(&dir);
+    let e = crate::advice_cmd::evaluate(&view, now()).expect("advice");
+    assert!(
+        e.inputs
+            .contains("(broker): 600 s with the package registers read"),
+        "{}",
+        e.inputs
+    );
+    assert!(!e.inputs.contains("throttle reasons"), "{}", e.inputs);
+}
+
 /// Without broker series D14 has no summary (not applicable, CS-D7), and without an integrated GPU D12 gets no use.
 #[test]
 fn without_the_series_nothing_is_passed() {

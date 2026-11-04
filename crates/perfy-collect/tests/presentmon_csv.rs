@@ -18,6 +18,8 @@
 //! V5.19 (`support/csv_reference.rs`) fed the same reads. Default tier 100 000 cases, `slow_` 1 000 000 (times
 //! `PERFY_TEST_CASES_SCALE`).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_collect::frametiming::csv::{Counters, Encoding, MAX_MS, PresentMode, Row, Stream};
 use perfy_collect::frametiming::reduce::reduce;
 use perfy_testkit::check;

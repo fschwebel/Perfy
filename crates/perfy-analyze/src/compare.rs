@@ -8,7 +8,8 @@
 //!   means (or differences of means) bound the interval. The generator is seeded from the metric, so the same
 //!   inputs always give the same numbers. With fewer than [`MIN_UNITS`] units on a side there is no interval.
 //! - "Not comparable" when the sides differ in coverage (mean unit coverage more than [`COVERAGE_GAP`] apart),
-//!   classifier version, workload mix (a workload's share of labelled time more than [`MIX_GAP`] apart), or
+//!   classifier version, workload mix (a workload's share of the labelled time, or of the compared units, more
+//!   than [`MIX_GAP`] apart: the statistics weigh units, N4-COL-02), or
 //!   coolant temperature (means more than [`COOLANT_GAP_C`] apart). A check whose input is missing is listed
 //!   as not checked.
 //!
@@ -128,7 +129,8 @@ pub struct Side {
     pub from: Timestamp,
     pub to: Timestamp,
     pub units: Vec<Unit>,
-    /// Labelled seconds per workload over the whole window (the workload mix).
+    /// ACTIVE labelled seconds per workload of the compared units (the workload mix by time; LE-05). The mix by
+    /// units comes from [`Unit::workload`] (N4-COL-02).
     pub mix: Vec<(Workload, u64)>,
     /// Mean coolant temperature over the window, °C (`None`: not measured).
     pub coolant_c: Option<f64>,
@@ -275,9 +277,52 @@ fn shares(units: &[Unit]) -> Vec<(String, f64)> {
         .collect()
 }
 
+/// The share of the compared units per workload, over the units that have one (sessions; a `perfy run` unit has
+/// none): the means and intervals weigh units, one value per unit (N4-COL-02, BC-2682).
+fn unit_shares(s: &Side) -> Vec<(Workload, f64)> {
+    let mut counts: Vec<(Workload, u64)> = Vec::new();
+    for w in s.units.iter().filter_map(|u| u.workload) {
+        match counts.iter_mut().find(|(k, _)| *k == w) {
+            Some((_, n)) => *n = n.saturating_add(1),
+            None => counts.push((w, 1)),
+        }
+    }
+    workload_shares(&counts)
+}
+
 fn mix_shares(s: &Side) -> Vec<(Workload, f64)> {
-    let total: u64 = s.mix.iter().map(|(_, n)| n).sum();
-    s.mix
+    workload_shares(&s.mix)
+}
+
+/// One warning for the workloads whose share differs (`differs`: workload, share on A, share on B, in the window's
+/// workload order), each by its display name, the sides named once: "Workload mix differs: Gaming 82 % of the
+/// labelled time on A against 0 % on B, Compiling 8 % against 69 %." (LV-07, BC-2882). `None` when none differs.
+fn mix_warning(differs: &[(Workload, f64, f64)], of: &str, a: &Side, b: &Side) -> Option<String> {
+    let parts: Vec<String> = differs
+        .iter()
+        .enumerate()
+        .map(|(i, (w, x, y))| {
+            let name = crate::advice::words::workload_name(*w);
+            if i == 0 {
+                format!(
+                    "{name} {:.0} % {of} on {} against {:.0} % on {}",
+                    x * 100.0,
+                    a.name,
+                    y * 100.0,
+                    b.name
+                )
+            } else {
+                format!("{name} {:.0} % against {:.0} %", x * 100.0, y * 100.0)
+            }
+        })
+        .collect();
+    (!parts.is_empty()).then(|| format!("Workload mix differs: {}.", parts.join(", ")))
+}
+
+/// Each workload's share of `counts`.
+fn workload_shares(counts: &[(Workload, u64)]) -> Vec<(Workload, f64)> {
+    let total: u64 = counts.iter().map(|(_, n)| n).sum();
+    counts
         .iter()
         .map(|(w, n)| {
             (
@@ -382,6 +427,9 @@ pub fn compare(a: &Side, b: &Side, filter: &str) -> Comparison {
         ));
     }
     let (ma, mb) = (mix_shares(a), mix_shares(b));
+    // The workloads whose share of the labelled time differs: worded once, by time, in one warning that names them
+    // as the window does (LV-07, BC-2882).
+    let mut differs: Vec<(Workload, f64, f64)> = Vec::new();
     if ma.is_empty() || mb.is_empty() {
         not_checked.push("workload mix (no labelled time on a side)".to_owned());
     } else {
@@ -389,17 +437,29 @@ pub fn compare(a: &Side, b: &Side, filter: &str) -> Comparison {
             let x = ma.iter().find(|(k, _)| k == w).map_or(0.0, |(_, s)| *s);
             let y = mb.iter().find(|(k, _)| k == w).map_or(0.0, |(_, s)| *s);
             if (x - y).abs() > MIX_GAP {
-                warnings.push(format!(
-                    "Workload mix differs: {} is {:.0} % of the labelled time on {} against {:.0} % on {}.",
-                    w.name(),
-                    x * 100.0,
-                    a.name,
-                    y * 100.0,
-                    b.name
-                ));
+                differs.push((*w, x, y));
             }
         }
     }
+    warnings.extend(mix_warning(&differs, "of the labelled time", a, b));
+    // N4-COL-02 (BC-2682): the means and intervals weigh units, so each workload's share of the compared units is
+    // checked as well: two long games against many short ones can match the labelled time of the builds and still
+    // differ in the units averaged. Units without a workload (`perfy run`) are checked by their time only.
+    let (ua, ub) = (unit_shares(a), unit_shares(b));
+    let mut unit_differs: Vec<(Workload, f64, f64)> = Vec::new();
+    if !ua.is_empty() && !ub.is_empty() {
+        for w in Workload::all() {
+            if differs.iter().any(|(d, _, _)| d == w) {
+                continue;
+            }
+            let x = ua.iter().find(|(k, _)| k == w).map_or(0.0, |(_, s)| *s);
+            let y = ub.iter().find(|(k, _)| k == w).map_or(0.0, |(_, s)| *s);
+            if (x - y).abs() > MIX_GAP {
+                unit_differs.push((*w, x, y));
+            }
+        }
+    }
+    warnings.extend(mix_warning(&unit_differs, "of the compared units", a, b));
     match (a.coolant_c, b.coolant_c) {
         (Some(x), Some(y)) if (x - y).abs() > COOLANT_GAP_C => warnings.push(format!(
             "Coolant temperature differs: {x:.1} °C on {} against {y:.1} °C on {}.",

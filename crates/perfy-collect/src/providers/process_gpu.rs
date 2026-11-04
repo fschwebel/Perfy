@@ -15,7 +15,9 @@
 //! that are not finite are skipped and values are clamped to 0-1.
 //!
 //! Adapters: only hardware render adapters count (the D3DKMT filter of [`super::gpu::inventory`]): the Meta
-//! virtual monitor aliases the RX 9070's data and the Microsoft Basic Render Driver is a CPU renderer. A LUID
+//! virtual monitor aliases the RX 9070's data, the Microsoft Basic Render Driver is a CPU renderer, and a
+//! compute-only adapter (an NPU) is no GPU, so its `Compute` engine never becomes a process's GPU compute use
+//! (NPU-EXCLUDE; its LUID is known and ignored). A LUID
 //! that is not known re-enumerates the adapters at most every [`super::gpu::REINVENTORY_TICKS`] collections;
 //! LUIDs still unknown afterwards are ignored. Per class, a process's value is its busiest engine of that class
 //! over the hardware adapters (the adapter rule of section 5.2 applied to one process), so an alias of the same
@@ -137,9 +139,15 @@ impl Adapters {
     fn refresh(&mut self) {
         self.since_inventory = 0;
         if let Ok(inv) = gpu::inventory() {
-            self.hardware = inv.gpus.iter().map(|g| g.luid).collect();
-            self.ignored = inv.ignored_luids;
+            self.adopt(&inv);
         }
+    }
+
+    /// The GPUs of an inventory, and the LUIDs of every other adapter, compute-only ones included (NPU-EXCLUDE: an
+    /// NPU's engines join no process's GPU use, and its LUID is known, so it asks for no re-enumeration).
+    fn adopt(&mut self, inv: &gpu::Inventory) {
+        self.hardware = inv.gpus.iter().map(|g| g.luid).collect();
+        self.ignored = inv.non_gpu_luids();
     }
 
     /// After a collection: re-enumerates when unknown LUIDs appeared and the rate limit allows it; LUIDs still
@@ -313,6 +321,32 @@ mod tests {
         let (m, unknown, _) = aggregate(&items, &Fixed);
         assert!(m.is_empty());
         assert_eq!(unknown, [0x1234]);
+    }
+
+    /// NPU-EXCLUDE: the adapters taken from an inventory with a compute-only adapter (an NPU) and no GPU of that
+    /// LUID: the NPU's `Compute` engine at 80 % adds nothing to the process, whose compute use is the dGPU's 10 %,
+    /// and the NPU's LUID is known, so it is not reported as unknown (no re-enumeration).
+    #[test]
+    fn a_compute_only_adapter_adds_nothing_to_a_process() {
+        const NPU: u32 = 0xA001;
+        let inv = gpu::Inventory {
+            gpus: Vec::new(),
+            compute: vec![(
+                perfy_model::identity::EntityKey::gpu(r"PCI\VEN_8086&DEV_643E\0").unwrap(),
+                u64::from(NPU),
+            )],
+            ignored_luids: vec![u64::from(VIRTUAL)],
+        };
+        let mut adapters = Adapters::default();
+        adapters.adopt(&inv);
+        adapters.hardware = vec![u64::from(DGPU)];
+        let items = [
+            item(9, NPU, 0, "Compute 0", 80.0),
+            item(9, DGPU, 4, "Compute 0", 10.0),
+        ];
+        let (m, unknown, _) = aggregate(&items, &adapters);
+        assert_eq!(m.get(&9), Some(&use_(0.0, 0.10, 0.0)));
+        assert!(unknown.is_empty(), "{unknown:?}");
     }
 
     #[test]

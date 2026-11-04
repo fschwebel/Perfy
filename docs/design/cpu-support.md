@@ -196,18 +196,30 @@ diff review.
   0xCE (not needed), PL4 and the OC mailbox (write-related), graphics and ring limit reasons 0x6B0/0x6B1.
 - Model list: the broker loads IntelMSR only on vendor `GenuineIntel`, family 6, models 97h, 9Ah (Alder Lake), B7h, BAh,
   BFh (Raptor Lake), C5h, C6h (Arrow Lake) *(model numbers unverified)*; any other Intel model gets the architectural
-  MSRs (0x19C, 0x1B1, 0x198) only, behind their CPUID bits, and `Untested`. AMDFamily17 stays AMD-only (families
-  17h-1Ah with vendor `AuthenticAMD`; today the helper checks the family only, which also admits Hygon family 18h).
+  thermal MSRs (0x19C, 0x1B1) only, behind their CPUID bits, and `Untested`. It does not read 0x198, whose VID field
+  is model-specific, and without either CPUID bit it reads no MSR and its lane is absent (N3B-F04). Whether PawnIO
+  turns the general-protection fault of an MSR a model lacks into an error is a CP.2 gate item
+  ([../security/gate-checklists.md](../security/gate-checklists.md) §13, CP2G-05). AMDFamily17 and
+  SmbusPIIX4 are AMD-only (vendor `AuthenticAMD`, Hygon not admitted; AMDFamily17's SMN reads for families
+  17h-1Ah): on another vendor neither is loaded, and the helper never waits for the PCI or SMBus mutex, whose devices
+  are absent with the reason (N3B-F03); on an AMD family outside 17h-1Ah AMDFamily17 is not loaded and the PCI mutex
+  is not waited for (N4-BRK-02).
 - Per-core reads: `read_msr` has no CPU argument; the IOCTL runs in the calling thread *(likely)*. The helper keeps one
   reader thread, sets its group affinity to one logical processor (the first of each core in rank order, §5.2 core
   rank), confirms `GetCurrentProcessorNumberEx` before and after the read, and discards the value when either differs
-  (SOURCE_ERROR for that core, counted in `doctor`). The affinity is restored to the process default afterwards.
+  (SOURCE_ERROR for that core, counted in `doctor`); the group and the number come from one
+  `GetCurrentProcessorNumberEx` call (N3B-F07, fixed by CP2-07 on 2026-11-01). After each cycle the affinity is
+  restored to the thread's affinity before the lane's first pin; a restore that fails keeps the cycle's samples, is
+  counted (bit 7 of the devices line's mask) and is tried again after the next cycle (N3B-F02).
   Cost: 24 cores × 2 MSRs per second *(not measured)*; a core whose read exceeds 5 ms twice in a row is skipped for 60 s.
 - A read that fails (the module returns an error, for example a general-protection fault on an MSR the model lacks,
   or a transient error) leaves that value absent; after three failed reads in a row the MSR, on that core for 0x19C
-  and 0x198, is held back for 60 s and then read again (N3B-F06). The MSRs whose read failed at the start or at a
-  resume are named on the line after the devices line (`msr failed=<count>:<addresses>`). The other MSRs and the
-  other cores continue (§15 of AGENTS.md).
+  and 0x198, is held back for 60 s and then read again (N3B-F06); each failed retry doubles the hold-back, up to
+  1 h, so an MSR the model lacks is read 8 times in the first hour and then once an hour, and a read that succeeds
+  clears it; a start or a resume arms it again (N3F-F02). The MSRs whose read failed at the start or at a
+  resume are named on the devices line itself, as a mask after `!` (`msr=8!40`: 0x64F; bits in sensors.md §10), so
+  that the start sends no status beyond the supervisor's burst of 4 (N3F-F01). The other MSRs and the other cores
+  continue (§15 of AGENTS.md).
 - No bus mutex: MSR reads have no index or data register shared with other tools, and DEC-107 ties mutexes to writes
   and to index-and-data protocols. HWiNFO and LibreHardwareMonitor read the same MSRs at the same time without harm
   *(likely)*. `Global\Access_PCI` stays for SMN.
@@ -262,6 +274,9 @@ In `crates/perfy-broker/src/broker/pawnio_calls.rs`:
 - `Module::IntelMsr` (pins.rs): the official signed `IntelMSR.bin` of the PawnIO modules release, bound by size and
   SHA-256 like the other modules. The pin is taken from the official release file at the gate (it needs the file,
   which this machine does not have tonight); until then the module is `Unavailable{NotPinned}` and nothing is loaded.
+  The window learns whether the pin exists from `perfy_model::board::intel_msr::MODULE_PINNED` (false until then;
+  the pin commit sets it to true, and the broker test `the_window_knows_whether_intel_msr_is_pinned` keeps the two
+  equal, CP2-08A).
 - `Call::ReadMsr(IntelMsr)` with `enum IntelMsr { ThermStatus, PackageThermStatus, TemperatureTarget, PerfStatus,
   RaplPowerUnit, PkgPowerLimit, PerfLimitReasons }`, encoded as `ioctl_read_msr` with the one constant address of each
   variant and one output. No variant takes a free address.
@@ -279,11 +294,12 @@ In `crates/perfy-broker/src/broker/pawnio_calls.rs`:
 | Source | State on a CPU it does not serve | Reason |
 |---|---|---|
 | IntelMSR | Not supported on AMD | `VendorNotSupported` |
-| IntelMSR, model outside the list | architectural MSRs only, Untested | `ModelNotChecked` |
+| IntelMSR, model outside the list | architectural thermal MSRs only (0x19C, 0x1B1; no 0x198, N3B-F04), Untested; without their CPUID bits no MSR and the lane absent | `ModelNotChecked` |
 | IntelMSR, PawnIO absent or module not pinned | Unavailable | existing broker reasons, `NotPinned` |
 | AMDFamily17 | Not supported on Intel | `VendorNotSupported` |
 | AMDFamily17, CCD layout unknown | Tctl only | `CcdLayoutNotChecked` |
-| EMI, unknown channel names | Degraded, known channels stored | `UnknownChannels` |
+| SmbusPIIX4 on Intel | Not supported: not loaded, the SMBus mutex never waited for (N3B-F03); Intel DIMMs are CP.4 (SmbusI801) | `VendorNotSupported` |
+| EMI, unknown channel names | Supported with the known channels stored; the unknown names in the inventory fact `emi.unknown_channels` and on the Hardware support card; `doctor` does not list them yet (next step 66) | none: a reason code is a wire value, so `UnknownChannels` was not added (`docs/dev/runs/N3-track-a.md`) |
 | Ryzen Master SDK on Intel | Not supported | `VendorNotSupported` |
 
 ## 5. Topology, groups and labels
@@ -343,7 +359,9 @@ A missing `kind` (snapshots written before this change) is read as `ccd` on AMD 
 | Intel without E-cores | no group level shown; "All cores" | "Core 3" | "CPU 5 · core 2 · thread 1" |
 
 - The word "CCD" never appears for an Intel CPU, and "SMT" is AMD's term; Intel texts say "thread" (Hyper-Threading in
-  the inventory text only). A group whose kind is unknown is "Core group N".
+  the inventory text only). A group whose kind is unknown is "Core group N", and so is a `p_cores` or `e_cluster`
+  group of a CPU that is not Intel's (an AMD part with compact cores, §5.4; BC-2752), whose kind fact reads "faster
+  cores" or "slower cores".
 - Group colours follow the group number (`palette::categorical`, UIR-29), now up to 5 groups per package.
 - Per-group power: AMD shows "cores power" per CCD from the core channels; Intel has no per-core channel, so the
   group power cell shows "–" and the package shows cores (PP0) and graphics (PP1).
@@ -359,7 +377,17 @@ A missing `kind` (snapshots written before this change) is read as `ccd` on AMD 
 ### 5.4 V-Cache marks
 
 - Placement logic (classifier, D5) keeps today's rule: a V-Cache CCD exists only when one CCD's L3 is strictly larger
-  than every other CCD's (`inventory::vcache_ccd`).
+  than every other CCD's (`inventory::vcache_ccd`). Only CCDs take part (PG-05, `inventory::vcache_group`): a part
+  whose groups are `p_cores` and `e_cluster` (an AMD part with Zen 4c or Zen 5c cores that Windows reports in two
+  efficiency classes: on a Ryzen AI 9 HX 370 a Zen 5 CCX with 16 MiB of L3 and a Zen 5c CCX with 8 MiB *(from
+  knowledge)*) has no V-Cache CCD, so no `x3d_misplaced` and no X3D step; groups without kind facts keep the relative
+  rule. Open, for the user: the same part reported in one efficiency class gives two `ccd` groups whose L3s still
+  differ; applying the 64 MiB bound of the marks to placement too is the amendment of CS-D3 that waits for the
+  user's confirmation.
+- D13 on a part with two core types that is not Intel (PG-05) uses neutral names, "two types of core", "the faster
+  cores" and "the slower cores", at Medium: the effect of Game Mode and the power plan on AMD's two core types is
+  known from Intel's hybrid parts only. The final labels of AMD's two core types are the user's question Q5 (platform
+  gaps); the window's neutral fallback for such groups is "Core group N" (the window's part of PG-05).
 - The window and the inventory text mark V-Cache wherever the L3 facts say so: on an AMD CPU (`cpu.vendor` =
   `AuthenticAMD`), a group whose L3 is at least 64 MiB [P] carries "(V-Cache)". No non-X3D Ryzen CCD has more than
   32 MiB; the vendor condition keeps a future Intel part with a large L3 from being marked. Results: 9950X3D "CCD 0
@@ -554,6 +582,11 @@ Fixtures in `crates/perfy-collect/tests/fixtures/cpu/<name>.txt`, one per CPU, b
   subset) never panic and every LP is in exactly one group.
 - Fault cases: overlapping or missing die records, an LP without a core record, EfficiencyClass values above 3,
   zero-sized caches, 64+ LPs in two processor groups.
+- PDH instance names (PG-07, `providers/cpu_tests.rs`): two groups of 64 named by group; one NUMA node over two
+  groups named "0,0" to "0,127"; two nodes in one group named by node and index, and by node and number; two
+  balanced groups of 56; garbage names (duplicates, missing, too many, numbers beyond their type, totals only); a
+  property test over random topologies (1-3 groups, 1-4 nodes that hold whole groups when they span several, any
+  core order) and the names of a random scheme.
 
 ### 8.2 Fake IntelMSR module
 
@@ -598,7 +631,9 @@ Fixtures in `crates/perfy-collect/tests/fixtures/cpu/<name>.txt`, one per CPU, b
 ### 8.4 What testers confirm later (C-D7)
 
 `perfy report --hardware` (compatibility.md §5) gains the fields below; each tester report becomes a scrubbed fixture
-and a capability record, and turns the matching *(unverified)* marks of this document into measured facts.
+and a capability record, and turns the matching *(unverified)* marks of this document into measured facts. Format 1
+(HR-1) covers T1 in part (the `emi` metrics and `emi.unknown_channels`) and T2 in part (the `cpu.pkgP.ccdC.*` facts);
+T3 to T9 need readings or the broker.
 
 | ID | Check | Needed for |
 |---|---|---|
@@ -611,6 +646,7 @@ and a capability record, and turns the matching *(unverified)* marks of this doc
 | T7 | Windows placement of a game when its window is covered, minimised or behind Perfy, on a hybrid part | `ecore_misplaced` conditions |
 | T8 | SMN CCD readings on Zen 2, Zen 3 and Zen 4 desktop against HWiNFO | the CCD offsets of §3.2 |
 | T9 | 8600G: CPU sets, Tctl, iGPU dedicated segment against the BIOS UMA setting | D12 |
+| T10 | PDH `Processor Information` instance names on a machine with two NUMA nodes or more than 64 logical processors, the scheme the provider chose (PG-07), and the processor groups that each NUMA node record of `GetLogicalProcessorInformationEx(RelationAll)` lists (N4-COL-12: a node over two groups must list both for the node schemes to map the second group) | `cpu.busy` of every processor |
 
 ## 9. Implementation plan (2026-10-15 night)
 
@@ -716,9 +752,14 @@ before each commit.
 
 1. Step 0: catalogue rows and reserved tag names (§9.0).
 2. Tracks A, B, C, D as §9.
-3. CP.2 gate for track B before any staged elevated run: security review of the diff, IntelMSR pin from the official
-   release, SG5-style checklist.
-4. Agent: report the effective power mode (`power.mode`, `EFFECTIVE_POWER_MODE_V2`) for D13 and GAME.ecores.
+3. CP.2 gate for track B before any staged elevated run: the checklist of
+   [../security/gate-checklists.md](../security/gate-checklists.md) §13 (CP2G-01 to CP2G-12: the module's and the
+   driver's MSR semantics, the IntelMSR pin from the official release, the staged Intel batch, a security review of
+   the diff, the processor check and the restore with more than 64 logical processors).
+4. The effective power mode: the collector's `power` source stores it as `power.effective_mode`
+   (`EFFECTIVE_POWER_MODE_V2`, LAP-03, sensors.md §18; LAP-T16 keeps it in the collector unless session 0 never
+   reports Game Mode). The power-mode setting fact `power.mode` that D13 and GAME.ecores read is LAP-09, after the
+   user's choice of its source (LAP-D4, DEC-164).
 5. Facts refresh with network (after the user's approval): CPU specifications, Intel default profiles, the Raptor
    Lake microcode revision and list; remove the *(unverified)* marks that it confirms.
 6. Tester reports T1-T9 (C-D7), first T2 and T5 on a Raptor Lake or Arrow Lake machine, T8 on a Zen 3 or Zen 4

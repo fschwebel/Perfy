@@ -1,5 +1,7 @@
 //! Embeds `app.manifest` into the `perfy-collector` executable through the MSVC linker.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {

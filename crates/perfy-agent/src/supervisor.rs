@@ -247,6 +247,10 @@ pub fn run(target: &Target, log: &Arc<Logger>) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process_scan::{
+        crates_root, creation_kinds, helper_paths, inheritance, linked_crate_findings,
+        linked_crates, production, read, rel, sources,
+    };
 
     #[test]
     fn exit_codes_end_or_restart() {
@@ -283,6 +287,105 @@ mod tests {
         assert_eq!(
             restart_arguments(&Target::Console("perfy-test-x".to_owned())),
             "--supervise --pipe perfy-test-x"
+        );
+    }
+
+    /// The agent's rule on one source file (BC-2610), from the collector's scanner (`perfy-collector`
+    /// `tests/support/process_scan.rs`: production text, imports read, N4-PRIV-02): each process creation by its
+    /// rule, each `perfy_win::helper` path (the agent names no item of that module), and each name that makes a
+    /// handle inheritable.
+    fn findings(src: &str) -> Vec<String> {
+        let text = production(src);
+        let mut out: Vec<String> = creation_kinds(&text, &[])
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        out.extend(helper_paths(&text));
+        out.extend(inheritance(&text).into_iter().map(str::to_owned));
+        out
+    }
+
+    /// BC-2610: the agent creates one process, its worker, here through `std::process::Command` so that the worker
+    /// gets the supervisor's standard handles (`tests/agent.rs` reads the worker's standard error through them).
+    /// `std::process::Command` passes every inheritable handle on, so the agent makes no handle inheritable and
+    /// creates no `perfy_win::helper` process, whose pipe ends stay inheritable until that creation returns and
+    /// would reach a worker started meanwhile. Scans every module under `src/` and the first-party crates the agent
+    /// links but `perfy-win` (N4-PRIV-02: the per-line scan read the top of `src/` only, and neither GPU crate).
+    #[test]
+    fn the_agent_creates_only_its_worker_and_makes_no_handle_inheritable() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        assert!(files.len() > 10, "{files:?}");
+        let mut found = Vec::new();
+        for path in &files {
+            let name = rel(&root, path);
+            found.extend(
+                findings(&read(path))
+                    .into_iter()
+                    .map(|f| format!("{name}: {f}")),
+            );
+        }
+        assert_eq!(
+            found,
+            ["supervisor.rs: Command::new(", "supervisor.rs: process::{"],
+            "process creation or an inheritable handle outside the worker start"
+        );
+        let linked = linked_crates(&crates_root(), "perfy-agent");
+        assert!(
+            linked.contains("perfy-gpu-amd") && linked.contains("perfy-gpu-nvidia"),
+            "{linked:?}"
+        );
+        assert_eq!(
+            linked_crate_findings("perfy-agent"),
+            Vec::<String>::new(),
+            "process creation or an inheritable handle in a crate the agent links"
+        );
+    }
+
+    /// N4-PRIV-02: the agent's rule finds the helper module renamed, alone or in a list, which the per-line scan
+    /// missed, and the forms it found: std's `Command` renamed in a list, a helper spawn imported in a list, a glob
+    /// import, a renamed Win32 import, std's `Command` by its path.
+    #[test]
+    fn each_form_of_a_creation_or_an_inheritable_handle_is_found() {
+        for (form, src) in [
+            (
+                "the helper module renamed",
+                "use perfy_win::helper as h;\nfn f() {\n    let _ = h::spawn_with_output(&exe, &args, &cwd, &env, &job, policy, sddl);\n}\n",
+            ),
+            (
+                "the helper module renamed in a list",
+                "use perfy_win::{helper as h, token};\nfn f() {\n    let _ = h::spawn_in(&exe, &args, &cwd, &env, None, policy);\n}\n",
+            ),
+            (
+                "std Command renamed in a list",
+                "use std::process::{Command as Cmd, Stdio};\nfn f() {\n    let _ = Cmd::new(\"x.exe\").spawn();\n}\n",
+            ),
+            (
+                "a helper spawn imported in a list",
+                "use perfy_win::helper::{Job, spawn_piped};\nfn f() {\n    let _ = spawn_piped(&exe, &args, &cwd, &env, &job, policy, sddl);\n}\n",
+            ),
+            (
+                "the helper module glob-imported",
+                "use perfy_win::helper::*;\nfn f() {\n    let _ = spawn(&exe, &args, &cwd, &env, &job, policy);\n}\n",
+            ),
+            (
+                "an inheritable handle through a renamed import",
+                "use windows_sys::Win32::Foundation::SetHandleInformation as set_info;\nfn f(h: HANDLE) {\n    \
+                 unsafe { set_info(h, 1, 1) };\n}\n",
+            ),
+            (
+                "std Command by its path",
+                "fn f() {\n    let _ = std::process::Command::new(\"x.exe\").spawn();\n}\n",
+            ),
+        ] {
+            assert!(!findings(src).is_empty(), "{form}");
+        }
+        assert_eq!(
+            findings(
+                "fn f() {\n    let _ = perfy_win::session::SingleInstance::acquire(name);\n}\n"
+            ),
+            Vec::<String>::new()
         );
     }
 

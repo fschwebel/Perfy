@@ -5,7 +5,8 @@ CPUs, other AMD generations and other boards, when the developer cannot buy test
 (vendor-neutral first), and each layer has a way to be tested here: fakes at Perfy's own boundaries, fixtures from
 public register dumps and user reports, short paid cloud sessions, and testers.
 
-Status: plan, 2026-10-10; decisions C-D1 to C-D8 taken (section 8, DEC-122). Research notes with sources, dates and
+Status: plan, 2026-10-10; decisions C-D1 to C-D8 taken (section 8, DEC-122); phases CP.6 (NPUs) and CP.7 (laptops)
+added 2026-11-01, decision C-D9 open. Research notes with sources, dates and
 confidence: the session scratchpad `compat\gpu-apis.txt`, `cpu-board.txt`, `testing.txt` (facts marked *(unverified)*
 below were not confirmed at the source).
 
@@ -32,7 +33,7 @@ GeForce (RTX 5070, 5060, 5060 Ti, 4060, 3060, laptop RTX 4060/5060, GTX 1650). O
 
 | Layer | What | Works on | Needs |
 |---|---|---|---|
-| L0 Vendor-neutral | PDH GPU engines and memory, D3DKMT temperature (WDDM 2.4+), Windows energy meter (EMI: AMD and Intel RAPL, within about 0.1 % of the MSR *(likely)*), CPU sets with EfficiencyClass (P/E cores), SMBIOS, storage IOCTLs | every vendor | nothing new |
+| L0 Vendor-neutral | PDH GPU engines and memory, D3DKMT temperature (WDDM 2.4+), Windows energy meter (EMI: AMD and Intel RAPL, within about 0.1 % of the MSR *(likely)*), CPU sets with EfficiencyClass (P/E cores), SMBIOS, storage IOCTLs, the power state (effective power mode, Energy saver, AC line) and the battery class (charge, energy, rate, capacities, cycles; §3.5) | every vendor | nothing new |
 | L1 Capability-driven | every source probes, then reports Supported, Not supported (reason) or Untested; "not supported" is a normal state | every source | design rule, already the pattern |
 | L2 Vendor libraries (agent, user level) | NVML for NVIDIA; Intel IGCL or Level Zero Sysman | NVIDIA, Intel GPUs | loader extension, licence decisions |
 | L3 PawnIO modules (broker, SYSTEM) | IntelMSR (read_msr only), SmbusI801 (SPD5118 reads), AMDFamily17 for Zen 1-4, LpcIO for more Super I/O chips | Intel CPUs, Intel boards, other chips | DEC-107 allow-list entries, security gate |
@@ -57,6 +58,9 @@ or implausible values. Temperature is the only cross-vendor value worth showing;
   `perfy-agent --probe-nvml <file>` for the first real run. Untested on NVIDIA hardware: the M4 session (after the
   user's approval of its cost) runs the probe first; the version range, the signer spelling, the link count of the
   System32 file and the modules NVML loads are confirmed or corrected from its report.
+- For testers (HR-5, [sensors.md](sensors.md) §5.7): Sensors & coverage's "Vendor runtimes and drivers" card and
+  the hardware report give the version of System32 `nvml.dll` as the window reads it, without loading it, so that an
+  issue from an NVIDIA PC says which driver's runtime was there; "not installed" without an NVIDIA driver.
 
 ### 3.2 Intel CPUs (L0, L3)
 
@@ -96,6 +100,27 @@ or implausible values. Temperature is the only cross-vendor value worth showing;
   Not suitable for a user-level agent.
 - Until C-D2 is decided: Intel GPUs on L0 only (PDH, D3DKMT temperature).
 
+### 3.5 Laptops (L0)
+
+- Implemented (LAP-01 to LAP-05, 2026-11-01, [sensors.md](sensors.md) §18): the `power` source (effective power mode,
+  Energy saver) on every PC; the `battery` source (AC line, charge, remaining energy, charge or discharge rate,
+  design and full-charge capacity, cycles) while a system battery or UPS is present; the inventory's battery,
+  chassis, lid and Modern Standby facts. Documented calls without privilege, read-only (battery handles
+  `GENERIC_READ`, two read-only control codes), no wire or store-format change (DEC-164).
+- Tested here: this desktop has no battery (the `battery` source reports `NotPresent`; no lid, S3 without Modern
+  Standby, chassis `desktop`, the machine profile's `[power]`); laptop behaviour runs on fakes of Perfy's OS
+  boundary (`ModeOs`, `BatteryOs`) and fixtures, M1. Not measured: a real battery, the battery device's DACL for the
+  service account, Game Mode as effective mode 5 in session 0, the cost of battery queries on a laptop's embedded
+  controller, and the collector during Modern Standby; also what the composite battery state reports for a battery
+  in relative units (its capacities have no documented unit, N4-W2C-05) and whether `GetSystemPowerStatus`, which
+  both sources call at every tick, can wait on a stuck battery driver (N4-W2C-12). Both are questions for the
+  tester's laptop below: the time of that call, and the composite state next to each battery's units.
+- Ships as untested until a tester's laptop (M7, C-D7): `perfy-probe`'s power entries (LAP-07), the console host for
+  10 minutes on battery and 10 on AC, then the installed service; on a Modern Standby laptop also a `powercfg
+  /sleepstudy` report before and after.
+- Not done (the user's decisions, DEC-164): laptops as a covered class (C-D9), Now and Components on a laptop, the
+  power-mode setting, sampling during Modern Standby, classifier context and Advice for laptops.
+
 ## 4. Testing without the hardware
 
 | Method | Tests | Where | Cost |
@@ -111,14 +136,51 @@ or implausible values. Temperature is the only cross-vendor value worth showing;
 No virtual machine exposes CPU temperature, MSRs, Super I/O or SMBus: CPU and board sensors are tested through M1,
 M2, M6 and M7 only. Intel Arc cannot be rented anywhere: M1 and M7 only.
 
+Laptops (CP.7): M1, fakes of Perfy's OS boundary (`ModeOs`, `BatteryOs`) for a desktop, laptops discharging,
+charging and full, batteries that appear and disappear, two batteries, a UPS, relative units, sentinels and garbage;
+M7, a tester's laptop (the probe's JSON, the console host on battery and on AC, then the installed service), and on a
+Modern Standby laptop a sleep study (`powercfg /sleepstudy`) before and after the collector runs. A rented machine
+has no battery *(inferred)*; Hyper-V and Windows Sandbox pass a battery through only from a host that has one
+*(unverified)*; the WDK's simulated battery needs test signing and a driver install, which Perfy's rules exclude.
+
 ## 5. Hardware report (for testers)
 
 - `perfy report --hardware`: the inventory, every source's capability and status, the vendor library versions, and
   (opt-in, with the broker) one snapshot of the detected chips' register maps; redacted by default (no serial numbers,
   UUIDs, MAC addresses, user or computer names; LibreHardwareMonitor's report includes board serial numbers, Perfy's
   must not).
-- `cargo xtask scrub` checks a report before it becomes a fixture; `perfy-replay` turns it into a replay trace.
+- Format 1 (HR-1, `crates/perfy/src/cli/hwreport.rs`): the title `# Perfy hardware report` and the header line
+  `- Report: hardware, format 1`; a header with the generation time (UTC), the Perfy version, the service's build,
+  protocol and uptime, the Windows version and the redaction state; the Hardware support card's rows (ui.md §3.8.1);
+  a Sources table (status with its reason code, reads since the service started, and the metrics the store holds for
+  the source with their count of devices or inputs; entity keys are not printed); the AMD runtimes checked without
+  loading them, the V-Cache driver, the BIOS and the microcode; and the inventory. Each part that is not read says
+  so, and every heading is written. `--at` is refused (the report is the current state); `--out` and `--no-redact`
+  work as in `perfy report`.
+- Inventory scope (D-HR1, pending the user's pick; the recommended default is implemented behind one constant,
+  `HARDWARE_ONLY`): the families `bios`, `board`, `cpu`, `disk`, `display`, `emi`, `gpu`, `memory`, `net`
+  (`net.count`, `net.error` and the aliases as `<interface-alias>`), `system` and `x3d`, and `smbios.error`,
+  `l3.error`, `microcode.error`; the others (`path.*`, `wsl.*`, `bitlocker.*`, the power plan, the page file, VBS and
+  others) and the adapters' interface identifiers are counted per family and not listed.
+- Not included in format 1: register snapshots (they need the broker), the versions of PawnIO, the Ryzen Master SDK and
+  PresentMon (held by the broker and the service, HR-7), and readings.
+- A received report becomes a fixture in four steps ([conventions.md](../dev/conventions.md#4-fixtures-captures-and-redaction)
+  §4): `cargo xtask scrub --report <file>` refuses a file that is not a hardware report of format 1, that was
+  written with `--no-redact`, or that holds a part its writer did not write (UTF-16 text, raw control or invisible
+  characters, a second report), and replaces this machine's identifiers and, by their shape, the tester's; then
+  `cargo xtask scrub --report --check <file>` writes nothing and names each line and class left; then the file is
+  read for names typed as free text, which no pattern finds; then it is committed as a fixture (the folder is
+  chosen with the first tester report). `perfy-replay` turns it into a replay trace.
 - The tester sends the file by hand; Perfy sends nothing (no network).
+- Graphics and compute adapters (ADAPTER-DOCTOR, CP.6): until `perfy report --hardware` (#67) exists, a tester sends
+  the output of `perfy-collector doctor --data-dir <dir>` (shipped in the MSI, run as the user). Its section
+  "Graphics and compute adapters" has one line per D3DKMT adapter: the PCI vendor and device ids, the
+  `D3DKMT_ADAPTERTYPE` bits with their names, Perfy's class and placement, the PCI base class, the device power state
+  and the PDH engine type names of the adapter, with no LUID, no PnP instance part and no serial number. What to
+  capture: on an NPU laptop (Intel Core Ultra or Ryzen AI), once idle and once with a model running on the NPU; on
+  a hybrid laptop, once after 10 minutes idle on battery and once under a GPU load. It answers what this machine
+  cannot: whether `D3DKMTEnumAdapters2` lists an NPU, which bits it sets, its PCI class and engine names, and
+  whether the power state of a sleeping discrete GPU reads D3 (sensors.md §5.1).
 
 ## 6. Security and licences
 
@@ -134,12 +196,14 @@ M2, M6 and M7 only. Intel Arc cannot be rented anywhere: M1 and M7 only.
 
 | ID | Phase | Tested by | Ships as |
 |---|---|---|---|
-| CP.0 | L1 everywhere: Untested status, capability records, the hardware report and its scrubbing | M1, M3 | supported |
+| CP.0 | L1 everywhere: Untested status, capability records, the hardware report and its scrubbing (the report, format 1, is done: HR-1; scrubbing: HR-4) | M1, M3 | supported |
 | CP.1 | NVIDIA through NVML: loader, about 15 calls, mapping to the existing GPU series, AI memory-controller and PCIe | M1 (every gate), M4 once, M5 once | untested until M4 passes, then supported for the T4 path; GeForce confirmed by a tester (M7) |
 | CP.2 | Intel CPU: EMI channel parsing, hybrid cores, IntelMSR read allow-list with per-core pinning | M1, M2, M6 | untested until M6 or a tester |
 | CP.3 | Board chips: Nuvoton NCT6798D/NCT6799D/NCT6701D/NCT6686D, ITE IT8688E/IT8689E/IT8696E and the second ITE chip, per-board tables for the most common boards per brand | M1, M2, M7 | per chip: untested until one tester report matches |
 | CP.4 | DIMMs on Intel (SmbusI801 SPD5118) and Zen 1-4 SMN tables | M1, M2, M7 | untested until a tester |
 | CP.5 | Intel GPUs: L0 now; IGCL after C-D2 | M1, M7 | untested |
+| CP.6 | NPUs and hybrid graphics (L0): compute-only (MCDM) adapters are never GPUs, except a PCI display controller with RenderSupported (NPU-EXCLUDE, sensors.md §5.1); NPU series and discrete-GPU sleep wait for the user's decisions | M1 (fixture adapter lists, every gate), M7 | untested until a tester's capture from an NPU laptop and a hybrid laptop |
+| CP.7 | Laptops (L0, §3.5): the power state and the battery class, the battery, chassis, lid and Modern Standby facts (sensors.md §18); the window, Now on a laptop, Modern Standby pacing, classifier context and Advice wait for the user's decisions (DEC-164) | M1 (every gate), M7 | untested until a tester's laptop |
 
 Each phase also updates the threat model, dependencies.md (if any crate is added: none expected), and sensors.md.
 
@@ -155,3 +219,4 @@ Each phase also updates the threat model, dependencies.md (if any crate is added
 | C-D6 | Intel bare metal | (a) one month of a rented Intel server for CP.2; (b) testers only | (b) first; rented servers are planned where they test something testers cannot, each with its cost approved first |
 | C-D7 | Testers | (a) a few known people with the hardware report; (b) public beta later | (a) |
 | C-D8 | Order | as section 2; or Intel CPUs first (52.6 % of CPUs) | as section 2: NVIDIA first (the GPU carries most limiter decisions in games and AI) |
+| C-D9 | Laptops as a covered platform class (LAP-D1; section 2 has no laptop priority, cpu-support.md §1 puts laptops out of scope) | (a) L0 power and battery sources now (read-only, no privilege, no wire change), as CP.7; (b) after v1 and SG6; (c) not supported | open: the user's (recommended (a)); CP.7 is built on a track branch and ships only in a release the user approves (DEC-164) |

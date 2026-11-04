@@ -29,8 +29,8 @@ use windows_sys::Win32::System::Ioctl::{
     IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_PREDICT_FAILURE, IOCTL_STORAGE_QUERY_PROPERTY,
 };
 use windows_sys::Win32::System::Power::{
-    IOCTL_EMI_GET_MEASUREMENT, IOCTL_EMI_GET_METADATA, IOCTL_EMI_GET_METADATA_SIZE,
-    IOCTL_EMI_GET_VERSION,
+    IOCTL_BATTERY_QUERY_INFORMATION, IOCTL_BATTERY_QUERY_TAG, IOCTL_EMI_GET_MEASUREMENT,
+    IOCTL_EMI_GET_METADATA, IOCTL_EMI_GET_METADATA_SIZE, IOCTL_EMI_GET_VERSION,
 };
 use windows_sys::core::GUID;
 
@@ -42,7 +42,7 @@ const GENERIC_READ: u32 = 0x8000_0000;
 pub enum Access {
     /// Zero access ("query-only" handle): enough for the storage queries.
     Query,
-    /// `GENERIC_READ` (the Energy Meter interfaces).
+    /// `GENERIC_READ` (the Energy Meter and battery interfaces).
     Read,
 }
 
@@ -77,11 +77,19 @@ pub enum ControlCode {
     EmiGetMetadata,
     /// `IOCTL_EMI_GET_MEASUREMENT`.
     EmiGetMeasurement,
+    /// `IOCTL_BATTERY_QUERY_TAG` (0x294040, `FILE_READ_ACCESS`): the tag of the battery in a slot; Perfy passes a
+    /// wait of 0 ms (`perfy_win::battery`). Reads the battery class driver's state, changes nothing.
+    BatteryQueryTag,
+    /// `IOCTL_BATTERY_QUERY_INFORMATION` (0x294044, `FILE_READ_ACCESS`): one information level of a tagged
+    /// battery; `perfy_win::battery` names only BatteryInformation, BatteryDeviceName and BatteryManufactureName
+    /// (never the unique ID, serial number or manufacture date). The driver reads the firmware's battery data
+    /// (ACPI `_BIF`/`_BIX`, HID UPS reports; *inferred*); nothing is written to the battery.
+    BatteryQueryInformation,
 }
 
 impl ControlCode {
     /// Every allowed code.
-    pub const ALL: [ControlCode; 8] = [
+    pub const ALL: [ControlCode; 10] = [
         ControlCode::StorageQueryProperty,
         ControlCode::StorageGetDeviceNumber,
         ControlCode::StoragePredictFailure,
@@ -90,6 +98,8 @@ impl ControlCode {
         ControlCode::EmiGetMetadataSize,
         ControlCode::EmiGetMetadata,
         ControlCode::EmiGetMeasurement,
+        ControlCode::BatteryQueryTag,
+        ControlCode::BatteryQueryInformation,
     ];
 
     /// The `CTL_CODE` value.
@@ -103,6 +113,8 @@ impl ControlCode {
             ControlCode::EmiGetMetadataSize => IOCTL_EMI_GET_METADATA_SIZE,
             ControlCode::EmiGetMetadata => IOCTL_EMI_GET_METADATA,
             ControlCode::EmiGetMeasurement => IOCTL_EMI_GET_MEASUREMENT,
+            ControlCode::BatteryQueryTag => IOCTL_BATTERY_QUERY_TAG,
+            ControlCode::BatteryQueryInformation => IOCTL_BATTERY_QUERY_INFORMATION,
         }
     }
 
@@ -265,6 +277,10 @@ mod tests {
         FSCTL_LOCK_VOLUME, FSCTL_SET_REPARSE_POINT, IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
         IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_PROTOCOL_COMMAND, IOCTL_STORAGE_SET_PROPERTY,
     };
+    use windows_sys::Win32::System::Power::{
+        IOCTL_BATTERY_CHARGING_SOURCE_CHANGE, IOCTL_BATTERY_QUERY_STATUS,
+        IOCTL_BATTERY_SET_INFORMATION,
+    };
 
     /// `FILE_WRITE_ACCESS` in the access field (bits 14-15) of a `CTL_CODE`.
     const WRITE_ACCESS_BIT: u32 = 2 << 14;
@@ -282,10 +298,25 @@ mod tests {
             IOCTL_STORAGE_SET_PROPERTY,
             0x0004_D02C, // IOCTL_ATA_PASS_THROUGH (ntddscsi.h)
             0x0004_D004, // IOCTL_SCSI_PASS_THROUGH (ntddscsi.h)
+            IOCTL_BATTERY_SET_INFORMATION,
+            IOCTL_BATTERY_CHARGING_SOURCE_CHANGE,
         ];
         for code in writes {
             assert_eq!(ControlCode::from_code(code), None, "{code:#010x}");
         }
+        // LAP-T9: the battery status comes from the power manager in v1, never from the battery driver.
+        assert_eq!(ControlCode::from_code(IOCTL_BATTERY_QUERY_STATUS), None);
+    }
+
+    /// The two battery codes have the values of laptop.md section 3 (windows-sys 0.61.2) and read access only.
+    #[test]
+    fn the_battery_codes_are_the_read_only_tag_and_information_queries() {
+        assert_eq!(ControlCode::BatteryQueryTag.code(), 0x0029_4040);
+        assert_eq!(ControlCode::BatteryQueryInformation.code(), 0x0029_4044);
+        assert_eq!(
+            IOCTL_BATTERY_SET_INFORMATION & WRITE_ACCESS_BIT,
+            WRITE_ACCESS_BIT
+        );
     }
 
     #[test]
@@ -305,5 +336,43 @@ mod tests {
         for a in [Access::Query, Access::Read] {
             assert_eq!(a.desired() & !GENERIC_READ, 0, "{a:?}");
         }
+    }
+
+    /// BC-2630 (the class of N4-GPUCAP-07, DEC-107): `DeviceIoControl` is called once, in `device_io_control`,
+    /// which only `ioctl` (a code of the [`ControlCode`] allow-list) and the test-only fixture helper call. No
+    /// other file of the crate calls it, so a write-capable control code cannot bypass the allow-list. (The
+    /// needles are built from two parts so that this test does not match itself.)
+    #[test]
+    fn device_io_control_is_reached_only_through_the_allow_list() {
+        let api = ["DeviceIo", "Control("].concat();
+        let helper = ["device_io", "_control("].concat();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (mut dirs, mut calls) = (vec![root.clone()], Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    let n = std::fs::read_to_string(&path)
+                        .unwrap()
+                        .matches(api.as_str())
+                        .count();
+                    if n > 0 {
+                        let name = path.strip_prefix(&root).unwrap().to_string_lossy();
+                        calls.push((name.into_owned(), n));
+                    }
+                }
+            }
+        }
+        assert_eq!(calls, [("device.rs".to_owned(), 1)], "calls of {api}");
+        let device = include_str!("device.rs");
+        assert_eq!(
+            device.matches(helper.as_str()).count(),
+            3,
+            "the function, `ioctl` and the test-only fixture helper"
+        );
+        assert!(device.contains(&format!("{helper}handle, code.code(), input, out)")));
+        assert!(device.contains("#[cfg(test)]\npub(crate) fn ioctl_for_test_fixture("));
     }
 }

@@ -438,7 +438,7 @@ fn a_newer_blob_stops_the_migration_and_is_not_quarantined() {
     let (w, _) = fixture(dir.path(), StagePolicy::default());
     let mut newer = golden("proc-block-v1.hex");
     if let Some(v) = newer.get_mut(3) {
-        *v = procs::BLOCK_VERSION + 1;
+        *v = procs::BLOCK_RENDER_VERSION + 1;
     }
     for (start, data) in [(0, golden("proc-block-v1.hex")), (1, newer)] {
         w.connection()
@@ -453,7 +453,7 @@ fn a_newer_blob_stops_the_migration_and_is_not_quarantined() {
     let before = plan(&path).expect("plan");
     let stopped = migrate(&path);
     assert!(
-        matches!(stopped, Err(MigrateError::NewerBlob { blob: Blob::Processes, version, .. }) if version == procs::BLOCK_VERSION + 1),
+        matches!(stopped, Err(MigrateError::NewerBlob { blob: Blob::Processes, version, .. }) if version == procs::BLOCK_RENDER_VERSION + 1),
         "{stopped:?}"
     );
     assert_eq!(
@@ -476,7 +476,7 @@ fn a_newer_blob_is_counted_apart_from_the_rows_to_rewrite() {
     let (w, _) = fixture(dir.path(), StagePolicy::default());
     let mut newer = golden("proc-block-v1.hex");
     if let Some(v) = newer.get_mut(3) {
-        *v = procs::BLOCK_VERSION + 1;
+        *v = procs::BLOCK_RENDER_VERSION + 1;
     }
     w.connection()
         .execute(
@@ -739,4 +739,100 @@ fn a_position_saved_for_other_blob_versions_is_not_used() {
         .expect("other target");
     let mut w = resume();
     assert_eq!(rewrite_until(&mut w, u64::MAX), 3);
+}
+
+/// RND-SR-02: a version 4 process block (a RENDER run) is at a version this build writes: `reencode` leaves it, and
+/// a migration rewrites nothing and keeps its bytes. Before, every rewrite pass decoded it and wrote the same bytes
+/// back, counted as rewritten.
+#[test]
+fn a_version_4_process_block_is_current_and_left_as_it_is() {
+    let mut ticks = procs::decode_proc_block(&golden("proc-block-v3.hex")).expect("v3 golden");
+    let row = ticks
+        .iter_mut()
+        .flat_map(|t| t.rows.iter_mut())
+        .next()
+        .expect("a row");
+    row.in_run = true;
+    row.run_render = true;
+    let v4 = procs::encode_proc_block(&ticks).expect("encode");
+    assert_eq!(
+        Blob::Processes.version_of(&v4),
+        Some(procs::BLOCK_RENDER_VERSION)
+    );
+    assert_eq!(reencode(Blob::Processes, &v4), Ok(None));
+    let dir = TestDir::new("migrate-v4-current");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    w.connection()
+        .execute(
+            "INSERT INTO proc_block (sample_group, block_start, tick_count, row_count, data) VALUES (1, 0, ?1, ?2, ?3)",
+            (
+                ticks.len() as i64,
+                ticks.iter().map(|t| t.rows.len()).sum::<usize>() as i64,
+                v4.clone(),
+            ),
+        )
+        .expect("process block");
+    drop(w);
+    let path = dir.join("perfy.db");
+    assert!(plan(&path).expect("plan").is_noop());
+    let report = migrate(&path).expect("migrate");
+    assert!(report.rewritten.is_empty(), "{report:?}");
+    let conn = db::open(&path, Access::ReadOnly).expect("open");
+    let stored: Vec<u8> = conn
+        .query_row("SELECT data FROM proc_block", [], |r| r.get(0))
+        .expect("block");
+    assert_eq!(stored, v4, "the bytes stay");
+}
+
+/// RND-SR-10: a version 4 stage row (a process row in a RENDER run, still staged) is also at a version this build
+/// writes: `reencode` leaves it, and a migration rewrites nothing and keeps its bytes.
+#[test]
+fn a_version_4_stage_row_is_current_and_left_as_it_is() {
+    let mut groups = decode_stage(&golden("stage-v3.hex")).expect("v3 golden");
+    let row = groups
+        .iter_mut()
+        .flat_map(|g| g.procs.iter_mut())
+        .flat_map(|t| t.rows.iter_mut())
+        .next()
+        .expect("a process row");
+    row.in_run = true;
+    row.run_render = true;
+    let v4 = encode_stage(&groups).expect("encode");
+    assert_eq!(
+        Blob::Stage.version_of(&v4),
+        Some(crate::stage::RENDER_VERSION)
+    );
+    assert_eq!(reencode(Blob::Stage, &v4), Ok(None));
+    let dir = TestDir::new("migrate-v4-stage");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    let s = series[&GroupId(1)][0];
+    for i in 0..20 {
+        let f = frame(
+            GroupId(1),
+            BASE + 4 * HOUR - 10 * SECOND + i * SECOND,
+            &[(s, Some(i as f64), SampleFlags::NONE)],
+        );
+        w.accept(&f).expect("accept");
+    }
+    w.stage().expect("stage");
+    w.connection()
+        .execute(
+            "UPDATE stage SET data = ?1 WHERE id = (SELECT min(id) FROM stage)",
+            [v4.clone()],
+        )
+        .expect("stage row");
+    drop(w);
+    let path = dir.join("perfy.db");
+    assert!(plan(&path).expect("plan").is_noop());
+    let report = migrate(&path).expect("migrate");
+    assert!(report.rewritten.is_empty(), "{report:?}");
+    let conn = db::open(&path, Access::ReadOnly).expect("open");
+    let stored: Vec<u8> = conn
+        .query_row(
+            "SELECT data FROM stage WHERE id = (SELECT min(id) FROM stage)",
+            [],
+            |r| r.get(0),
+        )
+        .expect("stage row");
+    assert_eq!(stored, v4, "the bytes stay");
 }

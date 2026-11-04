@@ -218,6 +218,8 @@ struct FakePinning {
     /// Processors whose thread moves away after the first check (the second `current` differs).
     migrate: Vec<Lp>,
     checks: u32,
+    /// Restores left to refuse (the thread stays on its last processor).
+    fail_restores: u32,
 }
 
 impl Pinning for FakePinning {
@@ -247,6 +249,10 @@ impl Pinning for FakePinning {
 
     fn restore(&mut self) -> Result<(), String> {
         self.restores.set(self.restores.get() + 1);
+        if self.fail_restores > 0 {
+            self.fail_restores -= 1;
+            return Err("SetThreadGroupAffinity failed: simulated refusal".to_owned());
+        }
         self.current.set(None);
         Ok(())
     }
@@ -277,6 +283,7 @@ fn rig(f: Fixture) -> Rig {
             refuse: Vec::new(),
             migrate: Vec::new(),
             checks: 0,
+            fail_restores: 0,
         },
         cpu,
         budget: Budget::for_tests(),
@@ -401,7 +408,7 @@ fn a_failing_msr_is_held_back_after_three_failures_and_read_again_a_minute_later
     assert_eq!(f.failures, 4);
     assert!(f.error.contains("general-protection"), "{}", f.error);
     let mut lane = IntelLane::new(
-        Box::new(ThreadPinning::default()),
+        Box::new(ThreadPinning::new(Win32Affinity)),
         scenario("no-64f").config(),
         true,
     );
@@ -409,8 +416,31 @@ fn a_failing_msr_is_held_back_after_three_failures_and_read_again_a_minute_later
     if let Device::Present(cpu) = &mut lane.device {
         *cpu = r.cpu.clone();
     }
-    assert_eq!(lane.evidence(), " msr=8");
-    assert_eq!(lane.failures().as_deref(), Some("msr failed=1:64F"));
+    // N3F-F01: on the devices line itself, bit 6 of the mask.
+    assert_eq!(lane.evidence(), " msr=8!40");
+}
+
+/// N3F-F01: the mask of the devices line has one bit per MSR, in the order of
+/// `perfy_model::board::intel_msr::ADDRESSES` (bit 0 is 0x198, bit 6 is 0x64F), for a package MSR and for a per-core
+/// MSR that failed on any core; nothing failing gives no mask.
+#[test]
+fn the_devices_line_mask_names_each_failed_msr_by_its_bit() {
+    let mut cpu = IntelCpu::new(&scenario("idle").config());
+    assert_eq!(cpu.problems(), 0);
+    let now = Instant::now();
+    for (i, address) in msr::ADDRESSES.into_iter().enumerate() {
+        let m = IntelMsr::ALL
+            .into_iter()
+            .find(|m| m.address() == address)
+            .unwrap();
+        cpu.failing.clear();
+        cpu.failed(m, 5, "refused".to_owned(), now);
+        assert_eq!(cpu.problems(), 1 << i, "{address:#x}");
+    }
+    for m in IntelMsr::ALL {
+        cpu.failed(m, 3, "refused".to_owned(), now);
+    }
+    assert_eq!(cpu.problems(), 0x7F);
 }
 
 /// N3B-F06: a transient error on one core's 0x19C leaves only that core's temperature out of that cycle; the other
@@ -475,6 +505,86 @@ fn a_per_core_msr_failing_on_one_core_is_held_back_on_that_core_only() {
     assert!(r.cpu.failing.contains_key(&(IntelMsr::PerfStatus, Some(5))));
 }
 
+/// One cycle a second from `from` to `to` (excluded): the seconds at which `m` was read on `on` (any processor
+/// when `None`), and its reads on every processor.
+fn read_times(r: &mut Rig, m: IntelMsr, on: Option<Lp>, from: u32, to: u32) -> (Vec<u32>, usize) {
+    let (mut times, mut all) = (Vec::new(), 0);
+    for at in from..to {
+        let first = r.exec.calls.len();
+        r.cycle(f64::from(at)).unwrap();
+        let reads: Vec<Option<Lp>> = r.exec.calls[first..]
+            .iter()
+            .filter(|(c, _)| *c == Call::ReadMsr(m))
+            .map(|(_, lp)| *lp)
+            .collect();
+        all += reads.len();
+        if reads.iter().any(|lp| on.is_none_or(|on| *lp == Some(on))) {
+            times.push(at);
+        }
+    }
+    (times, all)
+}
+
+/// N3F-F02 (BC-91): an MSR that keeps failing is read less and less often: three reads in a row, then after 60 s,
+/// and each failed retry doubles the hold-back, up to an hour. 0x64F on a model without it is read 8 times in the
+/// first hour and 9 times in two, while the package status is read every second.
+#[test]
+fn a_refusing_msr_is_read_eight_times_in_its_first_hour() {
+    let mut r = rig(scenario("no-64f"));
+    let (first, _) = read_times(&mut r, IntelMsr::PerfLimitReasons, None, 0, 3600);
+    assert_eq!(first, [0, 1, 2, 62, 182, 422, 902, 1862]);
+    let (second, _) = read_times(&mut r, IntelMsr::PerfLimitReasons, None, 3600, 7200);
+    assert_eq!(second, [3782], "then one read an hour");
+    assert_eq!(r.exec.reads_of(IntelMsr::PackageThermStatus), 7200);
+    assert_eq!(
+        r.cpu.failing[&(IntelMsr::PerfLimitReasons, None)].failures,
+        9
+    );
+}
+
+/// N3F-F02: the same schedule for a per-core MSR that keeps failing on one core; every other core reads it every
+/// second.
+#[test]
+fn a_per_core_msr_failing_on_one_core_backs_off_on_that_core_only() {
+    let mut r = rig(scenario("idle"));
+    r.exec.flaky = vec![(Some(5), IntelMsr::PerfStatus, u32::MAX)];
+    let core5 = r.exec.fixture.lp(5);
+    let (on5, all) = read_times(&mut r, IntelMsr::PerfStatus, Some(core5), 0, 3600);
+    assert_eq!(on5, [0, 1, 2, 62, 182, 422, 902, 1862]);
+    assert_eq!(all, 7 * 3600 + 8, "the seven other cores every second");
+}
+
+/// N3F-F02: a read that succeeds after a hold-back clears it, so the next failures again get three reads in a row
+/// and the first hold-back of 60 s, not the doubled one.
+#[test]
+fn a_read_that_succeeds_resets_the_hold_back() {
+    let mut r = rig(scenario("idle"));
+    r.exec.flaky = vec![(None, IntelMsr::PerfLimitReasons, 4)];
+    let (times, _) = read_times(&mut r, IntelMsr::PerfLimitReasons, None, 0, 200);
+    assert_eq!(
+        times[..5],
+        [0, 1, 2, 62, 182],
+        "the fourth failure doubled the hold-back"
+    );
+    assert_eq!(
+        times.len(),
+        5 + (199 - 182),
+        "read every second once it answers"
+    );
+    assert!(r.cpu.failing.is_empty());
+    r.exec.flaky = vec![(None, IntelMsr::PerfLimitReasons, u32::MAX)];
+    let (times, _) = read_times(&mut r, IntelMsr::PerfLimitReasons, None, 200, 400);
+    assert_eq!(times, [200, 201, 202, 262, 382]);
+}
+
+/// N3F-F02: the hold-backs double from 60 s and stop at an hour, whatever the count.
+#[test]
+fn hold_backs_double_up_to_an_hour() {
+    let secs: Vec<u64> = (0..9).map(|n| hold_back(n).as_secs()).collect();
+    assert_eq!(secs, [60, 120, 240, 480, 960, 1920, 3600, 3600, 3600]);
+    assert_eq!(hold_back(u8::MAX), FAIL_RETRY_MAX);
+}
+
 /// `invalid-reading`: bit 31 clear on core 2 gives no temperature for that core only; its throttle bits and VID
 /// still count.
 #[test]
@@ -536,7 +646,7 @@ fn cores_beyond_the_record_are_not_read() {
     let temps = group(&s, BoardGroup::IntelCoreTemperature).unwrap();
     assert!((0..24).all(|i| temps.get(i).is_some()));
     let mut lane = IntelLane::new(
-        Box::new(ThreadPinning::default()),
+        Box::new(ThreadPinning::new(Win32Affinity)),
         scenario("core-count-30").config(),
         true,
     );
@@ -639,10 +749,11 @@ fn slow_msrs_are_read_every_ten_seconds() {
     assert_eq!(r.exec.reads_of(IntelMsr::ThermStatus), 25 * 8);
 }
 
-/// A model outside the list gets the architectural MSRs only (0x19C, 0x1B1, 0x198): without 0x1A2 no temperature
-/// is computed, the throttle bits and VID still are.
+/// N3B-F04 (BC-2652): a model outside the list gets the architectural thermal MSRs only (0x19C, 0x1B1), not 0x198,
+/// whose VID field is model-specific: without 0x1A2 no temperature is computed, the throttle bits still are, and no
+/// core-voltage group is sent.
 #[test]
-fn an_unlisted_model_reads_the_architectural_msrs_only() {
+fn an_unlisted_model_reads_the_architectural_thermal_msrs_only() {
     let mut f = scenario("thermal-throttle");
     f.model = 0xAA;
     let mut r = rig(f);
@@ -658,12 +769,9 @@ fn an_unlisted_model_reads_the_architectural_msrs_only() {
         .collect();
     assert_eq!(
         read.into_iter().collect::<Vec<_>>(),
-        [
-            IntelMsr::ThermStatus,
-            IntelMsr::PackageThermStatus,
-            IntelMsr::PerfStatus
-        ]
+        [IntelMsr::ThermStatus, IntelMsr::PackageThermStatus]
     );
+    assert!(group(&s, BoardGroup::IntelCoreVoltage).is_none());
     let p = package(&s);
     assert_eq!((p[0], p[1], p[2]), (None, None, mask(throttle::THERMAL)));
     assert!(!r.cpu.listed);
@@ -720,6 +828,155 @@ fn a_fatal_error_still_restores_the_affinity() {
         .sequence(1, |s| s.call(Call::ReadSmn(SmnRegister::Tctl)))
         .unwrap_err();
     assert!(e.fatal && r.exec.calls.is_empty(), "{e:?}");
+}
+
+/// N3B-F02 (a), BC-2651: a restore that fails keeps the cycle's samples, each read on its own processor, counts the
+/// failure (bit 7 of the devices line's mask) and is tried again after the next cycle.
+#[test]
+fn a_failed_restore_keeps_the_samples_and_is_counted() {
+    let mut r = rig(scenario("idle"));
+    r.pinning.fail_restores = 1;
+    let s = r.cycle(0.0).unwrap();
+    let temps = group(&s, BoardGroup::IntelCoreTemperature).unwrap();
+    assert!((0..8).all(|i| temps.get(i) == Some(40.0)), "{temps:?}");
+    assert_eq!(package(&s)[0], Some(40.0));
+    assert_eq!(
+        (r.cpu.restore_failures, r.restores.get()),
+        (1, 1),
+        "counted"
+    );
+    assert_eq!(r.cpu.problems(), RESTORE_FAILED);
+    r.cycle(1.0).unwrap();
+    assert_eq!(
+        (r.cpu.restore_failures, r.restores.get()),
+        (1, 2),
+        "restored again"
+    );
+}
+
+/// The thread-affinity calls of a fake thread: its affinity (set by a pin or a restore), each restore's affinity,
+/// and how many sets to refuse.
+#[derive(Debug)]
+struct FakeOs {
+    affinity: Affinity,
+    sets: Vec<Affinity>,
+    refuse_sets: u32,
+}
+
+impl FakeOs {
+    /// A thread that may run on the 16 first processors of group 0.
+    fn new() -> FakeOs {
+        FakeOs {
+            affinity: DEFAULT_AFFINITY,
+            sets: Vec::new(),
+            refuse_sets: 0,
+        }
+    }
+}
+
+const DEFAULT_AFFINITY: Affinity = Affinity {
+    group: 0,
+    mask: 0xFFFF,
+};
+
+fn one(number: u8) -> Affinity {
+    Affinity {
+        group: 0,
+        mask: 1 << number,
+    }
+}
+
+fn lp(number: u8) -> Lp {
+    Lp { group: 0, number }
+}
+
+impl AffinityOs for FakeOs {
+    fn pin(&mut self, lp: Lp) -> Result<Affinity, String> {
+        let previous = self.affinity;
+        self.affinity = one(lp.number);
+        Ok(previous)
+    }
+    fn set(&mut self, to: Affinity) -> Result<(), String> {
+        self.sets.push(to);
+        if self.refuse_sets > 0 {
+            self.refuse_sets -= 1;
+            return Err("simulated refusal".to_owned());
+        }
+        self.affinity = to;
+        Ok(())
+    }
+    fn current(&mut self) -> Option<Lp> {
+        let number = u8::try_from(self.affinity.mask.trailing_zeros()).ok()?;
+        (self.affinity.mask.count_ones() == 1).then_some(lp(number))
+    }
+}
+
+/// N3B-F02: after two pins, a restore sets the affinity the thread had before the first one.
+#[test]
+fn a_restore_sets_the_affinity_from_before_the_first_pin() {
+    let mut p = ThreadPinning::new(FakeOs::new());
+    p.pin(lp(0)).unwrap();
+    p.pin(lp(2)).unwrap();
+    assert_eq!(p.current(), Some(lp(2)));
+    p.restore().unwrap();
+    assert_eq!(
+        (p.os.affinity, p.os.sets.as_slice()),
+        (DEFAULT_AFFINITY, &[DEFAULT_AFFINITY][..])
+    );
+}
+
+/// N3B-F02 (c), BC-2651 (the regression of the review): after a failed restore, the next cycle's first pin does not
+/// replace the original with the one-processor affinity the thread was left with, and the next restore sets the
+/// original. The old pinning took the saved affinity out before the restore, so this restore set processor 4.
+#[test]
+fn a_failed_restore_keeps_the_original_for_the_next_one() {
+    let mut p = ThreadPinning::new(FakeOs::new());
+    p.os.refuse_sets = 1;
+    p.pin(lp(4)).unwrap();
+    assert!(p.restore().is_err());
+    assert_eq!(p.os.affinity, one(4), "still pinned");
+    p.pin(lp(0)).unwrap();
+    p.pin(lp(2)).unwrap();
+    p.restore().unwrap();
+    assert_eq!(p.os.affinity, DEFAULT_AFFINITY);
+    assert_eq!(p.os.sets, [DEFAULT_AFFINITY, DEFAULT_AFFINITY]);
+}
+
+/// Without a pin since the last restore that succeeded, a restore makes no call.
+#[test]
+fn a_restore_without_a_pin_calls_nothing() {
+    let mut p = ThreadPinning::new(FakeOs::new());
+    p.restore().unwrap();
+    assert!(p.os.sets.is_empty());
+    p.pin(lp(1)).unwrap();
+    p.restore().unwrap();
+    p.restore().unwrap();
+    assert_eq!(p.os.sets, [DEFAULT_AFFINITY]);
+}
+
+/// N3B-F02 on this PC (default tier, any Windows 11 PC): the production pinning sets back the thread's affinity from
+/// before its first pin after each of two cycles, the first pinned to the processor the thread runs on, the second
+/// to another processor of its affinity when it has one. Only this test thread is pinned.
+#[test]
+fn os_thread_pinning_restores_the_original_affinity_after_two_cycles() {
+    let before = perfy_win::affinity::thread_affinity().unwrap();
+    let mut p = ThreadPinning::new(Win32Affinity);
+    let here = p.current().unwrap();
+    p.pin(here).unwrap();
+    assert_eq!(p.current(), Some(here));
+    p.restore().unwrap();
+    assert_eq!(perfy_win::affinity::thread_affinity().unwrap(), before);
+    let other = (0..64u8)
+        .map(|number| Lp {
+            group: before.group,
+            number,
+        })
+        .find(|lp| lp.number != here.number && before.mask & (1u64 << lp.number) != 0)
+        .unwrap_or(here);
+    p.pin(here).unwrap();
+    p.pin(other).unwrap();
+    p.restore().unwrap();
+    assert_eq!(perfy_win::affinity::thread_affinity().unwrap(), before);
 }
 
 /// A module that refuses every read: each MSR (on each core) is held back after three failed reads in a row,
@@ -779,7 +1036,7 @@ fn garbage_registers_never_panic() {
 #[test]
 fn without_the_module_the_lane_is_absent() {
     let mut lane = IntelLane::new(
-        Box::new(ThreadPinning::default()),
+        Box::new(ThreadPinning::new(Win32Affinity)),
         scenario("idle").config(),
         false,
     );
@@ -788,7 +1045,7 @@ fn without_the_module_the_lane_is_absent() {
     assert!(matches!(&lane.device, Device::Absent(why) if why.starts_with("NotPinned")));
     assert_eq!(lane.evidence(), " msr=none");
     let mut lane = IntelLane::new(
-        Box::new(ThreadPinning::default()),
+        Box::new(ThreadPinning::new(Win32Affinity)),
         scenario("idle").config(),
         true,
     );
@@ -811,7 +1068,8 @@ fn the_window_names_the_models_the_broker_reads_in_full() {
     }
 }
 
-/// The model list of §4.2 and the MSR sets.
+/// The model list of §4.2 and the MSR sets: an unlisted model reads 0x19C and 0x1B1 behind their CPUID bits and
+/// nothing else (N3B-F04: no 0x198).
 #[test]
 fn the_model_list_chooses_the_msrs() {
     for model in [0x97, 0x9A, 0xB7, 0xBA, 0xBF, 0xC5, 0xC6] {
@@ -822,14 +1080,26 @@ fn the_model_list_chooses_the_msrs() {
     assert_eq!(msrs_for(true, all).len(), 7);
     assert_eq!(
         msrs_for(false, all),
-        [
-            IntelMsr::ThermStatus,
-            IntelMsr::PackageThermStatus,
-            IntelMsr::PerfStatus
-        ]
+        [IntelMsr::ThermStatus, IntelMsr::PackageThermStatus]
     );
-    assert_eq!(
-        msrs_for(false, ThermalFeatures::default()),
-        [IntelMsr::PerfStatus]
+    assert!(msrs_for(false, ThermalFeatures::default()).is_empty());
+    assert!(msrs_for(true, ThermalFeatures::default()).contains(&IntelMsr::PerfStatus));
+}
+
+/// N3B-F04 (BC-2652): a model outside the list whose CPUID leaf 6 reports neither thermal sensor has no MSR to read:
+/// the lane is absent with that reason (`msr=none`), so it never pins the thread nor sends a package group without
+/// values.
+#[test]
+fn a_model_without_an_msr_to_read_has_no_lane_device() {
+    let mut config = scenario("idle").config();
+    config.model = 0xAA;
+    config.features = ThermalFeatures::default();
+    let mut lane = IntelLane::new(Box::new(ThreadPinning::new(Win32Affinity)), config, true);
+    lane.detect();
+    assert!(
+        matches!(&lane.device, Device::Absent(why) if why.starts_with("no MSR to read")),
+        "{:?}",
+        lane.device
     );
+    assert_eq!(lane.evidence(), " msr=none");
 }

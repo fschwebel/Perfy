@@ -184,6 +184,14 @@ fn d1_without_the_intel_microcode_concludes_nothing_from_it() {
 
 // --- D5 scope ---------------------------------------------------------------------------------------------
 
+/// The summary as `evaluate` gives it: with the certainty sentence of writing rule d (#42) last.
+fn full(item: &Item) -> String {
+    match item.certainty() {
+        Some(c) => format!("{} {c}", item.summary),
+        None => item.summary.clone(),
+    }
+}
+
 #[test]
 fn d5_does_not_apply_to_a_single_ccd_x3d_and_says_why() {
     let table = snap(&[("cpu.name", "AMD Ryzen 7 9800X3D 8-Core Processor")]);
@@ -193,7 +201,7 @@ fn d5_does_not_apply_to_a_single_ccd_x3d_and_says_why() {
         (State::NotApplicable, Some(ConfidenceClass::High))
     );
     assert_eq!(
-        item.summary,
+        full(&item),
         "V-Cache is on every core of the Ryzen 7 9800X3D: Windows needs no CCD preference, so there is nothing to \
          set. Confidence high: the processor's specification gives its only CCD 96 MiB of L3."
     );
@@ -204,8 +212,7 @@ fn d5_does_not_apply_to_a_single_ccd_x3d_and_says_why() {
     let item = d5(Inv(Some(&measured)), &[], Timestamp::from_secs(NOW));
     assert_eq!(item.state, State::NotApplicable);
     assert!(
-        item.summary
-            .ends_with("Confidence high: the only CCD has 96 MiB of L3, read from Windows."),
+        full(&item).ends_with("Confidence high: the only CCD has 96 MiB of L3, read from Windows."),
         "{}",
         item.summary
     );
@@ -223,16 +230,16 @@ fn d5_does_not_apply_to_v_cache_on_both_ccds() {
     let item = d5(Inv(Some(&s)), &[], Timestamp::from_secs(NOW));
     assert_eq!(item.state, State::NotApplicable);
     assert_eq!(
-        item.summary,
+        full(&item),
         "V-Cache is on both CCDs of the Ryzen 9 9950X3D2: Windows needs no CCD preference, so there is nothing to \
          set. Confidence high: each CCD has 96 MiB of L3, read from Windows."
     );
     let table = snap(&[("cpu.name", "AMD Ryzen 9 9950X3D2 16-Core Processor")]);
     let item = d5(Inv(Some(&table)), &[], Timestamp::from_secs(NOW));
     assert!(
-        item.summary.ends_with("gives each CCD 96 MiB of L3."),
+        full(&item).ends_with("gives each CCD 96 MiB of L3."),
         "{}",
-        item.summary
+        full(&item)
     );
     no_problems(&item);
 }

@@ -1,11 +1,11 @@
 //! The UI review gallery (`cargo xtask screenshots --gallery`): every page and the states that matter, in dark and
-//! light, at 1280 × 800, 1920 × 1080, 2560 × 1440 at 150 % and 1024 × 768, rendered by the real eframe glow window
-//! over synthetic data only (`machine.rs`, built from the metric catalogue, and the M5.10 vendor-source fixture):
+//! light, at 1280 × 800, 1920 × 1080, 2560 × 1440 at 150 %, 1024 × 768 and 960 × 1000 at 150 % (the minimum
+//! width), rendered by the real eframe glow window over synthetic data only (`machine.rs`, built from the metric catalogue, and the M5.10 vendor-source fixture):
 //! never this machine's data or the installed collector. Feeds are in memory; no pipe is opened.
 //!
 //! With `--readme` (`cargo xtask screenshots`), it renders the README images instead: one scene per main page
-//! ([`README_SCENES`]), at 1600 × 1000 pixels, in one theme (dark unless `--theme light`), times in UTC, written as
-//! `<out>/<page>-<theme>.png` without an index. eframe's `__screenshot` feature is never used: images come from
+//! ([`README_SCENES`]), in a 1280 × 800 window with the empty bottom cropped ([`crop_empty_bottom`]), in one theme
+//! (dark unless `--theme light`), times in UTC, written as `<out>/<page>-<theme>.png` without an index. eframe's `__screenshot` feature is never used: images come from
 //! `ViewportCommand::Screenshot` and are encoded with the PNG encoder of the `image` crate already in the UI tree.
 //!
 //! Interactions (a menu open, a hover, a click, a zoom) are pointer events injected through
@@ -18,6 +18,7 @@
 //!
 //! Usage: `gallery --out <dir> [--only <substring>]` or `gallery --readme --out <dir> [--theme dark|light]`
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
 #[path = "../../tests/common/docs.rs"]
@@ -66,7 +67,7 @@ impl Size {
     }
 }
 
-const SIZES: [Size; 4] = [
+const SIZES: [Size; 5] = [
     Size {
         token: "1280x800",
         px: [1280, 800],
@@ -87,6 +88,13 @@ const SIZES: [Size; 4] = [
         px: [1024, 768],
         scale: 1.0,
     },
+    // The window's minimum width (640 points, `MIN_WINDOW_SIZE`) at 150 %, the geometry of the 0.1.798 audit
+    // (LV-04, LV-05).
+    Size {
+        token: "960x1000s150",
+        px: [960, 1000],
+        scale: 1.5,
+    },
 ];
 
 const THEMES: [(egui::ThemePreference, &str); 2] = [
@@ -94,16 +102,37 @@ const THEMES: [(egui::ThemePreference, &str); 2] = [
     (egui::ThemePreference::Light, "light"),
 ];
 
-/// The size of the README images (`--readme`).
+/// The window size of the README images (`--readme`); each image is then cropped to its content's height
+/// ([`crop_empty_bottom`]). GitHub scales README images down to its text column, so a narrower window keeps the
+/// text larger there.
 const README_SIZES: [Size; 1] = [Size {
-    token: "1600x1000",
-    px: [1600, 1000],
+    token: "1280x800",
+    px: [1280, 800],
     scale: 1.0,
 }];
 
+/// Space kept under the last drawn row of a cropped README image, in pixels.
+const README_MARGIN_PX: usize = 16;
+
+/// `image` without its empty bottom: the rows under the last row that differs from the bottom row are dropped,
+/// except [`README_MARGIN_PX`] of them. When the content ends above the bottom edge, the bottom row is the empty
+/// page (side panel, its separator, page background); a page whose content reaches the bottom edge keeps its
+/// height.
+fn crop_empty_bottom(image: &egui::ColorImage) -> egui::ColorImage {
+    let [w, h] = image.size;
+    if w == 0 || h == 0 || image.pixels.len() != w * h {
+        return image.clone();
+    }
+    let row = |y: usize| &image.pixels[y * w..(y + 1) * w];
+    let bottom = row(h - 1);
+    let last = (0..h).rev().find(|&y| row(y) != bottom).unwrap_or(0);
+    let keep = (last + 1 + README_MARGIN_PX).min(h);
+    image.region_by_pixels([0, 0], [w, keep])
+}
+
 /// The README images (`--readme`), in README order: (page token, state token) of a scene, one image per main page,
 /// written as `<page>-<theme>.png`.
-const README_SCENES: [(&str, &str); 9] = [
+const README_SCENES: [(&str, &str); 10] = [
     ("now", "full"),
     ("history", "full-15min"),
     ("timeline", "full"),
@@ -112,6 +141,7 @@ const README_SCENES: [(&str, &str); 9] = [
     ("components", "full"),
     ("advice", "full"),
     ("sensors", "full"),
+    ("learn", "full"),
     ("settings", "full"),
 ];
 
@@ -146,6 +176,10 @@ enum State {
     Week,
     /// Full data, but the process top-N answered as the production pipe does today (`Unsupported`).
     FullPipeV1,
+    /// Full data on a laptop: the inventory lists a battery (DEC-168: Components has a Battery card).
+    Laptop,
+    /// Full data with the collector's own cost and a relabel after a classifier upgrade paused by the game (DEC-170).
+    Relabel,
 }
 
 /// A user action, located on the kittest twin.
@@ -269,8 +303,61 @@ fn scenes() -> Vec<Scene> {
             "sensors",
             Full,
             "full",
-            "Sensors & coverage, every source Ok, agent present, inventory",
+            "Sensors & coverage, every source Ok but the battery (a desktop), agent present, inventory",
         ),
+        scene(
+            Sensors,
+            "sensors",
+            Relabel,
+            "relabel",
+            "Sensors & coverage, Perfy's own cost while the relabel after a classifier upgrade is paused by a game",
+        ),
+        scene(
+            Learn,
+            "learn",
+            Full,
+            "full",
+            "Know your PC, the lessons of the gallery machine (a desktop AMD CPU with V-Cache on CCD 0)",
+        ),
+        Scene {
+            actions: &[
+                Action::Click("3D V-Cache: the large cache and the CCDs"),
+                Action::Click("More detail"),
+            ],
+            ..scene(
+                Learn,
+                "learn",
+                Full,
+                "lesson",
+                "Know your PC, the V-Cache lesson with its More detail open",
+            )
+        },
+        Scene {
+            actions: &[
+                Action::Click("Rated speed and running speed of memory"),
+                Action::Click("More detail"),
+            ],
+            ..scene(
+                Learn,
+                "learn",
+                Full,
+                "lesson-memory",
+                "Know your PC, the memory speed lesson (vendor variants, a [general] branch) with More detail open",
+            )
+        },
+        Scene {
+            actions: &[
+                Action::Click("Show all topics"),
+                Action::Click("Performance cores, efficient cores and Thread Director"),
+            ],
+            ..scene(
+                Learn,
+                "learn",
+                Full,
+                "lesson-general",
+                "Know your PC, a lesson for other hardware (Intel hybrid) in its general form",
+            )
+        },
         scene(
             Settings,
             "settings",
@@ -336,6 +423,13 @@ fn scenes() -> Vec<Scene> {
             Full,
             "full",
             "Components, one card per component of this PC with its inventory facts and live values",
+        ),
+        scene(
+            Components,
+            "components",
+            Laptop,
+            "laptop",
+            "Components on a laptop: the Battery card with the battery's inventory facts",
         ),
         Scene {
             range: Some(RangePreset::Min15),
@@ -1243,9 +1337,42 @@ fn silence(mut trace: Trace, sources: &[&str], seconds: i64) -> Trace {
     trace
 }
 
+/// Every source of the trace Ok, and the battery source without a battery, as the service reports a desktop (#121,
+/// DEC-167: the sources summary counts it apart).
 fn full_source(trace: Trace) -> TraceSource {
+    let status = status_of(&trace, &[("battery", ReasonCode::NotPresent, "")], false);
     TraceSource::new(trace)
+        .with_status(status)
         .with_inventory(machine::inventory())
+        .with_advice(docs::advice())
+        .with_comparison(docs::comparison())
+}
+
+/// [`full_source`] on a laptop: every source Ok and the inventory with one system battery, its chassis, lid and
+/// Modern Standby (generic names, LAP-05 keys).
+fn laptop_source(trace: Trace) -> TraceSource {
+    let mut inventory = machine::inventory();
+    for (k, v) in [
+        ("battery.count", "1"),
+        ("battery.0.name", "Laptop battery"),
+        ("battery.0.maker", "Cell maker"),
+        ("battery.0.kind", "system"),
+        ("battery.0.chemistry", "LiP"),
+        ("battery.0.design", "72.0 Wh"),
+        ("battery.0.units", "mWh"),
+        ("system.chassis", "notebook"),
+        ("system.lid", "yes"),
+        ("sleep.modern_standby", "yes"),
+    ] {
+        inventory.items.push(perfy_wire::ui::InventoryItem {
+            key: perfy_wire::ui::InventoryKey::new(k).unwrap_or_else(|e| panic!("{k}: {e:?}")),
+            value: v.to_owned(),
+        });
+    }
+    let status = status_of(&trace, &[], false);
+    TraceSource::new(trace)
+        .with_status(status)
+        .with_inventory(inventory)
         .with_advice(docs::advice())
         .with_comparison(docs::comparison())
 }
@@ -1275,6 +1402,12 @@ fn feed(state: State, data: &Data) -> Box<dyn Feed> {
     const BROKER: [&str; 2] = ["rmsdk", "pawnio"];
     match state {
         State::Full => Box::new(InlineFeed::new(Served::new(full_source(data.live.clone())))),
+        State::Relabel => Box::new(InlineFeed::new(Served::new(full_source(
+            machine::live_hour_relabel(),
+        )))),
+        State::Laptop => Box::new(InlineFeed::new(Served::new(laptop_source(
+            data.live.clone(),
+        )))),
         State::FullPipeV1 => Box::new(InlineFeed::new(Served {
             pipe_v1: true,
             ..Served::new(full_source(data.live.clone()))
@@ -1364,7 +1497,7 @@ fn feed(state: State, data: &Data) -> Box<dyn Feed> {
 }
 
 fn local() -> perfy::ui::local::FixedLocal {
-    use perfy::ui::local::{AgentOffer, LocalFacts, RuntimeState};
+    use perfy::ui::local::{AgentOffer, LocalFacts, NvmlState, RuntimeState};
     perfy::ui::local::FixedLocal::new(LocalFacts {
         agent: AgentOffer::Available,
         runtimes: vec![
@@ -1377,7 +1510,8 @@ fn local() -> perfy::ui::local::FixedLocal {
                 RuntimeState::Audited("32.0.31041.3013".to_owned()),
             ),
         ],
-        pawnio: perfy_win::exposure::Exposure::NotExposed,
+        nvml: NvmlState::Missing,
+        pawnio: perfy::ui::local::PawnioCheck::opened(perfy_win::exposure::Exposure::NotExposed),
     })
 }
 
@@ -1633,6 +1767,13 @@ impl Gallery {
                 image.size[0], image.size[1], size.px[0], size.px[1]
             ));
         }
+        let cropped;
+        let image = if self.readme {
+            cropped = crop_empty_bottom(image);
+            &cropped
+        } else {
+            image
+        };
         let icon = egui::IconData {
             rgba: image.as_raw().to_vec(),
             width: u32::try_from(image.size[0]).map_err(|e| e.to_string())?,
@@ -2053,6 +2194,51 @@ mod tests {
             })
             .map(str::to_owned)
             .collect()
+    }
+
+    /// A 4 x 40 test image: the rows above `content` hold text (ink alternating between columns 2 and 3, as
+    /// consecutive rows of text differ), the rows from `content` down are the empty page (background and a
+    /// separator column).
+    fn page(content: usize) -> egui::ColorImage {
+        let (bg, sep, ink) = (
+            egui::Color32::from_gray(27),
+            egui::Color32::from_gray(60),
+            egui::Color32::WHITE,
+        );
+        let pixels = (0..40)
+            .flat_map(|y| (0..4).map(move |x| (x, y)))
+            .map(|(x, y)| match (x, y < content) {
+                (1, _) => sep,
+                (x, true) if x == 2 + y % 2 => ink,
+                _ => bg,
+            })
+            .collect();
+        egui::ColorImage::new([4, 40], pixels)
+    }
+
+    #[test]
+    fn the_empty_bottom_is_cropped_to_the_margin() {
+        assert_eq!(
+            crop_empty_bottom(&page(10)).size,
+            [4, 10 + README_MARGIN_PX]
+        );
+    }
+
+    #[test]
+    fn content_down_to_the_bottom_edge_keeps_the_height() {
+        assert_eq!(crop_empty_bottom(&page(40)).size, [4, 40]);
+    }
+
+    #[test]
+    fn the_margin_never_exceeds_the_window() {
+        assert_eq!(crop_empty_bottom(&page(30)).size, [4, 40]);
+    }
+
+    #[test]
+    fn the_cropped_image_keeps_the_top_rows() {
+        let image = page(10);
+        let cropped = crop_empty_bottom(&image);
+        assert_eq!(cropped.pixels[..], image.pixels[..cropped.pixels.len()]);
     }
 
     #[test]

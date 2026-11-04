@@ -682,16 +682,34 @@ pub(crate) fn stored_record_line(
         if same {
             String::new()
         } else {
-            difference_cause(s.version)
+            difference_cause(
+                s.version,
+                &missing_agent_tags(s.tags, explanation.label.tags),
+            )
         }
     ))
 }
 
+/// The tags that need the GPU readings of Perfy's agent (board power, hotspot, memory activity: the ADLX, ADL and
+/// NVML series): no other source sets them.
+const AGENT_GPU_TAGS: [Tag; 3] = [Tag::Power, Tag::Thermal, Tag::VramBw];
+
+/// The tags of `recomputed` that need the agent's GPU readings and that `stored` lacks (LE-02).
+pub(crate) fn missing_agent_tags(stored: Tags, recomputed: Tags) -> Vec<Tag> {
+    AGENT_GPU_TAGS
+        .into_iter()
+        .filter(|t| recomputed.contains(*t) && !stored.contains(*t))
+        .collect()
+}
+
 /// H4-04 (BC-1053): why the stored record of a second differs from the explanation, which uses this build's rules
 /// ([`record::CLASSIFIER_VERSION`]). A record written by another classifier version differs because the rules
-/// changed, not because of the warm-up history; a record of this version, or of no stated version, differs
-/// because the online classifier had more history.
-pub(crate) fn difference_cause(stored_version: Option<u32>) -> String {
+/// changed, not because of the warm-up history. A record of this version, or of no stated version, that lacks a
+/// tag the explanation draws from the agent's GPU readings (`missing`) was labelled without those readings: until
+/// LE-02 was fixed the online classifier read only the series registered before it started, and the agent always
+/// declares its series later. Any other difference of such a record comes from the online classifier's longer
+/// history.
+pub(crate) fn difference_cause(stored_version: Option<u32>, missing: &[Tag]) -> String {
     let current = record::CLASSIFIER_VERSION;
     match stored_version {
         Some(v) if v < current => format!(
@@ -701,6 +719,16 @@ pub(crate) fn difference_cause(stored_version: Option<u32>) -> String {
         Some(v) if v > current => format!(
             " (differs: this second was labelled by a newer version of Perfy's classifier (version {v}); \
              the explanation uses the rules of this build (version {current}))"
+        ),
+        _ if !missing.is_empty() => format!(
+            " (differs: the stored record lacks {}, from the GPU readings of Perfy's agent, which the online \
+             classifier did not have for this second; earlier builds of Perfy did not read the series registered \
+             after the classifier started)",
+            missing
+                .iter()
+                .map(|t| t.name())
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
         _ => {
             " (differs: the stored record had more history; the online classifier started earlier)"

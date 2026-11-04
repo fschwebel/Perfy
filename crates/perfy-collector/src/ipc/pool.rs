@@ -11,7 +11,9 @@
 //! registers its SQLite connection there, and the caller that timed out interrupts them, repeated for at most
 //! [`INTERRUPT_REPEAT`] until the job ends. Above-normal work for a request is therefore bounded by its
 //! timeout plus that time, plus the Rust work between two statements of the job (decoding the rows already
-//! read). The pool's bounded queue refuses new work while
+//! read). A job that needs a read longer than its time-out hands it to a thread of its own instead of running it in
+//! another interrupt scope (the `Diagnostics` totals scan, `handlers::StoredTotals`, N4-F01-05), so that no read
+//! outlives this bound on a query thread. The pool's bounded queue refuses new work while
 //! every thread is busy. A job whose caller has already been answered `Timeout` when a thread takes it is
 //! dropped without running, so that a burst of timeouts does not leave the threads working for nobody while
 //! new requests wait behind them (BC-641).
@@ -250,15 +252,22 @@ mod tests {
     fn a_bounded_stop_leaves_a_long_job_and_drops_the_queue() {
         let pool = Arc::new(QueryPool::start(1, 4, crate::logging::null()).expect("pool"));
         let ran = Arc::new(AtomicBool::new(false));
+        // BC-2891: the stop follows the start of the long job, not a fixed sleep (a job not yet started when the
+        // stop came made the stop return 0), and its bound is checked at 2 s, below the about 2.8 s the job still
+        // runs then (it was 1 s).
+        let (started_tx, started_rx) = mpsc::channel::<()>();
         let long = {
             let pool = Arc::clone(&pool);
             std::thread::spawn(move || {
-                pool.run(Duration::from_secs(10), || {
+                pool.run(Duration::from_secs(10), move || {
+                    let _ = started_tx.send(());
                     std::thread::sleep(Duration::from_secs(3));
                 })
             })
         };
-        std::thread::sleep(Duration::from_millis(200));
+        started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the long job started");
         let queued = {
             let (pool, ran) = (Arc::clone(&pool), Arc::clone(&ran));
             std::thread::spawn(move || {
@@ -270,7 +279,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         let t = Instant::now();
         assert_eq!(pool.stop_within(Duration::from_millis(300)), 1);
-        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
         assert_eq!(long.join().expect("long"), Ok(()));
         assert_eq!(queued.join().expect("queued"), Err(PoolError::Gone));
         assert!(

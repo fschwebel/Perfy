@@ -9,6 +9,8 @@
 //! `perfy-collector.exe` (`cargo nextest run --workspace`, as in the gate, builds both) and fails, never skips,
 //! when it is missing or older than the broker and wire sources.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_ipc::name::test_name;
 use perfy_testkit::TestDir;
 use std::io::Write;

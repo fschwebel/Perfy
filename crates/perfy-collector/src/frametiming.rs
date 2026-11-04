@@ -19,8 +19,9 @@ use perfy_collect::frametiming::child::{self, PinnedLauncher};
 use perfy_collect::frametiming::pin;
 use perfy_collect::frametiming::provider::FrameProvider;
 use perfy_collect::frametiming::supervisor::{FrameTiming, Limits, Note, Target};
-use perfy_collect::provider::Provider;
+use perfy_collect::provider::{Provider, ProviderError};
 use perfy_model::log::Logger;
+use perfy_model::status::ReasonCode;
 use std::sync::Arc;
 
 /// Logs the capture's notes (the start's session stop, SG4-F05): problems as warnings.
@@ -45,38 +46,69 @@ pub fn installed_exe() -> Option<String> {
     std::path::Path::new(&exe).is_file().then_some(exe)
 }
 
-fn capture(session: &str) -> Result<(Arc<FrameTiming>, Box<dyn Provider>), String> {
+/// The capture, or why it cannot start, with the reason the `presentmon` source then reports (SIDE-01): the
+/// FrameTiming feature not installed, the launcher's refusal, or a start that failed.
+fn capture(session: &str) -> Result<(Arc<FrameTiming>, Box<dyn Provider>), ProviderError> {
+    let failed = |reason: ReasonCode, detail: String| ProviderError::Unavailable { reason, detail };
     if installed_exe().is_none() {
-        return Err(format!(
-            r"{INSTALL_DIR}\{} is not installed (FrameTiming feature)",
-            pin::FILE_NAME
+        return Err(failed(
+            ReasonCode::NotPresent,
+            format!(
+                r"{INSTALL_DIR}\{} is not installed (FrameTiming feature)",
+                pin::FILE_NAME
+            ),
         ));
     }
-    let launcher =
-        PinnedLauncher::new(INSTALL_DIR, session, &pipe_sddl()?).map_err(|e| e.to_string())?;
-    let check = SnapshotCheck::new().map_err(|e| format!("process snapshot: {e}"))?;
+    let sddl = pipe_sddl().map_err(|e| failed(ReasonCode::Transient, e))?;
+    let launcher = PinnedLauncher::new(INSTALL_DIR, session, &sddl)
+        .map_err(|e| failed(e.reason(), e.to_string()))?;
+    let check = SnapshotCheck::new()
+        .map_err(|e| failed(ReasonCode::Transient, format!("process snapshot: {e}")))?;
     let timing = FrameTiming::start(Box::new(launcher), Box::new(check), Limits::default())
-        .map_err(|e| format!("the PresentMon supervisor did not start: {e}"))?;
+        .map_err(|e| {
+            failed(
+                ReasonCode::Transient,
+                format!("the PresentMon supervisor did not start: {e}"),
+            )
+        })?;
     let timing = Arc::new(timing);
     let provider: Box<dyn Provider> = Box::new(FrameProvider::new(Arc::clone(&timing)));
     Ok((timing, provider))
 }
 
 /// The service's capture (session `Perfy_PM`); the host's classifier sets its target.
-pub fn service_capture() -> Result<(Arc<FrameTiming>, Box<dyn Provider>), String> {
+pub fn service_capture() -> Result<(Arc<FrameTiming>, Box<dyn Provider>), ProviderError> {
     capture(child::SERVICE_SESSION)
 }
 
 /// The console host's capture of the fixed process `pid` (session `Perfy_PM_<own pid>`), joined with the
 /// process's creation time and session from a snapshot; the same session rule as the service's targets applies
-/// (never session 0, never a system process of the session).
-pub fn console_capture(pid: u32) -> Result<(Arc<FrameTiming>, Box<dyn Provider>), String> {
+/// (never session 0, never a system process of the session). N4-COL-07: a target that cannot be captured is
+/// `NotSupported`; the capture's own refusal keeps its reason, as on the service (`NotPresent` without the
+/// FrameTiming feature, which the window answers with the install hint).
+pub fn console_capture(pid: u32) -> Result<Capture, ProviderError> {
+    console_capture_with(pid, capture)
+}
+
+/// A started capture and its provider.
+pub type Capture = (Arc<FrameTiming>, Box<dyn Provider>);
+
+/// [`console_capture`] with the capture start `start` (the tests inject a refusal, so that no PresentMon starts
+/// where the FrameTiming feature is installed).
+fn console_capture_with(
+    pid: u32,
+    start: impl FnOnce(&str) -> Result<Capture, ProviderError>,
+) -> Result<Capture, ProviderError> {
+    let refused = |detail: String| ProviderError::Unavailable {
+        reason: ReasonCode::NotSupported,
+        detail,
+    };
     let (create_time, session, image) = perfy_win::nt::processes()
-        .map_err(|e| format!("process snapshot: {e}"))?
+        .map_err(|e| refused(format!("process snapshot: {e}")))?
         .into_iter()
         .find(|p| p.info.pid == u64::from(pid))
         .map(|p| (p.info.create_time, p.info.session_id, p.image_name))
-        .ok_or_else(|| format!("--frame-target {pid}: no such process"))?;
+        .ok_or_else(|| refused(format!("--frame-target {pid}: no such process")))?;
     let target = Target {
         pid,
         create_time,
@@ -90,8 +122,8 @@ pub fn console_capture(pid: u32) -> Result<(Arc<FrameTiming>, Box<dyn Provider>)
             image: &image,
         }),
     )
-    .map_err(|e| format!("--frame-target {pid}: {e}"))?;
-    let (timing, provider) = capture(&child::console_session(std::process::id()))?;
+    .map_err(|e| refused(format!("--frame-target {pid}: {e}")))?;
+    let (timing, provider) = start(&child::console_session(std::process::id()))?;
     timing.set_target(Some(target));
     Ok((timing, provider))
 }
@@ -102,7 +134,10 @@ mod tests {
 
     #[test]
     fn a_missing_target_process_is_refused() {
-        let e = console_capture(u32::MAX - 3).err().expect("refused");
+        let e = console_capture(u32::MAX - 3)
+            .err()
+            .expect("refused")
+            .to_string();
         assert!(
             e.contains("no such process") || e.contains("not installed"),
             "{e}"
@@ -112,8 +147,46 @@ mod tests {
     #[test]
     fn a_session_0_target_is_refused() {
         // PID 4 is the System process, in session 0.
-        let e = console_capture(4).err().expect("refused");
+        let e = console_capture(4).err().expect("refused").to_string();
         assert!(e.contains("session 0"), "{e}");
+    }
+
+    /// N4-COL-07: the console host keeps the reason of a refusal: a target that cannot be captured is
+    /// `NotSupported`, and the capture's own refusal keeps its reason, here the `NotPresent` of a missing FrameTiming
+    /// feature (the window's install hint), injected so that no PresentMon starts where the feature is installed;
+    /// every refusal was `NotSupported` before.
+    #[test]
+    fn the_console_capture_keeps_the_reason_of_its_refusal() {
+        let e = console_capture(u32::MAX - 3).err().expect("refused");
+        assert!(
+            matches!(
+                e,
+                ProviderError::Unavailable {
+                    reason: ReasonCode::NotSupported,
+                    ..
+                }
+            ),
+            "{e}"
+        );
+        let not_installed = |_: &str| -> Result<Capture, ProviderError> {
+            Err(ProviderError::Unavailable {
+                reason: ReasonCode::NotPresent,
+                detail: "PresentMon is not installed (FrameTiming feature; injected)".to_owned(),
+            })
+        };
+        let e = console_capture_with(std::process::id(), not_installed)
+            .err()
+            .expect("not installed");
+        assert!(
+            matches!(
+                e,
+                ProviderError::Unavailable {
+                    reason: ReasonCode::NotPresent,
+                    ..
+                }
+            ),
+            "{e}"
+        );
     }
 
     #[test]
@@ -122,7 +195,17 @@ mod tests {
             return; // FrameTiming installed on this machine: the refusal path cannot be observed.
         }
         let e = service_capture().err().expect("not installed");
-        assert!(e.contains("FrameTiming feature"), "{e}");
+        assert!(e.to_string().contains("FrameTiming feature"), "{e}");
+        assert!(
+            matches!(
+                e,
+                ProviderError::Unavailable {
+                    reason: ReasonCode::NotPresent,
+                    ..
+                }
+            ),
+            "{e}"
+        );
     }
 
     #[test]

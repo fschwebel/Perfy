@@ -5,6 +5,8 @@
 //! No Intel page says "CCD" or "SMT"; the V-Cache mark follows the L3 facts on AMD only; every page draws with the
 //! facts missing or absurd.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -606,4 +608,155 @@ fn ccd_machines_keep_the_ccd_words() {
     assert!(
         !nodes_with(&h, "SMT").is_empty() || h.query_all_by_label("CPU 11: load").next().is_some()
     );
+}
+
+/// The BC-305 faults of Now for each fixture at `widths`, in `look`.
+fn now_faults(look: Look, widths: &[f32]) -> Vec<String> {
+    let mut found = Vec::new();
+    for cpu in fixtures() {
+        let mut h = harness_on(&cpu, facts(&cpu), look, "Now");
+        for &w in widths {
+            h.set_size(egui::vec2(w, 900.0));
+            h.run();
+            found.extend(
+                common::layout::faults(&h)
+                    .into_iter()
+                    .map(|f| format!("{} at {w}: {f}", cpu.name)),
+            );
+        }
+    }
+    found
+}
+
+/// The window's minimum width (640 points), the narrow sweep's first width, and two wider windows.
+const CPU_CARD_WIDTHS: [f32; 4] = [640.0, 680.0, 900.0, 1280.0];
+
+/// PG-08, BC-305: Now fits the window for every CPU of the fixtures from the window's minimum width. Before, the
+/// heat strip's five groups of the i9-13900K and the Core Ultra 9 285K (430 points in one row) ran past a 640-point
+/// window, and so did the Ryzen 7 9800X3D's group table with its group named "All cores (V-Cache, 96 MiB L3)".
+#[test]
+fn now_fits_narrow_windows_with_every_cpu_in_the_dark_theme() {
+    let found = now_faults(DARK, &CPU_CARD_WIDTHS);
+    assert!(
+        found.is_empty(),
+        "{} faults:\n{}",
+        found.len(),
+        found.join("\n")
+    );
+}
+
+/// [`now_fits_narrow_windows_with_every_cpu_in_the_dark_theme`] in the light theme.
+#[test]
+fn now_fits_narrow_windows_with_every_cpu_in_the_light_theme() {
+    let found = now_faults(LIGHT, &CPU_CARD_WIDTHS);
+    assert!(
+        found.is_empty(),
+        "{} faults:\n{}",
+        found.len(),
+        found.join("\n")
+    );
+}
+
+/// `items` as an inventory snapshot of the committed trace's last tick.
+fn snapshot(items: Vec<(String, String)>) -> InventorySnapshot {
+    InventorySnapshot {
+        taken_at: last_tick(&common::trace()),
+        items: items
+            .into_iter()
+            .map(|(key, value)| InventoryItem {
+                key: InventoryKey::new(&key).expect("key"),
+                value,
+            })
+            .collect(),
+    }
+}
+
+/// CP2-11 G2, G3 (H2-16): on Intel, Now names no AMD-only source as missing: no "Tctl, PPT, TDC, EDC and voltages"
+/// line (the Ryzen Master SDK is AMD's) and no "DIMM temperatures" line (Perfy reads them through AMD chipsets only
+/// so far); the AMD fixtures keep both lines, in both themes. Before, the Intel fixtures showed both lines.
+#[test]
+fn now_names_no_amd_only_source_as_missing_on_intel_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        for cpu in fixtures() {
+            let h = harness_on(&cpu, facts(&cpu), look, "Now");
+            let lines = ["Tctl, PPT, TDC, EDC and voltages", "DIMM temperatures"]
+                .map(|what| h.query_all_by_label(what).count());
+            let want = if cpu.intel() { [0, 0] } else { [1, 1] };
+            assert_eq!(lines, want, "{}", cpu.name);
+        }
+    }
+}
+
+/// CP2-11: on Intel, the CPU card's PawnIO line names what PawnIO brings there (package and core temperatures,
+/// throttle reasons and power limits), in both themes; it named the temperatures only.
+#[test]
+fn the_pawnio_line_names_the_intel_readings_in_both_themes() {
+    let cpu = i9_13900k();
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(
+            common::trace_source().with_inventory(snapshot(facts(&cpu))),
+            look,
+        );
+        h.run();
+        assert!(
+            h.query_all_by_label(
+                "Package and core temperatures, throttle reasons and power limits"
+            )
+            .next()
+            .is_some()
+        );
+    }
+}
+
+/// CP2-11 G5 (UIR-22): Measurements' CPU temperatures chart draws Intel's package temperature with its limit
+/// (TjMax), as it draws Tctl with the HTC limit, in both themes; the limit was not on the chart.
+#[test]
+fn the_package_temperature_is_charted_with_its_limit_in_both_themes() {
+    let cpu = i9_13900k();
+    for look in [DARK, LIGHT] {
+        let h = harness_on(&cpu, facts(&cpu), look, "Measurements");
+        let p = profile(look);
+        let limit = p.quantity(perfy_model::units::Unit::Celsius, "cpu.temp.limit", 100.0);
+        assert_eq!(
+            (
+                value_of(&h, "Measurements CPU package 0: Temperature limit min"),
+                value_of(&h, "Measurements CPU package 0: Temperature limit max"),
+            ),
+            (limit.clone(), limit)
+        );
+    }
+}
+
+/// CP2-08A: on a listed Intel model whose IntelMSR readings come without the power limits and core voltages, the
+/// Hardware support card names each missing part in its own line, in both themes. Before, it named none.
+#[test]
+fn the_support_card_names_each_intel_part_not_read_in_both_themes() {
+    use perfy::ui::pages::support::line_name;
+    use perfy::ui::support::Component;
+    let cpu = i9_13900k();
+    let mut items = facts(&cpu);
+    items.push(("cpu.family".to_owned(), "0x6".to_owned()));
+    items.push(("cpu.model".to_owned(), "0xB7".to_owned()));
+    for look in [DARK, LIGHT] {
+        let mut h = harness_on(&cpu, items.clone(), look, "Sensors & coverage");
+        h.set_size(egui::vec2(1280.0, 4000.0));
+        h.run();
+        let lines: Vec<String> = (0..32)
+            .map(|i| line_name(Component::Cpu, i))
+            .take_while(|name| h.query_by_label(name).is_some())
+            .map(|name| value_of(&h, &name))
+            .collect();
+        for part in ["Power limits", "Core voltages"] {
+            let want = format!(
+                "{part}: not read. PawnIO's IntelMSR module returned none of their registers on this CPU."
+            );
+            assert!(lines.contains(&want), "{part}: {lines:?}");
+        }
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.starts_with("Package and core temperatures")),
+            "{lines:?}"
+        );
+    }
 }

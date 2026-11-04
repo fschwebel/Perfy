@@ -3,6 +3,8 @@
 //! equals a view shows it as chosen. The fixture has few of the views' metrics, so each view's series are added as
 //! synthetic series on a fitting entity.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;

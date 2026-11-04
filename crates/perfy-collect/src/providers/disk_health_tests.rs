@@ -173,6 +173,178 @@ fn ata_missing_attributes_are_invalid_without_a_flag_and_failed_reads_are_errors
     );
 }
 
+/// PG-03: a SATA SSD's wear is statistics page 7's Percentage Used Endurance Indicator as a ratio (as NVMe's), up
+/// to 2.55 once used up; a drive without the value (a hard disk lists no page 7) gives an invalid value without a
+/// flag, and a failed statistics read a source error, whatever SMART gives.
+#[test]
+fn ata_wear_is_page_7_as_a_ratio() {
+    let wear = |p: Option<u8>| {
+        let stats = AtaStatistics {
+            percentage_used: p,
+            ..AtaStatistics::default()
+        };
+        ata_values(Some(&stats), None)[5]
+    };
+    assert_eq!(wear(Some(37)), Out::Value(0.37, SampleFlags::NONE));
+    assert_eq!(wear(Some(0)), Out::Value(0.0, SampleFlags::NONE));
+    assert_eq!(wear(Some(255)), Out::Value(2.55, SampleFlags::NONE));
+    assert_eq!(wear(None), Out::Invalid(SampleFlags::NONE));
+    assert_eq!(
+        ata_values(None, Some(&smart(&[(199, 3)])))[5],
+        Out::Invalid(SampleFlags::SOURCE_ERROR)
+    );
+    assert_eq!(ATA_METRICS[5], "disk.wear");
+}
+
+fn key(model: &str) -> EntityKey {
+    EntityKey::disk(model, "S0").unwrap()
+}
+
+fn slot(model: &str, offered: Vec<usize>) -> Slot {
+    Slot {
+        entity: key(model),
+        prev: None,
+        offered,
+    }
+}
+
+fn metric_names(provider: &DiskHealth, model: &str) -> Vec<String> {
+    provider
+        .describe()
+        .iter()
+        .filter(|d| d.key.entity == key(model))
+        .map(|d| d.key.metric.as_str().to_owned())
+        .collect()
+}
+
+/// LV-01 (BC-2870): a hard disk lists no statistics page 7, so it gets no wear series (it would be described and
+/// never written, which `Now` shows as a source problem); a solid-state drive keeps it, whether the class or the
+/// statistics say so.
+#[test]
+fn ata_wear_is_described_only_for_drives_that_offer_it() {
+    let hdd_stats = AtaStatistics {
+        listed: Some(storage::AtaPages::default()),
+        current_celsius: Some(31),
+        ..AtaStatistics::default()
+    };
+    let hdd = ata_offered(Some(false), Some(&hdd_stats), None);
+    let ssd = ata_offered(Some(true), Some(&AtaStatistics::default()), None);
+    let unknown_class_with_page_7 = ata_offered(
+        None,
+        Some(&AtaStatistics {
+            percentage_used: Some(4),
+            ..AtaStatistics::default()
+        }),
+        None,
+    );
+    let provider = DiskHealth {
+        protocol: Protocol::Ata,
+        disks: vec![
+            slot("Example HDD", hdd),
+            slot("Example SSD", ssd),
+            slot("Example Odd", unknown_class_with_page_7),
+        ],
+        changed: false,
+    };
+    let wear = "disk.wear".to_owned();
+    assert!(!metric_names(&provider, "Example HDD").contains(&wear));
+    assert_eq!(
+        metric_names(&provider, "Example HDD").len(),
+        5,
+        "the five other series stay"
+    );
+    assert!(metric_names(&provider, "Example SSD").contains(&wear));
+    assert!(metric_names(&provider, "Example Odd").contains(&wear));
+    // A drive that could not be read says nothing about page 7: a hard disk or an unknown class gets no wear.
+    assert!(!ata_offered(Some(false), None, None).contains(&ATA_WEAR));
+    assert!(!ata_offered(None, None, None).contains(&ATA_WEAR));
+    assert!(ata_offered(Some(true), None, None).contains(&ATA_WEAR));
+}
+
+/// BC-2870: a SMART attribute that a successful read did not contain gets no series (a drive that reports no
+/// attribute 198 would otherwise carry a series never written); a failed or missing SMART read says nothing, so
+/// every attribute stays offered; the temperature is dropped only when both of its sources were read and give none.
+#[test]
+fn ata_series_without_data_on_a_successful_read_are_not_described() {
+    let with_temp = AtaStatistics {
+        current_celsius: Some(30),
+        ..AtaStatistics::default()
+    };
+    let no_temp = AtaStatistics::default();
+    let some_attributes = smart(&[(5, 0), (199, 3)]);
+    let offered = ata_offered(Some(false), Some(&with_temp), Some(&some_attributes));
+    assert_eq!(offered, vec![0, 1, 4], "temperature, 5 and 199");
+    assert_eq!(
+        ata_offered(Some(false), Some(&no_temp), Some(&some_attributes)),
+        vec![1, 4],
+        "no temperature in either source"
+    );
+    let temp_in_smart = smart(&[(194, 31)]);
+    assert!(ata_offered(Some(false), Some(&no_temp), Some(&temp_in_smart)).contains(&TEMP));
+    assert_eq!(
+        ata_offered(Some(false), Some(&no_temp), None),
+        vec![0, 1, 2, 3, 4],
+        "a failed SMART read says nothing"
+    );
+    assert_eq!(
+        ata_offered(Some(false), None, Some(&some_attributes)),
+        vec![0, 1, 4],
+        "a failed statistics read says nothing about the temperature"
+    );
+}
+
+/// BC-2870: an NVMe drive that leaves its composite temperature at the 0 K "not reported" value gets no
+/// temperature series; every other series of the health log exists on every drive.
+#[test]
+fn nvme_temperature_is_described_only_when_the_drive_reports_it() {
+    assert_eq!(nvme_offered(Some(&health())), (0..8).collect::<Vec<_>>());
+    let mut silent = health();
+    silent.composite_kelvin = 0;
+    assert_eq!(nvme_offered(Some(&silent)), (1..8).collect::<Vec<_>>());
+    assert_eq!(nvme_offered(None), (0..8).collect::<Vec<_>>());
+}
+
+/// With drives that describe different numbers of series the local indexes stay contiguous across them, and each
+/// value lands on its own series: the SSD's values start right after the HDD's five.
+#[test]
+fn local_indexes_follow_each_drives_own_series() {
+    let provider = DiskHealth {
+        protocol: Protocol::Ata,
+        disks: vec![
+            slot("Example HDD", vec![0, 1, 2, 3, 4]),
+            slot("Example SSD", vec![0, 1, 2, 3, 4, 5]),
+            // A list with gaps (a drive without SMART 197 and 199 and without a temperature): the values are
+            // taken by position in the protocol's list, not by their order in the offered list (LV1-SR-02).
+            slot("Example Gaps", vec![1, 3, 5]),
+        ],
+        changed: false,
+    };
+    let values = |tag: f64| -> Vec<Out> {
+        (0..6)
+            .map(|k| Out::Value(tag + k as f64, SampleFlags::NONE))
+            .collect()
+    };
+    let mut out = FrameWriter::new();
+    let next = provider.write(&mut out, 0, 0, &values(100.0));
+    assert_eq!(next, 5);
+    let next = provider.write(&mut out, 1, next, &values(200.0));
+    assert_eq!(next, 11);
+    let end = provider.write(&mut out, 2, next, &values(300.0));
+    assert_eq!(end, 14);
+    let got: Vec<(usize, Option<f64>)> = out.entries().iter().map(|&(i, v, _)| (i, v)).collect();
+    let want: Vec<(usize, Option<f64>)> = (0..5)
+        .map(|k| (k, Some(100.0 + k as f64)))
+        .chain((0..6).map(|k| (5 + k, Some(200.0 + k as f64))))
+        .chain([(11, Some(301.0)), (12, Some(303.0)), (13, Some(305.0))])
+        .collect();
+    assert_eq!(got, want);
+    assert_eq!(provider.describe().len(), end);
+    assert_eq!(
+        metric_names(&provider, "Example Gaps"),
+        ["disk.reallocated", "disk.uncorrectable", "disk.wear"]
+    );
+}
+
 #[test]
 fn bus_types_map_to_protocols() {
     assert_eq!(Protocol::of_bus(17), Some(Protocol::Nvme));
@@ -244,7 +416,14 @@ fn os_health_providers_run_or_report_unavailable_cleanly() {
         match DiskHealth::new(p) {
             Ok(mut provider) => {
                 let descs = provider.describe();
-                assert_eq!(descs.len(), provider.disks.len() * p.metrics().len());
+                assert_eq!(
+                    descs.len(),
+                    provider
+                        .disks
+                        .iter()
+                        .map(|d| d.offered.len())
+                        .sum::<usize>()
+                );
                 assert!(descs.iter().all(|d| d.key.entity.kind() == "disk"));
                 let mut out = FrameWriter::new();
                 provider.sample(&ctx(), &mut out).unwrap();

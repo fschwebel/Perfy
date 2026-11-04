@@ -3,6 +3,8 @@
 //! (`common::docs`): the modes and their default (UIR-D18), the change anchors and run labels from the Advice reply,
 //! the request binding of a result (UIR-05) and the result table.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -140,6 +142,46 @@ fn a_change_anchor_names_each_fact_once() {
         );
         assert!(
             texts.iter().all(|t| !t.contains("read by the Perfy agent")),
+            "{texts:?}"
+        );
+    }
+}
+
+/// N4-UI-01 (BC-04): a GPU renamed at an unchanged PCI id (a driver update) is one change anchor that names the
+/// name change; since 85b it read "GPU AMD Radeon RX 9070 removed, GPU AMD Radeon RX 9070 Gaming added" (review
+/// probe P1). In both themes.
+#[test]
+fn a_gpu_renamed_at_its_pci_id_is_one_change_anchor_in_both_themes() {
+    use perfy_wire::advice::{EventKind, EventLine};
+    let mut reply = docs::advice();
+    // The only change, at the fixture's change time, where the page opens.
+    reply.events = vec![EventLine {
+        at: reply.events[0].at,
+        kind: EventKind::Change,
+        text: perfy_wire::advice::Line(
+            "gpu.0.name: AMD Radeon RX 9070 -> AMD Radeon RX 9070 Gaming".to_owned(),
+        ),
+    }];
+    for look in [DARK, LIGHT] {
+        let source = trace_source()
+            .with_advice(reply.clone())
+            .with_comparison(docs::comparison());
+        let mut h = source_harness(source, look);
+        open(&mut h, "Compare");
+        h.run();
+        let texts: Vec<String> = h
+            .query_all_by_label_contains("")
+            .flat_map(|n| [n.accesskit_node().label(), n.value()])
+            .flatten()
+            .filter(|t| t.starts_with("Change: GPU"))
+            .collect();
+        assert!(
+            !texts.is_empty()
+                && texts.iter().all(|t| {
+                    t.starts_with(
+                        "Change: GPU name AMD Radeon RX 9070 -> AMD Radeon RX 9070 Gaming, ",
+                    )
+                }),
             "{texts:?}"
         );
     }
@@ -440,7 +482,7 @@ fn compare_option_rows_are_radio_groups_in_both_themes() {
         for (caption, options, checked) in [
             ("Compare:", 3, "Two periods"),
             ("Each side:", 5, "24 h"),
-            ("Units:", 8, "All sessions"),
+            ("Units:", 9, "All sessions"),
         ] {
             let group = h.get_by_role_and_label(Role::RadioGroup, caption);
             let buttons: Vec<_> = group.get_all_by_role(Role::RadioButton).collect();
@@ -569,7 +611,8 @@ fn the_compare_choices_persist_per_user() {
 }
 
 /// LUI-07, LUI-30: the limiter shares name their GPU from the inventory, and a pair that rounds to 0.0 % on both
-/// sides is left out; before, the row read "GPU 40.0 %, Disk ... 0.0 %".
+/// sides is left out; before, the row read "GPU 40.0 %, Disk ... 0.0 %". LE-18: a limiter at 0.0 % on one side only
+/// is left out of that side's list ("GPU ... 0.0 %, CPU (single thread) 25.2 %").
 #[test]
 fn limiter_shares_name_their_gpu_and_leave_out_zero_pairs_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -582,6 +625,7 @@ fn limiter_shares_name_their_gpu_and_leave_out_zero_pairs_in_both_themes() {
         comparison.limiters = vec![
             pair("GPU 1002:7550", 0.4, 0.5),
             pair("DISK WDC WD80EAZZ-00BKLB0", 0.0002, 0.0001),
+            pair("CPU_1T", 0.0, 0.25),
         ];
         let inventory = perfy_wire::ui::InventorySnapshot {
             taken_at: perfy_model::time::Timestamp::from_secs(docs::AT - 3600),
@@ -608,6 +652,14 @@ fn limiter_shares_name_their_gpu_and_leave_out_zero_pairs_in_both_themes() {
         assert_eq!(
             value_of(&h, "Limiter shares A"),
             format!("GPU AMD Radeon RX 9070 {}\u{a0}%", p.number(40.0, 1))
+        );
+        let b = value_of(&h, "Limiter shares B");
+        assert!(
+            b.starts_with(&format!(
+                "GPU AMD Radeon RX 9070 {}\u{a0}%, ",
+                p.number(50.0, 1)
+            )) && b.ends_with(&format!("{}\u{a0}%", p.number(25.0, 1))),
+            "{b}"
         );
     }
 }

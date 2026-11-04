@@ -200,7 +200,7 @@ pub struct Tracker {
     primed: bool,
     last: ProcessTick,
     /// The open `perfy run` roots for the next update, and those of them found alive by the last one.
-    runs: Vec<runs::Instance>,
+    runs: Vec<runs::Root>,
     live_runs: Vec<runs::Instance>,
 }
 
@@ -223,7 +223,7 @@ impl Tracker {
     }
 
     /// The open `perfy run` roots that the next update marks the trees of.
-    pub fn set_runs(&mut self, roots: Vec<runs::Instance>) {
+    pub fn set_runs(&mut self, roots: Vec<runs::Root>) {
         self.runs = roots;
     }
 
@@ -317,6 +317,7 @@ impl Tracker {
                 gpu: process_gpu::of_pid(gpu, i.pid),
                 session: Some(i.session_id),
                 in_run: false,
+                run_render: false,
             });
             instances.insert(
                 key,
@@ -347,7 +348,12 @@ impl Tracker {
                 rows.iter().map(|r| (r.pid, r.create_time, r.parent_pid)),
                 &self.runs,
             );
-            self.live_runs = self.runs.iter().copied().filter(|r| m.alive(r)).collect();
+            self.live_runs = self
+                .runs
+                .iter()
+                .map(|(r, _)| *r)
+                .filter(|r| m.alive(r))
+                .collect();
             m
         });
         let keep = select_top(&rows, TOP_N);
@@ -363,7 +369,9 @@ impl Tracker {
         }
         if let Some(m) = &membership {
             for r in &mut kept {
-                r.in_run = m.in_run(r.pid, r.create_time, r.parent_pid);
+                let run = m.run_of(r.pid, r.create_time, r.parent_pid);
+                r.in_run = run.is_some();
+                r.run_render = run == Some(true);
             }
         }
         kept.sort_unstable_by_key(|r| (r.pid, r.create_time));
@@ -501,7 +509,7 @@ impl Provider for ProcessProvider {
         if !open.is_empty() {
             // Close the roots that were open for this snapshot and whose process has exited.
             let live = self.tracker.live_runs();
-            runs::retain(|r| !open.contains(r) || live.contains(r));
+            runs::retain(|r| !open.iter().any(|(o, _)| o == r) || live.contains(r));
         }
         let mut slots = Slots::new(self.series.len());
         fill(&values, &mut slots);

@@ -52,7 +52,9 @@ try {
     # --- staging and host checks --------------------------------------------------------------------------------
     Assert-Refused 'CommandLine' { Assert-PerfyHost -CommandLine @('pwsh.exe', '-NoProfile') }
     Assert-Refused 'Root' { Assert-PerfyStaging -Staging $work -ReaderSid $reader -Root $work }
+    Assert-Refused 'PinnedSha256' { Assert-PerfyElevatedTestPayload -Payload $work -PinnedSha256 @('0' * 64) }
     Assert-Refused 'Root' { Remove-PerfyOldStaging -Root $work -WhatIf }
+    Assert-Refused 'OwnerSid' { Remove-PerfyOldStaging -OwnerSid @($reader) -WhatIf }
     # --- probe steps ----------------------------------------------------------------------------------------------
     Assert-Refused 'Root' { Initialize-PerfyProbeFolder -Root $work -WhatIf }
     Assert-Refused 'ServiceSid' { Initialize-PerfyProbeFolder -Root $work -ServiceSid 'S-1-5-80-1-2-3-4-5' -WhatIf }
@@ -76,6 +78,8 @@ try {
         Assert-Refused $name { Invoke-PerfyMsiInstallStep -Result $result -Staging $work -ReaderSid $reader -ResultFolder $work -WhatIf @splat }
         Assert-Refused $name { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $work -ReaderSid $reader -ResultFolder $work -WhatIf @splat }
     }
+    Assert-Refused 'HoldEvents' { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $work -ReaderSid $reader -ResultFolder $work -HoldEvents @() -WhatIf }
+    Assert-Refused 'PriorMarks' { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $work -ReaderSid $reader -ResultFolder $work -PriorMarks ([ordered]@{}) -WhatIf }
     Assert-Refused 'BrokerPipe' { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $work -ReaderSid $reader -ResultFolder $work -BrokerPipe $pipe -WhatIf }
     Assert-Refused 'BrokerService' { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $work -ReaderSid $reader -ResultFolder $work -BrokerService $absent -WhatIf }
     Assert-Refused 'PolicyLocation' { Invoke-PerfyMsiUninstallStep -Result $result -Staging $work -ReaderSid $reader -ResultFolder $work -PolicyLocation $location -WhatIf }
@@ -89,6 +93,8 @@ try {
     Assert-Refused 'PollMilliseconds' { Wait-PerfyServiceStarted -Version '0.1.0' -PollMilliseconds 10 }
     Assert-Refused 'Seconds' { Wait-PerfyServiceStarted -Version '0.1.0' -Seconds 0 }
     Assert-Refused 'Read' { Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Read { @() } }
+    Assert-Refused 'List' { Add-PerfyLateMarkedHelperProblem -Result ([ordered]@{ steps = (New-Object System.Collections.ArrayList) }) -BrokerId 0 -List { param($Id) $null = $Id; @() } }
+    Assert-Refused 'ReadHold' { Invoke-PerfyPawnioReenableStep -Result ([ordered]@{ steps = @() }) -ReadHold { @() } -WhatIf }
     Assert-Refused 'PollMilliseconds' { Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -PollMilliseconds 10 }
     Assert-Refused 'List' { Invoke-PerfyHelperMitigationCheck -Result $result -BrokerId 0 -List { param($Id) $null = $Id; @() } }
     Assert-Refused 'Mitigation' { Invoke-PerfyHelperMitigationCheck -Result $result -BrokerId 0 -Mitigation { param($Id) $null = $Id; @{} } }
@@ -137,6 +143,32 @@ try {
     Assert-Refused 'Admin' { Remove-PerfyDnsLogState -Admin $reader -WhatIf }
     Assert-Refused 'Root' { Invoke-PerfyDnsLogStep -Result $result -Tmp $work -Root $work -WhatIf }
     Assert-Refused 'Admin' { Invoke-PerfyDnsLogStep -Result $result -Tmp $work -Enable -Admin $reader -WhatIf }
+    # --- the shared state markers (N3-F07R-03) -------------------------------------------------------------------------
+    Assert-Refused 'Root' { Save-PerfyAdminStateMarker -Name 'x.json' -State @{ kind = 'k'; version = 1 } -Label 'x' -Action 'x' -Root $work -WhatIf }
+    Assert-Refused 'Admin' { Save-PerfyAdminStateMarker -Name 'x.json' -State @{ kind = 'k'; version = 1 } -Label 'x' -Action 'x' -Admin $reader -WhatIf }
+    Assert-Refused 'Root' { Read-PerfyAdminStateMarker -Name 'x.json' -Kind 'k' -Label 'x' -Root $work }
+    Assert-Refused 'Admin' { Read-PerfyAdminStateMarker -Name 'x.json' -Kind 'k' -Label 'x' -Admin $reader }
+    # --- the DD2 membership record (BC-2620) ----------------------------------------------------------------------------
+    Assert-Refused 'Root' { Save-PerfyLogUsersState -MemberSid $reader -ListedBefore $true -Root $work -WhatIf }
+    Assert-Refused 'Admin' { Read-PerfyLogUsersState -MemberSid $reader -Admin $reader }
+    Assert-Refused 'Root' { Remove-PerfyLogUsersState -MemberSid $reader -Root $work -WhatIf }
+    Assert-Refused 'Root' { Invoke-PerfyUserLogUsersStep -Result $result -ReaderSid $reader -Root $work -WhatIf }
+    Assert-Refused 'Admin' { Invoke-PerfyUserLogUsersStep -Result $result -ReaderSid $reader -Revert -Admin $reader -WhatIf }
+    # --- the operating-system calls of the standard-account steps (N4-PS-03, N4-PS-04, BC-2622) -------------------------
+    Assert-Refused 'TestSeam' { Remove-PerfyStandardTestAccount -Result $result -ResultFolder $work -TestSeam @{} -WhatIf }
+    Assert-Refused 'TestSeam' { Stop-PerfyAccountProcess -Sid $reader -TestSeam @{} -WhatIf }
+    Assert-Refused 'TestSeam' { New-PerfyStandardTestAccount -Result $result -Bundle $work -TestSeam @{} -WhatIf }
+    # --- the standard-user cases and the Windows Sandbox feature (SG6D-F07; N4-PS-08) ------------------------------------
+    foreach ($splat in @(@{ Root = $work }, @{ Stamp = '20261016T120000Z' }, @{ Hex = '0123abcd' }, @{ Products = [string[]]@() }, @{ Admin = $reader })) {
+        $name = @($splat.Keys)[0]
+        Assert-Refused $name { New-PerfyStandardTestAccount -Result $result -Bundle $work -WhatIf @splat }
+    }
+    Assert-Refused 'Accounts' { Get-PerfyStandardTestAccount -Accounts @() }
+    Assert-Refused 'Admin' { Test-PerfyStandardFolder -Path $work -Admin $reader }
+    Assert-Refused 'Processes' { Get-PerfyAccountProcess -Sid $reader -Processes @() }
+    Assert-Refused 'Root' { Remove-PerfyStandardTestAccount -Result $result -ResultFolder $work -Root $work -WhatIf }
+    Assert-Refused 'Admin' { Remove-PerfyStandardTestAccount -Result $result -ResultFolder $work -Admin $reader -WhatIf }
+    Assert-Refused 'Feature' { Get-PerfySandboxFeatureState -Feature ('perfy-test-' + $id) }
 
     # --- the production calls, without a seam, are not refused -------------------------------------------------------
     Assert-NotRefused 'Assert-PerfyHost' { Assert-PerfyHost }
@@ -162,7 +194,13 @@ try {
     Assert-NotRefused 'Assert-PerfyInstallerPolicyClear' { Assert-PerfyInstallerPolicyClear -Result (Initialize-PerfyResult -Name 'seams') -ReaderSid $reader }
     Assert-NotRefused 'Get-PerfyDnsLogEnabled' { Get-PerfyDnsLogEnabled }
     Assert-NotRefused 'Read-PerfyDnsLogState' { Read-PerfyDnsLogState }
+    Assert-NotRefused 'Read-PerfyAdminStateMarker' { Read-PerfyAdminStateMarker -Name ('perfy-test-' + $id + '.json') -Kind 'k' -Label 'x' }
+    Assert-NotRefused 'Read-PerfyLogUsersState' { Read-PerfyLogUsersState -MemberSid $reader }
     Assert-NotRefused 'Invoke-PerfyDnsLogStep' { Invoke-PerfyDnsLogStep -Result (Initialize-PerfyResult -Name 'seams') -Tmp $work -WhatIf }
+    Assert-NotRefused 'Remove-PerfyStandardTestAccount' { Remove-PerfyStandardTestAccount -Result (Initialize-PerfyResult -Name 'seams') -ResultFolder $work -WhatIf }
+    Assert-NotRefused 'Get-PerfyStandardTestAccount' { Get-PerfyStandardTestAccount }
+    Assert-NotRefused 'Test-PerfyStandardFolder' { Test-PerfyStandardFolder -Path $work }
+    Assert-NotRefused 'Get-PerfySandboxFeatureState' { Get-PerfySandboxFeatureState }
 }
 catch {
     $null = $failures.Add('exception: ' + $_.Exception.Message + ' at ' + $_.InvocationInfo.PositionMessage)

@@ -562,6 +562,7 @@ impl IpcServer {
         let pool = pool::QueryPool::start(pool::THREADS, pool::QUEUE, Arc::clone(&log))
             .map_err(|e| format!("cannot start the query pool: {e}"))?;
         let redaction = Redaction::from_env(db_path.parent());
+        let stored_totals = Arc::new(handlers::StoredTotals::new(Arc::clone(&log)));
         let ctx = Arc::new(Context {
             db_path,
             redaction,
@@ -588,7 +589,7 @@ impl IpcServer {
             notes: Mutex::new(Notes::default()),
             explains: Mutex::new(std::collections::HashSet::new()),
             jobs: Mutex::new(HashMap::new()),
-            stored_totals: Arc::default(),
+            stored_totals,
             advice: Arc::default(),
             worker: std::sync::OnceLock::new(),
             refresh: std::sync::OnceLock::new(),
@@ -690,6 +691,8 @@ impl IpcServer {
         if let Some(worker) = self.ctx.worker.get() {
             worker.request_stop();
         }
+        // N4-F01R-02: no totals scan starts from now on; the one in progress is interrupted.
+        let _ = self.ctx.stored_totals.stop_within(Duration::ZERO);
     }
 
     /// Asks the Advice worker for an evaluation after an inventory or settings change (ADVICE-BG).
@@ -703,9 +706,10 @@ impl IpcServer {
         Arc::clone(&self.ctx.turns)
     }
 
-    /// Stops accepting, ends the connections, then the query pool and the Advice worker, waiting at most `wait` in
-    /// all. Returns the connection, query and worker threads still running when the wait ended (left to end on
-    /// their own), with the Advice refresh's inventory reading that still runs (N3L-F01, at most one).
+    /// Stops accepting, ends the connections, then the query pool, the Advice worker and the `Diagnostics` totals
+    /// scan, waiting at most `wait` in all. Returns the connection, query and worker threads still running when the
+    /// wait ended (left to end on their own), with the Advice refresh's inventory reading that still runs (N3L-F01,
+    /// at most one) and the totals scan (N4-F01R-02, at most one).
     pub fn stop_within(self, wait: Duration) -> usize {
         let deadline = Instant::now() + wait;
         self.begin_stop();
@@ -721,7 +725,11 @@ impl IpcServer {
             w.stop_within(deadline.saturating_duration_since(Instant::now()))
         });
         let reading = self.ctx.refresh.get().map_or(0, |r| r.running());
-        connections + queries + advice + reading
+        let totals = self
+            .ctx
+            .stored_totals
+            .stop_within(deadline.saturating_duration_since(Instant::now()));
+        connections + queries + advice + reading + totals
     }
 
     /// [`IpcServer::stop_within`] [`STOP_WAIT`].

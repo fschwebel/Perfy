@@ -32,7 +32,8 @@ Import-Module (Join-Path $PSScriptRoot 'PerfyAdmin.psm1') -Force
 # extracted file exactly as listed in STAGE.txt, a canonical reader SID, one package with its matching lint
 # record, exactly one installed Perfy product to replace, the SDK files in the pinned folder, and the broker pipe
 # name free while no broker runs (SG3B-F11: a process holding it would make the new broker refuse its start and the
-# upgrade roll back). Nothing is written before they hold.
+# upgrade roll back), and no safety stop that the running broker holds only in memory (ADM-SR-01: the broker restart
+# would end it). Nothing is written before they hold.
 try {
     Assert-PerfyHost
     Assert-PerfyStaging -Staging $Staging -ReaderSid $ReaderSid
@@ -44,6 +45,8 @@ try {
     if (-not (Test-PerfyRmsdkFolder)) { throw 'the pinned Ryzen Master Monitoring SDK folder lacks Device.dll or Platform.dll' }
     $squatted = Get-PerfyBrokerPipeProblem
     if ($squatted -ne '') { throw $squatted }
+    # ADM-SR-01: the upgrade restarts the broker, which would end a safety stop it holds only in memory.
+    Assert-PerfyNoUnwrittenHold -Events @(Get-PerfyBrokerHoldEvent) -Marks (Get-PerfyDisabledMark)
 }
 catch {
     Write-Output ('precondition failed, nothing was changed: ' + $_.Exception.Message)
@@ -58,9 +61,10 @@ $result = Initialize-PerfyResult -Name 'msi-upgrade'
 $exitCode = 0
 try {
     Invoke-PerfyMsiUpgradeStep -Result $result -Staging $Staging -ReaderSid $ReaderSid -ResultFolder $results -AddFrameTiming:$AddFrameTiming -RemoveFrameTiming:$RemoveFrameTiming -WhatIf:$WhatIfPreference
-    Remove-PerfyOldStaging -Keep $Staging -WhatIf:$WhatIfPreference
+    Remove-PerfyOldStaging -Keep $Staging -Result $result -WhatIf:$WhatIfPreference
     foreach ($step in $result.steps) {
-        if (-not $step.ok) { $exitCode = 1 }
+        # W2S-F05: a staging folder left (staging-cleanup) is shown, the step's own work sets the exit code.
+        if ((-not $step.ok) -and ($step.name -cne 'staging-cleanup')) { $exitCode = 1 }
     }
     if (($exitCode -eq 0) -and $result.Contains('msiexec') -and $result.msiexec.reboot) { $exitCode = 3010 }
 }

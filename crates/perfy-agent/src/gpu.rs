@@ -15,6 +15,11 @@
 //! - Reads: `GetCurrentGPUMetrics` every `Configure.gpu_interval_ms` (1 s by default); values converted to SI
 //!   ([`to_si`]: % to ratio, MHz to Hz, MiB to bytes since ADLX "MB" is MiB (M0b.6), mV to V) and sent with the
 //!   QPC time of the read. A value the GPU failed to read is left out (the collector marks it STALE).
+//! - Limits (#79): the board power cap (the ADLX manual power tuning getters, a percentage converted with the
+//!   board-power sensor range) and the hotspot limit (the hotspot sensor range maximum), sent with every read. The
+//!   tuning is read at open and again every [`CAPS_EVERY`] with a read; a cap first known at a re-read is declared
+//!   then (a new `Gpus` before that read's `Samples`), and after a failed re-read no cap is sent until a good one
+//!   (the collector marks it STALE). The hotspot limit needs no tuning read (N4-GPUCAP-02).
 
 use crate::link::{Backoff, Source};
 use perfy_gpu_amd::dump::Options;
@@ -215,10 +220,11 @@ fn sensor_max(facts: &GpuFacts, metric: &str) -> Option<f64> {
 
 /// Per ADLX GPU at open (same order as `pnps` and `ranges`): the board power cap in W and the hotspot
 /// limit in °C, each `None` when unknown (tuning unsupported, a failed read, an implausible conversion:
-/// the collector then has no cap and the `power`/`thermal` tags do not fire, GP-01/GP-04). `ranges`
-/// holds per GPU the board-power and hotspot sensor range maxima ([`sensor_max`]). A limit is used only
-/// when its PnP id is the one of the GPU at the same position at open (SG3A-F14): a GPU list that changed
-/// order or length since gives no cap rather than another card's.
+/// the collector then has no measured limit, GP-01/GP-04). `ranges` holds per GPU the board-power and hotspot
+/// sensor range maxima ([`sensor_max`]). The cap comes from the tuning read `limits` and is used only when its
+/// PnP id is the one of the GPU at the same position at open (SG3A-F14): a GPU list that changed order or length
+/// since gives no cap rather than another card's. The hotspot limit comes from its sensor range only, whatever
+/// the tuning read gave (empty after a failed read; N4-GPUCAP-02).
 pub fn caps_of(
     pnps: &[String],
     ranges: &[(Option<f64>, Option<f64>)],
@@ -226,15 +232,12 @@ pub fn caps_of(
 ) -> Vec<(Option<f64>, Option<f64>)> {
     pnps.iter()
         .zip(ranges)
-        .zip(limits)
-        .map(|((pnp, (max_w, max_c)), l)| {
-            let cap = l
-                .limit
-                .as_ref()
-                .ok()
-                .copied()
-                .flatten()
-                .filter(|_| l.pnp.as_deref() == Some(pnp.as_str()))
+        .enumerate()
+        .map(|(i, (pnp, (max_w, max_c)))| {
+            let cap = limits
+                .get(i)
+                .filter(|l| l.pnp.as_deref() == Some(pnp.as_str()))
+                .and_then(|l| l.limit.as_ref().ok().copied().flatten())
                 .zip(*max_w)
                 .and_then(|(limit, max_w)| monitor::power_cap_w(&limit, max_w));
             let hotspot = max_c.and_then(monitor::hotspot_limit_c);
@@ -244,8 +247,8 @@ pub fn caps_of(
 }
 
 /// Declares the power limit and hotspot limit of each declared GPU (#79, like [`add_adl`]): supported
-/// when its value is known at open, else unsupported with `NotSupported`. Returns the values per
-/// declaration.
+/// when its value is known at open, else unsupported with `NotSupported` (a limit first known at a re-read is
+/// declared then, [`declare_known_caps`]). Returns the values per declaration.
 pub fn add_caps(
     decls: &mut [GpuDecl],
     slots: &[Option<u8>],
@@ -284,9 +287,10 @@ pub fn add_caps(
 }
 
 /// The caps per declaration after a re-read (#79): the converted limits of a successful read, matched by PnP id
-/// ([`caps_of`]); none at all after a failed read, so a cap that may be stale (the slider can have moved) is
-/// never sent. A GPU declared without a cap at open stays without one ([`cap_values`] sends only supported
-/// metrics), and an absent, unsupported or garbage limit gives `None` for that GPU only.
+/// ([`caps_of`]); no power cap at all after a failed read, so a cap that may be stale (the slider can have moved)
+/// is never sent, while the hotspot limits (sensor ranges) stay. An absent, unsupported or garbage limit gives no
+/// cap for that GPU only; a cap that a GPU declared without it at open now has is declared by
+/// [`declare_known_caps`] before [`cap_values`] sends it.
 pub fn recaps(
     pnps: &[String],
     ranges: &[(Option<f64>, Option<f64>)],
@@ -295,13 +299,36 @@ pub fn recaps(
     read: Result<Vec<GpuPowerLimit>, i32>,
 ) -> Vec<(Option<f64>, Option<f64>)> {
     let mut next = vec![(None, None); decls];
-    let Ok(limits) = read else { return next };
+    let limits = read.unwrap_or_default();
     for (slot, cap) in slots.iter().zip(caps_of(pnps, ranges, &limits)) {
         if let Some(o) = slot.and_then(|s| next.get_mut(usize::from(s))) {
             *o = cap;
         }
     }
     next
+}
+
+/// Declares each limit of `caps` that its GPU's declaration lists unsupported (a tuning read that failed or gave
+/// nothing at open, N4-GPUCAP-02): the metric moves to `supported`, in canonical order. Returns whether a
+/// declaration changed; the caller then sends the new declaration before the values. A declared limit is never
+/// withdrawn (a failed or unsupported re-read sends no value and the collector marks it STALE), so a GPU's
+/// declaration changes at most twice per open.
+pub fn declare_known_caps(decls: &mut [GpuDecl], caps: &[(Option<f64>, Option<f64>)]) -> bool {
+    let mut changed = false;
+    for (decl, cap) in decls.iter_mut().zip(caps) {
+        for (metric, value) in [
+            (AgentMetric::PowerLimit, cap.0),
+            (AgentMetric::HotspotLimit, cap.1),
+        ] {
+            if value.is_some() && !decl.supported.contains(&metric) {
+                decl.unsupported.retain(|u| u.metric != metric);
+                decl.supported.push(metric);
+                decl.supported.sort_by_key(|m| m.code());
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// The power limit and hotspot limit values of one read (constants between re-reads, sent each read so
@@ -490,23 +517,21 @@ impl GpuSource {
                     })
                     .collect();
                 let pnps: Vec<String> = gpus.iter().map(|g| g.pnp.clone()).collect();
-                let caps = match monitor.power_limits() {
-                    Ok(limits) => {
-                        let per_gpu = caps_of(&pnps, &ranges, &limits);
-                        add_caps(&mut decls, &slots, &per_gpu)
-                    }
-                    Err(code) => {
-                        self.log.warn(
-                            "adlx",
-                            &format!("the power limit read failed with ADLX_RESULT {code}"),
-                        );
-                        add_caps(&mut decls, &slots, &vec![(None, None); gpus.len()])
-                    }
-                };
+                // A failed tuning read gives no power cap (one read later is declared then); the hotspot limits are
+                // the sensor ranges' all the same (N4-GPUCAP-02).
+                let limits = monitor.power_limits().unwrap_or_else(|code| {
+                    self.log.warn(
+                        "adlx",
+                        &format!("the power limit read failed with ADLX_RESULT {code}"),
+                    );
+                    Vec::new()
+                });
+                let caps = add_caps(&mut decls, &slots, &caps_of(&pnps, &ranges, &limits));
                 out.push(AgentMessage::Gpus(decls.clone()));
                 self.declared = true;
                 self.status = SourceStatus::Ok;
                 self.next_read = now;
+                self.next_caps = now + CAPS_EVERY;
                 self.open = Some(Open {
                     monitor,
                     pnps,
@@ -554,30 +579,11 @@ impl Source for GpuSource {
             self.declared = true;
         }
         self.audit_if_due(now, out);
-        if now >= self.next_caps {
-            self.next_caps = now + CAPS_EVERY;
-            if let Some(open) = &mut self.open {
-                let read = open.monitor.power_limits();
-                if let Err(code) = &read {
-                    self.log.warn(
-                        "adlx",
-                        &format!("the power limit re-read failed with ADLX_RESULT {code}"),
-                    );
-                }
-                open.caps = recaps(
-                    &open.pnps,
-                    &open.ranges,
-                    &open.slots,
-                    open.decls.len(),
-                    read,
-                );
-            }
-        }
         if self.sent_status.as_ref() != Some(&self.status) {
             out.push(AgentMessage::GpuStatus(self.status.clone()));
             self.sent_status = Some(self.status.clone());
         }
-        let Some(open) = &self.open else { return };
+        let Some(open) = &mut self.open else { return };
         if now < self.next_read {
             return;
         }
@@ -593,6 +599,32 @@ impl Source for GpuSource {
             Ok(sample) => {
                 self.mismatch_wait = None;
                 let qpc = perfy_win::clock::qpc_now();
+                // The minute re-read of the limits, with a read whose GPU list matched the one at open: a limit
+                // first known now is declared right before this read's values, which carry it (N4-GPUCAP-02).
+                if now >= self.next_caps {
+                    self.next_caps = now + CAPS_EVERY;
+                    let read = open.monitor.power_limits();
+                    if let Err(code) = &read {
+                        self.log.warn(
+                            "adlx",
+                            &format!("the power limit re-read failed with ADLX_RESULT {code}"),
+                        );
+                    }
+                    open.caps = recaps(
+                        &open.pnps,
+                        &open.ranges,
+                        &open.slots,
+                        open.decls.len(),
+                        read,
+                    );
+                    if declare_known_caps(&mut open.decls, &open.caps) {
+                        self.log.info(
+                            "adlx",
+                            "a GPU limit is known since the re-read: the GPUs are declared again",
+                        );
+                        out.push(AgentMessage::Gpus(open.decls.clone()));
+                    }
+                }
                 let mut values = values(&sample, &open.slots, &open.decls);
                 values.extend(cap_values(&open.caps, &open.decls));
                 if let Some(adl) = &open.adl {
@@ -750,7 +782,8 @@ mod tests {
 
     /// #79: the caps are declared per GPU from the tuning read and the sensor ranges, converted to
     /// watts and °C, and sent with every read; a GPU without tuning support (or with a failed read)
-    /// declares them unsupported and sends nothing.
+    /// declares the power limit unsupported and sends none, and keeps the hotspot limit of its sensor range
+    /// (N4-GPUCAP-02).
     #[test]
     fn the_power_and_hotspot_limits_are_declared_and_sent() {
         use perfy_gpu_amd::adlx::{IntRange, PowerLimit};
@@ -796,9 +829,9 @@ mod tests {
         assert_eq!(cap.gpu, 0);
         assert!((cap.value - 303.6).abs() < 0.1, "{}", cap.value);
         assert!(AgentMessage::Gpus(decls).to_payload().is_ok(), "canonical");
-        // A failed tuning read at open: unsupported, no values.
-        let (mut decls, slots) = declare(&gpus);
-        let limits = [
+        // A failed tuning read at open, for each GPU or as a whole (no list): no power limit; the hotspot limit is
+        // the sensor range's, so it is declared and sent all the same (N4-GPUCAP-02).
+        let failed = [
             GpuPowerLimit {
                 pnp: None,
                 limit: Err(7),
@@ -808,13 +841,21 @@ mod tests {
                 limit: Err(7),
             },
         ];
-        let per_decl = add_caps(&mut decls, &slots, &caps_of(&pnps, &ranges, &limits));
-        assert!(!decls[0].supported.contains(&AgentMetric::PowerLimit));
-        assert!(
-            cap_values(&per_decl, &decls)
-                .iter()
-                .all(|v| v.metric != AgentMetric::PowerLimit)
-        );
+        for read in [&failed[..], &[]] {
+            let (mut decls, slots) = declare(&gpus);
+            let per_decl = add_caps(&mut decls, &slots, &caps_of(&pnps, &ranges, read));
+            assert!(!decls[0].supported.contains(&AgentMetric::PowerLimit));
+            assert!(decls[0].supported.contains(&AgentMetric::HotspotLimit));
+            assert_eq!(
+                cap_values(&per_decl, &decls),
+                [GpuValue {
+                    gpu: 0,
+                    metric: AgentMetric::HotspotLimit,
+                    value: 110.0
+                }],
+                "{read:?}"
+            );
+        }
         // SG3A-F14: a GPU list whose order changed since open gives no cap, never another card's.
         let swapped = [
             GpuPowerLimit {
@@ -828,14 +869,18 @@ mod tests {
         ];
         let caps = caps_of(&pnps, &ranges, &swapped);
         assert!(caps.iter().all(|(w, _)| w.is_none()), "{caps:?}");
-        // A shorter list than at open: only the matching prefix is used.
-        assert_eq!(caps_of(&pnps, &ranges, &limits[..1]).len(), 1);
+        // A shorter list than at open: only the matching prefix gives caps; every GPU keeps its hotspot limit.
+        let short = caps_of(&pnps, &ranges, &limits[..1]);
+        assert!(
+            short.len() == 2 && short[0].0.is_some() && short[1] == (None, None),
+            "{short:?}"
+        );
     }
 
-    /// #79 fault battery for the minute re-read (AGENTS.md §15): a failed read clears every cap (no stale value),
-    /// an unsupported, absent or garbage limit clears that GPU's only, a GPU without a slot is skipped, and the
-    /// other GPU keeps its cap; a GPU declared without caps at open sends none even when a re-read finds one.
-    /// Panics and hangs in the read are the source boundary's (`contain.rs`, its own tests).
+    /// #79 fault battery for the minute re-read (AGENTS.md §15): a failed read clears every power cap (no stale
+    /// value) and keeps the hotspot limits of the sensor ranges (N4-GPUCAP-02), an unsupported, absent or garbage
+    /// limit clears that GPU's cap only, a GPU without a slot is skipped, and the other GPU keeps its cap. Panics
+    /// and hangs in the read are the source boundary's (`contain.rs`, its own tests).
     #[test]
     fn a_failed_or_garbage_power_limit_re_read_never_sends_a_stale_or_wrong_cap() {
         use perfy_gpu_amd::adlx::{IntRange, PowerLimit};
@@ -883,10 +928,14 @@ mod tests {
             Ok(vec![lim(a, at(10)), lim(b, at(0))]),
         );
         assert!((moved[0].0.expect("A") - 334.0).abs() < 0.1, "{moved:?}");
-        // A failed read: nothing at all, never the last value.
+        // A failed read: no power cap at all, never the last value; the hotspot limits stay (sensor ranges).
         let failed = recaps(&pnps, &ranges, &slots, decls.len(), Err(-1));
-        assert!(failed.iter().all(|c| *c == (None, None)), "{failed:?}");
-        assert!(cap_values(&failed, &decls).is_empty());
+        assert_eq!(failed, [(None, Some(110.0)), (None, Some(110.0))]);
+        let sent = cap_values(&failed, &decls);
+        assert!(
+            sent.len() == 2 && sent.iter().all(|v| v.metric == AgentMetric::HotspotLimit),
+            "{sent:?}"
+        );
         // Per GPU: an error, unsupported, out of range (garbage) or a list one shorter clears that GPU only.
         for bad in [
             vec![lim(a, Err(7)), lim(b, at(0))],
@@ -905,7 +954,7 @@ mod tests {
         }
         let short = recaps(&pnps, &ranges, &slots, decls.len(), Ok(vec![lim(a, at(0))]));
         assert!(
-            short[0].0.is_some() && short[1] == (None, None),
+            short[0].0.is_some() && short[1] == (None, Some(110.0)),
             "{short:?}"
         );
         assert_eq!(
@@ -920,18 +969,93 @@ mod tests {
             decls.len(),
             Ok(vec![lim(a, at(0)), lim(b, at(0))]),
         );
-        assert_eq!(none, failed);
-        // Declared without caps at open (tuning failed then): a later good re-read sends nothing for it.
-        let (mut plain, slots2) = declare(&gpus);
-        add_caps(&mut plain, &slots2, &[(None, None), (None, None)]);
-        let later = recaps(
-            &pnps,
-            &ranges,
-            &slots2,
-            plain.len(),
-            Ok(vec![lim(a, at(0)), lim(b, at(0))]),
+        assert_eq!(none, [(None, None); 2]);
+    }
+
+    /// N4-GPUCAP-02: a power limit unknown at open (the tuning read failed then) is declared at the first re-read
+    /// that gives it, once, and then sent with every read; the GPU without tuning keeps it unsupported; a later
+    /// failed re-read withdraws nothing from the declaration and sends only the hotspot limit.
+    #[test]
+    fn a_power_limit_first_known_at_a_re_read_is_declared_then_sent() {
+        use perfy_gpu_amd::adlx::{IntRange, PowerLimit};
+        let a = r"PCI\VEN_1002&DEV_7550\4&1&0&0";
+        let b = r"PCI\VEN_1002&DEV_13C0\3&2&0&0";
+        let gpus = [facts(a, &["GPUUsage"]), facts(b, &["GPUUsage"])];
+        let (mut decls, slots) = declare(&gpus);
+        let pnps: Vec<String> = gpus.iter().map(|g| g.pnp.clone()).collect();
+        let ranges = [(Some(334.0), Some(110.0)), (None, None)];
+        // At open the tuning read failed: the hotspot limit only.
+        let caps = add_caps(&mut decls, &slots, &caps_of(&pnps, &ranges, &[]));
+        assert!(
+            !declare_known_caps(&mut decls, &caps),
+            "nothing new at open"
         );
-        assert!(cap_values(&later, &plain).is_empty());
+        assert!(!decls[0].supported.contains(&AgentMetric::PowerLimit));
+        assert!(decls[0].supported.contains(&AgentMetric::HotspotLimit));
+        let tuned = Ok(Some(PowerLimit {
+            range: IntRange {
+                min: -30,
+                max: 10,
+                step: 1,
+            },
+            current_pct: 0,
+        }));
+        let good = || {
+            Ok(vec![
+                GpuPowerLimit {
+                    pnp: Some(a.to_owned()),
+                    limit: tuned,
+                },
+                GpuPowerLimit {
+                    pnp: Some(b.to_owned()),
+                    limit: Ok(None),
+                },
+            ])
+        };
+        // The first good re-read: declared, in canonical order, then sent.
+        let caps = recaps(&pnps, &ranges, &slots, decls.len(), good());
+        assert!(declare_known_caps(&mut decls, &caps));
+        assert!(decls[0].supported.contains(&AgentMetric::PowerLimit));
+        assert!(
+            decls[0]
+                .unsupported
+                .iter()
+                .all(|u| u.metric != AgentMetric::PowerLimit)
+        );
+        assert!(
+            decls[1]
+                .unsupported
+                .iter()
+                .any(|u| u.metric == AgentMetric::PowerLimit),
+            "the GPU without tuning has none"
+        );
+        assert!(
+            AgentMessage::Gpus(decls.clone()).to_payload().is_ok(),
+            "canonical"
+        );
+        let sent = cap_values(&caps, &decls);
+        assert!(
+            sent.iter().any(|v| v.gpu == 0
+                && v.metric == AgentMetric::PowerLimit
+                && (v.value - 303.6).abs() < 0.1),
+            "{sent:?}"
+        );
+        // The same answer again: no new declaration.
+        let caps = recaps(&pnps, &ranges, &slots, decls.len(), good());
+        assert!(!declare_known_caps(&mut decls, &caps));
+        // A failed re-read later: the declaration stays; only the hotspot limit is sent (the collector marks the
+        // power limit STALE until a good re-read).
+        let caps = recaps(&pnps, &ranges, &slots, decls.len(), Err(-1));
+        assert!(!declare_known_caps(&mut decls, &caps));
+        assert!(decls[0].supported.contains(&AgentMetric::PowerLimit));
+        assert_eq!(
+            cap_values(&caps, &decls),
+            [GpuValue {
+                gpu: 0,
+                metric: AgentMetric::HotspotLimit,
+                value: 110.0
+            }]
+        );
     }
 
     /// SG3A-F14: a read whose GPUs differ from the declaration's, in number or order, is not used.
@@ -1017,6 +1141,10 @@ mod hw_tests {
     const RX_9070_XT: &str = "DEV_7550";
     const IGPU: &str = "DEV_13C0";
 
+    /// This machine's profile (`tests/machines/`): whether the integrated GPU is on.
+    #[path = "../../../../../tests/machines/profile.rs"]
+    mod machine_profile;
+
     /// One GPU's read: PnP id, declared metrics, SI values.
     type GpuRead = (String, Vec<AgentMetric>, Vec<(AgentMetric, f64)>);
 
@@ -1090,8 +1218,10 @@ mod hw_tests {
         assert!(source.open.is_some(), "reopened after 1 s");
     }
 
-    /// Every declared metric of both GPUs reads, within this machine's ranges; the RX 9070 declares the
-    /// eleven metrics of capabilities.md §6 and its hotspot is not below its edge temperature (2 °C slack).
+    /// Every declared metric of the RX 9070, and of the integrated GPU while the machine profile says it is on,
+    /// reads within this machine's ranges (while the profile says the integrated GPU is switched off, ADLX does not
+    /// list it); the RX 9070 declares the eleven metrics of capabilities.md §6 and its hotspot is not below its
+    /// edge temperature (2 °C slack).
     #[test]
     fn hw_adlx_values_are_in_this_machines_ranges() {
         let read = read_once();
@@ -1105,14 +1235,18 @@ mod hw_tests {
         };
         let (_, dgpu_declared, dgpu) = find(RX_9070_XT);
         assert_eq!(dgpu_declared.len(), 11, "{dgpu_declared:?}");
-        for (id, declared, values) in [find(RX_9070_XT), find(IGPU)].map(|(p, d, v)| {
-            let id = if p.contains(RX_9070_XT) {
-                RX_9070_XT
-            } else {
-                IGPU
-            };
-            (id, d, v)
-        }) {
+        let checked = if machine_profile::this_machine().integrated_gpu_on() {
+            vec![RX_9070_XT, IGPU]
+        } else {
+            assert!(
+                read.iter().all(|(pnp, _, _)| !pnp.contains(IGPU)),
+                "the machine profile says the integrated GPU is switched off, but ADLX lists it: set `enabled` in \
+                 tests/machines/msi-mpg-x870e-carbon-wifi-ryzen9-9950x3d.toml"
+            );
+            vec![RX_9070_XT]
+        };
+        for id in checked {
+            let (_, declared, values) = find(id);
             for m in declared {
                 let v = values
                     .iter()

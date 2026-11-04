@@ -773,4 +773,115 @@ mod tests {
         let again = unsafe { Shim::init(fake) };
         assert_eq!(again.unwrap_err(), ShimError::Poisoned);
     }
+
+    /// C++ source `src` with its comments and the text of its string and character literals blanked (one blank
+    /// per character, line breaks kept).
+    fn cpp_code(src: &str) -> String {
+        let s: Vec<char> = src.chars().collect();
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0;
+        while i < s.len() {
+            let end = match (s[i], s.get(i + 1)) {
+                ('/', Some('/')) => (i..s.len()).find(|&j| s[j] == '\n').unwrap_or(s.len()),
+                ('/', Some('*')) => (i + 2..s.len())
+                    .find(|&j| s[j] == '*' && s.get(j + 1) == Some(&'/'))
+                    .map_or(s.len(), |j| j + 2),
+                ('"' | '\'', _) => {
+                    let mut j = i + 1;
+                    while j < s.len() && s[j] != s[i] {
+                        j += if s[j] == '\\' { 2 } else { 1 };
+                    }
+                    (j + 1).min(s.len())
+                }
+                _ => {
+                    out.push(s[i]);
+                    i += 1;
+                    continue;
+                }
+            };
+            out.extend(
+                s[i..end]
+                    .iter()
+                    .map(|c| if *c == '\n' { '\n' } else { ' ' }),
+            );
+            i = end;
+        }
+        out
+    }
+
+    /// The member functions `code` calls: `.Name(` or `->Name(`, spaces allowed, with an upper-case first letter
+    /// (the SDK's style; the shim's own fields and the C library are lower-case).
+    fn member_calls(code: &str) -> Vec<String> {
+        let s: Vec<char> = code.chars().collect();
+        let mut out = Vec::new();
+        for (i, c) in s.iter().enumerate() {
+            let member = match c {
+                '.' => s.get(i + 1) != Some(&'.') && (i == 0 || s[i - 1] != '.'),
+                '>' => i > 0 && s[i - 1] == '-',
+                _ => false,
+            };
+            if !member {
+                continue;
+            }
+            let Some(start) = (i + 1..s.len()).find(|&j| !s[j].is_whitespace()) else {
+                continue;
+            };
+            if !s[start].is_ascii_uppercase() {
+                continue;
+            }
+            let name: String = s[start..]
+                .iter()
+                .take_while(|c| c.is_alphanumeric() || **c == '_')
+                .collect();
+            let after = start + name.chars().count();
+            if (after..s.len())
+                .find(|&j| !s[j].is_whitespace())
+                .is_some_and(|j| s[j] == '(')
+            {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    /// BC-2630 (the class of N4-GPUCAP-07, DEC-107): the shim calls only the SDK members it needs to read: the
+    /// platform's `Init`, `GetIDeviceManager` and `UnInit`, the device manager's `GetDevice`, the device's `GetType`
+    /// and the CPU's `GetCPUParameters`. The CPU interface also has setters (tuning writes); a source scan of
+    /// `shim/rm_shim.cpp` (comments and literals blanked) fails on any other member call, so one needs a deliberate
+    /// change of this list and its review.
+    #[test]
+    fn the_shim_calls_only_the_listed_sdk_readers() {
+        const ALLOWED: [&str; 6] = [
+            "Init",
+            "GetIDeviceManager",
+            "GetDevice",
+            "GetType",
+            "GetCPUParameters",
+            "UnInit",
+        ];
+        let found = member_calls(&cpp_code(include_str!("../shim/rm_shim.cpp")));
+        for name in &found {
+            assert!(
+                ALLOWED.contains(&name.as_str()),
+                "rm_shim.cpp calls {name}: not an allowed SDK reader (DEC-107)"
+            );
+        }
+        for name in ALLOWED {
+            assert!(
+                found.iter().any(|f| f == name),
+                "{name} is no longer called: remove it from the list"
+            );
+            for word in ["Set", "Reset", "Apply", "Enable", "Disable", "Write"] {
+                assert!(!name.contains(word), "{name}: a writer ({word})");
+            }
+        }
+        // The scan sees a member call through `.` or `->`, with spaces, and none in a comment or a literal.
+        let writer = "void w() {\n  g_cpu->SetLimit(1);\n  platform . ApplySettings (p);\n  \
+                      // g_cpu->SetOther(1);\n  /* g_cpu->SetMore(1); */\n  const char *t = \"g_cpu->SetText(1)\";\n  \
+                      char c = '(';\n  d->stage = 2.5;\n}\n";
+        assert_eq!(
+            member_calls(&cpp_code(writer)),
+            ["SetLimit", "ApplySettings"]
+        );
+    }
 }

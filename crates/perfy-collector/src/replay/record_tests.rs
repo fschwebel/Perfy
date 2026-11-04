@@ -94,6 +94,7 @@ fn section(group: u16, s: i64) -> ProcessSection {
                 gpu: None,
                 session: None,
                 in_run: false,
+                run_render: false,
             }],
             other: OtherBucket::default(),
             foreground: None,

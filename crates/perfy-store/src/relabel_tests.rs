@@ -574,6 +574,29 @@ fn a_new_series_gets_its_span_from_the_rewrite() {
     assert_eq!(stored, span, "written with the rewrite");
 }
 
+/// RELABEL-PROGRESS (DEC-170): the label seconds are the ticks of every sealed label block, the open block left
+/// out; a sum beyond `u64` saturates, never an error or a panic.
+#[test]
+fn the_label_seconds_count_the_sealed_ticks_and_absurd_counts_are_capped() {
+    let dir = TestDir::new("relabel-seconds");
+    let (w, _, labels) = store(&dir);
+    let sealed = label_seconds(w.connection(), &labels).expect("count");
+    for start in [BASE, BASE + DAY, BASE + DAY + 4 * HOUR] {
+        w.connection()
+            .execute(
+                "UPDATE raw_ticks SET tick_count = ?2 WHERE sample_group = 10 AND block_start = ?1",
+                (start, i64::MAX),
+            )
+            .expect("update");
+    }
+    let huge = label_seconds(w.connection(), &labels).expect("count");
+    assert_eq!(
+        (sealed, huge),
+        (8640 + 5 * 1440, u64::MAX),
+        "day 1's day block and day 2's five 4 h blocks up to 20:00, one tick per 10 s"
+    );
+}
+
 #[test]
 fn corrupt_label_rows_are_errors_never_panics() {
     let dir = TestDir::new("relabel-corrupt");

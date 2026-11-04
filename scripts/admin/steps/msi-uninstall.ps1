@@ -37,9 +37,10 @@ $result = Initialize-PerfyResult -Name 'msi-uninstall'
 $exitCode = 0
 try {
     Invoke-PerfyMsiUninstallStep -Result $result -Staging $Staging -ReaderSid $ReaderSid -ResultFolder $results -Purge:$Purge -WhatIf:$WhatIfPreference
-    Remove-PerfyOldStaging -Keep $Staging -WhatIf:$WhatIfPreference
+    Remove-PerfyOldStaging -Keep $Staging -Result $result -WhatIf:$WhatIfPreference
     foreach ($step in $result.steps) {
-        if (-not $step.ok) { $exitCode = 1 }
+        # W2S-F05: a staging folder left (staging-cleanup) is shown, the step's own work sets the exit code.
+        if ((-not $step.ok) -and ($step.name -cne 'staging-cleanup')) { $exitCode = 1 }
     }
     if (($exitCode -eq 0) -and $result.Contains('msiexec') -and $result.msiexec.reboot) { $exitCode = 3010 }
 }

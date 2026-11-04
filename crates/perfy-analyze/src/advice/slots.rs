@@ -305,6 +305,24 @@ pub fn d9(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
     let product = inv.get("board.product");
     let fact = product.and_then(|p| facts.slots.iter().find(|f| f.value.matches(p)));
     let preference = fact.filter(|f| f.valid_on(today));
+    // Writing rule d (#42): what the conclusion rests on, with the Medium reasons of the unmeasured locator forms
+    // and of a slot preference fact with a caveat.
+    let why = |cited: bool| {
+        let cited = cited.then_some(preference).flatten();
+        let mut w = "the slots and their channels are read from the firmware".to_owned();
+        if cited.is_some() {
+            w.push_str(", and the board's slot preference from the facts file");
+        }
+        if !unmeasured.is_empty() {
+            w.push_str(
+                "; the channel of a slot comes from a locator form not measured on a real board",
+            );
+        }
+        if cited.is_some_and(|f| f.caveat.is_some()) {
+            w.push_str("; that preference comes with a caveat (see the notes)");
+        }
+        w
+    };
     let cite = |g: &mut Gather<'_>, item: &mut Item, confidence: &mut ConfidenceClass| {
         match fact {
         Some(f) if f.valid_on(today) => {
@@ -340,6 +358,7 @@ pub fn d9(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             cite(&mut g, &mut item, &mut confidence);
         }
         item.confidence = Some(confidence);
+        item.why = Some(why(n == 2));
         if n == 2
             && let Some(f) = preference
         {
@@ -377,12 +396,11 @@ pub fn d9(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                 item.notes.push(
                     format!(
                         "On boards with daisy-chained slots the manual's preference gives the cleanest signal path \
-                         with one module per channel; it matters most at high memory speeds ({}).",
-                        if super::rules::cpu_vendor(inv) == Some(super::cpus::CpuVendor::Intel) {
-                            "XMP"
-                        } else {
-                            "EXPO"
-                        }
+                         with one module per channel; it matters most at high memory speeds{}.",
+                        // #113 (BC-2881): the profile named as the platform names it, none when unknown.
+                        super::rules::memory_profile(inv)
+                            .map(|p| format!(" ({})", p.name()))
+                            .unwrap_or_default()
                     ),
                 );
             }
@@ -442,6 +460,7 @@ pub fn d9(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
         }
         item.state = State::NotApplicable;
         item.confidence = Some(confidence);
+        item.why = Some(why(false));
         item.summary = format!(
             "Every memory slot of the board is on channel {channel}: one channel is the only configuration."
         );
@@ -453,6 +472,7 @@ pub fn d9(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
         cite(&mut g, &mut item, &mut confidence);
     }
     item.confidence = Some(confidence);
+    item.why = Some(why(n <= 2));
     let empty_elsewhere: Vec<String> = board
         .iter()
         .filter(|s| {

@@ -5,7 +5,7 @@ Summary: 2 items to act on (0 alerts): BUILD.cpu, AI.membw. First: BUILD.cpu All
 As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
 
 - Generated: 2026-10-11T12:05:00Z
-- Perfy version: <version>; classifier version: 7
+- Perfy version: <version>; classifier version: 10
 - Inventory: no snapshot
 - Coverage: labels over the last 30 days: 3360 labelled active seconds on 6 days, 13 sessions, 16 episodes
 - Redaction: on (user name, computer name, user-profile paths, e-mail addresses, SIDs, UUIDs, MAC addresses, interface aliases)
@@ -16,7 +16,7 @@ As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
 ### D4 Commit pressure
 
 - State: ok \(Info, cost free, confidence high\)
-- Finding: Commit was at 90 % of its limit or more for 0 s; the rule needs 60 s.
+- Finding: Commit was at 90 % of its limit or more for 0 s; the rule needs 60 s. Confidence high: the commit charge and the available memory are read from Windows every second.
 - Evidence:
   - telemetry mem.commit: typical peak \(second-highest of 6 daily peaks\) 59.8 GiB of a 88.0 GiB limit \(68.0 %\); 0 s at 90 % or more, 2026-10-04T12:00:00Z to 2026-10-09T14:01:59Z
   - telemetry mem.available: minimum 35.8 GiB of 64.0 GiB RAM; 0 s below 10 % of RAM
@@ -24,7 +24,7 @@ As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
 ### D6 SMR hard disk and SATA link
 
 - State: ok \(Info, cost free, confidence high\)
-- Finding: No known SMR hard disk and no SATA link CRC error.
+- Finding: No known SMR hard disk and no SATA link CRC error. Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
 
 ### D1 BIOS update
 
@@ -35,7 +35,7 @@ As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
   - inventory board.product
   - inventory cpu.microcode
 
-### D2 Memory profile \(EXPO\)
+### D2 Memory profile
 
 - State: insufficient evidence \(Info, cost free\)
 - Finding: No memory module is in the inventory.
@@ -43,7 +43,7 @@ As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
   - inventory memory.\<i\>.part\_number
   - inventory memory.\<i\>.configured\_speed
 
-### D3 Smart Access Memory \(Resizable BAR\)
+### D3 Resizable BAR
 
 - State: insufficient evidence \(Info, cost free\)
 - Finding: No GPU is in the inventory.
@@ -123,8 +123,8 @@ As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
 
 - Evidence: 10 sessions, 0.8 h on 5 days
 - Evidence minimum ≥ 10 builds or ≥ 2 h: met
-- States: LIMITED 98.7 %, UNCONSTRAINED 1.3 %
-- Limiters (share of the workload's seconds as dominant): CPU\_ALL 98.7 %
+- States: Limited 98.7 %, Not limited 1.3 %
+- Limiters (share of the workload's seconds as dominant): CPU \(all cores\) 98.7 %
 
 ### BUILD.cpu All-core CPU-bound builds
 
@@ -142,8 +142,8 @@ As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
 
 - Evidence: 3 sessions, 0.1 h on 3 days
 - Early signals (Low, 3 sessions): evidence minimum ≥ 3 sessions and ≥ 1 h not met; no purchase is advised yet
-- States: LIMITED 100.0 %
-- Limiters (share of the workload's seconds as dominant): MEM\_BW 100.0 %
+- States: Limited 100.0 %
+- Limiters (share of the workload's seconds as dominant): Memory bandwidth 100.0 %
 
 ### AI.membw Memory bandwidth-bound inference \(inferred\)
 
@@ -178,7 +178,7 @@ None in the data window.
   - primary network interface over the last 24 h: no data; NET episodes from the stored labels
   - labels over the last 30 days: 3360 labelled active seconds on 6 days, 13 sessions, 16 episodes
   - cool-start clock of the CPU: first 10 s of 13 of 13 all-core runs since 2026-09-11 \(at most 100\), 3 started at least 15 °C below the temperature limit: none \(fewer than 5\)
-  - peak VRAM per main process \(GAME and AI sessions\): 1 main process
+  - peak VRAM per main process \(GAME sessions\) and per AI process \(AI sessions\): no data
   - parked flags of the CCD without V-Cache during GAME sessions: no V-Cache CCD in the inventory, or no data
   - Windows game list for the misplaced games, while each had the foreground: no data
   - System log: not read \(no source yet\)

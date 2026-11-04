@@ -2,6 +2,8 @@
 //! i9-13900K and Ryzen 9 7950X layouts of §8.1, and the CS-F01 regression. ScenarioBuilder-style synthetic inputs:
 //! the hardware is not on this machine (tester reports confirm them later, cpu-support.md §8.4).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::cpu::*;

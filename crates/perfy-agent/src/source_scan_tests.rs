@@ -1,7 +1,8 @@
 //! Test support of the source scans (BC-2402): a Rust source without its `#[cfg(test)]` items, each left out up
 //! to its own end, so the production code after a test item is scanned. Used by `cooler::tests` (no write to a
-//! device, SG5-06). Each crate with a source scan has its own copy (the same as `perfy-broker`'s; `perfy-collector`'s
-//! `tests/process_creation.rs` has its own variant); nothing is shared across crates.
+//! device, SG5-06). Each crate with a source scan has its own copy (the same as `perfy-broker`'s); the
+//! process-creation scan (`supervisor::tests`, BC-2610) uses the collector's scanner instead,
+//! `perfy-collector/tests/support/process_scan.rs`, through `#[path]` (N4-PRIV-02).
 
 /// The attribute whose item is left out.
 const MARKER: &str = "#[cfg(test)]";

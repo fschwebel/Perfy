@@ -261,6 +261,8 @@ fn injection_corpus_matches_the_golden() {
         r"E:\Profiles\sample-user\Desktop",
         r"E:\Profiles\sample-user2\Desktop",
         r"path 'C:\Users\a b' quoted",
+        r"C:\Users\O'Brien\AppData\Local\x.dll: denied",
+        r"profile 'C:\Users\O'Brien' quoted",
         "a\u{2028}b\u{2029}c",
     ];
     let mut out = String::new();
@@ -310,7 +312,12 @@ fn redaction_properties(rng: &mut Rng) -> Result<(), String> {
     let second = gen_name(rng);
     let data = format!(r"D:\{other}\data");
     let profile = format!(r"F:\Home\{user}");
-    let r = Redaction::new(Some(Path::new(&data)), &[Path::new(&profile)]);
+    // N4-W2P-04: a given profile under `\Users\` too, which each users-folder form below starts.
+    let users_profile = format!(r"C:\Users\{user}");
+    let r = Redaction::new(
+        Some(Path::new(&data)),
+        &[Path::new(&profile), Path::new(&users_profile)],
+    );
     let forms = [
         format!(r"C:\Users\{user}"),
         format!(r"C:\Users\{user}\AppData\x.log"),
@@ -327,6 +334,14 @@ fn redaction_properties(rng: &mut Rng) -> Result<(), String> {
         format!(r"\??\UNC\host\C$\Users\{user}\x.exe"),
         format!(r"\Device\Mup\;Z:0000000000012345\host\share\Users\{user}\x.exe"),
         format!(r"\\?\Volume{{01234567-89ab-cdef-0123-456789abcdef}}\Users\{user}\x.exe"),
+        // N4-TLS-05: an apostrophe inside the name, plain, quoted, spaced and under a UNC share.
+        format!(r"C:\Users\{user}'{second}\AppData\x.log"),
+        format!(r"'C:\Users\{user}'{second}'"),
+        format!(r"C:\Users\{user} {second}'{user}\x"),
+        format!(r"\\host\C$\Users\{second}'{user}\x"),
+        // N4-W2P-04: a share name that ends with an apostrophe or holds two.
+        format!(r"\\host\share'\Users\{user}\x"),
+        format!(r"\\host\it''s\Users\{second}'{user}\x"),
         data.clone(),
         format!(r"{data}\perfy.db"),
         format!(r"\\?\{data}\perfy.db-wal"),
@@ -380,6 +395,113 @@ fn profile_folder_names_with_spaces_are_redacted_whole() {
         // More than three spaces is not taken for a name.
         (r"C:\Users\a b c d e\x", r"%USERPROFILE% b c d e\x"),
         (r"C:\Users\Public Docs\x", r"%USERPROFILE%\x"),
+    ] {
+        assert_eq!(r.apply(raw), want, "{raw}");
+    }
+}
+
+/// N4-TLS-05 (BC-19): an apostrophe followed by a name character is part of a profile folder's name, as in the report
+/// scrub, so `C:\Users\O'Brien` is redacted whole in every root form the redactor knows, plain, quoted with either
+/// quote and spaced, and so is a profile under a host, share or volume name that holds apostrophes or ends with one
+/// (N4-W2P-04); an apostrophe before anything else (the end, a space, a separator, another apostrophe) still ends a
+/// profile folder's name, the rule both scanners share (whether two apostrophes or an apostrophe before a space
+/// should continue it is open with SG2-B1-F06). The spaced-name rule stays (SG2-B1-F06): an unquoted name followed by
+/// other words keeps them.
+#[test]
+fn profile_folder_names_with_an_apostrophe_are_redacted_whole() {
+    let r = Redaction::new(None, &[]);
+    for (raw, want) in [
+        (
+            r"C:\Users\O'Brien\AppData\x.dll: denied",
+            r"%USERPROFILE%\AppData\x.dll: denied",
+        ),
+        (r"c:/users/o'brien/x", "%USERPROFILE%/x"),
+        (r"'C:\Users\O'Brien' and 'x'", "'%USERPROFILE%' and 'x'"),
+        (
+            r#"open "C:\Users\O'Brien\x.txt" failed"#,
+            r#"open "%USERPROFILE%\x.txt" failed"#,
+        ),
+        (r"C:\Users\O'Brien failed", "%USERPROFILE% failed"),
+        (r"C:\Users\Mary O'Brien\x", r"%USERPROFILE%\x"),
+        (r"'C:\Users\Mary O'Brien'", "'%USERPROFILE%'"),
+        (r"C:\Users\D'Arcy-O'Neil\x", r"%USERPROFILE%\x"),
+        (
+            r"\Device\HarddiskVolume3\Users\O'Brien\x.exe",
+            r"%USERPROFILE%\x.exe",
+        ),
+        (r"\\host\C$\Users\O'Brien\x", r"%USERPROFILE%\x"),
+        (
+            r"\\?\UNC\host\share\Users\O'Brien\x.exe",
+            r"%USERPROFILE%\x.exe",
+        ),
+        (
+            r"\??\UNC\host\C$\Users\O'Brien\x.exe",
+            r"%USERPROFILE%\x.exe",
+        ),
+        (
+            r"\Device\Mup\;Z:0001\host\share\Users\O'Brien\x.exe",
+            r"%USERPROFILE%\x.exe",
+        ),
+        (
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Users\O'Brien\x.exe",
+            r"%USERPROFILE%\x.exe",
+        ),
+        (r"\\?\C:\Users\O'Brien\x", r"\\?\%USERPROFILE%\x"),
+        (r"\??\C:\Users\O'Brien\x.sys", r"\??\%USERPROFILE%\x.sys"),
+        (r"\\host\it's\Users\bob\x", r"%USERPROFILE%\x"),
+        // N4-W2P-04: a host, share or volume name that ends with an apostrophe or holds two.
+        (r"\\host\share'\Users\bob\x", r"%USERPROFILE%\x"),
+        (r"\\host\it''s\Users\bob\x", r"%USERPROFILE%\x"),
+        (r"\\host'\C$\Users\bob\x", r"%USERPROFILE%\x"),
+        (r"\Device\Mup\host\share'\Users\bob\x", r"%USERPROFILE%\x"),
+        (r"\\?\UNC\host\share'\Users\bob\x", r"%USERPROFILE%\x"),
+        (r"\??\UNC\host\share''\Users\bob\x", r"%USERPROFILE%\x"),
+        (r"\Device\HarddiskVolume3'\Users\bob\x", r"%USERPROFILE%\x"),
+        (r"C:\Users\bob'", "%USERPROFILE%'"),
+        (r"C:\Users\bob' x", "%USERPROFILE%' x"),
+        (r"C:\Users\bob'\x", r"%USERPROFILE%'\x"),
+        (r"C:\Users\bob''x", "%USERPROFILE%''x"),
+        (r"C:\Users\O'Brien and more", "%USERPROFILE% and more"),
+    ] {
+        assert_eq!(r.apply(raw), want, "{raw}");
+    }
+    assert_eq!(r.apply(r"C:\Users\Public's\x"), r"%USERPROFILE%\x");
+    assert_eq!(r.apply(r"C:\Users\Public\x"), r"C:\Users\Public\x");
+}
+
+/// N4-W2P-04 (BC-19): a given profile that only starts a `\Users\<name>` folder's name (`C:\Users\Mary` in
+/// `C:\Users\Mary'Ann`, `Maryann`, `Mary O'Brien`) is redacted with the whole name: at one position, the longer of the
+/// given-profile match and the users-folder match wins, so none of the name is left after the mark.
+#[test]
+fn a_given_profile_that_starts_a_longer_folder_name_is_redacted_with_it() {
+    let r = Redaction::new(None, &[Path::new(r"C:\Users\Mary")]);
+    for (raw, want) in [
+        (r"C:\Users\Mary'Ann\x", r"%USERPROFILE%\x"),
+        (r"C:\Users\Maryann\x", r"%USERPROFILE%\x"),
+        (r"C:\Users\Mary O'Brien\x", r"%USERPROFILE%\x"),
+        (r"c:/users/mary'ann/x", "%USERPROFILE%/x"),
+        (r"C:\Users\Mary\x", r"%USERPROFILE%\x"),
+        (r"C:\Users\Mary failed", "%USERPROFILE% failed"),
+    ] {
+        assert_eq!(r.apply(raw), want, "{raw}");
+    }
+}
+
+/// W2PR-F04 (BC-19): a given profile outside `\Users\` (a moved profiles folder, `USERPROFILE` pointing there) that
+/// only starts a folder's name is redacted with the whole name too, by the same name rule; the profile itself, its
+/// subfolders and the words after it stay as before.
+#[test]
+fn a_given_profile_outside_users_that_starts_a_longer_folder_name_is_redacted_with_it() {
+    let r = Redaction::new(None, &[Path::new(r"D:\Profiles\Mary")]);
+    for (raw, want) in [
+        (r"D:\Profiles\Mary'Ann\x", r"%USERPROFILE%\x"),
+        (r"D:\Profiles\Maryann\x", r"%USERPROFILE%\x"),
+        (r"D:\Profiles\Mary O'Brien\x", r"%USERPROFILE%\x"),
+        (r"'D:\Profiles\Mary Ann' x", "'%USERPROFILE%' x"),
+        (r"D:\Profiles\Mary\x", r"%USERPROFILE%\x"),
+        (r"D:\Profiles\Mary's\x", r"%USERPROFILE%\x"),
+        (r"D:\Profiles\Mary failed", "%USERPROFILE% failed"),
+        (r"D:\Profiles\Mary", "%USERPROFILE%"),
     ] {
         assert_eq!(r.apply(raw), want, "{raw}");
     }
@@ -471,8 +593,9 @@ fn redaction_keeps_other_folders_and_names() {
     }
     assert_eq!(r.apply(r"D:\Data\perfy"), "<data>");
     assert_eq!(r.apply(r"e:\home\ANN\y"), r"%USERPROFILE%\y");
-    // A longer folder name that starts with a profile's name is redacted too: the name would show otherwise.
-    assert_eq!(r.apply(r"E:\Home\anna\x"), r"%USERPROFILE%a\x");
+    // A longer folder name that starts with a profile's name is redacted whole: a part of it would show otherwise
+    // (W2PR-F04; it left the rest of the name before).
+    assert_eq!(r.apply(r"E:\Home\anna\x"), r"%USERPROFILE%\x");
     assert_eq!(
         Redaction::none().apply(r"C:\Users\ann\z"),
         r"%USERPROFILE%\z"

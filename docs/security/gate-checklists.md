@@ -1,12 +1,14 @@
 # Perfy security gate checklists
 
-Verifiable checks for the security gates SG0-SG6 and for the diff review of major changes, merged and de-duplicated
-from the security review (threat model, least privilege, dependencies) and the MSI research (security, tooling). Each
+Verifiable checks for the security gates SG0-SG6, the CP.2 gate of the IntelMSR lane and the diff review of major
+changes, merged and de-duplicated from the security review (threat model, least privilege, dependencies) and the MSI
+research (security, tooling). Each
 item names its verification and source. Threats: [threat-model.md](threat-model.md); design of the controls:
 [../design/security-architecture.md](../design/security-architecture.md).
 
 Status: v1 design, 2026-10-03 (from the planning phase); SG2 items amended to the M3b package as built, 2026-10-04
-(SG2-F16, SG2-F36 of [audits/SG2-2026-10-04.md](audits/SG2-2026-10-04.md))
+(SG2-F16, SG2-F36 of [audits/SG2-2026-10-04.md](audits/SG2-2026-10-04.md)); the CP.2 checklist (§13) added
+2026-11-01 (next step 66)
 
 ## 1. How a gate runs
 
@@ -20,7 +22,8 @@ Status: v1 design, 2026-10-03 (from the planning phase); SG2 items amended to th
 4. Update [threat-model.md](threat-model.md) when a component, boundary, threat or accepted risk changed.
 5. Only then does the gated step run (first elevated run, first install, first vendor-code run, and so on).
 
-Item IDs are `SG#-NN` (gate items), `G-NN` (common items) and `MC-NN` (major-change review). A "Source" names the
+Item IDs are `SG#-NN` (gate items), `G-NN` (common items), `MC-NN` (major-change review) and `CP2G-NN` (the CP.2
+gate of the IntelMSR lane, §13). A "Source" names the
 planning evidence: `ADV-##` (threat-model review), `LP-#` (least-privilege review), `DEP-#` (dependency review),
 `MSI-C#` / `MSI-T#` / `MSI-S1` (MSI security research), "MSI tooling" (MSI build-tool research), `V#` (plan
 verification). Items marked **(M3b)** depended on MSI choices that were open in [threat-model.md](threat-model.md)
@@ -38,6 +41,7 @@ DEC-83).
 | SG4 | M8, before the first PresentMon run in the service | PresentMon child, ETW session, FrameTiming membership |
 | SG5 | M9, before the first PawnIO run | PawnIO helper, bus mutexes, SPD5118 access, Kraken HID |
 | SG6 | M10, before production use of v1 and before any publication | full audit and every campaign, uninstall cleanliness, re-verification of machine facts, signing if publishing |
+| CP.2 | before the IntelMSR module is pinned and before any staged run of the IntelMSR lane | the module's and the driver's MSR semantics, the pin, the Intel start, the staged Intel batch (§13) |
 
 ## 2. Common items (every gate)
 
@@ -758,3 +762,72 @@ The four source checklists are fully covered above, except for these items, whic
 | MSI tooling: `MsiServiceConfig*` replaced by a custom action | as built: `MsiServiceConfig` for privileges, SID type, preshutdown and the failure-actions flag; failure actions by the custom action with read-back; the verified end state is the same | SG2-26, SG2-48 to SG2-50 |
 | MSI-C5 "Binary table holds only the CA DLL"; MSI-C6 types 3073/3329/3585; MSI-T1 "CA DLL under `C:\Windows\Installer\`" | the approved plan ran the custom actions from the install folder (types 3089/3345/3601, derived); as built, the DLL is in the Binary table (types 3073/3329/3585), because the commit-time purge runs after RemoveFiles (architecture.md §9 item 1) | SG2-20, SG2-21, SG2-43 |
 | MSI-C3/C8 `PERFY_RECONFIGURE` and `PERFY_FRAMETIMING` | the approved plan toggles FrameTiming as a feature; as built, the conditions use the feature states plus `PERFY_RECONFIGURE="1"` for maintenance and still exclude `REINSTALL` | SG2-23, SG4-03 |
+
+## 13. CP.2 Before IntelMSR is pinned and run
+
+The gate of compatibility phase CP.2 ([../design/compatibility.md](../design/compatibility.md) §7) for the IntelMSR
+lane of the PawnIO helper ([../design/cpu-support.md](../design/cpu-support.md) §4.2 and §9.2). It runs before the
+IntelMSR module gets its pin and before any staged batch runs the lane on an Intel machine. Its items come from the
+N3 reviews of 2026-10-15 ([audits/N3-review-2026-10-15-intel-msr.md](audits/N3-review-2026-10-15-intel-msr.md),
+[audits/N3-review-2026-10-15-bfollow.md](audits/N3-review-2026-10-15-bfollow.md)) and next step 66; CP2G-12 and the
+N3F-F05 part of CP2G-07 from the review of that work (N4-BRK-04). The module and
+driver items (CP2G-01 to CP2G-06) are read in the sources of the release to be pinned, and each answer is recorded
+with its source (file, line, tag) in the gate's report; the machine checks need an Intel machine (C-D6: a tester,
+or a paid session that the user approves).
+
+- [ ] **CP2G-01** The IntelMSR module source of the release to be pinned has `ioctl_read_msr` with one input (the
+  MSR address) and one output (the value), as `Call::ReadMsr` encodes it (`pawnio_calls.rs`). *Verify:* module
+  source at the release tag; `intel_msr_calls_are_reads_of_the_seven_addresses_only`. *Source:* N3B-F10 item 1, T5.
+- [ ] **CP2G-02** `RDMSR` runs on the calling thread's processor: neither the module nor the driver sends an
+  inter-processor interrupt or changes the thread's affinity. *Verify:* module and driver sources; on the Intel
+  machine, two cores under different loads report different 0x19C readouts. *Source:* N3B-F10 item 2.
+- [ ] **CP2G-03** An address filter of the module's own, if it has one, admits the seven addresses (0x198, 0x19C,
+  0x1A2, 0x1B1, 0x606, 0x610, 0x64F). *Verify:* module source. *Source:* N3B-F10 item 3.
+- [ ] **CP2G-04** The module's initialisation and its close write no port, no PCI register and no MSR, so loading
+  and closing it without a bus mutex is safe (`Module::bus` is `None`, `close_under_mutex`). The answer also decides
+  whether a failed IntelMSR load keeps ending the helper or leaves the lane absent while the board sensors continue.
+  *Verify:* module source. *Source:* N3B-F10 item 4, N3B-F03 open question 2.
+- [ ] **CP2G-05** A `RDMSR` that faults (#GP, an MSR the model lacks) returns an error to the caller and does not
+  stop the machine, read at the driver's source. The error code is recorded and classified in `intel_msr.rs`: a
+  #GP holds the MSR back as unsupported until `Resume`, any other error follows the growing hold-back
+  (`intel_msr::hold_back`, N3F-F02). *Verify:* driver and module sources; the code in the report and its test.
+  *Source:* N3B-F04, N3B-F10 item 5, N3F-F02.
+- [ ] **CP2G-06** The scope of 0x64F (package or core) on Alder Lake, Raptor Lake and Arrow Lake, since the lane
+  reads it on whichever processor the thread runs on; the model numbers of the list (`intel_msr::model_listed`,
+  `perfy_model::board::intel_msr::LISTED_MODELS`) are checked by a facts refresh. *Verify:* the SDM or tester report
+  T6; the facts refresh record (cpu-support.md §11 step 5). *Source:* N3B-F10 item 6, N3B-F04.
+- [ ] **CP2G-07** The pin: the official `IntelMSR.bin` of the release by size and SHA-256 in `pins.rs` and
+  `xtask/src/pawnio.rs`; the module list of the package and of the staged steps (`$script:PerfyPawnioModules` in
+  `PerfyAdmin.psm1`, the installer's PawnIO modules); [dependencies.md](dependencies.md) §11.2, TM-76 and
+  security-architecture.md §6 updated in the same commit; the window's pin flag for the Hardware support card set
+  with its broker test, once next step 66 adds it. The pin makes the `cpu.throttle` series exist, so N3F-F05 (the D14
+  Inputs line counts every second with a mask as a second "with throttle reasons") is fixed before it, or scheduled
+  in the gate's report (fixed on 2026-11-01 by CP2-10). *Verify:* the pin's tests replacing
+  `intel_msr_is_not_pinned_and_serves_intel_only`; `cargo xtask licence`; the MSI golden tables; N3F-F05's status.
+  *Source:* N3B-F11, N3F-F05, cpu-support.md §4.4.
+- [ ] **CP2G-08** The Intel start fits the supervisor's status burst, at a `Resume` too, and its devices line carries
+  the problem mask (`msr=<cores>!<mask>`, sensors.md §10). *Verify:* `the_start_fits_the_supervisors_status_burst`,
+  `a_resume_after_two_late_loop_statuses_fits_the_status_burst`, `the_intel_helper_start_fits_the_status_burst`,
+  `the_longest_intel_devices_line_fits_a_status_detail`. *Source:* N3F-F01, N4-BRK-03, BC-2650.
+- [ ] **CP2G-09** The staged Intel batch: the checks of the M9 batch assume an NCT6687D, CCDs and DIMMs
+  (`Get-PerfyPawnioDeviceCheck`, `Get-PerfyPawnioPlausibilityProblem`, and `$script:PawnioGroups` without the Intel
+  groups), so the batch needs an Intel variant of these checks, a selection function of its own for the `pawnio_*`
+  tests, its step's name in `PAWNIO_TEST_STEPS` of `perfy-elevated-tests`, and a machine to run on (C-D6). The
+  request states what runs and for how long (AGENTS.md §6). *Verify:* the step script and its `-WhatIf` behaviour
+  tests; `ElevatedRunner.Tests.ps1`. *Source:* N3F-F03, N3B-F01, BC-1190.
+- [ ] **CP2G-10** The test machine's hybrid layout matches its fixture (T2), and the helper's core ranks map to the
+  collector's cores on that machine. *Verify:* the tester report;
+  `os_the_shipped_pawnio_provider_maps_intel_core_ranks_to_this_machines_cores` run there. *Source:* cpu-support.md
+  §5.1, §8.4.
+- [ ] **CP2G-11** A `security-review` of the whole IntelMSR diff since the last review (MC-01 to MC-09), and a
+  refreshed [threat-model.md](threat-model.md) (TM-76, TM-92). *Verify:* the report in `audits/`. *Source:*
+  cpu-support.md §9.2 and §11 step 3.
+- [ ] **CP2G-12** The processor check and the restore with more than 64 logical processors. (a) Settled on
+  2026-11-01 by CP2-07: `current_processor` (`perfy_win::affinity`) reads the group and the number from one
+  `GetCurrentProcessorNumberEx` call, as [../design/cpu-support.md](../design/cpu-support.md) §4.2 specifies
+  (N3B-F07; the feature `Win32_System_Kernel`, [dependencies.md](dependencies.md) §2.3); the gate checks that it
+  still does. (b) With more than 64 logical
+  processors, a pin confines the thread to one processor group and the restore returns it to that group's earlier
+  mask, not to a multi-group default (security-architecture.md §6.1, *inferred, unverified*): verified on such a
+  machine, or accepted in writing in the gate's report. *Verify:* `perfy_win::affinity` and its tests; the
+  report. *Source:* N3B-F07, N4-BRK-04, CP2-07.

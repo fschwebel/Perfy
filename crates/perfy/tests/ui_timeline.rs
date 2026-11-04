@@ -4,6 +4,8 @@
 //! goldens (`crates/perfy-collector/tests/golden/timeline-*.txt`, `explain-compile.txt`): a build from 00:01:00 to
 //! 00:03:00 UTC on 2026-10-04, limited by all CPU cores.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -815,6 +817,42 @@ fn minor_changes_are_folded_below_the_other_events_in_both_themes() {
     }
 }
 
+/// LE-20 (the user's decisions U34 A and U24 a): one display unplug is one row per device in the events under the
+/// lanes, "Display ... removed: ...", not one line per inventory key with "... -> not recorded". In both themes.
+#[test]
+fn a_display_unplug_is_one_row_per_device_under_the_lanes() {
+    let change = |text: &str| perfy_wire::advice::EventLine {
+        at: t(100),
+        kind: perfy_wire::advice::EventKind::Change,
+        text: Line(text.to_owned()),
+    };
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.events = vec![
+            change("display.1.monitor: SAM7254 -> (absent)"),
+            change("display.1.name: LS32R75 -> (absent)"),
+            change("display.1.mode: 3840x2160 60.00 Hz -> (absent)"),
+            change("display.1.vrr: not advertised -> (absent)"),
+            change("display.count: 2 -> 1"),
+        ];
+        let (source, _) = Labelled::new(reply);
+        let h = timeline_harness(source, look);
+        let rows: Vec<String> = (1..=5)
+            .map(|i| format!("Bottlenecks event {i}"))
+            .filter(|n| has_value(&h, n))
+            .map(|n| value_of(&h, &n))
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().all(|r| !r.contains("not recorded")), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|r| r.contains(" removed") && r.contains("LS32R75")),
+            "{rows:?}"
+        );
+        assert!(h.query_all_by_label_contains("Events (2)").next().is_some());
+    }
+}
+
 /// H2-11: the Workload row offers the workloads Perfy has seen in the advice window (DEC-143's rule), not VR, Local AI,
 /// Virtual machine or Media for a user who games and compiles. In both themes.
 #[test]
@@ -917,6 +955,53 @@ fn the_explain_trace_shows_whole_lines_in_both_themes() {
                 );
             }
         }
+    }
+}
+
+/// LE-17 (BC-2856): under the lanes (a window narrower than the side-by-side layout) the opened trace takes the
+/// page's height, not what was left of the view where it starts: at the bottom of the page it showed about 4 of
+/// its 58 lines. Scrolled into view, its box is at least half the window high. In both themes.
+#[test]
+fn the_opened_trace_takes_the_pages_height_under_the_lanes() {
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.events = vec![perfy_wire::advice::EventLine {
+            at: t(90),
+            kind: perfy_wire::advice::EventKind::Annotation,
+            text: Line("Driver updated".to_owned()),
+        }];
+        let (mut source, _) = Labelled::new(reply);
+        source.extra_lines = 60;
+        let mut h = timeline_harness(source, look);
+        h.set_size(egui::vec2(1067.0, 667.0));
+        h.run_steps(3);
+        click_lanes(&mut h);
+        h.query_all_by_label_contains("Classifier trace (")
+            .next()
+            .expect("the trace's header")
+            .scroll_to_me();
+        h.run_steps(3);
+        open_trace(&mut h);
+        h.run_steps(3);
+        // The page scrolled to its end, as a user reads down to the events under the panel.
+        for _ in 0..3 {
+            h.query_all_by_label_contains("Events (")
+                .next()
+                .expect("the events")
+                .scroll_to_me();
+            h.run_steps(3);
+        }
+        let first = h.get_by_label("Explain line 1").rect();
+        let view = h
+            .query_all_by_role(egui::accesskit::Role::ScrollBar)
+            .map(|n| n.rect())
+            .find(|r| r.left() > first.left() && r.top() <= first.top() + 1.0)
+            .expect("the trace scrolls");
+        assert!(
+            view.height() >= 667.0 / 2.0,
+            "{look:?}: the trace box is {} points high",
+            view.height()
+        );
     }
 }
 
@@ -1279,7 +1364,7 @@ fn the_health_section_names_dropped_seconds_and_a_full_disk_in_both_themes() {
         // A trace carries no cost or database figures: dashes, not zeros.
         assert_eq!(
             value_of(&h, "Health collector"),
-            "Collector CPU \u{2013} of the machine since it started, working set \u{2013}"
+            "Collector CPU \u{2013}, working set \u{2013}"
         );
         assert!(
             value_of(&h, "Health window").starts_with("Live frames dropped on this connection 0; ")
@@ -2502,4 +2587,46 @@ fn the_details_toggle_starts_its_row_with_a_gap_after_it() {
         toggle.left() <= range_bar.left() + 8.0,
         "at the row's start"
     );
+}
+
+/// An inventory of the CPU facts `vendor` and the kind of group 0.
+fn cpu_inventory(vendor: &str, kind: &str) -> InventorySnapshot {
+    let items = [("cpu.vendor", vendor), ("cpu.pkg0.ccd0.kind", kind)]
+        .into_iter()
+        .map(|(key, value)| perfy_wire::ui::InventoryItem {
+            key: perfy_wire::ui::InventoryKey::new(key).expect("key"),
+            value: value.to_owned(),
+        })
+        .collect();
+    InventorySnapshot {
+        taken_at: last_tick(&trace()),
+        items,
+    }
+}
+
+/// CP2-11 G1: a parked core group reads "Cores parked" on Intel, which has no CCDs, and "CCD parked" on a CPU with
+/// CCDs, in the tag's lane and in the run's tags, in both themes. It read "CCD parked" on every CPU.
+#[test]
+fn a_parked_group_is_worded_by_the_cpu_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        for (vendor, kind, lane, tags) in [
+            ("GenuineIntel", "p_cores", "Cores parked", "cores parked"),
+            ("AuthenticAMD", "ccd", "CCD parked", "CCD parked"),
+        ] {
+            let mut reply = seconds();
+            reply.runs[2].tags = vec![name("parked_ccd")];
+            let (mut source, _) = Labelled::new(reply);
+            source.inner = trace_source().with_inventory(cpu_inventory(vendor, kind));
+            let mut h = timeline_harness(source, look);
+            show_details(&mut h);
+            assert!(
+                h.query_all_by_role(egui::accesskit::Role::Label)
+                    .any(|n| n.value().as_deref() == Some(lane)),
+                "{vendor}: the tag's lane"
+            );
+            click_lanes(&mut h);
+            let run = value_of(&h, "Explain span");
+            assert!(run.ends_with(&format!("\nTags: {tags}")), "{vendor}: {run}");
+        }
+    }
 }

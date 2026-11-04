@@ -7,6 +7,8 @@
 //! (`cargo nextest run --profile slow`), and only on a machine with nothing else running: it takes the whole
 //! machine for a minute and a half.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::Host;

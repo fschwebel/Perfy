@@ -55,18 +55,17 @@ impl Machine for PawnioMachine {
 }
 
 fn launch(mode: &str) -> Launch {
+    launch_test("broker::supervisor::pawnio_tests::fake_pawnio_helper", mode)
+}
+
+/// The launch of the ignored helper-process test `test` of this binary, with `PERFY_T_PAWNIO` set to `mode`.
+fn launch_test(test: &str, mode: &str) -> Launch {
     let root = std::env::var("SystemRoot").unwrap();
     let exe = std::env::current_exe().unwrap();
     let exe = exe.to_str().unwrap();
     Launch {
         exe: exe.strip_prefix("\\\\?\\").unwrap_or(exe).to_owned(),
-        args: [
-            "--exact",
-            "broker::supervisor::pawnio_tests::fake_pawnio_helper",
-            "--ignored",
-        ]
-        .map(str::to_owned)
-        .to_vec(),
+        args: ["--exact", test, "--ignored"].map(str::to_owned).to_vec(),
         cwd: format!("{root}\\System32"),
         env: vec![
             ("SystemRoot".to_owned(), root.clone()),
@@ -87,6 +86,10 @@ fn launch(mode: &str) -> Launch {
 }
 
 fn start(mode: &str) -> (Supervisor, Arc<Hub>, Arc<Mutex<Vec<String>>>) {
+    start_launch(launch(mode))
+}
+
+fn start_launch(launch: Launch) -> (Supervisor, Arc<Hub>, Arc<Mutex<Vec<String>>>) {
     let hub = Arc::new(Hub::default());
     let infos = Arc::new(Mutex::new(Vec::new()));
     let m = PawnioMachine {
@@ -94,7 +97,7 @@ fn start(mode: &str) -> (Supervisor, Arc<Hub>, Arc<Mutex<Vec<String>>>) {
         infos: Arc::clone(&infos),
         source: Source::Pawnio,
     };
-    let s = Supervisor::start(Box::new(m), launch(mode), Arc::clone(&hub), FAST, true).unwrap();
+    let s = Supervisor::start(Box::new(m), launch, Arc::clone(&hub), FAST, true).unwrap();
     (s, hub, infos)
 }
 
@@ -194,6 +197,35 @@ fn the_console_prints_the_devices_line_after_the_settle_and_after_a_resume() {
         "the devices line after the resume: {again:?}"
     );
     s.stop();
+}
+
+/// N3F-F01 (BC-2650), the review's regression test: the real PawnIO helper loop over the simulated Intel board whose
+/// IntelMSR module lacks 0x64F (`pawnio_helper::tests::fake_intel_pawnio_helper`), after load's status, sends its
+/// start back to back through the real channel. Its statuses fit the status bucket, so the source reaches `Running`
+/// instead of a status flood (which the supervisor ends and restarts until `CrashLoop`).
+#[test]
+fn the_intel_helper_start_fits_the_status_burst() {
+    let (s, hub, infos) = start_launch(launch_test(
+        "broker::pawnio_helper::tests::fake_intel_pawnio_helper",
+        "intel-no-64f",
+    ));
+    let flooded = || {
+        infos
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.contains("faster than"))
+    };
+    wait_until("Running or a status flood", || {
+        flooded()
+            || hub
+                .current(Source::Pawnio)
+                .is_some_and(|st| st.state == State::Running)
+    });
+    let running = hub.current(Source::Pawnio).map(|st| st.state);
+    s.stop();
+    assert!(!flooded(), "{:?}", infos.lock().unwrap());
+    assert_eq!(running, Some(State::Running));
 }
 
 /// A record of another source from the PawnIO helper kills it (a crash, retried with backoff).

@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # A first-party stand-in for nvml.dll in the tests (std only, no NVIDIA code or header): built as a DLL by every
 # workspace test build, loaded only by this crate's unit tests through `perfy_win::vendor::load_test_dll`, never

@@ -6,6 +6,7 @@
 //! say how each was produced). Telemetry, change events and System-log events are built here from plain
 //! values, each scenario stating why.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 // Fixture times are small constants, far from overflow.
 #![allow(clippy::arithmetic_side_effects)]
 
@@ -75,6 +76,24 @@ fn golden(name: &str, advice: &Advice) {
     assert_eq!(advice.wording_problems(), Vec::<String>::new(), "{name}");
     // ADVICE-ACTION: no item asks for action and gives nothing to do.
     assert_eq!(advice.without_step(), Vec::<String>::new(), "{name}");
+    // Writing rule d (#42): every concluded item says how sure Perfy is and why, as its summary's last sentence.
+    assert_eq!(advice.without_certainty(), Vec::<String>::new(), "{name}");
+    for item in advice.items() {
+        let sentence = item.certainty();
+        assert_eq!(
+            sentence
+                .as_deref()
+                .is_some_and(|s| item.summary.ends_with(s)),
+            item.concludes(),
+            "{name}: {}",
+            item.summary
+        );
+        assert!(
+            item.summary.matches("Confidence ").count() <= 1,
+            "{name}: {}",
+            item.summary
+        );
+    }
     perfy_testkit::golden::assert_text(
         &dir().join(format!("golden/advice-{name}.txt")),
         &advice.render(),
@@ -98,7 +117,9 @@ fn commit_pressure() -> MemorySummary {
         commit_peak_bytes: 81_940_000_000,
         commit_limit_at_peak_bytes: 82_250_000_000,
         commit_high_seconds: 5_400,
+        commit_high_not_checked: 0,
         peak_days: 1,
+        peak_days_not_checked: 0,
         peak_holder: None,
         stress: None,
         available_min_bytes: Some(18_900_000_000),
@@ -572,6 +593,184 @@ fn after_a_bios_flash_the_resets_and_the_watch_raise_alerts() {
     golden("after-bios-flash", &a);
 }
 
+/// The inventory history of 2026-10-16 (#85, live audit LE-03): the BIOS flashed 5 days ago with both GPUs listed
+/// (the integrated 1002:13C0 at `gpu.0`, the discrete 1002:7550 at `gpu.1` with Resizable BAR on), then the
+/// integrated GPU turned off 2 days ago, so the discrete GPU moved to `gpu.0`. The change lines are the stored ones
+/// of that day.
+fn igpu_off_history() -> Vec<ChangeEvent> {
+    let c = |days, key: &str, old: Option<&str>, new: Option<&str>| ChangeEvent {
+        at: ts(days),
+        key: key.to_owned(),
+        old: old.map(str::to_owned),
+        new: new.map(str::to_owned),
+    };
+    vec![
+        c(5, "bios.date", Some("2025-02-14"), Some("2026-09-03")),
+        c(5, "bios.version", Some("1.A50"), Some("1.A93")),
+        c(5, "cpu.microcode", Some("0x0B404027"), Some("0x0B404032")),
+        c(2, "gpu.0.bar_max", Some("256 MiB"), Some("16 GiB")),
+        c(2, "gpu.0.device", Some("1002:13C0"), Some("1002:7550")),
+        c(2, "gpu.0.kind", Some("integrated"), Some("discrete")),
+        c(
+            2,
+            "gpu.0.name",
+            Some("AMD Radeon(TM) Graphics"),
+            Some("AMD Radeon RX 9070"),
+        ),
+        c(2, "gpu.0.resizable_bar", Some("off"), Some("on")),
+        c(2, "gpu.0.vram", Some("2021.8 MiB"), Some("16188.5 MiB")),
+        c(2, "gpu.1.bar_max", Some("16 GiB"), None),
+        c(2, "gpu.1.device", Some("1002:7550"), None),
+        c(2, "gpu.1.kind", Some("discrete"), None),
+        c(2, "gpu.1.name", Some("AMD Radeon RX 9070"), None),
+        c(2, "gpu.1.resizable_bar", Some("on"), None),
+        c(2, "gpu.1.vram", Some("16188.5 MiB"), None),
+        c(2, "gpu.count", Some("2"), Some("1")),
+    ]
+}
+
+/// LE-03 regression (#85, BC-04): the post-BIOS check compares the discrete GPU with itself across its move, so it
+/// raises no "Resizable BAR is off again", and D3 does not cite the move as a change of the BAR.
+#[test]
+fn after_the_integrated_gpu_is_turned_off_no_setting_reads_as_regressed() {
+    let a = run(
+        Some(&fixture("after-bios-igpu-off")),
+        &igpu_off_history(),
+        &this_machine_telemetry(),
+        &PlatformFacts::builtin(),
+    );
+    let post = a.item(RuleId::D1, Check::PostBios).expect("a BIOS change");
+    assert_eq!(post.state, State::Ok, "{:?}", post.actions);
+    assert!(
+        post.notes
+            .iter()
+            // LV-08: named by the earlier snapshot's name, as the window names it.
+            .any(
+                |n| n.starts_with("The graphics adapter AMD Radeon(TM) Graphics was listed before")
+            ),
+        "{:?}",
+        post.notes
+    );
+    assert_eq!(state(&a, RuleId::D3), State::Ok);
+    let d3 = a.item(RuleId::D3, Check::DayZero).expect("D3");
+    assert!(
+        !d3.evidence
+            .iter()
+            .any(|e| matches!(e.source, Source::Change { .. }))
+    );
+    golden("after-bios-igpu-off", &a);
+}
+
+/// PG-10: "Smart Access Memory" is AMD's name for Resizable BAR with an AMD processor and an AMD graphics card. An AMD
+/// processor with an NVIDIA card (edge-rebar-off) reads "Resizable BAR" in D3's title and summary and in D1's flash
+/// step that points to it, as does an AMD processor whose GPU has no device id; this machine (AMD and AMD) keeps it.
+#[test]
+fn smart_access_memory_is_named_only_with_an_amd_processor_and_an_amd_card() {
+    let texts = |a: &Advice| -> String {
+        a.items()
+            .iter()
+            .flat_map(|i| i.user_texts())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let d3_title = |a: &Advice| a.item(RuleId::D3, Check::DayZero).map(|i| i.title());
+    let nvidia = run(
+        Some(&fixture("edge-rebar-off")),
+        &[],
+        &Telemetry::default(),
+        &PlatformFacts::builtin(),
+    );
+    assert_eq!(d3_title(&nvidia), Some("Resizable BAR"));
+    assert_eq!(state(&nvidia, RuleId::D3), State::Advised);
+    assert!(
+        !texts(&nvidia).contains("Smart Access Memory"),
+        "{}",
+        texts(&nvidia)
+    );
+    assert!(
+        nvidia.item(RuleId::D1, Check::DayZero).is_some_and(|i| i
+            .actions
+            .iter()
+            .any(|s| s.contains("Re-Size BAR (see Resizable BAR)"))),
+        "{}",
+        texts(&nvidia)
+    );
+    let amd = run(
+        Some(&fixture("this-machine")),
+        &[],
+        &this_machine_telemetry(),
+        &PlatformFacts::builtin(),
+    );
+    assert_eq!(d3_title(&amd), Some("Smart Access Memory (Resizable BAR)"));
+    assert!(texts(&amd).contains("Re-Size BAR (see Smart Access Memory)"));
+    let unknown_card = cpu_items("cpu-ryzen-7-7700x");
+    assert_eq!(d3_title(&unknown_card), Some("Resizable BAR"));
+}
+
+/// N4-ANL-02 (review probe P3, BC-1504): the primary GPU is ranked among every GPU, discrete first, then by VRAM,
+/// whether or not it has a device id (the collector writes none when the card's PnP key or its VEN/DEV ids cannot be
+/// read). With an AMD processor, an AMD integrated GPU with its device id and a discrete card without one, the
+/// primary GPU is the discrete card, whose vendor is unknown: D3 and the texts that point to it read "Resizable
+/// BAR", not AMD's "Smart Access Memory" taken from the integrated GPU.
+#[test]
+fn a_discrete_card_without_a_device_id_stays_the_primary_gpu() {
+    use perfy_analyze::advice::rules::{Inv, primary_gpu_device};
+    let inventory = Snapshot::new(
+        ts(0),
+        items_of(
+            "cpu.vendor = AuthenticAMD
+             cpu.name = AMD Ryzen 9 9950X3D 16-Core Processor
+             gpu.count = 2
+             gpu.0.device = 1002:13C0
+             gpu.0.kind = integrated
+             gpu.0.vram = 2021.8 MiB
+             gpu.0.resizable_bar = off
+             gpu.0.bar_max = 256 MiB
+             gpu.1.kind = discrete
+             gpu.1.name = NVIDIA GeForce RTX 4090
+             gpu.1.vram = 24 GiB
+             gpu.1.resizable_bar = off
+             gpu.1.bar_max = 256 MiB",
+        ),
+    )
+    .expect("snapshot");
+    assert_eq!(primary_gpu_device(Inv(Some(&inventory))), None);
+    let a = run(
+        Some(&inventory),
+        &[],
+        &Telemetry::default(),
+        &PlatformFacts::builtin(),
+    );
+    let d3 = a.item(RuleId::D3, Check::DayZero).expect("D3");
+    assert_eq!((d3.title(), d3.state), ("Resizable BAR", State::Advised));
+    let texts = a
+        .items()
+        .iter()
+        .flat_map(|i| i.user_texts())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!texts.contains("Smart Access Memory"), "{texts}");
+    // The same discrete card with its device id: an NVIDIA primary GPU, still "Resizable BAR"; an AMD one is named.
+    let with_id = |device: &str| {
+        let mut items = inventory.items().to_vec();
+        items.push(Item::new("gpu.1.device", device).expect("valid item"));
+        Snapshot::new(ts(0), items).expect("snapshot")
+    };
+    let nvidia = with_id("10DE:2684");
+    assert_eq!(primary_gpu_device(Inv(Some(&nvidia))), Some("10DE:2684"));
+    let amd = with_id("1002:7550");
+    let a = run(
+        Some(&amd),
+        &[],
+        &Telemetry::default(),
+        &PlatformFacts::builtin(),
+    );
+    assert_eq!(
+        a.item(RuleId::D3, Check::DayZero).map(|i| i.title()),
+        Some("Smart Access Memory (Resizable BAR)")
+    );
+}
+
 // --- CPU families (cpu-support.md §7.2, §8.3) -------------------------------------------------------------
 
 /// The day-0 items of the CPU goldens: the CPU-family rules and the two whose titles follow the family (CS-C6).
@@ -872,10 +1071,12 @@ const POOL: &[(&str, &[&str])] = &[
     ),
     ("game_mode", &["on", "off"]),
     ("gpu.0.bar_max", &["256 MiB", "16 GiB"]),
+    ("gpu.0.device", &["1002:13C0", "1002:7550"]),
     ("gpu.0.kind", &["discrete", "integrated"]),
     ("gpu.0.resizable_bar", &["on", "off", "unknown"]),
     ("gpu.0.vram", &["2021.8 MiB", "16188.5 MiB", "8 GiB"]),
     ("gpu.1.bar_max", &["256 MiB", "16 GiB"]),
+    ("gpu.1.device", &["1002:7550", "10DE:2684"]),
     ("gpu.1.kind", &["discrete", "integrated"]),
     ("gpu.1.resizable_bar", &["on", "off", "unknown"]),
     ("gpu.1.vram", &["16 GiB", "512 MiB"]),
@@ -970,12 +1171,18 @@ const POOL: &[(&str, &[&str])] = &[
     ("x3d.service", &["running", "stopped"]),
 ];
 
+/// The keys of the random change events; the identity keys (#85) move devices between indices.
 const CHANGE_KEYS: &[&str] = &[
     "bios.version",
     "cpu.microcode",
     "gpu.0.resizable_bar",
+    "gpu.1.resizable_bar",
+    "gpu.0.device",
+    "gpu.1.device",
     "memory.0.configured_speed",
     "memory.1.part_number",
+    "memory.0.locator",
+    "memory.1.locator",
     "vbs.state",
     "game_mode",
     "power.plan",

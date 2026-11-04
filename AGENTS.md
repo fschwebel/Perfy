@@ -23,9 +23,10 @@ Status: v1 design, 2026-10-03 (from the planning phase)
   separate commit.
 - `.cargo/config.toml` sets the build target `x86_64-pc-windows-msvc` and the hardening flags (Control Flow Guard,
   `/CETCOMPAT`, `x86-64-v3`, `/guard:cf` for C/C++). Build output is therefore under `target\x86_64-pc-windows-msvc\`.
-- Per-commit gate (V1): `cargo xtask check`, 13 steps: the environment-variable pin check, fmt `--check`, clippy
+- Per-commit gate (V1): `cargo xtask check`, 14 steps: the environment-variable pin check, fmt `--check`, clippy
   `--workspace --all-targets --locked -D warnings`, `cargo nextest run --workspace --locked` (default profile, one
-  thread per logical CPU), `cargo test --doc --workspace`, the graph test, the manifest check, the PowerShell checks
+  thread per logical CPU), `cargo test --doc --workspace`, the graph test, the manifest check, the elevated-test name
+  check (DEC-169), the PowerShell checks
   (section 9), `cargo deny --frozen check`, `cargo vet --locked --frozen --cargo-arg=--filter-platform=x86_64-pc-windows-msvc` (cargo-vet
   does not apply `[build] target` itself), the dependency count, leakcheck and the licence scan. Details:
   [docs/dev/testing.md](docs/dev/testing.md#2-per-commit-gate-v1).
@@ -46,9 +47,11 @@ Status: v1 design, 2026-10-03 (from the planning phase)
   `xtask/src/envpins.rs` anywhere except `.cargo/config.toml`; the check fails if they are set elsewhere.
   Exception (D1, SG6D-F11): the release builds of `cargo xtask msi` and `cargo xtask hardening` append the computed
   `--remap-path-prefix` flags and `/PDBALTPATH` to the rustflags through `--config` (`xtask/src/remap.rs`).
-- `xtask` uses the standard library only. Commands: `check`, `graph`, `manifests`, `hardening` (`--list-imports`),
-  `icon` (`--check`), `leakcheck`, `licence`, `scrub`, `stage`. Planned: `screenshots` (M5), `compare-hwinfo` (M10), `msi` (M3b). Run
-  `cargo xtask help` for what exists.
+- `xtask` uses the standard library only. Commands: `bench-format`, `calibrate`, `changelog`, `check`,
+  `compare-hwinfo`, `facts`, `graph`, `hardening` (`--list-imports`), `icon` (`--check`), `leakcheck`
+  (`--artefacts`), `licence`, `manifests`, `msi`, `screenshots`, `scrub`, `snapshot` (the publication commit of
+  [docs/dev/publishing.md](docs/dev/publishing.md); it never pushes, the user does), `stage`, `tools`. Run
+  `cargo xtask help` for what each one does.
 
 ## 3. Tests
 
@@ -115,8 +118,10 @@ Details: [docs/dev/testing.md](docs/dev/testing.md). Summary:
 - Every elevated step uses the staged admin flow:
   1. Claude audits the scripts and the payload, builds the bundle with
      `cargo xtask stage <step> [--payload <file>=<sha256>]...` (an in-memory archive of the committed entry script,
-     `PerfyAdmin.psm1`, each payload file with the audited SHA-256 printed by `cargo xtask hardening`, and STAGE.txt
-     listing every member's SHA-256), and prints its SHA-256 in a bootstrap of at most 12 lines.
+     `PerfyAdmin.psm1`, each payload file with the audited SHA-256 printed by `cargo xtask hardening` (for a
+     `perfy_elevated_tests` payload also the record `hardening` wrote for that SHA-256 at the current commit from
+     clean inputs, DEC-169), and STAGE.txt listing every member's SHA-256), and prints its SHA-256 in a bootstrap of
+     at most 12 lines.
   2. The user pastes it into an elevated `pwsh -NoProfile` window.
   3. The bootstrap creates `C:\ProgramData\PerfyAdmin-<UTC>-<8 hex>` atomically with
      `O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;RC;;;<reader SID>)` (aborts if it exists or if the owner and DACL read

@@ -417,6 +417,28 @@ impl Drop for FrameTiming {
     }
 }
 
+#[cfg(test)]
+impl FrameTiming {
+    /// A capture without a target or a supervisor thread whose check passes every target (the provider's tests).
+    pub(crate) fn idle_for_tests() -> FrameTiming {
+        struct Pass;
+        impl TargetCheck for Pass {
+            fn check(&mut self, _: &Target) -> Result<(), CheckError> {
+                Ok(())
+            }
+        }
+        FrameTiming {
+            shared: Arc::new(Shared {
+                inner: Mutex::new(Inner::default()),
+                wake: Condvar::new(),
+                window_bytes: AtomicU64::new(0),
+                check: Mutex::new(Box::new(Pass)),
+            }),
+            thread: None,
+        }
+    }
+}
+
 /// A running child and its reader threads.
 struct Running {
     target: Target,

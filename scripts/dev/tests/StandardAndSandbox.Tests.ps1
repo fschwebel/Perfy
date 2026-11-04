@@ -55,6 +55,27 @@ try {
         Assert-That (($LASTEXITCODE -eq 0) -and $cases.Contains('T10-file-held-no-share-delete (user)') -and $cases.Contains('T13-purge-junction-in-data (admin)')) ('the Sandbox cases are listed in ' + $shell + ': ' + $cases)
         Assert-That (-not (Test-Path -LiteralPath (Join-Path $work 'sandbox-results'))) ('-WhatIf writes no Sandbox results in ' + $shell)
     }
+    # N4-PS-09: the re-created-source case creates the registered source folder and any missing folder above it, and
+    # its cleanup removes the topmost folder it created, so the machine is left as found. The function is taken from
+    # the script itself (its definition only; the script's cases do not run).
+    $tokens = $null
+    $errors = $null
+    $caseAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $dev 'msi-standard-user.ps1'), [ref]$tokens, [ref]$errors)
+    $definition = @($caseAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($n.Name -ceq 'Initialize-SourceFolder') }, $true))
+    Assert-That ($definition.Count -eq 1) 'msi-standard-user.ps1 defines Initialize-SourceFolder'
+    if ($definition.Count -eq 1) {
+        . ([scriptblock]::Create($definition[0].Extent.Text))
+        $kept = Join-Path $work 'kept'
+        $null = New-Item -ItemType Directory -Path $kept
+        $deep = Join-Path $kept 'PerfyAdmin-20261101T000000Z-0123abcd\bundle\payload\'
+        $top = Initialize-SourceFolder $deep
+        Assert-That (($top -ceq (Join-Path $kept 'PerfyAdmin-20261101T000000Z-0123abcd')) -and (Test-Path -LiteralPath $deep -PathType Container)) ('the source and its missing parents are created, and the topmost is returned: ' + $top)
+        Remove-Item -LiteralPath $top -Recurse -Force
+        Assert-That ((Test-Path -LiteralPath $kept) -and (@(Get-ChildItem -LiteralPath $kept -Force).Count -eq 0)) 'removing the returned folder leaves what was there before, and nothing else'
+        $null = New-Item -ItemType Directory -Path (Join-Path $kept 'bundle')
+        $leaf = Join-Path $kept 'bundle\payload'
+        Assert-That ((Initialize-SourceFolder $leaf) -ceq $leaf) 'with every parent there, only the source folder is created and returned'
+    }
 }
 finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 

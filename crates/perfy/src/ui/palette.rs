@@ -62,11 +62,11 @@ pub const LIGHT: [Color32; COUNT] = [
 ];
 
 /// The Timeline's workload colours on the dark theme (LC-17, user report 2026-10-15: the Workload lane drew every
-/// workload in one grey), by workload code 1 to 7 (analytics.md section 4: VR, Game, Build, AI, virtual machine,
-/// Media, Other): muted violet, teal, olive, sand, slate, mauve and sage, another family than the saturated resource
+/// workload in one grey), by workload code 1 to 8 (analytics.md section 4: VR, Game, Build, AI, virtual machine,
+/// Media, Other, Render): muted violet, teal, olive, sand, slate, mauve, sage and plum (DEC-172), another family than the saturated resource
 /// hues of the Limited by lane (CPU blue, GPU orange, memory green, disk purple, network vermillion), so that no
 /// colour means a workload in one lane and a resource in the next. "No workload" is the lane's own background.
-pub const WORKLOAD_DARK: [Color32; 7] = [
+pub const WORKLOAD_DARK: [Color32; 8] = [
     Color32::from_rgb(0x87, 0x7d, 0xae),
     Color32::from_rgb(0x4b, 0x8e, 0x93),
     Color32::from_rgb(0x94, 0x8d, 0x57),
@@ -74,11 +74,12 @@ pub const WORKLOAD_DARK: [Color32; 7] = [
     Color32::from_rgb(0x5d, 0x80, 0x99),
     Color32::from_rgb(0x9b, 0x6f, 0x86),
     Color32::from_rgb(0x94, 0xa6, 0x85),
+    Color32::from_rgb(0x80, 0x48, 0x98),
 ];
 
 /// The workload colours of the light theme: the same hues, darker for the white lane background; the mauve paler,
 /// to stay apart from the disk's purple and its second shade.
-pub const WORKLOAD_LIGHT: [Color32; 7] = [
+pub const WORKLOAD_LIGHT: [Color32; 8] = [
     Color32::from_rgb(0x60, 0x58, 0x89),
     Color32::from_rgb(0x2f, 0x74, 0x79),
     Color32::from_rgb(0x72, 0x6c, 0x38),
@@ -86,11 +87,13 @@ pub const WORKLOAD_LIGHT: [Color32; 7] = [
     Color32::from_rgb(0x3e, 0x62, 0x79),
     Color32::from_rgb(0x98, 0x7c, 0x8a),
     Color32::from_rgb(0x6b, 0x7c, 0x5d),
+    Color32::from_rgb(0x78, 0x30, 0x80),
 ];
 
 /// The names of the workload colours, for the text equivalent of the legend, in the order of [`WORKLOAD_DARK`].
-pub const WORKLOAD_COLOUR_NAMES: [&str; 7] =
-    ["violet", "teal", "olive", "sand", "slate", "mauve", "sage"];
+pub const WORKLOAD_COLOUR_NAMES: [&str; 8] = [
+    "violet", "teal", "olive", "sand", "slate", "mauve", "sage", "plum",
+];
 
 /// The least CIE 1976 colour difference between two workload colours, and between a workload colour and any shade
 /// of a resource family, in normal vision: the bands also carry their workload's name.
@@ -107,8 +110,9 @@ pub const MIN_TEXT_CONTRAST: f64 = 4.5;
 /// that no routine second reads as an error (LUI-31: "Other" was drawn close to the error red).
 pub const WORKLOAD_ERROR_GAP: f64 = 30.0;
 
-/// The workload codes that have a colour (analytics.md section 4: VR, Game, Build, AI, virtual machine, Media, Other).
-pub const COLOURED_WORKLOADS: [u8; 7] = [1, 2, 3, 4, 5, 6, 7];
+/// The workload codes that have a colour (analytics.md section 4: VR, Game, Build, AI, virtual machine, Media, Other,
+/// Render).
+pub const COLOURED_WORKLOADS: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
 /// The colour of a workload on the Timeline (LC-17), by its code ([`WORKLOAD_DARK`], [`WORKLOAD_LIGHT`]); `None` for
 /// an unknown code, which the Timeline draws neutral. The one table of workload colours: no other page colours
@@ -530,9 +534,10 @@ mod tests {
                 }
             }
             assert_eq!(workload(0, dark), None);
-            assert_eq!(workload(8, dark), None);
+            assert_eq!(workload(9, dark), None);
         }
         assert_eq!(workload_colour_name(3), "olive");
+        assert_eq!(workload_colour_name(8), "plum");
         assert_eq!(workload_colour_name(99), "grey");
     }
 

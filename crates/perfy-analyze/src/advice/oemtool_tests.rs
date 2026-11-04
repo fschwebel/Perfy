@@ -231,6 +231,55 @@ fn an_unreadable_version_is_present_but_not_compared() {
     );
 }
 
+/// A Dell as [`dell`], with `oemtool.error` = `error`.
+fn dell_with_error(dcu: &str, error: &str) -> Snapshot {
+    snap(&[
+        ("system.manufacturer", "Dell Inc."),
+        ("system.sku", "0A1F"),
+        ("bios.version", "1.20.0"),
+        ("bios.date", "2026-05-14"),
+        ("oemtool.dell.dcu", dcu),
+        ("oemtool.error", error),
+    ])
+}
+
+/// OEM-SR-01 (BC-2880): a low version found while another folder of the same tool was not read is partial
+/// evidence; D10 notes it and never advises "Update".
+#[test]
+fn a_low_version_with_a_folder_not_checked_gives_a_note_and_no_update() {
+    let i = d10_of(&dell_with_error(
+        "5.4.0.0",
+        "oemtool.dell.dcu: one path not checked, an earlier read still waiting",
+    ));
+    assert!(
+        i.state == State::Ok
+            && i.actions.is_empty()
+            && !i.summary.starts_with("Update")
+            && i.confidence == Some(ConfidenceClass::Medium)
+            && i.notes.iter().any(|n| n.contains(
+                "did not read every folder it may be installed in (one path not checked, an earlier read still \
+                 waiting)"
+            ))
+            && i.inventory_keys().any(|k| k == "oemtool.error"),
+        "{i:?}"
+    );
+}
+
+/// OEM-SR-01: an `oemtool.error` entry that names another tool leaves the comparison of this one as it is.
+#[test]
+fn an_error_naming_another_tool_does_not_hold_back_the_update() {
+    let i = d10_of(&dell_with_error(
+        "5.4.0.0",
+        "oemtool.dell.dcux: not checked, a timeout",
+    ));
+    assert!(
+        i.state == State::Advised
+            && i.summary
+                .starts_with("Update: Dell Command | Update 5.4.0.0"),
+        "{i:?}"
+    );
+}
+
 // --- HP ---------------------------------------------------------------------------------------------------
 
 fn hp(product: &str, hpsa: &str) -> Snapshot {

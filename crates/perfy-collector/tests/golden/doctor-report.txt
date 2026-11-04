@@ -8,7 +8,7 @@ Sources (native providers started here, not elevated)
 
 Store (perfy.db)
   schema: matches this build (read-only open)
-  file -, WAL -, 6 series
+  file -, WAL -, 10 series
   quick_check: ok
   efficiency: - B per raw sample, - per day, - after one year
 

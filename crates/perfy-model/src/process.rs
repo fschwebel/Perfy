@@ -69,8 +69,12 @@ pub struct ProcessRow {
     pub session: Option<u32>,
     /// In the process tree of an open `perfy run` (DEC-99 item 4): the process is the root that `perfy run`
     /// named in its start mark or one of its descendants (parent PID with a CreateTime not after the child's,
-    /// over the whole process snapshot). The classifier tags such a process BUILD. Stored.
+    /// over the whole process snapshot). The classifier tags such a process BUILD, or RENDER with [`ProcessRow::run_render`].
+    /// Stored.
     pub in_run: bool,
+    /// The run of [`ProcessRow::in_run`] was started with `perfy run --workload render` (DEC-172): the classifier
+    /// tags the process RENDER instead of BUILD. Only meaningful with `in_run`. Stored.
+    pub run_render: bool,
     /// GPU engine use over the tick; `None` without GPU data (PDH unavailable, the first sample after start or
     /// resume, or a process whose engine counters had no valid value yet). A process without any GPU engine
     /// instance used no GPU: zero, not `None`.
@@ -188,6 +192,7 @@ mod tests {
             gpu: None,
             session: None,
             in_run: false,
+            run_render: false,
         }
     }
 

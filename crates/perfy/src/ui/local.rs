@@ -2,8 +2,9 @@
 //! §1 and §3.8): starting the installed agent when the collector reports `NoAgentInSession`, the trust state of the
 //! AMD runtimes the agent loads (SG3a D1, DEC-101: the assessment `perfy-collector doctor` makes, without loading
 //! them and without the signer step, which the agent performs before it loads one), and whether the PawnIO device
-//! opens for this account (TM-59, DEC-105 item 2: an open that is refused, as `doctor` does); and the redacted report
-//! the Hardware support card writes to the Documents folder and shows in Explorer (HW-REPORT-BUTTON).
+//! opens for this account (TM-59, DEC-105 item 2: an open that is refused, as `doctor` does; a window whose account
+//! the device always admits, SYSTEM or an enabled Administrators group, does not open it, BC-2401); and the redacted
+//! report the Hardware support card writes to the Documents folder and shows in Explorer (HW-REPORT-BUTTON).
 //!
 //! The window uses [`SystemLocal`], whose checks run on a worker thread ([`Local::facts_job`], UIR-41); tests and
 //! screenshots inject [`FixedLocal`], so no test starts a program, reads System32, opens a device or writes a file.
@@ -65,12 +66,64 @@ pub enum RuntimeState {
     Refused(String),
 }
 
+/// The NVIDIA runtime `nvml.dll` as this window reads it (HR-5): its file version, without loading it and without
+/// a trust verdict (the agent's signer and version range check stays the one that decides, C-D4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NvmlState {
+    /// Not in System32 (no NVIDIA display driver, or an old non-DCH driver with it under NVSMI only).
+    Missing,
+    /// Its file version.
+    Read(String),
+    /// Not read: why (the link rule, the folder rights, or no version resource).
+    Refused(String),
+}
+
+/// What the PawnIO line of the local checks says (TM-59, DEC-105 item 2), as `perfy-collector doctor`'s line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PawnioCheck {
+    /// The device was opened as this window's account (read and write, closed at once, no I/O control).
+    /// `unclassified`: why the account's token could not be read, so the open may have been an administrator's.
+    Opened {
+        exposure: Exposure,
+        unclassified: Option<String>,
+    },
+    /// BC-2401: not opened, because the device's DACL (`D:P(A;;GA;;;SY)(A;;GA;;;BA)`) admits this account: SYSTEM,
+    /// or the Administrators group enabled (a window run as administrator). Its open would succeed whatever the
+    /// device's rights are, and read "open to this non-administrator account".
+    Privileged,
+}
+
+impl PawnioCheck {
+    /// The device opened as a classified account.
+    pub fn opened(exposure: Exposure) -> PawnioCheck {
+        PawnioCheck::Opened {
+            exposure,
+            unclassified: None,
+        }
+    }
+}
+
+/// The PawnIO line for an account that the shared rule classified (`account`: `Ok(privileged)`, or why the token
+/// could not be read; `perfy_win::token::process_is_privileged`): a privileged account does not run `open`; a token
+/// that could not be read keeps the open, and the line names the error (doctor's policy, SG5-F08).
+pub fn pawnio_check(account: Result<bool, String>, open: impl FnOnce() -> Exposure) -> PawnioCheck {
+    match account {
+        Ok(true) => PawnioCheck::Privileged,
+        Ok(false) => PawnioCheck::opened(open()),
+        Err(e) => PawnioCheck::Opened {
+            exposure: open(),
+            unclassified: Some(e),
+        },
+    }
+}
+
 /// The local facts the Sensors & coverage page shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalFacts {
     pub agent: AgentOffer,
     pub runtimes: Vec<(String, RuntimeState)>,
-    pub pawnio: Exposure,
+    pub nvml: NvmlState,
+    pub pawnio: PawnioCheck,
 }
 
 /// A check of the local facts that runs on a worker thread.
@@ -118,7 +171,11 @@ impl Local for SystemLocal {
         LocalFacts {
             agent: SystemLocal::agent_offer(),
             runtimes: amd_runtimes(),
-            pawnio: perfy_win::exposure::check(perfy_win::exposure::PAWNIO_DEVICE),
+            nvml: nvml_runtime(),
+            pawnio: pawnio_check(
+                perfy_win::token::process_is_privileged().map_err(|e| e.to_string()),
+                || perfy_win::exposure::check(perfy_win::exposure::PAWNIO_DEVICE),
+            ),
         }
     }
 
@@ -130,16 +187,18 @@ impl Local for SystemLocal {
         if let Some(why) = SystemLocal::agent_offer().refusal() {
             return Err(why);
         }
-        // The same command as the Run value, from the install folder, with no inherited standard handles. The
-        // agent checks its own token at start (not elevated, a configured reader) and exits otherwise.
-        std::process::Command::new(AGENT_EXE)
-            .args(AGENT_ARGS)
-            .current_dir(INSTALL_DIR)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map(|child| child.id())
+        // The same command as the Run value, from the install folder, and nothing inherited (BC-2610): through
+        // `std::process::Command` the agent got every inheritable handle of this window (a terminal's console, a
+        // redirected output file or pipe the window was started with) and kept it for the session. The agent
+        // checks its own token at start (not elevated, a configured reader) and exits otherwise.
+        let tail = AGENT_ARGS
+            .iter()
+            .map(|a| perfy_win::helper::quote(a))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+            .join(" ");
+        perfy_win::helper::start_program(AGENT_EXE, &tail, Some(INSTALL_DIR))
+            .map(|agent| agent.pid)
             .map_err(|e| e.to_string())
     }
 
@@ -159,20 +218,20 @@ impl Local for SystemLocal {
     }
 
     fn show_in_folder(&mut self, path: &str) -> Result<(), String> {
-        use std::os::windows::process::CommandExt;
-        // A Windows path holds no quote; Explorer takes `/select,"<path>"` as one argument.
+        // A Windows path holds no quote; Explorer takes `/select,"<path>"` as one argument. Nothing is inherited,
+        // as for the agent (BC-2610). Explorer is the one in the Windows folder that the system names, never in a
+        // folder that the `SystemRoot` variable names (BC-74, N4-PRIV-03).
         if path.contains('"') {
             return Err("the path holds a quote".to_owned());
         }
-        let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-        std::process::Command::new(format!("{}\\explorer.exe", windows.trim_end_matches('\\')))
-            .raw_arg(format!("/select,\"{path}\""))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map(drop)
-            .map_err(|e| e.to_string())
+        let windows = perfy_win::oscheck::system_root().map_err(|e| e.to_string())?;
+        perfy_win::helper::start_program(
+            &format!("{}\\explorer.exe", windows.trim_end_matches('\\')),
+            &format!("/select,\"{path}\""),
+            None,
+        )
+        .map(drop)
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -226,6 +285,41 @@ pub fn amd_runtimes() -> Vec<(String, RuntimeState)> {
         (name.to_owned(), state)
     })
     .collect()
+}
+
+/// The version of the runtime at `path`, without loading it: `Missing` when the file is absent; else the file is
+/// opened under the driver-store link rule and checked as the agent's loader checks it (`HeldFile::open_with`,
+/// `check_acl`: admin-only file and folders), read through the held handle, and its version resource parsed.
+pub fn runtime_version_at(path: &str) -> NvmlState {
+    use perfy_win::vendor::{HeldFile, Links};
+    if !std::path::Path::new(path).exists() {
+        return NvmlState::Missing;
+    }
+    let read = || -> Result<Vec<u8>, String> {
+        let mut file = HeldFile::open_with(path, Links::DriverStore).map_err(|r| r.to_string())?;
+        file.check_acl().map_err(|r| r.to_string())?;
+        file.read_all().map_err(|r| r.to_string())
+    };
+    match read() {
+        Ok(bytes) => version_of(&bytes),
+        Err(why) => NvmlState::Refused(why),
+    }
+}
+
+/// The state of a runtime's bytes: its file version, or refused without a version resource (pure).
+pub fn version_of(bytes: &[u8]) -> NvmlState {
+    match perfy_win::pe::file_version(bytes) {
+        Some(v) => NvmlState::Read(v.to_string()),
+        None => NvmlState::Refused("no version resource".to_owned()),
+    }
+}
+
+/// `nvml.dll` in System32 ([`runtime_version_at`]).
+pub fn nvml_runtime() -> NvmlState {
+    match perfy_win::vendor::system32() {
+        Ok(dir) => runtime_version_at(&format!("{dir}\\{}", perfy_model::nvml_runtime::NVML_DLL)),
+        Err(r) => NvmlState::Refused(r.to_string()),
+    }
 }
 
 /// Fixed facts, a recorded agent start and recorded report saves, for tests and screenshots: nothing is started or
@@ -289,7 +383,8 @@ impl Default for FixedLocal {
         FixedLocal::new(LocalFacts {
             agent: AgentOffer::NotInstalled,
             runtimes: Vec::new(),
-            pawnio: Exposure::Absent,
+            nvml: NvmlState::Missing,
+            pawnio: PawnioCheck::opened(Exposure::Absent),
         })
     }
 }
@@ -344,6 +439,10 @@ impl Local for FixedLocal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process_scan::{
+        crates_root, creation_kinds, helper_spawns, inheritance, linked_crate_findings,
+        linked_crates, production, read, rel, sources,
+    };
 
     /// The agent the UI starts is the one the installer registers in the HKLM Run value, with its arguments.
     #[test]
@@ -390,6 +489,44 @@ mod tests {
         assert_eq!(job(), fixed.facts);
     }
 
+    /// HR-5: a System32 runtime's version is read without loading it; a copy in a user-writable folder is refused
+    /// by the folder rights; a missing file is Missing; bytes without a version resource are refused.
+    #[test]
+    fn os_a_runtime_version_is_read_only_from_an_admin_only_folder() {
+        let system32 = perfy_win::vendor::system32().expect("System32");
+        let path = format!("{system32}\\vcruntime140.dll");
+        assert!(
+            matches!(runtime_version_at(&path), NvmlState::Read(ref v) if v.starts_with("14.")),
+            "{:?}",
+            runtime_version_at(&path)
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "perfy-test-{}-{}",
+            std::process::id(),
+            perfy_ipc::name::test_name()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let copy = dir.join("vcruntime140.dll");
+        std::fs::copy(&path, &copy).expect("copy");
+        let state = runtime_version_at(&copy.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(state, NvmlState::Refused(_)), "{state:?}");
+        assert_eq!(
+            runtime_version_at(&format!("{system32}\\perfy-no-such-runtime.dll")),
+            NvmlState::Missing
+        );
+        assert_eq!(
+            version_of(b"MZ not a PE image"),
+            NvmlState::Refused("no version resource".to_owned())
+        );
+        assert_eq!(perfy_gpu_nvidia_name(), "nvml.dll");
+    }
+
+    /// The window reads the name the agent's loader uses (recorded once in perfy_model, BC-72).
+    fn perfy_gpu_nvidia_name() -> &'static str {
+        perfy_model::nvml_runtime::NVML_DLL
+    }
+
     /// The tests run non-elevated (AGENTS.md §3): the installed agent is offered only when its file exists.
     #[test]
     fn os_the_offer_follows_the_installed_file_when_not_elevated() {
@@ -405,10 +542,181 @@ mod tests {
         );
     }
 
-    /// This machine's AMD runtimes pass their window, and PawnIO's device is closed to this account.
+    /// The window's rule on one source file (BC-2610), from the collector's scanner (`perfy-collector`
+    /// `tests/support/process_scan.rs`: production text, imports read, N4-PRIV-02): each process creation by its
+    /// rule and each name that makes a handle inheritable, then the `perfy_win::helper` spawn functions it names.
+    fn findings(src: &str) -> (Vec<String>, Vec<String>) {
+        let text = production(src);
+        let found = creation_kinds(&text, &[])
+            .into_iter()
+            .chain(inheritance(&text))
+            .map(str::to_owned)
+            .collect();
+        (found, helper_spawns(&text))
+    }
+
+    /// BC-2610: the window and the CLI create processes only through `perfy_win::helper::start_program`, which
+    /// inherits nothing (the agent and Explorer, this file), and through `std::process::Command` only in `perfy run`,
+    /// whose command gets the console by design, so the window and the CLI make no handle inheritable. The two starts
+    /// of this file used `std::process::Command`, which passed every inheritable handle of the window to the agent
+    /// for the session, until 2026-10-31. Scans every module under `src/` and the first-party crates the window
+    /// links but `perfy-win`; a name in a string fails loudly.
+    #[test]
+    fn the_window_starts_programs_without_inheritance() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        assert!(files.len() > 20, "{} source files", files.len());
+        let mut found = Vec::new();
+        let mut starts = Vec::new();
+        for path in &files {
+            let name = rel(&root, path);
+            let (creations, spawns) = findings(&read(path));
+            found.extend(creations.into_iter().map(|c| format!("{name}: {c}")));
+            starts.extend(spawns.into_iter().map(|s| format!("{name}: {s}")));
+        }
+        assert_eq!(
+            found,
+            ["cli/run.rs: process::Command", "cli/run.rs: Command::new("],
+            "process creation outside perfy run, or an inheritable handle"
+        );
+        assert_eq!(
+            starts,
+            ["ui/local.rs: start_program", "ui/local.rs: start_program"],
+            "the two starts"
+        );
+        let linked = linked_crates(&crates_root(), "perfy");
+        assert!(
+            linked.contains("perfy-ipc") && linked.contains("perfy-analyze"),
+            "{linked:?}"
+        );
+        assert_eq!(
+            linked_crate_findings("perfy"),
+            Vec::<String>::new(),
+            "process creation or an inheritable handle in a crate the window links"
+        );
+    }
+
+    /// N4-PRIV-02: the window's rule finds the forms the per-line scan missed: std's `Command` renamed in a list,
+    /// a helper spawn imported in a list, the helper module renamed alone or in a list, and a glob import; std's
+    /// `Command` and a helper spawn by their path were found before too.
+    #[test]
+    fn each_form_of_a_creation_is_found() {
+        let found = |src: &str| {
+            let (creations, spawns) = findings(src);
+            creations.len() + spawns.len()
+        };
+        for (form, src) in [
+            (
+                "std Command renamed in a list",
+                "use std::process::{Command as Cmd, Stdio};\nfn f() {\n    let _ = Cmd::new(\"x.exe\").spawn();\n}\n",
+            ),
+            (
+                "a helper spawn imported in a list",
+                "use perfy_win::helper::{Job, spawn_piped};\nfn f() {\n    let _ = spawn_piped(&exe, &args, &cwd, &env, &job, policy, sddl);\n}\n",
+            ),
+            (
+                "the helper module renamed",
+                "use perfy_win::helper as h;\nfn f() {\n    let _ = h::spawn_with_output(&exe, &args, &cwd, &env, &job, policy, sddl);\n}\n",
+            ),
+            (
+                "the helper module renamed in a list",
+                "use perfy_win::{helper as h, token};\nfn f() {\n    let _ = h::spawn_in(&exe, &args, &cwd, &env, None, policy);\n}\n",
+            ),
+            (
+                "the helper module glob-imported",
+                "use perfy_win::helper::*;\nfn f() {\n    let _ = spawn(&exe, &args, &cwd, &env, &job, policy);\n}\n",
+            ),
+            (
+                "std Command by its path",
+                "fn f() {\n    let _ = std::process::Command::new(\"x.exe\").spawn();\n}\n",
+            ),
+            (
+                "a helper spawn by its path",
+                "fn f() {\n    let _ = perfy_win::helper::spawn_piped(&exe, &args, &cwd, &env, &job, policy, sddl);\n}\n",
+            ),
+        ] {
+            assert!(found(src) > 0, "{form}");
+        }
+        assert_eq!(
+            findings("fn f() {\n    let _ = perfy_win::helper::quote(a);\n}\n"),
+            (Vec::new(), Vec::new())
+        );
+    }
+
+    /// BC-74 (N4-PRIV-03): the window and the CLI take the Windows folder from the system
+    /// (`perfy_win::oscheck::system_root`), never from the `SystemRoot` or `windir` variable. Until 2026-11-01 the
+    /// window started `<SystemRoot>\explorer.exe` for "Open the folder", and the Documents check compared the
+    /// folder with the variable. A string that names either variable (any case, `%windir%` too) in production code
+    /// fails; comment lines and test items are left out (BC-2402).
+    #[test]
+    fn the_window_takes_the_windows_folder_from_the_system() {
+        const NAMES: [&str; 4] = ["\"systemroot\"", "\"windir\"", "%systemroot%", "%windir%"];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        assert!(files.len() > 20, "{} source files", files.len());
+        let mut found = Vec::new();
+        for path in &files {
+            let rel = path
+                .strip_prefix(&root)
+                .expect("under src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read_to_string(path).expect("source file");
+            let production = crate::source_scan_tests::without_test_items(&text);
+            for (n, line) in production.lines().enumerate() {
+                let lower = line.to_ascii_lowercase();
+                if !lower.trim_start().starts_with("//") && NAMES.iter().any(|v| lower.contains(v))
+                {
+                    found.push(format!("{rel}:{}", n + 1));
+                }
+            }
+        }
+        assert_eq!(
+            found,
+            Vec::<String>::new(),
+            "the Windows folder from the environment"
+        );
+    }
+
+    /// BC-2401: an account that the device's DACL always admits (SYSTEM, an enabled Administrators group: an elevated
+    /// window) does not open the device, where its open read "open to this non-administrator account"; any other
+    /// account opens it once; a token that cannot be read opens it too, and the line keeps the error.
+    #[test]
+    fn a_privileged_window_does_not_open_the_device() {
+        let calls = std::cell::Cell::new(0);
+        let open = || {
+            calls.set(calls.get() + 1);
+            Exposure::Exposed
+        };
+        assert_eq!(pawnio_check(Ok(true), open), PawnioCheck::Privileged);
+        assert_eq!(calls.get(), 0, "a privileged account does not open it");
+        assert_eq!(
+            pawnio_check(Ok(false), open),
+            PawnioCheck::opened(Exposure::Exposed)
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            pawnio_check(
+                Err("OpenProcessToken failed: Win32 error 5".to_owned()),
+                open
+            ),
+            PawnioCheck::Opened {
+                exposure: Exposure::Exposed,
+                unclassified: Some("OpenProcessToken failed: Win32 error 5".to_owned()),
+            }
+        );
+        assert_eq!(calls.get(), 2, "an unclassified account opens it");
+    }
+
+    /// This machine's AMD runtimes pass their window, and PawnIO's device is closed to this account (the tests run
+    /// non-elevated, AGENTS.md §3, so the account is classified and not privileged).
     #[test]
     fn hw_the_local_facts_of_this_machine() {
         let facts = SystemLocal.facts();
+        // No NVIDIA display driver here (HR-5).
+        assert_eq!(facts.nvml, NvmlState::Missing);
         assert_eq!(facts.runtimes.len(), 2);
         for (name, state) in &facts.runtimes {
             assert!(
@@ -417,7 +725,13 @@ mod tests {
             );
         }
         assert!(
-            matches!(facts.pawnio, Exposure::NotExposed | Exposure::Absent),
+            matches!(
+                facts.pawnio,
+                PawnioCheck::Opened {
+                    exposure: Exposure::NotExposed | Exposure::Absent,
+                    unclassified: None
+                }
+            ),
             "{:?}",
             facts.pawnio
         );

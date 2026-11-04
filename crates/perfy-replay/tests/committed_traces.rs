@@ -2,6 +2,8 @@
 //! (docs/dev/testing.md §5): only `.ptrace` files and the README, at most 1 MB each, decodable, recorded,
 //! and one README row per file.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_replay::trace::{Origin, Trace};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

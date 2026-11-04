@@ -204,6 +204,11 @@ impl Topology {
         self.facts.group_label(0, ccd, self.vcache)
     }
 
+    /// [`Topology::label`] without the L3 size of a one-group V-Cache part ([`CpuFacts::short_group_label`]).
+    pub fn short_label(&self, ccd: u16) -> String {
+        self.facts.short_group_label(0, ccd, self.vcache)
+    }
+
     /// The kind of group `ccd` of package 0.
     pub fn kind(&self, ccd: u16) -> GroupKind {
         self.facts.kind(0, ccd)
@@ -395,7 +400,9 @@ impl CpuFacts {
     }
 
     /// The kind of group `ccd` of `package`: the fact when there is one (a `ccd` kind on an Intel part contradicts
-    /// the vendor and reads as unknown), else `ccd` on AMD or without a vendor and `cores` elsewhere.
+    /// the vendor and reads as unknown, and so do `p_cores` and `e_cluster` on any other vendor: an AMD part with
+    /// compact cores in two efficiency classes has no P-cores or E-cores to name, cpu-support.md §5.4 and §7.1,
+    /// BC-2752), else `ccd` on AMD or without a vendor and `cores` elsewhere.
     pub fn kind(&self, package: u16, ccd: u16) -> GroupKind {
         let fact = self
             .groups
@@ -405,8 +412,8 @@ impl CpuFacts {
             (Some("ccd"), Vendor::Intel) => GroupKind::Unknown,
             (Some("ccd"), _) => GroupKind::Ccd,
             (Some("cores"), _) => GroupKind::Cores,
-            (Some("p_cores"), _) => GroupKind::PCores,
-            (Some("e_cluster"), _) => GroupKind::ECluster,
+            (Some("p_cores"), Vendor::Intel) => GroupKind::PCores,
+            (Some("e_cluster"), Vendor::Intel) => GroupKind::ECluster,
             (Some(_), _) => GroupKind::Unknown,
             (None, Vendor::Amd | Vendor::Unknown) => GroupKind::Ccd,
             (None, Vendor::Intel | Vendor::Other) => GroupKind::Cores,
@@ -446,6 +453,22 @@ impl CpuFacts {
     /// The name of group `ccd` of `package` (cpu-support.md §5.3): "CCD 0", "P-cores", "E-cores 2", "All cores",
     /// "Core group 3"; with the V-Cache mark "CCD 0 (V-Cache)", "All cores (V-Cache, 96 MiB L3)".
     pub fn group_label(&self, package: u16, ccd: u16, relative: Option<u16>) -> String {
+        self.group_label_with(package, ccd, relative, true)
+    }
+
+    /// [`CpuFacts::group_label`] without the L3 size of a one-group V-Cache part, "All cores (V-Cache)": the narrow
+    /// form of Now's group table (PG-08, BC-305).
+    pub fn short_group_label(&self, package: u16, ccd: u16, relative: Option<u16>) -> String {
+        self.group_label_with(package, ccd, relative, false)
+    }
+
+    fn group_label_with(
+        &self,
+        package: u16,
+        ccd: u16,
+        relative: Option<u16>,
+        l3_size: bool,
+    ) -> String {
         let mark = self.is_vcache(package, ccd, relative);
         match self.kind(package, ccd) {
             GroupKind::Ccd => ccd_label(ccd, mark),
@@ -454,7 +477,8 @@ impl CpuFacts {
                     .groups
                     .get(&(package, ccd))
                     .and_then(|g| g.l3)
-                    .flatten();
+                    .flatten()
+                    .filter(|_| l3_size);
                 match l3 {
                     Some(bytes) => format!("All cores (V-Cache, {} MiB L3)", bytes >> 20),
                     None => "All cores (V-Cache)".to_owned(),
@@ -1198,6 +1222,53 @@ mod tests {
         assert_eq!(t.group_cores_label(&t.ccds[0]), "P-cores · cores 0–7");
     }
 
+    /// The keys of a Ryzen AI 9 HX 370 as Windows can report it: 4 Zen 5 cores (2 threads each) in the higher
+    /// efficiency class, 8 Zen 5c cores (2 threads each) in the lower one.
+    fn keys_hx370() -> Vec<String> {
+        let mut keys = Vec::new();
+        for core in 0..12u16 {
+            let group = if core < 4 { 0 } else { 1 };
+            keys.push(EntityKey::cpu_core(0, group, core).as_str().to_owned());
+            for t in 0..2u16 {
+                let key = EntityKey::cpu_logical(0, group, core, core * 2 + t);
+                keys.push(key.as_str().to_owned());
+            }
+        }
+        keys
+    }
+
+    /// BC-2752 (cpu-support.md §5.4, §7.1): an AMD part with compact cores in two efficiency classes gets the
+    /// collector's `p_cores` and `e_cluster` kinds, but has no P-cores or E-cores: its groups read "Core group N",
+    /// its cores "Core K" and its siblings "SMT"; they read "P-cores", "E-cores 1", "P-core 3" and "thread".
+    #[test]
+    fn an_amd_part_with_two_core_types_names_neutral_core_groups() {
+        let keys = keys_hx370();
+        let mut t = Topology::from_keys(keys.iter().map(String::as_str));
+        t.facts = group_facts("AuthenticAMD", &[("p_cores", 16), ("e_cluster", 8)]);
+        let labels: Vec<String> = (0..2).map(|g| t.label(g)).collect();
+        assert_eq!(labels, ["Core group 0", "Core group 1"]);
+        assert_eq!(t.core_name(0, 3), "Core 3");
+        assert_eq!(t.core_name(1, 7), "Core 7");
+        let cpu15 = t.find(15).expect("CPU 15");
+        assert_eq!(t.tooltip(&cpu15), "CPU 15 · Core group 1 · core 7 · SMT 1");
+        let all: Vec<String> = t
+            .logical()
+            .map(|l| t.tooltip(&l))
+            .chain((0..2).map(|g| t.label(g)))
+            .chain(t.ccds.iter().map(|c| t.group_cores_label(c)))
+            .collect();
+        assert!(
+            all.iter()
+                .all(|s| !s.contains("P-core") && !s.contains("E-core") && !s.contains("thread")),
+            "{all:?}"
+        );
+        // The same kinds on Intel keep Intel's names.
+        let mut intel = Topology::from_keys(keys.iter().map(String::as_str));
+        intel.facts = group_facts("GenuineIntel", &[("p_cores", 16), ("e_cluster", 8)]);
+        assert_eq!(intel.label(0), "P-cores");
+        assert_eq!(intel.label(1), "E-cores 1");
+    }
+
     /// One group: "All cores", no group level, the V-Cache fact in the name; Intel threads read "thread".
     #[test]
     fn one_group_reads_all_cores() {
@@ -1218,6 +1289,33 @@ mod tests {
         assert_eq!(t.tooltip(&cpu11), "CPU 11 · core 5 · thread 1");
         assert_eq!(t.core_name(0, 5), "Core 5");
         assert_eq!(t.group_cores_label(&t.ccds[0]), "All cores · cores 0–7");
+    }
+
+    /// PG-08: the short label of Now's narrow group table leaves out the L3 size of a one-group V-Cache part only.
+    #[test]
+    fn the_short_label_leaves_out_the_l3_size_only() {
+        let keys: Vec<String> = keys_13900k()
+            .into_iter()
+            .filter(|k| k.starts_with("cpu/pkg0/ccd0/"))
+            .collect();
+        let mut t = Topology::from_keys(keys.iter().map(String::as_str));
+        t.facts = group_facts("AuthenticAMD", &[("cores", 96)]);
+        let one = (t.label(0), t.short_label(0));
+        t.facts = group_facts("AuthenticAMD", &[("ccd", 96), ("ccd", 32)]);
+        let ccd = (t.label(0), t.short_label(0));
+        t.facts = group_facts("GenuineIntel", &[("p_cores", 36)]);
+        let intel = (t.label(0), t.short_label(0));
+        assert_eq!(
+            [one, ccd, intel],
+            [
+                (
+                    "All cores (V-Cache, 96 MiB L3)".to_owned(),
+                    "All cores (V-Cache)".to_owned()
+                ),
+                ("CCD 0 (V-Cache)".to_owned(), "CCD 0 (V-Cache)".to_owned()),
+                ("P-cores".to_owned(), "P-cores".to_owned()),
+            ]
+        );
     }
 
     /// A missing kind reads as `ccd` on AMD (or without a vendor) and as `cores` elsewhere; a `ccd` kind on an

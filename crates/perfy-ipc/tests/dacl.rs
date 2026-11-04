@@ -5,6 +5,8 @@
 //! The UI-pipe descriptor is built with the test's own SID as reader and as owner (a non-elevated process
 //! cannot make `NT SERVICE\Perfy` the owner); its DACL is the production one.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_ipc::name::test_name;
 use perfy_ipc::sddl::{PERFY_SERVICE, console_host, ui_pipe};
 use perfy_win::pipe::{CLIENT_ACCESS, LOCAL_PREFIX, Pipe, ServerOptions};

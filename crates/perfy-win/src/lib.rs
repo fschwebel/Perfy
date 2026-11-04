@@ -1,17 +1,18 @@
 //! Operating-system FFI for Perfy: safe wrappers over the Win32 and WDK APIs (PDH, NtQuerySystemInformation,
-//! energy meter, D3DKMT, storage IOCTLs, IP Helper, SMBIOS, security descriptors, Authenticode, verified
-//! vendor-DLL loading, named pipes, services, console control events, monitor work areas).
+//! energy meter, D3DKMT, storage IOCTLs, power state and battery queries, IP Helper, SMBIOS, security
+//! descriptors, Authenticode, verified vendor-DLL loading, named pipes, services, console control events,
+//! monitor work areas, time zones, the user's display language).
 //!
 //! Allowed dependencies: `windows-sys` (+ `windows-link`) only, no other Perfy crate.
 //! `unsafe` is allowed here; every unsafe block carries a `// SAFETY:` justification.
 
-// DEC-136: no panicking construct in shipped service code (AGENTS.md section 15); tests may use them.
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// The panic lints (unwrap_used, expect_used, panic) are denied in [workspace.lints] (DEC-136, LINT-2).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod account;
 pub mod accounting;
 pub mod affinity;
+pub mod battery;
 pub mod busmutex;
 pub mod bytes;
 pub mod clock;
@@ -33,6 +34,7 @@ pub mod gamestore;
 pub mod groups;
 pub mod helper;
 pub mod hid;
+pub mod locale;
 pub mod memory;
 pub mod msi;
 pub mod net;
@@ -66,6 +68,7 @@ pub mod svcreg;
 pub mod svcsetup;
 pub mod token;
 pub mod trust;
+pub mod tz;
 pub mod vendor;
 pub mod volume;
 pub mod window;

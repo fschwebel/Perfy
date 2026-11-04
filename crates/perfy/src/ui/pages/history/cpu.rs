@@ -312,7 +312,12 @@ impl CpuChart {
             }
         }
         if let (Some((l, _)), Some(t)) = (drawn.hovered, hover) {
-            let value = strip.value_at(&l, data, t).map_or_else(
+            // N4-UI-04: no value inside a gap of the logical processor's series, as "At cursor".
+            let gaps = self
+                .logical_id(l.lp)
+                .and_then(|id| data.envelopes.get(&id))
+                .map_or(&[][..], |e| e.gaps.as_slice());
+            let value = strip.value_at(&l, data, t, gaps).map_or_else(
                 || "no data".to_owned(),
                 |v| with_unit(&view.profile.number(f64::from(v), 0), "%"),
             );
@@ -657,15 +662,22 @@ impl Strip {
         highest.map_or(heat_strip::Cell::Missing, heat_strip::Cell::Load)
     }
 
-    /// The value of a logical processor at time `t`, in percent.
-    fn value_at(&self, l: &Logical, data: &HistoryData, t: Timestamp) -> Option<f32> {
+    /// The value of a logical processor at time `t`, in percent: its column's, or, when that column has none and `t`
+    /// is not inside one of `gaps` (the gaps of its series), the nearest column with a value within one sample period
+    /// (BC-2670, N4-UI-04, as `chart::column_at`).
+    fn value_at(&self, l: &Logical, data: &HistoryData, t: Timestamp, gaps: &[Gap]) -> Option<f32> {
         let span = i128::from(data.to.micros_since(data.from));
         if t < data.from || t >= data.to || span <= 0 {
             return None;
         }
         let col = i128::from(t.micros_since(data.from)) * i128::from(data.px) / span;
-        let v = *self.row(l.lp)?.get(usize::try_from(col).ok()?)?;
-        v.is_finite().then_some(v)
+        let col = usize::try_from(col).ok()?;
+        let row = self.row(l.lp)?;
+        let own = row.get(col).is_some_and(|v| v.is_finite());
+        if !own && gaps.iter().any(|g| g.from <= t && t < g.to) {
+            return None;
+        }
+        nearest_value(row, col)
     }
 
     /// "busiest: CPU 3, 92 % at 13:42:10": the highest cell and when; "no data" without any.
@@ -685,10 +697,158 @@ impl Strip {
     }
 }
 
+/// Most columns a value stands for on either side of it ([`nearest_value`]).
+const MAX_REACH: usize = 64;
+
+/// The value of `row` (one per column, NaN without a sample) at column `col`, or of the nearest column with a value
+/// within the row's sample period: the median distance between neighbouring columns with values, at most
+/// [`MAX_REACH`]; the earlier one on a tie. A row of one value is read at its own column only (BC-2670).
+fn nearest_value(row: &[f32], col: usize) -> Option<f32> {
+    let v = *row.get(col)?;
+    if v.is_finite() {
+        return Some(v);
+    }
+    let filled: Vec<usize> = row
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.is_finite())
+        .map(|(i, _)| i)
+        .collect();
+    let mut steps: Vec<usize> = filled
+        .windows(2)
+        .filter_map(|w| match w {
+            [a, b] => b.checked_sub(*a),
+            _ => None,
+        })
+        .collect();
+    if steps.is_empty() {
+        return None;
+    }
+    let middle = steps.len() / 2;
+    let (_, median, _) = steps.select_nth_unstable(middle);
+    let reach = (*median).clamp(1, MAX_REACH);
+    let after = filled.partition_point(|i| *i < col);
+    let before = after.checked_sub(1).and_then(|j| filled.get(j)).copied();
+    let after = filled.get(after).copied();
+    let near = match (before, after) {
+        (Some(b), Some(a)) if a.abs_diff(col) < col.abs_diff(b) => Some(a),
+        (Some(b), _) => Some(b),
+        (None, a) => a,
+    }
+    .filter(|i| i.abs_diff(col) <= reach)?;
+    row.get(near).copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use perfy_wire::ui::GapReason;
+
+    /// BC-2670 (LE-12): the heat strip's hover reads the nearest column with a value within the row's sample period,
+    /// as "At cursor" does, and "no data" farther from any value.
+    #[test]
+    fn the_hover_value_takes_the_nearest_column_within_the_sample_period() {
+        let mut row = vec![f32::NAN; 30];
+        for i in (0..12).step_by(3) {
+            row[i] = i as f32;
+        }
+        row[27] = 27.0;
+        assert_eq!(nearest_value(&row, 3), Some(3.0));
+        assert_eq!(nearest_value(&row, 4), Some(3.0));
+        assert_eq!(nearest_value(&row, 5), Some(6.0));
+        assert_eq!(
+            nearest_value(&row, 18),
+            None,
+            "farther than the period from any value"
+        );
+        assert_eq!(nearest_value(&row, 30), None, "outside the row");
+        assert_eq!(
+            nearest_value(&[f32::NAN, 5.0, f32::NAN], 0),
+            None,
+            "one value: its own column only"
+        );
+        assert_eq!(nearest_value(&[], 0), None);
+    }
+
+    /// Review probe P7's answer: 30 s at 90 columns, the sample of second k (load k %) at column 3k, without the tick
+    /// of 10 s, for which the store reports the gap [9 s, 11 s); its envelope and the strip of one logical processor.
+    fn missed_tick() -> (HistoryData, perfy_wire::ui::SeriesEnvelope, Strip) {
+        let s = |k: i64| Timestamp::from_micros(k * 1_000_000);
+        let data = HistoryData {
+            request: 1,
+            from: s(0),
+            to: s(30),
+            px: 90,
+            tier: Tier::Raw,
+            envelopes: std::collections::BTreeMap::new(),
+        };
+        let env = perfy_wire::ui::SeriesEnvelope {
+            id: SeriesId(1),
+            columns: (0..30u16)
+                .filter(|k| *k != 10)
+                .map(|k| {
+                    let v = f32::from(k) / 100.0;
+                    Column {
+                        index: k * 3,
+                        first: v,
+                        min: v,
+                        max: v,
+                        last: v,
+                    }
+                })
+                .collect(),
+            gaps: vec![Gap {
+                from: s(9),
+                to: s(11),
+                reason: GapReason::Unknown,
+            }],
+        };
+        let mut row = vec![f32::NAN; 90];
+        for c in &env.columns {
+            if let Some(cell) = row.get_mut(usize::from(c.index)) {
+                *cell = c.max * 100.0;
+            }
+        }
+        let strip = Strip {
+            rows: vec![(0, row)],
+            busiest: None,
+        };
+        (data, env, strip)
+    }
+
+    /// Logical processor 0 of the strip of [`missed_tick`].
+    const LP0: Logical = Logical {
+        package: 0,
+        ccd: 0,
+        core: 0,
+        lp: 0,
+        smt: 0,
+    };
+
+    /// N4-UI-04 (BC-2670): inside a gap the hover reads no value, as "At cursor" does; it read the sample at the gap's
+    /// edge: 9, 9 and 11 % at 9.5 s, 10.0 s and 10.6 s (review probe P7).
+    #[test]
+    fn the_hover_reads_no_value_inside_a_gap() {
+        let (data, env, strip) = missed_tick();
+        let at = |us: i64| strip.value_at(&LP0, &data, Timestamp::from_micros(us), &env.gaps);
+        assert_eq!(
+            [at(9_500_000), at(10_000_000), at(10_600_000)],
+            [None, None, None]
+        );
+    }
+
+    /// N4-UI-04 (BC-2670): the hover and "At cursor" (`chart::column_at`) read the same value at every column of an
+    /// answer with a gap.
+    #[test]
+    fn the_hover_reads_what_at_cursor_reads_at_every_column() {
+        let (data, env, strip) = missed_tick();
+        for column in 0..90i64 {
+            let t = Timestamp::from_micros(column * 1_000_000 / 3 + 1);
+            let hover = strip.value_at(&LP0, &data, t, &env.gaps);
+            let cursor = chart::column_at(&env, &data, t, None).map(|c| c.max * 100.0);
+            assert_eq!(hover, cursor, "column {column}");
+        }
+    }
 
     fn answer(px: u16) -> HistoryData {
         HistoryData {

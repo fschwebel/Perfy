@@ -68,7 +68,9 @@ pub const GPU_VERSION: u16 = 3;
 pub const FOREGROUND_VERSION: u16 = 4;
 /// The first version whose process rows carry the process's session (M8.19).
 pub const SESSION_VERSION: u16 = 5;
-/// The first version whose process rows say whether they are in a `perfy run` tree (DEC-99 item 4).
+/// The first version whose process rows say whether they are in a `perfy run` tree (DEC-99 item 4). Whether that
+/// run is a RENDER run (`ProcessRow::run_render`, DEC-172) is not recorded: traces are development recordings, and
+/// a recorded render run replays as BUILD.
 pub const RUN_VERSION: u16 = 6;
 /// The oldest version the reader accepts: version 1 traces (no processes record) stay readable.
 pub const OLDEST_VERSION: u16 = 1;
@@ -362,6 +364,8 @@ fn decode_row(r: &mut Reader<'_>, version: u16) -> Result<ProcessRow, DecodeErro
         } else {
             false
         },
+        // DEC-172: the RENDER run flag is not recorded (a trace replays a render run as BUILD).
+        run_render: false,
     })
 }
 

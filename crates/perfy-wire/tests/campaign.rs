@@ -6,6 +6,8 @@
 //! tier runs 100 000 cases per decoder; the `slow_` campaigns run 1 000 000 cases per decoder, multiplied
 //! by `PERFY_TEST_CASES_SCALE`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod fixtures;
 
 use perfy_testkit::check;

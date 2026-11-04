@@ -2,6 +2,8 @@
 //! directly and through the stored form (the collector's series and process rows, mapped back), and the
 //! Explain recompute of a second.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::ai::{self, GB, OLLAMA};

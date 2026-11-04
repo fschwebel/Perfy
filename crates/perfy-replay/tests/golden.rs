@@ -4,6 +4,8 @@
 //! written by M2a.R1; version 2: `trace-v2-*.hex`, M2a.40; version 3: `trace-v3-*.hex`, M8.12; version 4:
 //! `trace-v4-*.hex`, M8.13; version 5: `trace-v5-*.hex`, M8.19; version 6: `trace-v6-*.hex`, DEC-99 item 4).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod fixtures;
 
 use perfy_model::metrics;

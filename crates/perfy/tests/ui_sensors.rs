@@ -2,11 +2,13 @@
 //! themes: the agent card and its start offer (injected local facts: no test starts a program), the AMD runtime
 //! trust lines (DEC-101), the PawnIO exposure line, and the statuses of the vendor sources.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
 use egui_kittest::kittest::{NodeT, Queryable};
-use perfy::ui::local::{AgentOffer, FixedLocal, LocalFacts, RuntimeState};
+use perfy::ui::local::{AgentOffer, FixedLocal, LocalFacts, NvmlState, PawnioCheck, RuntimeState};
 use perfy::ui::source::DataSource;
 use perfy::ui::source::session::InlineFeed;
 use perfy_model::identity::SourceName;
@@ -28,7 +30,8 @@ fn facts(agent: AgentOffer) -> LocalFacts {
                 RuntimeState::Unaudited("32.0.31100.1000".to_owned()),
             ),
         ],
-        pawnio: Exposure::NotExposed,
+        nvml: NvmlState::Read("32.0.15.6094".to_owned()),
+        pawnio: PawnioCheck::opened(Exposure::NotExposed),
     }
 }
 
@@ -245,9 +248,11 @@ fn refused_missing_and_exposed_states_are_named() {
                 RuntimeState::Refused("version 31.0.1.1 is not allow-listed".to_owned()),
             ),
         ],
-        pawnio: Exposure::Exposed,
+        nvml: NvmlState::Refused("version resource \u{202e}cut\u{7}".to_owned()),
+        pawnio: PawnioCheck::opened(Exposure::Exposed),
     });
-    let h = sensors(trace_source(), DARK, local);
+    let mut h = sensors(trace_source(), DARK, local);
+    tall(&mut h);
     assert_eq!(
         value_of(&h, "amdadlx64.dll trust"),
         "not installed (no AMD display driver)"
@@ -257,6 +262,78 @@ fn refused_missing_and_exposed_states_are_named() {
         "refused (version 31.0.1.1 is not allow-listed): the agent's AMD sources stay off"
     );
     assert!(value_of(&h, "PawnIO device").starts_with("open to this non-administrator account"));
+    // HR-5: a refused nvml.dll in the error colour, its reason escaped.
+    let nvml = value_of(&h, "nvml.dll version");
+    assert!(nvml.starts_with("not read (version resource "), "{nvml}");
+    assert!(
+        !nvml.contains('\u{202e}') && !nvml.contains('\u{7}'),
+        "{nvml}"
+    );
+    assert_eq!(
+        text_colour(&h, "nvml.dll version"),
+        perfy::ui::widgets::error_colour_in(&visuals(&h))
+    );
+}
+
+/// HR-5: the NVIDIA runtime line reads the version, or "not installed" without the driver, in the text colour, in
+/// both themes.
+#[test]
+fn the_nvml_line_names_its_version_or_its_absence_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = sensors(
+            trace_source(),
+            look,
+            FixedLocal::new(facts(AgentOffer::Available)),
+        );
+        tall(&mut h);
+        assert_eq!(
+            value_of(&h, "nvml.dll version"),
+            "32.0.15.6094; the agent checks its signer and version before it loads it"
+        );
+        assert_eq!(
+            text_colour(&h, "nvml.dll version"),
+            visuals(&h).text_color()
+        );
+        let h = sensors(trace_source(), look, FixedLocal::default());
+        assert_eq!(
+            value_of(&h, "nvml.dll version"),
+            "not installed (no NVIDIA display driver)"
+        );
+    }
+}
+
+/// BC-2401: a window run as administrator (SYSTEM or an enabled Administrators group) does not open the PawnIO device,
+/// which always admits it: the line says "not checked" in the text colour, where it read "open to this
+/// non-administrator account" in the error colour. A window whose rights could not be read keeps the open's result
+/// and says so. In both themes.
+#[test]
+fn a_privileged_window_s_pawnio_line_is_not_checked_in_both_themes() {
+    use perfy::ui::pages::sensors::PAWNIO_NOT_CHECKED;
+    let with = |pawnio: PawnioCheck| {
+        FixedLocal::new(LocalFacts {
+            pawnio,
+            ..facts(AgentOffer::Elevated)
+        })
+    };
+    for look in [DARK, LIGHT] {
+        let mut h = sensors(trace_source(), look, with(PawnioCheck::Privileged));
+        tall(&mut h);
+        let line = value_of(&h, "PawnIO device");
+        assert_eq!(line, PAWNIO_NOT_CHECKED);
+        assert!(!line.contains("open to this"), "{line}");
+        assert_eq!(text_colour(&h, "PawnIO device"), visuals(&h).text_color());
+
+        let unclassified = PawnioCheck::Opened {
+            exposure: Exposure::NotExposed,
+            unclassified: Some("OpenProcessToken failed: Win32 error 5".to_owned()),
+        };
+        let h = sensors(trace_source(), look, with(unclassified));
+        assert_eq!(
+            value_of(&h, "PawnIO device"),
+            "closed to this account (only administrators can open it) (this window's rights could not be \
+             read: OpenProcessToken failed: Win32 error 5)"
+        );
+    }
 }
 
 #[test]
@@ -890,12 +967,25 @@ fn inventory_values_are_written_in_words_in_both_themes() {
     let inventory = perfy_wire::ui::InventorySnapshot {
         taken_at: last_tick(&trace()),
         items: vec![
+            // LAP-06: a laptop's battery, chassis, lid and Modern Standby facts.
+            item("battery.count", "1"),
+            item("battery.0.chemistry", "LiP"),
+            item("battery.0.design", "72.0 Wh"),
+            item("battery.0.kind", "system"),
+            item("battery.0.maker", "SMP"),
+            item("battery.0.name", "DELL 7FMXV9A"),
+            item("battery.0.units", "mWh"),
+            item("sleep.modern_standby", "yes"),
+            item("system.chassis", "all_in_one"),
+            item("system.lid", "no"),
+            item("disk.0.bus", "usb"),
             item("disk.0.class", "unknown"),
             item("disk.0.model", "SanDisk Ultra USB 3.0"),
             item("disk.0.volumes", "E:"),
             item("disk.1.class", "hdd"),
             item("disk.1.model", "WDC WD80EAZZ-00BKLB0"),
             item("disk.1.volumes", "D:"),
+            item("disk.2.bus", "nvme"),
             item("disk.2.class", "nvme"),
             item("disk.2.model", "WD_BLACK SN850X 4000GB"),
             item("disk.2.volumes", "C:"),
@@ -943,12 +1033,12 @@ fn inventory_values_are_written_in_words_in_both_themes() {
             // LB-13: by drive letter.
             (
                 "Disk 1",
-                "WD_BLACK SN850X 4000GB, NVMe SSD, volumes C:".to_owned(),
+                "WD_BLACK SN850X 4000GB, NVMe SSD, NVMe bus, volumes C:".to_owned(),
             ),
             ("Disk 2", "WDC WD80EAZZ-00BKLB0, HDD, volumes D:".to_owned()),
             (
                 "Disk 3",
-                "SanDisk Ultra USB 3.0, unknown medium, volumes E:".to_owned(),
+                "SanDisk Ultra USB 3.0, unknown medium, USB, volumes E:".to_owned(),
             ),
             (
                 "Display 1",
@@ -985,6 +1075,15 @@ fn inventory_values_are_written_in_words_in_both_themes() {
             ),
             // LA-24: the plan's GUID is in the hover text of its name.
             ("Power plan", "Balanced".to_owned()),
+            // LAP-06: capacities in mWh, the norm, are not said.
+            (
+                "Battery 1",
+                format!("DELL 7FMXV9A, SMP, system battery, LiP, design 72.0{nb}Wh"),
+            ),
+            ("Batteries", "1".to_owned()),
+            ("Chassis", "all-in-one".to_owned()),
+            ("Lid", "no".to_owned()),
+            ("Modern Standby", "yes".to_owned()),
             (
                 "WSL configuration",
                 "not read: the service has no user profile".to_owned(),
@@ -1081,9 +1180,93 @@ fn a_source_name_reported_by_two_providers_is_one_row_in_both_themes() {
         assert_eq!(value_of(&h, "pdh status"), "Degraded");
         assert_eq!(
             value_of(&h, "Sources summary"),
-            "1 of 5 sources Ok; 1 need the agent"
+            "1 of 5 sources Ok; 1 needs the agent"
         );
     }
+}
+
+/// The status of a desktop: no battery, no Wi-Fi adapter and no SATA drive (each `NotPresent`), next to a drive
+/// source that fails, a non-device source that reports `NotPresent` (PawnIO not installed) and [`status`]'s four.
+fn desktop_status() -> StatusReply {
+    let mut s = status(true);
+    let unavailable = |reason| SourceStatus::Unavailable {
+        reason,
+        detail: String::new(),
+    };
+    for (source, st) in [
+        ("battery", unavailable(ReasonCode::NotPresent)),
+        ("wlan", unavailable(ReasonCode::NotPresent)),
+        ("ata", unavailable(ReasonCode::NotPresent)),
+        (
+            "nvme",
+            SourceStatus::Degraded {
+                reason: ReasonCode::NotPresent,
+                detail: "one drive of two answers".to_owned(),
+            },
+        ),
+        ("presentmon", unavailable(ReasonCode::NotPresent)),
+    ] {
+        s.sources.push(SourceEntry {
+            source: SourceName::new(source).expect("name"),
+            status: st,
+        });
+    }
+    s
+}
+
+/// DEC-167 (#122): the summary counted a desktop's battery, Wi-Fi and SATA sources as not Ok. They are counted
+/// apart; a degraded drive source and a non-device `NotPresent` stay in the count. Both themes, wide and narrow:
+/// the summary wraps inside the window.
+#[test]
+fn sources_without_their_device_are_counted_apart_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        for width in [SIZE[0], perfy::ui::MIN_WINDOW_SIZE[0]] {
+            let mut h = sensors(
+                trace_source().with_status(desktop_status()),
+                look,
+                FixedLocal::new(facts(AgentOffer::Available)),
+            );
+            h.set_size(eframe::egui::vec2(width, 8000.0));
+            h.run();
+            assert_eq!(
+                value_of(&h, "Sources summary"),
+                "1 of 6 sources Ok; 3 have no device on this computer; 1 needs the agent",
+                "{width}"
+            );
+            let right = h
+                .get_by_role_and_label(eframe::egui::accesskit::Role::Unknown, "Sources summary")
+                .rect()
+                .right();
+            assert!(right <= width, "{width}: the summary ends at {right}");
+        }
+    }
+}
+
+/// DEC-167: one source without its device reads "has"; without any, the summary is as before.
+#[test]
+fn one_source_without_its_device_is_counted_in_the_singular() {
+    let mut s = status(false);
+    s.sources.push(SourceEntry {
+        source: SourceName::new("battery").expect("name"),
+        status: SourceStatus::Unavailable {
+            reason: ReasonCode::NotPresent,
+            detail: String::new(),
+        },
+    });
+    let h = sensors(trace_source().with_status(s), DARK, FixedLocal::default());
+    assert_eq!(
+        value_of(&h, "Sources summary"),
+        "1 of 4 sources Ok; 1 has no device on this computer; 1 needs the agent"
+    );
+    let h = sensors(
+        trace_source().with_status(status(false)),
+        LIGHT,
+        FixedLocal::default(),
+    );
+    assert_eq!(
+        value_of(&h, "Sources summary"),
+        "1 of 4 sources Ok; 1 needs the agent"
+    );
 }
 
 /// PA-23 (BC-321, BC-322): the health card in a user's words: the collector's CPU share with the precision a

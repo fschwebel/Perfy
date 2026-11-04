@@ -24,7 +24,9 @@
 //!
 //! With `--source replay:<trace>` ([`crate::replay`]) the providers, the lanes' clock and the store's clock come
 //! from the trace, the data directory must hold no data at or after the trace start, and the host stops once the
-//! trace is played ("replay finished"); a corrupt trace is an error after the frames before the bad record. With
+//! trace is played ("replay finished"); a corrupt trace is an error after the frames before the bad record. At
+//! maximum speed the writer thread runs its maintenance at start only (BC-2890, [`store_thread::Cadence::AtStart`]),
+//! so that the replay stores the same data however long it takes. With
 //! `--pipe` as well, the host keeps serving the pipe after the replay (the store and the live ring's backlog of
 //! the replayed frames) until it is stopped or `--duration-s` ends.
 //!
@@ -495,7 +497,12 @@ pub fn run_with(
     let note_clock = Arc::clone(&store_clock);
     // ADVICE-BG: inventory and settings changes ask the Advice worker for a new evaluation.
     let advice_trigger = ipc.as_ref().and_then(IpcServer::advice_trigger);
-    let store = store_thread::spawn(writer, store_clock)
+    // BC-2890: a replay at maximum speed runs the maintenance at start only (`store_thread::Cadence::AtStart`).
+    let cadence = match &replay {
+        Some(r) if r.at_max_speed() => store_thread::Cadence::AtStart,
+        _ => store_thread::Cadence::Every(layout.maintenance_every),
+    };
+    let store = store_thread::spawn(writer, store_clock, cadence)
         .map_err(|e| format!("cannot start the writer thread: {e}"))?;
     if let Some(ipc) = &ipc {
         ipc.set_store(crate::ipc::StoreLink {
@@ -909,8 +916,8 @@ pub fn run_with(
             log.warn(
                 "ipc",
                 &format!(
-                    "{left} pipe connection, query, Advice or inventory reading thread(s) still running {} ms after \
-                     the stop; not waited for",
+                    "{left} pipe connection, query, Advice, inventory reading or totals scan thread(s) still \
+                     running {} ms after the stop; not waited for",
                     layout.stop_wait.as_millis()
                 ),
             );
@@ -1218,6 +1225,73 @@ mod stop_tests;
 #[cfg(test)]
 #[path = "host_fault_tests.rs"]
 mod fault_tests;
+
+#[cfg(test)]
+mod replay_maintenance_tests {
+    use super::*;
+    use crate::analytics::tests::{T0, second, stored_labels, write_trace};
+    use perfy_model::time::Timestamp;
+    use perfy_store::view::StoreView;
+    use perfy_testkit::TestDir;
+
+    const DAY: i64 = 86_400;
+
+    /// BC-2890 (LOAD-TESTS): a replay at maximum speed runs the writer's maintenance at start only, whatever the
+    /// layout's wall-clock interval. Here the interval is 1 ms, as for a replay that outlasts the 60 s interval
+    /// under load: before the fix the passes sealed the blocks and ran the daily job as of the replay clock, ahead
+    /// of the label frames still queued, and the stored labels missed days. Every replayed second keeps its label.
+    #[test]
+    fn a_replay_at_maximum_speed_keeps_every_label_with_a_maintenance_interval_of_1_ms() {
+        let dir = TestDir::new("host-replay-maintenance");
+        let (days, seconds) = (4i64, 120i64);
+        let inputs: Vec<_> = (0..days)
+            .flat_map(|d| (0..seconds).map(move |t| second(d * DAY + 3600 + t, 0)))
+            .collect();
+        let trace = write_trace(&dir, &inputs);
+        let args = ConsoleArgs {
+            data_dir: dir.join("data"),
+            pipe: None,
+            broker_pipe: None,
+            source: crate::cli::Source::Replay(crate::cli::ReplayArgs {
+                trace,
+                speed: crate::cli::ReplaySpeed::Max,
+            }),
+            interval_s: 3600,
+            duration_s: None,
+            record: None,
+            capture: CaptureArgs::default(),
+            frame_target: None,
+        };
+        let layout = Layout {
+            maintenance_every: Duration::from_millis(1),
+            ..Layout::console()
+        };
+        let (_keep, commands) = mpsc::channel();
+        let mut out = Vec::new();
+        run_with(
+            &layout,
+            &args,
+            Vec::new(),
+            &|| false,
+            &commands,
+            &mut out,
+            &crate::logging::null(),
+        )
+        .unwrap_or_else(|e| panic!("replay: {e}\n{}", String::from_utf8_lossy(&out)));
+        let view = StoreView::open(&dir.join("data").join(datadir::DB_FILE)).expect("view");
+        let stored = stored_labels(
+            &view,
+            Timestamp::from_secs(T0),
+            Timestamp::from_secs(T0 + days * DAY),
+        );
+        assert_eq!(
+            stored.len(),
+            usize::try_from(days * seconds).unwrap_or(usize::MAX),
+            "one label per replayed second\n{}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+}
 
 #[cfg(test)]
 mod refusal_tests {

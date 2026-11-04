@@ -1,5 +1,7 @@
 //! End-to-end behaviour of `rm_probe` that needs no SDK and no elevation (SG1-F01, SG1-12).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::path::PathBuf;
 use std::process::Command;
 

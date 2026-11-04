@@ -230,6 +230,8 @@ struct TestHost<'a> {
     paced: usize,
     /// Called at every pacing call with the store's writer and the call's number (from 1).
     hook: Option<PaceHook<'a>>,
+    /// The progress reported in the block, in call order.
+    progress: Vec<u64>,
 }
 
 impl<'a> TestHost<'a> {
@@ -239,6 +241,7 @@ impl<'a> TestHost<'a> {
             stop_after: None,
             paced: 0,
             hook: None,
+            progress: Vec::new(),
         }
     }
 }
@@ -257,6 +260,57 @@ impl Host for TestHost<'_> {
             .register_series(desc, LABEL_GROUP.id, Timestamp::from_secs(T0))
             .map_err(|e| e.to_string())
     }
+
+    fn progress(&mut self, ticks: u64) {
+        self.progress.push(ticks);
+    }
+}
+
+/// RELABEL-PROGRESS (DEC-170): the plan reports how far its replay has passed through the block at each pacing
+/// check: nothing during the warm-up, then never backwards, never beyond the block's ticks, and most of them by
+/// the end of the plan.
+#[test]
+fn the_plan_reports_its_progress_through_the_block() {
+    let inputs = f10d(4 * 3600 - 1500);
+    let h = live("relabel-progress-live", &inputs, false);
+    let dir = TestDir::new("relabel-progress");
+    let db = copy(&h.dir.join("perfy.db"), &dir);
+    age(&db);
+    let view = sealed(&db).expect("view");
+    let labels = view.label_series().expect("labels").expect("some");
+    let block = *view
+        .pending_relabel(&labels, NOW)
+        .expect("pending")
+        .first()
+        .expect("a pending block");
+    drop(view);
+    let mut w = writer(&db);
+    let mut host = TestHost::new(&mut w);
+    let planned = plan_block(
+        &db,
+        block.start,
+        NOW,
+        &ClassifierConfig::default(),
+        &mut host,
+    )
+    .expect("plan");
+    assert!(matches!(planned, Planned::Rewrite(..)), "{planned:?}");
+    let seen = host.progress;
+    assert_eq!(
+        (
+            seen.first().copied(),
+            seen.windows(2).all(|w| w[0] <= w[1]),
+            seen.iter().all(|t| *t <= block.tick_count),
+            seen.last()
+                .copied()
+                .is_some_and(|t| t > block.tick_count / 2),
+        ),
+        (Some(0), true, true, true),
+        "{} reports, the last {:?} of {} ticks",
+        seen.len(),
+        seen.last(),
+        block.tick_count
+    );
 }
 
 pub(crate) fn pending_starts(path: &Path) -> Vec<Timestamp> {
@@ -294,6 +348,7 @@ fn relabel_all(path: &Path) -> PlanStats {
         total.relabelled += s.relabelled;
         total.kept += s.kept;
         total.replayed += s.replayed;
+        total.unlabelled += s.unlabelled;
     }
     total
 }
@@ -997,4 +1052,173 @@ fn a_run_of_relabelled_seconds_ends_at_a_gap_between_ticks() {
     assert_eq!(pending_starts(&db), [at(0)]);
     relabel_one(&db, at(0));
     assert_eq!(in_gap(&db), before, "the rows of the gap stay");
+}
+
+// LV-SR-04, LV-SR-10, LV-SR-01: the relabel of seconds that lose their label, and of an idle PC without busy time.
+
+/// Ages every label block to version OLD; the ticks in `idle0` (stored without a label by this build) get the
+/// label version OLD stored before LV-03: IDLE with confidence 0.
+fn age_with_idle0(path: &Path, idle0: &[Timestamp]) {
+    let mut w = writer(path);
+    let view = sealed(path).expect("view");
+    let labels = view.label_series().expect("labels").expect("some");
+    let entries = view.series().expect("catalogue");
+    let metric = |id: SeriesId| {
+        entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.metric.clone())
+            .unwrap_or_default()
+    };
+    let starts: Vec<Timestamp> = view
+        .pending_relabel(&labels, u32::MAX)
+        .expect("blocks")
+        .iter()
+        .map(|b| b.start)
+        .collect();
+    drop(view);
+    for start in starts {
+        let view = sealed(path).expect("view");
+        let block = view
+            .label_block(&labels, start)
+            .expect("read")
+            .expect("block");
+        let n = block.ticks.len();
+        let decoded = |id: SeriesId| -> Vec<ChunkSample> {
+            match view.label_chunk(id, start).expect("chunk") {
+                Some(b) => perfy_store::chunk::decode_chunk(&b).expect("decode"),
+                None => vec![UNSET; n],
+            }
+        };
+        let mask: Vec<bool> = vec![true; n];
+        let mut rewrite = Rewrite::new(labels.group, start, block.ticks_blob.clone(), u32::MAX);
+        for (id, res) in &labels.series {
+            let value = |v: f64| store::stored_sample(*res, Some(v));
+            let m = metric(*id);
+            let aged: Vec<ChunkSample> = decoded(*id)
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let stalled = idle0.contains(&block.ticks[i]);
+                    match m.as_str() {
+                        "label.version" if s.value.is_some() || stalled => value(f64::from(OLD)),
+                        "label.state" if stalled => value(f64::from(State::Idle.code())),
+                        "label.confidence" if stalled => value(0.0),
+                        _ => s,
+                    }
+                })
+                .collect();
+            let old = view.label_chunk(*id, start).expect("chunk");
+            if let Patch::Replace(chunk, span) =
+                store::patch_chunk(*id, old.as_deref(), &mask, aged).expect("patch")
+            {
+                let span = span.map(|(a, b)| (block.ticks[a], block.ticks[b]));
+                rewrite.chunks.push((*id, chunk, span));
+            }
+        }
+        drop(view);
+        rewrite.replace_rows_in = store::runs_of(&block.ticks, &mask, LABEL_GROUP.period_us);
+        assert!(matches!(
+            w.relabel_block(&rewrite).expect("age"),
+            Applied::Done { .. }
+        ));
+    }
+}
+
+/// LV-SR-04, LV-SR-10: seconds stored as IDLE at confidence 0 by an older version become unlabelled at the relabel,
+/// the block is done, the store equals the live one, and the plan counts them.
+#[test]
+fn older_idle0_seconds_become_unlabelled_and_the_block_is_done() {
+    let inputs: Vec<SecondInput> = traces::build_with_stall()
+        .into_iter()
+        .map(|mut i| {
+            i.t = at(1000 + i.t.micros() / SECOND_US);
+            i
+        })
+        .collect();
+    let stall: Vec<Timestamp> = (60..63).map(|s| at(1000 + s)).collect();
+    let h = live("lv-stall-live", &inputs, false);
+    let live_db = h.dir.join("perfy.db");
+    let (from, to) = span(&inputs);
+    let reference = labels(&live_db, from, to);
+    let dir = TestDir::new("lv-stall-aged");
+    let db = copy(&live_db, &dir);
+    age_with_idle0(&db, &stall);
+    let aged = labels(&db, from, to);
+    for t in &stall {
+        let l = aged.iter().find(|l| l.t == *t).expect("aged idle0 second");
+        assert_eq!(l.state, Some(State::Idle));
+        assert_eq!(l.version, Some(OLD));
+    }
+    let line = |db: &Path| inputs_line(&StoreView::open(db).expect("view"), at(0), at(DAY_S), 30);
+    let pending = pending_starts(&db);
+    assert!(!pending.is_empty());
+    let stats = relabel_all(&db);
+    assert_eq!(
+        stats.unlabelled, 3,
+        "the stalled seconds lose their label: {stats:?}"
+    );
+    assert!(stats.relabelled >= stats.unlabelled);
+    let pending_after = pending_starts(&db);
+    let after = labels(&db, from, to);
+    for t in &stall {
+        assert!(
+            after.iter().all(|l| l.t != *t),
+            "stall second {t:?} still labelled"
+        );
+    }
+    assert_eq!(
+        after, reference,
+        "the relabelled store equals the live store"
+    );
+    assert!(
+        pending_after.is_empty(),
+        "no block pending after the relabel"
+    );
+    assert_eq!(line(&db), None, "no older second left");
+    let again = relabel_all(&db);
+    assert_eq!(again, PlanStats::default(), "a second pass finds nothing");
+}
+
+/// LV-SR-01: an idle desktop without CPU busy time. Online every second has its process section; the store keeps the
+/// IDLE seconds' process rows on the 10 s grid only, so the recompute and the relabel see 9 of 10 seconds without busy
+/// time and without a process section. Every second keeps its IDLE label online, in the recompute and after a
+/// relabel (before the fix: 30 of 300).
+#[test]
+fn an_idle_pc_without_busy_time_keeps_its_labels_online_and_after_a_relabel() {
+    let inputs: Vec<SecondInput> = traces::f1()
+        .into_iter()
+        .enumerate()
+        .map(|(n, mut i)| {
+            i.t = at(1000 + n as i64);
+            i.cpu.busy = None;
+            i.cpu.busy_core = None;
+            i
+        })
+        .collect();
+    let n = inputs.len();
+    let h = live("lv-nobusy-live", &inputs, false);
+    let live_db = h.dir.join("perfy.db");
+    let (from, to) = span(&inputs);
+    let reference = labels(&live_db, from, to);
+    assert_eq!(reference.len(), n, "every second labelled online");
+    assert!(reference.iter().all(|l| l.state == Some(State::Idle)));
+    let recomputed = {
+        let view = StoreView::open(&live_db).expect("view");
+        let data = crate::recompute::read(&view, from, to).expect("read");
+        data.labels()
+            .iter()
+            .filter(|(l, _)| l.is_labelled())
+            .count()
+    };
+    assert_eq!(
+        recomputed, n,
+        "the recompute of the stored data labels every second"
+    );
+    let dir = TestDir::new("lv-nobusy-aged");
+    let db = copy(&live_db, &dir);
+    age(&db);
+    let stats = relabel_all(&db);
+    assert_eq!(stats.unlabelled, 0, "{stats:?}");
+    assert_eq!(labels(&db, from, to), reference);
 }

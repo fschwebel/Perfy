@@ -11,12 +11,20 @@
 //! child-process policy refuse, and the helper would fail to start).
 //!
 //! Piped helpers (ipc.md section 9, M4b): two anonymous pipes with an explicit security descriptor, one for
-//! the helper's records (helper to parent) and one for the parent's commands (parent to helper). Only the
-//! helper's two ends are inheritable and they are the only entries of the handle list; their values are
-//! added to the helper's environment ([`RECORDS_VARIABLE`], [`COMMANDS_VARIABLE`]; the block is built from
-//! scratch by the parent), and the helper takes them with [`ChildChannel::from_environment`], which accepts
-//! only inheritable pipe handles. The parent closes its copies of the
-//! helper's ends right after creation, so its reads end when the helper exits.
+//! the helper's records (helper to parent) and one for the parent's commands (parent to helper). Both pipes are
+//! created non-inheritable and only the helper's two ends then get the inherit flag, so the parent's ends are never
+//! inheritable ([`inheritable_pipe`], BC-2610); the helper's ends are the only entries of the handle list; their
+//! values are added to the helper's environment ([`RECORDS_VARIABLE`], [`COMMANDS_VARIABLE`]; the block is built
+//! from scratch by the parent), and the helper takes them with [`ChildChannel::from_environment`], which accepts
+//! only inheritable pipe handles. The parent closes its copies of the helper's ends right after creation, so its
+//! reads end when the helper exits, as long as no other process inherited a copy: the broker and the collector,
+//! which create these pipes, create no process with inheritable handles (their scans, BC-2610). Every failure
+//! closes every end created.
+//!
+//! Programs of the user ([`start_program`]: the window's starts of the agent and of Explorer) are created by the
+//! same `CreateProcessW` without the helper's confinement and inherit nothing (BC-2610). Every creation names its
+//! working folder: a helper's is its caller's argument, a program's is the Windows folder or the program's own
+//! folder, never this process's (BC-2710).
 
 #![deny(
     clippy::indexing_slicing,
@@ -401,21 +409,121 @@ pub fn spawn_in(
     job: Option<&Job>,
     policy: [u64; 2],
 ) -> Result<Helper> {
-    spawn_inner(exe, args, cwd, env, job, policy, &[], None)
+    let confine = Confinement::Helper { env, policy };
+    spawn_inner(exe, &command_line(exe, args)?, cwd, confine, job, &[], None)
 }
 
-/// The creation shared by [`spawn_in`], [`spawn_piped`] and [`spawn_with_output`]: `inherit` lists the only
-/// handles the process inherits (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`; each must be inheritable); empty, nothing
-/// is inherited. `std` (input, output, error) sets the standard handles (`STARTF_USESTDHANDLES`); each non-null
-/// one must be in `inherit`.
-#[allow(clippy::too_many_arguments)]
+/// Starts `exe` (an absolute path on a local drive, also passed as `lpApplicationName`, so no search happens) as a
+/// program of the user rather than a helper: `tail` is the rest of its command line, each element already quoted by the caller
+/// ([`quote`], or a form of the program's own such as Explorer's `/select,"<path>"`). The program gets this
+/// process's environment, no job of ours, no mitigation or child-process policy, no standard handles and no console
+/// (`DETACHED_PROCESS`), and it inherits nothing: `bInheritHandles` is FALSE (BC-2610). `std::process::Command`
+/// always passes TRUE, so every handle that is inheritable meanwhile would reach the program: one this process
+/// inherited keeps its inherit flag (a terminal's console, a redirected output file or pipe), and a helper's pipe
+/// end is inheritable until that helper's creation returns. The window starts the agent and Explorer this way.
+///
+/// The working folder is the Windows folder (`GetSystemWindowsDirectoryW`) with `cwd` `None`, or the folder that
+/// holds `exe` when `cwd` names that one; any other folder is refused before anything starts ([`program_folder`]).
+/// The program never gets this process's working folder, which a terminal sets: from an elevated terminal opened in
+/// a folder that standard users can write, an elevated program would search that folder for a DLL the loader does
+/// not find in the program's own folder or the system folders (N4-DSR-C-01, BC-2710). Both folders allowed add no
+/// folder to that search: the loader reads the program's folder, System32 and the Windows folder before the
+/// working folder.
+pub fn start_program(exe: &str, tail: &str, cwd: Option<&str>) -> Result<Helper> {
+    // An absolute path on a local drive: never relative, a device path, a share or a network drive (BC-74: no SMB
+    // connection).
+    crate::netpath::check(exe).map_err(|_| Error::Unsupported {
+        api: "CreateProcessW",
+        what: "a program path that is not an absolute path on a local drive",
+    })?;
+    if tail.chars().any(char::is_control) {
+        return Err(Error::Unsupported {
+            api: "CreateProcessW",
+            what: "a control character in the command line",
+        });
+    }
+    let program = quote(exe)?;
+    let line = if tail.is_empty() {
+        program
+    } else {
+        format!("{program} {tail}")
+    };
+    let folder = program_folder(exe, cwd, crate::oscheck::system_root)?;
+    spawn_inner(exe, &line, &folder, Confinement::Program, None, &[], None)
+}
+
+/// The working folder of a program that [`start_program`] creates: with `cwd` `None`, the Windows folder that
+/// `windows` returns (its error stops the start); with `Some`, the folder that holds `exe` (the text of `exe` before
+/// its last separator, a drive root with its separator), which `cwd` must name: the same text but for ASCII case and
+/// one trailing separator, itself an absolute path (`C:` alone is the current folder of drive C). Pure but for
+/// `windows`.
+fn program_folder(
+    exe: &str,
+    cwd: Option<&str>,
+    windows: impl FnOnce() -> Result<String>,
+) -> Result<String> {
+    let Some(dir) = cwd else {
+        return windows();
+    };
+    let refused = Error::Unsupported {
+        api: "CreateProcessW",
+        what: "a working folder other than the Windows folder or the program's own folder",
+    };
+    let Some(cut) = exe.rfind(['\\', '/']) else {
+        return Err(refused);
+    };
+    let own = exe.get(..cut).unwrap_or_default();
+    let own = if own.ends_with(':') {
+        exe.get(..=cut).unwrap_or_default()
+    } else {
+        own
+    };
+    let trim = |s: &'_ str| -> String {
+        s.strip_suffix(['\\', '/'])
+            .unwrap_or(s)
+            .to_ascii_lowercase()
+    };
+    if crate::netpath::classify(dir).is_err() || dir.trim() != dir || trim(dir) != trim(own) {
+        return Err(refused);
+    }
+    Ok(own.to_owned())
+}
+
+/// The command line of `exe` and `args`, each element quoted ([`quote`]).
+fn command_line(exe: &str, args: &[&str]) -> Result<String> {
+    let mut line = quote(exe)?;
+    for a in args {
+        line.push(' ');
+        line.push_str(&quote(a)?);
+    }
+    Ok(line)
+}
+
+/// What a creation applies besides its command line, folder, job, handle list and standard handles.
+#[derive(Clone, Copy)]
+enum Confinement<'a> {
+    /// A helper ([`spawn_in`], [`spawn_piped`], [`spawn_with_output`]): exactly the environment `env`, and the
+    /// mitigation `policy` words and the restricted child-process policy applied at creation.
+    Helper {
+        env: &'a [(&'a str, &'a str)],
+        policy: [u64; 2],
+    },
+    /// A program of the user ([`start_program`]): this process's environment, no mitigation or child-process
+    /// policy.
+    Program,
+}
+
+/// The creation shared by [`spawn_in`], [`spawn_piped`], [`spawn_with_output`] and [`start_program`], the one
+/// `CreateProcessW` of Perfy's code: `line` is the whole command line and `cwd` the working folder, always named
+/// (no creation runs in this process's working folder, BC-2710). `inherit` lists the only handles the process inherits (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`; each
+/// must be inheritable); empty, nothing is inherited (`bInheritHandles` FALSE, BC-2610). `std` (input, output,
+/// error) sets the standard handles (`STARTF_USESTDHANDLES`); each non-null one must be in `inherit`.
 fn spawn_inner(
     exe: &str,
-    args: &[&str],
+    line: &str,
     cwd: &str,
-    env: &[(&str, &str)],
+    confine: Confinement<'_>,
     job: Option<&Job>,
-    policy: [u64; 2],
     inherit: &[HANDLE],
     std: Option<[HANDLE; 3]>,
 ) -> Result<Helper> {
@@ -427,15 +535,13 @@ fn spawn_inner(
             what: "a standard handle outside the handle list",
         });
     }
-    let mut line = quote(exe)?;
-    for a in args {
-        line.push(' ');
-        line.push_str(&quote(a)?);
-    }
-    let mut line_w = wide_z(&line);
+    let mut line_w = wide_z(line);
     let exe_w = wide_z(exe);
     let cwd_w = wide_z(cwd);
-    let env_w = environment_block(env);
+    let (env_w, policy) = match confine {
+        Confinement::Helper { env, policy } => (Some(environment_block(env)), Some(policy)),
+        Confinement::Program => (None, None),
+    };
 
     let mut size = 0usize;
     // SAFETY: a null list with a size pointer asks for the required size (the call fails by design).
@@ -452,27 +558,25 @@ fn spawn_inner(
     }
     let jobs = job.map(|j| [j.0.as_raw_handle()]);
     let child_policy = CHILD_PROCESS_RESTRICTED;
-    let mut attrs: Vec<(u32, *const c_void, usize)> = vec![
-        (
+    let mut attrs: Vec<(u32, *const c_void, usize)> = Vec::with_capacity(4);
+    if let Some(jobs) = jobs.as_ref() {
+        attrs.push((
+            PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            jobs.as_ptr().cast(),
+            std::mem::size_of_val(jobs),
+        ));
+    }
+    if let Some(policy) = policy.as_ref() {
+        attrs.push((
             PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
             policy.as_ptr().cast(),
-            std::mem::size_of_val(&policy),
-        ),
-        (
+            std::mem::size_of_val(policy),
+        ));
+        attrs.push((
             PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
             std::ptr::from_ref(&child_policy).cast(),
             std::mem::size_of_val(&child_policy),
-        ),
-    ];
-    if let Some(jobs) = jobs.as_ref() {
-        attrs.insert(
-            0,
-            (
-                PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                jobs.as_ptr().cast(),
-                std::mem::size_of_val(jobs),
-            ),
-        );
+        ));
     }
     if !inherit.is_empty() {
         attrs.push((
@@ -511,10 +615,15 @@ fn spawn_inner(
             si.StartupInfo.hStdError = error;
         }
         let mut pi = PROCESS_INFORMATION::default();
-        // SAFETY: every string is NUL-terminated and outlives the call; the command line buffer is
-        // writable as required; handles are inherited only with a handle list, which limits inheritance to
-        // its entries; the environment block is a valid Unicode block; `si` is a STARTUPINFOEXW whose
-        // attribute list was initialised above.
+        // A helper gets exactly its block; a program this process's environment (null).
+        let (flags, env_ptr): (u32, *const c_void) = match env_w.as_ref() {
+            Some(block) => (CREATE_UNICODE_ENVIRONMENT, block.as_ptr().cast()),
+            None => (0, std::ptr::null()),
+        };
+        // SAFETY: every string is NUL-terminated and outlives the call (the folder is never null); the
+        // command line buffer is writable as required; handles are inherited only with a handle list, which limits
+        // inheritance to its entries; the environment block, when given, is a valid Unicode block (null: this
+        // process's environment); `si` is a STARTUPINFOEXW whose attribute list was initialised above.
         let ok = unsafe {
             CreateProcessW(
                 exe_w.as_ptr(),
@@ -522,8 +631,8 @@ fn spawn_inner(
                 std::ptr::null(),
                 std::ptr::null(),
                 i32::from(!inherit.is_empty()),
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
-                env_w.as_ptr().cast(),
+                EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | flags,
+                env_ptr,
                 cwd_w.as_ptr(),
                 std::ptr::from_ref(&si.StartupInfo),
                 &mut pi,
@@ -586,10 +695,37 @@ impl Helper {
     }
 }
 
-/// Creates one anonymous pipe whose two ends are inheritable, with the descriptor `sd`: (read, write).
-fn inheritable_pipe(sd: &mut SecurityDescriptor, size: u32) -> Result<(OwnedHandle, OwnedHandle)> {
-    let mut attributes = sd.attributes();
-    attributes.bInheritHandle = 1;
+/// The end of an anonymous pipe that the child process gets ([`inheritable_pipe`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildEnd {
+    Read,
+    Write,
+}
+
+/// Creates one anonymous pipe with the descriptor `sd`: (read, write). Both ends are created non-inheritable
+/// (`SecurityDescriptor::attributes`, `bInheritHandle` 0), then the inherit flag is set on the `child` end only, so
+/// the end the parent keeps is never inheritable, not even between `CreatePipe` and a flag change. The child's end
+/// stays inheritable until the caller drops it after the child's creation: a process that another thread created
+/// meanwhile with `bInheritHandles` TRUE and no handle list (std's `Command`) would inherit that end and keep it, so
+/// the parent's read of the child's output would not end when the child exits. The broker and the collector, the
+/// only callers, create no such process (their scans, BC-2610). Both handles are owned before the flag is set, so a
+/// failure closes them.
+fn inheritable_pipe(
+    sd: &mut SecurityDescriptor,
+    size: u32,
+    child: ChildEnd,
+) -> Result<(OwnedHandle, OwnedHandle)> {
+    pipe_with(sd, size, child, set_inheritable)
+}
+
+/// [`inheritable_pipe`] with the step that sets the flag given (a test makes it fail).
+fn pipe_with(
+    sd: &mut SecurityDescriptor,
+    size: u32,
+    child: ChildEnd,
+    set: impl FnOnce(&OwnedHandle) -> Result<()>,
+) -> Result<(OwnedHandle, OwnedHandle)> {
+    let attributes = sd.attributes();
     let mut read: HANDLE = std::ptr::null_mut();
     let mut write: HANDLE = std::ptr::null_mut();
     // SAFETY: `read` and `write` are valid out pointers; `attributes` points to a descriptor borrowed through
@@ -602,13 +738,23 @@ fn inheritable_pipe(sd: &mut SecurityDescriptor, size: u32) -> Result<(OwnedHand
     let read = unsafe { OwnedHandle::from_raw_handle(read) };
     // SAFETY: as above.
     let write = unsafe { OwnedHandle::from_raw_handle(write) };
+    set(match child {
+        ChildEnd::Read => &read,
+        ChildEnd::Write => &write,
+    })?;
     Ok((read, write))
 }
 
-/// Clears the inherit flag of a handle the parent keeps.
-fn not_inheritable(handle: &OwnedHandle) -> Result<()> {
+/// Sets the inherit flag of a child's pipe end, the only handle that Perfy's code makes inheritable.
+fn set_inheritable(handle: &OwnedHandle) -> Result<()> {
     // SAFETY: the handle is open (owned by the caller) for the call.
-    let ok = unsafe { SetHandleInformation(handle.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) };
+    let ok = unsafe {
+        SetHandleInformation(
+            handle.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    };
     if ok == 0 {
         return Err(Error::last("SetHandleInformation"));
     }
@@ -627,8 +773,9 @@ pub const COMMANDS_VARIABLE: &str = "PERFY_COMMANDS_HANDLE";
 
 /// Like [`spawn`], with two anonymous pipes created with the descriptor `pipe_sddl` (ipc.md section 9): the
 /// helper writes records into one and reads commands from the other. Their handle values are added to `env`
-/// as [`RECORDS_VARIABLE`] and [`COMMANDS_VARIABLE`]; only those two ends are inherited. Returns the helper
-/// and the parent's ends.
+/// as [`RECORDS_VARIABLE`] and [`COMMANDS_VARIABLE`]; only those two ends are inheritable and inherited, and the
+/// parent's two ends never are ([`inheritable_pipe`]). Returns the helper and the parent's ends; on an error
+/// every end is closed.
 pub fn spawn_piped(
     exe: &str,
     args: &[&str],
@@ -638,13 +785,6 @@ pub fn spawn_piped(
     policy: [u64; 2],
     pipe_sddl: &str,
 ) -> Result<(Helper, ParentChannel)> {
-    let mut sd = SecurityDescriptor::from_sddl(pipe_sddl)?;
-    let (records_read, records_write) = inheritable_pipe(&mut sd, PIPE_BUFFER)?;
-    let (commands_read, commands_write) = inheritable_pipe(&mut sd, PIPE_BUFFER)?;
-    not_inheritable(&records_read)?;
-    not_inheritable(&commands_write)?;
-    let records = handle_text(&records_write);
-    let commands = handle_text(&commands_read);
     if env.iter().any(|(k, _)| {
         k.eq_ignore_ascii_case(RECORDS_VARIABLE) || k.eq_ignore_ascii_case(COMMANDS_VARIABLE)
     }) {
@@ -653,14 +793,22 @@ pub fn spawn_piped(
             what: "a caller-provided channel handle variable",
         });
     }
+    let mut sd = SecurityDescriptor::from_sddl(pipe_sddl)?;
+    let (records_read, records_write) = inheritable_pipe(&mut sd, PIPE_BUFFER, ChildEnd::Write)?;
+    let (commands_read, commands_write) = inheritable_pipe(&mut sd, PIPE_BUFFER, ChildEnd::Read)?;
+    let records = handle_text(&records_write);
+    let commands = handle_text(&commands_read);
     let mut all: Vec<(&str, &str)> = env.to_vec();
     all.extend([
         (RECORDS_VARIABLE, records.as_str()),
         (COMMANDS_VARIABLE, commands.as_str()),
     ]);
     let inherit = [records_write.as_raw_handle(), commands_read.as_raw_handle()];
-    let helper = spawn_inner(exe, args, cwd, &all, Some(job), policy, &inherit, None)?;
-    // The helper's ends are closed here: the parent's reads end when the helper exits.
+    let confine = Confinement::Helper { env: &all, policy };
+    let line = command_line(exe, args)?;
+    let helper = spawn_inner(exe, &line, cwd, confine, Some(job), &inherit, None)?;
+    // The parent's copies of the helper's ends are closed here: its reads end when the helper exits (no other
+    // process holds a copy, BC-2610).
     drop(records_write);
     drop(commands_read);
     Ok((
@@ -674,9 +822,10 @@ pub fn spawn_piped(
 
 /// Like [`spawn`], with the child's standard output and standard error redirected into two anonymous pipes
 /// created with the descriptor `pipe_sddl` (a console tool such as PresentMon writing CSV rows to its output).
-/// The child's standard input is null. Only the two write ends are inherited (the handle list); the parent
-/// closes its copies right after creation, so its reads end when the child exits. Returns the child and the
-/// parent's read ends: (output, error).
+/// The child's standard input is null. Only the two write ends are inheritable and inherited (the handle list),
+/// never the parent's read ends ([`inheritable_pipe`]); the parent closes its copies of the write ends right after
+/// creation, so its reads end when the child exits (no other process holds a copy, BC-2610). Returns the child and
+/// the parent's read ends: (output, error); on an error every end is closed.
 pub fn spawn_with_output(
     exe: &str,
     args: &[&str],
@@ -687,17 +836,17 @@ pub fn spawn_with_output(
     pipe_sddl: &str,
 ) -> Result<(Helper, PipeReader, PipeReader)> {
     let mut sd = SecurityDescriptor::from_sddl(pipe_sddl)?;
-    let (out_read, out_write) = inheritable_pipe(&mut sd, OUTPUT_PIPE_BUFFER)?;
-    let (err_read, err_write) = inheritable_pipe(&mut sd, PIPE_BUFFER)?;
-    not_inheritable(&out_read)?;
-    not_inheritable(&err_read)?;
+    let (out_read, out_write) = inheritable_pipe(&mut sd, OUTPUT_PIPE_BUFFER, ChildEnd::Write)?;
+    let (err_read, err_write) = inheritable_pipe(&mut sd, PIPE_BUFFER, ChildEnd::Write)?;
     let inherit = [out_write.as_raw_handle(), err_write.as_raw_handle()];
     let std = [
         std::ptr::null_mut(),
         out_write.as_raw_handle(),
         err_write.as_raw_handle(),
     ];
-    let helper = spawn_inner(exe, args, cwd, env, Some(job), policy, &inherit, Some(std))?;
+    let confine = Confinement::Helper { env, policy };
+    let line = command_line(exe, args)?;
+    let helper = spawn_inner(exe, &line, cwd, confine, Some(job), &inherit, Some(std))?;
     drop(out_write);
     drop(err_write);
     Ok((helper, PipeReader(out_read), PipeReader(err_read)))
@@ -1328,8 +1477,7 @@ mod tests {
     #[test]
     fn the_channel_refuses_a_pipe_handle_that_was_not_inherited() {
         let mut sd = SecurityDescriptor::from_sddl("D:P(A;;FA;;;OW)").unwrap();
-        let (read, write) = inheritable_pipe(&mut sd, PIPE_BUFFER).unwrap();
-        not_inheritable(&read).unwrap();
+        let (read, write) = inheritable_pipe(&mut sd, PIPE_BUFFER, ChildEnd::Write).unwrap();
         assert!(inherited_pipe(&handle_text(&read)).is_err());
         assert_eq!(
             inherited_pipe(&handle_text(&write)).unwrap(),
@@ -1568,13 +1716,16 @@ mod tests {
     fn a_standard_handle_outside_the_handle_list_is_refused() {
         let job = Job::new(JobLimits::helper(5)).unwrap();
         let stray = 0x40 as HANDLE;
+        let confine = Confinement::Helper {
+            env: &[],
+            policy: mitigation_policy(Optional::default()),
+        };
         let e = spawn_inner(
             &cmd(),
-            &[],
+            &command_line(&cmd(), &[]).unwrap(),
             &system32(),
-            &[],
+            confine,
             Some(&job),
-            mitigation_policy(Optional::default()),
             &[],
             Some([std::ptr::null_mut(), stray, std::ptr::null_mut()]),
         )
@@ -1660,7 +1811,7 @@ mod tests {
         let job = Job::new(JobLimits::helper(50)).unwrap();
         let root = std::env::var("SystemRoot").unwrap();
         let mut sd = SecurityDescriptor::from_sddl(&own_pipe_sddl()).unwrap();
-        let (other, _keep) = inheritable_pipe(&mut sd, PIPE_BUFFER).unwrap();
+        let (other, _keep) = inheritable_pipe(&mut sd, PIPE_BUFFER, ChildEnd::Read).unwrap();
         let other = handle_text(&other);
         let (h, mut channel) = spawn_piped(
             &self_exe(),
@@ -1679,6 +1830,313 @@ mod tests {
         let mut record = [0u8; 1];
         assert!(!channel.records.read_exact(&mut record).unwrap());
         assert_eq!(h.wait(30_000).unwrap(), Some(0));
+    }
+
+    /// Whether a process still holds a write end of the pipe whose read end is `read`, this process having
+    /// closed its own: `PeekNamedPipe` answers while a writer is open and fails (`ERROR_BROKEN_PIPE`) once none is.
+    fn a_writer_is_open(read: &OwnedHandle) -> bool {
+        let mut available = 0u32;
+        // SAFETY: the handle is open for the call; no data is read (null buffer of 0 bytes); `available` is a valid
+        // out pointer and the other out pointers are null.
+        let ok = unsafe {
+            PeekNamedPipe(
+                read.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut available,
+                std::ptr::null_mut(),
+            )
+        };
+        ok != 0
+    }
+
+    /// BC-2610: a program started with `start_program` inherits no handle of this process, not even one that is
+    /// inheritable while it starts (here a pipe's write end, as a helper's on another thread); started through
+    /// `std::process::Command`, which always passes `bInheritHandles` TRUE, the same program holds the write end
+    /// until it ends, so the pipe's reader cannot see the end of the stream (the window's agent start until
+    /// 2026-10-31).
+    #[test]
+    fn a_started_program_inherits_nothing_where_std_command_inherits_the_pipe() {
+        let mut sd = SecurityDescriptor::from_sddl(&own_pipe_sddl()).unwrap();
+        let sleeper = ["--exact", "helper::tests::helper_sleeper", "--ignored"];
+        let (read, write) = inheritable_pipe(&mut sd, PIPE_BUFFER, ChildEnd::Write).unwrap();
+        let mut child = std::process::Command::new(self_exe())
+            .args(sleeper)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(write);
+        let held_by_std = a_writer_is_open(&read);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(held_by_std, "the std child holds the write end");
+        assert!(!a_writer_is_open(&read), "until it ends");
+
+        let (read, write) = inheritable_pipe(&mut sd, PIPE_BUFFER, ChildEnd::Write).unwrap();
+        let tail = sleeper.map(|a| quote(a).unwrap()).join(" ");
+        let program = start_program(&self_exe(), &tail, None).unwrap();
+        drop(write);
+        let held = a_writer_is_open(&read);
+        let running = program.wait(0).unwrap().is_none();
+        program.kill(1).unwrap();
+        assert!(program.wait(10_000).unwrap().is_some());
+        assert!(running, "the program ran during the check");
+        assert!(!held, "the program holds no handle of this process");
+    }
+
+    /// `start_program` refuses a relative program path, a program on a share (no connection is made: the path is
+    /// classified without a system call) and a control character in the command line, and starts a program that
+    /// gets this process's environment and its exit code.
+    #[test]
+    fn a_started_program_runs_with_this_process_s_environment() {
+        assert!(start_program("cmd.exe", "/d /c exit 0", None).is_err());
+        assert!(
+            start_program(
+                r"\\127.0.0.1\c$\Windows\System32\cmd.exe",
+                "/d /c exit 0",
+                None
+            )
+            .is_err()
+        );
+        assert!(start_program(&cmd(), "/d /c exit 0\n", None).is_err());
+        // `SystemRoot` is in the environment of every Windows process: `cmd` exits with 7 only when it finds it in
+        // its own, which is this process's (a helper gets only the block it is given).
+        let program = start_program(
+            &cmd(),
+            "/d /c if defined SystemRoot (exit 7) else (exit 3)",
+            None,
+        )
+        .unwrap();
+        assert_eq!(program.wait(30_000).unwrap(), Some(7));
+    }
+
+    /// N4-DSR-C-01 (BC-2710): a program's working folder is the Windows folder, or the folder of its own image when
+    /// the caller names that one (ASCII case and one trailing separator aside; other separators are another text);
+    /// a drive root keeps its separator; every other folder, a relative or drive-relative one and a padded one are
+    /// refused, and so is the start when the Windows folder cannot be read.
+    #[test]
+    fn a_program_s_folder_is_the_windows_folder_or_its_own() {
+        let windows = || Ok(r"C:\Windows".to_owned());
+        let agent = r"C:\Program Files\Perfy\perfy-agent.exe";
+        assert_eq!(program_folder(agent, None, windows).unwrap(), r"C:\Windows");
+        for own in [
+            r"C:\Program Files\Perfy",
+            r"C:\Program Files\Perfy\",
+            r"c:\program files\PERFY",
+        ] {
+            assert_eq!(
+                program_folder(agent, Some(own), windows).unwrap(),
+                r"C:\Program Files\Perfy",
+                "{own}"
+            );
+        }
+        for other in [
+            r"C:\Program Files",
+            r"C:\Program Files\Perfy\bin",
+            r"C:\Program Files\Perfy\\",
+            "C:/Program Files/Perfy",
+            r"C:\Program Files\Perfy2",
+            r"D:\Program Files\Perfy",
+            r"C:\Windows",
+            r"Program Files\Perfy",
+            r"\Program Files\Perfy",
+            r" C:\Program Files\Perfy",
+            r"C:\Program Files\Perfy ",
+            r"\\server\share\Perfy",
+            "C:",
+            "",
+        ] {
+            assert!(
+                program_folder(agent, Some(other), windows).is_err(),
+                "{other:?}"
+            );
+        }
+        assert_eq!(
+            program_folder(r"C:\tool.exe", Some(r"C:\"), windows).unwrap(),
+            r"C:\"
+        );
+        assert!(program_folder(r"C:\tool.exe", Some("C:"), windows).is_err());
+        let unreadable = || {
+            Err(Error::Unsupported {
+                api: "GetSystemWindowsDirectoryW",
+                what: "a test failure",
+            })
+        };
+        assert!(program_folder(agent, None, unreadable).is_err());
+    }
+
+    /// What `cmd.exe` started with `start_program(cmd, "/d /c cd > <file>", cwd)` wrote: its working folder, with the
+    /// exit code; `None` when the start was refused (then no file was written).
+    fn started_program_folder(cwd: Option<&str>, case: &str) -> Option<String> {
+        let out = std::env::temp_dir().join(format!(
+            "perfy-test-folder-{}-{case}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&out);
+        let tail = format!("/d /c cd > \"{}\"", out.display());
+        let program = start_program(&cmd(), &tail, cwd);
+        let Ok(program) = program else {
+            assert!(!out.exists(), "a refused start ran");
+            return None;
+        };
+        assert_eq!(program.wait(30_000).unwrap(), Some(0));
+        let text = String::from_utf8_lossy(&std::fs::read(&out).unwrap()).into_owned();
+        let _ = std::fs::remove_file(&out);
+        Some(text.trim().to_owned())
+    }
+
+    /// N4-DSR-C-01 (BC-2710): a program started without a named folder runs in the Windows folder that the system
+    /// names, not in this process's working folder (here the crate folder, where nextest runs the test; before the fix
+    /// the program printed it); started in its own folder it runs there; another folder is refused before a start.
+    #[test]
+    fn os_a_started_program_runs_in_the_windows_folder_or_its_own() {
+        let windows = crate::oscheck::system_root().unwrap();
+        let here = std::env::current_dir().unwrap();
+        assert!(
+            !here.to_str().unwrap().eq_ignore_ascii_case(&windows),
+            "this test needs a working folder other than the Windows folder: {}",
+            here.display()
+        );
+        let seen = started_program_folder(None, "none").unwrap();
+        assert!(seen.eq_ignore_ascii_case(&windows), "{seen} {windows}");
+        let seen = started_program_folder(Some(&system32()), "own").unwrap();
+        assert!(seen.eq_ignore_ascii_case(&system32()), "{seen}");
+        let elsewhere = std::env::temp_dir();
+        assert_eq!(
+            started_program_folder(Some(elsewhere.to_str().unwrap()), "other"),
+            None
+        );
+    }
+
+    /// The test helper that reports what its creation gave it.
+    const REPORTER: &str = "helper::tests::helper_reports_its_start";
+
+    /// N4-DSR-C-01: the broker's helpers keep their creation (`spawn_piped`, through `spawn_inner`): the piped helper
+    /// runs in the folder its caller names, with exactly its command line's arguments, exactly its environment
+    /// block (a non-ASCII value arrives whole: `CREATE_UNICODE_ENVIRONMENT`), no console (`DETACHED_PROCESS`), in its
+    /// one-process job, and with the mitigation policies of the helper words, strict handle checks included (and
+    /// none of the forbidden ones). The handle list is `only_the_listed_pipe_ends_are_inherited`, the child-process
+    /// policy `a_helper_cannot_start_a_child_process`.
+    #[test]
+    fn a_piped_helper_starts_in_its_folder_with_its_arguments_environment_and_policies() {
+        use crate::process::Mitigation as M;
+        let job = Job::new(JobLimits::helper(50)).unwrap();
+        let root = std::env::var("SystemRoot").unwrap();
+        let env = [
+            ("SystemRoot", root.as_str()),
+            ("PERFY_T_TEXT", "\u{e9}t\u{e9} 30 \u{b0}C"),
+        ];
+        let args = ["--exact", REPORTER, "--ignored"];
+        let (h, mut channel) = spawn_piped(
+            &self_exe(),
+            &args,
+            &system32(),
+            &env,
+            &job,
+            mitigation_policy(Optional::default()),
+            &own_pipe_sddl(),
+        )
+        .unwrap();
+        let mut len = [0u8; 4];
+        assert!(
+            channel.records.read_exact(&mut len).unwrap(),
+            "helper exit: {:?}",
+            h.wait(30_000)
+        );
+        let len = usize::try_from(u32::from_le_bytes(len)).unwrap();
+        assert!(len < 1 << 16, "{len}");
+        let mut report = vec![0u8; len];
+        assert!(channel.records.read_exact(&mut report).unwrap());
+        assert_eq!(h.wait(30_000).unwrap(), Some(0));
+        let report = String::from_utf8(report).unwrap();
+        let lines: Vec<&str> = report.lines().collect();
+        let field =
+            |key: &str| -> Vec<&str> { lines.iter().filter_map(|l| l.strip_prefix(key)).collect() };
+        let folder = field("folder=");
+        assert!(
+            folder.len() == 1 && folder[0].eq_ignore_ascii_case(&system32()),
+            "{report}"
+        );
+        let exe = self_exe();
+        let mut expected_args = vec![exe.as_str()];
+        expected_args.extend(args);
+        assert_eq!(field("arg="), expected_args, "{report}");
+        let mut vars: Vec<(&str, &str)> = field("env=")
+            .into_iter()
+            .map(|v| v.split_once('=').unwrap())
+            .collect();
+        let mut channel_vars = Vec::new();
+        vars.retain(|&(k, v)| {
+            let is_channel = k == RECORDS_VARIABLE || k == COMMANDS_VARIABLE;
+            if is_channel {
+                assert!(v.bytes().all(|b| b.is_ascii_digit()), "{k}={v}");
+                channel_vars.push(k);
+            }
+            !is_channel
+        });
+        let mut given = env.to_vec();
+        given.sort_unstable();
+        vars.sort_unstable();
+        assert_eq!(vars, given, "{report}");
+        channel_vars.sort_unstable();
+        assert_eq!(channel_vars, [COMMANDS_VARIABLE, RECORDS_VARIABLE]);
+        assert_eq!(field("console="), ["false"], "{report}");
+        assert_eq!(field("job="), ["1"], "{report}");
+        // Strict handle checks cannot be read for another process (ERROR_ACCESS_DENIED): the helper reads its own.
+        let strict = M::StrictHandleChecks.flags();
+        assert_eq!(field("strict="), [strict.to_string()], "{report}");
+        for m in [
+            M::DisableExtensionPoints,
+            M::DisableNonSystemFonts,
+            M::ImageLoad,
+        ] {
+            let flags = crate::process::flags_of(&h.process, m).unwrap();
+            assert_eq!(flags & m.flags(), m.flags(), "{m:?}: {flags:#x}");
+        }
+        for m in [
+            M::MicrosoftSignedOnly,
+            M::ProhibitDynamicCode,
+            M::DisableWin32kSystemCalls,
+        ] {
+            let flags = crate::process::flags_of(&h.process, m).unwrap();
+            assert_eq!(flags & m.flags(), 0, "{m:?}: {flags:#x}");
+        }
+    }
+
+    /// Not a test on its own: the helper of
+    /// `a_piped_helper_starts_in_its_folder_with_its_arguments_environment_and_policies`, which takes its channel
+    /// first and sends one record: a length (`u32`, little-endian), then one `key=value` line each for its working
+    /// folder, its arguments, its environment variables, whether it has a console, its job's active-process limit and
+    /// its strict-handle-check bits.
+    #[test]
+    #[ignore = "helper process of a_piped_helper_starts_in_its_folder_with_its_arguments_environment_and_policies"]
+    fn helper_reports_its_start() {
+        use std::fmt::Write as _;
+        let mut channel = ChildChannel::from_environment().unwrap();
+        let mut report = String::new();
+        let folder = std::env::current_dir().unwrap();
+        writeln!(report, "folder={}", folder.display()).unwrap();
+        for a in std::env::args() {
+            writeln!(report, "arg={a}").unwrap();
+        }
+        for (k, v) in std::env::vars() {
+            writeln!(report, "env={k}={v}").unwrap();
+        }
+        // SAFETY: GetConsoleWindow has no preconditions; it returns the console window or null.
+        let console = unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() };
+        writeln!(report, "console={}", !console.is_null()).unwrap();
+        let limit = job_membership().unwrap().limits.map(|(_, active)| active);
+        writeln!(report, "job={}", limit.unwrap_or(0)).unwrap();
+        let strict = crate::process::Mitigation::StrictHandleChecks;
+        let flags = crate::process::current_flags(strict).unwrap();
+        writeln!(report, "strict={}", flags & strict.flags()).unwrap();
+        let bytes = report.into_bytes();
+        let len = u32::try_from(bytes.len()).unwrap();
+        channel.send(&len.to_le_bytes()).unwrap();
+        channel.send(&bytes).unwrap();
     }
 
     /// Not a test on its own: the helper of `only_the_listed_pipe_ends_are_inherited`.
@@ -1701,7 +2159,7 @@ mod tests {
         let text = (job.0.as_raw_handle() as usize).to_string();
         assert!(inherited_pipe(&text).is_err());
         let mut sd = SecurityDescriptor::from_sddl(&own_pipe_sddl()).unwrap();
-        let (read, _write) = inheritable_pipe(&mut sd, PIPE_BUFFER).unwrap();
+        let (read, _write) = inheritable_pipe(&mut sd, PIPE_BUFFER, ChildEnd::Read).unwrap();
         assert!(inherited_pipe(&handle_text(&read)).is_ok());
         let mut base = vec![("SystemRoot", "C:\\Windows")];
         base.push((RECORDS_VARIABLE, "4"));
@@ -1717,5 +2175,164 @@ mod tests {
         .err()
         .unwrap();
         assert!(e.to_string().contains("channel handle variable"), "{e}");
+    }
+
+    /// Whether `handle` has `HANDLE_FLAG_INHERIT`.
+    fn inheritable(handle: &OwnedHandle) -> bool {
+        let mut flags = 0u32;
+        // SAFETY: the handle is open for the call; `flags` is a valid out pointer.
+        let ok = unsafe { GetHandleInformation(handle.as_raw_handle(), &mut flags) };
+        assert_ne!(ok, 0, "GetHandleInformation");
+        flags & HANDLE_FLAG_INHERIT != 0
+    }
+
+    /// BC-2610 (the pipe-end hardening of 2026-11-01): a pipe's end that the parent keeps is never inheritable, not
+    /// even right after `CreatePipe`, and the child's end is; after a piped helper's or an output child's creation the
+    /// parent holds only non-inheritable ends. Until the change both ends were created inheritable and the parent's
+    /// lost the flag one call later, so a process created by another thread in between could inherit it.
+    #[test]
+    fn a_pipe_end_the_parent_keeps_is_never_inheritable() {
+        let mut sd = SecurityDescriptor::from_sddl(&own_pipe_sddl()).unwrap();
+        let (read, write) = inheritable_pipe(&mut sd, PIPE_BUFFER, ChildEnd::Write).unwrap();
+        assert_eq!((inheritable(&read), inheritable(&write)), (false, true));
+        let (read, write) = inheritable_pipe(&mut sd, PIPE_BUFFER, ChildEnd::Read).unwrap();
+        assert_eq!((inheritable(&read), inheritable(&write)), (true, false));
+
+        let job = Job::new(JobLimits::helper(50)).unwrap();
+        let root = std::env::var("SystemRoot").unwrap();
+        let env = [("SystemRoot", root.as_str())];
+        let (h, channel) = spawn_piped(
+            &self_exe(),
+            &["--exact", "helper::tests::helper_sleeper", "--ignored"],
+            &system32(),
+            &env,
+            &job,
+            mitigation_policy(Optional::default()),
+            &own_pipe_sddl(),
+        )
+        .unwrap();
+        let parent = (
+            inheritable(&channel.records.0),
+            inheritable(&channel.commands.0),
+        );
+        h.kill(1).unwrap();
+        assert_eq!(parent, (false, false), "the parent's channel ends");
+        let (h, out, err) = spawn_with_output(
+            &cmd(),
+            &["/d", "/c", "exit 0"],
+            &system32(),
+            &env,
+            &job,
+            mitigation_policy(Optional::default()),
+            &own_pipe_sddl(),
+        )
+        .unwrap();
+        assert_eq!(h.wait(30_000).unwrap(), Some(0));
+        assert_eq!((inheritable(&out.0), inheritable(&err.0)), (false, false));
+    }
+
+    /// A named step that must fail (`true` when it did).
+    type FailingCase<'a> = (&'static str, Box<dyn FnMut() -> bool + 'a>);
+
+    /// The handles this process holds (`GetProcessHandleCount`).
+    fn handle_count() -> u32 {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        // SAFETY: GetCurrentProcess has no preconditions and returns a constant pseudo-handle.
+        let me = unsafe { GetCurrentProcess() };
+        let mut n = 0u32;
+        // SAFETY: `me` is this process's pseudo-handle; `n` is a valid out pointer.
+        let ok = unsafe { GetProcessHandleCount(me, &mut n) };
+        assert_ne!(ok, 0, "GetProcessHandleCount");
+        n
+    }
+
+    /// How many handles `step` leaves open in this process, measured on its second run (the first may open what
+    /// Windows keeps for the process, such as a loaded module's).
+    fn handles_left(step: &mut dyn FnMut()) -> i64 {
+        step();
+        let before = handle_count();
+        step();
+        i64::from(handle_count()).saturating_sub(i64::from(before))
+    }
+
+    /// BC-2610: every failure of a piped or output creation closes every pipe end it made: the flag step failing on
+    /// either end, an invalid descriptor, a caller-provided channel variable and a `CreateProcessW` failure (no
+    /// such program) after both pipes exist; a helper that ran and ended, with its channel and job dropped, leaves no
+    /// handle either. Runs alone in its own process (`crate::fresh`), so the count is this test's.
+    #[test]
+    fn every_pipe_end_is_closed_on_every_path() {
+        const NAME: &str = "helper::tests::every_pipe_end_is_closed_on_every_path";
+        if !crate::fresh::is_child(NAME) {
+            return crate::fresh::run(NAME);
+        }
+        let sddl = own_pipe_sddl();
+        let job = Job::new(JobLimits::helper(50)).unwrap();
+        let root = std::env::var("SystemRoot").unwrap();
+        let env = [("SystemRoot", root.as_str())];
+        let policy = mitigation_policy(Optional::default());
+        let missing = format!("{}\\perfy-test-no-such-program.exe", system32());
+        let refused = || {
+            Err(Error::Unsupported {
+                api: "SetHandleInformation",
+                what: "a test failure",
+            })
+        };
+        for child in [ChildEnd::Read, ChildEnd::Write] {
+            let left = handles_left(&mut || {
+                let mut sd = SecurityDescriptor::from_sddl(&sddl).unwrap();
+                assert!(pipe_with(&mut sd, PIPE_BUFFER, child, |_| refused()).is_err());
+            });
+            assert_eq!(left, 0, "a failing flag step on the {child:?} end");
+        }
+        let mut cases: Vec<FailingCase<'_>> = vec![
+            (
+                "an invalid descriptor",
+                Box::new(|| {
+                    spawn_piped(&cmd(), &[], &system32(), &env, &job, policy, "D:(X").is_err()
+                }),
+            ),
+            (
+                "a caller-provided channel variable",
+                Box::new(|| {
+                    let env = [("SystemRoot", root.as_str()), (COMMANDS_VARIABLE, "4")];
+                    spawn_piped(&cmd(), &[], &system32(), &env, &job, policy, &sddl).is_err()
+                }),
+            ),
+            (
+                "a piped creation that fails",
+                Box::new(|| {
+                    spawn_piped(&missing, &[], &system32(), &env, &job, policy, &sddl).is_err()
+                }),
+            ),
+            (
+                "an output creation that fails",
+                Box::new(|| {
+                    spawn_with_output(&missing, &[], &system32(), &env, &job, policy, &sddl)
+                        .is_err()
+                }),
+            ),
+        ];
+        for (case, step) in &mut cases {
+            let left = handles_left(&mut || assert!(step(), "{case}: no error"));
+            assert_eq!(left, 0, "{case}");
+        }
+        let left = handles_left(&mut || {
+            let job = Job::new(JobLimits::helper(50)).unwrap();
+            let (h, mut channel) = spawn_piped(
+                &self_exe(),
+                &["--exact", "helper::tests::helper_piped_echo", "--ignored"],
+                &system32(),
+                &env,
+                &job,
+                policy,
+                &sddl,
+            )
+            .unwrap();
+            channel.commands.write_all(b"0123456789abcdef").unwrap();
+            let mut record = [0u8; 16];
+            while channel.records.read_exact(&mut record).unwrap() {}
+            assert_eq!(h.wait(30_000).unwrap(), Some(0));
+        });
+        assert_eq!(left, 0, "a helper that ran and ended");
     }
 }

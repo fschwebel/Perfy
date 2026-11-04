@@ -1,6 +1,6 @@
 #Requires -RunAsAdministrator
-# Staged step (SG1-06, V2): the elevated test runner. Runs every test of every staged
-# payload/perfy_elevated_tests-<hash>.exe directly with libtest --exact, one test at a time (never cargo or
+# Staged step (SG1-06, V2): the elevated test runner. Runs the v9_* tests (Select-PerfyElevatedTestName) of every
+# staged payload/perfy_elevated_tests-<hash>.exe directly with libtest --exact, one test at a time (never cargo or
 # nextest), from <staging>\bundle\payload with the staging folder as working folder and an environment built
 # from scratch; each test's output goes to results\. The test binaries are built and hashed non-elevated and
 # checked against STAGE.txt like every other payload file.
@@ -36,9 +36,10 @@ $result = Initialize-PerfyResult -Name 'run-elevated-tests'
 $exitCode = 0
 try {
     Invoke-PerfyElevatedTestStep -Result $result -Staging $Staging -ReaderSid $ReaderSid -ResultFolder $results -WhatIf:$WhatIfPreference
-    Remove-PerfyOldStaging -Keep $Staging -WhatIf:$WhatIfPreference
+    Remove-PerfyOldStaging -Keep $Staging -Result $result -WhatIf:$WhatIfPreference
     foreach ($step in $result.steps) {
-        if (-not $step.ok) { $exitCode = 1 }
+        # W2S-F05: a staging folder left (staging-cleanup) is shown, the step's own work sets the exit code.
+        if ((-not $step.ok) -and ($step.name -cne 'staging-cleanup')) { $exitCode = 1 }
     }
 }
 catch {

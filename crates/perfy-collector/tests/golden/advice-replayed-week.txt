@@ -8,13 +8,13 @@ Inputs (read-only):
   primary network interface over the last 24 h: Wi-Fi; NET episodes from the stored labels
   labels over the last 30 days: 4440 labelled active seconds on 8 days, 13 sessions, 21 episodes
   cool-start clock of the CPU: first 10 s of 13 of 13 all-core runs since 2026-09-12 (at most 100), 3 started at least 15 °C below the temperature limit: none (fewer than 5)
-  peak VRAM per main process (GAME and AI sessions): 1 main process
+  peak VRAM per main process (GAME sessions) and per AI process (AI sessions): no data
   parked flags of the CCD without V-Cache during GAME sessions: CCD1, 0 s
   Windows game list for the misplaced games, while each had the foreground: no data
   System log: not read (no source yet)
   platform facts: built in, as of 2026-10-03
 
-Telemetry advice as of 2026-10-12; data 2026-09-12T12:00:00Z to 2026-10-12T12:00:00Z; classifier version 7
+Telemetry advice as of 2026-10-12; data 2026-09-12T12:00:00Z to 2026-10-12T12:00:00Z; classifier version 10
 Per workload: free fixes first (by score), then purchases; purchases only once the evidence minimum is met.
 
 BUILD: 10 sessions, 0.8 h on 5 days, mean confidence 0.99 (High)
@@ -60,7 +60,7 @@ Cross-workload:
     Evidence:
       - telemetry label.role.commit: commit near its limit 44 % of general use time
       - telemetry label.role.mem: memory short 0 % of general use time
-      - telemetry data period: 1.2 h of use on 8 days, 2026-10-04 to 2026-10-11
+      - telemetry data period: 18 min of general use on 5 days, 2026-10-04 to 2026-10-11 (of 1.2 h of use on 8 days, 2026-10-04 to 2026-10-11)
     After: D4
     Free fixes:
       1. Apply the pagefile fix of the Commit pressure check: it sizes the pagefile from the last 7 days.

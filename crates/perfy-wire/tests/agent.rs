@@ -2,6 +2,8 @@
 //! caps and rejections, golden frames (`tests/golden/agent-<name>.hex`, rewritten with `PERFY_BLESS=1`) and the
 //! arbitrary-bytes campaigns (100 000 cases per decoder by default, 10^6 in the `slow_` tier).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_model::status::{ReasonCode, SourceStatus};
 use perfy_testkit::rng::Rng;
 use perfy_testkit::{check, golden};

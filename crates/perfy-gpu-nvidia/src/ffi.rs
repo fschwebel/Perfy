@@ -591,4 +591,54 @@ mod tests {
         assert!(is_known_symbol(c"nvmlInit"));
         assert!(!is_known_symbol(c"nvmlDeviceSetPowerManagementLimit"));
     }
+
+    /// BC-2630 (the class of N4-GPUCAP-07, DEC-107): Perfy resolves only the names of [`SYMBOLS`], whose read-only
+    /// check is above. `export` takes a `&str`, so every name it can resolve is a string literal of a production
+    /// file: each one that is an NVML name is in the table; and `proc_address` (which takes a `CStr`) is called by
+    /// `export` only, so no `c"..."` name reaches the DLL past it. Test-only files are not scanned, and the
+    /// needles are built from parts so that this test does not match itself.
+    #[test]
+    #[allow(clippy::arithmetic_side_effects, clippy::unwrap_used)]
+    fn only_the_names_of_the_symbol_table_are_resolved() {
+        let quoted = ["\"", "nvml"].concat();
+        let lookup = ["proc_", "address("].concat();
+        let production = [
+            ("codes.rs", include_str!("codes.rs")),
+            ("ffi.rs", include_str!("ffi.rs")),
+            ("lib.rs", include_str!("lib.rs")),
+            ("monitor.rs", include_str!("monitor.rs")),
+            ("pins.rs", include_str!("pins.rs")),
+            ("report.rs", include_str!("report.rs")),
+            ("units.rs", include_str!("units.rs")),
+        ];
+        // Declared under `#[cfg(test)]` (`lib.rs`, and the `#[path]` modules of `monitor.rs` and `report.rs`).
+        let test_only = ["fake.rs", "monitor_tests.rs", "report_tests.rs"];
+        for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                production.iter().any(|(n, _)| *n == name) || test_only.contains(&name.as_str()),
+                "{name} is not scanned: add it to this list"
+            );
+        }
+        let mut lookups = 0;
+        for (file, src) in production {
+            for (at, _) in src.match_indices(quoted.as_str()) {
+                if src[..at].ends_with('c') {
+                    continue;
+                }
+                let name: String = src[at + 1..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if name.chars().nth(4).is_some_and(|c| c.is_ascii_uppercase()) {
+                    assert!(
+                        symbol_names().any(|s| s == name),
+                        "{file}: {name} is not in SYMBOLS (DEC-107: read-only calls only)"
+                    );
+                }
+            }
+            lookups += src.matches(lookup.as_str()).count();
+        }
+        assert_eq!(lookups, 1, "proc_address is called by `export` only");
+    }
 }

@@ -3,6 +3,8 @@
 //! code passed through. What the collector stores (the events with the caller's SID) is tested in
 //! `perfy-collector` (`tests/ipc.rs`).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::TempDir;
@@ -138,6 +140,32 @@ fn os_marks_are_stored_and_run_passes_the_command_exit_code_through() {
     );
 }
 
+/// DEC-172 (Q4): the start mark of `perfy run --workload render` (code 5, with `perfy`'s own root) is accepted as it
+/// is, not stored again without its root; that it opens a RENDER root is tested in `perfy-collector`
+/// (`ipc::tests::a_render_start_mark_opens_a_render_root_of_the_caller_only`).
+#[test]
+fn os_run_with_the_render_workload_stores_its_marks_with_the_tree() {
+    let host = Host::start();
+    let out = perfy(&[
+        "run",
+        "--workload",
+        "render",
+        "--label",
+        "render-zero",
+        "--pipe",
+        &host.name,
+        "--",
+        r"C:\Windows\System32\cmd.exe",
+        "/d",
+        "/c",
+        "exit 0",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let t = text(&out);
+    assert!(t.contains("exit code 0; marks stored"), "{t}");
+    assert!(!t.contains("not tagged"), "{t}");
+}
+
 #[test]
 fn os_run_still_runs_the_command_without_a_collector() {
     let name = perfy_ipc::name::test_name();
@@ -170,6 +198,7 @@ fn bad_command_lines_are_usage_errors() {
         &["mark", "start", "a;b"],
         &["run", "--label", "x"],
         &["run", "--", "cmd"],
+        &["run", "--workload", "build", "--label", "x", "--", "cmd"],
         &["mark", "start", "x", "--pipe", "Perfy.Ui.v1"],
     ] {
         let out = perfy(args);
@@ -177,5 +206,8 @@ fn bad_command_lines_are_usage_errors() {
     }
     let help = perfy(&["--help"]);
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("perfy run --label <label> --"));
+    assert!(
+        String::from_utf8_lossy(&help.stdout)
+            .contains("perfy run [--workload render] --label <label> --")
+    );
 }

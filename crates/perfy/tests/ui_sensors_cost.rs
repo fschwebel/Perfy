@@ -1,15 +1,18 @@
 //! Behaviour tests of the "Perfy's own cost" card on Sensors & coverage (SELF-COST-CARD), through AccessKit, in dark
 //! and light themes: the collector's CPU time in ms/s now, its mean and p95 over the window's ring, the shares of
-//! one core and of the whole CPU, the DEC-81 budget tone, missing data and absurd values.
+//! one core and of the whole CPU, the DEC-81 budget tone, missing data and absurd values, and the relabel line with
+//! its whole-store progress (DEC-170).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
 use common::*;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::app::App;
 use perfy::ui::format::NumberStyle;
-use perfy::ui::local::{AgentOffer, FixedLocal, LocalFacts};
+use perfy::ui::local::{AgentOffer, FixedLocal, LocalFacts, PawnioCheck};
 use perfy::ui::model::{Domain, Live, SeriesInfo};
 use perfy::ui::source::session::InlineFeed;
 use perfy::ui::tone::Tone;
@@ -25,7 +28,8 @@ fn sensors(look: Look) -> Harness<'static, App> {
     let local = FixedLocal::new(LocalFacts {
         agent: AgentOffer::Available,
         runtimes: Vec::new(),
-        pawnio: Exposure::NotExposed,
+        nvml: perfy::ui::local::NvmlState::Missing,
+        pawnio: PawnioCheck::opened(Exposure::NotExposed),
     });
     let mut h = harness(app_with_local(
         Box::new(InlineFeed::new(trace_source())),
@@ -337,4 +341,361 @@ fn the_cost_card_names_the_relabel_while_it_runs() {
         );
         assert_eq!((idle, line.starts_with(&expected)), (false, true), "{line}");
     }
+}
+
+/// The trace's `Diagnostics` answer with `uptime_s` of service uptime and `cpu_ms` of collector CPU time.
+fn diagnostics_at(
+    h: &Harness<'static, App>,
+    uptime_s: u64,
+    cpu_ms: u64,
+) -> perfy::ui::source::Event {
+    let mut d = h
+        .state()
+        .model
+        .diagnostics
+        .clone()
+        .expect("the trace answers diagnostics");
+    d.uptime_us = uptime_s.saturating_mul(1_000_000);
+    d.process_cpu_time_us = cpu_ms.saturating_mul(1_000);
+    d.working_set_bytes = 42 << 20;
+    perfy::ui::source::Event::Diagnostics(d)
+}
+
+/// LE-21: the Perfy health card's collector CPU is its share of the machine over the awake time of this connection,
+/// from the `Diagnostics` answers, not since the service started: the service's uptime counts a sleep and the CPU
+/// time does not, so after a 12-day sleep it read "below 0.01 %". A step of the uptime longer than a minute between
+/// two answers (a sleep) starts the measurement again. In both themes.
+#[test]
+fn the_collector_cpu_share_counts_the_awake_time_of_the_connection_in_both_themes() {
+    const DAY_S: u64 = 86_400;
+    for look in [DARK, LIGHT] {
+        let mut h = sensors(look);
+        // 13 days up, 12 of them asleep: the collector used 10 % of one processor while awake.
+        let d = diagnostics_at(&h, 13 * DAY_S, 8_640_000);
+        h.state_mut().model.apply(d);
+        h.run();
+        let collector = value_of(&h, "Health collector");
+        assert!(
+            collector.starts_with("Collector CPU measured after 30"),
+            "{collector}"
+        );
+        for step in 1..=12u64 {
+            let d = diagnostics_at(&h, 13 * DAY_S + step * 5, 8_640_000 + step * 500);
+            h.state_mut().model.apply(d);
+        }
+        h.run();
+        let collector = value_of(&h, "Health collector");
+        assert!(
+            collector.contains(" of the machine over the last 1"),
+            "{collector}"
+        );
+        assert!(!collector.contains("below"), "{collector}");
+        // A sleep: the uptime jumps by a day, the CPU time by a second; the measurement starts again.
+        let d = diagnostics_at(&h, 14 * DAY_S + 60, 8_646_000 + 1_000);
+        h.state_mut().model.apply(d);
+        h.run();
+        let collector = value_of(&h, "Health collector");
+        assert!(
+            collector.starts_with("Collector CPU measured after 30"),
+            "{collector}"
+        );
+        // Figures that go back (a service restarted under the same connection) or absurd ones never panic.
+        for (up, cpu) in [(10, 5), (u64::MAX, u64::MAX), (0, 0)] {
+            let d = diagnostics_at(&h, up, cpu);
+            h.state_mut().model.apply(d);
+            h.run();
+            assert!(value_of(&h, "Health collector").starts_with("Collector CPU "));
+        }
+    }
+}
+
+/// The relabel's progress series as a test sets them (RELABEL-PROGRESS, DEC-170): `None` leaves a series out.
+#[derive(Clone, Copy)]
+struct Progress {
+    done: Option<f64>,
+    pending: Option<f64>,
+    pause: Option<f64>,
+    time_left: Option<f64>,
+}
+
+impl Progress {
+    /// 62 % done, 40 min left, running.
+    fn running() -> Progress {
+        Progress {
+            done: Some(62_000.0),
+            pending: Some(38_000.0),
+            pause: Some(0.0),
+            time_left: Some(2_400.0),
+        }
+    }
+}
+
+/// Sets the progress series in the model of `h`, each with a 20 s ring ending at the model's clock, so that they
+/// are recent.
+fn set_progress(h: &mut Harness<'static, App>, progress: Progress) {
+    let model = &mut h.state_mut().model;
+    let now = model.now().expect("a clock").micros();
+    for (i, (metric, value)) in [
+        ("self.relabel.done", progress.done),
+        ("self.relabel.pending", progress.pending),
+        ("self.relabel.pause", progress.pause),
+        ("self.relabel.time_left", progress.time_left),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = SeriesId(9_000_010 + i as u32);
+        model.series.remove(&id);
+        model.live.remove(&id);
+        let Some(v) = value else {
+            continue;
+        };
+        model.series.insert(
+            id,
+            SeriesInfo {
+                id,
+                desc: perfy_model::metrics::desc(metric, EntityKey::system(), "collector")
+                    .expect("catalogued"),
+                domain: Domain::of_metric(metric),
+                metric_label: metric.to_owned(),
+                entity_label: "sys".to_owned(),
+            },
+        );
+        let samples: Vec<(i64, f64)> = (0..20).map(|s| (now - 1_000_000 * (19 - s), v)).collect();
+        model.live.insert(
+            id,
+            Live {
+                last: samples
+                    .last()
+                    .map(|(t, v)| (Timestamp::from_micros(*t), Some(*v), SampleFlags::NONE)),
+                ring: samples.into_iter().collect(),
+                period_us: Some(1_000_000),
+            },
+        );
+    }
+    h.run();
+}
+
+/// The cost card with the collector's figures, the relabel's busy time `busy` ms/s and its progress `progress`.
+fn relabel_card(look: Look, busy: f64, progress: Progress) -> Harness<'static, App> {
+    let mut h = sensors(look);
+    set_cost(&mut h, &Cost::steady(32), None);
+    set_relabel(&mut h, busy);
+    set_progress(&mut h, progress);
+    h
+}
+
+fn relabel_line(h: &Harness<'static, App>) -> Option<String> {
+    has_value(h, perfy::ui::pages::sensors::RELABEL_NAME)
+        .then(|| value_of(h, perfy::ui::pages::sensors::RELABEL_NAME))
+}
+
+/// DEC-170: while the relabel runs, the line gives the share of the stored data done, the running time left at the
+/// recent pace (pauses not counted, N125-SR-05) and its busy time, in both themes.
+#[test]
+fn the_relabel_line_gives_the_share_done_and_the_time_left_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let h = relabel_card(look, 49.3, Progress::running());
+        let line = relabel_line(&h).unwrap_or_default();
+        let expected = format!(
+            "Relabel after a classifier upgrade: 62\u{a0}% of the stored data done, about 40\u{a0}min left at the \
+             recent pace, not counting pauses; up to {}\u{a0}ms/s (mean, ",
+            styled(look, "49.3")
+        );
+        assert!(line.starts_with(&expected), "{line}");
+    }
+}
+
+/// DEC-170: a pause says why in words, a game explicitly (the user's request), with the estimate kept; blocks that
+/// wait for a seal are not "paused" and have no estimate; in both themes.
+#[test]
+fn the_relabel_line_says_why_it_pauses_in_both_themes() {
+    let cases = [
+        (1.0, "; paused while a game runs"),
+        (2.0, "; paused while a VR app runs"),
+        (
+            3.0,
+            "; paused while memory, commit or the store's disk is saturated",
+        ),
+        (4.0, "; paused while the PC runs on battery"),
+        (5.0, "; paused: the store's disk is full"),
+    ];
+    for look in [DARK, LIGHT] {
+        for (code, pause) in cases {
+            let progress = Progress {
+                pause: Some(code),
+                ..Progress::running()
+            };
+            let line = relabel_line(&relabel_card(look, 0.0, progress)).unwrap_or_default();
+            assert_eq!(
+                line,
+                format!(
+                    "Relabel after a classifier upgrade: 62\u{a0}% of the stored data done, about 40\u{a0}min left \
+                     at the recent pace, not counting pauses{pause}."
+                ),
+                "code {code}"
+            );
+        }
+        let waiting = Progress {
+            done: Some(99_500.0),
+            pending: Some(500.0),
+            pause: Some(6.0),
+            time_left: Some(120.0),
+        };
+        assert_eq!(
+            relabel_line(&relabel_card(look, 0.0, waiting)).unwrap_or_default(),
+            "Relabel after a classifier upgrade: 99\u{a0}% of the stored data done; the rest waits for newer data to \
+             be sealed (within 4\u{a0}h)."
+        );
+    }
+}
+
+/// DEC-170: without an estimate yet the line says so; once nothing is left the line is gone, even while the busy
+/// time of the last minutes is still in the ring.
+#[test]
+fn the_relabel_line_without_an_estimate_and_once_done() {
+    for look in [DARK, LIGHT] {
+        let unknown = Progress {
+            time_left: None,
+            ..Progress::running()
+        };
+        let line = relabel_line(&relabel_card(look, 0.0, unknown)).unwrap_or_default();
+        let done = Progress {
+            done: Some(100_000.0),
+            pending: Some(0.0),
+            pause: Some(0.0),
+            time_left: Some(0.0),
+        };
+        assert_eq!(
+            (line, relabel_line(&relabel_card(look, 40.0, done))),
+            (
+                "Relabel after a classifier upgrade: 62\u{a0}% of the stored data done, time left not known yet."
+                    .to_owned(),
+                None
+            )
+        );
+    }
+}
+
+/// AGENTS.md §15: absurd values render: a pending count that is not a reading falls back to the busy-time line (here
+/// none), an absurd share, pause code or time left counts as not known; nothing panics, in both themes.
+#[test]
+fn absurd_relabel_values_render_as_not_known_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        for pending in [f64::NAN, f64::INFINITY, -1.0, 1e300] {
+            let absurd = Progress {
+                pending: Some(pending),
+                ..Progress::running()
+            };
+            assert_eq!(
+                relabel_line(&relabel_card(look, 0.0, absurd)),
+                None,
+                "{pending}"
+            );
+        }
+        let absurd = Progress {
+            done: Some(f64::NAN),
+            pending: Some(38_000.0),
+            pause: Some(7.5),
+            time_left: Some(f64::INFINITY),
+        };
+        assert_eq!(
+            relabel_line(&relabel_card(look, 0.0, absurd)).unwrap_or_default(),
+            "Relabel after a classifier upgrade: relabelling the stored data, time left not known yet."
+        );
+        let beyond = Progress {
+            done: Some(-5.0),
+            time_left: Some(1e12),
+            ..Progress::running()
+        };
+        assert_eq!(
+            relabel_line(&relabel_card(look, 0.0, beyond)).unwrap_or_default(),
+            "Relabel after a classifier upgrade: relabelling the stored data, time left not known yet."
+        );
+    }
+}
+
+/// The rectangle of the Collector's cost figure `column`.
+fn cost_at(h: &Harness<'static, App>, column: &str) -> egui::Rect {
+    h.get_by_label(&perfy::ui::pages::sensors::cost_name("Collector", column))
+        .rect()
+}
+
+/// The longest line (a pause, an estimate and the busy time) wraps inside its card in a 640 pt window, in both
+/// themes; and, BC-2851 (LV-05, the user's pick B), the card fits the window: its figures go one per line, the
+/// budget beside the mean (the card was as wide as its row of columns, past the window).
+#[test]
+fn the_relabel_line_wraps_in_a_narrow_window() {
+    for look in [DARK, LIGHT] {
+        let progress = Progress {
+            pause: Some(3.0),
+            time_left: Some(3.0 * 86_400.0 + 5_000.0),
+            ..Progress::running()
+        };
+        let mut h = relabel_card(look, 49.3, progress);
+        h.set_size(egui::vec2(640.0, 8000.0));
+        h.run();
+        let node = h.get_by_label(perfy::ui::pages::sensors::RELABEL_NAME);
+        let r = node.accesskit_node().bounding_box().expect("bounds");
+        let card = h
+            .get_by_label("Card: Perfy's own cost")
+            .accesskit_node()
+            .bounding_box()
+            .expect("bounds");
+        let line = value_of(&h, perfy::ui::pages::sensors::RELABEL_NAME);
+        assert!(
+            r.x0 >= card.x0 && r.x1 <= card.x1 && r.y1 - r.y0 > 20.0,
+            "{r:?} in {card:?}: {line}"
+        );
+        assert!(card.x1 <= 641.0, "the card ends at {}", card.x1);
+        let (mean, budget, memory) = (
+            cost_at(&h, "Mean, 15 min"),
+            cost_at(&h, "budget"),
+            cost_at(&h, "Memory"),
+        );
+        assert!(
+            budget.y_range().intersects(mean.y_range()) && memory.top() > mean.bottom(),
+            "one figure per line: mean {mean:?}, budget {budget:?}, memory {memory:?}"
+        );
+        h.set_size(egui::vec2(1600.0, 8000.0));
+        h.run();
+        let (mean, memory) = (cost_at(&h, "Mean, 15 min"), cost_at(&h, "Memory"));
+        assert!(
+            memory.y_range().intersects(mean.y_range()),
+            "one row of columns at 1600 pt"
+        );
+        assert!(line.contains("about 3\u{a0}d 1\u{a0}h left"), "{line}");
+    }
+}
+
+/// The rough time left rounds to the minute below an hour, to 5 min below a day, then to the hour.
+#[test]
+fn the_time_left_is_rounded_to_what_an_estimate_can_say() {
+    use perfy::ui::pages::sensors::rough_time_left;
+    let sp = '\u{a0}';
+    assert_eq!(
+        [
+            30.0,
+            61.0,
+            2_400.0,
+            3_590.0,
+            12_000.0,
+            12_200.0,
+            86_000.0,
+            90_000.0,
+            3.0 * 86_400.0
+        ]
+        .map(rough_time_left),
+        [
+            "less than a minute".to_owned(),
+            format!("about 2{sp}min"),
+            format!("about 40{sp}min"),
+            format!("about 1{sp}h"),
+            format!("about 3{sp}h 20{sp}min"),
+            format!("about 3{sp}h 25{sp}min"),
+            format!("about 23{sp}h 55{sp}min"),
+            format!("about 1{sp}d 1{sp}h"),
+            format!("about 3{sp}d"),
+        ]
+    );
 }

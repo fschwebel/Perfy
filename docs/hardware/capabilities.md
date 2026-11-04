@@ -3,9 +3,10 @@
 Every provider for this machine's parts (Ryzen 9 9950X3D, MSI MPG X870E CARBON WIFI, RX 9070) delivers on the
 installed release: native sources in the collector as `NT SERVICE\Perfy` with Performance Monitor Users (558); ADLX,
 ADL and the NZXT Kraken in the agent; the Ryzen Master SDK and PawnIO in SYSTEM broker helpers (measured 2026-10-10 and
-2026-10-15, §3.3). The Intel MSR and NVIDIA paths exist in code and have never run on hardware (§6.1, §9).
+2026-10-15, §3.3). The Intel MSR and NVIDIA paths are implemented and tested on fakes and fixtures only; they have
+not run on hardware yet (§6.1, §9).
 
-Status: final, 2026-10-16 (M0b.7: adds the installed service under the mitigation set (SG2R-F08, §3.3), ADL
+Status: final, 2026-10-16; wording revised and §7, §9 rechecked 2026-11-02 (M0b.7: adds the installed service under the mitigation set (SG2R-F08, §3.3), ADL
 PMLog (M4a.7, §6), the batch-3 Ryzen Master fields in production (M4b.5, §5), the PawnIO batches, pins and allowed
 calls (M9, DEC-107, DEC-116, DEC-118, §8), NVML (DEC-123, §6.1), CPU support and the IntelMSR state
 (cpu-support.md, next steps 59 and 66, §9); first written 2026-10-04 from the M0b.2 and M0b.5 runs, non-elevated M9
@@ -16,8 +17,8 @@ Each statement is measured (date and record), documented (source) or marked *(un
 table) and §13 (probe protocol), [../design/security-architecture.md](../design/security-architecture.md) §3-§7,
 [../design/cpu-support.md](../design/cpu-support.md), [../design/compatibility.md](../design/compatibility.md),
 [../security/dependencies.md](../security/dependencies.md) §11,
-[../security/threat-model.md](../security/threat-model.md) TM-38, gate items SG1-15 and SG2-13. No serial number, SID
-of an account, UUID or MAC address is recorded here (conventions.md §4).
+[../security/threat-model.md](../security/threat-model.md) TM-38, gate items SG1-15 and SG2-13. Serial numbers,
+account SIDs, UUIDs and MAC addresses are left out of this document (conventions.md §4).
 
 ## 1. Runs
 
@@ -33,15 +34,16 @@ of an account, UUID or MAC address is recorded here (conventions.md §4).
 | `rm_probe`, batch 2 | 2026-10-04 11:08 | SYSTEM; SeIncreaseBasePriorityPrivilege kept only where a variant asks for it | five helper variants (§5) | `rm-probe-*.json` |
 
 The result files are in the staging folders `C:\ProgramData\PerfyAdmin-20261004T093058Z-0127b927\results\` (batch 1)
-and `C:\ProgramData\PerfyAdmin-20261004T110842Z-de62e743\results\` (batch 2); they are not committed (they hold the
-machine's SIDs and device facts). Every probe service run stopped with exit code 0, and the batch removed the service,
-the memberships and the folders afterwards (batch 1 result JSON, steps `cleanup`, `no-service-sid-member`,
-`service-removed`, `folders-removed`).
+and `C:\ProgramData\PerfyAdmin-20261004T110842Z-de62e743\results\` (batch 2). They stay out of the repository because
+they hold the machine's SIDs and device facts. Every probe service run stopped with exit code 0, and the batch removed
+the service, the memberships and the folders afterwards (batch 1 result JSON, steps `cleanup`,
+`no-service-sid-member`, `service-removed`, `folders-removed`).
 
-Token of the virtual account in all three group states: SeChangeNotifyPrivilege only (enabled), so the collector's
-start check (no privilege other than SeChangeNotifyPrivilege) holds for the account the installer configures.
+In all three group states, the virtual account's token held one privilege, SeChangeNotifyPrivilege (enabled). The
+collector's start check, which requires SeChangeNotifyPrivilege to be the only privilege, therefore holds for the
+account the installer configures.
 
-Later runs used in §3 to §8 (results not committed unless linked):
+Later runs used in §3 to §8 (results committed only where linked):
 
 | Run | Date (UTC) | Account and process | Record |
 |---|---|---|---|
@@ -83,16 +85,23 @@ Reason codes:
   account, as sensors.md §6.2 predicted; the disk-health provider reads the device temperature instead.
 - Session 0 (the virtual account) answers D3DKMT, WLAN and EMI exactly as the user's session does, so GPU load and
   VRAM, the D3DKMT temperature fallback and Wi-Fi stay in the collector (sensors.md §2 "Session 0 verified at M0b").
+- Laptop scope (2026-10-31, as the user, not elevated; not in the matrix): `GetSystemPowerStatus` answered AC line 1,
+  battery flag 128 (no system battery), charge 255 (unknown); `SystemBatteryState` no battery present;
+  `SystemPowerCapabilities` (76 bytes) no lid, S3 and S4, no Modern Standby; no `GUID_DEVICE_BATTERY` interface;
+  the effective-power-mode registration's first callback after 1.9 ms (Balanced). The virtual account was not
+  probed for these; `perfy-probe`'s power entries (LAP-07) read them at the next staged probe.
 
 ## 3. Provider placement
 
 Placement follows the virtual-account results (TM-38) and the rules of sensors.md §1: a source that works as
-`NT SERVICE\Perfy` with 558 stays in the collector (C); none failed, so no native source moves to the agent (A) or the
-broker (B). Vendor libraries and devices are placed by design (§3.2).
+`NT SERVICE\Perfy` with 558 stays in the collector (C). Every native source worked, so all of them stay in the
+collector, and the agent (A) and the broker (B) host only the vendor libraries and devices, which are placed by
+design (§3.2).
 
 ### 3.1 Collector providers
 
-The collector's native providers (twelve at M0b, thirteen since SSD-FILL) and their probe sources:
+The collector's native providers (twelve at M0b, thirteen since SSD-FILL, fifteen since LAP-03 and LAP-04) and their
+probe sources:
 
 | Provider (`perfy-collector`) | Probe sources it depends on | VA + 558 | Placement |
 |---|---|---|---|
@@ -108,18 +117,24 @@ The collector's native providers (twelve at M0b, thirteen since SSD-FILL) and th
 | `disk fill` (SSD-FILL, added 2026-10-14) | storage descriptor and device number, volume disk extents, `GetDiskFreeSpaceExW` | not probed (no privilege needed; the inventory's volume queries already run as the service) | C (slow lane) |
 | `network` | `GetIfTable2`, `GetIfEntry2`, TCP statistics | ok | C |
 | `wi-fi` | WLAN RSSI, channel number, interface state | ok | C |
+| `power mode` (LAP-03, added 2026-11-01) | effective power mode (registration kept for the provider's life), `GetSystemPowerStatus` | effective power mode ok at M0b (one-shot read); the persistent registration and Energy saver not probed as the virtual account | C (slow lane, 1 s) |
+| `battery` (LAP-04, added 2026-11-01) | `GetSystemPowerStatus`, `SystemBatteryState`, battery class IOCTLs | not probed as the virtual account; no battery here (`NotPresent`) | C (slow lane, 5 s) |
 | `self-cost` | the process's own counters | ok (user run, console host) | C |
 | inventory (not a provider: snapshots) | SMBIOS, PCIe link properties, power mode, D3DKMT caps | ok | C |
 
-Consequences for the installer and the service: the service SID must be in 558 (else 10 PDH sets, and with them the
-`cpu`, `memory`, `gpu` and `disk` providers, return no data); no privilege beyond SeChangeNotifyPrivilege is needed by
-any collector source; LOCAL SERVICE was never used as a stand-in.
+Consequences for the installer and the service:
+
+- The service SID must be in 558. Without it, 10 PDH sets return no data, and with them the `cpu`, `memory`, `gpu`
+  and `disk` providers.
+- SeChangeNotifyPrivilege is the only privilege any collector source needs.
+- The service results come from `NT SERVICE\Perfy` itself; LOCAL SERVICE was not used as a stand-in.
 
 ### 3.2 Agent and broker sources
 
-Placed by design (sensors.md §2), not by the M0b probe: ADLX after logoff in a service returns orphan objects (R3),
-HID devices and vendor GPU libraries are read in the user's session, and the Ryzen Master SDK and PawnIO need
-administrator rights. Source ids as in the collector's providers; the collector writes every series.
+These sources are placed by design (sensors.md §2) rather than by the M0b probe. ADLX in a service returns orphan
+objects after logoff (R3), HID devices and vendor GPU libraries are read in the user's session, and the Ryzen Master
+SDK and PawnIO need administrator rights. Source ids are those of the collector's providers, and the collector writes
+every series.
 
 | Source (id) | Process | Needs | On this machine | Evidence |
 |---|---|---|---|---|
@@ -132,9 +147,9 @@ administrator rights. Source ids as in the collector's providers; the collector 
 | PawnIO 2.2.0, modules 0.2.11 (`pawnio`) | B, `--helper pawnio` | SYSTEM; PawnIO installed; Broker feature with `PawnioDir` | NCT6687D-R board values, Tctl, 2 CCD and 2 DIMM temperatures | batches 2026-10-06 to 2026-10-10 (§8.3); in the package since 0.1.143 |
 | PresentMon 2.5.1 (`presentmon`) | C, child process | 559 (FrameTiming feature) | frame metrics of the foreground game | measured non-elevated (M8.4, M8.9, sensors.md §8); checks as a service (SG4 C4) passed at 0.1.220 (DEC-118) |
 
-Not implemented: the HWiNFO shared-memory bridge (deferred to M10, DEC-105 (7)). The Hardware support card of Sensors
-& coverage (DEC-151, `crates/perfy/src/ui/support.rs`) reads these sources' statuses and reason codes; it places
-nothing.
+The HWiNFO shared-memory bridge is deferred to M10 (DEC-105 (7)) and is not built. The Hardware support card of
+Sensors & coverage (DEC-151, `crates/perfy/src/ui/support.rs`) reads these sources' statuses and reason codes and
+leaves their placement unchanged.
 
 ### 3.3 Installed service (SG2R-F08)
 
@@ -153,10 +168,10 @@ Results on the service, up to 0.1.361:
   supported" (CPU, GPU, memory, board sensors, cooler, storage, network, frame timing); the agent's ADLX, Kraken,
   Game Mode and foreground values were present. Values on the CPU card matched the stored seconds (PPT 39.3 W against
   38-42 W, CCD temperatures 40.4 and 41.1 °C against 40.75 and 41.1 °C).
-- Unavailable on this machine: no source for a part the machine has. `nvml` has no device. The storage adapter
-  temperature (0x45D, §2) is not a provider input.
-- Not recorded in any later report or staged step (searched 2026-10-16; the SG6 draft does not list them): the other
-  SG2R-F08 items (SG2-11 copied-exe start, SG2-43 DLL location, SG2-48 token dump) and the Perflib event check for a
+- Every part of this machine has a working source. `nvml` reports no device, because the machine has no NVIDIA GPU.
+  The storage adapter temperature (0x45D, §2) is not a provider input.
+- Still missing from the later reports and staged steps (searched 2026-10-16; the SG6 draft does not list them): the
+  other SG2R-F08 items (SG2-11 copied-exe start, SG2-43 DLL location, SG2-48 token dump) and the Perflib event check for a
   refused non-Microsoft counter DLL (§10, open point 3).
 
 ## 4. Process mitigations
@@ -250,8 +265,8 @@ Results:
 - Production helper (M4b.1-M4b.11, SG3b): `perfy-broker --helper rmsdk` preloads `wkscli.dll` as batch 3 did
   (`broker/rmsdk_helper.rs`), holds `Global\Access_PCI` around each `GetCPUParameters` (DEC-107 D3) and writes the
   series of sensors.md §3.4 (`cpu.tctl`, `cpu.ppt`, `cpu.tdc`, `cpu.edc` and their limits, `cpu.htc.limit`,
-  `cpu.voltage.core`, `cpu.voltage.soc`); a field at -1 is not written, so the second-CCD, SoC and CCD TDC/EDC fields
-  above never appear. Installed with the Broker feature since 0.1.113 (MSI-T4, 2026-10-05: a verified helper start
+  `cpu.voltage.core`, `cpu.voltage.soc`); the helper skips a field at -1, so the second-CCD, SoC and CCD TDC/EDC
+  fields above stay out of the store. Installed with the Broker feature since 0.1.113 (MSI-T4, 2026-10-05: a verified helper start
   with SeChangeNotifyPrivilege only, the collector admitted). On 0.1.352 the CPU card showed PPT 39.3 W, TDC 3.7 A,
   EDC 24.0 A and 1.080 V, matching the stored seconds (live audit LC, 2026-10-15 18:13:57Z).
 - Tctl of the SDK against Tctl of PawnIO (expected to agree within 1 °C, §8.3): PawnIO minus SDK averaged +5.57 °C over
@@ -275,8 +290,8 @@ a hard link in `System32\DriverStore\FileRepository\u0203731.inf_amd64_...\B0264
 them; the opt-in rule `vendor::Links::DriverStore` (M0b.6, for the SG3a decision) accepts a second name only under the
 driver store and checks that name's folders too; both files pass it. ADLX imports `MSVCP140`, `VCRUNTIME140` and
 `VCRUNTIME140_1` (preloaded from System32 first). The module audit (System32, WinSxS, the executable's folder, the
-verified file) passed after loading (47 modules), after `ADLXInitialize` (55) and after the last call (58): ADLX loaded
-nothing from the driver store or elsewhere.
+verified file) passed after loading (47 modules), after `ADLXInitialize` (55) and after the last call (58). Every
+module ADLX loaded came from these locations, none from the driver store.
 
 Trust since SG3a (DEC-93, DEC-101 D1): the agent accepts both runtimes by the catalog signer and a version window
 (driver branch 32.0, build 31041.3013 or later, for at most 12 months) with the driver-store link rule, the folder
@@ -305,8 +320,8 @@ size range 50-150 s.
 | GPUSharedMemory (MB), Metrics2 | yes, 0-46648 | 181 | yes, 0-46648 |
 | GPUFanDuty (%), Metrics3 | yes, 0-100 | 0 | no |
 
-"no range (12)": the support call says supported but the range call returns `ADLX_NOT_SUPPORTED`; the provider must
-not require a range. Board power is present and chip power absent on RDNA 4, as the third-party evidence said.
+"no range (12)": the support call says supported but the range call returns `ADLX_NOT_SUPPORTED`, so the provider
+must work without a range. Board power is present and chip power absent on RDNA 4, as the third-party evidence said.
 
 Power limit (#79, GP-R1, 2026-10-17, as the user, `power_cap_probe` example, read-only): manual power tuning is
 supported on the RX 9070; `GetPowerLimitRange` gives -30 to +10 % in steps of 1, `GetPowerLimit` 0 % (the slider
@@ -351,8 +366,8 @@ location. `ADL2_New_QueryPMLogData_Get` (read-only; deprecated in ADL 18.1 but s
 | TEMPERATURE_VRVDDC, VRMVDD (10, 11), VR SOC/MVDD0/1 (24-26) | **no** | no |
 | TEMPERATURE_INTAKE (74), NPU (71, 72) | no | no |
 
-So RDNA 4 offers neither the throttler status nor the VR temperatures that motivated PMLog (analytics `power` and
-`thermal` tags stay on the board-power and hotspot rules). Beyond ADLX it adds the memory controller activity (the
+RDNA 4 therefore lacks the throttler status and the VR temperatures that motivated PMLog, and the analytics
+`power` and `thermal` tags stay on the board-power and hotspot rules. Beyond ADLX it adds the memory controller activity (the
 analytics `vram_bw` tag input) and the PCIe link's current speed code and lanes (the inventory already reads the link
 state from the PCI device properties). The bus-speed codes are not mapped to PCIe generations *(unverified)*.
 
@@ -364,7 +379,7 @@ leaves the metric unsupported; ADLX keeps working.
 
 ### 6.1 NVIDIA (NVML, agent, CP.1)
 
-Documented, never run on NVIDIA hardware. `perfy-gpu-nvidia` (DEC-123: agent only, own declarations from NVIDIA's
+Implemented and documented; not yet run on NVIDIA hardware. `perfy-gpu-nvidia` (DEC-123: agent only, own declarations from NVIDIA's
 public NVML reference) loads `nvml.dll` by signer and version range (DEC-122; sensors.md §5.7) and is tested with a
 first-party fake `nvml.dll`. This machine has no NVIDIA GPU: `hw_this_machine_has_no_nvml` and
 `hw_no_nvidia_library_is_not_present` expect `NotPresent`. The Hardware support card keeps NVIDIA readings marked
@@ -375,9 +390,17 @@ report of `perfy-agent --probe-nvml` on a rented T4, which needs the user's appr
 
 `tests/machines/msi-mpg-x870e-carbon-wifi-ryzen9-9950x3d.toml` records the facts the `hw` tier checks (testing.md §3):
 topology, memory, GPUs, disks, network and the energy-meter channels, without serial numbers or identifiers (written
-at 1dc85c21, SG2 B2-F02; unchanged since). No code reads it yet: on 2026-10-16 no file under `crates/` or `xtask/`
-names `tests/machines/` or the profile's keys, and the 42 `hw_*` tests carry their ranges in their own code. Reading
-the profile and failing when none matches (testing.md §3) is still open (§10, open point 2).
+at 1dc85c21, SG2 B2-F02). The integrated GPU (1002:13C0) is switched off since about 2026-10-16: Windows, D3DKMT and
+ADLX do not list it (checked 2026-11-01), and its `[[gpu]]` table says `enabled = false` (2026-11-01). The reader
+`tests/machines/profile.rs` (test code only, std only; its documentation lists the keys tests read) serves three
+`hw` tests. Two check the integrated GPU, `perfy-collect` `hw_this_machines_inventory` and `perfy-agent`
+`hw_adlx_values_are_in_this_machines_ranges`: they check its values while the profile says it is on, and that it is
+not listed while the profile says it is switched off. The third, `perfy-collect`
+`inventory::battery::tests::hw_this_desktops_battery_sleep_and_chassis_facts_are_the_profiles` (LAP-05), checks the
+battery, lid, Modern Standby and chassis facts against the `[power]` table (`system_battery`, `lid`,
+`modern_standby`, `chassis`). The other `hw_*` tests (48 in all on 2026-11-02, 42 on 2026-10-16) carry their ranges
+in their own code; detecting the profile and failing when none matches (testing.md §3) is still open (§10, open
+point 2).
 
 ## 8. PawnIO and the NZXT Kraken (M9)
 
@@ -387,7 +410,7 @@ The installed broker reads the board sensors, Tctl, the CCD and the DIMM tempera
 
 ### 8.1 Non-elevated checks (2026-10-05)
 
-What was checked on this machine without elevation, without opening the PawnIO device and without loading a module:
+These checks ran on this machine without elevation. They left the PawnIO device closed and loaded no module.
 
 | Check | Result |
 |---|---|
@@ -404,7 +427,7 @@ What was checked on this machine without elevation, without opening the PawnIO d
   and `PawnIOLib.dll` by SHA-256, version and signer `namazso.eu`) and three official signed modules of release 0.2.11
   by size and SHA-256: `LpcIO.bin`, `AMDFamily17.bin`, `SmbusPIIX4.bin`. The Broker feature installs them with their
   `COPYING` into `C:\Program Files\Perfy\pawnio\` (M9.13). Vendor code run as SYSTEM keeps hash pins (DEC-101).
-- IntelMSR: allow-listed for seven read-only MSRs, without a pin, so the helper never loads it (§9).
+- IntelMSR: allow-listed for seven read-only MSRs and unpinned, so the helper does not load it (§9).
 - Calls: only the `Call` values of `crates/perfy-broker/src/broker/pawnio_calls.rs` reach `pawnio_execute`. Their
   writes are the reading-related list of AGENTS.md §6 (DEC-107): the Super I/O configuration keys, index writes and
   device select 0x0B, the module's BAR scan, the NCT6687D page and index registers, the SMN index of AMDFamily17, the
@@ -446,7 +469,7 @@ write path and Perfy has no cooler command encoder (SG5-F07, SG5-F21; source sca
 `the_agent_and_the_hid_layer_never_write_to_a_device`, `the_cooler_module_has_no_output_encoder`). Measured as the
 user on 2026-10-05 (§8.1) and by the released agent on 2026-10-10 (coolant 38.9 °C, pump 1 560 rpm, live audit LB);
 the `hw` tests `hw_the_kraken_interface_is_found_and_read_passively` and `hw_the_real_source_reads_the_kraken` check
-it here. Placement A holds: no driver, the user's session (sensors.md §11).
+it here. Placement A holds: the agent reads the cooler in the user's session, without a driver (sensors.md §11).
 
 ## 9. CPU support beyond this machine
 
@@ -464,25 +487,28 @@ AMD only, so every path outside the 9950X3D is tested on synthetic layouts, fixt
 | Classifier and advice | family-aware limits (CS-F01 plateau rule, CS-F02 thermal limit from cHTC or TjMax), tags 38-43, advice D12-D14 | fixtures F16-F21 only; the CPU facts table is checked against the vendor's data for the 9950X3D only (`CHECKED_CPU_FACTS`), the other rows are offline knowledge for the user to confirm (#59) |
 | Ryzen Master SDK | the one allow-listed SDK build; `VendorNotSupported` on Intel (cpu-support.md §4.5) | this CPU only *(unverified on other Ryzen)* |
 
-IntelMSR state (2026-10-16):
+IntelMSR state (2026-10-16, rechecked in the code and PROGRESS.md on 2026-11-02):
 
 - Integrated in the broker (504a79b3..6092ac97; cpu-support.md §4.2, §9.2): `Module::IntelMsr` serves `GenuineIntel`
-  only and needs no bus mutex. It has no `ModulePin`, so the helper never loads it; on an Intel CPU the lane reports
-  `msr=none` with `NotPinned`. On this AMD machine the module is not admitted (`Module::serves`).
-- Nothing has run elevated or on an Intel CPU. The security review
+  only and needs no bus mutex. It has no `ModulePin`, so the helper does not load it; on an Intel CPU the lane
+  reports `msr=none` with `NotPinned`. On this AMD machine `Module::serves` rejects the module.
+- The IntelMSR code has run only in non-elevated tests on this AMD machine, against a fake module. The security review
   [N3-review-2026-10-15-intel-msr.md](../security/audits/N3-review-2026-10-15-intel-msr.md) measured the AMD helper
   path as unchanged (the golden transcript has the same SHA-256 on the base and on the tip) and found that the diff
   may ship to this machine with IntelMSR unpinned; its follow-ups are in
   [N3-review-2026-10-15-bfollow.md](../security/audits/N3-review-2026-10-15-bfollow.md).
-- Before CP.2 pins the module and runs a staged batch on an Intel machine: next step 66 (CP2-PREP: N3F-F01 to F06,
-  N3B-F02 to F10). The Hardware support card marks Intel readings unchecked (`INTEL_READINGS_CHECKED = false`).
-- Other board chips than the NCT6687D-R (compatibility.md §3.3, CP.3) have no register map in Perfy.
+- Next step 66 (CP2-PREP: N3F-F01 to F06, N3B-F02 to F10) comes before CP.2 pins the module and runs a staged batch
+  on an Intel machine. Its broker part was done in N4 (b46642bf..c1a3730a), N3B-F07 by CP2-07 and N3F-F05 and F06 by
+  CP2-10. CP2-08A, CP2-08B, CP2-11, N3B-F10 and the #GP code at the CP.2 gate remain (PROGRESS.md, 2026-11-02). The
+  Hardware support card marks Intel readings unchecked (`INTEL_READINGS_CHECKED = false`).
+- Perfy has a register map for the NCT6687D-R only; other board chips (compatibility.md §3.3, CP.3) have none yet.
 
 ## 10. Open points
 
 1. Installed collector: no `Get-ProcessMitigation` readback (SG2-16) of the collector or the agent (SG6D-F05); the
    providers themselves are measured under the set (§3.3).
-2. The `hw` tests do not read the machine profile, and no test fails when none matches (§7; testing.md §3).
+2. Only three `hw` tests read the machine profile (the integrated GPU's `enabled` key and the `[power]` table), and
+   no test fails when none matches (§7; testing.md §3).
 3. SG2R-F08 items not collected: SG2-11, SG2-43, SG2-48 and the Perflib event check (§3.3).
 4. PawnIO: the devices line with the detection retry (`ccd=2`), the DR system-fan registers and the inputs added at
    ab26c25b, at the next staged PawnIO batch (§8.3); the configuration slot (0x2E or 0x4E) is not recorded.
@@ -502,3 +528,5 @@ IntelMSR state (2026-10-16):
 | M3b, SG2R-F08 | §3.3, §4: providers on the installed service; mitigation readback still missing | live audits LB and LC, SG6D-F05 |
 | CPU-SUPPORT (#59, #66) | §9: other Ryzen and Intel, IntelMSR unpinned | [cpu-support.md](../design/cpu-support.md), N3 reviews |
 | DEC-151 | §3.2, §3.3: Hardware support card as the user-facing status | `crates/perfy/src/ui/support.rs` |
+| hw profile (2026-11-01) | §7, §10: the integrated GPU switched off, `enabled = false`, first reader `tests/machines/profile.rs` | hw tier runs of 2026-11-01 (perfy-collect, perfy-agent) |
+| LAP-03 to LAP-05, NPU-EXCLUDE, ADAPTER-DOCTOR (2026-11-01) | §2: the laptop-scope probe; §3.1: the `power mode` and `battery` providers | sensors.md §5.1 and §18, DEC-164 |

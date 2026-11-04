@@ -17,6 +17,7 @@
 //! quantized at the series resolution, mapped with the slow-group window and the stored form of the rows,
 //! default classifier settings and machine facts. Every configuration sees the same hints.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
 use perfy_analyze::mapper::{Layout, MachineFacts, Mapper, stored_second};

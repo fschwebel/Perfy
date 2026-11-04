@@ -40,11 +40,12 @@ pub const DEFAULT_SIDE: usize = 2;
 /// How far back the default change anchor may lie, µs (UIR-D18).
 pub const ANCHOR_WINDOW_US: i64 = 30 * 86_400 * 1_000_000;
 /// Workloads offered as a filter (codes of analytics.md §4); `None`: all sessions.
-pub const WORKLOADS: [(Option<u8>, &str); 8] = [
+pub const WORKLOADS: [(Option<u8>, &str); 9] = [
     (None, "All sessions"),
     (Some(2), "Gaming sessions"),
     (Some(1), "VR sessions"),
     (Some(3), "Compiling sessions"),
+    (Some(8), "Rendering sessions"),
     (Some(4), "Local AI sessions"),
     (Some(5), "Virtual machine sessions"),
     (Some(6), "Media sessions"),
@@ -635,7 +636,8 @@ pub fn estimate(p: &FormatProfile, e: Option<&EstimateLine>, unit: &str, plus: b
     }
 }
 
-/// The change B − A with its share of A: "−26 s (−8.6 %) [−28 s to −25 s]"; no share when A's mean is 0.
+/// The change B − A with its share of A: "−26 s (−8.6 %) [−28 s to −25 s]"; no share when A's mean is 0, nor for a
+/// temperature, whose zero is arbitrary (LE-18: "GPU temperature −19.3 °C (−42.1 %)").
 pub fn change(p: &FormatProfile, m: &MetricLine, unit: &str) -> String {
     let Some(d) = &m.diff else {
         return "\u{2013}".to_owned();
@@ -643,7 +645,7 @@ pub fn change(p: &FormatProfile, m: &MetricLine, unit: &str) -> String {
     let share =
         m.a.as_ref()
             .map(|a| a.mean)
-            .filter(|a| *a != 0.0 && a.is_finite())
+            .filter(|a| *a != 0.0 && a.is_finite() && unit != "°C")
             .map(|a| {
                 format!(
                     " ({})",
@@ -1164,16 +1166,23 @@ fn rows(app: &App, r: &CompareReply, comparable: bool) -> Vec<Row> {
         .filter(|l| !(glossary::negligible_share(l.a) && glossary::negligible_share(l.b)))
         .collect();
     if !shown.is_empty() {
+        // LE-18: each side lists its own limiters only; a share that rounds to 0.0 % on this side is left out
+        // ("GPU ... 0.0 %, CPU (single thread) 25.2 %, Disk D: ... 0.0 %").
         let list = |of: fn(&perfy_wire::advice::LimiterPair) -> f32| {
-            shown
+            let named: Vec<String> = shown
                 .iter()
+                .filter(|l| !glossary::negligible_share(of(l)))
                 .map(|l| {
                     let (name, _) = glossary::share_name_with(&s(l.name.as_str()), &devices);
                     let share = p.number(f64::from(of(l)) * 100.0, 1);
                     format!("{name} {}", crate::ui::format::with_unit(&share, "%"))
                 })
-                .collect::<Vec<_>>()
-                .join(", ")
+                .collect();
+            if named.is_empty() {
+                "none".to_owned()
+            } else {
+                named.join(", ")
+            }
         };
         let codes: Vec<String> = r.limiters.iter().map(|l| s(l.name.as_str())).collect();
         let value = |name: &str, text: String| Cell::Value {
@@ -1285,7 +1294,7 @@ mod tests {
     const DAY: i64 = 86_400;
 
     /// LUI-10: the changes of one second form one anchor named by their subjects; a burst of agent facts is not
-    /// meaningful, a memory change is.
+    /// meaningful, a memory change is. 85b: an added disk is named by its model, not its list position ("Disk 2").
     #[test]
     fn the_changes_of_one_second_form_one_anchor() {
         let line = |at: i64, kind, text: &str| perfy_wire::advice::EventLine {
@@ -1327,7 +1336,7 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(
             list[0].text,
-            "Game Mode on -> not recorded, BitLocker C: on -> not recorded, Disk 2 added"
+            "Game Mode on -> not recorded, BitLocker C: on -> not recorded, Disk Example SSD added"
         );
         assert_eq!(list[0].at, Timestamp::from_micros(t));
         assert!(!list[0].meaningful);
@@ -1681,6 +1690,43 @@ mod tests {
             estimate(&fr, Some(&fps), "fps", false),
             "60,0\u{a0}fps [58,0 to 62,0]"
         );
+    }
+
+    /// LE-18: a temperature change has no share of A, whose zero is arbitrary; before, it read
+    /// "−19.3 °C (−42.1 %) [...]".
+    #[test]
+    fn a_temperature_change_has_no_share_of_a() {
+        let p = FormatProfile::with_style(crate::ui::format::NumberStyle::Point, utc());
+        let est = |mean, lo, hi| EstimateLine {
+            n: 4,
+            mean,
+            lo: Some(lo),
+            hi: Some(hi),
+        };
+        let m = MetricLine {
+            name: Line("GPU temperature".to_owned()),
+            unit: Line("°C".to_owned()),
+            higher_better: Some(false),
+            a: Some(est(45.8, 45.0, 46.6)),
+            b: Some(est(26.5, 26.0, 27.0)),
+            diff: Some(est(-19.3, -20.1, -18.5)),
+        };
+        assert_eq!(
+            change(&p, &m, "°C"),
+            "\u{2212}19.3\u{a0}°C [\u{2212}20.1 to \u{2212}18.5]"
+        );
+    }
+
+    /// DEC-172: Compare offers every workload's sessions once, Rendering among them.
+    #[test]
+    fn compare_offers_every_workload_once() {
+        let mut codes: Vec<u8> = WORKLOADS.iter().filter_map(|(c, _)| *c).collect();
+        codes.sort_unstable();
+        assert_eq!(
+            codes,
+            (1..=perfy_wire::timeline::MAX_WORKLOAD).collect::<Vec<u8>>()
+        );
+        assert!(WORKLOADS.contains(&(Some(8), "Rendering sessions")));
     }
 
     #[test]

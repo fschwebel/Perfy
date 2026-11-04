@@ -218,12 +218,13 @@ pub fn resource_text(r: ResourceId) -> String {
     }
 }
 
-/// The display name of a label state ("Capped").
+/// The display name of a label state ("Capped"), as the window names it (`perfy` `ui::glossary::state`): "Not
+/// limited" for UNCONSTRAINED (LE-22, the user's decision U27 A).
 pub fn state_text(s: State) -> &'static str {
     match s {
         State::Idle => "Idle",
         State::Limited => "Limited",
-        State::Unconstrained => "Unconstrained",
+        State::Unconstrained => "Not limited",
         State::Capped => "Capped",
     }
 }
@@ -253,6 +254,7 @@ pub fn workload_text(w: Workload) -> &'static str {
         Workload::Vm => "Virtual machine",
         Workload::Media => "Media",
         Workload::Other => "Other",
+        Workload::Render => "Render",
     }
 }
 
@@ -284,20 +286,37 @@ impl Explanation {
         let l = &self.label;
         let mut s = String::new();
         let _ = writeln!(s, "second {} s UTC", l.t.micros().div_euclid(1_000_000));
-        let _ = writeln!(
-            s,
-            "state {}, dominant {}, reason {}, confidence {:.2} ({:?}), workload {}",
-            state_text(l.state),
-            l.dominant.map_or_else(|| "-".into(), resource_text),
-            l.reason.map_or("-", reason_text),
-            l.confidence,
-            class(l.confidence),
-            l.workload.map_or("-", workload_text),
-        );
+        // LV-SR-02: a second without a label has no state or confidence to show; the note says why.
+        let labelled = l.is_labelled();
+        if labelled {
+            let _ = writeln!(
+                s,
+                "state {}, dominant {}, reason {}, confidence {:.2} ({:?}), workload {}",
+                state_text(l.state),
+                l.dominant.map_or_else(|| "-".into(), resource_text),
+                l.reason.map_or("-", reason_text),
+                l.confidence,
+                class(l.confidence),
+                l.workload.map_or("-", workload_text),
+            );
+        } else {
+            let note = self
+                .dominant_notes
+                .iter()
+                .find(|n| n.starts_with("no label"))
+                .map_or("no label", String::as_str);
+            let _ = writeln!(s, "state -, {note}");
+        }
         let _ = writeln!(
             s,
             "idle gate: {}",
-            if self.active { "active" } else { "idle" }
+            if self.active {
+                "active"
+            } else if labelled {
+                "idle"
+            } else {
+                "cannot judge"
+            }
         );
         for g in &self.gate {
             let _ = writeln!(s, "  [{}] {}", if g.holds { "x" } else { " " }, g.condition);

@@ -224,6 +224,24 @@ pub fn pending_blocks(
     rows.collect()
 }
 
+/// The ticks of every sealed block of the label group (RELABEL-PROGRESS, DEC-170: the whole of what a relabel
+/// covers), one aggregate over the group's ticks rows. Summed in `f64` (`TOTAL`, which never overflows) and capped:
+/// a sum beyond `u64` gives `u64::MAX` (the schema keeps each count at 0 or more), never an error or a panic
+/// (N3R-F11).
+pub fn label_seconds(conn: &Connection, labels: &LabelSeries) -> rusqlite::Result<u64> {
+    let total: f64 = conn.query_row(
+        "SELECT TOTAL(tick_count) FROM raw_ticks WHERE sample_group = ?1",
+        [i64::from(labels.group.0)],
+        |r| r.get(0),
+    )?;
+    Ok(if total.is_finite() && total > 0.0 {
+        // `as` saturates at u64::MAX.
+        total as u64
+    } else {
+        0
+    })
+}
+
 /// The stored ticks row of a block: its blob and tick count (`None`: no such block).
 pub fn ticks_row(
     conn: &Connection,

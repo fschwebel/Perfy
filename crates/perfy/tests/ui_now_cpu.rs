@@ -6,6 +6,8 @@
 //! The data is the recorded E2E trace with the vendor-source fixture (`common::fixture_trace`) plus a 2 CCD x 8 core
 //! x 2 SMT topology with constant values, the class of the gallery machine.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;

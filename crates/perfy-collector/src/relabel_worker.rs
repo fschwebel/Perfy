@@ -14,6 +14,9 @@
 //!   gives back whenever it sleeps, pauses, waits for a commit or idles; while an Advice evaluation runs or waits it
 //!   takes none, and a step ends at its next pacing point when an evaluation asks. So the two never read at the
 //!   same time and their memory peaks do not add up.
+//! - Progress ([`Progress`], RELABEL-PROGRESS, DEC-170): the stored label seconds done and left over the whole
+//!   store, from each listing, the blocks settled since and the ticks the current plan has replayed, and why it does
+//!   not progress ([`Status::pause`]); every change is published to the self-cost series `self.relabel.*`.
 //! - AGENTS.md §15: a block that cannot be planned (a row that does not decode, a panic of the classifier, caught
 //!   per block) is logged and recorded as kept for the version, and the pass goes on; a block whose commit is refused
 //!   for a reason that may last (a refused rewrite, a constraint, a damaged page) is failed the same way after
@@ -30,6 +33,7 @@ use perfy_analyze::label::State;
 use perfy_analyze::pipeline::TickLabel;
 use perfy_analyze::score::{ResourceId, ResourceKind};
 use perfy_analyze::workload::Workload;
+use perfy_collect::providers::self_cost::{RelabelNote, RelabelPause};
 use perfy_model::identity::{EntityKey, SeriesDesc, SeriesId};
 use perfy_model::inventory::Snapshot;
 use perfy_model::log::Logger;
@@ -60,6 +64,11 @@ pub const REFUSALS: u32 = 3;
 pub const TRANSIENTS: u32 = 3;
 /// The longest single sleep, so that a stop is seen promptly.
 const SLEEP_CHUNK: Duration = Duration::from_millis(100);
+/// The most wall time one step counts as busy time [P]. A step is the planning work between two pacing points
+/// (about [`Budget::step_ms`]); one longer than this spans a sleep of the PC, since `Instant` counts the time slept
+/// (QPC; LE-01, BC-2680). Counted whole, a night's sleep would become busy time in `self.relabel.busy` and a rest
+/// of 19 nights at [`BUDGET`].
+pub const STEP_COUNTED_MAX: Duration = Duration::from_secs(10);
 /// How often a pause condition is checked again.
 const PAUSE_POLL: Duration = Duration::from_secs(1);
 /// Errors logged per kind and pass, at most.
@@ -73,12 +82,16 @@ pub const IDLE_WAIT: Duration = Duration::from_secs(600);
 /// VR second, and a LIMITED second whose bottleneck the relabel competes for: memory (MEM), commit (COMMIT) or the
 /// disk that holds the store. A LIMITED second of another resource (a build saturating the CPU) does not pause it:
 /// the below-normal priority and the budget keep it behind. The latest such second is noted on the monotonic clock,
-/// so a step of the system clock neither extends nor shortens the pause.
+/// so a step of the system clock neither extends nor shortens the pause. The latest second of each kind (a game, a
+/// VR app, a LIMITED second) is kept apart, so the pause says which one holds it (RELABEL-PROGRESS, DEC-170).
 #[derive(Debug)]
 pub struct LiveLoad {
     origin: Instant,
-    /// Nanoseconds from `origin` to the latest loaded note, plus one (0: none yet).
-    last: AtomicU64,
+    /// Nanoseconds from `origin` to the latest loaded note of each kind (game, VR, LIMITED), plus one (0: none
+    /// yet).
+    game: AtomicU64,
+    vr: AtomicU64,
+    limited: AtomicU64,
     /// The model of the disk that holds the store ([`store_disk_model`]; `None`: unknown, any disk counts).
     store_disk: Option<String>,
 }
@@ -93,20 +106,29 @@ impl LiveLoad {
     pub fn new(store_disk: Option<String>) -> LiveLoad {
         LiveLoad {
             origin: Instant::now(),
-            last: AtomicU64::new(0),
+            game: AtomicU64::new(0),
+            vr: AtomicU64::new(0),
+            limited: AtomicU64::new(0),
             store_disk,
         }
     }
 
-    /// Whether `label` pauses the relabel; `bound` maps its resources to their entities (the engine's binding).
-    pub fn loads(&self, label: &TickLabel, bound: &[(ResourceId, EntityKey)]) -> bool {
-        if matches!(label.workload, Some(Workload::Game | Workload::Vr)) {
-            return true;
+    /// Why `label` pauses the relabel: [`RelabelPause::Game`], [`RelabelPause::Vr`] or [`RelabelPause::Limited`]
+    /// (`None`: it does not); `bound` maps its resources to their entities (the engine's binding).
+    pub fn load(
+        &self,
+        label: &TickLabel,
+        bound: &[(ResourceId, EntityKey)],
+    ) -> Option<RelabelPause> {
+        match label.workload {
+            Some(Workload::Game) => return Some(RelabelPause::Game),
+            Some(Workload::Vr) => return Some(RelabelPause::Vr),
+            _ => {}
         }
         if label.state != State::Limited {
-            return false;
+            return None;
         }
-        match label.dominant {
+        let competes = match label.dominant {
             Some(r) if matches!(r.kind, ResourceKind::Mem | ResourceKind::Commit) => true,
             Some(r) if r.kind == ResourceKind::Disk => {
                 self.store_disk.as_deref().is_none_or(|store| {
@@ -118,6 +140,17 @@ impl LiveLoad {
                 })
             }
             _ => false,
+        };
+        competes.then_some(RelabelPause::Limited)
+    }
+
+    /// The note of a kind of load.
+    fn slot(&self, kind: RelabelPause) -> Option<&AtomicU64> {
+        match kind {
+            RelabelPause::Game => Some(&self.game),
+            RelabelPause::Vr => Some(&self.vr),
+            RelabelPause::Limited => Some(&self.limited),
+            _ => None,
         }
     }
 
@@ -128,26 +161,35 @@ impl LiveLoad {
 
     /// [`LiveLoad::note`] at `at`.
     pub fn note_at(&self, label: &TickLabel, bound: &[(ResourceId, EntityKey)], at: Instant) {
-        if self.loads(label, bound) {
+        if let Some(slot) = self.load(label, bound).and_then(|k| self.slot(k)) {
             let ns = u64::try_from(at.saturating_duration_since(self.origin).as_nanos())
                 .unwrap_or(u64::MAX);
-            self.last.fetch_max(ns.saturating_add(1), Ordering::Relaxed);
+            slot.fetch_max(ns.saturating_add(1), Ordering::Relaxed);
         }
     }
 
-    /// Whether a loaded second was noted within [`LOAD_WINDOW`].
-    pub fn loaded(&self) -> bool {
-        self.loaded_at(Instant::now())
+    /// Why the relabel pauses: the kind of the loaded seconds noted within [`LOAD_WINDOW`], a game before a VR app
+    /// before a LIMITED second (`None`: none).
+    pub fn pause(&self) -> Option<RelabelPause> {
+        self.pause_at(Instant::now())
     }
 
-    /// Whether a loaded second was noted within [`LOAD_WINDOW`] before `now`.
-    pub fn loaded_at(&self, now: Instant) -> bool {
-        let last = self.last.load(Ordering::Relaxed);
-        last > 0
-            && self
-                .origin
-                .checked_add(Duration::from_nanos(last.saturating_sub(1)))
-                .is_some_and(|noted| now.saturating_duration_since(noted) <= LOAD_WINDOW)
+    /// [`LiveLoad::pause`] at `now`.
+    pub fn pause_at(&self, now: Instant) -> Option<RelabelPause> {
+        [RelabelPause::Game, RelabelPause::Vr, RelabelPause::Limited]
+            .into_iter()
+            .find(|k| {
+                self.slot(*k).is_some_and(|slot| {
+                    let last = slot.load(Ordering::Relaxed);
+                    last > 0
+                        && self
+                            .origin
+                            .checked_add(Duration::from_nanos(last.saturating_sub(1)))
+                            .is_some_and(|noted| {
+                                now.saturating_duration_since(noted) <= LOAD_WINDOW
+                            })
+                })
+            })
     }
 }
 
@@ -191,7 +233,22 @@ pub const BUDGET: Budget = Budget {
 };
 
 /// Why the relabel waits (`None`: it may work).
-pub type PauseCheck<'a> = dyn Fn() -> Option<&'static str> + 'a;
+pub type PauseCheck<'a> = dyn Fn() -> Option<RelabelPause> + 'a;
+
+/// The words of a pause, for the log and the console host's status line.
+pub fn pause_text(pause: RelabelPause) -> &'static str {
+    match pause {
+        RelabelPause::None => "it runs",
+        RelabelPause::Game => "a game ran in the last minute",
+        RelabelPause::Vr => "a VR app ran in the last minute",
+        RelabelPause::Limited => {
+            "memory, commit or the store's disk was saturated in the last minute"
+        }
+        RelabelPause::Battery => "the PC runs on battery",
+        RelabelPause::DiskFull => "the store's disk is full",
+        RelabelPause::Waiting => "the blocks left wait for newer data to be sealed or for a retry",
+    }
+}
 
 /// The relabel thread's read turn ([`ReadTurns`]): taken before every read phase, given back while the thread
 /// sleeps, pauses, waits for a commit or idles. Without turns (no Advice worker in the process) it is always free.
@@ -321,14 +378,21 @@ impl<'a> Pacer<'a> {
 
     /// Ends the current step whatever its length: sleeps for the budget, then waits while paused.
     pub fn end_step(&mut self) -> bool {
-        let worked = self.step_started.elapsed();
+        let (worked, rest) = step_cost(self.step_started.elapsed(), self.budget);
         self.busy += worked;
         // `self.relabel.busy` (N3R-F09): the own-cost card and doctor name the relabel when it runs.
         perfy_collect::providers::self_cost::note_relabel_busy(worked);
-        let ms = self.budget.ms_per_s.clamp(1, 1000);
-        let rest = worked.saturating_mul(1000 - ms) / ms;
         self.rest(rest)
     }
+}
+
+/// The busy time a step of `wall` counts (at most [`STEP_COUNTED_MAX`]) and the rest after it that keeps the
+/// busy time within `budget`.
+pub fn step_cost(wall: Duration, budget: Budget) -> (Duration, Duration) {
+    let worked = wall.min(STEP_COUNTED_MAX);
+    let ms = budget.ms_per_s.clamp(1, 1000);
+    let rest = worked.saturating_mul(1000 - ms) / ms;
+    (worked, rest)
 }
 
 /// The writer thread as the worker uses it: [`FrameSender`] in the host; tests wrap it to refuse rewrites.
@@ -360,10 +424,14 @@ impl Committer for FrameSender {
     }
 }
 
-/// The planner's host on the worker thread: the pacer, and registration through the writer thread.
+/// The planner's host on the worker thread: the pacer, registration through the writer thread, and the progress
+/// in the block.
 struct WorkerHost<'a, 'b> {
     pacer: &'a mut Pacer<'b>,
     sender: &'a dyn Committer,
+    status: &'a Mutex<Status>,
+    /// The block's tick count (the listing's).
+    ticks: u64,
 }
 
 impl Host for WorkerHost<'_, '_> {
@@ -374,17 +442,81 @@ impl Host for WorkerHost<'_, '_> {
     fn register(&mut self, desc: &SeriesDesc) -> Result<SeriesId, String> {
         self.sender.register(desc)
     }
+
+    fn progress(&mut self, ticks: u64) {
+        let ticks = ticks.min(self.ticks);
+        set_status(self.status, |s| {
+            if let Some(p) = &mut s.progress {
+                p.in_block = ticks.min(p.pending);
+            }
+        });
+    }
 }
 
 /// What the worker is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Phase {
-    /// Nothing older to relabel (or not looked yet).
+    /// Nothing older to relabel, nothing it can plan now (blocks waiting for a seal or a retry), or not looked
+    /// yet.
     #[default]
     Idle,
     Working,
     /// Waiting for a pause condition to end.
-    Paused(&'static str),
+    Paused(RelabelPause),
+}
+
+/// The whole-store progress of the relabel (RELABEL-PROGRESS, DEC-170), in ticks of the label group (one per
+/// second): from its last listing of the store, and the blocks done since. Stored counts are summed with saturation
+/// (N3R-F11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Progress {
+    /// Ticks of every sealed label block at the listing (at least `pending + skipped`).
+    pub total: u64,
+    /// Ticks of the listed blocks still to do: the blocks waiting for a seal included, the skipped ones not.
+    pub pending: u64,
+    /// Ticks of the listed blocks skipped until the process restarts (neither done nor left).
+    pub skipped: u64,
+    /// Ticks of the current block that its plan has replayed (at most `pending`).
+    pub in_block: u64,
+}
+
+impl Progress {
+    /// The ticks still to do (`self.relabel.pending`).
+    pub fn left(&self) -> u64 {
+        self.pending.saturating_sub(self.in_block)
+    }
+
+    /// The ticks the relabel need not do (`self.relabel.done`).
+    pub fn done(&self) -> u64 {
+        self.total
+            .saturating_sub(self.left())
+            .saturating_sub(self.skipped)
+    }
+
+    /// A block left the list: done (rewritten, kept, gone), or skipped until the process restarts; the next one
+    /// starts from its beginning.
+    fn settle(&mut self, ticks: u64, settled: Settled) {
+        self.in_block = 0;
+        match settled {
+            Settled::Pending => {}
+            Settled::Done => self.pending = self.pending.saturating_sub(ticks),
+            Settled::Skipped => {
+                self.pending = self.pending.saturating_sub(ticks);
+                self.skipped = self.skipped.saturating_add(ticks);
+            }
+        }
+    }
+}
+
+/// What became of a block for the progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// It stays pending (not ready, a transient error, a refusal to try again, a commit that failed).
+    Pending,
+    /// Rewritten, recorded as kept, merged or deleted meanwhile, or nothing to do.
+    Done,
+    /// Skipped until the process restarts.
+    Skipped,
 }
 
 /// Totals of the current or last pass.
@@ -393,6 +525,8 @@ pub struct Totals {
     /// Blocks rewritten.
     pub blocks: u64,
     pub relabelled: u64,
+    /// Of `relabelled`, the seconds the new rules leave without a label (LV-03, LV-SR-10).
+    pub unlabelled: u64,
     pub kept: u64,
     /// Rewrites that found their block changed (compacted or deleted), and plans not ready yet.
     pub stale: u64,
@@ -421,6 +555,20 @@ pub struct Status {
     pub phase: Phase,
     pub totals: Totals,
     pub last_error: Option<String>,
+    /// The whole-store progress (`None` before the first listing of the store).
+    pub progress: Option<Progress>,
+}
+
+impl Status {
+    /// Why the relabel does not progress (`self.relabel.pause`).
+    pub fn pause(&self) -> RelabelPause {
+        match self.phase {
+            Phase::Paused(p) => p,
+            Phase::Working => RelabelPause::None,
+            Phase::Idle if self.progress.is_some_and(|p| p.left() > 0) => RelabelPause::Waiting,
+            Phase::Idle => RelabelPause::None,
+        }
+    }
 }
 
 /// What the worker needs.
@@ -463,7 +611,11 @@ impl Worker {
             let status = Arc::clone(&status);
             std::thread::Builder::new()
                 .name("perfy-relabel".to_owned())
-                .spawn(move || run(&options, &stop, &status))?
+                .spawn(move || {
+                    // N125-SR-02: the progress series stop when the thread ends, however it ends.
+                    let _clear = ClearNote;
+                    run(&options, &stop, &status);
+                })?
         };
         Ok(Worker {
             stop,
@@ -514,10 +666,35 @@ impl Drop for Worker {
     }
 }
 
+/// Changes the worker's state and publishes its progress to the self-cost series (RELABEL-PROGRESS, DEC-170), once
+/// the store was listed.
 fn set_status(status: &Mutex<Status>, f: impl FnOnce(&mut Status)) {
     if let Ok(mut s) = status.lock() {
         f(&mut s);
+        if let Some(note) = published(&s) {
+            perfy_collect::providers::self_cost::note_relabel(note);
+        }
     }
+}
+
+/// Withdraws the published progress when dropped: the relabel thread holds one, so a thread that ends (a stop, or a
+/// panic outside the per-block catch) is not shown as running with a count that never falls (N125-SR-02).
+struct ClearNote;
+
+impl Drop for ClearNote {
+    fn drop(&mut self) {
+        perfy_collect::providers::self_cost::clear_relabel();
+    }
+}
+
+/// What the self-cost series show of `status` (`None` before the first listing of the store).
+fn published(status: &Status) -> Option<RelabelNote> {
+    status.progress.map(|p| RelabelNote {
+        done: p.done(),
+        pending: p.left(),
+        in_block: p.in_block.min(p.pending),
+        pause: status.pause(),
+    })
 }
 
 /// Sleeps up to `d`, waking every [`SLEEP_CHUNK`] to see a stop; false once stopped.
@@ -532,16 +709,53 @@ fn wait(stop: &AtomicBool, d: Duration) -> bool {
     !stop.load(Ordering::Relaxed)
 }
 
-/// The pending blocks, newest first, and the end of the sealed data.
-fn pending(db: &Path, version: u32) -> Result<(Vec<PendingBlock>, Option<Timestamp>), String> {
+/// What a listing of the store found.
+struct Listing {
+    /// The pending blocks, newest first.
+    blocks: Vec<PendingBlock>,
+    /// The end of the sealed data.
+    sealed_to: Option<Timestamp>,
+    /// The ticks of every sealed label block.
+    total: u64,
+}
+
+/// Lists the store in one view.
+fn pending(db: &Path, version: u32) -> Result<Listing, String> {
     let view = sealed(db)?;
     let Some(labels) = view.label_series().map_err(|e| e.to_string())? else {
-        return Ok((Vec::new(), None));
+        return Ok(Listing {
+            blocks: Vec::new(),
+            sealed_to: None,
+            total: 0,
+        });
     };
     let blocks = view
         .pending_relabel(&labels, version)
         .map_err(|e| e.to_string())?;
-    Ok((blocks, sealed_end(&view, &labels)?))
+    let total = view.label_seconds(&labels).map_err(|e| e.to_string())?;
+    Ok(Listing {
+        blocks,
+        sealed_to: sealed_end(&view, &labels)?,
+        total,
+    })
+}
+
+/// The progress at a listing: the listed blocks are pending unless skipped until the process restarts.
+fn listed_progress(listing: &Listing, given_up: &HashSet<i64>) -> Progress {
+    let (mut pending, mut skipped) = (0u64, 0u64);
+    for b in &listing.blocks {
+        if given_up.contains(&b.start.micros()) {
+            skipped = skipped.saturating_add(b.tick_count);
+        } else {
+            pending = pending.saturating_add(b.tick_count);
+        }
+    }
+    Progress {
+        total: listing.total.max(pending.saturating_add(skipped)),
+        pending,
+        skipped,
+        in_block: 0,
+    }
 }
 
 /// The block a plan is about to read: its group and ticks row (`None`: gone meanwhile).
@@ -600,7 +814,12 @@ enum Outcome {
 }
 
 /// Plans one block within the pacer; a panic of the planner is caught here.
-fn plan(o: &Options, pacer: &mut Pacer<'_>, start: Timestamp) -> Outcome {
+fn plan(
+    o: &Options,
+    pacer: &mut Pacer<'_>,
+    block: PendingBlock,
+    status: &Mutex<Status>,
+) -> Outcome {
     let cfg = (o.config)();
     let planned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !pacer.wait_while_paused() {
@@ -610,8 +829,10 @@ fn plan(o: &Options, pacer: &mut Pacer<'_>, start: Timestamp) -> Outcome {
             let mut host = WorkerHost {
                 pacer: &mut *pacer,
                 sender: &*o.sender,
+                status,
+                ticks: block.tick_count,
             };
-            plan_block(&o.db, start, o.version, &cfg, &mut host)
+            plan_block(&o.db, block.start, o.version, &cfg, &mut host)
         };
         // The plan's last step, before the commit.
         if !pacer.end_step() {
@@ -642,16 +863,10 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
     let pause_check = {
         let live = Arc::clone(&o.live);
         let battery = Arc::clone(&o.on_battery);
-        move || -> Option<&'static str> {
-            let why = if live.loaded() {
-                Some(
-                    "a game, a VR app, or memory, commit or the store's disk saturated in the last minute",
-                )
-            } else if battery() {
-                Some("the PC runs on battery")
-            } else {
-                None
-            };
+        move || -> Option<RelabelPause> {
+            let why = live
+                .pause()
+                .or_else(|| battery().then_some(RelabelPause::Battery));
             set_status(status, |s| {
                 s.phase = why.map_or(Phase::Working, Phase::Paused);
             });
@@ -673,7 +888,7 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
         if !turn.take(stop) {
             return;
         }
-        let (blocks, sealed_to) = match pending(&o.db, o.version) {
+        let listing = match pending(&o.db, o.version) {
             Ok(found) => found,
             Err(e) => {
                 turn.release();
@@ -682,7 +897,10 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
                         .warn("relabel", &format!("pending blocks not read: {e}"));
                     logged += 1;
                 }
-                set_status(status, |s| s.last_error = Some(e));
+                set_status(status, |s| {
+                    s.last_error = Some(e);
+                    idle(s);
+                });
                 if !wait(stop, o.idle_wait) {
                     return;
                 }
@@ -691,10 +909,13 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
         };
         // Only the blocks still listed: a block merged into its day block by compaction is gone, and waiting for it
         // would keep the pass from ending (N3R-F10).
-        let listed: HashSet<i64> = blocks.iter().map(|b| b.start.micros()).collect();
+        let listed: HashSet<i64> = listing.blocks.iter().map(|b| b.start.micros()).collect();
         not_ready.retain(|start, _| listed.contains(start));
         per_block.retain(&listed);
-        let blocks: Vec<PendingBlock> = blocks
+        let progress = listed_progress(&listing, &per_block.given_up);
+        let sealed_to = listing.sealed_to;
+        let blocks: Vec<PendingBlock> = listing
+            .blocks
             .into_iter()
             .filter(|b| {
                 !per_block.given_up.contains(&b.start.micros())
@@ -703,6 +924,14 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
                         .is_none_or(|at| *at != sealed_to)
             })
             .collect();
+        // The progress of the listing, and Working when there is something to plan now (an idle worker with blocks
+        // left would read as waiting).
+        set_status(status, |s| {
+            s.progress = Some(progress);
+            if s.phase == Phase::Idle && !blocks.is_empty() {
+                s.phase = Phase::Working;
+            }
+        });
         if blocks.is_empty() {
             turn.release();
             if in_pass && not_ready.is_empty() {
@@ -737,27 +966,37 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
             // No plan while the disk is full: its rewrite would be refused (N3R-F05). The pass waits.
             if o.sender.disk_full() {
                 set_status(status, |s| {
-                    s.phase = Phase::Paused("the store's disk is full");
+                    s.phase = Phase::Paused(RelabelPause::DiskFull);
                     s.last_error = Some(RelabelRefusal::DiskFull.to_string());
                 });
                 break;
             }
+            // What became of the block, for the progress.
+            let settle = |settled: Settled| {
+                set_status(status, |s| {
+                    if let Some(p) = &mut s.progress {
+                        p.settle(block.tick_count, settled);
+                    }
+                });
+            };
             // The block as it is before the plan reads it: a failed plan records this one, not a block that replaced
             // it meanwhile (N3R-F01).
             let planned = match planned_block(&o.db, block.start) {
                 Ok(Some(p)) => p,
                 Ok(None) => {
+                    settle(Settled::Done);
                     progressed = true;
                     continue;
                 }
                 Err(e) => {
                     transient(o, status, block.start, &e, &mut logged, &mut per_block);
+                    settle(per_block.settled(block.start, Settled::Pending));
                     continue;
                 }
             };
             let outcome = {
                 let mut pacer = Pacer::new(o.budget, stop, &pause_check, &mut turn);
-                let outcome = plan(o, &mut pacer, block.start);
+                let outcome = plan(o, &mut pacer, block, status);
                 set_status(status, |s| s.totals.busy += pacer.busy);
                 outcome
             };
@@ -773,6 +1012,7 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
                             progressed |= done;
                             not_ready.remove(&block.start.micros());
                             per_block.refusals.remove(&block.start.micros());
+                            settle(Settled::Done);
                         }
                         Err(RelabelRefusal::Failed(e)) => {
                             // A refused rewrite, a constraint, a damaged page: the cause may last, so the block is
@@ -791,15 +1031,19 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
                                     per_block.give_up(block.start);
                                 }
                                 progressed = true;
-                            } else if logged < LOG_LIMIT {
-                                o.log.warn(
-                                    "relabel",
-                                    &format!(
-                                        "block {} not written ({n} of {REFUSALS}): {e}",
-                                        crate::format::utc(block.start)
-                                    ),
-                                );
-                                logged += 1;
+                                settle(per_block.settled(block.start, Settled::Done));
+                            } else {
+                                if logged < LOG_LIMIT {
+                                    o.log.warn(
+                                        "relabel",
+                                        &format!(
+                                            "block {} not written ({n} of {REFUSALS}): {e}",
+                                            crate::format::utc(block.start)
+                                        ),
+                                    );
+                                    logged += 1;
+                                }
+                                settle(Settled::Pending);
                             }
                         }
                         Err(e) => {
@@ -814,6 +1058,7 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
                                 logged += 1;
                             }
                             set_status(status, |s| s.last_error = Some(e.to_string()));
+                            settle(Settled::Pending);
                             // A full disk or a writer that does not answer: the next pass tries again.
                             break;
                         }
@@ -822,14 +1067,17 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
                 Outcome::Planned(Planned::NotReady) => {
                     not_ready.insert(block.start.micros(), sealed_to);
                     set_status(status, |s| s.totals.not_ready += 1);
+                    settle(Settled::Pending);
                 }
                 Outcome::Planned(Planned::Nothing) => {
                     not_ready.remove(&block.start.micros());
+                    settle(Settled::Done);
                 }
                 Outcome::Planned(Planned::Changed) => {
                     // Compacted or deleted meanwhile: the next listing has its new form.
                     set_status(status, |s| s.totals.stale += 1);
                     progressed = true;
+                    settle(Settled::Done);
                 }
                 Outcome::Planned(Planned::Stopped) => return,
                 Outcome::Failed(e) => {
@@ -837,9 +1085,11 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
                         per_block.give_up(block.start);
                     }
                     progressed = true;
+                    settle(per_block.settled(block.start, Settled::Done));
                 }
                 Outcome::Transient(e) => {
                     transient(o, status, block.start, &e, &mut logged, &mut per_block);
+                    settle(per_block.settled(block.start, Settled::Pending));
                 }
             }
             if stop.load(Ordering::Relaxed) {
@@ -847,9 +1097,20 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
             }
         }
         turn.release();
-        if !progressed && !wait(stop, o.idle_wait) {
-            return;
+        if !progressed {
+            // Nothing could be planned: the blocks left wait (a full disk keeps its own pause).
+            set_status(status, idle);
+            if !wait(stop, o.idle_wait) {
+                return;
+            }
         }
+    }
+}
+
+/// The worker waits without a pause condition: [`Phase::Idle`] (a full disk stays [`Phase::Paused`]).
+fn idle(s: &mut Status) {
+    if s.phase == Phase::Working {
+        s.phase = Phase::Idle;
     }
 }
 
@@ -887,6 +1148,7 @@ fn commit(
             set_status(status, |s| {
                 s.totals.blocks += 1;
                 s.totals.relabelled += stats.relabelled;
+                s.totals.unlabelled += stats.unlabelled;
                 s.totals.kept += stats.kept;
                 s.totals.replayed += stats.replayed;
                 s.totals.rollups_kept += u64::from(first);
@@ -908,18 +1170,20 @@ pub fn status_text(status: &Status) -> String {
             " | relabel: {} block(s), {} s done",
             status.totals.blocks, status.totals.relabelled
         ),
-        Phase::Paused(why) => format!(" | relabel paused: {why}"),
+        Phase::Paused(why) => format!(" | relabel paused: {}", pause_text(why)),
     }
 }
 
 /// The line of a pass's totals (the log, and the console host's status while a pass runs).
 pub fn totals_text(version: u32, totals: &Totals) -> String {
     format!(
-        "relabel to classifier version {version}: {} block(s), {} s relabelled, {} s kept (no stored measurements), \
+        "relabel to classifier version {version}: {} block(s), {} s relabelled ({} s now without a label), {} s kept (no \
+         stored measurements), \
          {} block(s) failed, {} transient error(s), {} rewrite(s) refused, {} day(s) kept their rollups, {} changed \
          meanwhile, {} waiting for a seal; {} s replayed in {:.1} s busy; commits {:.1} s, the longest {} ms",
         totals.blocks,
         totals.relabelled,
+        totals.unlabelled,
         totals.kept,
         totals.failed,
         totals.transient,
@@ -999,6 +1263,15 @@ impl PerBlock {
     fn give_up(&mut self, start: Timestamp) {
         self.given_up.insert(start.micros());
         crate::relabel::set_skipped_blocks(self.given_up.len());
+    }
+
+    /// What became of the block at `start` for the progress: skipped once given up, else `otherwise`.
+    fn settled(&self, start: Timestamp, otherwise: Settled) -> Settled {
+        if self.given_up.contains(&start.micros()) {
+            Settled::Skipped
+        } else {
+            otherwise
+        }
     }
 }
 

@@ -87,11 +87,18 @@ Every blob of kinds 1-5 is wrapped (`envelope.rs`):
 
 | Kind | Blob | Current version | Versions decoded | Codec byte |
 |---|---|---|---|---|
-| 1 | stage | 3 | 0, 1, 2, 3 | 0 |
+| 1 | stage | 3 (4 for a blob with a row in a RENDER run) | 0, 1, 2, 3, 4 | 0 |
 | 2 | chunk | 0 | 0 | value codec (§5.1) |
 | 3 | ticks | 0 | 0 | value codec |
 | 4 | rollup | 0 | 0 | 0 (columns carry their own) |
-| 5 | processes | 3 | 0, 1, 2, 3 | 0 |
+| 5 | processes | 3 (4 for a block with a row in a RENDER run) | 0, 1, 2, 3, 4 | 0 |
+
+Version 4 of the stage and process blobs (DEC-172) exists only for the rows of a `perfy run --workload render` run.
+A build before it does not decode them (RND-SR-03): its writer quarantines such stage rows at start, and its daily job
+and readers quarantine such process blocks; a later upgrade does not restore quarantined rows (they are kept for
+inspection only). The MSI refuses a downgrade (MSI-T5), so this happens only after an uninstall followed by the
+install of an older build that keeps the data folder, or in a rollback after `StartServices`: the process rows of a
+render run are then lost, every other row stays readable.
 
 The payload length is the blob length minus 9. CRC-32C (Castagnoli, reflected, initial and final XOR
 0xFFFFFFFF; check value 0xE3069283) is in-house and tested against RFC 3720 B.4. Golden:
@@ -142,7 +149,7 @@ version >= 1, per group in the same order: process tick count, per tick:
     I/O KiB: 4 zigzag), version >= 2: foreground (zigzag: 0 or an instance id of the tick's rows),
     row count (≤ 32), per row: instance id (zigzag delta from the previous row, strictly increasing),
     presence byte (1 CPU, 2 read, 4 write, version >= 2: 8 GPU, version >= 3: 16 in a `perfy run` tree with no
-    value), CPU time if bit 1, working set MiB,
+    value, version >= 4: 32 that run is a RENDER run, only with 16, DEC-172), CPU time if bit 1, working set MiB,
     private MiB, read KiB if bit 2, write KiB if bit 4, 3D, Compute, Video Codec in 0.1 % if bit 8 (zigzag each)
 ```
 

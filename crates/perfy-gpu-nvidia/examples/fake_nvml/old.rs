@@ -4,6 +4,8 @@
 //! performance-state call. Behaviour and script format in `common.rs`. Built as `perfy_fake_nvml_old.dll`; tests
 //! only.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 #[path = "common.rs"]
 mod common;
 

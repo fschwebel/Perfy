@@ -10,6 +10,8 @@
 //! String literals stay in the text: a name in a string is a false positive, which fails loudly. `perfy-broker`'s
 //! `broker::tests` does the same for the broker (SG3B-F09).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -26,468 +28,16 @@ const CRATES: [&str; 8] = [
     "perfy-replay",
 ];
 
-/// Process creation, found anywhere in the production text: std's `Command`, and the Win32, native and shell
-/// calls (`CreateProcess*`, `NtCreateProcess*`, `NtCreateUserProcess`, `RtlCreateUserProcess`, `ShellExecute*`,
-/// `WinExec`).
-const FORBIDDEN: [&str; 6] = [
-    "process::Command",
-    "Command::new(",
-    "CreateProcess",
-    "CreateUserProcess",
-    "ShellExecute",
-    "WinExec",
-];
+/// The scanner, shared with the broker's, the agent's and the window's scans through `#[path]` (N4-PRIV-01,
+/// N4-PRIV-02, BC-2610): the production text (comments and test items left out, whitespace collapsed), the
+/// creation and inheritance rules and a binary's module tree.
+#[path = "support/process_scan.rs"]
+mod process_scan;
 
-/// The C runtime's process functions (`system`, `popen`, the `spawn` and `exec` families), found at the start of
-/// a name.
-const FORBIDDEN_CRT: [&str; 7] = [
-    "_wsystem", "_popen", "_wpopen", "_spawn", "_wspawn", "_exec", "_wexec",
-];
-
-/// `perfy_win::helper`'s spawn functions: only `perfy-collect/src/frametiming/child.rs` may name one, and only
-/// `spawn_with_output`, once.
-const SPAWNS: [&str; 4] = ["spawn", "spawn_in", "spawn_piped", "spawn_with_output"];
-
-fn is_ident(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-/// `text` starts at `s[i]`.
-fn at(s: &[char], i: usize, text: &str) -> bool {
-    text.chars()
-        .enumerate()
-        .all(|(k, c)| s.get(i + k) == Some(&c))
-}
-
-/// The end of the comment that starts at `i`, if one does: `//` up to the line break, or a nested `/* */`.
-fn comment_end(s: &[char], i: usize) -> Option<usize> {
-    if at(s, i, "//") {
-        return Some((i..s.len()).find(|&j| s[j] == '\n').unwrap_or(s.len()));
-    }
-    if !at(s, i, "/*") {
-        return None;
-    }
-    let (mut j, mut depth) = (i + 2, 1usize);
-    while j < s.len() {
-        if at(s, j, "/*") {
-            depth += 1;
-            j += 2;
-        } else if at(s, j, "*/") {
-            depth -= 1;
-            j += 2;
-            if depth == 0 {
-                return Some(j);
-            }
-        } else {
-            j += 1;
-        }
-    }
-    Some(s.len())
-}
-
-/// The end of a string whose text starts at `from` (after its opening quote), escapes included.
-fn string_end(s: &[char], from: usize) -> usize {
-    let mut k = from;
-    while k < s.len() {
-        match s[k] {
-            '\\' => k += 2,
-            '"' => return k + 1,
-            _ => k += 1,
-        }
-    }
-    s.len()
-}
-
-/// The end of the literal that starts at `i`, if one does: `"..."`, `b"..."`, `c"..."`, raw strings with any
-/// number of `#`, and character literals (`'{'`, `'\n'`); a lifetime or a label (`'a`) is no literal.
-fn literal_end(s: &[char], i: usize) -> Option<usize> {
-    let c = *s.get(i)?;
-    if c == '\'' {
-        if s.get(i + 1) == Some(&'\\') {
-            let close = (i + 3..s.len()).find(|&j| s[j] == '\'');
-            return Some(close.map_or(s.len(), |j| j + 1));
-        }
-        return (s.get(i + 2) == Some(&'\'')).then_some(i + 3);
-    }
-    if c == '"' {
-        return Some(string_end(s, i + 1));
-    }
-    let after_name = i > 0 && is_ident(s[i - 1]);
-    if after_name || !matches!(c, 'r' | 'b' | 'c') {
-        return None;
-    }
-    let mut j = i;
-    if c != 'r' {
-        j += 1;
-        if s.get(j) == Some(&'"') {
-            return Some(string_end(s, j + 1));
-        }
-        if s.get(j) != Some(&'r') {
-            return None;
-        }
-    }
-    let hashes = s[j + 1..].iter().take_while(|h| **h == '#').count();
-    if s.get(j + 1 + hashes) != Some(&'"') {
-        return None;
-    }
-    let close = format!("\"{}", "#".repeat(hashes));
-    let end = (j + 2 + hashes..s.len()).find(|&k| at(s, k, &close));
-    Some(end.map_or(s.len(), |k| k + close.len()))
-}
-
-/// Comments, literals, then the character itself: the end of the token at `i` that cannot hold a bracket.
-fn atom_end(s: &[char], i: usize) -> Option<usize> {
-    comment_end(s, i).or_else(|| literal_end(s, i))
-}
-
-/// The end of the bracket group that opens at `i` (after its matching close).
-fn group_end(s: &[char], mut i: usize) -> usize {
-    let mut depth = 0usize;
-    while i < s.len() {
-        if let Some(end) = atom_end(s, i) {
-            i = end;
-            continue;
-        }
-        match s[i] {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return i + 1;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    s.len()
-}
-
-/// The keywords that start an item or a statement: after one, a `,` at the item's level is inside its generics
-/// (`-> Result<A, B>`), not the end of a field, a variant or a match arm.
-const ITEM_KEYWORDS: [&str; 13] = [
-    "fn",
-    "impl",
-    "struct",
-    "enum",
-    "union",
-    "trait",
-    "type",
-    "mod",
-    "const",
-    "static",
-    "use",
-    "let",
-    "macro_rules",
-];
-
-/// The end of the item after a `#[cfg(test)]` that ends at `i`: the attributes that follow it, then the item up to
-/// the `;` at its own level, the `}` that closes its first block, or the `,` that ends a field, a variant or a match
-/// arm (N3-SG5R-07). A bracket that closes the enclosing block ends it too, and is kept. Where this ends too
-/// early, test code is scanned: a false positive, never a missed production line.
-fn test_item_end(s: &[char], mut i: usize) -> usize {
-    loop {
-        while i < s.len() && s[i].is_whitespace() {
-            i += 1;
-        }
-        if let Some(end) = comment_end(s, i) {
-            i = end;
-        } else if at(s, i, "#[") {
-            i = group_end(s, i + 1);
-        } else {
-            break;
-        }
-    }
-    let (mut depth, mut item) = (0usize, false);
-    while i < s.len() {
-        if let Some(end) = atom_end(s, i) {
-            i = end;
-            continue;
-        }
-        if depth == 0 && is_ident(s[i]) && (i == 0 || !is_ident(s[i - 1])) {
-            let end = (i..s.len()).find(|&k| !is_ident(s[k])).unwrap_or(s.len());
-            let word: String = s[i..end].iter().collect();
-            item |= ITEM_KEYWORDS.contains(&word.as_str());
-            i = end;
-            continue;
-        }
-        match s[i] {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' if depth == 0 => return i,
-            ')' | ']' => depth -= 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return i + 1;
-                }
-            }
-            ';' if depth == 0 => return i + 1,
-            ',' if depth == 0 && !item => return i + 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    s.len()
-}
-
-/// The production text of a source file: comments and the items marked `#[cfg(test)]` are left out; literals
-/// are kept.
-fn production_text(src: &str) -> String {
-    let s: Vec<char> = src.chars().collect();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0;
-    while i < s.len() {
-        if let Some(end) = comment_end(&s, i) {
-            out.push(' ');
-            i = end;
-        } else if let Some(end) = literal_end(&s, i) {
-            out.extend(&s[i..end]);
-            i = end;
-        } else if at(&s, i, "#[cfg(test)]") {
-            out.push('\n');
-            i = test_item_end(&s, i + "#[cfg(test)]".len());
-        } else {
-            out.push(s[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-/// Whitespace collapsed: a single space between two names, nothing elsewhere, so `Command\n    ::new(` reads
-/// `Command::new(`.
-fn flatten(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut space = false;
-    for c in text.chars() {
-        if c.is_whitespace() {
-            space = true;
-            continue;
-        }
-        if space && is_ident(c) && out.chars().next_back().is_some_and(is_ident) {
-            out.push(' ');
-        }
-        space = false;
-        out.push(c);
-    }
-    out
-}
-
-/// The flattened production text of a source file.
-fn production(src: &str) -> String {
-    flatten(&production_text(src))
-}
-
-/// Where the name at `at` starts and ends (the whole word around a match).
-fn word_begin(flat: &str, at: usize) -> usize {
-    flat[..at]
-        .char_indices()
-        .rev()
-        .take_while(|(_, c)| is_ident(*c))
-        .last()
-        .map_or(at, |(k, _)| k)
-}
-
-fn word_end(flat: &str, end: usize) -> usize {
-    flat[end..]
-        .char_indices()
-        .find(|(_, c)| !is_ident(*c))
-        .map_or(flat.len(), |(k, _)| end + k)
-}
-
-/// The text from `start` to the next `;`, at most 60 characters: what a finding shows.
-fn context(flat: &str, start: usize) -> String {
-    flat[start..]
-        .chars()
-        .take_while(|c| *c != ';')
-        .take(60)
-        .collect()
-}
-
-/// The text of a `{` group whose inside starts `rest`, up to its matching `}`.
-fn group_inner(rest: &str) -> &str {
-    let mut depth = 1usize;
-    for (k, c) in rest.char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &rest[..k];
-                }
-            }
-            _ => {}
-        }
-    }
-    rest
-}
-
-/// The items of a `use` list, split at its top-level commas.
-fn list_items(list: &str) -> Vec<&str> {
-    let mut items = Vec::new();
-    let (mut depth, mut from) = (0usize, 0);
-    for (k, c) in list.char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                items.push(list[from..k].trim());
-                from = k + 1;
-            }
-            _ => {}
-        }
-    }
-    items.push(list[from..].trim());
-    items.retain(|i| !i.is_empty());
-    items
-}
-
-fn first_name(text: &str) -> &str {
-    let end = text.find(|c: char| !is_ident(c)).unwrap_or(text.len());
-    &text[..end]
-}
-
-/// The process creations in a flattened production text, each shown with its context: a [`FORBIDDEN`] name (the
-/// whole names in `allowed` excepted), a [`FORBIDDEN_CRT`] name, std's `Command` imported in a list (renamed or
-/// not: `use std::process::{Command as Cmd}`), and `perfy_win::helper` renamed or glob-imported, which would hide
-/// its spawn functions from [`helper_spawns`].
-fn creations(flat: &str, allowed: &[&str]) -> Vec<String> {
-    let mut out = Vec::new();
-    for pattern in FORBIDDEN {
-        for (at, _) in flat.match_indices(pattern) {
-            let begin = word_begin(flat, at);
-            let mut end = at + pattern.len();
-            if pattern.ends_with(is_ident) {
-                end = word_end(flat, end);
-            }
-            if !allowed.contains(&&flat[begin..end]) {
-                out.push(context(flat, begin));
-            }
-        }
-    }
-    for pattern in FORBIDDEN_CRT {
-        for (at, _) in flat.match_indices(pattern) {
-            if word_begin(flat, at) == at {
-                out.push(context(flat, at));
-            }
-        }
-    }
-    for (at, _) in flat.match_indices("process::{") {
-        let items = list_items(group_inner(&flat[at + "process::{".len()..]));
-        if items
-            .iter()
-            .any(|i| *i == "Command" || i.starts_with("Command as "))
-        {
-            out.push(context(flat, at));
-        }
-    }
-    for (at, _) in flat.match_indices("helper") {
-        let rest = &flat[at + "helper".len()..];
-        let renamed = rest.starts_with(" as ")
-            || rest.starts_with("::*")
-            || rest.strip_prefix("::{").is_some_and(|list| {
-                list_items(group_inner(list))
-                    .iter()
-                    .any(|i| *i == "*" || i.starts_with("self as "))
-            });
-        if renamed && word_begin(flat, at) == at {
-            out.push(context(flat, at));
-        }
-    }
-    out
-}
-
-/// The `perfy_win::helper` spawn functions ([`SPAWNS`]) that a flattened production text names through the
-/// module, in a path or an import list (`helper::spawn_in(`, `use perfy_win::helper::{spawn, Job}`).
-fn helper_spawns(flat: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for (at, _) in flat.match_indices("helper::") {
-        if word_begin(flat, at) != at {
-            continue;
-        }
-        let rest = &flat[at + "helper::".len()..];
-        let names = match rest.strip_prefix('{') {
-            Some(list) => list_items(group_inner(list))
-                .into_iter()
-                .map(first_name)
-                .collect(),
-            None => vec![first_name(rest)],
-        };
-        out.extend(
-            names
-                .into_iter()
-                .filter(|n| SPAWNS.contains(n))
-                .map(str::to_owned),
-        );
-    }
-    out
-}
-
-/// The `.rs` files under `dir`, test files left out.
-fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-        .map(|e| e.expect("directory entry").path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if path.is_dir() {
-            sources(&path, out);
-        } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") {
-            out.push(path);
-        }
-    }
-}
-
-fn read(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-}
-
-fn crates_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates folder")
-        .to_path_buf()
-}
-
-/// The first-party crates that `perfy-collector` links: its `path` dependencies and theirs, from the dependency
-/// sections of the crates' `Cargo.toml` files (dev- and build-dependencies left out; N3-SG5R-09).
-fn linked_crates(root: &Path) -> BTreeSet<String> {
-    let mut seen = BTreeSet::new();
-    let mut queue = vec!["perfy-collector".to_owned()];
-    while let Some(name) = queue.pop() {
-        if !seen.insert(name.clone()) {
-            continue;
-        }
-        let mut linked = false;
-        for line in read(&root.join(&name).join("Cargo.toml")).lines() {
-            let line = line.trim();
-            if line.starts_with('#') {
-                continue;
-            }
-            if let Some(section) = line.strip_prefix('[') {
-                let section = section.trim_end_matches(']');
-                linked = (section == "dependencies"
-                    || section.starts_with("dependencies.")
-                    || section.contains(".dependencies"))
-                    && !section.contains("dev-dependencies")
-                    && !section.contains("build-dependencies");
-                continue;
-            }
-            if let Some((_, dep)) = line.split_once("path = \"../")
-                && linked
-                && let Some((dep, _)) = dep.split_once('"')
-            {
-                queue.push(dep.to_owned());
-            }
-        }
-    }
-    seen
-}
+use process_scan::{
+    crates_root, creation_kinds, creations, helper_paths, helper_spawns, inheritance,
+    linked_crates, module_files, production, read, rel, sources,
+};
 
 /// The scanner finds creations in production code and ignores comments and test items.
 #[test]
@@ -584,9 +134,127 @@ fn renamed_split_and_helper_spawns_are_found() {
         ),
         ["spawn_piped", "spawn_with_output"]
     );
+    // BC-2610: the window's start of a program is a process creation too.
+    assert_eq!(
+        spawns("fn p() { perfy_win::helper::start_program(&exe, \"\", None); }\n"),
+        ["start_program"]
+    );
     assert_eq!(
         spawns("fn p() { child::spawn(x); pawnio_helper::spawn(y); }\n"),
         Vec::<String>::new()
+    );
+}
+
+/// N4-PRIV-01: the forms that the broker's per-line scan missed are found here, each under its rule: std's
+/// `Command` imported in a list without a new name (perfy-agent's `supervisor.rs` form), the helper module renamed
+/// in a list, and a spawn function imported in a list or under another name.
+#[test]
+fn listed_and_renamed_imports_are_found_under_their_rule() {
+    let kinds = |src: &str| creation_kinds(&production(src), &[]);
+    let listed = "use std::process::{Child, Command};\nfn p() -> Child {\n    Command::new(exe).spawn()\n}\n";
+    assert_eq!(kinds(listed), ["Command::new(", "process::{"]);
+    assert_eq!(
+        creations(&production(listed), &[]),
+        ["Command::new(exe).spawn()}", "process::{Child,Command}"]
+    );
+    assert_eq!(
+        kinds("use std::process::{Command as Cmd, Stdio};\nfn p() { Cmd::new(x); }\n"),
+        ["process::{"]
+    );
+    assert_eq!(
+        kinds("use perfy_win::{helper as h, token};\nfn p() { h::spawn_in(&exe); }\n"),
+        ["helper as"]
+    );
+    assert_eq!(
+        kinds(
+            "use perfy_win::helper as h;\nuse perfy_win::helper::{self as g};\nuse perfy_win::helper::*;\n"
+        ),
+        ["helper as", "helper::{", "helper::*"]
+    );
+    let spawns = |src: &str| helper_spawns(&production(src));
+    assert_eq!(
+        spawns("use perfy_win::helper::{Job, spawn_piped};\nfn p() { spawn_piped(&exe); }\n"),
+        ["spawn_piped"]
+    );
+    assert_eq!(
+        spawns(
+            "use perfy_win::helper::start_program as start;\nfn p() { start(exe, \"\", None); }\n"
+        ),
+        ["start_program"]
+    );
+    assert_eq!(
+        kinds("use perfy_wire::broker::{Body, Command};\nfn p() { Command::Resume.encode(); }\n"),
+        Vec::<&str>::new(),
+        "another type named Command"
+    );
+}
+
+/// N4-PRIV-01: a binary's module tree follows its `mod` declarations from the root file: a file module, a folder
+/// with `mod.rs`, the children of a file module in its own folder, a `#[path]`, an inline module; a test module
+/// and a `mod` in a string are no part of it.
+#[test]
+fn a_module_tree_follows_the_mod_declarations() {
+    let dir = perfy_testkit::TestDir::new("module-tree");
+    let write = |root: &Path, name: &str, text: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("folder");
+        std::fs::write(&path, text).expect("file");
+    };
+    let main = "mod a;\npub(crate) mod b;\n#[path = \"other/c.rs\"]\nmod c;\nmod inline {\n    mod d;\n}\n\
+                #[cfg(test)]\nmod e;\nconst S: &str = \"mod f;\";\n";
+    for (name, text) in [
+        ("main.rs", main),
+        ("a.rs", "mod g;\n"),
+        ("a/g.rs", ""),
+        ("b/mod.rs", "pub mod h;\n"),
+        ("b/h.rs", ""),
+        ("other/c.rs", "mod i;\n"),
+        ("other/c/i.rs", ""),
+        ("inline/d.rs", ""),
+        ("e.rs", "not part of the tree"),
+        ("f.rs", "not part of the tree"),
+    ] {
+        write(dir.path(), name, text);
+    }
+    let mut names: Vec<String> = module_files(&dir.join("main.rs"))
+        .iter()
+        .map(|f| rel(dir.path(), f))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "a.rs",
+            "a/g.rs",
+            "b/h.rs",
+            "b/mod.rs",
+            "inline/d.rs",
+            "main.rs",
+            "other/c.rs",
+            "other/c/i.rs"
+        ]
+    );
+}
+
+/// N4-PRIV-02: the names that make a handle inheritable are found wherever they stand, through a renamed Win32
+/// import too, and every path through `perfy_win::helper` is listed, for the binaries that name none.
+#[test]
+fn inheritable_handles_and_helper_paths_are_found() {
+    let text = production(
+        "use windows_sys::Win32::Foundation::SetHandleInformation as set_info;\n\
+         fn f() {\n    let sa = SECURITY_ATTRIBUTES { bInheritHandle: 1, ..sa };\n}\n\
+         // DuplicateHandle in a comment\n",
+    );
+    assert_eq!(
+        inheritance(&text),
+        ["bInheritHandle", "SetHandleInformation"]
+    );
+    let paths = production(
+        "use perfy_win::{helper::Job, token};\nfn p() { pawnio_helper::spawn(x); perfy_win::helper::quote(a); }\n",
+    );
+    assert_eq!(
+        helper_paths(&paths),
+        ["helper::Job,token}", "helper::quote(a)"]
     );
 }
 
@@ -595,13 +263,13 @@ fn renamed_split_and_helper_spawns_are_found() {
 fn the_scanned_crates_are_the_ones_the_collector_links() {
     let mut expected: BTreeSet<String> = CRATES.iter().map(|c| (*c).to_owned()).collect();
     expected.insert("perfy-win".to_owned());
-    assert_eq!(linked_crates(&crates_root()), expected);
+    assert_eq!(linked_crates(&crates_root(), "perfy-collector"), expected);
 }
 
 #[test]
 fn the_collector_creates_no_process_but_the_presentmon_child() {
     let root = crates_root();
-    let mut spawns = Vec::new();
+    let mut spawns: Vec<(PathBuf, String)> = Vec::new();
     for name in CRATES {
         let mut files = Vec::new();
         sources(&root.join(name).join("src"), &mut files);

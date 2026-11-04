@@ -3,17 +3,20 @@
 //! with its reasons), a machine without a discrete GPU (an absent device is not a limitation), no status, a window
 //! without a service and absurd facts (the page still draws), the link from Now to the card and the dismissal.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
 use eframe::egui;
 use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::pages::support::{
-    DISCONNECTED, DISMISS, INVITATION, INVITATION_NAME, NOTICE, OPEN_FOLDER, REPORT_STATUS,
-    SAVE_REPORT, SHOW, SUMMARY, TITLE, device_name, line_name, state_name,
+    COPY_LINES, COPY_STATUS, DISCONNECTED, DISMISS, INVITATION, INVITATION_NAME, NOTICE,
+    OPEN_FOLDER, REPORT_STATUS, SAVE_REPORT, SHOW, SUMMARY, TITLE, copied, device_name, line_name,
+    state_name,
 };
 use perfy::ui::source::trace::TraceSource;
-use perfy::ui::support::{Component, KRAKEN, NO_KRAKEN, PAWNIO_MISSING};
+use perfy::ui::support::{Component, KRAKEN, NO_BATTERY, NO_KRAKEN, NO_STATUS, PAWNIO_MISSING};
 use perfy::ui::tone::Tone;
 use perfy_model::identity::SourceName;
 use perfy_model::status::{ReasonCode, SourceStatus};
@@ -116,9 +119,83 @@ fn status_with(source: &mut TraceSource, changes: &[(&str, SourceStatus)]) -> St
     status
 }
 
-/// This machine: the fixture's series and sources, with this machine's inventory.
+/// This machine: the fixture's series and sources, with this machine's inventory; a desktop, so the battery
+/// source reports no battery, as the service does.
 fn this_machine() -> TraceSource {
-    fixture_source().with_inventory(inventory(&THIS_MACHINE))
+    let mut source = fixture_source();
+    let status = status_with(
+        &mut source,
+        &[("battery", unavailable(ReasonCode::NotPresent))],
+    );
+    source
+        .with_status(status)
+        .with_inventory(inventory(&THIS_MACHINE))
+}
+
+/// The battery series of a laptop on battery (52.3 Wh left, 23.4 W discharge), on the fixture's package-load group.
+fn with_battery(mut trace: perfy_replay::trace::Trace) -> perfy_replay::trace::Trace {
+    use perfy_model::frame::{Sample, SampleFlags};
+    use perfy_model::identity::{EntityKey, SeriesId};
+    let group = trace
+        .header
+        .series
+        .iter()
+        .find(|s| s.desc.key.metric.as_str() == "cpu.busy")
+        .expect("the package load")
+        .group;
+    let mut next = trace
+        .header
+        .series
+        .iter()
+        .map(|s| s.id.0)
+        .max()
+        .unwrap_or(0);
+    let mut added = Vec::new();
+    for (metric, value) in [
+        ("power.ac", 0.0),
+        ("battery.charge", 0.8),
+        ("battery.energy", 188_280.0),
+        ("battery.rate", -23.4),
+        ("battery.capacity.full", 235_800.0),
+        ("battery.capacity.design", 259_200.0),
+        ("battery.cycles", 120.0),
+    ] {
+        next += 1;
+        trace.header.series.push(perfy_replay::trace::TraceSeries {
+            id: SeriesId(next),
+            group,
+            desc: perfy_model::metrics::desc(metric, EntityKey::system(), "battery")
+                .expect("catalogued"),
+        });
+        added.push((SeriesId(next), value));
+    }
+    for f in trace.frames.iter_mut().filter(|f| f.group == group) {
+        for (id, v) in &added {
+            f.samples.push((
+                *id,
+                Sample {
+                    value: Some(*v),
+                    flags: SampleFlags::NONE,
+                },
+            ));
+        }
+    }
+    trace
+}
+
+/// A laptop: this machine's parts with a battery (LAP-06).
+fn laptop() -> TraceSource {
+    let mut facts = THIS_MACHINE.to_vec();
+    facts.extend([
+        ("battery.count", "1"),
+        ("battery.0.name", "DELL 7FMXV9A"),
+        ("battery.0.maker", "SMP"),
+        ("battery.0.kind", "system"),
+        ("battery.0.chemistry", "LiP"),
+        ("battery.0.units", "mWh"),
+        ("battery.0.design", "72.0 Wh"),
+    ]);
+    TraceSource::new(with_battery(fixture_trace())).with_inventory(inventory(&facts))
 }
 
 /// The Intel machine on the recorded trace (no vendor overlay).
@@ -132,6 +209,7 @@ fn intel() -> TraceSource {
             ("presentmon", unavailable(ReasonCode::NotPresent)),
             ("kraken", unavailable(ReasonCode::NotPresent)),
             ("nvml", unavailable(ReasonCode::VendorRuntimeMissing)),
+            ("battery", unavailable(ReasonCode::NotPresent)),
         ],
     );
     source.with_status(status).with_inventory(inventory(&INTEL))
@@ -141,7 +219,10 @@ fn no_discrete_gpu() -> TraceSource {
     let mut source = fixture_source();
     let status = status_with(
         &mut source,
-        &[("kraken", unavailable(ReasonCode::NotPresent))],
+        &[
+            ("kraken", unavailable(ReasonCode::NotPresent)),
+            ("battery", unavailable(ReasonCode::NotPresent)),
+        ],
     );
     source
         .with_status(status)
@@ -172,10 +253,19 @@ fn this_machine_is_supported_everywhere_in_both_themes() {
     for look in [DARK, LIGHT] {
         let h = on_sensors(this_machine(), look);
         assert!(h.query_by_label(TITLE).is_some());
-        assert_eq!(value_of(&h, SUMMARY), "8 of 8 components supported");
+        assert_eq!(
+            value_of(&h, SUMMARY),
+            "8 of 9 components supported; not on this computer: Battery"
+        );
         let v = visuals(&h);
         for c in Component::ALL {
-            assert_eq!(value_of(&h, &state_name(c)), "Supported", "{c:?}");
+            // A desktop has no battery (LAP-06).
+            let want = if c == Component::Battery {
+                "None"
+            } else {
+                "Supported"
+            };
+            assert_eq!(value_of(&h, &state_name(c)), want, "{c:?}");
         }
         assert_eq!(
             dot_before(&h, &state_name(Component::Cpu)),
@@ -196,17 +286,26 @@ fn this_machine_is_supported_everywhere_in_both_themes() {
             "Wi-Fi, Ethernet"
         );
         assert!(lines(&h, Component::Cpu).is_empty());
-        // The invitation names the project page in words and the button that saves the redacted report.
+        // The invitation names the project page in words and both buttons, whose outputs are redacted (HR-2).
         let invitation = value_of(&h, INVITATION_NAME);
         assert_eq!(invitation, INVITATION);
         assert!(invitation.contains("GitHub project page") && !invitation.contains("http"));
         assert!(
-            invitation.contains("redacted") && invitation.contains("Read it before you send it")
+            invitation.contains(&format!("\"{COPY_LINES}\""))
+                && invitation.contains(&format!("\"{SAVE_REPORT}\""))
         );
         assert!(
-            h.query_by_role_and_label(egui::accesskit::Role::Button, SAVE_REPORT)
-                .is_some()
+            invitation.contains("redacted")
+                && invitation.ends_with("Read them before you send them.")
         );
+        for button in [SAVE_REPORT, COPY_LINES] {
+            assert!(
+                h.query_by_role_and_label(egui::accesskit::Role::Button, button)
+                    .is_some(),
+                "{button}"
+            );
+        }
+        assert!(!has_value(&h, COPY_STATUS));
         // Nothing to report: Now has no line.
         let h = source_harness(this_machine(), look);
         assert!(!has_value(&h, NOTICE));
@@ -312,6 +411,42 @@ fn an_intel_machine_without_pawnio_is_partial_with_its_reasons_in_both_themes() 
     }
 }
 
+/// LAP-06 (LAP-T11): a desktop's Battery row is None with its note in the weak colour; a laptop's is Partial,
+/// names its battery and says that the readings are unchecked, in both themes and in a narrow window, and Now names
+/// it in its support line.
+#[test]
+fn the_battery_row_is_none_on_a_desktop_and_partial_on_a_laptop_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let h = on_sensors(this_machine(), look);
+        let v = visuals(&h);
+        assert_eq!(value_of(&h, &state_name(Component::Battery)), "None");
+        assert_eq!(lines(&h, Component::Battery), [NO_BATTERY]);
+        assert_eq!(
+            text_colour(&h, &line_name(Component::Battery, 0)),
+            v.weak_text_color()
+        );
+        for width in [SIZE[0], 640.0] {
+            let mut h = on_sensors(laptop(), look);
+            h.set_size(egui::vec2(width, 8000.0));
+            h.run();
+            assert_eq!(value_of(&h, &state_name(Component::Battery)), "Partial");
+            assert_eq!(
+                value_of(&h, &device_name(Component::Battery)),
+                "DELL 7FMXV9A (SMP)"
+            );
+            assert_eq!(
+                lines(&h, Component::Battery),
+                ["Battery readings: not checked on a laptop yet; values may be wrong."]
+            );
+            let name = line_name(Component::Battery, 0);
+            let rect = h.get_by_label(&name).rect();
+            assert!(rect.right() <= width, "{width}: the line fits: {rect:?}");
+        }
+        let h = source_harness(laptop(), look);
+        assert!(value_of(&h, NOTICE).contains("Battery partial"));
+    }
+}
+
 #[test]
 fn an_absent_device_is_not_a_limitation_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -384,6 +519,7 @@ fn a_dismissed_now_line_stays_hidden_until_a_new_limitation_appears() {
             ("presentmon", SourceStatus::Ok),
             ("kraken", unavailable(ReasonCode::NotPresent)),
             ("nvml", unavailable(ReasonCode::VendorRuntimeMissing)),
+            ("battery", unavailable(ReasonCode::NotPresent)),
         ],
     );
     let h = run(source.with_status(status).with_inventory(inventory(&INTEL)));
@@ -454,7 +590,7 @@ fn the_card_draws_whatever_it_gets() {
         let source = TraceSource::new(fixture_trace())
             .with_status(hostile::status(rng))
             .with_inventory(inventory(&refs));
-        let h = on_sensors(source, DARK);
+        let mut h = on_sensors(source, DARK);
         for c in Component::ALL {
             if !has_value(&h, &state_name(c)) {
                 return Err(format!("{c:?} has no state"));
@@ -463,21 +599,131 @@ fn the_card_draws_whatever_it_gets() {
         if !has_value(&h, "Sources summary") {
             return Err("the Sources card is gone".to_owned());
         }
+        // HR-2: the copied lines of absurd facts are bounded and hold no raw control or bidirectional character.
+        let text = copy_the_lines(&mut h);
+        if text.len() > 64 * 1024 {
+            return Err(format!("{} bytes copied", text.len()));
+        }
+        let unsafe_char = |c: char| {
+            (c.is_control() && c != '\n')
+                || ('\u{202a}'..='\u{202e}').contains(&c)
+                || ('\u{2066}'..='\u{2069}').contains(&c)
+        };
+        if text.chars().any(unsafe_char) {
+            return Err(format!("raw control or bidi character in {text:?}"));
+        }
+        if !has_value(&h, "Sources summary") {
+            return Err("the Sources card is gone after the copy".to_owned());
+        }
         Ok(())
     });
 }
 
-/// Without a service (a console pipe nobody serves): the card says so, every component is Not checked, and Now has
-/// no line.
+/// Clicks "Copy these lines" and returns the text that frame put on the clipboard (kittest cannot read the system
+/// clipboard: the frame's copy command is the text egui hands to it).
+fn copy_the_lines(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) -> String {
+    h.get_by_role_and_label(egui::accesskit::Role::Button, COPY_LINES)
+        .click();
+    h.step();
+    let copies: Vec<String> = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    h.run();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    copies.into_iter().next().unwrap_or_default()
+}
+
+/// HR-2: "Copy these lines" puts the card's rows on the clipboard, redacted and escaped as the hardware report's
+/// "Hardware support" section: a first line with the Perfy version and the UTC time, then the summary and the eight
+/// components, the adapters' aliases as `<interface-alias>`; the line under the button says what was copied. In
+/// both themes.
 #[test]
-fn a_window_without_a_service_draws_the_card_not_checked() {
-    let connected = on_sensors(this_machine(), DARK);
-    assert!(connected.query_by_label(DISCONNECTED).is_none());
+fn copy_these_lines_copies_the_redacted_rows_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = on_sensors(this_machine(), look);
+        let text = copy_the_lines(&mut h);
+        assert!(text.starts_with("Perfy "), "{text}");
+        let supported = text
+            .lines()
+            .filter(|l| l.starts_with("- ") && l.contains(": Supported"))
+            .count();
+        assert_eq!(supported, 8, "{text}");
+        assert!(text.contains(r"\<interface-alias\>"), "{text}");
+        // The aliases "Wi-Fi" and "Ethernet" are gone; "Wi-Fi signal" is the name of what the service reads.
+        assert!(
+            !text.contains("Wi-Fi, Ethernet") && !text.contains("Ethernet"),
+            "{text}"
+        );
+        // The lines after the first are the report's section of the same redacted assessment.
+        let redactor = perfy::cli::redact::Redactor::from_env();
+        let assessed = perfy::ui::support::assess(
+            &perfy::ui::support::Input::from_model(&h.state().model)
+                .map_facts(|k, v| redactor.inventory_value(k, v)),
+        );
+        let md = perfy::cli::hwreport::Md {
+            redactor: Some(&redactor),
+        };
+        let section = perfy::cli::hwreport::support_section(&assessed, &|t| md.text(t));
+        assert_eq!(
+            text.lines().skip(1).collect::<Vec<_>>(),
+            section.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(value_of(&h, COPY_STATUS), copied(9));
+    }
+}
+
+/// HR-2: without a service the copied lines say what the card says: the "Not connected" line, and for every
+/// component that the service's status is not known yet.
+#[test]
+fn the_copied_lines_say_what_the_card_says_without_a_service() {
     let endpoint = perfy::ui::source::pipe::Endpoint::console(&perfy_ipc::name::test_name())
         .expect("valid name");
     let mut h = source_harness(perfy::ui::source::pipe::PipeSource::new(endpoint), DARK);
     open(&mut h, "Sensors & coverage");
-    assert!(h.query_by_label(DISCONNECTED).is_some());
+    tall(&mut h);
+    let text = copy_the_lines(&mut h);
+    assert_eq!(
+        text.lines().nth(1),
+        Some(perfy::ui::pages::support::DISCONNECTED_NO_STATUS),
+        "{text}"
+    );
+    assert_eq!(text.matches(NO_STATUS).count(), 9, "{text}");
+}
+
+/// Without a service (a console pipe nobody serves): the card says so, every component is Not checked, and Now has
+/// no line. Bug class BC-2855 (LV-13): with no status ever received, the card does not say its states come from
+/// the last status the service sent; a window that lost a service whose status it holds keeps that sentence. In
+/// both themes.
+#[test]
+fn a_window_without_a_service_draws_the_card_not_checked() {
+    use perfy::ui::pages::support::DISCONNECTED_NO_STATUS;
+    for look in [DARK, LIGHT] {
+        let mut lost = on_sensors(this_machine(), look);
+        assert!(lost.query_by_label(DISCONNECTED).is_none());
+        lost.state_mut().model.connection = perfy::ui::model::Connection::Disconnected {
+            error: perfy::ui::source::SourceError::new(
+                perfy::ui::source::ErrorKind::Closed,
+                "the pipe closed",
+            ),
+            retry_at: perfy_model::time::Timestamp::from_micros(0),
+        };
+        lost.run();
+        assert!(lost.query_by_label(DISCONNECTED).is_some(), "{look:?}");
+        assert!(lost.query_by_label(DISCONNECTED_NO_STATUS).is_none());
+    }
+    let endpoint = perfy::ui::source::pipe::Endpoint::console(&perfy_ipc::name::test_name())
+        .expect("valid name");
+    let mut h = source_harness(perfy::ui::source::pipe::PipeSource::new(endpoint), DARK);
+    open(&mut h, "Sensors & coverage");
+    assert!(h.query_by_label(DISCONNECTED_NO_STATUS).is_some());
+    assert!(h.query_by_label(DISCONNECTED).is_none());
     for c in Component::ALL {
         assert_eq!(value_of(&h, &state_name(c)), "Not checked", "{c:?}");
     }

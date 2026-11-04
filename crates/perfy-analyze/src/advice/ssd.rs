@@ -364,6 +364,7 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             State::InsufficientEvidence
         };
         item.confidence = (hdds > 0).then_some(ConfidenceClass::High);
+        item.why = (hdds > 0).then(|| "the class of each drive is read from Windows".to_owned());
         item.summary = if hdds > 0 {
             "No SSD with a stored write speed: hard disks are not judged by this check.".to_owned()
         } else {
@@ -394,10 +395,12 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         s.push_str(
             ": an SSD writes fast into a cache it keeps in its free space, and that cache shrinks as the drive \
              fills, so long writes fall to the slower speed of its flash. Freeing space should bring long writes \
-             back toward the speed it had when emptier; short writes are not affected. Confidence medium: the speed \
-             of a long write also depends on where the data came from, which is not recorded.",
+             back toward the speed it had when emptier; short writes are not affected.",
         );
         item.summary = s;
+        item.why = Some(
+            "the speed of a long write also depends on where the data came from, which is not recorded".to_owned(),
+        );
         item.actions = vec![
             format!(
                 "Free space on that drive until it is below {threshold_text} full: delete what you no longer need, \
@@ -421,6 +424,9 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     } else if !fine.is_empty() {
         item.state = State::Ok;
         item.confidence = Some(ConfidenceClass::High);
+        item.why = Some(
+            "the fill level and the write speed of each drive are recorded every minute".to_owned(),
+        );
         item.summary = format!(
             "{}: no slowdown from the fill level (checked above {threshold_text} full).",
             capitalise(&fine.join("; "))

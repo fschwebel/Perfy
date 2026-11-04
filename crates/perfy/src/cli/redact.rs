@@ -4,7 +4,8 @@
 //! `perfy_model::sanitize::Redaction`), e-mail addresses (`<email>`, which covers the git author e-mail),
 //! security identifiers `S-1-...` (`<sid>`), UUIDs and GUIDs (`<uuid>`), MAC addresses (`<mac>`), and the Windows
 //! user name and computer name as whole words (`<user-name>`, `<computer-name>`), and the values of interface-alias
-//! change events (`net.N.alias`, the user's free text: `<interface-alias>`, CR-R10-F01). SMBIOS UUIDs, serial numbers,
+//! change events and inventory facts (`net.N.alias`, the user's free text: `<interface-alias>`, CR-R10-F01; the
+//! hardware report and its copied lines, HR-1). SMBIOS UUIDs, serial numbers,
 //! asset tags and disk serials never reach the client (the collector does not send them); a UUID-shaped serial
 //! would still be caught. Process image names are kept (decision). The scanners are plain byte loops (no regular
 //! expression crate).
@@ -63,6 +64,17 @@ impl Redactor {
     pub fn change_event(&self, text: &str) -> String {
         self.apply(&without_alias_values(text))
     }
+
+    /// An inventory value of `key` (the hardware report, `perfy report --hardware`): the value of an alias key
+    /// (`net.N.alias`, any key ending in `.alias`) becomes [`ALIAS`] whatever it holds, as in
+    /// [`Redactor::change_event`]; any other value has every identifier class replaced.
+    pub fn inventory_value(&self, key: &str, value: &str) -> String {
+        if key.ends_with(".alias") {
+            ALIAS.to_owned()
+        } else {
+            self.apply(value)
+        }
+    }
 }
 
 /// `key: old -> new` with both values of an alias key replaced by [`ALIAS`]; other text unchanged. The values are
@@ -102,8 +114,11 @@ fn names(user: Option<&str>, computer: Option<&str>) -> Vec<(String, &'static st
         .collect()
 }
 
+/// A character that continues a name or token: an ASCII letter or digit. `_` and every non-ASCII character end
+/// one, so an identifier next to them is still replaced (`DESKTOP-K3J5L8M_backup`, `S-1-5-21-...-1001_Classes`,
+/// `<<S-1-5-21-...>>` in guillemets), as `cargo xtask scrub` does (N4-TLS-07, N4-TLS-08, BC-19).
 fn is_word(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+    b.is_ascii_alphanumeric()
 }
 
 /// `text` with every whole-word, ASCII-case-insensitive occurrence of `name` replaced by `mark`.
@@ -160,8 +175,10 @@ fn run(bytes: &[u8], at: usize, pred: impl Fn(u8) -> bool) -> usize {
 
 /// An e-mail address: local part, `@`, a domain with a dot and a letter-only top-level label of 2 or more.
 fn email_len(b: &[u8], at: usize) -> usize {
+    // The local part takes whole non-ASCII characters (their UTF-8 bytes are all 0x80 or above), so that
+    // `j\u{e9}r\u{f4}me.dupont@example.org` is replaced whole, not from its last ASCII run.
     let local = run(b, at, |c| {
-        c.is_ascii_alphanumeric() || b"._%+-".contains(&c)
+        c.is_ascii_alphanumeric() || b"._%+-".contains(&c) || c >= 0x80
     });
     if local == 0 || b.get(at + local) != Some(&b'@') {
         return 0;
@@ -343,6 +360,39 @@ mod tests {
             assert_eq!(red.change_event(raw), want, "{raw}");
         }
         assert!(CLASSES.ends_with("interface aliases"));
+    }
+
+    /// BC-19 (the redactor part of N4-TLS-07 and N4-TLS-08): `_` and non-ASCII characters end a word, so a SID,
+    /// a computer or user name next to them is replaced, and an e-mail address whose local part starts with
+    /// non-ASCII letters is replaced whole. Each case failed on the previous rule.
+    #[test]
+    fn identifiers_next_to_an_underscore_or_a_non_ascii_character_are_replaced() {
+        let red = r();
+        let cases = [
+            (
+                "hive S-1-5-21-1111111111-2222222222-3333333333-1001_Classes",
+                "hive <sid>_Classes",
+            ),
+            (
+                "\u{ab}S-1-5-21-1111111111-2222222222-3333333333-1001\u{bb}",
+                "\u{ab}<sid>\u{bb}",
+            ),
+            ("copy DESKTOP-ABC123_backup", "copy <computer-name>_backup"),
+            ("folder Jdoe_old", "folder <user-name>_old"),
+            ("\u{e9}Jdoe\u{e9}", "\u{e9}<user-name>\u{e9}"),
+            (
+                "from j\u{e9}r\u{f4}me.dupont@example.org today",
+                "from <email> today",
+            ),
+            ("id_{12345678-9abc-def0-1234-56789abcdef0}", "id_<uuid>"),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(red.apply(raw), want, "{raw}");
+        }
+        // Near misses: an ASCII letter or digit still continues a word.
+        for keep in ["xjdoe1", "Jdoe2", "DESKTOP-ABC1234", "S-1-5-21-1-2-3-1001x"] {
+            assert_eq!(red.apply(keep), keep, "{keep}");
+        }
     }
 
     #[test]

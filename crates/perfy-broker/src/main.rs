@@ -9,13 +9,18 @@
 //!
 //! Third-party dependencies: `windows-sys` only (build time, feature `rmsdk` only: `cc` for the C++ shim).
 
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// The panic lints (unwrap_used, expect_used, panic) are denied in [workspace.lints] (DEC-136, LINT-2).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use std::process::ExitCode;
 
 mod broker;
 mod pawnio;
+/// The process-creation scanner of the collector's scan, one copy for the scans of the shipped binaries
+/// (`broker::tests`, BC-2610, N4-PRIV-01).
+#[cfg(test)]
+#[path = "../../perfy-collector/tests/support/process_scan.rs"]
+mod process_scan;
 mod rmsdk;
 #[cfg(test)]
 mod source_scan_tests;

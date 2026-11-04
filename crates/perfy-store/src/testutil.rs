@@ -324,6 +324,7 @@ pub fn proc_section(
                         gpu: None,
                         session: None,
                         in_run: false,
+                        run_render: false,
                     },
                 )
                 .collect(),

@@ -7,6 +7,8 @@
 //! deny-only (`CreateRestrictedToken` + `ImpersonateLoggedOnUser`, no privilege needed). Squatters running as
 //! another real account or as a service holding SeImpersonatePrivilege need the elevated tier.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::{Host, WAIT, code, error_code, next_message, raw, send};

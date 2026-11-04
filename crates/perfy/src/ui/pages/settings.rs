@@ -1,9 +1,10 @@
 //! Settings / About (docs/design/ui.md §3.9, UIR-35): colour mode, number style and text size (UIR-36; per user,
 //! stored in `%APPDATA%\Perfy\ui.toml`, with one note per cause when they are not saved), the time zone by its
 //! display name with its UTC offset and the display units, one row per quantity (fixed by conventions §7.1), the
-//! connection, and About: both versions and protocols, the data folder, the retention and the database size. Debug
-//! builds add a developer setting to connect
-//! to a console-host pipe (`perfy-dev-*` / `perfy-test-*`); release builds always use the installed service's pipe.
+//! connection, and About: both versions and protocols, the data folder, the retention, the database size, the
+//! copyright and licence notices with the licence text (DEC-155) and the changelog. Debug builds add a developer
+//! setting to connect to a console-host pipe (`perfy-dev-*` / `perfy-test-*`); release builds always use the
+//! installed service's pipe.
 
 use crate::ui::app::App;
 use crate::ui::format::{FormatProfile, NumberStyle};
@@ -358,7 +359,8 @@ fn service_version(model: &crate::ui::model::Model) -> String {
     }
 }
 
-/// About (UIR-35, UIF-49): both versions and protocols, the data folder, the retention and the database size.
+/// About (UIR-35, UIF-49): both versions and protocols, the data folder, the retention and the database size; the
+/// copyright and licence notices with the Licence button (DEC-155).
 fn about(ui: &mut egui::Ui, app: &App) {
     let _ = row(
         ui,
@@ -397,12 +399,52 @@ fn about(ui: &mut egui::Ui, app: &App) {
             },
         );
     let _ = row(ui, "Database size", "Database size", &size);
+    let _ = row(ui, "Copyright", "Copyright", crate::ui::licence::COPYRIGHT);
+    let _ = widgets::named_value(ui, "Licence notice", crate::ui::licence::NOTICE, false);
+    licence(ui);
     ui.label(
         "Third-party notices: egui and eframe (MIT or Apache-2.0); bundled fonts under OFL-1.1 and \
          Ubuntu-font-1.0; clipboard-win and error-code under BSL-1.0.",
     );
     ui.label("Perfy makes no network connection; all data stays on this computer.");
     changelog(ui);
+}
+
+/// The Licence button of About and, once opened, the licence compiled into the window (DEC-155): the full text of
+/// the GNU General Public License, version 3. Open or closed is kept in egui's memory for the session, as for the
+/// changelog.
+fn licence(ui: &mut egui::Ui) {
+    let key = egui::Id::new("perfy-settings-licence-open");
+    let open = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    let button = ui
+        .button(if open { "Hide licence" } else { "Licence" })
+        .on_hover_text("The full text of the GNU General Public License, version 3");
+    let open = if button.clicked() { !open } else { open };
+    ui.ctx().data_mut(|d| d.insert_temp(key, open));
+    if !open {
+        return;
+    }
+    licence_text(ui, crate::ui::licence::compiled());
+}
+
+/// The paragraphs of the opened licence: one named value per paragraph, headings strong, indented items indented.
+pub fn licence_text(ui: &mut egui::Ui, paragraphs: &[crate::ui::licence::Paragraph]) {
+    use crate::ui::licence::Kind;
+    if paragraphs.is_empty() {
+        let _ = row(ui, "Licence text", "Licence text", "Not in this build");
+    }
+    for (n, p) in paragraphs.iter().enumerate() {
+        ui.add_space(4.0);
+        let name = format!("Licence paragraph {}", n + 1);
+        let _ = match p.kind {
+            Kind::Heading => widgets::named_value(ui, &name, &p.text, true),
+            Kind::Item => {
+                ui.indent(&name, |ui| widgets::named_value(ui, &name, &p.text, false))
+                    .inner
+            }
+            Kind::Plain => widgets::named_value(ui, &name, &p.text, false),
+        };
+    }
 }
 
 /// The Changelog button of About and, once opened, the changelog compiled into the window (item 27): the main

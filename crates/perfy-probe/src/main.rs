@@ -11,7 +11,7 @@
 //! Allowed dependencies: perfy-win (and through it windows-sys / windows-link); perfy-model.
 
 #![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// The panic lints (unwrap_used, expect_used, panic) are denied in [workspace.lints] (DEC-136, LINT-2).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 // LINT-1 (b), DEC-136: no unchecked indexing in shipped code (AGENTS.md section 15).
 #![deny(clippy::indexing_slicing)]
@@ -132,25 +132,16 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
 }
 
 /// `true` when the run is privileged, so that PDH must not load Perflib provider DLLs (SG1-F15):
-/// `--drop-privileges` (the SYSTEM task run), a SYSTEM token, an enabled Administrators group, or a
-/// token that cannot be read (fail closed).
+/// `--drop-privileges` (the SYSTEM task run), or this process's token as [`privileged_token`] reads it.
 fn privileged(args: &Args) -> bool {
-    if args.drop_privileges {
-        return true;
-    }
-    match perfy_win::process::token_dump() {
-        Ok(t) => is_privileged_token(&t.user, &t.groups),
-        Err(_) => true,
-    }
+    args.drop_privileges || privileged_token(perfy_win::token::process_is_privileged())
 }
 
-/// SYSTEM (`S-1-5-18`) or an enabled (`SE_GROUP_ENABLED`, 0x4) Administrators group (`S-1-5-32-544`).
-fn is_privileged_token(user: &str, groups: &[(String, u32)]) -> bool {
-    const SE_GROUP_ENABLED: u32 = 0x4;
-    user == "S-1-5-18"
-        || groups
-            .iter()
-            .any(|(sid, attributes)| sid == "S-1-5-32-544" && attributes & SE_GROUP_ENABLED != 0)
+/// The probe's policy over the shared rule (`perfy_win::token::is_privileged`, BC-2401: user SYSTEM or an
+/// enabled Administrators group): a token that cannot be read is privileged (fail closed), so PDH stays
+/// provider-free.
+fn privileged_token(token: perfy_win::Result<bool>) -> bool {
+    token.unwrap_or(true)
 }
 
 /// The JSON document of one run.
@@ -295,24 +286,24 @@ mod tests {
         parse_args(list.iter().map(|s| (*s).to_owned()))
     }
 
-    /// SG1-F15: SYSTEM and an enabled Administrators group are privileged; a filtered (deny-only)
-    /// Administrators group and the service account are not.
+    /// SG1-F15 (BC-2401): the shared rule decides (its cases are tested in perfy-win); a token that cannot be read
+    /// is privileged, so PDH stays provider-free (fail closed).
     #[test]
-    fn privileged_tokens_are_system_or_enabled_administrators() {
-        let group = |sid: &str, attributes: u32| (sid.to_owned(), attributes);
-        assert!(is_privileged_token("S-1-5-18", &[]));
-        assert!(is_privileged_token(
-            "S-1-5-21-1-2-3-1001",
-            &[group("S-1-5-32-544", 0xF)]
-        ));
-        assert!(!is_privileged_token(
-            "S-1-5-21-1-2-3-1001",
-            &[group("S-1-5-32-544", 0x10)]
-        ));
-        assert!(!is_privileged_token(
-            "S-1-5-80-1-2-3-4-5",
-            &[group("S-1-5-32-558", 0x7)]
-        ));
+    fn an_unreadable_token_is_privileged_and_a_read_one_follows_the_rule() {
+        assert!(privileged_token(Err(perfy_win::Error::win32(
+            "OpenProcessToken",
+            5
+        ))));
+        assert!(privileged_token(Ok(true)));
+        assert!(!privileged_token(Ok(false)));
+    }
+
+    /// The tests run non-elevated (AGENTS.md section 3): this process's run is privileged only with
+    /// `--drop-privileges`, which `privileged` takes from the arguments without removing anything.
+    #[test]
+    fn os_a_run_is_privileged_with_drop_privileges_only() {
+        assert!(!privileged(&args(&[]).unwrap().unwrap()));
+        assert!(privileged(&args(&["--drop-privileges"]).unwrap().unwrap()));
     }
 
     #[test]

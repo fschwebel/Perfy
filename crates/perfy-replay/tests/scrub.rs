@@ -1,5 +1,7 @@
 //! Scrubbing recorded traces: placeholders for machine identifiers and image names, series and time cuts.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod fixtures;
 
 use fixtures::*;

@@ -2,6 +2,8 @@
 //! trace source, in dark and light themes: the power supply setting of Settings and its round trip through the
 //! preferences file; the Power (estimated) tile of Now with its inputs, a missing input and absurd readings.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -375,7 +377,8 @@ fn the_tile_estimates_the_wall_power_from_the_cpu_and_the_graphics_card_in_both_
     }
 }
 
-/// With a price set the day's energy carries its cost in the user's unit; the tile's click opens History.
+/// With a price set the day's energy carries its cost in the user's unit; the tile's click opens History. LE-19: the
+/// fixture's few watt-hours cost less than a cent, which read "about 0.00 EUR"; it reads "less than 0.01 EUR".
 #[test]
 fn the_tile_shows_the_cost_of_the_day_when_a_price_is_set() {
     for look in [DARK, LIGHT] {
@@ -389,8 +392,10 @@ fn the_tile_shows_the_cost_of_the_day_when_a_price_is_set() {
             h.run();
         }
         let energy = value_of(&h, &tile_line("Energy today"));
+        let cent = profile(look).number(0.01, 2);
         assert!(
-            energy.starts_with("Today ") && energy.contains(", about ") && energy.ends_with("EUR"),
+            energy.starts_with("Today ")
+                && energy.ends_with(&format!(", less than {cent}\u{a0}EUR")),
             "{energy}"
         );
         h.get_by_label(perfy::ui::pages::now::POWER_OPEN_HISTORY)
@@ -754,5 +759,50 @@ fn the_tile_keeps_its_lines_while_the_window_waits_for_current_data() {
             !all.contains("no value") && !all.contains("No estimate"),
             "{all}"
         );
+    }
+}
+
+/// CP2-11, BC-1504: a PC without a CPU power reading is told what brings it, by its CPU: the energy meter on Intel,
+/// the energy meter or the Ryzen Master SDK (AMD's) elsewhere, in both themes. On Intel it named the SDK too.
+#[test]
+fn a_missing_cpu_power_names_the_sdk_on_amd_only_in_both_themes() {
+    let mut no_cpu_power = fixture_trace();
+    let gone: Vec<perfy_model::identity::SeriesId> = no_cpu_power
+        .header
+        .series
+        .iter()
+        .filter(|s| matches!(s.desc.key.metric.as_str(), "cpu.ppt" | "cpu.power.package"))
+        .map(|s| s.id)
+        .collect();
+    assert!(!gone.is_empty(), "the fixture has a CPU power series");
+    no_cpu_power.header.series.retain(|s| !gone.contains(&s.id));
+    for frame in &mut no_cpu_power.frames {
+        frame.samples.retain(|(id, _)| !gone.contains(id));
+    }
+    for (vendor, needs) in [
+        ("GenuineIntel", "(it needs the CPU's energy meter)"),
+        (
+            "AuthenticAMD",
+            "(it needs the CPU's energy meter or the Ryzen Master SDK)",
+        ),
+    ] {
+        for look in [DARK, LIGHT] {
+            let h = now_harness_with(
+                no_cpu_power.clone(),
+                look,
+                titanium_1000(),
+                inventory(&[
+                    ("gpu.0.device", "1002:7550"),
+                    ("gpu.0.name", "AMD Radeon RX 9070"),
+                    ("gpu.0.kind", "discrete"),
+                    ("cpu.vendor", vendor),
+                ]),
+            );
+            assert_eq!(
+                value_of(&h, &tile_line("Reason")),
+                format!("Perfy has no CPU power reading on this PC {needs}"),
+                "{vendor}"
+            );
+        }
     }
 }

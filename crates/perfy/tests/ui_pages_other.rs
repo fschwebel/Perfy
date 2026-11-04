@@ -2,6 +2,8 @@
 //! light themes: source statuses with their reasons, the storage efficiency, and the Settings rows. The vendor-source
 //! tests of Sensors are in ui_sensors.rs, the Compare tests in ui_compare.rs and the Advice tests in ui_advice.rs.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -56,12 +58,12 @@ fn sensors_shows_each_source_status_with_its_reason() {
         value_of(&h, "nvme reason"),
         "A read failed once; Perfy retries it. Detail: one read timed out"
     );
-    assert_eq!(value_of(&h, "emi status"), "Unavailable");
+    assert_eq!(value_of(&h, "emi status"), "Failed");
     assert_eq!(
         value_of(&h, "emi reason"),
         "The driver it needs is not running. Detail: the energy meter driver is stopped"
     );
-    assert_eq!(value_of(&h, "rmsdk status"), "Disabled");
+    assert_eq!(value_of(&h, "rmsdk status"), "Off");
     assert_eq!(
         value_of(&h, "rmsdk reason"),
         "This build of Perfy does not include it."
@@ -273,4 +275,89 @@ fn about_hides_an_unreleased_section_without_a_change() {
     assert_eq!(headings(&placeholder), ["0.2.0 - 2026-10-20"]);
     let changes = format!("# Changelog\n\n## Unreleased\n\n- A change.\n\n{released}");
     assert_eq!(headings(&changes), ["Unreleased", "0.2.0 - 2026-10-20"]);
+}
+
+/// The licence of the repository root, as the tests read it (not through the window's copy).
+const LICENCE_FILE: &str = include_str!("../../../LICENSE");
+
+/// The words of `text`, in order.
+fn words(text: &str) -> Vec<String> {
+    text.split_whitespace().map(str::to_owned).collect()
+}
+
+/// DEC-155 (the Appropriate Legal Notices of GPL-3.0 sections 0 and 5(d)): About states the copyright notice, that
+/// Perfy may be redistributed under the GNU GPL version 3 or later and comes with no warranty; its Licence button
+/// opens the full text compiled into the window, every word of the repository's LICENSE file in its order, and
+/// closes it again, in both themes.
+#[test]
+fn about_states_the_licence_notices_and_opens_the_full_licence() {
+    for look in [DARK, LIGHT] {
+        let mut h = trace_harness(look);
+        open(&mut h, "Settings");
+        // The About card is below the fold since the power supply card (DEC-144).
+        tall(&mut h);
+        assert_eq!(
+            value_of(&h, "Copyright"),
+            "Copyright (C) 2026 the Perfy authors"
+        );
+        let notice = value_of(&h, "Licence notice");
+        for part in [
+            "you can redistribute it and/or modify it",
+            "GNU General Public License, version 3 or (at your option) any later version",
+            "absolutely no warranty",
+            "The Licence button below shows the full text",
+        ] {
+            assert!(notice.contains(part), "{part:?} in {notice:?}");
+        }
+        assert!(!has_value(&h, "Licence paragraph 1"), "closed at first");
+        h.get_by_label("Licence").click();
+        h.run();
+        assert_eq!(
+            value_of(&h, "Licence paragraph 1"),
+            "GNU GENERAL PUBLIC LICENSE Version 3, 29 June 2007"
+        );
+        let shown: Vec<String> = (1..)
+            .map(|n| format!("Licence paragraph {n}"))
+            .map_while(|name| has_value(&h, &name).then(|| value_of(&h, &name)))
+            .collect();
+        assert_eq!(words(&shown.join(" ")), words(LICENCE_FILE));
+        h.get_by_label("Hide licence").click();
+        h.run();
+        assert!(!has_value(&h, "Licence paragraph 1"), "closed again");
+    }
+}
+
+/// An empty licence (a build without the text, never the case for the compiled one) says so instead of drawing
+/// nothing; one paragraph is one named value.
+#[test]
+fn the_licence_text_draws_any_paragraph_list() {
+    use egui_kittest::Harness;
+    use perfy::ui::licence::paragraphs;
+    let named = |text: &str| -> Vec<(String, String)> {
+        let list = paragraphs(text);
+        let mut h = Harness::new_ui(|ui| perfy::ui::pages::settings::licence_text(ui, &list));
+        h.run();
+        ["Licence text", "Licence paragraph 1", "Licence paragraph 2"]
+            .into_iter()
+            .filter_map(|name| {
+                h.query_by_role_and_label(eframe::egui::accesskit::Role::Unknown, name)
+                    .and_then(|node| node.value())
+                    .map(|v| (name.to_owned(), v))
+            })
+            .collect()
+    };
+    assert_eq!(
+        named(""),
+        [("Licence text".to_owned(), "Not in this build".to_owned())]
+    );
+    assert_eq!(
+        named("          Title\n\n    a) An item\n    on two lines.\n"),
+        [
+            ("Licence paragraph 1".to_owned(), "Title".to_owned()),
+            (
+                "Licence paragraph 2".to_owned(),
+                "a) An item on two lines.".to_owned()
+            )
+        ]
+    );
 }

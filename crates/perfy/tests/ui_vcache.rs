@@ -7,6 +7,8 @@
 //! The data is a CPU of 2 CCDs of 8 cores with 2 SMT siblings each (CPU 2k and 2k + 1 on core k, CCD = core / 8),
 //! constant over the last 100 s of the committed trace.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;

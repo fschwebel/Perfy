@@ -22,13 +22,16 @@
 //!    here; the first diagnostic variant whose helper succeeds ends the diagnostic list (the later ones are
 //!    recorded as skipped). Compatibility variants (`strict`, `dyncode`) run 5 s, always, and never decide
 //!    the outcome. `\Energy Meter(*)\Power` is logged at 1 Hz meanwhile (invariant CSV).
-//! 5. A snapshot after each helper (SG1A-F03): a new or vanished service, a changed type, image path or
-//!    start type of any service or driver, a driver state change or a change of the pinned driver's
-//!    configuration is an unexpected side effect, and so is any difference of the registry snapshot (a new
-//!    or vanished service key, a changed value, a changed last-write time, a key that became readable or
-//!    unreadable, a failed snapshot; SG1S-F03): the remaining variants are skipped,
-//!    `Disabled{UnexpectedSideEffect}`, exit 5. State changes of Win32 services are recorded
-//!    (`service_state_changes`), not side effects.
+//! 5. A snapshot after each helper (SG1A-F03): a new service, the pinned driver's disappearance, a changed
+//!    image path or start type of any service or driver, a type change with a driver bit before or after, a
+//!    driver state change or a change of the pinned driver's configuration is an unexpected side effect,
+//!    and so is any difference of the registry snapshot but a foreign key's disappearance (a new service
+//!    key, the pinned driver's key vanishing, a changed value, the `Type` included, a changed last-write
+//!    time, a key that became readable or unreadable, a failed snapshot; SG1S-F03): the remaining variants
+//!    are skipped, `Disabled{UnexpectedSideEffect}`, exit 5. State changes of Win32 services are recorded
+//!    (`service_state_changes`), not side effects; a foreign service or key that vanished (BC-2512) and an
+//!    SCM type change between two Win32-only types (DEC-165) are not side effects either, and are not
+//!    recorded in the result.
 //!
 //! Helper: privileges removed (but the variant's extra ones), COM security preset before any vendor DLL
 //! (unless the variant omits it), `Device.dll` then `Platform.dll` through the verified loader (pinned SHA-256, version and signer; module audit), the
@@ -48,7 +51,7 @@
 //! helper reports `BuiltWithoutFeature`.
 
 #![allow(dead_code)]
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// The panic lints (unwrap_used, expect_used, panic) are denied in [workspace.lints] (DEC-136, LINT-2).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod rmsdk;

@@ -14,6 +14,8 @@
 //! Usage: `perfy report [--out <file>] [--no-redact] [--at <utc>] [--pipe <name>]` (debug builds also take
 //! `--generated <utc>` so that tests get a fixed header). `--out` writes a new file (an existing file, a link or a
 //! network path is refused, `perfy_win::outfile`); without it the report goes to standard output.
+//! `perfy report --hardware [--out <file>] [--no-redact]` writes the hardware report instead ([`super::hwreport`]):
+//! no `Advice` request, and `--at` is refused with it.
 
 use super::redact::{self, Redactor};
 use super::{endpoint, request, usage};
@@ -21,7 +23,7 @@ use perfy_analyze::advice::date::{Date, utc_text};
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::{AdviceItem, AdviceReply, EventKind, ItemState, Line, WorkloadBlock};
-use perfy_wire::ui::{Reply, Request, StatusReply};
+use perfy_wire::ui::{InventorySnapshot, Reply, Request, StatusReply};
 use std::process::ExitCode;
 
 /// Longest escaped string, bytes.
@@ -31,6 +33,8 @@ const MAX_TEXT: usize = 2048;
 pub struct ReportInput<'a> {
     pub advice: &'a AdviceReply,
     pub status: Option<&'a StatusReply>,
+    /// The inventory, to name the devices of the limiter shares as the window does (LV-08); `None`: not read.
+    pub inventory: Option<&'a InventorySnapshot>,
     pub generated: Timestamp,
     pub version: &'a str,
     /// `None`: `--no-redact`.
@@ -40,6 +44,8 @@ pub struct ReportInput<'a> {
 struct Writer<'a> {
     /// The reply, to name the items an item comes after (LC-08).
     advice: &'a AdviceReply,
+    /// The devices of the inventory, to name a share's device (LV-08).
+    devices: crate::ui::device_names::DeviceNames,
     out: String,
     redactor: Option<&'a Redactor>,
 }
@@ -161,14 +167,14 @@ impl Writer<'_> {
                 "- No workload-specific rules in v1; the time counts in the cross-workload rules",
             ),
         }
+        // LV-08: states and devices named as the window names them ("Limited", "GPU AMD Radeon RX 9070", not
+        // "LIMITED" and "GPU 1002:7550"), through `glossary::share_name_with`.
         let shares = |v: &[perfy_wire::advice::Share], me: &Self| -> Vec<String> {
             v.iter()
                 .map(|s| {
-                    format!(
-                        "{} {:.1} %",
-                        me.md(s.name.as_str()),
-                        f64::from(s.share) * 100.0
-                    )
+                    let (name, _) =
+                        crate::ui::glossary::share_name_with(s.name.as_str(), &me.devices);
+                    format!("{} {:.1} %", me.md(&name), f64::from(s.share) * 100.0)
                 })
                 .collect()
         };
@@ -223,6 +229,7 @@ pub fn render(input: &ReportInput<'_>) -> String {
     let a = input.advice;
     let mut w = Writer {
         advice: a,
+        devices: crate::ui::device_names::DeviceNames::from_snapshot(input.inventory),
         out: String::new(),
         redactor: input.redactor,
     };
@@ -377,7 +384,8 @@ pub fn render(input: &ReportInput<'_>) -> String {
         } else {
             w.line("- Sources:");
         }
-        for e in &s.sources {
+        // LV-08 (BC-405): one line per source, the worse status of the providers that share a name ("pdh" twice).
+        for e in &crate::ui::pages::sensors::merged_sources(&s.sources) {
             let (n, st) = (w.md(e.source.as_str()), w.md(&e.status.to_string()));
             w.line(&format!("  - {n}: {st}"));
         }
@@ -398,6 +406,8 @@ pub struct ReportArgs {
     pub at: Option<Timestamp>,
     pub generated: Option<Timestamp>,
     pub pipe: Option<String>,
+    /// `--hardware`: the hardware report ([`super::hwreport`]).
+    pub hardware: bool,
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ`.
@@ -437,8 +447,14 @@ pub fn parse(args: &[String]) -> Result<ReportArgs, String> {
                 a.generated = Some(utc("--generated", &value("--generated")?)?);
             }
             "--pipe" if a.pipe.is_none() => a.pipe = Some(value("--pipe")?),
+            "--hardware" if !a.hardware => a.hardware = true,
             other => return Err(format!("unexpected argument {other:?}")),
         }
+    }
+    if a.hardware && a.at.is_some() {
+        return Err(
+            "--at applies to the advice report; --hardware reports the current state".to_owned(),
+        );
     }
     Ok(a)
 }
@@ -481,6 +497,9 @@ pub fn main(args: &[String]) -> ExitCode {
         Ok(e) => e,
         Err(e) => return usage("report", &e),
     };
+    if args.hardware {
+        return super::hwreport::main(&args, &endpoint);
+    }
     let advice = match advice(&endpoint, args.at) {
         Ok(Reply::Advice(a)) => *a,
         Ok(_) => {
@@ -496,21 +515,34 @@ pub fn main(args: &[String]) -> ExitCode {
         Ok(Reply::Status(s)) => Some(s),
         _ => None,
     };
+    let inventory = match request(&endpoint, Request::Inventory) {
+        Ok(Reply::Inventory(s)) => s,
+        _ => None,
+    };
     let redactor = args.redact.then(Redactor::from_env);
-    let generated = args.generated.unwrap_or_else(|| {
-        let since = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        Timestamp::from_micros(i64::try_from(since.as_micros()).unwrap_or(i64::MAX))
-    });
     let text = render(&ReportInput {
         advice: &advice,
         status: status.as_ref(),
-        generated,
+        inventory: inventory.as_ref(),
+        generated: args.generated.unwrap_or_else(now),
         version: &perfy_model::build::version_text(),
         redactor: redactor.as_ref(),
     });
-    match &args.out {
+    emit(&text, args.out.as_deref(), args.redact)
+}
+
+/// The current UTC time, for a report's header.
+pub(crate) fn now() -> Timestamp {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    Timestamp::from_micros(i64::try_from(since.as_micros()).unwrap_or(i64::MAX))
+}
+
+/// Writes a report to standard output, or to the new file `out` (`perfy_win::outfile::write_new`: an existing
+/// file, a link or a network path is refused); shared by the advice and the hardware report.
+pub(crate) fn emit(text: &str, out: Option<&str>, redact: bool) -> ExitCode {
+    match out {
         None => {
             print!("{text}");
             ExitCode::SUCCESS
@@ -521,7 +553,7 @@ pub fn main(args: &[String]) -> ExitCode {
                     "perfy report: written to {} ({} bytes, redaction {})",
                     sanitize::text(path, 260),
                     text.len(),
-                    if args.redact { "on" } else { "off" }
+                    if redact { "on" } else { "off" }
                 );
                 ExitCode::SUCCESS
             }
@@ -566,6 +598,22 @@ mod tests {
             "--no-redact --no-redact",
             "x",
             "--at 2026-10-04T24:00:00Z",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad}");
+        }
+    }
+
+    /// HR-1 (T1): `--hardware` is taken once, works with the output options and refuses `--at`.
+    #[test]
+    fn the_hardware_report_is_parsed_once_and_refuses_a_time() {
+        let a = parse(&args("--hardware --out h.md --no-redact")).expect("valid");
+        assert!(a.hardware && !a.redact);
+        assert_eq!(a.out.as_deref(), Some("h.md"));
+        assert!(!parse(&args("--out r.md")).expect("valid").hardware);
+        for bad in [
+            "--hardware --hardware",
+            "--hardware --at 2026-10-04T12:00:00Z",
+            "--at 2026-10-04T12:00:00Z --hardware",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");
         }

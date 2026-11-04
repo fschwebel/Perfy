@@ -1,6 +1,8 @@
 //! The catalogue table of docs/design/metrics.md is generated from `perfy_model::metrics::METRICS`.
 //! `PERFY_BLESS=1` rewrites the table between its markers.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_model::metrics::markdown_table;
 use std::path::{Path, PathBuf};
 

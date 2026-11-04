@@ -240,6 +240,38 @@ pub fn all_core_second(t: i64, sdk: bool) -> SecondInput {
     i
 }
 
+/// LV-03: a second of a collection stall under load, as the live audit of 0.1.798 exported it (2026-11-03
+/// 08:01:29Z-08:01:31Z): only `emi`, `nvme`, `power` and `analytics` reached the store, so the second has the
+/// package power and the drives' health, and no CPU busy time, process section, GPU, disk activity, network or
+/// memory reading.
+pub fn stalled_second(t: i64) -> SecondInput {
+    let mut i = SecondInput::empty(perfy_model::time::Timestamp::from_secs(t));
+    i.cpu.package_power_w = Some(196.0);
+    i.disks = base(t)
+        .disks
+        .into_iter()
+        .map(|d| perfy_analyze::signals::DiskSignals {
+            disk: d.disk,
+            nvme_thermal_events: d.nvme_thermal_events,
+            composite_c: d.composite_c,
+            wctemp_c: d.wctemp_c,
+            ..perfy_analyze::signals::DiskSignals::default()
+        })
+        .collect();
+    i
+}
+
+/// LV-03: 120 s of an all-core build with a stall of three seconds at 60-62 s ([`stalled_second`]).
+pub fn build_with_stall() -> Vec<SecondInput> {
+    trace(120, |t| {
+        if (60..63).contains(&t) {
+            stalled_second(t)
+        } else {
+            all_core_second(t, true)
+        }
+    })
+}
+
 pub fn f7() -> Vec<SecondInput> {
     trace(120, |t| all_core_second(t, true))
 }

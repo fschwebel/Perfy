@@ -97,6 +97,20 @@ function Get-InstallSourceDir([string]$Code) {
     catch { return $null }
 }
 
+function Initialize-SourceFolder([string]$Path) {
+    # N4-PS-09: creates the folder $Path and every missing folder above it, and returns the topmost folder it created,
+    # so that removing that one folder afterwards leaves the machine as found.
+    if ($Path.Length -gt 3) { $Path = $Path.TrimEnd('\') }
+    $top = $Path
+    $parent = Split-Path -Parent $Path
+    while (($parent -ne '') -and -not (Test-Path -LiteralPath $parent)) {
+        $top = $parent
+        $parent = Split-Path -Parent $parent
+    }
+    $null = New-Item -ItemType Directory -Force -Path $Path
+    return $top
+}
+
 $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ', $inv)
 $report = [ordered]@{
     script = 'msi-standard-user'
@@ -125,8 +139,9 @@ foreach ($c in $selected) {
             if (($null -eq $src) -or [string]::IsNullOrEmpty($src.source)) { $entry.skipped = 'the install source is not registered'; $null = $report.cases.Add($entry); continue }
             $entry.installSource = $src.source
             if (Test-Path -LiteralPath $src.source) { $entry.skipped = 'the registered source still exists (admin-only); not tampered'; $null = $report.cases.Add($entry); continue }
-            $null = New-Item -ItemType Directory -Force -Path $src.source
-            $recreated = $src.source
+            # N4-PS-09: the cleanup below removes the topmost folder this case created, the missing parents with it.
+            $recreated = Initialize-SourceFolder $src.source
+            $entry.createdFolder = $recreated
             $target = Join-Path $src.source $src.packageName
             [System.IO.File]::WriteAllBytes($target, ([System.IO.File]::ReadAllBytes($Package) + [byte[]](0)))
             $entry.modifiedPackage = $target
@@ -139,7 +154,7 @@ foreach ($c in $selected) {
         if (-not $entry.stateUnchanged) { $changed = $true; $entry.before = $before; $entry.after = $after }
         $entry.perfyActionLines = Get-LogLine -Path $log -Pattern 'Perfy(Configure|FrameTiming|Broker|Unconfigure|Purge|Commit|Refuse|Setup)'
         $entry.propertyLines = Get-LogLine -Path $log -Pattern '(READER_SID|PERFY_RECONFIGURE|PERFY_PURGE|INSTALLFOLDER|TARGETDIR)'
-        # Leave the machine as found: the re-created source folder this case made is removed.
+        # Leave the machine as found: the folders this case made (the source and any missing parent) are removed.
         if ($recreated -ne '') { Remove-Item -LiteralPath $recreated -Recurse -Force -ErrorAction SilentlyContinue; $entry.sourceCleanedUp = (-not (Test-Path -LiteralPath $recreated)) }
     }
     $null = $report.cases.Add($entry)

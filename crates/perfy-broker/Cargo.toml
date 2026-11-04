@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # The installer's custom-action DLL (M3b, architecture.md §7.4): it lives in this package because the broker is
 # the crate where `unsafe` (the `#[unsafe(no_mangle)]` exports) and vendor FFI are allowed and whose dependency

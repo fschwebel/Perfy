@@ -6,6 +6,7 @@ pub mod compare;
 pub mod components;
 pub mod health;
 pub mod history;
+pub mod learn;
 pub mod now;
 pub mod sensors;
 pub mod sessions;
@@ -27,6 +28,7 @@ pub fn show_page(ui: &mut egui::Ui, app: &mut App, page: Page) {
         Page::Components => components::show(ui, app),
         Page::Advice => advice::show(ui, app),
         Page::Sensors => sensors::show(ui, app),
+        Page::Learn => learn::show(ui, app),
         Page::Settings => settings::show(ui, app),
         Page::Sessions => sessions::show(ui, app),
     }

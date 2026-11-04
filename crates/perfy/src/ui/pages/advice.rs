@@ -59,6 +59,9 @@ pub const RELABEL_NOTICE: &str = "Advice relabel";
 pub const RECONNECTED: &str =
     "The advice from before the reconnection was cleared; it is loaded again";
 
+/// The button of an item whose rule a lesson of Know your PC explains (DEC-157).
+pub const WHY: &str = "Why?";
+
 /// The note on numbers inside the collector's texts while the window writes a decimal comma (UIF-46, until UIR-49).
 pub const DECIMAL_POINT_NOTE: &str = "Numbers inside advice texts use a decimal point.";
 
@@ -354,7 +357,7 @@ pub fn ordered(items: &[AdviceItem]) -> Vec<&AdviceItem> {
 }
 
 /// Every item of a reply.
-fn all_items(reply: &AdviceReply) -> impl Iterator<Item = &AdviceItem> {
+pub(crate) fn all_items(reply: &AdviceReply) -> impl Iterator<Item = &AdviceItem> {
     reply
         .day0
         .iter()
@@ -508,6 +511,11 @@ fn sessions_request_id() -> egui::Id {
 }
 
 /// The id of the egui temporary value that carries a click on "Show in Measurements" to [`show`] (ADV-H).
+/// The key of a "Why?" click: the lesson to open on Know your PC.
+fn learn_request_id() -> egui::Id {
+    egui::Id::new("perfy-advice-learn-request")
+}
+
 fn history_request_id() -> egui::Id {
     egui::Id::new("advice-show-in-history")
 }
@@ -522,6 +530,22 @@ fn data_period(item: &AdviceItem) -> Option<String> {
         .iter()
         .find(|e| e.source.as_str() == source)
         .map(|e| safe(e.value.as_str()))
+}
+
+/// The source name of an evidence line that cites a `gpu.proc.first.*` or `gpu.proc.second.*` series (N4-DSR-G-02):
+/// the process such a line names is taken from either rank (the AI process is the AI holder with the most local
+/// memory, N4-COL-08), so the source is named by the series family, not by the rank's live label ("Largest user's
+/// VRAM"). `None` for any other series.
+fn process_memory_label(series: &str) -> Option<&'static str> {
+    let field = series
+        .strip_prefix("gpu.proc.first.")
+        .or_else(|| series.strip_prefix("gpu.proc.second."))?;
+    match field {
+        "local" => Some("VRAM of one process"),
+        "non_local" => Some("Shared memory of one process"),
+        "pid" => Some("GPU memory user (PID)"),
+        _ => None,
+    }
 }
 
 /// An evidence source in words (H2-07): "telemetry mem.commit" is "Commit charge", "inventory memory.0.speed" is
@@ -544,7 +568,8 @@ pub fn evidence_label(source: &str) -> String {
     if let Some(rest) = source.strip_prefix("telemetry ") {
         let (series, more) = rest.split_once(' ').unwrap_or((rest, ""));
         if series.contains('.') {
-            let label = crate::ui::model::metric_label(series, "");
+            let label = process_memory_label(series)
+                .map_or_else(|| crate::ui::model::metric_label(series, ""), str::to_owned);
             if label != series {
                 return if more.is_empty() {
                     label
@@ -581,6 +606,7 @@ fn item_card(
     section: &[AdviceItem],
     of: &str,
     link: Option<&HistoryLink>,
+    why: Option<&str>,
 ) {
     let id = safe(item.id.as_str());
     let name = safe(item.title.as_str());
@@ -611,6 +637,19 @@ fn item_card(
                 &safe(item.summary.as_str()),
                 false,
             );
+            // DEC-157: the lesson of Know your PC behind the item's rule, on a row of its own (BC-305).
+            if let Some(lesson) = why {
+                let r = ui
+                    .small_button(WHY)
+                    .on_hover_text("Opens the topic of Know your PC that explains what this item checks");
+                r.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{id} why"))
+                });
+                if r.clicked() {
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(learn_request_id(), lesson.to_owned()));
+                }
+            }
             let period = data_period(item);
             // A long data period wraps; the links follow on a row of their own, so that the text and the buttons
             // never share a box (the narrowest window, ui_widths).
@@ -735,8 +774,12 @@ fn item_card(
                 if lines.is_empty() {
                     continue;
                 }
-                // LC-08: the header names the item by its title; the id stays in the widget id.
-                egui::CollapsingHeader::new(format!("{title} of {name} ({})", lines.len()))
+                // LC-08: the header names the item by its title; the id stays in the widget id. BC-2851: a title
+                // longer than the card is cut with an ellipsis, whole in the accessible name and hover text.
+                let heading = format!("{title} of {name} ({})", lines.len());
+                let shown = widgets::header_text(ui, &heading);
+                let cut = shown != heading;
+                let header = egui::CollapsingHeader::new(shown)
                     .id_salt(format!("{id}-{title}"))
                     .show(ui, |ui| {
                         for (n, l) in lines.iter().enumerate() {
@@ -748,6 +791,9 @@ fn item_card(
                             );
                         }
                     });
+                if cut {
+                    widgets::whole_header_name(&header.header_response, &heading);
+                }
             }
         });
     ui.add_space(4.0);
@@ -791,8 +837,14 @@ fn items(
             false,
         );
     }
+    let inputs = crate::ui::pages::learn::Inputs::of(app);
+    let machine = inputs.machine();
+    let lessons = crate::ui::learn::catalogue();
     for item in shown {
-        item_card(ui, reply, item, list, of, link.as_ref());
+        let why = lessons
+            .for_rule(&machine, crate::ui::learn::rule_of(item.id.as_str()))
+            .map(|l| l.id.as_str());
+        item_card(ui, reply, item, list, of, link.as_ref(), why);
     }
 }
 
@@ -829,14 +881,9 @@ pub fn evidence_text(p: &crate::ui::format::FormatProfile, w: &WorkloadBlock) ->
     {
         return format!("{time} on {days}");
     }
-    // H2-04: the same word as the early-advice line ("4 builds" for Compiling, "sessions" for the others).
-    let unit = if perfy_analyze::workload::Workload::from_code(w.workload)
-        == Some(perfy_analyze::workload::Workload::Build)
-    {
-        "builds"
-    } else {
-        "sessions"
-    };
+    // H2-04: the same word as the early-advice line ("4 builds" for Compiling, "3 renders" for Rendering,
+    // "sessions" for the others).
+    let unit = unit_of(w.workload);
     format!(
         "{} {}, {time} on {days}",
         w.sessions,
@@ -896,6 +943,17 @@ fn lower_first(name: &str) -> String {
     }
 }
 
+/// The unit of a workload's sessions: "builds" for Compiling, "renders" for Rendering (DEC-172), "sessions" for the
+/// others, as `workload_rules::Minimum::text` words the evidence minimum.
+fn unit_of(code: u8) -> &'static str {
+    use perfy_analyze::workload::Workload;
+    match Workload::from_code(code) {
+        Some(Workload::Build) => "builds",
+        Some(Workload::Render) => "renders",
+        _ => "sessions",
+    }
+}
+
 /// "session" or "sessions" (builds for Compiling) after a count of `n`.
 fn unit_word(n: u64, unit: &'static str) -> &'static str {
     if n == 1 {
@@ -939,11 +997,7 @@ pub fn early_advice_line(
     let Some((wl, min)) = rule else {
         return generic();
     };
-    let unit = if wl == Workload::Build {
-        "builds"
-    } else {
-        "sessions"
-    };
+    let unit = unit_of(wl.code());
     let goal_seconds = min.hours.saturating_mul(3600);
     let sessions = u64::from(w.sessions);
     let time_left = w.seconds < goal_seconds;
@@ -1174,12 +1228,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let data = app.advice.data.clone();
     let reply = match data {
         None => {
-            widgets::named_value(
-                ui,
-                "Advice status",
-                "Loading the advice from the service",
-                false,
-            );
+            // LE-28: while not connected, the wording of every page (it read "Loading the advice from the service").
+            let text = if app.model.is_connected() {
+                "Loading the advice from the service".to_owned()
+            } else {
+                crate::ui::app::not_connected_text(&app.model.connection, "Advice")
+                    .unwrap_or_else(|| crate::ui::app::CONNECTING.to_owned())
+            };
+            widgets::named_value(ui, "Advice status", &text, false);
             return;
         }
         Some(Err(e)) => {
@@ -1202,16 +1258,19 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         &format!("Telemetry {} to {}", p.date(reply.from), p.date(reply.to)),
         false,
     );
+    let snapshot_at = app
+        .model
+        .inventory
+        .as_ref()
+        .and_then(Option::as_ref)
+        .map(|s| s.taken_at);
     widgets::named_value(
         ui,
         "Inventory",
-        &reply.inventory_at.map_or_else(
-            || "No inventory snapshot".to_owned(),
-            |t| format!("Inventory taken {}", p.date_time(t)),
-        ),
+        &inventory_text(p, reply.inventory_at, snapshot_at),
         false,
     );
-    egui::CollapsingHeader::new(format!("Inputs read ({})", reply.inputs.len()))
+    egui::CollapsingHeader::new(format!("Inputs read ({})", inputs_count(&reply.inputs)))
         .id_salt("advice-inputs")
         .show(ui, |ui| {
             // H2-05: the classifier version is a detail of how the answer was made, not of the page header.
@@ -1229,7 +1288,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 false,
             );
             for (n, l) in reply.inputs.iter().enumerate() {
-                widgets::named_value(ui, &format!("Input {}", n + 1), &safe(l.as_str()), false);
+                let text = local_stamps(p, &safe(l.as_str()));
+                widgets::named_value(ui, &format!("Input {}", n + 1), &text, false);
             }
         });
     ui.add_space(4.0);
@@ -1300,6 +1360,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         app.history
             .apply_view(ViewChange::Select { from, to }, time);
         app.page = crate::ui::app::Page::History;
+    }
+    // DEC-157: "Why?" opens the lesson behind the item on Know your PC.
+    if let Some(lesson) = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<String>(learn_request_id()))
+    {
+        app.learn.open(&lesson);
+        app.page = crate::ui::app::Page::Learn;
     }
     let sessions = ui
         .ctx()
@@ -1409,11 +1477,170 @@ fn events(ui: &mut egui::Ui, app: &mut App, reply: &AdviceReply) {
         });
 }
 
+/// The Advice page's inventory line (LE-15): the snapshot Components shows and, when the advice read the facts a user
+/// fixes again after it, when: "Inventory of 2026-10-31 22:48:47; power plan, V-Cache service, page file and PATH read
+/// again at 23:59:13". It read "Inventory taken 23:59:13" while Components read "Inventory taken 22:48:47".
+pub fn inventory_text(
+    p: &crate::ui::format::FormatProfile,
+    advice_at: Option<perfy_model::time::Timestamp>,
+    snapshot_at: Option<perfy_model::time::Timestamp>,
+) -> String {
+    match (advice_at, snapshot_at) {
+        (None, _) => "No inventory snapshot".to_owned(),
+        (Some(at), Some(snapshot)) if at > snapshot => format!(
+            "Inventory of {}; power plan, V-Cache service, page file and PATH read again at {}",
+            p.date_time(snapshot),
+            p.date_time(at)
+        ),
+        (Some(at), _) => format!("Inventory taken {}", p.date_time(at)),
+    }
+}
+/// The inputs a list of the service's capped lines stands for (LE-16): its last line "... and N more" stands for N
+/// lines (`perfy_wire::advice::capped` replaces the last kept line by it); it read "Inputs read (16)" over 15 lines
+/// and "... and 2 more".
+pub fn inputs_count(lines: &[perfy_wire::advice::Line]) -> usize {
+    lines
+        .iter()
+        .map(|l| {
+            l.as_str()
+                .strip_prefix("... and ")
+                .and_then(|r| r.strip_suffix(" more"))
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(1)
+        })
+        .fold(0, usize::saturating_add)
+}
+
+/// `text` with every UTC time of the service's lines (`2026-10-31T21:48:47.562131Z`, with or without its fraction)
+/// written in the page's local time to the second (LE-16: microsecond UTC stamps on a page in local time).
+pub fn local_stamps(p: &crate::ui::format::FormatProfile, text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut copied = 0usize;
+    while i + 20 <= bytes.len() {
+        let Some((t, len)) = utc_stamp(bytes.get(i..).unwrap_or_default()) else {
+            i += 1;
+            continue;
+        };
+        out.push_str(text.get(copied..i).unwrap_or_default());
+        out.push_str(&p.date_time(t));
+        i += len;
+        copied = i;
+    }
+    out.push_str(text.get(copied..).unwrap_or_default());
+    out
+}
+
+/// A UTC time at the start of `b` (`YYYY-MM-DDTHH:MM:SS`, an optional fraction, `Z`) and its length in bytes.
+fn utc_stamp(b: &[u8]) -> Option<(perfy_model::time::Timestamp, usize)> {
+    let digits =
+        |r: std::ops::Range<usize>| b.get(r).is_some_and(|s| s.iter().all(u8::is_ascii_digit));
+    let at = |i: usize, c: u8| b.get(i) == Some(&c);
+    let shape = digits(0..4)
+        && at(4, b'-')
+        && digits(5..7)
+        && at(7, b'-')
+        && digits(8..10)
+        && at(10, b'T')
+        && digits(11..13)
+        && at(13, b':')
+        && digits(14..16)
+        && at(16, b':')
+        && digits(17..19);
+    if !shape {
+        return None;
+    }
+    let mut end = 19;
+    if at(end, b'.') {
+        end += 1;
+        while b.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+    }
+    if !at(end, b'Z') {
+        return None;
+    }
+    let text = std::str::from_utf8(b.get(..19)?).ok()?;
+    let t = crate::cli::report::parse_utc(&format!("{text}Z"))?;
+    Some((t, end + 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use perfy_wire::advice::{ItemConfidence, ItemCost, Line};
 
+    /// LE-16: a capped list counts the inputs its last line stands for; UTC stamps read in local time to the second,
+    /// and a text without a stamp, or with a near miss, is unchanged.
+    #[test]
+    fn inputs_are_counted_whole_and_their_stamps_read_locally() {
+        use perfy_wire::advice::Line;
+        let lines: Vec<Line> = ["a", "b", "... and 2 more"]
+            .iter()
+            .map(|s| Line((*s).to_owned()))
+            .collect();
+        assert_eq!(inputs_count(&lines), 4);
+        assert_eq!(inputs_count(&[Line("... and x more".to_owned())]), 1);
+        assert_eq!(inputs_count(&[]), 0);
+        let p = crate::ui::format::FormatProfile::en_us();
+        let t = crate::cli::report::parse_utc("2026-10-31T21:48:47Z").expect("time");
+        assert_eq!(
+            local_stamps(
+                &p,
+                "snapshot of 2026-10-31T21:48:47.562131Z; since 2026-10-31T21:48:47Z."
+            ),
+            format!("snapshot of {}; since {}.", p.date_time(t), p.date_time(t))
+        );
+        for plain in [
+            "no stamp",
+            "2026-10-31T21:48:47",
+            "2026-10-31 21:48:47Z",
+            "2026-13-31T21:48:47Z",
+            "\u{e9}2026-10-31T21:48:47.Z",
+            "",
+        ] {
+            let shown = local_stamps(&p, plain);
+            assert!(
+                shown == plain || !shown.contains("2026-10-31T"),
+                "{plain:?}: {shown:?}"
+            );
+        }
+        assert_eq!(
+            local_stamps(&p, "2026-13-31T21:48:47Z"),
+            "2026-13-31T21:48:47Z"
+        );
+    }
+
+    /// LE-15: the inventory line names the snapshot and the later reading of the facts a user fixes.
+    #[test]
+    fn the_inventory_line_names_the_snapshot_and_the_later_reading() {
+        let p = crate::ui::format::FormatProfile::en_us();
+        let (snap, at) = (
+            Timestamp::from_secs(1_793_444_000),
+            Timestamp::from_secs(1_793_448_000),
+        );
+        assert_eq!(
+            inventory_text(&p, None, Some(snap)),
+            "No inventory snapshot"
+        );
+        assert_eq!(
+            inventory_text(&p, Some(at), Some(snap)),
+            format!(
+                "Inventory of {}; power plan, V-Cache service, page file and PATH read again at {}",
+                p.date_time(snap),
+                p.date_time(at)
+            )
+        );
+        assert_eq!(
+            inventory_text(&p, Some(snap), Some(snap)),
+            format!("Inventory taken {}", p.date_time(snap))
+        );
+        assert_eq!(
+            inventory_text(&p, Some(snap), None),
+            format!("Inventory taken {}", p.date_time(snap))
+        );
+    }
     /// H2-07: an evidence source reads in words; an unknown shape is kept as it came.
     #[test]
     fn evidence_sources_read_in_words() {
@@ -1438,6 +1665,30 @@ mod tests {
         );
         assert_eq!(evidence_label(""), "");
         assert_eq!(evidence_label("fact "), "");
+    }
+
+    /// N4-DSR-G-02: an evidence line's process comes from either rank of `gpu.proc.*`, so its source is named
+    /// without a rank: the AI VRAM line of the second holder does not read "Largest user's VRAM".
+    #[test]
+    fn a_per_process_gpu_memory_source_is_named_without_its_rank() {
+        for rank in ["first", "second"] {
+            assert_eq!(
+                evidence_label(&format!("telemetry gpu.proc.{rank}.local")),
+                "VRAM of one process"
+            );
+            assert_eq!(
+                evidence_label(&format!("telemetry gpu.proc.{rank}.non_local")),
+                "Shared memory of one process"
+            );
+            assert_eq!(
+                evidence_label(&format!("telemetry gpu.proc.{rank}.pid")),
+                "GPU memory user (PID)"
+            );
+        }
+        assert_eq!(
+            evidence_label("telemetry gpu.proc.third.local"),
+            "telemetry gpu.proc.third.local"
+        );
     }
 
     fn item() -> AdviceItem {
@@ -1558,6 +1809,14 @@ mod tests {
             Some(
                 "Early advice: based on 1\u{a0}h\u{a0}30\u{a0}min and 1 build of compiling; \
                  firmer after about 30\u{a0}min\u{a0}00\u{a0}s more or 9 more builds."
+            )
+        );
+        // Rendering (DEC-172): renders, either condition.
+        assert_eq!(
+            early_advice_line(&p, &block(8, 1, 1800, "≥ 3 renders or ≥ 2 h")).as_deref(),
+            Some(
+                "Early advice: based on 30\u{a0}min\u{a0}00\u{a0}s and 1 render of rendering; \
+                 firmer after about 1\u{a0}h\u{a0}30\u{a0}min more or 2 more renders."
             )
         );
         // Gaming with enough time: only the sessions are missing.

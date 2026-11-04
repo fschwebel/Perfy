@@ -81,10 +81,20 @@ pub fn limiter_fields(
     full: &str,
     hover: &str,
 ) {
+    // LV-04 (BC-2850): the line keeps to the room it is given: the optional fields (the confidence) are left out
+    // when the whole line does not fit, and the last value is cut with an ellipsis when the rest still does not
+    // (the accessible value and the hover text keep everything).
+    let room = ui.available_width();
+    let shown: Vec<&crate::ui::glossary::LimiterField> = if limiter_width(ui, fields.iter()) <= room
+    {
+        fields.iter().collect()
+    } else {
+        fields.iter().filter(|f| !f.optional).collect()
+    };
     ui.horizontal(|ui| {
-        for (i, f) in fields.iter().enumerate() {
+        for (i, f) in shown.iter().enumerate() {
             if i > 0 {
-                ui.add_space(8.0);
+                ui.add_space(FIELD_GAP);
             }
             if let Some(n) = f.name {
                 let label = ui.label(RichText::new(format!("{n}:")).weak());
@@ -94,7 +104,12 @@ pub fn limiter_fields(
                     label.on_hover_text(hover);
                 }
             }
-            ui.label(&f.value).on_hover_text(hover);
+            if i + 1 == shown.len() {
+                ui.add(egui::Label::new(&f.value).truncate())
+                    .on_hover_text(hover);
+            } else {
+                ui.label(&f.value).on_hover_text(hover);
+            }
         }
         let node = ui.allocate_response(egui::Vec2::ZERO, Sense::hover());
         node.widget_info(|| {
@@ -103,6 +118,53 @@ pub fn limiter_fields(
             info
         });
     });
+}
+
+/// The space between two fields of the live limiter line, in points.
+const FIELD_GAP: f32 = 8.0;
+
+/// The width the limiter line's `fields` take in one row: each name ("Workload:") and value, with the item spacing
+/// between them and [`FIELD_GAP`] between fields.
+fn limiter_width<'f>(
+    ui: &Ui,
+    fields: impl Iterator<Item = &'f crate::ui::glossary::LimiterField>,
+) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let spacing = ui.spacing().item_spacing.x;
+    ui.ctx().fonts_mut(|f| {
+        let mut width = |t: String| f.layout_no_wrap(t, font.clone(), Color32::WHITE).size().x;
+        let mut total = 0.0;
+        for (i, field) in fields.enumerate() {
+            if i > 0 {
+                total += FIELD_GAP + spacing;
+            }
+            if let Some(n) = field.name {
+                total += width(format!("{n}:")) + spacing;
+            }
+            total += width(field.value.clone());
+        }
+        total
+    })
+}
+
+/// The text of a collapsing header in `ui`'s width (LV-05, BC-2851): `text` when it fits on its line, else cut
+/// with an ellipsis. egui lays a header's text out on one line whatever its width, so a long heading ran past the
+/// page; the caller keeps the whole text in the header's accessible name and hover text.
+pub fn header_text(ui: &Ui, text: &str) -> String {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let room = ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x;
+    if !room.is_finite() || room <= 0.0 {
+        return text.to_owned();
+    }
+    ui.ctx()
+        .fonts_mut(|f| crate::ui::lanes::elide(f, text, room, &font))
+}
+
+/// Gives a collapsing header drawn with a cut text ([`header_text`]) its whole text as accessible name and hover
+/// text.
+pub fn whole_header_name(header: &Response, whole: &str) {
+    header.widget_info(|| WidgetInfo::labeled(WidgetType::CollapsingHeader, true, whole));
+    header.clone().on_hover_text(whole);
 }
 
 /// A part of a page with a wide and a narrow form (BC-305): the wide form is drawn while it fits the width it is

@@ -2,7 +2,7 @@ Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 7 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
 
 D1 BIOS update: advised (Info, cost free, confidence Medium)
-  Update the BIOS: the processor runs microcode 0x12B, older than 0x12F, the revision Intel released for 13th and 14th generation desktop processors to stop a voltage increase that can make them unstable over time.
+  Update the BIOS: the processor runs microcode 0x12B, older than 0x12F, the revision Intel released for 13th and 14th generation desktop processors to stop a voltage increase that can make them unstable over time. Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
   Evidence:
     - inventory bios.version: 1836
     - inventory bios.date: 2026-05-08
@@ -51,7 +51,7 @@ D14 Power limits: advised (Info, confidence Medium)
     - The time window of PL1 (Tau) is 56 s.
 
 D12 Integrated graphics memory: ok (Info, cost free, confidence High)
-  The integrated graphics reserve 128 MiB of the 64.0 GiB of RAM: less than 1 GiB, so there is nothing to gain. Nothing to change.
+  The integrated graphics reserve 128 MiB of the 64.0 GiB of RAM: less than 1 GiB, so there is nothing to gain. Nothing to change. Confidence high: the reservation is read from the graphics driver.
   Evidence:
     - inventory gpu.0.kind: integrated
     - inventory gpu.0.vram: 128 MiB
@@ -60,7 +60,7 @@ D12 Integrated graphics memory: ok (Info, cost free, confidence High)
     - inventory memory.1.size: 32 GiB
 
 D5 Core placement for games: not applicable (Info, confidence High)
-  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them.
+  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
   Evidence:
     - inventory cpu.name: 13th Gen Intel(R) Core(TM) i9-13900K
 

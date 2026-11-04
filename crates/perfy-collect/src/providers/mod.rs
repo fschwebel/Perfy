@@ -5,6 +5,7 @@
 //! table that gives every described series exactly one entry per tick, and the mapping of `perfy-win` errors to
 //! provider errors.
 
+pub mod battery;
 pub mod cpu;
 pub mod disk;
 pub mod disk_fill;
@@ -13,6 +14,7 @@ pub mod gpu;
 pub mod memory;
 pub mod net;
 pub mod power;
+pub mod power_mode;
 pub mod process;
 pub mod process_gpu;
 pub mod replay;

@@ -17,7 +17,9 @@
 "C:\\Users\\Public\\Documents\\shared.txt" => C:\Users\Public\Documents\shared.txt
 "C:\\Users\\Default\\NTUSER.DAT" => C:\Users\Default\NTUSER.DAT
 "E:\\Profiles\\sample-user\\Desktop" => %USERPROFILE%\Desktop
-"E:\\Profiles\\sample-user2\\Desktop" => %USERPROFILE%2\Desktop
+"E:\\Profiles\\sample-user2\\Desktop" => %USERPROFILE%\Desktop
 "path 'C:\\Users\\a b' quoted" => path '%USERPROFILE%' quoted
+"C:\\Users\\O'Brien\\AppData\\Local\\x.dll: denied" => %USERPROFILE%\AppData\Local\x.dll: denied
+"profile 'C:\\Users\\O'Brien' quoted" => profile '%USERPROFILE%' quoted
 "a\u{2028}b\u{2029}c" => a\u{2028}b\u{2029}c
 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" => xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…

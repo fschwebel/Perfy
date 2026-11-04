@@ -15,6 +15,7 @@
 //! - `paced`: frames of the target at `--fps <n>` (default 60), each row written and flushed on its own when it
 //!   is due, until killed (the frame-capture CPU benchmark).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
 use std::io::Write;

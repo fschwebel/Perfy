@@ -10,6 +10,11 @@ use perfy_store::db::{Access, open};
 use perfy_store::writer::{StagePolicy, Writer};
 use perfy_testkit::TestDir;
 
+/// The collector's source reader (`tests/support/process_scan.rs`: production text, comments and test items left
+/// out, BC-2402), for the one-copy scan of the privileged-account rule (N4-PRIV-05).
+#[path = "../tests/support/process_scan.rs"]
+mod process_scan;
+
 /// 2026-10-04T12:00:00Z.
 const NOW: i64 = 1_791_115_200;
 
@@ -171,6 +176,40 @@ fn redact(r: &mut Report) {
     }
 }
 
+/// CP2-10, gap G4 (cpu-support.md §4.1): the energy-meter channels the power provider does not know are listed in
+/// the inventory lines, escaped; none, or an empty list, gives no line.
+#[test]
+fn the_unknown_energy_meter_channels_are_listed() {
+    let with = |value: Option<&str>| {
+        let mut items: Vec<Item> = snapshot(NOW, false).items().to_vec();
+        if let Some(v) = value {
+            items.push(Item::new("emi.unknown_channels", v).expect("item"));
+        }
+        inventory_lines(&Snapshot::new(Timestamp::from_secs(NOW), items).expect("snapshot"))
+    };
+    let lines = with(Some("RAPL_Package0_DRAM,RAPL_Package0_PSYS"));
+    assert!(
+        lines.contains(
+            &"energy meter: channels not read (unknown names): RAPL_Package0_DRAM,RAPL_Package0_PSYS"
+                .to_owned()
+        ),
+        "{lines:?}"
+    );
+    let escaped = with(Some("RAPL\u{202e}x"));
+    assert!(
+        escaped
+            .iter()
+            .any(|l| l.starts_with("energy meter:") && !l.contains('\u{202e}')),
+        "{escaped:?}"
+    );
+    for none in [None, Some("")] {
+        assert!(
+            !with(none).iter().any(|l| l.starts_with("energy meter:")),
+            "{none:?}"
+        );
+    }
+}
+
 #[test]
 fn the_report_of_a_fixture_matches_its_golden() {
     let dir = TestDir::new("doctor-golden");
@@ -180,6 +219,201 @@ fn the_report_of_a_fixture_matches_its_golden() {
     let golden =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/doctor-report.txt");
     perfy_testkit::golden::assert_text(&golden, &render(&r));
+}
+
+// --- ADAPTER-DOCTOR (npu.md section 5.2) ---------------------------------------------------------------------
+
+/// The fixture machines of the adapter lines: this desktop as `doctor` read it on 2026-11-01 (the virtual monitor
+/// that aliases the RX 9070, the RX 9070, the Basic Render Driver; the integrated GPU switched off), an
+/// Intel laptop with an NPU, and a hybrid laptop whose discrete GPU sleeps (D3) with an NPU and an adapter that
+/// sets reserved bits. The laptops' ids, flags, classes, power states and engine names are illustrative until a
+/// tester's capture.
+fn adapter_machines() -> Vec<(&'static str, Vec<AdapterRow>)> {
+    use perfy_win::pci::DevicePower::{D0, D3};
+    let row = |ven_dev,
+               flags,
+               placed,
+               base,
+               power: Option<perfy_win::pci::DevicePower>,
+               engines: &[&str]| AdapterRow {
+        ven_dev: Some(ven_dev),
+        flags: Some(flags),
+        placed,
+        pci_base_class: base,
+        power,
+        engines: engines.iter().map(|e| (*e).to_owned()).collect(),
+    };
+    let rx_9070_xt = [
+        "3D",
+        "Compute 0",
+        "Copy",
+        "Security 1",
+        "Timer 0",
+        "Video Codec Engine",
+        "Video JPEG 0",
+    ];
+    vec![
+        (
+            "this desktop",
+            vec![
+                row(
+                    (0x1002, 0x7550),
+                    0x0342,
+                    "ignored",
+                    Some(0x03),
+                    Some(D0),
+                    &[],
+                ),
+                row(
+                    (0x1002, 0x7550),
+                    0x230B,
+                    "gpu",
+                    Some(0x03),
+                    Some(D0),
+                    &rx_9070_xt,
+                ),
+                AdapterRow {
+                    ven_dev: None,
+                    flags: Some(0x0105),
+                    placed: "ignored",
+                    pci_base_class: None,
+                    power: Some(D0),
+                    engines: vec!["3D".to_owned()],
+                },
+            ],
+        ),
+        (
+            "an Intel laptop with an NPU",
+            vec![
+                row(
+                    (0x8086, 0x64A0),
+                    0x2303,
+                    "gpu",
+                    Some(0x03),
+                    Some(D0),
+                    &["3D", "Compute", "Copy", "Video Decode"],
+                ),
+                row(
+                    (0x8086, 0x643E),
+                    0x2901,
+                    "compute",
+                    Some(0x12),
+                    Some(D0),
+                    &["Compute"],
+                ),
+            ],
+        ),
+        (
+            "a hybrid laptop with its discrete GPU asleep",
+            vec![
+                row(
+                    (0x8086, 0x7D55),
+                    0x2323,
+                    "gpu",
+                    Some(0x03),
+                    Some(D0),
+                    &["3D", "Copy"],
+                ),
+                row(
+                    (0x10DE, 0x28E0),
+                    0x2311,
+                    "gpu",
+                    Some(0x03),
+                    Some(D3),
+                    &["3D", "Compute_0"],
+                ),
+                row(
+                    (0x8086, 0x7D1D),
+                    0x2900,
+                    "compute",
+                    Some(0x12),
+                    Some(D0),
+                    &["Compute"],
+                ),
+                row((0x1414, 0x0001), 0x0001_4002, "ignored", None, None, &[]),
+            ],
+        ),
+    ]
+}
+
+/// The adapter lines of the three fixture machines (testing.md: doctor golden fixtures).
+#[test]
+fn the_adapter_lines_of_three_machines_match_their_golden() {
+    let text: String = adapter_machines()
+        .iter()
+        .map(|(name, rows)| {
+            let lines: String = adapter_lines(rows)
+                .iter()
+                .map(|l| format!("  {l}\n"))
+                .collect();
+            format!("{name}\n{lines}")
+        })
+        .collect();
+    let golden =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/doctor-adapters.txt");
+    perfy_testkit::golden::assert_text(&golden, &text);
+}
+
+/// Privacy (npu.md section 5.2): no line carries a LUID, a PnP instance part or a serial number: only the PCI ids.
+#[test]
+fn the_adapter_lines_carry_no_identifier_beyond_the_pci_ids() {
+    for (_, rows) in adapter_machines() {
+        for line in adapter_lines(&rows) {
+            assert!(
+                !line.contains('\\') && !line.contains('&') && !line.contains("luid"),
+                "{line}"
+            );
+        }
+    }
+}
+
+/// AGENTS.md section 15: an adapter whose every field is unknown prints `-`; an enumeration that failed prints its
+/// reason; a report without the adapters read (fixtures) has no such section; the other sections print in each case.
+#[test]
+fn unknown_adapters_print_dashes_and_the_other_sections_still_print() {
+    let unknown = AdapterRow {
+        ven_dev: None,
+        flags: None,
+        placed: "ignored",
+        pci_base_class: None,
+        power: None,
+        engines: Vec::new(),
+    };
+    assert_eq!(
+        adapter_lines(std::slice::from_ref(&unknown)),
+        ["adapter 0: -, flags -, class -, placed ignored, PCI class -, power -, engines: -"]
+    );
+    let dir = TestDir::new("doctor-adapters");
+    let db = fixture(&dir, false);
+    for adapters in [
+        Some(Ok(vec![unknown.clone()])),
+        Some(Ok(Vec::new())),
+        Some(Err("D3DKMTEnumAdapters2 failed with 0xC0000001".to_owned())),
+        None,
+    ] {
+        let mut r = gather(&db, sources(false), Timestamp::from_secs(NOW));
+        r.adapters = adapters.clone();
+        let text = render(&r);
+        for section in [
+            "\nSources",
+            "\nStore (",
+            "\nInventory",
+            "\nSelf-cost of the collector",
+        ] {
+            assert!(text.contains(section), "{section:?} in {text}");
+        }
+        let expected = match &adapters {
+            Some(Ok(rows)) if rows.is_empty() => Some("  none listed\n"),
+            Some(Ok(_)) => Some("  adapter 0: -, flags -"),
+            Some(Err(_)) => Some("  not read: D3DKMTEnumAdapters2 failed"),
+            None => None,
+        };
+        match expected {
+            Some(line) => assert!(text.contains(line), "{line:?} in {text}"),
+            None => assert!(!text.contains("Graphics and compute adapters"), "{text}"),
+        }
+        assert!(problems(&r).is_empty(), "the adapters are never a problem");
+    }
 }
 
 #[test]
@@ -280,6 +514,7 @@ fn the_self_cost_budget_is_a_problem_when_exceeded() {
         store_older_schema: false,
         legacy_store_pending: false,
         inventory: None,
+        adapters: None,
         self_cost: Some(SelfCostFacts {
             cpu: Some((0.018, 0.030, 600)),
             working_set: None,
@@ -546,10 +781,11 @@ fn an_unreadable_token_still_opens_the_device_and_the_line_says_so() {
     assert!(result.is_err(), "the exposure is a problem: {text}");
 }
 
-/// SG5-F08 (N3-SG5R-01): the rule follows the device's DACL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`: SYSTEM and an enabled
-/// Administrators group are privileged. A filtered (deny-only) Administrators group, a standard account, a service
-/// account and an elevated token without the Administrators group (here an elevated Backup Operators token) are
-/// not: the device refuses them, so their open still answers the question.
+/// SG5-F08 (N3-SG5R-01): the classification follows the device's DACL `D:P(A;;GA;;;SY)(A;;GA;;;BA)` through the
+/// shared rule (`perfy_win::token::is_privileged`, BC-2401; its own cases are tested in perfy-win): SYSTEM and an
+/// enabled Administrators group are privileged. A filtered (deny-only) Administrators group, a standard account, a
+/// service account and an elevated token without the Administrators group (here an elevated Backup Operators
+/// token) are not: the device refuses them, so their open still answers the question.
 #[test]
 fn privileged_tokens_are_system_or_enabled_administrators() {
     let group = |sid: &str, attributes: u32| (sid.to_owned(), attributes);
@@ -593,6 +829,106 @@ fn privileged_tokens_are_system_or_enabled_administrators() {
 #[test]
 fn os_this_process_reads_as_not_privileged() {
     assert_eq!(own_account(), AccountClass::NotPrivileged);
+}
+
+/// N4-PRIV-05 (BC-2401): doctor's classification is the shared rule on any token, so a copy of the rule here could
+/// not drift from it unseen (N3-SG5R-06: doctor's and perfy-probe's copies had differed). Users and groups are
+/// drawn from the SIDs the rule names, near misses and others, with the attributes of real tokens or any value.
+#[test]
+fn the_classification_is_the_shared_rule_on_any_token() {
+    const SIDS: [&str; 7] = [
+        "S-1-5-18",
+        "S-1-5-32-544",
+        "S-1-5-32-545",
+        "S-1-5-32-551",
+        "S-1-5-18-0",
+        "S-1-5-32-5440",
+        "S-1-5-21-1-2-3-1001",
+    ];
+    const ATTRIBUTES: [u32; 6] = [0x0, 0x4, 0x7, 0xF, 0x10, 0x14];
+    fn pick<T: Copy>(rng: &mut perfy_testkit::Rng, from: &[T]) -> T {
+        from[usize::try_from(rng.below(from.len() as u64)).unwrap()]
+    }
+    perfy_testkit::check("doctor-classify-is-the-shared-rule", 2000, |rng, _| {
+        let user = pick(rng, &SIDS).to_owned();
+        let count = rng.below(4);
+        let mut groups = Vec::new();
+        for _ in 0..count {
+            let sid = pick(rng, &SIDS).to_owned();
+            let attributes = if rng.chance(0.5) {
+                pick(rng, &ATTRIBUTES)
+            } else {
+                u32::try_from(rng.next_u64() >> 32).unwrap()
+            };
+            groups.push((sid, attributes));
+        }
+        let expected = if perfy_win::token::is_privileged(&user, &groups) {
+            AccountClass::Privileged
+        } else {
+            AccountClass::NotPrivileged
+        };
+        let class = classify(Ok((user.clone(), groups.clone())));
+        if class == expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "{user} {groups:?}: {class:?}, the rule says {expected:?}"
+            ))
+        }
+    });
+}
+
+/// N4-PRIV-05 (BC-2401): the privileged-account rule has one copy, `perfy_win::token::is_privileged`. The group
+/// flags it reads (`SE_GROUP_ENABLED` 0x4, `SE_GROUP_USE_FOR_DENY_ONLY` 0x10) are named in production code by
+/// perfy-win's `token.rs` only, and by the labels of `rm_probe`'s workstation diagnostic (`GROUP_ENABLED`,
+/// `GROUP_DENY_ONLY`), which decide nothing; and each account check of BC-2401 calls the shared rule: doctor's
+/// `classify`, the window's PawnIO line and perfy-probe's run. Comments and test code are left out (BC-2402).
+#[test]
+fn the_privileged_account_rule_has_one_copy() {
+    let root = process_scan::crates_root();
+    let mut crates: Vec<std::path::PathBuf> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|d| d.join("Cargo.toml").is_file())
+        .collect();
+    crates.sort();
+    assert!(crates.len() > 15, "{crates:?}");
+    let mut found = Vec::new();
+    for dir in crates {
+        let mut files = Vec::new();
+        process_scan::sources(&dir.join("src"), &mut files);
+        for path in files {
+            let text = process_scan::production(&process_scan::read(&path));
+            if ["GROUP_ENABLED", "DENY_ONLY"]
+                .iter()
+                .any(|name| text.contains(name))
+            {
+                found.push(process_scan::rel(&root, &path));
+            }
+        }
+    }
+    assert_eq!(
+        found,
+        ["perfy-broker/src/wksta_diag.rs", "perfy-win/src/token.rs"],
+        "the group flags of the privileged-account rule outside its one copy"
+    );
+    for (file, call) in [
+        (
+            "perfy-collector/src/doctor.rs",
+            "perfy_win::token::is_privileged(",
+        ),
+        (
+            "perfy/src/ui/local.rs",
+            "perfy_win::token::process_is_privileged(",
+        ),
+        (
+            "perfy-probe/src/main.rs",
+            "perfy_win::token::process_is_privileged(",
+        ),
+    ] {
+        let text = process_scan::production(&process_scan::read(&root.join(file)));
+        assert!(text.contains(call), "{file} does not call {call}");
+    }
 }
 
 /// The fixture's store moved back to schema version 0 (what a failed schema step leaves) with a recorded exit of

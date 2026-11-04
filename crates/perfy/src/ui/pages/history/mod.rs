@@ -125,6 +125,9 @@ pub struct HistoryState {
     /// A new round of queries must be sent (range changed, refresh).
     dirty: bool,
     defaults_set: bool,
+    /// The default charts were built in the first seconds of the connection, before `Model::not_collected` can tell
+    /// a removed device: they are built again once, if still unchanged, when it can (LE-11).
+    defaults_provisional: bool,
     /// The option of the View row chosen in this session or recognised from the charts (`views`); `None`: custom.
     chosen_view: Option<usize>,
     /// The series of the charts when the view was chosen or recognised: the view holds while they are unchanged.
@@ -165,6 +168,7 @@ impl Default for HistoryState {
             data: None,
             dirty: true,
             defaults_set: false,
+            defaults_provisional: false,
             chosen_view: None,
             view_snapshot: Vec::new(),
             view_checked: None,
@@ -265,6 +269,37 @@ impl HistoryState {
         self.view_snapshot = self.charts.iter().map(|c| c.series.clone()).collect();
         self.view_checked = None;
         self.dirty = true;
+        self.defaults_provisional = !judged(model);
+    }
+
+    /// LE-11: default charts built before `Model::not_collected` could judge are built again once it can, while the
+    /// user has not changed them, so that a removed device's series leave them as they leave Now.
+    fn settle_defaults(&mut self, model: &Model) {
+        if !self.defaults_provisional || !judged(model) {
+            return;
+        }
+        self.defaults_provisional = false;
+        if self.chosen_view != Some(0) || self.view_snapshot != self.chart_series() {
+            return;
+        }
+        let charts = views::charts(model, 0);
+        if charts.is_empty()
+            || charts
+                .iter()
+                .map(|c| &c.series)
+                .eq(self.charts.iter().map(|c| &c.series))
+        {
+            return;
+        }
+        self.charts = charts;
+        self.view_snapshot = self.chart_series();
+        self.view_checked = None;
+        self.dirty = true;
+    }
+
+    /// The series of the charts, in page order.
+    fn chart_series(&self) -> Vec<Vec<SeriesId>> {
+        self.charts.iter().map(|c| c.series.clone()).collect()
     }
 
     /// Shows `charts` instead of the default charts (UIR-37: the shell resolves the charts stored by series key
@@ -285,8 +320,15 @@ impl HistoryState {
     }
 }
 
+/// Whether `Model::not_collected` can tell a series the service no longer collects: connected, past the first seconds
+/// of the connection and not waiting for data (LE-11).
+fn judged(model: &Model) -> bool {
+    model.is_connected() && !crate::ui::tone::starting(model) && !model.waiting_for_data()
+}
+
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     app.history.set_defaults(&app.model);
+    app.history.settle_defaults(&app.model);
     ui.heading("Measurements");
     // Without a chart the range has nothing to act on (LUI-15): the bar is shown disabled, with the reason.
     let charted = !app.history.charts.is_empty();
@@ -356,6 +398,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             if let Some(note) = crate::ui::app::disconnected_note(&app.model.connection) {
                 widgets::named_value(ui, "Measurements note", &note, false);
             }
+            // DEC-166: a charted source that is off, once for the page (the legend keeps "no data" per series).
+            let charted: Vec<SeriesId> = app
+                .history
+                .charts
+                .iter()
+                .flat_map(|c| c.series.iter().copied())
+                .collect();
+            crate::ui::off::history_lines(ui, &app.model, &charted);
             limiters::show(ui, app, (from, to));
             // DEC-144: the estimated whole-PC power over the page range, closed by default.
             power::show(ui, app, (from, to));
@@ -635,8 +685,11 @@ pub fn no_chart_text() -> String {
 fn page_state(ui: &mut egui::Ui, app: &App) -> bool {
     let h = &app.history;
     let (text, restore) = match &app.model.connection {
-        Connection::Disconnected { .. } => ("Not connected: Measurements needs the service".to_owned(), false),
-        Connection::Connecting => ("Connecting to the service".to_owned(), false),
+        Connection::Disconnected { .. } | Connection::Connecting => (
+            crate::ui::app::not_connected_text(&app.model.connection, "Measurements")
+                .unwrap_or_default(),
+            false,
+        ),
         Connection::Connected { .. } if app.model.series.is_empty() => (
             "No series recorded yet: the service writes its first samples within a few seconds of starting"
                 .to_owned(),
@@ -921,6 +974,102 @@ mod tests {
         assert_eq!(at(70.0), "no data");
         assert_eq!(at(-1.0), "\u{2013}");
         assert_eq!(at(100.0), "\u{2013}");
+    }
+
+    /// LE-12: a query asks one column per physical pixel, so a 1 s series leaves columns without a sample between two
+    /// that have one (a quarter at 1600 px, 60 % at the user's 2 400 px), and "At cursor" read "no data" there. The
+    /// value at the cursor is the nearest column with a sample within one sample period; "no data" only inside a gap
+    /// or farther from any sample.
+    #[test]
+    fn the_value_at_the_cursor_takes_the_nearest_sample_within_its_period() {
+        use perfy_wire::ui::Column;
+        let app = app(fixture());
+        let (info, mut data) = busy_answer(&app);
+        let col = |index: u16| {
+            let v = f32::from(index) / 1000.0;
+            Column {
+                index,
+                first: v,
+                min: v,
+                max: v,
+                last: v,
+            }
+        };
+        // 300 columns over 100 s, one sample per second (every third column), none in columns 120 to 179.
+        data.px = 300;
+        let env = SeriesEnvelope {
+            id: info.id,
+            columns: (0..300u16)
+                .step_by(3)
+                .filter(|i| !(120..180).contains(i))
+                .map(col)
+                .collect(),
+            gaps: Vec::new(),
+        };
+        let p = FormatProfile::fr_fr();
+        let x = |column: u16| {
+            data.from
+                .checked_add_micros(i64::from(column) * 1_000_000 / 3 + 1)
+                .expect("in range")
+        };
+        let at = |column: u16| at_cursor(&info, &env, &data, x(column), &p);
+        assert_eq!(at(3), "0,3\u{a0}%");
+        assert_eq!(at(4), at(3), "the nearer sample is the one before");
+        assert_eq!(at(5), at(6), "the nearer sample is the one after");
+        assert_eq!(
+            at(118),
+            at(117),
+            "one column after the last sample before the hole"
+        );
+        assert_eq!(at(150), "no data", "30 columns from any sample");
+        // The chart's cursor values read through the same lookup.
+        let line = chart::column_at(&env, &data, x(5), None);
+        assert_eq!(line.map(|c| c.index), Some(6));
+        assert!(chart::column_at(&env, &data, x(150), None).is_none());
+    }
+
+    /// N4-UI-05 (BC-2670): over 15 minutes at 2 400 columns, a series of a slow source without a missing sample
+    /// (NVMe every 30 s, drive fill every 60 s, SATA SMART every 10 min) has a value at every cursor column; with the
+    /// reach capped at 64 columns, 15, 529 and 2 206 of the 2 400 columns read "no data" (review probe P8).
+    #[test]
+    fn a_slow_series_without_a_gap_has_a_value_at_every_column() {
+        use perfy_wire::ui::Column;
+        let span_us = 900_000_000i64;
+        let data = HistoryData {
+            request: 1,
+            from: Timestamp::from_micros(0),
+            to: Timestamp::from_micros(span_us),
+            px: 2400,
+            tier: Tier::Raw,
+            envelopes: std::collections::BTreeMap::new(),
+        };
+        let mut empty = Vec::new();
+        for source in ["nvme", "volume", "ata"] {
+            let period = perfy_model::metrics::slow_period_us(source).expect("a slow source");
+            let columns: Vec<Column> = (0..span_us)
+                .step_by(usize::try_from(period).expect("a period"))
+                .map(|us| Column {
+                    index: u16::try_from(us * 2400 / span_us).expect("a column"),
+                    first: 1.0,
+                    min: 1.0,
+                    max: 1.0,
+                    last: 1.0,
+                })
+                .collect();
+            let env = SeriesEnvelope {
+                id: SeriesId(1),
+                columns,
+                gaps: Vec::new(),
+            };
+            let without = (0..2400i64)
+                .filter(|c| {
+                    let t = Timestamp::from_micros(c * span_us / 2400 + 1);
+                    chart::column_at(&env, &data, t, Some(period)).is_none()
+                })
+                .count();
+            empty.push((source, without));
+        }
+        assert_eq!(empty, [("nvme", 0), ("volume", 0), ("ata", 0)]);
     }
 
     /// UIR-14: minimum, maximum and the mean of the line values, marked approximate on aggregated raw columns.

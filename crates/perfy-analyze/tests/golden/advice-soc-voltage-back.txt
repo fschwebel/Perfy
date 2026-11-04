@@ -2,6 +2,6 @@ Advice as of 2026-10-04; no inventory snapshot
 1 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
 
 D2 Memory profile (EXPO) SoC voltage: ok (Info, cost free, confidence High)
-  The SoC voltage peaked at 1.38 V on 2026-09-30 (highest over 30 days), above the 1.30 V limit; the last 24 h stayed at or below 1.30 V (peak 1.05 V). Nothing to do.
+  The SoC voltage peaked at 1.38 V on 2026-09-30 (highest over 30 days), above the 1.30 V limit; the last 24 h stayed at or below 1.30 V (peak 1.05 V). Nothing to do. Confidence high: the SoC voltage is read from the processor through the Ryzen Master SDK.
   Evidence:
     - telemetry cpu.voltage.soc: peak 1.38 V on 2026-09-30T12:00:00Z (source rmsdk); 2500000 s sampled, 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z

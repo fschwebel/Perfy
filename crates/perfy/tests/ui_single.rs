@@ -2,6 +2,8 @@
 //! mutex `Local\<name>` and a hidden stand-in window of class `<name>` replace the production name and the eframe
 //! window, so these tests never touch the user's own Perfy window.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy::ui::single::{PEER_WAIT, STAND_IN_READY};
 use perfy_win::session::SingleInstance;
 use perfy_win::window::{SessionMessage, SessionWindow, send_to_process};

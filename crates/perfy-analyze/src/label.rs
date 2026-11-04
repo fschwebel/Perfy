@@ -143,9 +143,13 @@ pub enum Tag {
     Pl2Limit = 41,
     CurrentLimit = 42,
     Prochot = 43,
+    // RENDER (DEC-172, analytics.md §4): the routes a rendering second passed, measured.
+    RenderCpu = 44,
+    RenderGpu = 45,
+    RenderHwenc = 46,
 }
 
-const ALL_TAGS: [Tag; 44] = [
+const ALL_TAGS: [Tag; 47] = [
     Tag::PptLimit,
     Tag::TdcLimit,
     Tag::EdcLimit,
@@ -190,6 +194,9 @@ const ALL_TAGS: [Tag; 44] = [
     Tag::Pl2Limit,
     Tag::CurrentLimit,
     Tag::Prochot,
+    Tag::RenderCpu,
+    Tag::RenderGpu,
+    Tag::RenderHwenc,
 ];
 
 impl Tag {
@@ -243,6 +250,9 @@ impl Tag {
             Tag::Pl2Limit => "pl2_limit",
             Tag::CurrentLimit => "current_limit",
             Tag::Prochot => "prochot",
+            Tag::RenderCpu => "render_cpu",
+            Tag::RenderGpu => "render_gpu",
+            Tag::RenderHwenc => "render_hwenc",
         }
     }
 
@@ -886,7 +896,7 @@ mod tests {
                 (37, "cpu_split")
             ]
         );
-        let cpu: Vec<(u8, &str)> = Tag::all()[38..]
+        let cpu: Vec<(u8, &str)> = Tag::all()[38..44]
             .iter()
             .map(|t| (*t as u8, t.name()))
             .collect();
@@ -901,6 +911,15 @@ mod tests {
                 (43, "prochot")
             ],
             "cpu-support.md §6.3, after the AI codes"
+        );
+        let render: Vec<(u8, &str)> = Tag::all()[44..]
+            .iter()
+            .map(|t| (*t as u8, t.name()))
+            .collect();
+        assert_eq!(
+            render,
+            [(44, "render_cpu"), (45, "render_gpu"), (46, "render_hwenc")],
+            "DEC-172, after the CPU support codes"
         );
         assert!(Tag::Pl1Limit.gated_on_cpu_all() && !Tag::Prochot.gated_on_cpu_all());
         let names: std::collections::BTreeSet<&str> = Tag::all().iter().map(|t| t.name()).collect();

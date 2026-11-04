@@ -188,6 +188,36 @@ fn only_a_higher_speed_or_voltage_or_new_modules_start_the_watch() {
     assert!(!starts(change(1, "memory.count", Some("2"), Some("4"))));
 }
 
+/// N4-AFX-01 class hunt (BC-08): a part number that reads a placeholder ("Unknown", "Undefined", "NOT AVAILABLE",
+/// in any case) on one side of a change is not read, as a key that appears or disappears, so it starts no watch;
+/// a part number replaced by another still does. Before the fix, "Unknown" -> F5-6000J3040G32GX2-FX5 started it.
+#[test]
+fn a_part_number_that_reads_a_placeholder_on_one_side_starts_no_watch() {
+    let now = Timestamp::from_secs(NOW);
+    let starts = |old: &str, new: &str| {
+        let slot = snap(&[
+            ("memory.0.locator", "DIMMA2"),
+            ("memory.0.bank", "P0 CHANNEL A"),
+            ("memory.0.part_number", new),
+        ]);
+        let c = change(1, "memory.0.part_number", Some(old), Some(new));
+        stability_watch(Some(&slot), &[c], Some(&[]), now).is_some()
+    };
+    assert!(
+        !starts("Unknown", "F5-6000J3040G32GX2-FX5"),
+        "a placeholder before"
+    );
+    assert!(
+        !starts("F5-6000J3040G32GX2-FX5", "NOT AVAILABLE"),
+        "a placeholder now"
+    );
+    assert!(!starts("undefined", "Undefined"), "two placeholders");
+    assert!(
+        starts("F5-6000J3040G32GX2-FX5", "KF560C36-16"),
+        "another module"
+    );
+}
+
 #[test]
 fn stability_watch_needs_the_system_log() {
     let item = stability_watch(None, &expo_on(3), None, Timestamp::from_secs(NOW)).expect("watch");
@@ -266,4 +296,966 @@ fn a_watch_alert_says_when_the_configuration_changed_since() {
             .iter()
             .any(|n| n.contains("The memory speed is now 4800 MT/s"))
     );
+}
+
+// --- #85 INVENTORY-BY-IDENTITY: devices paired by identity, not by index (BC-04, LE-03) ---
+
+/// The inventory history of 2026-10-16 (live audit LE-03): BIOS changed 5 days ago with both GPUs listed; 2 days
+/// ago the integrated GPU (1002:13C0, `gpu.0`) was turned off, so the discrete GPU (1002:7550) moved from `gpu.1`
+/// to `gpu.0`; `bar` is its Resizable BAR state now.
+fn igpu_turned_off(bar: &str) -> (Snapshot, Vec<ChangeEvent>) {
+    let now = snap(&[
+        ("bios.version", "1.A93"),
+        ("gpu.count", "1"),
+        ("gpu.0.bar_max", "16 GiB"),
+        ("gpu.0.device", "1002:7550"),
+        ("gpu.0.kind", "discrete"),
+        ("gpu.0.name", "AMD Radeon RX 9070"),
+        ("gpu.0.resizable_bar", bar),
+        ("gpu.0.vram", "16188.5 MiB"),
+    ]);
+    let mut changes = vec![
+        change(5, "bios.version", Some("1.A50"), Some("1.A93")),
+        change(2, "gpu.0.bar_max", Some("256 MiB"), Some("16 GiB")),
+        change(2, "gpu.0.device", Some("1002:13C0"), Some("1002:7550")),
+        change(2, "gpu.0.kind", Some("integrated"), Some("discrete")),
+        change(
+            2,
+            "gpu.0.name",
+            Some("AMD Radeon(TM) Graphics"),
+            Some("AMD Radeon RX 9070"),
+        ),
+        change(2, "gpu.0.resizable_bar", Some("off"), Some("on")),
+        change(2, "gpu.0.vram", Some("2021.8 MiB"), Some("16188.5 MiB")),
+        change(2, "gpu.1.bar_max", Some("16 GiB"), None),
+        change(2, "gpu.1.device", Some("1002:7550"), None),
+        change(2, "gpu.1.kind", Some("discrete"), None),
+        change(2, "gpu.1.name", Some("AMD Radeon RX 9070"), None),
+        change(2, "gpu.1.resizable_bar", Some("on"), None),
+        change(2, "gpu.1.vram", Some("16188.5 MiB"), None),
+        change(2, "gpu.count", Some("2"), Some("1")),
+    ];
+    if bar != "on" {
+        changes.push(change(1, "gpu.0.resizable_bar", Some("on"), Some(bar)));
+    }
+    (now, changes)
+}
+
+/// LE-03 regression test: the discrete GPU kept Resizable BAR on across the move from `gpu.1` to `gpu.0`; the
+/// integrated GPU that is gone is not compared and never read as "off again". LV-08 (BC-2858): the note names it by
+/// its name in the earlier snapshot, as the window does, not by its PCI id ("The graphics adapter 1002:13C0 ...").
+#[test]
+fn post_bios_pairs_gpus_by_identity_after_the_integrated_gpu_is_turned_off() {
+    let (now, changes) = igpu_turned_off("on");
+    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    assert_eq!(item.state, State::Ok, "{:?}", item.actions);
+    assert!(item.actions.is_empty());
+    assert!(
+        item.notes.contains(
+            &"The graphics adapter AMD Radeon(TM) Graphics was listed before the BIOS change and is not listed \
+              now; it was not compared."
+                .to_owned()
+        ),
+        "{:?}",
+        item.notes
+    );
+    assert!(!item.inventory_keys().any(|k| k.starts_with("gpu.")));
+    assert_plain(&item);
+}
+
+/// A real regression of a GPU that moved is found at its new index, compared with its value at its old one.
+#[test]
+fn post_bios_alerts_on_a_moved_gpu_whose_bar_is_off_now() {
+    let (now, changes) = igpu_turned_off("off");
+    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    assert_eq!(item.state, State::Alert);
+    let bar: Vec<(&str, &str)> = item
+        .evidence
+        .iter()
+        .filter_map(|e| match &e.source {
+            Source::Inventory(k) if k.ends_with(".resizable_bar") => {
+                Some((k.as_str(), e.value.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        bar,
+        [("gpu.0.resizable_bar", "on before (as gpu.1), off now")]
+    );
+}
+
+/// Two cards of one model pair in index order: the Alert names the card whose BAR is off.
+#[test]
+fn post_bios_names_the_right_card_of_two_of_one_model() {
+    let now = snap(&[
+        ("gpu.0.device", "1002:7550"),
+        ("gpu.0.resizable_bar", "on"),
+        ("gpu.1.device", "1002:7550"),
+        ("gpu.1.resizable_bar", "off"),
+    ]);
+    let changes = [
+        change(3, "bios.version", Some("1.A50"), Some("1.A93")),
+        change(3, "gpu.1.resizable_bar", Some("on"), Some("off")),
+    ];
+    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    assert_eq!(item.state, State::Alert);
+    let keys: Vec<&str> = item
+        .inventory_keys()
+        .filter(|k| k.starts_with("gpu."))
+        .collect();
+    assert_eq!(keys, ["gpu.1.resizable_bar"]);
+}
+
+/// A state that is not known now (the BAR or VRAM read failed) or not listed now is not compared: only "off" is a
+/// regression.
+#[test]
+fn post_bios_does_not_read_an_unknown_bar_state_as_off() {
+    for value in ["unknown", "absent"] {
+        let mut pairs = vec![("gpu.0.device", "1002:7550")];
+        if value != "absent" {
+            pairs.push(("gpu.0.resizable_bar", value));
+        }
+        let now = snap(&pairs);
+        let changes = [
+            change(3, "bios.version", Some("1.A50"), Some("1.A93")),
+            change(
+                2,
+                "gpu.0.resizable_bar",
+                Some("on"),
+                (value != "absent").then_some(value),
+            ),
+        ];
+        let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+        assert_eq!(item.state, State::Ok, "{value}");
+        assert!(
+            item.notes.iter().any(|n| n.contains(
+                "The Resizable BAR state of the graphics adapter 1002:7550 is not known now"
+            )),
+            "{value}: {:?}",
+            item.notes
+        );
+        assert_plain(&item);
+    }
+}
+
+/// The writing rules of advisor.md §12.7 on every text of `item` (`words::problems`).
+fn assert_plain(item: &Item) {
+    for text in item.user_texts() {
+        assert_eq!(
+            crate::advice::words::problems(text),
+            Vec::<String>::new(),
+            "{text}"
+        );
+    }
+}
+
+/// Several gone devices are named in one note, in plain words.
+#[test]
+fn gone_devices_are_named_in_one_note() {
+    let note = gone_note(
+        &["1002:13C0".to_owned(), "10DE:2684".to_owned()],
+        "graphics adapter",
+        "graphics adapters",
+    );
+    assert_eq!(
+        note.as_deref(),
+        Some(
+            "The graphics adapters 1002:13C0 and 10DE:2684 were listed before the BIOS change and are not listed \
+             now; they were not compared."
+        )
+    );
+    assert!(gone_note(&[], "graphics adapter", "graphics adapters").is_none());
+    for text in note.iter() {
+        assert_eq!(crate::advice::words::problems(text), Vec::<String>::new());
+    }
+}
+
+/// The slots of [`four_modules`]: locator, bank and part number (kit X in DIMMA1 and DIMMB1, kit Y in DIMMA2 and
+/// DIMMB2).
+const SLOTS: [(&str, &str, &str); 4] = [
+    ("DIMMA1", "P0 CHANNEL A", "X"),
+    ("DIMMA2", "P0 CHANNEL A", "Y"),
+    ("DIMMB1", "P0 CHANNEL B", "X"),
+    ("DIMMB2", "P0 CHANNEL B", "Y"),
+];
+
+/// Four modules of [`SLOTS`]; the BIOS changed 5 days ago; `speed_now` is the speed of every module since 4 days
+/// ago (6000 MT/s before); `removed_a1`: the module of DIMMA1 was taken out 2 days ago, so every later module moved
+/// down one index.
+fn four_modules(removed_a1: bool, speed_now: &str) -> (Snapshot, Vec<ChangeEvent>) {
+    let listed: Vec<&(&str, &str, &str)> = SLOTS
+        .iter()
+        .filter(|s| !(removed_a1 && s.0 == "DIMMA1"))
+        .collect();
+    let mut items = vec![
+        ("bios.version".to_owned(), "1.A93".to_owned()),
+        ("cpu.vendor".to_owned(), "AuthenticAMD".to_owned()),
+    ];
+    for (i, (locator, bank, part)) in listed.iter().enumerate() {
+        for (field, value) in [
+            ("locator", *locator),
+            ("bank", *bank),
+            ("part_number", *part),
+            ("configured_speed", speed_now),
+        ] {
+            items.push((format!("memory.{i}.{field}"), value.to_owned()));
+        }
+    }
+    let pairs: Vec<(&str, &str)> = items
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let now = snap(&pairs);
+    let mut changes = vec![change(5, "bios.version", Some("1.A50"), Some("1.A93"))];
+    if speed_now != "6000 MT/s" {
+        for i in 0..4 {
+            changes.push(change(
+                4,
+                &format!("memory.{i}.configured_speed"),
+                Some("6000 MT/s"),
+                Some(speed_now),
+            ));
+        }
+    }
+    if removed_a1 {
+        for (i, pair) in SLOTS.windows(2).enumerate() {
+            let [old, new] = pair else { continue };
+            for (field, o, n) in [
+                ("locator", old.0, new.0),
+                ("bank", old.1, new.1),
+                ("part_number", old.2, new.2),
+            ] {
+                if o != n {
+                    changes.push(change(2, &format!("memory.{i}.{field}"), Some(o), Some(n)));
+                }
+            }
+        }
+        let &(locator, bank, part) = SLOTS.last().expect("four slots");
+        for (field, value) in [
+            ("locator", locator),
+            ("bank", bank),
+            ("part_number", part),
+            ("configured_speed", speed_now),
+        ] {
+            changes.push(change(2, &format!("memory.3.{field}"), Some(value), None));
+        }
+    }
+    (now, changes)
+}
+
+/// The memory-speed check pairs modules by slot: the removed module is not compared, and a speed drop of the same
+/// slot is a regression found at its new index.
+#[test]
+fn post_bios_pairs_memory_modules_by_slot() {
+    let (now, changes) = four_modules(true, "6000 MT/s");
+    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    assert_eq!(item.state, State::Ok, "{:?}", item.actions);
+    assert!(
+        item.notes.iter().any(|n| n
+            == "The memory module in DIMMA1 (P0 CHANNEL A) was listed before the BIOS change and is not listed \
+                now; it was not compared."),
+        "{:?}",
+        item.notes
+    );
+    assert_plain(&item);
+    let (now, changes) = four_modules(true, "4800 MT/s");
+    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    assert_eq!(item.state, State::Alert);
+    assert!(
+        item.evidence
+            .iter()
+            .any(|e| e.value == "6000 MT/s before (as memory.1), 4800 MT/s now"),
+        "{:?}",
+        item.evidence
+    );
+}
+
+/// BC-04 in the stability watch: a removed module moves the part numbers of the later slots down one index, which
+/// starts no watch; a new part number in the same slot does, and so does a module replaced as it moved.
+#[test]
+fn a_shift_of_modules_starts_no_watch_but_a_new_module_in_a_slot_does() {
+    let now = Timestamp::from_secs(NOW);
+    let (snapshot, changes) = four_modules(true, "6000 MT/s");
+    assert!(
+        stability_watch(Some(&snapshot), &changes, Some(&[]), now).is_none(),
+        "the shift is no memory change"
+    );
+    // A new kit Z in DIMMA2 (memory.0 since the removal) one day ago.
+    let mut changes_z = changes.clone();
+    changes_z.push(change(1, "memory.0.part_number", Some("Y"), Some("Z")));
+    let items: Vec<InvItem> = snapshot
+        .items()
+        .iter()
+        .map(|i| {
+            if i.key == "memory.0.part_number" {
+                InvItem::new(&i.key, "Z").expect("valid")
+            } else {
+                i.clone()
+            }
+        })
+        .collect();
+    let replaced = Snapshot::new(Timestamp::from_secs(NOW), items).expect("snapshot");
+    let item = stability_watch(Some(&replaced), &changes_z, Some(&[]), now).expect("watch");
+    assert_eq!(
+        item.evidence.first().map(|e| e.source.clone()),
+        Some(Source::Change {
+            key: "memory.0.part_number".to_owned(),
+            at: Timestamp::from_secs(NOW - DAY),
+        })
+    );
+    // The module of DIMMA2 replaced by kit Z as it moved: compared at its old and its new index.
+    let mut moved = changes;
+    moved.retain(|c| c.key != "memory.0.part_number");
+    moved.push(change(2, "memory.0.part_number", Some("X"), Some("Z")));
+    let item = stability_watch(Some(&replaced), &moved, Some(&[]), now).expect("watch");
+    assert!(
+        item.evidence.first().is_some_and(
+            |e| e.value == "Y -> Z (memory.1.part_number before, memory.0.part_number after)"
+        ),
+        "{:?}",
+        item.evidence
+    );
+}
+
+// --- N4-ANL-01: identity keys that appear, go unread or are rewritten (BC-04, identities from optional fields) ---
+
+/// One kit in DIMMA2 and DIMMB2 at `speed` now, with the bank locators; the inventory after the BIOS update. Each
+/// module also has the fields that keep two modules apart, with the values the collector writes on the reference
+/// machine (`perfy-collect` `inventory_platform_tests.rs`): the manufacturer "Unknown", 32 GiB, DDR5 (N4-AFX-01).
+fn kit_now(speed: &str) -> Snapshot {
+    kit_made_by(speed, "Unknown")
+}
+
+/// [`kit_now`] with the manufacturer string `manufacturer`, on the reference machine's AMD processor (the profile is
+/// named EXPO there, #113).
+fn kit_made_by(speed: &str, manufacturer: &str) -> Snapshot {
+    let mut items = vec![
+        ("bios.version".to_owned(), "1.A93".to_owned()),
+        ("cpu.vendor".to_owned(), "AuthenticAMD".to_owned()),
+    ];
+    for (i, (locator, bank)) in [("DIMMA2", "P0 CHANNEL A"), ("DIMMB2", "P0 CHANNEL B")]
+        .into_iter()
+        .enumerate()
+    {
+        for (field, value) in [
+            ("locator", locator),
+            ("bank", bank),
+            ("configured_speed", speed),
+            ("part_number", "F5-6000J3040G32GX2-FX5"),
+            ("manufacturer", manufacturer),
+            ("size", "32 GiB"),
+            ("type", "DDR5"),
+        ] {
+            items.push((format!("memory.{i}.{field}"), value.to_owned()));
+        }
+    }
+    let pairs: Vec<(&str, &str)> = items
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    snap(&pairs)
+}
+
+/// The BIOS update 5 days ago reset the memory profile in the same snapshot (6000 to 4800 MT/s).
+fn flash_reset_the_profile() -> Vec<ChangeEvent> {
+    vec![
+        change(5, "bios.version", Some("1.A50"), Some("1.A93")),
+        change(
+            5,
+            "memory.0.configured_speed",
+            Some("6000 MT/s"),
+            Some("4800 MT/s"),
+        ),
+        change(
+            5,
+            "memory.1.configured_speed",
+            Some("6000 MT/s"),
+            Some("4800 MT/s"),
+        ),
+    ]
+}
+
+fn assert_profile_reset_found(item: &Item) {
+    assert_eq!(item.state, State::Alert, "{:?}", item.notes);
+    assert_eq!(
+        item.actions,
+        [
+            "Memory runs at 4800 MT/s instead of 6000 MT/s: the flash reset the memory profile; re-enable EXPO."
+        ]
+    );
+    assert!(
+        !item.notes.iter().any(|n| n.contains("not listed now")),
+        "{:?}",
+        item.notes
+    );
+    assert_plain(item);
+}
+
+/// N4-ANL-01 (review probe P1): `memory.<i>.bank` was first stored 3 days ago, after the BIOS change (a collector
+/// that adds the key, as M7a.14 did): the modules pair by their locator, the key read on both sides, and the
+/// profile reset is found. Before the fix, "DIMMA2" and "DIMMA2 / P0 CHANNEL A" were two identities: both modules
+/// were "not listed now" and the check said "No regression".
+#[test]
+fn post_bios_pairs_modules_by_locator_when_the_bank_key_appeared_later() {
+    let mut changes = flash_reset_the_profile();
+    let control = post_bios(Some(&kit_now("4800 MT/s")), &changes).expect("a BIOS change");
+    assert_profile_reset_found(&control);
+    changes.push(change(3, "memory.0.bank", None, Some("P0 CHANNEL A")));
+    changes.push(change(3, "memory.1.bank", None, Some("P0 CHANNEL B")));
+    let item = post_bios(Some(&kit_now("4800 MT/s")), &changes).expect("a BIOS change");
+    assert_profile_reset_found(&item);
+}
+
+/// [`flash_reset_the_profile`] where the same flash also rewrote the slot labels (firmware strings, SMBIOS type 17):
+/// "DIMM 1" / "BANK 0" and "DIMM 2" / "BANK 1" before, the labels of [`kit_now`] after.
+fn flash_reset_the_profile_and_rewrote_the_labels() -> Vec<ChangeEvent> {
+    let mut changes = flash_reset_the_profile();
+    for (i, locator, bank, new_locator, new_bank) in [
+        (0, "DIMM 1", "BANK 0", "DIMMA2", "P0 CHANNEL A"),
+        (1, "DIMM 2", "BANK 1", "DIMMB2", "P0 CHANNEL B"),
+    ] {
+        changes.push(change(
+            5,
+            &format!("memory.{i}.locator"),
+            Some(locator),
+            Some(new_locator),
+        ));
+        changes.push(change(
+            5,
+            &format!("memory.{i}.bank"),
+            Some(bank),
+            Some(new_bank),
+        ));
+    }
+    changes
+}
+
+/// N4-ANL-01 (probe P1b): the flash rewrote the slot labels in the snapshot that reset the profile: as many modules
+/// are left on each side, so they pair by index, the same modules (same part numbers) whose labels changed.
+#[test]
+fn post_bios_pairs_modules_whose_slot_labels_the_flash_rewrote() {
+    let changes = flash_reset_the_profile_and_rewrote_the_labels();
+    let item = post_bios(Some(&kit_now("4800 MT/s")), &changes).expect("a BIOS change");
+    assert_profile_reset_found(&item);
+}
+
+/// N4-AFX-01 (review probe B): the flash of P1b also changed the manufacturer string, which the firmware decodes
+/// from the module's JEDEC id, from the placeholder "Unknown" (the reference machine's) to "Corsair". A placeholder
+/// names no maker, so it keeps no two modules apart: the modules pair by their part number and the reset is found.
+/// Before the fix, the manufacturer kept them apart: "The memory modules in DIMM 1 (BANK 0) and in DIMM 2 (BANK 1)
+/// were listed before the BIOS change and are not listed now; they were not compared."
+#[test]
+fn post_bios_pairs_relabelled_modules_whose_manufacturer_string_the_flash_changed() {
+    let mut changes = flash_reset_the_profile_and_rewrote_the_labels();
+    for i in 0..2 {
+        changes.push(change(
+            5,
+            &format!("memory.{i}.manufacturer"),
+            Some("Unknown"),
+            Some("Corsair"),
+        ));
+    }
+    let now = kit_made_by("4800 MT/s", "Corsair");
+    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    assert_profile_reset_found(&item);
+}
+
+/// N4-ANL-01 (probe P2): `gpu.0.device` was not read in the latest snapshot: the GPU pairs by its name, and its
+/// unknown Resizable BAR state gets the "not known now" note, not the "not listed now" one.
+#[test]
+fn post_bios_pairs_a_gpu_by_name_when_its_device_id_is_not_read_now() {
+    let now = snap(&[
+        ("bios.version", "1.A93"),
+        ("gpu.0.kind", "discrete"),
+        ("gpu.0.name", "AMD Radeon RX 9070"),
+        ("gpu.0.resizable_bar", "unknown"),
+    ]);
+    let changes = [
+        change(5, "bios.version", Some("1.A50"), Some("1.A93")),
+        change(1, "gpu.0.device", Some("1002:7550"), None),
+        change(1, "gpu.0.resizable_bar", Some("on"), Some("unknown")),
+    ];
+    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    assert_eq!(item.state, State::Ok);
+    assert_eq!(
+        item.notes
+            .iter()
+            .filter(|n| n.contains("graphics adapter"))
+            .collect::<Vec<_>>(),
+        [
+            "The Resizable BAR state of the graphics adapter AMD Radeon RX 9070 is not known now; it was not \
+             compared."
+        ]
+    );
+    assert_plain(&item);
+}
+
+/// N4-AFX-06 (review probe G): a GPU read with its device id only at the BIOS change (a snapshot before the collector
+/// stored `gpu.<i>.name`, M5.202) and with its name only now (the device id not read, as in P2) has no field read on
+/// both sides, so no pass pairs it (N4-DSR-D-01: the last pass needs a field that names the hardware read on both
+/// sides). It is "not listed now", its unknown Resizable BAR state is not compared, and nothing is raised. Before
+/// N4-DSR-D-01 the last pass paired it by index and the note said its BAR state "is not known now".
+#[test]
+fn post_bios_does_not_pair_a_gpu_read_by_its_device_id_then_and_by_its_name_now() {
+    let now = snap(&[
+        ("bios.version", "1.A93"),
+        ("gpu.0.kind", "discrete"),
+        ("gpu.0.name", "AMD Radeon RX 9070"),
+        ("gpu.0.resizable_bar", "unknown"),
+    ]);
+    let changes = [
+        change(5, "bios.version", Some("1.A50"), Some("1.A93")),
+        change(3, "gpu.0.name", None, Some("AMD Radeon RX 9070")),
+        change(1, "gpu.0.device", Some("1002:7550"), None),
+        change(1, "gpu.0.resizable_bar", Some("on"), Some("unknown")),
+    ];
+    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    assert_eq!(
+        (item.state, item.actions.as_slice()),
+        (State::Ok, [].as_slice())
+    );
+    assert_eq!(
+        item.notes
+            .iter()
+            .filter(|n| n.contains("graphics adapter"))
+            .collect::<Vec<_>>(),
+        [
+            "The graphics adapter 1002:7550 was listed before the BIOS change and is not listed now; it was not \
+             compared."
+        ]
+    );
+    assert_plain(&item);
+}
+
+/// A field that names the hardware, read on both sides with another value, keeps two devices of one index apart:
+/// another kit (another part number) in other slots, or a GPU with another device id, is gone, not compared, and
+/// raises no alert. Without such a field on both sides, see the N4-DSR-D-01 tests below.
+#[test]
+fn post_bios_never_pairs_another_part_number_or_device_id_at_one_index() {
+    let mut changes = flash_reset_the_profile();
+    for (i, locator, part) in [
+        (0, "DIMMA1", "F5-6000J3038F16GX2-TZ5N"),
+        (1, "DIMMB1", "F5-6000J3038F16GX2-TZ5N"),
+    ] {
+        let new_locator = if i == 0 { "DIMMA2" } else { "DIMMB2" };
+        changes.push(change(
+            3,
+            &format!("memory.{i}.locator"),
+            Some(locator),
+            Some(new_locator),
+        ));
+        changes.push(change(
+            3,
+            &format!("memory.{i}.part_number"),
+            Some(part),
+            Some("F5-6000J3040G32GX2-FX5"),
+        ));
+    }
+    let item = post_bios(Some(&kit_now("4800 MT/s")), &changes).expect("a BIOS change");
+    assert_eq!(item.state, State::Ok, "{:?}", item.actions);
+    assert!(
+        item.notes.iter().any(|n| n
+            == "The memory modules in DIMMA1 (P0 CHANNEL A) and in DIMMB1 (P0 CHANNEL B) were listed before the \
+                BIOS change and are not listed now; they were not compared."),
+        "{:?}",
+        item.notes
+    );
+    // The integrated GPU (BAR on: an adapter that maps its small VRAM) replaced at `gpu.0` by a discrete card whose
+    // BAR is off: two adapters, not one whose BAR was turned off.
+    let now = snap(&[
+        ("bios.version", "1.A93"),
+        ("gpu.0.device", "1002:7550"),
+        ("gpu.0.name", "AMD Radeon RX 9070"),
+        ("gpu.0.resizable_bar", "off"),
+    ]);
+    let changes = [
+        change(5, "bios.version", Some("1.A50"), Some("1.A93")),
+        change(2, "gpu.0.device", Some("1002:13C0"), Some("1002:7550")),
+        change(
+            2,
+            "gpu.0.name",
+            Some("AMD Radeon(TM) Graphics"),
+            Some("AMD Radeon RX 9070"),
+        ),
+        change(2, "gpu.0.resizable_bar", Some("on"), Some("off")),
+    ];
+    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    assert_eq!(item.state, State::Ok, "{:?}", item.actions);
+    assert!(
+        item.notes.iter().any(|n| n
+            == "The graphics adapter AMD Radeon(TM) Graphics was listed before the BIOS change and is not listed \
+                now; it was not compared."),
+        "{:?}",
+        item.notes
+    );
+}
+
+// --- N4-DSR-D-01: equal index only on a field that names the hardware, read on both sides (BC-04) ---
+
+/// The delta review's history (N4-DSR-D-01, probe `watch_pair_probe.rs`): at the BIOS change 5 days ago, a kit in
+/// DIMMA2 and DIMMB2 at 6000 MT/s; 2 days ago, another kit in DIMMA1 and DIMMB1 at 4800 MT/s at the same indices.
+/// `then` and `now` are the other fields of each module of the first and of the second kit (a field not listed is
+/// not read).
+fn another_kit_in_other_slots(
+    then: &[(&str, &str)],
+    now: &[(&str, &str)],
+) -> (Snapshot, Vec<ChangeEvent>) {
+    let mut items = vec![
+        ("bios.version".to_owned(), "1.A93".to_owned()),
+        ("cpu.vendor".to_owned(), "AuthenticAMD".to_owned()),
+    ];
+    let mut changes = vec![change(5, "bios.version", Some("1.A50"), Some("1.A93"))];
+    for (i, (old_locator, locator, bank)) in [
+        ("DIMMA2", "DIMMA1", "P0 CHANNEL A"),
+        ("DIMMB2", "DIMMB1", "P0 CHANNEL B"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = |field: &str| format!("memory.{i}.{field}");
+        for (field, value) in [
+            ("locator", locator),
+            ("bank", bank),
+            ("configured_speed", "4800 MT/s"),
+        ]
+        .into_iter()
+        .chain(now.iter().copied())
+        {
+            items.push((key(field), value.to_owned()));
+        }
+        changes.push(change(2, &key("locator"), Some(old_locator), Some(locator)));
+        changes.push(change(
+            2,
+            &key("configured_speed"),
+            Some("6000 MT/s"),
+            Some("4800 MT/s"),
+        ));
+        let fields: BTreeSet<&str> = then.iter().chain(now).map(|(f, _)| *f).collect();
+        for field in fields {
+            let old = then.iter().find(|(f, _)| *f == field).map(|(_, v)| *v);
+            let new = now.iter().find(|(f, _)| *f == field).map(|(_, v)| *v);
+            if old != new {
+                changes.push(change(2, &key(field), old, new));
+            }
+        }
+    }
+    let pairs: Vec<(&str, &str)> = items
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    (snap(&pairs), changes)
+}
+
+/// The first kit of [`another_kit_in_other_slots`] is gone, not compared with the second, and raises no alert.
+fn assert_first_kit_not_compared(item: &Item) {
+    assert_eq!(
+        (item.state, item.actions.as_slice()),
+        (State::Ok, [].as_slice())
+    );
+    assert!(
+        item.notes.iter().any(|n| n
+            == "The memory modules in DIMMA2 (P0 CHANNEL A) and in DIMMB2 (P0 CHANNEL B) were listed before the \
+                BIOS change and are not listed now; they were not compared."),
+        "{:?}",
+        item.notes
+    );
+    assert_plain(item);
+}
+
+/// N4-DSR-D-01 (delta review probe): neither kit has a part number (the collector writes none for an empty SMBIOS
+/// string), so no field that names the hardware is read on both sides: the modules of one index in other slots are
+/// not paired. Before the fix, the last pass paired them and said "Memory runs at 4800 MT/s instead of 6000 MT/s:
+/// the flash reset the memory profile; re-enable EXPO."
+#[test]
+fn post_bios_does_not_compare_modules_in_other_slots_without_part_numbers() {
+    let (now, changes) = another_kit_in_other_slots(&[], &[]);
+    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    assert_first_kit_not_compared(&item);
+}
+
+/// N4-DSR-D-01: two kits that report one placeholder part number are not one model; a size read on both sides with
+/// another value keeps their modules apart, as another part number does. Before the fix, the shared text paired
+/// them and the speed drop read as a profile reset. The text here is one that `devices::PLACEHOLDERS` does not
+/// list (no list holds every firmware's), so the size alone keeps the kits apart (N4-AFX-02).
+#[test]
+fn post_bios_does_not_compare_kits_of_two_sizes_that_report_one_placeholder_part_number() {
+    let (now, changes) = another_kit_in_other_slots(
+        &[("part_number", "PartNum0"), ("size", "32 GiB")],
+        &[("part_number", "PartNum0"), ("size", "16 GiB")],
+    );
+    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    assert_first_kit_not_compared(&item);
+}
+
+/// N4-AFX-02 (review probe A): both kits report the placeholder part number "Undefined" and the placeholder
+/// manufacturer "Unknown" (the reference machine's), with one size and type. A placeholder names no model, so no
+/// field that names the hardware is read on both sides, and the modules of one index in other slots are not paired,
+/// as without part numbers. Before the fix, the shared placeholder paired them and the speed drop read as a profile
+/// reset: "Memory runs at 4800 MT/s instead of 6000 MT/s: the flash reset the memory profile; re-enable EXPO."
+#[test]
+fn post_bios_does_not_compare_kits_that_report_placeholder_part_numbers_and_makers() {
+    let fields = [
+        ("part_number", "Undefined"),
+        ("manufacturer", "Unknown"),
+        ("size", "32 GiB"),
+        ("type", "DDR5"),
+    ];
+    let (now, changes) = another_kit_in_other_slots(&fields, &fields);
+    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    assert_first_kit_not_compared(&item);
+}
+
+/// N4-DSR-D-01: the speeds are not among the fields that keep two modules apart, since the firmware of this machine
+/// reported `memory.<i>.speed` 4800 -> 6000 MT/s with the configured speed when EXPO was turned on (2026-10-10): the
+/// modules whose slot labels the flash rewrote, with one part number, manufacturer, size and type, still pair when
+/// the reset moves both speeds, and the reset is found.
+#[test]
+fn post_bios_pairs_relabelled_modules_whose_reported_speed_followed_the_profile() {
+    let mut changes = flash_reset_the_profile();
+    let mut items = vec![
+        ("bios.version".to_owned(), "1.A93".to_owned()),
+        ("cpu.vendor".to_owned(), "AuthenticAMD".to_owned()),
+    ];
+    for (i, (old_locator, old_bank, locator, bank)) in [
+        ("DIMM 1", "BANK 0", "DIMMA2", "P0 CHANNEL A"),
+        ("DIMM 2", "BANK 1", "DIMMB2", "P0 CHANNEL B"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = |field: &str| format!("memory.{i}.{field}");
+        for (field, value) in [
+            ("locator", locator),
+            ("bank", bank),
+            ("configured_speed", "4800 MT/s"),
+            ("speed", "4800 MT/s"),
+            ("part_number", "F5-6000J3040G32GX2-FX5"),
+            ("manufacturer", "Unknown"),
+            ("size", "32 GiB"),
+            ("type", "DDR5"),
+        ] {
+            items.push((key(field), value.to_owned()));
+        }
+        for (field, old, new) in [
+            ("locator", old_locator, locator),
+            ("bank", old_bank, bank),
+            ("speed", "6000 MT/s", "4800 MT/s"),
+        ] {
+            changes.push(change(5, &key(field), Some(old), Some(new)));
+        }
+    }
+    let pairs: Vec<(&str, &str)> = items
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let item = post_bios(Some(&snap(&pairs)), &changes).expect("a BIOS change");
+    assert_profile_reset_found(&item);
+}
+
+/// N4-ANL-01 in the stability watch: the profile turned on in the snapshot whose collector added the bank locators
+/// is a higher speed of the same slots, and starts the watch.
+#[test]
+fn a_profile_enabled_in_the_snapshot_that_added_the_bank_key_starts_the_watch() {
+    let mut changes = Vec::new();
+    for (i, bank) in [(0, "P0 CHANNEL A"), (1, "P0 CHANNEL B")] {
+        changes.push(change(3, &format!("memory.{i}.bank"), None, Some(bank)));
+        changes.push(change(
+            3,
+            &format!("memory.{i}.configured_speed"),
+            Some("4800 MT/s"),
+            Some("6000 MT/s"),
+        ));
+    }
+    let item = stability_watch(
+        Some(&kit_now("6000 MT/s")),
+        &changes,
+        Some(&[]),
+        Timestamp::from_secs(NOW),
+    )
+    .expect("watch");
+    assert_eq!(
+        item.state,
+        State::Watching {
+            until: Date::new(2026, 10, 15)
+        }
+    );
+    assert_eq!(
+        item.evidence.first().map(|e| e.value.as_str()),
+        Some("4800 MT/s -> 6000 MT/s")
+    );
+}
+
+// --- N4-AFX-05: modules without a slot label pair by their index (the first pass, as before #85) ---
+
+/// The review's probe C (N4-AFX-05): module 0 has no locator or bank (the collector writes none for an empty SMBIOS
+/// string). At the BIOS change 5 days ago it had the part number and size `then` at 6000 MT/s; 2 days ago the module
+/// at its index got `now`, at 4800 MT/s.
+fn module_without_a_slot(then: (&str, &str), now: (&str, &str)) -> (Snapshot, Vec<ChangeEvent>) {
+    let snapshot = snap(&[
+        ("bios.version", "1.A93"),
+        // #113: an AM5 processor, so the profile is named EXPO.
+        ("cpu.name", "AMD Ryzen 9 9950X3D 16-Core Processor"),
+        ("memory.0.configured_speed", "4800 MT/s"),
+        ("memory.0.part_number", now.0),
+        ("memory.0.size", now.1),
+    ]);
+    let mut changes = vec![
+        change(5, "bios.version", Some("1.A50"), Some("1.A93")),
+        change(
+            2,
+            "memory.0.configured_speed",
+            Some("6000 MT/s"),
+            Some("4800 MT/s"),
+        ),
+    ];
+    for (field, old, new) in [("part_number", then.0, now.0), ("size", then.1, now.1)] {
+        if old != new {
+            changes.push(change(
+                2,
+                &format!("memory.0.{field}"),
+                Some(old),
+                Some(new),
+            ));
+        }
+    }
+    (snapshot, changes)
+}
+
+/// N4-AFX-05 (review probe C): two modules without a slot label pair by their index alone, a guess. When a field read
+/// on both sides differs (here the part number and the size), they are two modules, and the post-BIOS check does not
+/// compare the speed of one with the speed of the other. Before the fix it said "Memory runs at 4800 MT/s instead of
+/// 6000 MT/s: the flash reset the memory profile; re-enable EXPO." The same module at its index is still compared.
+#[test]
+fn post_bios_does_not_compare_another_module_at_the_index_of_a_module_without_a_slot() {
+    let (now, changes) =
+        module_without_a_slot(("F5-6000J3040G32GX2-FX5", "32 GiB"), ("KF560C36-16", "16 GiB"));
+    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    assert_eq!(
+        (item.state, item.actions.as_slice()),
+        (State::Ok, [].as_slice())
+    );
+    assert!(
+        item.notes.iter().any(|n| n
+            == "The memory module 0 was listed before the BIOS change and is not listed now; it was not \
+                compared."),
+        "{:?}",
+        item.notes
+    );
+    assert_plain(&item);
+    let (now, changes) = module_without_a_slot(
+        ("F5-6000J3040G32GX2-FX5", "32 GiB"),
+        ("F5-6000J3040G32GX2-FX5", "32 GiB"),
+    );
+    let control = post_bios(Some(&now), &changes).expect("a BIOS change");
+    assert_profile_reset_found(&control);
+}
+
+/// N4-AFX-05: the stability watch keeps the pairing by index of modules without a slot label, so the module replaced
+/// at its index in probe C is a memory change that starts the watch (a veto in the pairing itself would stop it).
+#[test]
+fn a_module_replaced_at_the_index_of_a_module_without_a_slot_starts_the_watch() {
+    let (now, changes) =
+        module_without_a_slot(("F5-6000J3040G32GX2-FX5", "32 GiB"), ("KF560C36-16", "16 GiB"));
+    let item =
+        stability_watch(Some(&now), &changes, Some(&[]), Timestamp::from_secs(NOW)).expect("watch");
+    assert_eq!(
+        item.evidence.first().map(|e| e.value.as_str()),
+        Some("F5-6000J3040G32GX2-FX5 -> KF560C36-16")
+    );
+}
+
+// --- N4-ANL-05: run time over long change histories (slow tier) ---
+
+/// N4-ANL-05 (review probe P4, slow tier): D3's change evidence and the stability watch over 10 000 change events of
+/// a key that flaps (a value not read in every snapshot) stay under a bound: each value is found by a binary search
+/// among its own key's events, and the watch looks only at the times with a change that can start it. Before, each
+/// lookup scanned every event of the family, so the run time grew with the square of the history (0.4 s and 1.5 s
+/// in a release build for 10 000 events).
+#[test]
+fn slow_d3_and_the_stability_watch_stay_fast_over_10000_change_events() {
+    use std::time::{Duration, Instant};
+    const N: i64 = 10_000;
+    let bound = Duration::from_secs(2);
+    let hour = |i: i64| Timestamp::from_secs(NOW - (N - i) * 3600);
+    let gpus = snap(&[
+        ("gpu.0.bar_max", "16 GiB"),
+        ("gpu.0.device", "1002:7550"),
+        ("gpu.0.kind", "discrete"),
+        ("gpu.0.name", "AMD Radeon RX 9070"),
+        ("gpu.0.resizable_bar", "on"),
+        ("gpu.0.vram", "16188.5 MiB"),
+        ("gpu.1.bar_max", "256 MiB"),
+        ("gpu.1.device", "1002:13C0"),
+        ("gpu.1.kind", "integrated"),
+        ("gpu.1.name", "AMD Radeon(TM) Graphics"),
+        ("gpu.1.resizable_bar", "off"),
+        ("gpu.1.vram", "2021.8 MiB"),
+    ]);
+    let bar: Vec<ChangeEvent> = (0..N)
+        .map(|i| {
+            let (old, new) = if i % 2 == 0 {
+                ("on", "unknown")
+            } else {
+                ("unknown", "on")
+            };
+            ChangeEvent {
+                at: hour(i),
+                key: "gpu.0.resizable_bar".to_owned(),
+                old: Some(old.to_owned()),
+                new: Some(new.to_owned()),
+            }
+        })
+        .collect();
+    let started = Instant::now();
+    let item = crate::advice::rules::d3(crate::advice::rules::Inv(Some(&gpus)), &bar);
+    let d3_time = started.elapsed();
+    assert!(d3_time < bound, "D3 over {N} events: {d3_time:?}");
+    assert_eq!(item.state, State::Ok);
+    // Four modules: a field that is not read in every snapshot, then the configured speed not read in every one.
+    let mut items: Vec<(String, String)> = Vec::new();
+    for (i, (locator, bank, part)) in SLOTS.iter().enumerate() {
+        for (field, value) in [
+            ("locator", *locator),
+            ("bank", *bank),
+            ("part_number", *part),
+            ("configured_speed", "6000 MT/s"),
+            ("manufacturer", "Unknown"),
+        ] {
+            items.push((format!("memory.{i}.{field}"), value.to_owned()));
+        }
+    }
+    let pairs: Vec<(&str, &str)> = items
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let modules = snap(&pairs);
+    for (field, value) in [
+        ("manufacturer", "Unknown"),
+        ("configured_speed", "6000 MT/s"),
+    ] {
+        let flaps: Vec<ChangeEvent> = (0..N)
+            .map(|i| {
+                let (old, new) = if (i / 4) % 2 == 0 {
+                    (Some(value), None)
+                } else {
+                    (None, Some(value))
+                };
+                ChangeEvent {
+                    at: hour(i),
+                    key: format!("memory.{}.{field}", i % 4),
+                    old: old.map(str::to_owned),
+                    new: new.map(str::to_owned),
+                }
+            })
+            .collect();
+        let started = Instant::now();
+        let watch = stability_watch(Some(&modules), &flaps, Some(&[]), Timestamp::from_secs(NOW));
+        let watch_time = started.elapsed();
+        assert!(
+            watch_time < bound,
+            "the watch over {N} {field} events: {watch_time:?}"
+        );
+        assert!(watch.is_none(), "{field}: a value not read starts no watch");
+    }
 }

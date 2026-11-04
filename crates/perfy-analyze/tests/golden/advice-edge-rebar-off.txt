@@ -2,7 +2,7 @@ Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 14 items, 5 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
 
 D1 BIOS update: advised (Warning, cost free, confidence Medium)
-  Update the BIOS: the running microcode is below the first fixed revision.
+  Update the BIOS: the running microcode is below the first fixed revision. Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
   Evidence:
     - inventory bios.version: F12
     - inventory bios.date: 03/14/2025
@@ -15,14 +15,14 @@ D1 BIOS update: advised (Warning, cost free, confidence Medium)
     1. Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network access; the facts file can be outdated).
     2. Before flashing, keep the BitLocker recovery key at hand and suspend BitLocker for one reboot (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell).
     3. Flash the BIOS. The flash may reset the AMD fTPM: the Windows Hello PIN may need to be set up again.
-    4. The flash loads BIOS defaults: re-enable EXPO (see Memory profile), Re-Size BAR (see Smart Access Memory) and SVM Mode (needed by WSL2 and VBS/HVCI), and restore the fan curves.
+    4. The flash loads BIOS defaults: re-enable EXPO (see Memory profile), Re-Size BAR (see Resizable BAR) and SVM Mode (needed by WSL2 and VBS/HVCI), and restore the fan curves.
   Notes:
     - After the reboot Perfy compares the BIOS and microcode, VBS and HVCI, the GPU BAR size and the configured memory speed with their values before the flash, and says what the flash reset.
     - The BitLocker state is not in the inventory: follow the BitLocker step if a volume is protected.
     - Some details were not read (listed under Missing inputs); the advice above does not depend on them.
 
-D3 Smart Access Memory (Resizable BAR): advised (Info, cost free, confidence Medium)
-  Resizable BAR (Smart Access Memory) is off on GPU 0: the largest BAR does not map the VRAM.
+D3 Resizable BAR: advised (Info, cost free, confidence Medium)
+  Resizable BAR is off on GPU 0: the largest BAR does not map the VRAM. Confidence medium: the BAR size is read from the card's resources, but the discrete GPU is told apart by its memory size.
   Evidence:
     - inventory gpu.0.device: 10DE:2684
     - inventory gpu.0.vram: 24 GiB
@@ -37,7 +37,7 @@ D3 Smart Access Memory (Resizable BAR): advised (Info, cost free, confidence Med
     - The discrete GPU is inferred as the adapter with the most dedicated VRAM (at least 4 GiB): Windows did not say which adapter is the discrete one.
 
 D6 SMR hard disk and SATA link: advised (Warning, cost free, confidence High)
-  The SATA link CRC error count rose while Perfy was monitoring: WDC WD60EZAZ-00SF3B0 (from 746 to 751).
+  The SATA link CRC error count rose while Perfy was monitoring: WDC WD60EZAZ-00SF3B0 (from 746 to 751). Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
   Evidence:
     - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-09-27, 751 on 2026-10-04
     - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
@@ -47,7 +47,7 @@ D6 SMR hard disk and SATA link: advised (Warning, cost free, confidence High)
     2. Perfy alerts again if the count rises after the change.
 
 D7 Network link: advised (Info, cost free, confidence High)
-  The Wi-Fi link was weak 4 times while the network limited the PC (a signal below -67 dBm, or a link speed under half its usual value): transfers waited for the radio link.
+  The Wi-Fi link was weak 4 times while the network limited the PC (a signal below -67 dBm, or a link speed under half its usual value): transfers waited for the radio link. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
   Evidence:
     - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
     - telemetry net.wifi.rssi: median -58 dBm
@@ -57,7 +57,7 @@ D7 Network link: advised (Info, cost free, confidence High)
     2. If a cable is not possible: move closer to the access point or use the 6 GHz band.
 
 D8 Machine security hygiene: advised (Warning, cost free, confidence High)
-  1 machine PATH folder does not exist and a non-administrator can create it, so any user can plant DLLs that a SYSTEM or service process may load.
+  1 machine PATH folder does not exist and a non-administrator can create it, so any user can plant DLLs that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.
   Evidence:
     - inventory path.entries: 3
     - inventory path.001.dir: C:\OldTool\bin
@@ -74,17 +74,17 @@ D8 Machine security hygiene: advised (Warning, cost free, confidence High)
     - Not checked: a readable ACL for C:\Vendor\bin.
 
 D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
-  The processor has one type of core: Windows has no choice of core type to make for games.
+  The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the processor's specification gives its core types.
   Evidence:
     - fact CPU facts table: Ryzen 7 9700X (Zen 5): 8 cores, 16 threads, 1 CCD, 32 MiB L3, TDP 65 W, PPT 88 W, TjMax 95 °C, integrated graphics Radeon graphics (2 compute units) (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
 
 D5 Core placement for games: not applicable (Info, confidence High)
-  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them.
+  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
   Evidence:
     - inventory cpu.name: AMD Ryzen 7 9700X 8-Core Processor
 
 D14 Power limits: not applicable (Info, confidence High)
-  The processor is not an Intel processor: this check reads the power limits of Intel processors.
+  The processor is not an Intel processor: this check reads the power limits of Intel processors. Confidence high: the processor's name is read from the firmware.
   Evidence:
     - inventory cpu.name: AMD Ryzen 7 9700X 8-Core Processor
 

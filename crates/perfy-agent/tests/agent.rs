@@ -6,6 +6,8 @@
 //! collector's own side is tested in `perfy-collector` (`ipc::agent_tests`). Pipes and mutexes are
 //! `perfy-test-<uuid>` names, never the installed service's.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_ipc::conn::Incoming;
 use perfy_ipc::name::test_name;
 use perfy_ipc::server::{Connection, Handler, Listener, ListenerConfig};

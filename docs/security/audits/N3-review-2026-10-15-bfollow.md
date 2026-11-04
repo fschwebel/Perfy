@@ -12,7 +12,9 @@ or committed apart from this report (not committed). Tests, probes and measureme
 8e468439 in a scratch folder outside the repository, deleted afterwards. Severity uses the scale the review was asked
 for (High, Medium, Low, Info). High and Medium correspond to Critical/Major and Minor-with-impact in
 [report-style.md](../../dev/report-style.md#6-findings-and-severity). A statement is inferred from the code unless it
-says measured.
+says measured. Follow-ups on `wt/n31-broker` (next step 66, 2026-11-01): F01 to F04 fixed; F05 named in checklist
+item CP2G-07 (N4-BRK-04). Follow-ups on `wt/n31-collect` (2026-11-01): F05 and F06 fixed (CP2-10). The finding
+texts below are those of the review.
 
 ## 1. Scope and method
 
@@ -62,8 +64,10 @@ Measurements (evidence in §7):
 
 ### N3F-F01 On Intel, the failed-MSR status makes the helper's start exceed the supervisor's status burst (Medium)
 
-- Status: open, before CP.2. Unreachable while IntelMSR has no pin: the lane's device is `Absent`, so `failures()`
-  returns `None`.
+- Status: fixed on `wt/n31-broker` (`N3F-F01`, 2026-11-01) with the suggested fix (1): the failed MSRs are a mask
+  on the devices line (`msr=<cores>!<mask>`), so the first start sends four statuses with load's and a `Resume`
+  three; regression tests at helper and supervisor level (BC-2650). Before, unreachable while IntelMSR has no pin:
+  the lane's device is `Absent`, so `failures()` returns `None`.
 - Location: `crates/perfy-broker/src/broker/pawnio_helper.rs:966-972` (`start`: devices line, `msr failed=` line,
   `Running`) and `:1414-1421` (`load`: "PawnIOLib loaded and audited"); `crates/perfy-broker/src/broker/supervisor.rs:1020`
   (`statuses.take`) and `:1220-1224` (`StatusBucket = Bucket<4, 4>`, "3 at once at its start"); ipc.md:560; TM-92.
@@ -101,7 +105,9 @@ Measurements (evidence in §7):
 
 ### N3F-F02 A failing MSR is read again every 60 s for the whole session (Low)
 
-- Status: open, before CP.2 (unreachable while IntelMSR has no pin)
+- Status: fixed on `wt/n31-broker` (`N3F-F02`, 2026-11-01) with the first suggested fix: the hold-back doubles
+  after each failed retry, from 60 s up to 1 h (8 reads in the first hour, then one an hour; BC-91). Classifying a
+  #GP code as unsupported until `Resume` waits for the module's error codes at the CP.2 gate (N3B-F10)
 - Location: `crates/perfy-broker/src/broker/intel_msr.rs:245-268` (`readable`, `failed`: `until` is set again after
   every failure once `failures >= FAIL_LIMIT`), `:47-49` (`FAIL_LIMIT`, `FAIL_RETRY`); security-architecture.md:473.
 - Finding: before the diff, an MSR that failed once was not read again in the session. Now each MSR (per core for
@@ -121,7 +127,10 @@ Measurements (evidence in §7):
 
 ### N3F-F03 The runner's selection depends on test names only, and its regression check is a text search (Low)
 
-- Status: open (no current bypass)
+- Status: fixed on `wt/n31-broker` (`N3F-F03`, 2026-11-01) with the suggested fixes (1) and (3), and (2) as
+  defence in depth: the runner selects the `v9_*` tests only and has no switch; a default-tier test checks every
+  test name and the `pawnio_` prefix of a test that starts the broker; the Pester check reads the parsed call site;
+  the `pawnio_` test refuses to start the broker outside a step of `PAWNIO_TEST_STEPS` (empty; BC-1190)
 - Location: `scripts/admin/PerfyAdmin.psm1:2964-2982` (deny-list `(\A|::)(user|pawnio)_`, case-sensitive),
   `:3149` (the call site); `scripts/admin/tests/ElevatedRunner.Tests.ps1:41-42` (`-not $runner.Contains('IncludePawnio')`);
   bug-classes.md BC-1190 "Prevention".
@@ -148,7 +157,8 @@ Measurements (evidence in §7):
 
 ### N3F-F04 The start ignores a non-fatal error of its MSR cycle, so a failed affinity restore at the start is silent (Info)
 
-- Status: open, before CP.2 (part of N3B-F02)
+- Status: fixed on `wt/n31-broker` (`N3B-F02`, 2026-11-01): the cycle's only errors are fatal; a failed restore is
+  counted in the lane and named by bit 7 of the start's devices line (`msr=<cores>!80`)
 - Location: `crates/perfy-broker/src/broker/pawnio_helper.rs:947-960`; `intel_msr.rs:488-494`.
 - Finding: `start` returns only on a fatal error of the first IntelMSR cycle. The only non-fatal error of
   `read_cycle` is a failed affinity restore, which the start drops without a status. N3B-F02 (c) then applies: the
@@ -159,7 +169,10 @@ Measurements (evidence in §7):
 
 ### N3F-F05 The D14 Inputs line counts seconds with any mask as "seconds with throttle reasons" (Info)
 
-- Status: open (unreachable while IntelMSR has no pin: no `cpu.throttle` series exists)
+- Status: fixed 2026-11-01 (CP2-10): the Inputs line reads "{n} s with the package registers read"
+  (`advice_cpu_tests.rs` `the_inputs_line_counts_the_seconds_with_the_package_registers_read`, a store whose masks
+  are all 0). Was: open (unreachable while IntelMSR has no pin: no `cpu.throttle` series exists); item CP2G-07
+  of gate-checklists.md §13 checks this status at the pin (N4-BRK-04)
 - Location: `crates/perfy-collector/src/advice_cmd.rs:1239`; `advice_cpu.rs:218-225`; `crates/perfy-analyze/src/advice/inputs.rs:261`;
   `cpu_rules.rs:435`.
 - Finding: `throttle_seconds` counts the samples that are a valid mask, 0 (no reason) included. That matches
@@ -171,7 +184,9 @@ Measurements (evidence in §7):
 
 ### N3F-F06 The D12 read's size assumes 1 Hz series, and the ADVICE-BG store does not exercise it (Info)
 
-- Status: open
+- Status: fixed 2026-11-01 (CP2-10): the ADVICE-BG store holds a 1 Hz `gpu.util.3d` series of its integrated GPU
+  (1002:7551) and `slow_the_advice_of_14_days_of_games_and_ai_ends_within_the_worker_deadline` asserts that D12
+  read it; the `advice_cpu` module comment says "24 h slices ending now; at most 86 400 points of a 1 s series"
 - Location: `crates/perfy-collector/src/advice_cpu.rs:1-3` ("one UTC-day slice at a time (at most 86,400 samples of
   one series per read)"), `:43-53` (`days`), `:63-82` (`read`); `crates/perfy-collector/src/advice_measure_tests.rs`
   (`build`).

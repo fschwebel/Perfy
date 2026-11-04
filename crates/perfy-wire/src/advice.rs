@@ -17,7 +17,7 @@ pub const MAX_LINE: usize = 1024;
 /// Items of the day-0 list.
 pub const MAX_DAY0_ITEMS: usize = 48;
 /// Workload sections (one per workload).
-pub const MAX_WORKLOADS: usize = 7;
+pub const MAX_WORKLOADS: usize = 8;
 /// Items of one workload section.
 pub const MAX_WORKLOAD_ITEMS: usize = 12;
 /// Cross-workload items.
@@ -220,7 +220,7 @@ wire_struct!(Share {
 /// The advice of one workload.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkloadBlock {
-    /// Workload code (analytics.md §4: 1 VR, 2 GAME, 3 BUILD, 4 AI, 5 VM, 6 MEDIA, 7 OTHER).
+    /// Workload code (analytics.md §4: 1 VR, 2 GAME, 3 BUILD, 4 AI, 5 VM, 6 MEDIA, 7 OTHER, 8 RENDER).
     pub workload: u8,
     pub sessions: u32,
     pub seconds: u64,

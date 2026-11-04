@@ -164,6 +164,23 @@ NZXT Kraken cooler's HID interface; the interfaces are listed through `cfgmgr32.
 reports go through `ReadFile` and `WriteFile` (`kernel32.dll`). The agent's import allow-list gains `hid.dll` and
 `cfgmgr32.dll` when it reads the cooler (M9.9).
 
+Added on 2026-11-01 for N3B-F07 (CP2-07; no new crate or version; `kernel32.dll`, already imported):
+`Win32_System_Kernel`, which declares `PROCESSOR_NUMBER` and so gates `GetCurrentProcessorNumberEx` in
+`Win32::System::Threading` (windows-sys 0.61.2, `Threading/mod.rs:136-137`), for
+`perfy_win::affinity::current_processor` (the PawnIO helper's per-core check in the broker, cpu-support.md §4.2).
+
+Added on 2026-11-01 for PG-04 (no new crate or version): `Win32_System_Time` (`GetDynamicTimeZoneInformation`,
+`GetTimeZoneInformationForYear`, `SystemTimeToTzSpecificLocalTimeEx`, `SystemTimeToTzSpecificLocalTime` (N4-WIN-01,
+the conversion with "Adjust for daylight saving time automatically" off), `FileTimeToSystemTime` and
+`SystemTimeToFileTime` in `kernel32.dll`; `EnumDynamicTimeZoneInformation` in `advapi32.dll`, on the window's
+import allow-list) for `perfy_win::tz`, the window's local time in every Windows time zone.
+`DYNAMIC_TIME_ZONE_INFORMATION` ends with a `bool` field in windows-sys, so `perfy_win::tz` fills a hand-written
+mirror with a byte in its place, its layout asserted against the windows-sys type.
+
+Added on 2026-11-01 for PG-09 (no new crate or version; `kernel32.dll`, already imported): `Win32_Globalization`
+(`GetUserDefaultUILanguage`; `LCIDToLocaleName` in the tests only) for `perfy_win::locale::ui_language`, the
+display language from which the window chooses a system font with Chinese, Japanese or Korean glyphs.
+
 Expected features (DEP-7); the list compiled into the workspace replaces this one once the crates build:
 `Wdk_System_SystemInformation`, `Wdk_Graphics_Direct3D`, `Win32_Foundation`, `Win32_Security`,
 `Win32_Security_Authorization`, `Win32_Security_WinTrust`, `Win32_Security_Cryptography`,
@@ -317,6 +334,7 @@ sub-milestone end and before each gate.
 | `[graph]` | `all-features` | `true` | feature-gated code (`rmsdk`, `failpoints`) is checked too; builds never use `--all-features` |
 | `[licenses]` | `allow` | `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `MPL-2.0` | permissive only; anything else fails, the GPL, AGPL and LGPL families included |
 | `[licenses]` | `exceptions` | `clipboard-win` 5.4.1 and `error-code` 3.4.0: `BSL-1.0`; `epaint_default_fonts` 0.36.2: `OFL-1.1` and `Ubuntu-font-1.0` (written M5.0.2, exact versions) | crate-scoped (user decision, DEC-59); the font licence texts go into `THIRD-PARTY-NOTICES` and Settings / About |
+| `[licenses.private]` | `ignore` | `true` | the first-party members (`publish = false`) are Perfy itself, GPL-3.0-or-later (DEC-155, `LICENSE`); the allow-list above stays a list of third-party licences, so a GPL dependency still fails |
 | `[bans]` | `allow` | exactly the crates of §10 | true allow-list: any other crate fails |
 | `[bans]` | `deny` | networking crates (`reqwest`, `hyper`, `ureq`, `isahc`, `curl`, `native-tls`, `rustls`), `duckdb`, `bincode`, each with its reason (§10.7) | explicit, although the allow-list already excludes them |
 | `[bans]` | `multiple-versions` | `warn` | the UI tree carries `windows-sys` 0.52, 0.60 and 0.61 |
@@ -380,7 +398,7 @@ To check when the file is written *(unverified against cargo-deny 0.20.2)*:
 | environment-variable pin check | every commit (V1) | §8 |
 | `xtask licence` | every commit (V1) | AMD SDK headers (for example `ICPUEx.h`, `ADLX*.h`), stray binaries (`*.dll`, `*.sys`, `*.lib` outside an allow-list), AMD copyright outside vendored MIT code, PawnIO modules without their LGPL text |
 | `sqlite_build_is_pinned` test | every commit (nextest) | `sqlite_version()` or the full `PRAGMA compile_options` list differs from the golden file |
-| `cargo xtask hardening` | every release exe, gates | an import or delay import outside the per-exe allow-list (collector, broker, agent: System32 DLLs and the VC runtime only); a missing GUARD_CF, CETCOMPAT, DYNAMIC_BASE, HIGH_ENTROPY_VA or NX flag |
+| `cargo xtask hardening` | every release exe, gates | an import or delay import outside the per-exe allow-list (collector, broker, agent: System32 DLLs and the VC runtime only); a missing GUARD_CF, CETCOMPAT, DYNAMIC_BASE, HIGH_ENTROPY_VA or NX flag; elevated tests whose source fails the name check (`xtask/src/elevnames.rs`, DEC-169; a passing release test binary gets the name-check record that `cargo xtask stage` requires) |
 | `cargo deny fetch`, `cargo vet` without `--frozen` | sub-milestone ends, gates | refresh only; the resulting diffs are reviewed |
 | SQLite provenance (§7) | each `libsqlite3-sys` change, each gate | a byte difference with sqlite.org's amalgamation |
 | gate review | SG0 to SG6 | trusted entries not re-approved, cooldown violations; SG6 re-vets every dependency |

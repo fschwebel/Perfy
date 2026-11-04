@@ -43,6 +43,32 @@ try {
     Remove-PerfyOldStaging -Root $root -Days 0
     Assert-That (Test-Path -LiteralPath $other) 'non-staging folder kept'
 
+    # W2S-F05: an old staging folder that cannot be removed is left and recorded as the step staging-cleanup (not ok,
+    # with its reason); the next old folder is still removed, and nothing is thrown. The owners accepted are this
+    # account (-OwnerSid, a test seam), which cannot create folders owned by Administrators.
+    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $cleanRoot = Join-Path $root 'cleanup'
+    $busy = Join-Path $cleanRoot 'PerfyAdmin-20200101T000000Z-0badf00d'
+    $gone = Join-Path $cleanRoot 'PerfyAdmin-20200101T000000Z-0c0ffee0'
+    foreach ($d in $busy, $gone) {
+        $null = New-Item -ItemType Directory -Path $d
+        (Get-Item -LiteralPath $d).CreationTimeUtc = [DateTime]::UtcNow.AddDays(-30)
+    }
+    $held = [System.IO.File]::Open((Join-Path $busy 'held.txt'), [System.IO.FileMode]::Create, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    try {
+        $r = Initialize-PerfyResult -Name 'test'
+        $thrown = ''
+        try { Remove-PerfyOldStaging -Root $cleanRoot -Days 7 -OwnerSid @($me) -Result $r }
+        catch { $thrown = $_.Exception.Message }
+        $cleanup = @($r.steps | Where-Object { $_.name -ceq 'staging-cleanup' })
+        Assert-That (($thrown -eq '') -and ($cleanup.Count -eq 1) -and (-not $cleanup[0].ok) -and ([string]$cleanup[0].detail).Contains('0badf00d')) ('a folder that cannot be removed is a staging-cleanup step: ' + $thrown + ' ' + ($r.steps | ConvertTo-Json -Compress))
+        Assert-That ((Test-Path -LiteralPath $busy) -and -not (Test-Path -LiteralPath $gone)) 'the next old folder is still removed'
+    }
+    finally { $held.Dispose() }
+    $r = Initialize-PerfyResult -Name 'test'
+    Remove-PerfyOldStaging -Root $cleanRoot -Days 7 -OwnerSid @($me) -Result $r
+    Assert-That ((@($r.steps).Count -eq 0) -and -not (Test-Path -LiteralPath $busy)) ('once free, it is removed and no step is recorded: ' + ($r.steps | ConvertTo-Json -Compress))
+
     # Assert-PerfyStaging refuses a folder a normal user created, a wrong name and a wrong parent.
     $sid = 'S-1-5-21-1-2-3-1001'
     Assert-That (Test-ErrorMessage { Assert-PerfyStaging -Staging $old -ReaderSid $sid -Root $root } 'not owned by Administrators') 'user-owned staging folder refused'
@@ -142,6 +168,25 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $bundle 'payload\data.bin'), 'payload')
     $null = New-Item -ItemType Junction -Path (Join-Path $bundle 'payload\link') -Target $elsewhere
     Assert-That (Test-ErrorMessage { Assert-PerfyBundle -Bundle $bundle } 'reparse point') 'junction in the bundle refused'
+    # N4-W2P-02 (BC-2711): a bundle folder the check cannot list stops it with that error, also with the session's
+    # error preference (Continue), which the module's functions get when the bootstrap runs a step with the call
+    # operator: a file in that folder is never taken for absent (here an unlisted one).
+    $sealed = Join-Path $root 'bundle-unlisted'
+    $null = New-Item -ItemType Directory -Path $sealed, (Join-Path $sealed 'payload')
+    [System.IO.File]::WriteAllText((Join-Path $sealed 'step.ps1'), "Write-Output 1`r`n")
+    [System.IO.File]::WriteAllText((Join-Path $sealed 'payload\planted.dll'), 'planted')
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $sealed 'step.ps1')).Hash
+    [System.IO.File]::WriteAllText((Join-Path $sealed 'STAGE.txt'), "step: test`ncommit: 0`n" + $hash + "  step.ps1`n")
+    $icacls = Join-Path ([System.Environment]::SystemDirectory) 'icacls.exe'
+    $ownSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $null = & $icacls (Join-Path $sealed 'payload') /deny ('*' + $ownSid + ':(RD)')
+    try {
+        $stopped = 'passed'
+        try { Assert-PerfyBundle -Bundle $sealed -ErrorAction Continue 2>$null }
+        catch { $stopped = [string]$_.FullyQualifiedErrorId }
+        Assert-That ($stopped -like 'DirUnauthorizedAccessError,*') ('a bundle folder the check cannot list stops it: ' + $stopped)
+    }
+    finally { $null = & $icacls (Join-Path $sealed 'payload') /remove:d ('*' + $ownSid) }
 
     # SG6D-F08: the DNS Client log step reads the log state without elevation; a log that does not exist cannot be
     # read. The state folder and its marker live under this test's folder, owned by the current user in place of
@@ -246,6 +291,32 @@ try {
     $null = New-Item -ItemType Junction -Path (Join-Path $linked 'PerfyAdmin-state') -Target $stateFolder
     Assert-That (Test-ErrorMessage { Read-PerfyDnsLogState -Root $linked -Admin $me } 'reparse point') 'a state folder that is a junction is refused'
     [System.IO.Directory]::Delete((Join-Path $linked 'PerfyAdmin-state'))
+
+    # The marker helpers shared by the steps that restore a recorded state (N3-F07R-03). A name is one file of the state
+    # folder, never a path; each error names the marker by its label; a marker that is a folder, too large, of another
+    # kind or version, or without a field is refused.
+    foreach ($bad in @('..\x.json', 'a\b.json', 'x.txt', '.json', 'x y.json')) {
+        Assert-That (Test-ErrorMessage { Save-PerfyAdminStateMarker -Name $bad -State @{ kind = 'k'; version = 1 } -Label 'test state' -Action 'x' @seam -WhatIf } 'Name') ('a marker name that is not a file name is refused: ' + $bad)
+        Assert-That (Test-ErrorMessage { Read-PerfyAdminStateMarker -Name $bad -Kind 'k' -Label 'test state' @seam } 'Name') ('a marker name that is not a file name is refused on read: ' + $bad)
+    }
+    $kindSeam = @{ Name = 'test-marker.json'; Kind = 'perfy-test-state'; Label = 'test state' }
+    Assert-That ($null -eq (Read-PerfyAdminStateMarker @kindSeam @seam)) 'no marker of that name: nothing recorded'
+    $written = Save-PerfyAdminStateMarker -Name 'test-marker.json' -State ([ordered]@{ kind = 'perfy-test-state'; version = 1; value = 7 }) -Label 'test state' -Action 'record a test state' @seam
+    $marker = Read-PerfyAdminStateMarker @kindSeam @seam
+    Assert-That (($null -ne $marker) -and ($marker.path -eq $written) -and ((Get-PerfyAdminStateField -Marker $marker -Name 'value') -eq 7)) 'a marker reads back with its fields'
+    Assert-That (Test-ErrorMessage { Get-PerfyAdminStateField -Marker $marker -Name 'absent' } 'the test state has no absent') 'a missing field names the marker'
+    Assert-That (Test-ErrorMessage { Read-PerfyAdminStateMarker -Name 'test-marker.json' -Kind 'other-kind' -Label 'test state' @seam } 'the file is not a test state') 'a marker of another kind is refused, naming its label'
+    [System.IO.File]::WriteAllText($written, '{"kind":"perfy-test-state","version":2}')
+    Assert-That (Test-ErrorMessage { Read-PerfyAdminStateMarker @kindSeam @seam } 'unsupported test state version') 'a marker of another version is refused'
+    [System.IO.File]::WriteAllText($written, ('{"kind":"perfy-test-state","version":1,"pad":"' + ('x' * 70000) + '"}'))
+    Assert-That (Test-ErrorMessage { Read-PerfyAdminStateMarker @kindSeam @seam } 'larger than 64 KiB') 'a marker larger than 64 KiB is refused'
+    [System.IO.File]::WriteAllText($written, '[1,2]')
+    Assert-That (Test-ErrorMessage { Read-PerfyAdminStateMarker @kindSeam @seam } 'the test state is not an object') 'a marker that is not a JSON object is refused'
+    [System.IO.File]::Delete($written)
+    $null = New-Item -ItemType Directory -Path $written
+    Assert-That (Test-ErrorMessage { Read-PerfyAdminStateMarker @kindSeam @seam } 'the test state is not a regular file') 'a folder at the marker name is refused'
+    Assert-That (Test-ErrorMessage { Save-PerfyAdminStateMarker -Name 'test-marker.json' -State @{ kind = 'perfy-test-state'; version = 1 } -Label 'test state' -Action 'x' @seam } '') 'a folder at the marker name is never replaced'
+    [System.IO.Directory]::Delete($written)
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force

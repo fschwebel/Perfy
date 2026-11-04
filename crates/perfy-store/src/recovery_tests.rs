@@ -106,6 +106,7 @@ fn timeline_section(clock: i64) -> ProcessSection {
             gpu: None,
             session: None,
             in_run: false,
+            run_render: false,
         })
         .collect();
     ProcessSection {

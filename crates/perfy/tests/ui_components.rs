@@ -2,6 +2,8 @@
 //! Sensors & coverage, with live values (latest, 15-minute minimum and maximum) and the drives' health, in dark and
 //! light themes. The page draws with no connection, no inventory, no series and absurd values.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -164,12 +166,13 @@ fn a_drives_health_is_a_line_with_a_dot_only_when_there_is_a_warning() {
             .map(|s| s.entity_label.clone())
             .expect("the drive");
         let name = format!("Health of {drive}");
-        // LD-03: the fixture trace spans less than 15 minutes; the line says since when.
+        // LD-03: the fixture trace spans less than 15 minutes; the line says since when. LE-23: the visible text
+        // starts with the drive (two drives read the same line).
         let first = h.state().model.first_tick().expect("a frame");
         assert_eq!(
             value_of(&h, &name),
             format!(
-                "No warning, and no growth of the error counters since {}",
+                "{drive}: no warning, and no growth of the error counters since {}",
                 profile(look).time(first)
             )
         );
@@ -187,7 +190,7 @@ fn a_drives_health_is_a_line_with_a_dot_only_when_there_is_a_warning() {
         let line = value_of(&h, &name);
         assert_eq!(
             line,
-            "Critical warning: reliability degraded; back up the drive now"
+            format!("{drive}: Critical warning: reliability degraded; back up the drive now")
         );
         let v = visuals(&h);
         assert_eq!(
@@ -223,7 +226,9 @@ fn a_low_spare_is_a_share_and_the_warning_is_in_words() {
             .expect("the drive");
         assert_eq!(
             value_of(&h, &format!("Health of {drive}")),
-            "Critical warning: spare capacity below its threshold; Available spare: 5\u{a0}%"
+            format!(
+                "{drive}: Critical warning: spare capacity below its threshold; Available spare: 5\u{a0}%"
+            )
         );
     }
 }
@@ -351,5 +356,189 @@ fn rates_in_the_millions_fit_their_columns() {
             "value {value:?}, min {min:?}"
         );
         assert!(max.min.x - min.max.x >= 8.0, "min {min:?}, max {max:?}");
+    }
+}
+
+/// The nodes of `h` that end past `right`, as "name (right edge)".
+fn past(h: &egui_kittest::Harness<'static, perfy::ui::app::App>, right: f32) -> Vec<String> {
+    h.query_all_by_role(egui::accesskit::Role::Unknown)
+        .chain(h.query_all_by_role(egui::accesskit::Role::Label))
+        .filter(|n| n.rect().right() > right + 1.0)
+        .map(|n| {
+            let name = n.accesskit_node().label().or(n.value()).unwrap_or_default();
+            format!("{name} ({})", n.rect().right())
+        })
+        .collect()
+}
+
+/// Bug class BC-2851 (LV-05, the user's pick B): at the narrowest window the live tables drop their Min and Max
+/// columns and fit the page, the long names cut with an ellipsis; the Max column of the storage table was outside
+/// the page and every drive name was cut to "C: Samsung…". At 1280 points the columns are back. In both themes.
+#[test]
+fn the_live_tables_drop_their_ranges_at_the_narrowest_window() {
+    for look in [DARK, LIGHT] {
+        let trace = with_series(fixture_trace(), "mem.used", "mem.page_faults", 1_533_790.0);
+        let trace = with_rates(trace, "mem.page_faults", 444.0, 1_533_790.0);
+        let mut h = components(trace, look);
+        let caption = h
+            .state()
+            .model
+            .series_of("mem.page_faults")
+            .next()
+            .map(|s| s.caption())
+            .expect("page faults");
+        let min = format!("{caption}: Min (15 min)");
+        assert!(has_value(&h, &min), "1280 pt: the Min column");
+        let width = perfy::ui::MIN_WINDOW_SIZE[0];
+        h.set_size(egui::vec2(width, 8000.0));
+        h.run_steps(3);
+        assert_eq!(past(&h, width), Vec::<String>::new(), "{look:?}");
+        assert!(!has_value(&h, &min), "640 pt: no Min column");
+        assert!(has_value(&h, &caption), "the value stays");
+        h.set_size(egui::vec2(SIZE[0], 8000.0));
+        h.run_steps(3);
+        assert!(has_value(&h, &min), "1280 pt again");
+    }
+}
+
+/// [`inventory`] with `battery` facts added.
+fn with_battery(battery: &[(&str, &str)]) -> InventorySnapshot {
+    let mut snapshot = inventory();
+    for (k, v) in battery {
+        snapshot.items.push(InventoryItem {
+            key: InventoryKey::new(k).expect("key"),
+            value: (*v).to_owned(),
+        });
+    }
+    snapshot
+}
+
+/// The card titles of Components, in page order (`pages::components`).
+const TITLES: [&str; 11] = [
+    "BIOS and board",
+    "CPU",
+    "Memory",
+    "GPU",
+    "Display",
+    "Storage",
+    "Network",
+    "Battery",
+    "Cooling",
+    "OS",
+    "Other",
+];
+
+/// The top of the heading of the card `title`, if the page draws it.
+fn card_top(h: &egui_kittest::Harness<'static, perfy::ui::app::App>, title: &str) -> Option<f32> {
+    h.query_all_by_role_and_label(egui::accesskit::Role::Label, title)
+        .map(|n| n.rect().top())
+        .reduce(f32::min)
+}
+
+/// The title of the card that holds the named value `name`: the nearest card heading above it.
+fn card_of(h: &egui_kittest::Harness<'static, perfy::ui::app::App>, name: &str) -> String {
+    let at = h
+        .get_by_role_and_label(egui::accesskit::Role::Unknown, name)
+        .rect()
+        .top();
+    TITLES
+        .iter()
+        .flat_map(|t| {
+            h.query_all_by_role_and_label(egui::accesskit::Role::Label, t)
+                .map(|n| (n.rect().top(), *t))
+                .collect::<Vec<_>>()
+        })
+        .filter(|(top, _)| *top < at)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, t)| t.to_owned())
+        .unwrap_or_default()
+}
+
+/// DEC-168 (#123): a laptop's battery facts fell under Other. With `battery.count` above 0 they are a Battery card
+/// of facts only, with no live values (the battery series stay in Measurements), inside the window in both themes,
+/// wide and at the narrowest window.
+#[test]
+fn a_computer_with_a_battery_has_a_battery_card_in_both_themes() {
+    let laptop = with_battery(&[
+        ("battery.count", "1"),
+        ("battery.0.name", "Laptop battery <b>X</b>"),
+        ("battery.0.maker", "Cell maker"),
+        ("battery.0.kind", "system"),
+        ("battery.0.chemistry", "LiP"),
+        ("battery.0.design", "72.0 Wh"),
+        ("battery.0.units", "mWh"),
+    ]);
+    for look in [DARK, LIGHT] {
+        for width in [SIZE[0], perfy::ui::MIN_WINDOW_SIZE[0]] {
+            let mut h = source_harness(
+                TraceSource::new(fixture_trace()).with_inventory(laptop.clone()),
+                look,
+            );
+            open(&mut h, "Components");
+            h.set_size(egui::vec2(width, 8000.0));
+            h.run();
+            let top = card_top(&h, "Battery").expect("a Battery card");
+            assert_eq!(
+                value_of(&h, "Battery 1"),
+                "Laptop battery <b>X</b>, Cell maker, system battery, LiP, design 72.0\u{a0}Wh",
+                "{width}"
+            );
+            assert_eq!(value_of(&h, "Batteries"), "1");
+            for row in ["Battery 1", "Batteries"] {
+                assert_eq!(card_of(&h, row), "Battery", "{width}: {row}");
+                let right = h
+                    .get_by_role_and_label(egui::accesskit::Role::Unknown, row)
+                    .rect()
+                    .right();
+                assert!(right <= width, "{width}: {row} ends at {right}");
+            }
+            // No live values between the Battery heading and the next card's.
+            let next = ["Cooling", "OS"]
+                .iter()
+                .filter_map(|t| card_top(&h, t))
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                h.query_all_by_label("Live values").all(|n| {
+                    let y = n.rect().top();
+                    y < top || y > next
+                }),
+                "{width}: no live values on the Battery card"
+            );
+            // Nothing of the battery is left in Other: this inventory has no other key for it.
+            assert!(card_top(&h, "Other").is_none(), "{width}");
+        }
+    }
+}
+
+/// DEC-168: without a battery count above 0 (a desktop's "0", none, or a value that is not a whole number) there
+/// is no Battery card, and the battery facts stay in Other.
+#[test]
+fn without_a_battery_count_the_battery_facts_stay_in_other() {
+    for (look, count) in [
+        (DARK, Some("0")),
+        (LIGHT, Some("0")),
+        (DARK, None),
+        (LIGHT, Some("-3")),
+        (DARK, Some("NaN")),
+        (LIGHT, Some("18446744073709551616")),
+    ] {
+        let mut facts = vec![
+            ("battery.0.name", "Old battery"),
+            ("battery.error", "timed out"),
+        ];
+        if let Some(c) = count {
+            facts.push(("battery.count", c));
+        }
+        let mut h = source_harness(
+            TraceSource::new(fixture_trace()).with_inventory(with_battery(&facts)),
+            look,
+        );
+        open(&mut h, "Components");
+        tall(&mut h);
+        assert!(card_top(&h, "Battery").is_none(), "{count:?}");
+        assert_eq!(card_of(&h, "Battery 1"), "Other", "{count:?}");
+        if count.is_some() {
+            assert_eq!(card_of(&h, "Batteries"), "Other", "{count:?}");
+        }
     }
 }

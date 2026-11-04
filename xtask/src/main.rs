@@ -12,6 +12,7 @@ mod calibrate;
 mod cfb;
 mod changelog;
 mod check;
+mod elevnames;
 mod envpins;
 mod facts;
 mod gitcmd;
@@ -34,8 +35,10 @@ mod png;
 mod powershell;
 mod presentmon;
 mod remap;
+mod reportscrub;
 mod screenshots;
 mod sha256;
+mod snapshot;
 mod stage;
 mod textcheck;
 mod tools;
@@ -59,7 +62,7 @@ commands:
   changelog  draft the next CHANGELOG.md entry from the commits since the previous release
              (docs/dev/releases.tsv): changelog --draft [--version x.y.z] [--since <commit>]
   check      run the per-commit gate (fmt, clippy, tests, doctests, graph, manifests,
-             environment pins, PowerShell checks)
+             environment pins, PowerShell checks, elevated test names)
   compare-hwinfo
              compare Perfy's series (a perfy export CSV) with an HWiNFO sensor log, pair by pair
              (xtask/src/hwinfo_map.txt): compare-hwinfo <hwinfo.csv> --perfy <export.csv> [--from <utc>]
@@ -75,7 +78,9 @@ commands:
   manifests  build the binaries and check their embedded application manifests
   msi        build, validate and lint the per-machine package (target/msi/perfy-<version>-x64.msi):
              msi [--version x.y.z] [--bless]; with --version, CHANGELOG.md must have an entry for it
-  hardening  build release binaries and check hardening flags and imported DLLs
+  hardening  build release binaries, check hardening flags and imported DLLs, check the elevated
+             tests' source and record each release test binary's hash with its commit
+             (target/hardening/<file>.names.json, which stage requires)
              (--list-imports prints every import)
   icon       build assets/icon/perfy.ico, perfy.res and perfy-64.rgba from the committed
              PNG rasters (--check only compares)
@@ -86,13 +91,25 @@ commands:
   licence    scan tracked files for vendor headers, binaries, licence notices and
              control characters in text files (BC-38)
   screenshots
-             render the README screenshots of the UI (one per main page, 1600x1000, synthetic data):
+             render the README screenshots of the UI (one per main page, 1280 px wide, synthetic data):
              screenshots [--theme dark|light] [--out <dir>] (default dark, docs/screenshots)
              screenshots --gallery [--only <text>] [--out <dir>]: the UI review gallery (every page
              and state, dark and light, four sizes, synthetic data) into target/ui-review (not committed)
-  scrub      replace machine and user identifiers in the given files (fixtures)
+  scrub      replace this machine's and its user's identifiers in the given files (fixtures):
+             scrub [--report] [--check] <file>...; --report: each file is a hardware report (perfy report
+             --hardware, format 1), refused when it is not one, was written with --no-redact or holds a
+             part its writer did not write (UTF-16 text, raw control characters, a second report), and the
+             tester's UUIDs, MAC addresses, SIDs, e-mail addresses, profile paths, default computer names and
+             serial numbers are replaced too; --check: writes nothing, fails on any identifier found (by
+             line and class, never the value)
+  snapshot   publish a release on the github-snapshot branch as one commit on top of the previous
+             snapshot, with the tree of HEAD or of --commit (docs/dev/publishing.md, DEC-156):
+             snapshot [--commit <rev>] [--version x.y.z] [--dry-run]; needs a clean working tree, scans
+             the tree (leakcheck, licence), copies the previous snapshot's author and committer (GitHub
+             noreply addresses only), never pushes: it prints the push command, which the user runs
   stage      build a staged admin bundle and print the bootstrap:
-             stage <step> [--payload <file>=<audited sha256>]...
+             stage <step> [--payload <file>=<audited sha256>]...; a perfy_elevated_tests payload
+             needs its hardening record from the current commit
   tools      build-time tools, the bundled PresentMon executable and the pinned PawnIO modules, outside
              the repository (DEC-83, DEC-95, M9.1): tools wix-verify | wix-fetch | presentmon-verify |
              presentmon-fetch | pawnio-modules-verify | pawnio-modules-fetch
@@ -129,6 +146,7 @@ fn main() -> ExitCode {
         Some("screenshots") => {
             status(envpins::require_clean("screenshots") && screenshots::run(&args[1..]))
         }
+        Some("snapshot") => status(snapshot::run(&args[1..])),
         Some("stage") => status(envpins::require_clean("stage") && stage::run(&args[1..])),
         Some("tools") => status(tools::run(&args[1..])),
         Some("msi") => status(envpins::require_clean("msi") && msi::run(&args[1..])),

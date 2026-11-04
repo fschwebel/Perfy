@@ -1,8 +1,8 @@
 //! Test support of the source scans (BC-2402): a Rust source without its `#[cfg(test)]` items, each left out up
-//! to its own end, so the production code after a test item is scanned. Used by `broker::tests` (process
-//! creation, SG3B-F09), `broker::pawnio_helper`'s tests (SG5-04) and `perfy_setup`'s tests (forbidden APIs).
-//! Each crate with a source scan has its own copy (`perfy-collector`'s `tests/process_creation.rs` its own
-//! variant); nothing is shared across crates.
+//! to its own end, so the production code after a test item is scanned. Used by `broker::pawnio_helper`'s tests
+//! (SG5-04) and `perfy_setup`'s tests (forbidden APIs). Each crate with a source scan has its own copy; the
+//! process-creation scan (`broker::tests`, SG3B-F09, BC-2610) uses the collector's scanner instead,
+//! `perfy-collector/tests/support/process_scan.rs`, through `#[path]` (N4-PRIV-01).
 
 /// The attribute whose item is left out.
 const MARKER: &str = "#[cfg(test)]";

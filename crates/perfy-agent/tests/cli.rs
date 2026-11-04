@@ -1,5 +1,7 @@
 //! Behaviour of the command-line entry point of `perfy-agent`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::process::Command;
 
 fn run(args: &[&str]) -> std::process::Output {

@@ -8,13 +8,13 @@ D1 BIOS update: insufficient evidence (Info, cost free)
     - inventory board.product
     - inventory cpu.microcode
 
-D2 Memory profile (EXPO): insufficient evidence (Info, cost free)
+D2 Memory profile: insufficient evidence (Info, cost free)
   No memory module is in the inventory.
   Missing:
     - inventory memory.<i>.part_number
     - inventory memory.<i>.configured_speed
 
-D3 Smart Access Memory (Resizable BAR): insufficient evidence (Info, cost free)
+D3 Resizable BAR: insufficient evidence (Info, cost free)
   No GPU is in the inventory.
   Missing:
     - inventory gpu.<i>.bar_max

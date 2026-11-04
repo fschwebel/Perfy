@@ -35,23 +35,124 @@ const MAX_ADAPTERS: u32 = 64;
 /// Longest PnP key read, in UTF-16 code units.
 const PNP_KEY_UNITS: u32 = 1024;
 
-/// `D3DKMT_ADAPTERTYPE` bits (d3dkmthk.h).
+/// `D3DKMT_ADAPTERTYPE` bits: d3dkmthk.h lines 2128-2167 of the Windows SDK 10.0.26100.0 (read 2026-10-31 and
+/// 2026-11-01; MSVC allocates the `UINT` bit-fields from the lowest bit). The WDDM version that defines each bit
+/// is noted; bits 14 to 31 are reserved.
 pub mod adapter_type {
+    /// WDDM 1.2.
     pub const RENDER_SUPPORTED: u32 = 1 << 0;
+    /// WDDM 1.2.
     pub const DISPLAY_SUPPORTED: u32 = 1 << 1;
+    /// WDDM 1.2: the Microsoft Basic Render Driver.
     pub const SOFTWARE_DEVICE: u32 = 1 << 2;
+    /// WDDM 1.2.
     pub const POST_DEVICE: u32 = 1 << 3;
+    /// WDDM 1.3: the discrete GPU of a hybrid (switchable) laptop.
     pub const HYBRID_DISCRETE: u32 = 1 << 4;
+    /// WDDM 1.3: the integrated GPU of a hybrid laptop.
     pub const HYBRID_INTEGRATED: u32 = 1 << 5;
+    /// WDDM 1.3: an indirect-display device (a virtual monitor).
     pub const INDIRECT_DISPLAY_DEVICE: u32 = 1 << 6;
+    /// WDDM 2.3.
+    pub const PARAVIRTUALIZED: u32 = 1 << 7;
+    /// WDDM 2.3.
+    pub const ACG_SUPPORTED: u32 = 1 << 8;
+    /// WDDM 2.3.
+    pub const SUPPORT_SET_TIMINGS_FROM_VIDPN: u32 = 1 << 9;
+    /// WDDM 2.3.
+    pub const DETACHABLE: u32 = 1 << 10;
+    /// WDDM 2.6: a compute-only (MCDM) adapter, such as an NPU.
+    pub const COMPUTE_ONLY: u32 = 1 << 11;
+    /// WDDM 2.6.
+    pub const PROTOTYPE: u32 = 1 << 12;
+    /// WDDM 2.9 (set on both GPUs of this desktop, so it does not tell a hybrid laptop).
+    pub const RUNTIME_POWER_MANAGEMENT: u32 = 1 << 13;
+    /// The defined bits (0 to 13).
+    pub const KNOWN: u32 = (1 << 14) - 1;
+
+    /// Short names of the defined bits, lowest first, for diagnostics (`doctor`, the probe).
+    pub const NAMES: [(u32, &str); 14] = [
+        (RENDER_SUPPORTED, "render"),
+        (DISPLAY_SUPPORTED, "display"),
+        (SOFTWARE_DEVICE, "software"),
+        (POST_DEVICE, "post"),
+        (HYBRID_DISCRETE, "hybrid-discrete"),
+        (HYBRID_INTEGRATED, "hybrid-integrated"),
+        (INDIRECT_DISPLAY_DEVICE, "indirect-display"),
+        (PARAVIRTUALIZED, "paravirtualized"),
+        (ACG_SUPPORTED, "acg"),
+        (SUPPORT_SET_TIMINGS_FROM_VIDPN, "set-timings"),
+        (DETACHABLE, "detachable"),
+        (COMPUTE_ONLY, "compute-only"),
+        (PROTOTYPE, "prototype"),
+        (RUNTIME_POWER_MANAGEMENT, "runtime-pm"),
+    ];
+
+    /// The names of the defined bits set in `flags`, lowest first (reserved bits are not named).
+    pub fn names(flags: u32) -> Vec<&'static str> {
+        NAMES
+            .iter()
+            .filter(|(bit, _)| flags & bit != 0)
+            .map(|(_, name)| *name)
+            .collect()
+    }
 }
 
-/// Perfy's adapter filter (sensors.md section 5.1): render-capable hardware, neither a software
-/// device (Microsoft Basic Render Driver, 0x105) nor an indirect-display device (virtual monitors,
-/// 0x342), which alias a real GPU's data.
-pub fn is_hardware_render(flags: u32) -> bool {
+/// What an adapter is, from its `D3DKMT_ADAPTERTYPE` bits ([`classify`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AdapterClass {
+    /// Render-capable hardware: the only class Perfy treats as a GPU.
+    Gpu,
+    /// A compute-only (MCDM) adapter: an NPU or another accelerator (ComputeOnly), whatever RenderSupported says.
+    Compute,
+    /// A software device (the Microsoft Basic Render Driver, 0x105).
+    Software,
+    /// An indirect-display device (a virtual monitor, 0x342), which aliases a real GPU's data.
+    IndirectDisplay,
+    /// No render and no compute bit: a display-only adapter.
+    DisplayOnly,
+}
+
+impl AdapterClass {
+    /// Stable short name, for diagnostics.
+    pub fn name(self) -> &'static str {
+        match self {
+            AdapterClass::Gpu => "gpu",
+            AdapterClass::Compute => "compute",
+            AdapterClass::Software => "software",
+            AdapterClass::IndirectDisplay => "indirect_display",
+            AdapterClass::DisplayOnly => "display_only",
+        }
+    }
+}
+
+/// The class of an adapter from its type bits, rules checked in order: SoftwareDevice gives
+/// [`AdapterClass::Software`], IndirectDisplayDevice [`AdapterClass::IndirectDisplay`], ComputeOnly
+/// [`AdapterClass::Compute`], RenderSupported [`AdapterClass::Gpu`], anything else [`AdapterClass::DisplayOnly`].
+/// The one place that reads the bits deciding whether an adapter is a GPU (BC-2660).
+pub fn classify(flags: u32) -> AdapterClass {
     use adapter_type::*;
-    flags & RENDER_SUPPORTED != 0 && flags & (SOFTWARE_DEVICE | INDIRECT_DISPLAY_DEVICE) == 0
+    if flags & SOFTWARE_DEVICE != 0 {
+        AdapterClass::Software
+    } else if flags & INDIRECT_DISPLAY_DEVICE != 0 {
+        AdapterClass::IndirectDisplay
+    } else if flags & COMPUTE_ONLY != 0 {
+        AdapterClass::Compute
+    } else if flags & RENDER_SUPPORTED != 0 {
+        AdapterClass::Gpu
+    } else {
+        AdapterClass::DisplayOnly
+    }
+}
+
+/// Perfy's adapter filter (sensors.md section 5.1): [`classify`] gives [`AdapterClass::Gpu`], that is
+/// render-capable hardware that is neither a software device (Microsoft Basic Render Driver, 0x105) nor an
+/// indirect-display device (virtual monitors, 0x342), which alias a real GPU's data, nor a compute-only adapter
+/// (an NPU, whatever RenderSupported says; BC-2660). A compute-only GPU in MCDM mode that is a PCI display
+/// controller (base class 0x03, [`crate::pci::base_class`]) is the collector's exception to make (NPU-EXCLUDE
+/// placement).
+pub fn is_hardware_render(flags: u32) -> bool {
+    classify(flags) == AdapterClass::Gpu
 }
 
 /// The PnP instance id (`PCI\VEN_...\<instance>`) inside a device-key registry path: the three
@@ -365,7 +466,8 @@ impl Drop for Adapter {
     }
 }
 
-/// Every adapter, including software and indirect-display ones (filter with [`is_hardware_render`]).
+/// Every adapter, including software, indirect-display and compute-only ones (filter with
+/// [`is_hardware_render`], or [`classify`] each one).
 pub fn adapters() -> Result<Vec<Adapter>> {
     let mut e = D3DKMT_ENUMADAPTERS2::default();
     // SAFETY: a null adapter array asks only for the count.
@@ -485,6 +587,113 @@ mod tests {
         );
         assert!(is_hardware_render(0x3));
         assert!(!is_hardware_render(0x2), "display-only");
+        assert!(
+            !is_hardware_render(0x801),
+            "compute-only with RenderSupported"
+        );
+        assert!(!is_hardware_render(0x2901), "an NPU's likely flags");
+    }
+
+    /// Regression (BC-2660): the filter read bits 0, 2 and 6 only, so a compute-only (MCDM) adapter such as an NPU
+    /// that also sets RenderSupported passed it and became a GPU in every GPU path.
+    #[test]
+    fn a_compute_only_adapter_is_not_a_hardware_render_gpu() {
+        for flags in [0x800, 0x801, 0x811, 0x2901, 0x2903] {
+            assert!(!is_hardware_render(flags), "{flags:#x}");
+        }
+    }
+
+    /// The masks are the header's bit positions (d3dkmthk.h 2128-2167), and each class follows the rules in order.
+    #[test]
+    fn classify_follows_the_header_bits() {
+        use adapter_type::*;
+        let bits = [
+            RENDER_SUPPORTED,
+            DISPLAY_SUPPORTED,
+            SOFTWARE_DEVICE,
+            POST_DEVICE,
+            HYBRID_DISCRETE,
+            HYBRID_INTEGRATED,
+            INDIRECT_DISPLAY_DEVICE,
+            PARAVIRTUALIZED,
+            ACG_SUPPORTED,
+            SUPPORT_SET_TIMINGS_FROM_VIDPN,
+            DETACHABLE,
+            COMPUTE_ONLY,
+            PROTOTYPE,
+            RUNTIME_POWER_MANAGEMENT,
+        ];
+        for (n, bit) in bits.into_iter().enumerate() {
+            assert_eq!(bit, 1 << n, "bit {n}");
+            assert_eq!(NAMES.get(n).map(|e| e.0), Some(bit), "name of bit {n}");
+        }
+        assert_eq!(KNOWN, 0x3FFF);
+        use AdapterClass::*;
+        for (flags, class) in [
+            (0x230B, Gpu),            // this desktop's RX 9070
+            (0x2303, Gpu),            // its integrated GPU
+            (0x2323, Gpu),            // a hybrid laptop's integrated GPU
+            (0x2311, Gpu),            // a hybrid laptop's discrete GPU without display (mux-less)
+            (0x105, Software),        // Microsoft Basic Render Driver
+            (0x342, IndirectDisplay), // Meta Virtual Monitor
+            (0x2, DisplayOnly),
+            (0, DisplayOnly),
+            (0x800, Compute),
+            (0x801, Compute),
+            (0x2901, Compute),
+            (0x2903, Compute),
+            (0x811, Compute),
+            (0x805, Software),        // the software bit first
+            (0x841, IndirectDisplay), // the indirect-display bit before compute-only
+            (u32::MAX, Software),
+        ] {
+            assert_eq!(classify(flags), class, "{flags:#x}");
+        }
+        assert_eq!(
+            names(0x2901),
+            ["render", "acg", "compute-only", "runtime-pm"]
+        );
+        assert!(names(!KNOWN).is_empty(), "reserved bits are not named");
+        assert_eq!(Compute.name(), "compute");
+    }
+
+    /// This desktop: the RX 9070 (1002:7550) is a GPU-class adapter, every GPU-class adapter is one of its two AMD
+    /// GPUs (the integrated GPU, 1002:13C0, is listed only while it is enabled; on 2026-11-01 it was not), and no
+    /// adapter is compute-only.
+    #[test]
+    fn hw_this_desktop_has_its_amd_gpus_and_no_compute_adapter() {
+        let mut gpus = Vec::new();
+        for a in adapters().unwrap() {
+            let class = classify(a.adapter_type().unwrap());
+            assert_ne!(class, AdapterClass::Compute);
+            if class == AdapterClass::Gpu {
+                let ids = a.device_ids(0).unwrap();
+                gpus.push((ids.vendor, ids.device));
+            }
+        }
+        assert!(gpus.contains(&(0x1002, 0x7550)), "{gpus:x?}");
+        assert!(
+            gpus.iter()
+                .all(|&(v, d)| v == 0x1002 && (d == 0x7550 || d == 0x13C0)),
+            "{gpus:x?}"
+        );
+    }
+
+    /// Valid on any Windows 11 PC: every adapter's type bits are readable, and some adapter renders (a GPU, or
+    /// the Microsoft Basic Render Driver).
+    #[test]
+    fn os_every_adapter_has_a_class() {
+        let classes: Vec<AdapterClass> = adapters()
+            .unwrap()
+            .iter()
+            .map(|a| classify(a.adapter_type().unwrap()))
+            .collect();
+        assert!(
+            classes
+                .iter()
+                .any(|c| matches!(c, AdapterClass::Gpu | AdapterClass::Software)),
+            "{classes:?}"
+        );
     }
 
     #[test]

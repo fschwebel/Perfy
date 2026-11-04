@@ -20,6 +20,8 @@
 
 use crate::edid::{self, Edid};
 
+#[path = "inventory_battery.rs"]
+pub mod battery;
 #[path = "inventory_oemtool.rs"]
 pub mod oemtool;
 #[path = "inventory_platform.rs"]
@@ -177,11 +179,22 @@ fn displays(facts: &mut Facts) {
         Ok(monitors) => {
             facts.put("display.count", &monitors.len().to_string());
             for (i, m) in monitors.iter().enumerate() {
-                let parsed = m.edid.as_deref().map(edid::parse);
-                display_items(facts, i, parsed.as_ref().map(Option::as_ref));
+                monitor_items(facts, i, &m.edid);
             }
         }
         Err(e) => facts.put("display.error", &e.to_string()),
+    }
+}
+
+/// The items of monitor `index` from its EDID read: [`display_items`], or `display.<index>.error` when the EDID
+/// could not be read, which says nothing of whether the monitor has one (BC-2840: it was `absent`).
+pub fn monitor_items(facts: &mut Facts, index: usize, read: &perfy_win::Result<Option<Vec<u8>>>) {
+    match read {
+        Ok(bytes) => {
+            let parsed = bytes.as_deref().map(edid::parse);
+            display_items(facts, index, parsed.as_ref().map(Option::as_ref));
+        }
+        Err(e) => facts.put(&format!("display.{index}.error"), &e.to_string()),
     }
 }
 
@@ -214,24 +227,6 @@ pub fn gpu_items(
     facts.put(&k("resizable_bar"), state);
 }
 
-/// Dedicated memory below which an adapter without a hybrid flag counts as integrated: an APU's carve-out of
-/// system memory (the integrated GPU here reports 2.0 GiB, the RX 9070 15.8 GiB); a discrete GPU with less
-/// than 4 GiB would count as integrated [P].
-pub const INTEGRATED_BELOW: u64 = 4 * GIB;
-
-/// Discrete or integrated, from the D3DKMT adapter type (the hybrid flags of switchable laptops) or else the
-/// dedicated memory size (analytics.md §3.1, §14 item 8).
-pub fn gpu_kind(adapter_type: Option<u32>, dedicated: Option<u64>) -> Option<&'static str> {
-    use perfy_win::d3dkmt::adapter_type::{HYBRID_DISCRETE, HYBRID_INTEGRATED};
-    match (adapter_type, dedicated) {
-        (Some(t), _) if t & HYBRID_INTEGRATED != 0 => Some("integrated"),
-        (Some(t), _) if t & HYBRID_DISCRETE != 0 => Some("discrete"),
-        (_, Some(d)) if d < INTEGRATED_BELOW => Some("integrated"),
-        (_, Some(_)) => Some("discrete"),
-        _ => None,
-    }
-}
-
 /// The classifier's facts of GPU `index` (analytics.md §3.1): discrete or integrated, the exact dedicated
 /// segment size and the hardware-accelerated GPU scheduling state (`WDDM_2_7_CAPS` bit 1).
 pub fn gpu_class_items(
@@ -253,12 +248,14 @@ pub fn gpu_class_items(
     }
 }
 
-/// The classifier's facts of the disks (analytics.md §3.1): model text (no serial number) and class.
-pub fn disk_items(facts: &mut Facts, disks: &[(String, &str)]) {
+/// The classifier's facts of the disks (analytics.md §3.1): model text (no serial number) and class, and the bus of
+/// each disk (PG-03: `perfy_win::storage::bus_name` of its device descriptor, `usb` for an external drive).
+pub fn disk_items(facts: &mut Facts, disks: &[(String, &str, &str)]) {
     facts.put("disk.count", &disks.len().to_string());
-    for (i, (model, class)) in disks.iter().enumerate() {
+    for (i, (model, class, bus)) in disks.iter().enumerate() {
         facts.put(&format!("disk.{i}.model"), model);
         facts.put(&format!("disk.{i}.class"), class);
+        facts.put(&format!("disk.{i}.bus"), bus);
     }
 }
 
@@ -294,7 +291,10 @@ pub fn disk_volume_items(
 /// (`perfy_win::volume`, zero-access handles, no privilege); a letter whose disks cannot be read is left out.
 fn disks(facts: &mut Facts) {
     let disks = crate::providers::disk::disks();
-    let classes: Vec<(String, &str)> = disks.iter().map(|d| (d.model.clone(), d.class)).collect();
+    let classes: Vec<(String, &str, &str)> = disks
+        .iter()
+        .map(|d| (d.model.clone(), d.class, d.bus))
+        .collect();
     disk_items(facts, &classes);
     let volumes: Vec<(u8, Vec<u32>)> = volume::local_drive_letters()
         .into_iter()
@@ -312,41 +312,78 @@ fn disks(facts: &mut Facts) {
 /// `WDDM_2_7_CAPS` bit 1: hardware-accelerated GPU scheduling enabled.
 const HAGS_ENABLED: u32 = 1 << 1;
 
+/// What the inventory reads of one GPU ([`gpus`]), the input of [`gpu_facts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuRead {
+    /// `gpu/<PnP instance id>`: the order of the `gpu.N` indices.
+    pub entity: perfy_model::identity::EntityKey,
+    pub ven_dev: Option<(u16, u16)>,
+    /// The dedicated segment size in bytes.
+    pub vram: Option<u64>,
+    /// The largest memory range (BAR) of the device in bytes.
+    pub largest_bar: Option<u64>,
+    /// `discrete`, `integrated` or `unknown` ([`platform::gpu_kind`]).
+    pub kind: Option<&'static str>,
+    /// Hardware-accelerated GPU scheduling enabled.
+    pub hags: Option<bool>,
+    /// The adapter name as the driver registers it.
+    pub name: Option<String>,
+}
+
+/// `gpu.count` and the `gpu.N.*` facts of the GPUs of one enumeration, indexed in the order of their entity keys
+/// (their PnP instance ids, stable across boots). An adapter that leaves the list moves the GPUs after it down one
+/// index, as a compute-only adapter that passed the GPU filter before NPU-EXCLUDE does once after the upgrade;
+/// Advice pairs devices by identity, not by index (#85).
+pub fn gpu_facts(facts: &mut Facts, gpus: &[GpuRead]) {
+    let mut sorted: Vec<&GpuRead> = gpus.iter().collect();
+    sorted.sort_by(|a, b| a.entity.as_str().cmp(b.entity.as_str()));
+    facts.put("gpu.count", &sorted.len().to_string());
+    for (i, g) in sorted.iter().enumerate() {
+        gpu_items(facts, i, g.ven_dev, g.vram, g.largest_bar);
+        gpu_class_items(facts, i, g.kind, g.vram, g.hags);
+        gpu_name_item(facts, i, g.name.as_deref());
+    }
+}
+
+/// The GPUs of the D3DKMT inventory (compute-only adapters are not GPUs: NPU-EXCLUDE), or `gpu.error`.
 fn gpus(facts: &mut Facts) {
     let found = match crate::providers::gpu::inventory() {
         Ok(found) => found,
         Err(e) => return facts.put("gpu.error", &e.to_string()),
     };
-    let mut gpus: Vec<_> = found.gpus.iter().collect();
-    gpus.sort_by(|a, b| a.entity.as_str().cmp(b.entity.as_str()));
-    facts.put("gpu.count", &gpus.len().to_string());
-    for (i, g) in gpus.iter().enumerate() {
-        let instance = g
-            .adapter
-            .pnp_key(0)
-            .ok()
-            .map(|key| perfy_win::d3dkmt::instance_id_from_key(&key).to_owned());
-        let ven_dev = instance.as_deref().and_then(pci::parse_ven_dev);
-        let vram = g.adapter.segment_sizes().ok().map(|s| s.dedicated_video);
-        let largest_bar = instance
-            .as_deref()
-            .and_then(|id| pci::locate(id).ok())
-            .and_then(|node| pci::memory_ranges(node).ok())
-            .and_then(|ranges| ranges.iter().map(|r| r.len).max());
-        gpu_items(facts, i, ven_dev, vram, largest_bar);
-        let hags = g
-            .adapter
-            .wddm_2_7_caps()
-            .ok()
-            .map(|c| c & HAGS_ENABLED != 0);
-        // One kind for the advisor and the classifier: hybrid flags, else the non-local budget (M2b.25).
-        let kind = platform::gpu_kind(
-            g.adapter.adapter_type().ok(),
-            g.adapter.segment_group_sizes(0).ok().map(|s| s.non_local),
-        );
-        gpu_class_items(facts, i, Some(kind), vram, hags);
-        gpu_name_item(facts, i, g.adapter.adapter_name().ok().as_deref());
-    }
+    let reads: Vec<GpuRead> = found
+        .gpus
+        .iter()
+        .map(|g| {
+            let instance = g
+                .adapter
+                .pnp_key(0)
+                .ok()
+                .map(|key| perfy_win::d3dkmt::instance_id_from_key(&key).to_owned());
+            GpuRead {
+                entity: g.entity.clone(),
+                ven_dev: instance.as_deref().and_then(pci::parse_ven_dev),
+                vram: g.adapter.segment_sizes().ok().map(|s| s.dedicated_video),
+                largest_bar: instance
+                    .as_deref()
+                    .and_then(|id| pci::locate(id).ok())
+                    .and_then(|node| pci::memory_ranges(node).ok())
+                    .and_then(|ranges| ranges.iter().map(|r| r.len).max()),
+                // One kind for the advisor and the classifier: hybrid flags, else the non-local budget (M2b.25).
+                kind: Some(platform::gpu_kind(
+                    g.adapter.adapter_type().ok(),
+                    g.adapter.segment_group_sizes(0).ok().map(|s| s.non_local),
+                )),
+                hags: g
+                    .adapter
+                    .wddm_2_7_caps()
+                    .ok()
+                    .map(|c| c & HAGS_ENABLED != 0),
+                name: g.adapter.adapter_name().ok(),
+            }
+        })
+        .collect();
+    gpu_facts(facts, &reads);
 }
 
 /// The name of GPU `index` as its driver registers it (UIR-23), escaped (`sanitize::text`) and cut to 256 bytes;
@@ -458,11 +495,46 @@ fn pagefile(facts: &mut Facts) {
 /// file makes the open wait until that process acknowledges the break, which a user's process may never do; the
 /// inventory thread, which a service stop joins, must not wait with it).
 pub const FILE_WAIT: Duration = Duration::from_secs(5);
-/// Most file reads left waiting at once (each on a thread of its own); further reads are skipped meanwhile.
-pub const MAX_WAITING_READS: usize = 2;
+/// Most file reads of one source left waiting at once (each on a thread of its own); further reads of that source
+/// are skipped meanwhile.
+pub const MAX_WAITING_READS: usize = 1;
 
-/// File reads started on a worker and not ended yet.
-static WAITING_READS: AtomicUsize = AtomicUsize::new(0);
+/// The places of one kind of bounded read ([`wait_for`]): how many reads of the kind were started on a worker and
+/// have not ended, and how many may wait at once. A read that never returns keeps its place until the process ends,
+/// so each source of reads has places of its own: the `.wslconfig` read ([`WSLCONFIG_READS`]), the driver image
+/// reads ([`DRIVER_IMAGE_READS`]), the OEM tool reads ([`OEM_TOOL_READS`]) and the battery reads
+/// (`battery::BATTERY_READS`). A stuck battery driver, or a user's oplock on `.wslconfig` that is never
+/// acknowledged, then holds the places of its own source only (N4-W2C-02, W2CR-F01, BC-2701).
+#[derive(Debug)]
+pub struct Places {
+    waiting: AtomicUsize,
+    max: usize,
+}
+
+impl Places {
+    /// At most `max` reads of the kind waiting at once.
+    pub const fn new(max: usize) -> Places {
+        Places {
+            waiting: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// Reads of the kind started on a worker and not ended yet.
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+}
+
+/// The places of the `.wslconfig` read, in the interactive user's profile ([`wslconfig_value`]).
+pub static WSLCONFIG_READS: Places = Places::new(MAX_WAITING_READS);
+/// Places of the driver image reads: two, one for each thread that reads the X3D driver's version (the inventory
+/// snapshot and the Advice refresh, `refresh_volatile`), so that a refresh during a snapshot still reads it (W2S-F02).
+pub const MAX_WAITING_DRIVER_IMAGE_READS: usize = 2;
+/// The places of the driver image reads (`platform`: the X3D driver's file version).
+pub static DRIVER_IMAGE_READS: Places = Places::new(MAX_WAITING_DRIVER_IMAGE_READS);
+/// The places of the OEM tool image reads (`oemtool::probe_file`).
+pub static OEM_TOOL_READS: Places = Places::new(MAX_WAITING_READS);
 
 /// One file read of a snapshot.
 #[derive(Debug, PartialEq, Eq)]
@@ -475,42 +547,157 @@ pub enum FileRead {
     TooLarge,
     /// A folder.
     NotAFile,
-    /// A reparse point, a second link, another final path, or an open or read error.
+    /// Something is at the path but was not read: a reparse point, a second link, another final path, an open
+    /// refused as access denied or as a sharing or lock violation, or an error after the open.
     Refused(String),
-    /// Not done within the wait, or too many earlier reads still waiting ([`MAX_WAITING_READS`]).
+    /// Nothing is known of the file: the read did not run, did not end, or the open failed without showing that a
+    /// file is there (BC-2840).
+    NotRead(NotRead),
+}
+
+/// Why a file read tells nothing of the file (BC-2840): neither that a file is there nor that none is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotRead {
+    /// Not done within the wait (the read is left to end on its own).
     TimedOut,
+    /// Every place of the source is held by an earlier read still waiting ([`MAX_WAITING_READS`]): it did not run.
+    Busy,
+    /// No worker thread could run it, or it ended without a result (it panicked).
+    Thread(String),
+    /// Not a plain absolute drive path: never opened.
+    InvalidPath(&'static str),
+    /// The open failed with an error other than not found, access denied, or a sharing or lock violation (a drive
+    /// that is not ready, for example).
+    Open(String),
+}
+
+impl NotRead {
+    /// The reason in words, for an `<source>.error` fact.
+    pub fn text(&self) -> String {
+        match self {
+            NotRead::TimedOut => format!("not read within {} s", FILE_WAIT.as_secs()),
+            NotRead::Busy => "an earlier read of the same kind is still waiting".to_owned(),
+            NotRead::Thread(e) => format!("read thread: {e}"),
+            NotRead::InvalidPath(why) => format!("invalid path: {why}"),
+            NotRead::Open(e) => format!("open: {e}"),
+        }
+    }
+}
+
+impl From<Waited> for NotRead {
+    fn from(w: Waited) -> NotRead {
+        match w {
+            Waited::TimedOut => NotRead::TimedOut,
+            Waited::Busy => NotRead::Busy,
+            Waited::Thread(e) => NotRead::Thread(e),
+        }
+    }
+}
+
+/// The `CreateFileW` errors that show a file is at the path: `ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION` and
+/// `ERROR_LOCK_VIOLATION`.
+const OPEN_ERRORS_OF_A_FILE_THERE: [u32; 3] = [5, 32, 33];
+
+/// The read of a file whose `std::fs` open failed with `e`: `Absent` when not found, `Refused` when the error shows
+/// a file there, `NotRead` otherwise (BC-2840).
+pub fn open_failure(e: &std::io::Error) -> FileRead {
+    match e.raw_os_error().and_then(|c| u32::try_from(c).ok()) {
+        Some(2 | 3) => FileRead::Absent,
+        Some(c) if OPEN_ERRORS_OF_A_FILE_THERE.contains(&c) => FileRead::Refused(e.to_string()),
+        _ => FileRead::NotRead(NotRead::Open(e.to_string())),
+    }
 }
 
 /// Runs `read` on a worker thread and waits at most `wait` for it; a read still blocked then is left to end on its
-/// own (its thread holds only the file handle it waits for).
+/// own (its thread holds only the file handle it waits for). The read takes a place of its source's `places`.
 pub fn read_with_wait(
+    places: &'static Places,
     wait: Duration,
     read: impl FnOnce() -> FileRead + Send + 'static,
 ) -> FileRead {
-    if WAITING_READS.fetch_add(1, Ordering::SeqCst) >= MAX_WAITING_READS {
-        WAITING_READS.fetch_sub(1, Ordering::SeqCst);
-        return FileRead::TimedOut;
+    // A read that did not run or did not end tells nothing of the file (BC-2840).
+    wait_for(places, wait, read).unwrap_or_else(|w| FileRead::NotRead(w.into()))
+}
+
+/// Why [`wait_for`] gave no result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Waited {
+    /// The read did not end within the wait (its thread is left to end on its own).
+    TimedOut,
+    /// Every place of this kind of read is held by an earlier read still waiting: this one did not run.
+    Busy,
+    /// No worker thread could run it, or it ended without a result (it panicked).
+    Thread(String),
+}
+
+/// One read counted in its [`Places`]: the count comes down when the guard drops, when the read returns and before
+/// its result is sent (BC-2841), on a panic of the read (BC-2700), or with the worker's closure when the thread
+/// cannot be started.
+struct Waiting(&'static Places);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// Runs `read` on a worker thread and waits at most `wait` for its result. A read still blocked then is left to end
+/// on its own: its thread holds only what the read holds (a file or battery handle). At most `places`' limit of
+/// reads of one kind wait at once; further reads of that kind are skipped meanwhile (`Busy`), and the other kinds
+/// keep their own places (BC-2701).
+pub fn wait_for<T: Send + 'static>(
+    places: &'static Places,
+    wait: Duration,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Waited> {
+    wait_for_then(places, wait, read, || {})
+}
+
+/// [`wait_for`] with `after` run on the worker once it has delivered the result (tests: a worker thread that is
+/// slow to end, as under load).
+pub(crate) fn wait_for_then<T: Send + 'static>(
+    places: &'static Places,
+    wait: Duration,
+    read: impl FnOnce() -> T + Send + 'static,
+    after: impl FnOnce() + Send + 'static,
+) -> Result<T, Waited> {
+    if places.waiting.fetch_add(1, Ordering::SeqCst) >= places.max {
+        places.waiting.fetch_sub(1, Ordering::SeqCst);
+        return Err(Waited::Busy);
+    }
+    let waiting = Waiting(places);
     let (tx, rx) = mpsc::sync_channel(1);
     let spawned = std::thread::Builder::new()
         .name("perfy-inventory-read".to_owned())
         .spawn(move || {
-            let _ = tx.send(read());
-            WAITING_READS.fetch_sub(1, Ordering::SeqCst);
+            // A panic in `read` unwinds through `waiting` and frees the place (BC-2700); otherwise the place is
+            // freed before the result is sent, so that a read made once this one has its result finds the place
+            // free even while this thread has not ended (BC-2841).
+            let result = read();
+            drop(waiting);
+            let _ = tx.send(result);
+            after();
         });
     if let Err(e) = spawned {
-        WAITING_READS.fetch_sub(1, Ordering::SeqCst);
-        return FileRead::Refused(format!("read thread: {e}"));
+        return Err(Waited::Thread(e.to_string()));
     }
-    rx.recv_timeout(wait).unwrap_or(FileRead::TimedOut)
+    rx.recv_timeout(wait).map_err(|e| match e {
+        RecvTimeoutError::Timeout => Waited::TimedOut,
+        RecvTimeoutError::Disconnected => {
+            Waited::Thread("the read ended without a result".to_owned())
+        }
+    })
 }
 
 /// Reads the file `path` (a plain local drive path) through `fsobj::open_file`, without following a reparse point
-/// and refusing a second link or another final path, within [`FILE_WAIT`]; more than `max` bytes is `TooLarge`.
-pub fn read_file_no_follow(path: &str, max: usize) -> FileRead {
+/// and refusing a second link or another final path, within [`FILE_WAIT`] and in a place of `places` (the read's
+/// source); more than `max` bytes is `TooLarge`.
+pub fn read_file_no_follow(places: &'static Places, path: &str, max: usize) -> FileRead {
     let path = path.to_owned();
-    read_with_wait(FILE_WAIT, move || {
-        match perfy_win::fsobj::open_file(&path) {
+    read_with_wait(
+        places,
+        FILE_WAIT,
+        move || match perfy_win::fsobj::open_file(&path) {
             Ok(None) => FileRead::Absent,
             Ok(Some(mut file)) => match file.read_limited(max) {
                 Ok(Some(bytes)) => FileRead::Bytes(bytes),
@@ -518,17 +705,28 @@ pub fn read_file_no_follow(path: &str, max: usize) -> FileRead {
                 Err(e) => FileRead::Refused(e.to_string()),
             },
             Err(perfy_win::vendor::Refusal::NotAFile) => FileRead::NotAFile,
+            Err(perfy_win::vendor::Refusal::InvalidPath(why)) => {
+                FileRead::NotRead(NotRead::InvalidPath(why))
+            }
+            Err(perfy_win::vendor::Refusal::Os(e))
+                if e.api() == "CreateFileW"
+                    && !e
+                        .code()
+                        .is_some_and(|(_, c)| OPEN_ERRORS_OF_A_FILE_THERE.contains(&c)) =>
+            {
+                FileRead::NotRead(NotRead::Open(e.to_string()))
+            }
             Err(e) => FileRead::Refused(e.to_string()),
-        }
-    })
+        },
+    )
 }
 
 // --- .wslconfig -------------------------------------------------------------------------------------------
 
 /// The `.wslconfig` fact for a user profile folder (`None`: no profile, or a service profile under the
-/// Windows folder, which has no WSL configuration): `sha256:<hex>`, `absent`, `too large` or `unreadable`;
-/// a profile on a network share or drive (roaming or redirected profiles) is never opened (BC-74) and gives
-/// `network path: not checked`.
+/// Windows folder, which has no WSL configuration): `sha256:<hex>`, `absent`, `too large`, `unreadable` (something
+/// is there but was not read) or `not checked` (the read did not happen, BC-2840); a profile on a network share or
+/// drive (roaming or redirected profiles) is never opened (BC-74) and gives `network path: not checked`.
 pub fn wslconfig_value(profile: Option<&str>) -> String {
     wslconfig_value_with(profile, netpath::check)
 }
@@ -550,14 +748,16 @@ pub fn wslconfig_value_with(
     let path = std::path::Path::new(profile).join(".wslconfig");
     // The user owns the file: no reparse point or second link is followed, and an oplock cannot hold the
     // snapshot (R14-F01).
-    match read_file_no_follow(&path.to_string_lossy(), MAX_WSLCONFIG) {
+    match read_file_no_follow(&WSLCONFIG_READS, &path.to_string_lossy(), MAX_WSLCONFIG) {
         FileRead::Absent => "absent".to_owned(),
         FileRead::TooLarge => "too large".to_owned(),
         FileRead::Bytes(bytes) => format!(
             "sha256:{}",
             sha256::hex(&sha256::sha256(&bytes)).to_ascii_lowercase()
         ),
-        FileRead::NotAFile | FileRead::Refused(_) | FileRead::TimedOut => "unreadable".to_owned(),
+        FileRead::NotAFile | FileRead::Refused(_) => "unreadable".to_owned(),
+        // BC-2840: a read that did not happen does not say that a file is there.
+        FileRead::NotRead(_) => "not checked".to_owned(),
     }
 }
 
@@ -924,11 +1124,14 @@ pub fn snapshot(taken_at: Timestamp) -> Snapshot {
     );
     path_hygiene(&mut facts);
     platform::smbios(&mut facts);
+    platform::os_version(&mut facts);
     oemtool::oem_tools(&mut facts);
     platform::microcode(&mut facts);
     platform::cpu_topology(&mut facts);
     platform::emi(&mut facts);
     platform::power_plan(&mut facts);
+    battery::batteries(&mut facts);
+    battery::power_capabilities(&mut facts);
     platform::x3d(&mut facts);
     platform::vbs(&mut facts);
     platform::agent_facts(&mut facts);

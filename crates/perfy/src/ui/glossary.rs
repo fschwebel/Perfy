@@ -15,6 +15,7 @@ use perfy_analyze::score::ResourceKind;
 use perfy_analyze::workload::Workload;
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::{EventKind, ItemConfidence, ItemCost, ItemSeverity, ItemState};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Every resource kind, in code order.
 pub const RESOURCES: [ResourceKind; 9] = [
@@ -304,12 +305,26 @@ fn second(t: Timestamp) -> i64 {
 }
 
 /// The rows of an event list, newest second first (the input order within a second): the change events of one second are grouped by subject; annotations,
-/// runs and change texts of another shape keep a row each. `text`s are escaped.
+/// runs and change texts of another shape keep a row each. `text`s are escaped. A device whose identity field changed
+/// in the second is named by identity and paired across indexes ([`identity_rows`], 85b).
 pub fn event_rows<'a>(
     events: impl IntoIterator<Item = (Timestamp, EventKind, &'a str)>,
 ) -> Vec<EventRow> {
+    let events: Vec<(Timestamp, EventKind, &str)> = events.into_iter().collect();
+    let (consumed, identity) = identity_rows(&events);
+    let mut by_position: BTreeMap<usize, Vec<EventRow>> = BTreeMap::new();
+    for (pos, row) in identity {
+        by_position.entry(pos).or_default().push(row);
+    }
     let mut rows: Vec<(EventRow, String, bool, Vec<Part>)> = Vec::new();
-    for (at, kind, text) in events {
+    for (pos, (at, kind, text)) in events.iter().copied().enumerate() {
+        // The identity rows stand where their first event stood; the events they replace have no row of their own.
+        for row in by_position.remove(&pos).unwrap_or_default() {
+            rows.push((row, String::new(), false, Vec::new()));
+        }
+        if consumed.contains(&pos) {
+            continue;
+        }
         let change = if kind == EventKind::Change {
             parse_change(text)
         } else {
@@ -372,6 +387,237 @@ pub fn event_rows<'a>(
         .collect();
     out.sort_by_key(|r| std::cmp::Reverse(second(r.at)));
     out
+}
+
+/// The field that names a device of an instance family whose index follows the list position (85b, BC-04): the
+/// GPU's PCI device id, a disk's model, a display's monitor id, a memory module's slot locator, a PATH entry's
+/// folder. A GPU's name is no identity: a driver install or update renames the adapter at its PCI id (N4-UI-01), so
+/// a second without a device event keeps its rows per index. Memory slots are positional by design, and a network
+/// adapter's identity is an interface GUID that is no name: their rows stay per index.
+fn identity_field(prefix: &str) -> Option<&'static str> {
+    match prefix {
+        "gpu" => Some("device"),
+        "disk" => Some("model"),
+        "display" => Some("monitor"),
+        "memory" => Some("locator"),
+        "path" => Some("dir"),
+        _ => None,
+    }
+}
+
+/// One change event of an instance family, parsed.
+struct InstanceEvent<'a> {
+    /// Its position in the input.
+    pos: usize,
+    at: Timestamp,
+    key: &'a str,
+    n: u32,
+    field: &'a str,
+    old: Option<&'a str>,
+    new: Option<&'a str>,
+}
+
+/// The rows of the devices whose identity field changed within one second (85b, BC-04: the inventory numbers the
+/// devices of a kind by list position, so a device removed or added shifts the others): the old and new identities
+/// are paired by value in index order; one without a partner is "<Family> <id> removed: <old values>" or "added:
+/// <new values>"; a pair at two indexes is a move, with a row only for a field whose old value (at the old index) and
+/// new value (at the new index) are both in the events and differ. An old and a new identity without a partner at one
+/// index are a change of that index, not a removal and an addition (N4-UI-01: a disk model or a slot label that a
+/// driver or BIOS update rewrites), and keep that index's rows per index. Returns the positions of the events these
+/// rows replace and the rows with the position of their first event. Indexes whose identity field has no event keep
+/// their rows per index; so does everything when an identity value is missing (the wire's cap of events).
+fn identity_rows(
+    events: &[(Timestamp, EventKind, &str)],
+) -> (BTreeSet<usize>, Vec<(usize, EventRow)>) {
+    let mut groups: BTreeMap<(i64, &'static str), (&'static str, Vec<InstanceEvent<'_>>)> =
+        BTreeMap::new();
+    for (pos, (at, kind, text)) in events.iter().enumerate() {
+        if *kind != EventKind::Change {
+            continue;
+        }
+        let Some((key, old, new)) = parse_change(text) else {
+            continue;
+        };
+        let Some((prefix, label, n, field)) = crate::ui::pages::sensors::key_instance(key) else {
+            continue;
+        };
+        if identity_field(prefix).is_none() {
+            continue;
+        }
+        groups
+            .entry((second(*at), prefix))
+            .or_insert_with(|| (label, Vec::new()))
+            .1
+            .push(InstanceEvent {
+                pos,
+                at: *at,
+                key,
+                n,
+                field,
+                old,
+                new,
+            });
+    }
+    let mut consumed = BTreeSet::new();
+    let mut rows = Vec::new();
+    for ((_, prefix), (label, group)) in &groups {
+        let Some(id) = identity_field(prefix)
+            .filter(|f| group.iter().any(|e| e.field == *f && e.old != e.new))
+        else {
+            continue;
+        };
+        let changed: Vec<&InstanceEvent<'_>> = group
+            .iter()
+            .filter(|e| e.field == id && e.old != e.new)
+            .collect();
+        let mut handled: BTreeSet<u32> = changed.iter().map(|e| e.n).collect();
+        let old_id: BTreeMap<u32, &str> = changed
+            .iter()
+            .filter_map(|e| Some((e.n, e.old.filter(|v| !v.trim().is_empty())?)))
+            .collect();
+        let new_id: BTreeMap<u32, &str> = changed
+            .iter()
+            .filter_map(|e| Some((e.n, e.new.filter(|v| !v.trim().is_empty())?)))
+            .collect();
+        let value = |n: u32, field: &str, old: bool| {
+            group
+                .iter()
+                .find(|e| e.n == n && e.field == field)
+                .and_then(|e| if old { e.old } else { e.new })
+        };
+        let mut used: BTreeSet<u32> = BTreeSet::new();
+        let mut pairs: Vec<(u32, u32, &str)> = Vec::new();
+        let mut removed: Vec<(u32, &str)> = Vec::new();
+        for (&n, &v) in &old_id {
+            match new_id.iter().find(|(m, w)| !used.contains(*m) && **w == v) {
+                Some((&m, _)) => {
+                    used.insert(m);
+                    pairs.push((n, m, v));
+                }
+                None => removed.push((n, v)),
+            }
+        }
+        let mut added: Vec<(u32, &str)> = new_id
+            .iter()
+            .filter(|(m, _)| !used.contains(*m))
+            .map(|(m, v)| (*m, *v))
+            .collect();
+        // N4-UI-01: an identity that changed at one index without a partner on either side, both values read, is a
+        // change of that index (a disk model or a slot label rewritten in place), not a device removed and another
+        // added: the index's events keep their rows per index.
+        let in_place: BTreeSet<u32> = removed
+            .iter()
+            .filter(|(n, _)| added.iter().any(|(m, _)| m == n))
+            .map(|(n, _)| *n)
+            .collect();
+        removed.retain(|(n, _)| !in_place.contains(n));
+        added.retain(|(m, _)| !in_place.contains(m));
+        handled.retain(|n| !in_place.contains(n));
+        let of_handled: Vec<&InstanceEvent<'_>> =
+            group.iter().filter(|e| handled.contains(&e.n)).collect();
+        let Some(first) = of_handled.iter().map(|e| e.pos).min() else {
+            continue;
+        };
+        let at = of_handled
+            .first()
+            .map_or(Timestamp::from_micros(0), |e| e.at);
+        // The other fields of instance `n`, old or new, in their row order.
+        let values = |n: u32, old: bool| -> (Vec<String>, Vec<String>) {
+            let mut fields: Vec<(usize, &InstanceEvent<'_>)> = group
+                .iter()
+                .filter(|e| e.n == n && e.field != id)
+                .map(|e| (crate::ui::pages::sensors::key_subject(e.key).2, e))
+                .collect();
+            fields.sort_by_key(|(rank, _)| *rank);
+            let shown = fields
+                .iter()
+                .filter_map(|(_, e)| if old { e.old } else { e.new })
+                .map(inventory_value)
+                .collect();
+            // The identity key first: a row's weight (`meaningful_change`) reads its keys.
+            let keys = changed
+                .iter()
+                .copied()
+                .filter(|e| e.n == n)
+                .take(1)
+                .chain(fields.iter().map(|(_, e)| *e))
+                .map(|e| e.key.to_owned())
+                .collect();
+            (shown, keys)
+        };
+        let mut group_rows: Vec<EventRow> = Vec::new();
+        let device = |v: &str| format!("{label} {}", inventory_value(v));
+        for (n, v) in &removed {
+            let (shown, keys) = values(*n, true);
+            let summary = format!("{} removed", device(v));
+            group_rows.push(EventRow {
+                at,
+                kind: EventKind::Change,
+                text: if shown.is_empty() {
+                    summary.clone()
+                } else {
+                    format!("{summary}: {}", shown.join(", "))
+                },
+                summary,
+                keys,
+                facts: Vec::new(),
+            });
+        }
+        for (m, v) in &added {
+            let (shown, keys) = values(*m, false);
+            let summary = format!("{} added", device(v));
+            group_rows.push(EventRow {
+                at,
+                kind: EventKind::Change,
+                text: if shown.is_empty() {
+                    summary.clone()
+                } else {
+                    format!("{summary}: {}", shown.join(", "))
+                },
+                summary,
+                keys,
+                facts: Vec::new(),
+            });
+        }
+        for (n, m, v) in &pairs {
+            let mut parts: Vec<Part> = Vec::new();
+            for e in group.iter().filter(|e| e.n == *m && e.field != id) {
+                let (Some(old), Some(new)) = (value(*n, e.field, true), e.new) else {
+                    continue;
+                };
+                if old == new {
+                    continue;
+                }
+                let (_, field, rank, _) = crate::ui::pages::sensors::key_subject(e.key);
+                let (name, noun) = crate::ui::pages::sensors::key_fact_name(e.key);
+                parts.push(Part {
+                    key: e.key.to_owned(),
+                    field,
+                    name,
+                    noun,
+                    rank,
+                    old: Some(inventory_value(old)),
+                    new: Some(inventory_value(new)),
+                });
+            }
+            if parts.is_empty() {
+                continue;
+            }
+            parts.sort_by_key(|p| p.rank);
+            let (text, summary, facts) = change_row(&device(v), true, &parts);
+            group_rows.push(EventRow {
+                at,
+                kind: EventKind::Change,
+                text,
+                summary,
+                keys: parts.iter().map(|p| p.key.clone()).collect(),
+                facts,
+            });
+        }
+        consumed.extend(of_handled.iter().map(|e| e.pos));
+        rows.extend(group_rows.into_iter().map(|r| (first, r)));
+    }
+    (consumed, rows)
 }
 
 /// The text, the summary and the facts of a change row.
@@ -639,6 +885,11 @@ pub const STATES: [State; 4] = [
     State::Capped,
 ];
 
+/// The hover text of the top bar's "Times in UTC+01:00" (LE-29, the user's decision U27 C): the label names the
+/// offset of today, and each time on the pages uses the offset of its own date.
+pub const TIMES_IN_HOVER: &str = "Times are local. Each time uses the UTC offset of its own date: a time from \
+                                  before or after a daylight-saving change uses that date's offset, not today's.";
+
 /// The one mention of the UTC offset in the top bar (UIR-42, UIR-D17): "Times in UTC+02:00" at `now`. The History
 /// and Timeline range lines carry the offset too; no other time on a page repeats it.
 pub fn times_in(
@@ -663,12 +914,13 @@ pub fn resource(kind: ResourceKind) -> &'static str {
     }
 }
 
-/// The display name of a label state ("Capped" for `CAPPED`).
+/// The display name of a label state ("Capped" for `CAPPED`). LE-22 (the user's decision U27 A): `UNCONSTRAINED`
+/// is "Not limited" everywhere, as the top bar, Now and Bottlenecks already wrote it (DEC-128).
 pub fn state(state: State) -> &'static str {
     match state {
         State::Idle => "Idle",
         State::Limited => "Limited",
-        State::Unconstrained => "Unconstrained",
+        State::Unconstrained => "Not limited",
         State::Capped => "Capped",
     }
 }
@@ -699,6 +951,7 @@ pub fn workload(workload: Workload) -> &'static str {
         Workload::Vm => "Virtual machine",
         Workload::Media => "Media",
         Workload::Other => "General use",
+        Workload::Render => "Rendering",
     }
 }
 
@@ -774,11 +1027,13 @@ const FIELD_GAP: &str = "   ";
 pub const LIMITED_BY_HOVER: &str =
     "The component that set the pace of this second. See Bottlenecks for its history.";
 
-/// One field of the live limiter line: an optional field name ("Workload", "Limited by") and its value.
+/// One field of the live limiter line: an optional field name ("Workload", "Limited by") and its value; an
+/// `optional` field (the confidence) is left out where the line does not fit its room (LV-04).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LimiterField {
     pub name: Option<&'static str>,
     pub value: String,
+    pub optional: bool,
 }
 
 /// The fields of the live limiter line (DEC-128): the workload (its plain name, "none" while idle or unknown), what
@@ -795,33 +1050,26 @@ pub fn limiter_fields(
         Some(w) if !idle => workload(w).to_owned(),
         _ => "none".to_owned(),
     };
-    let mut fields = vec![LimiterField {
-        name: Some("Workload"),
-        value: workload,
-    }];
+    let field = |name: Option<&'static str>, value: String| LimiterField {
+        name,
+        value,
+        optional: false,
+    };
+    let mut fields = vec![field(Some("Workload"), workload)];
     match (label.state, &label.dominant) {
         (State::Limited, Some((kind, entity))) => {
             let device = devices.entity_short(entity.as_str(), *kind);
-            fields.push(LimiterField {
-                name: Some("Limited by"),
-                value: match device {
+            fields.push(field(
+                Some("Limited by"),
+                match device {
                     Some(d) => d,
                     None => resource(*kind).to_owned(),
                 },
-            });
+            ));
         }
-        (State::Limited, None) => fields.push(LimiterField {
-            name: Some("Limited by"),
-            value: "unknown".to_owned(),
-        }),
-        (State::Idle, _) => fields.push(LimiterField {
-            name: None,
-            value: "Not limited (idle)".to_owned(),
-        }),
-        (State::Unconstrained, _) => fields.push(LimiterField {
-            name: None,
-            value: "Not limited".to_owned(),
-        }),
+        (State::Limited, None) => fields.push(field(Some("Limited by"), "unknown".to_owned())),
+        (State::Idle, _) => fields.push(field(None, "Not limited (idle)".to_owned())),
+        (State::Unconstrained, _) => fields.push(field(None, "Not limited".to_owned())),
         (State::Capped, _) => {
             let by = match label.reason {
                 Some(LabelReason::CappedVsync) => Some("vsync"),
@@ -835,19 +1083,20 @@ pub fn limiter_fields(
                     crate::ui::format::with_unit(&format!("{}", f.round()), "fps")
                 )
             });
-            fields.push(LimiterField {
-                name: None,
-                value: match by {
+            fields.push(field(
+                None,
+                match by {
                     Some(by) => format!("Capped by {by}{}", rate.unwrap_or_default()),
                     None => format!("Capped{}", rate.unwrap_or_default()),
                 },
-            });
+            ));
         }
     }
     if !idle && let Some(c) = label.confidence {
         fields.push(LimiterField {
             name: None,
             value: format!("{} confidence", confidence(c)),
+            optional: true,
         });
     }
     fields
@@ -984,11 +1233,33 @@ mod tests {
                 "VR",
                 "Gaming",
                 "Compiling",
+                "Rendering",
                 "Local AI",
                 "Virtual machine",
                 "Media",
                 "General use"
             ]
+        );
+    }
+
+    /// LE-22 (U27 A): one name for the unconstrained state, "Not limited", in the state shares of Advice, the
+    /// reports and Compare as on the top bar and Bottlenecks (Advice read "Unconstrained 6.1 %").
+    #[test]
+    fn the_unconstrained_state_is_not_limited_everywhere() {
+        assert_eq!(state(State::Unconstrained), "Not limited");
+        assert_eq!(share_name("UNCONSTRAINED").0, "Not limited");
+        let label = LiveLabel {
+            state: State::Unconstrained,
+            dominant: None,
+            workload: None,
+            confidence: None,
+            reason: None,
+            age_us: 0,
+        };
+        assert!(
+            label_line_with(&label, &DeviceNames::default(), None).contains("Not limited"),
+            "{}",
+            label_line_with(&label, &DeviceNames::default(), None)
         );
     }
 
@@ -1222,7 +1493,9 @@ mod tests {
     }
 
     /// LUI-09, LUI-46: the changes of one second are grouped by device or component, a device whose fields all
-    /// appear is "added", and the rows come newest first.
+    /// appear is "added", and the rows come newest first. 85b (BC-04): a disk added before another shifts its index;
+    /// the rows name the new disk by its model ("added") and the moved one has no row (nothing of it changed), where
+    /// they read "Disk 2: model WD_BLACK SN850X 4000GB -> WDC WD80EAZZ-00BKLB0; class nvme -> hdd" and "Disk 3 added".
     #[test]
     fn change_events_of_one_second_are_grouped_by_subject_newest_first() {
         let c = EventKind::Change;
@@ -1254,15 +1527,194 @@ mod tests {
             texts,
             [
                 "OS: Game Mode on -> not recorded; BitLocker C: on -> not recorded",
-                "Disk 2: model WD_BLACK SN850X 4000GB -> WDC WD80EAZZ-00BKLB0; class nvme -> hdd",
-                "Disk 3 added: WD_BLACK SN850X 4000GB, nvme",
+                "Disk WDC WD80EAZZ-00BKLB0 added: hdd",
                 "Storage: Disks 2 -> 3",
                 "build: wall 1.0 s, CPU 1.0 s, exit code 0",
             ]
         );
         assert_eq!(list[0].summary, "Game Mode, BitLocker C:");
-        assert_eq!(list[2].summary, "Disk 3 added");
+        assert_eq!(list[1].summary, "Disk WDC WD80EAZZ-00BKLB0 added");
         assert_eq!(list[0].keys, ["game_mode", "bitlocker.c"]);
+    }
+
+    /// The inventory changes of 2026-10-16T13:31:15Z: the integrated GPU turned off, so the discrete GPU moved from
+    /// index 1 to index 0 (#85).
+    fn igpu_off(t: i64) -> Vec<(i64, EventKind, &'static str)> {
+        let c = EventKind::Change;
+        vec![
+            (t, c, "gpu.0.device: 1002:13C0 -> 1002:7550"),
+            (t, c, "gpu.0.kind: integrated -> discrete"),
+            (
+                t,
+                c,
+                "gpu.0.name: AMD Radeon(TM) Graphics -> AMD Radeon RX 9070",
+            ),
+            (t, c, "gpu.0.resizable_bar: off -> on"),
+            (t, c, "gpu.1.device: 1002:7550 -> (absent)"),
+            (t, c, "gpu.1.kind: discrete -> (absent)"),
+            (t, c, "gpu.1.name: AMD Radeon RX 9070 -> (absent)"),
+            (t, c, "gpu.1.resizable_bar: on -> (absent)"),
+            (t, c, "gpu.count: 2 -> 1"),
+        ]
+    }
+
+    /// 85b (BC-04): a device removed shifts the others' indexes; the rows name devices by identity: the integrated GPU
+    /// is "removed", the discrete GPU that moved from index 1 to 0 has no row (nothing of it changed), and the count
+    /// row stays. Before, the rows read "GPU 1: device 1002:13C0 -> 1002:7550; ..." and "GPU 2 removed".
+    #[test]
+    fn a_device_that_moves_is_named_by_identity_and_only_its_real_changes_are_rows() {
+        let list = rows(&igpu_off(1_000_000_000_000));
+        let texts: Vec<&str> = list.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "GPU 1002:13C0 removed: AMD Radeon(TM) Graphics, integrated, off",
+                "GPU: GPUs 2 -> 1",
+            ]
+        );
+        assert_eq!(list[0].summary, "GPU 1002:13C0 removed");
+        assert!(list[0].keys.contains(&"gpu.0.device".to_owned()));
+        // Moved and changed: the discrete GPU at index 0 now, its Resizable BAR turned off.
+        let c = EventKind::Change;
+        let t = 2_000_000_000_000;
+        let mut events = igpu_off(t);
+        events[3] = (t, c, "gpu.0.resizable_bar: off -> off");
+        let list = rows(&events);
+        let texts: Vec<&str> = list.iter().map(|r| r.text.as_str()).collect();
+        assert!(
+            texts.contains(&"GPU 1002:7550: resizable bar on -> off"),
+            "{texts:?}"
+        );
+        // A field that changes at a stable index keeps its row by index.
+        let list = rows(&[(t, c, "gpu.0.resizable_bar: on -> off")]);
+        assert_eq!(list[0].text, "GPU 1: resizable bar on -> off");
+    }
+
+    /// 85b: two disks of one model are paired in index order; a removed one is named by its model.
+    #[test]
+    fn two_devices_of_one_model_pair_in_index_order() {
+        let c = EventKind::Change;
+        let t = 3_000_000_000_000;
+        let list = rows(&[
+            (t, c, "disk.1.model: Twin HDD -> WD_BLACK SN850X 4000GB"),
+            (t, c, "disk.1.class: hdd -> nvme"),
+            (t, c, "disk.2.model: WD_BLACK SN850X 4000GB -> (absent)"),
+            (t, c, "disk.2.class: nvme -> (absent)"),
+            (t, c, "disk.count: 3 -> 2"),
+        ]);
+        let texts: Vec<&str> = list.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["Disk Twin HDD removed: hdd", "Storage: Disks 3 -> 2"]
+        );
+    }
+
+    /// N4-UI-01 (BC-04): a GPU renamed at an unchanged PCI id (a driver update) is one GPU whose name changed, a row by
+    /// index; since 85b its name was its identity in a second without a `device` event, and the rows read "GPU AMD
+    /// Radeon RX 9070 removed" and "GPU AMD Radeon RX 9070 Gaming added" (review probe P1).
+    #[test]
+    fn a_gpu_renamed_at_its_pci_id_is_one_change_of_its_name() {
+        let list = rows(&[(
+            5_000_000_000_000,
+            EventKind::Change,
+            "gpu.0.name: AMD Radeon RX 9070 -> AMD Radeon RX 9070 Gaming",
+        )]);
+        let texts: Vec<&str> = list.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["GPU 1: name AMD Radeon RX 9070 -> AMD Radeon RX 9070 Gaming"]
+        );
+    }
+
+    /// N4-UI-01 (BC-04): the vendor driver installed over Microsoft Basic Display Adapter renames the adapter at its
+    /// PCI id and gives its kind and memory: one row of that GPU; since 85b the rows read "GPU Microsoft Basic Display
+    /// Adapter removed: integrated, 0 B" and "GPU AMD Radeon RX 9070 added: discrete, 15 GiB" (review probe P1).
+    #[test]
+    fn a_driver_install_at_a_gpu_s_pci_id_is_one_change_of_that_gpu() {
+        let c = EventKind::Change;
+        let t = 5_000_000_000_000;
+        let list = rows(&[
+            (t, c, "gpu.0.kind: integrated -> discrete"),
+            (
+                t,
+                c,
+                "gpu.0.name: Microsoft Basic Display Adapter -> AMD Radeon RX 9070",
+            ),
+            (t, c, "gpu.0.vram: 0 B -> 15 GiB"),
+        ]);
+        let texts: Vec<&str> = list.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "GPU 1: name Microsoft Basic Display Adapter -> AMD Radeon RX 9070; kind integrated -> \
+                 discrete; vram 0 B -> 15 GiB"
+            ]
+        );
+    }
+
+    /// N4-UI-01 (BC-04): an identity rewritten at one index without a partner on either side (a disk's model after a
+    /// driver update, a module's slot label after a BIOS update) is a change of that index, not a device removed and
+    /// another added; a disk that left at another index of the same second is still named removed.
+    #[test]
+    fn an_identity_rewritten_at_one_index_is_a_change_of_that_index() {
+        let c = EventKind::Change;
+        let t = 6_000_000_000_000;
+        let list = rows(&[
+            (
+                t,
+                c,
+                "disk.0.model: Samsung SSD 990 PRO 2TB -> Samsung SSD 990 PRO with Heatsink 2TB",
+            ),
+            (t, c, "disk.1.model: WDC WD80EAZZ-00BKLB0 -> (absent)"),
+            (t, c, "disk.1.class: hdd -> (absent)"),
+            (t, c, "disk.count: 2 -> 1"),
+            (t, c, "memory.1.locator: DIMM_A2 -> A2"),
+        ]);
+        let texts: Vec<&str> = list.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Disk 1: model Samsung SSD 990 PRO 2TB -> Samsung SSD 990 PRO with Heatsink 2TB",
+                "Disk WDC WD80EAZZ-00BKLB0 removed: hdd",
+                "Storage: Disks 2 -> 1",
+                "Memory module 2: locator DIMM_A2 -> A2",
+            ]
+        );
+    }
+
+    /// 85b, AGENTS.md section 15: garbage lines (an identity equal before and after, missing values, an index that is
+    /// not a number, repeated lines) give rows without a panic, and the same rows whatever their order in the second.
+    #[test]
+    fn garbage_change_lines_give_rows_in_any_order() {
+        let c = EventKind::Change;
+        let t = 4_000_000_000_000;
+        let mut lines = vec![
+            (t, c, "gpu.0.device: 1002:7550 -> 1002:7550"),
+            (t, c, "gpu.x.device: a -> b"),
+            (t, c, "gpu.1.device: (absent) -> (absent)"),
+            (t, c, "gpu.2.device: 10DE:2684 -> (absent)"),
+            (t, c, "gpu.2.device: 10DE:2684 -> (absent)"),
+            (t, c, "gpu.3.device: (absent) -> 10DE:2684"),
+            (t, c, "gpu.3.name: (absent) -> NVIDIA GeForce RTX 4090"),
+            (t, c, "disk.0.model: -> X"),
+            (t, c, "display.9.monitor: ABC 1234 -> "),
+        ];
+        let texts = |l: &[(i64, EventKind, &str)]| {
+            let mut t: Vec<String> = rows(l).into_iter().map(|r| r.text).collect();
+            t.sort();
+            t
+        };
+        let forward = texts(&lines);
+        assert!(!forward.is_empty());
+        lines.reverse();
+        assert_eq!(texts(&lines), forward);
+        // The device that moved from index 2 to 3 has no change: no row; nothing names it by index.
+        assert!(
+            !forward
+                .iter()
+                .any(|t| t.starts_with("GPU 3") || t.starts_with("GPU 4")),
+            "{forward:?}"
+        );
     }
 
     /// LUI-10: agent facts, positional instance fields and errors are no anchor; machine changes and counts are.

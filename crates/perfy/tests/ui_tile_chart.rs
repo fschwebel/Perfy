@@ -3,6 +3,8 @@
 //! every text of the tile readable (WCAG 4.5:1, both themes), and the Storage tile follows one drive for the whole
 //! window instead of the busiest drive of the moment. Driven through the real Now page, in both themes.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;

@@ -6,9 +6,10 @@
 //! injected into [`run`], so tests never open the real device; `main` passes `perfy_win::exposure::check` of
 //! `PAWNIO_DEVICE` (one open for read and write, closed at once, no I/O control; a refused open is harmless).
 //! An account that the device's DACL (`D:P(A;;GA;;;SY)(A;;GA;;;BA)`) admits, SYSTEM or a token with the
-//! Administrators group enabled, is not checked (SG5-F08): its open would read "exposed" whatever the device's
-//! rights are, so the line says "not checked" ([`own_account`], [`pawnio_check`]). An account whose token cannot
-//! be read is checked as before, and the line says that it was not classified.
+//! Administrators group enabled (`perfy_win::token::is_privileged`, the rule the window and `perfy-probe` use
+//! too, BC-2401), is not checked (SG5-F08): its open would read "exposed" whatever the device's rights are, so the
+//! line says "not checked" ([`own_account`], [`pawnio_check`]). An account whose token cannot be read is checked
+//! as before, and the line says that it was not classified.
 //!
 //! The report is gathered into a [`Report`] and rendered separately, so the golden test renders a fixture
 //! with its volatile values (file sizes, efficiency) redacted. [`problems`] lists what is wrong: a source
@@ -20,6 +21,7 @@
 
 use crate::format::{self, Table};
 use perfy_collect::provider::{Factory, ProviderError};
+use perfy_collect::providers::gpu::AdapterRow;
 use perfy_model::inventory::Snapshot;
 use perfy_model::sanitize::{self, Redaction};
 use perfy_model::status::ReasonCode;
@@ -194,7 +196,7 @@ pub enum PawnioCheck {
 /// How doctor's own account stands against the PawnIO device's DACL (SG5-F08).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountClass {
-    /// SYSTEM or the Administrators group enabled: the DACL admits it ([`is_privileged`]).
+    /// SYSTEM or the Administrators group enabled: the DACL admits it (`perfy_win::token::is_privileged`).
     Privileged,
     /// Any other token: the DACL refuses it, so an open that succeeds shows an exposed device.
     NotPrivileged,
@@ -202,22 +204,15 @@ pub enum AccountClass {
     Unclassified(String),
 }
 
-/// SG5-F08 (N3-SG5R-01): whether the PawnIO device's DACL, `D:P(A;;GA;;;SY)(A;;GA;;;BA)`, admits a token: its user
-/// is SYSTEM (S-1-5-18) or its Administrators group (S-1-5-32-544) is enabled. A filtered administrator token
-/// holds the group for deny only, and `TokenElevation` alone does not count: an elevated token without the group
-/// is refused by the device, so its open still answers the question.
-pub fn is_privileged(user: &str, groups: &[(String, u32)]) -> bool {
-    const SE_GROUP_ENABLED: u32 = 0x4;
-    user == "S-1-5-18"
-        || groups
-            .iter()
-            .any(|(sid, attributes)| sid == "S-1-5-32-544" && attributes & SE_GROUP_ENABLED != 0)
-}
-
-/// The class of a token read as its user SID and groups, or of a read that failed with an error.
+/// The class of a token read as its user SID and groups, or of a read that failed with an error. The rule is
+/// `perfy_win::token::is_privileged` (SG5-F08, N3-SG5R-01, BC-2401: user SYSTEM, or the Administrators group
+/// enabled, as the device's DACL `D:P(A;;GA;;;SY)(A;;GA;;;BA)` decides; `TokenElevation` alone does not count);
+/// doctor's own policy is that a token that cannot be read is not privileged, so the device is opened.
 pub fn classify(token: Result<(String, Vec<(String, u32)>), String>) -> AccountClass {
     match token {
-        Ok((user, groups)) if is_privileged(&user, &groups) => AccountClass::Privileged,
+        Ok((user, groups)) if perfy_win::token::is_privileged(&user, &groups) => {
+            AccountClass::Privileged
+        }
         Ok(_) => AccountClass::NotPrivileged,
         Err(e) => AccountClass::Unclassified(e),
     }
@@ -261,6 +256,9 @@ pub struct Report {
     /// keeps failing (`datadir::legacy_store_pending`).
     pub legacy_store_pending: bool,
     pub inventory: Option<(u64, Snapshot)>,
+    /// The D3DKMT adapters read now (`perfy_collect::providers::gpu::adapter_rows`, ADAPTER-DOCTOR), or why the
+    /// enumeration failed; `None` when not read (fixtures).
+    pub adapters: Option<Result<Vec<AdapterRow>, String>>,
     pub self_cost: Option<SelfCostFacts>,
     /// Gaps of the 1 s timeline in the window, with their cause, and how many there were.
     pub gaps: (Vec<(Gap, GapCause)>, usize),
@@ -360,6 +358,7 @@ pub fn gather(db: &Path, sources: Vec<SourceLine>, now: Timestamp) -> Report {
         store_older_schema: false,
         legacy_store_pending: false,
         inventory: None,
+        adapters: None,
         self_cost: None,
         gaps: (Vec::new(), 0),
         last_sample: None,
@@ -652,10 +651,65 @@ fn inventory_lines(s: &Snapshot) -> Vec<String> {
             ));
         }
     }
+    // CP2-10, gap G4 (cpu-support.md §4.1): the energy-meter channels whose names the power provider does not
+    // know, which it stores nothing for (an Intel RAPL name not mapped yet, for instance).
+    if let Some(channels) = s.get("emi.unknown_channels").filter(|c| !c.is_empty()) {
+        out.push(format!(
+            "energy meter: channels not read (unknown names): {}",
+            shown(channels)
+        ));
+    }
     for item in s.items().iter().filter(|i| i.key.ends_with(".error")) {
         out.push(format!("{}: {}", item.key, shown(&item.value)));
     }
     out
+}
+
+/// One line per D3DKMT adapter for testers (ADAPTER-DOCTOR, npu.md section 5.2): its PCI ids, its type bits with
+/// their names, Perfy's class and placement, its PCI base class, its device power state and the engine type names of
+/// its LUID; `-` for what is unknown. No LUID, no PnP instance part beyond the ids, no serial number.
+pub fn adapter_lines(rows: &[AdapterRow]) -> Vec<String> {
+    use perfy_win::d3dkmt::{self, adapter_type};
+    rows.iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let id = r
+                .ven_dev
+                .map_or_else(|| "-".to_owned(), |(v, d)| format!("{v:04X}:{d:04X}"));
+            let flags = r.flags.map_or_else(
+                || "-".to_owned(),
+                |f| {
+                    let mut names: Vec<String> = adapter_type::names(f)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    let reserved = f & !adapter_type::KNOWN;
+                    if reserved != 0 {
+                        names.push(format!("reserved 0x{reserved:08X}"));
+                    }
+                    if names.is_empty() {
+                        names.push("none".to_owned());
+                    }
+                    format!("0x{f:08X} ({})", names.join(", "))
+                },
+            );
+            let class = r.flags.map_or("-", |f| d3dkmt::classify(f).name());
+            let base = r
+                .pci_base_class
+                .map_or_else(|| "-".to_owned(), |b| format!("0x{b:02X}"));
+            let power = r.power.map_or("-", |p| p.name());
+            let engines = if r.engines.is_empty() {
+                "-".to_owned()
+            } else {
+                r.engines.join(", ")
+            };
+            format!(
+                "adapter {i}: {id}, flags {flags}, class {class}, placed {}, PCI class {base}, power {power}, \
+                 engines: {engines}",
+                r.placed
+            )
+        })
+        .collect()
 }
 
 /// What an open of the PawnIO device as this account saw.
@@ -769,6 +823,20 @@ pub fn render(r: &Report) -> String {
             }
         }
     }
+    if let Some(adapters) = &r.adapters {
+        out.push_str(
+            "\nGraphics and compute adapters (D3DKMT, read now; PCI ids only, no LUID or instance id)\n",
+        );
+        match adapters {
+            Ok(rows) if rows.is_empty() => out.push_str("  none listed\n"),
+            Ok(rows) => {
+                for line in adapter_lines(rows) {
+                    out.push_str(&format!("  {line}\n"));
+                }
+            }
+            Err(e) => out.push_str(&format!("  not read: {}\n", shown(e))),
+        }
+    }
     out.push_str("\nSelf-cost of the collector (last hour)\n");
     match &r.self_cost {
         None => out.push_str("  no self-cost series stored\n"),
@@ -867,8 +935,9 @@ pub fn render(r: &Report) -> String {
 }
 
 /// The command: runs the native factories and, unless `account` ([`own_account`]) is privileged, the PawnIO
-/// exposure check `pawnio` ([`pawnio_check`]), gathers and prints the report; an error (exit code 1) when the
-/// report lists a problem.
+/// exposure check `pawnio` ([`pawnio_check`]), lists the D3DKMT adapters for testers (ADAPTER-DOCTOR: an
+/// informational section, never a problem), gathers and prints the report; an error (exit code 1) when the report
+/// lists a problem.
 pub fn run(
     db: &Path,
     factories: &[(&str, Factory)],
@@ -880,6 +949,8 @@ pub fn run(
     let mut report = gather(db, run_factories(factories), now);
     report.runtimes = amd_runtimes();
     report.pawnio = Some(pawnio_check(account, pawnio));
+    report.adapters =
+        Some(perfy_collect::providers::gpu::adapter_rows().map_err(|e| e.to_string()));
     out.write_all(render(&report).as_bytes())
         .map_err(|e| format!("cannot write the report: {e}"))?;
     match problems(&report).len() {

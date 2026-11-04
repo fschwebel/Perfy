@@ -150,6 +150,35 @@ fn confidence_of(caveats: bool) -> ConfidenceClass {
     }
 }
 
+/// The certainty reason of a comparison with the facts file (writing rule d, #42): what was read and compared, and
+/// the caveat of a fact used when there is one (the Medium of [`confidence_of`]).
+pub(super) fn facts_why(compared: &str, caveats: bool) -> String {
+    if caveats {
+        format!("{compared}; a fact used comes with a caveat (see its evidence line)")
+    } else {
+        compared.to_owned()
+    }
+}
+
+/// D1's comparison, for its certainty reason.
+const D1_COMPARED: &str = "the BIOS date is read from the firmware and the microcode from Windows, and both are \
+     compared with the releases in the facts file";
+/// D2's readings, for its certainty reason.
+const D2_READ: &str = "the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers";
+/// D4's readings, for its certainty reason.
+const D4_READ: &str =
+    "the commit charge and the available memory are read from Windows every second";
+/// D6's readings, for its certainty reason.
+const D6_READ: &str = "the link error counts are read from the drives, and the recording technology of each model \
+     from the facts file";
+/// D7's readings, for its certainty reason.
+const D7_READ: &str = "the link type and its signal strength are read from Windows, and the weak-link episodes from \
+     Perfy's records";
+/// D8's readings, for its certainty reason, and the reason when some entries were not checked.
+const D8_READ: &str = "the folder permissions are read from Windows";
+const D8_PARTLY: &str =
+    "the folder permissions are read from Windows, but some entries could not be checked";
+
 /// The vendor of the processor: `cpu.vendor` when written (cpu-support.md §5.2; another vendor gives `None`), else
 /// the words of `cpu.name`.
 pub(super) fn cpu_vendor(inv: Inv<'_>) -> Option<CpuVendor> {
@@ -161,12 +190,130 @@ pub(super) fn cpu_vendor(inv: Inv<'_>) -> Option<CpuVendor> {
     }
 }
 
+/// The maker of a graphics processor, from the PCI vendor id of its `VVVV:DDDD` device id (#80, PG-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuVendor {
+    Amd,
+    Nvidia,
+    Intel,
+}
+
+impl GpuVendor {
+    /// The vendor of a PCI device id (`1002:7550`, any case, blanks around it allowed); `None` for another vendor
+    /// or a text that is not a device id.
+    pub fn of_device(device: &str) -> Option<GpuVendor> {
+        let (vendor, _) = device.trim().split_once(':')?;
+        if vendor.eq_ignore_ascii_case("1002") {
+            Some(GpuVendor::Amd)
+        } else if vendor.eq_ignore_ascii_case("10DE") {
+            Some(GpuVendor::Nvidia)
+        } else if vendor.eq_ignore_ascii_case("8086") {
+            Some(GpuVendor::Intel)
+        } else {
+            None
+        }
+    }
+}
+
+/// The primary GPU's PCI device id, in the order of the window's GPU tile (`primary_gpu`, BC-330): a GPU of kind
+/// `discrete` first, then the one with the most dedicated VRAM; ties: the lower index. Every GPU of the inventory is
+/// ranked, with or without a device id, and the primary GPU without one gives `None` (N4-ANL-02, BC-1504): the id of
+/// another GPU, the integrated one, would give its vendor to the discrete card. `None` without a GPU.
+pub fn primary_gpu_device<'a>(inv: Inv<'a>) -> Option<&'a str> {
+    let mut best: Option<((bool, u64), Option<&str>)> = None;
+    for i in inv.indices("gpu") {
+        let rank = (
+            inv.get(&format!("gpu.{i}.kind")) == Some("discrete"),
+            inv.get(&format!("gpu.{i}.vram"))
+                .and_then(value::bytes)
+                .unwrap_or(0),
+        );
+        if best.is_none_or(|(b, _)| rank > b) {
+            best = Some((rank, inv.get(&format!("gpu.{i}.device"))));
+        }
+    }
+    best.and_then(|(_, d)| d)
+}
+
+/// The vendor of the primary GPU ([`primary_gpu_device`]); `None` without one, when it has no device id, or for
+/// another vendor.
+pub fn gpu_vendor(inv: Inv<'_>) -> Option<GpuVendor> {
+    primary_gpu_device(inv).and_then(GpuVendor::of_device)
+}
+
+/// Whether the texts name Resizable BAR "Smart Access Memory" (PG-10): AMD's name for it with an AMD processor and
+/// an AMD graphics card, so only when the processor ([`cpu_vendor`]) and the primary GPU ([`gpu_vendor`]) are both
+/// AMD; an NVIDIA or Intel card, a primary GPU without a device id or no GPU reads "Resizable BAR".
+pub fn smart_access_memory(inv: Inv<'_>) -> bool {
+    cpu_vendor(inv) == Some(CpuVendor::Amd) && gpu_vendor(inv) == Some(GpuVendor::Amd)
+}
+
 /// The row of the CPU facts table for `cpu.name`; `None` when `cpu.vendor` names another vendor than the row's.
 pub(super) fn cpu_row(inv: Inv<'_>) -> Option<CpuMatch> {
     let m = cpus::find(inv.get("cpu.name")?)?;
     match inv.get("cpu.vendor") {
         Some(_) if cpu_vendor(inv) != Some(m.spec.vendor) => None,
         _ => Some(m),
+    }
+}
+
+/// The memory overclocking profile as the platform's BIOS names it (#113 D2-DOCP, BC-2881).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryProfile {
+    /// Intel, DDR4 and DDR5.
+    Xmp,
+    /// AMD AM4 with DDR4: the kit's XMP profile, which some boards call DOCP.
+    XmpOrDocp,
+    /// AMD AM5 with DDR5.
+    Expo,
+}
+
+impl MemoryProfile {
+    /// The name in a sentence ("re-enable XMP or DOCP").
+    pub fn name(self) -> &'static str {
+        match self {
+            MemoryProfile::Xmp => "XMP",
+            MemoryProfile::XmpOrDocp => "XMP or DOCP",
+            MemoryProfile::Expo => "EXPO",
+        }
+    }
+
+    /// D2's card title on this platform.
+    pub fn title(self) -> &'static str {
+        match self {
+            MemoryProfile::Xmp => "Memory profile (XMP)",
+            MemoryProfile::XmpOrDocp => "Memory profile (XMP or DOCP)",
+            MemoryProfile::Expo => "Memory profile (EXPO)",
+        }
+    }
+}
+
+/// The memory profile of this platform, from the processor's vendor and the memory generation: XMP on Intel (DDR4
+/// and DDR5); on AMD, EXPO with DDR5 (AM5) and XMP or DOCP with DDR4 (AM4). The generation is the first
+/// `memory.<i>.type` that reads DDR4 or DDR5, else the socket of the CPU facts row. `None` when neither tells it:
+/// the texts then say "the memory profile" and the card's title names no profile.
+pub fn memory_profile(inv: Inv<'_>) -> Option<MemoryProfile> {
+    match cpu_vendor(inv)? {
+        CpuVendor::Intel => Some(MemoryProfile::Xmp),
+        CpuVendor::Amd => {
+            let generation = inv.indices("memory").into_iter().find_map(|i| {
+                match inv
+                    .get(&format!("memory.{i}.type"))?
+                    .trim()
+                    .to_ascii_uppercase()
+                    .as_str()
+                {
+                    "DDR5" => Some(cpus::Socket::Am5),
+                    "DDR4" => Some(cpus::Socket::Am4),
+                    _ => None,
+                }
+            });
+            match generation.or_else(|| cpu_row(inv).map(|m| m.spec.socket))? {
+                cpus::Socket::Am5 => Some(MemoryProfile::Expo),
+                cpus::Socket::Am4 => Some(MemoryProfile::XmpOrDocp),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -340,6 +487,7 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
         };
         let intel = cpu_vendor(inv) == Some(CpuVendor::Intel);
         item.confidence = Some(confidence_of(caveats));
+        item.why = Some(facts_why(D1_COMPARED, caveats));
         item.summary = format!("Update the BIOS: {}.", found.join(", and "));
         item.actions = vec![
             confirm_action(oem_match, subject),
@@ -356,11 +504,21 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             if intel {
                 "The flash loads BIOS defaults: re-enable XMP (see Memory profile), Re-Size BAR (see Resizable \
                  BAR) and Intel VT-x, which WSL2 and VBS/HVCI need, and restore the fan curves."
+                    .to_owned()
             } else {
-                "The flash loads BIOS defaults: re-enable EXPO (see Memory profile), Re-Size BAR (see Smart Access \
-                 Memory) and SVM Mode (needed by WSL2 and VBS/HVCI), and restore the fan curves."
-            }
-            .to_owned(),
+                // PG-10: the pointer names the card's title, "Smart Access Memory" only with an AMD graphics card.
+                format!(
+                    "The flash loads BIOS defaults: re-enable {} (see Memory profile), Re-Size BAR (see {}) and \
+                     SVM Mode (needed by WSL2 and VBS/HVCI), and restore the fan curves.",
+                    // #113 (BC-2881): EXPO only on DDR5; XMP or DOCP on AM4.
+                    memory_profile(inv).map_or("the memory profile", MemoryProfile::name),
+                    if smart_access_memory(inv) {
+                        "Smart Access Memory"
+                    } else {
+                        "Resizable BAR"
+                    }
+                )
+            },
         ];
         notes.push(
             "After the reboot Perfy compares the BIOS and microcode, VBS and HVCI, the GPU BAR size and the \
@@ -379,6 +537,7 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
     } else if let Some(as_of) = bios_current_as_of {
         item.state = State::Ok;
         item.confidence = Some(confidence_of(caveats));
+        item.why = Some(facts_why(D1_COMPARED, caveats));
         item.summary = format!(
             "The BIOS is not older than the newest release in the facts file: current as of {as_of}."
         );
@@ -726,6 +885,7 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
     if configured >= target || profile == Profile::Jedec {
         item.state = State::Ok;
         item.confidence = Some(ConfidenceClass::High);
+        item.why = Some(D2_READ.to_owned());
         item.summary = if configured >= rated {
             format!(
                 "Memory runs at {configured} MT/s, its rated speed ({}).",
@@ -748,7 +908,12 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
     }
     // The profile as the step names it, with its article (N3A-F09, BC-1660); a kit whose part number does not state
     // the kind gets the modules' rated profile, named XMP on an Intel board (CS-C6).
+    // #113 (BC-2881): an AM4 board with DDR4 runs the kit's XMP profile, which some of its boards call DOCP.
+    let am4 = memory_profile(inv) == Some(MemoryProfile::XmpOrDocp);
     let profile_text = match profile {
+        Profile::Xmp | Profile::ExpoAndXmp | Profile::Unknown if am4 => {
+            "the XMP profile (DOCP on some boards)".to_owned()
+        }
         Profile::Expo | Profile::Xmp => format!("the {} profile", profile.name()),
         // CS-C6: a kit with both profiles uses XMP on an Intel board.
         Profile::ExpoAndXmp if intel => "the XMP profile".to_owned(),
@@ -761,6 +926,11 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
         ConfidenceClass::Medium
     } else {
         ConfidenceClass::High
+    });
+    item.why = Some(if profile == Profile::Unknown {
+        format!("{D2_READ}, which do not say which profile kind the kit has")
+    } else {
+        D2_READ.to_owned()
     });
     item.summary = format!(
         "Memory runs at {configured} MT/s; the modules are rated {rated} MT/s ({}).",
@@ -945,6 +1115,8 @@ pub fn soc_alert(soc: Option<&SocVoltageSummary>) -> Option<Item> {
     let mut item = Item::new(RuleId::D2, Check::SocVoltage, state, "");
     item.severity = severity;
     item.confidence = Some(ConfidenceClass::High);
+    item.why =
+        Some("the SoC voltage is read from the processor through the Ryzen Master SDK".to_owned());
     item.evidence.push(Evidence::telemetry(
         "cpu.voltage.soc",
         format!(
@@ -1032,11 +1204,20 @@ pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
         }
         item.state = State::NotApplicable;
         item.confidence = Some(confidence_of(!explicit));
+        item.why = Some(
+            if explicit {
+                "Windows reports the kind of each graphics adapter"
+            } else {
+                "the adapters are told apart by their memory size: Windows does not say which adapter is discrete"
+            }
+            .to_owned(),
+        );
         item.summary = "No discrete GPU is in the inventory.".to_owned();
         return g.finish(item);
     }
     let mut off = Vec::new();
     let mut unknown = Vec::new();
+    let history = super::devices::Family::new("gpu", inv.0, changes);
     for i in &candidates {
         g.note(&format!("gpu.{i}.device"));
         g.note(&format!("gpu.{i}.kind"));
@@ -1044,14 +1225,21 @@ pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
         let rb_key = format!("gpu.{i}.resizable_bar");
         let rb = g.note(&rb_key);
         let bar = g.note(&format!("gpu.{i}.bar_max")).and_then(value::bytes);
-        if let Some(c) = changes
-            .iter()
-            .filter(|c| c.key == rb_key)
-            .max_by_key(|c| c.at)
+        // The latest change of this GPU's own state (#85): at whatever index it sat then, and never the change that
+        // another adapter's removal wrote at this index (BC-48: by time, whatever the input order).
+        if let Some(c) = history
+            .changes_of(i, "resizable_bar")
+            .into_iter()
+            .max_by(|a, b| {
+                a.at.cmp(&b.at)
+                    .then_with(|| b.key.cmp(&a.key))
+                    .then_with(|| b.old.cmp(&a.old))
+                    .then_with(|| b.new.cmp(&a.new))
+            })
         {
             g.evidence.push(Evidence {
                 source: Source::Change {
-                    key: rb_key.clone(),
+                    key: c.key.clone(),
                     at: c.at,
                 },
                 value: format!(
@@ -1071,16 +1259,30 @@ pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
         }
     }
     item.confidence = Some(confidence_of(!explicit));
+    item.why = Some(
+        if explicit {
+            "the BAR size is read from the card's resources, and Windows reports which adapter is discrete"
+        } else {
+            "the BAR size is read from the card's resources, but the discrete GPU is told apart by its memory size"
+        }
+        .to_owned(),
+    );
     if !off.is_empty() {
         item.state = State::Advised;
-        item.summary = if cpu_vendor(inv) == Some(CpuVendor::Intel) {
+        // PG-10: "Smart Access Memory" only with an AMD processor and, for each GPU named, an AMD card.
+        let amd_cards = off.iter().all(|i| {
+            inv.get(&format!("gpu.{i}.device"))
+                .and_then(GpuVendor::of_device)
+                == Some(GpuVendor::Amd)
+        });
+        item.summary = if cpu_vendor(inv) == Some(CpuVendor::Amd) && amd_cards {
             format!(
-                "Resizable BAR is off on GPU {}: the largest BAR does not map the VRAM.",
+                "Resizable BAR (Smart Access Memory) is off on GPU {}: the largest BAR does not map the VRAM.",
                 off.join(", ")
             )
         } else {
             format!(
-                "Resizable BAR (Smart Access Memory) is off on GPU {}: the largest BAR does not map the VRAM.",
+                "Resizable BAR is off on GPU {}: the largest BAR does not map the VRAM.",
                 off.join(", ")
             )
         };
@@ -1176,6 +1378,46 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             format!("peak {:.1} %", p * 100.0),
         ));
     }
+    // N4-COL-01 (BC-2686): with the peak of a day not checked for a stress tool, the typical peak of the other days
+    // is a lower bound: it can show that the pressure recurs, never that it does not. N4-DSR-F-02: only as the
+    // second-highest of two or more checked days; one checked day's peak may be the one extreme day (BC-950), so it
+    // shows neither.
+    if m.peak_days_not_checked > 0
+        && m.commit_high_seconds >= COMMIT_HIGH_MIN_SECONDS
+        && (ratio < 0.9 || m.peak_days < 2)
+    {
+        let days = plural(m.peak_days_not_checked as usize, "day", "days");
+        g.missing.push(format!(
+            "process rows of the commit peaks of {days} (not read: the bound of process-row reads of one evaluation)"
+        ));
+        item.summary = format!(
+            "Commit was at 90 % of its limit or more for {} s, but the peaks of {days} were not checked for a stress \
+             tool: whether the pressure recurs is not known.",
+            m.commit_high_seconds
+        );
+        return g.finish(item);
+    }
+    // N4-DSR-F-01 (BC-2730): the seconds that pressure needs do not rest on seconds whose hour no stress-tool check
+    // covered.
+    let checked_high = m
+        .commit_high_seconds
+        .saturating_sub(m.commit_high_not_checked);
+    if ratio >= 0.9
+        && m.commit_high_seconds >= COMMIT_HIGH_MIN_SECONDS
+        && checked_high < COMMIT_HIGH_MIN_SECONDS
+    {
+        g.missing.push(format!(
+            "process rows of {} s at 90 % of the limit or more (not read: the bounds of process-row reads of one \
+             evaluation, or not readable)",
+            m.commit_high_not_checked
+        ));
+        item.summary = format!(
+            "Commit was at 90 % of its limit or more for {} s, but {} s of them were not checked for a stress tool: \
+             whether it stayed there for {COMMIT_HIGH_MIN_SECONDS} s outside a stress test is not known.",
+            m.commit_high_seconds, m.commit_high_not_checked
+        );
+        return g.finish(item);
+    }
     // Pressure needs the seconds and a typical peak at 90 % of the limit: one extreme day is not recurring.
     let recurring = ratio >= 0.9;
     if m.commit_high_seconds < COMMIT_HIGH_MIN_SECONDS || !recurring {
@@ -1186,6 +1428,7 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             // Only the stress test pressed commit: information, not a fix.
             item.state = State::Ok;
             item.confidence = Some(ConfidenceClass::High);
+            item.why = Some(D4_READ.to_owned());
             item.summary = format!(
                 "Commit reached {} while {} held {}: a stress test; no pagefile change advised.",
                 gib_text(s.commit_bytes),
@@ -1195,6 +1438,7 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         } else if m.commit_high_seconds >= COMMIT_HIGH_MIN_SECONDS {
             item.state = State::Ok;
             item.confidence = Some(ConfidenceClass::High);
+            item.why = Some(D4_READ.to_owned());
             item.summary = format!(
                 "Commit was at 90 % of its limit or more for {} s, but the typical peak is {:.1} % of the limit \
                  (second-highest of {} daily peaks): the pressure does not recur.",
@@ -1205,6 +1449,7 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         } else if m.seconds >= COMMIT_COVERAGE_MIN_SECONDS {
             item.state = State::Ok;
             item.confidence = Some(ConfidenceClass::High);
+            item.why = Some(D4_READ.to_owned());
             item.summary = format!(
                 "Commit was at 90 % of its limit or more for {} s; the rule needs {COMMIT_HIGH_MIN_SECONDS} s.",
                 m.commit_high_seconds
@@ -1224,6 +1469,7 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     if m.ram_bytes == 0 || deficit > m.ram_bytes as f64 {
         item.state = State::Ok;
         item.confidence = Some(ConfidenceClass::High);
+        item.why = Some(D4_READ.to_owned());
         item.summary = match &m.peak_holder {
             Some(h) => format!(
                 "Commit reached {} while {} held {}: a stress test or a leak; no pagefile change advised.",
@@ -1251,6 +1497,7 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     item.state = State::Advised;
     item.severity = Severity::Warning;
     item.confidence = Some(ConfidenceClass::High);
+    item.why = Some(D4_READ.to_owned());
     let ram_gib = m.ram_bytes / GIB;
     let initial =
         ((deficit.max(PAGEFILE_MIN as f64) / GIB as f64).ceil() as u64).min(ram_gib.max(1));
@@ -1288,6 +1535,13 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             "The size comes from the typical peak, the second-highest of {} daily peaks, not from the single \
              highest second.",
             m.peak_days
+        ));
+    }
+    if m.peak_days_not_checked > 0 {
+        item.notes.push(format!(
+            "The peaks of {} were not checked for a stress tool (the bound of process-row reads of one \
+             evaluation): the size comes from the other days and may be too small.",
+            plural(m.peak_days_not_checked as usize, "day", "days")
         ));
     }
     if let Some(s) = &m.stress {
@@ -1424,6 +1678,7 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
         // CS-C6 (cpu-support.md §7.1, §8.3): no word about V-Cache or X3D on a processor without it.
         item.state = State::NotApplicable;
         item.confidence = Some(ConfidenceClass::High);
+        item.why = Some("the processor's model is read from the firmware".to_owned());
         item.family_title = Some(NO_VCACHE_TITLE);
         item.summary = "Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this \
                         processor is not one of them."
@@ -1476,9 +1731,9 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
         item.state = State::NotApplicable;
         item.confidence = Some(ConfidenceClass::High);
         item.summary = format!(
-            "V-Cache is on {where_} of {name}: Windows needs no CCD preference, so there is nothing to set. \
-             Confidence high: {why}."
+            "V-Cache is on {where_} of {name}: Windows needs no CCD preference, so there is nothing to set."
         );
+        item.why = Some(why);
         return g.finish(item);
     }
     if layout != Some(VCache::OneOfTwo) {
@@ -1524,6 +1779,11 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
         wrong.push("Turn Game Mode on (Settings, Gaming, Game Mode).".to_owned());
     }
     item.confidence = Some(ConfidenceClass::Medium);
+    item.why = Some(
+        "the settings are read from Windows, and the requirements come from community guidance, not from an AMD \
+         document"
+            .to_owned(),
+    );
     item.notes.push(
         "These requirements come from community guidance; no AMD document was found (confidence Medium)."
             .to_owned(),
@@ -1636,6 +1896,7 @@ pub fn d6(telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
         }
     }
     item.confidence = Some(ConfidenceClass::High);
+    item.why = Some(D6_READ.to_owned());
     if !rising.is_empty() {
         item.state = State::Advised;
         item.severity = Severity::Warning;
@@ -1706,8 +1967,10 @@ pub fn d7(telemetry: &Telemetry) -> Item {
         ),
     ));
     item.confidence = Some(ConfidenceClass::High);
+    item.why = Some(D7_READ.to_owned());
     if n.primary != LinkKind::WiFi {
         item.state = State::NotApplicable;
+        item.why = Some("the link type is read from Windows".to_owned());
         item.summary = "The primary link is not Wi-Fi.".to_owned();
         return item;
     }
@@ -1946,6 +2209,7 @@ pub fn d8(inv: Inv<'_>) -> Item {
         }
     }
     item.confidence = Some(ConfidenceClass::High);
+    item.why = Some(D8_READ.to_owned());
     if !service.is_empty() {
         item.notes.push(format!(
             "{} writable by service accounts only ({}): only that service's code could plant files there; \
@@ -2019,6 +2283,7 @@ pub fn d8(inv: Inv<'_>) -> Item {
         item.state = State::Advised;
         if unchecked > 0 || !network.is_empty() || !not_local.is_empty() {
             item.confidence = Some(ConfidenceClass::Medium);
+            item.why = Some(D8_PARTLY.to_owned());
         }
         let mut found = Vec::new();
         if !missing.is_empty() {

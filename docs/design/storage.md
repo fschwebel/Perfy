@@ -18,8 +18,11 @@ over the UI pipe), [analytics.md](analytics.md) (per-second records, label rollu
 ## 1. Overview
 
 - File: `C:\ProgramData\Perfy\data\perfy.db` (with `-wal` and `-shm`) since the M2c format freeze (the development
-  store was `perfy.v0.db`; a host or `migrate` that finds only that file moves it, §13). It lives on C: (Samsung SN850X NVMe). Data
-  directories on an HDD (MediaType HDD or seek penalty) are refused, so the SMR disk D: never hosts the database.
+  store was `perfy.v0.db`; a host or `migrate` that finds only that file moves it, §13). It lives on C: (Samsung SN850X NVMe): the
+  service's data folder is the fixed path `C:\ProgramData\Perfy\data` (`perfy-collector` `layout.rs`), never
+  configured. The console host's `--data-dir` must be an absolute path on a local drive that is not a reparse point
+  (`datadir::prepare`); no check reads the drive's medium, so an HDD data directory is accepted (HDD-DOCS, code
+  searched 2026-11-03). Keep a console host's data off the SMR disk D:.
 - Crate `perfy-store` (dependencies: `perfy-model`, `rusqlite`).
 - One writer: the collector's writer thread owns the only write connection. The collector's query pool reads. Clients
   never open the file: users have no access to `C:\ProgramData\Perfy`, and every read goes through the UI pipe
@@ -282,7 +285,8 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   Format version 2 (M8.13) adds per tick the foreground (a zigzag varint after the "other" bucket: 0 or the
   instance id of one of the tick's rows) and per row presence bit 8, followed by the 3D, Compute and Video Codec
   values. Format version 3 (DEC-99 item 4) adds presence bit 16: the row's process is in a `perfy run` tree (no
-  value follows). Stage rows are transient, so the decoder keeps versions 0 to 2 until no such row can remain.
+  value follows). Format version 4 (DEC-172) adds presence bit 32, only with bit 16: that run is a RENDER run; the
+  encoder writes version 4 only for a blob with such a row, version 3 otherwise. Stage rows are transient, so the decoder keeps versions 0 to 2 until no such row can remain.
   Goldens: `stage-v0.hex`, `stage-v1.hex`, `stage-v2.hex` (decoded), `stage-v3.hex` (encoder output).
 - **Process blob** (`procs.rs`, M1b.20; envelope kind 5, version 1 since M8.13, 2 since DEC-99 item 4, 3 since
   PROC-CODEC, codec byte 0), one per sample
@@ -309,7 +313,10 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   Encoding takes about 2.7 times as long as version 2 (2.70 s against 1.20 s for the week, about 0.1 s per
   4 h block at the seal), decoding 0.35 s against 0.49 s. Goldens: `proc-block-v0.hex`, `proc-block-v1.hex`,
   `proc-block-v2.hex`, `proc-block-v2-batches.hex` (decoded), `proc-block-v3.hex` and
-  `proc-block-v3-segments.hex` (encoder output).
+  `proc-block-v3-segments.hex` (encoder output). Version 4 (DEC-172) is version 3 whose `perfy run` column may hold 2,
+  a row in a RENDER run (`perfy run --workload render`); the encoder writes it only for a block with such a row,
+  so blocks without one keep version 3 and its bytes, and the migration (§13) treats both as current: version 4 is
+  the newest a build of this format accepts (`migrate::Blob::newest`).
 - **Raw chunk**: codec byte in the envelope (EMPTY, CONST, RLE or FOR64); payload: n (varint); validity (ALL, NONE,
   RUNS or BITMAP, whichever is smallest; `validity.rs`, M1a.9); the valid values; flag exceptions as a count and
   (index gap, u8) pairs with strictly increasing indices. Every count is capped before allocation (at most 2^20
@@ -599,8 +606,10 @@ Resolution = max(sensor LSB, analysis step):
   different periods and many entities do not share rows; `text` names the codes of the `label.*` series. Entities
   never carry identifiers (a disk by model, a GPU by vendor and device id, an interface by the first group of its
   GUID) and pass through the report redaction unless `--no-redact`; text cells get the OWASP prefix. Values cross
-  the pipe as `f32`: about 7 significant digits, and a tag bitset with bits 24 places apart loses its low bits
-  (marked `+?`).
+  the pipe as `f32`: about 7 significant digits, and a tag bitset with bits 24 places apart loses its low bits.
+  For such a `label.tags` value the export asks the chunk's per-second Timeline once and writes that second's tag
+  names and the exact bitset (LE-25, BC-2671); the text ends in `+?` only when that answer is missing (an older
+  service) or does not give the stored value.
   Tests: `crates/perfy/tests/export.rs` (a console host replays F2; the exported PPT, label names, disk entities,
   order and the refusal to replace a file) and unit tests in the module.
 

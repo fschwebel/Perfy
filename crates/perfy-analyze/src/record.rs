@@ -42,7 +42,24 @@ use perfy_model::time::Timestamp;
 /// the overall GPU utilisation (AI-GPU-IDLE, #83), host buffers of a CPU/GPU split are not a spill below full
 /// VRAM (AI-OFFLOAD-SPILL, #84), and the GPU `power` and `thermal` tags from the agent's measured limits, else the
 /// per-model priors (GPU-POWER-CAP, #79); one raise for all, no version 7 build ran as a service before them.
-pub const CLASSIFIER_VERSION: u32 = 7;
+/// 8: with two or more discrete GPUs, the frame-related rules read the card the frames are drawn on
+/// (`Inventory::render_gpu`: PresentMon's GPU busy, the HAGS bias, the PresentMon coverage, the quantised-but-limited
+/// override, the frame verdict's exclusions, GAME-LOWFPS), the AI rule finds a runtime by its memory on any discrete
+/// card, and the MEM_BW offload rule and the COMMIT and MEM_BW causes read the card the model is on (PG-06); and,
+/// tags only, no V-Cache CCD among groups whose kind fact is not `ccd`, so no `x3d_misplaced` on AMD parts with two
+/// core types (PG-05). Labels on machines with one discrete GPU and one core type do not change (the relabel of
+/// DEC-153 recomputes them after the upgrade); one raise for both, no version 8 build ran as a service before them.
+/// 9: tags only: a second's `cpu.tctl` is the Ryzen Master SDK's when it has one, else PawnIO's, and a source
+/// without a value no longer erases the other's reading (TCTL, BC-2740, FPS-F01), so `thermal_limit` and the
+/// plateau rule of `probable_power_limit` read the Tctl of the seconds where one source had none; the relabel of
+/// DEC-153 recomputes the stored seconds after the upgrade (the user's decision, 2026-11-02).
+/// 10: the BUILD seed list of DEC-172 (94 stems and the GCC and GHC forms), the RENDER workload (rule 4, code 8: the
+/// CPU, GPU and hardware-encode routes, the tags `render_cpu`, `render_gpu`, `render_hwenc`, the grace; rendering
+/// programs never GAME by presenting), RENDER runs of `perfy run --workload render`, and LV-03 with its review fixes:
+/// a second the idle gate cannot judge is unlabelled instead of IDLE at confidence 0 (judged off the IDLE process grid
+/// by its other gate inputs, LV-SR-01), and a short stall keeps the classifier's state (LV-SR-03). One raise for all:
+/// no build with any of them ran as a service before it; the relabel of DEC-153 recomputes the stored seconds.
+pub const CLASSIFIER_VERSION: u32 = 10;
 /// Source of the label series.
 pub const SOURCE: &str = "analytics";
 
@@ -184,11 +201,16 @@ fn key(metric: &str, entity: EntityKey) -> Option<SeriesKey> {
     desc(metric, entity).map(|d| d.key)
 }
 
-/// The values of the label series for one label (SI units; `None` where the label has no value).
+/// The values of the label series for one label (SI units; `None` where the label has no value). Nothing for a
+/// second without a label ([`TickLabel::is_labelled`], LV-03): it is stored as a tick without label values, which
+/// readers take as unlabelled, as a second the online classifier dropped.
 pub fn values(
     label: &TickLabel,
     bound: &[(ResourceId, EntityKey)],
 ) -> Vec<(SeriesKey, Option<f64>)> {
+    if !label.is_labelled() {
+        return Vec::new();
+    }
     let sys = EntityKey::system;
     let mut out = Vec::with_capacity(SYSTEM.len() + 2 * bound.len());
     let mut put = |metric: &str, entity: EntityKey, v: Option<f64>| {

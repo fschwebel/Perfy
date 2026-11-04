@@ -427,6 +427,11 @@ impl StoreView {
         Ok(crate::relabel::pending_blocks(&self.conn, labels, version)?)
     }
 
+    /// The ticks of every sealed label block ([`crate::relabel::label_seconds`]).
+    pub fn label_seconds(&self, labels: &crate::relabel::LabelSeries) -> Result<u64, ViewError> {
+        Ok(crate::relabel::label_seconds(&self.conn, labels)?)
+    }
+
     /// A sealed label block as the relabel reads it ([`crate::relabel::read_label_block`]).
     pub fn label_block(
         &self,

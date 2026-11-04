@@ -9,6 +9,8 @@
 //! build, docs/dev/overhead.md). `PERFY_V5_LOSSLESS=1` adds `--lossless` (the M2c capture) and reports the growth of
 //! the data directory over the window (database, WAL and traces), per hour and projected to 7 days.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_win::selfproc;
 use std::os::windows::io::AsHandle;
 use std::process::{Command, Stdio};

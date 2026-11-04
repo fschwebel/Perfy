@@ -286,21 +286,38 @@ Broker side (M4b.2, `broker/supervisor.rs`, `broker/effects.rs`): before each he
 order, the disabled state (`RmsdkDisabled`), the SDK folder (`RmsdkDir`, admin-only key, the pinned folder only, SG5-F15) and the driver pre-flight;
 it snapshots the services (at the first start of the broker process, once they settled: see below), starts the
 helper, and when the helper reports `Running` snapshots again and compares
-(the rules of `rm_probe`: new or vanished services and keys, changed type, image path, start type or values,
+(the rules of `rm_probe`: new or vanished services and keys, changed type (with a driver bit), image path, start type or values,
 driver state changes, last-write times, failed snapshots); any difference kills the helper (job closed), writes
 `RmsdkDisabled`, an event-log error and `Disabled{UnexpectedSideEffect}`; samples are forwarded only after the
-check passed. A verified start is an Information event with the helper's evidence (module count of its audit,
+check passed. A mark that cannot be written holds the stop in the broker's memory, with a status detail that starts
+"`RmsdkDisabled` not written" (`PawnioDisabled` for PawnIO) and an event-log error, and the broker writes the mark again
+at every recheck until it holds (OFF-EDGE, BC-2862). The in-memory hold lasts until the broker restarts: at its stop
+the broker writes the mark once more, and an error event says so when that write fails too, so a new broker
+process would find no mark and start the helper again (ADM-SR-01). The staged `msi-upgrade` and
+`msi-upgrade-pawnio` steps refuse to run, and `pawnio-reenable` clears nothing, while the running broker's error
+events since its start show such an unwritten hold and its mark is not in the admin-only key (only the key says that
+a stop is recorded: the Application log is writable by interactive users, so an event can block a step but never clear
+a hold; a read that reaches its cap of 200 events counts as a hold; ADM-SR-07). A hold whose mark was deleted later
+keeps them blocked until the broker restarts. A verified start is an Information event with the helper's evidence (module count of its audit,
 privileges left in its token), and each other change of the source's state is one too (SG3B-F05; review evidence for
 the staged runs, never read back). Every other end of the window compares too, once the helper is dead: a failed `Init` reported as
 `Unavailable`, a crash, a hang until the 30 s limit, a malformed or out-of-order record, a failed resume and a stop
 (SG3B-F01, BC-31); a disabling difference takes the same path whatever the exit reason, so a failed
 initialisation that registered a service is not started again. The window between the two snapshots is the
 initialisation only, so a driver that Plug and Play starts later is not taken for a side effect; a device arrival
-inside the window still would be (SG1S-F04). One difference is not attributed to the helper (DEC-154, BC-2512): a
-foreign service or service key that disappears in the window — other vendors' transient services come and go on
-their own cycle, and registering or starting a driver deletes no foreign service. It is named in the verified
-start's event ("foreign changes ignored") and never disables; the pinned driver's disappearance, state and
-configuration stay side effects.
+inside the window still would be (SG1S-F04). Two differences are not attributed to the helper. A foreign service or
+service key that disappears in the window (DEC-154, BC-2512): other vendors' transient services come and go on
+their own cycle, and registering or starting a driver deletes no foreign service. And the type the SCM reports for a
+service that is Win32-only before and after: a Win32 bit, and no bit outside the documented Win32 ones (0x3F0), so
+none of the driver bits `SERVICE_KERNEL_DRIVER`, `SERVICE_FILE_SYSTEM_DRIVER`, `SERVICE_ADAPTER`,
+`SERVICE_RECOGNIZER_DRIVER` and no undocumented bit, on either side (DEC-165, BC-2731). Windows sets the bits of its
+per-user service instances itself (`P9RdrService_<luid>` reported 0xF0 where it had reported 0xE0, while its
+registry `Type` stayed 0xE0, and disabled PawnIO on 0.1.760), and such a change loads no kernel code. The exemption
+is the SCM's only: a changed registry `Type` value stays a side effect, since the live case wrote no registry value
+and an exempted registry change would pass only when its last-write time was set back (SVC-F01). Both differences
+are named in the verified start's event ("foreign changes ignored") and never disable; the comparisons at the other
+ends of the window do not log them. The pinned driver's disappearance, state and configuration, a type change with a
+driver bit, and the image path and start type of every service stay side effects.
 
 Resume (DEC-91, SG3B-F03): devices re-enumerate after a wake, so the broker first lets the services settle. It takes
 a snapshot every second until two consecutive snapshots are equal under the side-effect rules (at most 30 s,
@@ -407,8 +424,10 @@ Module details are in [sensors.md](sensors.md) §10.
   is reported to load with HVCI *(unverified here; M9 starts with a capability check, R10)*.
 - `PawnIOLib.dll` is loaded only in the `--helper pawnio` child, through §3 (signer namazso). Modules are the official
   signed releases, unmodified and hash-pinned, shipped with the LGPL-2.1 text (`xtask licence` enforces it):
-  LpcIO (Super I/O NCT6687D-R), AMDFamily17 (SMN: Tctl and per-CCD temperatures; `AuthenticAMD` only), SmbusPIIX4
-  (SPD5118 hubs), and IntelMSR (read-only reads of seven MSRs on `GenuineIntel`, cpu-support.md §4.2; allow-listed
+  LpcIO (Super I/O NCT6687D-R), AMDFamily17 (SMN: Tctl and per-CCD temperatures; `AuthenticAMD` families 17h-1Ah
+  only, N4-BRK-02), SmbusPIIX4
+  (SPD5118 hubs on the AMD FCH's SMBus; `AuthenticAMD` only, N3B-F03), and IntelMSR (read-only reads of seven MSRs
+  on `GenuineIntel`, cpu-support.md §4.2; allow-listed
   but not pinned, so never read or loaded before the CP.2 gate). The official driver runs only signed modules, so
   Perfy cannot ship its own. RyzenSMU is not used.
 - **Bus locks**: never touch a bus without its `Global\Access_*` mutex (LpcIO: `Global\Access_ISABUS.HTP.Method`;
@@ -457,10 +476,12 @@ wait that timed out is tried once more 250 ms later, DEC-118);
 device detection under each mutex (a detection whose mutex wait timed out is tried once more 250 ms later,
 DEC-118; still contended, its device shows `?`); on `GenuineIntel` one IntelMSR cycle without a mutex, whose values
 are not sent (N3B-F06); a second module audit; `Starting` with the devices
-(`devices io=D592@<base> ccd=<n> dimm=<addresses>`, then ` msr=<cores>` on `GenuineIntel`; the supervisor publishes
-a helper's non-empty `Starting` detail, so the console host prints this line, M9.17), a `Starting` line
-`msr failed=<count>:<addresses>` when an MSR read failed, then `Running` with the evidence of the rmsdk helper
-(`modules=<n>; privileges=SeChangeNotifyPrivilege`). Then cycles: Super I/O every 2 s, CPU every 1 s, DIMMs every
+(`devices io=D592@<base> ccd=<n> dimm=<addresses>`, then ` msr=<cores>` on `GenuineIntel`, with `!<mask>` when an
+MSR read failed, sensors.md §10; the supervisor publishes a helper's non-empty `Starting` detail, so the console
+host prints this line, M9.17), then `Running` with the evidence of the rmsdk helper
+(`modules=<n>; privileges=SeChangeNotifyPrivilege`). With load's status the first start sends four statuses, the
+supervisor's whole status burst, and a `Resume` three; a status added to the start needs a burst check first
+(N3F-F01, BC-2650). Then cycles: Super I/O every 2 s, CPU every 1 s, DIMMs every
 5 s; a module audit every 10 minutes; `Resume` detects every device again; `Stop` or a closed broker end: audit,
 executors closed, exit.
 
@@ -469,13 +490,28 @@ Compile-time call allow-list (`broker/pawnio_calls.rs`): a `Call` value is the o
 it needs (none for an IntelMSR read). The function list is per module (`FUNCTIONS`, `allowed`): IntelMSR gets
 `ioctl_read_msr` only, with one of seven constant addresses (`IntelMsr`: 0x198, 0x19C, 0x1A2, 0x1B1, 0x606, 0x610,
 0x64F; cpu-support.md §4.2 and §4.4), and AMDFamily17 never gets an MSR function. IntelMSR has no pin yet: until the
-CP.2 gate takes it from the official release file, the helper never reads or loads the module. AMDFamily17 is
-loaded only on `AuthenticAMD` CPUs. On a `GenuineIntel` CPU the helper has an IntelMSR lane
+CP.2 gate takes it from the official release file, the helper never reads or loads the module. AMDFamily17 and
+SmbusPIIX4 are loaded only on `AuthenticAMD` CPUs (SmbusPIIX4's initialisation reads PCI 00:14.0, the xHCI
+controller on Intel PCHs), and a bus whose module does not serve the CPU (SMN and the FCH SMBus on another vendor,
+SMN outside families 17h-1Ah) is never waited for: its device is absent with the reason and its cycles make no call
+(`Devices::served`, N3B-F03). The same predicate chooses the modules to load (`modules_to_load`), so AMDFamily17 is not
+loaded on an AMD family outside 17h-1Ah either (N4-BRK-02). A module load failure still ends the helper. On a
+`GenuineIntel` CPU the helper has an
+IntelMSR lane
 (`broker/intel_msr.rs`): its `Session` has no bus and refuses every bus call, as a bus session refuses an MSR read;
 per-core reads run with the helper's thread pinned to one logical processor (`perfy_win::affinity`), checked before
-and after the read, and the thread's affinity is restored after every cycle, on every path (a failed restore:
-N3B-F02, open before CP.2). A failed MSR read leaves that value absent; three in a row hold the MSR back, on that
-core for a per-core MSR, for 60 s (N3B-F06). A bus `Session` exists only while that mutex is held and refuses a
+and after the read (group and number from one `GetCurrentProcessorNumberEx` call, N3B-F07). The affinity the thread
+had before the lane's first pin is kept for the helper's life and set back after every cycle, on every path (a fatal
+error included); a restore that fails keeps the cycle's samples, each verified on its processor, sends no status, is
+counted (bit 7 of the devices line's mask at the start and at a `Resume`) and is tried again after the next cycle
+(N3B-F02, N3F-F04). On Windows 11 with more than 64 logical processors a pin confines the thread to one processor
+group, and the restore returns it to that group's earlier mask, not to a multi-group default *(inferred, unverified;
+gate-checklists.md §13, CP2G-12)*. A failed MSR read leaves that value absent; three in a row hold the MSR back, on
+that core for a per-core MSR, for 60 s (N3B-F06), and each failed retry doubles the hold-back up to 1 h: 8 reads of a
+refused MSR in the first hour, then one an hour; a read that succeeds clears it, and a start or `Resume` arms it again
+(N3F-F02). Every module error is treated alike until the CP.2 gate records the module's code for a general-protection
+fault (N3B-F10; [../security/gate-checklists.md](../security/gate-checklists.md) §13, CP2G-05). A bus `Session`
+exists only while that mutex is held and refuses a
 call of another bus (fatal); its constructor is private to `pawnio_helper.rs`, and the only sessions are made inside
 `locks.with_bus` and, without a bus, by the IntelMSR cycle (N3B-F05). Each call's module is named by its own arm
 (`Call::module`). A fuse of 2000 calls per second ends a looping helper. The fuse is checked for a whole sequence (one slot's detection, one EC
@@ -532,8 +568,11 @@ failed check is a problem (exit code 1). An account that the device's DACL admit
 Administrators group enabled; an elevated token without that group is refused and still checked) is not checked and
 the line says so (SG5-F08, `doctor::own_account`): its open would read "exposed" whatever the device's rights. A
 token that cannot be read is checked as before, and the line adds "account not classified" with the error. The
-check is injected into `doctor::run`, so the unit tests use fakes; the CLI test of the `doctor` command opens the
-real device as the user, which DEC-105 accepts as harmless (a refused open). No other test opens the PawnIO device.
+rule is `perfy_win::token::is_privileged`, shared with the window's PawnIO line on Sensors & coverage, which reads
+"not checked" in a window run as administrator, and with `perfy-probe` (BC-2401, N3-SG5R-06). The check is injected
+into `doctor::run` and `ui::local::pawnio_check`, so the unit tests use fakes; the CLI test of the `doctor` command
+and the window's `hw_the_local_facts_of_this_machine` (hw tier) open the real device as the user, which DEC-105
+accepts as harmless (a refused open). No other test opens the PawnIO device.
 
 ### 6.2 Staged PawnIO batch (after SG5)
 
@@ -622,10 +661,13 @@ only afterwards, by the staged `msi-upgrade-pawnio` step (M9.14).
   decoder (`the_cooler_module_has_no_output_encoder`).
 - Device I/O (SG1-F16): `perfy_win::device` opens device handles for query or read access only (`Access`) and sends
   only the read-only control codes of `device::ControlCode` (storage property, device number and failure
-  prediction; volume disk extents; Energy Meter version, metadata and measurement). `ioctl` takes that enum, not a number, so a new code
+  prediction; volume disk extents; Energy Meter version, metadata and measurement; battery tag and battery
+  information, LAP-01). `ioctl` takes that enum, not a number, so a new code
   needs a reviewed change in that one list; the unit tests refuse write-capable codes (`FSCTL_SET_REPARSE_POINT`,
-  disk layout, pass-through, protocol command, set property). The raw form exists only in `cfg(test)` code that
-  prepares file-system fixtures.
+  disk layout, pass-through, protocol command, set property, battery set information and charging-source change).
+  The battery queries wait 0 ms for a tag and name three information levels only (`perfy_win::battery`: static
+  information, device name, maker; never the unique ID, serial number or manufacture date). The raw form exists only
+  in `cfg(test)` code that prepares file-system fixtures.
 - Shared buses: SMU reads at most 1 Hz; bus mutexes with timeouts; contended samples are marked `Contended`.
 - Tests that touch exclusive hardware run in nextest groups with `max-threads = 1`: `amd-smu`, `superio-smbus`,
   `hid-kraken`, `etw`.
@@ -726,7 +768,7 @@ Staged steps (`scripts/admin/steps`, each with `-Staging` and `-ReaderSid` only,
 |---|---|---|
 | `probe-service.ps1` | `payload/perfy-probe.exe` | `Invoke-PerfyProbeServiceStep`: probe folder, image under Program Files, three service runs, one SYSTEM-task run, cleanup and assertions |
 | `rm-probe.ps1` | `payload/rm_probe.exe` (release build with feature `rmsdk`) | `Invoke-PerfyRmProbeStep`: probe folder, `rm_probe` once from a SYSTEM task, result files copied, folder removed; `-Variants` (default `enabled-set,strict`, the batch-1 set; M0b.5b) |
-| `run-elevated-tests.ps1` | `payload/perfy_elevated_tests-<16 hex>.exe` | `Invoke-PerfyElevatedTestStep`: every test of every staged test binary with libtest `--exact`, one at a time |
+| `run-elevated-tests.ps1` | `payload/perfy_elevated_tests-<16 hex>.exe` | `Invoke-PerfyElevatedTestStep`: the `v9_*` tests (`Select-PerfyElevatedTestName`, N3F-F03) of every staged test binary with libtest `--exact`, one at a time |
 | `m0b5-batch.ps1` | the three payloads above | the one M0b.5 batch: the `rm_probe` pins are checked among the preconditions (exit 2 before anything runs, SG1A-F09); the PATH fix first (the batch stops if it fails, so that no probe runs with the writable PATH entry), then the probe service, `rm_probe` and the elevated tests through `Invoke-PerfyBatchPart` (each part recorded in one result JSON; an `rm_probe` side effect, exit 5, a SYSTEM task of either probe part that did not end cleanly, or an exception in either probe part stops the batch, step `batch-stopped`, SG1A-F03, SG1S-F02); carries the same `rm_probe` pins as `rm-probe.ps1` (checked by `StepScripts.Tests.ps1`) |
 | `m0b5b-batch.ps1` | `payload/rm_probe.exe`, `payload/perfy_elevated_tests-<16 hex>.exe` | batch 2 of M0b.5 (M0b.5b, below): the same structure and checks as `m0b5-batch.ps1`, a byte-identical pin block, and two more preconditions: a valid variant list and the PATH fix of batch 1 still holding (`Assert-PerfyPathAclHeld`, read-only); parts: the elevated tests, then `rm_probe` with `enabled-set,no-com-preset,base-priority,relaxed,dyncode`; no PATH fix and no probe service |
 | `m0b5c-batch.ps1` | `payload/rm_probe.exe` (release build with feature `rmsdk`) | batch 3 of M0b.5 (M0b.5c, below): the structure and preconditions of `m0b5b-batch.ps1` (byte-identical pin block, variant list, PATH fix still held) plus the configuration lists checked per part; parts: the SYSTEM part of `rm_probe --wksta-diag` from a one-shot task, the administrator part run directly, then `rm_probe` with `enabled-set,preload` (20 s idle, 20 s load); no PATH fix, no probe service, no elevated tests |
@@ -763,6 +805,12 @@ Probe service (`Invoke-PerfyProbeServiceStep`, SG1-07 to SG1-09):
    owner and DACL read back): root `O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;<Perfy SID>)`, probe
    `O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;<Perfy SID>)`. Choice: no take-over before the rename
    (the rename needs only FILE_DELETE_CHILD on ProgramData; a take-over would need SeTakeOwnershipPrivilege enabled).
+   Each item moved aside is recorded as soon as it moves; the cleanup of the probe-service, rm-probe and wksta-system
+   parts renames the first one, the item found before the step, back to `Perfy` once the step's own folders are
+   removed and the name is free (`Get-PerfyQuarantineRestoreAction`, BC-2620), as the setup's rollback does: it may
+   be the data root of an installed or uninstalled Perfy. An item that appeared while the step ran stays moved aside.
+   The leftover check runs after that restore and does not count what is back at the root's path as a folder of the
+   step (`Invoke-PerfyProbeFolderCleanup`, N4-PS-05).
 3. `Install-PerfyProbeImage`: an existing `C:\Program Files\Perfy` stops the step (choice: refuse rather than
    quarantine, because Program Files is admin-only, so an existing folder is an install); `Perfy` and `Perfy\probe`
    are created with `O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;<Perfy SID>)`; the image is copied with
@@ -801,7 +849,8 @@ Probe service (`Invoke-PerfyProbeServiceStep`, SG1-07 to SG1-09):
    recorded folder, deepest first (`Remove-PerfyCreatedFolder`: only when owner and DACL are still the created ones;
    direct files deleted one by one, no recursion, refused if a subfolder or reparse point appears). Final steps,
    recorded on the failure paths too (SG1A-F07): `cleanup`, `no-service-sid-member` (558 and 559 read back by SID),
-   `service-removed`, `folders-removed` (every created folder, under ProgramData and Program Files).
+   `service-removed`, `folders-removed` (every created folder, under ProgramData and Program Files, judged after the
+   item found at the root is back).
 
 `rm_probe` (`crates/perfy-broker/src/rm_probe.rs`, SG1-08, SG1-12): every pin is a command-line argument written in
 the committed step script (`$Pins` in `rm-probe.ps1`, the identical block in `m0b5-batch.ps1` and `m0b5b-batch.ps1`: the SDK's `bin` folder,
@@ -823,14 +872,17 @@ Win32k disable for the compatibility record; System32-only PATH; detached, no co
 working folder; variants below), generates the 32-thread load itself during the second half of a diagnostic run, and
 logs `\Energy Meter(*)\Power` at 1 Hz to an invariant CSV. After
 each helper it snapshots again and compares with the previous snapshot (SG1A-F03, option A): a new service, a
-changed type, image path or start type of any service or driver, a state change of any driver, or a
-change of the pinned driver's configuration is a side effect; a foreign service that vanished is recorded, not a
-side effect (DEC-154, BC-2512). The SCM snapshot does not show a direct registry write,
+changed image path or start type of any service or driver, a type change with a driver bit before or after, a state
+change of any driver, or a change of the pinned driver's configuration is a side effect; a foreign service that
+vanished (DEC-154, BC-2512) and an SCM type change between two Win32-only types (DEC-165, BC-2731) are not side
+effects, and the probe does not record them in its result. The SCM snapshot does not show a direct registry write,
 which takes effect at the next boot, so the coordinator also snapshots the service keys read-only
 (`perfy_win::svcreg`, SG1S-F03, option A): every subkey of `HKLM\SYSTEM\CurrentControlSet\Services` with its
 last-write time (from `RegEnumKeyExW`) and the raw `ImagePath`, `Start`, `Type` and `ObjectName` (no expansion); a new
 key (or the pinned driver's vanished key), a changed value, a key that became readable or unreadable, a changed last-write time (another value
-of the key, such as `FailureCommand`, or a subkey was written) and a failed snapshot are side effects too. Measured
+of the key, such as `FailureCommand`, or a subkey was written) and a failed snapshot are side effects too; a changed
+`Type` value is one also between two Win32-only types (DEC-165 exempts the SCM's reported type only, SVC-F01).
+Measured
 non-elevated on 2026-10-04: 849 keys, all readable, no last-write time changed in 180 s of idle; the key count is
 recorded as `service_keys`. Residual: a value written in a subkey (for example `Parameters\ServiceDll`) changes only
 that subkey's last-write time and is not compared. On any side effect the remaining variants are skipped, and the result is `Disabled{UnexpectedSideEffect}` (exit 5) with every difference listed by name. State changes of Win32

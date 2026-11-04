@@ -1980,6 +1980,7 @@ mod tests {
                     gpu: None,
                     session: None,
                     in_run: false,
+                    run_render: false,
                 };
                 out.put_processes(perfy_model::process::ProcessTick {
                     rows: vec![row; usize::try_from(second).unwrap_or(0)],

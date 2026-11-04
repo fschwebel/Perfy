@@ -1,14 +1,16 @@
 //! The Hardware support card, first on Sensors & coverage, and its line on Now (ui.md §3.8.1, DEC-151): one row
 //! per component from [`crate::ui::support::assess`] with its state, the device it names and one line per missing
-//! or unchecked part, then the invitation to report on Perfy's GitHub project page (named in words: the window has
-//! no network and shows no link) with the button that saves the redacted report to the Documents folder
-//! (HW-REPORT-BUTTON, [`crate::ui::report_save`]).
+//! or unchecked part, the button that copies those rows for an issue (HR-2: redacted and escaped as the hardware
+//! report's "Hardware support" section, `cli::hwreport::copy_text`), then the invitation to report on Perfy's GitHub
+//! project page (named in words: the window has no network and shows no link) with the button that saves the
+//! redacted report to the Documents folder (HW-REPORT-BUTTON, [`crate::ui::report_save`]).
 
 use crate::ui::app::App;
 use crate::ui::support::{self, Component, LineKind, Row, State, Support};
 use crate::ui::tone::Tone;
 use crate::ui::widgets;
 use eframe::egui::{self, RichText};
+use std::collections::BTreeMap;
 
 /// The card's title.
 pub const TITLE: &str = "Hardware support";
@@ -19,18 +21,44 @@ pub const SUMMARY: &str = "Hardware support summary";
 /// The accessible name of the invitation.
 pub const INVITATION_NAME: &str = "Hardware support invitation";
 
-/// The invitation, last in the card.
+/// The button that copies the card's rows to the clipboard (HR-2).
+pub const COPY_LINES: &str = "Copy these lines";
+
+/// The accessible name of the line under it, which says what was copied.
+pub const COPY_STATUS: &str = "Copy status";
+
+/// The line under "Copy these lines" after a copy of `rows` rows.
+pub fn copied(rows: usize) -> String {
+    format!("Copied the {rows} rows to the clipboard, redacted.")
+}
+
+/// The invitation, last in the card: it names both buttons and what their redaction removes.
 pub const INVITATION: &str = "If Perfy does not support a component of this computer, or only in part, please open \
-                              an issue on Perfy's GitHub project page: name the component and copy its lines \
-                              above, then attach the report that \"Save the report\" writes to your Documents \
-                              folder. The report is redacted: it holds no user or computer names, profile paths, \
-                              e-mail addresses, SIDs, UUIDs or MAC addresses. Read it before you send it.";
+                              an issue on Perfy's GitHub project page: paste the lines that \"Copy these lines\" \
+                              copies, then attach the report that \"Save the report\" writes to your Documents \
+                              folder. Both are redacted: they hold no user or computer names, profile paths, e-mail \
+                              addresses, SIDs, UUIDs, MAC addresses or network adapter names. Read them before you \
+                              send them.";
 
 pub use crate::ui::report_save::{OPEN_FOLDER, SAVE_REPORT, STATUS_NAME as REPORT_STATUS};
 
-/// The line of a card drawn while the service is not connected.
+/// The line of a card drawn while the service is not connected, from the last status it sent.
 pub const DISCONNECTED: &str =
     "Not connected: these states come from the last status the service sent.";
+
+/// The line of a card drawn while the service is not connected and sent no status yet (LV-13, BC-2855: the card
+/// said its states came from a last status that was never received).
+pub const DISCONNECTED_NO_STATUS: &str = "Not connected: no status received from the service yet.";
+
+/// The "Not connected" line of the card, the copied lines and the hardware report: [`DISCONNECTED`] when a status
+/// was received, else [`DISCONNECTED_NO_STATUS`].
+pub fn disconnected_line(has_status: bool) -> &'static str {
+    if has_status {
+        DISCONNECTED
+    } else {
+        DISCONNECTED_NO_STATUS
+    }
+}
 
 /// The accessible name of the Now line.
 pub const NOTICE: &str = "Hardware support notice";
@@ -61,7 +89,7 @@ pub fn state_tone(state: State) -> Tone {
     match state {
         State::Supported => Tone::Good,
         State::Partial | State::NotSupported => Tone::Attention,
-        State::Absent | State::NotChecked => Tone::Weak,
+        State::Absent | State::NotChecked | State::Off => Tone::Weak,
     }
 }
 
@@ -103,10 +131,27 @@ fn cell<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) 
 pub fn card(ui: &mut egui::Ui, app: &mut App) {
     let assessed = support::assess(&support::Input::from_model(&app.model));
     let live = app.model.is_connected();
+    let has_status = app.model.status.is_some();
+    // DEC-157: the lesson of Know your PC behind each row with a limitation.
+    let inputs = crate::ui::pages::learn::Inputs::of(app);
+    let machine = inputs.machine();
+    let lessons = crate::ui::learn::catalogue();
+    let why: BTreeMap<Component, String> = assessed
+        .rows
+        .iter()
+        .filter(|r| support::explains(r))
+        .filter_map(|r| {
+            let lesson = lessons.for_support(&machine, r.component.key())?;
+            Some((r.component, lesson.id.clone()))
+        })
+        .collect();
     let rect = ui
         .scope(|ui| {
             crate::ui::pages::sensors::page_card(ui, TITLE, |ui| {
-                body(ui, &assessed, live);
+                body(ui, &assessed, (live, has_status), &why);
+                copy_row(ui, app);
+                ui.separator();
+                widgets::named_value(ui, INVITATION_NAME, INVITATION, false);
                 report_row(ui, app);
             })
         })
@@ -119,11 +164,30 @@ pub fn card(ui: &mut egui::Ui, app: &mut App) {
     if asked {
         ui.scroll_to_rect(rect, Some(egui::Align::TOP));
     }
+    if let Some(lesson) = ui.ctx().data_mut(|d| d.remove_temp::<String>(why_id())) {
+        app.learn.open(&lesson);
+        app.page = crate::ui::app::Page::Learn;
+    }
 }
 
-fn body(ui: &mut egui::Ui, assessed: &Support, live: bool) {
+/// The key of a row's "Why?" click: the lesson to open on Know your PC.
+fn why_id() -> egui::Id {
+    egui::Id::new("perfy-hardware-support-why")
+}
+
+/// The accessible name of a row's "Why?": `CPU why`.
+pub fn why_name(c: Component) -> String {
+    format!("{} why", c.title())
+}
+
+fn body(
+    ui: &mut egui::Ui,
+    assessed: &Support,
+    (live, has_status): (bool, bool),
+    why: &BTreeMap<Component, String>,
+) {
     if !live {
-        ui.label(RichText::new(DISCONNECTED).weak());
+        ui.label(RichText::new(disconnected_line(has_status)).weak());
     }
     widgets::named_value(ui, SUMMARY, &assessed.summary(), false);
     ui.add_space(4.0);
@@ -132,11 +196,47 @@ fn body(ui: &mut egui::Ui, assessed: &Support, live: bool) {
     let gap = ui.spacing().item_spacing.x;
     let key_width = (width * 0.25).clamp(90.0, 180.0);
     for row in &assessed.rows {
-        component(ui, row, live, key_width - gap, width - key_width - gap);
+        component(
+            ui,
+            row,
+            live,
+            why.get(&row.component).map(String::as_str),
+            (key_width - gap, width - key_width - gap),
+        );
         ui.add_space(2.0);
     }
-    ui.separator();
-    widgets::named_value(ui, INVITATION_NAME, INVITATION, false);
+}
+
+/// The button that copies the card's rows for the body of an issue, and under it, on a line of its own (BC-305),
+/// what it copied (HR-2). The rows are assessed again with the facts redacted (`Redactor::inventory_value`: an
+/// adapter's alias is the user's free text) and written as the hardware report's "Hardware support" section
+/// (`cli::hwreport::copy_text`): redacted and escaped, so no link, image or HTML can come from a device string.
+fn copy_row(ui: &mut egui::Ui, app: &mut App) {
+    ui.add_space(2.0);
+    if ui
+        .button(COPY_LINES)
+        .on_hover_text("Copies the rows above, redacted, for the body of an issue")
+        .clicked()
+    {
+        let redactor = crate::cli::redact::Redactor::from_env();
+        let assessed = support::assess(
+            &support::Input::from_model(&app.model)
+                .map_facts(|k, v| redactor.inventory_value(k, v)),
+        );
+        let text = crate::cli::hwreport::copy_text(
+            &assessed,
+            &perfy_model::build::version_text(),
+            app.clock.now_utc(),
+            (app.model.is_connected(), app.model.status.is_some()),
+            Some(&redactor),
+        );
+        ui.ctx().copy_text(text);
+        app.support_copied = Some(assessed.rows.len());
+    }
+    if let Some(rows) = app.support_copied {
+        let text = copied(rows);
+        named(ui, COPY_STATUS, RichText::new(&text).weak(), &text);
+    }
 }
 
 /// The button that saves the redacted report, and under it what happened: the file it wrote with "Open the folder",
@@ -177,13 +277,22 @@ fn report_row(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
-fn component(ui: &mut egui::Ui, row: &Row, live: bool, key_width: f32, value_width: f32) {
+fn component(
+    ui: &mut egui::Ui,
+    row: &Row,
+    live: bool,
+    why: Option<&str>,
+    (key_width, value_width): (f32, f32),
+) {
     let c = row.component;
     ui.horizontal_top(|ui| {
         cell(ui, key_width, |ui| {
             ui.horizontal(|ui| {
                 let tone = state_tone(row.state);
-                if tone == Tone::Weak {
+                // DEC-166: an Off component has a neutral dot, so that its row lines up with the rows that read.
+                if row.state == State::Off {
+                    widgets::dot(ui, Tone::Weak.colour(ui));
+                } else if tone == Tone::Weak {
                     widgets::dot_space(ui);
                 } else if live {
                     widgets::dot(ui, tone.colour(ui));
@@ -215,9 +324,22 @@ fn component(ui: &mut egui::Ui, row: &Row, live: bool, key_width: f32, value_wid
                 let text = RichText::new(&line.text);
                 let text = match line.kind {
                     LineKind::Missing | LineKind::Unchecked => text,
-                    LineKind::NotNow | LineKind::Note => text.weak(),
+                    LineKind::NotNow | LineKind::Note | LineKind::Off => text.weak(),
                 };
                 named(ui, &line_name(c, i), text, &line.text);
+            }
+            if let Some(lesson) = why {
+                let r = ui
+                    .small_button(crate::ui::pages::advice::WHY)
+                    .on_hover_text(
+                        "Opens the topic of Know your PC that explains what Perfy reads and why",
+                    );
+                let name = why_name(c);
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+                if r.clicked() {
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(why_id(), lesson.to_owned()));
+                }
             }
         });
     });

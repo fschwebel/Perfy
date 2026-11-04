@@ -58,28 +58,97 @@ pub fn is_expected(reason: ReasonCode) -> bool {
     EXPECTED_REASONS.contains(&reason)
 }
 
-/// The tone of a reason: expected absences weak; another tool holding the bus, a temporary fault, which heal by
-/// themselves, and a part of the collector that runs without its runtime or store (R28b-F02), to look at; every other reason (a stopped broker or driver, a hung or crashing source, a refused
-/// runtime, an exposed device) a failure.
-pub fn reason_tone(reason: ReasonCode) -> Tone {
+/// Where a source stands (DEC-166, ui.md §4): the one classification every page draws a source's state from, so
+/// that a lasting stop reads "off" once instead of an error per row (BC-2750).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Ok: it reads.
+    Reads,
+    /// Switched off until someone acts: Perfy's safety check after a side effect (`UnexpectedSideEffect`, the
+    /// broker's `Disabled`), or turned off in the configuration (`DisabledByConfig`, any `Disabled` status).
+    Off,
+    /// Not installed, not present, not built or not in this session: normal on this computer.
+    NotHere,
+    /// A passing state that heals by itself: another tool holds the bus, a failed read, a hung or panicked source
+    /// being restarted, a part of the collector retried; also Degraded (it still reads in part).
+    Passing,
+    /// A real fault until it is fixed: a stopped broker or driver, a crash loop, a refused vendor component.
+    Fault,
+}
+
+/// The standing of an Unavailable source for `reason`. Every reason is listed (no catch-all), so that a new
+/// reason code must be classified here before the window builds.
+pub fn reason_standing(reason: ReasonCode) -> Standing {
+    use ReasonCode::*;
     match reason {
-        r if is_expected(r) => Tone::Weak,
-        ReasonCode::Contended | ReasonCode::Transient | ReasonCode::PartRestarting => {
-            Tone::Attention
-        }
-        _ => Tone::Failure,
+        UnexpectedSideEffect | DisabledByConfig => Standing::Off,
+        NotPresent | NotSupported | NeedsUserSession | NoUserLoggedOn | NoAgentInSession
+        | VendorRuntimeMissing | BuiltWithoutFeature => Standing::NotHere,
+        Contended | Transient | Hung | Panicked | PartRestarting => Standing::Passing,
+        NeedsElevation
+        | VersionNotAllowListed
+        | SignatureInvalid
+        | HashNotAllowListed
+        | UnsafeDirectoryAcl
+        | DriverNotRunning
+        | BrokerNotRunning
+        | OsBuildNotAllowed
+        | CrashLoop
+        | ExposedToNonAdmins => Standing::Fault,
     }
 }
 
-/// The tone of a source's status: Ok good, Disabled weak, Degraded to look at, Unavailable by its reason
-/// ([`reason_tone`]).
-pub fn status_tone(status: &SourceStatus) -> Tone {
+/// The standing of a source's status: Ok reads, Disabled is off, Degraded passing (it still reads in part),
+/// Unavailable by its reason ([`reason_standing`]).
+pub fn standing(status: &SourceStatus) -> Standing {
     match status {
-        SourceStatus::Ok => Tone::Good,
-        SourceStatus::Disabled { .. } => Tone::Weak,
-        SourceStatus::Degraded { .. } => Tone::Attention,
-        SourceStatus::Unavailable { reason, .. } => reason_tone(*reason),
+        SourceStatus::Ok => Standing::Reads,
+        SourceStatus::Disabled { .. } => Standing::Off,
+        SourceStatus::Degraded { .. } => Standing::Passing,
+        SourceStatus::Unavailable { reason, .. } => reason_standing(*reason),
     }
+}
+
+/// Whether `status` is Perfy's safety stop of a broker source (`UnexpectedSideEffect`): off until an
+/// administrator removes the mark the broker wrote (`PawnioDisabled`, `RmsdkDisabled`). The broker publishes this
+/// reason only with its `Disabled` state, which the collector forwards as Unavailable (ui.md §4).
+pub fn safety_stop(status: &SourceStatus) -> bool {
+    standing(status) == Standing::Off && status.reason() == Some(ReasonCode::UnexpectedSideEffect)
+}
+
+/// The tone of a standing on the pages that only report it: an off source and an expected absence weak, a passing
+/// state to look at, a fault a failure.
+pub fn standing_tone(standing: Standing) -> Tone {
+    match standing {
+        Standing::Reads => Tone::Good,
+        Standing::Off | Standing::NotHere => Tone::Weak,
+        Standing::Passing => Tone::Attention,
+        Standing::Fault => Tone::Failure,
+    }
+}
+
+/// The tone of a source where the user can act on it (its Sensors & coverage row, Now's off notice): a safety
+/// stop is to look at (the row says how to turn it back on); every other state as [`status_tone`].
+pub fn action_tone(status: &SourceStatus) -> Tone {
+    if safety_stop(status) {
+        Tone::Attention
+    } else {
+        status_tone(status)
+    }
+}
+
+/// The tone of a reason ([`reason_standing`], [`standing_tone`]): expected absences and an off source weak; another
+/// tool holding the bus, a temporary fault, a hung or panicked source being restarted and a part of the collector
+/// that runs without its runtime or store (R28b-F02), to look at; every other reason (a stopped broker or driver, a
+/// crash loop, a refused runtime, an exposed device) a failure.
+pub fn reason_tone(reason: ReasonCode) -> Tone {
+    standing_tone(reason_standing(reason))
+}
+
+/// The tone of a source's status ([`standing`], [`standing_tone`]): Ok good, Disabled weak, Degraded to look at,
+/// Unavailable by its reason.
+pub fn status_tone(status: &SourceStatus) -> Tone {
+    standing_tone(standing(status))
 }
 
 /// The sources the agent provides in the console session (`nvml`: the NVIDIA GPUs, CP.1).
@@ -163,24 +232,107 @@ mod tests {
     use super::*;
 
     #[test]
-    fn expected_reasons_are_weak_contention_is_attention_and_the_rest_fails() {
+    fn expected_reasons_are_weak_passing_states_attention_and_the_rest_fails() {
         for r in EXPECTED_REASONS {
             assert_eq!(reason_tone(r), Tone::Weak, "{r:?}");
         }
-        assert_eq!(reason_tone(ReasonCode::Contended), Tone::Attention);
-        assert_eq!(reason_tone(ReasonCode::Transient), Tone::Attention);
-        assert_eq!(reason_tone(ReasonCode::PartRestarting), Tone::Attention);
+        // DEC-166: a hung or panicked source is restarted with backoff, as the Hardware support card says.
+        for r in [
+            ReasonCode::Contended,
+            ReasonCode::Transient,
+            ReasonCode::PartRestarting,
+            ReasonCode::Hung,
+            ReasonCode::Panicked,
+        ] {
+            assert_eq!(reason_tone(r), Tone::Attention, "{r:?}");
+        }
         for r in [
             ReasonCode::BrokerNotRunning,
             ReasonCode::DriverNotRunning,
-            ReasonCode::Hung,
-            ReasonCode::Panicked,
             ReasonCode::CrashLoop,
             ReasonCode::SignatureInvalid,
             ReasonCode::ExposedToNonAdmins,
         ] {
             assert_eq!(reason_tone(r), Tone::Failure, "{r:?}");
         }
+    }
+
+    /// DEC-166 (BC-2750): every reason code has one standing, pinned by a golden table so that a change of class
+    /// is a reviewed diff; the match in [`reason_standing`] has no catch-all, so a new code must be classified.
+    #[test]
+    fn every_reason_code_has_one_standing() {
+        let mut table = String::new();
+        for r in ReasonCode::all() {
+            let st = reason_standing(*r);
+            table.push_str(&format!(
+                "{:>2} {r:?}: {st:?}, {:?}\n",
+                r.code(),
+                reason_tone(*r)
+            ));
+        }
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/standing.txt");
+        perfy_testkit::golden::assert_text(&path, &table);
+    }
+
+    /// DEC-166: the window reads an Unavailable `UnexpectedSideEffect` as Off because the broker publishes that
+    /// reason only with its `Disabled` state (the collector forwards every non-running broker state as
+    /// Unavailable). This pins that inference to the broker's source: every publish of the reason in the
+    /// supervisor names `State::Disabled` just before it, and the wire documents the pair. A broker change that
+    /// used the reason for a passing state fails here, so the window's wording would be revisited.
+    #[test]
+    fn the_broker_publishes_its_safety_stop_only_as_disabled() {
+        let supervisor = include_str!("../../../perfy-broker/src/broker/supervisor.rs");
+        let lines: Vec<&str> = supervisor.lines().collect();
+        let mut publishes = 0;
+        for (i, line) in lines.iter().enumerate() {
+            if !line.contains("Some(ReasonCode::UnexpectedSideEffect)") {
+                continue;
+            }
+            publishes += 1;
+            let before = lines.get(i.saturating_sub(2)..i).unwrap_or_default();
+            assert!(
+                before.iter().any(|l| l.trim() == "State::Disabled,"),
+                "supervisor.rs line {}: UnexpectedSideEffect published without State::Disabled",
+                i + 1
+            );
+        }
+        assert!(publishes >= 2, "{publishes} publishes found");
+        let wire = include_str!("../../../perfy-wire/src/broker.rs");
+        assert!(wire.contains(
+            "/// The source is switched off until an administrator re-enables it (`UnexpectedSideEffect`)."
+        ));
+    }
+
+    /// DEC-166: the broker's safety stop reads Off whether it arrives as Unavailable (the collector's fold of the
+    /// broker's `Disabled`) or as Disabled, weak where it is reported and to look at where the user can act; a
+    /// configuration switch-off is Off and weak on both.
+    #[test]
+    fn a_safety_stop_is_off_and_to_look_at_where_the_user_can_act() {
+        let stop = SourceStatus::Unavailable {
+            reason: ReasonCode::UnexpectedSideEffect,
+            detail: "1 side effect(s): service X changed type".to_owned(),
+        };
+        assert_eq!(standing(&stop), Standing::Off);
+        assert!(safety_stop(&stop));
+        assert_eq!(status_tone(&stop), Tone::Weak);
+        assert_eq!(action_tone(&stop), Tone::Attention);
+        let disabled = SourceStatus::Disabled {
+            reason: ReasonCode::UnexpectedSideEffect,
+        };
+        assert!(safety_stop(&disabled));
+        let config = SourceStatus::Disabled {
+            reason: ReasonCode::DisabledByConfig,
+        };
+        assert_eq!(standing(&config), Standing::Off);
+        assert!(!safety_stop(&config));
+        assert_eq!(action_tone(&config), Tone::Weak);
+        let degraded = SourceStatus::Degraded {
+            reason: ReasonCode::UnexpectedSideEffect,
+            detail: String::new(),
+        };
+        assert_eq!(standing(&degraded), Standing::Passing);
+        assert!(!safety_stop(&degraded));
     }
 
     #[test]

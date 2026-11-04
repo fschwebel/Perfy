@@ -27,19 +27,55 @@ try {
     $names = @(Get-PerfyLibtestName -Line $lines)
     Assert-That (($names -join ',') -ceq 'tests::v9_swapped_payload_is_refused,tests::a') ('test names: ' + ($names -join ','))
     Assert-That (@(Get-PerfyLibtestName -Line @()).Count -eq 0) 'no output, no test'
-    # M0b5B-F02: the staged runner skips the non-elevated user_* tests.
-    $selected = @(Select-PerfyElevatedTestName -Name @('tests::v9_swapped_payload_is_refused', 'tests::user_module_paths', 'user_x', 'tests::not_user_y'))
-    Assert-That (($selected -join ',') -ceq 'tests::v9_swapped_payload_is_refused,tests::not_user_y') ('elevated tests selected: ' + ($selected -join ','))
-    # N3B-F01: the pawnio_* tests start the staged broker on real hardware; only an explicit -IncludePawnio keeps them.
-    $hardware = @('tests::v9_staging_folder_is_admin_only', 'tests::pawnio_intel_msr_is_never_loaded_without_its_pin', 'pawnio_x', 'tests::user_y', 'tests::not_pawnio_z')
-    $selected = @(Select-PerfyElevatedTestName -Name $hardware)
-    Assert-That (($selected -join ',') -ceq 'tests::v9_staging_folder_is_admin_only,tests::not_pawnio_z') ('pawnio tests are skipped by default: ' + ($selected -join ','))
-    $selected = @(Select-PerfyElevatedTestName -Name $hardware -IncludePawnio)
-    Assert-That (($selected -join ',') -ceq 'tests::v9_staging_folder_is_admin_only,tests::pawnio_intel_msr_is_never_loaded_without_its_pin,pawnio_x,tests::not_pawnio_z') ('-IncludePawnio keeps them, never user_*: ' + ($selected -join ','))
-    Assert-That (@(Select-PerfyElevatedTestName -Name @('tests::pawnio_only')).Count -eq 0) 'a binary with only pawnio tests selects none'
-    # The runner step passes no -IncludePawnio: its selection is the default one.
-    $runner = (Get-Command -Name Invoke-PerfyElevatedTestStep).Definition
-    Assert-That (-not $runner.Contains('IncludePawnio')) 'the elevated-test step never includes the pawnio tests'
+    # N3F-F03 (BC-1190): the staged runner selects the v9_* tests only, by an allow-list of the name's last segment
+    # (case-sensitive). The user_* tests are non-elevated by design (M0b5B-F02), the pawnio_* tests start the staged
+    # broker on real hardware (N3B-F01), and a name with any other prefix, in any case or under a module named
+    # pawnio, is not selected either.
+    $names = @('tests::v9_a', 'v9_b', 'tests::pawnio::hw_in_a_module', 'tests::Pawnio_upper', 'tests::PAWNIO_UPPER', 'tests::V9_upper', 'v9_mod::pawnio_x', 'tests::xv9_y', 'tests::hw_starts_the_broker', 'tests::user_x', 'tests::not_user_y', 'tests::pawnio_intel_msr_is_never_loaded_without_its_pin', 'tests::v9_swapped_payload_is_refused')
+    $selected = @(Select-PerfyElevatedTestName -Name $names)
+    Assert-That (($selected -join ',') -ceq 'tests::v9_a,v9_b,tests::v9_swapped_payload_is_refused') ('elevated tests selected: ' + ($selected -join ','))
+    Assert-That (@(Select-PerfyElevatedTestName -Name @('tests::pawnio_only', 'tests::user_only')).Count -eq 0) 'a binary without v9_ tests selects none'
+    Assert-That (@(Select-PerfyElevatedTestName -Name @()).Count -eq 0) 'no test, no selection'
+    # No switch widens the selection: neither an abbreviation nor a key splatted at run time binds one.
+    Assert-That (Test-ErrorMessage { Select-PerfyElevatedTestName -Name @('tests::pawnio_x') -Inc } "'Inc'") 'an abbreviated switch is refused'
+    $splat = @{ Name = @('tests::pawnio_x'); ('Include' + 'Pawnio') = $true }
+    Assert-That (Test-ErrorMessage { Select-PerfyElevatedTestName @splat } "'IncludePawnio'") 'a splatted switch is refused'
+
+    # N3F-F03: the step's selection, checked on the parsed module instead of its text. Invoke-PerfyElevatedTestStep
+    # holds exactly one Select-Perfy*TestName command: Select-PerfyElevatedTestName with -Name as its only parameter
+    # and nothing splatted; Select-PerfyElevatedTestName declares -Name only; no other function of the module and no
+    # step script passes --exact.
+    $tokens = $null
+    $parseErrors = $null
+    $modulePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'PerfyAdmin.psm1'
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($modulePath, [ref]$tokens, [ref]$parseErrors)
+    Assert-That (@($parseErrors).Count -eq 0) 'the module parses'
+    $functions = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
+    $step = @($functions | Where-Object { $_.Name -ceq 'Invoke-PerfyElevatedTestStep' })
+    Assert-That ($step.Count -eq 1) 'one Invoke-PerfyElevatedTestStep'
+    $selections = @($step | ForEach-Object { $_.Body.FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst]) -and ([string]$n.GetCommandName() -like 'Select-Perfy*TestName') }, $true) })
+    Assert-That ($selections.Count -eq 1) ('one selection command in the step: ' + $selections.Count)
+    foreach ($call in $selections) {
+        Assert-That ($call.GetCommandName() -ceq 'Select-PerfyElevatedTestName') ('the step selects with ' + $call.GetCommandName())
+        $bound = @($call.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] } | ForEach-Object { $_.ParameterName })
+        Assert-That (($bound -join ',') -ceq 'Name') ('the selection binds only -Name: ' + ($bound -join ','))
+        $splatted = @($call.CommandElements | Where-Object { ($_ -is [System.Management.Automation.Language.VariableExpressionAst]) -and $_.Splatted })
+        Assert-That ($splatted.Count -eq 0) 'nothing is splatted into the selection'
+    }
+    $declared = @($functions | Where-Object { $_.Name -ceq 'Select-PerfyElevatedTestName' } | ForEach-Object { $_.Body.ParamBlock.Parameters } | ForEach-Object { $_.Name.VariablePath.UserPath })
+    Assert-That (($declared -join ',') -ceq 'Name') ('Select-PerfyElevatedTestName declares: ' + ($declared -join ','))
+    $passesExact = {
+        param($n)
+        if (($n -is [System.Management.Automation.Language.StringConstantExpressionAst]) -or ($n -is [System.Management.Automation.Language.ExpandableStringExpressionAst])) { return $n.Value.Contains('--exact') }
+        return $n.Extent.Text -ceq '--exact'
+    }
+    $exactIn = @($functions | Where-Object { ($_.Name -cne 'Invoke-PerfyElevatedTestStep') -and (@($_.Body.FindAll($passesExact, $true)).Count -gt 0) } | ForEach-Object { $_.Name })
+    Assert-That ($exactIn.Count -eq 0) ('only the elevated-test step passes --exact: ' + ($exactIn -join ', '))
+    Assert-That (@($step | ForEach-Object { $_.Body.FindAll($passesExact, $true) }).Count -eq 1) 'the step passes --exact once'
+    foreach ($script in @(Get-ChildItem -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'steps') -Filter '*.ps1' -File)) {
+        $scriptAst = [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$parseErrors)
+        Assert-That (@($scriptAst.FindAll($passesExact, $true)).Count -eq 0) ($script.Name + ' passes --exact')
+    }
 
     # Processes get exactly the environment given, the working folder and the exit code.
     $env = [ordered]@{ SystemRoot = $env:SystemRoot; PERFY_X = 'value-x' }
@@ -98,11 +134,112 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $payload 'perfy_elevated_tests-0123456789abcdef.exe'), 'not a real executable')
     [System.IO.File]::WriteAllText((Join-Path $payload 'perfy_elevated_tests-0123.exe'), 'not matched')
     $result = Initialize-PerfyResult -Name 'test'
-    Invoke-PerfyElevatedTestStep -Result $result -Staging $staging -ReaderSid $me -ResultFolder $root -WhatIf
+    # N4-DSR-B-01: a file the step does not name is refused, the near-miss test binary name included.
+    Assert-That (Test-ErrorMessage { Invoke-PerfyElevatedTestStep -Result $result -Staging $staging -ReaderSid $me -ResultFolder $root -WhatIf } 'a file its step does not name: perfy_elevated_tests-0123.exe') 'an unnamed payload file is refused'
+    Assert-That (@($result.steps).Count -eq 0) 'the refusal comes before any step'
+    Invoke-PerfyElevatedTestStep -Result $result -Staging $staging -ReaderSid $me -ResultFolder $root -OtherFile @('perfy_elevated_tests-0123.exe') -WhatIf
     $whatIf = @($result.steps | Where-Object { $_.name -eq 'whatif' })
     Assert-That (($whatIf.Count -eq 1) -and ($whatIf[0].detail -ceq 'perfy_elevated_tests-0123456789abcdef.exe')) 'the -WhatIf step lists the exact test binaries only'
     Assert-That (-not (Test-Path -LiteralPath (Join-Path $staging 'tmp'))) 'the -WhatIf step creates no folder'
     Assert-That (Test-ErrorMessage { Invoke-PerfyElevatedTestStep -Result $result -Staging $staging -ReaderSid 'S-1-5-18' -ResultFolder $root -WhatIf } 'not a local or domain account SID') 'the reader must be an account SID'
+
+    # N4-DSR-B-01 (BC-1190): before any test is listed, the step refuses a payload that holds the broker or the SDK
+    # probe (in any case and folder, named by the step or not), a PawnIO module (a .bin file, a pawnio folder, a file
+    # with a pinned module's SHA-256), an MSI package (by name or by its compound-file signature), a file the step
+    # does not name (a test binary in a subfolder too), a reparse point; the names the step gives must be in the
+    # form STAGE.txt lists. A named file passes in any case.
+    $guard = Join-Path $root 'PerfyAdmin-20261101T000000Z-89abcdef'
+    $guardPayload = Join-Path $guard 'bundle\payload'
+    $testBinary = 'perfy_elevated_tests-0123456789abcdef.exe'
+    $fresh = {
+        param([string[]]$Files)
+        if (Test-Path -LiteralPath $guard) { Remove-Item -LiteralPath $guard -Recurse -Force }
+        $null = New-Item -ItemType Directory -Path $guardPayload
+        foreach ($f in @($testBinary) + $Files) {
+            $path = Join-Path $guardPayload $f
+            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force
+            [System.IO.File]::WriteAllText($path, 'payload ' + $f)
+        }
+    }
+    $refusals = @(
+        @('perfy-broker.exe', '', 'perfy-broker.exe, which a v9_ test could start as SYSTEM'),
+        @('PERFY-BROKER.EXE', 'PERFY-BROKER.EXE', 'which a v9_ test could start as SYSTEM'),
+        @('tools/perfy-broker.exe', 'tools/perfy-broker.exe', 'which a v9_ test could start as SYSTEM'),
+        @('rm_probe.exe', 'rm_probe.exe', 'rm_probe.exe, which a v9_ test could start as SYSTEM'),
+        @('LpcIO.bin', 'LpcIO.bin', 'a PawnIO module: LpcIO.bin'),
+        @('IntelMSR.BIN', 'IntelMSR.BIN', 'a PawnIO module: IntelMSR.BIN'),
+        @('pawnio/COPYING', 'pawnio/COPYING', 'a PawnIO module folder: pawnio'),
+        @('perfy-0.1.0-x64.msi', 'perfy-0.1.0-x64.msi', 'an MSI package: perfy-0.1.0-x64.msi'),
+        @('tool.exe', '', 'a file its step does not name: tool.exe'),
+        @('notes.txt', '', 'a file its step does not name: notes.txt'),
+        @(('sub/' + $testBinary), '', ('a file its step does not name: sub/' + $testBinary))
+    )
+    foreach ($case in $refusals) {
+        & $fresh @($case[0])
+        $result = Initialize-PerfyResult -Name 'guard'
+        $named = @($case[1] | Where-Object { $_ -ne '' })
+        Assert-That (Test-ErrorMessage { Invoke-PerfyElevatedTestStep -Result $result -Staging $guard -ReaderSid $me -ResultFolder $root -OtherFile $named -WhatIf } $case[2]) ('the elevated-test step refuses ' + $case[0])
+        Assert-That (@($result.steps).Count -eq 0) ('nothing was listed or run with ' + $case[0])
+    }
+    # A PawnIO module under another name: the SHA-256 of a pinned module (here a test pin, a seam refused when elevated).
+    & $fresh @('data.txt')
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $guardPayload 'data.txt')).Hash
+    Assert-That (Test-ErrorMessage { Assert-PerfyElevatedTestPayload -Payload $guardPayload -OtherFile @('data.txt') -PinnedSha256 @($hash) } 'a PawnIO module under another name: data.txt') 'a pinned module under another name is refused'
+    Assert-That (-not (Test-ErrorMessage { Assert-PerfyElevatedTestPayload -Payload $guardPayload -OtherFile @('data.txt') -PinnedSha256 @('0' * 64) } 'refuse')) 'the same file with other pins passes'
+    # An MSI package under another name: the compound-file signature.
+    & $fresh @()
+    [System.IO.File]::WriteAllBytes((Join-Path $guardPayload 'data.txt'), [byte[]]@(0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0))
+    Assert-That (Test-ErrorMessage { Assert-PerfyElevatedTestPayload -Payload $guardPayload -OtherFile @('data.txt') } 'an MSI package under another name: data.txt') 'a compound file under another name is refused'
+    # A reparse point (a junction to a folder outside the payload) is refused, and its target is not walked.
+    & $fresh @()
+    $outside = Join-Path $root 'outside'
+    $null = New-Item -ItemType Directory -Path $outside -Force
+    [System.IO.File]::WriteAllText((Join-Path $outside 'perfy-broker.exe'), 'outside')
+    $null = New-Item -ItemType Junction -Path (Join-Path $guardPayload 'link') -Target $outside
+    Assert-That (Test-ErrorMessage { Assert-PerfyElevatedTestPayload -Payload $guardPayload -OtherFile @('link') } 'a reparse point: link') 'a junction in the payload is refused'
+    [System.IO.Directory]::Delete((Join-Path $guardPayload 'link'))
+    # N4-W2P-02 (BC-2711): the staged bootstrap runs a step with the call operator, so the module's functions run with
+    # the session's error preference (Continue), not the step's Stop. A payload folder the guard cannot list still
+    # stops it with that error: here a subfolder that denies this account listing and holds the broker, checked with
+    # -ErrorAction Continue (the guard passed it before, measured by the review in both shells).
+    & $fresh @('sub/perfy-broker.exe')
+    $unlisted = Join-Path $guardPayload 'sub'
+    $icacls = Join-Path ([System.Environment]::SystemDirectory) 'icacls.exe'
+    $null = & $icacls $unlisted /deny ('*' + $me + ':(RD)')
+    try {
+        $stopped = 'passed'
+        try { Assert-PerfyElevatedTestPayload -Payload $guardPayload -ErrorAction Continue 2>$null }
+        catch { $stopped = [string]$_.FullyQualifiedErrorId }
+        Assert-That ($stopped -like 'DirUnauthorizedAccessError,*') ('a payload folder the guard cannot list stops it: ' + $stopped)
+    }
+    finally { $null = & $icacls $unlisted /remove:d ('*' + $me) }
+    # Names the step gives must be STAGE.txt paths; a named file passes in any case; the names are checked first.
+    & $fresh @('perfy-probe.exe', 'tools/Data.TXT')
+    $result = Initialize-PerfyResult -Name 'guard'
+    Invoke-PerfyElevatedTestStep -Result $result -Staging $guard -ReaderSid $me -ResultFolder $root -OtherFile @('PERFY-PROBE.EXE', 'tools/data.txt') -WhatIf
+    $whatIf = @($result.steps | Where-Object { $_.name -eq 'whatif' })
+    Assert-That (($whatIf.Count -eq 1) -and ($whatIf[0].detail -ceq $testBinary)) 'named payload files pass, and only the test binary is listed'
+    foreach ($bad in @('..\x', 'tools\data.txt', '/abs', 'a b.exe', '')) {
+        Assert-That (Test-ErrorMessage { Assert-PerfyElevatedTestPayload -Payload $guardPayload -OtherFile @($bad) } 'another form than STAGE.txt') ('the step name ' + $bad + ' is refused')
+    }
+
+    # N4-W2P-05 (BC-146): run as a batch part, the elevated-test step stops the batch on an exception, a refused
+    # payload included (a payload that holds rm_probe.exe, as m0b5b's does): the next part, which m0b5b uses to start
+    # rm_probe as SYSTEM, is skipped and recorded as batch-stopped (it ran before, measured by the review).
+    $ran = New-Object System.Collections.ArrayList
+    foreach ($case in @(
+            @('rm_probe.exe', 'elevated-tests failed: the elevated tests refuse a payload that holds rm_probe.exe'),
+            @('', 'elevated-tests failed: the bundle carries no perfy_elevated_tests'))) {
+        & $fresh @($case[0] | Where-Object { $_ -ne '' })
+        if ($case[0] -eq '') { Remove-Item -LiteralPath (Join-Path $guardPayload $testBinary) }
+        $result = Initialize-PerfyResult -Name 'm0b5b-batch'
+        Invoke-PerfyBatchPart -Result $result -Part @(
+            @{ name = 'elevated-tests'; block = { Invoke-PerfyElevatedTestStep -Result $result -Staging $guard -ReaderSid $me -ResultFolder $root -WhatIf }.GetNewClosure() },
+            @{ name = 'rm-probe'; block = { $null = $ran.Add('rm-probe') }.GetNewClosure() }
+        )
+        $names = @($result.steps | ForEach-Object { $_.name }) -join ','
+        Assert-That (($ran.Count -eq 0) -and ($names -ceq 'elevated-tests-exception,batch-stopped') -and ([string]$result['stopBatch']).StartsWith($case[1])) ('an elevated-test exception stops the batch: ' + $names + '; ' + $result['stopBatch'])
+    }
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force

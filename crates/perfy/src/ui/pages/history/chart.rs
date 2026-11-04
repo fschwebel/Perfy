@@ -929,6 +929,20 @@ pub(super) fn cursor_label(
     }
 }
 
+/// The left edge of a label `width` points wide centred on `x`, kept 2 points inside the plot `(left, right)`; a
+/// label wider than the plot starts at its left edge. BC-2857: the upper bound fell below the lower one when the
+/// label was wider than the plot (a date and time in a 640 pt window), and `f32::clamp` panicked; with a NaN the
+/// label starts at the left edge.
+fn label_left(x: f32, width: f32, (left, right): (f32, f32)) -> f32 {
+    let lo = left + 2.0;
+    let hi = (right - width - 2.0).max(lo);
+    if lo.is_finite() && hi.is_finite() && x.is_finite() && width.is_finite() {
+        (x - width / 2.0).clamp(lo, hi)
+    } else {
+        left
+    }
+}
+
 /// Writes `text` at the top of the cursor line at time `t`, kept inside the plot.
 fn paint_cursor_label(ui: &egui::Ui, transform: &PlotTransform, t: Timestamp, text: &str) {
     let frame = *transform.frame();
@@ -942,20 +956,61 @@ fn paint_cursor_label(ui: &egui::Ui, transform: &PlotTransform, t: Timestamp, te
         ui.visuals().strong_text_color(),
     );
     let size = galley.size();
-    let left = (x - size.x / 2.0).clamp(
-        frame.left() + 2.0,
-        (frame.right() - size.x - 2.0).max(frame.left()),
-    );
+    let left = label_left(x, size.x, (frame.left(), frame.right()));
     let rect = egui::Rect::from_min_size(egui::pos2(left, frame.top() + 2.0), size);
     painter.rect_filled(rect.expand(2.0), 2.0, ui.visuals().extreme_bg_color);
     painter.galley(rect.min, galley, ui.visuals().strong_text_color());
 }
 
-/// The column of `env` under time `t` of an answer, if it has samples.
+/// Most columns a sample stands for on either side of it ([`reach`]) when its series has no known period.
+const MAX_REACH: u16 = 64;
+
+/// How many columns a sample of `env` stands for on either side of it: the median distance between neighbouring
+/// columns with samples, at least 1 and at most [`MAX_REACH`], or at most `period_us` in columns of `data` when that
+/// is wider (the sampling period of a slow source, N4-UI-05: NVMe every 30 s, drive fill every 60 s, SATA SMART every
+/// 10 min); 0 for a single column, whose period is not known. LE-12: a query asks one column per physical pixel, so a
+/// 1 s series over 15 minutes leaves a quarter to 60 % of the columns without a sample between two that have one,
+/// although every second has a sample.
+fn reach(env: &SeriesEnvelope, data: &HistoryData, period_us: Option<i64>) -> u16 {
+    let mut steps: Vec<u16> = env
+        .columns
+        .windows(2)
+        .filter_map(|w| match w {
+            [a, b] => b.index.checked_sub(a.index),
+            _ => None,
+        })
+        .collect();
+    if steps.is_empty() {
+        return 0;
+    }
+    let middle = steps.len() / 2;
+    let (_, median, _) = steps.select_nth_unstable(middle);
+    let most = period_us
+        .and_then(|p| columns_in(data, p))
+        .map_or(MAX_REACH, |c| c.max(MAX_REACH));
+    (*median).clamp(1, most)
+}
+
+/// How many columns of `data` `us` microseconds span, rounded up; `None` for an empty range or a period that is not
+/// positive.
+fn columns_in(data: &HistoryData, us: i64) -> Option<u16> {
+    let span = i128::from(data.to.micros_since(data.from));
+    if span <= 0 || us <= 0 {
+        return None;
+    }
+    let columns = (i128::from(us) * i128::from(data.px) + span - 1) / span;
+    Some(u16::try_from(columns).unwrap_or(u16::MAX))
+}
+
+/// The column of `env` under time `t` of an answer, or, when that column has no sample, the nearest column with one
+/// within one sample period ([`reach`], LE-12; `period_us`: the sampling period of the series' source when it samples
+/// less often than once a second, N4-UI-05; the earlier one on a tie); `None` inside a gap, farther from any sample
+/// and outside the range.
 pub(super) fn column_at<'e>(
     env: &'e SeriesEnvelope,
     data: &HistoryData,
     t: Timestamp,
+    period_us: Option<i64>,
 ) -> Option<&'e perfy_wire::ui::Column> {
     let span = i128::from(data.to.micros_since(data.from));
     if t < data.from || t >= data.to || span <= 0 {
@@ -963,10 +1018,27 @@ pub(super) fn column_at<'e>(
     }
     let col = i128::from(t.micros_since(data.from)) * i128::from(data.px) / span;
     let col = u16::try_from(col).ok()?;
-    env.columns
-        .binary_search_by_key(&col, |c| c.index)
-        .ok()
-        .and_then(|i| env.columns.get(i))
+    let i = env.columns.partition_point(|c| c.index < col);
+    if let Some(c) = env.columns.get(i).filter(|c| c.index == col) {
+        return Some(c);
+    }
+    if env.gaps.iter().any(|g| g.from <= t && t < g.to) {
+        return None;
+    }
+    let reach = reach(env, data, period_us);
+    let before = i
+        .checked_sub(1)
+        .and_then(|j| env.columns.get(j))
+        .filter(|c| col.saturating_sub(c.index) <= reach);
+    let after = env
+        .columns
+        .get(i)
+        .filter(|c| c.index.saturating_sub(col) <= reach);
+    match (before, after) {
+        (Some(b), Some(a)) if a.index.saturating_sub(col) < col.saturating_sub(b.index) => Some(a),
+        (Some(b), _) => Some(b),
+        (None, a) => a,
+    }
 }
 
 /// The five highest line values of `lines` at time `t`, highest first: (caption, value as shown).
@@ -979,7 +1051,8 @@ pub(super) fn top_at(
     let mut values: Vec<(f32, &SeriesInfo)> = lines
         .iter()
         .filter_map(|info| {
-            let c = column_at(data.envelopes.get(&info.id)?, data, t)?;
+            let period = perfy_model::metrics::slow_period_us(info.desc.key.source.as_str());
+            let c = column_at(data.envelopes.get(&info.id)?, data, t, period)?;
             c.last.is_finite().then_some((c.last, *info))
         })
         .collect();
@@ -1173,6 +1246,24 @@ mod tests {
     use super::*;
     use perfy_model::identity::EntityKey;
     use perfy_wire::ui::{Column, Tier};
+
+    /// BC-2857 (found by the hostile campaign with the laptop overlay, LAP-06): a cursor label wider than its plot
+    /// starts at the plot's left edge; `f32::clamp` panicked ("min > max, min = 486.0, max = 484.6875"). A label that
+    /// fits is centred on the cursor and kept inside; absurd inputs give the left edge.
+    #[test]
+    fn a_cursor_label_wider_than_its_plot_starts_at_its_left_edge() {
+        assert_eq!(label_left(500.0, 200.0, (484.0, 670.0)), 486.0);
+        assert_eq!(label_left(600.0, 40.0, (400.0, 900.0)), 580.0);
+        assert_eq!(label_left(890.0, 40.0, (400.0, 900.0)), 858.0);
+        assert_eq!(label_left(0.0, 40.0, (400.0, 900.0)), 402.0);
+        for (x, w) in [
+            (f32::NAN, 10.0),
+            (10.0, f32::INFINITY),
+            (f32::NEG_INFINITY, 1.0),
+        ] {
+            assert_eq!(label_left(x, w, (400.0, 900.0)), 400.0);
+        }
+    }
 
     fn info(id: u32) -> SeriesInfo {
         let desc = perfy_model::metrics::desc("cpu.busy", EntityKey::cpu_package(0), "pdh-cpu")

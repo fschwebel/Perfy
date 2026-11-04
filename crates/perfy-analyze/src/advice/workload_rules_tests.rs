@@ -240,7 +240,8 @@ fn ai_memory_bandwidth_purchase_waits_for_expo_while_d2_is_advised() {
     assert_eq!(
         i.purchase.as_ref().unwrap().status,
         PurchaseStatus::Queued {
-            behind: vec!["Memory profile (EXPO)".to_owned()]
+            // #113: without an inventory the platform is not known, so the title names no profile.
+            behind: vec!["Memory profile".to_owned()]
         }
     );
     assert_eq!(i.after, ["D2"]);
@@ -299,6 +300,36 @@ fn commit_pressure_alone_never_leads_to_a_memory_purchase() {
     assert_eq!(c.purchase, None);
     assert_eq!(c.after, ["D4"]);
     assert_eq!(c.phase, Phase::Advised, "5 days with 30 min near the limit");
+}
+
+/// LV-12 (BC-2883): the commit item's share is of one workload's time ("50 % of 5.0 h of compiling over 5 days"), so
+/// its data period names that time first and the whole use after it, not the whole use alone (live audit of
+/// 0.1.798, frame `r1-adv-04`: "12 % of 47 min of local AI use" above "Based on 150 h of use on 19 days").
+#[test]
+fn the_commit_items_data_period_names_the_workload_its_share_is_of() {
+    let mut days = Vec::new();
+    for d in 0..5 {
+        let mut a = agg(Workload::Build, d, 3600);
+        a.on.push((ResourceRef::new(ResourceKind::Commit, ""), 1800));
+        days.push(a);
+        days.push(agg(Workload::Game, d, 7200));
+    }
+    let a = run(&telemetry(days, Vec::new()), None);
+    let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
+    let period: Vec<&str> = c
+        .evidence
+        .iter()
+        .filter(|e| matches!(&e.source, crate::advice::Source::Telemetry(s) if s == "data period"))
+        .map(|e| e.value.as_str())
+        .collect();
+    assert!(
+        c.summary.contains("of 5.0 h of compiling over 5 days")
+            && period.len() == 1
+            && period[0].starts_with("5.0 h of compiling on 5 days, ")
+            && period[0].contains("(of 15 h of use on 5 days, "),
+        "{} {period:?}",
+        c.summary
+    );
 }
 
 /// H1-06 (BC-1011): while the Commit pressure check is ok (no recurring pressure in its 7 days), the commit item does
@@ -1022,10 +1053,9 @@ fn the_vram_items_add_the_peak_by_main_process_when_the_collector_read_it() {
     });
     let i = item(&section(&a, Workload::Game).items, RuleKey::GameVram).expect("VRAM item");
     assert!(
-        i.evidence
-            .iter()
-            .any(|e| e.value
-                == "peak dedicated VRAM by main process: game.exe 15.0 GiB in 3 sessions"),
+        i.evidence.iter().any(|e| e.value
+            == "peak dedicated VRAM of the graphics card (all programs) during the sessions, by their busiest \
+                program: game.exe 15.0 GiB in 3 sessions"),
         "{:?}",
         i.evidence
     );
@@ -1035,7 +1065,138 @@ fn the_vram_items_add_the_peak_by_main_process_when_the_collector_read_it() {
     assert!(
         !i.evidence
             .iter()
-            .any(|e| e.value.contains("by main process"))
+            .any(|e| e.value.contains("by their busiest program"))
+    );
+}
+
+/// LE-27 (BC-2641): a section's day count is the days its sessions ran on, next to their number: 14 AI sessions on
+/// one day, with AI-labelled seconds on seven other days, read "14 sessions ... on 1 day"; without a stored session,
+/// the labelled days.
+#[test]
+fn a_section_s_days_are_the_days_of_its_sessions() {
+    let mut days: Vec<DayAggregate> = (1..8).map(|n| agg(Workload::Ai, n, 2)).collect();
+    days.push(agg(Workload::Ai, 15, 2_800));
+    let sessions = (0..14).map(|_| session(Workload::Ai, 15, 200)).collect();
+    let a = run(&telemetry(days, sessions), None);
+    let s = section(&a, Workload::Ai);
+    assert_eq!((s.sessions, s.days), (14, 1));
+    let media = vec![agg(Workload::Media, 1, 600), agg(Workload::Media, 2, 600)];
+    let a = run(&telemetry(media, Vec::new()), None);
+    assert_eq!(section(&a, Workload::Media).days, 2);
+}
+
+/// LE-27 (BC-2641, BC-322): an item's share and its data period name the same days: GAME-labelled seconds on two
+/// days without a session do not make "over 5 days" in the summary next to "on 3 days" in the data period.
+#[test]
+fn an_item_s_share_and_its_data_period_name_the_same_days() {
+    let mut t = gpu_bound_games(3, 0.9);
+    t.days.push(agg(Workload::Game, 5, 2));
+    t.days.push(agg(Workload::Game, 6, 2));
+    let a = run(&t, None);
+    let i = item(&section(&a, Workload::Game).items, RuleKey::GameGpu).expect("GPU item");
+    let period = i
+        .evidence
+        .iter()
+        .find(|e| e.source == crate::advice::Source::Telemetry("data period".to_owned()))
+        .expect("the data period");
+    assert!(
+        i.summary.contains("of gaming over 3 days")
+            && period.value.contains("in 3 sessions on 3 days"),
+        "{} / {}",
+        i.summary,
+        period.value
+    );
+}
+
+/// LE-27 (BC-2641, BC-322): the commit item's "of compiling over N days" counts the days of the builds, as the BUILD
+/// section does; BUILD-labelled seconds on two days without a build do not add to it.
+#[test]
+fn the_commit_item_counts_the_days_of_the_workload_s_sessions() {
+    let mut days = Vec::new();
+    let mut sessions = Vec::new();
+    for d in 0..5 {
+        let mut a = agg(Workload::Build, d, 3600);
+        a.on.push((ResourceRef::new(ResourceKind::Commit, ""), 1800));
+        days.push(a);
+        sessions.push(session(Workload::Build, d, 3600));
+    }
+    days.push(agg(Workload::Build, 6, 2));
+    days.push(agg(Workload::Build, 7, 2));
+    let a = run(&telemetry(days, sessions), None);
+    let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
+    assert!(
+        c.summary.contains("of compiling over 5 days") && section(&a, Workload::Build).days == 5,
+        "{}",
+        c.summary
+    );
+}
+
+/// N4-ANL-04 (review probe P7, BC-2641): the cross items count a workload's time without the stress-tool seconds
+/// (H1-04), and so its days: five GAME days of 1 h with COMMIT on half of the time, and a sixth day with one GAME
+/// session of FurMark only, read "5.0 h of gaming over 5 days", as the recurrence beside it does; the GAME section
+/// still counts the six days of its sessions.
+#[test]
+fn a_day_of_stress_tool_sessions_only_is_no_day_of_the_cross_items() {
+    let mut days = Vec::new();
+    let mut sessions = Vec::new();
+    for d in 1..=6 {
+        let mut a = agg(Workload::Game, d, 3600);
+        a.on.push((ResourceRef::new(ResourceKind::Commit, ""), 1800));
+        days.push(a);
+        sessions.push(session(Workload::Game, d, 3600));
+    }
+    let mut t = telemetry(days, sessions);
+    t.stress_tools = vec!["furmark.exe".to_owned()];
+    t.cross_days = vec![CrossDay {
+        stress_seconds: 3600,
+        stress_commit_on: 1800,
+        ..cross_day(6, Workload::Game)
+    }];
+    let a = run(&t, None);
+    let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
+    assert!(
+        c.summary.contains("of 5.0 h of gaming over 5 days")
+            && c.summary.contains("5 days with at least 10 min"),
+        "{}",
+        c.summary
+    );
+    assert_eq!(section(&a, Workload::Game).days, 6);
+}
+
+/// N4-DSR-D-04 (delta review probe `workload_probe.rs`, BC-2641): GAME sessions of FurMark only on days 1-3, and 800 s
+/// of GAME seconds outside any session on each of days 4-6, half of them with COMMIT on. No session day has seconds
+/// left without the stress-tool seconds, so the cross items take the days with seconds left, as without a stored
+/// session: "40 min of gaming over 3 days". Before the fix the set was empty: "over 0 days".
+#[test]
+fn the_cross_items_keep_the_clean_days_when_no_session_day_has_clean_seconds() {
+    let mut days = Vec::new();
+    let mut sessions = Vec::new();
+    let mut cross_days = Vec::new();
+    for d in 1..=3 {
+        let mut a = agg(Workload::Game, d, 3600);
+        a.on.push((ResourceRef::new(ResourceKind::Commit, ""), 1800));
+        days.push(a);
+        sessions.push(session(Workload::Game, d, 3600));
+        cross_days.push(CrossDay {
+            stress_seconds: 3600,
+            stress_commit_on: 1800,
+            ..cross_day(d, Workload::Game)
+        });
+    }
+    for d in 4..=6 {
+        let mut a = agg(Workload::Game, d, 800);
+        a.on.push((ResourceRef::new(ResourceKind::Commit, ""), 400));
+        days.push(a);
+    }
+    let mut t = telemetry(days, sessions);
+    t.stress_tools = vec!["furmark.exe".to_owned()];
+    t.cross_days = cross_days;
+    let a = run(&t, None);
+    let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
+    assert!(
+        c.summary.contains("of 40 min of gaming over 3 days"),
+        "{}",
+        c.summary
     );
 }
 
@@ -1355,6 +1516,7 @@ fn cross_day(n: i64, w: Workload) -> CrossDay {
         thermal_power_unread: 0,
         probable_read: 0,
         probable_temp: 0,
+        unchecked: Unchecked::default(),
     }
 }
 
@@ -1921,6 +2083,55 @@ fn the_wsl_cap_step_follows_the_file_and_the_ram() {
     );
 }
 
+/// OEM-SR-02 (BC-2880): a `wsl.config` value that shows no file (the read did not run) never yields "Raise the memory
+/// line" of a file that may not exist; the step covers both cases, with a size from the RAM.
+#[test]
+fn the_wsl_cap_step_raises_a_line_only_when_the_value_shows_a_file() {
+    let mut days = Vec::new();
+    for d in 0..3 {
+        let mut a = agg(Workload::Build, d, 3600);
+        a.tags.push((Tag::VmAtCap, 120));
+        days.push(a);
+    }
+    let t = telemetry(days, Vec::new());
+    let step = |config: &str| {
+        let inv = memory_inventory("DDR5", 2, 32, 4, &[("wsl.config", config)]);
+        let a = evaluate(&WorkloadInputs {
+            now: Timestamp::from_secs(NOW),
+            telemetry: &t,
+            day0: None,
+            inventory: Some(&inv),
+            facts: &PlatformFacts::builtin(),
+            history: None,
+            power_limits: None,
+        });
+        item(&section(&a, Workload::Build).items, RuleKey::BuildVmCap)
+            .expect("WSL cap item")
+            .actions
+            .clone()
+    };
+    let unknown: Vec<(&str, Vec<String>)> = [
+        "not checked",
+        "no user profile",
+        "network path: not checked",
+    ]
+    .into_iter()
+    .map(|v| (v, step(v)))
+    .collect();
+    let shown: Vec<(&str, Vec<String>)> = ["sha256:00", "unreadable", "too large"]
+        .into_iter()
+        .map(|v| (v, step(v)))
+        .collect();
+    assert!(
+        unknown.iter().all(|(_, a)| a[0].starts_with(
+            "Create or edit %USERPROFILE%\\.wslconfig so that its [wsl2] section has the line memory=48GB"
+        )) && shown
+            .iter()
+            .all(|(_, a)| a[0].starts_with("Raise the memory line")),
+        "{unknown:?} {shown:?}"
+    );
+}
+
 /// H1-10 (BC-1014): GAME.vram names the background holders Perfy saw, says so when it saw none, and never lists the
 /// per-process GPU memory as a missing input or names Ollama for a user who does not run it.
 #[test]
@@ -1988,6 +2199,13 @@ fn the_link_item_advises_lld_only_when_it_is_not_used() {
         msvc.actions
             .iter()
             .any(|a| a.starts_with("Link with lld-link"))
+    );
+    // DEC-172: mold is a fast linker too.
+    let mold = link("mold.exe");
+    assert!(
+        mold.actions.iter().all(|a| !a.contains("lld")),
+        "{:?}",
+        mold.actions
     );
     let lld = link("rust-lld.exe");
     assert!(
@@ -2114,4 +2332,262 @@ fn generated_item_texts_carry_no_codes_formulas_or_markers() {
             .collect();
         assert_eq!(found, Vec::<String>::new(), "{fps:?}");
     }
+}
+
+// --- N4-DSR-F-01: seconds that no stress-tool check covered ------------------------------------------------------
+
+/// The collector's row of a [`hot_days`] day whose thermal seconds were read for `read` s (with lost clock speed), the
+/// rest in two hours it did not read (10:00 and 11:00).
+fn hot_row(n: i64, read: u64) -> CrossDay {
+    CrossDay {
+        thermal_read: read,
+        thermal_deficit: read,
+        unchecked: Unchecked {
+            lost_clock: 3000 - read,
+            thermal_hours: if read < 3000 { 0b11 << 10 } else { 0 },
+            ..Unchecked::default()
+        },
+        ..cross_day(n, Workload::Build)
+    }
+}
+
+/// N4-DSR-F-01 (BC-2730, delta review F probe P1d): X.cooling does not conclude from lost-clock seconds that no
+/// stress-tool check covered when they change its verdict: all of them unchecked, or a day's, leave an early signal
+/// with confidence Low, no purchase, and the time and hours named; a part of a day that leaves the verdict as it is
+/// keeps the purchase. Before the fix the hours not read counted as normal use.
+#[test]
+fn lost_clock_seconds_not_checked_for_a_stress_tool_give_no_cooling_purchase() {
+    let mut t = hot_days(3000);
+    let checked = run(&t, None);
+    let c = item(&checked.cross, RuleKey::CrossCooling).expect("cooling item");
+    assert!(c.purchase.is_some() && c.phase == Phase::Advised, "{c:?}");
+    for (name, reads) in [("every day", [0, 0, 0]), ("one day", [0, 3000, 3000])] {
+        t.cross_days = (0..3).zip(reads).map(|(n, r)| hot_row(n, r)).collect();
+        let a = run(&t, None);
+        let c = item(&a.cross, RuleKey::CrossCooling).expect("cooling item");
+        assert_eq!(
+            (c.phase, c.confidence, c.purchase.is_none()),
+            (Phase::EarlySignal, ConfidenceClass::Low, true),
+            "{name}: {c:?}"
+        );
+        let hours = 2 * reads.iter().filter(|r| **r == 0).count();
+        assert!(
+            c.evidence.iter().any(|e| e
+                .value
+                .ends_with(&format!("in {hours} hours not checked for a stress tool"))),
+            "{name}: {:?}",
+            c.evidence
+        );
+        assert!(
+            c.summary.contains("of that time lies in")
+                && c.notes
+                    .iter()
+                    .any(|n| n.starts_with("No purchase: a stress tool may have run")),
+            "{name}: {} {:?}",
+            c.summary,
+            c.notes
+        );
+        assert_eq!(a.wording_problems(), Vec::<String>::new(), "{name}");
+    }
+    // 1000 s of one day not checked: without them the share and the three days still hold.
+    t.cross_days = (0..3)
+        .zip([2000, 3000, 3000])
+        .map(|(n, r)| hot_row(n, r))
+        .collect();
+    let a = run(&t, None);
+    let c = item(&a.cross, RuleKey::CrossCooling).expect("cooling item");
+    assert!(c.purchase.is_some() && c.phase == Phase::Advised, "{c:?}");
+}
+
+/// N4-DSR-F-01 (BC-2730): X.memory and X.commit treat their MEM ON and COMMIT ON seconds that no stress-tool check
+/// covered the same way: an early signal at confidence Low when the verdict rests on them, unchanged otherwise.
+#[test]
+fn memory_and_commit_seconds_not_checked_for_a_stress_tool_leave_an_early_signal() {
+    let mut t = memory_pressure(3);
+    let row = |n: i64, mem_on: u64| CrossDay {
+        unchecked: Unchecked {
+            mem_on,
+            mem_hours: 1 << 20,
+            ..Unchecked::default()
+        },
+        ..cross_day(n, Workload::Ai)
+    };
+    // One day's 900 s not checked: two days left, fewer than the three.
+    t.cross_days = vec![row(0, 900)];
+    let a = run(&t, None);
+    let m = item(&a.cross, RuleKey::CrossMemory).expect("memory item");
+    assert_eq!(
+        (m.phase, m.confidence),
+        (Phase::EarlySignal, ConfidenceClass::Low),
+        "{m:?}"
+    );
+    assert!(
+        m.evidence
+            .iter()
+            .any(|e| e.value == "memory short 15 min in 1 hour not checked for a stress tool"),
+        "{:?}",
+        m.evidence
+    );
+    // 120 s of it not checked: still three days with 10 min or more.
+    t.cross_days = vec![row(0, 120)];
+    let a = run(&t, None);
+    let m = item(&a.cross, RuleKey::CrossMemory).expect("memory item");
+    assert_eq!(m.phase, Phase::Advised, "{m:?}");
+
+    let mut days = Vec::new();
+    for d in 0..5 {
+        let mut a = agg(Workload::Other, d, 3600);
+        a.on.push((ResourceRef::new(ResourceKind::Commit, ""), 1800));
+        days.push(a);
+    }
+    let mut t = telemetry(days, Vec::new());
+    let checked = run(&t, None);
+    let c = item(&checked.cross, RuleKey::CrossCommit).expect("commit item");
+    assert_eq!(c.phase, Phase::Advised, "{c:?}");
+    t.cross_days = (0..3)
+        .map(|n| CrossDay {
+            unchecked: Unchecked {
+                commit_on: 1800,
+                commit_hours: 1 << 9,
+                ..Unchecked::default()
+            },
+            ..cross_day(n, Workload::Other)
+        })
+        .collect();
+    let a = run(&t, None);
+    let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
+    assert_eq!(
+        (c.phase, c.confidence),
+        (Phase::EarlySignal, ConfidenceClass::Low),
+        "{c:?}"
+    );
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+}
+
+/// N4-DSR-F-01 (BC-2730): X.power treats the power-limit seconds of the hours not read (`power_unread`) as not
+/// checked for a stress tool (a stress test reaches the limit by design): when the item rests on them, an early
+/// signal at confidence Low that names them.
+#[test]
+fn power_limit_seconds_not_checked_for_a_stress_tool_leave_an_early_signal() {
+    let days: Vec<DayAggregate> = (0..3)
+        .map(|d| {
+            let mut a = agg(Workload::Build, d, 3000);
+            a.on.push((ResourceRef::new(ResourceKind::CpuAll, ""), 2600));
+            a.tags.push((Tag::PptLimit, 1500));
+            a
+        })
+        .collect();
+    let mut t = telemetry(days, Vec::new());
+    let row = |n: i64, read: u64| CrossDay {
+        power_read: read,
+        power_unread: 1500 - read,
+        unchecked: Unchecked {
+            power_hours: if read < 1500 { 1 << 14 } else { 0 },
+            ..Unchecked::default()
+        },
+        ..cross_day(n, Workload::Build)
+    };
+    t.cross_days = (0..3).map(|n| row(n, 1500)).collect();
+    let checked = run(&t, None);
+    let p = item(&checked.cross, RuleKey::CrossPower).expect("power item");
+    // Information (no step without the inventory's limits), at the evidence minimum.
+    assert_eq!(
+        (p.phase, p.confidence),
+        (Phase::Ok, ConfidenceClass::High),
+        "{p:?}"
+    );
+    t.cross_days = (0..3).map(|n| row(n, 0)).collect();
+    let a = run(&t, None);
+    let p = item(&a.cross, RuleKey::CrossPower).expect("power item");
+    assert_eq!(
+        (p.phase, p.confidence),
+        (Phase::EarlySignal, ConfidenceClass::Low),
+        "{p:?}"
+    );
+    assert!(
+        p.evidence
+            .iter()
+            .any(|e| e.value == "at a power limit 1.2 h in 3 hours not checked for a stress tool"),
+        "{:?}",
+        p.evidence
+    );
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+}
+
+/// N4-F01-02 (BC-2730, review probe PR6): X.cooling counts the `thermal_limit` seconds of the hours read from their
+/// labels and those of the hours not read from their minute buckets, never a day aggregate's share less the label
+/// count. Every hour is read; the rollups share the tags of mixed buckets among their workloads, so BUILD's day
+/// aggregate holds 600 s at the limit where its labels hold 660 s, and OTHER's 60 s where its labels hold none.
+/// Before the fix OTHER's 60 s counted as not checked for a stress tool: an early signal at confidence Low, no
+/// purchase, and "in 0 hours not checked".
+#[test]
+fn thermal_seconds_of_hours_read_count_from_their_labels() {
+    let mut days = Vec::new();
+    let mut rows = Vec::new();
+    for d in 0..3 {
+        let mut a = agg(Workload::Build, d, 3300);
+        a.on.push((ResourceRef::new(ResourceKind::CpuAll, ""), 2650));
+        a.tags.push((Tag::ThermalLimit, 600));
+        a.tags.push((Tag::ClockDeficit, 600));
+        days.push(a);
+        let mut b = agg(Workload::Other, d, 700);
+        b.on.push((ResourceRef::new(ResourceKind::CpuAll, ""), 600));
+        b.tags.push((Tag::ThermalLimit, 60));
+        b.tags.push((Tag::ClockDeficit, 60));
+        days.push(b);
+        rows.push(CrossDay {
+            thermal_read: 660,
+            thermal_deficit: 660,
+            ..cross_day(d, Workload::Build)
+        });
+        rows.push(cross_day(d, Workload::Other));
+    }
+    let mut t = telemetry(days, Vec::new());
+    t.cross_days = rows;
+    let a = run(&t, None);
+    let c = item(&a.cross, RuleKey::CrossCooling).expect("cooling item");
+    assert_eq!(
+        (
+            c.phase,
+            c.confidence,
+            c.purchase.is_some(),
+            c.evidence.iter().any(|e| e.value.contains("not checked"))
+        ),
+        (Phase::Advised, ConfidenceClass::High, true, false),
+        "{c:?}"
+    );
+}
+
+/// N4-F01-02: an item that rests on seconds not checked for a stress tool names their hours only when it has some
+/// (the collector marks every hour whose seconds it passes, but a row may come without them): its texts never say
+/// "0 hours", and still name the time not checked.
+#[test]
+fn time_not_checked_without_its_hours_names_no_zero_hours() {
+    let mut t = hot_days(3000);
+    t.cross_days = (0..3)
+        .map(|n| CrossDay {
+            unchecked: Unchecked {
+                lost_clock: 3000,
+                ..Unchecked::default()
+            },
+            ..cross_day(n, Workload::Build)
+        })
+        .collect();
+    let a = run(&t, None);
+    let c = item(&a.cross, RuleKey::CrossCooling).expect("cooling item");
+    let texts: Vec<&str> = c
+        .user_texts()
+        .into_iter()
+        .chain(c.evidence.iter().map(|e| e.value.as_str()))
+        .chain(c.missing.iter().map(String::as_str))
+        .collect();
+    assert_eq!(
+        (
+            c.purchase.is_none(),
+            texts.iter().filter(|s| s.contains("0 hours")).count(),
+            texts.iter().filter(|s| s.contains("not checked")).count() >= 3
+        ),
+        (true, 0, true),
+        "{texts:?}"
+    );
 }

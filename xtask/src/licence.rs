@@ -273,17 +273,23 @@ pub fn path_problems(rel: &str, content: &[u8], sibling_licence: Option<&[u8]>) 
     out
 }
 
+/// The licence scan over the files of the git index.
 pub fn problems(repo: &Path) -> Vec<String> {
-    let files = match crate::index::files(repo) {
-        Ok(f) => f,
-        Err(e) => return vec![e],
-    };
+    match crate::index::files(repo) {
+        Ok(files) => problems_in(&files),
+        Err(e) => vec![e],
+    }
+}
+
+/// The licence scan over `files`: the index, or the files of a committed tree (`cargo xtask snapshot` scans the
+/// tree it publishes).
+pub fn problems_in(files: &[crate::index::IndexFile]) -> Vec<String> {
     let by_path: HashMap<&str, &[u8]> = files
         .iter()
         .map(|f| (f.path.as_str(), f.content.as_slice()))
         .collect();
     let mut out = Vec::new();
-    for f in &files {
+    for f in files {
         let licence_path = match f.path.rsplit_once('/') {
             Some((dir, _)) => format!("{dir}/LICENSE"),
             None => "LICENSE".to_owned(),

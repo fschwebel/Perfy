@@ -589,8 +589,9 @@ pub const METRICS: &[MetricSpec] = &[
     adlx("gpu.temp.hotspot", Unit::Celsius, TEMP, "hotspot (junction) temperature (ADLX `GPUHotspotTemperature`)"),
     adlx("gpu.temp.memory", Unit::Celsius, TEMP, "memory temperature (ADLX `GPUMemoryTemperature`)"),
     adlx("gpu.power.board", Unit::Watt, POWER, "total board power (ADLX `GPUTotalBoardPower`)"),
-    adlx("gpu.power.limit", Unit::Watt, POWER, "board power limit in effect (ADLX manual power tuning percentage converted with the board-power sensor range; #79)"),
-    adlx("gpu.temp.hotspot.limit", Unit::Celsius, TEMP, "hotspot temperature limit (maximum of the ADLX `GPUHotspotTemperature` range; #79)"),
+    // The two limits of GPU-POWER-CAP (#79), later than the M4a rows `adlx` writes (N4-GPUCAP-06).
+    row("gpu.power.limit", &[Gpu], Unit::Watt, Gauge, POWER, "adlx", "agent ADLX", Implemented("GPU-POWER-CAP"), "board power limit in effect (ADLX manual power tuning percentage converted with the board-power sensor range; #79)"),
+    row("gpu.temp.hotspot.limit", &[Gpu], Unit::Celsius, Gauge, TEMP, "adlx", "agent ADLX", Implemented("GPU-POWER-CAP"), "hotspot temperature limit (maximum of the ADLX `GPUHotspotTemperature` range; #79)"),
     adlx("gpu.fan.speed", Unit::RevolutionsPerMinute, 1.0, "fan speed (ADLX `GPUFanSpeed`; 0 in zero-rpm mode)"),
     adlx("gpu.fan.duty", Unit::Ratio, 0.01, "fan duty (ADLX `GPUFanDuty`, native LSB 1 %)"),
     adlx("gpu.vram.used", Unit::Byte, MIB, "VRAM in use (ADLX `GPUVRAM`; ADLX MB are MiB)"),
@@ -633,6 +634,7 @@ pub const METRICS: &[MetricSpec] = &[
     health("disk.pending", Unit::Count, 1.0, Gauge, "ata", "sectors pending reallocation (SMART 197 raw)"),
     health("disk.uncorrectable", Unit::Count, 1.0, Gauge, "ata", "offline uncorrectable sectors (SMART 198 raw)"),
     health("disk.crc_errors", Unit::Count, 1.0, Gauge, "ata", "UDMA CRC errors on the link (SMART 199 raw, lifetime count)"),
+    row("disk.wear", &[Disk], Unit::Ratio, Gauge, 0.01, "ata", "disk_health", Implemented("PG-03"), "ATA Percentage Used Endurance Indicator of the rated endurance (Device Statistics page 7; above 1 once used up)"),
     // Network.
     net("net.rx", Unit::BytePerSecond, Gauge, KIB_S, "received bytes per second (octet counter deltas)"),
     net("net.tx", Unit::BytePerSecond, Gauge, KIB_S, "sent bytes per second (octet counter deltas)"),
@@ -651,6 +653,10 @@ pub const METRICS: &[MetricSpec] = &[
     row("self.handles", &[Sys], Unit::Count, Gauge, 1.0, "collector", "self_cost", Implemented("M2b"), "open handles of the collector process"),
     row("self.threads", &[Sys], Unit::Count, Gauge, 1.0, "collector", "self_cost", Implemented("M2b"), "threads of the collector process"),
     row("self.relabel.busy", &[Sys], Unit::Second, Delta, 1e-6, "collector", "self_cost", Implemented("RELABEL"), "busy time of the background relabel after a classifier upgrade per tick (the wall time of its steps, an upper bound of its CPU time, part of self.cpu.time; 0 when it does not run)"),
+    row("self.relabel.done", &[Sys], Unit::Second, Gauge, 1.0, "collector", "self_cost", Implemented("RELABEL-PROGRESS"), "stored seconds of the sealed label blocks the relabel after a classifier upgrade need not do (they follow the current classifier version or keep their labels for it; DEC-170); written once the relabel has listed the store"),
+    row("self.relabel.pending", &[Sys], Unit::Second, Gauge, 1.0, "collector", "self_cost", Implemented("RELABEL-PROGRESS"), "stored seconds of the sealed label blocks the relabel has still to do, the part of the current block already replayed taken off (blocks skipped until the service restarts left out); 0 when nothing is left (DEC-170)"),
+    row("self.relabel.pause", &[Sys], Unit::Count, State, 1.0, "collector", "self_cost", Implemented("RELABEL-PROGRESS"), "why the relabel does not progress: 0 it runs or nothing is left, 1 a game ran in the last minute, 2 a VR app, 3 memory, commit or the store's disk saturated (a LIMITED second), 4 on battery, 5 the store's disk is full, 6 blocks wait for newer data to be sealed or for a retry (DEC-170)"),
+    row("self.relabel.time_left", &[Sys], Unit::Second, Gauge, 1.0, "collector", "self_cost", Implemented("RELABEL-PROGRESS"), "running time the relabel still needs at the pace of its last 15 min of running time; 0 when nothing is left; no value before 5 min of running time, without progress, or beyond 10^10 s (DEC-170)"),
     // The console session, from its agent (the collector's `agent` provider, ipc.md §7, M4a).
     row("session.interactive", &[Sys], Unit::Count, State, 1.0, "agent", "agent session", Implemented("M4a"), "1 when the console session had keyboard or mouse input in the last 60 s, else 0 (from the agent's input idle time, never stored)"),
     row("session.game_mode", &[Sys], Unit::Count, State, 1.0, "agent", "agent session", Implemented("M4a"), "Game Mode setting of the console session's user: 1 on, 0 off"),
@@ -699,14 +705,28 @@ pub const METRICS: &[MetricSpec] = &[
     frame("frame.capture.rejected", Unit::Count, Gauge, 1.0, "PresentMon rows rejected in the second (malformed, another process, over the rate limit)"),
     // Disk fill level (`providers::disk_fill`, sensors.md §6.3, DEC-147), every 60 s.
     row("disk.fill", &[Disk], Unit::Ratio, Gauge, RATIO, "volume", "disk_fill", Implemented("SSD-FILL"), "used share of the disk's fixed volumes (size minus free bytes over size, `GetDiskFreeSpaceExW`)"),
+    // Power state and system batteries (laptop support, LAP-02): Windows' power state every second (`power`,
+    // `providers::power_mode`, LAP-03) and the battery every 5 s (`battery`, `providers::battery`, LAP-04), entity
+    // `sys`, read through `perfy_win::power` and `perfy_win::battery`. The `battery` source writes only while a
+    // system battery is present, so a desktop stores `power.effective_mode` and `power.saver` alone.
+    row("power.effective_mode", &[Sys], Unit::Count, State, 1.0, "power", "power_mode", Implemented("LAP-03"), "Windows' effective power mode (`EFFECTIVE_POWER_MODE`): 0 battery saver, 1 better battery, 2 balanced, 3 high performance, 4 max performance, 5 game mode, 6 mixed reality"),
+    row("power.saver", &[Sys], Unit::Count, State, 1.0, "power", "power_mode", Implemented("LAP-03"), "1 while Energy saver (battery saver) is on, else 0 (`GetSystemPowerStatus` SystemStatusFlag)"),
+    row("power.ac", &[Sys], Unit::Count, State, 1.0, "battery", "battery", Implemented("LAP-04"), "1 on AC power, 0 on battery (`GetSystemPowerStatus` ACLineStatus); written only while a system battery is present"),
+    row("battery.charge", &[Sys], Unit::Ratio, Gauge, 0.01, "battery", "battery", Implemented("LAP-04"), "charge of the system batteries (`GetSystemPowerStatus` BatteryLifePercent, native LSB 1 %)"),
+    row("battery.energy", &[Sys], Unit::Joule, Gauge, 3.6, "battery", "battery", Implemented("LAP-04"), "remaining energy of the system batteries (`SystemBatteryState` RemainingCapacity, no documented unit, mWh assumed; 1 mWh = 3.6 J)"),
+    row("battery.rate", &[Sys], Unit::Watt, Gauge, POWER, "battery", "battery", Implemented("LAP-04"), "charge (+) or discharge (-) power of the system batteries (`SystemBatteryState` Rate in mW, signed by the charging flags)"),
+    row("battery.capacity.full", &[Sys], Unit::Joule, Gauge, 3.6, "battery", "battery", Implemented("LAP-04"), "full-charge capacity, sum over the system batteries (`BATTERY_INFORMATION` FullChargedCapacity in mWh)"),
+    row("battery.capacity.design", &[Sys], Unit::Joule, Gauge, 3.6, "battery", "battery", Implemented("LAP-04"), "design capacity, sum over the system batteries (`BATTERY_INFORMATION` DesignedCapacity in mWh)"),
+    row("battery.cycles", &[Sys], Unit::Count, Gauge, 1.0, "battery", "battery", Implemented("LAP-04"), "charge cycles of the system battery when there is exactly one (`BATTERY_INFORMATION` CycleCount)"),
 ];
 
-/// The sources sampled less often than once a second, with their period in µs (sensors.md §14): the drives' health,
-/// NVMe every 30 s and SATA SMART every 10 min (`providers::disk_health`), and their fill level every 60 s
-/// (`providers::disk_fill`). Every other source samples each second. The window waits for a first sample of their
-/// series by this period before it calls one late (LD-02, BC-2300); `perfy-collect`'s tests check the providers'
-/// cadences against this table.
-pub const SLOW_SOURCES: [(&str, i64); 3] = [
+/// The sources sampled less often than once a second, with their period in µs (sensors.md §14): the system batteries
+/// every 5 s (`providers::battery`, LAP-04), the drives' health, NVMe every 30 s and SATA SMART every 10 min
+/// (`providers::disk_health`), and their fill level every 60 s (`providers::disk_fill`). Every other source samples
+/// each second. The window waits for a first sample of their series by this period before it calls one late (LD-02,
+/// BC-2300); `perfy-collect`'s tests check the providers' cadences against this table.
+pub const SLOW_SOURCES: [(&str, i64); 4] = [
+    ("battery", 5_000_000),
     ("nvme", 30_000_000),
     ("volume", 60_000_000),
     ("ata", 600_000_000),
@@ -773,6 +793,8 @@ const P_BYTES: Option<Plausible> = Plausible::new(0.0, 1_152_921_504_606_846_976
 const P_BYTE_RATE: Option<Plausible> = Plausible::new(0.0, 1_125_899_906_842_624.0);
 /// Event rates (page faults, context switches, I/O operations per second).
 const P_RATE: Option<Plausible> = Plausible::new(0.0, 1e12);
+/// Stored energy and capacities of batteries: 10 kWh (3.6e7 J) is above any laptop battery and a large UPS.
+const P_BATTERY_ENERGY: Option<Plausible> = Plausible::new(0.0, 3.6e7);
 /// Counts (processes, threads, handles, error counters, lifetime counts): non-negative and below 2^53, the
 /// largest integer an f64 holds exactly.
 const P_COUNT: Option<Plausible> = Plausible::new(0.0, 9_007_199_254_740_992.0);
@@ -936,6 +958,11 @@ pub const PLAUSIBLE: &[(&str, Option<Plausible>)] = &[
     ("self.handles", P_COUNT),
     ("self.threads", P_COUNT),
     ("self.relabel.busy", Plausible::new(0.0, 1e6)),
+    // Stored seconds and running time: 10^10 s (317 years) is beyond any store.
+    ("self.relabel.done", Plausible::new(0.0, 1e10)),
+    ("self.relabel.pending", Plausible::new(0.0, 1e10)),
+    ("self.relabel.pause", P_NONE),
+    ("self.relabel.time_left", Plausible::new(0.0, 1e10)),
     ("session.interactive", P_BOOL),
     ("session.game_mode", P_BOOL),
     ("session.game_listed", P_BOOL),
@@ -982,6 +1009,17 @@ pub const PLAUSIBLE: &[(&str, Option<Plausible>)] = &[
     ("frame.capture.rejected", P_COUNT),
     // A used share of volumes: 0 to 1 by construction.
     ("disk.fill", Plausible::new(0.0, 1.0)),
+    // Power state and batteries (LAP-02): mode codes have no physical range; the charge is 0 to 100 % (BatteryLifePercent
+    // above 100 is garbage); 10 kWh (3.6e7 J) covers a large UPS, +-10 kW any charger or UPS, 10^6 cycles any battery.
+    ("power.effective_mode", P_NONE),
+    ("power.saver", P_BOOL),
+    ("power.ac", P_BOOL),
+    ("battery.charge", Plausible::new(0.0, 1.0)),
+    ("battery.energy", P_BATTERY_ENERGY),
+    ("battery.rate", Plausible::new(-10_000.0, 10_000.0)),
+    ("battery.capacity.full", P_BATTERY_ENERGY),
+    ("battery.capacity.design", P_BATTERY_ENERGY),
+    ("battery.cycles", Plausible::new(0.0, 1e6)),
 ];
 
 /// The plausible range of `metric` (`None`: no physical range, or not catalogued).

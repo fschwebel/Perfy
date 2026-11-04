@@ -1,6 +1,8 @@
 //! Embeds `app.manifest` and the application icon (`assets/icon/perfy.res`, built by `cargo xtask icon`, M5.9)
 //! into the `perfy` executable through the MSVC linker.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=../../assets/icon/perfy.res");

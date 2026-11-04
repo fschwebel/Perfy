@@ -477,6 +477,25 @@ try {
     $bad = @($passwords | Where-Object { ($_.Length -ne 24) -or ($_ -cnotmatch '[A-Z]') -or ($_ -cnotmatch '[a-z]') -or ($_ -cnotmatch '[0-9]') -or ($_ -cnotmatch '[!#%+=?@^_~-]') -or ($_ -cmatch '[^A-Za-z0-9!#%+=?@^_~-]') })
     Assert-That ($bad.Count -eq 0) ('every password has 24 characters of each class and nothing to quote: ' + $bad.Count + ' not')
     Assert-That ((Get-PerfyRandomPassword -Length 32).Length -eq 32) 'the length is the one asked'
+    # N3-F07R-09, N4-PS-12: the test account's password reaches no command or function, so no module-logging event
+    # records it: in the module and in the entry script it is only assigned, compared, given to the account object's
+    # SetPassword method and written to the console by a method. No function of the module takes a secret to write it.
+    $passwordUses = 0
+    foreach ($file in @((Join-Path (Split-Path -Parent $PSScriptRoot) 'PerfyAdmin.psm1'), (Join-Path (Split-Path -Parent $PSScriptRoot) 'steps\std-account-create.ps1'))) {
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
+        $uses = @($ast.FindAll({ param($n) ($n -is [System.Management.Automation.Language.VariableExpressionAst]) -and ($n.VariablePath.UserPath -ieq 'password') }, $true))
+        $passwordUses += $uses.Count
+        $inCommand = @($uses | Where-Object {
+                $p = $_.Parent
+                while (($null -ne $p) -and -not ($p -is [System.Management.Automation.Language.CommandAst])) { $p = $p.Parent }
+                $null -ne $p
+            } | ForEach-Object { $_.Extent.StartLineNumber })
+        Assert-That ($inCommand.Count -eq 0) ('no command is given the password in ' + (Split-Path -Leaf $file) + ': lines ' + ($inCommand -join ', '))
+    }
+    Assert-That ($passwordUses -ge 6) ('the password scan sees the password variable (' + $passwordUses + ' uses)')
+    Assert-That ($null -eq (Get-Command -Module PerfyAdmin -Name 'Show-PerfySecretOnce' -ErrorAction SilentlyContinue)) 'no function of the module writes a secret given as a parameter'
     $testSid = 'S-1-5-21-1111111111-2222222222-3333333333-1099'
     Assert-That ((Get-PerfyStandardFolderSddl -AccountSid $testSid) -ceq ('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;' + $testSid + ')')) 'the case folder gives the account read and execute'
     Assert-That ((Get-PerfyStandardFolderSddl -AccountSid $testSid -Results).Contains('(A;OICI;0x1301bf;;;' + $testSid + ')')) 'results\ gives the account modify'
@@ -552,29 +571,365 @@ try {
     $null = New-Item -ItemType HardLink -Path $link -Target $mine
     Assert-That (@(Get-PerfyStandardResultFile -Results (Join-Path $genuine 'results') -AccountSid $me).Count -eq 2) 'files owned by the account are copied'
     Assert-That (@(Get-PerfyStandardResultFile -Results (Join-Path $genuine 'results') -AccountSid $acct).Count -eq 0) 'a file or hard link owned by another account is not copied'
-    # BC-192: processes are selected by their token owner SID, not a field the owner can rewrite.
-    $procs = @([pscustomobject]@{ processId = 10; ownerSid = $acct }, [pscustomobject]@{ processId = 11; ownerSid = 'S-1-5-18' }, [pscustomobject]@{ processId = 12; ownerSid = $acct })
-    Assert-That ((@(Get-PerfyAccountProcessId -Sid $acct -Processes $procs) -join ',') -ceq '10,12') 'the account processes are the ones whose owner SID matches'
-    Assert-That ((Stop-PerfyAccountProcess -Sid $acct -Processes $procs -WhatIf) -eq 2) '-WhatIf ends none and counts them'
-    Assert-That ((Stop-PerfyAccountProcess -Sid $acct -Processes $procs) -eq 0) 'after ending them none of the account remains'
+    # BC-192: processes are selected by their token owner SID, not a field the owner can rewrite; each keeps the
+    # creation time that binds its end (BC-148). Process IDs 3, 7 and 11 are never used (Windows process IDs are
+    # multiples of 4), so no process of this machine is named here.
+    $then = [DateTime]::UtcNow.AddMinutes(-5)
+    $procs = @([pscustomobject]@{ processId = 3; ownerSid = $acct; created = $then }, [pscustomobject]@{ processId = 7; ownerSid = 'S-1-5-18'; created = $then }, [pscustomobject]@{ processId = 11; ownerSid = $acct; created = $then })
+    $listed = @(Get-PerfyAccountProcess -Sid $acct -Processes $procs)
+    Assert-That (((@($listed | ForEach-Object { $_.id }) -join ',') -ceq '3,11') -and ($listed[0].created -eq $then)) 'the account processes are the ones whose owner SID matches, each with its creation time'
+    # N4-PS-04, N4-PS-11: the removal is driven through its operating-system calls (-TestSeam). A fake SAM, process
+    # table and profile list stand in for this machine's and record every call, with whether the case folder still
+    # exists at that moment, so the order (the account, its processes, its profile and its membership, then the copy
+    # and the deletion) and the gate run on the production code path while nothing of this machine is read, changed
+    # or ended through them.
+    function Initialize-FakeMachine([string]$Folder) {
+        return [pscustomobject]@{
+            folder    = $Folder
+            calls     = New-Object System.Collections.ArrayList
+            accounts  = New-Object System.Collections.ArrayList
+            processes = New-Object System.Collections.ArrayList
+            profiles  = New-Object System.Collections.ArrayList
+            member    = [pscustomobject]@{ member = $false; listed = $false; failed = $false; detail = 'fake: not listed' }
+            fail      = @{}
+        }
+    }
+    function Get-FakeSeam($Machine, [string]$Owner) {
+        $m = $Machine
+        $o = $Owner
+        return @{
+            accounts      = { $null = $m.calls.Add('accounts'); @($m.accounts | ForEach-Object { [pscustomobject]@{ name = $_.name; sid = $_.sid } }) }.GetNewClosure()
+            deleteAccount = {
+                param([string]$Name)
+                $null = $m.calls.Add('deleteAccount ' + $Name + ' folder=' + (Test-Path -LiteralPath $m.folder))
+                if ($m.fail.ContainsKey('deleteAccount')) { throw 'fake: access denied' }
+                foreach ($a in @($m.accounts | Where-Object { $_.name -ceq $Name })) { $m.accounts.Remove($a) }
+            }.GetNewClosure()
+            processes     = {
+                param([string]$Sid)
+                $null = $m.calls.Add('processes')
+                if ($m.fail.ContainsKey('processes')) { throw 'fake: no process list' }
+                @($m.processes | Where-Object { $_.ownerSid -ceq $Sid } | ForEach-Object { [pscustomobject]@{ id = $_.id; created = $_.created } })
+            }.GetNewClosure()
+            stopProcess   = {
+                param([int]$Id, $Created)
+                $null = $m.calls.Add('stopProcess ' + $Id + ' folder=' + (Test-Path -LiteralPath $m.folder))
+                $found = @($m.processes | Where-Object { ($_.id -eq $Id) -and ($_.created -eq $Created) })
+                if ($found.Count -eq 0) { return 'gone' }
+                if ($found[0].survives) { return 'not ended' }
+                $m.processes.Remove($found[0])
+                return 'ended'
+            }.GetNewClosure()
+            profiles      = { param([string]$Sid) $null = $m.calls.Add('profiles'); @($m.profiles | Where-Object { $_.SID -ceq $Sid }) }.GetNewClosure()
+            removeProfile = { param($UserProfile) $null = $m.calls.Add('removeProfile folder=' + (Test-Path -LiteralPath $m.folder)); $m.profiles.Remove($UserProfile) }.GetNewClosure()
+            member        = { param([string]$Sid) $null = $m.calls.Add('member ' + $Sid.Substring($Sid.Length - 4)); $m.member }.GetNewClosure()
+            # The files of the test user stand for the account's (a test cannot own files as another SID).
+            resultFiles   = { param([string]$Results, [string]$AccountSid) $null = $m.calls.Add('resultFiles ' + $AccountSid.Substring($AccountSid.Length - 4)); Get-PerfyStandardResultFile -Results $Results -AccountSid $o }.GetNewClosure()
+        }
+    }
+    function Add-FakeAccount($Machine, [string]$Sid, [string]$Name, [int[]]$Ids = @(), [switch]$Survives, [switch]$Loaded) {
+        if ($Name -ne '') { $null = $Machine.accounts.Add([pscustomobject]@{ name = $Name; sid = $Sid }) }
+        foreach ($i in $Ids) { $null = $Machine.processes.Add([pscustomobject]@{ id = $i; ownerSid = $Sid; created = $then; survives = [bool]$Survives }) }
+        $null = $Machine.profiles.Add([pscustomobject]@{ SID = $Sid; Loaded = [bool]$Loaded; LocalPath = ('C:\Users\' + $Name) })
+    }
+    # The one step of that name, or $null.
+    function Get-Step($Result, [string]$Name) {
+        $s = @($Result.steps | Where-Object { $_.name -ceq $Name })
+        if ($s.Count -eq 1) { return $s[0] }
+        return $null
+    }
+    function Test-StepOk($Result, [string]$Name) { $s = Get-Step $Result $Name; return (($null -ne $s) -and [bool]$s.ok) }
+    function Test-StepFailed($Result, [string]$Name, [string]$Text) { $s = Get-Step $Result $Name; return (($null -ne $s) -and (-not $s.ok) -and $s.detail.Contains($Text)) }
+    $caseName = 'PerfyStd-20261010T120000Z-89abcdef'
+    $acctName = 'perfytest89abcdef'
+    # The order: the account first (the case folder still there), then its processes, its profile and its
+    # membership, and only then the copy and the deletion; the final check reads all of them back.
+    $okRoot = Join-Path $work 'std-ok'
+    $okCase = Join-Path $okRoot $caseName
+    $null = New-Item -ItemType Directory -Path $okRoot
+    Initialize-CaseFolder -Base $okCase -AccountSid $acct -AdminSid $me
+    [System.IO.File]::WriteAllText((Join-Path $okCase 'results\case.json'), '{}')
+    $fake = Initialize-FakeMachine -Folder $okCase
+    Add-FakeAccount -Machine $fake -Sid $acct -Name $acctName -Ids 3, 7
+    $okOut = Join-Path $work 'std-ok-out'
+    $r = Initialize-PerfyResult -Name 'std-account-remove'
+    Remove-PerfyStandardTestAccount -Result $r -ResultFolder $okOut -Root $okRoot -Admin $me -TestSeam (Get-FakeSeam -Machine $fake -Owner $me)
+    $wanted = 'accounts|deleteAccount perfytest89abcdef folder=True|accounts|processes|stopProcess 3 folder=True|stopProcess 7 folder=True|processes|profiles|removeProfile folder=True|profiles|member 1099|resultFiles 1099|accounts|profiles|member 1099'
+    Assert-That ((@($fake.calls) -join '|') -ceq $wanted) ('the account, its processes, its profile and its membership go first, the copy and the deletion last: ' + (@($fake.calls) -join '|'))
+    Assert-That ((-not (Test-Path -LiteralPath $okCase)) -and (Test-Path -LiteralPath (Join-Path $okOut ('standard\' + $caseName + '\case.json')))) 'once nothing of the account is left, its results are copied and its case folder is deleted'
+    Assert-That ((Test-StepOk $r 'std-removal') -and ($fake.accounts.Count -eq 0) -and ($fake.processes.Count -eq 0) -and ($fake.profiles.Count -eq 0)) ('the removal reads back nothing left: ' + ($r.steps | ConvertTo-Json -Compress))
+    Assert-That ((Test-StepOk $r ('std-processes ' + $caseName)) -and (Get-Step $r ('std-processes ' + $caseName)).detail.StartsWith('2 listed, 2 ended, 0 still running')) ('each process is ended and counted: ' + ($r.steps | ConvertTo-Json -Compress))
+    # N4-PS-01: a process of the account that survives its end, a process list that cannot be read, an account that
+    # cannot be deleted or a Users membership still listed keeps the folder: nothing is copied or deleted, the step
+    # fails, and a rerun once it is gone completes the removal.
+    $gates = @(
+        @('survivor', { param($f) Add-FakeAccount -Machine $f -Sid $acct -Name $acctName -Ids 3 -Survives }, ('std-processes ' + $caseName), '1 still running'),
+        @('process-list', { param($f) Add-FakeAccount -Machine $f -Sid $acct -Name $acctName; $f.fail['processes'] = $true }, ('std-processes ' + $caseName), 'could not be read'),
+        @('account', { param($f) Add-FakeAccount -Machine $f -Sid $acct -Name $acctName; $f.fail['deleteAccount'] = $true }, ('std-account-removed ' + $caseName), 'access denied'),
+        @('membership', { param($f) Add-FakeAccount -Machine $f -Sid $acct -Name $acctName; $f.member = [pscustomobject]@{ member = $true; listed = $true; failed = $false; detail = 'fake: listed' } }, ('std-membership ' + $caseName), 'fake: listed')
+    )
+    foreach ($g in $gates) {
+        $gRoot = Join-Path $work ('std-gate-' + $g[0])
+        $gCase = Join-Path $gRoot $caseName
+        $null = New-Item -ItemType Directory -Path $gRoot
+        Initialize-CaseFolder -Base $gCase -AccountSid $acct -AdminSid $me
+        [System.IO.File]::WriteAllText((Join-Path $gCase 'results\case.json'), '{}')
+        $fake = Initialize-FakeMachine -Folder $gCase
+        $null = & $g[1] $fake
+        $r = Initialize-PerfyResult -Name 'std-account-remove'
+        Remove-PerfyStandardTestAccount -Result $r -ResultFolder (Join-Path $work ('std-gate-out-' + $g[0])) -Root $gRoot -Admin $me -TestSeam (Get-FakeSeam -Machine $fake -Owner $me)
+        Assert-That (Test-StepFailed -Result $r -Name $g[2] -Text $g[3]) ('the gate reports ' + $g[0] + ': ' + ($r.steps | ConvertTo-Json -Compress))
+        Assert-That ((Test-StepFailed -Result $r -Name ('std-folder-kept ' + $caseName) -Text 'run std-account-remove again') -and (Test-Path -LiteralPath (Join-Path $gCase 'results\case.json'))) ('the case folder is kept whole (' + $g[0] + ')')
+        Assert-That ((@($fake.calls | Where-Object { $_.StartsWith('resultFiles') }).Count -eq 0) -and (-not (Test-Path -LiteralPath (Join-Path $work ('std-gate-out-' + $g[0] + '\standard'))))) ('nothing is copied (' + $g[0] + ')')
+        Assert-That ($null -eq (Get-Step $r ('std-folder-removed ' + $caseName))) ('nothing is deleted (' + $g[0] + ')')
+        Assert-That (Test-StepFailed -Result $r -Name 'std-removal' -Text ' left') ('the removal fails (' + $g[0] + ')')
+    }
+    # The survivor gone, a rerun finds the kept folder (the record of the SID) and completes the removal.
+    $fake = Initialize-FakeMachine -Folder (Join-Path (Join-Path $work 'std-gate-survivor') $caseName)
+    $r = Initialize-PerfyResult -Name 'std-account-remove'
+    Remove-PerfyStandardTestAccount -Result $r -ResultFolder (Join-Path $work 'std-gate-rerun') -Root (Join-Path $work 'std-gate-survivor') -Admin $me -TestSeam (Get-FakeSeam -Machine $fake -Owner $me)
+    Assert-That ((Test-StepOk $r 'std-removal') -and -not (Test-Path -LiteralPath $fake.folder)) ('the rerun completes the removal: ' + ($r.steps | ConvertTo-Json -Compress))
+    # N4-PS-02: a loaded profile keeps the folder, so the rerun still knows the SID: it fails while the profile is
+    # loaded, and removes the profile and then the folder once it is not.
+    $lRoot = Join-Path $work 'std-loaded'
+    $lCase = Join-Path $lRoot $caseName
+    $null = New-Item -ItemType Directory -Path $lRoot
+    Initialize-CaseFolder -Base $lCase -AccountSid $acct -AdminSid $me
+    $fake = Initialize-FakeMachine -Folder $lCase
+    Add-FakeAccount -Machine $fake -Sid $acct -Name $acctName -Loaded
+    foreach ($run in 1, 2) {
+        $r = Initialize-PerfyResult -Name 'std-account-remove'
+        Remove-PerfyStandardTestAccount -Result $r -ResultFolder (Join-Path $work ('std-loaded-out-' + $run)) -Root $lRoot -Admin $me -TestSeam (Get-FakeSeam -Machine $fake -Owner $me)
+        Assert-That ((Test-StepFailed -Result $r -Name ('std-profile-removed ' + $caseName) -Text 'still loaded') -and (Test-StepFailed -Result $r -Name 'std-removal' -Text '1 profile(s)') -and (Test-Path -LiteralPath $lCase)) ('run ' + $run + ' with the profile loaded fails and keeps the folder: ' + ($r.steps | ConvertTo-Json -Compress))
+    }
+    $fake.profiles[0].Loaded = $false
+    $r = Initialize-PerfyResult -Name 'std-account-remove'
+    Remove-PerfyStandardTestAccount -Result $r -ResultFolder (Join-Path $work 'std-loaded-out-3') -Root $lRoot -Admin $me -TestSeam (Get-FakeSeam -Machine $fake -Owner $me)
+    Assert-That ((Test-StepOk $r 'std-removal') -and ($fake.profiles.Count -eq 0) -and -not (Test-Path -LiteralPath $lCase)) ('once the profile is no longer loaded, the rerun removes it and the folder: ' + ($r.steps | ConvertTo-Json -Compress))
+    # N4-PS-06: the 64 MiB cap is per folder: the file past it is named and not copied, the other files of that folder
+    # are, and that folder and the next one are both deleted.
+    $cRoot = Join-Path $work 'std-cap'
+    $null = New-Item -ItemType Directory -Path $cRoot
+    $acct2 = 'S-1-5-21-1111111111-2222222222-3333333333-1098'
+    $cCase1 = Join-Path $cRoot $caseName
+    $cCase2 = Join-Path $cRoot 'PerfyStd-20261010T130000Z-89abcde0'
+    Initialize-CaseFolder -Base $cCase1 -AccountSid $acct -AdminSid $me
+    Initialize-CaseFolder -Base $cCase2 -AccountSid $acct2 -AdminSid $me
+    $big = [System.IO.File]::Create((Join-Path $cCase1 'results\big.log'))
+    try { $big.SetLength(64MB + 1) } finally { $big.Dispose() }
+    [System.IO.File]::WriteAllText((Join-Path $cCase1 'results\small.json'), '{}')
+    [System.IO.File]::WriteAllText((Join-Path $cCase2 'results\other.json'), '{}')
+    $fake = Initialize-FakeMachine -Folder $cCase1
+    $cOut = Join-Path $work 'std-cap-out'
+    $r = Initialize-PerfyResult -Name 'std-account-remove'
+    Remove-PerfyStandardTestAccount -Result $r -ResultFolder $cOut -Root $cRoot -Admin $me -TestSeam (Get-FakeSeam -Machine $fake -Owner $me)
+    Assert-That (Test-StepFailed -Result $r -Name ('std-results ' + $caseName) -Text 'not copied: big.log') ('the file past the cap is named: ' + ($r.steps | ConvertTo-Json -Compress))
+    Assert-That ((Test-Path -LiteralPath (Join-Path $cOut ('standard\' + $caseName + '\small.json'))) -and -not (Test-Path -LiteralPath (Join-Path $cOut ('standard\' + $caseName + '\big.log')))) 'the files under the cap are copied, the one past it is not'
+    Assert-That ((Test-Path -LiteralPath (Join-Path $cOut 'standard\PerfyStd-20261010T130000Z-89abcde0\other.json')) -and -not (Test-Path -LiteralPath $cCase1) -and -not (Test-Path -LiteralPath $cCase2)) 'the cap of one folder neither stops the next folder nor keeps either'
+    Assert-That (Test-StepOk $r 'std-removal') ('nothing is left after the capped copy: ' + ($r.steps | ConvertTo-Json -Compress))
+    # N4-PS-11: the ends go through the seam too; -WhatIf ends none, and a process that survives its end is counted.
+    $fake = Initialize-FakeMachine -Folder $work
+    Add-FakeAccount -Machine $fake -Sid $acct -Name '' -Ids 3, 7
+    $seam = Get-FakeSeam -Machine $fake -Owner $me
+    $plan = Stop-PerfyAccountProcess -Sid $acct -TestSeam $seam -WhatIf
+    Assert-That (($plan.still -eq 2) -and ($plan.ended -eq 0) -and (@($fake.calls | Where-Object { $_.StartsWith('stopProcess') }).Count -eq 0)) '-WhatIf ends none and counts them'
+    $done = Stop-PerfyAccountProcess -Sid $acct -TestSeam $seam
+    Assert-That (($done.ended -eq 2) -and ($done.still -eq 0) -and (@($fake.calls | Where-Object { $_.StartsWith('stopProcess') }).Count -eq 2)) ('each process is ended through the seam and none is listed again: ' + ($done | ConvertTo-Json -Compress))
+    $null = $fake.processes.Add([pscustomobject]@{ id = 11; ownerSid = $acct; created = $then; survives = $true })
+    Assert-That ((Stop-PerfyAccountProcess -Sid $acct -TestSeam $seam).still -eq 1) 'a process that survives its end is counted'
+    # N4-PS-07: the production end, on a process of this test: a process whose ID holds a later process than the one
+    # listed (a reused ID) is never ended; the listed one is. -WhatIf and an unknown creation time end nothing.
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = Join-Path ([System.Environment]::SystemDirectory) 'cmd.exe'
+    $info.Arguments = '/d /c set /p x='
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $child = [System.Diagnostics.Process]::Start($info)
+    try {
+        $born = $child.StartTime.ToUniversalTime()
+        $listing = @{ processes = { param([string]$Sid) $null = $Sid; @([pscustomobject]@{ id = $child.Id; created = $created }) } }
+        $created = $born.AddMinutes(-5)
+        $reused = Stop-PerfyAccountProcess -Sid $acct -TestSeam @{ processes = $listing.processes.GetNewClosure() }
+        Assert-That (($reused.outcomes -ceq ([string]$child.Id + ' reused')) -and (-not $child.HasExited)) ('a reused process ID is not ended: ' + ($reused | ConvertTo-Json -Compress))
+        Assert-That (((Stop-PerfyProcessIfSame -Id $child.Id -Created $born -WhatIf) -ceq 'kept') -and ((Stop-PerfyProcessIfSame -Id $child.Id -Created $null) -ceq 'unbound') -and (-not $child.HasExited)) '-WhatIf and an unknown creation time end nothing'
+        Assert-That ((Stop-PerfyProcessIfSame -Id 3 -Created $born) -ceq 'gone') 'an ID no process holds is gone'
+        $created = $born
+        $ended = Stop-PerfyAccountProcess -Sid $acct -TestSeam @{ processes = $listing.processes.GetNewClosure() }
+        Assert-That (($ended.outcomes -ceq ([string]$child.Id + ' ended')) -and $child.WaitForExit(10000)) ('the listed process is ended: ' + ($ended | ConvertTo-Json -Compress))
+    }
+    finally {
+        # Kill() throws under Windows PowerShell 5.1 when the process has just exited (BC-1170).
+        if (-not $child.HasExited) { try { $child.Kill() } catch [System.InvalidOperationException] { $null = $_ } }
+        $child.Dispose()
+    }
     # -WhatIf removal: the plan lists the genuine folder and the foreign one, and deletes nothing.
     $r = Initialize-PerfyResult -Name 'std-account-remove'
-    Remove-PerfyStandardTestAccount -Result $r -ResultFolder $fx.results -Root $stdRoot -Accounts @() -Processes @() -Admin $me -WhatIf
+    Remove-PerfyStandardTestAccount -Result $r -ResultFolder $fx.results -Root $stdRoot -Admin $me -TestSeam @{ accounts = { @() } } -WhatIf
     Assert-That (((@($r.standardRemoval.folders) -join ',') -ceq 'PerfyStd-20261010T120000Z-89abcdef') -and ((@($r.standardRemoval.ignored) -join ',') -ceq 'PerfyStd-20200101T000000Z-cafef00d')) ('the removal plan lists the genuine folder and the foreign one: ' + ($r.standardRemoval | ConvertTo-Json -Compress))
     Assert-That (Test-Path -LiteralPath $genuine) '-WhatIf deletes nothing'
-    # A real (non-WhatIf) removal, with a fake account SID so no real account, process or profile is touched: the
-    # account is "already gone", the fake SID has no process (seam) or profile, the foreign folder is left untouched,
-    # and the genuine folder is deleted item by item. The results file owned by $me (not the account SID) is not
-    # copied, so the copy folder stays empty.
+    # A real (non-WhatIf) removal whose seam lists no account and no process, so the real profile and membership reads
+    # run for the fake account SID (none found) and nothing of this machine is changed: the foreign folder is left
+    # untouched and the genuine folder is deleted item by item. The results file owned by $me (not the account SID)
+    # is not copied, so the copy folder stays empty.
     $removed = Join-Path $work 'removed'
     $r = Initialize-PerfyResult -Name 'std-account-remove'
-    Remove-PerfyStandardTestAccount -Result $r -ResultFolder $removed -Root $stdRoot -Accounts @() -Processes @() -Admin $me
+    Remove-PerfyStandardTestAccount -Result $r -ResultFolder $removed -Root $stdRoot -Admin $me -TestSeam @{ accounts = { @() }; processes = { param([string]$Sid) $null = $Sid; @() } }
     $final = @($r.steps | Where-Object { $_.name -ceq 'std-removal' })
     Assert-That (($final.Count -eq 1) -and $final[0].ok) ('the final check reads back accounts, folders, profiles and membership: ' + ($r.steps | ConvertTo-Json -Compress))
     Assert-That (-not (Test-Path -LiteralPath $genuine)) 'the genuine case folder is deleted'
     Assert-That (Test-Path -LiteralPath $planted) 'the foreign folder is left untouched'
     Assert-That (@($r.steps | Where-Object { $_.name -ceq 'std-foreign-folder' }).Count -eq 1) 'the foreign folder is reported'
     Assert-That (@(Get-ChildItem -LiteralPath (Join-Path $removed 'standard\PerfyStd-20261010T120000Z-89abcdef') -File -ErrorAction SilentlyContinue).Count -eq 0) 'no file owned by another account is copied out'
+    # N4-PS-03: a test account that no genuine case folder names is the only record of its SID: its processes and its
+    # profile go first and the account last, so a profile still loaded keeps the account for a rerun.
+    $oRoot = Join-Path $work 'std-orphan'
+    $null = New-Item -ItemType Directory -Path $oRoot
+    $fake = Initialize-FakeMachine -Folder $oRoot
+    Add-FakeAccount -Machine $fake -Sid $acct -Name $acctName -Ids 3 -Loaded
+    $r = Initialize-PerfyResult -Name 'std-account-remove'
+    Remove-PerfyStandardTestAccount -Result $r -ResultFolder (Join-Path $work 'std-orphan-out-1') -Root $oRoot -Admin $me -TestSeam (Get-FakeSeam -Machine $fake -Owner $me)
+    Assert-That ((Test-StepFailed -Result $r -Name ('std-account-removed ' + $acctName) -Text 'kept') -and ($fake.accounts.Count -eq 1) -and ($fake.processes.Count -eq 0) -and (Test-StepFailed -Result $r -Name 'std-removal' -Text '1 account(s)')) ('an account without a case folder is kept while its profile is loaded: ' + ($r.steps | ConvertTo-Json -Compress))
+    $fake.profiles[0].Loaded = $false
+    $null = $fake.calls.Clear()
+    $r = Initialize-PerfyResult -Name 'std-account-remove'
+    Remove-PerfyStandardTestAccount -Result $r -ResultFolder (Join-Path $work 'std-orphan-out-2') -Root $oRoot -Admin $me -TestSeam (Get-FakeSeam -Machine $fake -Owner $me)
+    $wanted = 'accounts|processes|processes|profiles|removeProfile folder=True|profiles|deleteAccount perfytest89abcdef folder=True|accounts|member 1099|accounts|profiles|member 1099'
+    Assert-That (((@($fake.calls) -join '|') -ceq $wanted) -and (Test-StepOk $r 'std-removal') -and ($fake.accounts.Count -eq 0)) ('the rerun removes the profile, then the account: ' + (@($fake.calls) -join '|'))
+    # N4-PS-03: a case folder whose results\ is gone (moved out by the account, or a deletion that stopped part way) is
+    # still the tool's, proven by its owner and DACL: it is recognised and deleted with its account.
+    $nRoot = Join-Path $work 'std-noresults'
+    $nCase = Join-Path $nRoot $caseName
+    $null = New-Item -ItemType Directory -Path $nRoot
+    Initialize-CaseFolder -Base $nCase -AccountSid $acct -AdminSid $me
+    [System.IO.Directory]::Delete((Join-Path $nCase 'results'))
+    Assert-That ($null -ne (Test-PerfyStandardFolder -Path $nCase -Admin $me)) 'a case folder without results\ is still a genuine case folder'
+    $fake = Initialize-FakeMachine -Folder $nCase
+    Add-FakeAccount -Machine $fake -Sid $acct -Name $acctName
+    $r = Initialize-PerfyResult -Name 'std-account-remove'
+    Remove-PerfyStandardTestAccount -Result $r -ResultFolder (Join-Path $work 'std-noresults-out') -Root $nRoot -Admin $me -TestSeam (Get-FakeSeam -Machine $fake -Owner $me)
+    Assert-That ((Test-StepOk $r 'std-removal') -and ($null -eq (Get-Step $r 'std-foreign-folder')) -and (-not (Test-Path -LiteralPath $nCase)) -and ($fake.accounts.Count -eq 0)) ('a case folder without results\ is deleted with its account: ' + ($r.steps | ConvertTo-Json -Compress))
+    # W2PR-F01 (BC-2711): a root that this account cannot list stops the removal and the creation, also with the
+    # session's error preference (Continue): it is never read as a root without case folders (before, the removal
+    # reported std-removal ok and the creation found no prior case folder).
+    $dRoot = Join-Path $work 'std-unlisted'
+    $null = New-Item -ItemType Directory -Path $dRoot
+    $icacls = Join-Path ([System.Environment]::SystemDirectory) 'icacls.exe'
+    $null = & $icacls $dRoot /deny ('*' + $me + ':(RD)')
+    try {
+        $r = Initialize-PerfyResult -Name 'std-account-remove'
+        $stopped = 'passed'
+        try { Remove-PerfyStandardTestAccount -Result $r -ResultFolder (Join-Path $work 'std-unlisted-out') -Root $dRoot -Admin $me -TestSeam @{ accounts = { @() } } -ErrorAction Continue 2>$null }
+        catch { $stopped = [string]$_.FullyQualifiedErrorId }
+        Assert-That (($stopped -like 'DirUnauthorizedAccessError,*') -and ($null -eq (Get-Step $r 'std-removal'))) ('a root the removal cannot list stops it: ' + $stopped)
+        $stopped = 'passed'
+        try { $null = New-PerfyStandardTestAccount -Result (Initialize-PerfyResult -Name 'std-account-create') -Bundle $bundle -Root $dRoot -Products @('{8A506C11-6ACC-43CD-8F7F-1B23D36AECD9}') -Admin $me -WhatIf -ErrorAction Continue 2>$null }
+        catch { $stopped = [string]$_.FullyQualifiedErrorId }
+        Assert-That ($stopped -like 'DirUnauthorizedAccessError,*') ('a root the creation cannot list stops it: ' + $stopped)
+    }
+    finally { $null = & $icacls $dRoot /remove:d ('*' + $me) }
+    # W2S-F04: the same for a root whose attributes and whose parent's listing this account cannot read (Test-Path read
+    # it as missing in PowerShell 7 and threw in 5.1); a root that does not exist reads as one without case folders.
+    $uParent = Join-Path $work 'std-unreadable-parent'
+    $uRoot = Join-Path $uParent 'root'
+    $null = New-Item -ItemType Directory -Path $uRoot
+    $null = & $icacls $uRoot /deny ('*' + $me + ':(RA,RD)')
+    $null = & $icacls $uParent /deny ('*' + $me + ':(RD)')
+    try {
+        $r = Initialize-PerfyResult -Name 'std-account-remove'
+        $stopped = 'passed'
+        try { Remove-PerfyStandardTestAccount -Result $r -ResultFolder (Join-Path $work 'std-unreadable-out') -Root $uRoot -Admin $me -TestSeam @{ accounts = { @() } } -ErrorAction Continue 2>$null }
+        catch { $stopped = [string]$_.FullyQualifiedErrorId }
+        Assert-That (($stopped -cne 'passed') -and ($null -eq (Get-Step $r 'std-removal'))) ('a root whose attributes cannot be read stops the removal: ' + $stopped)
+    }
+    finally {
+        $null = & $icacls $uParent /remove:d ('*' + $me)
+        $null = & $icacls $uRoot /remove:d ('*' + $me)
+    }
+    $r = Initialize-PerfyResult -Name 'std-account-remove'
+    Remove-PerfyStandardTestAccount -Result $r -ResultFolder (Join-Path $work 'std-missing-out') -Root (Join-Path $work 'std-missing-root') -Admin $me -TestSeam @{ accounts = { @() } }
+    Assert-That (Test-StepOk $r 'std-removal') ('a root that does not exist has no case folders: ' + ($r.steps | ConvertTo-Json -Compress))
+    # N4-PS-03 (BC-145): a creation that fails once the account exists deletes again what it made, the case folder and
+    # then the account, before the error goes on, so nothing is left that only std-account-remove could find. The
+    # account calls go through -TestSeam: a fake account object takes the password, so nothing of this machine is
+    # created; the case folder and the copies are real, under the test root.
+    $makeUser = {
+        param($Machine, [string]$Name, [string]$Sid)
+        $u = [pscustomobject]@{ AccountExpirationDate = [pscustomobject]@{ Value = $null }; machine = $Machine; name = $Name; sid = $Sid }
+        Add-Member -InputObject $u -MemberType ScriptMethod -Name SetPassword -Value { param($Secret) $null = $this.machine.calls.Add('SetPassword ' + ([string]$Secret).Length) }
+        Add-Member -InputObject $u -MemberType ScriptMethod -Name Put -Value { param($Key, $Value) $null = $this.machine.calls.Add('Put ' + $Key); if ($Key -ceq 'AccountExpirationDate') { $this.AccountExpirationDate.Value = $Value } }
+        Add-Member -InputObject $u -MemberType ScriptMethod -Name SetInfo -Value {
+            $null = $this.machine.calls.Add('SetInfo')
+            if (@($this.machine.accounts | Where-Object { $_.name -ceq $this.name }).Count -eq 0) { $null = $this.machine.accounts.Add([pscustomobject]@{ name = $this.name; sid = $this.sid }) }
+        }
+        return $u
+    }
+    function Get-FakeCreateSeam($Machine, [string]$Sid, [bool]$InAdministrators, [string]$Swap = '') {
+        $m = $Machine
+        $s = $Sid
+        $a = $InAdministrators
+        $w = $Swap
+        $mk = $makeUser
+        $seam = Get-FakeSeam -Machine $m -Owner $me
+        $seam['newUser'] = { param([string]$Name) $null = $m.calls.Add('newUser ' + $Name); if ($w -ne '') { [System.IO.File]::AppendAllText($w, 'x') }; & $mk $m $Name $s }.GetNewClosure()
+        $seam['accountSid'] = { param([string]$Name) $null = $Name; $s }.GetNewClosure()
+        $seam['adminMember'] = { param([string]$Sid) $null = $Sid; [pscustomobject]@{ member = $a; listed = $a; failed = $false; detail = 'fake' } }.GetNewClosure()
+        $seam['addUsers'] = { param([string]$Name) $null = $m.calls.Add('addUsers ' + $Name) }.GetNewClosure()
+        return $seam
+    }
+    $listedUsers = [pscustomobject]@{ member = $true; listed = $true; failed = $false; detail = 'fake: listed' }
+    $stdCode = '{8A506C11-6ACC-43CD-8F7F-1B23D36AECD9}'
+    $create = @(
+        @('admin', $true, '', '', 'Administrators True'),
+        @('swap', $false, 'swap', '', 'differs from the audited one'),
+        @('taken', $false, '', 'taken', 'already exists')
+    )
+    foreach ($c in $create) {
+        $cfx = Initialize-StagingFixture -Name ('standard-' + $c[0])
+        $cBundle = Join-Path $cfx.staging 'bundle'
+        [System.IO.File]::WriteAllText((Join-Path $cBundle 'payload\msi-standard-user.ps1'), '# case script')
+        $cRoot = Join-Path $work ('std-create-' + $c[0])
+        $null = New-Item -ItemType Directory -Path $cRoot
+        $cFolder = Join-Path $cRoot 'PerfyStd-20261101T010000Z-0123abcd'
+        if ($c[3] -ceq 'taken') {
+            $null = New-Item -ItemType Directory -Path $cFolder
+            [System.IO.File]::WriteAllText((Join-Path $cFolder 'planted.txt'), 'planted')
+        }
+        $fake = Initialize-FakeMachine -Folder $cRoot
+        $fake.member = $listedUsers
+        $swap = if ($c[2] -ceq 'swap') { $cfx.package } else { '' }
+        $r = Initialize-PerfyResult -Name 'std-account-create'
+        $why = ''
+        $returned = $null
+        try { $returned = New-PerfyStandardTestAccount -Result $r -Bundle $cBundle -Root $cRoot -Stamp '20261101T010000Z' -Hex '0123abcd' -Products @($stdCode) -Admin $me -TestSeam (Get-FakeCreateSeam -Machine $fake -Sid $acct -InAdministrators $c[1] -Swap $swap) }
+        catch { $why = $_.Exception.Message }
+        Assert-That (($null -eq $returned) -and $why.Contains($c[4]) -and $why.Contains('nothing of it is left')) ('a failed creation (' + $c[0] + ') throws and says nothing is left: ' + $why)
+        Assert-That ((Test-StepOk $r 'std-rollback') -and ($fake.accounts.Count -eq 0) -and (@($fake.calls | Where-Object { $_ -ceq ('deleteAccount perfytest0123abcd folder=True') }).Count -eq 1)) ('the account is deleted again (' + $c[0] + '): ' + (@($fake.calls) -join '|') + ' ' + ($r.steps | ConvertTo-Json -Compress))
+        if ($c[3] -ceq 'taken') { Assert-That ([System.IO.File]::ReadAllText((Join-Path $cFolder 'planted.txt')) -ceq 'planted') 'a folder this call did not make is left untouched' }
+        else { Assert-That (-not (Test-Path -LiteralPath $cFolder)) ('the case folder this call made is deleted again (' + $c[0] + ')') }
+    }
+    # A rollback whose deletion fails says so, and names std-account-remove.
+    $fake = Initialize-FakeMachine -Folder $work
+    $fake.member = $listedUsers
+    $fake.fail['deleteAccount'] = $true
+    $r = Initialize-PerfyResult -Name 'std-account-create'
+    $why = ''
+    try { $null = New-PerfyStandardTestAccount -Result $r -Bundle $bundle -Root $stdRoot -Stamp '20261101T020000Z' -Hex '0123abce' -Products @($stdCode) -Admin $me -TestSeam (Get-FakeCreateSeam -Machine $fake -Sid $acct -InAdministrators $true) }
+    catch { $why = $_.Exception.Message }
+    Assert-That ((Test-StepFailed -Result $r -Name 'std-rollback' -Text 'account left') -and $why.Contains('run std-account-remove')) ('a rollback that cannot delete the account names std-account-remove: ' + $why)
+    # Every check passing: the password comes back, the case folder holds the script and the package, no rollback.
+    $sRoot = Join-Path $work 'std-create-ok'
+    $null = New-Item -ItemType Directory -Path $sRoot
+    $fake = Initialize-FakeMachine -Folder $sRoot
+    $fake.member = $listedUsers
+    $r = Initialize-PerfyResult -Name 'std-account-create'
+    $secret = New-PerfyStandardTestAccount -Result $r -Bundle $bundle -Root $sRoot -Stamp '20261101T030000Z' -Hex '0123abcf' -Products @($stdCode) -Admin $me -TestSeam (Get-FakeCreateSeam -Machine $fake -Sid $acct -InAdministrators $false)
+    $sFolder = Join-Path $sRoot 'PerfyStd-20261101T030000Z-0123abcf'
+    Assert-That ((24 -eq ([string]$secret).Length) -and (Test-StepOk $r 'std-account') -and (Test-StepOk $r 'std-folder') -and ($null -eq (Get-Step $r 'std-rollback'))) ('a creation whose checks pass returns the password: ' + ($r.steps | ConvertTo-Json -Compress))
+    Assert-That ((Test-Path -LiteralPath (Join-Path $sFolder 'msi-standard-user.ps1')) -and (Test-Path -LiteralPath (Join-Path $sFolder 'perfy-0.1.99-x64.msi')) -and ($null -ne (Test-PerfyStandardFolder -Path $sFolder -Admin $me))) 'the case folder is genuine and holds the case script and the package'
+    Assert-That (@($fake.calls | Where-Object { $_ -ceq 'SetPassword 24' }).Count -eq 1) 'the password reaches the account object, only its length is recorded here'
+    $secret = $null
+    $null = Remove-PerfyTreeItemByItem -Path $sFolder
     # Clean up the recognition-only folders ($me owns them with full control).
     foreach ($leftover in $jroot, $troot) { Remove-Item -LiteralPath $leftover -Recurse -Force -ErrorAction SilentlyContinue }
     # The item-by-item deletion refuses a tree with a junction and leaves it and its target whole.
@@ -600,6 +955,23 @@ try {
     $wanted = if ($state -ceq 'Enabled') { 'already enabled' } else { 'WhatIf: ' }
     Assert-That (($s.Count -eq 1) -and $s[0].ok -and $s[0].detail.Contains($wanted) -and $r.sandbox.command.Contains('dism.exe /Online /Enable-Feature /FeatureName:Containers-DisposableClientVM /All /LimitAccess /NoRestart /Quiet')) ('-WhatIf records the dism command (with /LimitAccess) or that the feature is on: ' + ($r.steps | ConvertTo-Json -Compress))
     Assert-That ((Get-PerfySandboxFeatureState) -ceq $state) '-WhatIf leaves the feature as it was'
+    # BC-2620: the way back is the state found before the step, never a fixed disable: a feature enabled before has
+    # nothing to undo; one the step enables is disabled again by the recorded command, which the step prints.
+    Assert-That ($r.sandbox.undo -ceq (Get-PerfySandboxUndo -Before $state)) ('the step records the undo of the state it found: ' + $r.sandbox.undo)
+    Assert-That ((Get-PerfySandboxUndo -Before 'Enabled') -ceq '') 'a feature enabled before the step has nothing to undo'
+    foreach ($was in 'Disabled', 'Absent', 'Unknown') {
+        $undo = Get-PerfySandboxUndo -Before $was
+        Assert-That ($undo.EndsWith('\dism.exe /Online /Disable-Feature /FeatureName:Containers-DisposableClientVM /Quiet /NoRestart')) ('a feature ' + $was + ' before the step is disabled again: ' + $undo)
+    }
+    $note = Get-PerfySandboxUndoNote -Sandbox ([ordered]@{ before = 'Enabled'; undo = '' })
+    Assert-That ($note.Contains('was enabled before this step') -and $note.Contains('stays enabled') -and -not $note.Contains('Disable-Feature')) ('a feature enabled before stays enabled: ' + $note)
+    foreach ($dismExit in 0, 3010) {
+        $note = Get-PerfySandboxUndoNote -Sandbox ([ordered]@{ before = 'Disabled'; undo = (Get-PerfySandboxUndo -Before 'Disabled'); exitCode = $dismExit })
+        Assert-That ($note.Contains('was Disabled before this step') -and $note.Contains('/Disable-Feature /FeatureName:Containers-DisposableClientVM')) ('a feature the step enabled gets the recorded way back (exit ' + $dismExit + '): ' + $note)
+    }
+    Assert-That ((Get-PerfySandboxUndoNote -Sandbox ([ordered]@{ before = 'Disabled'; undo = 'x' })) -ceq '') 'no way back is printed when dism did not run (-WhatIf)'
+    Assert-That ((Get-PerfySandboxUndoNote -Sandbox ([ordered]@{ before = 'Disabled'; undo = 'x'; exitCode = 50 })) -ceq '') 'no way back is printed when dism failed'
+    Assert-That ((Get-PerfySandboxUndoNote -Sandbox $null) -ceq '') 'no record, no note'
 
     # --- whole steps with -WhatIf: nothing runs, the command is recorded ------------------------------------------
     $fx = Initialize-StagingFixture -Name 'whatif'

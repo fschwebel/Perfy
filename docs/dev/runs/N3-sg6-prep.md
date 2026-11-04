@@ -5,8 +5,10 @@ Resume notes of the SG6 preparation: closing what the SG6 draft
 close, so that the real SG6 run (after the soak's passive checks) can pass. Worktree `..\Perfy-wt-n28-sg6`, branch
 `wt/n28-sg6`, from main fd5b76cc. Nothing runs elevated or as a service; staged items stay for the orchestrator.
 
-Status: stopped 2026-10-16 afternoon at the coordinator's request (usage budget); six commits on the branch, the
-other items prepared and tested in the scratchpad, not in the repository. Resume steps below.
+Status: done 2026-10-19. The branch's commits were rebuilt on main; the items prepared in the scratchpad were
+applied on their base, reviewed ([N3-review-2026-10-19-sg6.md](../../security/audits/N3-review-2026-10-19-sg6.md)),
+fixed and committed on main one by one, each after its gate (rows below). The resume steps below are history. Open:
+the staged steps of items 8 and 9 run elevated only after a review of their fixed diffs, in the DEC-148 batch.
 
 ## Plan (one commit each, after `cargo xtask check` exits 0)
 
@@ -20,12 +22,12 @@ other items prepared and tested in the scratchpad, not in the repository. Resume
 | 6 | SG6D-F09 `cargo xtask leakcheck --artefacts <file or folder>...` (compound-file reader `xtask/src/cfb.rs`, cabinets expanded) | done, 6cff4e1d |
 | 7 | SG6D-F11 (D1) remapped release builds (`xtask/src/remap.rs`), the leak check in step 7 of `cargo xtask msi` | done, 8725ad93; verified with cargo xtask hardening and a development package (step 7: 12 files, 43 streams, 1 cabinet of 10 files, 0 findings) |
 | 8 | SG6D-F08 SG6-09 amended to DEC-141 and DEC-148 item 3; `scripts/dev/network-watch.ps1`; staged steps `dns-log-enable`, `dns-log-disable` | done, 8203e527; fixed after the review N3-F07R-03, -05, -07, -08; the staged steps run elevated only after a review of this diff |
-| 9 | SG6D-F07 (D4, D5) staged `std-account-create`, `std-account-remove`, `sandbox-feature-enable`; `scripts/dev/msi-standard-user.ps1`, `sandbox-msi-tests.ps1`, `sandbox-cases.ps1`; msi-tests.md section 7 | done (this commit); fixed after the review N3-F07R-01 to -16; the staged steps run elevated only after a review of this diff |
+| 9 | SG6D-F07 (D4, D5) staged `std-account-create`, `std-account-remove`, `sandbox-feature-enable`; `scripts/dev/msi-standard-user.ps1`, `sandbox-msi-tests.ps1`, `sandbox-cases.ps1`; msi-tests.md section 7 | done, 610f50ea; fixed after the review N3-F07R-01 to -16; the staged steps run elevated only after a review of this diff |
 | 10 | SG5-F08 doctor leaves a privileged account's PawnIO line unchecked (BC-2401) | done, cf1fd370 |
 | 11 | SG4-F15 process-creation scanner `crates/perfy-collector/tests/process_creation.rs` | done, 03707fae |
 | 12 | SG4-F09 refuse a feature change combined with REINSTALL (wxs, lint rule and test, golden, truth-table rows, msi-tests.md, architecture.md, BC-75) | done, 1d1634cb; engine-checked on a patched copy of 0.1.361 |
-| 13 | Docs: ipc.md N1r3-I01 sentence; SG6 draft section 9 (state, D2 to D5) | prepared (`apply-s4.ps1`, `draft-section9.md`; fill its hashes) |
-| 14 | Checklist runs (hardening, dependency count, licence, leakcheck, deny, vet) | gate parts recorded below; the hardening release build waits for item 7 |
+| 13 | Docs: ipc.md N1r3-I01 sentence; SG6 draft section 9 (state, D2 to D5) | done (this commit), with the review record N3-review-2026-10-19-sg6.md |
+| 14 | Checklist runs (hardening, dependency count, licence, leakcheck, deny, vet) | the hardening release build and leakcheck --artefacts ran in item 7's verification; deny, vet, licence, leakcheck and the dependency count in every gate |
 
 ## Environment
 

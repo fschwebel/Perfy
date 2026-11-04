@@ -97,6 +97,10 @@ fn build(data: &Path, now: i64) -> StoreView {
     .iter()
     .map(|m| reg(m, gpu.clone(), "pdh", g1))
     .collect();
+    // N3F-F06 (CP2-10): the integrated GPU of the inventory (gpu.1, 1002:7551) with its 3D use each second, so the
+    // deadline test covers D12's read.
+    let igpu = EntityKey::gpu(r"PCI\VEN_1002&DEV_7551&SUBSYS_1&REV_C0\4&2&0&0").expect("igpu");
+    let igpu_3d = reg("gpu.util.3d", igpu, "pdh", g1);
     let mem: Vec<_> = [
         "mem.commit",
         "mem.commit.limit",
@@ -179,6 +183,7 @@ fn build(data: &Path, now: i64) -> StoreView {
         gpu: None,
         session: None,
         in_run: false,
+        run_render: false,
     };
     let mib = (1u64 << 20) as f64;
     for t in first..now {
@@ -224,10 +229,17 @@ fn build(data: &Path, now: i64) -> StoreView {
             ),
             None => (3000.0, 45.0),
         };
+        // The integrated GPU draws the desktop: a little 3D use, more while a workload runs.
+        let igpu_use = if workload == Workload::Other {
+            0.002
+        } else {
+            0.02
+        };
         let mut fast: Vec<(perfy_model::identity::SeriesId, Sample)> = holders
             .iter()
             .zip(values)
             .chain(cpu.iter().zip([mhz * 1e6, tctl, 95.0]))
+            .chain(std::iter::once((&igpu_3d, igpu_use)))
             .map(|(id, v)| (*id, sample(v)))
             .collect();
         fast.sort_by_key(|(id, _)| *id);
@@ -372,6 +384,12 @@ fn slow_the_advice_of_14_days_of_games_and_ai_ends_within_the_worker_deadline() 
         timings.total < std::time::Duration::from_secs(60),
         "the Advice evaluation took {:?}",
         timings.total
+    );
+    // N3F-F06 (CP2-10): D12 read the integrated GPU within the deadline.
+    assert!(
+        e.inputs.contains("integrated GPU gpu.1 over the last"),
+        "{}",
+        e.inputs
     );
     // N3C-F11: the cool-start read had its 100 runs to read, each with its stored reference clock.
     let (_, notes) = crate::workload_cmd::telemetry_read(

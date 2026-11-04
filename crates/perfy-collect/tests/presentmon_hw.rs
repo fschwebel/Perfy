@@ -13,6 +13,8 @@
 //! process creation as `child::spawn` (`child::spawn_unverified_for_tests`, R2-F04) with the production arguments,
 //! environment, job and mitigation words.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_collect::frametiming::check::SnapshotCheck;
 use perfy_collect::frametiming::child::{self, Child, LaunchError, Launcher};
 use perfy_collect::frametiming::pin;

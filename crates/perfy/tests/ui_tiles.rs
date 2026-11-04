@@ -3,6 +3,8 @@
 //! reads "37.2 / 61.6 GiB" and a headline that does not fit takes a smaller step of the headline font. Driven through
 //! the real Now page, in both themes, at 1 920 and 1 280 points and at a width where the strip wraps onto two rows.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;

@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Developer tool: assisted, headed browser session that reads Gigabyte motherboard BIOS facts (DEC-113). Never ships, never runs in Perfy.",
-  "license": "UNLICENSED",
+  "license": "GPL-3.0-or-later",
   "type": "module",
   "engines": {
     "node": ">=20"

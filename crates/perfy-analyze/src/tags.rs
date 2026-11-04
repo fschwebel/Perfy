@@ -1214,6 +1214,8 @@ mod tests {
             frames: None,
             frames_applicable: false,
             vram: &[],
+            render_gpu: inv.dgpu(),
+            model_gpu: inv.dgpu(),
         };
         let capped = CappedTest::default();
         let ti = TagInputs {

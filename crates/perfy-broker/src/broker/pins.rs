@@ -135,14 +135,16 @@ impl Module {
         }
     }
 
-    /// Whether the module serves a CPU of `vendor` (the CPUID vendor string): AMDFamily17 only on `AuthenticAMD`
-    /// (Hygon family 18h is not admitted, cpu-support.md §4.2), IntelMSR only on `GenuineIntel`; the board modules
-    /// on any vendor.
+    /// Whether the module serves a CPU of `vendor` (the CPUID vendor string): AMDFamily17 and SmbusPIIX4 (the AMD
+    /// FCH's SMBus controller) only on `AuthenticAMD` (Hygon is not admitted, cpu-support.md §4.2; N3B-F03), IntelMSR
+    /// only on `GenuineIntel`; LpcIO (the board's Super I/O) on any vendor. The helper waits for no bus mutex of the
+    /// others, and loads a module only for a bus it uses on its CPU (`pawnio_helper::Devices::served`, which also
+    /// requires families 17h-1Ah for AMDFamily17's SMN; N4-BRK-02).
     pub fn serves(self, vendor: &str) -> bool {
         match self {
-            Module::AmdFamily17 => vendor == "AuthenticAMD",
+            Module::AmdFamily17 | Module::SmbusPiix4 => vendor == "AuthenticAMD",
             Module::IntelMsr => vendor == "GenuineIntel",
-            Module::LpcIo | Module::SmbusPiix4 => true,
+            Module::LpcIo => true,
         }
     }
 }
@@ -270,6 +272,18 @@ mod tests {
         assert!(!Module::AmdFamily17.serves("GenuineIntel"));
         assert!(!Module::AmdFamily17.serves("HygonGenuine"));
         assert!(Module::LpcIo.serves("GenuineIntel") && Module::SmbusPiix4.serves("AuthenticAMD"));
+        // N3B-F03: the AMD FCH SMBus module is for AMD CPUs only.
+        assert!(!Module::SmbusPiix4.serves("GenuineIntel"));
+        assert!(!Module::SmbusPiix4.serves("HygonGenuine"));
+    }
+
+    /// CP2-08A: the window's hardware support card, which cannot link the broker, learns from
+    /// `perfy_model::board::intel_msr::MODULE_PINNED` whether the broker has a pin for IntelMSR; a pin added without
+    /// the constant, or the constant set without a pin, fails here.
+    #[test]
+    fn the_window_knows_whether_intel_msr_is_pinned() {
+        let pinned = PAWNIO.module(Module::IntelMsr).is_some();
+        assert_eq!(perfy_model::board::intel_msr::MODULE_PINNED, pinned);
     }
 
     /// M9.1 on this machine (read-only; nothing of PawnIO is loaded or opened): the installed `PawnIOLib.dll`

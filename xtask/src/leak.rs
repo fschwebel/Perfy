@@ -2,8 +2,9 @@
 //!
 //! `leakcheck` fails if an identifier of this machine or of its user appears in a file of the git index
 //! (what a commit contains); `scrub` replaces those identifiers in fixture files with same-length
-//! placeholders. Identifiers are read at run time with narrowly targeted queries, kept in memory only and
-//! never printed: messages name the category, never the value.
+//! placeholders, and with `--report` also a tester's identifiers in a hardware report, by their shape
+//! ([`crate::reportscrub`]); `scrub --check` writes nothing. Identifiers are read at run time with narrowly
+//! targeted queries, kept in memory only and never printed: messages name the category, never the value.
 //!
 //! Matching: case-insensitive in ASCII and UTF-16LE text; identifiers shorter than [`TOKEN_LEN`] characters
 //! match only as whole tokens (no ASCII letter or digit right before or after), so that a short computer
@@ -361,13 +362,39 @@ pub fn leakcheck(repo: &std::path::Path) -> Vec<String> {
         Ok(f) => f,
         Err(e) => return vec![e],
     };
-    files
-        .iter()
-        .filter_map(|f| {
-            let found = found_in(&f.content, &ids);
-            (!found.is_empty()).then(|| format!("{} contains: {}", f.path, found.join(", ")))
-        })
-        .collect()
+    files_problems(&files, &ids)
+}
+
+/// The problems of the files of `files` (the index, or a committed tree: `cargo xtask snapshot` scans the tree it
+/// publishes) whose path or content holds one of `ids`, named by category, never by value: a path that holds one
+/// is shown with each value replaced by `X` ([`scrub_bytes`]). No identifier is a problem, not a passing check:
+/// nothing would be looked for (BC-21).
+pub fn files_problems(files: &[crate::index::IndexFile], ids: &[Identifier]) -> Vec<String> {
+    if ids.is_empty() {
+        return vec!["no machine identifier to check the files against".to_owned()];
+    }
+    let mut out = Vec::new();
+    for f in files {
+        // The path is committed and published with the content (BC-2600).
+        let in_path = found_in(f.path.as_bytes(), ids);
+        let shown = if in_path.is_empty() {
+            f.path.clone()
+        } else {
+            let mut path = f.path.as_bytes().to_vec();
+            scrub_bytes(&mut path, ids);
+            let shown = String::from_utf8_lossy(&path).into_owned();
+            out.push(format!(
+                "{shown}: the path contains: {}",
+                in_path.join(", ")
+            ));
+            shown
+        };
+        let in_content = found_in(&f.content, ids);
+        if !in_content.is_empty() {
+            out.push(format!("{shown} contains: {}", in_content.join(", ")));
+        }
+    }
+    out
 }
 
 /// What [`check_artefacts`] read: files on disk, streams of compound files, cabinets expanded and their files.
@@ -469,7 +496,8 @@ fn expanded(
 /// stream by stream, each stream whole; a stream that is a cabinet is expanded into a folder of `work` (emptied
 /// first) and each file it holds is checked. A file, stream or cabinet that cannot be read is a problem. The
 /// problems name the file, stream or cabinet file and the categories found, never a value; names are shown from
-/// the last part of each path given, so that a profile folder in that path is not printed.
+/// the last part of each path given, so that a profile folder in that path is not printed. No identifier is a
+/// problem, not a passing check (BC-21).
 pub fn check_artefacts(
     paths: &[PathBuf],
     work: &Path,
@@ -477,6 +505,10 @@ pub fn check_artefacts(
 ) -> (Vec<String>, Checked) {
     let mut problems = Vec::new();
     let mut checked = Checked::default();
+    if ids.is_empty() {
+        problems.push("no machine identifier to check the artefacts against".to_owned());
+        return (problems, checked);
+    }
     let _ = std::fs::remove_dir_all(work);
     if let Err(e) = std::fs::create_dir_all(work) {
         return (
@@ -565,8 +597,42 @@ pub fn leakcheck_artefacts(repo: &Path, paths: &[PathBuf]) -> Vec<String> {
     problems
 }
 
-/// Scrubs the given files in place.
-pub fn scrub(paths: &[String]) -> bool {
+/// The options of `cargo xtask scrub [--report] [--check] <file>...`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ScrubArgs {
+    /// Each file is a hardware report (`perfy report --hardware`): one that is not of format 1 or was written with
+    /// `--no-redact` is refused, and the tester's identifiers are replaced too ([`crate::reportscrub`]).
+    pub report: bool,
+    /// Nothing is written; a file that holds an identifier is a problem.
+    pub check: bool,
+    pub paths: Vec<String>,
+}
+
+pub fn parse_scrub(args: &[String]) -> Result<ScrubArgs, String> {
+    let mut a = ScrubArgs::default();
+    for arg in args {
+        match arg.as_str() {
+            "--report" if !a.report => a.report = true,
+            "--check" if !a.check => a.check = true,
+            o if o.starts_with("--") => return Err(format!("unknown or repeated option {o:?}")),
+            path => a.paths.push(path.to_owned()),
+        }
+    }
+    if a.paths.is_empty() {
+        return Err("no file given: scrub [--report] [--check] <file>...".to_owned());
+    }
+    Ok(a)
+}
+
+/// `cargo xtask scrub`: [`scrub_files`] with this machine's identifiers.
+pub fn scrub(args: &[String]) -> bool {
+    let a = match parse_scrub(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("scrub: {e}");
+            return false;
+        }
+    };
     let ids = match read_identifiers() {
         Ok(ids) => ids,
         Err(e) => {
@@ -574,25 +640,101 @@ pub fn scrub(paths: &[String]) -> bool {
             return false;
         }
     };
-    let mut ok = true;
-    for path in paths {
-        match std::fs::read(path) {
-            Ok(mut content) => {
-                let n = scrub_bytes(&mut content, &ids);
-                if let Err(e) = std::fs::write(path, &content) {
-                    eprintln!("scrub: {path}: {e}");
-                    ok = false;
-                } else {
-                    println!("scrub: {path}: {n} replacement(s)");
-                }
-            }
-            Err(e) => {
-                eprintln!("scrub: {path}: {e}");
-                ok = false;
-            }
+    let (done, problems) = scrub_files(&a, &ids);
+    for line in &done {
+        println!("scrub: {line}");
+    }
+    for p in &problems {
+        eprintln!("scrub: {p}");
+    }
+    problems.is_empty()
+}
+
+/// Scrubs the files of `a` in place, or checks them with `--check`: what was done per file, and the problems (a
+/// file that cannot be read or written, a refused report, an identifier found), which name the file, the
+/// category or class and the line, never a value. No identifier is a problem, not a passing check (BC-21).
+pub fn scrub_files(a: &ScrubArgs, ids: &[Identifier]) -> (Vec<String>, Vec<String>) {
+    if ids.is_empty() {
+        return (
+            Vec::new(),
+            vec!["no machine identifier to check the files against".to_owned()],
+        );
+    }
+    let (mut done, mut problems) = (Vec::new(), Vec::new());
+    for path in &a.paths {
+        match scrub_file(path, a, ids) {
+            Ok(line) => done.push(format!("{path}: {line}")),
+            Err(found) => problems.extend(found.into_iter().map(|p| format!("{path}: {p}"))),
         }
     }
-    ok
+    (done, problems)
+}
+
+/// One file of [`scrub_files`]: what was done, or the problems.
+fn scrub_file(path: &str, a: &ScrubArgs, ids: &[Identifier]) -> Result<String, Vec<String>> {
+    let mut content = std::fs::read(path).map_err(|e| vec![e.to_string()])?;
+    let text = if a.report {
+        // Windows PowerShell 5.1 writes the output of `>` as UTF-16LE with a byte order mark (N4-TLS-11).
+        if content.starts_with(&[0xFF, 0xFE]) || content.starts_with(&[0xFE, 0xFF]) {
+            return Err(vec![
+                "UTF-16 text, not read as a hardware report: convert it to UTF-8 (Windows PowerShell 5.1 \
+                 writes the output of > as UTF-16; perfy report --hardware --out <file> writes UTF-8)"
+                    .to_owned(),
+            ]);
+        }
+        let text = String::from_utf8(content.clone())
+            .map_err(|_| vec!["not UTF-8 text, so not a hardware report".to_owned()])?;
+        if let Some(problem) = crate::reportscrub::refusal(&text) {
+            return Err(vec![problem]);
+        }
+        Some(text)
+    } else {
+        None
+    };
+    if a.check {
+        let mut found: Vec<String> = Vec::new();
+        let categories = found_in(&content, ids);
+        if !categories.is_empty() {
+            found.push(format!("contains: {}", categories.join(", ")));
+        }
+        if let Some(text) = &text {
+            found.extend(crate::reportscrub::check_report(text));
+        }
+        return if found.is_empty() {
+            Ok("checked, no identifier found".to_owned())
+        } else {
+            Err(found)
+        };
+    }
+    let machine = scrub_bytes(&mut content, ids);
+    if text.is_none() {
+        std::fs::write(path, &content).map_err(|e| vec![e.to_string()])?;
+        return Ok(format!("{machine} replacement(s)"));
+    }
+    // This machine's values became `X` runs, so the text is still UTF-8 unless a raw serial-number pattern
+    // matched inside a character: that character is then replaced.
+    let text = String::from_utf8_lossy(&content);
+    let (scrubbed, replaced) = crate::reportscrub::scrub_report(&text).map_err(|e| vec![e])?;
+    let left = crate::reportscrub::check_report(&scrubbed);
+    if !left.is_empty() {
+        return Err(left
+            .into_iter()
+            .map(|p| format!("still holds an identifier after scrubbing, nothing written: {p}"))
+            .collect());
+    }
+    std::fs::write(path, scrubbed.as_bytes()).map_err(|e| vec![e.to_string()])?;
+    let mut counts = vec![format!("this machine's identifiers {machine}")];
+    for class in crate::reportscrub::CLASSES {
+        let n = replaced.iter().filter(|(_, c)| *c == class.name).count();
+        if n > 0 {
+            counts.push(format!("{} {n}", class.name));
+        }
+    }
+    Ok(format!(
+        "{} replacement(s): {}",
+        machine.saturating_add(replaced.len()),
+        counts.join(", ")
+    ))
 }
 
 #[cfg(test)]
@@ -625,6 +767,46 @@ mod tests {
         for category in CATEGORIES {
             assert!(QUERY.contains(&format!("Emit '{category}'")), "{category}");
         }
+    }
+
+    /// N4-LIC-04: the path of each file is checked as well as its content (with the same token rule for short
+    /// values), and a path that holds an identifier is shown with the value replaced, never as it is (BC-2600).
+    #[test]
+    fn identifiers_in_a_path_are_found_and_never_shown() {
+        let file = |path: &str, content: &[u8]| crate::index::IndexFile {
+            path: path.to_owned(),
+            content: content.to_vec(),
+        };
+        let files = [
+            file("docs/AlicePerfy-notes.md", b"clean"),
+            file("logs/qz7k/run.txt", b"host qz7k"),
+            file("docs/qz7kx.md", b"clean"),
+        ];
+        assert_eq!(
+            files_problems(&files, &ids()),
+            [
+                "docs/XXXXXXXXXX-notes.md: the path contains: user name",
+                "logs/XXXX/run.txt: the path contains: computer name",
+                "logs/XXXX/run.txt contains: computer name",
+            ]
+        );
+    }
+
+    /// A file scan without identifiers reports that, instead of passing every file unchecked (BC-21).
+    #[test]
+    fn a_file_scan_without_identifiers_is_a_problem() {
+        let files = [crate::index::IndexFile {
+            path: "a.txt".to_owned(),
+            content: b"host qz7k".to_vec(),
+        }];
+        assert_eq!(
+            files_problems(&files, &ids()),
+            ["a.txt contains: computer name"]
+        );
+        assert_eq!(
+            files_problems(&files, &[]),
+            ["no machine identifier to check the files against"]
+        );
     }
 
     #[test]
@@ -724,6 +906,14 @@ mod tests {
         );
         let missing = check_artefacts(&[dir.join("absent")], &scratch("files-work2"), &ids).0;
         assert_eq!(missing.len(), 1, "{missing:?}");
+        // Without identifiers nothing would be looked for: a problem, not a pass (BC-21).
+        let (none, nothing) =
+            check_artefacts(std::slice::from_ref(&dir), &scratch("files-work3"), &[]);
+        assert_eq!(
+            none,
+            ["no machine identifier to check the artefacts against"]
+        );
+        assert_eq!(nothing, Checked::default());
     }
 
     /// SG6D-F09: a compound file (a package) is also checked stream by stream, each stream whole.
@@ -790,6 +980,233 @@ mod tests {
             "{problems:?}"
         );
         assert_eq!((checked.cabinets, checked.cabinet_files), (1, 1));
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn scrub_options_are_parsed() {
+        assert_eq!(
+            parse_scrub(&strings(&["a.md"])).unwrap(),
+            ScrubArgs {
+                report: false,
+                check: false,
+                paths: strings(&["a.md"]),
+            }
+        );
+        assert_eq!(
+            parse_scrub(&strings(&["--check", "a.md", "--report", "b.md"])).unwrap(),
+            ScrubArgs {
+                report: true,
+                check: true,
+                paths: strings(&["a.md", "b.md"]),
+            }
+        );
+        for wrong in [
+            &[][..],
+            &["--report"],
+            &["--fix", "a.md"],
+            &["--check", "--check", "a.md"],
+        ] {
+            assert!(parse_scrub(&strings(wrong)).is_err(), "{wrong:?}");
+        }
+    }
+
+    /// A hardware report with a tester's identifiers (lines 14 and 15) and this machine's (line 16).
+    fn mixed_report() -> String {
+        crate::reportscrub::tests::report(
+            "## Inventory\n\
+             - display.0.name: DELL U2723QE jdoe\\[@\\]example.org\n\
+             - net.0.entity: net/\\{12345678-9abc-def0-1234-56789abcdef0\\}\n\
+             - host: QZ7K, user AlicePerfy",
+        )
+    }
+
+    fn report_file(name: &str, text: &str) -> (PathBuf, String) {
+        let path = scratch(name).join("r.md");
+        std::fs::write(&path, text).unwrap();
+        let shown = path.to_string_lossy().into_owned();
+        (path, shown)
+    }
+
+    fn args(report: bool, check: bool, path: &str) -> ScrubArgs {
+        ScrubArgs {
+            report,
+            check,
+            paths: vec![path.to_owned()],
+        }
+    }
+
+    /// HR-4: `--report` replaces this machine's identifiers and the tester's, prints the count per class, and
+    /// leaves a report that `--report --check` passes.
+    #[test]
+    fn a_report_is_scrubbed_of_this_machines_and_the_testers_identifiers() {
+        let (path, p) = report_file("report", &mixed_report());
+        let (done, problems) = scrub_files(&args(true, false, &p), &ids());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            done,
+            [format!(
+                "{p}: 4 replacement(s): this machine's identifiers 2, email 1, uuid 1"
+            )]
+        );
+        let scrubbed = std::fs::read_to_string(&path).unwrap();
+        for secret in ["AlicePerfy", "QZ7K", "jdoe", "12345678"] {
+            assert!(!scrubbed.contains(secret), "{secret}");
+        }
+        assert!(scrubbed.contains(r"DELL U2723QE \<email\>"));
+        assert_eq!(
+            scrub_files(&args(true, true, &p), &ids()),
+            (vec![format!("{p}: checked, no identifier found")], vec![])
+        );
+    }
+
+    /// HR-4: a report written with `--no-redact`, or a text that is not a hardware report, is refused and left as
+    /// it is, by the scrub and by the check.
+    #[test]
+    fn a_no_redact_report_or_another_text_is_refused_and_left_unchanged() {
+        let no_redact = mixed_report().replace(
+            "- Redaction: on (user name, computer name, user-profile paths, e-mail addresses, SIDs, UUIDs, MAC \
+             addresses, interface aliases)",
+            "- Redaction: off (--no-redact): the report may contain identifiers",
+        );
+        for (name, text, why) in [
+            ("noredact", no_redact.as_str(), "--no-redact"),
+            (
+                "notreport",
+                "user AlicePerfy at jdoe@example.org\n",
+                "not a Perfy hardware report",
+            ),
+        ] {
+            let (path, p) = report_file(name, text);
+            for check in [false, true] {
+                let (done, problems) = scrub_files(&args(true, check, &p), &ids());
+                assert!(done.is_empty(), "{done:?}");
+                assert_eq!(problems.len(), 1, "{problems:?}");
+                assert!(problems[0].starts_with(&format!("{p}: ")), "{problems:?}");
+                assert!(problems[0].contains(why), "{problems:?}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            }
+        }
+        // UTF-16 text of ASCII characters is UTF-8 with NUL characters, and has no title line.
+        let (_, p) = report_file("utf16", "");
+        std::fs::write(&p, utf16le("# Perfy hardware report\n")).unwrap();
+        let (_, problems) = scrub_files(&args(true, false, &p), &ids());
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("not a Perfy hardware report"),
+            "{problems:?}"
+        );
+        std::fs::write(&p, b"# Perfy hardware report\n\xe9t\xe9\n").unwrap();
+        let (_, problems) = scrub_files(&args(true, false, &p), &ids());
+        assert_eq!(
+            problems,
+            [format!("{p}: not UTF-8 text, so not a hardware report")]
+        );
+    }
+
+    /// N4-TLS-11: a report saved with `>` in Windows PowerShell 5.1 is UTF-16LE with a byte order mark: the refusal
+    /// names the encoding, and the file stays as it is.
+    #[test]
+    fn a_utf16_report_is_refused_with_its_encoding_named() {
+        for bom in [[0xFF, 0xFE], [0xFE, 0xFF]] {
+            let (path, p) = report_file(&format!("utf16bom{:02x}", bom[0]), "");
+            let mut bytes = bom.to_vec();
+            bytes.extend(utf16le(&crate::reportscrub::tests::report("## Inventory")));
+            std::fs::write(&path, &bytes).unwrap();
+            for check in [false, true] {
+                let (done, problems) = scrub_files(&args(true, check, &p), &ids());
+                assert!(done.is_empty(), "{done:?}");
+                assert_eq!(problems.len(), 1, "{problems:?}");
+                assert!(
+                    problems[0].contains("UTF-16 text")
+                        && problems[0].contains("convert it to UTF-8"),
+                    "{problems:?}"
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            }
+        }
+    }
+
+    /// N4-TLS-01: a redacted report followed by notes in UTF-16LE (Windows PowerShell 5.1 `>>`) or by a second report
+    /// written with `--no-redact` is refused by the scrub and by the check, and the file stays as it is.
+    #[test]
+    fn a_report_with_a_part_appended_is_refused_and_left_unchanged() {
+        let report =
+            crate::reportscrub::tests::report("## Inventory\n- display.0.name: DELL U2723QE");
+        let mut utf16 = report.clone().into_bytes();
+        utf16.extend(utf16le(
+            "contact jdoe@example.org on DESKTOP-K3J5L8M, C:\\Users\\Jdoe\r\n",
+        ));
+        let no_redact = format!(
+            "{report}# Perfy hardware report\n\n- Report: hardware, format 1\n\
+             - Redaction: off (--no-redact): the report may contain identifiers\n\n\
+             ## Inventory\n- net.0.alias: Marie Curie home\n"
+        );
+        for (name, bytes, why) in [
+            ("utf16tail", utf16, "line 15: a raw U+0000 character"),
+            (
+                "noredacttail",
+                no_redact.into_bytes(),
+                "line 15: a second report",
+            ),
+        ] {
+            let (path, p) = report_file(name, "");
+            std::fs::write(&path, &bytes).unwrap();
+            for check in [false, true] {
+                let (done, problems) = scrub_files(&args(true, check, &p), &ids());
+                assert!(done.is_empty(), "{done:?}");
+                assert_eq!(problems.len(), 1, "{problems:?}");
+                assert!(problems[0].contains(why), "{why}: {problems:?}");
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            }
+        }
+    }
+
+    /// HR-4: `--check` writes nothing and names the categories of this machine's identifiers and, with
+    /// `--report`, the line and class of the tester's, never a value.
+    #[test]
+    fn the_check_writes_nothing_and_names_lines_and_classes_never_values() {
+        let text = mixed_report();
+        let (path, p) = report_file("check", &text);
+        let (done, problems) = scrub_files(&args(true, true, &p), &ids());
+        assert!(done.is_empty(), "{done:?}");
+        assert_eq!(
+            problems,
+            [
+                format!("{p}: contains: user name, computer name"),
+                format!("{p}: line 14: email"),
+                format!("{p}: line 15: uuid"),
+            ]
+        );
+        let (_, plain) = scrub_files(&args(false, true, &p), &ids());
+        assert_eq!(plain, [format!("{p}: contains: user name, computer name")]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        for p in problems.iter().chain(&plain) {
+            let shown = p.replacen(&path.to_string_lossy().into_owned(), "", 1);
+            for secret in ["AlicePerfy", "QZ7K", "qz7k", "jdoe", "12345678"] {
+                assert!(!shown.contains(secret), "{p}");
+            }
+        }
+    }
+
+    /// Without `--report`, `scrub` replaces this machine's identifiers with same-length placeholders, as before.
+    #[test]
+    fn without_report_the_scrub_replaces_this_machines_identifiers_only() {
+        let (path, p) = report_file("plain", "user=AlicePerfy jdoe@example.org\n");
+        let (done, problems) = scrub_files(&args(false, false, &p), &ids());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(done, [format!("{p}: 1 replacement(s)")]);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "user=XXXXXXXXXX jdoe@example.org\n"
+        );
+        assert_eq!(
+            scrub_files(&args(false, false, &p), &[]).1,
+            ["no machine identifier to check the files against"]
+        );
     }
 
     #[test]

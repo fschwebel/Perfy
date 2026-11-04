@@ -260,6 +260,55 @@ fn os_with_every_optional_source_absent_the_host_serves_the_pipe_and_stores_nati
     assert!(samples >= 2, "cpu samples {samples}\n{out}");
 }
 
+/// A factory that finds no device (the fault battery's "absent" at start, SIDE-01).
+fn no_device() -> Result<Box<dyn Provider>, ProviderError> {
+    Err(ProviderError::Unavailable {
+        reason: ReasonCode::NotPresent,
+        detail: "no such device (injected)".into(),
+    })
+}
+
+/// Regression (SIDE-01, BC-2684): a source whose factory fails at start is listed in the pipe's `Status` with its
+/// reason and detail, next to the native sources, which stay Ok; before, it was left out and the window read it as
+/// "not known".
+#[test]
+fn os_a_source_whose_factory_fails_has_its_reason_in_the_status() {
+    let dir = TestDir::new("host-factory-fails");
+    let mut skipped = Vec::new();
+    let mut providers = native();
+    providers.extend(crate::runtime::from_factories(
+        [(
+            "injected device",
+            "fdevice",
+            no_device as perfy_collect::provider::Factory,
+        )],
+        &mut skipped,
+    ));
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    let (status, result, out) = with_host(&dir, providers, |name| {
+        let mut client = connect(name);
+        poll_until(RUN_DEADLINE, || {
+            let status = statuses(&mut client);
+            let cpu = status_of(&status, "pdh-cpu").map(SourceStatus::is_ok) == Some(true);
+            let reason = status_of(&status, "fdevice").and_then(SourceStatus::reason);
+            (cpu && reason.is_some(), status)
+        })
+    });
+    assert!(result.is_ok(), "{result:?}\n{out}");
+    match status_of(&status, "fdevice") {
+        Some(SourceStatus::Unavailable { reason, detail }) => {
+            assert_eq!(*reason, ReasonCode::NotPresent);
+            assert!(detail.contains("no such device"), "{detail}");
+        }
+        other => panic!("fdevice: {other:?} in {status:?}"),
+    }
+    assert_eq!(
+        status_of(&status, "pdh-cpu").map(SourceStatus::is_ok),
+        Some(true),
+        "{status:?}"
+    );
+}
+
 /// Five slow providers that hang: more abandoned threads than the runtime allows.
 fn five_hanging() -> (Vec<Box<dyn Provider>>, Vec<FaultControl>) {
     let slow = Cadence {
@@ -415,7 +464,7 @@ fn os_a_host_serves_an_older_store_before_its_blobs_are_rewritten() {
         b'P',
         b'F',
         perfy_store::envelope::BlobKind::Processes as u8,
-        perfy_store::procs::BLOCK_VERSION + 1,
+        perfy_store::procs::BLOCK_RENDER_VERSION + 1,
         0,
         0,
     ];

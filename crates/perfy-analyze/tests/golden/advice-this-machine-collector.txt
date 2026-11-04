@@ -2,7 +2,7 @@ Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 14 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
 
 D1 BIOS update: advised (Warning, cost free, confidence Medium)
-  Update the BIOS: the BIOS is older than a release known in the facts file, and the running microcode is below the first fixed revision.
+  Update the BIOS: the BIOS is older than a release known in the facts file, and the running microcode is below the first fixed revision. Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
   Evidence:
     - inventory bios.version: 1.A50
     - inventory bios.date: 2025-02-14
@@ -22,7 +22,7 @@ D1 BIOS update: advised (Warning, cost free, confidence Medium)
     - The BitLocker state is not in the inventory: follow the BitLocker step if a volume is protected.
 
 D2 Memory profile (EXPO): advised (Info, cost free, confidence High)
-  Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (EXPO).
+  Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.
   Evidence:
     - inventory memory.0.part_number: F5-6000J3040G32GX2-FX5
     - inventory memory.0.size: 32 GiB
@@ -49,7 +49,7 @@ D2 Memory profile (EXPO): advised (Info, cost free, confidence High)
     - SoC voltage not recorded yet (Ryzen Master SDK).
 
 D8 Machine security hygiene: advised (Warning, cost free, confidence High)
-  1 machine PATH folder is writable by non-administrators, so any user can plant DLLs that a SYSTEM or service process may load.
+  1 machine PATH folder is writable by non-administrators, so any user can plant DLLs that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.
   Evidence:
     - inventory path.entries: 5
     - inventory path.001.dir: C:\Program Files\ExampleVendor\Agent
@@ -64,7 +64,7 @@ D8 Machine security hygiene: advised (Warning, cost free, confidence High)
     - Loaded third-party drivers with a CVE history (for example MsIo64 and NTIOLib) are not in the inventory yet, and the Windows Installer policies are not checked yet.
 
 D3 Smart Access Memory (Resizable BAR): ok (Info, cost free, confidence High)
-  Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM.
+  Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence high: the BAR size is read from the card's resources, and Windows reports which adapter is discrete.
   Evidence:
     - inventory gpu.1.device: 1002:7550
     - inventory gpu.1.kind: discrete
@@ -75,7 +75,7 @@ D3 Smart Access Memory (Resizable BAR): ok (Info, cost free, confidence High)
     - GPU 0 (1002:13C0) is not evaluated: the inventory marks it as not discrete.
 
 D9 Memory slot population: ok (Info, cost free, confidence Medium)
-  The two modules run dual channel (channels A and B) in the slots the board prefers for two modules (DIMMA2 and DIMMB2).
+  The two modules run dual channel (channels A and B) in the slots the board prefers for two modules (DIMMA2 and DIMMB2). Confidence medium: the slots and their channels are read from the firmware, and the board's slot preference from the facts file; that preference comes with a caveat (see the notes).
   Evidence:
     - inventory memory.0.locator: DIMMA2
     - inventory memory.0.bank: P0 CHANNEL A
@@ -89,12 +89,12 @@ D9 Memory slot population: ok (Info, cost free, confidence Medium)
     - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the guide's text (read 2026-10-04); the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
 
 D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
-  The processor has one type of core: Windows has no choice of core type to make for games.
+  The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the processor's specification gives its core types.
   Evidence:
     - fact CPU facts table: Ryzen 9 9950X3D (Zen 5): 16 cores, 32 threads, 2 CCDs, V-Cache on one, 128 MiB L3, TDP 170 W, PPT 200 W, TjMax 95 °C, integrated graphics Radeon graphics (2 compute units) (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
 
 D14 Power limits: not applicable (Info, confidence High)
-  The processor is not an Intel processor: this check reads the power limits of Intel processors.
+  The processor is not an Intel processor: this check reads the power limits of Intel processors. Confidence high: the processor's name is read from the firmware.
   Evidence:
     - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
 

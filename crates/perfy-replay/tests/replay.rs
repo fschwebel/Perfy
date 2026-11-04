@@ -1,5 +1,7 @@
 //! Behaviour of the replay source: tick order, the manual clock, externally driven time and errors.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod fixtures;
 
 use fixtures::*;

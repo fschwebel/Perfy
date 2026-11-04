@@ -9,9 +9,11 @@
 # still holds and that the rm_probe pins are complete before anything runs (exit code 2 otherwise); check
 # the pins against the files first, non-elevated, with scripts/dev/check-rm-probe-pins.ps1.
 # Payload: payload/rm_probe.exe (feature rmsdk) and payload/perfy_elevated_tests-<hash>.exe. Each part adds
-# its steps to one result JSON; an rm_probe side effect (exit 5) or a SYSTEM task that did not end cleanly
-# stops the batch. Runs only from <staging>\bundle (see PerfyAdmin.psm1); -WhatIf creates, runs and changes
-# nothing.
+# its steps to one result JSON; a failed or refused elevated-test part, an rm_probe side effect (exit 5) or a
+# SYSTEM task that did not end cleanly stops the batch. As composed it stops at its first part: the elevated-test
+# step refuses a payload that holds rm_probe.exe (N4-DSR-B-01, N4-W2P-05), so the elevated tests run from a
+# bundle of their own (run-elevated-tests) before rm_probe is staged again. Runs only from <staging>\bundle (see
+# PerfyAdmin.psm1); -WhatIf creates, runs and changes nothing.
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory)][string]$Staging,
@@ -69,9 +71,10 @@ try {
         @{ name = 'rm-probe'; block = { Invoke-PerfyRmProbeStep -Result $result -Staging $Staging -ResultFolder $results -Pins $Pins -Variant $Variants -WhatIf:$WhatIfPreference } }
     )
     Invoke-PerfyBatchPart -Result $result -Part $parts
-    Remove-PerfyOldStaging -Keep $Staging -WhatIf:$WhatIfPreference
+    Remove-PerfyOldStaging -Keep $Staging -Result $result -WhatIf:$WhatIfPreference
     foreach ($step in $result.steps) {
-        if (-not $step.ok) { $exitCode = 1 }
+        # W2S-F05: a staging folder left (staging-cleanup) is shown, the step's own work sets the exit code.
+        if ((-not $step.ok) -and ($step.name -cne 'staging-cleanup')) { $exitCode = 1 }
     }
 }
 catch {

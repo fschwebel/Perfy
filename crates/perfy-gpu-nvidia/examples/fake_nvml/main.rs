@@ -2,6 +2,8 @@
 //! behaviour and script format in `common.rs`. Built as `perfy_fake_nvml.dll`; loaded only by perfy-gpu-nvidia's
 //! unit tests through `perfy_win::vendor::load_test_dll`, never shipped.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 #[path = "common.rs"]
 mod common;
 

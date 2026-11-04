@@ -1,5 +1,6 @@
-//! Access tokens: the user SID and the groups of the current process, and restricted or low-integrity copies
-//! of the process token with a scoped impersonation guard.
+//! Access tokens: the user SID and the groups of the current process, the one rule that decides whether an
+//! account is privileged ([`is_privileged`]), and restricted or low-integrity copies of the process token with a
+//! scoped impersonation guard.
 //!
 //! The copies are the test support of the pipe DACL tests (testing.md §8, ipc.md §10): a token derived from
 //! one's own token with SIDs set deny-only, or with a lower integrity level, can be impersonated with
@@ -33,6 +34,16 @@ use windows_sys::Win32::System::Threading::{
 pub const LOW_INTEGRITY: &str = "S-1-16-4096";
 /// `S-1-5-4`, INTERACTIVE.
 pub const INTERACTIVE: &str = "S-1-5-4";
+/// `S-1-5-18`, LocalSystem.
+pub const SYSTEM: &str = "S-1-5-18";
+/// `S-1-5-32-544`, the built-in Administrators group.
+pub const ADMINISTRATORS: &str = "S-1-5-32-544";
+
+/// `SE_GROUP_ENABLED` (winnt.h): the group is matched by the allow entries of an access check.
+pub const SE_GROUP_ENABLED: u32 = 0x4;
+/// `SE_GROUP_USE_FOR_DENY_ONLY` (winnt.h): the group is matched by deny entries only; Windows clears
+/// `SE_GROUP_ENABLED` when it sets this bit (the Administrators group of a filtered administrator token).
+pub const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x10;
 
 /// `SE_GROUP_INTEGRITY` (winnt.h): the SID of a `TOKEN_MANDATORY_LABEL` is an integrity level.
 const SE_GROUP_INTEGRITY: u32 = 0x20;
@@ -300,10 +311,38 @@ pub fn process_user_sid() -> Result<String> {
 
 /// The user SID and the groups of the current process token: two queries (`TokenUser`, `TokenGroups`) instead of
 /// the eight of [`crate::process::token_dump`], for a caller that applies an access rule to its own account
-/// (doctor's PawnIO check, SG5-F08).
+/// ([`process_is_privileged`]).
 pub fn process_user_and_groups() -> Result<(String, Vec<(String, u32)>)> {
     let token = Token::process()?;
     Ok((token.user_sid()?, token.groups()?))
+}
+
+/// Whether a token is privileged (BC-2401, N3-SG5R-01 and -06): its user is SYSTEM ([`SYSTEM`]), or its
+/// Administrators group ([`ADMINISTRATORS`]) is enabled and not deny-only. `user` and `groups` are the token's user
+/// SID and groups as [`Token::user_sid`] and [`Token::groups`] read them. These are the tokens that a DACL granting
+/// only SYSTEM and Administrators admits, as the PawnIO device's `D:P(A;;GA;;;SY)(A;;GA;;;BA)`: a filtered
+/// administrator token holds the group for deny only and is refused, and `TokenElevation` does not count (an
+/// elevated token without the group enabled, for example an elevated Backup Operators token, is refused too).
+///
+/// The one rule of `perfy-collector doctor` and the window's local checks (an open of the device as a privileged
+/// account succeeds whatever the device's rights are, so it is not made) and of `perfy-probe` (a privileged run
+/// keeps PDH from loading Perflib provider DLLs, SG1-F15). What a token that cannot be read means is the caller's
+/// policy, not this rule's.
+pub fn is_privileged(user: &str, groups: &[(String, u32)]) -> bool {
+    user == SYSTEM
+        || groups.iter().any(|(sid, attributes)| {
+            sid == ADMINISTRATORS
+                && attributes & SE_GROUP_ENABLED != 0
+                && attributes & SE_GROUP_USE_FOR_DENY_ONLY == 0
+        })
+}
+
+/// [`is_privileged`] of the current process token, read with two queries ([`process_user_and_groups`]). `Err`
+/// when the token cannot be read: each caller decides what that means (doctor and the window open the device
+/// and say that the account was not classified; `perfy-probe` takes the run as privileged).
+pub fn process_is_privileged() -> Result<bool> {
+    let (user, groups) = process_user_and_groups()?;
+    Ok(is_privileged(&user, &groups))
 }
 
 /// While alive, the calling thread impersonates a token; dropping it calls `RevertToSelf`. Not `Send`: the
@@ -368,6 +407,69 @@ mod tests {
         let (user, groups) = process_user_and_groups().unwrap();
         let dump = crate::process::token_dump().unwrap();
         assert_eq!((user, groups), (dump.user, dump.groups));
+    }
+
+    /// BC-2401 (N3-SG5R-01, -06): the rule admits the tokens that a DACL granting only SYSTEM and Administrators
+    /// admits. SYSTEM, whatever its groups, and an enabled Administrators group, wherever it is listed, are
+    /// privileged. A filtered (deny-only) or disabled Administrators group, a standard account, a service account,
+    /// an elevated token without the group (an elevated Backup Operators token) and SIDs that only resemble the
+    /// two are not.
+    #[test]
+    fn privileged_tokens_are_system_or_enabled_administrators() {
+        type Groups = Vec<(String, u32)>;
+        let group = |sid: &str, attributes: u32| (sid.to_owned(), attributes);
+        let user = "S-1-5-21-1-2-3-1001";
+        let users = group("S-1-5-32-545", 0x7);
+        let cases: Vec<(&str, Groups, bool)> = vec![
+            (SYSTEM, vec![], true),
+            (SYSTEM, vec![group(ADMINISTRATORS, 0x10)], true),
+            // An elevated administrator: mandatory, enabled by default, enabled and owner (0xF).
+            (user, vec![group(ADMINISTRATORS, 0xF)], true),
+            (user, vec![group(ADMINISTRATORS, SE_GROUP_ENABLED)], true),
+            (user, vec![users.clone(), group(ADMINISTRATORS, 0xF)], true),
+            (
+                user,
+                vec![group(ADMINISTRATORS, !SE_GROUP_USE_FOR_DENY_ONLY)],
+                true,
+            ),
+            // A filtered administrator token: the group for deny only.
+            (
+                user,
+                vec![group(ADMINISTRATORS, SE_GROUP_USE_FOR_DENY_ONLY)],
+                false,
+            ),
+            (user, vec![group(ADMINISTRATORS, 0)], false),
+            // Deny-only wins over a stray enabled bit: allow entries ignore a deny-only SID.
+            (user, vec![group(ADMINISTRATORS, 0x14)], false),
+            (user, vec![group(ADMINISTRATORS, u32::MAX)], false),
+            (user, vec![users.clone()], false),
+            (user, vec![users, group("S-1-5-32-551", 0xF)], false),
+            (
+                "S-1-5-80-1-2-3-4-5",
+                vec![group("S-1-5-32-558", 0x7)],
+                false,
+            ),
+            (user, vec![], false),
+            ("", vec![], false),
+            ("s-1-5-18", vec![], false),
+            ("S-1-5-18-0", vec![], false),
+            (user, vec![group("S-1-5-32-5440", 0xF)], false),
+            (user, vec![group("S-1-5-32-54", 0xF)], false),
+            (user, vec![group("s-1-5-32-544", 0xF)], false),
+        ];
+        for (user, groups, privileged) in cases {
+            assert_eq!(
+                is_privileged(user, &groups),
+                privileged,
+                "{user} {groups:?}"
+            );
+        }
+    }
+
+    /// This process's own token is read and, as the tests run non-elevated (AGENTS.md section 3), not privileged.
+    #[test]
+    fn os_this_process_reads_as_not_privileged() {
+        assert!(!process_is_privileged().unwrap());
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! all-idle input gives 0 episodes; S alternating .55/.65 gives at most 1 episode; missing signals lower
 //! confidence and never panic.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -45,6 +47,8 @@ fn ctx<'a>(inv: &'a Inventory, vram: &'a [VramEvidence]) -> ScoreContext<'a> {
         frames: None,
         frames_applicable: false,
         vram,
+        render_gpu: inv.dgpu(),
+        model_gpu: inv.dgpu(),
     }
 }
 
@@ -496,6 +500,45 @@ fn hostile_and_missing_inputs_never_panic() {
             let _ = explain(&inputs, &inv, &cfg, last.t).map(|e| e.render());
         }
         Ok(())
+    });
+}
+
+/// PG-06: on hostile seconds the render GPU is a discrete adapter of the inventory or none, and the first discrete one
+/// when the second says nothing about the others (no process rows, no GPU memory, no busy value, NaN); two discrete
+/// cards included, and hostile seconds classify without a panic on them.
+#[test]
+fn the_render_gpu_is_a_discrete_adapter_in_range_or_none() {
+    use perfy_analyze::inventory::GpuKind;
+    let cfg = ClassifierConfig::default();
+    let mut two = Inventory::reference_machine();
+    if let Some(g) = two.gpus.get_mut(1) {
+        g.kind = GpuKind::Discrete;
+    }
+    let mut none = Inventory::reference_machine();
+    for g in &mut none.gpus {
+        g.kind = GpuKind::Integrated;
+    }
+    check("render-gpu-in-range", 1_000, |rng, _| {
+        let i = wild_second(rng, 1);
+        for inv in [&Inventory::reference_machine(), &two, &none] {
+            let r = inv.render_gpu(&i);
+            let discrete = |a: usize| inv.gpus.get(a).is_some_and(|g| g.kind == GpuKind::Discrete);
+            if r.is_some_and(|a| !discrete(a)) || (r.is_none() && inv.dgpu().is_some()) {
+                return Err(format!("render GPU {r:?} on {:?}", inv.gpus));
+            }
+        }
+        let mut blind = i.clone();
+        blind.processes = None;
+        for g in &mut blind.gpus {
+            g.util = Some(f64::NAN);
+            g.util_3d = None;
+            g.util_compute = None;
+        }
+        if two.render_gpu(&blind) != two.dgpu() {
+            return Err("without signals the render GPU is the first discrete one".to_owned());
+        }
+        let (labels, _) = classify(&[i], &two, &cfg);
+        well_formed(&labels)
     });
 }
 

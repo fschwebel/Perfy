@@ -18,7 +18,7 @@ const fn s(id: &'static str, name: &'static str, feeds: &'static str) -> SourceN
 }
 
 /// Every source of the metric catalogue (`perfy_model::metrics::METRICS`), in the order of the catalogue.
-pub const SOURCES: [SourceName; 21] = [
+pub const SOURCES: [SourceName; 23] = [
     s(
         "pdh-cpu",
         "CPU counters",
@@ -100,6 +100,17 @@ pub const SOURCES: [SourceName; 21] = [
         "Frame rate, frame times and latencies",
     ),
     s("volume", "Drive space", "How full each disk's drives are"),
+    // Catalogue rows of LAP-02 (laptop.md section 5.6 names); on a desktop `battery` reports no battery.
+    s(
+        "power",
+        "Windows power state",
+        "Effective power mode and Energy saver",
+    ),
+    s(
+        "battery",
+        "Battery",
+        "Power source, battery charge, charge rate, capacity and cycles",
+    ),
 ];
 
 /// The parts of the collector host that report a status of their own while the host runs without them (R28-F02;
@@ -184,7 +195,10 @@ pub fn reason_sentence(reason: ReasonCode) -> &'static str {
         ReasonCode::OsBuildNotAllowed => "This Windows build is not one Perfy accepts for it.",
         ReasonCode::Hung => "It stopped responding; Perfy retries it.",
         ReasonCode::Panicked => "It failed unexpectedly; Perfy retries it.",
-        ReasonCode::CrashLoop => "Its helper process keeps crashing; Perfy stopped restarting it.",
+        // BC-2751: the broker and the frame-timing supervisor keep restarting it at their longest backoff (60 s).
+        ReasonCode::CrashLoop => {
+            "Its helper process keeps crashing; Perfy restarts it about once a minute."
+        }
         ReasonCode::Contended => "Another tool held the hardware bus; Perfy retries it.",
         ReasonCode::Transient => "A read failed once; Perfy retries it.",
         ReasonCode::ExposedToNonAdmins => {
@@ -234,6 +248,19 @@ mod tests {
     fn unknown_sources_keep_their_id() {
         assert_eq!(display_name("adlx"), "AMD GPU (ADLX)");
         assert_eq!(display_name("future"), "future");
+    }
+
+    /// BC-2751: a crash loop is retried at the longest backoff, about once a minute, by the broker's supervisor
+    /// (`Timings::backoff_max`) and the frame-timing supervisor (`Limits::backoff_max`); the sentence said Perfy
+    /// stopped restarting it.
+    #[test]
+    fn the_crash_loop_sentence_says_perfy_keeps_restarting() {
+        let text = reason_sentence(ReasonCode::CrashLoop);
+        assert!(text.contains("restarts it about once a minute"), "{text}");
+        let supervisor = include_str!("../../../perfy-broker/src/broker/supervisor.rs");
+        assert!(supervisor.contains("backoff_max: Duration::from_secs(60)"));
+        let frames = include_str!("../../../perfy-collect/src/frametiming/supervisor.rs");
+        assert!(frames.contains("backoff_max: Duration::from_secs(60)"));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Explain traces (docs/design/analytics.md §12).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -200,6 +202,8 @@ fn display_names_follow_the_ui_glossary() {
         "Network 1"
     );
     assert_eq!(state_text(State::Capped), "Capped");
+    // LE-22: the window's name of UNCONSTRAINED (c64091ee), not "Unconstrained".
+    assert_eq!(state_text(State::Unconstrained), "Not limited");
     assert_eq!(reason_text(LabelReason::CappedVsync), "vsync");
     assert_eq!(workload_text(Workload::Vm), "Virtual machine");
 }

@@ -5,6 +5,8 @@
 //! Goldens are compared here (the `perfy` crate has no dev-dependency on `perfy-testkit`); `PERFY_BLESS=1`
 //! rewrites them, as `perfy_testkit::golden` does.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 #[path = "../../perfy-analyze/tests/common/mod.rs"]
@@ -53,6 +55,7 @@ fn report(advice: &AdviceReply, redactor: Option<&Redactor>) -> String {
     render(&ReportInput {
         advice,
         status: None,
+        inventory: None,
         generated: Timestamp::from_secs(docs::AT + 60),
         version: "0.1.0-test",
         redactor,
@@ -106,6 +109,60 @@ const IDENTIFIERS: [&str; 9] = [
 fn the_report_of_the_collectors_documents_matches_its_golden() {
     let r = fake_redactor();
     golden("report-documents.md", &report(&docs::advice(), Some(&r)));
+}
+
+/// Bug class BC-2858 (LV-08): the report names states and devices as the window does ("Limited", "GPU AMD Radeon
+/// RX 9070" from the inventory; it wrote "LIMITED" and "GPU 1002:7550") and lists a source once when two
+/// providers share its name (it listed "pdh: ok" twice).
+#[test]
+fn the_report_names_states_devices_and_sources_as_the_window_does() {
+    use perfy_model::identity::SourceName;
+    use perfy_model::status::SourceStatus;
+    use perfy_wire::ui::{
+        InventoryItem, InventoryKey, InventorySnapshot, ServiceState, StatusReply,
+    };
+    let item = |k: &str, v: &str| InventoryItem {
+        key: InventoryKey::new(k).expect("key"),
+        value: v.to_owned(),
+    };
+    let inventory = InventorySnapshot {
+        taken_at: Timestamp::from_secs(docs::AT),
+        items: vec![
+            item("gpu.0.device", "1002:7550"),
+            item("gpu.0.name", "AMD Radeon RX 9070"),
+        ],
+    };
+    let entry = |s: &str| perfy_wire::ui::SourceEntry {
+        source: SourceName::new(s).expect("source"),
+        status: SourceStatus::Ok,
+    };
+    let status = StatusReply {
+        state: ServiceState::Running,
+        config_error: false,
+        no_agent_in_session: false,
+        sources: vec![entry("pdh"), entry("emi"), entry("pdh")],
+    };
+    let text = render(&ReportInput {
+        advice: &docs::advice(),
+        status: Some(&status),
+        inventory: Some(&inventory),
+        generated: Timestamp::from_secs(docs::AT + 60),
+        version: "0.1.0-test",
+        redactor: None,
+    });
+    assert!(
+        text.contains("- States: Limited 40.6 %, Capped 40.0 %"),
+        "{text}"
+    );
+    assert!(
+        text.contains("dominant): GPU AMD Radeon RX 9070 30.0 %"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("LIMITED") && !text.contains("1002:7550 30"),
+        "{text}"
+    );
+    assert_eq!(text.matches("  - pdh: ok").count(), 1, "{text}");
 }
 
 /// LC-08: "After" names the item it follows by its title; an id of no item of the answer stays as received.

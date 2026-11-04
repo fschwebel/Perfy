@@ -2,6 +2,8 @@
 //! FrameTiming feature (no installed PresentMon), the host runs without the provider and says why; the capture
 //! itself is tested in `perfy-collect` (`frametiming_child.rs`, `presentmon_hw.rs`).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_testkit::TestDir;
 use std::process::{Command, Stdio};
 

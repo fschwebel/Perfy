@@ -320,6 +320,7 @@ mod tests {
             gpu: None,
             session: None,
             in_run: false,
+            run_render: false,
         }
     }
 
@@ -338,6 +339,7 @@ mod tests {
                     io_write: None,
                     gpu: None,
                     in_run: false,
+                    run_render: false,
                 })
                 .collect(),
             foreground: None,

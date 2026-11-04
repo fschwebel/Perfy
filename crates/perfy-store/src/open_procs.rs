@@ -17,7 +17,8 @@
 
 use crate::bytes::{DecodeError, Reader, Writer};
 use crate::procs::{
-    ProcBlockError, ProcTick, ProcTicks, STAGE_RUN_VERSION, decode_stage_ticks, encode_stage_ticks,
+    ProcBlockError, ProcTick, ProcTicks, STAGE_RENDER_VERSION, decode_stage_ticks,
+    encode_stage_ticks,
 };
 use perfy_model::process::MAX_ROWS;
 use perfy_model::time::Timestamp;
@@ -79,7 +80,8 @@ impl Segment {
             Segment::Packed { ticks, bytes, .. } => {
                 let mut budget = ticks.saturating_mul(MAX_ROWS);
                 let mut r = Reader::new(bytes);
-                let decoded = decode_stage_ticks(&mut r, *ticks, &mut budget, STAGE_RUN_VERSION)?;
+                let decoded =
+                    decode_stage_ticks(&mut r, *ticks, &mut budget, STAGE_RENDER_VERSION)?;
                 r.finish()?;
                 if decoded.len() != *ticks {
                     return Err(DecodeError::Invalid("packed process segment: tick count"));
@@ -403,6 +405,7 @@ mod tests {
                 io_write: Some(0),
                 gpu: None,
                 in_run: instance % 2 == 0,
+                run_render: false,
             })
             .collect();
         let mut p = OpenProcs::new();
@@ -490,6 +493,7 @@ mod tests {
                     io_write: Some(rng.range_i64(0, 1_024)),
                     gpu: None,
                     in_run: i % 6 == 0,
+                    run_render: false,
                 })
                 .collect();
             p.push(ProcTick {

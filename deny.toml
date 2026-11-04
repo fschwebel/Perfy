@@ -36,7 +36,8 @@ exceptions = [
 ]
 
 [licenses.private]
-# First-party crates are publish = false; their licence is chosen at publication time.
+# First-party crates (publish = false) are GPL-3.0-or-later (DEC-155, LICENSE at the repository root). They are not
+# checked against the allow-list above, which is for third-party crates only: a third-party GPL crate stays refused.
 ignore = true
 
 [bans]

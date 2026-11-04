@@ -1,6 +1,8 @@
 //! PCI devices and their PCIe link properties (`DEVPKEY_PciDevice_*`) through the configuration
 //! manager (docs/design/sensors.md section 12). Bridges expose no link properties; endpoints do. The memory
-//! ranges of a device's allocated configuration give its BAR sizes (GPU Resizable BAR, inventory).
+//! ranges of a device's allocated configuration give its BAR sizes (GPU Resizable BAR, inventory). A device's
+//! PCI base class tells a display controller from a processing accelerator (NPU-EXCLUDE), and its most recent
+//! device power state is read for diagnostics (ADAPTER-DOCTOR).
 
 #![deny(
     clippy::indexing_slicing,
@@ -8,7 +10,7 @@
     clippy::unwrap_used
 )]
 
-use crate::bytes::{split_multi_sz, wide_z};
+use crate::bytes::{i32_at, split_multi_sz, u32_at, wide_z};
 use crate::error::{Error, Result};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     ALLOC_LOG_CONF, CM_Free_Log_Conf_Handle, CM_Free_Res_Des_Handle,
@@ -19,13 +21,16 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CR_NO_MORE_RES_DES, CR_NO_SUCH_VALUE, CR_SUCCESS, ResType_Mem, ResType_MemLarge,
 };
 use windows_sys::Win32::Devices::Properties::{
-    DEVPKEY_Device_Address, DEVPKEY_Device_BusNumber, DEVPROP_TYPE_UINT32,
+    DEVPKEY_Device_Address, DEVPKEY_Device_BusNumber, DEVPKEY_Device_PowerData,
+    DEVPROP_TYPE_BINARY, DEVPROP_TYPE_BYTE, DEVPROP_TYPE_UINT16, DEVPROP_TYPE_UINT32,
 };
 use windows_sys::Win32::Foundation::DEVPROPKEY;
 use windows_sys::Win32::NetworkManagement::WiFi::{
-    DEVPKEY_PciDevice_CurrentLinkSpeed, DEVPKEY_PciDevice_CurrentLinkWidth,
-    DEVPKEY_PciDevice_MaxLinkSpeed, DEVPKEY_PciDevice_MaxLinkWidth,
+    DEVPKEY_PciDevice_BaseClass, DEVPKEY_PciDevice_CurrentLinkSpeed,
+    DEVPKEY_PciDevice_CurrentLinkWidth, DEVPKEY_PciDevice_MaxLinkSpeed,
+    DEVPKEY_PciDevice_MaxLinkWidth,
 };
+use windows_sys::Win32::System::Power::CM_POWER_DATA;
 
 const MAX_LIST_UNITS: u32 = 1 << 20;
 
@@ -123,6 +128,161 @@ pub fn property_u32(node: u32, key: &DEVPROPKEY) -> Result<Option<u32>> {
         });
     }
     Ok(Some(u32::from_le_bytes(value)))
+}
+
+/// A small unsigned property value: `DEVPROP_TYPE_BYTE` (1 byte), `DEVPROP_TYPE_UINT16` (2 bytes) or
+/// `DEVPROP_TYPE_UINT32` (4 bytes), little-endian; `None` for any other type or size.
+pub fn small_uint(ty: u32, bytes: &[u8]) -> Option<u32> {
+    match (ty, bytes) {
+        (DEVPROP_TYPE_BYTE, &[b]) => Some(u32::from(b)),
+        (DEVPROP_TYPE_UINT16, &[b0, b1]) => Some(u32::from(u16::from_le_bytes([b0, b1]))),
+        (DEVPROP_TYPE_UINT32, &[b0, b1, b2, b3]) => Some(u32::from_le_bytes([b0, b1, b2, b3])),
+        _ => None,
+    }
+}
+
+/// A `DEVPROP_TYPE_BYTE`, `UINT16` or `UINT32` property ([`small_uint`]); `None` when the device has no such
+/// property. A larger value or another type is an error.
+pub fn property_small_uint(node: u32, key: &DEVPROPKEY) -> Result<Option<u32>> {
+    let mut ty = 0u32;
+    let mut value = [0u8; 4];
+    let mut size = 4u32;
+    // SAFETY: `key` is a valid DEVPROPKEY; the buffer is writable for `size` bytes; the out pointers are valid for
+    // the call.
+    let cr =
+        unsafe { CM_Get_DevNode_PropertyW(node, key, &mut ty, value.as_mut_ptr(), &mut size, 0) };
+    if cr == CR_NO_SUCH_VALUE {
+        return Ok(None);
+    }
+    if cr != CR_SUCCESS {
+        return Err(Error::cr("CM_Get_DevNode_PropertyW", cr));
+    }
+    value
+        .get(..size as usize)
+        .and_then(|bytes| small_uint(ty, bytes))
+        .map(Some)
+        .ok_or(Error::Malformed {
+            api: "CM_Get_DevNode_PropertyW",
+            what: "property is not a BYTE, UINT16 or UINT32",
+        })
+}
+
+/// The PCI base class code of a device node (`DEVPKEY_PciDevice_BaseClass`, "valid for all PCI devices": 0x03
+/// display controller, 0x11 signal processing controller, 0x12 processing accelerator; PCI-SIG class codes);
+/// `None` when the device has no such property (not a PCI device, or one of the present PCI functions that lack it:
+/// an AMD 1022:14E4 function here, measured 2026-11-01). The header does not state the property type
+/// (*unverified*: a byte expected), so [`small_uint`] accepts a byte, a word or a double word. With
+/// [`crate::d3dkmt::classify`], it lets the collector keep a compute-only GPU in MCDM mode that is a display
+/// controller (NPU-EXCLUDE).
+pub fn base_class(node: u32) -> Result<Option<u8>> {
+    property_small_uint(node, &DEVPKEY_PciDevice_BaseClass)?
+        .map(|v| {
+            u8::try_from(v).map_err(|_| Error::Malformed {
+                api: "CM_Get_DevNode_PropertyW",
+                what: "a PCI base class above 0xFF",
+            })
+        })
+        .transpose()
+}
+
+/// A device's most recent power state (`CM_POWER_DATA.PD_MostRecentPowerState`, `DEVICE_POWER_STATE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevicePower {
+    D0,
+    D1,
+    D2,
+    D3,
+    /// `PowerDeviceUnspecified` (0) or any value outside D0 to D3.
+    Unspecified,
+}
+
+impl DevicePower {
+    /// Stable short name, for diagnostics.
+    pub fn name(self) -> &'static str {
+        match self {
+            DevicePower::D0 => "D0",
+            DevicePower::D1 => "D1",
+            DevicePower::D2 => "D2",
+            DevicePower::D3 => "D3",
+            DevicePower::Unspecified => "unspecified",
+        }
+    }
+}
+
+/// Size of `CM_POWER_DATA` (winnt.h).
+pub const POWER_DATA_SIZE: usize = 56;
+/// Offset of `PD_MostRecentPowerState`; `PD_Capabilities` follows at 8.
+const POWER_STATE_AT: usize = 4;
+const POWER_STATE_END: usize = 8;
+
+const _: () = assert!(size_of::<CM_POWER_DATA>() == POWER_DATA_SIZE);
+const _: () =
+    assert!(core::mem::offset_of!(CM_POWER_DATA, PD_MostRecentPowerState) == POWER_STATE_AT);
+const _: () = assert!(core::mem::offset_of!(CM_POWER_DATA, PD_Capabilities) == POWER_STATE_END);
+
+/// Decodes a `CM_POWER_DATA` value: `PD_Size` (at 0) must cover `PD_MostRecentPowerState` (at least 8 bytes, the
+/// offset of the next field) and fit in the bytes returned; states 1 to 4 give D0 to D3 (`PowerDeviceD0` to
+/// `PowerDeviceD3`), any other value [`DevicePower::Unspecified`]. `None` for a short or inconsistent buffer.
+pub fn parse_power_data(b: &[u8]) -> Option<DevicePower> {
+    let size = usize::try_from(u32_at(b, 0)?).ok()?;
+    if size < POWER_STATE_END || size > b.len() {
+        return None;
+    }
+    Some(match i32_at(b, POWER_STATE_AT)? {
+        1 => DevicePower::D0,
+        2 => DevicePower::D1,
+        3 => DevicePower::D2,
+        4 => DevicePower::D3,
+        _ => DevicePower::Unspecified,
+    })
+}
+
+/// Largest power-data property read (`CM_POWER_DATA` is 56 bytes).
+const MAX_POWER_DATA: u32 = 256;
+
+/// The most recent power state of device node `node` (`DEVPKEY_Device_PowerData`, `DEVPROP_TYPE_BINARY`); `None`
+/// when the device has no power data. Whether it follows a GPU's runtime D3 is unverified (ADAPTER-DOCTOR: the
+/// purpose of a tester's capture).
+pub fn power_state(node: u32) -> Result<Option<DevicePower>> {
+    let mut ty = 0u32;
+    let mut value = [0u8; MAX_POWER_DATA as usize];
+    let mut size = MAX_POWER_DATA;
+    // SAFETY: the key is a valid DEVPROPKEY; the buffer is writable for `size` bytes; the out pointers are valid for
+    // the call.
+    let cr = unsafe {
+        CM_Get_DevNode_PropertyW(
+            node,
+            &DEVPKEY_Device_PowerData,
+            &mut ty,
+            value.as_mut_ptr(),
+            &mut size,
+            0,
+        )
+    };
+    if cr == CR_NO_SUCH_VALUE {
+        return Ok(None);
+    }
+    if cr == CR_BUFFER_SMALL {
+        return Err(Error::TooLarge {
+            api: "CM_Get_DevNode_PropertyW(DEVPKEY_Device_PowerData)",
+            needed: size as usize,
+        });
+    }
+    if cr != CR_SUCCESS {
+        return Err(Error::cr("CM_Get_DevNode_PropertyW", cr));
+    }
+    let bad = Error::Malformed {
+        api: "CM_Get_DevNode_PropertyW(DEVPKEY_Device_PowerData)",
+        what: "power data that is not a CM_POWER_DATA",
+    };
+    if ty != DEVPROP_TYPE_BINARY {
+        return Err(bad);
+    }
+    value
+        .get(..size as usize)
+        .and_then(parse_power_data)
+        .map(Some)
+        .ok_or(bad)
 }
 
 /// PCIe link state of one device. Speeds are the PCIe generation (1 = 2.5 GT/s ... 5 = 32 GT/s).
@@ -284,9 +444,15 @@ impl Drop for ResDes {
 }
 
 #[cfg(test)]
-#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used
+)]
 mod tests {
     use super::*;
+    use perfy_testkit::prop::check;
+    use windows_sys::Win32::Devices::Properties::DEVPROP_TYPE_SBYTE;
 
     #[test]
     fn vendor_and_device_come_from_the_hardware_part_only() {
@@ -350,5 +516,223 @@ mod tests {
             let l = location(locate(&id).unwrap()).unwrap().unwrap();
             assert!(l.device < 32 && l.function < 8, "{id}: {l:?}");
         }
+    }
+
+    #[test]
+    fn small_uint_accepts_byte_word_and_dword_properties_only() {
+        assert_eq!(small_uint(DEVPROP_TYPE_BYTE, &[0x03]), Some(3));
+        assert_eq!(small_uint(DEVPROP_TYPE_UINT16, &[0x34, 0x12]), Some(0x1234));
+        assert_eq!(
+            small_uint(DEVPROP_TYPE_UINT32, &[1, 0, 0, 0x80]),
+            Some(0x8000_0001)
+        );
+        assert_eq!(
+            small_uint(DEVPROP_TYPE_BYTE, &[1, 2]),
+            None,
+            "two bytes for a BYTE"
+        );
+        assert_eq!(
+            small_uint(DEVPROP_TYPE_UINT32, &[1, 2]),
+            None,
+            "two bytes for a UINT32"
+        );
+        assert_eq!(small_uint(DEVPROP_TYPE_UINT16, &[]), None);
+        assert_eq!(small_uint(DEVPROP_TYPE_SBYTE, &[1]), None, "a signed type");
+        assert_eq!(small_uint(DEVPROP_TYPE_BINARY, &[1, 0, 0, 0]), None);
+    }
+
+    /// One case of `small_uint`'s property: it reads exactly a BYTE of 1 byte, a UINT16 of 2 bytes and a UINT32 of 4
+    /// bytes, little-endian, and gives `None` for every other type or size.
+    fn small_uint_case(rng: &mut perfy_testkit::rng::Rng) -> std::result::Result<(), String> {
+        let ty = match rng.below(3) {
+            0 => {
+                [DEVPROP_TYPE_BYTE, DEVPROP_TYPE_UINT16, DEVPROP_TYPE_UINT32][rng.below(3) as usize]
+            }
+            1 => rng.below(0x40) as u32,
+            _ => rng.next_u64() as u32,
+        };
+        let n = rng.below(9) as usize;
+        let b = rng.bytes(n);
+        let size = match ty {
+            DEVPROP_TYPE_BYTE => Some(1),
+            DEVPROP_TYPE_UINT16 => Some(2),
+            DEVPROP_TYPE_UINT32 => Some(4),
+            _ => None,
+        };
+        let expected =
+            (size == Some(n)).then(|| b.iter().rev().fold(0u32, |v, &x| (v << 8) | u32::from(x)));
+        let got = small_uint(ty, &b);
+        if got == expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "type {ty:#x}, bytes {b:?}: {got:?}, expected {expected:?}"
+            ))
+        }
+    }
+
+    /// N4-WIN-05: `small_uint` reads exactly its three types and sizes (default tier).
+    #[test]
+    fn small_uint_reads_exactly_its_three_types() {
+        check("pci-small-uint-arbitrary", 20_000, |rng, _| {
+            small_uint_case(rng)
+        });
+    }
+
+    /// N4-WIN-05: the same property over 10^6 cases (slow tier, conventions.md section 2.4).
+    #[test]
+    fn slow_small_uint_survives_a_million_inputs() {
+        check("pci-small-uint-campaign", 1_000_000, |rng, _| {
+            small_uint_case(rng)
+        });
+    }
+
+    fn power_data(size: u32, state: i32) -> Vec<u8> {
+        let mut b = vec![0u8; POWER_DATA_SIZE];
+        b[..4].copy_from_slice(&size.to_le_bytes());
+        b[4..8].copy_from_slice(&state.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn power_data_gives_the_most_recent_device_state() {
+        use DevicePower::{D0, D1, D2, D3, Unspecified};
+        for (state, expected) in [
+            (0, Unspecified),
+            (1, D0),
+            (2, D1),
+            (3, D2),
+            (4, D3),
+            (5, Unspecified),
+            (-1, Unspecified),
+            (i32::MAX, Unspecified),
+        ] {
+            assert_eq!(
+                parse_power_data(&power_data(56, state)),
+                Some(expected),
+                "{state}"
+            );
+        }
+        assert_eq!(D3.name(), "D3");
+        assert_eq!(
+            parse_power_data(&power_data(8, 1)),
+            Some(D0),
+            "a size that covers the state is enough"
+        );
+    }
+
+    #[test]
+    fn power_data_with_a_wrong_size_or_a_short_buffer_gives_nothing() {
+        assert_eq!(parse_power_data(&power_data(0, 1)), None, "size 0");
+        assert_eq!(
+            parse_power_data(&power_data(7, 1)),
+            None,
+            "short of the state"
+        );
+        assert_eq!(
+            parse_power_data(&power_data(57, 1)),
+            None,
+            "past the bytes returned"
+        );
+        assert_eq!(parse_power_data(&power_data(u32::MAX, 1)), None);
+        assert_eq!(
+            parse_power_data(&power_data(56, 1)[..7]),
+            None,
+            "short buffer"
+        );
+        assert_eq!(parse_power_data(&[]), None);
+    }
+
+    #[test]
+    fn power_data_parser_never_panics() {
+        check("pci-power-data-arbitrary", 20_000, |rng, _| {
+            let n = rng.below(80) as usize;
+            let _ = parse_power_data(&rng.bytes(n));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn slow_power_data_parser_survives_a_million_inputs() {
+        check("pci-power-data-campaign", 1_000_000, |rng, _| {
+            let mut b = power_data(56, 1);
+            let at = rng.below(b.len() as u64 + 1) as usize;
+            if at == b.len() {
+                b.truncate(rng.below(POWER_DATA_SIZE as u64) as usize);
+            } else {
+                b[at] = rng.below(256) as u8;
+            }
+            let _ = parse_power_data(&b);
+            Ok(())
+        });
+    }
+
+    /// `DEVPKEY_PciDevice_BaseClass` is "valid for all PCI devices" (pciprop.h), yet a present device may lack it
+    /// (measured 2026-11-01: an AMD 1022:14E4 function here): every present PCI device answers with a class in a
+    /// type [`small_uint`] accepts or with none, never an error, and some device has one.
+    #[test]
+    fn os_pci_devices_answer_with_a_base_class_or_none() {
+        let ids = device_ids("PCI").unwrap();
+        let mut with_class = 0;
+        for id in &ids {
+            let class = base_class(locate(id).unwrap());
+            assert!(class.is_ok(), "{id}: {class:?}");
+            with_class += usize::from(class.is_ok_and(|c| c.is_some()));
+        }
+        assert!(
+            with_class > 0,
+            "{} PCI devices, none with a class",
+            ids.len()
+        );
+    }
+
+    /// The instance ids and device nodes of the GPU-class D3DKMT adapters that are PCI devices.
+    fn gpu_pci_nodes() -> Vec<(String, u32)> {
+        use crate::d3dkmt::{AdapterClass, adapters, classify, instance_id_from_key};
+        let mut out = Vec::new();
+        for a in adapters().unwrap() {
+            let Ok(flags) = a.adapter_type() else {
+                continue;
+            };
+            if classify(flags) != AdapterClass::Gpu {
+                continue;
+            }
+            let key = a.pnp_key(0).unwrap();
+            let id = instance_id_from_key(&key).to_owned();
+            if id.to_ascii_uppercase().starts_with(r"PCI\") {
+                let node = locate(&id).unwrap();
+                out.push((id, node));
+            }
+        }
+        out
+    }
+
+    /// Valid on any Windows 11 PC: a GPU-class adapter that is a PCI device is a display controller (base class
+    /// 0x03), the class the MCDM exception of NPU-EXCLUDE keeps.
+    #[test]
+    fn os_every_hardware_render_gpu_is_a_display_class_pci_device() {
+        for (id, node) in gpu_pci_nodes() {
+            assert_eq!(base_class(node).unwrap(), Some(0x03), "{id}");
+        }
+    }
+
+    /// Valid on any Windows 11 PC: each GPU-class PCI adapter answers with a power state or none, never an error.
+    #[test]
+    fn os_every_gpu_reads_a_device_power_state() {
+        for (id, node) in gpu_pci_nodes() {
+            assert!(power_state(node).is_ok(), "{id}");
+        }
+    }
+
+    /// This desktop's RX 9070 is a display controller and, driving the display, in D0.
+    #[test]
+    fn hw_this_desktops_gpu_is_a_display_controller_in_d0() {
+        let nodes = gpu_pci_nodes();
+        let (id, node) = nodes
+            .iter()
+            .find(|(id, _)| id.to_ascii_uppercase().contains("DEV_7550"))
+            .unwrap();
+        assert_eq!(base_class(*node).unwrap(), Some(0x03), "{id}");
+        assert_eq!(power_state(*node).unwrap(), Some(DevicePower::D0), "{id}");
     }
 }

@@ -4,6 +4,8 @@
 //! `perfy::ui::fixture` overlaid (Ryzen Master SDK and PawnIO through the broker, ADLX, ADL, the session and the
 //! Kraken through the agent, PresentMon), and the reasons the page gives when those sources deliver nothing.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -40,7 +42,9 @@ fn every_vendor_series_shows_its_last_value_with_its_unit_in_both_themes() {
             // (UIR-11: no Other card).
             if matches!(
                 info.domain,
-                perfy::ui::model::Domain::Session | perfy::ui::model::Domain::Other
+                perfy::ui::model::Domain::Session
+                    | perfy::ui::model::Domain::Other
+                    | perfy::ui::model::Domain::Power
             ) {
                 continue;
             }
@@ -1598,19 +1602,30 @@ fn a_row_state_takes_the_tone_of_its_source() {
         detail: String::new(),
     };
     for look in [DARK, LIGHT] {
-        for (reason, tone) in [
-            (ReasonCode::Contended, Tone::Attention),
-            (ReasonCode::DriverNotRunning, Tone::Failure),
-        ] {
-            let signal = Signal::constant(41.0).dropout(90.0, 100.0, SampleFlags::NONE);
-            let h = source_harness(dimm_source(signal, unavailable(reason), |_| {}), look);
-            let state = dimm_state(&h);
-            assert_eq!(
-                text_colour(&h, &state),
-                tone.colour_in(&visuals(&h)),
-                "{reason:?}"
-            );
-        }
+        let signal = || Signal::constant(41.0).dropout(90.0, 100.0, SampleFlags::NONE);
+        let h = source_harness(
+            dimm_source(signal(), unavailable(ReasonCode::Contended), |_| {}),
+            look,
+        );
+        let state = dimm_state(&h);
+        assert_eq!(
+            text_colour(&h, &state),
+            Tone::Attention.colour_in(&visuals(&h))
+        );
+        // DEC-166 (BC-2750): the row of a faulty source is left to the card's line, in the failure tone.
+        let h = source_harness(
+            dimm_source(signal(), unavailable(ReasonCode::DriverNotRunning), |_| {}),
+            look,
+        );
+        assert!(
+            h.query_all_by_label_contains("0x51")
+                .filter_map(|n| n.accesskit_node().label())
+                .all(|l| !l.ends_with(" status"))
+        );
+        assert_eq!(
+            dot_before(&h, "DIMM temperatures"),
+            Some(Tone::Failure.colour_in(&visuals(&h)))
+        );
         let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let source = Droppable {
             inner: fixture_source(),
@@ -1657,11 +1672,10 @@ fn a_series_without_a_sample_says_why() {
             }),
             look,
         );
-        let state = value_of(&h, &dimm_state(&h));
-        assert!(
-            state
-                .starts_with("no reading \u{b7} Board sensors (PawnIO): PawnIO driver not running"),
-            "{state}"
+        // DEC-166: the rows of a faulty source are left to the card's line, which says why.
+        assert_eq!(
+            value_of(&h, "DIMM temperatures"),
+            "Board sensors (PawnIO): PawnIO driver not running"
         );
         let source = dimm_source(Signal::constant(41.0), SourceStatus::Ok, |t| {
             without_samples_of(t, "pawnio")
@@ -1833,6 +1847,69 @@ fn a_drive_that_never_reported_is_one_calm_line() {
             .collect();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(GONE_NEVER_HOVER.contains("History keeps its earlier readings"));
+    }
+}
+
+/// LE-11 (BC-2000): the default charts leave out a drive the service read once and collects nothing for now, as Now
+/// does: "Disk throughput" listed "Generic Flash Disk: Read" with "no data". Also when Measurements opens in the first
+/// seconds of the connection, before a removed device can be told: the untouched default charts are built again
+/// once it can. In both themes.
+#[test]
+fn the_default_charts_leave_out_a_drive_the_service_no_longer_reads_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let trace = with_devices_read_once(fixture_trace(), "Generic Flash Disk");
+        let (mut h, clock) = clocked(TraceSource::new(trace), look);
+        open(&mut h, "Measurements");
+        h.run();
+        clock.advance_micros(12_000_000);
+        h.run();
+        h.run();
+        let named: Vec<String> = h
+            .query_all_by_label_contains("Generic Flash Disk")
+            .filter_map(|n| n.accesskit_node().label())
+            .collect();
+        assert!(named.is_empty(), "{named:?}");
+        let throughput: Vec<String> = h
+            .query_all_by_label_contains(": Read")
+            .filter_map(|n| n.accesskit_node().label())
+            .collect();
+        assert!(
+            !throughput.is_empty(),
+            "the drives the service reads stay charted"
+        );
+    }
+}
+
+/// N4-UI-03 (BC-2000): a GPU whose series report is not named "(not present)" when the inventory does not list it
+/// (a snapshot taken before the GPU arrived): the fixture's integrated GPU, missing from the snapshot, was named
+/// "AMD GPU <id> (not present)" from the first snapshot on. In both themes.
+#[test]
+fn a_reporting_gpu_the_inventory_does_not_list_is_not_named_not_present_in_both_themes() {
+    let (pcis, _) = named_gpus();
+    let item = |k: &str, v: &str| perfy_wire::ui::InventoryItem {
+        key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+        value: v.to_owned(),
+    };
+    let inventory = perfy_wire::ui::InventorySnapshot {
+        taken_at: last_tick(&fixture_trace()),
+        items: vec![
+            item("gpu.0.device", &pcis[0]),
+            item("gpu.0.name", "AMD Radeon RX 9070"),
+            item("gpu.0.kind", "discrete"),
+            item("gpu.count", "1"),
+        ],
+    };
+    for look in [DARK, LIGHT] {
+        let (mut h, clock) = clocked(fixture_source().with_inventory(inventory.clone()), look);
+        tall(&mut h);
+        clock.advance_micros(12_000_000);
+        tall(&mut h);
+        tall(&mut h);
+        let named: Vec<String> = h
+            .query_all_by_label_contains("(not present)")
+            .filter_map(|n| n.accesskit_node().label())
+            .collect();
+        assert!(named.is_empty(), "{named:?}");
     }
 }
 
@@ -3173,7 +3250,7 @@ fn connected_without_samples_now_says_it_waits_then_that_nothing_came() {
 }
 
 /// UIR-18: not connected and nothing received: Now shows no session, limiter or waiting line (the shell's banner
-/// says why).
+/// says why); LE-28: one line in the wording of every page, which it lacked (its title only).
 #[test]
 fn without_a_collector_now_shows_no_waiting_lines() {
     for look in [DARK, LIGHT] {
@@ -3182,9 +3259,15 @@ fn without_a_collector_now_shows_no_waiting_lines() {
             dropped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         };
         let (h, _clock) = clocked(source, look);
-        for name in ["As of", "Limiter", "Game Mode", "Now status"] {
+        for name in ["As of", "Limiter", "Game Mode"] {
             assert!(!has_value(&h, name), "{name}");
         }
+        let status = value_of(&h, "Now status");
+        assert!(
+            status == "Not connected: Now needs the service"
+                || status == perfy::ui::app::CONNECTING,
+            "{status}"
+        );
     }
 }
 
@@ -4334,6 +4417,224 @@ fn now_can_be_paused_with_the_values_held_and_resumed() {
         assert!(
             value_of(&h, name).starts_with(&tctl_text(&p, 91.5, 95.0)),
             "live again"
+        );
+    }
+}
+
+/// `trace` with a series of `metric` on the system entity from `proc.count`'s source and group, sampled at `value`
+/// in every frame of that group (the committed trace has no handle count).
+fn with_value(
+    mut trace: perfy_replay::trace::Trace,
+    metric: &str,
+    value: f64,
+) -> perfy_replay::trace::Trace {
+    let count = trace
+        .header
+        .series
+        .iter()
+        .find(|s| s.desc.key.metric.as_str() == "proc.count")
+        .expect("proc.count in the trace")
+        .clone();
+    let id = perfy_model::identity::SeriesId(
+        trace
+            .header
+            .series
+            .iter()
+            .map(|s| s.id.0)
+            .max()
+            .unwrap_or(0)
+            + 1,
+    );
+    trace.header.series.push(perfy_replay::trace::TraceSeries {
+        id,
+        group: count.group,
+        desc: perfy_model::metrics::desc(
+            metric,
+            perfy_model::identity::EntityKey::system(),
+            count.desc.key.source.as_str(),
+        )
+        .expect("catalogued"),
+    });
+    for frame in trace.frames.iter_mut().filter(|f| f.group == count.group) {
+        frame.samples.push((
+            id,
+            perfy_model::frame::Sample {
+                value: Some(value),
+                flags: perfy_model::frame::SampleFlags::NONE,
+            },
+        ));
+    }
+    trace
+}
+
+/// LE-06 (BC-2001): the system's handle count runs in the hundreds of thousands (170 000 to 182 000 on this machine);
+/// its cell was sized for the four digits of the other counts and cut "Handles 170...". At 250 000 handles the value
+/// shows whole: its node is as wide as its text. In both themes.
+#[test]
+fn a_handle_count_in_the_hundreds_of_thousands_shows_whole_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let trace = with_value(fixture_trace(), "proc.handles", 250_000.0);
+        let mut h = source_harness(TraceSource::new(trace), look);
+        tall(&mut h);
+        let text = value_of(&h, "System: Handles");
+        assert_eq!(
+            text,
+            profile(look).quantity(perfy_model::units::Unit::Count, "proc.handles", 250_000.0)
+        );
+        let rect = h
+            .query_all_by_label("System: Handles")
+            .find(|n| n.value().is_some())
+            .map(|n| n.rect())
+            .expect("the value's node");
+        let font = egui::TextStyle::Body.resolve(&h.ctx.style_of(h.ctx.theme()));
+        let width = h.ctx.fonts_mut(|f| {
+            f.layout_no_wrap(text.clone(), font, egui::Color32::WHITE)
+                .size()
+                .x
+        });
+        // A cut text would be as narrow as the old four-digit cell (about 30 points); rounding takes a point.
+        assert!(rect.width() + 1.5 >= width, "{} < {width}", rect.width());
+    }
+}
+
+/// A harness on Now `width` points wide.
+fn now_at_width(
+    source: TraceSource,
+    look: Look,
+    width: f32,
+) -> egui_kittest::Harness<'static, perfy::ui::app::App> {
+    let app = app(
+        Box::new(perfy::ui::source::session::InlineFeed::new(source)),
+        look,
+        None,
+        None,
+    );
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(width, 1400.0))
+        .with_pixels_per_point(1.0)
+        .with_os(egui::os::OperatingSystem::Windows)
+        .with_step_dt(1.0 / 60.0)
+        .with_max_steps(16)
+        .build_ui_state(|ui, app: &mut perfy::ui::app::App| app.ui(ui), app);
+    h.run();
+    h
+}
+
+/// LE-07: at a 1000-point window the two process tables were placed side by side on a fixed width check (more than
+/// 700 points) and touched: "I/OImage", "0.0 MB/ssvchost.exe". The tables stand side by side only when both fit
+/// with a gap, measured from their columns; else one table. At every width from 900 to 1400 points, a right-table
+/// image starts at least 8 points right of the left table's I/O cells. In both themes.
+#[test]
+fn the_two_process_tables_never_touch_in_both_themes() {
+    // Names as long as the image column takes (the widest a table can be), as on the reference machine.
+    let image = |i: u64| format!("p{i}-{}.exe", "w".repeat(16));
+    let trace = with_process_rows(
+        |t| {
+            (1..=8)
+                .map(|i| row(t, 1000 + i, &image(i), (9 - i) as i64 * 1000))
+                .collect()
+        },
+        0,
+        None,
+    );
+    for look in [DARK, LIGHT] {
+        for width in [900.0, 960.0, 1000.0, 1060.0, 1120.0, 1280.0, 1400.0] {
+            let h = now_at_width(TraceSource::new(trace.clone()), look, width);
+            let rect_of = |label: &str| h.query_all_by_label(label).next().map(|n| n.rect());
+            let left_io = (1..=4)
+                .filter_map(|i| rect_of(&format!("Process {i}: {}: I/O", image(i))))
+                .map(|r| r.max.x)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let first_image = rect_of(&image(1)).expect("the first image").min.x;
+            for i in 5..=8 {
+                let Some(cell) = rect_of(&image(i)) else {
+                    continue;
+                };
+                // One table: the row stands under the others, from the same left edge.
+                if (cell.min.x - first_image).abs() < 1.0 {
+                    continue;
+                }
+                assert!(
+                    cell.min.x - left_io >= 8.0,
+                    "{width} points: image of p{i} at {}, left table ends at {left_io}",
+                    cell.min.x
+                );
+            }
+        }
+    }
+}
+
+/// LE-13: a hashed image name longer than the column after the Timeline's shortening is cut once to fit it, keeping
+/// its extension, and the full name stays in the hover text: "perfy_collector-fa9d65d2…...…" had two ellipses, the
+/// second from the cell. The shown text is drawn whole. In both themes.
+#[test]
+fn a_long_hashed_image_name_has_one_ellipsis_in_both_themes() {
+    let hashed = "perfy_collector-fa9d65d2e6602fa1.exe";
+    let trace = with_process_rows(|t| vec![row(t, 1234, hashed, 5000)], 0, Some(1.0));
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(TraceSource::new(trace.clone()), look);
+        tall(&mut h);
+        // A label's text is its node's value.
+        let node = h
+            .query_all_by_label_contains("perfy_collector-")
+            .find(|n| {
+                n.accesskit_node().role() == egui::accesskit::Role::Label
+                    && n.value().is_some_and(|v| v.starts_with("perfy_collector-"))
+            })
+            .expect("the image cell");
+        let shown = node.value().unwrap_or_default();
+        assert_eq!(shown.matches('\u{2026}').count(), 1, "{shown}");
+        assert!(shown.ends_with("\u{2026}.exe"), "{shown}");
+        let font = egui::TextStyle::Body.resolve(&h.ctx.style_of(h.ctx.theme()));
+        let width = h.ctx.fonts_mut(|f| {
+            f.layout_no_wrap(shown.clone(), font, egui::Color32::WHITE)
+                .size()
+                .x
+        });
+        assert!(
+            node.rect().width() + 1.5 >= width,
+            "{:?} < {width}",
+            node.rect()
+        );
+        assert!(has_value(&h, &format!("Process 1: {hashed}: CPU")));
+    }
+}
+
+/// LE-26: a fan header without a duty series shows its dash in the Duty column, right-aligned under the heading as
+/// the duty values; the dash sat at the start of the column, by the speed ("SYS_FAN2 1 562 rpm –"). In both themes.
+#[test]
+fn a_fan_without_a_duty_reading_has_its_dash_under_duty_in_both_themes() {
+    let mut trace = fixture_trace();
+    let duty = trace
+        .header
+        .series
+        .iter()
+        .find(|s| s.desc.key.metric.as_str() == "board.fan.duty")
+        .map(|s| s.id)
+        .expect("a fan duty in the fixture");
+    trace.header.series.retain(|s| s.id != duty);
+    for frame in &mut trace.frames {
+        frame.samples.retain(|(id, _)| *id != duty);
+    }
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(TraceSource::new(trace.clone()), look);
+        tall(&mut h);
+        let dash = h
+            .query_all_by_label_contains(": Duty")
+            .find(|n| n.value().as_deref() == Some("\u{2013}"))
+            .map(|n| n.rect())
+            .expect("the dash of the fan without a duty");
+        let heading = h
+            .query_all_by_label_contains("Duty")
+            .find(|n| {
+                n.accesskit_node().role() == egui::accesskit::Role::Label
+                    && n.value().as_deref() == Some("Duty")
+            })
+            .map(|n| n.rect())
+            .expect("the Duty heading");
+        assert!(
+            (dash.max.x - heading.max.x).abs() < 1.5,
+            "dash {dash:?}, heading {heading:?}"
         );
     }
 }

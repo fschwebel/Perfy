@@ -7,7 +7,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 publish = false
-# The licence is chosen at publication time (decision: personal first, publish later).
+# GNU General Public License, version 3 or (at your option) any later version; text in LICENSE (DEC-155).
+license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 # Third-party crates are added only through the policy in docs/security/dependencies.md:
@@ -24,6 +25,12 @@ unused_must_use = "deny"
 undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "deny"
 dbg_macro = "deny"
+# No panic on external input in shipped code (AGENTS.md section 15, BC-810, LINT-2). Each shipped crate root allows
+# them in its unit tests (cfg_attr(test, allow(..))); each root of a target that ships nothing (integration tests,
+# examples, test helpers, build scripts) allows them; the crates that ship nothing keep their own [lints] tables.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
 
 [profile.release]
 # Hardening: integer overflow panics instead of wrapping silently.

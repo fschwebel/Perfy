@@ -1,6 +1,8 @@
 //! The console host as a process: it creates the data directory and the database, prints status lines,
 //! and stops cleanly at the end of `--duration-s` or on the line `q` on standard input.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_testkit::TestDir;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -44,7 +46,7 @@ fn the_host_runs_for_the_given_duration_and_stops_cleanly() {
         .arg("--console")
         .arg("--data-dir")
         .arg(&data)
-        .args(["--source", "none", "--interval-s", "1", "--duration-s", "2"])
+        .args(["--source", "none", "--interval-s", "1", "--duration-s", "3"])
         .stdin(Stdio::null())
         .output()
         .expect("the binary starts");
@@ -55,8 +57,13 @@ fn the_host_runs_for_the_given_duration_and_stops_cleanly() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(stdout.contains("console host: data directory"), "{stdout}");
+    // BC-2891: a status line within the run, whatever its uptime: under load the host loop's first status came at
+    // 2 s, and with a 2 s run the line of 00:00:01 was missing.
     assert!(
-        stdout.contains(" up 00:00:01 | series 0 | frames 0 ok, 0 rejected"),
+        stdout
+            .lines()
+            .any(|l| l.contains(" up 00:00:0")
+                && l.contains(" | series 0 | frames 0 ok, 0 rejected")),
         "{stdout}"
     );
     assert!(stdout.contains("stopped (duration reached)"), "{stdout}");

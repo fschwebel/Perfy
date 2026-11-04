@@ -3,6 +3,8 @@
 //! exactly the trace's frames (in-process client) and the golden `client subscribe` listing, with the online
 //! classifier's label frames between them (BC-310).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_ipc::client::{Client, ExpectedOwner, ServerCheck, ServerPid};
 use perfy_ipc::name::test_name;
 use perfy_model::frame::GroupFrame;
@@ -286,7 +288,23 @@ fn os_the_pipe_serves_the_replayed_frames() {
         .map(|f| f.tick.micros())
         .collect();
     let labelled: Vec<i64> = labels.iter().map(|f| f.tick.micros()).collect();
-    assert_eq!(labelled, seconds, "one label frame per second, in order");
+    // LV-03: a second the idle gate cannot judge is unlabelled and pushes no label frame (this trace records CPU
+    // busy time for the package only, which the classifier does not read), so the label frames are the trace's
+    // judged seconds, in order. LV-SR-04: the list is exact (a golden of the labelled seconds, as offsets from the
+    // trace's first second; `PERFY_BLESS=1` rewrites it), so a label frame lost for any other reason fails.
+    assert!(
+        labelled.iter().all(|t| seconds.contains(t)),
+        "a label frame for a second of the trace only: {labelled:?}"
+    );
+    let first = seconds.first().copied().unwrap_or_default();
+    let offsets: String = labelled
+        .iter()
+        .map(|t| format!("{}\n", (t - first) / 1_000_000))
+        .collect();
+    perfy_testkit::golden::assert_text(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/replay-e2e-labelled-seconds.txt"),
+        &offsets,
+    );
     let state = keys
         .iter()
         .find(|(_, k)| k.metric.as_str() == "label.state" && k.entity.as_str() == "sys")

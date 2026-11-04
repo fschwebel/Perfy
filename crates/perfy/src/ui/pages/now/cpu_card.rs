@@ -392,17 +392,24 @@ pub fn parked_text(parked: (usize, usize)) -> String {
     }
 }
 
-/// `73.8 °C of 95.0 °C (21.2 °C headroom)` in its three shown parts: the value, the limit and the headroom.
+/// `73.8 °C of 95.0 °C (21.2 °C headroom)` in its three shown parts: the value, the limit and the headroom; "(at
+/// the limit)" for a difference that rounds to 0.0 °C (LV-10, BC-2854: it read "(0.0 °C over)"), "over" only from
+/// 0.05 °C above it.
 pub fn tctl_parts(profile: &FormatProfile, tctl: f64, limit: f64) -> (String, String, String) {
     let q = |v: f64| profile.quantity(Unit::Celsius, "cpu.tctl", v);
     let room = limit - tctl;
-    let headroom = if room >= 0.0 {
+    let headroom = if room.abs() < AT_LIMIT_C {
+        "(at the limit)".to_owned()
+    } else if room > 0.0 {
         format!("({} headroom)", q(room))
     } else {
         format!("({} over)", q(-room))
     };
     (q(tctl), q(limit), headroom)
 }
+
+/// A difference to the HTC limit smaller than this reads "at the limit": it rounds to 0.0 °C at one decimal.
+const AT_LIMIT_C: f64 = 0.05;
 
 /// `73.8 °C of 95.0 °C (21.2 °C headroom)`: Tctl against the HTC limit, in one text (UIR-22).
 pub fn tctl_text(profile: &FormatProfile, tctl: f64, limit: f64) -> String {
@@ -1086,18 +1093,26 @@ fn ccd_table(
                 let power = row
                     .cores_power
                     .map(|w| profile.quantity(Unit::Watt, "cpu.power.cores", w));
+                // PG-08, BC-305: the compact table names a one-group V-Cache part without its L3 size ("All cores
+                // (V-Cache)"), which its hover text gives; the full name ran the table past a 640-point window.
+                let (full, short) = (cpu.topology.label(ccd), cpu.topology.short_label(ccd));
                 let label = ui
                     .horizontal(|ui| {
                         let size = egui::vec2(10.0, 10.0);
                         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                         let colour = cpu_view::role_colour(CpuRole::Ccd(ccd), ui.visuals());
                         ui.painter().rect_filled(rect, 2.0, colour);
-                        ui.label(cpu.topology.label(ccd));
+                        ui.label(if compact { &short } else { &full });
                     })
                     .response;
                 if compact {
+                    let name = if short == full {
+                        String::new()
+                    } else {
+                        format!("{full}. ")
+                    };
                     label.on_hover_text(format!(
-                        "Cores power {}; parked {}",
+                        "{name}Cores power {}; parked {}",
                         dash(power.clone()),
                         parked_text(row.parked)
                     ));
@@ -1215,7 +1230,8 @@ fn strip(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile) {
             ui.label(RichText::new(STRIP_CAPTION).weak());
         });
     };
-    let width = heat_strip::now_layout(&cpu.topology).size.x;
+    // The scale stands beside the strip only when the strip fits in one row of groups beside it (PG-08).
+    let width = heat_strip::now_layout(&cpu.topology, f32::INFINITY).size.x;
     if ui.available_width() >= width + 8.0 + CAPTION_WIDTH {
         ui.horizontal_top(|ui| {
             heat_strip::now(ui, &cpu.topology, profile, cell_of);
@@ -1558,6 +1574,28 @@ mod tests {
         assert_eq!(
             tctl_text(&p, 96.5, 95.0),
             "96.5\u{a0}°C of 95.0\u{a0}°C (1.5\u{a0}°C over)"
+        );
+    }
+
+    /// BC-2854 (LV-10): a difference that rounds to 0.0 °C reads "at the limit", on either side of it ("95.0 °C of
+    /// 95.0 °C (0.0 °C over)" was shown); "over" and "headroom" from 0.05 °C.
+    #[test]
+    fn tctl_at_its_limit_reads_at_the_limit() {
+        let p = FormatProfile::en_us();
+        for tctl in [95.0, 95.04, 94.96] {
+            assert_eq!(
+                tctl_text(&p, tctl, 95.0),
+                "95.0\u{a0}°C of 95.0\u{a0}°C (at the limit)",
+                "{tctl}"
+            );
+        }
+        assert_eq!(
+            tctl_text(&p, 95.1, 95.0),
+            "95.1\u{a0}°C of 95.0\u{a0}°C (0.1\u{a0}°C over)"
+        );
+        assert_eq!(
+            tctl_text(&p, 94.9, 95.0),
+            "94.9\u{a0}°C of 95.0\u{a0}°C (0.1\u{a0}°C headroom)"
         );
     }
 

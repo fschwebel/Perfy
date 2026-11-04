@@ -18,12 +18,19 @@
 # S2, an ordinary build, keeps its normal build output.
 #
 # -WhatIf prints and records the plan (preconditions, label, commands) without a mark, a workload, a wait or an
-# export. -Unattended skips the prompts and the S1 warm-up (behaviour tests). -Seconds overrides the duration.
+# export. -Unattended skips the prompts, the S1 warm-up and the scenarios' own start delays (behaviour tests).
+# -Seconds overrides the duration. -StartDelay (0 to 600 s) sets the time between Enter and the start mark of a
+# workload that the user starts: S3a and S3b wait 45 s by default, so that the user presses Enter first, then
+# switches to the full-screen benchmark, and the window starts after the scene in the usual case (M10A-F05: the S3a
+# loading screen took 26 s once). Nothing checks that the scene runs when the window starts: a longer loading screen
+# is still inside the window. The console beeps at the start and stop marks. The preconditions state the delay and
+# the window length of the run.
 # -AssumeMediaType replaces the S6 disk lookup with the given media types, comma-separated, one per disk (behaviour
 # tests only; the result records it).
 # Result: <OutDir>\<scenario>-<run>-<UTC>.json and .csv (OutDir: target\scenarios in the repository).
 # Exit code: 0 done; 1 a step failed (mark, workload, export); 2 a precondition failed (elevated session, perfy.exe
-# missing, S6 without -CapGb, an S6 target that is not on an HDD, an existing result file).
+# missing, S6 without -CapGb, an S6 target that is not on an HDD, an existing result file, -StartDelay above 0 for
+# S1, S2 or S6, whose window the script starts itself).
 [CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'Run')]
 param(
     [Parameter(ParameterSetName = 'Run', Mandatory)]
@@ -34,6 +41,7 @@ param(
     [string]$ExportPerfy = '',
     [string]$OutDir = '',
     [ValidateRange(0, 86400)][int]$Seconds = 0,
+    [ValidateRange(0, 600)][int]$StartDelay = 0,
     [double]$CapGb = 0,
     [string]$TargetDir = 'D:\perfy-scenario',
     [ValidatePattern('^(HDD|SSD|SCM|Unspecified)(,(HDD|SSD|SCM|Unspecified))*$')][string]$AssumeMediaType = '',
@@ -49,17 +57,20 @@ Import-Module (Join-Path $PSScriptRoot 'ScenarioDisk.psm1') -Force
 
 # The scenarios: preconditions, workload, duration (0: the workload's own) and the expected labels, as
 # docs/dev/testing.md section 12 states them. Shares marked provisional are not in the plan; calibrate reports them
-# as such. `of`: all seconds of the window, or the active (not IDLE) seconds.
+# as such. `of`: all seconds of the window, or the active (not IDLE) seconds. In a precondition, {length} is the
+# window length of the run, {away} that length and the S1 warm-up, and {start} the S3a and S3b start instruction
+# for the start delay of the run (N4-TLS-10).
 $scenarios = [ordered]@{
     S1  = [ordered]@{
         title    = 'Idle desktop for 10 min, user away'
         seconds  = 600
+        startDelay = 0
         workload = 'none'
         pre      = @(
             'Close every application window (browser, launchers, chat, IDE); leave Perfy running.',
             'No download, update or scan running (pause Windows Update and cloud sync for the run).',
             'Screen and sleep timeouts above 15 min (Settings, System, Power), so the PC stays awake.',
-            'After pressing Enter, leave the PC: no mouse or keyboard input for 11 minutes.'
+            'After pressing Enter, leave the PC: no mouse or keyboard input for {away}.'
         )
         expected = @(
             [ordered]@{ kind = 'state'; labels = @('IDLE'); min = 0.90; of = 'all'; source = 'testing.md' }
@@ -68,6 +79,7 @@ $scenarios = [ordered]@{
     S2  = [ordered]@{
         title    = 'cargo build --release -j32 --offline of the Perfy workspace into a new target folder'
         seconds  = 0
+        startDelay = 0
         workload = 'build'
         pre      = @(
             'Mains power; close other applications; start no other heavy work during the build.',
@@ -81,12 +93,13 @@ $scenarios = [ordered]@{
     S3a = [ordered]@{
         title    = 'GPU benchmark at 3840x2160, vsync, FRTC and Radeon Chill off'
         seconds  = 180
+        startDelay = 45
         workload = 'user'
         pre      = @(
             'AMD Software (Adrenalin), Graphics: Radeon Chill off, Frame Rate Target Control off, Wait for Vertical Refresh: Always off.',
-            'In the benchmark: 3840x2160 full screen, vsync off, no frame cap; a scene that loops for at least 3 minutes.',
+            'In the benchmark: 3840x2160 full screen, vsync off, no frame cap; a scene that loops for at least {length}.',
             'Perfy frame timing enabled (FrameTiming feature installed); close other applications.',
-            'Start the benchmark, then press Enter here as soon as the scene runs (the window lasts 3 minutes).'
+            '{start}'
         )
         expected = @(
             [ordered]@{ kind = 'dominant'; labels = @('GPU'); min = 0.70; of = 'all'; source = 'testing.md' }
@@ -95,11 +108,12 @@ $scenarios = [ordered]@{
     S3b = [ordered]@{
         title    = 'The same GPU benchmark with vsync on'
         seconds  = 180
+        startDelay = 45
         workload = 'user'
         pre      = @(
             'As S3a, but vsync on in the benchmark and Wait for Vertical Refresh: Off, unless application specifies (or Always on).',
             'Radeon Chill and FRTC stay off; same scene and resolution as S3a.',
-            'Start the benchmark, then press Enter here as soon as the scene runs (the window lasts 3 minutes).'
+            '{start}'
         )
         expected = @(
             [ordered]@{ kind = 'state'; labels = @('CAPPED'); min = 0.70; of = 'all'; source = 'testing.md' }
@@ -108,11 +122,12 @@ $scenarios = [ordered]@{
     S4  = [ordered]@{
         title    = 'LLM larger than VRAM (model plus context over 16 GB), full GPU offload'
         seconds  = 120
+        startDelay = 0
         workload = 'user'
         pre      = @(
             'LM Studio or Ollama with a model whose weights plus context exceed 16 GB (for example a 27-32B model at Q4 with a 16k context).',
             'Full GPU offload: every layer on the GPU (LM Studio: GPU offload at the maximum; Ollama: num_gpu 999).',
-            'Ask for a long answer (for example 2000 words), then press Enter here as soon as tokens stream (the window lasts 2 minutes).'
+            'Ask for a long answer (for example 2000 words), then press Enter here as soon as tokens stream (the window lasts {length}).'
         )
         expected = @(
             [ordered]@{ kind = 'dominant'; labels = @('VRAM'); min = 0.50; of = 'all'; source = 'testing.md' }
@@ -121,10 +136,11 @@ $scenarios = [ordered]@{
     S4c = [ordered]@{
         title    = 'S4 control run: the same model with partial GPU offload'
         seconds  = 120
+        startDelay = 0
         workload = 'user'
         pre      = @(
             'The S4 model with about half of its layers on the GPU (LM Studio: GPU offload slider at half; Ollama: num_gpu at half the layers).',
-            'Ask for a long answer, then press Enter here as soon as tokens stream (the window lasts 2 minutes).'
+            'Ask for a long answer, then press Enter here as soon as tokens stream (the window lasts {length}).'
         )
         expected = @(
             [ordered]@{ kind = 'dominant'; labels = @('CPU_ALL', 'MEM_BW'); min = 0.50; of = 'active'; source = 'provisional share; testing.md: CPU_ALL or MEM_BW' },
@@ -134,12 +150,13 @@ $scenarios = [ordered]@{
     S5  = [ordered]@{
         title    = 'Memory stress keeping available memory below 5 % for 60 s'
         seconds  = 120
+        startDelay = 0
         workload = 'user'
         pre      = @(
             'Save your work and close other applications: memory stays short for about 3 minutes.',
             'Use a stress mode that only allocates and touches memory and writes no file (no SSD writes, DEC-108), for example in WSL: stress-ng --vm 1 --vm-bytes <RAM minus 3 GB> --vm-keep --timeout 150s (anonymous memory; no --hdd, --io, --iomix or --sync-file stressor and no --log-file).',
             'Keep the size within physical memory: beyond it Windows writes to the page file, and WSL to its swap file, both disk writes. In WSL the VM memory limit (.wslconfig memory=) must be above the size.',
-            'Press Enter here once available memory is below 5 % (the window lasts 2 minutes; the line shows available memory).'
+            'Press Enter here once available memory is below 5 % (the window lasts {length}; the line shows available memory).'
         )
         expected = @(
             [ordered]@{ kind = 'dominant'; labels = @('MEM', 'COMMIT'); min = 0.50; of = 'active'; source = 'provisional share; testing.md: MEM, plus COMMIT if commit exceeds 90 %' }
@@ -148,6 +165,7 @@ $scenarios = [ordered]@{
     S6  = [ordered]@{
         title    = 'Sequential write to the SMR disk until the throughput halves or the approved cap'
         seconds  = 0
+        startDelay = 0
         workload = 'write'
         pre      = @(
             'The approved write cap is given with -CapGb; the folder -TargetDir must be new and is deleted afterwards.',
@@ -161,11 +179,12 @@ $scenarios = [ordered]@{
     S7  = [ordered]@{
         title    = 'All-core AVX-512 stress for 120 s (power limit)'
         seconds  = 120
+        startDelay = 0
         workload = 'user'
         pre      = @(
             'Mains power; the installed service with the Ryzen Master SDK (Perfy shows PPT and Tctl).',
             'Start an all-core AVX-512 stress on 32 threads in a mode that keeps its data in memory and writes no file during the run (no SSD writes, DEC-108): the y-cruncher stress test (not a computation in swap mode), or the Prime95 torture test with small FFTs and AVX-512 (not GIMPS work, which writes save files).',
-            'Press Enter here once every core is loaded (the window lasts 2 minutes); stop the stress right after.'
+            'Press Enter here once every core is loaded (the window lasts {length}); stop the stress right after.'
         )
         expected = @(
             [ordered]@{ kind = 'dominant'; labels = @('CPU_ALL'); min = 0.70; of = 'active'; source = 'provisional share; testing.md: CPU_ALL' },
@@ -179,7 +198,9 @@ if ($List) {
         $s = $scenarios[$id]
         $length = 'its own length'
         if ($s.seconds -gt 0) { $length = ($s.seconds.ToString($inv) + ' s') }
-        Write-Output ('{0,-4} {1} ({2}; workload: {3})' -f $id, $s.title, $length, $s.workload)
+        $delay = ''
+        if ($s.startDelay -gt 0) { $delay = ('; start delay ' + $s.startDelay.ToString($inv) + ' s') }
+        Write-Output ('{0,-4} {1} ({2}; workload: {3}{4})' -f $id, $s.title, $length, $s.workload, $delay)
     }
     exit 0
 }
@@ -209,6 +230,35 @@ $label = 'M10 ' + $Scenario + ' ' + $Run + ' ' + $started.ToString('yyyyMMddTHHm
 # (PowerShell names are case-insensitive: the window length must not reuse the name of -Seconds.)
 $windowSeconds = $def.seconds
 if ($Seconds -gt 0) { $windowSeconds = $Seconds }
+# Seconds between Enter and the start mark: -StartDelay when given, else the scenario's own delay, which
+# -Unattended skips as it skips the S1 warm-up.
+$delaySeconds = 0
+if ($PSBoundParameters.ContainsKey('StartDelay')) {
+    $delaySeconds = $StartDelay
+} elseif (-not $Unattended) {
+    $delaySeconds = $def.startDelay
+}
+
+# A span in the words of the preconditions: whole minutes, else seconds.
+function Format-Span([int]$Total) {
+    if ($Total -ge 60 -and $Total % 60 -eq 0) {
+        $minutes = [int]($Total / 60)
+        if ($minutes -eq 1) { return '1 minute' }
+        return ($minutes.ToString($inv) + ' minutes')
+    }
+    return ($Total.ToString($inv) + ' s')
+}
+
+# The preconditions with the values of this run (N4-TLS-10): the start instruction follows the start delay, and the
+# window length follows -Seconds.
+$windowText = 'the length of the workload'
+if ($windowSeconds -gt 0) { $windowText = Format-Span $windowSeconds }
+$startText = 'Start the scene first, then press Enter here as soon as it runs: the window starts at Enter and lasts ' + $windowText + '.'
+if ($delaySeconds -gt 0) {
+    $startText = 'Press Enter here first, then switch to the benchmark and start the scene: the window starts ' + $delaySeconds.ToString($inv) + ' s after Enter (-StartDelay changes it) and lasts ' + $windowText + '.'
+}
+$away = Format-Span ($windowSeconds + 60)
+$preconditions = @($def.pre | ForEach-Object { $_.Replace('{start}', $startText).Replace('{length}', $windowText).Replace('{away}', $away) })
 
 $steps = New-Object System.Collections.ArrayList
 $result = [ordered]@{
@@ -224,7 +274,8 @@ $result = [ordered]@{
     startUtc    = $null
     endUtc      = $null
     seconds     = $null
-    preconditions = $def.pre
+    startDelay  = $delaySeconds
+    preconditions = $preconditions
     expected    = $def.expected
     workload    = [ordered]@{ kind = $def.workload; command = $null; exitCode = $null; detail = $null }
     targetMedia = $null
@@ -318,6 +369,33 @@ function Wait-Window([int]$Total) {
     return [int][Math]::Round(([DateTime]::UtcNow - $begin).TotalSeconds)
 }
 
+# Waits $Total seconds between Enter and the start mark, printing the time left every 10 s, while the user switches
+# to a full-screen workload.
+function Wait-Delay([int]$Total) {
+    $begin = [DateTime]::UtcNow
+    $next = 0
+    while ($true) {
+        $elapsed = ([DateTime]::UtcNow - $begin).TotalSeconds
+        if ($elapsed -ge $Total) { break }
+        if ($elapsed -ge $next) {
+            Write-Line ('  the window starts in ' + ($Total - $next).ToString($inv) + ' s')
+            $next += 10
+        }
+        Start-Sleep -Milliseconds 200
+    }
+}
+
+# One short beep at the start and at the stop mark of a workload that the user runs, whose window may hide the
+# console. A process without a console cannot beep; that is not a failure.
+function Invoke-Beep {
+    if ($Unattended) { return }
+    try {
+        [Console]::Beep(880, 200)
+    } catch {
+        Write-Verbose ('no beep: ' + $_.Exception.Message)
+    }
+}
+
 # S6: writes 64 MiB blocks (write-through) to a new file under $Dir until the cap, or until the throughput of the
 # last 10 s falls below half of the first 30 s, or 30 min; then deletes the folder.
 function Invoke-SequentialWrite([string]$Dir, [double]$Gb) {
@@ -373,7 +451,7 @@ try { $result.gitRevision = (& git -C $repo rev-parse HEAD 2>$null) } catch { $r
 Write-Output ('Scenario ' + $Scenario + ', run ' + $Run + ': ' + $def.title)
 Write-Output ('Label: ' + $label)
 Write-Output 'Preconditions:'
-foreach ($p in $def.pre) { Write-Output ('  - ' + $p) }
+foreach ($p in $preconditions) { Write-Output ('  - ' + $p) }
 Write-Output 'Expected:'
 foreach ($e in $def.expected) {
     $bound = ''
@@ -394,6 +472,12 @@ if (Test-Path -LiteralPath $resultPath) {
 }
 if (-not $WhatIfPreference -and -not (Test-Path -LiteralPath $Perfy -PathType Leaf)) {
     Add-Step -Name 'perfy.exe' -Ok $false -Detail ('not found: ' + $Perfy)
+    Write-Result 2
+}
+# A start delay is for a workload that the user starts after Enter: S1 has its warm-up, S2 and S6 start their own.
+if ($StartDelay -gt 0 -and $def.workload -ne 'user') {
+    $userScenarios = @($scenarios.Keys | Where-Object { $scenarios[$_].workload -eq 'user' }) -join ', '
+    Add-Step -Name 'start delay' -Ok $false -Detail ('-StartDelay applies to the workloads that the user starts (' + $userScenarios + '); ' + $Scenario + ' starts its window itself')
     Write-Result 2
 }
 $buildDir = $null
@@ -433,6 +517,7 @@ if ($def.workload -eq 'write') {
 if (-not $PSCmdlet.ShouldProcess($label, 'store marks around the scenario workload and export its window')) {
     $length = 'the length of the workload'
     if ($windowSeconds -gt 0) { $length = $windowSeconds.ToString($inv) + ' s' }
+    if ($delaySeconds -gt 0) { $length += (' after a ' + $delaySeconds.ToString($inv) + ' s start delay') }
     Add-Step -Name 'plan' -Ok $true -Detail ('what if: no mark, no workload, no wait, no export; window: ' + $length)
     Write-Result 0
 }
@@ -457,6 +542,9 @@ if ($Scenario -eq 'S1' -and -not $Unattended) {
     Wait-Enter 'Press Enter, then leave the PC (the window starts after a 60 s warm-up)'
     Write-Output '  warm-up: 60 s'
     $null = Wait-Window 60
+} elseif ($def.workload -eq 'user' -and $delaySeconds -gt 0) {
+    Wait-Enter ('Press Enter, then switch to the workload: the window starts ' + $delaySeconds.ToString($inv) + ' s later')
+    Wait-Delay $delaySeconds
 } elseif ($def.workload -eq 'user') {
     Wait-Enter 'Press Enter as soon as the workload runs'
 }
@@ -486,6 +574,7 @@ if ($def.workload -eq 'build') {
     $result.startUtc = Get-UtcText (Get-WindowStart $start)
     Add-Step -Name 'mark start' -Ok ($m.code -eq 0) -Detail $m.text
     if ($m.code -ne 0) { Write-Result 1 }
+    if ($def.workload -eq 'user') { Invoke-Beep }
     if ($def.workload -eq 'write') {
         try {
             $w = Invoke-SequentialWrite $TargetDir $CapGb
@@ -507,7 +596,10 @@ if ($def.workload -eq 'build') {
     $end = [DateTime]::UtcNow
     Add-Step -Name 'mark stop' -Ok ($m.code -eq 0) -Detail $m.text
     if ($m.code -ne 0) { $failed = $true }
-    if ($def.workload -eq 'user') { Write-Output '  Stop the workload now.' }
+    if ($def.workload -eq 'user') {
+        Invoke-Beep
+        Write-Output '  Stop the workload now.'
+    }
 }
 $windowEnd = Get-WindowEnd $end
 $result.endUtc = Get-UtcText $windowEnd

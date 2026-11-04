@@ -386,6 +386,8 @@ fn production(
         )));
         // The broker's Ryzen Master and PawnIO values, when the Broker feature installed the broker service (M4b,
         // M9.7).
+        // SIDE-01: without the broker service the two sources get no status entry, as before: BrokerNotRunning is
+        // a failure in the window's Sources table, and the Broker feature is optional (a decision for the user).
         match crate::broker_client::service_providers() {
             Ok(p) => providers.extend(p),
             Err(e) => skipped.push(format!("providers rmsdk and pawnio not started: {e}")),
@@ -403,7 +405,13 @@ fn production(
                 providers.push(provider);
                 layout.frame_timing = Some(timing);
             }
-            Err(e) => skipped.push(format!("provider presentmon not started: {e}")),
+            Err(e) => {
+                skipped.push(format!("provider presentmon not started: {e}"));
+                providers.push(Box::new(perfy_collect::provider::Unstarted::new(
+                    perfy_collect::frametiming::provider::SOURCE,
+                    &e,
+                )));
+            }
         }
         for line in &skipped {
             log.warn("provider", line);

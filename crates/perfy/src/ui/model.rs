@@ -38,6 +38,9 @@ pub enum Domain {
     Frames,
     Disk,
     Network,
+    /// The power source, Energy saver, the effective power mode and the battery (LAP-06): a Measurements
+    /// section, no Now card (LAP-D2).
+    Power,
     Process,
     /// The console session's values from the agent (shown in the Now page's session line, not as a card).
     Session,
@@ -45,7 +48,7 @@ pub enum Domain {
 }
 
 impl Domain {
-    pub const ALL: [Domain; 11] = [
+    pub const ALL: [Domain; 12] = [
         Domain::Cpu,
         Domain::Memory,
         Domain::Gpu,
@@ -54,6 +57,7 @@ impl Domain {
         Domain::Frames,
         Domain::Disk,
         Domain::Network,
+        Domain::Power,
         Domain::Process,
         Domain::Session,
         Domain::Other,
@@ -69,6 +73,7 @@ impl Domain {
             Domain::Frames => "Frame timing",
             Domain::Disk => "Disks",
             Domain::Network => "Network",
+            Domain::Power => "Power and battery",
             Domain::Process => "Processes",
             Domain::Session => "Session",
             Domain::Other => "Other",
@@ -86,6 +91,7 @@ impl Domain {
             "frame" => Domain::Frames,
             "disk" => Domain::Disk,
             "net" => Domain::Network,
+            "power" | "battery" => Domain::Power,
             "proc" => Domain::Process,
             "session" => Domain::Session,
             _ => Domain::Other,
@@ -280,6 +286,20 @@ const METRIC_LABELS: &[(&str, &str)] = &[
     ("self.handles", "Collector handles"),
     ("self.threads", "Collector threads"),
     ("self.relabel.busy", "Collector relabel busy time"),
+    ("self.relabel.done", "Collector relabel stored data done"),
+    ("self.relabel.pending", "Collector relabel stored data left"),
+    ("self.relabel.pause", "Collector relabel pause"),
+    ("self.relabel.time_left", "Collector relabel time left"),
+    // Power state and batteries (catalogue rows of LAP-02; the labels of laptop.md LAP-06).
+    ("power.effective_mode", "Effective power mode"),
+    ("power.saver", "Energy saver"),
+    ("power.ac", "Power source"),
+    ("battery.charge", "Battery charge"),
+    ("battery.energy", "Battery energy"),
+    ("battery.rate", "Battery charge rate"),
+    ("battery.capacity.full", "Full-charge capacity"),
+    ("battery.capacity.design", "Design capacity"),
+    ("battery.cycles", "Charge cycles"),
 ];
 
 /// Labels that depend on the source: ADLX's `gpu.temp` is the edge temperature, NVML's the die temperature (D3DKMT's
@@ -610,6 +630,9 @@ pub struct Model {
     first_tick: Option<Timestamp>,
     pub status: Option<StatusReply>,
     pub diagnostics: Option<DiagnosticsReply>,
+    /// The service's uptime and the collector's CPU time (µs) of the `Diagnostics` answer from which the collector's
+    /// CPU share is measured: the first of the current stretch of awake time on this connection (LE-21).
+    cpu_since: Option<(u64, u64)>,
     /// `None` until the first reply; `Some(None)` when the collector has no snapshot.
     pub inventory: Option<Option<InventorySnapshot>>,
     pub processes: Option<Result<Option<TopProcesses>, SourceError>>,
@@ -632,12 +655,24 @@ pub struct Model {
     fastest_period_us: Option<i64>,
     /// The drive the Storage tile follows on this connection ([`Model::followed_disk`]).
     followed_disk: Option<SeriesId>,
+    /// The sources this window saw in Perfy's safety stop and not Ok since (DEC-166).
+    off_seen: std::collections::BTreeSet<String>,
+    /// The sources that came back from a safety stop, with when on the UI clock (DEC-166, `ui::off::back_text`).
+    pub off_back: BTreeMap<String, Timestamp>,
 }
 
 /// How much higher another drive's mean active time must be than the followed drive's before the Storage tile
 /// follows the other one (TILE-DRIVE): a chart that changed drive at every crossing of two means would change
 /// completely.
 pub const FOLLOW_SWITCH_FACTOR: f64 = 1.25;
+
+/// The longest step of the service's uptime between two `Diagnostics` answers that still counts as awake time (the
+/// window asks every 5 s): a longer step is a sleep or a stall, and the collector's CPU share is measured again from
+/// the later answer (LE-21: the uptime counts a sleep, the CPU time does not).
+pub const MAX_DIAGNOSTICS_STEP_US: u64 = 60_000_000;
+
+/// The awake time over which the collector's CPU share is first stated ([`Model::collector_cpu`]).
+pub const CPU_SHARE_AFTER_US: u64 = 30_000_000;
 
 impl Default for Model {
     fn default() -> Self {
@@ -650,6 +685,7 @@ impl Default for Model {
             first_tick: None,
             status: None,
             diagnostics: None,
+            cpu_since: None,
             inventory: None,
             processes: None,
             health: None,
@@ -660,11 +696,44 @@ impl Default for Model {
             reconnecting: false,
             fastest_period_us: None,
             followed_disk: None,
+            off_seen: std::collections::BTreeSet::new(),
+            off_back: BTreeMap::new(),
         }
     }
 }
 
 impl Model {
+    /// Where the collector's CPU share is measured from after the answer `d`: kept while the uptime and the CPU time
+    /// grow, the uptime by steps of at most [`MAX_DIAGNOSTICS_STEP_US`]; else `d` itself (the first answer, a service
+    /// restarted, a sleep or a stall, figures that go back).
+    fn next_cpu_since(&self, d: &DiagnosticsReply) -> Option<(u64, u64)> {
+        let restart = Some((d.uptime_us, d.process_cpu_time_us));
+        let (Some((up, cpu)), Some(prev)) = (self.cpu_since, self.diagnostics.as_ref()) else {
+            return restart;
+        };
+        let awake = d
+            .uptime_us
+            .checked_sub(prev.uptime_us)
+            .is_some_and(|step| step <= MAX_DIAGNOSTICS_STEP_US)
+            && d.uptime_us >= up
+            && d.process_cpu_time_us >= cpu
+            && d.process_cpu_time_us >= prev.process_cpu_time_us;
+        if awake { self.cpu_since } else { restart }
+    }
+
+    /// The collector's CPU time per second of awake time on this connection (LE-21), as a fraction of one logical
+    /// processor, and the awake time it was measured over (µs); `None` before [`CPU_SHARE_AFTER_US`] of it, and for a
+    /// source that sends no CPU time (a trace). It replaces the share since the service started, whose uptime counts
+    /// every sleep (after a 12-day sleep it read "below 0.01 %").
+    pub fn collector_cpu(&self) -> Option<(f64, u64)> {
+        let d = self.diagnostics.as_ref()?;
+        let (up, cpu) = self.cpu_since?;
+        let over = d.uptime_us.checked_sub(up)?;
+        let used = d.process_cpu_time_us.checked_sub(cpu)?;
+        (over >= CPU_SHARE_AFTER_US && d.process_cpu_time_us > 0)
+            .then(|| (used as f64 / over as f64, over))
+    }
+
     /// Sets the UI clock's reading (the injected `App::clock`), against which freshness, ages and the reconnect
     /// countdown are measured. The shell calls it before applying events and drawing a frame.
     pub fn set_now(&mut self, now: Timestamp) {
@@ -700,6 +769,7 @@ impl Model {
                 // values received so far stay (the replay adds only the frames after the latest).
                 if !was_busy {
                     self.connected_at = self.now();
+                    self.cpu_since = None;
                     self.live.clear();
                     self.latest_tick = None;
                     self.first_tick = None;
@@ -727,8 +797,14 @@ impl Model {
                 };
                 self.connected_at = None;
             }
-            Event::Status(s) => self.status = Some(s),
-            Event::Diagnostics(d) => self.diagnostics = Some(d),
+            Event::Status(s) => {
+                self.note_safety_stops(&s);
+                self.status = Some(s);
+            }
+            Event::Diagnostics(d) => {
+                self.cpu_since = self.next_cpu_since(&d);
+                self.diagnostics = Some(d);
+            }
             Event::Inventory(i) => {
                 self.inventory = Some(i);
                 self.name_devices();
@@ -880,7 +956,11 @@ impl Model {
     /// Names the GPUs, drives and network adapters of the catalogue from the inventory (PA-03, LUI-07): "AMD
     /// Radeon RX 9070" for `GPU 1002:7550`, "C: WD_BLACK SN850X 4000GB (NVMe)" for a drive, the adapter's alias
     /// for "Network adapter 1". A name two entities would share, or one the inventory does not give, keeps the
-    /// catalogue label.
+    /// catalogue label; a GPU the inventory no longer lists says so ("AMD GPU 1002:13C0 (not present)", LE-11) while
+    /// the service collects none of its series ([`Model::not_collected`], N4-UI-03: a snapshot taken before a GPU
+    /// arrived, or without its PCI id, does not make a GPU that reports absent). It runs at each inventory (every
+    /// refresh) and catalogue, so a GPU's label follows that state; a GPU without a name of its own has its catalogue
+    /// label again.
     fn name_devices(&mut self) {
         let devices = crate::ui::device_names::DeviceNames::from_snapshot(
             self.inventory.as_ref().and_then(Option::as_ref),
@@ -891,17 +971,39 @@ impl Model {
         let mut names: BTreeMap<String, String> = BTreeMap::new();
         for info in self.series.values() {
             let key = info.desc.key.entity.as_str();
-            if let Some(name) = devices.entity(key) {
+            if names.contains_key(key) {
+                continue;
+            }
+            let name = devices.entity(key).or_else(|| {
+                devices
+                    .gone_gpu(key)
+                    .filter(|_| self.collects_nothing_of(key))
+            });
+            if let Some(name) = name {
                 names.insert(key.to_owned(), name);
             }
         }
         for info in self.series.values_mut() {
             let key = info.desc.key.entity.as_str();
-            let Some(name) = names.get(key) else { continue };
-            if names.iter().filter(|(_, n)| *n == name).count() == 1 {
-                info.entity_label = name.clone();
+            match names.get(key) {
+                Some(name) if names.values().filter(|n| *n == name).count() == 1 => {
+                    info.entity_label = name.clone();
+                }
+                // N4-UI-03: also after an earlier snapshot named it ("(not present)" while nothing of it reported).
+                _ if key.starts_with("gpu/") => info.entity_label = entity_label(key, 0),
+                _ => {}
             }
         }
+    }
+
+    /// Whether the service collects none of the series of entity `key` now ([`Model::not_collected`] for each).
+    fn collects_nothing_of(&self, key: &str) -> bool {
+        let mut of = self
+            .series
+            .values()
+            .filter(|s| s.desc.key.entity.as_str() == key)
+            .peekable();
+        of.peek().is_some() && of.all(|s| self.not_collected(s))
     }
 
     /// How current the latest sample of `id` is at the UI clock's reading ([`Model::set_now`]); `None` before its
@@ -1022,6 +1124,37 @@ impl Model {
     }
 
     /// The collector's status of `source`; `None` when the status does not list it (or none arrived yet).
+    /// Records the sources of `status` in Perfy's safety stop, and when one seen before is Ok again (DEC-166): a
+    /// source passes through other states while it starts again, so only Ok counts as back. Bounded by the
+    /// status's sources.
+    fn note_safety_stops(&mut self, status: &StatusReply) {
+        let entries = crate::ui::pages::sensors::merged_sources(&status.sources);
+        for e in &entries {
+            let id = e.source.as_str();
+            if crate::ui::tone::safety_stop(&e.status) {
+                self.off_seen.insert(id.to_owned());
+                self.off_back.remove(id);
+            } else if e.status.is_ok() && self.off_seen.remove(id) {
+                let at = self.now.unwrap_or(Timestamp::from_micros(0));
+                self.off_back.insert(id.to_owned(), at);
+            }
+        }
+    }
+
+    /// The sources that came back from a safety stop less than [`crate::ui::off::BACK_FOR_US`] ago and are still
+    /// Ok.
+    pub fn recently_back(&self) -> Vec<&str> {
+        let now = self.now.unwrap_or(Timestamp::from_micros(0));
+        self.off_back
+            .iter()
+            .filter(|(id, at)| {
+                now.micros_since(**at) < crate::ui::off::BACK_FOR_US
+                    && self.source_status(id).is_some_and(|s| s.is_ok())
+            })
+            .map(|(id, _)| id.as_str())
+            .collect()
+    }
+
     pub fn source_status(&self, source: &str) -> Option<&perfy_model::status::SourceStatus> {
         self.status
             .as_ref()?
@@ -1284,6 +1417,24 @@ impl Model {
 mod tests {
     use super::*;
 
+    /// LAP-06: the power source, Energy saver, the effective mode and the battery are one Measurements section, after
+    /// Network, and never a Now card.
+    #[test]
+    fn power_and_battery_series_are_their_own_section() {
+        for m in [
+            "power.ac",
+            "power.saver",
+            "power.effective_mode",
+            "battery.charge",
+            "battery.capacity.full",
+        ] {
+            assert_eq!(Domain::of_metric(m), Domain::Power, "{m}");
+        }
+        assert_eq!(Domain::Power.title(), "Power and battery");
+        let at = |d: Domain| Domain::ALL.iter().position(|x| *x == d);
+        assert_eq!(at(Domain::Power), at(Domain::Network).map(|i| i + 1));
+    }
+
     #[test]
     fn entity_keys_get_readable_labels() {
         assert_eq!(entity_label("cpu/pkg0", 0), "CPU package 0");
@@ -1438,6 +1589,100 @@ mod tests {
         assert_eq!(label(2), "C: WD_BLACK SN850X 4000GB (NVMe)");
         assert_eq!(label(3), "Twin HDD");
         assert_eq!(label(5), "Ethernet");
+    }
+
+    /// A frame at `tick` s with a sample of each series of `ids`.
+    fn frame_of(tick: i64, ids: &[u32]) -> Event {
+        Event::Frame(perfy_model::frame::GroupFrame {
+            group: perfy_model::frame::GroupId(0),
+            tick: at(tick),
+            samples: ids
+                .iter()
+                .map(|id| {
+                    (
+                        SeriesId(*id),
+                        perfy_model::frame::Sample {
+                            value: Some(50.0),
+                            flags: SampleFlags::NONE,
+                        },
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    /// The discrete GPU (series 1) and the integrated GPU (series 2) of review probe P3, `gpu.temp` each, connected 12
+    /// s ago (past the first seconds), with `adlx` Ok and a sample each second of the series of `reporting`.
+    fn two_gpus(reporting: &[u32]) -> Model {
+        use perfy_model::identity::EntityKey;
+        let dgpu = EntityKey::gpu(r"PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_00\0").expect("gpu");
+        let igpu = EntityKey::gpu(r"PCI\VEN_1002&DEV_13C0&SUBSYS_00000000&REV_00\0").expect("gpu");
+        let mut m = model_with(
+            &[
+                ("gpu.temp", dgpu.as_str(), "adlx"),
+                ("gpu.temp", igpu.as_str(), "adlx"),
+            ],
+            &[],
+        );
+        m.set_now(at(1000));
+        connect(&mut m);
+        m.apply(Event::Status(perfy_wire::ui::StatusReply {
+            state: perfy_wire::ui::ServiceState::Running,
+            config_error: false,
+            no_agent_in_session: false,
+            sources: vec![perfy_wire::ui::SourceEntry {
+                source: perfy_model::identity::SourceName::new("adlx").expect("source"),
+                status: perfy_model::status::SourceStatus::Ok,
+            }],
+        }));
+        for tick in 1000..=1012 {
+            m.set_now(at(tick));
+            m.apply(frame_of(tick, reporting));
+        }
+        m
+    }
+
+    /// A snapshot that lists the discrete GPU only: taken before the integrated GPU arrived, or after it was turned
+    /// off.
+    fn discrete_gpu_only() -> Event {
+        let items = [
+            ("gpu.0.device", "1002:7550"),
+            ("gpu.0.name", "AMD Radeon RX 9070"),
+            ("gpu.count", "1"),
+        ];
+        Event::Inventory(Some(perfy_wire::ui::InventorySnapshot {
+            taken_at: at(1012),
+            items: items
+                .iter()
+                .map(|(k, v)| perfy_wire::ui::InventoryItem {
+                    key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+                    value: (*v).to_owned(),
+                })
+                .collect(),
+        }))
+    }
+
+    /// N4-UI-03 (BC-2000): a GPU whose series report keeps its catalogue label when a snapshot does not list it (one
+    /// taken before the GPU arrived); review probe P3 named it "AMD GPU 1002:13C0 (not present)".
+    #[test]
+    fn a_gpu_whose_series_report_is_not_named_not_present() {
+        let mut m = two_gpus(&[1, 2]);
+        m.apply(discrete_gpu_only());
+        assert_eq!(m.series[&SeriesId(2)].entity_label, "GPU 1002:13C0");
+    }
+
+    /// LE-11, N4-UI-03: a GPU the service collects nothing for, past the first seconds, is named "(not present)"; it
+    /// takes its catalogue label back at the next snapshot once its series report.
+    #[test]
+    fn a_gpu_is_named_not_present_while_none_of_its_series_reports() {
+        let mut m = two_gpus(&[1]);
+        m.apply(discrete_gpu_only());
+        let label = |m: &Model| m.series[&SeriesId(2)].entity_label.clone();
+        assert_eq!(label(&m), "AMD GPU 1002:13C0 (not present)");
+        m.set_now(at(1013));
+        m.apply(frame_of(1013, &[1, 2]));
+        m.apply(discrete_gpu_only());
+        assert_eq!(label(&m), "GPU 1002:13C0");
     }
 
     /// DEC-119: from the moment the connection is lost, no live value is answered (the pages show a dash), while the

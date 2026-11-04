@@ -7,6 +7,8 @@
 //! `slow_` sweeps every 10 points at 100 % and 150 % pixels per point, and over the UI fixture (the committed E2E
 //! trace with the vendor-source fixture).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 #[allow(dead_code)]
@@ -23,7 +25,7 @@ use perfy_model::time::{ManualClock, Timestamp};
 use std::sync::Arc;
 
 /// Pages of the sweep.
-const PAGES: [Page; 8] = [
+const PAGES: [Page; 9] = [
     Page::Now,
     Page::History,
     Page::Timeline,
@@ -31,6 +33,7 @@ const PAGES: [Page; 8] = [
     Page::Components,
     Page::Advice,
     Page::Sensors,
+    Page::Learn,
     Page::Settings,
 ];
 
@@ -296,11 +299,63 @@ fn every_page_fits_the_narrowest_window_in_the_light_theme() {
     assert_none(&sweep_narrowest(&PAGES, &NARROWEST, common::LIGHT));
 }
 
+/// Bug class BC-2851 (LV-05): the page drawn whole (a window tall enough that nothing is below the fold, where a
+/// label has only its box) fits the narrowest window on every page, over both data sets, in both themes; the live
+/// tables of Components kept their Min and Max columns past the page and Perfy's own cost card was wider than it.
+#[test]
+fn every_page_drawn_whole_fits_the_narrowest_window() {
+    let mut found = Vec::new();
+    for look in [common::DARK, common::LIGHT] {
+        for data in [Data::Machine, Data::Fixture] {
+            for page in PAGES {
+                let mut h = harness_in(data, page, NARROWEST[0], 1.0, look);
+                h.set_size(egui::vec2(NARROWEST[0], 12_000.0));
+                h.run_steps(3);
+                for f in common::layout::faults(&h) {
+                    found.push(format!(
+                        "({}, {data:?}, {:?}): {f}",
+                        page.title(),
+                        look.theme
+                    ));
+                }
+            }
+        }
+    }
+    assert_none(&found);
+}
+
 /// Every 10 points from 640 to 900 points, in both themes.
 #[test]
 fn slow_every_page_fits_narrow_windows_at_any_width() {
     let widths: Vec<f32> = (0..=26).map(|i| 640.0 + 10.0 * i as f32).collect();
     let mut found = sweep_narrowest(&PAGES, &widths, common::DARK);
     found.extend(sweep_narrowest(&PAGES, &widths, common::LIGHT));
+    assert_none(&found);
+}
+
+/// DEC-155: About's licence, opened as a user does (scrolled to its button, then clicked), fits the narrowest window
+/// in both themes: its paragraphs wrap within the page and end left of the page's scroll bar.
+#[test]
+fn the_opened_licence_fits_the_narrowest_window() {
+    use egui_kittest::kittest::Queryable;
+    let mut found = Vec::new();
+    for look in [common::DARK, common::LIGHT] {
+        for &w in &NARROWEST {
+            let mut h = harness_in(Data::Machine, Page::Settings, w, 1.0, look);
+            h.get_by_label("Licence").scroll_to_me();
+            h.run_steps(3);
+            h.get_by_label("Licence").click();
+            h.run_steps(3);
+            assert!(
+                h.query_by_role_and_label(egui::accesskit::Role::Unknown, "Licence paragraph 1")
+                    .is_some(),
+                "the licence is open at {w}"
+            );
+            let under = under_the_scroll_bar(&h).unwrap_or_default();
+            for f in common::layout::faults(&h).into_iter().chain(under) {
+                found.push(format!("({w}, {:?}): {f}", look.theme));
+            }
+        }
+    }
     assert_none(&found);
 }

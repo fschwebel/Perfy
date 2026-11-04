@@ -1,7 +1,9 @@
+disk.0.bus = nvme
 disk.0.class = nvme
 disk.0.model = WD_BLACK SN850X 4000GB
 disk.0.system = yes
 disk.0.volumes = C:
+disk.1.bus = sata
 disk.1.class = hdd
 disk.1.model = WDC WD60EZAZ-00SF3B0
 disk.1.volumes = D:

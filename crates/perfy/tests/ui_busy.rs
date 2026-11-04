@@ -3,6 +3,8 @@
 //! the live values and the pages as they are, and the session asks again on its backoff. Driven through the real
 //! session and the real pages, in both themes.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -11,6 +13,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use perfy::ui::app::{App, BUSY_NOTICE, BUSY_TEXT};
 use perfy::ui::model::Connection;
+use perfy::ui::pages::now::BUSY_WAITING;
 use perfy::ui::source::trace::TraceSource;
 use perfy::ui::source::{DataSource, ErrorKind, Event, SourceError, TopProcesses};
 use perfy_model::time::Timestamp;
@@ -160,5 +163,78 @@ fn the_busy_notice_ends_with_the_connection_state_in_both_themes() {
         h.run();
         assert!(h.query_by_label(BUSY_NOTICE).is_none());
         assert!(h.query_by_label("Disconnected banner").is_some());
+    }
+}
+/// The committed trace whose status refresh never answers in time: the diagnostics read the stored totals, which is
+/// slow while the disk is at full load (LE-24).
+struct SlowRefresh(TraceSource);
+
+impl DataSource for SlowRefresh {
+    fn describe(&self) -> String {
+        self.0.describe()
+    }
+    fn connect(&mut self) -> Result<HelloAck, SourceError> {
+        self.0.connect()
+    }
+    fn disconnect(&mut self) {
+        self.0.disconnect();
+    }
+    fn status(&mut self) -> Result<StatusReply, SourceError> {
+        self.0.status()
+    }
+    fn diagnostics(&mut self) -> Result<DiagnosticsReply, SourceError> {
+        Err(SourceError::new(ErrorKind::Timeout, "no answer in time"))
+    }
+    fn catalog(&mut self, epoch: u64) -> Result<CatalogReply, SourceError> {
+        self.0.catalog(epoch)
+    }
+    fn inventory(&mut self) -> Result<Option<InventorySnapshot>, SourceError> {
+        self.0.inventory()
+    }
+    fn query_series(&mut self, q: &SeriesQuery) -> Result<SeriesData, SourceError> {
+        self.0.query_series(q)
+    }
+    fn subscribe(&mut self, s: SeriesSelection) -> Result<u64, SourceError> {
+        self.0.subscribe(s)
+    }
+    fn next_push(&mut self, t: Duration) -> Result<Option<(u64, Push)>, SourceError> {
+        self.0.next_push(t)
+    }
+    fn top_processes(&mut self) -> Result<Option<TopProcesses>, SourceError> {
+        self.0.top_processes()
+    }
+    fn advice(
+        &mut self,
+        at: Option<Timestamp>,
+    ) -> Result<perfy_wire::advice::AdviceReply, SourceError> {
+        self.0.advice(at)
+    }
+    fn compare(
+        &mut self,
+        r: &perfy_wire::advice::CompareRequest,
+    ) -> Result<perfy_wire::advice::CompareReply, SourceError> {
+        self.0.compare(r)
+    }
+}
+
+/// LE-24: a status refresh that times out while the window connects keeps the pipe and the live subscription: Now
+/// shows the live values under the busy notice, not "No sample after 10 s"; before the first sample, Now says the
+/// service is busy and the values follow. In both themes.
+#[test]
+fn live_values_flow_while_the_status_refresh_times_out_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let h = source_harness(SlowRefresh(trace_source()), look);
+        assert_ne!(value_of(&h, "CPU package 0: Load"), "\u{2013}");
+        assert!(h.query_by_label(BUSY_NOTICE).is_some());
+        assert!(!has_value(&h, "Now status"));
+        no_red_banner(&h);
+        let before_first = fixture_trace().frames[0]
+            .tick
+            .checked_add_micros(-1_000_000)
+            .expect("in range");
+        let h = source_harness(SlowRefresh(fixture_source().with_now(before_first)), look);
+        assert_eq!(value_of(&h, "Now status"), BUSY_WAITING);
+        assert!(h.query_by_label("Open Sensors & coverage").is_none());
+        no_red_banner(&h);
     }
 }

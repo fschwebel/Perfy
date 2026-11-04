@@ -2,6 +2,8 @@
 //! (UIR-03), zoom, pan, selection and back on the time axis (UIR-15), the cursor read-out (UIR-14) and the CPU chart
 //! with its heat strip (UIR-13). Pointer input is injected; the plot's bounds are read from egui_plot's memory.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;
@@ -1315,5 +1317,103 @@ fn a_cursor_set_on_a_chart_stays_drawn_and_filled_when_the_pointer_leaves_in_bot
         for value in &charts {
             assert_eq!(value, &format!("cursor {second}"));
         }
+    }
+}
+
+/// LE-12 (BC-2670): the query asks one column per physical pixel, so a 1 s series leaves empty columns between its
+/// samples, and "At cursor" read "no data" at many pointer positions; it now reads the nearest sample within one
+/// sample period. Swept pixel by pixel over the end of the range, where the trace has a sample every second. In both
+/// themes.
+#[test]
+fn at_cursor_reads_a_value_at_every_pixel_where_the_series_has_samples_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(fixture_source(), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let frame = *transform(&h, 0).frame();
+        let mut empty = Vec::new();
+        let mut cells = 0usize;
+        for dx in 3..40u8 {
+            let pos = egui::pos2(frame.right() - f32::from(dx), frame.center().y);
+            h.event(egui::Event::PointerMoved(pos));
+            h.run_steps(2);
+            for (name, value) in at_cursor_cells(&h) {
+                cells += 1;
+                if value == "no data" {
+                    empty.push((dx, name));
+                }
+            }
+        }
+        assert!(cells > 100, "{cells} cells read");
+        assert!(empty.is_empty(), "{empty:?}");
+    }
+}
+
+/// A SATA drive's temperature from SMART (source `ata`, read every 10 minutes): three samples 5 minutes apart in the
+/// last 15 minutes of the committed trace, on the group's grid; 5 minutes are about 330 columns of a chart of 15
+/// minutes.
+fn smart_source() -> TraceSource {
+    use perfy_model::identity::EntityKey;
+    use perfy_replay::scenario::{ScenarioBuilder, Signal};
+    let end = trace().frames.last().expect("frames").tick;
+    let start_s = (end.micros() / 1_000_000 - 900 + 299).div_euclid(300) * 300;
+    let start = Timestamp::from_micros(start_s * 1_000_000);
+    let group = perfy_model::frame::GroupId(8);
+    let mut b = ScenarioBuilder::new(
+        "ui_smart_chart",
+        "a slow source of SMART readings",
+        start,
+        900,
+    )
+    .expect("scenario");
+    b.group(group, 300_000_000).expect("group");
+    let drive = EntityKey::disk("Test HDD", "0000000000000011").expect("disk key");
+    b.series(
+        group,
+        perfy_model::metrics::desc("disk.temp", drive, "ata").expect("catalogued"),
+        Signal::constant(40.0),
+    )
+    .expect("series");
+    TraceSource::new(b.build().expect("trace"))
+}
+
+/// N4-UI-05 (BC-2670): a SATA drive's temperature, read every 10 minutes, reads a value at every pointer position
+/// between its two samples on "Is it running hot?" over 15 minutes; with a reach of at most 64 columns it read "no
+/// data" farther than 64 pixels from a sample. Swept every 10 pixels over the 10 minutes. In both themes.
+#[test]
+fn a_smart_temperature_reads_a_value_between_its_samples_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let source = smart_source();
+        let (first, last) = source.span().expect("frames");
+        let mut h = source_harness(source, look);
+        open(&mut h, "Measurements");
+        h.run();
+        h.get_by_label("Is it running hot?").click();
+        h.run();
+        h.run();
+        let plot = transform(&h, 0);
+        let frame = *plot.frame();
+        let x_of = |t: Timestamp| {
+            plot.position_from_point(&egui_plot::PlotPoint::new(t.micros() as f64 / 1e6, 0.0))
+                .x
+        };
+        let mut empty = Vec::new();
+        let mut cells = 0usize;
+        let mut x = x_of(first).ceil() + 1.0;
+        while x < x_of(last).min(frame.right()) - 1.0 {
+            h.event(egui::Event::PointerMoved(egui::pos2(x, frame.center().y)));
+            h.run_steps(2);
+            for (name, value) in at_cursor_cells(&h) {
+                if name.contains("Test HDD") {
+                    cells += 1;
+                    if value == "no data" {
+                        empty.push(x);
+                    }
+                }
+            }
+            x += 10.0;
+        }
+        assert!(cells > 10, "{cells} cells read");
+        assert!(empty.is_empty(), "{} of {cells}: {empty:?}", empty.len());
     }
 }

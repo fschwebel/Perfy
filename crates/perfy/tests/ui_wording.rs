@@ -3,6 +3,8 @@
 //! line, skips comments and leaves out each file's `#[cfg(test)]` items, each up to its own end (BC-2402: the scan
 //! stopped at a file's first `#[cfg(test)]`).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 #[path = "../src/source_scan_tests.rs"]
 mod source_scan;
 

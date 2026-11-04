@@ -1186,30 +1186,50 @@ impl Run {
     /// The side-effect path (security-architecture.md §4 step 8): persist, report, publish. The helper is
     /// already dead. `stopping`: the broker is stopping (its stop request was consumed), so a state that cannot be
     /// persisted is not held by waiting for another stop.
+    ///
+    /// OFF-EDGE (#120, BC-2862): a mark that cannot be written is held in memory, published with a detail that
+    /// says it is not written (the window's command, which deletes the mark, would find nothing), and written
+    /// again at every recheck; once it is written the stop is the recorded one, which the administrator's delete
+    /// ends. The held stop lasts until the broker process ends: at a stop request the mark is written once more
+    /// (ADM-SR-01), with the recorded event if it holds and an error event that names the end of the hold if not.
     fn disable(&mut self, effects: &[String], stopping: bool) -> Outcome {
         let text = disabled_text(effects);
         let name = self.source.name();
-        let (vendor, _, value) = names(self.source);
+        let (_, _, value) = names(self.source);
         if let Err(e) = self.machine.store().disable(&text) {
             self.machine.error_event(&format!(
-                "{name}: the disabled state could not be persisted ({e}); it holds until the broker restarts"
+                "{name}: the disabled state could not be persisted ({e}); it holds until the broker restarts, \
+                 and the broker writes HKLM\\SOFTWARE\\Perfy {value} again at every recheck. {text}"
             ));
             // Keep it for this process at least: the in-memory fallback of the store's caller.
             self.publish(
                 State::Disabled,
                 Some(ReasonCode::UnexpectedSideEffect),
                 0,
-                &text,
+                &unwritten_detail(value, &text),
             );
-            if !stopping {
-                while !self.idle(self.timings.recheck) {}
+            if stopping {
+                return Outcome::Stopped;
             }
-            return Outcome::Stopped;
+            loop {
+                if self.idle(self.timings.recheck) {
+                    // ADM-SR-01: the hold ends with this process, so the mark is tried once more before it ends.
+                    if self.machine.store().disable(&text).is_ok() {
+                        self.recorded_event(&text);
+                    } else {
+                        self.machine.error_event(&format!(
+                            "{name}: the disabled state could not be persisted at the broker's stop either; the \
+                             held stop ends with this broker process. {text}"
+                        ));
+                    }
+                    return Outcome::Stopped;
+                }
+                if self.machine.store().disable(&text).is_ok() {
+                    break;
+                }
+            }
         }
-        self.machine.error_event(&format!(
-            "{name}: {vendor} changed the service configuration; the helper was stopped and the source \
-             disabled until an administrator deletes HKLM\\SOFTWARE\\Perfy {value}. {text}"
-        ));
+        self.recorded_event(&text);
         self.publish(
             State::Disabled,
             Some(ReasonCode::UnexpectedSideEffect),
@@ -1218,6 +1238,22 @@ impl Run {
         );
         Outcome::Disabled
     }
+
+    /// The error event of a stop whose mark is written: the source stays off until an administrator deletes it.
+    fn recorded_event(&mut self, text: &str) {
+        let name = self.source.name();
+        let (vendor, _, value) = names(self.source);
+        self.machine.error_event(&format!(
+            "{name}: {vendor} changed the service configuration; the helper was stopped and the source \
+             disabled until an administrator deletes HKLM\\SOFTWARE\\Perfy {value}. {text}"
+        ));
+    }
+}
+
+/// The status detail of a stop whose mark `value` could not be written (OFF-EDGE, BC-2862): it starts with
+/// "<value> not written", so the detail the window shows verbatim says that the mark is not there yet.
+fn unwritten_detail(value: &str, text: &str) -> String {
+    format!("{value} not written: {text}")
 }
 
 /// The foreign changes of a passed side-effect check, for its event line (BC-2512): empty when there are
@@ -1241,7 +1277,9 @@ pub type SampleBucket = Bucket<24, 24>;
 
 /// The status flood limit of one helper run (T5-F01): status records a second on average, with a burst of as
 /// many. A helper sends a status on a change only (start, a failed read, its recovery, a contended period once a
-/// second): at most about 3 a second, 3 at once at its start.
+/// second): at most about 3 a second, 4 at its start (PawnIO: load, detecting, devices, Running; N3F-F01, kept so
+/// by `pawnio_helper::tests::the_start_fits_the_supervisors_status_burst`, BC-2650). A PawnIO `Resume`'s three wait
+/// until the bucket is full again (`pawnio_helper::RESUME_QUIET`, derived from this type; N4-BRK-03).
 pub type StatusBucket = Bucket<4, 4>;
 
 /// A flood limit of one helper run: a token bucket that refills `R` tokens a second up to `B`; each record

@@ -221,12 +221,14 @@ pub fn class_name(bus_type: u32, seek_penalty: Option<bool>) -> &'static str {
     }
 }
 
-/// One physical disk of the inventory: model text of its entity key (no serial number), class, and the disk
-/// numbers it answers at (one, or several for a disk seen through more than one path), sorted.
+/// One physical disk of the inventory: model text of its entity key (no serial number), class, bus (PG-03), and the
+/// disk numbers it answers at (one, or several for a disk seen through more than one path), sorted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InventoryDisk {
     pub model: String,
     pub class: &'static str,
+    /// `perfy_win::storage::bus_name` of the device descriptor's bus type.
+    pub bus: &'static str,
     pub numbers: Vec<u32>,
 }
 
@@ -259,6 +261,7 @@ pub fn keyed_disks() -> Vec<(EntityKey, InventoryDisk)> {
                 InventoryDisk {
                     model,
                     class: class_name(d.bus_type, disk.seek_penalty().ok()),
+                    bus: d.bus(),
                     numbers: vec![n],
                 },
             )),

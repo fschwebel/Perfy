@@ -365,6 +365,7 @@ fn ranked(pid: u64, cpu: Option<i64>, private: u64, io: u64) -> ProcessRow {
         gpu: None,
         session: None,
         in_run: false,
+        run_render: false,
     }
 }
 
@@ -629,7 +630,7 @@ fn the_rows_of_an_open_run_tree_are_marked() {
     m.push(reused);
     let cargo = (1200, 1_000 + 1200);
     let mut tr = Tracker::new();
-    tr.set_runs(vec![cargo, (77, 1)]);
+    tr.set_runs(vec![(cargo, false), ((77, 1), false)]);
     tick(&mut tr, &m, None, None);
     let marked: Vec<u64> = tr
         .last_tick()
@@ -645,5 +646,32 @@ fn the_rows_of_an_open_run_tree_are_marked() {
     assert!(
         tr.last_tick().rows.iter().all(|r| !r.in_run),
         "the run closed"
+    );
+}
+
+/// DEC-172: the rows of a render run's tree are marked `run_render`, those of a build run are not.
+#[test]
+fn the_rows_of_a_render_run_are_marked_render() {
+    let mut m = machine();
+    let mut child = proc("ffmpeg.exe", 1300);
+    child.parent = 1200;
+    m.push(child);
+    let root = (1200, 1_000 + 1200);
+    let mut tr = Tracker::new();
+    tr.set_runs(vec![(root, true)]);
+    tick(&mut tr, &m, None, None);
+    let render: Vec<u64> = tr
+        .last_tick()
+        .rows
+        .iter()
+        .filter(|r| r.in_run && r.run_render)
+        .map(|r| r.pid)
+        .collect();
+    assert_eq!(render, [1200, 1300]);
+    tr.set_runs(vec![(root, false)]);
+    tick(&mut tr, &m, None, None);
+    assert!(
+        tr.last_tick().rows.iter().all(|r| !r.run_render),
+        "a build run"
     );
 }

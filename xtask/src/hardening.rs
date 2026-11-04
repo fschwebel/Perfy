@@ -272,9 +272,76 @@ pub fn test_double_problems(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// The checks of a staged payload file (`cargo xtask stage`, `head` the current commit): [`payload_problems`], and for
+/// a `perfy-elevated-tests` binary the record that [`run`] wrote for its SHA-256 at that commit from a clean tree,
+/// and the name check of the crate's committed source (`crate::elevnames`, DEC-169). Nothing is run or copied
+/// (W2S-F01, W2S-F07): the bytes are parsed and hashed only.
+pub fn staged_payload_problems(
+    repo: &std::path::Path,
+    head: &str,
+    file_name: &str,
+    bytes: &[u8],
+) -> Vec<String> {
+    let mut problems = payload_problems(file_name, bytes);
+    if payload_stem(file_name).starts_with("perfy_elevated_tests") {
+        let record = crate::elevnames::read_record(&crate::elevnames::record_path(repo, file_name));
+        let sha = crate::sha256::hex(&crate::sha256::sha256(bytes));
+        problems.extend(crate::elevnames::stage_problems(
+            &record,
+            &sha,
+            head,
+            &crate::elevnames::committed_problems(repo, head),
+        ));
+    }
+    problems
+}
+
+/// The commit at `HEAD`.
+fn head_commit(repo: &std::path::Path) -> Result<String, String> {
+    let out = crate::gitcmd::git(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| format!("git rev-parse: {e}"))?;
+    if !out.status.success() {
+        return Err("git rev-parse HEAD failed".to_owned());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// The commit and tree state of the sources, read before and after the build (DEC-169): `clean` only when both
+/// reads give the same commit and unchanged [`crate::elevnames::RECORD_INPUTS`].
+fn build_state(repo: &std::path::Path) -> Result<(String, &'static str), String> {
+    Ok((head_commit(repo)?, crate::elevnames::tree_state(repo)?))
+}
+
+/// Writes the name-check record of a release test binary `file_name` with the SHA-256 `sha` (DEC-169); returns its
+/// path and tree state.
+fn write_record(
+    repo: &std::path::Path,
+    file_name: &str,
+    sha: &str,
+    before: &Result<(String, &'static str), String>,
+) -> Result<(std::path::PathBuf, &'static str), String> {
+    let after = build_state(repo)?;
+    let before = before.as_ref().map_err(String::clone)?;
+    let tree = crate::elevnames::record_tree((&before.0, before.1), (&after.0, after.1));
+    let text = crate::elevnames::render_record(file_name, sha, &after.0, tree)?;
+    let path = crate::elevnames::record_path(repo, file_name);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((path, tree))
+}
+
 pub fn run(list_imports: bool) -> bool {
+    let repo = crate::repo_root();
+    // DEC-169: the elevated tests' source is checked, and the commit and tree state read, before the build; the
+    // test binaries are never run.
+    let before = build_state(&repo);
+    let elevated_names = crate::elevnames::working_tree_names(&repo);
     // SG6D-F11: the same remapped paths and PDB name as the package's release build (remap.rs).
-    let remap = match crate::remap::release_config(&crate::repo_root()) {
+    let remap = match crate::remap::release_config(&repo) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("hardening: {e}");
@@ -338,9 +405,9 @@ pub fn run(list_imports: bool) -> bool {
     }
     let checked = shipped
         .iter()
-        .map(|p| (p, binary_dlls(&crate::artifacts::stem(p))))
-        .chain(elevated.iter().map(|p| (p, TEST_ALLOWED_DLLS)));
-    for (path, extra_dlls) in checked {
+        .map(|p| (p, binary_dlls(&crate::artifacts::stem(p)), false))
+        .chain(elevated.iter().map(|p| (p, TEST_ALLOWED_DLLS, true)));
+    for (path, extra_dlls, elevated_test) in checked {
         let name = crate::artifacts::stem(path);
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
@@ -353,13 +420,38 @@ pub fn run(list_imports: bool) -> bool {
         if list_imports && let Ok(dlls) = Pe::parse(&bytes).and_then(|pe| pe.imported_dlls()) {
             println!("hardening: {name} imports {}", dlls.join(", "));
         }
-        let problems = exe_problems(&name, &bytes, extra_dlls);
-        if problems.is_empty() {
-            println!(
-                "hardening: {name} ok, sha256 {}",
-                crate::sha256::hex(&crate::sha256::sha256(&bytes))
-            );
-        } else {
+        let mut problems = exe_problems(&name, &bytes, extra_dlls);
+        // DEC-169: a release test binary is recorded only when the source it was built from passed the name check.
+        if elevated_test && let Err(names) = &elevated_names {
+            problems.extend(names.iter().map(|p| format!("elevated test names: {p}")));
+        }
+        let sha = crate::sha256::hex(&crate::sha256::sha256(&bytes));
+        if problems.is_empty() && elevated_test {
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match write_record(&repo, &file_name, &sha, &before) {
+                Ok((record, tree)) => {
+                    println!(
+                        "hardening: {name} ok, sha256 {sha}, name-check record {} (tree {tree})",
+                        record.display()
+                    );
+                    // N118-SR-05: the binary's own checks passed, so the command still succeeds, but a record of a
+                    // modified tree is one that `cargo xtask stage` refuses: say so now, not at stage time.
+                    if tree != "clean" {
+                        eprintln!(
+                            "hardening: warning: {name} was built from modified sources or across a commit; \
+                             `cargo xtask stage` refuses its record: commit, then run hardening again"
+                        );
+                    }
+                }
+                Err(e) => problems.push(format!("cannot write its name-check record: {e}")),
+            }
+        } else if problems.is_empty() {
+            println!("hardening: {name} ok, sha256 {sha}");
+        }
+        if !problems.is_empty() {
             eprintln!("hardening: {name}: {}", problems.join("; "));
             ok = false;
         }
@@ -558,5 +650,30 @@ mod tests {
             .filter(|p| !p.starts_with("imports"))
             .collect();
         assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    /// DEC-169 (BC-2800; W2PR-F02, W2S-F01, W2S-F07 regression test): a staged `perfy_elevated_tests-*` payload is
+    /// accepted only with the record of its hardening build, and the stage-time check runs nothing: given the bytes of
+    /// a test executable (this one) without a record, it names the missing record; before DEC-169 it wrote the bytes
+    /// under `target\name-check`, ran them and reported a failed own name check. A payload of another name gets no
+    /// name-check problem.
+    #[test]
+    fn a_staged_elevated_test_binary_needs_the_record_of_its_build() {
+        let exe = std::fs::read(std::env::current_exe().expect("exe path")).expect("read exe");
+        let repo = crate::repo_root();
+        let head = head_commit(&repo).expect("HEAD");
+        let staged = staged_payload_problems(
+            &repo,
+            &head,
+            "perfy_elevated_tests-118000000000000a.exe",
+            &exe,
+        );
+        assert!(
+            staged.iter().any(|p| p.starts_with("no name-check record"))
+                && !staged.iter().any(|p| p.contains("did not pass once")),
+            "{staged:?}"
+        );
+        let other = staged_payload_problems(&repo, &head, "other.exe", &exe);
+        assert!(!other.iter().any(|p| p.contains("name-check")), "{other:?}");
     }
 }

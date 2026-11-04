@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # A stand-in for PresentMon in the frame-timing tests (std only). Every workspace build builds it, but it is never
 # shipped or started in production: `cargo xtask msi` packages only the executables of `xtask/src/msi.rs` PAYLOAD

@@ -6,14 +6,15 @@
 //! The summaries are built here from plain values (the collector builds them from the store; that path is
 //! tested in `perfy-collector` on a replayed week). Each scenario states what it represents.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 // Fixture times are small constants, far from overflow.
 #![allow(clippy::arithmetic_side_effects)]
 
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::workload_rules::{
     AiPlacement, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, Media, Peaks, Phase,
-    ResourceRef, SessionSummary, TelemetryItem, WorkloadAdvice, WorkloadInputs, WorkloadTelemetry,
-    evaluate,
+    ResourceRef, SessionSummary, TelemetryItem, Unchecked, WorkloadAdvice, WorkloadInputs,
+    WorkloadTelemetry, evaluate,
 };
 use perfy_analyze::advice::{Advice, Inputs, PlatformFacts, Telemetry};
 use perfy_analyze::label::{ConfidenceClass, State, Tag, Tags};
@@ -469,6 +470,94 @@ fn no_data_gives_no_items() {
     golden("empty", &a);
 }
 
+/// #80: four GAME evenings of 4 h and three VR sessions of 1 h on this machine's RX 9070 at its board power limit
+/// (the 2026-10-31 game held 91 of 96 s at 0.97 × 220.0 W, live audit LE-02): GAME GPU-bound 70 % of the time, the
+/// GPU `power` tag on 34 % and the hotspot limit on 1 %; VR GPU-bound 60 %, `power` on 40 %.
+fn gpu_power_week() -> WorkloadTelemetry {
+    let mut days = Vec::new();
+    let mut sessions = Vec::new();
+    for n in 0..4 {
+        let mut g = day(Workload::Game, n, 4 * 3600);
+        g.dominant = vec![(gpu(), 10_080)];
+        g.tags = vec![(Tag::Power, 4_896), (Tag::Thermal, 144)];
+        days.push(g.build());
+        sessions.push(session(Workload::Game, n, 4 * 3600, &[("Game.exe", 0.9)]));
+    }
+    for n in 0..3 {
+        let mut v = day(Workload::Vr, n, 3600);
+        v.dominant = vec![(gpu(), 2_160)];
+        v.tags = vec![(Tag::Power, 1_440)];
+        days.push(v.build());
+        sessions.push(session(Workload::Vr, n, 3600, &[("vrserver.exe", 0.6)]));
+    }
+    WorkloadTelemetry {
+        days,
+        sessions,
+        ..WorkloadTelemetry::empty(ts(7, 0), ts(0, 0))
+    }
+}
+
+/// #80 GPU-ADVICE: the card at its board power limit in GPU-bound gaming and VR time gives an information item in
+/// each: no step, not counted in "To act on", the AMD Software setting named without a value; the GPU-bound items
+/// with their steps come first.
+#[test]
+fn a_card_at_its_power_limit_gets_an_information_item_in_game_and_vr() {
+    let inv = inventory();
+    let d0 = day0(&inv);
+    let a = run(&gpu_power_week(), Some(&inv), Some(&d0));
+    for id in ["GAME.gpupower", "VR.gpupower"] {
+        let i = item(&a, id).expect(id);
+        assert_eq!(i.phase, Phase::Ok, "{id}");
+        assert!(i.actions.is_empty() && i.purchase.is_none(), "{id}");
+        assert!(
+            i.notes.iter().any(|n| n.contains("AMD Software")),
+            "{id}: {:?}",
+            i.notes
+        );
+    }
+    let game = a
+        .sections
+        .iter()
+        .find(|s| s.workload == Workload::Game)
+        .expect("GAME");
+    assert_eq!(
+        game.items.last().map(|i| i.rule.id()),
+        Some("GAME.gpupower")
+    );
+    golden("gpu-power", &a);
+}
+
+/// PG-10: GAME.gpu's upscaling step names the upscaler of the primary GPU's vendor, with FSR, which runs on any card,
+/// and a generic step for another vendor or without an inventory; the texts pass the writing rules.
+#[test]
+fn the_upscaling_step_follows_the_gpu_vendor() {
+    let step = |device: Option<&str>| {
+        let inv = device.map(|d| cpu_inventory("this-machine", &[("gpu.1.device", d)]));
+        let a = run(&gpu_power_week(), inv.as_ref(), None);
+        assert_eq!(a.wording_problems(), Vec::<String>::new(), "{device:?}");
+        item(&a, "GAME.gpu").and_then(|i| i.actions.first().cloned())
+    };
+    assert_eq!(
+        step(Some("1002:7550")).as_deref(),
+        Some("Enable FSR (upscaling) in the games that support it.")
+    );
+    assert_eq!(
+        step(Some("10DE:2684")).as_deref(),
+        Some("Enable DLSS or FSR (upscaling) in the games that support them.")
+    );
+    assert_eq!(
+        step(Some("8086:E20B")).as_deref(),
+        Some("Enable XeSS or FSR (upscaling) in the games that support them.")
+    );
+    for unknown in [Some("5143:0001"), Some("not a device"), None] {
+        assert_eq!(
+            step(unknown).as_deref(),
+            Some("Enable upscaling (FSR, DLSS or XeSS) in the games that support it."),
+            "{unknown:?}"
+        );
+    }
+}
+
 fn shuffle<T>(rng: &mut Rng, v: &mut [T]) {
     for i in (1..v.len()).rev() {
         let j = rng.below(i as u64 + 1) as usize;
@@ -603,6 +692,11 @@ fn advice_never_buys_early_ranks_free_fixes_first_and_cites_evidence() {
     perfy_testkit::check("workload-advice-invariants", 512, |rng, _| {
         let t = random_telemetry(rng);
         let a = run(&t, Some(&inv), Some(&d0));
+        // #80: the texts of every item, the GPU power-limit items included, follow the writing rules.
+        let problems = a.wording_problems();
+        if !problems.is_empty() {
+            return Err(format!("wording: {problems:?}"));
+        }
         let all = a
             .sections
             .iter()
@@ -1324,6 +1418,7 @@ fn power_row(d: &DayAggregate, power_read: u64) -> CrossDay {
         thermal_power_unread: 0,
         probable_read: 0,
         probable_temp: 0,
+        unchecked: Unchecked::default(),
     }
 }
 
@@ -1426,8 +1521,19 @@ fn the_cooling_bound_takes_a_second_at_several_limits_off_once() {
         cooling.summary
     );
 
+    // The day's thermal seconds lie in hours the collector did not read (N4-F01-02: passed apart).
     t.days = cooling_days(&[(Tag::PptLimit, 600)]);
-    t.cross_days = t.days.iter().map(|d| power_row(d, 0)).collect();
+    t.cross_days = t
+        .days
+        .iter()
+        .map(|d| CrossDay {
+            unchecked: Unchecked {
+                lost_clock: 700,
+                ..Unchecked::default()
+            },
+            ..power_row(d, 0)
+        })
+        .collect();
     let a = run(&t, Some(&inv), None);
     let cooling = item(&a, "X.cooling").expect("X.cooling");
     assert!(

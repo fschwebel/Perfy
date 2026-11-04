@@ -10,8 +10,10 @@
 //! The inventory keys read (`perfy_collect::inventory`): `gpu.N.device` (`VVVV:DDDD`), `gpu.N.name`, `gpu.N.kind`;
 //! `disk.N.model`, `disk.N.class` (`nvme`, `ssd`, `hdd`, `unknown`) and `disk.N.volumes` (drive letters, `C: D:`,
 //! when the collector writes them) and `disk.N.system` (`yes` on the disk holding the Windows volume); `net.N.entity`
-//! and `net.N.alias`. Values are escaped (`sanitize::text`).
+//! and `net.N.alias`. Values are escaped (`sanitize::text`). The CPU facts (`cpu.vendor`, `cpu.pkgP.ccdC.kind`,
+//! `.l3_bytes`) name the CPU's core groups where a page words them (the Timeline's tags, CP2-11).
 
+use crate::ui::cpu_view::CpuFacts;
 use perfy_model::identity::unescape_part;
 use perfy_model::sanitize;
 use perfy_wire::ui::InventorySnapshot;
@@ -47,6 +49,8 @@ pub struct DeviceNames {
     gpus: Vec<Gpu>,
     disks: Vec<Disk>,
     nets: Vec<Net>,
+    /// The CPU facts of the same snapshot ([`DeviceNames::cpu`]).
+    cpu: CpuFacts,
 }
 
 /// The slot of instance `n`, the list grown to hold it (at most 64 instances of a kind).
@@ -79,7 +83,7 @@ pub fn disk_class(class: &str) -> Option<&'static str> {
 }
 
 /// A driver's GPU name without trademark signs ("AMD Radeon(TM) Graphics" → "AMD Radeon Graphics").
-fn clean_gpu_name(name: &str) -> String {
+pub(crate) fn clean_gpu_name(name: &str) -> String {
     let mut out = name.to_owned();
     for mark in ["(TM)", "(tm)", "(R)", "(r)", "\u{2122}", "\u{ae}"] {
         out = out.replace(mark, "");
@@ -109,7 +113,12 @@ impl DeviceNames {
     /// The devices of `(key, value)` inventory items.
     pub fn from_items<'a>(items: impl IntoIterator<Item = (&'a str, &'a str)>) -> DeviceNames {
         let mut names = DeviceNames::default();
+        let mut cpu = Vec::new();
         for (key, value) in items {
+            if key == "cpu.vendor" || key.starts_with("cpu.pkg") {
+                cpu.push((key, value));
+                continue;
+            }
             let Some((family, n, field)) = split_key(key) else {
                 continue;
             };
@@ -148,7 +157,14 @@ impl DeviceNames {
                 _ => {}
             }
         }
+        names.cpu = CpuFacts::from_items(cpu);
         names
+    }
+
+    /// The CPU facts of the snapshot, which name its core groups ("CCD 0", "P-cores"); without facts the
+    /// words of a CPU with CCDs, as every page reads an old snapshot.
+    pub fn cpu(&self) -> &CpuFacts {
+        &self.cpu
     }
 
     /// The devices of a snapshot; none without one.
@@ -300,6 +316,30 @@ impl DeviceNames {
     pub fn is_empty(&self) -> bool {
         self.gpus.is_empty() && self.disks.is_empty() && self.nets.is_empty()
     }
+
+    /// The name of a GPU entity key (`gpu/...`) whose PCI id the inventory does not list while it lists GPUs: a card
+    /// removed or an integrated GPU turned off, whose series the catalogue keeps (LE-11): "AMD GPU 1002:13C0 (not
+    /// present)", by its PCI vendor where Perfy knows it. `None` for a listed GPU, another entity, or an inventory
+    /// without GPU ids. The model's name would need the last snapshot that listed it, which the window does not hold.
+    pub fn gone_gpu(&self, key: &str) -> Option<String> {
+        let pci = gpu_pci_id(key)?;
+        let listed: Vec<String> = self
+            .gpus
+            .iter()
+            .filter_map(|g| g.device.as_deref())
+            .map(|d| d.trim().to_ascii_uppercase())
+            .collect();
+        if listed.is_empty() || listed.contains(&pci) {
+            return None;
+        }
+        let vendor = match pci.split(':').next() {
+            Some("1002") => "AMD ",
+            Some("10DE") => "NVIDIA ",
+            Some("8086") => "Intel ",
+            _ => "",
+        };
+        Some(format!("{vendor}GPU {pci} (not present)"))
+    }
 }
 
 #[cfg(test)]
@@ -421,5 +461,36 @@ mod tests {
         ]);
         assert_eq!(n.gpu_by_pci("1002:7550").as_deref(), Some("GPU\\u{202e}X"));
         assert_eq!(n.gpus.len(), 1);
+    }
+
+    /// LE-11: a GPU whose series the catalogue keeps but the inventory no longer lists (the integrated GPU turned off)
+    /// is named as not present, by its PCI vendor and ids; it read "GPU 1002:13C0". A listed GPU, even unnamed, and an
+    /// inventory without GPU ids give nothing.
+    #[test]
+    fn a_gpu_the_inventory_no_longer_lists_is_named_as_not_present() {
+        let gone = EntityKey::gpu(r"PCI\VEN_1002&DEV_13C0&SUBSYS_00000000&REV_00\0").expect("gpu");
+        let n = DeviceNames::from_items([
+            ("gpu.0.device", "1002:7550"),
+            ("gpu.0.name", "AMD Radeon RX 9070"),
+        ]);
+        assert_eq!(
+            n.gone_gpu(gone.as_str()).as_deref(),
+            Some("AMD GPU 1002:13C0 (not present)")
+        );
+        let listed =
+            EntityKey::gpu(r"PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_00\0").expect("gpu");
+        assert_eq!(n.gone_gpu(listed.as_str()), None);
+        let unnamed = DeviceNames::from_items([("gpu.0.device", "1002:13C0")]);
+        assert_eq!(unnamed.gone_gpu(gone.as_str()), None);
+        let other = EntityKey::gpu(r"PCI\VEN_1234&DEV_ABCD&SUBSYS_00000000&REV_00\0").expect("gpu");
+        assert_eq!(
+            n.gone_gpu(other.as_str()).as_deref(),
+            Some("GPU 1234:ABCD (not present)")
+        );
+        assert_eq!(
+            DeviceNames::from_items([("disk.0.model", "X")]).gone_gpu(gone.as_str()),
+            None
+        );
+        assert_eq!(n.gone_gpu("cpu/pkg0"), None);
     }
 }

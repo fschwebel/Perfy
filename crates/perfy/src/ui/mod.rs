@@ -9,13 +9,18 @@ pub mod app;
 pub mod changelog;
 pub mod cpu_view;
 pub mod device_names;
+pub mod facts;
 pub mod fixture;
+pub mod fonts;
 pub mod format;
 pub mod glossary;
 pub mod guard;
 pub mod lanes;
+pub mod learn;
+pub mod licence;
 pub mod local;
 pub mod model;
+pub mod off;
 pub mod pages;
 pub mod palette;
 pub mod power;
@@ -157,6 +162,19 @@ pub fn native_options_at(placement: Option<&window_place::Placement>) -> eframe:
 /// The smallest window in points.
 pub const MIN_WINDOW_SIZE: [f32; 2] = [640.0, 400.0];
 
+/// The smallest window in points at the current text size (PG-08): [`MIN_WINDOW_SIZE`], at most
+/// [`window_place::SHARE`] of the monitor (`monitor`, in points at the current zoom, as egui gives it), so that
+/// a larger text size on a small screen keeps the window inside the screen. egui-winit turns it into pixels
+/// with the zoom in effect when the command runs.
+pub fn min_window_size(monitor: Option<egui::Vec2>) -> egui::Vec2 {
+    let min = egui::vec2(MIN_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1]);
+    let share = window_place::SHARE as f32;
+    match monitor.filter(|m| m.x.is_finite() && m.y.is_finite() && m.x > 0.0 && m.y > 0.0) {
+        Some(m) => min.min(m * share),
+        None => min,
+    }
+}
+
 /// Where the window opens (WINDOW-PLACE): the stored place on the attached monitors, else the first-start rule on the
 /// monitor under the pointer. `None` when the monitors cannot be read: the system places the window.
 pub fn startup_placement(stored: Option<prefs::WindowRect>) -> Option<window_place::Placement> {
@@ -273,6 +291,10 @@ pub fn run(options: UiOptions) -> Result<(), String> {
         TITLE,
         native_options_at(placement.as_ref()),
         Box::new(move |cc| {
+            // PG-09: on a Chinese, Japanese or Korean display language, one Windows font after the bundled ones.
+            if let Some(fonts) = fonts::for_display_language() {
+                cc.egui_ctx.set_fonts(fonts);
+            }
             let ctx = cc.egui_ctx.clone();
             let feed = pipe_feed(endpoint.clone(), ctx.clone())?;
             let reconnector: Option<app::Reconnector> = if cfg!(debug_assertions) {
@@ -307,6 +329,27 @@ pub fn run(options: UiOptions) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PG-08: the minimum window is 640 x 400 points, at most 80 % of a small screen; a monitor egui does not
+    /// know, or an absurd one, keeps the minimum.
+    #[test]
+    fn the_minimum_window_fits_a_small_screen() {
+        let normal = egui::vec2(640.0, 400.0);
+        // 1 280 x 720 pixels at a scale of 150 % and a text size of 130 %: 656 x 369 points.
+        let small = min_window_size(Some(egui::vec2(656.0, 369.0)));
+        assert_eq!(
+            [
+                min_window_size(None),
+                min_window_size(Some(egui::vec2(1477.0, 830.0))),
+                min_window_size(Some(egui::vec2(f32::NAN, 0.0))),
+            ],
+            [normal, normal, normal]
+        );
+        assert!(
+            (small - egui::vec2(524.8, 295.2)).length() < 1e-3,
+            "{small:?}"
+        );
+    }
 
     /// Files that still hold a milestone id in a string, relative to the crate (`src/ui/pages/compare.rs`); a
     /// parallel track lists its files here until its fix. Empty since Phase 1's integration (M5.101).

@@ -951,3 +951,265 @@ fn the_fast_lane_past_its_restarts_is_restarted_after_the_quiet_window() {
         (at(7 * S), vec![1], SourceStatus::Ok)
     );
 }
+
+// --- LAP-03, LAP-04: the `power` and `battery` sources wrapped in the battery (testing.md section 18.3) --------
+
+/// The first group-1 frame the sink receives (the 1 s group of `a`; the battery's 5 s frames are skipped).
+fn group_one(h: &Harness) -> GroupFrame {
+    loop {
+        let f = h.frame();
+        if f.group == GroupId(1) {
+            return f;
+        }
+    }
+}
+
+/// Every frame carries `a`'s value of its own second (series 1): the healthy source sampled at every tick and the
+/// frames kept being written (the store's input).
+fn a_in_every_frame(frames: &[GroupFrame]) -> bool {
+    !frames.is_empty()
+        && frames.iter().all(|f| {
+            f.samples.first()
+                == Some(&(
+                    SeriesId(1),
+                    Sample {
+                        value: Some(((f.tick.micros() - T0) / S) as f64),
+                        flags: SampleFlags::NONE,
+                    },
+                ))
+        })
+}
+
+/// A power manager whose answers never change: mode 2 (balanced), Energy saver off.
+struct SteadyMode;
+
+impl crate::providers::power_mode::ModeOs for SteadyMode {
+    fn start(&mut self) -> Result<(), perfy_win::Error> {
+        Ok(())
+    }
+
+    fn latest(&self) -> Option<i32> {
+        Some(2)
+    }
+
+    fn saver(&mut self) -> Result<u8, perfy_win::Error> {
+        Ok(0)
+    }
+}
+
+fn power_source() -> Box<dyn Provider> {
+    Box::new(crate::providers::power_mode::PowerMode::with_os(Box::new(SteadyMode)).expect("power"))
+}
+
+/// Runs the healthy `a` (fast lane, series 1) next to `inner` wrapped with `fault`, one tick per second for
+/// `seconds` seconds; returns the group-1 frames and the stopped runtime. After the first tick only the fast lane
+/// is waited for: the slow lane of a source that is Unavailable has nothing left to schedule.
+fn wrapped(
+    inner: Box<dyn Provider>,
+    fault: Fault,
+    seconds: i64,
+) -> (Vec<GroupFrame>, Stopped<ChannelSink>) {
+    let (f, control) = FaultProvider::wrap(inner, fault);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, RuntimeConfig::default(), false);
+    let mut frames = Vec::new();
+    h.advance(2, 600_000);
+    frames.push(group_one(&h));
+    for _ in 1..seconds {
+        h.advance(1, S);
+        frames.push(group_one(&h));
+    }
+    control.release();
+    (frames, h.stop())
+}
+
+/// The faults of the battery that a source can show at its `sample()`.
+fn sample_faults() -> Vec<Fault> {
+    vec![
+        Fault::Panic,
+        Fault::Garbage,
+        Fault::Flap,
+        Fault::Error(ProviderError::Transient("injected".into())),
+        Fault::Error(ProviderError::Absent {
+            reason: ReasonCode::NotPresent,
+            detail: "injected".into(),
+        }),
+        Fault::Error(ProviderError::Unavailable {
+            reason: ReasonCode::NotSupported,
+            detail: "injected".into(),
+        }),
+    ]
+}
+
+/// LAP-03: the `power` source (a slow lane of its own in group 1) that panics, writes garbage, flaps or fails
+/// leaves the other source sampling at every tick, and its own status names the fault.
+#[test]
+fn a_faulty_power_source_leaves_the_other_sources_sampling() {
+    for fault in sample_faults() {
+        let (frames, stopped) = wrapped(power_source(), fault.clone(), 4);
+        assert!(a_in_every_frame(&frames), "{fault:?}: {frames:?}");
+        assert_eq!(stopped.statuses[1].source, "power", "{fault:?}");
+    }
+    let (frames, stopped) = wrapped(power_source(), Fault::None, 3);
+    assert!(a_in_every_frame(&frames));
+    assert_eq!(stopped.statuses[1].status, SourceStatus::Ok);
+    assert!(
+        frames.iter().all(|f| f
+            .samples
+            .iter()
+            .any(|(id, s)| *id == SeriesId(2) && s.value == Some(2.0))),
+        "the healthy power source writes its mode: {frames:?}"
+    );
+}
+
+/// LAP-03: a `power` source that hangs (its registration stuck in the power service, at boot) is given up by its
+/// lane's watchdog after 2 s; the other source writes every frame meanwhile and after.
+#[test]
+fn a_hung_power_source_is_given_up_and_the_other_sources_keep_sampling() {
+    let (f, control) = FaultProvider::wrap(power_source(), Fault::Hang);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, RuntimeConfig::default(), false);
+    h.advance(2, 600_000);
+    assert!(control.wait_hanging(WAIT), "the call hangs");
+    // N4-W2C-01 (BC-1003): the fast lane's call of `a` at 1 s may still be in progress when the power lane hangs; a
+    // 2.1 s step under it would end that call 2.1 s after its tick (LATE). The step waits for the fast lane to wait
+    // for its next tick; it is the only lane that can (the power lane is in its hung call).
+    assert!(h.ticker.wait_for_idle(1, WAIT), "the fast lane is idle");
+    h.ticker.advance_micros(2_100_000);
+    let mut frames = vec![group_one(&h)];
+    for _ in 0..3 {
+        h.advance(1, S);
+        frames.push(group_one(&h));
+    }
+    let status = published_status(&h, 1);
+    control.release();
+    h.stop();
+    assert!(a_in_every_frame(&frames), "{frames:?}");
+    assert_eq!(
+        status,
+        SourceStatus::Unavailable {
+            reason: ReasonCode::Hung,
+            detail: "sample() did not return within 2000 ms".into()
+        }
+    );
+}
+
+/// The two ends of a blocking static read: it says it started, then waits for the release.
+type Block = (mpsc::Sender<()>, Arc<Mutex<mpsc::Receiver<()>>>);
+
+/// A laptop's power manager and battery class whose answers never change (on battery at 80 %, one system battery);
+/// with `block`, the static read waits on it (a stuck UPS or embedded-controller driver) after saying so.
+struct SteadyBattery {
+    block: Option<Block>,
+}
+
+impl crate::providers::battery::BatteryOs for SteadyBattery {
+    fn status(&mut self) -> Result<perfy_win::power::SystemStatus, perfy_win::Error> {
+        Ok(perfy_win::power::SystemStatus {
+            ac_line: 0,
+            battery_flag: 1,
+            life_percent: 80,
+            saver: 0,
+        })
+    }
+
+    fn state(&mut self) -> Result<perfy_win::battery::BatteryState, perfy_win::Error> {
+        Ok(perfy_win::battery::BatteryState {
+            ac_on_line: false,
+            present: true,
+            charging: false,
+            discharging: true,
+            max_capacity: 50_000,
+            remaining: 40_000,
+            rate: 12_500,
+            estimated_time: u32::MAX,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn statics(
+        &mut self,
+    ) -> Result<Vec<Result<Option<perfy_win::battery::Info>, perfy_win::Error>>, perfy_win::Error>
+    {
+        if let Some((entered, release)) = &self.block {
+            let _ = entered.send(());
+            let _ = lock(release).recv();
+        }
+        Ok(vec![Ok(Some(perfy_win::battery::Info {
+            capabilities: 0x8000_0000,
+            technology: 1,
+            chemistry: *b"LION",
+            designed: 56_000,
+            full: 50_000,
+            cycles: 312,
+        }))])
+    }
+}
+
+fn battery_source() -> Box<dyn Provider> {
+    Box::new(crate::providers::battery::BatteryProvider::with_os(
+        Box::new(SteadyBattery { block: None }),
+    ))
+}
+
+/// LAP-04: the `battery` source (a slow lane of its own in the 5 s group) that panics, writes garbage, flaps or
+/// fails leaves the other source's value in every 1 s frame.
+#[test]
+fn a_faulty_battery_source_leaves_the_other_sources_sampling() {
+    for fault in sample_faults() {
+        let (frames, stopped) = wrapped(battery_source(), fault.clone(), 7);
+        assert!(a_in_every_frame(&frames), "{fault:?}: {frames:?}");
+        assert_eq!(stopped.statuses[1].source, "battery", "{fault:?}");
+    }
+}
+
+/// LAP-04, N4-WIN-09: a static battery read that blocks (the battery queries are synchronous, without a timeout)
+/// hangs the battery's lane only: its watchdog gives the call up after 10 s, twice the 5 s period, with
+/// `Unavailable{Hung}`; the other source writes its value every second meanwhile.
+#[test]
+fn a_battery_read_that_blocks_hangs_only_the_battery_source() {
+    let (entered, started) = mpsc::channel();
+    let (release, blocked) = mpsc::channel::<()>();
+    let os = SteadyBattery {
+        block: Some((entered, Arc::new(Mutex::new(blocked)))),
+    };
+    let providers: Vec<Box<dyn Provider>> = vec![
+        Box::new(ticking("a", 1)),
+        Box::new(crate::providers::battery::BatteryProvider::with_os(
+            Box::new(os),
+        )),
+    ];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, RuntimeConfig::default(), false);
+    let mut frames = Vec::new();
+    h.advance(2, 600_000);
+    frames.push(group_one(&h));
+    for _ in 1..5 {
+        h.advance(2, S);
+        frames.push(group_one(&h));
+    }
+    started
+        .recv_timeout(WAIT)
+        .expect("the static read started at 5 s");
+    for _ in 0..11 {
+        h.advance(1, S);
+        frames.push(group_one(&h));
+    }
+    let status = published_status(&h, 1);
+    drop(release);
+    h.stop();
+    assert!(a_in_every_frame(&frames), "{frames:?}");
+    assert_eq!(frames.len(), 16);
+    assert_eq!(
+        status,
+        SourceStatus::Unavailable {
+            reason: ReasonCode::Hung,
+            detail: "sample() did not return within 10000 ms".into()
+        }
+    );
+}

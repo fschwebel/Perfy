@@ -41,6 +41,9 @@ pub struct Sources {
     /// The CPU package load.
     pub cpu_load: Option<SeriesId>,
     pub cards: Vec<Card>,
+    /// The inventory names an Intel CPU: a CPU power reading needs the CPU's energy meter there, the Ryzen Master
+    /// SDK being AMD's (CP2-11, BC-1504).
+    pub intel: bool,
 }
 
 impl Sources {
@@ -134,6 +137,7 @@ pub fn sources(model: &Model) -> Sources {
         cpu,
         cpu_load,
         cards,
+        intel: model.cpu_facts().vendor() == crate::ui::cpu_view::Vendor::Intel,
     }
 }
 
@@ -325,6 +329,9 @@ pub fn missing_reason(missing: Missing, s: &Sources) -> String {
     const IMPLAUSIBLE: &str =
         "is not plausible (negative, not a number or above 2\u{a0}000\u{a0}W)";
     match missing {
+        Missing::NoValue(Input::Cpu) if s.cpu.is_empty() && s.intel => {
+            "Perfy has no CPU power reading on this PC (it needs the CPU's energy meter)".to_owned()
+        }
         Missing::NoValue(Input::Cpu) if s.cpu.is_empty() => {
             "Perfy has no CPU power reading on this PC (it needs the CPU's energy meter or the Ryzen Master SDK)"
                 .to_owned()
@@ -396,7 +403,8 @@ pub fn energy_text(p: &FormatProfile, e: &Energy) -> String {
 pub const DEFAULT_PRICE_UNIT: &str = "EUR";
 
 /// "0.42 kWh, about 0.13 EUR": the energy and, with a price set, its cost in the user's unit, or in
-/// [`DEFAULT_PRICE_UNIT`] when none is set (a cost never shows as a bare number).
+/// [`DEFAULT_PRICE_UNIT`] when none is set (a cost never shows as a bare number); "less than 0.01 EUR" for a cost
+/// that rounds to nothing (LE-19: it read "12 Wh, about 0.00 EUR").
 pub fn energy_and_cost(p: &FormatProfile, e: &Energy, setting: &PowerSetting) -> String {
     let energy = energy_text(p, e);
     match setting.price_per_kwh.and_then(|price| e.cost(price)) {
@@ -407,6 +415,12 @@ pub fn energy_and_cost(p: &FormatProfile, e: &Energy, setting: &PowerSetting) ->
             } else {
                 unit.as_str()
             };
+            if cost.abs() < 0.005 {
+                return format!(
+                    "{energy}, less than {}",
+                    with_unit(&p.number(0.01, 2), unit)
+                );
+            }
             let number = p.number(cost.clamp(-1e12, 1e12), 2);
             format!("{energy}, about {}", with_unit(&number, unit))
         }
@@ -912,6 +926,17 @@ mod tests {
             energy_and_cost(&p, &e, &PowerSetting::default()),
             "1.42\u{a0}kWh"
         );
+        // LE-19: 12 Wh at 0.20 per kWh is 0.0024: "less than 0.01 EUR", not "about 0.00 EUR".
+        let mut small = Energy::default();
+        small.add(12.0, 3_600_000_000);
+        let cheap = PowerSetting {
+            price_per_kwh: Some(0.20),
+            ..setting.clone()
+        };
+        assert_eq!(
+            energy_and_cost(&p, &small, &cheap),
+            "12\u{a0}Wh, less than 0.01\u{a0}EUR"
+        );
     }
 
     /// BC-1180: a price without a unit showed the cost as a bare number ("about 0.43") on Now, History and
@@ -1027,6 +1052,7 @@ mod tests {
         let s = Sources {
             cpu: vec![SeriesId(1)],
             cpu_load: None,
+            intel: false,
             cards: vec![Card {
                 entity: "gpu/x".to_owned(),
                 name: "Card".to_owned(),
@@ -1102,6 +1128,7 @@ mod tests {
         let s = Sources {
             cpu: vec![SeriesId(1)],
             cpu_load: None,
+            intel: false,
             cards: vec![Card {
                 entity: "gpu/x".to_owned(),
                 name: "Card".to_owned(),
@@ -1409,6 +1436,7 @@ mod tests {
         Sources {
             cpu: vec![SeriesId(1), SeriesId(2)],
             cpu_load: None,
+            intel: false,
             cards: vec![Card {
                 entity: "gpu/x".to_owned(),
                 name: "Card".to_owned(),
@@ -1511,6 +1539,7 @@ mod tests {
             cpu: vec![SeriesId(1)],
             cpu_load: None,
             cards: vec![],
+            intel: false,
         };
         let (a, am) = env(
             1,
@@ -1552,6 +1581,7 @@ mod tests {
             cpu: vec![SeriesId(1)],
             cpu_load: None,
             cards: vec![],
+            intel: false,
         };
         for (from, to) in [(3, 903), (24 * 3600 + 1, 2 * 24 * 3600 + 1)] {
             let grid = Grid::of(t(from), t(to), 1024);
@@ -1616,6 +1646,7 @@ mod tests {
             cpu: ids.clone(),
             cpu_load: None,
             cards: Vec::new(),
+            intel: false,
         };
         let Some((_, Ok((data, means)))) = asked.answer() else {
             panic!("an answer");
@@ -1660,6 +1691,7 @@ mod tests {
         let s = Sources {
             cpu: vec![SeriesId(1)],
             cpu_load: None,
+            intel: false,
             cards: vec![Card {
                 entity: "gpu/x".to_owned(),
                 name: "Card".to_owned(),
@@ -1723,5 +1755,24 @@ mod tests {
             &p,
         );
         assert!(!d.approximate, "raw gaps are exact");
+    }
+
+    /// CP2-11, BC-1504: without a CPU power series, the reason names the Ryzen Master SDK on AMD only; on Intel the
+    /// energy meter alone brings the CPU power.
+    #[test]
+    fn a_missing_cpu_power_names_the_sdk_on_amd_only() {
+        let amd = Sources::default();
+        let intel = Sources {
+            intel: true,
+            ..Sources::default()
+        };
+        let reason = |s: &Sources| missing_reason(Missing::NoValue(Input::Cpu), s);
+        assert_eq!(
+            [reason(&amd), reason(&intel)],
+            [
+                "Perfy has no CPU power reading on this PC (it needs the CPU's energy meter or the Ryzen Master SDK)",
+                "Perfy has no CPU power reading on this PC (it needs the CPU's energy meter)",
+            ]
+        );
     }
 }

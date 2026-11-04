@@ -3,6 +3,8 @@
 //! test pipe, and `perfy export` writes the window as CSV. The values are those of the fixture, the label
 //! series carry their names, entities carry no serial number, and an existing output file is never replaced.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 #[path = "../../perfy-analyze/tests/common/mod.rs"]

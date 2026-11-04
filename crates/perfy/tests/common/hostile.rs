@@ -169,6 +169,77 @@ fn hostile_processes(rng: &mut Rng, section: &mut ProcessSection) {
     tick.other.io_bytes = count(rng);
 }
 
+/// An inventory snapshot as a broken or newer collector could send it (LAP-06): the laptop's facts of
+/// `perfy::ui::fixture::LAPTOP_FACTS` and some of a desktop's, each value kept or replaced by hostile text or an
+/// absurd number, a battery count that is not one ("-1", "4294967296", "two", "", huge), facts of batteries the
+/// count does not cover, and keys the window does not know.
+pub fn inventory(rng: &mut Rng, at: Timestamp) -> perfy_wire::ui::InventorySnapshot {
+    let mut items: Vec<(String, String)> = perfy::ui::fixture::LAPTOP_FACTS
+        .iter()
+        .chain(&[
+            ("cpu.name", "AMD Ryzen 9 9950X3D"),
+            ("gpu.0.name", "AMD Radeon RX 9070"),
+            ("gpu.0.device", "1002:7550"),
+            ("disk.0.model", "WD_BLACK SN850X 4000GB"),
+            ("power.plan", "Balanced"),
+        ])
+        .map(|(k, v)| {
+            let v = match rng.below(4) {
+                0 => text(rng),
+                1 => format!("{}", value(rng)),
+                _ => (*v).to_owned(),
+            };
+            ((*k).to_owned(), v)
+        })
+        .collect();
+    let count = [
+        "-1",
+        "4294967296",
+        "two",
+        "",
+        "0",
+        "3",
+        "18446744073709551616",
+    ];
+    if rng.chance(0.5)
+        && let Some(c) = items.iter_mut().find(|(k, _)| k == "battery.count")
+    {
+        c.1 = count[rng.below(count.len() as u64) as usize].to_owned();
+    }
+    for n in 0..rng.below(4) {
+        let n = [1, 7, 4_294_967_295u64][n as usize % 3];
+        for field in [
+            "name",
+            "maker",
+            "kind",
+            "chemistry",
+            "design",
+            "units",
+            "zz_new",
+        ] {
+            items.push((format!("battery.{n}.{field}"), text(rng)));
+        }
+    }
+    if rng.chance(0.3) {
+        items.push(("battery.error".to_owned(), text(rng)));
+    }
+    if rng.chance(0.3) {
+        items.push((format!("zz.unknown{}", rng.below(9)), text(rng)));
+    }
+    perfy_wire::ui::InventorySnapshot {
+        taken_at: at,
+        items: items
+            .into_iter()
+            .filter_map(|(k, v)| {
+                Some(perfy_wire::ui::InventoryItem {
+                    key: perfy_wire::ui::InventoryKey::new(&k).ok()?,
+                    value: v,
+                })
+            })
+            .collect(),
+    }
+}
+
 /// A status list of sources the window does not know, with every kind of status and reason code, and details as
 /// long as text can be.
 pub fn status(rng: &mut Rng) -> StatusReply {

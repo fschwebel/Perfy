@@ -12,7 +12,11 @@ folder outside the repository. Severity uses the scale the review was asked for 
 Medium correspond to Critical/Major and Minor-with-impact in [report-style.md](../../dev/report-style.md#6-findings-and-severity).
 A finding is inferred from the code unless it says measured. Follow-ups on `wt/n14-bfollow`, 2026-10-15
 ([N3-bfollow.md](../../dev/runs/N3-bfollow.md)): F01, F05, F09, F11 and F12 fixed, F06 partly fixed; F02, F03, F04,
-F07 and F10 open before CP.2; F08 open. The finding texts below are those of the review.
+F07 and F10 open before CP.2; F08 open. Follow-ups on `wt/n31-broker` (next step 66, 2026-11-01): F02, F03 and
+F08 fixed, F04 partly fixed (the gating; the #GP part is checklist item CP2G-05), F10 written as the CP.2 checklist
+(gate-checklists.md §13), and F07 its item CP2G-12 (N4-BRK-04). Follow-ups on `wt/n31-win` (2026-11-01): F07 fixed
+(CP2-07); the restore with more than 64 logical processors stays CP2G-12 (b). The finding texts below are those of
+the review.
 
 ## 1. Scope and method
 
@@ -92,7 +96,9 @@ code. Measurements (evidence in §6):
 
 ### N3B-F02 A failed affinity restore drops the cycle, marks the whole helper Unavailable and keeps the thread pinned (Low)
 
-- Status: open, before CP.2
+- Status: fixed on `wt/n31-broker` (`N3B-F02`, 2026-11-01) with the suggested fix: the thread's affinity before
+  the lane's first pin is kept and retried after a failed restore, the cycle's samples are returned, and the failure
+  is counted in `IntelCpu::restore_failures` and named by bit 7 of the devices line's mask; no status (BC-2651)
 - Location: `crates/perfy-broker/src/broker/intel_msr.rs:72-79` (`ThreadPinning::restore`), 411-417 (`read_cycle`);
   `crates/perfy-broker/src/broker/pawnio_helper.rs:1062-1087`; `crates/perfy-collector/src/broker_client.rs:296-300`.
 - Finding: when `SetThreadGroupAffinity` fails on restore, three things happen. (a) `read_cycle` returns a non-fatal
@@ -114,7 +120,9 @@ code. Measurements (evidence in §6):
 
 ### N3B-F03 On Intel the helper still loads SmbusPIIX4 and LpcIO, any load failure ends it, and the PCI mutex is taken every second for nothing (Low)
 
-- Status: open, before CP.2 (pre-existing on non-AMD CPUs; made explicit by `Module::serves` in this diff)
+- Status: fixed on `wt/n31-broker` (`N3B-F03`, 2026-11-01) with option (a) of open question 2: SmbusPIIX4 serves
+  `AuthenticAMD` only, and a bus whose module does not serve the CPU is never waited for (its device absent with
+  the reason; BC-2653). A module load failure stays fatal; a per-module failure is for the CP.2 gate
 - Location: `crates/perfy-broker/src/broker/pins.rs:141-147` (`Module::LpcIo | Module::SmbusPiix4 => true`);
   `pawnio_helper.rs:1384-1431` (`load`: `if let Some(f) = failure { ...; return Err(f) }` at 1426);
   `pawnio_helper.rs:763-801` (the `Bus::Pci` cycle).
@@ -135,7 +143,10 @@ code. Measurements (evidence in §6):
 
 ### N3B-F04 0x198 is read on every Intel model without a CPUID gate, and per-MSR failure assumes PawnIO traps #GP (Low)
 
-- Status: open, before CP.2 (unreachable while IntelMSR has no pin)
+- Status: partly fixed on `wt/n31-broker` (`N3B-F04`, 2026-11-01): 0x198 is read on listed models only, so an
+  unlisted model reads 0x19C and 0x1B1 behind their CPUID bits, and none without them (the lane is then absent;
+  BC-2652). The #GP part stays open before CP.2: the module's and the driver's handling of a faulting `RDMSR` is
+  read at the gate, item CP2G-05 of gate-checklists.md §13 (unreachable while IntelMSR has no pin)
 - Location: `crates/perfy-broker/src/broker/intel_msr.rs:118-131` (`msrs_for`: `IntelMsr::PerfStatus => true`);
   cpu-support.md §4.2 ("a general-protection fault on an MSR the model lacks makes that MSR Unavailable").
 - Finding: the "failure per MSR" design relies on PawnIO turning a #GP raised by `RDMSR` in its kernel executor into
@@ -183,7 +194,10 @@ code. Measurements (evidence in §6):
 
 ### N3B-F07 The processor check takes the group from the thread's affinity, not from `GetCurrentProcessorNumberEx` (Info)
 
-- Status: open, before CP.2 (deviation from cpu-support.md §4.2, recorded in the run notes)
+- Status: fixed 2026-11-01 (CP2-07): `current_processor` reads the group and the number from one
+  `GetCurrentProcessorNumberEx` call (feature `Win32_System_Kernel`, dependencies.md §2.3); the deviation from
+  cpu-support.md §4.2 is closed. Open before CP.2: the restore with more than 64 logical processors, item CP2G-12 of
+  gate-checklists.md §13 (N4-BRK-04); the restore to the thread's previous affinity is otherwise unchanged (N3B-F02).
 - Location: `crates/perfy-win/src/affinity.rs:130-138`; `intel_msr.rs:53-80`.
 - Finding: `current_processor` combines the group of `GetThreadGroupAffinity` with `GetCurrentProcessorNumber`.
   After a pin, the group part only repeats the group that was pinned. The number part is an independent reading.
@@ -196,7 +210,8 @@ code. Measurements (evidence in §6):
 
 ### N3B-F08 Groups 7-9 without a `PROTO_VERSION` bump are covered by the build-id rule (Info)
 
-- Status: open (documentation; not in the follow-up brief)
+- Status: fixed on `wt/n31-broker` (`N3B-F10`, 2026-11-01): ipc.md §8 states that new `BoardGroup` codes follow the
+  §2.3 exception (an identical `build_id`)
 - Location: `crates/perfy-broker/src/broker/server.rs:262`; `crates/perfy-wire/src/broker.rs:419-421`; ipc.md §2.3
   and the broker channel paragraph of §9.
 - Finding: a package build's `BUILD_ID` holds the commit, and the broker admits only an identical `build_id`. During
@@ -220,7 +235,8 @@ code. Measurements (evidence in §6):
 
 ### N3B-F10 IntelMSR module semantics are unverified: CP.2 preconditions (Info)
 
-- Status: open, before CP.2 (gate items; T5)
+- Status: open, before CP.2 (gate items; T5). The six properties are items CP2G-01 to CP2G-06 of the CP.2
+  checklist (gate-checklists.md §13, written on `wt/n31-broker`, 2026-11-01)
 - Location: pawnio_calls.rs:23-31 (module table), cpu-support.md §4.2.
 - Finding: the design depends on six properties of the module and driver that no one has checked:
   1. `ioctl_read_msr` takes exactly one input (the address) and returns one value.

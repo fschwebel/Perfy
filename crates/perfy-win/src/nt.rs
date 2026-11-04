@@ -486,6 +486,141 @@ pub fn processes() -> Result<Vec<ProcessEntry>> {
 }
 
 // ---------------------------------------------------------------------------------------------------
+// Class 5 layout self-check (PG-02 item 3): a diagnostic for builds outside LAYOUT_BUILDS
+
+/// `SYSTEM_THREAD_INFORMATION.ClientId.UniqueProcess` (phnt: `CLIENT_ID` at 0x28, `UniqueThread` at 0x30).
+const THREAD_UNIQUE_PROCESS: usize = 0x28;
+
+/// One check of [`check_layout`], in the order they run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutItem {
+    /// Every entry parses with the rules the sampling path applies (bounds, forward links that clear the entry's
+    /// threads, names inside the buffer) and the chain ends.
+    Chain,
+    /// The first entry is the idle process: PID 0 with an empty name.
+    IdleFirst,
+    /// PID 4 is listed and named `System`.
+    SystemNamed,
+    /// The calling process is listed by its PID with its image name.
+    OwnProcess,
+    /// Each of the calling process's threads names it as its process (`ClientId.UniqueProcess`).
+    ThreadsOwned,
+    /// The calling thread is listed among the calling process's threads.
+    OwnThread,
+}
+
+impl LayoutItem {
+    /// The checks in the order they run.
+    pub const ALL: [LayoutItem; 6] = [
+        LayoutItem::Chain,
+        LayoutItem::IdleFirst,
+        LayoutItem::SystemNamed,
+        LayoutItem::OwnProcess,
+        LayoutItem::ThreadsOwned,
+        LayoutItem::OwnThread,
+    ];
+
+    /// A stable name for facts and reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            LayoutItem::Chain => "chain",
+            LayoutItem::IdleFirst => "idle-first",
+            LayoutItem::SystemNamed => "system-named",
+            LayoutItem::OwnProcess => "own-process",
+            LayoutItem::ThreadsOwned => "threads-owned",
+            LayoutItem::OwnThread => "own-thread",
+        }
+    }
+}
+
+/// What [`check_layout`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutCheck {
+    /// Every check held; `processes` entries were read.
+    Passed { processes: usize },
+    /// The first check that failed (the later ones were not run).
+    Failed(LayoutItem),
+}
+
+/// The pure self-check of a class-5 (`SystemProcessInformation`) buffer whose first byte is at `base`, taken by
+/// the process `own_pid` on its thread `own_tid` (image name `own_image`, compared without ASCII case): whether the
+/// hand-written layout reads it as Windows wrote it, by facts every Windows build holds ([`LayoutItem`]). A
+/// diagnostic for a build outside [`LAYOUT_BUILDS`] (a tester's `perfy-probe`, PG-02): the service still refuses
+/// such a build (R5). Bounded by the buffer: never a panic, a loop or an allocation beyond one view per entry, on
+/// any bytes.
+pub fn check_layout(
+    bytes: &[u8],
+    base: usize,
+    own_pid: u64,
+    own_tid: u64,
+    own_image: &str,
+) -> LayoutCheck {
+    let mut views = Vec::new();
+    for view in ProcessSnapshot::new(bytes, base).iter() {
+        match view {
+            Ok(v) => views.push(v),
+            Err(_) => return LayoutCheck::Failed(LayoutItem::Chain),
+        }
+    }
+    let Some(first) = views.first() else {
+        return LayoutCheck::Failed(LayoutItem::Chain);
+    };
+    if first.info.pid != 0 || first.name_units().next().is_some() {
+        return LayoutCheck::Failed(LayoutItem::IdleFirst);
+    }
+    if !views
+        .iter()
+        .any(|v| v.info.pid == 4 && v.image_name_is("System"))
+    {
+        return LayoutCheck::Failed(LayoutItem::SystemNamed);
+    }
+    let own = views
+        .iter()
+        .find(|v| v.info.pid == own_pid && v.image_name().eq_ignore_ascii_case(own_image));
+    let Some(own) = own else {
+        return LayoutCheck::Failed(LayoutItem::OwnProcess);
+    };
+    let entries = own.threads.as_chunks::<THREAD_ENTRY_SIZE>().0;
+    let owned = !entries.is_empty()
+        && entries
+            .iter()
+            .all(|t| u64_at(t, THREAD_UNIQUE_PROCESS) == Some(own_pid));
+    if !owned {
+        return LayoutCheck::Failed(LayoutItem::ThreadsOwned);
+    }
+    if !own.threads().any(|t| t.thread_id == own_tid) {
+        return LayoutCheck::Failed(LayoutItem::OwnThread);
+    }
+    LayoutCheck::Passed {
+        processes: views.len(),
+    }
+}
+
+/// [`check_layout`] on a class-5 snapshot taken now, by the calling process on the calling thread with its own image
+/// name: the diagnostic that a tester's `perfy-probe` runs on any build (PG-02; the service still refuses a build
+/// outside [`LAYOUT_BUILDS`], R5). Read-only. `Err` when the snapshot cannot be taken or the process's image name
+/// cannot be read.
+pub fn check_own_layout() -> Result<LayoutCheck> {
+    let buf = query_raw(SystemProcessInformation, PROCESS_BUFFER_INITIAL)?;
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let image = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+        .ok_or(Error::Unsupported {
+            api: "GetModuleFileNameW",
+            what: "the process's own image name",
+        })?;
+    Ok(check_layout(
+        buf.bytes(),
+        buf.base(),
+        u64::from(std::process::id()),
+        u64::from(tid),
+        &image,
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------------
 // Class 80: SystemMemoryListInformation
 
 /// `SYSTEM_MEMORY_LIST_INFORMATION` size on x64 (phnt: 5 + 8 + 8 + 1 `ULONG_PTR`; measured 176 bytes).
@@ -644,18 +779,40 @@ mod tests {
         eprintln!("code integrity options: 0x{options:08X}");
     }
 
-    /// Builds a class-5 buffer: one process entry per (name, thread count), chained, with the name
-    /// strings placed after the entries; `base` is the pretend address of byte 0.
-    fn class5(procs: &[(&str, u64, u32)], base: usize) -> Vec<u8> {
+    /// Where a synthetic class-5 buffer puts the fields that [`check_layout`] depends on: the thread entry size, the
+    /// `ImageName` `UNICODE_STRING` (its length, then its buffer pointer 8 bytes later) and the thread's `ClientId`
+    /// (`UniqueProcess`, then `UniqueThread` 8 bytes later).
+    #[derive(Clone, Copy)]
+    struct Layout {
+        thread_size: usize,
+        name_at: usize,
+        client_at: usize,
+    }
+
+    impl Layout {
+        /// The layout of phnt that `LAYOUT_BUILDS` checked.
+        const CHECKED: Layout = Layout {
+            thread_size: THREAD_ENTRY_SIZE,
+            name_at: 0x38,
+            client_at: 0x28,
+        };
+    }
+
+    /// Builds a class-5 buffer: one process entry per (name, PID, thread count), chained, with the name strings
+    /// placed after the entries; `base` is the pretend address of byte 0. Thread `t` of a process has the ID
+    /// `100 + t` and names the process in its `ClientId`.
+    fn class5_with(procs: &[(&str, u64, u32)], base: usize, layout: Layout) -> Vec<u8> {
         let mut entries: Vec<Vec<u8>> = Vec::new();
         for (_, pid, threads) in procs {
-            let mut e = vec![0u8; PROCESS_ENTRY_SIZE + *threads as usize * THREAD_ENTRY_SIZE];
+            let mut e = vec![0u8; PROCESS_ENTRY_SIZE + *threads as usize * layout.thread_size];
             e[0x04..0x08].copy_from_slice(&threads.to_le_bytes());
             e[0x50..0x58].copy_from_slice(&pid.to_le_bytes());
             e[0x90..0x98].copy_from_slice(&(4096 * pid).to_le_bytes());
             for t in 0..*threads as usize {
-                let at = PROCESS_ENTRY_SIZE + t * THREAD_ENTRY_SIZE;
-                e[at + 0x30..at + 0x38].copy_from_slice(&(100 + t as u64).to_le_bytes());
+                let at = PROCESS_ENTRY_SIZE + t * layout.thread_size;
+                let client = at + layout.client_at;
+                e[client..client + 8].copy_from_slice(&pid.to_le_bytes());
+                e[client + 8..client + 16].copy_from_slice(&(100 + t as u64).to_le_bytes());
                 e[at + 0x44..at + 0x48].copy_from_slice(&(t as u32 % 3 + 1).to_le_bytes());
             }
             entries.push(e);
@@ -668,13 +825,15 @@ mod tests {
             let next = if i + 1 == n { 0 } else { e.len() as u32 };
             e[0..4].copy_from_slice(&next.to_le_bytes());
             let bytes = (name.encode_utf16().count() * 2) as u16;
-            e[0x38..0x3A].copy_from_slice(&bytes.to_le_bytes());
+            let at = layout.name_at;
+            e[at..at + 2].copy_from_slice(&bytes.to_le_bytes());
+            e[at + 2..at + 4].copy_from_slice(&bytes.to_le_bytes());
             let ptr = if name.is_empty() {
                 0
             } else {
                 (base + name_off) as u64
             };
-            e[0x40..0x48].copy_from_slice(&ptr.to_le_bytes());
+            e[at + 8..at + 16].copy_from_slice(&ptr.to_le_bytes());
             name_off += bytes as usize;
             out.extend(e);
         }
@@ -684,6 +843,210 @@ mod tests {
             }
         }
         out
+    }
+
+    /// [`class5_with`] in the checked layout.
+    fn class5(procs: &[(&str, u64, u32)], base: usize) -> Vec<u8> {
+        class5_with(procs, base, Layout::CHECKED)
+    }
+
+    /// The base address of the synthetic snapshots of the layout check.
+    const CHECK_BASE: usize = 0x10_0000;
+    /// The processes of a synthetic snapshot: the idle process, System, the calling process (PID 1234, image
+    /// `perfy-probe.exe`, threads 100 and 101) and another one.
+    const CHECKED_PROCESSES: [(&str, u64, u32); 4] = [
+        ("", 0, 1),
+        ("System", 4, 2),
+        ("perfy-probe.exe", 1234, 2),
+        ("x.exe", 99, 1),
+    ];
+
+    /// [`check_layout`] of `procs` built in `layout`, taken by PID 1234 on thread 101.
+    fn layout_check(procs: &[(&str, u64, u32)], layout: Layout) -> LayoutCheck {
+        let b = class5_with(procs, CHECK_BASE, layout);
+        check_layout(&b, CHECK_BASE, 1234, 101, "perfy-probe.exe")
+    }
+
+    /// PG-02: the self-check passes on the synthetic snapshot of the checked layout, the image name compared without
+    /// ASCII case.
+    #[test]
+    fn the_layout_check_passes_on_the_checked_layout() {
+        assert_eq!(
+            layout_check(&CHECKED_PROCESSES, Layout::CHECKED),
+            LayoutCheck::Passed { processes: 4 }
+        );
+        let b = class5(&CHECKED_PROCESSES, CHECK_BASE);
+        assert_eq!(
+            check_layout(&b, CHECK_BASE, 1234, 100, "PERFY-PROBE.EXE"),
+            LayoutCheck::Passed { processes: 4 }
+        );
+        assert_eq!(
+            LayoutItem::ALL.map(LayoutItem::name),
+            [
+                "chain",
+                "idle-first",
+                "system-named",
+                "own-process",
+                "threads-owned",
+                "own-thread"
+            ]
+        );
+    }
+
+    /// PG-02: the three broken layouts fail, each naming the check that saw it: thread entries of 0x48 bytes (the
+    /// links no longer clear threads read 0x50 bytes apart), `ImageName` moved to 0x40 (the pointer read at 0x40 is
+    /// the name's lengths) and `ClientId` 8 bytes later (`UniqueProcess` read at 0x28 is zero).
+    #[test]
+    fn the_layout_check_names_the_check_a_broken_layout_fails() {
+        let checked = Layout::CHECKED;
+        for (layout, item) in [
+            (
+                Layout {
+                    thread_size: 0x48,
+                    ..checked
+                },
+                LayoutItem::Chain,
+            ),
+            (
+                Layout {
+                    name_at: 0x40,
+                    ..checked
+                },
+                LayoutItem::Chain,
+            ),
+            (
+                Layout {
+                    client_at: 0x30,
+                    ..checked
+                },
+                LayoutItem::ThreadsOwned,
+            ),
+        ] {
+            assert_eq!(
+                layout_check(&CHECKED_PROCESSES, layout),
+                LayoutCheck::Failed(item),
+                "{}",
+                item.name()
+            );
+        }
+    }
+
+    /// PG-02: each fact the self-check relies on fails its own check when it does not hold.
+    #[test]
+    fn the_layout_check_names_each_fact_that_does_not_hold() {
+        let checked = Layout::CHECKED;
+        let mut no_idle = CHECKED_PROCESSES;
+        no_idle[0] = ("", 8, 1);
+        let mut named_idle = CHECKED_PROCESSES;
+        named_idle[0] = ("Idle", 0, 1);
+        let mut no_system = CHECKED_PROCESSES;
+        no_system[1] = ("Sys", 4, 2);
+        let mut threadless = CHECKED_PROCESSES;
+        threadless[2] = ("perfy-probe.exe", 1234, 0);
+        for (procs, item) in [
+            (no_idle, LayoutItem::IdleFirst),
+            (named_idle, LayoutItem::IdleFirst),
+            (no_system, LayoutItem::SystemNamed),
+            (threadless, LayoutItem::ThreadsOwned),
+        ] {
+            assert_eq!(layout_check(&procs, checked), LayoutCheck::Failed(item));
+        }
+        let b = class5(&CHECKED_PROCESSES, CHECK_BASE);
+        for (pid, tid, image, item) in [
+            (5678, 101, "perfy-probe.exe", LayoutItem::OwnProcess),
+            (1234, 101, "other.exe", LayoutItem::OwnProcess),
+            (1234, 999, "perfy-probe.exe", LayoutItem::OwnThread),
+            (99, 101, "x.exe", LayoutItem::OwnThread),
+        ] {
+            assert_eq!(
+                check_layout(&b, CHECK_BASE, pid, tid, image),
+                LayoutCheck::Failed(item),
+                "{pid} {tid} {image}"
+            );
+        }
+        assert_eq!(
+            check_layout(&[], CHECK_BASE, 1234, 101, "perfy-probe.exe"),
+            LayoutCheck::Failed(LayoutItem::Chain)
+        );
+        assert_eq!(
+            check_layout(&b[..b.len() - 2], CHECK_BASE, 1234, 101, "perfy-probe.exe"),
+            LayoutCheck::Failed(LayoutItem::Chain)
+        );
+    }
+
+    /// The self-check of arbitrary bytes and of damaged snapshots: no panic, and a pass counts no more entries than
+    /// the bytes can hold.
+    fn layout_check_properties(rng: &mut perfy_testkit::Rng) -> std::result::Result<(), String> {
+        let mut b = if rng.chance(0.5) {
+            let len = rng.below(2048) as usize;
+            rng.bytes(len)
+        } else {
+            class5(&CHECKED_PROCESSES, CHECK_BASE)
+        };
+        if !b.is_empty() && rng.chance(0.9) {
+            let at = rng.below(b.len() as u64) as usize;
+            let end = (at + rng.below(64) as usize).min(b.len());
+            for x in &mut b[at..end] {
+                *x = rng.below(256) as u8;
+            }
+        }
+        let pid = if rng.chance(0.5) {
+            1234
+        } else {
+            rng.next_u64()
+        };
+        match check_layout(&b, CHECK_BASE, pid, rng.below(200), "perfy-probe.exe") {
+            LayoutCheck::Passed { processes } if processes > b.len() / PROCESS_ENTRY_SIZE + 1 => {
+                Err(format!("{processes} entries from {} bytes", b.len()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[test]
+    fn the_layout_check_survives_arbitrary_bytes() {
+        check("nt-layout-check-arbitrary", 3000, |rng, _| {
+            layout_check_properties(rng)
+        });
+    }
+
+    /// PG-02: the self-check's arbitrary-input campaign (10^6 cases, conventions.md §2.4).
+    #[test]
+    fn slow_layout_check_campaign() {
+        check("nt-layout-check-campaign", 1_000_000, |rng, _| {
+            layout_check_properties(rng)
+        });
+    }
+
+    /// PG-02 on this PC: a class-5 snapshot taken here passes the self-check (this process by its PID and image
+    /// name, the calling thread by its ID), whatever the build; on a build of `LAYOUT_BUILDS` this is the layout the
+    /// service reads.
+    #[test]
+    fn os_the_layout_check_passes_on_this_build() {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        let buf = query_raw(SystemProcessInformation, PROCESS_BUFFER_INITIAL).unwrap();
+        // SAFETY: GetCurrentThreadId has no preconditions.
+        let tid = unsafe { GetCurrentThreadId() };
+        let exe = std::env::current_exe().unwrap();
+        let image = exe.file_name().unwrap().to_str().unwrap().to_owned();
+        let check = check_layout(
+            buf.bytes(),
+            buf.base(),
+            u64::from(std::process::id()),
+            u64::from(tid),
+            &image,
+        );
+        assert!(
+            matches!(check, LayoutCheck::Passed { processes } if processes > 10),
+            "{check:?} (build {})",
+            os_version().unwrap().build
+        );
+        // The probe's form, which takes the snapshot, the thread and the image name itself.
+        let own = check_own_layout();
+        assert!(
+            matches!(own, Ok(LayoutCheck::Passed { processes }) if processes > 10),
+            "{own:?}"
+        );
     }
 
     #[test]

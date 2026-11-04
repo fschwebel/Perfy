@@ -7,7 +7,9 @@
 //! restart.
 //!
 //! IDLE seconds compute no label; for smoothing and episodes they count as raw S = 0 for every resource
-//! (an IDLE second is measured low load, not missing data).
+//! (an IDLE second is measured low load, not missing data). A second the idle gate cannot judge (no CPU busy time
+//! and no process section, and no other input that makes it ACTIVE) gets no label at all: the classifier leaves
+//! its state as it was, so the next second sees a gap ([`TickLabel::is_labelled`], LV-03, BC-2820).
 
 use crate::inventory::{ClassifierConfig, Inventory};
 use crate::label::{
@@ -28,6 +30,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 /// Smoothing window: S̃ = median of the last 5 raw S (§8 c).
 pub const SMOOTHING_WINDOW: usize = 5;
+/// Unjudged seconds in a row that are missing scores rather than a gap (LV-SR-03): the smoothing window, so a
+/// stall never outlasts the median it leaves untouched.
+pub const SHORT_STALL_SECONDS: u32 = SMOOTHING_WINDOW as u32;
 /// OFF → ON when S̃ ≥ .6 for 3 consecutive samples; ON → OFF when S̃ < .4 for 5 (§8 c).
 pub const ON_SAMPLES: u32 = 3;
 pub const OFF_THRESHOLD: f64 = 0.4;
@@ -106,6 +111,34 @@ pub struct TickLabel {
 }
 
 impl TickLabel {
+    /// The result for a second the idle gate cannot judge (LV-03, BC-2820): IDLE with confidence 0 and nothing
+    /// else. No judged second has that pair (an IDLE second's confidence is the share of the gate's inputs it
+    /// has, and a judged second has CPU busy time or a process section), so [`TickLabel::is_labelled`] tells it
+    /// apart and [`crate::record::values`] stores nothing for it: the second is unlabelled, as a dropped one.
+    pub fn unlabelled(t: Timestamp) -> TickLabel {
+        TickLabel {
+            t,
+            state: State::Idle,
+            dominant: None,
+            on: Vec::new(),
+            smoothed: Vec::new(),
+            tags: Tags::EMPTY,
+            confidence: 0.0,
+            reason: None,
+            workload: None,
+            headroom: None,
+            marks: Vec::new(),
+            top: Vec::new(),
+            reference_mhz: None,
+        }
+    }
+
+    /// Whether the second has a label: `false` for [`TickLabel::unlabelled`] (analytics.md §1 and §8 a: a missing
+    /// signal never counts as zero load, so a second without the gate's CPU inputs is not IDLE).
+    pub fn is_labelled(&self) -> bool {
+        !(self.state == State::Idle && self.confidence <= 0.0)
+    }
+
     pub fn smoothed_of(&self, r: ResourceId) -> Option<f64> {
         self.smoothed
             .iter()
@@ -315,6 +348,8 @@ pub struct Classifier {
     finished: Vec<Episode>,
     transients: u32,
     last_t: Option<Timestamp>,
+    /// Unjudged seconds in a row taken as missing scores without a gap reset ([`SHORT_STALL_SECONDS`], LV-SR-03).
+    stall_run: u32,
 }
 
 impl Classifier {
@@ -338,6 +373,7 @@ impl Classifier {
             finished: Vec::new(),
             transients: 0,
             last_t: None,
+            stall_run: 0,
         }
     }
 
@@ -384,6 +420,32 @@ impl Classifier {
         self.step_detailed(input).0
     }
 
+    /// LV-SR-03: a short stall (an unjudged second right after a classified or stalled one, at most
+    /// [`SHORT_STALL_SECONDS`] in a row) is a second whose scores are all missing, not a gap: each resource's
+    /// smoothing window gets no value (the median ignores it) and its hysteresis is kept, so a build stays LIMITED
+    /// across a stall of a few seconds. A longer stall leaves the clock at its last short-stall second, and the next
+    /// judged second resets the classifier as after a gap.
+    fn note_stall(&mut self, t: Timestamp) {
+        let next = self
+            .last_t
+            .is_some_and(|last| t.micros_since(last) == SECOND_US);
+        if !next || self.stall_run >= SHORT_STALL_SECONDS {
+            return;
+        }
+        self.stall_run = self.stall_run.saturating_add(1);
+        for (r, tr) in self.tracks.iter_mut() {
+            if r.kind == ResourceKind::MemBw {
+                tr.raw.push_back(None);
+                while tr.raw.len() > SMOOTHING_WINDOW {
+                    tr.raw.pop_front();
+                }
+            } else {
+                tr.push(None);
+            }
+        }
+        self.last_t = Some(t);
+    }
+
     fn handle_gap(&mut self, t: Timestamp) {
         let gap = self
             .last_t
@@ -406,10 +468,24 @@ impl Classifier {
     }
 
     pub(crate) fn step_detailed(&mut self, input: &SecondInput) -> (TickLabel, Detail) {
+        // LV-03 (BC-2820): without CPU busy time and a process section (and, off the IDLE grid, any other gate
+        // input) the gate cannot tell an idle PC from a collection stall; unless another input makes the second
+        // ACTIVE it gets no label and changes no state.
+        if !judged(input) {
+            let (active, gate) = gate_of(input, &self.inv, &self.cfg);
+            if !active {
+                self.note_stall(input.t);
+                return unlabelled_second(input, gate);
+            }
+        }
+        self.stall_run = 0;
         self.handle_gap(input.t);
         self.flush_pending(input.t);
         let inv = self.inv.clone();
         let no_vram: Vec<VramEvidence> = Vec::new();
+        // PG-06: the card the second's frames are drawn on, and the one the model is on, once per second.
+        let render_gpu = inv.render_gpu(input);
+        let model_gpu = self.ai.model_gpu(&inv);
         let base_ctx = ScoreContext {
             inv: &inv,
             wan_bps: self.cfg.wan_bps,
@@ -417,6 +493,8 @@ impl Classifier {
             frames: None,
             frames_applicable: false,
             vram: &no_vram,
+            render_gpu,
+            model_gpu,
         };
 
         // a) Idle gate.
@@ -443,6 +521,8 @@ impl Classifier {
             frames,
             frames_applicable: decision.workload == Workload::Game,
             vram: &vram_ev,
+            render_gpu,
+            model_gpu,
         };
 
         // Raw scores.
@@ -459,7 +539,7 @@ impl Classifier {
         }
         let mut quantised_override = None;
         if capped.limited_gpu
-            && let Some(d) = inv.dgpu()
+            && let Some(d) = render_gpu
         {
             quantised_override = Some(ResourceId::gpu(d));
         } else if capped.limited_cpu {
@@ -513,7 +593,7 @@ impl Classifier {
         // GPU reads as a saturated thread).
         let mut marks = self.causality(input, &on, &vram_ev);
         if let Some(v) = frame_verdict(frames, &capped) {
-            for r in frame_excluded(v, inv.dgpu()) {
+            for r in frame_excluded(v, render_gpu) {
                 if on.contains(&r) {
                     marks.push((r, Mark::Frames(v)));
                 }
@@ -673,6 +753,12 @@ impl Classifier {
             gpu_on: &gpu_on,
             net_on: &net_on,
         });
+        // RENDER (DEC-172): the routes the second passed, measured, as its tags.
+        if let crate::workload::WorkloadRule::Render(u) = &decision.rule {
+            tags.set(Tag::RenderCpu, u.routes.cpu);
+            tags.set(Tag::RenderGpu, u.routes.gpu);
+            tags.set(Tag::RenderHwenc, u.routes.encode);
+        }
         // AI inference (ai-inference.md §4): placement, phase, limiter and the AI tags.
         let ai = self.ai.evaluate(
             input,
@@ -966,7 +1052,7 @@ impl Classifier {
                 _ => 0.0,
             };
             if share(first.1, last.1) >= COMMIT_CAUSE_SHARE
-                && let Some(d) = self.inv.dgpu()
+                && let Some(d) = self.ai.model_gpu(&self.inv)
             {
                 marks.push((ResourceId::COMMIT, Mark::CausedBy(ResourceId::vram(d))));
             }
@@ -981,7 +1067,7 @@ impl Classifier {
             // caused by the dGPU's VRAM. The mark excludes MEM_BW only while that VRAM is ON (`Mark::excludes`).
             if self.mem_bw_rules.offload_now
                 && self.offload_secs >= score::MEM_BW_OFFLOAD_SECONDS
-                && let Some(d) = self.inv.dgpu()
+                && let Some(d) = self.ai.model_gpu(&self.inv)
             {
                 marks.push((ResourceId::MEM_BW, Mark::CausedBy(ResourceId::vram(d))));
             }
@@ -1155,6 +1241,55 @@ fn net_signals(input: &SecondInput, interface: usize) -> NetSignals {
 /// The idle gate's verdict for one second (§8 a), as the classifier computes it: the collector uses it as the
 /// keep hint of the second's process rows before the classifier runs. The gate has no state across seconds.
 pub fn is_active(input: &SecondInput, inventory: &Inventory, cfg: &ClassifierConfig) -> bool {
+    gate_of(input, inventory, cfg).0
+}
+
+/// The UTC grid on which the store keeps the process rows of an IDLE second (`perfy_store::procs::IDLE_GRID_US`;
+/// the collector checks that the two agree). Off this grid the classifier gets no process section for an IDLE
+/// second, live and in a replay alike (storage.md §5).
+pub const PROCESS_IDLE_GRID_US: i64 = 10_000_000;
+
+/// Whether the idle gate can judge the second (LV-03, BC-2820): it has CPU busy time or a process section, or its
+/// process section was thinned by the store's IDLE grid ([`SecondInput::processes_thinned`]). Off the grid the store
+/// keeps no process rows for an IDLE second, so the section is absent by design there (LV-SR-01: a PC without
+/// per-CPU busy time read as unlabelled for 9 of 10 idle seconds); a stall leaves it absent without the flag, and the
+/// other inputs never stand in for it (RND-SR-01: GPU, disk or memory readings that still arrive during a stall made
+/// it IDLE). A second the gate cannot judge is ACTIVE when another input holds a condition, and otherwise unlabelled,
+/// never IDLE.
+pub fn judged(input: &SecondInput) -> bool {
+    ratio(input.cpu.busy).is_some() || input.processes.is_some() || input.processes_thinned
+}
+/// Explain's note on a second the gate cannot judge ([`judged`]).
+pub const NO_LABEL_NOTE: &str = "no label: no CPU busy time and no process section (and none thinned away by the \
+                                 store), so the idle gate cannot tell an idle PC from missing data; the second is a \
+                                 gap";
+
+/// A second the gate cannot judge: no label, no state change (the next second sees a gap), and its Explain trace.
+fn unlabelled_second(input: &SecondInput, gate: Vec<(String, bool)>) -> (TickLabel, Detail) {
+    let detail = Detail {
+        gate,
+        active: false,
+        workload: None,
+        scores: Vec::new(),
+        tracks: Vec::new(),
+        capped: CappedTest::default(),
+        quantised_override: None,
+        dominant_note: vec![NO_LABEL_NOTE.into()],
+        confidence: None,
+        tag_notes: Vec::new(),
+        vr: false,
+        frames_usable: false,
+        ai: None,
+    };
+    (TickLabel::unlabelled(input.t), detail)
+}
+
+/// The idle gate (§8 a) without the classifier's state.
+fn gate_of(
+    input: &SecondInput,
+    inventory: &Inventory,
+    cfg: &ClassifierConfig,
+) -> (bool, Vec<(String, bool)>) {
     let no_vram: Vec<VramEvidence> = Vec::new();
     let ctx = ScoreContext {
         inv: inventory,
@@ -1163,9 +1298,11 @@ pub fn is_active(input: &SecondInput, inventory: &Inventory, cfg: &ClassifierCon
         frames: None,
         frames_applicable: false,
         vram: &no_vram,
+        render_gpu: inventory.render_gpu(input),
+        model_gpu: inventory.dgpu(),
     };
     let fg_top = score::top_thread(input, None);
-    idle_gate(input, &ctx, fg_top.as_ref()).0
+    idle_gate(input, &ctx, fg_top.as_ref())
 }
 
 /// The idle gate (§8 a): the second is ACTIVE if any condition holds. Thread time counts only for threads
@@ -1373,6 +1510,9 @@ pub fn resource_tags(tags: Tags, kind: ResourceKind) -> Tags {
             Tag::Prefill | Tag::Generate | Tag::WrongGpu => kind == ResourceKind::Gpu,
             Tag::VramTaken | Tag::KvGrowth => kind == ResourceKind::Vram,
             Tag::CpuSplit => matches!(kind, ResourceKind::MemBw | ResourceKind::CpuAll),
+            // RENDER (DEC-172): a CPU render describes the cores, a GPU render and a hardware encode the card.
+            Tag::RenderCpu => kind == ResourceKind::CpuAll,
+            Tag::RenderGpu | Tag::RenderHwenc => kind == ResourceKind::Gpu,
         };
         out.set(t, belongs);
     }

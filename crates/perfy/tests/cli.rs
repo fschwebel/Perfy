@@ -1,5 +1,7 @@
 //! Behaviour of the command-line entry point of `perfy`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::process::Command;
 
 fn run(args: &[&str]) -> std::process::Output {
@@ -23,6 +25,14 @@ fn version_prints_name_and_version() {
 fn unknown_command_exits_with_usage_error() {
     let out = run(&["no-such-command"]);
     assert_eq!(out.status.code(), Some(2));
+}
+
+/// HR-1: the hardware report is the current state, so a time is a usage error, refused before any connection.
+#[test]
+fn the_hardware_report_refuses_a_time() {
+    let out = run(&["report", "--hardware", "--at", "2026-10-04T12:00:00Z"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--at applies to the advice report"));
 }
 
 /// glutin loads the OpenGL library named by this variable; the window refuses to start instead

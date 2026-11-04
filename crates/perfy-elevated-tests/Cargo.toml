@@ -5,8 +5,26 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+# N4-BRK-01 (BC-1190): the library is the only target, so every test is in src/lib.rs, which the name check of
+# xtask reads (DEC-169; `elevnames::manifest_problems` checks these keys).
+autobins = false
+autotests = false
+autoexamples = false
+autobenches = false
+# N118-SR-03: no build script (its values would reach the tests through env!).
+build = false
 
 [dependencies]
 
-[lints]
-workspace = true
+# This crate ships nothing (elevated-tier tests): the workspace lints without the panic lints of shipped code, which
+# `[lints] workspace = true` cannot leave out (LINT-2). perfy-model tests/lint_guard.rs keeps these tables
+# in step with [workspace.lints] of the root Cargo.toml.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+dbg_macro = "deny"

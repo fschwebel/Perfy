@@ -1,0 +1,245 @@
+//! The RENDER telemetry rules (advisor.md §6.2, DEC-172): RENDER.cpu, RENDER.gpu and RENDER.vram, for rendering and
+//! encoding time. A child of `workload_rules`, as `workload_cpu` and `workload_gpu` are.
+//!
+//! The kind of render comes from measured use, not from the program's name: the tags `render_cpu`, `render_gpu` and
+//! `render_hwenc` of the RENDER seconds (analytics.md §4), counted in the label rollups, so the items read the stored
+//! labels whether the live classifier stored them or the relabel (DEC-153) recomputed them. The sessions' busiest
+//! programs only choose the wording of a step (a 3D renderer or a video export).
+
+use super::super::rules::{GpuVendor, gpu_vendor};
+use super::*;
+
+/// RENDER: a kind of render (`render_gpu`, `render_hwenc`) on less than this share of the rendering time counts as
+/// not used, so its step is offered [P].
+pub const RENDER_KIND_UNUSED: f64 = 0.05;
+
+/// 3D renderers that can also render on a graphics card (RENDER.cpu's GPU step), as session image names.
+const GPU_CAPABLE_RENDERERS: [&str; 14] = [
+    "3dsmax.exe",
+    "blender.exe",
+    "cinema 4d.exe",
+    "commandline.exe",
+    "houdini.exe",
+    "houdinicore.exe",
+    "houdinifx.exe",
+    "husk.exe",
+    "hython.exe",
+    "keyshot.exe",
+    "kick.exe",
+    "maya.exe",
+    "mayabatch.exe",
+    "vray.exe",
+];
+
+/// Encoders and editors that export video (RENDER.cpu's encoder step), as session image names.
+const VIDEO_EXPORTERS: [&str; 14] = [
+    "adobe media encoder.exe",
+    "adobe premiere pro.exe",
+    "aerender.exe",
+    "afterfx.exe",
+    "ffmpeg.exe",
+    "handbrake.exe",
+    "handbrake.worker.exe",
+    "handbrakecli.exe",
+    "melt.exe",
+    "qmelt.exe",
+    "resolve.exe",
+    "svtav1encapp.exe",
+    "x264.exe",
+    "x265.exe",
+];
+
+/// Whether one of `names` is among the sessions' busiest programs.
+fn among(top: &BTreeSet<String>, names: &[&str]) -> bool {
+    names.iter().any(|n| top.contains(*n))
+}
+
+/// The graphics card's video encoder by the primary GPU's vendor (PG-10's vendor naming).
+fn video_encoder_step(vendor: Option<GpuVendor>) -> &'static str {
+    match vendor {
+        Some(GpuVendor::Amd) => {
+            "Export with the graphics card's video encoder (AMF in the export settings) when its quality is enough \
+             for the use."
+        }
+        Some(GpuVendor::Nvidia) => {
+            "Export with the graphics card's video encoder (NVENC in the export settings) when its quality is \
+             enough for the use."
+        }
+        Some(GpuVendor::Intel) => {
+            "Export with the graphics card's video encoder (Quick Sync in the export settings) when its quality is \
+             enough for the use."
+        }
+        None => {
+            "Export with the graphics card's video encoder (AMF, NVENC or Quick Sync in the export settings) when \
+             its quality is enough for the use."
+        }
+    }
+}
+
+/// The shares of the rendering time by kind, as evidence.
+fn kinds_evidence(a: &Agg) -> Evidence {
+    ev(
+        "label.tags",
+        format!(
+            "CPU render {}, GPU render {}, hardware video encoder {} of rendering time",
+            words::pct(a.share(a.tag_seconds(Tag::RenderCpu))),
+            words::pct(a.share(a.tag_seconds(Tag::RenderGpu))),
+            words::pct(a.share(a.tag_seconds(Tag::RenderHwenc)))
+        ),
+    )
+}
+
+pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
+    let w = Workload::Render;
+    let conf = a.confidence();
+    let sessions = ctx.sessions(w);
+    let top: BTreeSet<String> = sessions
+        .iter()
+        .flat_map(|s| s.top.iter())
+        .map(|(i, _)| i.to_ascii_lowercase())
+        .collect();
+    let gpu_render = a.share(a.tag_seconds(Tag::RenderGpu));
+    let hw_encode = a.share(a.tag_seconds(Tag::RenderHwenc));
+    let has_gpu = !ctx.inv().indices("gpu").is_empty();
+
+    let cpu = a.share(a.dominant_seconds(kind(ResourceKind::CpuAll)));
+    if cpu >= BUILD_CPU_SHARE && a.tag_seconds(Tag::RenderCpu) > 0 {
+        let mut item = TelemetryItem::new(
+            RuleKey::RenderCpu,
+            Some(w),
+            cpu,
+            format!(
+                "All CPU cores were busy and limited rendering in {} of {}: the render or the export used the whole \
+                 processor.",
+                words::pct(cpu),
+                words::time_of(w, a.seconds, a.days.len())
+            ),
+        );
+        item.evidence.push(ev(
+            "label.role.cpu_all",
+            format!("all cores limited {} of rendering time", words::pct(cpu)),
+        ));
+        item.evidence.push(kinds_evidence(a));
+        if has_gpu && gpu_render < RENDER_KIND_UNUSED && among(&top, &GPU_CAPABLE_RENDERERS) {
+            item.actions.push(if top.contains("blender.exe") {
+                "Render on the graphics card if your renderer supports it: in Blender, choose the card in \
+                 Preferences, System, then GPU Compute as the device of the scene's render properties."
+                    .to_owned()
+            } else {
+                "Render on the graphics card if your renderer supports it.".to_owned()
+            });
+        }
+        if has_gpu && hw_encode < RENDER_KIND_UNUSED && among(&top, &VIDEO_EXPORTERS) {
+            item.actions
+                .push(video_encoder_step(gpu_vendor(ctx.inv())).to_owned());
+        }
+        cpu_line_up(ctx, &mut item);
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::CpuAll),
+            conf,
+            false,
+            met,
+        ));
+    }
+
+    let gpu = a.share(a.dominant_seconds(kind(ResourceKind::Gpu)));
+    if gpu >= GPU_SHARE && a.tag_seconds(Tag::RenderGpu) > 0 {
+        let mut item = TelemetryItem::new(
+            RuleKey::RenderGpu,
+            Some(w),
+            gpu,
+            format!(
+                "The graphics card limited rendering in {} of {}: the render ran on the card, so its speed is what \
+                 the card can do.",
+                words::pct(gpu),
+                words::time_of(w, a.seconds, a.days.len())
+            ),
+        );
+        item.evidence.push(ev(
+            "label.role.gpu",
+            format!("GPU limited {} of rendering time", words::pct(gpu)),
+        ));
+        item.evidence.push(kinds_evidence(a));
+        item.purchase = Some(Purchase {
+            text: "A faster graphics card: choose one that the renderer you use supports (some renderers run on \
+                   one vendor's cards only)."
+                .to_owned(),
+            cost: Cost::High,
+            status: PurchaseStatus::Advised,
+        });
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::Gpu),
+            conf,
+            false,
+            met,
+        ));
+    }
+
+    let vram_on = a.share(a.on_max(kind(ResourceKind::Vram)));
+    let spill = a.share(a.tag_seconds(Tag::Spill));
+    if vram_on >= VRAM_SHARE && spill >= SPILL_SHARE {
+        let mut item = TelemetryItem::new(
+            RuleKey::RenderVram,
+            Some(w),
+            vram_on,
+            format!(
+                "Graphics memory (VRAM) was full in {} of {}, and the scene's data spilled to system memory in {}: \
+                 the card then waits for the slower system memory.",
+                words::pct(vram_on),
+                words::time_of(w, a.seconds, a.days.len()),
+                words::pct(spill)
+            ),
+        );
+        item.evidence.push(ev(
+            "label.role.vram",
+            format!(
+                "graphics memory full {} of rendering time",
+                words::pct(vram_on)
+            ),
+        ));
+        item.evidence.push(ev(
+            "label.tags",
+            format!(
+                "spilled to system memory {} of rendering time",
+                words::pct(spill)
+            ),
+        ));
+        item.actions.push(
+            "Close the other programs that hold graphics memory before rendering (a browser with many tabs, a game, \
+             a local AI model)."
+                .to_owned(),
+        );
+        item.actions.push(
+            "Reduce the texture sizes, or set the renderer's texture memory limit if it has one."
+                .to_owned(),
+        );
+        let current = ctx.discrete_gpu().and_then(|(_, v)| v);
+        item.purchase = Some(Purchase {
+            text: match current {
+                Some(bytes) => format!(
+                    "A graphics card with more than {} of graphics memory that the renderer you use supports.",
+                    value::gib_text(bytes)
+                ),
+                None => {
+                    "A graphics card with more graphics memory that the renderer you use supports."
+                        .to_owned()
+                }
+            },
+            cost: Cost::High,
+            status: PurchaseStatus::AfterFreeFixes,
+        });
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), ResourceKind::Vram),
+            conf,
+            false,
+            met,
+        ));
+    }
+}
+
+#[cfg(test)]
+#[path = "workload_render_tests.rs"]
+mod tests;

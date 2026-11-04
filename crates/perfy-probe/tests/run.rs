@@ -1,5 +1,7 @@
 //! End-to-end runs of the `perfy-probe` executable (os tier: valid on any Windows 11 PC).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 #[path = "../src/json.rs"]
 #[allow(dead_code)]
 mod json;
@@ -85,6 +87,10 @@ fn baseline_run_writes_one_result_per_source_without_identifiers() {
         "smbios",
         "pci.link_properties",
         "power.effective_power_mode",
+        "power.system_status",
+        "power.battery_state",
+        "power.capabilities",
+        "battery.interfaces",
     ] {
         assert!(
             text.contains(&format!("\"source\": \"{source}\"")),
@@ -105,6 +111,43 @@ fn result_of<'a>(text: &'a str, source: &str) -> &'a str {
         .nth(1)
         .and_then(|t| t.split("\"source\"").next())
         .expect("result present")
+}
+
+/// LAP-07: the power-manager results read without privileges on any Windows 11 PC, and the battery list is
+/// reported with its count; no battery string (name, maker, serial number, unique ID) is read.
+#[test]
+fn the_power_and_battery_results_are_read_without_battery_strings() {
+    let dir = TestDir::new("probe-power");
+    let text = probe(&dir, &[]);
+    for source in [
+        "power.system_status",
+        "power.battery_state",
+        "power.capabilities",
+    ] {
+        let r = result_of(&text, source);
+        assert!(r.contains("\"ok\": true"), "{source}: {r}");
+    }
+    let r = result_of(&text, "battery.interfaces");
+    assert!(r.contains("\"count\": "), "{r}");
+    for key in ["\"name\"", "\"maker\"", "\"serial", "\"unique"] {
+        assert!(!r.contains(key), "{key} in {r}");
+    }
+}
+
+/// This desktop has no battery and no UPS, sleeps in S3 and has no Modern Standby (laptop.md section 3).
+#[test]
+fn hw_this_desktop_reports_no_battery_in_the_probe() {
+    let dir = TestDir::new("probe-power-hw");
+    let text = probe(&dir, &[]);
+    let r = result_of(&text, "battery.interfaces");
+    assert!(r.contains("\"count\": 0"), "{r}");
+    let r = result_of(&text, "power.battery_state");
+    assert!(r.contains("\"present\": false"), "{r}");
+    let r = result_of(&text, "power.capabilities");
+    assert!(r.contains("\"modern_standby\": false"), "{r}");
+    assert!(r.contains("\"s3\": true"), "{r}");
+    let r = result_of(&text, "power.system_status");
+    assert!(r.contains("\"no_system_battery\": true"), "{r}");
 }
 
 /// Regression (SG1-F15, BC-28): a privileged run (here `--drop-privileges`, as in the SYSTEM task)

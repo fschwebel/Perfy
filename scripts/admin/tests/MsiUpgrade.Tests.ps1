@@ -349,7 +349,120 @@ try {
     $s = @{}
     foreach ($step in $result.steps) { $s[$step.name] = $step }
     Assert-That ($s.ContainsKey('helper-mitigations-PawnioHelper') -and -not $s['helper-mitigations-PawnioHelper'].ok) ('a PawnIO helper of a configured PawnIO that never appears fails: ' + ($result.steps | ConvertTo-Json -Compress -Depth 3))
+
     $byName = { param($r) $o = [ordered]@{}; foreach ($s in $r.steps) { $o[$s.name] = $s }; $o }
+
+    # --- UPGRADE-PRIOR-OFF (BC-2861): why a helper is expected, and no PawnIO process expected while PawnioDisabled holds
+    $expectWhy = Get-PerfyHelperExpectation -Rmsdk $rm -Pawnio $notStarted -PawnioConfigured -PawnioDriver $pawnioUp
+    Assert-That (([string]$expectWhy['PawnioHelper']).Contains('PawnioDir is set and the PawnIO driver runs')) ('the driver rule names itself: ' + ($expectWhy | ConvertTo-Json -Compress))
+    Assert-That (([string]$expectWhy['Helper']).Contains('broker events show a verified rmsdk helper start')) ('the event rule names the events: ' + ($expectWhy | ConvertTo-Json -Compress))
+    Assert-That (((Get-PerfyExpectedHelperRole -Rmsdk $rm -Pawnio $notStarted -PawnioConfigured -PawnioDriver $pawnioUp -PawnioDisabled) -join ',') -ceq 'Helper') 'PawnioDisabled after the upgrade expects no PawnIO helper from the driver rule'
+    Assert-That (((Get-PerfyExpectedHelperRole -Rmsdk $rm -Pawnio $pw -PawnioConfigured -PawnioDriver $pawnioUp -PawnioDisabled) -join ',') -ceq 'Helper,PawnioHelper') 'a verified PawnIO start in the events is still judged under PawnioDisabled'
+    # The 2026-11-03 run: PawnioDisabled set before the upgrade, the only pawnio event since the broker start is its
+    # Disabled state, the PawnIO driver runs. The PawnIO role was expected by the driver rule, not by an event.
+    $disabledEvent = [ordered]@{ id = 1; level = 'Information'; timeUtc = '2026-11-03T07:44:33Z'; text = 'pawnio: Disabled (UnexpectedSideEffect): UnexpectedSideEffect: 1 side effect(s): service X changed type' }
+    $admittedEvent = [ordered]@{ id = 2; level = 'Information'; timeUtc = '2026-11-03T07:44:33Z'; text = 'broker: client admitted (protocol 2, build 0.1.798+bcd5293)' }
+    $pawnioRun = Get-PerfyRmsdkEvidence -Events @($disabledEvent, $admittedEvent) -Source pawnio
+    Assert-That ((-not $pawnioRun.running) -and $pawnioRun.state.StartsWith('pawnio: Disabled')) ('the run''s pawnio evidence is Disabled, never Running: ' + ($pawnioRun | ConvertTo-Json -Compress))
+    $runWhy = Get-PerfyHelperExpectation -Rmsdk $rm -Pawnio $pawnioRun -PawnioConfigured -PawnioDriver $pawnioUp
+    Assert-That (([string]$runWhy['PawnioHelper']).Contains('R25b-F01')) ('the run''s PawnIO role came from the driver rule: ' + ($runWhy | ConvertTo-Json -Compress))
+    $result = Initialize-PerfyResult -Name 'helpers'
+    Invoke-PerfyHelperMitigationCheck -Result $result -BrokerId 4000 -ExpectedRoles ([string[]]@($runWhy.Keys)) -Reason $runWhy -Seconds 1 -List { param($Id) $null = $Id; @([pscustomobject]@{ id = 501; role = 'Helper' }) } -Mitigation $judge -PollMilliseconds 10
+    $s = & $byName $result
+    $detail = if ($s.Contains('helper-mitigations-PawnioHelper')) { [string]$s['helper-mitigations-PawnioHelper'].detail } else { '' }
+    Assert-That ($detail.Contains('expected because PawnioDir is set') -and -not $detail.Contains('broker events show')) ('a role from the driver rule says so, not that the events show it Running: ' + $detail)
+    $result = Initialize-PerfyResult -Name 'helpers'
+    Invoke-PerfyHelperMitigationCheck -Result $result -BrokerId 4000 -ExpectedRoles @('Helper') -Seconds 1 -List { param($Id) $null = $Id; @() } -Mitigation $judge -PollMilliseconds 10
+    $s = & $byName $result
+    Assert-That (([string]$s['helper-mitigations-Helper'].detail).Contains('expected because the broker events show this helper Running')) ('without a reason the events are named: ' + ($s | ConvertTo-Json -Compress -Depth 3))
+    $runOff = Get-PerfyHelperExpectation -Rmsdk $rm -Pawnio $pawnioRun -PawnioConfigured -PawnioDriver $pawnioUp -PawnioDisabled
+    $result = Initialize-PerfyResult -Name 'helpers'
+    Invoke-PerfyHelperMitigationCheck -Result $result -BrokerId 4000 -ExpectedRoles ([string[]]@($runOff.Keys)) -Reason $runOff -Seconds 1 -List { param($Id) $null = $Id; @([pscustomobject]@{ id = 501; role = 'Helper' }) } -Mitigation $judge -PollMilliseconds 10
+    $s = & $byName $result
+    Assert-That ((-not $s.Contains('helper-mitigations-PawnioHelper')) -and $s['helper-mitigations-501'].ok) ('the run with PawnioDisabled kept expects no PawnIO process: ' + ($s | ConvertTo-Json -Compress -Depth 3))
+
+    # --- UPGRADE-PRIOR-OFF (BC-2860): a mark set before the step is a prior state with its own step -----------------
+    $markText = 'UnexpectedSideEffect: 1 side effect(s): service X changed type'
+    $result = Initialize-PerfyResult -Name 'prior'
+    $priorNames = @(Add-PerfyPriorMarkStep -Result $result -Marks ([ordered]@{ PawnioDisabled = $markText; Unrelated = 'x' }))
+    $s = & $byName $result
+    Assert-That ((($priorNames -join ',') -ceq 'PawnioDisabled') -and ($result.steps.Count -eq 1) -and $s['prior-PawnioDisabled'].ok) ('one passed step per known mark: ' + ($result.steps | ConvertTo-Json -Compress))
+    Assert-That (([string]$s['prior-PawnioDisabled'].detail).Contains('pawnio-reenable') -and ([string]$s['prior-PawnioDisabled'].detail).Contains($markText)) ('the prior step names the mark text and pawnio-reenable: ' + $s['prior-PawnioDisabled'].detail)
+    Assert-That ([string]$result.priorMarks['PawnioDisabled'] -ceq $markText) 'the prior mark text is recorded'
+    $result = Initialize-PerfyResult -Name 'prior'
+    Assert-That ((@(Add-PerfyPriorMarkStep -Result $result -Marks $null).Count -eq 0) -and ($result.steps.Count -eq 0) -and ($result.priorMarks.Count -eq 0)) 'no mark before the step adds no step'
+    $result = Initialize-PerfyResult -Name 'prior'
+    $null = Add-PerfyPriorMarkStep -Result $result -Marks ([ordered]@{ RmsdkDisabled = ''; PawnioDisabled = $markText })
+    Assert-That ((@($result.steps | ForEach-Object { $_.name }) -join ',') -ceq 'prior-RmsdkDisabled,prior-PawnioDisabled') ('both marks get a step: ' + ($result.steps | ConvertTo-Json -Compress))
+    $j = Get-PerfyPriorMarkHelperJudgement -Evidence $pawnioRun -Mark PawnioDisabled -PriorMarks @('PawnioDisabled') -AfterValues @('PawnioDir', 'PawnioDisabled')
+    Assert-That (($null -ne $j) -and [bool]$j.ok -and ([string]$j.detail).Contains('recorded, not judged') -and ([string]$j.detail).Contains('pawnio: Disabled')) ('a helper held off by a prior mark is recorded: ' + ($j | ConvertTo-Json -Compress))
+    $j = Get-PerfyPriorMarkHelperJudgement -Evidence $pw -Mark PawnioDisabled -PriorMarks @('PawnioDisabled') -AfterValues @('PawnioDisabled')
+    Assert-That (($null -ne $j) -and -not [bool]$j.ok) ('a helper that started although its mark held fails: ' + ($j | ConvertTo-Json -Compress))
+    Assert-That ($null -eq (Get-PerfyPriorMarkHelperJudgement -Evidence $pawnioRun -Mark PawnioDisabled -PriorMarks @('PawnioDisabled') -AfterValues @('PawnioDir'))) 'a mark cleared during the step leaves the helper to the usual judgement'
+    Assert-That ($null -eq (Get-PerfyPriorMarkHelperJudgement -Evidence $pawnioRun -Mark PawnioDisabled -PriorMarks @() -AfterValues @('PawnioDisabled'))) 'a mark set during the step is judged as usual (a failure)'
+    Assert-That ($null -eq (Get-PerfyPriorMarkHelperJudgement -Evidence $stopped -Mark RmsdkDisabled -PriorMarks @('PawnioDisabled') -AfterValues @('PawnioDisabled'))) 'another source''s mark does not apply'
+    $usual = @(Get-PerfyHelperRunningProblem -Evidence $pawnioRun -Driver $pawnioUp)
+    Assert-That ($usual.Count -eq 1) ('without the prior mark the same evidence fails pawnio-helper-running: ' + ($usual -join '; '))
+    # ADM-SR-02: a listed helper of a source whose mark held before and after fails its helper step, Running event or not.
+    $result = Initialize-PerfyResult -Name 'marked'
+    Add-PerfyStep -Result $result -Name 'pawnio-helper-running' -Ok $true -Detail 'recorded, not judged: PawnioDisabled was set before the upgrade and is still set'
+    Invoke-PerfyHelperMitigationCheck -Result $result -BrokerId 4000 -ExpectedRoles @() -Seconds 1 -List { param($Id) $null = $Id; @([pscustomobject]@{ id = 501; role = 'Helper' }, [pscustomobject]@{ id = 502; role = 'PawnioHelper' }) } -Mitigation $judgePawnio -PollMilliseconds 10
+    $found = @(Add-PerfyMarkedHelperProblem -Result $result -Roles @($result['helperRoles']) -PriorMarks @('PawnioDisabled') -AfterValues @('PawnioDir', 'PawnioDisabled'))
+    $s = & $byName $result
+    Assert-That (($found.Count -eq 1) -and (-not $s['pawnio-helper-running'].ok) -and ([string]$s['pawnio-helper-running'].detail).Contains('PawnioHelper process of the broker is listed although PawnioDisabled')) ('a listed PawnIO helper under its prior mark fails pawnio-helper-running: ' + ($s | ConvertTo-Json -Compress -Depth 3))
+    Assert-That (-not $s.Contains('helper-running')) 'the rmsdk helper without its mark is not judged here'
+    $result = Initialize-PerfyResult -Name 'marked'
+    $null = Add-PerfyMarkedHelperProblem -Result $result -Roles @('Helper') -PriorMarks @('RmsdkDisabled') -AfterValues @('RmsdkDisabled')
+    $s = & $byName $result
+    Assert-That ($s.Contains('helper-running') -and -not $s['helper-running'].ok) ('a listed rmsdk helper under its prior mark adds a failed helper-running: ' + ($s | ConvertTo-Json -Compress -Depth 3))
+    $result = Initialize-PerfyResult -Name 'marked'
+    Assert-That (@(Add-PerfyMarkedHelperProblem -Result $result -Roles @('PawnioHelper') -PriorMarks @('PawnioDisabled') -AfterValues @('PawnioDir')).Count -eq 0) 'a mark cleared during the step leaves the listed helper to its usual judgement'
+    Assert-That (@(Add-PerfyMarkedHelperProblem -Result $result -Roles @('PawnioHelper') -PriorMarks @() -AfterValues @('PawnioDisabled')).Count -eq 0) 'a mark set during the step is machine-state''s failure, not this one'
+    Assert-That (@(Add-PerfyMarkedHelperProblem -Result $result -Roles @('Helper') -PriorMarks @('PawnioDisabled') -AfterValues @('PawnioDisabled')).Count -eq 0) 'another source''s mark does not fail a listed helper'
+    Assert-That ($result.steps.Count -eq 0) 'no problem, no step'
+    # The listing records the role of a helper whose mitigations could not be read.
+    $result = Initialize-PerfyResult -Name 'marked'
+    Invoke-PerfyHelperMitigationCheck -Result $result -BrokerId 4000 -ExpectedRoles @() -Seconds 1 -List { param($Id) $null = $Id; @([pscustomobject]@{ id = 502; role = 'PawnioHelper' }) } -Mitigation { param($Id) throw ('unreadable ' + $Id) } -PollMilliseconds 10
+    Assert-That ((@($result['helperRoles']) -join ',') -ceq 'PawnioHelper') ('an unreadable helper''s role is still listed: ' + (@($result['helperRoles']) -join ','))
+    # ADM-SR-08: under a prior mark the helpers are listed once more at the end; a late PawnIO helper fails its step.
+    $result = Initialize-PerfyResult -Name 'marked'
+    Add-PerfyStep -Result $result -Name 'pawnio-helper-running' -Ok $true -Detail 'recorded, not judged'
+    Add-PerfyLateMarkedHelperProblem -Result $result -BrokerId 4000 -PriorMarks @('PawnioDisabled') -AfterValues @('PawnioDisabled') -List { param($Id) $null = $Id; @([pscustomobject]@{ id = 503; role = 'PawnioHelper' }) }
+    $s = & $byName $result
+    Assert-That ((-not $s['pawnio-helper-running'].ok) -and ((@($result['helperRolesEnd']) -join ',') -ceq 'PawnioHelper')) ('a late PawnIO helper under its prior mark fails pawnio-helper-running: ' + ($s | ConvertTo-Json -Compress -Depth 3))
+    $result = Initialize-PerfyResult -Name 'marked'
+    Add-PerfyLateMarkedHelperProblem -Result $result -BrokerId 4000 -PriorMarks @() -AfterValues @('PawnioDisabled') -List { param($Id) throw ('listed for ' + $Id) }
+    Assert-That (($result.steps.Count -eq 0) -and -not $result.Contains('helperRolesEnd')) 'without a prior mark nothing is listed again'
+    $result = Initialize-PerfyResult -Name 'marked'
+    Add-PerfyLateMarkedHelperProblem -Result $result -BrokerId 4000 -PriorMarks @('PawnioDisabled') -AfterValues @('PawnioDisabled') -List { param($Id) throw ('listed for ' + $Id) }
+    $s = & $byName $result
+    Assert-That ($s.Contains('helper-list-end') -and -not $s['helper-list-end'].ok) ('a listing that fails is a failed step: ' + ($s | ConvertTo-Json -Compress -Depth 3))    # --- ADM-SR-01: a safety stop the running broker holds only in memory stops the upgrade before anything runs ----
+    $unwrittenEvent = [ordered]@{ id = 3; level = 'Error'; timeUtc = '2026-11-03T08:00:00Z'; text = 'pawnio: the disabled state could not be persisted (Access is denied. (os error 5)); it holds until the broker restarts, and the broker writes HKLM\SOFTWARE\Perfy PawnioDisabled again at every recheck. UnexpectedSideEffect: 1 side effect(s): service X changed type' }
+    $stopEvent = [ordered]@{ id = 3; level = 'Error'; timeUtc = '2026-11-03T08:05:00Z'; text = 'pawnio: the disabled state could not be persisted at the broker''s stop either; the held stop ends with this broker process. UnexpectedSideEffect: 1 side effect(s): service X changed type' }
+    $recordedEvent = [ordered]@{ id = 3; level = 'Error'; timeUtc = '2026-11-03T08:01:00Z'; text = 'pawnio: PawnIO changed the service configuration; the helper was stopped and the source disabled until an administrator deletes HKLM\SOFTWARE\Perfy PawnioDisabled. UnexpectedSideEffect: 1 side effect(s): service X changed type' }
+    $otherError = [ordered]@{ id = 3; level = 'Error'; timeUtc = '2026-11-03T08:02:00Z'; text = 'rmsdk: the helper crashed (exit 3)' }
+    $marked = [ordered]@{ PawnioDisabled = 'UnexpectedSideEffect: 1 side effect(s): service X changed type' }
+    $hold = @(Get-PerfyUnwrittenHoldProblem -Events @($unwrittenEvent))
+    Assert-That (($hold.Count -eq 1) -and $hold[0].Contains('pawnio safety stop in memory') -and $hold[0].Contains('2026-11-03T08:00:00Z') -and $hold[0].Contains('stays failed until the broker restarts')) ('an unwritten hold is a problem that names how it ends: ' + ($hold -join '; '))
+    # ADM-SR-07: only the admin-only key says that the stop is recorded; a forged newer "recorded" event clears nothing.
+    $forged = @(Get-PerfyUnwrittenHoldProblem -Events @($recordedEvent, $otherError, $unwrittenEvent))
+    Assert-That ($forged.Count -eq 1) ('a newer "recorded" event without the mark in the key is still a hold: ' + ($forged -join '; '))
+    Assert-That (@(Get-PerfyUnwrittenHoldProblem -Events @($recordedEvent, $unwrittenEvent) -Marks $marked).Count -eq 0) 'the mark present in the key ends the problem'
+    Assert-That (@(Get-PerfyUnwrittenHoldProblem -Events @($unwrittenEvent) -Marks ([ordered]@{ RmsdkDisabled = 'x' })).Count -eq 1) 'another source''s mark does not end the problem'
+    Assert-That (@(Get-PerfyUnwrittenHoldProblem -Events @($stopEvent)).Count -eq 1) 'a failed write at the broker''s stop is a problem'
+    Assert-That (@(Get-PerfyUnwrittenHoldProblem -Events @($otherError, $recordedEvent)).Count -eq 0) 'other broker errors, and a recorded stop alone, are no hold'
+    Assert-That (@(Get-PerfyUnwrittenHoldProblem -Events @()).Count -eq 0) 'no event, no hold'
+    Assert-That (@(Get-PerfyUnwrittenHoldProblem -Events @($unwrittenEvent) -Source rmsdk).Count -eq 0) 'a pawnio hold is not judged for rmsdk alone'
+    # ADM-SR-07: a read that reaches the cap may have lost the broker's own event behind forged ones: a hold.
+    $flood = @(1..200 | ForEach-Object { [ordered]@{ id = 3; level = 'Error'; timeUtc = '2026-11-03T09:00:00Z'; text = 'rmsdk: forged ' + $_ } })
+    $capped = @(Get-PerfyUnwrittenHoldProblem -Events $flood -Marks $marked -Source pawnio)
+    Assert-That (($capped.Count -eq 1) -and $capped[0].Contains('cap of 200')) ('200 events are a hold, whatever their text and the marks: ' + ($capped -join '; '))
+    Assert-That (@(Get-PerfyUnwrittenHoldProblem -Events @($flood | Select-Object -First 199) -Marks $marked).Count -eq 0) '199 events without an unwritten one are no hold'
+    Assert-Throw { Assert-PerfyNoUnwrittenHold -Events @($unwrittenEvent) } 'the assertion throws on an unwritten hold'
+    Assert-Throw { Assert-PerfyNoUnwrittenHold -Events @($recordedEvent, $unwrittenEvent) } 'the assertion throws on a forged recorded event'
+    Assert-PerfyNoUnwrittenHold -Events @($recordedEvent, $unwrittenEvent) -Marks $marked
+    $liveHold = @(Get-PerfyBrokerHoldEvent)
+    Assert-That (@($liveHold | Where-Object { [int]$_['id'] -ne 3 }).Count -eq 0) 'the live hold read returns broker error events only'
     # The helper appears after two listings: the check waits for it and judges it.
     $calls = @{ n = 0 }
     $late = { param($Id) $null = $Id; $calls.n++; if ($calls.n -lt 3) { @() } else { @([pscustomobject]@{ id = 501; role = 'Helper' }) } }
@@ -499,6 +612,13 @@ try {
     Assert-That ($found.Contains('PawnioDir is absent, not ' + $pawnio)) ('a missing PawnioDir is reported: ' + $found)
     $x.perfyKey.values = [string[]]@('PawnioDir', 'PawnioDisabled', 'ReaderSid', 'RmsdkDir')
     Assert-That (((Get-PerfyInstalledStateProblem -State $x -ReaderSid $reader -Features @('FrameTiming', 'Broker') -PawnioDir $pawnio) -join ';').Contains('PawnioDisabled is set')) 'a PawnIO side effect is reported'
+    # UPGRADE-PRIOR-OFF (BC-2860): a mark set before the step is its prior-<mark> step, not a machine-state problem.
+    $p = @(Get-PerfyInstalledStateProblem -State $x -ReaderSid $reader -Features @('FrameTiming', 'Broker') -PawnioDir $pawnio -PriorMarks @('PawnioDisabled'))
+    Assert-That ($p.Count -eq 0) ('a PawnioDisabled set before the step is not a machine-state problem: ' + ($p -join '; '))
+    $x.perfyKey.values = [string[]]@('PawnioDir', 'PawnioDisabled', 'ReaderSid', 'RmsdkDir', 'RmsdkDisabled')
+    $found = (Get-PerfyInstalledStateProblem -State $x -ReaderSid $reader -Features @('FrameTiming', 'Broker') -PawnioDir $pawnio -PriorMarks @('PawnioDisabled')) -join ';'
+    Assert-That ($found.Contains('RmsdkDisabled is set') -and -not $found.Contains('PawnioDisabled')) ('a mark set during the step is still reported beside a prior one: ' + $found)
+    Assert-That (@(Get-PerfyInstalledStateProblem -State $x -ReaderSid $reader -Features @('FrameTiming', 'Broker') -PawnioDir $pawnio -PriorMarks @('RmsdkDisabled', 'PawnioDisabled')).Count -eq 0) 'both prior marks are prior states'
     $x = Copy-Map $state
     $x.brokerEventSource = [ordered]@{ messageFile = 'C:\Program Files\Perfy\perfy-collector.exe'; types = 7 }
     Assert-That (((Get-PerfyInstalledStateProblem -State $x -ReaderSid $reader -Features @('FrameTiming', 'Broker')) -join ';').Contains('PerfyBroker event source')) 'a wrong broker message file is reported'
@@ -951,7 +1071,10 @@ try {
     $all = [string[]]@('Core', 'FrameTiming', 'Broker')
     $fx = Initialize-StagingFixture -Name 'whatif'
     $result = Initialize-PerfyResult -Name 'msi-upgrade'
+    # ADM-SR-05: this call alone reads the real marks and broker events through the defaults; the other calls pass
+    # -PriorMarks and -HoldEvents so that no assertion depends on this machine's state.
     Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up') -Products @($installedCode) -InstalledFeatures $all -WhatIf
+    Assert-That ($result.Contains('priorMarks') -and ($result.priorMarks -is [System.Collections.IDictionary])) 'the default reads the marks set before the step'
     $msiexec = @($result.steps | Where-Object { $_.name -ceq 'msiexec' })
     $want = '/i ' + $fx.package + ' /qn /norestart /l*vx ' + (Join-Path $fx.results 'msi-upgrade.log') + ' READER_SID=' + $reader + ' ADDLOCAL=Core,FrameTiming,Broker RMSDK_DIR="' + $sdk + '"'
     Assert-That (($msiexec.Count -eq 1) -and $msiexec[0].detail.EndsWith($want)) ('upgrade -WhatIf records the command: ' + ($result.steps | ConvertTo-Json -Compress))
@@ -980,11 +1103,28 @@ try {
     Assert-Throw { Invoke-PerfyFrameTimingStep -Result (Initialize-PerfyResult -Name 'frame-timing-evidence') -ReaderSid $reader -Products ([string[]]@($installedCode, $packageCode)) -InstalledFeatures $all -WhatIf } 'the frame-timing step refuses two products'
     Assert-Throw { Invoke-PerfyFrameTimingStep -Result (Initialize-PerfyResult -Name 'frame-timing-evidence') -ReaderSid 'S-1-5-18' -Products @($installedCode) -InstalledFeatures $all -WhatIf } 'the frame-timing step refuses a non-account reader SID'
     $result = Initialize-PerfyResult -Name 'msi-upgrade-pawnio'
-    Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-pawnio') -Products @($installedCode) -InstalledFeatures $all -WithPawnio -WhatIf
+    Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-pawnio') -Products @($installedCode) -InstalledFeatures $all -WithPawnio -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf
     $msiexec = @($result.steps | Where-Object { $_.name -ceq 'msiexec' })
     Assert-That (($msiexec.Count -eq 1) -and $msiexec[0].detail.EndsWith($want + ' PAWNIO_DIR="' + $pawnio + '"')) ('upgrade -WithPawnio -WhatIf records PAWNIO_DIR: ' + ($result.steps | ConvertTo-Json -Compress))
     Assert-That ($result.pawnioDir -ceq $pawnio) 'the PawnIO folder is recorded'
-    # SG4-F10, DEC-106 D3: FrameTiming is kept as installed; a switch names the change.
+    # UPGRADE-PRIOR-OFF (BC-2860): with -WhatIf, a PawnioDisabled set before the step is recorded as its own passed
+    # step before msiexec; no mark, no step.
+    $result = Initialize-PerfyResult -Name 'msi-upgrade-pawnio'
+    Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-pawnio-prior') -Products @($installedCode) -InstalledFeatures $all -WithPawnio -PriorMarks ([ordered]@{ PawnioDisabled = 'UnexpectedSideEffect: 1 side effect(s): service X changed type' }) -HoldEvents @() -WhatIf
+    $order = (@($result.steps | ForEach-Object { $_.name }) -join ',')
+    Assert-That (($order -ceq 'installer-policy,prior-PawnioDisabled,msiexec') -and (@($result.steps | Where-Object { -not $_.ok }).Count -eq 0)) ('upgrade -WhatIf records a prior PawnioDisabled as a passed step before msiexec: ' + ($result.steps | ConvertTo-Json -Compress))
+    Assert-That ($result.priorMarks.Contains('PawnioDisabled')) 'the prior marks are in the result'
+    $result = Initialize-PerfyResult -Name 'msi-upgrade-pawnio'
+    Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-pawnio-clear') -Products @($installedCode) -InstalledFeatures $all -WithPawnio -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf
+    Assert-That ((@($result.steps | ForEach-Object { $_.name }) -join ',') -ceq 'installer-policy,msiexec') ('no mark before the upgrade adds no prior step: ' + ($result.steps | ConvertTo-Json -Compress))
+    # ADM-SR-01: an unwritten hold stops the step before the policy read and msiexec; no step is recorded.
+    $result = Initialize-PerfyResult -Name 'msi-upgrade-pawnio'
+    $why = ''
+    try { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-pawnio-hold') -Products @($installedCode) -InstalledFeatures $all -WithPawnio -PriorMarks ([ordered]@{}) -HoldEvents @($recordedEvent, $unwrittenEvent) -WhatIf } catch { $why = $_.Exception.Message }
+    Assert-That ($why.Contains('safety stop in memory') -and ($result.steps.Count -eq 0)) ('an unwritten hold, with a forged newer recorded event and no mark, stops the upgrade before anything runs: ' + $why + ' ' + ($result.steps | ConvertTo-Json -Compress))
+    $result = Initialize-PerfyResult -Name 'msi-upgrade-pawnio'
+    Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-pawnio-recorded') -Products @($installedCode) -InstalledFeatures $all -WithPawnio -PriorMarks $marked -HoldEvents @($recordedEvent, $unwrittenEvent) -WhatIf
+    Assert-That ((@($result.steps | ForEach-Object { $_.name }) -join ',') -ceq 'installer-policy,prior-PawnioDisabled,msiexec') ('the mark in the key lets the upgrade run after an unwritten-hold event: ' + ($result.steps | ConvertTo-Json -Compress))    # SG4-F10, DEC-106 D3: FrameTiming is kept as installed; a switch names the change.
     $optedOut = [string[]]@('Core', 'Broker')
     $plainWant = $want.Replace('ADDLOCAL=Core,FrameTiming,Broker', 'ADDLOCAL=Core,Broker')
     foreach ($case in @(
@@ -992,7 +1132,7 @@ try {
             @{ name = 'add'; installed = $optedOut; add = $true; remove = $false; want = $want },
             @{ name = 'unread-add'; installed = [string[]]@(); add = $true; remove = $false; want = $want })) {
         $result = Initialize-PerfyResult -Name 'msi-upgrade'
-        Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name ('up-ft-' + $case.name)) -Products @($installedCode) -InstalledFeatures $case.installed -AddFrameTiming:$case.add -RemoveFrameTiming:$case.remove -WhatIf
+        Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name ('up-ft-' + $case.name)) -Products @($installedCode) -InstalledFeatures $case.installed -AddFrameTiming:$case.add -RemoveFrameTiming:$case.remove -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf
         $msiexec = @($result.steps | Where-Object { $_.name -ceq 'msiexec' })
         Assert-That (($msiexec.Count -eq 1) -and $msiexec[0].detail.EndsWith($case.want)) ('FrameTiming ' + $case.name + ': ' + ($result.steps | ConvertTo-Json -Compress))
     }
@@ -1001,7 +1141,7 @@ try {
     foreach ($pawnioCase in $false, $true) {
         $result = Initialize-PerfyResult -Name 'msi-upgrade'
         $why = ''
-        try { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name ('up-ft-remove-' + $pawnioCase)) -Products @($installedCode) -InstalledFeatures $all -RemoveFrameTiming -WithPawnio:$pawnioCase -WhatIf } catch { $why = $_.Exception.Message }
+        try { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name ('up-ft-remove-' + $pawnioCase)) -Products @($installedCode) -InstalledFeatures $all -RemoveFrameTiming -WithPawnio:$pawnioCase -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf } catch { $why = $_.Exception.Message }
         Assert-That ($why.Contains('FrameTiming feature would be removed') -and $why.Contains('SG4-F08')) ('-RemoveFrameTiming over an installed FrameTiming is refused (pawnio ' + $pawnioCase + '): ' + $why)
         Assert-That (@($result.steps | Where-Object { $_.name -ceq 'msiexec' }).Count -eq 0) 'no msiexec step after the FrameTiming refusal'
     }
@@ -1010,21 +1150,21 @@ try {
     $fixedFx = Initialize-StagingFixture -Name 'ft-off-fixed' -FrameTimingOff (& (Get-Module PerfyAdmin) { $script:PerfyFrameTimingOffCondition })
     foreach ($pawnioCase in $false, $true) {
         $result = Initialize-PerfyResult -Name 'msi-upgrade'
-        Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fixedFx.staging -ReaderSid $reader -ResultFolder $fixedFx.results -PolicyLocation (Initialize-PolicySeam -Name ('up-ft-remove-fixed-' + $pawnioCase)) -Products @($installedCode) -InstalledFeatures $all -RemoveFrameTiming -WithPawnio:$pawnioCase -WhatIf
+        Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fixedFx.staging -ReaderSid $reader -ResultFolder $fixedFx.results -PolicyLocation (Initialize-PolicySeam -Name ('up-ft-remove-fixed-' + $pawnioCase)) -Products @($installedCode) -InstalledFeatures $all -RemoveFrameTiming -WithPawnio:$pawnioCase -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf
         $msiexec = @($result.steps | Where-Object { $_.name -ceq 'msiexec' })
         Assert-That (($msiexec.Count -eq 1) -and $msiexec[0].detail.Contains(' ADDLOCAL=Core,Broker ') -and $result.package.removesFrameTiming) ('-RemoveFrameTiming with a fixed package drops FrameTiming (pawnio ' + $pawnioCase + '): ' + ($result.steps | ConvertTo-Json -Compress))
     }
     $result = Initialize-PerfyResult -Name 'msi-upgrade'
-    Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-ft-remove-off') -Products @($installedCode) -InstalledFeatures $optedOut -RemoveFrameTiming -WhatIf
+    Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-ft-remove-off') -Products @($installedCode) -InstalledFeatures $optedOut -RemoveFrameTiming -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf
     $msiexec = @($result.steps | Where-Object { $_.name -ceq 'msiexec' })
     Assert-That (($msiexec.Count -eq 1) -and $msiexec[0].detail.EndsWith($plainWant)) ('-RemoveFrameTiming over an opt-out changes nothing: ' + ($result.steps | ConvertTo-Json -Compress))
     $result = Initialize-PerfyResult -Name 'msi-upgrade'
-    Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-ft-unread') -Products @($installedCode) -InstalledFeatures ([string[]]@()) -WhatIf } 'unreadable installed features without a named change stop the upgrade'
+    Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-ft-unread') -Products @($installedCode) -InstalledFeatures ([string[]]@()) -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf } 'unreadable installed features without a named change stop the upgrade'
     # R4-F04: over an unreadable state, -RemoveFrameTiming could drop an installed FrameTiming unseen (R4-F03).
     $why = ''
-    try { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-ft-unread-remove') -Products @($installedCode) -InstalledFeatures ([string[]]@()) -RemoveFrameTiming -WhatIf } catch { $why = $_.Exception.Message }
+    try { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-ft-unread-remove') -Products @($installedCode) -InstalledFeatures ([string[]]@()) -RemoveFrameTiming -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf } catch { $why = $_.Exception.Message }
     Assert-That ($why.Contains('could not be read (Core is not reported)')) ('-RemoveFrameTiming over an unreadable state stops the upgrade: ' + $why)
-    Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-ft-both') -Products @($installedCode) -InstalledFeatures $all -AddFrameTiming -RemoveFrameTiming -WhatIf } 'both switches are refused'
+    Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-ft-both') -Products @($installedCode) -InstalledFeatures $all -AddFrameTiming -RemoveFrameTiming -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf } 'both switches are refused'
     $tampered = Initialize-StagingFixture -Name 'tampered-module'
     $record = Get-Content -LiteralPath ($tampered.package + '.lint.json') -Raw
     [System.IO.File]::WriteAllText(($tampered.package + '.lint.json'), $record.Replace($modules['LpcIO.bin'], ('9' * 64)), (New-Object System.Text.UTF8Encoding($false)))
@@ -1032,28 +1172,28 @@ try {
     Assert-Throw { Get-PerfyExpectedFile -Record $staged.record -Features @('FrameTiming', 'Broker') } 'a record whose module hash is not the pin is refused'
     $result = Initialize-PerfyResult -Name 'msi-upgrade'
     $why = ''
-    try { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-pipe') -Products @($installedCode) -InstalledFeatures $all -BrokerPipe $name -BrokerService $noBroker -WhatIf } catch { $why = $_.Exception.Message }
+    try { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-pipe') -Products @($installedCode) -InstalledFeatures $all -BrokerPipe $name -BrokerService $noBroker -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf } catch { $why = $_.Exception.Message }
     Assert-That ($why.Contains('\\.\pipe\' + $name + ' already exists')) ('a held broker pipe name stops the upgrade: ' + $why)
     Assert-That (@($result.steps | Where-Object { $_.name -ceq 'msiexec' }).Count -eq 0) 'no msiexec step after a held broker pipe name'
     $result = Initialize-PerfyResult -Name 'msi-upgrade'
-    Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up0') -Products ([string[]]@()) -WhatIf } 'an upgrade without an installed product is refused'
-    Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up2') -Products ([string[]]@($installedCode, $packageCode)) -WhatIf } 'two installed products are refused'
-    Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up1') -Products @($packageCode) -WhatIf } 'the package ProductCode installed already is refused'
+    Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up0') -Products ([string[]]@()) -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf } 'an upgrade without an installed product is refused'
+    Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up2') -Products ([string[]]@($installedCode, $packageCode)) -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf } 'two installed products are refused'
+    Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up1') -Products @($packageCode) -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf } 'the package ProductCode installed already is refused'
     $plain = Initialize-StagingFixture -Name 'plain' -BrokerFeatures ''
-    Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $plain.staging -ReaderSid $reader -ResultFolder $plain.results -PolicyLocation (Initialize-PolicySeam -Name 'upp') -Products @($installedCode) -InstalledFeatures $all -WhatIf } 'a package whose broker lacks rmsdk is refused'
+    Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $plain.staging -ReaderSid $reader -ResultFolder $plain.results -PolicyLocation (Initialize-PolicySeam -Name 'upp') -Products @($installedCode) -InstalledFeatures $all -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf } 'a package whose broker lacks rmsdk is refused'
     $seam = Initialize-PolicySeam -Name 'up-policy'
     $key = $hkcu.OpenSubKey($seam[0].path, $true)
     $key.SetValue('DisableRollback', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
     $key.Dispose()
     $result = Initialize-PerfyResult -Name 'msi-upgrade'
-    Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation $seam -Products @($installedCode) -InstalledFeatures $all -WhatIf } 'a policy value stops the upgrade before msiexec'
+    Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation $seam -Products @($installedCode) -InstalledFeatures $all -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf } 'a policy value stops the upgrade before msiexec'
     Assert-That (@($result.steps | Where-Object { $_.name -ceq 'msiexec' }).Count -eq 0) 'no msiexec step after a policy stop'
     # R25b-F04: a ProductVersion other than digits and dots stops the upgrade before msiexec.
     foreach ($bad in '0.1.99 beta', '0.1.99"', 'v0.1.99') {
         $badFx = Initialize-StagingFixture -Name ('bad-version-' + [array]::IndexOf(@('0.1.99 beta', '0.1.99"', 'v0.1.99'), $bad)) -ProductVersion $bad
         $result = Initialize-PerfyResult -Name 'msi-upgrade'
         $why = ''
-        try { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $badFx.staging -ReaderSid $reader -ResultFolder $badFx.results -PolicyLocation (Initialize-PolicySeam -Name ('up-version-' + $badFx.staging.Length + [array]::IndexOf(@('0.1.99 beta', '0.1.99"', 'v0.1.99'), $bad))) -Products @($installedCode) -InstalledFeatures $all -WhatIf } catch { $why = $_.Exception.Message }
+        try { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $badFx.staging -ReaderSid $reader -ResultFolder $badFx.results -PolicyLocation (Initialize-PolicySeam -Name ('up-version-' + $badFx.staging.Length + [array]::IndexOf(@('0.1.99 beta', '0.1.99"', 'v0.1.99'), $bad))) -Products @($installedCode) -InstalledFeatures $all -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf } catch { $why = $_.Exception.Message }
         Assert-That ($why.Contains('ProductVersion is not digits and dots') -and (@($result.steps | Where-Object { $_.name -ceq 'msiexec' }).Count -eq 0)) ('a ProductVersion ' + $bad + ' stops the upgrade before msiexec: ' + $why)
     }
 }

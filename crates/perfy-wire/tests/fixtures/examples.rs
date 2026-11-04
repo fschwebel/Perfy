@@ -96,6 +96,7 @@ pub fn client() -> Vec<(&'static str, ClientMessage)> {
                     label: MarkLabel::new("cargo build -r").expect("valid"),
                     run: None,
                     root: None,
+                    workload: None,
                 }),
             ),
         ),
@@ -111,6 +112,23 @@ pub fn client() -> Vec<(&'static str, ClientMessage)> {
                         pid: 18_220,
                         create_time: 134_041_368_000_000_000,
                     }),
+                    workload: None,
+                }),
+            ),
+        ),
+        (
+            "mark-start-render",
+            msg(
+                18,
+                Request::Mark(Mark {
+                    action: MarkAction::Start,
+                    label: MarkLabel::new("blender -b scene.blend -a").expect("valid"),
+                    run: None,
+                    root: Some(RunRoot {
+                        pid: 18_221,
+                        create_time: 134_041_368_000_000_000,
+                    }),
+                    workload: Some(RunWorkload::Render),
                 }),
             ),
         ),
@@ -194,6 +212,7 @@ pub fn client() -> Vec<(&'static str, ClientMessage)> {
                         cpu_us: Some(2_400_000_000),
                     }),
                     root: None,
+                    workload: None,
                 }),
             ),
         ),
@@ -404,6 +423,7 @@ pub fn server() -> Vec<(&'static str, ServerMessage)> {
                             saturated_threads: 1,
                             session: None,
                             in_run: false,
+                            run_render: false,
                             gpu: Some(perfy_model::process::GpuUse {
                                 util_3d: 0.875,
                                 util_compute: 0.0,

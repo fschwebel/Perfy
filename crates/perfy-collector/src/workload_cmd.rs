@@ -27,7 +27,7 @@ use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::workload_rules::{
     AiPlacement, CoolingClocks, CrossDay, DayAggregate, EpisodeSummary, GameVram, HeadroomDay,
     LearnedClock, MAX_STRESS_TOOLS, Media, POWER_TAGS, Peaks, ResourceRef, SessionSummary,
-    VramHolder, WorkloadTelemetry, power_union_bound,
+    Unchecked, VramHolder, WorkloadTelemetry, power_union_bound,
 };
 use perfy_analyze::inventory::DiskClass;
 use perfy_analyze::label::{State, Tag, Tags};
@@ -52,8 +52,11 @@ const DAY_US: i64 = 86_400_000_000;
 const HOUR_US: i64 = 3_600_000_000;
 /// Hours of per-second records and process rows the stress scan reads at most, those with the most MEM ON, COMMIT
 /// ON, `thermal_limit` and power-limit seconds first: a stress test fills its hours, and the scan stays bounded on a
-/// machine that is always under pressure (the hours left unread keep their stress seconds on both sides of a share:
-/// in the denominators, which lowers the memory and cooling shares, and in X.power's power-limit seconds as well).
+/// machine that is always under pressure. N4-DSR-F-01 (BC-2730): no stress-tool check covers the hours left unread
+/// (beyond this bound, refused by the evaluation's bound of block reads, or not readable): their seconds still count
+/// in the shares and days as the rollups give them, and their MEM ON, COMMIT ON, lost-clock and power-limit seconds
+/// are passed apart ([`CrossDay::unchecked`]), so that a cross item whose verdict they could change does not conclude
+/// from them (no purchase, an early signal that names them).
 /// BOUND (BC-975): 48, as D4's stress check; a week of hours of process rows did not fit the 5 s query time-out.
 pub const MAX_SCAN_HOURS: usize = 48;
 
@@ -334,6 +337,11 @@ pub(crate) struct ScanRead {
     /// Hours whose labels or process rows did not read (left out), and the first error.
     pub unreadable: usize,
     pub error: Option<String>,
+    /// Hours not read because the evaluation's bound of process-row block reads was spent (BOUND-FOLLOW,
+    /// `advice_cmd::STRESS_BLOCKS_MAX`): not checked for a stress tool, as the hours beyond [`MAX_SCAN_HOURS`]
+    /// ([`CrossDay::unchecked`], N4-DSR-F-01). The scan reads its hours in rank order, so the bound refuses the
+    /// lowest-ranked ones.
+    pub not_checked: usize,
     /// The first error of the clock reads of X.cooling's measured clocks (COOLING-REF); the hours still count.
     pub clock_error: Option<String>,
     /// N3C-F03 (BC-1400): `thermal_limit` seconds without a stress tool in which a measured power or current limit
@@ -364,6 +372,7 @@ fn cross_day(w: Workload, day: Date) -> CrossDay {
         thermal_power_unread: 0,
         probable_read: 0,
         probable_temp: 0,
+        unchecked: Unchecked::default(),
     }
 }
 
@@ -406,14 +415,17 @@ fn cross_scan(
     };
     // The hours (index, UTC) whose labels and process rows were read.
     let mut read_hours: BTreeSet<i64> = BTreeSet::new();
-    let mut by_block: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    // N4-DSR-F-01 (BC-2730): the blocks in the rank of their highest-ranked hour ([`scan_hours`] gives the hours
+    // highest first), so that a spent bound of block reads refuses the lowest-ranked hours, not the newest.
+    let mut by_block: Vec<(i64, Vec<i64>)> = Vec::new();
     for start in hours {
-        by_block
-            .entry(start.div_euclid(SCAN_BLOCK_US))
-            .or_default()
-            .push(start);
+        let block = start.div_euclid(SCAN_BLOCK_US);
+        match by_block.iter_mut().find(|(b, _)| *b == block) {
+            Some((_, starts)) => starts.push(start),
+            None => by_block.push((block, vec![start])),
+        }
     }
-    for mut starts in by_block.into_values() {
+    for (_, mut starts) in by_block {
         crate::advice_cmd::checkpoint()?;
         starts.sort_unstable();
         let (Some(&first), Some(&last)) = (starts.first(), starts.last()) else {
@@ -464,11 +476,20 @@ fn cross_scan(
             }
         };
         for start in starts {
-            read.read += 1;
             let stress =
                 match crate::advice_cmd::optional(shared.get(view, start.div_euclid(HOUR_US)))? {
-                    Ok(s) => s,
+                    Ok(Some(s)) => {
+                        read.read += 1;
+                        s
+                    }
+                    // BOUND-FOLLOW: the evaluation's bound of block reads is spent; as an hour not read, the
+                    // analyser takes its seconds from the rollups, as not checked for a stress tool (N4-DSR-F-01).
+                    Ok(None) => {
+                        read.not_checked += 1;
+                        continue;
+                    }
                     Err(e) => {
+                        read.read += 1;
                         read.unreadable += 1;
                         read.error.get_or_insert(e);
                         continue;
@@ -494,49 +515,125 @@ fn cross_scan(
     ))
 }
 
+/// Per (UTC day, workload code): what the unread hours of the day hold for the cross items ([`unread_buckets`]).
+#[derive(Default)]
+struct UnreadAcc {
+    power: f64,
+    thermal_power: f64,
+    mem_on: f64,
+    commit_on: f64,
+    thermal: f64,
+    lost_clock: f64,
+    hours: Unchecked,
+}
+
 /// For the hours the scan did not read, from their minute buckets, shared among a bucket's workloads as [`days`]
 /// shares its tags and added to the cross day of each workload (a day without a scanned hour gets a row of its own):
 /// X.power's seconds at a power limit ([`bucket_power`], a lower bound of the union; N3A-F01), and X.cooling's
 /// thermal seconds with lost clock speed that a measured power or current limit may explain ([`bucket_thermal_power`];
-/// N3A-F07). Returns the latter's total, for the Inputs paragraph.
+/// N3A-F07). N4-DSR-F-01 (BC-2730): no stress-tool check covered those hours, so their MEM ON and COMMIT ON seconds
+/// (shared as [`days`] shares the ON-seconds), their lost-clock seconds (per bucket the smaller of its thermal-limit
+/// and clock-deficit seconds, shared as its tags; N4-F01-02, N4-F01R-01) and the hours with MEM ON, COMMIT ON,
+/// lost-clock or power-limit seconds go to [`CrossDay::unchecked`], for the cross items not to conclude from them; a
+/// day with thermal-limit seconds in them gets a row. Returns the total of the lost-clock seconds a measured limit may explain, for the
+/// Inputs paragraph.
 fn unread_buckets(
     rollups: &[LabelRollup],
     read_hours: &BTreeSet<i64>,
     out: &mut BTreeMap<(Date, u8), CrossDay>,
 ) -> u64 {
-    let mut acc: BTreeMap<(Date, u8), (f64, f64)> = BTreeMap::new();
+    let mut acc: BTreeMap<(Date, u8), UnreadAcc> = BTreeMap::new();
     for r in rollups {
         let day = Date::of(r.day);
+        let of_kind = |k: ResourceKind| -> BTreeSet<usize> {
+            r.resources
+                .iter()
+                .enumerate()
+                .filter(|(_, (suffix, _))| {
+                    record::resource_metric(&format!("label.role.{suffix}"))
+                        .is_some_and(|(kind, _)| kind == k)
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let (mem, commit) = (of_kind(ResourceKind::Mem), of_kind(ResourceKind::Commit));
         for b in &r.buckets {
-            if read_hours.contains(&r.bucket_start(b).micros().div_euclid(HOUR_US)) {
+            let hour = r.bucket_start(b).micros().div_euclid(HOUR_US);
+            if read_hours.contains(&hour) {
                 continue;
             }
+            let on = |set: &BTreeSet<usize>| {
+                b.on.iter()
+                    .filter(|(i, _)| set.contains(i))
+                    .fold(0u64, |a, (_, n)| a.saturating_add(u64::from(*n)))
+            };
+            let (mem_on, commit_on) = (on(&mem), on(&commit));
             let power = bucket_power(r, b);
             let thermal_power = bucket_thermal_power(b);
-            if power == 0 && thermal_power == 0 {
+            // N4-F01R-01: the lost-clock seconds of an hour not read are bounded by the bucket's own clock-deficit
+            // seconds (`Unchecked::lost_clock`), and name its hour; its thermal-limit seconds still give the day a
+            // row, so that `cross_days` never takes the day-level bound for it.
+            let thermal = bucket_tag(b, Tag::ThermalLimit);
+            let lost = thermal.min(bucket_tag(b, Tag::ClockDeficit));
+            if power == 0 && thermal_power == 0 && mem_on == 0 && commit_on == 0 && thermal == 0 {
                 continue;
             }
             let per_w = active_seconds(b);
             let total: u64 = per_w.values().sum();
+            // The hour of the UTC day, 0 to 23.
+            let bit = u32::try_from(hour.rem_euclid(24))
+                .ok()
+                .and_then(|h| 1u32.checked_shl(h))
+                .unwrap_or(0);
             for (w, n) in per_w {
                 let part = tag_share(n, total, b);
+                let share = if total == 0 {
+                    0.0
+                } else {
+                    n as f64 / total as f64
+                };
                 let e = acc.entry((day, w)).or_default();
-                e.0 += power as f64 * part;
-                e.1 += thermal_power as f64 * part;
+                e.power += power as f64 * part;
+                e.thermal_power += thermal_power as f64 * part;
+                e.mem_on += mem_on as f64 * share;
+                e.commit_on += commit_on as f64 * share;
+                e.thermal += thermal as f64 * part;
+                e.lost_clock += lost as f64 * part;
+                let mark = |mask: &mut u32, seconds: u64| {
+                    if seconds > 0 {
+                        *mask |= bit;
+                    }
+                };
+                mark(&mut e.hours.mem_hours, mem_on);
+                mark(&mut e.hours.commit_hours, commit_on);
+                mark(&mut e.hours.thermal_hours, lost);
+                mark(&mut e.hours.power_hours, power);
             }
         }
     }
     let mut thermal_power_total = 0u64;
-    for ((day, code), (p, tp)) in acc {
+    for ((day, code), a) in acc {
         let Some(w) = Workload::from_code(code) else {
             continue;
         };
-        let (p, tp) = (p.round() as u64, tp.round() as u64);
-        if p > 0 || tp > 0 {
+        let (p, tp) = (a.power.round() as u64, a.thermal_power.round() as u64);
+        let (mem_on, commit_on) = (a.mem_on.round() as u64, a.commit_on.round() as u64);
+        let (thermal, lost) = (a.thermal.round() as u64, a.lost_clock.round() as u64);
+        let marked =
+            a.hours.mem_hours | a.hours.commit_hours | a.hours.thermal_hours | a.hours.power_hours;
+        if p > 0 || tp > 0 || mem_on > 0 || commit_on > 0 || thermal > 0 || marked != 0 {
             let c = out.entry((day, code)).or_insert_with(|| cross_day(w, day));
             c.power_unread = c.power_unread.saturating_add(p);
             c.thermal_power_unread = c.thermal_power_unread.saturating_add(tp);
             thermal_power_total = thermal_power_total.saturating_add(tp);
+            let u = &mut c.unchecked;
+            u.mem_on = u.mem_on.saturating_add(mem_on);
+            u.commit_on = u.commit_on.saturating_add(commit_on);
+            u.lost_clock = u.lost_clock.saturating_add(lost);
+            u.mem_hours |= a.hours.mem_hours;
+            u.commit_hours |= a.hours.commit_hours;
+            u.thermal_hours |= a.hours.thermal_hours;
+            u.power_hours |= a.hours.power_hours;
         }
     }
     thermal_power_total
@@ -1160,6 +1257,9 @@ pub(crate) struct MinutesRead {
     pub not_checked: u64,
     pub unreadable: u64,
     pub error: Option<String>,
+    /// N4-COL-01 (BC-2686): the day whose peak minute a bound left unchecked and the days after it, not read: the RAM
+    /// need is then not sized.
+    pub days_not_checked: usize,
 }
 
 /// The minutes (µs of their start) in which a stress tool ran, from the shared stress-tool hours
@@ -1183,7 +1283,7 @@ impl StressMinutes<'_> {
                 return Ok(MinuteStress::NotChecked);
             }
             let minutes = match crate::advice_cmd::optional(self.shared.get(self.view, hour))? {
-                Ok(rows) => Some(
+                Ok(Some(rows)) => Some(
                     rows.keys()
                         .map(|s| {
                             s.saturating_mul(1_000_000)
@@ -1192,6 +1292,11 @@ impl StressMinutes<'_> {
                         })
                         .collect(),
                 ),
+                // BOUND-FOLLOW: the evaluation's bound of block reads is spent: not read, not kept.
+                Ok(None) => {
+                    self.read.not_checked += 1;
+                    return Ok(MinuteStress::NotChecked);
+                }
                 Err(e) => {
                     self.read.error.get_or_insert(e);
                     None
@@ -1215,7 +1320,9 @@ impl StressMinutes<'_> {
 /// H1-01 (BC-991): per UTC day of `[from, to)`, the highest minute of memory use, the larger of `mem.commit` and
 /// in-use memory (`mem.total` − `mem.available`), read as per-minute envelopes; minutes in which a stress tool ran
 /// are skipped (the day's next-highest minute counts). Days with fewer than [`DAY_MIN_MINUTES`] minutes of data are
-/// left out when another day has that many.
+/// left out when another day has that many. N4-COL-01 (BC-2686): a peak-candidate minute that a bound of process-row
+/// reads left unchecked gives no peaks at all (`None`, counted in [`MinutesRead::days_not_checked`]): the peaks of
+/// the other days would understate the need, and the reads left go to the cross scan.
 fn memory_need(
     view: &StoreView,
     entries: &[SeriesEntry],
@@ -1282,16 +1389,22 @@ fn memory_need(
         days.push((day, v));
     }
     let full = days.iter().any(|(_, v)| v.len() >= DAY_MIN_MINUTES);
+    days.retain(|(_, v)| !full || v.len() >= DAY_MIN_MINUTES);
     let mut peaks: Vec<(Timestamp, u64)> = Vec::new();
-    for (_, v) in days {
-        if full && v.len() < DAY_MIN_MINUTES {
-            continue;
-        }
-        // The day's highest minute without a stress tool; a minute whose stress tool is unknown is not a candidate.
-        for (t, b) in v {
-            if stress.at(t)? == MinuteStress::None {
-                peaks.push((Timestamp::from_micros(t), b as u64));
-                break;
+    for (k, (_, v)) in days.iter().enumerate() {
+        // The day's highest minute without a stress tool; a minute whose process rows did not read is not a
+        // candidate (L3); one that a bound left unchecked ends the read with no peaks (N4-COL-01).
+        for &(t, b) in v {
+            match stress.at(t)? {
+                MinuteStress::None => {
+                    peaks.push((Timestamp::from_micros(t), b as u64));
+                    break;
+                }
+                MinuteStress::NotChecked => {
+                    stress.read.days_not_checked = days.len().saturating_sub(k);
+                    return Ok((None, stress.read));
+                }
+                MinuteStress::Tool | MinuteStress::Unreadable => {}
             }
         }
     }
@@ -1749,31 +1862,31 @@ struct RankSlice {
     nonlocal: Vec<f64>,
 }
 
-/// Whether the process `pid` at `tick` counts for the AI workload, from its stored instance and its ancestors' images
-/// (`perfy_analyze::workload::ai_image_chain`): indexed lookups, no process block decoded. A lookup that fails counts
-/// as not AI (the placement is an optional input); an interrupted one ends the read.
+/// The image of the process `pid` at `tick` when it counts for the AI workload, from its stored instance and its
+/// ancestors' images (`perfy_analyze::workload::ai_image_chain`): indexed lookups, no process block decoded. A lookup
+/// that fails counts as not AI (the placement is an optional input); an interrupted one ends the read.
 fn ai_holder(
     view: &StoreView,
     pid: u64,
     tick: i64,
     cfg: &perfy_analyze::ClassifierConfig,
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
     let interrupted = |e: String| {
         if perfy_store::interrupt::interrupted() {
             Err(format!("process instances: {e}"))
         } else {
-            Ok(false)
+            Ok(None)
         }
     };
     let Ok(pid) = i64::try_from(pid) else {
-        return Ok(false);
+        return Ok(None);
     };
     let found = match view.instances_at(pid, Timestamp::from_micros(tick)) {
         Ok(found) => found,
         Err(e) => return interrupted(e.to_string()),
     };
     let Some(first) = found.into_iter().next() else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut parent = first.parent;
     let mut chain = vec![first.image];
@@ -1793,7 +1906,20 @@ fn ai_holder(
         }
     }
     let images: Vec<&str> = chain.iter().map(String::as_str).collect();
-    Ok(perfy_analyze::workload::ai_image_chain(&images, cfg))
+    if !perfy_analyze::workload::ai_image_chain(&images, cfg) {
+        return Ok(None);
+    }
+    Ok(chain.into_iter().next())
+}
+
+/// The AI process of one AI session (LE-08): the `gpu.proc.*` holder that counts for the AI workload with the most
+/// local (dedicated) GPU memory in the session, by its image, and that memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AiProcess {
+    /// The session's start (its key among the sessions).
+    pub start: Timestamp,
+    pub image: String,
+    pub local_bytes: u64,
 }
 
 /// The AI model's placement during the AI sessions (AI.5): per second, the GPU memory (local + non-local) of the
@@ -1807,17 +1933,29 @@ fn ai_holder(
 /// time into fixed one-slot-per-second buffers with an interrupt check before each hour; each holder PID of a session
 /// is tested once, with indexed instance lookups instead of the process rows (reading every AI session's rows in full
 /// did not fit the query time-out).
+#[cfg(test)]
 fn ai_placement(
     view: &StoreView,
     entries: &[SeriesEntry],
     sessions: &[SessionSummary],
 ) -> Result<Option<AiPlacement>, String> {
+    ai_placement_read(view, entries, sessions).map(|(p, _)| p)
+}
+
+/// [`ai_placement`] with the AI process of each AI session read ([`AiProcess`], LE-08: the VRAM history files an
+/// AI session under it, with its own memory, instead of under the busiest CPU process with the adapter's).
+fn ai_placement_read(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    sessions: &[SessionSummary],
+) -> Result<(Option<AiPlacement>, Vec<AiProcess>), String> {
     use crate::advice_cmd::SLICE_SECONDS;
     let sys = EntityKey::system();
     let tags = find(entries, "label.tags", sys.as_str());
     let gpus = holders(entries);
+    let mut processes: Vec<AiProcess> = Vec::new();
     if gpus.is_empty() {
-        return Ok(None);
+        return Ok((None, processes));
     }
     let cfg = perfy_analyze::ClassifierConfig::default();
     let offload_bit = 1u64 << (Tag::Offload as u8);
@@ -1847,8 +1985,10 @@ fn ai_placement(
         let covered: i64 = slices.iter().map(|(a, b)| b.saturating_sub(*a)).sum();
         left = left.saturating_sub(covered.div_euclid(1_000_000));
         let mut session_peak: u64 = 0;
-        // The AI test of each holder PID of the session, made at its first second.
-        let mut members: BTreeMap<u64, bool> = BTreeMap::new();
+        // The session's AI process: the most local memory of an AI holder, and its image.
+        let mut session_process: Option<(u64, String)> = None;
+        // The AI test of each holder PID of the session, made at its first second: its image when it counts.
+        let mut members: BTreeMap<u64, Option<String>> = BTreeMap::new();
         for &(from, to) in &slices {
             crate::advice_cmd::checkpoint()?;
             let mut buffers = ranks.iter_mut();
@@ -1864,7 +2004,7 @@ fn ai_placement(
             }
             fill_slice(view, tags, from, to, &mut t, None)?;
             for slot in 0..SLICE_SECONDS {
-                let mut best: Option<(f64, f64)> = None;
+                let mut best: Option<(f64, f64, u64)> = None;
                 for r in &ranks {
                     let (Some(p), Some(tick)) = (r.pid.get(slot), r.ticks.get(slot)) else {
                         continue;
@@ -1888,18 +2028,29 @@ fn ai_placement(
                         .unwrap_or(0.0);
                     let pid = *p as u64;
                     let member = match members.get(&pid) {
-                        Some(m) => *m,
+                        Some(m) => m.is_some(),
                         None => {
                             let m = ai_holder(view, pid, *tick, &cfg)?;
+                            let member = m.is_some();
                             members.insert(pid, m);
-                            m
+                            member
                         }
                     };
-                    if member && best.is_none_or(|b| lv + nv > b.0 + b.1) {
-                        best = Some((lv, nv));
+                    if !member {
+                        continue;
+                    }
+                    if best.is_none_or(|b| lv + nv > b.0 + b.1) {
+                        best = Some((lv, nv, pid));
+                    }
+                    // N4-COL-08 (BC-2683): every AI holder of the second, not only the largest by local plus
+                    // non-local memory: a model offloaded to shared memory must not hide the one resident in VRAM.
+                    if session_process.as_ref().is_none_or(|(b, _)| lv as u64 > *b)
+                        && let Some(Some(image)) = members.get(&pid)
+                    {
+                        session_process = Some((lv as u64, image.clone()));
                     }
                 }
-                let Some((lv, nv)) = best else { continue };
+                let Some((lv, nv, _)) = best else { continue };
                 peak = peak.max((lv + nv) as u64);
                 session_peak = session_peak.max((lv + nv) as u64);
                 let offload = t
@@ -1915,17 +2066,27 @@ fn ai_placement(
         if session_peak > 0 {
             session_peaks.push((s.start, session_peak));
         }
+        if let Some((local_bytes, image)) = session_process.filter(|(b, _)| *b > 0) {
+            processes.push(AiProcess {
+                start: s.start,
+                image,
+                local_bytes,
+            });
+        }
     }
     if peak == 0 {
-        return Ok(None);
+        return Ok((None, processes));
     }
-    Ok(Some(AiPlacement {
-        peak_bytes: peak,
-        sessions: Peaks::of(&session_peaks),
-        offload: median(local_off)
-            .zip(median(nonlocal_off))
-            .map(|(l, n)| (l as u64, n as u64)),
-    }))
+    Ok((
+        Some(AiPlacement {
+            peak_bytes: peak,
+            sessions: Peaks::of(&session_peaks),
+            offload: median(local_off)
+                .zip(median(nonlocal_off))
+                .map(|(l, n)| (l as u64, n as u64)),
+        }),
+        processes,
+    ))
 }
 
 /// What the optional reads of [`telemetry_read`] did not cover or could not read, for the Inputs paragraph.
@@ -1941,6 +2102,9 @@ pub(crate) struct ReadNotes {
     pub memory_need_error: Option<String>,
     /// DEC-152: what the cool-start clock of X.cooling read.
     pub cool: CoolRead,
+    /// LE-08: the AI process of each AI session the placement read (the most recent [`AI_PLACEMENT_SECONDS_MAX`] AI
+    /// seconds), for the VRAM history line.
+    pub ai_processes: Vec<AiProcess>,
 }
 
 /// The Inputs line of the cool-start clock (DEC-152): what it read and what it learned; empty after a read error
@@ -1988,11 +2152,13 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
         ));
     }
     let c = &n.scan;
-    if c.hours > c.read {
+    // Hours left beyond the scan's own bound; those of the evaluation's bound of block reads are named once, with
+    // the other readers' (`advice_cmd::stress_bound_line`).
+    let beyond = c.hours.saturating_sub(c.read).saturating_sub(c.not_checked);
+    if beyond > 0 {
         out.push_str(&format!(
-            "  stress tools, thermal and power limits: {} of {} hours with memory pressure or a thermal or power \
+            "  stress tools, thermal and power limits: {beyond} of {} hours with memory pressure or a thermal or power \
              limit not checked (at most {MAX_SCAN_HOURS} h read; their power-limit seconds are estimated per minute)\n",
-            c.hours - c.read,
             c.hours
         ));
     }
@@ -2027,11 +2193,13 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
         out.push_str(&format!("  daily memory peaks: read error ({e})\n"));
     }
     let m = &n.minutes;
-    if m.not_checked > 0 {
+    // N4-COL-01: a peak minute not checked leaves the need unsized (the bound of the evaluation's block reads is
+    // named once, by `advice_cmd::stress_bound_line`).
+    if m.days_not_checked > 0 {
         out.push_str(&format!(
-            "  daily memory peaks: {} peak-candidate minutes not checked for a stress tool (process rows read for \
-             {} h, at most {})\n",
-            m.not_checked,
+            "  daily memory peaks: the peaks of {} not checked for a stress tool, so the RAM need is not sized \
+             (process rows read for {} h, at most {})\n",
+            perfy_analyze::advice::words::count(m.days_not_checked, "day", "days"),
             m.hours,
             crate::advice_cmd::STRESS_HOURS_MAX
         ));
@@ -2133,6 +2301,15 @@ pub(crate) fn telemetry_read(
     mark("telemetry: sessions and episodes");
     let (headroom, headroom_days) = headroom(view, &entries, from, to)?;
     mark("telemetry: headroom");
+    // An optional input: a failing read leaves the RAM purchase unsized, nothing else; the Inputs paragraph names it.
+    // N4-COL-01: read before the cross scan, which takes the hours it cannot read from the rollups, so that the scan
+    // cannot spend the evaluation's bound of block reads first (`advice_cmd::STRESS_BLOCKS_MAX`).
+    let (memory_need, minutes, memory_need_error) =
+        match crate::advice_cmd::optional(memory_need(view, &entries, from, to, stress))? {
+            Ok((peaks, read)) => (peaks, read, None),
+            Err(e) => (None, MinutesRead::default(), Some(e)),
+        };
+    mark("telemetry: memory need");
     // DEC-152: the cool-start clock first, an optional input (a read error leaves the per-episode reference alone).
     let (learned, cool) = match crate::advice_cmd::optional(cool_start_clock(
         view, &entries, &episodes, from, now,
@@ -2166,6 +2343,8 @@ pub(crate) fn telemetry_read(
     let mut notes = ReadNotes {
         scan,
         cool,
+        minutes,
+        memory_need_error,
         ..ReadNotes::default()
     };
     // An optional input as well: without it GAME.vram names the missing input and buys nothing; the Inputs paragraph
@@ -2182,19 +2361,8 @@ pub(crate) fn telemetry_read(
             }
         };
     mark("game VRAM");
-    // An optional input: a failing read leaves the RAM purchase unsized, nothing else; the Inputs paragraph names it.
-    let memory_need =
-        match crate::advice_cmd::optional(memory_need(view, &entries, from, to, stress))? {
-            Ok((peaks, read)) => {
-                notes.minutes = read;
-                peaks
-            }
-            Err(e) => {
-                notes.memory_need_error = Some(e);
-                None
-            }
-        };
-    mark("telemetry: memory need");
+    let (ai_placement, ai_processes) = ai_placement_read(view, &entries, &sessions)?;
+    notes.ai_processes = ai_processes;
     let telemetry = WorkloadTelemetry {
         from,
         to: now,
@@ -2202,7 +2370,7 @@ pub(crate) fn telemetry_read(
         headroom_days,
         ai_vram_peak_bytes: ai_vram.map(|p| p.highest),
         ai_vram_sessions: ai_vram,
-        ai_placement: ai_placement(view, &entries, &sessions)?,
+        ai_placement,
         days: out,
         sessions,
         episodes,

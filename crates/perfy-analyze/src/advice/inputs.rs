@@ -54,10 +54,19 @@ pub struct MemorySummary {
     pub commit_limit_at_peak_bytes: u64,
     /// Days that gave a peak (with data, and no stress tool for the whole day).
     pub peak_days: u32,
+    /// Days with data whose peak is not known (N4-COL-01, BC-2686): a bound of process-row reads left a peak
+    /// candidate unchecked, so whether a stress tool ran then is not known. The typical peak of two or more other
+    /// days is then a lower bound: it can show that the pressure recurs, never that it does not. With one other day
+    /// it is that day's peak, which may be the one extreme day (N4-DSR-F-02, BC-950), so it shows neither.
+    pub peak_days_not_checked: u32,
     /// The process with the most private bytes in the second of the typical peak, when process rows exist.
     pub peak_holder: Option<CommitHolder>,
     /// Seconds with commit ≥ 90 % of the limit (`commit_high`, [PAL]), stress-tool seconds left out.
     pub commit_high_seconds: u64,
+    /// Of [`MemorySummary::commit_high_seconds`], those whose hour no stress-tool check covered (a bound of
+    /// process-row reads; N4-DSR-F-01, BC-2730): whether a stress tool ran then is not known, so D4's 60 s do not
+    /// rest on them.
+    pub commit_high_not_checked: u64,
     /// The stress-tool seconds that were left out; `None` when no stress tool ran.
     pub stress: Option<StressCommit>,
     /// Lowest `mem.available`; `None` without a usable sample (H1-15: no data is not "plenty available").

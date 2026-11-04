@@ -4,6 +4,8 @@
 //! following a new result, the reset at a reconnection, an absurd or empty result, and the label's fit at the
 //! narrowest supported window (1024 x 768).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 
 use common::*;

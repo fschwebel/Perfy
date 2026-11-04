@@ -2,6 +2,8 @@
 //! samples (sealed and staged), history from the tiered query, top processes, efficiency statistics, and
 //! their errors.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
 use perfy_model::identity::{
     EntityKey, MetricName, SeriesDesc, SeriesId, SeriesKey, SeriesKind, SourceName,
@@ -53,6 +55,7 @@ fn process(
         gpu: None,
         session: None,
         in_run: false,
+        run_render: false,
     }
 }
 

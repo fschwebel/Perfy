@@ -119,7 +119,9 @@ pub fn names() -> Vec<&'static str> {
 }
 
 /// The charts of option `index` (0: the default charts) for the series of `model`, one source per quantity and the
-/// limits of PPT, TDC, EDC and Tctl, as the default charts are built; a chart without series is left out.
+/// limits of PPT, TDC, EDC and Tctl, as the default charts are built; a chart without series is left out. A series the
+/// service no longer collects (`Model::not_collected`: a drive removed, a GPU turned off; the catalogue keeps its
+/// series) is left out too, as on Now (LE-11, BC-2000); its earlier data stays in the picker.
 pub fn charts(model: &Model, index: usize) -> Vec<Chart> {
     let table: Vec<(&str, &[&str])> = match index.checked_sub(1) {
         None => defaults::DEFAULT_CHARTS.to_vec(),
@@ -133,7 +135,7 @@ pub fn charts(model: &Model, index: usize) -> Vec<Chart> {
             let ids: Vec<SeriesId> = model
                 .series
                 .values()
-                .filter(|s| metrics.contains(&s.metric()))
+                .filter(|s| metrics.contains(&s.metric()) && !model.not_collected(s))
                 .map(|s| s.id)
                 .collect();
             // One source per quantity (UIR-21), and the limits of PPT, TDC, EDC and Tctl (UIR-22).
