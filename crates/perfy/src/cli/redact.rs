@@ -5,10 +5,13 @@
 //! security identifiers `S-1-...` (`<sid>`), UUIDs and GUIDs (`<uuid>`), MAC addresses (`<mac>`), and the Windows
 //! user name and computer name as whole words (`<user-name>`, `<computer-name>`), and the values of interface-alias
 //! change events and inventory facts (`net.N.alias`, the user's free text: `<interface-alias>`, CR-R10-F01; the
-//! hardware report and its copied lines, HR-1). SMBIOS UUIDs, serial numbers,
-//! asset tags and disk serials never reach the client (the collector does not send them); a UUID-shaped serial
-//! would still be caught. Process image names are kept (decision). The scanners are plain byte loops (no regular
-//! expression crate).
+//! hardware report and its copied lines, HR-1). The collector reads no SMBIOS UUID, no SMBIOS, EDID or battery
+//! serial number and no asset tag, so none reaches the client. It does read each disk's serial number, which it
+//! keeps in the disk's entity key (`disk/<model>/<serial>`), and it sends the full entity keys of the catalogue to
+//! clients, disk serials, GPU PnP instance ids and interface GUIDs included. There is no serial-number class here:
+//! the export and the hardware report leave those keys out by construction (`export::entity_text`: a disk by model,
+//! a GPU by vendor and device id, an interface by position), and only a UUID-shaped serial would be caught. Process
+//! image names are kept (decision). The scanners are plain byte loops (no regular expression crate).
 
 use perfy_model::sanitize::Redaction;
 use std::path::Path;

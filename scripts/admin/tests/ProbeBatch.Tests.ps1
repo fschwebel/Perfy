@@ -95,8 +95,26 @@ try {
     Assert-That (Test-ErrorMessage { New-PerfyProbeService -Image 'C:\x.exe' -Arguments @('--redact', '%TEMP%') -WhatIf } 'percent sign') 'the probe service refuses a percent sign'
 
     # --- Probe folder: creation, quarantine of a pre-created root, -WhatIf --------------------------------
+    # #149 (BC-2908): while Perfy is installed, the real ProgramData\Perfy (the collector's data folder) is never
+    # moved aside. EventLog, a service every Windows has, stands in for the collector service: the call throws
+    # before any move, so the real folder is not touched (and -WhatIf on top).
+    $programData = Get-PerfyKnownFolder -Name ProgramData
+    $liveBefore = Test-Path -LiteralPath (Join-Path $programData 'Perfy')
+    Assert-That (Test-ErrorMessage { Initialize-PerfyProbeFolder -AdminSid $me -InstalledService 'EventLog' -WhatIf } 'Perfy is installed') 'an installed Perfy keeps its ProgramData folder'
+    Assert-That ((Test-Path -LiteralPath (Join-Path $programData 'Perfy')) -eq $liveBefore) 'the refused call changed nothing at ProgramData\Perfy'
+    Assert-That (Test-ErrorMessage { Initialize-PerfyProbeFolder -AdminSid $me -InstalledService 'a b' -WhatIf } 'does not match') 'an installed-service name with a space is refused'
+    # Review L2: after that refusal the callers' cleanup has nothing recorded: no action, nothing left, and the
+    # folder at the path untouched.
+    $untouched = Join-Path $root 'Untouched'
+    $null = New-Item -ItemType Directory -Path (Join-Path $untouched 'Perfy') -ErrorAction Stop
+    $end = Invoke-PerfyProbeFolderCleanup -Created @() -Path (Join-Path $untouched 'Perfy') -Quarantined @()
+    Assert-That ((@($end.cleanup).Count -eq 0) -and (@($end.left).Count -eq 0)) ('no cleanup after a refusal: ' + ($end | ConvertTo-Json -Compress))
+    Assert-That (Test-Path -LiteralPath (Join-Path $untouched 'Perfy') -PathType Container) 'the folder at the path is untouched'
     $data = Join-Path $root 'ProgramData'
     $null = New-Item -ItemType Directory -Path $data
+    # A test root is never the collector's folder: the guard does not apply to it.
+    $guardFree = Initialize-PerfyProbeFolder -Root $data -AdminSid $me -InstalledService 'EventLog' -WhatIf
+    Assert-That ($guardFree.probe -ceq (Join-Path $data 'Perfy\probe')) 'the guard applies to the real ProgramData only'
     $whatIf = Initialize-PerfyProbeFolder -Root $data -AdminSid $me -WhatIf
     Assert-That (-not (Test-Path -LiteralPath (Join-Path $data 'Perfy'))) 'Initialize-PerfyProbeFolder -WhatIf creates nothing'
     Assert-That ($whatIf.probe -ceq (Join-Path $data 'Perfy\probe')) 'the probe folder is <root>\Perfy\probe'

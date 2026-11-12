@@ -6,7 +6,8 @@
 //! series misses more than two of its steps.
 //!
 //! Tests inject what a trace does not hold: source statuses, an inventory, gaps with causes, the advice and a
-//! comparison (computed by the collector from its store; a trace has no store).
+//! comparison (computed by the collector from its store; a trace has no store), the history and recording settings
+//! ([`super::trace_settings`]) and an older protocol.
 
 use super::{DataSource, ErrorKind, SourceError, TopProcesses};
 use perfy_model::frame::{GroupFrame, GroupId};
@@ -44,6 +45,13 @@ pub struct TraceSource {
     sessions: Option<perfy_wire::sessions::SessionsReply>,
     /// The answer to `Health`, if set (without it: `Unsupported`).
     health: Option<perfy_wire::health::HealthReply>,
+    /// The protocol of the `HelloAck` (this build's by default; an older one makes the newer requests answer
+    /// `Unsupported` as over an older service).
+    protocol: u32,
+    /// The history and recording settings (v7; without them: `Unsupported`).
+    settings: super::trace_settings::ServedSettings,
+    /// The oldest data per retention tier (v8, item 219; without it: `Unsupported`).
+    history_span: Option<perfy_wire::settings::HistorySpan>,
 }
 
 impl TraceSource {
@@ -77,6 +85,9 @@ impl TraceSource {
             timeline: None,
             sessions: None,
             health: None,
+            protocol: perfy_wire::ui::PROTO_VERSION,
+            settings: super::trace_settings::ServedSettings::default(),
+            history_span: None,
         }
     }
 
@@ -114,6 +125,58 @@ impl TraceSource {
     pub fn with_health(mut self, health: perfy_wire::health::HealthReply) -> TraceSource {
         self.health = Some(health);
         self
+    }
+
+    /// Answers the settings requests with `settings` and the changes as the collector makes them (#87, #88).
+    pub fn with_settings(mut self, settings: perfy_wire::settings::SettingsReply) -> TraceSource {
+        self.settings = super::trace_settings::ServedSettings::served(settings);
+        self
+    }
+
+    /// Refuses every settings request with `code` and `detail` (a protocol 7 service before the settings step
+    /// answers `Unavailable`); the requests are still counted in [`TraceSource::settings_sent`].
+    pub fn with_settings_refusal(
+        mut self,
+        code: perfy_wire::ui::ErrorCode,
+        detail: &str,
+    ) -> TraceSource {
+        self.settings.set_refusal(code, detail);
+        self
+    }
+
+    /// Alters every encoded settings answer before it is decoded (a hostile or newer service).
+    pub fn with_settings_tamper(mut self, tamper: super::trace_settings::Tamper) -> TraceSource {
+        self.settings.set_tamper(tamper);
+        self
+    }
+
+    /// Answers `HistorySpan` with `span` (v8, item 219).
+    pub fn with_history_span(mut self, span: perfy_wire::settings::HistorySpan) -> TraceSource {
+        self.history_span = Some(span);
+        self
+    }
+
+    /// Acknowledges `Hello` with protocol `protocol` (an older service).
+    pub fn with_protocol(mut self, protocol: u32) -> TraceSource {
+        self.protocol = protocol;
+        self
+    }
+
+    /// The settings requests that reached the service, in order, shared with the test.
+    pub fn settings_sent(&self) -> std::sync::Arc<std::sync::Mutex<Vec<perfy_wire::ui::Request>>> {
+        self.settings.sent()
+    }
+
+    fn settings_answer(
+        &mut self,
+        request: perfy_wire::ui::Request,
+    ) -> Result<perfy_wire::settings::SettingsReply, SourceError> {
+        self.require()?;
+        let ack = HelloAck {
+            proto_version: self.protocol,
+            build_id: perfy_ipc::client::build_id(),
+        };
+        self.settings.answer(&ack, request, self.now)
     }
 
     /// Moves "now" (frames after it are not served).
@@ -343,7 +406,7 @@ impl DataSource for TraceSource {
         self.connected = true;
         self.pushes.clear();
         Ok(HelloAck {
-            proto_version: perfy_wire::ui::PROTO_VERSION,
+            proto_version: self.protocol,
             build_id: perfy_ipc::client::build_id(),
         })
     }
@@ -640,6 +703,35 @@ impl DataSource for TraceSource {
         self.health.ok_or_else(|| {
             SourceError::new(ErrorKind::Unsupported, "a recorded trace has no health")
         })
+    }
+
+    fn settings(&mut self) -> Result<perfy_wire::settings::SettingsReply, SourceError> {
+        self.settings_answer(perfy_wire::ui::Request::Settings)
+    }
+
+    fn history_span(&mut self) -> Result<perfy_wire::settings::HistorySpan, SourceError> {
+        self.require()?;
+        match self.history_span {
+            Some(span) if self.protocol >= 8 => Ok(span),
+            _ => Err(SourceError::new(
+                ErrorKind::Unsupported,
+                "a recorded trace has no history span",
+            )),
+        }
+    }
+
+    fn set_retention(
+        &mut self,
+        choice: perfy_model::retention::Choice,
+    ) -> Result<perfy_wire::settings::SettingsReply, SourceError> {
+        self.settings_answer(perfy_wire::ui::Request::SetRetention { choice })
+    }
+
+    fn set_recording(
+        &mut self,
+        on: bool,
+    ) -> Result<perfy_wire::settings::SettingsReply, SourceError> {
+        self.settings_answer(perfy_wire::ui::Request::SetRecording { on })
     }
 
     fn top_processes(&mut self) -> Result<Option<TopProcesses>, SourceError> {

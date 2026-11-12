@@ -5,7 +5,7 @@
 who = "Perfy maintainers"
 criteria = "safe-to-deploy"
 version = "0.8.12"
-notes = "Perfy own full audit (M5.0.2, 2026-10-04). Reviewed build.rs, lib.rs, operations.rs, convert.rs, random_state.rs and grepped all of src for the features no-rng and std on x86_64-pc-windows-msvc with target-cpu=x86-64-v3. build.rs only reads CARGO_CFG_TARGET_ARCH, asks version_check whether specialize is supported (version_check runs rustc --version) and emits cfg lines; no file writes, no network. No runtime powerful imports (no env, fs, process, FFI). 7 unsafe blocks, all SIMD intrinsics in operations.rs on values or on a pointer from a valid &mut u128; 3 compile for this target (ssse3 shuffle, sse2 add, sse2 load/store), the AES-NI ones do not because x86-64-v3 does not enable aes, so the fallback hasher is used. Conversions use zerocopy::transmute! and checked slice reads. With no-rng the hash keys are fixed constants plus an ASLR-derived counter, so HashDoS resistance is weak; acceptable for UI-internal maps. ARM AES paths, getrandom and const-random features not in scope."
+notes = "Perfy own full audit (M5.0.2, 2026-10-04). Reviewed build.rs, lib.rs, operations.rs, convert.rs, random_state.rs and grepped all of src for the features no-rng and std on x86_64-pc-windows-msvc with target-cpu=x86-64-v3. build.rs only reads CARGO_CFG_TARGET_ARCH, asks version_check whether specialize is supported (version_check runs rustc --version) and emits cfg lines; no file writes, no network. No runtime powerful imports (no env, fs, process, FFI). 7 unsafe blocks, all SIMD intrinsics in operations.rs on values or on a pointer from a valid &mut u128; 3 compile for this target (ssse3 shuffle, sse2 add, sse2 load/store), the AES-NI ones do not because x86-64-v3 does not enable aes, so the fallback hasher is used (2026-11-11, DEC-195: the build now targets x86-64-v2, which also enables SSSE3 and SSE2 and not aes, so the same paths compile). Conversions use zerocopy::transmute! and checked slice reads. With no-rng the hash keys are fixed constants plus an ASLR-derived counter, so HashDoS resistance is weak; acceptable for UI-internal maps. ARM AES paths, getrandom and const-random features not in scope."
 
 [[audits.amd-adlx]]
 who = "Perfy maintainers"
@@ -179,7 +179,7 @@ notes = "Publisher rerunio (crates.io user 197939, 'Rerun', co-owner of the egui
 [[trusted.egui_plot]]
 criteria = "safe-to-deploy"
 user-id = 197939 # Rerun (rerunio)
-start = "2025-02-14"
+start = "2024-12-17"
 end = "2027-09-30"
 notes = "Publisher rerunio (crates.io user 197939, 'Rerun', co-owner of the egui crates with emilk; sole owner of kittest) (DEC-58). UI and dev only: perfy.exe and its AccessKit UI tests; never in the collector, broker, agent or probe trees (graph test). No registry audits any egui crate. Re-approved at every security gate by the user; expires 2027-09-30."
 

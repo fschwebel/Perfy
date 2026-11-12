@@ -133,8 +133,11 @@ try {
     # --- reader SID shape (SG2-40; the custom action's own rule) -------------------------------------------------
     Assert-That (Test-PerfyReaderSidShape -Sid $reader) 'a canonical account SID is accepted'
     Assert-That (Test-PerfyReaderSidShape -Sid 'S-1-5-21-0-1-2-500') 'a zero part is accepted'
+    # Item 211 (D-08): a Microsoft Entra ID account (S-1-12-1 and four sub-authorities) can be the reader.
+    Assert-That (Test-PerfyReaderSidShape -Sid 'S-1-12-1-1111111111-2222222222-3333333333-4294967295') 'a Microsoft Entra account SID is accepted'
+    Assert-That (Test-PerfySid -Sid 'S-1-12-1-1-2-3-4') 'a Microsoft Entra account SID is an account SID'
     foreach ($bad in 'S-1-5-18', 'S-1-5-21-1-2-3', 'S-1-5-21-01-2-3-4', 'S-1-5-21-1-2-3-4294967296', 'S-1-5-21-1-2-3-4 ',
-        'S-1-12-1-1-2-3-4', 'S-1-5-21-1-2-3-4)(A;;FA;;;WD', '') {
+        'S-1-12-1-1-2-3', 'S-1-12-1-1-2-3-4-5', 'S-1-12-2-1-2-3-4', 'S-1-12-1-01-2-3-4', 'S-1-5-21-1-2-3-4)(A;;FA;;;WD', '') {
         Assert-That (-not (Test-PerfyReaderSidShape -Sid $bad)) ('refused reader SID: ' + $bad)
     }
     Assert-That ((Get-PerfyReaderSid) -ceq $me) 'the helper prints the non-elevated session user SID'
@@ -357,7 +360,7 @@ try {
         memberships = [ordered]@{ 'S-1-5-32-544' = (& $member $false); 'S-1-5-32-558' = (& $member $true); 'S-1-5-32-559' = (& $member $true) }
         perfyKey    = [ordered]@{ values = [string[]]@('ReaderSid', 'StartMenuShortcut'); subkeys = [string[]]@(); reader = $reader; dacl = (ConvertTo-PerfyCanonicalDacl -Sddl 'D:P(A;CI;KA;;;S-1-5-18)(A;CI;KA;;;S-1-5-32-544)(A;CI;KR;;;S-1-5-32-545)(A;CI;KR;;;S-1-5-80-571165717-1733123474-1306267671-3442470543-793156743)') }
         runValue    = '"C:\Program Files\Perfy\perfy-agent.exe" --supervise'
-        eventSource = [ordered]@{ messageFile = 'C:\Program Files\Perfy\perfy-collector.exe'; types = 7 }
+        eventSource = [ordered]@{ messageFile = '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll'; types = 7 }
         installFolder = [string[]]@('perfy-agent.exe', 'perfy-collector.exe', 'perfy.exe')
         installFolderExists = $true
         dataEntries = [string[]]@('Perfy')
@@ -386,6 +389,18 @@ try {
     $keptKey.pawnioDir = ''
     $p = @(Get-PerfyInstalledStateProblem -State $kept -ReaderSid $reader -Features @('FrameTiming'))
     Assert-That ($p.Count -eq 0) ('the Disabled records may stay without Broker: ' + ($p -join '; '))
+    # Item 211 (D-03): with Broker, RmsdkDir is compared with -RmsdkDir ('' = absent: PawnIO alone on a CPU that is
+    # not AMD's); the default is the pinned SDK folder.
+    $alone = [ordered]@{}; foreach ($k in $installed.Keys) { $alone[$k] = $installed[$k] }
+    $aloneKey = [ordered]@{}; foreach ($k in $installed.perfyKey.Keys) { $aloneKey[$k] = $installed.perfyKey[$k] }
+    $aloneKey.values = [string[]]@('PawnioDir', 'ReaderSid', 'StartMenuShortcut')
+    $aloneKey.rmsdkDir = ''
+    $aloneKey.pawnioDir = 'C:\Program Files\PawnIO'
+    $alone.perfyKey = $aloneKey
+    $p = (Get-PerfyInstalledStateProblem -State $alone -ReaderSid $reader -Features @('FrameTiming', 'Broker') -PawnioDir 'C:\Program Files\PawnIO') -join ';'
+    Assert-That ($p.Contains('RmsdkDir is absent, not C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin')) ('a missing SDK folder is reported by default: ' + $p)
+    $p = (Get-PerfyInstalledStateProblem -State $alone -ReaderSid $reader -Features @('FrameTiming', 'Broker') -RmsdkDir '' -PawnioDir 'C:\Program Files\PawnIO') -join ';'
+    Assert-That (-not $p.Contains('RmsdkDir') -and -not $p.Contains('PawnioDir')) ('PawnIO alone passes with -RmsdkDir empty: ' + $p)
     $live = Get-PerfyMachineState
     Assert-That ($live.products -is [string[]]) 'the machine state keeps the product list an array, even when empty'
     $installed.memberships['S-1-5-32-544'] = & $member $true
@@ -414,7 +429,7 @@ try {
     $p = @(Get-PerfyRemovedStateProblem -State $clean -Now $now)
     Assert-That ($p.Count -eq 0) ('a clean uninstall with this run''s and a 6-day-old staging folder passes: ' + ($p -join '; '))
     $cases = @(
-        @('brokerEventSource', [ordered]@{ messageFile = 'C:\Program Files\Perfy\perfy-broker.exe'; types = 7 }, 'the PerfyBroker event source remains'),
+        @('brokerEventSource', [ordered]@{ messageFile = '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll'; types = 7 }, 'the PerfyBroker event source remains'),
         @('exploitProtection', [string[]]@('Registry64:perfy-collector.exe'), 'Exploit-protection entries remain: Registry64:perfy-collector.exe'),
         @('pipes', [string[]]@('Perfy.Collector.v1'), 'pipes remain: Perfy.Collector.v1'),
         @('etw', [ordered]@{ read = $true; perfyPm = $true; detail = '' }, 'the Perfy_PM ETW session remains'),

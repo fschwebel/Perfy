@@ -8,7 +8,7 @@
 #   Phase bios    : for every MS code 7C30-7C99, 7D00-7D99, 7E00-7E99 and 7F00-7F49, probes the BIOS archives
 #                   bos_exe/mb/<code>v<ver>.zip with a 4 KiB range request. The archive head holds MSI's release
 #                   note ("<model> (MS-xxxx) Vx.yy BIOS Release", release date) and the ROM entry, whose extension
-#                   is the SMBIOS BIOS version (E7E49AMSI.1A20 = 1.A50) and whose date is the BIOS build date that
+#                   is the SMBIOS BIOS version (E7E49AMSI.1A50 = 1.A50) and whose date is the BIOS build date that
 #                   Windows reports. Each BIOS line (1.x, 2.x) is walked to its newest version; each line can be a
 #                   different board sharing the MS code. -Deep re-probes codes without a hit with a wider finder
 #                   (early versions are sometimes removed). Result: raw\boards\<code>.json.

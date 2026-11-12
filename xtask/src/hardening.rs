@@ -82,12 +82,7 @@ pub const BINARY_DLLS: &[(&str, &[&str])] = &[
         // they keep the broker's import surface small and a Win32k disable possible (BC-76; the broker does not
         // disable Win32k since SG3B-F02); the helper's COM preset resolves ole32 at run time (`perfy_win::comsec`).
         "perfy-broker",
-        &[
-            "advapi32.dll",
-            "wintrust.dll",
-            "crypt32.dll",
-            "vcruntime140_1.dll",
-        ],
+        &["advapi32.dll", "wintrust.dll", "crypt32.dll"],
     ),
     (
         // M4a agent (measured on the release build): its session window, foreground window and input idle
@@ -109,15 +104,7 @@ pub const BINARY_DLLS: &[(&str, &[&str])] = &[
         // M0b.5 Ryzen Master probe: RAPL (pdh), SCM queries and token (advapi32), vendor signature checks
         // (wintrust, crypt32). No ole32: the COM security preset resolves it at run time since M4b (SG3B-F12).
         "rm_probe",
-        &[
-            "pdh.dll",
-            "advapi32.dll",
-            "wintrust.dll",
-            "crypt32.dll",
-            // C++ exception handling of the rmsdk shim (`/EHsc`, `__CxxFrameHandler4`), linked only with the
-            // `rmsdk` feature; resolved from System32 like every import (/DEPENDENTLOADFLAG, SG1-F10).
-            "vcruntime140_1.dll",
-        ],
+        &["pdh.dll", "advapi32.dll", "wintrust.dll", "crypt32.dll"],
     ),
 ];
 
@@ -140,13 +127,9 @@ pub const FORBIDDEN_DLLS: &[&str] = &[
     "webio.dll",
 ];
 
-/// System DLLs any Perfy executable may import (Rust standard library and the VC runtime).
-pub const ALLOWED_DLLS: &[&str] = &[
-    "kernel32.dll",
-    "ntdll.dll",
-    "bcryptprimitives.dll",
-    "vcruntime140.dll",
-];
+/// System DLLs any Perfy executable may import (Rust standard library). No VC runtime DLL (`vcruntime140*`,
+/// `msvcp140*`): it is linked into every executable (DEC-186), and the Universal CRT comes through its API sets.
+pub const ALLOWED_DLLS: &[&str] = &["kernel32.dll", "ntdll.dll", "bcryptprimitives.dll"];
 
 /// Prefixes of Windows API-set DLL names that are allowed (resolved by the loader to System32 DLLs).
 pub const ALLOWED_PREFIXES: &[&str] = &["api-ms-win-crt-", "api-ms-win-core-"];
@@ -459,6 +442,79 @@ pub fn run(list_imports: bool) -> bool {
     ok
 }
 
+/// `cargo xtask hardening --rmsdk-probe` (M0b5C-F02, #148): the staged `rm_probe.exe` is the release build with
+/// feature `rmsdk`, which [`run`] does not build. Builds it alone in a fresh folder
+/// (`target\hardening\cargo-rmsdk-probe`) with the package's remapped paths and the SDK headers of
+/// `PERFY_RMSDK_DIR`, checks it as the package checks its rmsdk broker (image flags, imports within
+/// `rm_probe`'s allow-list, manifest, icon, no test-double code, the shim present) and prints its path and
+/// SHA-256, the value `cargo xtask stage --payload` takes.
+pub fn rmsdk_probe() -> bool {
+    match rmsdk_probe_build() {
+        Ok((exe, hash)) => {
+            println!(
+                "hardening: rm_probe.exe (feature rmsdk) ok: {} sha256 {hash}",
+                exe.display()
+            );
+            true
+        }
+        Err(e) => {
+            eprintln!("hardening: {e}");
+            false
+        }
+    }
+}
+
+fn rmsdk_probe_build() -> Result<(std::path::PathBuf, String), String> {
+    let repo = crate::repo_root();
+    let sdk = crate::msi::rmsdk_input(std::env::var_os(crate::msi::RMSDK_ENV))?;
+    let target = repo
+        .join("target")
+        .join("hardening")
+        .join("cargo-rmsdk-probe");
+    if target.exists() {
+        std::fs::remove_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+    }
+    let remap = crate::remap::release_config(&repo)?;
+    let status = std::process::Command::new(env!("CARGO"))
+        .current_dir(&repo)
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "--offline",
+            "--quiet",
+            "--target-dir",
+        ])
+        .arg(&target)
+        .args(&remap)
+        .args([
+            "--package",
+            "perfy-broker",
+            "--features",
+            "rmsdk",
+            "--bin",
+            "rm_probe",
+        ])
+        .env(crate::msi::RMSDK_ENV, &sdk)
+        .status()
+        .map_err(|e| format!("cannot run cargo: {e}"))?;
+    if !status.success() {
+        return Err("the release build of rm_probe with feature rmsdk failed".into());
+    }
+    let exe = target
+        .join(crate::inventory::TARGET)
+        .join("release")
+        .join("rm_probe.exe");
+    let bytes = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    let mut problems = exe_problems("rm_probe", &bytes, binary_dlls("rm_probe"));
+    problems.extend(crate::msi::rmsdk_build_problems(&bytes));
+    if !problems.is_empty() {
+        return Err(format!("rm_probe.exe: {}", problems.join("; ")));
+    }
+    let hash = crate::sha256::hex(&crate::sha256::sha256(&bytes));
+    Ok((exe, hash))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,7 +541,6 @@ mod tests {
             "KERNEL32.dll",
             "ntdll.dll",
             "bcryptprimitives.dll",
-            "VCRUNTIME140.dll",
             "api-ms-win-crt-runtime-l1-1-0.dll",
             "api-ms-win-core-synch-l1-2-0.dll",
         ]);
@@ -522,17 +577,20 @@ mod tests {
         assert_eq!(import_problems(&shell, binary_dlls("perfy-agent")).len(), 4);
     }
 
+    /// DEC-186: the VC runtime is linked into every executable, so an import of it means a build that lost
+    /// `+crt-static`, and a machine without the redistributable would refuse to start it.
     #[test]
-    fn the_cxx_exception_runtime_is_allowed_only_for_the_shim_hosts() {
-        let dlls = names(&["KERNEL32.dll", "VCRUNTIME140_1.dll"]);
-        assert!(import_problems(&dlls, binary_dlls("rm_probe")).is_empty());
-        assert!(import_problems(&dlls, binary_dlls("perfy-broker")).is_empty());
-        for other in ["perfy-collector", "perfy-probe", "perfy-agent"] {
-            assert_eq!(
-                import_problems(&dlls, binary_dlls(other)).len(),
-                1,
-                "{other}"
-            );
+    fn no_executable_may_import_the_vc_runtime() {
+        let dlls = names(&["VCRUNTIME140.dll", "VCRUNTIME140_1.dll", "MSVCP140.dll"]);
+        for bin in [
+            "perfy",
+            "perfy-collector",
+            "perfy-broker",
+            "perfy-agent",
+            "perfy-probe",
+            "rm_probe",
+        ] {
+            assert_eq!(import_problems(&dlls, binary_dlls(bin)).len(), 3, "{bin}");
         }
     }
 

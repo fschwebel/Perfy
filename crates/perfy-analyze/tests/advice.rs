@@ -593,7 +593,7 @@ fn after_a_bios_flash_the_resets_and_the_watch_raise_alerts() {
     golden("after-bios-flash", &a);
 }
 
-/// The inventory history of 2026-10-16 (#85, live audit LE-03): the BIOS flashed 5 days ago with both GPUs listed
+/// The inventory history of #85 (live audit LE-03): the BIOS flashed 5 days ago with both GPUs listed
 /// (the integrated 1002:13C0 at `gpu.0`, the discrete 1002:7550 at `gpu.1` with Resizable BAR on), then the
 /// integrated GPU turned off 2 days ago, so the discrete GPU moved to `gpu.0`. The change lines are the stored ones
 /// of that day.
@@ -840,6 +840,8 @@ fn cpu_family_fixtures_get_the_family_wording_of_the_day_0_rules() {
         ("cpu-core-ultra-9-285k", [I, N, K, K, N]),
         ("cpu-ryzen-7-7700x", [K, N, K, N, N]),
         ("cpu-ryzen-9-7950x", [K, N, K, N, N]),
+        // CPU-SUPPORT: a server processor in a cloud virtual machine; D14 does not apply to a server.
+        ("cpu-xeon-platinum-8259cl", [I, N, N, N, N]),
     ] {
         let a = cpu_items(name);
         let got: Vec<State> = CPU_RULES.iter().map(|r| state(&a, *r)).collect();
@@ -936,12 +938,45 @@ fn cpu_telemetry_gives_the_power_limit_and_integrated_graphics_advice() {
     golden("cpu-ryzen-5-8600g-with-card", &a);
 }
 
+/// CPU-SUPPORT (2026-11-09): with power limits read on a server processor (4095 W, the value that makes D14 advise
+/// on a desktop board), D14 does not apply and names no desktop profile: a server's limits are its firmware's, and
+/// Intel publishes the TDP only.
+#[test]
+fn d14_does_not_apply_to_a_server_processor() {
+    let broker = CpuTelemetry {
+        power_limits: Some(PowerLimitSummary {
+            from: ts(7),
+            to: ts(0),
+            throttle_seconds: 7 * DAY as u64,
+            pl1_w: Some(4095.875),
+            pl2_w: Some(4095.875),
+            tau_s: Some(1.0),
+        }),
+        ..CpuTelemetry::default()
+    };
+    let a = cpu_items_with("cpu-xeon-platinum-8259cl", &[], &broker);
+    let d14 = a.item(RuleId::D14, Check::DayZero).expect("D14");
+    assert_eq!(d14.state, State::NotApplicable);
+    assert!(
+        d14.summary
+            .starts_with("The Xeon Platinum 8259CL is a server processor:"),
+        "{}",
+        d14.summary
+    );
+    assert_eq!(d14.actions, Vec::<String>::new());
+}
+
 /// CS-C6 (cpu-support.md §7.1, §8.3): on the CPU fixtures, with and without CPU telemetry, no day-0 text (titles and
 /// evidence included) names what the family lacks or AMD's names on Intel, and none gives a value for a setting the
 /// user decides (`words::problems`, part of `wording_problems`).
 #[test]
 fn day_0_texts_on_other_cpus_never_name_what_the_family_lacks() {
-    const INTEL: [&str; 3] = ["cpu-i9-13900k", "cpu-i5-12400f", "cpu-core-ultra-9-285k"];
+    const INTEL: [&str; 4] = [
+        "cpu-i9-13900k",
+        "cpu-i5-12400f",
+        "cpu-core-ultra-9-285k",
+        "cpu-xeon-platinum-8259cl",
+    ];
     const AMD: [&str; 5] = [
         "cpu-ryzen-7-9800x3d",
         "cpu-ryzen-9-9950x3d2",
@@ -1029,7 +1064,7 @@ fn day_0_texts_on_other_cpus_never_name_what_the_family_lacks() {
 const POOL: &[(&str, &[&str])] = &[
     (
         "bios.date",
-        &["2025-02-14", "2026-09-03", "12/17/2024", "soon"],
+        &["2025-02-14", "2026-09-03", "02/14/2025", "soon"],
     ),
     ("bios.version", &["1.A50"]),
     (

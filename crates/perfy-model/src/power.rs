@@ -156,11 +156,39 @@ impl Certification {
 /// Least and greatest rated power accepted, W.
 pub const RATED_W_RANGE: (f64, f64) = (200.0, 3000.0);
 
-/// The power supply the estimate uses: its certification and its rated power.
+/// What supplies the PC (item 220): a certified desktop power supply, or a laptop's power adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Supply {
+    Certified(Certification),
+    /// A laptop's external power adapter: [`LAPTOP_ADAPTER_CURVE`] and the [`LAPTOP`] allowance.
+    LaptopAdapter,
+}
+
+/// The rated power of the assumed laptop adapter, W [P]: the common size of thin laptops' adapters (45-90 W).
+pub const LAPTOP_ADAPTER_W: f64 = 65.0;
+
+/// The efficiency of a laptop's power adapter [P] (item 220): about 88 % from a quarter of its rating up, less below.
+/// External adapters of 49-250 W must average 87-88 % in the US (DoE Level VI) and the EU (Ecodesign); the points
+/// are an assumption, not a measured curve.
+pub const LAPTOP_ADAPTER_CURVE: Curve = Curve {
+    key: "laptop_adapter",
+    name: "laptop power adapter",
+    source: "assumed: the 87-88 % average efficiency external adapters of 49-250 W must reach (US DoE Level VI, EU \
+             Ecodesign), lower at light load",
+    points: &[
+        (0.05, 0.75),
+        (0.1, 0.82),
+        (0.25, 0.87),
+        (0.5, 0.88),
+        (1.0, 0.88),
+    ],
+};
+
+/// The power supply the estimate uses: what it is, its rated power, and the rest-of-PC allowance of that kind of PC.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Psu {
-    pub certification: Certification,
-    /// Within [`RATED_W_RANGE`].
+    pub supply: Supply,
+    /// Within [`RATED_W_RANGE`] for a certified supply; [`LAPTOP_ADAPTER_W`] for a laptop's adapter.
     rated_w: f64,
 }
 
@@ -169,7 +197,7 @@ impl Psu {
     pub fn new(certification: Certification, rated_w: f64) -> Option<Psu> {
         (rated_w.is_finite() && (RATED_W_RANGE.0..=RATED_W_RANGE.1).contains(&rated_w)).then_some(
             Psu {
-                certification,
+                supply: Supply::Certified(certification),
                 rated_w,
             },
         )
@@ -180,12 +208,44 @@ impl Psu {
         Psu::new(Certification::Plus80(tier), rated_w)
     }
 
+    /// The assumed adapter of a laptop (item 220): [`LAPTOP_ADAPTER_W`], [`LAPTOP_ADAPTER_CURVE`].
+    pub fn laptop_adapter() -> Psu {
+        Psu {
+            supply: Supply::LaptopAdapter,
+            rated_w: LAPTOP_ADAPTER_W,
+        }
+    }
+
     pub fn rated_w(&self) -> f64 {
         self.rated_w
     }
 
+    /// The certification of a certified supply; `None` for a laptop's adapter.
+    pub fn certification(&self) -> Option<Certification> {
+        match self.supply {
+            Supply::Certified(c) => Some(c),
+            Supply::LaptopAdapter => None,
+        }
+    }
+
     pub fn curve(&self) -> &'static Curve {
-        self.certification.curve()
+        match self.supply {
+            Supply::Certified(c) => c.curve(),
+            Supply::LaptopAdapter => &LAPTOP_ADAPTER_CURVE,
+        }
+    }
+
+    /// "80 PLUS Gold", "laptop power adapter".
+    pub fn label(&self) -> &'static str {
+        self.curve().name
+    }
+
+    /// The rest-of-PC allowance of the PC this supply feeds: [`LAPTOP`] for a laptop's adapter, [`DESKTOP`] otherwise.
+    pub fn allowance(&self) -> Allowance {
+        match self.supply {
+            Supply::Certified(_) => DESKTOP,
+            Supply::LaptopAdapter => LAPTOP,
+        }
     }
 }
 
@@ -268,6 +328,40 @@ pub const IDLE_ALLOWANCE_W: f64 = 40.0;
 /// The rest of the PC under load (memory, drives and fans work harder), W [P].
 pub const LOAD_ALLOWANCE_W: f64 = 60.0;
 
+/// The rest-of-PC allowance of a kind of PC, W [P] (DEC-145, item 220).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Allowance {
+    pub idle_w: f64,
+    pub load_w: f64,
+}
+
+/// A desktop's rest of the PC: board, memory, drives, fans and USB.
+pub const DESKTOP: Allowance = Allowance {
+    idle_w: IDLE_ALLOWANCE_W,
+    load_w: LOAD_ALLOWANCE_W,
+};
+
+/// A laptop's rest of the PC (item 220): screen, memory, SSD, Wi-Fi and fan; a laptop idles at about 5-10 W in all
+/// [P].
+pub const LAPTOP: Allowance = Allowance {
+    idle_w: 4.0,
+    load_w: 10.0,
+};
+
+impl Allowance {
+    /// The allowance at `load` ([`busiest`]): `idle_w` up to [`RAMP_FROM`], `load_w` from [`RAMP_TO`], on the
+    /// straight line between them; an unknown load takes `load_w` (the larger one).
+    pub fn at(&self, load: Option<f64>) -> f64 {
+        match load.filter(|v| v.is_finite()) {
+            None => self.load_w,
+            Some(l) => {
+                let t = ((l - RAMP_FROM) / (RAMP_TO - RAMP_FROM)).clamp(0.0, 1.0);
+                self.idle_w + (self.load_w - self.idle_w) * t
+            }
+        }
+    }
+}
+
 /// The load (0-1) up to which the allowance is [`IDLE_ALLOWANCE_W`] (DEC-145) [P].
 pub const RAMP_FROM: f64 = 0.05;
 
@@ -286,13 +380,7 @@ pub fn busiest(cpu_busy: Option<f64>, gpu_busy: Option<f64>) -> Option<f64> {
 /// estimate a little and the same loads give the same allowance on every view. An unknown load takes the load
 /// allowance (the larger one).
 pub fn allowance_w(load: Option<f64>) -> f64 {
-    match load.filter(|v| v.is_finite()) {
-        None => LOAD_ALLOWANCE_W,
-        Some(l) => {
-            let t = ((l - RAMP_FROM) / (RAMP_TO - RAMP_FROM)).clamp(0.0, 1.0);
-            IDLE_ALLOWANCE_W + (LOAD_ALLOWANCE_W - IDLE_ALLOWANCE_W) * t
-        }
-    }
+    DESKTOP.at(load)
 }
 
 /// Greatest input power accepted, W: above it the reading is not a real CPU or graphics card.
@@ -356,7 +444,7 @@ pub fn estimate(psu: &Psu, inputs: &Inputs) -> Result<Estimate, Missing> {
     for (i, v) in inputs.gpu_w.iter().enumerate() {
         gpu_w += checked(Input::Gpu(i), *v)?;
     }
-    let rest_w = allowance_w(inputs.load);
+    let rest_w = psu.allowance().at(inputs.load);
     let dc_w = cpu_w + gpu_w + rest_w;
     let rated = psu.rated_w();
     // A rated power is never 0 (`Psu::tier`, the model table); the fallback keeps the division finite.
@@ -500,7 +588,7 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), Certification::ALL.len(), "unique keys");
-        assert_eq!(Certification::from_key("bequiet_dark_power_13_1000"), None);
+        assert_eq!(Certification::from_key("some_model_1000"), None);
         for t in Tier::ALL {
             assert_eq!(Tier::from_key(t.key()), Some(t));
         }
@@ -584,12 +672,46 @@ mod tests {
         }
     }
 
+    /// Item 220: the assumed laptop adapter has its own curve and the laptop allowance, so an idle laptop reads a
+    /// few watts, not a desktop's 40 W rest of the PC.
+    #[test]
+    fn a_laptop_adapter_uses_the_laptop_allowance_and_its_curve() {
+        let psu = Psu::laptop_adapter();
+        assert_eq!(psu.certification(), None);
+        assert_eq!(psu.label(), "laptop power adapter");
+        assert_eq!(psu.allowance(), LAPTOP);
+        let idle = estimate(
+            &psu,
+            &Inputs {
+                cpu_w: Some(2.0),
+                gpu_w: vec![],
+                load: Some(0.01),
+            },
+        )
+        .unwrap();
+        assert_eq!(idle.rest_w, 4.0);
+        assert!((5.0..=10.0).contains(&idle.wall_w), "{idle:?}");
+        let busy = estimate(
+            &psu,
+            &Inputs {
+                cpu_w: Some(25.0),
+                gpu_w: vec![],
+                load: Some(1.0),
+            },
+        )
+        .unwrap();
+        assert_eq!(busy.rest_w, 10.0);
+        assert!((busy.efficiency.value - 0.875).abs() < 0.01, "{busy:?}");
+        let desktop = Psu::tier(Tier::Gold, 750.0).unwrap();
+        assert_eq!(desktop.allowance(), DESKTOP);
+    }
+
     /// A power supply needs a rated power inside the range; its certification gives its curve.
     #[test]
     fn a_power_supply_is_a_certification_and_a_rated_power() {
         for c in Certification::ALL {
             let psu = Psu::new(c, 750.0).expect("a power supply");
-            assert_eq!((psu.certification, psu.rated_w()), (c, 750.0));
+            assert_eq!((psu.certification(), psu.rated_w()), (Some(c), 750.0));
             assert_eq!(psu.curve().key, c.key());
             assert!(Psu::new(c, RATED_W_RANGE.0).is_some());
             assert!(Psu::new(c, RATED_W_RANGE.1).is_some());
@@ -616,8 +738,7 @@ mod tests {
     }
 
     /// 120 W CPU + 280 W graphics card + 60 W for the rest is 460 W DC. On 80 PLUS Titanium at 46 % of 1 000 W
-    /// that is 95.7 % and about 481 W at the wall (the estimate the Dark Power 13 1000 W setting gave before
-    /// DEC-146); on Cybenetics ETA Gold, 92.5 % and about 497 W.
+    /// that is 95.7 % and about 481 W at the wall; on Cybenetics ETA Gold, 92.5 % and about 497 W.
     #[test]
     fn the_wall_power_is_the_dc_load_over_the_efficiency() {
         let inputs = inputs(Some(120.0), &[Some(280.0)], BUSY);

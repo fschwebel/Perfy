@@ -81,7 +81,8 @@ pub const DIMM_PERIOD: Duration = Duration::from_secs(5);
 /// Longest wait for a bus mutex; then the cycle is retried once ([`CONTENDED_RETRY`]) or skipped as contended.
 pub const LOCK_WAIT: Duration = Duration::from_millis(100);
 /// The retry of a cycle whose bus mutex stayed held for the whole wait, after that wait: the Ryzen Master
-/// helper's retry, so that a short hold by another tool (HWiNFO64, MSI Center) does not cost the whole period.
+/// helper's retry, so that a short hold by another tool holding the bus lock (HWiNFO, a board vendor's utility)
+/// does not cost the whole period.
 pub const CONTENDED_RETRY: Duration = super::rmsdk_helper::CONTENDED_RETRY;
 /// The latest a retry may run after its time (R20-F01): later, the loop stalled, and the retry is dropped as
 /// contended. A Super I/O retry then starts at most 0.85 s after the timed-out attempt began (0.1 s wait, 0.25 s

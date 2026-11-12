@@ -794,14 +794,14 @@ ancestor ACLs, SHA-256 on a held handle, version, signer, no network revocation 
 |---|---|---|---|---|
 | Ryzen Master Monitoring SDK (public) | 3.1.1.5478, installed by the user at M0b | AMD SDK licence; never redistributed; its headers are read only at build time from the user's SDK folder (`PERFY_RMSDK_DIR`) | `--helper rmsdk` under the broker | Advanced Micro Devices (embedded Authenticode) |
 | Ryzen Master Monitoring SDK, as installed (checked read-only 2026-10-03) | 3.1.1.5478 in `C:\Program Files\AMD\RyzenMasterMonitoringSDK\` (`AMDRMMONITORSDKPATH`); `bin\Device.dll` SHA-256 8DB02788D268AAEC250B332BF343AF49CF6562AC101F1FC2F170F0BBB81BB497, `bin\Platform.dll` 38FB8D5D2A815DD0AD7903E5CF5C016C992F0A3BF9E2BE718B972D6BF4669C88; driver `AMDRyzenMasterDriver.sys` 3.2.0.0 (service `AMDRyzenMasterDriverV32`, System32 copy identical to the SDK's, automatic start, running); folder and every ancestor admin-only; all 78 PE files validly signed (7 AMD, 71 Qt for the bundled sample app) | as above | `--helper rmsdk` (M4b) | Advanced Micro Devices; the driver catalog by Microsoft Windows Hardware Compatibility Publisher |
-| ADLX and ADL runtime | `amdadlx64.dll` 1.5.0.124, `atiadlxx.dll` 7.26.10.1609 (System32, from the AMD driver) | AMD driver files; ADL headers MIT (own FFI); ADLX SDK headers under AMD's restrictive licence and not used (only the MIT `amd-adlx`) | agent | Microsoft Windows Hardware Compatibility Publisher (catalog); accepted by signer and version window (SG3a D1, option B: branch 32.0, build at least 32.0.31041.3013, until 2027-10-04), the audited SHA-256 values kept as markers (`perfy_model::amd_runtime`; `perfy-collector doctor` flags a newer build) |
+| ADLX and ADL runtime | `amdadlx64.dll` 1.5.0.124, `atiadlxx.dll` 7.26.20.1616 (System32, from AMD driver 32.0.32015.7029) | AMD driver files; ADL headers MIT (own FFI); ADLX SDK headers under AMD's restrictive licence and not used (only the MIT `amd-adlx`) | agent | Microsoft Windows Hardware Compatibility Publisher (catalog); accepted by signer and version window (SG3a D1, option B: branch 32.0, build at least 32.0.31041.3013, until 2027-10-04), the SHA-256 values of the audited builds 32.0.31041.3013 (SG3a) and 32.0.32015.7029 (209 ADLX-PIN, [ADLX-PIN-2026-11-10.md](audits/ADLX-PIN-2026-11-10.md)) kept as markers (`perfy_model::amd_runtime`; `perfy-collector doctor` flags another build) |
 | ADL SDK headers (source of the hand-written ADL FFI, M4a.6) | `https://github.com/GPUOpen-LibrariesAndSDKs/display-library` at commit `84c881cb2136f04287eb3af12de00a9e2867aa9e` (2025-04-11, "ADL 18.1 update"; fetched read-only with git on 2026-10-04, user approval "14 OK"); only `include/adl_defines.h`, `include/adl_structures.h` and `include/adl_sdk.h` are used | MIT, stated in the header of each of the three files (AMD's copyright line for 2016-2022, then "MIT LICENSE: Permission is hereby granted, free of charge, ..."); the repository has no licence file. Not used: the samples (an "AS IS" notice without a grant) and `Public-Documents` (ADL SDK EULA). No header is committed: `perfy-gpu-amd/src/adl.rs` re-types the few structures and constants it needs, with a provenance comment | agent (with the ADL runtime above) | not applicable (source text) |
 | NVML runtime (CP.1) | `nvml.dll` of the NVIDIA driver (System32 for DCH drivers, else `NVIDIA Corporation\NVSMI`); not on this machine | NVIDIA driver file, never redistributed | agent | NVIDIA Corporation (embedded Authenticode); accepted by signer and FileVersion range `[8.17.15.5000, 8.17.17.0)` (drivers 5xx and 6xx) until 2027-10-10, no hash (C-D4; `perfy_gpu_nvidia::pins`) |
 | NVML API documentation (source of the hand-written NVML declarations, CP.1, C-D1) | NVIDIA's NVML API Reference, `docs.nvidia.com/deploy/nvml-api/latest/` (last updated 2026-09-09; function signatures, structure members, enumerator names), and the archived R535 reference `docs.nvidia.com/deploy/archive/R535/nvml-api/` for the numeric values the current pages do not print; read on 2026-10-10 with a generic User-Agent | documentation pages (NVIDIA terms of use); `nvml.h` itself, with its royalty-free notice that requires NVIDIA's disclaimer "in the user documentation and internal comments to the code", is not used, fetched for the declarations or committed. Perfy restates interface facts (names, member order and types, numeric values) in its own declarations (`perfy-gpu-nvidia/src/ffi.rs`, `codes.rs`), so the header's disclaimer requirement does not arise; to review if a header-derived declaration is ever added | agent (with the runtime above) | not applicable (documentation) |
 | PresentMon console exe | 2.5.1, bundled in the FrameTiming feature (DEC-95, M8.1; §11.1) | MIT | collector child process | Intel Corporation (embedded Authenticode) |
 | PawnIO | 2.2.0, installed by the user before M9, without the "expose to non-administrators" option (§11.2) | driver GPL-2.0-or-later with an exception for IOCTL-only and LGPL callers; PawnIOLib LGPL-2.1 or later; modules LGPL-2.1 | `--helper pawnio` under the broker | `PawnIOLib.dll`: `namazso.eu` (embedded Authenticode, `O=namazso`); the driver catalog by Microsoft Windows Hardware Compatibility Publisher |
 | PawnIO modules | 0.2.11, the official signed release (§11.2); never committed, fetched by `cargo xtask tools pawnio-modules-fetch` | LGPL-2.1-or-later (the release's `COPYING` travels with them) | loaded into the PawnIO driver by `--helper pawnio` | PawnIO's own module signature, checked by the driver; Perfy binds each file by SHA-256 |
-| VC++ runtime | System32 `vcruntime140.dll` 14.51.36247.0 | Microsoft | every Rust exe (dynamic CRT today) | Microsoft; must resolve from System32 |
+| VC++ runtime | the build toolset's static libraries (`libvcruntime`, `libcmt`, `libcpmt`), linked in (DEC-186) | Microsoft | every exe; the Universal CRT comes from Windows through its API sets | Microsoft (toolset pinned in security/tools.md) |
 
 ### 11.1 Bundled third-party executables
 
@@ -864,6 +864,24 @@ pages, catalogs, archives and manual texts stay in the gitignored `target\facts\
 to printable ASCII within length caps, so no markup or instruction-like text can enter. `cargo xtask licence` and
 leakcheck run on the files at every commit.
 
+### 11.4 Fonts of the window (DEC-174)
+
+`perfy.exe` embeds two fonts with `include_bytes!` (`crates/perfy/src/ui/fonts.rs`): Inter (text) and Lucide (icons).
+They are assets, not crates: no code, no build script, nothing loaded at run time from outside the executable. They
+are committed cut down to the characters and icons the window uses, under `assets/fonts/`, with their provenance and
+the exact way they were made in [assets/fonts/README.md](../../assets/fonts/README.md). The rules of a dependency
+apply to them: a pinned release at least 14 days old, the SHA-256 of every committed file pinned in the licence scan
+(`xtask/src/licence.rs` `HASHED_ASSETS`), the licence texts committed next to them and compiled into Settings, About,
+and a parse check in the tests (`ui::fonts`). egui parses them with `skrifa` and shapes text with `harfrust`, the
+crates already in the UI tree (§10.8).
+
+| Font | Release | Licence | Files | Size in `perfy.exe` |
+|---|---|---|---|---|
+| Inter | 4.1 (GitHub `rsms/inter`, 2024-11-16) | SIL OFL 1.1 (no Reserved Font Name) | Regular, Medium, SemiBold, cut down to Latin, Greek, Cyrillic, punctuation and symbols, tabular digits by default | 372,172 bytes |
+| Lucide | `lucide-static` 1.61.0 (npm, 2026-10-21) | ISC; the icons derived from Feather under MIT (both notices in the licence file) | 86 icons (`assets/fonts/icons.txt`) | 32,128 bytes |
+
+The cutting tool, fontTools 4.67.0, is a developer tool recorded in [tools.md](tools.md); it never ships.
+
 ## 12. Residual risks and open points
 
 Residual risks (accepted in planning; details in the [threat model](threat-model.md)):
@@ -888,10 +906,8 @@ Open points:
   reporting upstream; Perfy's conditions make them unreachable or accepted.
 - `perfy-msi-ca` (M3b): the MSI research makes it a fourth crate allowed to contain `unsafe` (its
   `#[unsafe(no_mangle)]` exports), while the approved plan says three. Settled at M3b.
-- Static CRT (`-C target-feature=+crt-static`): the MSI security research calls it required for `perfy-msi-ca` and
-  recommends it for the collector and broker, so that no `VCRUNTIME140` import can resolve through the user-writable
-  directory in the machine PATH. For the collector and broker it is an open user question; the Ryzen Master shim would
-  then switch to `/MT`.
+- Static CRT (`-C target-feature=+crt-static`): decided by DEC-186 for every executable (the hybrid CRT: the UCRT
+  from Windows), and the Ryzen Master shim compiles with `/MT`; the custom-action DLL is fully static.
 - DD3 (M3b): WiX 7.0.0 or own `msi.dll` authoring (§9).
 - PawnIO modules in the MSI (M9.12, DEC-105): the Broker feature installs the three pinned modules and `COPYING`
   into `C:\Program Files\Perfy\pawnio\`; `cargo xtask msi` takes them from the verified `pawnio-modules-0.2.11`

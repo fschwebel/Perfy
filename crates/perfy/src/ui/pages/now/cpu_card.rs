@@ -12,6 +12,11 @@
 //! - collapsed: the per-core table (`Core | CCD | CPU a | CPU b | Eff. clock | Min | Max | Power`, clocks
 //!   in MHz), and the scheduler counters followed by the CPU values no other part shows.
 //!
+//! On a machine with several processors (DEC-190) the headline Load is the whole machine's (the mean of every
+//! logical processor), followed by one line per processor ("Processor 1", "Processor 2"); the limit and temperature
+//! rows are each processor's, marked "(P1)"; group and core names carry the processor's mark ("All cores (P2)",
+//! "Core 24 (P2)"); the scheduler table has a column per processor. One processor reads as before.
+//!
 //! Load is `cpu.busy` at every level. "Busiest CPU" is the busiest logical processor (hardware); "Busiest thread" is
 //! `cpu.thread.max_busy` (a software thread). There is no sparkline (UIR-D5); the hover text of a package value ends
 //! with its 15-minute statistics (UIR-26). Every value is a named
@@ -19,7 +24,7 @@
 //! the other cards; a value the UI computes is named the same way ("CPU CCD 0: Busiest CPU").
 
 use super::cards;
-use crate::ui::cpu_view::{self, CpuEntity, CpuRole, Logical, Topology};
+use crate::ui::cpu_view::{self, CpuEntity, CpuRole, Logical, Topology, processor_label};
 use crate::ui::format::{FormatProfile, with_unit};
 use crate::ui::model::{Domain, Freshness, Model, RingStats, SeriesInfo};
 use crate::ui::sources;
@@ -100,9 +105,39 @@ pub struct CpuSeries<'a> {
     pub topology: Topology,
     /// Each series with its CPU entity (`None` on other entities such as `sys`), in catalogue order.
     series: Vec<(Option<CpuEntity>, &'a SeriesInfo)>,
-    /// The package of the package block: the first package entity, else 0.
+    /// The first package: the lowest with a package series, else the lowest of the topology, else 0.
     pub package: u16,
+    /// Every package of the package series and the topology, ascending (DEC-190).
+    pub packages: Vec<u16>,
 }
+
+/// The Load of one processor (package): its own `cpu.busy`, else the mean of its logical processors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackageLoad {
+    pub package: u16,
+    pub load: Option<f64>,
+    /// The package's `cpu.utility`.
+    pub utility: Option<f64>,
+    /// The series the load comes from.
+    pub ids: Vec<SeriesId>,
+    /// The package's logical processors in the topology (the weight of its load in the machine's).
+    pub lps: usize,
+}
+
+/// The whole machine's Load on several processors (DEC-190): the mean of every logical processor, as the mean of
+/// the processors' loads weighted by their logical processors (equal weights when the topology does not give them).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MachineLoad {
+    pub load: Option<f64>,
+    pub utility: Option<f64>,
+    /// The series of every processor's load.
+    pub ids: Vec<SeriesId>,
+    /// The processors without a load value: the machine's load leaves them out and is drawn weak.
+    pub missing: Vec<u16>,
+    pub packages: Vec<PackageLoad>,
+}
+
+use cpu_view::weighted_mean;
 
 impl<'a> CpuSeries<'a> {
     pub fn of(model: &'a Model) -> CpuSeries<'a> {
@@ -112,22 +147,121 @@ impl<'a> CpuSeries<'a> {
             .filter(|s| s.domain == Domain::Cpu)
             .map(|s| (cpu_view::parse_entity(s.desc.key.entity.as_str()), s))
             .collect();
-        let mut topology =
-            Topology::from_keys(series.iter().map(|(_, s)| s.desc.key.entity.as_str()));
-        topology.vcache = model.vcache_ccd();
-        topology.facts = model.cpu_facts();
-        let package = series
+        let topology = Topology::from_keys(series.iter().map(|(_, s)| s.desc.key.entity.as_str()))
+            .with_facts(model.cpu_facts(), model.vcache_ccd());
+        let with_series: BTreeSet<u16> = series
             .iter()
-            .find_map(|(e, _)| match e {
+            .filter_map(|(e, _)| match e {
                 Some(CpuEntity::Package { package }) => Some(*package),
                 _ => None,
             })
+            .collect();
+        let mut packages = with_series.clone();
+        packages.extend(topology.packages());
+        let package = with_series
+            .first()
+            .or_else(|| packages.first())
+            .copied()
             .unwrap_or(0);
         CpuSeries {
             model,
             topology,
             series,
             package,
+            packages: packages.into_iter().collect(),
+        }
+    }
+
+    /// Whether the machine has several processors (DEC-190).
+    pub fn several(&self) -> bool {
+        self.packages.len() > 1 || self.topology.several_packages()
+    }
+
+    /// `label` with the mark of `package`'s processor, "PPT (P2)", on a machine with several processors.
+    fn marked(&self, package: u16, label: &str) -> String {
+        if self.several() {
+            format!("{label} ({})", cpu_view::processor_mark(package))
+        } else {
+            label.to_owned()
+        }
+    }
+
+    /// The packages whose limit and temperature rows the package block shows: every one on several processors.
+    fn row_packages(&self) -> Vec<u16> {
+        if self.several() {
+            self.packages.clone()
+        } else {
+            vec![self.package]
+        }
+    }
+
+    /// The Load of `package`: its own `cpu.busy`, else the mean of its logical processors.
+    pub fn package_load(&self, package: u16) -> PackageLoad {
+        let at = Some(CpuEntity::Package { package });
+        let lps: Vec<Logical> = self
+            .topology
+            .logical()
+            .filter(|l| l.package == package)
+            .collect();
+        let (load, ids) = match self.value("cpu.busy", at) {
+            Some((v, id)) => (Some(v), vec![id]),
+            None => {
+                let values: Vec<(f64, SeriesId)> = lps
+                    .iter()
+                    .filter_map(|l| {
+                        self.value(
+                            "cpu.busy",
+                            Some(CpuEntity::Logical {
+                                package,
+                                ccd: l.ccd,
+                                core: l.core,
+                                lp: l.lp,
+                            }),
+                        )
+                    })
+                    .collect();
+                (
+                    cpu_view::mean(values.iter().map(|x| x.0)),
+                    values.iter().map(|x| x.1).collect(),
+                )
+            }
+        };
+        PackageLoad {
+            package,
+            load: load.filter(|v| v.is_finite()),
+            utility: self
+                .value("cpu.utility", at)
+                .map(|x| x.0)
+                .filter(|v| v.is_finite()),
+            ids,
+            lps: lps.len(),
+        }
+    }
+
+    /// The whole machine's Load (DEC-190).
+    pub fn machine_load(&self) -> MachineLoad {
+        let packages: Vec<PackageLoad> = self
+            .packages
+            .iter()
+            .map(|p| self.package_load(*p))
+            .collect();
+        let of = |pick: fn(&PackageLoad) -> Option<f64>| {
+            let values: Vec<(f64, usize)> = packages
+                .iter()
+                .filter_map(|p| pick(p).map(|v| (v, p.lps)))
+                .collect();
+            weighted_mean(&values)
+        };
+        MachineLoad {
+            load: of(|p| p.load),
+            utility: of(|p| p.utility),
+            ids: packages.iter().flat_map(|p| p.ids.clone()).collect(),
+            missing: packages
+                .iter()
+                .filter(|p| p.load.is_none())
+                .map(|p| p.package)
+                .collect(),
+            packages,
         }
     }
 
@@ -265,11 +399,15 @@ impl<'a> CpuSeries<'a> {
         }
     }
 
-    /// Whether the card shows `info` outside the "Other values" list.
+    /// Whether the card shows `info` outside the "Other values" list. On several processors every processor's
+    /// load, limits, temperatures and scheduler counters have their place; the core voltage is the first's only.
     fn has_place(&self, entity: Option<CpuEntity>, info: &SeriesInfo) -> bool {
         let metric = info.metric();
         match entity {
-            Some(CpuEntity::Package { package }) if package == self.package => {
+            Some(CpuEntity::Package { package })
+                if package == self.package
+                    || (self.several() && self.packages.contains(&package)) =>
+            {
                 matches!(
                     metric,
                     "cpu.busy"
@@ -282,13 +420,13 @@ impl<'a> CpuSeries<'a> {
                         | "cpu.tdc.limit"
                         | "cpu.edc"
                         | "cpu.edc.limit"
-                        | "cpu.voltage.core"
                         | "cpu.privileged"
                         | "cpu.dpc"
                         | "cpu.interrupt"
                         | "cpu.performance"
-                ) || (matches!(metric, "cpu.temp.package" | "cpu.temp.limit")
-                    && self.shows_package_temperature())
+                ) || (metric == "cpu.voltage.core" && package == self.package)
+                    || (matches!(metric, "cpu.temp.package" | "cpu.temp.limit")
+                        && self.shows_package_temperature(package))
             }
             Some(CpuEntity::Package { .. }) => false,
             Some(CpuEntity::Ccd { .. }) => matches!(
@@ -313,10 +451,11 @@ impl<'a> CpuSeries<'a> {
         }
     }
 
-    /// Whether the package block shows the package temperature and its limit (an Intel CPU, which has no Tctl).
-    fn shows_package_temperature(&self) -> bool {
-        self.first("cpu.tctl", self.pkg()).is_none()
-            && self.first("cpu.temp.package", self.pkg()).is_some()
+    /// Whether the package block shows the package temperature and its limit of `package` (an Intel CPU, which
+    /// has no Tctl).
+    fn shows_package_temperature(&self, package: u16) -> bool {
+        let at = Some(CpuEntity::Package { package });
+        self.first("cpu.tctl", at).is_none() && self.first("cpu.temp.package", at).is_some()
     }
 
     /// The series no other part of the card shows (package clock, non-core power, energies, ...); not those the
@@ -629,23 +768,29 @@ fn series_item(
     })
 }
 
-/// The highest effective clock of the package's cores, as an item.
+/// The highest effective clock of the package's cores (of every processor's on several, DEC-190), as an item.
 fn clock_item(ui: &egui::Ui, cpu: &CpuSeries, profile: &FormatProfile) -> Option<Item> {
     let model = cpu.model;
+    let several = cpu.several();
     let values: Vec<(f64, SeriesId)> = cpu
         .series
         .iter()
         .filter(|(e, s)| {
-            matches!(e, Some(CpuEntity::Core { package, .. }) if *package == cpu.package)
+            matches!(e, Some(CpuEntity::Core { package, .. }) if several || *package == cpu.package)
                 && s.metric() == "cpu.freq.effective"
         })
         .filter_map(|(_, s)| model.last_value(s.id).map(|v| (v, s.id)))
+        .filter(|(v, _)| !v.is_nan())
         .collect();
     let hz = values.iter().map(|(v, _)| *v).reduce(f64::max)?;
     let ids: Vec<SeriesId> = values.iter().map(|(_, id)| *id).collect();
     Some(Item {
         label: "Effective clock".to_owned(),
-        name: format!("CPU package {}: Max effective clock", cpu.package),
+        name: if several {
+            "CPU: Max effective clock".to_owned()
+        } else {
+            format!("CPU package {}: Max effective clock", cpu.package)
+        },
         shown: current(
             model,
             profile,
@@ -653,7 +798,11 @@ fn clock_item(ui: &egui::Ui, cpu: &CpuSeries, profile: &FormatProfile) -> Option
             format!("{} max", super::strip::ghz(profile, hz)),
         ),
         strong: false,
-        hover: "The highest effective clock among the cores.".to_owned(),
+        hover: if several {
+            "The highest effective clock among the cores of every processor.".to_owned()
+        } else {
+            "The highest effective clock among the cores.".to_owned()
+        },
         width: widgets::live::texts_width(
             ui,
             [format!("{} max", super::strip::ghz(profile, 9.99e9))],
@@ -666,40 +815,66 @@ fn clock_item(ui: &egui::Ui, cpu: &CpuSeries, profile: &FormatProfile) -> Option
 /// voltage. The SoC voltage is under "Other values" (the always-visible part stays within 320 points).
 fn package_block(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile, compact: bool) {
     let pkg = cpu.pkg();
-    let mut load = series_item(ui, cpu, profile, "cpu.busy", pkg, Some("Load"));
+    let several = cpu.several();
+    let machine = several.then(|| cpu.machine_load());
+    let (mut load, mut utility) = match &machine {
+        Some(m) => machine_items(ui, cpu, profile, m),
+        None => (
+            series_item(ui, cpu, profile, "cpu.busy", pkg, Some("Load")),
+            series_item(ui, cpu, profile, "cpu.utility", pkg, Some("Utility")),
+        ),
+    };
     if let Some(i) = &mut load {
         i.strong = true;
-        i.hover = format!(
-            "% Processor Time, the mean of all logical processors; {}",
-            i.hover
-        );
+        if !several {
+            i.hover = format!(
+                "% Processor Time, the mean of all logical processors; {}",
+                i.hover
+            );
+        }
     }
     // LUI-49: no "(i)" marker; like every label of the card, it gives its explanation on hover.
-    let mut utility = series_item(ui, cpu, profile, "cpu.utility", pkg, Some("Utility"));
     if let Some(i) = &mut utility {
         i.hover = cpu_view::UTILITY_TOOLTIP.to_owned();
     }
+    // DEC-190: under the machine's Load, one line per processor.
+    let processors: Vec<Item> = machine
+        .iter()
+        .flat_map(|m| &m.packages)
+        .map(|p| processor_item(ui, cpu, profile, p))
+        .collect();
     let busy = cpu_view::BUSIEST_THREAD;
     let mut busiest = series_item(ui, cpu, profile, "cpu.thread.max_busy", None, Some(busy));
     if let Some(i) = &mut busiest {
         i.hover = BUSIEST_THREAD_TOOLTIP.to_owned();
     }
     // LUI-18: the energy meter's package power is under "Other values"; PPT is the package power shown here.
-    let top: Vec<Item> = [load, utility, clock_item(ui, cpu, profile)]
-        .into_iter()
-        .flatten()
-        .collect();
+    let top: Vec<Item> = [load, utility].into_iter().flatten().collect();
+    let clock: Vec<Item> = clock_item(ui, cpu, profile).into_iter().collect();
+    let voltage = cpu
+        .first("cpu.voltage.core", pkg)
+        .map(|i| cpu.marked(cpu.package, &i.metric_label));
     let bottom: Vec<Item> = [
         busiest,
-        series_item(ui, cpu, profile, "cpu.voltage.core", pkg, None),
+        series_item(
+            ui,
+            cpu,
+            profile,
+            "cpu.voltage.core",
+            pkg,
+            voltage.as_deref(),
+        ),
     ]
     .into_iter()
     .flatten()
     .collect();
     let per_row = if compact { 1 } else { 2 };
-    // BC-600: the values of the first value column (Load, clock, busiest thread, voltage) end at one edge.
+    // BC-600: the values of the first value column (Load, the processors, clock, busiest thread, voltage) end at one
+    // edge.
     let first_column = top
         .iter()
+        .chain(&processors)
+        .chain(&clock)
         .chain(&bottom)
         .map(|i| i.width)
         .fold(0.0, f32::max);
@@ -725,19 +900,122 @@ fn package_block(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile, co
         .spacing(ROW_SPACING)
         .show(ui, |ui| {
             pairs(ui, &top);
-            for (value, limit) in [
-                ("cpu.ppt", "cpu.ppt.limit"),
-                ("cpu.tdc", "cpu.tdc.limit"),
-                ("cpu.edc", "cpu.edc.limit"),
-            ] {
-                if limit_row(ui, cpu, profile, (value, limit), compact) {
-                    ui.end_row();
-                }
+            // One processor per row, right under the machine's Load.
+            for item in &processors {
+                pairs(ui, std::slice::from_ref(item));
             }
-            tctl_rows(ui, cpu, profile, compact);
-            package_temperature_row(ui, cpu, profile, compact);
+            pairs(ui, &clock);
+            for package in cpu.row_packages() {
+                for (value, limit) in [
+                    ("cpu.ppt", "cpu.ppt.limit"),
+                    ("cpu.tdc", "cpu.tdc.limit"),
+                    ("cpu.edc", "cpu.edc.limit"),
+                ] {
+                    if limit_row(ui, cpu, profile, package, (value, limit), compact) {
+                        ui.end_row();
+                    }
+                }
+                tctl_rows(ui, cpu, profile, package, compact);
+                package_temperature_row(ui, cpu, profile, package, compact);
+            }
             pairs(ui, &bottom);
         });
+}
+
+/// The 15-minute statistics of a value computed from `ids`, as the hover line "Since 14:02: min …, max …, mean …".
+fn ring_line(model: &Model, profile: &FormatProfile, ids: &[SeriesId]) -> Option<String> {
+    let ratio = |v: f64| profile.quantity(Unit::Ratio, "cpu.busy", v);
+    mean_ring_stats(model, ids).map(|s| {
+        format!(
+            "{}: min {}, max {}, mean {}",
+            cards::ring_span_start(model, profile),
+            ratio(s.min),
+            ratio(s.max),
+            ratio(s.mean)
+        )
+    })
+}
+
+/// The machine's Load and Utility items on several processors (DEC-190), named "CPU: Load" and "CPU: Utility".
+/// Without a processor's load the value leaves it out, is drawn weak and says so.
+fn machine_items(
+    ui: &egui::Ui,
+    cpu: &CpuSeries,
+    profile: &FormatProfile,
+    m: &MachineLoad,
+) -> (Option<Item>, Option<Item>) {
+    let model = cpu.model;
+    let ratio = |v: f64| profile.quantity(Unit::Ratio, "cpu.busy", v);
+    let width = widgets::live::unit_width(ui, profile, Unit::Ratio, "cpu.busy");
+    let mut shown = current(
+        model,
+        profile,
+        &m.ids,
+        m.load.map_or_else(|| DASH.to_owned(), ratio),
+    );
+    let mut hover = vec![format!(
+        "% Processor Time, the mean of all logical processors of the {} processors",
+        m.packages.len()
+    )];
+    if !m.missing.is_empty() {
+        shown.1 = true;
+        let names: Vec<String> = m.missing.iter().map(|p| processor_label(*p)).collect();
+        hover.push(format!("No data from {}", names.join(", ")));
+    }
+    hover.extend(ring_line(model, profile, &m.ids));
+    let load = Item {
+        label: "Load".to_owned(),
+        name: "CPU: Load".to_owned(),
+        shown,
+        strong: true,
+        hover: hover.join("\n"),
+        width,
+    };
+    let utility = m.utility.map(|u| Item {
+        label: "Utility".to_owned(),
+        name: "CPU: Utility".to_owned(),
+        shown: current(model, profile, &[], ratio(u)),
+        strong: false,
+        hover: String::new(),
+        width,
+    });
+    (Some(load), utility)
+}
+
+/// The line of one processor under the machine's Load (DEC-190): "Processor 1 | 50.0 %", named "Processor 1: Load".
+fn processor_item(
+    ui: &egui::Ui,
+    cpu: &CpuSeries,
+    profile: &FormatProfile,
+    p: &PackageLoad,
+) -> Item {
+    let model = cpu.model;
+    let ratio = |v: f64| profile.quantity(Unit::Ratio, "cpu.busy", v);
+    let label = processor_label(p.package);
+    let mut hover = vec![if p.lps > 0 {
+        format!(
+            "The Load of {}: the mean of its {} logical processors",
+            label.to_lowercase(),
+            p.lps
+        )
+    } else {
+        format!("The Load of {}", label.to_lowercase())
+    }];
+    hover.extend(p.utility.map(|u| format!("Utility {}", ratio(u))));
+    hover.extend(ring_line(model, profile, &p.ids));
+    Item {
+        name: format!("{label}: Load"),
+        label,
+        shown: current(
+            model,
+            profile,
+            &p.ids,
+            p.load.map_or_else(|| DASH.to_owned(), ratio),
+        ),
+        strong: false,
+        hover: hover.join("\n"),
+        width: widgets::live::unit_width(ui, profile, Unit::Ratio, "cpu.busy"),
+    }
 }
 
 /// One row of a value with its limit (UIR-22): `PPT | 101.0 W / 200.0 W | bar | 51 %`; the value, the limit and the
@@ -747,16 +1025,19 @@ fn limit_row(
     ui: &mut egui::Ui,
     cpu: &CpuSeries,
     profile: &FormatProfile,
+    package: u16,
     (metric, limit_metric): (&str, &str),
     compact: bool,
 ) -> bool {
     let model = cpu.model;
-    let Some(info) = cpu.first(metric, cpu.pkg()) else {
+    let at = Some(CpuEntity::Package { package });
+    let Some(info) = cpu.first(metric, at) else {
         return false;
     };
-    let limit = cpu.first(limit_metric, cpu.pkg());
+    let limit = cpu.first(limit_metric, at);
     let hover = source_hover(model, profile, info);
-    ui.label(&info.metric_label).on_hover_text(&hover);
+    ui.label(cpu.marked(package, &info.metric_label))
+        .on_hover_text(&hover);
     let value = model.last_value(info.id);
     let limit_value = limit.and_then(|l| model.last_value(l.id).map(|v| (l, v)));
     let caption = info.caption();
@@ -841,11 +1122,18 @@ fn tctl_width(ui: &egui::Ui, profile: &FormatProfile) -> f32 {
 /// The Tctl row (UIR-21, UIR-22): one node "CPU package 0: Tctl" reading "73.8 °C of 95.0 °C (21.2 °C headroom)",
 /// from the first fresh source of the preference table (the other in its hover text), then the bar and the share
 /// of the HTC limit. A limit without a Tctl to pair with stays visible on its own.
-fn tctl_rows(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile, compact: bool) {
+fn tctl_rows(
+    ui: &mut egui::Ui,
+    cpu: &CpuSeries,
+    profile: &FormatProfile,
+    package: u16,
+    compact: bool,
+) {
     let model = cpu.model;
-    let limit = cpu.first("cpu.htc.limit", cpu.pkg());
+    let at = Some(CpuEntity::Package { package });
+    let limit = cpu.first("cpu.htc.limit", at);
     let limit_value = limit.and_then(|l| model.last_value(l.id).map(|v| (l, v)));
-    let tctls: Vec<&SeriesInfo> = cpu.all("cpu.tctl", cpu.pkg()).collect();
+    let tctls: Vec<&SeriesInfo> = cpu.all("cpu.tctl", at).collect();
     let resolved = sources::resolve(model, &tctls);
     let lines: Vec<(&SeriesInfo, String, String, Option<&sources::Resolved>)> =
         match resolved.first() {
@@ -865,7 +1153,7 @@ fn tctl_rows(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile, compac
         }
         // LC-16: a CCD at 69.4 °C under a Tctl of 64.5 °C looked wrong; it is how AMD reports them.
         hover = format!("{hover}\n{TCTL_NOTE}");
-        ui.label(label).on_hover_text(&hover);
+        ui.label(cpu.marked(package, label)).on_hover_text(&hover);
         let value = model.last_value(info.id);
         ui.horizontal(|ui| {
             let mut ids = vec![info.id];
@@ -895,7 +1183,7 @@ fn tctl_rows(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile, compac
         ui.end_row();
     }
     if let (true, Some((limit, l))) = (tctls.is_empty(), limit_value) {
-        ui.label(&limit.metric_label);
+        ui.label(cpu.marked(package, &limit.metric_label));
         let text = profile.quantity(limit.desc.unit, limit.metric(), l);
         let shown = current(model, profile, &[limit.id], text);
         let hover = estimated_hover(model, &[limit.id]);
@@ -911,16 +1199,18 @@ fn package_temperature_row(
     ui: &mut egui::Ui,
     cpu: &CpuSeries,
     profile: &FormatProfile,
+    package: u16,
     compact: bool,
 ) {
-    if !cpu.shows_package_temperature() {
+    if !cpu.shows_package_temperature(package) {
         return;
     }
-    let Some(info) = cpu.first("cpu.temp.package", cpu.pkg()) else {
+    let at = Some(CpuEntity::Package { package });
+    let Some(info) = cpu.first("cpu.temp.package", at) else {
         return;
     };
     let model = cpu.model;
-    let limit = cpu.first("cpu.temp.limit", cpu.pkg());
+    let limit = cpu.first("cpu.temp.limit", at);
     let limit_value = limit.and_then(|l| model.last_value(l.id).map(|v| (l, v)));
     let value = model.last_value(info.id);
     let mut hover = source_hover(model, profile, info);
@@ -930,7 +1220,8 @@ fn package_temperature_row(
             profile.quantity(Unit::Celsius, "cpu.temp.limit", l)
         );
     }
-    ui.label(&info.metric_label).on_hover_text(&hover);
+    ui.label(cpu.marked(package, &info.metric_label))
+        .on_hover_text(&hover);
     let caption = info.caption();
     ui.horizontal(|ui| {
         let mut ids = vec![info.id];
@@ -1087,7 +1378,7 @@ fn ccd_table(
             ui.end_row();
             for &(package, ccd) in ccds {
                 let row = cpu.ccd_row(package, ccd);
-                let entity = format!("CPU {}", cpu.topology.label(ccd));
+                let entity = format!("CPU {}", cpu.topology.label(package, ccd));
                 let now = |ids: &[SeriesId], text: String| current(model, profile, ids, text);
                 let i = &row.inputs;
                 let power = row
@@ -1095,12 +1386,16 @@ fn ccd_table(
                     .map(|w| profile.quantity(Unit::Watt, "cpu.power.cores", w));
                 // PG-08, BC-305: the compact table names a one-group V-Cache part without its L3 size ("All cores
                 // (V-Cache)"), which its hover text gives; the full name ran the table past a 640-point window.
-                let (full, short) = (cpu.topology.label(ccd), cpu.topology.short_label(ccd));
+                let (full, short) = (
+                    cpu.topology.label(package, ccd),
+                    cpu.topology.short_label(package, ccd),
+                );
                 let label = ui
                     .horizontal(|ui| {
                         let size = egui::vec2(10.0, 10.0);
                         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                        let colour = cpu_view::role_colour(CpuRole::Ccd(ccd), ui.visuals());
+                        let number = cpu.topology.colour_number(package, ccd);
+                        let colour = cpu_view::role_colour(CpuRole::Ccd(number), ui.visuals());
                         ui.painter().rect_filled(rect, 2.0, colour);
                         ui.label(if compact { &short } else { &full });
                     })
@@ -1286,13 +1581,13 @@ fn per_core(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile) {
                     .max(widgets::live::texts_width(ui, ["Power"])),
             };
             egui::Grid::new("now-cpu-cores")
-                .num_columns(5 + usize::from(!t.is_single_group()) + siblings)
+                .num_columns(5 + usize::from(t.names_groups()) + siblings)
                 .striped(true)
                 .spacing(ROW_SPACING)
                 .show(ui, |ui| {
                     ui.label(RichText::new("Core").strong());
-                    // One group ("All cores") is no level to name.
-                    if !t.is_single_group() {
+                    // One group ("All cores", on each processor) is no level to name.
+                    if t.names_groups() {
                         ui.label(RichText::new(t.group_heading()).strong());
                     }
                     for s in 0..siblings {
@@ -1337,7 +1632,7 @@ fn core_row(
     widths: &CoreWidths,
 ) {
     let model = cpu.model;
-    let core_name = cpu.topology.core_name(c.ccd, k.core);
+    let core_name = cpu.topology.core_name(c.package, c.ccd, k.core);
     // Clocks in MHz here only, at the resolution HWiNFO shows (UIR-D6).
     let text_and_ids = |metric: &str, at: Option<CpuEntity>, unit: Unit| match cpu.value(metric, at)
     {
@@ -1346,8 +1641,8 @@ fn core_row(
         None => (DASH.to_owned(), Vec::new()),
     };
     ui.label(&core_name);
-    if !cpu.topology.is_single_group() {
-        ui.label(cpu.topology.label(c.ccd));
+    if cpu.topology.names_groups() {
+        ui.label(cpu.topology.label(c.package, c.ccd));
     }
     for s in 0..siblings {
         let Some(&lp) = k.lps.get(s) else {
@@ -1407,17 +1702,41 @@ fn core_row(
 }
 
 /// The collapsed scheduler table: one row per counter, one column for the package (and the whole system) and one
-/// per CCD; then, under "Other values", the CPU values no other part of the card shows (package clock, non-core
-/// power, energies, ...).
+/// per CCD; on several processors (DEC-190) one column per processor, then "System" for the machine's counters, then
+/// one per group. Then, under "Other values", the CPU values no other part of the card shows (package clock,
+/// non-core power, energies, ...).
 fn scheduler(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile, ccds: &[(u16, u16)]) {
-    let rows: Vec<(&str, Vec<Option<&SeriesInfo>>)> =
+    let several = cpu.several();
+    let mut headings: Vec<String> = if several {
+        cpu.packages
+            .iter()
+            .map(|p| processor_label(*p))
+            .chain(["System".to_owned()])
+            .collect()
+    } else {
+        vec!["Package".to_owned()]
+    };
+    let firsts = headings.len();
+    headings.extend(
+        ccds.iter()
+            .map(|&(package, ccd)| cpu.topology.label(package, ccd)),
+    );
+    let mut rows: Vec<(&str, Vec<Option<&SeriesInfo>>)> =
         SCHEDULER_METRICS
             .iter()
             .map(|&(metric, label)| {
-                let first = cpu
-                    .first(metric, cpu.pkg())
-                    .or_else(|| cpu.first(metric, None));
-                let mut cells = vec![first];
+                let mut cells: Vec<Option<&SeriesInfo>> = if several {
+                    cpu.packages
+                        .iter()
+                        .map(|&package| cpu.first(metric, Some(CpuEntity::Package { package })))
+                        .chain([cpu.first(metric, None)])
+                        .collect()
+                } else {
+                    vec![
+                        cpu.first(metric, cpu.pkg())
+                            .or_else(|| cpu.first(metric, None)),
+                    ]
+                };
                 cells.extend(ccds.iter().map(|&(package, ccd)| {
                     cpu.first(metric, Some(CpuEntity::Ccd { package, ccd }))
                 }));
@@ -1425,6 +1744,17 @@ fn scheduler(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile, ccds: 
             })
             .filter(|(_, cells)| cells.iter().any(Option::is_some))
             .collect();
+    // The "System" column of several processors only when a counter has a value there.
+    if several
+        && !rows
+            .iter()
+            .any(|(_, c)| c.get(firsts - 1).is_some_and(Option::is_some))
+    {
+        headings.remove(firsts - 1);
+        for (_, cells) in &mut rows {
+            cells.remove(firsts - 1);
+        }
+    }
     let rest = cpu.more();
     if rows.is_empty() && rest.is_empty() {
         return;
@@ -1434,7 +1764,7 @@ fn scheduler(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile, ccds: 
         .default_open(false)
         .show(ui, |ui| {
             if !rows.is_empty() {
-                counters(ui, cpu, profile, ccds, rows);
+                counters(ui, cpu, profile, &headings, rows);
             }
             if !rest.is_empty() {
                 ui.add_space(4.0);
@@ -1461,14 +1791,11 @@ fn counters(
     ui: &mut egui::Ui,
     cpu: &CpuSeries,
     profile: &FormatProfile,
-    ccds: &[(u16, u16)],
+    headings: &[String],
     rows: Vec<(&str, Vec<Option<&SeriesInfo>>)>,
 ) {
     // CPU-UI-1: a column is as wide as its widest value and its heading, so that the heading ends at the edge of the
-    // values: the package column, then one per CCD.
-    let headings: Vec<String> = std::iter::once("Package".to_owned())
-        .chain(ccds.iter().map(|&(_, ccd)| cpu.topology.label(ccd)))
-        .collect();
+    // values: the package column (one per processor on several), then one per CCD.
     let column_widths: Vec<f32> = headings
         .iter()
         .enumerate()
@@ -1482,7 +1809,7 @@ fn counters(
         })
         .collect();
     egui::Grid::new("now-cpu-scheduler-grid")
-        .num_columns(2 + ccds.len())
+        .num_columns(1 + headings.len())
         .striped(true)
         .spacing(ROW_SPACING)
         .show(ui, |ui| {

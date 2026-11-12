@@ -35,9 +35,17 @@ pub enum ReasonCode {
     /// A part of the collector host (its runtime or its store) failed repeatedly; the host runs without it and
     /// retries it at a slow rate (D30, DEC-136; `perfy-collector` `exits`).
     PartRestarting = 24,
+    /// The broker's safety stop of a vendor source (as `UnexpectedSideEffect`) whose mark it could not write
+    /// (`RmsdkDisabled`, `PawnioDisabled`): the stop is held in the broker's memory and the mark written again at
+    /// every recheck; the stop ends with the broker process if the mark is never written (OFF-EDGE, #120,
+    /// DEC-173). The collector reports it for the broker's `perfy_wire::broker::CODE_MARK_NOT_WRITTEN`.
+    StopNotRecorded = 25,
+    /// The user stopped recording in Settings (#88, DEC-184): the collector holds its sources, the broker idles its
+    /// helpers and the agent exits until recording is turned on again. Only the collector derives it.
+    RecordingStopped = 26,
 }
 
-const ALL_REASONS: [ReasonCode; 24] = [
+const ALL_REASONS: [ReasonCode; 26] = [
     ReasonCode::NotPresent,
     ReasonCode::NotSupported,
     ReasonCode::NeedsElevation,
@@ -62,6 +70,8 @@ const ALL_REASONS: [ReasonCode; 24] = [
     ReasonCode::Transient,
     ReasonCode::ExposedToNonAdmins,
     ReasonCode::PartRestarting,
+    ReasonCode::StopNotRecorded,
+    ReasonCode::RecordingStopped,
 ];
 
 impl ReasonCode {
@@ -75,6 +85,17 @@ impl ReasonCode {
 
     pub fn all() -> &'static [ReasonCode] {
         &ALL_REASONS
+    }
+
+    /// The reason as the collector takes it from a peer (the broker, a helper through it, an agent): a reason only
+    /// the collector derives, `StopNotRecorded` (from the broker's code, DEC-173) or `RecordingStopped` (#88),
+    /// becomes `Transient`, so no peer can make the window say a safety stop is not recorded or that recording is
+    /// stopped (security review of #120, L-1). Every other reason is kept.
+    pub const fn received(self) -> ReasonCode {
+        match self {
+            ReasonCode::StopNotRecorded | ReasonCode::RecordingStopped => ReasonCode::Transient,
+            other => other,
+        }
     }
 
     /// Short English explanation shown by `doctor` and the UI.
@@ -107,13 +128,17 @@ impl ReasonCode {
             ReasonCode::OsBuildNotAllowed => "this Windows build is not on the allow-list",
             ReasonCode::Hung => "the source stopped responding",
             ReasonCode::Panicked => "the source failed unexpectedly",
-            ReasonCode::CrashLoop => "the helper process keeps crashing",
+            ReasonCode::CrashLoop => "the helper process keeps failing",
             ReasonCode::Contended => "another tool held the hardware bus",
             ReasonCode::Transient => "a temporary error occurred",
             ReasonCode::ExposedToNonAdmins => "the driver is accessible to non-administrators",
             ReasonCode::PartRestarting => {
                 "a part of the collector keeps failing; it is retried about every 20 minutes"
             }
+            ReasonCode::StopNotRecorded => {
+                "the vendor component changed system configuration; the stop is not recorded yet"
+            }
+            ReasonCode::RecordingStopped => "recording is stopped in Settings",
         }
     }
 }
@@ -189,6 +214,23 @@ mod tests {
         let golden =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/reason-codes.txt");
         perfy_testkit::golden::assert_text(&golden, &table);
+    }
+
+    /// L-1 (security review of #120): only the collector derives `StopNotRecorded` and `RecordingStopped` (#88);
+    /// from a peer they are `Transient`, and every other reason is kept as received.
+    #[test]
+    fn a_received_reason_never_is_one_only_the_collector_derives() {
+        for &r in ReasonCode::all() {
+            let got = r.received();
+            if matches!(
+                r,
+                ReasonCode::StopNotRecorded | ReasonCode::RecordingStopped
+            ) {
+                assert_eq!(got, ReasonCode::Transient);
+            } else {
+                assert_eq!(got, r, "{r:?}");
+            }
+        }
     }
 
     #[test]

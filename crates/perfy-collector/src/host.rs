@@ -242,6 +242,17 @@ fn migrate_older_store(
     Ok(())
 }
 
+/// BC-2917: a start that fails after the pipe started stops the pipe in order before it returns `error`, as the
+/// stop path does: a client already connected reads `Stopping`, the Advice worker is joined and one bounded wait
+/// ([`crate::ipc::STOP_WAIT`]) covers the connections, the query pool and the worker. The drops of the server's
+/// parts would release them too, but one after the other, each with its own wait.
+fn stop_pipe_on_error(ipc: Option<IpcServer>, error: String) -> String {
+    if let Some(ipc) = ipc {
+        ipc.stop();
+    }
+    error
+}
+
 /// Runs a host on `layout` (the console host's or the service's, [`crate::layout`]): the same start, command
 /// handling and stop path for both.
 pub fn run_with(
@@ -312,6 +323,22 @@ pub fn run_with(
     if let Some(r) = &replay {
         r.check_store(&db_path)?;
     }
+    // #87, #88 (S6): the history size and the recording switch, before the pipe serves agents and before the
+    // writer thread and the runtime start (a stopped recording starts held; the store keeps the file's history and
+    // its grace). A replay is never held: it ends when its trace is played.
+    let mut loaded = load_settings(&args.data_dir, log);
+    let can_stop = replay.is_none();
+    let start_held = can_stop && !loaded.settings.is_recording();
+    if can_stop {
+        crate::settings_control::apply_at_start(
+            &loaded.settings,
+            &layout.recording,
+            layout.agents.as_deref(),
+        );
+    } else {
+        // S6-L1: the switch starts not yet known (stopped); a replay never stops.
+        layout.recording.set_stopped(false);
+    }
     let conn = db::open(&db_path, Access::ReadWrite)
         .map_err(|e| format!("cannot open the database: {e}"))?;
     let mut writer = Writer::resume(conn, StagePolicy::default())
@@ -338,7 +365,10 @@ pub fn run_with(
         format::utc_now,
         crate::replay::ReplayHost::registration_time,
     );
-    let registration = runtime::register(&mut writer, providers, registered_at)?;
+    let registration = match runtime::register(&mut writer, providers, registered_at) {
+        Ok(r) => r,
+        Err(e) => return Err(stop_pipe_on_error(ipc, e)),
+    };
     let series = registration
         .providers()
         .iter()
@@ -391,12 +421,7 @@ pub fn run_with(
             let header = crate::replay::record::header(&registration, note);
             match crate::replay::record::Recorder::create(r, &header) {
                 Ok(recorder) => Some(recorder),
-                Err(e) => {
-                    if let Some(ipc) = ipc {
-                        ipc.stop();
-                    }
-                    return Err(e);
-                }
+                Err(e) => return Err(stop_pipe_on_error(ipc, e)),
             }
         }
         None => None,
@@ -471,7 +496,7 @@ pub fn run_with(
                             remarks.push("frame timing disabled by config.toml ([vendors] presentmon = \"off\")".to_owned());
                         }
                         let switch = p.frame_timing_switch();
-                        switch.store(on, std::sync::atomic::Ordering::Release);
+                        switch.store(on && !start_held, std::sync::atomic::Ordering::Release);
                         frames_switch = Some(switch);
                     }
                     Some(p)
@@ -502,8 +527,52 @@ pub fn run_with(
         Some(r) if r.at_max_speed() => store_thread::Cadence::AtStart,
         _ => store_thread::Cadence::Every(layout.maintenance_every),
     };
-    let store = store_thread::spawn(writer, store_clock, cadence)
-        .map_err(|e| format!("cannot start the writer thread: {e}"))?;
+    // #88: the store's record of the recording state follows the settings file (its gap causes read it).
+    let reconcile = if can_stop {
+        recording_record(&writer, &loaded.settings, format::utc_now(), log)
+    } else {
+        None
+    };
+    // 206b (DEC-193): a rejected or unreadable file (not a missing one) keeps, until the settings are saved again,
+    // at least what the history choice recorded in the store keeps; the reply still shows RS-4's defaults. 208: with
+    // an accepted file, the store's record of the history choice is brought in line with it first.
+    let retention_reconcile = if loaded.rejected.is_some() {
+        loaded.kept_after_rejection =
+            kept_after_rejection(&writer, loaded.settings.retention, format::utc_now(), log);
+        None
+    } else {
+        retention_record(&writer, &loaded.settings, format::utc_now(), log)
+    };
+    let retention = store_thread::Retention {
+        jobs: loaded.kept_after_rejection.map_or_else(
+            || loaded.settings.policy(),
+            crate::settings_file::policy_for,
+        ),
+        grace: loaded.settings.grace(),
+    };
+    let store = match (layout.store_spawn)(writer, Arc::clone(&store_clock), cadence, retention) {
+        Ok(store) => store,
+        Err(e) => {
+            return Err(stop_pipe_on_error(
+                ipc,
+                format!("cannot start the writer thread: {e}"),
+            ));
+        }
+    };
+    // BC-2203: never waits for room in the writer's queue; a drop is logged and the next start records it again.
+    for (event, what) in [
+        (retention_reconcile, "history size"),
+        (reconcile, "recording state"),
+    ] {
+        if let Some(event) = event
+            && let Err(e) = store.sender().try_event(event)
+        {
+            log.error(
+                "settings",
+                &format!("the {what} was not recorded in the store: {e}"),
+            );
+        }
+    }
     if let Some(ipc) = &ipc {
         ipc.set_store(crate::ipc::StoreLink {
             sender: store.sender(),
@@ -518,6 +587,7 @@ pub fn run_with(
                 note_clock,
                 crate::advice_refresh::LIMITS,
                 Arc::clone(log),
+                layout.recording.clone(),
             ));
         }
     }
@@ -539,6 +609,8 @@ pub fn run_with(
             analytics,
             agents: layout.agents.clone(),
             inventory_seed,
+            held: start_held,
+            recording: layout.recording.clone(),
             on_inventory: advice_trigger.clone().map(|t| {
                 let watch = crate::ipc::advice_bg::InventoryWatch::new(t);
                 Box::new(move |s: &perfy_model::inventory::Snapshot| watch.seen(s))
@@ -559,6 +631,26 @@ pub fn run_with(
             return Err(format!("cannot start the runtime: {e}"));
         }
     };
+    // #87, #88 (S6): the pipe's settings requests change the history size and the recording switch from here on.
+    let settings = Arc::new(crate::settings_control::Control::new(
+        &args.data_dir,
+        &loaded,
+        Arc::clone(&store_clock),
+        Arc::clone(log),
+        crate::settings_control::Parts {
+            store: Some(store.sender()),
+            runtime: Some(rt.events()),
+            agents: layout.agents.clone(),
+            frame_timing: layout.frame_timing.clone(),
+            frames_switch: frames_switch.clone(),
+            switch: layout.recording.clone(),
+            can_stop,
+        },
+        frame_timing_on(config.current()),
+    ));
+    if let Some(ipc) = &ipc {
+        ipc.set_settings(Arc::clone(&settings));
+    }
     say(
         out,
         &format!(
@@ -571,6 +663,11 @@ pub fn run_with(
         ),
     );
     say(out, &config.describe());
+    if start_held {
+        let line = held_line(&loaded.settings);
+        say(out, &line);
+        log.info("settings", &line);
+    }
     for remark in &remarks {
         say(out, remark);
         log.warn("provider", remark);
@@ -623,6 +720,8 @@ pub fn run_with(
     } else {
         None
     };
+    // `[vendors] presentmon` as last read, to log its changes (the switch itself follows the recording state too).
+    let mut frames_config = frame_timing_on(config.current());
     let mut fatal = None;
     // The broken parts the host stays up without (R28-F02).
     let mut degraded: Vec<(exits::Cause, String)> = Vec::new();
@@ -702,8 +801,7 @@ pub fn run_with(
             if Instant::now() >= next_publish {
                 ipc.set_host(HostView {
                     state: ServiceState::Running,
-                    providers: rt
-                        .statuses()
+                    providers: published(rt.statuses(), rt.is_held())
                         .into_iter()
                         .chain(degraded.iter().map(|(c, d)| part_status(*c, d)))
                         .collect(),
@@ -770,9 +868,11 @@ pub fn run_with(
                         if let Some(hub) = &layout.agents {
                             hub.set_configure(crate::agent_hub::configure_for(config.current()));
                         }
-                        if let Some(switch) = &frames_switch {
+                        if frames_switch.is_some() {
+                            // #88: frame timing stays off while recording is stopped, whatever the file says.
                             let on = frame_timing_on(config.current());
-                            if switch.swap(on, std::sync::atomic::Ordering::AcqRel) != on {
+                            if std::mem::replace(&mut frames_config, on) != on {
+                                settings.set_frames_config(on);
                                 log.info(
                                     "presentmon",
                                     if on {
@@ -825,6 +925,8 @@ pub fn run_with(
             }
             next_store_check = now + STORE_CHECK_EVERY;
         }
+        // S6-M1: what a full writer queue refused to a settings change is sent again.
+        settings.retry_pending();
         // SG4-F05, SG4-F07: the capture's notes (a session stop that failed) reach the log at once.
         if let Some(timing) = &layout.frame_timing {
             crate::frametiming::log_notes(timing, log);
@@ -859,7 +961,7 @@ pub fn run_with(
                 out,
                 &format!(
                     "{line}{}{clients}{refusals}{}",
-                    provider_summary(&rt.statuses()),
+                    provider_summary(&published(rt.statuses(), rt.is_held())),
                     relabel.as_ref().map_or_else(String::new, |r| {
                         crate::relabel_worker::status_text(&r.status())
                     })
@@ -1061,6 +1163,279 @@ fn part_status(cause: exits::Cause, detail: &str) -> perfy_collect::assembler::P
     }
 }
 
+/// Reads `<data dir>\settings.toml` (#87, #88, [`crate::settings_file`]) and logs what it found: a rejected file
+/// (the defaults of RS-4 are in effect) and a file kept although the clock is behind it go to the log and the event
+/// log, a leftover of an interrupted write to the log. Every text is redacted (data directory and profile paths)
+/// first.
+fn load_settings(data_dir: &std::path::Path, log: &Logger) -> crate::settings_file::Loaded {
+    let loaded = crate::settings_file::load(data_dir, format::utc_now());
+    let redaction = perfy_model::sanitize::Redaction::from_env(Some(data_dir));
+    let shown = |text: &str| {
+        crate::settings_control::bounded(text, &redaction, perfy_model::sanitize::MAX_LOG_FIELD)
+    };
+    if let Some(e) = &loaded.rejected {
+        log.event(
+            Level::Error,
+            "settings",
+            &format!(
+                "the settings file was rejected; until the settings are saved again recording is on and the \
+                 default history size applies, without deleting what the last recorded choice keeps: {}",
+                shown(e)
+            ),
+            &[],
+        );
+    }
+    if let Some(e) = &loaded.clock_behind {
+        log.event(Level::Warn, "settings", &shown(e), &[]);
+    }
+    match &loaded.leftover {
+        crate::settings_file::Leftover::None => {}
+        crate::settings_file::Leftover::Removed => log.info(
+            "settings",
+            "the leftover of an interrupted settings write was removed",
+        ),
+        crate::settings_file::Leftover::NotRemoved(e) => log.warn(
+            "settings",
+            &format!(
+                "the leftover of an interrupted settings write cannot be removed; settings changes fail until \
+                 it is: {}",
+                shown(e)
+            ),
+        ),
+    }
+    loaded
+}
+
+/// How far back a history change may still be in its grace (RS-1: the first daily run at least 12 h after it).
+const GRACE_LOOKBACK_US: i64 = 2 * 86_400_000_000;
+
+/// After a rejected or unreadable settings file (206b, DEC-193): the choice longer than the defaults that the store
+/// keeps until the settings are saved again, from the history changes the store recorded (the newest one's choice,
+/// and both choices of the changes of the last two days, which may be in their grace). A store that cannot be read
+/// keeps everything: a transient failure must not delete what the last saved choice keeps.
+pub(crate) fn kept_after_rejection(
+    writer: &Writer,
+    defaults: perfy_model::retention::Choice,
+    now: perfy_model::time::Timestamp,
+    log: &Logger,
+) -> Option<perfy_model::retention::Choice> {
+    let since =
+        perfy_model::time::Timestamp::from_micros(now.micros().saturating_sub(GRACE_LOOKBACK_US));
+    let kept = match perfy_store::event::retention_codes_to_keep(writer.connection(), since) {
+        Ok(codes) => crate::settings_file::kept_after_rejection(defaults, &codes),
+        Err(e) => {
+            log.warn(
+                "settings",
+                &format!("the stored history choices were not read, so every tier is kept: {e}"),
+            );
+            Some(perfy_model::retention::Choice::KeepEverything)
+        }
+    };
+    if let Some(choice) = kept {
+        log.event(
+            Level::Warn,
+            "settings",
+            &format!(
+                "until the settings are saved again, the history is kept as the choice {} keeps it (code {}), the \
+                 longest recorded in the store",
+                crate::ipc::sessions_wire::choice_name(choice.code()),
+                choice.code()
+            ),
+            &[],
+        );
+    }
+    kept
+}
+
+/// The store event that brings the store's record of the history choice in line with an accepted settings file at
+/// start (208, BC-2932), so that a later rejected file keeps what this one keeps ([`kept_after_rejection`]): needed
+/// when the file's choice keeps more than the defaults and the newest stored history change does not keep as much
+/// (its event was lost: queued but not committed before a crash, or dropped from a full queue), or when the file's
+/// grace keeps more than the defaults and the history changes a rejection reads until the grace ends (those of the
+/// two days before its end) do not. The event goes from the
+/// grace's kept choice (or the stored one) to the file's choice, so a rejection during the grace keeps the grace's
+/// choice. A choice the defaults already keep needs no record: a rejection gives the defaults. It is dated now,
+/// during a grace not before the start of the changes a rejection reads (a clock more than a day behind would
+/// otherwise date it out of them, and every start would record it again), and never before the newest stored
+/// change (BC-1920). Its SID is [`crate::settings_control::COLLECTOR_SID`] (208b): no reader asked for it, and
+/// Sessions says the collector recorded it.
+fn retention_record(
+    writer: &Writer,
+    settings: &crate::settings_file::Settings,
+    now: perfy_model::time::Timestamp,
+    log: &Logger,
+) -> Option<perfy_store::event::Event> {
+    use crate::settings_file::{kept_after_rejection as longer, policy_for};
+    use perfy_model::retention::Choice;
+    let defaults = Choice::default();
+    let durable = longer(defaults, &[settings.retention.code()]);
+    // The grace's kept choice, while its daily run is ahead, and the end of that run.
+    let in_grace = settings.grace.and_then(|g| {
+        let end = perfy_store::retention::first_run_at_or_after(g.not_before);
+        longer(defaults, &[g.kept.code()])
+            .filter(|_| now < end)
+            .map(|k| (k, end))
+    });
+    if durable.is_none() && in_grace.is_none() {
+        return None;
+    }
+    // A rejection up to the grace's end reads the history changes from two days before it.
+    let since = in_grace.map_or(now, |(_, end)| {
+        perfy_model::time::Timestamp::from_micros(end.micros().saturating_sub(GRACE_LOOKBACK_US))
+    });
+    let conn = writer.connection();
+    let read = perfy_store::event::last_retention_change(conn).and_then(|last| {
+        perfy_store::event::retention_codes_to_keep(conn, since).map(|codes| (last, codes))
+    });
+    let (last, codes) = match read {
+        Ok(read) => read,
+        Err(e) => {
+            log.warn(
+                "settings",
+                &format!("the stored history choices were not read: {e}"),
+            );
+            return None;
+        }
+    };
+    let (stored, stored_at) = match last {
+        Some(perfy_store::event::Event::RetentionChange { new, ts, .. }) => (Some(new), Some(ts)),
+        _ => (None, None),
+    };
+    let keeps = |codes: &[u8], needed: Choice| {
+        longer(defaults, codes).is_some_and(|k| policy_for(k).keeps_at_least(&policy_for(needed)))
+    };
+    let durable_kept = durable.is_none_or(|d| keeps(stored.as_slice(), d));
+    let grace_kept = in_grace.is_none_or(|(k, _)| keeps(&codes, k));
+    if durable_kept && grace_kept {
+        return None;
+    }
+    log.warn(
+        "settings",
+        &format!(
+            "the store does not record the history size of the settings ({}): it is recorded now",
+            crate::ipc::sessions_wire::choice_name(settings.retention.code())
+        ),
+    );
+    let floor = in_grace.map_or(now, |_| now.max(since));
+    let ts = match stored_at {
+        Some(at) if at >= floor => {
+            perfy_model::time::Timestamp::from_micros(at.micros().saturating_add(1))
+        }
+        _ => floor,
+    };
+    Some(perfy_store::event::Event::RetentionChange {
+        ts,
+        old: in_grace
+            .map(|(k, _)| k.code())
+            .or(stored)
+            .unwrap_or(defaults.code()),
+        new: settings.retention.code(),
+        sid: crate::settings_control::COLLECTOR_SID.to_owned(),
+    })
+}
+
+/// The store event that brings the store's record of the recording state (its last `RecordingChange`, read by the
+/// gap causes) in line with the settings file at start, if they differ: a stop the store did not record (its event
+/// was lost) is recorded at its time; a stopped record while the file says recording is on (a rejected or removed
+/// file: RS-4) is ended now, so later gaps are not labelled "recording stopped". The SID is the file's last
+/// changer (a reader turned recording on from Settings and the event was lost), or, without one (the file was
+/// rejected or missing, so the defaults apply), [`crate::settings_control::COLLECTOR_SID`]: Sessions then says that
+/// the collector restarted recording, not that someone did from Settings (item 189). A stop is never stored
+/// before the stored last change (item 192, L2: a start recorded after a rejected file, then a valid file again
+/// whose stop is older): it would not become the last change, and every start would store it again; it is stored
+/// just after that change instead.
+fn recording_record(
+    writer: &Writer,
+    settings: &crate::settings_file::Settings,
+    now: perfy_model::time::Timestamp,
+    log: &Logger,
+) -> Option<perfy_store::event::Event> {
+    let last = match perfy_store::event::last_recording_change(writer.connection(), now) {
+        Ok(last) => last,
+        Err(e) => {
+            log.warn(
+                "settings",
+                &format!("the stored recording state was not read: {e}"),
+            );
+            return None;
+        }
+    };
+    let (stored_on, stored_at) = match last {
+        Some(perfy_store::event::Event::RecordingChange { on, ts, .. }) => (on, Some(ts)),
+        _ => (true, None),
+    };
+    let changer = settings.last_change.as_ref().map(|c| c.sid.clone());
+    match (settings.recording, stored_on) {
+        (crate::settings_file::Recording::Stopped { since }, true) => {
+            let ts = match stored_at {
+                Some(at) if at >= since => {
+                    perfy_model::time::Timestamp::from_micros(at.micros().saturating_add(1))
+                }
+                _ => since,
+            };
+            Some(perfy_store::event::Event::RecordingChange {
+                ts,
+                on: false,
+                sid: changer.unwrap_or_else(|| crate::settings_control::COLLECTOR_SID.to_owned()),
+            })
+        }
+        (crate::settings_file::Recording::On, false) => {
+            let sid = match changer {
+                Some(sid) => {
+                    log.warn(
+                        "settings",
+                        "the store records recording as stopped but the settings say it was turned on: the start \
+                         is recorded now",
+                    );
+                    sid
+                }
+                None => {
+                    log.warn(
+                        "settings",
+                        "the store records recording as stopped but the settings file was rejected or is missing: \
+                         recording restarts with the defaults",
+                    );
+                    crate::settings_control::COLLECTOR_SID.to_owned()
+                }
+            };
+            Some(perfy_store::event::Event::RecordingChange {
+                ts: now,
+                on: true,
+                sid,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The line that says a host starts with recording stopped.
+fn held_line(settings: &crate::settings_file::Settings) -> String {
+    match settings.recording {
+        crate::settings_file::Recording::Stopped { since } => format!(
+            "recording is stopped in Settings since {}: nothing is sampled or stored until it is started again",
+            format::utc(since)
+        ),
+        crate::settings_file::Recording::On => "recording is on".to_owned(),
+    }
+}
+
+/// The provider statuses as the pipe and the status line show them: while recording is stopped (#88) every source
+/// is `Disabled{RecordingStopped}` (the runtime keeps each provider's last status for the restart).
+fn published(statuses: Vec<ProviderStatus>, held: bool) -> Vec<ProviderStatus> {
+    if !held {
+        return statuses;
+    }
+    statuses
+        .into_iter()
+        .map(|p| ProviderStatus {
+            status: SourceStatus::Disabled {
+                reason: perfy_model::status::ReasonCode::RecordingStopped,
+            },
+            ..p
+        })
+        .collect()
+}
+
 /// Logs the writer thread's errors and disk-full transitions once each (the store thread itself has no logger;
 /// its status carries them).
 #[derive(Default)]
@@ -1225,6 +1600,266 @@ mod stop_tests;
 #[cfg(test)]
 #[path = "host_fault_tests.rs"]
 mod fault_tests;
+
+#[cfg(test)]
+mod retention_record_tests {
+    use super::retention_record;
+    use crate::settings_control::COLLECTOR_SID;
+    use crate::settings_file::{LastChange, PendingGrace, Settings};
+    use perfy_model::retention::Choice;
+    use perfy_model::time::Timestamp;
+    use perfy_store::db::{Access, open};
+    use perfy_store::event::{self, Event};
+    use perfy_store::writer::{StagePolicy, Writer};
+
+    const READER: &str = "S-1-5-21-1-2-3-1001";
+    const T0: i64 = 1_790_000_000_000_000;
+    const SECOND: i64 = 1_000_000;
+
+    fn at(s: i64) -> Timestamp {
+        Timestamp::from_micros(T0 + s * SECOND)
+    }
+
+    fn writer_with(label: &str, stored: &[Event]) -> (perfy_testkit::TestDir, Writer) {
+        let dir = perfy_testkit::TestDir::new(label);
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let writer = Writer::new(conn, StagePolicy::default());
+        for e in stored {
+            event::insert(writer.connection(), e).expect("event");
+        }
+        (dir, writer)
+    }
+
+    fn change(s: i64, old: Choice, new: Choice) -> Event {
+        Event::RetentionChange {
+            ts: at(s),
+            old: old.code(),
+            new: new.code(),
+            sid: READER.to_owned(),
+        }
+    }
+
+    /// A history change the collector recorded at start.
+    fn recorded(ts: Timestamp, old: Choice, new: Choice) -> Event {
+        Event::RetentionChange {
+            ts,
+            old: old.code(),
+            new: new.code(),
+            sid: COLLECTOR_SID.to_owned(),
+        }
+    }
+
+    fn file(retention: Choice, grace: Option<PendingGrace>) -> Settings {
+        Settings {
+            retention,
+            grace,
+            last_change: Some(LastChange {
+                at: at(100),
+                sid: READER.to_owned(),
+            }),
+            ..Settings::default()
+        }
+    }
+
+    /// 208 (L-1): Keep everything was stored three days ago; the shortening to 1 day that opened a grace keeping
+    /// everything was lost (dropped from a full queue), and the change from 1 day to 1 week within that grace was
+    /// stored. No stored change in the two days before the grace's end keeps everything, so the start records the
+    /// file's choice from the grace's kept choice (a rejection during the grace keeps everything again), and the
+    /// next start records nothing more. The record names the collector, not the file's last changer (208b).
+    #[test]
+    fn a_lost_change_within_its_grace_is_recorded_from_the_kept_choice_once() {
+        let (_dir, writer) = writer_with(
+            "host-retention-grace",
+            &[
+                change(-3 * 86_400, Choice::KeepSummaries, Choice::KeepEverything),
+                change(150, Choice::OneDay, Choice::OneWeek),
+            ],
+        );
+        let settings = file(
+            Choice::OneWeek,
+            Some(PendingGrace {
+                kept: Choice::KeepEverything,
+                not_before: at(100 + 12 * 3600),
+            }),
+        );
+        let log = crate::logging::null();
+        let first = retention_record(&writer, &settings, at(200), &log).expect("a change");
+        event::insert(writer.connection(), &first).expect("change");
+        let second = retention_record(&writer, &settings, at(300), &log);
+        assert_eq!(
+            (first, second),
+            (
+                recorded(at(200), Choice::KeepEverything, Choice::OneWeek),
+                None
+            )
+        );
+    }
+
+    /// 208b (Info-1): the same lost change with the clock more than a day behind the grace (its daily run three
+    /// days ahead): the record is dated at the start of the changes a rejection reads until the grace ends (two
+    /// days before that run), not now, so the next start finds it and records nothing more.
+    #[test]
+    fn a_clock_behind_the_grace_records_the_lost_change_once() {
+        let (_dir, writer) = writer_with(
+            "host-retention-behind",
+            &[
+                change(-10 * 86_400, Choice::KeepSummaries, Choice::KeepEverything),
+                change(-9 * 86_400, Choice::OneDay, Choice::OneWeek),
+            ],
+        );
+        let not_before = at(3 * 86_400);
+        let settings = file(
+            Choice::OneWeek,
+            Some(PendingGrace {
+                kept: Choice::KeepEverything,
+                not_before,
+            }),
+        );
+        let since = Timestamp::from_micros(
+            perfy_store::retention::first_run_at_or_after(not_before).micros()
+                - 2 * 86_400 * SECOND,
+        );
+        let log = crate::logging::null();
+        let first = retention_record(&writer, &settings, at(0), &log).expect("a change");
+        event::insert(writer.connection(), &first).expect("change");
+        let second = retention_record(&writer, &settings, at(100), &log);
+        assert_eq!(
+            (first, second),
+            (
+                recorded(since, Choice::KeepEverything, Choice::OneWeek),
+                None
+            )
+        );
+    }
+
+    /// 208 (L-1, BC-1920): a lost change to Keep everything after a stored change dated later than now (the clock
+    /// went back) is dated just after it, and names the collector.
+    #[test]
+    fn a_lost_change_is_never_dated_before_the_newest_stored_one() {
+        let (_dir, writer) = writer_with(
+            "host-retention-later",
+            &[change(500, Choice::KeepEverything, Choice::KeepSummaries)],
+        );
+        let settings = Settings {
+            retention: Choice::KeepEverything,
+            ..Settings::default()
+        };
+        let log = crate::logging::null();
+        assert_eq!(
+            retention_record(&writer, &settings, at(300), &log),
+            Some(recorded(
+                Timestamp::from_micros(at(500).micros() + 1),
+                Choice::KeepSummaries,
+                Choice::KeepEverything
+            ))
+        );
+    }
+
+    /// 208: a choice the defaults keep at least as long needs no record (a rejection gives the defaults), nor a
+    /// stored Keep everything, nor a grace whose daily run has passed.
+    #[test]
+    fn a_choice_a_rejection_keeps_anyway_records_nothing() {
+        let (_dir, empty) = writer_with("host-retention-none", &[]);
+        let (_dir2, everything) = writer_with(
+            "host-retention-stored",
+            &[change(0, Choice::KeepSummaries, Choice::KeepEverything)],
+        );
+        let log = crate::logging::null();
+        let ended = file(
+            Choice::OneDay,
+            Some(PendingGrace {
+                kept: Choice::KeepEverything,
+                not_before: at(100),
+            }),
+        );
+        assert_eq!(
+            [
+                retention_record(&empty, &file(Choice::OneDay, None), at(200), &log),
+                retention_record(&empty, &file(Choice::KeepSummaries, None), at(200), &log),
+                retention_record(
+                    &everything,
+                    &file(Choice::KeepEverything, None),
+                    at(200),
+                    &log
+                ),
+                retention_record(&empty, &ended, at(3 * 86_400), &log),
+            ],
+            [None, None, None, None]
+        );
+    }
+}
+
+#[cfg(test)]
+mod recording_record_tests {
+    use super::recording_record;
+    use crate::settings_control::COLLECTOR_SID;
+    use crate::settings_file::{LastChange, Recording, Settings};
+    use perfy_model::time::Timestamp;
+    use perfy_store::db::{Access, open};
+    use perfy_store::event::{self, Event};
+    use perfy_store::writer::{StagePolicy, Writer};
+
+    const READER: &str = "S-1-5-21-1-2-3-1001";
+    const T0: i64 = 1_790_000_000_000_000;
+    const SECOND: i64 = 1_000_000;
+
+    fn at(s: i64) -> Timestamp {
+        Timestamp::from_micros(T0 + s * SECOND)
+    }
+
+    fn change(s: i64, on: bool, sid: &str) -> Event {
+        Event::RecordingChange {
+            ts: at(s),
+            on,
+            sid: sid.to_owned(),
+        }
+    }
+
+    /// Item 192 (L2): stopped at 0 s; a rejected file at the start of 200 s turned recording on (the collector's
+    /// start); the file is valid again and says stopped since 100 s. The stop is stored just after that start, so
+    /// it is the last change (gaps read "recording stopped") and the next start stores nothing more.
+    #[test]
+    fn a_stop_older_than_the_stored_start_is_stored_after_it_once() {
+        let dir = perfy_testkit::TestDir::new("host-recording-record");
+        let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+        let writer = Writer::new(conn, StagePolicy::default());
+        for e in [change(0, false, READER), change(200, true, COLLECTOR_SID)] {
+            event::insert(writer.connection(), &e).expect("event");
+        }
+        let settings = Settings {
+            recording: Recording::Stopped { since: at(100) },
+            last_change: Some(LastChange {
+                at: at(100),
+                sid: READER.to_owned(),
+            }),
+            ..Settings::default()
+        };
+        let log = crate::logging::null();
+        let first = recording_record(&writer, &settings, at(300), &log).expect("a stop");
+        event::insert(writer.connection(), &first).expect("stop");
+        let second = recording_record(&writer, &settings, at(400), &log);
+        assert_eq!(
+            (
+                first,
+                event::last_recording_change(writer.connection(), at(400)).expect("last"),
+                second
+            ),
+            (
+                Event::RecordingChange {
+                    ts: Timestamp::from_micros(at(200).micros() + 1),
+                    on: false,
+                    sid: READER.to_owned(),
+                },
+                Some(Event::RecordingChange {
+                    ts: Timestamp::from_micros(at(200).micros() + 1),
+                    on: false,
+                    sid: READER.to_owned(),
+                }),
+                None
+            )
+        );
+    }
+}
 
 #[cfg(test)]
 mod replay_maintenance_tests {

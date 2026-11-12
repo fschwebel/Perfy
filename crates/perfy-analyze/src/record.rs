@@ -59,7 +59,9 @@ use perfy_model::time::Timestamp;
 /// a second the idle gate cannot judge is unlabelled instead of IDLE at confidence 0 (judged off the IDLE process grid
 /// by its other gate inputs, LV-SR-01), and a short stall keeps the classifier's state (LV-SR-03). One raise for all:
 /// no build with any of them ran as a service before it; the relabel of DEC-153 recomputes the stored seconds.
-pub const CLASSIFIER_VERSION: u32 = 10;
+/// 11 (#200): the VR streaming runtimes and the AI tools of APP-COVERAGE. 12 (#202, DEC-196): the VR compositor rule
+/// (wired headsets) and the `vr` mapping counted on the dGPU 3D or Compute share.
+pub const CLASSIFIER_VERSION: u32 = 12;
 /// Source of the label series.
 pub const SOURCE: &str = "analytics";
 

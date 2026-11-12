@@ -22,8 +22,16 @@ Status: v1 design, 2026-10-03 (from the planning phase)
 - The toolchain is pinned in `rust-toolchain.toml` (Rust 1.99.0, rustfmt, clippy). Change it only as a deliberate,
   separate commit.
 - `.cargo/config.toml` sets the build target `x86_64-pc-windows-msvc` and the hardening flags (Control Flow Guard,
-  `/CETCOMPAT`, `x86-64-v3`, `/guard:cf` for C/C++). Build output is therefore under `target\x86_64-pc-windows-msvc\`.
-- Per-commit gate (V1): `cargo xtask check`, 14 steps: the environment-variable pin check, fmt `--check`, clippy
+  `/CETCOMPAT`, `x86-64-v2` (DEC-195), `/guard:cf` for C/C++). Build output is therefore under `target\x86_64-pc-windows-msvc\`.
+- Per-commit gate (V1): `cargo xtask check`, 15 steps (items 230-234): the quick steps first (env pins, fmt,
+  leakcheck, licence, the changelog check; a failure ends the gate before any build), then the steps and the tests
+  the changes need (the changed packages and their dependents; docs-only changes test only the packages that read
+  them; [testing.md](docs/dev/testing.md#2-per-commit-gate-v1)). `cargo xtask check --full` runs everything plus the
+  full-tier tests (`.config/full-tier.txt`): required at the integration of parallel work, at the end of each series
+  of commits and before a release package is built. One gate runs at a time on the PC (a second one waits). A
+  passing gate records what it checked, and the pre-commit hook refuses a commit of anything else (item 235);
+  `cargo xtask check --tree` gates a copy in `<checkout>-gate` so the checkout can be edited meanwhile. The
+  steps: the environment-variable pin check, fmt `--check`, clippy
   `--workspace --all-targets --locked -D warnings`, `cargo nextest run --workspace --locked` (default profile, one
   thread per logical CPU), `cargo test --doc --workspace`, the graph test, the manifest check, the elevated-test name
   check (DEC-169), the PowerShell checks
@@ -34,13 +42,13 @@ Status: v1 design, 2026-10-03 (from the planning phase)
   belongs to the commit (an unstaged edit or an untracked file would be missing from it).
 - `cargo deny fetch` and `cargo vet` without `--frozen` access the network: run them only at the end of a
   sub-milestone and at gates.
-- Concurrency (this machine has 32 logical processors): up to 5 parallel tracks, each with `CARGO_BUILD_JOBS` of 6
+- Concurrency (sized for a development PC with 32 logical processors): up to 5 parallel tracks, each with `CARGO_BUILD_JOBS` of 6
   to 12 and `NEXTEST_TEST_THREADS` of 8 to 12, about 40 build jobs in total; the orchestrator's own gate runs may
   use 16. A single build alone may use `-j32`. Timing-sensitive tests can flake under this load: re-run once, and
   report a test that fails twice.
 - Release builds use `--locked --offline` and a fresh target directory.
 - Never build or test with `--all-features`. The `rmsdk` feature needs `PERFY_RMSDK_DIR` (a development build input,
-  never read at runtime); never point a build at `AMDRMSDKPATH`, which on this machine refers to a different SDK
+  never read at runtime); never point a build at `AMDRMSDKPATH`, which may refer to a different SDK
   flavour with an incompatible structure layout.
 - Do not set `LIBSQLITE3_*`, `SQLITE_MAX_*`, `CFLAGS*`, `CXXFLAGS*`, `CC`, `CXX` (and their target forms),
   `CRATE_CC_NO_DEFAULTS`, `CC_FORCE_DISABLE`, `RUSTC_WRAPPER`, `RUSTFLAGS` or the other names listed in
@@ -63,13 +71,14 @@ Details: [docs/dev/testing.md](docs/dev/testing.md). Summary:
   | Tier | Scope | When |
   |---|---|---|
   | default | pure tests and `os` tests valid on any Windows 11 PC | every commit |
-  | `hw` (`hw_*`, `cargo nextest run --profile hw`) | this machine, non-elevated: physical ranges and cross-source agreement against the committed, scrubbed machine profile, never exact readings | end of each series of provider commits (M2, M4, M8, M9) |
+  | `hw` (`hw_*`, `cargo nextest run --profile hw`) | this machine, non-elevated: physical ranges and cross-source agreement against the machine profile kept outside the repository (`%LOCALAPPDATA%\Perfy-dev\machine.toml`; the committed `tests/machines/example-desktop.toml` documents its format), never exact readings | end of each series of provider commits (M2, M4, M8, M9) |
   | `elevated` | crate `perfy-elevated-tests`, no dev-dependencies, no nextest profile. Claude builds and hashes the test binaries non-elevated; the staged runner (section 6) executes them directly with libtest `--exact`, never through cargo or nextest; results go to the staging folder's `results\` | in staged batches, after the gate that covers the code |
   | `slow` (`slow_*`, `cargo nextest run --profile slow`) | crash matrix, decoder and sanitize campaigns (at least 10^6 cases per parser), overhead | end of each milestone |
 
-- Test groups limited to one test at a time (`max-threads = 1`): `amd-smu`, `superio-smbus`, `hid-kraken`, `etw`.
+- Test groups limited to one test at a time (`max-threads = 1`, `.config/nextest.toml`): `etw` holds the ETW tests;
+  `amd-smu`, `superio-smbus` and `hid-kraken` are declared for hardware tests and hold none yet.
 - Tests inject every global name (pipe names, ETW session names, `Global\Access_*` mutex names) as
-  `perfy-test-<uuid>`, so they never block MSI Center, HWiNFO or AMD's own capture. Each test uses its own temporary
+  `perfy-test-<uuid>`, so they never block board vendor utilities, HWiNFO or AMD's own capture. Each test uses its own temporary
   data directory; no shared mutable state.
 - Automated end-to-end tests run against the console host, not the installed service:
   `perfy-collector --console --data-dir <dir> --pipe <name>`, non-elevated, with pipe names `perfy-dev-<pid>-<random>`
@@ -86,6 +95,9 @@ Details: [docs/dev/testing.md](docs/dev/testing.md). Summary:
 
 - Unitary commits: one logical change per commit, committed as soon as it is finished and the gate (section 2) passes.
   Commit only when `cargo xtask check` itself exits 0; never infer success from filtered output (BC-20).
+- Order of the checks (item 230): the focused tests of the change, then its security review when one is required
+  (section 6), then the gate, so that a review finding or a cheap failure never costs a second gate. A delegated
+  brief asks for one gate at the end of the agent's work, not one per step.
 - The subject starts with the item ID, for example `M0.3 Add crate skeletons with documented boundaries`.
 - Stage explicit paths only (`git add <path> ...`). Never `git add -A`, `git add .` or `git commit -a`.
 - Never `git push`, never open a pull request, never rewrite or amend existing commits. Publishing is the user's
@@ -105,7 +117,10 @@ Details: [docs/dev/testing.md](docs/dev/testing.md). Summary:
   split of the UI review plan, the UI tracks of its Phases 1 and 2 may work in parallel inside `crates/perfy` on the
   disjoint files and test files that plan assigns them.
 - The orchestrator integrates with a fast-forward, or with `git cherry-pick --no-commit` followed by the gate on the
-  combined tree and then the commit (BC-100).
+  combined tree and then the commit (BC-100). A batch of commits that each passed the gate on their own branch may
+  share one gate (DEC-191): replay them as commits, PROGRESS edits included, in a scratch integration worktree based
+  on main, run `cargo xtask check --full` once there, and fast-forward main only if it exits 0; main never holds an
+  ungated tree.
 - The orchestrator integrates their commits and alone edits `docs/dev/PROGRESS.md` and the root `Cargo.toml`.
 - Save progress on disk often (commits, run records, PROGRESS.md), so that work survives an interruption.
 
@@ -204,7 +219,11 @@ Policy details: `docs/security/dependencies.md`. Summary:
   names, e-mail addresses, machine serial numbers, UUIDs, MAC addresses or user-profile paths. Downloads use a generic
   User-Agent.
 - The same identifiers never enter the repository (code, fixtures, logs, documents). Write `%USERPROFILE%` instead of
-  a concrete profile path and "the user" instead of a name. Leakcheck enforces this on tracked and staged files.
+  a concrete profile path and "the user" instead of a name. Leakcheck enforces this on tracked and staged files and on changed or new files not staged yet (BC-2941).
+- Personal activity, such as game names and the time of the user's actions, never enters files or commit messages;
+  private terms are listed outside the repository (`%LOCALAPPDATA%\Perfy-dev\private-terms.txt`, read by leakcheck),
+  and a commit message is checked with `cargo xtask leakcheck --message <file>` before the commit (the commit-msg
+  hook `scripts/dev/git-hooks/commit-msg`, copied to `.git/hooks/`, runs it on every commit).
 - Perfy's data stays on this machine: no telemetry, no window titles (foreground app = image name only), exports and
   reports redacted by default, logs redact user paths.
 - The design contains no credentials. Any test credential is generated randomly per use and never committed.
@@ -218,7 +237,7 @@ Policy details: `docs/security/dependencies.md`. Summary:
 - Use well-known SIDs, never localized account or group names: `S-1-5-18` (SYSTEM), `S-1-5-32-544`
   (Administrators), `S-1-5-32-558` (Performance Monitor Users), `S-1-5-32-559` (Performance Log Users), `S-1-5-11`
   (Authenticated Users).
-- The locale uses a decimal comma: never parse localized text output; write numbers, dates and CSV in the invariant
+- Never assume a decimal point or a locale (a decimal comma is common): never parse localized text output; write numbers, dates and CSV in the invariant
   culture; write JSON with an explicit encoding.
 - Admin scripts are thin entry scripts calling functions in `scripts/admin/PerfyAdmin.psm1` that support `-WhatIf`;
   the behaviour tests in `scripts/admin/tests/*.Tests.ps1` (including `-WhatIf` runs) run non-elevated in both shells

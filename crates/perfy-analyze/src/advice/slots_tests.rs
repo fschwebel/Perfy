@@ -137,7 +137,7 @@ fn the_bank_locator_comes_first_and_a_disagreement_is_unknown() {
 
 #[test]
 fn d9_is_ok_for_dual_channel_in_the_preferred_slots() {
-    // This machine: DIMMA2 and DIMMB2 populated of 4 slots.
+    // The reference desktop: DIMMA2 and DIMMB2 populated of 4 slots.
     let item = d9_of(&machine(BOARD, &AGESA, &["DIMMA2", "DIMMB2"]));
     assert_eq!(item.state, State::Ok);
     assert_eq!(

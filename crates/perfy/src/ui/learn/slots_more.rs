@@ -207,7 +207,7 @@ pub fn named(machine: &Machine<'_>, name: &str, profile: &FormatProfile) -> Opti
     match name {
         "cpu_ppt" => match spec(machine)?.power {
             cpus::Power::Amd { ppt_w, .. } => ppt_w.map(watts),
-            cpus::Power::Intel { .. } => None,
+            cpus::Power::Intel { .. } | cpus::Power::Server { .. } => None,
         },
         "cpu_tjmax" => spec(machine)?
             .tjmax_c
@@ -220,7 +220,7 @@ pub fn named(machine: &Machine<'_>, name: &str, profile: &FormatProfile) -> Opti
             } else {
                 turbo_w
             })),
-            cpus::Power::Amd { .. } => None,
+            cpus::Power::Amd { .. } | cpus::Power::Server { .. } => None,
         },
         "e_cluster_count" => {
             let n = groups(machine)

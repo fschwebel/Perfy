@@ -442,3 +442,54 @@ fn a_families_reading_on_a_full_queue_is_refused_without_waiting() {
     );
     assert!(waited < Duration::from_secs(1), "waited {waited:?}");
 }
+
+/// S6-R2: every `try_` request refused by a full queue answers exactly [`QUEUE_FULL`], the text callers compare with
+/// to keep a request for a retry.
+#[test]
+fn every_try_request_on_a_full_queue_answers_queue_full() {
+    let (sender, queue) = unread(1);
+    sender
+        .try_event(Event::Suspend { ts: ts(BASE) })
+        .expect("the queue is filled");
+    let families = crate::inventory::FamiliesReading {
+        families: vec!["power"],
+        reading: perfy_model::inventory::Snapshot::new(ts(BASE), Vec::new()).expect("snapshot"),
+    };
+    let answers = [
+        sender.try_event(Event::Suspend { ts: ts(BASE) }),
+        sender.try_inventory_families(families),
+        sender.try_flush(Duration::ZERO).map(|_| ()),
+        sender
+            .try_set_policy(JobPolicy::default(), ts(BASE), Duration::ZERO)
+            .map(|_| ()),
+    ];
+    drop(queue);
+    assert_eq!(answers, [0, 1, 2, 3].map(|_| Err(QUEUE_FULL.to_owned())));
+}
+
+/// BC-2203 (S6-M1): a flush or a policy change from a pipe request is refused at once on a full queue (a stalled
+/// writer), never waiting for room; a queued one that is not answered in time times out.
+#[test]
+fn a_flush_or_policy_on_a_full_queue_is_refused_without_waiting() {
+    let (sender, queue) = unread(1);
+    let started = Instant::now();
+    let queued = sender.try_flush(Duration::from_millis(50));
+    let full_flush = sender.try_flush(Duration::from_secs(30));
+    let full_policy =
+        sender.try_set_policy(JobPolicy::default(), ts(BASE), Duration::from_secs(30));
+    let waited = started.elapsed();
+    drop(queue);
+    assert_eq!(
+        (
+            queued.map(|_| ()),
+            full_flush.map(|_| ()),
+            full_policy.map(|_| ())
+        ),
+        (
+            Err("the writer thread did not answer in time".to_owned()),
+            Err("the writer queue is full".to_owned()),
+            Err("the writer queue is full".to_owned())
+        )
+    );
+    assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+}

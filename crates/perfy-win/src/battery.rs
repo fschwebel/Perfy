@@ -32,7 +32,10 @@ use crate::bytes::{AlignedBuf, slice_at, u8_at, u32_at, utf16z_at};
 use crate::device::{self, ControlCode};
 use crate::error::{CodeKind, Error, Result};
 use std::os::windows::io::OwnedHandle;
-use windows_sys::Win32::Foundation::ERROR_NO_SUCH_DEVICE;
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+    ERROR_INVALID_USER_BUFFER, ERROR_NO_SUCH_DEVICE, ERROR_NOT_SUPPORTED,
+};
 use windows_sys::Win32::System::Power::{
     BATTERY_CAPACITY_RELATIVE, BATTERY_INFORMATION, BATTERY_IS_SHORT_TERM, BATTERY_SYSTEM_BATTERY,
     BATTERY_TAG_INVALID, BATTERY_UNKNOWN_CAPACITY, BATTERY_UNKNOWN_RATE, BATTERY_UNKNOWN_TIME,
@@ -40,12 +43,15 @@ use windows_sys::Win32::System::Power::{
     SYSTEM_POWER_CAPABILITIES, SystemBatteryState, SystemPowerCapabilities,
 };
 
-/// Size of `SYSTEM_BATTERY_STATE` (winnt.h; measured 32 bytes on build 26300, laptop.md section 3).
+/// Size of `SYSTEM_BATTERY_STATE` (winnt.h; measured 32 bytes, laptop.md section 3).
 pub const STATE_SIZE: usize = 32;
 /// Size of `SYSTEM_POWER_CAPABILITIES` (winnt.h; measured: a 75-byte buffer gives STATUS_BUFFER_TOO_SMALL).
 pub const CAPABILITIES_SIZE: usize = 76;
 /// Size of `BATTERY_INFORMATION` (poclass.h).
 pub const INFORMATION_SIZE: usize = 36;
+/// Size of the `IOCTL_BATTERY_QUERY_TAG` input (the wait, a ULONG in ms) and of its reply (the tag, a ULONG).
+pub const TAG_SIZE: usize = 4;
+const _: () = assert!(TAG_SIZE == size_of::<u32>());
 /// Longest battery string read (`MAX_BATTERY_STRING_SIZE`, poclass.h), in UTF-16 code units.
 pub const NAME_UNITS: usize = 128;
 
@@ -403,10 +409,61 @@ fn request(tag: u32, level: Level) -> [u8; 12] {
 /// True for the answer of a tag query that means "no battery in this slot": the battery class completes the query
 /// with STATUS_NO_SUCH_DEVICE when no battery is present at the end of the wait (0 here; *inferred* from its
 /// documented behaviour), which Win32 reports as ERROR_NO_SUCH_DEVICE (433: `RtlNtStatusToDosError`, measured
-/// 2026-11-01 on build 26300). Every other code is an error, ERROR_FILE_NOT_FOUND (2) included, which comes from
+/// 2026-11-01). Every other code is an error, ERROR_FILE_NOT_FOUND (2) included, which comes from
 /// STATUS_NO_SUCH_FILE or STATUS_OBJECT_NAME_NOT_FOUND (N4-WIN-03, BC-2662).
 fn is_no_battery(e: &Error) -> bool {
     matches!(e.code(), Some((CodeKind::Win32, ERROR_NO_SUCH_DEVICE)))
+}
+
+const TAG_API: &str = "IOCTL_BATTERY_QUERY_TAG";
+
+/// The decision on the reply of a tag query (item 225; pure, so that fixtures of driver replies drive it): the tag,
+/// `Ok(None)` for an empty slot (the query's ERROR_NO_SUCH_DEVICE, [`is_no_battery`], or the tag
+/// `BATTERY_TAG_INVALID`), or the query's error; a reply shorter than a ULONG is `Malformed`.
+pub fn tag_answer(reply: Result<&[u8]>) -> Result<Option<u32>> {
+    let bytes = match reply {
+        Ok(b) => b,
+        Err(e) if is_no_battery(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let tag = u32_at(bytes, 0).ok_or(Error::Malformed {
+        api: TAG_API,
+        what: "short reply",
+    })?;
+    Ok((tag != BATTERY_TAG_INVALID).then_some(tag))
+}
+
+/// True for the answer of a driver that does not give this information for this battery, and will not on the next
+/// try (item 225, BC-2940): ERROR_INVALID_FUNCTION (1: STATUS_INVALID_DEVICE_REQUEST, STATUS_NOT_IMPLEMENTED),
+/// ERROR_NOT_SUPPORTED (50), ERROR_INVALID_PARAMETER (87), ERROR_INSUFFICIENT_BUFFER (122: STATUS_BUFFER_TOO_SMALL),
+/// ERROR_INVALID_USER_BUFFER (1784: STATUS_INVALID_BUFFER_SIZE, the answer of item 221), and a reply of another
+/// layout (`Malformed`). The reads then leave that field unavailable and keep the battery and the other fields.
+/// ERROR_NO_SUCH_DEVICE (a tag no longer valid: the battery was swapped or removed), ERROR_FILE_NOT_FOUND and the
+/// other codes are not refusals: the read opens the interface again, or reports the error.
+pub fn refused(e: &Error) -> bool {
+    match e {
+        Error::Malformed { .. } => true,
+        _ => matches!(
+            e.code(),
+            Some((
+                CodeKind::Win32,
+                ERROR_INVALID_FUNCTION
+                    | ERROR_NOT_SUPPORTED
+                    | ERROR_INVALID_PARAMETER
+                    | ERROR_INSUFFICIENT_BUFFER
+                    | ERROR_INVALID_USER_BUFFER
+            ))
+        ),
+    }
+}
+
+/// The size of the reply structure of `level`: `BATTERY_INFORMATION` or a battery string, exactly as the
+/// driver expects it (item 221: 40 bytes for the 36-byte `BATTERY_INFORMATION` failed with 0x6F8 on a laptop).
+const fn reply_len(level: Level) -> usize {
+    match level {
+        Level::Information => INFORMATION_SIZE,
+        Level::DeviceName | Level::ManufactureName => NAME_UNITS * 2,
+    }
 }
 
 /// One open battery: a `GENERIC_READ` handle on its interface and the tag of the battery in the slot.
@@ -421,28 +478,27 @@ impl Battery {
     pub fn open(path: &[u16]) -> Result<Option<Battery>> {
         let handle = device::open(path, device::Access::Read)?;
         let wait_ms = 0u32.to_le_bytes();
-        let mut out = AlignedBuf::zeroed(4);
-        match device::ioctl(&handle, ControlCode::BatteryQueryTag, &wait_ms, &mut out) {
-            Ok(_) => {}
-            Err(e) if is_no_battery(&e) => return Ok(None),
-            Err(e) => return Err(e),
-        }
-        let tag = u32_at(out.bytes(), 0).ok_or(Error::Malformed {
-            api: "IOCTL_BATTERY_QUERY_TAG",
-            what: "short reply",
-        })?;
-        if tag == BATTERY_TAG_INVALID {
-            return Ok(None);
-        }
-        Ok(Some(Battery { handle, tag }))
+        let mut out = AlignedBuf::zeroed(TAG_SIZE);
+        // BC-2939 (item 225): the tag is asked with its 4 bytes, not the buffer's 8.
+        let asked = device::ioctl(
+            &handle,
+            ControlCode::BatteryQueryTag,
+            &wait_ms,
+            &mut out,
+            TAG_SIZE,
+        );
+        Ok(tag_answer(asked.map(|_| out.bytes()))?.map(|tag| Battery { handle, tag }))
     }
 
+    /// One information level into `out`: the driver gets exactly [`reply_len`] bytes (item 221, BC-2939).
     fn query(&self, level: Level, out: &mut AlignedBuf) -> Result<()> {
+        let len = reply_len(level);
         device::ioctl(
             &self.handle,
             ControlCode::BatteryQueryInformation,
             &request(self.tag, level),
             out,
+            len,
         )
         .map(|_| ())
     }
@@ -478,6 +534,22 @@ impl Battery {
 mod tests {
     use super::*;
     use perfy_testkit::prop::check;
+
+    /// Item 221: each information level is asked with its structure's exact size, never the buffer's capacity
+    /// rounded to whole words (36, not 40, for `BATTERY_INFORMATION`).
+    #[test]
+    fn each_level_asks_for_its_exact_reply_size() {
+        assert_eq!(reply_len(Level::Information), 36);
+        assert_eq!(
+            AlignedBuf::zeroed(reply_len(Level::Information)).capacity(),
+            40
+        );
+        assert_eq!(reply_len(Level::DeviceName), 256);
+        assert_eq!(reply_len(Level::ManufactureName), 256);
+        // Item 225: the tag query too (a ULONG in, a ULONG out), never the 8 bytes of its buffer.
+        assert_eq!(TAG_SIZE, size_of::<u32>());
+        assert_eq!(AlignedBuf::zeroed(TAG_SIZE).capacity(), 8);
+    }
     use windows_sys::Win32::System::Power::{
         BatteryDeviceName, BatteryInformation, BatteryManufactureDate, BatteryManufactureName,
         BatterySerialNumber, BatteryUniqueID,
@@ -803,9 +875,84 @@ mod tests {
         assert!(!is_no_battery(&Error::nt("DeviceIoControl", 2)));
     }
 
+    /// Item 225: a tag query's reply gives the tag, an empty slot for ERROR_NO_SUCH_DEVICE and `BATTERY_TAG_INVALID`,
+    /// and an error for the other codes and a short reply.
+    #[test]
+    fn a_tag_reply_gives_the_tag_an_empty_slot_or_an_error() {
+        assert_eq!(tag_answer(Ok(&[0x2A, 0, 0, 0])), Ok(Some(42)));
+        assert_eq!(
+            tag_answer(Ok(&[0, 0, 0, 0])),
+            Ok(None),
+            "BATTERY_TAG_INVALID"
+        );
+        assert_eq!(
+            tag_answer(Err(Error::win32("DeviceIoControl", 433))),
+            Ok(None)
+        );
+        for code in [2, 5, 1, 1617] {
+            assert!(
+                tag_answer(Err(Error::win32("DeviceIoControl", code))).is_err(),
+                "{code}"
+            );
+        }
+        assert!(matches!(
+            tag_answer(Ok(&[1, 2, 3])),
+            Err(Error::Malformed { .. })
+        ));
+    }
+
+    /// Item 225 (BC-2940): the refusals of a query the driver does not answer for this battery; a stale tag, a
+    /// missing file, access denied, a general failure and a timeout are not refusals.
+    #[test]
+    fn only_a_drivers_refusals_make_a_field_unavailable() {
+        for code in [1, 50, 87, 122, 1784] {
+            assert!(refused(&Error::win32("DeviceIoControl", code)), "{code}");
+        }
+        assert!(refused(&Error::Malformed {
+            api: INFORMATION_API,
+            what: "the buffer is not the documented size"
+        }));
+        for code in [2, 5, 31, 433, 1167, 1617] {
+            assert!(!refused(&Error::win32("DeviceIoControl", code)), "{code}");
+        }
+        assert!(!refused(&Error::nt(
+            "DeviceIoControl",
+            0xC000_0010_u32.cast_signed()
+        )));
+        assert!(!refused(&Error::Timeout {
+            api: "DeviceIoControl"
+        }));
+    }
+
+    /// Item 225: the statuses a driver refuses a query with reach Win32 as the codes `refused` knows (measured on
+    /// this PC through ntdll's table).
+    #[test]
+    fn os_the_refusal_statuses_map_to_the_refusal_codes() {
+        use windows_sys::Win32::Foundation::{
+            RtlNtStatusToDosError, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_BUFFER_SIZE,
+            STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED,
+            STATUS_NOT_SUPPORTED,
+        };
+        for status in [
+            STATUS_INVALID_DEVICE_REQUEST,
+            STATUS_NOT_IMPLEMENTED,
+            STATUS_NOT_SUPPORTED,
+            STATUS_INVALID_PARAMETER,
+            STATUS_BUFFER_TOO_SMALL,
+            STATUS_INVALID_BUFFER_SIZE,
+        ] {
+            // SAFETY: a lookup of a status code in ntdll's table; no pointer and no precondition.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            assert!(
+                refused(&Error::win32("DeviceIoControl", code)),
+                "{status:#x}: {code}"
+            );
+        }
+    }
+
     /// N4-WIN-03 (BC-2662): the mapping `is_no_battery` relies on. The battery class answers an empty slot with
     /// STATUS_NO_SUCH_DEVICE, which Win32 reports as ERROR_NO_SUCH_DEVICE; ERROR_FILE_NOT_FOUND comes from other
-    /// statuses (measured 2026-11-01, build 26300). A build that maps them otherwise fails here first.
+    /// statuses (measured 2026-11-01). A build that maps them otherwise fails here first.
     #[test]
     fn os_windows_reports_the_battery_classs_no_device_status_as_error_433() {
         use windows_sys::Win32::Foundation::{
@@ -948,7 +1095,7 @@ mod tests {
         }
     }
 
-    /// This desktop (MSI MAG X870 Tomahawk, no battery, no UPS): the power manager reports no battery and the
+    /// This desktop (no battery, no UPS): the power manager reports no battery and the
     /// battery class lists no interface.
     #[test]
     fn hw_this_desktop_reports_no_battery() {

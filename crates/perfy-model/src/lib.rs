@@ -28,6 +28,7 @@ pub mod power;
 pub mod power_curves;
 pub mod process;
 pub mod relabel;
+pub mod retention;
 pub mod sanitize;
 pub mod status;
 pub mod time;

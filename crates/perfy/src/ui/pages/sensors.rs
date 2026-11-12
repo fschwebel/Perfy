@@ -67,17 +67,26 @@ fn named_label(ui: &mut egui::Ui, name: &str, text: RichText, value: &str) -> eg
 
 /// The lines under the row of a source that Perfy's safety check switched off (DEC-166): what happened and that
 /// the hardware is fine, the command that removes the mark with "Copy the command" and how to run it, then the
-/// broker's detail verbatim in weak text. A source without a known mark has no command.
+/// broker's detail verbatim in weak text. A source without a known mark has no command. A stop the broker could not
+/// record (DEC-173) has no command either (the mark it deletes is not there): it says so, and what ends the stop.
 fn off_lines(ui: &mut egui::Ui, id: &str, status: &SourceStatus) {
     use crate::ui::off;
-    let explanation = off::stop_explanation(id);
+    let unrecorded = crate::ui::tone::stop_not_recorded(status);
+    let explanation = if unrecorded {
+        off::not_recorded_explanation(id)
+    } else {
+        off::stop_explanation(id)
+    };
     named_label(
         ui,
         &format!("{id} reason"),
         RichText::new(&explanation),
         &explanation,
     );
-    if let Some(command) = off::command(id) {
+    if unrecorded {
+        let end = off::not_recorded_end(id);
+        named_label(ui, &format!("{id} end"), RichText::new(&end), &end);
+    } else if let Some(command) = off::command(id) {
         named_label(
             ui,
             &format!("{id} command"),
@@ -583,9 +592,9 @@ fn collector_cost(ui: &mut egui::Ui, app: &App) {
 /// The trust line of an AMD runtime.
 pub fn runtime_text(state: &RuntimeState) -> String {
     match state {
-        RuntimeState::Audited(v) => format!("{v}, the audited build"),
+        RuntimeState::Audited(v) => format!("{v}, an audited build"),
         RuntimeState::Unaudited(v) => format!(
-            "{v}, accepted by its signer and version window but not the audited build: the agent loads it and \
+            "{v}, accepted by its signer and version window but not an audited build: the agent loads it and \
              logs the difference"
         ),
         RuntimeState::Missing => "not installed (no AMD display driver)".to_owned(),
@@ -811,7 +820,7 @@ fn start_button(ui: &mut egui::Ui, app: &mut App) {
         .on_hover_text(format!(
             "Starts {} {} as you, not elevated",
             crate::ui::local::AGENT_EXE,
-            crate::ui::local::AGENT_ARGS.join(" ")
+            crate::ui::local::AGENT_START_ARGS.join(" ")
         ))
         .on_disabled_hover_text("Starting: waiting for the service to list the agent")
         .clicked()
@@ -845,7 +854,7 @@ fn agent(ui: &mut egui::Ui, app: &mut App) {
                 widgets::named_value(
                     ui,
                     "Agent",
-                    "No agent in this session: the GPU sensors (ADLX, ADL), the cooler, Game Mode and the \
+                    "No agent in this session: the GPU sensors (ADLX, ADL, NVML), the cooler, Game Mode and the \
                      foreground application need perfy-agent.exe",
                     false,
                 );
@@ -913,7 +922,7 @@ fn local_checks(ui: &mut egui::Ui, app: &mut App, checking: bool) {
             );
         }
         for (name, state) in &facts.runtimes {
-            // BC-480 (Y-09): an accepted runtime that is not the audited build is the normal state after a
+            // BC-480 (Y-09): an accepted runtime that is not an audited build is the normal state after a
             // driver update (the agent loads it and logs the difference): nothing to act on.
             let colour = match state {
                 RuntimeState::Audited(_) | RuntimeState::Missing | RuntimeState::Unaudited(_) => {
@@ -970,8 +979,9 @@ fn local_checks(ui: &mut egui::Ui, app: &mut App, checking: bool) {
     });
 }
 
-/// The sentence of a source that is not Ok: the reason's sentence and the collector's detail; `None` when Ok.
-pub fn reason_line(s: &SourceStatus) -> Option<String> {
+/// The sentence of the source `id` when it is not Ok: the reason's sentence for that source
+/// (`source_names::source_reason_sentence`) and the collector's detail; `None` when Ok.
+pub fn reason_line(id: &str, s: &SourceStatus) -> Option<String> {
     let reason = s.reason()?;
     let detail = match s {
         SourceStatus::Degraded { detail, .. } | SourceStatus::Unavailable { detail, .. } => {
@@ -987,7 +997,7 @@ pub fn reason_line(s: &SourceStatus) -> Option<String> {
             "It did not answer within {wait}; Perfy retries it."
         ));
     }
-    let sentence = source_names::reason_sentence(reason);
+    let sentence = source_names::source_reason_sentence(id, reason);
     Some(if detail.is_empty() {
         sentence.to_owned()
     } else {
@@ -1063,7 +1073,7 @@ pub fn part_notices(entries: &[perfy_wire::ui::SourceEntry]) -> Vec<PartNotice> 
         })
         .map(|e| {
             let known = source_names::lookup(e.source.as_str());
-            let reason = reason_line(&e.status).unwrap_or_default();
+            let reason = reason_line(e.source.as_str(), &e.status).unwrap_or_default();
             PartNotice {
                 id: e.source.as_str().to_owned(),
                 text: format!("{}: {reason} Lost meanwhile: {}.", known.name, known.feeds),
@@ -1128,8 +1138,7 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
     };
     // BC-480 (Y-09): a rejected file is something to fix.
     if status.config_error {
-        ui.horizontal_wrapped(|ui| {
-            widgets::dot(ui, widgets::warn_colour(ui));
+        widgets::with_dot(ui, Some(widgets::warn_colour(ui)), |ui| {
             widgets::named_value(ui, "Configuration", CONFIG_REJECTED, false);
         });
     }
@@ -1299,7 +1308,7 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
                     cell(ui, width - 16.0 - gap, |ui| feeds_value(ui, id, &known));
                 });
             }
-            let reason = reason_line(&entry.status)
+            let reason = reason_line(id, &entry.status)
                 .or_else(|| silent(id, &entry.status).then(|| OK_WITHOUT_SERIES.to_owned()));
             if crate::ui::tone::safety_stop(&entry.status) {
                 ui.horizontal_top(|ui| {
@@ -1487,6 +1496,7 @@ const KEY_LABELS: &[(&str, &str)] = &[
     ("disk.count", "Disks"),
     ("net.count", "Network adapters"),
     ("battery.count", "Batteries"),
+    ("battery.source", "Battery information from"),
     ("sleep.modern_standby", "Modern Standby"),
     ("os.build", "Windows build"),
     ("os.edition", "Windows edition"),
@@ -1603,6 +1613,8 @@ const FAMILIES: [Family; 9] = [
         label: "Display",
         fields: &[
             ("name", ""),
+            // Item 223: how it is connected (`built-in` for a laptop's panel), from the agent's report.
+            ("connection", ""),
             ("mode", ""),
             ("refresh_rates", "rates "),
             ("vertical_range", "range "),
@@ -1630,6 +1642,7 @@ const FAMILIES: [Family; 9] = [
             ("chemistry", ""),
             ("design", "design "),
             ("units", ""),
+            ("refused", "information refused: "),
         ],
     },
     Family {
@@ -1782,11 +1795,21 @@ fn shown_value(profile: &FormatProfile, key: &str, field: &str, value: &str) -> 
         ("battery", "kind") => match value {
             "system" => "system battery".to_owned(),
             "ups" => "UPS".to_owned(),
+            // Item 225: the driver refused the battery's information (`.refused` says how).
+            "unreported" => "kind not reported by the driver".to_owned(),
             other => other.to_owned(),
         },
         ("battery", "units") => match value {
             "mWh" => return None,
             "relative" => "relative capacity units".to_owned(),
+            other => other.to_owned(),
+        },
+        // Item 225: which path gave the battery's readings.
+        _ if key == "battery.source" => match value {
+            "driver" => "the battery driver and the power manager".to_owned(),
+            "power manager" => {
+                "the power manager only: charge, energy and rate, no capacities".to_owned()
+            }
             other => other.to_owned(),
         },
         _ if key == "system.chassis" => match value {
@@ -1822,9 +1845,14 @@ fn shown_value(profile: &FormatProfile, key: &str, field: &str, value: &str) -> 
             Some(at) => value[..at].trim_end_matches([':', ' ']).to_owned(),
             None => value.to_owned(),
         },
-        // LB-13: the service has no user profile, so it read no `.wslconfig` (N3L-F07).
+        // LB-13: the service has no user profile, so it read no `.wslconfig` (N3L-F07); item 222: the agent reads it
+        // for the signed-in user, and Perfy keeps its SHA-256 to notice changes.
         ("wsl", "") if value == "no user profile" => {
-            "not read: the service has no user profile".to_owned()
+            "not read yet: Perfy's agent reads it once you are signed in".to_owned()
+        }
+        ("wsl", "") if value == "absent" => "no .wslconfig file (WSL's defaults)".to_owned(),
+        ("wsl", "") if value.starts_with("sha256:") => {
+            ".wslconfig present (Perfy keeps its fingerprint to notice changes)".to_owned()
         }
         _ => value.to_owned(),
     };
@@ -1850,7 +1878,8 @@ fn l3_size(profile: &FormatProfile, value: &str) -> String {
 /// only); "L3 cache, package 1 CCD 0" on a second package; the other facts of a core group (L2 size as "L2 cache
 /// per core" or, for an E-core cluster, "per cluster", kind, cores, logical processors, efficiency class) name the
 /// group the same way, with "P-cores" and "E-cores 1" on a hybrid part and no group name when there is one ("L3
-/// cache"); "Hyper-Threading" for `cpu.smt` on an Intel CPU.
+/// cache"); "Hyper-Threading" for `cpu.smt` on an Intel CPU. On a machine with several processors (DEC-190) each
+/// fact names its processor: "Cores, processor 2", "L3 cache, processor 2 CCD 0".
 fn cpu_fact_label(
     key: &str,
     facts: &crate::ui::cpu_view::CpuFacts,
@@ -1878,6 +1907,16 @@ fn cpu_fact_label(
         _ => return None,
     };
     let group = facts.group_label(package, ccd, vcache);
+    if facts.several_packages() {
+        let processor = crate::ui::cpu_view::processor_label(package).to_lowercase();
+        return Some(match facts.kind(package, ccd) {
+            GroupKind::Cores => format!("{what}, {processor}"),
+            _ => format!(
+                "{what}, {processor} {}",
+                facts.group_name(package, ccd, vcache, true)
+            ),
+        });
+    }
     Some(match (package, facts.kind(package, ccd)) {
         (0, GroupKind::Cores) if facts.is_vcache(0, ccd, vcache) => format!("{what} (V-Cache)"),
         (0, GroupKind::Cores) => what.to_owned(),
@@ -1961,6 +2000,8 @@ fn profile_rating(part_number: &str) -> Option<String> {
     let part = decode(part_number)?;
     let profile = match part.profile {
         Profile::Jedec => return None,
+        // BC-2881: EXPO does not exist for DDR4; DOCP is a board maker's name for XMP.
+        Profile::Unknown if part.ddr == Some(4) => "XMP",
         Profile::Unknown => "EXPO or XMP",
         p => p.name(),
     };
@@ -2142,14 +2183,20 @@ fn kind_words(key: &str, value: &str, facts: &crate::ui::cpu_view::CpuFacts) -> 
 /// one they stay in "Other".
 pub const BATTERY_GROUP: &str = "Battery";
 
-/// Whether the inventory says this computer has a battery: `battery.count` is a whole number above 0. Absent, 0 or
-/// unparsable is no battery (the collector leaves the count out when it could not read every battery, LAP-05).
+/// Whether the inventory says this computer has a battery: `battery.count` is a whole number above 0, or
+/// `battery.source` is written (the power manager reports a battery, item 225: the battery driver may give
+/// nothing). Absent, 0 or unparsable without a source is no battery (the collector leaves the count out when it
+/// could not read every battery, LAP-05).
 pub fn has_battery(items: &[(String, String)]) -> bool {
-    items
+    let counted = items
         .iter()
         .find(|(k, _)| k == "battery.count")
         .and_then(|(_, v)| v.trim().parse::<u64>().ok())
-        .is_some_and(|n| n > 0)
+        .is_some_and(|n| n > 0);
+    counted
+        || items
+            .iter()
+            .any(|(k, v)| k == "battery.source" && !v.trim().is_empty())
 }
 
 /// The inventory as groups of rows (UIR-41): instance keys (`memory.0.*`) become one row per instance with the
@@ -2171,11 +2218,13 @@ pub fn inventory_groups(
         crate::ui::cpu_view::vcache_ccd(items.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let cpu_facts = crate::ui::cpu_view::CpuFacts::from_items(
         items.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-    );
+    )
+    .with_fact_packages();
     // Field name ("" for a single key), shown value, key and received value, per row.
     type Fields = Vec<(String, String, String, String)>;
     let mut rows: BTreeMap<(usize, String, u32), (String, Fields)> = BTreeMap::new();
-    for (key, value) in items {
+    // LE-11: the last-known names of devices the snapshot no longer lists (`gone.*`) are not facts of it.
+    for (key, value) in items.iter().filter(|(k, _)| !k.starts_with("gone.")) {
         let received =
             crate::ui::glossary::inventory_value(&perfy_model::sanitize::text(value, 256));
         let value = if key.starts_with("not_available.") {
@@ -2281,12 +2330,65 @@ pub fn inventory_groups(
             _ => out.push((name, vec![row])),
         }
     }
+    // DEC-190: the machine's cores and logical processors over every processor, before the processors' own rows.
+    if cpu_facts.several_packages()
+        && let Some((_, list)) = out.iter_mut().find(|(g, _)| *g == "CPU")
+    {
+        let at = list
+            .iter()
+            .position(|r| r.raw.iter().any(|l| l.starts_with("cpu.pkg")))
+            .unwrap_or(list.len());
+        for (i, row) in cpu_totals(items).into_iter().enumerate() {
+            list.insert(at + i, row);
+        }
+    }
     out
+}
+
+/// The machine's cores and logical processors on several processors (DEC-190): the sums of every group's
+/// `cpu.pkgP.ccdC.cores` and `.lps`, rows "Cores" and "Logical processors" whose hover lists the summed facts. No
+/// row for a count with a value that is not a whole number, or a sum that overflows.
+fn cpu_totals(items: &[(String, String)]) -> Vec<InventoryRow> {
+    [("cores", "Cores"), ("lps", "Logical processors")]
+        .into_iter()
+        .filter_map(|(field, label)| {
+            let facts: Vec<(&str, u64)> = items
+                .iter()
+                .filter(|(k, _)| {
+                    crate::ui::cpu_view::group_key(k).is_some_and(|(_, _, f)| f == field)
+                })
+                .map(|(k, v)| Some((k.as_str(), v.trim().parse::<u64>().ok()?)))
+                .collect::<Option<Vec<_>>>()?;
+            let total = facts
+                .iter()
+                .try_fold(0u64, |sum, (_, n)| sum.checked_add(*n))?;
+            (!facts.is_empty()).then(|| InventoryRow {
+                label: label.to_owned(),
+                text: total.to_string(),
+                raw: facts.iter().map(|(k, n)| format!("{k} = {n}")).collect(),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// BC-2881 (#130): a DDR4 kit whose part number does not say the profile kind is rated with XMP, which DDR4 has;
+    /// EXPO exists only for DDR5. A DDR5 kit of unknown kind keeps "EXPO or XMP".
+    #[test]
+    fn a_ddr4_rating_of_unknown_kind_names_xmp() {
+        let space = crate::ui::format::UNIT_SPACE;
+        assert_eq!(
+            profile_rating("F4-3600C16D-32GTZNC"),
+            Some(format!("rated 3600{space}MT/s (XMP)"))
+        );
+        assert_eq!(
+            profile_rating("F5-6000J2836G16GX2-XY9Q"),
+            Some(format!("rated 6000{space}MT/s (EXPO or XMP)"))
+        );
+    }
 
     /// Bug class of `model::tests::labels_name_catalogue_metrics`: a metric name no provider writes is never shown.
     #[test]
@@ -2604,6 +2706,21 @@ mod tests {
         );
     }
 
+    /// LE-11: the last-known names the service appends (`gone.*`) are no inventory rows.
+    #[test]
+    fn last_known_names_are_no_inventory_rows() {
+        let groups = inventory_groups(
+            &FormatProfile::en_us(),
+            &items(&[
+                ("bios.vendor", "Vendor"),
+                ("gone.gpu.0.device", "1002:13C0"),
+                ("gone.gpu.0.name", "AMD Radeon 780M Graphics"),
+            ]),
+        );
+        let rows: Vec<&InventoryRow> = groups.iter().flat_map(|(_, rows)| rows).collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+    }
+
     /// LC-19: the page file's mode, setting and files are one row "Page file", in words, whatever its mode; the keys
     /// stay in the row's hover text.
     #[test]
@@ -2762,6 +2879,55 @@ mod tests {
             assert_eq!(other.len(), list.len(), "{count:?}: {other:?}");
         }
         assert!(has_battery(&items(&[("battery.count", " 2 ")])));
+    }
+
+    /// Item 225: a battery the power manager reports while the battery driver gives nothing (no count) still makes
+    /// a Battery group, which says where the readings come from; a refused battery's row says so.
+    #[test]
+    fn a_battery_known_only_to_the_power_manager_still_has_its_group() {
+        let list = items(&[
+            ("battery.source", "power manager"),
+            ("battery.error", "CreateFileW failed: win32 0x00000005"),
+            ("battery.0.name", "Fixture 3-cell"),
+            ("battery.0.kind", "unreported"),
+            (
+                "battery.0.refused",
+                "DeviceIoControl failed: win32 0x00000001",
+            ),
+        ]);
+        assert!(has_battery(&list));
+        assert!(!has_battery(&items(&[("battery.source", "  ")])));
+        let groups = inventory_groups(&FormatProfile::en_us(), &list);
+        let battery: Vec<String> = groups
+            .iter()
+            .filter(|(g, _)| *g == BATTERY_GROUP)
+            .flat_map(|(_, rows)| rows.iter().map(|r| format!("{}: {}", r.label, r.text)))
+            .collect();
+        assert_eq!(
+            battery,
+            [
+                "Battery 1: Fixture 3-cell, kind not reported by the driver, information refused: \
+                 DeviceIoControl failed: win32 0x00000001",
+                "Battery error: CreateFileW failed: win32 0x00000005",
+                "Battery information from: the power manager only: charge, energy and rate, no capacities",
+            ]
+        );
+    }
+
+    /// Item 222: the agent's `.wslconfig` states read in words; the fingerprint itself is never shown.
+    #[test]
+    fn the_wsl_configuration_is_shown_in_words() {
+        let shown = |value: &str| shown_value(&FormatProfile::en_us(), "wsl.config", "", value);
+        assert_eq!(
+            [shown("absent"), shown("sha256:00ff"), shown("not checked")],
+            [
+                Some("no .wslconfig file (WSL's defaults)".to_owned()),
+                Some(
+                    ".wslconfig present (Perfy keeps its fingerprint to notice changes)".to_owned()
+                ),
+                Some("not checked".to_owned()),
+            ]
+        );
     }
 
     /// UIR-41, UIF-66: rated and configured memory speeds on one row, rows grouped by component in a fixed order.

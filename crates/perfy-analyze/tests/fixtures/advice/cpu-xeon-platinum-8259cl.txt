@@ -1,0 +1,32 @@
+# Inventory fixture "cpu-xeon-platinum-8259cl": a cloud virtual machine of the T4 sessions (#170) given 4 of the 48
+# logical processors of a Xeon Platinum 8259CL (2 cores with Hyper-Threading, one group, no E-cores, no integrated
+# graphics), the hypervisor's firmware as BIOS and board, one discrete card (a Tesla T4), the Balanced plan and Game
+# Mode on. Synthetic: no value of a real instance.
+bios.date = 2017-10-16
+bios.version = 1.0
+board.manufacturer = Amazon EC2
+board.product = g4dn.xlarge
+cpu.family = 0x6
+cpu.microcode = 0x05003901
+cpu.model = 0x55
+cpu.name = Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz
+cpu.pkg0.ccd0.cores = 2
+cpu.pkg0.ccd0.efficiency_class = 0
+cpu.pkg0.ccd0.kind = cores
+cpu.pkg0.ccd0.l2_bytes = 1048576
+cpu.pkg0.ccd0.l3_bytes = 37486592
+cpu.pkg0.ccd0.lps = 4
+cpu.smt = yes
+cpu.stepping = 0x7
+cpu.vendor = GenuineIntel
+game_mode = on
+gpu.0.device = 10DE:1EB8
+gpu.0.kind = discrete
+gpu.0.name = Tesla T4
+gpu.0.vram = 15 GiB
+gpu.count = 1
+memory.0.size = 16 GiB
+memory.0.type = DDR4
+memory.count = 1
+power.plan = Balanced
+power.plan_guid = 381b4222-f694-41f0-9685-ff5bb260df2e

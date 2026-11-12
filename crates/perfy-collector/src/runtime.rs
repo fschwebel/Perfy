@@ -322,6 +322,13 @@ impl FrameSink for Sink {
         Ok(id)
     }
 
+    /// A hold of recording (#88) is logged; its store event, with the caller's SID, comes from the settings
+    /// ([`crate::settings_control`]).
+    fn hold(&mut self, record: &rt::HoldRecord) {
+        self.log
+            .log(Level::Info, "lifecycle", &format!("{record:?}"), &[]);
+    }
+
     /// Suspend, resume and clock-step records become store events (committed with the next stage row or
     /// flush; the runtime flushes right after a Suspend) and a log line.
     fn lifecycle(&mut self, record: &LifecycleRecord) {
@@ -364,6 +371,29 @@ pub struct StartOptions {
     /// Sees every inventory snapshot before it is stored (ADVICE-BG: a change of facts asks for a new Advice
     /// evaluation).
     pub on_inventory: Option<InventoryListener>,
+    /// Start held (#88: the settings say recording is stopped): no provider is polled before a Release.
+    pub held: bool,
+    /// Whether recording is stopped from Settings (#88): the inventory snapshots taken meanwhile are not stored.
+    pub recording: crate::settings_control::RecordingSwitch,
+}
+
+/// The inventory read of a host (#88, S6-INFO I5): `read` (the machine's snapshot) runs only while recording is on.
+/// While it is stopped nothing is read: an empty snapshot stands in, marked in `skipped` for the sink, which drops
+/// it (an empty snapshot stored would read as every fact removed).
+pub(crate) fn gated_read(
+    recording: crate::settings_control::RecordingSwitch,
+    skipped: Arc<std::sync::atomic::AtomicBool>,
+    read: impl Fn(Timestamp) -> perfy_model::inventory::Snapshot,
+) -> impl Fn(Timestamp) -> perfy_model::inventory::Snapshot {
+    move |at| {
+        let stopped = recording.stopped();
+        skipped.store(stopped, std::sync::atomic::Ordering::Release);
+        if stopped {
+            perfy_collect::inventory::Facts::default().into_snapshot(at)
+        } else {
+            read(at)
+        }
+    }
 }
 
 /// Sees each inventory snapshot ([`StartOptions::on_inventory`]).
@@ -407,6 +437,8 @@ pub fn start(
         agents,
         inventory_seed,
         on_inventory,
+        held,
+        recording,
     } = options;
     // A replay waits for the classifier (no second dropped: replays are deterministic); live sampling never does.
     let lossless = !matches!(timebase, Timebase::Live);
@@ -430,21 +462,37 @@ pub fn start(
             .as_ref()
             .map(crate::agent_hub::FactsCarry::from_snapshot)
             .unwrap_or_default();
-        match perfy_collect::inventory::spawn(Arc::clone(&clock), move |snapshot| {
-            let snapshot = match &facts {
-                Some(hub) => carry.merge(snapshot, hub.facts()),
-                None => snapshot,
-            };
-            if let Some(tap) = &facts_tap {
-                tap.send(&snapshot);
-            }
-            if let Some(seen) = &on_inventory {
-                seen(&snapshot);
-            }
-            if let Err(e) = store.inventory(snapshot) {
-                inventory_log.warn("inventory", &format!("inventory snapshot not stored: {e}"));
-            }
-        }) {
+        // #88 (S6-INFO I5): nothing is read or stored while recording is stopped from Settings.
+        let skipped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read = gated_read(
+            recording.clone(),
+            Arc::clone(&skipped),
+            perfy_collect::inventory::snapshot,
+        );
+        let gate = recording.clone();
+        match perfy_collect::inventory::spawn_with(
+            Arc::clone(&clock),
+            perfy_collect::inventory::PACING,
+            read,
+            move |snapshot| {
+                if skipped.swap(false, std::sync::atomic::Ordering::AcqRel) || gate.stopped() {
+                    return;
+                }
+                let snapshot = match &facts {
+                    Some(hub) => carry.merge(snapshot, hub.facts()),
+                    None => snapshot,
+                };
+                if let Some(tap) = &facts_tap {
+                    tap.send(&snapshot);
+                }
+                if let Some(seen) = &on_inventory {
+                    seen(&snapshot);
+                }
+                if let Err(e) = store.inventory(snapshot) {
+                    inventory_log.warn("inventory", &format!("inventory snapshot not stored: {e}"));
+                }
+            },
+        ) {
             Ok(task) => Some(task),
             Err(e) => {
                 log.warn("inventory", &format!("inventory thread not started: {e}"));
@@ -455,11 +503,16 @@ pub fn start(
         None
     };
     let trigger = inventory_task.as_ref().map(InventoryTask::trigger);
+    // S6-INFO I5: a restart of recording takes an inventory snapshot at once.
+    if let Some(trigger) = &trigger {
+        let trigger = trigger.clone();
+        recording.on_restart(Box::new(move || trigger.request()));
+    }
     if let (Some(hub), Some(trigger)) = (&agents, &trigger) {
         let trigger = trigger.clone();
         hub.set_facts_listener(Box::new(move || trigger.facts_changed()));
     }
-    let mut handle = rt::start(
+    let mut handle = rt::start_with(
         registration,
         clock,
         ticker,
@@ -469,6 +522,7 @@ pub fn start(
             ..Sink::new(sink, ring, Arc::clone(log))
         },
         RuntimeConfig::default(),
+        rt::RuntimeOptions { held },
     )?;
     if !live {
         if let Some(task) = inventory_task {
@@ -911,5 +965,31 @@ mod tests {
             per_row * per_second * 86_400.0 / 1e6
         );
         assert!(rows > 0.0, "the provider wrote process rows");
+    }
+
+    /// S6-INFO I5 (#88): while recording is stopped the inventory reads nothing (its stand-in is marked skipped
+    /// for the sink); once recording restarts it reads the machine again.
+    #[test]
+    fn the_inventory_reads_nothing_while_recording_is_stopped() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let recording = crate::settings_control::RecordingSwitch::until_known();
+        let skipped = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&reads);
+        let read = gated_read(recording.clone(), Arc::clone(&skipped), move |at| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            perfy_collect::inventory::Facts::default().into_snapshot(at)
+        });
+        let _ = read(Timestamp::from_secs(T0));
+        let stopped = (reads.load(Ordering::SeqCst), skipped.load(Ordering::SeqCst));
+        recording.set_stopped(false);
+        let _ = read(Timestamp::from_secs(T0 + 1));
+        assert_eq!(
+            (
+                stopped,
+                (reads.load(Ordering::SeqCst), skipped.load(Ordering::SeqCst))
+            ),
+            ((0, true), (1, false))
+        );
     }
 }

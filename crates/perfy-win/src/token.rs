@@ -24,11 +24,24 @@ use windows_sys::Win32::Security::{
     CreateRestrictedToken, DuplicateTokenEx, ImpersonateLoggedOnUser, PSID, RevertToSelf,
     SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
     TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-    TokenGroups, TokenImpersonationLevel, TokenIntegrityLevel, TokenPrimary, TokenUser,
+    TokenElevation, TokenGroups, TokenImpersonationLevel, TokenIntegrityLevel, TokenPrimary,
+    TokenUser,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+
+/// Opens process `pid` with `PROCESS_QUERY_LIMITED_INFORMATION`. While the handle is open the process object
+/// stays, so its id cannot be given to another process.
+pub(crate) fn open_process_query(pid: u32) -> Result<OwnedHandle> {
+    // SAFETY: no pointer argument; a null result is checked.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return Err(Error::last("OpenProcess"));
+    }
+    // SAFETY: `raw` is a process handle just opened and owned by nobody else.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
 
 /// `S-1-16-4096`, the low mandatory level.
 pub const LOW_INTEGRITY: &str = "S-1-16-4096";
@@ -146,21 +159,25 @@ impl Token {
     /// `PROCESS_QUERY_LIMITED_INFORMATION` and closed again; the token DACL decides whether a process of another
     /// user or of a higher integrity level can be queried (usually not).
     pub(crate) fn of_process(pid: u32) -> Result<Token> {
-        // SAFETY: no pointer argument; a null result is checked.
-        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if raw.is_null() {
-            return Err(Error::last("OpenProcess"));
-        }
-        // SAFETY: `raw` is a process handle just opened and owned by nobody else.
-        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        Token::of_process_handle(&open_process_query(pid)?)
+    }
+
+    /// The token of the process `process` (opened with `PROCESS_QUERY_LIMITED_INFORMATION` at least), opened for
+    /// query only.
+    pub(crate) fn of_process_handle(process: &OwnedHandle) -> Result<Token> {
         let mut token: HANDLE = std::ptr::null_mut();
-        // SAFETY: `process` stays open for the call; `token` is a valid out pointer.
+        // SAFETY: `process` is an open process handle for the call; `token` is a valid out pointer.
         let ok = unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) };
         if ok == 0 {
             return Err(Error::last("OpenProcessToken"));
         }
         // SAFETY: `token` is a token handle just opened and owned by nobody else.
         Ok(Token(unsafe { OwnedHandle::from_raw_handle(token) }))
+    }
+
+    /// Whether the token is elevated (`TokenElevation`).
+    pub(crate) fn elevated(&self) -> Result<bool> {
+        Ok(token_u32(self.raw(), TokenElevation)? != 0)
     }
 
     /// Wraps a token handle opened elsewhere in this crate.

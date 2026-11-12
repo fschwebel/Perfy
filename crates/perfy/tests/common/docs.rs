@@ -1,5 +1,5 @@
 //! Advice and Compare documents as the collector sends them (wire v2), for the page tests, the report goldens and
-//! the screenshots. The values are generalised from this machine's week (advisor.md §3 and §6); one string carries
+//! the screenshots. The values are generalised from a recorded week (advisor.md §3 and §6); one string carries
 //! a bidirectional override, the way an inventory value or image name could.
 
 #![allow(dead_code)]
@@ -41,6 +41,46 @@ fn item(id: &str, title: &str, state: ItemState, state_text: &str) -> AdviceItem
         sources: Vec::new(),
         notes: Vec::new(),
     }
+}
+
+/// [`advice`] as on a PC whose memory runs below its rating (the gallery's and the README's, #205): the memory
+/// profile is advised right after the BIOS update, as the engine words it, and no PATH folder is writable.
+pub fn advice_with_expo() -> AdviceReply {
+    let mut reply = advice();
+    let mut d2 = item("D2", "Memory profile (EXPO)", ItemState::Advised, "advised");
+    d2.severity = Some(ItemSeverity::Info);
+    d2.cost = Some(ItemCost::Free);
+    d2.confidence = Some(ItemConfidence::High);
+    d2.summary = l(
+        "Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (EXPO). Confidence high: the speed the memory \
+         runs at is read from the firmware, and its rating from the modules' part numbers.",
+    );
+    d2.evidence = vec![
+        ev("inventory memory.0.part_number", "F5-6000J3040G32GX2-FX5"),
+        ev("inventory memory.0.configured_speed", "4800 MT/s"),
+        ev(
+            "derived decoded memory.0.part_number",
+            "G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)",
+        ),
+    ];
+    d2.after = vec![l("D1")];
+    d2.actions = vec![
+        l(
+            "Enable the EXPO profile in the BIOS. The first boot may train memory for several minutes: do not power off.",
+        ),
+        l(
+            "Confirm in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1).",
+        ),
+        l("Run a dedicated memory stress test for several hours."),
+    ];
+    d2.ceiling = Some(l(
+        "Dual-channel memory moves at most 76.8 GB/s at 4800 MT/s and 96.0 GB/s at 6000 MT/s: up to 25 % more; \
+         programs that wait on memory gain at most that, local language models that run from system memory the \
+         most, games and builds less.",
+    ));
+    reply.day0.retain(|i| i.id.0 != "D8");
+    reply.day0.insert(1, d2);
+    reply
 }
 
 pub fn advice() -> AdviceReply {

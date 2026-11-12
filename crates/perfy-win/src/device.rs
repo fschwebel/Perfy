@@ -156,15 +156,21 @@ pub fn open(path: &[u16], access: Access) -> Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(h) })
 }
 
-/// Synchronous `DeviceIoControl` with an allowed read-only control code; returns the number of bytes
-/// written to `out` (also recorded in it).
+/// Synchronous `DeviceIoControl` with an allowed read-only control code, whose output buffer is given to the driver
+/// as exactly `out_len` bytes (at most the buffer's capacity); returns the number of bytes written to `out` (also
+/// recorded in it). `out_len` is the size of the reply structure the control code documents, never the buffer's
+/// capacity rounded up to whole 8-byte words: a driver that checks the size of a structure exactly fails a larger
+/// buffer (BC-2939; item 221: the battery class answered `BatteryInformation` with 40 bytes for its 36-byte
+/// structure by STATUS_INVALID_BUFFER_SIZE, win32 0x6F8, on a tester's laptop). Every caller states it (item 225).
 pub fn ioctl(
     handle: &OwnedHandle,
     code: ControlCode,
     input: &[u8],
     out: &mut AlignedBuf,
+    out_len: usize,
 ) -> Result<usize> {
-    device_io_control(handle, code.code(), input, out)
+    let len = u32::try_from(out_len.min(out.capacity())).unwrap_or(u32::MAX);
+    device_io_control(handle, code.code(), input, out, len)
 }
 
 /// Any control code, for tests that prepare fixtures (for example a reparse point on a file the test
@@ -176,7 +182,7 @@ pub(crate) fn ioctl_for_test_fixture(
     input: &[u8],
     out: &mut AlignedBuf,
 ) -> Result<usize> {
-    device_io_control(handle, code, input, out)
+    device_io_control(handle, code, input, out, out.capacity_u32())
 }
 
 fn device_io_control(
@@ -184,7 +190,10 @@ fn device_io_control(
     code: u32,
     input: &[u8],
     out: &mut AlignedBuf,
+    out_len: u32,
 ) -> Result<usize> {
+    // Never more than the buffer holds.
+    let out_len = out_len.min(out.capacity_u32());
     let in_len = u32::try_from(input.len()).map_err(|_| Error::TooLarge {
         api: "DeviceIoControl",
         needed: input.len(),
@@ -204,7 +213,7 @@ fn device_io_control(
             in_ptr,
             in_len,
             out.as_mut_ptr(),
-            out.capacity_u32(),
+            out_len,
             &mut returned,
             std::ptr::null_mut(),
         )
@@ -212,8 +221,10 @@ fn device_io_control(
     if ok == 0 {
         return Err(Error::last("DeviceIoControl"));
     }
-    out.set_len(returned as usize);
-    Ok(returned as usize)
+    // A driver that reports more than was asked shows no more than was asked (security review of 225).
+    let returned = returned.min(out_len) as usize;
+    out.set_len(returned);
+    Ok(returned)
 }
 
 /// Paths (NUL-terminated UTF-16) of the present interfaces of `class`.
@@ -372,7 +383,8 @@ mod tests {
             3,
             "the function, `ioctl` and the test-only fixture helper"
         );
-        assert!(device.contains(&format!("{helper}handle, code.code(), input, out)")));
+        // `ioctl` passes an allowed `ControlCode` only, with the length its caller states (BC-2939).
+        assert!(device.contains(&format!("{helper}handle, code.code(), input, out, len)")));
         assert!(device.contains("#[cfg(test)]\npub(crate) fn ioctl_for_test_fixture("));
     }
 }

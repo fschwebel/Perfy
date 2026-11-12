@@ -21,8 +21,8 @@ Summary: 7 of 9 components supported; off: Board sensors; not on this computer: 
   - DIMM temperatures: not read while PawnIO is off.
 - Board sensors: Off (Micro-Star International Co., Ltd. MPG X870E CARBON WIFI \(MS-7E49\))
   - Temperatures, voltages and fans: off. Perfy switched PawnIO off after a safety check \(see Sources\).
-- Cooler: Supported (NZXT Kraken 2023)
-- Storage: Supported (WD_BLACK SN850X 4000GB, WDC WD60EZAZ-00SF3B0)
+- Cooler: Supported (NZXT Kraken)
+- Storage: Supported (WD\_BLACK SN850X 4000GB, WDC WD80EAAZ-00BXBB0)
 - Network: Supported (\<interface-alias\>)
   - Wi-Fi signal: not known. This version of the service does not report Wi-Fi.
 - Battery: None
@@ -63,12 +63,12 @@ Metrics: the series the service's store holds for the source, devices seen earli
 
 The AMD runtimes and nvml.dll are checked by Perfy as the signed-in user, without loading them; the other lines come from the inventory.
 
-- amdadlx64.dll: 2025.1022.1532.2001, the audited build
-- atiadlxx.dll: 32.0.22029.1019, the audited build
+- amdadlx64.dll: 2025.1022.1532.2001, an audited build
+- atiadlxx.dll: 32.0.22029.1019, an audited build
 - nvml.dll: not installed \(no NVIDIA display driver\)
 - AMD 3D V-Cache driver: 1.0.0.12 (running)
 - BIOS: American Megatrends International, LLC. 1.A60 (2025-06-03)
-- CPU microcode: 0xB404023
+- CPU microcode: 0xB404027
 
 ## Inventory
 
@@ -88,15 +88,15 @@ Taken 2026-10-31T10:53:20Z; 28 facts listed. Left out, not hardware: bitlocker (
 ### cpu
 
 - cpu.family: 0x1A
-- cpu.microcode: 0xB404023
+- cpu.microcode: 0xB404027
 - cpu.model: 0x44
 - cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
 - cpu.vendor: AuthenticAMD
 
 ### disk
 
-- disk.0.model: WD_BLACK SN850X 4000GB
-- disk.1.model: WDC WD60EZAZ-00SF3B0
+- disk.0.model: WD\_BLACK SN850X 4000GB
+- disk.1.model: WDC WD80EAAZ-00BXBB0
 - disk.count: 2
 
 ### display

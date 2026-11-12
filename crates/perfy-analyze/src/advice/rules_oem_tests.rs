@@ -17,7 +17,8 @@ const OEM: &str = "# as_of\tDell\t2026-10-06\tDell catalog\n\
                    Dell\t0A1F\tLatitude 7420\t1.20.0\t2026-05-14\tdownloads.dell.com\n\
                    HP\t8870\tHP ZBook Fury 15 G8 Mobile Workstation PC\t01.25.00\t2026-06-12\tftp.hp.com\n\
                    Lenovo\t21AH\tThinkPad T14 Gen 3\t1.48_1.28\t2026-07-01\tdownload.lenovo.com\n\
-                   Lenovo\t13E1\tThinkCentre M75Q Gen 2 / ThinkCentre M75Q Gen 5\t-\t-\t-\n";
+                   Lenovo\t13E1\tThinkCentre M75Q Gen 2 / ThinkCentre M75Q Gen 5\t-\t-\t-\n\
+                   Lenovo\t20M8\tThinkPad L380 Yoga\t1.40\t2025-08-11\tdownload.lenovo.com\n";
 
 fn day(days_after_as_of: i64) -> Date {
     Date::new(2026, 10, 6)
@@ -179,6 +180,31 @@ fn a_lenovo_machine_type_without_a_single_bios_release_makes_no_bios_claim() {
         ),
         (State::InsufficientEvidence, true)
     );
+}
+
+// A ThinkPad L380 Yoga (machine type 20M8, released 2018: in the facts since item 224 widened the Lenovo scope to
+// 2017). Its SMBIOS BIOS version reads `R0RET57W (1.40 )`; the catalog lists `1.40` with the package date, after
+// the ROM date. The ROM dates below are illustrative.
+
+#[test]
+fn an_l380_yoga_with_bios_1_35_is_outdated_against_the_listed_1_40() {
+    let s = lenovo("20M8CTO1WW", "R0RET52W (1.35 )", "2024-03-12");
+    let item = d1(Inv(Some(&s)), &facts(), day(1));
+    assert_eq!(item.state, State::Advised);
+}
+
+#[test]
+fn an_l380_yoga_with_the_listed_bios_1_40_is_current_despite_an_earlier_rom_date() {
+    let s = lenovo("20M8CTO1WW", "R0RET57W (1.40 )", "2025-07-28");
+    let item = d1(Inv(Some(&s)), &facts(), day(1));
+    assert_eq!(item.state, State::Ok);
+}
+
+#[test]
+fn the_committed_facts_call_an_l380_yoga_with_bios_1_35_outdated() {
+    let s = lenovo("20M8CTO1WW", "R0RET52W (1.35 )", "2024-03-12");
+    let item = d1(Inv(Some(&s)), &PlatformFacts::builtin(), day(40));
+    assert_eq!(item.state, State::Advised);
 }
 
 #[test]

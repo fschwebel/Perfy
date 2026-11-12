@@ -195,7 +195,7 @@ fn os_a_wrong_protocol_version_is_refused() {
 /// `GameListed`) is refused with a reply that names both versions, and is not registered.
 #[test]
 fn os_an_earlier_protocol_agent_is_refused_with_a_clear_status() {
-    assert_eq!(PROTO_VERSION, 3);
+    assert_eq!(PROTO_VERSION, 4);
     let s = start(AgentLimits::default());
     let mut conn = open(&s.name);
     send(
@@ -203,7 +203,7 @@ fn os_an_earlier_protocol_agent_is_refused_with_a_clear_status() {
         &AgentMessage::Hello {
             req_id: 1,
             hello: Hello {
-                proto_version: 2,
+                proto_version: 3,
                 build_id: perfy_ipc::client::build_id(),
                 client_kind: ClientKind::Agent,
             },
@@ -213,8 +213,8 @@ fn os_an_earlier_protocol_agent_is_refused_with_a_clear_status() {
         Some(CollectorMessage::Error(e)) => {
             assert_eq!(e.code, ErrorCode::ProtocolMismatch);
             assert!(
-                e.detail.starts_with("agent protocol 2 (build ")
-                    && e.detail.contains("this collector speaks agent protocol 3"),
+                e.detail.starts_with("agent protocol 3 (build ")
+                    && e.detail.contains("this collector speaks agent protocol 4"),
                 "{}",
                 e.detail
             );
@@ -271,6 +271,40 @@ fn os_a_silent_agent_is_disconnected() {
     });
     let mut conn = agent(&s.name);
     assert_eq!(error_code(receive(&mut conn)), ErrorCode::Timeout);
+    s.server.stop();
+}
+
+/// #88 (DEC-184, plan review §3.1): while recording is stopped an agent's `Hello` is answered with
+/// `Shutdown{RecordingStopped}` in place of the `HelloAck`, and the agent is not registered.
+#[test]
+fn os_an_agent_is_sent_away_while_recording_is_stopped() {
+    let s = start(AgentLimits::default());
+    s.hub.set_recording_stopped(true);
+    let mut conn = open(&s.name);
+    hello(&mut conn);
+    assert_eq!(
+        (receive(&mut conn), receive(&mut conn), s.hub.connected()),
+        (
+            Some(CollectorMessage::Shutdown(ShutdownReason::RecordingStopped)),
+            None,
+            0
+        )
+    );
+    s.server.stop();
+}
+
+/// #88: a connected agent is sent `Shutdown{RecordingStopped}` when recording stops, and leaves the hub.
+#[test]
+fn os_a_connected_agent_is_sent_away_when_recording_stops() {
+    let s = start(AgentLimits::default());
+    let mut conn = agent(&s.name);
+    wait_for("registered", || s.hub.connected() == 1);
+    s.hub.set_recording_stopped(true);
+    assert_eq!(
+        receive(&mut conn),
+        Some(CollectorMessage::Shutdown(ShutdownReason::RecordingStopped))
+    );
+    wait_for("unregistered", || s.hub.connected() == 0);
     s.server.stop();
 }
 

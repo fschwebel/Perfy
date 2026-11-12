@@ -90,6 +90,18 @@ fn signal(pattern: Pattern, idle: f64, busy: f64, jitter: f64, lo: f64, hi: f64)
     s.jitter(jitter).clamp(lo, hi)
 }
 
+/// Memory: as [`signal`], but over the live hour the use is lighter until the game loads at 11:10 and then at the
+/// game's level, so that the README's Measurements image ("Is memory running out?", #205) shows it rise; the
+/// values at the end of the hour, those of Now, are unchanged.
+fn memory_signal(pattern: Pattern, idle: f64, busy: f64, jitter: f64, lo: f64, hi: f64) -> Signal {
+    match pattern {
+        Pattern::Live => Signal::steps(&[(0.0, idle + (busy - idle) * 0.45), (600.0, busy)])
+            .jitter(jitter)
+            .clamp(lo, hi),
+        Pattern::Day => signal(pattern, idle, busy, jitter, lo, hi),
+    }
+}
+
 /// Adds the base (non-vendor) series of the desktop to `b` in `group`. With `vendor`, also the vendor series the
 /// History defaults chart (Tctl, CCD and GPU temperatures, frame rate), for the week (the live hour gets them from
 /// the M5.10 fixture instead).
@@ -181,15 +193,15 @@ fn desktop(b: &mut ScenarioBuilder, group: GroupId, pattern: Pattern, vendor: bo
     let gib = 1_073_741_824.0;
     add(
         desc("mem.used", &mem),
-        signal(pattern, 14.2 * gib, 27.6 * gib, 0.05 * gib, 0.0, 64.0 * gib),
+        memory_signal(pattern, 14.2 * gib, 27.6 * gib, 0.05 * gib, 0.0, 64.0 * gib),
     );
     add(
         desc("mem.available", &mem),
-        signal(pattern, 49.3 * gib, 35.9 * gib, 0.05 * gib, 0.0, 64.0 * gib),
+        memory_signal(pattern, 49.3 * gib, 35.9 * gib, 0.05 * gib, 0.0, 64.0 * gib),
     );
     add(
         desc("mem.commit", &mem),
-        signal(pattern, 22.0 * gib, 41.5 * gib, 0.1 * gib, 0.0, 128.0 * gib),
+        memory_signal(pattern, 22.0 * gib, 41.5 * gib, 0.1 * gib, 0.0, 128.0 * gib),
     );
     add(desc("mem.commit.limit", &mem), Signal::constant(73.5 * gib));
     add(

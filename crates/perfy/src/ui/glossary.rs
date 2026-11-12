@@ -95,6 +95,8 @@ pub fn event_kind(k: EventKind) -> &'static str {
         EventKind::ClockStep => "Clock step",
         EventKind::DiskFull => "Disk full",
         EventKind::SetAside => "Data set aside",
+        EventKind::RecordingChange => "Recording",
+        EventKind::RetentionChange => "History size",
     }
 }
 
@@ -1537,7 +1539,7 @@ mod tests {
         assert_eq!(list[0].keys, ["game_mode", "bitlocker.c"]);
     }
 
-    /// The inventory changes of 2026-10-16T13:31:15Z: the integrated GPU turned off, so the discrete GPU moved from
+    /// The inventory changes of 2026-10-16: the integrated GPU turned off, so the discrete GPU moved from
     /// index 1 to index 0 (#85).
     fn igpu_off(t: i64) -> Vec<(i64, EventKind, &'static str)> {
         let c = EventKind::Change;

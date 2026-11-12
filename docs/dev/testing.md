@@ -25,15 +25,48 @@ Status: v1, revised 2026-11-07
 
 ## 2. Per-commit gate (V1)
 
-`cargo xtask check` runs these 14 steps in this order, reports every failure at the end, and every step must pass
-before a commit ([conventions.md](conventions.md), AGENTS.md §2). Source: `xtask/src/check.rs`.
+`cargo xtask check` runs these 15 steps, reports every failure at the end, and every step it runs must pass before a
+commit ([conventions.md](conventions.md), AGENTS.md §2). Source: `xtask/src/check.rs`, `xtask/src/gatescope.rs`.
+
+Items 230-234 (the user's choice of 2026-11-12, after a measure of the gate: 200-280 s of its 210-340 s were the
+tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
+
+- **Quick steps first** (230): env pins, fmt, leakcheck, licence and changelog run first; when one fails, the gate
+  ends before anything is built and the summary marks the others "not run".
+- **Scope** (231, 232): the gate checks what the next commit changes (the paths that differ from `HEAD` and the new
+  files that are not ignored). The tests are those of each changed package and of every package depending on it
+  (nextest `rdeps`); a changed file outside the packages selects the packages whose Rust sources name it (a
+  compiled-in document such as `CHANGELOG.md` or `docs/design/storage.md`, a fixture, a document a test reads) and
+  `EXTRA_READERS` (folder walkers). Clippy, doctests, graph, manifests and the elevated-test names run when a package
+  is affected; cargo deny, cargo vet and the dependency count when a manifest changes; the PowerShell checks when a
+  script changes. A docs-only change therefore runs the quick steps and the tests of its readers only. A change to
+  the workspace configuration (`Cargo.toml`, `Cargo.lock`, `.cargo/`, `.config/`, `rust-toolchain.toml`,
+  `deny.toml`, `supply-chain/`) runs every step and every test; a change to `xtask` runs every step. The summary
+  marks the steps left out "skipped (out of scope)".
+- **Full tier** (233): the tests listed in `.config/full-tier.txt` (each took more than 20 s in the gate, 58 on
+  2026-11-12) are left out of the per-commit run. `cargo xtask check --full` runs every step and every test, the
+  full tier included, with the nextest profile `full` (a 180 s hang limit), after checking that every listed test
+  exists. It is required at the integration of parallel work (DEC-191), at the end of each series of commits and
+  before `cargo xtask msi` builds a release package.
+- **One gate per PC** (234): a gate holds `%LOCALAPPDATA%\Perfy-dev\gate\xtask-check.lock` too; a second gate (another
+  worktree, an agent) prints `waiting for the other gate on this PC (pid N, started <UTC>)` and starts when the
+  first ends, instead of sharing the processors and failing its timing tests.
+- **Record and gate worktree** (235): a passing gate writes `perfy-gate-pass` in the worktree's git folder: the
+  `HEAD` it started from and the blob id of each changed path when it started. The pre-commit hook
+  `scripts/dev/git-hooks/pre-commit` (copied to `.git/hooks/` by the user) runs `cargo xtask gate-stamp --check` and
+  refuses a commit unless `HEAD` is the record's and every staged change has the recorded content, so an edit made
+  during or after the gate needs a new gate (BC-20 made mechanical); a commit of part of the checked changes is
+  accepted. `cargo xtask check --tree [--full]` copies the changes into the sibling worktree `<checkout>-gate`
+  (created when missing, with its own `target`), checks that it holds exactly them, runs the gate there and
+  records the result for the checkout, which can be edited meanwhile.
 
 | # | Step | Command or check |
 |---|---|---|
+| 0 | changelog | `CHANGELOG.md` follows its rules and every release of `docs/dev/releases.tsv` has its entry (quick step, item 230) |
 | 1 | env pins | The variables, Cargo configuration files and toolchain overrides listed in `xtask/src/envpins.rs` are absent or equal to the pin: `CFLAGS_x86_64_pc_windows_msvc` and `CXXFLAGS_x86_64_pc_windows_msvc` are `/guard:cf` (forced in `.cargo/config.toml`); `rustc --version` reports the channel of `rust-toolchain.toml`. Also run before `hardening`, `manifests` and `stage` |
 | 2 | fmt | `cargo fmt --all -- --check` |
 | 3 | clippy | `cargo clippy --workspace --all-targets --locked --quiet -- -D warnings` |
-| 4 | tests | `cargo nextest run --workspace --locked` (default profile); fails when the filter selects no test |
+| 4 | tests | `cargo nextest run --workspace --locked -E <scope>` (default profile; `--full`: profile `full`, no filter); fails when the filter selects no test |
 | 5 | doctests | `cargo test --doc --workspace --locked --quiet` (nextest does not run doctests) |
 | 6 | graph | each binary links only its crate allow-list; no proc-macro, UI-only or exempted crate in the collector, broker or agent; no shipped tree enables a test feature (`fault-battery`, `failpoints`) |
 | 7 | manifests | each binary embeds its manifest; no `requireAdministrator`, `highestAvailable` or `uiAccess="true"`; each binary imports only the DLLs of its allow-list (`xtask/src/hardening.rs`, checked on the debug build); the icon resource of `perfy` and `perfy-agent` |
@@ -42,7 +75,7 @@ before a commit ([conventions.md](conventions.md), AGENTS.md §2). Source: `xtas
 | 10 | cargo deny | `cargo deny --frozen check` |
 | 11 | cargo vet | `cargo vet --locked --frozen --cargo-arg=--filter-platform=x86_64-pc-windows-msvc` (only the Windows graph is built; cargo-vet 0.10.2 ignores `[build] target`) |
 | 12 | dependency count | the count of vetted third-party crates for the Windows target equals `vetted-crates: N` in [../security/dependencies.md](../security/dependencies.md) |
-| 13 | leakcheck | `cargo xtask leakcheck`: no machine or user identifier in a tracked or staged file |
+| 13 | leakcheck | `cargo xtask leakcheck`: no machine or user identifier in a tracked or staged file, or in a changed or new file not staged yet (BC-2941) |
 | 14 | licence | `cargo xtask licence`: no vendor header, stray binary or missing licence text; no C0 control character other than tab, LF and CR in text files (BC-38); each binary under `assets/` is listed with its SHA-256, and the icon files `cargo xtask icon` generates equal a fresh build from the indexed PNGs |
 
 - The gate checks the working tree. It ends with a note listing every path that differs from the index (unstaged
@@ -55,10 +88,34 @@ before a commit ([conventions.md](conventions.md), AGENTS.md §2). Source: `xtas
   gate left by a killed shell is therefore found (stop that process) instead of colliding with the next one (DLL
   initialisation failures 0xc0000142 in test processes; BC-2916). Gates in different worktrees do not block each
   other.
+- Lanes (#213 GATE-SPEED): the steps run in five lanes at the same time, the steps of a lane in the table's order:
+  (1) env pins, clippy, tests, doctests, manifests, elevated test names (every step that builds into the target
+  directory); (2) fmt, graph, cargo deny, cargo vet, dependency count; (3) powershell; (4) leakcheck; (5) licence.
+  Each step runs in its own process (`cargo xtask check --step <name>`, internal) whose standard output and error
+  are captured together and printed as one block (`check: ---- <step> ----`, the output, `check: <step> ok|FAILED
+  (<s> s)`) when the step ends, so outputs never interleave; a summary lists every step with its time, then the
+  index note, then the result with the wall time. A failing step fails the gate as before; the others still run.
+- PowerShell pass record: step 9 is skipped when its inputs equal those of a run that passed, and prints
+  `powershell: unchanged since a passing run (<first 12 hex digits of the key>)`. The key (`xtask/src/pscache.rs`)
+  is the SHA-256 of: every tracked `.ps1`/`.psm1`/`.psd1` file and every other tracked file under `scripts/` (paths
+  and working-tree contents), the tracked files a script names by a path (the behaviour tests read Rust sources and
+  `installer/` files), `pwsh` and `powershell.exe` versions, every installed PSScriptAnalyzer (version and folder),
+  the Windows version, and the source of the step (`powershell.rs`, `pscache.rs`). A passing run writes the key to
+  `xtask-check-powershell.pass` in the target directory (only if the key is the same after the run); a failing run
+  removes it; a tool that does not answer or an unreadable input means no key, and the step runs.
+  `cargo xtask check --no-cache` always runs the step (and records a pass). State outside the repository that a
+  behaviour test reads (installed programs, services) is not in the key: run `--no-cache` after changing it.
+- Inside step 9 the two parse checks, four PSScriptAnalyzer processes (each a share of the files, balanced by size)
+  and the behaviour tests (up to eight test processes at a time; each test uses its own temporary folders and
+  `perfy-test-<id>` names) run at the same time; problems are reported in a fixed order.
 - PSScriptAnalyzer (step 9) intermittently throws a `NullReferenceException` on a file that passes on a re-run. A
-  throw is not a finding: that file is analysed once more and the gate prints `powershell: PSScriptAnalyzer crashed
-  on <file> (<message>); re-run once`, also when the step passes. A second throw on the same file fails the step with
-  both messages; a finding is never retried (BC-2915).
+  throw is not a finding: that file is analysed once more in a new process and the gate prints `powershell:
+  PSScriptAnalyzer crashed on <file> (<message>); re-run in a new process`, also when the step passes. A second
+  throw on the same file fails the step with both messages; a finding is never retried (BC-2915, BC-2922).
+- Leak check (step 13): the identifiers are read in one `pwsh` process (under 1 s) and kept in memory; the files of
+  the index are scanned by up to eight threads, each file in one pass that looks up every pattern by its first two
+  bytes (`leak::Matcher`). A test checks on 20 000 generated contents that it finds exactly what trying every
+  pattern at every offset finds. The step prints how long reading the identifiers and scanning took.
 - `cargo deny fetch` and `cargo vet` without `--frozen` (network) run only at sub-milestone ends and gates.
 - The gate does not build the MSI. When `installer/` or the setup crates change, run `cargo xtask msi` by hand before
   committing (section 10).
@@ -609,7 +666,7 @@ quiet 10 min, hang reported after 30 s) and `crates/perfy/src/ui/guard.rs` (wind
 | Classifier thread | a panic while handling one message: the following seconds are still labelled | `analytics_tests.rs`: `a_classifier_panic_is_contained_and_the_following_seconds_are_labelled` |
 | Disk fill level (`providers::disk_fill`) | a volume that is missing or refused, absurd sizes (no size, more free than size, above 2^60 bytes, a seeded campaign), a disk gone: only that disk's sample is left out with its reason, the other disks are written | `providers/disk_fill_tests.rs` |
 | Power state (`providers::power_mode`) | on fakes of its OS boundary (`ModeOs`): no callback yet, a registration that fails (retried after 60 ticks), an Energy saver read that fails, both failing, out-of-range codes; the real provider wrapped with `FaultProvider::wrap` on its own slow lane: panic, garbage, flap, every error kind, and a hang (given up after 2 s with `Unavailable{Hung}`); the other source keeps writing | `providers/power_mode_tests.rs`, `runtime_fault_tests.rs`: `a_faulty_power_source_leaves_the_other_sources_sampling`, `a_hung_power_source_is_given_up_and_the_other_sources_keep_sampling` |
-| Battery (`providers::battery`) | on fakes of its OS boundary (`BatteryOs`): no battery, a battery that appears and disappears, two batteries, a UPS and a peripheral battery, every sentinel, a drained battery, garbage values, a composite state or power status that fails, a static read refused, a query that fails after the open; the real provider wrapped with `FaultProvider::wrap` on its own 5 s lane and a static read that blocks (given up after 10 s with `Unavailable{Hung}`) | `providers/battery_tests.rs`, `runtime_fault_tests.rs`: `a_faulty_battery_source_leaves_the_other_sources_sampling`, `a_battery_read_that_blocks_hangs_only_the_battery_source` |
+| Battery (`providers::battery`) | on fakes of its OS boundary (`BatteryOs`): no battery, a battery that appears and disappears, two batteries, a UPS and a peripheral battery, every sentinel, a drained battery, garbage values, a composite state or power status that fails, a static read refused, a query that fails after the open; the driver behaviours of `providers/battery_fixtures.rs` (replies in bytes: refused strings, a `BatteryInformation` refused with each refusal code, every sentinel, two batteries, a UPS beside a peripheral, a swapped and a removed battery, an interface that cannot be opened) through the real reads, provider and facts, and 3 000 seeded cases of random tags, errors and reply bytes; the real provider wrapped with `FaultProvider::wrap` on its own 5 s lane and a static read that blocks (given up after 10 s with `Unavailable{Hung}`) | `providers/battery_tests.rs`, `providers/battery_behaviour_tests.rs` (`random_driver_replies_never_fail_the_source`), `runtime_fault_tests.rs`: `a_faulty_battery_source_leaves_the_other_sources_sampling`, `a_battery_read_that_blocks_hangs_only_the_battery_source` |
 | GPU adapter placement (`providers::gpu::place`) | adapters whose type, PnP key, entity or PCI base class cannot be read, duplicates, compute-only adapters with and without RenderSupported, an adapter list that changes (an NPU dropped), any list of 0-64 adapters with random flags (20 000 seeded cases; 10^6 in `slow`): each adapter placed once, the GPUs next to them unaffected; the Advice checks raise no alert across the shift; the `doctor` adapter lines print `-` for unknown fields and still print the other sections (golden `crates/perfy-collector/tests/golden/doctor-adapters.txt`) | `providers/gpu_place_tests.rs`, `providers/process_gpu.rs`: `a_compute_only_adapter_adds_nothing_to_a_process`, `doctor_tests.rs`: `unknown_adapters_print_dashes_and_the_other_sections_still_print` |
 | Frame timing, inventory | a panic of the frame-timing supervisor (reported `Absent{Panicked}`); a child whose reader thread cannot start (stopped with its job, `Transient`; `frametiming/adopt_tests.rs`, BC-2917); an inventory snapshot that panics (skipped) or hangs (the stop waits at most 5 s); a battery read that blocks or never returns, battery listing and interface errors, hostile battery names, capabilities that cannot be read; bounded reads that panic (each gives its place back) | `crates/perfy-collect/tests/frametiming_child.rs`, `inventory_tests.rs`, `inventory_battery_tests.rs` |
 | Broker client | a broker that never answers the Hello; a broken or out-of-order stream; no broker | `broker_client_tests.rs`: `a_broker_that_never_answers_the_hello_is_left_and_reported` and the stream tests |

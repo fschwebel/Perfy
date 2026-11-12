@@ -14,8 +14,9 @@
 //!   name each second's tags exactly, and writes those names and the exact bitset ([`tag_names`]). The text ends in
 //!   `+?` only when that answer is missing or does not give the stored value (an older service).
 //! - Entities never carry identifiers ([`entity_text`]: a disk by model, never its serial number; a GPU by
-//!   vendor and device id; an interface by the first group of its GUID). Redaction is also on by default, as
-//!   for reports ([`super::redact`]): the entity texts pass through it; `--no-redact` skips that pass.
+//!   vendor and device id; an interface by its position in the catalogue, `net/0`, never any part of its GUID,
+//!   which is stable per machine). Redaction is also on by default, as for reports ([`super::redact`]): the entity
+//!   texts pass through it; `--no-redact` skips that pass.
 //! - Requests go in chunks of [`CHUNK_SECONDS`] and [`CHUNK_IDS`] series over one connection, and rows are
 //!   written as they arrive, so memory stays bounded.
 
@@ -263,9 +264,11 @@ struct Selected {
 }
 
 /// The entity of a row, without identifiers, whatever the redaction: a GPU by vendor and device id
-/// (`gpu/1002:7550`), a disk by model (`disk/<model>`, never its serial number), an interface by the first group
-/// of its GUID (`net/{1a2b3c4d...}`); other entities as stored (`cpu/pkg0/ccd1/core3/lp7`, `mem`, `sys`, ...).
-pub fn entity_text(e: &EntityKey) -> String {
+/// (`gpu/1002:7550`), a disk by model (`disk/<model>`, never its serial number), an interface by its position
+/// among the catalogue's interfaces (`net/0`, from `adapters`, [`adapter_positions`]; `net` when it has none), never
+/// any part of its GUID: even its first group is a stable per-machine token that the UUID redaction does not catch
+/// (EXPORT-PRIVACY); other entities as stored (`cpu/pkg0/ccd1/core3/lp7`, `mem`, `sys`, ...).
+pub fn entity_text(e: &EntityKey, adapters: &BTreeMap<String, usize>) -> String {
     match e.kind() {
         "gpu" => format!(
             "gpu/{}",
@@ -275,12 +278,24 @@ pub fn entity_text(e: &EntityKey) -> String {
             "disk/{}",
             disk_model(e).map_or_else(|| "unknown".to_owned(), |m| sanitize::text(&m, 40))
         ),
-        "net" => {
-            let id = e.as_str().trim_start_matches("net/{");
-            format!("net/{{{}...}}", id.get(..8).unwrap_or(id))
-        }
+        "net" => adapters
+            .get(e.as_str())
+            .map_or_else(|| "net".to_owned(), |i| format!("net/{i}")),
         _ => e.as_str().to_owned(),
     }
+}
+
+/// The position of each interface (`net/{guid}`) of the catalogue `series`, in catalogue order of first
+/// appearance, whatever `--metric` selects, so that one adapter keeps its position across the exports of one
+/// machine.
+pub fn adapter_positions(series: &[CatalogEntry]) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for e in series.iter().filter(|e| e.desc.key.entity.kind() == "net") {
+        let next = out.len();
+        out.entry(e.desc.key.entity.as_str().to_owned())
+            .or_insert(next);
+    }
+    out
 }
 
 fn select(
@@ -291,6 +306,7 @@ fn select(
     // Two entities that read the same once shortened (two disks of one model) stay apart: `#2`, `#3`, ...
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
     let mut taken: BTreeMap<String, u32> = BTreeMap::new();
+    let adapters = adapter_positions(series);
     series
         .iter()
         .filter(|e| selects(&args.metrics, e.desc.key.metric.as_str()))
@@ -299,7 +315,7 @@ fn select(
             let entity = labels
                 .entry(raw)
                 .or_insert_with(|| {
-                    let text = entity_text(&e.desc.key.entity);
+                    let text = entity_text(&e.desc.key.entity, &adapters);
                     let text = redactor.map_or(text.clone(), |r| r.apply(&text));
                     let n = taken.entry(text.clone()).or_insert(0);
                     *n += 1;
@@ -582,18 +598,108 @@ mod tests {
 
     #[test]
     fn entities_carry_no_serial_number_or_device_instance() {
-        let disk = EntityKey::disk("WDC WD60EZAZ-00SF3B0", "ZR1ABCDE").expect("disk");
-        assert_eq!(entity_text(&disk), "disk/WDC WD60EZAZ-00SF3B0");
+        let none = BTreeMap::new();
+        let disk = EntityKey::disk("WDC WD80EAAZ-00BXBB0", "ZR1ABCDE").expect("disk");
+        assert_eq!(entity_text(&disk, &none), "disk/WDC WD80EAAZ-00BXBB0");
         let gpu = EntityKey::gpu(r"PCI\VEN_1002&DEV_7550&SUBSYS_12345678&REV_C0\4&1A2B3C4D&0&0019")
             .expect("gpu");
-        assert_eq!(entity_text(&gpu), "gpu/1002:7550");
+        assert_eq!(entity_text(&gpu, &none), "gpu/1002:7550");
         let net = EntityKey::net("{1a2b3c4d-0000-1111-2222-333344445555}").expect("net");
-        assert_eq!(entity_text(&net), "net/{1a2b3c4d...}");
+        assert_eq!(entity_text(&net, &none), "net");
+        let adapters = BTreeMap::from([(net.as_str().to_owned(), 1)]);
+        assert_eq!(entity_text(&net, &adapters), "net/1");
         assert_eq!(
-            entity_text(&EntityKey::cpu_logical(0, 1, 3, 7)),
+            entity_text(&EntityKey::cpu_logical(0, 1, 3, 7), &none),
             "cpu/pkg0/ccd1/core3/lp7"
         );
-        assert_eq!(entity_text(&EntityKey::memory()), "mem");
+        assert_eq!(entity_text(&EntityKey::memory(), &none), "mem");
+    }
+
+    /// The fixture's interface GUIDs, each group distinct from the other's and from every other fixture value.
+    const GUIDS: [&str; 2] = [
+        "{9f8e7d6c-5b4a-4321-8fed-cba987654321}",
+        "{a1b2c3d4-e5f6-4789-9abc-def012345678}",
+    ];
+
+    /// A service whose catalogue holds `net.rx` and `net.tx` of each interface of [`GUIDS`] (in that order, the
+    /// second adapter first for `net.tx`), each with one sample at second 3 of the window.
+    fn net_service() -> impl FnMut(Request) -> Result<Reply, String> {
+        use perfy_model::identity::{MetricName, SeriesDesc, SeriesKey, SeriesKind, SourceName};
+        use perfy_model::units::{Resolution, Unit};
+        use perfy_wire::ui::{Column, SeriesData, SeriesEnvelope};
+        let keys = [("net.rx", 0), ("net.rx", 1), ("net.tx", 1), ("net.tx", 0)];
+        let series: Vec<CatalogEntry> = keys
+            .iter()
+            .zip(1u32..)
+            .map(|(&(metric, adapter), id)| CatalogEntry {
+                id: SeriesId(id),
+                desc: SeriesDesc {
+                    key: SeriesKey {
+                        metric: MetricName::new(metric).expect("metric"),
+                        entity: EntityKey::net(GUIDS[adapter]).expect("net"),
+                        source: SourceName::new("iphlp").expect("source"),
+                    },
+                    unit: Unit::BytePerSecond,
+                    kind: SeriesKind::Gauge,
+                    resolution: Resolution::new(1024.0).expect("resolution"),
+                    counter_bits: None,
+                },
+            })
+            .collect();
+        move |r: Request| match r {
+            Request::Catalog { .. } => Ok(Reply::Catalog(CatalogReply::Full {
+                epoch: 1,
+                series: series.clone(),
+            })),
+            Request::QuerySeries(q) => Ok(Reply::SeriesData(SeriesData {
+                tier: Tier::Raw,
+                series: q
+                    .ids
+                    .iter()
+                    .map(|&id| SeriesEnvelope {
+                        id,
+                        columns: vec![Column {
+                            index: 3,
+                            first: 2048.0,
+                            min: 2048.0,
+                            max: 2048.0,
+                            last: 2048.0,
+                        }],
+                        gaps: Vec::new(),
+                    })
+                    .collect(),
+            })),
+            _ => Err("not answered".to_owned()),
+        }
+    }
+
+    /// EXPORT-PRIVACY (BC-19): an interface was exported as the first group of its GUID (`net/{1a2b3c4d...}`), a
+    /// stable per-machine token that the UUID redaction does not catch, with or without `--no-redact`. Now each
+    /// interface is its position in the catalogue, and no group of its GUID appears in either mode.
+    #[test]
+    fn an_export_carries_no_part_of_an_interface_guid() {
+        let a = parse(&args(
+            "--from 2026-10-16T09:52:00Z --to 2026-10-16T09:53:00Z --metric net.tx --metric net.rx",
+        ))
+        .expect("valid");
+        let redactor = Redactor::new(None, None, &[]);
+        for redact in [Some(&redactor), None] {
+            let mut out = Vec::new();
+            export(&mut net_service(), &a, redact, &mut out).expect("export");
+            let csv = String::from_utf8(out).expect("UTF-8").to_ascii_lowercase();
+            for group in GUIDS
+                .iter()
+                .flat_map(|g| g.trim_matches(['{', '}']).split('-'))
+            {
+                assert!(!csv.contains(group), "{group} in {csv}");
+            }
+            let entities: Vec<&str> = csv
+                .lines()
+                .skip(1)
+                .filter_map(|l| l.split(',').nth(2))
+                .collect();
+            assert_eq!(entities, ["net/0", "net/1", "net/1", "net/0"], "{csv}");
+        }
     }
 
     #[test]

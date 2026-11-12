@@ -31,6 +31,9 @@ enum Mode : int32_t {
     Wide = 7,
     InitFailsNoisily = 8, // debug strings, a C++ exception caught inside, SetLastError(1722), false
     InitFaults = 9,       // an access violation inside Init
+    ReadFailsNoisily = 10, // GetCPUParameters: a debug string, a C++ exception caught inside, SetLastError(31), -1
+    IdentityFails = 11,    // the identity getters fail (GetFamily returns 4, the others -1)
+    IdentityThrows = 12,   // GetFamily throws: the later getters are not called
 };
 
 Mode g_mode = Normal;
@@ -57,17 +60,52 @@ class FakeCpu final : public ICPUEx {
     int GetL1InstructionCache(CACHE_INFO &) override { return -1; }
     int GetL2Cache(CACHE_INFO &) override { return -1; }
     int GetL3Cache(CACHE_INFO &) override { return -1; }
-    int GetCoreCount(unsigned int &) override { return -1; }
+    int GetCoreCount(unsigned int &v) override {
+        if (g_mode == IdentityFails) {
+            return -1;
+        }
+        v = 16;
+        return 0;
+    }
     int GetCorePark(unsigned int &) override { return -1; }
     const wchar_t *GetPackage(void) override { return L"fake"; }
     int GetChipsetName(wchar_t *) override { return -1; }
-    int GetFamily(unsigned long &) override { return -1; }
-    int GetStepping(unsigned long &) override { return -1; }
-    int GetModel(unsigned long &) override { return -1; }
+    int GetFamily(unsigned long &v) override {
+        if (g_mode == IdentityFails) {
+            return 4;
+        }
+        if (g_mode == IdentityThrows) {
+            throw std::runtime_error("fake getter failure");
+        }
+        v = 0x1A;
+        return 0;
+    }
+    int GetStepping(unsigned long &v) override {
+        if (g_mode == IdentityFails) {
+            return -1;
+        }
+        v = 0;
+        return 0;
+    }
+    int GetModel(unsigned long &v) override {
+        if (g_mode == IdentityFails) {
+            return -1;
+        }
+        v = 0x44;
+        return 0;
+    }
 
     int GetCPUParameters(CPUParameters &p) override {
         switch (g_mode) {
         case ReadFails:
+            return -1;
+        case ReadFailsNoisily:
+            OutputDebugStringA("fake: metrics table not ready\r\n");
+            try {
+                throw std::runtime_error("caught inside the fake read");
+            } catch (const std::exception &) {
+            }
+            SetLastError(31); // ERROR_GEN_FAILURE
             return -1;
         case ReadThrows:
             throw std::runtime_error("fake SDK failure");

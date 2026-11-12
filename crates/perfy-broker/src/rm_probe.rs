@@ -35,7 +35,9 @@
 //!
 //! Helper: privileges removed (but the variant's extra ones), COM security preset before any vendor DLL
 //! (unless the variant omits it), `Device.dll` then `Platform.dll` through the verified loader (pinned SHA-256, version and signer; module audit), the
-//! shim initialised with `GetPlatform`, `GetCPUParameters` at 1 Hz, then shut down. The module audit
+//! shim initialised with `GetPlatform`, the CPU's identity getters once, `GetCPUParameters` at 1 Hz (the
+//! first three with the shim's read diagnostics), each call while `Global\Access_PCI` is held (DEC-107 D3 B;
+//! #148), then shut down. The module audit
 //! (System32 itself, WinSxS, the executable's folder and the two verified files only) runs again after
 //! the initialisation and after the last call, and the module lists go into the helper result
 //! (SG1A-F04); a foreign module fails the helper.
@@ -875,6 +877,16 @@ fn coordinator(args: &Args) -> u8 {
     j.begin(None);
     j.str("schema", "perfy-rm-probe/1");
     j.str("probe_version", &perfy_model::build::version_text());
+    j.str("shim", rmsdk::SHIM_MARKER);
+    // #148 (review M1): the helpers call the SDK only while Global\Access_PCI is held. The broker, which creates
+    // it, is stopped during the staged run, so the coordinator creates it (or opens another tool's) with the
+    // broker's descriptor, before its privileges go (a Global object needs SeCreateGlobalPrivilege), and keeps it
+    // until it ends.
+    let pci = perfy_win::busmutex::BusMutex::create(PCI_MUTEX, PCI_MUTEX_SDDL);
+    match &pci {
+        Ok((_, created)) => j.str("pci_mutex", if *created { "created" } else { "opened" }),
+        Err(e) => j.str("pci_mutex", &format!("cannot be created or opened: {e}")),
+    }
     let keep = coordinator_privileges(&args.variants);
     let removed = perfy_win::privilege::remove_all_except(&keep);
     j.bool("privileges_removed", removed.is_ok());
@@ -899,6 +911,9 @@ fn coordinator(args: &Args) -> u8 {
     };
     if removed.is_err() {
         return finish(j, "Failed{PrivilegeRemoval}", EXIT_FAILED);
+    }
+    if pci.is_err() {
+        return finish(j, "Failed{PciMutex}", EXIT_FAILED);
     }
     j.begin(Some("driver"));
     j.str("service", &args.pins.driver_service);
@@ -1170,7 +1185,7 @@ fn helper_body(args: &Args, j: &mut Json) -> u8 {
     let (shim, diag) = unsafe { rmsdk::Shim::init_diag(get_platform) };
     let after = process_counts();
     counts_json(j, before, after);
-    init_diag_json(j, &diag);
+    diag_json(j, "init_diag", &diag);
     if !v.com_preset {
         com_after_init_json(j);
     }
@@ -1193,15 +1208,65 @@ fn helper_body(args: &Args, j: &mut Json) -> u8 {
     if !audit_json(j, "modules_after_init", &exe_dir, &verified) {
         return EXIT_FAILED;
     }
+    // #148: the SDK is called only while Global\Access_PCI is held, as by the broker's helper (DEC-107 D3 B,
+    // SG5-F06; the M0b.5 probe predates it). The broker creates the mutex; without it nothing is read.
+    let pci = match perfy_win::busmutex::BusMutex::open(PCI_MUTEX) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            j.str("pci_mutex", "absent");
+            return EXIT_FAILED;
+        }
+        Err(e) => {
+            j.str("pci_mutex", &format!("open failed: {e}"));
+            return EXIT_FAILED;
+        }
+    };
+    // #148: the CPU device's read-only identity getters, once: whether the SDK reaches the CPU at all.
+    identity_json(j, with_pci(&pci, || shim.cpu_identity()));
     j.begin_array("samples");
     let mut failed = false;
+    let mut calls = 0u32;
+    // Review L1 (#148): the loop also ends at its run time, so slow failing calls cannot push the helper past
+    // the coordinator's deadline (run time + 60 s; a helper killed there loses this record).
+    let run = Duration::from_secs(u64::from(args.idle_s.max(1)));
+    let started = Instant::now();
     for i in 0..args.idle_s.max(1) {
+        if started.elapsed() >= run {
+            j.begin(None);
+            j.int("t_s", i64::from(i));
+            j.str("stopped", "the run time is over");
+            j.end();
+            break;
+        }
         let t0 = Instant::now();
-        match shim.read_cpu() {
-            Ok(r) => sample_json(j, i, &r),
-            Err(e) => {
+        // #148: the first DIAG_READS reads also record what the SDK reported while GetCPUParameters ran.
+        let read = with_pci(&pci, || {
+            if i < DIAG_READS {
+                let (r, d) = shim.read_cpu_diag();
+                (r, Some(d))
+            } else {
+                (shim.read_cpu(), None)
+            }
+        });
+        match read {
+            Err(why) => {
                 j.begin(None);
+                j.int("t_s", i64::from(i));
+                j.str("skipped", &why);
+                j.end();
+            }
+            Ok((Ok(r), d)) => {
+                calls += 1;
+                sample_json(j, i, &r, d.as_deref());
+            }
+            Ok((Err(e), d)) => {
+                calls += 1;
+                j.begin(None);
+                j.int("t_s", i64::from(i));
                 j.str("error", &format!("{e:?}"));
+                if let Some(d) = d.as_deref() {
+                    diag_json(j, "read_diag", d);
+                }
                 j.end();
                 failed = true;
                 if e.is_fatal() {
@@ -1213,6 +1278,11 @@ fn helper_body(args: &Args, j: &mut Json) -> u8 {
         std::thread::sleep(Duration::from_secs(1).saturating_sub(t0.elapsed()));
     }
     j.end_array();
+    // Review L2 (#148): a run whose every sample was skipped (the PCI mutex held by another tool) read nothing.
+    j.int("sdk_calls", i64::from(calls));
+    if calls == 0 {
+        failed = true;
+    }
     if !audit_json(j, "modules_after_last_call", &exe_dir, &verified) {
         failed = true;
     }
@@ -1302,10 +1372,63 @@ fn counts_json(j: &mut Json, before: (i64, i64), after: (i64, i64)) {
     j.end();
 }
 
-/// The shim's init diagnostics (M0b.5b): stage, result, Init's value, last error, duration, device type
-/// and the first-chance events, each placed in its module by name and offset (no folder is recorded).
-fn init_diag_json(j: &mut Json, d: &rmsdk::InitDiag) {
-    j.begin(Some("init_diag"));
+/// The bus mutex held around each SDK call (DEC-107 D3 B).
+const PCI_MUTEX: &str = r"Global\Access_PCI";
+/// The descriptor the broker creates its bus mutexes with (`broker::host::BUS_MUTEX_SDDL`, security-architecture.md
+/// §6; a test keeps the two equal): SYSTEM and Administrators may wait and release, nobody else.
+const PCI_MUTEX_SDDL: &str = "D:(A;;0x1F0001;;;SY)(A;;0x1F0001;;;BA)";
+/// Longest wait for [`PCI_MUTEX`] before a sample is skipped.
+const PCI_WAIT: Duration = Duration::from_secs(1);
+/// The reads that also record the shim's diagnostics (#148).
+const DIAG_READS: u32 = 3;
+
+/// Runs `f` while `m` is held (an abandoned mutex counts as held, as in the broker's helper); `Err` with the
+/// reason when it could not be taken within [`PCI_WAIT`].
+fn with_pci<R>(m: &perfy_win::busmutex::BusMutex, f: impl FnOnce() -> R) -> Result<R, String> {
+    use perfy_win::busmutex::Wait;
+    match m.wait(PCI_WAIT) {
+        Ok(Wait::Acquired(held) | Wait::Abandoned(held)) => {
+            let r = f();
+            drop(held);
+            Ok(r)
+        }
+        Ok(Wait::TimedOut) => Err(format!("{} held for the whole wait", m.name())),
+        Err(e) => Err(format!("{} wait failed: {e}", m.name())),
+    }
+}
+
+/// The CPU identity getters (#148): each status and, with status 0, its value; or why they were not read.
+fn identity_json(j: &mut Json, id: Result<Result<rmsdk::CpuIdentity, rmsdk::ShimError>, String>) {
+    j.begin(Some("identity"));
+    match id {
+        Err(why) => j.str("skipped", &why),
+        Ok(Err(e)) => j.str("error", &format!("{e:?}")),
+        Ok(Ok(id)) => {
+            for (name, status, value) in [
+                ("core_count", id.core_count_status, id.core_count),
+                ("family", id.family_status, id.family),
+                ("model", id.model_status, id.model),
+                ("stepping", id.stepping_status, id.stepping),
+            ] {
+                if status == rmsdk::NOT_CALLED {
+                    j.str(&format!("{name}_status"), "not called");
+                    continue;
+                }
+                j.int(&format!("{name}_status"), i64::from(status));
+                if status == 0 {
+                    j.int(name, i64::from(value));
+                }
+            }
+        }
+    }
+    j.end();
+}
+
+/// The shim's diagnostics under `key` (M0b.5b `init_diag`, #148 `read_diag`): stage, result, Init's value,
+/// last error, duration, device type and the first-chance events, each placed in its module by name and
+/// offset (no folder is recorded).
+fn diag_json(j: &mut Json, key: &str, d: &rmsdk::InitDiag) {
+    j.begin(Some(key));
     j.int("diag_version", i64::from(d.diag_version));
     j.str("stage", d.stage_name());
     j.int("result", i64::from(d.result));
@@ -1374,8 +1497,9 @@ fn audit_json(j: &mut Json, key: &str, install_dir: &str, verified: &[&str]) -> 
     }
 }
 
-/// One sample: the scalar fields, the names of the fields at -1 (not available) and the core count.
-fn sample_json(j: &mut Json, i: u32, r: &rmsdk::CpuRecord) {
+/// One sample: the scalar fields, the names of the fields at -1 (not available), the core count and, for
+/// the first reads, the shim's diagnostics (#148).
+fn sample_json(j: &mut Json, i: u32, r: &rmsdk::CpuRecord, diag: Option<&rmsdk::InitDiag>) {
     let fields: [(&str, f64); 27] = [
         ("peak_core_voltage", r.peak_core_voltage),
         ("peak_core_voltage_1", r.peak_core_voltage_1),
@@ -1419,6 +1543,9 @@ fn sample_json(j: &mut Json, i: u32, r: &rmsdk::CpuRecord) {
         }
     }
     j.end_array();
+    if let Some(d) = diag {
+        diag_json(j, "read_diag", d);
+    }
     j.end();
 }
 
@@ -1894,10 +2021,10 @@ mod tests {
                 .unwrap();
         let mut j = Json::default();
         j.begin(None);
-        init_diag_json(&mut j, &d);
+        diag_json(&mut j, "init_diag", &d);
         j.end();
         let text = j.into_string();
-        assert!(text.contains("\"stage\":\"Init\",\"result\":3,\"init_returned\":0,\"last_error\":5,\"init_ms\":120,\"device_type\":\"none\""), "{text}");
+        assert!(text.contains("{\"init_diag\":{\"diag_version\":1,\"stage\":\"Init\",\"result\":3,\"init_returned\":0,\"last_error\":5,\"init_ms\":120,\"device_type\":\"none\""), "{text}");
         assert!(
             text.contains("{\"kind\":\"debug_string\",\"code\":\"0x40010006\",\"text\":\"abc\"}"),
             "{text}"
@@ -1907,6 +2034,113 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains('\\'), "no folder: {text}");
+    }
+
+    /// #148: a read's diagnostics go under `read_diag` with the read stage, inside the sample.
+    #[test]
+    fn a_failing_read_records_its_diagnostics_under_read_diag() {
+        let mut d = rmsdk::InitDiag::zeroed();
+        d.diag_version = rmsdk::DIAG_VERSION;
+        d.stage = rmsdk::STAGE_READ;
+        d.result = 5;
+        d.last_error = 31;
+        d.events_seen = 1;
+        d.events_stored = 1;
+        d.events[0].kind = rmsdk::EVENT_DEBUG_STRING;
+        d.events[0].code = 0x4001_0006;
+        d.events[0].text[..4].copy_from_slice(b"busy");
+        let mut j = Json::default();
+        j.begin(None);
+        j.begin_array("samples");
+        sample_json(&mut j, 0, &rmsdk::CpuRecord::zeroed(), Some(&d));
+        j.end_array();
+        j.end();
+        let text = j.into_string();
+        assert!(
+            text.contains("\"read_diag\":{\"diag_version\":1,\"stage\":\"GetCPUParameters\",\"result\":5,\"init_returned\":-1,\"last_error\":31"),
+            "{text}"
+        );
+        assert!(text.contains("\"text\":\"busy\""), "{text}");
+    }
+
+    /// #148: the identity getters are recorded with their statuses; a value only with status 0.
+    #[test]
+    fn the_identity_records_statuses_and_only_valid_values() {
+        let render = |id| {
+            let mut j = Json::default();
+            j.begin(None);
+            identity_json(&mut j, id);
+            j.end();
+            j.into_string()
+        };
+        let id = rmsdk::CpuIdentity {
+            core_count_status: 0,
+            core_count: 16,
+            family_status: 4,
+            family: 99,
+            model_status: -1,
+            model: 7,
+            stepping_status: rmsdk::NOT_CALLED,
+            stepping: 0,
+        };
+        assert_eq!(
+            render(Ok(Ok(id))),
+            "{\"identity\":{\"core_count_status\":0,\"core_count\":16,\"family_status\":4,\"model_status\":-1,\"stepping_status\":\"not called\"}}"
+        );
+        assert_eq!(
+            render(Ok(Err(rmsdk::ShimError::CppException))),
+            "{\"identity\":{\"error\":\"CppException\"}}"
+        );
+        assert_eq!(
+            render(Err(r"Global\Access_PCI held for the whole wait".to_owned())),
+            "{\"identity\":{\"skipped\":\"Global\\\\Access_PCI held for the whole wait\"}}"
+        );
+    }
+
+    /// #148 (review M1): the probe creates the PCI mutex with the broker's descriptor.
+    #[test]
+    fn the_probe_creates_the_pci_mutex_as_the_broker_does() {
+        assert!(
+            include_str!("broker/host.rs").contains(&format!(
+                "pub const BUS_MUTEX_SDDL: &str = \"{PCI_MUTEX_SDDL}\";"
+            )),
+            "rm_probe's PCI_MUTEX_SDDL differs from broker::host::BUS_MUTEX_SDDL"
+        );
+    }
+
+    /// #148 (DEC-107 D3 B): the probe calls the SDK only while the PCI mutex is held, and skips the call when
+    /// another holder keeps it for the whole wait.
+    #[test]
+    fn os_sdk_calls_run_only_while_the_pci_mutex_is_held() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("Local\\perfy-test-{}-{nanos:x}-probe", std::process::id());
+        let me = perfy_win::token::process_user_sid().unwrap();
+        let (m, _) =
+            perfy_win::busmutex::BusMutex::create(&name, &format!("D:(A;;0x1F0001;;;{me})"))
+                .unwrap();
+        assert_eq!(with_pci(&m, || 7), Ok(7));
+        // Another thread holds it longer than PCI_WAIT: the call is skipped, not made.
+        let (taken, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let other = name.clone();
+        let holder = std::thread::spawn(move || {
+            let m = perfy_win::busmutex::BusMutex::open(&other)
+                .unwrap()
+                .unwrap();
+            let held = m.wait(PCI_WAIT).unwrap();
+            taken.0.send(()).unwrap();
+            release.1.recv().unwrap();
+            drop(held);
+        });
+        taken.1.recv().unwrap();
+        let mut called = false;
+        let r = with_pci(&m, || called = true);
+        assert_eq!(r, Err(format!("{name} held for the whole wait")));
+        assert!(!called);
+        release.0.send(()).unwrap();
+        holder.join().unwrap();
     }
 
     #[test]

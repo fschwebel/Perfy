@@ -1,6 +1,6 @@
 # Hardware compatibility without owning the hardware
 
-How Perfy grows from this machine (Ryzen 9 9950X3D, RX 9070, MSI NCT6687D-R board) to NVIDIA and Intel GPUs, Intel
+How Perfy grows from the reference desktop (Ryzen 9 9950X3D, RX 9070, MSI NCT6687D-R board) to NVIDIA and Intel GPUs, Intel
 CPUs, other AMD generations and other boards, when the developer cannot buy test hardware. Coverage comes in layers
 (vendor-neutral first), and each layer has a way to be tested here: fakes at Perfy's own boundaries, fixtures from
 public register dumps and user reports, short paid cloud sessions, and testers.
@@ -17,6 +17,8 @@ below were not confirmed at the source).
   loader (sensors.md §9), no network, no personal identifiers in captures, a licence-clean repository (AGENTS.md §7),
   a security gate before any new privileged code runs.
 - A source Perfy cannot verify on real hardware ships as "untested" in Sensors & coverage, never as silently trusted.
+- Every executable runs on any CPU that runs a supported Windows 11: the build targets x86-64-v2, never a higher
+  level (DEC-195).
 
 ## 2. Priorities
 
@@ -38,7 +40,7 @@ GeForce (RTX 5070, 5060, 5060 Ti, 4060, 3060, laptop RTX 4060/5060, GTX 1650). O
 | L2 Vendor libraries (agent, user level) | NVML for NVIDIA; Intel IGCL or Level Zero Sysman | NVIDIA, Intel GPUs | loader extension, licence decisions |
 | L3 PawnIO modules (broker, SYSTEM) | IntelMSR (read_msr only), SmbusI801 (SPD5118 reads), AMDFamily17 for Zen 1-4, LpcIO for more Super I/O chips | Intel CPUs, Intel boards, other chips | DEC-107 allow-list entries, security gate |
 
-Measured here: through D3DKMT, the RX 9070 gives a usable temperature, but fan, power, memory clock and PCIe read 0
+Measured here: through D3DKMT, the AMD card gives a usable temperature, but fan, power, memory clock and PCIe read 0
 or implausible values. Temperature is the only cross-vendor value worth showing; the rest comes from L2.
 
 ### 3.1 NVIDIA (L2)
@@ -90,6 +92,11 @@ or implausible values. Temperature is the only cross-vendor value worth showing;
   0x05) exist on few desktop modules.
 - AMD Zen 1-4: the module already loaded (AMDFamily17 covers families 17h-1Ah); the SMN addresses per family go into
   the allow-list.
+- Board vendor utilities read the same chips and buses, and Perfy must coexist with each of them (bus mutexes,
+  timeouts, reads at 1 Hz at most; sensors.md §10): MSI Center (tested: some contended
+  cycles, no stall; capabilities.md), Gigabyte Control Center (untested), ASUS Armoury Crate (untested), ASRock
+  Motherboard Utility (untested). Whether the untested ones take the same `Global\Access_*` mutexes is
+  *(unverified)*. HWiNFO and AMD Software share the buses too (both tested).
 
 ### 3.4 Intel GPUs (L2, last)
 
@@ -172,6 +179,11 @@ has no battery *(inferred)*; Hyper-V and Windows Sandbox pass a battery through 
   read for names typed as free text, which no pattern finds; then it is committed as a fixture (the folder is
   chosen with the first tester report). `perfy-replay` turns it into a replay trace.
 - The tester sends the file by hand; Perfy sends nothing (no network).
+- Before installing on a machine nobody tested (a rented server, a tester's PC): `perfy-agent --preflight <new file>`
+  from the extracted package (`msiexec /a`) writes, without changing anything, the Windows build and product type,
+  the token's vendor-loader rule, Perfy's admin-only verdict on each folder the service and the vendor loader walk,
+  and which GPU runtimes exist ([architecture.md](architecture.md) §6, item 166). A failing folder names the
+  check that will refuse: the service's start, the data tree or a vendor library.
 - Graphics and compute adapters (ADAPTER-DOCTOR, CP.6): until `perfy report --hardware` (#67) exists, a tester sends
   the output of `perfy-collector doctor --data-dir <dir>` (shipped in the MSI, run as the user). Its section
   "Graphics and compute adapters" has one line per D3DKMT adapter: the PCI vendor and device ids, the

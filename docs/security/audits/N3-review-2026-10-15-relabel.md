@@ -22,7 +22,7 @@ Low, Info (High corresponds to Critical, Medium to Major and Low to Minor in
 - Read in full: `perfy-store` `relabel.rs`, the `writer.rs`, `writer_thread.rs`, `view.rs`, `open_block.rs`,
   `label_rollup.rs` and `jobs.rs` changes; `perfy-collector` `relabel.rs`, `relabel_worker.rs`, the `recompute.rs`,
   `host.rs`, `analytics.rs`, `advice_cmd.rs` and `doctor.rs` changes; `perfy-win` `power.rs`; the three test files;
-  analytics.md §11.3 and §14, storage.md §10 note, DEC-153, docs/dev/runs/N3-relabel.md.
+  analytics.md §11.3 and §14, storage.md §10 note, DEC-153.
 - Read for context: AGENTS.md §6, §7, §15; storage.md §2 (WAL), retention table; storage-format.md §8;
   threat-model.md TM-82, TM-90, TM-91; DEC-81, DEC-133; the unchanged callees (`compact.rs`, `jobs::retain`,
   `quarantine::move_row`, `catalogue::register_series`, `db::open`, `compare_cmd::LABEL_CHANGES`, `sched.rs`).

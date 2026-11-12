@@ -22,6 +22,10 @@
 //! - `Annotate` and `Mark` (v2, the only writes) go to the writer thread as events with the caller's SID,
 //!   without waiting on its queue; at most [`NOTES_PER_MINUTE`] per caller SID per minute and [`NOTES_PER_DAY`] per
 //!   caller SID per UTC day ([`Notes`], SG3a decision D3).
+//! - Protocol 7 (#87, #88, [`settings_wire`]): `Settings` reads the host's history and recording settings;
+//!   `SetRetention` and `SetRecording` change them, only for a configured reader SID (`NotAllowed` otherwise, also
+//!   for SYSTEM and Administrators) and at most [`CHANGES_PER_MINUTE`] per minute and [`CHANGES_PER_DAY`] per UTC day
+//!   per caller SID, counted apart from the notes ([`crate::settings_control`]).
 //! - Agents (M4a.1, ipc.md §7): the installed service also serves `\\.\pipe\Perfy.Agent.v1` (same descriptor and
 //!   readers, agent client kind only; the UI pipe refuses that kind); a console-host pipe serves both message sets
 //!   (ipc.md §1), the agent set when the host has an [`AgentHub`]. Agent connections run
@@ -36,10 +40,12 @@ pub mod advice_wire;
 mod agent_session;
 pub mod budget;
 pub mod handlers;
+pub mod last_names;
 pub mod pool;
 pub mod ring;
 mod session;
 pub mod sessions_wire;
+pub mod settings_wire;
 pub mod timeline_wire;
 
 use crate::agent_hub::AgentHub;
@@ -66,9 +72,9 @@ pub const NOTES_PER_DAY: u32 = 1000;
 /// Which limit refused a note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoteLimit {
-    /// [`NOTES_PER_MINUTE`] in the last 60 s.
+    /// The per-minute limit ([`NOTES_PER_MINUTE`] for notes) in the last 60 s.
     Minute,
-    /// [`NOTES_PER_DAY`] in the current UTC day.
+    /// The daily limit ([`NOTES_PER_DAY`] for notes) in the current UTC day.
     Day,
 }
 
@@ -80,21 +86,49 @@ struct NoteCount {
     today: u32,
 }
 
-/// The per-SID limits of `Annotate` and `Mark`. In memory: a collector restart starts the day's count again
-/// (restarts are not in a client's control; the minute limit still holds).
-#[derive(Default)]
-pub struct Notes(HashMap<String, NoteCount>);
+/// Settings changes (`SetRetention`, `SetRecording`) per caller SID in any 60 s (ipc.md §6.2, #87, #88).
+pub const CHANGES_PER_MINUTE: usize = 10;
+/// Settings changes per caller SID per UTC day.
+pub const CHANGES_PER_DAY: u32 = 100;
+
+/// The per-SID limits of `Annotate` and `Mark` (the default), or of the settings changes ([`Notes::changes`],
+/// counted apart). In memory: a collector restart starts the day's count again (restarts are not in a client's
+/// control; the minute limit still holds).
+pub struct Notes {
+    counts: HashMap<String, NoteCount>,
+    per_minute: usize,
+    per_day: u32,
+}
+
+impl Default for Notes {
+    fn default() -> Self {
+        Notes {
+            counts: HashMap::new(),
+            per_minute: NOTES_PER_MINUTE,
+            per_day: NOTES_PER_DAY,
+        }
+    }
+}
 
 impl Notes {
+    /// The limits of the settings changes: [`CHANGES_PER_MINUTE`] and [`CHANGES_PER_DAY`].
+    pub fn changes() -> Notes {
+        Notes {
+            per_minute: CHANGES_PER_MINUTE,
+            per_day: CHANGES_PER_DAY,
+            ..Notes::default()
+        }
+    }
+
     /// Records a request of `sid` at `now`, in UTC day `day` (days since 1970-01-01), if it is within both limits.
     pub fn admit(&mut self, sid: &str, now: Instant, day: i64) -> Result<(), NoteLimit> {
-        self.0.retain(|_, c| {
+        self.counts.retain(|_, c| {
             c.day == day
                 || c.minute
                     .back()
                     .is_some_and(|t| now.saturating_duration_since(*t) < NOTE_WINDOW)
         });
-        let c = self.0.entry(sid.to_owned()).or_default();
+        let c = self.counts.entry(sid.to_owned()).or_default();
         while c
             .minute
             .front()
@@ -106,10 +140,10 @@ impl Notes {
             c.day = day;
             c.today = 0;
         }
-        if c.minute.len() >= NOTES_PER_MINUTE {
+        if c.minute.len() >= self.per_minute {
             return Err(NoteLimit::Minute);
         }
-        if c.today >= NOTES_PER_DAY {
+        if c.today >= self.per_day {
             return Err(NoteLimit::Day);
         }
         c.minute.push_back(now);
@@ -248,6 +282,14 @@ pub struct Context {
     /// Set once the writer thread runs (the pipe starts before it).
     store: Mutex<Option<StoreLink>>,
     notes: Mutex<Notes>,
+    /// Settings changes per caller SID (ipc.md §6.2), counted apart from the notes.
+    changes: Mutex<Notes>,
+    /// The configured readers, the only SIDs that may change the settings (`crate::settings_control::may_change`): the
+    /// service's reader SIDs, or the console host's own user.
+    pub readers: Vec<String>,
+    /// The host's history and recording settings (#87, #88), set once its runtime runs; until then the settings
+    /// requests are answered `Unavailable`.
+    pub settings: std::sync::OnceLock<Arc<crate::settings_control::Control>>,
     /// Caller SIDs with an `Explain` in flight (ipc.md §6.2: one at a time per caller).
     explains: Mutex<std::collections::HashSet<String>>,
     /// Costly pool jobs running per caller SID ([`Limits::jobs_per_caller`]).
@@ -255,6 +297,8 @@ pub struct Context {
     /// The `Diagnostics` reply's stored-sample totals, read at most every
     /// [`handlers::STORED_TOTALS_MAX_AGE`] (N3-CPU).
     pub stored_totals: Arc<handlers::StoredTotals>,
+    /// The last-known device names of the `Inventory` reply, kept per latest snapshot (LE-11).
+    pub last_names: Arc<last_names::LastNames>,
     /// The last Advice evaluation, for `AdviceStatus` (ADVICE-BG).
     pub advice: Arc<advice_bg::Evaluations>,
     /// The background Advice worker; `None` when its thread did not start (`Advice` is then evaluated on the
@@ -406,6 +450,19 @@ impl Context {
         let day = self.now().micros().div_euclid(86_400_000_000);
         lock(&self.notes).admit(sid, Instant::now(), day)
     }
+
+    /// Whether `sid` may make one more settings change now ([`CHANGES_PER_MINUTE`], [`CHANGES_PER_DAY`]).
+    pub fn admit_change(&self, sid: &str) -> Result<(), NoteLimit> {
+        let day = self.now().micros().div_euclid(86_400_000_000);
+        lock(&self.changes).admit(sid, Instant::now(), day)
+    }
+}
+
+/// Test settings of a server: the message sets of a role and the readers.
+#[derive(Default)]
+struct Overrides {
+    role: Option<PipeRole>,
+    readers: Option<Vec<String>>,
 }
 
 /// The pipe a host serves.
@@ -520,7 +577,16 @@ impl IpcServer {
         agents: Option<Arc<AgentHub>>,
         agent_limits: AgentLimits,
     ) -> Result<IpcServer, String> {
-        IpcServer::start_inner(spec, db_path, ring, limits, log, agents, agent_limits, None)
+        IpcServer::start_inner(
+            spec,
+            db_path,
+            ring,
+            limits,
+            log,
+            agents,
+            agent_limits,
+            Overrides::default(),
+        )
     }
 
     /// A console pipe serving the message sets of `role` (tests of the service's UI and agent roles, which
@@ -540,7 +606,32 @@ impl IpcServer {
             crate::logging::null(),
             agents,
             AgentLimits::default(),
-            Some(role),
+            Overrides {
+                role: Some(role),
+                readers: None,
+            },
+        )
+    }
+
+    /// A console pipe whose settings changes are allowed to `readers` only (tests of the reader rule, ipc.md §6.2).
+    #[cfg(test)]
+    pub fn start_readers(
+        name: &str,
+        db_path: PathBuf,
+        readers: Vec<String>,
+    ) -> Result<IpcServer, String> {
+        IpcServer::start_inner(
+            &PipeSpec::Console(name.to_owned()),
+            db_path,
+            LiveRing::default(),
+            Limits::default(),
+            crate::logging::null(),
+            None,
+            AgentLimits::default(),
+            Overrides {
+                role: None,
+                readers: Some(readers),
+            },
         )
     }
 
@@ -553,11 +644,17 @@ impl IpcServer {
         log: Arc<Logger>,
         agents: Option<Arc<AgentHub>>,
         agent_limits: AgentLimits,
-        role_override: Option<PipeRole>,
+        overrides: Overrides,
     ) -> Result<IpcServer, String> {
         let user = perfy_win::token::process_user_sid()
             .map_err(|e| format!("cannot read the current user: {e}"))?;
         let (name, sddl) = spec.resolve(&user)?;
+        // ipc.md §6.2: the settings change only for a configured reader: the service's readers, or the console
+        // host's own user (the owner of its pipe).
+        let readers = overrides.readers.unwrap_or_else(|| match spec {
+            PipeSpec::Console(_) => vec![user.clone()],
+            PipeSpec::Service { readers } => readers.clone(),
+        });
         let name = name.as_str();
         let pool = pool::QueryPool::start(pool::THREADS, pool::QUEUE, Arc::clone(&log))
             .map_err(|e| format!("cannot start the query pool: {e}"))?;
@@ -587,9 +684,13 @@ impl IpcServer {
             callers: Mutex::new(HashMap::new()),
             store: Mutex::new(None),
             notes: Mutex::new(Notes::default()),
+            changes: Mutex::new(Notes::changes()),
+            readers,
+            settings: std::sync::OnceLock::new(),
             explains: Mutex::new(std::collections::HashSet::new()),
             jobs: Mutex::new(HashMap::new()),
             stored_totals,
+            last_names: Arc::default(),
             advice: Arc::default(),
             worker: std::sync::OnceLock::new(),
             refresh: std::sync::OnceLock::new(),
@@ -637,7 +738,7 @@ impl IpcServer {
             PipeSpec::Console(_) => (PipeRole::Console, None),
             PipeSpec::Service { .. } => (PipeRole::Ui, spec.agent_name()),
         };
-        let listener = listen(name, role_override.unwrap_or(role))?;
+        let listener = listen(name, overrides.role.unwrap_or(role))?;
         let agent_listener = match (agent_name, &ctx.agents) {
             (Some(agent), Some(_)) => Some(listen(agent, PipeRole::Agent)?),
             _ => None,
@@ -652,6 +753,12 @@ impl IpcServer {
     /// Connects `Annotate` and `Mark` to the writer thread (until then they are answered `Unavailable`).
     pub fn set_store(&self, link: StoreLink) {
         *lock(&self.ctx.store) = Some(link);
+    }
+
+    /// Connects `Settings`, `SetRetention` and `SetRecording` to the host's settings (until then they are answered
+    /// `Unavailable`).
+    pub fn set_settings(&self, control: Arc<crate::settings_control::Control>) {
+        let _ = self.ctx.settings.set(control);
     }
 
     /// Lets every evaluation of the advice as of now read the volatile inventory facts again (LC-06).

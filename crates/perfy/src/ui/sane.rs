@@ -8,6 +8,7 @@ use crate::ui::source::{Event, TopProcesses};
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::{AdviceReply, CompareReply};
 use perfy_wire::sessions::SessionsReply;
+use perfy_wire::settings::{Recording, SettingsReply};
 use perfy_wire::timeline::{ExplainReply, TimelineReply};
 use perfy_wire::ui::{Gap, SeriesData};
 
@@ -82,6 +83,23 @@ fn processes(p: &mut TopProcesses) {
     p.section.tick = time(p.section.tick);
 }
 
+fn settings(s: &mut SettingsReply) {
+    if let Some(p) = s.pending.as_mut() {
+        p.not_before = time(p.not_before);
+        p.at = time(p.at);
+        for t in [
+            &mut p.raw_before,
+            &mut p.minute_before,
+            &mut p.history_before,
+        ] {
+            *t = t.map(time);
+        }
+    }
+    if let Recording::Stopped { since } = &mut s.recording {
+        *since = time(*since);
+    }
+}
+
 /// `event` with every time within the limit.
 pub fn event(mut event: Event) -> Event {
     match &mut event {
@@ -99,6 +117,7 @@ pub fn event(mut event: Event) -> Event {
         Event::Explain { result: Ok(r), .. } => explain(r),
         Event::Sessions { result: Ok(r), .. } => sessions(r),
         Event::SessionDetail { result: Ok(r), .. } => timeline(r),
+        Event::Settings(Ok(s)) | Event::SettingsChanged { result: Ok(s), .. } => settings(s),
         _ => {}
     }
     event

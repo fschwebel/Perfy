@@ -126,7 +126,7 @@ DEC-83).
   `libsqlite3-sys` and first-party ones. *Verify:* graph test in `cargo xtask check`; a negative test adding a
   proc-macro to the collector fails. *Source:* ADV-07, DEP checklist.
 - [ ] **SG0-08** Build hardening configuration: `.cargo/config.toml` has `[build] target = "x86_64-pc-windows-msvc"`,
-  `rustflags = ["-C", "control-flow-guard", "-C", "link-arg=/CETCOMPAT", "-C", "target-cpu=x86-64-v3"]`, `[env]
+  `rustflags = ["-C", "control-flow-guard", "-C", "link-arg=/CETCOMPAT", "-C", "target-cpu=x86-64-v2"]` (DEC-195; v3 until 2026-11-11), `[env]
   CFLAGS_x86_64_pc_windows_msvc = "/guard:cf"`; the release profile has `overflow-checks = true`; the toolchain is
   pinned (`rust-toolchain.toml`). *Verify:* file review. *Source:* LP-8, DEP-3.
 - [ ] **SG0-09** `cargo xtask hardening` reads DYNAMIC_BASE, HIGH_ENTROPY_VA, NX and GUARD_CF from DllCharacteristics

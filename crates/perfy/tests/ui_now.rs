@@ -248,6 +248,8 @@ fn each_gpu_is_a_named_block_holding_its_own_rows() {
     let (pcis, inventory) = named_gpus();
     for look in [DARK, LIGHT] {
         let mut h = source_harness(fixture_source().with_inventory(inventory.clone()), look);
+        // DEC-177 (2): the larger tiles take two rows here; the cards below them are read on a tall page.
+        tall(&mut h);
         let names: Vec<String> = h
             .query_all_by_role(Role::Group)
             .filter_map(|b| b.accesskit_node().label())
@@ -261,10 +263,7 @@ fn each_gpu_is_a_named_block_holding_its_own_rows() {
             ]
         );
         // PA-03: the rows are named by the GPU's inventory name, as in History, not by its PCI id.
-        let prefixes = [
-            "AMD Radeon RX 9070: ",
-            "AMD Radeon Graphics (integrated): ",
-        ];
+        let prefixes = ["AMD Radeon RX 9070: ", "AMD Radeon Graphics (integrated): "];
         let gpu_row = |l: &str| prefixes.iter().any(|p| l.starts_with(p));
         assert_eq!(pcis.len(), 2);
         for (name, own) in names.iter().zip(prefixes) {
@@ -570,10 +569,7 @@ fn the_gpu_tile_shows_the_discrete_gpu_not_the_first_listed() {
             value_of(&h, "Summary: GPU"),
             p.quantity(Unit::Ratio, "gpu.util", 0.1)
         );
-        assert_eq!(
-            value_of(&h, "Summary: GPU: Device"),
-            "AMD Radeon RX 9070"
-        );
+        assert_eq!(value_of(&h, "Summary: GPU: Device"), "AMD Radeon RX 9070");
     }
 }
 
@@ -664,6 +660,9 @@ fn a_latency_without_operations_is_no_warning() {
             0.0,
             "a visible state"
         );
+        // Below the fold of the 900-point window (DEC-174's sizes): scrolled to, as a user does.
+        h.get_by_label(&row).scroll_to_me();
+        h.run_steps(3);
         h.get_by_label(&row).hover();
         h.run_steps(60);
         let hover = h
@@ -762,8 +761,8 @@ fn open_header(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>, labe
     h.run();
 }
 
-/// BC-286: unnamed Super I/O inputs that read only 0 (temperatures 4-10 of MS-7E49) are unconnected and not shown
-/// as "0.0 °C"; a named input that reads 0, a stopped fan, keeps its row.
+/// BC-286: unnamed Super I/O inputs that read only 0 (temperatures 4-10 of an MSI 800-series board) are unconnected
+/// and not shown as "0.0 °C"; a named input that reads 0, a stopped fan, keeps its row.
 #[test]
 fn unconnected_board_inputs_are_hidden_and_a_stopped_fan_is_shown() {
     let h = light();
@@ -800,6 +799,8 @@ fn an_empty_fan_header_says_no_fan_is_detected() {
     let name = "Board fan0 (CPU_FAN1): Speed";
     for look in [DARK, LIGHT] {
         let mut h = source_harness(source(Signal::constant(0.0)), look);
+        // NOW-COLUMNS: one column at this width; the row is below the default window.
+        tall(&mut h);
         assert_eq!(value_of(&h, name), "no fan detected");
         h.get_by_label(name).hover();
         h.run_steps(60);
@@ -835,6 +836,8 @@ fn the_duty_of_a_header_with_no_fan_reads_a_dash() {
     let duty = "Board fan0 (CPU_FAN1): Duty";
     for look in [DARK, LIGHT] {
         let mut h = source_harness(source(Signal::constant(0.0)), look);
+        // NOW-COLUMNS: one column at this width; the row is below the default window.
+        tall(&mut h);
         assert_eq!(value_of(&h, duty), "\u{2013}");
         h.get_by_label(duty).hover();
         h.run_steps(60);
@@ -1010,6 +1013,8 @@ fn lifetime_counters_give_their_growth_instead_of_a_range() {
     };
     for look in [DARK, LIGHT] {
         let mut h = source_harness(source(), look);
+        // NOW-COLUMNS: one column at this width; the row is below the default window.
+        tall(&mut h);
         let crc = "Test HDD 8TB: CRC errors";
         assert_eq!(value_of(&h, crc), "748");
         assert!(has_value(&h, "Test HDD 8TB: Active time: Max (15 min)"));
@@ -1059,17 +1064,33 @@ fn gpu_rows_follow_a_fixed_order_with_engine_loads_collapsed() {
     }
 }
 
-/// LUI-52: the 15-minute columns are headed "Min" and "Max" (it read "15 min min"), their period in the
-/// headings' hover text, in both themes; LD-03: the fixture holds less than 15 minutes, so the period is "since <its
-/// first second>".
+/// DEC-177 (3): the GPU and storage tables give the 15-minute minimum and maximum as one range column headed by its
+/// span, "15 min" or, LD-03, "since <the first second>" (the fixture holds less than 15 minutes), with "The lowest
+/// and highest values since ..." in its hover text; LUI-52: never "15 min min". The CPU card keeps its "Max"
+/// column, its period in the hover text. In both themes.
 #[test]
-fn the_15_minute_columns_are_headed_min_and_max() {
+fn the_15_minute_range_is_one_column_headed_by_its_span() {
     for look in [DARK, LIGHT] {
         let mut h = source_harness(fixture_source(), look);
-        assert!(h.query_all_by_label("Min").count() > 0);
+        tall(&mut h);
         assert!(h.query_all_by_label_contains("15 min min").next().is_none());
-        // LD-03: the fixture trace holds less than 15 minutes; the hover text says since when.
         let first = h.state().model.first_tick().expect("a frame");
+        let span = perfy::ui::pages::now::ring_span(&h.state().model, &profile(look));
+        h.query_all_by_label(&span)
+            .next()
+            .unwrap_or_else(|| panic!("no range heading {span:?}"))
+            .hover();
+        h.run_steps(60);
+        let range = format!(
+            "The lowest and highest values since {}",
+            profile(look).time(first)
+        );
+        assert!(
+            h.query_all_by_label_contains(&range).next().is_some(),
+            "no hover text {range:?}"
+        );
+        h.hover_at(egui::pos2(0.0, 0.0));
+        h.run_steps(10);
         h.query_all_by_label("Max")
             .next()
             .expect("a heading")
@@ -1099,26 +1120,31 @@ fn board_harness(product: Option<&str>) -> egui_kittest::Harness<'static, perfy:
     source_harness(source, LIGHT)
 }
 
-/// BC-287: on a board whose profile was compared with HWiNFO (MS-7E49), the note says so instead of "unverified".
+/// BC-287: on an MSI 800-series board (AMD and Intel, full size and micro-ATX), the family whose layout was
+/// compared with HWiNFO on one of its boards, the note says so instead of "unverified".
 #[test]
-fn the_board_note_says_checked_on_a_checked_board() {
-    let h = board_harness(Some("MPG X870E CARBON WIFI (MS-7E49)"));
-    assert_eq!(
-        (
-            h.query_by_label(BOARD_CHECKED).is_some(),
-            h.query_by_label(BOARD_UNCHECKED).is_some()
-        ),
-        (true, false)
-    );
+fn the_board_note_says_checked_on_an_800_series_board() {
+    let shown: Vec<(bool, bool)> = ["PRO B850M-A WIFI (MS-7E70)", "MEG Z890 ACE (MS-7E22)"]
+        .into_iter()
+        .map(|p| {
+            let h = board_harness(Some(p));
+            (
+                h.query_by_label(BOARD_CHECKED).is_some(),
+                h.query_by_label(BOARD_UNCHECKED).is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(shown, vec![(true, false); 2]);
 }
 
-/// BC-287: on another board, or without an inventory, the names stay marked unverified.
+/// BC-287: on another MSI board (a 600-series one), a product without an MSI code, or without an inventory, the
+/// names stay marked unverified.
 #[test]
 fn the_board_note_keeps_unverified_on_other_boards() {
     let shown: Vec<(bool, bool)> = [
         None,
         Some("X870E desktop board"),
-        Some("MPG B650 (MS-7D76)"),
+        Some("MAG B650 TOMAHAWK WIFI (MS-7D75)"),
     ]
     .into_iter()
     .map(|p| {
@@ -1349,6 +1375,66 @@ fn absent_sources_say_why_instead_of_empty_cells() {
         // BC-401: the agent's reports name the foreground application; before, "none named (the desktop, a
         // system process or another session)".
         assert_eq!(value_of(&h, "Foreground application"), NEEDS_AGENT);
+    }
+}
+
+/// The statuses of the T4 session's service: installed without the Hardware broker (no `pawnio` or `rmsdk` entry,
+/// as `broker_client::service_providers` leaves them out) and without Frame timing, no agent in the session.
+fn core_only_status() -> StatusReply {
+    StatusReply {
+        state: ServiceState::Running,
+        config_error: false,
+        no_agent_in_session: true,
+        sources: vec![
+            entry("pdh-cpu", SourceStatus::Ok),
+            entry(
+                "adlx",
+                SourceStatus::Unavailable {
+                    reason: ReasonCode::NoAgentInSession,
+                    detail: String::new(),
+                },
+            ),
+            entry(
+                "presentmon",
+                SourceStatus::Unavailable {
+                    reason: ReasonCode::NotPresent,
+                    detail: "PresentMon is not installed".to_owned(),
+                },
+            ),
+        ],
+    }
+}
+
+/// T4-UI: on a service installed with the Core feature only, the Frames tile and card say that Frame timing is not
+/// installed (they read "Frame timing (PresentMon): the device or data source is not present"), and the lines of
+/// the broker's sources say that the Hardware broker is not installed (they read "not reported by this service").
+/// In both themes.
+#[test]
+fn optional_features_not_installed_are_named_as_such_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(trace_source().with_status(core_only_status()), look);
+        tall(&mut h);
+        assert_eq!(value_of(&h, "Summary: Frames"), "No capture");
+        assert_eq!(
+            value_of(&h, "Summary: Frames: Reason"),
+            "Frame timing is not installed"
+        );
+        for (what, why) in [
+            (
+                "Frame rate and frame times",
+                "Frame timing is not installed",
+            ),
+            (
+                "Tctl, PPT, TDC, EDC and voltages",
+                "Ryzen Master SDK: Hardware sensors service not installed",
+            ),
+            (
+                "Board temperatures, voltages and fans",
+                "Board sensors (PawnIO): Hardware sensors service not installed",
+            ),
+        ] {
+            assert_eq!(value_of(&h, what), why, "{what}");
+        }
     }
 }
 
@@ -1822,31 +1908,48 @@ fn with_devices_read_once(
 
 /// LC-01 (BC-2000): a drive the service read once and collects nothing for now (a USB stick removed, a card reader
 /// without media, a virtual disk no longer attached; the catalogue keeps its series) is not a fault: once the first
-/// seconds of the connection are over it has no rows, no warning and no "no reading for N s" state, only one weak
-/// line "Generic Flash Disk: no activity data". It had a block of 8 rows each with a warning. In both themes.
+/// seconds of the connection are over it has no rows, no warning and no "no reading for N s" state, only its name
+/// on the card's weak line "Not connected: Generic Flash Disk" (row 139: it was "Generic Flash Disk: no activity data",
+/// which the user found unclear), whose hover text says why. It had a block of 8 rows each with a warning. In both
+/// themes.
 #[test]
 fn a_drive_that_never_reported_is_one_calm_line() {
-    use perfy::ui::pages::now::{GONE_NEVER_HOVER, NO_ACTIVITY_DATA, gone_name};
+    use perfy::ui::model::Domain;
+    use perfy::ui::pages::now::{GONE_HOVER, gone_detail, gone_summary_name};
     use perfy::ui::tone::Tone;
-    let line = gone_name("Generic Flash Disk");
+    let line = gone_summary_name(Domain::Disk);
+    assert_eq!(line, "Disks not connected");
     for look in [DARK, LIGHT] {
         let trace = with_devices_read_once(fixture_trace(), "Generic Flash Disk");
         let (mut h, clock) = clocked(TraceSource::new(trace), look);
         tall(&mut h);
-        // The first seconds: its first sample may still come; nothing is concluded.
+        // The first seconds: its first sample may still come; nothing is concluded, and it has no rows either.
         assert!(h.query_by_label(&line).is_none());
+        assert!(
+            rows_of(&h, "Generic Flash Disk").is_empty(),
+            "first seconds: {:?}",
+            rows_of(&h, "Generic Flash Disk")
+        );
         clock.advance_micros(12_000_000);
         tall(&mut h);
-        assert_eq!(value_of(&h, &line), NO_ACTIVITY_DATA);
+        assert_eq!(value_of(&h, &line), "Generic Flash Disk");
         assert_eq!(text_colour(&h, &line), Tone::Weak.colour_in(&visuals(&h)));
         assert!(rows_of(&h, "Generic Flash Disk").is_empty());
+        let detail = format!(
+            "Generic Flash Disk: {}",
+            gone_detail(perfy::ui::pages::now::Gone::Never)
+        );
+        assert_eq!(
+            hover_of(&mut h, &line, &detail),
+            format!("{detail}\n\n{GONE_HOVER}")
+        );
         let warnings: Vec<String> = h
             .query_all_by_label_contains(" status")
             .filter_map(|n| n.value())
             .filter(|v| v.contains("no reading for"))
             .collect();
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(GONE_NEVER_HOVER.contains("History keeps its earlier readings"));
+        assert!(GONE_HOVER.contains("Measurements keeps their earlier readings"));
     }
 }
 
@@ -1861,6 +1964,12 @@ fn the_default_charts_leave_out_a_drive_the_service_no_longer_reads_in_both_them
         let (mut h, clock) = clocked(TraceSource::new(trace), look);
         open(&mut h, "Measurements");
         h.run();
+        // BC-2924 (the user, 2026-11-09): not even in the first seconds; it was charted, then left out.
+        let early: Vec<String> = h
+            .query_all_by_label_contains("Generic Flash Disk")
+            .filter_map(|n| n.accesskit_node().label())
+            .collect();
+        assert!(early.is_empty(), "first seconds: {early:?}");
         clock.advance_micros(12_000_000);
         h.run();
         h.run();
@@ -1913,6 +2022,91 @@ fn a_reporting_gpu_the_inventory_does_not_list_is_not_named_not_present_in_both_
     }
 }
 
+/// The text of the GPU card's "Not connected:" line for the fixture with its integrated GPU turned off (none of its
+/// series reports, the latest snapshot lists the discrete GPU only) and the `gone` items the service appends; the
+/// labels shown on Now that contain the integrated GPU's PCI ids. In `look`.
+fn gone_gpu_line(gone: &[(&str, &str)], look: Look) -> (String, Vec<String>) {
+    use perfy::ui::model::Domain;
+    let (pcis, _) = named_gpus();
+    let igpu = &pcis[1];
+    let mut trace = fixture_trace();
+    let of_igpu: Vec<_> = trace
+        .header
+        .series
+        .iter()
+        .filter(|s| {
+            perfy::ui::pages::now::pci_id(s.desc.key.entity.as_str()).as_ref() == Some(igpu)
+        })
+        .map(|s| s.id)
+        .collect();
+    assert!(!of_igpu.is_empty(), "the fixture has an integrated GPU");
+    for f in &mut trace.frames {
+        f.samples.retain(|(id, _)| !of_igpu.contains(id));
+    }
+    let item = |k: &str, v: &str| perfy_wire::ui::InventoryItem {
+        key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+        value: v.to_owned(),
+    };
+    let mut items = vec![
+        item("gpu.0.device", &pcis[0]),
+        item("gpu.0.name", "AMD Radeon RX 9070"),
+        item("gpu.0.kind", "discrete"),
+        item("gpu.count", "1"),
+    ];
+    items.extend(
+        gone.iter()
+            .map(|(k, v)| item(k, &v.replace("<igpu>", igpu))),
+    );
+    let inventory = perfy_wire::ui::InventorySnapshot {
+        taken_at: last_tick(&fixture_trace()),
+        items,
+    };
+    let (mut h, clock) = clocked(TraceSource::new(trace).with_inventory(inventory), look);
+    tall(&mut h);
+    clock.advance_micros(12_000_000);
+    tall(&mut h);
+    tall(&mut h);
+    let line = value_of(&h, &perfy::ui::pages::now::gone_summary_name(Domain::Gpu));
+    let with_ids: Vec<String> = h
+        .query_all_by_label_contains(igpu)
+        .filter_map(|n| n.accesskit_node().label())
+        .collect();
+    (line, with_ids)
+}
+
+/// LE-11 (DEC-173): the GPU card names a GPU the inventory no longer lists by the last-known name the service sends,
+/// "Not connected: AMD Radeon 780M Graphics", without "(not present)" (the line says it) and without its PCI ids; it
+/// read "Not connected: AMD GPU 1002:13C0 (not present)". In both themes.
+#[test]
+fn a_gone_gpu_is_named_by_its_last_known_model_on_now_in_both_themes() {
+    let gone = [
+        ("gone.gpu.0.device", "<igpu>"),
+        ("gone.gpu.0.name", "AMD Radeon 780M Graphics"),
+        ("gone.gpu.0.kind", "integrated"),
+    ];
+    for look in [DARK, LIGHT] {
+        let (line, with_ids) = gone_gpu_line(&gone, look);
+        assert_eq!(line, "AMD Radeon 780M Graphics");
+        assert!(with_ids.is_empty(), "{with_ids:?}");
+    }
+}
+
+/// LE-11: without a last-known name (an older service, an empty store, a failed read) the line names the GPU by its
+/// PCI vendor and ids, still without "(not present)". In both themes.
+#[test]
+fn a_gone_gpu_without_a_last_known_name_keeps_its_pci_ids_on_now_in_both_themes() {
+    let (pcis, _) = named_gpus();
+    let vendor = if pcis[1].starts_with("1002:") {
+        "AMD "
+    } else {
+        ""
+    };
+    for look in [DARK, LIGHT] {
+        let (line, _) = gone_gpu_line(&[], look);
+        assert_eq!(line, format!("{vendor}GPU {}", pcis[1]));
+    }
+}
+
 /// The labels of the rows of the device `title` ("<title>: Active time", ...).
 fn rows_of(h: &egui_kittest::Harness<'static, perfy::ui::app::App>, title: &str) -> Vec<String> {
     h.query_all_by_label_contains(&format!("{title}: "))
@@ -1948,11 +2142,12 @@ fn push_seconds(
 }
 
 /// LC-01 (user input 2026-10-15): the device whose `metric` series comes first stops reading 40 s before the end of
-/// the (89-s) trace while the service keeps reading the other devices of its card from the same source: it collapses
-/// to one weak line, "not connected (no reading for 52 s)", without its rows and without the warning colour; the
-/// others keep theirs; its `row` comes back by itself with its next reading.
+/// the (89-s) trace while the service keeps reading the other devices of its card from the same source: its name is
+/// on the card's weak line "Not connected: <device>", whose hover text says "<device>: no reading for 52 s", without
+/// its rows and without the warning colour; the others keep theirs; its `row` comes back by itself with its next
+/// reading.
 fn a_stopped_device_collapses_and_returns(metric: &str, row: &str) {
-    use perfy::ui::pages::now::{Gone, gone_text};
+    use perfy::ui::pages::now::{Gone, gone_detail, gone_summary_name};
     use perfy::ui::tone::Tone;
     let probe = source_harness(fixture_source(), DARK);
     let model = &probe.state().model;
@@ -1998,29 +2193,38 @@ fn a_stopped_device_collapses_and_returns(metric: &str, row: &str) {
             last_kept = last_kept.max(f.tick.micros());
         }
     }
-    let expected = gone_text(Gone::Stopped {
+    let detail = gone_detail(Gone::Stopped {
         age_us: end + 12_000_000 - last_kept,
     });
-    assert!(expected.starts_with("not connected (no reading for "));
-    let gone_lines =
-        |h: &egui_kittest::Harness<'static, perfy::ui::app::App>| -> Vec<(String, String)> {
-            h.query_all_by_label_contains(" status")
-                .filter_map(|n| Some((n.accesskit_node().label()?, n.value()?)))
-                .filter(|(_, v)| v.starts_with("not connected") || v.contains("no reading for"))
-                .collect()
-        };
+    assert!(detail.starts_with("no reading for "));
+    let name = gone_summary_name(domain);
     for look in [DARK, LIGHT] {
         let (mut h, clock) = clocked(TraceSource::new(trace.clone()), look);
+        // The first seconds (the user, 2026-11-09): a device seen earlier is drawn neither as rows nor as gone; it
+        // showed its rows for those seconds, then folded into the line.
+        tall(&mut h);
+        assert!(
+            rows_of(&h, &label).is_empty(),
+            "first seconds: {:?}",
+            rows_of(&h, &label)
+        );
+        assert!(h.query_by_label(&name).is_none(), "{name}");
         clock.advance_micros(12_000_000);
         push_seconds(&mut h, &others, end + 12_000_000, 0.5);
         tall(&mut h);
-        // One line, for this device only: the devices that still report keep their rows.
-        let lines = gone_lines(&h);
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        let (name, text) = lines[0].clone();
-        assert_eq!(text, expected);
+        // One name, this device's: the devices that still report keep their rows.
+        let title = value_of(&h, &name);
+        assert!(!title.is_empty() && !title.contains(", "), "{title:?}");
         assert_eq!(text_colour(&h, &name), Tone::Weak.colour_in(&visuals(&h)));
         assert!(rows_of(&h, &label).is_empty(), "{:?}", rows_of(&h, &label));
+        let warnings: Vec<String> = h
+            .query_all_by_label_contains(" status")
+            .filter_map(|n| n.value())
+            .filter(|v| v.contains("no reading for"))
+            .collect();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let line = format!("{title}: {detail}");
+        assert!(hover_of(&mut h, &name, &line).starts_with(&line));
         // It comes back: its rows return by themselves.
         clock.advance_micros(1_000_000);
         let all: Vec<_> = own.iter().chain(&others).copied().collect();
@@ -2094,6 +2298,8 @@ fn amounts_per_interval_name_their_interval() {
     };
     for look in [DARK, LIGHT] {
         let mut h = source_harness(source(), look);
+        // DEC-177 (2): the larger tiles take two rows here; the cards below them are read on a tall page.
+        tall(&mut h);
         for label in [
             "Written in the last 30\u{a0}s",
             "Thermal throttling time in the last 30\u{a0}s",
@@ -2648,55 +2854,47 @@ fn page_height(h: &egui_kittest::Harness<'static, perfy::ui::app::App>) -> f32 {
         - page
 }
 
-/// UIR-11: sections in priority order, two per row. The window is 1 400 points wide: the CPU card's CCD table
-/// keeps the width of its values even where it shows dashes (BC-600), so the cards need 1 300 points to share a row.
+/// UIR-11, DEC-177 (3): sections in priority order in two columns, card `i` in column `i % 2` (CPU, Memory, Disks
+/// on the left; GPU, Frame timing, Network on the right), each column stacked. The window is 1 600 points wide: the CPU card's CCD table keeps
+/// the width of its values even where it shows dashes (BC-600), so with DEC-174's look (Inter's wider digits, the
+/// side bar's icons, the page margins) two cards need 1 237 points of page, which a window of about 1 510 points
+/// gives (1 400 was enough before).
 #[test]
 fn now_sections_follow_the_priority_order() {
     for look in [DARK, LIGHT] {
         let mut h = source_harness(fixture_source(), look);
-        h.set_size(egui::vec2(1400.0, SIZE[1]));
+        h.set_size(egui::vec2(1600.0, SIZE[1]));
         h.run();
         let (cpu, gpu) = (top_of(&h, "CPU"), top_of(&h, "GPU"));
         let (memory, frames) = (top_of(&h, "Memory"), top_of(&h, "Frame timing"));
         let (disks, network) = (top_of(&h, "Disks"), top_of(&h, "Network"));
         let (board, processes) = (top_of(&h, BOARD), top_of(&h, "Processes"));
-        // Pairs share a row.
+        // The first cards share the top; each column keeps the order.
         assert_eq!(cpu, gpu);
-        assert_eq!(memory, frames);
-        assert_eq!(disks, network);
-        assert!(cpu < memory && memory < disks && disks < board && board < processes);
-        assert!(gpu < 800.0, "GPU card at {gpu}");
-        // The CPU card is track N1's (UIR-10, at most 320 points): its height beyond the taller of that bound and
-        // the GPU card is not counted against this layout.
-        let row_one = memory - cpu;
-        let excess = (row_one - gpu_card_height(&h).max(320.0) - 16.0).max(0.0);
         assert!(
-            processes - excess < 1600.0,
-            "Processes card at {processes} ({excess} over the CPU card bound)"
+            cpu < memory && memory < disks,
+            "left column {cpu} {memory} {disks}"
         );
-        let height = page_height(&h) - excess;
-        assert!(height <= 1700.0, "page height {height}");
+        assert!(
+            gpu < frames && frames < network,
+            "right column {gpu} {frames} {network}"
+        );
+        assert!(disks.max(network) < board && board < processes);
+        assert!(gpu < 800.0, "GPU card at {gpu}");
+        // DEC-177 (3): the budgets from the stacked columns, which put the Processes card higher than the rows of
+        // equal height did (measured 1 978 here; 2 086 with the rows and DEC-177's larger tiles, 2026-11-06). The
+        // earlier budgets (1 792 and 1 904, the rows' figures less the CPU card beyond the GPU card) no longer
+        // apply: no card shares a row's height.
+        assert!(processes < 2000.0, "Processes card at {processes}");
+        let height = page_height(&h);
+        assert!(height <= PAGE_BUDGET, "page height {height}");
     }
 }
 
-/// The height of the GPU card: from its title to the lowest labelled node of its column above the next row.
-fn gpu_card_height(h: &egui_kittest::Harness<'static, perfy::ui::app::App>) -> f32 {
-    let title = h
-        .query_all_by_label("GPU")
-        .map(|n| n.rect())
-        .min_by(|a, b| a.top().total_cmp(&b.top()))
-        .expect("the GPU card");
-    let next_row = h
-        .query_all_by_label("Memory")
-        .map(|n| n.rect().top())
-        .fold(f32::INFINITY, f32::min);
-    h.query_all_by_label_contains("")
-        .map(|n| n.rect())
-        .filter(|r| r.left() >= title.left() - 1.0 && r.top() >= title.top() && r.top() < next_row)
-        .map(|r| r.bottom())
-        .fold(title.bottom(), f32::max)
-        - title.top()
-}
+/// The page height budget of `now_sections_follow_the_priority_order` at 1 600 points, in points (DEC-177 (3):
+/// measured 2 209 with the stacked columns, 2026-11-06; 2 246 with NOW-TASK-MANAGER's button at the foot of the
+/// Processes card, 2026-11-07).
+const PAGE_BUDGET: f32 = 2280.0;
 
 const BOARD: &str = perfy::ui::pages::now::BOARD_AND_COOLER;
 
@@ -3375,7 +3573,9 @@ fn gpu_and_storage_tables_show_the_15_minute_range() {
     use perfy_model::units::Unit;
     let trace = fixture_trace();
     for look in [DARK, LIGHT] {
-        let h = source_harness(fixture_source(), look);
+        let mut h = source_harness(fixture_source(), look);
+        // DEC-177 (2): the larger tiles take two rows here; the cards below them are read on a tall page.
+        tall(&mut h);
         let p = profile(look);
         let model = &h.state().model;
         for (metric, unit) in [
@@ -3402,12 +3602,13 @@ fn gpu_and_storage_tables_show_the_15_minute_range() {
             );
         }
         assert!(!has_value(&h, "Memory: Used: Max (15 min)"));
-        // The tables stay inside their cards: the storage table left of the Network card, the GPU table inside
-        // the window.
-        let network = h
-            .query_all_by_label("Network")
-            .map(|n| n.rect().left())
-            .fold(f32::NEG_INFINITY, f32::max);
+        // The tables stay inside their cards: the storage table inside the Disks card (so left of the Network card
+        // when the two share a row), the GPU table inside the window. The cards' own nodes (DEC-177 (2): the tile
+        // titled "Network" may stand left of the card).
+        let disks = h
+            .get_by_label(&perfy::ui::widgets::card_name("Disks"))
+            .rect()
+            .right();
         for node in h.query_all_by_label_contains(": Max (15 min)") {
             let label = node.accesskit_node().label().unwrap_or_default();
             let right = node.rect().right();
@@ -3416,8 +3617,8 @@ fn gpu_and_storage_tables_show_the_15_minute_range() {
                 s.domain == perfy::ui::model::Domain::Disk && label.starts_with(&s.caption())
             });
             assert!(
-                !storage || right < network,
-                "{label} ends at {right}, Network at {network}"
+                !storage || right <= disks,
+                "{label} ends at {right}, the Disks card at {disks}"
             );
         }
     }
@@ -4212,10 +4413,11 @@ fn the_process_gpu_and_fan_tables_headings_are_right_aligned_over_their_values()
             .entity_label
             .clone();
         let temperature = format!("{gpu}: Edge temperature");
+        // DEC-177 (3): the range's heading ends where its maximum ends.
+        let span = perfy::ui::pages::now::ring_span(model, h.state().profile());
         for (head, value) in [
             ("Value", temperature.clone()),
-            ("Min", format!("{temperature}: Min (15 min)")),
-            ("Max", format!("{temperature}: Max (15 min)")),
+            (span.as_str(), format!("{temperature}: Max (15 min)")),
         ] {
             let gap = heading_gap(&h, head, &value);
             assert!(gap < 1.0, "{head} over {value}: {gap} points");
@@ -4636,5 +4838,155 @@ fn a_fan_without_a_duty_reading_has_its_dash_under_duty_in_both_themes() {
             (dash.max.x - heading.max.x).abs() < 1.5,
             "dash {dash:?}, heading {heading:?}"
         );
+    }
+}
+
+/// BC-2901 (user report 2026-11-04): a USB drive read for a few seconds, one of whose series (its read latency) had a
+/// single sample before it was unplugged, collapses to one line like the others. Its single sample had no period,
+/// so it counted as fresh for hours and the drive kept a block of rows "stale: no sample for 19446 s · GPU and disk
+/// counters". In both themes.
+#[test]
+fn an_unplugged_drive_with_a_series_of_one_sample_collapses_to_one_line() {
+    let probe = source_harness(fixture_source(), DARK);
+    let model = &probe.state().model;
+    let device = model
+        .series_of("disk.read.bytes")
+        .find(|s| model.ring_stats(s.id).is_some())
+        .expect("a drive with readings")
+        .clone();
+    let (entity, source) = (
+        device.desc.key.entity.clone(),
+        device.desc.key.source.clone(),
+    );
+    let label = device.entity_label.clone();
+    let others: Vec<_> = model
+        .series
+        .values()
+        .filter(|s| s.desc.key.source == source && s.domain == device.domain)
+        .filter(|s| s.desc.key.entity != entity)
+        .map(|s| s.id)
+        .collect();
+    let end = last_tick(&fixture_trace()).micros();
+    let mut trace = fixture_trace();
+    let of_device: Vec<_> = trace
+        .header
+        .series
+        .iter()
+        .filter(|s| s.desc.key.entity == entity)
+        .map(|s| s.id)
+        .collect();
+    // The drive's first series keeps only its first sample with a value (no period); all its series stop 40 s
+    // before the end.
+    let single = of_device[0];
+    let mut seen = false;
+    for f in &mut trace.frames {
+        if f.tick.micros() > end - 40_000_000 {
+            f.samples.retain(|(id, _)| !of_device.contains(id));
+        }
+        f.samples.retain(|(id, sample)| {
+            if *id != single {
+                return true;
+            }
+            let keep = !seen && sample.value.is_some();
+            seen |= keep;
+            keep
+        });
+    }
+    assert!(seen, "the drive's first series has a sample");
+    for look in [DARK, LIGHT] {
+        let (mut h, clock) = clocked(TraceSource::new(trace.clone()), look);
+        clock.advance_micros(12_000_000);
+        push_seconds(&mut h, &others, end + 12_000_000, 0.5);
+        tall(&mut h);
+        let name = perfy::ui::pages::now::gone_summary_name(device.domain);
+        let title = value_of(&h, &name);
+        assert!(!title.is_empty() && !title.contains(", "), "{title:?}");
+        assert!(rows_of(&h, &label).is_empty(), "{:?}", rows_of(&h, &label));
+    }
+}
+
+/// Row 139 (user report 2026-11-04): three USB drives unplugged and two that never reported share one weak line
+/// "Not connected: ..." on the Disks card, each named once, instead of five lines (or blocks of rows "stale: no
+/// sample for 19446 s"); two drives of one model read "<model> \u{d7}2". In both themes.
+#[test]
+fn the_gone_drives_of_a_card_share_one_line() {
+    use perfy::ui::model::Domain;
+    use perfy::ui::pages::now::gone_summary_name;
+    let trace = with_devices_read_once(fixture_trace(), "Generic Flash Disk");
+    let trace = with_devices_read_once(trace, "Msft Virtual Disk");
+    let name = gone_summary_name(Domain::Disk);
+    for look in [DARK, LIGHT] {
+        let (mut h, clock) = clocked(TraceSource::new(trace.clone()), look);
+        clock.advance_micros(12_000_000);
+        tall(&mut h);
+        assert_eq!(value_of(&h, &name), "Generic Flash Disk, Msft Virtual Disk");
+        assert_eq!(h.query_all_by_label(&name).count(), 1);
+        let warnings: Vec<String> = h
+            .query_all_by_label_contains(" status")
+            .filter_map(|n| n.value())
+            .filter(|v| v.contains("no reading for") || v.contains("no activity data"))
+            .collect();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}
+
+/// Row 139: the line of gone devices names each once, in their order, with a count for a model seen twice.
+#[test]
+fn the_line_of_gone_devices_counts_a_model_seen_twice() {
+    use perfy::ui::pages::now::gone_list;
+    let titles = [
+        "USB DISK 2.0",
+        "Kingston DataTraveler Exodia",
+        "USB DISK 2.0",
+    ]
+    .map(str::to_owned);
+    assert_eq!(
+        gone_list(&titles),
+        "USB DISK 2.0 \u{d7}2, Kingston DataTraveler Exodia"
+    );
+    assert_eq!(gone_list(&[]), "");
+}
+
+/// The hover text of the node named `name`: hovers it and returns the tooltip that starts with `start`.
+fn hover_of(
+    h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>,
+    name: &str,
+    start: &str,
+) -> String {
+    h.get_by_label(name).scroll_to_me();
+    h.run();
+    h.get_by_label(name).hover();
+    h.run_steps(60);
+    // A tooltip is a label: AccessKit keeps its text as the node's value.
+    h.query_all_by_label_contains(start)
+        .filter_map(|n| n.value())
+        .find(|v| v.starts_with(start))
+        .unwrap_or_else(|| panic!("{name}: no hover text starting with {start:?}"))
+}
+
+/// DEC-177 (1): the status under the title is one line on a wide page (the age, the limiter and the session side
+/// by side) and two lines below 1 400 points of page (the session under the age), whatever the values; the age
+/// reads the time of day, and the node keeps the whole "As of" text with the date and the offset.
+#[test]
+fn the_status_is_one_line_on_a_wide_page_and_two_below() {
+    for look in [DARK, LIGHT] {
+        for (width, one_line) in [(1920.0, true), (1280.0, false)] {
+            let mut h = source_harness(fixture_source(), look);
+            h.set_size(egui::vec2(width, 1400.0));
+            h.run();
+            let age = h.get_by_label("As of").rect();
+            let session = h.get_by_label("Foreground application").rect();
+            let same_line = (session.center().y - age.center().y).abs() < age.height() / 2.0;
+            assert_eq!(
+                same_line, one_line,
+                "{width} points: age {age:?}, session {session:?}"
+            );
+            let whole = value_of(&h, "As of");
+            assert!(
+                whole.starts_with("As of 20"),
+                "the node keeps the date: {whole}"
+            );
+            assert!(whole.contains("(UTC"), "the node keeps the offset: {whole}");
+        }
     }
 }

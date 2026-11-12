@@ -319,7 +319,7 @@ pub fn scenario(
         "gpu.power.board",
         gpu,
         "adlx",
-        Signal::constant(214.0).jitter(9.0),
+        Signal::constant(205.0).jitter(9.0),
     )?;
     // #79: the limits as the agent sends them (RX 9070 at its default slider, hotspot range maximum).
     add(
@@ -327,7 +327,7 @@ pub fn scenario(
         "gpu.power.limit",
         gpu,
         "adlx",
-        Signal::constant(303.6),
+        Signal::constant(220.0),
     )?;
     add(
         FAST,

@@ -264,7 +264,9 @@ fn compact_group_day(
 }
 
 /// Compacts every completed day from the `compact` mark (or the first raw day) to the day before `today`,
-/// skipping days before `oldest` (raw retention deletes them).
+/// skipping days before `oldest` (raw retention deletes them) and the days without raw data: it goes from a day to
+/// the next one that has raw rows, so a store kept forever (206b, DEC-193) with a stray ancient block (a corrupt
+/// row) does not step through every empty day in between.
 pub fn compact_days(
     conn: &Connection,
     today: Timestamp,
@@ -285,6 +287,13 @@ pub fn compact_days(
     };
     let mut day = start.max(day_start(oldest));
     while day < today {
+        match crate::jobs::next_raw_day(conn, Some(day))? {
+            Some(next) if next < today => day = day.max(next),
+            _ => {
+                crate::jobs::set_mark(conn, COMPACT_KEY, today)?;
+                break;
+            }
+        }
         for group in &groups {
             match compact_group_day(conn, *group, day, &mut report.corrupt)? {
                 Outcome::Nothing => {}

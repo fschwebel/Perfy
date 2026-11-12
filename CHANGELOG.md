@@ -3,29 +3,60 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under Settings, About.
 
-## Unreleased
+## 0.2.3 - 2026-11-12
 
-- Settings, History and recording: the default history choice "All" is now called "Keep summaries", since it keeps
-  the per-second data 30 days and the minute data a year. Its size reads as it is after one year, then what it adds
-  each year, and every choice says what it keeps.
-- A new history choice, Keep everything, keeps the per-second and minute data forever too. Settings shows what it
-  adds each year and warns that its disk use grows without bound; going back to a shorter choice asks first and
-  waits 12 hours, as every shortening does.
-- If the service cannot read its settings file at start, it still keeps at least what the last saved choice keeps.
-- Perfy looks for the NZXT Kraken 2023 Elite, Kraken 2024 Elite RGB, Kraken 2024 Plus and Kraken Z53/Z63/Z73 as
-  well as the Kraken 2023 (not every model confirmed yet). A cooler that sends no reading without being asked,
-  which Perfy never does, is named and shown as waiting, not as an error.
-- On every MSI 800-series board, AMD or Intel, the board note says that the input names follow the layout of those
-  boards, checked against HWiNFO on one of them; other MSI boards keep the "unverified" note.
-- The Storage tile shows an SSD's read and write rate and its latency instead of its active time, which reads
-  100 % on an NVMe drive far below its throughput; the disk card names an SSD's active time "Requests outstanding".
-  Hard disks keep active time.
-- Compare, the Timeline, Advice and the report name workloads as the window does ("Gaming sessions",
-  "local AI sessions"); a DDR4 module's rating names XMP instead of "EXPO or XMP".
-- Compare's change list leaves out changes of minor churn only (an agent restart, adapters renumbered); a
-  "Show minor changes" box brings them back.
-- The integrated-graphics advice says how to get a picture back if the graphics card stays black once the
-  integrated graphics are off: restart, the BIOS screen, Safe Mode, clearing the CMOS.
+- Setup: when Windows cannot confirm that Perfy's programs closed during an upgrade, its message now says in plain
+  words what OK and Cancel do.
+- Measurements: a live chart keeps the same values for the same moment as time moves on; before, each refresh
+  regrouped the samples and old peaks and ranges shifted. The navigator and long Timelines keep theirs too.
+- Measurements: the CPU heat strip no longer shows dark vertical stripes between samples.
+- Measurements: "Range across logical processors" shows its value at the cursor, then its range over the chart.
+
+## 0.2.2 - 2026-11-12
+
+- Setup says Upgrade on an upgrade: its button reads Upgrade, and the page says that the components checked there
+  are kept.
+- History: the default choice is named "1 year + summaries forever", which says what it keeps.
+
+## 0.2.1 - 2026-11-12
+
+- Versions are now numbered by month and release: 0.2.1 is the first release of November 2026.
+- Displays: the list shows the screens connected now, primary first, with how each is connected; a laptop's own
+  panel is named "built-in", and a monitor Windows only remembers, such as one from setup, no longer counts.
+- Batteries: a battery whose driver refuses part of its details is still shown and recorded, losing only what was
+  refused; the page says whether the values come from the driver or from Windows' power status, and a PC on a UPS
+  is no longer taken for a laptop.
+- Disk and power-meter queries ask the driver with the exact sizes Microsoft documents, as the battery query
+  already did.
+- The WSL configuration line says whether you have a .wslconfig file: Perfy's agent reads it for the signed-in
+  user and keeps only a fingerprint, so the WSL memory advice knows whether to create or edit it.
+- BIOS update advice knows 323 more Lenovo models, released from 2017 on, among them 2018 ThinkPad laptops.
+
+## 0.1.1007 - 2026-11-11
+
+- Setup installs by double-click, first install included, and its pages show every text in full at any display
+  scale. The AMD sensor note appears only on AMD processors and the hardware sensors service is optional
+  everywhere. Modify, Repair and Remove work from Settings > Apps.
+- An upgrade closes Perfy's window and agent, so no old agent keeps running, also on a PC with the hardware sensors
+  service, where setup no longer says that a restart is required; "Start Perfy agent" takes over from a
+  left-over agent and says why a start failed.
+- Perfy runs on every processor that runs Windows 11, including Celeron, Pentium Silver and Pentium Gold models
+  that previously stopped it at start.
+- Laptops: a battery read that failed is corrected, Wi-Fi signal is recorded even when Wi-Fi starts after Perfy, Intel
+  memory power is recorded, 29 Intel laptop processors and more memory modules are known, and advice for a laptop
+  no longer suggests desktop BIOS limits, coolers or sensor services.
+- The Power estimate shows without a chosen power supply: it assumes a 750 W 80 PLUS Gold supply, or a laptop's
+  adapter, until you choose yours in Settings.
+- Wired VR headsets count as VR (SteamVR headsets, Rift, Varjo, Pimax Play), as does VR streamed through SteamVR or
+  Virtual Desktop. More local AI tools are recognised. Stored seconds are classified again after the upgrade.
+- History: six choices named by what they keep, "2 years" becoming Summaries forever. A shortening that deletes
+  data asks first and waits 12 hours; one that deletes nothing applies at once.
+- More NZXT Kraken models are looked for, a cooler that sends nothing unasked shows as waiting, and MSI 800-series
+  boards get a checked input layout.
+- The Storage tile shows an SSD's rate and latency; Compare, the Timeline, Advice and the report name workloads as
+  the window does, and Compare hides minor churn behind "Show minor changes".
+- The integrated-graphics advice says how to get a picture back if the screen stays black, exports name network
+  adapters by position, and the audited AMD driver build is updated.
 
 ## 0.1.900 - 2026-11-07
 

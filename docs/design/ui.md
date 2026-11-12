@@ -238,9 +238,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   last 15 min the load was below the curve's lowest point, ..."; N6 F8, `power::ring_bound`, so the note does not
   come and go every second around the lowest point). A missing or implausible
   input reads "No estimate" with the input named in a detail line (the CPU power, or the board power of a named card
-  and what it needs). With no power supply set, the headline reads "Not set" and a line points to "Settings, Power
-  supply". A dash while disconnected (DEC-119). The tile has no card to scroll to: its click opens Settings while no
-  power supply is set, Measurements otherwise (accessible names "Open Settings, Power supply" and "Open Measurements, Power
+  and what it needs). With no power supply set (DEC-199, item 220), the estimate assumes one: a 750 W 80 PLUS Gold
+  supply on a desktop, a laptop power adapter with the laptop rest-of-PC allowance on a laptop (a lid or a battery in
+  the inventory); the tile shows the estimate's headline and the one line "Choose your power supply in Settings" (as
+  short as before), and its hover text names the assumption ("Assumed power supply: 750 W 80 PLUS Gold."), the split
+  and any reason; Measurements names the assumed supply with a link "Choose your power supply in Settings". A dash while disconnected (DEC-119). The tile has no card to scroll to: its
+  click opens Settings while no power supply is set, Measurements otherwise (accessible names "Open Settings, Power supply" and "Open Measurements, Power
   (estimated)"). Today's energy is derived in the window from `QuerySeriesMeans` of the CPU and graphics card power
   over the local day so far (120 s columns, asked again when the columns or the inputs change, and only with a power
   supply set). The strip keeps its shape rules: seven tiles of equal width in one row from 1 400 points of content
@@ -833,11 +836,11 @@ Source classes, from the merged status:
 |---|---|---|
 | delivers | Ok or Degraded, and the catalogue has a series of the source for the rule's metrics | nothing; a Degraded source adds a line with its reason |
 | silent | Ok without those series | a limitation, "it delivers no reading", except where the rule says what that means |
-| optional, not installed | `pawnio`, `rmsdk`: `BrokerNotRunning` (the Hardware broker feature of the installer, off by default); `pawnio`, `rmsdk`: `NotPresent`, `DriverNotRunning`, `VendorRuntimeMissing`; `presentmon`: `NotPresent` (the Frame timing feature); `adlx`, `adl`, `nvml`: `VendorRuntimeMissing` | a limitation that says what to install and what it adds, never an error |
-| no device | `kraken`, `nvme`, `ata`, `wlan`, `battery`: `NotPresent` (`nvml`, `adlx` and `adl` are asked only for a GPU of their vendor) | None |
+| optional, not installed | `pawnio`, `rmsdk`: `BrokerNotRunning` (the setup's hardware sensors service, offered when its prerequisite is found, DEC-194); `pawnio`, `rmsdk`: `NotPresent`, `DriverNotRunning`, `VendorRuntimeMissing`; `presentmon`: `NotPresent` (the Frame timing feature); `adlx`, `adl`, `nvml`: `VendorRuntimeMissing` | a limitation that says what to install and what it adds, never an error |
+| no device | `kraken`, `nvme`, `ata`, `wlan`, `battery`: `NotPresent` (`nvml`, `adlx` and `adl` are asked only for a GPU of their vendor; `rmsdk` `NotPresent`, its folder not configured, which setup does on an AMD CPU only, item 211, counts as no device in the source summaries and is asked for on an AMD CPU only; Now says nothing about `rmsdk` on a CPU of another named vendor) | None |
 | refused or failing | `VersionNotAllowListed`, `SignatureInvalid`, `HashNotAllowListed`, `UnsafeDirectoryAcl`, `ExposedToNonAdmins`, `CrashLoop`, `NotSupported`, `OsBuildNotAllowed`, `BuiltWithoutFeature`; `NotPresent` of any other source | a limitation with the reason's sentence (`source_names::reason_sentence`) |
 | passing | `NoAgentInSession`, `NoUserLoggedOn`, `NeedsElevation`, `NeedsUserSession`, `Hung`, `Panicked`, `Contended`, `Transient`, `PartRestarting` | a weak "not read now" line, no limitation |
-| not listed | the status has no entry for the source; the cause is said from what is known (`source_names::unlisted`, T4-UI): an agent source (`adlx`, `adl`, `nvml`, `kraken`, `agent`) while the status says no agent runs in the session is passing ("not read now. The Perfy agent is not running in this session."); `pawnio` and `rmsdk`, which the service lists whenever the broker service is installed (SIDE-01), are optional, not installed ("The Perfy broker service, the Hardware broker feature of the Perfy installer, is not installed; ..."); any other source is one an older service does not have | the agent and broker cases as their classes; otherwise a weak "This version of the service does not report ..." line, no limitation |
+| not listed | the status has no entry for the source; the cause is said from what is known (`source_names::unlisted`, T4-UI): an agent source (`adlx`, `adl`, `nvml`, `kraken`, `agent`) while the status says no agent runs in the session is passing ("not read now. The Perfy agent is not running in this session."); `pawnio` and `rmsdk`, which the service lists whenever the broker service is installed (SIDE-01), are optional, not installed ("Perfy's hardware sensors service is not installed; Modify for Perfy in Settings > Apps adds it."); any other source is one an older service does not have | the agent and broker cases as their classes; otherwise a weak "This version of the service does not report ..." line, no limitation |
 | off | the Off standing (§4): `Disabled`, or Unavailable with `UnexpectedSideEffect` (Perfy's safety stop) or `DisabledByConfig` | one weak line, the cause once under the component the source mainly reads ("Temperatures, voltages and fans: off. Perfy switched PawnIO off after a safety check (see Sources).", or "...: off. It is turned off in the service's configuration."), elsewhere in short ("CCD temperatures: not read while PawnIO is off.", "... while the Ryzen Master SDK is off."); no limitation. A component whose only source is off is Off, one with other sources delivering stays Supported. The hardware report and "Copy these lines" print the same, and the report's Sources table says "off: ..." with the detail |
 
 A component with a limitation line is Partial (Not supported where its rule says so); otherwise it is Not checked
@@ -910,7 +913,7 @@ Rules per component:
   name Windows Settings uses (its registry id in the hover text); "Units: SI, fixed (memory and VRAM in GiB and MiB,
   IEC)"; then one row per quantity with its display unit.
 - Power supply (DEC-144, DEC-146, estimated power; [sensors.md](sensors.md) §17): the supply is described by two
-  things only. "Certification": "Not set" (the default: no estimate anywhere), 80 PLUS Bronze, Silver, Gold,
+  things only. "Certification": "Not set" (the default: the estimates assume a supply, DEC-199), 80 PLUS Bronze, Silver, Gold,
   Platinum or Titanium, or Cybenetics ETA Bronze, Silver, Gold, Platinum, Titanium or Diamond (one option row; no
   model list, no "Other"); once one is chosen, "Rated power" (200 to 3 000 W, 850 W at first, kept when the
   certification changes). The curve line names the certification's generic 230 V EU curve and where its points come
@@ -923,34 +926,38 @@ Rules per component:
   on F5; a change is `SetRetention` or `SetRecording`, answered with the settings after it.
   - Served: an intro line, then "Sizes are the whole history, estimated from 15 recorded days on this PC, which
     recorded 49 % of the last 30 days" (node `History size basis`; "The sizes show once the service has measured a
-    day of recording on this PC" while no day is measured). The seven choices are a list of radio buttons, shortest
-    first: 1 day, 1 week, 1 month, 1 year, 2 years, Keep summaries (the default, "All" before DEC-193), Keep
-    everything. Each is followed by the size the whole history reaches, when, and what the choice keeps
+    day of recording on this PC" while no day is measured). The six choices (DEC-198) are a list of radio buttons,
+    shortest first: 1 day, 1 week, 1 month, 1 year, 1 year + summaries forever (the default, labelled "1 year + summaries forever
+    (default)"; "Keep summaries" before DEC-198, "All" before DEC-193), Everything forever ("Keep everything"
+    before DEC-198); 2 years is retired (a stored 2 years is in force as 1 year + summaries forever). Each is followed by the size the whole history reaches, when, and what the choice keeps
     (`perfy_model::retention::estimate` on the reply's measured profile; hour rollups and the rest summed, an
     unmeasured minor tier counted as nothing, an unknown recording share as all the time), in SI units rounded to
-    two figures (node `History size <choice>`): "about 1.7 GB after 1 year (per-second data 30 days, minute and
-    hourly data 1 year)", "about 230 MB after 1 week (all data 1 week)". A choice that keeps a tier forever is
-    anchored when its last bounded tier is full, or at 1 year when none is, and adds its yearly growth: Keep
-    summaries "about 1.7 GB after 1 year (per-second data 30 days, minute data 1 year), then about 62 MB more each
-    year (hourly data and events)", Keep everything "about 12 GB after 1 year, then about 12 GB more each year
+    two figures (node `History size <choice>`): "about 1.7 GB after 1 year (per-second data 1 month, summaries and
+    events 1 year)", "about 230 MB after 1 week (all data 1 week)". A choice that keeps a tier forever is
+    anchored when its last bounded tier is full, or at 1 year when none is, and adds its yearly growth: Summaries
+    forever "about 1.7 GB after 1 year (per-second data 1 month, minute summaries 1 year), then about 62 MB more
+    each year (hourly summaries and events)", Everything forever "about 12 GB after 1 year, then about 12 GB more each year
     (everything is kept)". Without a measured day: "size not known yet (all data 1 week)". Under the list, for the
     choice in force only when it takes something away (DEC-189), a small weak line: "With 1 week: 5 Advice checks
     lack evidence; Compare reaches back 1 week" (node `History warning <choice>`; the full list in its hover text;
     the other choices' losses show in the confirmation a shorter choice opens): the Advice lookbacks the choice does
     not keep (`perfy_analyze::advice::lookback::lacking`, so 1 month too, for the SSD check's 90 days of minute
-    rollups), and Compare's reach when the per-second data is kept less than 30 days (1 day, 1 week). With Keep
-    everything the line warns of its growth: "With Keep everything: disk use grows without bound, about 12 GB more
+    rollups), and Compare's reach when the per-second data is kept less than 30 days (1 day, 1 week). With
+    Everything forever the line warns of its growth: "With Everything forever: disk use grows without bound, about 12 GB more
     each year" ("by a year of per-second data each year" while no day is measured).
-  - A shorter choice (a lower code) opens a framed question under the list (node `History and recording
-    confirmation`): "Shorten the history from Keep summaries to 1 week? The first nightly maintenance at least 12
-    hours from now deletes raw samples older than 1 week, ... Until then nothing is deleted, and you can undo the
-    change here.", followed by the warnings in full, with "Shorten to 1 week" and Cancel; Cancel sends nothing. From
-    Keep everything to Keep summaries it deletes "raw samples older than 30 days and 1-minute rollups older than
-    1 year". A longer choice is sent at once.
+  - A shorter choice (a lower code) that deletes nothing stored (DEC-200: no tier it keeps less holds a row older than
+    the cutoff of the latest run it reaches, by the service's `HistorySpan`) is sent at once, without the question and
+    without the pending notice; the line under the list then says what Advice and Compare lack with it.
+  - Any other shorter choice opens a framed question under the list (node `History and recording
+    confirmation`): "Shorten the history from 1 year + summaries forever to 1 week? The first nightly maintenance at least
+    12 hours from now deletes per-second data older than 1 week, ... Until then nothing is deleted, and you can undo
+    the change here.", followed by the warnings in full, with "Shorten to 1 week" and Cancel; Cancel sends nothing.
+    From Everything forever to 1 year + summaries forever it deletes "per-second data older than 1 month and minute summaries
+    older than 1 year". A longer choice is sent at once.
   - While a shortening is in its grace (RS-1), a notice with the attention dot (node `History deletion pending`):
-    "The history is being shortened from Keep summaries to 1 week. Nothing is deleted before <date time>; the
-    nightly maintenance of <date time> deletes raw samples before <date>, ... Undo goes back to Keep summaries.", and
-    "Undo: back to Keep summaries", which sends the previous choice. A deletion whose run is already past reads "The deletion was planned for <date time>
+    "The history is being shortened from 1 year + summaries forever to 1 week. Nothing is deleted before <date time>; the
+    nightly maintenance of <date time> deletes per-second data before <date>, ... Undo goes back to Summaries
+    forever.", and "Undo: back to 1 year + summaries forever", which sends the previous choice. A deletion whose run is already past reads "The deletion was planned for <date time>
     and runs at the next nightly maintenance".
   - Recording: "On" with "Stop recording", which opens a framed question ("Stop recording? The Perfy service stops
     sampling and storing, and the agent stops ... until you turn recording on here again, also after a restart ...")
@@ -989,6 +996,15 @@ Rules per component:
   the optional WAN speed. Apart from the history choice and the recording switch above (reader SIDs only,
   rate-limited; ipc.md §6.2), no pipe request changes configuration; changes are admin edits of `config.toml`
   followed by `PARAMCHANGE` (ADV-03).
+- Installation (211c, DEC-194; `settings::CHANGE_COMPONENTS`): one line ("Opens Perfy's setup with administrator
+  approval: ...") and a **Change components** button that starts `%SystemRoot%\System32\msiexec.exe /i
+  {ProductCode}` with the "runas" verb (`perfy_win::helper::start_elevated`, ShellExecuteExW on a worker thread, so
+  the window keeps drawing while Windows asks); the ProductCode is read from Windows Installer's registration of
+  Perfy's UpgradeCode (`perfy_win::installed`, read-only). The note under it says "Windows asks for administrator
+  approval; ...", then "Perfy's setup is open in its own window.", or why nothing opened (approval declined, Perfy
+  not installed by its setup). A click while an approval is awaited asks nothing more. It is the way a standard
+  account changes components, since the setup refuses that account's changes (install.md §6). Tests:
+  `ui_settings_components` (both themes; the local actions injected, no program started).
 - About: version and build id, third-party notices and font licences (OFL-1.1, Ubuntu-font-1.0; BSL-1.0 for
   `clipboard-win` and `error-code`), allow-listed links. The embedded Inter font and Lucide icons (DEC-174) are named
   with their copyright lines, and a "Font licences" button opens their licence texts, compiled into the window from
@@ -1010,7 +1026,7 @@ Status: format and build side done (xtask, N1 track x); the window side (About b
   milestone instead of one per release; such an entry is headed with the last version of its group and its one-line
   summary names the range ("Summary of the releases 0.1.86 to 0.1.113.").
 - Layout: `# Changelog`, free intro lines, then `## Unreleased` (at most one, first) or `## <x.y.z> - <yyyy-mm-dd>`
-  (the build date in UTC, which is the day of the version's hour count since 2026-10-01 for time-derived versions).
+  (the build date in UTC).
   Under a heading: an optional one-line summary, then 1 to 10 bullets (`Unreleased`: 1 to 12) written `- text`, a
   continuation line indented by two spaces, at most 300 characters per bullet. Versions fall and dates do not rise
   down the file.

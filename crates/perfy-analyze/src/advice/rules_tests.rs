@@ -165,7 +165,7 @@ fn d1_without_facts_has_insufficient_evidence_but_states_the_bios_age() {
     assert!(
         item.evidence
             .iter()
-            .any(|e| e.value == "656 days on 2026-10-04")
+            .any(|e| e.value == "597 days on 2026-10-04")
     );
 }
 
@@ -557,6 +557,46 @@ fn d2_never_guesses_an_unknown_part() {
     );
     assert_eq!(item.state, State::InsufficientEvidence);
     assert!(item.missing.iter().any(|m| m.contains("decoder tables")));
+}
+
+/// 221d: a laptop's mixed Lexar and Samsung DDR4 modules decode as JEDEC parts (3200 and 2666 MT/s), so D2 reads the
+/// configured 2400 MT/s as the platform's speed and advises no profile; it reported the part numbers as unknown.
+#[test]
+fn d2_decodes_jedec_laptop_modules_and_advises_no_profile() {
+    let s = snap(&[
+        ("cpu.name", "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz"),
+        ("cpu.vendor", "GenuineIntel"),
+        ("memory.0.part_number", "LD4AS008G-3200ST"),
+        ("memory.0.size", "8 GiB"),
+        ("memory.0.configured_speed", "2400 MT/s"),
+        ("memory.1.part_number", "M471A2K43CB1-CTD"),
+        ("memory.1.size", "16 GiB"),
+        ("memory.1.configured_speed", "2400 MT/s"),
+    ]);
+    let item = d2(
+        Inv(Some(&s)),
+        &PlatformFacts::builtin(),
+        today(),
+        &Telemetry::default(),
+    );
+    assert_eq!(item.state, State::Ok, "{:?}", item.missing);
+    assert!(item.missing.is_empty(), "{:?}", item.missing);
+    assert_eq!(
+        item.summary,
+        "Memory runs at 2400 MT/s, below its JEDEC rating of 2666 MT/s; no overclocking profile exists, so the \
+         platform sets this speed."
+    );
+    for want in [
+        "Lexar DDR4-3200 CL22, 8 GB module (JEDEC)",
+        "Samsung DDR4-2666 CL19, 16 GB module (JEDEC)",
+    ] {
+        assert!(
+            item.evidence.iter().any(|e| e.value == want),
+            "{want}: {:?}",
+            item.evidence
+        );
+    }
+    assert!(item.actions.is_empty(), "{:?}", item.actions);
 }
 
 #[test]
@@ -1290,15 +1330,38 @@ fn d6_uses_only_valid_smr_facts() {
     let mut facts = PlatformFacts::none();
     facts.smr.push(Fact::new(
         SmrDrive {
-            model: "WD80EAAZ".to_owned(),
+            model: "WDC WD60EZAZ".to_owned(),
             rated_tb_per_year: None,
         },
         today().add_days(-200),
-        "Western Digital manual",
+        "Western Digital SMR disclosure (2020)",
         None,
     ));
     let item = d6(&hdd(0, 0), &facts, today());
     assert_eq!(item.state, State::Ok);
+}
+
+#[test]
+fn d6_cites_the_rated_workload_of_an_smr_fact() {
+    let mut facts = PlatformFacts::none();
+    facts.smr.push(Fact::new(
+        SmrDrive {
+            model: "WDC WD60EZAZ".to_owned(),
+            rated_tb_per_year: Some(55),
+        },
+        today(),
+        "fixture manual",
+        None,
+    ));
+    let item = d6(&hdd(746, 746), &facts, today());
+    assert!(item.summary.contains("SMR"), "{}", item.summary);
+    assert!(
+        item.evidence.iter().any(|e| e
+            .value
+            .starts_with("rated workload < 55 TB/year (fixture manual, as of ")),
+        "{:?}",
+        item.evidence
+    );
 }
 
 // --- D7 ---
@@ -1778,5 +1841,23 @@ fn d2_on_am4_names_xmp_or_docp_and_never_expo() {
     assert!(
         item.state == State::Advised && texts.contains("DOCP") && !texts.contains("EXPO"),
         "{item:?}"
+    );
+}
+
+/// #88 (DEC-184): a period without recording widens D4's window but adds no second of data; the verdict and its
+/// steps stay the same.
+#[test]
+fn d4_gives_the_same_verdict_when_a_stopped_period_widens_its_window() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let in_a_row = d4(Inv(Some(&s)), &memory(81_940_000_000, 3_600, 0));
+    let stopped = memory_with(|m| m.from = Timestamp::from_secs(NOW - 30 * 86_400));
+    let around_a_stop = d4(Inv(Some(&s)), &stopped);
+    assert_eq!(
+        (in_a_row.state, in_a_row.confidence, &in_a_row.actions),
+        (
+            around_a_stop.state,
+            around_a_stop.confidence,
+            &around_a_stop.actions
+        )
     );
 }

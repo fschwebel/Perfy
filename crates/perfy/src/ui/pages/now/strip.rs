@@ -17,9 +17,9 @@ use perfy_model::time::Timestamp;
 use perfy_model::units::Unit;
 use std::collections::BTreeMap;
 
-/// Content width below which the tiles take two rows (four, then three). Seven tiles need about 1 000 points to be
-/// as wide as six did at 900.
-pub const TWO_ROWS_BELOW: f32 = 1000.0;
+/// Content width below which the tiles take two rows (four, then three; DEC-177 (2): fewer, larger tiles, so that
+/// the number at the title size and the lines keep their room).
+pub const TWO_ROWS_BELOW: f32 = 1400.0;
 
 /// Tiles in a row of the strip below [`TWO_ROWS_BELOW`]; the last row has fewer, in columns of the same width.
 const TILES_PER_NARROW_ROW: usize = 4;
@@ -215,35 +215,59 @@ fn cpu(model: &Model, profile: &FormatProfile) -> Tile {
     let package = cpu_level(model, "cpu.busy", |e| {
         matches!(e, CpuEntity::Package { .. })
     })
-    .map(|(_, s)| s)
-    .next();
+    .min_by_key(|(e, _)| match e {
+        CpuEntity::Package { package } => *package,
+        _ => 0,
+    })
+    .map(|(_, s)| s);
+    // DEC-190: on several processors the headline is the whole machine's load.
+    let series = super::cpu_card::CpuSeries::of(model);
+    let machine = series.several().then(|| series.machine_load());
     let mut secondary = Vec::new();
-    let mut ccds: Vec<(u16, String)> =
+    let mut ccds: Vec<((u16, u16), String)> =
         cpu_level(model, "cpu.busy", |e| matches!(e, CpuEntity::Ccd { .. }))
             .filter_map(|(e, s)| match e {
-                CpuEntity::Ccd { ccd, .. } => model
+                CpuEntity::Ccd { package, ccd } => model
                     .last_value(s.id)
-                    .map(|v| (ccd, profile.quantity(s.desc.unit, s.metric(), v))),
+                    .map(|v| ((package, ccd), profile.quantity(s.desc.unit, s.metric(), v))),
                 _ => None,
             })
             .collect();
     ccds.sort_by_key(|(c, _)| *c);
-    // One group of all cores is no level to list: the tile's headline is its load.
-    let facts = model.cpu_facts();
-    let all_cores = matches!(ccds.as_slice(), [(c, _)] if facts.kind(0, *c) == GroupKind::Cores);
-    if !ccds.is_empty() && !all_cores {
-        let vcache = model.vcache_ccd();
+    let topology = &series.topology;
+    // One group of all cores (on each processor) is no level to list: the tile's headline is its load, and on
+    // several processors the processors' loads follow it.
+    let mut per_package: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+    for ((p, c), _) in &ccds {
+        per_package.entry(*p).or_default().push(*c);
+    }
+    let all_cores = per_package.iter().all(
+        |(p, groups)| matches!(groups.as_slice(), [c] if topology.kind(*p, *c) == GroupKind::Cores),
+    );
+    if let Some(m) = machine.as_ref().filter(|_| all_cores || ccds.is_empty()) {
+        let text: Vec<String> = m
+            .packages
+            .iter()
+            .map(|p| {
+                let load = p.load.map_or_else(
+                    || DASH.to_owned(),
+                    |v| profile.quantity(Unit::Ratio, "cpu.busy", v),
+                );
+                format!("{} {load}", crate::ui::cpu_view::processor_label(p.package))
+                    .replace(' ', "\u{a0}")
+            })
+            .collect();
+        secondary.push(Secondary::new("Processor load", text.join(", ")).lines(2));
+    } else if !ccds.is_empty() && !all_cores {
         let text: Vec<String> = ccds
             .iter()
             // No break inside a group's own text ("CCD 0 (V-Cache) 35.0 %"): a wrapped line breaks after the comma.
-            .map(|(c, v)| {
-                format!("{} {v}", facts.group_label(0, *c, vcache)).replace(' ', "\u{a0}")
-            })
+            .map(|((p, c), v)| format!("{} {v}", topology.label(*p, *c)).replace(' ', "\u{a0}"))
             .collect();
         // "CCD load" where the groups are CCDs, else "Group load" (P-cores, E-cores 1, ...).
         let has_ccd = ccds
             .iter()
-            .any(|(c, _)| facts.kind(0, *c) == GroupKind::Ccd);
+            .any(|((p, c), _)| topology.kind(*p, *c) == GroupKind::Ccd);
         let name = if has_ccd { "CCD load" } else { "Group load" };
         // LC-09: two rows reserved, the load of each group does not fit one row in a tile.
         secondary.push(Secondary::new(name, text.join(", ")).lines(2));
@@ -272,14 +296,52 @@ fn cpu(model: &Model, profile: &FormatProfile) -> Tile {
             format!("Tctl {}", profile.quantity(s.desc.unit, s.metric(), v)),
         ));
     }
+    let (value, points) = match &machine {
+        Some(m) => (
+            m.load.map_or_else(
+                || DASH.to_owned(),
+                |v| profile.quantity(Unit::Ratio, "cpu.busy", v),
+            ),
+            machine_ring(model, m),
+        ),
+        None => (
+            value_text(model, profile, package),
+            package.map(|s| ring(model, s.id)).unwrap_or_default(),
+        ),
+    };
     let t = Tile {
         title: "CPU".to_owned(),
-        value: value_text(model, profile, package),
+        value,
         secondary,
         ..Tile::default()
     };
-    let points = package.map(|s| ring(model, s.id)).unwrap_or_default();
     with_sparkline(t, (model, profile), Unit::Ratio, "cpu.busy", points, None)
+}
+
+/// The whole machine's load over the 15-minute ring (DEC-190): per tick, the mean of each processor's series,
+/// weighted by its logical processors as the headline is (equal weights when one has none).
+fn machine_ring(model: &Model, m: &super::cpu_card::MachineLoad) -> Vec<(i64, f64)> {
+    let equal = m.packages.iter().any(|p| p.lps == 0);
+    let mut by_tick: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+    for p in &m.packages {
+        let mut own: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+        for id in &p.ids {
+            for (t, v) in ring(model, *id).into_iter().filter(|(_, v)| v.is_finite()) {
+                let e = own.entry(t).or_default();
+                *e = (e.0 + v, e.1 + 1.0);
+            }
+        }
+        let weight = if equal { 1.0 } else { p.lps as f64 };
+        for (t, (sum, n)) in own {
+            let e = by_tick.entry(t).or_default();
+            *e = (e.0 + weight * sum / n, e.1 + weight);
+        }
+    }
+    by_tick
+        .into_iter()
+        .filter(|(_, (_, w))| *w > 0.0)
+        .map(|(t, (sum, w))| (t, sum / w))
+        .collect()
 }
 
 /// `1002:7550` from a GPU entity key (`gpu/PCI\VEN_1002&DEV_7550&...`), the form of the inventory's
@@ -703,10 +765,84 @@ fn total(model: &Model, metric: &str) -> Option<(f64, Vec<SeriesId>)> {
     Some((sum, series.iter().map(|s| s.id).collect()))
 }
 
-/// The drive the Storage tile follows (TILE-CHART, TILE-DRIVE): [`Model::followed_disk`], with its active time now.
+/// The drive the Storage tile follows (TILE-CHART, TILE-DRIVE): [`Model::followed_disk`], its active-time series and
+/// its active time now.
 pub fn followed_drive(model: &Model) -> Option<(&SeriesInfo, f64)> {
     let info = model.series.get(&model.followed_disk()?)?;
     model.last_value(info.id).map(|v| (info, v))
+}
+
+/// What the Storage tile shows for its drive (DEC-182).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageValue {
+    /// Its active time: a hard disk serves one request at a time, so 100 % active is saturation. Also a drive of
+    /// unknown class (no inventory yet, an unknown or garbage class code), as before the decision.
+    ActiveTime,
+    /// Its read plus write rate, with its latency: an NVMe or SATA SSD, active while one request is outstanding,
+    /// reads 100 % active far below what it can do.
+    Throughput,
+}
+
+impl StorageValue {
+    /// The value for a drive of inventory class `class` (`disk.N.class`; `None` without one).
+    pub fn of_class(class: Option<&str>) -> StorageValue {
+        if class.is_some_and(crate::ui::device_names::is_solid_state) {
+            StorageValue::Throughput
+        } else {
+            StorageValue::ActiveTime
+        }
+    }
+
+    /// The words that name the value on the line under it ("Active time · <drive>").
+    pub fn name(self) -> &'static str {
+        match self {
+            StorageValue::ActiveTime => "Active time",
+            StorageValue::Throughput => "Read and write",
+        }
+    }
+}
+
+/// The metric whose format a drive's rate takes (MB/s).
+const DRIVE_RATE_METRIC: &str = "disk.read.bytes";
+
+/// A drive's rate now (DEC-182): the sum of its read and write rates that are finite and not negative (absurd values
+/// are left out); `None` without one, or when the sum is not finite.
+pub fn drive_rate(rates: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
+    let valid: Vec<f64> = rates
+        .into_iter()
+        .flatten()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .collect();
+    let sum: f64 = valid.iter().sum();
+    (!valid.is_empty() && sum.is_finite()).then_some(sum)
+}
+
+/// A drive's latency per transfer (DEC-182): the read and write latencies weighted by their operations per second,
+/// as PDH's `Avg. Disk sec/Transfer`; each pair is (latency in s, operations per second). A direction without
+/// operations, or with an absurd value (not finite, negative), is left out; `None` without any transfer.
+pub fn transfer_latency(pairs: &[(Option<f64>, Option<f64>)]) -> Option<f64> {
+    let (time, ops) = pairs
+        .iter()
+        .filter_map(|(latency, ops)| {
+            let (l, o) = ((*latency)?, (*ops)?);
+            (l.is_finite() && l >= 0.0 && o.is_finite() && o > 0.0).then_some((l * o, o))
+        })
+        .fold((0.0, 0.0), |(t, n), (lt, o)| (t + lt, n + o));
+    (ops > 0.0)
+        .then(|| time / ops)
+        .filter(|v: &f64| v.is_finite())
+}
+
+/// The latest value of `metric` on the entity `entity`.
+fn entity_value(
+    model: &Model,
+    metric: &str,
+    entity: &perfy_model::identity::EntityKey,
+) -> Option<f64> {
+    model
+        .series_of(metric)
+        .find(|s| s.desc.key.entity == *entity)
+        .and_then(|s| model.last_value(s.id))
 }
 
 fn storage(model: &Model, profile: &FormatProfile) -> Tile {
@@ -716,21 +852,49 @@ fn storage(model: &Model, profile: &FormatProfile) -> Tile {
         value: DASH.to_owned(),
         ..Tile::default()
     };
-    // LUI-17: the value is the followed drive's active time, named with its drive; the rates are those of all drives.
+    // DEC-182: an SSD's rate, not its active time; `None` for a hard disk or a drive of unknown class.
+    let mut rate_ids = None;
+    // LUI-17: the value is the followed drive's active time (an SSD's rate, DEC-182), named with its drive; the rates
+    // of the last line are those of all drives.
     if let Some((s, v)) = busiest {
-        t.value = profile.quantity(s.desc.unit, s.metric(), v);
-        let heading = super::cards::entity_heading(
-            model,
-            Domain::Disk,
-            &s.entity_label,
-            s.desc.key.entity.as_str(),
-        );
+        let entity = &s.desc.key.entity;
+        let shown = StorageValue::of_class(model.disk_class(entity.as_str()).as_deref());
+        let heading =
+            super::cards::entity_heading(model, Domain::Disk, &s.entity_label, entity.as_str());
         let drive = match heading.tag {
             Some(tag) => format!("{} ({tag})", heading.title),
             None => heading.title,
         };
+        match shown {
+            StorageValue::ActiveTime => t.value = profile.quantity(s.desc.unit, s.metric(), v),
+            StorageValue::Throughput => {
+                let ids = model.disk_rate_series(entity);
+                if let Some(rate) = drive_rate(ids.iter().map(|id| model.last_value(*id))) {
+                    t.value = profile.quantity(Unit::BytePerSecond, DRIVE_RATE_METRIC, rate);
+                }
+                rate_ids = Some(ids);
+            }
+        }
         t.secondary
-            .push(Secondary::new("Drive", format!("Active time \u{b7} {drive}")).lines(2));
+            .push(Secondary::new("Drive", format!("{} \u{b7} {drive}", shown.name())).lines(2));
+        if shown == StorageValue::Throughput {
+            let pair = |latency: &str, ops: &str| {
+                (
+                    entity_value(model, latency, entity),
+                    entity_value(model, ops, entity),
+                )
+            };
+            let latency = transfer_latency(&[
+                pair("disk.read.latency", "disk.read.ops"),
+                pair("disk.write.latency", "disk.write.ops"),
+            ])
+            .map_or_else(
+                || DASH.to_owned(),
+                |l| profile.quantity(Unit::Second, "disk.read.latency", l),
+            );
+            t.secondary
+                .push(Secondary::new("Latency", format!("Latency {latency}")));
+        }
     }
     let rates: Vec<String> = [("disk.read.bytes", "read"), ("disk.write.bytes", "write")]
         .into_iter()
@@ -746,6 +910,18 @@ fn storage(model: &Model, profile: &FormatProfile) -> Tile {
     if !rates.is_empty() {
         t.secondary.push(
             Secondary::new("All drives", format!("All drives: {}", rates.join(", "))).lines(2),
+        );
+    }
+    // The chart is that of the value: the SSD's rate (no limit, as Network), else the active time.
+    if let Some(ids) = rate_ids {
+        let points = summed_ring(model, &ids);
+        return with_sparkline(
+            t,
+            (model, profile),
+            Unit::BytePerSecond,
+            DRIVE_RATE_METRIC,
+            points,
+            None,
         );
     }
     let points = busiest.map(|(s, _)| ring(model, s.id)).unwrap_or_default();
@@ -860,6 +1036,88 @@ mod tests {
         assert_eq!(
             used_of_total("\u{2013}", "6\u{a0}GiB"),
             "\u{2013} / 6\u{a0}GiB"
+        );
+    }
+
+    /// DEC-182 (NVME-TILE): an NVMe or SATA SSD shows its rate; a hard disk, an unknown or garbage class and a
+    /// missing class (no inventory yet) keep active time, as before.
+    #[test]
+    fn the_storage_value_follows_the_drive_class() {
+        assert_eq!(
+            StorageValue::of_class(Some("nvme")),
+            StorageValue::Throughput
+        );
+        assert_eq!(
+            StorageValue::of_class(Some("ssd")),
+            StorageValue::Throughput
+        );
+        for class in [
+            Some("hdd"),
+            Some("unknown"),
+            Some(""),
+            Some("NVME"),
+            Some("nvme2"),
+            Some("\u{fffd}"),
+            None,
+        ] {
+            assert_eq!(
+                StorageValue::of_class(class),
+                StorageValue::ActiveTime,
+                "{class:?}"
+            );
+        }
+        assert_eq!(StorageValue::ActiveTime.name(), "Active time");
+        assert_eq!(StorageValue::Throughput.name(), "Read and write");
+    }
+
+    /// DEC-182: a drive's rate is its read plus write rate; absurd values (NaN, infinities, negatives) are left
+    /// out, and a sum beyond a float is no value.
+    #[test]
+    fn a_drive_rate_sums_its_valid_read_and_write_rates() {
+        assert_eq!(drive_rate([Some(2.0e6), Some(1.0e6)]), Some(3.0e6));
+        assert_eq!(drive_rate([None, Some(1.0e6)]), Some(1.0e6));
+        assert_eq!(drive_rate([Some(0.0), Some(0.0)]), Some(0.0));
+        assert_eq!(drive_rate([None, None]), None);
+        assert_eq!(drive_rate([]), None);
+        assert_eq!(drive_rate([Some(f64::NAN), Some(1.0e6)]), Some(1.0e6));
+        assert_eq!(drive_rate([Some(f64::INFINITY), Some(1.0e6)]), Some(1.0e6));
+        assert_eq!(drive_rate([Some(-5.0e6), Some(1.0e6)]), Some(1.0e6));
+        assert_eq!(drive_rate([Some(f64::NAN), Some(f64::NEG_INFINITY)]), None);
+        assert_eq!(drive_rate([Some(1e300), Some(1e300)]), Some(2e300));
+        assert_eq!(drive_rate([Some(f64::MAX), Some(f64::MAX)]), None);
+    }
+
+    /// DEC-182: the latency per transfer weighs the read and write latencies by their operations (PDH's
+    /// `Avg. Disk sec/Transfer`); a direction without operations or with an absurd value is left out.
+    #[test]
+    fn the_transfer_latency_weighs_reads_and_writes_by_their_operations() {
+        // 1 000 reads at 0.2 ms and 500 writes at 1 ms: 0.7 ms of 1 500 operations.
+        let near = |l: Option<f64>, want: f64| l.is_some_and(|l| (l - want).abs() < 1e-12);
+        let l = transfer_latency(&[(Some(0.0002), Some(1000.0)), (Some(0.001), Some(500.0))]);
+        assert!(near(l, 0.0007 / 1.5), "{l:?}");
+        // No reads: the read latency is undefined (PDH gives none), the write latency alone.
+        let l = transfer_latency(&[(None, Some(0.0)), (Some(0.0017), Some(40.0))]);
+        assert!(near(l, 0.0017), "{l:?}");
+        let l = transfer_latency(&[(Some(0.005), Some(0.0)), (Some(0.0017), Some(40.0))]);
+        assert!(near(l, 0.0017), "{l:?}");
+        // No transfer at all, or no operations series.
+        assert_eq!(
+            transfer_latency(&[(None, Some(0.0)), (None, Some(0.0))]),
+            None
+        );
+        assert_eq!(transfer_latency(&[(Some(0.001), None)]), None);
+        assert_eq!(transfer_latency(&[]), None);
+        // Absurd values.
+        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+            let l = transfer_latency(&[(Some(bad), Some(10.0)), (Some(0.001), Some(10.0))]);
+            assert!(near(l, 0.001), "latency {bad}: {l:?}");
+            let l = transfer_latency(&[(Some(0.002), Some(bad)), (Some(0.001), Some(10.0))]);
+            assert!(near(l, 0.001), "operations {bad}: {l:?}");
+        }
+        assert_eq!(
+            transfer_latency(&[(Some(f64::MAX), Some(f64::MAX))]),
+            None,
+            "a product beyond a float"
         );
     }
 

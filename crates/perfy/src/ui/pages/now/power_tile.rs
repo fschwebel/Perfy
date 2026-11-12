@@ -1,8 +1,9 @@
 //! The "Power (estimated)" tile of Now's summary strip (DEC-144, sensors.md §17), after Network: the estimated wall
 //! power of the whole PC from the CPU and graphics card power, the rest-of-PC allowance and the power supply's
 //! efficiency, as the headline (the mean of the last 5 s, DEC-145; this second's estimate in the hover text); the DC split (CPU, graphics card, rest of the PC), today's energy (and its
-//! cost with a price set) and the 15-minute sparkline of the estimate below it. Not set in Settings, the headline
-//! says "Not set" and a line points to Settings, Power supply; a missing input is named, never guessed. The
+//! cost with a price set) and the 15-minute sparkline of the estimate below it. Not set in Settings, the estimate
+//! assumes a supply (DEC-199: 750 W 80 PLUS Gold, or a laptop's adapter), a line names it and another points to
+//! Settings, Power supply; a missing input is named, never guessed. The
 //! efficiency used is in the hover text. Today's energy is derived from the stored inputs' column means
 //! (`QuerySeriesMeans`, asked by [`ask_today`] only while a power supply is set).
 
@@ -21,11 +22,10 @@ use perfy_model::units::Unit;
 /// The tile's title.
 pub const TITLE: &str = "Power (estimated)";
 
-/// The headline while no power supply is set.
-pub const NOT_SET: &str = "Not set";
-
-/// The line under it.
-pub const NOT_SET_HINT: &str = "Choose your power supply in Settings, Power supply.";
+/// The hint line while no power supply is set (item 220): the estimate assumes one, the tile shows its headline with
+/// this line only (the split and the assumed supply in the hover text), as short as before, and its click opens
+/// Settings, Power supply.
+pub const NOT_SET_HINT: &str = "Choose your power supply in Settings";
 
 /// The headline while an input is missing; the line under it names it.
 pub const NO_ESTIMATE: &str = "No estimate";
@@ -86,7 +86,7 @@ pub fn efficiency_text(
 ) -> String {
     let rated = psu.rated_w();
     let load = if rated > 0.0 { e.dc_w / rated } else { 0.0 };
-    let name = psu.certification.label();
+    let name = psu.label();
     let mut text = format!(
         "Efficiency {} at {} of {} ({name})",
         with_unit(&p.number(e.efficiency.value * 100.0, 1), "%"),
@@ -108,18 +108,31 @@ pub fn efficiency_text(
     text
 }
 
-/// The reason of a missing input as a sentence: "The board power of AMD Radeon RX 9070 has no value".
-fn reason_sentence(m: perfy_model::power::Missing, s: &Sources) -> String {
-    let reason = power::missing_reason(m, s);
-    let mut chars = reason.chars();
+/// The name of the tile's line naming a processor left out of the estimate (#185).
+pub const LEFT_OUT: &str = "Left out";
+
+/// "The CPU power of processor 2 has no value; the estimate leaves it out" (#185).
+fn left_out_sentence(reason: &str) -> String {
+    capitalised(&format!("{reason}; the estimate leaves it out"))
+}
+
+/// `text` with its first letter in upper case.
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
     chars.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(chars).collect()
     })
 }
 
+/// The reason of a missing input as a sentence: "The board power of AMD Radeon RX 9070 has no value".
+fn reason_sentence(m: perfy_model::power::Missing, s: &Sources) -> String {
+    capitalised(&power::missing_reason(m, s))
+}
+
 /// Asks the store for the inputs of the local day so far, while a power supply is set and the collector is
 /// connected; again only when the day's columns or the inputs change (every 120 s at most).
 pub(super) fn ask_today(app: &mut App) {
+    // Item 220: an assumed supply shows no energy today (the tile keeps the short form until one is chosen).
     if app.power_setting().psu.psu().is_none() || !app.model.is_connected() {
         return;
     }
@@ -182,13 +195,18 @@ pub fn tile(model: &Model, profile: &FormatProfile, setting: &PowerSetting, toda
         stale: !model.is_connected(),
         ..Tile::default()
     };
-    let Some(psu) = setting.psu.psu() else {
-        t.value = NOT_SET.to_owned();
-        t.secondary.push(Secondary::sentence("Hint", NOT_SET_HINT));
-        t.open = Some(OPEN_SETTINGS.to_owned());
-        return t;
-    };
-    t.open = Some(OPEN_HISTORY.to_owned());
+    // Item 220: without a power supply chosen in Settings the estimate assumes one, says so, and the tile opens
+    // Settings, Power supply (its hint line says where to choose it).
+    let supply = power::supply(&setting.psu, model);
+    let psu = supply.psu;
+    t.open = Some(
+        if supply.assumed {
+            OPEN_SETTINGS
+        } else {
+            OPEN_HISTORY
+        }
+        .to_owned(),
+    );
     let s = power::sources(model);
     let estimates = power::ring_estimates(model, &psu, &s);
     let ring: Vec<(i64, f64)> = estimates.iter().map(|(t, e)| (*t, e.wall_w)).collect();
@@ -261,6 +279,13 @@ pub fn tile(model: &Model, profile: &FormatProfile, setting: &PowerSetting, toda
                     "Power supply loss",
                     format!("PSU loss {}", w(loss_w)),
                 ));
+                // #185: a processor without a CPU power value is left out of the estimate, and named.
+                let left_out = power::left_out_reason(&power::live_cpu(model, &s).1)
+                    .map(|reason| left_out_sentence(&reason));
+                if let Some(text) = &left_out {
+                    t.secondary
+                        .push(Secondary::sentence(LEFT_OUT, text.clone()));
+                }
                 t.secondary.push(
                     Secondary::new(
                         "Energy today",
@@ -281,6 +306,9 @@ pub fn tile(model: &Model, profile: &FormatProfile, setting: &PowerSetting, toda
                         (power::ring_bound(&estimates), model.ring_start())
                     )
                 ));
+                if let (Some(hover), Some(text)) = (t.hover.as_mut(), left_out) {
+                    hover.push_str(&format!("\n{text}."));
+                }
             }
             Err(m) => {
                 t.value = NO_ESTIMATE.to_owned();
@@ -288,6 +316,30 @@ pub fn tile(model: &Model, profile: &FormatProfile, setting: &PowerSetting, toda
                     .push(Secondary::sentence("Reason", reason_sentence(m, &s)));
             }
         }
+    }
+    if supply.assumed {
+        // Item 220: the headline and the hint only, so that the tile is as short as before an estimate was shown
+        // without a supply; the split, why there is no estimate or a processor left out, and the assumed supply go
+        // to the hover text.
+        let notes: Vec<String> = t
+            .secondary
+            .iter()
+            .filter(|l| l.name == "Reason" || l.name == LEFT_OUT)
+            .map(|l| l.text.clone())
+            .collect();
+        t.secondary = vec![Secondary::new("Hint", NOT_SET_HINT)];
+        if !notes.is_empty() {
+            let more = notes.join("\n");
+            t.hover = Some(match t.hover.take() {
+                Some(h) => format!("{h}\n{more}"),
+                None => more,
+            });
+        }
+        let assumed = power::assumed_text(profile, &psu);
+        t.hover = Some(match t.hover.take() {
+            Some(h) => format!("{assumed}.\n{h}"),
+            None => format!("{assumed}."),
+        });
     }
     with_sparkline(t, (model, profile), Unit::Watt, "power.wall", ring, None)
 }

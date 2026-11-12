@@ -1,7 +1,8 @@
 //! Settings / About (docs/design/ui.md §3.9, UIR-35): colour mode, number style and text size (UIR-36; per user,
 //! stored in `%APPDATA%\Perfy\ui.toml`, with one note per cause when they are not saved), the time zone by its
 //! display name with its UTC offset and the display units, one row per quantity (fixed by conventions §7.1), the
-//! connection, and About: both versions and protocols, the data folder, the retention, the database size, the
+//! service's history and recording ([`super::recording`], #87, #88), the connection, and About: both versions and
+//! protocols, the data folder, the retention, the database size, the
 //! copyright and licence notices with the licence text (DEC-155) and the changelog. Debug builds add a developer
 //! setting to connect to a console-host pipe (`perfy-dev-*` / `perfy-test-*`); release builds always use the
 //! installed service's pipe.
@@ -25,6 +26,12 @@ pub const THEME_CHOICES: [(ThemePreference, &str); 3] = [
     (ThemePreference::Dark, "Dark"),
     (ThemePreference::Light, "Light"),
 ];
+
+/// The caption of the accent colour row (DEC-175).
+pub const ACCENT_ROW: &str = "Accent colour:";
+/// Its hover text.
+pub const ACCENT_HOVER: &str = "Windows: the accent colour of Windows Settings, Personalization, Colors, \
+     made lighter or darker where needed so that it stays readable. Perfy: Perfy's own cyan.";
 
 /// The hover text of the Text size row: the keys that change it.
 pub const TEXT_SIZE_KEYS: &str = "Ctrl+Plus: larger, Ctrl+Minus: smaller, Ctrl+0: 100\u{a0}%. Saved per user; scales the whole window.";
@@ -54,6 +61,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     ui.heading("Settings");
     let mut prefs: Prefs = app.prefs();
     let mut size = app.text_size();
+    let mut accent = app.accent_source();
     widgets::card(ui, "Appearance", |ui| {
         ui.horizontal(|ui| {
             ui.label("Colour mode:");
@@ -75,6 +83,17 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 size = *picked;
             }
             let _ = row.response.on_hover_text(TEXT_SIZE_KEYS);
+        });
+        // DEC-175: the accent colour of Windows Settings, or Perfy's own.
+        ui.horizontal_wrapped(|ui| {
+            use crate::ui::accent::Source;
+            let labels: Vec<&str> = Source::ALL.iter().map(|s| s.label()).collect();
+            let current = Source::ALL.iter().position(|s| *s == accent);
+            let row = option_row(ui, ACCENT_ROW, &labels, current);
+            if let Some(picked) = row.picked.and_then(|i| Source::ALL.get(i)) {
+                accent = *picked;
+            }
+            let _ = row.response.on_hover_text(ACCENT_HOVER);
         });
         if let Some(note) = &app.prefs_note {
             widgets::named_value(ui, "Preferences note", note, false);
@@ -103,6 +122,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     });
     app.set_prefs(prefs);
     app.set_text_size(size);
+    app.set_accent_source(accent);
     if ui.ctx().options(|o| o.theme_preference) != prefs.theme {
         ui.ctx().set_theme(prefs.theme);
     }
@@ -125,6 +145,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         }
     });
     ui.add_space(8.0);
+    super::recording::card(ui, app);
+    ui.add_space(8.0);
     connection(ui, app);
     ui.add_space(8.0);
     widgets::card(ui, "Diagnostics", |ui| {
@@ -136,7 +158,33 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         );
     });
     ui.add_space(8.0);
+    widgets::card(ui, "Installation", |ui| installation(ui, app));
+    ui.add_space(8.0);
     widgets::card(ui, "About", |ui| about(ui, app));
+}
+
+/// Settings' button that opens Perfy's setup elevated (211c, DEC-194), and the line under it.
+pub const CHANGE_COMPONENTS: &str = "Change components";
+pub const CHANGE_COMPONENTS_NOTE: &str = "Change components note";
+/// What the button does, in one line.
+pub const CHANGE_COMPONENTS_LINE: &str = "Opens Perfy's setup with administrator approval: add or remove the \
+                                          hardware sensors service and Frame timing, repair or remove Perfy.";
+
+/// The installation: Change components opens Perfy's setup elevated (a standard user's setup cannot change the
+/// components; its maintenance page points here).
+fn installation(ui: &mut egui::Ui, app: &mut App) {
+    if app.settle_change_components() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    ui.label(CHANGE_COMPONENTS_LINE);
+    if ui.button(CHANGE_COMPONENTS).clicked() {
+        app.change_components();
+    }
+    if let Some(note) = app.components_note() {
+        let note = note.to_owned();
+        let _ = widgets::named_value(ui, CHANGE_COMPONENTS_NOTE, &note, false);
+    }
 }
 
 /// The title of the power supply card (DEC-144).
@@ -286,8 +334,8 @@ const ZONE_NAMES: [(&str, &str); 11] = [
         "Amsterdam, Berlin, Bern, Rome, Stockholm, Vienna",
     ),
     (
-        "W. Europe Standard Time",
-        "Amsterdam, Berlin, Bern, Rome, Stockholm, Vienna",
+        "Romance Standard Time",
+        "Brussels, Copenhagen, Madrid, Paris",
     ),
     (
         "Central Europe Standard Time",
@@ -306,7 +354,8 @@ const ZONE_NAMES: [(&str, &str); 11] = [
     ("Russian Standard Time", "Moscow, St. Petersburg"),
 ];
 
-/// The display name of the Windows time zone `zone` ("Amsterdam, Berlin, Bern, Rome, Stockholm, Vienna"), else `zone` itself.
+/// The display name of the Windows time zone `zone` ("Amsterdam, Berlin, Bern, Rome, Stockholm, Vienna"), else
+/// `zone` itself.
 pub fn zone_display_name(zone: &str) -> &str {
     ZONE_NAMES
         .iter()
@@ -330,10 +379,18 @@ pub fn times_line(profile: &FormatProfile, fallback: bool, zone: &str, now: Time
 /// The installed service's data folder (`perfy-collector` `layout::PROGRAMDATA_ROOT` + `data`).
 pub const SERVICE_DATA_DIR: &str = r"C:\ProgramData\Perfy\data";
 
-/// The fixed retention of the store (storage.md §10; `retention_days` is refused by the collector's
-/// configuration).
+/// The retention of a service that does not serve the history settings (storage.md §10; `retention_days` is refused
+/// by the collector's configuration): the default choice of #87, Keep summaries ("All" before DEC-193).
 pub const RETENTION: &str = "Raw samples 30 days, 1-minute rollups 365 days; hourly rollups, label rollups, events, \
      sessions and inventory snapshots are kept";
+
+/// The Retention row: the service's history choice (#87), else [`RETENTION`].
+fn retention(model: &crate::ui::model::Model) -> String {
+    match &model.settings {
+        Some(Ok(s)) if model.is_connected() => super::recording::tiers_text(s.choice),
+        _ => RETENTION.to_owned(),
+    }
+}
 
 /// The data folder line: the service's fixed folder, or why the window does not know it.
 fn data_folder(endpoint: Option<&Endpoint>) -> String {
@@ -385,7 +442,7 @@ fn about(ui: &mut egui::Ui, app: &App) {
         "Data folder",
         &data_folder(app.endpoint.as_ref()),
     );
-    let _ = row(ui, "Retention", "Retention", RETENTION);
+    let _ = row(ui, "Retention", "Retention", &retention(&app.model));
     let size = app
         .model
         .diagnostics
@@ -402,12 +459,64 @@ fn about(ui: &mut egui::Ui, app: &App) {
     let _ = row(ui, "Copyright", "Copyright", crate::ui::licence::COPYRIGHT);
     let _ = widgets::named_value(ui, "Licence notice", crate::ui::licence::NOTICE, false);
     licence(ui);
-    ui.label(
-        "Third-party notices: egui and eframe (MIT or Apache-2.0); bundled fonts under OFL-1.1 and \
-         Ubuntu-font-1.0; clipboard-win and error-code under BSL-1.0.",
-    );
+    ui.label(THIRD_PARTY);
+    font_licences(ui);
     ui.label("Perfy makes no network connection; all data stays on this computer.");
     changelog(ui);
+}
+
+/// The third-party line of About.
+pub const THIRD_PARTY: &str = "Third-party notices: egui and eframe (MIT or Apache-2.0); egui's bundled fonts under \
+     OFL-1.1 and Ubuntu-font-1.0; the Inter font, Copyright 2016 The Inter Project Authors, under OFL-1.1; the \
+     Lucide icons, Copyright 2026 Lucide Icons and Contributors, under ISC, those derived from Feather Copyright \
+     2013-present Cole Bemis under MIT; clipboard-win and error-code under BSL-1.0.";
+
+/// The button that shows the licence texts of the embedded fonts.
+pub const FONT_LICENCES: &str = "Font licences";
+
+/// The Font licences button of About and, once opened, the licence texts of Inter and Lucide compiled into the
+/// window (DEC-174: the OFL and the ISC licence ask that their texts accompany the fonts). One named value per
+/// paragraph, `Font licence paragraph <n>`.
+fn font_licences(ui: &mut egui::Ui) {
+    let key = egui::Id::new("perfy-settings-font-licences-open");
+    let open = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    let button = ui
+        .button(if open {
+            "Hide font licences"
+        } else {
+            FONT_LICENCES
+        })
+        .on_hover_text("The licence texts of the Inter font and the Lucide icons");
+    let open = if button.clicked() { !open } else { open };
+    ui.ctx().data_mut(|d| d.insert_temp(key, open));
+    if !open {
+        return;
+    }
+    for (n, p) in font_licence_paragraphs().iter().enumerate() {
+        ui.add_space(4.0);
+        let name = format!("Font licence paragraph {}", n + 1);
+        let _ = widgets::named_value(ui, &name, p, false);
+    }
+}
+
+/// The paragraphs of the two font licences, Inter's first: blank-line separated blocks with their lines joined.
+pub fn font_licence_paragraphs() -> Vec<String> {
+    [
+        crate::ui::fonts::INTER_LICENCE,
+        crate::ui::fonts::LUCIDE_LICENCE,
+    ]
+    .iter()
+    .flat_map(|text| text.split("\n\n"))
+    .map(|block| {
+        block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+    .filter(|p| !p.is_empty())
+    .collect()
 }
 
 /// The Licence button of About and, once opened, the licence compiled into the window (DEC-155): the full text of

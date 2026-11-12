@@ -59,16 +59,24 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, range: (Timestamp, Timestam
     app.section_record(SECTION, shown.openness > 0.5);
 }
 
+/// The node of the assumed power supply's line (item 220).
+pub const ASSUMED_NAME: &str = "Measurements power supply";
+/// The link to Settings beside it.
+pub const CHOOSE_LINK: &str = "Choose your power supply in Settings";
+
 fn body(ui: &mut egui::Ui, app: &mut App, (from, to): (Timestamp, Timestamp)) {
-    let Some(psu) = app.power_setting().psu.psu() else {
-        widgets::named_value(
-            ui,
-            "Measurements power",
-            "Choose your power supply in Settings to see the estimated power of the whole PC over this range.",
-            false,
-        );
-        return;
-    };
+    // Item 220: without a power supply chosen the estimate assumes one, says so, and links to Settings.
+    let supply = power::supply(&app.power_setting().psu, &app.model);
+    let psu = supply.psu;
+    if supply.assumed {
+        ui.horizontal_wrapped(|ui| {
+            let text = format!("{}.", power::assumed_text(&app.profile, &psu));
+            widgets::named_value(ui, ASSUMED_NAME, &text, false);
+            if ui.link(CHOOSE_LINK).clicked() {
+                app.page = crate::ui::app::Page::Settings;
+            }
+        });
+    }
     let s: Sources = power::sources(&app.model);
     if s.cpu.is_empty() {
         let text = power::missing_text(
@@ -130,6 +138,18 @@ fn draw(
                 "No estimate for {} of it: {}",
                 p.duration(d.missing_us as f64 / 1e6),
                 power::missing_reason(m, s)
+            ),
+            false,
+        );
+    }
+    // #185: time whose estimate left a processor's CPU power out, worded as a missing input.
+    if let Some(reason) = power::left_out_reason(&d.left_out).filter(|_| d.left_out_us > 0) {
+        widgets::named_value(
+            ui,
+            "Measurements power: left out",
+            &format!(
+                "Left out for {} of it: {reason}",
+                p.duration(d.left_out_us as f64 / 1e6)
             ),
             false,
         );

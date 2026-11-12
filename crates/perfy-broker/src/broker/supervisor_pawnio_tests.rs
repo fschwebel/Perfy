@@ -16,10 +16,14 @@ const FAST: Timings = Timings {
     config_retry: Duration::from_millis(300),
     backoff_base: Duration::from_millis(50),
     backoff_max: Duration::from_millis(200),
+    crash_loop_retry: Duration::from_millis(400),
     crash_loop_after: 3,
     stable_run: Duration::from_secs(60),
     settle_interval: Duration::from_millis(50),
     settle_cap: Duration::from_secs(2),
+    // RS-3: an hour, so that only the idle tests idle.
+    idle_after: Duration::from_secs(3600),
+    listener_check: Duration::from_millis(50),
 };
 
 /// A machine of the PawnIO source: configured, pre-flight passes, empty snapshots, events kept.
@@ -82,6 +86,7 @@ fn launch_test(test: &str, mode: &str) -> Launch {
             let me = perfy_win::token::process_user_sid().unwrap();
             format!("O:{me}D:P(A;;FA;;;{me})")
         },
+        fallback_exe: None,
     }
 }
 

@@ -10,10 +10,9 @@
 //! `expand.exe` into a scratch folder and every file compared with the release build) and the reviewed golden
 //! form of every table (`installer/expected/tables.txt`).
 //!
-//! Usage: `perfy-msi-lint <package.msi> --release <dir> --golden <file> --work <dir> --vcruntime-min <a.b.c.d>
-//! --vcruntime-search <a.b.c.d> --icon <perfy.ico> [--pinned <file>=<sha256>]... [--bless]` (the VC runtime
-//! prerequisite pinned in `xtask/src/vcredist.rs`; `--pinned`: a bundled third-party payload file, PresentMon at
-//! M8, whose packed bytes must have this SHA-256 besides equalling the release folder's copy).
+//! Usage: `perfy-msi-lint <package.msi> --release <dir> --golden <file> --work <dir> --icon <perfy.ico>
+//! [--pinned <file>=<sha256>]... [--bless]` (`--pinned`: a bundled third-party payload file, PresentMon at M8, whose
+//! packed bytes must have this SHA-256 besides equalling the release folder's copy).
 //!
 //! A development tool built in the `perfy-broker` package next to the custom-action DLL, whose constants
 //! (`setup/plan.rs`) it shares; it is not shipped.
@@ -22,6 +21,7 @@
 // The panic lints (unwrap_used, expect_used, panic) are denied in [workspace.lints] (DEC-136, LINT-2).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod cond;
 mod golden;
 mod model;
 #[path = "../setup/plan.rs"]
@@ -37,7 +37,6 @@ struct Args {
     release: PathBuf,
     golden: PathBuf,
     work: PathBuf,
-    vc: rules::VcRuntime,
     icon: PathBuf,
     /// Payload files with a pinned SHA-256 (file name, lower-case hex).
     pinned: Vec<(String, String)>,
@@ -49,8 +48,6 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut release = None;
     let mut golden = None;
     let mut work = None;
-    let mut vc_min = None;
-    let mut vc_search = None;
     let mut icon = None;
     let mut pinned = Vec::new();
     let mut bless = false;
@@ -65,8 +62,6 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--release" => release = Some(value("--release")?),
             "--golden" => golden = Some(value("--golden")?),
             "--work" => work = Some(value("--work")?),
-            "--vcruntime-min" => vc_min = Some(value("--vcruntime-min")?),
-            "--vcruntime-search" => vc_search = Some(value("--vcruntime-search")?),
             "--icon" => icon = Some(value("--icon")?),
             "--pinned" => {
                 let v = value("--pinned")?.to_string_lossy().into_owned();
@@ -88,16 +83,6 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         release: release.ok_or("--release is required")?,
         golden: golden.ok_or("--golden is required")?,
         work: work.ok_or("--work is required")?,
-        vc: rules::VcRuntime {
-            min: vc_min
-                .ok_or("--vcruntime-min is required")?
-                .to_string_lossy()
-                .into_owned(),
-            search: vc_search
-                .ok_or("--vcruntime-search is required")?
-                .to_string_lossy()
-                .into_owned(),
-        },
         icon: icon.ok_or("--icon is required")?,
         pinned,
         bless,
@@ -224,7 +209,7 @@ fn run(args: &Args) -> Result<Vec<String>, String> {
     let dll = std::fs::read(args.release.join("perfy_setup.dll"))
         .map_err(|e| format!("perfy_setup.dll: {e}"))?;
     let icon = std::fs::read(&args.icon).map_err(|e| format!("{}: {e}", args.icon.display()))?;
-    let mut problems = rules::check(&package, &sha256_hex(&dll), &sha256_hex(&icon), &args.vc);
+    let mut problems = rules::check(&package, &sha256_hex(&dll), &sha256_hex(&icon));
     let files: Vec<String> = package
         .rows("File")
         .iter()
@@ -305,10 +290,6 @@ mod tests {
             "g",
             "--work",
             "w",
-            "--vcruntime-min",
-            "1.2.3.4",
-            "--vcruntime-search",
-            "1.2.3.4",
             "--icon",
             "i.ico",
         ]

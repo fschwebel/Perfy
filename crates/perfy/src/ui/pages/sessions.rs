@@ -374,9 +374,6 @@ fn ask_energy(app: &mut App) {
     let Some(key) = app.sessions.open else {
         return;
     };
-    if app.power_setting().psu.psu().is_none() {
-        return;
-    }
     let state = &app.sessions;
     if state.energy_pending.is_some_and(|(_, k, _)| k == key)
         || state.energy.as_ref().is_some_and(|(k, _, _)| *k == key)
@@ -405,9 +402,9 @@ pub const ENERGY_COLUMNS: u16 = 1024;
 /// without an estimate and its reason when there is some.
 pub fn energy_line(app: &App, key: SessionKey) -> String {
     const HEAD: &str = "Energy (estimated)";
-    let Some(psu) = app.power_setting().psu.psu() else {
-        return format!("{HEAD}: choose your power supply in Settings to see it");
-    };
+    // Item 220: an assumed power supply while none is chosen; the line says so.
+    let supply = power::supply(&app.power_setting().psu, &app.model);
+    let psu = supply.psu;
     let sources = power::sources(&app.model);
     if sources.cpu.is_empty() {
         let missing = perfy_model::power::Missing::NoValue(perfy_model::power::Input::Cpu);
@@ -440,11 +437,25 @@ pub fn energy_line(app: &App, key: SessionKey) -> String {
             if d.approximate {
                 text.push_str(&format!(", {}", power::APPROXIMATE));
             }
+            if supply.assumed {
+                text.push_str(&format!(
+                    "; {}",
+                    power::assumed_text(p, &psu).to_lowercase()
+                ));
+            }
             if let Some(m) = missing {
                 text.push_str(&format!(
                     "; none for {}: {}",
                     p.duration(d.missing_us as f64 / 1e6),
                     power::missing_reason(m, &sources)
+                ));
+            }
+            // #185: time whose estimate left a processor's CPU power out.
+            if let Some(reason) = power::left_out_reason(&d.left_out).filter(|_| d.left_out_us > 0)
+            {
+                text.push_str(&format!(
+                    "; left out for {}: {reason}",
+                    p.duration(d.left_out_us as f64 / 1e6)
                 ));
             }
             text

@@ -216,7 +216,7 @@ pub fn runner_drops_out() -> Vec<SecondInput> {
     })
 }
 
-/// #83, the captured S4 window set aside in calibration run A (2026-10-16T09:52Z): a model of 13.9 GB in
+/// #83, the captured S4 window set aside in calibration run A: a model of 13.9 GB in
 /// VRAM generating on Vulkan compute. The PDH engine counters see nothing (3D .008, Compute 0, also for
 /// the process), the overall utilisation reads .97, memory activity .77, the package CPU 4.7 % busy. The
 /// stored labels were IDLE in 111 of 119 s: the idle gate read only the engines, and the thinned process
@@ -250,7 +250,7 @@ pub fn in_vram_engines_invisible() -> Vec<SecondInput> {
     })
 }
 
-/// #84, the captured S4c window (2026-10-16T09:57:58Z): a deliberate partial offload. The runtime holds
+/// #84, the captured S4c window: a deliberate partial offload. The runtime holds
 /// 10.9 GB in VRAM (the adapter 14.6 GB of 17 GB, v = .86, not full) and its host-side layer buffers grow
 /// to 18.1 GB of non-local memory while it loads, then stay; 12 CPU threads compute the CPU layers
 /// (package 38.6 % busy). The stored labels were VRAM-dominant with `spill` in 117 of 117 s: the growth

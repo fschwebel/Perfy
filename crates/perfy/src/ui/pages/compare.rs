@@ -359,6 +359,8 @@ pub struct CompareState {
     pub side: usize,
     /// The chosen anchor; `None`: the default anchor.
     pub anchor: Option<Timestamp>,
+    /// The change list offers the changes of minor churn too (DEC-134 P2 A; not kept between sessions).
+    pub show_minor: bool,
     pub workload: usize,
     /// A `perfy run` label, compared in the "Runs of a label" mode.
     pub label: String,
@@ -377,6 +379,7 @@ impl Default for CompareState {
             mode: None,
             side: DEFAULT_SIDE,
             anchor: None,
+            show_minor: false,
             workload: 0,
             label: String::new(),
             a_start: String::new(),
@@ -850,6 +853,22 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
 /// The width of the change list, at most.
 const ANCHOR_WIDTH: f32 = 420.0;
 
+/// The box that shows the changes of minor churn in the change list.
+pub const SHOW_MINOR: &str = "Show minor changes";
+
+/// The anchors the change list offers (DEC-134 P2 A): a change made only of minor churn (an agent fact, a list
+/// position, an adapter's name: `Anchor::meaningful` false) only with `show_minor`, or while it is the chosen one.
+pub fn listed_anchors(
+    anchors: &[Anchor],
+    show_minor: bool,
+    chosen: Option<Timestamp>,
+) -> Vec<&Anchor> {
+    anchors
+        .iter()
+        .filter(|a| show_minor || a.meaningful || Some(a.at) == chosen)
+        .collect()
+}
+
 /// The anchor choice of the change mode.
 fn anchor_row(ui: &mut egui::Ui, app: &mut App, cx: &Context<'_>) {
     ui.horizontal_wrapped(|ui| {
@@ -878,7 +897,7 @@ fn anchor_row(ui: &mut egui::Ui, app: &mut App, cx: &Context<'_>) {
             .wrap()
             .selected_text(selected)
             .show_ui(ui, |ui| {
-                for a in cx.anchors {
+                for a in listed_anchors(cx.anchors, app.compare.show_minor, chosen) {
                     let text = anchor_label(app, a);
                     if ui.selectable_label(chosen == Some(a.at), text).clicked() {
                         app.compare.anchor = Some(a.at);
@@ -886,6 +905,9 @@ fn anchor_row(ui: &mut egui::Ui, app: &mut App, cx: &Context<'_>) {
                 }
             });
         combo.response.labelled_by(caption.id);
+        if cx.anchors.iter().any(|a| !a.meaningful) {
+            ui.checkbox(&mut app.compare.show_minor, SHOW_MINOR);
+        }
     });
 }
 
@@ -1020,11 +1042,8 @@ fn statistics(ui: &mut egui::Ui, app: &App, r: &CompareReply, notes: &[&'static 
         // BC-480 (Y-13): a result from an earlier connection is a plain fact, as History's note; a result for the
         // previous choices is something to act on (Compare again).
         let act = *note == PREVIOUS_CHOICES;
-        ui.horizontal_wrapped(|ui| {
+        widgets::with_dot(ui, (act).then(|| widgets::warn_colour(ui)), |ui| {
             // LA-06: the dot carries the warning, the explanation is plain.
-            if act {
-                widgets::dot(ui, widgets::warn_colour(ui));
-            }
             let r = ui.label(RichText::new(*note));
             r.widget_info(|| {
                 let mut w = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Result note");
@@ -1043,7 +1062,7 @@ fn statistics(ui: &mut egui::Ui, app: &App, r: &CompareReply, notes: &[&'static 
         );
     } else {
         let warn = widgets::warn_colour(ui);
-        egui::Frame::group(ui.style())
+        crate::ui::kit::card_frame(ui)
             .stroke(egui::Stroke::new(1.5, warn))
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
@@ -1268,6 +1287,35 @@ fn draw_cell(ui: &mut egui::Ui, cell: &Cell) {
 mod tests {
     use super::*;
     use perfy_wire::advice::{EventLine, Line};
+
+    /// DEC-134 P2 A: minor churn leaves the change list unless asked for or chosen; annotations and runs stay.
+    #[test]
+    fn minor_changes_are_listed_only_on_request_or_while_chosen() {
+        let anchor = |at: i64, kind: EventKind, meaningful: bool| Anchor {
+            at: Timestamp::from_secs(at),
+            kind,
+            text: String::new(),
+            meaningful,
+            performance: meaningful,
+        };
+        let all = [
+            anchor(1, EventKind::Change, true),
+            anchor(2, EventKind::Change, false),
+            anchor(3, EventKind::Annotation, true),
+        ];
+        let at = |v: Vec<&Anchor>| {
+            v.iter()
+                .map(|a| a.at.micros() / 1_000_000)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(at(listed_anchors(&all, false, None)), [1, 3]);
+        assert_eq!(at(listed_anchors(&all, true, None)), [1, 2, 3]);
+        assert_eq!(
+            at(listed_anchors(&all, false, Some(Timestamp::from_secs(2)))),
+            [1, 2, 3],
+            "the chosen change stays listed"
+        );
+    }
 
     fn utc() -> TimeZone {
         TimeZone::utc()

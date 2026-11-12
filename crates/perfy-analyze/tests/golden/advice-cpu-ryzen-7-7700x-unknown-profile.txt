@@ -31,7 +31,7 @@ D1 BIOS update: ok (Info, cost free, confidence High)
     - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
     - inventory cpu.microcode: 0x0A601209
     - derived BIOS age: 31 days on 2026-10-04
-    - fact newest BIOS for this board: 1.A90 dated 2026-05-12, current as of 2026-10-06 (official MSI BIOS release notes and user guides on download-2.msi.com)
+    - fact newest BIOS for this board: 1.A80 dated 2026-01-08, current as of 2026-10-06 (official MSI BIOS release notes and user guides on download-2.msi.com)
   Notes:
     - No microcode fact covers this CPU's family, model and stepping.
 

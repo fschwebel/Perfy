@@ -46,6 +46,11 @@
 //!   and the highest value of the second is kept: a source whose counters miss the load (PDH engines read
 //!   0 under Vulkan compute) must not mask a source that sees it. [`GpuSignals::busy`] combines it with
 //!   the 3D and Compute engines.
+//! - Several processor packages (#184, #193, cpu-support.md §1.1): each package-level series is read per package.
+//!   With one package the classifier gets its values exactly as before. With several it gets each package's own
+//!   readings ([`PackageSignals`]), which the tag rules judge against that package's own limits, and as the single
+//!   values the clock package's ([`busiest_clock`]: the busiest package with a clock reading), each value and its
+//!   limit from that one package, the OR of the throttle bits and the highest DPC and interrupt time.
 //!
 //! Missing inputs follow §3: a signal without a series is `None` (never zero load). Sources the classifier
 //! knows but Perfy does not collect yet are listed in [`SecondInput::unavailable`].
@@ -57,8 +62,9 @@ use crate::inventory::{
 };
 use crate::signals::{
     ANY_ADAPTER, CpuSignals, DiskSignals, FrameSignals, GpuSignals, MemSignals, MsrSignals,
-    NetSignals, OtherProcesses, ProcessGpu, ProcessGpuMemory, ProcessKey, ProcessSample,
-    SdkSignals, SecondInput, SessionSignals, Source, ThreadSample, throttle_bits,
+    NetSignals, OtherProcesses, PackageSignals, ProcessGpu, ProcessGpuMemory, ProcessKey,
+    ProcessSample, SdkSignals, SecondInput, SessionSignals, Source, ThreadSample, busiest_clock,
+    throttle_bits,
 };
 use perfy_model::identity::{EntityKey, SeriesId, SeriesKey};
 use perfy_model::inventory::Item;
@@ -85,6 +91,7 @@ use EntityForm::{CpuCcd, CpuLogical, CpuPackage, Disk, Gpu, Mem, Net, Sys};
 pub const READS: &[(&str, EntityForm)] = &[
     ("cpu.busy", CpuLogical),
     ("cpu.busy", CpuCcd),
+    ("cpu.busy", CpuPackage),
     ("cpu.parked", CpuLogical),
     ("cpu.freq.actual", CpuPackage),
     ("cpu.power.package", CpuPackage),
@@ -218,8 +225,10 @@ enum CpuField {
     Pl1Time,
     /// The SDK's cHTC limit (`cpu.htc.limit`).
     HtcLimit,
+    /// A package's `cpu.busy` (#193: which package's clock is the package clock).
+    PackageBusy,
 }
-const CPU_FIELDS: usize = 27;
+const CPU_FIELDS: usize = 28;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MemField {
@@ -310,6 +319,7 @@ fn field(metric: &str, form: EntityForm) -> Option<Field> {
     Some(match (metric, form) {
         ("cpu.busy", CpuLogical) => Field::LpBusy,
         ("cpu.busy", CpuCcd) => Field::CcdBusy,
+        ("cpu.busy", CpuPackage) => Field::Cpu(C::PackageBusy),
         ("cpu.parked", CpuLogical) => Field::LpParked,
         ("cpu.freq.actual", CpuPackage) => Field::Cpu(C::Freq),
         ("cpu.power.package", CpuPackage) => Field::Cpu(C::PackagePower),
@@ -400,7 +410,8 @@ struct Slot {
     preferred: bool,
 }
 
-/// Topology numbers of a CPU entity key (`cpu/pkgP[/ccdC[/coreK[/lpN]]]`).
+/// Topology numbers of a CPU entity key (`cpu/pkgP[/ccdC[/coreK[/lpN]]]`), canonical decimals only as the keys are
+/// written (#193: `+1` or `01` is no number).
 fn cpu_numbers(key: &EntityKey) -> Option<Vec<u32>> {
     let mut parts = key.as_str().split('/');
     if parts.next() != Some("cpu") {
@@ -409,7 +420,7 @@ fn cpu_numbers(key: &EntityKey) -> Option<Vec<u32>> {
     let prefixes = ["pkg", "ccd", "core", "lp"];
     parts
         .zip(prefixes)
-        .map(|(p, prefix)| p.strip_prefix(prefix)?.parse().ok())
+        .map(|(p, prefix)| canonical(p.strip_prefix(prefix)?)?.parse().ok())
         .collect()
 }
 
@@ -432,8 +443,10 @@ pub struct Layout {
     cores: usize,
     /// CCD entities in topology order (`CpuSignals::ccd_busy`, `Inventory::ccds`).
     pub ccds: Vec<EntityKey>,
-    /// The CPU package whose package-level series are read (the lowest package number).
+    /// The CPU package the CPU labels are stored on (the lowest package number).
     pub package: Option<EntityKey>,
+    /// Every CPU package in topology order: the instance index of a package-level series (#184).
+    pub packages: Vec<EntityKey>,
     /// GPU, disk and interface entities in key order: the instance indexes of the classifier.
     pub gpus: Vec<EntityKey>,
     pub disks: Vec<EntityKey>,
@@ -502,9 +515,11 @@ impl Layout {
             .keys()
             .map(|n| n.get(..2).and_then(|pc| ccd_rank.get(pc).copied()))
             .collect();
+        let packages: Vec<EntityKey> = packages.into_values().collect();
         let mut layout = Layout {
             lp_ccd,
-            package: packages.into_values().next(),
+            package: packages.first().cloned(),
+            packages,
             ccds: ccds.into_values().collect(),
             gpus: gpus.into_iter().collect(),
             disks: disks.into_iter().collect(),
@@ -535,7 +550,7 @@ impl Layout {
             let index = match form {
                 CpuLogical => lp_index.get(e).copied(),
                 CpuCcd => rank(&layout.ccds, e),
-                CpuPackage => (layout.package.as_ref() == Some(e)).then_some(0),
+                CpuPackage => rank(&layout.packages, e),
                 Gpu => rank(&layout.gpus, e),
                 Disk => rank(&layout.disks, e),
                 Net => rank(&layout.nets, e),
@@ -1081,9 +1096,11 @@ struct Values {
     lp_busy: Vec<Option<f64>>,
     lp_parked: Vec<Option<f64>>,
     ccd_busy: Vec<Option<f64>>,
-    cpu: [Option<f64>; CPU_FIELDS],
-    /// Whether the CPU field holds a present value of a preferred series ([`Slot::preferred`]).
-    cpu_preferred: [bool; CPU_FIELDS],
+    /// The CPU fields per package (#184), in [`Layout::packages`] order, the system-wide fields at index 0; at
+    /// least one entry.
+    cpu: Vec<[Option<f64>; CPU_FIELDS]>,
+    /// Whether the CPU field holds a present value of a preferred series ([`Slot::preferred`]), per package.
+    cpu_preferred: Vec<[bool; CPU_FIELDS]>,
     mem: [Option<f64>; MEM_FIELDS],
     gpu: Vec<[Option<f64>; GPU_FIELDS]>,
     disk: Vec<[Option<f64>; DISK_FIELDS]>,
@@ -1097,8 +1114,8 @@ impl Values {
             lp_busy: vec![None; l.lp_core.len()],
             lp_parked: vec![None; l.lp_core.len()],
             ccd_busy: vec![None; l.ccds.len()],
-            cpu: [None; CPU_FIELDS],
-            cpu_preferred: [false; CPU_FIELDS],
+            cpu: vec![[None; CPU_FIELDS]; l.packages.len().max(1)],
+            cpu_preferred: vec![[false; CPU_FIELDS]; l.packages.len().max(1)],
             mem: [None; MEM_FIELDS],
             gpu: vec![[None; GPU_FIELDS]; l.gpus.len()],
             disk: vec![[None; DISK_FIELDS]; l.disks.len()],
@@ -1112,7 +1129,10 @@ impl Values {
         // FPS-F01: a present value of the preferred source (rmsdk's Tctl) is not replaced by another source's
         // present value of the same second, whichever series comes first.
         if let (Field::Cpu(f), Some(_)) = (slot.field, value)
-            && let Some(held) = self.cpu_preferred.get_mut(f as usize)
+            && let Some(held) = self
+                .cpu_preferred
+                .get_mut(slot.index)
+                .and_then(|a| a.get_mut(f as usize))
         {
             if *held && !slot.preferred {
                 return;
@@ -1124,7 +1144,7 @@ impl Values {
             Field::LpBusy => self.lp_busy.get_mut(i),
             Field::LpParked => self.lp_parked.get_mut(i),
             Field::CcdBusy => self.ccd_busy.get_mut(i),
-            Field::Cpu(f) => self.cpu.get_mut(f as usize),
+            Field::Cpu(f) => self.cpu.get_mut(i).and_then(|a| a.get_mut(f as usize)),
             Field::Mem(f) => self.mem.get_mut(f as usize),
             Field::Gpu(f) => self.gpu.get_mut(i).and_then(|a| a.get_mut(f as usize)),
             Field::Disk(f) => self.disk.get_mut(i).and_then(|a| a.get_mut(f as usize)),
@@ -1147,8 +1167,64 @@ impl Values {
         }
     }
 
+    /// A system-wide CPU field (`Sys` entity: the ready queue, the busiest thread, frame timing).
     fn cpu(&self, f: CpuField) -> Option<f64> {
-        self.cpu.get(f as usize).copied().flatten()
+        self.at(0, f)
+    }
+
+    /// Package `p`'s value of a CPU field.
+    fn at(&self, p: usize, f: CpuField) -> Option<f64> {
+        self.cpu
+            .get(p)
+            .and_then(|a| a.get(f as usize))
+            .copied()
+            .flatten()
+    }
+
+    /// The number of packages in [`Values::cpu`].
+    fn packages(&self) -> usize {
+        self.cpu.len()
+    }
+
+    /// Whether any package has a value of `f`.
+    fn any(&self, f: CpuField) -> bool {
+        (0..self.packages()).any(|p| self.at(p, f).is_some())
+    }
+
+    /// #184: the highest value of `f` over the packages (each value is finite, [`Values::put`]).
+    fn max(&self, f: CpuField) -> Option<f64> {
+        (0..self.packages())
+            .filter_map(|p| self.at(p, f))
+            .filter(|v| v.is_finite())
+            .reduce(f64::max)
+    }
+
+    /// #184: the OR of every package's throttle bits ([`throttle_bits`]); `None` when no package has a mask.
+    fn throttle(&self) -> Option<u32> {
+        (0..self.packages())
+            .filter_map(|p| self.at(p, CpuField::Throttle).and_then(throttle_bits))
+            .reduce(|a, b| a | b)
+    }
+
+    /// #193: package `p`'s readings, package number `number`.
+    fn package(&self, p: usize, number: u16) -> PackageSignals {
+        let at = |f: CpuField| self.at(p, f);
+        PackageSignals {
+            package: number,
+            busy: at(CpuField::PackageBusy),
+            freq_mhz: at(CpuField::Freq).map(|hz| hz / 1e6),
+            power_w: at(CpuField::PackagePower),
+            ppt_w: at(CpuField::Ppt),
+            ppt_limit_w: at(CpuField::PptLimit),
+            tctl_c: at(CpuField::Tctl),
+            chtc_limit_c: at(CpuField::HtcLimit),
+            temp_c: at(CpuField::PackageTemp),
+            temp_limit_c: at(CpuField::TempLimit),
+            throttle: at(CpuField::Throttle).and_then(throttle_bits),
+            pl1_w: at(CpuField::Pl1),
+            pl2_w: at(CpuField::Pl2),
+            pl1_time_s: at(CpuField::Pl1Time),
+        }
     }
 
     fn mem(&self, f: MemField) -> Option<f64> {
@@ -1367,25 +1443,44 @@ impl Mapper {
             CpuField::Pl2,
             CpuField::Pl1Time,
         ];
-        let msr = msr_fields
-            .iter()
-            .any(|f| v.cpu(*f).is_some())
-            .then(|| MsrSignals {
-                package_temp_c: v.cpu(CpuField::PackageTemp),
-                temp_limit_c: v.cpu(CpuField::TempLimit),
-                throttle: v.cpu(CpuField::Throttle).and_then(throttle_bits),
-                pl1_w: v.cpu(CpuField::Pl1),
-                pl2_w: v.cpu(CpuField::Pl2),
-                pl1_time_s: v.cpu(CpuField::Pl1Time),
-            });
+        // #184, #193: with several packages, each package's readings for the tag rules, and as the single values the
+        // clock package's (the busiest with a clock reading, else the first), each value with its limit from that
+        // package only. One package: its values as before.
+        let packages: Vec<PackageSignals> = if l.packages.len() > 1 {
+            l.packages
+                .iter()
+                .enumerate()
+                .map(|(p, e)| {
+                    let number = cpu_numbers(e)
+                        .and_then(|n| n.first().copied())
+                        .and_then(|n| u16::try_from(n).ok())
+                        .unwrap_or(0);
+                    v.package(p, number)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let readings: Vec<(Option<f64>, Option<f64>)> =
+            packages.iter().map(|p| (p.busy, p.freq_mhz)).collect();
+        let c = busiest_clock(&readings).unwrap_or(0);
+        let at = |f: CpuField| v.at(c, f);
+        let msr = msr_fields.iter().any(|f| v.any(*f)).then(|| MsrSignals {
+            package_temp_c: at(CpuField::PackageTemp),
+            temp_limit_c: at(CpuField::TempLimit),
+            throttle: v.throttle(),
+            pl1_w: at(CpuField::Pl1),
+            pl2_w: at(CpuField::Pl2),
+            pl1_time_s: at(CpuField::Pl1Time),
+        });
         let sdk = [CpuField::Ppt, CpuField::PptLimit, CpuField::Tctl]
             .iter()
-            .any(|f| v.cpu(*f).is_some())
+            .any(|f| v.any(*f))
             .then(|| SdkSignals {
-                ppt_w: v.cpu(CpuField::Ppt),
-                ppt_limit_w: v.cpu(CpuField::PptLimit),
-                tctl_c: v.cpu(CpuField::Tctl),
-                chtc_limit_c: v.cpu(CpuField::HtcLimit),
+                ppt_w: at(CpuField::Ppt),
+                ppt_limit_w: at(CpuField::PptLimit),
+                tctl_c: at(CpuField::Tctl),
+                chtc_limit_c: at(CpuField::HtcLimit),
                 ..SdkSignals::default()
             });
         CpuSignals {
@@ -1404,16 +1499,17 @@ impl Mapper {
             max_lp_busy: busy.iter().map(|(_, b)| *b).reduce(f64::max),
             ccd_busy,
             ccd_parked,
-            freq_mhz: v.cpu(CpuField::Freq).map(|hz| hz / 1e6),
+            freq_mhz: at(CpuField::Freq).map(|hz| hz / 1e6),
             stored_reference_mhz: None,
 
             sdk,
-            package_power_w: v.cpu(CpuField::PackagePower),
-            dpc_time: v.cpu(CpuField::Dpc),
-            interrupt_time: v.cpu(CpuField::Interrupt),
+            package_power_w: at(CpuField::PackagePower),
+            dpc_time: v.max(CpuField::Dpc),
+            interrupt_time: v.max(CpuField::Interrupt),
             whea_events: None,
             ccd_unparked,
             msr,
+            packages,
         }
     }
 

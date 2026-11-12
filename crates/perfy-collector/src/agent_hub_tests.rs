@@ -365,7 +365,9 @@ fn session_facts_follow_the_last_report() {
         f.hub.facts(),
         Some(AgentFacts {
             game_mode: Some(GameMode::On),
-            bitlocker: Some(volumes)
+            bitlocker: Some(volumes),
+            wsl: None,
+            displays: None,
         })
     );
     assert_eq!(
@@ -425,6 +427,8 @@ fn facts_replace_the_not_available_items_of_the_inventory() {
                     protection: 9,
                 },
             ]),
+            wsl: None,
+            displays: None,
         }),
     );
     assert_eq!(merged.get("game_mode"), Some("on"));
@@ -440,6 +444,8 @@ fn facts_replace_the_not_available_items_of_the_inventory() {
         Some(AgentFacts {
             game_mode: Some(GameMode::Off),
             bitlocker: None,
+            wsl: None,
+            displays: None,
         }),
     );
     assert_eq!(partial.get("game_mode"), Some("off"));
@@ -548,6 +554,8 @@ fn reported(mode: GameMode, volumes: &[(u8, u8)]) -> Option<AgentFacts> {
                 .map(|&(letter, protection)| Volume { letter, protection })
                 .collect(),
         ),
+        wsl: None,
+        displays: None,
     })
 }
 
@@ -595,5 +603,180 @@ fn the_agents_facts_are_kept_while_it_is_absent() {
     assert_eq!(
         FactsCarry::from_snapshot(&placeholders(6)),
         FactsCarry::default()
+    );
+}
+
+/// BC-2926: the agent's providers, one list for both hosts, NVML included (the service's own list lacked it, so an
+/// installed Perfy never wrote an NVIDIA GPU's values).
+#[test]
+fn the_agent_providers_cover_every_agent_source_including_nvml() {
+    let hub = Arc::new(AgentHub::new(DEFAULT_CONFIGURE));
+    let sources: Vec<String> = providers(&hub)
+        .iter()
+        .map(|p| p.source().to_owned())
+        .collect();
+    assert_eq!(sources, ["agent", "kraken", "adlx", "adl", "nvml"]);
+}
+
+/// BC-2926: the service and the console host register the agent's providers only through [`providers`]; a host that
+/// builds its own list can leave a source out again.
+#[test]
+fn both_hosts_take_the_agent_providers_from_the_one_list() {
+    for (name, src) in [
+        ("service.rs", include_str!("service.rs")),
+        ("main.rs", include_str!("main.rs")),
+    ] {
+        assert!(
+            src.contains("agent_hub::providers("),
+            "{name} does not register agent_hub::providers"
+        );
+        for own in [
+            "GpuProvider::new(",
+            "CoolerProvider::new(",
+            "SessionProvider::new(",
+        ] {
+            assert!(!src.contains(own), "{name} builds its own {own}");
+        }
+    }
+}
+
+/// Item 222: the agent's `.wslconfig` state replaces the service's `no user profile`, is kept while the agent is
+/// away, and is seeded from a stored snapshot; the service's own value is never carried.
+#[test]
+fn the_agents_wsl_state_replaces_the_services_no_user_profile() {
+    use perfy_model::inventory::{Item, Snapshot};
+    use perfy_wire::agent::WslConfig;
+    let service = |secs: i64| {
+        Snapshot::new(
+            perfy_model::time::Timestamp::from_secs(secs),
+            vec![
+                Item::new("cpu.name", "x").unwrap(),
+                Item::new("wsl.config", "no user profile").unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+    let mut carry = FactsCarry::default();
+    assert_eq!(carry.merge(service(1), None), service(1));
+    let reported = AgentFacts {
+        wsl: Some(WslConfig::Absent),
+        displays: None,
+        ..AgentFacts::default()
+    };
+    assert_eq!(reported.families(), ["wsl"]);
+    let merged = carry.merge(service(2), Some(reported));
+    assert_eq!(merged.get("wsl.config"), Some("absent"));
+    // The agent leaves: the last state stays.
+    let later = carry.merge(service(3), None);
+    assert_eq!(later.get("wsl.config"), Some("absent"));
+    // A stored snapshot with the agent's state seeds the carry; one with the service's value does not.
+    assert_eq!(
+        FactsCarry::from_snapshot(&later)
+            .merge(service(4), None)
+            .get("wsl.config"),
+        Some("absent")
+    );
+    assert_eq!(
+        FactsCarry::from_snapshot(&service(5)).merge(service(6), None),
+        service(6)
+    );
+    let hashed = WslConfig::Present([0xA5; 32]).inventory_value();
+    assert!(
+        hashed.starts_with("sha256:a5a5") && hashed.len() == 7 + 64,
+        "{hashed}"
+    );
+}
+
+/// Item 223: the agent's connected displays replace the service's list of every monitor the system knows (a
+/// generic monitor left from Windows setup counted as a second display on a laptop): the count and the order are
+/// the agent's, each display gets its connection and the EDID items of its known monitor; the list is kept while
+/// the agent is away and seeded from a stored snapshot; a report of virtual monitors only, or monitors that cannot
+/// be read, leaves the service's list.
+#[test]
+fn the_agents_connected_displays_replace_every_known_monitor() {
+    use perfy_model::inventory::{Item, Snapshot};
+    use perfy_wire::agent::{ConnectedDisplay, DisplayConnection, MonitorId};
+    let service = |secs: i64| {
+        Snapshot::new(
+            perfy_model::time::Timestamp::from_secs(secs),
+            vec![
+                Item::new("cpu.name", "x").unwrap(),
+                Item::new("display.count", "2").unwrap(),
+                Item::new("display.0.edid", "absent").unwrap(),
+                Item::new("display.1.edid", "absent").unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+    let known = || {
+        Some(vec![
+            perfy_win::display::Monitor {
+                instance_id: "DISPLAY\\Default_Monitor\\1&8713bca&0&UID0".to_owned(),
+                edid: Ok(None),
+            },
+            perfy_win::display::Monitor {
+                instance_id: "DISPLAY\\LEN40A0\\4&1a2b&0&UID8388688".to_owned(),
+                edid: Ok(None),
+            },
+        ])
+    };
+    let panel = ConnectedDisplay {
+        monitor: Some(MonitorId::new("DISPLAY\\LEN40A0\\4&1A2B&0&UID8388688").unwrap()),
+        connection: DisplayConnection::BuiltIn,
+        primary: true,
+    };
+    let virtual_only = AgentFacts {
+        displays: Some(vec![ConnectedDisplay {
+            monitor: None,
+            connection: DisplayConnection::Virtual,
+            primary: false,
+        }]),
+        ..AgentFacts::default()
+    };
+    let mut carry = FactsCarry::default();
+    assert_eq!(virtual_only.families(), Vec::<&str>::new());
+    assert_eq!(
+        carry.merge_with(service(1), Some(virtual_only), known),
+        service(1)
+    );
+    let reported = AgentFacts {
+        displays: Some(vec![panel.clone()]),
+        ..AgentFacts::default()
+    };
+    assert_eq!(reported.families(), ["display"]);
+    // No inventory read has enumerated the monitors yet: the service's list stays.
+    assert_eq!(
+        carry.merge_with(service(2), Some(reported.clone()), || None),
+        service(2)
+    );
+    let merged = carry.merge_with(service(3), Some(reported), known);
+    let displays: Vec<(&str, &str)> = merged
+        .items()
+        .iter()
+        .filter(|i| i.key.starts_with("display."))
+        .map(|i| (i.key.as_str(), i.value.as_str()))
+        .collect();
+    assert_eq!(
+        displays,
+        [
+            ("display.0.connection", "built-in"),
+            ("display.0.edid", "absent"),
+            ("display.count", "1"),
+        ]
+    );
+    // The agent leaves: the connected list stays; a stored snapshot with it seeds the carry, the service's does not.
+    let later = carry.merge(service(4), None);
+    assert_eq!(later.get("display.count"), Some("1"));
+    assert_eq!(
+        FactsCarry::from_snapshot(&later)
+            .merge(service(5), None)
+            .get("display.count"),
+        Some("1")
+    );
+    assert_eq!(
+        FactsCarry::from_snapshot(&service(6))
+            .merge(service(7), None)
+            .get("display.count"),
+        Some("2")
     );
 }

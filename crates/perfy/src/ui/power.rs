@@ -2,7 +2,7 @@
 //! its 15-minute ring for Now, and the words of a missing input. The arithmetic is `perfy_model::power`; nothing is
 //! collected for it.
 
-use crate::ui::cpu_view::{CpuEntity, parse_entity};
+use crate::ui::cpu_view::{CpuEntity, Topology, parse_entity};
 use crate::ui::format::{FormatProfile, with_unit};
 use crate::ui::model::{Domain, Model, SeriesInfo};
 use crate::ui::pages::now::{gpu_item, pci_id};
@@ -36,10 +36,17 @@ pub struct Card {
 /// The series an estimate reads.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Sources {
-    /// CPU power series, preferred first: the Ryzen Master SDK's PPT, then the energy meter's package power.
+    /// CPU power series of the first processor package, preferred first: the Ryzen Master SDK's PPT, then the energy
+    /// meter's package power.
     pub cpu: Vec<SeriesId>,
-    /// The CPU package load.
-    pub cpu_load: Option<SeriesId>,
+    /// The package number of the first processor ([`Sources::cpu`]).
+    pub cpu_package: u16,
+    /// The energy meter's package power of every other processor package, with its package number (#185): the CPU
+    /// power of a machine with several processors is the sum ([`cpu_power`]).
+    pub more_cpus: Vec<(u16, SeriesId)>,
+    /// The CPU load: the `cpu.busy` of every processor package, with its logical processors, the weight of its load
+    /// in the machine's (DEC-190, [`machine_load`]).
+    pub cpu_loads: Vec<(SeriesId, usize)>,
     pub cards: Vec<Card>,
     /// The inventory names an Intel CPU: a CPU power reading needs the CPU's energy meter there, the Ryzen Master
     /// SDK being AMD's (CP2-11, BC-1504).
@@ -52,6 +59,7 @@ impl Sources {
         self.cpu
             .iter()
             .copied()
+            .chain(self.more_cpus.iter().map(|(_, id)| *id))
             .chain(self.cards.iter().filter_map(|c| c.power))
             .collect()
     }
@@ -59,7 +67,7 @@ impl Sources {
     /// Every series of the estimate: the power series, then the loads.
     pub fn all_ids(&self) -> Vec<SeriesId> {
         let mut ids = self.power_ids();
-        ids.extend(self.cpu_load);
+        ids.extend(self.cpu_loads.iter().map(|(id, _)| *id));
         ids.extend(self.cards.iter().filter_map(|c| c.load));
         ids
     }
@@ -69,25 +77,39 @@ impl Sources {
 /// series, except one the inventory lists as integrated (its power is in the CPU package) and except one a present
 /// inventory does not list at all: its series are history (a GPU disabled or removed since it was read, BC-2000),
 /// so it draws no power now. A counted card without a board power series is kept, so that the estimate names it
-/// as missing instead of leaving it out.
+/// as missing instead of leaving it out. On several processors (#185) the CPU power and load are every package's:
+/// the first package's preferred series, the other packages' package power, and each package's load.
 pub fn sources(model: &Model) -> Sources {
-    let first = |metric: &'static str, keep: &dyn Fn(&SeriesInfo) -> bool| {
-        model.series_of(metric).find(|s| keep(s)).map(|s| s.id)
+    // The first series of `metric` on each package, by package number.
+    let per_package = |metric: &'static str| {
+        let mut out: BTreeMap<u16, SeriesId> = BTreeMap::new();
+        for s in model.series_of(metric) {
+            if let Some(CpuEntity::Package { package }) = parse_entity(s.desc.key.entity.as_str()) {
+                out.entry(package).or_insert(s.id);
+            }
+        }
+        out
     };
-    let package = |s: &SeriesInfo| {
-        matches!(
-            parse_entity(s.desc.key.entity.as_str()),
-            Some(CpuEntity::Package { .. })
-        )
-    };
+    let mut powers = per_package("cpu.power.package").into_iter();
+    let first_power = powers.next();
     let cpu = [
-        first("cpu.ppt", &|_| true),
-        first("cpu.power.package", &package),
+        model.series_of("cpu.ppt").next().map(|s| s.id),
+        first_power.map(|(_, id)| id),
     ]
     .into_iter()
     .flatten()
     .collect();
-    let cpu_load = first("cpu.busy", &package);
+    let topology = Topology::from_keys(
+        model
+            .series
+            .values()
+            .filter(|s| s.domain == Domain::Cpu)
+            .map(|s| s.desc.key.entity.as_str()),
+    );
+    let cpu_loads = per_package("cpu.busy")
+        .into_iter()
+        .map(|(p, id)| (id, topology.logical().filter(|l| l.package == p).count()))
+        .collect();
     let mut entities: Vec<&str> = Vec::new();
     for s in model.series.values().filter(|s| s.domain == Domain::Gpu) {
         let key = s.desc.key.entity.as_str();
@@ -135,7 +157,9 @@ pub fn sources(model: &Model) -> Sources {
         .collect();
     Sources {
         cpu,
-        cpu_load,
+        cpu_package: first_power.map_or(0, |(p, _)| p),
+        more_cpus: powers.collect(),
+        cpu_loads,
         cards,
         intel: model.cpu_facts().vendor() == crate::ui::cpu_view::Vendor::Intel,
     }
@@ -156,14 +180,89 @@ fn load(cpu: Option<f64>, cards: &[Option<f64>]) -> Option<f64> {
     power::busiest(cpu, gpu)
 }
 
+/// #185: the CPU power of the machine from the first processor's value and every other processor's (package number,
+/// value): their sum, a processor without a finite value left out (its package number listed). One processor: its
+/// value as it is (a value that is not plausible is named as before).
+pub fn cpu_power(
+    first: (u16, Option<f64>),
+    more: &[(u16, Option<f64>)],
+) -> (Option<f64>, Vec<u16>) {
+    if more.is_empty() {
+        return (first.1, Vec::new());
+    }
+    let mut sum: Option<f64> = None;
+    let mut left_out = Vec::new();
+    for (package, v) in std::iter::once(first).chain(more.iter().copied()) {
+        match v.filter(|v| v.is_finite()) {
+            Some(v) => sum = Some(sum.unwrap_or(0.0) + v),
+            None => left_out.push(package),
+        }
+    }
+    (sum, left_out)
+}
+
+/// The machine's CPU load from each processor's (load, logical processors), DEC-190: the mean of the finite loads
+/// weighted by their logical processors (`cpu_view::weighted_mean`); a processor without a load is left out. One
+/// processor: its load as it is.
+pub fn machine_load(loads: &[(Option<f64>, usize)]) -> Option<f64> {
+    match loads {
+        [] => None,
+        [(v, _)] => *v,
+        _ => crate::ui::cpu_view::weighted_mean(
+            &loads
+                .iter()
+                .filter_map(|(v, w)| v.map(|v| (v, *w)))
+                .collect::<Vec<_>>(),
+        ),
+    }
+}
+
+/// #185: why the estimate leaves processors out, worded as a missing input ([`missing_reason`]): "the CPU power of
+/// processor 2 has no value"; `None` when none is left out.
+pub fn left_out_reason(packages: &[u16]) -> Option<String> {
+    let names: Vec<String> = packages
+        .iter()
+        .map(|p| crate::ui::cpu_view::processor_label(*p).to_lowercase())
+        .collect();
+    match names.as_slice() {
+        [] => None,
+        [one] => Some(format!("the CPU power of {one} has no value")),
+        [rest @ .., last] => Some(format!(
+            "the CPU power of {} and {last} has no value",
+            rest.join(", ")
+        )),
+    }
+}
+
+/// The CPU power of the latest values ([`cpu_power`]) and the processors it leaves out.
+pub fn live_cpu(model: &Model, s: &Sources) -> (Option<f64>, Vec<u16>) {
+    let more: Vec<(u16, Option<f64>)> = s
+        .more_cpus
+        .iter()
+        .map(|(p, id)| (*p, model.recent_value(*id)))
+        .collect();
+    cpu_power(
+        (
+            s.cpu_package,
+            s.cpu.iter().find_map(|id| model.recent_value(*id)),
+        ),
+        &more,
+    )
+}
+
 /// The estimate of the latest values (`Model::recent_value`: a stale input is a missing one).
 pub fn live(model: &Model, psu: &Psu, s: &Sources) -> Result<Estimate, Missing> {
     let value = |id: Option<SeriesId>| id.and_then(|id| model.recent_value(id));
     let loads: Vec<Option<f64>> = s.cards.iter().map(|c| value(c.load)).collect();
+    let cpu_loads: Vec<(Option<f64>, usize)> = s
+        .cpu_loads
+        .iter()
+        .map(|(id, w)| (value(Some(*id)), *w))
+        .collect();
     let inputs = Inputs {
-        cpu_w: s.cpu.iter().find_map(|id| model.recent_value(*id)),
+        cpu_w: live_cpu(model, s).0,
         gpu_w: s.cards.iter().map(|c| value(c.power)).collect(),
-        load: load(value(s.cpu_load), &loads),
+        load: load(machine_load(&cpu_loads), &loads),
     };
     power::estimate(psu, &inputs)
 }
@@ -216,7 +315,8 @@ pub fn ring(model: &Model, psu: &Psu, s: &Sources) -> Vec<(i64, f64)> {
 
 /// The estimate of every tick of the CPU power rings, oldest first. Each tick takes its CPU power the way [`live`]
 /// does (N6 F4): the first CPU series (PPT, then the package power) whose value is held at that tick ([`held`]), so
-/// that the ring falls back per tick as History does per column, and agrees with the live value. The other inputs
+/// that the ring falls back per tick as History does per column, and agrees with the live value; on several
+/// processors the other processors' package power held at that tick is added ([`cpu_power`], #185). The other inputs
 /// are the nearest sample within [`MATCH_US`]; ticks without an estimate are left out.
 pub fn ring_estimates(model: &Model, psu: &Psu, s: &Sources) -> Vec<(i64, Estimate)> {
     let ring_of = |id: Option<SeriesId>| -> Points {
@@ -232,9 +332,20 @@ pub fn ring_estimates(model: &Model, psu: &Psu, s: &Sources) -> Vec<(i64, Estima
             (ring_of(Some(*id)), period)
         })
         .collect();
+    // #185: the package power of the other processors, added at each tick.
+    let more: Vec<(u16, Points, Option<i64>)> = s
+        .more_cpus
+        .iter()
+        .map(|(p, id)| {
+            let period = model.live.get(id).and_then(|l| l.period_us);
+            (*p, ring_of(Some(*id)), period)
+        })
+        .collect();
     let mut ticks: Vec<i64> = cpus
         .iter()
-        .flat_map(|(r, _)| r.iter().map(|(t, _)| *t))
+        .map(|(r, _)| r)
+        .chain(more.iter().map(|(_, r, _)| r))
+        .flat_map(|r| r.iter().map(|(t, _)| *t))
         .collect();
     ticks.sort_unstable();
     let mut kept: Vec<i64> = Vec::with_capacity(ticks.len());
@@ -246,7 +357,11 @@ pub fn ring_estimates(model: &Model, psu: &Psu, s: &Sources) -> Vec<(i64, Estima
             kept.push(t);
         }
     }
-    let cpu_load = ring_of(s.cpu_load);
+    let cpu_loads: Vec<(Points, usize)> = s
+        .cpu_loads
+        .iter()
+        .map(|(id, w)| (ring_of(Some(*id)), *w))
+        .collect();
     let cards: Vec<(Points, Points)> = s
         .cards
         .iter()
@@ -254,12 +369,21 @@ pub fn ring_estimates(model: &Model, psu: &Psu, s: &Sources) -> Vec<(i64, Estima
         .collect();
     kept.into_iter()
         .filter_map(|t| {
-            let cpu_w = cpus.iter().find_map(|(r, p)| held(r, *p, t))?;
+            let first = cpus.iter().find_map(|(r, p)| held(r, *p, t));
+            let others: Vec<(u16, Option<f64>)> = more
+                .iter()
+                .map(|(p, r, per)| (*p, held(r, *per, t)))
+                .collect();
+            let cpu_w = cpu_power((s.cpu_package, first), &others).0?;
             let loads: Vec<Option<f64>> = cards.iter().map(|(_, l)| at(l, t, MATCH_US)).collect();
+            let cpu_load: Vec<(Option<f64>, usize)> = cpu_loads
+                .iter()
+                .map(|(r, w)| (at(r, t, MATCH_US), *w))
+                .collect();
             let inputs = Inputs {
                 cpu_w: Some(cpu_w),
                 gpu_w: cards.iter().map(|(p, _)| at(p, t, MATCH_US)).collect(),
-                load: load(at(&cpu_load, t, MATCH_US), &loads),
+                load: load(machine_load(&cpu_load), &loads),
             };
             power::estimate(psu, &inputs).ok().map(|e| (t, e))
         })
@@ -659,6 +783,10 @@ pub struct Derived {
     /// Time with data but no estimate, µs, and the first reason.
     pub missing_us: i64,
     pub first_missing: Option<Missing>,
+    /// #185: time with an estimate that left a processor's CPU power out, µs, and the processors left out
+    /// ([`left_out_reason`]), by package number.
+    pub left_out_us: i64,
+    pub left_out: Vec<u16>,
     /// The answer came from minute or hour buckets without their sample counts ([`APPROXIMATE`]).
     pub approximate: bool,
 }
@@ -806,12 +934,40 @@ pub fn derive(
             .saturating_add(grid.width_us.saturating_mul(i64::from(c)));
         let end = start.saturating_add(grid.width_us);
         let used = s.cpu.iter().position(|id| value(Some(*id), c).is_some());
-        let cpu = used.and_then(|i| value(s.cpu.get(i).copied(), c));
+        let first = used.and_then(|i| value(s.cpu.get(i).copied(), c));
+        // #185: the other processors' package power; a processor without a value in the column is left out.
+        let more: Vec<(u16, Option<f64>)> = s
+            .more_cpus
+            .iter()
+            .map(|(p, id)| (*p, value(Some(*id), c)))
+            .collect();
+        let more_used: Vec<SeriesId> = s
+            .more_cpus
+            .iter()
+            .filter(|(_, id)| value(Some(*id), c).is_some_and(f64::is_finite))
+            .map(|(_, id)| *id)
+            .collect();
+        let (cpu, left_out) = cpu_power((s.cpu_package, first), &more);
         let cards: Vec<Option<f64>> = s.cards.iter().map(|k| value(k.power, c)).collect();
         if cpu.is_none() && cards.iter().all(Option::is_none) {
             continue;
         }
-        let gaps = used.and_then(|i| with_cpu.get(i)).unwrap_or(&without_cpu);
+        let base = used.and_then(|i| with_cpu.get(i)).unwrap_or(&without_cpu);
+        // #185: on several processors, the gaps of every CPU series that gave the column its value, and the cards'.
+        let several: Vec<(i64, i64)>;
+        let gaps = if s.more_cpus.is_empty() || (used.is_none() && more_used.is_empty()) {
+            base
+        } else {
+            several = merged(
+                card_gaps
+                    .iter()
+                    .copied()
+                    .chain(used.and_then(|i| s.cpu.get(i)).into_iter().flat_map(&gaps))
+                    .chain(more_used.iter().flat_map(&gaps))
+                    .collect(),
+            );
+            &several
+        };
         // N6 F6: only the part of the column inside the range counts.
         let (a, b) = (start.max(range.0.micros()), end.min(range.1.micros()));
         let gap: i64 = gaps.iter().map(|(g0, g1)| overlap(*g0, *g1, a, b)).sum();
@@ -820,6 +976,7 @@ pub fn derive(
         let sampled = used
             .and_then(|i| s.cpu.get(i).copied())
             .into_iter()
+            .chain(more_used.iter().copied())
             .chain(
                 s.cards
                     .iter()
@@ -831,13 +988,26 @@ pub fn derive(
             .map_or(inside, |us| us.min(inside));
         let covered = inside.saturating_sub(gap).min(sampled).max(0);
         let loads: Vec<Option<f64>> = s.cards.iter().map(|k| value(k.load, c)).collect();
+        let cpu_loads: Vec<(Option<f64>, usize)> = s
+            .cpu_loads
+            .iter()
+            .map(|(id, w)| (value(Some(*id), c), *w))
+            .collect();
         let inputs = Inputs {
             cpu_w: cpu,
             gpu_w: cards,
-            load: load(value(s.cpu_load, c), &loads),
+            load: load(machine_load(&cpu_loads), &loads),
         };
         match power::estimate(psu, &inputs) {
             Ok(e) => {
+                if !left_out.is_empty() {
+                    out.left_out_us = out.left_out_us.saturating_add(covered);
+                    for p in left_out {
+                        if let Err(i) = out.left_out.binary_search(&p) {
+                            out.left_out.insert(i, p);
+                        }
+                    }
+                }
                 out.points.push((start, e.wall_w));
                 out.total.add(e.wall_w, covered);
                 let day = profile.date(Timestamp::from_micros(start));
@@ -859,9 +1029,113 @@ pub fn derive(
     out
 }
 
+/// The desktop power supply the estimate assumes while none is chosen in Settings (item 220, the user's choice):
+/// the most common size and tier of desktop power supplies.
+pub const ASSUMED_DESKTOP_W: f64 = 750.0;
+
+/// The power supply an estimate uses, and whether it is assumed (none chosen in Settings).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Supply {
+    pub psu: Psu,
+    pub assumed: bool,
+}
+
+/// Whether the inventory says this PC is a laptop: a lid (`system.lid` yes) or a system battery that is not a UPS
+/// (`crate::ui::facts::laptop`).
+pub fn laptop(model: &Model) -> bool {
+    let Some(snapshot) = model.inventory.as_ref().and_then(Option::as_ref) else {
+        return false;
+    };
+    crate::ui::facts::laptop(|k| {
+        snapshot
+            .items
+            .iter()
+            .find(|i| i.key.as_str() == k)
+            .map(|i| i.value.as_str())
+    })
+}
+
+/// The power supply of the estimate (item 220): the one chosen in Settings; while none is, an assumed one, so that the
+/// estimate shows on every PC: a laptop's power adapter on a laptop ([`laptop`]), else a 750 W 80 PLUS Gold supply.
+pub fn supply(choice: &crate::ui::prefs::PsuChoice, model: &Model) -> Supply {
+    if let Some(psu) = choice.psu() {
+        return Supply {
+            psu,
+            assumed: false,
+        };
+    }
+    let psu = if laptop(model) {
+        Psu::laptop_adapter()
+    } else {
+        Psu::tier(perfy_model::power::Tier::Gold, ASSUMED_DESKTOP_W)
+            .unwrap_or_else(Psu::laptop_adapter)
+    };
+    Supply { psu, assumed: true }
+}
+
+/// "Assumed power supply: 750 W 80 PLUS Gold", "Assumed power supply: a laptop power adapter".
+pub fn assumed_text(p: &FormatProfile, psu: &Psu) -> String {
+    match psu.certification() {
+        Some(c) => format!(
+            "Assumed power supply: {} {}",
+            watts(p, psu.rated_w()),
+            c.label()
+        ),
+        None => format!("Assumed power supply: a {}", psu.label()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A model whose inventory holds `items`.
+    fn with_inventory(items: &[(&str, &str)]) -> Model {
+        let mut m = Model::default();
+        m.inventory = Some(Some(perfy_wire::ui::InventorySnapshot {
+            taken_at: Timestamp::from_secs(0),
+            items: items
+                .iter()
+                .map(|(k, v)| perfy_wire::ui::InventoryItem {
+                    key: perfy_wire::ui::InventoryKey::new(k).expect("a key"),
+                    value: (*v).to_owned(),
+                })
+                .collect(),
+        }));
+        m
+    }
+
+    /// Item 220: without a chosen supply a desktop assumes 750 W 80 PLUS Gold, a laptop (a lid or a system battery)
+    /// its power adapter with the laptop allowance; a chosen supply is used as it is.
+    #[test]
+    fn the_assumed_supply_follows_the_kind_of_pc() {
+        use crate::ui::prefs::PsuChoice;
+        use perfy_model::power::{Certification, LAPTOP, Tier as PsuTier};
+        let desktop = supply(&PsuChoice::NotSet, &with_inventory(&[("system.lid", "no")]));
+        assert!(desktop.assumed);
+        assert_eq!(
+            (desktop.psu.certification(), desktop.psu.rated_w()),
+            (Some(Certification::Plus80(PsuTier::Gold)), 750.0)
+        );
+        assert!(!laptop(&Model::default()));
+        for facts in [[("system.lid", "yes")], [("battery.count", " 1 ")]] {
+            let s = supply(&PsuChoice::NotSet, &with_inventory(&facts));
+            assert!(s.assumed);
+            assert_eq!(s.psu.certification(), None, "{facts:?}");
+            assert_eq!(s.psu.allowance(), LAPTOP);
+        }
+        let chosen = PsuChoice::Certified {
+            certification: Certification::Plus80(PsuTier::Titanium),
+            rated_w: 1000,
+        };
+        let s = supply(&chosen, &with_inventory(&[("system.lid", "yes")]));
+        assert!(!s.assumed);
+        assert_eq!(s.psu.rated_w(), 1000.0);
+        assert_eq!(
+            assumed_text(&FormatProfile::en_us(), &Psu::laptop_adapter()),
+            "Assumed power supply: a laptop power adapter"
+        );
+    }
     use perfy_wire::ui::{Column, Gap, GapReason, SeriesEnvelope};
 
     /// LD-06: the parts round to whole watts that add up to the rounded total (the audit's 238 W read 136 + 19 + 60
@@ -986,7 +1260,7 @@ mod tests {
     /// in summer (CEST) and winter (CET) time, is a column boundary, so each day's energy is the local day's.
     #[test]
     fn long_ranges_take_hour_columns_on_local_midnight() {
-        let p = FormatProfile::fr_fr();
+        let p = FormatProfile::day_first();
         let t = |s: i64| Timestamp::from_secs(1_790_000_000 + s);
         for days in [60, 366] {
             let (from, to) = (t(0), t(days * 86_400));
@@ -1051,7 +1325,9 @@ mod tests {
         use perfy_wire::ui::Tier as StoreTier;
         let s = Sources {
             cpu: vec![SeriesId(1)],
-            cpu_load: None,
+            cpu_package: 0,
+            more_cpus: Vec::new(),
+            cpu_loads: Vec::new(),
             intel: false,
             cards: vec![Card {
                 entity: "gpu/x".to_owned(),
@@ -1113,7 +1389,7 @@ mod tests {
     fn today_is_the_local_day_up_to_the_latest_tick() {
         use perfy_model::power::{Psu, Tier};
         use perfy_wire::ui::Tier as StoreTier;
-        let p = FormatProfile::fr_fr();
+        let p = FormatProfile::day_first();
         // 2026-10-14 15:30:00 UTC is 17:30 local (UTC+2): local midnight is 2026-10-13 22:00:00 UTC.
         let latest = Timestamp::from_secs(1_791_991_800);
         let midnight = p.local_midnight(latest);
@@ -1127,7 +1403,9 @@ mod tests {
         // Two columns with a CPU of 100 W and a card of 200 W at the day's start, and one at the day's end.
         let s = Sources {
             cpu: vec![SeriesId(1)],
-            cpu_load: None,
+            cpu_package: 0,
+            more_cpus: Vec::new(),
+            cpu_loads: Vec::new(),
             intel: false,
             cards: vec![Card {
                 entity: "gpu/x".to_owned(),
@@ -1171,7 +1449,7 @@ mod tests {
     /// A request is asked once per key, taken when answered, and asked again for another key.
     #[test]
     fn a_key_is_asked_once_and_again_when_it_changes() {
-        let p = FormatProfile::fr_fr();
+        let p = FormatProfile::day_first();
         let t = Timestamp::from_secs(1_791_991_800);
         let key = |from: Timestamp| -> Key { (Grid::of(from, t, 1024), vec![SeriesId(1)]) };
         let mut asked = Asked::default();
@@ -1211,7 +1489,7 @@ mod tests {
         assert_eq!(common(&[(0, 10)], &[]), vec![]);
     }
 
-    // Regression tests of the N6 investigation (docs/dev/runs/N6-power-investigation.md, DEC-145).
+    // Regression tests of the N6 investigation of the power views (findings F1 to F8, DEC-145).
 
     use crate::ui::source::Event;
     use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
@@ -1221,8 +1499,8 @@ mod tests {
 
     const S: i64 = 1_000_000;
 
-    /// The user's power supply (its curve: the Titanium points, lowest at 10 % of 1000 W).
-    fn dp13() -> Psu {
+    /// A 1000 W 80 PLUS Titanium power supply (its curve: the Titanium points, lowest at 10 % of 1000 W).
+    fn titanium_1000() -> Psu {
         Psu::tier(power::Tier::Titanium, 1000.0).expect("a power supply")
     }
 
@@ -1293,7 +1571,10 @@ mod tests {
             .collect();
         let m = model_with(&frames);
         let s = sources(&m);
-        let walls: Vec<f64> = ring(&m, &dp13(), &s).iter().map(|(_, w)| *w).collect();
+        let walls: Vec<f64> = ring(&m, &titanium_1000(), &s)
+            .iter()
+            .map(|(_, w)| *w)
+            .collect();
         assert_eq!(walls.len(), 12);
         let (lo, hi) = walls
             .iter()
@@ -1322,7 +1603,7 @@ mod tests {
             .collect();
         let m = model_with(&frames);
         let s = sources(&m);
-        let r = ring_estimates(&m, &dp13(), &s);
+        let r = ring_estimates(&m, &titanium_1000(), &s);
         let ticks: Vec<i64> = r.iter().map(|(t, _)| t / S - base).collect();
         assert_eq!(ticks, (0..10).collect::<Vec<i64>>());
         let cpu: Vec<f64> = r.iter().map(|(_, e)| e.cpu_w).collect();
@@ -1334,8 +1615,10 @@ mod tests {
             let mut m = model_with(&frames[..upto]);
             let s = sources(&m);
             m.set_now(Timestamp::from_micros((base + upto as i64 - 1) * S));
-            let live = live(&m, &dp13(), &s).expect("an estimate");
-            let last = ring_estimates(&m, &dp13(), &s).last().map(|(_, e)| *e);
+            let live = live(&m, &titanium_1000(), &s).expect("an estimate");
+            let last = ring_estimates(&m, &titanium_1000(), &s)
+                .last()
+                .map(|(_, e)| *e);
             assert_eq!(last, Some(live), "tick {}", upto - 1);
         }
     }
@@ -1355,7 +1638,7 @@ mod tests {
             })
             .collect();
         let m = model_with(&frames);
-        let r = ring_estimates(&m, &dp13(), &sources(&m));
+        let r = ring_estimates(&m, &titanium_1000(), &sources(&m));
         let mean = recent_mean(&r).expect("a mean");
         assert!((mean.cpu_w - 170.0).abs() < 1e-9, "{}", mean.cpu_w);
         let walls: f64 = r[5..].iter().map(|(_, e)| e.wall_w).sum::<f64>() / 5.0;
@@ -1386,7 +1669,7 @@ mod tests {
         let mut sides = Vec::new();
         for upto in 4..=alternating.len() {
             let m = model_with(&alternating[..upto]);
-            let r = ring_estimates(&m, &dp13(), &sources(&m));
+            let r = ring_estimates(&m, &titanium_1000(), &sources(&m));
             latest.push(r.last().map(|(_, e)| e.efficiency.bound));
             sides.push(ring_bound(&r));
         }
@@ -1397,7 +1680,7 @@ mod tests {
             .collect();
         let m = model_with(&mostly_below);
         assert_eq!(
-            ring_bound(&ring_estimates(&m, &dp13(), &sources(&m))),
+            ring_bound(&ring_estimates(&m, &titanium_1000(), &sources(&m))),
             Bound::BelowFirst
         );
         assert_eq!(ring_bound(&[]), Bound::Inside);
@@ -1435,7 +1718,9 @@ mod tests {
     fn two_cpu_sources() -> Sources {
         Sources {
             cpu: vec![SeriesId(1), SeriesId(2)],
-            cpu_load: None,
+            cpu_package: 0,
+            more_cpus: Vec::new(),
+            cpu_loads: Vec::new(),
             intel: false,
             cards: vec![Card {
                 entity: "gpu/x".to_owned(),
@@ -1461,7 +1746,7 @@ mod tests {
         let full: Vec<(u16, f32)> = (0..6).map(|c| (c, 100.0)).collect();
         let card: Vec<(u16, f32)> = (0..6).map(|c| (c, 50.0)).collect();
         let p = FormatProfile::en_us();
-        let psu = dp13();
+        let psu = titanium_1000();
         let run = |ppt: (SeriesEnvelope, Vec<f32>), pkg: (SeriesEnvelope, Vec<f32>)| {
             let gpu = env(3, &card, &[]);
             let data = SeriesData {
@@ -1537,7 +1822,9 @@ mod tests {
         };
         let s = Sources {
             cpu: vec![SeriesId(1)],
-            cpu_load: None,
+            cpu_package: 0,
+            more_cpus: Vec::new(),
+            cpu_loads: Vec::new(),
             cards: vec![],
             intel: false,
         };
@@ -1551,7 +1838,7 @@ mod tests {
             series: vec![a],
         };
         let d = derive(
-            &dp13(),
+            &titanium_1000(),
             &s,
             &grid,
             whole(&grid),
@@ -1579,7 +1866,9 @@ mod tests {
         let t = |s: i64| Timestamp::from_secs(1_790_000_000 + s);
         let s = Sources {
             cpu: vec![SeriesId(1)],
-            cpu_load: None,
+            cpu_package: 0,
+            more_cpus: Vec::new(),
+            cpu_loads: Vec::new(),
             cards: vec![],
             intel: false,
         };
@@ -1593,7 +1882,7 @@ mod tests {
                 series: vec![e],
             };
             let d = derive(
-                &dp13(),
+                &titanium_1000(),
                 &s,
                 &grid,
                 (t(from), t(to)),
@@ -1644,7 +1933,9 @@ mod tests {
         assert!(!asked.wants(&key));
         let s = Sources {
             cpu: ids.clone(),
-            cpu_load: None,
+            cpu_package: 0,
+            more_cpus: Vec::new(),
+            cpu_loads: Vec::new(),
             cards: Vec::new(),
             intel: false,
         };
@@ -1652,7 +1943,7 @@ mod tests {
             panic!("an answer");
         };
         let d = derive(
-            &dp13(),
+            &titanium_1000(),
             &s,
             &wider,
             whole(&wider),
@@ -1690,7 +1981,9 @@ mod tests {
         };
         let s = Sources {
             cpu: vec![SeriesId(1)],
-            cpu_load: None,
+            cpu_package: 0,
+            more_cpus: Vec::new(),
+            cpu_loads: Vec::new(),
             intel: false,
             cards: vec![Card {
                 entity: "gpu/x".to_owned(),
@@ -1720,7 +2013,7 @@ mod tests {
         let p = FormatProfile::en_us();
         let run = |counts| {
             derive(
-                &dp13(),
+                &titanium_1000(),
                 &s,
                 &grid,
                 whole(&grid),
@@ -1746,7 +2039,7 @@ mod tests {
             ..data.clone()
         };
         let d = derive(
-            &dp13(),
+            &titanium_1000(),
             &s,
             &grid,
             whole(&grid),
@@ -1773,6 +2066,116 @@ mod tests {
                 "Perfy has no CPU power reading on this PC (it needs the CPU's energy meter or the Ryzen Master SDK)",
                 "Perfy has no CPU power reading on this PC (it needs the CPU's energy meter)",
             ]
+        );
+    }
+
+    /// #185 (BC-2927): on several processors the CPU power is the sum of every processor's; a processor without a
+    /// finite value is left out and named. One processor keeps its value as it is (an implausible one is named as
+    /// before).
+    #[test]
+    fn several_processors_add_their_cpu_power_and_one_without_a_value_is_left_out() {
+        assert_eq!(
+            cpu_power((0, Some(60.0)), &[(1, Some(40.0))]),
+            (Some(100.0), vec![])
+        );
+        for absent in [None, Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(
+                cpu_power((0, Some(60.0)), &[(1, absent)]),
+                (Some(60.0), vec![1])
+            );
+            assert_eq!(
+                cpu_power((0, absent), &[(1, Some(40.0))]),
+                (Some(40.0), vec![0])
+            );
+        }
+        assert_eq!(cpu_power((0, None), &[(1, None)]), (None, vec![0, 1]));
+        assert_eq!(cpu_power((0, Some(60.0)), &[]), (Some(60.0), vec![]));
+        assert!(
+            cpu_power((0, Some(f64::NAN)), &[])
+                .0
+                .is_some_and(f64::is_nan)
+        );
+        assert_eq!(
+            [
+                left_out_reason(&[1]),
+                left_out_reason(&[0, 2]),
+                left_out_reason(&[])
+            ],
+            [
+                Some("the CPU power of processor 2 has no value".to_owned()),
+                Some("the CPU power of processor 1 and processor 3 has no value".to_owned()),
+                None
+            ]
+        );
+    }
+
+    /// #185 (DEC-190): the load of the allowance is the machine's, weighted by logical processors; one processor's
+    /// load is taken as it is.
+    #[test]
+    fn the_load_of_several_processors_is_the_machines() {
+        assert_eq!(machine_load(&[(Some(1.0), 8), (Some(0.0), 8)]), Some(0.5));
+        assert_eq!(machine_load(&[(Some(1.0), 8), (Some(0.0), 24)]), Some(0.25));
+        assert_eq!(machine_load(&[(Some(1.0), 8), (None, 8)]), Some(1.0));
+        assert_eq!(machine_load(&[(Some(0.3), 0)]), Some(0.3));
+        assert_eq!(machine_load(&[]), None);
+    }
+
+    /// #185: a range on two processors adds both package powers per column and takes the machine's load (processor
+    /// 1 busy with 8 logical processors, processor 2 idle with 56: 12.5 %, a lower allowance than processor 1's
+    /// 100 %); a column where processor 2 has no value keeps an estimate from processor 1 and counts as time with
+    /// processor 2 left out.
+    #[test]
+    fn a_range_on_two_processors_adds_both_and_names_the_one_left_out() {
+        let from = 1_790_000_040 * S;
+        let grid = Grid {
+            from: Timestamp::from_micros(from),
+            width_us: 60 * S,
+            px: 4,
+        };
+        let s = Sources {
+            cpu: vec![SeriesId(1)],
+            cpu_package: 0,
+            more_cpus: vec![(1, SeriesId(2))],
+            cpu_loads: vec![(SeriesId(3), 8), (SeriesId(4), 56)],
+            ..Sources::default()
+        };
+        let all = |v: f32, n: u16| (0..n).map(|c| (c, v)).collect::<Vec<(u16, f32)>>();
+        let (a, b) = (env(1, &all(100.0, 4), &[]), env(2, &all(50.0, 2), &[]));
+        let (busy, idle) = (env(3, &all(1.0, 4), &[]), env(4, &all(0.0, 4), &[]));
+        let data = SeriesData {
+            tier: perfy_wire::ui::Tier::Raw,
+            series: vec![a.0, b.0, busy.0, idle.0],
+        };
+        let psu = titanium_1000();
+        let d = derive(
+            &psu,
+            &s,
+            &grid,
+            whole(&grid),
+            &data,
+            &ColumnMeans::means_only(vec![a.1, b.1, busy.1, idle.1]),
+            &FormatProfile::en_us(),
+        );
+        let wall = |cpu: f64| {
+            power::estimate(
+                &psu,
+                &Inputs {
+                    cpu_w: Some(cpu),
+                    gpu_w: vec![],
+                    load: Some(0.125),
+                },
+            )
+            .expect("an estimate")
+            .wall_w
+        };
+        let walls: Vec<f64> = d.points.iter().map(|(_, w)| *w).collect();
+        assert_eq!(
+            (walls, d.left_out, d.left_out_us),
+            (
+                vec![wall(150.0), wall(150.0), wall(100.0), wall(100.0)],
+                vec![1],
+                120 * S
+            )
         );
     }
 }

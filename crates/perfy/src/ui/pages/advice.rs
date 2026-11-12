@@ -373,18 +373,30 @@ pub fn title_of(reply: &AdviceReply, id: &str) -> String {
         .map_or_else(|| id.to_owned(), |i| i.title.as_str().to_owned())
 }
 
-/// The rank of `item`'s score among the scored items of its section: (rank, count), 1 the highest; `None` without a
-/// score. Equal scores share a rank.
-pub fn rank(item: &AdviceItem, section: &[AdviceItem]) -> Option<(usize, usize)> {
-    let score = item.score.filter(|s| s.is_finite())?;
-    let scored: Vec<f32> = section
+/// The rank of `item` among the scored items `shown` (its section's items on screen, in the page's order): (rank,
+/// count), its place in that order, 1 the first (LV-11, the user's pick of 2026-11-04: the rank was the score's place
+/// among all items of the section, so with the first one under All only, or an alert above a higher score, the
+/// list read "Rank 2 of 2" first). Neighbours with equal scores share a rank; `None` without a score or when `item`
+/// is not shown.
+pub fn rank(item: &AdviceItem, shown: &[&AdviceItem]) -> Option<(usize, usize)> {
+    item.score.filter(|s| s.is_finite())?;
+    let scored: Vec<&AdviceItem> = shown
         .iter()
-        .filter_map(|i| i.score.filter(|s| s.is_finite()))
+        .copied()
+        .filter(|i| i.score.is_some_and(f32::is_finite))
         .collect();
-    Some((
-        1 + scored.iter().filter(|s| **s > score).count(),
-        scored.len(),
-    ))
+    let mut rank = 0;
+    let mut previous: Option<f32> = None;
+    for (n, i) in scored.iter().enumerate() {
+        if previous != i.score {
+            rank = n + 1;
+        }
+        previous = i.score;
+        if std::ptr::eq(*i, item) {
+            return Some((rank, scored.len()));
+        }
+    }
+    None
 }
 
 /// The status chip's shape.
@@ -484,17 +496,23 @@ fn chip(ui: &mut egui::Ui, id: &str, item: &AdviceItem) {
     });
 }
 
+/// The hover text of a rank line: what orders the `count` ranked items shown `of` a section.
+pub fn rank_reason(count: usize, of: &str) -> String {
+    format!(
+        "Its place among the {count} ranked items shown {of}: alerts first, then advice and early signals; within \
+         each, the cheapest to act on first, then by how much of the time it limited the workload, how severe it is \
+         and how sure Perfy is"
+    )
+}
+
 /// The rank line of a scored item, its formula in the hover text and the accessible description.
-fn rank_line(ui: &mut egui::Ui, id: &str, item: &AdviceItem, section: &[AdviceItem], of: &str) {
-    let Some((rank, count)) = rank(item, section) else {
+fn rank_line(ui: &mut egui::Ui, id: &str, item: &AdviceItem, shown: &[&AdviceItem], of: &str) {
+    let Some((rank, count)) = rank(item, shown) else {
         return;
     };
     let text = format!("Rank {rank} of {count} {of}");
     // H2-05: the reason in words; the score and its formula stay in the CLI report.
-    let formula = format!(
-        "Ranked by how much of the time this limited the workload, how severe it is and how sure Perfy is, \
-         lowered by what it costs to act on it; this orders the {count} ranked items {of}"
-    );
+    let formula = rank_reason(count, of);
     let r = widgets::named_value(ui, &format!("{id} rank"), &text, false);
     ui.ctx()
         .accesskit_node_builder(r.id, |node| node.set_description(formula.clone()));
@@ -603,14 +621,14 @@ fn item_card(
     ui: &mut egui::Ui,
     reply: &AdviceReply,
     item: &AdviceItem,
-    section: &[AdviceItem],
+    shown: &[&AdviceItem],
     of: &str,
     link: Option<&HistoryLink>,
     why: Option<&str>,
 ) {
     let id = safe(item.id.as_str());
     let name = safe(item.title.as_str());
-    egui::Frame::group(ui.style())
+    crate::ui::kit::card_frame(ui)
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -630,7 +648,7 @@ fn item_card(
                 )
                 .on_hover_text(sentence(&all.join(", ")));
             }
-            rank_line(ui, &id, item, section, of);
+            rank_line(ui, &id, item, shown, of);
             widgets::named_value(
                 ui,
                 &format!("{id} summary"),
@@ -840,11 +858,11 @@ fn items(
     let inputs = crate::ui::pages::learn::Inputs::of(app);
     let machine = inputs.machine();
     let lessons = crate::ui::learn::catalogue();
-    for item in shown {
+    for item in &shown {
         let why = lessons
             .for_rule(&machine, crate::ui::learn::rule_of(item.id.as_str()))
             .map(|l| l.id.as_str());
-        item_card(ui, reply, item, list, of, link.as_ref(), why);
+        item_card(ui, reply, item, &shown, of, link.as_ref(), why);
     }
 }
 
@@ -1143,11 +1161,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     // ADVICE-BG: the result's age, under the heading.
     if let Some(Ok(at)) = app.advice.data.as_ref().map(|d| d.as_ref().map(|r| r.at)) {
         let (age, old) = as_of(app, at);
-        ui.horizontal_wrapped(|ui| {
+        widgets::with_dot(ui, (old).then(|| widgets::warn_colour(ui)), |ui| {
             // LA-06: the dot carries the warning, the explanation is plain (one pattern for a warning line).
-            if old {
-                widgets::dot(ui, widgets::warn_colour(ui));
-            }
             let r = ui.label(RichText::new(&age).color(ui.visuals().text_color()));
             r.widget_info(|| {
                 let mut w =
@@ -1766,22 +1781,26 @@ mod tests {
         assert_eq!(ids, ["I6", "I3", "I7", "I5", "I2", "I4", "I0", "I1"]);
     }
 
-    /// UIR-D19: the score is a rank within its section; equal scores share it; no score, no rank.
+    /// UIR-D19, LV-11: the rank is the place among the scored items shown, in their order (not the score's place):
+    /// neighbours with equal scores share it; no score or not shown, no rank.
     #[test]
-    fn a_score_is_ranked_within_its_section() {
+    fn a_rank_is_the_place_among_the_scored_items_shown() {
         let scored = |s: Option<f32>| AdviceItem { score: s, ..item() };
-        let list = vec![
+        let list = [
             scored(Some(0.031)),
             scored(Some(0.102)),
             scored(None),
-            scored(Some(0.031)),
+            scored(Some(0.102)),
             scored(Some(f32::NAN)),
+            scored(Some(0.5)),
         ];
-        assert_eq!(rank(&list[1], &list), Some((1, 3)));
-        assert_eq!(rank(&list[0], &list), Some((2, 3)));
-        assert_eq!(rank(&list[3], &list), Some((2, 3)));
-        assert_eq!(rank(&list[2], &list), None);
-        assert_eq!(rank(&list[4], &list), None);
+        let shown: Vec<&AdviceItem> = list[..5].iter().collect();
+        assert_eq!(rank(&list[0], &shown), Some((1, 3)));
+        assert_eq!(rank(&list[1], &shown), Some((2, 3)));
+        assert_eq!(rank(&list[3], &shown), Some((2, 3)));
+        assert_eq!(rank(&list[2], &shown), None);
+        assert_eq!(rank(&list[4], &shown), None);
+        assert_eq!(rank(&list[5], &shown), None, "not shown");
     }
 
     /// DEC-138: the early-advice line names the missing time or sessions with the remainder; none once the minimum

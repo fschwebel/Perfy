@@ -170,6 +170,53 @@ impl Topology {
             vcache: None,
             facts: CpuFacts::default(),
         }
+        .with_facts(CpuFacts::default(), None)
+    }
+
+    /// This topology with the inventory's CPU `facts` and the relative V-Cache CCD `vcache`; the facts learn the
+    /// packages of the topology's keys too, so that a machine with several processors is known as one without an
+    /// inventory (DEC-190).
+    pub fn with_facts(mut self, facts: CpuFacts, vcache: Option<u16>) -> Topology {
+        let packages: Vec<u16> = self.ccds.iter().map(|c| c.package).collect();
+        self.facts = facts.with_packages(packages);
+        self.vcache = vcache;
+        self
+    }
+
+    /// The packages of the topology, ascending.
+    pub fn packages(&self) -> Vec<u16> {
+        let set: BTreeSet<u16> = self.ccds.iter().map(|c| c.package).collect();
+        set.into_iter().collect()
+    }
+
+    /// Whether the machine has several processors (packages), by the topology or the facts (DEC-190).
+    pub fn several_packages(&self) -> bool {
+        self.facts.several_packages()
+    }
+
+    /// The number of the colour of group `ccd` of `package` ([`CpuRole::Ccd`]): its group number on a machine
+    /// with one processor; on several, the groups of the earlier packages come first, so that no two groups of the
+    /// machine share a colour (DEC-190).
+    pub fn colour_number(&self, package: u16, ccd: u16) -> u16 {
+        let before: u16 = self
+            .packages()
+            .into_iter()
+            .filter(|p| *p < package)
+            .map(|p| {
+                self.ccds
+                    .iter()
+                    .filter(|c| c.package == p)
+                    .map(|c| c.ccd.saturating_add(1))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .fold(0u16, u16::saturating_add);
+        ccd.saturating_add(before)
+    }
+
+    /// The number of logical processors of `package`.
+    pub fn package_logical_count(&self, package: u16) -> usize {
+        self.logical().filter(|l| l.package == package).count()
     }
 
     /// Logical processors in the order CCD > core > SMT (the rows of the History heat strip).
@@ -192,35 +239,47 @@ impl Topology {
         self.logical().find(|l| l.lp == lp)
     }
 
-    /// Whether group `ccd` of package 0 carries the V-Cache mark: by the L3 facts when the vendor is known
-    /// ([`CpuFacts::is_vcache`]), else by the relative rule of [`Topology::vcache`].
-    pub fn is_vcache(&self, ccd: u16) -> bool {
-        self.facts.is_vcache(0, ccd, self.vcache)
+    /// Whether group `ccd` of `package` carries the V-Cache mark: by the L3 facts when the vendor is known
+    /// ([`CpuFacts::is_vcache`]), else by the relative rule of [`Topology::vcache`] (package 0 only).
+    pub fn is_vcache(&self, package: u16, ccd: u16) -> bool {
+        self.facts.is_vcache(package, ccd, self.vcache)
     }
 
-    /// The name of group `ccd` of package 0 with the V-Cache mark ([`CpuFacts::group_label`]): "CCD 0", "P-cores",
-    /// "E-cores 2", "All cores".
-    pub fn label(&self, ccd: u16) -> String {
-        self.facts.group_label(0, ccd, self.vcache)
+    /// The name of group `ccd` of `package` with the V-Cache mark ([`CpuFacts::group_label`]): "CCD 0", "P-cores",
+    /// "E-cores 2", "All cores"; "All cores (P2)" on a machine with several processors (DEC-190).
+    pub fn label(&self, package: u16, ccd: u16) -> String {
+        self.facts.group_label(package, ccd, self.vcache)
     }
 
     /// [`Topology::label`] without the L3 size of a one-group V-Cache part ([`CpuFacts::short_group_label`]).
-    pub fn short_label(&self, ccd: u16) -> String {
-        self.facts.short_group_label(0, ccd, self.vcache)
+    pub fn short_label(&self, package: u16, ccd: u16) -> String {
+        self.facts.short_group_label(package, ccd, self.vcache)
     }
 
-    /// The kind of group `ccd` of package 0.
-    pub fn kind(&self, ccd: u16) -> GroupKind {
-        self.facts.kind(0, ccd)
+    /// The kind of group `ccd` of `package`.
+    pub fn kind(&self, package: u16, ccd: u16) -> GroupKind {
+        self.facts.kind(package, ccd)
     }
 
-    /// Whether the only group of package 0 is "All cores" (kind `cores`): no group level is shown.
+    /// Whether the machine has one group, "All cores" (kind `cores`): no group level is shown. A machine with two
+    /// processors has two groups (DEC-190).
     pub fn is_single_group(&self) -> bool {
-        self.ccds.iter().filter(|c| c.package == 0).count() == 1
-            && self
-                .ccds
-                .iter()
-                .any(|c| c.package == 0 && self.kind(c.ccd) == GroupKind::Cores)
+        matches!(self.ccds.as_slice(), [c] if self.kind(c.package, c.ccd) == GroupKind::Cores)
+    }
+
+    /// Whether a table names the group of each core: not on a one-group CPU, nor when every processor has one group
+    /// of all cores (the core names carry the processor's mark then, DEC-190).
+    pub fn names_groups(&self) -> bool {
+        let packages = self.packages();
+        let one_each = !packages.is_empty()
+            && packages.iter().all(|p| {
+                let mut groups = self.ccds.iter().filter(|c| c.package == *p);
+                match (groups.next(), groups.next()) {
+                    (Some(c), None) => self.kind(c.package, c.ccd) == GroupKind::Cores,
+                    _ => false,
+                }
+            });
+        !one_each
     }
 
     /// The heading of the column of group names: "CCD" when the CPU has CCDs (or no facts say otherwise), else
@@ -229,7 +288,7 @@ impl Topology {
         let ccds = self
             .ccds
             .iter()
-            .any(|c| self.facts.kind(c.package, c.ccd) == GroupKind::Ccd);
+            .any(|c| self.kind(c.package, c.ccd) == GroupKind::Ccd);
         if ccds || self.ccds.is_empty() {
             "CCD"
         } else {
@@ -246,15 +305,16 @@ impl Topology {
         }
     }
 
-    /// The name of core `core` in group `ccd` ([`CpuFacts::core_label`]): "Core 5", "P-core 3", "E-core 12".
-    pub fn core_name(&self, ccd: u16, core: u16) -> String {
-        self.facts.core_label(0, ccd, core)
+    /// The name of core `core` in group `ccd` of `package` ([`CpuFacts::core_label`]): "Core 5", "P-core 3",
+    /// "E-core 12"; "Core 24 (P2)" on a machine with several processors (DEC-190).
+    pub fn core_name(&self, package: u16, ccd: u16, core: u16) -> String {
+        self.facts.core_label(package, ccd, core)
     }
 
     /// The position of `l` in words: the group (when the core name does not carry it), the core and the sibling
     /// ([`Position`]); the one source of the hover texts of every view.
     pub fn position(&self, l: &Logical) -> Position {
-        let kind = self.kind(l.ccd);
+        let kind = self.kind(l.package, l.ccd);
         let siblings = self
             .ccds
             .iter()
@@ -267,24 +327,31 @@ impl Topology {
             (self.facts.uses_smt(l.package, l.ccd) || siblings > 1)
                 .then(|| format!("{} {}", self.facts.sibling_term(l.package, l.ccd), l.smt))
         };
-        let core = self.core_name(l.ccd, l.core);
+        // The processor is named once, before the group (DEC-190): the group and core names carry no mark here.
+        let processor = self.several_packages().then(|| processor_mark(l.package));
+        let core = self.facts.core_name(l.package, l.ccd, l.core);
+        let group = || Some(self.facts.group_name(l.package, l.ccd, self.vcache, true));
         match kind {
             GroupKind::Ccd => Position {
-                group: Some(self.label(l.ccd)),
+                processor,
+                group: group(),
                 core: format!("core {}", l.core),
                 sibling: thread(l),
             },
             GroupKind::Cores => Position {
+                processor,
                 group: None,
                 core: format!("core {}", l.core),
                 sibling: thread(l),
             },
             GroupKind::PCores => Position {
+                processor,
                 group: None,
                 core,
                 sibling: thread(l),
             },
             GroupKind::ECluster => Position {
+                processor,
                 group: None,
                 core,
                 sibling: Some(format!(
@@ -293,7 +360,8 @@ impl Topology {
                 )),
             },
             GroupKind::Unknown => Position {
-                group: Some(self.label(l.ccd)),
+                processor,
+                group: group(),
                 core: format!("core {}", l.core),
                 sibling: thread(l),
             },
@@ -360,6 +428,10 @@ const VCACHE_MIN_L3: u64 = 64 << 20;
 pub struct CpuFacts {
     vendor: Vendor,
     groups: BTreeMap<(u16, u16), GroupFacts>,
+    /// The packages of the series keys ([`CpuFacts::with_packages`]), or of the group facts for the inventory rows
+    /// ([`CpuFacts::with_fact_packages`]). A group fact alone does not make the window's machine one of several
+    /// processors: a stale or absurd fact (`cpu.pkg65535.ccd0.kind`) changes no label of the live values.
+    packages: BTreeSet<u16>,
 }
 
 /// The package, group and field of a group fact key, `cpu.pkgP.ccdC.<field>`.
@@ -397,6 +469,35 @@ impl CpuFacts {
 
     pub fn vendor(&self) -> Vendor {
         self.vendor
+    }
+
+    /// These facts with the packages `packages` added (the packages of the series keys, which a machine without an
+    /// inventory has too).
+    pub fn with_packages(mut self, packages: impl IntoIterator<Item = u16>) -> CpuFacts {
+        self.packages.extend(packages);
+        self
+    }
+
+    /// These facts with the packages of their own group facts added: the inventory rows name the processor of each
+    /// fact they show.
+    pub fn with_fact_packages(self) -> CpuFacts {
+        let packages: Vec<u16> = self.groups.keys().map(|(p, _)| *p).collect();
+        self.with_packages(packages)
+    }
+
+    /// Whether the machine has several processors (packages): then every group and core name carries its
+    /// processor's mark, "(P1)" (DEC-190).
+    pub fn several_packages(&self) -> bool {
+        self.packages.len() > 1
+    }
+
+    /// `label` with the mark of `package`'s processor, "All cores (P2)", on a machine with several processors.
+    pub fn processor_marked(&self, package: u16, label: String) -> String {
+        if self.several_packages() {
+            format!("{label} ({})", processor_mark(package))
+        } else {
+            label
+        }
     }
 
     /// The kind of group `ccd` of `package`: the fact when there is one (a `ccd` kind on an Intel part contradicts
@@ -469,6 +570,18 @@ impl CpuFacts {
         relative: Option<u16>,
         l3_size: bool,
     ) -> String {
+        self.processor_marked(package, self.group_name(package, ccd, relative, l3_size))
+    }
+
+    /// The name of group `ccd` of `package` without the processor's mark (the group label of a machine with one
+    /// processor); `l3_size` adds the L3 size of a one-group V-Cache part.
+    pub fn group_name(
+        &self,
+        package: u16,
+        ccd: u16,
+        relative: Option<u16>,
+        l3_size: bool,
+    ) -> String {
         let mark = self.is_vcache(package, ccd, relative);
         match self.kind(package, ccd) {
             GroupKind::Ccd => ccd_label(ccd, mark),
@@ -494,8 +607,14 @@ impl CpuFacts {
         }
     }
 
-    /// The name of core `core` in group `ccd`: "Core 5" (AMD, and Intel without E-cores), "P-core 3", "E-core 12".
+    /// The name of core `core` in group `ccd`: "Core 5" (AMD, and Intel without E-cores), "P-core 3", "E-core 12";
+    /// "Core 24 (P2)" on a machine with several processors (DEC-190).
     pub fn core_label(&self, package: u16, ccd: u16, core: u16) -> String {
+        self.processor_marked(package, self.core_name(package, ccd, core))
+    }
+
+    /// [`CpuFacts::core_label`] without the processor's mark.
+    pub fn core_name(&self, package: u16, ccd: u16, core: u16) -> String {
         match self.kind(package, ccd) {
             GroupKind::PCores => format!("P-core {core}"),
             GroupKind::ECluster => format!("E-core {core}"),
@@ -536,6 +655,8 @@ fn marked(label: String, mark: bool) -> String {
 /// ("P-core 2") or there is one group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Position {
+    /// The processor's mark, "P2", on a machine with several processors (DEC-190).
+    pub processor: Option<String>,
     pub group: Option<String>,
     /// "core 5", "P-core 2", "E-core 12".
     pub core: String,
@@ -544,21 +665,27 @@ pub struct Position {
 }
 
 impl Position {
-    /// "CPU 11 · CCD 0 · core 5 · SMT 1".
+    /// "CPU 11 · CCD 0 · core 5 · SMT 1"; "CPU 50 · P2 · core 26 · thread 0" on a machine with several processors.
     pub fn tooltip(&self, lp: u16) -> String {
         let mut parts = vec![logical_label(lp)];
+        parts.extend(self.processor.clone());
         parts.extend(self.group.clone());
         parts.push(self.core.clone());
         parts.extend(self.sibling.clone());
         parts.join(" \u{b7} ")
     }
 
-    /// "CPU 11 (CCD 0 core 5, SMT 1)".
+    /// "CPU 11 (CCD 0 core 5, SMT 1)"; "CPU 50 (P2 core 26, thread 0)" on a machine with several processors.
     pub fn cell_name(&self, lp: u16) -> String {
-        let place = match &self.group {
-            Some(group) => format!("{group} {}", self.core),
-            None => self.core.clone(),
-        };
+        let place = [
+            self.processor.clone(),
+            self.group.clone(),
+            Some(self.core.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
         match &self.sibling {
             Some(sibling) => format!("{} ({place}, {sibling})", logical_label(lp)),
             None => format!("{} ({place})", logical_label(lp)),
@@ -570,11 +697,7 @@ impl Topology {
     /// A row-group label of the History heat strip, "CCD 0 · cores 0–7" ([`ccd_cores_label`] with this topology's
     /// group name): "P-cores · cores 0–7", "All cores · cores 0–15".
     pub fn group_cores_label(&self, ccd: &Ccd) -> String {
-        let head = if ccd.package == 0 {
-            self.label(ccd.ccd)
-        } else {
-            self.facts.group_label(ccd.package, ccd.ccd, None)
-        };
+        let head = self.label(ccd.package, ccd.ccd);
         match (ccd.cores.first(), ccd.cores.last()) {
             (Some(a), Some(b)) if a.core != b.core => {
                 format!("{head} \u{b7} cores {}\u{2013}{}", a.core, b.core)
@@ -588,6 +711,23 @@ impl Topology {
 /// The finite values of `values`.
 fn finite(values: impl IntoIterator<Item = f64>) -> impl Iterator<Item = f64> {
     values.into_iter().filter(|v| v.is_finite())
+}
+
+/// The mean of the finite `values` weighted by their logical processors (DEC-190: the machine's load from the
+/// processors' loads); equal weights when any weight is 0; `None` without a value.
+pub fn weighted_mean(values: &[(f64, usize)]) -> Option<f64> {
+    let finite: Vec<(f64, usize)> = values
+        .iter()
+        .copied()
+        .filter(|(v, _)| v.is_finite())
+        .collect();
+    if finite.iter().all(|(_, w)| *w > 0) {
+        let total: f64 = finite.iter().map(|(_, w)| *w as f64).sum();
+        let sum: f64 = finite.iter().map(|(v, w)| v * *w as f64).sum();
+        (total > 0.0).then(|| sum / total)
+    } else {
+        mean(finite.iter().map(|(v, _)| *v))
+    }
 }
 
 /// The mean; `None` without a value.
@@ -743,6 +883,16 @@ pub fn throttle_text(value: f64) -> String {
         names.push(format!("{unknown} unknown"));
     }
     names.join(", ")
+}
+
+/// "P2": the mark of `package`'s processor on a machine with several processors (DEC-190).
+pub fn processor_mark(package: u16) -> String {
+    format!("P{}", u32::from(package) + 1)
+}
+
+/// "Processor 2": the name of `package` on a machine with several processors (DEC-190).
+pub fn processor_label(package: u16) -> String {
+    format!("Processor {}", u32::from(package) + 1)
 }
 
 /// "Core 5".
@@ -1187,7 +1337,7 @@ mod tests {
     #[test]
     fn the_kind_facts_name_the_groups_of_a_hybrid_intel_part() {
         let t = topology_13900k();
-        let labels: Vec<String> = (0..5).map(|g| t.label(g)).collect();
+        let labels: Vec<String> = (0..5).map(|g| t.label(0, g)).collect();
         assert_eq!(
             labels,
             [
@@ -1198,8 +1348,8 @@ mod tests {
                 "E-cores 4"
             ]
         );
-        assert_eq!(t.core_name(0, 3), "P-core 3");
-        assert_eq!(t.core_name(3, 12), "E-core 12");
+        assert_eq!(t.core_name(0, 0, 3), "P-core 3");
+        assert_eq!(t.core_name(0, 3, 12), "E-core 12");
         let (cpu5, cpu20) = (t.find(5).expect("CPU 5"), t.find(20).expect("CPU 20"));
         assert_eq!(t.tooltip(&cpu5), "CPU 5 · P-core 2 · thread 1");
         assert_eq!(t.tooltip(&cpu20), "CPU 20 · E-core 12 · cluster 2");
@@ -1212,7 +1362,7 @@ mod tests {
         let all: Vec<String> = t
             .logical()
             .map(|l| t.tooltip(&l))
-            .chain((0..5).map(|g| t.label(g)))
+            .chain((0..5).map(|g| t.label(0, g)))
             .chain(t.ccds.iter().map(|c| t.group_cores_label(c)))
             .collect();
         assert!(
@@ -1245,16 +1395,16 @@ mod tests {
         let keys = keys_hx370();
         let mut t = Topology::from_keys(keys.iter().map(String::as_str));
         t.facts = group_facts("AuthenticAMD", &[("p_cores", 16), ("e_cluster", 8)]);
-        let labels: Vec<String> = (0..2).map(|g| t.label(g)).collect();
+        let labels: Vec<String> = (0..2).map(|g| t.label(0, g)).collect();
         assert_eq!(labels, ["Core group 0", "Core group 1"]);
-        assert_eq!(t.core_name(0, 3), "Core 3");
-        assert_eq!(t.core_name(1, 7), "Core 7");
+        assert_eq!(t.core_name(0, 0, 3), "Core 3");
+        assert_eq!(t.core_name(0, 1, 7), "Core 7");
         let cpu15 = t.find(15).expect("CPU 15");
         assert_eq!(t.tooltip(&cpu15), "CPU 15 · Core group 1 · core 7 · SMT 1");
         let all: Vec<String> = t
             .logical()
             .map(|l| t.tooltip(&l))
-            .chain((0..2).map(|g| t.label(g)))
+            .chain((0..2).map(|g| t.label(0, g)))
             .chain(t.ccds.iter().map(|c| t.group_cores_label(c)))
             .collect();
         assert!(
@@ -1265,8 +1415,8 @@ mod tests {
         // The same kinds on Intel keep Intel's names.
         let mut intel = Topology::from_keys(keys.iter().map(String::as_str));
         intel.facts = group_facts("GenuineIntel", &[("p_cores", 16), ("e_cluster", 8)]);
-        assert_eq!(intel.label(0), "P-cores");
-        assert_eq!(intel.label(1), "E-cores 1");
+        assert_eq!(intel.label(0, 0), "P-cores");
+        assert_eq!(intel.label(0, 1), "E-cores 1");
     }
 
     /// One group: "All cores", no group level, the V-Cache fact in the name; Intel threads read "thread".
@@ -1280,15 +1430,98 @@ mod tests {
         let cpu11 = t.find(11).expect("CPU 11");
         t.facts = group_facts("AuthenticAMD", &[("cores", 96)]);
         assert!(t.is_single_group());
-        assert_eq!(t.label(0), "All cores (V-Cache, 96 MiB L3)");
+        assert_eq!(t.label(0, 0), "All cores (V-Cache, 96 MiB L3)");
         assert_eq!(t.tooltip(&cpu11), "CPU 11 · core 5 · SMT 1");
         t.facts = group_facts("AuthenticAMD", &[("cores", 16)]);
-        assert_eq!(t.label(0), "All cores");
+        assert_eq!(t.label(0, 0), "All cores");
         t.facts = group_facts("GenuineIntel", &[("cores", 18)]);
-        assert_eq!(t.label(0), "All cores");
+        assert_eq!(t.label(0, 0), "All cores");
         assert_eq!(t.tooltip(&cpu11), "CPU 11 · core 5 · thread 1");
-        assert_eq!(t.core_name(0, 5), "Core 5");
+        assert_eq!(t.core_name(0, 0, 5), "Core 5");
         assert_eq!(t.group_cores_label(&t.ccds[0]), "All cores · cores 0–7");
+    }
+
+    /// The keys of two processors of 4 cores with 2 threads each, numbered as the collector numbers them: cores and
+    /// logical processors across the machine (core 4 and CPU 8 are the first of package 1).
+    fn keys_two_packages() -> Vec<String> {
+        let mut keys = Vec::new();
+        for core in 0..8u16 {
+            let package = core / 4;
+            keys.push(EntityKey::cpu_core(package, 0, core).as_str().to_owned());
+            for t in 0..2u16 {
+                let key = EntityKey::cpu_logical(package, 0, core, core * 2 + t);
+                keys.push(key.as_str().to_owned());
+            }
+        }
+        keys
+    }
+
+    /// The facts of `keys_two_packages` as the collector writes them: one group of all cores per package.
+    fn two_package_facts() -> CpuFacts {
+        CpuFacts::from_items([
+            ("cpu.vendor", "GenuineIntel"),
+            ("cpu.pkg0.ccd0.kind", "cores"),
+            ("cpu.pkg1.ccd0.kind", "cores"),
+        ])
+    }
+
+    /// DEC-190: on two processors every group and core name carries its processor's mark, the hover names the
+    /// processor once, the group colours differ, and no table names the one group of each processor.
+    #[test]
+    fn two_processors_mark_every_group_and_core() {
+        let keys = keys_two_packages();
+        let t = Topology::from_keys(keys.iter().map(String::as_str))
+            .with_facts(two_package_facts(), None);
+        assert!(t.several_packages());
+        assert_eq!(
+            [t.label(0, 0), t.label(1, 0)],
+            ["All cores (P1)", "All cores (P2)"]
+        );
+        assert_eq!(
+            [t.core_name(0, 0, 3), t.core_name(1, 0, 4)],
+            ["Core 3 (P1)", "Core 4 (P2)"]
+        );
+        let cpu9 = t.find(9).expect("CPU 9");
+        assert_eq!(t.tooltip(&cpu9), "CPU 9 · P2 · core 4 · thread 1");
+        assert_eq!(
+            t.position(&cpu9).cell_name(9),
+            "CPU 9 (P2 core 4, thread 1)"
+        );
+        assert_eq!([t.colour_number(0, 0), t.colour_number(1, 0)], [0, 1]);
+        assert!(!t.is_single_group() && !t.names_groups());
+        assert_eq!(
+            [t.package_logical_count(0), t.package_logical_count(1)],
+            [8, 8]
+        );
+    }
+
+    /// DEC-190: the series keys alone make a machine of two processors (no inventory yet); a group fact alone does
+    /// not (AGENTS.md §15: a stale or absurd fact changes no label), and one processor keeps every name unmarked.
+    #[test]
+    fn the_keys_alone_tell_two_processors_and_one_stays_unmarked() {
+        let keys = keys_two_packages();
+        let t = Topology::from_keys(keys.iter().map(String::as_str));
+        assert_eq!(t.core_name(1, 0, 4), "Core 4 (P2)");
+        let one: Vec<&str> = keys
+            .iter()
+            .map(String::as_str)
+            .filter(|k| k.starts_with("cpu/pkg0/"))
+            .collect();
+        let t = Topology::from_keys(one).with_facts(two_package_facts(), None);
+        assert!(
+            !t.several_packages(),
+            "a fact of package 1 without its series"
+        );
+        let alone = Topology::from_keys(keys_2x8x2().iter().map(String::as_str)).with_facts(
+            group_facts("AuthenticAMD", &[("ccd", 32), ("ccd", 32)]),
+            None,
+        );
+        assert!(!alone.several_packages());
+        assert_eq!(alone.label(0, 1), "CCD 1");
+        assert_eq!(alone.core_name(0, 1, 9), "Core 9");
+        assert_eq!(alone.colour_number(0, 1), 1);
+        let cpu11 = alone.find(11).expect("CPU 11");
+        assert_eq!(alone.tooltip(&cpu11), "CPU 11 · CCD 0 · core 5 · SMT 1");
     }
 
     /// PG-08: the short label of Now's narrow group table leaves out the L3 size of a one-group V-Cache part only.
@@ -1300,11 +1533,11 @@ mod tests {
             .collect();
         let mut t = Topology::from_keys(keys.iter().map(String::as_str));
         t.facts = group_facts("AuthenticAMD", &[("cores", 96)]);
-        let one = (t.label(0), t.short_label(0));
+        let one = (t.label(0, 0), t.short_label(0, 0));
         t.facts = group_facts("AuthenticAMD", &[("ccd", 96), ("ccd", 32)]);
-        let ccd = (t.label(0), t.short_label(0));
+        let ccd = (t.label(0, 0), t.short_label(0, 0));
         t.facts = group_facts("GenuineIntel", &[("p_cores", 36)]);
-        let intel = (t.label(0), t.short_label(0));
+        let intel = (t.label(0, 0), t.short_label(0, 0));
         assert_eq!(
             [one, ccd, intel],
             [

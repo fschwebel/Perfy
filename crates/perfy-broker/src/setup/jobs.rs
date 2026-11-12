@@ -225,9 +225,15 @@ fn restore_reader(ctx: &Ctx, key: &regsetup::WriteKey, prev: &str) {
     }
 }
 
-/// `S-1-5-21-<a>-<b>-<c>-<rid>`, each part a decimal 32-bit number without a leading zero.
+/// The prefixes of a user account SID: a local or domain account (`S-1-5-21-`) and a Microsoft Entra ID account
+/// (`S-1-12-1-`, the signed-in user of an Entra-joined PC; item 211, D-08). Both are followed by four
+/// sub-authorities; well-known, service and group SIDs never have either prefix.
+pub const READER_PREFIXES: [&str; 2] = ["S-1-5-21-", "S-1-12-1-"];
+
+/// `S-1-5-21-<a>-<b>-<c>-<rid>` or `S-1-12-1-<a>-<b>-<c>-<d>`, each part a decimal 32-bit number without a leading
+/// zero.
 pub fn valid_reader_shape(sid: &str) -> bool {
-    let Some(rest) = sid.strip_prefix("S-1-5-21-") else {
+    let Some(rest) = READER_PREFIXES.iter().find_map(|p| sid.strip_prefix(p)) else {
         return false;
     };
     let parts: Vec<&str> = rest.split('-').collect();
@@ -242,11 +248,11 @@ pub fn valid_reader_shape(sid: &str) -> bool {
 }
 
 /// Validates the reader: shape, a user account (`SidTypeUser`), a profile on this machine; returns the
-/// account for the log. Service, local-system and other well-known SIDs never have the S-1-5-21 shape.
+/// account for the log. Service, local-system and other well-known SIDs never have a reader shape.
 pub fn validate_reader(sys: &dyn System, sid: &str) -> Result<String, String> {
     if !valid_reader_shape(sid) {
         return Err(format!(
-            "READER_SID {sid:?} is not a local or domain user SID (S-1-5-21-...)"
+            "READER_SID {sid:?} is not a local, domain or Microsoft Entra user SID (S-1-5-21-... or S-1-12-1-...)"
         ));
     }
     let account = sys
@@ -503,21 +509,18 @@ const BROKER_OFF: &str = "broker-off";
 
 /// The SDK folder `RMSDK_DIR` names, validated (SG3b-10): exactly the pinned folder of the allow-listed SDK
 /// build ([`plan::RMSDK_DIR`], compared without case and without a trailing backslash); empty keeps a stored
-/// value that is itself the pinned folder (a major upgrade without the property). Anything else, including no
-/// value at all, refuses the Broker feature.
-pub fn rmsdk_dir(given: &str, stored: Option<&str>) -> Result<String, String> {
+/// value that is itself the pinned folder (a major upgrade without the property); empty without a stored value
+/// means the SDK is not configured (`None`), which the Broker feature allows since item 211 (D-03: PawnIO alone,
+/// on a PC without the AMD SDK; the package passes the pinned folder on an AMD CPU, `SetPerfyRmsdkDefault`).
+/// Anything else refuses the Broker feature.
+pub fn rmsdk_dir(given: &str, stored: Option<&str>) -> Result<Option<String>, String> {
     let (value, origin) = match (given, stored) {
         ("", Some(s)) => (s, "the stored RmsdkDir"),
-        ("", None) => {
-            return Err(
-                "RMSDK_DIR is required with the Broker feature (the Ryzen Master Monitoring SDK's bin folder)"
-                    .to_owned(),
-            );
-        }
+        ("", None) => return Ok(None),
         (g, _) => (g, "RMSDK_DIR"),
     };
     if same_path(value, plan::RMSDK_DIR) && !value.ends_with('\\') {
-        Ok(plan::RMSDK_DIR.to_owned())
+        Ok(Some(plan::RMSDK_DIR.to_owned()))
     } else {
         Err(format!(
             "{origin} {value:?} is not the allow-listed SDK folder {:?}",
@@ -589,8 +592,9 @@ fn restore_rmsdk_dir(ctx: &Ctx, prev: Option<&str>) {
 }
 
 /// Broker added (first install, the new product of a major upgrade, or an admin feature change): the SDK
-/// folder validated and written to `HKLM\SOFTWARE\Perfy` as `RmsdkDir`, then the broker's failure actions and
-/// the read-back of its configuration. The validation comes first, so a refused folder changes nothing. The
+/// folder validated and, when configured, written to `HKLM\SOFTWARE\Perfy` as `RmsdkDir` (none: the broker
+/// reports the SDK source as not configured), then the broker's failure actions and the read-back of its
+/// configuration. The validation comes first, so a refused folder changes nothing. The
 /// value is journaled; the engine's own rollback deletes the service it installed. Last, a running collector
 /// is restarted: it starts its broker client only when the broker service exists at its own start
 /// (`broker_client::service_provider`), so after an admin feature change it would never connect. On a first
@@ -605,14 +609,22 @@ pub fn broker_on(ctx: &Ctx, text: &str) -> Result<(), String> {
         .map_err(err)?
         .ok_or("HKLM\\SOFTWARE\\Perfy does not exist (PerfyConfigure creates it)")?;
     check_service(ctx, &Expected::broker())?;
-    if stored.as_deref() != Some(dir.as_str()) {
+    if let Some(dir) = &dir
+        && stored.as_deref() != Some(dir.as_str())
+    {
         match &stored {
             Some(prev) => journal_append(ctx, BROKER_ON, &format!("rmsdk-prev:{prev}"))?,
             None => journal_append(ctx, BROKER_ON, "rmsdk-new")?,
         }
-        regsetup::set_string(&key, plan::RMSDK_DIR_VALUE, &dir).map_err(err)?;
+        regsetup::set_string(&key, plan::RMSDK_DIR_VALUE, dir).map_err(err)?;
     }
-    ctx.log(&format!("{} is {dir}", plan::RMSDK_DIR_VALUE));
+    match &dir {
+        Some(d) => ctx.log(&format!("{} is {d}", plan::RMSDK_DIR_VALUE)),
+        None => ctx.log(&format!(
+            "{} is not configured (no RMSDK_DIR)",
+            plan::RMSDK_DIR_VALUE
+        )),
+    }
     if let Some(pawnio) = &pawnio
         && stored_pawnio.as_deref() != Some(pawnio.as_str())
     {
@@ -1025,19 +1037,35 @@ mod tests {
             "S-1-5-21-01-2-3-4",
             "S-1-5-21-1-2-3-x",
             "S-1-5-21-1-2-3-4 ",
-            "S-1-12-1-1-2-3-4",
+            "S-1-12-1-1-2-3",
+            "S-1-12-1-1-2-3-4-5",
+            "S-1-12-2-1-2-3-4",
+            "S-1-12-1-01-2-3-4",
             "",
         ] {
             assert!(!valid_reader_shape(bad), "{bad}");
         }
     }
 
-    /// An independent statement of the reader shape: eight `-` parts, the prefix `S-1-5-21`, and four
-    /// 32-bit numbers each written canonically (its own decimal form: no sign, leading zero or space).
+    /// Item 211 (D-08): the signed-in user of a Microsoft Entra-joined PC (`S-1-12-1-` and four sub-authorities)
+    /// can be the reader; before, a double-clicked first install by such a user failed late in PerfyConfigure.
+    #[test]
+    fn an_entra_account_can_be_the_reader() {
+        assert!(valid_reader_shape(
+            "S-1-12-1-1111111111-2222222222-3333333333-4294967295"
+        ));
+        assert!(valid_reader_shape("S-1-12-1-0-1-2-3"));
+        let sys = Fake::installed();
+        let e = validate_reader(&sys, "S-1-12-1-1-2-3").unwrap_err();
+        assert!(e.contains("Microsoft Entra"), "{e}");
+    }
+
+    /// An independent statement of the reader shape: eight `-` parts, the prefix `S-1-5-21` or `S-1-12-1`, and
+    /// four 32-bit numbers each written canonically (its own decimal form: no sign, leading zero or space).
     fn reference_shape(sid: &str) -> bool {
         let parts: Vec<&str> = sid.split('-').collect();
         parts.len() == 8
-            && parts[..4] == ["S", "1", "5", "21"]
+            && (parts[..4] == ["S", "1", "5", "21"] || parts[..4] == ["S", "1", "12", "1"])
             && parts[4..]
                 .iter()
                 .all(|p| p.parse::<u32>().is_ok_and(|n| n.to_string() == *p))
@@ -1069,7 +1097,12 @@ mod tests {
                         _ => rng.below(5_000_000_000).to_string(),
                     })
                     .collect();
-                format!("S-1-5-21-{}", parts.join("-")).chars().collect()
+                let prefix = if rng.below(4) == 0 {
+                    "S-1-12-1"
+                } else {
+                    "S-1-5-21"
+                };
+                format!("{prefix}-{}", parts.join("-")).chars().collect()
             };
             for _ in 0..rng.below(3) {
                 let at = rng.below(text.len() as u64 + 1) as usize;
@@ -1899,13 +1932,16 @@ mod tests {
     /// empty property keeps a stored pinned value; nothing else passes.
     #[test]
     fn only_the_pinned_sdk_folder_is_accepted() {
-        assert_eq!(rmsdk_dir(SDK, None).unwrap(), SDK);
+        assert_eq!(rmsdk_dir(SDK, None).unwrap().as_deref(), Some(SDK));
         assert_eq!(
-            rmsdk_dir(&SDK.to_ascii_uppercase(), Some(r"C:\x\bin")).unwrap(),
-            SDK
+            rmsdk_dir(&SDK.to_ascii_uppercase(), Some(r"C:\x\bin"))
+                .unwrap()
+                .as_deref(),
+            Some(SDK)
         );
-        assert_eq!(rmsdk_dir("", Some(SDK)).unwrap(), SDK);
-        assert!(rmsdk_dir("", None).unwrap_err().contains("required"));
+        assert_eq!(rmsdk_dir("", Some(SDK)).unwrap().as_deref(), Some(SDK));
+        // Item 211 (D-03): no SDK folder is "not configured", as for PawnIO.
+        assert_eq!(rmsdk_dir("", None).unwrap(), None);
         assert!(
             rmsdk_dir("", Some(r"C:\Users\x\bin"))
                 .unwrap_err()
@@ -1975,7 +2011,6 @@ mod tests {
         let log = |_: &str| {};
         let c = installed_ctx(&s, &sys, &names, &log);
         assert!(broker_on(&c, &broker_data(r"C:\Users\Public\bin")).is_err());
-        assert!(broker_on(&c, &broker_data("")).is_err());
         assert!(broker_on(&c, "").is_err(), "the setter's key is required");
         assert!(
             broker_on(&c, &format!("v=1;rmsdk={SDK};pawnio=;reader={READER}")).is_err(),
@@ -2007,6 +2042,42 @@ mod tests {
         );
         assert_eq!(rmsdk_of(&c), None);
         assert!(journal(&c).unwrap().is_empty());
+    }
+
+    /// Item 211 (D-03): the broker with PawnIO alone (a PC without the AMD SDK): no RMSDK_DIR and none stored writes
+    /// PawnioDir only and still checks the service; the rollback removes it; with neither folder the broker is
+    /// installed with both sources not configured.
+    #[test]
+    fn broker_on_without_the_sdk_configures_pawnio_alone() {
+        let s = Scratch::new("broker-pawnio-alone");
+        let sys = Fake::installed();
+        let names = FixedNames(RefCell::new(0));
+        let lines = RefCell::new(Vec::new());
+        let log = |l: &str| lines.borrow_mut().push(l.to_owned());
+        let c = installed_ctx(&s, &sys, &names, &log);
+        sys.failure_actions_set.borrow_mut().clear();
+        broker_on(&c, &format!("v=1;rmsdk=;pawnio={PAWNIO}")).unwrap();
+        assert_eq!(
+            (rmsdk_of(&c), pawnio_of(&c)),
+            (None, Some(vec![PAWNIO.to_owned()]))
+        );
+        assert_eq!(*sys.failure_actions_set.borrow(), [BROKER]);
+        assert!(
+            lines
+                .borrow()
+                .iter()
+                .any(|l| l == "RmsdkDir is not configured (no RMSDK_DIR)"),
+            "{:?}",
+            lines.borrow()
+        );
+        broker_on_rollback(&c, "").unwrap();
+        assert_eq!((rmsdk_of(&c), pawnio_of(&c)), (None, None));
+        broker_on(&c, &broker_data("")).unwrap();
+        assert_eq!((rmsdk_of(&c), pawnio_of(&c)), (None, None));
+        assert!(
+            journal(&c).unwrap().is_empty(),
+            "nothing written, nothing journaled"
+        );
     }
 
     /// Broker off: RmsdkDir removed and restored by the rollback; RmsdkDisabled is kept; without a stored

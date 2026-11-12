@@ -17,6 +17,12 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 filter = "package(perfy-store) & (test(=jobs::tests::a_crash_in_the_daily_job_resumes_exactly) | test(=query::tests::raw_queries_equal_the_m4_oracle) | test(=jobs::tests::rollups_of_completed_days_equal_the_oracle_and_a_second_run_changes_nothing))"
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Item 233: `cargo xtask check --full` (integration, end of a series, release): the default profile with the
+# full-tier tests (.config/full-tier.txt, left out of the per-commit gate by its filter) and a hang limit of
+# 3 periods (180 s): the heaviest UI sweeps took 70 s alone and over 120 s beside other builds (item 234).
+[profile.full]
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 [profile.hw]
 default-filter = "test(/(^|::)hw_/)"
 fail-fast = false

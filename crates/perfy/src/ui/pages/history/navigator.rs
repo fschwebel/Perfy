@@ -1,5 +1,7 @@
-//! The History navigator (UIR-27): a strip 36 points high under the range bar that shows the first package's Load
-//! over the retained span, from one query of [`NAV_PX`] columns, with its gaps shaded. The page range is a brush on
+//! The History navigator (UIR-27): a strip 36 points high under the range bar that shows the whole machine's Load
+//! over the retained span, from one query of [`NAV_PX`] columns, with its gaps shaded: on several processors (#186,
+//! DEC-190) each column is the mean of the processors' Load weighted by their logical processors, a processor without
+//! a value in the column left out; one processor draws its Load as before. The page range is a brush on
 //! it: dragging the brush pans the range, dragging one of its edges resizes it, dragging outside it selects a new
 //! range, and a click outside it centres the range there. The range chosen applies on release, as a selection on a
 //! chart does (`ViewChange::Select`).
@@ -16,13 +18,15 @@
 use super::query::FIT_PX;
 use super::{HistoryData, HistoryState, ViewChange, gaps, legend};
 use crate::ui::app::App;
-use crate::ui::cpu_view::{CpuEntity, parse_entity};
+use crate::ui::cpu_view::{CpuEntity, Topology, parse_entity, weighted_mean};
+use crate::ui::model::Domain;
 use crate::ui::source::{Command, SourceError};
 use crate::ui::widgets;
 use eframe::egui;
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
 use perfy_wire::ui::{SeriesData, SeriesQuery};
+use std::collections::BTreeMap;
 
 /// The columns of the navigator's query.
 pub const NAV_PX: u16 = 400;
@@ -71,6 +75,8 @@ pub(super) struct Navigator {
     answer: Option<Result<HistoryData, SourceError>>,
     /// When the next refresh is due.
     due: Option<Timestamp>,
+    /// The logical processors of each processor's Load series, the weight of its Load in the machine's (#186).
+    weights: Vec<(SeriesId, usize)>,
 }
 
 impl Navigator {
@@ -121,34 +127,114 @@ fn narrowed(data: &HistoryData, round: NavRound) -> NavRound {
         .map(|c| c.index)
         .min();
     let Some(lo) = first else {
-        return NavRound {
-            px: NAV_PX,
-            fitting: false,
-            ..round
-        };
+        return on_grid(round.from, round.to);
     };
     let span = i128::from(round.to.micros_since(round.from));
     let from = i128::from(round.from.micros()) + i128::from(lo) * span / i128::from(round.px);
     let from = Timestamp::from_micros(i64::try_from(from).unwrap_or(round.from.micros()));
     let fitting = lo > 0 && i128::from(round.px - lo) < i128::from(round.px) / 4;
-    NavRound {
-        from,
-        to: round.to,
-        px: if fitting { FIT_PX } else { NAV_PX },
-        fitting,
+    if fitting {
+        NavRound {
+            from,
+            to: round.to,
+            px: FIT_PX,
+            fitting,
+        }
+    } else {
+        on_grid(from, round.to)
     }
 }
 
-/// The first package's Load series, the navigator's series.
-pub(super) fn series(app: &App) -> Option<SeriesId> {
-    app.model
-        .series_of(super::cpu::LOAD)
-        .filter_map(|s| match parse_entity(s.desc.key.entity.as_str()) {
-            Some(CpuEntity::Package { package }) => Some((package, s.id)),
-            _ => None,
+/// The column widths of the navigator, in seconds: whole multiples of the store's tiers where the store reads them
+/// (raw 1 s samples up to 50 s columns, 1-minute rollups up to 3 000 s, 1-hour rollups beyond), so that a column
+/// never falls between two buckets and stays empty.
+const COLUMN_STEPS_S: [i64; 22] = [
+    1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1_800, 3_600, 7_200, 10_800, 21_600, 43_200,
+    86_400, 172_800, 604_800, 1_209_600, 2_592_000,
+];
+
+/// Item 238 (BC-1801): the navigator's query of `[from, to)` on a fixed grid: columns of the first of
+/// [`COLUMN_STEPS_S`] that covers the span in [`NAV_PX`] columns, counted from the epoch, from the column holding
+/// `from` to the one holding `to`. Before, every refresh asked `[from, now)` in exactly [`NAV_PX`] columns, so each
+/// refresh changed the width and the boundaries of every column and a past peak moved and changed height.
+fn on_grid(from: Timestamp, to: Timestamp) -> NavRound {
+    let span = to.micros_since(from).max(1);
+    let px_max = i64::from(NAV_PX);
+    let step_s = COLUMN_STEPS_S
+        .iter()
+        .copied()
+        .find(|s| s.saturating_mul(1_000_000).saturating_mul(px_max) >= span)
+        .unwrap_or(2_592_000);
+    let w = step_s.saturating_mul(1_000_000);
+    let start = from.micros().div_euclid(w).saturating_mul(w);
+    let end = to
+        .micros()
+        .saturating_add(w.saturating_sub(1))
+        .div_euclid(w)
+        .saturating_mul(w)
+        .max(start.saturating_add(w));
+    let px = end
+        .saturating_sub(start)
+        .div_euclid(w)
+        .clamp(1, i64::from(perfy_wire::ui::MAX_QUERY_PX));
+    NavRound {
+        from: Timestamp::from_micros(start),
+        to: Timestamp::from_micros(start.saturating_add(px.saturating_mul(w))),
+        px: u16::try_from(px).unwrap_or(NAV_PX),
+        fitting: false,
+    }
+}
+
+/// The navigator's series (#186): every processor package's Load series (the first of each package), in package
+/// order, with the package's logical processors in the catalogue's topology.
+pub(super) fn series(app: &App) -> Vec<(SeriesId, usize)> {
+    let mut loads: BTreeMap<u16, SeriesId> = BTreeMap::new();
+    for s in app.model.series_of(super::cpu::LOAD) {
+        if let Some(CpuEntity::Package { package }) = parse_entity(s.desc.key.entity.as_str()) {
+            loads.entry(package).or_insert(s.id);
+        }
+    }
+    let topology = Topology::from_keys(
+        app.model
+            .series
+            .values()
+            .filter(|s| s.domain == Domain::Cpu)
+            .map(|s| s.desc.key.entity.as_str()),
+    );
+    loads
+        .into_iter()
+        .map(|(p, id)| (id, topology.logical().filter(|l| l.package == p).count()))
+        .collect()
+}
+
+/// The Load the strip draws in each column of `data` (#186): the column maximum of each processor's Load, as one
+/// processor's was drawn, combined over the processors weighted by their logical processors
+/// (`cpu_view::weighted_mean`); a processor without the column is left out, and one processor's value is drawn as
+/// it is. In column order.
+fn column_loads(data: &HistoryData, weights: &[(SeriesId, usize)]) -> Vec<(u16, f64)> {
+    let mut by_column: BTreeMap<u16, Vec<(f64, usize)>> = BTreeMap::new();
+    for env in data.envelopes.values() {
+        let weight = weights
+            .iter()
+            .find(|(id, _)| *id == env.id)
+            .map_or(0, |(_, w)| *w);
+        for c in &env.columns {
+            by_column
+                .entry(c.index)
+                .or_default()
+                .push((f64::from(c.max), weight));
+        }
+    }
+    by_column
+        .into_iter()
+        .filter_map(|(c, values)| {
+            let load = match values.as_slice() {
+                [(v, _)] => Some(*v),
+                _ => weighted_mean(&values),
+            };
+            load.map(|l| (c, l))
         })
-        .min()
-        .map(|(_, id)| id)
+        .collect()
 }
 
 /// Sends the navigator's next query when one is due: the first look back, a further fitting pass, or a refresh.
@@ -156,9 +242,11 @@ pub(super) fn request(app: &mut App) {
     if !app.model.is_connected() || app.history.nav.pending.is_some() {
         return;
     }
-    let Some(id) = series(app) else {
+    let series = series(app);
+    if series.is_empty() {
         return;
-    };
+    }
+    let ids: Vec<SeriesId> = series.iter().map(|(id, _)| *id).collect();
     let now = app.range_end();
     let nav = &mut app.history.nav;
     let round = match nav.next.take() {
@@ -173,12 +261,7 @@ pub(super) fn request(app: &mut App) {
             fitting: true,
         },
         None if nav.due.is_some_and(|due| now >= due) => match &nav.answer {
-            Some(Ok(data)) => NavRound {
-                from: data.from,
-                to: now,
-                px: NAV_PX,
-                fitting: false,
-            },
+            Some(Ok(data)) => on_grid(data.from, now),
             // After an error, start again.
             _ => {
                 nav.answer = None;
@@ -192,10 +275,11 @@ pub(super) fn request(app: &mut App) {
     }
     let request = app.request_id();
     app.history.nav.pending = Some((request, round));
+    app.history.nav.weights = series;
     app.send(Command::Query {
         request,
         query: SeriesQuery {
-            ids: vec![id],
+            ids,
             from: round.from,
             to: round.to,
             px: round.px,
@@ -337,7 +421,7 @@ pub(super) fn show(
         chosen = Some(ViewChange::Select { from, to });
         brush = (from, to);
     }
-    paint(ui, rect, data, x_of, brush);
+    paint(ui, rect, (data, &state.nav.weights), x_of, brush);
     // The strip's start and end, at its top corners.
     let painter = ui.painter().with_clip_rect(rect);
     let font = egui::TextStyle::Body.resolve(ui.style());
@@ -383,19 +467,23 @@ pub(super) fn show(
 }
 
 /// The intervals of the navigator's answer without data: the gaps of its series by cause, and the span before its
-/// first sample.
+/// first sample; an interval that several processors' series share is listed once (#186).
 fn lacking(data: &HistoryData) -> Vec<gaps::Interval> {
-    data.envelopes
-        .values()
-        .flat_map(|e| gaps::lacking(e, data))
-        .collect()
+    let mut out: Vec<gaps::Interval> = Vec::new();
+    for i in data.envelopes.values().flat_map(|e| gaps::lacking(e, data)) {
+        if !out.contains(&i) {
+            out.push(i);
+        }
+    }
+    out
 }
 
-/// Paints the strip: the Load per column from the bottom, the gaps by cause, and the brush.
+/// Paints the strip: the machine's Load per column from the bottom ([`column_loads`]), the gaps by cause, and the
+/// brush.
 fn paint(
     ui: &egui::Ui,
     rect: egui::Rect,
-    data: &HistoryData,
+    (data, weights): (&HistoryData, &[(SeriesId, usize)]),
     x_of: impl Fn(Timestamp) -> f32,
     brush: (Timestamp, Timestamp),
 ) {
@@ -408,22 +496,20 @@ fn paint(
         Timestamp::from_micros(i64::try_from(us).unwrap_or(i64::MAX))
     };
     let colour = visuals.text_color().gamma_multiply(0.5);
-    for env in data.envelopes.values() {
-        for c in &env.columns {
-            let (a, b) = (
-                x_of(column_time(i128::from(c.index))),
-                x_of(column_time(i128::from(c.index) + 1)),
-            );
-            let top = rect.bottom() - rect.height() * c.max.clamp(0.0, 1.0);
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(a, top),
-                    egui::pos2(b.max(a + 1.0), rect.bottom()),
-                ),
-                0.0,
-                colour,
-            );
-        }
+    for (index, load) in column_loads(data, weights) {
+        let (a, b) = (
+            x_of(column_time(i128::from(index))),
+            x_of(column_time(i128::from(index) + 1)),
+        );
+        let top = rect.bottom() - rect.height() * (load as f32).clamp(0.0, 1.0);
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(a, top),
+                egui::pos2(b.max(a + 1.0), rect.bottom()),
+            ),
+            0.0,
+            colour,
+        );
     }
     // UIR-28: the series' gaps by cause, as on the charts.
     gaps::paint_all(ui, rect, &lacking(data), &x_of);
@@ -535,11 +621,85 @@ mod tests {
         let late = narrowed(&data(Some(8000)), round);
         assert_eq!((late.from, late.to, late.fitting), (t(8000), t(8192), true));
         let early = narrowed(&data(Some(100)), round);
-        assert_eq!(
-            (early.from, early.px, early.fitting),
-            (t(100), NAV_PX, false)
-        );
+        assert_eq!(early, on_grid(t(100), t(8192)));
         let none = narrowed(&data(None), round);
-        assert_eq!((none.from, none.px, none.fitting), (t(0), NAV_PX, false));
+        assert_eq!(none, on_grid(t(0), t(8192)));
+    }
+
+    /// Item 238 (BC-1801): the navigator's columns are a whole step of the store's tiers, counted from the epoch,
+    /// at most [`NAV_PX`] + 1 of them over the span; a later refresh of the same start keeps every column's bounds
+    /// while the step stays (8 092 s in 270 columns of 30 s; refreshed at 8 250 s, the same columns and two more).
+    #[test]
+    fn the_navigator_columns_stay_on_one_grid() {
+        let first = on_grid(t(100), t(8192));
+        assert_eq!(
+            (first.from, first.to, first.px, first.fitting),
+            (t(100), t(8200), 270, false)
+        );
+        let later = on_grid(first.from, t(8250));
+        assert_eq!((later.from, later.to, later.px), (t(100), t(8260), 272));
+        perfy_testkit::check("navigator-grid", 2000, |rng, _| {
+            let from = rng.below(1 << 45) as i64;
+            let to = from + 1 + rng.below(366 * 86_400 * 1_000_000) as i64;
+            let r = on_grid(Timestamp::from_micros(from), Timestamp::from_micros(to));
+            let w = r.to.micros_since(r.from) / i64::from(r.px);
+            let whole = r.to.micros_since(r.from) % i64::from(r.px) == 0;
+            let step = COLUMN_STEPS_S.iter().any(|s| s * 1_000_000 == w);
+            let covers = r.from.micros() <= from && r.to.micros() >= to;
+            let on_epoch = r.from.micros() % w == 0;
+            if !(whole && step && covers && on_epoch && r.px <= NAV_PX + 1) {
+                return Err(format!("{from}..{to}: {r:?}"));
+            }
+            Ok(())
+        });
+    }
+
+    /// #186 (BC-2927, DEC-190): the strip draws the whole machine's Load: each column the processors' Load weighted
+    /// by their logical processors (8 at 100 % and 24 at 0 % read 25 %), a processor without the column left out,
+    /// and one processor's Load as it is. Failed before the fix: the first processor's 100 %.
+    #[test]
+    fn the_strip_draws_the_machines_load_weighted_by_logical_processors() {
+        use perfy_wire::ui::{Column, SeriesEnvelope, Tier};
+        let envelope = |id: u32, columns: &[(u16, f32)]| {
+            (
+                SeriesId(id),
+                SeriesEnvelope {
+                    id: SeriesId(id),
+                    columns: columns
+                        .iter()
+                        .map(|&(index, v)| Column {
+                            index,
+                            first: v,
+                            min: v,
+                            max: v,
+                            last: v,
+                        })
+                        .collect(),
+                    gaps: Vec::new(),
+                },
+            )
+        };
+        let data = |envelopes: Vec<(SeriesId, SeriesEnvelope)>| HistoryData {
+            request: 1,
+            from: t(0),
+            to: t(400),
+            px: NAV_PX,
+            tier: Tier::Raw,
+            envelopes: envelopes.into_iter().collect(),
+        };
+        let two = data(vec![
+            envelope(1, &[(0, 1.0), (1, 1.0), (2, 0.5)]),
+            envelope(2, &[(0, 0.0), (1, 0.25)]),
+        ]);
+        let weights = [(SeriesId(1), 8), (SeriesId(2), 24)];
+        assert_eq!(
+            column_loads(&two, &weights),
+            [(0, 0.25), (1, 0.4375), (2, 0.5)]
+        );
+        let one = data(vec![envelope(1, &[(0, 0.3)])]);
+        assert_eq!(
+            column_loads(&one, &[(SeriesId(1), 8)]),
+            [(0, f64::from(0.3f32))]
+        );
     }
 }

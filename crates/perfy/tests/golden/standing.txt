@@ -22,3 +22,5 @@
 22 Transient: Passing, Attention
 23 ExposedToNonAdmins: Fault, Failure
 24 PartRestarting: Passing, Attention
+25 StopNotRecorded: Off, Weak
+26 RecordingStopped: Off, Weak

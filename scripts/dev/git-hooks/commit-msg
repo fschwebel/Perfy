@@ -1,0 +1,5 @@
+#!/bin/sh
+# Perfy commit-msg hook (#199): refuses a commit whose message holds one of this machine's identifiers or a private
+# term (`cargo xtask leakcheck --message`, docs/dev/conventions.md). It names the category found, never the value.
+# Install by copying this file to .git/hooks/commit-msg (shared by every worktree); no git configuration changes.
+exec cargo xtask leakcheck --message "$1"

@@ -800,6 +800,8 @@ fn the_legend_table_hides_and_isolates_series_in_both_themes() {
             h.get_by_label(name).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
         };
         assert!(checked(&h, rmsdk) && checked(&h, ccd));
+        // The legend table is under the chart, below the fold of the 900-point window with DEC-174's sizes.
+        tall(&mut h);
         h.get_by_label(rmsdk).click();
         h.run();
         assert!(!checked(&h, rmsdk) && checked(&h, ccd));

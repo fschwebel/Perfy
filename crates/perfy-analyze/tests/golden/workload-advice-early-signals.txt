@@ -22,7 +22,7 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
       - telemetry label.tags: spilled to system memory 2.1 % of gaming time
       - telemetry data period: 8.0 h of gaming in 2 sessions on 2 days, 2026-10-03 to 2026-10-04
     Missing:
-      - GPU memory of the game's main process (gpu.proc.*) during GAME sessions (VRAM sizing)
+      - GPU memory of the game's main process (gpu.proc.*) during gaming sessions (VRAM sizing)
     Free fixes:
       1. Close programs that hold graphics memory before playing (a browser with many tabs, a second game or launcher overlay, a local AI model).
       2. Lower the texture quality or the resolution.
@@ -113,7 +113,7 @@ AI: 1 session, 0.3 h on 1 day, mean confidence 0.82 (High)
     Graphics memory (VRAM) was full in 33 % of 20 min of local AI use over 1 day: the model or its context does not fit, so part of it waits in the slower system memory. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.role.vram: graphics memory full 33 % of local AI time
-      - telemetry gpu.vram.dedicated: 14.7 GiB in a typical AI session, highest 14.7 GiB (adapter level)
+      - telemetry gpu.vram.dedicated: 14.7 GiB in a typical local AI session, highest 14.7 GiB (adapter level)
       - telemetry data period: 20 min of local AI use in 1 session on 1 day, 2026-10-03
     Free fixes:
       1. Use a smaller quantisation or a shorter context.

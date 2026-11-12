@@ -29,7 +29,6 @@ pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u16 = 0x0800;
 const DIR_DELAY_IMPORT: usize = 13;
 
 const RT_MANIFEST: u32 = 24;
-const RT_VERSION: u32 = 16;
 
 /// Upper bounds that keep a malformed image from causing unbounded work.
 const MAX_SECTIONS: usize = 96;
@@ -323,47 +322,6 @@ impl<'a> Pe<'a> {
             .get(start..end)
             .ok_or(PeError("truncated manifest"))?;
         Ok(Some(String::from_utf8_lossy(data).into_owned()))
-    }
-
-    /// The file version of the `VS_FIXEDFILEINFO` in the first `RT_VERSION` resource, as four parts.
-    pub fn file_version(&self) -> Result<Option<[u16; 4]>> {
-        let dir = self.dir(DIR_RESOURCE);
-        if dir.rva == 0 {
-            return Ok(None);
-        }
-        let root = self.offset(dir.rva)?;
-        let Some(type_dir) = self.find_entry(root, root, Some(RT_VERSION))? else {
-            return Ok(None);
-        };
-        let Some(name_dir) = self.find_entry(root, type_dir, None)? else {
-            return Ok(None);
-        };
-        let Some(data_entry) = self.find_entry(root, name_dir, None)? else {
-            return Ok(None);
-        };
-        let start = self.offset(read_u32(self.bytes, data_entry)?)?;
-        let size = to_usize(read_u32(self.bytes, data_entry + 4)?);
-        let end = start.checked_add(size).ok_or(PeError("offset overflow"))?;
-        let data = self
-            .bytes
-            .get(start..end)
-            .ok_or(PeError("truncated version resource"))?;
-        // VS_FIXEDFILEINFO starts with the signature 0xFEEF04BD, 32-bit aligned; then the structure version,
-        // dwFileVersionMS and dwFileVersionLS.
-        let Some(at) = (0..data.len().saturating_sub(16))
-            .step_by(4)
-            .find(|&i| read_u32(data, i) == Ok(0xFEEF_04BD))
-        else {
-            return Err(PeError("no VS_FIXEDFILEINFO in the version resource"));
-        };
-        let ms = read_u32(data, at + 8)?;
-        let ls = read_u32(data, at + 12)?;
-        Ok(Some([
-            (ms >> 16) as u16,
-            (ms & 0xffff) as u16,
-            (ls >> 16) as u16,
-            (ls & 0xffff) as u16,
-        ]))
     }
 
     /// Returns the file offset of the target of the first entry of a resource directory, or of the entry

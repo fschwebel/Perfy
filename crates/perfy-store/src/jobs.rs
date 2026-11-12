@@ -6,8 +6,13 @@
 //! Progress marks (`job_state.done_until`, µs UTC):
 //! - `rollup`: every day before it has its L1 and L2 rollups; `rollup/next_series`: within the day at the
 //!   `rollup` mark, the series below this id are done. A batch of series is committed with the cursor.
-//! - `retention/raw`: raw ticks and chunks before it are deleted (only days before the `rollup` mark).
-//! - `retention/l1`: L1 rollups before it are deleted. L2 rollups are kept forever.
+//! - `retention/raw`: raw ticks and chunks before it are deleted (only days before the `rollup` mark; none while
+//!   [`JobPolicy::raw_days`] keeps them forever).
+//! - `retention/l1`: L1 rollups before it are deleted (none while [`JobPolicy::l1_days`] keeps them forever).
+//! - `retention/label_l1`, `retention/l2`, `retention/history`: with a bounded history tier
+//!   ([`JobPolicy::history_days`], #87), the label rollups of level 60, the hour rollups (numeric and label) and the
+//!   rest of the history (events other than inventory changes, episodes, workload sessions, process aggregates)
+//!   before it are deleted ([`crate::retention`]). Without one, they are kept forever.
 //! - `compact`, `vacuum`: see [`crate::compact`].
 //! - `proc_day`: every day before it has its process aggregates ([`crate::proc_jobs`]); raw retention waits
 //!   for it, and deletes the day's process blobs and old instances with the raw rows.
@@ -42,10 +47,17 @@ pub const START_AFTER_MIDNIGHT_US: i64 = 5 * 60 * 1_000_000;
 /// Retention and batch sizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobPolicy {
-    /// Days of raw data kept before the current UTC day.
-    pub raw_days: i64,
-    /// Days of L1 rollups kept before the current UTC day.
-    pub l1_days: i64,
+    /// Days of raw data kept before the current UTC day; `None`: kept forever (the "Keep everything" choice,
+    /// DEC-193).
+    pub raw_days: Option<i64>,
+    /// Days of L1 rollups kept before the current UTC day; `None`: kept forever ("Keep everything").
+    pub l1_days: Option<i64>,
+    /// Days kept before the current UTC day of the history tier (DEC-185 RS-2): hour rollups, events other than
+    /// inventory changes (annotations and marks among them), episodes, workload sessions, process aggregates and
+    /// the image names nothing references any more; with it, the label rollups of level 60 follow `l1_days`.
+    /// `None`: kept forever (the "Keep summaries" and "Keep everything" choices, and the behaviour before #87).
+    /// Inventory snapshots and inventory changes are always kept ([`crate::retention`]).
+    pub history_days: Option<i64>,
     /// Series rolled up per transaction.
     pub rollup_batch: usize,
     /// Days between two incremental vacuums (1: every night, so the pages freed by sealing, compaction and
@@ -70,8 +82,9 @@ pub const REWRITE_BUDGET_TIME: std::time::Duration = std::time::Duration::from_m
 impl Default for JobPolicy {
     fn default() -> Self {
         JobPolicy {
-            raw_days: 30,
-            l1_days: 365,
+            raw_days: Some(30),
+            l1_days: Some(365),
+            history_days: None,
             rollup_batch: 32,
             vacuum_every_days: 1,
             vacuum_step_pages: 256,
@@ -136,6 +149,8 @@ pub struct JobReport {
     pub raw_rows_deleted: u64,
     /// L1 rollup rows deleted.
     pub l1_rows_deleted: u64,
+    /// What the history-tier retention deleted (#87; nothing without `JobPolicy::history_days`).
+    pub history: crate::retention::HistoryReport,
     /// Day compaction.
     pub compact: CompactReport,
     /// Pages returned to the file system by the incremental vacuum.
@@ -184,7 +199,10 @@ pub fn is_due(conn: &Connection, now: Timestamp) -> rusqlite::Result<bool> {
 }
 
 /// The UTC day of the first sealed tick at or after `from`, if any.
-fn next_raw_day(conn: &Connection, from: Option<Timestamp>) -> rusqlite::Result<Option<Timestamp>> {
+pub(crate) fn next_raw_day(
+    conn: &Connection,
+    from: Option<Timestamp>,
+) -> rusqlite::Result<Option<Timestamp>> {
     let first: Option<i64> = conn.query_row(
         "SELECT min(block_start) FROM raw_ticks WHERE block_start >= ?1",
         [from.map_or(i64::MIN, Timestamp::micros)],
@@ -200,26 +218,30 @@ pub fn run_daily(
     now: Timestamp,
     policy: &JobPolicy,
 ) -> Result<JobReport, JobError> {
-    run_daily_keeping(conn, now, policy, &BTreeSet::new(), false)
+    run_daily_keeping(conn, now, policy, &Keep::default(), false)
 }
 
-/// [`run_daily`], keeping the process instances in `keep` (those the writer still holds rows of) whatever
-/// their last committed row. While `disk_full`, the vacuum is skipped (and reported pending).
+/// What the daily job keeps whatever the retention: the rows the writer still holds in memory refer to them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Keep {
+    /// Process instances the open block holds rows of (kept whatever their last committed row).
+    pub instances: BTreeSet<i64>,
+    /// Image ids of the instances not committed yet (the history retention keeps them, #87).
+    pub images: BTreeSet<i64>,
+}
+
+/// [`run_daily`], keeping what `keep` names. While `disk_full`, the vacuum is skipped (and reported pending).
 pub fn run_daily_keeping(
     conn: &Connection,
     now: Timestamp,
     policy: &JobPolicy,
-    keep: &BTreeSet<i64>,
+    keep: &Keep,
     disk_full: bool,
 ) -> Result<JobReport, JobError> {
     let mut report = JobReport::default();
     roll_up(conn, now, policy, &mut report)?;
     let today = day_start(now);
-    let oldest = Timestamp::from_micros(
-        today
-            .micros()
-            .saturating_sub(policy.raw_days.saturating_mul(DAY_US)),
-    );
+    let oldest = Timestamp::from_micros(cutoff(today.micros(), policy.raw_days));
     report.compact = compact::compact_days(conn, today, oldest)?;
     report.corrupt.append(&mut report.compact.corrupt);
     proc_jobs::aggregate_days(conn, today, &mut report.procs, &mut report.corrupt)?;
@@ -381,11 +403,17 @@ fn roll_up(
     }
 }
 
+/// The retention cutoff (µs UTC, exclusive) of a tier kept `days` before the UTC day starting at `today`:
+/// `i64::MIN`, before every row, for a tier kept forever (`None`), so that nothing is deleted.
+fn cutoff(today: i64, days: Option<i64>) -> i64 {
+    days.map_or(i64::MIN, |d| today.saturating_sub(d.saturating_mul(DAY_US)))
+}
+
 fn retain(
     conn: &Connection,
     now: Timestamp,
     policy: &JobPolicy,
-    keep: &BTreeSet<i64>,
+    keep: &Keep,
     report: &mut JobReport,
 ) -> Result<(), JobError> {
     let today = day_start(now).micros();
@@ -393,8 +421,7 @@ fn retain(
     let rolled = mark(conn, ROLLUP_KEY)?.map_or(i64::MIN, Timestamp::micros);
     let aggregated = proc_jobs::aggregated_until(conn, day_start(now))?;
     let labelled = crate::label_rollup::labelled_until(conn, day_start(now))?;
-    let raw_cutoff = today
-        .saturating_sub(policy.raw_days.saturating_mul(DAY_US))
+    let raw_cutoff = cutoff(today, policy.raw_days)
         .min(rolled)
         .min(aggregated)
         .min(labelled);
@@ -416,7 +443,7 @@ fn retain(
             "DELETE FROM raw_ticks WHERE block_start >= ?1 AND block_start < ?2",
             (day.micros(), end),
         )?;
-        proc_jobs::delete_day(&tx, day.micros(), end, keep, &mut report.procs)?;
+        proc_jobs::delete_day(&tx, day.micros(), end, &keep.instances, &mut report.procs)?;
         set_mark(&tx, RETENTION_RAW_KEY, Timestamp::from_micros(end))?;
         failpoint::hit(failpoint::RETENTION_MID);
         tx.commit()?;
@@ -424,7 +451,7 @@ fn retain(
         report.raw_rows_deleted += (chunks + ticks) as u64;
     }
     // L1 rollups: one transaction per day.
-    let l1_cutoff = today.saturating_sub(policy.l1_days.saturating_mul(DAY_US));
+    let l1_cutoff = cutoff(today, policy.l1_days);
     loop {
         let from = mark(conn, RETENTION_L1_KEY)?.map_or(i64::MIN, Timestamp::micros);
         let first: Option<i64> = conn.query_row(
@@ -444,6 +471,16 @@ fn retain(
         failpoint::hit(failpoint::RETENTION_MID);
         tx.commit()?;
         report.l1_rows_deleted += n as u64;
+    }
+    // The history tier (#87): only when it is bounded, and only days that are rolled up, aggregated and labelled
+    // (a later rollup would write rows again that the tier already deleted).
+    if let Some(days) = policy.history_days {
+        let done = rolled.min(aggregated).min(labelled);
+        let cutoffs = crate::retention::Cutoffs {
+            label_l1: l1_cutoff.min(done),
+            history: today.saturating_sub(days.saturating_mul(DAY_US)).min(done),
+        };
+        crate::retention::retain_history(conn, &cutoffs, &keep.images, &mut report.history)?;
     }
     Ok(())
 }

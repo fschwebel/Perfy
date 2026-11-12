@@ -470,8 +470,8 @@ fn no_data_gives_no_items() {
     golden("empty", &a);
 }
 
-/// #80: four GAME evenings of 4 h and three VR sessions of 1 h on this machine's RX 9070 at its board power limit
-/// (the 2026-10-31 game held 91 of 96 s at 0.97 × 220.0 W, live audit LE-02): GAME GPU-bound 70 % of the time, the
+/// #80: four GAME evenings of 4 h and three VR sessions of 1 h on the reference desktop's RX 9070 at its board power
+/// limit (a live-audit game held 91 of 96 s at 0.97 × the limit, LE-02): GAME GPU-bound 70 % of the time, the
 /// GPU `power` tag on 34 % and the hotspot limit on 1 %; VR GPU-bound 60 %, `power` on 40 %.
 fn gpu_power_week() -> WorkloadTelemetry {
     let mut days = Vec::new();
@@ -979,6 +979,71 @@ fn an_intel_week_gives_the_power_limit_board_and_family_texts() {
     golden("intel-hybrid-week", &a);
 }
 
+/// 221c (cpu-support.md §1.2): the same week on a laptop processor (the i9-13900K fixture with a Core i5-1235U's
+/// name) names the PC maker's limits and the laptop's own cooling and power supply: no BIOS limit or Intel figure in
+/// X.power, no cooler purchase or cooler mounting in X.cooling, no socket heatsinks in X.vrm, no CPU purchase in
+/// BUILD.cpu.
+#[test]
+fn a_laptop_week_names_the_pc_makers_limits_and_the_laptops_cooling() {
+    let inv = cpu_inventory(
+        "cpu-i9-13900k",
+        &[
+            ("cpu.name", "12th Gen Intel(R) Core(TM) i5-1235U"),
+            ("cpu.model", "0x9A"),
+        ],
+    );
+    let a = run(&intel_week(), Some(&inv), Some(&day0(&inv)));
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+    let power = item(&a, "X.power").expect("X.power");
+    assert_eq!(
+        power.ceiling.as_deref(),
+        Some(
+            "The PC maker sets the power limits of the Core i5-1235U: a higher performance mode in the maker's app \
+             or in Windows (Settings, System, Power & battery, Power mode) may raise them, with more heat, fan noise \
+             and power."
+        )
+    );
+    assert!(
+        power
+            .notes
+            .iter()
+            .any(|n| n.starts_with("PL1 and PL2 of the Core i5-1235U are set by the PC maker")),
+        "{:?}",
+        power.notes
+    );
+    assert!(
+        power.notes.iter().all(|n| !n.contains("BIOS settings")),
+        "{:?}",
+        power.notes
+    );
+    let cooling = item(&a, "X.cooling").expect("X.cooling");
+    assert_eq!(cooling.purchase, None);
+    let actions = cooling.actions.join(" ");
+    assert!(
+        actions.contains("air vents")
+            && !actions.contains("cooler mounting")
+            && !actions.contains("case airflow"),
+        "{actions}"
+    );
+    let vrm = item(&a, "X.vrm").expect("X.vrm");
+    assert!(vrm.summary.contains("on a laptop"), "{}", vrm.summary);
+    assert!(
+        vrm.actions.iter().any(|t| t.contains("power adapter"))
+            && vrm.actions.iter().all(|t| !t.contains("socket")),
+        "{:?}",
+        vrm.actions
+    );
+    let build = item(&a, "BUILD.cpu").expect("BUILD.cpu");
+    assert_eq!(build.purchase, None);
+    assert!(
+        build.notes.iter().any(|n| n
+            == "The Core i5-1235U is a laptop processor soldered to its board: it cannot be replaced, so no CPU \
+                purchase is advised."),
+        "{:?}",
+        build.notes
+    );
+}
+
 #[test]
 fn a_board_without_power_limits_is_named_in_the_cooling_item() {
     use perfy_analyze::advice::inputs::PowerLimitSummary;
@@ -1145,6 +1210,38 @@ fn a_cpu_purchase_is_named_only_when_the_socket_has_more_cores() {
     }
 }
 
+/// CPU-SUPPORT (2026-11-09): on a server processor (the T4 sessions' cloud machine, 4 logical processors of a Xeon
+/// Platinum 8259CL) BUILD.cpu names no purchase and says why, with the row's own sources; it said that Perfy's table
+/// did not list the processor.
+#[test]
+fn a_server_processor_gets_no_cpu_purchase_and_says_why() {
+    let mut t = hybrid_game_week(0);
+    t.days.extend(build_days((Tag::PptLimit, 0), 0, 0, 0));
+    t.sessions.extend(build_sessions());
+    let inv = cpu_inventory("cpu-xeon-platinum-8259cl", &[]);
+    let a = run(&t, Some(&inv), None);
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+    let build = item(&a, "BUILD.cpu").expect("BUILD.cpu");
+    assert_eq!(build.purchase, None);
+    assert!(
+        build.notes.iter().any(|n| n.starts_with(
+            "The Xeon Platinum 8259CL is a server processor: Perfy's table of processors lists it for its figures, \
+             not for a purchase, so no CPU purchase is advised. On a virtual machine, the number of processors is \
+             set by the virtual machine's size."
+        )),
+        "{:?}",
+        build.notes
+    );
+    assert!(
+        build
+            .sources
+            .iter()
+            .any(|s| s.contains("AWS instance specifications")),
+        "{:?}",
+        build.sources
+    );
+}
+
 /// CS-C6: the telemetry texts of the Intel and Ryzen weeks never name what the family lacks, and give no value
 /// for a setting the user decides; N3A-F05 (BC-1630): the evidence lines and the titles a purchase is queued behind
 /// included (the X.power evidence named PL1 and PL2 on AMD and PPT on Intel).
@@ -1158,6 +1255,11 @@ fn workload_texts_on_other_cpus_never_name_what_the_family_lacks() {
         .days
         .extend(build_days((Tag::PptLimit, 800), 700, 0, 0));
     ryzen.sessions.extend(build_sessions());
+    let mut server_week = hybrid_game_week(0);
+    server_week
+        .days
+        .extend(build_days((Tag::Pl1Limit, 700), 700, 2, 40));
+    server_week.sessions.extend(build_sessions());
     for (name, t, forbidden) in [
         (
             "cpu-i9-13900k",
@@ -1182,6 +1284,23 @@ fn workload_texts_on_other_cpus_never_name_what_the_family_lacks() {
             "cpu-ryzen-9-7950x",
             ryzen,
             &["E-core", "P-core", "V-Cache", "X3D", "PL1", "PL2"][..],
+        ),
+        // CPU-SUPPORT: a server processor has no E-cores (the classifier sets no E-core tag on it, so the week has
+        // none), and no desktop purchase or turbo-power figure.
+        (
+            "cpu-xeon-platinum-8259cl",
+            server_week,
+            &[
+                "CCD",
+                "SMT",
+                "V-Cache",
+                "X3D",
+                "EXPO",
+                "PPT",
+                "E-core",
+                "maximum turbo power",
+                "for the same socket",
+            ][..],
         ),
     ] {
         let inv = cpu_inventory(name, &[]);

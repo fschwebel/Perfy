@@ -138,6 +138,19 @@ pub fn charts(model: &Model, index: usize) -> Vec<Chart> {
                 .filter(|s| metrics.contains(&s.metric()) && !model.not_collected(s))
                 .map(|s| s.id)
                 .collect();
+            // BC-2924: in the first seconds, a series waiting for a current reading while another of the chart has
+            // one (a device removed since) is left out; when none has one (old data as a whole), all stay.
+            let waiting = |id: &SeriesId| {
+                model
+                    .series
+                    .get(id)
+                    .is_some_and(|s| model.awaiting_first_reading(s))
+            };
+            let ids: Vec<SeriesId> = if ids.iter().any(|id| !waiting(id)) {
+                ids.into_iter().filter(|id| !waiting(id)).collect()
+            } else {
+                ids
+            };
             // One source per quantity (UIR-21), and the limits of PPT, TDC, EDC and Tctl (UIR-22).
             let ids = defaults::with_limits(model, &defaults::preferred(model, &ids));
             (!ids.is_empty()).then(|| Chart::titled(title, ids))

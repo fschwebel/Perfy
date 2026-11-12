@@ -147,7 +147,7 @@ const ZONES: [(&str, i32, bool); 11] = [
     ("Greenwich Standard Time", 0, false),
     ("GMT Standard Time", 0, true),
     ("W. Europe Standard Time", -60, true),
-    ("W. Europe Standard Time", -60, true),
+    ("Romance Standard Time", -60, true),
     ("Central Europe Standard Time", -60, true),
     ("Central European Standard Time", -60, true),
     ("E. Europe Standard Time", -120, true),
@@ -399,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn paris_switches_on_the_last_sundays_of_march_and_october_2026() {
+    fn berlin_switches_on_the_last_sundays_of_march_and_october_2026() {
         let tz = TimeZone::by_windows_name("W. Europe Standard Time");
         assert!(!tz.fallback);
         // 2026-03-29 01:00 UTC: start of daylight time.
@@ -423,10 +423,10 @@ mod tests {
     /// BC-761: an instant read from the pipe may be any `i64`; no time function may overflow on it.
     #[test]
     fn extreme_instants_never_overflow() {
-        let paris = TimeZone::by_windows_name("W. Europe Standard Time");
+        let berlin = TimeZone::by_windows_name("W. Europe Standard Time");
         let utc = TimeZone::utc();
         for us in [i64::MIN, i64::MIN + 1, -1, 0, i64::MAX - 1, i64::MAX] {
-            for tz in [&paris, &utc] {
+            for tz in [&berlin, &utc] {
                 let (offset, _) = tz.offset_at(us);
                 assert!(offset.abs() <= 24 * 60, "{us}: {offset}");
                 let local = civil(tz.to_local_us(us));
@@ -452,7 +452,7 @@ mod tests {
 
     /// W. Europe Standard Time's offset on 2026-07-01 as [`TimeZone::system`] decides it from the setting (`disabled`)
     /// and the zone's own fields (`own`).
-    fn paris_in_july(disabled: bool, own: Option<perfy_win::tz::YearRules>) -> (i32, bool) {
+    fn berlin_in_july(disabled: bool, own: Option<perfy_win::tz::YearRules>) -> (i32, bool) {
         TimeZone::system_with(
             Some("W. Europe Standard Time"),
             keeps_base_bias(disabled, own),
@@ -460,9 +460,9 @@ mod tests {
         .offset_at(utc(2026, 7, 1, 12, 0))
     }
 
-    /// The zone's own fields for Paris, with or without its daylight transitions (the last Sunday of March and of
+    /// The zone's own fields for Berlin, with or without its daylight transitions (the last Sunday of March and of
     /// October).
-    fn paris_own_fields(daylight: bool) -> perfy_win::tz::YearRules {
+    fn berlin_own_fields(daylight: bool) -> perfy_win::tz::YearRules {
         let last_sunday = |month| perfy_win::tz::Transition {
             year: 0,
             month,
@@ -487,7 +487,7 @@ mod tests {
     #[test]
     fn with_the_setting_off_and_no_own_daylight_time_the_window_keeps_the_base_bias() {
         assert_eq!(
-            paris_in_july(true, Some(paris_own_fields(false))),
+            berlin_in_july(true, Some(berlin_own_fields(false))),
             (60, false)
         );
     }
@@ -496,7 +496,7 @@ mod tests {
     #[test]
     fn with_the_setting_off_and_own_daylight_time_the_table_rule_stays() {
         assert_eq!(
-            paris_in_july(true, Some(paris_own_fields(true))),
+            berlin_in_july(true, Some(berlin_own_fields(true))),
             (120, true)
         );
     }
@@ -505,7 +505,7 @@ mod tests {
     #[test]
     fn with_the_setting_on_the_table_rule_stays() {
         assert_eq!(
-            paris_in_july(false, Some(paris_own_fields(false))),
+            berlin_in_july(false, Some(berlin_own_fields(false))),
             (120, true)
         );
     }
@@ -513,7 +513,7 @@ mod tests {
     /// N4-DSR-E-01: when the zone's own fields cannot be read, the table's rule stays.
     #[test]
     fn when_the_own_fields_cannot_be_read_the_table_rule_stays() {
-        assert_eq!(paris_in_july(true, None), (120, true));
+        assert_eq!(berlin_in_july(true, None), (120, true));
     }
 
     /// Without a zone name from the registry, the window uses UTC marked as a fallback, whatever the setting.

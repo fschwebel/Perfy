@@ -102,7 +102,7 @@ const READ_CHUNK: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Origin {
-    /// Recorded from a real run (`perfy-collector --console --record`, or `perfy export --trace`), scrubbed
+    /// Recorded from a real run (`perfy-collector --console --record`; `perfy export` has no `--trace`), scrubbed
     /// before it is committed.
     Recorded = 1,
     /// Built by `ScenarioBuilder` for a state that is unsafe or impractical to produce.

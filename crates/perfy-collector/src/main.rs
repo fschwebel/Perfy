@@ -60,6 +60,8 @@ mod relabel_worker;
 mod replay;
 mod runtime;
 mod service;
+mod settings_control;
+mod settings_file;
 mod startcheck;
 mod store_thread;
 mod synthetic;
@@ -135,13 +137,15 @@ fn main() -> ExitCode {
             let should_stop = perfy_win::console::stop_requested;
             let mut skipped = Vec::new();
             let mut providers = runtime::providers(&args.source, &mut skipped);
+            // #88: the broker client follows the recording switch of the host's settings, and connects only once the
+            // host has read them (S6-L1).
+            let recording = settings_control::RecordingSwitch::until_known();
             if let (Some(name), cli::Source::Native) = (&args.broker_pipe, &args.source) {
-                let client = broker_client::BrokerClient::start(broker_client::Target::Console(
-                    name.clone(),
+                providers.extend(broker_client::providers(
+                    broker_client::Target::Console(name.clone()),
+                    &recording,
+                    &mut skipped,
                 ));
-                let pawnio = client.pawnio();
-                providers.push(Box::new(client));
-                providers.push(Box::new(pawnio));
             }
             // M8: the frames of a fixed process, with the installed PresentMon (FrameTiming feature).
             let _capture = match args.frame_target {
@@ -161,6 +165,14 @@ fn main() -> ExitCode {
                         None
                     }
                 },
+                // #181: no target, no capture; the source is still listed with why, as on the service.
+                None if matches!(args.source, cli::Source::Native) => {
+                    providers.push(Box::new(perfy_collect::provider::Unstarted::new(
+                        perfy_collect::frametiming::provider::SOURCE,
+                        &frametiming::no_target(),
+                    )));
+                    None
+                }
                 None => None,
             };
             for line in &skipped {
@@ -172,30 +184,11 @@ fn main() -> ExitCode {
                 std::sync::Arc::new(agent_hub::AgentHub::new(agent_hub::DEFAULT_CONFIGURE))
             });
             if let (Some(hub), cli::Source::Native) = (&agents, &args.source) {
-                providers.push(Box::new(agent_source::SessionProvider::new(
-                    std::sync::Arc::clone(hub),
-                )));
-                providers.push(Box::new(agent_cooler::CoolerProvider::new(
-                    std::sync::Arc::clone(hub),
-                )));
-                providers.push(Box::new(agent_gpu::GpuProvider::new(
-                    std::sync::Arc::clone(hub),
-                    agent_gpu::SOURCE,
-                    Some(agent_gpu::d3dkmt_reference()),
-                )));
-                providers.push(Box::new(agent_gpu::GpuProvider::new(
-                    std::sync::Arc::clone(hub),
-                    agent_gpu::SOURCE_ADL,
-                    None,
-                )));
-                providers.push(Box::new(agent_gpu::GpuProvider::new(
-                    std::sync::Arc::clone(hub),
-                    agent_gpu::SOURCE_NVML,
-                    None,
-                )));
+                providers.extend(agent_hub::providers(hub));
             }
             let layout = layout::Layout {
                 agents,
+                recording,
                 ..layout::Layout::console()
             };
             let result = host::run_with(

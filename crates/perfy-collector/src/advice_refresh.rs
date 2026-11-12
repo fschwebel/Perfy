@@ -17,9 +17,13 @@
 //! section 15). N3L-F01: at most one reading runs at a time; while a reading that did not end in time still runs,
 //! an evaluation does not start another one and uses the stored snapshot, and its Inputs paragraph says so. The
 //! reading still running is counted in the service stop's threads left running ([`Refresh::running`]).
+//!
+//! While recording is stopped from Settings (#88, DEC-184) nothing is read and nothing is stored: the evaluation uses
+//! the stored snapshot, and its Inputs paragraph says the facts were not read again because recording is stopped.
 
 use crate::advice_cmd::{Refresh, Refreshed};
 use crate::agent_hub::{AgentHub, FactsCarry};
+use crate::settings_control::RecordingSwitch;
 use perfy_model::inventory::{READ_FAMILIES, Snapshot};
 use perfy_model::log::Logger;
 use perfy_model::time::{Clock, QpcInstant, Timestamp, qpc_micros_between};
@@ -28,6 +32,10 @@ use perfy_store::writer_thread::FrameSender;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+/// Why the facts were not read again while recording is stopped (the Inputs paragraph: "the facts a user fixes were
+/// not read again (...)").
+pub const RECORDING_STOPPED: &str = "recording is stopped in Settings";
 
 /// The longest an evaluation waits for the fresh reading.
 pub const READ_WAIT: Duration = Duration::from_secs(4);
@@ -83,6 +91,8 @@ pub struct Refresher {
     running: Running,
     /// When the refresh last queued a reading for the store (N3L-F02).
     stored: Mutex<Option<QpcInstant>>,
+    /// Whether recording is stopped from Settings (#88, S6-R2): nothing is read or stored meanwhile.
+    recording: RecordingSwitch,
 }
 
 /// The service's [`Refresher`].
@@ -93,6 +103,7 @@ pub fn make(
     clock: Arc<dyn Clock>,
     limits: Limits,
     log: Arc<Logger>,
+    recording: RecordingSwitch,
 ) -> Arc<Refresher> {
     Arc::new(Refresher {
         read,
@@ -103,6 +114,7 @@ pub fn make(
         log,
         running: Arc::default(),
         stored: Mutex::new(None),
+        recording,
     })
 }
 
@@ -188,6 +200,11 @@ impl Refresher {
 
 impl Refresh for Refresher {
     fn refresh(&self, previous: &Snapshot) -> Refreshed {
+        // #88 (DEC-184, S6-R2): while recording is stopped the machine is not read and nothing is stored; the
+        // evaluation uses the stored snapshot.
+        if self.recording.stopped() {
+            return Refreshed::Stored(RECORDING_STOPPED.to_owned());
+        }
         let fresh = match self.read_once(previous) {
             Ok(fresh) => fresh,
             Err(why) => return Refreshed::Stored(why),
@@ -285,6 +302,7 @@ mod tests {
             clock(),
             Limits { wait, ..LIMITS },
             crate::logging::null(),
+            crate::settings_control::RecordingSwitch::default(),
         )
     }
 
@@ -477,6 +495,7 @@ mod tests {
             clock(),
             LIMITS,
             crate::logging::null(),
+            crate::settings_control::RecordingSwitch::default(),
         );
         let Refreshed::Fresh(fresh) = refresh.refresh(&older) else {
             panic!("not read again");
@@ -523,6 +542,7 @@ mod tests {
             clock(),
             LIMITS,
             crate::logging::null(),
+            crate::settings_control::RecordingSwitch::default(),
         );
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -567,6 +587,7 @@ mod tests {
             clock,
             LIMITS,
             crate::logging::null(),
+            crate::settings_control::RecordingSwitch::default(),
         );
         let conn = open(&dir.join("perfy.db"), Access::ReadOnly).expect("open");
         let step_us = i64::try_from(step.as_micros()).expect("step");
@@ -603,6 +624,40 @@ mod tests {
         assert!(
             (2..=bound).contains(&stored),
             "{stored} stored, at most {bound}"
+        );
+    }
+
+    /// S6-R2 (#88, DEC-184): while recording is stopped the refresh reads nothing and stores nothing; the evaluation
+    /// uses the stored snapshot and says why.
+    #[test]
+    fn a_stopped_recording_reads_and_stores_nothing() {
+        let reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = Arc::clone(&reads);
+        let read: Read = Arc::new(move |prev, at| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            prev.with_families_replaced(&["x3d"], &x3d("running"), at)
+        });
+        let (sender, queue) = perfy_store::writer_thread::unread(8);
+        let recording = crate::settings_control::RecordingSwitch::until_known();
+        let refresh = make(
+            read,
+            None,
+            Some(sender),
+            clock(),
+            LIMITS,
+            crate::logging::null(),
+            recording,
+        );
+        let stored =
+            Snapshot::new(Timestamp::from_secs(NOW - 3_600), Vec::new()).expect("snapshot");
+        let answer = refresh.refresh(&stored);
+        assert_eq!(
+            (
+                answer,
+                reads.load(std::sync::atomic::Ordering::SeqCst),
+                queue.drain()
+            ),
+            (Refreshed::Stored(RECORDING_STOPPED.to_owned()), 0, 0)
         );
     }
 }

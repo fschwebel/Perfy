@@ -74,7 +74,7 @@ fn machines() -> Vec<(&'static str, Vec<(String, String)>)> {
         .collect();
     vec![
         (
-            "Ryzen 9 9950X3D with a Radeon RX 9070 (this machine)",
+            "Ryzen 9 9950X3D with a Radeon RX 9070 (reference desktop)",
             with(
                 cpu(
                     "AuthenticAMD",
@@ -96,7 +96,7 @@ fn machines() -> Vec<(&'static str, Vec<(String, String)>)> {
                     ("disk.count", "2"),
                     ("disk.0.model", "WD_BLACK SN850X 4000GB"),
                     ("disk.0.class", "nvme"),
-                    ("disk.1.model", "WDC WD60EZAZ-00SF3B0"),
+                    ("disk.1.model", "WDC WD80EAAZ-00BXBB0"),
                     ("disk.1.class", "hdd"),
                     ("x3d.driver", "1.0.0.12"),
                     ("x3d.driver_state", "running"),
@@ -313,7 +313,8 @@ fn machine_text(name: &str, facts: &[(String, String)]) -> String {
 }
 
 /// The lessons each fixture machine sees and their filled text (`PERFY_BLESS=1` rewrites
-/// tests/golden/learn-machines.txt). Every shown text passes the lesson wording checks.
+/// tests/golden/learn-machines.txt). Every shown text passes the lesson wording checks; a drive model is the
+/// device's own name (it may hold an underscore, `WD_BLACK`), not the lesson's wording, so it is left out of them.
 #[test]
 fn each_fixture_machine_sees_its_lessons_with_its_values() {
     let c = learn::catalogue();
@@ -321,8 +322,16 @@ fn each_fixture_machine_sees_its_lessons_with_its_values() {
     let mut all = String::new();
     for (name, facts) in machines() {
         let text = machine_text(name, &facts);
+        let models: Vec<&str> = facts
+            .iter()
+            .filter(|(k, _)| k.starts_with("disk.") && k.ends_with(".model"))
+            .map(|(_, v)| v.as_str())
+            .collect();
         for line in text.lines() {
-            let problems = learn::lessons::problems(line.trim_start_matches(['-', '#', ' ']));
+            let words = models
+                .iter()
+                .fold(line.to_owned(), |l, model| l.replace(model, "Model"));
+            let problems = learn::lessons::problems(words.trim_start_matches(['-', '#', ' ']));
             assert!(problems.is_empty(), "{name}: {line}: {problems:?}");
         }
         all.push_str(&text);
@@ -487,12 +496,18 @@ fn a_lesson_shows_its_essentials_more_detail_sources_and_advice_link() {
         h.run();
         assert!(has_value(&h, "More detail paragraph 1"));
         assert!(value_of(&h, page::SOURCES_NAME).starts_with("Based on "));
+        // The link follows the lesson's text, below the fold of the harness's window once More detail is open.
+        h.get_by_label(page::ADVICE_LINK).scroll_to_me();
+        h.run_steps(3);
         h.get_by_label(page::ADVICE_LINK).click();
         h.run();
         assert_eq!(h.state().page, Page::Advice);
         // Back on the page, the lesson is still open; "Back to the topics" shows the lists.
         on_learn(&mut h);
         assert!(has_value(&h, page::LESSON_NAME));
+        // The page kept its place at the link; "Back to the topics" is at the top.
+        h.get_by_label(page::BACK).scroll_to_me();
+        h.run_steps(3);
         h.get_by_label(page::BACK).click();
         h.run();
         assert!(!has_value(&h, page::LESSON_NAME));
@@ -880,4 +895,163 @@ fn why_on_a_hardware_support_row_opens_its_lesson() {
         .find(|l| l.support.iter().any(|k| k == c.key()))
         .expect("a lesson for the row");
     assert_eq!(value_of(&h, page::LESSON_NAME), expected.title);
+}
+
+// --- The redesigned page (DEC-174) ----------------------------------------------------------------------------
+
+/// The height of the short window of the scroll test: a lesson is taller than it.
+const SHORT: f32 = 420.0;
+
+/// Whether the node named `name` lies within a window [`SHORT`] points high.
+fn in_view(h: &Harness<'static, App>, name: &str) -> bool {
+    h.query_all_by_label(name).next().is_some_and(|n| {
+        let r = n.rect();
+        r.min.y >= 0.0 && r.max.y <= SHORT
+    })
+}
+
+/// Bug class BC-373: a lesson opened from the bottom of "All topics" starts at its top, its "Back to the topics" in
+/// view, and the lists start at their top again after "Back to the topics". In a short window, so that the lesson
+/// is taller than the view and a kept scroll offset would not be clamped away.
+#[test]
+fn a_lesson_opened_from_the_bottom_of_the_lists_starts_at_its_top() {
+    let mut h = gallery_harness(DARK, 1280.0, |_| {}, None);
+    h.set_size(egui::vec2(1280.0, SHORT));
+    on_learn(&mut h);
+    let last = learn::catalogue()
+        .visible(&page::Inputs::of(h.state()).machine())
+        .last()
+        .map(|l| l.title.clone())
+        .expect("a lesson");
+    h.query_all_by_label(&last)
+        .last()
+        .expect("listed")
+        .scroll_to_me();
+    h.run_steps(3);
+    assert!(
+        !in_view(&h, page::INTRO_NAME),
+        "scrolled down to the last topic"
+    );
+    h.query_all_by_label(&last).last().expect("listed").click();
+    // The page reaches its top within a few frames: the scroll area settles on the new content.
+    h.run_steps(6);
+    assert_eq!(value_of(&h, page::LESSON_NAME), last);
+    assert!(in_view(&h, page::BACK), "the lesson starts at its top");
+    h.get_by_label(page::BACK).click();
+    h.run_steps(6);
+    assert!(
+        in_view(&h, page::INTRO_NAME),
+        "the lists start at their top"
+    );
+}
+
+/// "Next topic" and "Previous topic" follow the order of "All topics" and name their topic on hover; the first
+/// topic has no "Previous topic".
+#[test]
+fn next_and_previous_follow_the_order_of_all_topics() {
+    let mut h = gallery_harness(LIGHT, 1280.0, |_| {}, None);
+    on_learn(&mut h);
+    let order: Vec<(String, String)> = learn::catalogue()
+        .visible(&page::Inputs::of(h.state()).machine())
+        .iter()
+        .map(|l| (l.id.clone(), l.title.clone()))
+        .collect();
+    let (first, second) = (&order[0].1, &order[1].1);
+    h.state_mut().open_lesson(&order[0].0);
+    h.run_steps(3);
+    assert_eq!(&value_of(&h, page::LESSON_NAME), first);
+    assert!(
+        h.query_by_label(page::PREVIOUS).is_none(),
+        "the first topic"
+    );
+    h.get_by_label(page::NEXT).scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label(page::NEXT).click();
+    h.run_steps(3);
+    assert_eq!(&value_of(&h, page::LESSON_NAME), second);
+    h.get_by_label(page::PREVIOUS).scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label(page::PREVIOUS).click();
+    h.run_steps(3);
+    assert_eq!(&value_of(&h, page::LESSON_NAME), first);
+}
+
+/// The paragraphs that quote this PC's values are gathered under "On your PC" in a lesson about this PC, and a
+/// lesson in its general form has no such block.
+#[test]
+fn on_your_pc_gathers_this_pcs_values_and_only_in_its_own_form() {
+    let mut h = gallery_harness(DARK, 1280.0, |_| {}, None);
+    on_learn(&mut h);
+    h.state_mut().open_lesson("1.3");
+    h.run_steps(3);
+    assert!(
+        h.query_by_label(page::ON_YOUR_PC).is_some(),
+        "the V-Cache lesson"
+    );
+    assert!(value_of(&h, "Lesson paragraph 2").contains("2 CCDs"));
+    h.state_mut().set_learn_show_all(true);
+    h.state_mut().open_lesson("1.4");
+    h.run_steps(3);
+    assert_eq!(value_of(&h, page::SCOPE_NAME), page::SCOPE_OTHER_HARDWARE);
+    assert!(
+        h.query_by_label(page::ON_YOUR_PC).is_none(),
+        "the general form"
+    );
+}
+
+/// Each module card of "All topics" carries its summary, named after the module.
+#[test]
+fn each_module_card_has_its_summary() {
+    let mut h = gallery_harness(DARK, 1280.0, |_| {}, None);
+    on_learn(&mut h);
+    tall(&mut h);
+    let modules: std::collections::BTreeSet<u8> = learn::catalogue()
+        .visible(&page::Inputs::of(h.state()).machine())
+        .iter()
+        .map(|l| l.module)
+        .collect();
+    assert!(modules.len() >= 5, "{modules:?}");
+    for m in modules {
+        let title = learn::lessons::module_title(m);
+        assert_eq!(
+            value_of(&h, &page::summary_name(title)),
+            page::module_card(m).1,
+            "{title}"
+        );
+    }
+}
+
+/// `Line::pieces` splits a filled line into words and values in order, and never panics on ranges that do not fit
+/// the text (they are dropped).
+#[test]
+fn a_line_splits_into_words_and_values() {
+    let line = learn::Line {
+        text: "It has 8 cores and 16 threads.".to_owned(),
+        values: vec![7..8, 19..21],
+    };
+    assert_eq!(
+        line.pieces(),
+        [
+            ("It has ", false),
+            ("8", true),
+            (" cores and ", false),
+            ("16", true),
+            (" threads.", false)
+        ]
+    );
+    let text = "\u{e9}t\u{e9}";
+    // Built by a function: the cases are deliberately odd (cut characters, past the end, reversed, out of order).
+    let r = |start: usize, end: usize| std::ops::Range { start, end };
+    for values in [
+        vec![r(1, 3)],
+        vec![r(0, 2), r(9, 12)],
+        vec![r(2, 1)],
+        vec![r(3, 5), r(0, 2)],
+    ] {
+        let odd = learn::Line {
+            text: text.to_owned(),
+            values: values.clone(),
+        };
+        assert_eq!(odd.pieces(), [(text, false)], "{values:?}");
+    }
 }

@@ -6,11 +6,12 @@
 //! tick, delta series over a 64-bit counter). Derived: `cpu.power.cores` (sum of the core channels) per CCD and per
 //! package, and `cpu.power.noncore` (package − Σ cores) per package. RAPL package power is not PPT.
 //!
-//! Intel names (cpu-support.md §4.1, expected and unverified until tester check T1): `RAPL_Package<P>_PP0` (all
-//! cores) gives `cpu.power.cores` of the package when no core channel of that package exists, and then
-//! `cpu.power.noncore` = package − PP0; `RAPL_Package<P>_PP1` (integrated graphics) gives `cpu.power.graphics` and
-//! `cpu.energy.graphics`. Any other name (`_DRAM`, `_PSYS`, another driver's naming) gets no series and is listed
-//! by [`unknown_channels`] (the inventory's `emi.unknown_channels`).
+//! Intel names (cpu-support.md §4.1; tester check T1, 2026-11-11: a Core i5-8250U laptop exposed `_PKG`, `_PP0`,
+//! `_PP1` and `_DRAM`): `RAPL_Package<P>_PP0` (all cores) gives `cpu.power.cores` of the package when no core
+//! channel of that package exists, and then `cpu.power.noncore` = package − PP0; `RAPL_Package<P>_PP1` (integrated
+//! graphics) gives `cpu.power.graphics` and `cpu.energy.graphics`; `RAPL_Package<P>_DRAM` (the memory, item 221)
+//! gives `cpu.power.dram` and `cpu.energy.dram`. Any other name (`_PSYS`, another driver's naming) gets no series
+//! and is listed by [`unknown_channels`] (the inventory's `emi.unknown_channels`).
 //!
 //! The first sample after construction or resume has no previous reading and is invalid with RESET; so is a
 //! sample whose energy or time went backwards (counter reset). A failed measurement drops the previous reading,
@@ -40,6 +41,8 @@ pub(crate) enum ChannelKind {
     Cores(u16),
     /// `RAPL_Package<P>_PP1`: the integrated graphics (Intel).
     Graphics(u16),
+    /// `RAPL_Package<P>_DRAM`: the memory (Intel, item 221).
+    Dram(u16),
     Other,
 }
 
@@ -61,6 +64,9 @@ pub(crate) fn parse_channel(name: &str) -> ChannelKind {
     }
     if let Some(p) = rest.strip_suffix("_PP1").and_then(number) {
         return ChannelKind::Graphics(p);
+    }
+    if let Some(p) = rest.strip_suffix("_DRAM").and_then(number) {
+        return ChannelKind::Dram(p);
     }
     if let Some(inner) = rest.strip_suffix("_CORE")
         && let Some((p, c)) = inner.split_once("_Core")
@@ -161,7 +167,7 @@ impl Plan {
     /// is the N-th core of that package in layout order (core N = logical processors 2N and 2N+1 here,
     /// sensors.md section 3.3). PP0 gives `cpu.power.cores` of its package only when no core channel of that
     /// package is mapped (Intel has no per-core channel; cpu-support.md §4.1); PP1 gives `cpu.power.graphics` and
-    /// `cpu.energy.graphics`. Channels that match nothing get no series ([`unknown_channels`] lists the names
+    /// `cpu.energy.graphics`, DRAM `cpu.power.dram` and `cpu.energy.dram`. Channels that match nothing get no series ([`unknown_channels`] lists the names
     /// Perfy does not know).
     pub(crate) fn new(layout: &Layout, names: &[Vec<String>]) -> Result<Plan, ProviderError> {
         let mut series = Vec::new();
@@ -169,6 +175,7 @@ impl Plan {
         let mut core_channel = vec![None; layout.cores.len()];
         let mut package_channel: Vec<(u16, usize)> = Vec::new();
         let mut graphics_channel: Vec<u16> = Vec::new();
+        let mut dram_channel: Vec<u16> = Vec::new();
         let mut pp0: Vec<(usize, usize, u16)> = Vec::new();
         let has_package = |p: u16| {
             layout
@@ -221,6 +228,17 @@ impl Plan {
                         (
                             "cpu.power.graphics",
                             "cpu.energy.graphics",
+                            EntityKey::cpu_package(p),
+                        )
+                    }
+                    ChannelKind::Dram(p) => {
+                        if !has_package(p) || dram_channel.contains(&p) {
+                            continue;
+                        }
+                        dram_channel.push(p);
+                        (
+                            "cpu.power.dram",
+                            "cpu.energy.dram",
                             EntityKey::cpu_package(p),
                         )
                     }

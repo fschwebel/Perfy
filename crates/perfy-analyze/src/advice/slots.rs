@@ -66,7 +66,7 @@ fn known(channel: impl Into<String>, measured: bool) -> Option<Position> {
 }
 
 /// The channel named by an SMBIOS Bank Locator (type 17 offset 0x11):
-/// - `P0 CHANNEL A`: the AMD AGESA form, measured on this machine (MPG X870E CARBON WIFI, 2026-10-04);
+/// - `P0 CHANNEL A`: the AMD AGESA form, measured on a real MSI AM5 board (2026-10-04);
 /// - `CHANNEL A` or `CHANNELA` with other words around it *(unverified)*.
 ///
 /// Intel boards write `BANK 0`, `BANK 1`, ... there, which names no channel: the device locator decides.
@@ -97,7 +97,7 @@ pub fn channel_from_bank(bank: &str) -> Option<Position> {
 }
 
 /// The channel named by an SMBIOS device locator (type 17 offset 0x10):
-/// - `DIMMA2`: channel A, slot 2; measured on this machine (MSI, 2026-10-04);
+/// - `DIMMA2`: channel A, slot 2; measured on a real MSI board (2026-10-04);
 /// - `DIMM_A2`, `DIMM A2` *(unverified: ASUS-style form)*;
 /// - `DDR5_A1`, `DDR4_B2` *(unverified: ASRock-style form)*;
 /// - `ChannelA-DIMM0` *(unverified: Intel client form)*;

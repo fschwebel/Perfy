@@ -41,7 +41,7 @@ D6 SMR hard disk and SATA link: advised (Warning, cost free, confidence High)
   Evidence:
     - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-09-27, 751 on 2026-10-04
     - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
-    - fact SMR drive WD80EAAZ: rated workload < 55 TB/year (Western Digital manual, as of 2026-10-03, valid until 2027-01-01)
+    - fact SMR drive WDC WD60EZAZ: Western Digital SMR disclosure (2020), as of 2026-10-03, valid until 2027-01-01
   Actions:
     1. Reseat or replace the SATA data cable of that disk, and check the port and the connector.
     2. Perfy alerts again if the count rises after the change.
@@ -70,7 +70,7 @@ D8 Machine security hygiene: advised (Warning, cost free, confidence High)
   Actions:
     1. Remove the machine PATH entry of C:\OldTool\bin (in C:\: Authenticated Users (0x00000004)): the folder does not exist and its nearest existing parent lets a non-administrator create it. If a folder is needed, create it as an administrator and give it an administrators-only ACL before use: a folder created in a drive root inherits Modify for Authenticated Users.
   Notes:
-    - Loaded third-party drivers with a CVE history (for example MsIo64 and NTIOLib) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+    - Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked yet.
     - Not checked: a readable ACL for C:\Vendor\bin.
 
 D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)

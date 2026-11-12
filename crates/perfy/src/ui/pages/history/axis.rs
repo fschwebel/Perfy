@@ -517,12 +517,12 @@ mod tests {
     use super::*;
     use crate::ui::tz::days_from_civil;
 
-    fn paris() -> TimeZone {
+    fn berlin() -> TimeZone {
         TimeZone::by_windows_name("W. Europe Standard Time")
     }
 
     fn profile() -> FormatProfile {
-        FormatProfile::with_style(crate::ui::format::NumberStyle::Comma, paris())
+        FormatProfile::with_style(crate::ui::format::NumberStyle::Comma, berlin())
     }
 
     /// UTC seconds of a UTC date and time.
@@ -536,7 +536,7 @@ mod tests {
         let format = x_formatter(p, to - from > 86_400.0);
         let pps = width / (to - from);
         let step = time_step(pps);
-        let labels = time_grid(&paris(), from, to, pps)
+        let labels = time_grid(&berlin(), from, to, pps)
             .into_iter()
             .filter(|m| m.step_size as i64 == step)
             .map(|m| format(m, &(from..=to)))
@@ -567,7 +567,7 @@ mod tests {
                 {
                     assert!((TIME_STEPS[i - 1] as f64) * pps < TIME_LABEL_GAP);
                 }
-                let marks = time_grid(&paris(), from, from + span, pps);
+                let marks = time_grid(&berlin(), from, from + span, pps);
                 let major: Vec<f64> = marks
                     .iter()
                     .filter(|m| m.step_size as i64 == step)
@@ -587,7 +587,7 @@ mod tests {
     fn a_mark_at_an_end_of_the_plot_carries_no_label() {
         let (from, to) = (utc(2026, 10, 4, 9, 45), utc(2026, 10, 4, 10, 0));
         let pps = 1340.0 / (to - from);
-        let marks = time_grid(&paris(), from, to, pps);
+        let marks = time_grid(&berlin(), from, to, pps);
         let at = |v: f64| marks.iter().find(|m| m.value == v).expect("a mark");
         // The right edge: a grid line under the 60-point label threshold.
         assert!(at(to).step_size * pps < 60.0, "{:?}", at(to));

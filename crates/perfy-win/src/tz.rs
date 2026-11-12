@@ -131,8 +131,8 @@ impl Zone {
     /// `TIME_ZONE_ID_UNKNOWN` when "automatic adjustment for daylight saving time is disabled", from knowledge).
     /// [`rules_for_year`] and [`to_local_us`] apply it, so callers need not. Windows' own calls would not: with the
     /// flag set, `GetTimeZoneInformationForYear` and `SystemTimeToTzSpecificLocalTimeEx` take the zone's fixed
-    /// registry rules, which keep daylight time, and ignore the structure's dates (N4-WIN-01; measured 2026-11-01,
-    /// build 26300).
+    /// registry rules, which keep daylight time, and ignore the structure's dates (N4-WIN-01; measured
+    /// 2026-11-01).
     pub fn daylight_adjustment_disabled(&self) -> bool {
         self.tzi.dynamic_daylight_time_disabled != 0
     }
@@ -283,7 +283,7 @@ const MAX_BIAS_MIN: i32 = 24 * 60;
 /// UTC = local time + bias, in minutes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct YearRules {
-    /// The base bias (`Bias`; 480 for Pacific time, -60 for Paris).
+    /// The base bias (`Bias`; 480 for Pacific time, -60 for Berlin).
     pub bias_min: i32,
     /// Added to the base bias during standard time (`StandardBias`, usually 0; ignored without daylight time).
     pub standard_bias_min: i32,
@@ -419,7 +419,7 @@ impl YearRules {
     /// window's cached rules. `None` on an overflow.
     ///
     /// Exact against Windows' own conversion ([`offset_min`]) for an instant outside the first and last 7 days of its
-    /// UTC year, in every zone Windows lists, 1970 to 2060 (144 zones on build 26300, 2026-11-01;
+    /// UTC year, in every zone Windows lists, 1970 to 2060 (144 zones, 2026-11-01;
     /// `os_the_rules_of_each_year_give_windows_offsets_in_every_zone`). Inside those 14 days, Windows may switch
     /// between two years' rules at another instant than this evaluation does, wherever a zone's rules change from
     /// one year to the next or the year lies before the zone's first dynamic entry: measured on 2026-11-01 in 55
@@ -539,8 +539,8 @@ pub fn to_local_us(zone: &Zone, utc_us: i64) -> Result<i64> {
 }
 
 /// The UTC offset of `zone` at the UTC instant `utc_us`, in minutes east of UTC (local time minus UTC: +60 for
-/// Paris in winter, -420 for Pacific daylight time), from [`to_local_us`]. Windows keeps the zone's rules cached:
-/// measured 0.3 us a call in a release build on this machine (2026-11-01), against 15 to 30 us for one
+/// Berlin in winter, -420 for Pacific daylight time), from [`to_local_us`]. Windows keeps the zone's rules cached:
+/// measured 0.3 us a call in a release build (2026-11-01), against 15 to 30 us for one
 /// [`rules_for_year`] (a registry read), so a caller can ask it for each instant it shows.
 pub fn offset_min(zone: &Zone, utc_us: i64) -> Result<i32> {
     let delta = to_local_us(zone, utc_us)?
@@ -1030,7 +1030,11 @@ mod tests {
             ),
             // EU: daylight from the last Sunday of March to the last Sunday of October, at 01:00 UTC.
             ("W. Europe Standard Time", utc(2025, 3, 30, 1, 0), (60, 120)),
-            ("W. Europe Standard Time", utc(2025, 10, 26, 1, 0), (120, 60)),
+            (
+                "W. Europe Standard Time",
+                utc(2025, 10, 26, 1, 0),
+                (120, 60),
+            ),
             // Sydney (southern hemisphere): daylight ends on the 1st Sunday of April 03:00 AEDT and starts on the
             // 1st Sunday of October 02:00 AEST.
             (

@@ -254,13 +254,51 @@ fn card_values(h: &Harness<'static, App>) -> Vec<(String, egui::Rect)> {
         .collect()
 }
 
+/// Bug class BC-2001: the package limit rows (PPT, TDC, EDC and their limits, 101.2 W of 200.0 W) are not cut: each
+/// value's text fits its cell (the bleed included) uncut, in both themes. Sized for "99.9 W" they read "101.2 ..." once
+/// the window drew with Inter (DEC-174).
 #[test]
-fn the_card_is_320_points_or_less_before_expansion() {
+fn the_package_limit_values_fit_their_cells() {
+    for look in [DARK, LIGHT] {
+        let h = machine_harness(&Machine::gallery(), look);
+        let font = egui::TextStyle::Body.resolve(&h.ctx.style_of(h.ctx.theme()));
+        let mut checked = 0;
+        for node in h.query_all_by_role(egui::accesskit::Role::Unknown) {
+            let Some(label) = node.accesskit_node().label() else {
+                continue;
+            };
+            if !["PPT", "TDC", "EDC"].iter().any(|m| label.contains(m)) {
+                continue;
+            }
+            let Some(text) = node.value() else {
+                continue;
+            };
+            let width = h.ctx.fonts_mut(|f| {
+                f.layout_no_wrap(text.clone(), font.clone(), egui::Color32::WHITE)
+                    .size()
+                    .x
+            });
+            // The node is the text as laid out in its cell, the bleed included: a cut text is narrower than itself.
+            let room = node.rect().width();
+            assert!(
+                width <= room + 0.5,
+                "{label}: {text:?} needs {width}, has {room}"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 3, "the limit rows are drawn: {checked}");
+    }
+}
+
+#[test]
+fn the_card_keeps_within_its_height_bound_before_expansion() {
     for look in [DARK, LIGHT] {
         let h = machine_harness(&Machine::gallery(), look);
         let height = cpu_card_rect(&h).height();
         println!("CPU card height before expansion: {height} points");
-        assert!(height <= 320.0, "CPU card height {height}");
+        // UIR-10's 320 points at egui's sizes; at DEC-174's, 320 x 14 / 12.5 for the text and 8 more for the
+        // card's 14-point margins (10 before).
+        assert!(height <= 366.0, "CPU card height {height}");
     }
 }
 

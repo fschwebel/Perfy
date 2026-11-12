@@ -3,7 +3,8 @@
 //!
 //! [`EventSource::open`] fails closed: it opens the source only when its registration exists under
 //! `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\<source>` and its `EventMessageFile` is the
-//! expected installed executable. `RegisterEventSourceW` itself succeeds for any name (Windows then writes under
+//! expected file: since #145 .NET's `EventLogMessages.dll` in the Windows folder ([`expected_message_file`];
+//! the installed executables have no message table, so Windows could not format Perfy's events). `RegisterEventSourceW` itself succeeds for any name (Windows then writes under
 //! the Application log with no message file), so without this check a missing or hijacked registration would
 //! go unnoticed. The caller keeps its file log either way. Nothing here registers a source or reads events
 //! back (Perfy never reads its status from the Application log, which any interactive user can write).
@@ -21,6 +22,22 @@ use windows_sys::Win32::System::EventLog::{
 pub const APPLICATION_SOURCES: &str = r"SYSTEM\CurrentControlSet\Services\EventLog\Application";
 /// Longest message reported (UTF-16 units); `ReportEventW` limits one string to 31 839 characters.
 pub const MAX_MESSAGE_UNITS: usize = 8192;
+
+/// The message file both Perfy event sources register (#145), relative to the Windows folder: .NET Framework's
+/// `EventLogMessages.dll`, which formats every event ID as its first insertion string ("%1"). The installer
+/// writes it as `%SystemRoot%\<this>` (REG_EXPAND_SZ); only TrustedInstaller can write the file (TM-39).
+pub const MESSAGE_FILE_IN_WINDOWS: &str =
+    r"Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll";
+
+/// The `EventMessageFile` a Perfy event source must name: [`MESSAGE_FILE_IN_WINDOWS`] in the Windows folder as
+/// the OS reports it (`GetSystemWindowsDirectoryW`, not the environment).
+pub fn expected_message_file() -> Result<String> {
+    let windows = crate::oscheck::system_root()?;
+    Ok(format!(
+        r"{}\{MESSAGE_FILE_IN_WINDOWS}",
+        windows.trim_end_matches('\\')
+    ))
+}
 
 /// The severity of an event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +171,21 @@ mod tests {
     use super::*;
 
     const EXE: &str = r"C:\Program Files\Perfy\perfy-collector.exe";
+
+    /// #145: the expected message file is .NET's EventLogMessages.dll in the Windows folder the OS names, and it
+    /// exists on this PC (os_: every Windows 11 PC has .NET Framework 4.8).
+    #[test]
+    fn os_the_expected_message_file_is_in_the_windows_folder_and_exists() {
+        let file = expected_message_file().unwrap();
+        let windows = crate::oscheck::system_root().unwrap();
+        assert!(
+            file.to_ascii_lowercase()
+                .starts_with(&windows.to_ascii_lowercase()),
+            "{file}"
+        );
+        assert!(file.ends_with(MESSAGE_FILE_IN_WINDOWS), "{file}");
+        assert!(std::path::Path::new(&file).is_file(), "{file}");
+    }
 
     #[test]
     fn only_the_installed_message_file_is_accepted() {

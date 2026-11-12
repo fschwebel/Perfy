@@ -126,6 +126,60 @@ fn d12_advises_giving_back_an_unused_reservation() {
     no_problems(&item);
 }
 
+/// 221c: on a laptop processor the integrated graphics usually draw the built-in screen, also next to a discrete GPU:
+/// D12 never advises turning them off there.
+#[test]
+fn d12_on_a_laptop_never_advises_turning_the_integrated_graphics_off() {
+    let s = with(
+        APU_AND_CARD,
+        &[("cpu.name", "11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz")],
+    );
+    let item = d12(
+        Inv(Some(&s)),
+        &ram(31_999_000_000),
+        &[igpu(6 * 3600, 0.002)],
+    );
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(item.actions.len(), 1, "{:?}", item.actions);
+    assert!(
+        item.actions[0].contains("Do not turn the integrated graphics off"),
+        "{}",
+        item.actions[0]
+    );
+    assert!(!item.notes.iter().any(|n| n == IGPU_OFF_FALLBACK));
+    no_problems(&item);
+}
+
+#[test]
+fn d12_says_how_to_get_a_picture_back_when_it_advises_turning_the_graphics_off() {
+    let s = snap(APU_AND_CARD);
+    let advised = d12(
+        Inv(Some(&s)),
+        &Telemetry::default(),
+        &[igpu(6 * 3600, 0.002)],
+    );
+    assert!(
+        advised.actions[0].contains("turn the integrated graphics off"),
+        "{:?}",
+        advised.actions
+    );
+    assert!(
+        advised.notes.iter().any(|n| n == IGPU_OFF_FALLBACK),
+        "{:?}",
+        advised.notes
+    );
+    let used = d12(
+        Inv(Some(&s)),
+        &Telemetry::default(),
+        &[igpu(6 * 3600, 0.20)],
+    );
+    assert!(
+        !used.notes.iter().any(|n| n == IGPU_OFF_FALLBACK),
+        "nothing is advised, so nothing to undo: {:?}",
+        used.notes
+    );
+}
+
 #[test]
 fn d12_is_information_when_the_integrated_graphics_are_used_or_alone() {
     let s = snap(APU_AND_CARD);
@@ -442,6 +496,57 @@ fn d14_says_when_the_board_sets_no_effective_limit() {
     no_problems(&above);
 }
 
+/// 221c (cpu-support.md §1.2): a laptop processor's limits are the PC maker's: D14 does not apply, with or without the
+/// broker's reads, never compares them with Intel's figure and names no desktop BIOS profile.
+#[test]
+fn d14_does_not_apply_to_a_laptop_processor() {
+    for name in [
+        "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz",
+        "12th Gen Intel(R) Core(TM) i7-1260P",
+        "13th Gen Intel(R) Core(TM) i5-1335U",
+    ] {
+        let s = snap(&[("cpu.name", name), ("cpu.vendor", "GenuineIntel")]);
+        for l in [
+            None,
+            Some(limits(Some(25.0), Some(44.0))),
+            Some(limits(Some(4095.875), Some(4095.875))),
+        ] {
+            let item = d14(Inv(Some(&s)), l.as_ref());
+            assert_eq!(item.state, State::NotApplicable, "{name} {l:?}");
+            assert!(item.actions.is_empty(), "{name}: {:?}", item.actions);
+            assert!(
+                item.summary
+                    .contains("is a laptop processor: the PC maker sets its power limits"),
+                "{}",
+                item.summary
+            );
+            assert!(
+                !item.summary.contains("Intel's default for"),
+                "{}",
+                item.summary
+            );
+            assert!(
+                item.evidence.iter().any(|e| e.value.contains(", mobile)")),
+                "{:?}",
+                item.evidence
+            );
+            no_problems(&item);
+        }
+    }
+    let s = snap(&[
+        ("cpu.name", "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz"),
+        ("cpu.vendor", "GenuineIntel"),
+    ]);
+    let item = d14(Inv(Some(&s)), Some(&limits(Some(25.0), Some(44.0))));
+    assert!(
+        item.summary.ends_with(
+            "so this check does not apply. The PC maker sets PL1 to 25 W and PL2 to 44 W on this machine."
+        ),
+        "{}",
+        item.summary
+    );
+}
+
 #[test]
 fn d14_passes_within_intels_figure() {
     let s = snap(RAPTOR);
@@ -629,4 +734,27 @@ fn absurd_inputs_never_panic_and_never_fire_without_evidence() {
         }
         Ok(())
     });
+}
+
+/// #88 (DEC-184): D12 judges the integrated GPU's mean over its active (recorded) seconds, so a window widened by a
+/// period without recording gives the same verdict.
+#[test]
+fn d12_gives_the_same_verdict_when_a_stopped_period_widens_its_window() {
+    let s = snap(APU_AND_CARD);
+    let t = ram(31_999_000_000);
+    for (seconds, mean) in [(6 * 3600, 0.002), (6 * 3600, 0.4), (600, 0.002)] {
+        let in_a_row = d12(Inv(Some(&s)), &t, &[igpu(seconds, mean)]);
+        let mut wider = igpu(seconds, mean);
+        wider.from = ts(30);
+        let around_a_stop = d12(Inv(Some(&s)), &t, &[wider]);
+        assert_eq!(
+            (in_a_row.state, in_a_row.confidence, &in_a_row.actions),
+            (
+                around_a_stop.state,
+                around_a_stop.confidence,
+                &around_a_stop.actions
+            ),
+            "{seconds} s at {mean}"
+        );
+    }
 }

@@ -8,9 +8,9 @@ D1 BIOS update: advised (Warning, cost free, confidence Medium)
     - inventory bios.date: 2025-02-14
     - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
     - inventory cpu.microcode: 0x0B404027
-    - derived BIOS age: 656 days on 2026-10-04
+    - derived BIOS age: 597 days on 2026-10-04
     - inventory board.manufacturer: Micro-Star International Co., Ltd.
-    - fact BIOS release known for this board: at least 1.A90 dated 2026-05-12 existed on 2026-10-06; a newer one may exist (official MSI BIOS release notes and user guides on download-2.msi.com)
+    - fact BIOS release known for this board: at least 1.A80 dated 2026-01-08 existed on 2026-10-06; a newer one may exist (official MSI BIOS release notes and user guides on download-2.msi.com)
     - fact first fixed microcode for this CPU: 0x0B404032, AMD-SB-7033 (EntrySign) (ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; revision number from secondary sources)
   Actions:
     1. Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network access; the facts file can be outdated).
@@ -61,7 +61,7 @@ D8 Machine security hygiene: advised (Warning, cost free, confidence High)
     1. Fix the ACL of C:\ExampleSDK\1.0\Bin with the staged fix-path-acl.ps1 (it backs up the SDDL, removes the non-administrator write entry and can be reverted), or remove the folder from the machine PATH.
   Notes:
     - 1 PATH folder is writable by service accounts only (C:\Program Files\ExampleVendor\Agent): only that service's code could plant files there; information, not a security problem.
-    - Loaded third-party drivers with a CVE history (for example MsIo64 and NTIOLib) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+    - Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked yet.
 
 D9 Memory slot population: advised (Warning, cost free, confidence Medium)
   Both modules run on channel A (single channel) on a board with slots on 2 channels: half the memory bandwidth of dual channel. Confidence medium: the slots and their channels are read from the firmware, and the board's slot preference from the facts file; that preference comes with a caveat (see the notes).
@@ -73,13 +73,13 @@ D9 Memory slot population: advised (Warning, cost free, confidence Medium)
     - inventory memory.slots: 4
     - derived board slots from memory.slot.<j>.{locator,bank,populated}: DIMMA1 (channel A, populated); DIMMA2 (channel A, populated); DIMMB1 (channel B, empty); DIMMB2 (channel B, empty)
     - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
-    - fact slots the board prefers for two modules: DIMMA2 and DIMMB2 (MSI MPG X870E CARBON WIFI user guide, p. 31, DDR5 DIMM slots: "Always insert memory modules in the DIMMA2 slot first", as of 2026-10-04, valid until 2027-01-02; partially verified: DIMMA2 first is the guide's text (read 2026-10-04); the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read)
+    - fact slots the board prefers for two modules: DIMMA2 and DIMMB2 (MSI AM5 user guide, DDR5 DIMM slots: "Always insert memory modules in the DIMMA2 slot first", as of 2026-10-04, valid until 2027-01-02; partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read)
   Actions:
     1. Shut down, switch off the power supply and move the modules to DIMMA2 and DIMMB2 (one per channel, the slots the board manual recommends for two modules).
     2. The first boot after the move retrains the memory and can take several minutes: do not power off.
   Ceiling: theoretical DRAM bandwidth (8 B per transfer per channel) 38.4 GB/s on one channel, 76.8 GB/s on two at 4800 MT/s: up to 2 x; memory-bound work (CPU-side LLM inference, integrated graphics) gains most, games and builds less
   Notes:
-    - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the guide's text (read 2026-10-04); the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
+    - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
 
 D3 Smart Access Memory (Resizable BAR): ok (Info, cost free, confidence High)
   Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence high: the BAR size is read from the card's resources, and Windows reports which adapter is discrete.

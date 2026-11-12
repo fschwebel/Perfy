@@ -316,7 +316,7 @@ mod tests {
         assert_eq!(dump(w.connection()), before, "a second run changes nothing");
         // Keep one day of raw data: days 0 and 1 go.
         let policy = JobPolicy {
-            raw_days: 1,
+            raw_days: Some(1),
             ..JobPolicy::default()
         };
         let report = w

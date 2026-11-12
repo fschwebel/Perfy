@@ -58,11 +58,36 @@ impl Host {
         Host::spawn(dir, &test_name())
     }
 
+    /// Starts the host after `prepare` filled its data directory (created empty).
+    pub fn start_prepared(label: &str, prepare: impl FnOnce(&std::path::Path)) -> Host {
+        let dir = TestDir::new(label);
+        std::fs::create_dir(dir.join("data")).expect("data directory");
+        prepare(&dir.join("data"));
+        Host::spawn(dir, &test_name())
+    }
+
     fn spawn(dir: TestDir, name: &str) -> Host {
         Host::spawn_source(dir, name, "synthetic")
     }
 
     fn spawn_source(dir: TestDir, name: &str, source: &str) -> Host {
+        let (child, stdin, lines) = Host::launch(&dir, name, source);
+        let mut host = Host {
+            child,
+            stdin,
+            lines,
+            name: name.to_owned(),
+            dir,
+        };
+        host.expect_line("listening");
+        host
+    }
+
+    fn launch(
+        dir: &TestDir,
+        name: &str,
+        source: &str,
+    ) -> (Child, Option<ChildStdin>, mpsc::Receiver<String>) {
         let mut child = exe()
             .arg("--console")
             .arg("--data-dir")
@@ -81,15 +106,18 @@ impl Host {
                 let _ = send.send(line);
             }
         });
-        let mut host = Host {
-            child,
-            stdin,
-            lines,
-            name: name.to_owned(),
-            dir,
-        };
-        host.expect_line("listening");
-        host
+        (child, stdin, lines)
+    }
+
+    /// Stops the host with `q`, then starts it again on the same data directory and pipe name (synthetic
+    /// source) and waits until its pipe listens.
+    pub fn restart(&mut self) {
+        self.stop();
+        let (child, stdin, lines) = Host::launch(&self.dir, &self.name, "synthetic");
+        self.child = child;
+        self.stdin = stdin;
+        self.lines = lines;
+        self.expect_line("listening");
     }
 
     /// Waits for a stdout line containing `text`.

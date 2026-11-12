@@ -1,12 +1,14 @@
-//! Rows of the `event` table written by the store: clock steps, disk-full episodes, quarantined data, and the
-//! collector's suspend and resume records (M1b.24).
+//! Rows of the `event` table written by the store: clock steps, disk-full episodes, quarantined data, the
+//! collector's suspend and resume records (M1b.24), inventory changes, the readers' annotations and marks, and the
+//! recording and retention changes of the Settings page (#87, #88).
 //!
 //! The kind codes are stable and append-only (a stored code never changes meaning). The `data` column holds
 //! a small payload of varints (`bytes.rs`), decoded with the same bounds checks as every blob; the event's
 //! `ts` places it on the stored timeline.
 //!
 //! Gap labels (storage.md §5): [`gap_cause`] names why a gap of the timeline has no samples from the events
-//! around it: a suspend, a disk-full episode, a clock step, or nothing known (the collector was not running).
+//! around it: recording stopped, a suspend, a disk-full episode, a clock step, or nothing known (the collector was
+//! not running).
 
 use crate::bytes::{DecodeError, Reader, Writer};
 use perfy_model::frame::GroupId;
@@ -28,6 +30,10 @@ pub enum EventKind {
     Annotation = 7,
     /// A start or stop mark of a reader, with a `perfy run` result on a stop (ipc.md §6.2, M7b).
     Mark = 8,
+    /// Recording stopped or started by a reader (#88, DEC-184).
+    RecordingChange = 9,
+    /// The history size changed by a reader (#87, DEC-183).
+    RetentionChange = 10,
 }
 
 impl EventKind {
@@ -41,6 +47,8 @@ impl EventKind {
             EventKind::InventoryChange,
             EventKind::Annotation,
             EventKind::Mark,
+            EventKind::RecordingChange,
+            EventKind::RetentionChange,
         ]
         .into_iter()
         .find(|k| *k as i64 == code)
@@ -104,6 +112,21 @@ pub enum Event {
         run: Option<RunRecord>,
         root: Option<RunRoot>,
     },
+    /// Recording started (`on`) or stopped at `ts` (the collector's clock when it applied the change) by the
+    /// reader whose SID is `sid` (#88).
+    RecordingChange {
+        ts: Timestamp,
+        on: bool,
+        sid: String,
+    },
+    /// The history size changed at `ts` from the choice `old` to `new` (the codes of the Settings choices,
+    /// `perfy_model::retention::Choice`, 1-7; decoding refuses 0) by the reader whose SID is `sid` (#87).
+    RetentionChange {
+        ts: Timestamp,
+        old: u8,
+        new: u8,
+        sid: String,
+    },
 }
 
 /// The root process of a `perfy run` tree: PID and CreateTime (FILETIME, 100 ns since 1601), the instance key
@@ -153,7 +176,9 @@ impl Event {
             | Event::Resume { ts, .. }
             | Event::InventoryChange { ts, .. }
             | Event::Annotation { ts, .. }
-            | Event::Mark { ts, .. } => *ts,
+            | Event::Mark { ts, .. }
+            | Event::RecordingChange { ts, .. }
+            | Event::RetentionChange { ts, .. } => *ts,
         }
     }
 
@@ -167,6 +192,8 @@ impl Event {
             Event::InventoryChange { .. } => EventKind::InventoryChange,
             Event::Annotation { .. } => EventKind::Annotation,
             Event::Mark { .. } => EventKind::Mark,
+            Event::RecordingChange { .. } => EventKind::RecordingChange,
+            Event::RetentionChange { .. } => EventKind::RetentionChange,
         }
     }
 
@@ -252,6 +279,16 @@ impl Event {
                     w.varint(root.pid);
                     w.zigzag(root.create_time);
                 }
+            }
+            Event::RecordingChange { on, sid, .. } => {
+                // 1: started; 0: stopped.
+                w.varint(u64::from(*on));
+                text(&mut w, sid);
+            }
+            Event::RetentionChange { old, new, sid, .. } => {
+                w.varint(u64::from(*old));
+                w.varint(u64::from(*new));
+                text(&mut w, sid);
             }
         }
         w.into_vec()
@@ -383,6 +420,34 @@ impl Event {
                     root,
                 }
             }
+            Some(EventKind::RecordingChange) => {
+                let on = match r.varint()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(DecodeError::Invalid("recording change state")),
+                };
+                Event::RecordingChange {
+                    ts,
+                    on,
+                    sid: read_text(&mut r, "caller SID", MAX_SID_BYTES)?,
+                }
+            }
+            Some(EventKind::RetentionChange) => {
+                let mut choice = || -> Result<u8, DecodeError> {
+                    u8::try_from(r.varint()?)
+                        .ok()
+                        .filter(|c| *c != 0)
+                        .ok_or(DecodeError::Invalid("history choice"))
+                };
+                let old = choice()?;
+                let new = choice()?;
+                Event::RetentionChange {
+                    ts,
+                    old,
+                    new,
+                    sid: read_text(&mut r, "caller SID", MAX_SID_BYTES)?,
+                }
+            }
             None => return Err(DecodeError::Invalid("unknown event kind")),
         };
         r.finish()?;
@@ -499,6 +564,8 @@ pub fn load_range_capped(
 /// Why a gap of the timeline has no samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GapCause {
+    /// A reader stopped recording (#88): the gap starts while stopped, or a stop lies in it.
+    RecordingStopped,
     /// The machine slept: a Suspend or Resume record lies in the gap.
     Suspend,
     /// Commits failed with SQLITE_FULL and frames were dropped.
@@ -512,6 +579,7 @@ pub enum GapCause {
 impl GapCause {
     pub fn label(self) -> &'static str {
         match self {
+            GapCause::RecordingStopped => "recording stopped",
             GapCause::Suspend => "suspend",
             GapCause::DiskFull => "disk full",
             GapCause::ClockStep => "clock step",
@@ -521,10 +589,27 @@ impl GapCause {
 }
 
 /// The cause of the gap `[from, to]` (from the last tick before it to the first tick after it) according to
-/// `events`, in this order: a Suspend or Resume in the gap (or a Resume whose Suspend is in it), a disk-full
-/// episode overlapping it, a forward clock step in it.
+/// `events`, in this order: recording stopped (the last recording change at or before `from` is a stop, or a stop
+/// lies in the gap; a reader's choice explains the gap before anything that happened during it), a Suspend or
+/// Resume in the gap (or a Resume whose Suspend is in it), a disk-full episode overlapping it, a forward clock step
+/// in it. `events` are in id order and include the last recording change before the gap
+/// ([`last_recording_change`]).
 pub fn gap_cause(events: &[Event], from: Timestamp, to: Timestamp) -> GapCause {
     let inside = |t: Timestamp| t >= from && t <= to;
+    // The state at `from`: the latest change at or before it (the later row on equal times).
+    let mut state: Option<(Timestamp, bool)> = None;
+    let mut stop_inside = false;
+    for e in events {
+        if let Event::RecordingChange { ts, on, .. } = e {
+            if *ts <= from && state.is_none_or(|(t, _)| *ts >= t) {
+                state = Some((*ts, *on));
+            }
+            stop_inside |= !*on && inside(*ts);
+        }
+    }
+    if stop_inside || state.is_some_and(|(_, on)| !on) {
+        return GapCause::RecordingStopped;
+    }
     let suspend = events.iter().any(|e| match e {
         Event::Suspend { ts } => inside(*ts),
         Event::Resume {
@@ -549,6 +634,66 @@ pub fn gap_cause(events: &[Event], from: Timestamp, to: Timestamp) -> GapCause {
         return GapCause::ClockStep;
     }
     GapCause::Unknown
+}
+
+/// The latest recording change at or before `at` (the later row on equal times), if any: whether recording was
+/// stopped at `at` ([`gap_cause`]). Rows that fail to decode are skipped. Reads the `ts` index backwards from `at`
+/// (events are rare: a few per day).
+pub fn last_recording_change(conn: &Connection, at: Timestamp) -> rusqlite::Result<Option<Event>> {
+    let mut st = conn.prepare(
+        "SELECT ts, coalesce(data, x'') FROM event WHERE ts <= ?1 AND kind = ?2 ORDER BY ts DESC, id DESC",
+    )?;
+    let mut rows = st.query((at.micros(), EventKind::RecordingChange as i64))?;
+    while let Some(r) = rows.next()? {
+        let data: Vec<u8> = r.get(1)?;
+        if let Ok(e) = Event::decode(r.get(0)?, EventKind::RecordingChange as i64, &data) {
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
+}
+
+/// The history choice codes a rejected or unreadable settings file may have kept (206b, DEC-193): the new choice of
+/// the newest history change (by row id, the order the collector applied them), and the old and new choices of
+/// every history change at or after `since` (a change that may still be in its grace, RS-1). Rows that fail to
+/// decode are skipped. Reads every history change once (at most 100 per reader and day, kept with the history tier).
+pub fn retention_codes_to_keep(conn: &Connection, since: Timestamp) -> rusqlite::Result<Vec<u8>> {
+    let mut st =
+        conn.prepare("SELECT ts, coalesce(data, x'') FROM event WHERE kind = ?1 ORDER BY id DESC")?;
+    let mut rows = st.query([EventKind::RetentionChange as i64])?;
+    let mut codes = Vec::new();
+    let mut newest = true;
+    while let Some(r) = rows.next()? {
+        let data: Vec<u8> = r.get(1)?;
+        let Ok(Event::RetentionChange { ts, old, new, .. }) =
+            Event::decode(r.get(0)?, EventKind::RetentionChange as i64, &data)
+        else {
+            continue;
+        };
+        if newest {
+            codes.push(new);
+            newest = false;
+        }
+        if ts >= since {
+            codes.extend([old, new]);
+        }
+    }
+    Ok(codes)
+}
+
+/// The newest history change (by row id, as [`retention_codes_to_keep`] reads them) that decodes, if any: the
+/// collector compares it with the settings file at start (208).
+pub fn last_retention_change(conn: &Connection) -> rusqlite::Result<Option<Event>> {
+    let mut st =
+        conn.prepare("SELECT ts, coalesce(data, x'') FROM event WHERE kind = ?1 ORDER BY id DESC")?;
+    let mut rows = st.query([EventKind::RetentionChange as i64])?;
+    while let Some(r) = rows.next()? {
+        let data: Vec<u8> = r.get(1)?;
+        if let Ok(e) = Event::decode(r.get(0)?, EventKind::RetentionChange as i64, &data) {
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
 }
 
 /// Every event in id order (rows that fail to decode are returned as errors in place).
@@ -585,12 +730,14 @@ mod tests {
                 EventKind::InventoryChange,
                 EventKind::Annotation,
                 EventKind::Mark,
+                EventKind::RecordingChange,
+                EventKind::RetentionChange,
             ]
             .map(|k| k as u8),
-            [1, 2, 3, 4, 5, 6, 7, 8]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
         assert_eq!(EventKind::from_code(0), None);
-        assert_eq!(EventKind::from_code(9), None);
+        assert_eq!(EventKind::from_code(11), None);
     }
 
     #[test]
@@ -689,6 +836,28 @@ mod tests {
                 }),
                 root: None,
             },
+            Event::RecordingChange {
+                ts: t,
+                on: false,
+                sid: "S-1-5-21-1-2-3-1001".to_owned(),
+            },
+            Event::RecordingChange {
+                ts: t,
+                on: true,
+                sid: String::new(),
+            },
+            Event::RetentionChange {
+                ts: t,
+                old: 6,
+                new: 1,
+                sid: "S-1-5-21-1-2-3-1001".to_owned(),
+            },
+            Event::RetentionChange {
+                ts: t,
+                old: 255,
+                new: 2,
+                sid: String::new(),
+            },
         ] {
             let payload = event.payload();
             assert_eq!(
@@ -707,7 +876,20 @@ mod tests {
                 .is_err()
             );
         }
-        assert!(Event::decode(0, 9, &[]).is_err());
+        assert!(Event::decode(0, 11, &[]).is_err());
+        // Recording changes: a state of 0 or 1; retention changes: choices of 1-255; SIDs of at most 184 bytes.
+        assert!(Event::decode(0, 9, &[2, 0]).is_err(), "recording state 2");
+        assert!(
+            Event::decode(0, 10, &[0, 1, 0]).is_err(),
+            "history choice 0"
+        );
+        assert!(
+            Event::decode(0, 10, &[0x80, 0x02, 1, 0]).is_err(),
+            "history choice 256"
+        );
+        let mut long = vec![1, 185, 1];
+        long.extend(std::iter::repeat_n(b'1', 185));
+        assert!(Event::decode(0, 9, &long).is_err(), "SID above 184 bytes");
         assert_eq!(
             Event::decode(3, 4, &[]),
             Ok(Event::Suspend {
@@ -884,5 +1066,125 @@ mod tests {
             "a suspend explains the gap first"
         );
         assert_eq!(GapCause::Suspend.label(), "suspend");
+    }
+
+    /// #88: a gap is "recording stopped" when the last recording change at or before its start is a stop, or a
+    /// stop lies in it; a later start, or a start alone, leaves the other causes.
+    #[test]
+    fn a_gap_after_a_stop_without_a_start_is_recording_stopped() {
+        let t = Timestamp::from_micros;
+        let (from, to) = (t(100), t(200));
+        let cause = |events: &[Event]| gap_cause(events, from, to);
+        let change = |ts: i64, on: bool| Event::RecordingChange {
+            ts: t(ts),
+            on,
+            sid: "S-1-5-21-1-2-3-1001".to_owned(),
+        };
+        assert_eq!(
+            [
+                cause(&[change(50, false)]),
+                cause(&[change(150, false)]),
+                cause(&[change(50, false), change(80, true)]),
+                cause(&[change(50, false), change(80, true), change(120, false)]),
+                cause(&[change(50, true)]),
+                cause(&[change(250, false)]),
+                cause(&[change(50, false), Event::Suspend { ts: t(150) }]),
+                cause(&[change(80, true), change(80, false)]),
+            ],
+            [
+                GapCause::RecordingStopped,
+                GapCause::RecordingStopped,
+                GapCause::Unknown,
+                GapCause::RecordingStopped,
+                GapCause::Unknown,
+                GapCause::Unknown,
+                GapCause::RecordingStopped,
+                GapCause::RecordingStopped,
+            ]
+        );
+    }
+
+    /// The latest recording change at or before a time is found however far back it is.
+    #[test]
+    fn the_last_recording_change_before_a_time_is_found() {
+        let dir = perfy_testkit::TestDir::new("event-recording");
+        let conn = crate::db::open(&dir.join("e.db"), crate::db::Access::ReadWrite).expect("open");
+        let s = Timestamp::from_secs;
+        let change = |ts: i64, on: bool| Event::RecordingChange {
+            ts: s(ts),
+            on,
+            sid: String::new(),
+        };
+        for e in [
+            change(10, false),
+            Event::Suspend { ts: s(20) },
+            change(30, true),
+            change(30, false),
+            Event::Suspend { ts: s(40) },
+        ] {
+            insert(&conn, &e).expect("insert");
+        }
+        assert_eq!(
+            [
+                last_recording_change(&conn, s(5)).expect("read"),
+                last_recording_change(&conn, s(25)).expect("read"),
+                last_recording_change(&conn, s(100)).expect("read"),
+            ],
+            [None, Some(change(10, false)), Some(change(30, false))]
+        );
+    }
+
+    /// 206b: the newest history change's new choice (by row id, even with an older time), and both choices of the
+    /// changes since a time; an undecodable row is skipped.
+    #[test]
+    fn the_history_choices_to_keep_after_a_rejected_file_are_found() {
+        let dir = perfy_testkit::TestDir::new("event-retention-codes");
+        let conn = crate::db::open(&dir.join("e.db"), crate::db::Access::ReadWrite).expect("open");
+        let s = Timestamp::from_secs;
+        assert_eq!(retention_codes_to_keep(&conn, s(0)).expect("read"), []);
+        let change = |ts: i64, old: u8, new: u8| Event::RetentionChange {
+            ts: s(ts),
+            old,
+            new,
+            sid: String::new(),
+        };
+        for e in [change(10, 6, 7), change(100, 7, 4), change(50, 4, 2)] {
+            insert(&conn, &e).expect("insert");
+        }
+        conn.execute(
+            "INSERT INTO event (ts, kind, data) VALUES (?1, ?2, x'00')",
+            (s(200).micros(), EventKind::RetentionChange as i64),
+        )
+        .expect("undecodable row");
+        // The newest decodable row (time 50, inserted last) names 2; since 60 adds the change at 100.
+        assert_eq!(
+            retention_codes_to_keep(&conn, s(60)).expect("read"),
+            [2, 7, 4]
+        );
+        assert_eq!(retention_codes_to_keep(&conn, s(1000)).expect("read"), [2]);
+        assert_eq!(
+            last_retention_change(&conn).expect("read"),
+            Some(change(50, 4, 2))
+        );
+    }
+
+    /// 208: no history change stored, or none that decodes, gives none.
+    #[test]
+    fn without_a_decodable_history_change_there_is_no_last_one() {
+        let dir = perfy_testkit::TestDir::new("event-retention-last");
+        let conn = crate::db::open(&dir.join("e.db"), crate::db::Access::ReadWrite).expect("open");
+        let empty = last_retention_change(&conn).expect("read");
+        conn.execute(
+            "INSERT INTO event (ts, kind, data) VALUES (?1, ?2, x'00')",
+            (
+                Timestamp::from_secs(10).micros(),
+                EventKind::RetentionChange as i64,
+            ),
+        )
+        .expect("undecodable row");
+        assert_eq!(
+            (empty, last_retention_change(&conn).expect("read")),
+            (None, None)
+        );
     }
 }

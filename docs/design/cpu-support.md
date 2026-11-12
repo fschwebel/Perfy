@@ -16,8 +16,9 @@ otherwise.
 
 - In scope: AMD Ryzen desktop Zen 2 to Zen 5 (with and without V-Cache, with one or two CCDs, APUs); Intel desktop
   Core 12th, 13th and 14th generation (Alder Lake, Raptor Lake), Core Ultra 200S (Arrow Lake), parts without E-cores
-  (i5-12400 class). Laptops, Meteor Lake and Lunar Lake (low-power E-cores on another tile), HEDT and servers are out
-  of scope; the grouping rule of §5.1 handles them without special cases, unverified.
+  (i5-12400 class). Servers are in scope since 2026-11-09 (§1.1), common Intel laptop processors since 2026-11-11
+  (§1.2). Other laptops, Meteor Lake and Lunar Lake (low-power E-cores on another tile) and HEDT are out of scope;
+  the grouping rule of §5.1 handles them without special cases, unverified.
 - Sources, all used offline (no network access on 2026-10-15):
   - Repository documents at commit `bee42283`: [compatibility.md](compatibility.md) (§3.2, C-D1 to C-D8, layers
     L0-L3), [sensors.md](sensors.md) (§3, §10), [analytics.md](analytics.md) (§3, §6), [advisor.md](advisor.md) (§3,
@@ -39,6 +40,92 @@ otherwise.
   privileged code runs elevated or as a service before a diff security review and its gate; nothing in this design
   runs elevated tonight; every new source reports Supported, Not supported (reason) or Untested (L1) and its failure
   leaves every other source working.
+
+### 1.1 Server processors
+
+The user's decision of 2026-11-09 (PROGRESS.md next step 59): server CPUs are in scope, starting with the Xeon
+Platinum 8259CL of the AWS g4dn machines of the T4 sessions (#170: Windows Server 2025 in a virtual machine with 4 of
+the processor's 48 logical processors).
+
+- Facts table (§7.5): a server row is found like a desktop one; its socket says it is a server part
+  (`Socket::server`). It gives the TDP only (`Power::Server`: no maximum turbo power, PPT or default profile, so D14
+  and X.power compare no limit with it), no TjMax (Intel's pages give a case temperature for Xeon parts, so the
+  classifier takes no thermal limit from the table, CS-F02), no integrated graphics, and its own provenance
+  (`cpus::Provenance`), which the evidence lines and the Sensors & coverage facts line show. A Xeon's `F` suffix names
+  another part, so a server row never matches the desktop `F` variant.
+- Advice: BUILD.cpu names no purchase for a server processor and says that on a virtual machine the processor count
+  is the machine's size; D14 does not apply (the board's Intel default profile is a desktop-board setting). The other
+  rules need no server case: one core type gives D13 not applicable, no V-Cache gives D5 not applicable, no
+  `ecore_misplaced` without E-cores.
+- Xeon Platinum 8259CL figures, as of 2026-11-09: 24 cores, 48 threads, 2.5 GHz base (the name Windows reads), 3.5 GHz
+  turbo, 35.75 MiB L3 (Linux `/proc/cpuinfo`: 36 608 KiB), TDP 210 W, LGA3647, Cascade Lake (CPUID family 6, model
+  55h). Intel's product pages do not list this AWS part: cores and threads from AWS's instance specifications
+  (g4dn.metal: 96 vCPUs, 48 cores, two processors) and PassMark's listing; the turbo clock from PassMark's listing. TDP: 210 W
+  in PassMark's, HMC's and PC-Builds' databases and in reseller listings (UnixSurplus, eBay, AliExpress, Enterasource's
+  title), none citing a source; 165 W in Newtown Spares' and Enterasource's specification tables; Intel's 24-core
+  Cascade Lake parts give 165 W for the Platinum 8260 (2.4 GHz) and 205 W for the 8268 (2.9 GHz). 210 W is kept as the
+  majority figure *(unverified; rechecked 2026-11-09)*. Clocks are not stored in the table.
+- Two processors (TWO-SOCKET, #182, DEC-190): the CPU headline (Now's CPU card and the CPU tile) is the whole
+  machine's load, the mean of every logical processor, with one line per processor under it ("Processor 1",
+  "Processor 2"); each processor has its own limit and temperature rows, marked "(P1)", and its own scheduler column.
+  Cores are numbered across the machine as the collector numbers them (§5.1 step 3: the core rank is global), and
+  every group and core name carries the processor's mark ("All cores (P1)", "Core 24 (P2)"; hover "CPU 50 (P2 core
+  26, thread 0)"); a package entity reads "Processor 2". Components and Sensors & coverage add the machine's "Cores"
+  and "Logical processors" and name each processor's facts ("Cores, processor 2"). One processor reads as before.
+  The classifier already read every logical processor of every package (CPU_ALL and CPU_1T on the machine's load,
+  every group in `ccd_busy`, the logical-processor count of the machine; `mapper_tests`
+  `two_processors_give_the_machine_wide_load`). Its package-level readings come from every package since #184
+  and #193 (TWO-SOCKET-LIMITS, TWO-SOCKET-VALID, analytics.md §3.1): each package is judged against its own limits
+  (Tctl, PPT, package power, PL1 and PL2, a limit taken as for one processor: plausible, else TjMax), the throttle
+  bits are OR-ed, and the clock is the busiest package's (also in X.cooling's clock scan); a limit hit by the second
+  processor only is classified, and one processor is classified as before. The broker still reads its MSR
+  and SDK values on one package and stores them on `cpu/pkg0` (a second package's reading would be new privileged
+  code); PDH and the Windows energy meter give every package. Advice: D5 and lesson 1.3 read package 0's L3
+  facts, which is right for the single-socket V-Cache parts they concern; BUILD.cpu counts no cores. The power
+  estimate adds every package's CPU power and takes the machine's load (#185, TWO-SOCKET-POWER, sensors.md §17; a
+  package without a value is left out and named), and the Measurements navigator draws the machine's load (#186,
+  TWO-SOCKET-NAV, weighted by logical processors).
+- A virtual machine is not detected: the facts give the model's cores, not the machine's; the window shows the
+  machine's own counts from Windows. D2's memory profile wording (XMP) is not adapted to server memory (registered
+  modules have no XMP profile); not changed.
+
+### 1.2 Laptop processors
+
+A tester's report of 2026-11-11 (221c: a Core i5-8250U laptop) showed the facts line "not in Perfy's table of CPU
+facts". The table now lists 29 common Intel laptop processors, each checked at its intel.com specification page on
+2026-11-11 (`cpus::INTEL_MOBILE`; no figure from another source):
+
+| Generation | Models | Cores, threads | L3 | Power figures Intel lists | Graphics |
+|---|---|---|---|---|---|
+| Kaby Lake R, 8th U | i3-8130U, i5-8250U, i5-8350U, i7-8550U, i7-8650U | 2C/4T (i3), 4C/8T | 4, 6 or 8 MiB | TDP 15 W, cTDP-down 10 W, cTDP-up 25 W (i3-8130U: no cTDP-up listed) | UHD Graphics 620 |
+| Whiskey Lake, 8th U | i5-8265U, i5-8365U, i7-8565U, i7-8665U | 4C/8T | 6 or 8 MiB | TDP 15 W, cTDP 10 to 25 W | UHD Graphics for 8th generation processors |
+| Comet Lake, 10th U | i5-10210U, i5-10310U, i7-10510U, i7-10610U | 4C/8T | 6 or 8 MiB | TDP 15 W, cTDP 10 to 25 W | UHD Graphics for 10th generation processors |
+| Tiger Lake, 11th UP3 | i5-1135G7, i5-1145G7, i7-1165G7, i7-1185G7 | 4C/8T | 8 or 12 MiB | no TDP listed; cTDP-down 12 W, cTDP-up 28 W | Iris Xe, 80 or 96 EUs |
+| Alder Lake, 12th U, P | i5-1235U, i5-1245U, i7-1255U, i7-1265U; i5-1240P, i7-1260P | 2P + 8E, 12T; 4P + 8E, 16T | 12 or 18 MiB | U: base power 15 W, maximum turbo power 55 W; P: 28 W, 64 W | Iris Xe eligible (UHD with single-channel memory), 80 or 96 EUs |
+| Raptor Lake, 13th U, P | i5-1335U, i5-1345U, i7-1355U, i7-1365U; i5-1340P, i7-1360P | as Alder Lake | 12 or 18 MiB | as Alder Lake | as Alder Lake |
+
+Every page lists a Tjunction of 100 °C. The i7-8550U's page names its code name "Kaby Lake", the other 8th
+generation U pages "Kaby Lake R" (the same die); its row says so in its caveat. Not stored: clocks, memory speeds,
+Minimum Assured Power (12th and 13th generation; the i5-1235U's page lists none, its "with IPU" SKU's page 12 W).
+
+- Marker: a laptop row's socket is `Socket::Bga` ("BGA, soldered"; the packages are FCBGA1356, FCBGA1528,
+  FCBGA1449 and FCBGA1744), so `CpuSpec::mobile` and `Socket::soldered` are true, its evidence line says "mobile",
+  and it has no `F` variant and no larger processor on its socket. The 8th to 11th generation rows carry their
+  TDP and configurable TDP in `Power::Server` (the TDP-class variant, so no rule compares a limit with them; the
+  name predates the laptop rows and is kept because the `perfy` crate matches on it); the 12th and 13th generation
+  rows carry Intel's processor base power and maximum turbo power in `Power::Intel`, without Tau or default profile.
+  `intel_limit_bound_w` is `None` for every laptop row.
+- Advice: the PC maker sets a laptop processor's power limits for the machine's cooling and power supply, often per
+  performance mode, so D14 does not apply (it names the limits read, if any, and no desktop profile); X.power names
+  the PC maker's limits and the performance mode instead of a BIOS limit up to Intel's figure; X.cooling names the
+  air vents and fans instead of the cooler mounting, case airflow and a cooler purchase; X.vrm names the power
+  adapter and the battery instead of the socket's voltage regulators; BUILD.cpu names no purchase (soldered); D12
+  never advises turning the integrated graphics off (they usually draw the built-in screen); D1's flash step names
+  VT-x only (no XMP, Re-Size BAR or fan curves). D1 applies no microcode group to a laptop row: Intel's 2024 fix
+  concerns 13th and 14th generation desktop processors.
+- Not covered: a laptop processor outside the table still gets the desktop texts (`system.chassis` could tell those
+  apart; not done). D2 keeps its XMP step on a laptop whose modules decode with an XMP profile; laptop modules are
+  usually JEDEC, which D2 does not advise to change.
 
 ## 2. Findings in the current code
 
@@ -157,7 +244,7 @@ Values are product specifications from knowledge *(unverified)*, except the 9950
 | PDH `Processor Information` | per logical processor, per core, per group | same; `Processor Frequency` may report one nominal clock for both core types, so the E-cores' actual frequency may be wrong *(unverified; tester check T3)* | group aggregates follow the new groups (§5.1) |
 | `GetSystemCpuSetInformation` | parked flags, EfficiencyClass 0, LastLevelCacheIndex per CCD | parked flags, EfficiencyClass per core, one LastLevelCacheIndex | the class is kept per core and per group (facts, §5.2) |
 | `GetLogicalProcessorInformationEx` | dies, L3 per CCD | one die *(likely)*, L2 per E-core cluster, L3 shared | L2 records used for E-core clusters |
-| EMI | `RAPL_Package0_PKG`, one `_CORE` channel per core | expected `RAPL_Package0_PKG`, `_PP0` (all cores), `_PP1` (iGPU), possibly `_DRAM`, `_PSYS` *(unverified; tester check T1)*; no per-core channel | channels parsed by suffix; PP0 writes `cpu.power.cores` on the package; PP1 writes `cpu.power.graphics`; unknown suffixes are listed in `doctor` and not stored |
+| EMI | `RAPL_Package0_PKG`, one `_CORE` channel per core | `RAPL_Package0_PKG`, `_PP0` (all cores), `_PP1` (iGPU) and `_DRAM` (tester check T1, 2026-11-11: a Core i5-8250U laptop); possibly `_PSYS`; no per-core channel | channels parsed by suffix; PP0 writes `cpu.power.cores` on the package; PP1 writes `cpu.power.graphics`; DRAM writes `cpu.power.dram` (item 221); unknown suffixes are listed in `doctor` and not stored |
 | PDH `% Performance Limit`, `Performance Limit Flags` | 100 and 0 in every sample here (SMU limits are invisible) | unknown *(tester check T4)* | recorded (§4.3) for Explain and tester reports only; no tag uses them until T4 |
 | CPUID (user mode, `perfy_win::cpu::identity`) | vendor, family, model | same | new inventory keys `cpu.vendor`, `cpu.family`, `cpu.model`, `cpu.stepping` |
 
@@ -299,7 +386,7 @@ In `crates/perfy-broker/src/broker/pawnio_calls.rs`:
 | AMDFamily17 | Not supported on Intel | `VendorNotSupported` |
 | AMDFamily17, CCD layout unknown | Tctl only | `CcdLayoutNotChecked` |
 | SmbusPIIX4 on Intel | Not supported: not loaded, the SMBus mutex never waited for (N3B-F03); Intel DIMMs are CP.4 (SmbusI801) | `VendorNotSupported` |
-| EMI, unknown channel names | Supported with the known channels stored; the unknown names in the inventory fact `emi.unknown_channels` and on the Hardware support card; `doctor` does not list them yet (next step 66) | none: a reason code is a wire value, so `UnknownChannels` was not added (`docs/dev/runs/N3-track-a.md`) |
+| EMI, unknown channel names | Supported with the known channels stored; the unknown names in the inventory fact `emi.unknown_channels` and on the Hardware support card; `doctor` does not list them yet (next step 66) | none: a reason code is a wire value, so `UnknownChannels` was not added (N3 track A, CS-A3) |
 | Ryzen Master SDK on Intel | Not supported | `VendorNotSupported` |
 
 ## 5. Topology, groups and labels
@@ -502,7 +589,7 @@ Evidence minima of advisor.md §6.1 apply; below the minimum each item is an ear
 | X.cooling (family wording) | `thermal_limit` share of CPU-bound time, days; Tctl or package temperature peaks; limit; per-family facts | unchanged (≥ 20 % on ≥ 3 days) | AMD Zen 4 and Zen 5 without V-Cache: "In 31 % of 2.4 h of all-core load over 3 days, the processor held 95 °C, the temperature up to which it boosts by design (AMD): at that temperature it runs at the clock its cooling allows, 4.9 GHz here against 5.4 GHz in the first seconds. A cooler that removes more heat raises that clock, by at most the difference seen in the first seconds. Confidence high: ..." X3D: TjMax from the SDK (89 °C on 7000 X3D). Intel: "In 22 % of 1.9 h of all-core load over 3 days, the processor reached its maximum temperature (TjMax 100 °C) and slowed itself to stay below it (it reported thermal limiting): ... Confidence high: the processor reported the reason." Steps (all): cooler mount and paste, fan curves, case airflow, then a cooler with more capacity. Intel note when D14 fires: "The board sets no power limit (see Power limits): the processor heats up to its maximum before any power limit applies." Implemented (N3A-F12, kept by the user's decision of 2026-10-15): one summary for every family, that the cooler could not remove the heat fast enough, with the family's facts in a note (advisor.md states the same). |
 | X.power (new) | `pl1_limit`, `pl2_limit`, `ppt_limit`, `probable_power_limit` shares of CPU-bound time, days (a second at several of them counts once, N3A-F01); limits; frequencies at the start and on the plateau | ≥ 20 % of CPU-bound time on ≥ 3 days [P] | Title "Power limit sets the all-core clock". Intel: "In 26 % of 3.1 h of all-core load over 4 days, the processor held its package power at 125 W, its long-term limit (PL1), after up to 56 s at 253 W (PL2): the power limit, not the cooling, set the clock (4.9 GHz against 5.5 GHz at the start). Confidence high: the processor reported PL1 limiting." Ceiling (N3A-F08): with the broker's PL1 below Intel's figure for the model (its default profile, else its maximum turbo power): "A higher PL1, up to Intel's default profile for the Core i9-13900K, would let long all-core work run up to the clock of its first seconds, with more heat and power." (N3V-F09: when PL2 held most, "A higher PL2, up to ..., would let all-core work run faster within the short-term time window (Tau), with more heat and power."); at or above it: "PL1 is already at or above Intel's default profile for the Core i9-13900K: Perfy describes no higher limit."; without the reading or the model: none. The inferred limit on Intel (N3V-F07, no broker reads): "A higher power limit, up to Intel's default profile for the Core i9-13900K, would let long all-core work run faster, with more heat and power, if the board's limit is below it (Perfy reads the board's limits through PawnIO)."; with a reading, the PL1 texts above. Steps: (1) nothing to change if the speed is acceptable; (2) information: PL1 and PL2 are BIOS settings; Intel's default profile for this processor (13th and 14th generation; else its maximum turbo power) is the upper bound Perfy describes; on 13th and 14th generation only, staying within it is Intel's advice for stability; Perfy does not change them. AMD with the SDK: "... at its power allowance (PPT 142 W) ...; Precision Boost Overdrive raises this allowance; it is a BIOS or Ryzen Master option whose stability the user checks, and Perfy does not change it." Inferred (plateau): the same texts with "probably" and confidence at most medium, and no PL1 or PPT value named. Inferred without a temperature reading in at least 90 % [P] of its seconds (no Ryzen Master SDK or PawnIO; the plateau rule takes a missing temperature for one below the limit; N3A-F03, user decision 2026-10-15): "a power or temperature limit probably held the all-core clock: ... its temperature was not read, so Perfy cannot tell the two apart", confidence low, the ceiling names a higher power limit and a cooler that removes more heat, and a note names the temperature sources. |
 | X.vrm (new) | `prochot` seconds and days | ≥ 60 s on ≥ 2 days [P] | Title "The board slowed the processor". "On 3 days, for 4 min in all, the board told the processor to slow down (PROCHOT) while the processor itself was below its maximum temperature: this usually means the voltage regulators around the socket were too hot, or the board reached its own current limit. Check the airflow over the heatsinks next to the processor socket; a BIOS update can change the board's limits. Confidence high: the processor reported the signal." |
-| BUILD.cpu (family wording, socket, N3A-F04) | unchanged, plus the socket of the facts table's row (§7.5) | unchanged | With the 9950X3D's AM5 line-up fact: unchanged. Otherwise the purchase names a category only when the facts table lists a processor of the same vendor with more cores for the same socket: "a processor with more cores for the same socket (AM5)", on Intel "(LGA1700; E-cores also speed up builds)" when those processors are hybrid. When the processor has the most cores of its socket (7950X, 9950X, 5950X, i9-13900K, i9-14900K, Core Ultra 9 285K): no purchase, and the note "Perfy's table of processors lists none with more cores than the Ryzen 9 7950X for its socket (AM5), so no CPU purchase is advised." (N3V-F03) A processor outside the table (socket unknown): no purchase, and a note that the table does not list it. The row's provenance (offline knowledge) is the item's source; never a model name beyond the line-up fact. |
+| BUILD.cpu (family wording, socket, N3A-F04) | unchanged, plus the socket of the facts table's row (§7.5) | unchanged | With the 9950X3D's AM5 line-up fact: unchanged. Otherwise the purchase names a category only when the facts table lists a processor of the same vendor with more cores for the same socket: "a processor with more cores for the same socket (AM5)", on Intel "(LGA1700; E-cores also speed up builds)" when those processors are hybrid. When the processor has the most cores of its socket (7950X, 9950X, 5950X, i9-13900K, i9-14900K, Core Ultra 9 285K): no purchase, and the note "Perfy's table of processors lists none with more cores than the Ryzen 9 7950X for its socket (AM5), so no CPU purchase is advised." (N3V-F03) A processor outside the table (socket unknown): no purchase, and a note that the table does not list it. A server processor (§1.1): no purchase, and a note that the table lists it for its figures and that a virtual machine's processor count is its size. The row's provenance (offline knowledge) is the item's source; never a model name beyond the line-up fact. |
 
 ### 7.4 What stays information only
 
@@ -517,7 +604,8 @@ Evidence minima of advisor.md §6.1 apply; below the minimum each item is an ear
 ### 7.5 CPU facts table
 
 `perfy_analyze::advice::cpus` (track C), compiled in, one row per model token found in `cpu.name`: vendor,
-generation, socket (AM4, AM5, LGA1700, LGA1851; N3A-F04: each socket's processor with the most cores has a row),
+generation, socket (AM4, AM5, LGA1700, LGA1851; N3A-F04: each desktop socket's processor with the most cores has a
+row; LGA3647 for the server rows of §1.1; BGA for the laptop rows of §1.2, listed there),
 P-cores, E-cores, threads, CCDs, V-Cache layout (`none`, `only_ccd`, `one_of_two`, `every_ccd`), TjMax
 °C, AMD TDP and PPT W, Intel base and maximum turbo power W and Tau s, Intel default profile PL1/PL2 (13th and 14th
 generation), Thermal Velocity Boost, iGPU class, the D1 microcode group; each row with source class, as-of date
@@ -549,9 +637,10 @@ Rows for the first version *(all values unverified)*:
 | Core i9-13900K, i9-14900K | LGA1700 | 8P + 16E | 36 MiB | 125 W, 253 W, TVB | 100 °C | UHD 770 |
 | Core Ultra 5 245K | LGA1851 | 6P + 8E | 24 MiB | 125 W, 159 W | 105 °C | Arc, 4 Xe-cores |
 | Core Ultra 7 265K, Ultra 9 285K | LGA1851 | 8P + 12E, 8P + 16E | 30, 36 MiB | 125 W, 250 W | 105 °C | Arc, 4 Xe-cores |
+| Xeon Platinum 8259CL (server, §1.1; its own sources) | LGA3647 | 24 | 35.75 MiB | TDP 210 W *(unverified)* | none | none |
 
-`F` and `KF` variants match the same row without the iGPU. A model outside the table gets the family's generic texts
-and no number from the table, and BUILD.cpu names no purchase for it (its socket is unknown). The X3D rows that D5
+`F` and `KF` variants match the same row without the iGPU (desktop rows only). A model outside the table gets the
+family's generic texts and no number from the table, and BUILD.cpu names no purchase for it (its socket is unknown). The X3D rows that D5
 names (§7.2) carry their sockets as well: the Zen 3 X3D parts AM4, the others AM5.
 
 ## 8. Test plan without the hardware

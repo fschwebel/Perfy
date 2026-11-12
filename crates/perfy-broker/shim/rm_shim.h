@@ -96,6 +96,7 @@ typedef struct PerfyRmCpuRecord {
 #define PERFY_RM_STAGE_INIT 2
 #define PERFY_RM_STAGE_GET_DEVICE 3
 #define PERFY_RM_STAGE_DONE 4
+#define PERFY_RM_STAGE_READ 5 /* perfy_rm_read_cpu_diag: GetCPUParameters (#148) */
 
 /* PerfyRmDiagEvent.kind */
 #define PERFY_RM_EVENT_DEBUG_STRING 1 /* OutputDebugStringA/W (DBG_PRINTEXCEPTION_C): text holds it */
@@ -137,6 +138,34 @@ int32_t perfy_rm_init_diag(void *get_platform, PerfyRmInitDiag *diag);
 /* Fills *out with one GetCPUParameters sample. *out is zeroed first, then abi_version and sdk_status
  * are always set. */
 int32_t perfy_rm_read_cpu(PerfyRmCpuRecord *out);
+
+/* perfy_rm_read_cpu with diagnostics (#148, rm_probe only): *diag (may be null) is zeroed, then filled
+ * whatever the outcome, with the fields of PerfyRmInitDiag read as follows: stage PERFY_RM_STAGE_READ,
+ * last_error GetLastError right after GetCPUParameters (set to 0 before the call), init_ms the call's
+ * duration, init_returned -1 and device_type 0xFFFFFFFF (not used). The vectored handler records the
+ * first-chance events of every thread while GetCPUParameters runs, as perfy_rm_init_diag does. */
+int32_t perfy_rm_read_cpu_diag(PerfyRmCpuRecord *out, PerfyRmInitDiag *diag);
+
+/* A getter that was not called (an earlier one threw). */
+#define PERFY_RM_NOT_CALLED INT32_MIN
+
+/* The CPU device's identity through its read-only getters (#148, rm_probe only). Each status is the
+ * getter's return value (ICPUEx.h documents 0 success and -1 failure; any other value is kept as returned),
+ * or PERFY_RM_NOT_CALLED; a value
+ * means something only with status 0. */
+typedef struct PerfyRmCpuIdentity {
+    int32_t core_count_status; /* ICPUEx::GetCoreCount */
+    uint32_t core_count;
+    int32_t family_status;     /* ICPUEx::GetFamily */
+    uint32_t family;
+    int32_t model_status;      /* ICPUEx::GetModel */
+    uint32_t model;
+    int32_t stepping_status;   /* ICPUEx::GetStepping */
+    uint32_t stepping;
+} PerfyRmCpuIdentity;
+
+/* Fills *out with the CPU device's identity. */
+int32_t perfy_rm_cpu_identity(PerfyRmCpuIdentity *out);
 
 /* IPlatform::UnInit; the shim can be initialised again afterwards (resume). */
 int32_t perfy_rm_shutdown(void);

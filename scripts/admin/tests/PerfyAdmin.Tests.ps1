@@ -30,6 +30,28 @@ try {
     Assert-That (-not (Test-PerfySid -Sid "S-1-5-21-1-2-3-1001`n")) 'trailing line feed rejected'
     Assert-That (-not (Test-PerfySid -Sid ('S-1-5-21-1-2-3-' + [char]0x0661))) 'non-ASCII digit rejected'
 
+    # #145: the events of a source are read raw (no message formatting); a source without events is an empty list,
+    # and a log this non-elevated test cannot read (Security) throws even when the caller's error preference is
+    # Continue (review M2: an empty list there could have cleared a held safety stop).
+    Assert-That (@(Read-PerfyApplicationEvent -XPath "*[System[Provider[@Name='PerfyTestNoSuchSource']]]" -Max 5).Count -eq 0) 'a source without events reads as an empty list'
+    # In a child shell of the same edition, with no enclosing try (an enclosing one would catch the error even from
+    # code that does not throw; delta review L-c): the script must stop at the read and never print 'continued'.
+    $child = Join-Path $root 'read-continue.ps1'
+    $module = Join-Path (Split-Path -Parent $PSScriptRoot) 'PerfyAdmin.psm1'
+    $lines = @(
+        "`$global:PSModuleAutoLoadingPreference = 'None'",
+        "foreach (`$m in 'Management', 'Security', 'Utility') { Import-Module (`$PSHOME + '\Modules\Microsoft.PowerShell.' + `$m) }",
+        ("Import-Module '" + $module.Replace("'", "''") + "' -Force"),
+        "`$ErrorActionPreference = 'Continue'",
+        "`$null = Read-PerfyApplicationEvent -LogName 'Security' -XPath '*' -Max 1",
+        "Write-Output 'continued'"
+    )
+    [System.IO.File]::WriteAllLines($child, $lines, (New-Object System.Text.UTF8Encoding($false)))
+    $shell = (Get-Process -Id $PID).Path
+    # Windows PowerShell 5.1 turns a native program's redirected stderr into error records: Continue for this call only.
+    $outcome = & { $ErrorActionPreference = 'Continue'; @(& $shell -NoProfile -ExecutionPolicy Bypass -File $child 2>&1 | ForEach-Object { [string]$_ }) }
+    Assert-That (-not ($outcome -ccontains 'continued')) ('an unreadable log stops the script under Continue: ' + ($outcome -join ' / '))
+
     # Remove-PerfyOldStaging never removes folders owned by a normal user, even when old and well named.
     $old = Join-Path $root 'PerfyAdmin-20200101T000000Z-0123abcd'
     $null = New-Item -ItemType Directory -Path $old

@@ -12,6 +12,11 @@
 //!   to 10 min; a console-host target uses [`RETRY`]).
 //! - Handshake: the UI `Hello` layout with the agent kind and agent protocol 1, answered by `HelloAck` (then
 //!   `Configure`) or `Error` (retried later: a version mismatch is a partial installation, a refusal a duplicate).
+//!   A `Shutdown` in place of the `HelloAck` is obeyed as in a session: `Stop` is retried, any other reason ends
+//!   the agent.
+//! - The sources start at the first `HelloAck` and run until the agent ends (#88, DEC-184): an agent that the
+//!   collector sends away before accepting it (recording stopped, maintenance, a duplicate) builds no source, so
+//!   it loads no vendor library.
 //! - Then the sources' messages, a `Heartbeat` after 5 s without one, and the collector's `Configure` and
 //!   `Shutdown`: `Stop` means reconnect later; `Maintenance` and `Duplicate` end the agent.
 //! - Each source runs on a thread of its own ([`crate::contain`], AGENTS.md §15): a source that panics or hangs
@@ -104,6 +109,8 @@ pub enum Ending {
 pub enum ConnectError {
     Denied,
     Retry(String),
+    /// The collector answered the `Hello` with a `Shutdown`.
+    Shutdown(ShutdownReason),
 }
 
 /// The server check of a target.
@@ -158,6 +165,7 @@ pub fn connect(target: &Target, check: &ServerCheck) -> Result<Link, ConnectErro
         .map_err(|e| ConnectError::Retry(format!("the Hello was not sent: {e:?}")))?;
     match link.receive(Instant::now() + Duration::from_secs(2)) {
         Ok(Some(CollectorMessage::HelloAck { req_id: 1, .. })) => Ok(link),
+        Ok(Some(CollectorMessage::Shutdown(reason))) => Err(ConnectError::Shutdown(reason)),
         Ok(Some(CollectorMessage::Error(e))) => Err(ConnectError::Retry(format!(
             "the collector refused the agent: {:?} {}",
             e.code,
@@ -298,17 +306,20 @@ fn sleep_unless(stop: &AtomicBool, d: Duration) -> bool {
 }
 
 /// Keeps a connection to the collector of `target` until the agent must end; connection problems are logged once
-/// per change of their text. `recheck` is the start check ([`crate::checks::this_process`]), run again after a
-/// denied open; `denied` is the wait policy while it passes.
+/// per change of their text. `specs` are the agent's sources, started at the first accepted `Hello`
+/// ([`start_sources`]) and kept across reconnections. `recheck` is the start check
+/// ([`crate::checks::this_process`]), run again after a denied open; `denied` is the wait policy while it passes.
 pub fn run(
     target: &Target,
     check: &ServerCheck,
     stop: &AtomicBool,
-    sources: &mut [Runner],
-    log: &Logger,
+    specs: Sources,
+    log: &Arc<Logger>,
     recheck: &dyn Fn() -> Result<(), String>,
     denied: Backoff,
 ) -> Ending {
+    let mut specs = Some(specs);
+    let mut started: Option<Vec<Runner>> = None;
     let mut generation = 0u64;
     let mut retry_wait: Option<Duration> = None;
     let mut denied_wait: Option<Duration> = None;
@@ -324,6 +335,8 @@ pub fn run(
                 denied_wait = None;
                 retry_wait = None;
                 generation = generation.wrapping_add(1);
+                let sources = started
+                    .get_or_insert_with(|| start_sources(specs.take().unwrap_or_default(), log));
                 let ended = session(&mut link, stop, sources, generation, log);
                 for s in sources.iter() {
                     s.disconnected();
@@ -356,6 +369,19 @@ pub fn run(
                         .to_owned(),
                     w,
                 )
+            }
+            Err(ConnectError::Shutdown(ShutdownReason::Stop)) => {
+                denied_wait = None;
+                let w = RETRY.next(retry_wait);
+                retry_wait = Some(w);
+                ("the collector stops".to_owned(), w)
+            }
+            Err(ConnectError::Shutdown(reason)) => {
+                log.info(
+                    "link",
+                    &format!("the collector answered the Hello with Shutdown {reason:?}"),
+                );
+                return Ending::Told(reason);
             }
             Err(ConnectError::Retry(why)) => {
                 denied_wait = None;
@@ -487,16 +513,18 @@ mod tests {
         }
     }
 
+    /// The spec of a source built by `make`.
+    fn spec(name: &'static str, make: fn() -> Box<dyn Source>) -> Spec {
+        Spec {
+            name,
+            make: Box::new(move || Ok(make())),
+            status: None,
+        }
+    }
+
     /// The runner of a source built by `make`.
     fn runner(name: &'static str, make: fn() -> Box<dyn Source>) -> Vec<Runner> {
-        start_sources(
-            vec![Spec {
-                name,
-                make: Box::new(move || Ok(make())),
-                status: None,
-            }],
-            &crate::logging::logger(None),
-        )
+        start_sources(vec![spec(name, make)], &crate::logging::logger(None))
     }
 
     /// Sends a message that cannot be encoded (volumes out of drive-letter order), then an input idle time,
@@ -584,12 +612,11 @@ mod tests {
                     rechecks.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 };
-                let mut sources = runner("announce", || Box::new(Announce(false)));
                 run(
                     &target,
                     &check_for(&target),
                     &stop,
-                    &mut sources,
+                    vec![spec("announce", || Box::new(Announce(false)))],
                     &crate::logging::logger(None),
                     &recheck,
                     SHORT,
@@ -632,13 +659,147 @@ mod tests {
             &target,
             &check_for(&target),
             &stop,
-            &mut [],
+            Vec::new(),
             &crate::logging::logger(None),
             &|| Err("not a reader".to_owned()),
             SHORT,
         );
         assert_eq!(ending, Ending::Denied);
         assert_eq!(crate::worker::code(ending), crate::exit::REFUSED);
+    }
+
+    /// A fake collector that answers the n-th `Hello` with `answers[n]` (a `HelloAck` once they run out) after
+    /// 300 ms, then forwards every later message; returns the number of `Hello`s seen.
+    fn answering(
+        name: &str,
+        answers: Vec<CollectorMessage>,
+    ) -> (
+        Listener,
+        mpsc::Receiver<AgentMessage>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let hellos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&hellos);
+        let handler: Handler = Arc::new(move |mut c: Connection| {
+            let tx = tx.lock().unwrap().clone();
+            let Ok(Incoming::Frame(first)) =
+                c.conn.read_frame(Instant::now() + Duration::from_secs(5))
+            else {
+                return;
+            };
+            let Ok(AgentMessage::Hello { req_id, .. }) = AgentMessage::from_payload(&first) else {
+                return;
+            };
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            // Longer than a runner's first wait before it builds its source (`contain::POLL`), so that a source
+            // started before the answer would be built by then.
+            std::thread::sleep(Duration::from_millis(300));
+            let answer = answers
+                .get(n)
+                .cloned()
+                .unwrap_or(CollectorMessage::HelloAck {
+                    req_id,
+                    ack: HelloAck {
+                        proto_version: PROTO_VERSION,
+                        build_id: perfy_ipc::client::build_id(),
+                    },
+                });
+            let _ = c.conn.write_payload(
+                &answer.to_payload().unwrap(),
+                MAX_COLLECTOR_PAYLOAD,
+                Duration::from_secs(2),
+            );
+            while let Ok(Incoming::Frame(p)) =
+                c.conn.read_frame(Instant::now() + Duration::from_secs(10))
+            {
+                let _ = tx.send(AgentMessage::from_payload(&p).unwrap());
+            }
+        });
+        let me = perfy_win::token::process_user_sid().unwrap();
+        let sddl = perfy_ipc::sddl::console_host(&me).unwrap();
+        let listener = Listener::start(ListenerConfig::new(name, sddl), handler).unwrap();
+        (listener, rx, hellos)
+    }
+
+    /// A source spec that counts its builds (a vendor source loads its library when it is built).
+    fn counted(builds: &Arc<std::sync::atomic::AtomicUsize>) -> Spec {
+        let builds = Arc::clone(builds);
+        Spec {
+            name: "counted",
+            make: Box::new(move || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(Announce(false)) as Box<dyn Source>)
+            }),
+            status: None,
+        }
+    }
+
+    /// #88 (DEC-184): a collector that answers the `Hello` with a `Shutdown` that ends the agent (recording
+    /// stopped, maintenance, a duplicate) gets an agent that ends without building any source.
+    #[test]
+    fn os_a_shutdown_in_place_of_the_hello_ack_ends_the_agent_without_starting_a_source() {
+        for reason in [
+            ShutdownReason::RecordingStopped,
+            ShutdownReason::Maintenance,
+            ShutdownReason::Duplicate,
+        ] {
+            let name = perfy_ipc::name::test_name();
+            let (_server, _rx, _) = answering(&name, vec![CollectorMessage::Shutdown(reason)]);
+            let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let target = Target::Console(name);
+            let ending = run(
+                &target,
+                &check_for(&target),
+                &AtomicBool::new(false),
+                vec![counted(&builds)],
+                &crate::logging::logger(None),
+                &|| Ok(()),
+                SHORT,
+            );
+            assert_eq!(ending, Ending::Told(reason));
+            // A source thread started by mistake would build its source within this wait.
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(builds.load(Ordering::SeqCst), 0, "{reason:?}");
+        }
+    }
+
+    /// A `Shutdown{Stop}` in place of the `HelloAck` is retried, and the sources start once a later `Hello` is
+    /// accepted (the normal path).
+    #[test]
+    fn os_a_stop_in_place_of_the_hello_ack_is_retried_and_the_sources_start_once_accepted() {
+        let name = perfy_ipc::name::test_name();
+        let (_server, rx, hellos) = answering(
+            &name,
+            vec![CollectorMessage::Shutdown(ShutdownReason::Stop)],
+        );
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let agent = {
+            let (target, stop, spec) = (Target::Console(name), Arc::clone(&stop), counted(&builds));
+            std::thread::spawn(move || {
+                run(
+                    &target,
+                    &check_for(&target),
+                    &stop,
+                    vec![spec],
+                    &crate::logging::logger(None),
+                    &|| Ok(()),
+                    SHORT,
+                )
+            })
+        };
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(20)).unwrap(),
+            AgentMessage::Heartbeat
+        );
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(agent.join().unwrap(), Ending::Stopped);
+        assert_eq!(
+            (hellos.load(Ordering::SeqCst), builds.load(Ordering::SeqCst)),
+            (2, 1)
+        );
     }
 
     #[test]

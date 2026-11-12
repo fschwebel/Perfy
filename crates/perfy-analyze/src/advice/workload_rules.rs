@@ -3756,15 +3756,28 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             );
             item.notes.extend(cpu::cooling_notes(ctx));
             item.notes.extend(note.clone());
-            item.actions
-                .push("Check the cooler mounting and the thermal paste.".to_owned());
-            item.actions
-                .push("Check the fan curves and the case airflow.".to_owned());
-            item.purchase = Some(Purchase {
-                text: "a cooler of a higher heat-dissipation class".to_owned(),
-                cost: Cost::Medium,
-                status: PurchaseStatus::AfterFreeFixes,
-            });
+            if cpu::laptop_row(ctx).is_some() {
+                // 221c (cpu-support.md §1.2): a laptop's cooler is part of the laptop; no cooler purchase.
+                item.actions.push(
+                    "Clean dust from the air vents and fans, and keep the vents free: use the laptop on a hard, \
+                     flat surface."
+                        .to_owned(),
+                );
+                item.actions.push(
+                    "If the PC maker's app offers a cooling or fan mode, try its strongest one."
+                        .to_owned(),
+                );
+            } else {
+                item.actions
+                    .push("Check the cooler mounting and the thermal paste.".to_owned());
+                item.actions
+                    .push("Check the fan curves and the case airflow.".to_owned());
+                item.purchase = Some(Purchase {
+                    text: "a cooler of a higher heat-dissipation class".to_owned(),
+                    cost: Cost::Medium,
+                    status: PurchaseStatus::AfterFreeFixes,
+                });
+            }
             let unsure = settle_unchecked(
                 &mut item,
                 (Verdict { holds: true, met }, without),

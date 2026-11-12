@@ -8,7 +8,7 @@
 # - The M0b.5c batch (batch 3) runs the SYSTEM and administrator parts of the workstation diagnostic, then
 #   rm_probe with the batch-2 control and the preload variant (20 s idle, 20 s load), with valid configuration
 #   lists, pins and variants checked among the preconditions.
-# - The rm_probe pins are identical in both batches and rm-probe.ps1, and either all empty (the steps then
+# - The rm_probe pins are identical in the batches, rm-probe.ps1 and rmsdk-diag.ps1 (#148), and either all empty (the steps then
 #   stop with exit code 2 at their preconditions) or all set and well formed (SG1A-F09); every step checks
 #   them before anything is written, the M0b.5 batch before the PATH fix.
 # - DEC-121: the routine upgrade steps reach no agent wait and no frame-timing evidence through any module function;
@@ -155,7 +155,7 @@ $stepText = [System.IO.File]::ReadAllText((Join-Path $steps 'rm-probe.ps1'))
 Assert-That ($stepText.Contains("[string[]]`$Variants = @('enabled-set', 'strict')")) 'rm-probe.ps1 defaults to the batch-1 variants'
 
 $stepPins = Get-PinBlock (Join-Path $steps 'rm-probe.ps1')
-foreach ($name in 'm0b5-batch.ps1', 'm0b5b-batch.ps1', 'm0b5c-batch.ps1') {
+foreach ($name in 'm0b5-batch.ps1', 'm0b5b-batch.ps1', 'm0b5c-batch.ps1', 'rmsdk-diag.ps1') {
     $batchPins = Get-PinBlock (Join-Path $steps $name)
     Assert-That (($null -ne $batchPins) -and ($batchPins -ceq $stepPins)) ($name + ' and rm-probe.ps1 carry the same pins')
 }
@@ -169,7 +169,7 @@ if ($set -eq 0) {
 else {
     Assert-That ($problems.Count -eq 0) ('the committed pins are all set and well formed: ' + ($problems -join '; '))
 }
-foreach ($name in 'm0b5-batch.ps1', 'm0b5b-batch.ps1', 'm0b5c-batch.ps1', 'rm-probe.ps1') {
+foreach ($name in 'm0b5-batch.ps1', 'm0b5b-batch.ps1', 'm0b5c-batch.ps1', 'rm-probe.ps1', 'rmsdk-diag.ps1') {
     $order = @(Get-CommandOrder (Join-Path $steps $name))
     $check = [Array]::IndexOf($order, 'Test-PerfyRmProbePin')
     $first = [Array]::IndexOf($order, 'Initialize-PerfyResultFolder')

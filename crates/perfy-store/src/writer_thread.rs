@@ -4,7 +4,9 @@
 //! requests, and runs the store's maintenance on the same connection: once at start and then every
 //! [`ThreadConfig::maintenance_every`] (and on request), `Writer::seal_due(now)` seals the blocks of idle
 //! groups, and when `jobs::is_due(now)` says so (once per UTC day from 00:05 UTC) `Writer::run_daily` rolls
-//! up, compacts, applies retention and vacuums (storage.md §10). `now` comes from the injected clock; the
+//! up, compacts, applies retention and vacuums (storage.md §10), under the job policy in force: the one set at start
+//! or by [`FrameSender::set_policy`] (#87), kept at least as long as the previous one until its grace ends
+//! ([`crate::retention::policy_in_force`], RS-1). `now` comes from the injected clock; the
 //! interval is measured on the monotonic clock. On shutdown, or when every sender is gone, the pending
 //! samples are committed as a last stage row.
 //!
@@ -20,6 +22,7 @@ use crate::catalogue;
 use crate::event::Event;
 use crate::jobs::{self, DAILY_KEY, JobPolicy, JobReport};
 use crate::labels::{EpisodeRow, SessionRow};
+use crate::retention::{self, Grace};
 use crate::writer::{ProcStats, Writer, WriterError};
 use perfy_model::frame::{GroupFrame, GroupId};
 use perfy_model::identity::{SeriesDesc, SeriesId};
@@ -37,6 +40,9 @@ pub const DEFAULT_CAPACITY: usize = 1024;
 pub const DEFAULT_MAINTENANCE_EVERY: Duration = Duration::from_secs(60);
 
 const STOPPED: &str = "the writer thread has stopped";
+/// The error of a `try_` request that the full queue refused (a stalled writer): callers that keep the request for a
+/// retry compare with it (S6-R2).
+pub const QUEUE_FULL: &str = "the writer queue is full";
 
 /// How the writer thread runs.
 pub struct ThreadConfig {
@@ -48,6 +54,9 @@ pub struct ThreadConfig {
     /// ([`WriterHandle::maintain`]).
     pub maintenance_every: Option<Duration>,
     pub jobs: JobPolicy,
+    /// A retention change still in its grace when the thread starts (RS-1; the collector keeps it across a
+    /// restart): until it ends, retention keeps at least what its policy keeps.
+    pub grace: Option<Grace>,
 }
 
 impl ThreadConfig {
@@ -59,6 +68,7 @@ impl ThreadConfig {
             clock,
             maintenance_every: Some(DEFAULT_MAINTENANCE_EVERY),
             jobs: JobPolicy::default(),
+            grace: None,
         }
     }
 }
@@ -89,6 +99,12 @@ enum Command {
         Box<SeriesDesc>,
         GroupId,
         mpsc::Sender<Result<SeriesId, String>>,
+    ),
+    /// A new retention policy, effective from the first daily run scheduled at or after the timestamp (RS-1).
+    SetPolicy(
+        JobPolicy,
+        Timestamp,
+        mpsc::Sender<Result<Option<Grace>, String>>,
     ),
     /// The relabel of one sealed label block (RELABEL), committed at once in its own transaction.
     Relabel(
@@ -171,6 +187,7 @@ struct State {
     writer: Writer,
     clock: Arc<dyn Clock>,
     jobs: JobPolicy,
+    grace: Option<Grace>,
     accepted: u64,
     rejected: u64,
     last_error: Option<String>,
@@ -254,7 +271,12 @@ impl State {
     fn maintain_at(&mut self, now: Timestamp) -> Result<(Option<JobReport>, u64), WriterError> {
         self.writer.seal_due(now)?;
         if jobs::is_due(self.writer.connection(), now)? {
-            let report = self.writer.run_daily(now, &self.jobs)?;
+            let policy = retention::policy_in_force(&self.jobs, self.grace.as_ref(), now);
+            let report = self.writer.run_daily(now, &policy)?;
+            if self.grace.is_some_and(|g| !g.holds_at(now)) {
+                // This run applied the new policy alone: the grace is over.
+                self.grace = None;
+            }
             if let Some(e) = &report.vacuum_error {
                 // Best effort (T4-F04): reported, and the job is done for the day.
                 self.last_error = Some(format!("maintenance: vacuum: {e}"));
@@ -262,6 +284,21 @@ impl State {
             return Ok((Some(report), 0));
         }
         Ok((None, self.writer.continue_vacuum(now, &self.jobs)?))
+    }
+
+    /// Applies a new retention policy (RS-1): what the current state keeps stays kept until the first daily run
+    /// scheduled at or after `not_before`. Returns the grace now running, if any.
+    fn set_policy(&mut self, policy: JobPolicy, not_before: Timestamp) -> Option<Grace> {
+        let now = self.clock.now_utc();
+        self.grace = retention::grace_after_change(
+            &self.jobs,
+            self.grace.as_ref(),
+            &policy,
+            not_before,
+            now,
+        );
+        self.jobs = policy;
+        self.grace
     }
 
     fn status(&mut self) -> WriterStatus {
@@ -350,6 +387,9 @@ impl State {
                             .map_err(|e| e.to_string()),
                     );
                 }
+                Ok(Command::SetPolicy(policy, not_before, answer)) => {
+                    let _ = answer.send(Ok(self.set_policy(policy, not_before)));
+                }
                 Ok(Command::Relabel(rewrite, answer)) => {
                     let applied = self.writer.relabel_block(&rewrite).map_err(|e| match e {
                         WriterError::DiskFull => RelabelRefusal::DiskFull,
@@ -407,7 +447,7 @@ impl FrameSender {
     /// caller that must not block, such as a pipe session storing an annotation).
     pub fn try_event(&self, event: Event) -> Result<(), String> {
         self.0.try_send(Command::Event(event)).map_err(|e| match e {
-            mpsc::TrySendError::Full(_) => "the writer queue is full".to_owned(),
+            mpsc::TrySendError::Full(_) => QUEUE_FULL.to_owned(),
             mpsc::TrySendError::Disconnected(_) => STOPPED.to_owned(),
         })
     }
@@ -445,7 +485,7 @@ impl FrameSender {
         self.0
             .try_send(Command::InventoryFamilies(Box::new(reading)))
             .map_err(|e| match e {
-                mpsc::TrySendError::Full(_) => "the writer queue is full".to_owned(),
+                mpsc::TrySendError::Full(_) => QUEUE_FULL.to_owned(),
                 mpsc::TrySendError::Disconnected(_) => STOPPED.to_owned(),
             })
     }
@@ -466,9 +506,35 @@ impl FrameSender {
         })?
     }
 
+    /// Sends a request without waiting for room in the queue (BC-2203), then waits at most `timeout` for its
+    /// answer: `Err` at once when the queue is full or the writer thread has stopped. A request that times out stays
+    /// queued and is applied when the writer reads it.
+    fn try_ask<T>(
+        &self,
+        command: impl FnOnce(mpsc::Sender<Result<T, String>>) -> Command,
+        timeout: Duration,
+    ) -> Result<T, String> {
+        let (answer, wait) = mpsc::channel();
+        self.0.try_send(command(answer)).map_err(|e| match e {
+            mpsc::TrySendError::Full(_) => QUEUE_FULL.to_owned(),
+            mpsc::TrySendError::Disconnected(_) => STOPPED.to_owned(),
+        })?;
+        wait.recv_timeout(timeout).map_err(|e| match e {
+            RecvTimeoutError::Timeout => "the writer thread did not answer in time".to_owned(),
+            RecvTimeoutError::Disconnected => STOPPED.to_owned(),
+        })?
+    }
+
     /// Commits every frame sent before and waits at most `timeout` for the commit (before a suspend).
     pub fn flush(&self, timeout: Duration) -> Result<FlushReport, String> {
         self.ask(Command::Flush, timeout)
+    }
+
+    /// [`FrameSender::flush`] for a thread that must not wait for room in the queue (a pipe request, BC-2203):
+    /// `Err` at once on a full queue; the wait for the commit is at most `timeout` (`Duration::ZERO`: queue the
+    /// flush and do not wait).
+    pub fn try_flush(&self, timeout: Duration) -> Result<FlushReport, String> {
+        self.try_ask(Command::Flush, timeout)
     }
 
     /// Applies the relabel of one sealed label block (RELABEL, `Writer::relabel_block`) and waits at most `timeout`
@@ -488,6 +554,38 @@ impl FrameSender {
                 RecvTimeoutError::Disconnected => STOPPED.to_owned(),
             })
         })?
+    }
+
+    /// Replaces the retention policy (#87, RS-1) and waits at most `timeout` for the thread to take it. The new
+    /// policy applies from the first daily run scheduled at or after `not_before`; until then each tier keeps at
+    /// least what the current state keeps, so a change back before `not_before` (an Undo) deletes nothing that the
+    /// current policy keeps. Returns the grace now running (`None`: the new policy deletes nothing more and applies
+    /// at once), for the caller to keep across a restart ([`ThreadConfig::grace`]).
+    pub fn set_policy(
+        &self,
+        policy: JobPolicy,
+        not_before: Timestamp,
+        timeout: Duration,
+    ) -> Result<Option<Grace>, String> {
+        self.ask(
+            |answer| Command::SetPolicy(policy, not_before, answer),
+            timeout,
+        )
+    }
+
+    /// [`FrameSender::set_policy`] for a thread that must not wait for room in the queue (a pipe request,
+    /// BC-2203): `Err` at once on a full queue (the caller keeps the policy elsewhere, the settings file, and the
+    /// writer starts with it); the wait for the answer is at most `timeout`, and a request that times out stays queued.
+    pub fn try_set_policy(
+        &self,
+        policy: JobPolicy,
+        not_before: Timestamp,
+        timeout: Duration,
+    ) -> Result<Option<Grace>, String> {
+        self.try_ask(
+            |answer| Command::SetPolicy(policy, not_before, answer),
+            timeout,
+        )
     }
 
     /// The writer thread's counters (a full disk among them), waiting at most `timeout` after the request is
@@ -534,6 +632,7 @@ pub fn spawn(writer: Writer, config: ThreadConfig) -> std::io::Result<WriterHand
         writer,
         clock: config.clock,
         jobs: config.jobs,
+        grace: config.grace,
         accepted: 0,
         rejected: 0,
         last_error: None,

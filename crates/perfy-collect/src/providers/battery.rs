@@ -37,6 +37,14 @@
 //! composite's values and takes the AC line from it; both failing make the tick `Transient` (Degraded). A static
 //! read that fails keeps the information read before. The factory never fails.
 //!
+//! Per-field degradation (item 225, BC-2940): a `BatteryInformation` query the driver refuses
+//! (`perfy_win::battery::refused`: invalid function, not supported, invalid parameter or buffer size, another reply
+//! layout) is not a read error: the battery is counted as unreported ([`Statics::unreported`]), no capacity or cycle
+//! count is described (a sum without it would be wrong), the static read is accepted and read again 10 minutes later,
+//! and every series of the power manager keeps its values. The power manager is the path of the charge, energy and
+//! rate on every PC; the battery driver adds only the capacities and the cycles, and the inventory says which of the
+//! two answered (`battery.source`).
+//!
 //! Read-only: battery handles are opened `GENERIC_READ`, and the requests name only the information levels
 //! `perfy_win::battery` allows (never the serial number, the unique ID or the manufacture date).
 
@@ -81,6 +89,31 @@ pub trait BatteryOs: Send {
     fn statics(&mut self) -> Result<Vec<Result<Option<Info>, Error>>, Error>;
 }
 
+/// One open battery as the reads see it: `perfy_win::battery::Battery` on Windows, a fixture's battery in tests
+/// (`fixtures`, item 225), so that the reads below run on recorded driver replies.
+pub trait OpenBattery {
+    /// `BatteryInformation`.
+    fn information(&self) -> Result<Info, Error>;
+    /// `BatteryDeviceName`.
+    fn device_name(&self) -> Result<String, Error>;
+    /// `BatteryManufactureName`.
+    fn maker(&self) -> Result<String, Error>;
+}
+
+impl OpenBattery for battery::Battery {
+    fn information(&self) -> Result<Info, Error> {
+        battery::Battery::information(self)
+    }
+
+    fn device_name(&self) -> Result<String, Error> {
+        battery::Battery::device_name(self)
+    }
+
+    fn maker(&self) -> Result<String, Error> {
+        battery::Battery::maker(self)
+    }
+}
+
 /// `read` from the battery that `open` opens, which reads the tag of the battery in the slot (`Ok(None)`: no
 /// battery). A read that fails after the open is tried once more on a new open, whose tag query reads the tag
 /// again (N4-WIN-09: a battery swapped since the open has a new tag, and a query with the old one is an error); a
@@ -107,9 +140,9 @@ pub fn read_reopening<B, T>(
 /// when the listing holds more (W2CR-F05): an interface past the bound may be the system battery, so a listing cut
 /// short reads as incomplete (one error among the slots: no count of 0, no accepted static read), never as complete.
 /// The provider and the inventory list their batteries through it.
-pub fn read_listed<P, T>(
-    paths: &[P],
-    read: impl FnMut(&P) -> T,
+pub fn read_listed<'a, P, T>(
+    paths: &'a [P],
+    read: impl FnMut(&'a P) -> T,
     over: impl FnOnce(usize) -> T,
 ) -> Vec<T> {
     let mut slots: Vec<T> = paths.iter().take(MAX_BATTERIES).map(read).collect();
@@ -117,6 +150,25 @@ pub fn read_listed<P, T>(
         slots.push(over(paths.len()));
     }
     slots
+}
+
+/// The static information of each listed battery interface: [`read_listed`] over `paths`, each one opened by `open`
+/// (which reads the tag of its battery) and read with [`read_reopening`]. [`WindowsBattery`] and the fixtures read
+/// through it.
+pub fn read_infos<'a, P, B: OpenBattery>(
+    paths: &'a [P],
+    open: impl Fn(&'a P) -> Result<Option<B>, Error>,
+) -> Vec<Result<Option<Info>, Error>> {
+    read_listed(
+        paths,
+        |path| read_reopening(|| open(path), B::information),
+        |_| {
+            Err(Error::Unsupported {
+                api: "battery interfaces",
+                what: "a listing longer than the interfaces read",
+            })
+        },
+    )
 }
 
 /// This PC's power manager and battery class driver.
@@ -133,21 +185,9 @@ impl BatteryOs for WindowsBattery {
     }
 
     fn statics(&mut self) -> Result<Vec<Result<Option<Info>, Error>>, Error> {
-        Ok(read_listed(
-            &battery::interface_paths()?,
-            |path| {
-                read_reopening(
-                    || battery::Battery::open(path),
-                    battery::Battery::information,
-                )
-            },
-            |_| {
-                Err(Error::Unsupported {
-                    api: "battery interfaces",
-                    what: "a listing longer than the interfaces read",
-                })
-            },
-        ))
+        Ok(read_infos(&battery::interface_paths()?, |path| {
+            battery::Battery::open(path)
+        }))
     }
 }
 
@@ -166,7 +206,10 @@ pub struct Statics {
     pub full_mwh: Option<u64>,
     /// The cycle count of the one system battery; `None` with none or several batteries, or a count of 0.
     pub cycles: Option<u32>,
-    /// Interfaces whose information could not be read.
+    /// Batteries whose driver refused their information (`perfy_win::battery::refused`; item 225): their kind and
+    /// capacities are not known, so no sum and no cycle count is given while one is.
+    pub unreported: usize,
+    /// Interfaces whose information could not be read (a refusal is not counted here).
     pub errors: usize,
 }
 
@@ -189,17 +232,26 @@ pub fn statics(read: &[Result<Option<Info>, Error>]) -> Statics {
         .filter(|i| i.system())
         .collect();
     let relative = system.iter().any(|i| i.relative());
+    let unreported = read
+        .iter()
+        .filter(|r| r.as_ref().is_err_and(battery::refused))
+        .count();
+    let complete = !relative && unreported == 0;
     Statics {
         system: system.len(),
         relative,
         ups: system.iter().any(|i| i.short_term()),
-        design_mwh: sum(system.iter().map(|i| i.designed_mwh())).filter(|_| !relative),
-        full_mwh: sum(system.iter().map(|i| i.full_mwh())).filter(|_| !relative),
-        cycles: match system.as_slice() {
-            [one] => one.cycle_count(),
+        design_mwh: sum(system.iter().map(|i| i.designed_mwh())).filter(|_| complete),
+        full_mwh: sum(system.iter().map(|i| i.full_mwh())).filter(|_| complete),
+        cycles: match (system.as_slice(), unreported) {
+            ([one], 0) => one.cycle_count(),
             _ => None,
         },
-        errors: read.iter().filter(|r| r.is_err()).count(),
+        unreported,
+        errors: read
+            .iter()
+            .filter(|r| r.as_ref().is_err_and(|e| !battery::refused(e)))
+            .count(),
     }
 }
 
@@ -213,7 +265,7 @@ pub fn series(present: bool, statics: Option<&Statics>) -> Vec<&'static str> {
     if !relative {
         m.extend(["battery.energy", "battery.rate"]);
     }
-    if let Some(s) = statics.filter(|s| s.system > 0 && !s.relative) {
+    if let Some(s) = statics.filter(|s| s.system > 0 && !s.relative && s.unreported == 0) {
         m.extend(["battery.capacity.full", "battery.capacity.design"]);
         if s.system == 1 {
             m.push("battery.cycles");
@@ -479,3 +531,11 @@ pub fn factory() -> Result<Box<dyn Provider>, ProviderError> {
 #[cfg(test)]
 #[path = "battery_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "battery_fixtures.rs"]
+pub(crate) mod fixtures;
+
+#[cfg(test)]
+#[path = "battery_behaviour_tests.rs"]
+mod behaviour_tests;

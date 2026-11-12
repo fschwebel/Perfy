@@ -69,6 +69,13 @@ pub struct Layout {
     /// ([`crate::store_thread::MAINTENANCE_EVERY`]; the tests pass their own). A replay at maximum speed runs the pass
     /// at start only (BC-2890).
     pub maintenance_every: Duration,
+    /// Starts the writer thread ([`crate::store_thread::spawn_with`]; a test gives one that fails, because a thread spawn
+    /// cannot be made to fail for real, BC-2917).
+    pub store_spawn: crate::store_thread::Spawn,
+    /// Whether recording is stopped from Settings (#88): shared with the broker client, which holds no connection
+    /// meanwhile; the host sets it from the settings file at start and the pipe's `SetRecording` changes it. It
+    /// starts not yet known (stopped, S6-L1), so no broker connection is made before the file is read.
+    pub recording: crate::settings_control::RecordingSwitch,
 }
 
 /// The default [`Layout::stop_wait`]: with the runtime stop and the flush it stays well within the service's
@@ -92,6 +99,8 @@ impl Layout {
             agents: None,
             frame_timing: None,
             maintenance_every: crate::store_thread::MAINTENANCE_EVERY,
+            store_spawn: crate::store_thread::spawn_with,
+            recording: crate::settings_control::RecordingSwitch::until_known(),
         }
     }
 
@@ -111,6 +120,8 @@ impl Layout {
             agents: None,
             frame_timing: None,
             maintenance_every: crate::store_thread::MAINTENANCE_EVERY,
+            store_spawn: crate::store_thread::spawn_with,
+            recording: crate::settings_control::RecordingSwitch::until_known(),
         }
     }
 

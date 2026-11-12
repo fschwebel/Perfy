@@ -971,7 +971,7 @@ const MAX_REACH: u16 = 64;
 /// 10 min); 0 for a single column, whose period is not known. LE-12: a query asks one column per physical pixel, so a
 /// 1 s series over 15 minutes leaves a quarter to 60 % of the columns without a sample between two that have one,
 /// although every second has a sample.
-fn reach(env: &SeriesEnvelope, data: &HistoryData, period_us: Option<i64>) -> u16 {
+pub(super) fn reach(env: &SeriesEnvelope, data: &HistoryData, period_us: Option<i64>) -> u16 {
     let mut steps: Vec<u16> = env
         .columns
         .windows(2)
@@ -1440,7 +1440,7 @@ mod tests {
                 },
             );
         }
-        let profile = FormatProfile::fr_fr();
+        let profile = FormatProfile::day_first();
         let hidden = BTreeSet::new();
         let mut h = egui_kittest::Harness::builder()
             .with_size(egui::vec2(1200.0, 400.0))
@@ -1613,7 +1613,7 @@ mod tests {
         let infos: Vec<SeriesInfo> = (1..=7).map(info).collect();
         let refs: Vec<&SeriesInfo> = infos.iter().collect();
         let data = ranked(&[1, 2, 3, 4, 5, 6, 7]);
-        let p = FormatProfile::fr_fr();
+        let p = FormatProfile::day_first();
         let top = top_at(&data, &refs, Timestamp::from_micros(4_500_000), &p);
         let captions: Vec<&str> = top.iter().map(|(c, _)| c.as_str()).collect();
         assert_eq!(
@@ -1633,7 +1633,7 @@ mod tests {
     /// UIR-14: the cursor time has the date only when the range spans more than one local day.
     #[test]
     fn the_cursor_time_has_the_date_when_the_range_spans_days() {
-        let p = FormatProfile::fr_fr();
+        let p = FormatProfile::day_first();
         let t = Timestamp::from_micros(1_790_000_000_000_000);
         let hour = |h: i64| t.checked_add_micros(h * 3_600_000_000).expect("in range");
         assert_eq!(cursor_label(&p, t, (t, t)), p.time(t));

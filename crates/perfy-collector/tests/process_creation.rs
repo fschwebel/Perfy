@@ -298,7 +298,9 @@ fn the_collector_creates_no_process_but_the_presentmon_child() {
 }
 
 /// `perfy-win` creates processes only in `helper.rs`, the spawn functions whose handle lists this rule relies on,
-/// with one `CreateProcessW` call (`spawn_inner`); the full list of names applies everywhere else (N3-SG5R-10).
+/// with one `CreateProcessW` call (`spawn_inner`) and one `ShellExecuteExW` (`start_elevated`, 211c: Windows'
+/// elevation service starts the program, which inherits nothing); the full list of names applies everywhere else
+/// (N3-SG5R-10).
 #[test]
 fn perfy_win_creates_processes_only_in_its_helper_module() {
     let mut files = Vec::new();
@@ -307,7 +309,11 @@ fn perfy_win_creates_processes_only_in_its_helper_module() {
     for path in files {
         let text = production(&read(&path));
         let helper = path.file_name().is_some_and(|n| n == "helper.rs");
-        let allowed: &[&str] = if helper { &["CreateProcessW"] } else { &[] };
+        let allowed: &[&str] = if helper {
+            &["CreateProcessW", "ShellExecuteExW"]
+        } else {
+            &[]
+        };
         assert_eq!(
             creations(&text, allowed),
             Vec::<String>::new(),

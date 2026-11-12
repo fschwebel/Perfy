@@ -129,6 +129,34 @@ fn os_an_authentic_collector_gets_the_ack_statuses_and_samples() {
     server.stop();
 }
 
+/// RS-3: an admitted collector is in the hub's audience while connected, and leaves it when it disconnects, with
+/// nothing published meanwhile (an idle broker publishes nothing); the supervisors then idle their helpers.
+#[test]
+fn os_a_collector_that_disconnects_leaves_the_audience() {
+    let name = test_name();
+    let hub = Arc::new(Hub::default());
+    let server = Server::start(config(&name), Arc::clone(&hub)).unwrap();
+    let mut client = connect(&name, &hello("0.1.0"));
+    assert_eq!(records(&mut client, 1).len(), 1, "the HelloAck");
+    let attached = |n: usize| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while hub.audience().attached != n && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        hub.audience()
+    };
+    assert_eq!(
+        attached(1),
+        crate::broker::hub::Audience {
+            attached: 1,
+            subscriptions: 1
+        }
+    );
+    drop(client);
+    assert_eq!(attached(0).attached, 0, "left without a publication");
+    server.stop();
+}
+
 /// SG3b-01: a client whose token user is not the configured client gets nothing; so does a wrong build id,
 /// a wrong protocol version, a malformed Hello, a Hello with one byte more, and silence.
 #[test]
@@ -164,6 +192,8 @@ fn os_every_refused_client_is_closed_without_a_byte() {
     let mut silent = connect(&name, &[]);
     assert_closed_silently(&mut silent);
     assert!(t.elapsed() >= HELLO_TIMEOUT - Duration::from_millis(100));
+    // RS-3: no refused client ever subscribed, so none can keep the helpers running.
+    assert_eq!(hub.audience().subscriptions, 0);
     // An authentic client still gets in afterwards.
     let mut ok = connect(&name, &hello("0.1.0"));
     assert_eq!(records(&mut ok, 1).len(), 1);

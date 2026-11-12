@@ -172,7 +172,7 @@ fn retention_keeps_raw_30_days_l1_365_days_and_l2_forever() {
         w.connection(),
         ts(today + HOUR),
         &JobPolicy::default(),
-        &std::collections::BTreeSet::new(),
+        &Keep::default(),
         &mut report,
     )
     .expect("retain");
@@ -223,7 +223,7 @@ fn retention_keeps_raw_30_days_l1_365_days_and_l2_forever() {
     );
 }
 
-/// Paris local time in 2026: CEST (UTC+2) from 2026-03-29T01:00Z to 2026-10-25T01:00Z, else CET (UTC+1).
+/// Berlin local time in 2026: CEST (UTC+2) from 2026-03-29T01:00Z to 2026-10-25T01:00Z, else CET (UTC+1).
 fn paris_local(t: i64) -> i64 {
     let cest_from = 20_541 * DAY + HOUR;
     let cest_to = 20_751 * DAY + HOUR;
@@ -387,7 +387,7 @@ fn simulate(label: &str, start: i64) -> (SimOutcome, TestDir) {
     )
 }
 
-/// On 2026-10-25 the local hour 02:00-03:00 occurs twice in Paris; UTC storage keeps both hours apart.
+/// On 2026-10-25 the local hour 02:00-03:00 occurs twice in Berlin; UTC storage keeps both hours apart.
 fn dst_checks(w: &Writer, busy: SeriesId, temp: SeriesId, start: i64) {
     let dst_day = start + DST_INDEX * DAY;
     assert_eq!(dst_day, 20_751 * DAY, "2026-10-25");
@@ -420,7 +420,7 @@ fn dst_checks(w: &Writer, busy: SeriesId, temp: SeriesId, start: i64) {
     .expect("L1");
     assert_eq!(l1.days[0].1.rows.len(), 1440);
     assert!(l1.days[0].1.rows[..120].iter().all(|r| r.count == 60));
-    // The local axis: in the stored timeline (strictly increasing UTC), the Paris local hour 02 holds
+    // The local axis: in the stored timeline (strictly increasing UTC), the Berlin local hour 02 holds
     // two hours of samples and local time steps back once.
     let utc: Vec<i64> = (0..7200).map(|i| dst_day + i * SECOND).collect();
     let local: Vec<i64> = utc.iter().map(|t| paris_local(*t)).collect();
@@ -799,7 +799,7 @@ fn the_daily_job_on_a_full_disk_leaves_the_vacuum_pending() {
     let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let free = churn(&conn);
     let now = ts(BASE + DAY + 6 * MINUTE);
-    let report = run_daily_keeping(&conn, now, &JobPolicy::default(), &BTreeSet::new(), true)
+    let report = run_daily_keeping(&conn, now, &JobPolicy::default(), &Keep::default(), true)
         .expect("daily");
     assert_eq!(
         (

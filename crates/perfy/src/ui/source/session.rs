@@ -326,6 +326,67 @@ impl<S: DataSource> Session<S> {
                         return Duration::ZERO;
                     }
                 }
+                Command::Settings => {
+                    if self.superseded(|c| matches!(c, Command::Settings)) {
+                        continue;
+                    }
+                    let mut result = self.source.settings();
+                    match self.timed_out(now, &Command::Settings, &mut result, out) {
+                        Timeout::Again => return Duration::ZERO,
+                        Timeout::GaveUp => {
+                            out.push(Event::Settings(result));
+                            return Duration::ZERO;
+                        }
+                        Timeout::No => {}
+                    }
+                    if self.answer(now, result, Event::Settings, out) {
+                        return Duration::ZERO;
+                    }
+                }
+                Command::HistorySpan => {
+                    if self.superseded(|c| matches!(c, Command::HistorySpan)) {
+                        continue;
+                    }
+                    let mut result = self.source.history_span();
+                    match self.timed_out(now, &Command::HistorySpan, &mut result, out) {
+                        Timeout::Again => return Duration::ZERO,
+                        Timeout::GaveUp => {
+                            out.push(Event::HistorySpan(result));
+                            return Duration::ZERO;
+                        }
+                        Timeout::No => {}
+                    }
+                    if self.answer(now, result, Event::HistorySpan, out) {
+                        return Duration::ZERO;
+                    }
+                }
+                Command::ChangeSettings(change) => {
+                    // A change is asked again after a time-out like a query: both requests set a state, so a
+                    // repeated one changes nothing more.
+                    let mut result = match change {
+                        super::SettingsChange::Retention(choice) => {
+                            self.source.set_retention(choice)
+                        }
+                        super::SettingsChange::Recording(on) => self.source.set_recording(on),
+                    };
+                    let retry = Command::ChangeSettings(change);
+                    match self.timed_out(now, &retry, &mut result, out) {
+                        Timeout::Again => return Duration::ZERO,
+                        Timeout::GaveUp => {
+                            out.push(Event::SettingsChanged { change, result });
+                            return Duration::ZERO;
+                        }
+                        Timeout::No => {}
+                    }
+                    if self.answer(
+                        now,
+                        result,
+                        |result| Event::SettingsChanged { change, result },
+                        out,
+                    ) {
+                        return Duration::ZERO;
+                    }
+                }
                 Command::Refresh => {
                     if let Err(e) = self.refresh(now, out) {
                         self.refresh_failed(now, e, out);
@@ -591,6 +652,9 @@ fn kind_of(command: &Command) -> &'static str {
         Command::SessionDetail { .. } => "session detail",
         Command::Health => "health",
         Command::AdviceStatus => "advice status",
+        Command::Settings => "settings",
+        Command::HistorySpan => "history span",
+        Command::ChangeSettings(_) => "settings change",
         Command::Refresh | Command::Reconnect => REFRESH_KIND,
     }
 }

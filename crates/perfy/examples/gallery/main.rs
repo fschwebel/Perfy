@@ -3,8 +3,9 @@
 //! width), rendered by the real eframe glow window over synthetic data only (`machine.rs`, built from the metric catalogue, and the M5.10 vendor-source fixture):
 //! never this machine's data or the installed collector. Feeds are in memory; no pipe is opened.
 //!
-//! With `--readme` (`cargo xtask screenshots`), it renders the README images instead: one scene per main page
-//! ([`README_SCENES`]), in a 1280 × 800 window with the empty bottom cropped ([`crop_empty_bottom`]), in one theme
+//! With `--readme` (`cargo xtask screenshots`), it renders the README images instead: seven pages
+//! ([`README_SCENES`]), in a 1280 × 800 window (Advice 1280 × 1300, [`README_TALL`]) with the empty bottom cropped
+//! ([`crop_empty_bottom`]), in one theme
 //! (dark unless `--theme light`), times in UTC, written as `<out>/<page>-<theme>.png` without an index. eframe's `__screenshot` feature is never used: images come from
 //! `ViewportCommand::Screenshot` and are encoded with the PNG encoder of the `image` crate already in the UI tree.
 //!
@@ -105,11 +106,27 @@ const THEMES: [(egui::ThemePreference, &str); 2] = [
 /// The window size of the README images (`--readme`); each image is then cropped to its content's height
 /// ([`crop_empty_bottom`]). GitHub scales README images down to its text column, so a narrower window keeps the
 /// text larger there.
-const README_SIZES: [Size; 1] = [Size {
-    token: "1280x800",
-    px: [1280, 800],
-    scale: 1.0,
-}];
+const README_SIZES: [Size; 2] = [
+    Size {
+        token: "1280x800",
+        px: [1280, 800],
+        scale: 1.0,
+    },
+    Size {
+        token: "1280x1300",
+        px: [1280, 1300],
+        scale: 1.0,
+    },
+];
+
+/// The README pages drawn in the taller window ([`README_SIZES`]`[1]`): Advice, so that the image shows the free
+/// fixes and the start of the first workload's advice (#205).
+const README_TALL: [&str; 1] = ["advice"];
+
+/// Whether the README image of `page` is taken at the size of index `size_i` of [`README_SIZES`].
+fn readme_size_of(page: &str, size_i: usize) -> bool {
+    README_TALL.contains(&page) == (size_i == 1)
+}
 
 /// Space kept under the last drawn row of a cropped README image, in pixels.
 const README_MARGIN_PX: usize = 16;
@@ -132,15 +149,12 @@ fn crop_empty_bottom(image: &egui::ColorImage) -> egui::ColorImage {
 
 /// The README images (`--readme`), in README order: (page token, state token) of a scene, one image per main page,
 /// written as `<page>-<theme>.png`.
-const README_SCENES: [(&str, &str); 10] = [
+const README_SCENES: [(&str, &str); 7] = [
     ("now", "full"),
-    ("history", "full-15min"),
+    ("history", "full-1h-memory"),
     ("timeline", "full"),
-    ("sessions", "full"),
     ("compare", "full-result"),
-    ("components", "full"),
     ("advice", "full"),
-    ("sensors", "full"),
     ("learn", "full"),
     ("settings", "full"),
 ];
@@ -186,6 +200,9 @@ enum State {
 #[derive(Debug, Clone, Copy)]
 enum Action {
     Click(&'static str),
+    /// Opens a Know your PC lesson by its id, as a link to it does (DEC-174: a topic below the fold of the
+    /// window cannot be clicked).
+    Open(&'static str),
     Hover(&'static str),
     /// Hover inside the chart under the title.
     HoverChart(&'static str),
@@ -199,6 +216,8 @@ enum Action {
 #[derive(Debug, Clone, Copy)]
 enum Input {
     Click(Pos2),
+    /// [`Action::Open`].
+    Open(&'static str),
     Hover(Pos2),
     Zoom(Pos2, f32),
     Pause(f64),
@@ -320,10 +339,7 @@ fn scenes() -> Vec<Scene> {
             "Know your PC, the lessons of the gallery machine (a desktop AMD CPU with V-Cache on CCD 0)",
         ),
         Scene {
-            actions: &[
-                Action::Click("3D V-Cache: the large cache and the CCDs"),
-                Action::Click("More detail"),
-            ],
+            actions: &[Action::Open("1.3"), Action::Click("More detail")],
             ..scene(
                 Learn,
                 "learn",
@@ -333,10 +349,7 @@ fn scenes() -> Vec<Scene> {
             )
         },
         Scene {
-            actions: &[
-                Action::Click("Rated speed and running speed of memory"),
-                Action::Click("More detail"),
-            ],
+            actions: &[Action::Open("2.2"), Action::Click("More detail")],
             ..scene(
                 Learn,
                 "learn",
@@ -346,10 +359,7 @@ fn scenes() -> Vec<Scene> {
             )
         },
         Scene {
-            actions: &[
-                Action::Click("Show all topics"),
-                Action::Click("Performance cores, efficient cores and Thread Director"),
-            ],
+            actions: &[Action::Click("Show all topics"), Action::Open("1.4")],
             ..scene(
                 Learn,
                 "learn",
@@ -373,6 +383,17 @@ fn scenes() -> Vec<Scene> {
                 Full,
                 "full-15min",
                 "Measurements, full data, range 15 min, default charts",
+            )
+        },
+        Scene {
+            range: Some(RangePreset::Hour1),
+            actions: &[Action::Click("Is memory running out?")],
+            ..scene(
+                History,
+                "history",
+                Full,
+                "full-1h-memory",
+                "Measurements, full data, range 1 h, the view 'Is memory running out?'",
             )
         },
         Scene {
@@ -788,6 +809,14 @@ impl DataSource for Served {
     fn query_series(&mut self, query: &SeriesQuery) -> Result<SeriesData, SourceError> {
         self.inner.query_series(query)
     }
+    /// The power estimate's energy (Now's "Today", History's and Sessions' energy): without it the trait's default
+    /// answered "unsupported" and the README's Now image read "Today: not available".
+    fn query_series_means(
+        &mut self,
+        query: &SeriesQuery,
+    ) -> Result<(SeriesData, perfy::ui::source::ColumnMeans), SourceError> {
+        self.inner.query_series_means(query)
+    }
     fn subscribe(&mut self, selection: SeriesSelection) -> Result<u64, SourceError> {
         self.inner.subscribe(selection)
     }
@@ -845,6 +874,21 @@ impl DataSource for Served {
         request: &perfy_wire::sessions::SessionsRequest,
     ) -> Result<perfy_wire::sessions::SessionsReply, SourceError> {
         Ok(sessions_day(request))
+    }
+    fn settings(&mut self) -> Result<perfy_wire::settings::SettingsReply, SourceError> {
+        self.inner.settings()
+    }
+    fn set_retention(
+        &mut self,
+        choice: perfy_model::retention::Choice,
+    ) -> Result<perfy_wire::settings::SettingsReply, SourceError> {
+        self.inner.set_retention(choice)
+    }
+    fn set_recording(
+        &mut self,
+        on: bool,
+    ) -> Result<perfy_wire::settings::SettingsReply, SourceError> {
+        self.inner.set_recording(on)
     }
     fn health(&mut self) -> Result<perfy_wire::health::HealthReply, SourceError> {
         Ok(perfy_wire::health::HealthReply {
@@ -1337,6 +1381,26 @@ fn silence(mut trace: Trace, sources: &[&str], seconds: i64) -> Trace {
     trace
 }
 
+/// The history and recording settings of the images (#87, #88): All, recording on, and the history profile of the
+/// options document (section 2) on a PC on half of the time.
+fn history_settings() -> perfy_wire::settings::SettingsReply {
+    perfy_wire::settings::SettingsReply {
+        choice: perfy_model::retention::Choice::KeepSummaries,
+        pending: None,
+        recording: perfy_wire::settings::Recording::On,
+        error: None,
+        profile: perfy_wire::settings::MeasuredProfile {
+            raw_bytes_per_day: Some(27_050_000),
+            minute_bytes_per_day: Some(1_800_000),
+            hour_bytes_per_day: Some(100_000),
+            rest_bytes_per_day: Some(50_000),
+            overhead_permille: Some(1130),
+            recording_permille: Some(490),
+            observed_days: 15,
+        },
+    }
+}
+
 /// Every source of the trace Ok, and the battery source without a battery, as the service reports a desktop (#121,
 /// DEC-167: the sources summary counts it apart).
 fn full_source(trace: Trace) -> TraceSource {
@@ -1344,8 +1408,9 @@ fn full_source(trace: Trace) -> TraceSource {
     TraceSource::new(trace)
         .with_status(status)
         .with_inventory(machine::inventory())
-        .with_advice(docs::advice())
+        .with_advice(docs::advice_with_expo())
         .with_comparison(docs::comparison())
+        .with_settings(history_settings())
 }
 
 /// [`full_source`] on a laptop: every source Ok and the inventory with one system battery, its chassis, lid and
@@ -1375,6 +1440,7 @@ fn laptop_source(trace: Trace) -> TraceSource {
         .with_inventory(inventory)
         .with_advice(docs::advice())
         .with_comparison(docs::comparison())
+        .with_settings(history_settings())
 }
 
 fn empty_advice() -> perfy_wire::advice::AdviceReply {
@@ -1503,11 +1569,11 @@ fn local() -> perfy::ui::local::FixedLocal {
         runtimes: vec![
             (
                 perfy_model::amd_runtime::ADLX_DLL.to_owned(),
-                RuntimeState::Audited("32.0.31041.3013".to_owned()),
+                RuntimeState::Audited("32.0.21030.2001".to_owned()),
             ),
             (
                 perfy_model::amd_runtime::ADL_DLL.to_owned(),
-                RuntimeState::Audited("32.0.31041.3013".to_owned()),
+                RuntimeState::Audited("32.0.21030.2001".to_owned()),
             ),
         ],
         nvml: NvmlState::Missing,
@@ -1616,6 +1682,12 @@ fn twin(
                 inputs.push(Input::Pause(*s));
                 continue;
             }
+            Action::Open(id) => {
+                h.state_mut().open_lesson(id);
+                h.run_steps(20);
+                inputs.push(Input::Open(id));
+                continue;
+            }
         };
         let rect = match action {
             Action::HoverChart(_) | Action::ZoomChart(..) => {
@@ -1635,6 +1707,7 @@ fn twin(
             Action::HoverChart(_) => Input::Hover(in_chart),
             Action::ZoomChart(_, f) => Input::Zoom(in_chart, *f),
             Action::Pause(s) => Input::Pause(*s),
+            Action::Open(id) => Input::Open(id),
         };
         for events in input_frames(input) {
             for e in events {
@@ -1669,7 +1742,7 @@ fn input_frames(input: Input) -> Vec<Vec<Event>> {
             vec![Event::Zoom(f)],
             vec![Event::PointerGone],
         ],
-        Input::Pause(_) => Vec::new(),
+        Input::Pause(_) | Input::Open(_) => Vec::new(),
     }
 }
 
@@ -1802,6 +1875,24 @@ impl Gallery {
                     let j = &self.jobs[self.job];
                     (j.scene, j.size, j.theme)
                 };
+                // A resize is converted to pixels with the zoom in force in the frame that sends it, and a zoom
+                // change takes effect at the next frame; a new app also sets its own zoom (the text size) in its
+                // first frame. Sent with the new app, the taller Advice image came out 1.5 times too large on a
+                // 150 % display (#205). The resize is sent without an app, once the gallery's zoom gives the size's
+                // scale, and the app is built after it.
+                if self.current_size != Some(size) {
+                    self.app = None;
+                    if (ctx.pixels_per_point() - self.sizes[size].scale).abs() > 0.01 {
+                        self.wait(ctx, 0.1, 2, Step::Start);
+                        return Ok(());
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                        self.sizes[size].points(),
+                    ));
+                    self.current_size = Some(size);
+                    self.wait(ctx, 1.2, 20, Step::Start);
+                    return Ok(());
+                }
                 self.app = Some(build_app(&self.scenes[scene], THEMES[theme].0, &self.data));
                 self.previous = None;
                 // A fresh window state: no scroll offset, plot bounds or open popup of the previous image.
@@ -1811,14 +1902,8 @@ impl Gallery {
                     m.options = options;
                 });
                 self.events.push(Event::PointerGone);
-                let resized = self.current_size != Some(size);
-                if resized {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                        self.sizes[size].points(),
-                    ));
-                    self.current_size = Some(size);
-                }
-                self.wait(ctx, if resized { 1.2 } else { 0.6 }, 20, Step::Page);
+                // The window already has the job's size (sent above, before the app was built).
+                self.wait(ctx, 0.6, 20, Step::Page);
             }
             Step::Page => {
                 let page = self.scenes[self.jobs[self.job].scene].page;
@@ -1844,6 +1929,9 @@ impl Gallery {
                 match inputs.get(i).copied() {
                     None => self.step = Step::Shoot(1),
                     Some(input) => {
+                        if let (Input::Open(id), 0, Some(app)) = (input, k, self.app.as_mut()) {
+                            app.open_lesson(id);
+                        }
                         let frames = input_frames(input);
                         match frames.get(k) {
                             Some(events) => {
@@ -2050,6 +2138,9 @@ fn run(args: Args) -> Result<(), String> {
                 continue;
             }
             for (scene_i, scene) in scenes.iter().enumerate() {
+                if args.readme.is_some() && !readme_size_of(scene.page_token, size_i) {
+                    continue;
+                }
                 let stem = format!(
                     "{}-{}-{theme_token}-{}",
                     scene.page_token, scene.state_token, size.token
@@ -2248,7 +2339,7 @@ mod tests {
             ["gpu.util.compute", "memory.0.configured_speed"]
         );
         assert!(
-            raw_ids("Perfy 0.1.0, build 32.0.31041.3013; ui.toml; game.exe; Perfy.Ui.v1")
+            raw_ids("Perfy 0.1.0, build 32.0.21030.2001; ui.toml; game.exe; Perfy.Ui.v1")
                 .is_empty()
         );
     }
@@ -2304,17 +2395,82 @@ mod tests {
         }
     }
 
-    /// The README scene of `page`: its twin at the README size, after its actions.
+    /// The README scene of `page`, or for a page without a README image (Sessions, Components, Sensors since #205)
+    /// its gallery scene `full` drawn as a README image: its twin at the README size, after its actions.
     fn readme_twin(page: &str) -> Harness<'static, App> {
         let data = data();
-        let scenes = readme_scenes().expect("README scenes");
-        let scene = scenes
-            .iter()
+        let scene = readme_scenes()
+            .expect("README scenes")
+            .into_iter()
             .find(|s| s.page_token == page)
-            .expect("a README scene");
-        twin(scene, &README_SIZES[0], egui::ThemePreference::Dark, &data)
-            .expect("the scene's actions")
-            .0
+            .or_else(|| {
+                scenes()
+                    .into_iter()
+                    .find(|s| s.page_token == page && s.state_token == "full")
+                    .map(|s| Scene {
+                        scroll: false,
+                        readme: true,
+                        ..s
+                    })
+            })
+            .expect("a README or full scene");
+        let size = (0..README_SIZES.len())
+            .find(|&i| readme_size_of(page, i))
+            .expect("a README size");
+        twin(
+            &scene,
+            &README_SIZES[size],
+            egui::ThemePreference::Dark,
+            &data,
+        )
+        .expect("the scene's actions")
+        .0
+    }
+
+    /// #205: the README shows the memory profile among the free fixes, not the PATH hygiene item, and Measurements
+    /// over one hour on the memory view.
+    #[test]
+    fn the_readme_advice_leads_with_expo_and_measurements_shows_memory() {
+        use egui_kittest::kittest::Queryable;
+        let advice = readme_twin("advice");
+        assert!(
+            advice
+                .query_all_by_label_contains("Memory profile (EXPO)")
+                .next()
+                .is_some()
+        );
+        assert!(
+            advice
+                .query_all_by_label_contains("Machine security hygiene")
+                .next()
+                .is_none()
+        );
+        let history = readme_twin("history");
+        assert!(
+            history
+                .query_all_by_label_contains("Memory")
+                .next()
+                .is_some()
+        );
+    }
+
+    /// The README's Now image shows today's energy with its cost at the gallery's price per kWh: the gallery's pipe
+    /// source answers the means query (`Served` did not forward it, and the tile read "Today: not available").
+    #[test]
+    fn the_readme_now_shows_todays_energy_and_its_cost() {
+        use egui_kittest::kittest::Queryable;
+        let h = readme_twin("now");
+        let energy = h
+            .query_all_by_label("Summary: Power (estimated): Energy today")
+            .next()
+            .and_then(|n| n.value())
+            .expect("the Energy today line");
+        assert!(
+            energy.starts_with("Today ")
+                && energy.contains("Wh, about ")
+                && energy.ends_with("EUR"),
+            "{energy}"
+        );
     }
 
     /// BC-301: on the Now page each GPU is its own block, named after the inventory's GPU, discrete first, whose
@@ -2342,9 +2498,11 @@ mod tests {
                 "Integrated GPU (integrated)"
             ]
         );
+        // DEC-177 (3): one range column headed by its span; the minimum and maximum cells each line up.
+        let span = perfy::ui::pages::now::ring_span(&h.state().model, h.state().profile());
         for block in &blocks {
-            for (heading, column) in [("Min", "Min (15 min)"), ("Max", "Max (15 min)")] {
-                let heading = block.get_by_label(heading).rect().left();
+            for column in ["Min (15 min)", "Max (15 min)"] {
+                let heading = block.get_by_label(&span).rect().left();
                 // BC-600: the cells are right-aligned in cells of one width, so a column is the cells' right edge,
                 // which lies under the heading's width: at most one bleed to its left.
                 let cells: Vec<(String, f32)> = block
@@ -2368,7 +2526,10 @@ mod tests {
                         (right - first).abs() < 0.5,
                         "{label} ends at {right}, not {first}"
                     );
-                    assert!(*right > heading, "{label} ends left of its heading");
+                    // The heading is right-aligned over the range: the maximum ends under it.
+                    if column == "Max (15 min)" {
+                        assert!(*right > heading, "{label} ends left of its heading");
+                    }
                 }
             }
         }

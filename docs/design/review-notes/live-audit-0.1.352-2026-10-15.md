@@ -32,7 +32,7 @@ As of: 2026-10-15 (capture 18:08:58Z-18:26:00Z; data window of the cross-checks 
     Run 5, 18:25Z, Now under load (`shots5`).
   - Contact sheets: `target\live-audit-0.1.352\sheet-reconnect-now.png`, `sheet-reconnect-settings.png`,
     `sheet-hover.png`, `sheet-hover2.png`.
-- Agent: running before the first run (`perfy-agent` parent and child processes since 20:05:24 local, session 1).
+- Agent: running before the first run (`perfy-agent` parent and child processes since the logon, session 1).
   Sensors & coverage reads "An agent serves this session"; GPU (ADLX), Kraken, Game Mode and foreground values are
   present. Agent-fed values are therefore judged as live.
 - Cross-checks: `perfy.exe export` (CSV, redaction on) for `cpu.*`, `gpu.*`, `mem.*`, `disk.*` over 17:49Z-18:26Z, and
@@ -48,7 +48,7 @@ As of: 2026-10-15 (capture 18:08:58Z-18:26:00Z; data window of the cross-checks 
 | Change | Result |
 |---|---|
 | CCD labels | "CCD 0 (V-Cache)" and "CCD 1" on the CPU tile, the CCD table of the CPU card, History legends and heat map, Components (rows, cache, cores). "Hybrid cores no". No "P-core" or "E-core" in any frame outside the changelog text. Correct. |
-| Hardware support card | First card of Sensors & coverage. Text: "8 of 8 components supported". Rows, each with a green dot and "Supported": CPU (AMD Ryzen 9 9950X3D 16-Core Processor), GPU (AMD Radeon RX 9070), Memory (2 modules, DDR5), Board sensors (vendor and board model), Cooler (NZXT Kraken 2023), Storage (the three drives), Network (no detail text), Frame timing (PresentMon). Footer: how to open an issue, the report command `"C:\Program Files\Perfy\perfy.exe" report --out perfy-report.md` and a "Copy the command" button. Now shows no support line in 11 frames. Correct for a fully supported machine. |
+| Hardware support card | First card of Sensors & coverage. Text: "8 of 8 components supported". Rows, each with a green dot and "Supported": CPU (AMD Ryzen 9 9950X3D 16-Core Processor), GPU (the AMD Radeon card), Memory (2 modules, DDR5), Board sensors (vendor and board model), Cooler (an NZXT Kraken), Storage (the three drives), Network (no detail text), Frame timing (PresentMon). Footer: how to open an issue, the report command `"C:\Program Files\Perfy\perfy.exe" report --out perfy-report.md` and a "Copy the command" button. Now shows no support line in 11 frames. Correct for a fully supported machine. |
 | Badge and "To act on (n)" | Side bar "Advice (4)" in the normal colour (no alert). Advice page: "Show: To act on (4) / All (18)", "Setup checks: 16 checks, 2 to act on" (D12, D5), plus GAME.cpu1t and BUILD.link. `perfy report` (18:05Z and 18:14Z): "4 items to act on (0 alerts): D12, D5, GAME.cpu1t, BUILD.link". All four agree. |
 | Tile charts | Every tile with a series shows "15 min" and "now". Hover shows the point (time, value, bucket min and max), the target ("Show the CPU card"), and the 15-minute min, max, mean and last time. CPU tile 15-minute figures (min 0.2 %, max 86.5 %) match the export (0.2 %, 86.5 % over 10 min). See LC-12 and LC-13 for two defects. |
 | About | Version lines, data folder, retention and database size; "Changelog" button; the newest entry is "0.1.352 - 2026-10-15". No empty Unreleased section. Correct. |
@@ -66,7 +66,7 @@ Memory total 61.4 GiB against `mem.total` 65 938 653 000 B (61.41 GiB). No misma
 
 ### LC-01 Major | Now | Empty or virtual drives show about 24 warning lines "no reading for N s"
 
-- Frames: shots2 L-now-07 (USB stick, Generic Flash Disk) and L-now-08 (Generic Flash Disk, Msft Virtual Disk).
+- Frames: shots2 L-now-07 (two USB sticks) and L-now-08 (a USB stick, Msft Virtual Disk).
 - What is wrong: three "disks" that never deliver a sample (card-reader slots and a virtual disk, no drive letter) get a
   full block of 8 rows each in the Disks card. Every value reads "-" followed by an amber "no reading for 25 s from GPU
   and disk counters" (27 s in the next frame; the number is the age of the connection and grows for as long as the
@@ -151,7 +151,7 @@ Memory total 61.4 GiB against `mem.total` 65 938 653 000 B (61.41 GiB). No misma
 
 - Frames: shots3 L-now-01 (1600 px): CPU tile "CCD 0 (V-Cache) 35.0 %, CCD 1..." loses the CCD 1 value; S-now-01 and
   S-now-02 (1000 px layout): "CCD 0 (V-Cac...", "Hotspot 41.0...", "VRAM 4.1 / 1..." (the total is cut), "Power
-  (estim...", "Active time . D: ST8000DM0...", "Received 25 kbit/s . se...". The Memory tile wraps instead of cutting.
+  (estim...", "Active time . D: <HDD mod...", "Received 25 kbit/s . se...". The Memory tile wraps instead of cutting.
 - Fix: wrap the secondary lines (as Memory does) or shorten the content ("CCD 0 35 %, CCD 1 21 %"); put the full text
   in the hover text.
 

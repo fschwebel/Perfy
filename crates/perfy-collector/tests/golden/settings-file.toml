@@ -1,0 +1,12 @@
+# Perfy service settings, written by the service (architecture.md section 4). Do not edit.
+# retention and grace_kept: 1 = 1 day, 2 = 1 week, 3 = 1 month, 4 = 1 year, 5 = 2 years,
+# 6 = Keep summaries, 7 = Keep everything.
+# Times: UTC microseconds since 1970-01-01.
+settings_version = 1
+retention = 2
+recording = false
+stopped_since_us = 1794092400000000
+grace_kept = 5
+grace_not_before_us = 1794139200000000
+changed_at_us = 1794092400000000
+changed_by = "S-1-5-21-1-2-3-1001"

@@ -176,7 +176,7 @@ fn the_data_period_names_hours_sessions_days_and_the_first_and_last_day() {
     assert!(data_period(&six_days(0, 0), Workload::Build, &[], 0).is_none());
 }
 
-/// LE-27 (live audit of 0.1.448, BC-2641): 14 local AI sessions on one day, and AI-labelled seconds on seven other
+/// LE-27 (BC-2641): 14 local AI sessions on one day, and AI-labelled seconds on seven other
 /// days without a session; the period counts the days of the sessions, not every day with a labelled second.
 #[test]
 fn the_data_period_counts_the_days_of_the_sessions() {

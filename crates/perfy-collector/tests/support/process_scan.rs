@@ -34,13 +34,15 @@ pub const FORBIDDEN_CRT: [&str; 7] = [
     "_wsystem", "_popen", "_wpopen", "_spawn", "_wspawn", "_exec", "_wexec",
 ];
 
-/// `perfy_win::helper`'s process-creating functions (the window's `start_program` too, BC-2610).
-pub const SPAWNS: [&str; 5] = [
+/// `perfy_win::helper`'s process-creating functions (the window's `start_program` too, BC-2610; its
+/// `start_elevated`, Windows' elevation service starting Perfy's setup, 211c).
+pub const SPAWNS: [&str; 6] = [
     "spawn",
     "spawn_in",
     "spawn_piped",
     "spawn_with_output",
     "start_program",
+    "start_elevated",
 ];
 
 /// The rule that a [`creation_kinds`] entry names when std's `Command` is imported in a list.

@@ -27,7 +27,7 @@ use perfy_wire::ui::{
 
 const S: i64 = 1_000_000;
 
-/// 2026-09-15 09:00:00 UTC (11:00 in Paris): bucket-aligned.
+/// 2026-09-15 09:00:00 UTC (11:00 in Berlin): bucket-aligned.
 const ALIGNED: i64 = 1_789_462_800;
 /// 2026-09-15 09:59:53 UTC: every phase edge falls inside a minute and an hour bucket.
 const MISALIGNED: i64 = 1_789_466_393;
@@ -39,7 +39,7 @@ struct Fixture {
     _dir: TestDir,
 }
 
-/// The user's power supply as DEC-146 describes it: 1000 W, 80 PLUS Titanium (the same curve the model entry used).
+/// A 1000 W 80 PLUS Titanium power supply.
 fn psu() -> Psu {
     Psu::tier(Certification::Titanium, 1000.0).expect("a 1000 W Titanium power supply")
 }
@@ -105,7 +105,9 @@ fn fixture(label: &str, t0: i64) -> Fixture {
     w.stage().expect("stage");
     let s = Sources {
         cpu: vec![ppt],
-        cpu_load: Some(busy),
+        cpu_package: 0,
+        more_cpus: Vec::new(),
+        cpu_loads: vec![(busy, 0)],
         intel: false,
         cards: vec![Card {
             entity: gpu.as_str().to_owned(),
@@ -205,7 +207,7 @@ fn answer(fx: &Fixture, grid: &Grid) -> Answer {
 /// The History flow over `[from, to)` in at most `max_px` columns: the base grid, asked again in wider columns while
 /// the answer comes from a coarser tier (N6 F3), then derived over the range.
 fn view(fx: &Fixture, from: Timestamp, to: Timestamp, max_px: u16) -> (Grid, Tier, Derived) {
-    let p = FormatProfile::fr_fr();
+    let p = FormatProfile::day_first();
     let mut asked = power::Asked::default();
     let base = Grid::of(from, to, max_px);
     for request in 1..6u64 {
@@ -273,7 +275,7 @@ fn check(label: &str, tier: Tier, d: &Derived, expected: f64) -> f64 {
 /// Every range of History, Now's today and a session, on fresh data (raw, minute and hour tiers).
 fn every_view(label: &str, t0: i64) {
     let fx = fixture(label, t0);
-    let p = FormatProfile::fr_fr();
+    let p = FormatProfile::day_first();
     let ts = |s: i64| Timestamp::from_secs(t0 + s);
     let day = 86_400;
     let cases = [

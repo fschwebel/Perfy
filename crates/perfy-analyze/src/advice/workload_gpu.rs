@@ -10,7 +10,7 @@
 //! time (advisor.md §6.2), not of its GPU-bound time.
 //!
 //! The item explains and does not push (the user's choice of 2026-10-16; wording W2 with the rollback sentence of
-//! W3, docs/design/review-notes/gpu-power-tag-2026-10-16.md §6): the power budget, not the heat, set the clock; the
+//! W3, docs/design/advisor.md, item `GAME.gpupower`): the power budget, not the heat, set the clock; the
 //! power limit is the user's setting in the vendor's software, with its costs (power draw, heat, fan noise), the
 //! likely gain (estimated, not measured) and how to undo it. It names no value to type, has no step and is
 //! information (`ok`): not counted in "To act on" nor in the side-bar badge.

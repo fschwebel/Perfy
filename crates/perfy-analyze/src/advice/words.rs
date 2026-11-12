@@ -443,7 +443,7 @@ pub fn problems(text: &str) -> Vec<String> {
         "MEM",
         "DISK",
     ];
-    const ALLOWED_UNDERSCORE: [&str; 2] = ["keep_alive", "q8_0"];
+    const ALLOWED_UNDERSCORE: [&str; 3] = ["keep_alive", "q8_0", "WD_BLACK"];
     const MARKERS: [&str; 8] = ["[P]", "§", ".md", "<i>", "x (", "× (", " = ", "≤"];
     let mut out = setting_values(text);
     out.extend(doubled_words(text));

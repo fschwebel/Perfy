@@ -9,16 +9,12 @@
 use super::date::{Date, utc_minute_text, utc_text};
 use super::devices::{self, Device, Family, When};
 use super::inputs::{ChangeEvent, SystemLogEvent};
+use super::lookback::{ALERT_DAYS, STABILITY_DAYS};
 use super::{Check, Evidence, Item, RuleId, Severity, Source, State, plural};
 use crate::label::ConfidenceClass;
 use perfy_model::inventory::Snapshot;
 use perfy_model::time::Timestamp;
 use std::collections::BTreeSet;
-
-/// Length of the stability watch.
-pub const STABILITY_DAYS: i64 = 14;
-/// The D5 change history covers changes this recent [P].
-pub const ALERT_DAYS: i64 = 7;
 
 const DAY_US: i64 = 86_400_000_000;
 

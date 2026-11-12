@@ -50,14 +50,28 @@ pub const NAMES: [&str; 18] = [
 
 /// `text` with its slots filled; `None` when a slot has no value.
 pub fn fill(text: &Text, machine: &Machine<'_>, profile: &FormatProfile) -> Option<String> {
-    let mut out = String::new();
+    fill_line(text, machine, profile).map(|l| l.text)
+}
+
+/// [`fill`], with where each filled value is in the text (DEC-174).
+pub fn fill_line(
+    text: &Text,
+    machine: &Machine<'_>,
+    profile: &FormatProfile,
+) -> Option<super::Line> {
+    let mut line = super::Line::default();
     for piece in &text.0 {
         match piece {
-            Piece::Words(w) => out.push_str(w),
-            Piece::Slot(s) => out.push_str(&value(s, machine, profile)?),
+            Piece::Words(w) => line.text.push_str(w),
+            Piece::Slot(s) => {
+                let v = value(s, machine, profile)?;
+                let start = line.text.len();
+                line.text.push_str(&v);
+                line.values.push(start..line.text.len());
+            }
         }
     }
-    Some(out)
+    Some(line)
 }
 
 /// The value of one slot, display-safe; `None` without one.

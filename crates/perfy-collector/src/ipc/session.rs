@@ -363,8 +363,10 @@ fn handle(
             })
         }
         Request::Inventory => {
-            let db = ctx.db_path.clone();
-            on_pool(ctx, move || Ok(Reply::Inventory(handlers::inventory(&db))))
+            let (db, names) = (ctx.db_path.clone(), Arc::clone(&ctx.last_names));
+            on_pool(ctx, move || {
+                Ok(Reply::Inventory(handlers::inventory(&db, &names)))
+            })
         }
         Request::Annotate(a) => handlers::annotate(ctx, sid, &a).map(|()| Reply::Ack),
         Request::Mark(m) => {
@@ -411,6 +413,13 @@ fn handle(
             })
         }
         Request::AdviceStatus => Ok(Reply::AdviceStatus(Box::new(ctx.advice.status()))),
+        // Protocol 7 (#87, #88): the history and recording settings; the changes from configured readers only,
+        // rate-limited (ipc.md §6.2).
+        Request::Settings => super::settings_wire::settings(ctx, sid),
+        Request::SetRetention { choice } => super::settings_wire::set_retention(ctx, sid, choice),
+        Request::SetRecording { on } => super::settings_wire::set_recording(ctx, sid, on),
+        // Protocol 8 (item 219): the oldest data per retention tier, for the window's shortening question.
+        Request::HistorySpan => super::settings_wire::history_span(ctx, sid),
         Request::Compare(c) => {
             let (db, shared) = (ctx.db_path.clone(), Arc::clone(&ctx.open_block));
             on_pool_capped(ctx, sid, move || {
@@ -548,7 +557,7 @@ fn on_pool(
 
 /// [`on_pool`] for a costly store read, within the caller's running jobs ([`Context::begin_job`], CR-R10-F02):
 /// the slot travels with the job and is released when the job ends, also after the request timed out.
-fn on_pool_capped(
+pub(super) fn on_pool_capped(
     ctx: &Arc<Context>,
     sid: &str,
     f: impl FnOnce() -> Result<Reply, Refusal> + Send + 'static,

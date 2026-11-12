@@ -452,6 +452,77 @@ pub fn start_program(exe: &str, tail: &str, cwd: Option<&str>) -> Result<Helper>
     spawn_inner(exe, &line, &folder, Confinement::Program, None, &[], None)
 }
 
+/// What [`start_elevated`] gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elevated {
+    /// Windows started the program elevated (the administrator approved).
+    Started,
+    /// The approval was declined (`ERROR_CANCELLED`).
+    Declined,
+}
+
+/// Starts `exe` (an absolute path on a local drive) elevated, through Windows' administrator approval:
+/// `ShellExecuteExW` with the verb `runas` (211c, DEC-194: the window's Change components opens Perfy's setup as
+/// an elevated client). The program is started by Windows' elevation service, so it inherits nothing of this
+/// process (BC-2610); its working folder is the Windows folder (BC-2710). It blocks until the approval is answered:
+/// call it on a worker thread. COM is initialised on the calling thread for the call (single-threaded, as the shell
+/// asks) and released after. No error dialog is shown (`SEE_MASK_FLAG_NO_UI`).
+pub fn start_elevated(exe: &str, parameters: &str) -> Result<Elevated> {
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    crate::netpath::check(exe).map_err(|_| Error::Unsupported {
+        api: "ShellExecuteExW",
+        what: "a program path that is not an absolute path on a local drive",
+    })?;
+    if parameters.chars().any(char::is_control) || parameters.contains('"') {
+        return Err(Error::Unsupported {
+            api: "ShellExecuteExW",
+            what: "a control character or a quote in the parameters",
+        });
+    }
+    let folder = wide_z(&crate::oscheck::system_root()?);
+    let file = wide_z(exe);
+    let params = wide_z(parameters);
+    let verb = wide_z("runas");
+    // SAFETY: no pointer argument (reserved NULL); the matching CoUninitialize runs below when it succeeded.
+    let com = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    // SAFETY: a zeroed SHELLEXECUTEINFOW is a valid "no field set" value; the fields set below point into the
+    // NUL-terminated buffers above, which outlive the call.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.lpDirectory = folder.as_ptr();
+    info.nShow = SW_SHOWNORMAL;
+    // SAFETY: `info` is fully initialised and its pointers are valid for the call.
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    // SAFETY: no argument.
+    let error = unsafe { GetLastError() };
+    if com >= 0 {
+        // SAFETY: balances the successful CoInitializeEx of this thread.
+        unsafe { CoUninitialize() };
+    }
+    if ok != 0 {
+        Ok(Elevated::Started)
+    } else if error == windows_sys::Win32::Foundation::ERROR_CANCELLED {
+        Ok(Elevated::Declined)
+    } else {
+        Err(Error::win32("ShellExecuteExW", error))
+    }
+}
+
 /// The working folder of a program that [`start_program`] creates: with `cwd` `None`, the Windows folder that
 /// `windows` returns (its error stops the start); with `Some`, the folder that holds `exe` (the text of `exe` before
 /// its last separator, a drive root with its separator), which `cwd` must name: the same text but for ASCII case and
@@ -2216,6 +2287,9 @@ mod tests {
             inheritable(&channel.commands.0),
         );
         h.kill(1).unwrap();
+        // #147 (BC-2910): TerminateProcess returns before the process has left the job, whose limit is one active
+        // process: the next child in this job waits for the first to end, else under load the job refuses it.
+        assert!(h.wait(30_000).unwrap().is_some(), "the first child ended");
         assert_eq!(parent, (false, false), "the parent's channel ends");
         let (h, out, err) = spawn_with_output(
             &cmd(),

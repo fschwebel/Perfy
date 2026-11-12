@@ -1,8 +1,8 @@
-# Inventory fixture "this machine, collector": every key the collector writes after M2b.26, as measured on
-# 2026-10-04 by hw_this_machines_inventory, generalised and scrubbed like this-machine-m2b.txt (monitor, PATH
-# folders and the service SID replaced; no serial, UUID, MAC or user name; the SMBIOS serials are never read).
+# Inventory fixture "this machine, collector": the reference desktop (dummy values) with every key the collector
+# writes after M2b.26, in the layout hw_this_machines_inventory reads (monitor, PATH folders and the service SID are
+# placeholders; no serial, UUID, MAC or user name; the SMBIOS serials are never read).
 # Game Mode and BitLocker are the agent's (M4a): the collector marks them not_available.
-# The M7a.14 keys (memory.<i>.bank, memory.slot.<j>.*) were measured on 2026-10-04 by the same test.
+# The M7a.14 keys (memory.<i>.bank, memory.slot.<j>.*) are in the same layout.
 bios.date = 2025-02-14
 bios.vendor = American Megatrends International, LLC.
 bios.version = 1.A50

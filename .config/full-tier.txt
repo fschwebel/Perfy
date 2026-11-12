@@ -1,0 +1,63 @@
+# Full-tier tests (item 233, the user's choice of 2026-11-12): each took more than 20 s in the per-commit gate (the
+# gate of 2026-11-12 on 32 logical CPUs, time in seconds after the name). `cargo xtask check` leaves them out;
+# `cargo xtask check --full` runs them, at the integration of parallel work, at the end of each series and before a
+# release package is built (AGENTS.md section 2). One test per line: `<binary id> <test name>` as nextest prints it.
+# A test that grows past 20 s joins the list; one that becomes fast leaves it.
+perfy-agent::agent os_a_replacing_supervisor_takes_the_place_of_the_running_one
+perfy-analyze::advice rules_without_their_input_family_never_fire
+perfy-collect::frametiming_child a_present_target_keeps_one_child_for_a_minute
+perfy-collector::bin/perfy-collector compare_cmd::tests::the_mix_of_one_workload_units_is_comparable
+perfy-collector::bin/perfy-collector compare_cmd::tests::units_of_different_workloads_are_not_comparable_whatever_the_window_mix
+perfy-collector::bin/perfy-collector host::fault_tests::os_a_degraded_host_exits_again_once_the_oldest_exit_leaves_the_hour
+perfy-collector::bin/perfy-collector host::stop_tests::os_a_slow_subscriber_does_not_delay_the_flush_or_the_stop
+perfy-collector::bin/perfy-collector recompute::tests::the_offline_recompute_equals_the_online_records_on_fixtures_f1_to_f15
+perfy-collector::bin/perfy-collector workload_cmd::tests::a_replayed_week_gives_build_advice_ai_early_signals_and_cross_workload_items
+perfy-collector::bin/perfy-collector workload_cmd::tests::a_stress_test_in_hours_the_bound_refused_gives_no_cooling_purchase
+perfy-collector::bin/perfy-collector workload_cmd::tests::a_weakly_cooled_cpu_losing_its_clock_is_a_cooling_item_with_the_clocks
+perfy-collector::bin/perfy-collector workload_cmd::tests::an_inferred_limit_without_a_temperature_reading_names_power_or_temperature
+perfy-collector::bin/perfy-collector workload_cmd::tests::hours_refused_without_lost_clock_seconds_keep_the_cooling_verdict
+perfy-collector::bin/perfy-collector workload_cmd::tests::memory_pressure_under_a_stress_tool_is_not_a_memory_item
+perfy-collector::bin/perfy-collector workload_cmd::tests::power_limit_seconds_under_a_stress_tool_are_not_a_power_item
+perfy-collector::bin/perfy-collector workload_cmd::tests::seconds_at_a_measured_power_limit_are_not_a_cooling_deficit
+perfy-collector::bin/perfy-collector workload_cmd::tests::the_advice_of_a_heavy_gamer_under_constant_memory_pressure_is_bounded_in_time
+perfy-collector::bin/perfy-collector workload_cmd::tests::the_ai_placement_read_of_a_heavy_user_is_capped_and_bounded_in_time
+perfy-collector::bin/perfy-collector workload_cmd::tests::the_daily_memory_peak_skips_stress_tool_minutes
+perfy-collector::bin/perfy-collector workload_cmd::tests::the_ram_purchase_follows_the_stored_peaks_and_the_installed_memory
+perfy-collector::bin/perfy-collector workload_cmd::tests::the_thermal_limit_alone_or_under_a_stress_test_is_not_a_cooling_item
+perfy-store jobs::tests::a_crash_in_the_daily_job_resumes_exactly
+perfy-store jobs::tests::rollups_of_completed_days_equal_the_oracle_and_a_second_run_changes_nothing
+perfy-store label_rollup::tests::the_daily_job_stores_what_the_live_computation_gives
+perfy-store procs::tests::process_blobs_round_trip
+perfy-store query::tests::raw_queries_equal_the_m4_oracle
+perfy-store reader::tests::reads_equal_the_oracle
+perfy-store shared_open::tests::shared_reads_equal_a_rebuild_of_the_same_snapshot
+perfy-store writer::seal_tests::sealed_rows_and_the_open_block_hold_every_accepted_sample_once
+perfy::example/gallery tests::history_shows_no_raw_identifier
+perfy::example/gallery tests::now_shows_no_raw_identifier
+perfy::example/gallery tests::other_scenes_show_no_raw_identifier
+perfy::example/gallery tests::sensors_shows_no_raw_identifier
+perfy::ui_advice_badge the_page_filter_and_the_badge_count_the_same_items_on_random_results
+perfy::ui_cards absurd_values_draw_with_stacked_columns
+perfy::ui_cpu_families the_heat_strip_hover_names_the_position_by_family
+perfy::ui_faults every_page_draws_hostile_data
+perfy::ui_history_chart every_history_plot_has_the_same_left_and_right_edges_in_both_themes
+perfy::ui_history_chart the_history_legend_keeps_its_shape_as_values_change
+perfy::ui_learn absurd_facts_never_fail_the_page
+perfy::ui_learn the_page_fits_narrow_windows
+perfy::ui_off any_off_status_draws_on_every_page_at_any_width
+perfy::ui_tiles absurd_values_draw_with_even_rows
+perfy::ui_tiles absurd_values_keep_charts_and_bars_across_the_tile
+perfy::ui_tiles chart_and_bar_sizes_are_fixed_while_values_change
+perfy::ui_tiles no_text_of_a_tile_is_cut
+perfy::ui_tiles the_power_tile_keeps_the_rows_even_in_both_themes
+perfy::ui_tiles the_row_height_is_fixed_while_values_change
+perfy::ui_widths every_page_drawn_whole_fits_the_narrowest_window_dark_machine
+perfy::ui_widths every_page_drawn_whole_fits_the_narrowest_window_light_machine
+perfy::ui_widths every_page_ends_left_of_the_page_scroll_bar
+perfy::ui_widths every_page_fits_the_narrowest_window_in_the_dark_theme
+perfy::ui_widths every_page_fits_the_narrowest_window_in_the_light_theme
+perfy::ui_widths nothing_overlaps_around_the_layout_breakpoints
+perfy::ui_widths nothing_overlaps_around_the_layout_breakpoints_at_150_percent
+perfy::ui_widths now_keeps_its_columns_while_a_card_is_wider_for_a_moment
+perfy::ui_widths now_tables_take_their_wide_form_back_when_they_fit_again
+perfy::ui_widths the_opened_licence_fits_the_narrowest_window

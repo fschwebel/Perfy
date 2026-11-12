@@ -6,6 +6,7 @@ use super::cpus::{self, CpuMatch, CpuVendor, MicrocodeGroup, VCache};
 use super::date::{Date, utc_text};
 use super::facts::{CURRENT_DAYS, Fact, PlatformFacts};
 use super::inputs::{ChangeEvent, DiskProtocol, LinkKind, SocVoltageSummary, Telemetry};
+use super::lookback::{ALERT_DAYS, STABILITY_DAYS};
 use super::oem::{self, OemMatch, OemSystem, Vendor};
 use super::part::{self, Profile};
 use super::value::{self, gib_text, grouped};
@@ -486,6 +487,7 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             _ => Severity::Info,
         };
         let intel = cpu_vendor(inv) == Some(CpuVendor::Intel);
+        let laptop = intel && cpu_row(inv).is_some_and(|m| m.spec.mobile());
         item.confidence = Some(confidence_of(caveats));
         item.why = Some(facts_why(D1_COMPARED, caveats));
         item.summary = format!("Update the BIOS: {}.", found.join(", and "));
@@ -501,7 +503,12 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                 "Flash the BIOS. The flash may reset the AMD fTPM: the Windows Hello PIN may need to be set up again."
             }
             .to_owned(),
-            if intel {
+            if laptop {
+                // 221c: a laptop's BIOS has no memory profile, Re-Size BAR or fan-curve settings to restore.
+                "The flash may load BIOS defaults: check that Intel VT-x, which WSL2 and VBS/HVCI need, is still \
+                 enabled."
+                    .to_owned()
+            } else if intel {
                 "The flash loads BIOS defaults: re-enable XMP (see Memory profile), Re-Size BAR (see Resizable \
                  BAR) and Intel VT-x, which WSL2 and VBS/HVCI need, and restore the fan curves."
                     .to_owned()
@@ -980,12 +987,13 @@ pub fn d2(inv: Inv<'_>, facts: &PlatformFacts, today: Date, telemetry: &Telemetr
         // H1-08 (BC-1013): the watch is promised only while Perfy reads the System log.
         if log_read {
             format!(
-                "Perfy then watches the System log for 14 days; on any memory or crash error, roll back to \
-                 {rollback}."
+                "Perfy then watches the System log for {STABILITY_DAYS} days; on any memory or crash error, roll \
+                 back to {rollback}."
             )
         } else {
             format!(
-                "Perfy cannot read the System log yet: for the next 14 days, check Event Viewer (Windows Logs, \
+                "Perfy cannot read the System log yet: for the next {STABILITY_DAYS} days, check Event Viewer \
+                 (Windows Logs, \
                  System) for WHEA-Logger events 17, 18, 19 or 47, Kernel-Power 41 and BugCheck 1001; on any of them, \
                  roll back to {rollback}."
             )
@@ -1699,7 +1707,7 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
         );
         let per_ccd = measured.as_ref().map_or_else(
             || {
-                row.and_then(|m| u64::from(m.spec.l3_mib).checked_div(u64::from(m.spec.ccds)))
+                row.and_then(|m| u64::from(m.spec.l3_mib()).checked_div(u64::from(m.spec.ccds)))
                     .map(|mib| (mib, false))
             },
             |(_, sizes)| {
@@ -1795,7 +1803,7 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
         );
         item.notes.push(format!(
             "Perfy lists on this card a change to the power plan, the V-Cache service or driver, or Game Mode made in the last {} days.",
-            watch::ALERT_DAYS
+            ALERT_DAYS
         ));
     } else {
         item.state = State::Advised;
@@ -2231,8 +2239,9 @@ pub fn d8(inv: Inv<'_>) -> Item {
         ));
     }
     item.notes.push(
-        "Loaded third-party drivers with a CVE history (for example MsIo64 and NTIOLib) are not in the \
-         inventory yet, and the Windows Installer policies are not checked yet."
+        "Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's \
+         AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked \
+         yet."
             .to_owned(),
     );
     if !writable.is_empty() || !creatable.is_empty() {

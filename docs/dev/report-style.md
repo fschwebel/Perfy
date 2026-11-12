@@ -5,19 +5,20 @@ acceptance, overhead and cross-check results, run records and review reports. Re
 evidence and an as-of date for each claim, use SI units, rate findings on one severity scale and redact identifiers by
 default.
 
-Status: v1 design, 2026-10-03 (from the planning phase)
+Status: v1, revised 2026-11-07
 
 ## 1. Scope
 
 | Report | Location | Notes |
 |---|---|---|
-| Workload report | `perfy report` (Markdown, one section per workload) | layout (proposed) in [../design/advisor.md](../design/advisor.md#7-outputs); written by the client in the user's context; redacted by default; golden tests (M7) |
-| Advice and day-0 items D1-D9 | Advice page, `perfy report` | rules in section 5 |
+| Workload report | `perfy report` (Markdown, one section per workload) | layout in [../design/advisor.md](../design/advisor.md#7-outputs); written by the client in the user's context; redacted by default; golden tests |
+| Advice and day-0 items D# | Advice page, `perfy report` | rules in section 5 |
 | Coverage and machine checks | `perfy-collector doctor` (offline), the Sensors & coverage page | status per source; golden tests with redacted values |
 | Security gate audits | `docs/security/audits/SG#-<date>.md` | method and checklist in [../security/gate-checklists.md](../security/gate-checklists.md) |
 | Threat model refresh | [../security/threat-model.md](../security/threat-model.md) | at every gate |
-| Capabilities, cross-check | `docs/hardware/capabilities.md` (M0b.7), `docs/hardware/cross-check.md` (V7) | no serial numbers |
-| Acceptance, overhead | `docs/dev/acceptance.md` (V4), `docs/dev/overhead.md` (V5) | protocol in [testing.md](testing.md) |
+| Capabilities | `docs/hardware/capabilities.md` | no serial numbers |
+| Cross-check (V7) | `docs/hardware/cross-check.md` (not written yet) | protocol in [testing.md](testing.md) |
+| Acceptance (V4), overhead (V5) | `docs/dev/acceptance.md` (not written yet), [overhead.md](overhead.md) | protocol in [testing.md](testing.md) |
 | Run records | `docs/dev/runs/<id>.md` | command, start UTC, ETA, end criteria, stop procedure |
 | Review reports on request | Markdown file in the repository or a local folder | UI/UX, code quality, security assessment; nothing is uploaded unless the user asks |
 
@@ -66,7 +67,7 @@ The numbers in the right column show the form only; they are not results.
 - **Measurements** state the statistic (mean, p50, p95, median of 60 s windows), the tolerance or pass criterion, and
   whether they passed. No more digits than the method supports (for example 0.1 °C, 0.1 W).
 - **Thresholds** carry their provenance tag: `[MS]` documented by Microsoft, `[PAL]` from PAL, `[P]` Perfy default
-  (calibrated in M10).
+  ([../design/analytics.md](../design/analytics.md)).
 - **Units**: SI only ([conventions.md](conventions.md#71-units)): GiB and MiB for memory and VRAM; GB for storage
   capacity and MB/s for storage throughput; bit/s with SI prefixes for network rates; °C, W, J, V, A, MHz, ms, µs; a
   space between number and unit (`16 GiB`, `42 °C`, `99.6 %`).
@@ -78,9 +79,10 @@ The numbers in the right column show the form only; they are not results.
 
 ## 5. Advice text
 
-- Free fixes come first; a purchase is suggested only after the free fixes and only when the evidence minimum per
-  workload is met (GAME ≥ 3 sessions / 3 h, BUILD ≥ 10 builds or 2 h, AI ≥ 3 sessions / 1 h, VR ≥ 2 sessions / 1 h).
-  Before that, items appear as "Early signals (Low, n sessions)".
+- Free fixes come first; a purchase is suggested only after the free fixes and only when the evidence minimum of the
+  workload is met (GAME, BUILD, AI, VR and RENDER minima:
+  [../design/advisor.md](../design/advisor.md#61-evidence-minima-and-early-signals)). Before that, items appear as
+  "Early signals (Low, n sessions)".
 - Each item gives: the evidence (time share as dominant limiter, sessions, durations, peak values), the confidence
   (High, Medium or Low; inferred resources such as MEM_BW at most Medium), and the expected effect as a ceiling, not a
   promise (for example "up to 1/(1−H) × the frame rate"), with sources and as-of dates.
@@ -131,11 +133,13 @@ item IDs `SG#-NN` of [../security/gate-checklists.md](../security/gate-checklist
 
 - Reports and exports redact by default the identifier classes listed in
   [../design/advisor.md](../design/advisor.md#8-redaction-and-sanitising): Windows user name, computer name, SMBIOS
-  UUID and serial numbers, asset tags, disk serial numbers, MAC addresses and the git author e-mail; user-profile paths
-  become `%USERPROFILE%\...`. `--no-redact` turns this off, and the report header then says so.
+  UUID and serial numbers, asset tags, disk serial numbers, MAC addresses, SIDs, the git author e-mail and network
+  interface aliases; user-profile paths become `%USERPROFILE%\...`. `--no-redact` turns this off, and the report
+  header then says so.
 - Kept: hardware model names, firmware and driver versions, process image names (decision), workload labels.
 - Never present because never collected: window titles, raw input-idle times.
-- A redacted value is replaced by a placeholder that names its class (for example `<disk-serial>`).
+- A redacted value is replaced by a placeholder that names its class (for example `<user-name>`, `<computer-name>`,
+  `<mac>`, `<uuid>`, `<sid>`, `<email>`, `<interface-alias>`).
 - Repository documents never contain personal identifiers: no user names, real names, e-mail addresses, serial
   numbers, UUIDs, MAC addresses or user-profile paths. Write "the user" and `%USERPROFILE%`. Leakcheck enforces this
   on tracked files ([conventions.md](conventions.md#4-fixtures-captures-and-redaction)).

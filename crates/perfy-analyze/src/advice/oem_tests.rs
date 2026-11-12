@@ -106,6 +106,24 @@ fn the_committed_file_has_an_hp_and_a_lenovo_system() {
 }
 
 #[test]
+fn the_committed_lenovo_facts_reach_back_to_2017_models() {
+    // Item 224: ThinkPad T470 (20HD, 2017), T480 (20L5, 2018), X1 Carbon 6th Gen (20KH, 2018) and L380 Yoga
+    // (20M8, 2018) are in scope; the 2016 ThinkPad T460 (20FN) and T460s (20F9) are not.
+    let facts = parse(OEM_TSV).expect("parses");
+    let has = |k: &str| {
+        facts
+            .iter()
+            .any(|f| f.value.vendor == Vendor::Lenovo && f.value.key == k && f.value.bios.is_some())
+    };
+    let keys = ["20HD", "20L5", "20KH", "20M8", "20FN", "20F9"];
+    assert_eq!(
+        keys.map(has),
+        [true, true, true, true, false, false],
+        "presence of {keys:?}"
+    );
+}
+
+#[test]
 fn builtin_facts_carry_the_committed_oem_systems() {
     let n = parse(OEM_TSV).expect("parses").len();
     assert_eq!(super::super::PlatformFacts::builtin().oem.len(), n);

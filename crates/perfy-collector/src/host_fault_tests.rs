@@ -362,6 +362,432 @@ fn os_too_many_hung_providers_end_the_host_with_an_error() {
     );
 }
 
+/// A writer-thread spawn that fails (a thread spawn cannot be made to fail for real).
+fn no_writer_thread(
+    _: Writer,
+    _: Arc<dyn perfy_model::time::Clock>,
+    _: store_thread::Cadence,
+    _: store_thread::Retention,
+) -> std::io::Result<perfy_store::writer_thread::WriterHandle> {
+    Err(std::io::Error::other("no thread (test)"))
+}
+
+/// Regression (BC-2917): a writer thread that cannot start ends the start with its error, and the pipe that was
+/// already serving is stopped first: when the host returns, no thread of its start is left running (the pipe's,
+/// the query pool's, the Advice worker's).
+#[test]
+fn os_a_writer_thread_that_cannot_start_leaves_no_thread_of_the_start_running() {
+    let dir = TestDir::new("host-no-writer");
+    let mut args = args(&dir, &test_name());
+    args.source = crate::cli::Source::None;
+    let layout = Layout {
+        store_spawn: no_writer_thread,
+        ..Layout::console()
+    };
+    let (_send, commands) = mpsc::channel::<HostCommand>();
+    let mut out = Lines::default();
+    let before = perfy_win::selfproc::thread_count().unwrap();
+    let result = run_with(
+        &layout,
+        &args,
+        Vec::new(),
+        &|| false,
+        &commands,
+        &mut out,
+        &crate::logging::null(),
+    );
+    let after = perfy_win::selfproc::thread_count().unwrap();
+    assert_eq!(
+        (result, after),
+        (
+            Err("cannot start the writer thread: no thread (test)".to_owned()),
+            before
+        )
+    );
+}
+
+/// The history the host gave the writer thread, captured by [`capturing_spawn`] (nextest runs each test in its own
+/// process).
+static GIVEN: Mutex<Option<store_thread::Retention>> = Mutex::new(None);
+
+/// A writer-thread spawn that keeps the history it is given and fails, ending the start there.
+fn capturing_spawn(
+    _: Writer,
+    _: Arc<dyn perfy_model::time::Clock>,
+    _: store_thread::Cadence,
+    retention: store_thread::Retention,
+) -> std::io::Result<perfy_store::writer_thread::WriterHandle> {
+    *GIVEN.lock().unwrap() = Some(retention);
+    Err(std::io::Error::other("captured (test)"))
+}
+
+/// Plan review 2026-11-09 §3.1 (Medium): a host started within the grace of a shortening gives the writer thread
+/// the stored history size and the grace from the settings file, so the restart deletes nothing before the grace
+/// ends.
+#[test]
+fn os_a_restart_within_a_grace_gives_the_store_the_grace_from_the_settings_file() {
+    use crate::settings_file::{LastChange, PendingGrace, Settings, policy_for};
+    use perfy_model::retention::Choice;
+    let dir = TestDir::new("host-grace-restart");
+    let mut args = args(&dir, &test_name());
+    args.source = crate::cli::Source::None;
+    std::fs::create_dir_all(&args.data_dir).expect("data dir");
+    let now = format::utc_now();
+    let not_before = Timestamp::from_micros(now.micros() + 6 * 3_600_000_000);
+    let stored = Settings {
+        retention: Choice::OneWeek,
+        grace: Some(PendingGrace {
+            kept: Choice::KeepSummaries,
+            not_before,
+        }),
+        last_change: Some(LastChange {
+            at: now,
+            sid: "S-1-5-21-1-2-3-1001".to_owned(),
+        }),
+        ..Settings::default()
+    };
+    crate::settings_file::write(&args.data_dir, &stored, now).expect("settings");
+    let layout = Layout {
+        store_spawn: capturing_spawn,
+        ..Layout::console()
+    };
+    let (_send, commands) = mpsc::channel::<HostCommand>();
+    let result = run_with(
+        &layout,
+        &args,
+        Vec::new(),
+        &|| false,
+        &commands,
+        &mut Lines::default(),
+        &crate::logging::null(),
+    );
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(
+        *GIVEN.lock().unwrap(),
+        Some(store_thread::Retention {
+            jobs: policy_for(Choice::OneWeek),
+            grace: Some(perfy_store::retention::Grace {
+                kept: policy_for(Choice::KeepSummaries),
+                not_before,
+            }),
+        })
+    );
+}
+
+/// The distinct UTC days of raw ticks and of minute rollups.
+type Days = (usize, usize);
+
+/// The raw and minute days the store held before and after the daily run [`daily_run_spawn`] made.
+static TIERS: Mutex<Option<(Days, Days)>> = Mutex::new(None);
+
+/// The distinct UTC days of raw ticks and of minute rollups.
+fn raw_and_minute_days(writer: &Writer) -> (usize, usize) {
+    let count = |sql: &str| -> usize {
+        writer
+            .connection()
+            .query_row(sql, [], |r| r.get::<_, i64>(0))
+            .map(|n| usize::try_from(n).unwrap())
+            .unwrap()
+    };
+    (
+        count("SELECT count(DISTINCT block_start / 86400000000) FROM raw_ticks"),
+        count("SELECT count(DISTINCT day) FROM rollup WHERE level = 60"),
+    )
+}
+
+/// A writer-thread spawn that runs the daily job with the policy the host gives it (what the writer thread would
+/// apply at its first maintenance), keeps the raw and minute days before and after, and fails, ending the start.
+fn daily_run_spawn(
+    mut writer: Writer,
+    _: Arc<dyn perfy_model::time::Clock>,
+    _: store_thread::Cadence,
+    retention: store_thread::Retention,
+) -> std::io::Result<perfy_store::writer_thread::WriterHandle> {
+    let now = format::utc_now();
+    let before = raw_and_minute_days(&writer);
+    let policy =
+        perfy_store::retention::policy_in_force(&retention.jobs, retention.grace.as_ref(), now);
+    writer.run_daily(now, &policy).expect("daily job");
+    *TIERS.lock().unwrap() = Some((before, raw_and_minute_days(&writer)));
+    Err(std::io::Error::other("captured (test)"))
+}
+
+/// A store in `data_dir` with raw samples on four days 400, 200, 60 and 10 days ago, rolled up into minute
+/// rollups and kept whole (Keep everything), and the history change to the choice `stored` recorded.
+fn store_with_old_days(data_dir: &std::path::Path, stored: perfy_model::retention::Choice) {
+    use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
+    use perfy_model::identity::EntityKey;
+    std::fs::create_dir_all(data_dir).expect("data dir");
+    let conn = perfy_store::db::open(
+        &data_dir.join(datadir::DB_FILE),
+        perfy_store::db::Access::ReadWrite,
+    )
+    .expect("open");
+    let mut w = Writer::new(conn, perfy_store::writer::StagePolicy::default());
+    let now = format::utc_now().micros();
+    let today = now - now.rem_euclid(86_400_000_000);
+    let first = today - 400 * 86_400_000_000;
+    let group = GroupId(1);
+    w.register_group(group, "fast", 1_000_000).expect("group");
+    let desc =
+        perfy_model::metrics::desc("cpu.tctl", EntityKey::cpu_package(0), "rmsdk").expect("series");
+    let series = w
+        .register_series(&desc, group, Timestamp::from_micros(first))
+        .expect("series");
+    for days_ago in [400, 200, 60, 10] {
+        let noon = today - days_ago * 86_400_000_000 + 12 * 3_600_000_000;
+        for s in 0..120 {
+            w.accept(&GroupFrame {
+                group,
+                tick: Timestamp::from_micros(noon + s * 1_000_000),
+                samples: vec![(
+                    series,
+                    Sample {
+                        value: Some(50.0),
+                        flags: SampleFlags::NONE,
+                    },
+                )],
+            })
+            .expect("accept");
+        }
+        w.stage().expect("stage");
+    }
+    w.record(perfy_store::event::Event::RetentionChange {
+        ts: Timestamp::from_micros(today - 100 * 86_400_000_000),
+        old: perfy_model::retention::Choice::KeepSummaries.code(),
+        new: stored.code(),
+        sid: "S-1-5-21-1-2-3-1001".to_owned(),
+    });
+    let everything =
+        crate::settings_file::policy_for(perfy_model::retention::Choice::KeepEverything);
+    w.run_daily(Timestamp::from_micros(now), &everything)
+        .expect("daily job");
+    assert_eq!(raw_and_minute_days(&w), (4, 4), "the fixture's days");
+}
+
+/// The raw and minute days before and after the first daily run of a host started over [`store_with_old_days`]
+/// (the choice `stored` recorded) with the settings file `file` (`None`: no file), the file held open without
+/// sharing while the host reads it when `locked`.
+fn tiers_after_start(
+    label: &str,
+    stored: perfy_model::retention::Choice,
+    file: Option<&str>,
+    locked: bool,
+) -> (Days, Days) {
+    let dir = TestDir::new(label);
+    let mut args = args(&dir, &test_name());
+    args.source = crate::cli::Source::None;
+    store_with_old_days(&args.data_dir, stored);
+    let path = crate::settings_file::path(&args.data_dir);
+    if let Some(text) = file {
+        std::fs::write(&path, text).expect("settings");
+    }
+    let _held = locked.then(|| {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .expect("hold the settings file")
+    });
+    first_daily_run(&args)
+}
+
+/// The raw and minute days before and after the first daily run of a host started with `args`.
+fn first_daily_run(args: &ConsoleArgs) -> (Days, Days) {
+    let layout = Layout {
+        store_spawn: daily_run_spawn,
+        ..Layout::console()
+    };
+    let (_send, commands) = mpsc::channel::<HostCommand>();
+    let result = run_with(
+        &layout,
+        args,
+        Vec::new(),
+        &|| false,
+        &commands,
+        &mut Lines::default(),
+        &crate::logging::null(),
+    );
+    assert!(result.is_err(), "{result:?}");
+    TIERS.lock().unwrap().take().expect("the daily run")
+}
+
+/// Runs the console host with `args` and its real writer thread through one pass of its loop, then stops it (the
+/// writer commits what it holds).
+fn run_once(args: &ConsoleArgs) {
+    let (_send, commands) = mpsc::channel::<HostCommand>();
+    run_with(
+        &Layout::console(),
+        args,
+        Vec::new(),
+        &|| true,
+        &commands,
+        &mut Lines::default(),
+        &crate::logging::null(),
+    )
+    .expect("host");
+}
+
+/// The new choices of the history changes stored in `data_dir`, in the order they were stored.
+fn stored_choices(data_dir: &std::path::Path) -> Vec<u8> {
+    let conn = perfy_store::db::open(
+        &data_dir.join(datadir::DB_FILE),
+        perfy_store::db::Access::ReadWrite,
+    )
+    .expect("open");
+    perfy_store::event::load(&conn)
+        .expect("events")
+        .into_iter()
+        .filter_map(|e| match e {
+            Ok(perfy_store::event::Event::RetentionChange { new, .. }) => Some(new),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 208 (L-1): the store lost the change to Keep everything that the valid settings file holds (queued, not
+/// committed before a crash), so it records Keep summaries. The next start records the file's choice once (a
+/// second start records nothing more), and a later corrupt file then deletes no raw or minute day. Before the fix,
+/// the corrupt file gave the defaults and the daily run deleted the raw days older than 30 days.
+#[test]
+fn os_a_lost_keep_everything_change_is_recorded_at_start_and_a_later_rejection_deletes_nothing() {
+    use perfy_model::retention::Choice;
+    let dir = TestDir::new("host-retention-lost");
+    let mut args = args(&dir, &test_name());
+    args.source = crate::cli::Source::None;
+    store_with_old_days(&args.data_dir, Choice::KeepSummaries);
+    let path = crate::settings_file::path(&args.data_dir);
+    std::fs::write(&path, keep_everything_file()).expect("settings");
+    run_once(&args);
+    let after_first = stored_choices(&args.data_dir);
+    run_once(&args);
+    let after_second = stored_choices(&args.data_dir);
+    std::fs::write(&path, "garbage").expect("corrupt settings");
+    let tiers = first_daily_run(&args);
+    assert_eq!(
+        (after_first, after_second, tiers),
+        (vec![6, 7], vec![6, 7], ((4, 4), (4, 4)))
+    );
+}
+
+/// A valid Keep everything settings file written now.
+fn keep_everything_file() -> String {
+    let s = crate::settings_file::Settings {
+        retention: perfy_model::retention::Choice::KeepEverything,
+        ..crate::settings_file::Settings::default()
+    };
+    crate::settings_file::to_toml(&s, format::utc_now()).expect("text")
+}
+
+/// 206b (M1): a Keep everything settings file that is corrupt, or that cannot be read at start (another process
+/// holds it without sharing: an antivirus, a backup), gives RS-4's defaults, but the first daily run deletes no raw
+/// or minute day: the store keeps what the history change it recorded (Keep everything) keeps.
+#[test]
+fn os_a_rejected_or_unreadable_keep_everything_file_deletes_nothing() {
+    use perfy_model::retention::Choice;
+    let unreadable = tiers_after_start(
+        "host-rejected-everything-locked",
+        Choice::KeepEverything,
+        Some(&keep_everything_file()),
+        true,
+    );
+    let corrupt = tiers_after_start(
+        "host-rejected-everything-corrupt",
+        Choice::KeepEverything,
+        Some("settings_version = 1\nretention = 7\nrecording = maybe\n"),
+        false,
+    );
+    assert_eq!(unreadable, ((4, 4), (4, 4)), "unreadable");
+    assert_eq!(corrupt, ((4, 4), (4, 4)), "corrupt");
+}
+
+/// 206b: with Keep summaries recorded in the store, a corrupt file, and a valid Keep summaries file, run as before
+/// 206b: the raw days older than 30 days go and the minute days of the last year stay. A valid Keep everything
+/// file keeps everything.
+#[test]
+fn os_a_stored_keep_summaries_choice_behaves_as_before_after_a_rejected_file() {
+    use perfy_model::retention::Choice;
+    let summaries = crate::settings_file::to_toml(
+        &crate::settings_file::Settings::default(),
+        format::utc_now(),
+    )
+    .expect("text");
+    assert_eq!(
+        [
+            tiers_after_start(
+                "host-rejected-summaries",
+                Choice::KeepSummaries,
+                Some("garbage"),
+                false
+            ),
+            tiers_after_start(
+                "host-valid-summaries",
+                Choice::KeepSummaries,
+                Some(&summaries),
+                false
+            ),
+            tiers_after_start(
+                "host-valid-everything",
+                Choice::KeepEverything,
+                Some(&keep_everything_file()),
+                false
+            ),
+        ],
+        [((4, 4), (1, 3)), ((4, 4), (1, 3)), ((4, 4), (4, 4))]
+    );
+}
+
+/// The broker switch as the host's loop first sees it, with `prepare` run on the data directory first.
+fn switch_once_running(label: &str, prepare: impl FnOnce(&std::path::Path)) -> bool {
+    let dir = TestDir::new(label);
+    let mut args = args(&dir, &test_name());
+    args.source = crate::cli::Source::None;
+    std::fs::create_dir_all(&args.data_dir).expect("data dir");
+    prepare(&args.data_dir);
+    let layout = Layout::console();
+    let switch = layout.recording.clone();
+    let seen = Mutex::new(None);
+    let (_send, commands) = mpsc::channel::<HostCommand>();
+    run_with(
+        &layout,
+        &args,
+        Vec::new(),
+        &|| {
+            seen.lock().unwrap().get_or_insert(switch.stopped());
+            true
+        },
+        &commands,
+        &mut Lines::default(),
+        &crate::logging::null(),
+    )
+    .expect("host");
+    seen.into_inner().unwrap().expect("the loop ran")
+}
+
+/// S6-L1: the broker switch starts not yet known (no connection) and the host opens it once it has read a settings
+/// file that records, or keeps it closed for one that is stopped.
+#[test]
+fn os_the_host_opens_the_broker_switch_only_after_reading_the_settings() {
+    let stopped = |dir: &std::path::Path| {
+        let s = crate::settings_file::Settings {
+            recording: crate::settings_file::Recording::Stopped {
+                since: format::utc_now(),
+            },
+            ..crate::settings_file::Settings::default()
+        };
+        crate::settings_file::write(dir, &s, format::utc_now()).expect("settings");
+    };
+    assert_eq!(
+        (
+            Layout::console().recording.stopped(),
+            switch_once_running("host-switch-on", |_| {}),
+            switch_once_running("host-switch-stopped", stopped)
+        ),
+        (true, false, true)
+    );
+}
+
 /// R28-F02: after three exits for the same cause within an hour, the host stays up degraded instead of exiting
 /// again (no restart every minute for a cause that comes back): the pipe answers and its status names the failed
 /// part.

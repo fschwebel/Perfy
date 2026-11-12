@@ -1,4 +1,4 @@
-== Ryzen 9 9950X3D with a Radeon RX 9070 (this machine)
+== Ryzen 9 9950X3D with a Radeon RX 9070 (reference desktop)
 - 0.1 What Perfy measures, how often, and what it estimates
 - 0.2 One part sets the pace: the "Limited by" line
 - 0.3 Frame time, frame rate, 1 % lows and stutter
@@ -252,7 +252,7 @@ Drives differ in how they store data, a spinning disk or flash, and in the link 
   - A solid-state drive (SSD) stores data in flash memory with no moving parts, so a scattered read takes a fraction of a millisecond.
   - A SATA SSD uses the same link as a hard disk. That link tops out at about 550 MB/s and takes one queue of 32 commands.
   - An NVMe SSD sits on PCI Express lanes, usually four, with many command queues. Current drives read several GB/s: up to about 7 GB/s on PCI Express 4.0 and about 14 GB/s on 5.0.
-Your drives: WD_BLACK SN850X 4000GB (NVMe SSD), WDC WD60EZAZ-00SF3B0 (hard disk).
+Your drives: WD_BLACK SN850X 4000GB (NVMe SSD), WDC WD80EAAZ-00BXBB0 (hard disk).
 [More detail]
 ## How Perfy knows the type
 Perfy reads each drive's class from Windows: NVMe from the bus it is on, and SSD or hard disk from whether Windows reports a seek penalty.
@@ -2168,6 +2168,8 @@ Your processor does not run at one fixed clock. It raises its clock while it has
   - PL2: the short-term power limit, called maximum turbo power.
   - Tau: the time window of the power average that PL1 limits. The processor may draw up to PL2 until that average reaches PL1.
   - TjMax: the temperature at which the processor slows itself so as not to exceed it.
+In Perfy's processor table, the base power of the 13th Gen Intel Core i7-1360P is 28 W and its maximum turbo power is 64 W.
+Its TjMax in the same table is 100 degrees Celsius.
 [More detail]
 ## How Perfy sees a limit
 The clock with every core busy is lower than the highest boost clock, which only one or two busy cores reach: the same power and current are shared by all the cores.

@@ -502,6 +502,48 @@ impl WlanClient for wlan::Client {
     }
 }
 
+/// `ERROR_SERVICE_NOT_ACTIVE`: `WlanOpenHandle` while the WLAN AutoConfig service is not running.
+const WLAN_SERVICE_NOT_ACTIVE: u32 = 1062;
+
+/// Opens the OS WLAN client (a seam for tests).
+pub type WlanOpener = Box<dyn FnMut() -> Result<Box<dyn WlanClient>, perfy_win::Error> + Send>;
+
+/// A WLAN client opened on first use (item 221): at boot the collector can start before the WLAN AutoConfig
+/// service, and `WlanOpenHandle` then fails with `ERROR_SERVICE_NOT_ACTIVE` (seen on a laptop, 2026-11-11: the
+/// source stayed Unavailable for the whole run). Each call while closed tries to open it again; the watch calls
+/// every [`WATCH_TICKS`] ticks, so the provider recovers once the service runs.
+struct DeferredWlan {
+    open: WlanOpener,
+    client: Option<Box<dyn WlanClient>>,
+}
+
+impl DeferredWlan {
+    fn client(&mut self) -> Result<&mut Box<dyn WlanClient>, perfy_win::Error> {
+        if self.client.is_none() {
+            self.client = Some((self.open)()?);
+        }
+        self.client.as_mut().ok_or(perfy_win::Error::Os {
+            api: "WlanOpenHandle",
+            kind: perfy_win::CodeKind::Win32,
+            code: WLAN_SERVICE_NOT_ACTIVE,
+        })
+    }
+}
+
+impl WlanClient for DeferredWlan {
+    fn interfaces(&mut self) -> Result<Vec<wlan::WlanInterface>, perfy_win::Error> {
+        self.client()?.interfaces()
+    }
+
+    fn interface_state(&mut self, guid: &wlan::Guid) -> Result<i32, perfy_win::Error> {
+        self.client()?.interface_state(guid)
+    }
+
+    fn rssi(&mut self, guid: &wlan::Guid) -> Result<i32, perfy_win::Error> {
+        self.client()?.rssi(guid)
+    }
+}
+
 /// The connected WLAN interfaces of `all`, in list order.
 fn connected(all: &[wlan::WlanInterface]) -> Vec<(EntityKey, wlan::Guid)> {
     all.iter()
@@ -539,16 +581,37 @@ pub struct Wifi {
     ifaces: Vec<(EntityKey, wlan::Guid)>,
     since_watch: u32,
     changed: bool,
+    /// The WLAN AutoConfig service was not running at the last open (item 221): the ticks say so.
+    waiting_service: bool,
 }
 
 impl Wifi {
     pub fn new() -> Result<Wifi, ProviderError> {
-        // Without the WLAN AutoConfig service (desktop PCs without Wi-Fi) the client cannot open.
-        let client = wlan::Client::open().map_err(|e| ProviderError::Unavailable {
-            reason: ReasonCode::NotPresent,
-            detail: format!("WLAN client: {e}"),
-        })?;
-        Wifi::with_client(Box::new(client))
+        Wifi::with_opener(Box::new(|| {
+            wlan::Client::open().map(|c| Box::new(c) as Box<dyn WlanClient>)
+        }))
+    }
+
+    /// The provider on the client `open` gives. While the WLAN AutoConfig service is not running
+    /// (`ERROR_SERVICE_NOT_ACTIVE`: at boot, or a PC without Wi-Fi where it never starts), the source is absent and
+    /// the open is tried again at each watch; any other open failure makes it Unavailable.
+    pub fn with_opener(mut open: WlanOpener) -> Result<Wifi, ProviderError> {
+        match open() {
+            Ok(client) => Wifi::with_client(client),
+            Err(e) if e.code() == Some((perfy_win::CodeKind::Win32, WLAN_SERVICE_NOT_ACTIVE)) => {
+                Ok(Wifi {
+                    client: Box::new(DeferredWlan { open, client: None }),
+                    ifaces: Vec::new(),
+                    since_watch: 0,
+                    changed: false,
+                    waiting_service: true,
+                })
+            }
+            Err(e) => Err(ProviderError::Unavailable {
+                reason: ReasonCode::NotPresent,
+                detail: format!("WLAN client: {e}"),
+            }),
+        }
     }
 
     /// The provider on `client`; Unavailable without any WLAN interface.
@@ -571,6 +634,7 @@ impl Wifi {
             client,
             since_watch: 0,
             changed: false,
+            waiting_service: false,
         })
     }
 
@@ -584,6 +648,7 @@ impl Wifi {
         let Ok(all) = self.client.interfaces() else {
             return;
         };
+        self.waiting_service = false;
         if reconcile_wlan(&mut self.ifaces, &all) {
             self.changed = true;
         }
@@ -592,9 +657,14 @@ impl Wifi {
     /// Writes one tick of the described interfaces; with none, the source is absent (NotPresent).
     fn write_tick(&mut self, out: &mut FrameWriter) -> Result<(), ProviderError> {
         if self.ifaces.is_empty() {
+            let detail = if self.waiting_service {
+                "the WLAN AutoConfig service is not running; checked again every 5 s"
+            } else {
+                "no connected WLAN interface"
+            };
             return Err(ProviderError::Absent {
                 reason: ReasonCode::NotPresent,
-                detail: "no connected WLAN interface".to_owned(),
+                detail: detail.to_owned(),
             });
         }
         for (n, (_, guid)) in self.ifaces.iter().enumerate() {
@@ -1166,6 +1236,51 @@ mod tests {
             "the reconnected interface never wrote its RSSI"
         );
         assert_eq!(lane.series, 1);
+    }
+
+    /// Item 221: the collector started before the WLAN AutoConfig service (the open fails with
+    /// `ERROR_SERVICE_NOT_ACTIVE`); the source is absent, says why, and describes the connected interface once the
+    /// service runs. Any other open failure is Unavailable.
+    #[test]
+    fn a_wlan_service_that_starts_later_is_picked_up() {
+        let os = ScriptedWlan::default();
+        *os.0.lock().unwrap() = vec![(1, WLAN_CONNECTED)];
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (o, r) = (os.clone(), running.clone());
+        let mut p = Wifi::with_opener(Box::new(move || {
+            if r.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(Box::new(o.clone()) as Box<dyn WlanClient>)
+            } else {
+                Err(perfy_win::Error::Os {
+                    api: "WlanOpenHandle",
+                    kind: perfy_win::CodeKind::Win32,
+                    code: 1062,
+                })
+            }
+        }))
+        .unwrap();
+        let mut lane = Lane::new(&p);
+        assert_eq!(lane.series, 0);
+        let (r, _) = lane.tick(&mut p);
+        match &r {
+            Err(ProviderError::Absent { detail, .. }) => {
+                assert!(detail.contains("WLAN AutoConfig service"), "{detail}")
+            }
+            other => panic!("{other:?}"),
+        }
+        running.store(true, std::sync::atomic::Ordering::SeqCst);
+        let n = lane.ticks_to_first_rate(&mut p, u64::from(WATCH_TICKS) + 2);
+        assert!(n.is_some(), "the interface was never described");
+        assert_eq!(lane.series, 1);
+
+        let refused = Wifi::with_opener(Box::new(|| {
+            Err(perfy_win::Error::Os {
+                api: "WlanOpenHandle",
+                kind: perfy_win::CodeKind::Win32,
+                code: 5,
+            })
+        }));
+        assert!(matches!(refused, Err(ProviderError::Unavailable { .. })));
     }
 
     // --- os and hw tests -------------------------------------------------------------------------------

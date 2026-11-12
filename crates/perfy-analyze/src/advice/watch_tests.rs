@@ -300,7 +300,7 @@ fn a_watch_alert_says_when_the_configuration_changed_since() {
 
 // --- #85 INVENTORY-BY-IDENTITY: devices paired by identity, not by index (BC-04, LE-03) ---
 
-/// The inventory history of 2026-10-16 (live audit LE-03): BIOS changed 5 days ago with both GPUs listed; 2 days
+/// The inventory history of live audit LE-03: BIOS changed 5 days ago with both GPUs listed; 2 days
 /// ago the integrated GPU (1002:13C0, `gpu.0`) was turned off, so the discrete GPU (1002:7550) moved from `gpu.1`
 /// to `gpu.0`; `bar` is its Resizable BAR state now.
 fn igpu_turned_off(bar: &str) -> (Snapshot, Vec<ChangeEvent>) {
@@ -741,7 +741,7 @@ fn post_bios_pairs_modules_whose_slot_labels_the_flash_rewrote() {
 }
 
 /// N4-AFX-01 (review probe B): the flash of P1b also changed the manufacturer string, which the firmware decodes
-/// from the module's JEDEC id, from the placeholder "Unknown" (the reference machine's) to "Corsair". A placeholder
+/// from the module's JEDEC id, from the placeholder "Unknown" (the reference machine's) to "G.Skill". A placeholder
 /// names no maker, so it keeps no two modules apart: the modules pair by their part number and the reset is found.
 /// Before the fix, the manufacturer kept them apart: "The memory modules in DIMM 1 (BANK 0) and in DIMM 2 (BANK 1)
 /// were listed before the BIOS change and are not listed now; they were not compared."
@@ -753,10 +753,10 @@ fn post_bios_pairs_relabelled_modules_whose_manufacturer_string_the_flash_change
             5,
             &format!("memory.{i}.manufacturer"),
             Some("Unknown"),
-            Some("Corsair"),
+            Some("G.Skill"),
         ));
     }
-    let now = kit_made_by("4800 MT/s", "Corsair");
+    let now = kit_made_by("4800 MT/s", "G.Skill");
     let item = post_bios(Some(&now), &changes).expect("a BIOS change");
     assert_profile_reset_found(&item);
 }
@@ -1128,8 +1128,10 @@ fn module_without_a_slot(then: (&str, &str), now: (&str, &str)) -> (Snapshot, Ve
 /// 6000 MT/s: the flash reset the memory profile; re-enable EXPO." The same module at its index is still compared.
 #[test]
 fn post_bios_does_not_compare_another_module_at_the_index_of_a_module_without_a_slot() {
-    let (now, changes) =
-        module_without_a_slot(("F5-6000J3040G32GX2-FX5", "32 GiB"), ("KF560C36-16", "16 GiB"));
+    let (now, changes) = module_without_a_slot(
+        ("F5-6000J3040G32GX2-FX5", "32 GiB"),
+        ("KF560C36-16", "16 GiB"),
+    );
     let item = post_bios(Some(&now), &changes).expect("a BIOS change");
     assert_eq!(
         (item.state, item.actions.as_slice()),
@@ -1155,8 +1157,10 @@ fn post_bios_does_not_compare_another_module_at_the_index_of_a_module_without_a_
 /// at its index in probe C is a memory change that starts the watch (a veto in the pairing itself would stop it).
 #[test]
 fn a_module_replaced_at_the_index_of_a_module_without_a_slot_starts_the_watch() {
-    let (now, changes) =
-        module_without_a_slot(("F5-6000J3040G32GX2-FX5", "32 GiB"), ("KF560C36-16", "16 GiB"));
+    let (now, changes) = module_without_a_slot(
+        ("F5-6000J3040G32GX2-FX5", "32 GiB"),
+        ("KF560C36-16", "16 GiB"),
+    );
     let item =
         stability_watch(Some(&now), &changes, Some(&[]), Timestamp::from_secs(NOW)).expect("watch");
     assert_eq!(

@@ -125,8 +125,8 @@ const HARDWARE_FIELDS: [&str; 6] = [
 const KIT_FIELDS: [&str; 3] = ["manufacturer", "size", "type"];
 
 /// The texts that SMBIOS firmware writes in a module's part number or manufacturer string when it has no value
-/// (N4-AFX-01, N4-AFX-02, BC-08): "Unknown" (the manufacturer that the reference machine's firmware reports for its
-/// Corsair kit, whose maker only the JEDEC id names), "Undefined" and "NOT AVAILABLE". Compared without case and
+/// (N4-AFX-01, N4-AFX-02, BC-08): "Unknown" (the manufacturer that a firmware can report for a kit whose maker only
+/// the JEDEC id names), "Undefined" and "NOT AVAILABLE". Compared without case and
 /// padding ([`placeholder`]). No list holds every firmware's texts: a placeholder not listed here is read as a value,
 /// and another manufacturer, size or type still keeps two kits that share it apart ([`differ_in_hardware`]).
 const PLACEHOLDERS: [&str; 3] = ["Unknown", "Undefined", "NOT AVAILABLE"];

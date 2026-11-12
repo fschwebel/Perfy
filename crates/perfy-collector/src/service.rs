@@ -327,10 +327,11 @@ fn production(
     let log = logging::service(&paths.data());
     logging::install_panic_hook(Arc::clone(&log));
     // First, so that a refused start reaches the event log (when the installer registered the source).
+    // #145: the source names .NET's message file in the Windows folder (TM-39); not used when it cannot be named.
     logging::attach_event_log(
         &log,
         SERVICE_NAME,
-        &format!(r"{}\{}", startcheck::INSTALL_DIR, startcheck::IMAGE_NAME),
+        &perfy_win::eventlog::expected_message_file().unwrap_or_default(),
     );
     let checks = || {
         if let Some(why) = unmitigated {
@@ -368,27 +369,13 @@ fn production(
         layout.agents = Some(Arc::clone(&agents));
         let mut skipped = Vec::new();
         let mut providers = runtime::providers(&Source::Native, &mut skipped);
-        providers.push(Box::new(crate::agent_source::SessionProvider::new(
-            Arc::clone(&agents),
-        )));
-        providers.push(Box::new(crate::agent_cooler::CoolerProvider::new(
-            Arc::clone(&agents),
-        )));
-        providers.push(Box::new(crate::agent_gpu::GpuProvider::new(
-            Arc::clone(&agents),
-            crate::agent_gpu::SOURCE,
-            Some(crate::agent_gpu::d3dkmt_reference()),
-        )));
-        providers.push(Box::new(crate::agent_gpu::GpuProvider::new(
-            agents,
-            crate::agent_gpu::SOURCE_ADL,
-            None,
-        )));
+        // The same list as the console host's (BC-2926: this one lacked `nvml`).
+        providers.extend(crate::agent_hub::providers(&agents));
         // The broker's Ryzen Master and PawnIO values, when the Broker feature installed the broker service (M4b,
         // M9.7).
         // SIDE-01: without the broker service the two sources get no status entry, as before: BrokerNotRunning is
         // a failure in the window's Sources table, and the Broker feature is optional (a decision for the user).
-        match crate::broker_client::service_providers() {
+        match crate::broker_client::service_providers(&layout.recording, &mut skipped) {
             Ok(p) => providers.extend(p),
             Err(e) => skipped.push(format!("providers rmsdk and pawnio not started: {e}")),
         }

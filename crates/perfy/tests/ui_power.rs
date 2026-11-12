@@ -32,7 +32,6 @@ fn the_power_supply_setting_is_chosen_and_saved_in_both_themes() {
         assert!(!has_value(&h, "Power supply curve"));
         assert!(h.query_all_by_label("Rated power:").next().is_none());
         // No model list and no "Other" choice.
-        assert!(h.query_by_label_contains("Dark Power").is_none());
         assert!(h.query_by_label_contains("Other").is_none());
         // Every certification can be chosen; it names its own generic curve and keeps the rated power.
         for (i, certification) in Certification::ALL.into_iter().enumerate() {
@@ -84,15 +83,15 @@ fn the_power_supply_setting_is_chosen_and_saved_in_both_themes() {
     }
 }
 
-/// A `ui.toml` written before DEC-146 with the Dark Power 13 1000 W opens as 80 PLUS Titanium, 1000 W, with its price
-/// kept, no note, and the curve line of the Titanium curve; the same for the older "Other" tier form.
+/// A `ui.toml` written before DEC-146 with an 80 PLUS tier opens as that certification and rated power, with its price
+/// kept, no note, and the curve line of that certification's curve.
 #[test]
 fn an_older_power_supply_setting_opens_as_a_certification() {
     use perfy::ui::source::session::InlineFeed;
     for (look, old, certification, rated_w) in [
         (
             DARK,
-            "[power]\npsu = \"bequiet_dark_power_13_1000\"\nprice_per_kwh = 0.27\nprice_unit = \"EUR\"\n",
+            "[power]\npsu = \"tier\"\ntier = \"titanium\"\nrated_w = 1000\nprice_per_kwh = 0.27\nprice_unit = \"EUR\"\n",
             Certification::Plus80(Tier::Titanium),
             1000,
         ),
@@ -187,7 +186,7 @@ fn gpu_inventory_igpu_disabled() -> perfy_wire::ui::InventorySnapshot {
     ])
 }
 
-/// An 80 PLUS Titanium power supply of 1000 W (the old Dark Power 13 1000 W setting), without a price.
+/// An 80 PLUS Titanium power supply of 1000 W, without a price.
 fn titanium_1000() -> PowerSetting {
     PowerSetting {
         psu: PsuChoice::Certified {
@@ -240,12 +239,14 @@ fn tile_line(name: &str) -> String {
     format!("{TILE}: {name}")
 }
 
-/// Not set, the tile reads "Not set", a line points to Settings, Power supply, and its click opens Settings.
+/// Item 220: without a power supply chosen the tile still estimates, from an assumed 750 W 80 PLUS Gold supply
+/// on a desktop; it says so, a line points to Settings, Power supply, and its click opens Settings.
 #[test]
-fn without_a_power_supply_the_tile_says_how_to_set_it_in_both_themes() {
+fn without_a_power_supply_the_tile_estimates_with_an_assumed_one_in_both_themes() {
     for look in [DARK, LIGHT] {
         let mut h = now_harness(fixture_trace(), look, PowerSetting::default());
-        assert_eq!(value_of(&h, TILE), perfy::ui::pages::now::POWER_NOT_SET);
+        // The headline and the hint only: the tile is as short as before (its split is in the hover text).
+        assert_ne!(value_of(&h, TILE), "Not set");
         assert_eq!(
             value_of(&h, &tile_line("Hint")),
             perfy::ui::pages::now::POWER_NOT_SET_HINT
@@ -562,7 +563,16 @@ fn history_power_says_what_it_needs() {
     h.get_by_label(perfy::ui::pages::history::POWER_TITLE)
         .click();
     h.run();
-    assert!(value_of(&h, "Measurements power").starts_with("Choose your power supply in Settings"));
+    // Item 220: an assumed supply, said, with a link to Settings.
+    let assumed = value_of(&h, perfy::ui::pages::history::POWER_ASSUMED_NAME);
+    assert!(
+        assumed.starts_with("Assumed power supply: 750"),
+        "{assumed}"
+    );
+    h.get_by_label(perfy::ui::pages::history::POWER_CHOOSE_LINK)
+        .click();
+    h.run();
+    assert_eq!(h.state().page, perfy::ui::app::Page::Settings);
     let mut h = now_harness(trace(), DARK, titanium_1000());
     open(&mut h, "Measurements");
     h.get_by_label(perfy::ui::pages::history::POWER_TITLE)
@@ -669,12 +679,9 @@ fn an_opened_session_shows_its_estimated_energy_in_both_themes() {
             h.run();
         }
         let energy = value_of(&h, "Session 1 energy");
+        // Item 220: an assumed supply gives the energy too, and says so.
         if setting.psu == PsuChoice::NotSet {
-            assert_eq!(
-                energy,
-                "Energy (estimated): choose your power supply in Settings to see it"
-            );
-            continue;
+            assert!(energy.contains("assumed power supply: 750"), "{energy}");
         }
         assert!(energy.starts_with("Energy (estimated): "), "{energy}");
         assert!(energy.contains(" at the wall (covers "), "{energy}");

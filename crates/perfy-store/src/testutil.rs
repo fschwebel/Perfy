@@ -395,6 +395,38 @@ pub fn dump_procs(conn: &Connection) -> Vec<String> {
     out
 }
 
+/// Every row of the history tables the history-tier retention deletes or keeps (#87), for comparisons.
+pub fn dump_history(conn: &Connection) -> Vec<String> {
+    let mut out = Vec::new();
+    for sql in [
+        "SELECT 'event', id, ts, kind, hex(data) FROM event ORDER BY id",
+        "SELECT 'episode', id, start_ts, end_ts, hex(top) FROM episode ORDER BY id",
+        "SELECT 'workload_session', id, start_ts, end_ts, hex(summary) FROM workload_session ORDER BY id",
+        "SELECT 'inventory_snapshot', id, ts, hex(data) FROM inventory_snapshot ORDER BY id",
+        "SELECT 'quarantine', id, ts, origin, origin_id FROM quarantine ORDER BY id",
+        "SELECT 'session', id, start_ts, end_ts FROM session ORDER BY id",
+        "SELECT 'proc_image', id, name FROM proc_image ORDER BY id",
+    ] {
+        let mut st = conn.prepare(sql).expect("prepare");
+        let n = st.column_count();
+        let rows = st
+            .query_map([], |r| {
+                (0..n)
+                    .map(|i| {
+                        r.get::<_, rusqlite::types::Value>(i)
+                            .map(|v| format!("{v:?}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|v| v.join("|"))
+            })
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows");
+        out.extend(rows);
+    }
+    out
+}
+
 /// The `detail` lines of `EXPLAIN QUERY PLAN sql` (parameters unbound, so NULL).
 pub fn query_plan(conn: &Connection, sql: &str) -> Vec<String> {
     let mut st = conn

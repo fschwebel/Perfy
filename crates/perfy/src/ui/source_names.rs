@@ -157,6 +157,54 @@ pub fn needs_agent(id: &str) -> bool {
     matches!(id, "adlx" | "adl" | "nvml" | "kraken" | "agent")
 }
 
+/// The broker's sources: the service lists them only while the Perfy broker service (the hardware sensors service
+/// of the setup) is installed (`perfy-collector` `broker_client::service_providers`, SIDE-01).
+pub const BROKER_SOURCES: [&str; 2] = ["rmsdk", "pawnio"];
+
+/// Why the service's status has no entry for a source the window knows (T4-UI): the cause is said from what is
+/// known, not from the missing entry alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unlisted {
+    /// A source of the agent ([`needs_agent`]) while the status says no agent runs in the session.
+    NoAgent,
+    /// A broker source ([`BROKER_SOURCES`]): the Perfy broker service is not installed.
+    BrokerNotInstalled,
+    /// Any other source: this service does not report it (an older build than the window).
+    NotInThisService,
+}
+
+/// Why the status lists no entry for `id`, with `no_agent_in_session` from the same status.
+pub fn unlisted(id: &str, no_agent_in_session: bool) -> Unlisted {
+    if needs_agent(id) && no_agent_in_session {
+        Unlisted::NoAgent
+    } else if BROKER_SOURCES.contains(&id) {
+        Unlisted::BrokerNotInstalled
+    } else {
+        Unlisted::NotInThisService
+    }
+}
+
+/// The reason sentence of `reason` for the source `id` ([`reason_sentence`]), where a source gives the reason a
+/// narrower meaning: `NotPresent` from PresentMon means that the Frame timing feature is not installed (T4-UI; the
+/// Sources table said "The device or data source is not present on this computer.").
+pub fn source_reason_sentence(id: &str, reason: ReasonCode) -> &'static str {
+    match (id, reason) {
+        ("presentmon", ReasonCode::NotPresent) => {
+            "PresentMon, the Frame timing component of Perfy's setup, is not installed."
+        }
+        // Item 211: setup configures the Ryzen Master SDK's folder on an AMD CPU only; elsewhere the source has
+        // nothing to read.
+        ("rmsdk", ReasonCode::NotPresent) => {
+            "Not configured: AMD's Ryzen Master Monitoring SDK reads AMD CPUs only, and setup configures it on an AMD CPU."
+        }
+        // #181: the development console host started without `--frame-target`.
+        ("presentmon", ReasonCode::DisabledByConfig) => {
+            "This collector captures frames only for a process given with --frame-target."
+        }
+        _ => reason_sentence(reason),
+    }
+}
+
 /// One sentence for a reason code, with what to do when there is something to do; never the Rust variant name.
 pub fn reason_sentence(reason: ReasonCode) -> &'static str {
     match reason {
@@ -187,6 +235,11 @@ pub fn reason_sentence(reason: ReasonCode) -> &'static str {
         ReasonCode::UnexpectedSideEffect => {
             "The vendor component changed the system configuration, so Perfy stopped using it."
         }
+        // DEC-173: the broker writes the mark again at every recheck (60 s).
+        ReasonCode::StopNotRecorded => {
+            "The vendor component changed the system configuration, so Perfy stopped using it; the stop is not \
+             recorded yet and Perfy tries again about every minute."
+        }
         ReasonCode::BrokerNotRunning => {
             "The Perfy broker service is not running: start it in Services (service \"PerfyBroker\")."
         }
@@ -195,10 +248,9 @@ pub fn reason_sentence(reason: ReasonCode) -> &'static str {
         ReasonCode::OsBuildNotAllowed => "This Windows build is not one Perfy accepts for it.",
         ReasonCode::Hung => "It stopped responding; Perfy retries it.",
         ReasonCode::Panicked => "It failed unexpectedly; Perfy retries it.",
-        // BC-2751: the broker and the frame-timing supervisor keep restarting it at their longest backoff (60 s).
-        ReasonCode::CrashLoop => {
-            "Its helper process keeps crashing; Perfy restarts it about once a minute."
-        }
+        // BC-2751, #150: the broker and the frame-timing supervisor keep restarting it every `crash_loop_retry` (10
+        // minutes). "Failing": a helper that ends with an error, a vendor library's for example, has not crashed.
+        ReasonCode::CrashLoop => "Its helper keeps failing; Perfy restarts it every 10 minutes.",
         ReasonCode::Contended => "Another tool held the hardware bus; Perfy retries it.",
         ReasonCode::Transient => "A read failed once; Perfy retries it.",
         ReasonCode::ExposedToNonAdmins => {
@@ -207,12 +259,46 @@ pub fn reason_sentence(reason: ReasonCode) -> &'static str {
         ReasonCode::PartRestarting => {
             "A part of the collector keeps failing; it is retried about every 20 minutes."
         }
+        // #88, DEC-184: the card that turns it on again is Settings' History and recording.
+        ReasonCode::RecordingStopped => {
+            "Recording is stopped in Settings, History and recording; Perfy reads nothing until it is turned on \
+             again there."
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 211: the Ryzen Master SDK's NotPresent (its folder not configured, which setup does on an AMD CPU only)
+    /// says why instead of "the device is not present"; its other reasons keep their sentences.
+    #[test]
+    fn the_rmsdk_not_present_sentence_says_it_reads_amd_cpus_only() {
+        let sentence = source_reason_sentence("rmsdk", ReasonCode::NotPresent);
+        assert!(sentence.contains("AMD CPUs only"), "{sentence}");
+        assert_eq!(
+            source_reason_sentence("rmsdk", ReasonCode::DriverNotRunning),
+            reason_sentence(ReasonCode::DriverNotRunning)
+        );
+        assert_eq!(
+            source_reason_sentence("pawnio", ReasonCode::NotPresent),
+            reason_sentence(ReasonCode::NotPresent)
+        );
+    }
+
+    /// #181: the development console host without `--frame-target` lists `presentmon` as DisabledByConfig; the
+    /// window says why, never "turned off in config.toml", which it is not.
+    #[test]
+    fn frame_timing_without_a_target_is_not_called_a_config_toml_setting() {
+        let sentence = source_reason_sentence("presentmon", ReasonCode::DisabledByConfig);
+        let phrase =
+            crate::ui::pages::now::reason_phrase("presentmon", Some(ReasonCode::DisabledByConfig));
+        assert!(
+            sentence.contains("--frame-target") && phrase.contains("--frame-target"),
+            "{sentence} / {phrase}"
+        );
+    }
 
     /// Bug class of `model::tests::labels_name_catalogue_metrics`: every source the catalogue can report has a
     /// name and the list of what it feeds.
@@ -250,17 +336,21 @@ mod tests {
         assert_eq!(display_name("future"), "future");
     }
 
-    /// BC-2751: a crash loop is retried at the longest backoff, about once a minute, by the broker's supervisor
-    /// (`Timings::backoff_max`) and the frame-timing supervisor (`Limits::backoff_max`); the sentence said Perfy
-    /// stopped restarting it.
+    /// BC-2751, #150: a crash loop is retried every 10 minutes by the broker's supervisor
+    /// (`Timings::crash_loop_retry`) and the frame-timing supervisor (`Limits::crash_loop_retry`); the sentence
+    /// once said Perfy stopped restarting it, then "about once a minute" (the longest backoff before #150).
     #[test]
     fn the_crash_loop_sentence_says_perfy_keeps_restarting() {
         let text = reason_sentence(ReasonCode::CrashLoop);
-        assert!(text.contains("restarts it about once a minute"), "{text}");
+        assert!(text.contains("restarts it every 10 minutes"), "{text}");
+        assert!(
+            !text.contains("crash"),
+            "a helper that fails has not crashed: {text}"
+        );
         let supervisor = include_str!("../../../perfy-broker/src/broker/supervisor.rs");
-        assert!(supervisor.contains("backoff_max: Duration::from_secs(60)"));
+        assert!(supervisor.contains("crash_loop_retry: Duration::from_secs(600)"));
         let frames = include_str!("../../../perfy-collect/src/frametiming/supervisor.rs");
-        assert!(frames.contains("backoff_max: Duration::from_secs(60)"));
+        assert!(frames.contains("crash_loop_retry: Duration::from_secs(600)"));
     }
 
     #[test]

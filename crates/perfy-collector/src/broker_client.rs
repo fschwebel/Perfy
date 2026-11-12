@@ -11,7 +11,9 @@
 //! physical range is passed on, and the assembler stores it flagged IMPLAUSIBLE (DEC-125, T5-F08), so no code
 //! here may rely on a range (for an index or a cast); the one exception is the Intel throttle mask, written only as
 //! an exact integer from 0 to 2^24 - 1 (else SOURCE_ERROR, N3B-F09). A failed check, a closed pipe or a
-//! squatter drops the connection; the thread retries with backoff (1 s doubling to 30 s).
+//! squatter drops the connection; the thread retries with backoff (1 s doubling to 30 s). While recording is
+//! stopped from Settings (#88, [`RecordingSwitch`]) the thread drops its connection and makes none, so the broker
+//! sees no subscriber and idles its helpers (RS-3); it connects again at once when recording restarts.
 //!
 //! A second provider, [`PawnioProvider`] (source `pawnio`, M9.7), reads the same connection's PawnIO statuses and
 //! board samples: it describes a series for each input the board has reported a value for (so absent fans and
@@ -25,12 +27,14 @@
 //! The provider (source `rmsdk`, the package entity, fast lane) reads what the thread holds: while there is no
 //! connection it reports `Absent{BrokerNotRunning}` (the source is Unavailable and the provider keeps being
 //! called); while the broker reports the helper not running it reports `Absent` with the broker's reason
-//! (`DriverNotRunning`, `UnexpectedSideEffect`, `CrashLoop`, ...); while it runs it writes the latest sample's
+//! (`DriverNotRunning`, `UnexpectedSideEffect`, `CrashLoop`, ...; [`absent_reason`]: a safety stop whose mark
+//! the broker could not write is `StopNotRecorded`, DEC-173); while it runs it writes the latest sample's
 //! values, or STALE when the latest sample is older than [`MAX_AGE`]. A `Contended` status (the helper skipped a
 //! sample on a held PCI mutex and retries 250 ms later) carries the latest sample, flagged ESTIMATED, while it is
 //! within [`MAX_AGE`]; then the source is `Absent{Contended}` (BC-351).
 
-use perfy_collect::provider::{Cadence, FrameWriter, Provider, ProviderError, TickCtx};
+use crate::settings_control::RecordingSwitch;
+use perfy_collect::provider::{Cadence, FrameWriter, Provider, ProviderError, TickCtx, Unstarted};
 use perfy_ipc::client::{ServerCheck, authenticate};
 use perfy_model::frame::SampleFlags;
 use perfy_model::identity::{EntityKey, SeriesDesc};
@@ -38,8 +42,8 @@ use perfy_model::status::ReasonCode;
 use perfy_model::time::{QpcInstant, qpc_micros_between};
 use perfy_win::pipe::{Pipe, ReadOutcome};
 use perfy_wire::broker::{
-    BoardGroup, BoardSample, Body, Hello, PIPE_NAME, PROTO_VERSION, RECORD_LEN, Record, RmField,
-    RmSample, SERVICE_NAME, Source, State, Status,
+    BoardGroup, BoardSample, Body, CODE_MARK_NOT_WRITTEN, Hello, PIPE_NAME, PROTO_VERSION,
+    RECORD_LEN, Record, RmField, RmSample, SERVICE_NAME, Source, State, Status,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -246,9 +250,14 @@ pub const HELLO_ACK_WAIT: Duration = Duration::from_secs(5);
 
 /// Reads and applies records until the connection ends; returns why, and whether the broker acknowledged the
 /// Hello.
-fn pump(pipe: &mut Pipe, shared: &Mutex<Shared>, stop: &AtomicBool) -> (String, bool) {
+fn pump(
+    pipe: &mut Pipe,
+    shared: &Mutex<Shared>,
+    stop: &AtomicBool,
+    recording: &RecordingSwitch,
+) -> (String, bool) {
     let mut stream = Stream::default();
-    let why = pump_stream(pipe, shared, stop, &mut stream);
+    let why = pump_stream(pipe, shared, stop, recording, &mut stream);
     (why, stream.acked)
 }
 
@@ -256,11 +265,16 @@ fn pump_stream(
     pipe: &mut Pipe,
     shared: &Mutex<Shared>,
     stop: &AtomicBool,
+    recording: &RecordingSwitch,
     stream: &mut Stream,
 ) -> String {
     let mut buf: Vec<u8> = Vec::with_capacity(4 * RECORD_LEN);
     let connected = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        if recording.stopped() {
+            // #88: the subscription ends, so the broker idles its helpers after 60 s (RS-3).
+            return RECORDING_STOPPED.to_owned();
+        }
         if !stream.acked && connected.elapsed() > HELLO_ACK_WAIT {
             return format!(
                 "the broker sent no HelloAck within {} s",
@@ -335,22 +349,83 @@ pub struct BrokerClient {
     thread: Option<JoinHandle<()>>,
 }
 
+/// Starts a thread named `name` running the closure ([`spawn_thread`]; tests give one that fails, because a thread
+/// spawn cannot be made to fail for real, BC-2917).
+type Spawn = fn(String, Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>;
+
+fn spawn_thread(name: String, f: Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name(name).spawn(f)
+}
+
 impl BrokerClient {
-    /// Starts the connection thread for `target`.
-    pub fn start(target: Target) -> BrokerClient {
+    /// [`BrokerClient::start_with`] while recording is on (tests).
+    #[cfg(test)]
+    fn start(target: Target, spawn: Spawn) -> Result<BrokerClient, ProviderError> {
+        BrokerClient::start_with(target, spawn, RecordingSwitch::default())
+    }
+
+    /// Starts the connection thread for `target` with `spawn` ([`providers`] gives [`spawn_thread`]);
+    /// `Unavailable{Transient}` when the thread could not be created. While `recording` is stopped (#88) the
+    /// thread holds no connection.
+    fn start_with(
+        target: Target,
+        spawn: Spawn,
+        recording: RecordingSwitch,
+    ) -> Result<BrokerClient, ProviderError> {
         let shared = Arc::new(Mutex::new(Shared::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let (shared, stop) = (Arc::clone(&shared), Arc::clone(&stop));
-            std::thread::Builder::new()
-                .name("perfy-broker-client".to_owned())
-                .spawn(move || run(&target, &shared, &stop))
-                .ok()
+            spawn(
+                "perfy-broker-client".to_owned(),
+                Box::new(move || run(&target, &shared, &stop, &recording)),
+            )
+            .map_err(|e| ProviderError::Unavailable {
+                reason: ReasonCode::Transient,
+                detail: format!("the broker connection thread could not be started: {e}"),
+            })?
         };
-        BrokerClient {
+        Ok(BrokerClient {
             shared,
             stop,
-            thread,
+            thread: Some(thread),
+        })
+    }
+}
+
+/// The `rmsdk` and `pawnio` providers over one connection to `target` ([`BrokerClient::pawnio`]). BC-2917: when
+/// the connection thread cannot be started, both sources keep a status with the reason (an `Unstarted` provider
+/// each) and the reason is added to `skipped`, which the host logs; before, the error was dropped and the sources
+/// read as a broker that is not running.
+/// The connection follows `recording`: none while recording is stopped from Settings (#88; the broker then idles
+/// its helpers, RS-3), connected again at once when it restarts.
+pub fn providers(
+    target: Target,
+    recording: &RecordingSwitch,
+    skipped: &mut Vec<String>,
+) -> Vec<Box<dyn Provider>> {
+    providers_with(target, spawn_thread, recording, skipped)
+}
+
+fn providers_with(
+    target: Target,
+    spawn: Spawn,
+    recording: &RecordingSwitch,
+    skipped: &mut Vec<String>,
+) -> Vec<Box<dyn Provider>> {
+    match BrokerClient::start_with(target, spawn, recording.clone()) {
+        Ok(client) => {
+            let pawnio = client.pawnio();
+            vec![Box::new(client), Box::new(pawnio)]
+        }
+        Err(e) => {
+            skipped.push(format!(
+                "providers {SOURCE} and {PAWNIO_SOURCE} not started: {e}"
+            ));
+            vec![
+                Box::new(Unstarted::new(SOURCE, &e)),
+                Box::new(Unstarted::new(PAWNIO_SOURCE, &e)),
+            ]
         }
     }
 }
@@ -366,23 +441,40 @@ pub fn backoff_after(current: Duration, acked: bool) -> (Duration, Duration) {
     (wait, wait.saturating_mul(2).min(MAX_BACKOFF))
 }
 
-fn run(target: &Target, shared: &Mutex<Shared>, stop: &AtomicBool) {
-    run_loop(shared, stop, || match connect(target) {
-        Ok(mut pipe) => pump(&mut pipe, shared, stop),
+fn run(target: &Target, shared: &Mutex<Shared>, stop: &AtomicBool, recording: &RecordingSwitch) {
+    run_loop(shared, stop, recording, || match connect(target) {
+        Ok(mut pipe) => pump(&mut pipe, shared, stop, recording),
         Err(why) => (why, false),
     });
 }
 
+/// Why the link is down while recording is stopped (#88).
+const RECORDING_STOPPED: &str = "recording is stopped in Settings";
+
 /// Runs connection attempts until `stop`, with the backoff between them. A panic in an attempt (a defect in
 /// the record handling, BC-524) is contained: the link is marked down with the reason and the next attempt
-/// follows the backoff, as after a failed check, so the providers never read a frozen `Up` link.
+/// follows the backoff, as after a failed check, so the providers never read a frozen `Up` link. While
+/// `recording` is stopped (#88) no attempt is made (the connection in progress ends within 200 ms); once it
+/// restarts, the next attempt follows at once.
 fn run_loop(
     shared: &Mutex<Shared>,
     stop: &AtomicBool,
+    recording: &RecordingSwitch,
     mut attempt: impl FnMut() -> (String, bool),
 ) {
     let mut backoff = FIRST_BACKOFF;
+    let mut paused = false;
     while !stop.load(Ordering::Relaxed) {
+        if recording.stopped() {
+            if !paused {
+                lock(shared).clear(RECORDING_STOPPED.to_owned());
+                paused = true;
+            }
+            backoff = FIRST_BACKOFF;
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        paused = false;
         // The attempt's state (pipe, stream, buffer) is dropped by the unwind; `shared` is only written under
         // its lock, recovered from poisoning by `lock`, and cleared below.
         let (why, acked) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut attempt))
@@ -396,7 +488,7 @@ fn run_loop(
         let (wait, next) = backoff_after(backoff, acked);
         backoff = next;
         let mut waited = Duration::ZERO;
-        while waited < wait && !stop.load(Ordering::Relaxed) {
+        while waited < wait && !stop.load(Ordering::Relaxed) && !recording.stopped() {
             std::thread::sleep(Duration::from_millis(100));
             waited += Duration::from_millis(100);
         }
@@ -449,7 +541,7 @@ impl Provider for BrokerClient {
             Some(st) if is_contended(st) && fresh.is_some() => true,
             Some(st) => {
                 return Err(ProviderError::Absent {
-                    reason: st.reason.unwrap_or(ReasonCode::Transient),
+                    reason: absent_reason(st),
                     detail: perfy_model::sanitize::text(
                         &st.detail,
                         perfy_model::sanitize::MAX_DETAIL,
@@ -481,6 +573,25 @@ impl Provider for BrokerClient {
 /// whole wait (CR-R11-F01): the helper runs and retries 250 ms later.
 fn is_contended(st: &Status) -> bool {
     st.state == State::Unavailable && st.reason == Some(ReasonCode::Contended)
+}
+
+/// The reason a provider reports for a broker status that is not `Running` (both sources): the broker's reason,
+/// `Transient` without one. OFF-EDGE (#120, DEC-173): the broker's safety stop whose mark it could not write,
+/// `Disabled{UnexpectedSideEffect}` with [`CODE_MARK_NOT_WRITTEN`], is `StopNotRecorded`, so the window says the
+/// stop is not recorded instead of showing the command that deletes the mark. Any other code of the stop, 0 or one
+/// this build does not name, is the recorded stop (`UnexpectedSideEffect`); the code is never used as a number.
+/// A `StopNotRecorded` the broker sends itself (or republishes from a helper) is `Transient`
+/// ([`ReasonCode::received`], L-1): only this mapping makes it.
+pub fn absent_reason(st: &Status) -> ReasonCode {
+    match (st.state, st.reason) {
+        (State::Disabled, Some(ReasonCode::UnexpectedSideEffect))
+            if st.code == CODE_MARK_NOT_WRITTEN =>
+        {
+            ReasonCode::StopNotRecorded
+        }
+        (_, Some(reason)) => reason.received(),
+        (_, None) => ReasonCode::Transient,
+    }
 }
 
 /// The source name of the PawnIO series.
@@ -654,7 +765,7 @@ impl Provider for PawnioProvider {
             Some(st) if st.state == State::Running => {}
             Some(st) => {
                 return Err(ProviderError::Absent {
-                    reason: st.reason.unwrap_or(ReasonCode::Transient),
+                    reason: absent_reason(st),
                     detail: perfy_model::sanitize::text(
                         &st.detail,
                         perfy_model::sanitize::MAX_DETAIL,
@@ -686,8 +797,8 @@ impl Provider for PawnioProvider {
 /// ([`board_max_age`]); SOURCE_ERROR for an input the sample does not carry. A contended cycle (another tool held
 /// the bus mutex for the whole wait) carries the measured value, flagged ESTIMATED, when it is the only contended
 /// cycle since that measurement and the measurement is within the limit (LUI-04: about one second in five
-/// was contended on the reference machine with HWiNFO and MSI Center running); otherwise it is SOURCE_ERROR. A
-/// throttle mask that is not one ([`stored`]) is SOURCE_ERROR too.
+/// was contended on the reference machine with HWiNFO and a board vendor's utility running); otherwise it is
+/// SOURCE_ERROR. A throttle mask that is not one ([`stored`]) is SOURCE_ERROR too.
 fn board_entry(
     latest: Option<&(u64, BoardSample)>,
     measured: Option<&Measured>,
@@ -750,14 +861,14 @@ pub fn pawnio_exposure_warning(e: perfy_win::exposure::Exposure) -> Option<Strin
 }
 
 /// The providers of the service: `rmsdk` and `pawnio` over one connection, only when the broker service is
-/// installed (the Broker feature); otherwise `Unavailable{BrokerNotRunning}` and no provider is started.
-pub fn service_providers() -> Result<Vec<Box<dyn Provider>>, ProviderError> {
+/// installed (the Broker feature); otherwise `Unavailable{BrokerNotRunning}` and no provider is started. A
+/// connection thread that cannot start is reported as in [`providers`].
+pub fn service_providers(
+    recording: &RecordingSwitch,
+    skipped: &mut Vec<String>,
+) -> Result<Vec<Box<dyn Provider>>, ProviderError> {
     match perfy_win::scm::query_service(SERVICE_NAME) {
-        Ok(Some(_)) => {
-            let client = BrokerClient::start(Target::Service);
-            let pawnio = client.pawnio();
-            Ok(vec![Box::new(client), Box::new(pawnio)])
-        }
+        Ok(Some(_)) => Ok(providers(Target::Service, recording, skipped)),
         Ok(None) => Err(ProviderError::Unavailable {
             reason: ReasonCode::BrokerNotRunning,
             detail: "the broker service is not installed".to_owned(),

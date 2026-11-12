@@ -507,22 +507,27 @@ pub fn diagnostics(
 /// The `Inventory` reply (UIR-23): the last stored inventory snapshot, its keys and values as the store keeps them
 /// (keys of lower-case dotted words, values of at most 1024 bytes without control characters; clients escape
 /// them). `None` before the first snapshot, and also while the store cannot be read: the UI refreshes the inventory
-/// every few seconds and treats an error as a lost connection.
-pub fn inventory(db: &Path) -> Option<InventorySnapshot> {
-    let snapshot = StoreView::open(db).ok()?.latest_inventory().ok()??;
+/// every few seconds and treats an error as a lost connection. After them come the last-known names of the devices
+/// the snapshot no longer lists (`gone.*`, [`super::last_names`], LE-11), kept per snapshot in `names`; a failed
+/// read of them leaves them out and never fails the reply.
+pub fn inventory(db: &Path, names: &super::last_names::LastNames) -> Option<InventorySnapshot> {
+    let view = StoreView::open(db).ok()?;
+    let snapshot = view.latest_inventory().ok()??;
+    let items: Vec<InventoryItem> = snapshot
+        .items()
+        .iter()
+        .filter_map(|i| {
+            Some(InventoryItem {
+                key: InventoryKey::new(&i.key).ok()?,
+                value: i.value.clone(),
+            })
+        })
+        .take(MAX_INVENTORY_ITEMS)
+        .collect();
+    let gone = names.items_from(&view, &snapshot);
     Some(InventorySnapshot {
         taken_at: snapshot.taken_at,
-        items: snapshot
-            .items()
-            .iter()
-            .filter_map(|i| {
-                Some(InventoryItem {
-                    key: InventoryKey::new(&i.key).ok()?,
-                    value: i.value.clone(),
-                })
-            })
-            .take(MAX_INVENTORY_ITEMS)
-            .collect(),
+        items: super::last_names::with_gone(items, gone),
     })
 }
 
@@ -858,6 +863,9 @@ pub fn query_coverage(
         // H3-06 (BC-1054): a series with more gaps than the wire carries gets them merged, never a refusal of the
         // whole chart.
         let gaps = merge_gaps(&r.gaps, MAX_GAPS);
+        // S6 (#88): each gap with its cause from the stored events (recording stopped, suspend, disk full, clock
+        // step); a cause that cannot be read is Unknown, never a refusal of the chart.
+        let reasons = gap_reasons(&view, &gaps);
         let period_us = u64::try_from(r.period_us)
             .unwrap_or(1)
             .clamp(1, MAX_PERIOD_US);
@@ -886,15 +894,38 @@ pub fn query_coverage(
                 .collect(),
             gaps: gaps
                 .iter()
-                .map(|g| Gap {
+                .zip(reasons)
+                .map(|(g, reason)| Gap {
                     from: g.from,
                     to: g.to,
-                    reason: GapReason::Unknown,
+                    reason,
                 })
                 .collect(),
         });
     }
     Ok(SeriesCoverage { tier, series })
+}
+
+/// The wire reason of a stored gap cause (`ServiceStopped` and `Crash` are not told apart from `Unknown` by the
+/// store's events).
+pub(crate) fn gap_reason(cause: perfy_store::event::GapCause) -> GapReason {
+    use perfy_store::event::GapCause;
+    match cause {
+        GapCause::RecordingStopped => GapReason::RecordingStopped,
+        GapCause::Suspend => GapReason::Suspend,
+        GapCause::DiskFull => GapReason::DiskFull,
+        GapCause::ClockStep => GapReason::TimeStep,
+        GapCause::Unknown => GapReason::Unknown,
+    }
+}
+
+/// The reason of each of `gaps` from the store's events ([`StoreView::gap_causes`]); all `Unknown` when the
+/// events cannot be read.
+fn gap_reasons(view: &StoreView, gaps: &[perfy_store::query::Gap]) -> Vec<GapReason> {
+    match view.gap_causes(gaps) {
+        Ok(causes) if causes.len() == gaps.len() => causes.into_iter().map(gap_reason).collect(),
+        _ => vec![GapReason::Unknown; gaps.len()],
+    }
 }
 
 /// H3-06 (BC-1054): `gaps` (in time order, not overlapping) as at most `max` gaps. Over the cap, the gaps around

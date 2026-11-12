@@ -17,6 +17,7 @@ mod machine;
 
 use eframe::egui;
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use perfy::ui::app::{App, AppConfig, Page};
 use perfy::ui::prefs::Prefs;
 use perfy::ui::source::session::InlineFeed;
@@ -302,26 +303,43 @@ fn every_page_fits_the_narrowest_window_in_the_light_theme() {
 /// Bug class BC-2851 (LV-05): the page drawn whole (a window tall enough that nothing is below the fold, where a
 /// label has only its box) fits the narrowest window on every page, over both data sets, in both themes; the live
 /// tables of Components kept their Min and Max columns past the page and Perfy's own cost card was wider than it.
-#[test]
-fn every_page_drawn_whole_fits_the_narrowest_window() {
+/// #147: one test per theme and data set (the four together took 57 s alone and passed nextest's 120 s limit under
+/// a full gate's load).
+fn every_page_drawn_whole(look: common::Look, data: Data) {
     let mut found = Vec::new();
-    for look in [common::DARK, common::LIGHT] {
-        for data in [Data::Machine, Data::Fixture] {
-            for page in PAGES {
-                let mut h = harness_in(data, page, NARROWEST[0], 1.0, look);
-                h.set_size(egui::vec2(NARROWEST[0], 12_000.0));
-                h.run_steps(3);
-                for f in common::layout::faults(&h) {
-                    found.push(format!(
-                        "({}, {data:?}, {:?}): {f}",
-                        page.title(),
-                        look.theme
-                    ));
-                }
-            }
+    for page in PAGES {
+        let mut h = harness_in(data, page, NARROWEST[0], 1.0, look);
+        h.set_size(egui::vec2(NARROWEST[0], 12_000.0));
+        h.run_steps(3);
+        for f in common::layout::faults(&h) {
+            found.push(format!(
+                "({}, {data:?}, {:?}): {f}",
+                page.title(),
+                look.theme
+            ));
         }
     }
     assert_none(&found);
+}
+
+#[test]
+fn every_page_drawn_whole_fits_the_narrowest_window_dark_machine() {
+    every_page_drawn_whole(common::DARK, Data::Machine);
+}
+
+#[test]
+fn every_page_drawn_whole_fits_the_narrowest_window_dark_fixture() {
+    every_page_drawn_whole(common::DARK, Data::Fixture);
+}
+
+#[test]
+fn every_page_drawn_whole_fits_the_narrowest_window_light_machine() {
+    every_page_drawn_whole(common::LIGHT, Data::Machine);
+}
+
+#[test]
+fn every_page_drawn_whole_fits_the_narrowest_window_light_fixture() {
+    every_page_drawn_whole(common::LIGHT, Data::Fixture);
 }
 
 /// Every 10 points from 640 to 900 points, in both themes.
@@ -358,4 +376,74 @@ fn the_opened_licence_fits_the_narrowest_window() {
         }
     }
     assert_none(&found);
+}
+
+/// How many of Now's cards share the CPU card's row (BC-305's column count, read from the `Card: <title>` nodes).
+fn cards_beside_cpu(h: &Harness<'static, App>) -> usize {
+    let cpu = h.get_by_label("Card: CPU").rect();
+    h.query_all_by_label_contains("Card: ")
+        .filter(|n| (n.rect().top() - cpu.top()).abs() < 1.0)
+        .count()
+}
+
+/// The body text size of every style of `ctx`, in points.
+fn set_body_size(ctx: &egui::Context, size: f32) {
+    ctx.all_styles_mut(|s| {
+        if let Some(f) = s.text_styles.get_mut(&egui::TextStyle::Body) {
+            f.size = size;
+        }
+    });
+}
+
+/// NOW-COLUMNS (BC-2912, replacing BC-2900's test): the cards' columns follow the page width alone. Cards made
+/// wider for a moment with a larger body text, at the same window width, keep their columns (each card takes its
+/// narrow form or is clipped at its column's edge), and the page is whole again once the text has its size back.
+/// Before, a card measured too wide gave the page fewer columns, and the record depended on the way the window
+/// reached its width. Perfy's own text size is a zoom, which narrows the page in points instead.
+#[test]
+fn now_keeps_its_columns_while_a_card_is_wider_for_a_moment() {
+    let mut h = harness(Data::Machine, Page::Now, 2560.0, 1.0);
+    h.run_steps(5);
+    let before = cards_beside_cpu(&h);
+    assert!(before >= 2, "{before} cards in the CPU row at first");
+    let body = h.ctx.style_of(egui::Theme::Dark).text_styles[&egui::TextStyle::Body].size;
+    set_body_size(&h.ctx, body * 2.0);
+    h.run_steps(5);
+    assert_eq!(cards_beside_cpu(&h), before, "with the larger text");
+    set_body_size(&h.ctx, body);
+    h.run_steps(600);
+    assert_eq!(cards_beside_cpu(&h), before, "with the text's size back");
+    assert_eq!(common::layout::faults(&h), Vec::<String>::new());
+}
+
+/// How many 15-minute range cells Now shows: the GPU and storage tables drop them in their narrow form
+/// (`widgets::WideForm`).
+fn range_cells(h: &Harness<'static, App>) -> usize {
+    h.query_all_by_label_contains("(15 min)").count()
+}
+
+/// BC-2900: a table in its narrow form for a moment (a larger text at the same window width) takes its wide form
+/// back once it fits again. Before the fix the narrow form stayed until the window was made wider.
+#[test]
+fn now_tables_take_their_wide_form_back_when_they_fit_again() {
+    let mut h = harness(Data::Machine, Page::Now, 900.0, 1.0);
+    h.run_steps(5);
+    let before = range_cells(&h);
+    assert!(before > 0, "no 15-minute cell at first");
+    let body = h.ctx.style_of(egui::Theme::Dark).text_styles[&egui::TextStyle::Body].size;
+    set_body_size(&h.ctx, body * 2.0);
+    h.run_steps(5);
+    let narrow = range_cells(&h);
+    assert!(
+        narrow < before,
+        "{narrow} cells with the larger text, {before} at first"
+    );
+    set_body_size(&h.ctx, body);
+    h.run_steps(600);
+    assert_eq!(
+        range_cells(&h),
+        before,
+        "{narrow} cells with the larger text"
+    );
+    assert_eq!(common::layout::faults(&h), Vec::<String>::new());
 }

@@ -5,7 +5,7 @@ Summary: 2 items to act on (0 alerts): BUILD.cpu, AI.membw. First: BUILD.cpu All
 As of: 2026-10-11 (data window 2026-09-11T12:00:00Z to 2026-10-11T12:00:00Z UTC)
 
 - Generated: 2026-10-11T12:05:00Z
-- Perfy version: <version>; classifier version: 10
+- Perfy version: <version>; classifier version: 12
 - Inventory: no snapshot
 - Coverage: labels over the last 30 days: 3360 labelled active seconds on 6 days, 13 sessions, 16 episodes
 - Redaction: on (user name, computer name, user-profile paths, e-mail addresses, SIDs, UUIDs, MAC addresses, interface aliases)
@@ -178,8 +178,8 @@ None in the data window.
   - primary network interface over the last 24 h: no data; NET episodes from the stored labels
   - labels over the last 30 days: 3360 labelled active seconds on 6 days, 13 sessions, 16 episodes
   - cool-start clock of the CPU: first 10 s of 13 of 13 all-core runs since 2026-09-11 \(at most 100\), 3 started at least 15 °C below the temperature limit: none \(fewer than 5\)
-  - peak VRAM per main process \(GAME sessions\) and per AI process \(AI sessions\): no data
-  - parked flags of the CCD without V-Cache during GAME sessions: no V-Cache CCD in the inventory, or no data
+  - peak VRAM per main process \(gaming sessions\) and per AI process \(local AI sessions\): no data
+  - parked flags of the CCD without V-Cache during gaming sessions: no V-Cache CCD in the inventory, or no data
   - Windows game list for the misplaced games, while each had the foreground: no data
   - System log: not read \(no source yet\)
   - platform facts: built in, as of 2026-10-03

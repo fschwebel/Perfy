@@ -4,7 +4,9 @@
 //! Tier choice: the finest tier whose number of input points over the range is at most
 //! [`MAX_POINTS_PER_PX`] per pixel column (raw: range / sampling period; L1: range / 60 s; L2: range /
 //! 3600 s), and whose data still exists at `from` (raw data before the `retention/raw` mark and L1 rollups
-//! before the `retention/l1` mark are deleted). For a 1 Hz series and 1920 columns this gives raw up to
+//! before the `retention/l1` mark are deleted). L2 has no coarser tier: with a bounded history tier (#87), its days
+//! before the `retention/l2` mark are deleted and read as gaps, like the L1 days before `retention/l1`. For a 1 Hz
+//! series and 1920 columns this gives raw up to
 //! 26.7 h, L1 up to 66.7 days and L2 beyond, the research thresholds ("about 1 day", "about 2 months").
 //!
 //! Rollup tiers read the stored rollups of the days before the `rollup` mark and compute the rollups of
@@ -26,6 +28,7 @@ use crate::m4::{Column, Item, M4Builder, M4Error};
 use crate::open_block::OpenBlock;
 use crate::quarantine::CorruptRow;
 use crate::reader::{ReadError, SeriesMeta, read_samples, series_meta};
+use crate::retention::RETENTION_L2_KEY;
 use crate::rollup::{self, DAY_US, Level, Rollup, day_start};
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
@@ -241,6 +244,16 @@ pub fn query_tier(
             let params = rollup::series_params(conn, series)?
                 .map(|p| p.1)
                 .unwrap_or_default();
+            // The days the retention deleted read as gaps (#87: with a bounded history tier, hour rollups go
+            // too), whatever is left of them.
+            let deleted_until = jobs::mark(
+                conn,
+                match level {
+                    Level::L1 => RETENTION_L1_KEY,
+                    Level::L2 => RETENTION_L2_KEY,
+                },
+            )?
+            .map_or(i64::MIN, Timestamp::micros);
             let rolled = jobs::mark(conn, ROLLUP_KEY)?;
             let first_day = day_start(from);
             let stored_end = rolled.map_or(first_day, |r| r.max(first_day)).min(to);
@@ -250,7 +263,9 @@ pub fn query_tier(
             let mut day = first_day;
             while day < to {
                 let next = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
-                let rows: Option<Rollup> = if day < stored_end {
+                let rows: Option<Rollup> = if day.micros() < deleted_until {
+                    None
+                } else if day < stored_end {
                     match days.peek() {
                         Some((d, _)) if *d == day => days.next().map(|(_, r)| r),
                         _ => None,

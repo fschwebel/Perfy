@@ -35,12 +35,13 @@ function Test-PerfyElevated {
 function Test-PerfySid {
     <#
     .SYNOPSIS
-    Returns $true when the value is a local or domain account SID (S-1-5-21-...), ASCII digits only.
+    Returns $true when the value is a local or domain account SID (S-1-5-21-...) or a Microsoft Entra ID account SID
+    (S-1-12-1-..., item 211), four sub-authorities, ASCII digits only.
     #>
     [CmdletBinding()]
     [OutputType([bool])]
     param([Parameter(Mandatory)][string]$Sid)
-    return ($Sid -cmatch '\AS-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z')
+    return ($Sid -cmatch '\AS-1-(5-21|12-1)-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z')
 }
 
 function Get-PerfyStagingSddl {
@@ -1466,29 +1467,47 @@ function Initialize-PerfyProbeFolder {
     Creates <Root>\Perfy (O:BA, SYSTEM and Administrators full control, the service SID read) and
     <Root>\Perfy\probe (the service SID may also modify, without WRITE_DAC or WRITE_OWNER), both with
     protected descriptors at creation (SG1-09). An existing <Root>\Perfy is moved aside first (threat model
-    section 9.3 quarantine rule; at most 3 times). Returns {root, probe, quarantined}.
+    section 9.3 quarantine rule; at most 3 times). Returns {root, probe, quarantined}. #149 (BC-2908): refused,
+    before anything is moved or created, while Perfy is installed (its collector service exists): <ProgramData>\Perfy
+    is then the collector's live data folder, not a probe leftover.
     .DESCRIPTION
     -Root defaults to ProgramData. -AdminSid (owner, full control in place of Administrators) is for the
     non-elevated tests only: a standard user cannot make Administrators the owner nor act as one. Each folder
     is appended to -Created ({path, sddl}) as soon as it exists, so that a failure after the first one still
     lets the caller remove it (SG1A-F07), and each item moved aside to -Quarantined as soon as it is moved, so
     that the caller's cleanup puts the first one back (Get-PerfyQuarantineRestoreAction, BC-2620).
+    -InstalledService (the name of the service whose presence means Perfy is installed) is for the non-elevated
+    tests only; the guard applies to the real ProgramData, a test -Root is never the collector's folder.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     [OutputType([pscustomobject])]
     param(
         [ValidateNotNullOrEmpty()][string]$Root = (Get-PerfyKnownFolder -Name ProgramData),
         [string]$ServiceSid = $script:PerfyServiceSid,
+        [ValidatePattern('\A[A-Za-z0-9]+\z')][string]$InstalledService = $script:PerfyServiceName,
         [string]$AdminSid = $script:AdministratorsSid,
         [AllowEmptyCollection()][System.Collections.ArrayList]$Created = (New-Object System.Collections.ArrayList),
         [AllowEmptyCollection()][System.Collections.ArrayList]$Quarantined = (New-Object System.Collections.ArrayList)
     )
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
-    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'ServiceSid'
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'ServiceSid', 'InstalledService'
     if (($Root -ne (Get-PerfyKnownFolder -Name ProgramData)) -and (Test-PerfyElevated)) { throw 'Root is for non-elevated tests only' }
     if (($AdminSid -ne $script:AdministratorsSid) -and (Test-PerfyElevated)) { throw 'AdminSid is for non-elevated tests only' }
     if ($ServiceSid -cnotmatch '\AS-1-5-80(-[0-9]+){5}\z') { throw 'ServiceSid is not a service SID' }
     $perfy = Join-Path $Root 'Perfy'
+    # #149 (BC-2908): with Perfy installed, <ProgramData>\Perfy is the collector's live data folder (its store and
+    # logs): it is never moved aside, even under -WhatIf, and nothing is created.
+    # Review L1: the broker's service key counts too (an install whose collector key is gone, a partial uninstall).
+    if ($Root -eq (Get-PerfyKnownFolder -Name ProgramData)) {
+        $names = if ($PSBoundParameters.ContainsKey('InstalledService')) { @($InstalledService) } else { @($script:PerfyServiceName, 'PerfyBroker') }
+        foreach ($name in $names) {
+            $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services\' + $name)
+            if ($null -ne $key) {
+                $key.Dispose()
+                throw ('Perfy is installed (service ' + $name + '): ' + $perfy + ' is its data folder and is not moved aside; nothing was changed')
+            }
+        }
+    }
     $probe = Join-Path $perfy 'probe'
     $rootSddl = 'O:' + $AdminSid + 'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;' + $AdminSid + ')(A;;0x1200a9;;;' + $ServiceSid + ')'
     $probeSddl = 'O:' + $AdminSid + 'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;' + $AdminSid + ')(A;OICI;0x1301bf;;;' + $ServiceSid + ')'
@@ -2832,6 +2851,157 @@ function Invoke-PerfyRmProbeStep {
     }
 }
 
+function Get-PerfySdkClient {
+    <#
+    .SYNOPSIS
+    The processes that have a Ryzen Master SDK DLL loaded (#148): Device.dll or Platform.dll from a folder under
+    an AMD folder. Returns {clients, unreadable}: clients holds one {process, pid, module, version} per module
+    found, sorted by process name, pid and module; unreadable counts the processes whose module list could not be
+    read (protected, or ended meanwhile). Only the module paths are read for every process; the version only for
+    a matching module (review L5), and a path under the user profile is recorded with %USERPROFILE%. Nothing else
+    of the process list is kept. Read-only.
+    .DESCRIPTION
+    -Read (a stand-in returning {name, id, modules} objects, modules $null when unreadable, else {path, version}
+    objects) is for the non-elevated tests only.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([scriptblock]$Read = $null)
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Read'
+    $pattern = '\\AMD\\(.+\\)?(Device|Platform)\.dll\z'
+    $processes = if ($null -ne $Read) { @(& $Read) } else {
+        @(Get-Process | ForEach-Object {
+                $p = $_
+                $paths = $null
+                try { $paths = @($p.Modules | ForEach-Object { [string]$_.FileName }) } catch { $paths = $null }
+                if ($null -eq $paths) { [pscustomobject]@{ name = [string]$p.ProcessName; id = [int]$p.Id; modules = $null } }
+                else {
+                    $kept = @($paths | Where-Object { $_ -match $pattern } | ForEach-Object {
+                            $version = ''
+                            try { $version = [string][System.Diagnostics.FileVersionInfo]::GetVersionInfo($_).FileVersion } catch { $version = 'unreadable' }
+                            [pscustomobject]@{ path = $_; version = $version }
+                        })
+                    [pscustomobject]@{ name = [string]$p.ProcessName; id = [int]$p.Id; modules = $kept }
+                }
+            })
+    }
+    $userProfile = [Environment]::GetFolderPath('UserProfile')
+    $clients = New-Object System.Collections.ArrayList
+    $unreadable = 0
+    foreach ($p in $processes) {
+        if ($null -eq $p.modules) { $unreadable++; continue }
+        foreach ($m in @($p.modules)) {
+            $path = [string]$m.path
+            if ($path -match $pattern) {
+                if ($userProfile -and $path.StartsWith($userProfile + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $path = '%USERPROFILE%' + $path.Substring($userProfile.Length)
+                }
+                $null = $clients.Add([pscustomobject]@{ process = [string]$p.name; pid = [int]$p.id; module = $path; version = [string]$m.version })
+            }
+        }
+    }
+    return [pscustomobject]@{ clients = @($clients | Sort-Object process, pid, module); unreadable = $unreadable }
+}
+
+function Format-PerfySdkClient {
+    <#
+    .SYNOPSIS
+    One line for a Get-PerfySdkClient result: 'none' or 'process (pid): module version; ...', then the count of
+    unreadable processes.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)]$Clients)
+    $list = @($Clients.clients | ForEach-Object { '{0} ({1}): {2} {3}' -f $_.process, $_.pid, $_.module, $_.version })
+    $text = if ($list.Count -eq 0) { 'none' } else { $list -join '; ' }
+    return ($text + '; unreadable processes: ' + [string]$Clients.unreadable)
+}
+
+function Invoke-PerfyRmsdkDiagStep {
+    <#
+    .SYNOPSIS
+    #148: why the Ryzen Master SDK fails. Runs the staged rm_probe.exe once as SYSTEM from a one-shot task with
+    the diagnostic variant preload (60 s idle, 60 s load; the broker helper's configuration: wkscli.dll preloaded
+    from System32, BC-64; enabled-set, the M0b control, fails in Init with 87 by design): the CPU identity getters once, then
+    GetCPUParameters at 1 Hz, the first three reads with the shim's diagnostics, each call while
+    Global\Access_PCI is held. Its output folder is <Staging>\probe, never <ProgramData>\Perfy (the installed
+    collector's data folder, which Invoke-PerfyRmProbeStep would move aside). Copies the result files into
+    results\ and records the processes that load a Ryzen Master SDK DLL before and after (Get-PerfySdkClient).
+    Adds the steps sdk-clients-before, rmsdk-diag-folder, broker-stop, rmsdk-diag, broker-restart and
+    sdk-clients-after and an rmsdkDiag record. Review M1: the installed broker (PerfyBroker) is stopped for the
+    run and started again in a finally block whatever happened, so its own SDK helper never runs at the same time
+    (two SDK clients would confound the diagnosis, and either side-effect guard could blame the other's Init:
+    the broker would then persist RmsdkDisabled). A broker that does not stop within 60 s ends the step before
+    the probe runs. rm_probe creates Global\Access_PCI while the broker is stopped. The collector keeps running;
+    it reports the broker's sources as unavailable for the run (about 3 minutes).
+    .DESCRIPTION
+    rm_probe exit codes: 0 ok, 4 DriverNotRunning, 5 unexpected side effect, 6 no diagnostic variant succeeded
+    (expected while the SDK fails). The step passes when the task completed; the exit code is the finding.
+    -ReadClients (a stand-in for Get-PerfySdkClient) and -BrokerName (a service of the test's own, for example
+    one that does not exist) are for the non-elevated tests only.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]$Result,
+        [Parameter(Mandatory)][string]$Staging,
+        [Parameter(Mandatory)][string]$ResultFolder,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Pins,
+        [scriptblock]$ReadClients = $null,
+        [ValidatePattern('\A[A-Za-z0-9]+\z')][string]$BrokerName = 'PerfyBroker'
+    )
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'ReadClients', 'BrokerName'
+    $problems = @(Test-PerfyRmProbePin -Pins $Pins)
+    if ($problems.Count -gt 0) { throw ('the rm_probe pins are not usable: ' + ($problems -join '; ')) }
+    $variant = @('preload')
+    # Not $readClients: PowerShell names ignore case, so that would overwrite the parameter.
+    $clientReader = if ($null -ne $ReadClients) { $ReadClients } else { { Get-PerfySdkClient } }
+    $record = [ordered]@{ task = $null; variants = $variant; copied = New-Object System.Collections.ArrayList; clientsBefore = $null; clientsAfter = $null; brokerStop = $null; brokerStart = $null }
+    $Result['rmsdkDiag'] = $record
+    $record.clientsBefore = & $clientReader
+    Add-PerfyStep -Result $Result -Name 'sdk-clients-before' -Ok $true -Detail (Format-PerfySdkClient -Clients $record.clientsBefore)
+    $probe = Join-Path $Staging 'probe'
+    if (Test-Path -LiteralPath $probe) { throw ('the probe folder already exists: ' + $probe) }
+    if ($PSCmdlet.ShouldProcess($probe, 'create the rm_probe output folder (inherits the staging folder protection)')) {
+        $null = New-Item -ItemType Directory -Path $probe -ErrorAction Stop
+    }
+    Add-PerfyStep -Result $Result -Name 'rmsdk-diag-folder' -Ok $true -Detail $probe
+    $arguments = Get-PerfyRmProbeArgument -Pins $Pins -OutDir $probe -IdleSeconds 60 -LoadSeconds 60 -Variant $variant
+    $exe = Join-Path $Staging 'bundle\payload\rm_probe.exe'
+    $stopIt = $PSCmdlet.ShouldProcess($BrokerName, 'stop the service for the run, start it again afterwards')
+    try {
+        if ($stopIt) {
+            $record.brokerStop = Stop-PerfyServiceBounded -Name $BrokerName -Seconds 60
+            $stopped = [bool]$record.brokerStop.stopped -or ([string]$record.brokerStop.stopState -ceq 'absent')
+            Add-PerfyStep -Result $Result -Name 'broker-stop' -Ok $stopped -Detail ([string]$record.brokerStop.stopState)
+            if (-not $stopped) { throw ('the broker did not stop within 60 s (state ' + [string]$record.brokerStop.stopState + '): nothing was run') }
+        }
+        else { Add-PerfyStep -Result $Result -Name 'broker-stop' -Ok $true -Detail 'WhatIf' }
+        # rm_probe waits at most (its seconds + 60) for its helper.
+        $task = Invoke-PerfyStagedTask -Staging $Staging -Exe $exe -Arguments $arguments -TimeoutSeconds 600
+        $record.task = $task
+    }
+    finally {
+        # Whatever happened above, the broker is never left stopped by this step (an absent service stays absent).
+        if ($stopIt -and ($null -ne $record.brokerStop) -and ([string]$record.brokerStop.stopState -cne 'absent')) {
+            $record.brokerStart = Start-PerfyServiceBounded -Name $BrokerName -Seconds 120 -SettleSeconds 10
+            Add-PerfyStep -Result $Result -Name 'broker-restart' -Ok ([bool]$record.brokerStart.restarted) -Detail $(if ($record.brokerStart.restarted) { 'Running' } else { [string]$record.brokerStart.restartError })
+        }
+        else { Add-PerfyStep -Result $Result -Name 'broker-restart' -Ok $true -Detail $(if ($stopIt) { 'absent: nothing to start' } else { 'WhatIf' }) }
+    }
+    foreach ($name in (Get-PerfyRmProbeResultFile -Variant $variant)) {
+        $source = Join-Path $probe $name
+        if (-not $WhatIfPreference -and -not (Test-Path -LiteralPath $source -PathType Leaf)) { continue }
+        $null = Copy-PerfyFileNew -Source $source -Destination (Join-Path $ResultFolder ('rmsdk-diag-' + $name))
+        $null = $record.copied.Add($name)
+    }
+    $meaning = @{ '0' = 'ok'; '4' = 'DriverNotRunning'; '5' = 'Disabled{UnexpectedSideEffect}'; '6' = 'no diagnostic variant succeeded' }
+    $code = [string]$task.exitCode
+    $text = if ($meaning.ContainsKey($code)) { $meaning[$code] } else { 'exit code ' + $code }
+    Add-PerfyStep -Result $Result -Name 'rmsdk-diag' -Ok ((Test-PerfyStagedTaskRecord -Record $task) -or [bool]$WhatIfPreference) -Detail ($text + '; ' + ($task | ConvertTo-Json -Compress))
+    $record.clientsAfter = & $clientReader
+    Add-PerfyStep -Result $Result -Name 'sdk-clients-after' -Ok $true -Detail (Format-PerfySdkClient -Clients $record.clientsAfter)
+}
+
 function Assert-PerfyPathAclHeld {
     <#
     .SYNOPSIS
@@ -3434,8 +3604,9 @@ $script:WindowMitigationsNever = @('SystemCall.DisableWin32kSystemCalls')
 function Test-PerfyReaderSidShape {
     <#
     .SYNOPSIS
-    Returns $true for S-1-5-21-<a>-<b>-<c>-<rid> with four canonical 32-bit decimal parts (no leading zero),
-    the shape the custom action accepts (setup/jobs.rs valid_reader_shape), so a bad SID fails before msiexec.
+    Returns $true for S-1-5-21-<a>-<b>-<c>-<rid> or S-1-12-1-<a>-<b>-<c>-<d> (Microsoft Entra ID, item 211) with four
+    canonical 32-bit decimal parts (no leading zero), the shape the custom action accepts (setup/jobs.rs
+    valid_reader_shape), so a bad SID fails before msiexec. Both prefixes have 9 characters.
     #>
     [CmdletBinding()]
     [OutputType([bool])]
@@ -3512,9 +3683,10 @@ function Get-PerfyMsiexecArgument {
     .SYNOPSIS
     The msiexec arguments of a staged run (SG2-40, architecture.md 7.7). Install: /i <package> /qn /norestart
     /l*vx <log> READER_SID=<sid> ADDLOCAL=Core[,<features>] (Core named explicitly, so an ADDLOCAL list never
-    leaves it out), and RMSDK_DIR=<dir> exactly when Broker is selected, with the one folder the custom action
-    accepts (SG3b-10), then PAWNIO_DIR=<dir> when -PawnioDir is given, only with Broker and only the pinned PawnIO
-    folder (M9.14). Uninstall: /x <ProductCode> /qn /norestart /l*vx <log> [PERFY_PURGE=1].
+    leaves it out), and with Broker RMSDK_DIR=<dir> (the one folder the custom action accepts, SG3b-10) when
+    -RmsdkDir is given, PAWNIO_DIR=<dir> (the pinned PawnIO folder only, M9.14) when -PawnioDir is given, and at
+    least one of them (item 211: PawnIO alone, without the AMD SDK). Uninstall: /x <ProductCode> /qn /norestart
+    /l*vx <log> [PERFY_PURGE=1].
     #>
     [CmdletBinding()]
     [OutputType([string[]])]
@@ -3531,7 +3703,7 @@ function Get-PerfyMsiexecArgument {
     )
     if ($Log -cnotmatch '\A[A-Za-z]:\\[A-Za-z0-9 ._\\-]+\.log\z') { throw 'the log path is not a plain local .log path' }
     if ($Operation -ceq 'Install') {
-        if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'READER_SID is not a canonical S-1-5-21 account SID' }
+        if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'READER_SID is not a canonical account SID (S-1-5-21 or S-1-12-1)' }
         if ($Package -cnotmatch '\A[A-Za-z]:\\[A-Za-z0-9 ._\\-]+\.msi\z') { throw 'the package path is not a plain local .msi path' }
         foreach ($f in $Features) {
             if (@('FrameTiming', 'Broker') -cnotcontains $f) { throw ('unknown feature ' + $f) }
@@ -3539,8 +3711,9 @@ function Get-PerfyMsiexecArgument {
         $list = (@('Core') + @($Features | Select-Object -Unique)) -join ','
         $arguments = @('/i', $Package, '/qn', '/norestart', '/l*vx', $Log, ('READER_SID=' + $ReaderSid), ('ADDLOCAL=' + $list))
         if ($Features -ccontains 'Broker') {
-            if ($RmsdkDir -cne $script:PerfyRmsdkDir) { throw ('the Broker feature needs RMSDK_DIR=' + $script:PerfyRmsdkDir + ', the folder the custom action accepts') }
-            $arguments += ('RMSDK_DIR=' + $RmsdkDir)
+            if (($RmsdkDir -eq '') -and ($PawnioDir -eq '')) { throw ('the Broker feature needs RMSDK_DIR=' + $script:PerfyRmsdkDir + ' or PAWNIO_DIR=' + $script:PerfyPawnioDir) }
+            if (($RmsdkDir -ne '') -and ($RmsdkDir -cne $script:PerfyRmsdkDir)) { throw ('RMSDK_DIR may only be ' + $script:PerfyRmsdkDir + ', the folder the custom action accepts') }
+            if ($RmsdkDir -ne '') { $arguments += ('RMSDK_DIR=' + $RmsdkDir) }
             if ($PawnioDir -ne '') {
                 if ($PawnioDir -cne $script:PerfyPawnioDir) { throw ('PAWNIO_DIR may only be ' + $script:PerfyPawnioDir + ', the folder the custom action accepts') }
                 $arguments += ('PAWNIO_DIR=' + $PawnioDir)
@@ -4329,7 +4502,8 @@ function Get-PerfyInstalledStateProblem {
     Problems of a machine state after an install (SG2-43, SG2-49 to SG2-51, architecture.md 7.8 MSI-T1): only the
     Perfy service (PerfyBroker only with Broker), 558 always, 559 with FrameTiming only, 544 never, ReaderSid the
     reader, no Setup subkey, the key's protected DACL, the Run value, the event source, one product. With Broker:
-    RmsdkDir the pinned SDK folder, PawnioDir exactly -PawnioDir ('' = absent; M9.14), no RmsdkDisabled and no
+    RmsdkDir exactly -RmsdkDir (the pinned SDK folder by default, '' = absent: item 211, PawnIO alone on a CPU
+    that is not AMD's), PawnioDir exactly -PawnioDir ('' = absent; M9.14), no RmsdkDisabled and no
     PawnioDisabled, except a mark named in -PriorMarks (set before the step: a recorded prior state with its own
     step prior-<mark>, Add-PerfyPriorMarkStep, not a side effect of this step; UPGRADE-PRIOR-OFF, BC-2860). Without
     Broker: no PerfyBroker event source, and RmsdkDir and PawnioDir absent (SG5-F14; RmsdkDisabled and
@@ -4341,6 +4515,7 @@ function Get-PerfyInstalledStateProblem {
         [Parameter(Mandatory)][System.Collections.IDictionary]$State,
         [Parameter(Mandatory)][string]$ReaderSid,
         [string[]]$Features = @(),
+        [string]$RmsdkDir = $script:PerfyRmsdkDir,
         [string]$PawnioDir = '',
         [AllowEmptyCollection()][string[]]$PriorMarks = @()
     )
@@ -4364,16 +4539,22 @@ function Get-PerfyInstalledStateProblem {
         if ($key.dacl -cne $want) { $null = $out.Add('HKLM\SOFTWARE\Perfy has ' + $key.dacl + ', not ' + $want) }
     }
     if ($State.runValue -cne $script:PerfyRunValue) { $null = $out.Add('the Run value is ' + [string]$State.runValue) }
-    if ($null -eq $State.eventSource -or $State.eventSource.messageFile -cne 'C:\Program Files\Perfy\perfy-collector.exe' -or [int]$State.eventSource.types -ne 7) {
+    # #145: both sources name .NET's message file, read unexpanded (perfy_win::eventlog::MESSAGE_FILE_IN_WINDOWS).
+    if ($null -eq $State.eventSource -or $State.eventSource.messageFile -cne $script:PerfyEventMessageFile -or [int]$State.eventSource.types -ne 7) {
         $null = $out.Add('the event source is not as designed')
     }
     if ($Features -ccontains 'Broker') {
         $b = if ($State.Contains('brokerEventSource')) { $State.brokerEventSource } else { $null }
-        if ($null -eq $b -or $b.messageFile -cne 'C:\Program Files\Perfy\perfy-broker.exe' -or [int]$b.types -ne 7) {
+        if ($null -eq $b -or $b.messageFile -cne $script:PerfyEventMessageFile -or [int]$b.types -ne 7) {
             $null = $out.Add('the PerfyBroker event source is not as designed')
         }
         if ($null -ne $key) {
-            if ($key.rmsdkDir -cne $script:PerfyRmsdkDir) { $null = $out.Add('RmsdkDir is ' + $key.rmsdkDir + ', not ' + $script:PerfyRmsdkDir) }
+            $rmsdk = if ($key.Contains('rmsdkDir')) { [string]$key.rmsdkDir } else { '' }
+            if ($rmsdk -cne $RmsdkDir) {
+                $have = if ($rmsdk -eq '') { 'absent' } else { $rmsdk }
+                $want = if ($RmsdkDir -eq '') { 'absent' } else { $RmsdkDir }
+                $null = $out.Add('RmsdkDir is ' + $have + ', not ' + $want)
+            }
             # SG3b-07: an SDK side effect makes the broker write RmsdkDisabled.
             if ((@($key.values) -ccontains 'RmsdkDisabled') -and (@($PriorMarks) -cnotcontains 'RmsdkDisabled')) { $null = $out.Add('RmsdkDisabled is set: the broker disabled the SDK after a side effect') }
             $pawnio = if ($key.Contains('pawnioDir')) { [string]$key.pawnioDir } else { '' }
@@ -4627,7 +4808,7 @@ function Invoke-PerfyMsiInstallStep {
     )
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'PolicyLocation', 'Products', 'InstalledFeatures'
-    if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'ReaderSid is not a canonical S-1-5-21 account SID' }
+    if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'ReaderSid is not a canonical account SID (S-1-5-21 or S-1-12-1)' }
     # R4-F04, R6-F01: the unreadable-feature-state rule, before the features are chosen; this step names no Broker.
     $unread = Get-PerfyFeatureReadProblem -Products $Products -Installed $InstalledFeatures -AddFrameTiming:$AddFrameTiming
     if ($unread -ne '') { throw $unread }
@@ -5316,6 +5497,55 @@ function Get-PerfyMsiLogProblem {
     return [string[]]@($out)
 }
 
+# #145: the EventMessageFile both Perfy event sources register, as the installer writes it (REG_EXPAND_SZ, read
+# unexpanded).
+$script:PerfyEventMessageFile = '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll'
+
+# #145: the Application log's events of the Perfy sources, read raw. Windows cannot format them: the message files
+# the sources register had no message table (error 1813, "The specified resource type cannot be found in the image
+# file"), and Get-WinEvent, which formats every event, throws on them. The inserted strings and the numeric level need
+# no formatting.
+function Read-PerfyApplicationEvent {
+    <#
+    .SYNOPSIS
+    The events of -LogName (the Application log; another only in tests) that match -XPath, newest first, at most
+    -Max: id, level (as a word from its number), time (UTC, invariant) and the inserted strings joined by " | ". Read
+    with EventLogReader, without message formatting. Throws when the log cannot be read, whatever the caller's
+    error preference.
+    #>
+    [CmdletBinding()]
+    [OutputType([object[]])]
+    param(
+        [Parameter(Mandatory)][string]$XPath,
+        [Parameter(Mandatory)][ValidateRange(1, 10000)][int]$Max,
+        [ValidateSet('Application', 'Security')][string]$LogName = 'Application'
+    )
+    # Review M2: a failed read throws whatever the caller's error preference (a .NET error in a statement would
+    # otherwise end only that statement, and an empty list could clear a hold).
+    try {
+        $query = New-Object -TypeName System.Diagnostics.Eventing.Reader.EventLogQuery -ArgumentList $LogName, ([System.Diagnostics.Eventing.Reader.PathType]::LogName), $XPath -ErrorAction Stop
+        $query.ReverseDirection = $true
+        $reader = New-Object -TypeName System.Diagnostics.Eventing.Reader.EventLogReader -ArgumentList $query -ErrorAction Stop
+    }
+    catch { throw }
+    $out = New-Object -TypeName System.Collections.ArrayList
+    try {
+        while ($out.Count -lt $Max) {
+            $e = $reader.ReadEvent()
+            if ($null -eq $e) { break }
+            try {
+                $level = switch ([int]$e.Level) { 1 { 'Critical' } 2 { 'Error' } 3 { 'Warning' } 4 { 'Information' } 5 { 'Verbose' } default { 'Level ' + [string]$e.Level } }
+                $time = if ($null -eq $e.TimeCreated) { '' } else { $e.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture) }
+                $null = $out.Add([ordered]@{ id = $e.Id; level = $level; timeUtc = $time; text = (@($e.Properties | ForEach-Object { [string]$_.Value }) -join ' | ') })
+            }
+            finally { $e.Dispose() }
+        }
+    }
+    catch { throw }
+    finally { $reader.Dispose() }
+    return @($out.ToArray())
+}
+
 function Get-PerfyBrokerEvent {
     <#
     .SYNOPSIS
@@ -5325,14 +5555,12 @@ function Get-PerfyBrokerEvent {
     [CmdletBinding()]
     [OutputType([object[]])]
     param([Parameter(Mandatory)][datetime]$Since)
-    Import-Module ($PSHOME + '\Modules\Microsoft.PowerShell.Diagnostics')
     # An XPath filter: a provider name in -FilterHashtable must be registered, which PerfyBroker is not before the install.
     $utc = $Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture)
     $xpath = "*[System[Provider[@Name='PerfyBroker'] and TimeCreated[@SystemTime>='" + $utc + "']]]"
-    $events = @(Get-WinEvent -LogName 'Application' -FilterXPath $xpath -MaxEvents 50 -ErrorAction SilentlyContinue)
-    return @($events | ForEach-Object {
-            [ordered]@{ id = $_.Id; level = [string]$_.LevelDisplayName; timeUtc = $_.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture); text = (@($_.Properties | ForEach-Object { [string]$_.Value }) -join ' | ') }
-        })
+    # #145: a read that fails is named in the review, not returned as no event (it was silent before).
+    try { return @(Read-PerfyApplicationEvent -XPath $xpath -Max 50) }
+    catch { return @([ordered]@{ id = 0; level = 'Error'; timeUtc = ''; text = 'the PerfyBroker events could not be read: ' + $_.Exception.Message }) }
 }
 
 # ADM-SR-07: the most error events Get-PerfyBrokerHoldEvent reads; a read that returns this many may have lost the
@@ -5359,17 +5587,10 @@ function Get-PerfyBrokerHoldEvent {
         Import-Module ($PSHOME + '\Modules\CimCmdlets')
         $since = ([datetime](Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime).ToUniversalTime()
     }
-    Import-Module ($PSHOME + '\Modules\Microsoft.PowerShell.Diagnostics')
     $utc = $since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [System.Globalization.CultureInfo]::InvariantCulture)
     $xpath = "*[System[Provider[@Name='PerfyBroker'] and (EventID=3) and TimeCreated[@SystemTime>='" + $utc + "']]]"
-    try { $events = @(Get-WinEvent -LogName 'Application' -FilterXPath $xpath -MaxEvents $script:BrokerHoldEventCap -ErrorAction Stop) }
-    catch {
-        if ([string]$_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { return @() }
-        throw
-    }
-    return @($events | ForEach-Object {
-            [ordered]@{ id = $_.Id; level = [string]$_.LevelDisplayName; timeUtc = $_.TimeCreated.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture); text = (@($_.Properties | ForEach-Object { [string]$_.Value }) -join ' | ') }
-        })
+    # #145: read raw (no message formatting); no matching event is an empty list, a failed read throws.
+    return @(Read-PerfyApplicationEvent -XPath $xpath -Max $script:BrokerHoldEventCap)
 }
 
 function Get-PerfyUnwrittenHoldProblem {
@@ -5471,9 +5692,10 @@ function Get-PerfyHelperRunningProblem {
     the Ryzen Master driver, the PawnIO helper with the PawnIO driver, SG5-F11). While the pinned driver runs, the
     helper must have reached Running
     after a passed side-effect check, holding SeChangeNotifyPrivilege only (SG3b-03), and the newest state event
-    must still be Running (SG5-F10: a later Unavailable or Disabled state is not hidden by the verified start).
-    With the driver not running the broker reports DriverNotRunning and starts no helper: no problem, the state is
-    recorded.
+    must still be Running (SG5-F10: a later Unavailable or Disabled state is not hidden by the verified start),
+    except an outside read failure (Test-PerfyEvidenceOutside, HELPER-OUTSIDE): the helper started, passed its check
+    and retries, and the state is recorded. With the driver not running the broker reports DriverNotRunning and
+    starts no helper: no problem, the state is recorded.
     #>
     [CmdletBinding()]
     [OutputType([string[]])]
@@ -5491,10 +5713,57 @@ function Get-PerfyHelperRunningProblem {
     if ($Evidence.running -and ([string]$Evidence.privileges -cne 'SeChangeNotifyPrivilege')) {
         $null = $out.Add('the helper holds privileges ' + [string]$Evidence.privileges + ', not SeChangeNotifyPrivilege only')
     }
-    if ($Evidence.running -and -not ([string]$Evidence.state).StartsWith($source + ': Running', [System.StringComparison]::Ordinal)) {
+    if ($Evidence.running -and -not ([string]$Evidence.state).StartsWith($source + ': Running', [System.StringComparison]::Ordinal) -and -not (Test-PerfyEvidenceOutside -Evidence $Evidence)) {
         $null = $out.Add('the newest ' + $source + ' state after the verified start is not Running: ' + [string]$Evidence.state)
     }
     return [string[]]@($out)
+}
+
+function Test-PerfyEvidenceOutside {
+    <#
+    .SYNOPSIS
+    HELPER-OUTSIDE (BC-2911): whether the newest state event of a helper source (Get-PerfyRmsdkEvidence) is a read
+    failure caused outside the installation, after a verified start. An allow-list, because Unavailable (Transient)
+    is also the broker's reason for a helper that crashed or broke the protocol (review M1 of #154): only
+    "<source>: Unavailable (Contended)" (another tool holds the bus, DEC-118) and the two non-fatal read failures of
+    the rmsdk helper, "rmsdk: Unavailable (Transient): GetCPUParameters: Sdk(" (the SDK returned an error status) and
+    "...: GetCPUParameters: not readings (" (a record refused, #152), seen while AMD Software's CPUMetricsServer.exe
+    holds the SDK. The helper is alive and retries, so an install or re-enable step records the state instead of
+    failing. A structured exception (Seh), an exit, a protocol breach, every other Transient detail, Disabled,
+    CrashLoop, Hung and Panicked still fail (SG5-F10). Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([AllowNull()][System.Collections.IDictionary]$Evidence)
+    if (($null -eq $Evidence) -or -not [bool]$Evidence.running) { return $false }
+    $source = if ($Evidence.Contains('source')) { [string]$Evidence.source } else { 'rmsdk' }
+    $state = [string]$Evidence.state
+    $allowed = @($source + ': Unavailable (Contended)')
+    if ($source -ceq 'rmsdk') {
+        $allowed += 'rmsdk: Unavailable (Transient): GetCPUParameters: Sdk('
+        $allowed += 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings ('
+    }
+    foreach ($prefix in $allowed) {
+        if ($state.StartsWith($prefix, [System.StringComparison]::Ordinal)) { return $true }
+    }
+    return $false
+}
+
+function Get-PerfyHelperRunningDetail {
+    <#
+    .SYNOPSIS
+    The detail of a passed helper-running step: "last state: <state>", and for an outside read failure
+    (Test-PerfyEvidenceOutside) the note that it is recorded, not failed, so the result still says that the
+    readings are missing. Pure.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Evidence)
+    $detail = 'last state: ' + [string]$Evidence.state
+    if (Test-PerfyEvidenceOutside -Evidence $Evidence) {
+        $detail += '; recorded, not failed: the helper started and passed its check, and its reads fail for a reason outside the installation (HELPER-OUTSIDE)'
+    }
+    return $detail
 }
 
 function Test-PerfyEvidenceContended {
@@ -5559,38 +5828,62 @@ function Wait-PerfyBrokerEvidence {
     return [pscustomobject]@{ events = $events; evidence = $evidence; pawnio = $pawnioEvidence; waitedSeconds = [int]$sw.Elapsed.TotalSeconds; contendedSeen = [string[]]@($seen) }
 }
 
+function Get-PerfyHelperDisabledState {
+    <#
+    .SYNOPSIS
+    The parts of HKLM\SOFTWARE\Perfy (SOFTWARE\Perfy, 64-bit view, read-only) for the re-enable step of -Source
+    (DEC-154, DEC-176): {keyExists, <pawnioDir|rmsdkDir>, disabledPresent, disabledText}. The mark (PawnioDisabled,
+    RmsdkDisabled) is the broker's record of a side effect (broker::settings): its text alone keeps the helper off
+    until an administrator deletes the value.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Collections.Specialized.OrderedDictionary])]
+    param([Parameter(Mandatory)][ValidateSet('pawnio', 'rmsdk')][string]$Source)
+    # Review L2: ValidateSet ignores case, the comparisons downstream do not.
+    $Source = $Source.ToLowerInvariant()
+    $t = $script:PerfyHelperReenable[$Source]
+    $lm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    $key = $lm.OpenSubKey($script:PerfyKey)
+    $out = [ordered]@{ keyExists = $false }
+    if ($null -eq $key) {
+        $out[$t.dirKey] = ''
+        $out.disabledPresent = $false
+        $out.disabledText = ''
+        return $out
+    }
+    try {
+        $out.keyExists = $true
+        $out[$t.dirKey] = [string]$key.GetValue($t.dirValue, '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $out.disabledPresent = (@($key.GetValueNames()) -ccontains $t.mark)
+        $out.disabledText = [string]$key.GetValue($t.mark, '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        return $out
+    }
+    finally { $key.Dispose() }
+}
+
 function Get-PerfyPawnioDisabledState {
     <#
     .SYNOPSIS
-    The PawnIO parts of HKLM\SOFTWARE\Perfy (SOFTWARE\Perfy, 64-bit view, read-only) for the re-enable step
-    (DEC-154): {keyExists, pawnioDir, disabledPresent, disabledText}. PawnioDisabled is the broker's record
-    of a side effect (broker::settings): its text alone disables the PawnIO helper until an administrator
-    deletes the value.
+    Get-PerfyHelperDisabledState -Source pawnio: {keyExists, pawnioDir, disabledPresent, disabledText}.
     #>
     [CmdletBinding()]
     [OutputType([System.Collections.Specialized.OrderedDictionary])]
     param()
-    $lm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
-    $key = $lm.OpenSubKey($script:PerfyKey)
-    if ($null -eq $key) {
-        return [ordered]@{ keyExists = $false; pawnioDir = ''; disabledPresent = $false; disabledText = '' }
-    }
-    try {
-        return [ordered]@{
-            keyExists       = $true
-            pawnioDir       = [string]$key.GetValue('PawnioDir', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-            disabledPresent = (@($key.GetValueNames()) -ccontains 'PawnioDisabled')
-            disabledText    = [string]$key.GetValue('PawnioDisabled', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-        }
-    }
-    finally { $key.Dispose() }
+    return Get-PerfyHelperDisabledState -Source pawnio
 }
 
 # UPGRADE-PRIOR-OFF (BC-2860): the broker's side-effect marks in HKLM\SOFTWARE\Perfy (broker::settings), the helper
 # source each one keeps off, the upgrade step that judges that helper, and how the mark is cleared.
 $script:PerfyDisabledMarks = [ordered]@{
-    RmsdkDisabled  = [ordered]@{ source = 'rmsdk'; step = 'helper-running'; clear = 'an administrator deletes the value to turn the source back on (no staged step clears it)' }
+    RmsdkDisabled  = [ordered]@{ source = 'rmsdk'; step = 'helper-running'; clear = 'run the staged step rmsdk-reenable to turn the Ryzen Master SDK back on' }
     PawnioDisabled = [ordered]@{ source = 'pawnio'; step = 'pawnio-helper-running'; clear = 'run the staged step pawnio-reenable to turn PawnIO back on' }
+}
+
+# DEC-154, DEC-176 (3): what the re-enable step of each helper source clears, checks and waits for: the mark, the folder
+# setting and its pinned value, the result step names, and the pinned driver whose state the running judgement reads.
+$script:PerfyHelperReenable = [ordered]@{
+    pawnio = [ordered]@{ mark = 'PawnioDisabled'; dirValue = 'PawnioDir'; dirKey = 'pawnioDir'; dir = $script:PerfyPawnioDir; step = 'pawnio-reenable'; dirStep = 'pawnio-dir'; running = 'pawnio-helper-running'; driver = 'PawnIO'; firstStep = 'msi-upgrade-pawnio' }
+    rmsdk  = [ordered]@{ mark = 'RmsdkDisabled'; dirValue = 'RmsdkDir'; dirKey = 'rmsdkDir'; dir = $script:PerfyRmsdkDir; step = 'rmsdk-reenable'; dirStep = 'rmsdk-dir'; running = 'rmsdk-helper-running'; driver = $script:PerfyRmsdkDriverService; firstStep = 'msi-upgrade' }
 }
 
 function Get-PerfyDisabledMark {
@@ -5734,32 +6027,78 @@ function Add-PerfyLateMarkedHelperProblem {
     $Result.helperRolesEnd = $roles
     $null = Add-PerfyMarkedHelperProblem -Result $Result -Roles $roles -PriorMarks $PriorMarks -AfterValues $AfterValues
 }
+function Clear-PerfyHelperDisabled {
+    <#
+    .SYNOPSIS
+    Deletes the mark of -Source (PawnioDisabled, RmsdkDisabled) from HKLM\SOFTWARE\Perfy (64-bit view) and reads back
+    that it is gone: the one write of the re-enable steps (DEC-154, DEC-176). Returns whether the value is absent
+    afterwards. -WhatIf deletes nothing and returns $false.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][ValidateSet('pawnio', 'rmsdk')][string]$Source)
+    # Review L2: ValidateSet ignores case, the comparisons downstream do not.
+    $Source = $Source.ToLowerInvariant()
+    $mark = [string]$script:PerfyHelperReenable[$Source].mark
+    if (-not $PSCmdlet.ShouldProcess('HKLM\' + $script:PerfyKey + '\' + $mark, 'delete the value (re-enable the ' + $Source + ' helper)')) { return $false }
+    $lm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    $key = $lm.OpenSubKey($script:PerfyKey, $true)
+    if ($null -eq $key) { throw ('HKLM\' + $script:PerfyKey + ' does not exist') }
+    try { $key.DeleteValue($mark, $false) }
+    finally { $key.Dispose() }
+    return (-not (Get-PerfyHelperDisabledState -Source $Source).disabledPresent)
+}
+
 function Clear-PerfyPawnioDisabled {
     <#
     .SYNOPSIS
-    Deletes PawnioDisabled from HKLM\SOFTWARE\Perfy (64-bit view) and reads back that it is gone: the one
-    write of the pawnio-reenable step (DEC-154). Returns whether the value is absent afterwards. -WhatIf
-    deletes nothing and returns $false.
+    Clear-PerfyHelperDisabled -Source pawnio.
     #>
     [CmdletBinding(SupportsShouldProcess)]
     [OutputType([bool])]
     param()
-    if (-not $PSCmdlet.ShouldProcess('HKLM\' + $script:PerfyKey + '\PawnioDisabled', 'delete the value (re-enable the PawnIO helper)')) { return $false }
-    $lm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
-    $key = $lm.OpenSubKey($script:PerfyKey, $true)
-    if ($null -eq $key) { throw ('HKLM\' + $script:PerfyKey + ' does not exist') }
-    try { $key.DeleteValue('PawnioDisabled', $false) }
-    finally { $key.Dispose() }
-    return (-not (Get-PerfyPawnioDisabledState).disabledPresent)
+    return Clear-PerfyHelperDisabled -Source pawnio -WhatIf:$WhatIfPreference
+}
+
+function Wait-PerfyHelperEvidence {
+    <#
+    .SYNOPSIS
+    Waits up to -TimeoutSeconds for the broker events of a verified helper start of -Source (Get-PerfyRmsdkEvidence:
+    running, and the newest state of that source still a Running one), polling the Application log since -Since;
+    returns {events, <source>, waitedSeconds}. A transient Contended state (BC-350) is waited through like any other
+    not-yet-Running state; the final judgement is Get-PerfyHelperRunningProblem's.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][ValidateSet('pawnio', 'rmsdk')][string]$Source,
+        [Parameter(Mandatory)][datetime]$Since,
+        [ValidateRange(0, 300)][int]$TimeoutSeconds = 120,
+        [scriptblock]$Read,
+        [ValidateRange(1, 1000)][int]$PollMilliseconds = 1000
+    )
+    # BC-171: test seams only.
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Read', 'PollMilliseconds'
+    # Review L2: ValidateSet ignores case, the comparisons downstream do not.
+    $Source = $Source.ToLowerInvariant()
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    do {
+        $events = @(if ($null -ne $Read) { & $Read $Since } else { Get-PerfyBrokerEvent -Since $Since })
+        $evidence = Get-PerfyRmsdkEvidence -Events $events -Source $Source
+        if ($evidence.running -and ([string]$evidence.state).StartsWith($Source + ': Running', [System.StringComparison]::Ordinal)) { break }
+        if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) { break }
+        Start-Sleep -Milliseconds $PollMilliseconds
+    } while ($true)
+    $out = [ordered]@{ events = $events }
+    $out[$Source] = $evidence
+    $out.waitedSeconds = [int]$sw.Elapsed.TotalSeconds
+    return [pscustomobject]$out
 }
 
 function Wait-PerfyPawnioEvidence {
     <#
     .SYNOPSIS
-    Waits up to -TimeoutSeconds for the broker events of a verified PawnIO helper start (Get-PerfyRmsdkEvidence
-    with -Source pawnio: running, and the newest pawnio state still a Running one), polling the Application
-    log since -Since; returns {events, pawnio, waitedSeconds}. A transient Contended state (BC-350) is waited
-    through like any other not-yet-Running state; the final judgement is Get-PerfyHelperRunningProblem's.
+    Wait-PerfyHelperEvidence -Source pawnio: {events, pawnio, waitedSeconds}.
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -5769,23 +6108,14 @@ function Wait-PerfyPawnioEvidence {
         [scriptblock]$Read,
         [ValidateRange(1, 1000)][int]$PollMilliseconds = 1000
     )
-    # BC-171: test seams only.
-    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Read', 'PollMilliseconds'
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    do {
-        $events = @(if ($null -ne $Read) { & $Read $Since } else { Get-PerfyBrokerEvent -Since $Since })
-        $pawnio = Get-PerfyRmsdkEvidence -Events $events -Source pawnio
-        if ($pawnio.running -and ([string]$pawnio.state).StartsWith('pawnio: Running', [System.StringComparison]::Ordinal)) { break }
-        if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) { break }
-        Start-Sleep -Milliseconds $PollMilliseconds
-    } while ($true)
-    return [pscustomobject]@{ events = $events; pawnio = $pawnio; waitedSeconds = [int]$sw.Elapsed.TotalSeconds }
+    return Wait-PerfyHelperEvidence -Source pawnio @PSBoundParameters
 }
 
-function Invoke-PerfyPawnioReenableStep {
+function Invoke-PerfyHelperReenableStep {
     <#
     .SYNOPSIS
-    The pawnio-reenable step (DEC-154, BC-2512): clears PawnioDisabled - the broker's admin record of a
+    The re-enable step of -Source (pawnio: pawnio-reenable, DEC-154, BC-2512; rmsdk: rmsdk-reenable, DEC-176), here
+    described for PawnIO: clears PawnioDisabled - the broker's admin record of a
     side effect, deleted by an administrator to re-enable the source (supervisor gate 1) - and proves the
     broker then starts its PawnIO helper to a verified Running, without restarting the broker: the
     supervisor re-reads the value on its recheck cycle. Steps: settings-before (the key, PawnioDir and the
@@ -5802,6 +6132,7 @@ function Invoke-PerfyPawnioReenableStep {
     #>
     [CmdletBinding(SupportsShouldProcess)]
     param(
+        [Parameter(Mandatory)][ValidateSet('pawnio', 'rmsdk')][string]$Source,
         [Parameter(Mandatory)][System.Collections.IDictionary]$Result,
         [ValidateRange(0, 300)][int]$TimeoutSeconds = 120,
         [scriptblock]$ReadState,
@@ -5813,25 +6144,29 @@ function Invoke-PerfyPawnioReenableStep {
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'ReadState', 'ClearMark', 'WaitEvidence', 'ReadDriver', 'ReadHold'
     if ($null -eq $ReadHold) { $ReadHold = { Get-PerfyBrokerHoldEvent } }
-    if ($null -eq $ReadState) { $ReadState = { Get-PerfyPawnioDisabledState } }
-    if ($null -eq $ClearMark) { $ClearMark = { Clear-PerfyPawnioDisabled } }
-    if ($null -eq $WaitEvidence) { $WaitEvidence = { param($since) Wait-PerfyPawnioEvidence -Since $since -TimeoutSeconds $TimeoutSeconds } }
-    if ($null -eq $ReadDriver) { $ReadDriver = { Get-PerfyDriverState -Name 'PawnIO' } }
+    # Review L2: ValidateSet ignores case, the comparisons downstream do not.
+    $Source = $Source.ToLowerInvariant()
+    $t = $script:PerfyHelperReenable[$Source]
+    if ($null -eq $ReadState) { $ReadState = { Get-PerfyHelperDisabledState -Source $Source } }
+    if ($null -eq $ClearMark) { $ClearMark = { Clear-PerfyHelperDisabled -Source $Source } }
+    if ($null -eq $WaitEvidence) { $WaitEvidence = { param($since) Wait-PerfyHelperEvidence -Source $Source -Since $since -TimeoutSeconds $TimeoutSeconds } }
+    if ($null -eq $ReadDriver) { $ReadDriver = { Get-PerfyDriverState -Name $t.driver } }
     $before = & $ReadState
     $Result.before = $before
     $beforeDetail = if (-not [bool]$before.keyExists) { 'HKLM\' + $script:PerfyKey + ' does not exist' }
-    elseif ([bool]$before.disabledPresent) { 'PawnioDir=' + [string]$before.pawnioDir + '; PawnioDisabled=' + [string]$before.disabledText }
-    else { 'PawnioDir=' + [string]$before.pawnioDir + '; PawnioDisabled absent' }
+    elseif ([bool]$before.disabledPresent) { $t.dirValue + '=' + [string]$before[$t.dirKey] + '; ' + $t.mark + '=' + [string]$before.disabledText }
+    else { $t.dirValue + '=' + [string]$before[$t.dirKey] + '; ' + $t.mark + ' absent' }
     Add-PerfyStep -Result $Result -Name 'settings-before' -Ok ([bool]$before.keyExists) -Detail $beforeDetail
     if (-not [bool]$before.keyExists) { return }
-    if ([string]$before.pawnioDir -cne $script:PerfyPawnioDir) {
-        Add-PerfyStep -Result $Result -Name 'pawnio-dir' -Ok $false -Detail ('PawnioDir is ' + [string]$before.pawnioDir + ', not ' + $script:PerfyPawnioDir + ': nothing was cleared; run msi-upgrade-pawnio first')
+    if ([string]$before[$t.dirKey] -cne [string]$t.dir) {
+        Add-PerfyStep -Result $Result -Name $t.dirStep -Ok $false -Detail ($t.dirValue + ' is ' + [string]$before[$t.dirKey] + ', not ' + [string]$t.dir + ': nothing was cleared; run ' + $t.firstStep + ' first')
         return
     }
     # ADM-SR-01: a PawnIO stop the broker holds only in memory is not ended by deleting the mark; nothing is cleared.
     # ADM-SR-07: whether the stop is recorded comes from the key read above, never from an event.
-    $present = if ([bool]$before.disabledPresent) { [ordered]@{ PawnioDisabled = [string]$before.disabledText } } else { [ordered]@{} }
-    $hold = @(Get-PerfyUnwrittenHoldProblem -Events @(& $ReadHold) -Marks $present -Source pawnio)
+    $present = [ordered]@{}
+    if ([bool]$before.disabledPresent) { $present[$t.mark] = [string]$before.disabledText }
+    $hold = @(Get-PerfyUnwrittenHoldProblem -Events @(& $ReadHold) -Marks $present -Source $Source)
     if ($hold.Count -gt 0) {
         Add-PerfyStep -Result $Result -Name 'unwritten-hold' -Ok $false -Detail (($hold -join '; ') + '; nothing was cleared')
         return
@@ -5840,30 +6175,79 @@ function Invoke-PerfyPawnioReenableStep {
     $Result.clearedAtUtc = $clearedAt.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
     if ([bool]$before.disabledPresent) {
         if ($WhatIfPreference) {
-            Add-PerfyStep -Result $Result -Name 'pawnio-reenable' -Ok $true -Detail 'PawnioDisabled would be deleted'
+            Add-PerfyStep -Result $Result -Name $t.step -Ok $true -Detail ($t.mark + ' would be deleted')
             Add-PerfyStep -Result $Result -Name 'whatif' -Ok $true -Detail 'no registry value was deleted and nothing was waited for'
             return
         }
         $cleared = [bool](& $ClearMark)
-        Add-PerfyStep -Result $Result -Name 'pawnio-reenable' -Ok $cleared -Detail $(if ($cleared) { 'PawnioDisabled deleted and read back absent' } else { 'PawnioDisabled is still set after the delete' })
+        Add-PerfyStep -Result $Result -Name $t.step -Ok $cleared -Detail $(if ($cleared) { $t.mark + ' deleted and read back absent' } else { $t.mark + ' is still set after the delete' })
         if (-not $cleared) { return }
     }
     else {
-        Add-PerfyStep -Result $Result -Name 'pawnio-reenable' -Ok $true -Detail 'PawnioDisabled is not set; nothing to clear'
+        Add-PerfyStep -Result $Result -Name $t.step -Ok $true -Detail ($t.mark + ' is not set; nothing to clear')
         if ($WhatIfPreference) {
             Add-PerfyStep -Result $Result -Name 'whatif' -Ok $true -Detail 'nothing was waited for'
             return
         }
     }
     $wait = & $WaitEvidence $clearedAt
-    $Result.evidence = [ordered]@{ pawnio = $wait.pawnio; events = @($wait.events); waitedSeconds = [int]$wait.waitedSeconds }
-    $problems = @(Get-PerfyHelperRunningProblem -Evidence $wait.pawnio -Driver (& $ReadDriver))
-    Add-PerfyStep -Result $Result -Name 'pawnio-helper-running' -Ok ($problems.Count -eq 0) -Detail $(if ($problems.Count -eq 0) { [string]$wait.pawnio.state } else { $problems -join '; ' })
+    $evidence = $wait.$Source
+    $Result.evidence = [ordered]@{}
+    $Result.evidence[$Source] = $evidence
+    $Result.evidence.events = @($wait.events)
+    $Result.evidence.waitedSeconds = [int]$wait.waitedSeconds
+    $driver = & $ReadDriver
+    $problems = @(Get-PerfyHelperRunningProblem -Evidence $evidence -Driver $driver)
+    # Review L1: with the driver not running the broker starts no helper; the step says the start is not proven.
+    $runningDetail = if ($problems.Count -gt 0) { $problems -join '; ' }
+    elseif (-not [bool]$evidence.running) { 'not proven: the ' + [string]$t.driver + ' driver is ' + $(if ([bool]$driver.exists) { [string]$driver.state } else { 'not installed' }) + ', so the broker starts no helper' }
+    else { Get-PerfyHelperRunningDetail -Evidence $evidence }
+    Add-PerfyStep -Result $Result -Name $t.running -Ok ($problems.Count -eq 0) -Detail $runningDetail
     $after = & $ReadState
     $Result.after = $after
-    $afterOk = [bool]$after.keyExists -and (-not [bool]$after.disabledPresent) -and ([string]$after.pawnioDir -ceq $script:PerfyPawnioDir)
-    $afterDetail = if ([bool]$after.disabledPresent) { 'PawnioDisabled is set again: ' + [string]$after.disabledText } else { 'PawnioDisabled absent; PawnioDir=' + [string]$after.pawnioDir }
+    $afterOk = [bool]$after.keyExists -and (-not [bool]$after.disabledPresent) -and ([string]$after[$t.dirKey] -ceq [string]$t.dir)
+    $afterDetail = if ([bool]$after.disabledPresent) { $t.mark + ' is set again: ' + [string]$after.disabledText } else { $t.mark + ' absent; ' + $t.dirValue + '=' + [string]$after[$t.dirKey] }
     Add-PerfyStep -Result $Result -Name 'settings-after' -Ok $afterOk -Detail $afterDetail
+}
+
+function Invoke-PerfyPawnioReenableStep {
+    <#
+    .SYNOPSIS
+    The pawnio-reenable step: Invoke-PerfyHelperReenableStep -Source pawnio (DEC-154, BC-2512).
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Result,
+        [ValidateRange(0, 300)][int]$TimeoutSeconds = 120,
+        [scriptblock]$ReadState,
+        [scriptblock]$ClearMark,
+        [scriptblock]$WaitEvidence,
+        [scriptblock]$ReadDriver,
+        [scriptblock]$ReadHold
+    )
+    Invoke-PerfyHelperReenableStep -Source pawnio @PSBoundParameters
+}
+
+function Invoke-PerfyRmsdkReenableStep {
+    <#
+    .SYNOPSIS
+    The rmsdk-reenable step (DEC-176 (3)): Invoke-PerfyHelperReenableStep -Source rmsdk. Clears RmsdkDisabled, the
+    broker's admin record of an SDK side effect, and proves the broker then starts its Ryzen Master helper to a
+    verified Running (step rmsdk-helper-running, judged against the Ryzen Master driver's state), without a broker
+    restart. Steps: settings-before, rmsdk-reenable, rmsdk-helper-running, settings-after; rmsdk-dir when RmsdkDir is
+    not the pinned folder, unwritten-hold when the broker may hold an SDK stop only in memory (nothing is cleared then).
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Result,
+        [ValidateRange(0, 300)][int]$TimeoutSeconds = 120,
+        [scriptblock]$ReadState,
+        [scriptblock]$ClearMark,
+        [scriptblock]$WaitEvidence,
+        [scriptblock]$ReadDriver,
+        [scriptblock]$ReadHold
+    )
+    Invoke-PerfyHelperReenableStep -Source rmsdk @PSBoundParameters
 }
 
 function Test-PerfyRmsdkFolder {
@@ -5897,6 +6281,24 @@ function Test-PerfyPawnioFolder {
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Folder'
     return (Test-Path -LiteralPath (Join-Path $Folder 'PawnIOLib.dll') -PathType Leaf)
+}
+
+function Get-PerfyCpuVendor {
+    <#
+    .SYNOPSIS
+    The CPU vendor string of processor 0 (VendorIdentifier under HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0,
+    the value the package's own search PERFY_CPU_VENDOR reads; item 211), '' when it cannot be read. Read-only.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+    try {
+        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('HARDWARE\DESCRIPTION\System\CentralProcessor\0')
+        if ($null -eq $key) { return '' }
+        try { return [string]$key.GetValue('VendorIdentifier', '') }
+        finally { $key.Dispose() }
+    }
+    catch { return '' }
 }
 
 # SG4 C4: the frame-timing evidence, step frame-timing-evidence (DEC-121; gate-checklists.md SG4-01 to SG4-04; sensors.md 8). The
@@ -6255,51 +6657,97 @@ function Invoke-PerfyServiceStopWindow {
         # R6-F02 (BC-170): -NoWait. Without it Stop-Service waits for Stopped for as long as the service stays
         # StopPending (a collector that hangs while it ends its PresentMon child), with no limit of its own, so
         # neither this function's limit nor the restart below would be reached.
-        Stop-Service -Name $Name -NoWait -ErrorAction SilentlyContinue
-        $stopClock = [System.Diagnostics.Stopwatch]::StartNew()
-        do {
-            $state = Get-PerfyServiceRuntime -SettleSeconds 0 -Name $Name
-            if ((-not [bool]$state['exists']) -or ([string]$state['state'] -ceq 'Stopped')) { break }
-            Start-Sleep -Seconds 1
-        } while ($stopClock.Elapsed.TotalSeconds -lt $StopSeconds)
-        $Evidence.stopped = [bool]$state['exists'] -and ([string]$state['state'] -ceq 'Stopped')
-        $Evidence.stopState = if ([bool]$state['exists']) { [string]$state['state'] } else { 'absent' }
+        $stop = Stop-PerfyServiceBounded -Name $Name -Seconds $StopSeconds
+        $Evidence.stopped = $stop.stopped
+        $Evidence.stopState = $stop.stopState
         if ($null -ne $Read) { $null = & $Read $Evidence }
         else { Read-PerfyStoppedServiceEvidence -Evidence $Evidence -EtwBefore $EtwBefore }
     }
     finally {
         # Whatever happened above: the collector is never left stopped by this step.
         $Evidence.restartAttempted = $true
-        try {
-            # ServiceController.Start asks the SCM and returns (Start-Service waits for Running without a limit
-            # of its own, R6-F02); it throws for a service that is absent or still StopPending. R7-F01 (BC-170):
-            # a collector still StopPending when the read ends is waited for, and the start is retried, within
-            # twice -StopSeconds in all; a service already Running or StartPending is not started again.
-            $startClock = [System.Diagnostics.Stopwatch]::StartNew()
-            $startError = $null
-            do {
-                $running = Get-PerfyServiceRuntime -SettleSeconds 0 -Name $Name
-                if ((-not [bool]$running['exists']) -or ([string]$running['state'] -ceq 'Running')) { break }
-                if ([string]$running['state'] -ceq 'Stopped') {
-                    try {
-                        $controller = Get-Service -Name $Name -ErrorAction Stop
-                        try { $controller.Start() }
-                        finally { $controller.Dispose() }
-                        $startError = $null
-                    }
-                    catch { $startError = $_.Exception.Message }
-                }
-                Start-Sleep -Seconds 1
-            } while ($startClock.Elapsed.TotalSeconds -lt (2 * $StopSeconds))
-            $running = Get-PerfyServiceRuntime -SettleSeconds $SettleSeconds -Name $Name
-            $Evidence.restarted = [bool]$running['exists'] -and ([string]$running['state'] -ceq 'Running')
-            if ((-not $Evidence.restarted) -and ($null -ne $startError)) { $Evidence.restartError = $startError }
-            elseif (-not $Evidence.restarted) {
-                $Evidence.restartError = 'the service did not reach Running (state ' + [string]$running['state'] + ')'
-            }
-        }
-        catch { $Evidence.restartError = $_.Exception.Message }
+        $start = Start-PerfyServiceBounded -Name $Name -Seconds (2 * $StopSeconds) -SettleSeconds $SettleSeconds
+        $Evidence.restarted = $start.restarted
+        if ($null -ne $start.restartError) { $Evidence.restartError = $start.restartError }
     }
+}
+
+function Stop-PerfyServiceBounded {
+    <#
+    .SYNOPSIS
+    Asks the SCM to stop a service and waits up to -Seconds for Stopped. Returns {stopped, stopState} (stopState
+    'absent' for a service that does not exist). R6-F02 (BC-170): Stop-Service runs with -NoWait; without it,
+    Stop-Service waits for Stopped for as long as the service stays StopPending, with no limit of its own, so
+    neither this function's limit nor the caller's restart would be reached. Shared by
+    Invoke-PerfyServiceStopWindow and Invoke-PerfyRmsdkDiagStep (#148).
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][ValidatePattern('\A[A-Za-z0-9]+\z')][string]$Name,
+        [ValidateRange(1, 120)][int]$Seconds = 60
+    )
+    if (-not $PSCmdlet.ShouldProcess($Name, 'stop the service')) { return [pscustomobject]@{ stopped = $false; stopState = 'WhatIf' } }
+    Stop-Service -Name $Name -NoWait -ErrorAction SilentlyContinue
+    $stopClock = [System.Diagnostics.Stopwatch]::StartNew()
+    do {
+        $state = Get-PerfyServiceRuntime -SettleSeconds 0 -Name $Name
+        if ((-not [bool]$state['exists']) -or ([string]$state['state'] -ceq 'Stopped')) { break }
+        Start-Sleep -Seconds 1
+    } while ($stopClock.Elapsed.TotalSeconds -lt $Seconds)
+    return [pscustomobject]@{
+        stopped   = [bool]$state['exists'] -and ([string]$state['state'] -ceq 'Stopped')
+        stopState = $(if ([bool]$state['exists']) { [string]$state['state'] } else { 'absent' })
+    }
+}
+
+function Start-PerfyServiceBounded {
+    <#
+    .SYNOPSIS
+    Starts a stopped service through the SCM and waits for Running within -Seconds, then checks it is still
+    Running after -SettleSeconds. Returns {restarted, restartError} (restartError $null when it runs). Never
+    throws: a failure is the record. ServiceController.Start asks the SCM and returns (Start-Service waits for
+    Running without a limit of its own, R6-F02); it throws for a service that is absent or still StopPending.
+    R7-F01 (BC-170): a service still StopPending is waited for and the start retried within -Seconds; a service
+    already Running or StartPending is not started again. Shared by Invoke-PerfyServiceStopWindow and
+    Invoke-PerfyRmsdkDiagStep (#148).
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)][ValidatePattern('\A[A-Za-z0-9]+\z')][string]$Name,
+        [ValidateRange(1, 240)][int]$Seconds = 120,
+        [ValidateRange(0, 120)][int]$SettleSeconds = 10
+    )
+    if (-not $PSCmdlet.ShouldProcess($Name, 'start the service')) { return [pscustomobject]@{ restarted = $false; restartError = 'WhatIf' } }
+    $restarted = $false
+    $restartError = $null
+    try {
+        $startClock = [System.Diagnostics.Stopwatch]::StartNew()
+        $startError = $null
+        do {
+            $running = Get-PerfyServiceRuntime -SettleSeconds 0 -Name $Name
+            if ((-not [bool]$running['exists']) -or ([string]$running['state'] -ceq 'Running')) { break }
+            if ([string]$running['state'] -ceq 'Stopped') {
+                try {
+                    $controller = Get-Service -Name $Name -ErrorAction Stop
+                    try { $controller.Start() }
+                    finally { $controller.Dispose() }
+                    $startError = $null
+                }
+                catch { $startError = $_.Exception.Message }
+            }
+            Start-Sleep -Seconds 1
+        } while ($startClock.Elapsed.TotalSeconds -lt $Seconds)
+        $running = Get-PerfyServiceRuntime -SettleSeconds $SettleSeconds -Name $Name
+        $restarted = [bool]$running['exists'] -and ([string]$running['state'] -ceq 'Running')
+        if ((-not $restarted) -and ($null -ne $startError)) { $restartError = $startError }
+        elseif (-not $restarted) {
+            $restartError = 'the service did not reach Running (state ' + [string]$running['state'] + ')'
+        }
+    }
+    catch { $restartError = $_.Exception.Message }
+    return [pscustomobject]@{ restarted = $restarted; restartError = $restartError }
 }
 
 function Invoke-PerfyFrameTimingEvidence {
@@ -6620,7 +7068,7 @@ function Get-PerfyAgentRequest {
     [OutputType([string])]
     param([Parameter(Mandatory)][int]$Seconds)
     $wait = if (($Seconds -ge 60) -and ($Seconds % 60 -eq 0)) { [string]($Seconds / 60) + ' minutes' } else { [string]$Seconds + ' s' }
-    return 'Start the Perfy agent in your normal session: open Perfy, Sensors, Start Perfy agent (or sign out and in). Waiting up to ' + $wait + '.'
+    return 'Start the Perfy agent in your normal session: open Perfy, which starts it (in a window left open: Sensors, Start Perfy agent), or sign out and in. Waiting up to ' + $wait + '.'
 }
 
 function Get-PerfyAgentUpgradeNote {
@@ -6633,7 +7081,7 @@ function Get-PerfyAgentUpgradeNote {
     [OutputType([string])]
     param([Parameter(Mandatory)][bool]$Running)
     if ($Running) { return 'Perfy agent: restarted by Restart Manager.' }
-    return 'Perfy agent: not restarted. Perfy Now shows "Start Perfy agent" (or the agent starts at the next sign-in).'
+    return 'Perfy agent: not restarted. Opening Perfy starts it; in a window left open, click Start Perfy agent on Now (or sign in again).'
 }
 
 function Read-PerfyAgentAfterUpgrade {
@@ -6657,7 +7105,7 @@ function Read-PerfyAgentAfterUpgrade {
     )
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Read', 'Readers'
-    if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'ReaderSid is not a canonical S-1-5-21 account SID' }
+    if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'ReaderSid is not a canonical account SID (S-1-5-21 or S-1-12-1)' }
     if ($null -eq $Read) { $Read = { Get-PerfyAgentProcess } }
     if (-not $PSBoundParameters.ContainsKey('Readers')) { $Readers = Get-PerfyInstalledReaderSid }
     $Readers = [string[]]@($Readers)
@@ -6709,7 +7157,7 @@ function Invoke-PerfyAgentConnectedStep {
     if ((Test-PerfyElevated) -and (($UserSeconds -ne $script:AgentUserSeconds) -or ($ConnectSeconds -ne $script:AgentConnectSeconds))) {
         throw 'UserSeconds and ConnectSeconds other than 300 and 60 are for non-elevated tests only'
     }
-    if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'ReaderSid is not a canonical S-1-5-21 account SID' }
+    if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'ReaderSid is not a canonical account SID (S-1-5-21 or S-1-12-1)' }
     if ($null -eq $Read) { $Read = { Get-PerfyAgentProcess } }
     # R9-F03: another configured reader's agent is not foreign.
     if (-not $PSBoundParameters.ContainsKey('Readers')) { $Readers = Get-PerfyInstalledReaderSid }
@@ -6808,14 +7256,19 @@ function Invoke-PerfyMsiUpgradeStep {
         [string]$BrokerPipe = $script:PerfyBrokerPipe,
         [ValidatePattern('\A[A-Za-z0-9]+\z')][string]$BrokerService = 'PerfyBroker',
         [switch]$WithPawnio,
+        # Item 211: PawnIO alone (no RMSDK_DIR; only with -WithPawnio), for a PC without the AMD SDK.
+        [switch]$WithoutRmsdk,
         [AllowEmptyCollection()][string[]]$InstalledFeatures = @(Get-PerfyInstalledFeature -Products $Products),
         [switch]$AddFrameTiming,
         [switch]$RemoveFrameTiming,
         [AllowNull()][System.Collections.IDictionary]$PriorMarks = (Get-PerfyDisabledMark),
-        [AllowNull()][AllowEmptyCollection()][object[]]$HoldEvents = @(Get-PerfyBrokerHoldEvent)
+        [AllowNull()][AllowEmptyCollection()][object[]]$HoldEvents = @(Get-PerfyBrokerHoldEvent),
+        [AllowEmptyString()][string]$CpuVendor = (Get-PerfyCpuVendor),
+        [bool]$PawnioFound = (Test-PerfyPawnioFolder)
     )
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
-    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'PolicyLocation', 'Products', 'InstalledFeatures', 'BrokerPipe', 'PriorMarks', 'HoldEvents'
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'PolicyLocation', 'Products', 'InstalledFeatures', 'BrokerPipe', 'PriorMarks', 'HoldEvents', 'CpuVendor', 'PawnioFound'
+    if ($WithoutRmsdk -and -not $WithPawnio) { throw '-WithoutRmsdk needs -WithPawnio: the Broker feature needs RMSDK_DIR or PAWNIO_DIR' }
     # ADM-SR-01: the upgrade restarts the broker, which would end a safety stop it holds only in memory.
     Assert-PerfyNoUnwrittenHold -Events $HoldEvents -Marks $PriorMarks
     # A test seam only: the real step always judges the installed PerfyBroker service.
@@ -6829,10 +7282,10 @@ function Invoke-PerfyMsiUpgradeStep {
     $features = @(if (Resolve-PerfyFrameTimingFeature -Installed $InstalledFeatures -Add:$AddFrameTiming -Remove:$RemoveFrameTiming) { 'FrameTiming' }) + @('Broker')
     $Result.installedFeatures = [string[]]@($InstalledFeatures)
     $since = [DateTime]::Now
-    if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'ReaderSid is not a canonical S-1-5-21 account SID' }
+    if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'ReaderSid is not a canonical account SID (S-1-5-21 or S-1-12-1)' }
     Assert-PerfyInstallerPolicyClear -Result $Result -ReaderSid $ReaderSid -Location $PolicyLocation
     $staged = Get-PerfyStagedPackage -Bundle (Join-Path $Staging 'bundle')
-    if (-not $staged.record.Contains('broker_features') -or $staged.record['broker_features'] -cne 'rmsdk') { throw 'the lint record does not show a broker built with feature rmsdk' }
+    if ((-not $WithoutRmsdk) -and (-not $staged.record.Contains('broker_features') -or $staged.record['broker_features'] -cne 'rmsdk')) { throw 'the lint record does not show a broker built with feature rmsdk' }
     $payload = [System.IO.Path]::GetFullPath((Join-Path $Staging 'bundle\payload')).TrimEnd('\') + '\'
     if (-not [System.IO.Path]::GetFullPath($staged.package).StartsWith($payload, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw 'the package is not in the staging folder'
@@ -6855,20 +7308,25 @@ function Invoke-PerfyMsiUpgradeStep {
     if ($drop -ne '') { throw $drop }
     $Result.replaces = $products[0]
     $Result.features = @('Core') + $features
-    $Result.rmsdkDir = $script:PerfyRmsdkDir
+    $Result.rmsdkDir = if ($WithoutRmsdk) { '' } else { $script:PerfyRmsdkDir }
     $Result.pawnioDir = if ($WithPawnio) { $script:PerfyPawnioDir } else { '' }
     $Result.before = Get-PerfyMachineState
     # UPGRADE-PRIOR-OFF (BC-2860): a side-effect mark set before the upgrade is a recorded prior state with its own
     # step, not a failure of the helper, mitigation and machine-state checks below.
     $prior = @(Add-PerfyPriorMarkStep -Result $Result -Marks $PriorMarks)
-    # Without -WithPawnio the custom action keeps a stored PawnioDir (an empty PAWNIO_DIR keeps it), so the
-    # expected value after the upgrade is the one before it.
+    # Without -WithPawnio the package itself passes PAWNIO_DIR when PawnIOLib.dll is in the pinned folder (item 211,
+    # SetPerfyPawnioDefault), else the custom action keeps a stored PawnioDir (an empty PAWNIO_DIR keeps it). Without
+    # RMSDK_DIR (-WithoutRmsdk) the package passes the SDK folder on an AMD CPU (SetPerfyRmsdkDefault), else the stored
+    # RmsdkDir is kept.
     $before = $Result.before.perfyKey
-    $wantPawnio = if ($WithPawnio) { $script:PerfyPawnioDir } elseif (($null -ne $before) -and $before.Contains('pawnioDir')) { [string]$before.pawnioDir } else { '' }
+    $wantPawnio = if ($WithPawnio -or $PawnioFound) { $script:PerfyPawnioDir } elseif (($null -ne $before) -and $before.Contains('pawnioDir')) { [string]$before.pawnioDir } else { '' }
+    $wantRmsdk = if ((-not $WithoutRmsdk) -or ($CpuVendor -ceq 'AuthenticAMD')) { $script:PerfyRmsdkDir } elseif (($null -ne $before) -and $before.Contains('rmsdkDir')) { [string]$before.rmsdkDir } else { '' }
+    $Result.expectedRmsdkDir = $wantRmsdk
+    $Result.expectedPawnioDir = $wantPawnio
     $tmp = Join-Path $Staging 'tmp'
     if (-not (Test-Path -LiteralPath $tmp)) { $null = New-PerfyProtectedFolder -Path $tmp -Sddl 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)' -WhatIf:$WhatIfPreference }
     $log = Join-Path $ResultFolder 'msi-upgrade.log'
-    $arguments = Get-PerfyMsiexecArgument -Operation Install -Package $staged.package -Log $log -ReaderSid $ReaderSid -Features $features -RmsdkDir $script:PerfyRmsdkDir -PawnioDir $Result.pawnioDir
+    $arguments = Get-PerfyMsiexecArgument -Operation Install -Package $staged.package -Log $log -ReaderSid $ReaderSid -Features $features -RmsdkDir $Result.rmsdkDir -PawnioDir $Result.pawnioDir
     $Result.command = Get-PerfyMsiexecCommandLine -Arguments $arguments
     $squatted = Get-PerfyBrokerPipeProblem -Name $BrokerPipe -BrokerService $BrokerService
     if ($squatted -ne '') { throw $squatted }
@@ -6948,7 +7406,7 @@ function Invoke-PerfyMsiUpgradeStep {
     }
     else {
         $helper = @(Get-PerfyHelperRunningProblem -Evidence $waited.evidence -Driver $Result.driver)
-        $helperDetail = if ($helper.Count -gt 0) { $helper -join '; ' } else { 'last state: ' + [string]$waited.evidence.state }
+        $helperDetail = if ($helper.Count -gt 0) { $helper -join '; ' } else { Get-PerfyHelperRunningDetail -Evidence $waited.evidence }
         if (($helper.Count -eq 0) -and (@($waited.contendedSeen) -contains 'rmsdk')) { $helperDetail += '; a contended state was seen and recovered (BC-350)' }
         Add-PerfyStep -Result $Result -Name 'helper-running' -Ok ($helper.Count -eq 0) -Detail $helperDetail
     }
@@ -6962,7 +7420,7 @@ function Invoke-PerfyMsiUpgradeStep {
         }
         else {
             $p = @(Get-PerfyHelperRunningProblem -Evidence $waited.pawnio -Driver $Result.pawnioDriver)
-            $pDetail = if ($p.Count -gt 0) { $p -join '; ' } else { 'last state: ' + [string]$waited.pawnio.state }
+            $pDetail = if ($p.Count -gt 0) { $p -join '; ' } else { Get-PerfyHelperRunningDetail -Evidence $waited.pawnio }
             if (($p.Count -eq 0) -and (@($waited.contendedSeen) -contains 'pawnio')) { $pDetail += '; a contended state was seen and recovered (BC-350)' }
             Add-PerfyStep -Result $Result -Name 'pawnio-helper-running' -Ok ($p.Count -eq 0) -Detail $pDetail
         }
@@ -6980,7 +7438,7 @@ function Invoke-PerfyMsiUpgradeStep {
     $tree = @(Get-PerfyDataTreeProblem)
     Add-PerfyStep -Result $Result -Name 'data-tree' -Ok ($tree.Count -eq 0) -Detail ($tree -join '; ')
     $Result.after = Get-PerfyMachineState
-    $state = @(Get-PerfyInstalledStateProblem -State $Result.after -ReaderSid $ReaderSid -Features $features -PawnioDir $wantPawnio -PriorMarks $prior)
+    $state = @(Get-PerfyInstalledStateProblem -State $Result.after -ReaderSid $ReaderSid -Features $features -RmsdkDir $wantRmsdk -PawnioDir $wantPawnio -PriorMarks $prior)
     Add-PerfyStep -Result $Result -Name 'machine-state' -Ok ($state.Count -eq 0) -Detail ($state -join '; ')
     $upgrade = @(Get-PerfyUpgradeProblem -Before $Result.before -After $Result.after -NewProductCode $Result.package.properties['ProductCode'])
     Add-PerfyStep -Result $Result -Name 'upgrade' -Ok ($upgrade.Count -eq 0) -Detail ($upgrade -join '; ')
@@ -7021,7 +7479,7 @@ function Invoke-PerfyFrameTimingStep {
     )
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Products', 'InstalledFeatures'
-    if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'ReaderSid is not a canonical S-1-5-21 account SID' }
+    if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'ReaderSid is not a canonical account SID (S-1-5-21 or S-1-12-1)' }
     if (@($Products).Count -ne 1) { throw ('the frame-timing evidence needs exactly one installed Perfy product, found ' + @($Products).Count) }
     $Result.installedFeatures = [string[]]@($InstalledFeatures)
     if (@($InstalledFeatures) -cnotcontains 'FrameTiming') { throw 'the FrameTiming feature is not installed, so the service runs no capture' }
@@ -7082,7 +7540,7 @@ function Invoke-PerfyMsiUninstallStep {
     )
     # R6-F06 (BC-171): test seams only; an elevated step judges and acts on the production values.
     Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'PolicyLocation', 'Products'
-    if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'ReaderSid is not a canonical S-1-5-21 account SID' }
+    if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'ReaderSid is not a canonical account SID (S-1-5-21 or S-1-12-1)' }
     Assert-PerfyInstallerPolicyClear -Result $Result -ReaderSid $ReaderSid -Location $PolicyLocation
     $products = @($Products)
     if ($products.Count -ne 1) { throw ('expected exactly one installed Perfy product, found ' + $products.Count) }
@@ -7126,13 +7584,13 @@ function Get-PerfyReaderSid {
         throw 'this session is elevated: print the reader SID from the user''s own non-elevated PowerShell window'
     }
     $sid = $Identity.User.Value
-    if (-not (Test-PerfyReaderSidShape -Sid $sid)) { throw ('the signed-in account is not a local or Microsoft account (S-1-5-21): ' + $sid) }
+    if (-not (Test-PerfyReaderSidShape -Sid $sid)) { throw ('the signed-in account is not a local, domain, Microsoft or Microsoft Entra account (S-1-5-21 or S-1-12-1): ' + $sid) }
     return $sid
 }
 
 Export-ModuleMember -Function Test-PerfyReaderSidShape, Get-PerfyReaderSid, Get-PerfyInstallerPolicyLocation, Get-PerfyInstallerPolicy,
     Get-PerfyMsiexecArgument, Get-PerfyMsiexecOutcome, ConvertTo-PerfyPackedGuid, ConvertFrom-PerfyPackedGuid,
-    Get-PerfyRelatedProduct, Get-PerfyInstalledFeature, Get-PerfyFeatureDropProblem, Test-PerfyPackageRemovesFrameTiming, Get-PerfyFeatureReadProblem, Get-PerfyBrokerStartProblem, Resolve-PerfyFrameTimingFeature, Get-PerfyEtwSessionName, Get-PerfyEtwSessionPresence, Compare-PerfyEtwSessionName, Get-PerfyPresentMonProcess, Read-PerfySharedText, Get-PerfyLogLineTime, Get-PerfyLogRecordBody, Get-PerfyProcessStartUtc, Get-PerfyCollectorLogLine, Get-PerfyProcessCpuTime, Get-PerfyFrameTimingProblem, Invoke-PerfyServiceStopWindow, Invoke-PerfyFrameTimingEvidence, Get-PerfySddlDacl, Get-PerfyMsiProperty, Get-PerfyInstallerPlatform, Read-PerfyLintRecord, Get-PerfyStagedPackage,
+    Get-PerfyRelatedProduct, Read-PerfyApplicationEvent, Get-PerfyInstalledFeature, Get-PerfyFeatureDropProblem, Test-PerfyPackageRemovesFrameTiming, Get-PerfyFeatureReadProblem, Get-PerfyBrokerStartProblem, Resolve-PerfyFrameTimingFeature, Get-PerfyEtwSessionName, Get-PerfyEtwSessionPresence, Compare-PerfyEtwSessionName, Get-PerfyPresentMonProcess, Read-PerfySharedText, Get-PerfyLogLineTime, Get-PerfyLogRecordBody, Get-PerfyProcessStartUtc, Get-PerfyCollectorLogLine, Get-PerfyProcessCpuTime, Get-PerfyFrameTimingProblem, Invoke-PerfyServiceStopWindow, Invoke-PerfyFrameTimingEvidence, Get-PerfySddlDacl, Get-PerfyMsiProperty, Get-PerfyInstallerPlatform, Read-PerfyLintRecord, Get-PerfyStagedPackage,
     Get-PerfyExpectedFile, Get-PerfyFileProblem, ConvertTo-PerfyCanonicalDacl, Get-PerfyDataTreeDacl, Get-PerfyDataTreeProblem,
     ConvertFrom-PerfyFailureActionList, Read-PerfyServiceRegistry, Get-PerfyServiceRegistryProblem, Get-PerfyMachineState,
     Get-PerfyInstalledStateProblem, Get-PerfyRemovedStateProblem, Get-PerfyExploitProtectionEntry, Get-PerfyPipeName, Get-PerfyEtwPerfyPmState,
@@ -7141,7 +7599,7 @@ Export-ModuleMember -Function Test-PerfyReaderSidShape, Get-PerfyReaderSid, Get-
     Invoke-PerfyMsiUninstallStep, ConvertTo-PerfyMsiexecArgumentLine, Get-PerfyMsiexecCommandLine, Get-PerfyServiceControl,
     Get-PerfyBrokerRuntimeProblem, Get-PerfyProcessMitigation, Get-PerfyMitigationProblem, Add-PerfyCollectorMitigationStep, Get-PerfyHelperRole, Get-PerfyBrokerHelper, Get-PerfyBrokerHelperId, Get-PerfyHelperExpectation, Get-PerfyExpectedHelperRole, Invoke-PerfyHelperMitigationCheck, Get-PerfyBrokerEndProblem,
     Get-PerfyPipeInstanceCount, Get-PerfyBrokerPipeProblem, Wait-PerfyBrokerClient, Wait-PerfyServiceStarted, Get-PerfyServiceStartedProblem, Test-PerfyCollectorStartRecord, Get-PerfyUpgradeProblem, Get-PerfyMsiLogProblem, Get-PerfyBrokerEvent,
-    Get-PerfyRmsdkEvidence, Get-PerfyHelperRunningProblem, Test-PerfyEvidenceContended, Wait-PerfyBrokerEvidence, Get-PerfyPawnioDisabledState, Clear-PerfyPawnioDisabled, Get-PerfyDisabledMark, Get-PerfyBrokerHoldEvent, Get-PerfyUnwrittenHoldProblem, Assert-PerfyNoUnwrittenHold, Add-PerfyPriorMarkStep, Get-PerfyPriorMarkHelperJudgement, Add-PerfyMarkedHelperProblem, Add-PerfyLateMarkedHelperProblem, Wait-PerfyPawnioEvidence, Invoke-PerfyPawnioReenableStep, Test-PerfyRmsdkFolder, Get-PerfyDriverState, Invoke-PerfyMsiUpgradeStep,
+    Get-PerfyRmsdkEvidence, Get-PerfyHelperRunningProblem, Test-PerfyEvidenceContended, Test-PerfyEvidenceOutside, Get-PerfyHelperRunningDetail, Wait-PerfyBrokerEvidence, Get-PerfyPawnioDisabledState, Clear-PerfyPawnioDisabled, Get-PerfyDisabledMark, Get-PerfyBrokerHoldEvent, Get-PerfyUnwrittenHoldProblem, Assert-PerfyNoUnwrittenHold, Add-PerfyPriorMarkStep, Get-PerfyPriorMarkHelperJudgement, Add-PerfyMarkedHelperProblem, Add-PerfyLateMarkedHelperProblem, Wait-PerfyPawnioEvidence, Invoke-PerfyPawnioReenableStep, Invoke-PerfyRmsdkReenableStep, Invoke-PerfyHelperReenableStep, Get-PerfyHelperDisabledState, Clear-PerfyHelperDisabled, Wait-PerfyHelperEvidence, Test-PerfyRmsdkFolder, Get-PerfyCpuVendor, Get-PerfyDriverState, Invoke-PerfyMsiUpgradeStep,
     Test-PerfyPawnioFolder, Get-PerfyAgentProcess, Get-PerfyAgentArgument, Get-PerfyInstalledReaderSid, ConvertTo-PerfyReaderList, Get-PerfyAgentSummary, Get-PerfyAgentProblem, Test-PerfyAgentImage,
     Get-PerfyAgentRequest, Get-PerfyAgentUpgradeNote, Read-PerfyAgentAfterUpgrade, Invoke-PerfyAgentConnectedStep, Get-PerfyFrameTimingSkip, Invoke-PerfyFrameTimingStep
 #endregion MSI install and uninstall
@@ -7155,7 +7613,7 @@ Export-ModuleMember -Function Test-PerfyElevated, Test-PerfySid, Get-PerfyStagin
     Get-PerfyVolumeSerial, Get-PerfyChainIdentity, Assert-PerfyChainIdentity, Open-PerfyPathHold, Assert-PerfyHost,
     New-PerfyProtectedFolder,
     Get-PerfyServiceSid, Get-PerfyReaderName, Get-PerfyFolderProblem, Move-PerfyQuarantine, Restore-PerfyQuarantine, Get-PerfyQuarantineRestoreAction, Initialize-PerfyProbeFolder, Remove-PerfyCreatedFolder, Copy-PerfyFileNew, Install-PerfyProbeImage, ConvertTo-PerfyCommandLine, Get-PerfyServiceConfig, Test-PerfyProbeServiceConfig, New-PerfyProbeService, Wait-PerfyServiceStopped, Remove-PerfyProbeService, Get-PerfyGroupMemberSid, Get-PerfyGroupMemberSidCim, Get-PerfyAccountName, Test-PerfyGroupMember, ConvertTo-PerfyAdsiSidPath, Set-PerfyGroupMember, Invoke-PerfyCleanup, Get-PerfyFolderCleanupAction, Get-PerfyLeftFolder, Invoke-PerfyProbeFolderCleanup, Get-PerfyTaskDefinition, Wait-PerfyTaskRun, Get-PerfyStagedProcessList, Stop-PerfyListedProcess, Stop-PerfyStagedProcess, Invoke-PerfyStagedTask, Test-PerfyStagedTaskRecord, Get-PerfyTaskStopReason, Invoke-PerfyProbeServiceStep,
-    Test-PerfyRmProbePin, Test-PerfyRmProbeVariant, Get-PerfyRmProbeResultFile, Get-PerfyRmProbePinBlock, Assert-PerfyPathAclHeld, Invoke-PerfyBatchPart, Get-PerfyRmProbeArgument, Invoke-PerfyRmProbeStep,
+    Test-PerfyRmProbePin, Test-PerfyRmProbeVariant, Get-PerfyRmProbeResultFile, Get-PerfyRmProbePinBlock, Assert-PerfyPathAclHeld, Invoke-PerfyBatchPart, Get-PerfyRmProbeArgument, Invoke-PerfyRmProbeStep, Get-PerfySdkClient, Format-PerfySdkClient, Invoke-PerfyRmsdkDiagStep, Stop-PerfyServiceBounded, Start-PerfyServiceBounded,
     Get-PerfyLibtestName, Select-PerfyElevatedTestName, Stop-PerfyProcessTree, Invoke-PerfyProcess, Get-PerfyElevatedTestEnvironment, Assert-PerfyElevatedTestPayload, Invoke-PerfyElevatedTestStep,
     Test-PerfyWkstaConfig, Get-PerfyWkstaDiagArgument, Invoke-PerfyWkstaSystemStep, Get-PerfyWkstaEnvironment, Invoke-PerfyWkstaAdminStep
 # --- DD2 (DEC-96, M8.8): the user's own Performance Log Users membership ----------------------------------------
@@ -7177,7 +7635,7 @@ function Set-PerfyUserLogUsersMember {
     Returns {group, member, revert, before, after, by, attempts, plan}; by names the path that made the change
     ('net.exe', 'adsi', or '' when nothing had to change).
     .DESCRIPTION
-    Only this group and only an account SID of the reader's shape (S-1-5-21-..., Test-PerfyReaderSidShape) are
+    Only this group and only an account SID of the reader's shape (S-1-5-21-... or S-1-12-1-..., Test-PerfyReaderSidShape) are
     accepted. The change runs net.exe localgroup with the localized group name resolved from its SID and the
     account name resolved from the member SID and mapped back to it; a removal falls back to ADSI by SID
     (WinNT://<SID>) when the member is still listed or the name does not resolve. A member still listed after a
@@ -7193,7 +7651,7 @@ function Set-PerfyUserLogUsersMember {
         [switch]$Revert,
         [System.Collections.IDictionary]$TestSeam = $null
     )
-    if (-not (Test-PerfyReaderSidShape -Sid $MemberSid)) { throw 'the member must be an account SID of the form S-1-5-21-<a>-<b>-<c>-<rid>' }
+    if (-not (Test-PerfyReaderSidShape -Sid $MemberSid)) { throw 'the member must be an account SID of the form S-1-5-21-<a>-<b>-<c>-<rid> or S-1-12-1-<a>-<b>-<c>-<d>' }
     $group = $script:PerformanceLogUsersSid
     $name = Get-PerfyGroupName -GroupSid $group
     $command = Get-PerfyGroupCommand -TestSeam $TestSeam
@@ -7245,7 +7703,7 @@ function Get-PerfyLogUsersStateName {
     [CmdletBinding()]
     [OutputType([string])]
     param([Parameter(Mandatory)][string]$MemberSid)
-    if (-not (Test-PerfyReaderSidShape -Sid $MemberSid)) { throw 'the member must be an account SID of the form S-1-5-21-<a>-<b>-<c>-<rid>' }
+    if (-not (Test-PerfyReaderSidShape -Sid $MemberSid)) { throw 'the member must be an account SID of the form S-1-5-21-<a>-<b>-<c>-<rid> or S-1-12-1-<a>-<b>-<c>-<d>' }
     return ('dd2-log-users-' + $MemberSid + '.json')
 }
 

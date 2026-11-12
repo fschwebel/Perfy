@@ -445,8 +445,8 @@ fn os_health_providers_run_or_report_unavailable_cleanly() {
     }
 }
 
-/// This machine: the NVMe disk (Samsung SN850X) and the SATA HDD (Western Digital WD80EAAZ, UDMA CRC count 746
-/// on 2026-10-03) answer non-elevated, with values in physical ranges; the NVMe read fits its 30 s lane easily.
+/// This machine: the NVMe system SSD and the SATA hard disk (UDMA CRC count at least 746, an earlier reading) answer
+/// non-elevated, with values in physical ranges; the NVMe read fits its 30 s lane easily.
 #[test]
 fn hw_nvme_and_sata_health_in_physical_ranges() {
     let mut nvme = DiskHealth::new(Protocol::Nvme).unwrap();

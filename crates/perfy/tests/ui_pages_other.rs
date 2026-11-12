@@ -327,6 +327,40 @@ fn about_states_the_licence_notices_and_opens_the_full_licence() {
     }
 }
 
+/// DEC-174: About names the Inter font and the Lucide icons with their copyright lines, and its Font licences
+/// button opens both licence texts, every word of the committed files in their order, and closes them again.
+#[test]
+fn about_names_the_fonts_and_opens_their_licences() {
+    const INTER: &str = include_str!("../../../assets/fonts/Inter-LICENSE.txt");
+    const LUCIDE: &str = include_str!("../../../assets/fonts/Lucide-LICENSE.txt");
+    let mut h = trace_harness(DARK);
+    open(&mut h, "Settings");
+    tall(&mut h);
+    let line = perfy::ui::pages::settings::THIRD_PARTY;
+    for part in [
+        "Copyright 2016 The Inter Project Authors, under OFL-1.1",
+        "Copyright 2026 Lucide Icons and Contributors, under ISC",
+        "Cole Bemis under MIT",
+    ] {
+        assert!(line.contains(part), "{part:?}");
+    }
+    assert!(h.query_by_label(line).is_some(), "the line is shown");
+    assert!(
+        !has_value(&h, "Font licence paragraph 1"),
+        "closed at first"
+    );
+    h.get_by_label("Font licences").click();
+    h.run();
+    let shown: Vec<String> = (1..)
+        .map(|n| format!("Font licence paragraph {n}"))
+        .map_while(|name| has_value(&h, &name).then(|| value_of(&h, &name)))
+        .collect();
+    assert_eq!(words(&shown.join(" ")), words(&format!("{INTER} {LUCIDE}")));
+    h.get_by_label("Hide font licences").click();
+    h.run();
+    assert!(!has_value(&h, "Font licence paragraph 1"), "closed again");
+}
+
 /// An empty licence (a build without the text, never the case for the compiled one) says so instead of drawing
 /// nothing; one paragraph is one named value.
 #[test]

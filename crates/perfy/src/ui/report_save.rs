@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn the_name_is_the_local_date_and_time() {
         let zone = TimeZone::by_windows_name("W. Europe Standard Time");
-        // 2026-10-15T20:04:12Z is 22:04:12 in Paris (summer time).
+        // 2026-10-15T20:04:12Z is 22:04:12 in Berlin (summer time).
         let t = Timestamp::from_secs(1_792_094_652);
         assert_eq!(file_base(&zone, t), "perfy-report-2026-10-15-220412");
         assert_eq!(file_name("perfy-report-x", 1), "perfy-report-x.md");

@@ -1,14 +1,14 @@
-//! A summary tile of Now's summary strip (UIR-12): a title, one main value (20 points, a smaller step when it does not
-//! fit, never cut: TILE-2), secondary values and, where a limit applies, a 4-point bar of the share of the limit,
+//! A summary tile of Now's summary strip (UIR-12): a title, one main value (26 points semibold, DEC-177 (2), a smaller
+//! step when it does not fit, never cut: TILE-2), secondary values and, where a limit applies, a 4-point bar of the share of the limit,
 //! spanning the tile's inner width (TILE-SPARK-WIDTH). The main value
 //! is an AccessKit node named `Summary: <title>`, each secondary value a node named `Summary: <title>: <name>`.
 //! The whole tile is a button named `Show the <title> card` (or the tile's `open` text); its click is reported
 //! through the returned response (Now scrolls to the tile's card, or opens the page `open` names).
 //!
-//! The last 5 minutes of the tile's series are its background (UIR-25, TILE-AREA): one filled area through every
-//! sample of the window at its own time (no column, mean or maximum: a value drawn never changes, it only moves to
-//! the left), over the tile's whole frame, behind the texts, in a low-contrast fill that keeps every text readable
-//! ([`fill_colour`], [`ALPHA_NEUTRAL`]). A gap in the samples breaks the area. The scale moves only in steps
+//! The last 5 minutes of the tile's series are its chart (UIR-25, TILE-AREA): one filled area through every sample of
+//! the window at its own time (no column, mean or maximum: a value drawn never changes, it only moves to the left),
+//! with a line along its top ([`line_colour`]), in a band of [`CHART_BAND`] points at the bottom of the frame, under
+//! the texts, never behind them (DEC-177 (2)), in a low-contrast fill ([`fill_colour`], [`ALPHA_NEUTRAL`]). A gap in the samples breaks the area. The scale moves only in steps
 //! (TILE-SCALE, [`sparkline_range`]): ratios 0-100 %, a limit 0 to the limit, temperatures between multiples of
 //! 10 °C, other values from 0 to the 1, 2, 5 x 10^n step above the window's maximum, so that the area already drawn
 //! keeps its height when time passes. A tile with a limit (memory against its total) fills in the warning and error
@@ -125,7 +125,7 @@ pub fn chart_description(scale_range: &str) -> String {
 /// Where a tile's chart and bar were drawn in the last frame, in screen points.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Drawn {
-    /// The rectangle the chart's fill is confined to: the whole frame of the tile, inside its stroke.
+    /// The rectangle the chart is confined to: the band at the bottom of the tile's frame, inside its stroke.
     pub area: Rect,
     pub bar: Option<Rect>,
 }
@@ -164,15 +164,32 @@ pub fn tile_text_colours(visuals: &egui::Visuals) -> (Color32, Color32) {
     (visuals.strong_text_color(), Color32::from_gray(weak))
 }
 
-/// The fill of the chart at `level`: the text colour at [`ALPHA_NEUTRAL`] below the warning level, the warning or
-/// error colour at [`ALPHA_LEVEL`] from it; `weak` (values that are not current) halves the opacity.
+/// The fill of the chart at `level`: egui's text grey of the theme at [`ALPHA_NEUTRAL`] below the warning level (not
+/// the look's brighter text colour, DEC-174, which lifted the fill under the tile's weak text below 4.5:1), the
+/// warning or error colour at [`ALPHA_LEVEL`] from it; `weak` (values that are not current) halves the opacity.
 pub fn fill_colour(visuals: &egui::Visuals, level: Level, weak: bool) -> Color32 {
+    let neutral = if visuals.dark_mode {
+        egui::Visuals::dark().text_color()
+    } else {
+        egui::Visuals::light().text_color()
+    };
     let (base, alpha) = match level {
-        Level::Normal => (visuals.text_color(), ALPHA_NEUTRAL),
+        Level::Normal => (neutral, ALPHA_NEUTRAL),
         Level::Warn => (widgets::warn_colour_in(visuals), ALPHA_LEVEL),
         Level::Error => (widgets::error_colour_in(visuals), ALPHA_LEVEL),
     };
     base.gamma_multiply(if weak { alpha / 2.0 } else { alpha })
+}
+
+/// The colour of the chart's line at `level`: the fill's colour at full strength (the weak text grey below the
+/// warning level), at half strength for values that are not current.
+pub fn line_colour(visuals: &egui::Visuals, level: Level, weak: bool) -> Color32 {
+    let base = match level {
+        Level::Normal => tile_text_colours(visuals).1,
+        Level::Warn => widgets::warn_colour_in(visuals),
+        Level::Error => widgets::error_colour_in(visuals),
+    };
+    if weak { base.gamma_multiply(0.5) } else { base }
 }
 
 /// The most the gap between two samples may be, as a multiple of the usual gap (the median), before the area breaks.
@@ -354,8 +371,16 @@ pub fn sparkline_range(
     Some((-top, top))
 }
 
-/// The steps of the headline font, in points: the first at which the headline fits the tile is used (TILE-2).
-pub const HEADLINE_SIZES: [f32; 4] = [20.0, 17.0, 14.0, 12.0];
+/// The steps of the headline font, in points: the first at which the headline fits the tile is used (TILE-2). The
+/// first is the look's title size (DEC-177 (2)).
+pub const HEADLINE_SIZES: [f32; 5] = [26.0, 22.0, 19.0, 16.0, 14.0];
+
+/// The height of the band at the bottom of a tile that holds its chart, in points (DEC-177 (2)): the chart is a
+/// thin line over a faint fill in this band, under the texts, never behind them.
+pub const CHART_BAND: f32 = 36.0;
+
+/// The width of the chart's line, in points.
+pub const CHART_LINE: f32 = 1.5;
 
 /// How a tile's headline was drawn: the font size, and whether it still had to be cut to fit (only at the smallest
 /// step, for a text no tile can hold).
@@ -377,7 +402,7 @@ pub fn headline_state(ctx: &egui::Context, title: &str) -> Option<Headline> {
 /// The step of the headline font at which `text` is at most `width` points wide, with `cut` set when not even the
 /// smallest step holds it.
 pub fn fit_headline(ui: &Ui, text: &str, width: f32) -> Headline {
-    let family = egui::TextStyle::Body.resolve(ui.style()).family;
+    let family = crate::ui::fonts::semibold_in(ui.ctx());
     let fits = |size: f32| {
         let font = egui::FontId::new(size, family.clone());
         ui.painter()
@@ -401,17 +426,17 @@ fn headline(ui: &mut Ui, tile: &Tile, name: &str, width: f32) {
     let step = fit_headline(ui, &tile.value, width);
     ui.ctx()
         .data_mut(|d| d.insert_temp(headline_id(&tile.title), step));
-    let family = egui::TextStyle::Body.resolve(ui.style()).family;
+    let family = crate::ui::fonts::semibold_in(ui.ctx());
     let row = ui
         .painter()
         .layout_no_wrap(
             "Ag".to_owned(),
-            egui::FontId::new(HEADLINE_SIZES[0], family),
+            egui::FontId::new(HEADLINE_SIZES[0], family.clone()),
             egui::Color32::WHITE,
         )
         .size()
         .y;
-    let text = RichText::new(&tile.value).size(step.size);
+    let text = RichText::new(&tile.value).size(step.size).family(family);
     let label = egui::Label::new(if tile.stale { text.weak() } else { text });
     let label = if step.cut {
         label.truncate()
@@ -478,8 +503,15 @@ impl Pending {
             .prepared
             .frame
             .widget_rect(self.prepared.content_ui.min_rect());
-        // The chart fills the frame inside its stroke.
-        let area = frame.shrink(1.0);
+        // The chart fills the band at the bottom of the frame, inside its stroke (DEC-177 (2)).
+        let inside = frame.shrink(1.0);
+        let area = Rect::from_min_max(
+            Pos2::new(
+                inside.left(),
+                (inside.bottom() - CHART_BAND).max(inside.top()),
+            ),
+            inside.max,
+        );
         self.draw_chart(ui, area);
         ui.ctx().data_mut(|d| {
             d.insert_temp(
@@ -534,8 +566,26 @@ impl Pending {
             });
             fill_colour(visuals, level, chart.stale)
         };
-        let mesh = chart_mesh(&runs, area, colour_at);
-        ui.painter().set(self.chart_slot, Shape::mesh(mesh));
+        let mut shapes = vec![Shape::mesh(chart_mesh(&runs, area, colour_at))];
+        // DEC-177 (2): the line along the top of the fill, in the fill's colour at full strength.
+        let colour_of_run = |run: &[Pos2]| {
+            let top = run.iter().map(|p| p.y).fold(area.bottom(), f32::min);
+            let share = (area.bottom() - top) / area.height().max(f32::MIN_POSITIVE);
+            line_colour(
+                visuals,
+                chart.thresholds.map_or(Level::Normal, |t| {
+                    t.level(lo + f64::from(share) * (hi - lo))
+                }),
+                chart.stale,
+            )
+        };
+        for run in runs.iter().filter(|r| r.len() > 1) {
+            shapes.push(Shape::line(
+                run.clone(),
+                egui::Stroke::new(CHART_LINE, colour_of_run(run)),
+            ));
+        }
+        ui.painter().set(self.chart_slot, Shape::Vec(shapes));
     }
 }
 
@@ -543,7 +593,7 @@ impl Pending {
 /// (BC-400: a horizontally justified column wraps a text across the tile, "2 3 . 1  G i B").
 pub fn begin(ui: &mut Ui, tile: &Tile, width: f32) -> Pending {
     let name = accessible_name(&tile.title);
-    let mut prepared = egui::Frame::group(ui.style())
+    let mut prepared = crate::ui::kit::card_frame(ui)
         .inner_margin(egui::Margin::same(8))
         .begin(ui);
     // After the frame's background, before everything the texts draw.
@@ -561,7 +611,15 @@ pub fn begin(ui: &mut Ui, tile: &Tile, width: f32) -> Pending {
     // even); the lines that are long by nature reserve their rows (`Secondary::lines`), so that a value gaining a
     // digit changes the height only where the text no longer fits them (BC-766). The headline is never cut: it takes
     // a smaller step of the headline font (TILE-2).
-    content.add(egui::Label::new(RichText::new(&tile.title).strong()).wrap());
+    // DEC-177 (2): the title in the medium weight and the weak colour, the number above everything else.
+    content.add(
+        egui::Label::new(
+            RichText::new(&tile.title)
+                .family(crate::ui::fonts::medium_in(content.ctx()))
+                .color(weak),
+        )
+        .wrap(),
+    );
     headline(content, tile, &name, width);
     for s in &tile.secondary {
         let named = format!("{name}: {}", s.name);
@@ -581,6 +639,8 @@ pub fn begin(ui: &mut Ui, tile: &Tile, width: f32) -> Pending {
         // UIR-22: neutral below 80 % of the limit, then the warning and error colours.
         widgets::bar(content, f64::from(share), width).rect
     });
+    // The chart's band at the bottom of the tile (DEC-177 (2)): no text reaches it.
+    content.add_space(CHART_BAND);
     let top = content.min_rect().top();
     let natural = content.min_rect().height();
     let open = tile.open.clone().unwrap_or_else(|| open_name(&tile.title));

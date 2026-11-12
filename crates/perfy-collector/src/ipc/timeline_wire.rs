@@ -281,7 +281,7 @@ fn keep_newest<T>(list: &mut Vec<T>, max: usize) {
 /// range, which the reply leaves out although it was recorded.
 pub(crate) fn other_workloads_note(workload: u8, other_us: i64) -> String {
     let name = Workload::from_code(workload)
-        .map_or("this workload", perfy_analyze::explain::workload_text);
+        .map_or("this workload", perfy_analyze::advice::words::workload_name);
     format!(
         "Only {name} is shown: {} of other workloads or idle time in the range are left out by the filter \
          (recorded, not gaps)",
@@ -290,14 +290,20 @@ pub(crate) fn other_workloads_note(workload: u8, other_us: i64) -> String {
 }
 
 /// H3-01 (BC-1056): `runs` (in time order, not overlapping) as at most `max` runs that cover the same time. Over
-/// the cap, runs that touch (one ends where the next starts) and start in the same bin of `width` from `from` are
-/// merged into one run under the label of its run with the most seconds (ties: the earliest), with the seconds
-/// summed and the confidence weighted by seconds; `width` starts at two `unit`s and doubles until the runs fit.
-/// A gap between runs is never bridged, so it is still drawn as not recorded. The second value is the width
-/// used, `None` when the runs fitted; more separate stretches than `max` stay over the cap (the caller cuts).
+/// the cap, runs that touch (one ends where the next starts) and start in the same bin of `width` counted from the
+/// epoch are merged into one run under the label of its run with the most seconds (ties: the earliest), with the
+/// seconds summed and the confidence weighted by seconds. `width` is the least of two, four, eight... `unit`s that
+/// splits `range` into at most `max` bins, doubled again while separate stretches keep the runs over the cap. A gap
+/// between runs is never bridged, so it is still drawn as not recorded. The second value is the width used, `None`
+/// when the runs fitted; more separate stretches than `max` stay over the cap (the caller cuts).
+///
+/// Item 238 (BC-1801): the bins were counted from the request's start and the width chosen from the number of runs,
+/// so each round of a live range moved the bins and could change the width: a merged run's label and confidence
+/// changed for the same past seconds. Bins on the epoch and a width from the range's length keep them while the
+/// range keeps its length.
 pub(crate) fn coalesce(
     runs: Vec<TimelineRun>,
-    from: Timestamp,
+    range: (Timestamp, Timestamp),
     unit: i64,
     max: usize,
 ) -> (Vec<TimelineRun>, Option<i64>) {
@@ -308,7 +314,7 @@ pub(crate) fn coalesce(
         (Some(a), Some(b)) => b.to.micros().saturating_sub(a.from.micros()),
         _ => return (runs, None),
     };
-    let bin = |t: Timestamp, width: i64| t.micros().saturating_sub(from.micros()) / width.max(1);
+    let bin = |t: Timestamp, width: i64| t.micros().div_euclid(width.max(1));
     let groups = |width: i64| -> Vec<std::ops::Range<usize>> {
         let mut out: Vec<std::ops::Range<usize>> = Vec::new();
         for (i, r) in runs.iter().enumerate() {
@@ -323,7 +329,12 @@ pub(crate) fn coalesce(
         }
         out
     };
+    let length = range.1.micros().saturating_sub(range.0.micros());
+    let bins = i64::try_from(max.max(1)).unwrap_or(i64::MAX);
     let mut width = unit.max(1).saturating_mul(2);
+    while length.saturating_add(width.saturating_sub(1)) / width > bins && width <= length {
+        width = width.saturating_mul(2);
+    }
     let mut found = groups(width);
     while found.len() > max && width <= span {
         width = width.saturating_mul(2);
@@ -432,7 +443,7 @@ fn reply(
     };
     // H3-01 (BC-1056): over the cap, neighbouring runs are merged, so the whole range stays covered.
     let runs_total = runs.len();
-    let (mut runs, width) = coalesce(runs, from, unit, MAX_RUNS);
+    let (mut runs, width) = coalesce(runs, (from, to), unit, MAX_RUNS);
     if let Some(width) = width {
         notes.push(format!(
             "{runs_total} runs in the range, more than {MAX_RUNS}: neighbouring runs are shown merged under the \

@@ -28,7 +28,7 @@ Method: the diff was read in full against AGENTS.md §6, §8 and §15, sensors.m
 access, no new privilege, crate, DLL or windows-sys feature). Measured on this desktop (no battery, no NPU): the
 `hw` tier of `perfy-collect` and `perfy-agent`; `perfy-collector doctor` on a console store; the inventory snapshot
 (155 items in 7.9 ms, with `battery.count` 0, `system.chassis` `desktop`, `system.lid` `no`, `sleep.modern_standby`
-`no`, `os.build` `26200.7462`); mutation checks of each regression test (§4).
+`no`, `os.build` a Windows 11 build); mutation checks of each regression test (§4).
 
 ## 2. Privilege, hardware and data access
 

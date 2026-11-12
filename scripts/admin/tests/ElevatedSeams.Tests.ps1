@@ -58,6 +58,7 @@ try {
     # --- probe steps ----------------------------------------------------------------------------------------------
     Assert-Refused 'Root' { Initialize-PerfyProbeFolder -Root $work -WhatIf }
     Assert-Refused 'ServiceSid' { Initialize-PerfyProbeFolder -Root $work -ServiceSid 'S-1-5-80-1-2-3-4-5' -WhatIf }
+    Assert-Refused 'InstalledService' { Initialize-PerfyProbeFolder -InstalledService 'PerfyTestAbsent' -WhatIf }
     Assert-Refused 'ProgramFiles' { Install-PerfyProbeImage -Source (Join-Path $work 'absent.exe') -ExpectedSha256 ('0' * 64) -ProgramFiles $work -WhatIf }
     Assert-Refused 'ServiceSid' { Install-PerfyProbeImage -Source (Join-Path $work 'absent.exe') -ExpectedSha256 ('0' * 64) -ProgramFiles $work -ServiceSid 'S-1-5-80-1-2-3-4-5' -WhatIf }
     Assert-Refused 'Name' { Get-PerfyServiceConfig -Name $absent }

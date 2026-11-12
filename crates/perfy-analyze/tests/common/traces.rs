@@ -102,8 +102,8 @@ pub fn f3() -> Vec<SecondInput> {
     trace(120, gpu_bound_second)
 }
 
-/// F3b (LUI-12, BC-311): a GPU-bound game whose render thread reads as saturated, from the live capture of
-/// 2026-10-09 20:13:12Z-20:13:14Z (dGPU 3D .98, board power 304 W, top thread .97 with k = 1, busy .14; PresentMon
+/// F3b (LUI-12, BC-311): a GPU-bound game whose render thread reads as saturated, from a live capture
+/// (dGPU 3D .98, board power 304 W, top thread .97 with k = 1, busy .14; PresentMon
 /// F 9.15 ms, GPU busy 8.62 ms, CPU busy 3.4 ms, CPU wait 6.0 ms). CPU_1T and GPU both score 1.
 pub fn gpu_bound_spinning_second(t: i64) -> SecondInput {
     let mut i = game_second(t, 1.2, 0.97, 0.97);
@@ -240,8 +240,8 @@ pub fn all_core_second(t: i64, sdk: bool) -> SecondInput {
     i
 }
 
-/// LV-03: a second of a collection stall under load, as the live audit of 0.1.798 exported it (2026-11-03
-/// 08:01:29Z-08:01:31Z): only `emi`, `nvme`, `power` and `analytics` reached the store, so the second has the
+/// LV-03: a second of a collection stall under load, as the live audit of 0.1.798 exported it (three
+/// seconds): only `emi`, `nvme`, `power` and `analytics` reached the store, so the second has the
 /// package power and the drives' health, and no CPU busy time, process section, GPU, disk activity, network or
 /// memory reading.
 pub fn stalled_second(t: i64) -> SecondInput {

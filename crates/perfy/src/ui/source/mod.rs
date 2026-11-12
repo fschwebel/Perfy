@@ -1,8 +1,9 @@
 //! `DataSource` (docs/design/ui.md §2): every page reads through one trait that mirrors the UI pipe requests of
 //! wire v1 (`Hello`, `Status`, `Diagnostics`, `Catalog`, `Inventory`, `QuerySeries`, `Subscribe`), v2 (`Advice`,
-//! `Compare`), v3 (`Processes`, `Timeline`, `Explain`, `Health`, `QuerySeriesMeans`), v4 (`Sessions`) and v5
-//! (`AdviceStatus`), so the same UI code runs against the collector and against test data. The v3 to v5 methods
-//! have defaults that answer `Unsupported`, so a source without them (a trace, a test double) needs no change.
+//! `Compare`), v3 (`Processes`, `Timeline`, `Explain`, `Health`, `QuerySeriesMeans`), v4 (`Sessions`), v5
+//! (`AdviceStatus`) and v7 (`Settings`, `SetRetention`, `SetRecording`), so the same UI code runs against the
+//! collector and against test data. The v3 to v7 methods have defaults that answer `Unsupported`, so a source
+//! without them (a trace, a test double) needs no change.
 //!
 //! - [`pipe::PipeSource`]: production; the authenticated pipe client of `perfy-ipc` (owner SID and service PID are
 //!   checked before a byte is written).
@@ -16,10 +17,13 @@
 pub mod pipe;
 pub mod session;
 pub mod trace;
+pub mod trace_settings;
 
 use perfy_ipc::client::ClientError;
 use perfy_model::frame::GroupFrame;
 use perfy_model::process::ProcessSection;
+use perfy_model::retention::Choice;
+use perfy_wire::settings::SettingsReply;
 use perfy_wire::ui::{
     CatalogReply, DiagnosticsReply, ErrorCode, HelloAck, InventorySnapshot, Push, SeriesData,
     SeriesQuery, SeriesSelection, StatusReply,
@@ -62,6 +66,8 @@ pub struct SourceError {
     /// BOUND: consecutive busy or time-out replies to the same request kind, when the session stopped asking
     /// silently ([`session::MAX_QUERY_RETRIES`] or more); 0 otherwise.
     pub attempts: u32,
+    /// The code of the service's refusal (an `Error` answer); `None` for any other error.
+    pub server_code: Option<ErrorCode>,
 }
 
 /// Which side of a protocol mismatch is older (UIR-06).
@@ -89,7 +95,15 @@ impl SourceError {
             detail: perfy_model::sanitize::text(detail, perfy_model::sanitize::MAX_DETAIL),
             os_code: None,
             attempts: 0,
+            server_code: None,
         }
+    }
+
+    /// Whether the service refused the request as one it cannot serve: `Unavailable` without "retry later" (which
+    /// is a busy service, [`ErrorKind::Timeout`]). A protocol 7 service answers the settings requests so while it
+    /// starts (#87, #88; before S6 it always did).
+    pub fn not_served(&self) -> bool {
+        self.kind == ErrorKind::Server && self.server_code == Some(ErrorCode::Unavailable)
     }
 
     /// The same error with the Windows error code behind it.
@@ -365,7 +379,10 @@ impl From<ClientError> for SourceError {
                 ErrorKind::Server
             }
         };
-        let error = SourceError::new(kind, &e.to_string());
+        let mut error = SourceError::new(kind, &e.to_string());
+        if let ClientError::Server(r) = &e {
+            error.server_code = Some(r.code);
+        }
         match os_code {
             Some(code) => error.with_os_code(code),
             None => error,
@@ -448,6 +465,35 @@ pub trait DataSource: Send {
     fn advice_status(&mut self) -> Result<perfy_wire::advice::AdviceStatusReply, SourceError> {
         unsupported("The Advice evaluation times")
     }
+    /// How much history the service keeps, whether it records, and the history profile measured on this PC (v7,
+    /// #87, #88).
+    fn settings(&mut self) -> Result<SettingsReply, SourceError> {
+        Err(SourceError::new(ErrorKind::Unsupported, NO_SETTINGS))
+    }
+    /// The oldest data the store holds per retention tier (v8, item 219).
+    fn history_span(&mut self) -> Result<perfy_wire::settings::HistorySpan, SourceError> {
+        Err(SourceError::new(ErrorKind::Unsupported, NO_SETTINGS))
+    }
+    /// Changes how much history the service keeps (v7, #87); answered with the settings after the change.
+    fn set_retention(&mut self, _choice: Choice) -> Result<SettingsReply, SourceError> {
+        Err(SourceError::new(ErrorKind::Unsupported, NO_SETTINGS))
+    }
+    /// Stops (`false`) or restarts (`true`) recording (v7, #88); answered with the settings after the change.
+    fn set_recording(&mut self, _on: bool) -> Result<SettingsReply, SourceError> {
+        Err(SourceError::new(ErrorKind::Unsupported, NO_SETTINGS))
+    }
+}
+
+/// The `Unsupported` answer of a source without the settings requests (a recorded trace, a test double).
+pub const NO_SETTINGS: &str = "this source has no history or recording settings";
+
+/// A change of the service's settings asked from the window (v7, #87, #88).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsChange {
+    /// `SetRetention`.
+    Retention(Choice),
+    /// `SetRecording`: `true` turns recording on, `false` stops it.
+    Recording(bool),
 }
 
 /// The means of each series' columns, in request order, and their sample counts when the service sent them.
@@ -658,6 +704,15 @@ pub enum Event {
         request: u64,
         result: Result<perfy_wire::timeline::TimelineReply, SourceError>,
     },
+    /// The answer to [`Command::Settings`] (v7).
+    Settings(Result<SettingsReply, SourceError>),
+    /// The answer to [`Command::HistorySpan`] (v8).
+    HistorySpan(Result<perfy_wire::settings::HistorySpan, SourceError>),
+    /// The answer to [`Command::ChangeSettings`]: the settings after the change, or why it was not made (v7).
+    SettingsChanged {
+        change: SettingsChange,
+        result: Result<SettingsReply, SourceError>,
+    },
 }
 
 /// What the UI asks a session for.
@@ -707,6 +762,14 @@ pub enum Command {
         request: u64,
         query: perfy_wire::timeline::TimelineRequest,
     },
+    /// A `Settings` request (v7); the answer comes back as [`Event::Settings`]. A newer one queued behind it
+    /// replaces it unsent.
+    Settings,
+    /// A `HistorySpan` request (v8, item 219); the answer comes back as [`Event::HistorySpan`]. A newer one queued
+    /// behind it replaces it unsent.
+    HistorySpan,
+    /// A `SetRetention` or `SetRecording` request (v7); the answer comes back as [`Event::SettingsChanged`].
+    ChangeSettings(SettingsChange),
     /// Drop the connection and connect again at once.
     Reconnect,
 }

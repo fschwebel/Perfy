@@ -256,7 +256,7 @@ fn the_provider_writes_values_then_follows_statuses_and_the_link() {
         write(p, &rec(3, Source::Rmsdk, 0, Body::Status(down)));
         std::thread::sleep(Duration::from_millis(1500));
     });
-    let mut p = BrokerClient::start(Target::Console(name));
+    let mut p = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
     assert_eq!(
         p.describe().len(),
         SERIES.len(),
@@ -311,7 +311,7 @@ fn an_old_sample_is_stale() {
         write(p, &rec(2, Source::Rmsdk, old, sample_body(60.0)));
         std::thread::sleep(Duration::from_millis(1500));
     });
-    let mut p = BrokerClient::start(Target::Console(name));
+    let mut p = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
     let out = until(&mut p, "stale", |r, o| r.is_ok() && !o.entries().is_empty());
     assert!(
         out.entries()
@@ -351,7 +351,7 @@ fn a_contended_status_carries_the_fresh_sample_flagged_estimated() {
         write(p, &rec(3, Source::Rmsdk, 0, Body::Status(held)));
         std::thread::sleep(Duration::from_millis(4000));
     });
-    let mut p = BrokerClient::start(Target::Console(name));
+    let mut p = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
     let end = Instant::now() + Duration::from_secs(20);
     while !lock(&p.shared)
         .status
@@ -408,7 +408,7 @@ fn a_broken_stream_or_no_broker_is_broker_not_running() {
         write(p, &running(5));
         std::thread::sleep(Duration::from_millis(500));
     });
-    let mut p = BrokerClient::start(Target::Console(name));
+    let mut p = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
     until(
         &mut p,
         "dropped",
@@ -416,7 +416,7 @@ fn a_broken_stream_or_no_broker_is_broker_not_running() {
     );
     drop(p);
     broker.join().unwrap();
-    let mut p = BrokerClient::start(Target::Console(test_name()));
+    let mut p = BrokerClient::start(Target::Console(test_name()), spawn_thread).unwrap();
     let mut out = FrameWriter::new();
     assert!(matches!(
         p.sample(&ctx(), &mut out),
@@ -432,7 +432,7 @@ fn a_broken_stream_or_no_broker_is_broker_not_running() {
 #[test]
 fn a_broker_that_never_answers_the_hello_is_left_and_reported() {
     let (name, broker) = fake_broker(|_| std::thread::sleep(Duration::from_secs(8)));
-    let mut p = BrokerClient::start(Target::Console(name));
+    let mut p = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
     until(
         &mut p,
         "no HelloAck",
@@ -448,7 +448,9 @@ fn a_broker_that_never_answers_the_hello_is_left_and_reported() {
 fn the_service_provider_needs_the_installed_broker() {
     match perfy_win::scm::query_service(SERVICE_NAME).unwrap() {
         None => {
-            let e = service_providers().err().unwrap();
+            let e = service_providers(&RecordingSwitch::default(), &mut Vec::new())
+                .err()
+                .unwrap();
             assert!(matches!(
                 e,
                 ProviderError::Unavailable {
@@ -457,8 +459,55 @@ fn the_service_provider_needs_the_installed_broker() {
                 }
             ));
         }
-        Some(_) => assert_eq!(service_providers().map(|p| p.len()).ok(), Some(2)),
+        Some(_) => assert_eq!(
+            service_providers(&RecordingSwitch::default(), &mut Vec::new())
+                .map(|p| p.len())
+                .ok(),
+            Some(2)
+        ),
     }
+}
+
+/// A connection thread spawn that fails (a thread spawn cannot be made to fail for real).
+fn no_thread(_: String, _: Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>> {
+    Err(std::io::Error::other("no thread (test)"))
+}
+
+/// Regression (BC-2917): a connection thread that cannot start leaves both sources with a status that says so
+/// (`Unavailable{Transient}` at every sample) and one line for the host's log; before, the spawn error was dropped
+/// and the sources read as a broker that is not running.
+#[test]
+fn a_connection_thread_that_cannot_start_is_reported_for_both_sources() {
+    let mut skipped = Vec::new();
+    let providers = providers_with(
+        Target::Console(test_name()),
+        no_thread,
+        &RecordingSwitch::default(),
+        &mut skipped,
+    );
+    let mut seen = Vec::new();
+    for mut p in providers {
+        let answer = p.sample(&ctx(), &mut FrameWriter::new());
+        let reported = matches!(
+            &answer,
+            Err(ProviderError::Unavailable {
+                reason: ReasonCode::Transient,
+                detail,
+            }) if detail.contains("connection thread could not be started: no thread (test)")
+        );
+        seen.push((p.source().to_owned(), reported, format!("{answer:?}")));
+    }
+    let logged = skipped.len() == 1 && skipped[0].contains("could not be started");
+    assert_eq!(
+        (
+            seen.iter()
+                .map(|(s, r, _)| (s.as_str(), *r))
+                .collect::<Vec<_>>(),
+            logged
+        ),
+        (vec![(SOURCE, true), (PAWNIO_SOURCE, true)], true),
+        "{seen:?} {skipped:?}"
+    );
 }
 
 /// The core entities of a 24-core layout split in two groups (ranks 0-7 in ccd0, 8-23 in ccd1).
@@ -651,7 +700,7 @@ fn the_pawnio_provider_describes_reported_inputs_and_writes_their_values() {
         write(p, &rec(5, Source::Pawnio, 0, Body::Status(down)));
         std::thread::sleep(Duration::from_millis(1500));
     });
-    let client = BrokerClient::start(Target::Console(name));
+    let client = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
     let mut p = client.pawnio();
     assert!(p.describe().is_empty(), "no series before data");
     let end = Instant::now() + Duration::from_secs(20);
@@ -757,7 +806,7 @@ fn the_pawnio_provider_maps_the_intel_groups_to_their_series() {
         }
         std::thread::sleep(Duration::from_millis(1500));
     });
-    let client = BrokerClient::start(Target::Console(name));
+    let client = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
     let mut p = client.pawnio_with_cores(cores24());
     let end = Instant::now() + Duration::from_secs(20);
     while p.describe().len() < 8 {
@@ -834,7 +883,7 @@ fn os_the_shipped_pawnio_provider_maps_intel_core_ranks_to_this_machines_cores()
         }
         std::thread::sleep(Duration::from_millis(1500));
     });
-    let client = BrokerClient::start(Target::Console(name));
+    let client = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
     let mut p = client.pawnio();
     let mut want = vec![format!("cpu.temp.core {}", expected[0])];
     if let Some(e) = expected.get(last) {
@@ -859,7 +908,7 @@ fn os_the_shipped_pawnio_provider_maps_intel_core_ranks_to_this_machines_cores()
 }
 
 /// LUI-04: a single contended cycle (another tool held the bus mutex for the whole wait, about one second in
-/// five on this machine with HWiNFO and MSI Center running) carries the group's last reading, flagged
+/// five on this machine with HWiNFO and a board vendor's utility running) carries the group's last reading, flagged
 /// ESTIMATED, so the CPU card does not lose Tctl and the CCD temperatures for that second; a second contended
 /// cycle in a row is SOURCE_ERROR, as before.
 #[test]
@@ -884,7 +933,7 @@ fn one_contended_cycle_carries_the_last_reading_flagged_estimated() {
         write(p, &rec(4, Source::Pawnio, now(), busy()));
         let _ = next_rx.recv();
     });
-    let client = BrokerClient::start(Target::Console(name));
+    let client = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
     let mut p = client.pawnio();
     let poll = |p: &mut PawnioProvider,
                 f: &dyn Fn(&FrameWriter) -> bool|
@@ -998,7 +1047,7 @@ fn a_panic_in_a_connection_marks_the_link_down_and_the_thread_retries() {
     let stop = AtomicBool::new(false);
     let mut attempts = 0u32;
     let mut seen_between: Option<Link> = None;
-    run_loop(&shared, &stop, || {
+    run_loop(&shared, &stop, &RecordingSwitch::default(), || {
         attempts += 1;
         if attempts == 1 {
             lock(&shared).link = Link::Up;
@@ -1017,4 +1066,240 @@ fn a_panic_in_a_connection_marks_the_link_down_and_the_thread_retries() {
             ))
         )
     );
+}
+
+/// OFF-EDGE (#120, DEC-173): the reason of a broker status that is not Running. Only the broker's `Disabled` safety
+/// stop with the named code is `StopNotRecorded`; the same code on a republished helper status (`Unavailable`) or
+/// on another reason, a recorded stop (0) and a code this build does not name keep the broker's reason.
+#[test]
+fn the_unwritten_mark_code_alone_makes_a_stop_not_recorded() {
+    let st = |state, reason, code| Status::new(state, reason, code, "");
+    let side = Some(ReasonCode::UnexpectedSideEffect);
+    assert_eq!(
+        absent_reason(&st(State::Disabled, side, CODE_MARK_NOT_WRITTEN)),
+        ReasonCode::StopNotRecorded
+    );
+    for code in [0, 2, 0x8000_4005, u32::MAX] {
+        assert_eq!(
+            absent_reason(&st(State::Disabled, side, code)),
+            ReasonCode::UnexpectedSideEffect,
+            "code {code}"
+        );
+    }
+    assert_eq!(
+        absent_reason(&st(State::Unavailable, side, CODE_MARK_NOT_WRITTEN)),
+        ReasonCode::UnexpectedSideEffect,
+        "a helper's status, republished as Unavailable"
+    );
+    assert_eq!(
+        absent_reason(&st(
+            State::Disabled,
+            Some(ReasonCode::CrashLoop),
+            CODE_MARK_NOT_WRITTEN
+        )),
+        ReasonCode::CrashLoop
+    );
+    assert_eq!(
+        absent_reason(&st(State::Unavailable, None, CODE_MARK_NOT_WRITTEN)),
+        ReasonCode::Transient
+    );
+    // L-1 (security review of #120): StopNotRecorded is derived here only. Sent by the broker itself, or by a
+    // helper whose status the broker republishes, it is Transient, with or without the code.
+    let not_recorded = Some(ReasonCode::StopNotRecorded);
+    for state in [State::Disabled, State::Unavailable] {
+        for code in [CODE_MARK_NOT_WRITTEN, 0] {
+            assert_eq!(
+                absent_reason(&st(state, not_recorded, code)),
+                ReasonCode::Transient,
+                "{state:?} code {code}"
+            );
+        }
+    }
+}
+
+/// OFF-EDGE (#120, DEC-173): both providers forward the broker's code of a safety stop through the pipe: the
+/// unwritten mark is `StopNotRecorded` with the broker's detail, and the same stop once written (code 0) or with a
+/// code this build does not name is the recorded `UnexpectedSideEffect`.
+#[test]
+fn both_providers_forward_a_stop_whose_mark_is_not_written() {
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (name, broker) = fake_broker(move |p| {
+        let stop = |code, value: &str| {
+            Body::Status(Status::new(
+                State::Disabled,
+                Some(ReasonCode::UnexpectedSideEffect),
+                code,
+                &format!("{value} not written: UnexpectedSideEffect: 1 side effect(s)"),
+            ))
+        };
+        write(p, &ack(0));
+        write(
+            p,
+            &rec(
+                1,
+                Source::Pawnio,
+                0,
+                stop(CODE_MARK_NOT_WRITTEN, "PawnioDisabled"),
+            ),
+        );
+        write(
+            p,
+            &rec(
+                2,
+                Source::Rmsdk,
+                0,
+                stop(CODE_MARK_NOT_WRITTEN, "RmsdkDisabled"),
+            ),
+        );
+        let _ = wait.recv();
+        let recorded = |code| {
+            Body::Status(Status::new(
+                State::Disabled,
+                Some(ReasonCode::UnexpectedSideEffect),
+                code,
+                "UnexpectedSideEffect: 1 side effect(s): new service X",
+            ))
+        };
+        write(p, &rec(3, Source::Pawnio, 0, recorded(0)));
+        write(p, &rec(4, Source::Rmsdk, 0, recorded(7)));
+        let _ = wait.recv();
+    });
+    let mut client = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
+    let mut pawnio = client.pawnio();
+    let poll = |p: &mut dyn Provider, want: ReasonCode, starts: &str| {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let r = p.sample(&ctx(), &mut FrameWriter::new());
+            if let Err(ProviderError::Absent { reason, detail }) = &r
+                && *reason == want
+            {
+                assert!(detail.starts_with(starts), "{detail}");
+                return;
+            }
+            assert!(Instant::now() < end, "{want:?}: {r:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    poll(
+        &mut pawnio,
+        ReasonCode::StopNotRecorded,
+        "PawnioDisabled not written: ",
+    );
+    poll(
+        &mut client,
+        ReasonCode::StopNotRecorded,
+        "RmsdkDisabled not written: ",
+    );
+    go.send(()).unwrap();
+    poll(
+        &mut pawnio,
+        ReasonCode::UnexpectedSideEffect,
+        "UnexpectedSideEffect: ",
+    );
+    poll(
+        &mut client,
+        ReasonCode::UnexpectedSideEffect,
+        "UnexpectedSideEffect: ",
+    );
+    go.send(()).unwrap();
+    drop(pawnio);
+    drop(client);
+    broker.join().unwrap();
+}
+
+/// #88 (plan review §3.1): while recording is stopped the connection thread makes no attempt and the link is down
+/// with the reason; once recording restarts, the next attempt follows at once.
+#[test]
+fn no_connection_is_made_while_recording_is_stopped() {
+    let shared = Mutex::new(Shared::new());
+    let stop = AtomicBool::new(false);
+    let recording = RecordingSwitch::default();
+    recording.set_stopped(true);
+    let attempts = std::sync::atomic::AtomicU32::new(0);
+    let (before, link, after) = std::thread::scope(|s| {
+        let thread = s.spawn(|| {
+            run_loop(&shared, &stop, &recording, || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                stop.store(true, Ordering::SeqCst);
+                ("stopping".to_owned(), true)
+            });
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        let before = attempts.load(Ordering::SeqCst);
+        let link = lock(&shared).link.clone();
+        let restarted = Instant::now();
+        recording.set_stopped(false);
+        thread.join().unwrap();
+        (before, link, restarted.elapsed())
+    });
+    assert_eq!(
+        (before, link, attempts.load(Ordering::SeqCst)),
+        (0, Link::Down(RECORDING_STOPPED.to_owned()), 1)
+    );
+    assert!(after < Duration::from_secs(1), "{after:?}");
+}
+
+/// S6-L1 (DEC-184): the service's and the console host's broker client makes no connection before the host has read
+/// the settings file (the broker would start its helpers, and their hardware reads, while recording is stopped).
+#[test]
+fn no_connection_is_made_before_the_host_applied_the_settings() {
+    let paths = crate::layout::ServicePaths {
+        root: std::path::PathBuf::from(r"C:\absent"),
+    };
+    let service = crate::layout::Layout::service(
+        &paths,
+        std::sync::Arc::new(crate::layout::SuspendAck::default()),
+    );
+    let shared = Mutex::new(Shared::new());
+    let stop = AtomicBool::new(false);
+    let attempts = std::sync::atomic::AtomicU32::new(0);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            run_loop(&shared, &stop, &service.recording, || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                ("refused".to_owned(), false)
+            });
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        stop.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(
+        (
+            attempts.load(Ordering::SeqCst),
+            crate::layout::Layout::console().recording.stopped()
+        ),
+        (0, true)
+    );
+}
+
+/// #88 (plan review §3.1, RS-3): stopping recording ends the broker connection, so the broker sees no subscriber
+/// and idles its helpers.
+#[test]
+fn stopping_recording_ends_the_broker_subscription() {
+    let (closed_tx, closed) = std::sync::mpsc::channel();
+    let (name, broker) = fake_broker(move |p| {
+        write(p, &ack(0));
+        write(p, &running(1));
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end {
+            match p.read(Duration::from_millis(50)) {
+                Ok(ReadOutcome::TimedOut | ReadOutcome::Data(_)) => {}
+                _ => {
+                    let _ = closed_tx.send(Instant::now());
+                    return;
+                }
+            }
+        }
+    });
+    let recording = RecordingSwitch::default();
+    let mut p =
+        BrokerClient::start_with(Target::Console(name), spawn_thread, recording.clone()).unwrap();
+    until(&mut p, "connected", |r, _| r.is_ok());
+    let stopped = Instant::now();
+    recording.set_stopped(true);
+    let seen = closed
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the broker sees the connection end");
+    assert!(seen.duration_since(stopped) < Duration::from_secs(2));
+    broker.join().unwrap();
 }

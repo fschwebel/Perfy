@@ -200,7 +200,7 @@ fn a_workload_filter_names_the_time_it_leaves_out() {
     assert_eq!(
         notes,
         [
-            "Only Build is shown: 2 min of other workloads or idle time in the range are left out by the filter \
+            "Only Compiling is shown: 2 min of other workloads or idle time in the range are left out by the filter \
              (recorded, not gaps)"
         ]
     );
@@ -240,7 +240,7 @@ fn runs_over_the_cap_are_merged_and_cover_the_whole_range() {
         .collect();
     // A recording gap of 100 s, then 1000 more runs.
     runs.extend((5100..6100).map(|s| run(s, s + 1, LabelState::Limited, Some(2))));
-    let (merged, width) = coalesce(runs, at(0), SECOND_US, MAX_RUNS);
+    let (merged, width) = coalesce(runs, (at(0), at(6100)), SECOND_US, MAX_RUNS);
     assert!(
         merged.len() <= MAX_RUNS && width.is_some(),
         "{}",
@@ -279,6 +279,38 @@ fn runs_over_the_cap_are_merged_and_cover_the_whole_range() {
     to_bytes(&reply).expect("the merged runs pass the wire's checks");
 }
 
+/// Item 238 (BC-1801): two rounds of a live range of the same length, 13 s apart, merge the seconds they share
+/// into the same runs: the bins are counted from the epoch, not from the range's start, and the width comes from
+/// the range's length. Failed before the fix: the odd shift moved every two-second bin by one second, so each
+/// merged run took another label for the same seconds.
+#[test]
+fn a_live_range_keeps_its_merged_runs_from_round_to_round() {
+    let runs = |from: i64, to: i64| -> Vec<TimelineRun> {
+        (from..to)
+            .map(|s| {
+                let state = if s % 3 == 0 {
+                    LabelState::Limited
+                } else {
+                    LabelState::Unconstrained
+                };
+                run(s, s + 1, state, Some(2))
+            })
+            .collect()
+    };
+    let (a, wa) = coalesce(runs(0, 6100), (at(0), at(6100)), SECOND_US, MAX_RUNS);
+    let (b, wb) = coalesce(runs(13, 6113), (at(13), at(6113)), SECOND_US, MAX_RUNS);
+    assert_eq!((wa, wb), (Some(2 * SECOND_US), Some(2 * SECOND_US)));
+    let inside = |list: &[TimelineRun]| -> Vec<TimelineRun> {
+        list.iter()
+            .filter(|r| r.from >= at(100) && r.to <= at(6000))
+            .cloned()
+            .collect()
+    };
+    let shared = inside(&a);
+    assert!(shared.len() > 2000, "{}", shared.len());
+    assert_eq!(shared, inside(&b));
+}
+
 /// H3-01: within the cap nothing is merged; a merged run takes the label of its run with the most seconds and the
 /// seconds-weighted confidence.
 #[test]
@@ -287,9 +319,9 @@ fn a_merged_run_takes_its_main_label() {
         run(0, 1, LabelState::Idle, None),
         run(1, 4, LabelState::Limited, Some(3)),
     ];
-    let (same, width) = coalesce(runs.clone(), at(0), SECOND_US, 2);
+    let (same, width) = coalesce(runs.clone(), (at(0), at(4)), SECOND_US, 2);
     assert_eq!((same, width), (runs.clone(), None));
-    let (merged, width) = coalesce(runs, at(0), SECOND_US, 1);
+    let (merged, width) = coalesce(runs, (at(0), at(4)), SECOND_US, 1);
     let [m] = merged.as_slice() else {
         panic!("one run: {merged:?}");
     };
@@ -298,4 +330,16 @@ fn a_merged_run_takes_its_main_label() {
         (at(0), at(4), 4, LabelState::Limited, Some(3), Some(0.5))
     );
     assert!(width.is_some());
+}
+
+/// BC-2882 (#130): the note of a workload filter names the workload as the window does ("Only Game is shown" before).
+#[test]
+fn the_filter_note_names_the_workload_as_the_window_does() {
+    let note = other_workloads_note(perfy_analyze::workload::Workload::Game.code(), 60_000_000);
+    assert!(note.starts_with("Only Gaming is shown: "), "{note}");
+    let unknown = other_workloads_note(200, 0);
+    assert!(
+        unknown.starts_with("Only this workload is shown: "),
+        "{unknown}"
+    );
 }

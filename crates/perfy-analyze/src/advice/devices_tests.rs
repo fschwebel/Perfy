@@ -325,9 +325,15 @@ fn modules_left_pair_by_index_only_on_one_part_number_and_no_other_difference() 
 #[test]
 fn a_pair_by_index_alone_differs_only_on_a_field_read_on_both_sides() {
     let module = |fields: &[(&str, &str)]| device("memory", "0", fields);
-    let old = module(&[("part_number", "F5-6000J3040G32GX2-FX5"), ("size", "32 GiB")]);
+    let old = module(&[
+        ("part_number", "F5-6000J3040G32GX2-FX5"),
+        ("size", "32 GiB"),
+    ]);
     let other = module(&[("part_number", "KF560C36-16"), ("size", "16 GiB")]);
-    let resized = module(&[("part_number", "F5-6000J3040G32GX2-FX5"), ("size", "16 GiB")]);
+    let resized = module(&[
+        ("part_number", "F5-6000J3040G32GX2-FX5"),
+        ("size", "16 GiB"),
+    ]);
     let unread = module(&[("size", "32 GiB")]);
     assert_eq!(
         indices(&pairs(
@@ -388,14 +394,14 @@ fn placeholder_part_numbers_and_makers_are_not_read() {
         "0",
         &[
             ("part_number", "F5-6000J3040G32GX2-FX5"),
-            ("manufacturer", "Corsair"),
+            ("manufacturer", "G.Skill"),
         ],
     );
     assert_eq!(
         named.fields,
         [
             ("part_number", "F5-6000J3040G32GX2-FX5".to_owned()),
-            ("manufacturer", "Corsair".to_owned())
+            ("manufacturer", "G.Skill".to_owned())
         ]
     );
     let gpu = device("gpu", "0", &[("name", "Undefined")]);

@@ -159,10 +159,10 @@ pub struct GpuPrior {
 
 /// Board power cap and hotspot limit priors by PCI device id (#79, GP-R2 option A), used only when the agent gives
 /// no measured value (manual power tuning unsupported or failed, no agent, or stored seconds from before
-/// `gpu.power.limit`). 1002:7550 is Navi 48, named "Radeon RX 9070/9070/9070 GRE" in pci.ids, so one id covers
-/// three models. The prior is the XT's: 304 W typical board power (AMD's specification; this machine's plateau
-/// 303-304 W, review note GP-02) and the 110 °C hotspot range maximum measured on this RX 9070
-/// (capabilities.md §6; other boards unverified). On an RX 9070 or GRE (220 W, AMD) board power stays below
+/// `gpu.power.limit`). 1002:7550 is Navi 48, named "Radeon RX 9070/9070 XT/9070 GRE" in pci.ids, so one id covers
+/// three models. The prior is the XT's: 304 W typical board power (AMD's specification, review note GP-02) and the
+/// 110 °C hotspot range maximum measured on a Navi 48 card (capabilities.md §6; other boards unverified). On an
+/// RX 9070 or GRE (220 W, AMD) board power stays below
 /// 294.9 W, so the prior misses the tag there and never invents it; a partner XT with a higher stock limit is
 /// tagged early until the measured cap is there. The measured values replace the prior wherever ADLX answers.
 /// The power prior is the cap at the default power slider (0 %). While the measured cap is missing (no agent, the
@@ -301,9 +301,9 @@ impl Inventory {
             .or_else(|| self.dgpu())
     }
 
-    /// The development machine of the plan: Ryzen 9 9950X3D (32 LPs, CCD0 with V-Cache), 64 GiB, RX 9070
-    /// with HAGS, an iGPU, C: NVMe with the pagefile, D: SMR HDD, Wi-Fi and Ethernet, 3840×2160 @ 60 Hz without
-    /// VRR. Used by fixtures and examples.
+    /// The reference desktop (dummy data): Ryzen 9 9950X3D (32 LPs, CCD0 with V-Cache), 64 GiB, RX 9070 with
+    /// HAGS, an iGPU, C: NVMe with the pagefile, D: SMR HDD, Wi-Fi and Ethernet, 3840×2160 @ 60 Hz without VRR.
+    /// Used by fixtures and examples.
     pub fn reference_machine() -> Inventory {
         Inventory {
             logical_processors: 32,
@@ -336,7 +336,7 @@ impl Inventory {
                 DiskInfo {
                     class: DiskClass::Nvme,
                     pagefile: true,
-                    rated_bytes_per_s: Some(14_800e6),
+                    rated_bytes_per_s: Some(7_300e6),
                     observed_p999_bytes_per_s: None,
                 },
                 DiskInfo {
@@ -434,7 +434,7 @@ mod tests {
     #[test]
     fn c_obs_takes_the_larger_known_value() {
         let mut d = Inventory::reference_machine().disks[0];
-        assert_eq!(d.c_obs(), Some(14_800e6));
+        assert_eq!(d.c_obs(), Some(7_300e6));
         d.observed_p999_bytes_per_s = Some(15_000e6);
         assert_eq!(d.c_obs(), Some(15_000e6));
         d.rated_bytes_per_s = None;

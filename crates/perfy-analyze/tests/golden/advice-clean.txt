@@ -9,7 +9,7 @@ D1 BIOS update: ok (Info, cost free, confidence Medium)
     - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
     - inventory cpu.microcode: 0x0B404032
     - derived BIOS age: 31 days on 2026-10-04
-    - fact newest BIOS for this board: 1.A90 dated 2026-05-12, current as of 2026-10-06 (official MSI BIOS release notes and user guides on download-2.msi.com)
+    - fact newest BIOS for this board: 1.A80 dated 2026-01-08, current as of 2026-10-06 (official MSI BIOS release notes and user guides on download-2.msi.com)
     - fact first fixed microcode for this CPU: 0x0B404032, AMD-SB-7033 (EntrySign) (ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; revision number from secondary sources)
 
 D2 Memory profile (EXPO): ok (Info, cost free, confidence High)
@@ -52,7 +52,7 @@ D8 Machine security hygiene: ok (Info, cost free, confidence High)
     - inventory path.entries: 2
     - derived inventory taken: 2026-10-04 12:00 UTC
   Notes:
-    - Loaded third-party drivers with a CVE history (for example MsIo64 and NTIOLib) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+    - Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked yet.
 
 D9 Memory slot population: ok (Info, cost free, confidence Medium)
   The two modules run dual channel (channels A and B) in the slots the board prefers for two modules (DIMMA2 and DIMMB2). Confidence medium: the slots and their channels are read from the firmware, and the board's slot preference from the facts file; that preference comes with a caveat (see the notes).
@@ -64,9 +64,9 @@ D9 Memory slot population: ok (Info, cost free, confidence Medium)
     - inventory memory.slots: 4
     - derived board slots from memory.slot.<j>.{locator,bank,populated}: DIMMA1 (channel A, empty); DIMMA2 (channel A, populated); DIMMB1 (channel B, empty); DIMMB2 (channel B, populated)
     - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
-    - fact slots the board prefers for two modules: DIMMA2 and DIMMB2 (MSI MPG X870E CARBON WIFI user guide, p. 31, DDR5 DIMM slots: "Always insert memory modules in the DIMMA2 slot first", as of 2026-10-04, valid until 2027-01-02; partially verified: DIMMA2 first is the guide's text (read 2026-10-04); the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read)
+    - fact slots the board prefers for two modules: DIMMA2 and DIMMB2 (MSI AM5 user guide, DDR5 DIMM slots: "Always insert memory modules in the DIMMA2 slot first", as of 2026-10-04, valid until 2027-01-02; partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read)
   Notes:
-    - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the guide's text (read 2026-10-04); the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
+    - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
 
 D5 X3D configuration: ok (Info, confidence Medium)
   The 9950X3D configuration that lets Windows park the second CCD for games is in place. Confidence medium: the settings are read from Windows, and the requirements come from community guidance, not from an AMD document.

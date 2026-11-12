@@ -56,7 +56,7 @@ const _: () = assert!(WIN32_ONLY_BITS & (SERVICE_DRIVER | SERVICE_ADAPTER) == 0)
 /// (`SERVICE_KERNEL_DRIVER`, `SERVICE_FILE_SYSTEM_DRIVER`, `SERVICE_ADAPTER`, `SERVICE_RECOGNIZER_DRIVER`)
 /// and no undocumented bit (fail closed, SVC-F03). A change between two such types loads no kernel code
 /// (DEC-165).
-fn is_win32_only(kind: u32) -> bool {
+pub fn is_win32_only(kind: u32) -> bool {
     kind & !WIN32_ONLY_BITS == 0 && kind & SERVICE_WIN32 != 0
 }
 

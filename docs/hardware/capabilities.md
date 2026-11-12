@@ -1,12 +1,12 @@
-# Hardware capabilities of this machine (M0b.7)
+# Hardware capabilities of the development PC (M0b.7)
 
-Every provider for this machine's parts (Ryzen 9 9950X3D, MSI MPG X870E CARBON WIFI, RX 9070) delivers on the
+Every provider for the development PC's parts (Ryzen 9 9950X3D, an MSI AM5 board, an RX 9070-series card) delivers on the
 installed release: native sources in the collector as `NT SERVICE\Perfy` with Performance Monitor Users (558); ADLX,
 ADL and the NZXT Kraken in the agent; the Ryzen Master SDK and PawnIO in SYSTEM broker helpers (measured 2026-10-10 and
 2026-10-15, §3.3). The Intel MSR and NVIDIA paths are implemented and tested on fakes and fixtures only; they have
 not run on hardware yet (§6.1, §9).
 
-Status: final, 2026-10-16; wording revised and §7, §9 rechecked 2026-11-02 (M0b.7: adds the installed service under the mitigation set (SG2R-F08, §3.3), ADL
+Status: final, 2026-10-16; wording revised and §7, §9 rechecked 2026-11-02, §10 point 8 added 2026-11-08 (M0b.7: adds the installed service under the mitigation set (SG2R-F08, §3.3), ADL
 PMLog (M4a.7, §6), the batch-3 Ryzen Master fields in production (M4b.5, §5), the PawnIO batches, pins and allowed
 calls (M9, DEC-107, DEC-116, DEC-118, §8), NVML (DEC-123, §6.1), CPU support and the IntelMSR state
 (cpu-support.md, next steps 59 and 66, §9); first written 2026-10-04 from the M0b.2 and M0b.5 runs, non-elevated M9
@@ -138,11 +138,11 @@ every series.
 
 | Source (id) | Process | Needs | On this machine | Evidence |
 |---|---|---|---|---|
-| ADLX 1.5.0.124 (`adlx`) | A | the user's session; trust of DEC-101 | 11 metrics on the RX 9070, 6 on the iGPU | measured 2026-10-04 (M4a.3, §6); live 2026-10-10 and 2026-10-15 (§3.3) |
-| ADL PMLog (`adl`) | A | as ADLX | memory activity (`gpu.util.memory`) of the RX 9070 only | measured 2026-10-04 (M4a.7, §6) |
+| ADLX 1.5.0.124 (`adlx`) | A | the user's session; trust of DEC-101 | 11 metrics on the discrete GPU, 6 on the iGPU | measured 2026-10-04 (M4a.3, §6); live 2026-10-10 and 2026-10-15 (§3.3) |
+| ADL PMLog (`adl`) | A | as ADLX | memory activity (`gpu.util.memory`) of the discrete GPU only | measured 2026-10-04 (M4a.7, §6) |
 | NVML (`nvml`) | A | an NVIDIA GPU and driver | absent: no NVIDIA GPU, source `NotPresent` | `hw_this_machine_has_no_nvml`; never run on NVIDIA hardware (§6.1) |
 | Session values (`agent`) | A | the user's session | foreground image name, Game Mode setting | live 2026-10-15 (§3.3) |
-| NZXT Kraken 2023 HID (`kraken`) | A | read access to the HID interface | coolant, pump and fan speed and duty | measured 2026-10-05 (§8.1); live 2026-10-10 |
+| NZXT Kraken HID (`kraken`) | A | read access to the HID interface | coolant, pump and fan speed and duty | measured 2026-10-05 (§8.1); live 2026-10-10 |
 | Ryzen Master SDK 3.1.1.5478 (`rmsdk`) | B, `--helper rmsdk` | SYSTEM; SDK driver V32 running; Broker feature | Tctl, PPT, VDD TDC and EDC, cHTC, voltages, with limits | batch 3 2026-10-04 (§5); in the package since 0.1.113 (MSI-T4) |
 | PawnIO 2.2.0, modules 0.2.11 (`pawnio`) | B, `--helper pawnio` | SYSTEM; PawnIO installed; Broker feature with `PawnioDir` | NCT6687D-R board values, Tctl, 2 CCD and 2 DIMM temperatures | batches 2026-10-06 to 2026-10-10 (§8.3); in the package since 0.1.143 |
 | PresentMon 2.5.1 (`presentmon`) | C, child process | 559 (FrameTiming feature) | frame metrics of the foreground game | measured non-elevated (M8.4, M8.9, sensors.md §8); checks as a service (SG4 C4) passed at 0.1.220 (DEC-118) |
@@ -283,10 +283,10 @@ from the development build. Scrubbed result: [m0b6-adlx-dump.json](m0b6-adlx-dum
 `UniqueId` and the BIOS part number are not read, PnP strings are cut to the hardware id). The agent placement of
 sensors.md §2 stands: ADLX works in the user session.
 
-Runtime files (System32, driver package 32.0.31041.3013): `amdadlx64.dll` (5 224 976 B, SHA-256 A040F699...AD02436) and
-`atiadlxx.dll` (2 508 304 B, SHA-256 EC356501...8A63F827), both file version 32.0.31041.3013, catalog-signed with leaf
+Runtime files (System32, AMD driver package 32.0.31041.3013): `amdadlx64.dll` and
+`atiadlxx.dll` (sizes and hashes in the audit record), both file version 32.0.31041.3013, catalog-signed with leaf
 signer Microsoft Windows Hardware Compatibility Publisher, offline verification. Each has 2 names: the System32 one and
-a hard link in `System32\DriverStore\FileRepository\u0203731.inf_amd64_...\B026470\`. The single-link rule refuses
+a hard link in `System32\DriverStore\FileRepository\<package>.inf_amd64_...\`. The single-link rule refuses
 them; the opt-in rule `vendor::Links::DriverStore` (M0b.6, for the SG3a decision) accepts a second name only under the
 driver store and checks that name's folders too; both files pass it. ADLX imports `MSVCP140`, `VCRUNTIME140` and
 `VCRUNTIME140_1` (preloaded from System32 first). The module audit (System32, WinSxS, the executable's folder, the
@@ -295,14 +295,19 @@ module ADLX loaded came from these locations, none from the driver store.
 
 Trust since SG3a (DEC-93, DEC-101 D1): the agent accepts both runtimes by the catalog signer and a version window
 (driver branch 32.0, build 31041.3013 or later, for at most 12 months) with the driver-store link rule, the folder
-checks and the held handle; the SHA-256 values above are kept as markers of the audited build, and `doctor` flags a
+checks and the held handle; the SHA-256 values of the audited builds are kept as markers, and `doctor` flags a
 newer, unaudited one. Vendor code that runs as SYSTEM (Ryzen Master SDK, PawnIO) keeps mandatory hash pins.
+
+Re-audit 2026-11-10 (209 ADLX-PIN, [ADLX-PIN-2026-11-10.md](../security/audits/ADLX-PIN-2026-11-10.md)): the runtimes
+of AMD driver package 32.0.32015.7029 (file version 32.0.32015.7029; ADLX 1.5.0.124, ADL 7.26.20.1616), with the
+same signer, link layout and VC runtime imports, pass the hash pin, the window and the module audits after loading
+ADLX and ADL. That build is now the latest audited one; 32.0.31041.3013 stays audited and the window is unchanged.
 
 ADLX: `ADLXQueryFullVersion` 1.5.0.124, initialised with the requested 1.5.0.124. `IADLXGPUMetricsSupport3` and
 `IADLXGPUMetrics3` are returned for both GPUs. Sampling interval 1000 ms, range 250-5000 ms in steps of 250; history
 size range 50-150 s.
 
-| Metric (ADLX unit) | RX 9070: supported, range | RX 9070 idle sample | iGPU (Radeon, 13C0): supported |
+| Metric (ADLX unit) | Discrete GPU: supported, range | Discrete GPU idle sample | iGPU (Radeon, 13C0): supported |
 |---|---|---|---|
 | GPUUsage (%) | yes, 0-100 | 0 | yes, 0-100 |
 | GPUClockSpeed (MHz) | yes, 0-4450 | 0 | yes, no range (12) |
@@ -310,7 +315,7 @@ size range 50-150 s.
 | GPUTemperature, edge (°C) | yes, 0-110 | 34 | yes, no range |
 | GPUHotspotTemperature (°C) | yes, 0-110 | 37 | no |
 | GPUPower, chip (W) | no | - | yes, no range; sample 161 (implausible for the iGPU, basis unknown) |
-| GPUTotalBoardPower (W) | yes, 0-334 | 12 | no |
+| GPUTotalBoardPower (W) | yes, 0-242 | 12 | no |
 | GPUFanSpeed (rpm) | yes, 0-6600 | 0 (zero-rpm mode) | no |
 | GPUVRAM, used (MB) | yes, 0-16304 | 1898 | yes, 0-2048 |
 | GPUVoltage (mV) | yes, 0-1200 | 40 | yes, no range |
@@ -324,9 +329,9 @@ size range 50-150 s.
 must work without a range. Board power is present and chip power absent on RDNA 4, as the third-party evidence said.
 
 Power limit (#79, GP-R1, 2026-10-17, as the user, `power_cap_probe` example, read-only): manual power tuning is
-supported on the RX 9070; `GetPowerLimitRange` gives -30 to +10 % in steps of 1, `GetPowerLimit` 0 % (the slider
-is at its default). With the board-power sensor range above (0-334 W), the inference of GP-06 holds on this card:
-334 W / 1.10 = 220.0 W, against the 303-304 W plateau of the stored board power (GP-02). The cap in watts is the
+supported on the discrete GPU; `GetPowerLimitRange` gives -30 to +10 % in steps of 1, `GetPowerLimit` 0 % (the slider
+is at its default). With the board-power sensor range above, the inference of GP-06 holds on this card:
+the range maximum / 1.10 equals the plateau of the stored board power (GP-02). The cap in watts is the
 sensor range maximum divided by (1 + range maximum / 100), times (1 + current / 100). Not verified on other cards.
 
 MB or MiB: ADLX "MB" is MiB. `TotalVRAM` 16304 = 17 095 983 104 B as MiB (0.7 % from the D3DKMT dedicated segment,
@@ -334,11 +339,11 @@ MB or MiB: ADLX "MB" is MiB. `TotalVRAM` 16304 = 17 095 983 104 B as MiB (0.7 % 
 VRAM agrees too: `GPUVRAM` 1898 against 1 997 307 904 B resident in the local D3DKMT segments at the same moment (0.4 %
 as MiB, 5.0 % as MB). Values are stored in bytes as MiB × 2^20.
 
-Agent (M4a.3, M4a.5, 2026-10-04, idle, as the user): the agent's source declares 11 metrics on the RX 9070 and 6 on
-the iGPU (usage, clocks, edge temperature, used VRAM, voltage); one read gave RX 9070 0 %, 3 MHz, 46 MHz memory,
+Agent (M4a.3, M4a.5, 2026-10-04, idle, as the user): the agent's source declares 11 metrics on the discrete GPU and 6 on
+the iGPU (usage, clocks, edge temperature, used VRAM, voltage); one read gave discrete GPU 0 %, 3 MHz, 46 MHz memory,
 31 °C edge, 35 °C hotspot, 56 °C memory, 13 W board, 0 rpm, 0 % duty, 2458 MiB, 0.073 V; iGPU 0 %, 600 MHz, 2400 MHz
 memory, 47 °C, 3 MiB, 1.28 V. The `hw` tests (`perfy-agent` `gpu::hw_tests`) check every declared value against the
-ADLX support ranges above and the RX 9070's used VRAM (MiB) against the D3DKMT bytes resident in its local
+ADLX support ranges above and the discrete GPU's used VRAM (MiB) against the D3DKMT bytes resident in its local
 segments: 0.01-0.03 % apart (within 1 %).
 
 ADL (M4a.7, 2026-10-04, as the user, `adl_dump` example; scrubbed result [m4a-adl-dump.json](m4a-adl-dump.json)):
@@ -348,7 +353,7 @@ signer), loads after the VC runtime, and the module audit passes after loading (
 output; only the first carries the device's own PnP instance id, the others add a suffix), so GPUs are grouped by PCI
 location. `ADL2_New_QueryPMLogData_Get` (read-only; deprecated in ADL 18.1 but still exported) answers for both GPUs:
 
-| PMLog sensor (code) | RX 9070 | iGPU |
+| PMLog sensor (code) | Discrete GPU | iGPU |
 |---|---|---|
 | GFXCLK (1), MEMCLK (2) MHz | yes (0, 58 idle) | yes (600, 2400) |
 | SOCCLK (3), VCNCLK (7) MHz | no | yes |
@@ -372,7 +377,7 @@ analytics `vram_bw` tag input) and the PCIe link's current speed code and lanes 
 state from the PCI device properties). The bus-speed codes are not mapped to PCIe generations *(unverified)*.
 
 Production (M4a.7, M4a.8, 49403cf3): of the PMLog sensors only INFO_ACTIVITY_MEM is used. The agent's GPU source opens
-ADL next to ADLX, matches GPUs by PnP instance id and declares memory activity where it is supported (the RX 9070
+ADL next to ADLX, matches GPUs by PnP instance id and declares memory activity where it is supported (the discrete GPU
 here; not the iGPU); the collector's `adl` provider writes `gpu.util.memory` (sensors.md §5.5). The `hw` test
 `hw_adl_opens_and_reads_the_memory_activity` (`perfy-gpu-amd`) checks it on this machine. ADL refused or missing
 leaves the metric unsupported; ADLX keeps working.
@@ -388,11 +393,13 @@ report of `perfy-agent --probe-nvml` on a rented T4, which needs the user's appr
 
 ## 7. Machine profile
 
-`tests/machines/msi-mpg-x870e-carbon-wifi-ryzen9-9950x3d.toml` records the facts the `hw` tier checks (testing.md §3):
-topology, memory, GPUs, disks, network and the energy-meter channels, without serial numbers or identifiers (written
-at 1dc85c21, SG2 B2-F02). The integrated GPU (1002:13C0) is switched off since about 2026-10-16: Windows, D3DKMT and
-ADLX do not list it (checked 2026-11-01), and its `[[gpu]]` table says `enabled = false` (2026-11-01). The reader
-`tests/machines/profile.rs` (test code only, std only; its documentation lists the keys tests read) serves three
+The profile of the PC that runs the `hw` tests is not committed: `tests/machines/profile.rs` reads it at run time from
+`%LOCALAPPDATA%\Perfy-dev\machine.toml` (`PERFY_MACHINE_PROFILE` overrides the path), and
+`tests/machines/example-desktop.toml` documents the format with the reference desktop (#201). A profile records the facts
+the `hw` tier checks (testing.md §3): topology, memory, GPUs, disks, network and the energy-meter channels, without
+serial numbers or identifiers (format written at 1dc85c21, SG2 B2-F02). A profile marks the integrated GPU (1002:13C0)
+`enabled = false` when Windows, D3DKMT and ADLX do not list it; the tests then check that it is not listed. The reader
+(test code only, std only; its documentation lists the keys tests read) serves three
 `hw` tests. Two check the integrated GPU, `perfy-collect` `hw_this_machines_inventory` and `perfy-agent`
 `hw_adlx_values_are_in_this_machines_ranges`: they check its values while the profile says it is on, and that it is
 not listed while the profile says it is switched off. The third, `perfy-collect`
@@ -418,7 +425,7 @@ These checks ran on this machine without elevation. They left the PawnIO device 
 | PawnIO helper under its mitigations | the real `--helper pawnio` in a helper job, with the helper set plus the dynamic-code prohibition and the Win32k disable, loads `PawnIOLib.dll` (24 modules in the audit) and refuses a user-owned modules folder before any mutex or device access |
 | PawnIO device | a zero-access open as the user was refused on 2026-10-04 (not repeated: no test opens the device) |
 | Bus mutexes | not opened or created by any test on the production names |
-| NZXT Kraken 2023 (1E71:300E), as the user, read only | one vendor collection (usage page 0xFF00, usage 1, 64-byte reports); a status report every ~300 ms without a query (header 0x75 0x02); decoded: coolant 38.2-38.6 °C, pump 1530-1560 rpm at 35 %, fan 671 rpm at 35 %; nothing written |
+| An NZXT Kraken (USB vendor 1E71), as the user, read only | one vendor collection (usage page 0xFF00, usage 1, 64-byte reports); a status report every ~300 ms without a query (header 0x75 0x02); decoded: coolant 38.2-38.6 °C, pump 1530-1560 rpm at 35 %, fan 671 rpm at 35 %; nothing written |
 
 ### 8.2 Modules, pins and allowed calls
 
@@ -445,11 +452,11 @@ Expected values were written at SG5 (2026-10-05); the measured column is from th
 | Super I/O values | temperature 0 (CPU) close to Tctl, others 25-50 °C at idle; +12 V 11.8-12.4 V, +5 V 4.9-5.2 V, Vcore 0.9-1.4 V, DIMM 1.1-1.4 V; CPU_FAN1 and PUMP_SYS1 non-zero only if connected | batch 1 (2026-10-06 19:48, under load) against HWiNFO: +12 V 12.096 V, +5 V 5.070 V, System 38.5 °C, VRM MOS 46.5 °C, Chipset 39 °C, PUMP_SYS1 1558 rpm, CPU_FAN1 0 rpm (no fan); several voltage names and factors were wrong (the "DIMM" input at 0x128 is Vcore: 2.596 V as read, 1.298 V with the right factor); fixed in ab26c25b (BC-276, sensors.md §10.1) |
 | CPU | Tctl equal to the SDK's `dTemperature` within 1 °C; two valid CCD registers, each a few °C from Tctl | two CCD temperatures in every Running line of batch 3 (2026-10-10) and on 0.1.352 (40.4 and 41.1 °C, 2026-10-15); Tctl of PawnIO averages 3.8-5.6 °C above the SDK's (§5), so the 1 °C expectation does not hold |
 | DIMMs | two SPD5118 hubs, probably 0x51 and 0x53, 30-50 °C | hubs at 0x51 and 0x53 (`dimm=51,53`, batch 3, 2026-10-10); temperatures delivered on 0.1.228 (§3.3) |
-| Contention | some contended cycles with MSI Center, AMD Software or HWiNFO running; no stall | batch 2 (another monitoring tool open): 11 of 66 board lines; batch 3 (closed): 0 of 64; 2026-10-09 with such tools running: 212 of 1 081 s of the CPU group and 10 for the Super I/O group (LUI-04, sensors.md §10) |
+| Contention | some contended cycles with a board vendor's utility, AMD Software or HWiNFO running; no stall | batch 2 (another monitoring tool open): 11 of 66 board lines; batch 3 (closed): 0 of 64; 2026-10-09 with such tools running: 212 of 1 081 s of the CPU group and 10 for the Super I/O group (LUI-04, sensors.md §10) |
 
 Batch outcomes:
 
-- Batch 1 (2026-10-06): the values were compared with HWiNFO, and the NCT6687D-R table of MS-7E49 was corrected
+- Batch 1 (2026-10-06): the values were compared with HWiNFO, and the NCT6687D-R table of the board was corrected
   (ab26c25b).
 - Batch 2 (2026-10-09): every safety check passed and every value matched HWiNFO; it failed `pawnio-devices` (the
   console host lost the devices line; fixed in CR-R4-F10, BC-293) and `pawnio-contended` (HWiNFO polled the same
@@ -515,6 +522,12 @@ IntelMSR state (2026-10-16, rechecked in the code and PROGRESS.md on 2026-11-02)
 5. Tctl of PawnIO averages 3.8-5.6 °C above the SDK's (§5); the cause is unknown.
 6. NVIDIA (§6.1) and Intel CPUs (§9): no run on hardware; next steps 12 and 66, tester checks T1 to T9.
 7. ADL bus-speed codes are not mapped to PCIe generations (§6).
+8. Ryzen Master SDK beside AMD Software (#148): once AMD Software runs its own SDK client (`CPUMetricsServer.exe`,
+   SDK 3.1.0.5397, started at logon), `GetCPUParameters` fails or returns implausible records:
+   -1 at every read on 2026-11-06, a PPT limit of 0.2 W once that client was ended, a TDC limit of -7.3e24 A on
+   2026-11-07. The helper starts verified and Perfy reports the source Unavailable with the hint of #153.
+   Whether the SDK reads correctly when the broker's helper starts before AMD Software is not tested yet. The
+   stored SoC voltage of 2026-11-06 comes from such a failing day (DEC-181).
 
 ## 11. Changes since 2026-10-04
 
@@ -529,4 +542,5 @@ IntelMSR state (2026-10-16, rechecked in the code and PROGRESS.md on 2026-11-02)
 | CPU-SUPPORT (#59, #66) | §9: other Ryzen and Intel, IntelMSR unpinned | [cpu-support.md](../design/cpu-support.md), N3 reviews |
 | DEC-151 | §3.2, §3.3: Hardware support card as the user-facing status | `crates/perfy/src/ui/support.rs` |
 | hw profile (2026-11-01) | §7, §10: the integrated GPU switched off, `enabled = false`, first reader `tests/machines/profile.rs` | hw tier runs of 2026-11-01 (perfy-collect, perfy-agent) |
+| RMSDK-DIAG, RMSDK-AMD-HINT, SOC-SANE (#148, #153, #160) | §10 point 8: the SDK beside AMD Software's CPU metrics | [PROGRESS.md](../dev/PROGRESS.md) rows 148, 153, 160; DEC-181 |
 | LAP-03 to LAP-05, NPU-EXCLUDE, ADAPTER-DOCTOR (2026-11-01) | §2: the laptop-scope probe; §3.1: the `power mode` and `battery` providers | sensors.md §5.1 and §18, DEC-164 |

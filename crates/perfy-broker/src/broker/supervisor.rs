@@ -14,9 +14,9 @@
 //!    unhandled exception, CPU cap), the helper mitigation set and the restricted child-process policy at
 //!    creation, a System32-only `PATH`, the install folder as working folder, two anonymous pipes and nothing else
 //!    inherited.
-//! 3. The helper's records are read on a thread of their own and checked: the source, the sequence (one more
-//!    each time), the order (`Starting`, then `Running`, then samples). A malformed or out-of-order record kills
-//!    the helper. When the helper reports `Running` the supervisor snapshots again and compares
+//! 3. The helper's records are read on a thread of their own (a reader thread that cannot start ends the run at
+//!    once, as a failure, BC-2917) and checked: the source, the sequence (one more each time), the order
+//!    (`Starting`, then `Running`, then samples). A malformed or out-of-order record kills the helper. When the helper reports `Running` the supervisor snapshots again and compares
 //!    ([`super::effects`]): any disabling side effect kills the helper, persists `RmsdkDisabled`, writes an
 //!    event-log error and publishes `Disabled{UnexpectedSideEffect}`; a foreign service or key that
 //!    disappeared is named in the passed-check event and never held against the helper (BC-2512). Samples are
@@ -36,10 +36,10 @@
 //!    re-initialise and the comparison is repeated at its next `Running`. The data gap is the settle time plus the
 //!    re-initialisation, about 2-3 s.
 //! 6. A helper that ended is restarted with exponential backoff ([`Timings::backoff`]); after
-//!    [`Timings::crash_loop_after`] failures in a row the status is `Unavailable{CrashLoop}` (still retried at the
-//!    longest backoff). A run that stayed up for [`Timings::stable_run`] resets the count. A failure the helper
-//!    explains with a configuration reason (an allow-list, signature or ACL refusal, a missing file, `Init`
-//!    returning false) is retried after [`Timings::config_retry`] instead and is not a crash.
+//!    [`Timings::crash_loop_after`] failures in a row the status is `Unavailable{CrashLoop}` (still retried, every
+//!    [`Timings::crash_loop_retry`], #150; a system resume shortens that wait to [`Timings::backoff_max`]). A run
+//!    that stayed up for [`Timings::stable_run`] resets the count. A failure the helper explains with a
+//!    configuration reason (an allow-list, signature or ACL refusal, a missing file, `Init` returning false) is retried after [`Timings::config_retry`] instead and is not a crash.
 //! 7. Flood limit (B1): a helper's samples and board samples reach the hub through a token bucket of
 //!    [`SampleBucket::RATE`] a second with a burst of [`SampleBucket::BURST`] (the helpers send at most about 4
 //!    a second); the excess is dropped and counted, and the first drop of a run writes one error event. So a
@@ -52,6 +52,18 @@
 //!    queue of [`RECORD_QUEUE`] events, so a flooding helper costs the broker bounded memory and ends. Both
 //!    buckets are charged at each record's arrival time, stamped by the record reader (N1r2b-L01), so records
 //!    that queued while the supervisor was held are not taken for a burst.
+//! 8. Idle without a listener (RS-3, DEC-185): the supervisor looks at the hub's subscribers
+//!    ([`super::hub::Hub::audience`]) every [`Timings::listener_check`]. When none was attached, and none came, for
+//!    [`Timings::idle_after`], a running helper is stopped as at a broker stop (`Stop`, then the job is closed; the
+//!    comparison of step 3 when it is still in its start window), and no helper is started: the status is
+//!    `Unavailable{Transient}` with a detail that starts with [`IDLE_PREFIX`]. The broker's start counts as a
+//!    subscriber seen then, so the first start is today's (DEC-103), and a broker without a collector idles one
+//!    period after it started. Each subscriber that arrives resets the period, so a helper started for one runs at
+//!    least `idle_after` (no start and stop storm from a client that connects and leaves). When one arrives the
+//!    gates are checked and the helper starts as after a failure (a snapshot, then the comparison at `Running`); a
+//!    resume while idle makes that start settle first (step 5). The gates' statuses (disabled, not configured,
+//!    driver not running) and a backoff wait are kept: they run no vendor code, and the failure count survives an
+//!    idle period. No byte from a client is read for this: only the count of authenticated connections.
 //!
 //! The machine facts (settings, pre-flight, snapshots, the disabled state, the event log) come through
 //! [`Machine`], so tests run the real loop and real helper processes against a scripted machine.
@@ -61,12 +73,14 @@
 //! settings values appear in the events.
 
 use super::effects::{Snapshot, compare, side_effects};
-use super::hub::Hub;
+use super::hub::{Audience, Hub};
 use super::notice::Budget;
 use super::settings::{DisabledStore, disabled_text};
 use perfy_model::status::ReasonCode;
 use perfy_win::helper::{CommandWriter, Helper, Job, JobLimits, RecordReader};
-use perfy_wire::broker::{Body, Command, RECORD_LEN, Record, Source, State, Status};
+use perfy_wire::broker::{
+    Body, CODE_MARK_NOT_WRITTEN, Command, RECORD_LEN, Record, Source, State, Status,
+};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
 use std::thread::JoinHandle;
@@ -90,6 +104,9 @@ pub struct Timings {
     pub backoff_max: Duration,
     /// Failures in a row that make the status `CrashLoop`.
     pub crash_loop_after: u32,
+    /// The wait before each restart while the status is `CrashLoop` (#150: a helper that fails at every start, for
+    /// example while a vendor library returns an error at every read, is not restarted every minute for hours).
+    pub crash_loop_retry: Duration,
     /// A run at least this long resets the failure count.
     pub stable_run: Duration,
     /// After a resume and before the first start: the time between two service snapshots of the settle phase
@@ -98,6 +115,10 @@ pub struct Timings {
     /// After a resume and before the first start: the longest settle phase; the last snapshot is then the
     /// reference whatever it shows.
     pub settle_cap: Duration,
+    /// RS-3: how long the hub may have no subscriber before the helper is stopped (and not started).
+    pub idle_after: Duration,
+    /// RS-3: how often the hub's subscribers are looked at.
+    pub listener_check: Duration,
 }
 
 impl Timings {
@@ -110,9 +131,12 @@ impl Timings {
         backoff_base: Duration::from_secs(1),
         backoff_max: Duration::from_secs(60),
         crash_loop_after: 5,
+        crash_loop_retry: Duration::from_secs(600),
         stable_run: Duration::from_secs(60),
         settle_interval: Duration::from_secs(1),
         settle_cap: Duration::from_secs(30),
+        idle_after: Duration::from_secs(60),
+        listener_check: Duration::from_secs(1),
     };
 
     /// The delay before restart number `failures` (1, 2, ...).
@@ -173,6 +197,9 @@ pub struct Launch {
     pub cpu_percent: u32,
     /// The descriptor of the two anonymous pipes.
     pub pipe_sddl: String,
+    /// The executable tried when `exe` does not start (item 217, security review L3: the helpers' copy refused,
+    /// for example by an application-control path rule, falls back to `perfy-broker.exe`).
+    pub fallback_exe: Option<String>,
 }
 
 impl Launch {
@@ -203,7 +230,18 @@ impl Launch {
             policy: perfy_win::helper::mitigation_policy(perfy_win::helper::Optional::default()),
             cpu_percent: 25,
             pipe_sddl: format!("O:{me}D:P(A;;FA;;;{me})"),
+            fallback_exe: None,
         })
+    }
+
+    /// The same launch with `image` as the executable when given (the helpers' copy, item 217), this executable
+    /// becoming the fallback; the working folder, and with it the PawnIO modules folder, stays the install folder.
+    #[must_use]
+    pub fn with_image(mut self, image: Option<String>) -> Launch {
+        if let Some(exe) = image {
+            self.fallback_exe = Some(std::mem::replace(&mut self.exe, exe));
+        }
+        self
     }
 
     /// The PawnIO helper (M9.6): this executable with `--helper pawnio --modules-dir <install folder>\pawnio
@@ -235,16 +273,24 @@ impl Launch {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let (helper, channel) = perfy_win::helper::spawn_piped(
-            &self.exe,
-            &args,
-            &self.cwd,
-            &env,
-            &job,
-            self.policy,
-            &self.pipe_sddl,
-        )
-        .map_err(|e| e.to_string())?;
+        let start = |exe: &str| {
+            perfy_win::helper::spawn_piped(
+                exe,
+                &args,
+                &self.cwd,
+                &env,
+                &job,
+                self.policy,
+                &self.pipe_sddl,
+            )
+            .map_err(|e| e.to_string())
+        };
+        let (helper, channel) = match (start(&self.exe), &self.fallback_exe) {
+            (Ok(started), _) => started,
+            (Err(e), None) => return Err(e),
+            (Err(e), Some(fallback)) => start(fallback)
+                .map_err(|f| format!("from {}: {e}; from {fallback}: {f}", self.exe))?,
+        };
         Ok((helper, job, channel.records, channel.commands))
     }
 }
@@ -288,6 +334,8 @@ impl Event {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Outcome {
     Stopped,
+    /// Stopped because no subscriber listened (RS-3); not a failure.
+    Idle,
     Disabled,
     Failed {
         /// The reason the helper reported last, if any.
@@ -305,6 +353,43 @@ const SETTLE_CHANGES_KEPT: usize = 20;
 /// What a settle phase followed, in its log line.
 const AFTER_RESUME: &str = "a resume";
 const AFTER_BROKER_START: &str = "the broker started";
+const AFTER_IDLE_RESUME: &str = "a resume while idle";
+
+/// The start of the idle status's detail (RS-3); the number of seconds of [`Timings::idle_after`] follows.
+pub const IDLE_PREFIX: &str = "idle: no collector for ";
+
+/// The idle status's detail: "idle: no collector for 60 s".
+fn idle_detail(idle_after: Duration) -> String {
+    format!("{IDLE_PREFIX}{} s", idle_after.as_secs())
+}
+
+/// RS-3: whether a helper may run, from the hub's subscribers over time. A subscriber attached, or one that came
+/// since the last look, is a subscriber seen now; the helper may run until [`Timings::idle_after`] after the last
+/// one seen. The supervisor's start counts as one seen then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Listening {
+    seen: Instant,
+    /// The hub's subscription count at the last look.
+    subscriptions: u64,
+}
+
+impl Listening {
+    fn new(now: Instant, audience: Audience) -> Listening {
+        Listening {
+            seen: now,
+            subscriptions: audience.subscriptions,
+        }
+    }
+
+    /// Takes the hub's `audience` looked at `now`; returns whether a subscriber was seen within `idle_after`.
+    fn observe(&mut self, now: Instant, audience: Audience, idle_after: Duration) -> bool {
+        if audience.attached > 0 || audience.subscriptions != self.subscriptions {
+            self.seen = self.seen.max(now);
+        }
+        self.subscriptions = audience.subscriptions;
+        now.saturating_duration_since(self.seen) < idle_after
+    }
+}
 
 /// The settle phase after a resume (DEC-91, SG3B-F03) and before the first helper start of the broker process
 /// (DEC-103): the services are snapshotted every [`Timings::settle_interval`] until two consecutive snapshots are
@@ -389,7 +474,7 @@ impl Settle {
 
 impl Settled {
     /// The log line of the settle phase (an Information state event) of the source `name`; `after`: what it
-    /// followed ([`AFTER_RESUME`] or [`AFTER_BROKER_START`]).
+    /// followed ([`AFTER_RESUME`], [`AFTER_BROKER_START`] or [`AFTER_IDLE_RESUME`]).
     fn text(&self, name: &str, after: &str) -> String {
         let how = if self.capped {
             "the cap was reached before two consecutive snapshots were equal"
@@ -446,6 +531,14 @@ fn events() -> (SyncSender<Event>, Receiver<Event>) {
     sync_channel(RECORD_QUEUE)
 }
 
+/// Starts a record reader thread named `name` running the closure ([`spawn_reader`]; tests give one that fails,
+/// because a thread spawn cannot be made to fail for real, BC-2917).
+type ReaderSpawn = fn(String, Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>;
+
+fn spawn_reader(name: String, f: Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name(name).spawn(f)
+}
+
 /// A running supervisor thread.
 pub struct Supervisor {
     events: SyncSender<Event>,
@@ -461,9 +554,22 @@ impl Supervisor {
         timings: Timings,
         with_feature: bool,
     ) -> Result<Supervisor, String> {
+        Supervisor::start_inner(machine, launch, hub, timings, with_feature, spawn_reader)
+    }
+
+    /// [`Supervisor::start`] with each helper's record reader started by `spawn_reader`.
+    fn start_inner(
+        machine: Box<dyn Machine>,
+        launch: Launch,
+        hub: Arc<Hub>,
+        timings: Timings,
+        with_feature: bool,
+        spawn_reader: ReaderSpawn,
+    ) -> Result<Supervisor, String> {
         let (tx, rx) = events();
         let events = tx.clone();
         let source = machine.source();
+        let hub_audience = hub.audience();
         let thread = std::thread::Builder::new()
             .name(format!("perfy-{}-supervisor", source.name()))
             .spawn(move || {
@@ -475,10 +581,12 @@ impl Supervisor {
                     timings,
                     events: rx,
                     sender: tx,
+                    spawn_reader,
                     generation: 0,
                     noted: None,
                     budget: Budget::new(),
-                    first_start: true,
+                    settle: Some(AFTER_BROKER_START),
+                    listening: Listening::new(Instant::now(), hub_audience),
                 };
                 run.main(with_feature);
             })
@@ -521,12 +629,17 @@ struct Run {
     timings: Timings,
     events: Receiver<Event>,
     sender: SyncSender<Event>,
+    /// Starts each helper's record reader ([`spawn_reader`]).
+    spawn_reader: ReaderSpawn,
     generation: u64,
     /// The state and reason of the last state event.
     noted: Option<(State, Option<ReasonCode>)>,
     budget: Budget,
-    /// No helper start was attempted by this process yet: the next one settles first (DEC-103).
-    first_start: bool,
+    /// The next helper start settles first, after what (DEC-103: no start was attempted by this process yet; RS-3:
+    /// a resume while idle).
+    settle: Option<&'static str>,
+    /// RS-3: the subscribers seen.
+    listening: Listening,
 }
 
 /// A running helper: the job (dropping it kills the helper), the process and the command pipe.
@@ -582,7 +695,14 @@ impl Run {
     /// Waits `d` for a stop; other events are dropped (stale helper messages, a resume without a helper).
     /// Returns `true` when a stop arrived.
     fn idle(&self, d: Duration) -> bool {
-        let deadline = Instant::now() + d;
+        self.idle_resumable(d, None)
+    }
+
+    /// As [`Self::idle`]; with `after_resume`, a system resume shortens what is left of the wait to at most
+    /// that (#150 review L1: a crash loop's 10-minute wait, so that a driver repaired by a restart or an update is
+    /// tried again soon after the wake, not at once: the services settle first, BC-2906).
+    fn idle_resumable(&self, d: Duration, after_resume: Option<Duration>) -> bool {
+        let mut deadline = Instant::now() + d;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -590,9 +710,52 @@ impl Run {
             }
             match self.events.recv_timeout(left) {
                 Ok(Event::Control(Control::Stop)) => return true,
+                Ok(Event::Control(Control::Resume)) => {
+                    if let Some(shorter) = after_resume {
+                        deadline = deadline.min(Instant::now() + shorter);
+                    }
+                }
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => return false,
                 Err(RecvTimeoutError::Disconnected) => return true,
+            }
+        }
+    }
+
+    /// RS-3: whether a subscriber was seen within [`Timings::idle_after`] (the hub looked at now).
+    fn wanted(&mut self) -> bool {
+        self.listening
+            .observe(Instant::now(), self.hub.audience(), self.timings.idle_after)
+    }
+
+    /// RS-3: no subscriber listened for [`Timings::idle_after`] and no helper runs. Publishes the idle status, then
+    /// waits until a subscriber is seen (the hub looked at every [`Timings::listener_check`]). A resume meanwhile
+    /// makes the next start settle first (DEC-91: the devices may still re-enumerate when a collector connects
+    /// soon after the wake). Returns `true` on a stop.
+    fn wait_for_listener(&mut self) -> bool {
+        // A subscriber that came while the helper was being stopped: no idle status, the gates and the start.
+        if self.wanted() {
+            return false;
+        }
+        self.publish(
+            State::Unavailable,
+            Some(ReasonCode::Transient),
+            0,
+            &idle_detail(self.timings.idle_after),
+        );
+        loop {
+            match self.events.recv_timeout(self.timings.listener_check) {
+                Ok(Event::Control(Control::Stop)) | Err(RecvTimeoutError::Disconnected) => {
+                    return true;
+                }
+                Ok(Event::Control(Control::Resume)) => {
+                    self.settle.get_or_insert(AFTER_IDLE_RESUME);
+                }
+                // A stale helper's message: no helper runs.
+                Ok(Event::Helper(..)) | Err(RecvTimeoutError::Timeout) => {}
+            }
+            if self.wanted() {
+                return false;
             }
         }
     }
@@ -666,9 +829,23 @@ impl Run {
                 }
                 continue;
             }
+            if !self.wanted() {
+                if self.wait_for_listener() {
+                    return;
+                }
+                // The gates again, then the start.
+                continue;
+            }
             let (wait, status) = match self.run_helper(&dir) {
                 Outcome::Stopped => return,
                 Outcome::Disabled => continue,
+                // Straight to the wait: the gates are checked when a subscriber comes.
+                Outcome::Idle => {
+                    if self.wait_for_listener() {
+                        return;
+                    }
+                    continue;
+                }
                 Outcome::Failed {
                     reason: Some(reason),
                     detail,
@@ -693,8 +870,13 @@ impl Run {
                         failures = 0;
                     }
                     failures = failures.saturating_add(1);
-                    let wait = self.timings.backoff(failures);
-                    let reason = if failures >= self.timings.crash_loop_after {
+                    let crash_loop = failures >= self.timings.crash_loop_after;
+                    let wait = if crash_loop {
+                        self.timings.crash_loop_retry
+                    } else {
+                        self.timings.backoff(failures)
+                    };
+                    let reason = if crash_loop {
                         ReasonCode::CrashLoop
                     } else {
                         reason.unwrap_or(ReasonCode::Transient)
@@ -703,18 +885,20 @@ impl Run {
                 }
             };
             self.publish(State::Unavailable, Some(status.0), failures, &status.1);
-            if self.idle(wait) {
+            let after_resume =
+                (status.0 == ReasonCode::CrashLoop).then_some(self.timings.backoff_max);
+            if self.idle_resumable(wait, after_resume) {
                 return;
             }
         }
     }
 
-    /// Starts the record reader of the helper of `generation`.
-    fn read_records(&self, mut reader: RecordReader, generation: u64) {
+    /// Starts the record reader of the helper of `generation`; an error when its thread could not be created.
+    fn read_records(&self, mut reader: RecordReader, generation: u64) -> std::io::Result<()> {
         let tx = self.sender.clone();
-        let _ = std::thread::Builder::new()
-            .name(format!("perfy-{}-records", self.source.name()))
-            .spawn(move || {
+        (self.spawn_reader)(
+            format!("perfy-{}-records", self.source.name()),
+            Box::new(move || {
                 let mut buf = [0u8; RECORD_LEN];
                 loop {
                     let msg = match reader.read_exact(&mut buf) {
@@ -734,7 +918,9 @@ impl Run {
                         return;
                     }
                 }
-            });
+            }),
+        )
+        .map(drop)
     }
 
     /// One helper run. Whatever ends it, the helper is dead before the run returns, and an exit from the start
@@ -742,14 +928,12 @@ impl Run {
     /// services with that snapshot first; a difference takes the disable path whatever the exit reason
     /// (SG3B-F01, BC-31: the check runs after every run of the vendor code, not only after a successful one).
     fn run_helper(&mut self, sdk_dir: &str) -> Outcome {
-        let reference = if self.first_start {
-            self.first_start = false;
-            match self.settle_before_first_start() {
+        let reference = match self.settle.take() {
+            Some(after) => match self.settle_before_start(after) {
                 Some(reference) => reference,
                 None => return Outcome::Stopped,
-            }
-        } else {
-            self.machine.snapshot()
+            },
+            None => self.machine.snapshot(),
         };
         let mut before = Some(reference);
         self.publish(State::Starting, None, 0, "starting the helper");
@@ -769,13 +953,24 @@ impl Run {
         };
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        self.read_records(records, generation);
+        let reading = self.read_records(records, generation);
         let mut child = Child {
             helper,
             job: Some(job),
             commands,
         };
-        let outcome = self.supervise(&mut child, &mut before, generation, started);
+        let outcome = match reading {
+            Ok(()) => self.supervise(&mut child, &mut before, generation, started),
+            // BC-2917: a helper whose records nobody reads is not supervised (its pipe fills and it would be
+            // killed as hung only at the init timeout): the run fails at once, the helper is killed below and, as
+            // its vendor code may have run, its window is compared like any other.
+            Err(e) => Outcome::Failed {
+                reason: None,
+                detail: format!("the helper's record reader did not start: {e}"),
+                crash: true,
+                ran_for: started.elapsed(),
+            },
+        };
         // The helper is dead before the after snapshot: no vendor code runs past the comparison.
         child.kill();
         let Some(before) = before else {
@@ -785,21 +980,24 @@ impl Run {
         if effects.is_empty() {
             return outcome;
         }
+        // An idle stop (RS-3) is not the broker's stop: a side effect disables the source as after a failure.
         let stopping = outcome == Outcome::Stopped;
         let disabled = self.disable(&effects, stopping);
         if stopping { Outcome::Stopped } else { disabled }
     }
 
-    /// The settle phase before the first helper start of the broker process (DEC-103): at boot devices still
-    /// enumerate and drivers start, so the reference snapshot of the start window is taken under the resume rule
-    /// ([`Settle`]). No helper runs meanwhile, so no sample exists; the status is `Starting`. A resume while
-    /// settling starts the phase again (as in [`Run::supervise`]). Returns the reference, or `None` on a stop.
-    fn settle_before_first_start(&mut self) -> Option<Snapshot> {
+    /// The settle phase before the first helper start of the broker process (DEC-103; `after`:
+    /// [`AFTER_BROKER_START`]) and before the first start after a resume while idle (RS-3, DEC-91;
+    /// [`AFTER_IDLE_RESUME`]): at boot or after a wake devices still enumerate and drivers start, so the reference
+    /// snapshot of the start window is taken under the resume rule ([`Settle`]). No helper runs meanwhile, so no
+    /// sample exists; the status is `Starting`. A resume while settling starts the phase again (as in
+    /// [`Run::supervise`]). Returns the reference, or `None` on a stop.
+    fn settle_before_start(&mut self, after: &'static str) -> Option<Snapshot> {
         self.publish(
             State::Starting,
             None,
             0,
-            "waiting for the services to settle after the broker started",
+            &format!("waiting for the services to settle after {after}"),
         );
         let mut started = Instant::now();
         let mut settle = Settle::new(started, self.machine.snapshot());
@@ -836,7 +1034,7 @@ impl Run {
                         State::Starting,
                         None,
                         true,
-                        &settled.text(self.source.name(), AFTER_BROKER_START),
+                        &settled.text(self.source.name(), after),
                     );
                     return Some(settled.reference);
                 }
@@ -873,8 +1071,18 @@ impl Run {
         let mut bucket = SampleBucket::new(Instant::now());
         let mut drops = DropAllowance::new(Instant::now());
         let mut statuses = StatusBucket::new(Instant::now());
+        // RS-3: when the hub's subscribers are looked at next.
+        let mut next_look = Instant::now();
         loop {
             let now = Instant::now();
+            if now >= next_look {
+                next_look = now + self.timings.listener_check;
+                if !self.wanted() {
+                    // As at the broker's stop; `before` is left in place for the comparison of a start window.
+                    self.stop_child(child);
+                    return Outcome::Idle;
+                }
+            }
             let overdue = if now >= deadline {
                 // N1r2b-L01: a record that arrived by the deadline while the supervisor was held (a snapshot, an
                 // event-log write) shows the helper was not silent; it is processed first.
@@ -941,7 +1149,8 @@ impl Run {
                 }
                 let wake = settling
                     .as_ref()
-                    .map_or(deadline, |(_, next)| (*next).min(deadline));
+                    .map_or(deadline, |(_, next)| (*next).min(deadline))
+                    .min(next_look);
                 match self
                     .events
                     .recv_timeout(wake.saturating_duration_since(now))
@@ -957,11 +1166,7 @@ impl Run {
             let ran_for = || running_since.map_or(Duration::ZERO, |t| t.elapsed());
             match event {
                 Event::Control(Control::Stop) => {
-                    let _ = child.commands.write_all(&Command::Stop.encode());
-                    let ms = u32::try_from(self.timings.stop_wait.as_millis()).unwrap_or(u32::MAX);
-                    if !matches!(child.helper.wait(ms), Ok(Some(_))) {
-                        child.kill();
-                    }
+                    self.stop_child(child);
                     return Outcome::Stopped;
                 }
                 Event::Control(Control::Resume) => {
@@ -1128,6 +1333,16 @@ impl Run {
         }
     }
 
+    /// The orderly stop of a helper (a broker stop, or an idle stop, RS-3): `Stop`, then up to
+    /// [`Timings::stop_wait`] for its exit; killed if it is still there.
+    fn stop_child(&self, child: &mut Child) {
+        let _ = child.commands.write_all(&Command::Stop.encode());
+        let ms = u32::try_from(self.timings.stop_wait.as_millis()).unwrap_or(u32::MAX);
+        if !matches!(child.helper.wait(ms), Ok(Some(_))) {
+            child.kill();
+        }
+    }
+
     /// The end of a run by a status flood (T5-F01): its error event, and the status detail it returns.
     fn status_flood(&mut self) -> String {
         let why = format!(
@@ -1187,11 +1402,12 @@ impl Run {
     /// already dead. `stopping`: the broker is stopping (its stop request was consumed), so a state that cannot be
     /// persisted is not held by waiting for another stop.
     ///
-    /// OFF-EDGE (#120, BC-2862): a mark that cannot be written is held in memory, published with a detail that
-    /// says it is not written (the window's command, which deletes the mark, would find nothing), and written
-    /// again at every recheck; once it is written the stop is the recorded one, which the administrator's delete
-    /// ends. The held stop lasts until the broker process ends: at a stop request the mark is written once more
-    /// (ADM-SR-01), with the recorded event if it holds and an error event that names the end of the hold if not.
+    /// OFF-EDGE (#120, BC-2862): a mark that cannot be written is held in memory, published with the code
+    /// [`CODE_MARK_NOT_WRITTEN`] and a detail that says it is not written (the window then shows no command: the
+    /// delete would find nothing; DEC-173), and written again at every recheck; once it is written the stop is the
+    /// recorded one, published with code 0, which the administrator's delete ends. The held stop lasts until the
+    /// broker process ends: at a stop request the mark is written once more (ADM-SR-01), with the recorded event if
+    /// it holds and an error event that names the end of the hold if not.
     fn disable(&mut self, effects: &[String], stopping: bool) -> Outcome {
         let text = disabled_text(effects);
         let name = self.source.name();
@@ -1201,11 +1417,13 @@ impl Run {
                 "{name}: the disabled state could not be persisted ({e}); it holds until the broker restarts, \
                  and the broker writes HKLM\\SOFTWARE\\Perfy {value} again at every recheck. {text}"
             ));
-            // Keep it for this process at least: the in-memory fallback of the store's caller.
+            // Keep it for this process at least: the in-memory fallback of the store's caller. The code tells the
+            // collector, and through it the window, that the mark is not written (DEC-173); the detail says it in
+            // words for the event log and the console host.
             self.publish(
                 State::Disabled,
                 Some(ReasonCode::UnexpectedSideEffect),
-                0,
+                CODE_MARK_NOT_WRITTEN,
                 &unwritten_detail(value, &text),
             );
             if stopping {

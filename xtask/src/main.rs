@@ -12,9 +12,13 @@ mod calibrate;
 mod cfb;
 mod changelog;
 mod check;
+mod checklock;
 mod elevnames;
 mod envpins;
 mod facts;
+mod gaterun;
+mod gatescope;
+mod gatestamp;
 mod gitcmd;
 mod graph;
 mod hardening;
@@ -34,7 +38,9 @@ mod perfycsv;
 mod png;
 mod powershell;
 mod presentmon;
+mod pscache;
 mod remap;
+mod replay;
 mod reportscrub;
 mod screenshots;
 mod sha256;
@@ -42,8 +48,8 @@ mod snapshot;
 mod stage;
 mod textcheck;
 mod tools;
+mod toolset;
 mod ustar;
-mod vcredist;
 
 use std::process::ExitCode;
 
@@ -61,8 +67,17 @@ commands:
              [--out <file>]), or the run-B acceptance (calibrate --accept [--runs <dir>])
   changelog  draft the next CHANGELOG.md entry from the commits since the previous release
              (docs/dev/releases.tsv): changelog --draft [--version x.y.z] [--since <commit>]
-  check      run the per-commit gate (fmt, clippy, tests, doctests, graph, manifests,
-             environment pins, PowerShell checks, elevated test names)
+  check      run the per-commit gate, 15 steps: environment pins, changelog, fmt, clippy, tests, doctests,
+             graph, manifests, elevated test names, PowerShell checks, cargo deny, cargo vet, dependency
+             count, leakcheck, licence; the quick steps first, then the steps and tests the changes need
+             (--full: every step and test, the full tier included); one gate at a time per target directory
+             (a second one is refused at once) and on the PC (a second one waits); --tree checks a copy of the
+             changes in the sibling worktree <checkout>-gate, so the checkout can be edited meanwhile; a
+             passing gate records what it checked (gate-stamp); the PowerShell step is skipped when its
+             inputs equal those of a passing run (--no-cache runs it)
+  gate-stamp
+             gate-stamp --check (the pre-commit hook): fail unless every staged change was checked by the
+             last passing gate of this checkout, from the same HEAD
   compare-hwinfo
              compare Perfy's series (a perfy export CSV) with an HWiNFO sensor log, pair by pair
              (xtask/src/hwinfo_map.txt): compare-hwinfo <hwinfo.csv> --perfy <export.csv> [--from <utc>]
@@ -81,13 +96,16 @@ commands:
   hardening  build release binaries, check hardening flags and imported DLLs, check the elevated
              tests' source and record each release test binary's hash with its commit
              (target/hardening/<file>.names.json, which stage requires)
-             (--list-imports prints every import)
+             (--list-imports prints every import; --rmsdk-probe builds and checks only the staged
+             rm_probe.exe with feature rmsdk, PERFY_RMSDK_DIR set, and prints its SHA-256)
   icon       build assets/icon/perfy.ico, perfy.res and perfy-64.rgba from the committed
              PNG rasters (--check only compares)
   help       show this message
-  leakcheck  fail if a machine or user identifier appears in a tracked or staged file; leakcheck --artefacts
-             <file or folder>...: the same check over build artefacts (SG6-10), a package also stream by
-             stream and its cabinets expanded (work folder target/leakcheck)
+  leakcheck  fail if a machine or user identifier, or a private term (listed outside the repository in
+             %LOCALAPPDATA%\\Perfy-dev\\private-terms.txt), appears in a tracked or staged file; leakcheck
+             --artefacts <file or folder>...: the same check over build artefacts (SG6-10), a package also
+             stream by stream and its cabinets expanded (work folder target/leakcheck); leakcheck --message
+             <file>: the same check over a commit message
   licence    scan tracked files for vendor headers, binaries, licence notices and
              control characters in text files (BC-38)
   screenshots
@@ -106,8 +124,15 @@ commands:
              snapshot, with the tree of HEAD or of --commit (docs/dev/publishing.md, DEC-156):
              snapshot [--commit <rev>] [--version x.y.z] [--dry-run]; needs a clean working tree, scans
              the tree (leakcheck, licence), copies the previous snapshot's author and committer (GitHub
-             noreply addresses only), never pushes: it prints the push command, which the user runs
-  stage      build a staged admin bundle and print the bootstrap:
+             noreply addresses only), never pushes: it prints the push command, which the user runs.
+             snapshot --replay [--dry-run] [--start <rev>]: publish each main commit after
+             refs/perfy/published (first-parent chain to HEAD, no merge) as one commit on github-snapshot:
+             the main commit's tree and message, the previous snapshot's identity, both dates 12:00:00
+             +0000 of the UTC day of its author date; checks each message and changed file (leakcheck,
+             licence) and the final tree before writing anything, then moves the branch and the ref in
+             one transaction. --start <rev> sets the ref once, when github-snapshot has the tree of
+             <rev>; --dry-run lists the commits and dates, runs the checks and writes nothing
+  stage     build a staged admin bundle and print the bootstrap:
              stage <step> [--payload <file>=<audited sha256>]...; a perfy_elevated_tests payload
              needs its hardening record from the current commit
   tools      build-time tools, the bundled PresentMon executable and the pinned PawnIO modules, outside
@@ -126,7 +151,8 @@ fn main() -> ExitCode {
             status(envpins::require_clean("bench-format") && benchformat::run(&args[1..]))
         }
         Some("changelog") => status(changelog::run(&args[1..])),
-        Some("check") => status(check::run()),
+        Some("check") => status(check::run(&args[1..])),
+        Some("gate-stamp") => status(gatestamp::run(&args[1..])),
         Some("graph") => status(graph::run()),
         Some("facts") => status(facts::run(&args[1..], &repo_root())),
         Some("compare-hwinfo") => ExitCode::from(hwinfo::run(&args[1..])),
@@ -138,6 +164,16 @@ fn main() -> ExitCode {
                 let paths: Vec<std::path::PathBuf> = args[2..].iter().map(Into::into).collect();
                 report("leakcheck", leak::leakcheck_artefacts(&repo_root(), &paths))
             }
+            Some("--message") => match &args[2..] {
+                [file] => report(
+                    "leakcheck",
+                    leak::leakcheck_message(std::path::Path::new(file)),
+                ),
+                _ => report(
+                    "leakcheck",
+                    vec!["--message needs exactly one file".to_owned()],
+                ),
+            },
             Some(other) => report("leakcheck", vec![format!("unknown option {other:?}")]),
             None => report("leakcheck", leak::leakcheck(&repo_root())),
         }),
@@ -150,6 +186,9 @@ fn main() -> ExitCode {
         Some("stage") => status(envpins::require_clean("stage") && stage::run(&args[1..])),
         Some("tools") => status(tools::run(&args[1..])),
         Some("msi") => status(envpins::require_clean("msi") && msi::run(&args[1..])),
+        Some("hardening") if args.get(1).is_some_and(|a| a == "--rmsdk-probe") => {
+            status(envpins::require_clean("hardening") && hardening::rmsdk_probe())
+        }
         Some("hardening") => status(
             envpins::require_clean("hardening")
                 && hardening::run(args.iter().any(|a| a == "--list-imports")),

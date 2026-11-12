@@ -177,6 +177,10 @@ fn workload(h: &Harness<'static, App>) -> String {
 /// Clicks Settings, Reconnect and draws until the session has opened the connection again.
 fn click_reconnect(h: &mut Harness<'static, App>) {
     open(h, "Settings");
+    // Below the fold of the 900-point window (DEC-174's sizes), as a user scrolls to it.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Reconnect")
+        .scroll_to_me();
+    h.run();
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Reconnect")
         .click();
     h.run();

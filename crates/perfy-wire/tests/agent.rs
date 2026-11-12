@@ -16,8 +16,8 @@ use perfy_wire::ui::{
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
-const AGENT_TAGS: [u8; 12] = [
-    0x01, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A,
+const AGENT_TAGS: [u8; 14] = [
+    0x01, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C,
 ];
 const COLLECTOR_TAGS: [u8; 4] = [0x81, 0xFF, 0xA0, 0xA1];
 
@@ -102,7 +102,33 @@ fn status(rng: &mut Rng) -> SourceStatus {
 }
 
 fn agent_message(rng: &mut Rng) -> AgentMessage {
-    match rng.below(12) {
+    match rng.below(14) {
+        13 => {
+            let mut displays = Vec::new();
+            for i in 0..size(rng, MAX_DISPLAYS) {
+                displays.push(ConnectedDisplay {
+                    monitor: (rng.below(4) != 0).then(|| {
+                        MonitorId::new(&format!("DISPLAY\\ABC1234\\4&1A2B3C4D&0&UID{i}")).unwrap()
+                    }),
+                    connection: pick(rng, &DisplayConnection::ALL),
+                    primary: i == 0,
+                });
+            }
+            AgentMessage::Displays(displays)
+        }
+        12 => AgentMessage::WslConfig(match rng.below(5) {
+            0 => WslConfig::Absent,
+            1 => {
+                let mut hash = [0u8; 32];
+                for b in &mut hash {
+                    *b = rng.next_u64() as u8;
+                }
+                WslConfig::Present(hash)
+            }
+            2 => WslConfig::TooLarge,
+            3 => WslConfig::Unreadable,
+            _ => WslConfig::NotChecked,
+        }),
         11 => AgentMessage::GameListed(GameListed {
             pid: rng.next_u64() as u32,
             create_time: rng.edgy_i64(),
@@ -527,6 +553,31 @@ fn agent_examples() -> Vec<(&'static str, AgentMessage)> {
             ]),
         ),
         (
+            "wsl-config-absent",
+            AgentMessage::WslConfig(WslConfig::Absent),
+        ),
+        (
+            "wsl-config-present",
+            AgentMessage::WslConfig(WslConfig::Present([0xA5; 32])),
+        ),
+        (
+            "displays",
+            AgentMessage::Displays(vec![
+                ConnectedDisplay {
+                    monitor: Some(
+                        MonitorId::new("DISPLAY\\LEN40A0\\4&1A2B3C4D&0&UID8388688").unwrap(),
+                    ),
+                    connection: DisplayConnection::BuiltIn,
+                    primary: true,
+                },
+                ConnectedDisplay {
+                    monitor: None,
+                    connection: DisplayConnection::Hdmi,
+                    primary: false,
+                },
+            ]),
+        ),
+        (
             "gpu-status",
             AgentMessage::GpuStatus(SourceStatus::Unavailable {
                 reason: ReasonCode::HashNotAllowListed,
@@ -557,7 +608,7 @@ fn agent_examples() -> Vec<(&'static str, AgentMessage)> {
             "cooler-status",
             AgentMessage::CoolerStatus(SourceStatus::Unavailable {
                 reason: ReasonCode::NotPresent,
-                detail: "no NZXT Kraken 2023".to_owned(),
+                detail: "no NZXT Kraken 2024 Elite RGB".to_owned(),
             }),
         ),
     ]
@@ -633,6 +684,10 @@ fn collector_examples() -> Vec<(&'static str, CollectorMessage)> {
             }),
         ),
         ("shutdown", CollectorMessage::Shutdown(ShutdownReason::Stop)),
+        (
+            "shutdown-recording-stopped",
+            CollectorMessage::Shutdown(ShutdownReason::RecordingStopped),
+        ),
     ]
 }
 

@@ -72,7 +72,7 @@ fn machine_like() -> Snapshot {
         &mut f,
         &[
             ("WD_BLACK SN850X 4000GB".to_owned(), "nvme", "nvme"),
-            ("WDC WD60EZAZ-00SF3B0".to_owned(), "hdd", "sata"),
+            ("WDC WD80EAAZ-00BXBB0".to_owned(), "hdd", "sata"),
         ],
     );
     disk_volume_items(
@@ -907,8 +907,8 @@ fn hw_this_machines_inventory() {
     } else {
         assert!(
             igpu.is_none() && !integrated,
-            "the machine profile says the integrated GPU is switched off, but it is listed: set `enabled` in \
-             tests/machines/msi-mpg-x870e-carbon-wifi-ryzen9-9950x3d.toml"
+            "the machine profile says the integrated GPU is switched off, but it is listed: set `enabled` in {}",
+            machine_profile::path().display()
         );
     }
     assert!(s.get("path.000.acl").is_some());
@@ -1082,6 +1082,29 @@ fn tree(
         Some((_, Err(why))) => Err(why.clone()),
         None => Ok(None),
     }
+}
+
+/// DEC-188 review: a drive root that is itself a PATH entry counts add-file, since a file planted there is found
+/// by name; the Windows 11 root (create folders only) stays admin-only, the Windows Sandbox root (Modify for
+/// Authenticated Users, `(A;OICI;0x1301bf;;;AU)`) is writable. The services' ancestor rule ignores both.
+#[test]
+fn a_drive_root_path_entry_counts_the_right_to_add_files() {
+    let local = |_: &str| Ok(());
+    assert_eq!(
+        check_dir_with(r"C:\", local, tree(&[(r"C:\", Ok(drive_root()))])).text(),
+        "admin-only"
+    );
+    let sandbox = descriptor(
+        secdesc::TRUSTED_INSTALLER,
+        vec![
+            ace(0, 0x03, 0x0013_01BF, secdesc::AUTHENTICATED_USERS),
+            ace(0, 0x03, 0x001F_01FF, secdesc::SYSTEM),
+            ace(0, 0x03, 0x001F_01FF, secdesc::ADMINISTRATORS),
+        ],
+    );
+    let text = check_dir_with(r"C:\", local, tree(&[(r"C:\", Ok(sandbox.clone()))])).text();
+    assert!(text.contains("Authenticated Users"), "{text}");
+    assert_eq!(secdesc::admin_only(&sandbox, true), Ok(()));
 }
 
 #[test]

@@ -256,6 +256,60 @@ fn session_line(e: &Event) -> Option<EventLine> {
             EventKind::SetAside,
             "a stored block that could not be read was set aside",
         ),
+        // #87, #88 (protocol 7): what changed, never the caller's SID. A change the collector recorded on its own
+        // (items 189 and 192, `host::recording_record`) says why instead of naming Settings: a start for a rejected
+        // or missing file, a stop for a file that says stopped without naming who stopped it.
+        Event::RecordingChange { ts, on, sid } => event(
+            *ts,
+            EventKind::RecordingChange,
+            match (*on, crate::settings_control::recorded_by_collector(sid)) {
+                (true, true) => {
+                    "recording was restarted by the collector: the settings file was rejected or missing, so \
+                     the defaults apply"
+                }
+                (true, false) => "recording was restarted from Settings",
+                (false, true) => {
+                    "recording was stopped by the collector: the settings file says recording is stopped"
+                }
+                (false, false) => "recording was stopped from Settings",
+            },
+        ),
+        // 208b: a history change the collector recorded at start (`host::retention_record`: the store had missed
+        // the change the settings file holds) says so instead of reading as a reader's change.
+        Event::RetentionChange { ts, old, new, sid } => event(
+            *ts,
+            EventKind::RetentionChange,
+            &if crate::settings_control::recorded_by_collector(sid) {
+                format!(
+                    "the collector recorded the history size change from {} to {} that the settings file holds \
+                     and the store had missed",
+                    choice_name(*old),
+                    choice_name(*new)
+                )
+            } else {
+                format!(
+                    "the history size was changed from {} to {}",
+                    choice_name(*old),
+                    choice_name(*new)
+                )
+            },
+        ),
+    }
+}
+
+/// The Settings wording of a stored history size code (`perfy_model::retention::Choice`); a code this build does
+/// not know is named by its number.
+pub(crate) fn choice_name(code: u8) -> String {
+    use perfy_model::retention::Choice;
+    match Choice::from_code(code) {
+        Some(Choice::OneDay) => "1 day".to_owned(),
+        Some(Choice::OneWeek) => "1 week".to_owned(),
+        Some(Choice::OneMonth) => "1 month".to_owned(),
+        Some(Choice::OneYear) => "1 year".to_owned(),
+        Some(Choice::TwoYears) => "2 years".to_owned(),
+        Some(Choice::KeepSummaries) => "1 year + summaries forever".to_owned(),
+        Some(Choice::KeepEverything) => "Everything forever".to_owned(),
+        None => format!("choice {code}"),
     }
 }
 

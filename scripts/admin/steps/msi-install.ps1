@@ -31,7 +31,7 @@ try {
     Assert-PerfyStaging -Staging $Staging -ReaderSid $ReaderSid
     if ($PSScriptRoot -ne (Join-Path $Staging 'bundle')) { throw 'the step must run from <staging>\bundle' }
     Assert-PerfyBundle -Bundle $PSScriptRoot
-    if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'ReaderSid is not a canonical S-1-5-21 account SID' }
+    if (-not (Test-PerfyReaderSidShape -Sid $ReaderSid)) { throw 'ReaderSid is not a canonical account SID (S-1-5-21 or S-1-12-1)' }
     $staged = Get-PerfyStagedPackage -Bundle $PSScriptRoot
     $products = @(Get-PerfyRelatedProduct)
     $installed = @(Get-PerfyInstalledFeature -Products $products)

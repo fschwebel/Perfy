@@ -933,3 +933,47 @@ fn the_result_table_fits_the_window_at_1024_and_1600_px_in_both_themes() {
         }
     }
 }
+
+/// The number of entries of the change list: opens it, counts the texts that start with "Change: " (the entries and
+/// the box's own value), and closes it again.
+fn listed_changes(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) -> usize {
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Change:")
+        .click();
+    h.run();
+    let n = change_texts(h).len();
+    h.key_press(egui::Key::Escape);
+    h.run();
+    n
+}
+
+/// DEC-134 P2 A (#20): an agent restart, minor churn only, is left out of the change list until "Show minor changes"
+/// is ticked; without minor churn the box is not offered. In both themes.
+#[test]
+fn minor_changes_join_the_change_list_on_request_in_both_themes() {
+    use perfy::ui::pages::compare::SHOW_MINOR;
+    for look in [DARK, LIGHT] {
+        let mut plain = compare_harness(look);
+        assert!(plain.query_by_label(SHOW_MINOR).is_none(), "no minor churn");
+        let without = listed_changes(&mut plain);
+
+        let mut advice = docs::advice();
+        let restart = perfy_model::time::Timestamp::from_secs(docs::AT - 2 * 86_400 + 3600);
+        for text in ["game_mode: on -> (absent)", "bitlocker.c: on -> (absent)"] {
+            advice.events.push(perfy_wire::advice::EventLine {
+                at: restart,
+                kind: perfy_wire::advice::EventKind::Change,
+                text: perfy_wire::advice::Line(text.to_owned()),
+            });
+        }
+        let source = trace_source()
+            .with_advice(advice)
+            .with_comparison(docs::comparison());
+        let mut h = source_harness(source, look);
+        open(&mut h, "Compare");
+        h.run();
+        assert_eq!(listed_changes(&mut h), without, "the restart is not listed");
+        h.get_by_label(SHOW_MINOR).click();
+        h.run();
+        assert_eq!(listed_changes(&mut h), without + 1, "the restart is listed");
+    }
+}

@@ -18,9 +18,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Sources under `perfy-broker/src` that belong to the package's other executables, never to `perfy-broker.exe`
-/// (BC-96): the `perfy-msi-lint` folder and `rm_probe.rs`.
-const OTHER_BINARIES: [&str; 2] = ["msi_lint", "rm_probe.rs"];
+/// Sources under `perfy-broker/src` that belong to the package's other targets, never to `perfy-broker.exe`
+/// (BC-96): the `perfy-msi-lint` folder, `rm_probe.rs` and the `setup` folder (the custom-action library
+/// `perfy_setup`, which the broker does not link; item 211).
+const OTHER_BINARIES: [&str; 3] = ["msi_lint", "rm_probe.rs", "setup"];
 
 /// The newest modification time of the files under `dir` that the binary is built from: `*_tests.rs` files are
 /// compiled into test binaries only, and the sources of the package's other executables

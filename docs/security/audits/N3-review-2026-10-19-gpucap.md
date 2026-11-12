@@ -50,7 +50,7 @@ agent's handling of a failed tuning read changed after this review (N4-GPUCAP-02
 ### GC-I01 The percentage-to-watt conversion is verified on one card (Info)
 
 - The conversion assumes the board-power sensor range maximum is the watt value of the slider's maximum (GP-06),
-  probed only on this RX 9070. Where it does not hold, the cap is off by the ratio of the two, and a plausible but
+  probed only on one RX 9070-family card. Where it does not hold, the cap is off by the ratio of the two, and a plausible but
   wrong value passes the checks; the measured value takes precedence over the prior. Accepted by the user's choice of
   2026-10-16.
 

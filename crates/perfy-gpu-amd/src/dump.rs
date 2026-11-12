@@ -101,7 +101,7 @@ fn verify_file(
     match vendor::verify_window(path, window, Links::DriverStore, vendor::unix_now()) {
         Ok((held, build)) => {
             let (version, audited) = match build {
-                Build::Audited => (window.min.to_string(), true),
+                Build::Audited { version } => (version.to_string(), true),
                 Build::Unaudited { version, .. } => (version.to_string(), false),
             };
             let json = obj([

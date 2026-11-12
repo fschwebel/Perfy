@@ -101,7 +101,6 @@ fn channel_names_are_parsed() {
         "RAPL_Package0_Core_CORE",
         "RAPL_Package0_Core3",
         "RAPL_Package+1_PKG",
-        "RAPL_Package0_DRAM",
         "Something else",
     ] {
         assert_eq!(parse_channel(other), ChannelKind::Other, "{other}");
@@ -277,9 +276,11 @@ fn a_reset_or_error_input_invalidates_only_its_derived_series() {
 // --- Intel channel names (cpu-support.md §4.1) ------------------------------------------------------------------
 
 #[test]
-fn pp0_and_pp1_names_are_parsed_and_other_suffixes_are_unknown() {
+fn pp0_pp1_and_dram_names_are_parsed_and_other_suffixes_are_unknown() {
     assert_eq!(parse_channel("RAPL_Package0_PP0"), ChannelKind::Cores(0));
     assert_eq!(parse_channel("RAPL_Package1_PP1"), ChannelKind::Graphics(1));
+    // Item 221: the memory channel a Core i5-8250U laptop exposed.
+    assert_eq!(parse_channel("RAPL_Package0_DRAM"), ChannelKind::Dram(0));
     for other in [
         "RAPL_Package0_PP2",
         "RAPL_Package_PP0",
@@ -299,10 +300,7 @@ fn pp0_and_pp1_names_are_parsed_and_other_suffixes_are_unknown() {
             "RAPL_Package0_Core3_CORE".to_owned(),
         ],
     ];
-    assert_eq!(
-        unknown_channels(&names),
-        ["RAPL_Package0_DRAM", "RAPL_Package0_PSYS"]
-    );
+    assert_eq!(unknown_channels(&names), ["RAPL_Package0_PSYS"]);
     assert!(
         unknown_channels(&self::names()).is_empty(),
         "AmdPPM names are all known"
@@ -315,7 +313,7 @@ fn intel_layout() -> Layout {
     Layout::from_topology(&f.topology()).unwrap()
 }
 
-/// The expected Intel shape (tester check T1): package, PP0 and PP1, plus a DRAM channel Perfy does not store.
+/// The Intel shape a Core i5-8250U laptop exposed (tester check T1, 2026-11-11): package, PP0, PP1 and DRAM.
 fn intel_names() -> Vec<Vec<String>> {
     vec![vec![
         "RAPL_Package0_PKG".to_owned(),
@@ -325,10 +323,10 @@ fn intel_names() -> Vec<Vec<String>> {
     ]]
 }
 
-/// §4.1: PP0 is the package's cores power and PP1 its graphics; no core group gets a power value; non-core is the
-/// package minus PP0.
+/// §4.1: PP0 is the package's cores power, PP1 its graphics and DRAM its memory (item 221); no core group gets a
+/// power value; non-core is the package minus PP0.
 #[test]
-fn intel_pp0_and_pp1_give_package_cores_and_graphics_power() {
+fn intel_pp0_pp1_and_dram_give_package_cores_graphics_and_memory_power() {
     let p = Plan::new(&intel_layout(), &intel_names()).unwrap();
     let mut keys: Vec<String> = p
         .series
@@ -339,9 +337,11 @@ fn intel_pp0_and_pp1_give_package_cores_and_graphics_power() {
     assert_eq!(
         keys,
         [
+            "cpu.energy.dram@cpu/pkg0",
             "cpu.energy.graphics@cpu/pkg0",
             "cpu.energy.package@cpu/pkg0",
             "cpu.power.cores@cpu/pkg0",
+            "cpu.power.dram@cpu/pkg0",
             "cpu.power.graphics@cpu/pkg0",
             "cpu.power.noncore@cpu/pkg0",
             "cpu.power.package@cpu/pkg0",
@@ -349,8 +349,12 @@ fn intel_pp0_and_pp1_give_package_cores_and_graphics_power() {
     );
     let e = index_of(&p, "cpu.energy.graphics", "cpu/pkg0");
     assert_eq!(p.series[e].counter_bits, Some(64));
-    // Channel order: package, PP1, then PP0 (mapped once the core channels are known).
-    let w = applied(&p, &[valid(100.0), valid(10.0), valid(70.0)]);
+    // Channel order: package, PP1, DRAM, then PP0 (mapped once the core channels are known).
+    let w = applied(&p, &[valid(100.0), valid(10.0), valid(3.0), valid(70.0)]);
+    assert_eq!(
+        at(&w, index_of(&p, "cpu.power.dram", "cpu/pkg0")).0,
+        Some(3.0)
+    );
     assert_eq!(
         at(&w, index_of(&p, "cpu.power.cores", "cpu/pkg0")).0,
         Some(70.0)
@@ -364,7 +368,10 @@ fn intel_pp0_and_pp1_give_package_cores_and_graphics_power() {
         Some(30.0)
     );
     assert_eq!(w.entries().len(), p.series.len());
-    let w = applied(&p, &[valid(100.0), Outcome::Error, Outcome::Reset]);
+    let w = applied(
+        &p,
+        &[valid(100.0), Outcome::Error, valid(3.0), Outcome::Reset],
+    );
     assert_eq!(
         at(&w, index_of(&p, "cpu.power.cores", "cpu/pkg0")),
         (None, SampleFlags::RESET)
@@ -534,7 +541,9 @@ fn hw_emi_measurement_latency_per_meter() {
 }
 
 /// This machine: whole-read latency with the meters read one after the other, and read concurrently from scoped
-/// threads (diagnostic; run with `--no-capture`).
+/// threads (figures with `--no-capture`). The provider's own lane (M2a, 4137140f) is what keeps these stalls off
+/// the 20 ms fast lane; on it, the median read must stay within the LATE grace and the slowest under the hang
+/// limit of a 1 s slow lane (twice its period, never less than the fast lane's limit).
 #[test]
 fn hw_emi_sequential_and_parallel_read_latency() {
     let p = PowerProvider::new().unwrap();
@@ -570,6 +579,19 @@ fn hw_emi_sequential_and_parallel_read_latency() {
         q(&par, 0.5),
         q(&par, 0.9),
         q(&par, 1.0)
+    );
+    let limits = crate::runtime::RuntimeConfig::default();
+    let grace_ms = limits.grace_us as f64 / 1e3;
+    let hang_ms = limits.fast_hard_limit_us.max(2_000_000) as f64 / 1e3;
+    assert!(
+        q(&seq, 0.5) < grace_ms,
+        "median EMI read {:.1} ms is past the LATE grace of {grace_ms} ms",
+        q(&seq, 0.5)
+    );
+    assert!(
+        q(&seq, 1.0) < hang_ms,
+        "slowest EMI read {:.1} ms reaches the hang limit of {hang_ms} ms",
+        q(&seq, 1.0)
     );
 }
 

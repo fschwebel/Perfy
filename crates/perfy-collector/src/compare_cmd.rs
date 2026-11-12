@@ -55,9 +55,12 @@ fn ctx<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
 /// and never erased by a source without a value) changes tags only, and v10 (DEC-172: the BUILD list, the RENDER
 /// workload ordered before AI, VM and MEDIA, rendering programs out of the GAME fallback; LV-03: IDLE seconds the gate
 /// cannot judge become unlabelled) can move seconds between GAME, BUILD, RENDER, AI, VM, MEDIA and OTHER; VR is left
-/// out (rule 1 is unchanged and first, and LV-03 changes only seconds without a workload). A raise needs its row here
-/// (`every_classifier_version_has_its_row`).
-const LABEL_CHANGES: [(u32, &[Workload]); 9] = [
+/// out (rule 1 is unchanged and first, and LV-03 changes only seconds without a workload), and v11 (#200: VR from
+/// SteamVR's server and Virtual Desktop's streamer, rule 1, and more AI runtimes) can move seconds from any workload
+/// to VR and from VM, MEDIA and OTHER to AI, and v12 (#202, DEC-196: VR from a compositor's GPU use, wired
+/// headsets, and the `vr` mapping counted on it) can move seconds from any workload to VR. A raise needs its row
+/// here (`every_classifier_version_has_its_row`).
+const LABEL_CHANGES: [(u32, &[Workload]); 11] = [
     (2, &[Workload::Ai, Workload::Other]),
     (3, &[Workload::Game, Workload::Other]),
     (4, &[]),
@@ -100,6 +103,32 @@ const LABEL_CHANGES: [(u32, &[Workload]); 9] = [
             Workload::Other,
         ],
     ),
+    (
+        11,
+        &[
+            Workload::Vr,
+            Workload::Game,
+            Workload::Build,
+            Workload::Render,
+            Workload::Ai,
+            Workload::Vm,
+            Workload::Media,
+            Workload::Other,
+        ],
+    ),
+    (
+        12,
+        &[
+            Workload::Vr,
+            Workload::Game,
+            Workload::Build,
+            Workload::Render,
+            Workload::Ai,
+            Workload::Vm,
+            Workload::Media,
+            Workload::Other,
+        ],
+    ),
 ];
 
 /// The classifier version that wrote the rules a stored label of `version` and `workload` was labelled by, for
@@ -128,7 +157,10 @@ impl Filter {
     pub fn text(&self) -> String {
         match (&self.label, self.workload) {
             (Some(l), _) => format!("perfy run label {l:?}"),
-            (None, Some(w)) => format!("{} sessions", w.name()),
+            (None, Some(w)) => format!(
+                "{} sessions",
+                perfy_analyze::advice::words::workload_name(w)
+            ),
             (None, None) => "all workload sessions".to_owned(),
         }
     }

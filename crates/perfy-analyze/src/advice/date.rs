@@ -191,10 +191,10 @@ mod tests {
 
     #[test]
     fn parse_accepts_iso_smbios_and_compact_forms_only() {
-        let want = Date::new(2024, 12, 17);
+        let want = Date::new(2025, 2, 14);
         assert_eq!(Date::parse("2025-02-14"), want);
-        assert_eq!(Date::parse("12/17/2024"), want);
-        assert_eq!(Date::parse("20241217"), want);
+        assert_eq!(Date::parse("02/14/2025"), want);
+        assert_eq!(Date::parse("20250214"), want);
         for bad in [
             "",
             "2024-13-01",

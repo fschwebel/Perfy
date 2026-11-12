@@ -4,10 +4,14 @@
 target = "x86_64-pc-windows-msvc"
 
 [target.x86_64-pc-windows-msvc]
-# Control Flow Guard for Rust code, CET shadow-stack compatibility, x86-64-v3 baseline (AVX2/BMI2), and static
+# Control Flow Guard for Rust code, CET shadow-stack compatibility, the x86-64-v2 baseline (DEC-195: SSE4.2 and
+# POPCNT, which Windows 11 24H2 needs to start; not v3, because CPUs Windows 11 supports lack AVX2), and static
 # imports resolved from System32 only (/DEPENDENTLOADFLAG:0x800 = LOAD_LIBRARY_SEARCH_SYSTEM32, SG1-F10): the loader
 # resolves them before main() can call SetDefaultDllDirectories, and most of them are not KnownDLLs.
-rustflags = ["-C", "control-flow-guard", "-C", "link-arg=/CETCOMPAT", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800", "-C", "target-cpu=x86-64-v3"]
+# DEC-186: the C runtime is linked statically (`+crt-static`; cc compiles C/C++ objects with /MT accordingly), so
+# the package needs no Visual C++ redistributable. The shipped executables then take the Universal CRT back from
+# Windows (the hybrid CRT, their build scripts); the custom-action DLL and the test binaries keep it static.
+rustflags = ["-C", "control-flow-guard", "-C", "link-arg=/CETCOMPAT", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800", "-C", "target-cpu=x86-64-v2", "-C", "target-feature=+crt-static"]
 
 [env]
 # C/C++ objects (bundled SQLite, the Ryzen Master shim) are compiled with Control Flow Guard too. `force` makes the

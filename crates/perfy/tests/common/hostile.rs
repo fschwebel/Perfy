@@ -215,6 +215,7 @@ pub fn inventory(rng: &mut Rng, at: Timestamp) -> perfy_wire::ui::InventorySnaps
             "chemistry",
             "design",
             "units",
+            "refused",
             "zz_new",
         ] {
             items.push((format!("battery.{n}.{field}"), text(rng)));
@@ -222,6 +223,9 @@ pub fn inventory(rng: &mut Rng, at: Timestamp) -> perfy_wire::ui::InventorySnaps
     }
     if rng.chance(0.3) {
         items.push(("battery.error".to_owned(), text(rng)));
+    }
+    if rng.chance(0.3) {
+        items.push(("battery.source".to_owned(), text(rng)));
     }
     if rng.chance(0.3) {
         items.push((format!("zz.unknown{}", rng.below(9)), text(rng)));
@@ -548,5 +552,60 @@ pub fn health(rng: &mut perfy_testkit::Rng) -> HealthReply {
         }),
         disk_full: rng.chance(0.5),
         store_error: rng.chance(0.5),
+    }
+}
+
+/// History and recording settings a broken or newer service could send (#87, #88), valid on the wire: any choice,
+/// a grace of any times (in the past, at the ends of time) for a shortening, a stop at any time, sizes from zero
+/// to `u64::MAX`, any ratio and day count, and a file error of hostile text.
+pub fn settings(rng: &mut Rng) -> perfy_wire::settings::SettingsReply {
+    use perfy_model::retention::Choice;
+    use perfy_wire::settings::{MeasuredProfile, PendingChange, Recording, SettingsReply};
+    let all = Choice::all();
+    let choice = all[rng.below(all.len() as u64) as usize];
+    let time = |rng: &mut Rng| Timestamp::from_micros(rng.edgy_i64());
+    let pending = (choice != Choice::KeepSummaries && rng.chance(0.5)).then(|| {
+        let longer = &all[choice.code() as usize..];
+        let kept = longer[rng.below(longer.len() as u64) as usize];
+        let at = time(rng);
+        let before = |rng: &mut Rng| {
+            rng.chance(0.6)
+                .then(|| Timestamp::from_micros(rng.range_i64(i64::MIN, at.micros())))
+        };
+        PendingChange {
+            kept,
+            not_before: Timestamp::from_micros(rng.range_i64(i64::MIN, at.micros())),
+            at,
+            raw_before: before(rng),
+            minute_before: before(rng),
+            history_before: before(rng),
+        }
+    });
+    let bytes = |rng: &mut Rng| rng.chance(0.8).then(|| count(rng));
+    let ratio = |rng: &mut Rng| {
+        rng.chance(0.8)
+            .then(|| [0, 1, 1000, u32::MAX][rng.below(4) as usize])
+    };
+    SettingsReply {
+        choice,
+        pending,
+        recording: if rng.chance(0.5) {
+            Recording::On
+        } else {
+            Recording::Stopped { since: time(rng) }
+        },
+        error: rng.chance(0.3).then(|| {
+            let t: String = text(rng).chars().take(60).collect();
+            if t.is_empty() { "x".to_owned() } else { t }
+        }),
+        profile: MeasuredProfile {
+            raw_bytes_per_day: bytes(rng),
+            minute_bytes_per_day: bytes(rng),
+            hour_bytes_per_day: bytes(rng),
+            rest_bytes_per_day: bytes(rng),
+            overhead_permille: ratio(rng),
+            recording_permille: rng.chance(0.8).then(|| rng.below(1001) as u32),
+            observed_days: [0, 1, u32::MAX][rng.below(3) as usize],
+        },
     }
 }

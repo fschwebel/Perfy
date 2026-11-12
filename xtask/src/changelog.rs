@@ -259,6 +259,42 @@ fn entry_problems(entries: &[Entry], lines: &[usize], problems: &mut Vec<String>
 }
 
 /// True when `entries` has the released entry for `version` (an `Unreleased` entry never counts).
+/// The gate's changelog step (item 230, a quick step): `CHANGELOG.md` parses and follows its rules, the release
+/// register parses, and every registered release has its entry or a summary that names it.
+pub fn problems(repo: &Path) -> Vec<String> {
+    let text = match std::fs::read_to_string(repo.join(FILE)) {
+        Ok(t) => t,
+        Err(e) => return vec![format!("{FILE}: {e}")],
+    };
+    let entries = match parse(&text) {
+        Ok(e) => e,
+        Err(p) => return p,
+    };
+    let register = match std::fs::read_to_string(repo.join(RELEASES)) {
+        Ok(t) => t,
+        Err(e) => return vec![format!("{RELEASES}: {e}")],
+    };
+    let releases = match parse_releases(&register) {
+        Ok(r) => r,
+        Err(e) => return vec![e],
+    };
+    releases
+        .iter()
+        .filter(|r| {
+            !has_release(&entries, &r.version)
+                && !entries
+                    .iter()
+                    .any(|e| e.summary.as_deref().is_some_and(|s| s.contains(&r.version)))
+        })
+        .map(|r| {
+            format!(
+                "release {} has no entry or summary mention in {FILE}",
+                r.version
+            )
+        })
+        .collect()
+}
+
 pub fn has_release(entries: &[Entry], version: &str) -> bool {
     entries
         .iter()
@@ -417,6 +453,12 @@ pub fn render_draft(
 
 /// `yyyy-mm-dd` (UTC) of a Unix time.
 pub fn utc_date(secs: u64) -> String {
+    let (y, m, d) = civil(secs);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// The UTC civil date (year, month 1-12, day 1-31) of `secs` after the Unix epoch.
+pub fn civil(secs: u64) -> (i64, i64, i64) {
     // Howard Hinnant's civil_from_days.
     let z = i64::try_from(secs / 86_400).unwrap_or(0) + 719_468;
     let era = z.div_euclid(146_097);
@@ -427,7 +469,7 @@ pub fn utc_date(secs: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}")
+    (y, m, d)
 }
 
 struct DraftOptions {
@@ -484,7 +526,10 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         .map_or(0, |d| d.as_secs());
     let (version, explicit) = match o.version {
         Some(v) => (v, true),
-        None => (msi::dev_version(env!("CARGO_PKG_VERSION"), now)?, false),
+        None => (
+            msi::dev_version_in(&repo, env!("CARGO_PKG_VERSION"), now)?,
+            false,
+        ),
     };
     let since = match o.since {
         Some(s) => s,
@@ -514,7 +559,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     );
     if !explicit {
         println!(
-            "\nNote: {version} is the version a default `cargo xtask msi` would get now; the hour count moves on. \
+            "\nNote: {version} is the version a default `cargo xtask msi` would get now; it moves on once a release of this month is registered. \
              Pass --version {version} to both commands for a release."
         );
     }

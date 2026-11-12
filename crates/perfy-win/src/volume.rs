@@ -161,6 +161,7 @@ pub fn disk_numbers(letter: u8) -> Result<Vec<u32>> {
         ControlCode::VolumeGetVolumeDiskExtents,
         &[],
         &mut out,
+        EXTENTS_BUFFER,
     )?;
     let mut numbers = parse_disk_extents(out.bytes()).ok_or(Error::Malformed {
         api: "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS",

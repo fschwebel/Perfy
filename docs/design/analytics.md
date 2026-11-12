@@ -37,7 +37,7 @@ in §14. Milestones: M6a (offline classifier, fixtures), M6b (online classifier,
 | S | raw saturation score of a resource in one second, 0-1 |
 | S̃ | median of the last 5 raw S of that resource |
 | ON | hysteresis state of a resource (§8 c) |
-| T | display refresh period, `1 / refresh` (16.67 ms at 60 Hz on this machine) |
+| T | display refresh period, `1 / refresh` (16.67 ms at 60 Hz) |
 | F, C, G | median frame time, median CPU busy and median GPU busy minus the HAGS bias, per second (§7.2) |
 | H | headroom, `1 - max(G, C) / F` |
 | ACTIVE / IDLE | result of the idle gate (§8 a) |
@@ -69,7 +69,7 @@ Sources, placement and cadences are specified in [sensors.md](sensors.md); this 
 | Evicted bytes per adapter/segment | `D3DKMTQueryStatistics` (adapter, segment and node queries only) | VRAM spill |
 | Board power, hotspot, memory activity, throttle status | ADLX + ADL PMLog (agent) | GPU tags, `vram_bw` |
 | HAGS state | D3DKMT `WDDM_2_7_CAPS` (0xB on the dGPU: supported, enabled) | HAGS bias |
-| Refresh rate, VRR capability | EDID/DisplayID inventory (3840×2160 @ 60 Hz, no VRR here) | CAPPED rules |
+| Refresh rate, VRR capability | EDID/DisplayID inventory (for example 3840×2160 @ 60 Hz, no VRR) | CAPPED rules |
 | F, GPU busy, CPU busy, CPU wait per frame, dropped frames | PresentMon child (GAME/VR candidates only) | GPU, CPU_1T, CAPPED |
 | Disk busy `b`, latency `L`, queue `Q`, throughput, write rate | PDH `PhysicalDisk(*)` | DISK |
 | NVMe thermal-management counters, composite temperature, WCTEMP | NVMe SMART log 0x02 (every 30 s) | `nvme_thermal` |
@@ -95,11 +95,25 @@ the broker's board series, a device that appears. The extension keeps every inst
 bound entity takes that entity's index, a GPU, disk or interface that ranks after all of its kind takes the next
 one, and any other new entity (a device that would rank before a bound one, a processor entity) is left out until
 the service restarts, with one log line (only for series registered after the start, N4-COL-06: the start's own
-layout chose what it reads, a second CPU package for example). The engine then starts again as after a change of
+layout chose what it reads; since #184 it reads every CPU package). The engine then starts again as after a change of
 facts: its state restarts as after a one-second gap, so the open episodes end and the run lengths count again from
 that second (N4-COL-11); the open session goes on. In 0.1.448 and earlier the binding of the start was the only one,
 so no stored live label had the agent's GPU inputs (board power, hotspot, memory activity: the `power`, `thermal`
 and `vram_bw` GPU tags); whether to relabel those seconds is the user's question 1 of the live audit of 0.1.448.
+
+Several processor packages (#184, #193, [cpu-support.md](cpu-support.md) §1.1): each package-level series (`pkg`
+in the table, and the package's `cpu.busy`) is read per package. One package reads exactly as before. With several,
+`CpuSignals::packages` carries each package's readings and the tag rules judge each package against its own limits,
+taken as for one package (a temperature limit in the plausible range, else the model's TjMax; a power limit finite
+and above 0): Tctl against its cHTC limit (the package with the least headroom), the PPT against its PPT limit, the
+package power against its PPT limit (measured rule) and its PL1 and PL2 (inferred throttle reason); the throttle
+mask is the OR of every package's. The single values (the clock, the package power, the Intel and SDK values) are the
+clock package's, each value with its limit from that package only: the busiest package with a clock reading
+(`signals::busiest_clock`, also X.cooling's clock scan), so a nearly idle package does not set the clock of an
+all-core run and the plateau rule reads one package's clock, power and temperature. DPC and interrupt time are the
+highest finite values. The CPU labels stay on the lowest package's entity. Labels stored on two-processor machines
+before #193 carry a reference clock of package 0 (#184: the lowest clock); the 7-day reads mix both until they age
+out.
 
 | Input | From | Missing because |
 |---|---|---|
@@ -165,7 +179,7 @@ summed over adapters (row "processes" of §3), so a rule's "dGPU 3D" of a proces
 
 | Order | Workload | Rule |
 |---|---|---|
-| 1 | VR | `OVRServer_x64.exe` has ≥ 5 % of the dGPU Video Codec engine running time (Link streaming). |
+| 1 | VR | A VR streaming runtime has ≥ 5 % of the dGPU Video Codec engine running time: Meta's `OVRServer_x64` (Quest Link, Air Link), SteamVR's `vrserver` (it hosts the streaming drivers of Steam Link, ALVR and iVRy) or `VirtualDesktop.Streamer`. Or (#202, DEC-196, wired headsets) a VR compositor (`vrcompositor`, `OVRServer_x64`, `VarjoCompositor`, `VirtualDesktop.Streamer`, `pi_server`) has a dGPU 3D or Compute share ≥ 1 % for 5 consecutive seconds; the session survives 15 s below it. A process mapped `vr` counts on either test ([workload-coverage.md](workload-coverage.md) §7) [P]. |
 | 2 | GAME | Game Mode is active (agent), or the foreground app is mapped to GAME by the user. Fallback: the foreground process presents ≥ 30 fps for ≥ 10 s, has dGPU 3D ≥ 30 %, and is not on the browser/media seed list; from ≥ 10 fps when it presents in flip or full-screen mode or the dGPU's own 3D use is ≥ 95 % (GAME-LOWFPS, DEC-140). |
 | 3 | BUILD | ≥ 50 % of CPU time is in the compiler, linker and build-tool family or their process trees: 94 exact stems (`workload::BUILD_EXACT`; DEC-172, [workload-coverage.md](workload-coverage.md) §3): Rust (`cargo`, `rustc`, `rustdoc`, `clippy-driver`, `rust-lld`), MSVC and the Windows SDK (`cl`, `link`, `lib`, `ml64`, `rc`, `mspdbsrv`, ...), MSBuild and the C# compiler (`msbuild`, `csc`, `vbcscompiler`), CMake, Ninja and the make family, GCC and binutils, LLVM linkers, `go`, `javac`, CUDA (`nvcc`, `ptxas`, ...), shader compilers (`fxc`, `dxc`, `glslc`), Unreal's `ShaderCompileWorker` and `UnrealBuildTool`, Unity's `il2cpp` and `bee_backend`, IncrediBuild, `sccache`, `ccache`, Zig, Swift, GHC, OCaml, Delphi, Qt's generators, `protoc` and packagers; and the prefix and suffix forms `clang*`, `gcc-*`, `g++-*`, `ghc-*`, `*-gcc`, `*-g++`. Tools that outlive the process that started them (`mspdbsrv`, `vbcscompiler`, the `sccache` server) count by their own image (BC-2830). Ambiguous hosts (`java`, `node`, `dotnet`, `python`) count only inside a listed tool's tree. |
 | 4 | RENDER | Rendering and encoding (DEC-172): the processes of a rendering program's tree (34 exact stems, `workload::RENDER_EXACT`, [workload-coverage.md](workload-coverage.md) §4: Blender, Cinema 4D and its `Commandline`, 3ds Max and `3dsmaxcmd`, Maya and `mayabatch`, Houdini, `hython` and `husk`, V-Ray Standalone, Arnold's `kick`, Redshift's command-line tools, Octane, KeyShot and its network worker, DaVinci Resolve, Premiere Pro, Media Encoder, After Effects and `aerender`, HandBrake and its worker, FFmpeg, x264, x265, SVT-AV1, MLT's `melt`) pass one route: **CPU**, they hold ≥ 50 % of the CPU time and use ≥ max(2, 25 % of the logical processors) CPUs (`RENDER_CPU_LOAD`, `RENDER_MIN_CPUS` [P]; the floor keeps editing out); **GPU**, their Compute engine use is ≥ 50 % (`RENDER_GPU_COMPUTE` [P]: CUDA, OptiX, HIP, oneAPI), or their 3D use is ≥ 80 % for ≥ 30 consecutive seconds (`RENDER_GPU_3D`, `RENDER_3D_SECONDS` [P]: raster renderers; a viewport that redraws on input stays out); **hardware encode**, their Video Codec use is ≥ 20 % (`RENDER_VIDEO_CODEC` [P]). Engine use is each member's busiest adapter, summed over the members (at most 1). The routes passed are the second's tags `render_cpu`, `render_gpu`, `render_hwenc`. After a passing second, up to 10 seconds that pass none stay RENDER while one of its processes runs (`RENDER_GRACE_SECONDS` [P]: the saves between an animation's frames); another workload ends the grace. |
@@ -218,7 +232,7 @@ encoding, DEC-172); the window lists them in the rule order of this table.
   keeps presenting (GAME-FOCUS), and ends 5 s after it is no longer held that way, at once when it
   exits, its PID is reused or it fails the session check (sensors.md §8, decision of 2026-10-09, R17-F02).
 - Labels and the app→workload map apply to a process and its descendants; a mapped or labelled process counts for
-  its workload's rule (GAME: foreground; VR: like `OVRServer_x64` for the codec share; BUILD and VM: CPU share; RENDER: like a rendering program; AI:
+  its workload's rule (GAME: foreground; VR: like a VR streaming runtime for the codec share, or like a compositor for the dGPU 3D or Compute share (#202); BUILD and VM: CPU share; RENDER: like a rendering program; AI:
   top consumer; MEDIA: like a browser or media player). The map overrides the automatic rules both ways (M8.15): a
   mapped process counts for its own workload's rule only, the seed lists and the GAME fallback apply to unmapped
   processes only, and a `never` process counts for no rule (`OTHER` and `never` both keep a foreground from being a
@@ -313,7 +327,7 @@ can fix, so VRAM stays the dominant without relying on the tie order. For the st
 
 ### 5.5 Disks
 
-- C: is the Samsung SN850X (NVMe; datasheet up to 14 800 / 13 400 MB/s); D: is the Western Digital WD80EAAZ SMR HDD
+- C: is the WD_BLACK SN850X (NVMe; datasheet up to 7 300 / 6 600 MB/s); D: is the WDC WD80EAAZ SMR HDD
   ("Games"). Device class comes from the storage descriptors.
 - `C_obs` for NVMe = max(30-day P99.9 of 5-second throughput, datasheet value).
 - Microsoft's ladder for context: < 2 ms excellent, 2-5 ms very good, 6-15 ms good, 16-100 ms poor, 100-500 ms bad;
@@ -589,7 +603,7 @@ Stored form (M6b, `perfy_analyze::record`): the record is a set of series of the
 1 s), source `analytics`, catalogued as the `label.*` rows of [metrics.md](metrics.md), written for every second,
 IDLE included: `label.state`, `label.workload` (missing while IDLE), `label.reason` (missing without a reason),
 `label.confidence`, `label.headroom`, `label.tags` (the bitset as an integer, bit = tag code) and
-`label.version` (`perfy_analyze::record::CLASSIFIER_VERSION`, 10 since DEC-172 (the BUILD list of §4, the RENDER workload and its tags, RENDER runs of `perfy run --workload render`, rendering programs out of the GAME fallback) and LV-03 (a second the idle gate cannot judge is unlabelled, LV-SR-01, LV-SR-03 and RND-SR-01 included; §8 a); 9 since TCTL (FPS-F01, tags only: the Tctl of a second is the Ryzen Master SDK's when it has one, else PawnIO's, and a source without a value does not erase the other's reading, BC-2740); 8 since PG-06 (with two or more discrete GPUs the frame-related rules read the card the frames are drawn on, `Inventory::render_gpu`, and the AI rules the card the model is on; and PG-05, tags only: no V-Cache CCD among groups whose kind is not `ccd`, so no `x3d_misplaced` on AMD parts with two core types; labels with one discrete GPU and one core type unchanged); 7 since AI-GPU-IDLE (#83: `g` includes the overall GPU utilisation), AI-OFFLOAD-SPILL (#84: host buffers of a CPU/GPU split are not a spill below full VRAM) and GPU-POWER-CAP (#79: the GPU `power` and `thermal` tags from the agent's measured limits, else the per-model priors); 6 since CPU-SUPPORT A6 and A7, COOLING-REF and the classifier review's fixes N3C-F04 to N3C-F08, tags only; 5 since SPIN-CAP; 4 since X3D-PLACEMENT; 3 since GAME-FOCUS and GAME-LOWFPS; 2 since the AI rules and D24; 1 before) on `sys`; per resource, on its entity (CPU_ALL and CPU_1T on the CPU
+`label.version` (`perfy_analyze::record::CLASSIFIER_VERSION`, 12 since #202 (VR by a compositor's dGPU 3D or Compute share for wired headsets, and the `vr` mapping counted on it; DEC-196); 11 since #200 (VR by SteamVR's server and Virtual Desktop's streamer as well as Meta's runtime, AI by `lms`, `msty-local`, `sd-cli`, `whisper-cli` and `whisper-server`; workload-coverage.md §6-§7); 10 since DEC-172 (the BUILD list of §4, the RENDER workload and its tags, RENDER runs of `perfy run --workload render`, rendering programs out of the GAME fallback) and LV-03 (a second the idle gate cannot judge is unlabelled, LV-SR-01, LV-SR-03 and RND-SR-01 included; §8 a); 9 since TCTL (FPS-F01, tags only: the Tctl of a second is the Ryzen Master SDK's when it has one, else PawnIO's, and a source without a value does not erase the other's reading, BC-2740); 8 since PG-06 (with two or more discrete GPUs the frame-related rules read the card the frames are drawn on, `Inventory::render_gpu`, and the AI rules the card the model is on; and PG-05, tags only: no V-Cache CCD among groups whose kind is not `ccd`, so no `x3d_misplaced` on AMD parts with two core types; labels with one discrete GPU and one core type unchanged); 7 since AI-GPU-IDLE (#83: `g` includes the overall GPU utilisation), AI-OFFLOAD-SPILL (#84: host buffers of a CPU/GPU split are not a spill below full VRAM) and GPU-POWER-CAP (#79: the GPU `power` and `thermal` tags from the agent's measured limits, else the per-model priors); 6 since CPU-SUPPORT A6 and A7, COOLING-REF and the classifier review's fixes N3C-F04 to N3C-F08, tags only; 5 since SPIN-CAP; 4 since X3D-PLACEMENT; 3 since GAME-FOCUS and GAME-LOWFPS; 2 since the AI rules and D24; 1 before) on `sys`; per resource, on its entity (CPU_ALL and CPU_1T on the CPU
 package, MEM, COMMIT and MEM_BW on `mem`, GPU and VRAM on the GPU, DISK on the disk, NET on the interface),
 `label.score.<kind>` (S̃ at 0.1 %, the ratio resolution, instead of a u8) and `label.role.<kind>` (0 OFF, 1 ON,
 2 ON but suppressed or `caused_by` another ON resource, 3 dominant; the dominant resource and the ON-mask are
@@ -848,7 +862,7 @@ before it runs as a service (AGENTS.md §6).
 
 ## 13. Fixtures F1-F21
 
-1 Hz traces; episode bounds may differ by ±2 samples. Fixtures are recorded traces (`perfy export --trace`, scrubbed)
+1 Hz traces; episode bounds may differ by ±2 samples. Fixtures are recorded traces (`perfy-collector --console --record`, scrubbed)
 wherever a scenario exists; `ScenarioBuilder` is used only for unsafe or impractical states, each with a one-line
 reason (where each fixture comes from: [../dev/testing.md](../dev/testing.md) §5). F2 and F7 use the 200 W stock PPT
 (the research draft used 230 W; values rescaled per PA-13); since CS-F01 no prior applies without the SDK.

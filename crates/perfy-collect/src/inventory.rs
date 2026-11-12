@@ -174,9 +174,25 @@ pub fn display_items(facts: &mut Facts, index: usize, edid: Option<Option<&Edid>
     );
 }
 
+/// The monitors the last inventory read enumerated (item 223): the agent's connected displays are matched against
+/// them without new device or registry reads on the caller's thread (the Advice request path has no wait limit).
+static KNOWN_MONITORS: std::sync::Mutex<Option<Vec<display::Monitor>>> =
+    std::sync::Mutex::new(None);
+
+/// The monitors of the last successful inventory read, `None` before the first.
+pub fn known_monitors() -> Option<Vec<display::Monitor>> {
+    KNOWN_MONITORS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 fn displays(facts: &mut Facts) {
     match display::monitors() {
         Ok(monitors) => {
+            *KNOWN_MONITORS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(monitors.clone());
             facts.put("display.count", &monitors.len().to_string());
             for (i, m) in monitors.iter().enumerate() {
                 monitor_items(facts, i, &m.edid);
@@ -184,6 +200,44 @@ fn displays(facts: &mut Facts) {
         }
         Err(e) => facts.put("display.error", &e.to_string()),
     }
+}
+
+/// One display connected now, as the agent reports it (item 223): its monitor's instance id, the inventory value
+/// of its connection (`built-in`, `HDMI`, ...) and whether it is virtual.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectedMonitor {
+    pub instance_id: Option<String>,
+    pub connection: &'static str,
+    pub is_virtual: bool,
+}
+
+/// Item 223: the `display.*` items of the displays connected now, in the agent's order (primary first), from the
+/// monitors the system knows (`known`, [`display::monitors`]): `display.count` counts them, each gets its
+/// `display.<n>.connection` and, when its instance id is a known monitor, that monitor's EDID items. Virtual
+/// displays are left out. `None` when nothing real is connected (a report taken while every monitor is off says
+/// nothing of the PC's displays).
+pub fn connected_display_items(
+    connected: &[ConnectedMonitor],
+    known: &[display::Monitor],
+) -> Option<Vec<Item>> {
+    let real: Vec<&ConnectedMonitor> = connected.iter().filter(|c| !c.is_virtual).collect();
+    if real.is_empty() {
+        return None;
+    }
+    let mut facts = Facts::default();
+    facts.put("display.count", &real.len().to_string());
+    for (i, c) in real.iter().enumerate() {
+        facts.put(&format!("display.{i}.connection"), c.connection);
+        let monitor = c.instance_id.as_deref().and_then(|id| {
+            known
+                .iter()
+                .find(|m| m.instance_id.eq_ignore_ascii_case(id))
+        });
+        if let Some(m) = monitor {
+            monitor_items(&mut facts, i, &m.edid);
+        }
+    }
+    Some(facts.items().to_vec())
 }
 
 /// The items of monitor `index` from its EDID read: [`display_items`], or `display.<index>.error` when the EDID
@@ -403,7 +457,7 @@ pub fn gpu_name_item(facts: &mut Facts, index: usize, name: Option<&str>) {
 /// key and alias (UIR-23): `net.count`, then `net.N.entity` (`net/{guid}`, the join key of the `net` series) and
 /// `net.N.alias`. The alias is the user's free text: escaped (`sanitize::text`) and cut to 256 bytes. A redacted
 /// `perfy report` replaces both values of its change events by `<interface-alias>` (`perfy/src/cli/redact.rs`,
-/// CR-R10-F01); exports carry no alias (an interface is named by its GUID's first group). The UI shows it.
+/// CR-R10-F01); exports carry no alias (an interface is named by its position, `net/0`). The UI shows it.
 pub fn net_items(facts: &mut Facts, interfaces: &[(String, String)]) {
     facts.put("net.count", &interfaces.len().to_string());
     for (i, (entity, alias)) in interfaces.iter().enumerate() {
@@ -594,9 +648,7 @@ impl From<Waited> for NotRead {
     }
 }
 
-/// The `CreateFileW` errors that show a file is at the path: `ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION` and
-/// `ERROR_LOCK_VIOLATION`.
-const OPEN_ERRORS_OF_A_FILE_THERE: [u32; 3] = [5, 32, 33];
+use perfy_win::fsobj::OPEN_ERRORS_OF_A_FILE_THERE;
 
 /// The read of a file whose `std::fs` open failed with `e`: `Absent` when not found, `Refused` when the error shows
 /// a file there, `NotRead` otherwise (BC-2840).
@@ -723,6 +775,9 @@ pub fn read_file_no_follow(places: &'static Places, path: &str, max: usize) -> F
 
 // --- .wslconfig -------------------------------------------------------------------------------------------
 
+/// The `wsl.config` value of a service without a user profile (item 222: the agent's report replaces it).
+pub const NO_USER_PROFILE: &str = "no user profile";
+
 /// The `.wslconfig` fact for a user profile folder (`None`: no profile, or a service profile under the
 /// Windows folder, which has no WSL configuration): `sha256:<hex>`, `absent`, `too large`, `unreadable` (something
 /// is there but was not read) or `not checked` (the read did not happen, BC-2840); a profile on a network share or
@@ -737,13 +792,13 @@ pub fn wslconfig_value_with(
     local: impl Fn(&str) -> Result<(), NotLocal>,
 ) -> String {
     let Some(profile) = profile else {
-        return "no user profile".to_owned();
+        return NO_USER_PROFILE.to_owned();
     };
     if let Err(n) = local(profile) {
         return n.text().to_owned();
     }
     if is_windows_folder(profile) {
-        return "no user profile".to_owned();
+        return NO_USER_PROFILE.to_owned();
     }
     let path = std::path::Path::new(profile).join(".wslconfig");
     // The user owns the file: no reparse point or second link is followed, and an oplock cannot hold the
@@ -915,12 +970,18 @@ pub fn check_dir_with(
         Ok(None) => return PathAcl::Missing(check_parent(dir, descriptor)),
         Err(why) => return PathAcl::Unreadable(why),
     };
-    let volume_root = dir.trim_end_matches('\\').len() == 2;
-    match secdesc::admin_only(&d, volume_root) {
+    // A root that is itself a PATH entry: a file planted in it is found by name, so add-file counts there too
+    // (DEC-188 review); creating a subfolder still does not.
+    let place = if dir.trim_end_matches('\\').len() == 2 {
+        secdesc::FolderPlace::SearchRoot
+    } else {
+        secdesc::FolderPlace::Plain
+    };
+    match secdesc::admin_only_at(&d, place) {
         Err(secdesc::AclProblem::WritableBy { .. }) => {
             match service_holders(&d, secdesc::WRITE_RIGHTS) {
                 Some(services) => PathAcl::ServiceOnly(services.join(", ")),
-                None => acl_of(secdesc::admin_only(&d, volume_root)),
+                None => acl_of(secdesc::admin_only_at(&d, place)),
             }
         }
         other => acl_of(other),

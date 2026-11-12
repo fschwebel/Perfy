@@ -1,6 +1,6 @@
 # Security review texts of 2026-10-10 to 2026-10-14 (SG6D-F01)
 
-The full texts of eight reviews whose results docs/dev/runs/N2-2026-10-13.md records only as summaries, of the
+The full texts of eight reviews whose results the N2 run log (`git show 2df85fff:docs/dev/runs/N2-2026-10-13.md`) recorded only as summaries, of the
 re-review of the perfy.db rename fix, and of R24 (AI backend, 2026-10-10), recovered from the review agents' final
 reports in the orchestrator sessions' transcripts. Every finding rated Low or above is fixed (commit in the table)
 or tracked (draft section 4 item or PROGRESS next step); none blocks SG6.

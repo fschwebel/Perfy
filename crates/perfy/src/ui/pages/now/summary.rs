@@ -10,11 +10,46 @@ use crate::ui::model::Model;
 use crate::ui::widgets;
 use eframe::egui::{self, RichText};
 
-/// The time of the last sample, the limiter line and the session line.
+/// Page width from which the status lines are one line, in points.
+pub const ONE_STATUS_LINE: f32 = 1400.0;
+
+/// The status line under the title (DEC-177 (1)): the time of the last sample in the weak colour, the limiter's
+/// fields and the session's, in one line on a page of [`ONE_STATUS_LINE`] points or more, else the session on a
+/// second line. The arrangement follows the page width, never the text (BC-766: the tiles under it must not move
+/// when a value grows).
 pub(super) fn show(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
-    widgets::named_value(ui, "As of", &as_of(model, profile), false);
-    limiter_line(ui, model);
-    session_line(ui, model, profile);
+    if ui.available_width() >= ONE_STATUS_LINE {
+        ui.horizontal_wrapped(|ui| {
+            age_and_limiter(ui, model, profile);
+            ui.separator();
+            session_line(ui, model, profile);
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| age_and_limiter(ui, model, profile));
+        ui.horizontal_wrapped(|ui| session_line(ui, model, profile));
+    }
+}
+
+/// The age of the data, then the limiter's fields.
+fn age_and_limiter(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
+    {
+        let weak = ui.visuals().weak_text_color();
+        // The line shows the time of day and the age; the node's value and the hover text keep the whole "As of"
+        // text with the date and the offset.
+        let whole = as_of(model, profile);
+        let shown = short_as_of(model, profile).unwrap_or_else(|| whole.clone());
+        let r = ui.label(egui::RichText::new(shown).color(weak));
+        r.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "As of");
+            info.current_text_value = Some(whole.clone());
+            info
+        });
+        r.on_hover_text(whole.as_str());
+        if model.has_label_series() {
+            ui.separator();
+            limiter_line(ui, model);
+        }
+    }
 }
 
 /// The live limiter line (UIR-08): "Workload: Gaming   Limited by: GPU   High confidence" (the top bar's fields) with the dominant resource's swatch and
@@ -24,7 +59,7 @@ fn limiter_line(ui: &mut egui::Ui, model: &Model) {
     if !model.has_label_series() {
         return;
     }
-    ui.horizontal_wrapped(|ui| {
+    {
         // DEC-119: no live label while disconnected.
         if !model.live_values_shown() {
             widgets::named_value(ui, "Limiter", NO_LIVE_VALUE, false);
@@ -55,7 +90,7 @@ fn limiter_line(ui: &mut egui::Ui, model: &Model) {
             &glossary::label_line_with(&label, &devices, fps),
             &glossary::label_hover_with(&label, &devices),
         );
-    });
+    }
 }
 
 /// The time of the latest sample and its age on the wall clock (UIR-07): "As of 2026-10-04 13:59:59 (UTC+02:00),
@@ -78,14 +113,29 @@ pub fn as_of(model: &Model, profile: &FormatProfile) -> String {
     }
 }
 
+/// The short form of [`as_of`] for the status line: "As of 13:59:59, 1 s ago" while live values are shown and the
+/// sample is current; `None` otherwise (the whole text is shown then).
+pub fn short_as_of(model: &Model, profile: &FormatProfile) -> Option<String> {
+    let t = model.latest_tick?;
+    if !model.live_values_shown() || model.waiting_for_data() {
+        return None;
+    }
+    let age = model.data_age()?;
+    Some(format!(
+        "As of {}, {} ago",
+        profile.time(t),
+        profile.duration(age as f64 / 1e6)
+    ))
+}
+
 /// The session line: foreground application (image name only), Game Mode and input, from the agent.
 fn session_line(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Session:").strong());
+    {
+        ui.label(RichText::new("Session:").color(ui.visuals().weak_text_color()));
         // Without a process message there is no foreground application to name (UIR-D8).
         let named = !processes_unsupported(model);
         if named {
-            ui.label("foreground");
+            ui.label(RichText::new("foreground").color(ui.visuals().weak_text_color()));
             widgets::named_value(ui, "Foreground application", &foreground(model), true);
         }
         for (i, (metric, name)) in [
@@ -98,7 +148,7 @@ fn session_line(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
             if named || i > 0 {
                 ui.separator();
             }
-            ui.label(name);
+            ui.label(RichText::new(name).color(ui.visuals().weak_text_color()));
             // BC-331: a value within 2.5 periods, so that one missed sample does not read as an absence.
             let value = model
                 .series_of(metric)
@@ -123,13 +173,13 @@ fn session_line(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
             for info in model.series_of("proc.count") {
                 if let Some(v) = model.last_value(info.id) {
                     ui.separator();
-                    ui.label("Process count");
+                    ui.label(RichText::new("Process count").color(ui.visuals().weak_text_color()));
                     let shown = profile.quantity(info.desc.unit, info.metric(), v);
                     widgets::named_value(ui, &info.caption(), &shown, false);
                 }
             }
         }
-    });
+    }
 }
 
 /// The foreground application of the latest process rows; without an agent in the console session, whose

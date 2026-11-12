@@ -906,13 +906,15 @@ fn unknown_energy_meter_channels_are_listed() {
             vec![
                 "RAPL_Package0_DRAM".to_owned(),
                 "RAPL_Package0_PSYS".to_owned(),
+                "RAPL_Package0_UNCORE".to_owned(),
             ],
         ],
     );
     let s = f.into_snapshot(Timestamp::from_secs(0));
+    // Item 221: DRAM is known (memory power); PSYS and other names are not.
     assert_eq!(
         s.get("emi.unknown_channels"),
-        Some("RAPL_Package0_DRAM,RAPL_Package0_PSYS")
+        Some("RAPL_Package0_PSYS,RAPL_Package0_UNCORE")
     );
     let mut f = Facts::default();
     emi_items(

@@ -298,6 +298,24 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("clean up");
     }
 
+    /// 215 (DEC-195, BC-1300): the shipped executables run on every CPU that runs a supported Windows 11, which
+    /// includes CPUs without AVX2 (Gemini Lake Celeron, Pentium Gold G5400): the build's CPU level is x86-64-v2.
+    #[test]
+    fn the_cpu_level_runs_on_every_windows_11_cpu() {
+        let config = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join(".cargo")
+                .join("config.toml"),
+        )
+        .expect("read .cargo/config.toml");
+        let levels: Vec<&str> = config
+            .split('"')
+            .filter(|s| s.starts_with("target-cpu=") || s.contains("target-feature=+avx"))
+            .collect();
+        assert_eq!(levels, ["target-cpu=x86-64-v2"]);
+    }
+
     #[test]
     fn the_toolchain_must_report_the_pinned_channel() {
         let file = "[toolchain]\nchannel = \"1.99.0\"\ncomponents = [\"rustfmt\"]\n";

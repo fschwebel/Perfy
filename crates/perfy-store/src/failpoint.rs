@@ -28,6 +28,11 @@ pub const SEAL_AFTER_COMMIT: &str = "seal.after_commit";
 pub const ROLLUP_MID: &str = "rollup.after_batch";
 /// Inside a retention transaction, after the deletions and before the commit.
 pub const RETENTION_MID: &str = "retention.before_commit";
+/// Inside the retention transaction of one day's hour rollups (history tier, #87), before the commit.
+pub const RETENTION_L2_MID: &str = "retention.l2.before_commit";
+/// Inside the retention transaction of one day's events, sessions, episodes and process aggregates (history
+/// tier, #87), before the commit.
+pub const RETENTION_HISTORY_MID: &str = "retention.history.before_commit";
 /// Inside a compaction transaction, after the 4 h rows are replaced and before the commit.
 pub const COMPACT_MID: &str = "compact.before_commit";
 /// Inside a migration transaction (a blob rewrite batch or a schema step), before its commit.
@@ -59,8 +64,11 @@ pub const JOBS: [&str; 6] = [
     VACUUM_MID,
 ];
 
+/// The failpoints of the history-tier retention (#87): reached only with a bounded `JobPolicy::history_days`.
+pub const HISTORY_JOBS: [&str; 2] = [RETENTION_L2_MID, RETENTION_HISTORY_MID];
+
 /// Every failpoint name.
-pub const ALL: [&str; 12] = [
+pub const ALL: [&str; 14] = [
     STAGE_BEFORE_COMMIT,
     STAGE_AFTER_COMMIT,
     SEAL_BEFORE_DELETE,
@@ -73,6 +81,8 @@ pub const ALL: [&str; 12] = [
     LABEL_ROLLUP_MID,
     MIGRATE_BEFORE_COMMIT,
     RELABEL_BEFORE_COMMIT,
+    RETENTION_L2_MID,
+    RETENTION_HISTORY_MID,
 ];
 
 #[cfg(any(test, feature = "failpoints"))]

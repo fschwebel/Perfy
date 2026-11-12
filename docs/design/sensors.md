@@ -162,11 +162,12 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   and package; `cpu.power.noncore` per package. RAPL core N of package P is the N-th core of that package in
   topology order. The first sample after construction or resume, a decrease of energy or time, and the tick after a
   failed measurement are invalid with RESET or SOURCE_ERROR, never zero.
-- Channels by suffix (cpu-support.md §4.1, CS-A3): `RAPL_Package<P>_PP0` (Intel, all cores; expected, unverified
-  until tester check T1) gives `cpu.power.cores` of the package when no core channel of that package exists, and
+- Channels by suffix (cpu-support.md §4.1, CS-A3): `RAPL_Package<P>_PP0` (Intel, all cores; seen with `_PKG`,
+  `_PP1` and `_DRAM` on a Core i5-8250U laptop, tester check T1, 2026-11-11) gives `cpu.power.cores` of the package when no core channel of that package exists, and
   `cpu.power.noncore` = package − PP0; it has no energy series. `RAPL_Package<P>_PP1` (Intel integrated graphics)
   gives `cpu.power.graphics` (W) and `cpu.energy.graphics` (J per tick, 64-bit counter) on the package. On Intel no
-  core group gets a power value. Any other name (`_DRAM`, `_PSYS`, another driver's naming) gets no series; the
+  core group gets a power value. `RAPL_Package<P>_DRAM` (the memory) gives `cpu.power.dram` and `cpu.energy.dram`
+  on the package (item 221). Any other name (`_PSYS`, another driver's naming) gets no series; the
   inventory lists it as `emi.unknown_channels` (section 12). Here every channel is known (`hw_` test).
 - Latency (measured at M2a, release build): reading the 16 meters takes 0.7-1.5 ms median on an idle machine but
   8-29 ms median and up to 106-214 ms at worst while other builds load the CPU; single meters stall for 10-114 ms.
@@ -513,8 +514,8 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
 
 ### 5.5 ADL Overdrive8 PMLog (agent, M4a)
 
-- `atiadlxx.dll` from System32 (7.26.10.1609 here); hand-written FFI from the MIT-licensed ADL headers:
-  `ADL2_Main_Control_Create` / `Destroy`, adapter enumeration, `ADL2_Overdrive8_PMLog_ShareMemory_Support`,
+- `atiadlxx.dll` from System32 (7.26.20.1616 audited, driver 32.0.32015.7029); hand-written FFI from the MIT-licensed
+  ADL headers: `ADL2_Main_Control_Create` / `Destroy`, adapter enumeration, `ADL2_Overdrive8_PMLog_ShareMemory_Support`,
   `_Start(iSampleRate ms, sensor list)`, `_Read`, `_Stop` (`ADL2_New_QueryPMLogData_Get` is deprecated).
 - Sensors (ADL_PMLOG ids): THROTTLER_STATUS (35, bitmap of throttling in the last period);
   THROTTLE_PERCENTAGE_TEMP_GFX, TEMP_MEM, TEMP_VR, POWER, TDC, VMAX (52-57); INFO_ACTIVITY_MEM (20); BUS_SPEED (40);
@@ -1235,9 +1236,14 @@ reported, "after" the same register image decoded by the corrected table (golden
   change or hourly snapshot. The thread sends each snapshot to the writer, which stores it only when its facts changed,
   with one `InventoryChange` event per key ([storage.md](storage.md) §4). Every source is read without a privilege;
   a failing source gives a `<prefix>.error` item. Keys:
-  - `display.count`, `display.<i>.{monitor,edid,name,mode,refresh_rates,vertical_range,vrr}`: every monitor the
-    system knows (`DISPLAY` enumerator, present or not, so a DisplayPort monitor switched off does not change the
-    inventory), EDID from its `Device Parameters` key: PNP manufacturer and product code, preferred detailed timing,
+  - `display.count`, `display.<i>.{connection,monitor,edid,name,mode,refresh_rates,vertical_range,vrr}`: the
+    displays connected now when the signed-in user's agent reports them (item 223, ipc.md §7.2: active display
+    paths, primary first, virtual monitors left out; `connection` is `built-in`, `HDMI`, `DisplayPort`, `DVI`,
+    `VGA`, `wireless`, `USB` or `other`), kept while the agent is away; before the first report, every monitor the
+    system knows (`DISPLAY` enumerator, present or not, which also lists a generic monitor left from Windows setup
+    and any monitor connected once). The agent's list is matched against the monitors of the last inventory read
+    (no device read on the Advice path); a monitor connected, disconnected or switched off for longer than the
+    agent's two reads (15 s apart) changes the inventory. EDID from each monitor's `Device Parameters` key: PNP manufacturer and product code, preferred detailed timing,
     the refresh rates of every detailed timing (base block and CTA-861 extensions), the range limits, and a VRR range
     when a "range limits only" descriptor spans more than 10 Hz (the amdgpu DisplayPort rule); HDMI and DisplayID VRR
     blocks are not parsed *(open)*. The EDID serial fields are never read. `edid` is `absent` for a monitor without
@@ -1364,7 +1370,10 @@ For the classifier
       enumeration order, `battery.<i>.name` and `.maker` (the driver's `BatteryDeviceName` and
       `BatteryManufactureName`, escaped and cut to 64 bytes; never the unique ID, the serial number or the manufacture
       date), `.chemistry` (the four letters, trimmed: `LION`, `LiP`), `.kind` (`system` or `ups` for a short-term
-      battery), `.units` (`mWh` or `relative`) and `.design` (`56.0 Wh`; the number in relative units); the battery
+      battery, `unreported` when the driver refused the battery's information, item 225), `.refused` (the driver's
+      answer then), `.units` (`mWh` or `relative`) and `.design` (`56.0 Wh`; the number in relative units);
+      `battery.source` while the power manager reports a system battery (`driver` when the battery driver gave a
+      battery's information, `power manager` when it gave none: the window then still shows the battery); the battery
       reads run under the inventory's bounded wait (5 s) with one waiting place of their own, apart from the file
       reads' two (N4-W2C-02), and `battery.error` names a listing or interface that could not be read, `timed out`,
       or, while an earlier read that never returned holds the place, `an earlier battery read is still waiting` (no
@@ -1729,6 +1738,12 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
 
 ## 17. Derived: estimated whole-PC power (DEC-144, DEC-146)
 
+Item 220 (DEC-199): without a power supply chosen in Settings, every estimate (the Now tile, Measurements, the
+sessions' energy) assumes one and says so: a 750 W 80 PLUS Gold supply on a desktop; on a laptop (`system.lid` yes or
+`battery.count` above 0) a 65 W laptop power adapter (`LAPTOP_ADAPTER_CURVE`, about 88 % from a quarter of its rating,
+an assumption from the 87-88 % average external adapters must reach) with the laptop rest-of-PC allowance (4 W idle to
+10 W under load, `power::LAPTOP`) instead of the desktop's 40-60 W. A chosen supply is a desktop's.
+
 Perfy reads no wall power: the reference machine's power supply has no digital interface, and neither have most. The window derives an estimate from series it already has; nothing new is
 collected, stored or sent over the pipe. Code: `perfy_model::power` (the arithmetic) and `power_curves` (the data).
 
@@ -1819,7 +1834,29 @@ and on fixtures; a tester's laptop confirms them (compatibility.md §3.5).
   tag again; a query that fails after the open is tried once on a new open (`read_reopening`: a battery swapped
   since the open has a new tag, and a query with the old one fails). A battery is counted when its interface gives
   a tag and `BATTERY_SYSTEM_BATTERY` is set; `BATTERY_IS_SHORT_TERM` makes it a UPS (same series: `power.ac` 0 then
-  means the PC runs on its UPS). When no static information can be read (the open refused, possibly for the
+  means the PC runs on its UPS; the window does not take a PC whose only battery is a UPS for a laptop, item 225).
+  A battery without `BATTERY_SYSTEM_BATTERY` (a peripheral's HID battery) is neither counted nor listed.
+- Per-field degradation (item 225, BC-2940): a `BatteryInformation` query the driver refuses (invalid function, not
+  supported, invalid parameter, buffer too small or of an invalid size, or a reply of another layout:
+  `perfy_win::battery::refused`) is not a read error. The battery is counted as unreported, no capacity and no
+  cycle count is described while one is (a sum without it would be wrong), the static read is accepted and read
+  again after 10 minutes, and every series of the power manager keeps its values; the inventory lists the battery
+  with its names, `.kind` = `unreported` and the driver's answer. A refused string query costs only that name. A
+  stale tag (ERROR_NO_SUCH_DEVICE), a missing file and the other errors are not refusals: the read opens the
+  interface again once, then reports the error. Every battery query asks for its structure's exact size (BC-2939:
+  the tag 4 bytes, `BATTERY_INFORMATION` 36, a string 256). The temperature, the estimated time, the granularity
+  and `IOCTL_BATTERY_QUERY_STATUS` are not asked of the driver (LAP-T9: the dynamic values come from the power
+  manager).
+- Paths: the power manager (`SystemBatteryState`, `GetSystemPowerStatus`) gives the charge, energy, rate and AC
+  line on every PC; the battery driver adds only the capacities and the cycle count. When no interface can be
+  listed, opened or read, the series keep the power manager's values and the inventory's `battery.source` says
+  `power manager`; the `battery` source's status has no detail for a tick that succeeds, so the path is named
+  there, not in the status. The driver behaviours behind these rules (a Li-ion laptop, refused strings, a refused
+  information with each refusal code, every sentinel, two batteries, a UPS beside a peripheral battery, a swapped
+  and a removed battery, an interface that cannot be opened) are fixtures of driver replies in bytes
+  (`providers/battery_fixtures.rs`), read through the real decoders, reads, provider and facts
+  (`battery_behaviour_tests.rs`, golden `tests/golden/battery-behaviours.txt`); none is measured, the development
+  PC having no battery. When no static information can be read (the open refused, possibly for the
   service account), no capacity is described and the power manager's values are taken in mWh and mW: the
   composite state's `Rate` is documented in mW, its `RemainingCapacity` has no documented unit (mWh assumed; a
   battery in relative units would give relative numbers there, *unverified*, N4-W2C-05).
@@ -1837,7 +1874,8 @@ and on fixtures; a tester's laptop confirms them (compatibility.md §3.5).
   conventions.md §2.4, N4-WIN-06) leaves the energy and the rate as source errors and keeps the AC line and the
   charge; a power status that fails keeps the composite's values and takes the AC line from it; both failing make
   the tick `Transient`.
-- Inventory (LAP-05, §12): `battery.count`, `battery.<i>.{name,maker,chemistry,kind,units,design}`, `battery.error`,
+- Inventory (LAP-05, §12): `battery.count`, `battery.<i>.{name,maker,chemistry,kind,units,design,refused}`,
+  `battery.source`, `battery.error`,
   `system.chassis`, `system.lid`, `sleep.modern_standby`. The battery reads of a snapshot run on a worker under the
   inventory's bounded wait (5 s; `battery.error` = `timed out` beyond, and the snapshot completes) with one waiting
   place of their own: a read that never returns stops the later battery reads (`an earlier battery read is still

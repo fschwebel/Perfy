@@ -332,6 +332,9 @@ impl DataSource for Labelled {
         self.asked.lock().expect("lock").health += 1;
         Ok(health())
     }
+    fn settings(&mut self) -> Result<perfy_wire::settings::SettingsReply, SourceError> {
+        self.inner.settings()
+    }
 }
 
 fn timeline_harness(source: Labelled, look: Look) -> Harness<'static, App> {
@@ -610,14 +613,14 @@ fn a_long_explain_trace_does_not_push_the_events_down() {
 fn a_long_lane_name_is_elided_left_of_the_lanes_in_both_themes() {
     for look in [DARK, LIGHT] {
         let mut reply = seconds();
-        reply.runs[2].also_on = vec![name("DISK WDC WD80EAZZ-00BKLB0 Western Digital Barracuda 8 TB")];
+        reply.runs[2].also_on = vec![name("DISK WDC WD80EAZZ-00BKLB0 Western Digital Blue 8 TB")];
         let (source, _) = Labelled::new(reply);
         let mut h = timeline_harness(source, look);
         show_details(&mut h);
         let plot = h.get_by_label("Bottlenecks lanes").rect();
         let labels = || h.query_all_by_role(egui::accesskit::Role::Label);
         let disk = labels()
-            .find(|n| n.value().is_some_and(|v| v.starts_with("Disk ST8000")))
+            .find(|n| n.value().is_some_and(|v| v.starts_with("Disk WDC")))
             .expect("the disk lane's name is a label node");
         let shown = disk.value().unwrap_or_default();
         assert!(shown.ends_with('\u{2026}'), "{shown}");
@@ -704,7 +707,7 @@ fn the_lanes_and_lists_end_left_of_the_page_scroll_bar_in_both_themes() {
 }
 
 /// Bug class BC-328 (LUI-34): a session's length was its number of labelled seconds, shown beside a span that is
-/// longer ("21:50:08-21:58:01, 7 min 08 s" for 7 min 54 s). The length is the span's, and the labelled time follows
+/// longer ("13:00:00-13:07:54, 7 min 08 s" for 7 min 54 s). The length is the span's, and the labelled time follows
 /// when it is shorter, in both themes.
 #[test]
 fn a_session_gives_the_length_of_its_span_and_its_labelled_time_in_both_themes() {
@@ -1134,12 +1137,15 @@ fn the_discrete_gpu_lane_comes_first_in_both_themes() {
             .filter_map(|n| n.value())
             .filter(|v| v.starts_with("GPU") && v != "GPU and VRAM")
             .collect();
-        assert_eq!(names, ["GPU AMD Radeon RX\u{2026}", "GPU"]);
+        // The discrete GPU's lane first, its name cut to the lane label's width (where depends on the font).
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names[0].starts_with("GPU AMD Radeon"), "{names:?}");
+        assert_eq!(names[1], "GPU");
     }
 }
 
 /// LD-08: a disk lane the inventory names with its drive letters reads "Disk D: (HDD)", whole and left of the
-/// plot, with its full name on hover; before, "Disk D: WD80EAAZ-2CX1…" was cut in the lane column at the
+/// plot, with its full name on hover; before, "Disk D: WDC WD80EAZZ…" was cut in the lane column at the
 /// audit's window. In both themes.
 #[test]
 fn a_disk_lane_is_labelled_by_its_letters_and_medium_in_both_themes() {
@@ -1794,7 +1800,7 @@ fn a_second_in_a_gap_shows_one_not_recorded_line_in_both_themes() {
         assert_eq!(
             line,
             format!(
-                "Not recorded: no data from the Perfy service (not running, asleep or without sensors) \u{b7} {}\u{2013}{} (1\u{a0}min\u{a0}56\u{a0}s)",
+                "Not recorded: no data from the Perfy service (not running, asleep, recording stopped or without sensors) \u{b7} {}\u{2013}{} (1\u{a0}min\u{a0}56\u{a0}s)",
                 local(look, 64),
                 local(look, 179)
             )
@@ -1808,6 +1814,41 @@ fn a_second_in_a_gap_shows_one_not_recorded_line_in_both_themes() {
         assert!(
             texts.iter().all(|t| !t.contains(" for this second")),
             "{texts:#?}"
+        );
+    }
+}
+
+/// #88: a gap that reaches into the current stop of recording (the service's settings say since when) is named so
+/// in Explain and at the cursor; the Timeline reply itself carries no cause.
+#[test]
+fn a_gap_of_a_stop_of_recording_is_named_in_both_themes() {
+    use perfy_model::retention::Choice;
+    use perfy_wire::settings::{MeasuredProfile, Recording, SettingsReply};
+    for look in [DARK, LIGHT] {
+        let mut reply = seconds();
+        reply.runs.remove(2); // 64 s to 180 s
+        let (mut source, _) = Labelled::new(reply);
+        source.inner = trace_source().with_settings(SettingsReply {
+            choice: Choice::KeepSummaries,
+            pending: None,
+            recording: Recording::Stopped { since: t(64) },
+            error: None,
+            profile: MeasuredProfile::default(),
+        });
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        let line = value_of(&h, "Explain summary");
+        let since = profile(look).date_time(t(64));
+        assert!(
+            line.starts_with(&format!(
+                "Not recorded: recording stopped in Settings since {since}"
+            )),
+            "{line}"
+        );
+        assert!(
+            value_of(&h, "Bottlenecks cursor").contains("recording stopped in Settings"),
+            "{}",
+            value_of(&h, "Bottlenecks cursor")
         );
     }
 }

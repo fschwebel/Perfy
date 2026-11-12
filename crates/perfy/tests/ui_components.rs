@@ -371,9 +371,11 @@ fn past(h: &egui_kittest::Harness<'static, perfy::ui::app::App>, right: f32) -> 
         .collect()
 }
 
-/// Bug class BC-2851 (LV-05, the user's pick B): at the narrowest window the live tables drop their Min and Max
-/// columns and fit the page, the long names cut with an ellipsis; the Max column of the storage table was outside
-/// the page and every drive name was cut to "C: Samsung…". At 1280 points the columns are back. In both themes.
+/// Bug class BC-2851 (LV-05, the user's pick B): a live table too wide for the page drops its Min and Max columns
+/// and fits, the long names cut with an ellipsis; the Max column of the storage table was outside the page and every
+/// drive name was cut to "C: Samsung…". At the narrowest window (640 points) nothing passes the window; since the
+/// side bar becomes a rail there (DEC-174) the columns fit at 640, so the dropping is checked at 520 points, as a
+/// narrower page would need it. At 1280 points the columns are back. In both themes.
 #[test]
 fn the_live_tables_drop_their_ranges_at_the_narrowest_window() {
     for look in [DARK, LIGHT] {
@@ -393,7 +395,12 @@ fn the_live_tables_drop_their_ranges_at_the_narrowest_window() {
         h.set_size(egui::vec2(width, 8000.0));
         h.run_steps(3);
         assert_eq!(past(&h, width), Vec::<String>::new(), "{look:?}");
-        assert!(!has_value(&h, &min), "640 pt: no Min column");
+        assert!(has_value(&h, &caption), "the value stays");
+        let narrower = 520.0;
+        h.set_size(egui::vec2(narrower, 8000.0));
+        h.run_steps(3);
+        assert_eq!(past(&h, narrower), Vec::<String>::new(), "{look:?}");
+        assert!(!has_value(&h, &min), "520 pt: no Min column");
         assert!(has_value(&h, &caption), "the value stays");
         h.set_size(egui::vec2(SIZE[0], 8000.0));
         h.run_steps(3);

@@ -385,7 +385,7 @@ fn f12_foreground_video_is_media() {
     }
 }
 
-// F13 — recorded in a Quest Link session; synthetic until then.
+// F13 — to be recorded in a PC VR session; synthetic until then.
 #[test]
 fn f13_vr_gpu_bound_is_not_capped() {
     let (labels, _) = run(&traces::f13());
@@ -397,7 +397,7 @@ fn f13_vr_gpu_bound_is_not_capped() {
     assert_eq!(at(&labels, 30).dominant, Some(ResourceId::gpu(0)));
 }
 
-// F13b — encoder-bound Link streaming; synthetic until a session shows it.
+// F13b — encoder-bound VR streaming; synthetic until a session shows it.
 #[test]
 fn f13b_encoder_bound() {
     let (labels, _) = run(&traces::f13b());

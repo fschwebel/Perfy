@@ -23,8 +23,9 @@
 //!   [`Limits::flood_seconds`] seconds in a row kills the child (`Transient`, "output flood").
 //! - Failures: a child that exits, floods or cannot start is restarted with a backoff doubling from
 //!   [`Limits::backoff_min`] to [`Limits::backoff_max`]; after [`Limits::crash_loop`] failures in a row the
-//!   status is `CrashLoop` until the target changes. A refused executable (hash, signer, folder) is retried only
-//!   at the maximum backoff, and a new target does not shorten that hold (SG4-F17).
+//!   status is `CrashLoop` and the next start waits [`Limits::crash_loop_retry`] unless the target changes
+//!   (#150). A refused executable (hash, signer, folder) is retried only at the maximum backoff, and a new target
+//!   does not shorten that hold (SG4-F17).
 //! - Stop: the job is terminated (the child cannot outlive it), the readers end with the pipes, and the ETW
 //!   session is stopped by its name ([`perfy_win::etw::stop_session`]); the next start also reclaims it
 //!   (`--stop_existing_session`).
@@ -66,6 +67,8 @@ pub struct Limits {
     pub backoff_min: Duration,
     pub backoff_max: Duration,
     pub crash_loop: u32,
+    /// The wait before the next start while the status is `CrashLoop` (#150); a new target starts at once.
+    pub crash_loop_retry: Duration,
     /// How often the supervisor checks the child, the target and the output rate.
     pub poll: Duration,
     /// How long a stop waits for the child to end after its job was terminated.
@@ -81,6 +84,7 @@ impl Default for Limits {
             backoff_min: Duration::from_secs(1),
             backoff_max: Duration::from_secs(60),
             crash_loop: 5,
+            crash_loop_retry: Duration::from_secs(600),
             poll: Duration::from_millis(100),
             stop_wait: Duration::from_secs(2),
         }
@@ -449,10 +453,15 @@ struct Running {
     started: Instant,
 }
 
+/// Starts a reader thread named `name` running the closure; `None` when the thread could not be created.
+type ReaderSpawn = fn(&str, Box<dyn FnOnce() + Send>) -> Option<JoinHandle<()>>;
+
 struct Supervisor {
     shared: Arc<Shared>,
     launcher: Box<dyn Launcher>,
     limits: Limits,
+    /// [`spawn_reader`]; tests give one that fails (a thread spawn cannot be made to fail for real).
+    spawn_reader: ReaderSpawn,
     running: Option<Running>,
     /// No start before this instant (backoff).
     hold_until: Option<Instant>,
@@ -477,6 +486,7 @@ impl Supervisor {
             shared,
             launcher,
             limits,
+            spawn_reader,
             running: None,
             hold_until: None,
             refused_until: None,
@@ -607,7 +617,7 @@ impl Supervisor {
             self.refused_until = self.hold_until;
         }
         g.problem = if self.failures >= self.limits.crash_loop && !permanent {
-            self.hold_until = Some(Instant::now() + self.limits.backoff_max);
+            self.hold_until = Some(Instant::now() + self.limits.crash_loop_retry);
             Some((ReasonCode::CrashLoop, detail))
         } else {
             Some((reason, detail))
@@ -616,21 +626,42 @@ impl Supervisor {
 
     fn adopt(&mut self, target: Target, mut child: Child) {
         let ended = Arc::new(AtomicBool::new(false));
+        let spawn_reader = self.spawn_reader;
         let mut readers = Vec::new();
         let shared = Arc::clone(&self.shared);
         let done = Arc::clone(&ended);
         let pid = target.pid;
         if let Some(mut out) = child.stdout.take() {
-            readers.push(spawn_reader("presentmon-out", move || {
-                read_rows(&shared, pid, READ_PAUSE, |buf| out.read(buf).unwrap_or(0));
-                done.store(true, Ordering::Release);
-            }));
+            readers.push(spawn_reader(
+                "presentmon-out",
+                Box::new(move || {
+                    read_rows(&shared, pid, READ_PAUSE, |buf| out.read(buf).unwrap_or(0));
+                    done.store(true, Ordering::Release);
+                }),
+            ));
         }
         let shared = Arc::clone(&self.shared);
         if let Some(mut err) = child.stderr.take() {
-            readers.push(spawn_reader("presentmon-err", move || {
-                drain(&shared, &mut err)
-            }));
+            readers.push(spawn_reader(
+                "presentmon-err",
+                Box::new(move || drain(&shared, &mut err)),
+            ));
+        }
+        if readers.iter().any(Option::is_none) {
+            // BC-2917: a child whose output is not read (its pipe fills and it blocks, no row ever arrives) is
+            // not adopted: the child is stopped with its job and the readers already started are joined, and
+            // the start fails like any other.
+            let detail = "a reader thread for the PresentMon child could not be started".to_owned();
+            self.running = Some(Running {
+                target,
+                child,
+                readers: readers.into_iter().flatten().collect(),
+                ended,
+                started: Instant::now(),
+            });
+            self.stop_child(Stop::Problem(detail.clone()));
+            self.fail(ReasonCode::Transient, detail, false);
+            return;
         }
         // SG4 C4: the job limits as the kernel holds them, for the log (the staged upgrade step records them).
         let limits = match child.job.limits() {
@@ -807,7 +838,7 @@ enum Stop {
     Problem(String),
 }
 
-fn spawn_reader(name: &str, f: impl FnOnce() + Send + 'static) -> Option<JoinHandle<()>> {
+fn spawn_reader(name: &str, f: Box<dyn FnOnce() + Send>) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
         .name(name.to_owned())
         .spawn(f)
@@ -899,3 +930,7 @@ fn drain(shared: &Shared, err: &mut perfy_win::helper::PipeReader) {
 #[cfg(test)]
 #[path = "ingest_tests.rs"]
 mod ingest_tests;
+
+#[cfg(test)]
+#[path = "adopt_tests.rs"]
+mod adopt_tests;

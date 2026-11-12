@@ -102,11 +102,13 @@ impl FrameWriter {
     }
 }
 
-/// Lifecycle events forwarded to every provider.
+/// Lifecycle events forwarded to every provider, and the runtime's hold commands (`Hold`, `Release`), which
+/// no provider receives (the state machine is described on `runtime::Gate` and in docs/design/sensors.md §14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeEvent {
     Suspend,
-    /// After resume: deltas restart (RESET), sessions to vendor code are reopened.
+    /// After resume: deltas restart (RESET), sessions to vendor code are reopened. Also delivered before the
+    /// first tick after a `Release` and after a panic restart.
     Resume,
     /// The wall clock stepped by this many microseconds.
     TimeStep {
@@ -114,6 +116,12 @@ pub enum RuntimeEvent {
     },
     DeviceChange,
     ConfigChanged,
+    /// The user stopped recording (#88): no provider is called and no frame reaches the sink until `Release`,
+    /// without a timeout. Never delivered to a provider.
+    Hold,
+    /// The user started recording again: the providers get `Resume` before their next tick, once the system is
+    /// not suspended either. Never delivered to a provider.
+    Release,
 }
 
 /// Why a provider cannot run or could not sample.

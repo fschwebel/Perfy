@@ -5,6 +5,7 @@
 //! Window conditions from the M5.0.2 audits: OLE drag and drop off (winit C1) and the OpenGL library override
 //! `GLUTIN_WGL_OPENGL_DLL` refused (glutin C1).
 
+pub mod accent;
 pub mod app;
 pub mod changelog;
 pub mod cpu_view;
@@ -15,10 +16,13 @@ pub mod fonts;
 pub mod format;
 pub mod glossary;
 pub mod guard;
+pub mod icons;
+pub mod kit;
 pub mod lanes;
 pub mod learn;
 pub mod licence;
 pub mod local;
+pub mod look;
 pub mod model;
 pub mod off;
 pub mod pages;
@@ -291,10 +295,7 @@ pub fn run(options: UiOptions) -> Result<(), String> {
         TITLE,
         native_options_at(placement.as_ref()),
         Box::new(move |cc| {
-            // PG-09: on a Chinese, Japanese or Korean display language, one Windows font after the bundled ones.
-            if let Some(fonts) = fonts::for_display_language() {
-                cc.egui_ctx.set_fonts(fonts);
-            }
+            // The fonts and the look (DEC-174, PG-09) are installed by the application's first frame (`App::ui`).
             let ctx = cc.egui_ctx.clone();
             let feed = pipe_feed(endpoint.clone(), ctx.clone())?;
             let reconnector: Option<app::Reconnector> = if cfg!(debug_assertions) {
@@ -315,7 +316,7 @@ pub fn run(options: UiOptions) -> Result<(), String> {
                     zone: tz::TimeZone::system(),
                     prefs_store: prefs::PrefsStore::user_default(),
                     prefs: prefs::Prefs::default(),
-                    local: Box::new(local::SystemLocal),
+                    local: Box::new(local::SystemLocal::default()),
                     endpoint: Some(endpoint),
                     reconnector,
                 })

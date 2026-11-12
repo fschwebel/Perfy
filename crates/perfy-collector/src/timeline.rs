@@ -105,19 +105,34 @@ pub fn entity_label(e: &EntityKey) -> String {
     }
 }
 
-/// The GPU names of the latest inventory snapshot by PCI ids (`gpu.N.device` -> `gpu.N.name`, upper case ids);
-/// empty without a snapshot.
+/// The GPU names of the latest inventory snapshot by PCI ids (`gpu.N.device` -> `gpu.N.name`, upper case ids), and
+/// of the GPUs it no longer lists by their last-known names (LE-11, BC-375; a failed read of those adds none); empty
+/// without a snapshot.
 fn gpu_names(view: &StoreView) -> BTreeMap<String, String> {
     let Ok(Some(snapshot)) = view.latest_inventory() else {
         return BTreeMap::new();
     };
-    (0..perfy_analyze::score::MAX_INSTANCES)
+    let mut names: BTreeMap<String, String> = (0..perfy_analyze::score::MAX_INSTANCES)
         .filter_map(|i| {
             let device = snapshot.get(&format!("gpu.{i}.device"))?;
             let name = snapshot.get(&format!("gpu.{i}.name"))?;
             Some((device.to_ascii_uppercase(), name.to_owned()))
         })
-        .collect()
+        .collect();
+    let now = std::time::Instant::now();
+    let deadline = now
+        .checked_add(crate::ipc::last_names::READ_MAX)
+        .unwrap_or(now);
+    for last in view
+        .last_names(&snapshot, deadline)
+        .map(|read| read.names)
+        .unwrap_or_default()
+    {
+        if last.family == perfy_store::last_names::Family::Gpu {
+            names.entry(last.id).or_insert(last.name);
+        }
+    }
+    names
 }
 
 /// [`entity_label`], with a GPU named from `gpu_names` when the inventory names its PCI ids.

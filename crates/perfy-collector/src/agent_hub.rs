@@ -21,8 +21,9 @@
 use perfy_model::identity::EntityKey;
 use perfy_model::status::SourceStatus;
 use perfy_wire::agent::{
-    AgentMessage, AgentMetric, Configure, CoolerSample, CoolerValue, ForegroundProcess, GameListed,
-    GameListing, GameMode, GpuDecl, Samples, Unsupported, Volume,
+    AgentMessage, AgentMetric, Configure, ConnectedDisplay, CoolerSample, CoolerValue,
+    ForegroundProcess, GameListed, GameListing, GameMode, GpuDecl, Samples, Unsupported, Volume,
+    WslConfig,
 };
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -82,6 +83,10 @@ struct Agent {
     /// Whether Windows lists the current foreground image as a game (X3D-PLACEMENT).
     game_listed: Option<GameListed>,
     bitlocker: Option<Vec<Volume>>,
+    /// The user's `.wslconfig` state (item 222).
+    wsl: Option<WslConfig>,
+    /// The displays connected now (item 223).
+    displays: Option<Vec<ConnectedDisplay>>,
     /// The latest finite cooler values (M9.9) and the agent QPC of their read.
     cooler: Option<(u64, Vec<CoolerValue>)>,
     cooler_status: Option<SourceStatus>,
@@ -115,6 +120,11 @@ pub struct SessionValues {
 pub struct AgentFacts {
     pub game_mode: Option<GameMode>,
     pub bitlocker: Option<Vec<Volume>>,
+    /// The user's `.wslconfig` state (item 222): `wsl.config` in place of the service's `no user profile`.
+    pub wsl: Option<WslConfig>,
+    /// The displays connected now (item 223): the `display.*` family lists them instead of every monitor the
+    /// system knows.
+    pub displays: Option<Vec<ConnectedDisplay>>,
 }
 
 impl AgentFacts {
@@ -127,6 +137,12 @@ impl AgentFacts {
         }
         if self.bitlocker.is_some() {
             families.push(BITLOCKER);
+        }
+        if self.wsl.is_some() {
+            families.push(WSL);
+        }
+        if self.displays.as_deref().is_some_and(has_real_display) {
+            families.push(DISPLAY);
         }
         families
     }
@@ -195,6 +211,32 @@ pub fn merge_facts(
 /// The agent's fact families: the inventory key family and whether a key belongs to it.
 const GAME_MODE: &str = "game_mode";
 const BITLOCKER: &str = "bitlocker";
+/// Item 222: the `wsl.config` key, which the service writes as `no user profile` (it runs without one).
+const WSL: &str = "wsl";
+/// Item 223: the `display.*` family, which the agent's report of the connected displays narrows.
+const DISPLAY: &str = "display";
+
+/// Whether a display report lists a display that is not virtual (an empty report, or one of virtual monitors only,
+/// is taken while every monitor is off and says nothing of the PC's displays).
+fn has_real_display(displays: &[ConnectedDisplay]) -> bool {
+    displays
+        .iter()
+        .any(|d| d.connection != perfy_wire::agent::DisplayConnection::Virtual)
+}
+
+/// The inventory's view of an agent's display report.
+fn connected_monitors(
+    displays: &[ConnectedDisplay],
+) -> Vec<perfy_collect::inventory::ConnectedMonitor> {
+    displays
+        .iter()
+        .map(|d| perfy_collect::inventory::ConnectedMonitor {
+            instance_id: d.monitor.as_ref().map(|m| m.as_str().to_owned()),
+            connection: d.connection.inventory_value(),
+            is_virtual: d.connection == perfy_wire::agent::DisplayConnection::Virtual,
+        })
+        .collect()
+}
 
 fn in_family(key: &str, family: &str) -> bool {
     key == family || key.strip_prefix(family).is_some_and(|k| k.starts_with('.'))
@@ -209,6 +251,8 @@ fn in_family(key: &str, family: &str) -> bool {
 pub struct FactsCarry {
     game_mode: Option<Vec<perfy_model::inventory::Item>>,
     bitlocker: Option<Vec<perfy_model::inventory::Item>>,
+    wsl: Option<Vec<perfy_model::inventory::Item>>,
+    display: Option<Vec<perfy_model::inventory::Item>>,
 }
 
 impl FactsCarry {
@@ -224,9 +268,24 @@ impl FactsCarry {
             let placeholder = snapshot.get(&format!("not_available.{f}")).is_some();
             (!items.is_empty() && !placeholder).then_some(items)
         };
+        // The service's own `wsl.config` (`no user profile`) is not the agent's: it is never carried.
+        let wsl = family(WSL).filter(|items| {
+            items
+                .iter()
+                .all(|i| i.value != perfy_collect::inventory::NO_USER_PROFILE)
+        });
+        // The service's own `display.*` (every monitor it knows) is not the agent's: only a family with the
+        // connections the agent reported is carried.
+        let display = family(DISPLAY).filter(|items| {
+            items
+                .iter()
+                .any(|i| i.key.starts_with("display.") && i.key.ends_with(".connection"))
+        });
         FactsCarry {
             game_mode: family(GAME_MODE),
             bitlocker: family(BITLOCKER),
+            wsl,
+            display,
         }
     }
 
@@ -237,11 +296,19 @@ impl FactsCarry {
         snapshot: perfy_model::inventory::Snapshot,
         facts: Option<AgentFacts>,
     ) -> perfy_model::inventory::Snapshot {
+        self.merge_with(snapshot, facts, perfy_collect::inventory::known_monitors)
+    }
+
+    /// [`FactsCarry::merge`] with the monitors the system knows given by `known` (the last inventory read's; no
+    /// device read here, as the Advice request path merges too); `None` keeps the service's own display list.
+    pub fn merge_with(
+        &mut self,
+        snapshot: perfy_model::inventory::Snapshot,
+        facts: Option<AgentFacts>,
+        known: impl FnOnce() -> Option<Vec<perfy_win::display::Monitor>>,
+    ) -> perfy_model::inventory::Snapshot {
         use perfy_model::inventory::{Item, Snapshot};
-        let facts = facts.unwrap_or(AgentFacts {
-            game_mode: None,
-            bitlocker: None,
-        });
+        let facts = facts.unwrap_or_default();
         if let Some(mode) = facts.game_mode {
             let value = match mode {
                 GameMode::On => "on",
@@ -261,8 +328,32 @@ impl FactsCarry {
                     .collect(),
             );
         }
+        if let Some(config) = facts.wsl {
+            self.wsl = Some(
+                Item::new(&format!("{WSL}.config"), &config.inventory_value())
+                    .ok()
+                    .into_iter()
+                    .collect(),
+            );
+        }
+        // Item 223: the connected displays, matched to the monitors the system knows (whose EDID the service reads);
+        // when those cannot be read, the service's own family stays.
+        if let Some(displays) = facts.displays.filter(|d| has_real_display(d))
+            && let Some(monitors) = known()
+            && let Some(items) = perfy_collect::inventory::connected_display_items(
+                &connected_monitors(&displays),
+                &monitors,
+            )
+        {
+            self.display = Some(items);
+        }
         let mut items: Vec<Item> = snapshot.items().to_vec();
-        for (family, known) in [(GAME_MODE, &self.game_mode), (BITLOCKER, &self.bitlocker)] {
+        for (family, known) in [
+            (GAME_MODE, &self.game_mode),
+            (BITLOCKER, &self.bitlocker),
+            (WSL, &self.wsl),
+            (DISPLAY, &self.display),
+        ] {
             if let Some(known) = known {
                 let placeholder = format!("not_available.{family}");
                 items.retain(|i| i.key != placeholder && !in_family(&i.key, family));
@@ -286,6 +377,9 @@ pub struct AgentHub {
     /// The last D3DKMT enumeration and its QPC time ([`KNOWN_GPUS_MAX_AGE`]).
     known_cache: Mutex<Option<(u64, Vec<EntityKey>)>>,
     qpc: QpcClock,
+    /// Recording is stopped from Settings (#88, DEC-184): agent connections are told `Shutdown{RecordingStopped}`
+    /// ([`crate::ipc`]), so the agent exits and loads no vendor library.
+    recording_stopped: std::sync::atomic::AtomicBool,
 }
 
 /// How long a D3DKMT enumeration answers `Gpus` declarations (SG3A-F03): a declaration costs one enumeration per
@@ -297,7 +391,7 @@ struct Inner {
     agents: Vec<Agent>,
     configure: Configure,
     /// The cross-check verdicts of the last judged tick (SG3a-03, SG3AR-F01): every agent source of a GPU (`adlx`,
-    /// `adl`) writes its values invalid when the GPU is excluded or has no recent verdict
+    /// `adl`, `nvml`) writes its values invalid when the GPU is excluded or has no recent verdict
     /// ([`AgentHub::set_gpu_verdicts`]).
     verdicts: Option<GpuVerdicts>,
 }
@@ -368,7 +462,21 @@ impl AgentHub {
             known_gpus,
             known_cache: Mutex::new(None),
             qpc,
+            recording_stopped: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Whether recording is stopped from Settings (#88): agents are sent away with `Shutdown{RecordingStopped}`.
+    pub fn recording_stopped(&self) -> bool {
+        self.recording_stopped
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Sets whether recording is stopped ([`AgentHub::recording_stopped`]); a connected agent's session sends it
+    /// away within its next poll (50 ms).
+    pub fn set_recording_stopped(&self, stopped: bool) {
+        self.recording_stopped
+            .store(stopped, std::sync::atomic::Ordering::Release);
     }
 
     /// Registers a connected agent; refused while another agent of its session is registered.
@@ -397,6 +505,8 @@ impl AgentHub {
             foreground: None,
             game_listed: None,
             bitlocker: None,
+            wsl: None,
+            displays: None,
             cooler: None,
             cooler_status: None,
             counters: Counters::default(),
@@ -524,6 +634,16 @@ impl AgentHub {
                 agent.bitlocker = Some(volumes);
                 return Ok(changed);
             }
+            AgentMessage::WslConfig(config) => {
+                let changed = agent.wsl != Some(config);
+                agent.wsl = Some(config);
+                return Ok(changed);
+            }
+            AgentMessage::Displays(displays) => {
+                let changed = agent.displays.as_ref() != Some(&displays);
+                agent.displays = Some(displays);
+                return Ok(changed);
+            }
             AgentMessage::GpuStatus(status) => agent.gpu_status = Some(status),
             AgentMessage::Cooler(sample) => {
                 let ahead = MAX_QPC_AHEAD.as_secs().saturating_mul(frequency);
@@ -633,6 +753,8 @@ impl AgentHub {
         self.with_active(|a| AgentFacts {
             game_mode: a.game_mode,
             bitlocker: a.bitlocker.clone(),
+            wsl: a.wsl,
+            displays: a.displays.clone(),
         })
     }
 
@@ -770,6 +892,36 @@ fn samples_in(
         );
     }
     Ok(())
+}
+
+/// The providers of everything the console session's agent reads, in their order: the session values (`agent`), the
+/// AIO cooler (`kraken`), and the GPU values of ADLX (`adlx`, judged against D3DKMT), ADL (`adl`) and NVML (`nvml`).
+/// The one list both hosts register (BC-2926): the service had its own list without `nvml`, so an installed Perfy
+/// never wrote an NVIDIA GPU's values (the T4 session of 2026-11-09), while the console host the tests use did.
+pub fn providers(
+    hub: &std::sync::Arc<AgentHub>,
+) -> Vec<Box<dyn perfy_collect::provider::Provider>> {
+    use crate::{agent_cooler, agent_gpu, agent_source};
+    use std::sync::Arc;
+    vec![
+        Box::new(agent_source::SessionProvider::new(Arc::clone(hub))),
+        Box::new(agent_cooler::CoolerProvider::new(Arc::clone(hub))),
+        Box::new(agent_gpu::GpuProvider::new(
+            Arc::clone(hub),
+            agent_gpu::SOURCE,
+            Some(agent_gpu::d3dkmt_reference()),
+        )),
+        Box::new(agent_gpu::GpuProvider::new(
+            Arc::clone(hub),
+            agent_gpu::SOURCE_ADL,
+            None,
+        )),
+        Box::new(agent_gpu::GpuProvider::new(
+            Arc::clone(hub),
+            agent_gpu::SOURCE_NVML,
+            None,
+        )),
+    ]
 }
 
 #[cfg(test)]

@@ -15,7 +15,9 @@ use crate::bytes::{AlignedBuf, i32_at, u16_at, u32_at, u64_at, utf16_at, utf16z_
 use crate::device::{self, ControlCode};
 use crate::error::{Error, Result};
 use std::os::windows::io::OwnedHandle;
-use windows_sys::Win32::System::Power::{EMI_VERSION_V1, EMI_VERSION_V2, GUID_DEVICE_ENERGY_METER};
+use windows_sys::Win32::System::Power::{
+    EMI_METADATA_SIZE, EMI_VERSION, EMI_VERSION_V1, EMI_VERSION_V2, GUID_DEVICE_ENERGY_METER,
+};
 
 /// Largest metadata accepted.
 const MAX_METADATA: usize = 64 << 10;
@@ -26,6 +28,12 @@ const V2_CHANNELS_AT: usize = 68;
 const V2_NAME_AT: usize = 6;
 /// Offset of `MeteredHardwareName` in `EMI_METADATA_V1`.
 const V1_NAME_AT: usize = 72;
+/// `EMI_VERSION` size (one USHORT).
+const VERSION_SIZE: usize = 2;
+/// `EMI_METADATA_SIZE` size (one ULONG).
+const METADATA_SIZE_SIZE: usize = 4;
+const _: () = assert!(size_of::<EMI_VERSION>() == VERSION_SIZE);
+const _: () = assert!(size_of::<EMI_METADATA_SIZE>() == METADATA_SIZE_SIZE);
 /// `EMI_CHANNEL_MEASUREMENT_DATA` size.
 pub const MEASUREMENT_SIZE: usize = 16;
 
@@ -148,12 +156,26 @@ impl Meter {
     pub fn open(path: &[u16]) -> Result<Self> {
         let handle = device::open(path, device::Access::Read)?;
         let mut buf = AlignedBuf::zeroed(8);
-        device::ioctl(&handle, ControlCode::EmiGetVersion, &[], &mut buf)?;
+        // BC-2939 (item 225): each reply asked with its own size (`EMI_VERSION` 2 bytes, `EMI_METADATA_SIZE` 4,
+        // the metadata its stated size, the measurements 16 bytes per channel), never the buffer's whole words.
+        device::ioctl(
+            &handle,
+            ControlCode::EmiGetVersion,
+            &[],
+            &mut buf,
+            VERSION_SIZE,
+        )?;
         let version = u16_at(buf.bytes(), 0).ok_or(Error::Malformed {
             api: "IOCTL_EMI_GET_VERSION",
             what: "short reply",
         })?;
-        device::ioctl(&handle, ControlCode::EmiGetMetadataSize, &[], &mut buf)?;
+        device::ioctl(
+            &handle,
+            ControlCode::EmiGetMetadataSize,
+            &[],
+            &mut buf,
+            METADATA_SIZE_SIZE,
+        )?;
         let size = u32_at(buf.bytes(), 0).ok_or(Error::Malformed {
             api: "IOCTL_EMI_GET_METADATA_SIZE",
             what: "short reply",
@@ -165,7 +187,7 @@ impl Meter {
             });
         }
         let mut meta = AlignedBuf::zeroed(size.max(8));
-        device::ioctl(&handle, ControlCode::EmiGetMetadata, &[], &mut meta)?;
+        device::ioctl(&handle, ControlCode::EmiGetMetadata, &[], &mut meta, size)?;
         let metadata = match u32::from(version) {
             EMI_VERSION_V2 => parse_metadata_v2(meta.bytes())?,
             EMI_VERSION_V1 => parse_metadata_v1(meta.bytes())?,
@@ -186,8 +208,15 @@ impl Meter {
     /// One reading per channel, in metadata order.
     pub fn measure(&self) -> Result<Vec<Measurement>> {
         let n = self.metadata.channels.len();
-        let mut buf = AlignedBuf::zeroed(n.saturating_mul(MEASUREMENT_SIZE).max(MEASUREMENT_SIZE));
-        device::ioctl(&self.handle, ControlCode::EmiGetMeasurement, &[], &mut buf)?;
+        let len = n.saturating_mul(MEASUREMENT_SIZE).max(MEASUREMENT_SIZE);
+        let mut buf = AlignedBuf::zeroed(len);
+        device::ioctl(
+            &self.handle,
+            ControlCode::EmiGetMeasurement,
+            &[],
+            &mut buf,
+            len,
+        )?;
         parse_measurements(buf.bytes(), n)
     }
 }

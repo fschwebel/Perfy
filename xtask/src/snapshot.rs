@@ -10,6 +10,8 @@
 //! `GIT_COMMITTER_*` variables of that child process only, moves the branch with `git update-ref <ref> <new> <old>`
 //! (refused if the branch moved meanwhile) and prints the push command. It never pushes and never contacts the
 //! network: the user pushes. `--dry-run` says what it would do and changes nothing.
+//!
+//! `snapshot --replay` publishes main's commits one by one instead (`crate::replay`, publishing.md section 5).
 
 use crate::index::IndexFile;
 use crate::leak::Identifier;
@@ -139,10 +141,19 @@ impl Identity {
     }
 
     /// `text` with every value of the identity replaced by `<identity>`.
-    fn redact(&self, text: &str) -> String {
+    pub fn redact(&self, text: &str) -> String {
         self.values()
             .iter()
             .fold(text.to_owned(), |t, v| t.replace(v, "<identity>"))
+    }
+
+    /// Sets the identity as the author and committer of the `git` child process `cmd` (its `GIT_AUTHOR_*` and
+    /// `GIT_COMMITTER_*` variables), not of this process.
+    pub fn set_env(&self, cmd: &mut std::process::Command) {
+        cmd.env("GIT_AUTHOR_NAME", &self.author_name)
+            .env("GIT_AUTHOR_EMAIL", &self.author_email)
+            .env("GIT_COMMITTER_NAME", &self.committer_name)
+            .env("GIT_COMMITTER_EMAIL", &self.committer_email);
     }
 }
 
@@ -221,7 +232,7 @@ pub enum Outcome {
 }
 
 /// Standard output of a successful `git <args>`, as text without the final newline.
-fn git_text(repo: &Path, args: &[&str]) -> Result<String, String> {
+pub fn git_text(repo: &Path, args: &[&str]) -> Result<String, String> {
     let out = crate::gitcmd::git(repo)
         .args(args)
         .output()
@@ -237,7 +248,7 @@ fn git_text(repo: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// The object id `spec` names, `None` if it names none (`git rev-parse --verify --quiet`).
-fn resolve(repo: &Path, spec: &str) -> Result<Option<String>, String> {
+pub fn resolve(repo: &Path, spec: &str) -> Result<Option<String>, String> {
     let out = crate::gitcmd::git(repo)
         .args(["rev-parse", "--verify", "--quiet", spec])
         .output()
@@ -247,13 +258,40 @@ fn resolve(repo: &Path, spec: &str) -> Result<Option<String>, String> {
 }
 
 /// Whether `id` is a full SHA-1 or SHA-256 object id in lower-case hexadecimal.
-fn is_object_id(id: &str) -> bool {
+pub fn is_object_id(id: &str) -> bool {
     matches!(id.len(), 40 | 64) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The first 12 digits of an object id, for messages.
-fn short(id: &str) -> &str {
+pub fn short(id: &str) -> &str {
     id.get(..12).unwrap_or(id)
+}
+
+/// Refuses unless the working tree of `repo` is clean: no change and no untracked file, so that the `xtask` that
+/// runs (built from the working tree) applies the rules of `HEAD`.
+pub fn require_clean(repo: &Path) -> Result<(), String> {
+    let status = git_text(repo, &["status", "--porcelain=v1", "--untracked-files=all"])?;
+    if status.is_empty() {
+        Ok(())
+    } else {
+        Err(
+            "the working tree is not clean (git status lists changes or untracked files); commit or remove them first"
+                .to_owned(),
+        )
+    }
+}
+
+/// The author and committer of the snapshot commit `commit`, which must be GitHub noreply addresses
+/// ([`parse_identity`]).
+pub fn read_identity(repo: &Path, commit: &str) -> Result<Identity, String> {
+    let out = crate::gitcmd::git(repo)
+        .args(["log", "-1", "--no-show-signature", IDENTITY_FORMAT, commit])
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !out.status.success() {
+        return Err("git log cannot read the previous snapshot's identity".to_owned());
+    }
+    parse_identity(&out.stdout)
 }
 
 /// Prepares and, unless `o.dry_run`, makes the snapshot of `repo`: the tree of `o.commit` on top of [`BRANCH`],
@@ -264,13 +302,7 @@ pub fn run_in(
     utc_date: &str,
     check: impl Fn(&[IndexFile]) -> Vec<String>,
 ) -> Result<Outcome, String> {
-    let status = git_text(repo, &["status", "--porcelain=v1", "--untracked-files=all"])?;
-    if !status.is_empty() {
-        return Err(
-            "the working tree is not clean (git status lists changes or untracked files); commit or remove them first"
-                .to_owned(),
-        );
-    }
+    require_clean(repo)?;
     let commit = resolve(repo, &format!("{}^{{commit}}", o.commit))?
         .ok_or_else(|| format!("{:?} is not a commit", o.commit))?;
     let tree = resolve(repo, &format!("{commit}^{{tree}}"))?
@@ -308,20 +340,7 @@ pub fn run_in(
             newest_release(&String::from_utf8_lossy(&changelog.content))?
         }
     };
-    let out = crate::gitcmd::git(repo)
-        .args([
-            "log",
-            "-1",
-            "--no-show-signature",
-            IDENTITY_FORMAT,
-            &previous,
-        ])
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    if !out.status.success() {
-        return Err("git log cannot read the previous snapshot's identity".to_owned());
-    }
-    let identity = parse_identity(&out.stdout)?;
+    let identity = read_identity(repo, &previous)?;
     let plan = Plan {
         subject: subject(&version, utc_date),
         paragraph: paragraph(&version),
@@ -333,21 +352,19 @@ pub fn run_in(
     if o.dry_run {
         return Ok(Outcome::DryRun(plan));
     }
-    let made = crate::gitcmd::git(repo)
-        .args([
-            "commit-tree",
-            &plan.tree,
-            "-p",
-            &plan.previous,
-            "-m",
-            &plan.subject,
-            "-m",
-            &plan.paragraph,
-        ])
-        .env("GIT_AUTHOR_NAME", &identity.author_name)
-        .env("GIT_AUTHOR_EMAIL", &identity.author_email)
-        .env("GIT_COMMITTER_NAME", &identity.committer_name)
-        .env("GIT_COMMITTER_EMAIL", &identity.committer_email)
+    let mut commit_tree = crate::gitcmd::git(repo);
+    commit_tree.args([
+        "commit-tree",
+        &plan.tree,
+        "-p",
+        &plan.previous,
+        "-m",
+        &plan.subject,
+        "-m",
+        &plan.paragraph,
+    ]);
+    identity.set_env(&mut commit_tree);
+    let made = commit_tree
         .output()
         .map_err(|e| format!("cannot run git: {e}"))?;
     if !made.status.success() {
@@ -384,7 +401,7 @@ pub fn run_in(
 
 /// The checks of a publication over the files of the published tree: the leak check with the identifiers `ids`
 /// and the licence scan.
-fn tree_problems(files: &[IndexFile], ids: &[Identifier]) -> Vec<String> {
+pub fn tree_problems(files: &[IndexFile], ids: &[Identifier]) -> Vec<String> {
     let mut out = crate::leak::files_problems(files, ids);
     out.extend(crate::licence::problems_in(files));
     out
@@ -418,8 +435,8 @@ fn report(outcome: &Outcome) -> Vec<String> {
 }
 
 /// The command on `repo` with `args`, dated `utc_date`: the lines it prints, or why it refused. The published tree
-/// is checked by [`tree_problems`] with the identifiers `ids` returns (this machine's in [`run`]), read only once
-/// the refusals that need no identifier have passed.
+/// is checked by [`tree_problems`] with the identifiers `ids` returns (this machine's and the private terms in
+/// [`run`]), read only once the refusals that need no identifier have passed.
 fn command(
     repo: &Path,
     args: &[String],
@@ -444,12 +461,15 @@ fn today() -> Result<String, String> {
 }
 
 pub fn run(args: &[String]) -> bool {
+    if crate::replay::requested(args) {
+        return crate::replay::run(args);
+    }
     let result = today().and_then(|date| {
         command(
             &crate::repo_root(),
             args,
             &date,
-            crate::leak::read_identifiers,
+            crate::leak::read_identifiers_and_terms,
         )
     });
     match result {

@@ -3,9 +3,9 @@
 One hour of real play recorded by the installed collector, used as calibration evidence for the frame-limiter rule
 (DEC-150). The user confirmed afterwards that the game was capped at 60 fps on a 60 Hz display.
 
-Status: evidence; the fix is next step 58.
+Status: evidence for DEC-150 (fixed).
 
-## What Perfy recorded (2026-10-14 21:35Z to 22:19Z)
+## What Perfy recorded (2026-10-14, 44 min)
 
 - GAME seconds: 2 597 (about 43 min); frame timing captured for 2 628 s, one process.
 - Frame rate: median 59.97 fps, p10 55.7, p90 60.1; frame time p50 16.7 ms (p10 16.6, p90 17.6 ms).

@@ -58,8 +58,8 @@ fn a_model_in_vram_generating_is_bound_by_vram_bandwidth_without_a_warning() {
     assert!(!limiter(l).is_warning());
 }
 
-/// #83: the same generation with the load on no PDH engine (Vulkan compute; captured window
-/// 2026-10-16T09:52Z, overall utilisation .97): the second is active, the workload is AI and the GPU is
+/// #83: the same generation with the load on no PDH engine (Vulkan compute; captured window,
+/// overall utilisation .97): the second is active, the workload is AI and the GPU is
 /// on. With `g` from the engines alone it was IDLE (111 of 119 s of the capture).
 #[test]
 fn a_gpu_only_llm_invisible_to_the_engine_counters_is_not_idle() {

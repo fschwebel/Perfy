@@ -1,8 +1,10 @@
 //! Sources switched off (DEC-166, docs/design/ui.md §3.8, BC-2750): the words the window uses for a source in the
 //! Off standing ([`crate::ui::tone::Standing::Off`]), once per surface. A safety stop (the broker switched PawnIO
 //! or the Ryzen Master SDK off after a side effect) names what is lost, why, and the one command that turns it back
-//! on (an administrator deletes the broker's mark; the broker reads it again every 60 s); a source turned off in the
-//! configuration says so. The broker's detail is shown verbatim, sanitized; the window never parses it.
+//! on (an administrator deletes the broker's mark; the broker reads it again every 60 s); a stop whose mark the
+//! broker could not write (`StopNotRecorded`, DEC-173) has no command and says that the broker tries again and what
+//! ends it; a source turned off in the configuration says so. The broker's detail is shown verbatim, sanitized; the
+//! window never parses it.
 //!
 //! Every function answers for any source id, status and model (AGENTS.md §15): an unknown source is named by its
 //! id and has no command.
@@ -64,6 +66,19 @@ pub const COPIED: &str = "Copied the command to the clipboard.";
 /// Now's button that opens Sensors & coverage at the source's row.
 pub const HOW_TO: &str = "How to turn it back on";
 
+/// Now's button that opens the row of a stop the broker could not record (DEC-173, review of #120 I-1): there is
+/// nothing to turn back on yet, so the label promises no remedy.
+pub const DETAILS: &str = "Details";
+
+/// The label of Now's button that opens the source's row: [`DETAILS`] for a stop not recorded, else [`HOW_TO`].
+pub fn open_label(status: &SourceStatus) -> &'static str {
+    if tone::stop_not_recorded(status) {
+        DETAILS
+    } else {
+        HOW_TO
+    }
+}
+
 /// Now's button that hides the notice for this source and reason.
 pub const DISMISS: &str = "Dismiss";
 
@@ -114,6 +129,34 @@ pub fn stop_explanation(id: &str) -> String {
         "Perfy switched {short} off: while its helper started, Windows reported a change it could not rule out as \
          caused by {short}. Nothing is wrong with the hardware. To use it again, an administrator removes the mark; \
          Perfy resumes within a minute."
+    )
+}
+
+/// The explanation of a safety stop the broker could not record (DEC-173, `StopNotRecorded`), instead of
+/// [`stop_explanation`] and the command: its mark is not written, so there is nothing to delete; the broker writes
+/// it again at every recheck (60 s), and once it holds the status is the recorded stop and the command shows.
+pub fn not_recorded_explanation(id: &str) -> String {
+    let short = short(id);
+    let then = if command(id).is_some() {
+        ", and the command that turns it back on appears here once it is recorded"
+    } else {
+        ""
+    };
+    format!(
+        "Perfy switched {short} off: while its helper started, Windows reported a change it could not rule out as \
+         caused by {short}. Nothing is wrong with the hardware. The stop could not be recorded yet, so there is no \
+         command to run: Perfy tries to record it again about every minute{then}."
+    )
+}
+
+/// What ends a stop the broker could not record (DEC-173, ADM-SR-01): the broker holds it in memory and writes the
+/// mark once more when it stops; if that write fails too, the stop ends with the broker process and the next one
+/// starts the helper again.
+pub fn not_recorded_end(id: &str) -> String {
+    format!(
+        "If Perfy still cannot record the stop when the Perfy broker service stops (for example when Windows \
+         restarts), the stop ends and Perfy tries {} again when the service starts.",
+        short(id)
     )
 }
 
@@ -172,17 +215,23 @@ pub fn lost(model: &Model, id: &str) -> String {
 }
 
 /// Now's notice of a safety stop: "Board sensors are off: Perfy switched PawnIO off after a safety check. CCD, DIMM
-/// and board temperatures, voltages and fans are not read."
-pub fn notice_text(model: &Model, id: &str) -> String {
+/// and board temperatures, voltages and fans are not read."; for a stop the broker could not record (DEC-173) the
+/// first sentence ends "... after a safety check and could not record the stop yet."
+pub fn notice_text(model: &Model, id: &str, status: &SourceStatus) -> String {
     let short = short(id);
     let lost = lost(model, id);
+    let unrecorded = if tone::stop_not_recorded(status) {
+        " and could not record the stop yet"
+    } else {
+        ""
+    };
     match known(id) {
         Some(k) => format!(
-            "{} are off: Perfy switched {short} off after a safety check. {lost} are not read.",
+            "{} are off: Perfy switched {short} off after a safety check{unrecorded}. {lost} are not read.",
             k.title
         ),
         None => format!(
-            "{} is off: Perfy switched it off after a safety check. {lost} are not read.",
+            "{} is off: Perfy switched it off after a safety check{unrecorded}. {lost} are not read.",
             source_names::display_name(id)
         ),
     }
@@ -312,7 +361,8 @@ pub fn now_notices(ui: &mut egui::Ui, app: &mut App) {
         if app.view.support_dismissed.contains(&key) {
             continue;
         }
-        let text = notice_text(&app.model, id);
+        let text = notice_text(&app.model, id, st);
+        let open_label = open_label(st);
         ui.add_space(4.0);
         // The text wraps beside the dot, and the buttons stand under it (BC-305), as the Hardware support line.
         ui.horizontal_top(|ui| {
@@ -321,7 +371,7 @@ pub fn now_notices(ui: &mut egui::Ui, app: &mut App) {
                 widgets::named_value(ui, &notice_name(id), &text, false);
                 ui.horizontal(|ui| {
                     if ui
-                        .button(HOW_TO)
+                        .button(open_label)
                         .on_hover_text("Opens Sensors & coverage at this source")
                         .clicked()
                     {
@@ -408,6 +458,32 @@ mod tests {
         assert!(stop_explanation("future").starts_with("Perfy switched future off: "));
     }
 
+    /// DEC-173 (OFF-EDGE, #120): a stop the broker could not record says so, that Perfy tries again about every
+    /// minute (the broker's recheck, 60 s) and what ends it (ADM-SR-01), and promises the command only for a source
+    /// with a known mark.
+    #[test]
+    fn a_stop_not_recorded_says_why_there_is_no_command_and_what_ends_it() {
+        assert_eq!(
+            not_recorded_explanation("pawnio"),
+            "Perfy switched PawnIO off: while its helper started, Windows reported a change it could not rule out \
+             as caused by PawnIO. Nothing is wrong with the hardware. The stop could not be recorded yet, so there \
+             is no command to run: Perfy tries to record it again about every minute, and the command that turns \
+             it back on appears here once it is recorded."
+        );
+        assert_eq!(
+            not_recorded_end("rmsdk"),
+            "If Perfy still cannot record the stop when the Perfy broker service stops (for example when Windows \
+             restarts), the stop ends and Perfy tries the Ryzen Master SDK again when the service starts."
+        );
+        assert!(
+            !not_recorded_explanation("future").contains("command that turns"),
+            "{}",
+            not_recorded_explanation("future")
+        );
+        let supervisor = include_str!("../../../perfy-broker/src/broker/supervisor.rs");
+        assert!(supervisor.contains("recheck: Duration::from_secs(60)"));
+    }
+
     #[test]
     fn the_lines_of_any_source_are_sentences() {
         let stop = SourceStatus::Unavailable {
@@ -417,17 +493,26 @@ mod tests {
         let config = SourceStatus::Disabled {
             reason: ReasonCode::DisabledByConfig,
         };
+        let unrecorded = SourceStatus::Unavailable {
+            reason: ReasonCode::StopNotRecorded,
+            detail: String::new(),
+        };
         let model = Model::default();
         for id in ["pawnio", "rmsdk", "adlx", "future", "", "\u{202e}x"] {
             for text in [
                 stop_explanation(id),
-                notice_text(&model, id),
+                not_recorded_explanation(id),
+                not_recorded_end(id),
+                notice_text(&model, id, &stop),
+                notice_text(&model, id, &unrecorded),
                 back_text(id),
                 history_text(id, &stop),
+                history_text(id, &unrecorded),
                 history_text(id, &config),
             ] {
                 assert!(text.ends_with('.'), "{text}");
                 assert!(!text.contains("UnexpectedSideEffect"), "{text}");
+                assert!(!text.contains("StopNotRecorded"), "{text}");
             }
         }
         assert_eq!(

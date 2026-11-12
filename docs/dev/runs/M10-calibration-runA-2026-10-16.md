@@ -150,7 +150,7 @@ for the orchestrator to number (this report does not edit PROGRESS.md).
 
 ### M10A-F03 The GPU power tag never fires (Major)
 
-- Status: open, next step #79 (with #80); review note docs/design/review-notes/gpu-power-tag-2026-10-16.md (GP-01 to GP-07)
+- Status: open, next step #79 (with #80); review note gpu-power-tag (GP-01 to GP-07, closed by #79 and #80; retired 2026-11-09, see docs/design/review-notes/RETIRED.md)
 - Evidence: S3a board power median 303 W (the card's 304 W limit) and S3b median 258 W; no GPU power tag in S3a or
   S3b. The live mapper passes a cap of 0 W.
 - Effect on calibration: GPU power-limit tags cannot be calibrated; none of the 13 thresholds covers it.

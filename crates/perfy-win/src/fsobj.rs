@@ -3,8 +3,9 @@
 //!
 //! [`open_dir`] and [`open_file`] open with `FILE_FLAG_OPEN_REPARSE_POINT` (and `FILE_FLAG_BACKUP_SEMANTICS`
 //! for folders), without sharing delete, so the object cannot be renamed or removed while held; they refuse a
-//! reparse point (junction, symbolic link, mount point), a final path other than the requested one (a reparse
-//! point on the way) and, for files, a second link. [`Object::descriptor`] reads the owner, the DACL and the
+//! reparse point (junction, symbolic link, mount point), a final path that does not name the requested one (a
+//! reparse point or drive mapping on the way; an 8.3 short name or another case of the same path passes,
+//! BC-2918) and, for files, a second link. [`Object::descriptor`] reads the owner, the DACL and the
 //! control word through the same handle, so what is checked is what is used.
 //!
 //! [`create_dir`] and [`create_file`] create an object with its descriptor at creation (no inheritance window);
@@ -31,7 +32,9 @@ use crate::bytes::wide_z;
 use crate::error::Error;
 use crate::sddl::SecurityDescriptor;
 use crate::secdesc::{self, AclProblem, Descriptor};
-use crate::vendor::{Refusal, ancestors, file_info, final_path, io_error, open_folder};
+use crate::vendor::{
+    Refusal, ancestors, file_info, final_names, final_path, io_error, open_folder,
+};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
@@ -92,9 +95,11 @@ impl Object {
     }
 }
 
+/// The handle's final path must name `path` (`vendor::final_names`, BC-2918): an 8.3 short name or another
+/// case of the same path passes, a reparse point or drive mapping on the way does not.
 fn check_final_path(file: &File, path: &str) -> Result<(), Refusal> {
     let actual = final_path(file)?;
-    if actual.eq_ignore_ascii_case(path) {
+    if final_names(&actual, path) {
         Ok(())
     } else {
         Err(Refusal::PathMismatch { actual })
@@ -135,6 +140,10 @@ fn check_plain(file: &File, path: &str) -> Result<(), Refusal> {
     }
     check_final_path(file, path)
 }
+
+/// The `CreateFileW` errors that show a file is at the path: `ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION` and
+/// `ERROR_LOCK_VIOLATION`; any other open error says nothing of whether a file is there (BC-2840).
+pub const OPEN_ERRORS_OF_A_FILE_THERE: [u32; 3] = [5, 32, 33];
 
 /// Opens the file `path` for reading (no writer or deleter while held): `Ok(None)` when it does not exist;
 /// refused when it is a reparse point, a folder, has more than one link, or resolves elsewhere.
@@ -533,6 +542,58 @@ mod tests {
         ));
         assert!(open_file(text(&dir.join("absent.toml"))).unwrap().is_none());
         assert!(matches!(open_file(text(&target)), Err(Refusal::NotAFile)));
+    }
+
+    /// BC-2918: a store folder given through an 8.3 short name (`--data-dir C:\Users\ADMINI~1\...`) is the
+    /// same folder: `open_dir` and `hold_plain_file` accept it. Without short names on the volume, the
+    /// long path is checked and that is reported.
+    #[test]
+    fn a_short_name_on_the_way_is_accepted_or_its_absence_reported() {
+        let dir = TestDir::new("fsobj-short");
+        let long = dir.join("a long store folder");
+        std::fs::create_dir(&long).unwrap();
+        std::fs::write(long.join("perfy.db"), b"x").unwrap();
+        let short = crate::vendor::short_path(text(&long)).unwrap();
+        if short.eq_ignore_ascii_case(text(&long)) {
+            eprintln!(
+                "8.3 short names are unavailable on this volume: only the long path was checked"
+            );
+        } else {
+            assert!(short.contains('~'), "{short}");
+        }
+        assert!(open_dir(&short).is_ok());
+        assert!(
+            hold_plain_file(&format!(r"{short}\perfy.db"), false)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// BC-2918: the short-name expansion resolves no junction: a junction on the way, written with its short
+    /// name, is still refused.
+    #[test]
+    fn a_junction_reached_through_its_short_name_is_still_refused() {
+        let dir = TestDir::new("fsobj-short-junction");
+        let target = dir.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("perfy.db"), b"x").unwrap();
+        std::fs::create_dir(target.join("sub")).unwrap();
+        let link = dir.join("a long junction name");
+        junction(&link, &target);
+        let short = crate::vendor::short_path(text(&link)).unwrap();
+        if short.eq_ignore_ascii_case(text(&link)) {
+            eprintln!(
+                "8.3 short names are unavailable on this volume: the junction's long name is used"
+            );
+        }
+        assert!(matches!(
+            open_dir(&format!(r"{short}\sub")),
+            Err(Refusal::PathMismatch { .. })
+        ));
+        assert!(matches!(
+            hold_plain_file(&format!(r"{short}\perfy.db"), false),
+            Err(Refusal::PathMismatch { .. })
+        ));
     }
 
     #[test]

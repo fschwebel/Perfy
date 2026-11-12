@@ -1,15 +1,17 @@
 # Publishing to GitHub
 
-How a release of Perfy reaches the public GitHub remote: one commit per publication on the local branch
-`github-snapshot`, made by `cargo xtask snapshot` and pushed by the user. The development history stays private;
-the public history gains one commit per publication and is never rewritten.
+How Perfy reaches the public GitHub remote: commits on the local branch `github-snapshot`, made by
+`cargo xtask snapshot` and pushed by the user. Up to the starting point, one aggregated commit per publication; from
+it on, `cargo xtask snapshot --replay` republishes each new main commit as one public commit (section 5). The
+history before the starting point stays private; the public history is never rewritten.
 
-Status: process decided 2026-10-31 (DEC-156); first publication 2026-10-19, made by hand (section 4).
+Status: v2, revised 2026-11-10 (process: DEC-156; replay: the user's decisions of 2026-11-09)
 
 ## 1. Rules
 
 - **One branch, one commit per publication.** `github-snapshot` holds the public history; the remote's `main` is
-  that branch.
+  that branch. From the starting point on, the publication is the replay of section 5 (one public commit per main
+  commit); the aggregated snapshot of sections 2 and 3 stays available.
 - **Parent and tree.** Each new snapshot commit has the previous snapshot commit as its only parent and the tree of
   the main commit being published: normally the release's package commit (the commit `docs/dev/releases.tsv`
   records for the version), after the release's live audit. Nothing of the private history is linked: no merge, no
@@ -24,11 +26,17 @@ Status: process decided 2026-10-31 (DEC-156); first publication 2026-10-19, made
   [conventions.md](conventions.md#1-commits)); the command refuses any other, which an amend of an unpushed
   snapshot (git then sets the committer to the local identity) or a move of the branch would bring.
 - **Checks.** Before the commit, the published tree passes `cargo xtask leakcheck` and `cargo xtask licence`. The
-  command runs both scans itself, on the published tree's files (not on the working tree or the index).
+  command runs both scans itself, on the published tree's files (not on the working tree or the index). Leakcheck
+  looks for this machine's identifiers and for the private terms listed outside the repository in
+  `%LOCALAPPDATA%\Perfy-dev\private-terms.txt` (one term per line, `#` comments; no file means no terms): personal
+  activity such as game titles and executables or personal programs. It names the category found, never the value.
+  Commit messages are published with the commits: `cargo xtask leakcheck --message <file>` applies the same check to
+  a message before its commit; the commit-msg hook `scripts/dev/git-hooks/commit-msg` runs it on every commit.
 - **Third-party notices.** SG6-12 ([gate-checklists.md](../security/gate-checklists.md)) also asks for a complete
   `THIRD-PARTY-NOTICES` with the font licence texts (DEC-59). The file does not exist yet. A source snapshot holds no
-  third-party crate or font (`Cargo.lock` names the crates; [dependencies.md](../security/dependencies.md) section 10
-  lists their licences); a binary distribution (a package given to others) holds both and needs the file first.
+  third-party crate, and its fonts carry their licence texts under `assets/fonts/` (`Cargo.lock` names the crates;
+  [dependencies.md](../security/dependencies.md) sections 10.2 and 11.4 list their licences); a binary
+  distribution (a package given to others) holds both and needs the file first.
 - **Who does what.** One publication per release, after its live audit. The user pushes; agents never push and
   never contact the remote.
 
@@ -73,4 +81,60 @@ that commit has the command; the branches, `github-snapshot` included, are share
 
 | Date | Release | Notes |
 |---|---|---|
-| 2026-10-19 | after 0.1.448 | First publication: the tree of main on that date, as one commit with no parent (made by hand, before DEC-156); published without a licence file, which DEC-155 added on 2026-10-31 |
+| 2026-10-19 | after 0.1.448 | First publication: the tree of main on that date, as one commit with no parent, made by hand |
+| 2026-11-04 | 0.1.818 | First use of `cargo xtask snapshot`; made at the user's request before the release's live audit (section 2, step 1), which follows (PROGRESS #137) |
+
+## 5. Replaying main's commits (`--replay`)
+
+From a starting point on, every new main commit is published on top of the existing snapshot commits, one public
+commit per main commit (the user's decisions of 2026-11-09: a replay tool, day-only dates, the history before the
+starting point never published). Main, its commits and the git configuration stay untouched.
+
+- **Starting point.** One last aggregated snapshot (section 2) of a main commit, then
+  `cargo xtask snapshot --replay --start <that main commit>`. `--start` records the commit in the local ref
+  `refs/perfy/published` (the last main commit published; not under `refs/heads/`, so never pushed) and is
+  accepted once, only when the tree of the `github-snapshot` tip equals the tree of `<rev>`. Without `--start`, the
+  command refuses while the ref is absent.
+- **Each commit.** For each main commit after `refs/perfy/published` on the first-parent chain up to `HEAD`, oldest
+  first: a commit made with `git commit-tree` whose tree is the main commit's tree, whose only parent is the current
+  `github-snapshot` tip and whose message is the main commit's message, byte for byte. A merge is refused, and so is
+  a commit whose parent tree is not the tree of the tip it goes on: the public diff of each commit equals main's.
+- **Identity and dates.** Author and committer are copied from the `github-snapshot` tip, GitHub noreply addresses
+  only (section 1), never printed. Both dates are 12:00:00 +0000 of the UTC day of the main commit's author date: the
+  day is kept, the time of day is not.
+- **Checks, before anything is written.** For each commit, the leak check of its message and of the files it adds
+  or changes (`git diff-tree` against its parent, not the whole tree) and the licence scan of those files: the rules
+  of each file, an unlisted binary asset and the never-committed names (the rules over the whole tree, such as the
+  hashed assets at today's SHA-256, are left to the final scan, as an earlier commit may hold an earlier version of
+  an asset). Then the full leak check and licence scan of the final tree, as in section 3. The first commit with a
+  finding stops the command: it names the commit's short id and the categories found (never a value, never the
+  message), and nothing is written, neither for that commit nor for any other.
+- **Writing.** The commits are created one after the other, then one `git update-ref --stdin` transaction moves
+  `github-snapshot` and `refs/perfy/published` together; it is refused, and both refs stay as they were, when either
+  moved meanwhile. The command prints how many commits it replayed and the push command (`git push github
+  github-snapshot:main`); the user reviews them (`git log --stat --format=fuller <old tip>..github-snapshot`) and
+  pushes.
+- **Dry run.** `cargo xtask snapshot --replay --dry-run [--start <rev>]` lists each commit it would replay (short
+  id, the date it would get, the subject), runs every check and writes nothing.
+- **Hashes.** The public commits have their own hashes. A commit hash written in the repository (PROGRESS.md,
+  reports, decisions) is a hash of main, also in the published copies of those files.
+
+The command needs a clean working tree, like section 3, and never pushes or contacts the network.
+
+## Releasing a package
+
+A release is two commits around a staged upgrade (PROGRESS row 92):
+
+1. "Prepare": a CHANGELOG.md entry `## 0.<m>.<n> - <date>`, where `<m>` is the number of months since 2026-09 (UTC;
+   item 226: November 2026 is 0.2) and `<n>` the month's release number: one more than its highest release in
+   `docs/dev/releases.tsv`, 1 for the month's first (item 227; the version shows no build time). `cargo xtask
+   changelog` prints the heading and `cargo xtask msi` uses the same number, so register each installed release
+   before building the next. Before item 226: 0.1.<hours since 2026-10-01T00:00Z>, up to 0.1.1007. Row 92; gate,
+   commit.
+2. With `AMDRMSDKPATH` unset: `PERFY_RMSDK_DIR='C:\Program Files\AMD\RyzenMasterMonitoringSDK' cargo xtask msi
+   --version 0.<m>.<n>`, which prints the package SHA-256. A change to the broker, collector, wire or installer needs a
+   security review of its diff before it is packaged (AGENTS.md section 6).
+3. `cargo xtask stage msi-upgrade-pawnio --payload target/msi/perfy-0.<m>.<n>-x64.msi=<sha256>` prints the bootstrap
+   the user pastes into an elevated `pwsh -NoProfile`; the result is
+   `C:\ProgramData\PerfyAdmin-<UTC>-<hex>\results\msi-upgrade-pawnio-*.result.json` (exitCode, steps).
+4. "Register": `docs/dev/releases.tsv` and row 92; gate, commit.

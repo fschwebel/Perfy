@@ -30,8 +30,9 @@ fixtures come from the M10 scenario runs (S1-S7) and from real sessions (F4, F12
   trace: it overwrites identifiers with `X` bytes in place, which breaks keys that must stay canonical (a network
   GUID becomes invalid and the trace no longer reads). `cargo run -p perfy-replay --example trace -- info <trace>`
   prints the version, groups, series per metric, frame count and tick range for the row below.
-- **Machine profile**: the row below names the committed machine profile the trace was recorded on
-  (`tests/machines/<board>-<cpu>.toml`, VR-02), never a computer name.
+- **Machine profile**: the row below names the kind of machine the trace was recorded on, never a computer name. The
+  hw tier's machine profile is kept outside the repository; `tests/machines/example-desktop.toml` shows its format
+  (VR-02).
 - **Note**: the header note names the scenario or fixture (for example `S2 compile, F2`), in printable ASCII.
 - **Naming**: `<fixture or scenario>-<yyyymmdd>.ptrace`, for example `f2-s2-compile-20261120.ptrace`.
 - **Record**: every file has one row in the table below, added in the commit that adds the file.
@@ -44,4 +45,4 @@ or is not `recorded`, and on a trace without a row below or a row without a file
 
 | File | Scenario or fixture | Recorded (UTC date) | Machine profile | Export command | Bytes |
 |---|---|---|---|---|---|
-| `e2e-native-20261004.ptrace` | console host end to end (replay, query and pipe goldens, M2a.46): 90 s of this machine's desktop with builds running, 18 series (CPU package busy and power, memory, 2 GPUs, network, 2 disks, process count) and process rows | 2026-10-04 | not committed yet (VR-02) | `perfy-collector --console --source native --duration-s 90 --record target\captures\e2e-native-raw.ptrace`, then `cargo run -p perfy-replay --example trace -- scrub ... --keep cpu.busy@cpu/pkg0,cpu.power.package,mem.used,mem.available,mem.commit,gpu.util.3d,gpu.vram.dedicated,net.rx,net.tx,disk.read.bytes,disk.write.bytes,disk.temp,proc.count` | 116121 |
+| `e2e-native-20261004.ptrace` | console host end to end (replay, query and pipe goldens, M2a.46): 90 s of this machine's desktop with builds running, 18 series (CPU package busy and power, memory, 2 GPUs, network, 2 disks, process count) and process rows | 2026-10-04 | the development desktop (profile not committed, VR-02) | `perfy-collector --console --source native --duration-s 90 --record target\captures\e2e-native-raw.ptrace`, then `cargo run -p perfy-replay --example trace -- scrub ... --keep cpu.busy@cpu/pkg0,cpu.power.package,mem.used,mem.available,mem.commit,gpu.util.3d,gpu.vram.dedicated,net.rx,net.tx,disk.read.bytes,disk.write.bytes,disk.temp,proc.count` | 116115 |

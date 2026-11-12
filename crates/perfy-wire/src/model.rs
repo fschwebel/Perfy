@@ -8,6 +8,7 @@ use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
 use perfy_model::identity::{
     EntityKey, MetricName, SeriesDesc, SeriesId, SeriesKey, SeriesKind, SourceName,
 };
+use perfy_model::retention::Choice;
 use perfy_model::status::{ReasonCode, SourceStatus};
 use perfy_model::time::Timestamp;
 use perfy_model::units::{Resolution, Unit};
@@ -85,6 +86,22 @@ impl Wire for SourceStatus {
                 tag: u64::from(other),
             }),
         }
+    }
+}
+
+/// A history size choice (#87): its code (1-7) in one byte; any other code is refused.
+impl Wire for Choice {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        w.u8(self.code());
+        Ok(())
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let code = r.u8()?;
+        Choice::from_code(code).ok_or(DecodeError::UnknownTag {
+            what: "retention choice",
+            tag: u64::from(code),
+        })
     }
 }
 

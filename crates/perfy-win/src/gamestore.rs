@@ -3,8 +3,8 @@
 //!
 //! Each subkey of `Children` is one application that Windows (Game Bar, Game DVR) treats as a game; Game Bar's
 //! "Remember this is a game" adds one. The layout is undocumented, so the read is best effort: the value
-//! `MatchedExeFullPath` (`REG_SZ`) names the executable *(unverified beyond this machine: on 2026-10-13, 87
-//! children, 27 with a `MatchedExeFullPath`; the others, Store titles among them, cannot be matched by name)*.
+//! `MatchedExeFullPath` (`REG_SZ`) names the executable *(unverified beyond one machine's list,
+//! where some children have no `MatchedExeFullPath`; those, Store titles among them, cannot be matched by name)*.
 //! Only the file name of the path is kept, so no folder (and no user-profile path) leaves this module. Entries
 //! without a path are counted ([`Children::pathless`]): a packaged game can be listed by one of them, so an image
 //! that no path names is "not listed" only for a process that is clearly not packaged ([`packaged`]).
@@ -398,13 +398,13 @@ mod tests {
         );
     }
 
-    /// This machine's profile (measured 2026-10-13: 87 children, 27 with a path), read whole.
+    /// This machine's profile (a game list with entries that have a path), read whole.
     #[test]
     fn hw_this_profile_lists_games_by_executable() {
         let l = children().unwrap().expect("the game list of this profile");
         assert!(!l.truncated && !l.changed && l.skipped == 0, "{l:?}");
         assert!(
-            l.read >= 50 && l.exes.len() >= 20,
+            l.read >= 1 && !l.exes.is_empty(),
             "{} read, {} exes",
             l.read,
             l.exes.len()

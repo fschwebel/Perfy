@@ -421,6 +421,8 @@ fn the_heat_strip_hover_names_the_position_by_family() {
 fn the_per_core_table_names_cores_and_groups_by_family() {
     let cpu = i9_13900k();
     let mut h = harness_on(&cpu, facts(&cpu), DARK, "Now");
+    // DEC-177 (2): the larger tiles take two rows here; the cards below them are read on a tall page.
+    tall(&mut h);
     h.get_by_label("Per-core details (24 cores, 32 logical processors)")
         .click();
     h.run();
@@ -448,6 +450,8 @@ fn the_per_core_table_names_cores_and_groups_by_family() {
 fn the_package_block_shows_intel_temperatures_and_throttle_reasons() {
     let cpu = i9_13900k();
     let mut h = harness_on(&cpu, facts(&cpu), DARK, "Now");
+    // DEC-177 (2): the larger tiles take two rows here; the cards below them are read on a tall page.
+    tall(&mut h);
     let temp = value_of(&h, "CPU package 0: Package temperature");
     assert!(
         temp.contains(" of ") && temp.contains("headroom"),

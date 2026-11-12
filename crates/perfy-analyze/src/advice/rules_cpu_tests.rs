@@ -167,6 +167,53 @@ fn d1_applies_no_intel_fix_outside_its_models() {
     }
 }
 
+/// 221c (cpu-support.md §1.2): a 13th generation laptop processor is not in Intel's 2024 microcode group, and the
+/// BIOS steps of a laptop name no memory profile, Re-Size BAR or fan curves.
+#[test]
+fn d1_on_a_laptop_processor_applies_no_desktop_fix_and_no_desktop_bios_steps() {
+    let laptop = snap(RAPTOR_LAPTOP);
+    let item = d1(Inv(Some(&laptop)), &intel_board(), today());
+    assert_eq!(
+        item.state,
+        State::Ok,
+        "no microcode group: the BIOS decides"
+    );
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n
+                .contains("Intel's 2024 fix concerns 13th and 14th generation desktop processors")),
+        "{:?}",
+        item.notes
+    );
+    // An older BIOS: the flash steps are a laptop's.
+    let older = with(
+        RAPTOR_LAPTOP,
+        &[("bios.date", "2025-01-02"), ("bios.version", "1602")],
+    );
+    let item = d1(Inv(Some(&older)), &intel_board(), today());
+    assert_eq!(item.state, State::Advised);
+    let texts = item.actions.join(" ");
+    assert!(texts.contains("VT-x"), "{texts}");
+    assert!(
+        !texts.contains("XMP") && !texts.contains("Re-Size BAR") && !texts.contains("fan curves"),
+        "{texts}"
+    );
+    no_problems(&item);
+}
+
+/// [`RAPTOR`]'s board facts with a 13th generation laptop processor (CPUID model 0xBA, outside the D1 group).
+const RAPTOR_LAPTOP: &[(&str, &str)] = &[
+    ("bios.date", "2026-05-08"),
+    ("bios.version", "1836"),
+    ("board.manufacturer", "ASUSTeK COMPUTER INC."),
+    ("board.product", "PRIME Z790-A WIFI"),
+    ("cpu.name", "13th Gen Intel(R) Core(TM) i7-1365U"),
+    ("cpu.vendor", "GenuineIntel"),
+    ("cpu.model", "0xBA"),
+    ("cpu.microcode", "0x00000010"),
+];
+
 #[test]
 fn d1_without_the_intel_microcode_concludes_nothing_from_it() {
     let s = with(RAPTOR, &[("cpu.microcode", "")]);

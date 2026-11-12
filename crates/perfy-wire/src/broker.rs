@@ -227,13 +227,23 @@ impl State {
     }
 }
 
+/// The `code` of the broker's `Disabled{UnexpectedSideEffect}` while its mark (`RmsdkDisabled`, `PawnioDisabled`)
+/// could not be written (OFF-EDGE, #120, DEC-173, BC-2862): the stop is held in the broker's memory only, so
+/// deleting the mark finds nothing; the broker writes it again at every recheck and publishes the same state with
+/// code 0 once it holds. The collector reports such a stop as `ReasonCode::StopNotRecorded`; any other code of a
+/// safety stop is read as a recorded one. Only the supervisor publishes `Disabled` (a helper's `Unavailable` or
+/// `Disabled` is republished as `Unavailable`), so a helper cannot produce this pair. The value is part of the
+/// channel (append-only, as the reason codes): never renumber it.
+pub const CODE_MARK_NOT_WRITTEN: u32 = 1;
+
 /// A source status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     pub state: State,
     /// The reason of an Unavailable or Disabled state (`perfy_model::status::ReasonCode`).
     pub reason: Option<ReasonCode>,
-    /// A number that refines the reason (an exit code, a Win32 error, a shim code), or 0.
+    /// A number that refines the reason (an exit code, a Win32 error, a shim code, or for the broker's safety
+    /// stop [`CODE_MARK_NOT_WRITTEN`]), or 0.
     pub code: u32,
     /// At most [`DETAIL_LEN`] printable ASCII characters (0x20 to 0x7E).
     pub detail: String,
@@ -941,6 +951,35 @@ mod tests {
         assert_eq!(Hello::decode(&bytes).unwrap(), hello);
         for c in [Command::Resume, Command::Stop] {
             assert_eq!(Command::decode(&c.encode()).unwrap(), c);
+        }
+    }
+
+    /// OFF-EDGE (#120, DEC-173): the safety stop's code crosses the channel as it was published, the named one, 0
+    /// (a recorded stop, and every stop of a broker before the code) and a value no build names alike, so the
+    /// collector, not the decoder, decides what a code means; the layout is unchanged (protocol 2).
+    #[test]
+    fn a_safety_stop_keeps_its_code_whatever_its_value() {
+        assert_eq!(CODE_MARK_NOT_WRITTEN, 1, "the value is part of the channel");
+        for code in [CODE_MARK_NOT_WRITTEN, 0, 2, u32::MAX] {
+            let r = Record {
+                source: Source::Pawnio,
+                seq: 3,
+                qpc: 4,
+                body: Body::Status(Status::new(
+                    State::Disabled,
+                    Some(ReasonCode::UnexpectedSideEffect),
+                    code,
+                    "PawnioDisabled not written: UnexpectedSideEffect: 1 side effect(s)",
+                )),
+            };
+            let bytes = r.encode().unwrap();
+            assert_eq!(bytes.len(), RECORD_LEN);
+            let back = Record::decode(&bytes).unwrap();
+            assert_eq!(back, r);
+            let Body::Status(st) = back.body else {
+                panic!("not a status: {back:?}");
+            };
+            assert_eq!(st.code, code);
         }
     }
 

@@ -2660,3 +2660,81 @@ fn the_hours_not_read_are_named_by_their_thermal_and_memory_seconds() {
         .collect();
     assert_eq!(rows, [(1 << 10, 20, 1 << 14, 40)]);
 }
+
+/// #184, #193 (BC-2927): the cross scan reads the clock, load and temperature series of every processor package (a
+/// canonical package number only: `cpu/pkg01` is no package), as the classifier does.
+#[test]
+fn the_clock_series_of_every_package_are_read() {
+    let entry = |id: u32, metric: &str, entity: &str| SeriesEntry {
+        id: perfy_model::identity::SeriesId(id),
+        metric: metric.to_owned(),
+        entity: entity.to_owned(),
+        source: "pdh-cpu".to_owned(),
+        unit: 0,
+        kind: 0,
+        scale: 1.0,
+        counter_bits: None,
+        group: perfy_model::frame::GroupId(1),
+        first_ts: None,
+        last_ts: None,
+    };
+    let entries = [
+        entry(1, "cpu.freq.actual", "cpu/pkg0"),
+        entry(2, "cpu.freq.actual", "cpu/pkg1"),
+        entry(3, "cpu.temp.package", "cpu/pkg1"),
+        entry(4, "cpu.temp.limit", "cpu/pkg1"),
+        entry(5, "cpu.freq.actual", "cpu/pkg0/ccd0"),
+        entry(6, "cpu.freq.actual", "cpu/pkgx"),
+        entry(7, "cpu.busy", "cpu/pkg65535"),
+        entry(8, "cpu.freq.actual", "cpu/pkg01"),
+        entry(9, "cpu.busy", "cpu/pkg+1"),
+    ];
+    let ids =
+        |list: &[perfy_model::identity::SeriesId]| list.iter().map(|i| i.0).collect::<Vec<_>>();
+    let numbered = |list: &[(u16, perfy_model::identity::SeriesId)]| {
+        list.iter().map(|(p, i)| (*p, i.0)).collect::<Vec<_>>()
+    };
+    let s = ClockSeries::of(&entries);
+    assert_eq!(
+        (
+            numbered(&s.freq),
+            numbered(&s.busy),
+            ids(&s.temp),
+            ids(&s.limit)
+        ),
+        (vec![(0, 1), (1, 2)], vec![(65535, 7)], vec![3], vec![4])
+    );
+}
+
+/// #193: the clock of a second is the busiest package's, as the classifier reads it (`signals::busiest_clock`): a
+/// nearly idle package's low clock is no clock deficit of an all-core run. Failed before the fix: the lowest clock,
+/// the idle package's 1 200 MHz.
+#[test]
+fn the_clock_of_a_second_is_the_busiest_packages() {
+    let of = |readings: &[(u16, Option<f64>, Option<f64>)]| {
+        clock_of(
+            &readings
+                .iter()
+                .map(|(p, load, clock)| (*p, (*load, *clock)))
+                .collect(),
+        )
+    };
+    assert_eq!(
+        [
+            of(&[(0, Some(1.0), Some(4000.0)), (1, Some(0.02), Some(1200.0))]),
+            of(&[(0, Some(0.02), Some(1200.0)), (1, Some(1.0), Some(4000.0))]),
+            of(&[(0, Some(1.0), None), (1, Some(0.02), Some(1200.0))]),
+            of(&[(0, None, Some(3000.0)), (1, None, Some(3500.0))]),
+            of(&[(0, None, Some(3000.0))]),
+            of(&[]),
+        ],
+        [
+            Some(4000.0),
+            Some(4000.0),
+            Some(1200.0),
+            Some(3000.0),
+            Some(3000.0),
+            None
+        ]
+    );
+}

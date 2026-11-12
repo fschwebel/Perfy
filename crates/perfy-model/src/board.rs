@@ -7,17 +7,18 @@
 //! reading with [`plausible`] and the ranges of [`range`].
 //!
 //! - [`nct6687`]: the Nuvoton NCT6687D(-R) Super I/O behind its embedded controller's page, index and data ports
-//!   (temperatures, input voltages, fan speeds and duties). The register map and the MS-7E49 labels and factors
-//!   are facts from public sources (LibreHardwareMonitor, MPL-2.0, and the Linux `nct6683` and out-of-tree
-//!   `nct6687d` drivers, GPL-2.0; cited, no code taken), checked against HWiNFO on this board (sensors.md §10.1).
+//!   (temperatures, input voltages, fan speeds and duties). The register map and the labels and factors of MSI's
+//!   800-series boards are facts from public sources (LibreHardwareMonitor, MPL-2.0, and the Linux `nct6683` and
+//!   out-of-tree `nct6687d` drivers, GPL-2.0; cited, no code taken), checked against HWiNFO on one board of that
+//!   family (sensors.md §10.1).
 //! - [`zen_thermal`]: Tctl and the per-CCD temperatures of AMD families 17h to 1Ah from their SMN registers
 //!   (the register layout of Linux `k10temp`).
 //! - [`intel_msr`]: the seven Intel MSRs read through the IntelMSR module (temperatures, throttle reasons, power
 //!   limits, core VID; cpu-support.md §4.2), and Perfy's `cpu.throttle` mask.
 //! - [`spd5118`]: the temperature sensor of a DDR5 SPD5118 hub (JEDEC JESD300-5; Linux `spd5118`).
-//! - [`kraken`]: the NZXT Kraken 2023 status report (sensors.md §11, LibreHardwareMonitor's KrakenV3 logic,
-//!   *(unverified on this unit)*). Perfy sends nothing to the cooler (DEC-105 Q6): there is no output-report
-//!   encoder (SG5-F07, SG5-F21).
+//! - [`kraken`]: the status report of the NZXT Kraken coolers that share the Kraken 2023 layout (sensors.md §11;
+//!   LibreHardwareMonitor's KrakenV3 logic, liquidctl and the Linux `nzxt-kraken3` driver). Perfy sends nothing to
+//!   the cooler (DEC-105 Q6): there is no output-report encoder (SG5-F07, SG5-F21).
 
 /// Physical ranges (inclusive) of the decoded quantities, for device detection ([`plausible`]); the decoders keep
 /// a value outside them as read, never clamped.
@@ -147,22 +148,38 @@ pub mod nct6687 {
         }
     }
 
-    /// The MSI AM5 and LGA1851 800-series boards with the NCT6687D-R mapping (chip ID 0xD592; this machine's MAG
-    /// X870E CARBON WIFI, MS-7E49), sensors.md §10.1. Checked on MS-7E49 against HWiNFO (staged batch
-    /// 2026-10-06): the factor applies to the register's millivolts, and only +12 V (x12), +5 V (x5) and CPU
-    /// VDDIO (x2) are divided on this board; the Vcore, VREF, VTT and VBAT inputs sit at the registers the
-    /// comparison found, which differ from LibreHardwareMonitor's names for the same registers. The system fans
-    /// read at 0x15E down to 0x154 (LibreHardwareMonitor's NCT6687DR mapping and the `nct6687d` driver's
-    /// `msi_alt1` list, which names MS-7E49); their duties are on EC page 0x0E, which Perfy does not select
-    /// (DEC-107), so only CPU_FAN1 and PUMP_SYS1 have a duty. Inputs without a name read in the batch but are
-    /// not shown by HWiNFO (temperatures 4-10 read 0; voltages 5-7, 10 and 13), or were added to find HWiNFO's
-    /// 3VSB, AVSB and T15 (temperatures 11-15 at 0x116-0x11E, voltages 14-15 at 0x132 and 0x134)
-    /// *(unverified: the system-fan registers and the added inputs until the next staged batch)*.
-    ///
-    /// The boards whose values were compared with HWiNFO for [`MSI`], by MS code (`7E49` in the SMBIOS product
-    /// `MPG X870E CARBON WIFI (MS-7E49)`); the UI says so on these boards only (BC-287).
-    pub const MSI_CHECKED: &[&str] = &["7E49"];
+    /// The chipsets of MSI's 800-series boards, the family whose layout [`MSI`] follows: AMD AM5 X870E, X870,
+    /// B850 and B840; Intel LGA1851 Z890, B860 and H810.
+    pub const MSI_800_CHIPSETS: &[&str] =
+        &["X870E", "X870", "B850", "B840", "Z890", "B860", "H810"];
 
+    /// Whether the SMBIOS board product of an MSI board names an 800-series chipset ([`MSI_800_CHIPSETS`]) as a
+    /// whole word, alone or with the form-factor letter M or I (`PRO B850M-A WIFI`, `MPG Z890I EDGE TI WIFI`), in
+    /// any case: the boards whose input names follow the layout checked against HWiNFO (BC-287). The caller checks
+    /// that the board is MSI's.
+    pub fn msi_800_series(product: &str) -> bool {
+        product
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| {
+                let word = word.to_ascii_uppercase();
+                MSI_800_CHIPSETS.iter().any(|chipset| {
+                    word.strip_prefix(chipset)
+                        .is_some_and(|rest| matches!(rest, "" | "M" | "I"))
+                })
+            })
+    }
+
+    /// The MSI AM5 and LGA1851 800-series boards with the NCT6687D-R mapping (chip ID 0xD592), sensors.md §10.1.
+    /// Checked against HWiNFO on one board of that family (staged batch 2026-10-06): the factor applies to the
+    /// register's millivolts, and only +12 V (x12), +5 V (x5) and CPU VDDIO (x2) are divided; the Vcore, VREF,
+    /// VTT and VBAT inputs sit at the registers the comparison found, which differ from LibreHardwareMonitor's
+    /// names for the same registers. The system fans read at 0x15E down to 0x154 (LibreHardwareMonitor's
+    /// NCT6687DR mapping and the `nct6687d` driver's `msi_alt1` list of 800-series boards); their duties are on EC
+    /// page 0x0E, which Perfy does not select (DEC-107), so only CPU_FAN1 and PUMP_SYS1 have a duty. Inputs
+    /// without a name read in the batch but are not shown by HWiNFO (temperatures 4-10 read 0; voltages 5-7, 10
+    /// and 13), or were added to find HWiNFO's 3VSB, AVSB and T15 (temperatures 11-15 at 0x116-0x11E, voltages
+    /// 14-15 at 0x132 and 0x134) *(unverified: the system-fan registers and the added inputs until the next
+    /// staged batch)*.
     pub const MSI: Profile = Profile {
         name: "nct6687d-r",
         temperatures: &[
@@ -856,11 +873,46 @@ pub mod spd5118 {
     }
 }
 
-/// NZXT Kraken 2023 (USB HID 1E71:300E; sensors.md §11).
+/// NZXT Kraken coolers with the Kraken 2023 status report (USB HID vendor 1E71; sensors.md §11).
 pub mod kraken {
-    /// The vendor and product IDs of the Kraken 2023.
+    /// NZXT's USB vendor ID.
     pub const VENDOR_ID: u16 = 0x1E71;
-    pub const PRODUCT_ID: u16 = 0x300E;
+
+    /// The models Perfy reads, by USB product ID, with their names: those whose status report has the layout
+    /// [`status`] decodes (liquidctl `kraken3.py`, Linux `nzxt-kraken3`). The Kraken 2023 (0x300E) was measured
+    /// sending its status report without a request; the sources say that the others send it in answer to the
+    /// status request `0x74 0x01`, which Perfy never sends, so they are *(unverified)*: the agent reports such a
+    /// cooler as present with no status report. The X53/X63/X73 (0x2007, 0x2014) are not listed: they send their
+    /// status only after an initialisation command.
+    pub const MODELS: &[(u16, &str)] = &[
+        (0x300E, "NZXT Kraken 2023"),
+        (0x300C, "NZXT Kraken 2023 Elite"),
+        (0x3012, "NZXT Kraken 2024 Elite RGB"),
+        (0x3014, "NZXT Kraken 2024 Plus"),
+        (0x3008, "NZXT Kraken Z53/Z63/Z73"),
+    ];
+
+    /// The name of the model with USB product ID `product_id`; `None` for a product Perfy does not read.
+    pub fn model(product_id: u16) -> Option<&'static str> {
+        MODELS
+            .iter()
+            .find(|(id, _)| *id == product_id)
+            .map(|(_, name)| *name)
+    }
+
+    /// The model a status detail of the cooler source starts with (`NZXT Kraken 2024 Elite RGB: ...`), the longest
+    /// name that fits; `None` when it names none.
+    pub fn model_in(detail: &str) -> Option<&'static str> {
+        MODELS
+            .iter()
+            .map(|(_, name)| *name)
+            .filter(|name| {
+                detail
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+            })
+            .max_by_key(|name| name.len())
+    }
 
     /// One status report, decoded.
     #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -876,9 +928,9 @@ pub mod kraken {
     }
 
     /// The first two bytes of a status report: `0x75 0x01` (the answer to the status request `0x74 0x01` in
-    /// LibreHardwareMonitor's KrakenV3 logic, which Perfy never sends) or `0x75 0x02`, which this machine's Kraken 2023 sends unsolicited
-    /// about every 300 ms (measured 2026-10-05, read passively: Windows passes the report ID 0x75 as the first
-    /// byte).
+    /// LibreHardwareMonitor's KrakenV3 logic, which Perfy never sends) or `0x75 0x02`, which the Kraken 2023 sends
+    /// unsolicited about every 300 ms (measured, read passively: Windows passes the report ID 0x75 as
+    /// the first byte). Every model of [`MODELS`] has the same layout.
     pub const STATUS_HEADERS: [[u8; 2]; 2] = [[0x75, 0x01], [0x75, 0x02]];
 
     /// Decodes a status report as Windows passes it (the report ID 0x75 first): one of [`STATUS_HEADERS`];

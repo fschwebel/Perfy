@@ -96,6 +96,59 @@ pub struct CpuSignals {
     pub ccd_unparked: Vec<f64>,
     /// Intel values read through the broker's IntelMSR reads (cpu-support.md §4.3), when available.
     pub msr: Option<MsrSignals>,
+    /// #184, #193: each processor package's own readings, in package order, on a machine with several packages
+    /// (empty with one). The tag rules then judge each package against its own limits ([`PackageSignals`]); the
+    /// fields above hold the clock package's values ([`busiest_clock`]), the OR of the throttle bits and the highest
+    /// DPC and interrupt time.
+    pub packages: Vec<PackageSignals>,
+}
+
+/// One processor package's readings (#193), each finite or `None`; limits are read with the classifier's own
+/// plausibility rules ([`temperature_limit_c`], a power limit finite and above 0) by the tag rules.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PackageSignals {
+    /// The package number (`cpu/pkgP`).
+    pub package: u16,
+    /// The package's `cpu.busy`, 0-1.
+    pub busy: Option<f64>,
+    /// `cpu.freq.actual`, MHz.
+    pub freq_mhz: Option<f64>,
+    /// `cpu.power.package`, W.
+    pub power_w: Option<f64>,
+    /// `cpu.ppt` and `cpu.ppt.limit`, W.
+    pub ppt_w: Option<f64>,
+    pub ppt_limit_w: Option<f64>,
+    /// `cpu.tctl` and `cpu.htc.limit`, °C.
+    pub tctl_c: Option<f64>,
+    pub chtc_limit_c: Option<f64>,
+    /// Intel `cpu.temp.package` and `cpu.temp.limit`, °C.
+    pub temp_c: Option<f64>,
+    pub temp_limit_c: Option<f64>,
+    /// `cpu.throttle` as throttle bits ([`throttle_bits`]).
+    pub throttle: Option<u32>,
+    /// `cpu.pl1.limit`, `cpu.pl2.limit` (W) and `cpu.pl1.time` (s).
+    pub pl1_w: Option<f64>,
+    pub pl2_w: Option<f64>,
+    pub pl1_time_s: Option<f64>,
+}
+
+/// #193: the index of the clock package among `(load, clock MHz)` readings of each package, in package order: of the
+/// packages with a clock reading ([`clock_mhz`]), the busiest (a package without a finite load counts as the least
+/// busy), the lower package on a tie; `None` without a clock reading. The classifier's package clock and the cross
+/// scan's (`workload_cmd::ClockSeries`) both come from it, so a nearly idle package does not set the clock of an
+/// all-core run.
+pub fn busiest_clock(readings: &[(Option<f64>, Option<f64>)]) -> Option<usize> {
+    let mut best: Option<(usize, f64)> = None;
+    for (i, (load, clock)) in readings.iter().enumerate() {
+        if clock_mhz(*clock).is_none() {
+            continue;
+        }
+        let load = finite(*load).unwrap_or(f64::NEG_INFINITY);
+        if best.is_none_or(|(_, b)| load > b) {
+            best = Some((i, load));
+        }
+    }
+    best.map(|(i, _)| i)
 }
 
 /// Intel package values from the broker's IntelMSR reads (cpu-support.md §4.3, series of the `pawnio` source).

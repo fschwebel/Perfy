@@ -216,7 +216,7 @@ try {
     $budgeted = ConvertFrom-PerfyPawnioConsole -Text "perfy-broker: pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege) (3 earlier state events left out)`r`npawnio: Running "
     Assert-That ($budgeted.running -and (@(Get-PerfyPawnioRunningProblem -Summary $budgeted).Count -eq 0)) 'the event budget note after a verified start is accepted'
     # BC-2512 (DEC-154): foreign changes named after a verified start are accepted.
-    $foreign = ConvertFrom-PerfyPawnioConsole -Text "perfy-broker: pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege); foreign changes ignored: service CorsairFake disappeared`r`npawnio: Running "
+    $foreign = ConvertFrom-PerfyPawnioConsole -Text "perfy-broker: pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege); foreign changes ignored: service VendorFake disappeared`r`npawnio: Running "
     Assert-That ($foreign.running -and (@(Get-PerfyPawnioRunningProblem -Summary $foreign).Count -eq 0)) 'foreign changes after a verified start are accepted'
     $before = ConvertFrom-PerfyPawnioConsole -Text ("pawnio: Unavailable (DriverNotRunning) the driver service is not running`r`n" + $console)
     Assert-That (@(Get-PerfyPawnioRunningProblem -Summary $before).Count -eq 0) 'states before the verified start are not judged'

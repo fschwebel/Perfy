@@ -5,10 +5,11 @@
 //!   checked before allocation.
 //! - [`codec`]: canonical varints, bounded lists and texts, the [`codec::Wire`] trait.
 //! - [`model`]: encodings of the shared `perfy-model` types.
-//! - [`ui`]: the message set of the UI pipe (v4), with the `Hello` handshake.
+//! - [`ui`]: the message set of the UI pipe (v7), with the `Hello` handshake.
 //! - [`advice`]: the advice and Compare documents of the UI pipe (v2, M7b).
 //! - [`processes`], [`timeline`], [`health`]: the process rows, Timeline and Explain documents and the health
-//!   counters of the UI pipe (v3); [`sessions`]: the Sessions document (v4).
+//!   counters of the UI pipe (v3); [`sessions`]: the Sessions document (v4); [`settings`]: the history size and
+//!   recording state (v7).
 //! - [`agent`]: the message set of the agent pipe (its own protocol 1, M4a), whose handshake reuses the UI `Hello`
 //!   layouts.
 //! - [`broker`]: the fixed-size messages of the broker pipe and of the broker's helpers (M4b).
@@ -40,5 +41,6 @@ pub mod health;
 pub mod model;
 pub mod processes;
 pub mod sessions;
+pub mod settings;
 pub mod timeline;
 pub mod ui;

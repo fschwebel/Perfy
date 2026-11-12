@@ -47,9 +47,13 @@ pub fn valid_sha256(text: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
 }
 
-/// `^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$` (a local or domain account SID).
+/// `^S-1-(5-21|12-1)-[0-9]+-[0-9]+-[0-9]+-[0-9]+$`: a local or domain account SID, or a Microsoft Entra ID account
+/// SID (item 211, D-08).
 pub fn valid_account_sid(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix("S-1-5-21-") else {
+    let Some(rest) = ["S-1-5-21-", "S-1-12-1-"]
+        .iter()
+        .find_map(|p| text.strip_prefix(p))
+    else {
         return false;
     };
     let parts: Vec<&str> = rest.split('-').collect();
@@ -99,7 +103,7 @@ pub fn bootstrap(bundle: &Path, sha256: &str, reader_sid: &str) -> Result<String
         // may not be assigned as the owner" (BC-294): refuse it before anything is imported or created.
         r#"if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'not elevated: start pwsh -NoProfile with Run as administrator: nothing was run' }"#.to_owned(),
         format!(r#"foreach ($m in 'Management', 'Security', 'Utility', 'Host') {{ Import-Module "$PSHOME\Modules\Microsoft.PowerShell.$m" }}; $bundle = '{bundle}'; $sha = '{sha256}'; $sid = '{reader_sid}'"#),
-        r#"if ($sha -cnotmatch '\A[0-9A-F]{64}\z' -or $sid -cnotmatch '\AS-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z') { throw 'malformed hash or SID: nothing was run' }"#.to_owned(),
+        r#"if ($sha -cnotmatch '\A[0-9A-F]{64}\z' -or $sid -cnotmatch '\AS-1-(5-21|12-1)-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z') { throw 'malformed hash or SID: nothing was run' }"#.to_owned(),
         "$dir = Join-Path $env:ProgramData ('PerfyAdmin-{0}-{1}' -f [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'), [guid]::NewGuid().ToString('N').Substring(0, 8)); $tmp = Join-Path $env:ProgramData ('PerfyAdmin-new-' + [guid]::NewGuid().ToString('N'))".to_owned(),
         "$sd = [System.Security.AccessControl.DirectorySecurity]::new(); $sd.SetSecurityDescriptorSddlForm(\"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;RC;;;$sid)\")".to_owned(),
         "$null = [System.IO.FileSystemAclExtensions]::CreateDirectory($sd, $tmp); try { [System.IO.Directory]::Move($tmp, $dir) } catch { Remove-Item -LiteralPath $tmp; throw 'staging folder already exists: nothing was run' }; $acl = Get-Acl -LiteralPath $dir".to_owned(),
@@ -494,9 +498,14 @@ mod tests {
             "S-1-5-18",
             "S-1-5-21-1-2-3-1001\n",
             "S-1-5-21-1-2-3-\u{661}",
+            "S-1-12-1-1-2-3",
+            "S-1-12-2-1-2-3-4",
         ] {
             assert!(bootstrap(path, SHA, bad_sid).is_err(), "{bad_sid:?}");
         }
+        // Item 211 (D-08): a Microsoft Entra ID account can be the reader of a staged step.
+        let entra = "S-1-12-1-1111111111-2222222222-3333333333-4294967295";
+        assert!(bootstrap(path, SHA, entra).expect("valid").contains(entra));
     }
 
     #[test]

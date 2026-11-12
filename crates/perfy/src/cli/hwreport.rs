@@ -673,6 +673,10 @@ fn inventory_section(o: &mut Out, input: &HardwareInput<'_>, md: Md<'_>) {
     let mut facts = Vec::new();
     for item in &snapshot.items {
         let key = item.key.as_str();
+        // LE-11: the last-known names of devices the snapshot no longer lists are not facts of it.
+        if key.starts_with("gone.") {
+            continue;
+        }
         match listed(key) {
             Listed::Yes => facts.push(item),
             Listed::NotHardware => {
@@ -1118,6 +1122,44 @@ mod tests {
                 let problems = perfy_analyze::advice::words::problems(&line);
                 assert!(problems.is_empty(), "{line:?}: {problems:?}");
             }
+        }
+    }
+
+    /// LE-11: the last-known names the service appends (`gone.*`) are not facts of the snapshot: the Inventory
+    /// section neither lists nor counts them.
+    #[test]
+    fn last_known_names_are_not_listed_as_inventory_facts() {
+        let snapshot = InventorySnapshot {
+            taken_at: Timestamp::from_secs(1_790_000_000),
+            items: [
+                ("bios.vendor", "Vendor"),
+                ("gone.gpu.0.device", "1002:13C0"),
+                ("gone.gpu.0.name", "AMD Radeon 780M Graphics"),
+                ("gone.net.0.alias", "USB Ethernet"),
+            ]
+            .iter()
+            .map(|(k, v)| InventoryItem {
+                key: InventoryKey::new(k).expect("key"),
+                value: (*v).to_owned(),
+            })
+            .collect(),
+        };
+        let text = render(&HardwareInput {
+            status: Err("why".to_owned()),
+            diagnostics: Err("why".to_owned()),
+            series: Err("why".to_owned()),
+            inventory: Ok(Some(&snapshot)),
+            runtimes: None,
+            nvml: None,
+            windows: Err("why".to_owned()),
+            connected: true,
+            generated: Timestamp::from_secs(1_790_000_000),
+            version: "0.1.0-test",
+            redactor: None,
+        });
+        assert!(text.contains("1 fact listed"), "{text}");
+        for absent in ["gone", "780M", "USB Ethernet"] {
+            assert!(!text.contains(absent), "{absent}: {text}");
         }
     }
 }

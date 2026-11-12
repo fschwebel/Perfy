@@ -505,6 +505,274 @@ fn os_processes_and_health_are_served_over_the_pipe() {
     server.stop();
 }
 
+/// Protocol 7 (#87, #88): until the host connects its settings (`IpcServer::set_settings`, once its runtime runs),
+/// `Settings`, `SetRetention` and `SetRecording` are answered `Unavailable` and the connection keeps serving.
+#[test]
+fn os_the_settings_requests_are_refused_until_they_are_served() {
+    let dir = TestDir::new("ipc-v7-settings");
+    let (server, name) = start(Limits::default(), LiveRing::default(), dir.join("perfy.db"));
+    let mut c = client(&name);
+    for request in [
+        Request::Settings,
+        Request::SetRetention {
+            choice: perfy_model::retention::Choice::OneDay,
+        },
+        Request::SetRecording { on: false },
+    ] {
+        let refused = c.request(request.clone(), WAIT).map(|_| ());
+        assert_eq!(
+            refused.map_err(code),
+            Err(ErrorCode::Unavailable),
+            "{request:?}"
+        );
+    }
+    let status = c.request(Request::Status, WAIT).expect("status");
+    assert!(matches!(status, Reply::Status(_)), "{status:?}");
+    drop(c);
+    server.stop();
+}
+
+/// 2026-11-08T10:00:00Z.
+const SETTINGS_NOW: Timestamp = Timestamp::from_secs(1_794_132_000);
+
+/// The settings of a host whose data directory is `dir`, without a store or runtime.
+fn settings_control(dir: &TestDir) -> Arc<crate::settings_control::Control> {
+    let loaded = crate::settings_file::load(dir.path(), SETTINGS_NOW);
+    Arc::new(crate::settings_control::Control::new(
+        dir.path(),
+        &loaded,
+        Arc::new(ManualClock::new(SETTINGS_NOW)),
+        crate::logging::null(),
+        crate::settings_control::Parts {
+            can_stop: true,
+            ..crate::settings_control::Parts::default()
+        },
+        true,
+    ))
+}
+
+fn settings_of(reply: Reply) -> perfy_wire::settings::SettingsReply {
+    match reply {
+        Reply::Settings(s) => *s,
+        other => panic!("not a Settings reply: {other:?}"),
+    }
+}
+
+/// Item 219 (protocol 8): any client reads the age of the stored history; an empty store has none, and the reply
+/// is read as of the service's clock.
+#[test]
+fn os_any_client_reads_the_history_span() {
+    let dir = TestDir::new("ipc-history-span");
+    drop(
+        perfy_store::db::open(&dir.join("perfy.db"), perfy_store::db::Access::ReadWrite)
+            .expect("an empty store"),
+    );
+    let name = test_name();
+    let server = IpcServer::start_readers(&name, dir.join("perfy.db"), Vec::new()).expect("server");
+    server.set_settings(settings_control(&dir));
+    let mut c = client(&name);
+    match c.request(Request::HistorySpan, WAIT).expect("a span") {
+        Reply::HistorySpan(s) => {
+            assert_eq!((s.raw, s.minute, s.history), (None, None, None), "{s:?}");
+        }
+        other => panic!("not a HistorySpan reply: {other:?}"),
+    }
+}
+
+/// ipc.md §6.2 (#87, #88): a caller whose SID is not a configured reader gets `NotAllowed` for both changes and
+/// nothing changes; it may still read the settings.
+#[test]
+fn os_a_caller_that_is_not_a_reader_may_not_change_the_settings() {
+    let dir = TestDir::new("ipc-settings-not-reader");
+    let name = test_name();
+    let server = IpcServer::start_readers(
+        &name,
+        dir.join("perfy.db"),
+        vec!["S-1-5-21-1-2-3-1001".to_owned()],
+    )
+    .expect("server");
+    let control = settings_control(&dir);
+    server.set_settings(Arc::clone(&control));
+    let mut c = client(&name);
+    for request in [
+        Request::SetRetention {
+            choice: perfy_model::retention::Choice::OneDay,
+        },
+        Request::SetRecording { on: false },
+    ] {
+        let refused = c.request(request.clone(), WAIT).map(|_| ());
+        assert_eq!(
+            refused.map_err(code),
+            Err(ErrorCode::NotAllowed),
+            "{request:?}"
+        );
+    }
+    let s = settings_of(c.request(Request::Settings, WAIT).expect("settings"));
+    assert_eq!(
+        (
+            s.choice,
+            s.recording,
+            dir.join(crate::settings_file::FILE_NAME).exists()
+        ),
+        (
+            perfy_model::retention::Choice::KeepSummaries,
+            perfy_wire::settings::Recording::On,
+            false
+        )
+    );
+    drop(c);
+    server.stop();
+}
+
+/// ipc.md §6.2: at most 10 settings changes per caller SID per minute; the next is `QuotaExceeded` and changes
+/// nothing, and reading the settings is not counted.
+#[test]
+fn os_settings_changes_are_limited_per_caller_and_reads_are_not() {
+    use perfy_model::retention::Choice;
+    let dir = TestDir::new("ipc-settings-quota");
+    let (server, name) = start(Limits::default(), LiveRing::default(), dir.join("perfy.db"));
+    server.set_settings(settings_control(&dir));
+    let mut c = client(&name);
+    for i in 0..CHANGES_PER_MINUTE {
+        let choice = if i % 2 == 0 {
+            Choice::OneYear
+        } else {
+            Choice::KeepSummaries
+        };
+        let s = settings_of(
+            c.request(Request::SetRetention { choice }, WAIT)
+                .expect("a change within the quota"),
+        );
+        assert_eq!(s.choice, choice, "change {i}");
+    }
+    let refused = c.request(
+        Request::SetRetention {
+            choice: Choice::OneDay,
+        },
+        WAIT,
+    );
+    assert_eq!(
+        refused.map(|_| ()).map_err(code),
+        Err(ErrorCode::QuotaExceeded)
+    );
+    for _ in 0..3 {
+        let s = settings_of(c.request(Request::Settings, WAIT).expect("a read"));
+        assert_eq!(
+            s.choice,
+            Choice::KeepSummaries,
+            "the refused change changed nothing"
+        );
+    }
+    drop(c);
+    server.stop();
+}
+
+#[test]
+fn the_change_quota_is_10_a_minute_and_100_a_day() {
+    let mut changes = Notes::changes();
+    let start = Instant::now();
+    let day = 20_400;
+    for i in 0..CHANGES_PER_MINUTE {
+        assert_eq!(changes.admit("S-1-5-21-1", start, day), Ok(()), "{i}");
+    }
+    assert_eq!(
+        changes.admit("S-1-5-21-1", start, day),
+        Err(NoteLimit::Minute)
+    );
+    // Once the first minute is over, one change every 7 s stays within the minute limit up to the daily one.
+    let mut at = start + Duration::from_secs(61);
+    for i in CHANGES_PER_MINUTE..CHANGES_PER_DAY as usize {
+        assert_eq!(changes.admit("S-1-5-21-1", at, day), Ok(()), "{i}");
+        at += Duration::from_secs(7);
+    }
+    at += Duration::from_secs(120);
+    assert_eq!(
+        (
+            changes.admit("S-1-5-21-1", at, day),
+            changes.admit("S-1-5-21-1", at, day + 1)
+        ),
+        (Err(NoteLimit::Day), Ok(()))
+    );
+}
+
+/// S6 (#88): a gap that starts while recording is stopped is sent with the reason `RecordingStopped`; the gaps no
+/// event explains (between the data and after it) stay `Unknown`.
+#[test]
+fn gaps_are_sent_with_their_stored_cause() {
+    let dir = TestDir::new("ipc-gap-reasons");
+    let db = dir.join("perfy.db");
+    let mut w = Writer::resume(
+        open(&db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    w.register_group(GroupId(1), "1s", 1_000_000)
+        .expect("group");
+    let desc = SeriesDesc {
+        key: SeriesKey {
+            metric: MetricName::new("test.tick").expect("metric"),
+            entity: EntityKey::system(),
+            source: SourceName::new("synthetic").expect("source"),
+        },
+        unit: Unit::Count,
+        kind: SeriesKind::Gauge,
+        resolution: Resolution::new(1.0).expect("lsb"),
+        counter_bits: None,
+    };
+    let id = w
+        .register_series(&desc, GroupId(1), Timestamp::from_secs(0))
+        .expect("series");
+    let t0 = 1_791_100_000i64;
+    let ticks = |w: &mut Writer, from: i64, to: i64| {
+        for s in from..to {
+            w.accept(&GroupFrame {
+                group: GroupId(1),
+                tick: Timestamp::from_secs(t0 + s),
+                samples: vec![(
+                    id,
+                    Sample {
+                        value: Some(1.0),
+                        flags: SampleFlags::NONE,
+                    },
+                )],
+            })
+            .expect("accept");
+        }
+    };
+    ticks(&mut w, 0, 20);
+    w.record(perfy_store::event::Event::RecordingChange {
+        ts: Timestamp::from_secs(t0 + 20),
+        on: false,
+        sid: "S-1-5-21-1-2-3-1001".to_owned(),
+    });
+    w.record(perfy_store::event::Event::RecordingChange {
+        ts: Timestamp::from_secs(t0 + 119),
+        on: true,
+        sid: "S-1-5-21-1-2-3-1001".to_owned(),
+    });
+    ticks(&mut w, 120, 140);
+    ticks(&mut w, 240, 260);
+    w.stage().expect("stage");
+    let q = perfy_wire::ui::SeriesQuery {
+        ids: vec![id],
+        from: Timestamp::from_secs(t0),
+        to: Timestamp::from_secs(t0 + 300),
+        px: 600,
+    };
+    let shared = Arc::new(perfy_store::shared_open::SharedOpenBlock::new());
+    let coverage = handlers::query_coverage(&db, &shared, &q).expect("query");
+    let reasons: Vec<perfy_wire::ui::GapReason> =
+        coverage.series[0].gaps.iter().map(|g| g.reason).collect();
+    assert_eq!(
+        reasons,
+        [
+            perfy_wire::ui::GapReason::RecordingStopped,
+            perfy_wire::ui::GapReason::Unknown,
+            perfy_wire::ui::GapReason::Unknown
+        ]
+    );
+}
+
 /// UIR-23: `Inventory` serves the last stored snapshot (none before the first one, or without a store).
 #[test]
 fn os_inventory_serves_the_last_stored_snapshot() {
@@ -540,6 +808,70 @@ fn os_inventory_serves_the_last_stored_snapshot() {
         items,
         [("gpu.0.name", "AMD Radeon RX 9070"), ("net.count", "0")]
     );
+    drop(c);
+    server.stop();
+}
+
+/// LE-11 (DEC-173): the reply appends the last-known name of a GPU an older snapshot lists and the latest does not
+/// (the integrated GPU turned off), after the latest snapshot's items; the GPU still listed gets none. A new latest
+/// snapshot that lists it again drops it.
+#[test]
+fn os_inventory_appends_the_last_name_of_a_gpu_the_latest_snapshot_no_longer_lists() {
+    let dir = TestDir::new("ipc-inventory-gone");
+    let db = dir.join("perfy.db");
+    let (server, name) = start(Limits::default(), LiveRing::default(), db.clone());
+    let mut c = client(&name);
+    let dgpu = [
+        ("gpu.0.device", "1002:7550"),
+        ("gpu.0.kind", "discrete"),
+        ("gpu.0.name", "AMD Radeon RX 9070"),
+    ];
+    let mut both = dgpu.to_vec();
+    both.extend([
+        ("gpu.1.device", "1002:13c0"),
+        ("gpu.1.kind", "integrated"),
+        ("gpu.1.name", "AMD Radeon 780M Graphics"),
+    ]);
+    let record = |secs: i64, items: &[(&str, &str)]| {
+        let mut conn = open(&db, Access::ReadWrite).expect("open");
+        let snapshot = perfy_model::inventory::Snapshot::new(
+            Timestamp::from_secs(secs),
+            items
+                .iter()
+                .map(|(k, v)| perfy_model::inventory::Item::new(k, v).expect("item"))
+                .collect(),
+        )
+        .expect("snapshot");
+        perfy_store::inventory::record(&mut conn, &snapshot).expect("record");
+    };
+    record(100, &both);
+    record(200, &dgpu);
+    let items = |c: &mut Client| -> Vec<(String, String)> {
+        let Reply::Inventory(Some(s)) = c.request(Request::Inventory, WAIT).expect("inventory")
+        else {
+            panic!("no snapshot");
+        };
+        s.items
+            .iter()
+            .map(|i| (i.key.as_str().to_owned(), i.value.clone()))
+            .collect()
+    };
+    let owned = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    };
+    let mut expected = owned(&dgpu);
+    expected.extend(owned(&[
+        ("gone.gpu.0.device", "1002:13C0"),
+        ("gone.gpu.0.name", "AMD Radeon 780M Graphics"),
+        ("gone.gpu.0.kind", "integrated"),
+    ]));
+    assert_eq!(items(&mut c), expected);
+    assert_eq!(items(&mut c), expected, "kept for the same snapshot");
+    record(300, &both);
+    assert_eq!(items(&mut c), owned(&both), "listed again: no last name");
     drop(c);
     server.stop();
 }
@@ -932,8 +1264,20 @@ fn a_totals_scan_longer_than_the_query_time_out_still_gives_a_diagnostics_reply(
     );
     std::fs::remove_file(dir.join("slow-scan")).expect("marker removed");
     assert!(totals.wait_idle(), "the cut-short scan ended");
-    let now = std::time::Instant::now() + handlers::TOTALS_RETRY;
-    assert_eq!(totals.get(&db, now).map(|t| t.0), Ok(100), "a later scan");
+    let mut now = std::time::Instant::now() + handlers::TOTALS_RETRY;
+    let mut later = totals.get(&db, now).map(|t| t.0);
+    // #147 (BC-2910): under a full gate's load the later scan, on its below-normal thread, can outlast the test's
+    // 200 ms bound and store nothing; it is asked again at its next retry time, as the service would, until one
+    // finishes.
+    for _ in 0..5 {
+        if later == Ok(100) {
+            break;
+        }
+        assert!(totals.wait_idle(), "the later scan ended");
+        now += handlers::STORED_TOTALS_MAX_AGE;
+        later = totals.get(&db, now).map(|t| t.0);
+    }
+    assert_eq!(later, Ok(100), "a later scan");
     add_chunk(&db, 2, 50);
     assert_eq!(
         totals.get(&db, now).map(|t| t.0),

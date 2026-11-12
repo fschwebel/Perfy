@@ -1,0 +1,188 @@
+## li-ion laptop
+fact battery.0.chemistry = LION
+fact battery.0.design = 57.0 Wh
+fact battery.0.kind = system
+fact battery.0.maker = Cell maker
+fact battery.0.name = Fixture 4-cell
+fact battery.0.units = mWh
+fact battery.count = 1
+fact battery.source = driver
+series power.ac = 0
+series battery.charge = 0.8
+series battery.energy = 144892.80000000002
+series battery.rate = -12.5
+series battery.capacity.full = 181116
+series battery.capacity.design = 205200
+series battery.cycles = 412
+statics Some(Statics { system: 1, relative: false, ups: false, design_mwh: Some(57000), full_mwh: Some(50310), cycles: Some(412), unreported: 0, errors: 0 })
+
+## names refused
+fact battery.0.chemistry = LION
+fact battery.0.design = 57.0 Wh
+fact battery.0.kind = system
+fact battery.0.units = mWh
+fact battery.count = 1
+fact battery.source = driver
+series power.ac = 0
+series battery.charge = 0.8
+series battery.energy = 144892.80000000002
+series battery.rate = -12.5
+series battery.capacity.full = 181116
+series battery.capacity.design = 205200
+series battery.cycles = 412
+statics Some(Statics { system: 1, relative: false, ups: false, design_mwh: Some(57000), full_mwh: Some(50310), cycles: Some(412), unreported: 0, errors: 0 })
+
+## unknown sentinels
+fact battery.0.chemistry = LiP
+fact battery.0.kind = system
+fact battery.0.name = Fixture pouch
+fact battery.0.units = mWh
+fact battery.count = 1
+fact battery.source = driver
+series power.ac = 0
+series battery.charge = none, SampleFlags(0)
+series battery.energy = none, SampleFlags(0)
+series battery.rate = none, SampleFlags(0)
+series battery.capacity.full = none, SampleFlags(0)
+series battery.capacity.design = none, SampleFlags(0)
+series battery.cycles = none, SampleFlags(0)
+statics Some(Statics { system: 1, relative: false, ups: false, design_mwh: None, full_mwh: None, cycles: None, unreported: 0, errors: 0 })
+
+## two batteries
+fact battery.0.chemistry = LiP
+fact battery.0.design = 24.1 Wh
+fact battery.0.kind = system
+fact battery.0.maker = Cell maker
+fact battery.0.name = Fixture internal
+fact battery.0.units = mWh
+fact battery.1.chemistry = LION
+fact battery.1.design = 72.0 Wh
+fact battery.1.kind = system
+fact battery.1.maker = Other maker
+fact battery.1.name = Fixture removable
+fact battery.1.units = mWh
+fact battery.count = 2
+fact battery.source = driver
+series power.ac = 1
+series battery.charge = 0.62
+series battery.energy = 189943.2
+series battery.rate = 30
+series battery.capacity.full = 306360
+series battery.capacity.design = 345960
+statics Some(Statics { system: 2, relative: false, ups: false, design_mwh: Some(96100), full_mwh: Some(85100), cycles: None, unreported: 0, errors: 0 })
+
+## ups desktop
+fact battery.0.chemistry = PbAc
+fact battery.0.design = 90.0 Wh
+fact battery.0.kind = ups
+fact battery.0.maker = UPS maker
+fact battery.0.name = Fixture UPS
+fact battery.0.units = mWh
+fact battery.count = 1
+fact battery.source = driver
+series power.ac = 1
+series battery.charge = 1
+series battery.energy = 324000
+series battery.rate = 0
+series battery.capacity.full = 324000
+series battery.capacity.design = 324000
+series battery.cycles = none, SampleFlags(0)
+statics Some(Statics { system: 1, relative: false, ups: true, design_mwh: Some(90000), full_mwh: Some(90000), cycles: None, unreported: 0, errors: 0 })
+
+## swapped battery
+fact battery.0.chemistry = LION
+fact battery.0.design = 45.0 Wh
+fact battery.0.kind = system
+fact battery.0.maker = Cell maker
+fact battery.0.name = Fixture spare
+fact battery.0.units = mWh
+fact battery.count = 1
+fact battery.source = driver
+series power.ac = 0
+series battery.charge = 0.8
+series battery.energy = 144892.80000000002
+series battery.rate = -12.5
+series battery.capacity.full = 158760
+series battery.capacity.design = 162000
+series battery.cycles = 3
+statics Some(Statics { system: 1, relative: false, ups: false, design_mwh: Some(45000), full_mwh: Some(44100), cycles: Some(3), unreported: 0, errors: 0 })
+
+## removed battery
+fact battery.count = 0
+series: absent (NotPresent): no system battery
+statics None
+
+## open refused
+fact battery.error = CreateFileW failed: win32 0x00000005
+fact battery.source = power manager
+series power.ac = 0
+series battery.charge = 0.8
+series battery.energy = 144892.80000000002
+series battery.rate = -12.5
+statics None
+
+## information refused
+fact battery.0.kind = unreported
+fact battery.0.maker = Cell maker
+fact battery.0.name = Fixture 3-cell
+fact battery.0.refused = DeviceIoControl failed: win32 0x00000001
+fact battery.count = 1
+fact battery.source = power manager
+series power.ac = 0
+series battery.charge = 0.8
+series battery.energy = 144892.80000000002
+series battery.rate = -12.5
+statics Some(Statics { system: 0, relative: false, ups: false, design_mwh: None, full_mwh: None, cycles: None, unreported: 1, errors: 0 })
+
+## information refused
+fact battery.0.kind = unreported
+fact battery.0.maker = Cell maker
+fact battery.0.name = Fixture 3-cell
+fact battery.0.refused = DeviceIoControl failed: win32 0x00000032
+fact battery.count = 1
+fact battery.source = power manager
+series power.ac = 0
+series battery.charge = 0.8
+series battery.energy = 144892.80000000002
+series battery.rate = -12.5
+statics Some(Statics { system: 0, relative: false, ups: false, design_mwh: None, full_mwh: None, cycles: None, unreported: 1, errors: 0 })
+
+## information refused
+fact battery.0.kind = unreported
+fact battery.0.maker = Cell maker
+fact battery.0.name = Fixture 3-cell
+fact battery.0.refused = DeviceIoControl failed: win32 0x00000057
+fact battery.count = 1
+fact battery.source = power manager
+series power.ac = 0
+series battery.charge = 0.8
+series battery.energy = 144892.80000000002
+series battery.rate = -12.5
+statics Some(Statics { system: 0, relative: false, ups: false, design_mwh: None, full_mwh: None, cycles: None, unreported: 1, errors: 0 })
+
+## information refused
+fact battery.0.kind = unreported
+fact battery.0.maker = Cell maker
+fact battery.0.name = Fixture 3-cell
+fact battery.0.refused = DeviceIoControl failed: win32 0x0000007A
+fact battery.count = 1
+fact battery.source = power manager
+series power.ac = 0
+series battery.charge = 0.8
+series battery.energy = 144892.80000000002
+series battery.rate = -12.5
+statics Some(Statics { system: 0, relative: false, ups: false, design_mwh: None, full_mwh: None, cycles: None, unreported: 1, errors: 0 })
+
+## information refused
+fact battery.0.kind = unreported
+fact battery.0.maker = Cell maker
+fact battery.0.name = Fixture 3-cell
+fact battery.0.refused = DeviceIoControl failed: win32 0x000006F8
+fact battery.count = 1
+fact battery.source = power manager
+series power.ac = 0
+series battery.charge = 0.8
+series battery.energy = 144892.80000000002
+series battery.rate = -12.5
+statics Some(Statics { system: 0, relative: false, ups: false, design_mwh: None, full_mwh: None, cycles: None, unreported: 1, errors: 0 })
+

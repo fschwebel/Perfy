@@ -170,7 +170,7 @@ LB-11 Polish | Now, Sensors & coverage | Half-width cards and ragged right edges
 
 LB-12 Polish | Timeline | Lane names, legend and summary (LA-23 persists, plus one new item)
 - What:
-  - Lane names are cut: "Disk D: WD80EAAZ-2CX1..." and "Disk C: Samsung SSD 9100 P..." at 1600 px; "CPU (single
+  - Lane names are cut: "Disk D: <HDD model>..." and "Disk C: <SSD model>..." at 1600 px; "CPU (single
     th...", "Background t..." and "CPU at its tem..." at 1000 px.
   - The legend has no swatch for "No workload", although the summary counts it ("No workload 26 %").
   - The summary nests colons within semicolons.
@@ -181,7 +181,7 @@ LB-12 Polish | Timeline | Lane names, legend and summary (LA-23 persists, plus o
 LB-13 Polish | Sensors & coverage | Inventory values and order
 - What:
   - PATH entry 2 shows the SID "S-1-5-80-32382773..." (LA-24 part persists).
-  - Disk 1 reads "SanDisk Ultra USB 3.0, unknown medium, volumes E:"; Now calls the same stick "E: SanDisk Ultra USB 3.0".
+  - Disk 1 reads "<USB stick model>, unknown medium, volumes E:"; Now calls the same stick "E: <USB stick model>".
   - The inventory lists the disks as E:, D:, C:, while Now and History use C:, D:, E:.
   - Three rows cover one topic: "Page file setting: managed by Windows on all drives", "Page files:
     C:\pagefile.sys" and "Page file: automatic".
@@ -210,7 +210,7 @@ LB-16 Polish | Now | Drive tables: Min and Max columns are not aligned, and the 
 
 LB-17 Polish | Now, History, Settings | Units outside the Settings list and GPU clocks below 1 GHz
 - What:
-  - The RX 9070 reads "Clock 0.04 GHz" and "Memory clock 0.04 GHz" (L-now-02), "0.05 GHz" and "0.12 GHz"
+  - The graphics card reads "Clock 0.04 GHz" and "Memory clock 0.04 GHz" (L-now-02), "0.05 GHz" and "0.12 GHz"
     (S-now-04).
   - History writes "0 bit/s" (L-history-05). Settings lists "kbit/s, Mbit/s, Gbit/s" for network throughput and
     "GHz (MHz in the per-core table)" for clocks.
@@ -265,7 +265,7 @@ Fixes confirmed in this run (0.1.228, dc6795b)
   (L-sensors-04 to L-sensors-06). The SID and "unknown medium" remain (LB-13).
 - LA-27: the overview and the charts use one gap count ("Gaps in range: 2 no data (6 s)").
 - LA-29: "ms, µs below 1 ms, s from 1 s, min and s from 1 min, h and min from 1 h, d and h from 1 d" (L-settings-01).
-- Also seen: BC-375 names the device in the limiters ("GPU AMD Radeon RX 9070 56.1 %", L-advice-03). The Limiter
+- Also seen: BC-375 names the device in the limiters ("GPU <graphics card name> 56.1 %", L-advice-03). The Limiter
   line is on Now. All 18 sources are Ok, and the "Reads" counts are plausible: 467 for the per-second sources at an
   uptime of 7 min 43 s (L-sensors-02). Drive letters and device names appear on Now, History, Timeline and Sensors.
   The agent-fed rows are present: GPU via ADLX, Kraken (coolant 38.9 C, pump 1 560 rpm), board sensors via PawnIO,

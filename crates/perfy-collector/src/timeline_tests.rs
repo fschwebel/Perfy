@@ -270,6 +270,47 @@ fn an_empty_range_says_so() {
     );
 }
 
+/// LE-11 (BC-375): a GPU the latest snapshot no longer lists is named by the last name an older snapshot gave it;
+/// it read "GPU 1 = 1002:7551".
+#[test]
+fn explain_names_a_gone_gpu_by_its_last_known_name() {
+    let h = scenario("timeline-explain-gone-gpu");
+    {
+        let mut conn =
+            perfy_store::db::open(&h.dir.join("perfy.db"), perfy_store::db::Access::ReadWrite)
+                .expect("open");
+        let dgpu = [
+            ("gpu.0.device", "1002:7550"),
+            ("gpu.0.name", "AMD Radeon RX 9070"),
+        ];
+        let mut both = dgpu.to_vec();
+        both.extend([
+            ("gpu.1.device", "1002:7551"),
+            ("gpu.1.name", "AMD Radeon 780M Graphics"),
+        ]);
+        for (secs, items) in [(-100, both), (0, dgpu.to_vec())] {
+            let items = items
+                .iter()
+                .map(|(k, v)| perfy_model::inventory::Item::new(k, v).expect("item"))
+                .collect();
+            let snapshot =
+                perfy_model::inventory::Snapshot::new(at(secs), items).expect("snapshot");
+            perfy_store::inventory::record(&mut conn, &snapshot).expect("record");
+        }
+    }
+    let view = StoreView::open(&h.dir.join("perfy.db")).expect("view");
+    let text = render_explain(&view, at(150), &perfy_analyze::ClassifierConfig::default())
+        .expect("explain");
+    let header = text
+        .lines()
+        .find(|l| l.starts_with("resources: GPU 0"))
+        .expect("the resource header");
+    assert!(
+        header.contains("GPU 0 = AMD Radeon RX 9070, GPU 1 = AMD Radeon 780M Graphics"),
+        "{header}"
+    );
+}
+
 /// The trace header names a GPU by the name the inventory gives its PCI ids, not by the ids (`1002:7550`); a
 /// GPU the inventory does not name keeps its ids.
 #[test]

@@ -1,6 +1,6 @@
-# Inventory fixture "this machine, M2b collector": the keys the M2b collector writes today, as measured on
-# 2026-10-04 by hw_this_machines_inventory, generalised and scrubbed (monitor, PATH folders and the service SID
-# replaced; no serial, UUID, MAC or user name). The service-SID folder uses the M2b acl text.
+# Inventory fixture "this machine, M2b collector": the reference desktop (dummy values) with the keys the M2b
+# collector writes, in the layout hw_this_machines_inventory reads (monitor, PATH folders and the service SID are
+# placeholders; no serial, UUID, MAC or user name). The service-SID folder uses the M2b acl text.
 display.0.edid = 1.4
 display.0.mode = 3840x2160 60.00 Hz
 display.0.monitor = ABC 1234

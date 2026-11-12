@@ -355,7 +355,7 @@ fn unaudited(log: &Logger, key: &str, name: &str, build: Build) {
         log.warn(
             key,
             &format!(
-                "{name} {version} (SHA-256 {}): accepted by signer and version window, not the audited build",
+                "{name} {version} (SHA-256 {}): accepted by signer and version window, not an audited build",
                 perfy_win::sha256::hex(&sha256)
             ),
         );
@@ -794,7 +794,7 @@ mod tests {
         ];
         let (mut decls, slots) = declare(&gpus);
         let pnps: Vec<String> = gpus.iter().map(|g| g.pnp.clone()).collect();
-        let ranges = [(Some(334.0), Some(110.0)), (None, None)];
+        let ranges = [(Some(242.0), Some(110.0)), (None, None)];
         let tuned = PowerLimit {
             range: IntRange {
                 min: -30,
@@ -827,7 +827,7 @@ mod tests {
             .find(|v| v.metric == AgentMetric::PowerLimit)
             .expect("cap value");
         assert_eq!(cap.gpu, 0);
-        assert!((cap.value - 303.6).abs() < 0.1, "{}", cap.value);
+        assert!((cap.value - 220.0).abs() < 0.1, "{}", cap.value);
         assert!(AgentMessage::Gpus(decls).to_payload().is_ok(), "canonical");
         // A failed tuning read at open, for each GPU or as a whole (no list): no power limit; the hotspot limit is
         // the sensor range's, so it is declared and sent all the same (N4-GPUCAP-02).
@@ -889,7 +889,7 @@ mod tests {
         let gpus = [facts(a, &["GPUUsage"]), facts(b, &["GPUUsage"])];
         let (mut decls, slots) = declare(&gpus);
         let pnps: Vec<String> = gpus.iter().map(|g| g.pnp.clone()).collect();
-        let ranges = [(Some(334.0), Some(110.0)), (Some(334.0), Some(110.0))];
+        let ranges = [(Some(242.0), Some(110.0)), (Some(242.0), Some(110.0))];
         let at = |current_pct: i32| {
             Ok(Some(PowerLimit {
                 range: IntRange {
@@ -927,7 +927,7 @@ mod tests {
             decls.len(),
             Ok(vec![lim(a, at(10)), lim(b, at(0))]),
         );
-        assert!((moved[0].0.expect("A") - 334.0).abs() < 0.1, "{moved:?}");
+        assert!((moved[0].0.expect("A") - 242.0).abs() < 0.1, "{moved:?}");
         // A failed read: no power cap at all, never the last value; the hotspot limits stay (sensor ranges).
         let failed = recaps(&pnps, &ranges, &slots, decls.len(), Err(-1));
         assert_eq!(failed, [(None, Some(110.0)), (None, Some(110.0))]);
@@ -983,7 +983,7 @@ mod tests {
         let gpus = [facts(a, &["GPUUsage"]), facts(b, &["GPUUsage"])];
         let (mut decls, slots) = declare(&gpus);
         let pnps: Vec<String> = gpus.iter().map(|g| g.pnp.clone()).collect();
-        let ranges = [(Some(334.0), Some(110.0)), (None, None)];
+        let ranges = [(Some(242.0), Some(110.0)), (None, None)];
         // At open the tuning read failed: the hotspot limit only.
         let caps = add_caps(&mut decls, &slots, &caps_of(&pnps, &ranges, &[]));
         assert!(
@@ -1037,7 +1037,7 @@ mod tests {
         assert!(
             sent.iter().any(|v| v.gpu == 0
                 && v.metric == AgentMetric::PowerLimit
-                && (v.value - 303.6).abs() < 0.1),
+                && (v.value - 220.0).abs() < 0.1),
             "{sent:?}"
         );
         // The same answer again: no new declaration.
@@ -1138,10 +1138,11 @@ mod hw_tests {
     use super::*;
     use perfy_win::d3dkmt;
 
-    const RX_9070_XT: &str = "DEV_7550";
+    const RX_9070: &str = "DEV_7550";
     const IGPU: &str = "DEV_13C0";
 
-    /// This machine's profile (`tests/machines/`): whether the integrated GPU is on.
+    /// This machine's profile (`tests/machines/profile.rs`, read at run time): whether the integrated GPU is on, and
+    /// the discrete GPU's board-power sensor maximum.
     #[path = "../../../../../tests/machines/profile.rs"]
     mod machine_profile;
 
@@ -1175,12 +1176,15 @@ mod hw_tests {
         const MIB: f64 = 1_048_576.0;
         match (gpu, metric) {
             (_, AgentMetric::Usage | AgentMetric::FanDuty) => (0.0, 1.0),
-            (RX_9070_XT, AgentMetric::Clock) => (0.0, 4450e6),
-            (RX_9070_XT, AgentMetric::MemoryClock) => (0.0, 3000e6),
-            (RX_9070_XT, AgentMetric::BoardPower) => (0.0, 334.0),
-            (RX_9070_XT, AgentMetric::FanSpeed) => (0.0, 6600.0),
-            (RX_9070_XT, AgentMetric::VramUsed) => (0.0, 16_304.0 * MIB),
-            (RX_9070_XT, AgentMetric::Voltage) => (0.0, 1.2),
+            (RX_9070, AgentMetric::Clock) => (0.0, 4450e6),
+            (RX_9070, AgentMetric::MemoryClock) => (0.0, 3000e6),
+            (RX_9070, AgentMetric::BoardPower) => (
+                0.0,
+                machine_profile::this_machine().discrete_gpu_number("board_power_w_max"),
+            ),
+            (RX_9070, AgentMetric::FanSpeed) => (0.0, 6600.0),
+            (RX_9070, AgentMetric::VramUsed) => (0.0, 16_304.0 * MIB),
+            (RX_9070, AgentMetric::Voltage) => (0.0, 1.2),
             (IGPU, AgentMetric::VramUsed) => (0.0, 2048.0 * MIB),
             (IGPU, AgentMetric::Clock | AgentMetric::MemoryClock) => (0.0, 4000e6),
             (IGPU, AgentMetric::Voltage) => (0.0, 1.55),
@@ -1233,17 +1237,17 @@ mod hw_tests {
                 .find(|(pnp, _, _)| pnp.contains(id))
                 .unwrap_or_else(|| panic!("no {id} in {read:?}"))
         };
-        let (_, dgpu_declared, dgpu) = find(RX_9070_XT);
+        let (_, dgpu_declared, dgpu) = find(RX_9070);
         assert_eq!(dgpu_declared.len(), 11, "{dgpu_declared:?}");
         let checked = if machine_profile::this_machine().integrated_gpu_on() {
-            vec![RX_9070_XT, IGPU]
+            vec![RX_9070, IGPU]
         } else {
             assert!(
                 read.iter().all(|(pnp, _, _)| !pnp.contains(IGPU)),
-                "the machine profile says the integrated GPU is switched off, but ADLX lists it: set `enabled` in \
-                 tests/machines/msi-mpg-x870e-carbon-wifi-ryzen9-9950x3d.toml"
+                "the machine profile says the integrated GPU is switched off, but ADLX lists it: set `enabled` in {}",
+                machine_profile::path().display()
             );
-            vec![RX_9070_XT]
+            vec![RX_9070]
         };
         for id in checked {
             let (_, declared, values) = find(id);
@@ -1300,14 +1304,14 @@ mod hw_tests {
         let (decls, slots) = declare(&gpus);
         let i = gpus
             .iter()
-            .position(|g| g.pnp.contains(RX_9070_XT))
+            .position(|g| g.pnp.contains(RX_9070))
             .and_then(|p| slots[p])
             .expect("the RX 9070");
         std::thread::sleep(Duration::from_millis(1100));
         let mut errors = Vec::new();
         for _ in 0..5 {
             let sample = m.sample().unwrap();
-            let reference = resident_local(RX_9070_XT);
+            let reference = resident_local(RX_9070);
             let used = values(&sample, &slots, &decls)
                 .into_iter()
                 .find(|v| v.gpu == i && v.metric == AgentMetric::VramUsed)

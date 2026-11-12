@@ -148,6 +148,8 @@ pub const STAGE_GET_PLATFORM: i32 = 1;
 pub const STAGE_INIT: i32 = 2;
 pub const STAGE_GET_DEVICE: i32 = 3;
 pub const STAGE_DONE: i32 = 4;
+/// [`Shim::read_cpu_diag`]: `GetCPUParameters` (#148).
+pub const STAGE_READ: i32 = 5;
 
 /// `PERFY_RM_EVENT_*`.
 pub const EVENT_DEBUG_STRING: u32 = 1;
@@ -250,10 +252,37 @@ impl InitDiag {
             STAGE_INIT => "Init",
             STAGE_GET_DEVICE => "GetDevice",
             STAGE_DONE => "done",
+            STAGE_READ => "GetCPUParameters",
             _ => "unknown",
         }
     }
 }
+
+/// `PERFY_RM_NOT_CALLED`: an identity getter that was not called (an earlier one threw).
+pub const NOT_CALLED: i32 = i32::MIN;
+
+/// Mirror of `PerfyRmCpuIdentity` (#148): the CPU device's read-only identity getters. Each status is the
+/// getter's return value (`ICPUEx.h` documents 0 success and -1 failure; any other value is kept as returned) or
+/// [`NOT_CALLED`]; a value means
+/// something only with status 0.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuIdentity {
+    pub core_count_status: i32,
+    pub core_count: u32,
+    pub family_status: i32,
+    pub family: u32,
+    pub model_status: i32,
+    pub model: u32,
+    pub stepping_status: i32,
+    pub stepping: u32,
+}
+
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<CpuIdentity>() == 32);
+    assert!(offset_of!(CpuIdentity, stepping) == 28);
+};
 
 /// Failure of a shim call (the `PERFY_RM_E_*` codes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,6 +326,15 @@ impl ShimError {
     }
 }
 
+/// The marker of a build that carries the shim (feature `rmsdk`), empty otherwise. `perfy-broker --version` and
+/// rm_probe's report print it, so its bytes stay in the executable; `cargo xtask msi` and `cargo xtask hardening`
+/// look for them (`RMSDK_MARKER`, xtask/src/msi.rs), since the C++ runtime is linked into the executable (DEC-186)
+/// and no import shows the shim any more.
+#[cfg(feature = "rmsdk")]
+pub const SHIM_MARKER: &str = "perfy-rmsdk-shim/1";
+#[cfg(not(feature = "rmsdk"))]
+pub const SHIM_MARKER: &str = "";
+
 #[cfg(feature = "rmsdk")]
 mod ffi {
     use super::CpuRecord;
@@ -309,6 +347,8 @@ mod ffi {
         pub fn perfy_rm_init_diag(get_platform: *mut c_void, diag: *mut super::InitDiag) -> i32;
         pub fn perfy_rm_diag_info(out: *mut u32);
         pub fn perfy_rm_read_cpu(out: *mut CpuRecord) -> i32;
+        pub fn perfy_rm_read_cpu_diag(out: *mut CpuRecord, diag: *mut super::InitDiag) -> i32;
+        pub fn perfy_rm_cpu_identity(out: *mut super::CpuIdentity) -> i32;
         pub fn perfy_rm_shutdown() -> i32;
         pub safe fn perfy_rm_seh_code() -> u32;
         pub fn perfy_rm_abi_info(out: *mut u32);
@@ -444,6 +484,56 @@ impl Shim {
     /// Without feature `rmsdk`: unreachable in practice ([`Shim::init`] never succeeds).
     #[cfg(not(feature = "rmsdk"))]
     pub fn read_cpu(&mut self) -> Result<Box<CpuRecord>, ShimError> {
+        Err(ShimError::BuiltWithoutFeature)
+    }
+
+    /// [`Shim::read_cpu`] with diagnostics (#148, `rm_probe` only): the first-chance events (exceptions and
+    /// `OutputDebugString` texts of every thread) seen while `GetCPUParameters` ran, `GetLastError` right after
+    /// it and its duration (in `InitDiag::last_error` and `init_ms`; stage [`STAGE_READ`]). The diagnostics are
+    /// returned whatever the outcome.
+    #[cfg(feature = "rmsdk")]
+    pub fn read_cpu_diag(&mut self) -> (Result<Box<CpuRecord>, ShimError>, Box<InitDiag>) {
+        let mut record = Box::new(CpuRecord::zeroed());
+        let mut diag = Box::new(InitDiag::zeroed());
+        // SAFETY: `record` and `diag` are valid, writable values whose layouts match PerfyRmCpuRecord and
+        // PerfyRmInitDiag (size and offsets asserted on both sides); `&mut self` serialises shim calls.
+        let code = unsafe { ffi::perfy_rm_read_cpu_diag(&mut *record, &mut *diag) };
+        if code != 0 {
+            let e = ShimError::from_code(code, record.sdk_status, ffi::perfy_rm_seh_code());
+            return (Err(e), diag);
+        }
+        if record.abi_version != ABI_VERSION {
+            return (Err(ShimError::Unknown(-1)), diag);
+        }
+        (Ok(record), diag)
+    }
+
+    /// Without feature `rmsdk`: unreachable in practice ([`Shim::init`] never succeeds).
+    #[cfg(not(feature = "rmsdk"))]
+    pub fn read_cpu_diag(&mut self) -> (Result<Box<CpuRecord>, ShimError>, Box<InitDiag>) {
+        (
+            Err(ShimError::BuiltWithoutFeature),
+            Box::new(InitDiag::zeroed()),
+        )
+    }
+
+    /// The CPU device's identity through its read-only getters (#148, `rm_probe` only). `Err` only when the shim
+    /// call itself failed (a getter's failure is its status in the record).
+    #[cfg(feature = "rmsdk")]
+    pub fn cpu_identity(&mut self) -> Result<CpuIdentity, ShimError> {
+        let mut out = CpuIdentity::default();
+        // SAFETY: `out` is a valid, writable CpuIdentity whose layout matches PerfyRmCpuIdentity (size and
+        // offsets asserted on both sides); `&mut self` serialises shim calls.
+        let code = unsafe { ffi::perfy_rm_cpu_identity(&mut out) };
+        if code != 0 {
+            return Err(ShimError::from_code(code, 0, ffi::perfy_rm_seh_code()));
+        }
+        Ok(out)
+    }
+
+    /// Without feature `rmsdk`: unreachable in practice ([`Shim::init`] never succeeds).
+    #[cfg(not(feature = "rmsdk"))]
+    pub fn cpu_identity(&mut self) -> Result<CpuIdentity, ShimError> {
         Err(ShimError::BuiltWithoutFeature)
     }
 }
@@ -720,6 +810,61 @@ mod tests {
 
         perfy_rm_fake_set_mode(4); // GetCPUParameters returns -1
         assert_eq!(shim.read_cpu().unwrap_err(), ShimError::Sdk(-1));
+
+        // #148: a failing read with diagnostics records what the SDK said while it failed.
+        perfy_rm_fake_set_mode(10);
+        let (r, d) = shim.read_cpu_diag();
+        assert_eq!(r.unwrap_err(), ShimError::Sdk(-1));
+        assert_eq!(
+            (d.stage, d.result, d.last_error, d.init_returned),
+            (STAGE_READ, 5, 31, -1)
+        );
+        assert_eq!(d.stage_name(), "GetCPUParameters");
+        let texts: Vec<String> = d
+            .events()
+            .iter()
+            .filter(|e| e.kind == EVENT_DEBUG_STRING)
+            .map(DiagEvent::text)
+            .collect();
+        assert_eq!(texts, ["fake: metrics table not ready"]);
+        assert!(
+            d.events()
+                .iter()
+                .any(|e| e.kind == EVENT_EXCEPTION && e.code == 0xE06D_7363 && e.origin != 0),
+            "a C++ exception caught inside the read is seen: {:?}",
+            d.events()
+        );
+        perfy_rm_fake_set_mode(0);
+        let (r, d) = shim.read_cpu_diag();
+        assert_eq!(r.unwrap().ppt_value, 88.5);
+        assert_eq!((d.stage, d.result, d.events_seen), (STAGE_READ, 0, 0));
+        // The identity getters: values with status 0; failures and a throw keep their statuses.
+        assert_eq!(
+            shim.cpu_identity().unwrap(),
+            CpuIdentity {
+                core_count_status: 0,
+                core_count: 16,
+                family_status: 0,
+                family: 0x1A,
+                model_status: 0,
+                model: 0x44,
+                stepping_status: 0,
+                stepping: 0,
+            }
+        );
+        perfy_rm_fake_set_mode(11);
+        let id = shim.cpu_identity().unwrap();
+        assert_eq!(
+            (
+                id.core_count_status,
+                id.family_status,
+                id.model_status,
+                id.stepping_status
+            ),
+            (-1, 4, -1, -1)
+        );
+        perfy_rm_fake_set_mode(12);
+        assert_eq!(shim.cpu_identity().unwrap_err(), ShimError::CppException);
         perfy_rm_fake_set_mode(5); // GetCPUParameters throws
         assert_eq!(shim.read_cpu().unwrap_err(), ShimError::CppException);
 
@@ -772,6 +917,38 @@ mod tests {
         // SAFETY: as above.
         let again = unsafe { Shim::init(fake) };
         assert_eq!(again.unwrap_err(), ShimError::Poisoned);
+    }
+
+    /// Review L3 of #148: the diagnostic exports (the identity getters and the read with a vectored handler) are
+    /// for `rm_probe` only. The shim library is linked into the broker too, so a source scan keeps every broker
+    /// source (`src/main.rs`, `src/broker/`) from calling them; using them there needs a change of this test and
+    /// its review.
+    #[test]
+    fn the_broker_never_calls_the_probe_only_diagnostics() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src.join("main.rs")];
+        for entry in std::fs::read_dir(src.join("broker")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+        assert!(files.len() > 10, "{files:?}");
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap();
+            for call in [
+                "cpu_identity(",
+                "read_cpu_diag(",
+                "perfy_rm_cpu_identity",
+                "perfy_rm_read_cpu_diag",
+            ] {
+                assert!(
+                    !text.contains(call),
+                    "{}: calls {call}, a probe-only diagnostic",
+                    path.display()
+                );
+            }
+        }
     }
 
     /// C++ source `src` with its comments and the text of its string and character literals blanked (one blank
@@ -846,17 +1023,22 @@ mod tests {
 
     /// BC-2630 (the class of N4-GPUCAP-07, DEC-107): the shim calls only the SDK members it needs to read: the
     /// platform's `Init`, `GetIDeviceManager` and `UnInit`, the device manager's `GetDevice`, the device's `GetType`
-    /// and the CPU's `GetCPUParameters`. The CPU interface also has setters (tuning writes); a source scan of
+    /// and the CPU's `GetCPUParameters`, with `GetCoreCount`, `GetFamily`, `GetModel` and `GetStepping` for the
+    /// probe's identity check (#148). The CPU interface also has setters (tuning writes); a source scan of
     /// `shim/rm_shim.cpp` (comments and literals blanked) fails on any other member call, so one needs a deliberate
     /// change of this list and its review.
     #[test]
     fn the_shim_calls_only_the_listed_sdk_readers() {
-        const ALLOWED: [&str; 6] = [
+        const ALLOWED: [&str; 10] = [
             "Init",
             "GetIDeviceManager",
             "GetDevice",
             "GetType",
             "GetCPUParameters",
+            "GetCoreCount",
+            "GetFamily",
+            "GetModel",
+            "GetStepping",
             "UnInit",
         ];
         let found = member_calls(&cpp_code(include_str!("../shim/rm_shim.cpp")));

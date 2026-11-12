@@ -159,7 +159,7 @@ One token reads every resident weight once. With `b_v` bytes in VRAM and `b_r` b
 
 - Fixtures: F11 (partial offload) plus new ones built from S4 traces: model in VRAM (generation bandwidth-bound),
   model 1.3 × VRAM (offload), CPU only, iGPU selected, a game holding VRAM while a model loads.
-- S4 on this machine (Ollama and LM Studio): run A calibrates the [P] thresholds; run B must give the same labels. The
+- S4 (Ollama and LM Studio): run A calibrates the [P] thresholds; run B must give the same labels. The
   user reads the runtime's tokens per second; the ceiling must be above it, and the ratio is recorded per placement.
 - NVIDIA: NVML exposes memory-controller use and PCIe throughput directly; it joins with the compatibility plan.
 

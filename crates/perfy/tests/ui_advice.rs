@@ -230,18 +230,22 @@ fn day0_items_are_ordered_by_state() {
     }
 }
 
-/// UIR-D19, H2-05: a score is shown as a rank in its section, the reason for the order in words in the hover text and
-/// the description (no score, no formula).
+/// UIR-D19, H2-05, LV-11: a score is shown as a rank, the item's place among the ranked items shown in its section,
+/// so the ranks follow the list from 1 (the fixture lists GAME.vram, free to act on, above GAME.display, of medium
+/// cost with a higher score: it read "Rank 2 of 2" above "Rank 1 of 2"); the reason for the order in words in the
+/// hover text and the description (no score, no formula).
 #[test]
 fn scores_are_ranks_with_the_reason_in_words_in_the_description() {
     let h = advice_harness(DARK);
-    assert_eq!(value_of(&h, "GAME.display rank"), "Rank 1 of 2 in Gaming");
-    assert_eq!(value_of(&h, "GAME.vram rank"), "Rank 2 of 2 in Gaming");
+    assert_eq!(value_of(&h, "GAME.vram rank"), "Rank 1 of 2 in Gaming");
+    assert_eq!(value_of(&h, "GAME.display rank"), "Rank 2 of 2 in Gaming");
+    let top = |name: &str| h.get_by_label(name).rect().top();
+    assert!(top("GAME.vram rank") < top("GAME.display rank"));
     let node = h.get_by_label("GAME.display rank");
     let description = node.accesskit_node().description().unwrap_or_default();
-    assert!(
-        description.starts_with("Ranked by how much of the time this limited the workload"),
-        "{description}"
+    assert_eq!(
+        description,
+        perfy::ui::pages::advice::rank_reason(2, "in Gaming")
     );
     for internal in ["Score", "score", "×", "/ (1 + cost)", "="] {
         assert!(!description.contains(internal), "{internal}: {description}");

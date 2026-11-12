@@ -346,6 +346,41 @@ mod nct {
             assert!(plausible(duty(hi), range::DUTY));
         }
     }
+
+    /// BC-287: the MSI 800-series boards, by the chipset in their SMBIOS product, alone or with the form-factor
+    /// letter, follow the checked layout.
+    #[test]
+    fn the_800_series_boards_are_in_the_checked_family() {
+        let family = [
+            "MPG X870E CARBON WIFI (MS-7E49)",
+            "PRO X870-P WIFI (MS-7E47)",
+            "PRO B850M-A WIFI (MS-7E70)",
+            "MAG B840 GAMING (MS-7E99)",
+            "MEG Z890 ACE (MS-7E22)",
+            "MPG Z890I EDGE TI WIFI (MS-7E30)",
+            "PRO B860M-A WIFI (MS-7E40)",
+            "pro h810m-b (ms-7e41)",
+        ];
+        let outside: Vec<&str> = family.into_iter().filter(|p| !msi_800_series(p)).collect();
+        assert_eq!(outside, Vec::<&str>::new());
+    }
+
+    /// BC-287: other chipsets, and a chipset token inside a longer word, are not the checked family.
+    #[test]
+    fn other_boards_are_not_in_the_checked_family() {
+        let others = [
+            "MAG B650 TOMAHAWK WIFI (MS-7D75)",
+            "MPG X670E CARBON WIFI (MS-7D70)",
+            "PRO Z790-A WIFI (MS-7E07)",
+            "B8500 (MS-7Z99)",
+            "XB850 (MS-7Z98)",
+            "X870X (MS-7Z97)",
+            "B850MX (MS-7Z96)",
+            "",
+        ];
+        let inside: Vec<&str> = others.into_iter().filter(|p| msi_800_series(p)).collect();
+        assert_eq!(inside, Vec::<&str>::new());
+    }
 }
 
 mod zen {
@@ -698,10 +733,10 @@ mod cooler {
         assert_eq!(s.fan_duty, Some(0.4));
     }
 
-    /// The unsolicited report of this machine's Kraken 2023 (header 0x75 0x02; the status fields of a live read
-    /// on 2026-10-05, the undecoded bytes 2-14 zeroed): 38.6 °C, pump 1560 rpm at 35 %, fan 671 rpm at 35 %.
+    /// The unsolicited report of a Kraken 2023 (header 0x75 0x02; the status fields of a live read,
+    /// the undecoded bytes 2-14 zeroed): 38.6 °C, pump 1560 rpm at 35 %, fan 671 rpm at 35 %.
     #[test]
-    fn the_unsolicited_report_of_this_unit_decodes() {
+    fn the_unsolicited_report_of_a_kraken_2023_decodes() {
         let mut r = vec![0u8; 64];
         r[..2].copy_from_slice(&[0x75, 0x02]);
         r[15..27].copy_from_slice(&[
@@ -772,6 +807,74 @@ mod cooler {
             (s.pump_speed, s.pump_duty, s.fan_speed, s.fan_duty),
             (Some(65_534.0), Some(2.54), Some(255.0), Some(0.0))
         );
+    }
+
+    /// Every model of the Kraken 2023 layout is recognised by its product ID and named (sensors.md §11).
+    #[test]
+    fn each_listed_product_id_is_recognised_and_named() {
+        let named: Vec<(u16, Option<&str>)> = [0x300E, 0x300C, 0x3012, 0x3014, 0x3008]
+            .into_iter()
+            .map(|id| (id, model(id)))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (0x300E, Some("NZXT Kraken 2023")),
+                (0x300C, Some("NZXT Kraken 2023 Elite")),
+                (0x3012, Some("NZXT Kraken 2024 Elite RGB")),
+                (0x3014, Some("NZXT Kraken 2024 Plus")),
+                (0x3008, Some("NZXT Kraken Z53/Z63/Z73")),
+            ]
+        );
+    }
+
+    /// The X53/X63/X73 (0x2007, 0x2014) stream only after an initialisation command Perfy never sends, and other
+    /// NZXT products are not coolers Perfy reads: none of them is a model.
+    #[test]
+    fn other_nzxt_product_ids_are_not_models() {
+        let named: Vec<u16> = [0x2007, 0x2014, 0x0000, 0x300D, 0x3010, 0xFFFF]
+            .into_iter()
+            .filter(|id| model(*id).is_some())
+            .collect();
+        assert_eq!(named, Vec::<u16>::new());
+    }
+
+    /// A status detail names its model by its prefix, the longest name first; other text names none.
+    #[test]
+    fn a_detail_names_its_model() {
+        let found: Vec<Option<&str>> = [
+            "NZXT Kraken 2023 Elite: no status report from the cooler yet",
+            "NZXT Kraken 2023: read failed",
+            "NZXT Kraken 2023",
+            "NZXT Kraken 20231: other",
+            "no supported NZXT Kraken",
+            "",
+        ]
+        .into_iter()
+        .map(model_in)
+        .collect();
+        assert_eq!(
+            found,
+            [
+                Some("NZXT Kraken 2023 Elite"),
+                Some("NZXT Kraken 2023"),
+                Some("NZXT Kraken 2023"),
+                None,
+                None,
+                None
+            ]
+        );
+    }
+
+    /// The models share one decoder: a report sent unsolicited (0x75 0x02) and one answering the status request
+    /// (0x75 0x01, the header the sources give for the other models) read alike.
+    #[test]
+    fn the_status_report_reads_the_same_for_both_headers() {
+        let mut solicited = report();
+        solicited[1] = 0x01;
+        let mut unsolicited = report();
+        unsolicited[1] = 0x02;
+        assert_eq!(status(&solicited), status(&unsolicited));
     }
 
     /// SG5-06 (SG5-F07, SG5-F21): the cooler module builds no output report: no query type, no command bytes,

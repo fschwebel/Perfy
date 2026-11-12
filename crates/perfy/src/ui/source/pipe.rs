@@ -5,17 +5,20 @@
 //! Endpoints: the installed service (`Perfy.Ui.v1`, [`ServerCheck::collector_service`]) or, in debug builds only, a
 //! console host (`perfy-dev-*` / `perfy-test-*`, owned by the current user, [`ServerCheck::console_host`]).
 //!
-//! Protocol (ipc.md §2.3): the source sends this build's `Hello` (protocol 6). A server that refuses it and states
-//! protocol 2 to 5 with this build's id is the older service between an upgrade of the files and its restart: the
+//! Protocol (ipc.md §2.3): the source sends this build's `Hello` (protocol 7). A server that refuses it and states
+//! protocol 2 to 6 with this build's id is the older service between an upgrade of the files and its restart: the
 //! source connects again with a `Hello` of that protocol and keeps working with its requests; the newer requests (v3:
-//! process rows, Timeline, Explain, Health, column means; v4: Sessions; v5: the Advice evaluation times) then answer
-//! `Unsupported` with [`super::older_service`]'s sentence. The column means come with their sample counts over
-//! protocol 6 (`QuerySeriesCoverage`) and without them over protocol 3 to 5 (`QuerySeriesMeans`).
+//! process rows, Timeline, Explain, Health, column means; v4: Sessions; v5: the Advice evaluation times; v7: the
+//! history and recording settings) then answer `Unsupported` with [`super::older_service`]'s sentence, and nothing is
+//! sent. The column means come with their sample counts over protocol 6 and later (`QuerySeriesCoverage`) and
+//! without them over protocol 3 to 5 (`QuerySeriesMeans`).
 
 use super::{DataSource, ErrorKind, SourceError, TopProcesses};
 use perfy_ipc::client::{Client, ServerCheck};
 use perfy_ipc::name::{UI_PIPE, check_console_name};
 use perfy_model::process::{Activity, ProcessSection};
+use perfy_model::retention::Choice;
+use perfy_wire::settings::SettingsReply;
 use perfy_wire::ui::{
     CatalogReply, ClientKind, DiagnosticsReply, Hello, HelloAck, InventorySnapshot,
     OLDEST_PROTO_VERSION, PROTO_VERSION, Push, Reply, Request, SeriesData, SeriesQuery,
@@ -180,6 +183,8 @@ fn unexpected(what: &str, reply: &Reply) -> SourceError {
         Reply::Sessions(_) => "Sessions",
         Reply::AdviceStatus(_) => "AdviceStatus",
         Reply::SeriesCoverage(_) => "SeriesCoverage",
+        Reply::Settings(_) => "Settings",
+        Reply::HistorySpan(_) => "HistorySpan",
     };
     SourceError::new(ErrorKind::Server, &format!("{name} in reply to {what}"))
 }
@@ -355,6 +360,39 @@ impl DataSource for PipeSource {
             other => Err(unexpected("AdviceStatus", &other)),
         }
     }
+
+    fn settings(&mut self) -> Result<SettingsReply, SourceError> {
+        self.settings_request(Request::Settings, "Settings")
+    }
+
+    fn set_retention(&mut self, choice: Choice) -> Result<SettingsReply, SourceError> {
+        self.settings_request(Request::SetRetention { choice }, "SetRetention")
+    }
+
+    fn history_span(&mut self) -> Result<perfy_wire::settings::HistorySpan, SourceError> {
+        match self.request_since(8, Request::HistorySpan, "the age of the stored history")? {
+            Reply::HistorySpan(s) => Ok(s),
+            other => Err(unexpected("HistorySpan", &other)),
+        }
+    }
+
+    fn set_recording(&mut self, on: bool) -> Result<SettingsReply, SourceError> {
+        self.settings_request(Request::SetRecording { on }, "SetRecording")
+    }
+}
+
+impl PipeSource {
+    /// A protocol 7 settings request, answered with `Settings` (#87, #88).
+    fn settings_request(
+        &mut self,
+        request: Request,
+        name: &str,
+    ) -> Result<SettingsReply, SourceError> {
+        match self.request_since(7, request, "the history and recording settings")? {
+            Reply::Settings(s) => Ok(*s),
+            other => Err(unexpected(name, &other)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -433,6 +471,21 @@ mod tests {
                         },
                         false,
                     ),
+                    // The protocol 7 collector before the settings step (S6) refuses the settings requests so.
+                    Request::Settings
+                    | Request::SetRetention { .. }
+                    | Request::SetRecording { .. }
+                        if proto >= 7 =>
+                    {
+                        (
+                            ServerMessage::Error(ErrorReply {
+                                req_id: Some(req_id),
+                                code: ErrorCode::Unavailable,
+                                detail: "this service does not serve the settings yet".to_owned(),
+                            }),
+                            false,
+                        )
+                    }
                     _ => (
                         ServerMessage::Error(ErrorReply {
                             req_id: Some(req_id),
@@ -630,6 +683,62 @@ mod tests {
         let (data, means) = s.query_series_means(&query).expect("means");
         assert_eq!(data.tier, perfy_wire::ui::Tier::Minute);
         assert_eq!(means.counts, None);
+        assert_eq!(
+            s.status().expect("still connected").state,
+            ServiceState::Running
+        );
+        drop(s);
+        server.stop();
+    }
+
+    /// #87, #88: over protocol 6 the settings requests say that the service is older without reaching it (the
+    /// service would close the connection as malformed); the connection stays usable.
+    #[test]
+    fn os_an_older_service_is_sent_no_settings_request() {
+        let name = perfy_ipc::name::test_name();
+        let server = old_server(&name, perfy_wire::BUILD_ID, 6);
+        let mut s = source(&name);
+        assert_eq!(s.connect().expect("connects").proto_version, 6);
+        let errors = [
+            s.settings().expect_err("no settings over protocol 6"),
+            s.set_retention(Choice::OneWeek)
+                .expect_err("no change over protocol 6"),
+            s.set_recording(false)
+                .expect_err("no change over protocol 6"),
+        ];
+        for e in errors {
+            assert_eq!(e.kind, ErrorKind::Unsupported);
+            assert!(
+                e.detail
+                    .contains("the history and recording settings needs the upgraded service"),
+                "{}",
+                e.detail
+            );
+        }
+        assert_eq!(
+            s.status().expect("still connected").state,
+            ServiceState::Running
+        );
+        drop(s);
+        server.stop();
+    }
+
+    /// #87, #88: a protocol 7 service that does not serve the settings yet refuses them with `Unavailable`; the
+    /// window reads that as "not served", not as a busy service, and the connection stays.
+    #[test]
+    fn os_a_service_that_does_not_serve_the_settings_says_so() {
+        let name = perfy_ipc::name::test_name();
+        let server = old_server(&name, perfy_wire::BUILD_ID, PROTO_VERSION);
+        let mut s = source(&name);
+        assert_eq!(s.connect().expect("connects").proto_version, PROTO_VERSION);
+        let e = s.settings().expect_err("not served");
+        assert!(e.not_served(), "{e:?}");
+        assert!(
+            e.detail.contains("does not serve the settings yet"),
+            "{}",
+            e.detail
+        );
+        assert!(s.set_recording(false).expect_err("not served").not_served());
         assert_eq!(
             s.status().expect("still connected").state,
             ServiceState::Running

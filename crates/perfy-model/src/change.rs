@@ -1,4 +1,4 @@
-//! Importance of an inventory change event (D11, DEC-134; docs/dev/proposals-2026-10-12.md P2 option A), shared by
+//! Importance of an inventory change event (D11, DEC-134: proposal P2 option A), shared by
 //! the collector, which keeps the important events of a window under the wire's event cap, and the window, which
 //! ranks and names them.
 //!

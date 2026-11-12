@@ -8,6 +8,8 @@
 
 use crate::format;
 use perfy_model::time::{Clock, Timestamp};
+use perfy_store::jobs::JobPolicy;
+use perfy_store::retention::Grace;
 use perfy_store::writer::Writer;
 use perfy_store::writer_thread::{self, ThreadConfig, WriterHandle, WriterStatus};
 use std::sync::Arc;
@@ -33,12 +35,35 @@ pub enum Cadence {
     AtStart,
 }
 
+/// How a host starts its writer thread ([`spawn_with`]).
+pub type Spawn = fn(Writer, Arc<dyn Clock>, Cadence, Retention) -> std::io::Result<WriterHandle>;
+
+/// The history the writer thread keeps (#87): the policy of the stored history size and the grace of a shortening
+/// still waiting (RS-1), both from the settings file ([`crate::settings_file`]), so that a restart within the grace
+/// keeps it (history-and-recording plan §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Retention {
+    pub jobs: JobPolicy,
+    pub grace: Option<Grace>,
+}
+
 /// Starts the writer thread with the maintenance `cadence` (the host's: [`Cadence::Every`] [`MAINTENANCE_EVERY`], or
-/// [`Cadence::AtStart`] for a replay at maximum speed).
+/// [`Cadence::AtStart`] for a replay at maximum speed) and the default history (All).
+#[cfg(test)]
 pub fn spawn(
     writer: Writer,
     clock: Arc<dyn Clock>,
     cadence: Cadence,
+) -> std::io::Result<WriterHandle> {
+    spawn_with(writer, clock, cadence, Retention::default())
+}
+
+/// Starts the writer thread with the maintenance `cadence`, keeping the history of `retention`.
+pub fn spawn_with(
+    writer: Writer,
+    clock: Arc<dyn Clock>,
+    cadence: Cadence,
+    retention: Retention,
 ) -> std::io::Result<WriterHandle> {
     let handle = writer_thread::spawn(
         writer,
@@ -48,6 +73,8 @@ pub fn spawn(
                 Cadence::Every(every) => Some(every),
                 Cadence::AtStart => None,
             },
+            jobs: retention.jobs,
+            grace: retention.grace,
             ..ThreadConfig::new(clock)
         },
     )?;

@@ -1065,7 +1065,7 @@ pub mod tests {
              \n\
              - Generated: 2026-10-31T12:00:00Z\n\
              - Perfy version: 0.1.448; service protocol 7, running for 2 h 05 min\n\
-             - Windows: 10.0.26300\n\
+             - Windows: 10.0.26200\n\
              {FORMAT_LINE}\n\
              - Redaction: on (user name, computer name, user-profile paths, e-mail addresses, SIDs, UUIDs, MAC \
              addresses, interface aliases)\n\
@@ -1418,7 +1418,7 @@ pub mod tests {
         "system S-1-5-18 and administrators S-1-5-32-544",
         "S-1-5 and S-1-5-21",
         "GPU 1002:7550 at 3840x2160 60.00 Hz",
-        "driver 32.0.31041.3013",
+        "driver 32.0.21030.2001",
         "read 2026-10-31T21:05:00Z, at 21:05:00",
         r"under %USERPROFILE%\\AppData\\Local",
         r"\<uuid\> \<mac\> \<sid\> \<email\> \<computer-name\> \<user-name\> \<serial\> \<interface-alias\>",

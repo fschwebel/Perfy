@@ -93,7 +93,7 @@ broker (`perfy-collector/src/broker_client.rs`), or the planned component.
 | `cpu.edc.limit` | pkg | A | 0.1 A | 0 A to 1e9 A | gauge | `rmsdk` | broker client | M4b | VDD EDC limit |
 | `cpu.htc.limit` | pkg | °C | 0.1 °C | -40 °C to 200 °C | gauge | `rmsdk` | broker client | M4b | hardware thermal control (cHTC) limit |
 | `cpu.voltage.core` | pkg | V | 0.001 V | 0 V to 3 V | gauge | `rmsdk` | broker client | M4b | peak core voltage (`dPeakCoreVoltage`) |
-| `cpu.voltage.soc` | pkg | V | 0.001 V | 0 V to 3 V | gauge | `rmsdk` | broker client | M4b | SoC voltage (`dSocVoltage`) |
+| `cpu.voltage.soc` | pkg | V | 0.001 V | 0.5 V to 2 V | gauge | `rmsdk` | broker client | M4b | SoC voltage (`dSocVoltage`) |
 | `cpu.tctl` | pkg | °C | 0.125 °C | -40 °C to 200 °C | gauge | `pawnio` | broker client | M9 | Tctl from SMN `THM_TCON_CUR_TMP` (AMDFamily17; native LSB 0.125 °C) |
 | `cpu.temp.ccd` | ccd | °C | 0.125 °C | -40 °C to 200 °C | gauge | `pawnio` | broker client | M9 | CCD temperature from SMN (AMDFamily17; Zen 5 desktop layout; native LSB 0.125 °C) |
 | `board.temp` | chip | °C | 0.5 °C | -40 °C to 200 °C | gauge | `pawnio` | broker client | M9 | Super I/O temperature input `chip/nct6687d-r.tempN` (native LSB 0.5 °C; names in sensors.md §10.1) |
@@ -109,8 +109,10 @@ broker (`perfy-collector/src/broker_client.rs`), or the planned component.
 | `cpu.pl2.limit` | pkg | W | 0.125 W | 0 W to 1e9 W | gauge | `pawnio` | broker client | planned CS | Intel PL2 from `MSR_PKG_POWER_LIMIT`, when enabled |
 | `cpu.pl1.time` | pkg | s | 0.001 s | 0 s to 1e9 s | gauge | `pawnio` | broker client | planned CS | Intel PL1 time window (Tau) from `MSR_PKG_POWER_LIMIT` |
 | `cpu.voltage.core` | core | V | 0.001 V | 0 V to 3 V | gauge | `pawnio` | broker client | planned CS | Intel core VID from `IA32_PERF_STATUS` (decoding unverified) |
-| `cpu.power.graphics` | pkg | W | 0.1 W | 0 W to 3000 W | gauge | `emi` | power | CS | Intel RAPL PP1 (integrated graphics) power (channel name unverified, check T1) |
+| `cpu.power.graphics` | pkg | W | 0.1 W | 0 W to 3000 W | gauge | `emi` | power | CS | Intel RAPL PP1 (integrated graphics) power (channel seen on a Core i5-8250U, check T1) |
 | `cpu.energy.graphics` | pkg | J | 1 mJ | 0 J to 30000 J | delta | `emi` | power | CS | Intel RAPL PP1 energy per tick |
+| `cpu.power.dram` | pkg | W | 0.1 W | 0 W to 3000 W | gauge | `emi` | power | CS | Intel RAPL DRAM (memory) power (channel seen on a Core i5-8250U, check T1; laptop parts may model it) |
+| `cpu.energy.dram` | pkg | J | 1 mJ | 0 J to 30000 J | delta | `emi` | power | CS | Intel RAPL DRAM energy per tick |
 | `cpu.performance.limit` | pkg | 1 | 0.1 % | -5 % to 105 % | gauge | `pdh-cpu` | cpu | CS | `% Performance Limit`, minimum over the logical processors |
 | `cpu.performance.limit.flags` | pkg | count | 1 | any finite | state | `pdh-cpu` | cpu | CS | `Performance Limit Flags`, OR over the logical processors (bits undocumented) |
 | `cooler.temp.coolant` | chip | °C | 0.1 °C | -40 °C to 200 °C | gauge | `kraken` | agent cooler | M9 | coolant temperature `chip/kraken` (native LSB 0.1 °C) |

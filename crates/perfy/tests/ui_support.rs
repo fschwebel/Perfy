@@ -16,7 +16,11 @@ use perfy::ui::pages::support::{
     state_name,
 };
 use perfy::ui::source::trace::TraceSource;
-use perfy::ui::support::{Component, KRAKEN, NO_BATTERY, NO_KRAKEN, NO_STATUS, PAWNIO_MISSING};
+use perfy::ui::support::{Component, KRAKEN, NO_BATTERY, NO_KRAKEN, NO_STATUS};
+
+/// The CPU line of an Intel CPU while the IntelMSR module is not pinned (item 221).
+const INTEL_MSR_NOT_LOADED: &str = "Temperatures, throttle reasons and power limits: not read. This \
+     version of Perfy does not load PawnIO's IntelMSR module yet.";
 use perfy::ui::tone::Tone;
 use perfy_model::identity::SourceName;
 use perfy_model::status::{ReasonCode, SourceStatus};
@@ -37,7 +41,7 @@ fn inventory(items: &[(&str, &str)]) -> InventorySnapshot {
     }
 }
 
-/// This machine's facts (Ryzen 9 9950X3D, RX 9070 and the integrated GPU, DDR5, MSI MS-7E49 board).
+/// The reference desktop's facts (Ryzen 9 9950X3D, RX 9070 and the integrated GPU, DDR5, MSI MS-7E49 board).
 const THIS_MACHINE: [(&str, &str); 20] = [
     ("cpu.name", "AMD Ryzen 9 9950X3D 16-Core Processor"),
     ("cpu.vendor", "AuthenticAMD"),
@@ -56,7 +60,7 @@ const THIS_MACHINE: [(&str, &str); 20] = [
     ("board.product", "MPG X870E CARBON WIFI (MS-7E49)"),
     ("disk.count", "2"),
     ("disk.0.model", "WD_BLACK SN850X 4000GB"),
-    ("disk.1.model", "WDC WD60EZAZ-00SF3B0"),
+    ("disk.1.model", "WDC WD80EAAZ-00BXBB0"),
     ("net.0.alias", "Wi-Fi"),
     ("net.1.alias", "Ethernet"),
 ];
@@ -229,6 +233,154 @@ fn no_discrete_gpu() -> TraceSource {
         .with_inventory(inventory(&NO_DISCRETE_GPU))
 }
 
+/// The rented cloud machine of the T4 session (Windows Server 2025, a Xeon Platinum 8259CL, a Tesla T4, no
+/// battery).
+const CLOUD_T4: [(&str, &str); 11] = [
+    ("cpu.name", "Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz"),
+    ("cpu.vendor", "GenuineIntel"),
+    ("cpu.family", "0x6"),
+    ("cpu.model", "0x55"),
+    ("gpu.0.device", "10DE:1EB8"),
+    ("gpu.0.name", "Tesla T4"),
+    ("gpu.0.kind", "discrete"),
+    ("memory.count", "1"),
+    ("memory.0.type", "DDR4"),
+    ("board.manufacturer", "Amazon EC2"),
+    ("board.product", "g4dn.xlarge"),
+];
+
+/// The T4 session's service: installed with the Core feature only (no Hardware broker, so no `pawnio` or `rmsdk`
+/// entry, as `broker_client::service_providers` leaves them out; no Frame timing), and no agent in the session
+/// (the built-in Administrator's elevated session, which the agent refuses), so the agent's sources report
+/// `NoAgentInSession` and `nvml` is not listed.
+fn cloud_t4() -> TraceSource {
+    let mut source = trace_source();
+    let no_agent = || unavailable(ReasonCode::NoAgentInSession);
+    let mut status = status_with(
+        &mut source,
+        &[
+            ("agent", no_agent()),
+            ("adlx", no_agent()),
+            ("adl", no_agent()),
+            ("kraken", no_agent()),
+            (
+                "presentmon",
+                SourceStatus::Unavailable {
+                    reason: ReasonCode::NotPresent,
+                    detail: "PresentMon is not installed".to_owned(),
+                },
+            ),
+            ("battery", unavailable(ReasonCode::NotPresent)),
+            ("wlan", unavailable(ReasonCode::NotPresent)),
+        ],
+    );
+    status.no_agent_in_session = true;
+    status
+        .sources
+        .retain(|e| !["nvml", "pawnio", "rmsdk"].contains(&e.source.as_str()));
+    source
+        .with_status(status)
+        .with_inventory(inventory(&CLOUD_T4))
+}
+
+/// T4-UI: without an agent in the session the NVIDIA GPU's vendor readings are not read now, for that reason, as
+/// the Cooler's; the GPU row said "Supported" with the good dot and "not known. This version of the service does
+/// not report NVIDIA GPU (NVML)". In both themes.
+#[test]
+fn an_nvidia_gpu_without_an_agent_is_not_checked_and_says_why_in_both_themes() {
+    const NO_AGENT: &str = "The Perfy agent is not running in this session.";
+    for look in [DARK, LIGHT] {
+        let h = on_sensors(cloud_t4(), look);
+        assert_eq!(value_of(&h, &device_name(Component::Gpu)), "Tesla T4");
+        assert_eq!(value_of(&h, &state_name(Component::Gpu)), "Not checked");
+        assert_eq!(dot_before(&h, &state_name(Component::Gpu)), None);
+        assert_eq!(
+            lines(&h, Component::Gpu),
+            [format!(
+                "Load, temperature, clocks, power, fan, VRAM and PCIe traffic: not read now. {NO_AGENT}"
+            )]
+        );
+        assert_eq!(
+            lines(&h, Component::Cooler),
+            [format!(
+                "Coolant temperature, pump and fan: not read now. {NO_AGENT}"
+            )]
+        );
+        assert!(
+            value_of(&h, SUMMARY).contains("not checked now: GPU, Cooler"),
+            "{}",
+            value_of(&h, SUMMARY)
+        );
+    }
+}
+
+/// T4-UI: a service installed without the hardware sensors service lists no `pawnio` or `rmsdk` entry; the CPU and
+/// Board sensors rows said "not known. This version of the service does not report Board sensors (PawnIO)". They
+/// now say that the feature is not installed, a limitation as when the broker is installed and stopped, and no
+/// line blames the service's version. In both themes.
+#[test]
+fn without_the_hardware_broker_the_rows_say_it_is_not_installed_in_both_themes() {
+    // Item 211: the setup's name and the route (Modify in Settings > Apps).
+    const NOT_INSTALLED: &str = "Perfy's hardware sensors service is not installed; Modify for Perfy in Settings > Apps adds it.";
+    for look in [DARK, LIGHT] {
+        let h = on_sensors(cloud_t4(), look);
+        let cpu = lines(&h, Component::Cpu);
+        // Item 221: an Intel CPU (this Xeon) is not read through the service yet, so its line says so instead.
+        assert!(cpu.iter().any(|l| l == INTEL_MSR_NOT_LOADED), "{cpu:?}");
+        assert_eq!(
+            lines(&h, Component::Board),
+            [format!(
+                "Temperatures, voltages and fans: not read. {NOT_INSTALLED}"
+            )]
+        );
+        for c in [Component::Cpu, Component::Board] {
+            assert_eq!(value_of(&h, &state_name(c)), "Partial", "{c:?}");
+        }
+        for c in Component::ALL {
+            for line in lines(&h, c) {
+                assert!(!line.contains("version of the service"), "{c:?}: {line}");
+            }
+        }
+    }
+}
+
+/// T4-UI (same class): the Sources table's line of PresentMon not installed said "The device or data source is not
+/// present on this computer. Detail: PresentMon is not installed". In both themes.
+#[test]
+fn the_sources_table_says_that_frame_timing_is_not_installed_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let h = on_sensors(cloud_t4(), look);
+        assert_eq!(
+            value_of(&h, "presentmon reason"),
+            "PresentMon, the Frame timing component of Perfy's setup, is not installed. Detail: PresentMon is \
+             not installed"
+        );
+    }
+}
+
+/// CPU-SUPPORT (2026-11-09): the T4 session's Xeon Platinum 8259CL is in the CPU facts table, and its facts line says
+/// where its figures come from (a custom part Intel's pages do not list); it said "Model: not in Perfy's table of CPU
+/// facts". In both themes.
+#[test]
+fn the_cloud_xeon_is_in_the_cpu_facts_table_and_says_where_its_figures_come_from_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let h = on_sensors(cloud_t4(), look);
+        let cpu = lines(&h, Component::Cpu);
+        assert!(
+            cpu.contains(
+                &"Product facts (cores, TjMax, power figures): a custom part that Intel's product pages do not \
+                  list; the TDP is from listings that cite no source, one of which says 165 W."
+                    .to_owned()
+            ),
+            "{cpu:?}"
+        );
+        assert!(
+            !cpu.iter().any(|l| l.contains("not in Perfy's table")),
+            "{cpu:?}"
+        );
+    }
+}
+
 fn on_sensors(
     source: TraceSource,
     look: Look,
@@ -373,12 +525,8 @@ fn an_intel_machine_without_pawnio_is_partial_with_its_reasons_in_both_themes() 
         );
         assert_eq!(dot_before(&h, &state_name(Component::Cooler)), None);
         let cpu = lines(&h, Component::Cpu);
-        assert!(
-            cpu.contains(&format!(
-                "Temperatures, throttle reasons and power limits: not read. {PAWNIO_MISSING}"
-            )),
-            "{cpu:?}"
-        );
+        // Item 221: not "install PawnIO": this version reads nothing of an Intel CPU through it yet.
+        assert!(cpu.iter().any(|l| l == INTEL_MSR_NOT_LOADED), "{cpu:?}");
         assert!(
             cpu.iter()
                 .any(|l| l.contains("not checked at the vendor page")),
@@ -397,7 +545,7 @@ fn an_intel_machine_without_pawnio_is_partial_with_its_reasons_in_both_themes() 
         assert!(
             lines(&h, Component::Frames)
                 .iter()
-                .any(|l| l.contains("Frame timing feature of the Perfy installer"))
+                .any(|l| l.contains("Frame timing component of Perfy's setup"))
         );
         assert_eq!(lines(&h, Component::Cooler), [NO_KRAKEN]);
         assert_eq!(

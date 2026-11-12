@@ -14,6 +14,9 @@
 //! - [`find_peer_windows`] and [`activate`]: the window of another instance of this program (the UI's single
 //!   instance, ui.md §1.1): matched by window class, session, token user and image path, never by title (no
 //!   window title is read); restored if minimized and brought to the foreground.
+//! - [`user_windows`] and [`UserWindow::close`]: the windows of a class that another process of this user owns in
+//!   this session, not elevated, with their owner's age, and `WM_CLOSE` to one (the agent supervisor that replaces
+//!   a stale one, item 207).
 
 use crate::bytes::wide_z;
 use crate::error::{Error, Result};
@@ -354,6 +357,94 @@ pub fn send_to_process(pid: u32, class: &str, message: SessionMessage) -> Result
     Ok(found.len())
 }
 
+/// A top-level window that another process of this user owns in this session ([`user_windows`]), with that process
+/// held open: while the handle is open, the process id cannot be given to another process.
+#[derive(Debug)]
+pub struct UserWindow {
+    /// The window handle as an address (a handle is not a pointer this process may dereference).
+    hwnd: usize,
+    /// The owning process.
+    pub pid: u32,
+    /// How long the owning process has run (zero when its creation time cannot be read).
+    pub age: Duration,
+    _process: std::os::windows::io::OwnedHandle,
+}
+
+/// 100 ns intervals from 1601-01-01 (FILETIME) to 1970-01-01 (the Unix epoch).
+const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+
+/// The age of a process created at `created` (FILETIME, 100 ns units) at `now` (the same units); zero for a
+/// creation time in the future or out of range.
+fn age_at(created: i64, now: u64) -> Duration {
+    let created = u64::try_from(created).unwrap_or(u64::MAX);
+    Duration::from_nanos(now.saturating_sub(created).saturating_mul(100))
+}
+
+impl UserWindow {
+    /// Posts `WM_CLOSE` to the window (a hung window cannot block this process) after checking again that it still
+    /// belongs to the held process (window handles are reused); `Ok(false)` when it no longer does or is gone.
+    pub fn close(&self) -> Result<bool> {
+        let hwnd: HWND = std::ptr::without_provenance_mut(self.hwnd);
+        let mut pid = 0u32;
+        // SAFETY: a window handle (a destroyed one returns 0); `pid` is a valid out pointer.
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if thread == 0 || pid != self.pid {
+            return Ok(false);
+        }
+        // SAFETY: as above; posting to a window destroyed meanwhile fails harmlessly.
+        if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
+            return Err(Error::last("PostMessageW"));
+        }
+        Ok(true)
+    }
+}
+
+/// The top-level windows of class `class` that another process of this user owns in this session, not elevated
+/// (AGENT-UPGRADE, item 207: the agent supervisor that replaces a stale one, which an MSI upgrade left running).
+/// The enumeration covers this desktop only, as `FindWindowW` does; no window title is read. A window of another
+/// session or another user, of an elevated process, or whose owner cannot be opened or queried (already exited) is
+/// left out: User Interface Privilege Isolation drops a message that a medium-integrity process posts to an
+/// elevated window, and Perfy never closes an elevated program. Unlike [`find_peer_windows`], the image path is not
+/// compared: the replaced process may run from an older executable that Windows Installer renamed when it replaced
+/// the file in use. Each owner is opened once and kept open in its [`UserWindow`] across these checks and until
+/// [`UserWindow::close`], so a process id reused meanwhile cannot be mistaken for it.
+pub fn user_windows(class: &str) -> Result<Vec<UserWindow>> {
+    let session = crate::session::current_session()?;
+    let user = crate::token::process_user_sid()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| {
+            u64::try_from(d.as_nanos() / 100)
+                .unwrap_or(u64::MAX)
+                .saturating_add(FILETIME_UNIX_EPOCH)
+        });
+    let mut found = Vec::new();
+    for (hwnd, pid) in enumerate(Owner::IsNot(std::process::id()), class) {
+        let Ok(process) = crate::token::open_process_query(pid) else {
+            continue;
+        };
+        if crate::session::session_of(pid).ok() != Some(session) {
+            continue;
+        }
+        let Ok(token) = crate::token::Token::of_process_handle(&process) else {
+            continue;
+        };
+        if !token.user_sid().is_ok_and(|sid| sid == user) || token.elevated().unwrap_or(true) {
+            continue;
+        }
+        use std::os::windows::io::AsHandle;
+        let age = crate::selfproc::creation_time(process.as_handle())
+            .map_or(Duration::ZERO, |created| age_at(created, now));
+        found.push(UserWindow {
+            hwnd: hwnd.addr(),
+            pid,
+            age,
+            _process: process,
+        });
+    }
+    Ok(found)
+}
+
 /// A top-level window of another instance of this program ([`find_peer_windows`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerWindow {
@@ -613,6 +704,77 @@ mod tests {
         assert_eq!(find_peer_windows(&class).unwrap(), []);
         stop.store(true, Ordering::SeqCst);
         own.join().unwrap();
+    }
+
+    /// Item 207: another process's window of the class is asked to close (the process ends), a window of this
+    /// process is left open, and a class nobody uses closes nothing.
+    #[test]
+    fn os_another_process_s_window_of_this_user_is_closed() {
+        use std::io::BufRead;
+        let class = format!(
+            "perfy-test-close-{}-{:x}",
+            std::process::id(),
+            std::ptr::from_ref(&0u8) as usize
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let own = {
+            let (class, stop) = (class.clone(), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let window = SessionWindow::create(&class).unwrap();
+                window.run(&stop, move |e| {
+                    let _ = tx.send(e);
+                });
+            })
+        };
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "window::tests::os_peer_window_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(PEER_ENV, &class)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let ready = lines
+            .by_ref()
+            .map_while(std::io::Result::ok)
+            .any(|l| l.contains(PEER_READY));
+        assert!(ready, "the child window did not start");
+        let found = user_windows(&class).unwrap();
+        assert_eq!(
+            found.iter().map(|w| w.pid).collect::<Vec<_>>(),
+            [child.id()]
+        );
+        // Just started: young (its creation time is read).
+        assert!(found[0].age < Duration::from_secs(60), "{:?}", found[0].age);
+        assert!(found[0].close().unwrap());
+        assert!(child.wait().unwrap().success(), "WM_CLOSE ended the child");
+        drop(lines);
+        // The window is gone: closing it again posts nothing (the handle is checked against the held process).
+        assert!(!found[0].close().unwrap());
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "this process's own window got nothing"
+        );
+        assert!(user_windows(&class).unwrap().is_empty());
+        assert!(user_windows(&format!("{class}-unused")).unwrap().is_empty());
+        stop.store(true, Ordering::SeqCst);
+        own.join().unwrap();
+    }
+
+    #[test]
+    fn a_process_age_is_measured_from_its_creation_time() {
+        let s = |secs: u64| secs * 10_000_000;
+        assert_eq!(age_at(1_000, 1_000 + s(31)), Duration::from_secs(31));
+        assert_eq!(age_at(5_000, 1_000), Duration::ZERO, "created later");
+        assert_eq!(age_at(-1, s(1)), Duration::ZERO, "out of range");
+        assert_eq!(age_at(0, u64::MAX), Duration::from_nanos(u64::MAX));
     }
 
     #[test]

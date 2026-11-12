@@ -27,6 +27,9 @@ pub const RING_FULL_SLACK_US: i64 = 5_000_000;
 /// that a fan that just stopped still reads "0 rpm".
 pub const EMPTY_FAN_SPAN_US: i64 = 60 * 1_000_000;
 
+/// The sampling period of a source not listed as slow, in µs: one second (BC-2901, [`Model::judged_period`]).
+pub const PER_SECOND_US: i64 = 1_000_000;
+
 /// The Now page's sections, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Domain {
@@ -137,6 +140,8 @@ const METRIC_LABELS: &[(&str, &str)] = &[
     ("cpu.pl1.time", "PL1 time window"),
     ("cpu.power.graphics", "Graphics power"),
     ("cpu.energy.graphics", "Graphics energy"),
+    ("cpu.power.dram", "Memory power"),
+    ("cpu.energy.dram", "Memory energy"),
     ("cpu.performance.limit", "Performance limit"),
     ("cpu.performance.limit.flags", "Performance limit flags"),
     ("cpu.queue.ready", "Ready queue"),
@@ -363,7 +368,9 @@ fn chip_label(name: &str) -> String {
 /// The label of a core group or core entity (`cpu/pkg0/ccd1` → `CPU CCD 1`, `cpu/pkg0/ccd0/core3` → `CPU CCD 0 core
 /// 3`); by the inventory's CPU facts ([`CpuFacts`], cpu-support.md §5.3) the same entities read `CPU P-cores`,
 /// `CPU E-cores 2`, `CPU P-core 3`, `CPU All cores`; the V-Cache group (`vcache`, the relative rule when the facts
-/// name no vendor) reads `CPU CCD 0 (V-Cache)`. `None` for any other key.
+/// name no vendor) reads `CPU CCD 0 (V-Cache)`. On a machine with several processors (DEC-190) a package reads
+/// `Processor 2`, and groups and cores carry the processor's mark: `CPU All cores (P2)`, `CPU core 24 (P2)`. `None`
+/// for any other key.
 fn cpu_group_label(
     key: &str,
     facts: &crate::ui::cpu_view::CpuFacts,
@@ -378,12 +385,15 @@ fn cpu_group_label(
             GroupKind::PCores | GroupKind::ECluster => {
                 format!("CPU {}", facts.core_label(package, ccd, core))
             }
-            GroupKind::Cores => format!("CPU core {core}"),
+            GroupKind::Cores => facts.processor_marked(package, format!("CPU core {core}")),
             GroupKind::Ccd | GroupKind::Unknown => format!(
                 "CPU {} core {core}",
                 facts.group_label(package, ccd, vcache)
             ),
         }),
+        CpuEntity::Package { package } if facts.several_packages() => {
+            Some(crate::ui::cpu_view::processor_label(package))
+        }
         CpuEntity::Package { .. } | CpuEntity::Logical { .. } => None,
     }
 }
@@ -643,6 +653,11 @@ pub struct Model {
     )>,
     /// The last `AdviceStatus` answer (v5, ADVICE-BG); cleared by a new connection.
     pub advice_status: Option<Result<perfy_wire::advice::AdviceStatusReply, SourceError>>,
+    /// The last `Settings` answer, or the settings after the last change (v7, #87, #88); cleared by a new
+    /// connection.
+    pub settings: Option<Result<perfy_wire::settings::SettingsReply, SourceError>>,
+    /// The latest answer to [`Command::HistorySpan`] (v8, item 219): the oldest data per retention tier.
+    pub history_span: Option<Result<perfy_wire::settings::HistorySpan, SourceError>>,
     pub lagged_frames: u64,
     /// The UI clock's reading for this frame ([`Model::set_now`]); `None` until the shell sets it.
     now: Option<Timestamp>,
@@ -655,14 +670,16 @@ pub struct Model {
     fastest_period_us: Option<i64>,
     /// The drive the Storage tile follows on this connection ([`Model::followed_disk`]).
     followed_disk: Option<SeriesId>,
+    /// Whether [`Model::followed_disk`] was chosen by throughput ([`Model::follows_disk_by_rate`], DEC-182).
+    followed_by_rate: bool,
     /// The sources this window saw in Perfy's safety stop and not Ok since (DEC-166).
     off_seen: std::collections::BTreeSet<String>,
     /// The sources that came back from a safety stop, with when on the UI clock (DEC-166, `ui::off::back_text`).
     pub off_back: BTreeMap<String, Timestamp>,
 }
 
-/// How much higher another drive's mean active time must be than the followed drive's before the Storage tile
-/// follows the other one (TILE-DRIVE): a chart that changed drive at every crossing of two means would change
+/// How much higher another drive's mean active time (among SSDs its mean throughput, DEC-182) must be than the
+/// followed drive's before the Storage tile follows the other one (TILE-DRIVE): a chart that changed drive at every crossing of two means would change
 /// completely.
 pub const FOLLOW_SWITCH_FACTOR: f64 = 1.25;
 
@@ -690,12 +707,15 @@ impl Default for Model {
             processes: None,
             health: None,
             advice_status: None,
+            settings: None,
+            history_span: None,
             lagged_frames: 0,
             now: None,
             connected_at: None,
             reconnecting: false,
             fastest_period_us: None,
             followed_disk: None,
+            followed_by_rate: false,
             off_seen: std::collections::BTreeSet::new(),
             off_back: BTreeMap::new(),
         }
@@ -745,6 +765,21 @@ impl Model {
         self.now.or(self.latest_tick)
     }
 
+    /// When recording was stopped from Settings (#88), while connected to a service that says it is stopped; `None`
+    /// while it records, before the first answer, over a service without the settings and while disconnected.
+    pub fn recording_stopped(&self) -> Option<Timestamp> {
+        if !self.is_connected() {
+            return None;
+        }
+        match self.settings.as_ref()? {
+            Ok(s) => match s.recording {
+                perfy_wire::settings::Recording::Stopped { since } => Some(since),
+                perfy_wire::settings::Recording::On => None,
+            },
+            Err(_) => None,
+        }
+    }
+
     /// Applies one session event. Returns the events the model does not handle (query answers).
     pub fn apply(&mut self, event: Event) -> Option<Event> {
         match event {
@@ -765,6 +800,10 @@ impl Model {
                 self.lagged_frames = 0;
                 self.health = None;
                 self.advice_status = None;
+                // The service may have changed (another build, another protocol): the window asks again.
+                self.settings = None;
+                // Security review of 219, L1: a span of another connection's store never judges a shortening.
+                self.history_span = None;
                 // A new connection replays the live ring from its start, except after a busy spell, where the
                 // values received so far stay (the replay adds only the frames after the latest).
                 if !was_busy {
@@ -809,10 +848,22 @@ impl Model {
                 self.inventory = Some(i);
                 self.name_devices();
                 self.mark_vcache();
+                // DEC-182: the drive classes decide how the Storage tile compares drives.
+                self.update_followed_disk();
             }
             Event::Processes(p) => self.processes = Some(p),
             Event::Health(h) => self.health = Some((h, self.now())),
             Event::AdviceStatus(a) => self.advice_status = Some(a),
+            Event::Settings(s) => self.settings = Some(s),
+            Event::HistorySpan(s) => self.history_span = Some(s),
+            // A change answers with the settings after it; a refused change leaves the last answer (the window says
+            // why under the card, `App::poll`).
+            Event::SettingsChanged { change, result } => {
+                if let Ok(s) = &result {
+                    self.settings = Some(Ok(s.clone()));
+                }
+                return Some(Event::SettingsChanged { change, result });
+            }
             Event::Catalog(c) => self.set_catalog(c),
             Event::Lagged { dropped } => {
                 self.lagged_frames = self.lagged_frames.saturating_add(dropped);
@@ -934,16 +985,30 @@ impl Model {
         )
     }
 
-    /// The inventory's CPU facts for the labels (cpu-support.md §5.2); empty without an inventory, which reads as
-    /// the labels of a CPU with several CCDs.
+    /// The inventory's CPU facts for the labels (cpu-support.md §5.2), with the packages of the catalogue's CPU
+    /// entities (DEC-190: two processors are known without an inventory); without an inventory the labels read as
+    /// those of a CPU with several CCDs.
     pub fn cpu_facts(&self) -> crate::ui::cpu_view::CpuFacts {
+        use crate::ui::cpu_view::{CpuEntity, parse_entity};
         let snapshot = self.inventory.as_ref().and_then(Option::as_ref);
+        let packages: std::collections::BTreeSet<u16> = self
+            .series
+            .values()
+            .filter(|s| s.domain == Domain::Cpu)
+            .filter_map(|s| match parse_entity(s.desc.key.entity.as_str())? {
+                CpuEntity::Package { package }
+                | CpuEntity::Ccd { package, .. }
+                | CpuEntity::Core { package, .. }
+                | CpuEntity::Logical { package, .. } => Some(package),
+            })
+            .collect();
         crate::ui::cpu_view::CpuFacts::from_items(
             snapshot
                 .into_iter()
                 .flat_map(|s| &s.items)
                 .map(|i| (i.key.as_str(), i.value.as_str())),
         )
+        .with_packages(packages)
     }
 
     /// The devices the inventory names (BC-375), for texts that name a device by its entity key.
@@ -956,10 +1021,12 @@ impl Model {
     /// Names the GPUs, drives and network adapters of the catalogue from the inventory (PA-03, LUI-07): "AMD
     /// Radeon RX 9070" for `GPU 1002:7550`, "C: WD_BLACK SN850X 4000GB (NVMe)" for a drive, the adapter's alias
     /// for "Network adapter 1". A name two entities would share, or one the inventory does not give, keeps the
-    /// catalogue label; a GPU the inventory no longer lists says so ("AMD GPU 1002:13C0 (not present)", LE-11) while
-    /// the service collects none of its series ([`Model::not_collected`], N4-UI-03: a snapshot taken before a GPU
-    /// arrived, or without its PCI id, does not make a GPU that reports absent). It runs at each inventory (every
-    /// refresh) and catalogue, so a GPU's label follows that state; a GPU without a name of its own has its catalogue
+    /// catalogue label; a GPU or adapter the inventory no longer lists says so while the service collects none of
+    /// its series ([`Model::not_collected`], N4-UI-03: a snapshot taken before a GPU arrived, or without its PCI id,
+    /// does not make a GPU that reports absent): by the last-known name the service sends, "AMD Radeon 780M Graphics
+    /// (integrated, not present)" (LE-11, DEC-173), else a GPU by its PCI ids, "AMD GPU 1002:13C0 (not present)"; one
+    /// whose series still report has its last-known name without the mark. It runs at each inventory (every refresh)
+    /// and catalogue, so a label follows that state; a GPU or adapter without a name of its own has its catalogue
     /// label again.
     fn name_devices(&mut self) {
         let devices = crate::ui::device_names::DeviceNames::from_snapshot(
@@ -969,16 +1036,21 @@ impl Model {
             return;
         }
         let mut names: BTreeMap<String, String> = BTreeMap::new();
+        // The adapters' catalogue ordinals, as [`Model::set_catalog`] numbers them.
+        let mut nets: Vec<String> = Vec::new();
         for info in self.series.values() {
             let key = info.desc.key.entity.as_str();
+            if key.starts_with("net/") && !nets.iter().any(|k| k == key) {
+                nets.push(key.to_owned());
+            }
             if names.contains_key(key) {
                 continue;
             }
-            let name = devices.entity(key).or_else(|| {
-                devices
-                    .gone_gpu(key)
-                    .filter(|_| self.collects_nothing_of(key))
-            });
+            // A listed device has no `gone` name; one that still reports has its last-known name from `entity`.
+            let name = devices
+                .gone(key)
+                .filter(|_| self.collects_nothing_of(key))
+                .or_else(|| devices.entity(key));
             if let Some(name) = name {
                 names.insert(key.to_owned(), name);
             }
@@ -991,6 +1063,10 @@ impl Model {
                 }
                 // N4-UI-03: also after an earlier snapshot named it ("(not present)" while nothing of it reported).
                 _ if key.starts_with("gpu/") => info.entity_label = entity_label(key, 0),
+                _ if key.starts_with("net/") => {
+                    let ordinal = nets.iter().position(|k| k == key).map_or(0, |p| p + 1);
+                    info.entity_label = entity_label(key, ordinal);
+                }
                 _ => {}
             }
         }
@@ -1007,7 +1083,7 @@ impl Model {
     }
 
     /// How current the latest sample of `id` is at the UI clock's reading ([`Model::set_now`]); `None` before its
-    /// first sample. A series becomes `Old` when no sample arrived for 2.5 of its periods ([`Model::period_of`]),
+    /// first sample. A series becomes `Old` when no sample arrived for 2.5 of its periods ([`Model::judged_period`]),
     /// also while no frame arrives at all (a stalled or lost collector, UIR-07).
     pub fn freshness(&self, id: SeriesId) -> Option<Freshness> {
         let live = self.current(id)?;
@@ -1019,18 +1095,17 @@ impl Model {
             return Some(Freshness::NoValue(flags));
         }
         let age = self.now().map_or(0, |n| n.micros_since(t).max(0));
-        match self.period_of(id) {
-            Some(p) if age.saturating_mul(2) > p.saturating_mul(5) => {
-                Some(Freshness::Old { age_us: age })
-            }
-            _ if flags.contains(SampleFlags::ESTIMATED) => Some(Freshness::Estimated),
-            _ => Some(Freshness::Fresh),
+        if age.saturating_mul(2) > self.judged_period(id).saturating_mul(5) {
+            Some(Freshness::Old { age_us: age })
+        } else if flags.contains(SampleFlags::ESTIMATED) {
+            Some(Freshness::Estimated)
+        } else {
+            Some(Freshness::Fresh)
         }
     }
 
-    /// Whether `id` had a valid value within 2.5 of its periods ([`Model::period_of`]) before the clock's reading
-    /// (BC-331): a source that misses one sample between valid ones still delivers. Without a known period (one
-    /// sample so far of a source that samples each second), whether that sample has a value.
+    /// Whether `id` had a valid value within 2.5 of its periods ([`Model::judged_period`]) before the clock's reading
+    /// (BC-331): a source that misses one sample between valid ones still delivers.
     pub fn recently_valid(&self, id: SeriesId) -> bool {
         let Some(live) = self.current(id) else {
             return false;
@@ -1038,15 +1113,18 @@ impl Model {
         let Some(&(t, _)) = live.ring.back() else {
             return false;
         };
-        match self.period_of(id) {
-            Some(p) => {
-                let age = self
-                    .now()
-                    .map_or(0, |n| n.micros().saturating_sub(t).max(0));
-                age.saturating_mul(2) <= p.saturating_mul(5)
-            }
-            None => live.last.is_some_and(|(_, v, f)| f.usable(v).is_some()),
-        }
+        let age = self
+            .now()
+            .map_or(0, |n| n.micros().saturating_sub(t).max(0));
+        age.saturating_mul(2) <= self.judged_period(id).saturating_mul(5)
+    }
+
+    /// The period a series' age is judged by (BC-2901): [`Model::period_of`], else one second, the period of every
+    /// source not listed as slow ([`perfy_model::metrics::SLOW_SOURCES`]). A series with a single sample so far (a
+    /// USB drive's read latency read once before it was unplugged) has no measured period; without this it stayed
+    /// fresh for hours and its drive was never seen as gone.
+    pub fn judged_period(&self, id: SeriesId) -> i64 {
+        self.period_of(id).unwrap_or(PER_SECOND_US)
     }
 
     /// The sampling period of `id` in µs: the shortest interval seen between two of its samples on this
@@ -1309,12 +1387,85 @@ impl Model {
             .any(|s| s.desc.key.entity.as_str() == "sys")
     }
 
-    /// The drive with the highest mean active time over its 15-minute ring, among the drives with a current value;
-    /// ties go to the drive busiest now. Its mean is the second value.
-    fn busiest_disk(&self) -> Option<(SeriesId, f64)> {
-        let mean = |id: SeriesId| self.ring_stats(id).map_or(f64::NEG_INFINITY, |r| r.mean);
+    /// Whether the inventory lists the disk `entity` as an NVMe or SATA SSD (DEC-182): the Storage tile then shows
+    /// its throughput, and the disk card names its active time "Requests outstanding". `false` for a hard disk, an
+    /// unknown class and without an inventory, which keep active time.
+    pub fn is_solid_state_disk(&self, entity: &str) -> bool {
+        self.device_names().is_solid_state_disk(entity)
+    }
+
+    /// The inventory class (`disk.N.class`: `nvme`, `ssd`, `hdd`, `unknown`) of the disk `entity`; `None` without an
+    /// inventory or a class for it.
+    pub fn disk_class(&self, entity: &str) -> Option<String> {
+        self.device_names().disk_class_of(entity).map(str::to_owned)
+    }
+
+    /// The read and write rate series (`disk.read.bytes`, `disk.write.bytes`) of the disk `entity`.
+    pub fn disk_rate_series(&self, entity: &EntityKey) -> Vec<SeriesId> {
+        ["disk.read.bytes", "disk.write.bytes"]
+            .into_iter()
+            .flat_map(|metric| self.series_of(metric))
+            .filter(|s| s.desc.key.entity == *entity)
+            .map(|s| s.id)
+            .collect()
+    }
+
+    /// Whether the Storage tile compares drives by their throughput (DEC-182): when the inventory lists at least
+    /// one drive with a current active time as an NVMe or SATA SSD, whose active time reads 100 % far below what it
+    /// can do. Otherwise by active time, as before the inventory arrives. In a mix of hard disks and SSDs every drive
+    /// is compared by throughput, the one unit they share.
+    pub fn follows_disk_by_rate(&self) -> bool {
+        let devices = self.device_names();
         self.series_of("disk.busy")
-            .filter_map(|s| self.last_value(s.id).map(|v| (s.id, v)))
+            .filter(|s| self.last_value(s.id).is_some())
+            .any(|s| devices.is_solid_state_disk(s.desc.key.entity.as_str()))
+    }
+
+    /// How the drive of the active-time series `id` ranks for the Storage tile: its mean active time over the
+    /// 15-minute ring or, `by_rate`, its mean read plus write rate; `None` without a valid sample, or for a mean that
+    /// is not a number (absurd values).
+    fn disk_score(&self, id: SeriesId, by_rate: bool) -> Option<f64> {
+        let mean = if by_rate {
+            let entity = &self.series.get(&id)?.desc.key.entity;
+            let means: Vec<f64> = self
+                .disk_rate_series(entity)
+                .into_iter()
+                .filter_map(|r| self.ring_stats(r).map(|s| s.mean))
+                .collect();
+            (!means.is_empty()).then(|| means.iter().sum())
+        } else {
+            self.ring_stats(id).map(|r| r.mean)
+        };
+        mean.filter(|m| !m.is_nan())
+    }
+
+    /// The drive's value now, for a tie between two means: its active time `busy` or, `by_rate`, its read plus write
+    /// rate.
+    fn disk_now(&self, id: SeriesId, busy: f64, by_rate: bool) -> f64 {
+        if !by_rate {
+            return busy;
+        }
+        let Some(info) = self.series.get(&id) else {
+            return f64::NEG_INFINITY;
+        };
+        let sum: f64 = self
+            .disk_rate_series(&info.desc.key.entity)
+            .into_iter()
+            .filter_map(|r| self.last_value(r))
+            .filter(|v| v.is_finite())
+            .sum();
+        if sum.is_nan() { f64::NEG_INFINITY } else { sum }
+    }
+
+    /// The drive with the highest mean over its 15-minute ring ([`Model::disk_score`]), among the drives with a
+    /// current active time; ties go to the drive busiest now. Its mean is the second value.
+    fn busiest_disk(&self, by_rate: bool) -> Option<(SeriesId, f64)> {
+        let mean = |id: SeriesId| self.disk_score(id, by_rate).unwrap_or(f64::NEG_INFINITY);
+        self.series_of("disk.busy")
+            .filter_map(|s| {
+                self.last_value(s.id)
+                    .map(|v| (s.id, self.disk_now(s.id, v, by_rate)))
+            })
             .max_by(|a, b| mean(a.0).total_cmp(&mean(b.0)).then(a.1.total_cmp(&b.1)))
             .map(|(id, _)| (id, mean(id)))
     }
@@ -1322,25 +1473,34 @@ impl Model {
     /// The drive the Storage tile follows (TILE-CHART, TILE-DRIVE): the one with the highest mean active time over the
     /// 15-minute ring, kept until another drive's mean exceeds its own by [`FOLLOW_SWITCH_FACTOR`] or it has no current
     /// value any more, so that the tile's chart is one drive's history and does not change drive each time two means
-    /// cross. Chosen as frames arrive, reset by a new connection; before any frame it is the best drive now.
+    /// cross. Chosen as frames arrive and inventories, reset by a new connection; before any frame it is the best
+    /// drive now. When an SSD is among the drives the mean is that of the read plus write rate (DEC-182,
+    /// [`Model::follows_disk_by_rate`]). The drive is given by its active-time series (`disk.busy`).
     pub fn followed_disk(&self) -> Option<SeriesId> {
         self.followed_disk
             .filter(|id| self.series.contains_key(id) && self.last_value(*id).is_some())
-            .or_else(|| self.busiest_disk().map(|(id, _)| id))
+            .or_else(|| {
+                self.busiest_disk(self.follows_disk_by_rate())
+                    .map(|(id, _)| id)
+            })
     }
 
-    /// Keeps [`Model::followed_disk`] up to date after a frame.
+    /// Keeps [`Model::followed_disk`] up to date after a frame or an inventory.
     fn update_followed_disk(&mut self) {
-        let Some((best, best_mean)) = self.busiest_disk() else {
+        let by_rate = self.follows_disk_by_rate();
+        // A change of basis chooses again: the two means are in different units.
+        let same_basis = by_rate == self.followed_by_rate;
+        self.followed_by_rate = by_rate;
+        let Some((best, best_mean)) = self.busiest_disk(by_rate) else {
             self.followed_disk = None;
             return;
         };
         let current = self
             .followed_disk
+            .filter(|_| same_basis)
             .filter(|id| self.series.contains_key(id) && self.last_value(*id).is_some())
             .and_then(|id| {
-                self.ring_stats(id)
-                    .map(|r| r.mean)
+                self.disk_score(id, by_rate)
                     .filter(|m| m.is_finite())
                     .map(|m| (id, m))
             });
@@ -1369,6 +1529,18 @@ impl Model {
             return false;
         };
         last - first >= EMPTY_FAN_SPAN_US && live.ring.iter().all(|(_, v)| *v == 0.0)
+    }
+
+    /// Whether `info` waits for a current reading in the first seconds of a connection ([`crate::ui::tone::starting`]
+    /// or no data yet): none, or only an old one (BC-2924). A device or a default chart waiting so is left out until
+    /// it reads or the start ends, when [`Model::not_collected`] can judge: a USB stick seen earlier showed its rows
+    /// and its charts for those seconds and then disappeared (the user, 2026-11-09). Not while disconnected.
+    pub fn awaiting_first_reading(&self, info: &SeriesInfo) -> bool {
+        self.is_connected()
+            && (self.waiting_for_data() || crate::ui::tone::starting(self))
+            && !self
+                .freshness(info.id)
+                .is_some_and(|f| !matches!(f, Freshness::Old { .. }))
     }
 
     /// Whether the service collects nothing for `info` now (LC-01, BC-2000). The catalogue is append-only: it keeps
@@ -1448,7 +1620,7 @@ mod tests {
             "GPU 1002:7550"
         );
         assert_eq!(
-            entity_label("disk/Samsung%20SSD%209100%20PRO%204TB/SERIAL-2", 0),
+            entity_label("disk/WD_BLACK%20SN850X%204000GB/SERIAL-2", 0),
             "WD_BLACK SN850X 4000GB"
         );
         assert_eq!(
@@ -1683,6 +1855,83 @@ mod tests {
         m.apply(frame_of(1013, &[1, 2]));
         m.apply(discrete_gpu_only());
         assert_eq!(label(&m), "GPU 1002:13C0");
+    }
+
+    /// [`discrete_gpu_only`] with the integrated GPU's last-known name the service appends (LE-11, DEC-173).
+    fn discrete_gpu_only_with_last_name() -> Event {
+        let Event::Inventory(Some(mut snapshot)) = discrete_gpu_only() else {
+            unreachable!("an inventory")
+        };
+        for (k, v) in [
+            ("gone.gpu.0.device", "1002:13C0"),
+            ("gone.gpu.0.name", "AMD Radeon(TM) 780M Graphics"),
+            ("gone.gpu.0.kind", "integrated"),
+        ] {
+            snapshot.items.push(perfy_wire::ui::InventoryItem {
+                key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+                value: v.to_owned(),
+            });
+        }
+        Event::Inventory(Some(snapshot))
+    }
+
+    /// LE-11 (DEC-173): with the last-known name, a GPU the service collects nothing for is named by its model and
+    /// marked; once its series report again, by its model alone.
+    #[test]
+    fn a_gone_gpu_is_named_by_its_last_known_model() {
+        let mut m = two_gpus(&[1]);
+        m.apply(discrete_gpu_only_with_last_name());
+        let label = |m: &Model| m.series[&SeriesId(2)].entity_label.clone();
+        assert_eq!(
+            label(&m),
+            "AMD Radeon 780M Graphics (integrated, not present)"
+        );
+        m.set_now(at(1013));
+        m.apply(frame_of(1013, &[1, 2]));
+        m.apply(discrete_gpu_only_with_last_name());
+        assert_eq!(label(&m), "AMD Radeon 780M Graphics (integrated)");
+    }
+
+    /// LE-11: an adapter the snapshot no longer lists takes its last-known alias (it read "Network adapter 2"), and
+    /// its catalogue label again once no snapshot names it.
+    #[test]
+    fn a_gone_adapter_takes_its_last_known_alias_and_its_catalogue_label_back() {
+        use perfy_model::identity::EntityKey;
+        let wifi = EntityKey::net("{0000000b-0000-0000-0000-000000000000}").expect("net");
+        let usb = EntityKey::net("{0000000a-0000-0000-0000-000000000000}").expect("net");
+        let mut m = model_with(
+            &[
+                ("net.rx", wifi.as_str(), "iphlp"),
+                ("net.rx", usb.as_str(), "iphlp"),
+            ],
+            &[],
+        );
+        let inventory = |items: &[(&str, &str)]| {
+            Event::Inventory(Some(perfy_wire::ui::InventorySnapshot {
+                taken_at: Timestamp::from_micros(0),
+                items: items
+                    .iter()
+                    .map(|(k, v)| perfy_wire::ui::InventoryItem {
+                        key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+                        value: (*v).to_owned(),
+                    })
+                    .collect(),
+            }))
+        };
+        let listed = [("net.0.entity", wifi.as_str()), ("net.0.alias", "Wi-Fi")];
+        let mut with_gone = listed.to_vec();
+        with_gone.extend([
+            ("gone.net.0.entity", usb.as_str()),
+            ("gone.net.0.alias", "USB Ethernet"),
+        ]);
+        m.apply(inventory(&with_gone));
+        let label = |m: &Model, id: u32| m.series[&SeriesId(id)].entity_label.clone();
+        assert_eq!(
+            (label(&m, 1), label(&m, 2)),
+            ("Wi-Fi".into(), "USB Ethernet".into())
+        );
+        m.apply(inventory(&listed));
+        assert_eq!(label(&m, 2), "Network adapter 2");
     }
 
     /// DEC-119: from the moment the connection is lost, no live value is answered (the pages show a dash), while the
@@ -2208,5 +2457,158 @@ mod tests {
             description: "test".to_owned(),
         });
         assert_eq!(m.followed_disk(), None);
+    }
+
+    /// Two drives, each with its active time, read rate and write rate: Alpha (series 1 to 3), Bravo (4 to 6).
+    fn two_drives() -> Model {
+        use perfy_model::identity::EntityKey;
+        let alpha = EntityKey::disk("Drive Alpha", "0001").expect("disk");
+        let bravo = EntityKey::disk("Drive Bravo", "0002").expect("disk");
+        let mut series = Vec::new();
+        for d in [&alpha, &bravo] {
+            for metric in ["disk.busy", "disk.read.bytes", "disk.write.bytes"] {
+                series.push((metric, d.as_str(), "pdh"));
+            }
+        }
+        model_with(&series, &[])
+    }
+
+    /// One frame at `tick` s with Alpha's and Bravo's (active time, read rate, write rate).
+    fn drives_at(m: &mut Model, tick: i64, alpha: [f64; 3], bravo: [f64; 3]) {
+        m.apply(Event::Frame(perfy_model::frame::GroupFrame {
+            group: perfy_model::frame::GroupId(0),
+            tick: Timestamp::from_micros(tick * 1_000_000),
+            samples: alpha
+                .into_iter()
+                .chain(bravo)
+                .enumerate()
+                .map(|(i, value)| {
+                    (
+                        SeriesId(i as u32 + 1),
+                        perfy_model::frame::Sample {
+                            value: Some(value),
+                            flags: SampleFlags::NONE,
+                        },
+                    )
+                })
+                .collect(),
+        }));
+    }
+
+    /// An inventory that lists Alpha and Bravo with these classes (`None`: listed without a class).
+    fn drive_classes(m: &mut Model, alpha: Option<&str>, bravo: Option<&str>) {
+        let mut items = vec![
+            ("disk.0.model", "Drive Alpha"),
+            ("disk.1.model", "Drive Bravo"),
+        ];
+        if let Some(c) = alpha {
+            items.push(("disk.0.class", c));
+        }
+        if let Some(c) = bravo {
+            items.push(("disk.1.class", c));
+        }
+        m.apply(Event::Inventory(Some(perfy_wire::ui::InventorySnapshot {
+            taken_at: Timestamp::from_micros(0),
+            items: items
+                .iter()
+                .map(|(k, v)| perfy_wire::ui::InventoryItem {
+                    key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+                    value: (*v).to_owned(),
+                })
+                .collect(),
+        })));
+    }
+
+    /// Alpha 100 % active at 1 MB/s (an NVMe drive with one request outstanding), Bravo 30 % at 300 MB/s.
+    const ALPHA: [f64; 3] = [1.0, 1.0e6, 0.0];
+    const BRAVO: [f64; 3] = [0.3, 2.0e8, 1.0e8];
+
+    /// A drive's class in a test inventory: `None` without an inventory, `Some(None)` listed without a class.
+    type ClassCase<'a> = Option<Option<&'a str>>;
+
+    /// DEC-182 (NVME-TILE): among SSDs the Storage tile follows the drive with the highest mean throughput, not
+    /// the one active the longest; hard disks and drives of unknown class (no inventory, an unknown or garbage
+    /// code, no class) keep the mean active time, and a mix of both compares throughput.
+    #[test]
+    fn ssds_are_followed_by_throughput_and_other_drives_by_active_time() {
+        let (a, b) = (SeriesId(1), SeriesId(4));
+        let cases: [(ClassCase, ClassCase, SeriesId); 8] = [
+            (None, None, a),
+            (Some(Some("nvme")), Some(Some("nvme")), b),
+            (Some(Some("ssd")), Some(Some("ssd")), b),
+            (Some(Some("hdd")), Some(Some("hdd")), a),
+            (Some(Some("unknown")), Some(Some("unknown")), a),
+            (Some(Some("NVMe drive")), Some(Some("\u{fffd}")), a),
+            (Some(None), Some(None), a),
+            (Some(Some("hdd")), Some(Some("nvme")), b),
+        ];
+        for (alpha, bravo, expected) in cases {
+            let mut m = two_drives();
+            if let (Some(alpha), Some(bravo)) = (alpha, bravo) {
+                drive_classes(&mut m, alpha, bravo);
+            }
+            for t in 1..=60 {
+                drives_at(&mut m, t, ALPHA, BRAVO);
+            }
+            assert_eq!(m.followed_disk(), Some(expected), "{alpha:?} {bravo:?}");
+        }
+    }
+
+    /// DEC-182: an inventory that arrives after the frames chooses again at once, without the switch margin (the
+    /// means were in another unit).
+    #[test]
+    fn an_inventory_of_ssds_chooses_the_followed_drive_again() {
+        let mut m = two_drives();
+        for t in 1..=60 {
+            drives_at(&mut m, t, ALPHA, BRAVO);
+        }
+        assert_eq!(m.followed_disk(), Some(SeriesId(1)), "by active time");
+        drive_classes(&mut m, Some("nvme"), Some("nvme"));
+        assert_eq!(m.followed_disk(), Some(SeriesId(4)), "by throughput");
+    }
+
+    /// DEC-182, TILE-DRIVE: among SSDs the followed drive changes only for a mean throughput at least 25 % higher.
+    #[test]
+    fn the_followed_ssd_switches_only_for_a_clearly_higher_throughput() {
+        let (a, b) = (SeriesId(1), SeriesId(4));
+        let mut m = two_drives();
+        drive_classes(&mut m, Some("nvme"), Some("ssd"));
+        // Alpha at 100 MB/s, Bravo idle but 100 % active: Alpha.
+        for t in 1..=100 {
+            drives_at(&mut m, t, [0.2, 1.0e8, 0.0], [1.0, 0.0, 0.0]);
+        }
+        assert_eq!(m.followed_disk(), Some(a));
+        // Bravo at 200 MB/s: its mean passes Alpha's (100 MB/s) after 100 s, 1.25 times it after 167 s.
+        for t in 101..=260 {
+            drives_at(&mut m, t, [0.2, 1.0e8, 0.0], [1.0, 2.0e8, 0.0]);
+            assert_eq!(m.followed_disk(), Some(a), "tick {t}");
+        }
+        for t in 261..=280 {
+            drives_at(&mut m, t, [0.2, 1.0e8, 0.0], [1.0, 2.0e8, 0.0]);
+        }
+        assert_eq!(m.followed_disk(), Some(b));
+    }
+
+    /// Section 15: absurd rates (NaN, infinities, negatives, huge numbers) rank a drive without a panic; a drive
+    /// without any valid rate ranks last, a negative rate below an idle drive.
+    #[test]
+    fn absurd_drive_rates_rank_without_a_panic() {
+        let (a, b) = (SeriesId(1), SeriesId(4));
+        let cases: [([f64; 3], SeriesId); 6] = [
+            ([0.3, f64::NAN, f64::NAN], a),
+            ([0.3, f64::NEG_INFINITY, f64::NEG_INFINITY], a),
+            ([0.3, -1.0e9, 0.0], a),
+            ([0.3, f64::INFINITY, 1.0], b),
+            ([0.3, 1.0e308, 1.0e308], b),
+            ([0.3, f64::MAX, f64::NEG_INFINITY], b),
+        ];
+        for (bravo, expected) in cases {
+            let mut m = two_drives();
+            drive_classes(&mut m, Some("nvme"), Some("nvme"));
+            for t in 1..=30 {
+                drives_at(&mut m, t, [1.0, 0.0, 0.0], bravo);
+            }
+            assert_eq!(m.followed_disk(), Some(expected), "{bravo:?}");
+        }
     }
 }

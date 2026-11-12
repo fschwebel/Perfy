@@ -5,9 +5,9 @@ lossless replay trace: SQLite settings, every table, the blob envelope, every bl
 codecs, the rollups, the label series and the event payloads, with the compatibility rules and what the freeze
 fixes. [../design/storage.md](../design/storage.md) gives the design reasons; this document states the bytes.
 
-Status: frozen v1 (M2c, 2026-10-12); the freeze decisions FZ-1 to FZ-6
-([runs/M2c-capture.md](runs/M2c-capture.md) §7.1) approved by the user on 2026-10-13 (DEC-133) and the freeze
-merged on `main` (86202081). From v1 on, a change is a new blob version or a new schema step (§10).
+Status: v1, revised 2026-11-07. The format is frozen (M2c, merged 2026-10-13 as 86202081; freeze decisions FZ-1 to
+FZ-6 of [runs/M2c-capture.md](runs/M2c-capture.md) §7.1, approved in DEC-133). From v1 on, a change is a new blob
+version or a new schema step (§10).
 
 ## 1. Conventions
 
@@ -24,17 +24,17 @@ merged on `main` (86202081). From v1 on, a change is a new blob version or a new
   (DEC-125); bit 7 unused and refused. SOURCE_ERROR means the read failed (no value); IMPLAUSIBLE means the read
   gave a value outside the metric's physical range (kept as read) or a non-finite one (no value). The same byte is
   used in stage rows, chunk flag exceptions, the replay trace and the pipe protocol.
-- IMPLAUSIBLE is additive (§10 rules 2 and 3): it was added before the v1 freeze, no layout, version byte or
-  `user_version` changes, data written before never has bit 6 and decodes unchanged, and this build reads it.
-  A build from before DEC-125 refuses a stage row, chunk, trace frame or pipe frame holding bit 6 ("unknown flag
-  bits") instead of misreading it; the collector and the UI ship together, and no downgrade of a store is
-  supported.
+- IMPLAUSIBLE is additive (§10 rules 2 and 3): no layout, version byte or `user_version` changed, and data written
+  before it never has bit 6. A build from before DEC-125 refuses a stage row, chunk, trace frame or pipe frame
+  holding bit 6 ("unknown flag bits") instead of misreading it; no downgrade of a store is supported.
 
 ## 2. Database file
 
 - One SQLite file (bundled SQLite 3.53.2, [../design/storage.md](../design/storage.md) §2-§3) plus `-wal` and
-  `-shm`. `page_size` 4096 (the SQLite default), `auto_vacuum=INCREMENTAL` (set before the first table), `journal_mode=WAL`,
-  `synchronous=FULL`.
+  `-shm`. `page_size` 4096 (the SQLite default), `auto_vacuum=INCREMENTAL` (set before the first table),
+  `journal_mode=WAL`, `synchronous=FULL`. Every connection also sets `cell_size_check` on, `temp_store=MEMORY`,
+  `mmap_size=0` and `trusted_schema` off (`db.rs`); the page cache is 2,000 KiB for the writer and 512 KiB for a
+  read-only connection.
 - `PRAGMA application_id` = `0x50524659` ("PRFY"). `PRAGMA user_version` = 0 for the development schema v0, 1
   since the freeze (`perfy_store::db::SCHEMA_VERSION`). Schema v1 has the objects of v0 as they stood at the
   freeze; `perfy-collector migrate` moves a v0 file to v1 (§11).
@@ -55,21 +55,25 @@ merged on `main` (86202081). From v1 on, a change is a new blob version or a new
 | `sample_group` | id 0-65535, name UNIQUE, period_us > 0 | catalogue; ids 1 `1s`, 2 `30s`, 3 `10s`, 4 `1min`, 5 `5min`, 6 `10min`, 7 `1h`, 8 `2s`, 9 `5s` (the collector's cadences, `perfy_collect::groups`), 10 `labels` | forever |
 | `series` | id 0-2^32-1, metric, entity, source TEXT, sample_group, scale REAL > 0 (SI value of one LSB), counter_bits 1-64 NULL, first_ts NULL, last_ts NULL; UNIQUE (metric, entity, source) | catalogue; spans by the writer | forever |
 | `stage` | id (replay order), t0, t1 ≥ t0, data = stage blob (§5.2) | writer, every 5 s | until sealed |
-| `raw_ticks` | id, sample_group, block_start, tick_count ≥ 0, data = ticks blob (§5.4); UNIQUE (sample_group, block_start) | seal, day compaction | 30 days |
-| `raw_chunk` | id, series, block_start, valid_count ≥ 0 (samples with a value, IMPLAUSIBLE ones not counted), min_value, max_value (quantized, over the same samples, NULL without one; DEC-125), data = chunk blob (§5.3, which keeps the IMPLAUSIBLE samples); UNIQUE (series, block_start) | seal, day compaction | 30 days |
-| `rollup` | id, level (60, 3600), series, day, data = rollup blob (§6.1); UNIQUE (level, series, day) | daily job | L1 365 days, L2 forever |
-| `proc_image` | id, name UNIQUE (image name only, ≤ 1024 B) | writer | forever |
+| `raw_ticks` | id, sample_group, block_start, tick_count ≥ 0, data = ticks blob (§5.4); UNIQUE (sample_group, block_start) | seal, day compaction | `raw_days` (30) |
+| `raw_chunk` | id, series, block_start, valid_count ≥ 0 (samples with a value, IMPLAUSIBLE ones not counted), min_value, max_value (quantized, over the same samples, NULL without one; DEC-125), data = chunk blob (§5.3, which keeps the IMPLAUSIBLE samples); UNIQUE (series, block_start) | seal, day compaction | `raw_days` (30) |
+| `rollup` | id, level (60, 3600), series, day, data = rollup blob (§6.1); UNIQUE (level, series, day) | daily job | L1 `l1_days` (365), L2 history tier |
+| `proc_image` | id, name UNIQUE (image name only, ≤ 1024 B) | writer | forever; with a bounded history tier, until nothing names it |
 | `proc_instance` | id > 0, pid ≥ 0, create_time (FILETIME 100 ns), image, parent_pid ≥ 0, parent → `proc_instance` ON DELETE SET NULL, first_ts, last_ts ≥ first_ts; UNIQUE (pid, create_time); indexes on image, parent, parent_pid | writer | until the day of its last row is deleted |
-| `proc_block` | id, sample_group, block_start, tick_count, row_count, data = process blob (§5.5); UNIQUE (sample_group, block_start) | seal | 30 days |
-| `proc_day` | day, image, instances > 0, rows > 0, cpu_time, cpu_time_max (100 ns), private_max, working_set_max, io_bytes (bytes); PRIMARY KEY (day, image), WITHOUT ROWID | daily job | forever |
-| `session` | id, boot, start_ts, end_ts NULL, clean_shutdown 0/1 | (reserved; not written yet) | forever |
-| `event` | id, ts, kind, entity NULL → `entity`, data BLOB NULL (§7); index on ts | writer | forever |
+| `proc_block` | id, sample_group, block_start, tick_count, row_count, data = process blob (§5.5); UNIQUE (sample_group, block_start) | seal | `raw_days` (30) |
+| `proc_day` | day, image, instances > 0, rows > 0, cpu_time, cpu_time_max (100 ns), private_max, working_set_max, io_bytes (bytes); PRIMARY KEY (day, image), WITHOUT ROWID | daily job | history tier |
+| `session` | id, boot, start_ts, end_ts NULL, clean_shutdown 0/1 | (reserved; not written yet) | history tier |
+| `event` | id, ts, kind, entity NULL → `entity`, data BLOB NULL (§7); index on ts | writer | history tier; kind 6 forever |
 | `inventory_snapshot` | id, ts, data = snapshot blob (§5.7) | writer, when facts change | forever |
 | `job_state` | name PRIMARY KEY, done_until; WITHOUT ROWID | jobs (§8) | forever |
-| `quarantine` | id, ts, origin (`stage`, `raw_ticks`, `raw_chunk`, `rollup`, `proc_block`), origin_id, reason, data | writer, jobs | forever |
-| `episode` | id, resource 0-255, entity TEXT, start_ts, end_ts > start_ts, sustained 0/1, tags ≥ 0, confidence 0-1, workload 0-255 NULL, version ≥ 0, top = episode blob (§6.3); index on end_ts | writer (classifier) | forever |
-| `workload_session` | id, workload 1-255, start_ts, end_ts > start_ts, seconds > 0, version ≥ 0, summary = session blob (§6.3); index on end_ts | writer (classifier) | forever |
-| `label_rollup` | id, level (60, 3600), day, data = label rollup blob (§6.2); UNIQUE (level, day) | daily job | forever |
+| `quarantine` | id, ts, origin (`stage`, `raw_ticks`, `raw_chunk`, `rollup`, `proc_block`), origin_id, reason, data | writer, jobs | history tier |
+| `episode` | id, resource 0-255, entity TEXT, start_ts, end_ts > start_ts, sustained 0/1, tags ≥ 0, confidence 0-1, workload 0-255 NULL, version ≥ 0, top = episode blob (§6.3); index on end_ts | writer (classifier) | history tier |
+| `workload_session` | id, workload 1-255, start_ts, end_ts > start_ts, seconds > 0, version ≥ 0, summary = session blob (§6.3); index on end_ts | writer (classifier) | history tier |
+| `label_rollup` | id, level (60, 3600), day, data = label rollup blob (§6.2); UNIQUE (level, day) | daily job | L1 forever (with a bounded history tier, `l1_days`), L2 history tier |
+
+"Kept" follows `JobPolicy` ([storage.md](../design/storage.md) §10): `raw_days`, `l1_days` and the history tier
+`history_days`, forever by default (the "Keep summaries" history choice, #87; "Keep everything" keeps `raw_days` and `l1_days`
+forever too, DEC-193); the default values are in parentheses.
 
 - A sealed block of a group starts at a multiple of its block span: 4 h for periods up to 1.4 s, one day for
   slower groups (`seal::block_span_us`); after day compaction a completed day is one block starting at midnight.
@@ -97,7 +101,7 @@ Version 4 of the stage and process blobs (DEC-172) exists only for the rows of a
 A build before it does not decode them (RND-SR-03): its writer quarantines such stage rows at start, and its daily job
 and readers quarantine such process blocks; a later upgrade does not restore quarantined rows (they are kept for
 inspection only). The MSI refuses a downgrade (MSI-T5), so this happens only after an uninstall followed by the
-install of an older build that keeps the data folder, or in a rollback after `StartServices`: the process rows of a
+install of an older build over the kept data folder, or in a rollback after `StartServices`: the process rows of a
 render run are then lost, every other row stays readable.
 
 The payload length is the blob length minus 9. CRC-32C (Castagnoli, reflected, initial and final XOR
@@ -238,9 +242,9 @@ one column per histogram bucket (edges + 1) if bit 1
 ```
 
 Values are quantized LSBs; the sum is the exact i128 sum. Rows count the valid samples that are not IMPLAUSIBLE
-(DEC-125); rollups stored before DEC-125 counted every valid sample, which then had no IMPLAUSIBLE flag. The decoder checks per row min ≤ p95 ≤ max,
-count·min ≤ sum ≤ count·max, n_hot ≤ count and histogram total = count. Goldens: `rollup-l1-v0.hex`,
-`rollup-l2-v0.hex`.
+(DEC-125); rollups stored before DEC-125 counted every valid sample, which then had no IMPLAUSIBLE flag. The
+decoder checks per row min ≤ p95 ≤ max, count·min ≤ sum ≤ count·max, n_hot ≤ count and histogram total = count.
+Goldens: `rollup-l1-v0.hex`, `rollup-l2-v0.hex`.
 
 ### 6.2 Label rollup blob
 
@@ -286,27 +290,33 @@ others.
 | 6 | InventoryChange | newer snapshot | bits (0 old value follows, 1 new value follows; not 0), key, values (texts) |
 | 7 | Annotation | its start | end (zigzag, ≥ start), kind code, text (≤ 480 B), caller SID (≤ 184 B) |
 | 8 | Mark | arrival | bits (0 stop, 1 run result follows, 2 CPU time follows, 3 root follows; 2 needs 1, 1 needs 0), label (≤ 64 B), SID (≤ 184 B), wall µs, exit code, CPU µs, root PID (varint) and CreateTime (zigzag) of the `perfy run` process tree (DEC-99 item 4) |
+| 9 | RecordingChange | when applied | state (varint: 1 started, 0 stopped), caller SID (≤ 184 B) (#88) |
+| 10 | RetentionChange | when applied | old and new history choice (varints 1-255; the Settings choices are 1-6), caller SID (≤ 184 B) (#87) |
 
 ## 8. Job marks
 
-`job_state` rows: `seal/<group id>` (sealed-until per group), `daily` (last daily job), `rollup` and
-`rollup/next_series` (numeric rollups), `compact` (day compaction), `proc_day`, `label_rollup`, `retention/raw`,
-`retention/l1`, `vacuum`, `migrate/blob_versions`, `relabel/kept/<block start µs>/<tick count>`. Each holds a
-timestamp (µs), except `writer/epoch`: a counter
-incremented by every writer start and every quarantined stage row (R8-F02, V5.14), which tells the readers'
-shared open block that the stage rows may have changed outside the seal; and `migrate/blob_versions` (R2-F02):
-the blob versions of the build whose rewrite reached the end of every table, one byte per kind (stage, chunk,
-ticks, rollup, processes, session summary, the last in the low byte), which a writer start compares with its
-own to decide whether its maintenance passes rewrite older blobs; and the `relabel/kept/*` rows (RELABEL, DEC-153,
-N3R-F12): the classifier version for which the sealed label block that starts at that µs with that tick count
-keeps older labels (its seconds' measurements are gone, or it could not be relabelled), so that the relabel skips
-it until a newer version; a block whose tick count changed (compaction) is pending again (storage.md §10,
-analytics.md §11.3). These are names within the frozen `job_state` table, not a schema change.
+`job_state` rows (names within the frozen table, not a schema change): `seal/<group id>` (sealed-until per group),
+`daily` (last daily job), `rollup` and `rollup/next_series` (numeric rollups), `compact` (day compaction), `proc_day`,
+`label_rollup`, `retention/raw`, `retention/l1`, `retention/label_l1`, `retention/l2`, `retention/history` (the
+last three with a bounded history tier, #87), `vacuum`. Each holds a timestamp (µs), except:
+
+- `writer/epoch`: a counter incremented by every writer start and every quarantined stage row (R8-F02, V5.14), which
+  tells the readers' shared open block that the stage rows may have changed outside the seal.
+- `migrate/blob_versions` (R2-F02): the blob versions of the build whose rewrite reached the end of every table, one
+  byte per kind (stage, chunk, ticks, rollup, processes, session summary, the last in the low byte); a writer start
+  compares it with its own to decide whether its maintenance passes rewrite older blobs.
+- `migrate/rewrite_target` and `migrate/rewrite_at/<table>.<column>` (freeze review I2): the position of an
+  unfinished blob rewrite (the versions it leads to, and the last row id scanned per table, `i64::MAX` once done);
+  they are deleted when the rewrite ends.
+- `relabel/kept/<block start µs>/<tick count>` (RELABEL, DEC-153, N3R-F12): the classifier version for which the
+  sealed label block with that start and tick count keeps older labels (its seconds' measurements are gone, or it
+  could not be relabelled), so that the relabel skips it until a newer version; a block whose tick count changed
+  (compaction) is pending again (storage.md §10, analytics.md §11.3).
 
 ## 9. Replay trace (lossless capture)
 
-`perfy-replay::trace`, version 6, written by `--record` and `--lossless` and by `perfy export --trace`. Not part of
-the database, but the capture format of M2c and of the test traces.
+`perfy-replay::trace`, version 6, written by `perfy-collector --record` and `--lossless`. Not part of the database,
+but the capture format of the M2c capture and of the test traces.
 
 ```text
 file = "PERFYTRC" record*      record = length (u32 LE) payload (perfy-wire framing)
@@ -324,8 +334,8 @@ end = number of frame records
 
 The header record is capped at 16 MiB and every later record at 64 KiB. The reader accepts versions 1-6 (older
 files gain the absent markers when written again) and refuses everything else. Goldens:
-`crates/perfy-replay/tests/golden/trace-v{2,3,4,5,6}-*.hex`. The M2c capture writes version 2. Traces hold image names: captured traces are never
-committed; committed fixtures are scrubbed.
+`crates/perfy-replay/tests/golden/trace-v{2,3,4,5,6}-{empty,processes}.hex`, `trace-empty.hex`, `trace-small.hex`.
+Traces hold image names: captured traces are never committed; committed fixtures are scrubbed.
 
 ## 10. Compatibility rules
 
@@ -344,25 +354,24 @@ committed; committed fixtures are scrubbed.
 
 ## 11. The freeze
 
-Before the freeze, schema v0 (`user_version` 0) changed without migration: a database of an older v0 schema was
-refused and recreated. On the freeze day (M2c, 2026-10-12, after the capture ended 2026-10-11 20:00 UTC):
+Before the freeze (M2c, 2026-10-12), schema v0 (`user_version` 0) changed without migration: a database of an older
+v0 schema was refused and recreated. The freeze fixed:
 
-- the format described here, with the tuning the benchmark (`cargo xtask bench-format`) justifies, becomes v1:
-  `user_version` 1, golden v1 fixtures, `perfy.db`;
+- the format described here as v1: `user_version` 1 and the file name `perfy.db`;
 - `perfy-collector migrate` converts a v0 database into v1 (decode every blob version present, re-encode at the
-  current version, values within one LSB of the series resolution), so the data collected since M3 is kept. The
-  version checks and the blob rewrite exist since M2c.19 (`perfy_store::migrate`); the freeze added the schema
-  step from v0 to v1 to `SCHEMA_STEPS`: the schema objects are checked against v1's (`db::open_older`) and
-  `user_version` becomes 1 in one transaction (crash-tested at `migrate.before_commit`). The file is named
-  `perfy.db` since decision FZ-6: the host and `migrate` move an existing `perfy.v0.db` to that name, with its log
-  folded in first (storage.md §13);
-- the v1 reference goldens, the encoder output of each blob kind at the freeze: stage version 3 (`stage-v3.hex`),
-  chunk version 0 (`chunk-v0-{empty,const,rle,for64}.hex`), ticks version 0 (`ticks-v0.hex`), rollup version 0
-  (`rollup-l1-v0.hex`, `rollup-l2-v0.hex`), process blob version 3 (`proc-block-v3.hex`,
-  `proc-block-v3-segments.hex`; version 2 if decision FZ-5 keeps it), session summary version 2
-  (`session-summary-v2.hex`), the schema (`schema-v1.sql`) and the replay trace version 6
-  (`crates/perfy-replay/tests/golden/trace-v6-*.hex`). Older goldens stay as decoder tests (§10 rule 6);
-- from then on, a format change is only a new blob version (rule 1) or a new `user_version` with its migration
-  step (rule 4): v1 data stays readable by every later build.
+  current version, values within one LSB of the series resolution), so the data collected before is kept. The
+  schema step from v0 to v1 is in `SCHEMA_STEPS` (`perfy_store::migrate`): the schema objects are checked against
+  v1's (`db::open_older`) and `user_version` becomes 1 in one transaction (crash-tested at `migrate.before_commit`);
+  the blob rewrite is also continued by a writer's maintenance passes (§8). The host and `migrate` move an existing
+  `perfy.v0.db` to `perfy.db` (decision FZ-6), with its log folded in first (storage.md §13);
+- the v1 reference goldens, the encoder output of each blob kind: stage version 3 (`stage-v3.hex`), chunk version 0
+  (`chunk-v0-{empty,const,rle,for64}.hex`), ticks version 0 (`ticks-v0.hex`), rollup version 0 (`rollup-l1-v0.hex`,
+  `rollup-l2-v0.hex`), process blob version 3 (`proc-block-v3.hex`, `proc-block-v3-segments.hex`; FZ-5), session
+  summary version 2 (`session-summary-v2.hex`), the schema (`schema-v1.sql`) and the replay trace version 6
+  (`crates/perfy-replay/tests/golden/trace-v6-*.hex`). Older goldens stay as decoder tests (§10 rule 6). Stage
+  version 4 and process blob version 4 (DEC-172) came after the freeze as new blob versions (rule 1); they have no
+  golden file.
 
-The checklist of the freeze day is in [runs/M2c-capture.md](runs/M2c-capture.md) §7.
+From then on, a format change is only a new blob version (rule 1) or a new `user_version` with its migration step
+(rule 4): v1 data stays readable by every later build. The freeze checklist is in
+[runs/M2c-capture.md](runs/M2c-capture.md) §7.

@@ -514,8 +514,8 @@ mod tests {
     /// UIR-27, UIR-D17: the range line carries the UTC offset; the end has its date only on another day.
     #[test]
     fn the_range_line_has_the_utc_offset_and_the_end_date_on_another_day() {
-        let p = FormatProfile::fr_fr();
-        // 2026-10-04 11:00:00 UTC is 13:00 in Paris (UTC+02:00).
+        let p = FormatProfile::day_first();
+        // 2026-10-04 11:00:00 UTC is 13:00 in Berlin (UTC+02:00).
         let from = at(1_791_111_600);
         let hour = from.checked_add_micros(3_600_000_000).expect("in range");
         assert_eq!(
@@ -539,10 +539,10 @@ mod tests {
         );
     }
 
-    /// UIR-D17: a range across the end of daylight time (2026-10-25 in Paris) names both offsets.
+    /// UIR-D17: a range across the end of daylight time (2026-10-25 in Berlin) names both offsets.
     #[test]
     fn a_range_across_a_clock_change_names_both_offsets() {
-        let p = FormatProfile::fr_fr();
+        let p = FormatProfile::day_first();
         // 2026-10-24 22:00 UTC to 2026-10-25 22:00 UTC.
         let from = at(1_792_879_200);
         let to = from.checked_add_micros(86_400_000_000).expect("in range");
@@ -644,7 +644,7 @@ mod tests {
     #[test]
     fn a_custom_time_is_parsed_in_local_time_and_validated() {
         let zone = TimeZone::by_windows_name("W. Europe Standard Time");
-        // 2026-10-04 13:00 in Paris is 11:00 UTC.
+        // 2026-10-04 13:00 in Berlin is 11:00 UTC.
         assert_eq!(
             parse_custom(&zone, "2026-10-04 13:00"),
             Some(at(1_791_111_600))

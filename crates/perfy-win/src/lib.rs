@@ -34,6 +34,7 @@ pub mod gamestore;
 pub mod groups;
 pub mod helper;
 pub mod hid;
+pub mod installed;
 pub mod locale;
 pub mod memory;
 pub mod msi;

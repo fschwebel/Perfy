@@ -1,7 +1,7 @@
 # Inventory fixture "after a BIOS change, integrated GPU turned off" (#85, live audit LE-03): this-machine.txt
 # after the flash to the newest BIOS (settings kept: Re-Size BAR on, the memory at JEDEC as before), and after the
-# integrated GPU was turned off in the BIOS later, as on 2026-10-16: the discrete GPU moved from gpu.1 to gpu.0 and
-# is the only adapter. The change events (the BIOS change, then the move) are built in tests/advice.rs.
+# integrated GPU was turned off in the BIOS later: the discrete GPU moved from gpu.1 to gpu.0 and is the only
+# adapter. The change events (the BIOS change, then the move) are built in tests/advice.rs.
 bios.date = 2026-09-03
 bios.vendor = American Megatrends International, LLC.
 bios.version = 1.A93

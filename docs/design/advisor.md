@@ -37,24 +37,24 @@ Advice page, report, Annotate/Mark, Compare statistics).
   `.wslconfig` hash, PATH-directory ACLs, BitLocker state (agent, shell property `System.Volume.BitLockerProtection`).
 - Label rollups, episodes and sessions from the classifier.
 - System-log events for the stability watch (§5).
-- Part-number decoder (Corsair, G.Skill, Kingston, Crucial, TeamGroup): SMBIOS reports only the JEDEC speed, so the
-  rated EXPO profile comes from the part number.
+- Part-number decoder (Corsair, G.Skill, Kingston, Crucial, TeamGroup; Samsung and Lexar DDR4, JEDEC only): SMBIOS
+  reports only the JEDEC speed, so the rated EXPO profile comes from the part number.
 - Platform-facts file (§6.4).
 
 ## 3. Day-0 rules (inventory only)
 
-Day-0 rules run from the first inventory snapshot and need no telemetry. Evidence below is this machine's state as of
-2026-10-03; at runtime each rule re-reads it.
+Day-0 rules run from the first inventory snapshot and need no telemetry. Evidence below is the reference desktop's state (dummy values, as of
+2026-10-03); at runtime each rule re-reads it.
 
 | ID | Trigger | Evidence here | Advice | Cost |
 |---|---|---|---|---|
-| D1 | BIOS older than the facts file's newest version, or microcode below the fixed revision | BIOS 1.A50 dated 2025-02-14 (655 days); microcode 0x0B404027 | Update the BIOS first, after the BitLocker steps below | free |
+| D1 | BIOS older than the facts file's newest version, or microcode below the fixed revision | BIOS 1.A50 dated 2025-02-14 (596 days); microcode 0x0B404027 | Update the BIOS first, after the BitLocker steps below | free |
 | D2 | memory runs below its rated EXPO profile | 2×32 GB F5-6000J3040G32GX2-FX5 (DDR5-6000 30-36-36-76, 1.40 V, EXPO) at 4800 MT/s, 1.1 V | Enable EXPO after D1, with a stress test and the 14-day stability watch | free |
 | D3 | Smart Access Memory (Resizable BAR) inactive | dGPU BAR 256 MiB; no ≥ 16 GiB range in `Win32_DeviceMemoryAddress`; Above-4G decoding on | Enable Re-Size BAR in the BIOS after D1 | free |
 | D4 | commit-only pressure | commit peaked at 99.6 % of its limit (81.94 of 82.25 GB); available stayed 18.9-35.1 GB; pagefile peak use 3 % of 5 091 MB (system-managed) | Fixed pagefile, WSL memory cap, unload idle LLMs; no RAM purchase | free |
 | D5 | X3D configuration check | Balanced plan; `amd3dvcacheSvc` running (Automatic); V-Cache Optimizer driver 1.0.0.12; Game Mode on by default; Xbox Game Bar present | Configuration is correct; alert on any change | - |
-| D6 | games on an SMR HDD; SATA CRC count | D: "Games" = Western Digital WD80EAAZ 8 TB SMR; UDMA CRC count (SMART C7) 746 | Watch D: during GAME; alert on the CRC count only if it increases | free |
-| D7 | Wi-Fi primary, Ethernet unused | Wi-Fi 7 Wi-Fi 6E adapter at 1.44 Gbit/s; Ethernet disconnected | Suggest a wired link only after `wifi_degraded` episodes | free |
+| D6 | games on an SMR HDD; SATA CRC count | D: = WDC WD80EAAZ 8 TB SMR; UDMA CRC count (SMART C7) 12 | Watch D: during GAME; alert on the CRC count only if it increases | free |
+| D7 | Wi-Fi primary, Ethernet unused | Wi-Fi 6E adapter at 1.20 Gbit/s; Ethernet disconnected | Suggest a wired link only after `wifi_degraded` episodes | free |
 | D8 | machine security hygiene | A folder in the machine PATH that Authenticated Users can modify; a board vendor utility's drivers with a CVE history | Fix the PATH ACL with the staged `fix-path-acl.ps1`; driver note for information | free |
 | D9 | memory slot population (DEC-87) | 2 modules in DIMMA2 (P0 CHANNEL A) and DIMMB2 (P0 CHANNEL B) of 4 slots: dual channel in the slots the board's manual prefers *(preference unverified)* | None (ok) | free |
 | D10 | OEM update tool missing, or older than the minimum of the vendor's security advisories (DEC-113) | not applicable here (MSI desktop board, no OEM system) | Install the vendor's tool, or update it | free |
@@ -67,7 +67,7 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 
 - Evidence: BIOS 1.A50 is dated 2025-02-14. The running microcode 0x0B404027 is below 0x0B404032, the Granite Ridge
   microcode reportedly shipped in ComboAM5PI 1.2.0.3c with the EntrySign fix (AMD-SB-7033) *(microcode number from
-  secondary sources)*. Exploitation needs local admin. The board facts (§6.4) list 1.A90 (ROM built 2026-05-12) as the
+  secondary sources)*. Exploitation needs local admin. The board facts (§6.4) list 1.A80 (ROM built 2026-01-08) as the
   newest non-beta BIOS of the MPG X870E CARBON WIFI on MSI's download server as of 2026-10-06; the advice still tells
   the user to confirm on MSI's support page.
 - Facts as lower bounds (DEC-113): a BIOS fact of any age still proves an older installed BIOS outdated; it confirms
@@ -169,7 +169,7 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - Only stress-tool seconds at 90 % of the limit (the typical peak and the other seconds are below): D4 is ok and
   says that a stress test pressed commit; nothing is advised. Pressure on one day only (typical peak below 90 %
   of the limit) is ok too: it does not recur.
-- Cap WSL memory: WSL2 Fedora runs without a `.wslconfig`, so its default cap is 50 % of RAM.
+- Cap WSL memory: WSL2 runs without a `.wslconfig`, so its default cap is 50 % of RAM.
 - Unload idle LLMs (Ollama `keep_alive`, LM Studio unload); models resident in VRAM likely raise system commit, since
   every WDDM allocation has a committed backing store.
 - These two steps follow the stored labels of the 30-day telemetry window (`Telemetry::workload_use`, H1-22,
@@ -201,7 +201,7 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 
 - D: holds games on an SMR drive (rated workload < 55 TB/year). Telemetry rules (`stutter_disk`, DISK D: during GAME,
   `smr_cliff`) decide whether moving games to NVMe is advised.
-- The CRC count of 746 may be historical; an increase while Perfy is monitoring suggests the SATA cable or connection.
+- The CRC count of 12 may be historical; an increase while Perfy is monitoring suggests the SATA cable or connection.
 
 ### D7 Network
 
@@ -225,7 +225,7 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   it is listed as not checked (Info, confidence Medium) with the action to remove network folders from the machine
   PATH, since whoever controls the share can plant DLLs there. Device and relative entries are not checked either,
   with the action to replace them with absolute folders.
-- MSI Center drivers with a CVE history: information only.
+- Board-vendor utility drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv): information only.
 - Candidate check, adopted with DD3 at M3b (MSI security research): weakened Windows Installer policies.
   `AlwaysInstallElevated` in HKLM → Critical; `EnableUserControl`, `DisableLUAInRepair`, `SecureRepairPolicy` = 2 or
   allow-list keys, `AllowLockdownBrowse/Media/Patch`, `DisableRollback` → Warning; repairs of Perfy by non-admin users
@@ -354,10 +354,11 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   graphics reserve 2.0 GiB of the 32.0 GiB of RAM (Windows can use 29.8 GiB): this memory is set aside at start-up,
   and the integrated graphics did almost no work in 7 days (0.1 % of 9.0 h of active time). Confidence high: ...";
   step: the UMA frame buffer option to its minimum, or the integrated graphics off when no screen uses the board's
-  outputs; ceiling: the size of the reservation); ok when used; insufficient evidence without the use, with less
+  outputs, with a note on the way back when the card stays black: restart, the BIOS screen, Safe Mode, clearing the
+  CMOS (#143); ceiling: the size of the reservation); ok when used; insufficient evidence without the use, with less
   than 1 h of it, or with a GPU whose kind is not written. Not applicable without integrated graphics.
 - The collector passes `igpu_use` over the last 7 days (CPU-TELEMETRY, §11 "Rules D12-D14"): the samples of the
-  seconds whose `label.state` is not IDLE. On this machine D12 gives a verdict once the store holds an hour of such
+  seconds whose `label.state` is not IDLE. On the reference desktop D12 gives a verdict once the store holds an hour of such
   seconds with the integrated GPU's `gpu.util.3d` (2.0 GiB reserved); without the labels it stays insufficient
   evidence.
 
@@ -422,7 +423,7 @@ and a GPU's PCI id, with their first keys, N4-AFX-08), and never if a field read
 a module's `manufacturer`, `size` or `type`, which keep apart two kits that share one part number text that names no
 model (N4-DSR-D-01). A module's `part_number` or `manufacturer` that reads a firmware placeholder ("Unknown",
 "Undefined" or "NOT AVAILABLE", in any case and padding) is not read: it names no model and no maker, so it neither
-pairs nor separates two modules. The reference machine's firmware reports the maker of its Corsair kit as "Unknown", so
+pairs nor separates two modules. The reference machine's firmware reports the maker of its memory kit as "Unknown", so
 a BIOS update that names the maker does not split the kit (N4-AFX-01), and two kits that both report "Undefined" are not
 one model (N4-AFX-02). A slot label is an SMBIOS string that the firmware supplies and a BIOS update can rewrite, so it
 neither pairs nor separates two modules: without a part number on both sides, the modules of one index in other slots
@@ -503,14 +504,14 @@ session. MEDIA, VM and OTHER have no workload-specific rules in v1; their time c
   (upscaling) ..." on AMD, "Enable DLSS or FSR ..." on NVIDIA, "Enable XeSS or FSR ..." on Intel, and "Enable
   upscaling (FSR, DLSS or XeSS) ..." for another vendor or an unknown GPU.
 - Board power limit (`GAME.gpupower`, #80, module `advice::workload_gpu`; the user's choice of 2026-10-16, wording
-  W2 with the rollback sentence of W3, [review note](review-notes/gpu-power-tag-2026-10-16.md) §6): with the
+  W2 with the rollback sentence of W3, GP-01 to GP-07 of the retired review note [gpu-power-tag](review-notes/RETIRED.md)): with the
   evidence minimum met, the GPU `power` tag (#79) on ≥ 20 % of GAME time [P] and the hotspot limit (`thermal` tag)
   on less than 10 % of those seconds [P] → an information item (state ok, no step, no purchase, not counted in "To
   act on" nor in the badge, ranked after the items with a cost, N4-ANL-10): the board power, not the temperature,
   set the clock; the power limit is a setting of the card in AMD Software (Performance, Tuning) on an AMD card, else
   in its vendor's tuning software, and the user's choice; the ceiling is about 1-3 % more frames (estimated from
   published tests of similar cards, not measured) with more power draw, heat and fan noise; the rollback is the
-  slider back to its default, also when the fans become too loud. No value to type. The confidence is the
+  slider back to its default, also when the fans become too loud. No value to type. The ceiling: the one review that gave a figure measured about +100 MHz of clock at +10 % power on a 330 W partner RX 9070 XT, about 3-4 % of a 2600 MHz clock, and frame rates scale less than clock; no source measured fps for the slider alone, so 1-3 % is inferred, not measured (sources retrieved 2026-10-16, third-party, unverified: [ocinside.de, ASRock RX 9070 XT Taichi OC](https://www.ocinside.de/review/asrock_rx_9070_xt_taichi/5/), [hwcooling.net, tuning a Gigabyte RX 9070 XT in AMD Software](https://www.hwcooling.net/en/tuning-gigabyte-radeon-rx-9070-xt-performance-in-amd-software/7/)). The confidence is the
   classifier's class without a Medium cap (the cap is the driver's reading or the model's prior, so "inferred" would
   be false). The tags are counted in the label rollups, so the item reads the stored labels, whether the live
   classifier stored them or the relabel (DEC-153) recomputed them. No early signal: it would count in "To act on".
@@ -686,17 +687,18 @@ the as-of date" and never expires. Rule D1 uses it as follows:
 retail board name, so its BIOS fact is matched by system manufacturer plus the key of the vendor's update catalog
 (`perfy_analyze::advice::oem`). A recognised OEM system never falls back to the board facts.
 
-| Vendor | `system.manufacturer` | Key (inventory) | Catalog | Rows (as of 2026-10-06) |
+| Vendor | `system.manufacturer` | Key (inventory) | Catalog | Rows |
 |---|---|---|---|---|
 | Dell | starts with `Dell` | system ID, 4 hexadecimal digits (`system.sku`, SMBIOS type 1 SKU) | `downloads.dell.com/catalog/CatalogPC.cab` (Authenticode, signer Dell Technologies Inc.) | 610 systems as of 2026-10-06; robots.txt disallows the catalog, fetched with the override the user approved (DEC-113) |
-| HP | `HP`, or starts with `HP ` or `Hewlett-Packard` | platform ID, 4 hexadecimal digits (`board.product`) | HP Image Assistant `platformList.cab` (Authenticode) and `ftp.hp.com/pub/pcbios/<ID>/<ID>.xml` | 322 platforms, 320 with a BIOS release |
-| Lenovo | `LENOVO` | machine type, first 4 characters of `system.product` | CDRT `catalogv2.xml` (XML signature), Think-branded products only | 1,000 machine types, 997 with a BIOS release |
+| HP | `HP`, or starts with `HP ` or `Hewlett-Packard` | platform ID, 4 hexadecimal digits (`board.product`) | HP Image Assistant `platformList.cab` (Authenticode) and `ftp.hp.com/pub/pcbios/<ID>/<ID>.xml` | 322 platforms, 320 with a BIOS release, as of 2026-10-06 |
+| Lenovo | `LENOVO` | machine type, first 4 characters of `system.product` | CDRT `catalogv2.xml` (XML signature), Think-branded products only | 1,323 machine types, 1,320 with a BIOS release, as of 2026-11-12 |
 
-- Scope: systems released from 2020 on. The catalogs carry no launch date, so each fetcher applies a documented
-  heuristic ([scripts/dev/facts/README.md](../../scripts/dev/facts/README.md)); a few late-2019 models pass. Lenovo
-  consumer lines (IdeaPad, Yoga, Legion, LOQ) are not in the catalog.
+- Scope: Dell and HP systems released from 2020 on, Lenovo models released from 2017 on (user decision
+  2026-11-12, item 224). The catalogs carry no launch date, so each fetcher applies a documented heuristic
+  ([scripts/dev/facts/README.md](../../scripts/dev/facts/README.md)); a few models just outside the scope pass, a few
+  Lenovo desktops inside it are left out. Lenovo consumer lines (IdeaPad, Yoga, Legion, LOQ) are not in the catalog.
 - Data: `crates/perfy-analyze/data/oem.tsv` (vendor, key, model, BIOS version, BIOS date, source domain; one
-  `# as_of` line per vendor), at most 256 KB (108 KB today), built by `cargo xtask facts` with every row validated
+  `# as_of` line per vendor), at most 256 KB (177 KB today), built by `cargo xtask facts` with every row validated
   (key form per vendor, ISO dates, ASCII-printable text within length caps, `https` sources on the vendor's catalog
   domains); an invalid row fails the build, none is dropped. A row with `-` as BIOS fields names the system without a
   BIOS claim: a Lenovo machine type listed under two models with different BIOS images (13E1, 30FR, 30H3), or a BIOS
@@ -811,23 +813,25 @@ capacity for the telemetry rules.
 | AM5 supported through 2029 | AMD (Computex 2026) |
 | 9950X3D2 (192 MB L3, 200 W, launched 2026-04-22) is the only higher Zen 5 AM5 part, with the same memory specification | AMD product page; press |
 | MPG X870E CARBON WIFI: two modules go in DIMMA2 and DIMMB2 (D9; as of 2026-10-04) *(unverified: offline knowledge of MSI AM5 manuals, the manual not read)* | MSI user guide |
-| WD80EAAZ: SMR, up to 190 MB/s, 256 MB cache, rated workload < 55 TB/year | Western Digital manual |
-| RX 9070 reference: 304 W board power, 16 GB, 64 compute units; VRAM bandwidth 640 GB/s | AMD product page; ADLX |
-| Samsung SN850X: PCIe 5.0 x4, up to 14 800 / 13 400 MB/s | Samsung |
+| 8 TB desktop SMR HDDs (for example WD80EAAZ): up to 190 MB/s, 256 MB cache, rated workload < 55 TB/year | vendor datasheet |
+| RX 9070 reference: 220 W board power, 16 GB, 56 compute units; VRAM bandwidth 640 GB/s | AMD product page; ADLX |
+| WD_BLACK SN850X: PCIe 4.0 x4, up to 7 300 / 6 600 MB/s | Western Digital |
 
 **CPU facts table (CS-C1).** `perfy_analyze::advice::cpus` holds the rows of
 [cpu-support.md](cpu-support.md) §7.5, compiled in, plus the X3D models D5 names (5600X3D, 5700X3D, 5800X3D,
 7600X3D, 7900X3D, 9900X3D, 9950X3D2) and the i5-14600K of D1's Intel group: 32 rows. Each row gives the vendor,
 generation, P-cores and E-cores, threads, CCDs, V-Cache layout (`none`, `only_ccd`, `one_of_two`, `every_ccd`), L3,
 AMD TDP and PPT or Intel base power, maximum turbo power, Tau and the 2024 default profile (13th and 14th generation),
-TjMax, Thermal Velocity Boost, the integrated graphics and the D1 microcode group.
+TjMax, Thermal Velocity Boost, the integrated graphics and the D1 microcode group. The server row of cpu-support.md
+§1.1 and the 29 Intel laptop rows of §1.2 (221c: soldered, `CpuSpec::mobile`, checked at Intel's pages on 2026-11-11;
+D14, X.power, X.cooling, X.vrm, BUILD.cpu, D12 and D1's flash step use laptop texts for them) follow.
 
 - Matching (`cpus::find`): the vendor from whole words of `cpu.name` (`AMD` or `Ryzen`; `Intel`; never `Core`,
   which AMD names carry in `16-Core Processor`), then a word equal to a row's token of that vendor (`9800X3D`;
   Intel words without their `i3-` to `i9-` prefix, `13900K`, `285K`). A trailing `F` on an Intel word (`13900KF`,
   `12400F`) matches the row without integrated graphics. No part of a word matches (`13900KS` and `7600` find no row).
 - Provenance: "AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor
-  page" on every row until a facts review with network access (next step 5 of cpu-support.md). Specifications never
+  page" on every desktop row until a facts review with network access (next step 5 of cpu-support.md). Specifications never
   expire (CS-D8). The Intel default profiles and the D1 microcode fix (0x12F, `MicrocodeGroup::RaptorLakeVmin`,
   CPUID models 0xB7 and 0xBF) are lower bounds; while `cpus::INTEL_FACTS_CONFIRMED` is false (CS-D6), D1's Intel
   finding and D14 stay Info and say "unverified" in their evidence.
@@ -914,7 +918,10 @@ facts table is `advice::cpus` (§6.4, CS-C1).
 - Part-number decoder (M7a.2, `advice::part`): table-driven decoding of the rated speed, CAS latency, module size,
   kit size and profile kind (EXPO, XMP, both, JEDEC, or unknown when the number does not state it) for the series
   listed in the module documentation: Corsair (Vengeance, Vengeance RGB, Dominator), G.Skill DDR5 and DDR4,
-  Kingston FURY and ValueRAM, Crucial (CT JEDEC, CP Pro), TeamGroup (T-Force, T-Create, Elite). Any other number,
+  Kingston FURY and ValueRAM, Crucial (CT JEDEC, CP Pro), TeamGroup (T-Force, T-Create, Elite), Samsung DDR4
+  modules (221d: the field and speed-code tables of Samsung's DDR4 SDRAM Memory Product Guide, May 2018; JEDEC) and
+  Lexar DDR4-3200 SODIMMs (exact numbers only: Lexar's three retail numbers and the `LD4AS008G-3200ST` the 8 GB
+  module reports; JEDEC CL22). Any other number,
   or a known prefix with an unexpected field or an implausible value, decodes to "unknown"; the decoder never
   guesses. Covered by a table test, a refusal table, a property test and a `slow` campaign of 10^6 arbitrary inputs.
 - Rules D1-D9 (M7a.3, `advice::rules`, `advice::slots` for D9, `advice::evaluate`): inputs are the latest inventory snapshot, the inventory
@@ -954,7 +961,7 @@ facts table is `advice::cpus` (§6.4, CS-C1).
   (`agent_hub::merge_facts`; a change of them triggers a snapshot, at most one per 10 minutes, SG3AR-F02): `game_mode` (`on` or `off`) and
   `bitlocker.<letter>` for each fixed volume with a value replace `not_available.game_mode` and
   `not_available.bitlocker`. Values: 1 `on`, 2 `off`, 3 `encrypting`, 4 `decrypting`, 5 `suspended`, 6 `locked`,
-  8 `waiting_for_activation`, otherwise `code <n>`; only 1 is confirmed (C: and D: of this machine, protected, read
+  8 `waiting_for_activation`, otherwise `code <n>`; only 1 is confirmed (a protected volume, read
   1 on 2026-10-04), the others *(unverified)*. `game_bar` is not read yet. While the agent is not connected (its
   restart, a collector start or upgrade), each family keeps its last known values (`agent_hub::FactsCarry`, seeded
   from the last stored snapshot; LUI-08, BC-313), so a restart writes no `on -> (absent) -> on` change events; a
@@ -1246,6 +1253,27 @@ request).
   peak is above the need is named as a one-off. Without the per-process series the adapter's dedicated memory per
   session (`WorkloadTelemetry::ai_vram_sessions`) is shown as evidence only: it cannot exceed the installed VRAM, so
   it is a lower bound of the need and sizes nothing.
+
+### 12.2c Lookbacks and recorded time (#87, #88)
+
+`perfy_analyze::advice::lookback::LOOKBACKS` lists how far back each rule reads and which store tier keeps that data
+(DEC-183, RS-2): D2 30 days of SoC voltage (raw) and its 14-day watch (System log and inventory changes, kept
+whatever the history choice), D4 7 days (raw), D5 7 days of changes (kept), D7 1 day of traffic (raw) and 30 days of
+episodes, D11 90 days of fill and write history (minute rollups), D12 and D14 7 days (raw), D1 400 days of changes
+(kept), and the telemetry rules 30 days of labels, sessions and episodes plus raw data for the headroom and the
+stress check. `lookback::lacking(tiers)` gives the rows a history choice does not reach back to, for the Settings
+warning ("with a history shorter than N days these Advice items lack evidence"): 1 day lacks every row of more than
+a day, 1 week the 30- and 90-day rows, 1 month D11 only, 1 year and longer none. The texts that name these lengths
+take them from the table; the collector's own constants (`advice_cmd::SOC_DAYS`, `MEMORY_DAYS`, `NETWORK_HOURS`,
+`CHANGE_DAYS`, `advice_cpu::CPU_DAYS`, `advice_drive::DRIVE_DAYS`, `workload_cmd::WORKLOAD_DAYS`) still hold the same
+values and are to read the table.
+
+The rules measure over recorded time: shares are of labelled seconds, recurrence counts days with data, trends split
+the days with data, D12 takes its mean over its active seconds, and sessions and episodes end at a gap in the data.
+A period without recording (#88) therefore shortens the evidence but changes no share or verdict by itself (tests
+`a_stopped_period_between_the_recorded_days_changes_no_verdict`,
+`d4_gives_the_same_verdict_when_a_stopped_period_widens_its_window`,
+`d12_gives_the_same_verdict_when_a_stopped_period_widens_its_window`).
 
 ### 12.3 Annotate and Mark (M7b.3)
 

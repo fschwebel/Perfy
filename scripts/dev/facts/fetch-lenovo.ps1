@@ -14,13 +14,22 @@
   Key: Lenovo machine type = first 4 characters of the SMBIOS type 1 product name
   (Win32_ComputerSystemProduct.Name, same string as Win32_ComputerSystem.Model on Lenovo systems).
 
-  Scope rule (release 2020+): a model is kept when the earliest date of its SCCM driver packs in the
-  catalog (<SCCM date="...">) is on or after 2020-01-01 AND no Windows 10 driver pack targets
-  version "*" or 1803 or earlier (the catalog drops superseded packs, so a pre-2020 platform can show
-  only recent pack dates; such platforms still list a pack for an old Windows 10 release). The BIOS
-  date is the newest release and cannot date the platform. Known residual over-inclusions (pre-2020
-  platforms that pass): ThinkPad L470 (no Type suffix), ThinkPad 11e/Yoga 11e 4th Gen, ThinkCentre
-  M820z, ThinkPad E14/E15 Gen 1 (late 2019).
+  Scope rule (release 2017+, user decision 2026-11-12; 2020+ before): the catalog carries no launch
+  date and drops superseded packs, so the earliest SCCM pack date (<SCCM date="...">) cannot date a
+  platform (a 2016 ThinkPad T460s and a 2017 T470 both start on 2017-05-31, a 2018 L380 on 2019-04-09)
+  and the oldest listed Windows 10 release cannot either (both list 1703 first). What separates them is
+  how long Lenovo kept publishing packs: the 2016 (Skylake) platforms stop at Windows 10 1903 or 1909,
+  the 2017 (Kaby Lake) and later ones reach 2004 or later. A model is kept when the earliest date of its
+  SCCM packs is on or after -Since (2017-01-01) AND
+    (a) it lists a pack for Windows 11, or for Windows 10 2004 or later (a release other than "*" and
+        1507 to 1909), or
+    (b) it lists no Windows 10 pack for "*" or 1803 or earlier (the 2020 rule, kept so that the file stays
+        a superset of the 2020 scope: late desktops such as the ThinkCentre M820z whose packs stop at 1909).
+  The BIOS date is the newest release and cannot date the platform. Known residuals: over-inclusions
+  (2016 platforms that pass (b)): ThinkPad T460p, ThinkPad 13 (20GJ, 20GK); under-inclusions (2017-2019
+  models that fail both): ThinkCentre and ThinkStation desktops whose packs stop at 1909 or earlier and
+  list 1803 or older (M710 and M910 families, M715, M910z, M810z, P320, P330 first generation) and
+  models with only a generic "*" pack (ThinkPad 13 2nd Gen 20J1/20J2, ThinkStation P320 Tiny).
 
   Signature: the catalog carries an enveloped XML-DSig signature with an X.509 certificate. The script
   verifies the signature with that certificate, requires the subject O=Lenovo, CN=Lenovo, and builds the
@@ -30,7 +39,7 @@
 param(
     [switch]$Refresh,
     [switch]$OverrideRobotsTxt,
-    [string]$Since = '2020-01-01',
+    [string]$Since = '2017-01-01',
     [string]$OutDir = ''
 )
 Set-StrictMode -Version Latest
@@ -134,6 +143,7 @@ $problems = [System.Collections.Generic.List[string]]::new()
 $rows = [System.Collections.Generic.List[object]]::new()
 $nModels = 0; $nKept = 0; $nOldOs = 0
 $OldWin10 = @('*', '1507', '1511', '1607', '1703', '1709', '1803')
+$PreWin10_2004 = $OldWin10 + @('1809', '1903', '1909')
 foreach ($m in $doc.SelectNodes('/ModelList/Model')) {
     $nModels++
     $rawName = $m.GetAttribute('name')
@@ -142,11 +152,15 @@ foreach ($m in $doc.SelectNodes('/ModelList/Model')) {
     if ($packDates.Count -eq 0) { $problems.Add("no dated SCCM pack: $rawName"); continue }
     $first = ($packDates | Measure-Object -Minimum).Minimum
     if ($first -lt $sinceDate) { continue }
-    # The catalog drops superseded packs, so old platforms can show only recent pack dates. A driver
-    # pack for Windows 10 "*" (any) or 1803 and earlier marks a platform from before 2020.
-    $oldW10 = @($m.SelectNodes('SCCM') | Where-Object {
-            $_.GetAttribute('os') -eq 'win10' -and $_.GetAttribute('version').ToUpperInvariant() -in $OldWin10 })
-    if ($oldW10.Count -gt 0) { $nOldOs++; continue }
+    # The catalog drops superseded packs, so old platforms can show only recent pack dates (see the scope
+    # rule above): (a) packs for Windows 11 or Windows 10 2004 and later mark a platform from 2017 on; (b) no
+    # pack for Windows 10 "*" (any) or 1803 and earlier is the 2020 rule, kept as a superset.
+    $win10 = @($m.SelectNodes('SCCM') | Where-Object { $_.GetAttribute('os') -eq 'win10' } |
+            ForEach-Object { $_.GetAttribute('version').ToUpperInvariant() })
+    $win11 = @($m.SelectNodes('SCCM') | Where-Object { $_.GetAttribute('os') -like 'win11*' })
+    $recent = ($win11.Count -gt 0) -or (@($win10 | Where-Object { $_ -notin $PreWin10_2004 }).Count -gt 0)
+    $noOld = @($win10 | Where-Object { $_ -in $OldWin10 }).Count -eq 0
+    if (-not ($recent -or $noOld)) { $nOldOs++; continue }
     $nKept++
     $bios = $m.SelectSingleNode('BIOS')
     if (-not $bios) { $problems.Add("no BIOS: $rawName"); continue }
@@ -194,7 +208,7 @@ $sum = @(
     "catalog: $CatalogUrl"
     "cached: $CatalogFile"
     $sigInfo
-    "models in catalog: $nModels; kept (first SCCM pack >= $Since, no Windows 10 pack for '*' or <= 1803): $nKept; dropped by the Windows 10 version test: $nOldOs"
+    "models in catalog: $nModels; kept (first SCCM pack >= $Since, and a pack for Windows 11 or Windows 10 >= 2004, or no Windows 10 pack for '*' or <= 1803): $nKept; dropped by the Windows 10 version test: $nOldOs"
     "rows (one per key): $($out.Count - 1); keys listed under several models: $nDup (different BIOS: $nConflict)"
     "problems: $($problems.Count)"
 ) + $problems

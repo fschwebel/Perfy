@@ -24,9 +24,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     BusTypeSata, BusTypeScsi, BusTypeSd, BusTypeSpaces, BusTypeUsb, BusTypeVirtual,
 };
 use windows_sys::Win32::System::Ioctl::{
-    AtaDataTypeLogPage, GUID_DEVINTERFACE_DISK, NVMeDataTypeLogPage, PropertyStandardQuery,
-    ProtocolTypeAta, ProtocolTypeNvme, STORAGE_PROTOCOL_SPECIFIC_DATA, STORAGE_TEMPERATURE_INFO,
-    StorageAdapterTemperatureProperty, StorageDeviceProperty,
+    AtaDataTypeLogPage, DEVICE_SEEK_PENALTY_DESCRIPTOR, GUID_DEVINTERFACE_DISK,
+    NVMeDataTypeLogPage, PropertyStandardQuery, ProtocolTypeAta, ProtocolTypeNvme,
+    STORAGE_DEVICE_NUMBER, STORAGE_PREDICT_FAILURE, STORAGE_PROTOCOL_SPECIFIC_DATA,
+    STORAGE_TEMPERATURE_INFO, StorageAdapterTemperatureProperty, StorageDeviceProperty,
     StorageDeviceProtocolSpecificProperty, StorageDeviceSeekPenaltyProperty,
     StorageDeviceTemperatureProperty,
 };
@@ -43,6 +44,14 @@ const _: () = assert!(size_of::<STORAGE_TEMPERATURE_INFO>() == TEMP_INFO_SIZE);
 const QUERY_HEADER: usize = 8;
 /// NVMe and ATA log pages read here are 512 bytes.
 pub const LOG_PAGE_SIZE: usize = 512;
+/// The fixed-size replies, asked with exactly their size (BC-2939, item 225): `STORAGE_DEVICE_NUMBER`,
+/// `DEVICE_SEEK_PENALTY_DESCRIPTOR` and `STORAGE_PREDICT_FAILURE` (PredictFailure, then the 512 vendor bytes).
+const DEVICE_NUMBER_SIZE: usize = 12;
+const SEEK_PENALTY_SIZE: usize = 12;
+const PREDICT_FAILURE_SIZE: usize = 4 + LOG_PAGE_SIZE;
+const _: () = assert!(size_of::<STORAGE_DEVICE_NUMBER>() == DEVICE_NUMBER_SIZE);
+const _: () = assert!(size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() == SEEK_PENALTY_SIZE);
+const _: () = assert!(size_of::<STORAGE_PREDICT_FAILURE>() == PREDICT_FAILURE_SIZE);
 /// `NVME_LOG_PAGE_HEALTH_INFO`.
 const NVME_LOG_HEALTH: u32 = 0x02;
 /// `IDE_GP_LOG_DEVICE_STATISTICS` (ATA General Purpose log 04h).
@@ -437,6 +446,7 @@ impl Disk {
         })
     }
 
+    /// One property into a reply of exactly `size` bytes (BC-2939).
     fn property(&self, property: i32, size: usize) -> Result<AlignedBuf> {
         let mut out = AlignedBuf::zeroed(size);
         device::ioctl(
@@ -444,17 +454,19 @@ impl Disk {
             ControlCode::StorageQueryProperty,
             &property_query(property),
             &mut out,
+            size,
         )?;
         Ok(out)
     }
 
     pub fn device_number(&self) -> Result<DeviceNumber> {
-        let mut out = AlignedBuf::zeroed(16);
+        let mut out = AlignedBuf::zeroed(DEVICE_NUMBER_SIZE);
         device::ioctl(
             &self.handle,
             ControlCode::StorageGetDeviceNumber,
             &[],
             &mut out,
+            DEVICE_NUMBER_SIZE,
         )?;
         let b = out.bytes();
         Ok(DeviceNumber {
@@ -470,7 +482,7 @@ impl Disk {
     }
 
     pub fn seek_penalty(&self) -> Result<bool> {
-        let out = self.property(StorageDeviceSeekPenaltyProperty, 16)?;
+        let out = self.property(StorageDeviceSeekPenaltyProperty, SEEK_PENALTY_SIZE)?;
         Ok(u8_at(out.bytes(), 8).ok_or(MALFORMED)? != 0)
     }
 
@@ -492,6 +504,7 @@ impl Disk {
             ControlCode::StorageQueryProperty,
             &query,
             &mut out,
+            query.len(),
         )?;
         protocol_data(out.bytes())
             .map(<[u8]>::to_vec)
@@ -524,12 +537,13 @@ impl Disk {
     }
 
     pub fn predict_failure(&self) -> Result<PredictFailure> {
-        let mut out = AlignedBuf::zeroed(4 + LOG_PAGE_SIZE);
+        let mut out = AlignedBuf::zeroed(PREDICT_FAILURE_SIZE);
         device::ioctl(
             &self.handle,
             ControlCode::StoragePredictFailure,
             &[],
             &mut out,
+            PREDICT_FAILURE_SIZE,
         )?;
         parse_predict_failure(out.bytes()).ok_or(MALFORMED)
     }
@@ -1080,14 +1094,110 @@ mod tests {
         });
     }
 
-    /// The `bus = "..."` lines of this machine's profile (tests/machines), in order.
+    /// A hex dump of a raw page under `tests/fixtures/storage` (written by [`hw_capture_the_raw_health_pages`]).
+    fn captured(name: &str) -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/storage")
+            .join(name);
+        perfy_testkit::golden::from_hex_dump(&std::fs::read_to_string(path).unwrap())
+    }
+
+    fn storage_golden(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/golden")
+            .join(name)
+    }
+
+    /// M2, parsers on captures: the NVMe health page of this machine's system drive, read 2026-11-08 (the page holds
+    /// no identifier: counters, temperatures and flags only), decodes to the values in its golden.
+    #[test]
+    fn a_captured_nvme_health_page_decodes() {
+        let page = captured("nvme-health.hex");
+        assert_eq!(page.len(), LOG_PAGE_SIZE);
+        let h = parse_nvme_health(&page).unwrap();
+        perfy_testkit::golden::assert_text(
+            &storage_golden("storage-nvme-health.txt"),
+            &format!("{h:#?}\n"),
+        );
+    }
+
+    /// M2, parsers on captures: the ATA Device Statistics pages 00h, 01h and 05h of this machine's hard disk, read
+    /// 2026-11-08 (no identifier), go through the same page walk as a live read; the drive lists no page 07h.
+    #[test]
+    fn captured_ata_statistics_pages_decode() {
+        let s = ata_statistics_with(|number| match number {
+            ATA_PAGE_LIST => Ok(captured("ata-stats-00.hex")),
+            ATA_PAGE_GENERAL => Ok(captured("ata-stats-01.hex")),
+            ATA_PAGE_TEMPERATURE => Ok(captured("ata-stats-05.hex")),
+            _ => Err(MALFORMED),
+        })
+        .unwrap();
+        perfy_testkit::golden::assert_text(
+            &storage_golden("storage-ata-statistics.txt"),
+            &format!("{s:#?}\n"),
+        );
+    }
+
+    /// This machine (read-only, not elevated): reads the raw NVMe health page and the ATA Device Statistics pages of
+    /// each internal drive; with `PERFY_CAPTURE_DIR` set, writes each as a hex dump there, the source of the
+    /// fixtures above. A drive reported powered off is not woken.
+    #[test]
+    fn hw_capture_the_raw_health_pages() {
+        let dir = std::env::var_os("PERFY_CAPTURE_DIR").map(std::path::PathBuf::from);
+        let mut read = 0;
+        for n in 0..64 {
+            let Ok(disk) = Disk::open(n) else {
+                continue;
+            };
+            let bus = disk.device_descriptor().unwrap().bus().to_owned();
+            let mut pages = Vec::new();
+            if bus == "nvme" {
+                let query =
+                    protocol_query(ProtocolTypeNvme, NVMeDataTypeLogPage, NVME_LOG_HEALTH, 0);
+                pages.push((
+                    format!("disk{n}-nvme-health"),
+                    disk.log_page(query).unwrap(),
+                ));
+            } else if matches!(bus.as_str(), "sata" | "ata") && disk.powered_on() != Ok(false) {
+                for p in [
+                    ATA_PAGE_LIST,
+                    ATA_PAGE_GENERAL,
+                    ATA_PAGE_TEMPERATURE,
+                    ATA_PAGE_SOLID_STATE,
+                ] {
+                    let query = protocol_query(
+                        ProtocolTypeAta,
+                        AtaDataTypeLogPage,
+                        ATA_LOG_DEVICE_STATISTICS,
+                        u32::from(p),
+                    );
+                    if let Ok(page) = disk.log_page(query) {
+                        pages.push((format!("disk{n}-ata-stats-{p:02x}"), page));
+                    }
+                }
+            }
+            for (name, page) in pages {
+                assert_eq!(page.len(), LOG_PAGE_SIZE, "{name}");
+                read += 1;
+                if let Some(d) = &dir {
+                    std::fs::create_dir_all(d).unwrap();
+                    let text = perfy_testkit::golden::hex_dump(&page);
+                    std::fs::write(d.join(format!("{name}.hex")), text).unwrap();
+                }
+            }
+        }
+        assert!(read > 0, "no internal drive answered a health log read");
+    }
+
+    /// This machine's profile (`tests/machines/profile.rs`, read at run time); this crate reads only its disk buses.
+    #[path = "../../../../../tests/machines/profile.rs"]
+    mod machine_profile;
+
+    /// The `bus` of each `[[disk]]` of this machine's profile, in order.
     fn profile_buses() -> Vec<String> {
-        const PROFILE: &str =
-            include_str!("../../../tests/machines/msi-mpg-x870e-carbon-wifi-ryzen9-9950x3d.toml");
-        PROFILE
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("bus = \""))
-            .filter_map(|v| v.strip_suffix('"'))
+        machine_profile::this_machine()
+            .tables("disk")
+            .filter_map(|t| t.get("bus"))
             .map(str::to_owned)
             .collect()
     }

@@ -11,9 +11,14 @@
 //! Process data (M1b.20): the sealed process blobs count their stored rows (one process at one tick); a day of
 //! data costs its raw and process blob bytes together (the target of 100 MB per day includes processes), and
 //! process blobs are kept 30 days like raw data.
+//!
+//! History size (#87): [`HistoryProfile`] gives the bytes of a recorded day per retention tier, the file-to-blob
+//! overhead and the share of the last 30 days that was recorded, from which the Settings page estimates the size of
+//! each history choice.
 
 use crate::rollup::{DAY_US, Level};
-use rusqlite::Connection;
+use perfy_model::time::Timestamp;
+use rusqlite::{Connection, OptionalExtension};
 
 /// Targets of storage.md §9.
 pub const TARGET_RAW_BYTES_PER_SAMPLE: f64 = 1.0;
@@ -238,14 +243,174 @@ pub fn efficiency(conn: &Connection) -> rusqlite::Result<Efficiency> {
     })
 }
 
+/// Bytes counted per `proc_day` row, which has no blob: nine integers of about five bytes and the record header
+/// (an estimate; [`HistoryProfile::overhead_ratio`] absorbs the difference).
+pub const PROC_DAY_ROW_BYTES: u64 = 48;
+/// The window of [`HistoryProfile::recording_share`]: 30 days.
+pub const RECORDING_WINDOW_US: i64 = 30 * DAY_US;
+/// The sampling period of the groups whose ticks [`HistoryProfile::recording_share`] counts: 1 s.
+const RECORDED_PERIOD_US: i64 = 1_000_000;
+
+/// What one recorded day costs per retention tier, and how much of the recent time was recorded (#87): the inputs
+/// of the history size estimate of the Settings page.
+///
+/// Bytes are blob bytes (with the entity key text of episodes), as in [`Efficiency`]; the file costs about
+/// `overhead_ratio` times as much. A tier's bytes per day are its bytes divided by its days with rows (UTC days with at
+/// least one row), so the cost of a day does not depend on the days the PC was off. `None`: no such row yet.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HistoryProfile {
+    /// The raw tier, bytes per day: raw chunks and ticks per day with ticks, plus process blobs per day with
+    /// process blobs ([`Efficiency::day_mb`]).
+    pub raw_bytes_per_day: Option<f64>,
+    /// The minute tier, bytes per day: numeric and label rollups of level 60, per day with rollups of level 60.
+    pub minute_bytes_per_day: Option<f64>,
+    /// Hour rollups, bytes per day: numeric and label rollups of level 3600, per day with rollups of level 3600.
+    pub hour_bytes_per_day: Option<f64>,
+    /// The rest, bytes per recorded day (days with hour rollups, or with raw ticks if more): events, episodes,
+    /// workload sessions, process aggregates ([`PROC_DAY_ROW_BYTES`] each) and inventory snapshots.
+    pub rest_bytes_per_day: Option<f64>,
+    /// File bytes in use (file less free pages) per blob byte (every tier above, stage rows included): the B-tree,
+    /// index and page overhead, a ratio (above 1 in practice).
+    pub overhead_ratio: Option<f64>,
+    /// Recorded seconds over elapsed seconds, 0-1: the ticks of the 1 s sample group with most ticks, over the
+    /// 30 days before `now` ([`RECORDING_WINDOW_US`]), or since that group's first sealed block if later. Only
+    /// sealed ticks count (not the open block, up to 4 h) and only the raw data kept, so with a raw retention under
+    /// 30 days the share covers that retention.
+    pub recording_share: Option<f64>,
+}
+
+/// The oldest row of each retention tier (item 219), in the time the retention job compares with its cutoff
+/// (`jobs::retain`, `retention::retain_history`): `None` for a tier without rows. An inventory change is kept
+/// whatever the choice (RS-2) and is left out; the one recording change the history tier keeps is not, so a tier may
+/// read older than what a shortening deletes (the window then asks: the safe side).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TierSpan {
+    pub raw: Option<Timestamp>,
+    pub minute: Option<Timestamp>,
+    pub history: Option<Timestamp>,
+}
+
+/// Reads [`TierSpan`] (min queries; the large tables by their time or day index).
+pub fn tier_span(conn: &Connection) -> rusqlite::Result<TierSpan> {
+    let oldest = |queries: &[&str]| -> rusqlite::Result<Option<Timestamp>> {
+        let mut out: Option<i64> = None;
+        for q in queries {
+            let v: Option<i64> = conn.query_row(q, [], |r| r.get(0))?;
+            out = match (out, v) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        Ok(out.map(Timestamp::from_micros))
+    };
+    Ok(TierSpan {
+        raw: oldest(&[
+            "SELECT min(block_start) FROM raw_ticks",
+            "SELECT min(block_start) FROM raw_chunk",
+            "SELECT min(block_start) FROM proc_block",
+        ])?,
+        minute: oldest(&[
+            "SELECT min(day) FROM rollup WHERE level = 60",
+            "SELECT min(day) FROM label_rollup WHERE level = 60",
+        ])?,
+        history: oldest(&[
+            "SELECT min(day) FROM rollup WHERE level = 3600",
+            "SELECT min(day) FROM label_rollup WHERE level = 3600",
+            "SELECT min(day) FROM proc_day",
+            "SELECT min(end_ts) FROM episode",
+            "SELECT min(end_ts) FROM workload_session",
+            "SELECT min(ts) FROM event WHERE kind <> 6",
+            "SELECT min(end_ts) FROM session",
+            "SELECT min(ts) FROM quarantine",
+        ])?,
+    })
+}
+
+/// Reads [`HistoryProfile`] at `now` (aggregate queries only; no blob is decoded).
+pub fn history_profile(conn: &Connection, now: Timestamp) -> rusqlite::Result<HistoryProfile> {
+    let e = efficiency(conn)?;
+    let sum = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).map(u);
+    let label = |level: Level| {
+        conn.query_row(
+            "SELECT coalesce(sum(length(data)), 0), count(*) FROM label_rollup WHERE level = ?1",
+            [level.seconds()],
+            |r| Ok((u(r.get(0)?), u(r.get(1)?))),
+        )
+    };
+    // One label rollup row per level and day.
+    let (label_l1, label_l1_days) = label(Level::L1)?;
+    let (label_l2, label_l2_days) = label(Level::L2)?;
+    let rest = [
+        "SELECT coalesce(sum(length(data)), 0) FROM event".to_owned(),
+        "SELECT coalesce(sum(length(top) + length(CAST(entity AS BLOB))), 0) FROM episode"
+            .to_owned(),
+        "SELECT coalesce(sum(length(summary)), 0) FROM workload_session".to_owned(),
+        "SELECT coalesce(sum(length(data)), 0) FROM inventory_snapshot".to_owned(),
+        format!("SELECT count(*) * {PROC_DAY_ROW_BYTES} FROM proc_day"),
+    ]
+    .iter()
+    .try_fold(0u64, |acc, sql| {
+        Ok::<_, rusqlite::Error>(acc.saturating_add(sum(sql)?))
+    })?;
+    let per_day = |bytes: u64, days: u64| (days > 0).then(|| bytes as f64 / days as f64);
+    let hour_days = e.l2.days.max(label_l2_days);
+    let blobs = e
+        .blob_bytes()
+        .saturating_add(label_l1)
+        .saturating_add(label_l2)
+        .saturating_add(rest);
+    Ok(HistoryProfile {
+        raw_bytes_per_day: e.day_mb().map(|mb| mb * 1e6),
+        minute_bytes_per_day: per_day(
+            e.l1.bytes.saturating_add(label_l1),
+            e.l1.days.max(label_l1_days),
+        ),
+        hour_bytes_per_day: per_day(e.l2.bytes.saturating_add(label_l2), hour_days),
+        rest_bytes_per_day: per_day(rest, hour_days.max(e.raw_ticks.days)),
+        overhead_ratio: (blobs > 0)
+            .then(|| e.file_bytes.saturating_sub(e.free_bytes) as f64 / blobs as f64),
+        recording_share: recording_share(conn, now)?,
+    })
+}
+
+/// [`HistoryProfile::recording_share`].
+fn recording_share(conn: &Connection, now: Timestamp) -> rusqlite::Result<Option<f64>> {
+    let window = now.micros().saturating_sub(RECORDING_WINDOW_US);
+    let (first, ticks): (Option<i64>, Option<i64>) = conn.query_row(
+        "SELECT first, n FROM (SELECT min(t.block_start) AS first, sum(t.tick_count) AS n FROM raw_ticks t \
+         JOIN sample_group g ON g.id = t.sample_group WHERE g.period_us = ?3 AND t.block_start >= ?1 \
+         AND t.block_start < ?2 GROUP BY t.sample_group) ORDER BY n DESC LIMIT 1",
+        (window, now.micros(), RECORDED_PERIOD_US),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?
+    .unwrap_or((None, None));
+    let (Some(first), Some(ticks)) = (first, ticks) else {
+        return Ok(None);
+    };
+    let elapsed_us = now.micros().saturating_sub(first.max(window));
+    Ok((elapsed_us > 0).then(|| {
+        let seconds = ticks as f64 * RECORDED_PERIOD_US as f64;
+        (seconds / elapsed_us as f64).clamp(0.0, 1.0)
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chunk::decode_chunk;
     use crate::jobs::JobPolicy;
     use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, frame, ts};
-    use crate::writer::StagePolicy;
+    use crate::writer::{StagePolicy, Writer};
     use perfy_model::frame::{GroupId, SampleFlags};
+
+    /// The writer's commits no longer wait for the disk: these tests count rows and bytes, not durability, and
+    /// commit thousands of times.
+    fn no_flush(w: &Writer) {
+        w.connection()
+            .pragma_update(None, "synchronous", "OFF")
+            .expect("synchronous");
+    }
     use perfy_testkit::{Rng, TestDir};
 
     #[test]
@@ -259,6 +424,154 @@ mod tests {
         assert_eq!(e.raw_bytes_per_sample(), None);
         assert_eq!(e.projected_year_file_bytes(), None);
         assert_eq!(e.targets().map(|t| t.1), [None, None, None]);
+        assert_eq!(
+            history_profile(&conn, ts(BASE)).expect("profile"),
+            HistoryProfile::default()
+        );
+    }
+
+    /// One hour of 1 Hz ticks on each of two days (and 2 Hz ticks that do not count): the share is the sealed
+    /// ticks over the time since the first block; 30 days later nothing is left in the window.
+    #[test]
+    fn the_recording_share_is_the_seconds_with_ticks_over_the_elapsed_seconds() {
+        let dir = TestDir::new("stats-share");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
+        let (a, fast) = (series[&GroupId(1)][0], series[&GroupId(3)][0]);
+        for day in 0..2 {
+            for i in 0..3600 {
+                let t = BASE + day * DAY + i * SECOND;
+                w.accept(&frame(GroupId(1), t, &[(a, Some(1.0), SampleFlags::NONE)]))
+                    .expect("accept");
+                w.accept(&frame(
+                    GroupId(3),
+                    t,
+                    &[(fast, Some(1.0), SampleFlags::NONE)],
+                ))
+                .expect("accept");
+            }
+        }
+        let now = BASE + 2 * DAY + HOUR;
+        w.seal_due(ts(now)).expect("seal");
+        let share = |t: i64| {
+            history_profile(w.connection(), ts(t))
+                .expect("profile")
+                .recording_share
+        };
+        assert_eq!(
+            [share(now), share(BASE + 40 * DAY)],
+            [Some(7200.0 / ((2 * DAY + HOUR) / SECOND) as f64), None]
+        );
+    }
+
+    /// Item 219: an empty store has no tier span; after two days of samples, rolled up, each tier starts at the
+    /// first day (raw by block start, the rollups by UTC day), and an inventory change, kept whatever the choice, is
+    /// left out of the history tier.
+    #[test]
+    fn the_tier_span_is_the_oldest_row_of_each_tier() {
+        let dir = TestDir::new("stats-span");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
+        assert_eq!(
+            tier_span(w.connection()).expect("span"),
+            TierSpan::default()
+        );
+        let a = series[&GroupId(1)][0];
+        for i in 0..2 * DAY / (60 * SECOND) {
+            let t = BASE + i * 60 * SECOND;
+            let f = frame(
+                GroupId(1),
+                t,
+                &[(a, Some((i % 7) as f64), SampleFlags::NONE)],
+            );
+            w.accept(&f).expect("accept");
+        }
+        crate::event::insert(
+            w.connection(),
+            &crate::event::Event::Suspend {
+                ts: ts(BASE + HOUR),
+            },
+        )
+        .expect("event");
+        w.connection()
+            .execute(
+                "INSERT INTO event (ts, kind, data) VALUES (?1, 6, x'00')",
+                [BASE - 10 * DAY],
+            )
+            .expect("an inventory change");
+        w.run_daily(ts(BASE + 2 * DAY + HOUR), &JobPolicy::default())
+            .expect("daily job");
+        let s = tier_span(w.connection()).expect("span");
+        let first_day = BASE - BASE.rem_euclid(DAY);
+        assert!(
+            s.raw
+                .is_some_and(|r| (first_day..=BASE).contains(&r.micros())),
+            "{s:?}"
+        );
+        assert_eq!(s.minute, Some(ts(first_day)), "{s:?}");
+        assert_eq!(s.history, Some(ts(first_day)), "{s:?}");
+    }
+
+    /// Two days of minute samples, rolled up, with events and process aggregates: each tier's bytes per
+    /// recorded day are the blob bytes of its rows over its days, and the overhead is the file over every blob.
+    #[test]
+    fn the_history_profile_gives_the_bytes_of_a_day_per_tier() {
+        let dir = TestDir::new("stats-profile");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
+        let a = series[&GroupId(1)][0];
+        for i in 0..2 * DAY / (60 * SECOND) {
+            let t = BASE + i * 60 * SECOND;
+            let section =
+                crate::testutil::proc_section(GroupId(1), t, &crate::testutil::daily_rows(t));
+            let f = frame(
+                GroupId(1),
+                t,
+                &[(a, Some((i % 7) as f64), SampleFlags::NONE)],
+            );
+            w.accept_with_processes(&f, Some(&section)).expect("accept");
+        }
+        let conn_events = [
+            crate::event::Event::Suspend {
+                ts: ts(BASE + HOUR),
+            },
+            crate::event::Event::RecordingChange {
+                ts: ts(BASE + DAY),
+                on: false,
+                sid: "S-1-5-21-1-2-3-1001".to_owned(),
+            },
+        ];
+        for e in &conn_events {
+            crate::event::insert(w.connection(), e).expect("event");
+        }
+        w.run_daily(ts(BASE + 2 * DAY + HOUR), &JobPolicy::default())
+            .expect("daily job");
+        let conn = w.connection();
+        let sum = |sql: &str| {
+            conn.query_row(sql, [], |r| r.get::<_, i64>(0))
+                .expect("sum") as f64
+        };
+        let e = efficiency(conn).expect("stats");
+        let rest = sum("SELECT sum(length(data)) FROM event")
+            + 48.0 * sum("SELECT count(*) FROM proc_day");
+        let blobs = e.blob_bytes() as f64 + rest;
+        let p = history_profile(conn, ts(BASE + 2 * DAY + HOUR)).expect("profile");
+        assert_eq!(
+            (
+                p.raw_bytes_per_day,
+                p.minute_bytes_per_day,
+                p.hour_bytes_per_day,
+                p.rest_bytes_per_day,
+                p.overhead_ratio
+            ),
+            (
+                e.day_mb().map(|mb| mb * 1e6),
+                Some(sum("SELECT sum(length(data)) FROM rollup WHERE level = 60") / 2.0),
+                Some(sum("SELECT sum(length(data)) FROM rollup WHERE level = 3600") / 2.0),
+                Some(rest / 2.0),
+                Some((e.file_bytes - e.free_bytes) as f64 / blobs),
+            )
+        );
     }
 
     /// Two days of a ±3 LSB random walk at 1 Hz on two series (one of them invalid half of the time),

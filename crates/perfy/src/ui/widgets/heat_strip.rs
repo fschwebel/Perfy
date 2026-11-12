@@ -99,8 +99,8 @@ pub const NOW_ROW_GAP: f32 = 6.0;
 pub struct NowLayout {
     /// The top-left corner of every logical processor's cell.
     pub cells: Vec<(Logical, Vec2)>,
-    /// The position of each CCD's "CCD 0" label.
-    pub labels: Vec<(u16, Vec2)>,
+    /// The position of each group's "CCD 0" label, by (package, group).
+    pub labels: Vec<((u16, u16), Vec2)>,
     pub size: Vec2,
 }
 
@@ -140,7 +140,7 @@ pub fn now_layout(t: &Topology, max_width: f32) -> NowLayout {
         if in_row {
             x0 += NOW_GROUP_GAP;
         }
-        layout.labels.push((ccd.ccd, vec2(x0, y0)));
+        layout.labels.push(((ccd.package, ccd.ccd), vec2(x0, y0)));
         for (i, core) in ccd.cores.iter().enumerate() {
             let x = x0 + (i % per_row) as f32 * step;
             let top = y0 + NOW_LABEL + (i / per_row) as f32 * block;
@@ -185,11 +185,11 @@ pub fn now(
     } else {
         &layout.labels[..]
     };
-    for (ccd, offset) in labelled {
+    for ((package, ccd), offset) in labelled {
         painter.text(
             rect.min + *offset,
             egui::Align2::LEFT_TOP,
-            t.label(*ccd),
+            t.label(*package, *ccd),
             FontId::proportional(12.0),
             ink,
         );
@@ -621,7 +621,7 @@ mod tests {
                 assert!(layout.size.x <= width, "{at}: {} wide", layout.size.x);
                 for (l, o) in &layout.cells {
                     let r = cell(*o);
-                    let label = layout.labels.iter().find(|(c, _)| *c == l.ccd);
+                    let label = layout.labels.iter().find(|(c, _)| *c == (l.package, l.ccd));
                     assert!(
                         r.min.x >= 0.0
                             && r.max.x <= width
@@ -645,7 +645,7 @@ mod tests {
                 let groups: Vec<(u16, Rect)> = layout
                     .labels
                     .iter()
-                    .map(|(ccd, p)| {
+                    .map(|((_, ccd), p)| {
                         let label = Rect::from_min_size(pos2(p.x, p.y), vec2(1.0, NOW_LABEL));
                         let extent = layout
                             .cells

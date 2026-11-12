@@ -24,6 +24,7 @@ pub fn gap_label(reason: GapReason) -> &'static str {
         GapReason::Crash => "crash",
         GapReason::DiskFull => "disk full",
         GapReason::TimeStep => "clock change",
+        GapReason::RecordingStopped => "recording stopped",
     }
 }
 
@@ -373,17 +374,26 @@ fn kept_key() -> egui::Id {
 }
 
 /// The width kept for the tables beside their charts: the widest any of them was measured at, at least `least`. One
-/// width for the whole page (BC-601), so that every chart is as wide as the others whatever its own table needs.
+/// width for the whole page (BC-601), so that every chart is as wide as the others whatever its own table needs. A
+/// record due to be measured again (BC-2900, `widgets::remeasure`) is dropped, so that the charts widen again once
+/// the widest table is gone or narrower; a table still wider records it again.
 pub(super) fn kept_width(ctx: &egui::Context, least: f32) -> f32 {
-    ctx.data(|d| d.get_temp::<f32>(kept_key()))
-        .map_or(least, |w| w.max(least))
+    match ctx.data(|d| d.get_temp::<(f32, f64)>(kept_key())) {
+        Some((_, at)) if widgets::remeasure(ctx, at) => {
+            ctx.data_mut(|d| d.remove::<(f32, f64)>(kept_key()));
+            least
+        }
+        Some((w, _)) => w.max(least),
+        None => least,
+    }
 }
 
 /// Records that a table took `taken` points where `kept` were kept; a wider table is kept from now on, for every
 /// chart, and the pass is discarded (drawn again with the charts narrowed), so that the overflow is never shown.
 pub(super) fn keep_width(ctx: &egui::Context, kept: f32, taken: f32) {
     if taken > kept + 0.5 {
-        ctx.data_mut(|d| d.insert_temp(kept_key(), taken.ceil()));
+        let now = ctx.input(|i| i.time);
+        ctx.data_mut(|d| d.insert_temp(kept_key(), (taken.ceil(), now)));
         ctx.request_discard("Measurements: a legend table is wider than the width kept for it");
     }
 }
@@ -646,7 +656,7 @@ mod tests {
             &gaps,
             Timestamp::from_micros(0),
             Timestamp::from_micros(100_000_000),
-            &FormatProfile::fr_fr(),
+            &FormatProfile::day_first(),
         );
         assert_eq!(
             text.as_deref(),
@@ -672,7 +682,7 @@ mod tests {
             entity_label: "Test SSD".to_owned(),
         };
         assert_eq!(
-            column_text(&info, &FormatProfile::fr_fr(), 47.85, 46.85, 48.85),
+            column_text(&info, &FormatProfile::day_first(), 47.85, 46.85, 48.85),
             "48\u{a0}°C (47\u{2013}49)"
         );
     }
@@ -686,7 +696,7 @@ mod tests {
             ],
             Timestamp::from_micros(0),
             Timestamp::from_micros(100_000_000),
-            &FormatProfile::fr_fr(),
+            &FormatProfile::day_first(),
         );
         assert_eq!(
             text.as_deref(),
@@ -702,7 +712,7 @@ mod tests {
                 &none,
                 Timestamp::from_micros(0),
                 Timestamp::from_micros(1),
-                &FormatProfile::fr_fr()
+                &FormatProfile::day_first()
             )
             .is_none()
         );

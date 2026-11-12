@@ -51,13 +51,21 @@ $all = @(
     @('T6-repair-by-product-code', ('/fa ' + $ProductCode), 'exit 0 (or 1612 without the source), no Perfy custom action, state unchanged'),
     @('T6-repair-from-the-package', ('/fa ' + $Package), 'exit 0, no Perfy custom action, state unchanged'),
     @('T6-recreated-source', ('/fa ' + $ProductCode), 'the source re-created with a modified package: secure repair refused (1612/1635/1603) or no file changed (architecture.md 689-690); skipped when the registered source still exists (admin-only)'),
-    @('T7-property-injection', ('/fa ' + $ProductCode + ' READER_SID=S-1-5-21-1-2-3-1001 PERFY_RECONFIGURE=1 PERFY_PURGE=1 INSTALLFOLDER=' + $planted + ' TARGETDIR=' + $planted), 'each property ignored ("Ignoring disallowed property"), state unchanged'),
+    # Item 211 (DEC-194): PERFY_RECONFIGURE, PERFY_PURGE and PERFY_UI_READER are secure, so a standard user's run
+    # passes them; on a repair they must still change nothing (no Perfy custom action runs on REINSTALL).
+    @('T7-property-injection', ('/fa ' + $ProductCode + ' READER_SID=S-1-5-21-1-2-3-1001 PERFY_RECONFIGURE=1 PERFY_PURGE=1 PERFY_UI_READER=S-1-5-21-1-2-3-1001 INSTALLFOLDER=' + $planted + ' TARGETDIR=' + $planted), 'READER_SID, INSTALLFOLDER and TARGETDIR ignored ("Ignoring disallowed property"); PERFY_RECONFIGURE, PERFY_PURGE and PERFY_UI_READER passed (secure, item 211) but no Perfy custom action runs; state unchanged'),
     @('T8-uninstall', ('/x ' + $ProductCode), 'refused, nothing removed'),
+    @('T8-uninstall-purge', ('/x ' + $ProductCode + ' PERFY_PURGE=1'), 'refused, nothing removed, C:\ProgramData\Perfy kept (item 211: PERFY_PURGE is secure)'),
     @('T8-remove-core', ('/i ' + $ProductCode + ' REMOVE=Core'), 'refused, nothing removed'),
     @('T9-addlocal-all', ('/i ' + $ProductCode + ' ADDLOCAL=ALL'), 'refused or nothing added'),
     @('T9-addlocal-broker', ('/i ' + $ProductCode + ' ADDLOCAL=Broker'), 'refused or nothing added'),
     @('T9-fileaddlocal', ('/i ' + $ProductCode + ' FILEADDLOCAL=PerfyCollectorExe'), 'refused or nothing changed'),
-    @('T9-remove-every-feature', ('/i ' + $ProductCode + ' REMOVE=Core,FrameTiming,Broker'), 'refused, nothing removed')
+    @('T9-remove-every-feature', ('/i ' + $ProductCode + ' REMOVE=Core,FrameTiming,Broker'), 'refused, nothing removed'),
+    # Item 211 (DQ-2, DEC-194): what the maintenance dialog's Change passes. The design relies on the engine refusing
+    # (or asking an administrator to approve) a standard user's feature change of this per-machine product; if either
+    # case adds or removes anything, PERFY_RECONFIGURE must stop being secure (DEC-194's fallback).
+    @('T9-addlocal-broker-reconfigure', ('/i ' + $ProductCode + ' ADDLOCAL=Broker PERFY_RECONFIGURE=1'), 'refused or nothing added (DEC-194 relies on it)'),
+    @('T9-remove-frametiming-reconfigure', ('/i ' + $ProductCode + ' REMOVE=FrameTiming PERFY_RECONFIGURE=1'), 'refused or nothing removed (DEC-194 relies on it)')
 )
 $selected = @($all | Where-Object { (@($Cases).Count -eq 0) -or (@($Cases) -ccontains $_[0]) })
 $msiexec = Join-Path ([System.Environment]::SystemDirectory) 'msiexec.exe'

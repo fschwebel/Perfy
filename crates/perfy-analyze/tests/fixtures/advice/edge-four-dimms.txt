@@ -1,4 +1,4 @@
-# Inventory fixture "edge: four DIMMs": four modules of two Corsair EXPO kits at 3600 MT/s on a 9950X3D (AMD's
+# Inventory fixture "edge: four DIMMs": four modules of two G.Skill EXPO kits at 3600 MT/s on a 9950X3D (AMD's
 # official speed with two DIMMs per channel), the High performance plan and no .wslconfig; all four slots
 # populated; a PATH folder writable by a service account only (placeholder SID). Synthetic.
 bios.date = 2026-09-03

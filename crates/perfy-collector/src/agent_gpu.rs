@@ -72,8 +72,9 @@ pub fn d3dkmt_reference() -> Reference {
     })
 }
 
-/// The `adlx` provider, and the `adl` provider for the ADL PMLog metric (memory activity, M4a.7): one provider
-/// per source, each writing the agent's metrics of its source ([`AgentMetric::source`]).
+/// The `adlx` provider, the `adl` provider for the ADL PMLog metric (memory activity, M4a.7) and the `nvml`
+/// provider (CP.1): one provider per source, each writing the agent's metrics of its source
+/// ([`AgentMetric::source`]). [`crate::agent_hub::providers`] lists them for both hosts.
 pub struct GpuProvider {
     hub: Arc<AgentHub>,
     source: &'static str,
@@ -81,13 +82,14 @@ pub struct GpuProvider {
     series: Vec<(EntityKey, AgentMetric)>,
     /// Every GPU of the declaration, whatever its metrics: the GPUs the judge judges (SG3AR-F01).
     declared: Vec<EntityKey>,
-    /// The D3DKMT reference of the judge (`adlx`); `None` for a provider that follows the hub's verdicts (`adl`).
+    /// The D3DKMT reference of the judge (`adlx`); `None` for a provider that follows the hub's verdicts (`adl`,
+    /// `nvml`).
     reference: Option<Reference>,
     disagree: HashMap<EntityKey, u32>,
 }
 
 impl GpuProvider {
-    /// The provider of `source` (`adlx` or `adl`). With a `reference` (the D3DKMT temperature of a GPU) it judges
+    /// The provider of `source` (`adlx`, `adl` or `nvml`). With a `reference` (the D3DKMT temperature of a GPU) it judges
     /// every declared GPU at each tick; without one it follows the judge's verdicts in the hub.
     pub fn new(
         hub: Arc<AgentHub>,
@@ -182,16 +184,17 @@ impl Provider for GpuProvider {
                 detail: "no agent in the console session".to_owned(),
             });
         }
+        // L-1 (security review of #120): the agent's reason as received, never one only the collector derives.
         match self.hub.gpu_status() {
             Some(SourceStatus::Unavailable { reason, detail }) => {
                 return Err(ProviderError::Absent {
-                    reason,
+                    reason: reason.received(),
                     detail: perfy_model::sanitize::text(&detail, perfy_model::sanitize::MAX_DETAIL),
                 });
             }
             Some(SourceStatus::Disabled { reason }) => {
                 return Err(ProviderError::Absent {
-                    reason,
+                    reason: reason.received(),
                     detail: "the agent's GPU source is off".to_owned(),
                 });
             }

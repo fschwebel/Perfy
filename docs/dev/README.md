@@ -4,8 +4,8 @@ This guide describes how Perfy is built: its processes and trust boundaries, the
 crates and their dependencies, and the commands that build, check, run and package it. The end-user README is
 [../../README.md](../../README.md), and [../../AGENTS.md](../../AGENTS.md) holds the rules that every change follows.
 
-Status: development builds 0.1.x, 2026-10-10; wording and crate graph revised 2026-11-02; resume point and item
-status in [PROGRESS.md](PROGRESS.md)
+Status: v1, revised 2026-11-07 (development builds 0.1.x); resume point and item status in
+[PROGRESS.md](PROGRESS.md)
 
 ## 1. Before you change anything
 
@@ -23,7 +23,8 @@ status in [PROGRESS.md](PROGRESS.md)
 The diagrams follow the [C4 model](https://c4model.com) at three levels: the system context (level 1), the
 containers, which here are the processes and the data store (level 2), and the components of the collector
 (level 3). Each diagram shows one level of detail and has a title and a key. Each arrow points from the side that
-starts the exchange and is labelled with what flows and how. Details are in [../design/architecture.md](../design/architecture.md) and
+starts the exchange and is labelled with what flows and how. Details are in
+[../design/architecture.md](../design/architecture.md) and
 [../design/security-architecture.md](../design/security-architecture.md).
 
 ### 2.1 System context
@@ -225,9 +226,9 @@ privilege, a named reader and read-only hardware access. Details are in
   agent pipes are owned by `NT SERVICE\Perfy` and admit the reader, SYSTEM and Administrators; the reader's
   unelevated token gets no access through Administrators. Clients check the pipe's owner and server process before
   they send anything (2.2). `C:\ProgramData\Perfy` is closed to users.
-- Hardware writes: the broker's PawnIO helper writes only the index and select registers that reading needs, through the allow-list
-  of `crates/perfy-broker/src/broker/pawnio_calls.rs`, each under its `Global\Access_*` mutex (DEC-107,
-  AGENTS.md §6).
+- Hardware writes: the broker's PawnIO helper writes only the index and select registers that reading needs,
+  through the allow-list of `crates/perfy-broker/src/broker/pawnio_calls.rs`, each under its `Global\Access_*`
+  mutex (DEC-107, [AGENTS.md](../../AGENTS.md) section 6).
 - Vendor components: the user installs the Ryzen Master SDK and PawnIO from their publishers, and Perfy does not
   redistribute them. Perfy checks each one before use: publisher signature, version or hash pin, and an admin-only
   folder. A PawnIO device that a standard user can open is reported as `PawnIoExposedToNonAdmins` on Sensors &
@@ -247,8 +248,7 @@ The database is `C:\ProgramData\Perfy\data\perfy.db` (SQLite with its WAL), writ
 most 1 byte per sample (measured 0.855 B, DEC-109), 100 MB per day and 5 GB after a year
 ([../design/storage.md](../design/storage.md)). The process counters are allow-listed for Windows 11 builds 22000,
 22621, 22631, 26100, 26200 and 26300. The service's data folder is the fixed `C:\ProgramData\Perfy\data`
-(DEC-41); no code checks the drive type, so a console host's `--data-dir` on an HDD is accepted *(searched
-2026-11-03, HDD-DOCS)*.
+(DEC-41); no code checks the drive type, so a console host's `--data-dir` on an HDD is accepted.
 
 ## 3. Codebase
 
@@ -330,7 +330,7 @@ collector, broker and agent stay free of UI crates, proc-macros and exempted cra
 | `perfy` | the window (egui pages under `src/ui/pages/`) and the command line (`src/cli/`) | `eframe` (glow), `egui`, `egui_plot` | UI only; tests drive it through AccessKit (`egui_kittest`) |
 | `perfy-agent` | per-user agent: GPU sensors, foreground app, Game Mode, cooler; supervised autostart | | runs only as the reader, with a standard token |
 | `perfy-collector` | the service and its console host: runtime wiring, classifier thread, pipe servers, `doctor`, `query` | | no vendor DLL; restricts its DLL search and sets mitigations before anything else |
-| `perfy-broker` | optional LocalSystem broker and its two helpers; also the MSI table lint | `cc` (build only, C++ shim) | hardware writes only through `src/broker/pawnio_calls.rs` |
+| `perfy-broker` | optional LocalSystem broker and its two helpers; also the MSI custom-action DLL `perfy_setup.dll` (`src/setup/`), the MSI table lint `perfy-msi-lint` and the staged `rm_probe` | `cc` (build only, with feature `rmsdk`: C++ shim) | hardware writes only through `src/broker/pawnio_calls.rs` |
 | `perfy-collect` | runtime (lanes, schedule, watchdog), native providers, inventory, PresentMon supervision | | |
 | `perfy-analyze` | workloads, scores, limiter labels, Explain, advice rules and facts, Compare statistics | | pure: no OS access, the same code online and offline |
 | `perfy-store` | SQLite schema, writer thread, codecs (FOR64, varint, CRC32C), rollups, retention, queries | `rusqlite` (bundled SQLite) | on-disk format: [storage-format.md](storage-format.md) |
@@ -341,7 +341,7 @@ collector, broker and agent stay free of UI crates, proc-macros and exempted cra
 | `perfy-wire` | bounded, canonical, length-prefixed wire codec | | fuzzed (slow tier) |
 | `perfy-win` | safe wrappers over Win32 and NT APIs | `windows-sys` | the only crate with OS FFI |
 | `perfy-model` | ids, SI units, time base, flags, configuration, reason codes, logger, sanitising | | |
-| `perfy-probe` | M0b capability probe | | |
+| `perfy-probe` | M0b capability probe (`perfy-probe.exe`) | | |
 | `perfy-testkit` | golden files, seeded property checks, temporary directories | | standard library only |
 | `perfy-elevated-tests` | the elevated test tier | | no dev-dependencies; run by the staged runner |
 | `xtask` | gate, packaging, staging, screenshots, facts, scrub and licence tools | | standard library only |
@@ -355,23 +355,26 @@ Every third-party crate and version is listed and justified in
 Perfy/
 ├── crates/                  workspace crates (3.2)
 ├── xtask/                   cargo xtask: check, msi, stage, hardening, screenshots, facts, ...
-├── installer/               WiX source (perfy.wxs), expected-table lint data, third-party notices
+├── installer/               WiX source (perfy.wxs), expected-table lint data, third-party licence texts
 ├── scripts/
-│   ├── admin/               staged elevated steps: entry scripts + PerfyAdmin.psm1, Pester tests
-│   └── dev/                 non-elevated helpers: facts fetchers, notifications, prechecks
+│   ├── admin/               staged elevated steps (steps/), PerfyAdmin.psm1, behaviour tests (tests/)
+│   └── dev/                 non-elevated helpers: facts fetchers, scenarios, notifications, prechecks, tests
 ├── tests/
 │   ├── fixtures/            scrubbed captures and replay traces
 │   └── machines/            the scrubbed profile of the development machine (hw tier)
 ├── supply-chain/            cargo-vet audits and imports
 ├── docs/
 │   ├── design/              specifications: architecture, sensors, storage, IPC, analytics, advisor, UI
-│   ├── dev/                 this guide, progress, conventions, testing, bug classes, runs
+│   ├── dev/                 this guide, progress, conventions, testing, bug classes, run records
 │   ├── security/            threat model, dependency policy, tools, gate checklists, audits
+│   ├── decisions.md, install.md
 │   ├── hardware/            capability results of the development machine
 │   └── screenshots/         README images, rendered by cargo xtask screenshots
-├── assets/icon/             application icon sources
+├── assets/                  application icon sources (icon/) and the cut-down fonts (fonts/)
 ├── AGENTS.md                rules for coding agents and contributors
-└── deny.toml, clippy.toml, rustfmt.toml, rust-toolchain.toml, .cargo/config.toml, .config/nextest.toml
+├── CHANGELOG.md, LICENSE
+└── deny.toml, clippy.toml, rustfmt.toml, rust-toolchain.toml, PSScriptAnalyzerSettings.psd1,
+    .cargo/config.toml, .config/nextest.toml
 ```
 
 ## 4. Build, check and run
@@ -383,8 +386,9 @@ Perfy/
 - For the full gate: `cargo-nextest`, `cargo-deny`, `cargo-vet` and PSScriptAnalyzer, plus Windows PowerShell 5.1
   and PowerShell 7.
 - For the MSI: WiX 7 (`cargo xtask tools wix-fetch`, then `cargo xtask tools wix-verify`), the pinned PresentMon and
-  PawnIO modules (`cargo xtask tools presentmon-fetch`, `cargo xtask tools pawnio-modules-fetch`) and the Ryzen
-  Master SDK headers (`PERFY_RMSDK_DIR`).
+  PawnIO modules (`cargo xtask tools presentmon-fetch`, `cargo xtask tools pawnio-modules-fetch`) and, optionally,
+  the Ryzen Master SDK headers (`PERFY_RMSDK_DIR`; without them the package has no AMD CPU sensors through the SDK,
+  item 211).
 
 [../security/tools.md](../security/tools.md) lists the versions and hashes.
 

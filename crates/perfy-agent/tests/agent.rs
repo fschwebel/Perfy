@@ -23,7 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(10);
-const SUPERVISOR_CLASS: &str = "Perfy.Agent.Supervisor";
+/// The supervisor window class of a console host's agent (`supervisor::window_class`, item 207).
+fn supervisor_class(pipe: &str) -> String {
+    format!("Perfy.Agent.Supervisor.{pipe}")
+}
 const WORKER_CLASS: &str = "Perfy.Agent";
 
 /// What the fake collector saw.
@@ -244,9 +247,11 @@ fn os_the_worker_says_hello_reports_the_session_and_closes_on_request() {
     // The session sources report at once (SG3a-04: an image name, never a path).
     let mut kinds = std::collections::BTreeSet::new();
     let end = Instant::now() + WAIT;
-    while kinds.len() < 4 {
+    // Item 223: the displays only where Windows lists them for this session (an interactive desktop).
+    let expected = 5 + usize::from(perfy_win::display::connected().is_ok_and(|d| !d.is_empty()));
+    while kinds.len() < expected {
         let left = end.saturating_duration_since(Instant::now());
-        match f.next(left).expect("the four session reports") {
+        match f.next(left).expect("the session reports") {
             Seen::Message(AgentMessage::InputIdle { .. }) => kinds.insert("idle"),
             Seen::Message(AgentMessage::Foreground(fg)) => {
                 assert!(
@@ -268,6 +273,10 @@ fn os_the_worker_says_hello_reports_the_session_and_closes_on_request() {
             }
             Seen::Message(AgentMessage::GameMode(_)) => kinds.insert("game mode"),
             Seen::Message(AgentMessage::BitLocker(_)) => kinds.insert("bitlocker"),
+            // Item 222: the .wslconfig state, from its own source.
+            Seen::Message(AgentMessage::WslConfig(_)) => kinds.insert("wsl"),
+            // Item 223: the connected displays.
+            Seen::Message(AgentMessage::Displays(_)) => kinds.insert("displays"),
             _ => false,
         };
     }
@@ -348,7 +357,10 @@ fn os_the_supervisor_restarts_a_killed_worker() {
     // The end of the session ends the supervisor and its worker with code 0.
     let end = SessionMessage::EndSession { close_app: false };
     assert_eq!(send_to_process(second, WORKER_CLASS, end).unwrap(), 1);
-    assert_eq!(send_to_process(sup.id(), SUPERVISOR_CLASS, end).unwrap(), 1);
+    assert_eq!(
+        send_to_process(sup.id(), &supervisor_class(&f.name), end).unwrap(),
+        1
+    );
     assert_eq!(wait_exit(&mut sup, WAIT), Some(0));
 }
 
@@ -366,7 +378,7 @@ fn os_closing_the_supervisor_closes_its_worker() {
     let _worker = PidGuard(worker);
     f.until("hello", |s| matches!(s, Seen::Hello(_)));
     assert_eq!(
-        send_to_process(sup.id(), SUPERVISOR_CLASS, SessionMessage::Close).unwrap(),
+        send_to_process(sup.id(), &supervisor_class(&f.name), SessionMessage::Close).unwrap(),
         1
     );
     assert_eq!(wait_exit(&mut sup, WAIT), Some(0));
@@ -378,6 +390,108 @@ fn os_closing_the_supervisor_closes_its_worker() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(!running(worker), "the worker process ended");
+}
+
+/// AGENT-UPGRADE (item 207, R13-F01): a supervisor started with `--replace` while another holds the session's
+/// mutex asks it to close; the first closes its worker and exits 0, and the second takes the mutex and starts a
+/// worker of its own, which connects. Without `--replace` the second exits ALREADY_RUNNING
+/// (`os_the_supervisor_restarts_a_killed_worker`). Review L3: while the first has run less than 30 s (an agent
+/// starting at sign-in) a `--replace` start leaves it and exits ALREADY_RUNNING at once; so this test waits 31 s.
+#[test]
+fn os_a_replacing_supervisor_takes_the_place_of_the_running_one() {
+    let f = fake();
+    let started = Instant::now();
+    let mut first = agent(&["--supervise", "--pipe", &f.name])
+        .stderr(Stdio::piped())
+        .spawn()
+        .map(Guard)
+        .unwrap();
+    let first_pids = worker_pids(&mut first);
+    let first_worker = first_pids.recv_timeout(WAIT).expect("a worker");
+    let _first_worker = PidGuard(first_worker);
+    f.until(
+        "hello",
+        |s| matches!(s, Seen::Hello(p) if *p == first_worker),
+    );
+    // Young: left to connect.
+    let mut early = agent(&["--supervise", "--replace", "--pipe", &f.name])
+        .stderr(Stdio::piped())
+        .spawn()
+        .map(Guard)
+        .unwrap();
+    let early_lines = stderr_lines(&mut early);
+    assert_eq!(wait_exit(&mut early, WAIT), Some(4));
+    next_line(&early_lines, "the reason", |l| {
+        l.contains("is starting in this session; it is left to connect")
+    });
+    assert_eq!(first.try_wait().unwrap(), None, "the young agent runs on");
+    let old = Duration::from_secs(31);
+    std::thread::sleep(old.saturating_sub(started.elapsed()));
+    let mut second = agent(&["--supervise", "--replace", "--pipe", &f.name])
+        .stderr(Stdio::piped())
+        .spawn()
+        .map(Guard)
+        .unwrap();
+    let second_pids = worker_pids(&mut second);
+    assert_eq!(
+        wait_exit(&mut first, WAIT),
+        Some(0),
+        "the running supervisor closed"
+    );
+    let second_worker = second_pids
+        .recv_timeout(WAIT)
+        .expect("a worker of the replacing supervisor");
+    let _second_worker = PidGuard(second_worker);
+    f.until(
+        "the new worker's hello",
+        |s| matches!(s, Seen::Hello(p) if *p == second_worker),
+    );
+    assert!(!running(first_worker), "the old worker ended");
+    assert_eq!(second.try_wait().unwrap(), None, "the replacement runs");
+    // It holds the mutex now: a plain start exits ALREADY_RUNNING.
+    let mut third = agent(&["--supervise", "--pipe", &f.name])
+        .spawn()
+        .map(Guard)
+        .unwrap();
+    assert_eq!(wait_exit(&mut third, WAIT), Some(4));
+    assert_eq!(
+        send_to_process(
+            second.id(),
+            &supervisor_class(&f.name),
+            SessionMessage::Close
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(wait_exit(&mut second, WAIT), Some(0));
+}
+
+/// Item 207: a mutex holder that does not close (here this test process, which has no supervisor window) is not
+/// replaced: the `--replace` start waits `REPLACE_WAIT` (10 s), says why and exits ALREADY_RUNNING.
+#[test]
+fn os_a_supervisor_that_does_not_close_is_not_replaced() {
+    let name = test_name();
+    let held = perfy_win::session::SingleInstance::acquire(&format!(r"Local\{name}"))
+        .unwrap()
+        .expect("a new mutex");
+    let started = Instant::now();
+    let mut sup = agent(&["--supervise", "--replace", "--pipe", &name])
+        .stderr(Stdio::piped())
+        .spawn()
+        .map(Guard)
+        .unwrap();
+    let lines = stderr_lines(&mut sup);
+    assert_eq!(wait_exit(&mut sup, WAIT + WAIT), Some(4));
+    assert!(
+        started.elapsed() >= Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    next_line(&lines, "the reason", |l| {
+        l.contains("was not replaced within 10 s")
+            && l.contains("no supervisor window of this user in this session")
+    });
+    drop(held);
 }
 
 /// Whether process `pid` runs, from the process snapshot.

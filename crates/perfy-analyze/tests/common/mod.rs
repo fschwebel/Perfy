@@ -9,6 +9,7 @@
 
 pub mod ai;
 pub mod cpu;
+pub mod render;
 pub mod traces;
 
 use perfy_analyze::inventory::{ClassifierConfig, Inventory};
@@ -107,6 +108,7 @@ pub fn base(t: i64) -> SecondInput {
         whea_events: Some(0),
         ccd_unparked: vec![1.0, 1.0],
         msr: None,
+        packages: Vec::new(),
     };
     i.mem = MemSignals {
         available: Some(0.56),

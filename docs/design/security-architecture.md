@@ -7,7 +7,8 @@ process mitigations, PawnIO and hardware safety, the staged admin flow, MSI rule
 
 Status: v1 design, 2026-10-03 (from the planning phase); §3 and §5 refreshed for SG3a (M4a agent, decision D1), 2026-10-05;
 §6 and §7 as implemented in M9 (track PawnIO, not run elevated yet), 2026-10-05; §3 NVML signer range (CP.1, C-D4),
-2026-10-10, not yet reviewed; §6 and §6.1 refreshed for the IntelMSR lane (N3B-F11), 2026-10-15
+2026-10-10, not yet reviewed; §6 and §6.1 refreshed for the IntelMSR lane (N3B-F11), 2026-10-15; §2.2, §4 and §10
+refreshed for the history size and stop recording (#87, #88, DEC-183 to DEC-185), 2026-11-09
 
 Sources: approved plan §3, §4.1, §4.2, §4.5, §4.8, §9; detailed plan §3.0, §3.4, §3.10 and its installer edits;
 security review ADV-01 to ADV-12, LP-1 to LP-8, DEP-1 to DEP-10 (`wf_e7219b8e-765`); MSI tooling and MSI security
@@ -89,14 +90,19 @@ risks), [../security/gate-checklists.md](../security/gate-checklists.md),
   exists again, quarantine is retried at most 3 times, then the install fails. The collector only verifies at start
   (folder mismatch → refuse to start, `UnsafeDirectoryAcl`; config mismatch → defaults + `ConfigError`) and never
   changes ACLs. Purge never follows reparse points or hard links. Collector and broker enforce
-  `ProcessRedirectionTrustPolicy`.
+  `ProcessRedirectionTrustPolicy`. The collector writes one settings file, `data\settings.toml` (the history size
+  and the recording switch), atomically and through no link, and reads it strictly at start; a rejected file means
+  recording on and All (RS-4; [architecture.md](architecture.md) §4, "Service settings"; threat model TM-95).
 - Pipes ([ipc.md](ipc.md) §3-§8): named pipes only, remote clients rejected; clients get exactly `0x0012008B`
   (FILE_GENERIC_READ | FILE_WRITE_DATA), never FILE_APPEND_DATA (= FILE_CREATE_PIPE_INSTANCE); UI and agent pipes allow
   the reader SIDs only (no INTERACTIVE ACE); the broker pipe allows SYSTEM and `NT SERVICE\Perfy` only; servers keep a
   listening instance at all times and take client identity only from a checked identification-level impersonation;
   every client uses SQOS identification and checks the pipe owner and, in production, the service PID before sending
-  a byte; requests are read-only except `Annotate` / `Mark`; agent data is untrusted input; exports are written by the
-  client, never by the service.
+  a byte; requests are read-only except `Annotate` / `Mark` and, since protocol 7, `SetRetention` and `SetRecording`
+  (history size and stop recording, #87, #88: configured reader SIDs only, never SYSTEM, LocalService,
+  NetworkService or Administrators; 10 changes per minute and 100 per UTC day per SID; stored with the caller's SID;
+  no time or path from the pipe; [ipc.md](ipc.md) §6.2, threat model TM-94); agent data is untrusted input; exports
+  are written by the client, never by the service.
 - Readers: only the user's account may read data or run an agent. The reader comes from admin-only configuration
   written at install (`READER_SID`; one location, fixed at M3b: [architecture.md](architecture.md) §9 item 5).
 - Logs escape control and bidi characters and redact user-profile paths. Perfy never takes status from Application-log
@@ -116,19 +122,22 @@ sequence.
    `System32\DriverStore\FileRepository` only, whose folders step 3 checks as well.
 3. The file and every ancestor up to the volume root, checked through handles: owner SYSTEM, Administrators or
    TrustedInstaller (S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464); no other SID with write, append,
-   delete, delete-child, WRITE_DAC, WRITE_OWNER, GENERIC_WRITE or GENERIC_ALL. Inherit-only ACEs and the standard `C:\`
-   folder-creation ACE for Authenticated Users are ignored, and on `%ProgramData%` itself (the default
+   delete, delete-child, WRITE_DAC, WRITE_OWNER, GENERIC_WRITE or GENERIC_ALL. Inherit-only ACEs are ignored; on the
+   volume root only delete-child, WRITE_DAC, WRITE_OWNER, GENERIC_WRITE and GENERIC_ALL count, from any trustee (rights
+   that only create entries in the root cannot replace an existing one, and a root cannot be deleted; DEC-188, which
+   replaced DEC-187's exact Windows 11 and Windows Server entries); and on `%ProgramData%` itself (the default
    `<Windows drive>:\ProgramData`, never a subfolder) Windows' default `(A;CI;DCLCRPCR;;;BU)` entry with exactly that
    mask (0x116) and flags (SG5-F01, DEC-107: Users may create entries there but cannot rename or delete a protected
    folder, such as the staging folder of the PawnIO batch); unknown ACE types fail closed.
 4. SHA-256 computed through the same handle is on the per-file allow-list pinned at the gate, AND the version is on the
    allow-list. The FileVersion string is display only. Exception (SG3a decision D1, option B), only for ADLX and ADL
    in the reader's agent: a signer window replaces the hash pin (`vendor::verify_window`): the numeric FileVersion is
-   of the audited branch (32.0) and at least the audited build (32.0.31041.3013), the window has not ended (end date
-   at most 12 months after the audit), and step 5 finds the expected catalog signer. The audited SHA-256 values stay
-   as markers: a newer build is loaded, logged by the agent and shown by `perfy-collector doctor` as not the audited
-   build. The entry is recorded once, in `perfy_model::amd_runtime`. A SYSTEM, service or elevated process cannot use
-   the signer path (`vendor::signer_path_allowed`, test
+   of the audited branch (32.0) and at least the first audited build (32.0.31041.3013), the window has not ended (end
+   date at most 12 months after the first audit), and step 5 finds the expected catalog signer. The SHA-256 values of
+   the audited builds (32.0.31041.3013 and, since 209 ADLX-PIN, 32.0.32015.7029) stay as markers: another build is
+   loaded, logged by the agent and shown by `perfy-collector doctor` as not an audited build. The entry is recorded
+   once, in `perfy_model::amd_runtime`. A SYSTEM, service or elevated process cannot use the signer path
+   (`vendor::signer_path_allowed`, test
    `the_signer_path_is_refused_to_system_service_and_elevated_processes`): the broker's helpers and the collector
    load vendor code by hash pin only. Second exception (C-D4, DEC-122, CP.1), NVIDIA's `nvml.dll` in the reader's
    agent: a signer range (`vendor::verify_range`, entry `perfy_gpu_nvidia::pins::RANGE`): numeric FileVersion in
@@ -153,7 +162,7 @@ sequence.
 
 | Vendor file | Location | Signature | Expected signer |
 |---|---|---|---|
-| ADLX `amdadlx64.dll` (1.5.0.124 today), ADL `atiadlxx.dll` (7.26.10.1609 today) | System32 | catalog | Microsoft Windows Hardware Compatibility Publisher |
+| ADLX `amdadlx64.dll` (1.5.0.124 today), ADL `atiadlxx.dll` (7.26.20.1616 today) | System32 | catalog | Microsoft Windows Hardware Compatibility Publisher |
 | NVML `nvml.dll` (CP.1; untested on NVIDIA hardware) | System32 (DCH driver), else `NVIDIA Corporation\NVSMI` under the Program Files folder named by HKLM | embedded | NVIDIA Corporation |
 | Ryzen Master SDK `Device.dll`, `Platform.dll` | SDK folder from admin-only configuration | embedded | Advanced Micro Devices |
 | `PawnIOLib.dll` | PawnIO folder from admin-only configuration | embedded | namazso |
@@ -164,7 +173,8 @@ Rules:
 - Never `AddDllDirectory` on vendor folders. `MSVCP140`, `VCRUNTIME140` and `VCRUNTIME140_1` must resolve from
   System32, otherwise `VendorRuntimeMissing` (`vcruntime140.dll` is not a KnownDLL, so a user-writable PATH directory
   is a planting path for SYSTEM processes).
-- Vendor folders come only from admin-only configuration, never from environment variables: `AMDRMSDKPATH` may point to a board vendor utility's full SDK and is never read.
+- Vendor folders come only from admin-only configuration, never from environment variables: `AMDRMSDKPATH` points to
+  the full SDK a board vendor's utility installed and is never read.
 - An unsigned vendor file would be accepted only by hash, with a written acceptance at the gate; none is planned.
 - The agent verifies System32 `amdadlx64.dll`, loads it by full path and resolves the ADLX initialise and terminate
   exports itself; `AdlxHelper` (bare-name `LoadLibraryW`) is never referenced and `xtask check` fails if it is.
@@ -256,8 +266,14 @@ Runtime order:
    re-enables it. Reason: `Device.dll` imports `CreateServiceW`, `StartServiceW`, `OpenSCManagerW` and
    `RegSetValueExW`; a SYSTEM process can register and start a driver through the SCM without SeLoadDriverPrivilege,
    and job objects do not contain SCM side effects.
-9. **Sampling**: `GetCPUParameters` only, at most once per second (the SMU is shared with MSI Center, AMD Software and
-   HWiNFO); fields that return -1 are unavailable; results go to the broker as fixed-layout records.
+9. **Sampling**: `GetCPUParameters` only, at most once per second (the SMU is shared with board vendor utilities, AMD
+   Software and HWiNFO); fields that return -1 are unavailable; a record whose PPT limit, or two of its limits, are below 1
+   W, A or °C is a failed read, a single other such limit is dropped (#152); results go to the broker as fixed-layout records. Exception for
+   the staged probe only (#148): `rm_probe` also calls the CPU device's read-only identity getters (`GetCoreCount`,
+   `GetFamily`, `GetModel`, `GetStepping`) once and reads `GetCPUParameters` with the shim's diagnostics; a source
+   scan keeps the broker from calling either export (`rmsdk::tests`), and the release builds compile the shim only
+   against the pinned 3.1.1.5478 headers (`xtask` `RMSDK_HEADERS`: the shim calls the SDK through its virtual
+   tables).
 10. **Resume**: re-initialise after a resume (`EnablePowerMonitorFromResume` if the public SDK exposes it
     *(unverified)*).
 
@@ -289,12 +305,13 @@ helper, and when the helper reports `Running` snapshots again and compares
 (the rules of `rm_probe`: new or vanished services and keys, changed type (with a driver bit), image path, start type or values,
 driver state changes, last-write times, failed snapshots); any difference kills the helper (job closed), writes
 `RmsdkDisabled`, an event-log error and `Disabled{UnexpectedSideEffect}`; samples are forwarded only after the
-check passed. A mark that cannot be written holds the stop in the broker's memory, with a status detail that starts
-"`RmsdkDisabled` not written" (`PawnioDisabled` for PawnIO) and an event-log error, and the broker writes the mark again
-at every recheck until it holds (OFF-EDGE, BC-2862). The in-memory hold lasts until the broker restarts: at its stop
+check passed. A mark that cannot be written holds the stop in the broker's memory, with the status code
+`CODE_MARK_NOT_WRITTEN` (0 once written; the window then shows no `reg` command, DEC-173, [ipc.md](ipc.md) §8), a
+status detail that starts "`RmsdkDisabled` not written" (`PawnioDisabled` for PawnIO) and an event-log error, and the
+broker writes the mark again at every recheck until it holds (OFF-EDGE, BC-2862). The in-memory hold lasts until the broker restarts: at its stop
 the broker writes the mark once more, and an error event says so when that write fails too, so a new broker
 process would find no mark and start the helper again (ADM-SR-01). The staged `msi-upgrade` and
-`msi-upgrade-pawnio` steps refuse to run, and `pawnio-reenable` clears nothing, while the running broker's error
+`msi-upgrade-pawnio` steps refuse to run, and `pawnio-reenable` and `rmsdk-reenable` clear nothing, while the running broker's error
 events since its start show such an unwritten hold and its mark is not in the admin-only key (only the key says that
 a stop is recorded: the Application log is writable by interactive users, so an event can block a step but never clear
 a hold; a read that reaches its cap of 200 events counts as a hold; ADM-SR-07). A hold whose mark was deleted later
@@ -341,6 +358,28 @@ Restarts after a failure (a crash, a hang, a configuration retry, a cleared disa
 before the spawn: the broker has then been up for at least the first settle phase, the start window stays the
 initialisation only, and a settle phase there would lengthen every restart without a device cause. The Ryzen Master
 series starts about one interval (1 s) later when nothing changes, up to 30 s later while drivers keep changing.
+
+Idle without a collector (RS-3, DEC-185, `supervisor.rs` step 8): no vendor code runs while nobody reads its data.
+Each supervisor looks at the hub's subscribers every second (`Hub::audience`: the subscriptions held, and how many
+were ever made, so that a connection that came and left between two looks counts). Only connections that passed the
+`Hello` checks subscribe ([ipc.md](ipc.md) §8), and the broker reads no new byte from them for this; the console
+host's own output is a subscriber, so a console broker never idles. When none was attached, and none came, for
+60 s (`Timings::idle_after`), a running helper is stopped as at the broker's stop (`Stop`, up to 5 s for its exit,
+then the job is closed), and a helper still in its start window is compared after its end as at every other end of
+the window (a side effect disables the source). No helper starts then: the status is `Unavailable{Transient}` with
+the detail "idle: no collector for 60 s" and one Information state event. The broker's start counts as a subscriber
+seen then, so the first start is unchanged (the boot timeline of DEC-103) and a broker without a collector idles
+60 s after it started: its helpers stop then, or do not start when their gates held them until then. A subscriber
+that arrives while idle, or while the helper is being stopped, makes the supervisor check the gates again and start the helper as
+after a failure: a snapshot right before the spawn and the comparison at `Running`; when a resume arrived while
+idle, the services settle first (DEC-91; the Information event says "after a resume while idle"). Each subscriber
+seen resets the 60 s, so a helper started for one runs for at least 60 s: a client that connects and leaves
+repeatedly causes at most one helper start a minute. The gates' statuses (disabled, not configured, driver not
+running) and a backoff or crash-loop wait are kept as they are, since none runs vendor code, and the failure count
+survives an idle period (an idle period does not end a crash loop). Nothing is written to hardware for this, and the
+call allow-list (§7) is unchanged. The collector holds no broker connection while recording is stopped from
+Settings (#88, DEC-184; it makes none before it has read its settings file at start) and connects again at once when
+recording restarts, so a stop idles the helpers 60 s later ([ipc.md](ipc.md) §6.3).
 
 ## 5. Process mitigation matrix
 
@@ -624,7 +663,7 @@ the devices line `devices io=D592@<base> ccd=<1-8> dimm=...` (`pawnio-devices`; 
 addresses unverified), or `ccd=?` (the PCI bus contended at the helper's start) with a temperature of at least one
 CCD in the Running data, the detail saying which way it passed (DEC-118); a value in each of the six groups (`pawnio-values`); at most 10 % of the board lines
 contended (`pawnio-contended`; with a contended line its detail adds that another tool may hold the same bus,
-HWiNFO or MSI Center: the bus mutexes are observed by name only, so the holder is not known); Tctl and the CCDs
+HWiNFO or a board vendor's utility: the bus mutexes are observed by name only, so the holder is not known); Tctl and the CCDs
 20 to 100 °C, DIMMs 15 to 90 °C, +12 V, +5 V and +3.3 V within 10 % and Vcore 0.2 to 1.7 V, every value of the run
 (its minimum and maximum), with the +12 V, +5 V, Vcore, +3.3 V,
 Tctl and at least one DIMM rows required (`pawnio-plausible`, SG5-F12); the helper seen, running as SYSTEM, with the helper mitigations
@@ -632,7 +671,7 @@ plus the dynamic-code prohibition and the Win32k disable and without strict CFG,
 Microsoft-signed-only (`helper-observed`, `helper-account`, `helper-mitigations`); every bus mutex present during
 the run, and one created by the broker carrying `D:(A;;0x1F0001;;;SY)(A;;0x1F0001;;;BA)` (`bus-mutexes`); no driver
 changed and no Perfy or PawnIO service changed (`drivers-unchanged`, `perfy-services-unchanged`; other service
-changes are recorded). The contention check is valid only with HWiNFO and MSI Center closed: they poll the same chip
+changes are recorded). The contention check is valid only with HWiNFO and any board vendor's utility closed: they poll the same chip
 under the same `Global\Access_*` mutexes (another monitoring tool open: 11 of 66 lines contended).
 Then, by the user (DEC-105 Q5), in a separate run with HWiNFO open, whose `pawnio-contended` is not judged: the CSV
 against HWiNFO or the BIOS hardware monitor (Tctl and CCD temperatures within 2 °C, voltages within 2 %, fan speeds
@@ -651,8 +690,9 @@ only afterwards, by the staged `msi-upgrade-pawnio` step (M9.14).
   the EC page register and an index to the EC index register; module-internal: the SMN index write of
   AMDFamily17, the SMBus controller's host registers and status clears of SmbusPIIX4, and its temporary I/O-decode
   enable of 00:14.0 when the BIOS left it off). The M9 code makes no SMBus write at all.
-- Ryzen Master: the public Monitoring SDK only, `GetCPUParameters` only (`RMRONLYSDK`), at most 1 Hz. MSI Center's full
-  SDK (not licensed to the user, different binary layout) is never used.
+- Ryzen Master: the public Monitoring SDK only, `GetCPUParameters` only (`RMRONLYSDK`), at most 1 Hz; the staged
+  probe's identity getters are the one exception (section 4 step 9, #148). The full SDK a
+  board vendor's utility installs (not licensed to the user, different binary layout) is never used.
 - NZXT Kraken: passive read only in v1 (DEC-105 Q6): the agent sends nothing to the cooler; this unit sends a status
   report by itself about every 300 ms, which the agent reads (M9.9, measured 2026-10-05). The HID interface is opened
   with `GENERIC_READ` only and `perfy_win::hid` has no write, output-report, feature-report or device-control call;
@@ -700,7 +740,7 @@ on any line stops every later line, whether the console runs the paste as one bu
    administrator failed only at step 3, with "This security ID may not be assigned as the owner"; the entry scripts
    keep `#Requires -RunAsAdministrator`), then turn module autoloading off and import the Management, Security,
    Utility and Host modules from `$PSHOME`.
-2. Check the hash (`\A[0-9A-F]{64}\z`) and the reader SID (`\AS-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z`).
+2. Check the hash (`\A[0-9A-F]{64}\z`) and the reader SID (`\AS-1-(5-21|12-1)-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z`; `S-1-12-1` is a Microsoft Entra ID account, item 211).
 3. Create `C:\ProgramData\PerfyAdmin-<UTC>-<8 hex>` atomically with
    `O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;RC;;;<reader SID>)`: the folder is created with its descriptor
    (`[IO.FileSystemAclExtensions]::CreateDirectory`, which does not fail on an existing folder) under a random
@@ -775,6 +815,8 @@ Staged steps (`scripts/admin/steps`, each with `-Staging` and `-ReaderSid` only,
 | `msi-upgrade.ps1`, `msi-upgrade-pawnio.ps1` | `payload/perfy-<version>-x64.msi` and its lint record | `Invoke-PerfyMsiUpgradeStep`: the routine major upgrade (DEC-121, about 15 s): msiexec, then every installed-state check (installer policy, both services and their accounts, service DACLs, broker and helper mitigations, the PawnIO helper with `-pawnio`, the collector connected and admitted, files, data tree, machine state, msi log); the agent is read once and never waited for; no frame-timing evidence |
 | `frame-timing-evidence.ps1` | none | `Invoke-PerfyFrameTimingStep`: the SG4 C4 frame-timing evidence (DEC-121), optional, run only when the capture or PresentMon code changes; no msiexec; checks the agent, captures a 3D app of the reader session for about 75 s, stops and restarts the Perfy service |
 | `pawnio-reenable.ps1` | none | `Invoke-PerfyPawnioReenableStep`: deletes `PawnioDisabled` (the broker's side-effect record, DEC-154) and proves the PawnIO helper reaches a verified Running again without a broker restart (the supervisor re-reads the value on its recheck cycle); no msiexec |
+| `rmsdk-reenable.ps1` | none | `Invoke-PerfyRmsdkReenableStep` (DEC-176 (3)): the same step for the Ryzen Master SDK through `Invoke-PerfyHelperReenableStep -Source rmsdk`: deletes `RmsdkDisabled` and proves the SDK helper reaches a verified Running again (judged against the Ryzen Master driver's state); precondition: the pinned SDK folder holds `Device.dll` and `Platform.dll`; no msiexec |
+| `rmsdk-diag.ps1` | `payload/rm_probe.exe` (release build with feature `rmsdk`, built and checked by `cargo xtask hardening --rmsdk-probe`, which prints the SHA-256 to stage; M0b5C-F02) | `Invoke-PerfyRmsdkDiagStep` (#148): why the SDK fails; `rm_probe` once from a SYSTEM task with the variant `preload`, the broker helper's configuration (BC-64; 60 s idle, 60 s load): the CPU identity getters (`GetCoreCount`, `GetFamily`, `GetModel`, `GetStepping`) once, `GetCPUParameters` at 1 Hz with the shim's read diagnostics for the first three reads, each SDK call while `Global\Access_PCI` is held (DEC-107 D3 B); output in `<staging>\probe` (never `ProgramData\Perfy`, the installed collector's folder), result files copied as `rmsdk-diag-*`; the processes that load a Ryzen Master SDK DLL listed before and after (`Get-PerfySdkClient`, filtered to those DLLs, a profile path redacted); `PerfyBroker` stopped for the run and started again whatever happens (`Stop-PerfyServiceBounded`, `Start-PerfyServiceBounded`), so that no second SDK client runs and neither side-effect guard can blame the other's `Init`; `rm_probe` creates `Global\Access_PCI` with the broker's descriptor meanwhile; the collector keeps running; carries the `rm-probe.ps1` pins (checked by `StepScripts.Tests.ps1`) |
 
 PATH fix (`Invoke-PerfyPathAclFixStep`, M0b.4, TM-16; restore `Invoke-PerfyPathAclRestoreStep`):
 
@@ -809,6 +851,10 @@ Probe service (`Invoke-PerfyProbeServiceStep`, SG1-07 to SG1-09):
    parts renames the first one, the item found before the step, back to `Perfy` once the step's own folders are
    removed and the name is free (`Get-PerfyQuarantineRestoreAction`, BC-2620), as the setup's rollback does: it may
    be the data root of an installed or uninstalled Perfy. An item that appeared while the step ran stays moved aside.
+   While Perfy is installed (the collector service `Perfy` exists), `Initialize-PerfyProbeFolder` refuses before
+   anything is moved or created: `ProgramData\Perfy` is then the collector's live data folder (#149, BC-2908); the
+   probe-service part already refused an existing service `Perfy`, the rm-probe and wksta-system parts did not.
+   Later diagnostic steps write under the staging folder instead (`rmsdk-diag`, #148).
    The leftover check runs after that restore and does not count what is back at the root's path as a folder of the
    step (`Invoke-PerfyProbeFolderCleanup`, N4-PS-05).
 3. `Install-PerfyProbeImage`: an existing `C:\Program Files\Perfy` stops the step (choice: refuse rather than
@@ -1170,7 +1216,10 @@ the build tool is DD3 (M3b). The package design, tables, conditions, tests and D
 - Collection limits: foreground app = image name only, never window titles; raw input-idle times are not stored, only
   the Interactive flag; WLAN queries only the `rssi`, `channel_number` and `interface_state` opcodes (never
   `current_connection`, scans, BSS lists or MSM notifications); per-process data is limited to the top 8 per resource.
-- Process names are kept (decision), with retention raw 30 days, 1-min rollups 1 year, 1-h rollups forever.
+- Process names are kept (decision), with retention raw 30 days, 1-min rollups 1 year, 1-h rollups forever by
+  default (All); the reader can choose a shorter history in Settings, down to 1 day for every tier (#87, DEC-183,
+  [storage.md](storage.md) §10), and stop recording (#88, DEC-184: nothing is sampled, stored or read from the
+  machine until it is turned on again; [ipc.md](ipc.md) §6.3).
 - Exports and reports are written client-side, redacted by default and sanitised ([advisor.md](advisor.md) §8). Logs
   redact user-profile paths.
 - Repository: `xtask leakcheck` reads this machine's identifiers at runtime (Windows user name, computer name, SMBIOS
@@ -1193,7 +1242,7 @@ provenance in [../security/tools.md](../security/tools.md).
   build-dependency needs safe-to-deploy. cargo-deny as a strict allow-list; 14-day cooldown on new crate versions.
 - `unsafe` only in `perfy-win`, `perfy-gpu-amd`, `perfy-gpu-nvidia` (DEC-123) and `perfy-broker` (plan), plus the custom-action crate once it
   exists, because its `#[unsafe(no_mangle)]` exports need it; every block carries a `// SAFETY:` justification.
-- Build hardening: Control Flow Guard, `/CETCOMPAT`, `x86-64-v3`, `/guard:cf` for C/C++, release overflow checks;
+- Build hardening: Control Flow Guard, `/CETCOMPAT`, `x86-64-v2` (DEC-195), `/guard:cf` for C/C++, release overflow checks;
   `cargo xtask hardening` and a per-exe import allow-list on every release exe; SQLite amalgamation compared byte for
   byte with sqlite.org's.
 - No build account in the artefacts (SG6D-F11, SG6-10): the release builds of `cargo xtask msi` and
@@ -1273,8 +1322,8 @@ M3b with DD3. This document resolves or records:
     FrameTiming feature. Feature changes are staged runs with `ADDLOCAL` / `REMOVE` plus `PERFY_RECONFIGURE=1`
     ([architecture.md](architecture.md) §7.2), and every custom-action condition excludes `REINSTALL`.
 11. Static CRT: required for the custom-action DLL; recommended by the research for the collector and broker so that
-    no VC runtime import can resolve through a user-writable PATH directory (user decision at M3b; the Ryzen Master
-    shim would then need `/MT`).
+    no VC runtime import can resolve through a user-writable PATH directory. Decided by DEC-186 (2026-11-08): every
+    executable links the VC runtime statically and imports the UCRT API sets only; the Ryzen Master shim uses `/MT`.
 12. PresentMon session: the critic said never pass `--stop_existing_session`; VR-08 and the plan pass it with Perfy's
     own session name `Perfy_PM`, which reclaims only Perfy's session after a crash. The plan wins.
 13. The ADLX entry-point name differs between sources (`ADLXInitialize` in the plan, `ADLXInitialize2` in DEP-6),

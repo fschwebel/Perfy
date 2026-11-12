@@ -1,19 +1,22 @@
 //! Memory-module part-number decoder (advisor.md §2): SMBIOS type 17 reports the JEDEC speed only, so the
 //! rated overclocking profile (EXPO or XMP speed and CAS latency) comes from the part number.
 //!
-//! Coverage: the numbering schemes of the five vendors the design names, restricted to the series whose
-//! fields are documented by the vendor's naming guide or product pages. Anything else, including a known
+//! Coverage: the numbering schemes of the five vendors the design names, Samsung's DDR4 modules and Lexar's DDR4
+//! laptop modules (221d), restricted to the series whose fields are documented by the vendor's naming guide or
+//! product pages. Anything else, including a known
 //! prefix with an unexpected field, decodes to `None` ("unknown"): the decoder never guesses. The profile kind
 //! is reported only where the part number states it; elsewhere it is [`Profile::Unknown`] while the rated speed
 //! and latency are still decoded.
 //!
 //! | Vendor | Pattern (examples) | Profile |
 //! |---|---|---|
-//! | Corsair | `CM<series><kit GB>GX<gen>M<modules><letter><speed><C\|Z><CL>[suffix]` (`F5-6000J3040G32GX2-FX5`) | `Z` EXPO, `C` XMP; series K, H, T, P, W only |
+//! | Corsair | `CM<series><kit GB>GX<gen>M<modules><letter><speed><C\|Z><CL>[suffix]` (`CMK32GX5M2B6000Z30`) | `Z` EXPO, `C` XMP; series K, H, T, P, W only |
 //! | G.Skill | `F5-<speed><letter><CL><tRCD><letter><module GB>GX<modules>-<series>` (`F5-6000J3038F16GX2-TZ5N`); `F4-<speed>C<CL><S\|D\|Q\|O>-<kit GB>G<series>` | DDR5 series TZ5N, FX5 EXPO; TZ5R, TZ5K, TZ5S, RS5 XMP; others unknown |
 //! | Kingston | `KF5<speed/100>C<CL><B\|R><colour>[A][E][K<n>]-<GB>` (`KF560C30BBEK2-64`); `KF4...[K<n>]/<GB>`; `KVR<speed/100><form><CL>...-<GB>` | `E` EXPO, else XMP (FURY); ValueRAM JEDEC |
 //! | Crucial | `CT[<n>K]<GB>G<speed/100>C<CL><U\|S>5` (`CT32G48C40U5`); `CP[<n>K]<GB>G<speed/100>C<CL>U5[B\|W]` | CT JEDEC; CP with a colour letter EXPO and XMP; CP without unknown |
 //! | TeamGroup | `<FF\|FL\|TF\|CTC\|TL>...D<gen><kit GB>G<speed>HC<CL>...` (`FF3D532G6000HC38ADC01`); `TED<gen><GB>G<speed>C<CL>[nn]` | T-Force and T-Create unknown; Elite (TED) JEDEC |
+//! | Samsung | `M<378\|386\|391\|392\|393\|471\|474>A<depth><4><0\|3\|4><revision><package><PCB>-C<speed>` (`M471A2K43CB1-CTD`) | JEDEC (DDR4) |
+//! | Lexar | `LD4AS<GB>G-B3200GSST` and the reported `LD4AS008G-3200ST`, exact numbers only | JEDEC (DDR4-3200 CL22) |
 
 use std::fmt;
 
@@ -25,6 +28,8 @@ pub enum Vendor {
     Kingston,
     Crucial,
     TeamGroup,
+    Samsung,
+    Lexar,
 }
 
 impl Vendor {
@@ -35,6 +40,8 @@ impl Vendor {
             Vendor::Kingston => "Kingston",
             Vendor::Crucial => "Crucial",
             Vendor::TeamGroup => "TeamGroup",
+            Vendor::Samsung => "Samsung",
+            Vendor::Lexar => "Lexar",
         }
     }
 }
@@ -194,7 +201,9 @@ pub fn decode(part_number: &str) -> Option<Part> {
         .or_else(|| gskill(&p))
         .or_else(|| kingston(&p))
         .or_else(|| crucial(&p))
-        .or_else(|| teamgroup(&p))?;
+        .or_else(|| teamgroup(&p))
+        .or_else(|| samsung(&p))
+        .or_else(|| lexar(&p))?;
     plausible(&part).then_some(part)
 }
 
@@ -482,6 +491,101 @@ fn teamgroup(p: &str) -> Option<Part> {
     })
 }
 
+/// Samsung DDR4 modules, by the "DDR4 SDRAM Module Ordering Information" of Samsung's DDR4 SDRAM Memory Product
+/// Guide (May 2018; read 2026-11-11 from a copy, the Samsung URL no longer serves it): `M`, the DIMM type and data
+/// bits (`378` UDIMM, `386` LRDIMM, `391` ECC UDIMM, `392` VLP RDIMM, `393` RDIMM, `471` SODIMM, `474` ECC SODIMM),
+/// `A` (DDR4), the depth, `4` (16 banks, POD 1.2 V), the bit organisation (`0` x4, `3` x8, `4` x16), the component
+/// revision (`M`, `A` to `G`), the package (`B`, `M`, `2` to `5`), the PCB revision (`0` to `4`), `-`, `C`
+/// (commercial temperature, normal power) and the speed code. Every speed code is a JEDEC bin: no overclocking
+/// profile. The module size is the depth times 64 data bits (`2K`: 2G x 64, 16 GB).
+fn samsung(p: &str) -> Option<Part> {
+    let mut s = Scan::new(p);
+    s.lit("M")?;
+    if !matches!(s.digits(3)?, 378 | 386 | 391 | 392 | 393 | 471 | 474) {
+        return None;
+    }
+    s.lit("A")?;
+    let (depth, rest) = s.rest.split_at_checked(2)?;
+    // Depth in mebi-words. `52` is not in the guide's depth table, but its module tables list M471A5244CB0 as
+    // 512M x 64, 4 GB.
+    let words_mi: u32 = match depth {
+        b"56" => 256,
+        b"51" | b"52" => 512,
+        b"1G" | b"1K" => 1024,
+        b"2G" | b"2K" => 2048,
+        b"4G" | b"4K" => 4096,
+        b"8G" | b"8K" => 8192,
+        b"AG" | b"AK" => 16384,
+        _ => return None,
+    };
+    s.rest = rest;
+    s.lit("4")?;
+    if !matches!(s.digits(1)?, 0 | 3 | 4) {
+        return None;
+    }
+    if !matches!(s.letter()?, b'M' | b'A'..=b'G') {
+        return None;
+    }
+    let (&package, rest) = s.rest.split_first()?;
+    if !matches!(package, b'B' | b'M' | b'2'..=b'5') {
+        return None;
+    }
+    s.rest = rest;
+    if s.digits(1)? > 4 {
+        return None;
+    }
+    s.lit("-C")?;
+    let (code, rest) = s.rest.split_at_checked(2)?;
+    let (mts, cl) = match code {
+        b"PB" => (2133, 15),
+        b"RB" => (2133, 17),
+        b"RC" => (2400, 17),
+        b"TC" => (2400, 19),
+        b"TD" => (2666, 19),
+        b"WD" => (2666, 22),
+        b"VF" => (2933, 21),
+        b"YF" => (2933, 24),
+        b"WE" => (3200, 22),
+        b"AE" => (3200, 26),
+        _ => return None,
+    };
+    s.rest = rest;
+    s.end()?;
+    Some(Part {
+        vendor: Vendor::Samsung,
+        ddr: Some(4),
+        rated_mts: mts,
+        cas_latency: Some(cl),
+        module_gb: Some(words_mi.checked_mul(8)?.checked_div(1024)?),
+        kit_modules: Some(1),
+        profile: Profile::Jedec,
+    })
+}
+
+/// Lexar DDR4-3200 SODIMM laptop memory (Lexar's product page, read 2026-11-11: DDR4-3200, CL22-22-22-52, 1.2 V,
+/// standard JEDEC; part numbers LD4AS008G-B3200GSST, LD4AS016G-B3200GSST, LD4AS032G-B3200GSST). The 8 GB module
+/// reports `LD4AS008G-3200ST` (PassMark's and Compuram's listings; Lexar does not say so). Lexar documents no
+/// part-number fields, so only these exact numbers decode.
+const LEXAR: [(&str, u32); 4] = [
+    ("LD4AS008G-B3200GSST", 8),
+    ("LD4AS016G-B3200GSST", 16),
+    ("LD4AS032G-B3200GSST", 32),
+    ("LD4AS008G-3200ST", 8),
+];
+
+fn lexar(p: &str) -> Option<Part> {
+    let (_, gb) = LEXAR.iter().find(|(pn, _)| *pn == p)?;
+    Some(Part {
+        vendor: Vendor::Lexar,
+        ddr: Some(4),
+        rated_mts: 3200,
+        cas_latency: Some(22),
+        module_gb: Some(*gb),
+        kit_modules: Some(1),
+        profile: Profile::Jedec,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,7 +604,7 @@ mod tests {
 
     #[rustfmt::skip]
     const KNOWN: &[Row] = &[
-        ("F5-6000J3040G32GX2-FX5", Vendor::Corsair, Some(5), 6000, 30, 32, 2, Profile::Expo),
+        ("CMK32GX5M2B6000Z30", Vendor::Corsair, Some(5), 6000, 30, 16, 2, Profile::Expo),
         ("CMK32GX5M2B5600C36", Vendor::Corsair, Some(5), 5600, 36, 16, 2, Profile::Xmp),
         ("CMH32GX5M2E6000Z36K", Vendor::Corsair, Some(5), 6000, 36, 16, 2, Profile::Expo),
         ("CMT64GX5M4B6400C32", Vendor::Corsair, Some(5), 6400, 32, 16, 4, Profile::Xmp),
@@ -508,6 +612,7 @@ mod tests {
         ("F5-6000J3038F16GX2-TZ5N", Vendor::GSkill, Some(5), 6000, 30, 16, 2, Profile::Expo),
         ("F5-6000J3636F16GX2-FX5", Vendor::GSkill, Some(5), 6000, 36, 16, 2, Profile::Expo),
         ("F5-6400J3239G32GX2-TZ5RK", Vendor::GSkill, Some(5), 6400, 32, 32, 2, Profile::Xmp),
+        ("F5-6000J3040G32GX2-FX5", Vendor::GSkill, Some(5), 6000, 30, 32, 2, Profile::Expo),
         ("F5-6000J3040G32GX2-RS5K", Vendor::GSkill, Some(5), 6000, 30, 32, 2, Profile::Xmp),
         ("F5-6000J2836G16GX2-XY9Q", Vendor::GSkill, Some(5), 6000, 28, 16, 2, Profile::Unknown),
         ("F4-3600C16D-32GTZNC", Vendor::GSkill, Some(4), 3600, 16, 16, 2, Profile::Unknown),
@@ -526,6 +631,19 @@ mod tests {
         ("CTCED532G6000HC30DC01", Vendor::TeamGroup, Some(5), 6000, 30, 16, 2, Profile::Unknown),
         ("TF3D416G3600HC18JDC01", Vendor::TeamGroup, Some(4), 3600, 18, 8, 2, Profile::Unknown),
         ("TED516G5600C4601", Vendor::TeamGroup, Some(5), 5600, 46, 16, 1, Profile::Jedec),
+        // 221d: the first five are in the module tables of Samsung's guide (16 GB 2Rx8, 8 GB 1Rx8, 4 GB 1Rx16, 8 GB
+        // UDIMM); the others decode by its field tables (later parts the 2018 guide does not list).
+        ("M471A2K43CB1-CTD", Vendor::Samsung, Some(4), 2666, 19, 16, 1, Profile::Jedec),
+        ("M471A2K43CB1-CRC", Vendor::Samsung, Some(4), 2400, 17, 16, 1, Profile::Jedec),
+        ("M471A1K43CB1-CRC", Vendor::Samsung, Some(4), 2400, 17, 8, 1, Profile::Jedec),
+        ("M471A5244CB0-CTD", Vendor::Samsung, Some(4), 2666, 19, 4, 1, Profile::Jedec),
+        ("M378A1K43CB2-CTD", Vendor::Samsung, Some(4), 2666, 19, 8, 1, Profile::Jedec),
+        ("M471A2G43AB2-CWE", Vendor::Samsung, Some(4), 3200, 22, 16, 1, Profile::Jedec),
+        ("M471A4G43AB1-CWE", Vendor::Samsung, Some(4), 3200, 22, 32, 1, Profile::Jedec),
+        ("M471A1K43DB1-CVF", Vendor::Samsung, Some(4), 2933, 21, 8, 1, Profile::Jedec),
+        ("M471A5143EB0-CPB", Vendor::Samsung, Some(4), 2133, 15, 4, 1, Profile::Jedec),
+        ("LD4AS008G-3200ST", Vendor::Lexar, Some(4), 3200, 22, 8, 1, Profile::Jedec),
+        ("LD4AS016G-B3200GSST", Vendor::Lexar, Some(4), 3200, 22, 16, 1, Profile::Jedec),
     ];
 
     #[test]
@@ -547,10 +665,10 @@ mod tests {
     #[test]
     fn smbios_padding_and_case_are_ignored() {
         assert_eq!(
-            decode("  cmk64gx5m2b6000z30    "),
-            decode("F5-6000J3040G32GX2-FX5")
+            decode("  cmk32gx5m2b6000z30    "),
+            decode("CMK32GX5M2B6000Z30")
         );
-        assert!(decode("F5-6000J3040G32GX2-FX5").is_some());
+        assert!(decode("CMK32GX5M2B6000Z30").is_some());
     }
 
     #[test]
@@ -561,12 +679,12 @@ mod tests {
             "NOT AVAILABLE",
             "M323R4GA3BB0-CQKOL", // a JEDEC OEM module without a rated profile in its number
             "HMCG88AEBUA081N",    // idem
-            "CMK64GX5M2B6000Q30", // unknown profile letter
-            "CMX64GX5M2B6000Z30", // series outside the table
-            "CMK63GX5M2B6000Z30", // kit size not divisible by the module count
-            "CMK64GX5M2B600Z30",  // three-digit speed
-            "CMK64GX6M2B6000Z30", // DDR6
-            "F5-6000J3040G32GX2-FX5-", // suffix with punctuation
+            "CMK32GX5M2B6000Q30", // unknown profile letter
+            "CMX32GX5M2B6000Z30", // series outside the table
+            "CMK33GX5M2B6000Z30", // kit size not divisible by the module count
+            "CMK32GX5M2B600Z30",  // three-digit speed
+            "CMK32GX6M2B6000Z30", // DDR6
+            "CMK32GX5M2B6000Z30-", // suffix with punctuation
             "F5-6000J3038F16GX2", // no series
             "F5-60O0J3038F16GX2-TZ5N",
             "F4-3600C16X-32GTZNC",   // unknown module-count letter
@@ -579,8 +697,20 @@ mod tests {
             "FF3D532G6000C38ADC01",  // no HC
             "XX3D532G6000HC38ADC01", // TeamGroup prefix outside the table
             "TED516G5600C46012",
-            "CMK64GX5M2B9999Z30", // above any DDR5 speed in the table
-            "CMK64GX5M2B6000Z99", // latency out of range
+            "CMK32GX5M2B9999Z30",  // above any DDR5 speed in the table
+            "CMK32GX5M2B6000Z99",  // latency out of range
+            "M471A2K43CB1-CXN",    // speed code outside Samsung's guide (XN is SK hynix's)
+            "M471A2K43CB1-ITD",    // temperature and power code outside the guide
+            "M471A2K43CB1-CTD00",  // trailing characters
+            "M471A2K43CB5-CTD",    // PCB revision outside the guide
+            "M471A2K53CB1-CTD",    // banks code outside the guide
+            "M471A2K48CB1-CTD",    // bit organisation outside the guide
+            "M471A3K43CB1-CTD",    // depth outside the guide
+            "M471B5273DH0-CK0",    // DDR3
+            "M425R1GB4BB0-CQK",    // DDR5 SODIMM
+            "M470A2K43CB1-CTD",    // data bits outside the guide
+            "LD4AS008G-3200",      // not one of the exact Lexar numbers
+            "LD4AS064G-B3200GSST", // a size Lexar does not list
         ] {
             assert_eq!(decode(pn), None, "{pn:?}");
         }
@@ -597,6 +727,11 @@ mod tests {
         assert_eq!(
             k.to_string(),
             "Kingston 4800 MT/s CL40, 16 GB module (JEDEC)"
+        );
+        let s = decode("M471A2K43CB1-CTD").expect("known");
+        assert_eq!(
+            s.to_string(),
+            "Samsung DDR4-2666 CL19, 16 GB module (JEDEC)"
         );
     }
 

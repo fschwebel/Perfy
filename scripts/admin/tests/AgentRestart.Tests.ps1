@@ -104,11 +104,11 @@ try {
     Assert-That (($mine[0]['parentName'] -ne '') -and ($mine[0]['parentName'] -ieq ($parent.ProcessName + '.exe'))) ('this shell''s parent is named: ' + ($mine | ConvertTo-Json -Compress))
 
     # --- the lines printed about the agent (DEC-111, DEC-121) -----------------------------------------------------------
-    Assert-That ((Get-PerfyAgentRequest -Seconds 300) -ceq 'Start the Perfy agent in your normal session: open Perfy, Sensors, Start Perfy agent (or sign out and in). Waiting up to 5 minutes.') ('the request: ' + (Get-PerfyAgentRequest -Seconds 300))
+    Assert-That ((Get-PerfyAgentRequest -Seconds 300) -ceq 'Start the Perfy agent in your normal session: open Perfy, which starts it (in a window left open: Sensors, Start Perfy agent), or sign out and in. Waiting up to 5 minutes.') ('the request: ' + (Get-PerfyAgentRequest -Seconds 300))
     Assert-That ((Get-PerfyAgentRequest -Seconds 7).EndsWith('Waiting up to 7 s.')) 'a test limit is written in seconds'
     Assert-That ((Get-PerfyAgentUpgradeNote -Running $true) -ceq 'Perfy agent: restarted by Restart Manager.') 'the note of a restarted agent'
     $note = Get-PerfyAgentUpgradeNote -Running $false
-    Assert-That ($note.Contains('Now shows "Start Perfy agent"') -and $note.Contains('next sign-in') -and -not $note.Contains('Waiting')) ('the note of an agent not restarted names Now and waits for nothing: ' + $note)
+    Assert-That ($note.Contains('Opening Perfy starts it') -and $note.Contains('Start Perfy agent on Now') -and $note.Contains('sign in again') -and -not $note.Contains('Waiting')) ('the note of an agent not restarted says that opening Perfy starts it (DEC-180) and waits for nothing: ' + $note)
 
     # --- the routine upgrade reads the agent once and never waits (DEC-121) ------------------------------------------------
     $logs = Join-Path $work 'logs'

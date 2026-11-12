@@ -33,7 +33,7 @@ const DESKTOP: [(&str, &str); 22] = [
     ("display.0.vrr", "not advertised"),
     ("display.1.refresh_rates", "60.00, 143.98 Hz"),
     ("display.1.vrr", "48-144 Hz"),
-    ("disk.0.model", "WDC WD60EZAZ-00SF3B0"),
+    ("disk.0.model", "WDC WD80EAAZ-00BXBB0"),
     ("disk.0.class", "hdd"),
     ("disk.1.model", "WD_BLACK SN850X 4000GB"),
     ("disk.1.class", "nvme"),
@@ -77,12 +77,9 @@ fn the_display_and_drive_slots_name_the_fastest_display_and_the_system_drive() {
     assert_eq!(v("display_vrr").as_deref(), Some("48-144\u{a0}Hz"));
     assert_eq!(
         v("disk_list").as_deref(),
-        Some("WDC WD60EZAZ-00SF3B0 (hard disk), WD_BLACK SN850X 4000GB (NVMe SSD)")
+        Some("WDC WD80EAAZ-00BXBB0 (hard disk), WD_BLACK SN850X 4000GB (NVMe SSD)")
     );
-    assert_eq!(
-        v("system_disk").as_deref(),
-        Some("WD_BLACK SN850X 4000GB")
-    );
+    assert_eq!(v("system_disk").as_deref(), Some("WD_BLACK SN850X 4000GB"));
     assert_eq!(v("nvme_model").as_deref(), Some("WD_BLACK SN850X 4000GB"));
     let one = [
         ("display.0.refresh_rates", "60.00 Hz"),

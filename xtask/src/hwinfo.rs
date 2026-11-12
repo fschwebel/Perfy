@@ -6,7 +6,7 @@
 //!   DIMM). The file is UTF-8 or the ANSI code page (Windows-1252); the field separator is `,` or `;` (detected
 //!   from the header); numbers take `.` or `,` as the decimal separator, with or without grouping. Rows whose first
 //!   field is not a date (the header repeated at the end, the sensor-name row) are skipped. Times are local:
-//!   `--tz europe` (default: CET/CEST with the EU rules, this machine's zone), `utc` or a fixed `+hh:mm`; in the
+//!   `--tz europe` (default: CET/CEST with the EU rules), `utc` or a fixed `+hh:mm`; in the
 //!   repeated hour of the autumn change the earlier offset is used until the times go back. Dates are
 //!   day-month-year unless `--date-order` says otherwise (`auto` reads year-first dates too).
 //! - Perfy: the export's UTC rows ([`crate::perfycsv`]).

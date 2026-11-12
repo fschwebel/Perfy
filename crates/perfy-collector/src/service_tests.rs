@@ -363,6 +363,12 @@ fn readers_must_be_user_account_sids() {
         readers(Ok(Some(vec![format!(" {user} ")])), &unresolved),
         Ok(vec![user.to_owned()])
     );
+    // Item 211 (D-08): the installer accepts a Microsoft Entra ID reader, and so does the collector.
+    let entra = "S-1-12-1-1111111111-2222222222-3333333333-4294967295";
+    assert_eq!(
+        readers(Ok(Some(vec![entra.to_owned()])), &unresolved),
+        Ok(vec![entra.to_owned()])
+    );
     for (found, why) in [
         (Ok(None), "is missing or empty"),
         (Ok(Some(vec![String::new()])), "is missing or empty"),

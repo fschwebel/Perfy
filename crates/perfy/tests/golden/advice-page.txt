@@ -25,7 +25,7 @@ Gaming limiters: Limiters (dominant share): GPU 30.0 %
 Gaming frame rate: Frame rate: median session p50 60.0 fps, lowest p1 41.0 fps
 GAME.vram state: Advised
 GAME.vram details: Cost free, confidence high
-GAME.vram rank: Rank 2 of 2 in Gaming
+GAME.vram rank: Rank 1 of 2 in Gaming
 GAME.vram summary: Graphics memory (VRAM) was full in 6.2 % of 16 h of gaming over 4 days, and the game's data spilled to system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as stutter. Perfy is confident: the readings behind this were clear.
 GAME.vram data period: Based on 16 h of gaming in 4 sessions on 4 days, 2026-09-30 to 2026-10-04
 GAME.vram action 1: 1. Close programs that hold graphics memory before playing (a browser with many tabs, a second game or launcher overlay, a local AI model).
@@ -33,7 +33,7 @@ GAME.vram action 2: 2. Lower the texture quality or the resolution.
 GAME.vram purchase: Purchase: only if the limit remains after the free fixes (cost high): a GPU of the 24 GB VRAM class: game.exe needs about 17.4 GiB, its typical session peak of 15.1 GiB plus 15 % (now 15.8 GiB)
 GAME.display state: Advised
 GAME.display details: Cost medium, confidence high
-GAME.display rank: Rank 1 of 2 in Gaming
+GAME.display rank: Rank 2 of 2 in Gaming
 GAME.display summary: The frame rate was capped in 40 % of 16 h of gaming over 4 days, while the GPU was idle about 45 % of each frame: the display refresh or a frame cap set the pace, not the GPU. Perfy is confident: the readings behind this were clear.
 GAME.display data period: Based on 16 h of gaming in 4 sessions on 4 days, 2026-09-30 to 2026-10-04
 GAME.display purchase: Purchase: advised (cost medium): a display of ≥ 120 Hz with VRR at 3840x2160; the GPU has time to spare, so a GPU purchase is not advised while this holds

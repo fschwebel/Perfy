@@ -7,7 +7,7 @@
 //! The fixtures written for the classifier changes after M6b.1-M6b.9 go the same way, each with a check that
 //! its stored labels show the rule it was written for: F10d (DEC-150, CAPPED_SPIN), the COOLING-REF runs (DEC-152,
 //! `clock_deficit` against the run's reference clock, stored as `label.clock.reference`), the AI fixtures
-//! (DEC-135), a 15 fps game (GAME-LOWFPS, DEC-140) and the CPU support fixtures F16-F21 with the CS-F01 and
+//! (DEC-135), a 15 fps game (GAME-LOWFPS, DEC-140), the RENDER fixtures (DEC-172) and the CPU support fixtures F16-F21 with the CS-F01 and
 //! N3C-F06 regressions on the 7950X and i9-13900K layouts (`synth::Machine`, tag codes 38-43). Every fixture whose
 //! labels store a reference clock is also recomputed with the stored reference clocks ignored, as the relabel does
 //! (DEC-153), which must give the same records.
@@ -26,7 +26,7 @@ use perfy_analyze::workload::Workload;
 #[allow(dead_code, unused_imports, clippy::all)]
 mod fixture_common;
 
-use fixture_common::{ai, cpu, traces};
+use fixture_common::{ai, cpu, render, traces};
 
 /// A fixture trace moved to the harness's day (fixtures start at second 0).
 fn shifted(inputs: &[SecondInput]) -> Vec<SecondInput> {
@@ -387,6 +387,49 @@ fn the_offline_recompute_equals_the_online_records_on_the_ai_fixtures() {
                 },
             )
             .collect(),
+    );
+}
+
+/// Seconds of RENDER carrying `tag`, read back from the store.
+fn render_with(labels: &[StoredLabel], tag: Tag) -> bool {
+    labels
+        .iter()
+        .any(|l| l.workload == Some(Workload::Render) && l.tags.contains(tag))
+}
+
+/// RENDER (DEC-172) on the reference machine: a CPU render with its saves, a GPU render and a hardware export, each
+/// with its route's tag through the store; modelling in the same program is never RENDER.
+#[test]
+fn the_offline_recompute_equals_the_online_records_on_the_render_fixtures() {
+    let m = Machine::reference;
+    later(
+        "offline-online-render",
+        vec![
+            (
+                "cpu render",
+                m(),
+                render::cpu_render(),
+                "RENDER with render_cpu",
+                |l| render_with(l, Tag::RenderCpu),
+            ),
+            (
+                "gpu render",
+                m(),
+                render::gpu_render(),
+                "RENDER with render_gpu",
+                |l| render_with(l, Tag::RenderGpu),
+            ),
+            (
+                "hardware export",
+                m(),
+                render::hardware_export(),
+                "RENDER with render_hwenc",
+                |l| render_with(l, Tag::RenderHwenc),
+            ),
+            ("modelling", m(), render::modelling(), "no RENDER", |l| {
+                l.iter().all(|l| l.workload != Some(Workload::Render))
+            }),
+        ],
     );
 }
 

@@ -363,6 +363,10 @@ pub struct App {
     pub(crate) agent_note: Option<String>,
     /// Why the last Open Task Manager click opened nothing (NOW-TASK-MANAGER); `None` after a success.
     pub(crate) task_manager_note: Option<String>,
+    /// What the last Change components click gave (211c), shown under the button.
+    pub(crate) components_note: Option<String>,
+    /// Whether the answer to the last Change components click is awaited.
+    components_pending: bool,
     /// Whether the window has decided on its own agent start (AGENT-AUTOSTART, DEC-180): once, at the first status.
     agent_autostart_done: bool,
     /// The process id of an agent started from the Start button and not yet listed in the collector's status: the
@@ -396,6 +400,8 @@ pub struct App {
     pub(crate) recording: pages::recording::RecordingState,
     /// When the settings were last asked on this connection, on the UI clock; `None` asks at the next frame.
     settings_asked: Option<Timestamp>,
+    /// When the history span was last asked (item 219), while Settings is shown.
+    span_asked: Option<Timestamp>,
 }
 
 impl App {
@@ -460,6 +466,8 @@ impl App {
             local_facts: None,
             agent_note: None,
             task_manager_note: None,
+            components_note: None,
+            components_pending: false,
             agent_autostart_done: false,
             pending_agent_start: None,
             pending_agent_since: None,
@@ -480,6 +488,7 @@ impl App {
             now_pause: None,
             recording: pages::recording::RecordingState::default(),
             settings_asked: None,
+            span_asked: None,
         }
     }
 
@@ -590,6 +599,7 @@ impl App {
                 // #87, #88: the settings are asked again on each connection, and nothing asked on the previous one
                 // is waited for.
                 self.settings_asked = None;
+                self.span_asked = None;
                 self.recording.reset();
             }
             // BC-761: no page sees a time that its arithmetic could overflow on.
@@ -663,6 +673,18 @@ impl App {
         if due {
             self.settings_asked = Some(now);
             self.send(Command::Settings);
+        }
+        // Item 219: the age of the stored history, so that a shortening that deletes nothing is not asked; only while
+        // Settings is shown (security review of 219, L2: a store-wide read, not every minute on every page), at once
+        // when it opens and every minute while it stays open.
+        let span_due = self.page == Page::Settings
+            && (self.model.history_span.is_none() && self.span_asked.is_none()
+                || self
+                    .span_asked
+                    .is_some_and(|t| now.micros_since(t) >= SETTINGS_REFRESH_US || now < t));
+        if span_due {
+            self.span_asked = Some(now);
+            self.send(Command::HistorySpan);
         }
     }
 
@@ -814,6 +836,7 @@ impl App {
         self.send(Command::Refresh);
         // The history and recording settings are asked again at the end of this frame's poll.
         self.settings_asked = None;
+        self.span_asked = None;
         if self.page == Page::Advice && !self.advice.is_pending() {
             // The page requests again when it holds no answer.
             self.advice = pages::advice::AdviceState::default();
@@ -1063,6 +1086,7 @@ impl App {
             self.now_power = crate::ui::power::Asked::default();
             self.recording.reset();
             self.settings_asked = None;
+            self.span_asked = None;
         }
     }
 
@@ -1613,6 +1637,53 @@ impl App {
             .map(|e| format!("Task Manager did not open: {e}"));
     }
 
+    /// The click on Settings' Change components (211c, DEC-194): opens Perfy's setup elevated, through Windows'
+    /// administrator approval; what happened is said under the button.
+    pub fn change_components(&mut self) {
+        if self.components_pending {
+            return;
+        }
+        match self.local.change_components() {
+            Ok(()) => {
+                self.components_pending = true;
+                self.components_note = Some(CHANGE_COMPONENTS_ASKED.to_owned());
+            }
+            Err(e) => {
+                self.components_note = Some(format!(
+                    "Perfy's setup did not open: {}",
+                    perfy_model::sanitize::text(&e, perfy_model::sanitize::MAX_DETAIL)
+                ));
+            }
+        }
+    }
+
+    /// The answer to the last Change components click, once known; `true` while it is awaited (the page asks for
+    /// a repaint then).
+    pub fn settle_change_components(&mut self) -> bool {
+        if !self.components_pending {
+            return false;
+        }
+        match self.local.change_components_outcome() {
+            None => true,
+            Some(outcome) => {
+                self.components_pending = false;
+                self.components_note = Some(match outcome {
+                    Ok(()) => CHANGE_COMPONENTS_OPEN.to_owned(),
+                    Err(e) => format!(
+                        "Perfy's setup did not open: {}",
+                        perfy_model::sanitize::text(&e, perfy_model::sanitize::MAX_DETAIL)
+                    ),
+                });
+                false
+            }
+        }
+    }
+
+    /// What the last Change components click gave.
+    pub fn components_note(&self) -> Option<&str> {
+        self.components_note.as_deref()
+    }
+
     /// Whether a Start Perfy agent button is enabled: no start is pending.
     pub fn can_start_agent(&self) -> bool {
         self.pending_agent_start.is_none()
@@ -1842,3 +1913,8 @@ fn compare_state(v: &crate::ui::prefs::CompareView) -> pages::compare::CompareSt
     s.b_start = v.b_start.clone();
     s
 }
+
+/// What Settings says after a Change components click (211c): Windows asks first.
+pub const CHANGE_COMPONENTS_ASKED: &str = "Windows asks for administrator approval; then Perfy's setup opens (Change components, Repair, Remove).";
+/// What Settings says once the elevated setup started.
+pub const CHANGE_COMPONENTS_OPEN: &str = "Perfy's setup is open in its own window.";

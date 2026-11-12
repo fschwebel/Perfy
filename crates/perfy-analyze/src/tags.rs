@@ -10,7 +10,7 @@ use crate::score::{
     COMPRESSION_GROWTH_BYTES_PER_S, GPU_POWER_CAP_RATIO, ONSET, PAGING_PAGES_PER_S,
     SATURATED_THREAD, ScoreContext, TopThread, VRAM_FULL, mem_pressure, queue_per_lp,
 };
-use crate::signals::{SecondInput, clock_mhz, finite, ratio, temperature_limit_c};
+use crate::signals::{PackageSignals, SecondInput, clock_mhz, finite, ratio, temperature_limit_c};
 use crate::workload::{Workload, cpu_share};
 use perfy_model::board::intel_msr::throttle;
 use std::collections::VecDeque;
@@ -269,6 +269,60 @@ fn amd_limit(input: &SecondInput, inv: &crate::inventory::Inventory) -> Option<f
         .or(temperature_limit_c(inv.cpu.tjmax_c))
 }
 
+/// #193: a power limit as the tag rules take it: finite and above 0.
+fn power_limit(x: Option<f64>) -> Option<f64> {
+    finite(x).filter(|l| *l > 0.0)
+}
+
+/// #193: Tctl of each package of a machine with several processors against its own limit, as [`amd_limit`] takes
+/// it (the package's cHTC limit in the plausible range, else the model's TjMax): the package with the least headroom;
+/// without a limit on any package, the highest Tctl.
+fn nearest_tctl(
+    packages: &[PackageSignals],
+    inv: &crate::inventory::Inventory,
+) -> (Option<f64>, Option<f64>) {
+    let tjmax = temperature_limit_c(inv.cpu.tjmax_c);
+    let mut best: Option<(f64, f64)> = None;
+    for p in packages {
+        let (Some(t), Some(l)) = (
+            finite(p.tctl_c),
+            temperature_limit_c(p.chtc_limit_c).or(tjmax),
+        ) else {
+            continue;
+        };
+        if best.is_none_or(|(bt, bl)| t - l > bt - bl) {
+            best = Some((t, l));
+        }
+    }
+    match best {
+        Some((t, l)) => (Some(t), Some(l)),
+        None => (
+            packages
+                .iter()
+                .filter_map(|p| finite(p.tctl_c))
+                .reduce(f64::max),
+            None,
+        ),
+    }
+}
+
+/// #193: the package power and PPT limit of the package nearest its limit (the highest share), from the packages
+/// with a PPT limit ([`power_limit`]); `None` when no package has one.
+fn nearest_ppt_cap(packages: &[PackageSignals]) -> Option<(Option<f64>, f64)> {
+    let share = |(w, cap): &(Option<f64>, f64)| w.map_or(f64::NEG_INFINITY, |w| w / cap);
+    let mut best: Option<(Option<f64>, f64)> = None;
+    for p in packages {
+        let Some(cap) = power_limit(p.ppt_limit_w) else {
+            continue;
+        };
+        let pair = (finite(p.power_w), cap);
+        if best.is_none_or(|b| share(&pair) > share(&b)) {
+            best = Some(pair);
+        }
+    }
+    best
+}
+
 /// One sample of the throttle window: the bits the processor reported, and the PL1 or PL2 bit inferred from package
 /// power for a power limit it reported without naming it (cpu-support.md §6.3). Kept apart so that Explain words an
 /// inferred hit as inferred (N3C-F07).
@@ -421,7 +475,17 @@ impl TagState {
             (Some(v), Some(l)) if l > 0.0 => Some(v / l),
             _ => None,
         };
-        let ppt = sdk.and_then(|s| frac(s.ppt_w, s.ppt_limit_w));
+        // #193: with several processors each package against its own PPT limit; the nearest counts.
+        let packages = input.cpu.packages.as_slice();
+        let several = packages.len() > 1;
+        let ppt = if several {
+            packages
+                .iter()
+                .filter_map(|p| frac(p.ppt_w, p.ppt_limit_w))
+                .reduce(f64::max)
+        } else {
+            sdk.and_then(|s| frac(s.ppt_w, s.ppt_limit_w))
+        };
         let tdc = sdk.and_then(|s| frac(s.tdc_a, s.tdc_limit_a));
         let edc = sdk.and_then(|s| frac(s.edc_a, s.edc_limit_a));
         for (tag, r) in [
@@ -447,32 +511,61 @@ impl TagState {
                 finite(m.pl2_w).filter(|l| *l > 0.0),
             )
         });
-        self.throttle.push_back(input.cpu.msr.and_then(|m| {
-            let reported = m.throttle?;
-            Some(ThrottleSample {
-                reported,
-                inferred: infer_power_limit(
+        let sample = if several {
+            // #193: each package's bits, and a limit inferred from its own power and its own PL1 and PL2.
+            packages
+                .iter()
+                .filter_map(|p| {
+                    let reported = p.throttle?;
+                    Some(ThrottleSample {
+                        reported,
+                        inferred: infer_power_limit(
+                            reported,
+                            finite(p.power_w),
+                            power_limit(p.pl1_w),
+                            power_limit(p.pl2_w),
+                        ),
+                    })
+                })
+                .reduce(|a, b| ThrottleSample {
+                    reported: a.reported | b.reported,
+                    inferred: a.inferred | b.inferred,
+                })
+        } else {
+            input.cpu.msr.and_then(|m| {
+                let reported = m.throttle?;
+                Some(ThrottleSample {
                     reported,
-                    finite(input.cpu.package_power_w),
-                    pl1_w,
-                    pl2_w,
-                ),
+                    inferred: infer_power_limit(
+                        reported,
+                        finite(input.cpu.package_power_w),
+                        pl1_w,
+                        pl2_w,
+                    ),
+                })
             })
-        }));
+        };
+        self.throttle.push_back(sample);
         while self.throttle.len() > THROTTLE_WINDOW {
             self.throttle.pop_front();
         }
         // N3C-F06: whether the SDK's PPT value and the broker's Intel limits are read, from the last seconds, not
         // from this one alone: one missing sample does not hand the second to the plateau rule.
-        let sdk_ppt = self
-            .sdk_ppt
-            .observe(sdk.and_then(|s| finite(s.ppt_w)).is_some());
-        let msr_limits = self.msr_limits.observe(
+        let sdk_ppt = self.sdk_ppt.observe(if several {
+            packages.iter().any(|p| finite(p.ppt_w).is_some())
+        } else {
+            sdk.and_then(|s| finite(s.ppt_w)).is_some()
+        });
+        let msr_limits = self.msr_limits.observe(if several {
+            packages
+                .iter()
+                .any(|p| p.throttle.is_some() || p.pl1_w.is_some() || p.pl2_w.is_some())
+        } else {
             input
                 .cpu
                 .msr
-                .is_some_and(|m| m.throttle.is_some() || m.pl1_w.is_some() || m.pl2_w.is_some()),
-        );
+                .is_some_and(|m| m.throttle.is_some() || m.pl1_w.is_some() || m.pl2_w.is_some())
+        });
         // N3C-F05: a 0 MHz, negative or absurd clock is no reading, as for the episode clock.
         let freq = clock_mhz(input.cpu.freq_mhz);
         let under_way = !self.lead_lost && self.evaluated < SMOOTHING_WINDOW;
@@ -517,13 +610,20 @@ impl TagState {
         if !sdk_ppt {
             // A measured limit first (the SDK's PPT limit with the RAPL package power); Intel's broker limits have
             // their own tags; else the plateau rule (inferred). No constant prior (CS-F01).
-            let measured = sdk.and_then(|s| finite(s.ppt_limit_w)).filter(|c| *c > 0.0);
+            // #193: with several processors, each package's power against its own PPT limit.
+            let measured = if several {
+                nearest_ppt_cap(packages)
+            } else {
+                sdk.and_then(|s| finite(s.ppt_limit_w))
+                    .filter(|c| *c > 0.0)
+                    .map(|cap| (pkg, cap))
+            };
             let (on, detail) = match measured {
-                Some(cap) => (
-                    pkg.is_some_and(|p| p >= POWER_LIMIT_RATIO * cap),
+                Some((power, cap)) => (
+                    power.is_some_and(|p| p >= POWER_LIMIT_RATIO * cap),
                     format!(
                         "package power {:.1} W >= {POWER_LIMIT_RATIO} x PPT limit {cap:.0} W [P]",
-                        pkg.unwrap_or(0.0)
+                        power.unwrap_or(0.0)
                     ),
                 ),
                 None if msr_limits => (false, String::new()),
@@ -548,8 +648,12 @@ impl TagState {
             };
             put(&mut tags, Tag::ProbablePowerLimit, cpu_gate && on, detail);
         }
-        let tctl = sdk.and_then(|s| finite(s.tctl_c));
-        let amd_limit = amd_limit(input, inv);
+        // #193: with several processors, the package with the least headroom to its own limit.
+        let (tctl, amd_limit) = if several {
+            nearest_tctl(packages, inv)
+        } else {
+            (sdk.and_then(|s| finite(s.tctl_c)), amd_limit(input, inv))
+        };
         self.thermal_run = match (tctl, amd_limit) {
             (Some(t), Some(l)) if t >= l - THERMAL_MARGIN_C => self.thermal_run.saturating_add(1),
             _ => 0,

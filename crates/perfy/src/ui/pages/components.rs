@@ -304,10 +304,7 @@ fn drive_health(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile, live:
         } else {
             format!("{label}: {}", problems.join("; "))
         };
-        ui.horizontal_wrapped(|ui| {
-            if let Some(t) = tone {
-                widgets::dot(ui, t.colour(ui));
-            }
+        widgets::with_dot(ui, tone.map(|t| t.colour(ui)), |ui| {
             widgets::named_value(ui, &format!("Health of {label}"), &text, false);
         });
     }

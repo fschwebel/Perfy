@@ -139,6 +139,7 @@ fn launch(mode: &str) -> Launch {
             let me = perfy_win::token::process_user_sid().unwrap();
             format!("O:{me}D:P(A;;FA;;;{me})")
         },
+        fallback_exe: None,
     }
 }
 
@@ -252,6 +253,25 @@ fn the_sample_bucket_admits_a_burst_then_its_rate() {
 
 /// B1: a helper that floods well-formed samples keeps the hub's subscriber (the collector's connection): the
 /// excess is dropped at the supervisor, one error event says so, and the samples after the flood still arrive.
+/// Item 217 (security review L3): a helper whose copy does not start (here, a path that does not exist; on a PC,
+/// for example, an application-control path rule) starts from the fallback, this executable, and runs.
+#[test]
+fn a_helper_whose_copy_does_not_start_runs_from_the_fallback() {
+    let machine = FakeMachine::default();
+    let hub = Arc::new(Hub::default());
+    let m = Machined {
+        shared: machine.clone(),
+        store: SharedStore(machine.clone()),
+    };
+    let dir = std::env::temp_dir().join(format!("perfy-no-copy-{}", std::process::id()));
+    let missing = dir.join("perfy-broker-0000000000000000.exe");
+    let launch = launch("ok").with_image(Some(missing.to_str().unwrap().to_owned()));
+    assert_eq!(launch.fallback_exe.as_deref(), Some(self_exe().as_str()));
+    let s = Supervisor::start(Box::new(m), launch, Arc::clone(&hub), FAST, true).unwrap();
+    wait_for(&hub, "running", is(State::Running, None));
+    s.stop();
+}
+
 #[test]
 fn a_flooding_helper_cannot_drop_the_collector_subscription() {
     let machine = FakeMachine::default();

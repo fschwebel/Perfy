@@ -167,7 +167,10 @@ try {
     $full = Get-PerfyMsiexecCommandLine -Arguments $a
     Assert-That ($full -ceq ((Join-Path ([System.Environment]::SystemDirectory) 'msiexec.exe') + ' ' + $line)) 'System32 msiexec runs the line'
     Assert-That ((ConvertTo-PerfyMsiexecArgumentLine -Arguments @('/x', 'C:\a b\c.msi')) -ceq '/x "C:\a b\c.msi"') 'a path with a space is quoted whole'
-    Assert-Throw { Get-PerfyMsiexecArgument -Operation Install -Package $pkg -Log $log -ReaderSid $reader -Features @('FrameTiming', 'Broker') } 'Broker without RMSDK_DIR is refused'
+    Assert-Throw { Get-PerfyMsiexecArgument -Operation Install -Package $pkg -Log $log -ReaderSid $reader -Features @('FrameTiming', 'Broker') } 'Broker without RMSDK_DIR or PAWNIO_DIR is refused'
+    # Item 211 (D-03): PawnIO alone, without the AMD SDK.
+    $a = Get-PerfyMsiexecArgument -Operation Install -Package $pkg -Log $log -ReaderSid $reader -Features @('FrameTiming', 'Broker') -PawnioDir $pawnio
+    Assert-That (($a -join '|') -ceq ('/i|' + $pkg + '|/qn|/norestart|/l*vx|' + $log + '|READER_SID=' + $reader + '|ADDLOCAL=Core,FrameTiming,Broker|PAWNIO_DIR=' + $pawnio)) ('PawnIO alone: ' + ($a -join '|'))
     Assert-Throw { Get-PerfyMsiexecArgument -Operation Install -Package $pkg -Log $log -ReaderSid $reader -Features @('Broker') -RmsdkDir 'C:\SDK\bin' } 'another SDK folder is refused'
     Assert-Throw { Get-PerfyMsiexecArgument -Operation Install -Package $pkg -Log $log -ReaderSid $reader -Features @('Broker') -RmsdkDir $sdk.ToUpperInvariant() } 'the folder is compared exactly'
     Assert-Throw { Get-PerfyMsiexecArgument -Operation Install -Package $pkg -Log $log -ReaderSid $reader -Features @('FrameTiming') -RmsdkDir $sdk } 'RMSDK_DIR without Broker is refused'
@@ -587,8 +590,8 @@ try {
         memberships       = [ordered]@{ 'S-1-5-32-544' = (& $member $false); 'S-1-5-32-558' = (& $member $true); 'S-1-5-32-559' = (& $member $true) }
         perfyKey          = [ordered]@{ values = [string[]]@('FrameTiming', 'ReaderSid', 'RmsdkDir', 'StartMenuShortcut'); subkeys = [string[]]@(); reader = $reader; rmsdkDir = $sdk; dacl = (ConvertTo-PerfyCanonicalDacl -Sddl (& (Get-Module PerfyAdmin) { $script:PerfyKeyDacl })) }
         runValue          = '"C:\Program Files\Perfy\perfy-agent.exe" --supervise'
-        eventSource       = [ordered]@{ messageFile = 'C:\Program Files\Perfy\perfy-collector.exe'; types = 7 }
-        brokerEventSource = [ordered]@{ messageFile = 'C:\Program Files\Perfy\perfy-broker.exe'; types = 7 }
+        eventSource       = [ordered]@{ messageFile = '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll'; types = 7 }
+        brokerEventSource = [ordered]@{ messageFile = '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll'; types = 7 }
         products          = [string[]]@($packageCode)
     }
     $p = @(Get-PerfyInstalledStateProblem -State $state -ReaderSid $reader -Features @('FrameTiming', 'Broker'))
@@ -681,10 +684,10 @@ try {
     $budgeted = & $ev 1 'rmsdk: Running after a passed side-effect check (modules=87; privileges=SeChangeNotifyPrivilege) (2 earlier state events left out)'
     Assert-That ((Get-PerfyRmsdkEvidence -Events @($budgeted)).running) 'the event budget note after a verified start is accepted'
     # BC-2512 (DEC-154): foreign changes named after a verified start are accepted, privileges still read.
-    $foreign = & $ev 1 'pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege); foreign changes ignored: service CorsairFake disappeared; service key CorsairFake disappeared'
+    $foreign = & $ev 1 'pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege); foreign changes ignored: service VendorFake disappeared; service key VendorFake disappeared'
     $fe = Get-PerfyRmsdkEvidence -Events @($foreign) -Source pawnio
     Assert-That ($fe.running -and ($fe.modules -eq 24) -and ($fe.privileges -ceq 'SeChangeNotifyPrivilege')) ('foreign changes after a verified start are accepted: ' + ($fe | ConvertTo-Json -Compress))
-    $foreignBudgeted = & $ev 1 'pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege); foreign changes ignored: service CorsairFake disappeared (2 earlier state events left out)'
+    $foreignBudgeted = & $ev 1 'pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege); foreign changes ignored: service VendorFake disappeared (2 earlier state events left out)'
     Assert-That ((Get-PerfyRmsdkEvidence -Events @($foreignBudgeted) -Source pawnio).running) 'foreign changes and the budget note after a verified start are accepted'
     # SG5-F11: the two sources' events interleave; each evidence reads its own source's events only, and the
     # PawnIO helper must reach Running while the PawnIO driver runs.
@@ -722,11 +725,30 @@ try {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Read { param($Since) $null = $Since; @($cContended, $cAdmitted, $cRunning) } -PollMilliseconds 50 -ContendedSeconds 1
     $found = (Get-PerfyHelperRunningProblem -Evidence $w.evidence -Driver $cDriverOn) -join '; '
-    Assert-That ($found.Contains('newest rmsdk state after the verified start is not Running: rmsdk: Unavailable (Contended)') -and ($sw.Elapsed.TotalSeconds -ge 1) -and ($sw.Elapsed.TotalSeconds -lt 10)) ('a persisting Contended state fails after the bound: ' + $found + ' ' + $sw.Elapsed.TotalSeconds)
+    # HELPER-OUTSIDE: a persisting Contended state after the bound is recorded, not failed.
+    Assert-That (($found -eq '') -and ($sw.Elapsed.TotalSeconds -ge 1) -and ($sw.Elapsed.TotalSeconds -lt 10) -and (Get-PerfyHelperRunningDetail -Evidence $w.evidence).Contains('recorded, not failed')) ('a persisting Contended state is recorded after the bound: ' + $found + ' ' + $sw.Elapsed.TotalSeconds)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $w = Wait-PerfyBrokerEvidence -Since ([DateTime]::Now) -TimeoutSeconds 0 -Read { param($Since) $null = $Since; @($cOther, $cAdmitted, $cRunning) } -PollMilliseconds 50 -ContendedSeconds 3
     $found = (Get-PerfyHelperRunningProblem -Evidence $w.evidence -Driver $cDriverOn) -join '; '
     Assert-That ($found.Contains('is not Running: rmsdk: Unavailable (DriverNotRunning)') -and ($sw.Elapsed.TotalSeconds -lt 1.5) -and ($w.contendedSeen.Count -eq 0)) ('another Unavailable reason fails at once: ' + $found + ' ' + $sw.Elapsed.TotalSeconds)
+    # HELPER-OUTSIDE (BC-2911): after a verified start, a read refused while another program holds the SDK
+    # (the 0.1.878 upgrade, AMD Software running) is recorded with a note; a crash loop, a hang, a panic or a
+    # safety stop still fails, and an outside failure without a verified start still fails.
+    $refused = & $ev 1 'rmsdk: Unavailable (Transient): GetCPUParameters: not readings (PPT limit 0.0 W)'
+    $oe = Get-PerfyRmsdkEvidence -Events @($refused, $cAdmitted, $cRunning)
+    Assert-That ((@(Get-PerfyHelperRunningProblem -Evidence $oe -Driver $cDriverOn).Count -eq 0) -and (Get-PerfyHelperRunningDetail -Evidence $oe).Contains('recorded, not failed')) ('a refused read after a verified start is recorded: ' + (Get-PerfyHelperRunningDetail -Evidence $oe))
+    Assert-That (-not (Get-PerfyHelperRunningDetail -Evidence (Get-PerfyRmsdkEvidence -Events @($cAdmitted, $cRunning))).Contains('recorded')) 'a running helper has no note'
+    $sdkStatus = Get-PerfyRmsdkEvidence -Events @((& $ev 1 'rmsdk: Unavailable (Transient): GetCPUParameters: Sdk(-1)'), $cAdmitted, $cRunning)
+    Assert-That (@(Get-PerfyHelperRunningProblem -Evidence $sdkStatus -Driver $cDriverOn).Count -eq 0) 'an SDK error status after a verified start is recorded'
+    foreach ($bad in @('CrashLoop): x', 'Hung): x', 'Panicked): x', 'DriverNotRunning): x', 'Transient): GetCPUParameters: Seh(3221225477)', 'Transient): the helper exited with code 0xc0000005', 'Transient): record 7 out of sequence')) {
+        $be = Get-PerfyRmsdkEvidence -Events @((& $ev 1 ('rmsdk: Unavailable (' + $bad)), $cAdmitted, $cRunning)
+        Assert-That (((Get-PerfyHelperRunningProblem -Evidence $be -Driver $cDriverOn) -join ';').Contains('is not Running: rmsdk: Unavailable (' + $bad)) ('Unavailable (' + $bad + ' after a verified start still fails (review M1)')
+    }
+    $pt = Get-PerfyRmsdkEvidence -Events @((& $ev 1 'pawnio: Unavailable (Transient): GetCPUParameters: Sdk(-1)'), $cAdmitted, (& $ev 1 'pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege)')) -Source pawnio
+    Assert-That (@(Get-PerfyHelperRunningProblem -Evidence $pt -Driver $cDriverOn).Count -eq 1) 'a Transient PawnIO state still fails: the read-failure allow-list is the rmsdk helper''s'
+    $found = (Get-PerfyHelperRunningProblem -Evidence (Get-PerfyRmsdkEvidence -Events @($refused, $cAdmitted)) -Driver $cDriverOn) -join '; '
+    Assert-That ($found.Contains('never reached Running')) ('a refused read without a verified start fails: ' + $found)
+    Assert-That (-not (Test-PerfyEvidenceOutside -Evidence (Get-PerfyRmsdkEvidence -Events @((& $ev 1 'rmsdk: Unavailable (TransientX): x'), $cRunning)))) 'only the exact reason names count'
     $pContended = & $ev 1 'pawnio: Unavailable (Contended): 1 skipped, Global\Access_PCI held for the whole wait'
     $pRunning = & $ev 1 'pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege)'
     $pBack = & $ev 1 'pawnio: Running'
@@ -1181,6 +1203,28 @@ try {
     Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up1') -Products @($packageCode) -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf } 'the package ProductCode installed already is refused'
     $plain = Initialize-StagingFixture -Name 'plain' -BrokerFeatures ''
     Assert-Throw { Invoke-PerfyMsiUpgradeStep -Result $result -Staging $plain.staging -ReaderSid $reader -ResultFolder $plain.results -PolicyLocation (Initialize-PolicySeam -Name 'upp') -Products @($installedCode) -InstalledFeatures $all -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf } 'a package whose broker lacks rmsdk is refused'
+    # Item 211 (D-03): PawnIO alone, without the AMD SDK: no RMSDK_DIR, and a record without broker_features rmsdk is
+    # accepted; the expected RmsdkDir is the SDK folder on an AMD CPU only (the package's own default), and PawnioDir
+    # is expected whenever PawnIO is found.
+    $result = Initialize-PerfyResult -Name 'msi-upgrade-pawnio'
+    Invoke-PerfyMsiUpgradeStep -Result $result -Staging $plain.staging -ReaderSid $reader -ResultFolder $plain.results -PolicyLocation (Initialize-PolicySeam -Name 'up-pawnio-only') -Products @($installedCode) -InstalledFeatures $all -WithPawnio -WithoutRmsdk -PriorMarks ([ordered]@{}) -HoldEvents @() -CpuVendor 'GenuineIntel' -PawnioFound $true -WhatIf
+    $msiexec = @($result.steps | Where-Object { $_.name -ceq 'msiexec' })
+    $wantOnly = ' ADDLOCAL=Core,FrameTiming,Broker PAWNIO_DIR="' + $pawnio + '"'
+    Assert-That (($msiexec.Count -eq 1) -and $msiexec[0].detail.EndsWith($wantOnly) -and -not $msiexec[0].detail.Contains('RMSDK_DIR')) ('PawnIO alone passes PAWNIO_DIR and no RMSDK_DIR: ' + ($result.steps | ConvertTo-Json -Compress))
+    # Without RMSDK_DIR on a CPU that is not AMD's, the custom action keeps a stored RmsdkDir and sets none (BC-97: the
+    # stored value is this machine's, read in the result's pre-state).
+    $storedRmsdk = if (($null -ne $result.before.perfyKey) -and $result.before.perfyKey.Contains('rmsdkDir')) { [string]$result.before.perfyKey.rmsdkDir } else { '' }
+    Assert-That (($result.rmsdkDir -ceq '') -and ($result.expectedRmsdkDir -ceq $storedRmsdk) -and ($result.expectedPawnioDir -ceq $pawnio)) ('on a CPU that is not AMD''s only a stored RmsdkDir is expected: ' + [string]$result.expectedRmsdkDir)
+    $result = Initialize-PerfyResult -Name 'msi-upgrade-pawnio'
+    Invoke-PerfyMsiUpgradeStep -Result $result -Staging $plain.staging -ReaderSid $reader -ResultFolder $plain.results -PolicyLocation (Initialize-PolicySeam -Name 'up-pawnio-only-amd') -Products @($installedCode) -InstalledFeatures $all -WithPawnio -WithoutRmsdk -PriorMarks ([ordered]@{}) -HoldEvents @() -CpuVendor 'AuthenticAMD' -PawnioFound $true -WhatIf
+    Assert-That ($result.expectedRmsdkDir -ceq $sdk) ('on an AMD CPU the package configures the SDK folder: ' + [string]$result.expectedRmsdkDir)
+    $why = ''
+    try { Invoke-PerfyMsiUpgradeStep -Result (Initialize-PerfyResult -Name 'msi-upgrade') -Staging $plain.staging -ReaderSid $reader -ResultFolder $plain.results -PolicyLocation (Initialize-PolicySeam -Name 'up-no-rmsdk') -Products @($installedCode) -InstalledFeatures $all -WithoutRmsdk -PriorMarks ([ordered]@{}) -HoldEvents @() -WhatIf } catch { $why = $_.Exception.Message }
+    Assert-That ($why.Contains('-WithoutRmsdk needs -WithPawnio')) ('-WithoutRmsdk alone is refused: ' + $why)
+    # Item 211: a routine upgrade (no -WithPawnio) expects the PawnIO folder when PawnIO is found (SetPerfyPawnioDefault).
+    $result = Initialize-PerfyResult -Name 'msi-upgrade'
+    Invoke-PerfyMsiUpgradeStep -Result $result -Staging $fx.staging -ReaderSid $reader -ResultFolder $fx.results -PolicyLocation (Initialize-PolicySeam -Name 'up-pawnio-found') -Products @($installedCode) -InstalledFeatures $all -PriorMarks ([ordered]@{}) -HoldEvents @() -CpuVendor 'AuthenticAMD' -PawnioFound $true -WhatIf
+    Assert-That (($result.pawnioDir -ceq '') -and ($result.expectedPawnioDir -ceq $pawnio) -and ($result.expectedRmsdkDir -ceq $sdk)) ('a routine upgrade expects the folders the package sets: ' + [string]$result.expectedPawnioDir)
     $seam = Initialize-PolicySeam -Name 'up-policy'
     $key = $hkcu.OpenSubKey($seam[0].path, $true)
     $key.SetValue('DisableRollback', 1, [Microsoft.Win32.RegistryValueKind]::DWord)

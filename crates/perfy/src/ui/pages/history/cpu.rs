@@ -35,6 +35,7 @@ use perfy_model::time::Timestamp;
 use perfy_model::units::Unit;
 use perfy_wire::ui::{Column, Gap, Tier};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The Load metric of packages, CCDs and logical processors.
@@ -128,27 +129,40 @@ impl CpuChart {
             metric_label: metric.to_owned(),
             ..info.clone()
         };
+        // DEC-190: a second processor's line is neutral too, dotted, so that the two read apart.
         let mut lines: Vec<(SeriesInfo, Style)> = packages
             .iter()
-            .map(|(_, info)| ((*info).clone(), style(neutral, 2.0, Dash::Solid)))
+            .zip(0usize..)
+            .map(|((_, info), n)| {
+                let dash = if n == 0 { Dash::Solid } else { Dash::Dotted };
+                ((*info).clone(), style(neutral, 2.0, dash))
+            })
             .collect();
-        // One group of all cores draws the package's line a second time: no group level.
-        let all_cores = matches!(
-            ccds.as_slice(),
-            [((package, ccd), _)] if facts.kind(*package, *ccd) == GroupKind::Cores
-        );
+        // One group of all cores (on each processor) draws the package's line a second time: no group level.
+        let mut per_package: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+        for ((package, ccd), _) in &ccds {
+            per_package.entry(*package).or_default().push(*ccd);
+        }
+        let all_cores = !ccds.is_empty()
+            && per_package.iter().all(|(package, groups)| {
+                matches!(groups.as_slice(), [ccd] if facts.kind(*package, *ccd) == GroupKind::Cores)
+                    && packages.iter().any(|(p, _)| p == package)
+            });
         if all_cores {
             ccds.clear();
         }
+        let keys: Vec<&str> = logical
+            .iter()
+            .map(|(_, i)| i.desc.key.entity.as_str())
+            .collect();
+        // VCACHE-LABELS: the heat strip's row labels mark the V-Cache CCD from the same L3 facts.
+        let topology = Topology::from_keys(keys).with_facts(facts, vcache);
         for ((package, ccd), info) in &ccds {
+            let number = topology.colour_number(*package, *ccd);
             lines.push((
-                relabel(
-                    info,
-                    facts.group_label(*package, *ccd, vcache),
-                    &info.metric_label,
-                ),
+                relabel(info, topology.label(*package, *ccd), &info.metric_label),
                 style(
-                    cpu_view::role_colour(CpuRole::Ccd(*ccd), ui.visuals()),
+                    cpu_view::role_colour(CpuRole::Ccd(number), ui.visuals()),
                     1.5,
                     Dash::Solid,
                 ),
@@ -171,19 +185,10 @@ impl CpuChart {
                 ));
             }
         }
-        let keys: Vec<&str> = logical
-            .iter()
-            .map(|(_, i)| i.desc.key.entity.as_str())
-            .collect();
         Some(CpuChart {
             lines,
             logical: logical.iter().map(|(lp, i)| (*lp, i.id)).collect(),
-            // VCACHE-LABELS: the heat strip's row labels mark the V-Cache CCD from the same L3 facts.
-            topology: Topology {
-                vcache,
-                facts,
-                ..Topology::from_keys(keys)
-            },
+            topology,
             choices,
             key,
             neutral,
@@ -348,11 +353,11 @@ impl CpuChart {
     /// and cursor. Each is an AccessKit node "Measurements <title> core <n> chart". Returns the time under the pointer.
     pub fn draw_per_core(&self, ui: &mut egui::Ui, view: &ChartView<'_>) -> ChartOutput {
         let derived = self.derived(ui.ctx(), view.data);
-        let cores: Vec<(u16, &cpu_view::Core)> = self
+        let cores: Vec<((u16, u16), &cpu_view::Core)> = self
             .topology
             .ccds
             .iter()
-            .flat_map(|c| c.cores.iter().map(move |k| (c.ccd, k)))
+            .flat_map(|c| c.cores.iter().map(move |k| ((c.package, c.ccd), k)))
             .collect();
         let (x0, x1) = (x_of(view.range.0), x_of(view.range.1));
         let gap = ui.spacing().item_spacing.x;
@@ -411,7 +416,7 @@ impl CpuChart {
                     ui.painter().with_clip_rect(frame).text(
                         frame.left_top() + egui::vec2(4.0, 2.0),
                         egui::Align2::LEFT_TOP,
-                        self.topology.core_name(group, core.core),
+                        self.topology.core_name(group.0, group.1, core.core),
                         egui::TextStyle::Body.resolve(ui.style()),
                         ui.visuals().text_color(),
                     );
@@ -446,10 +451,17 @@ impl CpuChart {
             ui.painter()
                 .rect_filled(rect, 0.0, self.neutral.gamma_multiply(0.25));
             ui.label(BAND);
+            // Item 238: the value at the cursor, as the lines' "At cursor", then the range over the chart's range.
+            let envelopes: Vec<&perfy_wire::ui::SeriesEnvelope> = self
+                .logical
+                .iter()
+                .filter_map(|(_, id)| view.data.envelopes.get(id))
+                .collect();
+            let at = view.cursor.map(|t| band_at(view.data, &envelopes, t));
             widgets::named_value(
                 ui,
                 &format!("Measurements {BAND}"),
-                &band_text(bands, view.profile),
+                &band_text(bands, at, view.profile),
                 false,
             );
         });
@@ -547,8 +559,33 @@ pub(super) fn spread_band(
     bands
 }
 
-/// The band's range over the chart's range: "3,0–99,0 %", or "–" without data.
-fn band_text(bands: &[Band], profile: &FormatProfile) -> String {
+/// The band across logical processors at time `t`, in percent: the least minimum and the greatest maximum of the
+/// columns "At cursor" reads for each of `envelopes` (`chart::column_at`); `None` when none has one there.
+fn band_at(
+    data: &HistoryData,
+    envelopes: &[&perfy_wire::ui::SeriesEnvelope],
+    t: Timestamp,
+) -> Option<(f64, f64)> {
+    let columns: Vec<&Column> = envelopes
+        .iter()
+        .filter_map(|e| chart::column_at(e, data, t, None))
+        .collect();
+    let lo = columns.iter().map(|c| c.min).reduce(f32::min)?;
+    let hi = columns.iter().map(|c| c.max).reduce(f32::max)?;
+    Some((f64::from(lo) * 100.0, f64::from(hi) * 100.0))
+}
+
+/// The band's text: with a cursor (`at`), its range there, as the lines' "At cursor" ("12,0–80,0 % at cursor" or
+/// "no data at cursor"), then its range over the chart's range ("3,0–99,0 % over the range"); "–" without data.
+/// Item 238: the text had only the range over the chart's range, which moves with a live range even while the
+/// cursor stays on one moment, and was read as the value at the cursor.
+fn band_text(bands: &[Band], at: Option<Option<(f64, f64)>>, profile: &FormatProfile) -> String {
+    let span = |lo: f64, hi: f64| {
+        with_unit(
+            &format!("{}\u{2013}{}", profile.number(lo, 1), profile.number(hi, 1)),
+            "%",
+        )
+    };
     let lo = bands
         .iter()
         .flat_map(|b| b.1.iter())
@@ -559,13 +596,16 @@ fn band_text(bands: &[Band], profile: &FormatProfile) -> String {
         .flat_map(|b| b.2.iter())
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
-    if lo.is_finite() && hi.is_finite() {
-        with_unit(
-            &format!("{}\u{2013}{}", profile.number(lo, 1), profile.number(hi, 1)),
-            "%",
-        )
-    } else {
-        "\u{2013}".to_owned()
+    if !(lo.is_finite() && hi.is_finite()) {
+        return "\u{2013}".to_owned();
+    }
+    let range = format!("{} over the range", span(lo, hi));
+    match at {
+        None => range,
+        Some(Some((a, b))) if a.is_finite() && b.is_finite() => {
+            format!("{} at cursor, {range}", span(a, b))
+        }
+        Some(_) => format!("no data at cursor, {range}"),
     }
 }
 
@@ -583,6 +623,9 @@ pub(super) fn caption(tier: Tier) -> String {
 /// data).
 struct Strip {
     rows: Vec<(u16, Vec<f32>)>,
+    /// What the cells show, per row of `rows`: its values, and in a column without a sample the value of the nearest
+    /// column with one within the row's sample period, unless a gap touches the column ([`filled_row`], item 238).
+    shown: Vec<Vec<f32>>,
     /// The highest cell: value, logical processor and column.
     busiest: Option<(f32, u16, usize)>,
 }
@@ -590,6 +633,7 @@ struct Strip {
 impl Strip {
     fn of(chart: &CpuChart, data: &HistoryData) -> Strip {
         let columns = usize::from(data.px);
+        let mut shown = Vec::new();
         let rows: Vec<(u16, Vec<f32>)> = chart
             .topology
             .logical()
@@ -607,11 +651,20 @@ impl Strip {
                         *cell = v * 100.0;
                     }
                 }
+                let reach = env.map_or(0, |e| chart::reach(e, data, None));
+                let gaps = env.map_or(&[][..], |e| e.gaps.as_slice());
+                shown.push(filled_row(&values, usize::from(reach), |c| {
+                    column_touches_gap(data, c, gaps)
+                }));
                 (l.lp, values)
             })
             .collect();
         let busiest = Strip::busiest(&rows);
-        Strip { rows, busiest }
+        Strip {
+            rows,
+            shown,
+            busiest,
+        }
     }
 
     /// The highest cell of `rows`: the first one in strip order and time among equals.
@@ -635,7 +688,12 @@ impl Strip {
     }
 
     fn cell(&self, l: &Logical, column: usize) -> heat_strip::Cell {
-        match self.row(l.lp).and_then(|r| r.get(column)) {
+        let shown = self
+            .rows
+            .iter()
+            .position(|(lp, _)| *lp == l.lp)
+            .and_then(|i| self.shown.get(i));
+        match shown.and_then(|r| r.get(column)) {
             Some(v) if v.is_finite() => heat_strip::Cell::Load(*v),
             _ => heat_strip::Cell::Missing,
         }
@@ -695,6 +753,75 @@ impl Strip {
             None => "no data".to_owned(),
         }
     }
+}
+
+/// Item 238: the cells a heat-strip row shows. A query asks one column per pixel, so a 1 s series over 15 minutes
+/// leaves many columns without a sample (LE-12); drawn empty, they striped the strip with dark columns. A column
+/// without a value takes the value of the nearest column with one within `reach` columns (the earlier one on a tie,
+/// as `chart::column_at` reads the "At cursor" value), unless `in_gap(column)`: a gap touches it, and it stays empty.
+fn filled_row(values: &[f32], reach: usize, in_gap: impl Fn(usize) -> bool) -> Vec<f32> {
+    let mut before: Vec<Option<usize>> = Vec::with_capacity(values.len());
+    let mut last = None;
+    for (i, v) in values.iter().enumerate() {
+        if v.is_finite() {
+            last = Some(i);
+        }
+        before.push(last);
+    }
+    let mut after: Vec<Option<usize>> = vec![None; values.len()];
+    let mut next = None;
+    for (i, v) in values.iter().enumerate().rev() {
+        if v.is_finite() {
+            next = Some(i);
+        }
+        if let Some(slot) = after.get_mut(i) {
+            *slot = next;
+        }
+    }
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            if v.is_finite() || reach == 0 || in_gap(i) {
+                return *v;
+            }
+            let b = before
+                .get(i)
+                .copied()
+                .flatten()
+                .filter(|b| i.abs_diff(*b) <= reach);
+            let a = after
+                .get(i)
+                .copied()
+                .flatten()
+                .filter(|a| a.abs_diff(i) <= reach);
+            let near = match (b, a) {
+                (Some(b), Some(a)) if a.abs_diff(i) < i.abs_diff(b) => Some(a),
+                (Some(b), _) => Some(b),
+                (None, a) => a,
+            };
+            near.and_then(|n| values.get(n))
+                .copied()
+                .unwrap_or(f32::NAN)
+        })
+        .collect()
+}
+
+/// Whether one of `gaps` overlaps column `column` of `data`.
+fn column_touches_gap(data: &HistoryData, column: usize, gaps: &[Gap]) -> bool {
+    let span = i128::from(data.to.micros_since(data.from));
+    let px = i128::from(data.px);
+    if gaps.is_empty() || span <= 0 || px <= 0 {
+        return false;
+    }
+    let at = |c: i128| {
+        let us = i128::from(data.from.micros()) + c * span / px;
+        i64::try_from(us).unwrap_or(i64::MAX)
+    };
+    let c = i128::try_from(column).unwrap_or(i128::MAX);
+    let (start, end) = (at(c), at(c.saturating_add(1)));
+    gaps.iter()
+        .any(|g| g.from.micros() < end && start < g.to.micros())
 }
 
 /// Most columns a value stands for on either side of it ([`nearest_value`]).
@@ -811,6 +938,7 @@ mod tests {
         }
         let strip = Strip {
             rows: vec![(0, row)],
+            shown: Vec::new(),
             busiest: None,
         };
         (data, env, strip)
@@ -848,6 +976,39 @@ mod tests {
             let cursor = chart::column_at(&env, &data, t, None).map(|c| c.max * 100.0);
             assert_eq!(hover, cursor, "column {column}");
         }
+    }
+
+    /// Item 238: a strip row of a 1 s series at three columns per second shows a value in every column (the dark
+    /// columns between samples striped the strip), except the columns a gap touches: the missed tick [9 s, 11 s) of
+    /// [`missed_tick`] stays empty.
+    #[test]
+    fn a_strip_row_fills_columns_between_samples_but_not_a_gap() {
+        let (data, env, strip) = missed_tick();
+        let row = &strip.rows[0].1;
+        let reach = usize::from(chart::reach(&env, &data, None));
+        let shown = filled_row(row, reach, |c| column_touches_gap(&data, c, &env.gaps));
+        let empty: Vec<usize> = (0..90).filter(|c| !shown[*c].is_finite()).collect();
+        assert_eq!(empty, (28..33).collect::<Vec<usize>>());
+        // A filled column shows its nearest sample's value, the earlier one on a tie.
+        // Second k (load k %) is column 3k: column 1 reads second 0, columns 2 and 4 second 1.
+        assert_eq!([shown[1], shown[2], shown[4]], [0.0, 1.0, 1.0]);
+        assert_eq!(
+            [shown[27], shown[33]],
+            [9.0, 11.0],
+            "the samples at the gap's edges"
+        );
+    }
+
+    /// Item 238: a column without a sample stays empty farther than the reach from any sample, and with no reach.
+    #[test]
+    fn a_strip_row_fills_only_within_the_reach() {
+        let mut row = vec![f32::NAN; 10];
+        row[0] = 5.0;
+        row[9] = 7.0;
+        let shown = filled_row(&row, 2, |_| false);
+        let empty: Vec<usize> = (0..10).filter(|c| !shown[*c].is_finite()).collect();
+        assert_eq!(empty, [3, 4, 5, 6]);
+        assert!(filled_row(&row, 0, |_| false)[1].is_nan());
     }
 
     fn answer(px: u16) -> HistoryData {
@@ -937,16 +1098,56 @@ mod tests {
         });
     }
 
+    /// Item 238: with a cursor, the band's text leads with its range at the cursor, read as the lines' "At cursor"
+    /// (the nearest column within the sample period, none inside a gap), then its range over the chart's range;
+    /// the value at a moment does not depend on the rest of the range.
+    #[test]
+    fn the_band_text_reads_the_cursor_then_the_range() {
+        let p = FormatProfile::day_first();
+        let (data, env, _) = missed_tick();
+        let mut second = env.clone();
+        for c in &mut second.columns {
+            c.min /= 2.0;
+        }
+        let envelopes = [&env, &second];
+        let s = |us: i64| Timestamp::from_micros(us);
+        // Column 13 has no sample: second 4 (column 12, 4 % and 2 %) is the nearest.
+        // Percent from f32 fractions: compared to 0.001 %.
+        let read = |data: &HistoryData, us: i64| {
+            band_at(data, &envelopes, s(us)).map(|(a, b)| ((a * 1e3).round(), (b * 1e3).round()))
+        };
+        assert_eq!(read(&data, 4_400_000), Some((2000.0, 4000.0)));
+        assert_eq!(read(&data, 10_000_000), None, "inside the gap");
+        let bands: Vec<Band> = vec![(vec![0.5], vec![0.0], vec![29.0])];
+        assert_eq!(
+            band_text(&bands, Some(Some((2.0, 4.0))), &p),
+            "2,0\u{2013}4,0\u{a0}% at cursor, 0,0\u{2013}29,0\u{a0}% over the range"
+        );
+        assert_eq!(
+            band_text(&bands, Some(None), &p),
+            "no data at cursor, 0,0\u{2013}29,0\u{a0}% over the range"
+        );
+        // The same moment in a shorter range reads the same value at the cursor.
+        let mut shorter = data.clone();
+        shorter.to = s(15_000_000);
+        shorter.px = 45;
+        assert_eq!(read(&shorter, 4_400_000), Some((2000.0, 4000.0)));
+    }
+
     /// BC-225: the band's range and the strip's summary join number and "%" with a no-break space.
     #[test]
     fn band_and_strip_texts_join_number_and_unit_with_a_no_break_space() {
-        let p = FormatProfile::fr_fr();
+        let p = FormatProfile::day_first();
         let bands: Vec<Band> = vec![(vec![0.5], vec![3.0], vec![99.0])];
-        assert_eq!(band_text(&bands, &p), "3,0\u{2013}99,0\u{a0}%");
-        assert_eq!(band_text(&[], &p), "\u{2013}");
+        assert_eq!(
+            band_text(&bands, None, &p),
+            "3,0\u{2013}99,0\u{a0}% over the range"
+        );
+        assert_eq!(band_text(&[], None, &p), "\u{2013}");
         let data = answer(4);
         let strip = Strip {
             rows: vec![(3, vec![10.0, 92.0, f32::NAN, 5.0])],
+            shown: Vec::new(),
             busiest: Some((92.0, 3, 1)),
         };
         let t = timestamp_of(column_x(&data, 1));
@@ -1151,7 +1352,7 @@ mod tests {
         const PX: u16 = 2048;
         let infos = cpu_infos();
         let data = cpu_answer(&infos, PX, 36);
-        let profile = FormatProfile::fr_fr();
+        let profile = FormatProfile::day_first();
         let hidden = std::collections::BTreeSet::new();
         let mut h = egui_kittest::Harness::builder()
             .with_size(egui::vec2(2200.0, 800.0))

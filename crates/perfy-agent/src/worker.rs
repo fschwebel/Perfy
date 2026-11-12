@@ -92,13 +92,13 @@ pub fn run(
                 let recheck =
                     move || crate::checks::this_process(console).map_err(|r| r.to_string());
                 // The panic hook has logged a panic; the worker then ends with a failure (restarted).
+                // The sources start at the first accepted Hello (`link::run`, #88).
                 let ending = catch_unwind(AssertUnwindSafe(|| {
-                    let mut sources = link::start_sources(make_sources, &tlog);
                     link::run(
                         &target,
                         &check,
                         &stop,
-                        &mut sources,
+                        make_sources,
                         &tlog,
                         &recheck,
                         link::denied_backoff(&target),

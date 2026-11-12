@@ -3,6 +3,17 @@
 //!
 //! - Single instance: the mutex `Local\Perfy.Agent` (a console-host target uses `Local\<pipe name>`); a second
 //!   supervisor in the session exits with [`exit::ALREADY_RUNNING`].
+//! - Replace on start (`--replace`, AGENT-UPGRADE, item 207, R13-F01): the window's Start button, shown only while
+//!   the service lists no agent in the session, starts the supervisor with `--replace`. When the mutex is held, the
+//!   new supervisor asks the running one to close (`WM_CLOSE` to its window, [`window_class`], found on this
+//!   desktop, owned by this user and not elevated, `perfy_win::window::user_windows`), waits up to
+//!   [`REPLACE_WAIT`] for the mutex and then starts as usual; otherwise it logs why and exits with
+//!   [`exit::ALREADY_RUNNING`]. Only a supervisor that has run [`REPLACE_MIN_AGE`] (30 s) or more is closed: a
+//!   younger one is starting (the Run value's agent at sign-in) and is left to connect, and the new one exits with
+//!   [`exit::ALREADY_RUNNING`] at once (review L3); the window then waits for the service to list an agent. Every
+//!   supervisor since M4a.1 (2026-10-04) stops on `WM_CLOSE` and closes its worker, so a stale agent that an MSI
+//!   upgrade left running (a double-clicked upgrade did not close it, 0.1.958) gives way. The Run value and the
+//!   restart registration start the supervisor without `--replace`.
 //! - The worker is this executable with `--worker` (full path from the running image, no shell, the same token:
 //!   no new privilege). Its exit code decides: [`exit::OK`] (end of session, close request, the collector's
 //!   maintenance notice) ends the supervisor; [`exit::REFUSED`] (elevated, not a reader) ends it without restart;
@@ -41,8 +52,45 @@ pub fn restart_arguments(target: &Target) -> String {
     args.join(" ")
 }
 
-/// The supervisor window's class.
+/// The supervisor window's class for the installed service (every version since M4a.1 uses it).
 pub const WINDOW_CLASS: &str = "Perfy.Agent.Supervisor";
+/// How long a supervisor started with `--replace` waits for the running one to close: that one waits up to
+/// [`CLOSE_WAIT`] for its worker and 1 s more in its window procedure.
+pub const REPLACE_WAIT: Duration = Duration::from_secs(10);
+/// A `--replace` start closes only a supervisor that has run this long (review L3 of item 207): a window opened
+/// right after sign-in, while the Run value's agent is still starting and not yet listed by the service, must not
+/// replace it.
+pub const REPLACE_MIN_AGE: Duration = Duration::from_secs(30);
+
+/// What a `--replace` start does with the supervisor windows it found ([`replace_step`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceStep {
+    /// None found yet: look again.
+    Look,
+    /// One is younger than [`REPLACE_MIN_AGE`] (the youngest age): it is starting; leave it and exit.
+    Starting(Duration),
+    /// All have run [`REPLACE_MIN_AGE`] or more: ask them to close.
+    Close,
+}
+
+/// The step for the owners' ages of the supervisor windows found.
+pub fn replace_step(ages: &[Duration]) -> ReplaceStep {
+    match ages.iter().copied().filter(|a| *a < REPLACE_MIN_AGE).min() {
+        Some(young) => ReplaceStep::Starting(young),
+        None if ages.is_empty() => ReplaceStep::Look,
+        None => ReplaceStep::Close,
+    }
+}
+
+/// The supervisor window's class for `target`: [`WINDOW_CLASS`] for the service, `Perfy.Agent.Supervisor.<pipe>`
+/// for a console host, so that a `--replace` start on a test or development pipe never closes the installed agent
+/// or another test's supervisor of the same user.
+pub fn window_class(target: &Target) -> String {
+    match target {
+        Target::Service => WINDOW_CLASS.to_owned(),
+        Target::Console(name) => format!("{WINDOW_CLASS}.{name}"),
+    }
+}
 /// How long the supervisor waits for a worker it asked to close.
 pub const CLOSE_WAIT: Duration = Duration::from_secs(3);
 /// The longest wait before a restart.
@@ -160,23 +208,123 @@ fn supervise(target: &Target, stop: &AtomicBool, log: &Logger) -> u8 {
     }
 }
 
-/// Runs the supervisor for `target`; returns the process exit code.
-pub fn run(target: &Target, log: &Arc<Logger>) -> u8 {
-    let _instance = match SingleInstance::acquire(&target.mutex()) {
-        Ok(Some(i)) => i,
-        Ok(None) => {
-            log.info("supervisor", "another agent runs in this session");
-            return exit::ALREADY_RUNNING;
-        }
-        Err(e) => {
-            log.error(
-                "supervisor",
-                &format!("the session mutex cannot be created: {e}"),
-            );
-            return exit::FAILED;
-        }
+/// The session's mutex, or the exit code: with `replace`, a running supervisor that has run [`REPLACE_MIN_AGE`] or
+/// more is asked to close first ([`REPLACE_WAIT`]); a younger one is left to connect ([`replace_step`]).
+fn acquire(target: &Target, replace: bool, log: &Logger) -> Result<SingleInstance, u8> {
+    let name = target.mutex();
+    let failed = |e: perfy_win::Error| {
+        log.error(
+            "supervisor",
+            &format!("the session mutex cannot be created: {e}"),
+        );
+        exit::FAILED
     };
-    let window = match SessionWindow::create(WINDOW_CLASS) {
+    match SingleInstance::acquire(&name) {
+        Ok(Some(i)) => return Ok(i),
+        Ok(None) if !replace => {
+            log.info("supervisor", "another agent runs in this session");
+            return Err(exit::ALREADY_RUNNING);
+        }
+        Ok(None) => {}
+        Err(e) => return Err(failed(e)),
+    }
+    let class = window_class(target);
+    let end = Instant::now() + REPLACE_WAIT;
+    let mut asked: Vec<u32> = Vec::new();
+    let mut next_ask = Instant::now();
+    loop {
+        // Until a window was asked, ask again every 500 ms: a supervisor that has just taken the mutex creates
+        // its window a moment later.
+        if asked.is_empty() && Instant::now() >= next_ask {
+            match perfy_win::window::user_windows(&class) {
+                Ok(windows) => {
+                    let ages: Vec<Duration> = windows.iter().map(|w| w.age).collect();
+                    match replace_step(&ages) {
+                        ReplaceStep::Look => {}
+                        ReplaceStep::Starting(age) => {
+                            log.info(
+                                "supervisor",
+                                &format!(
+                                    "another agent started {} s ago and is starting in this session; it is left \
+                                     to connect (only an agent that has run {} s or more is replaced)",
+                                    age.as_secs(),
+                                    REPLACE_MIN_AGE.as_secs()
+                                ),
+                            );
+                            return Err(exit::ALREADY_RUNNING);
+                        }
+                        ReplaceStep::Close => {
+                            for w in &windows {
+                                match w.close() {
+                                    Ok(true) => asked.push(w.pid),
+                                    Ok(false) => {}
+                                    Err(e) => log.warn(
+                                        "supervisor",
+                                        &format!(
+                                            "the supervisor (PID {}) cannot be asked to close: {e}",
+                                            w.pid
+                                        ),
+                                    ),
+                                }
+                            }
+                            if !asked.is_empty() {
+                                log.info(
+                                    "supervisor",
+                                    &format!(
+                                        "another agent runs in this session: asked its supervisor (PID {}) to \
+                                         close",
+                                        asked
+                                            .iter()
+                                            .map(u32::to_string)
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => log.warn(
+                    "supervisor",
+                    &format!("the running agent's window cannot be looked for: {e}"),
+                ),
+            }
+            next_ask = Instant::now() + Duration::from_millis(500);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        match SingleInstance::acquire(&name) {
+            Ok(Some(i)) => {
+                log.info("supervisor", "the previous agent closed; replacing it");
+                return Ok(i);
+            }
+            Ok(None) => {}
+            Err(e) => return Err(failed(e)),
+        }
+        if Instant::now() >= end {
+            let why = if asked.is_empty() {
+                "no supervisor window of this user in this session was found to close"
+            } else {
+                "the running agent did not close"
+            };
+            log.warn(
+                "supervisor",
+                &format!(
+                    "another agent runs in this session and was not replaced within {} s: {why}",
+                    REPLACE_WAIT.as_secs()
+                ),
+            );
+            return Err(exit::ALREADY_RUNNING);
+        }
+    }
+}
+
+/// Runs the supervisor for `target` (`replace`: `--replace`); returns the process exit code.
+pub fn run(target: &Target, replace: bool, log: &Arc<Logger>) -> u8 {
+    let _instance = match acquire(target, replace, log) {
+        Ok(i) => i,
+        Err(code) => return code,
+    };
+    let window = match SessionWindow::create(&window_class(target)) {
         Ok(w) => w,
         Err(e) => {
             log.error(
@@ -287,6 +435,38 @@ mod tests {
         assert_eq!(
             restart_arguments(&Target::Console("perfy-test-x".to_owned())),
             "--supervise --pipe perfy-test-x"
+        );
+    }
+
+    /// Item 207: the installed agent keeps the class of every earlier version (a `--replace` start finds an older
+    /// supervisor by it); a console host's supervisor has a class of its own pipe.
+    #[test]
+    fn the_window_class_follows_the_target() {
+        assert_eq!(window_class(&Target::Service), "Perfy.Agent.Supervisor");
+        assert_eq!(
+            window_class(&Target::Console("perfy-test-x".to_owned())),
+            "Perfy.Agent.Supervisor.perfy-test-x"
+        );
+        assert!(REPLACE_WAIT > CLOSE_WAIT + Duration::from_secs(1));
+    }
+
+    /// Review L3 of item 207: only supervisors that have all run 30 s or more are closed; a younger one is starting
+    /// (the Run value's agent at sign-in) and is left to connect; none found: look again.
+    #[test]
+    fn only_a_supervisor_that_has_run_30_s_is_replaced() {
+        let s = Duration::from_secs;
+        assert_eq!(replace_step(&[]), ReplaceStep::Look);
+        assert_eq!(replace_step(&[s(30)]), ReplaceStep::Close);
+        assert_eq!(replace_step(&[s(3600), s(31)]), ReplaceStep::Close);
+        assert_eq!(replace_step(&[s(29)]), ReplaceStep::Starting(s(29)));
+        assert_eq!(
+            replace_step(&[s(3600), s(5), s(12)]),
+            ReplaceStep::Starting(s(5))
+        );
+        assert_eq!(
+            replace_step(&[Duration::ZERO]),
+            ReplaceStep::Starting(Duration::ZERO),
+            "an unknown age counts as young"
         );
     }
 

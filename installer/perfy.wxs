@@ -31,7 +31,9 @@
     <MediaTemplate EmbedCab="yes" />
 
     <Launch Condition="Privileged" Message="Perfy must be installed by an administrator." />
-    <Launch Condition="NOT RollbackDisabled" Message="Windows Installer rollback is disabled by policy; Perfy is not installed without it." />
+    <!-- D-06 (item 211): no launch condition but Privileged blocks the removal of an installed Perfy; a policy set
+         after the install never makes Perfy impossible to uninstall. -->
+    <Launch Condition="NOT RollbackDisabled OR (Installed AND REMOVE~=&quot;ALL&quot;)" Message="Windows Installer rollback is turned off by the DisableRollback policy. Perfy is not installed or changed while it is off; ask the PC's administrator to clear the policy." />
     <!--
       Windows 11 (build 22000 or later). Windows Installer reports VersionNT 603 and WindowsBuild 9600 on Windows 10
       and 11 alike (msiexec.exe declares Windows 8.1 compatibility only), so the build is read from the registry: a
@@ -42,27 +44,23 @@
       <RegistrySearch Id="PerfyOsBuildSearch" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
                       Name="CurrentBuildNumber" Type="raw" Bitness="always64" />
     </Property>
-    <Launch Condition="VersionNT64 AND PERFY_OS_BUILD &gt;= 22000" Message="Perfy needs 64-bit Windows 11 (build 22000 or later)." />
+    <Launch Condition="Installed OR (VersionNT64 AND PERFY_OS_BUILD &gt;= 22000)" Message="Perfy needs 64-bit Windows 11 (build 22000 or later)." />
 
     <!--
-      Prerequisite (DEC-86): the collector, broker, agent and UI link the VC runtime dynamically and resolve it
-      from System32 only (/DEPENDENTLOADFLAG:0x800). A read-only file search; no custom action. VcRuntimeMin is
-      the pinned minimum minus one in the last field (xtask vcredist.rs), because the engine compares MinVersion
-      exclusively (architecture.md 7.10). Never blocks maintenance or uninstall.
+      No Visual C++ runtime prerequisite (DEC-186, replacing DEC-86's launch condition): the executables carry the
+      VC runtime and take the Universal CRT from Windows.
     -->
-    <Property Id="PERFY_VCRUNTIME140">
-      <DirectorySearch Id="PerfySystem64Search" Path="[System64Folder]" Depth="0">
-        <FileSearch Id="PerfyVcRuntimeFile" Name="vcruntime140.dll" MinVersion="$(VcRuntimeMin)" />
-      </DirectorySearch>
-    </Property>
-    <Launch Condition="Installed OR PERFY_VCRUNTIME140" Message="Perfy needs the Microsoft Visual C++ 2015-2022 runtime (x64), version $(VcRuntimeVersion) or newer." />
 
     <!--
-      DEC-79 / DEC-114: detection of the public Ryzen Master Monitoring SDK for the setup dialog only. Two read-only
-      file searches in the one pinned SDK folder (setup/plan.rs RMSDK_DIR, the SdkDir pin of rm-probe.ps1), no
-      subfolder: Platform.dll and Device.dll, the two modules the broker loads. The properties only choose which
-      text the dialog shows; no condition, setter or table of the execute sequence names them, they never select
-      the Broker feature and never set RMSDK_DIR (the lint checks all of this).
+      DEC-79 / DEC-114 / DEC-194: read-only detection for the setup dialogs. Two file searches in the one pinned SDK
+      folder (setup/plan.rs RMSDK_DIR, the SdkDir pin of rm-probe.ps1), no subfolder: Platform.dll and Device.dll,
+      the two modules the broker loads. Item 211: the CPU vendor (VendorIdentifier of processor 0, D-01), PawnIO's
+      library in its pinned folder (setup/plan.rs PAWNIO_DIR), and the type of Admin Approval Mode (#2:
+      Administrator protection, under which an elevated window runs as a separate system-managed account). The
+      properties choose the dialogs' texts and the default of the hardware sensors box (PERFY_SENSORS_FOUND); in the
+      execute sequence only SetPerfyRmsdkDefault (the vendor) and SetPerfyPawnioDefault (PawnIO) read them, to pass
+      the pinned folders to PerfyBrokerOn when the Broker feature is installed. They never select a feature (the
+      lint checks all of this).
     -->
     <Property Id="PERFY_RMSDK_PLATFORM">
       <DirectorySearch Id="PerfyRmsdkPlatformDir" Path="C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin" Depth="0">
@@ -74,16 +72,39 @@
         <FileSearch Id="PerfyRmsdkDeviceFile" Name="Device.dll" />
       </DirectorySearch>
     </Property>
+    <Property Id="PERFY_CPU_VENDOR">
+      <RegistrySearch Id="PerfyCpuVendorSearch" Root="HKLM" Key="HARDWARE\DESCRIPTION\System\CentralProcessor\0"
+                      Name="VendorIdentifier" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="PERFY_PAWNIO">
+      <DirectorySearch Id="PerfyPawnioDir" Path="C:\Program Files\PawnIO" Depth="0">
+        <FileSearch Id="PerfyPawnioFile" Name="PawnIOLib.dll" />
+      </DirectorySearch>
+    </Property>
+    <Property Id="PERFY_ADMIN_APPROVAL">
+      <RegistrySearch Id="PerfyAdminApprovalSearch" Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+                      Name="TypeOfAdminApprovalMode" Type="raw" Bitness="always64" />
+    </Property>
 
-    <!-- Apps and features buttons only; `msiexec /f` still repairs (architecture.md 7.1). -->
-    <Property Id="ARPNOMODIFY" Value="1" />
-    <Property Id="ARPNOREPAIR" Value="1" />
+    <!--
+      Item 211 (DEC-194). Secure, so that the non-elevated client of a double-click or of Modify in Settings > Apps
+      passes them to the elevated server: PERFY_UI_READER, the signed-in user who started a first install
+      (SetPerfyUiReader, copied into READER_SID by SetPerfyReaderFromUi; READER_SID itself stays non-secure);
+      PERFY_RECONFIGURE (the maintenance dialog's Change) and PERFY_PURGE (its Remove with the data). MSI-T9 must show
+      that a standard user's maintenance run with them is refused or asks for administrator approval (DQ-2; the
+      residual recorded in DEC-194). Apps and features shows Modify (the maintenance dialog) and Repair.
+    -->
+    <Property Id="PERFY_UI_READER" Secure="yes" />
+    <Property Id="PERFY_RECONFIGURE" Secure="yes" />
+    <Property Id="PERFY_PURGE" Secure="yes" />
 
     <!-- The application icon (M5.9) of Apps and features and of the Start-menu shortcut: the file built by
          `cargo xtask icon` from the same PNGs as the icon group linked into perfy.exe. The lint compares the Icon
          stream with assets\icon\perfy.ico. -->
     <Icon Id="perfy.ico" SourceFile="!(bindpath.icon)perfy.ico" />
     <Property Id="ARPPRODUCTICON" Value="perfy.ico" />
+    <!-- 211b: Restart Manager ends the programs holding Perfy's files that do not close when asked (MsiRMFilesInUse). -->
+    <Property Id="MSIRMSHUTDOWN" Value="1" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Perfy">
@@ -121,7 +142,8 @@
         </ServiceInstall>
         <ServiceControl Id="PerfyServiceControl" Name="Perfy" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
         <RegistryKey Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\Perfy" ForceDeleteOnUninstall="yes">
-          <RegistryValue Name="EventMessageFile" Type="string" Value="C:\Program Files\Perfy\perfy-collector.exe" />
+          <!-- #145: .NET's message file (every event ID as "%1"); the executables have no message table. -->
+          <RegistryValue Name="EventMessageFile" Type="expandable" Value="%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll" />
           <RegistryValue Name="TypesSupported" Type="integer" Value="7" />
         </RegistryKey>
       </Component>
@@ -179,7 +201,7 @@
         </ServiceInstall>
         <ServiceControl Id="PerfyBrokerServiceControl" Name="PerfyBroker" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
         <RegistryKey Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\PerfyBroker" ForceDeleteOnUninstall="yes">
-          <RegistryValue Name="EventMessageFile" Type="string" Value="C:\Program Files\Perfy\perfy-broker.exe" />
+          <RegistryValue Name="EventMessageFile" Type="expandable" Value="%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll" />
           <RegistryValue Name="TypesSupported" Type="integer" Value="7" />
         </RegistryKey>
       </Component>
@@ -232,12 +254,13 @@
       </Component>
     </Feature>
     <!--
-      Broker: off unless named in ADDLOCAL by an administrator's staged install, upgrade or feature change
-      (ADDLOCAL=Core,FrameTiming,Broker RMSDK_DIR=<the pinned SDK bin folder>, with PERFY_RECONFIGURE=1 for a
-      feature change); Level 1000 is above INSTALLLEVEL, so a run that names no feature never selects it, and an
-      explicit ADDLOCAL list leaves it absent unless it is named (MigrateFeatureStates does not run then).
+      Broker, the hardware sensors service: off unless the setup's hardware sensors box selects it (shown and checked
+      by default when the AMD SDK on an AMD CPU or PawnIO is found, DEC-194), the maintenance dialog's Change adds it,
+      or an administrator's command line names it in ADDLOCAL (with PERFY_RECONFIGURE=1 for a feature change); Level
+      1000 is above INSTALLLEVEL, so a run that names no feature never selects it, and an explicit ADDLOCAL list
+      leaves it absent unless it is named (MigrateFeatureStates does not run then).
     -->
-    <Feature Id="Broker" Title="Hardware broker" Level="1000" AllowAdvertise="no">
+    <Feature Id="Broker" Title="Hardware sensors" Level="1000" AllowAdvertise="no">
       <ComponentGroupRef Id="BrokerComponents" />
       <ComponentGroupRef Id="PawnioModules" />
     </Feature>
@@ -274,7 +297,21 @@
       combined with REINSTALL (REMOVE=FrameTiming REINSTALL=Core PERFY_RECONFIGURE=1) is refused too (engine truth table,
       2026-10-16). First installs, major upgrades, repairs and real uninstalls are not affected.
     -->
-    <CustomAction Id="PerfyRefuseUnreconfiguredChange" Error="Perfy's features change only in an administrator's feature change with PERFY_RECONFIGURE=1 and without REINSTALL; the hardware broker also needs the SDK folder." />
+    <!--
+      211c (MSI-T25, Sandbox run of 0.1.981): Windows Installer runs the maintenance of a per-machine product elevated
+      for a standard user, with no prompt; with the secure PERFY_RECONFIGURE a standard account added the LocalSystem
+      broker and removed Frame timing. The package itself refuses, in a maintenance run whose user is not an
+      administrator (AdminUser unset: measured unset for a standard account in the server, set for an elevated
+      administrator, and in the client of an administrator's non-elevated window), any feature change or removal,
+      PERFY_RECONFIGURE and PERFY_PURGE (the engine does not refuse a standard user's removal: MSI-T25 of 0.1.982
+      ran it elevated and this action ended it). A repair,
+      which runs no Perfy custom action, stays allowed. The removal of the old product in a major upgrade is not
+      concerned (UPGRADINGPRODUCTCODE).
+    -->
+    <!-- 214c (the review of 214b, H1): see PerfyRefuseStandardUserUpgradeChange in the execute sequence. -->
+    <CustomAction Id="PerfyRefuseStandardUserUpgradeChange" Error="Changing Perfy's components or deleting its recorded data needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval." />
+    <CustomAction Id="PerfyRefuseStandardUserChange" Error="Changing Perfy's components or deleting its recorded data needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval." />
+    <CustomAction Id="PerfyRefuseUnreconfiguredChange" Error="Perfy's components change only through Modify for Perfy in Settings &gt; Apps (or with PERFY_RECONFIGURE=1 on an administrator's command line), and never together with a repair." />
 
     <?ifdef PerfyTestVariant ?>
     <!--
@@ -291,8 +328,26 @@
     <SetProperty Id="PerfyConfigure" Action="SetPerfyConfigure" Sequence="execute" Before="PerfyConfigureRollback"
                  Value="v=1;root=[CommonAppDataFolder]Perfy;install=[INSTALLFOLDER];reader=[READER_SID]"
                  Condition="NOT Installed" />
-    <!-- RMSDK_DIR and PAWNIO_DIR reach only PerfyBrokerOn, which accepts nothing but the pinned SDK folder (SG3b-10)
-         and the pinned PawnIO folder (M9.12). -->
+    <!--
+      Item 211 (D-02): a double-clicked first install gives no READER_SID; the reader is then the signed-in user who
+      started setup (PERFY_UI_READER, set in the client), copied here only when no command line gave READER_SID and
+      only when it is the account the installation runs for (the server's UserSID, 211b L1): a PERFY_UI_READER naming
+      another account (a command line) is ignored and PerfyConfigure then refuses the install for want of a reader.
+      PerfyConfigure checks it as any reader (shape, a user account, a profile on this machine).
+    -->
+    <SetProperty Id="READER_SID" Action="SetPerfyReaderFromUi" Sequence="execute" Before="SetPerfyConfigure" Value="[PERFY_UI_READER]"
+                 Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT READER_SID AND PERFY_UI_READER AND PERFY_UI_READER=UserSID" />
+    <!--
+      Item 211 (D-03, DEC-194): the folders the hardware sensors service reads, when no command line gave them: the
+      SDK folder on an AMD CPU (the SDK reads AMD CPUs only; installed later, it is read without another setup run),
+      the PawnIO folder when PawnIO is installed. Literal pinned folders; PerfyBrokerOn validates them as any value.
+      RMSDK_DIR and PAWNIO_DIR reach only PerfyBrokerOn, which accepts nothing but the pinned SDK folder (SG3b-10)
+      and the pinned PawnIO folder (M9.12).
+    -->
+    <SetProperty Id="RMSDK_DIR" Action="SetPerfyRmsdkDefault" Sequence="execute" Before="SetPerfyBrokerOn" Value="C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin"
+                 Condition="NOT REINSTALL AND NOT RMSDK_DIR AND PERFY_CPU_VENDOR=&quot;AuthenticAMD&quot;" />
+    <SetProperty Id="PAWNIO_DIR" Action="SetPerfyPawnioDefault" Sequence="execute" Before="SetPerfyBrokerOn" Value="C:\Program Files\PawnIO"
+                 Condition="NOT REINSTALL AND NOT PAWNIO_DIR AND PERFY_PAWNIO" />
     <SetProperty Id="PerfyBrokerOn" Action="SetPerfyBrokerOn" Sequence="execute" Before="PerfyBrokerOnRollback"
                  Value="v=1;rmsdk=[RMSDK_DIR];pawnio=[PAWNIO_DIR]"
                  Condition="(&amp;Broker=3) AND NOT (!Broker=3) AND (NOT Installed OR (PERFY_RECONFIGURE=&quot;1&quot; AND NOT REINSTALL AND NOT REMOVE~=&quot;ALL&quot;))" />
@@ -307,60 +362,162 @@
                  Condition="NOT Installed OR (PERFY_RECONFIGURE=&quot;1&quot; AND NOT REINSTALL AND NOT REMOVE~=&quot;ALL&quot;)" />
 
     <!--
-      Setup dialogs (DEC-79, DEC-114; architecture.md 7.1 "User interface"): authored in the core schema (no WixUI),
-      shown only in a full-UI run (a double-clicked package); /qn, /qb and /qr runs, which every staged step uses
-      (/qn), show none of them and run no control event. No custom action belongs to the UI: the download page
-      opens through the Windows Installer 5.0 Hyperlink control, whose fixed https address is literal text, in the
-      installer's user-interface process (the user's own, never the elevated execute sequence). The link is
-      hidden when that process runs elevated. No control sets a property or a feature state: the only control
-      events are EndDialog.
+      Setup dialogs (architecture.md 7.1 "User interface"; DEC-79, DEC-114, DEC-194): authored in the core schema (no
+      WixUI), shown only in a full-UI run (a double-clicked package, Modify in Settings > Apps); /qn, /qb and /qr runs,
+      which every staged step uses (/qn), show none of them and run no control event. No code runs in the
+      user-interface sequence: its only custom actions are seven property setters (type 51; PerfyUiSetters below).
+      The download page opens through the Windows Installer 5.0 Hyperlink control, whose fixed https address is
+      literal text, in the installer's user-interface process (the user's own, never the elevated execute sequence);
+      the link is hidden when that process runs elevated. The vendor-specific texts show only on that vendor's CPU
+      (PERFY_CPU_VENDOR), and no vendor or optional-component condition decides whether Install is enabled. The
+      controls set only the five check-box properties, PERFY_RECONFIGURE and PERFY_UI_ACTION, and the feature states
+      of FrameTiming and Broker (Change), Reinstall (Repair) and Remove ALL (Remove); the lint (rule ui) holds the
+      exact list.
     -->
     <UI Id="PerfyUI">
       <TextStyle Id="PerfyFont" FaceName="Segoe UI" Size="9" />
       <TextStyle Id="PerfyTitleFont" FaceName="Segoe UI" Size="12" Bold="yes" />
       <Property Id="DefaultUIFont" Value="PerfyFont" />
       <Property Id="ErrorDialog" Value="PerfyErrorDlg" />
+      <!-- Item 237: under Administrator protection the elevated installer runs as another account, whose Restart
+           Manager refuses the user's programs while the user's own closes them; the engine then shows 1611 although
+           nothing is left open. The message says, in plain words, what OK and Cancel do (lint rule error_messages,
+           exact text). -->
+      <Error Id="1611" Message="Some programs could not be closed. Click OK to continue: Windows may replace some of Perfy's files only at the next restart. Click Cancel to stop setup and keep the installed version." />
 
-      <!-- First install or major upgrade: the SDK state, the Broker feature's explanation and the download link. -->
-      <Dialog Id="PerfySdkDlg" Width="370" Height="270" Title="Perfy setup">
-        <Control Id="Title" Type="Text" X="15" Y="10" Width="340" Height="18" NoPrefix="yes" Text="{\PerfyTitleFont}AMD CPU sensors (optional)" />
+      <!-- First install or major upgrade: what Perfy adds, its optional components, the reader account. -->
+      <Dialog Id="PerfySetupDlg" Width="370" Height="270" Title="Perfy setup">
+        <Control Id="TitleInstall" Type="Text" X="15" Y="10" Width="340" Height="18" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="NOT WIX_UPGRADE_DETECTED" HideCondition="WIX_UPGRADE_DETECTED"
+                 Text="{\PerfyTitleFont}Install Perfy" />
+        <Control Id="TitleUpgrade" Type="Text" X="15" Y="10" Width="340" Height="18" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="WIX_UPGRADE_DETECTED" HideCondition="NOT WIX_UPGRADE_DETECTED"
+                 Text="{\PerfyTitleFont}Upgrade Perfy" />
         <Control Id="TopLine" Type="Line" X="0" Y="34" Width="370" Height="0" />
-        <Control Id="Intro" Type="Text" X="15" Y="44" Width="340" Height="40" NoPrefix="yes"
-                 Text="Perfy reads the AMD CPU temperature, the PPT, TDC and EDC power limits and the per-core voltages through AMD's Ryzen Master Monitoring SDK. AMD does not allow Perfy to include it: you install it from AMD. The other sensors do not need it." />
-        <Control Id="SdkFound" Type="Text" X="15" Y="90" Width="340" Height="24" NoPrefix="yes" Hidden="yes"
-                 ShowCondition="PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE" HideCondition="NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE)"
-                 Text="Ryzen Master Monitoring SDK: found in the one folder Perfy accepts:" />
-        <Control Id="SdkMissing" Type="Text" X="15" Y="90" Width="340" Height="24" NoPrefix="yes" Hidden="yes"
-                 ShowCondition="NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE)" HideCondition="PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE"
-                 Text="Ryzen Master Monitoring SDK: not found in the one folder Perfy accepts, so the AMD CPU sensors will be unavailable:" />
-        <!-- On a line of its own: a path that wraps inside a sentence is shortened with an ellipsis. -->
-        <Control Id="SdkFolder" Type="Text" X="15" Y="114" Width="340" Height="12" NoPrefix="yes"
-                 Text="C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin" />
-        <Control Id="Broker" Type="Text" X="15" Y="134" Width="340" Height="36" NoPrefix="yes"
-                 Text="These sensors are read by the optional hardware broker (Broker feature). A double-clicked setup never adds it (an upgrade keeps it when installed). Once the SDK is installed, an administrator adds it with the staged step of docs\install.md, section 4, which also checks the SDK." />
-        <Control Id="DownloadAddress" Type="Text" X="15" Y="188" Width="340" Height="12" NoPrefix="yes" Hidden="yes"
-                 ShowCondition="NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE)" HideCondition="PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE"
+        <Control Id="Intro" Type="Text" X="15" Y="42" Width="340" Height="36" NoPrefix="yes"
+                 Text="Perfy records this PC's sensors and performance in the background and shows them in its window. It adds a background service and a helper that starts when you sign in. It changes no hardware settings." />
+        <Control Id="FrameTiming" Type="CheckBox" X="15" Y="82" Width="340" Height="14" Property="PERFY_UI_FRAMETIMING" CheckBoxValue="1"
+                 Text="&amp;Frame timing: frames per second in games, with PresentMon (included)" />
+        <Control Id="Sensors" Type="CheckBox" X="15" Y="98" Width="340" Height="14" Property="PERFY_UI_SENSORS" CheckBoxValue="1" Hidden="yes"
+                 ShowCondition="PERFY_SENSORS_FOUND OR (&amp;Broker=3)" HideCondition="NOT (PERFY_SENSORS_FOUND OR (&amp;Broker=3))"
+                 Text="&amp;Hardware sensors service: runs as SYSTEM and only reads sensors" />
+        <Control Id="SensorsAmd" Type="Text" X="30" Y="113" Width="325" Height="12" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="PERFY_CPU_VENDOR=&quot;AuthenticAMD&quot; AND PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE" HideCondition="NOT (PERFY_CPU_VENDOR=&quot;AuthenticAMD&quot; AND PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE)"
+                 Text="Found: AMD's Ryzen Master Monitoring SDK (CPU temperature, power limits)." />
+        <Control Id="SensorsPawnio" Type="Text" X="30" Y="125" Width="325" Height="12" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="PERFY_PAWNIO" HideCondition="NOT PERFY_PAWNIO"
+                 Text="Found: PawnIO (sensors of supported motherboards)." />
+        <!-- AMD CPU only, SDK missing: what the SDK adds and where it comes from. -->
+        <Control Id="AmdMissing" Type="Text" X="15" Y="142" Width="340" Height="36" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="PERFY_CPU_VENDOR=&quot;AuthenticAMD&quot; AND NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE)" HideCondition="NOT PERFY_CPU_VENDOR=&quot;AuthenticAMD&quot; OR (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE)"
+                 Text="Optional: for the CPU temperature, power limits and per-core voltages, install AMD's Ryzen Master Monitoring SDK (AMD does not let Perfy include it), then turn on the hardware sensors service with Modify for Perfy in Settings &gt; Apps." />
+        <!-- On a line of its own: an address that wraps inside a sentence is shortened with an ellipsis. In place of
+             the Download link, which an elevated window hides (216: the page has no room for both). -->
+        <Control Id="DownloadAddress" Type="Text" X="15" Y="181" Width="340" Height="12" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="PERFY_CPU_VENDOR=&quot;AuthenticAMD&quot; AND NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) AND MsiRunningElevated" HideCondition="NOT PERFY_CPU_VENDOR=&quot;AuthenticAMD&quot; OR (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) OR NOT MsiRunningElevated"
                  Text="https://www.amd.com/en/developer/ryzen-master-monitoring-sdk.html" />
-        <!-- One of two texts (or none, with READER_SID): a first install or an upgrade. DEC-115: a double-clicked
-             upgrade runs from any folder (the repair-source analysis of architecture.md 7.5, TM-84). -->
-        <Control Id="NoReader" Type="Text" X="15" Y="206" Width="340" Height="24" NoPrefix="yes" Hidden="yes"
-                 ShowCondition="NOT READER_SID AND NOT WIX_UPGRADE_DETECTED" HideCondition="READER_SID OR WIX_UPGRADE_DETECTED"
-                 Text="This dialog only shows the SDK state: Perfy is first installed with the staged step of docs\install.md, which passes the reader account (READER_SID). Click Cancel." />
-        <Control Id="UpgradeHere" Type="Text" X="15" Y="206" Width="340" Height="24" NoPrefix="yes" Hidden="yes"
-                 ShowCondition="NOT READER_SID AND WIX_UPGRADE_DETECTED" HideCondition="READER_SID OR NOT WIX_UPGRADE_DETECTED"
-                 Text="Install upgrades the installed Perfy and keeps its features, reader account, settings and data. Windows asks for administrator approval." />
+        <!-- The reader account (DEC-194, DQ-4): the signed-in user who started setup, taken from the client's UserSID
+             (PERFY_UI_READER, set by SetPerfyUiReader), named here. One of four texts on a first install. -->
+        <!-- 211b L1: [LogonUser] only in a non-elevated client, so an elevated window never names its own account
+             (under Administrator protection a separate system-managed one) as the reader. -->
+        <Control Id="ReaderUser" Type="Text" X="15" Y="196" Width="340" Height="36" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="NOT WIX_UPGRADE_DETECTED AND PERFY_UI_READER AND NOT MsiRunningElevated" HideCondition="WIX_UPGRADE_DETECTED OR NOT PERFY_UI_READER OR MsiRunningElevated"
+                 Text="Perfy's recorded data will be readable by this Windows account: [LogonUser], and by administrators. Install asks Windows for administrator approval." />
+        <Control Id="ReaderElevated" Type="Text" X="15" Y="196" Width="340" Height="36" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="NOT WIX_UPGRADE_DETECTED AND PERFY_UI_READER AND MsiRunningElevated" HideCondition="WIX_UPGRADE_DETECTED OR NOT PERFY_UI_READER OR NOT MsiRunningElevated"
+                 Text="Perfy's recorded data will be readable by the account that opened this setup window, and by administrators. If you opened it with Run as administrator, close it and double-click the package instead." />
+        <Control Id="ReaderGiven" Type="Text" X="15" Y="196" Width="340" Height="36" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="NOT WIX_UPGRADE_DETECTED AND NOT PERFY_UI_READER AND READER_SID AND MsiRunningElevated" HideCondition="WIX_UPGRADE_DETECTED OR PERFY_UI_READER OR NOT READER_SID OR NOT MsiRunningElevated"
+                 Text="Perfy's recorded data will be readable by the account given on the command line, and by administrators." />
+        <Control Id="ReaderUnknown" Type="Text" X="15" Y="196" Width="340" Height="36" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="NOT WIX_UPGRADE_DETECTED AND NOT PERFY_UI_READER AND NOT READER_SID AND MsiRunningElevated" HideCondition="WIX_UPGRADE_DETECTED OR PERFY_UI_READER OR READER_SID OR NOT MsiRunningElevated"
+                 Text="Setup cannot tell which account will use Perfy: it runs in an administrator window, which under Administrator protection belongs to a separate system account. Close it and double-click the package in File Explorer." />
+        <Control Id="ReaderUnsupported" Type="Text" X="15" Y="196" Width="340" Height="36" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="NOT WIX_UPGRADE_DETECTED AND NOT PERFY_UI_READER AND NOT MsiRunningElevated" HideCondition="WIX_UPGRADE_DETECTED OR PERFY_UI_READER OR MsiRunningElevated"
+                 Text="This type of Windows account cannot be Perfy's reader. Sign in with a local, domain, Microsoft or work account and start setup again." />
+        <!-- DEC-115: a double-clicked upgrade runs from any folder (the repair-source analysis of architecture.md 7.5,
+             TM-84). -->
+        <Control Id="UpgradeText" Type="Text" X="15" Y="196" Width="340" Height="36" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="WIX_UPGRADE_DETECTED" HideCondition="NOT WIX_UPGRADE_DETECTED"
+                 Text="Upgrade keeps Perfy's reader account, settings and data, and the components checked above. Windows asks for administrator approval." />
         <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
-        <Control Id="Install" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Install"
-                 DisableCondition="NOT (READER_SID OR WIX_UPGRADE_DETECTED)" EnableCondition="READER_SID OR WIX_UPGRADE_DETECTED">
-          <Publish Event="EndDialog" Value="Return" />
+        <!-- Install (DEC-194): enabled for the signed-in user's account, for a reader given by an elevated command line,
+             or for an upgrade; never by a vendor or optional-component condition. It publishes the choices of the two
+             check boxes as feature states (the hardware sensors box only while it is shown), then ends the dialog.
+             Item 229: labelled Upgrade on an upgrade (PERFY_UI_BUTTON, SetPerfyUiButton). -->
+        <Control Id="Install" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="[PERFY_UI_BUTTON]"
+                 DisableCondition="NOT (PERFY_UI_READER OR (READER_SID AND MsiRunningElevated) OR WIX_UPGRADE_DETECTED)" EnableCondition="PERFY_UI_READER OR (READER_SID AND MsiRunningElevated) OR WIX_UPGRADE_DETECTED">
+          <Publish Event="AddLocal" Value="FrameTiming" Condition="PERFY_UI_FRAMETIMING" Order="1" />
+          <Publish Event="Remove" Value="FrameTiming" Condition="NOT PERFY_UI_FRAMETIMING" Order="2" />
+          <Publish Event="AddLocal" Value="Broker" Condition="PERFY_UI_SENSORS AND (PERFY_SENSORS_FOUND OR (&amp;Broker=3))" Order="3" />
+          <Publish Event="Remove" Value="Broker" Condition="NOT PERFY_UI_SENSORS" Order="4" />
+          <Publish Event="EndDialog" Value="Return" Order="5" />
         </Control>
         <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
           <Publish Event="EndDialog" Value="Exit" />
         </Control>
         <!-- After the buttons in the tab order, so that Install has the focus first. -->
-        <Control Id="Download" Type="Hyperlink" X="15" Y="174" Width="340" Height="12" Hidden="yes"
-                 ShowCondition="NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) AND NOT MsiRunningElevated" HideCondition="(PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) OR MsiRunningElevated"
+        <Control Id="Download" Type="Hyperlink" X="15" Y="181" Width="340" Height="12" Hidden="yes"
+                 ShowCondition="PERFY_CPU_VENDOR=&quot;AuthenticAMD&quot; AND NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) AND NOT MsiRunningElevated" HideCondition="NOT PERFY_CPU_VENDOR=&quot;AuthenticAMD&quot; OR (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) OR MsiRunningElevated"
                  Text="&lt;a href=&quot;https://www.amd.com/en/developer/ryzen-master-monitoring-sdk.html&quot;&gt;Download page: open AMD's Ryzen Master Monitoring SDK page in your browser&lt;/a&gt;" />
+      </Dialog>
+
+      <!--
+        Maintenance (Modify in Settings > Apps, or the installed package opened again; DEC-194): Change the optional
+        components, Repair (files, registry values, shortcut and services only: no Perfy custom action runs on repair,
+        DQ-3, architecture.md 7.5) or Remove (with an optional deletion of the recorded data). Change sets
+        PERFY_RECONFIGURE, Remove passes PERFY_PURGE from its check box: both are Secure (SecureCustomProperties) so
+        that this non-elevated client can pass them; MSI-T9 must show that a standard user's run with them is refused
+        or asks for administrator approval (DQ-2; the residual of DEC-194).
+      -->
+      <Dialog Id="PerfyMaintenanceDlg" Width="370" Height="270" Title="Perfy setup">
+        <Control Id="Title" Type="Text" X="15" Y="10" Width="340" Height="18" NoPrefix="yes" Text="{\PerfyTitleFont}Change, repair or remove Perfy" />
+        <Control Id="TopLine" Type="Line" X="0" Y="34" Width="370" Height="0" />
+        <Control Id="Intro" Type="Text" X="15" Y="40" Width="340" Height="24" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="AdminUser" HideCondition="NOT AdminUser"
+                 Text="Perfy is installed. Each choice asks Windows for administrator approval." />
+        <!-- 211c: a user who is not an administrator can repair here; the rest is refused by the package
+             (PerfyRefuseStandardUserChange), so it is disabled, with the way that works. -->
+        <Control Id="IntroUser" Type="Text" X="15" Y="40" Width="340" Height="24" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="NOT AdminUser" HideCondition="AdminUser"
+                 Text="Changing components and deleting the recorded data need administrator approval: open Perfy, go to Settings and click Change components there." />
+        <Control Id="FrameTiming" Type="CheckBox" X="15" Y="68" Width="340" Height="14" Property="PERFY_UI_CHANGE_FRAMETIMING" CheckBoxValue="1"
+                 DisableCondition="NOT AdminUser" EnableCondition="AdminUser"
+                 Text="&amp;Frame timing: frames per second in games, with PresentMon (included)" />
+        <Control Id="Sensors" Type="CheckBox" X="15" Y="84" Width="340" Height="14" Property="PERFY_UI_CHANGE_SENSORS" CheckBoxValue="1" Hidden="yes"
+                 DisableCondition="NOT AdminUser" EnableCondition="AdminUser"
+                 ShowCondition="PERFY_SENSORS_FOUND OR (!Broker=3)" HideCondition="NOT (PERFY_SENSORS_FOUND OR (!Broker=3))"
+                 Text="&amp;Hardware sensors service: runs as SYSTEM and only reads sensors" />
+        <Control Id="Change" Type="PushButton" X="15" Y="102" Width="110" Height="17" Text="&amp;Change components"
+                 DisableCondition="NOT AdminUser" EnableCondition="AdminUser">
+          <Publish Event="AddLocal" Value="FrameTiming" Condition="PERFY_UI_CHANGE_FRAMETIMING AND NOT (!FrameTiming=3)" Order="1" />
+          <Publish Event="Remove" Value="FrameTiming" Condition="NOT PERFY_UI_CHANGE_FRAMETIMING AND (!FrameTiming=3)" Order="2" />
+          <Publish Event="AddLocal" Value="Broker" Condition="PERFY_UI_CHANGE_SENSORS AND PERFY_SENSORS_FOUND AND NOT (!Broker=3)" Order="3" />
+          <Publish Event="Remove" Value="Broker" Condition="NOT PERFY_UI_CHANGE_SENSORS AND (!Broker=3)" Order="4" />
+          <Publish Property="PERFY_RECONFIGURE" Value="1" Order="5" />
+          <Publish Property="PERFY_UI_ACTION" Value="change" Order="6" />
+          <Publish Event="EndDialog" Value="Return" Order="7" />
+        </Control>
+        <Control Id="RepairText" Type="Text" X="15" Y="128" Width="340" Height="24" NoPrefix="yes"
+                 Text="Repair restores Perfy's files and services. It keeps the components, the reader account, the settings and the data." />
+        <Control Id="Repair" Type="PushButton" X="15" Y="154" Width="110" Height="17" Text="&amp;Repair">
+          <Publish Event="ReinstallMode" Value="amus" Order="1" />
+          <Publish Event="Reinstall" Value="ALL" Order="2" />
+          <Publish Property="PERFY_UI_ACTION" Value="repair" Order="3" />
+          <Publish Event="EndDialog" Value="Return" Order="4" />
+        </Control>
+        <Control Id="Purge" Type="CheckBox" X="15" Y="182" Width="340" Height="14" Property="PERFY_PURGE" CheckBoxValue="1"
+                 DisableCondition="NOT AdminUser" EnableCondition="AdminUser"
+                 Text="Also &amp;delete Perfy's recorded data and settings (C:\ProgramData\Perfy)" />
+        <Control Id="Remove" Type="PushButton" X="15" Y="200" Width="110" Height="17" Text="Re&amp;move Perfy">
+          <Publish Event="Remove" Value="ALL" Order="1" />
+          <Publish Property="PERFY_UI_ACTION" Value="remove" Order="2" />
+          <Publish Event="EndDialog" Value="Return" Order="3" />
+        </Control>
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
       </Dialog>
 
       <Dialog Id="PerfyProgressDlg" Width="370" Height="270" Title="Perfy setup" Modeless="yes">
@@ -379,10 +536,31 @@
         </Control>
       </Dialog>
 
+      <!-- D-14: one text for what was done (first install, upgrade, change, repair, removal with or without the data). -->
       <Dialog Id="PerfyExitDlg" Width="370" Height="270" Title="Perfy setup">
         <Control Id="Title" Type="Text" X="15" Y="10" Width="340" Height="18" NoPrefix="yes" Text="{\PerfyTitleFont}Perfy setup completed" />
         <Control Id="TopLine" Type="Line" X="0" Y="34" Width="370" Height="0" />
-        <Control Id="Done" Type="Text" X="15" Y="50" Width="340" Height="40" NoPrefix="yes" Text="Windows Installer finished the changes to Perfy." />
+        <Control Id="DoneInstalled" Type="Text" X="15" Y="50" Width="340" Height="40" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" HideCondition="Installed OR WIX_UPGRADE_DETECTED"
+                 Text="Perfy is installed. Open Perfy from the Start menu; its agent starts at your next sign-in, or with Start Perfy agent in the window." />
+        <Control Id="DoneUpgraded" Type="Text" X="15" Y="50" Width="340" Height="40" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="NOT Installed AND WIX_UPGRADE_DETECTED" HideCondition="Installed OR NOT WIX_UPGRADE_DETECTED"
+                 Text="Perfy was upgraded. Its components, reader account, settings and data were kept." />
+        <Control Id="DoneChanged" Type="Text" X="15" Y="50" Width="340" Height="40" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="Installed AND PERFY_UI_ACTION=&quot;change&quot;" HideCondition="NOT Installed OR NOT PERFY_UI_ACTION=&quot;change&quot;"
+                 Text="Perfy's components were changed." />
+        <Control Id="DoneRepaired" Type="Text" X="15" Y="50" Width="340" Height="40" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="Installed AND PERFY_UI_ACTION=&quot;repair&quot;" HideCondition="NOT Installed OR NOT PERFY_UI_ACTION=&quot;repair&quot;"
+                 Text="Perfy's files and services were restored." />
+        <Control Id="DoneRemoved" Type="Text" X="15" Y="50" Width="340" Height="40" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="Installed AND (PERFY_UI_ACTION=&quot;remove&quot; OR REMOVE~=&quot;ALL&quot;) AND NOT PERFY_PURGE" HideCondition="NOT Installed OR NOT (PERFY_UI_ACTION=&quot;remove&quot; OR REMOVE~=&quot;ALL&quot;) OR PERFY_PURGE"
+                 Text="Perfy was removed. Its recorded data and settings stay in C:\ProgramData\Perfy; an administrator can delete that folder." />
+        <Control Id="DoneRemovedAll" Type="Text" X="15" Y="50" Width="340" Height="40" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="Installed AND (PERFY_UI_ACTION=&quot;remove&quot; OR REMOVE~=&quot;ALL&quot;) AND PERFY_PURGE" HideCondition="NOT Installed OR NOT (PERFY_UI_ACTION=&quot;remove&quot; OR REMOVE~=&quot;ALL&quot;) OR NOT PERFY_PURGE"
+                 Text="Perfy was removed, with its recorded data and settings." />
+        <Control Id="DoneOther" Type="Text" X="15" Y="50" Width="340" Height="40" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="Installed AND NOT PERFY_UI_ACTION AND NOT REMOVE~=&quot;ALL&quot;" HideCondition="NOT Installed OR PERFY_UI_ACTION OR REMOVE~=&quot;ALL&quot;"
+                 Text="Windows Installer finished the changes to Perfy." />
         <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
         <Control Id="Finish" Type="PushButton" X="304" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="&amp;Finish">
           <Publish Event="EndDialog" Value="Return" />
@@ -399,38 +577,42 @@
         </Control>
       </Dialog>
 
+      <!-- D-07: after a launch-condition refusal or a declined prompt nothing had started; the page claims no rollback
+           and names no developer tool. -->
       <Dialog Id="PerfyFatalErrorDlg" Width="370" Height="270" Title="Perfy setup">
-        <Control Id="Title" Type="Text" X="15" Y="10" Width="340" Height="18" NoPrefix="yes" Text="{\PerfyTitleFont}Perfy setup ended with an error" />
+        <Control Id="Title" Type="Text" X="15" Y="10" Width="340" Height="18" NoPrefix="yes" Text="{\PerfyTitleFont}Perfy setup stopped" />
         <Control Id="TopLine" Type="Line" X="0" Y="34" Width="370" Height="0" />
-        <Control Id="Failed" Type="Text" X="15" Y="50" Width="340" Height="40" NoPrefix="yes" Text="Windows Installer rolled the changes back. A verbose log (msiexec /l*vx) names the cause; docs\install.md, section 7, lists the usual ones." />
+        <Control Id="Failed" Type="Text" X="15" Y="50" Width="340" Height="40" NoPrefix="yes" Text="The message shown before this page gives the reason. If setup had started changing this computer, Windows Installer undid those changes." />
         <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
         <Control Id="Finish" Type="PushButton" X="304" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="&amp;Finish">
           <Publish Event="EndDialog" Value="Exit" />
         </Control>
       </Dialog>
 
-      <!-- The engine's message box (property ErrorDialog): it shows the needed buttons and fills ErrorText. -->
+      <!-- The engine's message box (property ErrorDialog): it creates only the buttons a message needs and fills
+           ErrorText. The buttons stay out of the tab order (TabSkip): a Control_Next link to a button that was not
+           created fails the dialog with error 2814 (BC-2919). Control_Default and Control_Cancel are ignored here. -->
       <Dialog Id="PerfyErrorDlg" Width="270" Height="105" Title="Perfy setup" ErrorDialog="yes">
         <Control Id="ErrorText" Type="Text" X="15" Y="15" Width="240" Height="60" NoPrefix="yes" TabSkip="no" Text="Information text" />
-        <Control Id="A" Type="PushButton" X="100" Y="80" Width="56" Height="17" Cancel="yes" Text="Abort">
+        <Control Id="A" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Abort">
           <Publish Event="EndDialog" Value="ErrorAbort" />
         </Control>
-        <Control Id="C" Type="PushButton" X="100" Y="80" Width="56" Height="17" Cancel="yes" Text="Cancel">
+        <Control Id="C" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Cancel">
           <Publish Event="EndDialog" Value="ErrorCancel" />
         </Control>
-        <Control Id="I" Type="PushButton" X="100" Y="80" Width="56" Height="17" Cancel="yes" Text="Ignore">
+        <Control Id="I" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Ignore">
           <Publish Event="EndDialog" Value="ErrorIgnore" />
         </Control>
-        <Control Id="N" Type="PushButton" X="100" Y="80" Width="56" Height="17" Cancel="yes" Text="No">
+        <Control Id="N" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="No">
           <Publish Event="EndDialog" Value="ErrorNo" />
         </Control>
-        <Control Id="O" Type="PushButton" X="100" Y="80" Width="56" Height="17" Cancel="yes" Text="OK">
+        <Control Id="O" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="OK">
           <Publish Event="EndDialog" Value="ErrorOk" />
         </Control>
-        <Control Id="R" Type="PushButton" X="100" Y="80" Width="56" Height="17" Cancel="yes" Text="Retry">
+        <Control Id="R" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Retry">
           <Publish Event="EndDialog" Value="ErrorRetry" />
         </Control>
-        <Control Id="Y" Type="PushButton" X="100" Y="80" Width="56" Height="17" Cancel="yes" Text="Yes">
+        <Control Id="Y" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Yes">
           <Publish Event="EndDialog" Value="ErrorYes" />
         </Control>
       </Dialog>
@@ -439,8 +621,8 @@
       <Dialog Id="FilesInUse" Width="370" Height="270" Title="Perfy setup" KeepModeless="yes">
         <Control Id="Title" Type="Text" X="15" Y="10" Width="340" Height="18" NoPrefix="yes" Text="{\PerfyTitleFont}Files in use" />
         <Control Id="TopLine" Type="Line" X="0" Y="34" Width="370" Height="0" />
-        <Control Id="Text" Type="Text" X="15" Y="44" Width="340" Height="28" NoPrefix="yes" Text="These applications use files that setup must change. Close them (Perfy's window and agent among them), then click Retry." />
-        <Control Id="List" Type="ListBox" X="15" Y="78" Width="340" Height="140" Property="FileInUseProcess" Sunken="yes" TabSkip="yes" />
+        <Control Id="Text" Type="Text" X="15" Y="44" Width="340" Height="36" NoPrefix="yes" Text="These programs use files that setup must replace. Close them, then click Retry. The Perfy agent has no window: end perfy-agent.exe in Task Manager (Details tab). Ignore continues and needs a restart." />
+        <Control Id="List" Type="ListBox" X="15" Y="84" Width="340" Height="140" Property="FileInUseProcess" Sunken="yes" TabSkip="yes" />
         <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
         <Control Id="Retry" Type="PushButton" X="168" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Retry">
           <Publish Event="EndDialog" Value="Retry" />
@@ -453,8 +635,51 @@
         </Control>
       </Dialog>
 
+      <!--
+        Restart Manager in full UI (AGENT-UPGRADE, item 207, R13-F01). Windows Installer shows this dialog instead
+        of FilesInUse when the package has it, the run has the full user interface (a double-clicked package) and
+        Restart Manager is not disabled; InstallValidate fills FileInUseProcess with the applications that hold
+        files to be replaced, the agent (hidden windows only) among them. Close and continue publishes
+        RMShutdownAndRestart: Windows Installer closes them through Restart Manager (WM_QUERYENDSESSION and
+        WM_ENDSESSION with ENDSESSION_CLOSEAPP, which the agent and the window obey) before it replaces the files,
+        and restarts those registered for a restart (the agent supervisor) at the end. Without this dialog the
+        engine used FilesInUse, which closes nothing itself and may omit a process without a titled visible
+        window, and the agent kept running the old version (seen 2026-11-10). /qn runs (the staged steps) always close applications through Restart
+        Manager. The dialog binds only the engine's list.
+        211b: Restart Manager closes gracefully only the applications of the account it runs for: an agent of another
+        account (another user signed in to the same session) is RmUnknownApp, which only a forced shutdown ends, and
+        with MSIRMSHUTDOWN at its default the engine showed this dialog again after every Close and continue (twenty
+        times in the Sandbox run of 0.1.980). MSIRMSHUTDOWN is 1 (below): Restart Manager first asks the programs to
+        close, then ends those that do not respond. Only Perfy's own programs hold Perfy's files (the window and the
+        agent, which tolerate being ended: the window's next start or the next sign-in starts the agent again). Close
+        and continue also sets PERFY_RM_TRIED: if the engine shows the dialog again (a close that still failed), it
+        says so, offers Exit only and never loops.
+      -->
+      <Dialog Id="MsiRMFilesInUse" Width="370" Height="270" Title="Perfy setup" KeepModeless="yes">
+        <Control Id="Title" Type="Text" X="15" Y="10" Width="340" Height="18" NoPrefix="yes" Text="{\PerfyTitleFont}Close Perfy's programs" />
+        <Control Id="TopLine" Type="Line" X="0" Y="34" Width="370" Height="0" />
+        <Control Id="Text" Type="Text" X="15" Y="44" Width="340" Height="52" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="NOT PERFY_RM_TRIED" HideCondition="PERFY_RM_TRIED"
+                 Text="Setup replaces files that these programs use, such as Perfy's window and its agent. Close and continue closes them now and continues; the agent starts again after setup or when you open Perfy. Exit leaves Perfy unchanged." />
+        <Control Id="Failed" Type="Text" X="15" Y="44" Width="340" Height="52" NoPrefix="yes" Hidden="yes"
+                 ShowCondition="PERFY_RM_TRIED" HideCondition="NOT PERFY_RM_TRIED"
+                 Text="Setup could not close these programs. Click Exit, which leaves Perfy unchanged, end perfy-agent.exe and perfy.exe in Task Manager (Details tab), then start setup again." />
+        <Control Id="List" Type="ListBox" X="15" Y="102" Width="340" Height="124" Property="FileInUseProcess" Sunken="yes" TabSkip="yes" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Close" Type="PushButton" X="192" Y="243" Width="100" Height="17" Default="yes" Text="&amp;Close and continue" Hidden="yes"
+                 ShowCondition="NOT PERFY_RM_TRIED" HideCondition="PERFY_RM_TRIED">
+          <Publish Property="PERFY_RM_TRIED" Value="1" Order="1" />
+          <Publish Event="RMShutdownAndRestart" Value="0" Order="2" />
+          <Publish Event="EndDialog" Value="Return" Order="3" />
+        </Control>
+        <Control Id="Exit" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="E&amp;xit">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
       <InstallUISequence>
-        <Show Dialog="PerfySdkDlg" Before="PerfyProgressDlg" Condition="NOT Installed" />
+        <Show Dialog="PerfySetupDlg" Before="PerfyMaintenanceDlg" Condition="NOT Installed" />
+        <Show Dialog="PerfyMaintenanceDlg" Before="PerfyProgressDlg" Condition="Installed AND NOT REMOVE AND NOT REINSTALL AND NOT ADDLOCAL" />
         <Show Dialog="PerfyProgressDlg" Before="ExecuteAction" />
         <Show Dialog="PerfyExitDlg" OnExit="success" />
         <Show Dialog="PerfyUserExitDlg" OnExit="cancel" />
@@ -468,8 +693,51 @@
       </AdminUISequence>
     </UI>
 
+    <!--
+      PerfyUiSetters (item 211, DEC-194): the only custom actions of the user-interface sequence, seven property setters
+      (type 51) that run in the client after the features' states are known and before the dialogs. PERFY_SENSORS_FOUND:
+      a prerequisite of the hardware sensors service is found (the SDK on an AMD CPU, or PawnIO). PERFY_UI_READER: the
+      signed-in user who starts a first install (UserSID of a local, domain, Microsoft or Entra account), unless the
+      client is elevated under Administrator protection (its account is a separate system-managed one) or an elevated
+      command line gave READER_SID. PERFY_UI_FRAMETIMING and PERFY_UI_SENSORS: the setup dialog's boxes, the
+      states being installed or migrated (the hardware sensors box also checked on a first install when a
+      prerequisite is found, DQ-1); PERFY_UI_CHANGE_FRAMETIMING and PERFY_UI_CHANGE_SENSORS: the maintenance
+      dialog's boxes, the installed states (a CheckBox row is keyed by its property, so each dialog has its own).
+      PERFY_UI_BUTTON (item 229): the setup dialog's main button, Upgrade on an upgrade. A
+      /qn run (every staged step) runs no user-interface action.
+    -->
+    <!-- Item 229: the setup dialog's main button, Upgrade on an upgrade (the default is Install). -->
+    <Property Id="PERFY_UI_BUTTON" Value="&amp;Install" />
+    <SetProperty Id="PERFY_UI_BUTTON" Action="SetPerfyUiButton" Sequence="ui" After="SetPerfyChangeSensors" Value="&amp;Upgrade"
+                 Condition="WIX_UPGRADE_DETECTED" />
+    <SetProperty Id="PERFY_SENSORS_FOUND" Action="SetPerfySensorsFound" Sequence="ui" After="MigrateFeatureStates" Value="1"
+                 Condition="(PERFY_CPU_VENDOR=&quot;AuthenticAMD&quot; AND PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) OR PERFY_PAWNIO" />
+    <SetProperty Id="PERFY_UI_READER" Action="SetPerfyUiReader" Sequence="ui" After="SetPerfySensorsFound" Value="[UserSID]"
+                 Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND (UserSID &lt;&lt; &quot;S-1-5-21-&quot; OR UserSID &lt;&lt; &quot;S-1-12-1-&quot;) AND (NOT MsiRunningElevated OR (NOT READER_SID AND NOT PERFY_ADMIN_APPROVAL=&quot;#2&quot;))" />
+    <SetProperty Id="PERFY_UI_FRAMETIMING" Action="SetPerfyUiFrameTiming" Sequence="ui" After="SetPerfyUiReader" Value="1"
+                 Condition="(&amp;FrameTiming=3) OR (!FrameTiming=3)" />
+    <SetProperty Id="PERFY_UI_SENSORS" Action="SetPerfyUiSensors" Sequence="ui" After="SetPerfyUiFrameTiming" Value="1"
+                 Condition="(&amp;Broker=3) OR (!Broker=3) OR (NOT Installed AND NOT WIX_UPGRADE_DETECTED AND PERFY_SENSORS_FOUND)" />
+    <SetProperty Id="PERFY_UI_CHANGE_FRAMETIMING" Action="SetPerfyChangeFrameTiming" Sequence="ui" After="SetPerfyUiSensors" Value="1"
+                 Condition="!FrameTiming=3" />
+    <SetProperty Id="PERFY_UI_CHANGE_SENSORS" Action="SetPerfyChangeSensors" Sequence="ui" After="SetPerfyChangeFrameTiming" Value="1"
+                 Condition="!Broker=3" />
+
     <InstallExecuteSequence>
       <Custom Action="PerfyRefuseCoreRemoval" After="CostFinalize" Condition="Installed AND NOT REMOVE~=&quot;ALL&quot; AND (&amp;Core=2)" />
+      <!-- 211c: before PerfyRefuseUnreconfiguredChange, so that a standard user's feature change is told the way that
+           works. Written short: the Condition column holds at most 255 characters (ICE03). 214: any feature whose
+           action state differs from its installed state is a change, Core included, so every removal is refused by
+           the package itself (the engine runs a standard user's removal elevated, MSI-T25 of 0.1.982). 214b (MSI-T25 of
+           0.1.993, BC-2935): a client passes UPGRADINGPRODUCTCODE, so only the old product's removal in an
+           upgrade (REMOVE=ALL with it) is left out, not any run that names it. -->
+      <Custom Action="PerfyRefuseStandardUserChange" Before="PerfyRefuseUnreconfiguredChange"
+              Condition="Installed AND NOT AdminUser AND NOT (UPGRADINGPRODUCTCODE AND REMOVE~=&quot;ALL&quot;) AND (PERFY_RECONFIGURE OR PERFY_PURGE OR (&amp;Core&gt;0 AND &amp;Core&lt;&gt;!Core) OR (&amp;FrameTiming&gt;0 AND &amp;FrameTiming&lt;&gt;!FrameTiming) OR (&amp;Broker&gt;0 AND &amp;Broker&lt;&gt;!Broker))" />
+      <!-- 214c (the review of 214b, H1): a feature-request property evaluated after REMOVE (ADDSOURCE, ADDDEFAULT,
+           FILEADDLOCAL) overrides REMOVE=ALL for one feature; the old product's removal in a real upgrade sets every
+           feature absent, so a standard user's run naming UPGRADINGPRODUCTCODE with any other state is ended. -->
+      <Custom Action="PerfyRefuseStandardUserUpgradeChange" After="PerfyRefuseStandardUserChange"
+              Condition="Installed AND NOT AdminUser AND UPGRADINGPRODUCTCODE AND ((&amp;Core&gt;0 AND &amp;Core&lt;&gt;2) OR (&amp;FrameTiming&gt;0 AND &amp;FrameTiming&lt;&gt;2) OR (&amp;Broker&gt;0 AND &amp;Broker&lt;&gt;2))" />
       <Custom Action="PerfyRefuseUnreconfiguredChange" After="PerfyRefuseCoreRemoval"
               Condition="Installed AND NOT REMOVE~=&quot;ALL&quot; AND (NOT PERFY_RECONFIGURE=&quot;1&quot; OR REINSTALL) AND (((&amp;FrameTiming=3) AND NOT (!FrameTiming=3)) OR ((&amp;FrameTiming=2) AND (!FrameTiming=3)) OR ((&amp;Broker=3) AND NOT (!Broker=3)) OR ((&amp;Broker=2) AND (!Broker=3)))" />
       <!-- Configure, features: after MsiConfigureServices, before StartServices. -->

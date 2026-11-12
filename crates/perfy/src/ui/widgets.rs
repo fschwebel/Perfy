@@ -167,9 +167,32 @@ pub fn whole_header_name(header: &Response, whole: &str) {
     header.clone().on_hover_text(whole);
 }
 
+/// Age in seconds after which a width measured as too small (BC-305) is measured again at the same width
+/// (BC-2900): a part that was wider for a moment (values still arriving, a long name gone since) gets its wide
+/// form or its columns back without a resize of the window.
+pub const REMEASURE_AFTER_S: f64 = 2.0;
+
+/// Whether a record measured at input time `at` is measured again now (BC-2900): it is [`REMEASURE_AFTER_S`] old
+/// or more (or the time went backwards), and a pass discarded for it cannot be noticed. The pass after a discard
+/// hit-tests the pointer against the discarded layout, so no pointer button may be pressed, held or released, no
+/// popup may be open, and the pointer is outside the window or moving (a pointer at rest may show a tooltip).
+pub fn remeasure(ctx: &egui::Context, at: f64) -> bool {
+    let now = ctx.input(|i| i.time);
+    let age = now - at;
+    let old = !(0.0..REMEASURE_AFTER_S).contains(&age);
+    old && !ctx.any_popup_open()
+        && ctx.input(|i| {
+            let p = &i.pointer;
+            !p.any_down()
+                && !p.any_pressed()
+                && !p.any_released()
+                && (p.hover_pos().is_none() || p.time_since_last_movement() < 0.1)
+        })
+}
+
 /// A part of a page with a wide and a narrow form (BC-305): the wide form is drawn while it fits the width it is
 /// offered; once it was measured wider, the pass is discarded and the narrow form is drawn at that width and below,
-/// until the width grows again. Kept in egui memory under its id.
+/// until the width grows again or the record is [`remeasure`]d. Kept in egui memory under its id.
 #[derive(Debug, Clone, Copy)]
 pub struct WideForm(egui::Id);
 
@@ -179,19 +202,27 @@ impl WideForm {
         WideForm(egui::Id::new(key))
     }
 
-    /// Whether the wide form is drawn at the width `ui` offers.
+    /// Whether the wide form is drawn at the width `ui` offers. A record due to be measured again is dropped: the
+    /// wide form is tried, and [`WideForm::measured`] records it again if it still does not fit.
     pub fn fits(self, ui: &Ui) -> bool {
         let width = ui.available_width();
-        ui.ctx()
-            .data(|d| d.get_temp::<f32>(self.0))
-            .is_none_or(|narrow_from| width > narrow_from + 0.5)
+        let ctx = ui.ctx();
+        let Some((narrow_from, at)) = ctx.data(|d| d.get_temp::<(f32, f64)>(self.0)) else {
+            return true;
+        };
+        if remeasure(ctx, at) {
+            ctx.data_mut(|d| d.remove::<(f32, f64)>(self.0));
+            return true;
+        }
+        width > narrow_from + 0.5
     }
 
     /// Records that the wide form took `taken` points of `offered`; when it did not fit, the narrow form is used
     /// from that width down and the pass is discarded.
     pub fn measured(self, ui: &Ui, offered: f32, taken: f32) {
         if taken > offered + 0.5 {
-            ui.ctx().data_mut(|d| d.insert_temp(self.0, offered));
+            let now = ui.ctx().input(|i| i.time);
+            ui.ctx().data_mut(|d| d.insert_temp(self.0, (offered, now)));
             ui.ctx()
                 .request_discard("A part is wider than the width it is offered");
         }
@@ -443,6 +474,21 @@ pub fn dot_space(ui: &mut Ui) {
     ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
 }
 
+/// A line led by a [`dot`] of `colour` (none for `None`), its content in a wrapped row of its own: when the text
+/// wraps, the next line starts under the text, not under the dot (a hanging indent, BC-2903). The dot sits on the
+/// first line, centred on its text.
+pub fn with_dot<R>(ui: &mut Ui, colour: Option<Color32>, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.horizontal_top(|ui| {
+        if let Some(c) = colour {
+            let line = ui.text_style_height(&egui::TextStyle::Body);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, line), Sense::hover());
+            ui.painter().circle_filled(rect.center(), 4.5, c);
+        }
+        ui.horizontal_wrapped(add).inner
+    })
+    .inner
+}
+
 /// Status colours (meaning is also written as text next to them).
 pub fn ok_colour(ui: &Ui) -> Color32 {
     ok_colour_in(ui.visuals())
@@ -522,7 +568,7 @@ pub fn alert_visuals(visuals: &mut egui::Visuals) {
 
 /// A framed card with a heading.
 pub fn card<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::group(ui.style())
+    crate::ui::kit::card_frame(ui)
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             // BC-400: in a horizontally justified layout (a column of `ui.columns`, as Now's paired cards) egui
@@ -543,8 +589,14 @@ pub fn card<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 /// The heading of a card and the space under it.
 fn card_heading(ui: &mut Ui, title: &str) {
-    ui.label(RichText::new(title).heading().size(16.0));
-    ui.add_space(4.0);
+    // DEC-174: the look's subheading size, in the semibold weight.
+    let look = crate::ui::look::current(ui.ctx());
+    ui.label(
+        RichText::new(title)
+            .size(look.scale.subheading)
+            .family(crate::ui::fonts::semibold_in(ui.ctx())),
+    );
+    ui.add_space(look.space.xs);
 }
 
 /// The accessible name of a card of a [`card_row`]: `Card: CPU`.
@@ -584,7 +636,7 @@ pub fn card_row<R>(
                 .max_rect(rect)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
-        let mut prepared = egui::Frame::group(col.style())
+        let mut prepared = crate::ui::kit::card_frame(&col)
             .inner_margin(egui::Margin::same(10))
             .begin(&mut col);
         let content = &mut prepared.content_ui;
@@ -607,6 +659,69 @@ pub fn card_row<R>(
         bottom = bottom.max(response.rect.bottom());
         done.push((result, response));
     }
+    ui.advance_cursor_after_rect(egui::Rect::from_min_max(
+        origin,
+        egui::pos2(origin.x + total, bottom),
+    ));
+    done
+}
+
+/// Draws one card for each of `titles` in `columns` equal columns of `ui`'s width (DEC-177 (3)): card `i` goes to
+/// column `i % columns`, so a card's column follows its place in the list, never the heights (a card does not move
+/// to the other column when a value changes its height); each column stacks its cards, every card as high as its
+/// content, with the item spacing between them, so that no gap opens beside a short card. `add(i, ui)` draws the
+/// content of card `i` under its heading. Returns what `add` gave and the response of each card's frame, a node
+/// named [`card_name`].
+pub fn card_columns<R>(
+    ui: &mut Ui,
+    titles: &[&str],
+    columns: usize,
+    mut add: impl FnMut(usize, &mut Ui) -> R,
+) -> Vec<(R, Response)> {
+    let columns = columns.max(1);
+    let gap = ui.spacing().item_spacing.x;
+    let total = ui.available_width();
+    let column = ((total - gap * (columns - 1) as f32) / columns as f32).max(0.0);
+    let origin = ui.available_rect_before_wrap().min;
+    let mut bottoms = vec![origin.y; columns];
+    let mut done = Vec::with_capacity(titles.len());
+    for (i, title) in titles.iter().enumerate() {
+        let c = i % columns;
+        let top = bottoms.get(c).copied().unwrap_or(origin.y);
+        let left = origin.x + c as f32 * (column + gap);
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(left, top),
+            egui::vec2(column, ui.available_height().max(0.0)),
+        );
+        // BC-400: a column laid out top-down and left-aligned; the card still fills its column.
+        let mut col = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        // NOW-COLUMNS (BC-2912): a card wider than its column is cut at the middle of the gap, never drawn over
+        // the next column; the number of columns does not change for it.
+        let clip = col.clip_rect();
+        col.set_clip_rect(egui::Rect::from_min_max(
+            egui::pos2(clip.left().max(left - gap / 2.0), clip.top()),
+            egui::pos2(clip.right().min(left + column + gap / 2.0), clip.bottom()),
+        ));
+        let mut prepared = crate::ui::kit::card_frame(&col)
+            .inner_margin(egui::Margin::same(10))
+            .begin(&mut col);
+        let content = &mut prepared.content_ui;
+        content.set_min_width(content.available_width());
+        card_heading(content, title);
+        let result = add(i, content);
+        let response = prepared.end(&mut col).interact(Sense::hover());
+        let name = card_name(title);
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Other, true, &name));
+        if let Some(b) = bottoms.get_mut(c) {
+            *b = response.rect.bottom() + ui.spacing().item_spacing.y.max(gap);
+        }
+        done.push((result, response));
+    }
+    let bottom = bottoms.iter().copied().fold(origin.y, f32::max);
     ui.advance_cursor_after_rect(egui::Rect::from_min_max(
         origin,
         egui::pos2(origin.x + total, bottom),

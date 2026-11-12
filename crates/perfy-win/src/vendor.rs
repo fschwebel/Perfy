@@ -63,12 +63,13 @@ use std::ptr::NonNull;
 use windows_sys::Win32::Foundation::{
     ERROR_HANDLE_EOF, ERROR_MORE_DATA, FreeLibrary, GetLastError, HMODULE, INVALID_HANDLE_VALUE,
 };
+use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
     FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FindClose, FindFirstFileNameW,
-    FindNextFileNameW, GetFileInformationByHandle, GetFinalPathNameByHandleW, READ_CONTROL,
-    VOLUME_NAME_DOS,
+    FindNextFileNameW, GetFileInformationByHandle, GetFinalPathNameByHandleW, GetLongPathNameW,
+    READ_CONTROL, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -466,6 +467,64 @@ pub(crate) fn final_path(file: &File) -> Verdict<String> {
     })
 }
 
+/// True when `actual`, the [`final_path`] of a handle opened on `requested`, names `requested` itself
+/// (BC-2918): the same spelling or the long form of `requested` ([`long_path`]: 8.3 short names expanded,
+/// no reparse point or drive mapping resolved, so a redirect still differs), compared case-insensitively as
+/// the file system does (`CompareStringOrdinal`, every character, not only ASCII).
+pub(crate) fn final_names(actual: &str, requested: &str) -> bool {
+    ordinal_same(actual, requested)
+        || long_path(requested).is_some_and(|long| ordinal_same(actual, &long))
+}
+
+fn ordinal_same(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<u16>, Vec<u16>) = (a.encode_utf16().collect(), b.encode_utf16().collect());
+    let (Ok(la), Ok(lb)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        return false;
+    };
+    // SAFETY: both pointers are valid for the given lengths in UTF-16 units and outlive the call.
+    let r = unsafe { CompareStringOrdinal(a.as_ptr(), la, b.as_ptr(), lb, 1) };
+    r == CSTR_EQUAL
+}
+
+/// The long form of the existing path `path`: its 8.3 short names expanded (`GetLongPathNameW`), nothing
+/// else resolved (reparse points and drive letters stay as written). `None` when the call fails.
+pub(crate) fn long_path(path: &str) -> Option<String> {
+    let wide = wide_z(path);
+    let mut buf = vec![0u16; MAX_PATH_UNITS];
+    let len = u32::try_from(buf.len()).ok()?;
+    // SAFETY: `wide` is NUL-terminated and `buf` is writable for `len` UTF-16 units; both outlive the
+    // call.
+    let n = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), len) };
+    let n = usize::try_from(n).ok()?;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    Some(wide_until_nul(buf.get(..n)?))
+}
+
+/// Tests: the 8.3 short name of the existing path `path` (`GetShortPathNameW`), equal to `path` when the
+/// volume has none for it; `None` when the call fails.
+#[cfg(test)]
+pub(crate) fn short_path(path: &str) -> Option<String> {
+    let wide = wide_z(path);
+    let mut buf = vec![0u16; MAX_PATH_UNITS];
+    let len = u32::try_from(buf.len()).ok()?;
+    // SAFETY: `wide` is NUL-terminated and `buf` is writable for `len` UTF-16 units; both outlive the
+    // call.
+    let n = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+            wide.as_ptr(),
+            buf.as_mut_ptr(),
+            len,
+        )
+    };
+    let n = usize::try_from(n).ok()?;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    Some(wide_until_nul(buf.get(..n)?))
+}
+
 /// Attributes and link count of an open handle.
 pub(crate) fn file_info(file: &File) -> Verdict<(u32, u32)> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -850,7 +909,7 @@ pub struct SignerWindow<'a> {
     pub signer: &'a str,
     /// FileVersion major and minor of the audited branch: another branch needs a review.
     pub branch: [u16; 2],
-    /// The audited build: an older one is refused (no downgrade to a build with a known defect).
+    /// The oldest audited build: an older one is refused (no downgrade to a build with a known defect).
     pub min: FileVersion,
     /// UTC Unix seconds after which the window accepts nothing (at most 12 months after the audit).
     pub ends_unix_s: i64,
@@ -861,9 +920,11 @@ pub struct SignerWindow<'a> {
 /// What a file accepted by a [`SignerWindow`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Build {
-    /// Its hash is one of the audited markers.
-    Audited,
-    /// A newer build of the same branch, signed by the expected signer, not audited yet.
+    /// Its hash is one of the audited markers; `version` is its numeric FileVersion (a window may keep the markers
+    /// of several audited builds).
+    Audited { version: FileVersion },
+    /// Another build within the window (same branch, at least the minimum), whose hash is none of the audited
+    /// markers: accepted (the signer is checked by `verify_window`), not audited yet.
     Unaudited {
         version: FileVersion,
         sha256: [u8; 32],
@@ -889,7 +950,7 @@ pub fn check_window(bytes: &[u8], window: &SignerWindow<'_>, now: i64) -> Verdic
     h.update(bytes);
     let sha256 = h.finish();
     if window.audited.contains(&sha256) {
-        Ok(Build::Audited)
+        Ok(Build::Audited { version: v })
     } else {
         Ok(Build::Unaudited { version: v, sha256 })
     }
@@ -1428,8 +1489,8 @@ mod tests {
         (path, window, version)
     }
 
-    /// SG3a D1 (option B): a file of the audited branch, at least the audited build, signed by the expected
-    /// signer, is accepted; its hash only says whether it is the audited build.
+    /// SG3a D1 (option B): a file of the audited branch, at least the oldest audited build, signed by the expected
+    /// signer, is accepted; its hash only says whether it is an audited build.
     #[test]
     fn a_signer_window_accepts_the_branch_and_marks_unaudited_builds() {
         let (path, window, version) = vc_window(&[]);
@@ -1446,12 +1507,41 @@ mod tests {
         let marked = SignerWindow { audited, ..window };
         assert_eq!(
             assess_window(&path, &marked, Links::Single, now),
-            Ok(Build::Audited)
+            Ok(Build::Audited { version })
         );
         let (held, build) = verify_window(&path, &marked, Links::Single, now).unwrap();
         assert!(verify_window(&path, &window, Links::Single, now).is_ok());
-        assert_eq!(build, Build::Audited);
+        assert_eq!(build, Build::Audited { version });
         assert_eq!(held.path(), path);
+    }
+
+    /// 209 ADLX-PIN: a window that keeps the markers of several audited builds marks a file audited by any of them,
+    /// here the second (the previous build's place in `perfy_model::amd_runtime`), with the file's own version.
+    #[test]
+    fn a_signer_window_marks_a_file_audited_by_any_of_its_markers() {
+        let (path, window, version) = vc_window(&[]);
+        let now = unix_now();
+        let sha = sha256(&std::fs::read(&path).unwrap());
+        let mut other = sha;
+        other[0] ^= 0xFF;
+        let audited: &'static [[u8; 32]] = Box::leak(Box::new([other, sha]));
+        let marked = SignerWindow { audited, ..window };
+        assert_eq!(
+            assess_window(&path, &marked, Links::Single, now),
+            Ok(Build::Audited { version })
+        );
+        let only_other: &'static [[u8; 32]] = Box::leak(Box::new([other]));
+        let unmarked = SignerWindow {
+            audited: only_other,
+            ..window
+        };
+        assert_eq!(
+            assess_window(&path, &unmarked, Links::Single, now),
+            Ok(Build::Unaudited {
+                version,
+                sha256: sha
+            })
+        );
     }
 
     /// The window refuses an older build, another branch, another signer and any file once it ended.

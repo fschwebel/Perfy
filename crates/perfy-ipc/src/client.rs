@@ -153,6 +153,7 @@ pub fn refusal_text(code: ErrorCode) -> &'static str {
         ErrorCode::Cancelled => "the request was cancelled",
         ErrorCode::Unavailable => "the service cannot answer now",
         ErrorCode::Internal => "the service could not answer",
+        ErrorCode::NotAllowed => "only the account set up to use Perfy may change this",
     }
 }
 

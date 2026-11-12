@@ -186,6 +186,43 @@ fn compaction_is_idempotent_even_without_its_mark() {
     assert_eq!(crate::testutil::dump(conn), dump);
 }
 
+/// 206b L2: with every raw day kept (Keep everything, `oldest` at `i64::MIN`) and no mark, a stray block about
+/// 36 000 years old (a corrupt row) does not make the compaction step through every day since: it goes to the
+/// next day with raw data, compacts the real days as without the stray block, and ends at today's mark.
+#[test]
+fn a_stray_ancient_block_does_not_step_through_every_empty_day() {
+    let dir = TestDir::new("compact-ancient");
+    let (w, _) = filled(&mut Rng::new(7), &dir, 2);
+    let conn = w.connection();
+    let ancient = day_start(Timestamp::from_micros(-(1_i64 << 60)));
+    conn.execute(
+        "INSERT INTO raw_ticks (sample_group, block_start, tick_count, data) \
+         SELECT sample_group, ?1, tick_count, data FROM raw_ticks ORDER BY id LIMIT 1",
+        [ancient.micros()],
+    )
+    .expect("stray block");
+    let started = std::time::Instant::now();
+    let report =
+        compact_days(conn, ts(BASE + 2 * DAY), Timestamp::from_micros(i64::MIN)).expect("compact");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(report.group_days > 0, "{report:?}");
+    assert_eq!(
+        crate::jobs::mark(conn, COMPACT_KEY).expect("mark"),
+        Some(ts(BASE + 2 * DAY))
+    );
+    let reference = TestDir::new("compact-ancient-reference");
+    let (r, _) = filled(&mut Rng::new(7), &reference, 2);
+    let expected = compact_days(r.connection(), ts(BASE + 2 * DAY), ts(BASE)).expect("reference");
+    assert_eq!(
+        (report.group_days, report.bytes_after),
+        (expected.group_days, expected.bytes_after)
+    );
+}
+
 #[test]
 fn a_corrupt_row_keeps_its_group_day_as_it_is() {
     let dir = TestDir::new("compact-corrupt");

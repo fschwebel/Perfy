@@ -23,7 +23,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
       - telemetry label.tags: spilled to system memory 2.1 % of gaming time
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
     Missing:
-      - GPU memory of the game's main process (gpu.proc.*) during GAME sessions (VRAM sizing)
+      - GPU memory of the game's main process (gpu.proc.*) during gaming sessions (VRAM sizing)
     Free fixes:
       1. Close programs that hold graphics memory before playing (a browser with many tabs, a second game or launcher overlay, a local AI model).
       2. Lower the texture quality or the resolution.
@@ -124,7 +124,7 @@ AI: 4 sessions, 1.3 h on 4 days, mean confidence 0.82 (High)
     Graphics memory (VRAM) was full in 33 % of 1.3 h of local AI use over 4 days: the model or its context does not fit, so part of it waits in the slower system memory. Perfy is fairly sure at most: this limit is inferred from other readings, not measured directly.
     Evidence:
       - telemetry label.role.vram: graphics memory full 33 % of local AI time
-      - telemetry gpu.vram.dedicated: 14.7 GiB in a typical AI session, highest 14.7 GiB (adapter level)
+      - telemetry gpu.vram.dedicated: 14.7 GiB in a typical local AI session, highest 14.7 GiB (adapter level)
       - telemetry data period: 1.3 h of local AI use in 4 sessions on 4 days, 2026-09-30 to 2026-10-03
     Free fixes:
       1. Use a smaller quantisation or a shorter context.
@@ -185,6 +185,4 @@ Cross-workload:
       1. Move data that is written often or in long runs to an SSD.
     Purchase (only if the limit remains after the free fixes, cost medium): an SSD, or a CMR hard disk, for data written in long runs
     Sources:
-      - fact SMR drive: Western Digital manual, as of 2026-10-03, valid until 2027-01-01
-    Notes:
-      - Compare the yearly writes with the rated workload of 55 TB per year.
+      - fact SMR drive: Western Digital SMR disclosure (2020), as of 2026-10-03, valid until 2027-01-01

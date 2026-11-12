@@ -10,3 +10,4 @@
 10 Cancelled
 11 Unavailable
 12 Internal
+13 NotAllowed

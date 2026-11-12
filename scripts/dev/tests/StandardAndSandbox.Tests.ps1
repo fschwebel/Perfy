@@ -20,16 +20,18 @@ $work = Join-Path ([System.IO.Path]::GetTempPath()) ('perfy-std-sandbox-test-' +
 $null = New-Item -ItemType Directory -Path $work
 try {
     $package = Join-Path $work 'perfy-0.1.999-x64.msi'
-    $runtime = Join-Path $work 'vc_redist.x64.exe'
     [System.IO.File]::WriteAllText($package, 'placeholder')
-    [System.IO.File]::WriteAllText($runtime, 'placeholder')
+    $older = Join-Path $work 'perfy-0.1.998-x64.msi'
+    [System.IO.File]::WriteAllText($older, 'older placeholder')
     $code = '{11111111-2222-4333-8444-555555555555}'
     foreach ($shell in @((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'), [System.Diagnostics.Process]::GetCurrentProcess().Path)) {
         # The standard-user cases: the plan with -WhatIf (every case, each with its log and silent options).
         $out = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'msi-standard-user.ps1') -ProductCode $code -Package $package -Results (Join-Path $work 'r') -WhatIf 2>&1 | Out-String
         Assert-That ($LASTEXITCODE -eq 0) ('the standard-user plan ends with 0 in ' + $shell + ': ' + $out)
         $plan = Get-PlanJson $out
-        Assert-That ((@($plan.cases).Count -eq 11) -and $plan.whatIf) ('eleven cases are planned in ' + $shell + ': ' + $out)
+        # Item 211: T8-uninstall-purge and the two T9 cases with PERFY_RECONFIGURE (MSI-T25, DEC-194).
+        Assert-That ((@($plan.cases).Count -eq 14) -and $plan.whatIf) ('fourteen cases are planned in ' + $shell + ': ' + $out)
+        Assert-That (@($plan.cases | Where-Object { ($_.name -ceq 'T9-addlocal-broker-reconfigure') -and $_.arguments.Contains('ADDLOCAL=Broker PERFY_RECONFIGURE=1') }).Count -eq 1) ('the secure maintenance properties are tried as a standard user (MSI-T25) in ' + $shell)
         Assert-That (@($plan.cases | Where-Object { -not $_.arguments.Contains(' /qn /norestart /l*vx "') }).Count -eq 0) ('every case is silent with a quoted verbose log (N3-F07R-15) in ' + $shell)
         Assert-That (@($plan.cases | Where-Object { $_.name -ceq 'T6-recreated-source' -and $_.arguments.Contains('/fa ' + $code) }).Count -eq 1) ('the re-created-source case (N3-F07R-06) is planned in ' + $shell)
         Assert-That (@($plan.cases | Where-Object { $_.name -ceq 'T7-property-injection' -and $_.arguments.Contains('READER_SID=') -and $_.arguments.Contains('PERFY_RECONFIGURE=1') }).Count -eq 1) ('the injection case passes the restricted properties in ' + $shell)
@@ -40,19 +42,36 @@ try {
         Assert-That (($LASTEXITCODE -eq 2) -and $none.Contains('no such package')) ('a missing package exits with 2 in ' + $shell + ': ' + $none)
         # The Sandbox configuration: written from the placeholders, refused over an existing folder.
         $out = Join-Path $work ([System.IO.Path]::GetFileNameWithoutExtension($shell) + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-        $w = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-msi-tests.ps1') -Package $package -Runtime $runtime -Out $out 2>&1 | Out-String
+        $w = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-msi-tests.ps1') -Package $package -Out $out 2>&1 | Out-String
         Assert-That ($LASTEXITCODE -eq 0) ('the Sandbox configuration is written in ' + $shell + ': ' + $w)
         $wsb = [xml][System.IO.File]::ReadAllText((Join-Path $out 'perfy-msi-tests.wsb'))
         Assert-That ($wsb.Configuration.Networking -ceq 'Disable') ('networking is off in ' + $shell)
         $maps = @($wsb.Configuration.MappedFolders.MappedFolder)
         Assert-That (($maps.Count -eq 2) -and ($maps[0].ReadOnly -ceq 'true') -and ($maps[1].ReadOnly -ceq 'false') -and ($maps[0].SandboxFolder -ceq 'C:\PerfyIn')) ('the input folder is read-only and the results writable in ' + $shell)
-        Assert-That ($wsb.Configuration.LogonCommand.Command.Contains('C:\PerfyIn\sandbox-cases.ps1 -Package C:\PerfyIn\perfy-0.1.999-x64.msi -Runtime C:\PerfyIn\vc_redist.x64.exe')) ('the logon command runs the cases in ' + $shell)
-        foreach ($f in 'perfy-0.1.999-x64.msi', 'vc_redist.x64.exe', 'sandbox-cases.ps1') { Assert-That (Test-Path -LiteralPath (Join-Path $out ('in\' + $f))) ('the input folder holds ' + $f + ' in ' + $shell) }
-        $again = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-msi-tests.ps1') -Package $package -Runtime $runtime -Out $out 2>&1 | Out-String
+        Assert-That ($wsb.Configuration.LogonCommand.Command.Contains('C:\PerfyIn\sandbox-cases.ps1 -Package C:\PerfyIn\perfy-0.1.999-x64.msi -Results C:\PerfyResults')) ('the logon command runs the cases in ' + $shell)
+        Assert-That (@(Get-ChildItem -LiteralPath (Join-Path $out 'in')).Count -eq 3) ('the input folder holds the package, the cases and the run marker only (no runtime installer, DEC-186) in ' + $shell)
+        foreach ($f in 'perfy-0.1.999-x64.msi', 'sandbox-cases.ps1', 'perfy-sandbox-run.txt') { Assert-That (Test-Path -LiteralPath (Join-Path $out ('in\' + $f))) ('the input folder holds ' + $f + ' in ' + $shell) }
+        # 211b L3: outside the Sandbox (another account, no marker in C:\PerfyIn) the cases refuse to run and change
+        # nothing, not even the results folder.
+        $refused = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-cases.ps1') -Package $package -Results (Join-Path $work 'refused-results') 2>&1 | Out-String
+        Assert-That (($LASTEXITCODE -eq 2) -and $refused.Contains('run only inside the Windows Sandbox') -and -not (Test-Path -LiteralPath (Join-Path $work 'refused-results'))) ('the cases refuse to run outside the Sandbox in ' + $shell + ': ' + $refused)
+        $again = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-msi-tests.ps1') -Package $package -Out $out 2>&1 | Out-String
         Assert-That (($LASTEXITCODE -eq 2) -and $again.Contains('exists already')) ('an existing folder is refused in ' + $shell)
+        # Item 207: -UpgradeFrom copies the older package and passes it to the cases; the same file name is refused.
+        $up = $out + '-upgrade'
+        $w = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-msi-tests.ps1') -Package $package -UpgradeFrom $older -Out $up 2>&1 | Out-String
+        Assert-That ($LASTEXITCODE -eq 0) ('the upgrade configuration is written in ' + $shell + ': ' + $w)
+        $wsb = [xml][System.IO.File]::ReadAllText((Join-Path $up 'perfy-msi-tests.wsb'))
+        Assert-That ($wsb.Configuration.LogonCommand.Command.Contains('-Results C:\PerfyResults -UpgradeFrom C:\PerfyIn\perfy-0.1.998-x64.msi')) ('the logon command passes the older package in ' + $shell)
+        Assert-That ((@(Get-ChildItem -LiteralPath (Join-Path $up 'in')).Count -eq 4) -and (Test-Path -LiteralPath (Join-Path $up 'in\perfy-0.1.998-x64.msi'))) ('the input folder holds the older package too in ' + $shell)
+        $same = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-msi-tests.ps1') -Package $package -UpgradeFrom $package -Out ($out + '-same') 2>&1 | Out-String
+        Assert-That (($LASTEXITCODE -eq 2) -and $same.Contains('another file name') -and -not (Test-Path -LiteralPath ($out + '-same'))) ('the same package as both is refused in ' + $shell + ': ' + $same)
         # The cases inside the Sandbox: -WhatIf lists them and changes nothing.
-        $cases = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-cases.ps1') -Package $package -Runtime $runtime -Results (Join-Path $work 'sandbox-results') -WhatIf 2>&1 | Out-String
-        Assert-That (($LASTEXITCODE -eq 0) -and $cases.Contains('T10-file-held-no-share-delete (user)') -and $cases.Contains('T13-purge-junction-in-data (admin)')) ('the Sandbox cases are listed in ' + $shell + ': ' + $cases)
+        $cases = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-cases.ps1') -Package $package -Results (Join-Path $work 'sandbox-results') -WhatIf 2>&1 | Out-String
+        Assert-That ($cases.Contains('setup: Smart App Control off in this Sandbox')) ('-WhatIf names the Smart App Control setup in ' + $shell)
+        Assert-That (($LASTEXITCODE -eq 0) -and $cases.Contains('T10-file-held-no-share-delete (user)') -and $cases.Contains('T13-purge-junction-in-data (admin)') -and $cases.Contains('T17-upgrade-closes-agent (none)') -and $cases.Contains('T17b-upgrade-other-account-agent (user)') -and $cases.Contains('T18-double-click-first-install (none)')) ('the Sandbox cases are listed in ' + $shell + ': ' + $cases)
+        $one = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-cases.ps1') -Package $package -UpgradeFrom $older -Results (Join-Path $work 'sandbox-results') -Cases 'T17-upgrade-closes-agent' -WhatIf 2>&1 | Out-String
+        Assert-That (($LASTEXITCODE -eq 0) -and (@($one.Trim() -split [char]10)[-1].Trim().StartsWith('T17-upgrade-closes-agent (none)')) -and -not $one.Contains('T10')) ('-Cases selects the upgrade case in ' + $shell + ': ' + $one)
         Assert-That (-not (Test-Path -LiteralPath (Join-Path $work 'sandbox-results'))) ('-WhatIf writes no Sandbox results in ' + $shell)
     }
     # N4-PS-09: the re-created-source case creates the registered source folder and any missing folder above it, and
@@ -76,6 +95,18 @@ try {
         $leaf = Join-Path $kept 'bundle\payload'
         Assert-That ((Initialize-SourceFolder $leaf) -ceq $leaf) 'with every parent there, only the source folder is created and returned'
     }
+    # 211c (the Sandbox run of 0.1.981): the T25 exit codes read empty without the process handle opened at the start;
+    # the Restart Manager dialog was pressed nineteen times with a BM_CLICK that never ran; runas /trustlevel started
+    # no agent. The cases' functions keep the fixes.
+    $tokens = $null; $errors = $null
+    $sandboxAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $dev 'sandbox-cases.ps1'), [ref]$tokens, [ref]$errors)
+    $functionText = @{}
+    foreach ($f in @($sandboxAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))) { $functionText[$f.Name] = $f.Extent.Text }
+    Assert-That ($functionText.ContainsKey('Invoke-AsStandardUser') -and $functionText['Invoke-AsStandardUser'].Contains('$null = $p.Handle')) 'Invoke-AsStandardUser opens the process handle before waiting (its exit code)'
+    $press = if ($functionText.ContainsKey('Invoke-SetupButton')) { $functionText['Invoke-SetupButton'] } else { '' }
+    Assert-That ($press.Contains('PostMessageW($dialog, 0x0111') -and $press.Contains('IsWindow($dialog)')) 'Invoke-SetupButton posts WM_COMMAND to the dialog and waits until the dialog is gone'
+    $agent = if ($functionText.ContainsKey('Invoke-AgentProcess')) { $functionText['Invoke-AgentProcess'] } else { '' }
+    Assert-That ($agent.Contains('-LogonType Interactive -RunLevel Limited') -and -not $agent.Contains('runas')) 'the same-account agent starts through an interactive, limited scheduled task'
 }
 finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 

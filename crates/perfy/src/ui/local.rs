@@ -19,6 +19,38 @@ pub const AGENT_EXE: &str = r"C:\Program Files\Perfy\perfy-agent.exe";
 pub const INSTALL_DIR: &str = r"C:\Program Files\Perfy";
 /// The arguments of the Run value: the supervisor, which starts and restarts the worker.
 pub const AGENT_ARGS: [&str; 1] = ["--supervise"];
+/// The arguments of the window's starts (Start buttons, AGENT-AUTOSTART, RS-5): the Run value's and `--replace`
+/// (AGENT-UPGRADE, item 207). The window starts the agent only while the service lists none in this session, so an
+/// agent that runs then is not working (one an MSI upgrade left running, R13-F01): the new supervisor asks it to
+/// close and takes its place.
+pub const AGENT_START_ARGS: [&str; 2] = ["--supervise", "--replace"];
+/// The agent's exit codes the window explains (`perfy-agent` `main.rs`, module `exit`).
+pub const AGENT_EXIT_REFUSED: u32 = 3;
+pub const AGENT_EXIT_ALREADY_RUNNING: u32 = 4;
+/// The key of the installer's Run value, under `HKEY_LOCAL_MACHINE`.
+pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// The name of the installer's Run value (`installer/perfy.wxs`), also the name Windows' Startup apps records.
+pub const RUN_VALUE: &str = "Perfy";
+/// Where Windows' Startup apps (Settings, Task Manager) records a Run value turned off or on, under
+/// `HKEY_LOCAL_MACHINE` and `HKEY_CURRENT_USER`: a binary value whose first byte is odd while it is off.
+pub const STARTUP_APPROVED_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+/// Whether the agent starts at sign-in (AGENT-AUTOSTART, DEC-180): the Run value is there (`run`) and neither of
+/// Windows' Startup apps records (`approvals`, HKLM's and HKCU's) turns it off. A record is off when its first byte
+/// is odd, or empty; a missing record leaves it on (the default). A read that failed counts as off, so that the
+/// window then starts nothing by itself.
+pub fn starts_at_sign_in(
+    run: Result<bool, String>,
+    approvals: &[Result<Option<Vec<u8>>, String>],
+) -> bool {
+    run == Ok(true)
+        && approvals.iter().all(|a| match a {
+            Ok(None) => true,
+            Ok(Some(data)) => data.first().is_some_and(|b| b & 1 == 0),
+            Err(_) => false,
+        })
+}
 
 /// Whether the UI may offer to start the agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,13 +61,17 @@ pub enum AgentOffer {
     NotInstalled,
     /// This window runs elevated: the agent never runs elevated (it refuses), so it is not offered.
     Elevated,
+    /// This window runs as the built-in Administrator account (RID 500) without a split token: every program of
+    /// that account runs elevated, so no window of it can start the agent (T4-UI).
+    BuiltinAdministrator,
     /// The token could not be read.
     Unknown(String),
 }
 
 impl AgentOffer {
-    /// Why the agent cannot be started from this window, as one sentence for the screen; `None` when it can. The
-    /// Debug name of the variant never reaches the window (BC-157).
+    /// Why the agent cannot be started from this window, as one clause for the screen, which follows a colon
+    /// ("The agent did not start: ...", the "Agent start" value of Sensors & coverage), so it starts in lower case;
+    /// `None` when it can. The Debug name of the variant never reaches the window (BC-157).
     pub fn refusal(&self) -> Option<String> {
         match self {
             AgentOffer::Available => None,
@@ -43,13 +79,30 @@ impl AgentOffer {
                 "perfy-agent.exe is not installed in {INSTALL_DIR} (the installer's Agent feature)"
             )),
             AgentOffer::Elevated => Some(
-                "This window runs as administrator and the agent never runs elevated: open Perfy from a standard \
+                "this window runs as administrator and the agent never runs elevated: open Perfy from a standard \
                  window to start it"
                     .to_owned(),
             ),
-            AgentOffer::Unknown(e) => Some(format!("Cannot read this window's rights: {e}")),
+            AgentOffer::BuiltinAdministrator => Some(
+                "this account (the built-in Administrator) runs every program as administrator, and the agent \
+                 never runs elevated: sign in with a standard account to start it"
+                    .to_owned(),
+            ),
+            AgentOffer::Unknown(e) => Some(format!("cannot read this window's rights: {e}")),
         }
     }
+}
+
+/// `TOKEN_ELEVATION_TYPE` `TokenElevationTypeDefault`: the token has no linked token (no split by User Account
+/// Control), so every program of the account runs with the same rights.
+const ELEVATION_TYPE_DEFAULT: i32 = 1;
+
+/// Whether `sid` is the built-in Administrator account of a computer or domain: `S-1-5-21-<authority>-500` (the
+/// well-known relative ID 500, `DOMAIN_USER_RID_ADMIN`).
+pub fn is_builtin_administrator(sid: &str) -> bool {
+    sid.strip_prefix("S-1-5-21-")
+        .and_then(|rest| rest.rsplit_once('-'))
+        .is_some_and(|(authority, rid)| !authority.is_empty() && rid == "500")
 }
 
 /// An AMD display-driver runtime as the agent would accept it (`perfy_model::amd_runtime`), checked without
@@ -58,9 +111,9 @@ impl AgentOffer {
 pub enum RuntimeState {
     /// Not in System32 (no AMD display driver).
     Missing,
-    /// The audited build.
+    /// An audited build, with its version.
     Audited(String),
-    /// A newer build of the audited branch within the version window, not the audited one.
+    /// A build of the audited branch within the version window, not an audited one.
     Unaudited(String),
     /// Refused (link rule, folder rights, version or window): the agent's AMD sources are off.
     Refused(String),
@@ -138,8 +191,13 @@ pub trait Local {
     fn facts_job(&self) -> Option<FactsJob> {
         None
     }
-    /// Starts the installed agent as this user; returns its process ID.
+    /// Starts the installed agent as this user ([`AGENT_START_ARGS`]); returns its process ID.
     fn start_agent(&mut self) -> Result<u32, String>;
+    /// The exit code of the agent the last [`Local::start_agent`] started as process `pid`, once it has ended;
+    /// `None` while it runs, or when it is not known (item 207: the window says why a start failed).
+    fn agent_exit(&mut self, pid: u32) -> Option<u32>;
+    /// Whether the agent starts at sign-in ([`starts_at_sign_in`]); the window starts it by itself only then.
+    fn agent_starts_at_sign_in(&self) -> bool;
     /// Writes the report `text` as a new file named after `base` in the user's Documents folder (HW-REPORT-BUTTON,
     /// [`crate::ui::report_save::save_new`]: `base.md`, else `base-2.md`, ...; nothing is overwritten).
     fn save_report(
@@ -149,24 +207,80 @@ pub trait Local {
     ) -> Result<crate::ui::report_save::SavedReport, String>;
     /// Opens Explorer on the folder of `path` with the file selected.
     fn show_in_folder(&mut self, path: &str) -> Result<(), String>;
+    /// Opens Windows Task Manager as this user (NOW-TASK-MANAGER).
+    fn open_task_manager(&mut self) -> Result<(), String>;
+    /// Change components (211c, DEC-194): opens the installed Perfy's setup (`msiexec /i {ProductCode}`, its
+    /// maintenance page) elevated, through Windows' administrator approval, so that its Change components and Remove
+    /// with the data run with an administrator's rights. Returns at once; the approval's answer comes later through
+    /// [`Local::change_components_outcome`]. An error says why nothing was asked (Perfy not installed by its
+    /// package, a setup already being opened).
+    fn change_components(&mut self) -> Result<(), String>;
+    /// The answer to the last [`Local::change_components`], once: `Ok` when the setup started, `Err` with the reason
+    /// (the approval declined) otherwise; `None` while it is not known.
+    fn change_components_outcome(&mut self) -> Option<Result<(), String>> {
+        None
+    }
+    /// The accent colour set in Windows (DEC-175), `None` when Windows gives none; read again every few
+    /// seconds, so it must be quick.
+    fn windows_accent(&self) -> Option<eframe::egui::Color32> {
+        None
+    }
 }
 
-/// The checks of this machine.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SystemLocal;
+/// The checks of this machine, and the process of the last agent start (its handle, kept to read its exit code).
+#[derive(Debug, Default)]
+pub struct SystemLocal {
+    started: Option<perfy_win::helper::Helper>,
+    /// The answer of the elevated setup start under way (211c), from its worker thread.
+    setup: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+}
+
+/// Why Change components opened nothing: Perfy is not registered by its package on this PC (a development build).
+pub const SETUP_NOT_INSTALLED: &str = "Perfy is not installed by its setup on this PC.";
+/// The approval of the elevated setup was declined.
+pub const SETUP_DECLINED: &str = "the administrator approval was declined.";
+
+/// The offer for a window whose token is `token` (`perfy_win::process::token_dump`, or why it could not be read);
+/// `installed` tells whether the installed agent exists, asked only for a window that is not elevated. An elevated
+/// token of the built-in Administrator without a split token is [`AgentOffer::BuiltinAdministrator`]; with a split
+/// token (Admin Approval Mode for that account) a standard window exists, so it is [`AgentOffer::Elevated`].
+pub fn agent_offer_for(
+    token: Result<&perfy_win::process::TokenDump, String>,
+    installed: impl FnOnce() -> bool,
+) -> AgentOffer {
+    match token {
+        Err(e) => AgentOffer::Unknown(e),
+        Ok(t)
+            if t.elevated
+                && t.elevation_type == ELEVATION_TYPE_DEFAULT
+                && is_builtin_administrator(&t.user) =>
+        {
+            AgentOffer::BuiltinAdministrator
+        }
+        Ok(t) if t.elevated => AgentOffer::Elevated,
+        Ok(_) if installed() => AgentOffer::Available,
+        Ok(_) => AgentOffer::NotInstalled,
+    }
+}
 
 impl SystemLocal {
     fn agent_offer() -> AgentOffer {
-        match perfy_win::process::token_dump() {
-            Err(e) => AgentOffer::Unknown(e.to_string()),
-            Ok(t) if t.elevated => AgentOffer::Elevated,
-            Ok(_) if std::path::Path::new(AGENT_EXE).is_file() => AgentOffer::Available,
-            Ok(_) => AgentOffer::NotInstalled,
-        }
+        let token = perfy_win::process::token_dump().map_err(|e| e.to_string());
+        agent_offer_for(token.as_ref().map_err(Clone::clone), || {
+            std::path::Path::new(AGENT_EXE).is_file()
+        })
     }
 }
 
 impl Local for SystemLocal {
+    /// `HKCU\Software\Microsoft\Windows\DWM\AccentColor`, one registry read (DEC-175).
+    fn windows_accent(&self) -> Option<eframe::egui::Color32> {
+        perfy_win::reg::hkcu_dword(r"Software\Microsoft\Windows\DWM", "AccentColor")
+            .ok()
+            .flatten()
+            .map(crate::ui::accent::from_dwm)
+    }
+
     fn facts(&self) -> LocalFacts {
         LocalFacts {
             agent: SystemLocal::agent_offer(),
@@ -180,26 +294,55 @@ impl Local for SystemLocal {
     }
 
     fn facts_job(&self) -> Option<FactsJob> {
-        Some(Box::new(|| SystemLocal.facts()))
+        Some(Box::new(|| SystemLocal::default().facts()))
     }
 
     fn start_agent(&mut self) -> Result<u32, String> {
         if let Some(why) = SystemLocal::agent_offer().refusal() {
             return Err(why);
         }
-        // The same command as the Run value, from the install folder, and nothing inherited (BC-2610): through
-        // `std::process::Command` the agent got every inheritable handle of this window (a terminal's console, a
-        // redirected output file or pipe the window was started with) and kept it for the session. The agent
-        // checks its own token at start (not elevated, a configured reader) and exits otherwise.
-        let tail = AGENT_ARGS
+        // The Run value's command with `--replace` (item 207), from the install folder, and nothing inherited
+        // (BC-2610): through `std::process::Command` the agent got every inheritable handle of this window (a
+        // terminal's console, a redirected output file or pipe the window was started with) and kept it for the
+        // session. The agent checks its own token at start (not elevated, a configured reader) and exits otherwise.
+        let tail = AGENT_START_ARGS
             .iter()
             .map(|a| perfy_win::helper::quote(a))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?
             .join(" ");
-        perfy_win::helper::start_program(AGENT_EXE, &tail, Some(INSTALL_DIR))
-            .map(|agent| agent.pid)
-            .map_err(|e| e.to_string())
+        let agent = perfy_win::helper::start_program(AGENT_EXE, &tail, Some(INSTALL_DIR))
+            .map_err(|e| e.to_string())?;
+        let pid = agent.pid;
+        self.started = Some(agent);
+        Ok(pid)
+    }
+
+    /// A zero wait on the kept process handle; the handle is closed once the exit code is read.
+    fn agent_exit(&mut self, pid: u32) -> Option<u32> {
+        let agent = self.started.as_ref().filter(|a| a.pid == pid)?;
+        match agent.wait(0) {
+            Ok(Some(code)) => {
+                self.started = None;
+                Some(code)
+            }
+            Ok(None) | Err(_) => None,
+        }
+    }
+
+    /// Three registry reads (`KEY_QUERY_VALUE` only): the HKLM Run value and the two Startup apps records.
+    fn agent_starts_at_sign_in(&self) -> bool {
+        starts_at_sign_in(
+            perfy_win::reg::hklm_strings(RUN_KEY, RUN_VALUE)
+                .map(|v| v.is_some())
+                .map_err(|e| e.to_string()),
+            &[
+                perfy_win::reg::hklm_binary(STARTUP_APPROVED_KEY, RUN_VALUE)
+                    .map_err(|e| e.to_string()),
+                perfy_win::reg::hkcu_binary(STARTUP_APPROVED_KEY, RUN_VALUE)
+                    .map_err(|e| e.to_string()),
+            ],
+        )
     }
 
     fn save_report(
@@ -233,16 +376,70 @@ impl Local for SystemLocal {
         .map(drop)
         .map_err(|e| e.to_string())
     }
+
+    fn change_components(&mut self) -> Result<(), String> {
+        if self.setup.is_some() {
+            return Err("Perfy's setup is being opened already.".to_owned());
+        }
+        let code = perfy_win::installed::perfy_product_code()
+            .map_err(|e| e.to_string())?
+            .ok_or(SETUP_NOT_INSTALLED)?;
+        // From the System32 folder of the Windows folder the system names (BC-74), the ProductCode as Windows
+        // Installer registered it (a braced GUID, checked by `perfy_win::installed`).
+        let windows = perfy_win::oscheck::system_root().map_err(|e| e.to_string())?;
+        let msiexec = format!("{}\\System32\\msiexec.exe", windows.trim_end_matches('\\'));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("perfy-setup-elevated".to_owned())
+            .spawn(move || {
+                let outcome =
+                    match perfy_win::helper::start_elevated(&msiexec, &format!("/i {code}")) {
+                        Ok(perfy_win::helper::Elevated::Started) => Ok(()),
+                        Ok(perfy_win::helper::Elevated::Declined) => Err(SETUP_DECLINED.to_owned()),
+                        Err(e) => Err(e.to_string()),
+                    };
+                let _ = tx.send(outcome);
+            })
+            .map_err(|e| e.to_string())?;
+        self.setup = Some(rx);
+        Ok(())
+    }
+
+    fn change_components_outcome(&mut self) -> Option<Result<(), String>> {
+        let outcome = match self.setup.as_ref()?.try_recv() {
+            Ok(o) => o,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("the setup start ended without an answer.".to_owned())
+            }
+        };
+        self.setup = None;
+        Some(outcome)
+    }
+
+    fn open_task_manager(&mut self) -> Result<(), String> {
+        // Task Manager's manifest asks for `asInvoker` (it runs as this window's user, no elevation prompt), so
+        // `CreateProcessW` starts it; from the System32 folder of the Windows folder the system names, never one that
+        // the `SystemRoot` variable names (BC-74, N4-PRIV-03), with nothing inherited (BC-2610).
+        let windows = perfy_win::oscheck::system_root().map_err(|e| e.to_string())?;
+        perfy_win::helper::start_program(
+            &format!("{}\\System32\\Taskmgr.exe", windows.trim_end_matches('\\')),
+            "",
+            None,
+        )
+        .map(drop)
+        .map_err(|e| e.to_string())
+    }
 }
 
-/// The signer window of a runtime whose audited hash is `audited` (`perfy_model::amd_runtime`).
+/// The signer window of a runtime whose audited hashes are `audited` (`perfy_model::amd_runtime`).
 fn amd_window(audited: &[[u8; 32]]) -> perfy_win::vendor::SignerWindow<'_> {
     use perfy_model::amd_runtime as trust;
     perfy_win::vendor::SignerWindow {
         signature: perfy_win::trust::SignatureKind::Catalog,
         signer: trust::SIGNER,
         branch: trust::BRANCH,
-        min: perfy_win::pe::FileVersion(trust::AUDITED_BUILD),
+        min: perfy_win::pe::FileVersion(trust::MIN_BUILD),
         ends_unix_s: trust::WINDOW_ENDS,
         audited,
     }
@@ -257,25 +454,22 @@ pub fn amd_runtimes() -> Vec<(String, RuntimeState)> {
         return Vec::new();
     };
     [
-        (trust::ADLX_DLL, trust::ADLX_SHA256),
-        (trust::ADL_DLL, trust::ADL_SHA256),
+        (trust::ADLX_DLL, trust::ADLX_MARKERS),
+        (trust::ADL_DLL, trust::ADL_MARKERS),
     ]
     .into_iter()
-    .map(|(name, marker)| {
+    .map(|(name, markers)| {
         let path = format!("{system32}\\{name}");
-        let markers = [marker];
         let state = if !std::path::Path::new(&path).exists() {
             RuntimeState::Missing
         } else {
             match vendor::assess_window(
                 &path,
-                &amd_window(&markers),
+                &amd_window(markers),
                 Links::DriverStore,
                 vendor::unix_now(),
             ) {
-                Ok(Build::Audited) => RuntimeState::Audited(
-                    perfy_win::pe::FileVersion(trust::AUDITED_BUILD).to_string(),
-                ),
+                Ok(Build::Audited { version }) => RuntimeState::Audited(version.to_string()),
                 Ok(Build::Unaudited { version, .. }) => {
                     RuntimeState::Unaudited(version.to_string())
                 }
@@ -330,14 +524,28 @@ pub struct FixedLocal {
     /// What a start returns.
     pub start: Result<u32, String>,
     starts: Arc<AtomicUsize>,
+    /// The exit code [`Local::agent_exit`] reports for the started agent (`None`: it runs), shared with the clones
+    /// of this value (a test sets it).
+    exit: Arc<Mutex<Option<u32>>>,
     /// What a report save returns: `Ok` saves to `D:\Reports\<base>.md` (recorded in [`FixedLocal::saves`]).
     pub save: Result<(), String>,
     saves: Arc<Mutex<Vec<(String, String)>>>,
     /// The paths Explorer was asked to show.
     shown: Arc<Mutex<Vec<String>>>,
+    /// What opening Task Manager returns.
+    pub task_manager: Result<(), String>,
+    /// What Change components returns at once, and its later answer (211c).
+    pub change: Result<(), String>,
+    pub change_outcome: Option<Result<(), String>>,
+    changes: Arc<AtomicUsize>,
+    /// Whether the agent starts at sign-in (on, as after an installation).
+    pub sign_in: bool,
+    task_managers: Arc<AtomicUsize>,
     /// When set, the facts come from a worker job that waits for this lock (a test holds it to see the page
     /// while the check runs).
     gate: Option<Arc<Mutex<()>>>,
+    /// The Windows accent colour this PC reports, shared with the clones of this value (a test changes it).
+    accent: Arc<Mutex<Option<eframe::egui::Color32>>>,
 }
 
 impl FixedLocal {
@@ -346,11 +554,25 @@ impl FixedLocal {
             facts,
             start: Ok(4321),
             starts: Arc::new(AtomicUsize::new(0)),
+            exit: Arc::new(Mutex::new(None)),
             save: Ok(()),
             saves: Arc::new(Mutex::new(Vec::new())),
             shown: Arc::new(Mutex::new(Vec::new())),
+            task_manager: Ok(()),
+            change: Ok(()),
+            change_outcome: Some(Ok(())),
+            changes: Arc::new(AtomicUsize::new(0)),
+            sign_in: true,
+            task_managers: Arc::new(AtomicUsize::new(0)),
             gate: None,
+            accent: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// The Windows accent colour reported, shared with the clones of this value: setting it changes what the
+    /// window reads next.
+    pub fn accent(&self) -> Arc<Mutex<Option<eframe::egui::Color32>>> {
+        Arc::clone(&self.accent)
     }
 
     /// The reports saved, as (base name, text), shared with the clones of this value.
@@ -375,6 +597,21 @@ impl FixedLocal {
     pub fn starts(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.starts)
     }
+
+    /// The started agent's exit code, shared with the clones of this value: setting it ends the agent.
+    pub fn agent_exit_code(&self) -> Arc<Mutex<Option<u32>>> {
+        Arc::clone(&self.exit)
+    }
+
+    /// A counter of the Task Manager openings asked for, shared with the clones of this value.
+    pub fn task_managers(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.task_managers)
+    }
+
+    /// A counter of the Change components clicks that reached the local actions (211c).
+    pub fn changes(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.changes)
+    }
 }
 
 impl Default for FixedLocal {
@@ -390,6 +627,13 @@ impl Default for FixedLocal {
 }
 
 impl Local for FixedLocal {
+    fn windows_accent(&self) -> Option<eframe::egui::Color32> {
+        *self
+            .accent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn facts(&self) -> LocalFacts {
         self.facts.clone()
     }
@@ -409,6 +653,20 @@ impl Local for FixedLocal {
     fn start_agent(&mut self) -> Result<u32, String> {
         self.starts.fetch_add(1, Ordering::SeqCst);
         self.start.clone()
+    }
+
+    fn agent_exit(&mut self, pid: u32) -> Option<u32> {
+        if self.start.as_ref().ok() != Some(&pid) {
+            return None;
+        }
+        *self
+            .exit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn agent_starts_at_sign_in(&self) -> bool {
+        self.sign_in
     }
 
     fn save_report(
@@ -434,6 +692,23 @@ impl Local for FixedLocal {
             .push(path.to_owned());
         Ok(())
     }
+
+    fn open_task_manager(&mut self) -> Result<(), String> {
+        self.task_managers.fetch_add(1, Ordering::SeqCst);
+        self.task_manager.clone()
+    }
+
+    fn change_components(&mut self) -> Result<(), String> {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        self.change.clone()
+    }
+
+    fn change_components_outcome(&mut self) -> Option<Result<(), String>> {
+        if self.changes.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        self.change_outcome.take()
+    }
 }
 
 #[cfg(test)]
@@ -451,6 +726,79 @@ mod tests {
         let run = format!("Value=\"&quot;{AGENT_EXE}&quot; {}\"", AGENT_ARGS.join(" "));
         assert!(wxs.contains(&run), "{run}");
         assert!(AGENT_EXE.starts_with(INSTALL_DIR));
+        // AGENT-AUTOSTART: the window reads the value the installer writes.
+        let row =
+            format!("Root=\"HKLM\" Key=\"{RUN_KEY}\" Name=\"{RUN_VALUE}\" Type=\"string\" {run}");
+        assert!(wxs.contains(&row), "{row}");
+    }
+
+    /// Item 207: the window's start is the Run value's command with `--replace`, which the Run value never has;
+    /// the exit codes the window explains are the agent's.
+    #[test]
+    fn the_window_starts_the_run_value_s_command_with_replace() {
+        assert_eq!(AGENT_START_ARGS[..AGENT_ARGS.len()], AGENT_ARGS);
+        assert_eq!(AGENT_START_ARGS.last(), Some(&"--replace"));
+        let wxs = include_str!("../../../../installer/perfy.wxs");
+        assert!(!wxs.contains("--replace"));
+        let agent = include_str!("../../../perfy-agent/src/main.rs");
+        assert!(agent.contains(&format!("pub const REFUSED: u8 = {AGENT_EXIT_REFUSED};")));
+        assert!(agent.contains(&format!(
+            "pub const ALREADY_RUNNING: u8 = {AGENT_EXIT_ALREADY_RUNNING};"
+        )));
+    }
+
+    /// AGENT-AUTOSTART (DEC-180): the agent starts at sign-in while the Run value is there and no Startup apps
+    /// record turns it off; a missing record leaves it on, a failed read counts as off.
+    #[test]
+    fn the_agent_starts_at_sign_in_unless_turned_off() {
+        let on = vec![0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let off = vec![
+            0x03, 0, 0, 0, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x01,
+        ];
+        let failed = || Err("access denied".to_owned());
+        for (run, approvals, expected, why) in [
+            (Ok(true), vec![Ok(None), Ok(None)], true, "no record: on"),
+            (Ok(true), vec![Ok(Some(on.clone())), Ok(None)], true, "on"),
+            (
+                Ok(true),
+                vec![Ok(Some(vec![0x06; 12])), Ok(None)],
+                true,
+                "on (06)",
+            ),
+            (
+                Ok(true),
+                vec![Ok(None), Ok(Some(off.clone()))],
+                false,
+                "off for the user",
+            ),
+            (
+                Ok(true),
+                vec![Ok(Some(off)), Ok(Some(on))],
+                false,
+                "off for the machine",
+            ),
+            (
+                Ok(true),
+                vec![Ok(Some(Vec::new())), Ok(None)],
+                false,
+                "an empty record",
+            ),
+            (
+                Ok(true),
+                vec![failed(), Ok(None)],
+                false,
+                "a record not read",
+            ),
+            (Ok(false), vec![Ok(None), Ok(None)], false, "no Run value"),
+            (
+                Err("access denied".to_owned()),
+                vec![Ok(None), Ok(None)],
+                false,
+                "the Run value not read",
+            ),
+        ] {
+            assert_eq!(starts_at_sign_in(run, &approvals), expected, "{why}");
+        }
     }
 
     /// UIR-17 (BC-157): a start that is not offered said "not offered: Elevated" (the variant's Debug name). Each
@@ -466,6 +814,11 @@ mod tests {
             ),
             (AgentOffer::Elevated, "Elevated", "runs as administrator"),
             (
+                AgentOffer::BuiltinAdministrator,
+                "BuiltinAdministrator",
+                "built-in Administrator",
+            ),
+            (
                 AgentOffer::Unknown("access denied".to_owned()),
                 "Unknown",
                 "rights: access denied",
@@ -477,11 +830,61 @@ mod tests {
         }
     }
 
+    /// A token as `perfy_win::process::token_dump` reads it: `user` its SID, `elevation_type` 1 (no split token),
+    /// 2 (the elevated half of a split token) or 3 (the standard half).
+    fn token(user: &str, elevated: bool, elevation_type: i32) -> perfy_win::process::TokenDump {
+        perfy_win::process::TokenDump {
+            user: user.to_owned(),
+            groups: Vec::new(),
+            privileges: Vec::new(),
+            elevated,
+            elevation_type,
+            integrity: None,
+            session_id: 1,
+        }
+    }
+
+    /// T4-UI: on the built-in Administrator account (RID 500) without a split token every program runs as
+    /// administrator, so there is no standard window to point to; the refusal said "open Perfy from a standard
+    /// window". That account's elevated window of a split token (Admin Approval Mode on), and any other elevated
+    /// account, keep that sentence; a window that is not elevated is offered the agent.
+    #[test]
+    fn the_built_in_administrator_is_told_to_sign_in_with_a_standard_account() {
+        const RID_500: &str = "S-1-5-21-1004336348-1177238915-682003330-500";
+        let refusal = |user: &str, elevated: bool, kind: i32| {
+            agent_offer_for(Ok(&token(user, elevated, kind)), || true).refusal()
+        };
+        assert_eq!(
+            refusal(RID_500, true, 1).as_deref(),
+            Some(
+                "this account (the built-in Administrator) runs every program as administrator, and the agent \
+                 never runs elevated: sign in with a standard account to start it"
+            )
+        );
+        for (user, kind) in [
+            (RID_500, 2),
+            ("S-1-5-21-1004336348-1177238915-682003330-1001", 2),
+            ("S-1-5-21-1004336348-1177238915-682003330-1500", 1),
+            ("S-1-5-32-500", 1),
+        ] {
+            let text = refusal(user, true, kind).expect("a refusal");
+            assert!(
+                text.contains("open Perfy from a standard window"),
+                "{user} {kind}: {text}"
+            );
+        }
+        assert_eq!(refusal(RID_500, false, 3), None);
+        assert_eq!(
+            agent_offer_for(Err("Access is denied. (os error 5)".to_owned()), || true),
+            AgentOffer::Unknown("Access is denied. (os error 5)".to_owned())
+        );
+    }
+
     /// UIR-41: the window's checks hash System32 files, so they run as a job on a worker thread; the fixed facts of
     /// tests are quick and run in place unless a test gates them.
     #[test]
     fn the_window_checks_on_a_worker_and_fixed_facts_in_place() {
-        assert!(SystemLocal.facts_job().is_some());
+        assert!(SystemLocal::default().facts_job().is_some());
         let fixed = FixedLocal::default();
         assert!(fixed.facts_job().is_none());
         let gated = FixedLocal::gated(fixed.facts.clone(), Arc::new(Mutex::new(())));
@@ -556,7 +959,7 @@ mod tests {
     }
 
     /// BC-2610: the window and the CLI create processes only through `perfy_win::helper::start_program`, which
-    /// inherits nothing (the agent and Explorer, this file), and through `std::process::Command` only in `perfy run`,
+    /// inherits nothing (the agent, Explorer and Task Manager, this file), and through `std::process::Command` only in `perfy run`,
     /// whose command gets the console by design, so the window and the CLI make no handle inheritable. The two starts
     /// of this file used `std::process::Command`, which passed every inheritable handle of the window to the agent
     /// for the session, until 2026-10-31. Scans every module under `src/` and the first-party crates the window
@@ -582,8 +985,13 @@ mod tests {
         );
         assert_eq!(
             starts,
-            ["ui/local.rs: start_program", "ui/local.rs: start_program"],
-            "the two starts"
+            [
+                "ui/local.rs: start_program",
+                "ui/local.rs: start_program",
+                "ui/local.rs: start_elevated",
+                "ui/local.rs: start_program"
+            ],
+            "the three starts and the elevated setup (211c)"
         );
         let linked = linked_crates(&crates_root(), "perfy");
         assert!(
@@ -714,7 +1122,7 @@ mod tests {
     /// non-elevated, AGENTS.md §3, so the account is classified and not privileged).
     #[test]
     fn hw_the_local_facts_of_this_machine() {
-        let facts = SystemLocal.facts();
+        let facts = SystemLocal::default().facts();
         // No NVIDIA display driver here (HR-5).
         assert_eq!(facts.nvml, NvmlState::Missing);
         assert_eq!(facts.runtimes.len(), 2);

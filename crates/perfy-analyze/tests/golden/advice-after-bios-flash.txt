@@ -101,7 +101,7 @@ D8 Machine security hygiene: advised (Warning, cost free, confidence High)
     1. Fix the ACL of C:\ExampleSDK\1.0\Bin with the staged fix-path-acl.ps1 (it backs up the SDDL, removes the non-administrator write entry and can be reverted), or remove the folder from the machine PATH.
   Notes:
     - 1 PATH folder is writable by service accounts only (C:\Program Files\ExampleVendor\Agent): only that service's code could plant files there; information, not a security problem.
-    - Loaded third-party drivers with a CVE history (for example MsIo64 and NTIOLib) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+    - Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked yet.
 
 D5 X3D configuration: advised (Warning, confidence Medium)
   The 9950X3D configuration that lets Windows park the second CCD for games is incomplete. Confidence medium: the settings are read from Windows, and the requirements come from community guidance, not from an AMD document.
@@ -125,7 +125,7 @@ D6 SMR hard disk and SATA link: watching (Info, cost free, confidence High)
   Evidence:
     - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-09-27, 746 on 2026-10-04
     - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
-    - fact SMR drive WD80EAAZ: rated workload < 55 TB/year (Western Digital manual, as of 2026-10-03, valid until 2027-01-01)
+    - fact SMR drive WDC WD60EZAZ: Western Digital SMR disclosure (2020), as of 2026-10-03, valid until 2027-01-01
 
 D1 BIOS update: ok (Info, cost free, confidence Medium)
   The BIOS is not older than the newest release in the facts file: current as of 2026-10-06. Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
@@ -135,7 +135,7 @@ D1 BIOS update: ok (Info, cost free, confidence Medium)
     - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
     - inventory cpu.microcode: 0x0B404032
     - derived BIOS age: 31 days on 2026-10-04
-    - fact newest BIOS for this board: 1.A90 dated 2026-05-12, current as of 2026-10-06 (official MSI BIOS release notes and user guides on download-2.msi.com)
+    - fact newest BIOS for this board: 1.A80 dated 2026-01-08, current as of 2026-10-06 (official MSI BIOS release notes and user guides on download-2.msi.com)
     - fact first fixed microcode for this CPU: 0x0B404032, AMD-SB-7033 (EntrySign) (ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; revision number from secondary sources)
 
 D7 Network link: ok (Info, cost free, confidence High)

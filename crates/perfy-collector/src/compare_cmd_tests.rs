@@ -325,3 +325,15 @@ fn builds_across_a_classifier_raise_stay_comparable() {
         (false, true)
     );
 }
+
+/// BC-2882 (#130): the filter's text, shown on the Compare page, names the workload as the window does.
+#[test]
+fn the_workload_filter_is_named_as_the_window_names_it() {
+    let filter = |w| Filter {
+        workload: Some(w),
+        label: None,
+    };
+    assert_eq!(filter(Workload::Game).text(), "Gaming sessions");
+    assert_eq!(filter(Workload::Build).text(), "Compiling sessions");
+    assert_eq!(filter(Workload::Ai).text(), "Local AI sessions");
+}

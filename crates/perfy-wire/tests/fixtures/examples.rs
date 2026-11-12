@@ -5,10 +5,12 @@ use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
 use perfy_model::identity::{
     EntityKey, MetricName, SeriesDesc, SeriesId, SeriesKey, SeriesKind, SourceName,
 };
+use perfy_model::retention::Choice;
 use perfy_model::status::{ReasonCode, SourceStatus};
 use perfy_model::time::Timestamp;
 use perfy_model::units::{Resolution, Unit};
 use perfy_wire::advice::*;
+use perfy_wire::settings::{HistorySpan, MeasuredProfile, PendingChange, Recording, SettingsReply};
 use perfy_wire::ui::*;
 
 pub fn build() -> BuildId {
@@ -175,6 +177,25 @@ pub fn client() -> Vec<(&'static str, ClientMessage)> {
         ),
         ("health", msg(20, Request::Health)),
         ("advice-status", msg(23, Request::AdviceStatus)),
+        ("settings", msg(25, Request::Settings)),
+        ("history-span", msg(29, Request::HistorySpan)),
+        (
+            "set-retention",
+            msg(
+                26,
+                Request::SetRetention {
+                    choice: Choice::OneYear,
+                },
+            ),
+        ),
+        (
+            "set-recording-off",
+            msg(27, Request::SetRecording { on: false }),
+        ),
+        (
+            "set-recording-on",
+            msg(28, Request::SetRecording { on: true }),
+        ),
         (
             "query-series-coverage",
             msg(
@@ -697,6 +718,114 @@ pub fn server() -> Vec<(&'static str, ServerMessage)> {
                     }],
                 }),
             ),
+        ),
+        (
+            "settings-reply",
+            reply(
+                25,
+                Reply::Settings(Box::new(SettingsReply {
+                    choice: Choice::OneYear,
+                    pending: Some(PendingChange {
+                        kept: Choice::KeepSummaries,
+                        not_before: at(43_200),
+                        at: at(54_000),
+                        raw_before: None,
+                        minute_before: None,
+                        history_before: Some(at(-31_492_800)),
+                    }),
+                    recording: Recording::Stopped { since: at(-600) },
+                    error: None,
+                    profile: MeasuredProfile {
+                        raw_bytes_per_day: Some(27_050_000),
+                        minute_bytes_per_day: Some(1_800_000),
+                        hour_bytes_per_day: Some(90_000),
+                        rest_bytes_per_day: Some(60_000),
+                        overhead_permille: Some(1_130),
+                        recording_permille: Some(412),
+                        observed_days: 41,
+                    },
+                })),
+            ),
+        ),
+        (
+            "history-span-reply",
+            reply(
+                29,
+                Reply::HistorySpan(HistorySpan {
+                    now: at(0),
+                    raw: Some(at(-864_000)),
+                    minute: Some(at(-1_728_000)),
+                    history: None,
+                }),
+            ),
+        ),
+        (
+            "settings-reply-default",
+            reply(
+                26,
+                Reply::Settings(Box::new(SettingsReply {
+                    choice: Choice::KeepSummaries,
+                    pending: None,
+                    recording: Recording::On,
+                    error: Some("settings.toml: unknown key `history`".to_owned()),
+                    profile: MeasuredProfile::default(),
+                })),
+            ),
+        ),
+        (
+            "series-data-recording-stopped",
+            reply(
+                8,
+                Reply::SeriesData(SeriesData {
+                    tier: Tier::Minute,
+                    series: vec![SeriesEnvelope {
+                        id: SeriesId(1),
+                        columns: Vec::new(),
+                        gaps: vec![Gap {
+                            from: at(-600),
+                            to: t0(),
+                            reason: GapReason::RecordingStopped,
+                        }],
+                    }],
+                }),
+            ),
+        ),
+        (
+            "sessions-reply-settings-events",
+            reply(
+                22,
+                Reply::Sessions(Box::new(perfy_wire::sessions::SessionsReply {
+                    from: at(-86_400),
+                    to: t0(),
+                    workload: None,
+                    sessions: Vec::new(),
+                    sessions_left_out: 0,
+                    events: vec![
+                        EventLine {
+                            at: at(-9_000),
+                            kind: EventKind::RetentionChange,
+                            text: Line(
+                                "the history size was changed from All to 1 year".to_owned(),
+                            ),
+                        },
+                        EventLine {
+                            at: at(-600),
+                            kind: EventKind::RecordingChange,
+                            text: Line("recording was stopped from Settings".to_owned()),
+                        },
+                    ],
+                    events_left_out: 0,
+                    notes: Vec::new(),
+                })),
+            ),
+        ),
+        (
+            "error-not-allowed",
+            ServerMessage::Error(ErrorReply {
+                req_id: Some(27),
+                code: ErrorCode::NotAllowed,
+                detail: "only the configured reader may change the settings".to_owned(),
+            }),
         ),
         ("ack", reply(10, Reply::Ack)),
         (

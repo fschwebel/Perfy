@@ -23,7 +23,7 @@ fn facts(agent: AgentOffer) -> LocalFacts {
         runtimes: vec![
             (
                 "amdadlx64.dll".to_owned(),
-                RuntimeState::Audited("32.0.31041.3013".to_owned()),
+                RuntimeState::Audited("32.0.21030.2001".to_owned()),
             ),
             (
                 "atiadlxx.dll".to_owned(),
@@ -37,6 +37,12 @@ fn facts(agent: AgentOffer) -> LocalFacts {
 
 /// Clicks the first "Start Perfy agent" button (the Agent card's; the Sources table has one more).
 fn click_first_start(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) {
+    // Below the fold of the 900-point window with DEC-174's sizes: scrolled to first, as a user does.
+    h.query_all_by_label("Start Perfy agent")
+        .next()
+        .expect("a start button")
+        .scroll_to_me();
+    h.run();
     h.query_all_by_label("Start Perfy agent")
         .next()
         .expect("a start button")
@@ -123,7 +129,7 @@ fn without_an_agent_the_page_offers_to_start_the_installed_one() {
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         assert!(
             value_of(&h, "Agent start result")
-                .starts_with("Started perfy-agent.exe --supervise (process 4321) as you"),
+                .starts_with("Started perfy-agent.exe --supervise --replace (process 4321) as you"),
         );
     }
 }
@@ -148,6 +154,7 @@ fn the_agent_start_refusal_is_the_offer_s_own_sentence_in_both_themes() {
         for offer in [
             AgentOffer::NotInstalled,
             AgentOffer::Elevated,
+            AgentOffer::BuiltinAdministrator,
             AgentOffer::Unknown("Access is denied. (os error 5)".to_owned()),
         ] {
             let expected = offer.refusal().expect("a refusal");
@@ -172,7 +179,7 @@ fn the_agent_is_not_offered_when_missing_elevated_or_already_running() {
         (
             AgentOffer::Elevated,
             true,
-            Some("This window runs as administrator and the agent never runs elevated"),
+            Some("this window runs as administrator and the agent never runs elevated"),
         ),
         (AgentOffer::Available, false, None),
     ] {
@@ -198,11 +205,11 @@ fn the_amd_runtime_trust_and_pawnio_lines_show_the_local_checks() {
         );
         assert_eq!(
             value_of(&h, "amdadlx64.dll trust"),
-            "32.0.31041.3013, the audited build"
+            "32.0.21030.2001, an audited build"
         );
         let adl = value_of(&h, "atiadlxx.dll trust");
         assert!(
-            adl.starts_with("32.0.31100.1000, accepted by its signer and version window but not the audited build"),
+            adl.starts_with("32.0.31100.1000, accepted by its signer and version window but not an audited build"),
             "{adl}"
         );
         assert_eq!(
@@ -212,7 +219,7 @@ fn the_amd_runtime_trust_and_pawnio_lines_show_the_local_checks() {
     }
 }
 
-/// Bug class BC-480 (Y-09): an AMD runtime accepted by its signer and version window but not the audited build is
+/// Bug class BC-480 (Y-09): an AMD runtime accepted by its signer and version window but not an audited build is
 /// the normal state after a driver update (the agent loads it): plain text, as an audited one; it was in the
 /// warning colour. A rejected config.toml is something to fix: a warning dot before its line; it was plain. In
 /// both themes.
@@ -1086,7 +1093,7 @@ fn inventory_values_are_written_in_words_in_both_themes() {
             ("Modern Standby", "yes".to_owned()),
             (
                 "WSL configuration",
-                "not read: the service has no user profile".to_owned(),
+                "not read yet: Perfy's agent reads it once you are signed in".to_owned(),
             ),
         ] {
             assert_eq!(value_of(&h, row), shown, "{row}");

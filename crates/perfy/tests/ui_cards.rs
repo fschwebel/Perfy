@@ -1,7 +1,8 @@
-//! NOW-CARD-HEIGHT (BC-880): the paired cards of Now (CPU, GPU, Memory, Frame timing, Disks, Network) in one row have
-//! one height, that of the tallest, and keep it while the values change every second. Driven through the real Now
-//! page in both themes, at the widths where a row holds one, two and three cards. Each card's frame is the node
-//! `Card: <title>` (`widgets::card_name`).
+//! DEC-177 (3), replacing NOW-CARD-HEIGHT (BC-880): the cards of Now (CPU, GPU, Memory, Frame timing, Disks,
+//! Network) stand in columns by their place in that order, each column stacking its cards without a gap beside a
+//! short card, and keep their places while the values change every second. Driven through the real Now page in
+//! both themes, at widths with two columns (one far wider than the threshold, DEC-179) and one. Each card's frame
+//! is the node `Card: <title>` (`widgets::card_name`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -15,8 +16,8 @@ use perfy::ui::app::App;
 use perfy::ui::source::trace::TraceSource;
 use perfy_replay::trace::Trace;
 
-/// Window widths: three cards to a row, two, and one.
-const WIDTHS: [f32; 4] = [1920.0, 1500.0, 1100.0, 640.0];
+/// Window widths: two columns (a very wide window and a common one) and one (near the threshold and narrow).
+const WIDTHS: [f32; 4] = [2600.0, 1920.0, 1500.0, 640.0];
 
 /// `trace` with every value of every series passed through `f`.
 fn with_values(mut trace: Trace, f: impl Fn(f64) -> f64) -> Trace {
@@ -61,71 +62,111 @@ fn cards(h: &Harness<'static, App>) -> Vec<(String, egui::Rect)> {
     found
 }
 
-/// The cards grouped by row (same top edge), top to bottom.
-fn rows(cards: &[(String, egui::Rect)]) -> Vec<Vec<(String, egui::Rect)>> {
-    let mut rows: Vec<Vec<(String, egui::Rect)>> = Vec::new();
+/// The cards grouped by column (same left edge), left to right, each top to bottom.
+fn columns(cards: &[(String, egui::Rect)]) -> Vec<Vec<(String, egui::Rect)>> {
+    let mut columns: Vec<Vec<(String, egui::Rect)>> = Vec::new();
     for c in cards {
-        match rows
+        match columns
             .iter_mut()
-            .find(|r| (r[0].1.top() - c.1.top()).abs() < 1.0)
+            .find(|col| (col[0].1.left() - c.1.left()).abs() < 1.0)
         {
-            Some(row) => row.push(c.clone()),
-            None => rows.push(vec![c.clone()]),
+            Some(col) => col.push(c.clone()),
+            None => columns.push(vec![c.clone()]),
         }
     }
-    rows
+    columns.sort_by(|a, b| a[0].1.left().total_cmp(&b[0].1.left()));
+    for col in &mut columns {
+        col.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+    }
+    columns
 }
 
-/// Asserts every row has one height; returns the heights of the rows.
-fn assert_even_rows(h: &Harness<'static, App>, what: &str) -> Vec<f32> {
+/// The most room between two cards of a column, in points: the item spacing, never a gap left by a taller card
+/// beside it.
+const STACK_GAP: f32 = 12.0;
+
+/// Asserts the columns start at one top edge, stack their cards with at most [`STACK_GAP`] between them, and do
+/// not overlap; returns the columns' titles.
+fn assert_stacked(h: &Harness<'static, App>, what: &str) -> Vec<Vec<String>> {
     let cards = cards(h);
     assert!(cards.len() >= 4, "{what}: {} cards", cards.len());
-    let rows = rows(&cards);
-    for row in &rows {
-        let heights: Vec<f32> = row.iter().map(|(_, r)| r.height()).collect();
+    let columns = columns(&cards);
+    let top = columns[0][0].1.top();
+    for col in &columns {
         assert!(
-            heights.iter().all(|x| (x - heights[0]).abs() < 0.5),
-            "{what}: card heights differ in a row: {:?}",
-            row.iter()
-                .map(|(t, r)| (t.as_str(), r.height()))
-                .collect::<Vec<_>>()
+            (col[0].1.top() - top).abs() < 0.5,
+            "{what}: the columns start at different heights: {:?}",
+            columns.iter().map(|c| c[0].1.top()).collect::<Vec<_>>()
         );
+        for pair in col.windows(2) {
+            let gap = pair[1].1.top() - pair[0].1.bottom();
+            assert!(
+                (0.0..=STACK_GAP).contains(&gap),
+                "{what}: {} points between {} and {}",
+                gap,
+                pair[0].0,
+                pair[1].0
+            );
+        }
     }
-    rows.iter().map(|r| r[0].1.height()).collect()
+    for (i, a) in cards.iter().enumerate() {
+        for b in cards.iter().skip(i + 1) {
+            assert!(
+                a.1.intersect(b.1).area() < 1.0,
+                "{what}: {} overlaps {}",
+                a.0,
+                b.0
+            );
+        }
+    }
+    columns
+        .iter()
+        .map(|c| c.iter().map(|(t, _)| t.clone()).collect())
+        .collect()
 }
 
-/// The cards of a row have one height at every width, in both themes.
+/// Each column stacks its cards without a gap, at every width, in both themes; the cards keep the priority order
+/// across the columns (card `i` in column `i % n`).
 #[test]
-fn the_cards_of_a_row_have_one_height() {
+fn each_column_stacks_its_cards_without_a_gap() {
     for look in [DARK, LIGHT] {
         for width in WIDTHS {
             let h = now(fixture_trace(), look, width);
-            assert_even_rows(&h, &format!("{width} points"));
+            let columns = assert_stacked(&h, &format!("{width} points"));
+            let n = columns.len();
+            let order: Vec<String> = cards(&h).into_iter().map(|(t, _)| t).collect();
+            let mut by_place = order.clone();
+            by_place.sort_by_key(|t| {
+                columns
+                    .iter()
+                    .enumerate()
+                    .find_map(|(c, col)| col.iter().position(|x| x == t).map(|r| r * n + c))
+                    .unwrap_or(usize::MAX)
+            });
+            let first = ["CPU", "GPU", "Memory"];
+            for (title, expected) in by_place.iter().zip(first.iter().take(n)) {
+                assert_eq!(title, expected, "{width} points: {columns:?}");
+            }
         }
     }
 }
 
-/// The height of the rows does not change when the values change from one second to the next (here every value in
-/// tenths, then a third higher), and the frames stay where they are.
+/// The cards keep their places when the values change from one second to the next (here every value in tenths,
+/// then a third higher).
 #[test]
-fn the_row_height_is_fixed_while_values_change() {
+fn the_cards_keep_their_places_while_values_change() {
     for look in [DARK, LIGHT] {
         for width in WIDTHS {
             let low = now(with_values(fixture_trace(), |v| v / 10.0), look, width);
             let high = now(with_values(fixture_trace(), |v| v * 1.3), look, width);
-            assert_eq!(
-                assert_even_rows(&low, "low"),
-                assert_even_rows(&high, "high"),
-                "{width} points"
-            );
             assert_eq!(cards(&low), cards(&high), "{width} points");
         }
     }
 }
 
-/// Absurd values (NaN, infinities, huge, negative) draw with the rows still even.
+/// Absurd values (NaN, infinities, huge, negative) draw with the columns still stacked.
 #[test]
-fn absurd_values_draw_with_even_card_rows() {
+fn absurd_values_draw_with_stacked_columns() {
     let absurd: [fn(f64) -> f64; 4] = [
         |_| f64::NAN,
         |_| f64::INFINITY,
@@ -136,25 +177,7 @@ fn absurd_values_draw_with_even_card_rows() {
         for f in absurd {
             for width in WIDTHS {
                 let h = now(with_values(fixture_trace(), f), look, width);
-                assert_even_rows(&h, "absurd");
-            }
-        }
-    }
-}
-
-/// The cards of a row are side by side without overlap and fill the page's width.
-#[test]
-fn the_cards_of_a_row_share_the_width_without_overlap() {
-    for width in WIDTHS {
-        let h = now(fixture_trace(), DARK, width);
-        for row in rows(&cards(&h)) {
-            for pair in row.windows(2) {
-                assert!(
-                    pair[0].1.right() <= pair[1].1.left() + 0.5,
-                    "{width} points: {:?} / {:?}",
-                    pair[0],
-                    pair[1]
-                );
+                assert_stacked(&h, "absurd");
             }
         }
     }

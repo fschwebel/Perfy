@@ -229,6 +229,10 @@ fn hostile_case(rng: &mut perfy_testkit::Rng, case: u64, buttons: usize) -> Resu
             .with_advice(hostile::advice(rng, docs::advice()))
             .with_comparison(hostile::comparison(rng, docs::comparison()));
     }
+    // #87, #88: the history and recording settings, with the banner of a stop on every page.
+    if rng.chance(0.6) {
+        source = source.with_settings(hostile::settings(rng));
+    }
     let look = if rng.chance(0.5) { DARK } else { LIGHT };
     let width = [640.0, 1280.0, 2560.0][rng.below(3) as usize];
     let mut h = source_harness(source, look);

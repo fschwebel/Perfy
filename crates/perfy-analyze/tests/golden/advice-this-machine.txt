@@ -8,9 +8,9 @@ D1 BIOS update: advised (Warning, cost free, confidence Medium)
     - inventory bios.date: 2025-02-14
     - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
     - inventory cpu.microcode: 0x0B404027
-    - derived BIOS age: 656 days on 2026-10-04
+    - derived BIOS age: 597 days on 2026-10-04
     - inventory board.manufacturer: Micro-Star International Co., Ltd.
-    - fact BIOS release known for this board: at least 1.A90 dated 2026-05-12 existed on 2026-10-06; a newer one may exist (official MSI BIOS release notes and user guides on download-2.msi.com)
+    - fact BIOS release known for this board: at least 1.A80 dated 2026-01-08 existed on 2026-10-06; a newer one may exist (official MSI BIOS release notes and user guides on download-2.msi.com)
     - fact first fixed microcode for this CPU: 0x0B404032, AMD-SB-7033 (EntrySign) (ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; revision number from secondary sources)
   Actions:
     1. Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network access; the facts file can be outdated).
@@ -78,14 +78,14 @@ D8 Machine security hygiene: advised (Warning, cost free, confidence High)
     1. Fix the ACL of C:\ExampleSDK\1.0\Bin with the staged fix-path-acl.ps1 (it backs up the SDDL, removes the non-administrator write entry and can be reverted), or remove the folder from the machine PATH.
   Notes:
     - 1 PATH folder is writable by service accounts only (C:\Program Files\ExampleVendor\Agent): only that service's code could plant files there; information, not a security problem.
-    - Loaded third-party drivers with a CVE history (for example MsIo64 and NTIOLib) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+    - Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked yet.
 
 D6 SMR hard disk and SATA link: watching (Info, cost free, confidence High)
   WDC WD60EZAZ-00SF3B0 uses shingled recording (SMR); Perfy watches it while you play and write to it, and the gaming and disk advice decide whether moving games to the NVMe drive is advised; the CRC count of WDC WD60EZAZ-00SF3B0 (746, unchanged since 2026-09-27) is historical; Perfy alerts only if it rises. Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
   Evidence:
     - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-09-27, 746 on 2026-10-04
     - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
-    - fact SMR drive WD80EAAZ: rated workload < 55 TB/year (Western Digital manual, as of 2026-10-03, valid until 2027-01-01)
+    - fact SMR drive WDC WD60EZAZ: Western Digital SMR disclosure (2020), as of 2026-10-03, valid until 2027-01-01
 
 D3 Smart Access Memory (Resizable BAR): ok (Info, cost free, confidence High)
   Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence high: the BAR size is read from the card's resources, and Windows reports which adapter is discrete.
@@ -115,9 +115,9 @@ D9 Memory slot population: ok (Info, cost free, confidence Medium)
     - inventory memory.slots: 4
     - derived board slots from memory.slot.<j>.{locator,bank,populated}: DIMMA1 (channel A, empty); DIMMA2 (channel A, populated); DIMMB1 (channel B, empty); DIMMB2 (channel B, populated)
     - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
-    - fact slots the board prefers for two modules: DIMMA2 and DIMMB2 (MSI MPG X870E CARBON WIFI user guide, p. 31, DDR5 DIMM slots: "Always insert memory modules in the DIMMA2 slot first", as of 2026-10-04, valid until 2027-01-02; partially verified: DIMMA2 first is the guide's text (read 2026-10-04); the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read)
+    - fact slots the board prefers for two modules: DIMMA2 and DIMMB2 (MSI AM5 user guide, DDR5 DIMM slots: "Always insert memory modules in the DIMMA2 slot first", as of 2026-10-04, valid until 2027-01-02; partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read)
   Notes:
-    - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the guide's text (read 2026-10-04); the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
+    - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
 
 D5 X3D configuration: ok (Info, confidence Medium)
   The 9950X3D configuration that lets Windows park the second CCD for games is in place. Confidence medium: the settings are read from Windows, and the requirements come from community guidance, not from an AMD document.

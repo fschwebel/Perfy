@@ -390,10 +390,11 @@ enum Got {
 const DEVICE_SOURCES: [&str; 5] = ["kraken", "nvme", "ata", "wlan", "battery"];
 
 /// The sources whose `NotPresent` means that the hardware they read is not in this computer although the component
-/// may be ([`LIBRARY_FINDS_NO_GPU`]: no GPU of the library's vendor; [`NO_ENERGY_METER`]): counted as no device in
-/// the source summaries (DEC-167), but not [`Got::Absent`] for the Hardware support card, which asks the GPU
-/// libraries only for a GPU of their vendor and keeps the energy meter's line.
-const NO_HARDWARE_SOURCES: [&str; 4] = ["nvml", "adlx", "adl", "emi"];
+/// may be ([`LIBRARY_FINDS_NO_GPU`]: no GPU of the library's vendor; [`NO_ENERGY_METER`]; the Ryzen Master SDK's
+/// folder, which setup configures on an AMD CPU only, item 211): counted as no device in the source summaries
+/// (DEC-167), but not [`Got::Absent`] for the Hardware support card, which asks the GPU libraries only for a GPU of
+/// their vendor, the Ryzen Master SDK only on an AMD CPU, and keeps the energy meter's line.
+const NO_HARDWARE_SOURCES: [&str; 5] = ["nvml", "adlx", "adl", "emi", "rmsdk"];
 
 /// Whether `status` says that this computer has no such device: Unavailable with `NotPresent` from a device source
 /// or from a GPU library or the energy meter that finds no hardware (DEC-167). The source summaries of Sensors &
@@ -422,25 +423,27 @@ const PASSING: [ReasonCode; 9] = [
     ReasonCode::PartRestarting,
 ];
 
-/// The sentence of an optional part that is not installed, with what installing it adds.
-pub const BROKER_FOR_PAWNIO: &str = "The Perfy broker service, the Hardware broker feature of the Perfy installer, \
-                                     is not installed or not running; Perfy reads this through it and PawnIO.";
-pub const BROKER_FOR_RMSDK: &str = "The Perfy broker service, the Hardware broker feature of the Perfy installer, \
-                                    is not installed or not running; Perfy reads this through it and the AMD Ryzen \
-                                    Master Monitoring SDK.";
+/// The sentence of an optional part that is not installed, with what installing it adds. The names are the setup's
+/// (item 211, DEC-194): the hardware sensors service and Frame timing, both check boxes of Modify for Perfy in
+/// Settings > Apps.
+pub const BROKER_FOR_PAWNIO: &str = "Perfy's hardware sensors service is not installed or not running; Perfy reads \
+                                     this through it and PawnIO. Modify for Perfy in Settings > Apps adds it.";
+pub const BROKER_FOR_RMSDK: &str = "Perfy's hardware sensors service is not installed or not running; Perfy reads \
+                                    this through it and AMD's Ryzen Master Monitoring SDK. Modify for Perfy in \
+                                    Settings > Apps adds it.";
 /// The sentence of a broker source the status does not list: the service lists them whenever the broker service
 /// is installed (`source_names::BROKER_SOURCES`), so it is not.
-pub const BROKER_MISSING: &str = "The Perfy broker service, the Hardware broker feature of the Perfy installer, is \
-                                  not installed; installing it adds this.";
-pub const BROKER_MISSING_FOR_RMSDK: &str = "The Perfy broker service, the Hardware broker feature of the Perfy \
-                                            installer, is not installed; Perfy reads this through it and the AMD \
-                                            Ryzen Master Monitoring SDK.";
+pub const BROKER_MISSING: &str = "Perfy's hardware sensors service is not installed; Modify for Perfy in Settings > \
+                                  Apps adds it.";
+pub const BROKER_MISSING_FOR_RMSDK: &str = "Perfy's hardware sensors service is not installed; Perfy reads this \
+                                            through it and AMD's Ryzen Master Monitoring SDK. Modify for Perfy in \
+                                            Settings > Apps adds it.";
 pub const PAWNIO_MISSING: &str =
     "PawnIO is not installed or its driver is not running; installing PawnIO adds this.";
 pub const RMSDK_MISSING: &str =
     "The AMD Ryzen Master Monitoring SDK is not installed; installing it adds this.";
-pub const PRESENTMON_MISSING: &str = "PresentMon, the Frame timing feature of the Perfy installer, is not \
-                                      installed; installing it adds this.";
+pub const PRESENTMON_MISSING: &str = "PresentMon, the Frame timing component of Perfy's setup, is not \
+                                      installed; Modify for Perfy in Settings > Apps adds it.";
 pub const AMD_DRIVER_MISSING: &str =
     "The AMD graphics driver is not installed; installing it adds this.";
 pub const NVIDIA_DRIVER_MISSING: &str =
@@ -1065,9 +1068,25 @@ fn intel_cpu(b: &mut Builder<'_>, family: Option<u32>, model: Option<u32>) {
                 );
             }
         }
+        // Item 221: while the module is not pinned, the hardware sensors service and PawnIO read nothing of an Intel
+        // CPU, so the line does not send the user to install them (a tester's Intel laptop, 2026-11-11).
+        _ if !intel_msr::MODULE_PINNED => {
+            b.line("intel-msr", LineKind::Missing, intel_msr_silent(false))
+        }
         other => b.report(&other, "pawnio", item("intel-msr", what)),
     }
 }
+
+/// Whether the inventory says this computer is a laptop: a lid (`system.lid`) or a system battery that is not a
+/// UPS (`crate::ui::facts::laptop`).
+fn is_laptop(input: &Input) -> bool {
+    crate::ui::facts::laptop(|k| input.fact(k))
+}
+
+/// The board sensors line of a laptop that reads none (item 221): a laptop's embedded controller runs its fans and
+/// holds its sensors, and Perfy does not read it; the hardware sensors service would not change that.
+pub const LAPTOP_BOARD: &str = "Temperatures, voltages and fans: not read. On a laptop the embedded controller runs \
+                                the fans and holds these sensors, and Perfy does not read it.";
 
 /// One GPU of the inventory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1296,7 +1315,13 @@ fn board(b: &mut Builder<'_>) {
     .collect::<Vec<_>>()
     .join(" ");
     let what = "Temperatures, voltages and fans";
-    match b.probe("pawnio", &|m| m.starts_with("board.")) {
+    let got = b.probe("pawnio", &|m| m.starts_with("board."));
+    if is_laptop(input) && !matches!(got, Got::Delivers | Got::Degraded(_)) {
+        b.not_supported = true;
+        b.line("chip", LineKind::Missing, LAPTOP_BOARD.to_owned());
+        return;
+    }
+    match got {
         Got::Silent => {
             b.not_supported = true;
             b.line(
@@ -1598,7 +1623,7 @@ mod tests {
             detail: String::new(),
         };
         for source in [
-            "kraken", "nvme", "ata", "wlan", "battery", "nvml", "adlx", "adl", "emi",
+            "kraken", "nvme", "ata", "wlan", "battery", "nvml", "adlx", "adl", "emi", "rmsdk",
         ] {
             assert!(
                 no_device(source, &unavailable(ReasonCode::NotPresent)),
@@ -1620,7 +1645,7 @@ mod tests {
                 assert!(!no_device(source, &other), "{source}: {other:?}");
             }
         }
-        for source in ["pawnio", "rmsdk", "presentmon", "pdh", "", "<b>nvml</b>"] {
+        for source in ["pawnio", "presentmon", "pdh", "", "<b>nvml</b>"] {
             assert!(
                 !no_device(source, &unavailable(ReasonCode::NotPresent)),
                 "{source}"
@@ -2063,12 +2088,18 @@ mod tests {
     fn an_intel_machine_without_the_broker_is_partial_with_its_reasons() {
         let s = assess(&intel_without_broker());
         assert_eq!(state(&s, Component::Cpu), State::Partial);
+        // Item 221: the IntelMSR module is not pinned, so the line says that this version does not read it,
+        // and does not send the user to install the service.
         let msr = text_of(&s, "cpu.intel-msr");
+        assert_eq!(msr, intel_msr_silent(false));
+        assert!(!msr.contains("Modify for Perfy"), "{msr}");
+        // Item 211: nothing about AMD's SDK on an Intel CPU, whatever the rmsdk source says.
         assert!(
-            msr.starts_with("Temperatures, throttle reasons and power limits: not read.")
-                && msr.contains("Hardware broker feature")
-                && msr.contains("PawnIO"),
-            "{msr}"
+            s.rows
+                .iter()
+                .flat_map(|r| r.lines.iter())
+                .all(|l| !l.text.contains("Ryzen Master")),
+            "{s:#?}"
         );
         // The 13900K has a row in the facts table, from offline knowledge.
         assert!(text_of(&s, "cpu.facts").contains("not checked at the vendor page"));
@@ -2078,12 +2109,12 @@ mod tests {
         assert_eq!(state(&s, Component::Gpu), State::Partial);
         assert!(text_of(&s, "memory.dimm").contains("AMD chipsets only"));
         assert_eq!(state(&s, Component::Board), State::Partial);
-        assert!(text_of(&s, "board.chip").contains("Hardware broker feature"));
+        assert!(text_of(&s, "board.chip").contains("hardware sensors service"));
         assert_eq!(state(&s, Component::Cooler), State::Absent);
         assert_eq!(state(&s, Component::Storage), State::Supported);
         assert_eq!(state(&s, Component::Network), State::Supported);
         assert_eq!(state(&s, Component::Frames), State::Partial);
-        assert!(text_of(&s, "frames.presentmon").contains("Frame timing feature"));
+        assert!(text_of(&s, "frames.presentmon").contains("Frame timing component"));
         assert_eq!(
             s.notice().as_deref(),
             Some(
@@ -2092,6 +2123,31 @@ mod tests {
              why."
             )
         );
+    }
+
+    /// Item 221: on a laptop (a lid, or a system battery) the board sensors are the embedded controller's, which
+    /// Perfy does not read: Not supported, with that reason, never "install the service"; a desktop keeps its line.
+    #[test]
+    fn a_laptops_board_sensors_are_not_supported_without_sending_the_user_to_install() {
+        for laptop in [("system.lid", "yes"), ("battery.count", "1")] {
+            let mut input = intel_without_broker();
+            input.facts = Some(facts(&[
+                ("cpu.name", "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz"),
+                ("cpu.vendor", "GenuineIntel"),
+                ("board.manufacturer", "LENOVO"),
+                ("board.product", "20M8L38033"),
+                laptop,
+            ]));
+            let s = assess(&input);
+            assert_eq!(
+                state(&s, Component::Board),
+                State::NotSupported,
+                "{laptop:?}"
+            );
+            assert_eq!(text_of(&s, "board.chip"), LAPTOP_BOARD);
+        }
+        let desktop = assess(&intel_without_broker());
+        assert!(text_of(&desktop, "board.chip").contains("hardware sensors service"));
     }
 
     /// The AMD runtime that a machine without an AMD GPU lacks is not asked for.

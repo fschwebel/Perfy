@@ -4,10 +4,11 @@
 //!
 //! SG3a decision D1 (option B, `docs/design/security-architecture.md` section 3): the agent accepts both runtimes
 //! by catalog signer and version window ([`WINDOW_ADLX`], [`WINDOW_ADL`]). The link rule, the admin-only folders,
-//! the held handle and the module audits are unchanged. The audited SHA-256 values are markers: a newer build of
+//! the held handle and the module audits are unchanged. The audited SHA-256 values are markers: another build of
 //! the branch is loaded and reported as not audited (the agent's log, the dump, the collector's `doctor`). The
-//! [`ADLX`] and [`ADL`] hash pins remain for the hw test of the audited build. Hash pins stay mandatory for vendor
-//! code of SYSTEM, service and elevated processes (`perfy_win::vendor::signer_path_allowed`).
+//! window's markers are those of every audited build; the [`ADLX`] and [`ADL`] hash pins (the latest audited
+//! build) remain for the hw test. Hash pins stay mandatory for vendor code of SYSTEM, service and elevated
+//! processes (`perfy_win::vendor::signer_path_allowed`).
 
 use perfy_model::amd_runtime as trust;
 use perfy_win::pe::FileVersion;
@@ -22,11 +23,14 @@ pub const ADL_DLL: &str = trust::ADL_DLL;
 /// Leaf signer of the catalog that lists the AMD driver files (`docs/design/security-architecture.md` §3).
 pub const DRIVER_SIGNER: &str = trust::SIGNER;
 
-/// Numeric file version of both runtimes in driver package 32.0.31041.3013 (the ADLX product version,
-/// 1.5.0.124, is what `ADLXQueryFullVersion` returns).
+/// Numeric file version of both runtimes in driver package 32.0.32015.7029, the latest audited build (the ADLX
+/// product version, 1.5.0.124, is what `ADLXQueryFullVersion` returns).
 pub const DRIVER_FILE_VERSION: FileVersion = FileVersion(trust::AUDITED_BUILD);
 
-/// `amdadlx64.dll` of the audited build, as a hash pin.
+/// The window's minimum: the first audited build, 32.0.31041.3013.
+pub const MIN_FILE_VERSION: FileVersion = FileVersion(trust::MIN_BUILD);
+
+/// `amdadlx64.dll` of the latest audited build, as a hash pin.
 pub const ADLX: Expected<'static> = Expected {
     sha256: trust::ADLX_SHA256,
     version: DRIVER_FILE_VERSION,
@@ -34,7 +38,7 @@ pub const ADLX: Expected<'static> = Expected {
     signer: DRIVER_SIGNER,
 };
 
-/// `atiadlxx.dll` of the audited build, as a hash pin.
+/// `atiadlxx.dll` of the latest audited build, as a hash pin.
 pub const ADL: Expected<'static> = Expected {
     sha256: trust::ADL_SHA256,
     version: DRIVER_FILE_VERSION,
@@ -42,22 +46,22 @@ pub const ADL: Expected<'static> = Expected {
     signer: DRIVER_SIGNER,
 };
 
-/// The signer window of a runtime whose audited hash is `audited`.
+/// The signer window of a runtime whose audited hashes are `audited`.
 pub const fn window(audited: &'static [[u8; 32]]) -> SignerWindow<'static> {
     SignerWindow {
         signature: SignatureKind::Catalog,
         signer: DRIVER_SIGNER,
         branch: trust::BRANCH,
-        min: DRIVER_FILE_VERSION,
+        min: MIN_FILE_VERSION,
         ends_unix_s: trust::WINDOW_ENDS,
         audited,
     }
 }
 
-/// `amdadlx64.dll` by catalog signer and version window; the audited hash is a marker.
-pub const WINDOW_ADLX: SignerWindow<'static> = window(&[trust::ADLX_SHA256]);
-/// `atiadlxx.dll` by catalog signer and version window; the audited hash is a marker.
-pub const WINDOW_ADL: SignerWindow<'static> = window(&[trust::ADL_SHA256]);
+/// `amdadlx64.dll` by catalog signer and version window; the audited hashes are markers.
+pub const WINDOW_ADLX: SignerWindow<'static> = window(trust::ADLX_MARKERS);
+/// `atiadlxx.dll` by catalog signer and version window; the audited hashes are markers.
+pub const WINDOW_ADL: SignerWindow<'static> = window(trust::ADL_MARKERS);
 
 #[cfg(test)]
 mod tests {
@@ -99,14 +103,20 @@ mod tests {
             assert_eq!(pin.version, DRIVER_FILE_VERSION);
             assert_eq!(window.signature, SignatureKind::Catalog);
             assert_eq!(window.signer, DRIVER_SIGNER);
-            assert_eq!(window.min, DRIVER_FILE_VERSION);
+            assert_eq!(window.min, MIN_FILE_VERSION);
+            assert!(
+                window.min <= pin.version,
+                "the pinned build is in the window"
+            );
             assert_eq!(
                 window.branch,
                 [DRIVER_FILE_VERSION.0[0], DRIVER_FILE_VERSION.0[1]]
             );
             assert_eq!(window.ends_unix_s, trust::WINDOW_ENDS);
-            assert_eq!(window.audited, &[pin.sha256]);
+            assert_eq!(window.audited.first(), Some(&pin.sha256));
         }
+        assert_eq!(WINDOW_ADLX.audited, trust::ADLX_MARKERS);
+        assert_eq!(WINDOW_ADL.audited, trust::ADL_MARKERS);
         assert_ne!(ADLX.sha256, ADL.sha256);
     }
 }

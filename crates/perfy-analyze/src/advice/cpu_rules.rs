@@ -7,6 +7,7 @@
 
 use super::cpus::{self, CpuMatch, CpuVendor};
 use super::inputs::{IgpuUse, PowerLimitSummary, Telemetry};
+use super::lookback::CPU_DAYS;
 use super::rules::{BALANCED_GUID, Gather, Inv, NOT_READ, cpu_row, cpu_vendor};
 use super::value::{self, gib_text};
 use super::words;
@@ -136,7 +137,7 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
         .filter(|u| u.usable());
     let Some(u) = usage else {
         g.missing.push(format!(
-            "telemetry gpu.util.3d of the integrated GPU (gpu.{igpu}) over the last 7 days"
+            "telemetry gpu.util.3d of the integrated GPU (gpu.{igpu}) over the last {CPU_DAYS} days"
         ));
         item.confidence = None;
         item.summary = format!(
@@ -184,20 +185,40 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
         words::pct(u.mean_3d),
         words::duration(u.active_seconds)
     );
-    item.actions = vec![
+    // 221c: on a laptop processor the integrated graphics usually draw the built-in screen, also with a discrete GPU.
+    let laptop = cpu_row(inv).filter(|m| m.spec.mobile());
+    if let Some(m) = laptop {
+        g.evidence
+            .push(Evidence::fact("CPU facts table", m.summary()));
+    }
+    item.actions = vec![if laptop.is_some() {
+        "If the laptop's BIOS has an integrated graphics memory option (often called UMA frame buffer size), set it \
+         to its minimum. Do not turn the integrated graphics off: on most laptops they draw the built-in screen."
+            .to_owned()
+    } else {
         "Set the integrated graphics memory option in the BIOS (often called UMA frame buffer size) to its \
          minimum, or turn the integrated graphics off, if no screen is connected to the board's video outputs."
-            .to_owned(),
-    ];
+            .to_owned()
+    }];
     item.ceiling = Some(format!(
         "Up to {} more RAM for Windows, the size of the reservation.",
         gib_text(reserve)
     ));
+    if laptop.is_none() {
+        item.notes.push(IGPU_OFF_FALLBACK.to_owned());
+    }
     if !g.missing.is_empty() {
         item.notes.push(NOT_READ.to_owned());
     }
     g.finish(item)
 }
+
+/// What turning the integrated graphics off takes away, and the ways back (#143): the board's video outputs no
+/// longer give a picture when the graphics card stays black, as it did once after a driver update.
+pub const IGPU_OFF_FALLBACK: &str = "With the integrated graphics off, the board's video outputs show nothing: if \
+     the graphics card ever stays black (after a driver update, for example), restart the PC; the BIOS screen and \
+     Windows Safe Mode use the card without its driver, and clearing the BIOS settings (CMOS) turns the integrated \
+     graphics on again.";
 
 /// A reservation in GiB from 1 GiB, otherwise in MiB.
 fn reserve_text(b: u64) -> String {
@@ -467,6 +488,58 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
             return g.finish(item);
         }
     }
+    // CPU-SUPPORT (2026-11-09): the check and its step (the board's Intel default profile) are of desktop boards; a
+    // server processor's limits are the platform's, and Intel publishes its TDP only.
+    if let Some(m) = cpu_row(inv).filter(|m| m.spec.server()) {
+        g.evidence
+            .push(Evidence::fact("CPU facts table", m.summary()));
+        item.state = State::NotApplicable;
+        item.confidence = Some(ConfidenceClass::High);
+        item.why = Some("the processor's model is read from the firmware".to_owned());
+        item.summary = format!(
+            "The {} is a server processor: its power limits are set by the server's firmware, and Intel's desktop \
+             default profiles do not apply to it, so this check does not apply.",
+            m.name()
+        );
+        return g.finish(item);
+    }
+    // 221c (cpu-support.md §1.2): a laptop processor's limits are set by the PC maker for the machine's cooling and
+    // power supply, often per performance mode; Intel's figures and the board's desktop default profile do not apply.
+    if let Some(m) = cpu_row(inv).filter(|m| m.spec.mobile()) {
+        g.evidence
+            .push(Evidence::fact("CPU facts table", m.summary()));
+        item.state = State::NotApplicable;
+        item.confidence = Some(ConfidenceClass::High);
+        item.why = Some("the processor's model is read from the firmware".to_owned());
+        let read = limits.filter(|l| l.has_data()).and_then(|l| {
+            let pl1 = l.pl1_w.filter(|v| v.is_finite() && *v > 0.0);
+            let pl2 = l.pl2_w.filter(|v| v.is_finite() && *v > 0.0);
+            (pl1.is_some() || pl2.is_some()).then(|| {
+                let span = format!(
+                    "latest value; {} with the processor's registers read",
+                    words::duration(l.throttle_seconds)
+                );
+                for (series, v) in [("cpu.pl1.limit", pl1), ("cpu.pl2.limit", pl2)] {
+                    if let Some(v) = v {
+                        g.evidence
+                            .push(Evidence::telemetry(series, format!("{v:.3} W, {span}")));
+                    }
+                }
+                format!(
+                    " The PC maker sets {} on this machine.",
+                    limits_text(pl1, pl2)
+                )
+            })
+        });
+        item.summary = format!(
+            "The {} is a laptop processor: the PC maker sets its power limits for the machine's cooling and power \
+             supply, often per performance mode, and Intel's desktop default profiles do not apply to it, so this \
+             check does not apply.{}",
+            m.name(),
+            read.unwrap_or_default()
+        );
+        return g.finish(item);
+    }
     let Some(l) = limits.filter(|l| l.has_data()) else {
         // CS-D7: most Intel machines have no PawnIO; an insufficient-evidence card on each would be noise.
         item.state = State::NotApplicable;
@@ -641,7 +714,8 @@ fn intel_figure(m: CpuMatch) -> Option<(String, String)> {
             format!("Intel's maximum turbo power for the {}", m.name()),
             format!("{turbo_w} W"),
         )),
-        cpus::Power::Amd { .. } => None,
+        // A server row gives the TDP only: no figure for PL1 or PL2.
+        cpus::Power::Amd { .. } | cpus::Power::Server { .. } => None,
     }
 }
 

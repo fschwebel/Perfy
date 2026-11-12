@@ -236,9 +236,6 @@ pub fn parse_price(text: &str) -> Result<Option<f64>, &'static str> {
     }
 }
 
-/// The `psu` value PWR-2 wrote for the only model it knew, the be quiet! Dark Power 13 1000 W (migrated, DEC-146).
-const LEGACY_DARK_POWER_13: &str = "bequiet_dark_power_13_1000";
-
 impl PowerSetting {
     fn from_doc(doc: &toml_subset::Document, note: &mut Option<String>) -> PowerSetting {
         use perfy_model::power;
@@ -268,9 +265,9 @@ impl PowerSetting {
                 None => *note = Some("preferences: the power supply is invalid".to_owned()),
             }
         } else {
-            // Before DEC-146 (PWR-2): `psu` named a model or "tier" (with `tier` and `rated_w`). The only model
-            // was the Dark Power 13 1000 W, now 1000 W with the 80 PLUS Titanium certification; the migration is
-            // silent, and the file is rewritten in the new form when the window next saves.
+            // Before DEC-146 (PWR-2): `psu` was "tier" (with `tier` and `rated_w`) or a model entry. A tier is
+            // migrated silently, and the file is rewritten in the new form when the window next saves; a model
+            // entry is no longer read (#198).
             match get_str(t, "psu") {
                 None | Some("not_set") => {}
                 Some("tier") => {
@@ -282,12 +279,6 @@ impl PowerSetting {
                                 Some("preferences: the power supply tier is invalid".to_owned());
                         }
                     }
-                }
-                Some(LEGACY_DARK_POWER_13) => {
-                    s.psu = PsuChoice::Certified {
-                        certification: power::Certification::Plus80(power::Tier::Titanium),
-                        rated_w: 1000,
-                    };
                 }
                 Some(_) => *note = Some("preferences: unknown power supply model".to_owned()),
             }
@@ -360,6 +351,8 @@ fn support_key(key: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ViewState {
     pub text_size: TextSize,
+    /// Where the accent colour comes from (DEC-175): `[view] accent`, written when it is not the default.
+    pub accent: crate::ui::accent::Source,
     /// The key of the page shown (`app::Page::key`); `None`: the first page.
     pub page: Option<String>,
     pub window: Option<WindowRect>,
@@ -440,6 +433,13 @@ impl ViewState {
                 None => *note = Some("preferences: unknown text size".to_owned()),
             },
             Some(_) => *note = Some("preferences: text_size is not a number".to_owned()),
+        }
+        match get_str(v, "accent") {
+            None => {}
+            Some(key) => match crate::ui::accent::Source::from_key(key) {
+                Some(source) => view.accent = source,
+                None => *note = Some("preferences: unknown accent colour".to_owned()),
+            },
         }
         view.page = get_str(v, "page").map(str::to_owned);
         let w = doc.table("window");
@@ -537,6 +537,9 @@ impl ViewState {
             "text_size",
             Value::Scalar(Scalar::Integer(i64::from(self.text_size.percent()))),
         )];
+        if self.accent != crate::ui::accent::Source::default() {
+            v.push(entry("accent", string(self.accent.key())));
+        }
         if let Some(page) = &self.page {
             v.push(entry("page", string(page)));
         }
@@ -828,6 +831,25 @@ mod tests {
         assert_eq!(Prefs::parse("other = 1\n").0, Prefs::default());
     }
 
+    /// DEC-175: the accent source round-trips through the `[view]` table; the default (Windows) is not written, and
+    /// an unknown value falls back to it with a note.
+    #[test]
+    fn the_accent_source_round_trips_and_its_default_is_not_written() {
+        use crate::ui::accent::Source;
+        let perfy = ViewState {
+            accent: Source::Perfy,
+            ..ViewState::default()
+        };
+        let text = document_text(&Prefs::default(), &perfy).expect("writable");
+        assert!(text.contains("accent = \"perfy\""), "{text}");
+        assert_eq!(parse_all(&text).1, perfy);
+        let text = document_text(&Prefs::default(), &ViewState::default()).expect("writable");
+        assert!(!text.contains("accent"), "{text}");
+        let (_, view, note) = parse_all("[view]\naccent = \"purple\"\n");
+        assert_eq!(view.accent, Source::Windows);
+        assert_eq!(note.as_deref(), Some("preferences: unknown accent colour"));
+    }
+
     /// UIR-36: the text size round-trips through the `[view]` table; an unknown size falls back with a note, and
     /// a file without the table (written before) still gives its preferences.
     #[test]
@@ -1051,14 +1073,14 @@ mod tests {
             .psu()
             .expect("a psu");
         assert_eq!(
-            (psu.certification, psu.rated_w()),
-            (Certification::ALL[9], 750.0)
+            (psu.certification(), psu.rated_w()),
+            (Some(Certification::ALL[9]), 750.0)
         );
     }
 
-    /// DEC-146: a `[power]` table written before it (PWR-2) is read as the new setting without a note: the Dark
-    /// Power 13 1000 W is 1000 W with 80 PLUS Titanium, an 80 PLUS tier keeps its tier and rated power, "not set"
-    /// stays so, the price and its unit are kept, and saving writes the new form only.
+    /// DEC-146: a `[power]` table written before it (PWR-2) is read as the new setting without a note: an 80 PLUS
+    /// tier keeps its tier and rated power, "not set" stays so, the price and its unit are kept, and saving
+    /// writes the new form only.
     #[test]
     fn an_older_power_setting_is_migrated_without_a_note() {
         use perfy_model::power::{Certification, Tier};
@@ -1067,7 +1089,7 @@ mod tests {
             rated_w: 1000,
         };
         let (_, view, note) = parse_all(
-            "[power]\npsu = \"bequiet_dark_power_13_1000\"\nprice_per_kwh = 0.25\nprice_unit = \"EUR\"\n",
+            "[power]\npsu = \"tier\"\ntier = \"titanium\"\nrated_w = 1000\nprice_per_kwh = 0.25\nprice_unit = \"EUR\"\n",
         );
         assert_eq!(note, None);
         assert_eq!(view.power.psu, titanium);
@@ -1077,7 +1099,7 @@ mod tests {
         assert_eq!(psu.curve().key, "80plus_titanium");
         let saved = document_text(&Prefs::default(), &view).expect("writable");
         assert!(
-            !saved.contains("bequiet") && !saved.contains("psu ="),
+            !saved.contains("tier =") && !saved.contains("psu ="),
             "{saved}"
         );
         assert_eq!(parse_all(&saved), (Prefs::default(), view, None));

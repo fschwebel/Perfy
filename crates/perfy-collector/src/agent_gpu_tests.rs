@@ -223,6 +223,20 @@ fn the_agents_gpu_status_is_the_source_status() {
             },
             ReasonCode::DisabledByConfig,
         ),
+        // L-1 (security review of #120): only the collector derives StopNotRecorded; from an agent it is Transient.
+        (
+            SourceStatus::Unavailable {
+                reason: ReasonCode::StopNotRecorded,
+                detail: "PawnioDisabled not written".to_owned(),
+            },
+            ReasonCode::Transient,
+        ),
+        (
+            SourceStatus::Disabled {
+                reason: ReasonCode::StopNotRecorded,
+            },
+            ReasonCode::Transient,
+        ),
     ] {
         f.hub.apply(id, AgentMessage::GpuStatus(status)).unwrap();
         assert_eq!(

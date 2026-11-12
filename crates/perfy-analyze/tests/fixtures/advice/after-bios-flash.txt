@@ -1,4 +1,4 @@
-# Inventory fixture "after a BIOS flash": the M2b keys (generalised and scrubbed as in this-machine-m2b.txt, with the
+# Inventory fixture "after a BIOS flash": the M2b keys of the reference desktop (as in this-machine-m2b.txt, with the
 # service-SID verdict of the newer collector) plus the proposed M7a keys (advisor.md section 11) carrying the
 # values of advisor.md section 3 (BIOS 2025-02-14, microcode 0x0B404027, 2 x F5-6000J3040G32GX2-FX5 at 4800 MT/s).
 # Then flashed to the newest BIOS: Re-Size BAR and EXPO back to their defaults, Game Mode turned off.

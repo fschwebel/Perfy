@@ -667,30 +667,55 @@ const COOLING_PREROLL_US: i64 = 15 * 60 * 1_000_000;
 /// The package clock and temperature series the cross scan reads (COOLING-REF, DEC-152).
 #[derive(Debug, Default)]
 struct ClockSeries {
-    freq: Vec<perfy_model::identity::SeriesId>,
+    /// `cpu.freq.actual` of each package, with its package number.
+    freq: Vec<(u16, perfy_model::identity::SeriesId)>,
+    /// #193: `cpu.busy` of each package, which package's clock is the package clock on several packages.
+    busy: Vec<(u16, perfy_model::identity::SeriesId)>,
     temp: Vec<perfy_model::identity::SeriesId>,
     /// N3V-F05: the temperature limits the plateau rule compares the temperature with: Intel's `cpu.temp.limit`
     /// (broker) and the Ryzen Master SDK's cHTC limit `cpu.htc.limit`.
     limit: Vec<perfy_model::identity::SeriesId>,
 }
 
-/// Per UTC second: the package actual frequency (MHz) and the highest package temperature read (°C).
+/// Per UTC second: the package actual frequency (MHz, the clock package's, [`clock_of`]) and the highest package
+/// temperature read (°C).
 type Clocks = BTreeMap<i64, (Option<f64>, Option<f64>)>;
 
+/// The package number of a CPU package entity (`cpu/pkgP`, `P` a canonical decimal as the keys are written, #193).
+fn package_of(entity: &str) -> Option<u16> {
+    let p = entity.strip_prefix("cpu/pkg")?;
+    let canonical =
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && (p == "0" || !p.starts_with('0'));
+    canonical.then(|| p.parse().ok()).flatten()
+}
+
+/// Each package's (load, clock MHz) of one second, by package number.
+type PackageClocks = BTreeMap<u16, (Option<f64>, Option<f64>)>;
+
+/// The clock of a second from each package's (load, clock MHz), by package number (#193): the clock package's, as
+/// the classifier reads it (`signals::busiest_clock`: the busiest package with a clock reading).
+fn clock_of(readings: &PackageClocks) -> Option<f64> {
+    let readings: Vec<(Option<f64>, Option<f64>)> = readings.values().copied().collect();
+    let i = perfy_analyze::signals::busiest_clock(&readings)?;
+    readings.get(i).and_then(|(_, clock)| *clock)
+}
+
 impl ClockSeries {
-    /// `cpu.freq.actual` of package 0, and its temperatures: Tctl (Ryzen Master SDK or PawnIO) and Intel's
-    /// `cpu.temp.package`, and their limits.
+    /// `cpu.freq.actual` and `cpu.busy` of every package (#184, #193: the classifier reads the busiest package's
+    /// clock), and their temperatures: Tctl (Ryzen Master SDK or PawnIO) and Intel's `cpu.temp.package`, and their
+    /// limits.
     fn of(entries: &[SeriesEntry]) -> ClockSeries {
-        let pkg = |e: &SeriesEntry| e.entity == "cpu/pkg0";
-        let ids = |metrics: &[&str]| {
+        let numbered = |metrics: &[&str]| -> Vec<(u16, perfy_model::identity::SeriesId)> {
             entries
                 .iter()
-                .filter(|e| pkg(e) && metrics.contains(&e.metric.as_str()))
-                .map(|e| e.id)
+                .filter(|e| metrics.contains(&e.metric.as_str()))
+                .filter_map(|e| Some((package_of(&e.entity)?, e.id)))
                 .collect()
         };
+        let ids = |metrics: &[&str]| numbered(metrics).into_iter().map(|(_, id)| id).collect();
         ClockSeries {
-            freq: ids(&["cpu.freq.actual"]),
+            freq: numbered(&["cpu.freq.actual"]),
+            busy: numbered(&["cpu.busy"]),
             temp: ids(&["cpu.tctl", "cpu.temp.package"]),
             limit: ids(&["cpu.temp.limit", "cpu.htc.limit"]),
         }
@@ -727,6 +752,7 @@ impl ClockSeries {
     }
 
     /// [`ClockSeries::read`], keeping only the seconds `keep` accepts (N3C-F11), and the frequency only with `freq`.
+    /// On several packages each package's load is read too, for the clock package of each second ([`clock_of`]).
     fn read_kept(
         &self,
         view: &StoreView,
@@ -736,10 +762,22 @@ impl ClockSeries {
         keep: impl Fn(i64) -> bool,
     ) -> Result<Clocks, String> {
         let mut out = Clocks::new();
+        // Per second, each package's (load, clock).
+        let mut packages: BTreeMap<i64, PackageClocks> = BTreeMap::new();
+        let several = self
+            .freq
+            .iter()
+            .map(|(p, _)| *p)
+            .collect::<BTreeSet<u16>>()
+            .len()
+            > 1;
         let none = Vec::new();
         let freq_ids = if freq { &self.freq } else { &none };
-        for (ids, is_freq) in [(freq_ids, true), (&self.temp, false)] {
-            for id in ids {
+        let busy_ids = if freq && several { &self.busy } else { &none };
+        let temp_ids: Vec<(u16, perfy_model::identity::SeriesId)> =
+            self.temp.iter().map(|id| (0, *id)).collect();
+        for (ids, what) in [(busy_ids, 0), (freq_ids, 1), (&temp_ids, 2)] {
+            for (package, id) in ids {
                 for p in view
                     .read_series(*id, from, to)
                     .map_err(ctx("clocks"))?
@@ -752,15 +790,39 @@ impl ClockSeries {
                     let Some(v) = p.usable().filter(|v| v.is_finite()) else {
                         continue;
                     };
-                    let e = out.entry(second).or_default();
-                    if is_freq {
-                        if let Some(mhz) = perfy_analyze::signals::clock_mhz(Some(v / 1e6)) {
-                            e.0 = Some(mhz);
+                    match what {
+                        0 => {
+                            packages
+                                .entry(second)
+                                .or_default()
+                                .entry(*package)
+                                .or_default()
+                                .0 = Some(v);
                         }
-                    } else if (-40.0..=200.0).contains(&v) {
-                        e.1 = Some(e.1.map_or(v, |t: f64| t.max(v)));
+                        1 => {
+                            out.entry(second).or_default();
+                            if let Some(mhz) = perfy_analyze::signals::clock_mhz(Some(v / 1e6)) {
+                                packages
+                                    .entry(second)
+                                    .or_default()
+                                    .entry(*package)
+                                    .or_default()
+                                    .1 = Some(mhz);
+                            }
+                        }
+                        _ => {
+                            let e = out.entry(second).or_default();
+                            if (-40.0..=200.0).contains(&v) {
+                                e.1 = Some(e.1.map_or(v, |t: f64| t.max(v)));
+                            }
+                        }
                     }
                 }
+            }
+        }
+        for (second, readings) in &packages {
+            if let Some(e) = out.get_mut(second) {
+                e.0 = clock_of(readings);
             }
         }
         Ok(out)
@@ -775,7 +837,7 @@ fn reference_since(entries: &[SeriesEntry]) -> Option<i64> {
         .filter(|e| {
             e.group == perfy_collect::groups::LABEL_GROUP.id
                 && e.metric == record::REFERENCE_METRIC
-                && e.entity == "cpu/pkg0"
+                && package_of(&e.entity).is_some()
         })
         .filter_map(|e| e.first_ts.map(|t| t.micros()))
         .min()
@@ -992,21 +1054,15 @@ fn cool_start_clock(
     runs.sort_by_key(|t| std::cmp::Reverse(t.micros()));
     runs.truncate(COOL_STARTS_MAX);
     let ids = ClockSeries::of(entries);
-    let limits: Vec<perfy_model::identity::SeriesId> = entries
-        .iter()
-        .filter(|e| {
-            e.entity == "cpu/pkg0"
-                && matches!(e.metric.as_str(), "cpu.htc.limit" | "cpu.temp.limit")
-        })
-        .map(|e| e.id)
-        .collect();
+    // #193: the limits of every package, as `ClockSeries::limit`.
+    let limits = ids.limit.clone();
     let stored_from = reference_since(entries);
     let reference_ids: Vec<perfy_model::identity::SeriesId> = entries
         .iter()
         .filter(|e| {
             e.group == perfy_collect::groups::LABEL_GROUP.id
                 && e.metric == record::REFERENCE_METRIC
-                && e.entity == "cpu/pkg0"
+                && package_of(&e.entity).is_some()
         })
         .map(|e| e.id)
         .collect();
@@ -1069,7 +1125,8 @@ fn cool_start_clock(
             for p in view.read_series(*id, lo, hi).map_err(ctx("limits"))?.points {
                 let s = p.ts.micros().div_euclid(1_000_000);
                 if let Some(v) = temperature_limit_c(p.usable()).filter(|_| keep(s)) {
-                    limit_at.insert(s, v);
+                    // #193: the lowest package limit of the second, against the hottest package.
+                    limit_at.entry(s).and_modify(|l| *l = l.min(v)).or_insert(v);
                 }
             }
         }

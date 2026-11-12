@@ -59,7 +59,7 @@ pub fn fixture_source() -> TraceSource {
 /// Window size of every harness, in points (1 pixel per point).
 pub const SIZE: [f32; 2] = [1280.0, 900.0];
 
-/// The time zone of every harness: this machine's (W. Europe Standard Time).
+/// The time zone of every harness: the reference desktop's (W. Europe Standard Time).
 pub fn zone() -> TimeZone {
     TimeZone::by_windows_name("W. Europe Standard Time")
 }
@@ -111,7 +111,7 @@ pub fn app_with_local(
     app_with(feed, look, None, None, local)
 }
 
-fn app_with(
+pub fn app_with(
     feed: Box<dyn Feed>,
     look: Look,
     store: Option<PrefsStore>,
@@ -198,6 +198,15 @@ pub fn value_of(h: &Harness<'static, App>, name: &str) -> String {
 pub fn has_value(h: &Harness<'static, App>, name: &str) -> bool {
     h.query_by_role_and_label(egui::accesskit::Role::Unknown, name)
         .is_some()
+}
+
+/// Clicks the node labelled `name` as a user does: scrolled into view first (a click on a widget outside the window
+/// does nothing; DEC-174's sizes put more of the pages below the fold of the 900-point window).
+pub fn click_in_view(h: &mut Harness<'static, App>, name: &str) {
+    h.get_by_label(name).scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label(name).click();
+    h.run();
 }
 
 /// Makes the window tall enough for the whole page to be painted (a shape outside the view is not painted).

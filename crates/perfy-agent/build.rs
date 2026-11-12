@@ -10,6 +10,11 @@ fn main() {
         let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
         let dir = std::path::Path::new(&dir);
         let manifest = dir.join("app.manifest");
+        // DEC-186, the hybrid CRT: the VC runtime is linked in (`+crt-static`, .cargo/config.toml) and the Universal
+        // CRT comes from Windows (ucrtbase.dll through its API sets), which ships and services it on every Windows 11.
+        for arg in ["/NODEFAULTLIB:libucrt.lib", "/DEFAULTLIB:ucrt.lib"] {
+            println!("cargo:rustc-link-arg-bins={arg}");
+        }
         println!("cargo:rustc-link-arg-bin=perfy-agent=/MANIFEST:EMBED");
         println!(
             "cargo:rustc-link-arg-bin=perfy-agent=/MANIFESTINPUT:{}",

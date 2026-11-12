@@ -12,6 +12,13 @@
 //! when the collector writes them) and `disk.N.system` (`yes` on the disk holding the Windows volume); `net.N.entity`
 //! and `net.N.alias`. Values are escaped (`sanitize::text`). The CPU facts (`cpu.vendor`, `cpu.pkgP.ccdC.kind`,
 //! `.l3_bytes`) name the CPU's core groups where a page words them (the Timeline's tags, CP2-11).
+//!
+//! LE-11 (DEC-173): the service appends the last-known names of the GPUs and network adapters the snapshot no
+//! longer lists, from older snapshots, as `gone.gpu.N.device`, `gone.gpu.N.name`, `gone.gpu.N.kind`,
+//! `gone.net.N.entity` and `gone.net.N.alias` (`perfy_collector::ipc::last_names`). A removed GPU is then named by
+//! its model ("AMD Radeon 780M Graphics (integrated, not present)") instead of its PCI ids; without them (an older
+//! service, an empty store, a failed read) it keeps "AMD GPU 1002:13C0 (not present)". They are escaped like the
+//! other values.
 
 use crate::ui::cpu_view::CpuFacts;
 use perfy_model::identity::unescape_part;
@@ -49,6 +56,9 @@ pub struct DeviceNames {
     gpus: Vec<Gpu>,
     disks: Vec<Disk>,
     nets: Vec<Net>,
+    /// The last-known GPUs and adapters the snapshot no longer lists (`gone.*`, LE-11).
+    gone_gpus: Vec<Gpu>,
+    gone_nets: Vec<Net>,
     /// The CPU facts of the same snapshot ([`DeviceNames::cpu`]).
     cpu: CpuFacts,
 }
@@ -80,6 +90,13 @@ pub fn disk_class(class: &str) -> Option<&'static str> {
         "hdd" => Some("HDD"),
         _ => None,
     }
+}
+
+/// Whether a drive class of the inventory (`disk.N.class`) is a solid-state drive, NVMe or SATA SSD (DEC-182): its
+/// active time counts every outstanding request, so it reads 100 % far below what the drive can do. `hdd`,
+/// `unknown` and any other text are not (the window then keeps active time, as without an inventory).
+pub fn is_solid_state(class: &str) -> bool {
+    matches!(class, "nvme" | "ssd")
 }
 
 /// A driver's GPU name without trademark signs ("AMD Radeon(TM) Graphics" → "AMD Radeon Graphics").
@@ -119,13 +136,23 @@ impl DeviceNames {
                 cpu.push((key, value));
                 continue;
             }
+            // LE-11: the last-known devices the snapshot no longer lists.
+            let (gone, key) = match key.strip_prefix("gone.") {
+                Some(rest) => (true, rest),
+                None => (false, key),
+            };
             let Some((family, n, field)) = split_key(key) else {
                 continue;
             };
             let value = Some(sanitize::text(value.trim(), MAX_NAME)).filter(|v| !v.is_empty());
+            let (gpus, nets) = if gone {
+                (&mut names.gone_gpus, &mut names.gone_nets)
+            } else {
+                (&mut names.gpus, &mut names.nets)
+            };
             match family {
                 "gpu" => {
-                    if let Some(g) = slot(&mut names.gpus, n) {
+                    if let Some(g) = slot(gpus, n) {
                         match field {
                             "device" => g.device = value.map(|v| v.to_ascii_uppercase()),
                             "name" => g.name = value,
@@ -134,7 +161,7 @@ impl DeviceNames {
                         }
                     }
                 }
-                "disk" => {
+                "disk" if !gone => {
                     if let Some(d) = slot(&mut names.disks, n) {
                         match field {
                             "model" => d.model = value,
@@ -146,7 +173,7 @@ impl DeviceNames {
                     }
                 }
                 "net" => {
-                    if let Some(i) = slot(&mut names.nets, n) {
+                    if let Some(i) = slot(nets, n) {
                         match field {
                             "entity" => i.entity = value,
                             "alias" => i.alias = value,
@@ -223,6 +250,24 @@ impl DeviceNames {
         Some(name)
     }
 
+    /// Whether the inventory lists the disk `entity` (`disk/<model>/<serial>`, joined on its model) as an NVMe or
+    /// SATA SSD ([`is_solid_state`]); `false` for a hard disk, an unknown class, a disk the inventory does not list
+    /// and an entity that is not a disk.
+    pub fn is_solid_state_disk(&self, entity: &str) -> bool {
+        self.disk_class_of(entity).is_some_and(is_solid_state)
+    }
+
+    /// The inventory class (`disk.N.class`) of the disk `entity` (`disk/<model>/<serial>`, joined on its model);
+    /// `None` for a disk the inventory does not list or lists without a class, and for an entity that is not a disk.
+    pub fn disk_class_of(&self, entity: &str) -> Option<&str> {
+        let model = disk_model_of(entity)?;
+        let model = model.trim();
+        self.disks
+            .iter()
+            .find(|d| d.model.as_deref() == Some(model))
+            .and_then(|d| d.class.as_deref())
+    }
+
     /// The short name of a disk by its model for the limiter line (DEC-128): "Disk D: (HDD)", the letters and the
     /// medium without the model; `None` when no disk has this model.
     pub fn disk_short(&self, model: &str) -> Option<String> {
@@ -291,22 +336,31 @@ impl DeviceNames {
     }
 
     /// The name of an entity key: a GPU (`gpu/...`), a disk (`disk/<model>/<serial>`) or a network adapter
-    /// (`net/{guid}`); `None` for other entities and devices the inventory does not name.
+    /// (`net/{guid}`); a GPU or adapter the snapshot no longer lists by its last-known name, without a mark (a
+    /// limiter of an earlier time named it; LE-11); `None` for other entities and devices the inventory does not name.
     pub fn entity(&self, key: &str) -> Option<String> {
         match key.split('/').next()? {
-            "gpu" => self.gpu_by_pci(&gpu_pci_id(key)?),
+            "gpu" => self
+                .gpu_by_pci(&gpu_pci_id(key)?)
+                .or_else(|| self.last_known_name(key)),
             "disk" => self.disk_by_model(&disk_model_of(key)?),
-            "net" => self.net_by_entity(key),
+            "net" => self
+                .net_by_entity(key)
+                .or_else(|| self.last_known_name(key)),
             _ => None,
         }
     }
 
     /// The name of the device a share or limiter code names after its resource code: a PCI id (`1002:7550`) for a
-    /// GPU or VRAM share, a model for a disk share (`ResourceKind` is the caller's).
+    /// GPU or VRAM share (a GPU the snapshot no longer lists by its last-known name, LE-11), a model for a disk share
+    /// (`ResourceKind` is the caller's).
     pub fn of_share(&self, kind: perfy_analyze::score::ResourceKind, rest: &str) -> Option<String> {
         use perfy_analyze::score::ResourceKind;
         match kind {
-            ResourceKind::Gpu | ResourceKind::Vram => self.gpu_by_pci(rest),
+            ResourceKind::Gpu | ResourceKind::Vram => self.gpu_by_pci(rest).or_else(|| {
+                let (name, integrated) = self.last_gpu(&rest.trim().to_ascii_uppercase())?;
+                Some(Self::gpu_name_with(name, integrated, None))
+            }),
             ResourceKind::Disk => self.disk_by_model(rest),
             _ => None,
         }
@@ -317,19 +371,86 @@ impl DeviceNames {
         self.gpus.is_empty() && self.disks.is_empty() && self.nets.is_empty()
     }
 
-    /// The name of a GPU entity key (`gpu/...`) whose PCI id the inventory does not list while it lists GPUs: a card
-    /// removed or an integrated GPU turned off, whose series the catalogue keeps (LE-11): "AMD GPU 1002:13C0 (not
-    /// present)", by its PCI vendor where Perfy knows it. `None` for a listed GPU, another entity, or an inventory
-    /// without GPU ids. The model's name would need the last snapshot that listed it, which the window does not hold.
-    pub fn gone_gpu(&self, key: &str) -> Option<String> {
-        let pci = gpu_pci_id(key)?;
-        let listed: Vec<String> = self
-            .gpus
+    /// Whether the snapshot lists the GPU with PCI ids `pci` (upper case).
+    fn lists_gpu(&self, pci: &str) -> bool {
+        self.gpus.iter().any(|g| g.device.as_deref() == Some(pci))
+    }
+
+    /// Whether the snapshot lists the adapter `entity` (`net/{guid}`, in any case).
+    fn lists_net(&self, entity: &str) -> bool {
+        self.nets.iter().any(|n| {
+            n.entity
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(entity))
+        })
+    }
+
+    /// The last-known name of a GPU (`gpu/...`) or adapter (`net/{guid}`) the snapshot does not list (LE-11), as the
+    /// inventory gave it, and whether the GPU was integrated; `None` for a listed device, another entity, or one the
+    /// service sent no name for.
+    fn last_known(&self, key: &str) -> Option<(&str, bool)> {
+        match key.split('/').next()? {
+            "gpu" => self.last_gpu(&gpu_pci_id(key)?),
+            "net" => {
+                if self.lists_net(key) {
+                    return None;
+                }
+                let n = self.gone_nets.iter().find(|n| {
+                    n.entity
+                        .as_deref()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(key))
+                })?;
+                Some((n.alias.as_deref()?, false))
+            }
+            _ => None,
+        }
+    }
+
+    /// [`DeviceNames::last_known`] of the GPU with PCI ids `pci` (upper case).
+    fn last_gpu(&self, pci: &str) -> Option<(&str, bool)> {
+        if self.lists_gpu(pci) {
+            return None;
+        }
+        let g = self
+            .gone_gpus
             .iter()
-            .filter_map(|g| g.device.as_deref())
-            .map(|d| d.trim().to_ascii_uppercase())
-            .collect();
-        if listed.is_empty() || listed.contains(&pci) {
+            .find(|g| g.device.as_deref() == Some(pci))?;
+        let integrated = g.kind.as_deref() == Some("integrated");
+        Some((g.name.as_deref()?, integrated))
+    }
+
+    /// A last-known GPU name as a listed GPU is named ([`DeviceNames::gpu_by_pci`]), with `mark` inside the
+    /// parentheses: "AMD Radeon 780M Graphics (integrated, not present)", "AMD Radeon RX 9070 (not present)".
+    fn gpu_name_with(name: &str, integrated: bool, mark: Option<&str>) -> String {
+        let name = clean_gpu_name(name);
+        let integrated = integrated && !name.to_ascii_lowercase().contains("integrated");
+        match (integrated, mark) {
+            (true, Some(m)) => format!("{name} (integrated, {m})"),
+            (true, None) => format!("{name} (integrated)"),
+            (false, Some(m)) => format!("{name} ({m})"),
+            (false, None) => name,
+        }
+    }
+
+    /// The last-known name of a device the snapshot does not list, as a listed one of its kind is named ("AMD Radeon
+    /// 780M Graphics (integrated)", "USB Ethernet"), for a device whose series still report; `None` as
+    /// [`DeviceNames::last_known`].
+    pub fn last_known_name(&self, key: &str) -> Option<String> {
+        let (name, integrated) = self.last_known(key)?;
+        Some(if key.starts_with("gpu/") {
+            Self::gpu_name_with(name, integrated, None)
+        } else {
+            name.to_owned()
+        })
+    }
+
+    /// The PCI-id name of a GPU entity key whose ids the inventory does not list while it lists GPUs: "AMD GPU
+    /// 1002:13C0", by its PCI vendor where Perfy knows it. `None` for a listed GPU, another entity, or an inventory
+    /// without GPU ids.
+    fn unlisted_gpu(&self, key: &str) -> Option<String> {
+        let pci = gpu_pci_id(key)?;
+        let lists_any = self.gpus.iter().any(|g| g.device.is_some());
+        if !lists_any || self.lists_gpu(&pci) {
             return None;
         }
         let vendor = match pci.split(':').next() {
@@ -338,7 +459,33 @@ impl DeviceNames {
             Some("8086") => "Intel ",
             _ => "",
         };
-        Some(format!("{vendor}GPU {pci} (not present)"))
+        Some(format!("{vendor}GPU {pci}"))
+    }
+
+    /// The name of a GPU (`gpu/...`) or adapter (`net/{guid}`) whose series the catalogue keeps while the inventory no
+    /// longer lists it (a card removed, an integrated GPU turned off, a USB adapter unplugged; LE-11), marked as not
+    /// present: by the last-known name the service sent ("AMD Radeon 780M Graphics (integrated, not present)", "USB
+    /// Ethernet (not present)"), else a GPU by its PCI ids ("AMD GPU 1002:13C0 (not present)") while the inventory
+    /// lists GPUs. `None` for a listed device, another entity, and an adapter without a last-known name.
+    pub fn gone(&self, key: &str) -> Option<String> {
+        const MARK: &str = "not present";
+        match self.last_known(key) {
+            Some((name, integrated)) if key.starts_with("gpu/") => {
+                Some(Self::gpu_name_with(name, integrated, Some(MARK)))
+            }
+            Some((name, _)) => Some(format!("{name} ({MARK})")),
+            None => self.unlisted_gpu(key).map(|n| format!("{n} ({MARK})")),
+        }
+    }
+
+    /// The title of a gone device on a line that already says so (Now's "Not connected:" line, LE-11): its
+    /// last-known name as the inventory gave it, the form of a GPU's heading on Now ("AMD Radeon 780M Graphics"),
+    /// else a GPU's PCI-id name without the mark ("AMD GPU 1002:13C0"); `None` as [`DeviceNames::gone`].
+    pub fn gone_title(&self, key: &str) -> Option<String> {
+        match self.last_known(key) {
+            Some((name, _)) => Some(name.to_owned()),
+            None => self.unlisted_gpu(key),
+        }
     }
 }
 
@@ -439,6 +586,41 @@ mod tests {
         );
     }
 
+    /// DEC-182 (NVME-TILE): NVMe and SATA SSDs read by their throughput; a hard disk, an unknown or garbage class
+    /// and a missing class or inventory keep active time.
+    #[test]
+    fn only_nvme_and_ssd_classes_are_solid_state() {
+        assert!(is_solid_state("nvme"));
+        assert!(is_solid_state("ssd"));
+        for other in [
+            "hdd",
+            "unknown",
+            "",
+            "NVMe",
+            " ssd",
+            "nvme\u{0}",
+            "\u{202e}ssd",
+        ] {
+            assert!(!is_solid_state(other), "{other:?}");
+        }
+        let n = names();
+        let key = |m: &str| EntityKey::disk(m, "0001").expect("key");
+        assert!(n.is_solid_state_disk(key("WD_BLACK SN850X 4000GB").as_str()));
+        assert!(!n.is_solid_state_disk(key("WDC WD80EAZZ-00BKLB0").as_str()));
+        assert!(!n.is_solid_state_disk(key("SanDisk Ultra USB 3.0").as_str()));
+        assert!(!n.is_solid_state_disk(key("Not Listed").as_str()));
+        assert!(!n.is_solid_state_disk("cpu/pkg0"));
+        assert!(
+            !DeviceNames::from_snapshot(None)
+                .is_solid_state_disk(key("WD_BLACK SN850X 4000GB").as_str())
+        );
+        // A model listed without a class.
+        let unclassed = DeviceNames::from_items([("disk.0.model", "WD_BLACK SN850X 4000GB")]);
+        assert!(!unclassed.is_solid_state_disk(key("WD_BLACK SN850X 4000GB").as_str()));
+        let sata = DeviceNames::from_items([("disk.0.model", "SATA SSD"), ("disk.0.class", "ssd")]);
+        assert!(sata.is_solid_state_disk(key("SATA SSD").as_str()));
+    }
+
     #[test]
     fn adapters_are_named_by_their_alias_and_unknown_devices_by_nothing() {
         let n = names();
@@ -464,8 +646,8 @@ mod tests {
     }
 
     /// LE-11: a GPU whose series the catalogue keeps but the inventory no longer lists (the integrated GPU turned off)
-    /// is named as not present, by its PCI vendor and ids; it read "GPU 1002:13C0". A listed GPU, even unnamed, and an
-    /// inventory without GPU ids give nothing.
+    /// is named as not present, by its PCI vendor and ids when the service sent no last-known name; it read "GPU
+    /// 1002:13C0". A listed GPU, even unnamed, and an inventory without GPU ids give nothing.
     #[test]
     fn a_gpu_the_inventory_no_longer_lists_is_named_as_not_present() {
         let gone = EntityKey::gpu(r"PCI\VEN_1002&DEV_13C0&SUBSYS_00000000&REV_00\0").expect("gpu");
@@ -474,23 +656,128 @@ mod tests {
             ("gpu.0.name", "AMD Radeon RX 9070"),
         ]);
         assert_eq!(
-            n.gone_gpu(gone.as_str()).as_deref(),
+            n.gone(gone.as_str()).as_deref(),
             Some("AMD GPU 1002:13C0 (not present)")
         );
+        assert_eq!(
+            n.gone_title(gone.as_str()).as_deref(),
+            Some("AMD GPU 1002:13C0")
+        );
+        assert_eq!(n.last_known_name(gone.as_str()), None);
         let listed =
             EntityKey::gpu(r"PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_00\0").expect("gpu");
-        assert_eq!(n.gone_gpu(listed.as_str()), None);
+        assert_eq!(n.gone(listed.as_str()), None);
         let unnamed = DeviceNames::from_items([("gpu.0.device", "1002:13C0")]);
-        assert_eq!(unnamed.gone_gpu(gone.as_str()), None);
+        assert_eq!(unnamed.gone(gone.as_str()), None);
         let other = EntityKey::gpu(r"PCI\VEN_1234&DEV_ABCD&SUBSYS_00000000&REV_00\0").expect("gpu");
         assert_eq!(
-            n.gone_gpu(other.as_str()).as_deref(),
+            n.gone(other.as_str()).as_deref(),
             Some("GPU 1234:ABCD (not present)")
         );
         assert_eq!(
-            DeviceNames::from_items([("disk.0.model", "X")]).gone_gpu(gone.as_str()),
+            DeviceNames::from_items([("disk.0.model", "X")]).gone(gone.as_str()),
             None
         );
-        assert_eq!(n.gone_gpu("cpu/pkg0"), None);
+        assert_eq!(n.gone("cpu/pkg0"), None);
+    }
+
+    /// LE-11 (DEC-173): with the last-known names the service sends (`gone.*`), a gone GPU is named by its model and
+    /// a gone adapter by its alias; the mark is left to the surfaces that do not say the device is gone. A `gone.*`
+    /// entry for a device the snapshot lists is not used, and `gone.*` never adds a listed device.
+    #[test]
+    fn a_gone_device_is_named_by_its_last_known_name() {
+        let igpu = EntityKey::gpu(r"PCI\VEN_1002&DEV_13C0&SUBSYS_00000000&REV_00\0").expect("gpu");
+        let dgpu = EntityKey::gpu(r"PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_00\0").expect("gpu");
+        let usb = "net/{0000000a-0000-0000-0000-000000000000}";
+        let n = DeviceNames::from_items([
+            ("gpu.0.device", "1002:7550"),
+            ("gpu.0.name", "AMD Radeon RX 9070"),
+            ("net.0.entity", "net/{0000000b-0000-0000-0000-000000000000}"),
+            ("net.0.alias", "Wi-Fi"),
+            ("gone.gpu.0.device", "1002:13C0"),
+            ("gone.gpu.0.name", "AMD Radeon(TM) 780M Graphics"),
+            ("gone.gpu.0.kind", "integrated"),
+            ("gone.gpu.1.device", "1002:7550"),
+            ("gone.gpu.1.name", "Old name"),
+            (
+                "gone.net.0.entity",
+                "NET/{0000000A-0000-0000-0000-000000000000}",
+            ),
+            ("gone.net.0.alias", "USB Ethernet"),
+        ]);
+        let named = |key: &str| {
+            (
+                n.gone(key),
+                n.gone_title(key),
+                n.last_known_name(key),
+                n.entity(key),
+            )
+        };
+        let some = |s: &str| Some(s.to_owned());
+        assert_eq!(
+            named(igpu.as_str()),
+            (
+                some("AMD Radeon 780M Graphics (integrated, not present)"),
+                some("AMD Radeon(TM) 780M Graphics"),
+                some("AMD Radeon 780M Graphics (integrated)"),
+                some("AMD Radeon 780M Graphics (integrated)"),
+            )
+        );
+        assert_eq!(
+            named(usb),
+            (
+                some("USB Ethernet (not present)"),
+                some("USB Ethernet"),
+                some("USB Ethernet"),
+                some("USB Ethernet"),
+            )
+        );
+        // A limiter share of an earlier time names the GPU by its model too.
+        assert_eq!(
+            n.of_share(perfy_analyze::score::ResourceKind::Gpu, "1002:13c0")
+                .as_deref(),
+            Some("AMD Radeon 780M Graphics (integrated)")
+        );
+        assert_eq!(
+            named(dgpu.as_str()),
+            (None, None, None, some("AMD Radeon RX 9070"))
+        );
+        assert_eq!(
+            n.gpus.len() + n.nets.len(),
+            2,
+            "gone.* adds no listed device"
+        );
+    }
+
+    /// Absurd last-known names: escaped, cut to [`MAX_NAME`], and an empty one gives the PCI-id fallback.
+    #[test]
+    fn last_known_names_are_escaped_and_bounded() {
+        let gone = EntityKey::gpu(r"PCI\VEN_10DE&DEV_2684&SUBSYS_00000000&REV_00\0").expect("gpu");
+        let huge = "N".repeat(5000);
+        let n = DeviceNames::from_items([
+            ("gpu.0.device", "1002:7550"),
+            ("gone.gpu.0.device", "10de:2684"),
+            ("gone.gpu.0.name", huge.as_str()),
+        ]);
+        let title = n.gone_title(gone.as_str()).expect("a title");
+        assert!(title.len() <= MAX_NAME, "{}", title.len());
+        let markup = DeviceNames::from_items([
+            ("gpu.0.device", "1002:7550"),
+            ("gone.gpu.0.device", "10DE:2684"),
+            ("gone.gpu.0.name", "<b>GPU</b>\u{202e}\u{7}"),
+        ]);
+        assert_eq!(
+            markup.gone_title(gone.as_str()).as_deref(),
+            Some("<b>GPU</b>\\u{202e}\\u{7}")
+        );
+        let empty = DeviceNames::from_items([
+            ("gpu.0.device", "1002:7550"),
+            ("gone.gpu.0.device", "10DE:2684"),
+            ("gone.gpu.0.name", "   "),
+        ]);
+        assert_eq!(
+            empty.gone(gone.as_str()).as_deref(),
+            Some("NVIDIA GPU 10DE:2684 (not present)")
+        );
     }
 }

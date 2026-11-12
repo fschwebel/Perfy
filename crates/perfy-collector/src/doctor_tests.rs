@@ -243,7 +243,7 @@ fn adapter_machines() -> Vec<(&'static str, Vec<AdapterRow>)> {
         power,
         engines: engines.iter().map(|e| (*e).to_owned()).collect(),
     };
-    let rx_9070_xt = [
+    let rx_9070 = [
         "3D",
         "Compute 0",
         "Copy",
@@ -270,7 +270,7 @@ fn adapter_machines() -> Vec<(&'static str, Vec<AdapterRow>)> {
                     "gpu",
                     Some(0x03),
                     Some(D0),
-                    &rx_9070_xt,
+                    &rx_9070,
                 ),
                 AdapterRow {
                     ven_dev: None,
@@ -594,7 +594,7 @@ fn amd_runtimes_flag_unaudited_builds_and_refusals() {
     r.runtimes = vec![
         (
             "amdadlx64.dll".to_owned(),
-            RuntimeState::Audited("32.0.31041.3013".to_owned()),
+            RuntimeState::Audited("32.0.21030.2001".to_owned()),
         ),
         (
             "atiadlxx.dll".to_owned(),
@@ -603,11 +603,11 @@ fn amd_runtimes_flag_unaudited_builds_and_refusals() {
     ];
     let text = render(&r);
     assert!(
-        text.contains("amdadlx64.dll: 32.0.31041.3013, the audited build"),
+        text.contains("amdadlx64.dll: 32.0.21030.2001, an audited build"),
         "{text}"
     );
     assert!(
-        text.contains("atiadlxx.dll: 32.0.31100.1000, within the version window (signer not checked here): NOT THE AUDITED BUILD"),
+        text.contains("atiadlxx.dll: 32.0.31100.1000, within the version window (signer not checked here): NOT AN AUDITED BUILD"),
         "{text}"
     );
     // SG3AR-F05: doctor does not check the signer, so it never says it accepted one.
@@ -633,7 +633,7 @@ fn amd_runtimes_flag_unaudited_builds_and_refusals() {
     );
 }
 
-/// This machine (hw tier): both runtimes are the audited build, or a newer build of the window (printed).
+/// This machine (hw tier): both runtimes are an audited build, or another build of the window (printed).
 #[test]
 fn hw_the_amd_runtimes_pass_their_window() {
     let runtimes = amd_runtimes();

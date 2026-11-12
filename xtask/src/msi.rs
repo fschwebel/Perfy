@@ -3,18 +3,23 @@
 //! package is read only through `msi.dll` opened read-only.
 //!
 //! Steps:
-//! 1. build-environment pins, then the WiX tool's per-use check (`tools::verified_wix`), the VC runtime
-//!    pin against the build toolset's redistributable (`vcredist`) and the bundled PresentMon executable
-//!    (`presentmon::verified_presentmon`: size, SHA-256, Authenticode signer and thumbprint, M8);
+//! 1. build-environment pins, the MSVC toolset and Windows SDK the linker uses against the versions recorded in
+//!    `docs/security/tools.md` (`toolset::verify`, item 172: the VC runtime is linked into the executables,
+//!    DEC-186; a mismatch is refused), then the WiX tool's per-use check (`tools::verified_wix`) and the bundled
+//!    PresentMon executable (`presentmon::verified_presentmon`: size, SHA-256, Authenticode signer and thumbprint,
+//!    M8); no VC runtime pin since DEC-186 (the executables link it statically);
 //! 2. a `--locked --offline` release build of the shipped binaries and of `perfy_setup.dll` in a fresh target
-//!    folder (`target\msi\cargo`, emptied first); `perfy-broker.exe` is built with feature `rmsdk` (the Ryzen
-//!    Master shim compiled against the SDK headers under `PERFY_RMSDK_DIR`, which must be set) in a target
-//!    folder of its own (`target\msi\cargo-rmsdk`), so the custom-action DLL keeps the default features, and
-//!    copied into the release folder the package binds;
+//!    folder (`target\msi\cargo`, emptied first); with `PERFY_RMSDK_DIR` set, `perfy-broker.exe` is built with
+//!    feature `rmsdk` (the Ryzen Master shim compiled against the SDK headers under that folder) in a target folder
+//!    of its own (`target\msi\cargo-rmsdk`), so the custom-action DLL keeps the default features, and copied into
+//!    the release folder the package binds; without it (item 211, D-09: a PC without the AMD SDK headers, an Intel
+//!    PC among them) the broker is built with the default features in the same build, its Ryzen Master source
+//!    reports `BuiltWithoutFeature` and the package has no AMD CPU sensors through the SDK (the lint record says
+//!    `broker_features: none`; the staged SDK steps refuse such a package);
 //! 3. the hardening check of every payload executable (as `cargo xtask hardening`: image flags, imports
 //!    within the allow-list of that binary, manifest, no test-double code) applied to the exact files the
 //!    package carries, the rmsdk broker included (M0b5B-F03), plus the check that the broker carries the
-//!    shim; and of the custom-action DLL: image flags, imports within its own allow-list and no C runtime
+//!    shim when it was built with it; and of the custom-action DLL: image flags, imports within its own allow-list and no C runtime
 //!    DLL, exports exactly the entry points; the PresentMon executable (third-party, not hardened by Perfy's
 //!    flags) and its licence text are copied into the release folder and must keep their pinned SHA-256; so are
 //!    the three pinned PawnIO modules and their licence text (`pawnio::verified_modules`, M9.12);
@@ -56,13 +61,95 @@ pub const SETUP_DLL: &str = "perfy_setup.dll";
 /// public Monitoring SDK that holds `include\IPlatform.h`. Read by `perfy-broker`'s build script only, never at
 /// run time; `AMDRMSDKPATH` (another SDK flavour) is never read.
 pub const RMSDK_ENV: &str = "PERFY_RMSDK_DIR";
-/// The import that only the shim's C++ exception handling brings into `perfy-broker.exe` (`/EHsc`): its
-/// presence shows the package's broker was built with feature `rmsdk`.
-pub const RMSDK_MARKER_IMPORT: (&str, &str) = ("vcruntime140_1.dll", "__CxxFrameHandler4");
+/// The text a broker (or rm_probe) built with feature `rmsdk` carries (`SHIM_MARKER` in
+/// `crates/perfy-broker/src/rmsdk.rs`): its presence shows the shim is linked. Since DEC-186 the C++ runtime is
+/// linked into the executable, so no import shows it.
+pub const RMSDK_MARKER: &str = "perfy-rmsdk-shim/1";
+
+/// Review L4 of #148: the SHA-256 of every header of the public Monitoring SDK 3.1.1.5478 (`include\`, read on
+/// 2026-11-06). The shim calls the SDK through C++ virtual tables, so a header of another flavour would shift
+/// the slots silently (the layout `static_assert`s cover the records only); the release builds compile only
+/// against these files.
+pub const RMSDK_HEADERS: [(&str, &str); 7] = [
+    (
+        "DeviceType.h",
+        "DF77B7A1B771677D2E8554A7A5E98E4D5A3E88FE89DE9A60643F40DE965FDFF1",
+    ),
+    (
+        "GlobalDef.h",
+        "BD45BC086DCF4CB9546AAFC24C5AE21F93AF7E3BBC5A69BD4A7D2BCC605263F2",
+    ),
+    (
+        "IBIOSEx.h",
+        "AA3CDCC846751A0C9F9C94E9CD48110C6A01E747FB7A4E4C63B98C8BB53DFCFA",
+    ),
+    (
+        "ICPUEx.h",
+        "ADFAC8B985FE33388B096EA8D1BE3B28D2DB3486BD9D7175DA7D5721AF0D141D",
+    ),
+    (
+        "IDevice.h",
+        "17AFCA48AFA974883AA2AD1CAB755C01904983ACC261E067AB4D1F1B0599AF42",
+    ),
+    (
+        "IDeviceManager.h",
+        "685D584E38C3D46ECEAFF580B1CFD67B2B67C965EBA7724B39A713675F816483",
+    ),
+    (
+        "IPlatform.h",
+        "25DA75F9B2F73B41A7EFFCC8F8108E776AAE88147660CFBF3F18D04769A4B7A2",
+    ),
+];
+
+/// The headers of `include` that are missing or differ from `pins` (file name, upper-case SHA-256).
+pub fn header_problems(include: &Path, pins: &[(&str, &str)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, want) in pins {
+        match std::fs::read(include.join(name)) {
+            Ok(bytes) => {
+                let got = hex(&sha256(&bytes));
+                if !got.eq_ignore_ascii_case(want) {
+                    out.push(format!("{name}: sha256 {got}, expected {want}"));
+                }
+            }
+            Err(e) => out.push(format!("{name}: {e}")),
+        }
+    }
+    out
+}
 
 /// The SDK folder for the rmsdk build, from the value of [`RMSDK_ENV`]: an absolute folder that holds
-/// `include\IPlatform.h`. A missing or other value stops `cargo xtask msi` before anything is built.
+/// `include\IPlatform.h` and the pinned headers ([`RMSDK_HEADERS`]). A missing or other value stops `cargo xtask
+/// msi` and `cargo xtask hardening --rmsdk-probe` before anything is built.
 pub fn rmsdk_input(value: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
+    let dir = rmsdk_folder(value)?;
+    let problems = header_problems(&dir.join("include"), &RMSDK_HEADERS);
+    if !problems.is_empty() {
+        return Err(format!(
+            "{RMSDK_ENV}={} does not hold the public Monitoring SDK 3.1.1.5478 headers: {}",
+            dir.display(),
+            problems.join("; ")
+        ));
+    }
+    Ok(dir)
+}
+
+/// The rmsdk build input of `cargo xtask msi` (item 211, D-09): unset builds the package's broker without
+/// feature `rmsdk` (`None`); a value must be a valid [`rmsdk_input`], so a mistyped folder still stops the build.
+pub fn rmsdk_choice(value: Option<std::ffi::OsString>) -> Result<Option<PathBuf>, String> {
+    match value {
+        None => Ok(None),
+        Some(v) => rmsdk_input(Some(v)).map(Some),
+    }
+}
+
+/// The broker's features in the lint record: `rmsdk` (the Ryzen Master shim) or `none`.
+pub fn broker_features(sdk: Option<&Path>) -> &'static str {
+    if sdk.is_some() { "rmsdk" } else { "none" }
+}
+
+/// [`rmsdk_input`] without the header pins: an absolute folder that holds `include\IPlatform.h`.
+fn rmsdk_folder(value: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
     let Some(value) = value.filter(|v| !v.is_empty()) else {
         return Err(format!(
             "{RMSDK_ENV} is not set: the package's perfy-broker.exe is built with feature `rmsdk`, which \
@@ -80,17 +167,14 @@ pub fn rmsdk_input(value: Option<std::ffi::OsString>) -> Result<PathBuf, String>
     Ok(dir)
 }
 
-/// Problems when `perfy-broker.exe` does not carry the rmsdk shim (built without the feature).
-pub fn rmsdk_build_problems(functions: &[(String, String)]) -> Vec<String> {
-    let (dll, function) = RMSDK_MARKER_IMPORT;
-    if functions
-        .iter()
-        .any(|(d, f)| d.eq_ignore_ascii_case(dll) && f == function)
-    {
+/// Problems when an executable does not carry the rmsdk shim (built without the feature).
+pub fn rmsdk_build_problems(bytes: &[u8]) -> Vec<String> {
+    let marker = RMSDK_MARKER.as_bytes();
+    if bytes.windows(marker.len()).any(|w| w == marker) {
         Vec::new()
     } else {
         vec![format!(
-            "does not import {dll}!{function}: built without feature rmsdk (the Ryzen Master shim is missing)"
+            "does not contain {RMSDK_MARKER:?}: built without feature rmsdk (the Ryzen Master shim is missing)"
         )]
     }
 }
@@ -238,7 +322,7 @@ pub fn setup_function_problems(functions: &[(String, String)]) -> Vec<String> {
 }
 
 /// ICE warnings accepted, with the reason (SG2-38).
-pub const ALLOWED_ICE_WARNINGS: [(&str, &str); 2] = [
+pub const ALLOWED_ICE_WARNINGS: [(&str, &str); 3] = [
     (
         "ICE61",
         "AllowSameVersionUpgrades: development builds of the same hour share a version and must still upgrade",
@@ -246,6 +330,12 @@ pub const ALLOWED_ICE_WARNINGS: [(&str, &str); 2] = [
     (
         "ICE69",
         "the Start-menu shortcut's component references perfy.exe of another component of the same feature (Core)",
+    ),
+    (
+        "ICE86",
+        "AdminUser on purpose (211c, MSI-T25): Privileged is set for a standard user's maintenance of this \
+         per-machine package, which Windows Installer runs elevated; AdminUser tells that the user is not an \
+         administrator, and the maintenance page and PerfyRefuseStandardUserChange refuse that user's changes",
     ),
 ];
 
@@ -269,26 +359,55 @@ pub const ALLOWED_WIX_WARNINGS: [(&str, &str); 1] = [(
 pub const TEST_VARIANT: &str = "injected-failure";
 pub const TEST_VARIANT_REFUSAL: &str = "test-only package variant";
 
-/// 2026-10-01T00:00:00Z: the epoch of the development build number.
+/// 2026-10-01T00:00:00Z: the epoch of the build numbers before item 226 (`0.1.<hours since it>`, up to 0.1.1007).
+#[cfg(test)]
 const BUILD_EPOCH: u64 = 1_790_812_800;
 
-/// The development version `0.<minor>.<hours since 2026-10-01>` of the workspace version `0.<minor>.<patch>`:
-/// monotonic across branches and worktrees, at most 65535 (7.4 years).
-pub fn dev_version(workspace: &str, now_secs: u64) -> Result<String, String> {
+/// The release and development version (items 226 and 227, the user's choices of 2026-11-12):
+/// `0.<months since 2026-09>.<n>`, UTC month: November 2026 is 0.2, December 0.3, and so on; `<n>` restarts at 1 each
+/// month and is one more than the highest release of that month in `releases` (`docs/dev/releases.tsv`), so a
+/// development build carries the number of the next release and the version shows no build time (the published
+/// commits are dated 12:00 UTC). `workspace` must be a `0.<minor>.<patch>` version (its numbers are not used). At
+/// most 0.255.x, in 2047.
+pub fn dev_version(
+    workspace: &str,
+    now_secs: u64,
+    releases: &[crate::changelog::Release],
+) -> Result<String, String> {
     let mut parts = workspace.split('.');
-    let (Some("0"), Some(minor), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
+    let (Some("0"), Some(_), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
         return Err(format!(
             "workspace version {workspace} is not 0.<minor>.<patch>"
         ));
     };
-    let minor: u32 = minor
-        .parse()
-        .map_err(|_| format!("workspace version {workspace}"))?;
-    let hours = now_secs.saturating_sub(BUILD_EPOCH) / 3600;
-    if minor > 255 || hours > 65_535 {
-        return Err("the development version is out of the Windows Installer range".into());
+    let (year, month, _) = crate::changelog::civil(now_secs);
+    let minor = (year - 2026) * 12 + month - 9;
+    if !(1..=255).contains(&minor) {
+        return Err("the version is out of the Windows Installer range".into());
     }
-    Ok(format!("0.{minor}.{hours}"))
+    let prefix = format!("0.{minor}.");
+    let last = releases
+        .iter()
+        .filter_map(|r| r.version.strip_prefix(&prefix)?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    let n = last
+        .checked_add(1)
+        .filter(|n| *n <= 65_535)
+        .ok_or("the release number of this month is out of the Windows Installer range")?;
+    Ok(format!("0.{minor}.{n}"))
+}
+
+/// [`dev_version`] with the releases of the repository's `docs/dev/releases.tsv`.
+pub fn dev_version_in(repo: &Path, workspace: &str, now_secs: u64) -> Result<String, String> {
+    let file = repo.join(crate::changelog::RELEASES);
+    let text = std::fs::read_to_string(&file)
+        .map_err(|e| format!("{}: {e}", crate::changelog::RELEASES))?;
+    dev_version(
+        workspace,
+        now_secs,
+        &crate::changelog::parse_releases(&text)?,
+    )
 }
 
 /// `major.minor.build` within Windows Installer's ranges (255.255.65535).
@@ -483,12 +602,12 @@ fn release_build(repo: &Path, target: &Path, stamp: &Stamp, remap: &[String]) ->
 /// Builds the payload: everything but the broker with the default features in `target`, the broker with
 /// feature `rmsdk` in `rmsdk_target` (its own folder, so `perfy_setup.dll`, a target of the same package, never
 /// gets the feature), then copies the rmsdk broker into the release folder of `target`, which the package
-/// binds.
+/// binds. Without the SDK headers (`sdk` `None`, D-09) the broker is built with the default features in `target`.
 fn build(
     repo: &Path,
     target: &Path,
     rmsdk_target: &Path,
-    sdk: &Path,
+    sdk: Option<&Path>,
     stamp: &Stamp,
 ) -> Result<PathBuf, String> {
     fresh(target)?;
@@ -498,7 +617,10 @@ fn build(
     for p in ["perfy-collector", "perfy-agent", "perfy", "perfy-broker"] {
         cmd.args(["--package", p]);
     }
-    for b in PAYLOAD.iter().filter(|b| **b != "perfy-broker") {
+    for b in PAYLOAD
+        .iter()
+        .filter(|b| **b != "perfy-broker" || sdk.is_none())
+    {
         cmd.args(["--bin", b]);
     }
     cmd.arg("--lib");
@@ -506,6 +628,10 @@ fn build(
     if !status.success() {
         return Err("the release build failed".into());
     }
+    let release = target.join(crate::inventory::TARGET).join("release");
+    let Some(sdk) = sdk else {
+        return Ok(release);
+    };
     let mut cmd = release_build(repo, rmsdk_target, stamp, &remap);
     cmd.args([
         "--package",
@@ -520,7 +646,6 @@ fn build(
     if !status.success() {
         return Err("the release build of perfy-broker with feature rmsdk failed".into());
     }
-    let release = target.join(crate::inventory::TARGET).join("release");
     let broker = rmsdk_target
         .join(crate::inventory::TARGET)
         .join("release")
@@ -613,7 +738,7 @@ pub fn leakcheck_inputs(
         .collect()
 }
 
-fn audit_binaries(release: &Path) -> Result<Vec<(String, String)>, String> {
+fn audit_binaries(release: &Path, rmsdk: bool) -> Result<Vec<(String, String)>, String> {
     let mut hashes = Vec::new();
     let mut problems = Vec::new();
     for stem in PAYLOAD {
@@ -621,11 +746,8 @@ fn audit_binaries(release: &Path) -> Result<Vec<(String, String)>, String> {
         match std::fs::read(release.join(&file)) {
             Ok(bytes) => {
                 let mut found = hardening::exe_problems(stem, &bytes, hardening::binary_dlls(stem));
-                if stem == "perfy-broker" {
-                    match Pe::parse(&bytes).and_then(|pe| pe.imported_functions()) {
-                        Ok(functions) => found.extend(rmsdk_build_problems(&functions)),
-                        Err(e) => found.push(format!("unreadable imported functions: {e}")),
-                    }
+                if stem == "perfy-broker" && rmsdk {
+                    found.extend(rmsdk_build_problems(&bytes));
                 }
                 if found.is_empty() {
                     hashes.push((file, hex(&sha256(&bytes))));
@@ -673,16 +795,27 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     let msi_dir = repo.join("target").join("msi");
     std::fs::create_dir_all(&msi_dir).map_err(|e| e.to_string())?;
 
-    step("1/7 WiX tool, the VC runtime pin and the rmsdk build input");
-    let sdk = rmsdk_input(std::env::var_os(RMSDK_ENV))?;
-    println!("msi: perfy-broker is built with feature rmsdk ({RMSDK_ENV} holds the SDK headers)");
+    step("1/7 WiX tool and the rmsdk build input");
+    let sdk = rmsdk_choice(std::env::var_os(RMSDK_ENV))?;
+    match &sdk {
+        Some(_) => println!(
+            "msi: perfy-broker is built with feature rmsdk ({RMSDK_ENV} holds the SDK headers)"
+        ),
+        None => println!(
+            "msi: {RMSDK_ENV} is not set: perfy-broker is built WITHOUT feature rmsdk, so this package reads no AMD \
+             CPU sensors through the Ryzen Master Monitoring SDK (Sensors & coverage reports the source as built \
+             without it; the lint record says broker_features: none). Set {RMSDK_ENV} to the SDK folder that holds \
+             include\\IPlatform.h for a package with them."
+        ),
+    }
+    // Item 172: the VC runtime is linked in (DEC-186), so the toolset that builds it is checked first.
+    let used = crate::toolset::verify(&repo)?;
+    println!(
+        "msi: MSVC toolset {} and Windows SDK {} are the versions recorded in docs/security/tools.md",
+        used.msvc, used.sdk
+    );
     let wix = tools::verified_wix()?;
     println!("msi: WiX {} verified", wix.version()?);
-    let vc_min = crate::vcredist::check_toolset()?;
-    let vc_search = crate::vcredist::just_below(crate::vcredist::VCRUNTIME_MIN)
-        .map(crate::vcredist::text)
-        .ok_or("the VC runtime pin has no lower version")?;
-    println!("msi: VC runtime prerequisite {vc_min} (search MinVersion {vc_search})");
     let presentmon = crate::presentmon::verified_presentmon()?;
     println!(
         "msi: PresentMon {} verified (SHA-256 {}, signer {})",
@@ -699,7 +832,8 @@ fn run_inner(args: &[String]) -> Result<(), String> {
 
     let version = match options.version {
         Some(v) => v,
-        None => dev_version(
+        None => dev_version_in(
+            &repo,
             env!("CARGO_PKG_VERSION"),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -715,12 +849,12 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         &repo,
         &msi_dir.join("cargo"),
         &msi_dir.join("cargo-rmsdk"),
-        &sdk,
+        sdk.as_deref(),
         &stamp,
     )?;
 
     step("3/7 hardening of the payload and of the custom-action DLL");
-    let mut hashes = audit_binaries(&release)?;
+    let mut hashes = audit_binaries(&release, sdk.is_some())?;
     hashes.extend(bundle_presentmon(&repo, &release, &presentmon)?);
     hashes.extend(bundle_pawnio(&release, &pawnio_modules)?);
     for (file, hash) in &hashes {
@@ -753,10 +887,6 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     let mut cmd = wix.command(&["build"], &temp);
     cmd.args(["-arch", "x64", "-d"])
         .arg(format!("Version={version}"))
-        .arg("-d")
-        .arg(format!("VcRuntimeMin={vc_search}"))
-        .arg("-d")
-        .arg(format!("VcRuntimeVersion={vc_min}"))
         .args(if options.test_variant {
             vec!["-d".to_owned(), format!("PerfyTestVariant={TEST_VARIANT}")]
         } else {
@@ -833,10 +963,6 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         .arg(repo.join("installer").join("expected").join("tables.txt"))
         .arg("--work")
         .arg(msi_dir.join("lint"))
-        .arg("--vcruntime-min")
-        .arg(&vc_min)
-        .arg("--vcruntime-search")
-        .arg(&vc_search)
         .arg("--icon")
         .arg(repo.join("assets").join("icon").join("perfy.ico"))
         .arg("--pinned")
@@ -939,9 +1065,12 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             if options.bless { "blessed" } else { "ok" }.into(),
         ),
         ("golden_sha256".into(), hex(&sha256(&golden))),
-        ("vcruntime_min".into(), vc_min.clone()),
-        // M4b.7: the broker in the package carries the Ryzen Master shim (checked in step 3).
-        ("broker_features".into(), "rmsdk".into()),
+        // M4b.7: the broker in the package carries the Ryzen Master shim (checked in step 3); `none` without the
+        // SDK headers (item 211, D-09).
+        (
+            "broker_features".into(),
+            broker_features(sdk.as_deref()).into(),
+        ),
         // M8: the bundled PresentMon release and its pinned SHA-256 (checked in steps 1, 3 and 6).
         (
             "presentmon".into(),
@@ -1176,20 +1305,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn release(version: &str) -> crate::changelog::Release {
+        crate::changelog::Release {
+            version: version.to_owned(),
+            date: "2026-11-12".to_owned(),
+            commit: "0000000".to_owned(),
+        }
+    }
+
+    /// Item 227: `0.<months since 2026-09>.<n>`, `<n>` one more than the month's highest registered release, from 1
+    /// each month; never a build time; always newer than 0.1.1007.
     #[test]
-    fn development_versions_are_monotonic_and_in_range() {
-        assert_eq!(dev_version("0.1.0", BUILD_EPOCH).unwrap(), "0.1.0");
+    fn versions_are_the_month_and_the_months_release_number() {
+        // 2026-11-01T00:00Z is 31 days after 2026-10-01.
+        let nov = BUILD_EPOCH + 31 * 86_400;
+        let earlier = [release("0.1.900"), release("0.1.1007")];
+        assert_eq!(dev_version("0.1.0", nov, &earlier).unwrap(), "0.2.1");
+        // The hour of the build does not show: the first and the last second of the month give the same version.
         assert_eq!(
-            dev_version("0.1.0", BUILD_EPOCH + 3 * 3600 + 59).unwrap(),
-            "0.1.3"
+            dev_version("0.1.0", nov + 30 * 86_400 - 1, &earlier).unwrap(),
+            "0.2.1"
         );
-        let build = |hours: u64| -> u32 {
-            let v = dev_version("0.1.0", BUILD_EPOCH + hours * 3600).unwrap();
-            v.rsplit('.').next().unwrap().parse().unwrap()
+        let november = [release("0.1.1007"), release("0.2.1"), release("0.2.2")];
+        assert_eq!(dev_version("0.1.0", nov, &november).unwrap(), "0.2.3");
+        // December restarts at 1; a later month's releases do not count.
+        assert_eq!(
+            dev_version("0.1.0", nov + 30 * 86_400, &november).unwrap(),
+            "0.3.1"
+        );
+        assert_eq!(
+            dev_version("0.1.0", nov, &[release("0.20.5"), release("0.12.9")]).unwrap(),
+            "0.2.1"
+        );
+        let key = |v: &str| -> (u32, u32) {
+            let mut p = v.split('.').skip(1).map(|x| x.parse::<u32>().unwrap());
+            (p.next().unwrap(), p.next().unwrap())
         };
-        assert!(build(100) > build(99) && build(99) > build(9));
-        assert!(dev_version("1.0.0", BUILD_EPOCH).is_err());
-        assert!(dev_version("0.1.0", BUILD_EPOCH + 65_536 * 3600).is_err());
+        assert!(key(&dev_version("0.1.0", nov, &earlier).unwrap()) > (1, 1007));
+        assert!(dev_version("1.0.0", nov, &[]).is_err());
+        assert!(dev_version("0.1.0", BUILD_EPOCH - 31 * 86_400, &[]).is_err());
+        assert!(dev_version("0.1.0", nov, &[release("0.2.65535")]).is_err());
         assert!(valid_version("0.1.65535"));
         assert!(!valid_version("0.1.65536"));
         assert!(!valid_version("256.0.0"));
@@ -1261,6 +1416,17 @@ mod tests {
     /// M4b.7: `cargo xtask msi` refuses to build without the SDK headers, and refuses a broker that does not
     /// carry the shim (no C++ exception runtime import).
     #[test]
+    fn without_the_sdk_headers_the_broker_is_built_without_rmsdk() {
+        // Item 211 (D-09): an unset PERFY_RMSDK_DIR plans a package without the shim; a set but wrong value still
+        // stops the build.
+        assert_eq!(rmsdk_choice(None), Ok(None));
+        assert_eq!(broker_features(None), "none");
+        assert!(rmsdk_choice(Some("".into())).is_err());
+        assert!(rmsdk_choice(Some(r"relative\sdk".into())).is_err());
+        assert_eq!(broker_features(Some(Path::new(r"C:\SDK"))), "rmsdk");
+    }
+
+    #[test]
     fn the_rmsdk_build_input_and_the_shim_are_required() {
         let e = rmsdk_input(None).unwrap_err();
         assert!(e.contains("PERFY_RMSDK_DIR is not set"), "{e}");
@@ -1277,21 +1443,31 @@ mod tests {
         std::fs::create_dir_all(scratch.join("include")).unwrap();
         std::fs::write(scratch.join("include").join("IPlatform.h"), b"").unwrap();
         assert_eq!(
-            rmsdk_input(Some(scratch.clone().into_os_string())),
+            rmsdk_folder(Some(scratch.clone().into_os_string())),
             Ok(scratch.clone())
+        );
+        // Review L4 of #148: a folder with other headers is refused, each differing file named.
+        let e = rmsdk_input(Some(scratch.clone().into_os_string())).unwrap_err();
+        assert!(e.contains("IPlatform.h: sha256 E3B0C442"), "{e}");
+        assert!(e.contains("ICPUEx.h: "), "{e}");
+        std::fs::write(scratch.join("include").join("a.h"), b"abc").unwrap();
+        let abc = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        assert!(header_problems(&scratch.join("include"), &[("a.h", abc)]).is_empty());
+        assert_eq!(
+            header_problems(&scratch.join("include"), &[("a.h", &abc.replace('B', "C"))]).len(),
+            1
         );
         std::fs::remove_dir_all(&scratch).unwrap();
 
-        let shim = imports(&[
-            ("KERNEL32.dll", "GetProcAddress"),
-            ("VCRUNTIME140_1.dll", "__CxxFrameHandler4"),
-        ]);
-        assert!(rmsdk_build_problems(&shim).is_empty());
-        let plain = imports(&[
-            ("KERNEL32.dll", "GetProcAddress"),
-            ("VCRUNTIME140.dll", "memcpy"),
-        ]);
-        assert!(rmsdk_build_problems(&plain)[0].contains("without feature rmsdk"));
+        assert!(rmsdk_build_problems(b"MZ...perfy-rmsdk-shim/1...").is_empty());
+        assert!(
+            rmsdk_build_problems(b"MZ...perfy-rmsdk-shim/...")[0].contains("without feature rmsdk")
+        );
+        // The marker is the broker's: a rename on one side only would fail every package build.
+        let source = include_str!("../../crates/perfy-broker/src/rmsdk.rs");
+        assert!(source.contains(&format!(
+            "pub const SHIM_MARKER: &str = \"{RMSDK_MARKER}\";"
+        )));
     }
 
     /// This test binary is an executable with the C runtime imported: every DLL rule fires.

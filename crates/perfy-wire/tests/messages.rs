@@ -1140,3 +1140,61 @@ fn the_advice_preparing_refusal_is_busy_and_recognised() {
     ];
     assert!(others.iter().all(|r| !r.is_preparing()), "{others:?}");
 }
+
+/// LE-11 (DEC-173): the last-known device names travel as `gone.*` items of the `Inventory` reply, in its unchanged
+/// layout: a reply with them round-trips, and its bytes are those of the reply without them with the items appended
+/// (the list count aside), so a client of the same protocol decodes either.
+#[test]
+fn an_inventory_reply_carries_last_known_names_in_its_unchanged_layout() {
+    let item = |k: &str, v: &str| InventoryItem {
+        key: InventoryKey::new(k).expect("valid"),
+        value: v.to_owned(),
+    };
+    let latest = vec![
+        item("gpu.0.device", "1002:7550"),
+        item("gpu.0.name", "AMD Radeon RX 9070"),
+    ];
+    let gone = vec![
+        item("gone.gpu.0.device", "1002:13C0"),
+        item("gone.gpu.0.name", "AMD Radeon 780M Graphics"),
+        item("gone.gpu.0.kind", "integrated"),
+        item(
+            "gone.net.0.entity",
+            "net/{0000000a-0000-0000-0000-000000000000}",
+        ),
+        item("gone.net.0.alias", "USB Ethernet"),
+    ];
+    let message = |items: Vec<InventoryItem>| ServerMessage::Reply {
+        req_id: 6,
+        reply: Reply::Inventory(Some(InventorySnapshot {
+            taken_at: Timestamp::from_secs(1_800_000_000),
+            items,
+        })),
+    };
+    let without = message(latest.clone()).to_payload().expect("encode");
+    let with_msg = message([latest, gone].concat());
+    let with = with_msg.to_payload().expect("encode");
+    assert_eq!(ServerMessage::from_payload(&with).as_ref(), Ok(&with_msg));
+    // Tag, req_id, option and time are equal; the count (2, then 7) is one byte; the latest items follow unchanged.
+    // The two latest items: two keys and two values, each a one-byte length and its bytes.
+    let items_len: usize = [
+        "gpu.0.device",
+        "1002:7550",
+        "gpu.0.name",
+        "AMD Radeon RX 9070",
+    ]
+    .iter()
+    .map(|t| 1 + t.len())
+    .sum();
+    let count_at = without.len() - items_len - 1;
+    assert_eq!(with.get(..count_at), without.get(..count_at));
+    assert_eq!(
+        (without.get(count_at), with.get(count_at)),
+        (Some(&2), Some(&7))
+    );
+    let latest_items = without.get(count_at + 1..).expect("items");
+    assert!(
+        with.get(count_at + 1..)
+            .is_some_and(|rest| rest.starts_with(latest_items))
+    );
+}

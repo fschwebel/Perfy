@@ -22,3 +22,5 @@
 22 Transient
 23 ExposedToNonAdmins
 24 PartRestarting
+25 StopNotRecorded
+26 RecordingStopped

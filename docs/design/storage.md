@@ -18,11 +18,14 @@ over the UI pipe), [analytics.md](analytics.md) (per-second records, label rollu
 ## 1. Overview
 
 - File: `C:\ProgramData\Perfy\data\perfy.db` (with `-wal` and `-shm`) since the M2c format freeze (the development
-  store was `perfy.v0.db`; a host or `migrate` that finds only that file moves it, §13). It lives on C: (Samsung SN850X NVMe): the
+  store was `perfy.v0.db`; a host or `migrate` that finds only that file moves it, §13). It lives on C: (WD_BLACK SN850X NVMe): the
   service's data folder is the fixed path `C:\ProgramData\Perfy\data` (`perfy-collector` `layout.rs`), never
   configured. The console host's `--data-dir` must be an absolute path on a local drive that is not a reparse point
   (`datadir::prepare`); no check reads the drive's medium, so an HDD data directory is accepted (HDD-DOCS, code
   searched 2026-11-03). Keep a console host's data off the SMR disk D:.
+- Next to it, `settings.toml` holds the history size chosen in Settings, a shortening's grace and whether recording
+  is stopped (#87, #88); the collector writes it atomically and falls back to Keep summaries with recording on
+  when it is rejected ([architecture.md](architecture.md) §4, "Service settings").
 - Crate `perfy-store` (dependencies: `perfy-model`, `rusqlite`).
 - One writer: the collector's writer thread owns the only write connection. The collector's query pool reads. Clients
   never open the file: users have no access to `C:\ProgramData\Perfy`, and every read goes through the UI pipe
@@ -132,7 +135,13 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   A reading of some families only (the Advice refresh, LC-06) is sent as a `FamiliesReading` and merged onto the
   latest stored snapshot inside the writer's transaction (`record_families_with`, N3L-F05): the other facts come
   from that snapshot, the row carries the reading's time, and nothing is stored without a stored snapshot or when
-  the latest one is newer than the reading.
+  the latest one is newer than the reading. Last-known names (LE-11, DEC-173, `last_names.rs`): the GPUs
+  (`gpu.N.device`, `gpu.N.name`, `gpu.N.kind`) and network adapters (`net.N.entity`, `net.N.alias`) that older
+  snapshots name and the latest one does not list, the newest name per device; the read takes at most the 64
+  snapshots before the latest, newest first, one row decoded at a time, until the caller's deadline (a read the
+  deadline stops is marked cut), and names at most 64 devices (a row that does not decode is skipped; PCI ids must
+  be `VVVV:DDDD` hex, an adapter key `net/` and an interface GUID, kept in its canonical lower-case form). The
+  `Inventory` reply ([ipc.md](ipc.md) §6.4) and the Explain trace use it.
 - Annotations and marks (M7b.3, `event.rs`, from the pipe requests of [ipc.md](ipc.md) §6.3 v2): kind 7
   `Annotation` (`ts` = its start; payload: end as a zigzag varint, kind code, text ≤ 480 B and the caller's SID
   ≤ 184 B, both length-prefixed) and kind 8 `Mark` (`ts` = arrival; payload: a varint with bit 0 "stop", bit 1 "run
@@ -140,6 +149,32 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   then wall time, exit code and CPU time as varints, then the root of the `perfy run` process tree: PID (varint)
   and CreateTime (zigzag varint)). Decoding refuses an end before the start, a run on a start mark, a CPU time without a run and
   over-long texts. The SID identifies the account that wrote the row; reports and exports redact it.
+- Recording and history changes (#88, #87, `event.rs`, DEC-183, DEC-184): kind 9 `RecordingChange` (`ts` = when the
+  collector applied it; payload: a varint, 1 started or 0 stopped, then the caller's SID ≤ 184 B, length-prefixed)
+  and kind 10 `RetentionChange` (payload: the old and the new history choice as varints, the codes 1-7 of the
+  Settings choices, then the SID). Decoding refuses another state, a choice of 0 or above 255 and an over-long SID.
+  A change the collector records on its own at start, to bring the store in line with the settings file, carries the
+  file's last changer, or the null SID `S-1-0-0` when the file has none (rejected or missing: the defaults apply);
+  no pipe caller has that SID, so Sessions words such a change apart from a reader's (items 189, 192). A stop
+  recorded this way is never dated before the stored last change: it is stored just after it, so that it becomes
+  the last change and the next start does not store it again.
+  Gap labels: a gap whose start follows a stop with no later start, or that holds a stop, is "recording stopped"
+  (`GapCause::RecordingStopped`), before any other cause; `StoreView::gap_causes` reads the last recording change
+  at or before the first gap (`event::last_recording_change`, the `ts` index read backwards) with the events of the
+  range. Both kinds belong to the history tier (§10): a bounded history deletes them like the other events, except
+  the recording change in force at its cutoff (the latest one before it that decodes), so a stop older than the
+  history still labels the gaps of the ongoing stop and is still the host's record of the recording state at start;
+  the changes it supersedes go, so at most one older row is kept.
+  Writers (`perfy-collector` `settings_control.rs`, [ipc.md](ipc.md) §6.2): an accepted `SetRecording` or
+  `SetRetention` stores one event with the caller's SID after the settings file is written, queued without waiting
+  for room in the writer's queue and sent again from the host loop while the queue is full (S6-M1, S6-INFO I1; at
+  most 256 kept, the oldest dropped and logged); a stop's event is committed by the flush of the runtime's hold. At
+  each host start, when the store's last `RecordingChange` disagrees with the settings file, the host stores the
+  missing record (`host::recording_record`): a stop the file holds and the store lacks, at the file's
+  `stopped_since_us`, with the file's last SID; or a start, at the start time, with the file's last changer or the null SID,
+  when the store's last record is a stop and the file says recording is on (a rejected or removed file, RS-4), so
+  that later gaps are not labelled "recording stopped". The UI pipe's `Sessions` reply carries both kinds as wire
+  event kinds 10 and 11, with a text that names the change and never the SID ([ipc.md](ipc.md) §6.3).
 
 ## 5. Values, quantisation and flags
 
@@ -158,10 +193,11 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   `ts` = when the Resume was handled), written by the collector's sink through `FrameSender::event` and
   committed with the next stage row or flush (the Suspend therefore with the flush that acknowledges it).
   Clock steps reported by the runtime use kind 1 without a group. `gap_cause` labels a gap (last tick before it
-  to first tick after it): a Suspend or Resume in it (or a Resume whose Suspend time is in it) makes it a suspend
-  gap, then a disk-full episode overlapping it, then a forward clock step in it; otherwise nothing explains it
-  (the collector was not running; sessions arrive later). `StoreView::events` and `StoreView::gap_causes` expose
-  them.
+  to first tick after it): a stop of recording first (#88, §4), then a Suspend or Resume in it (or a Resume whose
+  Suspend time is in it) makes it a suspend gap, then a disk-full episode overlapping it, then a forward clock step
+  in it; otherwise nothing explains it (the collector was not running; sessions arrive later). `StoreView::events`
+  and `StoreView::gap_causes` expose them; the UI pipe sends the cause with each gap since protocol 7
+  ([ipc.md](ipc.md) §6.5).
 - Timestamps are stored once per sample group, not per series.
 - Process data: the per-second union of the top 8 processes per resource while ACTIVE, every 10 s while IDLE; instances
   keyed by (PID, CreateTime); image names interned (DEC-80: names, not paths). M2a.8: the process provider builds
@@ -464,6 +500,9 @@ Resolution = max(sensor LSB, analysis step):
 - "Today" is computed on the fly from raw data.
 - Retention:
 
+  By default (the "Keep summaries" history choice, named "All" before DEC-193, the retention before #87; the About
+  page quotes these rows):
+
   | Data | Kept |
   |---|---|
   | raw chunks and process blocks | 30 days, deleted only once L1, L2 and the process aggregates exist for that day |
@@ -471,16 +510,75 @@ Resolution = max(sensor LSB, analysis step):
   | L1 rollups | 365 days |
   | L2 rollups, process aggregates and image names, label rollups, events, episodes, sessions, inventory snapshots | forever |
 
-  Annotations and marks (events 7 and 8) come from clients: kept forever, so the collector bounds them at 1000 per
-  caller SID per UTC day besides 10 per minute (SG3a decision D3, [ipc.md](ipc.md) §6.2), about 0.7 MB a day per
-  account at most.
+  In general (`JobPolicy`, #87):
+
+  | Data | Kept |
+  |---|---|
+  | raw chunks and process blocks | `raw_days` (30; `None`: forever) |
+  | L1 rollups | `l1_days` (365; `None`: forever) |
+  | label rollups of level 60 | forever; with a bounded history tier, `l1_days` |
+  | the history tier: L2 rollups, label rollups of level 3600, process aggregates, events other than inventory changes (annotations, marks, recording and history changes among them, except the recording change in force at the cutoff), episodes, workload sessions, boot sessions, quarantined rows | `history_days` (`None`: forever) |
+  | image names | forever; with a bounded history tier, until no instance and no process aggregate names them |
+  | inventory snapshots, inventory change events (kind 6), the catalogue | forever (DEC-185 RS-2) |
+
+  Annotations and marks (events 7 and 8) come from clients and are kept with the history tier (forever by
+  default), so the collector bounds them at 1000 per caller SID per UTC day besides 10 per minute (SG3a decision
+  D3, [ipc.md](ipc.md) §6.2), about 0.7 MB a day per account at most.
+
+- History size (#87, DEC-183, DEC-185 RS-1 and RS-2, `retention.rs`): the Settings choices set `JobPolicy`'s
+  three tiers (raw days, minute days, history days): 1 day (1, 1, 1), 1 week (7, 7, 7), 1 month (30, 30, 30),
+  1 year (30, 365, 365), 2 years (30, 365, 730), Keep summaries (30, 365, forever; code 6, "All" before
+  DEC-193), Keep everything (forever, forever, forever; code 7, DEC-193). A tier kept forever (`None`) has the
+  cutoff `i64::MIN`: its raw or L1 retention pass deletes nothing, and the compaction of raw days runs from the
+  first stored day, going from one day with raw data to the next (a stray ancient block costs one step). Choice codes are stable and ordered: a higher code keeps every tier at least as long. With a
+  bounded `history_days`, the daily job adds three passes after the raw and L1 retention, each one UTC day per transaction committed with its mark:
+  `retention/label_l1` (label rollups of level 60 older than `l1_days`; failpoint `retention.before_commit`),
+  `retention/l2` (numeric and label rollups of level 3600; failpoint `retention.l2.before_commit`) and
+  `retention/history` (process aggregates by day, episodes and workload sessions by their end, events other than
+  inventory changes and the recording change in force at the cutoff (§4), boot sessions by their end and quarantined rows by their data's time; failpoint
+  `retention.history.before_commit`), then, in one transaction, the image names that no instance and no process
+  aggregate names, except those of instances the writer has not committed yet (`jobs::Keep::images`). A pass
+  deletes only days before both its cutoff and the `rollup`, `proc_day` and `label_rollup` marks, and lists its
+  days from the rows rather than from its mark, so a row stored later with an older time (an annotation of a past
+  range) goes at the next run; the mark is the end of the last day deleted. Queries read the days before
+  `retention/l2` (and `retention/l1`) as gaps (§11). Grace (RS-1): the writer thread takes a new policy with
+  `FrameSender::set_policy(policy, not_before, timeout)` (`Command::SetPolicy`); until the first daily run scheduled
+  (00:05 UTC) at or after `not_before`, each tier keeps at least what the policy in force before the change keeps
+  (`retention::policy_in_force`, `grace_after_change`; a second change within a grace keeps what the first one
+  protects), so an Undo before `not_before` deletes nothing the old policy keeps. `set_policy` returns the running
+  `retention::Grace`. The collector (plan step S6, `settings_control.rs`) computes `not_before` as the change time
+  on its own clock plus 12 h, never from a pipe value, and the grace with `grace_after_change`; it stores both in
+  `settings.toml` before the writer takes the policy (`try_set_policy`, which never waits for room in the queue; a
+  policy a full queue refused is sent again from the host loop), and at each start it builds the writer's
+  `JobPolicy` and `ThreadConfig::grace` from the file (`store_thread::Retention`), so a restart within the grace
+  keeps it. A file whose grace part is refused is rejected whole, and its defaults (Keep summaries) delete
+  nothing that a valid file would have kept: after a rejected or unreadable file the host gives the writer the policy
+  of the longest history choice the store recorded (206b; the newest `RetentionChange` event and those of the last two
+  days, `event::retention_codes_to_keep`) when it keeps more than the defaults. The first change saved afterwards is
+  recorded from that choice, and a recording change that opens its grace records a change to the defaults; with an
+  accepted file, each start records the file's choice (or its grace's kept choice) again when it keeps more than the
+  defaults and the store lost that event (`host::retention_record`, 208: a crash before the commit, a full queue),
+  never dated before the newest stored change (BC-1920) nor, during a grace, before the changes a rejection reads
+  until it ends (a clock behind the file), and with the collector's SID, so Sessions says the collector recorded it
+  (208b). Only an older service, which does not
+  know code 7, prunes a Keep everything store to its own defaults ([architecture.md](architecture.md) §4, "Service settings"). The daily job keeps
+  running while recording is stopped.
+  `retention::pending_deletion(old, new, not_before)` gives the window the run that will delete and, per tier, the
+  UTC day before which data goes. `stats::history_profile` gives the inputs of the size estimate: blob bytes per
+  recorded day of the raw tier, minute rollups, hour rollups and the rest (events, episodes, sessions, inventory
+  snapshots, process aggregates at 48 B a row), the file-to-blob overhead ratio, and the recording share over the
+  last 30 days (sealed ticks of the 1 s group over elapsed seconds). Tested (`retention_tests.rs`): 400 simulated
+  days under each choice keep exactly their tiers, inventory snapshots and changes always; a second run changes
+  nothing; a crash at the retention failpoints ends like an uninterrupted run; a shortening deletes nothing at the
+  run within its grace and applies at the next; an Undo deletes nothing; Keep everything deletes nothing, and a
+  run under Keep summaries after it deletes per tier; a query over deleted hour rollups is a gap.
 
 - Process retention (M1b.21): the raw retention transaction of a day also deletes that day's process blobs and
   the instances whose last row is before the end of the day (children keep the parent PID; their parent link
   becomes NULL), except the instances whose rows the writer still holds (`jobs::run_daily_keeping`; the writer
   commits its pending rows before the job, so this matters only when that commit failed on a full disk). The
-  writer then forgets its committed instances and looks them up again. Image names are never deleted: `proc_day`
-  names them and they take a few kilobytes.
+  writer then forgets its committed instances and looks them up again. Image names stay while `proc_day` names
+  them (a few kilobytes); only a bounded history tier deletes them, once nothing names them.
 
 - Implementation of the daily job (M1b.3, `jobs.rs`, `Writer::run_daily`): `jobs::is_due` is true from 00:05 UTC
   once per UTC day (mark `daily`). The writer first seals every block that ended before the current one, so the
@@ -489,7 +587,8 @@ Resolution = max(sensor LSB, analysis step):
   `rollup/next_series`; a finished day moves the mark `rollup` to the next day with raw data. Day compaction
   follows (§6 step 4). Retention then deletes
   raw ticks and chunks of days before both the 30-day cutoff and the `rollup` mark, one day per transaction (mark
-  `retention/raw`), and L1 rollups older than 365 days, one day per transaction (mark `retention/l1`). Corrupt
+  `retention/raw`), and L1 rollups older than 365 days, one day per transaction (mark `retention/l1`), then, with a
+  bounded history tier, the history passes above. Corrupt
   sealed rows met by the rollups and compaction are reported and moved to quarantine. The incremental vacuum runs
   last. Failpoints: `rollup.after_batch`,
   `retention.before_commit`. Tested: rollups equal the rollups of an oracle of accepted frames; a second run changes
@@ -497,7 +596,7 @@ Resolution = max(sensor LSB, analysis step):
   twice and ends in the same database state as an uninterrupted run; 40 simulated days under a manual clock from
   2026-10-01 (DST change on 2026-10-25) give the same runs, rollups and retention as 40 days from 2026-08-06 (no
   change), the job runs once per UTC day at 00:05 UTC, and the rollup of 2026-10-25 keeps the two local 02:00-03:00
-  hours of Paris apart (UTC hours 0 and 1).
+  hours of Berlin apart (UTC hours 0 and 1).
 - Explain needs raw data, so it covers the last 30 days.
 - A nightly `PRAGMA incremental_vacuum` returns freed pages. Implementation (M1b.4, `compact::vacuum_if_due`, last
   step of the daily job): when the last vacuum (mark `vacuum`) is at least `JobPolicy::vacuum_every_days` old (1 day
@@ -527,7 +626,8 @@ Resolution = max(sensor LSB, analysis step):
   points over the range (range / sampling period for raw, range / 60 s for L1, range / 3600 s for L2) are at most
   50 per pixel column; for a 1 Hz series in 1920 columns that is raw up to 26.7 h, L1 up to 66.7 days, L2 beyond.
   A tier whose data before `from` was deleted (marks `retention/raw`, `retention/l1`) is replaced by the next
-  coarser one. Rollup tiers read the stored rollups of days before the `rollup` mark and compute later days
+  coarser one; L2 has none, and its days before `retention/l2` (a bounded history tier, §10) read as gaps, like
+  the L1 days before `retention/l1`. Rollup tiers read the stored rollups of days before the `rollup` mark and compute later days
   (today, and yesterday before the daily job ran) from raw samples and the open block with the same function; a
   bucket enters the envelope at its start, or at `from` for a partial first bucket, with its min, max and mean.
   Gaps: on the raw tier, intervals between consecutive ticks of the group (and the range ends) longer than 1.5
@@ -591,8 +691,11 @@ Resolution = max(sensor LSB, analysis step):
   replay traces (wire-encoded frames, `perfy export --trace --from --to`).
 - Flow: the collector streams the data over the UI pipe (`ExportCsv`, `ExportTrace`); the client (`perfy export` or the
   UI) writes the file in its own security context. The collector never opens a client-supplied path.
-- Redacted by default (serial numbers, UUIDs, MAC addresses, user names in paths, SIDs); `--no-redact` turns redaction
-  off.
+- Redacted by default (`perfy::cli::redact::CLASSES`: the user and computer names, user-profile paths, e-mail
+  addresses, SIDs, UUIDs and GUIDs, MAC addresses, interface aliases); `--no-redact` turns redaction off. There is
+  no serial-number class: serial numbers and other device identifiers are left out of the entity text by
+  construction, in both modes (see M10.2 status below), and a serial number in free text that a report carries,
+  such as a note, is kept unless it has the shape of a UUID.
 - Sanitizing (fuzzed module): CSV text cells are quoted, `"` is doubled, and cells starting with `=`, `+`, `-`, `@`, TAB,
   CR or LF are prefixed (OWASP); numeric cells are left untouched.
 - Test traces come from real runs, scrubbed, at most 1 MB each, in `tests/fixtures/traces/` with a README (origin, date,
@@ -604,8 +707,8 @@ Resolution = max(sensor LSB, analysis step):
   `ExportTrace` are not implemented, nor is `--trace`. The CSV is long-form, one row per sample
   (`utc,metric,entity,source,unit,value,text`), instead of a `name [unit]` column per series, because series of
   different periods and many entities do not share rows; `text` names the codes of the `label.*` series. Entities
-  never carry identifiers (a disk by model, a GPU by vendor and device id, an interface by the first group of its
-  GUID) and pass through the report redaction unless `--no-redact`; text cells get the OWASP prefix. Values cross
+  never carry identifiers (a disk by model, a GPU by vendor and device id, an interface by its position in the
+  catalogue, `net/0`, never any part of its GUID, EXPORT-PRIVACY) and pass through the report redaction unless `--no-redact`; text cells get the OWASP prefix. Values cross
   the pipe as `f32`: about 7 significant digits, and a tag bitset with bits 24 places apart loses its low bits.
   For such a `label.tags` value the export asks the chunk's per-second Timeline once and writes that second's tag
   names and the exact bitset (LE-25, BC-2671); the text ends in `+?` only when that answer is missing (an older

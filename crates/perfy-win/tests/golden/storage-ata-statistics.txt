@@ -1,0 +1,31 @@
+AtaStatistics {
+    listed: Some(
+        AtaPages(
+            [
+                123,
+                0,
+                0,
+                0,
+            ],
+        ),
+    ),
+    power_on_resets: Some(
+        982,
+    ),
+    power_on_hours: Some(
+        28470,
+    ),
+    sectors_written: Some(
+        68971479356,
+    ),
+    sectors_read: Some(
+        78015774273,
+    ),
+    current_celsius: Some(
+        29,
+    ),
+    highest_celsius: Some(
+        46,
+    ),
+    percentage_used: None,
+}

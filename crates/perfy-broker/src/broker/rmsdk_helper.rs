@@ -336,7 +336,15 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
         // At most one call per MIN_PERIOD: the next one is due a full period after this one started.
         next_read = now + MIN_PERIOD;
         let read = match lock.with_pci(|| sdk.read()) {
-            Ok(read) => read,
+            // #152 (BC-2909): a record the SDK returns as a success with limits no CPU has is a failed read, never
+            // a sample.
+            Ok(read) => read.and_then(|s| {
+                judge(s).map_err(|detail| ReadError {
+                    fatal: false,
+                    code: 0,
+                    detail,
+                })
+            }),
             Err(why) => {
                 // Another tool held the PCI mutex: no SDK call was made; the sample is skipped. The status keeps
                 // the broker's heartbeat (3 s) satisfied while the hold lasts, so a long hold is shown as
@@ -386,6 +394,57 @@ fn sample_loop<S: Sdk, C: Channel, K: Clock, L: PciLock>(
                     return Ok(exit::FAILED);
                 }
             }
+        }
+    }
+}
+
+/// The least value of a limit the SDK reports (W, A, °C): no CPU has a PPT, TDC, EDC or HTC limit below it (a
+/// handheld's PPT limit is several watts).
+pub const MIN_LIMIT: f32 = 1.0;
+
+/// The limits judged, with their names and units (ASCII: the wire's status detail is printable ASCII).
+const LIMITS: [(RmField, &str, &str); 4] = [
+    (RmField::PptLimit, "PPT limit", "W"),
+    (RmField::TdcLimit, "TDC limit", "A"),
+    (RmField::EdcLimit, "EDC limit", "A"),
+    (RmField::HtcLimit, "HTC limit", "C"),
+];
+
+/// Judges a record (#152, BC-2909): the limits it reports (absent ones are not judged) below [`MIN_LIMIT`]. A PPT
+/// limit below it, or two or more such limits, make the record values that are not readings: `Err` with the first
+/// one named (seen 2026-11-06 after AMD Software's own SDK client had run: success with a PPT limit of 0.2 W, TDC
+/// and HTC limits of 0 and every value 0). A single other limit below it is dropped and the record kept (review
+/// M1: a CPU might report a limit it does not have as 0 rather than -1, and must keep its other readings).
+pub fn judge(mut sample: RmSample) -> Result<RmSample, String> {
+    let bad: Vec<(usize, &str, &str, f32)> = LIMITS
+        .iter()
+        .filter_map(|(field, name, unit)| {
+            let at = RmField::ALL.iter().position(|f| f == field)?;
+            sample
+                .get(*field)
+                .filter(|v| *v < MIN_LIMIT)
+                .map(|v| (at, *name, *unit, v))
+        })
+        .collect();
+    let ppt = bad.iter().any(|(_, name, _, _)| *name == "PPT limit");
+    match bad.first() {
+        None => Ok(sample),
+        Some((_, name, unit, v)) if ppt || bad.len() > 1 => {
+            // Scientific notation for a huge value, so that the detail keeps within the wire's 64 characters.
+            let shown = if v.abs() < 1.0e4 {
+                format!("{v:.1}")
+            } else {
+                format!("{v:.1e}")
+            };
+            Err(format!(
+                "GetCPUParameters: not readings ({name} {shown} {unit})"
+            ))
+        }
+        Some((at, _, _, _)) => {
+            if let Some(slot) = sample.values.get_mut(*at) {
+                *slot = None;
+            }
+            Ok(sample)
         }
     }
 }
@@ -1271,6 +1330,118 @@ mod tests {
             ],
             "a good read after a failed one reports Running again"
         );
+    }
+
+    /// The place of `field` in a raw record ([`RmField::ALL`] order).
+    fn at(field: RmField) -> usize {
+        RmField::ALL
+            .iter()
+            .position(|f| *f == field)
+            .expect("a field")
+    }
+
+    /// #152: the record of 2026-11-06 (after AMD Software's own SDK client had run): success, a PPT limit of
+    /// 0.2 W, TDC and HTC limits of 0, every value 0, the EDC limit 193.3.
+    fn the_record_of_2026_11_06() -> RmSample {
+        let mut raw = [0.0; RmField::COUNT];
+        raw[at(RmField::PptLimit)] = 0.2;
+        raw[at(RmField::EdcLimit)] = 193.3;
+        raw[at(RmField::Temperature)] = -1.0;
+        RmSample::from_raw(16, &raw)
+    }
+
+    /// #152 (BC-2909): a record with a limit no CPU has is never sent as a sample: it is a failed read with the
+    /// limit named, and repeated ones end the helper as other failed reads do; a good record after one reports
+    /// Running again.
+    #[test]
+    fn a_record_with_impossible_limits_is_a_failed_read_not_a_sample() {
+        let clock = FakeClock::new();
+        let mut channel = FakeChannel::new(&clock).at(30.0, Command::Stop);
+        let mut sdk = FakeSdk::default();
+        sdk.reads.push_back(Ok(the_record_of_2026_11_06()));
+        sdk.reads.push_back(Ok(a_sample()));
+        for _ in 0..MAX_READ_FAILURES {
+            sdk.reads.push_back(Ok(the_record_of_2026_11_06()));
+        }
+        assert_eq!(run(&mut sdk, &mut channel, &clock, &mut Free), exit::FAILED);
+        assert_eq!(
+            channel.sample_times().len(),
+            1,
+            "only the plausible record is a sample"
+        );
+        let details: Vec<String> = channel
+            .sent
+            .iter()
+            .filter_map(|(_, r)| match &r.body {
+                Body::Status(s) if s.reason == Some(ReasonCode::Transient) => {
+                    Some(s.detail.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            details
+                .first()
+                .is_some_and(|d| d.contains("not readings") && d.contains("PPT limit 0.2 W")),
+            "{details:?}"
+        );
+        // Review L2: the good record after the first failed one reports Running again (not only the start's).
+        let states = channel.states();
+        let first_failure = states
+            .iter()
+            .position(|s| *s == (State::Unavailable, Some(ReasonCode::Transient)))
+            .expect("a failed read");
+        assert!(
+            states[first_failure..].contains(&(State::Running, None)),
+            "{states:?}"
+        );
+    }
+
+    /// #152: what is refused (a PPT limit below 1, or two limits below 1), what is kept with the one bad limit
+    /// dropped (review M1: a CPU reporting a limit it does not have as 0), and what passes: absent limits (-1), a
+    /// handheld's few watts, real desktop limits. The detail fits the wire's 64 printable ASCII characters.
+    #[test]
+    fn a_record_is_refused_on_a_low_ppt_limit_or_two_low_limits() {
+        assert_eq!(judge(a_sample()), Ok(a_sample()), "PPT limit 200 W");
+        let none = RmSample::from_raw(4, &[-1.0; RmField::COUNT]);
+        assert_eq!(judge(none.clone()), Ok(none));
+        let with = |pairs: &[(RmField, f64)]| {
+            let mut raw = [-1.0; RmField::COUNT];
+            raw[at(RmField::Temperature)] = 60.0;
+            for (field, value) in pairs {
+                raw[at(*field)] = *value;
+            }
+            RmSample::from_raw(8, &raw)
+        };
+        for (pairs, refused) in [
+            (vec![(RmField::PptLimit, 9.0)], false),
+            (vec![(RmField::PptLimit, 0.99)], true),
+            (vec![(RmField::PptLimit, -3.0e38)], true),
+            (
+                vec![(RmField::TdcLimit, 0.0), (RmField::HtcLimit, 0.0)],
+                true,
+            ),
+            (
+                vec![(RmField::HtcLimit, 95.0), (RmField::PptLimit, 200.0)],
+                false,
+            ),
+        ] {
+            let judged = judge(with(&pairs));
+            assert_eq!(judged.is_err(), refused, "{pairs:?}: {judged:?}");
+            if let Err(detail) = judged {
+                assert!(detail.len() <= 64 && detail.is_ascii(), "{detail}");
+                assert!(detail.ends_with(')'), "{detail}");
+            }
+        }
+        // One other limit below 1: dropped, the rest kept.
+        let kept = judge(with(&[
+            (RmField::HtcLimit, 0.0),
+            (RmField::PptLimit, 200.0),
+        ]))
+        .expect("kept");
+        assert_eq!(kept.get(RmField::HtcLimit), None);
+        assert_eq!(kept.get(RmField::PptLimit), Some(200.0));
+        assert_eq!(kept.get(RmField::Temperature), Some(60.0));
     }
 
     #[test]

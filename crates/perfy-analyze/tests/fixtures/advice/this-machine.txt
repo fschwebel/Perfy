@@ -1,7 +1,7 @@
-# Inventory fixture "this machine": the collector keys of this-machine-collector.txt (measured on 2026-10-04
-# after M2b.26, generalised and scrubbed) plus the agent's keys proposed for M4a with the values of advisor.md
-# section 3 (Game Mode on by default, Xbox Game Bar present); the agent's values replace the collector's
-# not_available markers, which are therefore left out here.
+# Inventory fixture "this machine": the reference desktop (dummy values), the collector keys of
+# this-machine-collector.txt plus the agent's keys proposed for M4a with the values of advisor.md section 3 (Game Mode
+# on by default, Xbox Game Bar present); the agent's values replace the collector's not_available markers, which are
+# therefore left out here.
 bios.date = 2025-02-14
 bios.vendor = American Megatrends International, LLC.
 bios.version = 1.A50

@@ -171,7 +171,9 @@ fn heights(row: &[egui::Rect]) -> Vec<f32> {
 
 fn assert_even_rows(h: &Harness<'static, App>, width: f32, what: &str) -> Vec<f32> {
     let rows = rows(&frames(h));
-    let expected_rows = if width < 1000.0 { 2 } else { 1 };
+    // DEC-177 (2): one row of seven from 1 400 points of page (a window of about 1 700 points with the side bar),
+    // else four, then three.
+    let expected_rows = if width < 1700.0 { 2 } else { 1 };
     assert_eq!(rows.len(), expected_rows, "{what}: {width} points");
     for row in &rows {
         let hs = heights(row);
@@ -220,7 +222,14 @@ fn the_gpu_vram_line_and_bar_are_inside_the_row() {
     );
     let drawn = tile::drawn_state(&with.ctx, "GPU").expect("drawn");
     let bar = drawn.bar.expect("the VRAM bar");
-    assert!(drawn.area.contains_rect(bar), "{bar:?} in {:?}", drawn.area);
+    // DEC-177 (2): the bar is in the tile, above the chart's band, never over the chart.
+    let frame = frames(&with)[1];
+    assert!(frame.contains_rect(bar), "{bar:?} in {frame:?}");
+    assert!(
+        bar.bottom() <= drawn.area.top() + 0.5,
+        "{bar:?} above {:?}",
+        drawn.area
+    );
 }
 
 /// The height of the rows does not change when the values change from one second to the next (here every value in
@@ -442,7 +451,7 @@ fn the_headline_steps_down_as_the_text_grows() {
 /// The inner width of a tile's frame: its width minus the padding (8 points) and the stroke (1 point) on both sides.
 const FRAME_INSET: f32 = 18.0;
 
-/// Every chart fills its tile's frame, and the usage bars of the Memory and GPU tiles, span the tile's inner width within 1 point, at
+/// Every chart fills the band at the bottom of its tile's frame (DEC-177 (2)), and the usage bars of the Memory and GPU tiles, span the tile's inner width within 1 point, at
 /// the same height as before, in both themes, at the wide, usual and wrapped widths; the row heights stay even.
 fn assert_spans_the_tile(h: &Harness<'static, App>, width: f32, what: &str, min_bars: usize) {
     let frames = frames(h);
@@ -451,12 +460,12 @@ fn assert_spans_the_tile(h: &Harness<'static, App>, width: f32, what: &str, min_
         let drawn = tile::drawn_state(&h.ctx, title).unwrap_or_else(|| panic!("{title} not drawn"));
         let inner = frame.width() - FRAME_INSET;
         let at = format!("{what}: {title} at {width} points (inner {inner})");
-        // The chart is the background of the whole tile: its rectangle is the frame inside its stroke.
+        // The chart is the band at the bottom of the tile: the frame's width inside its stroke, the band's height.
         assert!(
             (drawn.area.width() - (frame.width() - 2.0)).abs() <= 1.0
-                && (drawn.area.height() - (frame.height() - 2.0)).abs() <= 1.0
+                && (drawn.area.height() - tile::CHART_BAND).abs() <= 1.0
                 && (drawn.area.left() - (frame.left() + 1.0)).abs() <= 1.0
-                && (drawn.area.top() - (frame.top() + 1.0)).abs() <= 1.0,
+                && (drawn.area.bottom() - (frame.bottom() - 1.0)).abs() <= 1.0,
             "{at}: chart {:?} in frame {frame:?}",
             drawn.area
         );
@@ -602,6 +611,33 @@ fn no_text_of_a_tile_is_cut() {
                 }
                 assert!(checked >= 6, "{checked} lines checked");
                 assert_even_rows(&h, width, what);
+            }
+        }
+    }
+}
+
+/// DEC-177 (2): the chart is a band at the bottom of the tile, under every text of the tile (its title, number and
+/// lines), never behind them, at every width and in both themes.
+#[test]
+fn no_text_of_a_tile_reaches_its_chart() {
+    for look in [DARK, LIGHT] {
+        for width in WIDTHS {
+            let h = now(fixture_trace(), look, width);
+            for title in TITLES {
+                let area = tile::drawn_state(&h.ctx, title).expect("drawn").area;
+                let name = tile::accessible_name(title);
+                let chart = [tile::chart_name(title), tile::trend_name(title)];
+                for node in h.query_all_by_label_contains(&name) {
+                    let label = node.accesskit_node().label().unwrap_or_default();
+                    if chart.contains(&label) {
+                        continue;
+                    }
+                    let r = node.rect();
+                    assert!(
+                        r.bottom() <= area.top() + 0.5,
+                        "{width} points: {label} at {r:?} reaches the chart {area:?}"
+                    );
+                }
             }
         }
     }

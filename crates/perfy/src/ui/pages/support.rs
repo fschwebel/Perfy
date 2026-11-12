@@ -361,21 +361,37 @@ pub fn now_line(ui: &mut egui::Ui, app: &mut App) {
         return;
     }
     ui.add_space(4.0);
-    // The text wraps beside the dot, not under it, and the buttons stand under the text (BC-305: a wrapping label
-    // in a flowing row runs under the widgets after it).
+    // DEC-177 (1): one row, the buttons at its right end; the text wraps beside the dot in the room left of them,
+    // never under the buttons (BC-305: a wrapping label in a flowing row runs under the widgets after it).
     ui.horizontal_top(|ui| {
         widgets::dot(ui, Tone::Attention.colour(ui));
-        ui.vertical(|ui| {
-            widgets::named_value(ui, NOTICE, &text, false);
-            ui.horizontal(|ui| {
-                if ui.button(SHOW).clicked() {
-                    app.page = crate::ui::app::Page::Sensors;
-                    request_scroll(ui.ctx());
-                }
-                if ui.button(DISMISS).clicked() {
-                    app.dismiss_support(keys);
-                }
-            });
-        });
+        let buttons =
+            button_width(ui, SHOW) + button_width(ui, DISMISS) + 2.0 * ui.spacing().item_spacing.x;
+        let room = (ui.available_width() - buttons - widgets::scroll_bar_overlap(ui)).max(120.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(room, 0.0),
+            egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true),
+            |ui| {
+                ui.set_max_width(room);
+                widgets::named_value(ui, NOTICE, &text, false);
+            },
+        );
+        if ui.button(SHOW).clicked() {
+            app.page = crate::ui::app::Page::Sensors;
+            request_scroll(ui.ctx());
+        }
+        if ui.button(DISMISS).clicked() {
+            app.dismiss_support(keys);
+        }
     });
+}
+
+/// The width of a button showing `text` in the body font, with its padding.
+fn button_width(ui: &egui::Ui, text: &str) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        egui::Color32::PLACEHOLDER,
+    );
+    galley.size().x + 2.0 * ui.spacing().button_padding.x
 }

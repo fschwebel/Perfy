@@ -273,6 +273,12 @@ wire_enum! {
         DiskFull = 8,
         /// A stored block that could not be read was set aside; Sessions only.
         SetAside = 9,
+        /// Recording was stopped or started from Settings (`text`: which; the caller's SID is never sent; #88);
+        /// Sessions only.
+        RecordingChange = 10,
+        /// The history size was changed from Settings, or the collector recorded at start a change the store had
+        /// missed (`text`: which, the old and new choice; the caller's SID is never sent; #87, 208b); Sessions only.
+        RetentionChange = 11,
     }
 }
 

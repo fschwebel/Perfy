@@ -33,7 +33,7 @@ below means before DEC-172.
 
 | Workload | Recognised by | Known misses |
 |---|---|---|
-| VR | `OVRServer_x64` Video Codec share ≥ 5 % | other runtimes (SteamVR, Virtual Desktop, ALVR): map them `vr`; closed by #200 for streaming (§7) |
+| VR | `OVRServer_x64` Video Codec share ≥ 5 % | other runtimes (SteamVR, Virtual Desktop, ALVR): map them `vr`; closed by #200 for streaming and #202 for wired headsets (§7) |
 | GAME | Game Mode clause, a `game` mapping, or the presenting fallback (foreground, ≥ 30 fps or the low-fps variants, dGPU 3D ≥ 30 %, not a browser or player) | any 3D application that presents in the foreground, such as Blender's viewport or Unreal Editor, also passes the fallback after 10 s (read in the code: only browsers and players are excluded) |
 | BUILD | ≥ 50 % of the listed processes' CPU time in the 8 exact stems, `clang*`, or their trees | §3 |
 | AI | top VRAM or CPU consumer is `ollama*`, `llama-*`, `LM Studio*`, `lms`, `koboldcpp*`, or `python*` with dGPU Compute ≥ 20 % | §6 (#200) |
@@ -159,15 +159,37 @@ Not matched by name: llamafile (the user names the file), GPT4All (`chat.exe`, t
 (they start `llama-server`, matched above), Foundry Local (runs inside its host application). Their users map the
 image `ai`.
 
-## 7. VR streaming runtimes (#200)
+## 7. VR runtimes (#200, #202)
 
-The VR rule needs a runtime to keep the graphics card's Video Codec engine at ≥ 5 %: the runtime encodes the
-headset's frames for a USB or Wi-Fi link. A wired headset (Valve Index, Vive, Pimax, Varjo, Bigscreen Beyond) encodes
-nothing, so its sessions fall to the GAME rules unless the runtime is mapped `vr`.
+Rule 1 has two ways in (DEC-196):
 
-| Runtime | Encoding image | Other images (not matched) | Source |
-|---|---|---|---|
-| Meta Quest Link, Air Link | `OVRServer_x64.exe` | `OVRServiceLauncher.exe`, `OVRRedir.exe`, the Meta Quest Link app | M6a.2 (the original rule); vendor forum posts |
-| SteamVR with Steam Link, ALVR or iVRy | `vrserver.exe` (the streaming drivers load into it) | `vrcompositor.exe`, `vrmonitor.exe`, `vrdashboard.exe`, `vrwebhelper.exe`, `ALVR Dashboard.exe` | [ALVR troubleshooting](https://github.com/alvr-org/ALVR/wiki/Troubleshooting); Steam Link encoder errors reported by `vrserver` *(inferred)* |
-| Virtual Desktop | `VirtualDesktop.Streamer.exe` | `VirtualDesktop.Service.exe` | uninstaller listings *(inferred: the streamer encodes)* |
-| PICO Connect | not matched: `capture_server.exe` probably encodes, but the name is too generic | `PICO Connect.exe` | install listings *(inferred)* |
+- **Streaming.** A runtime that encodes the headset's frames for a USB or Wi-Fi link keeps the graphics card's
+  Video Codec engine at ≥ 5 % (`VR_CODEC_SHARE`): VR at once.
+- **Composing (#202).** A runtime's compositor warps, distorts and composes every frame for a wired headset too: VR
+  once the compositor's dGPU 3D or Compute share, the larger, is ≥ 1 % (`VR_COMPOSITOR_GPU`) for 5 consecutive
+  seconds; the session survives 15 s below it (a loading screen, the dashboard, the headset lifted). One SteamVR
+  log shows 0.37 ms of compositor GPU time per frame, about 3 % at 90 Hz *(one source)*; Meta's runtime measured
+  0.000 % on every engine with no headset connected (2026-11-11, the development PC). Both thresholds are [P].
+- A process the user maps `vr` counts on either test; `never` takes a listed runtime out. The runtimes' helper
+  processes and every process with dGPU 3D ≥ 5 % are members of the session, never what starts one.
+
+Research of 2026-11-11 (vendor documentation, logs and issue threads; no vendor publishes per-process GPU figures):
+
+| Runtime and headsets | Encoding image | Compositor image | Helpers (members only) | Sources |
+|---|---|---|---|---|
+| SteamVR: Valve Index, the HTC Vive family, Bigscreen Beyond, PlayStation VR2 (PC adapter), Pimax and Varjo in SteamVR mode, Windows Mixed Reality headsets through the Oasis driver; Steam Link, ALVR, iVRy | `vrserver.exe` (the streaming drivers load into it) | `vrcompositor.exe` | `vrserver`, `vrmonitor`, `vrwebhelper`, `vrdashboard`, `vrstartup`, `steamtours` (SteamVR Home) | [ALVR troubleshooting](https://github.com/alvr-org/ALVR/wiki/Troubleshooting); [the compositor pipe](https://forums.developer.nvidia.com/t/closing-pipe-steamvr-namespace-because-it-was-broken-from-the-other-end-in-steamvr-logs/185543); [device sleep states](https://github.com/ValveSoftware/openvr/wiki/Device-sleep-states); [Oasis](https://www.uploadvr.com/oasis-steamvr-driver-revives-windows-mr-headsets-on-windows-11/) |
+| Meta PC runtime: Rift CV1, Rift S, Quest Link, Air Link | `OVRServer_x64.exe` | `OVRServer_x64.exe` *(inferred: Meta documents "the runtime compositor")* | `OVRRedir`, `OculusDash`; `OVRServiceLauncher` keeps the runtime running with no headset | [Meta HUD](https://developers.meta.com/horizon/documentation/native/pc/dg-hud/); [VR focus](https://developers.meta.com/horizon/documentation/native/pc/dg-vr-focus/) |
+| Pimax Play, native mode (Crystal, Dream Air, 8K/5K) | none | `pi_server.exe` *(inferred: it owns the direct-mode display and the distortion map)* | `Pimax Play.exe`, `PiServiceLauncher.exe` (not listed) | [CustomHeadsetOpenVR #13](https://github.com/sboys3/CustomHeadsetOpenVR/issues/13); [AMF #599](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/issues/599) |
+| Varjo Base (Aero, XR-3, XR-4) | none | `VarjoCompositor.exe` | `VarjoHMDServer`, `VarjoProcessServer` | [Varjo support](https://support.varjo.com/hc/en-us/headset-does-not-render-the-image-when-i-start-application-as-an-administrator); [Analytics window](https://support.varjo.com/hc/en-us/analytics-window) |
+| Virtual Desktop, its VDXR runtime included | `VirtualDesktop.Streamer.exe` | `VirtualDesktop.Streamer.exe` *(inferred)* | `VirtualDesktop.Service.exe` (not listed) | [UploadVR on VDXR](https://www.uploadvr.com/virtual-desktops-vdxr-runtime/) |
+| PICO Connect | not matched: `capture_server.exe` probably encodes, but the name is too generic | not matched (unknown) | `PICO Connect.exe` | install listings *(inferred)* |
+
+Not covered: Windows Mixed Reality's own runtime (removed in Windows 11 24H2; its headsets work through Oasis),
+PICO Connect, VIVE Business Streaming's own OpenXR mode, a runtime that composes inside the game's process (none
+found), and a PC without a discrete graphics card (rule 1 reads the dGPU).
+
+Facts for a tester (each would move a threshold or an image name): `vrcompositor`'s share in a game at 90 and
+120 Hz and the engine its reprojection uses (NVIDIA and AMD); its share with the headset in the dashboard, in
+standby, with "headset not detected" and with the null driver; `OVRServer_x64`'s share with a wired Rift S worn and
+not worn; whether `pi_server.exe` composes in Pimax's native mode and with its OpenXR runtime; `VarjoCompositor.exe`
+in Varjo Base 4.x; PICO Connect's images.

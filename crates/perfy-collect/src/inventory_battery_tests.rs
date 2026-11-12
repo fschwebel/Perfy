@@ -29,7 +29,7 @@ fn info(capabilities: u32, chemistry: &[u8; 4], designed: u32) -> Info {
 
 fn read(info: Info, name: Option<&str>, maker: Option<&str>) -> Slot {
     Ok(Some(BatteryRead {
-        info,
+        info: Ok(info),
         name: name.map(str::to_owned),
         maker: maker.map(str::to_owned),
     }))
@@ -41,7 +41,7 @@ fn snapshot(f: Facts) -> Snapshot {
 
 fn items(read: &Result<Vec<Slot>, String>) -> Snapshot {
     let mut f = Facts::default();
-    battery_items(&mut f, read);
+    battery_items(&mut f, read, None);
     snapshot(f)
 }
 
@@ -142,6 +142,46 @@ fn battery_names_are_escaped_and_bounded() {
         "{name:?}"
     );
     assert!(s.get("battery.0.maker").unwrap().len() <= NAME_BYTES);
+}
+
+/// Item 225: `battery.source` only while the power manager reports a battery: `driver` when a battery's
+/// information was read, `power manager` when the listing failed or only refusals came back; none on a desktop or
+/// when the presence is not known.
+#[test]
+fn the_source_of_the_battery_information_is_named_while_a_battery_is_present() {
+    let laptop = Ok(vec![read(
+        info(SYSTEM_BATTERY, b"LION", 50_000),
+        None,
+        None,
+    )]);
+    let refused = Ok(vec![Ok(Some(BatteryRead {
+        info: Err("DeviceIoControl failed: win32 0x00000001".to_owned()),
+        name: None,
+        maker: None,
+    }))]);
+    let unlisted = Err("battery interfaces: failed".to_owned());
+    let source = |read: &Result<Vec<Slot>, String>, present: Option<bool>| {
+        let mut f = Facts::default();
+        battery_items(&mut f, read, present);
+        snapshot(f).get("battery.source").map(str::to_owned)
+    };
+    let text = |t: &str| Some(t.to_owned());
+    assert_eq!(
+        [
+            source(&laptop, Some(true)),
+            source(&refused, Some(true)),
+            source(&unlisted, Some(true)),
+            source(&laptop, Some(false)),
+            source(&laptop, None),
+        ],
+        [
+            text("driver"),
+            text("power manager"),
+            text("power manager"),
+            None,
+            None
+        ]
+    );
 }
 
 /// The listing that fails, an interface that cannot be read (named, with the count of the others), and the
@@ -253,13 +293,14 @@ fn a_listing_longer_than_the_interfaces_read_is_an_incomplete_read() {
 // in one process they would race, a stuck read of one holding the place another expects free (W2CR-F04).
 
 /// AGENTS.md section 15: a battery read that blocks (a stuck UPS driver) is given up after the wait: the snapshot
-/// gets `battery.error` = `timed out` and completes.
+/// gets `battery.error` = `timed out` and completes; with a battery the power manager reports, the facts say it
+/// alone answers (item 225).
 #[test]
 fn a_battery_read_that_blocks_times_out_and_the_snapshot_completes() {
     let (release, blocked) = std::sync::mpsc::channel::<()>();
     let start = std::time::Instant::now();
     let mut f = Facts::default();
-    batteries_with(&mut f, Duration::from_millis(200), move || {
+    batteries_with(&mut f, Duration::from_millis(200), Some(true), move || {
         let _ = blocked.recv();
         Ok(Vec::new())
     });
@@ -267,6 +308,7 @@ fn a_battery_read_that_blocks_times_out_and_the_snapshot_completes() {
     let s = snapshot(f);
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(s.get("battery.error"), Some("timed out"));
+    assert_eq!(s.get("battery.source"), Some("power manager"));
     assert_eq!(s.get("after"), Some("yes"));
     drop(release);
 }
@@ -283,7 +325,7 @@ fn a_stuck_battery_read_holds_only_the_battery_place() {
         .map(|_| {
             let blocked = Arc::clone(&blocked);
             let mut f = Facts::default();
-            batteries_with(&mut f, Duration::from_millis(50), move || {
+            batteries_with(&mut f, Duration::from_millis(50), None, move || {
                 let _ = blocked.lock().map(|rx| rx.recv());
                 Ok(Vec::new())
             });
@@ -297,7 +339,7 @@ fn a_stuck_battery_read_holds_only_the_battery_place() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let mut f = Facts::default();
-    batteries_with(&mut f, BATTERY_WAIT, || Ok(Vec::new()));
+    batteries_with(&mut f, BATTERY_WAIT, None, || Ok(Vec::new()));
     let again = snapshot(f).get("battery.count").map(str::to_owned);
     let text = |t: &str| Some(t.to_owned());
     assert_eq!(

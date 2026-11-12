@@ -21,7 +21,7 @@ use perfy_wire::ui::{InventoryItem, InventoryKey, InventorySnapshot, SourceEntry
 /// The broker's detail of the live case (2026-11-02).
 const DETAIL: &str = "UnexpectedSideEffect: 1 side effect(s): service P9RdrService_x changed type";
 
-/// This machine's facts (Ryzen 9 9950X3D, RX 9070, DDR5, MSI MS-7E49 board).
+/// The reference desktop's facts (Ryzen 9 9950X3D, RX 9070, DDR5, MSI MS-7E49 board).
 const THIS_MACHINE: [(&str, &str); 14] = [
     ("cpu.name", "AMD Ryzen 9 9950X3D 16-Core Processor"),
     ("cpu.vendor", "AuthenticAMD"),
@@ -163,6 +163,120 @@ fn the_sources_row_reads_off_with_the_command_and_its_copy_button_in_both_themes
         h.run();
         assert!(h.query_by_label(off::COPIED).is_some());
     }
+}
+
+/// The broker's detail while it cannot write the mark (`supervisor::unwritten_detail`, cut to 64 characters).
+const UNWRITTEN_DETAIL: &str = "PawnioDisabled not written: UnexpectedSideEffect: 1 side effect(";
+
+/// The same stop while the broker cannot write `PawnioDisabled` (OFF-EDGE, #120): the collector reports the broker's
+/// `CODE_MARK_NOT_WRITTEN` as `StopNotRecorded` (DEC-173).
+fn unrecorded() -> SourceStatus {
+    SourceStatus::Unavailable {
+        reason: ReasonCode::StopNotRecorded,
+        detail: UNWRITTEN_DETAIL.to_owned(),
+    }
+}
+
+/// DEC-173: a stop the broker could not record has no command and no copy button (the delete would find nothing);
+/// the row says so, that Perfy tries again about every minute and what ends the stop, with the broker's detail.
+#[test]
+fn a_stop_not_recorded_shows_no_command_and_says_what_ends_it_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(off_source(unrecorded()), look);
+        open(&mut h, "Sensors & coverage");
+        tall(&mut h);
+        assert_eq!(value_of(&h, "pawnio status"), "Off");
+        assert_eq!(
+            dot_before(&h, "pawnio status"),
+            Some(Tone::Attention.colour_in(&visuals(&h)))
+        );
+        assert_eq!(
+            value_of(&h, "pawnio reason"),
+            "Perfy switched PawnIO off: while its helper started, Windows reported a change it could not rule out \
+             as caused by PawnIO. Nothing is wrong with the hardware. The stop could not be recorded yet, so there \
+             is no command to run: Perfy tries to record it again about every minute, and the command that turns \
+             it back on appears here once it is recorded."
+        );
+        assert_eq!(
+            value_of(&h, "pawnio end"),
+            "If Perfy still cannot record the stop when the Perfy broker service stops (for example when Windows \
+             restarts), the stop ends and Perfy tries PawnIO again when the service starts."
+        );
+        assert!(!has_value(&h, "pawnio command"));
+        assert!(h.query_by_label(off::COPY_COMMAND).is_none());
+        assert!(h.query_by_label(off::RUN_AS_ADMIN).is_none());
+        assert!(values_with(&h, "reg.exe").is_empty());
+        assert_eq!(
+            value_of(&h, "pawnio detail"),
+            format!("Detail: {UNWRITTEN_DETAIL}")
+        );
+        assert!(values_with(&h, "source error").is_empty());
+    }
+}
+
+/// DEC-173: Now's notice of a stop not recorded says so, and its button "Details" opens the source's row; the
+/// Hardware support card reads Off as for the recorded stop, and nothing names the reason's variant.
+#[test]
+fn the_now_notice_of_a_stop_not_recorded_says_so_in_both_themes() {
+    use perfy::ui::pages::support::state_name;
+    use perfy::ui::support::Component;
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(off_source(unrecorded()), look);
+        tall(&mut h);
+        let name = off::notice_name("pawnio");
+        assert_eq!(
+            value_of(&h, &name),
+            "Board sensors are off: Perfy switched PawnIO off after a safety check and could not record the stop \
+             yet. CCD, DIMM and board temperatures, voltages and fans are not read."
+        );
+        assert_eq!(
+            dot_before(&h, &name),
+            Some(Tone::Attention.colour_in(&visuals(&h)))
+        );
+        assert!(values_with(&h, "StopNotRecorded").is_empty());
+        // Review of #120 I-1: nothing can turn it back on yet, so the button is "Details", not "How to ...".
+        assert!(h.query_by_label(off::HOW_TO).is_none());
+        h.get_by_label(off::DETAILS).click();
+        h.run();
+        assert_eq!(h.state().page, perfy::ui::app::Page::Sensors);
+        assert!(has_value(&h, "pawnio end"));
+        assert_eq!(value_of(&h, &state_name(Component::Board)), "Off");
+        assert!(values_with(&h, "StopNotRecorded").is_empty());
+    }
+}
+
+/// DEC-173: once the broker wrote the mark (code 0, so the collector reports `UnexpectedSideEffect` again) the row
+/// shows the command; the Ryzen Master SDK's stop not recorded has none.
+#[test]
+fn the_command_comes_with_the_recorded_stop_only() {
+    let mut h = source_harness(off_source(unrecorded()), DARK);
+    open(&mut h, "Sensors & coverage");
+    tall(&mut h);
+    assert!(!has_value(&h, "pawnio command"));
+    let trace = failed_trace("pawnio");
+    let recorded = status(&trace, "pawnio", stop());
+    h.state_mut()
+        .model
+        .apply(perfy::ui::source::Event::Status(recorded));
+    h.run();
+    assert_eq!(
+        value_of(&h, "pawnio command"),
+        r#"reg.exe delete "HKLM\SOFTWARE\Perfy" /v PawnioDisabled /f"#
+    );
+    assert!(!has_value(&h, "pawnio end"));
+    let trace = failed_trace("rmsdk");
+    let reply = status(&trace, "rmsdk", unrecorded());
+    let inv = inventory(&trace);
+    let mut h = source_harness(
+        TraceSource::new(trace)
+            .with_status(reply)
+            .with_inventory(inv),
+        LIGHT,
+    );
+    open(&mut h, "Sensors & coverage");
+    tall(&mut h);
+    assert!(!has_value(&h, "rmsdk command"));
+    assert!(value_of(&h, "rmsdk end").contains("Perfy tries the Ryzen Master SDK again"));
 }
 
 #[test]

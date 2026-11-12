@@ -108,7 +108,15 @@ impl Machine for RealMachine {
         driver_preflight(service, sha256)
     }
     fn snapshot(&mut self) -> Snapshot {
-        Snapshot::take(self.driver().0)
+        // DEC-176: services whose image is in the SDK's or PawnIO's folder are related to the helper; the pinned
+        // folders, the SDK's whole install folder (its `bin` parent) included (review L1: not the settings,
+        // whose read could fail open).
+        let sdk_root = std::path::Path::new(super::pins::RMSDK_DIR)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| super::pins::RMSDK_DIR.to_owned());
+        let related = [sdk_root, super::pins::PAWNIO_DIR.to_owned()];
+        Snapshot::take(self.driver().0, &related)
     }
     fn source(&self) -> Source {
         self.source
@@ -174,16 +182,45 @@ pub struct Broker {
     supervisor: Supervisor,
     pawnio: Supervisor,
     _bus_mutexes: Vec<perfy_win::busmutex::BusMutex>,
+    /// The copy the helpers run from (item 217; the service only), removed after they have ended.
+    helper_image: Option<super::helper_image::HelperImage>,
 }
 
 impl Broker {
     /// Starts the pipe first (a taken name stops the start before any helper runs), then the bus mutexes
-    /// ([`mutex_buses`]: those of the configured sources), then the supervisors.
+    /// ([`mutex_buses`]: those of the configured sources), then the supervisors. `helper_image`: the copy the
+    /// helpers run from (the service, item 217); `None` runs them from this executable (the console host, or the
+    /// service when the copy could not be prepared).
     pub fn start(
         pipe: ServerConfig,
         machine: RealMachine,
         pawnio: RealMachine,
         timings: Timings,
+        helper_image: Option<super::helper_image::HelperImage>,
+    ) -> Result<Broker, String> {
+        let image = helper_image.as_ref().map(|i| i.path().to_owned());
+        match Broker::start_parts(pipe, machine, pawnio, timings, image) {
+            Ok(mut broker) => {
+                broker.helper_image = helper_image;
+                Ok(broker)
+            }
+            // Security review of 217, L2: a start that fails removes the copy (its helpers ended with it).
+            Err(e) => {
+                if let Some(image) = helper_image {
+                    let _ = super::helper_image::release(image);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// [`Broker::start`] without the copy's ownership: `image` is the helpers' executable when given.
+    fn start_parts(
+        pipe: ServerConfig,
+        machine: RealMachine,
+        pawnio: RealMachine,
+        timings: Timings,
+        image: Option<String>,
     ) -> Result<Broker, String> {
         let hub = Arc::new(Hub::default());
         let server = Server::start_with(pipe, Arc::clone(&hub), machine.notices.clone())?;
@@ -196,14 +233,14 @@ impl Broker {
         let bus_mutexes = bus_mutexes(&pawnio.notices, buses);
         let supervisor = Supervisor::start(
             Box::new(machine),
-            Launch::production()?,
+            Launch::production()?.with_image(image.clone()),
             Arc::clone(&hub),
             timings,
             cfg!(feature = "rmsdk"),
         )?;
         let pawnio = Supervisor::start(
             Box::new(pawnio),
-            Launch::pawnio()?,
+            Launch::pawnio()?.with_image(image),
             Arc::clone(&hub),
             timings,
             true,
@@ -214,6 +251,7 @@ impl Broker {
             supervisor,
             pawnio,
             _bus_mutexes: bus_mutexes,
+            helper_image: None,
         })
     }
 
@@ -232,6 +270,9 @@ impl Broker {
         self.supervisor.stop();
         self.pawnio.stop();
         self.server.stop();
+        if let Some(image) = self.helper_image {
+            let _ = super::helper_image::release(image);
+        }
     }
 }
 
@@ -429,7 +470,7 @@ pub fn console(args: &[String]) -> u8 {
         store: Box::new(MemoryStore::default()),
         notices: Notices::log(None),
     };
-    let broker = match Broker::start(pipe, machine, pawnio, Timings::PRODUCTION) {
+    let broker = match Broker::start(pipe, machine, pawnio, Timings::PRODUCTION, None) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("perfy-broker --console: {e}");
@@ -479,7 +520,7 @@ pub struct ConsoleFeed {
     hub: Arc<Hub>,
     /// The current statuses at the subscription, printed first.
     first: Vec<Item>,
-    items: std::sync::mpsc::Receiver<Item>,
+    items: super::hub::Subscription,
     /// The last status printed per helper source (a renewed subscription prints a status once).
     last: [Option<Status>; 2],
     printed: Vec<(perfy_wire::broker::BoardGroup, Instant)>,
@@ -660,11 +701,13 @@ fn production(
     resumes: &std::sync::mpsc::Receiver<()>,
     unmitigated: Option<String>,
 ) -> u32 {
-    let image = format!(r"{INSTALL_DIR}\{IMAGE_NAME}");
+    // #145: the event source names .NET's message file in the Windows folder; empty (never matching) when the
+    // Windows folder cannot be named, so the source is not used (fail closed, TM-39).
+    let message_file = perfy_win::eventlog::expected_message_file().unwrap_or_default();
     let refuse = |code: u32, why: String| {
         let text = format!("start refused: {why}");
         eprintln!("perfy-broker: {text}");
-        if let Ok(e) = perfy_win::eventlog::EventSource::open(EVENT_SOURCE, &image) {
+        if let Ok(e) = perfy_win::eventlog::EventSource::open(EVENT_SOURCE, &message_file) {
             let _ = e.report(perfy_win::eventlog::Kind::Error, id::ERROR, &text);
         }
         code
@@ -693,12 +736,25 @@ fn production(
         client_sid: COLLECTOR_SERVICE_SID.to_owned(),
         build_id: perfy_wire::BUILD_ID.to_owned(),
     };
-    let notices = Notices::log(perfy_win::eventlog::EventSource::open(EVENT_SOURCE, &image).ok());
+    let notices =
+        Notices::log(perfy_win::eventlog::EventSource::open(EVENT_SOURCE, &message_file).ok());
     let machine = RealMachine {
         source: Source::Rmsdk,
         sdk: SdkSource::Settings,
         store: Box::new(RegistryStore::production()),
         notices: notices.clone(),
+    };
+    // Item 217: the helpers run from a copy of this image, so that Windows Installer never finds a helper on a
+    // file it replaces; without the copy they run from this image, as before (reported, the sensors unaffected).
+    let helper_image = match super::helper_image::production() {
+        Ok(image) => Some(image),
+        Err(why) => {
+            notices.error(&format!(
+                "broker: the helpers run from perfy-broker.exe, not from a copy in the helpers folder: {why}; \
+                 an upgrade or removal of Perfy will then ask for a restart"
+            ));
+            None
+        }
     };
     let pawnio = RealMachine {
         source: Source::Pawnio,
@@ -708,7 +764,7 @@ fn production(
         )),
         notices,
     };
-    let broker = match Broker::start(pipe, machine, pawnio, Timings::PRODUCTION) {
+    let broker = match Broker::start(pipe, machine, pawnio, Timings::PRODUCTION, helper_image) {
         Ok(b) => b,
         Err(e) => return refuse(exit::FAILED, e),
     };

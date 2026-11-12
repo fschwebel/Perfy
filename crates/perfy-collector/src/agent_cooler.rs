@@ -5,8 +5,8 @@
 //! range is stored flagged IMPLAUSIBLE by the assembler, DEC-125), at
 //! most two messages a second, with read times that never go back. A value older than [`MAX_AGE`] is STALE; a
 //! metric the latest message did not carry is SOURCE_ERROR. Without an agent in the console session the provider
-//! reports `Absent{NoAgentInSession}`; while the agent's cooler source is unavailable (no Kraken, the interface
-//! cannot be opened) it reports the agent's reason.
+//! reports `Absent{NoAgentInSession}`; while the agent's cooler source is not Ok (no listed Kraken, the interface
+//! cannot be opened, a cooler that sends no status report) it reports the agent's reason and detail.
 
 use crate::agent_hub::AgentHub;
 use perfy_collect::provider::{Cadence, FrameWriter, Provider, ProviderError, TickCtx};
@@ -66,19 +66,20 @@ impl Provider for CoolerProvider {
                 detail: "no agent in the console session".to_owned(),
             });
         }
+        // L-1 (security review of #120): the agent's reason as received, never one only the collector derives.
         if let Some(
             SourceStatus::Unavailable { reason, detail }
             | SourceStatus::Degraded { reason, detail },
         ) = self.hub.cooler_status()
         {
             return Err(ProviderError::Absent {
-                reason,
+                reason: reason.received(),
                 detail: perfy_model::sanitize::text(&detail, perfy_model::sanitize::MAX_DETAIL),
             });
         }
         if let Some(SourceStatus::Disabled { reason }) = self.hub.cooler_status() {
             return Err(ProviderError::Absent {
-                reason,
+                reason: reason.received(),
                 detail: "the agent's cooler source is disabled".to_owned(),
             });
         }
@@ -203,7 +204,7 @@ mod tests {
             id,
             AgentMessage::CoolerStatus(SourceStatus::Unavailable {
                 reason: ReasonCode::NotPresent,
-                detail: "no NZXT Kraken 2023".to_owned(),
+                detail: "no supported NZXT Kraken".to_owned(),
             }),
         )
         .unwrap();
@@ -214,6 +215,75 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// L-1 (security review of #120): an agent cannot make the window say a safety stop is not recorded: its
+    /// `StopNotRecorded`, in any status, reaches the source as `Transient`.
+    #[test]
+    fn an_agents_stop_not_recorded_is_transient() {
+        let now = 100 * FREQ;
+        let h = hub(now);
+        let mut p = CoolerProvider::new(Arc::clone(&h));
+        let id = h.register(identity()).unwrap();
+        for status in [
+            SourceStatus::Unavailable {
+                reason: ReasonCode::StopNotRecorded,
+                detail: "PawnioDisabled not written".to_owned(),
+            },
+            SourceStatus::Degraded {
+                reason: ReasonCode::StopNotRecorded,
+                detail: String::new(),
+            },
+            SourceStatus::Disabled {
+                reason: ReasonCode::StopNotRecorded,
+            },
+        ] {
+            h.apply(id, AgentMessage::CoolerStatus(status.clone()))
+                .unwrap();
+            let r = p.sample(&ctx(now), &mut FrameWriter::new());
+            assert!(
+                matches!(
+                    r,
+                    Err(ProviderError::Absent {
+                        reason: ReasonCode::Transient,
+                        ..
+                    })
+                ),
+                "{status:?}: {r:?}"
+            );
+        }
+    }
+
+    /// A listed cooler that sends no status report: the agent's Degraded state reaches the source with its reason
+    /// and the detail that names the model, and no value is written.
+    #[test]
+    fn a_cooler_without_reports_keeps_the_agents_reason_and_model() {
+        let now = 100 * FREQ;
+        let h = hub(now);
+        let mut p = CoolerProvider::new(Arc::clone(&h));
+        let id = h.register(identity()).unwrap();
+        let detail = "NZXT Kraken 2024 Elite RGB: no status report from the cooler yet; Perfy does not ask the \
+                      cooler for one";
+        h.apply(
+            id,
+            AgentMessage::CoolerStatus(SourceStatus::Degraded {
+                reason: ReasonCode::NotSupported,
+                detail: detail.to_owned(),
+            }),
+        )
+        .unwrap();
+        let mut out = FrameWriter::new();
+        let r = p.sample(&ctx(now), &mut out);
+        assert_eq!(
+            (r, out.entries().len()),
+            (
+                Err(ProviderError::Absent {
+                    reason: ReasonCode::NotSupported,
+                    detail: detail.to_owned(),
+                }),
+                0
+            )
+        );
     }
 
     /// At most two messages a second are kept.

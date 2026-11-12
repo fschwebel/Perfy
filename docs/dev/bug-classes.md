@@ -1707,6 +1707,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - M9.3 2026-10-05: `broker_e2e.rs` `newest` (`*_tests.rs` left out); no other staleness check in `crates/` or
     `xtask/`.
   - SG4 integration 2026-10-06: the check still counted `src/msi_lint/` and `src/rm_probe.rs` (SG4-F27); left out.
+  - 2026-11-10 (211 INSTALLER-UX): the check still counted `src/setup/` (the `perfy_setup` custom-action library,
+    not linked into the broker); a change to the custom action alone failed the gate. Left out.
 
 ### BC-97 Test whose result depends on what is installed on the developer machine
 
@@ -7403,6 +7405,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `thermal_limit_takes_the_facts_tjmax_and_never_a_constant` (`tags.rs`).
 - **Instances**:
   - 2026-10-15: `ppt_prior_w` and `DEFAULT_CHTC_C` (CPU-SUPPORT A6).
+  - 2026-11-11 (215 CPU-BASELINE, DEC-195): the build's `target-cpu=x86-64-v3` (DEC-08: "this CPU supports" it), so
+    every executable would stop at its first AVX2 instruction on CPUs Windows 11 supports without AVX2 (Gemini Lake
+    Celeron and Pentium Silver, Pentium Gold G5400/G6400). Searched: `.cargo/config.toml` rustflags and `[env]`
+    C/C++ flags (no `/arch`), and `rg -n "target_feature|is_x86_feature_detected|core::arch|std::arch"` over
+    `crates` and `xtask`: only `__cpuid` and `_rdtsc`, which every x86-64 CPU has; no other instance. Regression test: `the_cpu_level_runs_on_every_windows_11_cpu`
+    (`xtask/src/envpins.rs`).
 
 ### BC-1400 Lost clock blamed on the cooler while a measured power limit held
 
@@ -7829,6 +7837,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - TILE-SCALE 2026-10-15: the tiles' value scale and column placement (no column any more).
   - TILE-DRIVE 2026-10-15: the Storage tile re-chose its drive every frame (fixed: kept until another mean is 25 %
     higher, `Model::followed_disk`; test `the_followed_drive_switches_only_for_a_clearly_busier_one_or_a_lost_one`).
+  - HISTORY-GRID 2026-11-12 (item 238, user report): Measurements' live rounds asked `now - span .. now`, and the
+    store places columns from the range's start, so every 15 s round moved every column boundary: a column's minimum
+    and maximum changed for the same moment and the heat strip's empty columns moved. Fixed: a live range ends on the
+    column grid counted from the epoch (`history::query::on_grid`; test `live_ranges_keep_their_columns_on_one_grid`).
+    Search added: every query or bucketing of a range ending at `now` (`checked_add_micros(-` next to a `now`, `px`,
+    `bucket` or `columns`): are its boundaries a function of the epoch, not of the moving edge?
+  - HISTORY-GRID 2026-11-12 (item 238, class review): the History navigator's refresh asked `[start, now)` in 400
+    columns (fixed: `navigator::on_grid`, columns a step of the store's tiers from the epoch; test
+    `the_navigator_columns_stay_on_one_grid`).
+  - HISTORY-GRID 2026-11-12 (item 238, class review): the Timeline's run merging past 4 096 runs binned from the
+    request's start with a width from the run count (fixed: epoch bins, width from the range's length,
+    `timeline_wire::coalesce`; test `a_live_range_keeps_its_merged_runs_from_round_to_round`).
 
 ### BC-1802 A text cut with an ellipsis that removes a value
 
@@ -10690,6 +10710,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-09 (#88, 192 COLLECTOR-RECORDS): `host::recording_record` (fixed: the stop is stored 1 µs after a later
     stored change). The start it records uses the clock's now; the reader changes of `settings_control` use the
     clock as well.
+  - 2026-11-10 (208b, review of 208 Info-1): `host::retention_record` dated its history change now during a grace;
+    with the clock more than a day behind, that is before the changes a rejection reads (two days before the
+    grace's daily run), so every start recorded it again (fixed: dated at least at their start; test
+    `host::retention_record_tests::a_clock_behind_the_grace_records_the_lost_change_once`).
 
 ### BC-2929 A wrapper data source that does not forward a method the trait answers by default
 
@@ -10752,3 +10776,238 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     MsiRMFilesInUse dialog, the exit code in the window's note). The UI's single instance opens its own window when
     no peer window answers (`ui::single`, `PEER_WAIT`), so an old window does not block a new one; the collector and
     the broker are services that the package stops (`ServiceControl Stop="both"`).
+
+### BC-2932 A stored record of the state in force that differs from the state the collector applies
+
+- **Class**: a fallback reads the store's record of a state (the newest change event) in place of its primary
+  source, but that record can differ from what the collector applies: the event was queued and lost (a crash before
+  the commit, a full queue, a writer error), or it was written from the value a reply showed rather than the one in
+  force, or a change of the state was applied without an event; the fallback then acts on a state that was never in
+  force.
+- **Seen in**: 2026-11-10, security review of 206b (L-1, L-2): a rejected settings file falls back to the longest
+  history choice the store recorded, but a lost `RetentionChange` left an older choice there; the first change after
+  a rejection recorded the shown defaults as its old choice; and a recording change that opened the grace of the
+  kept choice recorded no history change. A second rejection then pruned Keep everything data to the defaults.
+- **Search**: every reader of a stored state record that something falls back on (`last_recording_change`,
+  `retention_codes_to_keep`, `last_retention_change`; `rg -n "ORDER BY id DESC|ORDER BY ts DESC" crates/perfy-store/src`),
+  and for each, every place that changes the state (`rg -n "Event::(RecordingChange|RetentionChange) \{" crates`):
+  whether an event is recorded, from the value in force, and whether a start brings the record in line with the
+  primary source.
+- **Prevention**: each change of such a state records an event with the values in force; each start compares the
+  newest record with the primary source and records the difference (`host::recording_record`,
+  `host::retention_record`), dated as BC-1920 says.
+- **Regression test**: `perfy-collector` `host::fault_tests::os_a_lost_keep_everything_change_is_recorded_at_start_and_a_later_rejection_deletes_nothing`,
+  `host::retention_record_tests`, `settings_control::tests::after_a_rejected_file_the_first_history_change_records_the_kept_choice`
+  and `after_a_rejected_file_a_recording_change_records_the_grace_it_opens` (default tier).
+- **Instances**:
+  - 2026-11-10 (208 RETENTION-RECORD): the history choice (fixed: `host::retention_record` at start, the kept
+    choice as the old one of the first change after a rejection, a history change for the grace a recording change
+    opens). The recording state was already reconciled at start (`host::recording_record`, #88).
+
+### BC-2933 A user-account SID check that knows only local and domain accounts
+
+- **Class**: a check of "a user account SID" accepts `S-1-5-21-...` only, so a Microsoft Entra ID account
+  (`S-1-12-1-` and four sub-authorities, the signed-in user of an Entra-joined PC) is refused although every other
+  part of Perfy accepts it.
+- **Seen in**: 2026-11-10, installer audit D-08: the custom action's reader check (`setup::jobs::valid_reader_shape`)
+  and the staged flow's (`Test-PerfySid`, `Test-PerfyReaderSidShape`, `Get-PerfyReaderSid`, `xtask stage`
+  `valid_account_sid` and the bootstrap's own pattern) refused an Entra reader, while the collector's reader check
+  (`perfy_ipc::sddl`) accepted it; with the double-clicked first install (item 211) such a user's install would fail
+  late in PerfyConfigure.
+- **Search**: `rg -n "S-1-5-21" crates xtask scripts --glob '!*tests*'` and every match that decides whether a SID is
+  a user account; `rg -n "S-1-12-1" crates xtask scripts` for the checks that already accept both.
+- **Prevention**: one prefix list per language (`setup::jobs::READER_PREFIXES`, `perfy_ipc::sddl`, the PowerShell
+  pattern `S-1-(5-21|12-1)`); a check that must stay local-only (the built-in Administrator RID 500 of `ui::local`,
+  the Sandbox's own test account) says so.
+- **Regression test**: `perfy-broker` `jobs::tests::an_entra_account_can_be_the_reader` and the shape campaign (both
+  prefixes against an independent reference); `xtask` `stage::tests::bootstrap_refuses_unsafe_inputs`;
+  `perfy-collector` `service_tests::readers_must_be_user_account_sids`; `scripts/admin/tests/MsiStep.Tests.ps1`
+  (default tier).
+- **Instances**:
+  - 2026-11-10 (211 INSTALLER-UX): the five checks above (fixed). Not instances: `perfy_ipc::sddl`, the collector's
+    `service::readers`, `perfy_win::vendor::signer_path_allowed` and the agent's preflight accept both prefixes;
+    `ui::local` (RID 500 of a local or domain account) and the test accounts of `sandbox-cases.ps1` and
+    `PerfyAdmin.psm1` (local accounts the scripts create) are local by design.
+
+### BC-2934 An elevation test read as "the user is an administrator"
+
+- **Class**: a check that asks whether the run is elevated (`Privileged`, `MsiRunningElevated`, an elevated token) is
+  used to decide whether the person may do something, while Windows elevates on its own for some users who are not
+  administrators: Windows Installer runs a standard user's maintenance of a per-machine product elevated, without a
+  prompt, and sets `Privileged` for it.
+- **Seen in**: 2026-11-10, MSI-T25 in the Sandbox run of 0.1.981 (211, DEC-194): as a standard account,
+  `msiexec /i {ProductCode} ADDLOCAL=Broker PERFY_RECONFIGURE=1 /qn` installed the LocalSystem broker and
+  `REMOVE=FrameTiming PERFY_RECONFIGURE=1` removed Frame timing; the secure maintenance properties had been made
+  Secure on the expectation that the engine would refuse or prompt.
+- **Search**: `rg -n "Privileged|MsiRunningElevated|AdminUser" installer/perfy.wxs` and, for each, whether it decides
+  what the person may do (then `AdminUser`) or whether the run will have an administrator's rights (then `Privileged`
+  or `MsiRunningElevated`); every Secure property and what it unlocks in a maintenance run; the window's and the
+  agent's token checks (`rg -n "elevated\(" crates`).
+- **Prevention**: the error action `PerfyRefuseStandardUserChange` (`Installed AND NOT AdminUser AND ...`) and the
+  maintenance page's `AdminUser` conditions; the lint keeps both exact (`control_conditions`, `condition_of`,
+  `sequences`); ICE86 is accepted only with its reason (`xtask/src/msi.rs`).
+- **Regression test**: lint `a_standard_users_maintenance_may_repair_but_never_change` (default tier);
+  `scripts/dev/msi-sdk-dialog.ps1` (the engine's maintenance page with `AdminUser` unset); MSI-T25 in Windows Sandbox.
+- **Instances**:
+  - 2026-11-10 (211c INSTALLER-UX): `PERFY_RECONFIGURE` and `PERFY_PURGE` in maintenance and the maintenance page's
+    choices (fixed). Not instances: the launch condition `Privileged` (it asks whether a first install runs elevated,
+    which needs an administrator's approval), the `MsiRunningElevated` texts of the setup page (they describe the
+    client's account), and the agent's refusal of an elevated token (it protects the process, not a permission).
+
+### BC-2935 An engine-set property trusted as proof of the engine's own flow
+
+- **Class**: a condition that relaxes a security check because a property the engine sets in one flow is present
+  (`UPGRADINGPRODUCTCODE` in the old product's removal of a major upgrade), while a client's command line can pass
+  the same property in any other run: the relaxation then applies to the attacker's run.
+- **Seen in**: 2026-11-11, MSI-T25 in the Sandbox run of 0.1.993 (214): as the standard account,
+  `msiexec /i {ProductCode} ADDLOCAL=Broker PERFY_RECONFIGURE=1 UPGRADINGPRODUCTCODE={any GUID} /qn` exited 0 and
+  installed the LocalSystem broker: `PerfyRefuseStandardUserChange` skipped itself on `NOT UPGRADINGPRODUCTCODE`.
+- **Search**: every `Condition` of `installer/perfy.wxs` that names `UPGRADINGPRODUCTCODE`, `WIX_UPGRADE_DETECTED`,
+  `Installed`, `REINSTALL`, `MsiRunningElevated` or `Preselected`, asking for each whether a client-passed value
+  could make a check more permissive. Kept: the uninstall actions and `PerfyPurge` (a passed value makes them skip,
+  the safe direction for the purge; the skipped clean-up is the residual of architecture.md section 7.3), the
+  first-install conditions on `WIX_UPGRADE_DETECTED` (a first install needs an administrator) and the dialogs'
+  conditions (client-side texts; the refusals happen in the server).
+- **Prevention**: a relaxation keys on the whole shape of the engine's flow (`UPGRADINGPRODUCTCODE AND
+  REMOVE~="ALL"`), never on one property; MSI-T25 passes each such property from a standard user's command line.
+- **Regression test**: `a_standard_users_guard_refuses_every_feature_state_change` (`msi_lint/rules.rs`, the spoofed
+  upgrade) and MSI-T25's `upgradingproductcode` run (`scripts/dev/sandbox-cases.ps1`).
+- **Instances**:
+  - 2026-11-11 (214b): `PerfyRefuseStandardUserChange` (fixed).
+  - 2026-11-11 (214c, the review of 214b, H1): the fix's own `REMOVE~="ALL"` read as "every feature is removed"
+    while ADDSOURCE, ADDDEFAULT or FILEADDLOCAL, evaluated after REMOVE, can keep a feature; fixed with
+    `PerfyRefuseStandardUserUpgradeChange`, which reads the features' action states, not the property.
+
+### BC-2936 A fixed-size text control whose text needs more lines than it has
+
+- **Class**: a text in a control of fixed size (Windows Installer dialogs are laid out in dialog units, and their
+  controls never grow) sized by eye for one string and one display scale: a longer text, a wider font rendering or
+  a check box label that wraps is cut with an ellipsis or clipped, and the page reads as broken. A screenshot the
+  harness saved but nobody inspected let it ship.
+- **Seen in**: 2026-11-11, MSI-T19 step 1 on 0.1.995 (216): at 150 % the setup page cut its intro ("It does ..."),
+  the hardware sensors label (its second line hidden under the "Found" line) and the AMD SDK line; DrawText on the
+  live dialog measured five texts of that page needing more lines than their controls. The Sandbox screenshot of
+  0.1.994 (T18) already showed three of them.
+- **Search**: every fixed-size dialog source in the repository (`git ls-files` for `.wxs`, `.wxi`, `.rc`, `.dlg`;
+  only `installer/perfy.wxs`) and Win32 message boxes or task dialogs in Rust (none; they size themselves). The new
+  rule found 13 controls in four dialogs: the setup page (8), the maintenance page (4) and Files in use (1); all
+  fixed. perfy.exe (egui) lays text out at run time and wraps it, so it is outside the class.
+- **Prevention**: the lint rule `text_fit` (`msi_lint/rules.rs`) wraps every control text, type-19 message and
+  launch-condition message with Segoe UI's widths (for each character the largest at 96 to 288 dpi, plus 3 %) and
+  requires 12 units per line, a `[Property]` measured as 20 capital W; every control lies inside its dialog. The
+  Sandbox harness measures every visible text of each page it captures with DrawText (`Get-TextOverflow`,
+  `scripts/dev/sandbox-cases.ps1`), so a clipped text is a finding in the result JSON, not only a picture.
+- **Regression test**: `every_dialog_text_fits_its_control`, `a_text_that_does_not_fit_is_reported` (the texts
+  0.1.995 clipped) and `the_measured_text_is_the_shown_text` (`msi_lint/rules.rs`).
+- **Instances**:
+  - 2026-11-11 (216): the setup, maintenance and Files in use dialogs of 0.1.995 (fixed).
+
+### BC-2937 A non-service process in session 0 running from a file the installer replaces
+
+- **Class**: a child process of a service (a helper, a tool it starts) runs from, or holds, a file of the package.
+  Restart Manager cannot shut down a process in session 0 that is not a service (session mismatch, permission
+  denied), so Windows Installer classes it as critical, shows "a reboot will be required" and skips the dialog that
+  closes the user's programs, although StopServices would end the child with its service.
+- **Seen in**: 2026-11-11, MSI-T19 on the development PC (217): the upgrade from 0.1.976 to 0.1.997 showed the
+  message twice (the new package's check and the old one's removal) and left the old agent running; the uninstall
+  showed it once. `RmGetList` on `perfy-broker.exe` listed the two helpers (`--helper rmsdk`, `--helper pawnio`) as
+  type 1000 (RmCritical), reasons permission denied and session mismatch.
+- **Search**: every process a service creates (`perfy_win::helper` spawns in the broker and the collector, the
+  collector's PresentMon child): the broker's two helpers (fixed: they run from a copy, DEC-197); PresentMon runs
+  only for a foreground game and its unversioned file is never replaced by an upgrade (same hash), so only a
+  removal while a game runs meets it (accepted). The agent's worker runs in the user's session (Restart Manager ends
+  it). The Sandbox has no broker (no SDK, no PawnIO), which is why MSI-T17 never showed it.
+- **Prevention**: a service's long-lived child never runs from a file of the package; MSI-T26 upgrades and removes
+  on a PC with the hardware sensors service and expects the Restart Manager dialog, not message 1610.
+- **Regression test**: `helper_image_tests.rs` (`perfy-broker`), MSI-T26 (by hand).
+- **Instances**:
+  - 2026-11-11 (217): the broker's helpers (fixed).
+
+### BC-2938 A source that gives up for good because a Windows service was not running yet at boot
+
+- **Class**: a provider's constructor needs another Windows service (here WLAN AutoConfig) and maps its "service
+  not active" error to Unavailable, which the runtime never retries (N4-COL-09); at boot the collector can start
+  before that service, so the source stays off for the whole run.
+- **Seen in**: 2026-11-11, a tester's Intel laptop (0.1.982 report): `wlan: unavailable ... WlanOpenHandle failed:
+  win32 0x00000426` (1062, ERROR_SERVICE_NOT_ACTIVE) while Wi-Fi was in use.
+- **Search**: every `ProviderError::Unavailable` built in a provider constructor (`crates/perfy-collect/src/providers`):
+  only the WLAN client depends on another service; the others read devices, PDH, EMI, the process list or the OS
+  topology, which do not wait for a service.
+- **Prevention**: a dependency that can start later is opened on first use and retried at the provider's watch
+  (`DeferredWlan`), reporting the source absent with the reason meanwhile.
+- **Regression test**: `a_wlan_service_that_starts_later_is_picked_up` (`providers/net.rs`).
+- **Instances**:
+  - 2026-11-11 (221a): the WLAN provider (fixed).
+
+### BC-2939 A device query that gives the driver a buffer larger than the structure it checks
+
+- **Class**: `DeviceIoControl` with the output buffer's capacity, rounded up to whole 8-byte words for alignment,
+  instead of the size of the structure asked for; a driver that checks the size exactly answers
+  STATUS_INVALID_BUFFER_SIZE (win32 0x6F8, ERROR_INVALID_USER_BUFFER).
+- **Seen in**: 2026-11-11, a tester's Intel laptop (0.1.982 report): `battery.error = DeviceIoControl failed: win32
+  0x000006F8`, the design and full-charge capacity not read; `BatteryInformation` is 36 bytes and was asked with 40.
+  Perfy had not run on a PC with a battery before (the development PC has none).
+- **Search**: every `AlignedBuf::zeroed` passed to `device::ioctl` (`perfy-win`): the battery strings are 256 bytes
+  (whole words); the storage queries (`storage.rs`) take a buffer of at least the size they need and work on two
+  PCs; EMI uses whole-word sizes. Only `BatteryInformation` was affected. Item 225 searched again, for every
+  reply whose structure is smaller than its buffer's capacity (not only the buffers of an odd size), and found five
+  more: the battery tag (a 4-byte ULONG asked with 8), `EMI_VERSION` (2 bytes, asked with 8), `EMI_METADATA_SIZE`
+  (4, asked with 8), `STORAGE_DEVICE_NUMBER` and `DEVICE_SEEK_PENALTY_DESCRIPTOR` (12, asked with 16),
+  `STORAGE_PREDICT_FAILURE` (516, asked with 520), and the EMI metadata (its stated size, rounded up to 8).
+  None had failed on a PC so far: the battery class accepted the tag query with 8 bytes on the tester's laptop.
+- **Prevention**: `device::ioctl` takes the reply's size from its caller (`out_len`) and `ioctl_exact` is gone
+  (item 225), so no call can give the driver the buffer's capacity by default; each fixed size is a named constant
+  checked against the windows-sys declaration at compile time (`TAG_SIZE`, `VERSION_SIZE`, `METADATA_SIZE_SIZE`,
+  `DEVICE_NUMBER_SIZE`, `SEEK_PENALTY_SIZE`, `PREDICT_FAILURE_SIZE`).
+- **Regression test**: `each_level_asks_for_its_exact_reply_size` (`battery.rs`, the tag included since item 225);
+  `device_io_control_is_reached_only_through_the_allow_list` (`device.rs`: one `DeviceIoControl` path, which passes
+  the stated length); the tester's run of `perfy-laptop-check.ps1` (40 and 36 bytes on the same battery) confirms
+  the cause on the laptop; the `hw` tests of `emi.rs` and `storage.rs` pass with the exact sizes on the development
+  PC.
+- **Instances**:
+  - 2026-11-11 (221b): `Battery::information` (fixed).
+  - 2026-11-12 (225): `Battery::open` (the tag), `Meter::open` (version, metadata size, metadata),
+    `Disk::device_number`, `Disk::seek_penalty`, `Disk::predict_failure` (fixed; none seen failing).
+
+### BC-2940 One refused optional query of a device turns the whole device into a read error
+
+- **Class**: a device read made of several queries treats a query the driver refuses for good (invalid function,
+  not supported, invalid parameter or buffer size) like a failed read: the device's other answers are dropped, an
+  error is shown, and the read is tried again every minute for the same refusal.
+- **Seen in**: 2026-11-11, the tester's Intel laptop (BC-2939): `BatteryInformation` refused made the battery an
+  interface error, so `battery.count` was left out (N4-W2C-04 rule) and the window showed no Battery group on a
+  laptop, though the tag and the names answered and the power manager reported the battery.
+- **Search**: the battery reads (inventory and provider: fixed); the string queries were already per field
+  (`.ok()`); the storage health reads already degrade per page (`ata_statistics_with`) and per property (each
+  `Disk` query is its own `Result` in `providers/disk.rs` and `disk_health.rs`); EMI reads one meter whose
+  version and metadata are all needed (an error there is the meter's).
+- **Prevention**: `perfy_win::battery::refused` names the refusals; `inventory::battery::read_one` keeps a battery
+  whose information is refused (`.kind` = `unreported`, `.refused`), `providers::battery::statics` counts it in
+  `unreported` and not in `errors`; `battery.source` says when only the power manager answers.
+- **Regression test**: `a_refused_information_query_costs_only_the_capacities` (each refusal code),
+  `refused_names_cost_only_the_names`, `random_driver_replies_never_fail_the_source`
+  (`providers/battery_behaviour_tests.rs`), `only_a_drivers_refusals_make_a_field_unavailable` and
+  `os_the_refusal_statuses_map_to_the_refusal_codes` (`perfy-win` `battery.rs`).
+- **Instances**:
+  - 2026-11-12 (225): `inventory::battery::read_batteries`, `providers::battery::statics` (fixed).
+
+
+### BC-2941 A gate scanner reads only the git index while the gate is run before staging
+
+- **Class**: a repository scanner of the per-commit gate (leakcheck, licence) reads the files of the git index,
+  what a commit of the index contains, but the gate is run on the working tree before `git add` (AGENTS.md
+  section 2): a changed or new file that is not staged yet is never scanned, and the gate passes for a commit that
+  then contains it.
+- **Seen in**: 2026-11-12, item 223: the display fixtures held this machine's monitor EDID code; the gate run on the
+  unstaged working tree passed and the commit 7d25a51a was made; the integration gate (the files committed, so in
+  the index) caught it, and 3d3c689a replaced the code. The commit stays in the private history only (the public
+  snapshot carries no history).
+- **Search**: `index::files` callers in `xtask`: leakcheck and the licence scan (fixed); `snapshot` and `replay`
+  scan committed trees on purpose (`tree_files`, `changed_files`); the commit-msg hook scans the message.
+- **Prevention**: `index::worktree_changes` lists the changed and new (not ignored) files with their content on
+  disk; leakcheck scans them next to the index (`<path> (working tree)`), and the licence scan also runs over the
+  index with those changes laid over it (`index::files_with_worktree`).
+- **Regression test**: `working_tree_changes_are_the_modified_and_new_files` (`xtask/src/index.rs`); a run of
+  `cargo xtask leakcheck` with an untracked file holding the monitor code reported `leak-probe.txt (working tree)`.
+- **Instances**:
+  - 2026-11-12 (223, 228): `leak::leakcheck`, `licence::problems` (fixed).

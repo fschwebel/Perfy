@@ -1,0 +1,6 @@
+#!/bin/sh
+# Perfy pre-commit hook (item 235): refuses a commit whose staged changes were not checked by the last passing
+# `cargo xtask check` of this worktree, from the same HEAD (BC-20: commit only what a passing gate checked). An edit
+# made during or after the gate needs a new gate; a commit of part of the checked changes is accepted.
+# Install by copying this file to .git/hooks/pre-commit (shared by every worktree); no git configuration changes.
+exec cargo xtask gate-stamp --check

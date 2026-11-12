@@ -8,13 +8,13 @@ Inputs (read-only):
   primary network interface over the last 24 h: Wi-Fi; NET episodes from the stored labels
   labels over the last 30 days: 4440 labelled active seconds on 8 days, 13 sessions, 21 episodes
   cool-start clock of the CPU: first 10 s of 13 of 13 all-core runs since 2026-09-12 (at most 100), 3 started at least 15 °C below the temperature limit: none (fewer than 5)
-  peak VRAM per main process (GAME sessions) and per AI process (AI sessions): no data
-  parked flags of the CCD without V-Cache during GAME sessions: CCD1, 0 s
+  peak VRAM per main process (gaming sessions) and per AI process (local AI sessions): no data
+  parked flags of the CCD without V-Cache during gaming sessions: CCD1, 0 s
   Windows game list for the misplaced games, while each had the foreground: no data
   System log: not read (no source yet)
   platform facts: built in, as of 2026-10-03
 
-Telemetry advice as of 2026-10-12; data 2026-09-12T12:00:00Z to 2026-10-12T12:00:00Z; classifier version 10
+Telemetry advice as of 2026-10-12; data 2026-09-12T12:00:00Z to 2026-10-12T12:00:00Z; classifier version 12
 Per workload: free fixes first (by score), then purchases; purchases only once the evidence minimum is met.
 
 BUILD: 10 sessions, 0.8 h on 5 days, mean confidence 0.99 (High)

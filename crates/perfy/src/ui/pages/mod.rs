@@ -8,6 +8,7 @@ pub mod health;
 pub mod history;
 pub mod learn;
 pub mod now;
+pub mod recording;
 pub mod sensors;
 pub mod sessions;
 pub mod settings;

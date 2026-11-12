@@ -527,8 +527,10 @@ pub const METRICS: &[MetricSpec] = &[
     row("cpu.pl2.limit", &[CpuPackage], Unit::Watt, Gauge, 0.125, "pawnio", "broker client", Planned("CS"), "Intel PL2 from `MSR_PKG_POWER_LIMIT`, when enabled"),
     row("cpu.pl1.time", &[CpuPackage], Unit::Second, Gauge, 1e-3, "pawnio", "broker client", Planned("CS"), "Intel PL1 time window (Tau) from `MSR_PKG_POWER_LIMIT`"),
     row("cpu.voltage.core", &[CpuCore], Unit::Volt, Gauge, 1e-3, "pawnio", "broker client", Planned("CS"), "Intel core VID from `IA32_PERF_STATUS` (decoding unverified)"),
-    row("cpu.power.graphics", &[CpuPackage], Unit::Watt, Gauge, POWER, "emi", "power", Implemented("CS"), "Intel RAPL PP1 (integrated graphics) power (channel name unverified, check T1)"),
+    row("cpu.power.graphics", &[CpuPackage], Unit::Watt, Gauge, POWER, "emi", "power", Implemented("CS"), "Intel RAPL PP1 (integrated graphics) power (channel seen on a Core i5-8250U, check T1)"),
     row("cpu.energy.graphics", &[CpuPackage], Unit::Joule, Delta, ENERGY, "emi", "power", Implemented("CS"), "Intel RAPL PP1 energy per tick"),
+    row("cpu.power.dram", &[CpuPackage], Unit::Watt, Gauge, POWER, "emi", "power", Implemented("CS"), "Intel RAPL DRAM (memory) power (channel seen on a Core i5-8250U, check T1; laptop parts may model it)"),
+    row("cpu.energy.dram", &[CpuPackage], Unit::Joule, Delta, ENERGY, "emi", "power", Implemented("CS"), "Intel RAPL DRAM energy per tick"),
     row("cpu.performance.limit", &[CpuPackage], Unit::Ratio, Gauge, RATIO, "pdh-cpu", "cpu", Implemented("CS"), "`% Performance Limit`, minimum over the logical processors"),
     row("cpu.performance.limit.flags", &[CpuPackage], Unit::Count, State, 1.0, "pdh-cpu", "cpu", Implemented("CS"), "`Performance Limit Flags`, OR over the logical processors (bits undocumented)"),
     // The NZXT Kraken cooler through the agent (M9.9, sensors.md §11): its status reports, read passively.
@@ -782,6 +784,10 @@ const P_CURRENT: Option<Plausible> = Plausible::new(0.0, 3_000.0);
 const P_LIMIT: Option<Plausible> = Plausible::new(0.0, 1e9);
 /// CPU and GPU supply voltages: silicon is destroyed long before 3 V.
 const P_CORE_VOLT: Option<Plausible> = Plausible::new(0.0, 3.0);
+/// SoC voltage of a running CPU (SOC-SANE, DEC-181): AMD's limits are near 1.3 V and a running SoC never reads below
+/// 0.5 V. The Ryzen Master SDK read 0 V, 0.05 V, 1.52 V and 2.34 V while AMD Software blocked it (2026-11-06); a
+/// healthy day of the same PC read 0.8 to 1.2 V.
+const P_SOC_VOLT: Option<Plausible> = Plausible::new(0.5, 2.0);
 /// Monitored board rails after their dividers: the largest is +12 V, 20 V is beyond any ATX rail.
 const P_RAIL_VOLT: Option<Plausible> = Plausible::new(0.0, 20.0);
 /// Fan and pump speeds.
@@ -834,7 +840,7 @@ pub const PLAUSIBLE: &[(&str, Option<Plausible>)] = &[
     ("cpu.edc.limit", P_LIMIT),
     ("cpu.htc.limit", P_TEMP),
     ("cpu.voltage.core", P_CORE_VOLT),
-    ("cpu.voltage.soc", P_CORE_VOLT),
+    ("cpu.voltage.soc", P_SOC_VOLT),
     ("cpu.temp.ccd", P_TEMP),
     ("cpu.temp.package", P_TEMP),
     ("cpu.temp.core", P_TEMP),
@@ -845,6 +851,8 @@ pub const PLAUSIBLE: &[(&str, Option<Plausible>)] = &[
     ("cpu.pl1.time", P_LIMIT),
     ("cpu.power.graphics", P_POWER),
     ("cpu.energy.graphics", P_ENERGY),
+    ("cpu.power.dram", P_POWER),
+    ("cpu.energy.dram", P_ENERGY),
     ("cpu.performance.limit", P_SHARE),
     ("cpu.performance.limit.flags", P_NONE),
     ("board.temp", P_TEMP),

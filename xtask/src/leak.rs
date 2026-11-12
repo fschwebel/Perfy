@@ -1,7 +1,8 @@
 //! Repository privacy checks.
 //!
 //! `leakcheck` fails if an identifier of this machine or of its user appears in a file of the git index
-//! (what a commit contains); `scrub` replaces those identifiers in fixture files with same-length
+//! (what a commit contains) or in a working-tree file that differs from it or is new and not ignored (item 228:
+//! the gate runs before `git add`, so what the next commit will contain is often not staged yet); `scrub` replaces those identifiers in fixture files with same-length
 //! placeholders, and with `--report` also a tester's identifiers in a hardware report, by their shape
 //! ([`crate::reportscrub`]); `scrub --check` writes nothing. Identifiers are read at run time with narrowly
 //! targeted queries, kept in memory only and never printed: messages name the category, never the value.
@@ -11,6 +12,17 @@
 //! name is checked without flagging every word that contains it. Variants: MAC address spellings, UUIDs
 //! with and without hyphens and braces, volume serial numbers with the usual hyphen, percent-escaped forms
 //! (entity keys) and the raw bytes of hexadecimal serial numbers.
+//!
+//! Device codes (#183, the privacy audit of 2026-11-09): the machine-specific last part of every present device's
+//! instance ID (a generated `6&1a2b3c4&0&00000009` path, or a USB device's serial number) and each monitor's EDID
+//! code (`ABC1234` and `ABC 1234`, the form the inventory writes; every monitor Windows has seen), so that a fixture copied from this machine is
+//! caught as a serial number is.
+//!
+//! Private terms (#194): words that describe the user's personal activity (game titles and executables, personal
+//! programs) are read from `%LOCALAPPDATA%\Perfy-dev\private-terms.txt`, outside the repository (one term per line,
+//! `#` comments; no file means no terms). They are checked like identifiers under the category "private term" and
+//! never printed; terms shorter than [`TERM_TOKEN_LEN`] characters match only as whole tokens. `leakcheck
+//! --message <file>` applies the identifiers and the terms to a commit message.
 
 use crate::powershell::encoded_command;
 use std::path::{Path, PathBuf};
@@ -41,6 +53,8 @@ pub const CATEGORIES: &[&str] = &[
     "volume serial number",
     "MAC address",
     "network interface GUID",
+    "device instance ID",
+    "monitor EDID code",
     "git e-mail",
     "git user name",
 ];
@@ -74,6 +88,28 @@ Emit 'disk serial number' { (Get-CimInstance Win32_DiskDrive).SerialNumber }
 Emit 'volume serial number' { (Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3').VolumeSerialNumber }
 Emit 'MAC address' { (& $adapters).MACAddress }
 Emit 'network interface GUID' { (& $adapters).GUID }
+$pnp = { Get-CimInstance Win32_PnPEntity -Property PNPDeviceID, PNPClass }
+Emit 'device instance ID' {
+    foreach ($d in @(& $pnp)) {
+        $s = ([string]$d.PNPDeviceID).Split('\')
+        if ($s.Count -lt 3) { continue }
+        $last = $s[$s.Count - 1]
+        # A generated path of depth 1 to 3 (`3&11583659&0&10`) derives from the PCI or ACPI root and is the same on
+        # most PCs; deeper ones carry this machine's slot path.
+        if ($last -match '^[1-3]&') { continue }
+        if ($last.Contains('&') -or ($s[0] -like 'USB*' -and $last.Length -ge 8)) { $last }
+    }
+}
+Emit 'monitor EDID code' {
+    # Every monitor Windows has seen (Enum\DISPLAY keeps disconnected and sleeping ones), not only present ones.
+    foreach ($k in @(Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Enum\DISPLAY' -ErrorAction SilentlyContinue)) {
+        $c = [string]$k.PSChildName
+        if ($c.Length -eq 7 -and $c -notlike 'Default*') {
+            $c
+            $c.Substring(0, 3) + ' ' + $c.Substring(3)
+        }
+    }
+}
 Emit 'git e-mail' { git config user.email; git config --global user.email }
 Emit 'git user name' { git config user.name; git config --global user.name }
 "#;
@@ -165,6 +201,83 @@ pub fn read_identifiers() -> Result<Vec<Identifier>, String> {
     Ok(ids)
 }
 
+/// The category of a private term: a word that describes the user's personal activity (a game, a personal program),
+/// listed outside the repository by [`private_terms_path`].
+pub const PRIVATE_TERM: &str = "private term";
+
+/// Private terms shorter than this match only as whole tokens (`Lab 2` is not found in `collab 2`).
+pub const TERM_TOKEN_LEN: usize = 9;
+
+/// `%LOCALAPPDATA%\Perfy-dev\private-terms.txt`: outside the repository, never committed; `None` without
+/// `LOCALAPPDATA`.
+pub fn private_terms_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join("Perfy-dev").join("private-terms.txt"))
+}
+
+/// The private terms of a terms file's text: one term per line, surrounding blanks ignored, empty lines and lines
+/// starting with `#` skipped. A term too short to be checked is a problem named by its line number, never by its
+/// value.
+pub fn parse_private_terms(text: &str) -> (Vec<Identifier>, Vec<String>) {
+    let mut terms = Vec::new();
+    let mut problems = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let term = line.trim().trim_start_matches('\u{feff}').trim();
+        if term.is_empty() || term.starts_with('#') {
+            continue;
+        }
+        if meaningful(term) {
+            terms.push(Identifier {
+                category: PRIVATE_TERM.to_owned(),
+                value: term.to_owned(),
+            });
+        } else {
+            problems.push(format!(
+                "line {} of the private terms file is too short to be checked",
+                n + 1
+            ));
+        }
+    }
+    (terms, problems)
+}
+
+/// The private terms of the file at `path`: none when the file does not exist; an error when it exists but cannot
+/// be read, is not UTF-8 or holds a term too short to check.
+pub fn read_private_terms_at(path: &Path) -> Result<Vec<Identifier>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("the private terms file cannot be read: {e}")),
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "the private terms file is not UTF-8 text".to_owned())?;
+    let (terms, problems) = parse_private_terms(&text);
+    if problems.is_empty() {
+        Ok(terms)
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+/// This machine's identifiers and the private terms of [`private_terms_path`]: what the file, artefact, message and
+/// snapshot checks look for.
+pub fn read_identifiers_and_terms() -> Result<Vec<Identifier>, String> {
+    let mut ids = read_identifiers()?;
+    let path = private_terms_path()
+        .ok_or("LOCALAPPDATA is not set, so the private terms file cannot be found")?;
+    ids.extend(read_private_terms_at(&path)?);
+    Ok(ids)
+}
+
+/// The token length below which a value of `category` matches only as a whole token.
+fn token_len(category: &str) -> usize {
+    if category == PRIVATE_TERM {
+        TERM_TOKEN_LEN
+    } else {
+        TOKEN_LEN
+    }
+}
+
 /// One byte pattern derived from an identifier.
 struct Pattern<'a> {
     category: &'a str,
@@ -253,7 +366,7 @@ fn patterns(ids: &[Identifier]) -> Vec<Pattern<'_>> {
     for id in ids {
         for text in spellings(id) {
             let lower = text.to_ascii_lowercase();
-            let token = lower.len() < TOKEN_LEN;
+            let token = lower.len() < token_len(&id.category);
             out.push(Pattern {
                 category: &id.category,
                 needle: utf16le(&lower),
@@ -298,6 +411,16 @@ fn alnum_unit(content: &[u8], at: usize, width: usize) -> bool {
     }
 }
 
+/// Whether `p` matches in `haystack` at offset `at`, honouring the token boundaries.
+fn matches_at(haystack: &[u8], at: usize, p: &Pattern<'_>) -> bool {
+    let n = p.needle.len();
+    let w = p.token_unit();
+    n > 0
+        && haystack.get(at..at + n) == Some(&p.needle[..])
+        && (w == 0
+            || ((at < w || !alnum_unit(haystack, at - w, w)) && !alnum_unit(haystack, at + n, w)))
+}
+
 /// Offsets where `p` matches in `haystack`, honouring the token boundaries.
 fn matches(haystack: &[u8], p: &Pattern<'_>) -> Vec<usize> {
     let n = p.needle.len();
@@ -305,27 +428,111 @@ fn matches(haystack: &[u8], p: &Pattern<'_>) -> Vec<usize> {
         return Vec::new();
     }
     (0..=haystack.len() - n)
-        .filter(|&at| haystack[at..at + n] == p.needle[..])
-        .filter(|&at| {
-            let w = p.token_unit();
-            w == 0
-                || ((at < w || !alnum_unit(haystack, at - w, w))
-                    && !alnum_unit(haystack, at + n, w))
-        })
+        .filter(|&at| matches_at(haystack, at, p))
         .collect()
+}
+
+/// The patterns of one haystack kind (folded text or raw bytes), grouped by their first two bytes: the patterns
+/// starting with the bytes `b0 b1` are `ids[starts[k]..starts[k + 1]]` with `k = b0 * 256 + b1`, in pattern order.
+/// Patterns shorter than two bytes are in `short`, tried at every offset.
+struct PrefixTable {
+    starts: Vec<usize>,
+    ids: Vec<usize>,
+    short: Vec<usize>,
+}
+
+impl PrefixTable {
+    fn new(patterns: &[Pattern<'_>], folded: bool) -> Self {
+        let key = |p: &Pattern<'_>| usize::from(p.needle[0]) << 8 | usize::from(p.needle[1]);
+        let mine = || {
+            patterns
+                .iter()
+                .enumerate()
+                .filter(move |(_, p)| p.folded == folded)
+        };
+        let mut starts = vec![0usize; 65537];
+        for (_, p) in mine().filter(|(_, p)| p.needle.len() >= 2) {
+            starts[key(p) + 1] += 1;
+        }
+        for k in 1..starts.len() {
+            starts[k] += starts[k - 1];
+        }
+        let mut next = starts.clone();
+        let mut ids = vec![0usize; starts[65536]];
+        let mut short = Vec::new();
+        for (i, p) in mine() {
+            if p.needle.len() < 2 {
+                short.push(i);
+            } else {
+                let k = key(p);
+                ids[next[k]] = i;
+                next[k] += 1;
+            }
+        }
+        PrefixTable { starts, ids, short }
+    }
+
+    /// Marks in `hit` every pattern of the table that matches in `haystack`.
+    fn scan(&self, haystack: &[u8], patterns: &[Pattern<'_>], hit: &mut [bool]) {
+        for &i in &self.short {
+            if !hit[i] && !matches(haystack, &patterns[i]).is_empty() {
+                hit[i] = true;
+            }
+        }
+        if self.ids.is_empty() {
+            return;
+        }
+        for (at, pair) in haystack.windows(2).enumerate() {
+            let k = usize::from(pair[0]) << 8 | usize::from(pair[1]);
+            for &i in &self.ids[self.starts[k]..self.starts[k + 1]] {
+                if !hit[i] && matches_at(haystack, at, &patterns[i]) {
+                    hit[i] = true;
+                }
+            }
+        }
+    }
+}
+
+/// Every pattern of a set of identifiers, ready to search many files: one pass over each file (and one over its
+/// ASCII-lowercased copy) finds every pattern, with the same matches as trying each pattern at every offset
+/// ([`matches`]; a test compares both).
+pub struct Matcher<'a> {
+    patterns: Vec<Pattern<'a>>,
+    folded: PrefixTable,
+    raw: PrefixTable,
+}
+
+impl<'a> Matcher<'a> {
+    pub fn new(ids: &'a [Identifier]) -> Self {
+        let patterns = patterns(ids);
+        let folded = PrefixTable::new(&patterns, true);
+        let raw = PrefixTable::new(&patterns, false);
+        Matcher {
+            patterns,
+            folded,
+            raw,
+        }
+    }
+
+    /// Categories of the identifiers found in `content`, in the order of their first matching pattern.
+    pub fn found_in(&self, content: &[u8]) -> Vec<String> {
+        let mut hit = vec![false; self.patterns.len()];
+        self.folded
+            .scan(&content.to_ascii_lowercase(), &self.patterns, &mut hit);
+        self.raw.scan(content, &self.patterns, &mut hit);
+        let mut found: Vec<String> = Vec::new();
+        for (p, _) in self.patterns.iter().zip(&hit).filter(|(_, h)| **h) {
+            if !found.iter().any(|c| c == p.category) {
+                found.push(p.category.to_owned());
+            }
+        }
+        found
+    }
 }
 
 /// Categories of the identifiers found in `content`.
 pub fn found_in(content: &[u8], ids: &[Identifier]) -> Vec<String> {
-    let folded = content.to_ascii_lowercase();
-    let mut found: Vec<String> = Vec::new();
-    for p in patterns(ids) {
-        let haystack = if p.folded { &folded } else { content };
-        if !matches(haystack, &p).is_empty() && !found.iter().any(|c| c == p.category) {
-            found.push(p.category.to_owned());
-        }
-    }
-    found
+    Matcher::new(ids).found_in(content)
 }
 
 /// Replaces every occurrence of the identifiers with same-length placeholders; returns the count.
@@ -352,49 +559,152 @@ pub fn scrub_bytes(content: &mut [u8], ids: &[Identifier]) -> usize {
     count
 }
 
-/// Leak check over the files of the git index; returns the problems (never the identifier values).
+/// Leak check over the files of the git index and the working-tree changes not staged yet (item 228), with the
+/// private terms; returns the problems (never the identifier values or the terms). Prints how long reading the
+/// identifiers and scanning the files took.
 pub fn leakcheck(repo: &std::path::Path) -> Vec<String> {
-    let ids = match read_identifiers() {
+    let start = std::time::Instant::now();
+    let ids = match read_identifiers_and_terms() {
         Ok(ids) => ids,
         Err(e) => return vec![e],
     };
-    let files = match crate::index::files(repo) {
+    let read = start.elapsed().as_secs_f64();
+    let mut files = match crate::index::files(repo) {
         Ok(f) => f,
         Err(e) => return vec![e],
     };
-    files_problems(&files, &ids)
+    match crate::index::worktree_changes(repo) {
+        Ok(changed) => files.extend(changed.into_iter().map(|f| crate::index::IndexFile {
+            path: format!("{} (working tree)", f.path),
+            content: f.content,
+        })),
+        Err(e) => return vec![e],
+    }
+    let listed = start.elapsed().as_secs_f64();
+    let problems = files_problems(&files, &ids);
+    println!(
+        "leakcheck: identifiers read in {read:.1} s, the index read in {:.1} s, {} files scanned in {:.1} s",
+        listed - read,
+        files.len(),
+        start.elapsed().as_secs_f64() - listed
+    );
+    problems
 }
+
+/// The problems of one file of [`files_problems`].
+fn file_problems(
+    f: &crate::index::IndexFile,
+    matcher: &Matcher<'_>,
+    ids: &[Identifier],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    // The path is committed and published with the content (BC-2600).
+    let in_path = matcher.found_in(f.path.as_bytes());
+    let shown = if in_path.is_empty() {
+        f.path.clone()
+    } else {
+        let mut path = f.path.as_bytes().to_vec();
+        scrub_bytes(&mut path, ids);
+        let shown = String::from_utf8_lossy(&path).into_owned();
+        out.push(format!(
+            "{shown}: the path contains: {}",
+            in_path.join(", ")
+        ));
+        shown
+    };
+    let in_content = matcher.found_in(&f.content);
+    if !in_content.is_empty() {
+        out.push(format!("{shown} contains: {}", in_content.join(", ")));
+    }
+    out
+}
+
+/// Most threads that scan files at the same time (the gate runs the tests beside the leak check).
+const SCAN_THREADS: usize = 8;
 
 /// The problems of the files of `files` (the index, or a committed tree: `cargo xtask snapshot` scans the tree it
 /// publishes) whose path or content holds one of `ids`, named by category, never by value: a path that holds one
-/// is shown with each value replaced by `X` ([`scrub_bytes`]). No identifier is a problem, not a passing check:
-/// nothing would be looked for (BC-21).
+/// is shown with each value replaced by `X` ([`scrub_bytes`]). The files are scanned by up to [`SCAN_THREADS`]
+/// threads; the problems are in the order of `files`. No identifier is a problem, not a passing check: nothing
+/// would be looked for (BC-21).
 pub fn files_problems(files: &[crate::index::IndexFile], ids: &[Identifier]) -> Vec<String> {
     if ids.is_empty() {
         return vec!["no machine identifier to check the files against".to_owned()];
     }
+    let matcher = Matcher::new(ids);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .clamp(1, SCAN_THREADS);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut per_file: Vec<Option<Vec<String>>> = vec![None; files.len()];
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(f) = files.get(i) else {
+                            break;
+                        };
+                        done.push((i, file_problems(f, &matcher, ids)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for worker in workers {
+            // A worker that panicked leaves its files without a result, reported below (fails closed).
+            if let Ok(done) = worker.join() {
+                for (i, problems) in done {
+                    per_file[i] = Some(problems);
+                }
+            }
+        }
+    });
     let mut out = Vec::new();
-    for f in files {
-        // The path is committed and published with the content (BC-2600).
-        let in_path = found_in(f.path.as_bytes(), ids);
-        let shown = if in_path.is_empty() {
-            f.path.clone()
-        } else {
-            let mut path = f.path.as_bytes().to_vec();
-            scrub_bytes(&mut path, ids);
-            let shown = String::from_utf8_lossy(&path).into_owned();
-            out.push(format!(
-                "{shown}: the path contains: {}",
-                in_path.join(", ")
-            ));
-            shown
-        };
-        let in_content = found_in(&f.content, ids);
-        if !in_content.is_empty() {
-            out.push(format!("{shown} contains: {}", in_content.join(", ")));
+    for (f, problems) in files.iter().zip(per_file) {
+        match problems {
+            Some(p) => out.extend(p),
+            None => {
+                let mut path = f.path.as_bytes().to_vec();
+                scrub_bytes(&mut path, ids);
+                out.push(format!(
+                    "{}: not scanned (a scan thread failed)",
+                    String::from_utf8_lossy(&path)
+                ));
+            }
         }
     }
     out
+}
+
+/// The problems of a commit message `text`: the categories of the identifiers and private terms it holds, never a
+/// value. Every line is checked, `#` lines included (`git commit -F` keeps them). No identifier is a problem, not a
+/// passing check (BC-21).
+pub fn message_problems(text: &[u8], ids: &[Identifier]) -> Vec<String> {
+    if ids.is_empty() {
+        return vec!["no machine identifier to check the message against".to_owned()];
+    }
+    let found = found_in(text, ids);
+    if found.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!("the commit message contains: {}", found.join(", "))]
+    }
+}
+
+/// `cargo xtask leakcheck --message <file>`: [`message_problems`] for the message in `path`, with this machine's
+/// identifiers and the private terms.
+pub fn leakcheck_message(path: &Path) -> Vec<String> {
+    let text = match std::fs::read(path) {
+        Ok(t) => t,
+        Err(e) => return vec![format!("the message file cannot be read: {e}")],
+    };
+    match read_identifiers_and_terms() {
+        Ok(ids) => message_problems(&text, &ids),
+        Err(e) => vec![e],
+    }
 }
 
 /// What [`check_artefacts`] read: files on disk, streams of compound files, cabinets expanded and their files.
@@ -464,8 +774,8 @@ pub fn expand_cabinet(cab: &Path, into: &Path) -> Result<(), String> {
 }
 
 /// Adds the problem of `what` when `content` holds an identifier.
-fn note(problems: &mut Vec<String>, what: &str, content: &[u8], ids: &[Identifier]) {
-    let found = found_in(content, ids);
+fn note(problems: &mut Vec<String>, what: &str, content: &[u8], matcher: &Matcher<'_>) {
+    let found = matcher.found_in(content);
     if !found.is_empty() {
         problems.push(format!("{what} contains: {}", found.join(", ")));
     }
@@ -516,6 +826,7 @@ pub fn check_artefacts(
             checked,
         );
     }
+    let matcher = Matcher::new(ids);
     let mut files = Vec::new();
     for (i, path) in paths.iter().enumerate() {
         let shown = path
@@ -533,13 +844,13 @@ pub fn check_artefacts(
             }
         };
         checked.files += 1;
-        note(&mut problems, &shown, &content, ids);
+        note(&mut problems, &shown, &content, &matcher);
         if !content.starts_with(&COMPOUND) {
             continue;
         }
         // One stream at a time: only the stream being checked is held (N3-SG6R-04).
         let read = crate::cfb::for_each_stream(&content, |s| {
-            check_stream(&s, &shown, work, ids, &mut problems, &mut checked);
+            check_stream(&s, &shown, work, &matcher, &mut problems, &mut checked);
         });
         if let Err(e) = read {
             problems.push(format!("{shown}: unreadable compound file: {e}"));
@@ -554,13 +865,13 @@ fn check_stream(
     s: &crate::cfb::Stream,
     shown: &str,
     work: &Path,
-    ids: &[Identifier],
+    matcher: &Matcher<'_>,
     problems: &mut Vec<String>,
     checked: &mut Checked,
 ) {
     checked.streams += 1;
     let what = format!("{shown} stream {:?}", crate::cfb::msi_name(&s.name));
-    note(problems, &what, &s.bytes, ids);
+    note(problems, &what, &s.bytes, matcher);
     if !s.bytes.starts_with(CABINET) {
         return;
     }
@@ -571,7 +882,7 @@ fn check_stream(
             for (file, file_shown) in inner {
                 checked.cabinet_files += 1;
                 match std::fs::read(&file) {
-                    Ok(c) => note(problems, &file_shown, &c, ids),
+                    Ok(c) => note(problems, &file_shown, &c, matcher),
                     Err(e) => problems.push(format!("{file_shown}: {e}")),
                 }
             }
@@ -579,13 +890,13 @@ fn check_stream(
     }
 }
 
-/// `cargo xtask leakcheck --artefacts <path>...`: [`check_artefacts`] with this machine's identifiers, the work
-/// folder `target\leakcheck`; prints what was checked.
+/// `cargo xtask leakcheck --artefacts <path>...`: [`check_artefacts`] with this machine's identifiers and the private
+/// terms, the work folder `target\leakcheck`; prints what was checked.
 pub fn leakcheck_artefacts(repo: &Path, paths: &[PathBuf]) -> Vec<String> {
     if paths.is_empty() {
         return vec!["--artefacts needs at least one file or folder".to_owned()];
     }
-    let ids = match read_identifiers() {
+    let ids = match read_identifiers_and_terms() {
         Ok(ids) => ids,
         Err(e) => return vec![e],
     };
@@ -1224,5 +1535,263 @@ mod tests {
         assert_eq!(scrub_bytes(&mut wide, &ids), 2);
         assert!(found_in(&wide, &ids).is_empty());
         assert_eq!(wide.len(), utf16le("x AlicePerfy y qz7k").len());
+    }
+
+    /// Invented private terms: a long title, a short executable name and a short name with a digit.
+    const TERMS: &str = "# games\n\nZorblax Arena\n  zbx.exe  \n# a headset\nOrb 3\n";
+
+    fn terms() -> Vec<Identifier> {
+        let (terms, problems) = parse_private_terms(TERMS);
+        assert!(problems.is_empty(), "{problems:?}");
+        terms
+    }
+
+    /// #194: one term per line, blanks around it ignored, empty and `#` lines skipped, each term in the category
+    /// "private term".
+    #[test]
+    fn private_terms_are_read_one_per_line_without_comments() {
+        let terms = terms();
+        let values: Vec<&str> = terms.iter().map(|t| t.value.as_str()).collect();
+        assert_eq!(values, ["Zorblax Arena", "zbx.exe", "Orb 3"]);
+        assert!(terms.iter().all(|t| t.category == PRIVATE_TERM));
+    }
+
+    /// A term too short to check is a problem named by its line, never by its value.
+    #[test]
+    fn a_term_too_short_to_check_is_named_by_its_line() {
+        let (terms, problems) = parse_private_terms("Zorblax Arena\nzq\n");
+        assert_eq!(terms.len(), 1);
+        assert_eq!(
+            problems,
+            ["line 2 of the private terms file is too short to be checked"]
+        );
+    }
+
+    /// No terms file means no terms, not an error; a file that is not UTF-8 is an error.
+    #[test]
+    fn os_an_absent_terms_file_gives_no_terms() {
+        let dir = scratch("terms");
+        assert!(
+            read_private_terms_at(&dir.join("private-terms.txt"))
+                .unwrap()
+                .is_empty()
+        );
+        let file = dir.join("present.txt");
+        std::fs::write(&file, TERMS).unwrap();
+        assert_eq!(read_private_terms_at(&file).unwrap().len(), 3);
+        let bad = dir.join("bad.txt");
+        std::fs::write(&bad, [0xFF, 0xFE, 0x41, 0x00]).unwrap();
+        assert_eq!(
+            read_private_terms_at(&bad).err().as_deref(),
+            Some("the private terms file is not UTF-8 text")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Terms match case-insensitively in ASCII and UTF-16LE text, anywhere when long.
+    #[test]
+    fn private_terms_match_case_insensitively() {
+        let terms = terms();
+        assert_eq!(
+            found_in(b"played ZORBLAX ARENA tonight", &terms),
+            [PRIVATE_TERM]
+        );
+        assert_eq!(found_in(&utf16le("image Zbx.Exe"), &terms), [PRIVATE_TERM]);
+        assert_eq!(found_in(b"zorblax arenas", &terms), [PRIVATE_TERM]);
+        assert!(found_in(b"nothing personal here", &terms).is_empty());
+    }
+
+    /// Terms shorter than [`TERM_TOKEN_LEN`] match only as whole tokens.
+    #[test]
+    fn short_private_terms_match_only_as_whole_tokens() {
+        let terms = terms();
+        assert_eq!(found_in(b"an Orb 3 headset", &terms), [PRIVATE_TERM]);
+        assert_eq!(found_in(b"(zbx.exe)", &terms), [PRIVATE_TERM]);
+        assert!(found_in(b"absorb 3 times; azbx.exe; zbx.exe2", &terms).is_empty());
+    }
+
+    /// A file holding a term in its path or content is named with the category; the term itself never appears in
+    /// the output.
+    #[test]
+    fn a_private_term_never_appears_in_the_output() {
+        let mut ids = ids();
+        ids.extend(terms());
+        let files = [crate::index::IndexFile {
+            path: "docs/zorblax arena-notes.md".to_owned(),
+            content: b"ran zbx.exe and Orb 3".to_vec(),
+        }];
+        let out = files_problems(&files, &ids);
+        assert_eq!(
+            out,
+            [
+                "docs/XXXXXXXXXXXXX-notes.md: the path contains: private term",
+                "docs/XXXXXXXXXXXXX-notes.md contains: private term",
+            ]
+        );
+        let text = out.join("\n").to_ascii_lowercase();
+        for t in terms() {
+            assert!(!text.contains(&t.value.to_ascii_lowercase()));
+        }
+    }
+
+    /// #194: a commit message is checked for identifiers and private terms, named by category only.
+    #[test]
+    fn a_commit_message_is_checked_for_identifiers_and_terms() {
+        let mut ids = ids();
+        ids.extend(terms());
+        assert!(message_problems(b"194 Fix the gate\n\nBody text.\n", &ids).is_empty());
+        assert_eq!(
+            message_problems(
+                b"Fix X\n\nSeen while zbx.exe ran on qz7k.\n# Zorblax Arena\n",
+                &ids
+            ),
+            ["the commit message contains: computer name, private term"]
+        );
+        assert_eq!(
+            message_problems(b"text", &[]),
+            ["no machine identifier to check the message against"]
+        );
+    }
+
+    /// The matching before #213 GATE-SPEED, kept as the reference: every pattern tried at every offset.
+    fn reference_found_in(content: &[u8], ids: &[Identifier]) -> Vec<String> {
+        let folded = content.to_ascii_lowercase();
+        let mut found: Vec<String> = Vec::new();
+        for p in patterns(ids) {
+            let haystack = if p.folded { &folded[..] } else { content };
+            let n = p.needle.len();
+            let w = p.token_unit();
+            let hit = n > 0
+                && n <= haystack.len()
+                && (0..=haystack.len() - n).any(|at| {
+                    haystack[at..at + n] == p.needle[..]
+                        && (w == 0
+                            || ((at < w || !alnum_unit(haystack, at - w, w))
+                                && !alnum_unit(haystack, at + n, w)))
+                });
+            if hit && !found.iter().any(|c| c == p.category) {
+                found.push(p.category.to_owned());
+            }
+        }
+        found
+    }
+
+    /// A small deterministic generator (xorshift64*), so that a failing case replays.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn identifier(category: &str, value: &str) -> Identifier {
+        Identifier {
+            category: category.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    fn mixed_ids() -> Vec<Identifier> {
+        let mut all = ids();
+        all.extend(terms());
+        all.push(identifier("disk serial number", "A1B2C3D4E5"));
+        all.push(identifier("device instance ID", "6&1A2B3C4&0&00000009"));
+        all.push(identifier(PRIVATE_TERM, "Qx9"));
+        all
+    }
+
+    /// A haystack of pieces of the identifiers' spellings in random case, cut short or whole, in ASCII or UTF-16LE,
+    /// between letters, digits, separators, NUL bytes and random bytes.
+    fn haystack(rng: &mut Rng, ids: &[Identifier]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..rng.below(12) {
+            match rng.below(6) {
+                0 => out.push(rng.next() as u8),
+                1 => out.push(b"aZ09 _-\\:{}%\0."[rng.below(14)]),
+                _ => {
+                    let id = &ids[rng.below(ids.len())];
+                    let spelled = spellings(id);
+                    let text = &spelled[rng.below(spelled.len())];
+                    let cut = if rng.below(4) == 0 {
+                        rng.below(text.len() + 1)
+                    } else {
+                        text.len()
+                    };
+                    let piece: String = text[..cut]
+                        .chars()
+                        .map(|c| {
+                            if rng.below(2) == 0 {
+                                c.to_ascii_uppercase()
+                            } else {
+                                c.to_ascii_lowercase()
+                            }
+                        })
+                        .collect();
+                    match rng.below(4) {
+                        0 => out.extend(utf16le(&piece)),
+                        1 => out.extend(hex_bytes(&id.value).unwrap_or_default()),
+                        _ => out.extend(piece.bytes()),
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// #213 GATE-SPEED: the one-pass matcher finds exactly what trying every pattern at every offset finds, in the
+    /// same order, on 20 000 generated contents (whole and cut identifiers, every spelling, both encodings, token
+    /// boundaries, short private terms).
+    #[test]
+    fn the_one_pass_matcher_finds_exactly_what_the_reference_finds() {
+        let ids = mixed_ids();
+        let matcher = Matcher::new(&ids);
+        let mut rng = Rng(0x5eed_0213);
+        let (mut with, mut without) = (0, 0);
+        for case in 0..20_000 {
+            let content = haystack(&mut rng, &ids);
+            let expected = reference_found_in(&content, &ids);
+            assert_eq!(
+                matcher.found_in(&content),
+                expected,
+                "case {case}: {content:?}"
+            );
+            if expected.is_empty() {
+                without += 1;
+            } else {
+                with += 1;
+            }
+        }
+        assert!(
+            with > 5_000 && without > 1_000,
+            "{with} with, {without} without"
+        );
+    }
+
+    #[test]
+    fn the_file_scan_reports_files_in_index_order_whatever_the_threads() {
+        let ids = ids();
+        let files: Vec<crate::index::IndexFile> = (0..200)
+            .map(|i| crate::index::IndexFile {
+                path: format!("f{i:03}.txt"),
+                content: if i % 7 == 0 {
+                    b"host QZ7K".to_vec()
+                } else {
+                    b"clean".to_vec()
+                },
+            })
+            .collect();
+        let expected: Vec<String> = (0..200)
+            .filter(|i| i % 7 == 0)
+            .map(|i| format!("f{i:03}.txt contains: computer name"))
+            .collect();
+        assert_eq!(files_problems(&files, &ids), expected);
     }
 }

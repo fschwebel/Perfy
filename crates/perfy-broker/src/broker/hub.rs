@@ -2,11 +2,15 @@
 //! helper and the board samples of the PawnIO helper; each authenticated collector connection subscribes and receives the current statuses first, then
 //! everything published after. Subscribers are bounded: a connection that does not keep up loses its
 //! subscription (it is closed and the collector reconnects), so a slow reader can never make the broker grow.
+//!
+//! The supervisors read the hub's [`Audience`] (RS-3, DEC-185): with no subscriber for
+//! [`super::supervisor::Timings::idle_after`] they stop their helpers. A [`Subscription`] leaves the audience when
+//! it is dropped, without waiting for the next publication (an idle hub publishes nothing).
 
 use perfy_wire::broker::{BoardSample, RmSample, Source, Status};
 use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 /// Items queued per subscriber before it is dropped (about a minute of samples).
 pub const SUBSCRIBER_QUEUE: usize = 64;
@@ -21,10 +25,42 @@ pub enum Item {
     Board(u64, Box<BoardSample>),
 }
 
+/// One subscriber: its queue, and the token its [`Subscription`] holds (dead once the subscription is dropped).
+struct Subscriber {
+    tx: SyncSender<Item>,
+    alive: Weak<()>,
+}
+
 #[derive(Default)]
 struct State {
     statuses: BTreeMap<u8, (Source, Status)>,
-    subscribers: Vec<SyncSender<Item>>,
+    subscribers: Vec<Subscriber>,
+    /// Subscriptions made since the hub was created (wrapping).
+    subscriptions: u64,
+}
+
+/// The hub's subscribers as the supervisors see them (RS-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Audience {
+    /// Subscriptions currently held.
+    pub attached: usize,
+    /// Subscriptions made since the hub was created (wrapping): a change shows a subscriber that came, even one
+    /// that left before the supervisor looked.
+    pub subscriptions: u64,
+}
+
+/// A subscription: the receiving end of the queue, and the token that keeps it in the [`Audience`] until it is
+/// dropped. Dereferences to the queue's receiver.
+pub struct Subscription {
+    rx: Receiver<Item>,
+    _alive: Arc<()>,
+}
+
+impl std::ops::Deref for Subscription {
+    type Target = Receiver<Item>;
+    fn deref(&self) -> &Receiver<Item> {
+        &self.rx
+    }
 }
 
 /// The fan-out shared by the supervisors and the pipe connections.
@@ -46,7 +82,7 @@ impl Hub {
     fn send(state: &mut State, item: &Item) {
         state
             .subscribers
-            .retain(|s| match s.try_send(item.clone()) {
+            .retain(|s| match s.tx.try_send(item.clone()) {
                 Ok(()) => true,
                 Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
             });
@@ -85,16 +121,31 @@ impl Hub {
     }
 
     /// Subscribes: the current statuses, then every item published from now on.
-    pub fn subscribe(&self) -> (Vec<Item>, Receiver<Item>) {
+    pub fn subscribe(&self) -> (Vec<Item>, Subscription) {
         let (tx, rx) = sync_channel(SUBSCRIBER_QUEUE);
+        let alive = Arc::new(());
         let mut state = self.lock();
         let now = state
             .statuses
             .values()
             .map(|(source, s)| Item::Status(*source, s.clone()))
             .collect();
-        state.subscribers.push(tx);
-        (now, rx)
+        state.subscribers.push(Subscriber {
+            tx,
+            alive: Arc::downgrade(&alive),
+        });
+        state.subscriptions = state.subscriptions.wrapping_add(1);
+        (now, Subscription { rx, _alive: alive })
+    }
+
+    /// The subscribers now (RS-3); a subscription that was dropped is removed first.
+    pub fn audience(&self) -> Audience {
+        let mut state = self.lock();
+        state.subscribers.retain(|s| s.alive.strong_count() > 0);
+        Audience {
+            attached: state.subscribers.len(),
+            subscriptions: state.subscriptions,
+        }
     }
 
     /// Subscribers currently attached.
@@ -174,5 +225,37 @@ mod tests {
         }
         assert_eq!(hub.subscribers(), 1);
         assert_eq!(slow.iter().count(), SUBSCRIBER_QUEUE, "then disconnected");
+    }
+
+    /// RS-3: a dropped subscription leaves the audience at once, with nothing published (an idle broker publishes
+    /// nothing, so a subscriber removed only at the next publication would keep its helpers running for ever).
+    #[test]
+    fn a_dropped_subscription_leaves_the_audience_without_a_publication() {
+        let hub = Hub::default();
+        let (_, kept) = hub.subscribe();
+        let (_, gone) = hub.subscribe();
+        drop(gone);
+        assert_eq!(
+            hub.audience(),
+            Audience {
+                attached: 1,
+                subscriptions: 2
+            }
+        );
+        drop(kept);
+        assert_eq!(hub.audience().attached, 0);
+    }
+
+    /// RS-3: a subscriber that came and left between two looks still changes the subscription count.
+    #[test]
+    fn a_subscriber_that_came_and_left_is_counted() {
+        let hub = Hub::default();
+        let before = hub.audience();
+        drop(hub.subscribe());
+        let after = hub.audience();
+        assert_eq!(
+            (after.attached, after.subscriptions),
+            (0, before.subscriptions + 1)
+        );
     }
 }

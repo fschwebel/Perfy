@@ -21,7 +21,8 @@
 use crate::link::Source;
 use perfy_win::gamestore::{Children, Stamp};
 use perfy_wire::agent::{
-    AgentMessage, ForegroundProcess, GameListed, GameListing, GameMode, ImageName, Volume,
+    AgentMessage, ConnectedDisplay, DisplayConnection, ForegroundProcess, GameListed, GameListing,
+    GameMode, ImageName, MAX_DISPLAYS, MonitorId, Volume, WslConfig,
 };
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,92 @@ pub const FOREGROUND_EVERY: Duration = Duration::from_secs(1);
 pub const GAME_MODE_EVERY: Duration = Duration::from_secs(30);
 /// How often the BitLocker states are read.
 pub const BITLOCKER_EVERY: Duration = Duration::from_secs(600);
+/// Item 222: how often the user's `.wslconfig` is read (a change shows within this time).
+pub const WSL_EVERY: Duration = Duration::from_secs(600);
+/// Largest `.wslconfig` hashed, bytes (the service's own limit when it reads the file itself).
+pub const MAX_WSLCONFIG: usize = 1 << 20;
+/// Item 223: how often the connected displays are read; a change is sent once two reads in a row agree.
+pub const DISPLAYS_EVERY: Duration = Duration::from_secs(15);
+
+/// The `Displays` report of the displays Windows shows the desktop on (item 223): at most [`MAX_DISPLAYS`], in
+/// Windows' order (primary first); an instance id that is not a valid [`MonitorId`] is sent as none.
+pub fn displays_report(connected: &[perfy_win::display::Connected]) -> Vec<ConnectedDisplay> {
+    use perfy_win::display::Connection;
+    connected
+        .iter()
+        .take(MAX_DISPLAYS)
+        .map(|c| ConnectedDisplay {
+            monitor: c
+                .instance_id
+                .as_deref()
+                .and_then(|id| MonitorId::new(id).ok()),
+            connection: match c.connection {
+                Connection::BuiltIn => DisplayConnection::BuiltIn,
+                Connection::Hdmi => DisplayConnection::Hdmi,
+                Connection::DisplayPort => DisplayConnection::DisplayPort,
+                Connection::Dvi => DisplayConnection::Dvi,
+                Connection::Vga => DisplayConnection::Vga,
+                Connection::Wireless => DisplayConnection::Wireless,
+                Connection::Usb => DisplayConnection::Usb,
+                Connection::Virtual => DisplayConnection::Virtual,
+                Connection::Other => DisplayConnection::Other,
+            },
+            primary: c.primary,
+        })
+        .collect()
+}
+
+/// The state of `<profile>\.wslconfig` (item 222): absent, its SHA-256, or why it was not read. No profile, or one on
+/// a network path, is not looked at (BC-74); a link or a folder in the file's place is not followed.
+pub fn wsl_config_in(profile: Option<&std::path::Path>) -> WslConfig {
+    use perfy_win::vendor::Refusal;
+    let Some(profile) = profile else {
+        return WslConfig::NotChecked;
+    };
+    if perfy_win::netpath::check(&profile.to_string_lossy()).is_err() {
+        return WslConfig::NotChecked;
+    }
+    let path = profile.join(".wslconfig");
+    // The service's reader (`perfy_collect::inventory::read_file_no_follow`): no reparse point or second link
+    // followed, at most `MAX_WSLCONFIG` bytes read.
+    match perfy_win::fsobj::open_file(&path.to_string_lossy()) {
+        Ok(None) => WslConfig::Absent,
+        Ok(Some(mut file)) => match file.read_limited(MAX_WSLCONFIG) {
+            Ok(Some(bytes)) => WslConfig::Present(perfy_win::sha256::sha256(&bytes)),
+            Ok(None) => WslConfig::TooLarge,
+            Err(_) => WslConfig::Unreadable,
+        },
+        Err(Refusal::NotLocal(_) | Refusal::InvalidPath(_)) => WslConfig::NotChecked,
+        // An open error that does not show a file there says nothing of the file (the service's mapping, BC-2840).
+        Err(Refusal::Os(e))
+            if e.api() == "CreateFileW"
+                && !e.code().is_some_and(|(_, c)| {
+                    perfy_win::fsobj::OPEN_ERRORS_OF_A_FILE_THERE.contains(&c)
+                }) =>
+        {
+            WslConfig::NotChecked
+        }
+        Err(_) => WslConfig::Unreadable,
+    }
+}
+
+/// The report to send after a read of `current`: the first read at once, then `Some` when it equals the previous
+/// read (`read`) and differs from the last one sent; `read` becomes `current`.
+fn stable_change<T: Clone + PartialEq>(
+    read: &mut Option<T>,
+    sent: &Option<T>,
+    current: T,
+) -> Option<T> {
+    let stable = sent.is_none() || read.as_ref() == Some(&current);
+    *read = Some(current.clone());
+    (stable && sent.as_ref() != Some(&current)).then_some(current)
+}
+
+/// The state of the signed-in user's `.wslconfig` (`%USERPROFILE%`).
+fn wsl_config_now() -> WslConfig {
+    let profile = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+    wsl_config_in(profile.as_deref())
+}
 /// How often the game list is read again for an unchanged foreground (Game Bar's "Remember this is a game").
 pub const GAME_LIST_EVERY: Duration = Duration::from_secs(30);
 
@@ -140,6 +227,10 @@ pub struct Parts {
     pub foreground: bool,
     pub game: bool,
     pub bitlocker: bool,
+    /// The user's `.wslconfig` state (item 222), with the slow facts.
+    pub wsl: bool,
+    /// The connected displays (item 223).
+    pub displays: bool,
 }
 
 impl Parts {
@@ -149,6 +240,8 @@ impl Parts {
         foreground: true,
         game: true,
         bitlocker: false,
+        wsl: false,
+        displays: false,
     };
     /// BitLocker only.
     pub const BITLOCKER: Parts = Parts {
@@ -156,12 +249,36 @@ impl Parts {
         foreground: false,
         game: false,
         bitlocker: true,
+        wsl: false,
+        displays: false,
+    };
+    /// The `.wslconfig` state only (item 222): a source of its own, so that a file another process of the user holds
+    /// (an oplock or a lock) stalls only this read, which the source's watchdog then reports.
+    pub const WSL: Parts = Parts {
+        idle: false,
+        foreground: false,
+        game: false,
+        bitlocker: false,
+        wsl: true,
+        displays: false,
+    };
+    /// The connected displays only (item 223): a source of its own, so that a display driver slow to answer stalls
+    /// only this read.
+    pub const DISPLAYS: Parts = Parts {
+        idle: false,
+        foreground: false,
+        game: false,
+        bitlocker: false,
+        wsl: false,
+        displays: true,
     };
     pub const ALL: Parts = Parts {
         idle: true,
         foreground: true,
         game: true,
         bitlocker: true,
+        wsl: true,
+        displays: true,
     };
 }
 
@@ -172,6 +289,8 @@ pub struct SessionSource {
     foreground: Every,
     game: Every,
     bitlocker: Every,
+    wsl: Every,
+    displays: Every,
     game_list: Every,
     sent_foreground: Option<Option<ForegroundProcess>>,
     sent_listing: Option<GameListed>,
@@ -179,6 +298,11 @@ pub struct SessionSource {
     game_cache: Option<Children>,
     sent_game: Option<GameMode>,
     sent_bitlocker: Option<Vec<Volume>>,
+    sent_wsl: Option<WslConfig>,
+    /// The last displays read, and the last sent: the first report is sent at once, a change once two reads in a
+    /// row agree (a mode change or a monitor waking up does not send a passing state).
+    read_displays: Option<Vec<ConnectedDisplay>>,
+    sent_displays: Option<Vec<ConnectedDisplay>>,
 }
 
 impl Default for SessionSource {
@@ -196,12 +320,17 @@ impl SessionSource {
             foreground: Every::new(FOREGROUND_EVERY),
             game: Every::new(GAME_MODE_EVERY),
             bitlocker: Every::new(BITLOCKER_EVERY),
+            wsl: Every::new(WSL_EVERY),
+            displays: Every::new(DISPLAYS_EVERY),
             game_list: Every::new(GAME_LIST_EVERY),
             sent_foreground: None,
             sent_listing: None,
             game_cache: None,
             sent_game: None,
             sent_bitlocker: None,
+            sent_wsl: None,
+            read_displays: None,
+            sent_displays: None,
         }
     }
 }
@@ -277,6 +406,26 @@ impl Source for SessionSource {
                 self.sent_bitlocker = Some(current);
             }
         }
+        if self.parts.wsl && self.wsl.due(now) {
+            let current = wsl_config_now();
+            if self.sent_wsl != Some(current) {
+                out.push(AgentMessage::WslConfig(current));
+                self.sent_wsl = Some(current);
+            }
+        }
+        // A failed read (a locked or remote desktop) sends nothing: the service keeps the last report.
+        if self.parts.displays
+            && self.displays.due(now)
+            && let Ok(connected) = perfy_win::display::connected()
+        {
+            let current = displays_report(&connected);
+            if let Some(report) =
+                stable_change(&mut self.read_displays, &self.sent_displays, current)
+            {
+                out.push(AgentMessage::Displays(report.clone()));
+                self.sent_displays = Some(report);
+            }
+        }
     }
 
     fn connected(&mut self) {
@@ -287,6 +436,88 @@ impl Source for SessionSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 222: the `.wslconfig` states of a profile folder: absent, hashed, too large, a folder in its place, and no
+    /// profile.
+    #[test]
+    fn the_wsl_configuration_is_read_as_its_state() {
+        let dir = std::env::temp_dir().join(format!("perfy-agent-wsl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(wsl_config_in(Some(&dir)), WslConfig::Absent);
+        std::fs::write(dir.join(".wslconfig"), b"[wsl2]\nmemory=8GB\n").unwrap();
+        assert_eq!(
+            wsl_config_in(Some(&dir)),
+            WslConfig::Present(perfy_win::sha256::sha256(b"[wsl2]\nmemory=8GB\n"))
+        );
+        std::fs::write(dir.join(".wslconfig"), vec![b' '; MAX_WSLCONFIG + 1]).unwrap();
+        assert_eq!(wsl_config_in(Some(&dir)), WslConfig::TooLarge);
+        std::fs::remove_file(dir.join(".wslconfig")).unwrap();
+        std::fs::create_dir(dir.join(".wslconfig")).unwrap();
+        assert_eq!(wsl_config_in(Some(&dir)), WslConfig::Unreadable);
+        assert_eq!(wsl_config_in(None), WslConfig::NotChecked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Item 223: the first display report is sent at once; a change once two reads in a row agree.
+    #[test]
+    fn a_display_report_is_sent_when_two_reads_agree() {
+        let (mut read, mut sent) = (None, None);
+        let mut step = |v: u8, sent: &mut Option<u8>| {
+            let out = stable_change(&mut read, sent, v);
+            if let Some(v) = out {
+                *sent = Some(v);
+            }
+            out
+        };
+        assert_eq!(step(2, &mut sent), Some(2));
+        assert_eq!(step(2, &mut sent), None);
+        assert_eq!(step(1, &mut sent), None);
+        assert_eq!(step(2, &mut sent), None);
+        assert_eq!(step(1, &mut sent), None);
+        assert_eq!(step(1, &mut sent), Some(1));
+    }
+
+    /// Item 223: the report keeps Windows' order and connections, drops an invalid instance id and stops at
+    /// MAX_DISPLAYS.
+    #[test]
+    fn the_display_report_maps_each_connected_display() {
+        use perfy_win::display::{Connected, Connection};
+        let panel = Connected {
+            instance_id: Some("DISPLAY\\LEN40A0\\4&1A2B&0&UID8388688".to_owned()),
+            connection: Connection::BuiltIn,
+            primary: true,
+        };
+        let odd = Connected {
+            instance_id: Some("not a monitor".to_owned()),
+            connection: Connection::Virtual,
+            primary: false,
+        };
+        let report = displays_report(&[panel, odd]);
+        assert_eq!(
+            report,
+            vec![
+                ConnectedDisplay {
+                    monitor: Some(MonitorId::new("DISPLAY\\LEN40A0\\4&1A2B&0&UID8388688").unwrap()),
+                    connection: DisplayConnection::BuiltIn,
+                    primary: true,
+                },
+                ConnectedDisplay {
+                    monitor: None,
+                    connection: DisplayConnection::Virtual,
+                    primary: false,
+                },
+            ]
+        );
+        let many: Vec<Connected> = (0..40)
+            .map(|_| Connected {
+                instance_id: None,
+                connection: Connection::Hdmi,
+                primary: false,
+            })
+            .collect();
+        assert_eq!(displays_report(&many).len(), MAX_DISPLAYS);
+    }
 
     #[test]
     fn game_mode_is_on_unless_set_to_zero() {

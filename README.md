@@ -2,64 +2,54 @@
 
 Perfy is a hardware and performance monitor for Windows 11 desktops. A background service records the PC's sensors
 and performance counters once per second while you use it, for example to play a game, build software or run a local
-AI model. For each second, Perfy works out which component limits the current workload, and its Advice page lists the
-changes that would help, starting with the free ones.
+AI model. For each second, Perfy works out **which component limits the current workload**, and its Advice page lists
+**the changes that would help, starting with the free ones**.
 
-Status: in development. There is no published release package yet; you build the MSI package from source and install
-it on the same PC. Support is most complete on AMD Ryzen processors and AMD Radeon graphics cards. Intel processors and
-NVIDIA graphics cards get fewer sensors and have not been tested on real hardware yet. The Hardware support card on
-the Sensors & coverage page lists what Perfy reads on your PC and what it cannot read. To report a missing or wrong
-value, open an issue on the project's GitHub page. The developer guide, [docs/dev/README.md](docs/dev/README.md),
-explains how to build Perfy and work on it.
+Perfy is for:
+
+- PC enthusiasts who want the best performance from their hardware and want to measure the effect of each change;
+- gamers who want to know why a game stutters or misses its frame rate;
+- developers whose builds take long, and creators who render or encode video;
+- local AI users who run language or image models on their graphics card;
+- VR players who stream to a headset.
+
+**Support is most complete on AMD Ryzen processors and AMD Radeon graphics cards.** Support for Intel processors and
+NVIDIA graphics cards is partial. The Hardware support card on the Sensors & coverage page lists what Perfy reads on
+your PC and what it cannot read. To report a missing or wrong value, open an issue on the project's GitHub page. The
+developer guide, [docs/dev/README.md](docs/dev/README.md), explains how to build Perfy and work on it.
 
 ## Screenshots
 
 Now shows the current values by domain, each with its unit, source and age. CPU limits appear as value / limit (PPT,
-TDC, EDC, Tctl). The page also shows the load per CCD and per logical processor, the GPU panel and the current
-limiter; the memory and frame-timing panels follow further down.
+TDC, EDC, Tctl). The page also shows the estimated power of the whole PC with today's energy and its cost, the load
+per CCD and per logical processor, the GPU panel and the current limiter; the memory and frame-timing panels follow
+further down.
 
 ![Now page](docs/screenshots/now-dark.png)
 
-Measurements shows stacked charts over a chosen range, from 15 minutes to all stored data, with linked cursors and
-zoom. The CPU load chart has a heat map per logical processor under it. The PPT, TDC, EDC and HTC limits are drawn as
-lines, aggregated samples show their minimum-maximum band, and gaps are shaded and labelled with their cause.
+Advice lists the setup checks (BIOS and microcode age, memory running below its EXPO rating, Resizable BAR, X3D
+configuration, PATH security and others) and the advice for each workload. Each item states its cost, confidence and
+evidence, and says what to do. **Free fixes come first; a purchase is suggested only after enough evidence.**
 
-![Measurements page with the CPU load chart](docs/screenshots/history-dark.png)
+![Advice page](docs/screenshots/advice-dark.png)
+
+Measurements shows stacked charts over a chosen range, from 15 minutes to all stored data, with linked cursors and
+zoom. Views answer common questions, such as "Is memory running out?" or "Is it running hot?". The PPT, TDC, EDC and
+HTC limits are drawn as lines, aggregated samples show their minimum-maximum band, and gaps are shaded and labelled
+with their cause.
+
+![Measurements page with the memory view](docs/screenshots/history-dark.png)
 
 Bottlenecks shows the limiter of every second as one lane per resource, together with the workload, confidence,
 episodes, sessions and marks. Clicking a second opens Explain, the classifier's trace for that second.
 
 ![Bottlenecks page with one second explained](docs/screenshots/timeline-dark.png)
 
-Sessions & events lists the workload sessions of the last 24 hours, 7 days or 30 days, newest first. Each session
-shows its duration, states, limiters and frame rates; an opened session also lists its events and limiter episodes.
-The events of the range follow: changes, annotations, runs and marks, sleep and wake.
-
-![Sessions & events page](docs/screenshots/sessions-dark.png)
-
 Compare compares two windows of time per workload session or per `perfy run` run. The windows can be before and
 after a change, two groups of runs of one label, or two chosen periods. Each result has a 95 % bootstrap confidence
 interval, and the page warns when the two windows are not comparable.
 
 ![Compare page](docs/screenshots/compare-dark.png)
-
-Components shows one card per component of the PC: BIOS and board, CPU, memory, GPU, display, storage, network,
-cooling and operating system. Each card lists the component's inventory facts and its live values (the latest value,
-and the minimum and maximum over 15 minutes).
-
-![Components page](docs/screenshots/components-dark.png)
-
-Advice lists the day-0 checks (BIOS and microcode age, memory running below its EXPO rating, Resizable BAR, X3D
-configuration, PATH security and others) and the advice for each workload. Each item states its cost, confidence and
-evidence. Free fixes come first.
-
-![Advice page](docs/screenshots/advice-dark.png)
-
-Sensors & coverage starts with the Hardware support card, which marks each component as supported, partly supported
-or not supported, with the reason. The page also shows Perfy's own health, the agent of the current session, the AMD
-runtimes, the PawnIO device check, and every source with its status, the metrics it feeds and its sample count.
-
-![Sensors & coverage page](docs/screenshots/sensors-dark.png)
 
 Know your PC explains what the parts of this PC are and how they work, chosen by the hardware Perfy has read and
 quoting this PC's own values. "For your PC" lists the topics that apply here first, those an Advice item points to
@@ -68,25 +58,31 @@ marked so; each topic has its essentials, a "More detail" part and a link to the
 ![Know your PC page](docs/screenshots/learn-dark.png)
 
 Settings holds the colour mode (auto, dark, light), the number style and the text size, the power supply's
-certification and rated power for the power estimate, the units, the connection to the service, and further down
-the About section with versions, data folder, retention and third-party notices.
+certification and rated power for the power estimate with an optional price per kWh, the units, how much history the
+service keeps (with the size each choice reaches on your PC) and the switch that stops recording, the connection to
+the service, and further down the About section with versions, data folder, retention and third-party notices.
 
 ![Settings page](docs/screenshots/settings-dark.png)
+
+The other pages: Sessions & events lists the workload sessions and the events of a range; Components has one card per
+component with its inventory facts and live values; Sensors & coverage shows the Hardware support card, Perfy's own
+health and every source with its status.
 
 ## What Perfy does
 
 - For every second, Perfy decides which resource sets the pace: the GPU, one CPU thread, all CPU cores, VRAM,
   memory, storage, the network or a frame-rate cap. Each decision has a confidence level and a written explanation;
   click a second on Bottlenecks to read it.
-- Compare measures the effect of a change, such as a driver update, enabling EXPO or a new setting, from the data
+- Compare **measures the effect of a change**, such as a driver update, enabling EXPO or a new setting, from the data
   recorded during normal use. It puts the days before and after the change side by side with 95 % confidence
   intervals, and says when the two periods cannot be compared fairly.
 - Advice starts with free fixes: BIOS options, memory speed, Resizable BAR and Windows settings. It suggests a
   purchase only after enough sessions of evidence, and gives the largest speed-up to expect from it.
 - In games, frame timing shows whether the GPU, the CPU or a vsync cap limits the frame rate. For local language
   models, Perfy reports when a model spills from VRAM into system RAM.
-- A year of history takes about 5 GB, so you can go back to the evening a game started to stutter.
-- The background processes are designed to use at most 1.5 % of one CPU thread on average (15 ms of CPU time per
+- You choose how much history to keep, so you can go back to the evening a game started to stutter. Settings shows
+  the size each choice reaches on your PC, estimated from the days Perfy has measured there.
+- The background processes are designed to use **at most 1.5 % of one CPU thread** on average (15 ms of CPU time per
   second; the window is measured separately). On an 8-core, 16-thread processor, that is less than 0.1 % of the
   processor.
 - The data stays on the PC ([Privacy and security](#privacy-and-security)). The parts that need administrator rights
@@ -102,9 +98,11 @@ the About section with versions, data folder, retention and third-party notices.
   - Network, motherboard sensors and fans, supported AIO coolers, the foreground application and the top processes.
 - Frame timing of the foreground game through PresentMon: frame rate, p50 and p99 frame times, CPU and GPU busy time
   per frame, and latencies.
-- A classifier that labels each second with the workload (GAME, BUILD, AI, VR, virtual machine, media, other), the
-  state (idle, not limited, limited, capped) and the limiting resource. Each label has a confidence and a trace
-  that explains the decision.
+- Estimated power of the whole PC at the wall, from the CPU and graphics card power and the power supply's
+  efficiency, with the energy and its cost per day and per session.
+- A classifier that labels each second with the workload (game, build, render, AI, VR, virtual machine, media,
+  other), the state (idle, not limited, limited, capped) and the limiting resource. Each label has a confidence and a
+  trace that explains the decision.
 - Advice from stored evidence: checks that apply from the first day (BIOS age, memory speed, Resizable BAR and
   others) and advice per workload.
 - Before and after comparison with bootstrap confidence intervals. `perfy run` and `perfy mark` label benchmark runs.
@@ -120,21 +118,23 @@ provides, such as load and temperature. The tray icon is planned and not built y
 Perfy reads hardware sensors, and some of them need administrator rights. The privileged part is kept small, and the
 data stays on the PC.
 
-- Perfy has no network access. Its data, reports and exports stay on the PC. There is no online account, and updates
+- **Perfy has no network access. Its data, reports and exports stay on the PC.** There is no online account, and updates
   come from a new package that you install.
 - The background service runs under the virtual account `NT SERVICE\Perfy`, without administrator rights. The
-  optional broker service is the only part that runs as SYSTEM. It hosts the two sensor readers that need it: the
-  Ryzen Master SDK and PawnIO.
+  optional hardware sensors service (the broker) is the only part that runs as SYSTEM. It hosts the two sensor
+  readers that need it: the Ryzen Master SDK and PawnIO.
 - The account that installed Perfy is its reader. The window and the `perfy` command read the data through the
   service, which accepts that account and administrators. Other user accounts can neither read the data folder nor
   connect to the service.
-- Perfy reads sensors and leaves fan curves, voltages and clocks unchanged. It installs no driver.
+- **Perfy reads sensors and leaves fan curves, voltages and clocks unchanged. It installs no driver.**
 - Optional components come from their publishers, and Perfy checks each one before using it:
 
   | Component | Unlocks | When it is missing |
   |---|---|---|
-  | AMD Ryzen Master Monitoring SDK (tested: 3.1.1.5478), from https://www.amd.com/en/developer/ryzen-master-monitoring-sdk.html | CPU Tctl, PPT/TDC/EDC limits, per-core voltages and clocks | those values show "not available" |
-  | PawnIO (tested: 2.2.0), from the PawnIO project's signed releases, installed without the "expose to non-administrators" option | motherboard temperatures, voltages and fans, per-CCD and DIMM temperatures | those values show "not available" |
+  | AMD Ryzen Master Monitoring SDK (tested: 3.1.1.5478; AMD CPUs only), from https://www.amd.com/en/developer/ryzen-master-monitoring-sdk.html | CPU Tctl, PPT/TDC/EDC limits, per-core voltages and clocks | those values show "not available" |
+  | PawnIO (tested: 2.2.0), from the PawnIO project's signed releases, installed without the "expose to non-administrators" option | motherboard temperatures, voltages and fans of boards with a Nuvoton NCT6687D (MSI boards so far); on AMD CPUs also the per-CCD and DIMM temperatures | those values show "not available" |
+
+  Both are read through the hardware sensors service, which setup offers when it finds one of them.
 
   If PawnIO was installed with the "expose to non-administrators" option, Sensors & coverage shows a warning.
 - Reports and exports leave out personal details by default: user and computer names, profile paths, e-mail
@@ -148,23 +148,24 @@ accounts, pipe checks, the staged administrator flow and import checks.
 
 - Windows 11 x64 on an Intel or AMD processor. Perfy does not run on ARM processors: Windows on ARM PCs (for example
   Snapdragon PCs) and Apple Silicon Macs, including Windows in a virtual machine on them.
-- Microsoft Visual C++ 2015-2022 x64 runtime 14.51.36247.0 or newer. The installer checks it.
+- Nothing else to install first: the package carries the Visual C++ runtime it needs.
 - An SSD for the data folder (`C:\ProgramData\Perfy\data`).
 - For the AMD-specific sensors: an AMD Ryzen CPU, an AMD Radeon GPU and the optional components above.
 
 ## Install
 
-You build the installer package from source on the PC where it will be installed
-([docs/dev/README.md](docs/dev/README.md#44-package-and-install)). To install Perfy, add the optional sensor
-components (Ryzen Master SDK, PawnIO) or uninstall, you paste a short command into a PowerShell window started with
-Run as administrator (`pwsh -NoProfile`). The install command makes your account Perfy's reader and prints where it
-wrote its result. [docs/install.md](docs/install.md) has the steps.
+You build the installer package from source ([docs/dev/README.md](docs/dev/README.md#44-package-and-install)); the
+AMD SDK headers are optional for the build, and the package does not depend on the PC it was built on. Check the
+package's SHA-256, then double-click it in File Explorer from your own session. The page "Install Perfy" lists the
+optional components as check boxes: Frame timing, and the hardware sensors service when AMD's Ryzen Master
+Monitoring SDK (on an AMD CPU) or PawnIO is found (it runs as SYSTEM and only reads sensors). On an AMD CPU without
+the SDK, the page says what the SDK adds and links to AMD's download page; other CPUs see nothing about it. Your
+account becomes Perfy's reader, and the page names it. Click Install and approve the Windows prompt. A double-click
+on a newer package upgrades Perfy and keeps its components, reader, settings and data.
 
-Double-clicking the package opens a setup dialog. The dialog checks whether the AMD Ryzen Master Monitoring SDK is in
-`C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin`, the only folder Perfy accepts, and links to AMD's download page
-when it is missing. For a first install, its Install button stays disabled, because the first install uses the
-pasted command; use the dialog to check the SDK, then click Cancel. When Perfy is already installed, the dialog
-upgrades it. Check the package's SHA-256 before upgrading ([docs/install.md](docs/install.md#5-upgrade)).
+Settings > Apps > Perfy > Modify changes the components, repairs Perfy or removes it.
+[docs/install.md](docs/install.md) has the steps, and the staged commands for scripted installs (a short command
+pasted into a PowerShell window started with Run as administrator).
 
 ## First run
 
@@ -212,22 +213,34 @@ before a change and twice after it, then compare the two groups of runs on the C
 
 ## Data and retention
 
+You choose how much history Perfy keeps in Settings, History and recording. The default, 1 year + summaries forever, keeps:
+
 | Data | Kept |
 |---|---|
 | Raw samples (1 s for most metrics) | 30 days |
 | 1-minute rollups | 365 days |
-| 1-hour rollups, events, workload sessions, labels, inventory snapshots | indefinitely |
+| 1-hour rollups, events, workload sessions, labels | indefinitely |
+| Inventory snapshots | always, with every choice |
 
-Perfy writes the data to `C:\ProgramData\Perfy\data` every 5 seconds. A typical day takes up to about 100 MB, and a
-year about 5 GB. Window preferences are in `%APPDATA%\Perfy\ui.toml`. The service settings are in
-`C:\ProgramData\Perfy\config.toml`, which only administrators can change.
+The shorter choices (1 day, 1 week and 1 month keep everything for that time; 1 year keeps the per-second data 1
+month and the summaries 1 year) delete older data at a nightly maintenance, after a confirmation and a 12-hour delay
+during which the change can be undone. Everything forever keeps the raw samples and
+the 1-minute rollups indefinitely too, so its disk use grows without bound. The size of the history depends on the
+PC (its sensors, drives and processes) and on how many hours a day it runs, so Settings shows, next to each choice,
+the size it reaches on your PC, estimated from the days Perfy has measured there.
+
+Perfy writes the data to `C:\ProgramData\Perfy\data` every 5 seconds. Window preferences are in
+`%APPDATA%\Perfy\ui.toml`. The service settings are in `C:\ProgramData\Perfy\config.toml`, which only
+administrators can change.
 
 ## Uninstall
 
-There are two uninstall commands. One keeps your data in `C:\ProgramData\Perfy`, so that a later install continues
-with it; the other deletes the data as well. Both remove the services and everything else Perfy installed. Your own
-preferences and logs (`%APPDATA%\Perfy`, `%LOCALAPPDATA%\Perfy\logs`) stay in place. See
-[docs/install.md](docs/install.md#6-uninstall) for details.
+Uninstall in Settings > Apps removes the services and everything else Perfy installed, and keeps your data in
+`C:\ProgramData\Perfy`, so that a later install continues with it. To delete the data too, use Modify, Remove Perfy
+with **Also delete Perfy's recorded data and settings** checked (or delete that folder as an administrator
+afterwards). Your own preferences and logs (`%APPDATA%\Perfy`, `%LOCALAPPDATA%\Perfy\logs`) stay in place. The
+staged uninstall commands do the same for scripted runs. See
+[docs/install.md](docs/install.md#6-change-repair-or-remove-settings--apps) for details.
 
 ## Development
 

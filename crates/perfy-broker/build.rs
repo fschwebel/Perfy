@@ -3,8 +3,8 @@
 //! user-installed public Ryzen Master Monitoring SDK.
 //!
 //! The SDK folder comes only from `PERFY_RMSDK_DIR`, a development build input that is never read at run
-//! time; `AMDRMSDKPATH` (MSI Center's full SDK, another header flavour) is never read. A missing folder or
-//! header with the feature on is a build error. No SDK library is linked: the helper loads the verified
+//! time; `AMDRMSDKPATH` (a board vendor utility's copy of the full SDK, another header flavour) is never read.
+//! A missing folder or header with the feature on is a build error. No SDK library is linked: the helper loads the verified
 //! DLLs itself (perfy_win::vendor) and hands the shim the address of `GetPlatform`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -12,10 +12,10 @@
 fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        // The custom-action DLL links the C runtime statically (architecture.md §7.4, threat model TM-54):
-        // it runs as SYSTEM in the installer's custom-action server and must not resolve VCRUNTIME140.dll
-        // or the UCRT through any search path. The libraries rustc names for the dynamic CRT are replaced
-        // by their static forms for this artifact only.
+        // The custom-action DLL links the whole C runtime statically, the UCRT included (architecture.md §7.4,
+        // threat model TM-54): it runs as SYSTEM in the installer's custom-action server and must not resolve
+        // VCRUNTIME140.dll or the UCRT through any search path. `+crt-static` (DEC-186) already names the static
+        // libraries; these arguments keep the DLL fully static should that flag ever change.
         for arg in [
             "/NODEFAULTLIB:msvcrt.lib",
             "/NODEFAULTLIB:vcruntime.lib",
@@ -25,6 +25,11 @@ fn main() {
             "/DEFAULTLIB:libucrt.lib",
         ] {
             println!("cargo:rustc-link-arg-cdylib={arg}");
+        }
+        // DEC-186, the hybrid CRT: the VC runtime is linked in (`+crt-static`, .cargo/config.toml) and the Universal
+        // CRT comes from Windows (ucrtbase.dll through its API sets), which ships and services it on every Windows 11.
+        for arg in ["/NODEFAULTLIB:libucrt.lib", "/DEFAULTLIB:ucrt.lib"] {
+            println!("cargo:rustc-link-arg-bins={arg}");
         }
         let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
         let manifest = std::path::Path::new(&dir).join("app.manifest");
@@ -83,7 +88,8 @@ mod rmsdk {
         let mut b = cc::Build::new();
         b.cpp(true)
             .std("c++17")
-            .static_crt(false)
+            // DEC-186: /MT, as the Rust code (`+crt-static`); the executables take the UCRT from Windows.
+            .static_crt(true)
             .include("shim")
             // SDK headers as external headers: their warnings are not ours to fix.
             .flag(&external)

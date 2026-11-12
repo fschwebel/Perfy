@@ -274,3 +274,162 @@ fn the_followed_drive_changes_only_when_the_means_cross() {
         .expect("a drive");
     assert_ne!(followed, busiest_now, "the two rules differ on this trace");
 }
+
+/// Alpha 100 % active at 2 MB/s (an NVMe drive with one request outstanding reads so), Bravo 30 % active at
+/// 300 MB/s; each with every series of the PDH disk provider, over 100 s.
+fn ssd_pair() -> TraceSource {
+    let end = trace().frames.last().expect("frames").tick;
+    let start = Timestamp::from_micros((end.micros() / 1_000_000 - 100) * 1_000_000);
+    let mut b = ScenarioBuilder::new("tile_ssd", "two drives", start, 100).expect("scenario");
+    let group = perfy_model::frame::GroupId(7);
+    b.group(group, 1_000_000).expect("group");
+    let alpha = EntityKey::disk("Drive Alpha", "0000000000000001").expect("disk key");
+    let bravo = EntityKey::disk("Drive Bravo", "0000000000000002").expect("disk key");
+    // (active time, read and write rates, reads and writes per second, read and write latencies)
+    for (entity, values) in [
+        (alpha, [1.0, 1.5e6, 0.5e6, 100.0, 50.0, 0.0001, 0.0017]),
+        (bravo, [0.3, 2.0e8, 1.0e8, 1000.0, 500.0, 0.0002, 0.001]),
+    ] {
+        let metrics = [
+            "disk.busy",
+            "disk.read.bytes",
+            "disk.write.bytes",
+            "disk.read.ops",
+            "disk.write.ops",
+            "disk.read.latency",
+            "disk.write.latency",
+        ];
+        for (metric, value) in metrics.into_iter().zip(values) {
+            b.series(
+                group,
+                perfy_model::metrics::desc(metric, entity.clone(), "pdh").expect("catalogued"),
+                Signal::constant(value),
+            )
+            .expect("series");
+        }
+    }
+    TraceSource::new(b.build().expect("trace"))
+}
+
+/// An inventory that lists the drives of [`ssd_pair`] with these classes (`disk.N.class`).
+fn drive_classes(alpha: &str, bravo: &str) -> perfy_wire::ui::InventorySnapshot {
+    let item = |k: &str, v: &str| perfy_wire::ui::InventoryItem {
+        key: perfy_wire::ui::InventoryKey::new(k).expect("key"),
+        value: v.to_owned(),
+    };
+    perfy_wire::ui::InventorySnapshot {
+        taken_at: trace().frames.last().expect("frames").tick,
+        items: vec![
+            item("disk.0.model", "Drive Alpha"),
+            item("disk.0.class", alpha),
+            item("disk.1.model", "Drive Bravo"),
+            item("disk.1.class", bravo),
+        ],
+    }
+}
+
+fn storage_page(source: TraceSource, look: Look) -> Harness<'static, App> {
+    let mut h = source_harness(source, look);
+    h.set_size(egui::vec2(1600.0, 1400.0));
+    h.run();
+    h
+}
+
+/// DEC-182 (NVME-TILE): with NVMe drives the Storage tile shows the read plus write rate of the drive with the
+/// highest throughput (Bravo, 300 MB/s), not the active time of the drive active the longest (Alpha, 100 %), names
+/// the value with its drive, gives its latency per transfer on the next line and charts the rate, in both themes.
+#[test]
+fn an_nvme_drive_shows_its_rate_and_latency_on_the_storage_tile() {
+    for look in [DARK, LIGHT] {
+        let h = storage_page(
+            ssd_pair().with_inventory(drive_classes("nvme", "nvme")),
+            look,
+        );
+        let p = profile(look);
+        assert_eq!(
+            value_of(&h, "Summary: Storage"),
+            p.quantity(Unit::BytePerSecond, "disk.read.bytes", 3.0e8)
+        );
+        let drive = value_of(&h, "Summary: Storage: Drive");
+        assert!(
+            drive.starts_with("Read and write \u{b7} Drive Bravo"),
+            "{drive}"
+        );
+        // 1 000 reads at 0.2 ms and 500 writes at 1 ms per second: 0.47 ms per transfer.
+        assert_eq!(
+            value_of(&h, "Summary: Storage: Latency"),
+            format!(
+                "Latency {}",
+                p.quantity(Unit::Second, "disk.read.latency", 0.0007 / 1.5)
+            )
+        );
+        let trend = h
+            .get_by_label(&tile::trend_name("Storage"))
+            .accesskit_node()
+            .value()
+            .unwrap_or_default();
+        assert!(
+            trend.contains(&format!(
+                "max {}",
+                p.quantity(Unit::BytePerSecond, "disk.read.bytes", 3.0e8)
+            )),
+            "the chart is the rate: {trend}"
+        );
+    }
+}
+
+/// DEC-182: a hard disk, and a drive whose class is not known (no inventory, an unknown code), keep the active
+/// time of the drive active the longest on the Storage tile, without a latency line, in both themes.
+#[test]
+fn a_hard_disk_keeps_its_active_time_on_the_storage_tile() {
+    for look in [DARK, LIGHT] {
+        let p = profile(look);
+        for inventory in [
+            Some(drive_classes("hdd", "hdd")),
+            Some(drive_classes("unknown", "unknown")),
+            None,
+        ] {
+            let source = match &inventory {
+                Some(i) => ssd_pair().with_inventory(i.clone()),
+                None => ssd_pair(),
+            };
+            let h = storage_page(source, look);
+            let case = inventory.is_some();
+            assert_eq!(
+                value_of(&h, "Summary: Storage"),
+                p.quantity(Unit::Ratio, "disk.busy", 1.0),
+                "inventory {case}"
+            );
+            let drive = value_of(&h, "Summary: Storage: Drive");
+            assert!(
+                drive.starts_with("Active time \u{b7} Drive Alpha"),
+                "{drive}"
+            );
+            assert!(!has_value(&h, "Summary: Storage: Latency"), "{drive}");
+        }
+    }
+}
+
+/// DEC-182: on the disk card, an SSD's active time is named "Requests outstanding"; a hard disk's stays "Active
+/// time", in both themes.
+#[test]
+fn an_ssd_names_its_active_time_requests_outstanding_on_the_disk_card() {
+    use perfy::ui::pages::now::REQUESTS_OUTSTANDING;
+    for look in [DARK, LIGHT] {
+        let h = storage_page(
+            ssd_pair().with_inventory(drive_classes("hdd", "nvme")),
+            look,
+        );
+        assert!(has_value(
+            &h,
+            &format!("Drive Bravo (NVMe): {REQUESTS_OUTSTANDING}")
+        ));
+        assert!(!has_value(&h, "Drive Bravo (NVMe): Active time"));
+        assert!(h.query_by_label(REQUESTS_OUTSTANDING).is_some());
+        assert!(has_value(&h, "Drive Alpha (HDD): Active time"));
+        assert!(!has_value(
+            &h,
+            &format!("Drive Alpha (HDD): {REQUESTS_OUTSTANDING}")
+        ));
+    }
+}

@@ -86,6 +86,7 @@ fn fast() -> Limits {
         backoff_min: Duration::from_millis(100),
         backoff_max: Duration::from_millis(400),
         crash_loop: 3,
+        crash_loop_retry: Duration::from_millis(400),
         poll: Duration::from_millis(20),
         stop_wait: Duration::from_secs(2),
     }
@@ -498,6 +499,35 @@ fn an_exiting_child_is_restarted_with_a_backoff_until_the_crash_loop() {
         r.target.is_some_and(|x| x.pid == 5)
     });
     assert!(ok, "{r:?}");
+}
+
+/// #150: in a crash loop the next start of the same target waits `crash_loop_retry`, not the longest backoff.
+#[test]
+fn a_crash_loop_waits_its_own_retry_before_the_next_start() {
+    let limits = Limits {
+        crash_loop_retry: Duration::from_secs(60),
+        ..fast()
+    };
+    let t = FrameTiming::start(FakeLauncher::boxed("exit"), any(), limits).expect("start");
+    t.set_target(Some(GAME));
+    let (ok, r) = wait_for(&t, Duration::from_secs(20), |r| {
+        matches!(r.problem, Some((ReasonCode::CrashLoop, _)))
+    });
+    assert!(ok, "{r:?}");
+    let starts = r.totals.starts;
+    let (_, later) = wait_for(&t, fast().backoff_max * 4, |_| false);
+    assert_eq!(
+        later.totals.starts, starts,
+        "no start within the longest backoff"
+    );
+    // Review L2: a new target starts at once, whatever is left of the hold.
+    t.set_target(Some(Target {
+        pid: 5,
+        create_time: 5,
+        session: 1,
+    }));
+    let (ok, r) = wait_for(&t, Duration::from_secs(10), |r| r.totals.starts > starts);
+    assert!(ok, "a start for the new target: {r:?}");
 }
 
 #[test]

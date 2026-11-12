@@ -81,7 +81,9 @@ pub enum Standing {
 pub fn reason_standing(reason: ReasonCode) -> Standing {
     use ReasonCode::*;
     match reason {
-        UnexpectedSideEffect | DisabledByConfig => Standing::Off,
+        UnexpectedSideEffect | StopNotRecorded | DisabledByConfig | RecordingStopped => {
+            Standing::Off
+        }
         NotPresent | NotSupported | NeedsUserSession | NoUserLoggedOn | NoAgentInSession
         | VendorRuntimeMissing | BuiltWithoutFeature => Standing::NotHere,
         Contended | Transient | Hung | Panicked | PartRestarting => Standing::Passing,
@@ -110,10 +112,21 @@ pub fn standing(status: &SourceStatus) -> Standing {
 }
 
 /// Whether `status` is Perfy's safety stop of a broker source (`UnexpectedSideEffect`): off until an
-/// administrator removes the mark the broker wrote (`PawnioDisabled`, `RmsdkDisabled`). The broker publishes this
+/// administrator removes the mark the broker wrote (`PawnioDisabled`, `RmsdkDisabled`); or the same stop whose mark
+/// the broker could not write yet (`StopNotRecorded`, DEC-173, [`stop_not_recorded`]). The broker publishes this
 /// reason only with its `Disabled` state, which the collector forwards as Unavailable (ui.md §4).
 pub fn safety_stop(status: &SourceStatus) -> bool {
-    standing(status) == Standing::Off && status.reason() == Some(ReasonCode::UnexpectedSideEffect)
+    standing(status) == Standing::Off
+        && matches!(
+            status.reason(),
+            Some(ReasonCode::UnexpectedSideEffect | ReasonCode::StopNotRecorded)
+        )
+}
+
+/// Whether `status` is a safety stop the broker holds in memory because it could not write its mark (OFF-EDGE,
+/// #120, DEC-173): there is no mark to delete, so the window shows no command.
+pub fn stop_not_recorded(status: &SourceStatus) -> bool {
+    safety_stop(status) && status.reason() == Some(ReasonCode::StopNotRecorded)
 }
 
 /// The tone of a standing on the pages that only report it: an off source and an expected absence weak, a passing

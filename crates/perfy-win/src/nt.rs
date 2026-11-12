@@ -68,8 +68,8 @@ pub const SYSTEM_MEMORY_LIST_INFORMATION_CLASS: i32 = 80;
 pub const SYSTEM_PROCESS_ID_INFORMATION_CLASS: i32 = 88;
 
 /// Windows 11 builds whose class 5, 80 and 88 layouts were checked: 21H2 (22000), 22H2 and 23H2
-/// (22621, 22631), 24H2 (26100), 25H2 (26200, this machine, M0b) and 26300 (this machine after its
-/// 2026-10 update; the snapshot, memory-list and process-id tests of this module and their consumers
+/// (22621, 22631), 24H2 (26100), 25H2 (26200, M0b) and 26300 (checked after its
+/// 2026-10 release; the snapshot, memory-list and process-id tests of this module and their consumers
 /// pass on it, so the checked offsets are unchanged there).
 pub const LAYOUT_BUILDS: &[u32] = &[22000, 22621, 22631, 26100, 26200, 26300];
 

@@ -12,6 +12,9 @@
 //!    gets `BadRequest`; both close the connection. No message for [`super::AgentLimits::silence_timeout`]
 //!    closes it too.
 //! 5. Stop: the session sends `Shutdown{Stop}` (the agent reconnects later) within [`super::STOP_WRITE`] and ends.
+//! 6. Recording stopped from Settings (#88, DEC-184, [`AgentHub::recording_stopped`]): a `Hello` is answered with
+//!    `Shutdown{RecordingStopped}` in place of the `HelloAck` (before the agent is registered), and a connected
+//!    agent is sent `Shutdown{RecordingStopped}` within its next poll; the agent then exits.
 
 use super::session::Out;
 use super::{Context, STOP_WRITE};
@@ -114,6 +117,21 @@ pub fn serve(
         let _ = out.error(Some(req_id), code, &detail);
         return;
     }
+    // #88 (DEC-184): while recording is stopped the agent is told so in place of the `HelloAck`; it exits before
+    // starting its sources (no vendor library is loaded), and the next start connects again.
+    if hub.recording_stopped() {
+        ctx.log.info(
+            "agent",
+            &format!(
+                "the agent of session {session} (PID {pid}) was sent away: recording is stopped in Settings"
+            ),
+        );
+        let _ = send(
+            out,
+            &CollectorMessage::Shutdown(ShutdownReason::RecordingStopped),
+        );
+        return;
+    }
     let image = perfy_win::nt::process_image_name(u64::from(pid))
         .unwrap_or_else(|e| format!("unknown ({e})"));
     let identity = Identity {
@@ -179,6 +197,13 @@ fn run(
         if out.c.stopping() {
             let _ = send(out, &CollectorMessage::Shutdown(ShutdownReason::Stop));
             return "the collector stops".to_owned();
+        }
+        if hub.recording_stopped() {
+            let _ = send(
+                out,
+                &CollectorMessage::Shutdown(ShutdownReason::RecordingStopped),
+            );
+            return "recording was stopped in Settings".to_owned();
         }
         let current = hub.configure();
         if current != *sent {

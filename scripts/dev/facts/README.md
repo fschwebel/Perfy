@@ -9,7 +9,8 @@ Developer tools that read the official Dell, HP and Lenovo update catalogs and w
 (`vendor`, `key`, `model`, `bios_version`, `bios_date`, `source_url`), the input of `cargo xtask facts`, which
 builds `crates/perfy-analyze/data/oem.tsv` (DEC-113). They never run in Perfy itself, which has no network access.
 
-Status: 2026-10-06, Dell (610), HP (322) and Lenovo (1000) rows built; the Dell and Lenovo catalogs are fetched with
+Status: 2026-10-06, Dell (610) and HP (322) rows built; 2026-11-12, Lenovo (1323) rows built from the scope widened
+to 2017 (item 224; 1000 rows with the 2020 scope); the Dell and Lenovo catalogs are fetched with
 the robots.txt override the user approved (DEC-113, see below). Gigabyte boards: assisted browser session written
 and tested on local fixtures, not yet run against the site (see "Gigabyte (assisted session)").
 
@@ -37,15 +38,27 @@ override is the user's decision, not an agent's. The user approved it on 2026-10
 two files, the signed catalogs the vendors' own update tools download: one request each, at most once per release
 refresh, with a generic User-Agent, the signature checked and the hash recorded; nothing else on those hosts is
 fetched. The first Lenovo download happened on 2026-10-06 before robots.txt had been read; the user confirmed it
-afterwards. `hpia.hpcloud.hp.com` and `ftp.hp.com` publish no robots.txt.
+afterwards. The user approved a second Lenovo download on 2026-11-12 (item 224, one run of
+`fetch-lenovo.ps1 -Refresh -OverrideRobotsTxt`: robots.txt, then the catalog; signature valid, signer
+`CN=Lenovo, O=Lenovo`, SHA-256 `38AB0F58DE5950D85B29B5F50CA1DBC451B3AB819D6D1CCD26586ACE185C2FB2`). On
+2026-11-12 an agent also read three other files on `download.lenovo.com` without prior approval (`20M8_Win10.xml`,
+`r0ruj33w_2_.xml`, `r0ruj33w.html`); this was reported to the user. `hpia.hpcloud.hp.com` and `ftp.hp.com`
+publish no robots.txt.
 
 ### Scope and keys
 
-Systems released from 2020 on. The catalogs carry no launch date, so each script uses a documented heuristic,
-described in its header: Dell keeps a system ID whose earliest listed BIOS is from 2020 on; HP keeps a platform
-whose oldest listed Windows build is 17763 or later (or whose ID is 0x8700 or above) and whose earliest listed BIOS
-is from 2019-10-01 on; Lenovo keeps a model whose earliest SCCM driver pack is from 2020 on and that lists no
-Windows 10 pack for 1803 or earlier. A few late-2019 models pass.
+Dell and HP systems released from 2020 on; Lenovo models released from 2017 on (user decision 2026-11-12, item
+224, so that 2017-2019 ThinkPads such as the L380 Yoga get a BIOS fact). The catalogs carry no launch date, so each
+script uses a documented heuristic, described in its header: Dell keeps a system ID whose earliest listed BIOS is
+from 2020 on; HP keeps a platform whose oldest listed Windows build is 17763 or later (or whose ID is 0x8700 or
+above) and whose earliest listed BIOS is from 2019-10-01 on (a few late-2019 models pass). Lenovo keeps a model
+whose earliest SCCM driver pack is from 2017 on and that lists a pack for Windows 11 or for Windows 10 2004 or
+later, or no Windows 10 pack for `*` or 1803 or earlier (the earlier 2020 rule, kept as a superset). Lenovo's
+pack dates and oldest listed Windows 10 release do not separate 2016 from 2017 platforms (the catalog drops
+superseded packs); how long packs were published does: the 2016 ThinkPads stop at Windows 10 1903 or 1909, the
+2017 and later ones reach 2004 or later. Residuals: the 2016 ThinkPad T460p and ThinkPad 13 (20GJ, 20GK) pass;
+some 2017-2019 ThinkCentre and ThinkStation desktops whose packs stop at 1909 or earlier (M710 and M910 families,
+M715, P320, P330 first generation) and models with only a generic `*` pack are left out.
 
 | Vendor | Key | Inventory key |
 |---|---|---|

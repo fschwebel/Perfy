@@ -1,0 +1,52 @@
+Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
+7 items, 0 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+
+D12 Integrated graphics memory: not applicable (Info, cost free, confidence High)
+  No integrated graphics are active: no memory is set aside for them. Confidence high: the kind of each GPU is read from the graphics driver.
+  Evidence:
+    - inventory gpu.0.kind: discrete
+
+D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
+  The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the core types are read from Windows.
+  Evidence:
+    - inventory cpu.pkg0.ccd0.kind: cores
+
+D5 Core placement for games: not applicable (Info, confidence High)
+  Nothing to check: this configuration concerns only some AMD Ryzen 9 processors, and this processor is not one of them. Confidence high: the processor's model is read from the firmware.
+  Evidence:
+    - inventory cpu.name: Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz
+
+D14 Power limits: not applicable (Info, confidence High)
+  The Xeon Platinum 8259CL is a server processor: its power limits are set by the server's firmware, and Intel's desktop default profiles do not apply to it, so this check does not apply. Confidence high: the processor's model is read from the firmware.
+  Evidence:
+    - inventory cpu.vendor: GenuineIntel
+    - fact CPU facts table: Xeon Platinum 8259CL (Cascade Lake, 2nd generation Xeon Scalable): 24 cores, 48 threads, 35.75 MiB L3, TDP 210 W, integrated graphics none (AWS instance specifications and PassMark and OpenBenchmarking listings, as of 2026-11-09; a custom part that Intel's product pages do not list; the TDP is from listings that cite no source, one of which says 165 W)
+
+D1 BIOS update: insufficient evidence (Info, cost free)
+  The BIOS and microcode cannot be compared with known releases.
+  Evidence:
+    - inventory bios.version: 1.0
+    - inventory bios.date: 2017-10-16
+    - inventory board.product: g4dn.xlarge
+    - inventory cpu.microcode: 0x05003901
+    - derived BIOS age: 3275 days on 2026-10-04
+    - inventory board.manufacturer: Amazon EC2
+  Missing:
+    - fact newest BIOS for this board (no fact for this board in the facts file)
+  Notes:
+    - No microcode fact covers this CPU: Intel's 2024 fix concerns 13th and 14th generation desktop processors.
+
+D2 Memory profile (XMP): insufficient evidence (Info, cost free)
+  No memory module is in the inventory.
+  Missing:
+    - inventory memory.<i>.part_number
+    - inventory memory.<i>.configured_speed
+
+D3 Resizable BAR: insufficient evidence (Info, cost free, confidence High)
+  The Resizable BAR state of the discrete GPU is not known.
+  Evidence:
+    - inventory gpu.0.device: 10DE:1EB8
+    - inventory gpu.0.kind: discrete
+    - inventory gpu.0.vram: 15 GiB
+  Missing:
+    - inventory gpu.0.resizable_bar (known on or off) or gpu.0.bar_max

@@ -952,6 +952,172 @@ fn the_fast_lane_past_its_restarts_is_restarted_after_the_quiet_window() {
     );
 }
 
+// --- #88: faults around a hold ("stop recording"; the hold itself: `runtime_hold_tests.rs`) -------------------
+
+/// A call that hangs across a Hold is abandoned by the watchdog as usual; the fast lane's restart and the hung
+/// provider's revival happen while held but call nothing (no restart storm), and both sample again from the
+/// first tick after the Release.
+#[test]
+fn a_provider_hung_at_the_hold_is_abandoned_and_comes_back_after_the_release() {
+    let (f, control) = FaultProvider::new("f", Cadence::FAST_1S, 2, Fault::Hang);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, RuntimeConfig::default(), false);
+    h.advance(1, 600_000);
+    assert!(control.wait_hanging(WAIT), "the call hangs");
+    let events = h.handle.events();
+    assert!(events.send_and_wait(RuntimeEvent::Hold, WAIT));
+    let first = h.frame();
+    h.ticker.advance_micros(2_100_000);
+    h.wait_for_log("fast lane abandoned", 1);
+    control.set(Fault::None);
+    h.wait_for_log("its hung call returned; restart in 1000 ms", 1);
+    // A minute held (from 4 s): both restarts fall due, nothing is called.
+    h.advance(1, 900_000);
+    for _ in 0..60 {
+        h.advance(1, S);
+    }
+    h.wait_for_log("fast lane restarted without the hung provider", 1);
+    assert!(h.ticker.wait_for_idle(2, WAIT), "both lanes wait");
+    let held = (
+        control.calls(),
+        h.frames.try_recv().is_ok(),
+        h.handle.stats().fast_lane_restarts,
+    );
+    assert!(events.send_and_wait(RuntimeEvent::Release, WAIT));
+    h.advance(2, S);
+    let back = group_one(&h);
+    let stopped = h.stop();
+    assert_eq!(
+        (
+            ids(&first),
+            held,
+            a_in_every_frame(std::slice::from_ref(&back)),
+            faulty(std::slice::from_ref(&back)),
+            (
+                stopped.stats.recovered_threads,
+                stopped.stats.stuck_threads()
+            ),
+            stopped.statuses[1].status.clone()
+        ),
+        (
+            vec![1],
+            (1, false, 1),
+            true,
+            vec![Some(Sample {
+                value: Some((T0 / S + 65) as f64),
+                flags: SampleFlags::NONE
+            })],
+            (1, 0),
+            SourceStatus::Ok
+        ),
+        "tick 1 flushed at the Hold without f; nothing called or recorded while held; both back at once"
+    );
+}
+
+/// A provider waiting for its panic restart is not called while held, however long the hold; after the
+/// Release it restarts (`Resume`, `describe()`) and samples on the first tick.
+#[test]
+fn a_panicked_provider_is_not_restarted_while_held_and_samples_after_the_release() {
+    let (f, control) = FaultProvider::new("f", Cadence::FAST_1S, 2, Fault::Panic);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, RuntimeConfig::default(), false);
+    h.advance(1, 600_000);
+    let first = h.frame();
+    let events = h.handle.events();
+    assert!(events.send_and_wait(RuntimeEvent::Hold, WAIT));
+    for _ in 0..6 {
+        h.advance(1, 600 * S);
+    }
+    assert!(h.ticker.wait_for_idle(1, WAIT));
+    let held = (control.calls(), h.frames.try_recv().is_ok());
+    control.set(Fault::None);
+    assert!(events.send_and_wait(RuntimeEvent::Release, WAIT));
+    h.advance(1, S);
+    let back = h.frame();
+    let stopped = h.stop();
+    assert_eq!(
+        (
+            faulty(std::slice::from_ref(&first)),
+            held,
+            faulty(std::slice::from_ref(&back)),
+            a_in_every_frame(&[back]),
+            control.calls(),
+            stopped.statuses[1].status.clone()
+        ),
+        (
+            vec![Some(Sample {
+                value: None,
+                flags: SampleFlags::SOURCE_ERROR
+            })],
+            (1, false),
+            vec![Some(Sample {
+                value: Some((T0 / S + 3_602) as f64),
+                flags: SampleFlags::NONE
+            })],
+            true,
+            2,
+            SourceStatus::Ok
+        )
+    );
+}
+
+/// The `Resume` a Release delivers panics in one provider: it waits for its restart backoff, and the other
+/// provider samples from the first tick after the Release.
+#[test]
+fn a_panic_in_the_resume_of_a_release_is_contained_and_the_others_keep_sampling() {
+    let (f, control) = FaultProvider::new("f", Cadence::FAST_1S, 2, Fault::None);
+    let providers: Vec<Box<dyn Provider>> = vec![Box::new(ticking("a", 1)), Box::new(f)];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, RuntimeConfig::default(), false);
+    h.advance(1, 600_000);
+    let mut frames = vec![h.frame()];
+    let events = h.handle.events();
+    assert!(events.send_and_wait(RuntimeEvent::Hold, WAIT));
+    control.set(Fault::PanicInEvent);
+    h.advance(1, 10 * S);
+    assert!(h.ticker.wait_for_idle(1, WAIT), "the lane saw the Hold");
+    assert!(events.send_and_wait(RuntimeEvent::Release, WAIT));
+    h.advance(1, S);
+    frames.push(h.frame());
+    control.set(Fault::None);
+    h.advance(1, S);
+    frames.push(h.frame());
+    let stopped = h.stop();
+    let ticks: Vec<Timestamp> = frames.iter().map(|f| f.tick).collect();
+    assert_eq!(
+        (
+            ticks,
+            a_in_every_frame(&frames),
+            faulty(&frames),
+            stopped.statuses[1].status.clone()
+        ),
+        (
+            vec![at(S), at(12 * S), at(13 * S)],
+            true,
+            vec![
+                Some(Sample {
+                    value: Some((T0 / S + 1) as f64),
+                    flags: SampleFlags::NONE
+                }),
+                Some(Sample {
+                    value: None,
+                    flags: SampleFlags::SOURCE_ERROR
+                }),
+                Some(Sample {
+                    value: Some((T0 / S + 13) as f64),
+                    flags: SampleFlags::NONE
+                }),
+            ],
+            SourceStatus::Ok
+        )
+    );
+}
+
 // --- LAP-03, LAP-04: the `power` and `battery` sources wrapped in the battery (testing.md section 18.3) --------
 
 /// The first group-1 frame the sink receives (the 1 s group of `a`; the battery's 5 s frames are skipped).
@@ -1211,5 +1377,288 @@ fn a_battery_read_that_blocks_hangs_only_the_battery_source() {
             reason: ReasonCode::Hung,
             detail: "sample() did not return within 10000 ms".into()
         }
+    );
+}
+
+/// A clone of the test's token that lingers `delay` when its lane thread drops it (a lane that takes a while to
+/// end), so that a start which does not join its lanes is caught.
+struct Held {
+    _token: Arc<()>,
+    delay: Duration,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        std::thread::sleep(self.delay);
+    }
+}
+
+/// A provider that holds `token` (a clone) for as long as it exists: `Arc::strong_count(&token) == 1` once no
+/// lane thread and nothing else owns it any more.
+fn holding(source: &'static str, lane: Lane, token: &Arc<()>) -> Box<dyn Provider> {
+    holding_slowly(source, lane, token, Duration::ZERO)
+}
+
+fn holding_slowly(
+    source: &'static str,
+    lane: Lane,
+    token: &Arc<()>,
+    delay: Duration,
+) -> Box<dyn Provider> {
+    let held = Held {
+        _token: Arc::clone(token),
+        delay,
+    };
+    let mut p = ticking(source, 1);
+    p.cadence = Cadence {
+        period_us: if lane == Lane::Fast { S } else { 30 * S },
+        lane,
+    };
+    let mut inner = std::mem::replace(&mut p.step, Box::new(|_, _| Ok(())));
+    p.step = Box::new(move |ctx, out| {
+        let _held = &held;
+        inner(ctx, out)
+    });
+    Box::new(p)
+}
+
+/// Starts `providers` with the thread spawn of `fail_at` failing; returns the error (`None` when the start
+/// succeeded) and the steps that were attempted.
+fn start_failing(
+    providers: Vec<Box<dyn Provider>>,
+    fail_at: StartStep,
+) -> (Option<std::io::Error>, Vec<StartStep>) {
+    let mut registrar = MemRegistrar::default();
+    let registration = register(providers, &mut registrar).expect("register");
+    let (tx, _frames) = mpsc::channel();
+    let sink = ChannelSink {
+        frames: tx,
+        logs: Arc::default(),
+        trace: Vec::new(),
+        registrar,
+        refuse_registration: false,
+    };
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(Arc::clone(&clock)));
+    let mut attempted = Vec::new();
+    let result = start_inner(
+        registration,
+        clock as Arc<dyn Clock>,
+        ticker as Arc<dyn Ticker>,
+        sink,
+        RuntimeConfig::default(),
+        RuntimeOptions::default(),
+        &mut |step| {
+            attempted.push(step);
+            if step == fail_at {
+                Err(std::io::Error::other("no thread"))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    (result.err(), attempted)
+}
+
+/// BC-2917: a start whose later step fails leaves nothing running. A lane thread owns its provider, so
+/// `token` is released only when every lane thread has ended and been joined.
+fn assert_nothing_left_running(token: Arc<()>) {
+    assert_eq!(
+        Arc::strong_count(&token),
+        1,
+        "a lane thread of the failed start is still running"
+    );
+}
+
+#[test]
+fn a_start_whose_slow_lane_fails_stops_the_fast_lane_already_started() {
+    let token = Arc::new(());
+    let providers = vec![
+        holding("a", Lane::Fast, &token),
+        holding("s", Lane::Slow, &token),
+    ];
+    let (error, attempted) = start_failing(providers, StartStep::Lane(1));
+    assert_eq!(attempted, [StartStep::Lane(0), StartStep::Lane(1)]);
+    assert_eq!(
+        error.map(|e| e.to_string()),
+        Some("no thread".to_owned()),
+        "the spawn's error is reported"
+    );
+    assert_nothing_left_running(token);
+}
+
+#[test]
+fn a_start_whose_last_slow_lane_fails_stops_every_lane_already_started() {
+    let token = Arc::new(());
+    let providers = vec![
+        holding("a", Lane::Fast, &token),
+        holding("s1", Lane::Slow, &token),
+        holding("s2", Lane::Slow, &token),
+    ];
+    let (error, attempted) = start_failing(providers, StartStep::Lane(2));
+    assert_eq!(
+        attempted,
+        [StartStep::Lane(0), StartStep::Lane(1), StartStep::Lane(2)]
+    );
+    assert!(error.is_some());
+    assert_nothing_left_running(token);
+}
+
+#[test]
+fn a_start_whose_supervisor_thread_fails_stops_and_joins_every_lane() {
+    let token = Arc::new(());
+    let delay = Duration::from_millis(150);
+    let providers = vec![
+        holding_slowly("a", Lane::Fast, &token, delay),
+        holding_slowly("s", Lane::Slow, &token, delay),
+    ];
+    let (error, attempted) = start_failing(providers, StartStep::Supervisor);
+    assert_eq!(
+        attempted,
+        [
+            StartStep::Lane(0),
+            StartStep::Lane(1),
+            StartStep::Supervisor
+        ]
+    );
+    assert!(error.is_some());
+    assert_nothing_left_running(token);
+}
+
+#[test]
+fn a_dropped_handle_stops_and_joins_the_lanes_and_the_supervisor() {
+    let token = Arc::new(());
+    let providers = vec![
+        holding("a", Lane::Fast, &token),
+        holding("s", Lane::Slow, &token),
+    ];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, RuntimeConfig::default(), false);
+    assert_eq!(Arc::strong_count(&token), 3, "both lanes own a provider");
+    drop(h);
+    assert_nothing_left_running(token);
+}
+
+/// A sink whose delivery never returns until `gate`'s sender is dropped (a store whose bounded channel is full
+/// because the disk stalled).
+struct StuckSink {
+    gate: Receiver<()>,
+    entered: Sender<()>,
+}
+
+impl FrameSink for StuckSink {
+    fn frame(&mut self, _frame: GroupFrame) -> Result<(), SinkError> {
+        let _ = self.entered.send(());
+        let _ = self.gate.recv();
+        Ok(())
+    }
+}
+
+/// A handle dropped while its thread panics does not wait for the supervisor: the supervisor ends in the sink's
+/// delivery, which a stalled store blocks for good, and a process that cannot unwind never exits for the service
+/// manager to restart it. The drop runs on its own thread so that a hang fails the test instead of ending it.
+#[test]
+fn a_handle_dropped_during_a_panic_does_not_wait_for_a_stuck_sink() {
+    let token = Arc::new(());
+    let mut registrar = MemRegistrar::default();
+    let registration =
+        register(vec![holding("a", Lane::Fast, &token)], &mut registrar).expect("register");
+    let (gate_tx, gate) = mpsc::channel::<()>();
+    let (entered_tx, entered) = mpsc::channel();
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(Arc::clone(&clock)));
+    let handle = start_with(
+        registration,
+        clock as Arc<dyn Clock>,
+        Arc::clone(&ticker) as Arc<dyn Ticker>,
+        StuckSink {
+            gate,
+            entered: entered_tx,
+        },
+        RuntimeConfig::default(),
+        RuntimeOptions::default(),
+    )
+    .expect("start");
+    assert!(ticker.wait_for_idle(1, WAIT));
+    ticker.advance_micros(600_000);
+    ticker.advance_micros(S);
+    entered
+        .recv_timeout(WAIT)
+        .expect("the sink is stuck in a frame");
+    let (done_tx, done) = mpsc::channel();
+    std::thread::spawn(move || {
+        let unwound = catch_unwind(AssertUnwindSafe(move || {
+            let _handle = handle;
+            panic!("a panic with the runtime handle alive");
+        }));
+        let _ = done_tx.send(unwound.is_err());
+    });
+    let returned = done.recv_timeout(Duration::from_secs(5));
+    drop(gate_tx);
+    assert_eq!(returned, Ok(true), "the drop during the panic returned");
+}
+
+/// BC-2917: a failed start whose lane is stuck in a provider call past the stop timeout abandons it and says so in
+/// the sink's log, naming the provider.
+#[test]
+fn a_failed_start_logs_a_lane_abandoned_in_a_call() {
+    let (entered_tx, entered) = mpsc::channel();
+    let (release_tx, release) = mpsc::channel::<()>();
+    let release = Mutex::new(release);
+    let mut stuck = ticking("a", 1);
+    stuck.step = Box::new(move |_, _| {
+        let _ = entered_tx.send(());
+        let _ = lock(&release).recv();
+        Ok(())
+    });
+    let providers: Vec<Box<dyn Provider>> =
+        vec![Box::new(stuck), holding("s", Lane::Slow, &Arc::new(()))];
+    let mut registrar = MemRegistrar::default();
+    let registration = register(providers, &mut registrar).expect("register");
+    let (tx, _frames) = mpsc::channel();
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let sink = ChannelSink {
+        frames: tx,
+        logs: Arc::clone(&logs),
+        trace: Vec::new(),
+        registrar,
+        refuse_registration: false,
+    };
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(Arc::clone(&clock)));
+    let config = RuntimeConfig {
+        stop_timeout: Duration::from_millis(100),
+        ..RuntimeConfig::default()
+    };
+    let lanes_ticker = Arc::clone(&ticker);
+    let result = start_inner(
+        registration,
+        clock as Arc<dyn Clock>,
+        Arc::clone(&ticker) as Arc<dyn Ticker>,
+        sink,
+        config,
+        RuntimeOptions::default(),
+        &mut |step| {
+            if step != StartStep::Lane(1) {
+                return Ok(());
+            }
+            // The fast lane is in its provider's call when the second lane fails to start.
+            assert!(lanes_ticker.wait_for_idle(1, WAIT));
+            lanes_ticker.advance_micros(600_000);
+            entered
+                .recv_timeout(WAIT)
+                .expect("the fast lane is in a call");
+            Err(std::io::Error::other("no thread"))
+        },
+    );
+    drop(release_tx);
+    assert!(result.is_err());
+    assert!(
+        lock(&logs)
+            .iter()
+            .any(|l| l == "start failed: a lane abandoned after 100 ms in a call to a"),
+        "{:?}",
+        lock(&logs)
     );
 }

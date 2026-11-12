@@ -4,13 +4,13 @@
 //! process top-N of the latest tick; and the limiter line. A card whose source delivers nothing says why (broker
 //! not running, no agent in this session, PawnIO not configured, ...) instead of staying empty.
 //!
-//! Layout (UIR-11, ui-review-2026-10-06.md §4.1): rows of sections in a fixed priority order, each row as wide as
-//! the page and as tall as its tallest section: CPU and GPU, Memory and Frames, Storage and Network (three per row
-//! from 1 500 points: CPU, GPU, Memory, then Frames, Storage, Network), then Board, fans and cooler across the
-//! width with two inner columns, then the processes across the width. A row takes fewer sections, and the board card
-//! one column, while a card is wider than its column (BC-305: tables do not wrap, so a squeezed card ran into its
-//! neighbour). In a column too narrow for them, the GPU and storage tables drop their 15-minute columns and the CPU
-//! card takes its compact form (`widgets::WideForm`).
+//! Layout (UIR-11, DEC-177 (3), DEC-178, DEC-179): the cards CPU, GPU, Memory, Frame timing, Disks and Network in a
+//! fixed priority order, card `i` in column `i % n` of `n` stacked columns (`widgets::card_columns`), then Board,
+//! fans and cooler across the width with two inner columns while they fit, then the processes across the width. The
+//! number of columns is the page width's alone ([`per_row`], NOW-COLUMNS): one below 1 260 points, two from there
+//! at any width, so that every card keeps its full form at the widths measured. In a column too narrow for them, the
+//! GPU and storage tables drop their 15-minute range and the CPU card takes its compact form (`widgets::WideForm`);
+//! a card still wider is clipped at its column's edge (BC-305), never given fewer columns (BC-2912).
 //!
 //! Modules (ui-review-2026-10-06.md §6): this one lays out the page; `summary` holds the lines at the top (time of
 //! the last sample, limiter, session), `cpu_card` the CPU card, and `cards` the other cards with their rows,
@@ -24,21 +24,23 @@ mod strip;
 mod summary;
 
 pub use cards::{
-    AGENT_SOURCES, BOARD_CHECKED, BOARD_UNCHECKED, BUS_BUSY, EXPECTED, Expected, GONE_NEVER_HOVER,
-    GONE_STOPPED_HOVER, Gone, LIMITS, NEEDS_AGENT, NO_ACTIVITY_DATA, RING_HEADINGS, RING_HOVERS,
-    TOP_ROWS, UNIDENTIFIED_INPUTS, absence_reason, amount_label, count_growth, cpu_percent,
-    gone_name, gone_text, health_tone, is_idle, lifetime_count, logical_processors, machine_share,
-    other_count, processes_unsupported, ranked, reason_phrase, ring_hover, ring_names, ring_span,
-    ring_span_heading, ring_span_start, ring_span_words, ring_text,
+    AGENT_SOURCES, BOARD_CHECKED, BOARD_UNCHECKED, BUS_BUSY, EXPECTED, Expected, GONE_HOVER, Gone,
+    KRAKEN_NO_REPORT, LIMITS, NEEDS_AGENT, NOT_CONNECTED, REQUESTS_OUTSTANDING, RING_HEADINGS,
+    RING_HOVERS, TOP_ROWS, UNIDENTIFIED_INPUTS, absence_reason, amount_label, count_growth,
+    cpu_percent, gone_detail, gone_list, gone_summary_name, health_tone, is_idle, lifetime_count,
+    logical_processors, machine_share, other_count, processes_unsupported, ranked, reason_phrase,
+    ring_hover, ring_names, ring_span, ring_span_heading, ring_span_start, ring_span_words,
+    ring_text,
 };
 pub use cpu_card::{CCD_MAX, CCD_TEMP_TOOLTIP, PACKAGE_POWER, TCTL_NOTE, clock_text, tctl_text};
 pub use power_tile::{
-    NO_ESTIMATE as POWER_NO_ESTIMATE, NOT_SET as POWER_NOT_SET, NOT_SET_HINT as POWER_NOT_SET_HINT,
+    NO_ESTIMATE as POWER_NO_ESTIMATE, NOT_SET_HINT as POWER_NOT_SET_HINT,
     OPEN_HISTORY as POWER_OPEN_HISTORY, OPEN_SETTINGS as POWER_OPEN_SETTINGS, TITLE as POWER_TITLE,
     tile as power_summary,
 };
 pub use strip::{
-    TWO_ROWS_BELOW, dedicated_vram, followed_drive, ghz, gpu_item, pci_id, primary_gpu, tiles,
+    StorageValue, TWO_ROWS_BELOW, dedicated_vram, drive_rate, followed_drive, ghz, gpu_item,
+    pci_id, primary_gpu, tiles, transfer_latency,
 };
 
 use crate::ui::app::App;
@@ -47,7 +49,7 @@ use crate::ui::model::{Domain, Model};
 use crate::ui::widgets;
 use eframe::egui;
 
-/// The sections shown in pairs (or threes) before the full-width ones, in priority order.
+/// The sections shown in pairs before the full-width ones, in priority order.
 pub const PAIRED: [Domain; 6] = [
     Domain::Cpu,
     Domain::Gpu,
@@ -60,82 +62,20 @@ pub const PAIRED: [Domain; 6] = [
 /// The title of the card that holds the board and the cooler.
 pub const BOARD_AND_COOLER: &str = "Board, fans and cooler";
 
-/// Page width from which three sections share a row.
-pub const WIDE: f32 = 1500.0;
+/// Page width from which the cards stand in two columns (NOW-COLUMNS, BC-2912): columns of 626 points, so that
+/// every card keeps its full form (BC-305: fewer columns rather than a squeezed card). The widest full form
+/// measured on 2026-11-06 is the CPU card's, 593 points of content (the fixture; 546 on the development PC; GPU
+/// 477, Disks 491), 615 with the card's margins and stroke, plus a margin for longer values. A card wider than
+/// that on another PC takes its narrow form inside its column; the columns do not change for it. Far above the
+/// page widths of 752 to 890 points on either side of the side bar's widening (a window of 1 000 to 1 020 points),
+/// so that a wider window never has fewer columns.
+pub const TWO_COLUMNS: f32 = 1260.0;
 
-/// Page width up to which every section takes the whole width.
-pub const NARROW: f32 = 700.0;
-
-/// How many sections share a row at `width` points, at most.
+/// How many columns the cards stand in at a page `width` of points: the width's alone (NOW-COLUMNS), never what a
+/// card measured, so one width always gives the same columns and a wider page never fewer. Two at most (DEC-179,
+/// the user's pick): a wider page gives wider cards.
 pub fn per_row(width: f32) -> usize {
-    if width >= WIDE {
-        3
-    } else if width > NARROW {
-        2
-    } else {
-        1
-    }
-}
-
-/// The width of each of `n` columns sharing `width` points with `gap` points between them (`egui::Ui::columns`).
-pub fn column_width(width: f32, gap: f32, n: usize) -> f32 {
-    let n = n.max(1) as f32;
-    (width - gap * (n - 1.0)) / n
-}
-
-/// How many sections share a row at `width` points when the widest of them needs `need` points (BC-305): at most
-/// [`per_row`], and fewer while a column would be narrower than the widest card. A card is never squeezed: its
-/// tables do not wrap, so a narrower column would let it run into the next one.
-pub fn columns_for(width: f32, gap: f32, need: f32) -> usize {
-    let mut n = per_row(width);
-    while n > 1 && column_width(width, gap, n) + FIT_SLACK < need {
-        n -= 1;
-    }
-    n
-}
-
-/// Width by which a card may exceed its column before it counts as not fitting, in points.
-const FIT_SLACK: f32 = 0.5;
-
-/// What the paired cards needed at the page width they were last drawn at (BC-305): the width each card took when
-/// it was wider than its column, and whether the board card's two inner columns did not fit. Kept in egui memory;
-/// measured again at every new page width, so that a card that became narrower can share a row again.
-#[derive(Debug, Clone, Default)]
-struct Fit {
-    width: f32,
-    needs: Vec<(Domain, f32)>,
-    board_single: bool,
-}
-
-impl Fit {
-    fn key() -> egui::Id {
-        egui::Id::new("perfy-now-fit")
-    }
-
-    /// The record for page width `width`: the stored one if it was measured at that width, else an empty one.
-    fn load(ctx: &egui::Context, width: f32) -> Fit {
-        ctx.data(|d| d.get_temp::<Fit>(Fit::key()))
-            .filter(|f| (f.width - width).abs() < FIT_SLACK)
-            .unwrap_or(Fit {
-                width,
-                ..Fit::default()
-            })
-    }
-
-    fn need(&self, domains: &[Domain]) -> f32 {
-        self.needs
-            .iter()
-            .filter(|(d, _)| domains.contains(d))
-            .map(|(_, w)| *w)
-            .fold(0.0, f32::max)
-    }
-
-    fn record(&mut self, domain: Domain, width: f32) {
-        match self.needs.iter_mut().find(|(d, _)| *d == domain) {
-            Some((_, w)) => *w = w.max(width),
-            None => self.needs.push((domain, width)),
-        }
-    }
+    if width >= TWO_COLUMNS { 2 } else { 1 }
 }
 
 /// Whether the card of `domain` is drawn: a card with an expected source always is (it says what is missing),
@@ -174,22 +114,55 @@ fn paused_text(
     )
 }
 
-/// The Pause button next to the heading, or the banner of a paused page with its Resume button (NOW-PAUSE). Only
-/// Now is held: the collection, the other pages and the shell go on.
-fn pause_row(ui: &mut egui::Ui, app: &mut App) {
-    if app.now_pause.is_none() {
-        let can = app.model.latest_tick.is_some();
-        let pause = ui
-            .add_enabled(can, egui::Button::new("Pause"))
-            .on_hover_text("Hold the values on this page; collection and the other pages go on");
-        if pause.clicked()
-            && let Some(at) = app.model.now()
-        {
-            app.now_pause = Some(Pause {
-                at,
-                model: Box::new(app.model.clone()),
+/// The page's title row (DEC-177 (1)): its icon and "Now" at the title size, and the Pause button at the right end
+/// while the page has values and is not paused.
+fn title_row(ui: &mut egui::Ui, app: &mut App) {
+    let look = crate::ui::look::current(ui.ctx());
+    let s = look.surfaces(ui.visuals().dark_mode);
+    ui.horizontal(|ui| {
+        crate::ui::kit::icon(
+            ui,
+            crate::ui::icons::ACTIVITY,
+            look.scale.title * 0.9,
+            s.accent,
+        );
+        ui.add_space(look.space.s);
+        ui.label(
+            egui::RichText::new("Now")
+                .size(look.scale.title)
+                .family(crate::ui::fonts::semibold_in(ui.ctx()))
+                .color(s.text),
+        );
+        if app.now_pause.is_none() && app.model.latest_tick.is_some() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                widgets::clear_of_scroll_bar(ui);
+                pause_button(ui, app);
+                crate::ui::kit::icon(ui, crate::ui::icons::PAUSE, look.scale.body, s.weak);
             });
         }
+    });
+    ui.add_space(look.space.xs);
+}
+
+/// The Pause button (NOW-PAUSE): holds the values of this page.
+fn pause_button(ui: &mut egui::Ui, app: &mut App) {
+    let pause = ui
+        .button("Pause")
+        .on_hover_text("Hold the values on this page; collection and the other pages go on");
+    if pause.clicked()
+        && let Some(at) = app.model.now()
+    {
+        app.now_pause = Some(Pause {
+            at,
+            model: Box::new(app.model.clone()),
+        });
+    }
+}
+
+/// The banner of a paused page with its Resume button (NOW-PAUSE). Only Now is held: the collection, the other
+/// pages and the shell go on.
+fn pause_row(ui: &mut egui::Ui, app: &mut App) {
+    if app.now_pause.is_none() {
         return;
     }
     let text = app
@@ -206,7 +179,7 @@ fn pause_row(ui: &mut egui::Ui, app: &mut App) {
 }
 
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
-    ui.heading("Now");
+    title_row(ui, app);
     // Not connected and nothing received: one line, in the wording of every page (LE-28); the shell's banner says why.
     if app.model.latest_tick.is_none() && !app.model.is_connected() {
         app.now_pause = None;
@@ -248,58 +221,45 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let held = app.now_pause.as_ref();
     let (model, profile) = (held.map_or(&app.model, |p| &*p.model), &app.profile);
     ui.add_space(4.0);
-    // BC-305: the number of columns follows what the cards need, measured when one did not fit its column; that
-    // pass is discarded and drawn again with fewer columns, so an overlap is never shown.
-    let width = ui.available_width();
-    let gap = ui.spacing().item_spacing.x;
-    let mut fit = Fit::load(ui.ctx(), width);
+    // NOW-COLUMNS (BC-2912): the number of columns is the page width's alone, so one width always gives the same
+    // columns and a wider window never fewer. It no longer follows what a card measured (BC-305's discarded pass,
+    // whose record depended on the way the window reached its width); each card fits its column with its narrow
+    // forms, and `card_columns` clips one that still does not at its column's edge.
+    let n = per_row(ui.available_width());
     let paired: Vec<Domain> = PAIRED.into_iter().filter(|d| shown(model, *d)).collect();
-    let n = columns_for(width, gap, fit.need(&paired));
-    let column = column_width(width, gap, n);
-    let mut overflow = false;
-    for row in paired.chunks(n) {
-        // NOW-CARD-HEIGHT (BC-880): the cards of a row have the height of the tallest, measured in this pass.
-        let titles: Vec<&str> = row.iter().map(|d| d.title()).collect();
-        let cards = widgets::card_row(ui, &titles, n, |i, ui| {
-            if let Some(domain) = row.get(i) {
-                section_content(ui, model, profile, *domain);
-            }
-        });
-        for (domain, (_, response)) in row.iter().zip(&cards) {
-            scroll_if_target(ui, response.rect, *domain);
-            let taken = response.rect.width();
-            if taken > column + FIT_SLACK {
-                fit.record(*domain, taken);
-                overflow |= n > 1;
-            }
+    // DEC-177 (3): the cards in `n` columns by their place in the priority order, each column stacked without the
+    // gap a row of equal heights left beside a short card.
+    let titles: Vec<&str> = paired.iter().map(|d| d.title()).collect();
+    let cards = widgets::card_columns(ui, &titles, n, |i, ui| {
+        if let Some(domain) = paired.get(i) {
+            section_content(ui, model, profile, *domain);
         }
-        ui.add_space(8.0);
+    });
+    for (domain, (_, response)) in paired.iter().zip(&cards) {
+        scroll_if_target(ui, response.rect, *domain);
     }
+    ui.add_space(8.0);
     // AI.4: the card of local AI inference, while the live workload is AI.
     if ai::show(ui, model, profile) {
         ui.add_space(8.0);
     }
     if shown(model, Domain::Board) || shown(model, Domain::Cooling) {
-        let two = n > 1 && !fit.board_single;
-        // The content's width against the width the card offered it.
-        let (offered, taken) = widgets::card(ui, BOARD_AND_COOLER, |ui| {
+        // The board card's two inner columns are its own wide form: they never change the page's columns.
+        let board = widgets::WideForm::new(("perfy-now-wide-form", "board"));
+        widgets::card(ui, BOARD_AND_COOLER, |ui| {
+            let two = n > 1 && board.fits(ui);
             let offered = ui.available_width();
             cards::board_and_cooler(ui, model, profile, two);
-            (offered, ui.min_rect().width())
+            if two {
+                board.measured(ui, offered, ui.min_rect().width());
+            }
         });
-        if two && taken > offered + FIT_SLACK {
-            fit.board_single = true;
-            overflow = true;
-        }
         ui.add_space(8.0);
     }
-    ui.ctx().data_mut(|d| d.insert_temp(Fit::key(), fit));
-    if overflow {
-        ui.ctx()
-            .request_discard("Now: a card is wider than its column");
-    }
-    if shown(model, Domain::Process) {
-        section(ui, model, profile, Domain::Process);
+    if shown(model, Domain::Process)
+        && processes_section(ui, model, profile, app.task_manager_note.as_deref())
+    {
+        app.open_task_manager();
     }
 }
 
@@ -360,13 +320,12 @@ fn no_agent_banner(ui: &mut egui::Ui, app: &mut App) {
         .as_ref()
         .is_none_or(|f| f.agent == crate::ui::local::AgentOffer::Available);
     ui.add_space(4.0);
-    egui::Frame::group(ui.style())
+    crate::ui::kit::card_frame(ui)
         .stroke(egui::Stroke::new(1.0, widgets::warn_colour(ui)))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                widgets::dot(ui, widgets::warn_colour(ui));
+            widgets::with_dot(ui, Some(widgets::warn_colour(ui)), |ui| {
                 widgets::named_value(ui, "No agent", NO_AGENT, false);
                 if offered
                     && ui
@@ -405,23 +364,41 @@ fn scroll_if_target(ui: &mut egui::Ui, rect: egui::Rect, domain: Domain) {
     }
 }
 
-/// One card on its own, full width; scrolled to when its summary tile was clicked. Returns the card's rectangle.
-fn section(
+/// The button at the foot of the Processes card (NOW-TASK-MANAGER): the card shows the top processes, Windows Task
+/// Manager every one of them.
+pub const OPEN_TASK_MANAGER: &str = "Open Task Manager";
+
+/// The accessible name of the line that says why Task Manager did not open.
+pub const TASK_MANAGER_NOTE: &str = "Task Manager";
+
+/// The Processes card on its own, full width, with [`OPEN_TASK_MANAGER`] at its foot and `note` (why the last
+/// click opened nothing) under it; scrolled to when its summary tile was clicked. Returns whether the button was
+/// clicked.
+fn processes_section(
     ui: &mut egui::Ui,
     model: &Model,
     profile: &FormatProfile,
-    domain: Domain,
-) -> egui::Rect {
+    note: Option<&str>,
+) -> bool {
+    let mut clicked = false;
     let rect = ui
         .scope(|ui| {
-            widgets::card(ui, domain.title(), |ui| {
-                section_content(ui, model, profile, domain)
+            widgets::card(ui, Domain::Process.title(), |ui| {
+                section_content(ui, model, profile, Domain::Process);
+                ui.add_space(6.0);
+                clicked = ui
+                    .button(OPEN_TASK_MANAGER)
+                    .on_hover_text("Every process and its details, in Windows Task Manager")
+                    .clicked();
+                if let Some(note) = note {
+                    widgets::named_value(ui, TASK_MANAGER_NOTE, note, false);
+                }
             });
         })
         .response
         .rect;
-    scroll_if_target(ui, rect, domain);
-    rect
+    scroll_if_target(ui, rect, Domain::Process);
+    clicked
 }
 
 #[cfg(test)]
@@ -447,21 +424,23 @@ mod tests {
     #[test]
     fn sections_per_row_follow_the_page_width() {
         assert_eq!(per_row(600.0), 1);
-        assert_eq!(per_row(1100.0), 2);
-        assert_eq!(per_row(1499.0), 2);
-        assert_eq!(per_row(1500.0), 3);
+        assert_eq!(per_row(1259.0), 1);
+        assert_eq!(per_row(1260.0), 2);
+        assert_eq!(per_row(f32::NAN), 1);
     }
 
-    /// BC-305: a card wider than its column is not squeezed: the row takes fewer columns.
+    /// DEC-179: two columns at most, however wide the page.
     #[test]
-    fn a_card_wider_than_its_column_takes_a_row_with_fewer_columns() {
-        // 1 100 points: two columns of 546.
-        assert_eq!(column_width(1100.0, 8.0, 2), 546.0);
-        assert_eq!(columns_for(1100.0, 8.0, 0.0), 2);
-        assert_eq!(columns_for(1100.0, 8.0, 546.0), 2);
-        assert_eq!(columns_for(1100.0, 8.0, 600.0), 1);
-        // 1 600 points: three columns of 528, two of 796.
-        assert_eq!(columns_for(1600.0, 8.0, 560.0), 2);
-        assert_eq!(columns_for(1600.0, 8.0, 900.0), 1);
+    fn a_wide_page_has_two_columns_at_most() {
+        for width in [1880.0, 2500.0, 10_000.0, f32::INFINITY] {
+            assert_eq!(per_row(width), 2, "{width}");
+        }
+    }
+
+    /// NOW-COLUMNS: a wider page never has fewer columns.
+    #[test]
+    fn a_wider_page_never_has_fewer_columns() {
+        let counts: Vec<usize> = (0..4000).map(|w| per_row(w as f32)).collect();
+        assert!(counts.windows(2).all(|p| p[0] <= p[1]));
     }
 }

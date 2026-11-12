@@ -212,6 +212,15 @@ pub(super) fn build_purchase(ctx: &Ctx<'_>, item: &mut TelemetryItem) {
         ));
         return;
     }
+    if m.spec.mobile() {
+        // 221c (cpu-support.md §1.2): a laptop processor is soldered to its board.
+        item.notes.push(format!(
+            "The {} is a laptop processor soldered to its board: it cannot be replaced, so no CPU purchase is \
+             advised.",
+            m.name()
+        ));
+        return;
+    }
     let larger: Vec<&CpuSpec> = m.spec.larger_on_socket().collect();
     if larger.is_empty() {
         // N3V-F03: the basis is Perfy's compiled table (offline knowledge), not every processor that exists.
@@ -456,7 +465,11 @@ pub(super) fn cross_power(
     ));
     // N3V-F07 (BC-1650): on Intel the inferred limit's ceiling names no gain above Intel's figure for the model.
     let gain = || intel_gain(row, ctx.inputs.power_limits, pl2 > pl1);
-    item.ceiling = if unknown_cause {
+    // 221c (cpu-support.md §1.2): a laptop processor's limits are the PC maker's, never compared with Intel's figure.
+    let laptop = laptop_row(ctx);
+    item.ceiling = if let Some(m) = laptop {
+        Some(laptop_power_ceiling(m, unknown_cause))
+    } else if unknown_cause {
         Some(if intel {
             intel_inferred_ceiling(gain(), true)
         } else {
@@ -481,7 +494,13 @@ pub(super) fn cross_power(
     };
     item.notes
         .push("Nothing to change if the all-core speed is acceptable.".to_owned());
-    if intel {
+    if let Some(m) = laptop {
+        item.notes.push(format!(
+            "PL1 and PL2 of the {} are set by the PC maker in the laptop's firmware, often per performance mode; \
+             Intel's figures for the processor are not a target for a laptop. Perfy does not change them.",
+            m.name()
+        ));
+    } else if intel {
         // N3A-F08: Intel's stability advice concerns the 13th and 14th generation, the rows with a default profile.
         item.notes.push(match row.map(|m| (m.name(), m.spec.power)) {
             Some((
@@ -572,6 +591,30 @@ pub(super) fn cross_power(
         },
     );
     out.push(item);
+}
+
+/// The CPU facts row when it is a laptop processor ([`CpuSpec::mobile`], cpu-support.md §1.2): its power limits are
+/// the PC maker's and its cooling is the laptop's, so the texts name no BIOS limit, Intel figure or cooler purchase.
+pub(super) fn laptop_row(ctx: &Ctx<'_>) -> Option<CpuMatch> {
+    cpu_row(ctx.inv()).filter(|m| m.spec.mobile())
+}
+
+/// X.power's ceiling on a laptop processor (221c): the PC maker's performance mode, never a BIOS limit or Intel's
+/// figure; with `unknown_cause`, the cooling as well.
+fn laptop_power_ceiling(m: CpuMatch, unknown_cause: bool) -> String {
+    let mode = format!(
+        "The PC maker sets the power limits of the {}: a higher performance mode in the maker's app or in Windows \
+         (Settings, System, Power & battery, Power mode) may raise them, with more heat, fan noise and power",
+        m.name()
+    );
+    if unknown_cause {
+        format!(
+            "{mode}; if the temperature limit held the clock, clean dust from the air vents and fans and keep the \
+             vents free."
+        )
+    } else {
+        format!("{mode}.")
+    }
 }
 
 /// N3V-F07: Intel's figure for the model as the ceilings name it: its default profile of 2024, else its maximum turbo
@@ -733,16 +776,24 @@ pub(super) fn cross_vrm(
         (seconds as f64 / total as f64).min(1.0)
     };
     let met = days.len() >= PROCHOT_DAYS;
+    // 221c (cpu-support.md §1.2): on a laptop the embedded controller asserts PROCHOT, usually for its power supply.
+    let laptop = laptop_row(ctx);
     let mut item = TelemetryItem::new(
         RuleKey::CrossVrm,
         None,
         share,
         format!(
             "On {}, for {} in all, the board told the processor to slow down (PROCHOT) while the processor itself \
-             was below its maximum temperature: this usually means the voltage regulators around the socket were \
-             too hot, or the board reached its own current limit.",
+             was below its maximum temperature: {}",
             words::count(days.len(), "day", "days"),
-            words::duration(seconds)
+            words::duration(seconds),
+            if laptop.is_some() {
+                "on a laptop this usually means its controller limited the power, for example with a power adapter \
+                 weaker than the laptop's own, a worn battery, or other parts too hot."
+            } else {
+                "this usually means the voltage regulators around the socket were too hot, or the board reached its \
+                 own current limit."
+            }
         ),
     );
     item.evidence.push(ev(
@@ -753,9 +804,20 @@ pub(super) fn cross_vrm(
             words::count(days.len(), "day", "days")
         ),
     ));
-    item.actions.push(
-        "Check the airflow over the heatsinks next to the processor socket (the voltage regulators).".to_owned(),
-    );
+    if laptop.is_some() {
+        item.actions.push(
+            "Use the laptop's own power adapter, or one of at least its wattage, and check the battery's health in \
+             the PC maker's app."
+                .to_owned(),
+        );
+        item.actions
+            .push("Clean dust from the air vents and fans, and keep the vents free.".to_owned());
+    } else {
+        item.actions.push(
+            "Check the airflow over the heatsinks next to the processor socket (the voltage regulators)."
+                .to_owned(),
+        );
+    }
     item.actions
         .push("A BIOS update can change the board's limits (see BIOS update).".to_owned());
     let mut item = finish(

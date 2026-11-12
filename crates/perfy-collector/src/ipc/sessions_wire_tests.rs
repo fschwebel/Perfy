@@ -293,6 +293,155 @@ fn every_event_kind_is_worded_and_setting_changes_survive_the_cap() {
     round_trips(&reply);
 }
 
+/// Protocol 7 (#87, #88): the recording and history size changes are worded with their own kinds, a choice code
+/// this build does not know by its number, and the caller's SID is never sent.
+#[test]
+fn settings_changes_are_worded_without_the_callers_sid() {
+    let sid = "S-1-5-21-1-2-3-1001";
+    let events = [
+        Event::RecordingChange {
+            ts: at(1),
+            on: false,
+            sid: sid.to_owned(),
+        },
+        Event::RecordingChange {
+            ts: at(2),
+            on: true,
+            sid: sid.to_owned(),
+        },
+        Event::RetentionChange {
+            ts: at(3),
+            old: 6,
+            new: 4,
+            sid: sid.to_owned(),
+        },
+        Event::RetentionChange {
+            ts: at(4),
+            old: 1,
+            new: 200,
+            sid: sid.to_owned(),
+        },
+        Event::RetentionChange {
+            ts: at(5),
+            old: 7,
+            new: 6,
+            sid: sid.to_owned(),
+        },
+    ];
+    let dir = store("sessions-wire-settings-events", &[], &events);
+    let reply = ask(&dir.join("perfy.db"), &request(0, 60, None)).expect("sessions");
+    let lines: Vec<(EventKind, &str)> = reply
+        .events
+        .iter()
+        .map(|e| (e.kind, e.text.as_str()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (
+                EventKind::RecordingChange,
+                "recording was stopped from Settings"
+            ),
+            (
+                EventKind::RecordingChange,
+                "recording was restarted from Settings"
+            ),
+            (
+                EventKind::RetentionChange,
+                "the history size was changed from 1 year + summaries forever to 1 year"
+            ),
+            (
+                EventKind::RetentionChange,
+                "the history size was changed from 1 day to choice 200"
+            ),
+            (
+                EventKind::RetentionChange,
+                "the history size was changed from Everything forever to 1 year + summaries forever"
+            ),
+        ]
+    );
+    assert!(lines.iter().all(|(_, text)| !text.contains("S-1-")));
+    round_trips(&reply);
+}
+
+/// Items 189 and 192: a change the collector recorded on its own at start says so: a start for a rejected or
+/// missing settings file, a stop for a file that says stopped without naming who stopped it. Its SID is the null
+/// SID, or the service's own account `NT SERVICE\Perfy` as the service stored it before item 189 (SYSTEM never
+/// changes the settings either). A reader's changes still name Settings.
+#[test]
+fn a_change_the_collector_recorded_itself_does_not_name_settings() {
+    let reader = "S-1-5-21-1-2-3-1001";
+    let service = perfy_model::accounts::COLLECTOR_SERVICE_SID;
+    let null = crate::settings_control::COLLECTOR_SID;
+    let change = |t: i64, on: bool, sid: &str| Event::RecordingChange {
+        ts: at(t),
+        on,
+        sid: sid.to_owned(),
+    };
+    let events = [
+        change(1, false, reader),
+        change(2, true, null),
+        change(3, false, reader),
+        change(4, true, service),
+        change(5, false, reader),
+        change(6, true, perfy_win::token::SYSTEM),
+        change(7, false, null),
+        change(8, true, reader),
+        change(9, false, service),
+    ];
+    let dir = store("sessions-wire-collector-start", &[], &events);
+    let reply = ask(&dir.join("perfy.db"), &request(0, 60, None)).expect("sessions");
+    let texts: Vec<&str> = reply.events.iter().map(|e| e.text.as_str()).collect();
+    let started = "recording was restarted by the collector: the settings file was rejected or missing, so the \
+                   defaults apply";
+    let stopped =
+        "recording was stopped by the collector: the settings file says recording is stopped";
+    let reader_stop = "recording was stopped from Settings";
+    assert_eq!(
+        texts,
+        [
+            reader_stop,
+            started,
+            reader_stop,
+            started,
+            reader_stop,
+            started,
+            stopped,
+            "recording was restarted from Settings",
+            stopped,
+        ]
+    );
+    round_trips(&reply);
+}
+
+/// 208b (Info-3): a history change the collector recorded at start (`host::retention_record`, the null SID) says
+/// that the collector recorded it, not that it was changed; a reader's change still reads as a change.
+#[test]
+fn a_history_change_the_collector_recorded_itself_says_so() {
+    let change = |t: i64, sid: &str| Event::RetentionChange {
+        ts: at(t),
+        old: 6,
+        new: 7,
+        sid: sid.to_owned(),
+    };
+    let events = [
+        change(1, "S-1-5-21-1-2-3-1001"),
+        change(2, crate::settings_control::COLLECTOR_SID),
+    ];
+    let dir = store("sessions-wire-collector-history", &[], &events);
+    let reply = ask(&dir.join("perfy.db"), &request(0, 60, None)).expect("sessions");
+    let texts: Vec<&str> = reply.events.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "the history size was changed from 1 year + summaries forever to Everything forever",
+            "the collector recorded the history size change from 1 year + summaries forever to Everything forever that the \
+             settings file holds and the store had missed",
+        ]
+    );
+    round_trips(&reply);
+}
+
 /// Ranges are refused before any read: backwards, longer than 31 days, outside 2000-2200 UTC, an unknown
 /// workload; a 31-day range is answered.
 #[test]

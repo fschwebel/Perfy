@@ -1,4 +1,5 @@
-//! Licence scan over the files of the git index (what a commit contains): no vendor SDK headers, no
+//! Licence scan over the files of the git index (what a commit contains) and over the index with the working-tree
+//! changes laid over it (item 228: the gate runs before `git add`): no vendor SDK headers, no
 //! executables or archives outside the allow-list (by extension or by content), no AMD copyright notices
 //! outside vendored MIT code (also when split across lines or comment markers), and PawnIO modules only
 //! with their LGPL text. The same pass refuses control characters in text files (`textcheck`, BC-38) and any
@@ -79,30 +80,70 @@ pub const HASHED_ASSETS: &[(&str, &str)] = &[
         "assets/icon/png/perfy-16.png",
         "8ecdedcee1b93c2b283f4c391da31a19ec31e8db46f2d72a9027d4265b6da0f7",
     ),
+    // DEC-174: the embedded fonts, cut down from Inter 4.1 and lucide-static 1.61.0, their licence texts unchanged
+    // from the releases, and the icon names kept (provenance and steps: assets/fonts/README.md).
+    (
+        "assets/fonts/Inter-Regular.subset.ttf",
+        "7de35f58ee54b05cde64ec5d537d425612f9b6770e6df065ee24eb2d23d02e92",
+    ),
+    (
+        "assets/fonts/Inter-Medium.subset.ttf",
+        "c5e06845217a8e54042b6ac73a449acef98ebafafeedb70d1e89aee05692be32",
+    ),
+    (
+        "assets/fonts/Inter-SemiBold.subset.ttf",
+        "17f12cb9e4bfa3163b539e6ca63f2a3ce27fd9d638c697e3285cc7240f115480",
+    ),
+    (
+        "assets/fonts/lucide.subset.ttf",
+        "02f8cb1c992bcc9b5df65008ae692b7cb1a283bfb4bd4ddadf90b35090dde23b",
+    ),
+    (
+        "assets/fonts/Inter-LICENSE.txt",
+        "262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a",
+    ),
+    (
+        "assets/fonts/Lucide-LICENSE.txt",
+        "b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57",
+    ),
+    (
+        "assets/fonts/icons.txt",
+        "327730d5b6b73171648c460a6995d620c95fcd320375b5b555f89637906b0e2d",
+    ),
 ];
 
 /// Extensions of the text sources under `assets/` that need no [`HASHED_ASSETS`] entry.
 const ASSET_TEXT_EXTENSIONS: &[&str] = &["svg", "md"];
 
-/// Problems of one path against an asset allow-list: a binary file under `assets/` that is not listed, or whose
-/// content differs from the recorded SHA-256.
-fn asset_problems_in(allowed: &[(&str, &str)], rel: &str, content: &[u8]) -> Vec<String> {
+/// The recorded SHA-256 of `rel` when it is a binary asset under `assets/` on `allowed` (`Ok(None)` for any other
+/// path, a text source or a generated icon file), or the problem when such an asset is not on `allowed`.
+fn listed_asset<'a>(allowed: &[(&str, &'a str)], rel: &str) -> Result<Option<&'a str>, String> {
     if !rel.starts_with("assets/") {
-        return Vec::new();
+        return Ok(None);
     }
     let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
     let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     if ASSET_TEXT_EXTENSIONS.contains(&ext) {
-        return Vec::new();
+        return Ok(None);
     }
     if crate::icon::GENERATED.contains(&rel) {
-        return Vec::new(); // checked by icon::index_problems
+        return Ok(None); // checked by icon::index_problems
     }
     match allowed.iter().find(|(path, _)| *path == rel) {
-        None => vec![format!(
+        None => Err(format!(
             "{rel}: binary asset is not on the hashed allow-list"
-        )],
-        Some((_, want)) => {
+        )),
+        Some((_, want)) => Ok(Some(want)),
+    }
+}
+
+/// Problems of one path against an asset allow-list: a binary file under `assets/` that is not listed, or whose
+/// content differs from the recorded SHA-256.
+fn asset_problems_in(allowed: &[(&str, &str)], rel: &str, content: &[u8]) -> Vec<String> {
+    match listed_asset(allowed, rel) {
+        Err(problem) => vec![problem],
+        Ok(None) => Vec::new(),
+        Ok(Some(want)) => {
             // `sha256::hex` prints upper case (as Get-FileHash does); the list records lower case.
             let got = crate::sha256::hex(&crate::sha256::sha256(content)).to_ascii_lowercase();
             if got == *want {
@@ -148,13 +189,14 @@ fn never_committed_problems_in<'a>(
     out
 }
 
-/// Problems of the index (`by_path`: repository-relative path to content) against `bundled`.
-fn bundled_problems_in(
+/// Problems of the paths `by_path` holds against the executables of `bundled`: one of them committed, in any
+/// folder.
+fn bundled_name_problems_in(
     bundled: &[(&str, &str, &str)],
     by_path: &HashMap<&str, &[u8]>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    for (exe, licence, want) in bundled {
+    for (exe, _, _) in bundled {
         let mut committed: Vec<&str> = by_path
             .keys()
             .copied()
@@ -170,6 +212,17 @@ fn bundled_problems_in(
                 "{path}: the bundled executable {exe} is never committed (it is fetched by cargo xtask tools)"
             ));
         }
+    }
+    out
+}
+
+/// Problems of the index (`by_path`: repository-relative path to content) against `bundled`.
+fn bundled_problems_in(
+    bundled: &[(&str, &str, &str)],
+    by_path: &HashMap<&str, &[u8]>,
+) -> Vec<String> {
+    let mut out = bundled_name_problems_in(bundled, by_path);
+    for (exe, licence, want) in bundled {
         match by_path.get(licence) {
             None => out.push(format!(
                 "{licence}: the licence text of the bundled {exe} is not in the index"
@@ -273,12 +326,24 @@ pub fn path_problems(rel: &str, content: &[u8], sibling_licence: Option<&[u8]>) 
     out
 }
 
-/// The licence scan over the files of the git index.
+/// The licence scan over the files of the git index and over the index with the working-tree changes laid over it
+/// (item 228); a problem found in both is reported once.
 pub fn problems(repo: &Path) -> Vec<String> {
-    match crate::index::files(repo) {
+    let mut out = match crate::index::files(repo) {
         Ok(files) => problems_in(&files),
-        Err(e) => vec![e],
+        Err(e) => return vec![e],
+    };
+    match crate::index::files_with_worktree(repo) {
+        Ok(files) => {
+            for p in problems_in(&files) {
+                if !out.contains(&p) {
+                    out.push(format!("{p} (working tree)"));
+                }
+            }
+        }
+        Err(e) => out.push(e),
     }
+    out
 }
 
 /// The licence scan over `files`: the index, or the files of a committed tree (`cargo xtask snapshot` scans the
@@ -290,15 +355,8 @@ pub fn problems_in(files: &[crate::index::IndexFile]) -> Vec<String> {
         .collect();
     let mut out = Vec::new();
     for f in files {
-        let licence_path = match f.path.rsplit_once('/') {
-            Some((dir, _)) => format!("{dir}/LICENSE"),
-            None => "LICENSE".to_owned(),
-        };
-        let licence = by_path.get(licence_path.as_str()).copied();
-        out.extend(path_problems(&f.path, &f.content, licence));
+        out.extend(file_problems(f, &by_path));
         out.extend(asset_problems_in(HASHED_ASSETS, &f.path, &f.content));
-        out.extend(crate::textcheck::path_problems(&f.path, &f.content));
-        out.extend(crate::adlxref::path_problems(&f.path, &f.content));
     }
     out.extend(crate::icon::index_problems(&by_path));
     out.extend(bundled_problems_in(BUNDLED_EXECUTABLES, &by_path));
@@ -313,6 +371,46 @@ pub fn problems_in(files: &[crate::index::IndexFile]) -> Vec<String> {
             ));
         }
     }
+    out
+}
+
+/// The rules of one file of `by_path` that need no other file than its sibling `LICENSE` (when `by_path` holds it):
+/// [`path_problems`], the text check and the helper-loader reference.
+fn file_problems(f: &crate::index::IndexFile, by_path: &HashMap<&str, &[u8]>) -> Vec<String> {
+    let licence_path = match f.path.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/LICENSE"),
+        None => "LICENSE".to_owned(),
+    };
+    let licence = by_path.get(licence_path.as_str()).copied();
+    let mut out = path_problems(&f.path, &f.content, licence);
+    out.extend(crate::textcheck::path_problems(&f.path, &f.content));
+    out.extend(crate::adlxref::path_problems(&f.path, &f.content));
+    out
+}
+
+/// The licence scan over the files one commit adds or changes (`cargo xtask snapshot --replay` checks each
+/// replayed commit this way, then the final tree with [`problems_in`]): the rules of each file, a binary asset
+/// that is not on [`HASHED_ASSETS`], and the names that are never committed. The rules over the whole tree are
+/// left to the final scan: the hashed assets present with today's SHA-256 (an asset of an earlier commit may
+/// predate today's hash), the generated icon files and the pinned licence texts of the bundled executables. A
+/// sibling `LICENSE` counts only when the same commit changes it.
+pub fn changed_problems_in(files: &[crate::index::IndexFile]) -> Vec<String> {
+    let by_path: HashMap<&str, &[u8]> = files
+        .iter()
+        .map(|f| (f.path.as_str(), f.content.as_slice()))
+        .collect();
+    let mut out = Vec::new();
+    for f in files {
+        out.extend(file_problems(f, &by_path));
+        if let Err(problem) = listed_asset(HASHED_ASSETS, &f.path) {
+            out.push(problem);
+        }
+    }
+    out.extend(bundled_name_problems_in(BUNDLED_EXECUTABLES, &by_path));
+    out.extend(never_committed_problems_in(
+        NEVER_COMMITTED,
+        by_path.keys().copied(),
+    ));
     out
 }
 
@@ -339,6 +437,47 @@ mod tests {
             "{found:?}"
         );
         assert!(found.iter().all(|p| p.contains("never committed")));
+    }
+
+    fn file(path: &str, content: &[u8]) -> crate::index::IndexFile {
+        crate::index::IndexFile {
+            path: path.to_owned(),
+            content: content.to_vec(),
+        }
+    }
+
+    /// The scan of the files one commit changes applies the rules of each file and the never-committed names, and
+    /// an unlisted binary asset is refused; the whole-tree rules are not applied to the subset: a hashed asset
+    /// absent or at another content (an earlier version of it), the icon files and the bundled licence texts.
+    #[test]
+    fn the_changed_files_scan_applies_the_rules_of_each_file_only() {
+        let (listed, _) = HASHED_ASSETS[0];
+        assert!(
+            changed_problems_in(&[file("docs/a.md", b"text\n"), file(listed, b"older content")])
+                .is_empty()
+        );
+        let found = changed_problems_in(&[
+            file("x/y.dll", b"MZ"),
+            file("assets/unlisted.png", b"\x89PNG"),
+            file("x/SmbusPIIX4.bin", b"module"),
+            file("docs/b.md", b"a\x08b\n"),
+            file(&format!("x/{}", BUNDLED_EXECUTABLES[0].0), b"MZ"),
+        ]);
+        for expected in [
+            "x/y.dll: binary file",
+            "assets/unlisted.png: binary asset is not on the hashed allow-list",
+            "x/SmbusPIIX4.bin: a PawnIO vendor module is never committed",
+            "docs/b.md",
+            "the bundled executable",
+        ] {
+            assert!(
+                found
+                    .iter()
+                    .any(|p| p.starts_with(expected) || p.contains(expected)),
+                "{expected}: {found:?}"
+            );
+        }
+        assert!(changed_problems_in(&[]).is_empty());
     }
 
     #[test]

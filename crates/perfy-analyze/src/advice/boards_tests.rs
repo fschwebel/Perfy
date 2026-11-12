@@ -182,7 +182,7 @@ fn vendors_are_read_from_their_smbios_manufacturer() {
         ]
     );
     assert_eq!(
-        ms_code("MPG X870E CARBON WIFI(ms-7e51)"),
+        ms_code("MPG X870E CARBON WIFI(ms-7e49)"),
         Some("7E49".to_owned())
     );
     assert_eq!(ms_code("MPG X870E CARBON WIFI (MS-7E5)"), None);

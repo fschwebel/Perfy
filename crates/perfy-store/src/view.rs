@@ -175,6 +175,16 @@ impl StoreView {
         Ok(stats::efficiency(&self.conn)?)
     }
 
+    /// The oldest row of each retention tier (item 219).
+    pub fn tier_span(&self) -> Result<stats::TierSpan, ViewError> {
+        Ok(stats::tier_span(&self.conn)?)
+    }
+
+    /// The bytes of a recorded day per retention tier and the recording share at `now` (#87).
+    pub fn history_profile(&self, now: Timestamp) -> Result<stats::HistoryProfile, ViewError> {
+        Ok(stats::history_profile(&self.conn, now)?)
+    }
+
     /// The open block as of the view's snapshot (at the first call): from the shared copy, or rebuilt from
     /// the stage rows.
     fn replay(&self) -> Result<&OpenRead, ViewError> {
@@ -272,6 +282,16 @@ impl StoreView {
         Ok(crate::inventory::latest(&self.conn)?)
     }
 
+    /// The last names of the devices `latest` no longer lists ([`crate::last_names::last_names`], LE-11), read until
+    /// `deadline`.
+    pub fn last_names(
+        &self,
+        latest: &perfy_model::inventory::Snapshot,
+        deadline: std::time::Instant,
+    ) -> Result<crate::last_names::LastNames, ViewError> {
+        Ok(crate::last_names::last_names(&self.conn, latest, deadline)?)
+    }
+
     /// The inventory snapshots in effect over `[from, to)` ([`crate::inventory::history`]).
     pub fn inventory_history(
         &self,
@@ -312,7 +332,8 @@ impl StoreView {
         )?)
     }
 
-    /// The cause of each gap ([`event::gap_cause`]), from the events around them.
+    /// The cause of each gap ([`event::gap_cause`]), from the events around them and the last recording change
+    /// before the first gap (whether recording was stopped when it began).
     pub fn gap_causes(&self, gaps: &[Gap]) -> Result<Vec<GapCause>, ViewError> {
         let (Some(from), Some(to)) = (
             gaps.iter().map(|g| g.from).min(),
@@ -320,7 +341,10 @@ impl StoreView {
         ) else {
             return Ok(Vec::new());
         };
-        let events = self.events(from, to)?;
+        let mut events: Vec<Event> = event::last_recording_change(&self.conn, from)?
+            .into_iter()
+            .collect();
+        events.extend(self.events(from, to)?);
         Ok(gaps
             .iter()
             .map(|g| event::gap_cause(&events, g.from, g.to))
@@ -673,6 +697,52 @@ mod tests {
             2
         );
         assert!(view.gap_causes(&[]).expect("none").is_empty());
+    }
+
+    /// #88: a gap inside a range viewed while recording was stopped is "recording stopped", though the stop was
+    /// stored before the range; the gap after the restart and a later unexplained gap are not.
+    #[test]
+    fn gaps_while_recording_is_stopped_are_labelled_from_the_stop_before_them() {
+        let dir = TestDir::new("view-recording");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let s = series[&G1][0];
+        let one = |t: i64| frame(G1, t, &[(s, Some(1.0), SampleFlags::NONE)]);
+        let sid = "S-1-5-21-1-2-3-1001".to_owned();
+        for i in 0..10 {
+            w.accept(&one(BASE + i * SECOND)).expect("accept");
+        }
+        // Stopped at 10 s, started again at 600 s; the collector was stopped from 610 s to 900 s.
+        w.record(Event::RecordingChange {
+            ts: ts(BASE + 10 * SECOND),
+            on: false,
+            sid: sid.clone(),
+        });
+        w.record(Event::RecordingChange {
+            ts: ts(BASE + 600 * SECOND),
+            on: true,
+            sid,
+        });
+        for i in (600..610).chain(900..910) {
+            w.accept(&one(BASE + i * SECOND)).expect("accept");
+        }
+        w.stage().expect("flush");
+        let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+        let while_stopped = view
+            .query_series(s, ts(BASE + 100 * SECOND), ts(BASE + 200 * SECOND), 10)
+            .expect("query");
+        let around = view
+            .query_series(s, ts(BASE), ts(BASE + 910 * SECOND), 91)
+            .expect("query");
+        assert_eq!(
+            (
+                view.gap_causes(&while_stopped.gaps).expect("causes"),
+                view.gap_causes(&around.gaps).expect("causes")
+            ),
+            (
+                vec![GapCause::RecordingStopped],
+                vec![GapCause::RecordingStopped, GapCause::Unknown]
+            )
+        );
     }
 
     /// Process queries of a view equal the writer's own, across a sealed block and the stage rows.

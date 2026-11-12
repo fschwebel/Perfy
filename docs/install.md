@@ -1,30 +1,34 @@
 # Installing Perfy
 
-This guide builds Perfy's MSI package on the PC where it will be installed, installs it through the staged
-administrator flow, adds the optional Broker feature (Ryzen Master SDK, PawnIO), upgrades it and uninstalls it. Each
-staged step is one bootstrap that you paste into an elevated PowerShell window, and elevated code runs only from the
-staging folder, outside the repository. An upgrade can also run by double-clicking the package, from any folder
-(section 5.2).
+This guide builds Perfy's MSI package, installs it by double-clicking it (or through the staged administrator flow
+for scripted runs), adds the optional hardware sensors service (AMD's Ryzen Master SDK, PawnIO), upgrades, changes,
+repairs and uninstalls it. A staged step is one bootstrap that you paste into an elevated PowerShell window, and
+elevated code runs only from the staging folder, outside the repository.
 
-Status: guide for the development builds, 2026-10-06 (package versions 0.1.x; no published release); double-click
-upgrade added at M3b.18 (DEC-114), from any folder since M3b.20 (DEC-115); wording revised 2026-11-02
+Status: guide for the development builds (package versions 0.1.x; no published release); double-click upgrade added
+at M3b.18 (DEC-114), from any folder since M3b.20 (DEC-115); double-click first install, the component check boxes
+and Modify in Settings > Apps since item 211 (DEC-194, 2026-11-10)
 
 ## 1. Before you start
 
-- Windows 11 x64 and the Microsoft Visual C++ 2015-2022 x64 runtime 14.51.36247.0 or newer.
+- Windows 11 x64. No Visual C++ redistributable: the executables carry the VC runtime (DEC-186).
 - The build tools of the [developer guide](dev/README.md#41-requirements) and [security/tools.md](security/tools.md):
   the pinned Rust toolchain, Visual Studio Build Tools (MSVC, Windows SDK), WiX 7 (`cargo xtask tools wix-fetch`,
   then `cargo xtask tools wix-verify`), and the pinned PresentMon and PawnIO modules (`cargo xtask tools
   presentmon-fetch`, `cargo xtask tools pawnio-modules-fetch`).
-- The AMD Ryzen Master Monitoring SDK installed, with `PERFY_RMSDK_DIR` set to its folder that contains
-  `include\IPlatform.h`. The broker is always built against these headers.
-- PowerShell 7 (`pwsh`) for the elevated window.
-- The account that will read the data (the reader), which is the account you are signed in with.
-  `cargo xtask stage` reads its SID from your non-elevated session and refuses to run elevated.
-  `scripts\admin\reader-sid.ps1` prints the SID.
-- Optional, before the Broker step (section 4): the Ryzen Master SDK in
-  `C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin` and PawnIO in `C:\Program Files\PawnIO`, installed without the
-  "expose to non-administrators" option. The installer accepts these two folders only.
+- Optional: the AMD Ryzen Master Monitoring SDK installed, with `PERFY_RMSDK_DIR` set to its folder that contains
+  `include\IPlatform.h`. With it the broker is built against these headers and reads the AMD CPU sensors through the
+  SDK. Without it (an Intel PC, or an AMD PC without the SDK) `cargo xtask msi` builds the broker without them: the
+  package then has no AMD CPU sensors through the SDK, and its lint record says `broker_features: none`. The package
+  does not depend on the PC it is built on: one built on a PC with the headers installs on any PC.
+- PowerShell 7 (`pwsh`) for the staged steps' elevated window.
+- The account that will read the data (the reader): the account you are signed in with. A double-clicked install
+  takes it from the session that starts setup; `cargo xtask stage` reads its SID from your non-elevated session and
+  refuses to run elevated. `scripts\admin\reader-sid.ps1` prints the SID. Local, domain, Microsoft and Microsoft
+  Entra (work or school) accounts can be the reader.
+- Optional, for the hardware sensors service (section 4): the Ryzen Master SDK in
+  `C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin` (AMD CPUs) and PawnIO in `C:\Program Files\PawnIO`, installed
+  without the "expose to non-administrators" option. The installer accepts these two folders only.
 
 ## 2. Build the package
 
@@ -41,6 +45,27 @@ folder, the hardening check of every shipped executable, `wix build`, ICE valida
 version (`0.<minor>.<build>`), so a newer package upgrades an older one.
 
 ## 3. Install
+
+### 3.1 By double-click
+
+DEC-194. Check the package first in a normal PowerShell window: `(Get-FileHash '<folder>\perfy-<version>-x64.msi').Hash`
+must equal the SHA-256 that `cargo xtask msi` printed. Then double-click the package in File Explorer, from your own
+session (not from an administrator window). The page "Install Perfy" says what Perfy adds and shows:
+
+- **Frame timing** (checked): frames per second of games, measured with the bundled PresentMon.
+- **Hardware sensors service** (checked; shown only when one of its prerequisites is found: AMD's Ryzen Master
+  Monitoring SDK on an AMD CPU, or PawnIO): a service that runs as SYSTEM and only reads sensors. Section 4.
+- On an AMD CPU without the SDK: what the SDK adds and a link to AMD's download page. Perfy works without it. Other
+  CPUs see nothing about it.
+- The account whose data Perfy records: "Perfy's recorded data will be readable by this Windows account: <you>, and
+  by administrators."
+
+Click Install and approve the Windows prompt. Expected duration: about 1 minute. The last page says that Perfy is
+installed. Install stays disabled in two cases, each with its reason on the page: setup was started from an
+administrator window under Administrator protection (that window belongs to a separate system account, so setup
+cannot tell who uses Perfy: close it and double-click the package instead), or the account type cannot be a reader.
+
+### 3.2 Staged (scripted runs)
 
 1. Stage the install, still in the non-elevated terminal, with the hash printed by `cargo xtask msi`:
 
@@ -66,7 +91,7 @@ version (`0.<minor>.<build>`), so a newer package upgrades an older one.
    | 1 | msiexec or a post-install check failed (a failed install rolls back) |
    | 2 | a precondition failed; nothing was changed |
 
-The install selects the features Core and FrameTiming. It creates the following items:
+The staged install selects the features Core and FrameTiming. Either way, the install creates the following items:
 
 | Item | Detail |
 |---|---|
@@ -74,7 +99,7 @@ The install selects the features Core and FrameTiming. It creates the following 
 | Service `Perfy` | `perfy-collector.exe --service` as `NT SERVICE\Perfy`, automatic start, restarted after 5, 30 and 60 s |
 | Group memberships of `NT SERVICE\Perfy` | Performance Monitor Users; Performance Log Users with FrameTiming |
 | `C:\ProgramData\Perfy\` | `data\`, `logs\` and `config.toml`, closed to users |
-| `HKLM\SOFTWARE\Perfy` | the reader SID; the component folders are added with the Broker feature |
+| `HKLM\SOFTWARE\Perfy` | the reader SID; the component folders are added with the hardware sensors service |
 | Run value `Perfy` (HKLM) | starts `perfy-agent.exe --supervise` at each sign-in |
 | Start-menu shortcut "Perfy" | for all users |
 | Event source `Perfy` | Application log |
@@ -82,22 +107,29 @@ The install selects the features Core and FrameTiming. It creates the following 
 Then open Perfy from the Start menu. The agent starts at the next sign-in, or when you click the
 **Start Perfy agent** button on Now or Sensors & coverage.
 
-## 4. Add the Broker feature (Ryzen Master SDK, PawnIO)
+## 4. The hardware sensors service (Ryzen Master SDK, PawnIO)
 
-The broker (service `PerfyBroker`, LocalSystem) reads the two sources that need administrator rights. A major
-upgrade with a newer package adds it, together with the pinned PawnIO modules in `C:\Program Files\Perfy\pawnio\`
-and the event source `PerfyBroker`:
+The hardware sensors service (the Broker feature: service `PerfyBroker`, LocalSystem) reads the two sources that need
+administrator rights: AMD's Ryzen Master Monitoring SDK (AMD CPUs only: temperature, power limits, per-core voltages)
+and PawnIO (sensors of supported motherboards; on AMD CPUs also the CCD and memory temperatures). It comes with the
+pinned PawnIO modules in `C:\Program Files\Perfy\pawnio\` and the event source `PerfyBroker`. It needs at least one
+of the two components; it installs without the SDK (PawnIO alone, an Intel PC among others).
 
-1. Install the components (section 1), then build a new package with `cargo xtask msi`. To check the Ryzen Master
-   SDK first, double-click `target\msi\perfy-<version>-x64.msi` (non-elevated). The setup dialog "AMD CPU sensors
-   (optional)" says whether `Platform.dll` and `Device.dll` were found in
-   `C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin`. When they are missing, its link "Download page" opens AMD's
-   SDK page (https://www.amd.com/en/developer/ryzen-master-monitoring-sdk.html) in your browser. Then click Cancel.
-   The dialog's Install button upgrades with the installed features only (section 5.2), so the Broker feature comes
-   from the staged step below.
+- By double-click (DEC-194): install the component first, then run setup. A first install or an upgrade shows the
+  **Hardware sensors service** box checked when the SDK (on an AMD CPU) or PawnIO is found; on an installed Perfy,
+  open Settings > Apps, Perfy, Modify, check the box and click **Change components** (section 6). On an AMD CPU the
+  service is configured for the SDK's folder even before the SDK is installed: installing the SDK later is enough.
+  PawnIO installed later needs Modify (uncheck, Change, check, Change) or the next upgrade.
+- Staged (scripted runs; a newer package is a major upgrade that adds the service):
+
+1. Install the components (section 1), then build a new package with `cargo xtask msi`.
 2. Stage the upgrade:
-   - Ryzen Master SDK only: `cargo xtask stage msi-upgrade --payload target\msi\perfy-<version>-x64.msi=<sha256>`
-   - Ryzen Master SDK and PawnIO: `cargo xtask stage msi-upgrade-pawnio --payload target\msi\perfy-<version>-x64.msi=<sha256>`
+   - Ryzen Master SDK: `cargo xtask stage msi-upgrade --payload target\msi\perfy-<version>-x64.msi=<sha256>`
+   - PawnIO, with the Ryzen Master SDK when its files are in its folder: `cargo xtask stage msi-upgrade-pawnio --payload target\msi\perfy-<version>-x64.msi=<sha256>`.
+     Without the SDK (item 211, D-03) the step passes no `RMSDK_DIR`, accepts a package built without it, and
+     expects `RmsdkDir` only on an AMD CPU (the package's own default).
+   The package passes `PAWNIO_DIR` by itself when PawnIO is installed, so `msi-upgrade` configures PawnIO too on a PC
+   that has it.
 3. Paste the bootstrap into an elevated `pwsh -NoProfile` window. Expected duration: about 15 s. Msiexec takes about
    5 s, then the checks run. The step waits up to 20 s for the collector's start record and up to 90 s for its
    connection to the broker; each wait ends as soon as its condition holds, normally at once. The step does not wait
@@ -118,8 +150,8 @@ updater.
 Build a newer package and stage `msi-upgrade` (or `msi-upgrade-pawnio`) when the broker is installed, and
 `msi-install` otherwise. Expected duration: about 15 s (DEC-121; msiexec about 5 s, then the checks). The upgrade
 closes the agent and the window. Windows restarts the agent when it can. The step does not wait for it and prints
-one line: either the agent was restarted, or Perfy Now shows **Start Perfy agent** (the agent also starts at the next
-sign-in). Reopen the window from the Start menu.
+one line: either the agent was restarted, or opening Perfy starts it (in a window left open, **Start Perfy agent**
+on Now; the agent also starts at the next sign-in). Reopen the window from the Start menu.
 
 The frame-timing evidence of the security gate (SG4 C4) is a separate, optional staged step,
 `frame-timing-evidence` (`cargo xtask stage frame-timing-evidence`), which takes no payload and runs no msiexec. Run
@@ -130,27 +162,40 @@ stop and restart of the Perfy service).
 
 ### 5.2 Double-click upgrade
 
-DEC-114, DEC-115. This way upgrades an installed Perfy; the first install always uses the staged step (section 3).
+DEC-114, DEC-115. This way upgrades an installed Perfy; a first install by double-click is section 3.1.
 Like any MSI, the package can be opened from any folder: `target\msi\`, Downloads or a folder of your choice.
 
 1. Build a newer package with `cargo xtask msi` and note the SHA-256 it prints.
 2. Check the package before opening it, in a normal PowerShell window:
    `(Get-FileHash '<folder>\perfy-<version>-x64.msi').Hash` must equal the SHA-256 of step 1. This is the only check
    of the package between the build (or a copy) and the double-click.
-3. Close the Perfy window, then double-click the package. The setup dialog shows the SDK state and "Install upgrades
-   the installed Perfy and keeps its features, reader account, settings and data." Click Install and approve the
-   Windows prompt. Expected duration: about 1 minute.
-4. If the setup lists applications that use Perfy's files, close them and click Retry. With Ignore, the setup
-   continues and Windows replaces the files in use at the next restart *(unverified)*.
-5. Open Perfy from the Start menu. The agent starts again at the next sign-in, or from **Start Perfy agent** on Now.
+3. Close the Perfy window, then double-click the package. The page "Upgrade Perfy" shows the components with their
+   installed states (a hardware sensors box only when its prerequisite is found or the service is installed) and
+   "Upgrade keeps Perfy's reader account, settings and data, and the components checked above." Click Upgrade and
+   approve the Windows prompt. Expected duration: about 1 minute.
+4. If the setup shows "Close Perfy's programs" with a list of programs (the Perfy agent among them), click **Close and
+   continue**: Windows Installer closes them through Restart Manager, replaces the files and continues. Exit cancels
+   the upgrade and leaves Perfy unchanged.
+   Programs that do not close when asked are ended (211b). If the dialog comes back saying that setup could not close
+   these programs, click Exit (Perfy stays unchanged), end `perfy-agent.exe` and `perfy.exe` in Task Manager (Details)
+   and start the setup again.
 
-The running agent may stay in place *(unverified, R13-F01)*. A double-clicked upgrade has no Restart Manager dialog
-(MsiRMFilesInUse), so Windows Installer leaves running applications open. The agent has only a hidden window, so the
-setup probably does not list it either. In that case Windows replaces `perfy-agent.exe` at the next restart, the old
-agent keeps running with the new collector until the next sign-out and sign-in or restart, and the setup completes
-without reporting it. To avoid this, end `perfy-agent.exe` in Task Manager before step 3. Otherwise, sign out and in
-(or restart) after the upgrade; if Perfy > Sensors shows "No agent in this session", **Start Perfy agent** starts the
-new agent. The staged upgrade (section 5.1) closes the agent through Restart Manager and is not affected.
+5. Open Perfy from the Start menu. The window starts the agent by itself when it starts at sign-in; otherwise use
+   **Start Perfy agent** on Now.
+
+R13-F01 (observed 2026-11-10 with 0.1.958; fixed by item 207, pending the Windows Sandbox run of MSI-T17): up to
+0.1.958 the package had no Restart Manager dialog (MsiRMFilesInUse), so a double-clicked upgrade left the running
+agent in place; it kept running the old version, the service listed no agent, and **Start Perfy agent** only reported
+"not listed by the service after 30 s" because the new agent found the old one holding the session. From item 207 on,
+the setup closes the agent through Restart Manager (step 4), and the window's start (**Start Perfy agent** and its own
+start when it opens) asks an agent that still runs while the service lists none, and has run for 30 s or more, to
+close, and takes its place; a younger agent is starting and the window waits for the service to list it. An
+upgrade from 0.1.958 or earlier still shows the new package's dialog, so step 4 applies to it as well. If the window
+then says "The agent could not start: another Perfy agent runs in this session", end `perfy-agent.exe` in Task Manager
+(Details), or sign out and in. Microsoft documents that Restart Manager does not close programs in another user's
+session: the agent of another signed-in user (fast user switching) stays until that user's Perfy window starts the
+agent, or until that user signs out and in.
+The staged upgrade (section 5.1) closes the agent through Restart Manager as well.
 
 Windows Installer registers the folder the package was opened from as the product's source. Perfy embeds its files
 in the package, Windows keeps the complete package in `C:\Windows\Installer`, and repair runs no Perfy action, so a
@@ -159,12 +204,33 @@ is to confirm this (pending). Until then, keep the package: a repair that needs 
 1612. [design/architecture.md](design/architecture.md) §7.5 describes the residual risk of a user-writable source
 folder (accepted, DEC-115).
 
-A feature change outside these steps needs `PERFY_RECONFIGURE=1`, and a repair runs no Perfy custom action. A repair
-after the staging folder was removed (7 days) fails with error 1612. Use a staged upgrade instead.
+A feature change from a command line needs `PERFY_RECONFIGURE=1` (Modify's Change sets it), and a repair runs no
+Perfy custom action. A repair of a product installed by a staged step after the staging folder was removed (7 days)
+fails with error 1612. Use a staged upgrade instead.
 
-## 6. Uninstall
+## 6. Change, repair or remove (Settings > Apps)
 
-Stage one of the two uninstall steps (no payload) and paste the bootstrap into an elevated `pwsh -NoProfile` window:
+DEC-194. Settings > Apps > Perfy offers Modify and Uninstall (Control Panel's Programs and Features also Repair).
+Modify opens "Change, repair or remove Perfy"; each choice asks Windows for administrator approval:
+
+| Choice | Does | Keeps |
+|---|---|---|
+| **Change components** | adds or removes Frame timing and the hardware sensors service as checked (the hardware sensors box shows when its prerequisite is found or the service is installed) | everything else |
+| **Repair** | restores Perfy's files, registry values, shortcut and services; no Perfy setup action runs (architecture.md §7.5), so group memberships, the data folder's permissions and the reader are not re-checked | the components, the reader, the settings and the data |
+| **Remove Perfy** | removes Perfy as `msi-uninstall` below; with **Also delete Perfy's recorded data and settings** checked, also `C:\ProgramData\Perfy` (as `msi-uninstall-purge`) | the per-user files below |
+
+For an account that is not an administrator, Windows runs this page without asking for approval; Change
+components and the data box are then disabled, and the page says to use **Change components** in Perfy's window
+instead: Settings, Installation, **Change components** asks for an administrator's approval (an administrator's name
+and password on a standard account) and opens the same page with every choice. The package refuses a feature change,
+`PERFY_RECONFIGURE` or `PERFY_PURGE` from a command line of such an account too (211c, MSI-T25); Repair stays
+available.
+
+Uninstall in Settings removes Perfy and keeps `C:\ProgramData\Perfy`; the last page of Remove says so. To delete the
+data afterwards, delete that folder from an administrator window, or use Modify, Remove with the box checked instead.
+
+The staged steps do the same for scripted runs. Stage one of the two uninstall steps (no payload) and paste the
+bootstrap into an elevated `pwsh -NoProfile` window:
 
 | Step | Removes | Keeps |
 |---|---|---|
@@ -175,14 +241,39 @@ Both steps keep the per-user files: the window's preferences `%APPDATA%\Perfy\ui
 `%LOCALAPPDATA%\Perfy\logs`. Delete them by hand if needed. The Ryzen Master SDK and PawnIO are separate products;
 uninstall them from Windows Settings.
 
+An older version installed after `msi-uninstall` keeps the data, but a version without the Keep everything history
+choice (DEC-193) rejects its settings file and prunes the data kept under Keep everything to its own default at the
+first nightly maintenance: raw samples older than 30 days and 1-minute rollups older than a year are deleted.
+
 ## 7. When something fails
 
+- A double-clicked setup that stops shows the reason in a message, then "Perfy setup stopped": if setup had started
+  changing the PC, Windows Installer undid those changes. To keep a log, start it from a normal window with
+  `msiexec /i <package> /l*vx <folder>\setup.log`.
 - Exit code 2: the result JSON `results\msi-<step>-<UTC>.json` names the failed precondition, and nothing was
   changed.
 - Exit code 1: the result JSON names the failed check, and `results\msi-<step>.log` is the verbose msiexec log.
 - A source shown as unavailable: Sensors & coverage gives the reason, such as a missing component, a stopped broker
   or no agent in the session.
 - The next staged run removes staging folders older than 7 days.
+- A Windows Installer rollback policy (`DisableRollback`) refuses an install, an upgrade or a change ("Perfy is not
+  installed or changed while it is off"); uninstalling still works.
+- The install ends with error 1920 ("Service 'Perfy' failed to start") and is rolled back: the collector service
+  refused to start, and the rollback removes `C:\ProgramData\Perfy`, its log included. The reason stays in the
+  Windows event logs. The System log's event 7024 gives the service's own exit code, but Windows prints it with the
+  unrelated system message of the same number (code 3 reads "The system cannot find the path specified"); use the
+  table below. Perfy's own Application event holds the exact reason as text, readable even after the rollback:
+  `Get-WinEvent -LogName Application -MaxEvents 5000 | Where-Object ProviderName -eq 'Perfy' | Select-Object -First 1 | ForEach-Object { $_.Properties.Value }`.
+
+  | Code | Shown by Windows as | Meaning (`perfy-collector`, `service::exit`) |
+  |---|---|---|
+  | 1 | Incorrect function | The service host failed or stopped with an error (logged) |
+  | 2 | The system cannot find the file specified | The service token holds a privilege other than SeChangeNotifyPrivilege |
+  | 3 | The system cannot find the path specified | Image check: not `C:\Program Files\Perfy\perfy-collector.exe`, or the file or a folder above it is writable by non-administrators |
+  | 4 | The system cannot open the file | `C:\ProgramData\Perfy`, `data` or `logs` differs from the installed permissions or is a link |
+  | 5 | Access is denied | No valid reader account in `HKLM\SOFTWARE\Perfy` (`ReaderSid`) |
+  | 6 | The handle is invalid | A process mitigation could not be set |
+  | 7 | The storage control blocks were destroyed | `HKLM\SOFTWARE\Perfy` is writable by non-administrators or has an untrusted owner |
 
 Design references: [architecture.md §7](design/architecture.md) (installer),
 [security-architecture.md](design/security-architecture.md) (accounts, pipes, checks of the vendor components),

@@ -1,17 +1,20 @@
-//! The cooler source (M9.9, sensors.md §11, gate item SG5-06): the NZXT Kraken 2023's status reports, read from its
-//! vendor-defined HID interface in the reader's session.
+//! The cooler source (M9.9, sensors.md §11, gate item SG5-06): the status reports of an NZXT Kraken of the models
+//! in `perfy_model::board::kraken::MODELS`, read from its vendor-defined HID interface in the reader's session.
 //!
-//! The cooler sends a status report by itself about every 300 ms (measured on this machine on 2026-10-05, report
-//! header 0x75 0x02), so the agent only reads: the interface is opened with read access only
+//! The Kraken 2023 sends a status report by itself about every 300 ms (measured, read passively; report header
+//! 0x75 0x02), so the agent only reads: the interface is opened with read access only
 //! (`perfy_win::hid::HidDevice::open`), nothing is ever written to the cooler, and no setting changes. Each poll
-//! drains the reports
-//! the HID driver buffered (without waiting), decodes them with `perfy_model::board::kraken::status`, and once a
-//! second sends the latest decoded values, with the QPC time of the read.
+//! drains the reports the HID driver buffered (without waiting), decodes them with
+//! `perfy_model::board::kraken::status` (one layout for every listed model), and once a second sends the latest
+//! decoded values, with the QPC time of the read. The other listed models send their report in answer to a
+//! request, according to the sources, and Perfy sends none *(unverified)*.
 //!
-//! The source reports its state as `CoolerStatus`: `Unavailable{NotPresent}` without a Kraken 2023,
-//! `Unavailable{Transient}` after a read error or 10 s without a status report (the interface is then closed and
-//! opened again after a backoff of 1 s doubling to 60 s, reset by a report, BC-91), `Ok` while reports arrive. Every
-//! state is sent again after a reconnection.
+//! The source reports its state as `CoolerStatus`: `Unavailable{NotPresent}` without a listed Kraken (an NZXT
+//! product of any other ID is never opened), `Unavailable{Transient}` after a read error or 10 s without a status
+//! report once one arrived, `Degraded{NotSupported}` naming the model when the cooler has sent no status report in
+//! its first 10 s (not an error: Perfy does not ask for one), `Ok` while reports arrive. After the error and the
+//! silent states the interface is closed and opened again after a backoff of 1 s doubling to 60 s, reset by a
+//! report (BC-91). Every state is sent again after a reconnection.
 
 use crate::link::Source;
 use perfy_model::board::kraken;
@@ -37,10 +40,23 @@ pub trait Reports {
     fn next(&mut self) -> Result<Option<Vec<u8>>, String>;
 }
 
-/// Opens the cooler's interface.
-pub type Opener = Box<dyn FnMut() -> Result<Box<dyn Reports>, (ReasonCode, String)>>;
+/// An opened cooler: its model's name (`perfy_model::board::kraken::MODELS`) and its interface.
+pub struct Opened {
+    pub model: &'static str,
+    pub reports: Box<dyn Reports>,
+}
 
-/// The real interface: the Kraken 2023's vendor HID collection, opened as the user.
+/// Opens the cooler's interface.
+pub type Opener = Box<dyn FnMut() -> Result<Opened, (ReasonCode, String)>>;
+
+/// The detail of the source without a listed Kraken.
+pub const NO_KRAKEN: &str = "no supported NZXT Kraken";
+
+/// What the detail of a present cooler that has sent no status report says after its model's name.
+pub const NO_REPORT_YET: &str =
+    "no status report from the cooler yet; Perfy does not ask the cooler for one";
+
+/// The real interface: a Kraken's vendor HID collection, opened as the user.
 struct HidReports(perfy_win::hid::HidDevice);
 
 impl Reports for HidReports {
@@ -49,17 +65,27 @@ impl Reports for HidReports {
     }
 }
 
-/// Opens the first vendor-defined HID collection (usage page 0xFF00 or above) of the Kraken 2023.
-pub fn open_kraken() -> Result<Box<dyn Reports>, (ReasonCode, String)> {
-    let found = perfy_win::hid::find(kraken::VENDOR_ID, kraken::PRODUCT_ID)
-        .map_err(|e| (ReasonCode::Transient, format!("HID interfaces: {e}")))?;
-    let info = found
+/// The interface to open among `found`, with its model's name: the first vendor-defined collection (usage page
+/// 0xFF00 or above) of NZXT's vendor ID and a listed product ID; an interface of any other product is never chosen.
+pub fn pick(found: &[perfy_win::hid::HidInfo]) -> Option<(&perfy_win::hid::HidInfo, &'static str)> {
+    found
         .iter()
-        .find(|i| i.usage_page >= 0xFF00)
-        .ok_or((ReasonCode::NotPresent, "no NZXT Kraken 2023".to_owned()))?;
+        .filter(|i| i.vendor_id == kraken::VENDOR_ID && i.usage_page >= 0xFF00)
+        .find_map(|i| Some((i, kraken::model(i.product_id)?)))
+}
+
+/// Opens the first vendor-defined HID collection of a listed Kraken ([`pick`]) for reading only.
+pub fn open_kraken() -> Result<Opened, (ReasonCode, String)> {
+    let ids: Vec<u16> = kraken::MODELS.iter().map(|(id, _)| *id).collect();
+    let found = perfy_win::hid::find(kraken::VENDOR_ID, &ids)
+        .map_err(|e| (ReasonCode::Transient, format!("HID interfaces: {e}")))?;
+    let (info, model) = pick(&found).ok_or((ReasonCode::NotPresent, NO_KRAKEN.to_owned()))?;
     let device = perfy_win::hid::HidDevice::open(info)
-        .map_err(|e| (ReasonCode::Transient, format!("the Kraken interface: {e}")))?;
-    Ok(Box::new(HidReports(device)))
+        .map_err(|e| (ReasonCode::Transient, format!("{model}: {e}")))?;
+    Ok(Opened {
+        model,
+        reports: Box::new(HidReports(device)),
+    })
 }
 
 /// The cooler values of a decoded report, in metric order (absent fields left out).
@@ -86,6 +112,11 @@ pub struct CoolerSource {
     open: Opener,
     qpc: Box<dyn Fn() -> u64>,
     device: Option<Box<dyn Reports>>,
+    /// The open cooler's model.
+    model: &'static str,
+    /// Whether a status report was ever decoded: silence afterwards is a fault, before it the cooler waits for a
+    /// request Perfy does not send.
+    heard: bool,
     next_open: Option<Instant>,
     backoff: Duration,
     /// The latest decoded report: when it was read, its QPC time and its values.
@@ -102,6 +133,8 @@ impl CoolerSource {
             open,
             qpc,
             device: None,
+            model: "",
+            heard: false,
             next_open: None,
             backoff: BACKOFF_FIRST,
             latest: None,
@@ -120,12 +153,17 @@ impl CoolerSource {
         CoolerSource::new(Box::new(open_kraken), Box::new(perfy_win::clock::qpc_now))
     }
 
-    /// Closes the interface after a failure and waits before the next open (doubling, BC-91).
-    fn fail(&mut self, now: Instant, reason: ReasonCode, detail: String) {
+    /// Closes the interface and waits before the next open (doubling, BC-91).
+    fn close(&mut self, now: Instant) {
         self.device = None;
         self.opened_at = None;
         self.next_open = Some(now + self.backoff);
         self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
+    }
+
+    /// Closes the interface after a failure.
+    fn fail(&mut self, now: Instant, reason: ReasonCode, detail: String) {
+        self.close(now);
         self.status = SourceStatus::Unavailable { reason, detail };
     }
 
@@ -139,6 +177,7 @@ impl CoolerSource {
                 Ok(Some(report)) => {
                     if let Some(s) = kraken::status(&report) {
                         self.latest = Some((now, (self.qpc)(), values(&s)));
+                        self.heard = true;
                     }
                 }
                 Ok(None) => break,
@@ -159,11 +198,21 @@ impl CoolerSource {
             .max(self.opened_at)
             .unwrap_or(now);
         if now.saturating_duration_since(last) >= SILENCE {
-            self.fail(
-                now,
-                ReasonCode::Transient,
-                "no status report for 10 s".to_owned(),
-            );
+            if self.heard {
+                self.fail(
+                    now,
+                    ReasonCode::Transient,
+                    "no status report for 10 s".to_owned(),
+                );
+            } else {
+                // Present, never heard: a cooler that waits for a status request (not an error).
+                let detail = format!("{}: {NO_REPORT_YET}", self.model);
+                self.close(now);
+                self.status = SourceStatus::Degraded {
+                    reason: ReasonCode::NotSupported,
+                    detail,
+                };
+            }
         } else if self.latest.as_ref().is_some_and(|(t, _, _)| *t == now) {
             self.backoff = BACKOFF_FIRST;
             self.status = SourceStatus::Ok;
@@ -175,8 +224,9 @@ impl Source for CoolerSource {
     fn poll(&mut self, now: Instant, out: &mut Vec<AgentMessage>) {
         if self.device.is_none() && self.next_open.is_none_or(|t| now >= t) {
             match (self.open)() {
-                Ok(device) => {
-                    self.device = Some(device);
+                Ok(opened) => {
+                    self.device = Some(opened.reports);
+                    self.model = opened.model;
                     self.opened_at = Some(now);
                     self.next_open = None;
                 }
@@ -216,7 +266,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::rc::Rc;
 
-    /// The unsolicited report of this machine's cooler (status fields of the live read, other bytes zero).
+    /// An unsolicited status report (header 0x75 0x02; status fields of a live read, other bytes zero).
     fn report() -> Vec<u8> {
         let mut r = vec![0u8; 64];
         r[..2].copy_from_slice(&[0x75, 0x02]);
@@ -237,19 +287,186 @@ mod tests {
         }
     }
 
-    fn source(present: bool) -> (CoolerSource, Queue, Rc<RefCell<u32>>) {
+    /// A source whose opener finds a cooler of `model` (none for `None`), its read queue and its open count.
+    fn source_of(model: Option<&'static str>) -> (CoolerSource, Queue, Rc<RefCell<u32>>) {
         let queue: Queue = Rc::new(RefCell::new(VecDeque::new()));
         let opens = Rc::new(RefCell::new(0u32));
         let (q, o) = (Rc::clone(&queue), Rc::clone(&opens));
         let open: Opener = Box::new(move || {
             *o.borrow_mut() += 1;
-            if present {
-                Ok(Box::new(Script(Rc::clone(&q))) as Box<dyn Reports>)
-            } else {
-                Err((ReasonCode::NotPresent, "no NZXT Kraken 2023".to_owned()))
+            match model {
+                Some(model) => Ok(Opened {
+                    model,
+                    reports: Box::new(Script(Rc::clone(&q))),
+                }),
+                None => Err((ReasonCode::NotPresent, NO_KRAKEN.to_owned())),
             }
         });
         (CoolerSource::new(open, Box::new(|| 42)), queue, opens)
+    }
+
+    fn source(present: bool) -> (CoolerSource, Queue, Rc<RefCell<u32>>) {
+        source_of(present.then_some("NZXT Kraken 2024 Elite RGB"))
+    }
+
+    /// A HID interface of NZXT's vendor ID for the selection tests.
+    fn interface(product_id: u16, usage_page: u16) -> perfy_win::hid::HidInfo {
+        perfy_win::hid::HidInfo {
+            path: vec![0],
+            vendor_id: kraken::VENDOR_ID,
+            product_id,
+            version: 0x0100,
+            usage_page,
+            usage: 1,
+            input_len: 64,
+            output_len: 64,
+            feature_len: 64,
+        }
+    }
+
+    /// Every listed model's vendor collection is chosen and named after its product ID (sensors.md §11).
+    #[test]
+    fn each_listed_kraken_is_opened_under_its_model_name() {
+        let chosen: Vec<(u16, Option<(u16, &str)>)> = kraken::MODELS
+            .iter()
+            .map(|(id, _)| {
+                let found = [interface(*id, 0x0001), interface(*id, 0xFF00)];
+                (*id, pick(&found).map(|(i, model)| (i.usage_page, model)))
+            })
+            .collect();
+        assert_eq!(
+            chosen,
+            [
+                (0x300E, Some((0xFF00, "NZXT Kraken 2023"))),
+                (0x300C, Some((0xFF00, "NZXT Kraken 2023 Elite"))),
+                (0x3012, Some((0xFF00, "NZXT Kraken 2024 Elite RGB"))),
+                (0x3014, Some((0xFF00, "NZXT Kraken 2024 Plus"))),
+                (0x3008, Some((0xFF00, "NZXT Kraken Z53/Z63/Z73"))),
+            ]
+        );
+    }
+
+    /// An NZXT product that is not listed (the X53/X63/X73 at 0x2007 and 0x2014, which stream only after an
+    /// initialisation command; any other ID), a listed ID of another vendor and a listed Kraken's non-vendor
+    /// collection are never opened.
+    #[test]
+    fn an_unlisted_product_is_not_opened() {
+        let mut other_vendor = interface(0x300E, 0xFF00);
+        other_vendor.vendor_id = 0x1234;
+        let found = [
+            interface(0x2007, 0xFF00),
+            interface(0x2014, 0xFF00),
+            interface(0x300D, 0xFF00),
+            interface(0x0000, 0xFF00),
+            other_vendor,
+            interface(0x300C, 0x0001),
+        ];
+        assert_eq!(pick(&found), None);
+    }
+
+    /// Every listed model decodes the same report to the same values: one decoder for the family.
+    #[test]
+    fn every_model_reads_the_same_report_alike() {
+        let samples: Vec<Vec<CoolerValue>> = kraken::MODELS
+            .iter()
+            .map(|(_, model)| {
+                let (mut s, q, _) = source_of(Some(model));
+                q.borrow_mut().push_back(Ok(Some(report())));
+                let mut out = Vec::new();
+                s.poll(Instant::now(), &mut out);
+                out.into_iter()
+                    .find_map(|m| match m {
+                        AgentMessage::Cooler(c) => Some(c.values),
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(samples.len(), kraken::MODELS.len());
+        assert_eq!(samples[0].len(), 5, "{samples:?}");
+        assert!(samples.iter().all(|v| *v == samples[0]), "{samples:?}");
+    }
+
+    /// A listed cooler that sends no status report (one that waits for the request Perfy does not send) is
+    /// Degraded, not an error: the detail names the model and says why; no values are sent; the state stays
+    /// the same across the reopenings until a report arrives.
+    #[test]
+    fn a_present_cooler_without_reports_is_degraded_and_named() {
+        let (mut s, q, opens) = source_of(Some("NZXT Kraken 2024 Elite RGB"));
+        let t = Instant::now();
+        let mut out = Vec::new();
+        for secs in 0..=40 {
+            s.poll(t + Duration::from_secs(secs), &mut out);
+        }
+        let statuses: Vec<&SourceStatus> = out
+            .iter()
+            .filter_map(|m| match m {
+                AgentMessage::CoolerStatus(st) => Some(st),
+                _ => None,
+            })
+            .collect();
+        let silent = SourceStatus::Degraded {
+            reason: ReasonCode::NotSupported,
+            detail: "NZXT Kraken 2024 Elite RGB: no status report from the cooler yet; Perfy does not ask the \
+                     cooler for one"
+                .to_owned(),
+        };
+        assert_eq!(statuses.last(), Some(&&silent), "{statuses:?}");
+        assert_eq!(
+            statuses.iter().filter(|st| ***st == silent).count(),
+            1,
+            "sent once: {statuses:?}"
+        );
+        assert!(!out.iter().any(|m| matches!(m, AgentMessage::Cooler(_))));
+        assert!(*opens.borrow() >= 2, "opened again after a backoff");
+        out.clear();
+        q.borrow_mut().push_back(Ok(Some(report())));
+        for secs in 41..=130 {
+            s.poll(t + Duration::from_secs(secs), &mut out);
+            if out.iter().any(|m| matches!(m, AgentMessage::Cooler(_))) {
+                break;
+            }
+        }
+        assert!(
+            out.contains(&AgentMessage::CoolerStatus(SourceStatus::Ok)),
+            "{out:?}"
+        );
+    }
+
+    /// Garbage, short, empty and all-ones reports, with or without the status header, never panic the source;
+    /// a report it cannot decode sends no values.
+    #[test]
+    fn garbage_reports_never_panic() {
+        let (mut s, q, _) = source(true);
+        let t = Instant::now();
+        let mut out = Vec::new();
+        let mut step = 0u64;
+        for len in 0..=80usize {
+            for fill in [0x00u8, 0x75, 0xFF] {
+                for header in [None, Some([0x75u8, 0x01]), Some([0x75, 0x02])] {
+                    let mut r = vec![fill; len];
+                    if let Some(h) = header {
+                        for (b, v) in r.iter_mut().zip(h) {
+                            *b = v;
+                        }
+                    }
+                    q.borrow_mut().push_back(Ok(Some(r)));
+                    step += 1;
+                    s.poll(t + Duration::from_millis(step), &mut out);
+                }
+            }
+        }
+        for m in &out {
+            if let AgentMessage::Cooler(c) = m {
+                assert!(c.values.iter().all(|v| v.value.is_finite()), "{c:?}");
+            }
+        }
+        let (mut s, q, _) = source(true);
+        let mut out = Vec::new();
+        q.borrow_mut().push_back(Ok(Some(vec![0x11; 64])));
+        q.borrow_mut().push_back(Ok(Some(Vec::new())));
+        s.poll(t, &mut out);
+        assert!(!out.iter().any(|m| matches!(m, AgentMessage::Cooler(_))));
     }
 
     #[test]
@@ -286,7 +503,7 @@ mod tests {
             out,
             [AgentMessage::CoolerStatus(SourceStatus::Unavailable {
                 reason: ReasonCode::NotPresent,
-                detail: "no NZXT Kraken 2023".to_owned()
+                detail: "no supported NZXT Kraken".to_owned()
             })]
         );
         for ms in [500, 1000, 2000, 3000, 7000] {
@@ -358,6 +575,8 @@ mod tests {
             ("logging.rs", include_str!("logging.rs")),
             ("main.rs", include_str!("main.rs")),
             ("nvidia.rs", include_str!("nvidia.rs")),
+            ("preflight.rs", include_str!("preflight.rs")),
+            ("preflight_tests.rs", include_str!("preflight_tests.rs")),
             ("source_scan_tests.rs", include_str!("source_scan_tests.rs")),
             ("sources.rs", include_str!("sources.rs")),
             ("supervisor.rs", include_str!("supervisor.rs")),
@@ -403,8 +622,8 @@ mod tests {
         }
     }
 
-    /// M9.9 live, as the user: the real source opens this machine's Kraken 2023 and reports its values within a
-    /// few seconds; nothing is written to the cooler.
+    /// M9.9 live, as the user: the real source opens the listed Kraken of the PC the hardware tier runs on and
+    /// reports its values within a few seconds; nothing is written to the cooler.
     #[test]
     fn hw_the_real_source_reads_the_kraken() {
         let mut s = CoolerSource::real();

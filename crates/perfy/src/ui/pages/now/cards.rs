@@ -158,6 +158,17 @@ pub use crate::ui::tone::AGENT_SOURCES;
 /// and the Start button are said once, in Now's no-agent banner (UIR-18).
 pub const NEEDS_AGENT: &str = "Needs the Perfy agent";
 
+/// What the Frames tile and card say while PresentMon reports `NotPresent`: the setup's Frame timing component is
+/// not installed (Sensors & coverage says what installing it adds).
+pub const FRAME_TIMING_NOT_INSTALLED: &str = "Frame timing is not installed";
+
+/// What a line of a broker source says when the status does not list it: the service lists the broker's sources
+/// whenever the broker service is installed (`source_names::BROKER_SOURCES`).
+pub const BROKER_NOT_INSTALLED: &str = "Hardware sensors service not installed";
+
+/// What the cooler line says while a listed Kraken has sent no status report (Perfy does not ask for one).
+pub const KRAKEN_NO_REPORT: &str = "no status report from the cooler yet";
+
 /// A short phrase for a source that is not Ok, with the action when there is one.
 pub fn reason_phrase(source: &str, reason: Option<ReasonCode>) -> String {
     let pawnio = source == "pawnio";
@@ -167,10 +178,16 @@ pub fn reason_phrase(source: &str, reason: Option<ReasonCode>) -> String {
         Some(ReasonCode::NoAgentInSession) => NEEDS_AGENT,
         Some(ReasonCode::NotPresent) if pawnio => "PawnIO not configured",
         Some(ReasonCode::NotPresent) if source == "kraken" => "no NZXT Kraken found",
+        // A listed Kraken that sends no status report by itself (`perfy_agent::cooler`).
+        Some(ReasonCode::NotSupported) if source == "kraken" => KRAKEN_NO_REPORT,
+        // T4-UI: PresentMon's NotPresent is the Frame timing feature not installed, not a missing device.
+        Some(ReasonCode::NotPresent) if source == "presentmon" => "not installed",
         Some(ReasonCode::DriverNotRunning) if pawnio => "PawnIO driver not running",
         Some(ReasonCode::ExposedToNonAdmins) => {
             "PawnIO is open to non-administrators: reinstall it without that option"
         }
+        // #181: the development console host started without `--frame-target`.
+        Some(ReasonCode::DisabledByConfig) if source == "presentmon" => "no --frame-target given",
         Some(ReasonCode::DisabledByConfig) => "disabled in config.toml",
         Some(ReasonCode::BuiltWithoutFeature) => "not part of this build",
         Some(ReasonCode::VendorRuntimeMissing) => "vendor runtime not installed",
@@ -266,12 +283,26 @@ pub fn absence_reason(model: &Model, source: &str) -> String {
     }
     match model.source_status(source) {
         None if model.status.is_none() => "waiting for the service's status".to_owned(),
-        None => format!(
-            "{}: not reported by this service",
-            crate::ui::source_names::display_name(source)
-        ),
+        // T4-UI: the cause of a missing entry from what is known (`source_names::unlisted`).
+        None => {
+            let name = crate::ui::source_names::display_name(source);
+            let no_agent = model.status.as_ref().is_some_and(|s| s.no_agent_in_session);
+            match crate::ui::source_names::unlisted(source, no_agent) {
+                crate::ui::source_names::Unlisted::NoAgent => NEEDS_AGENT.to_owned(),
+                crate::ui::source_names::Unlisted::BrokerNotInstalled => {
+                    format!("{name}: {BROKER_NOT_INSTALLED}")
+                }
+                crate::ui::source_names::Unlisted::NotInThisService => {
+                    format!("{name}: not reported by this service")
+                }
+            }
+        }
         Some(SourceStatus::Ok) if source == "presentmon" => {
             "no capture running: a capture starts when a game is in the foreground".to_owned()
+        }
+        // T4-UI: it read "Frame timing (PresentMon): the device or data source is not present".
+        Some(st) if source == "presentmon" && st.reason() == Some(ReasonCode::NotPresent) => {
+            FRAME_TIMING_NOT_INSTALLED.to_owned()
         }
         // BC-331: "yet" only while nothing came since the connection; the source by its display name, without
         // the status word Ok.
@@ -575,13 +606,14 @@ fn frame_rows(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
     }
 }
 
-/// The board note on a board whose profile was compared with HWiNFO (sensors.md §10.1).
-pub const BOARD_CHECKED: &str = "Values are checked against HWiNFO for this board";
+/// The board note on an MSI 800-series board, the family whose layout was compared with HWiNFO on one of its boards
+/// (sensors.md §10.1).
+pub const BOARD_CHECKED: &str = "Input names follow the layout of MSI's 800-series boards, checked against HWiNFO on one of them";
 /// The board note on any other board: the names are the probable layout of the MSI boards.
 pub const BOARD_UNCHECKED: &str = "Input names follow the MSI board layout; they are unverified until compared with the BIOS monitor";
 
-/// The note under the board's values (BC-287): checked against HWiNFO when the inventory's board is one of the
-/// profile's checked boards, otherwise the probable layout.
+/// The note under the board's values (BC-287): the checked family's layout when the inventory's board is an MSI
+/// 800-series board (`support::checked_board_family`), otherwise the probable layout.
 pub fn board_note_text(model: &Model) -> &'static str {
     let product = model
         .inventory
@@ -589,10 +621,7 @@ pub fn board_note_text(model: &Model) -> &'static str {
         .and_then(Option::as_ref)
         .and_then(|i| i.items.iter().find(|i| i.key.as_str() == "board.product"))
         .map(|i| i.value.as_str());
-    let checked = product
-        .and_then(perfy_analyze::advice::boards::ms_code)
-        .is_some_and(|code| perfy_model::board::nct6687::MSI_CHECKED.contains(&code.as_str()));
-    if checked {
+    if crate::ui::support::checked_board_family(product) {
         BOARD_CHECKED
     } else {
         BOARD_UNCHECKED
@@ -913,21 +942,25 @@ fn device_not_present(model: &Model, source: &str) -> bool {
 }
 
 /// Whether `e` brings nothing on this CPU (CP2-11 G2, G3; H2-16: Now says nothing about what the PC cannot have):
-/// on Intel the Ryzen Master SDK, AMD's (cpu-support.md §4.5), and PawnIO's DIMM temperatures, which Perfy reads
-/// through AMD chipsets only so far. Sensors & coverage keeps the reasons; an unknown vendor keeps the lines.
-fn not_for_this_cpu(intel: bool, e: &Expected) -> bool {
-    intel && (e.source == "rmsdk" || (e.domain == Domain::Memory && e.source == "pawnio"))
+/// on a CPU that is not AMD's (Intel or another named vendor; item 211 added the others) the Ryzen Master SDK, AMD's
+/// (cpu-support.md §4.5), and PawnIO's DIMM temperatures, which Perfy reads through AMD chipsets only so far. Sensors
+/// & coverage keeps the reasons; an unknown vendor keeps the lines.
+fn not_for_this_cpu(not_amd: bool, e: &Expected) -> bool {
+    not_amd && (e.source == "rmsdk" || (e.domain == Domain::Memory && e.source == "pawnio"))
 }
 
 /// The expected sources of `domain` whose absence Now says in a line: they deliver nothing fresh, the capture did not
 /// just end, something is missing from them, and they are not a device the PC does not have, nor a source that
 /// brings nothing on this CPU ([`not_for_this_cpu`]).
 fn absent_sources(model: &Model, domain: Domain) -> Vec<(&'static Expected, String)> {
-    let intel = model.cpu_facts().vendor() == crate::ui::cpu_view::Vendor::Intel;
+    let not_amd = matches!(
+        model.cpu_facts().vendor(),
+        crate::ui::cpu_view::Vendor::Intel | crate::ui::cpu_view::Vendor::Other
+    );
     EXPECTED
         .iter()
         .filter(|e| e.domain == domain)
-        .filter(|e| !not_for_this_cpu(intel, e))
+        .filter(|e| !not_for_this_cpu(not_amd, e))
         .filter(|e| !delivers(model, domain, e.source))
         // BC-302: the line about the capture that ended says it.
         .filter(|e| !(e.source == "presentmon" && capture_ended(model).is_some()))
@@ -948,10 +981,8 @@ pub(super) fn absences(ui: &mut egui::Ui, model: &Model, domain: Domain) {
         // source without a recent reading) or a failure, in the colour of the source's rows.
         let tone = crate::ui::tone::absence_tone(model, e.source);
         let reason = absence_reason(model, e.source);
-        ui.horizontal_wrapped(|ui| {
-            if tone != Tone::Weak {
-                widgets::dot(ui, tone.colour(ui));
-            }
+        // A hanging indent (DEC-174): a line that wraps continues under its text, not under its dot.
+        widgets::with_dot(ui, (tone != Tone::Weak).then(|| tone.colour(ui)), |ui| {
             ui.label(RichText::new(format!("{what}:")).weak());
             if tone == Tone::Weak {
                 weak_value(ui, &what, &reason);
@@ -974,19 +1005,14 @@ pub enum Gone {
     Stopped { age_us: i64 },
 }
 
-/// The text of a device without readings ([`Gone::Never`]).
-pub const NO_ACTIVITY_DATA: &str = "no activity data";
+/// The start of a card's line of gone devices (row 139): "Not connected: USB DISK 2.0, Kingston DataTraveler Exodia".
+pub const NOT_CONNECTED: &str = "Not connected";
 
-/// The hover text of a [`Gone::Never`] line.
-pub const GONE_NEVER_HOVER: &str = "The service has read nothing from this device since the window connected: a \
-                                    drive or card reader without media, a virtual disk that is not attached, or a \
-                                    device removed earlier. Its values appear by themselves when it reports; \
-                                    History keeps its earlier readings.";
-
-/// The hover text of a [`Gone::Stopped`] line.
-pub const GONE_STOPPED_HOVER: &str = "The service stopped reading this device while it keeps reading the others: \
-                                      unplugged, ejected or turned off. Its values come back by themselves when it \
-                                      reports again; History keeps its readings.";
+/// The end of the hover text of the line of gone devices, after one line per device.
+pub const GONE_HOVER: &str = "The service reads nothing from these devices while it keeps reading the others: \
+                              unplugged, ejected or turned off, a card reader without media, or a virtual disk that \
+                              is not attached. Each comes back by itself when it reports again; Measurements keeps \
+                              their earlier readings.";
 
 /// The devices whose readings can stop without a fault: drives, network adapters and GPUs.
 fn lists_devices(domain: Domain) -> bool {
@@ -1041,36 +1067,82 @@ pub fn gone(model: &Model, series: &[&SeriesInfo]) -> Option<Gone> {
     Some(Gone::Stopped { age_us })
 }
 
-/// The line of a gone device: "no activity data", "not connected (no reading for 6 min 14 s)".
-pub fn gone_text(gone: Gone) -> String {
+/// Whether the device of `series` waits, in the first seconds of a connection ([`crate::ui::tone::starting`] or no
+/// data yet), for a current reading: none of its series has a current sample (none, or only old ones). It is drawn
+/// neither as rows nor on the line of gone devices until it reads (then its rows) or the start ends (then
+/// [`gone`]): a USB stick seen earlier showed its rows for those seconds and then folded into "Not connected"; it
+/// now goes straight to the line (the user, 2026-11-09). Not while disconnected (DEC-119 keeps the last rows).
+pub fn pending(model: &Model, series: &[&SeriesInfo]) -> bool {
+    !series.is_empty() && series.iter().all(|s| model.awaiting_first_reading(s))
+}
+
+/// What the hover text says of one gone device: "no reading since the window connected", "no reading for 6 min
+/// 14 s".
+pub fn gone_detail(gone: Gone) -> String {
     match gone {
-        Gone::Never => NO_ACTIVITY_DATA.to_owned(),
+        Gone::Never => "no reading since the window connected".to_owned(),
         // A duration text does not depend on the number style.
         Gone::Stopped { age_us } => format!(
-            "not connected (no reading for {})",
+            "no reading for {}",
             FormatProfile::en_us().duration(age_us as f64 / 1e6)
         ),
     }
 }
 
-/// The accessible name of a gone device's line: "USB stick status".
-pub fn gone_name(title: &str) -> String {
-    format!("{title} status")
+/// The accessible name of a card's line of gone devices: "Disks not connected".
+pub fn gone_summary_name(domain: Domain) -> String {
+    format!("{} {}", domain.title(), NOT_CONNECTED.to_lowercase())
 }
 
-/// One weak line for a gone device, in place of its block (LC-01): "USB stick: not connected (no reading
-/// for 6 min 14 s)", with the hover text of its kind.
-fn gone_line(ui: &mut egui::Ui, model: &Model, domain: Domain, group: &Group<'_>, gone: Gone) {
-    let entity = group.1.first().map_or("", |s| s.desc.key.entity.as_str());
-    let title = entity_heading(model, domain, &group.0, entity).title;
-    let hover = match gone {
-        Gone::Never => GONE_NEVER_HOVER,
-        Gone::Stopped { .. } => GONE_STOPPED_HOVER,
-    };
+/// The names of the gone devices in their order, each once: two drives of one model are "USB DISK 2.0 \u{d7}2".
+pub fn gone_list(titles: &[String]) -> String {
+    let mut names: Vec<(&str, usize)> = Vec::new();
+    for title in titles {
+        match names.iter_mut().find(|(n, _)| *n == title.as_str()) {
+            Some((_, count)) => *count += 1,
+            None => names.push((title.as_str(), 1)),
+        }
+    }
+    names
+        .iter()
+        .map(|(n, count)| match count {
+            1 => (*n).to_owned(),
+            c => format!("{n} \u{d7}{c}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One weak line for all gone devices of a card, in place of their blocks (LC-01, row 139): "Not connected: USB
+/// DISK 2.0, Kingston DataTraveler Exodia"; its hover text gives each device's detail, then [`GONE_HOVER`]. A GPU or adapter
+/// the inventory no longer lists is named by its last-known name, without the "(not present)" its label carries
+/// elsewhere (LE-11, DEC-173): "Not connected: AMD Radeon 780M Graphics", else "Not connected: AMD GPU 1002:13C0".
+fn gone_summary(ui: &mut egui::Ui, model: &Model, domain: Domain, gone: &[(Group<'_>, Gone)]) {
+    if gone.is_empty() {
+        return;
+    }
+    let devices = model.device_names();
+    let titles: Vec<String> = gone
+        .iter()
+        .map(|(group, _)| {
+            let entity = group.1.first().map_or("", |s| s.desc.key.entity.as_str());
+            devices
+                .gone_title(entity)
+                .unwrap_or_else(|| entity_heading(model, domain, &group.0, entity).title)
+        })
+        .collect();
+    let mut hover: Vec<String> = titles
+        .iter()
+        .zip(gone)
+        .map(|(title, (_, g))| format!("{title}: {}", gone_detail(*g)))
+        .collect();
+    hover.push(String::new());
+    hover.push(GONE_HOVER.to_owned());
+    let hover = hover.join("\n");
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("{title}:")).weak())
-            .on_hover_text(hover);
-        weak_value(ui, &gone_name(&title), &gone_text(gone)).on_hover_text(hover);
+        ui.label(RichText::new(format!("{NOT_CONNECTED}:")).weak())
+            .on_hover_text(&hover);
+        weak_value(ui, &gone_summary_name(domain), &gone_list(&titles)).on_hover_text(&hover);
     });
 }
 
@@ -1111,9 +1183,9 @@ pub(super) fn domain_rows_where(
         })
         .filter(|(_, series)| !series.is_empty())
         .collect();
-    // LC-01 (BC-2000): a drive, adapter or GPU whose readings stopped or never came while its sources read the
-    // others (unplugged, without media, virtual) is one weak line instead of a block of warnings; one entity key at a
-    // time, as two drives of one model share their label.
+    // LC-01 (BC-2000, row 139): the drives, adapters or GPUs whose readings stopped or never came while their
+    // sources read the others (unplugged, without media, virtual) share one weak line instead of blocks of warnings;
+    // one entity key at a time, as two drives of one model share their label.
     let mut gone_groups: Vec<Group<'_>> = Vec::new();
     let mut kept: Vec<Group<'_>> = Vec::new();
     for (label, series) in groups {
@@ -1134,6 +1206,9 @@ pub(super) fn domain_rows_where(
                 .copied()
                 .filter(|s| s.desc.key.entity.as_str() == key)
                 .collect();
+            if pending(model, &of_key) {
+                continue;
+            }
             if gone(model, &of_key).is_some() {
                 gone_groups.push((label.clone(), of_key));
             } else {
@@ -1161,11 +1236,11 @@ pub(super) fn domain_rows_where(
         .into_iter()
         .partition(|(_, series)| is_idle_entity(model, series));
     group_rows(ui, model, profile, domain, part, &active);
-    for block in blocks(model, domain, &gone_groups) {
-        if let Some(g) = gone(model, &block.1) {
-            gone_line(ui, model, domain, &block, g);
-        }
-    }
+    let gone_blocks: Vec<(Group<'_>, Gone)> = blocks(model, domain, &gone_groups)
+        .into_iter()
+        .filter_map(|block| gone(model, &block.1).map(|g| (block, g)))
+        .collect();
+    gone_summary(ui, model, domain, &gone_blocks);
     if let Some(heading) = idle_heading(domain, idle.len()) {
         egui::CollapsingHeader::new(heading)
             .id_salt(("now-idle", domain.title(), part))
@@ -1228,8 +1303,8 @@ fn group_rows(
     // BC-305: the 15-minute columns only while the tables fit their column with them (still in the hover text).
     let wide = widgets::WideForm::new(("perfy-now-wide-form", "rings", domain.title()));
     let ranges = tables && wide.fits(ui);
-    // Name, value, [Min (15 min), Max (15 min)], state.
-    let columns = if ranges { 5 } else { 3 };
+    // Name, value, [the 15-minute range: min - max, DEC-177 (3)], state.
+    let columns = if ranges { 4 } else { 3 };
     // BC-600: one live-value width for all blocks of the card, so that their values end at one edge (LA-21).
     let shared = table_width(ui, profile, groups.iter().flat_map(|g| g.1.iter().copied()));
     let min_col = min_col_width(tables, ranges);
@@ -1350,6 +1425,24 @@ pub fn dimm_slot(model: &Model, address: u8) -> Option<String> {
     })
 }
 
+/// The label of an SSD's active time on the disk card (DEC-182): the share of time with a request outstanding, which
+/// on an NVMe or SATA SSD is no saturation.
+pub const REQUESTS_OUTSTANDING: &str = "Requests outstanding";
+
+/// The accessible name and label of the active time (`disk.busy`) of a drive the inventory lists as an NVMe or SATA
+/// SSD: "<drive>: Requests outstanding" (DEC-182); `None` for any other row, a hard disk and a drive of unknown
+/// class, which keep "Active time".
+fn outstanding_label(model: &Model, info: &SeriesInfo) -> Option<(String, String)> {
+    (info.metric() == "disk.busy" && model.is_solid_state_disk(info.desc.key.entity.as_str())).then(
+        || {
+            (
+                format!("{}: {REQUESTS_OUTSTANDING}", info.entity_label),
+                REQUESTS_OUTSTANDING.to_owned(),
+            )
+        },
+    )
+}
+
 /// Whether `group` is an entity with a single series, which shares its grid with the next such entities.
 fn single(domain: Domain, group: &(String, Vec<&SeriesInfo>)) -> bool {
     group.1.len() == 1 && domain != Domain::Process
@@ -1406,10 +1499,12 @@ fn entity_rows(
             continue;
         }
         let quantity = resolved.iter().find(|r| r.shown.id == info.id);
-        let (name, label) = quantity.map_or_else(
-            || (info.caption(), info.metric_label.clone()),
-            |r| (r.name(), r.label()),
-        );
+        let (name, label) = outstanding_label(model, info).unwrap_or_else(|| {
+            quantity.map_or_else(
+                || (info.caption(), info.metric_label.clone()),
+                |r| (r.name(), r.label()),
+            )
+        });
         let limit = limit_of(model, series, info, &name);
         let place = Place {
             name: &name,
@@ -1696,7 +1791,6 @@ fn row(
     if place.ranges {
         if lifetime_count(info).is_some() {
             widgets::empty_cell(ui);
-            widgets::empty_cell(ui);
         } else {
             ring_cells(ui, model, profile, (info, place.width), name);
         }
@@ -1838,8 +1932,13 @@ pub fn stats_text(
     ))
 }
 
-/// The 15-minute minimum and maximum of `info`, shown on the row `name`, as two named cells; dashes without a
-/// valid sample.
+/// The width of the 15-minute range cell for value cells of `width` points: both values and the dash between.
+pub fn range_width(width: f32) -> f32 {
+    2.0 * width + RANGE_DASH + 2.0 * RANGE_GAP
+}
+
+/// The 15-minute minimum and maximum of `info`, shown on the row `name`, in one cell in the weak colour (DEC-177
+/// (3)): "67.0 % \u{2013} 75.0 %", each value its own named node; dashes without a valid sample.
 fn ring_cells(
     ui: &mut egui::Ui,
     model: &Model,
@@ -1848,22 +1947,39 @@ fn ring_cells(
     name: &str,
 ) {
     let stats = model.ring_stats(info.id);
-    let names = ring_names(name);
-    for (name, v) in names
-        .iter()
-        .zip([stats.map(|s| s.min), stats.map(|s| s.max)])
-    {
-        // A state's code (P2, a mask of clock reasons) and a process id (LV-09) have no minimum or maximum (as in
-        // [`stats_text`]).
-        let text = v
-            .filter(|v| crate::ui::format::has_range(info.metric(), *v))
+    let [min_name, max_name] = ring_names(name);
+    // A state's code (P2, a mask of clock reasons) and a process id (LV-09) have no minimum or maximum (as in
+    // [`stats_text`]).
+    let text = |v: Option<f64>| {
+        v.filter(|v| crate::ui::format::has_range(info.metric(), *v))
             .map_or_else(
                 || "\u{2013}".to_owned(),
                 |v| profile.quantity(info.desc.unit, info.metric(), v),
-            );
-        widgets::live::cell(ui, width, |ui| widgets::named_value(ui, name, &text, false));
-    }
+            )
+    };
+    let (min, max) = (text(stats.map(|s| s.min)), text(stats.map(|s| s.max)));
+    let weak = ui.visuals().weak_text_color();
+    // Each value in a cell of its own width, right-aligned, so that neither moves when the other's text changes
+    // (BC-766).
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = RANGE_GAP;
+        widgets::live::cell(ui, width, |ui| {
+            widgets::named_value_coloured(ui, &min_name, &min, weak)
+        });
+        widgets::live::cell(ui, RANGE_DASH, |ui| {
+            ui.label(RichText::new("\u{2013}").color(weak))
+        });
+        widgets::live::cell(ui, width, |ui| {
+            widgets::named_value_coloured(ui, &max_name, &max, weak)
+        });
+    });
 }
+
+/// The width of the dash's cell between the minimum and the maximum, in points.
+const RANGE_DASH: f32 = 12.0;
+
+/// The space on each side of the dash's cell, in points.
+const RANGE_GAP: f32 = 4.0;
 
 /// The heading row of a table with the 15-minute columns: the entity's name (or a blank) above the names, a blank
 /// above the values, then the two headings.
@@ -1884,11 +2000,26 @@ fn ring_heading(
         widgets::live::head(ui, VALUE_COLUMN, width);
     });
     if ranges {
-        for i in 0..2 {
-            ring_heading_cell(ui, cx, i, None, width);
-        }
+        let (model, profile) = cx;
+        widgets::live::head(ui, &ring_span(model, profile), range_width(width))
+            .on_hover_text(range_hover(model, profile));
     }
     ui.end_row();
+}
+
+/// The hover text of the 15-minute range heading: "The lowest and highest values of the last 15 minutes", or
+/// "... since 08:05:12" while the rings cover less (LD-03).
+pub fn range_hover(model: &Model, profile: &FormatProfile) -> String {
+    let base = "The lowest and highest values of the last 15 minutes";
+    model.ring_start().map_or_else(
+        || base.to_owned(),
+        |t| {
+            base.replace(
+                "of the last 15 minutes",
+                &format!("since {}", profile.time(t)),
+            )
+        },
+    )
 }
 
 /// The widest name and value cells of a card's entity blocks (LA-21): those of the frame being drawn, and those of
@@ -2165,81 +2296,82 @@ fn entity_block(
     let entity = group.1.first().map_or("", |s| s.desc.key.entity.as_str());
     let heading = entity_heading(model, domain, &group.0, entity);
     let id = egui::Id::new(("now-block", domain.title(), part, entity));
-    // The grid's width with the frame's inner margins.
+    // The grid's width with the frame's margins and its stroke (BC-2912: without the stroke, a block 2 points too
+    // wide counted as fitting and its card overflowed its column).
     let mut taken = 0.0;
-    egui::Frame::group(ui.style())
-        .inner_margin(egui::Margin::same(6))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let block = ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
-                // The block's node exists before its rows', so that AccessKit lists them as its children.
-                let name = heading.name();
-                ui.ctx().accesskit_node_builder(id, |node| {
-                    node.set_role(egui::accesskit::Role::Group);
-                    node.set_label(name);
-                });
-                ui.horizontal(|ui| {
-                    let title = ui.label(RichText::new(&heading.title).strong());
-                    if let Some(tag) = &heading.tag {
-                        ui.label(RichText::new(tag).weak());
-                    }
-                    if let Some(hover) = &heading.hover {
-                        title.on_hover_text(hover);
-                    }
-                });
-                // LUI-28: a GPU's rows in a fixed order, its engine loads and shared memory collapsed.
-                let (main, detail) = gpu_parts(domain, group);
-                let width = grid
-                    .show(ui, |ui| {
-                        // The width the rows of this block take (`entity_rows`).
-                        let width = rows_width(ui, profile, domain, main.1.iter().copied(), shared);
-                        ring_heading(ui, (model, profile), ranges, domain, width);
-                        entity_rows(
-                            ui,
-                            model,
-                            profile,
-                            domain,
-                            std::slice::from_ref(&main),
-                            (ranges, shared),
-                        );
-                    })
-                    .response
-                    .rect
-                    .width();
-                if !detail.1.is_empty() {
-                    egui::CollapsingHeader::new(GPU_DETAILS)
-                        .id_salt(("now-gpu-details", part, entity))
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            egui::Grid::new(("now-gpu-details-grid", part, entity))
-                                .num_columns(if ranges { 5 } else { 3 })
-                                .min_col_width(min_col_width(true, ranges))
-                                .spacing(ROW_SPACING)
-                                .show(ui, |ui| {
-                                    entity_rows(
-                                        ui,
-                                        model,
-                                        profile,
-                                        domain,
-                                        std::slice::from_ref(&detail),
-                                        (ranges, shared),
-                                    );
-                                });
-                        });
-                }
-                width
-            });
-            taken = block.inner + 12.0;
-            let rect = block.response.rect;
+    let frame = crate::ui::kit::card_frame(ui).inner_margin(egui::Margin::same(6));
+    let around = frame.total_margin().sum().x;
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let block = ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
+            // The block's node exists before its rows', so that AccessKit lists them as its children.
+            let name = heading.name();
             ui.ctx().accesskit_node_builder(id, |node| {
-                node.set_bounds(egui::accesskit::Rect {
-                    x0: rect.min.x.into(),
-                    y0: rect.min.y.into(),
-                    x1: rect.max.x.into(),
-                    y1: rect.max.y.into(),
-                });
+                node.set_role(egui::accesskit::Role::Group);
+                node.set_label(name);
+            });
+            ui.horizontal(|ui| {
+                let title = ui.label(RichText::new(&heading.title).strong());
+                if let Some(tag) = &heading.tag {
+                    ui.label(RichText::new(tag).weak());
+                }
+                if let Some(hover) = &heading.hover {
+                    title.on_hover_text(hover);
+                }
+            });
+            // LUI-28: a GPU's rows in a fixed order, its engine loads and shared memory collapsed.
+            let (main, detail) = gpu_parts(domain, group);
+            let width = grid
+                .show(ui, |ui| {
+                    // The width the rows of this block take (`entity_rows`).
+                    let width = rows_width(ui, profile, domain, main.1.iter().copied(), shared);
+                    ring_heading(ui, (model, profile), ranges, domain, width);
+                    entity_rows(
+                        ui,
+                        model,
+                        profile,
+                        domain,
+                        std::slice::from_ref(&main),
+                        (ranges, shared),
+                    );
+                })
+                .response
+                .rect
+                .width();
+            if !detail.1.is_empty() {
+                egui::CollapsingHeader::new(GPU_DETAILS)
+                    .id_salt(("now-gpu-details", part, entity))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        egui::Grid::new(("now-gpu-details-grid", part, entity))
+                            .num_columns(if ranges { 4 } else { 3 })
+                            .min_col_width(min_col_width(true, ranges))
+                            .spacing(ROW_SPACING)
+                            .show(ui, |ui| {
+                                entity_rows(
+                                    ui,
+                                    model,
+                                    profile,
+                                    domain,
+                                    std::slice::from_ref(&detail),
+                                    (ranges, shared),
+                                );
+                            });
+                    });
+            }
+            width
+        });
+        taken = block.inner + around;
+        let rect = block.response.rect;
+        ui.ctx().accesskit_node_builder(id, |node| {
+            node.set_bounds(egui::accesskit::Rect {
+                x0: rect.min.x.into(),
+                y0: rect.min.y.into(),
+                x1: rect.max.x.into(),
+                y1: rect.max.y.into(),
             });
         });
+    });
     ui.add_space(4.0);
     taken
 }
@@ -2894,6 +3026,29 @@ mod interval_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 211: Now says nothing about the Ryzen Master SDK, or PawnIO's DIMM temperatures, on a CPU of a named
+    /// vendor that is not AMD (Intel or another); an AMD or unknown vendor keeps the lines.
+    #[test]
+    fn the_amd_only_sources_are_left_out_on_every_other_named_vendor() {
+        let rmsdk = EXPECTED
+            .iter()
+            .find(|e| e.source == "rmsdk")
+            .expect("rmsdk");
+        let dimm = EXPECTED
+            .iter()
+            .find(|e| e.domain == Domain::Memory && e.source == "pawnio")
+            .expect("pawnio memory");
+        let other = EXPECTED
+            .iter()
+            .find(|e| e.source != "rmsdk" && e.source != "pawnio")
+            .expect("another source");
+        for e in [rmsdk, dimm] {
+            assert!(not_for_this_cpu(true, e), "{}", e.source);
+            assert!(!not_for_this_cpu(false, e), "{}", e.source);
+        }
+        assert!(!not_for_this_cpu(true, other));
+    }
 
     /// LE-13: a hashed image name still wider than the column after the Timeline's shortening is cut once to fit,
     /// keeping its extension: "perfy_collector-fa9d65d2…...…" had two ellipses. A shortened name that fits, and plain

@@ -87,23 +87,23 @@ fn expected(reason: ReasonCode) -> bool {
 pub enum RuntimeState {
     /// Not in System32 (no AMD display driver).
     Missing,
-    /// The audited build (its hash is the recorded marker).
+    /// An audited build, with its version (its hash is one of the recorded markers).
     Audited(String),
-    /// A newer build of the audited branch within the version window, not the audited one: flagged. `doctor`
+    /// A build of the audited branch within the version window, not an audited one: flagged. `doctor`
     /// does not check its signer (the agent does before loading).
     Unaudited(String),
     /// Refused: the agent's AMD sources are off.
     Refused(String),
 }
 
-/// The signer window of a runtime whose audited hash is `audited` (the entry of `perfy_model::amd_runtime`).
+/// The signer window of a runtime whose audited hashes are `audited` (the entry of `perfy_model::amd_runtime`).
 fn amd_window(audited: &[[u8; 32]]) -> perfy_win::vendor::SignerWindow<'_> {
     use perfy_model::amd_runtime as trust;
     perfy_win::vendor::SignerWindow {
         signature: perfy_win::trust::SignatureKind::Catalog,
         signer: trust::SIGNER,
         branch: trust::BRANCH,
-        min: perfy_win::pe::FileVersion(trust::AUDITED_BUILD),
+        min: perfy_win::pe::FileVersion(trust::MIN_BUILD),
         ends_unix_s: trust::WINDOW_ENDS,
         audited,
     }
@@ -119,25 +119,22 @@ pub fn amd_runtimes() -> Vec<(String, RuntimeState)> {
         return Vec::new();
     };
     [
-        (trust::ADLX_DLL, trust::ADLX_SHA256),
-        (trust::ADL_DLL, trust::ADL_SHA256),
+        (trust::ADLX_DLL, trust::ADLX_MARKERS),
+        (trust::ADL_DLL, trust::ADL_MARKERS),
     ]
     .into_iter()
-    .map(|(name, marker)| {
+    .map(|(name, markers)| {
         let path = format!("{system32}\\{name}");
-        let markers = [marker];
         let state = if !Path::new(&path).exists() {
             RuntimeState::Missing
         } else {
             match vendor::assess_window(
                 &path,
-                &amd_window(&markers),
+                &amd_window(markers),
                 Links::DriverStore,
                 vendor::unix_now(),
             ) {
-                Ok(Build::Audited) => RuntimeState::Audited(
-                    perfy_win::pe::FileVersion(trust::AUDITED_BUILD).to_string(),
-                ),
+                Ok(Build::Audited { version }) => RuntimeState::Audited(version.to_string()),
                 Ok(Build::Unaudited { version, .. }) => {
                     RuntimeState::Unaudited(version.to_string())
                 }
@@ -749,10 +746,10 @@ pub fn render(r: &Report) -> String {
         for (name, state) in &r.runtimes {
             let text = match state {
                 RuntimeState::Missing => "not installed".to_owned(),
-                RuntimeState::Audited(v) => format!("{v}, the audited build"),
+                RuntimeState::Audited(v) => format!("{v}, an audited build"),
                 RuntimeState::Unaudited(v) => {
                     format!(
-                        "{v}, within the version window (signer not checked here): NOT THE AUDITED BUILD (review due)"
+                        "{v}, within the version window (signer not checked here): NOT AN AUDITED BUILD (review due)"
                     )
                 }
                 RuntimeState::Refused(why) => format!("refused: {}", shown(why)),

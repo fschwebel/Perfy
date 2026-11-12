@@ -245,18 +245,28 @@ fn strings_value(root: HKEY, subkey: Option<&[u16]>, value: &str) -> Result<Opti
 /// A binary value (`REG_BINARY`) of `HKEY_LOCAL_MACHINE\<subkey>`; `None` when the value does not exist. Any
 /// other type is refused by `RegGetValueW` (`ERROR_UNSUPPORTED_TYPE`).
 pub fn hklm_binary(subkey: &str, value: &str) -> Result<Option<Vec<u8>>> {
+    binary(HKEY_LOCAL_MACHINE, subkey, value)
+}
+
+/// A binary value (`REG_BINARY`) of `HKEY_CURRENT_USER\<subkey>` (the calling thread's user; Windows' Startup apps
+/// state, read by the window); `None` when the value or the key does not exist.
+pub fn hkcu_binary(subkey: &str, value: &str) -> Result<Option<Vec<u8>>> {
+    binary(HKEY_CURRENT_USER, subkey, value)
+}
+
+fn binary(root: HKEY, subkey: &str, value: &str) -> Result<Option<Vec<u8>>> {
     let sub = wide_z(subkey);
     let name = wide_z(value);
     let mut size = 64usize;
     loop {
         let mut buf = vec![0u8; size];
         let mut len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-        // SAFETY: the predefined key is valid; `sub` and `name` are NUL-terminated; `buf` is writable for
+        // SAFETY: `root` is a predefined key; `sub` and `name` are NUL-terminated; `buf` is writable for
         // `len` bytes; `len` is writable; the type pointer may be null; all outlive the call. RegGetValueW
         // opens the subkey with KEY_QUERY_VALUE and closes it itself.
         let status = unsafe {
             RegGetValueW(
-                HKEY_LOCAL_MACHINE,
+                root,
                 sub.as_ptr(),
                 name.as_ptr(),
                 RRF_RT_REG_BINARY,

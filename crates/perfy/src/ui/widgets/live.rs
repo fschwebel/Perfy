@@ -43,8 +43,13 @@ fn ordinary(unit: Unit, metric: &str) -> &'static [f64] {
     match unit {
         Unit::Ratio if metric.ends_with(".duty") => &[1.0],
         Unit::Ratio => &[0.999],
-        Unit::Celsius => &[99.9, -9.9],
-        Unit::Watt | Unit::Joule | Unit::Ampere => &[99.9],
+        // BC-2001: a GPU hotspot and some processors pass 100 °C ("104.5 °C").
+        Unit::Celsius => &[109.9, -9.9],
+        // BC-2001 (DEC-174): a CPU package draws 100 to 300 W against limits of 200 W and more, its TDC and EDC run
+        // past 100 A, and a graphics card past 300 W; sized for "99.9 W" the CPU card cut "101.2 ..." once the
+        // window drew with Inter's wider digits.
+        Unit::Watt | Unit::Ampere => &[999.9],
+        Unit::Joule => &[99.9],
         Unit::Volt => &[-12.0],
         Unit::Hertz => &[9.99e9, 999e6],
         Unit::Byte if metric.starts_with("disk.") => &[999.9e9],
@@ -449,6 +454,41 @@ mod tests {
         assert!(storage >= nvme, "{storage} < {nvme}");
         for metric in HIGH_RATES {
             assert!(perfy_model::metrics::is_known(metric), "{metric}");
+        }
+    }
+
+    /// BC-2001 (DEC-174): power, current and temperature cells hold three digits before the point, in the window's
+    /// fonts: a package at "312.4 W" of a "225.0 A" EDC limit, a hotspot at "104.5 °C" (the CPU card cut "101.2 W"
+    /// once the window drew with Inter).
+    #[test]
+    fn power_current_and_temperature_cells_hold_three_digits() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::ui::fonts::embedded());
+        let profile = FormatProfile::en_us();
+        let cases = [
+            (Unit::Watt, "cpu.pkg.power", 312.4),
+            (Unit::Ampere, "cpu.pkg.edc", 225.0),
+            (Unit::Celsius, "gpu.temp.hotspot", 104.5),
+        ];
+        let mut widths = Vec::new();
+        for _ in 0..2 {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                widths = cases
+                    .iter()
+                    .map(|(unit, metric, v)| {
+                        let text = profile.quantity(*unit, metric, *v);
+                        (
+                            text.clone(),
+                            unit_width(ui, &profile, *unit, metric),
+                            texts_width(ui, [text]),
+                        )
+                    })
+                    .collect();
+            });
+            output.drop_without_applying_deltas();
+        }
+        for (text, cell, needed) in widths {
+            assert!(cell >= needed, "{text}: {cell} < {needed}");
         }
     }
 

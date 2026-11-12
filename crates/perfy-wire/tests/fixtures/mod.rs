@@ -766,8 +766,92 @@ pub fn series_coverage(rng: &mut Rng) -> SeriesCoverage {
     }
 }
 
+pub fn choice(rng: &mut Rng) -> perfy_model::retention::Choice {
+    pick(rng, perfy_model::retention::Choice::all())
+}
+
+/// A timestamp at or before `t` (edge values included).
+fn at_or_before(rng: &mut Rng, t: Timestamp) -> Timestamp {
+    if rng.chance(0.2) {
+        return t;
+    }
+    Timestamp::from_micros(rng.range_i64(i64::MIN, t.micros()))
+}
+
+/// v7: a settings reply; a pending change keeps a longer choice than the reply's, before its run.
+pub fn settings_reply(rng: &mut Rng) -> perfy_wire::settings::SettingsReply {
+    use perfy_model::retention::Choice;
+    use perfy_wire::settings::*;
+    let choice = choice(rng);
+    let longer: Vec<Choice> = Choice::all()
+        .iter()
+        .copied()
+        .filter(|c| c.code() > choice.code())
+        .collect();
+    let pending = (!longer.is_empty() && rng.chance(0.6)).then(|| {
+        let at = timestamp(rng);
+        PendingChange {
+            kept: pick(rng, &longer),
+            not_before: at_or_before(rng, at),
+            at,
+            raw_before: opt(rng, |r| at_or_before(r, at)),
+            minute_before: opt(rng, |r| at_or_before(r, at)),
+            history_before: opt(rng, |r| at_or_before(r, at)),
+        }
+    });
+    let bytes = |r: &mut Rng| opt(r, u64v);
+    SettingsReply {
+        choice,
+        pending,
+        recording: if rng.chance(0.5) {
+            Recording::On
+        } else {
+            Recording::Stopped {
+                since: timestamp(rng),
+            }
+        },
+        error: opt(rng, |r| {
+            let t = text(r, MAX_SETTINGS_ERROR);
+            if t.is_empty() { "e".to_owned() } else { t }
+        }),
+        profile: MeasuredProfile {
+            raw_bytes_per_day: bytes(rng),
+            minute_bytes_per_day: bytes(rng),
+            hour_bytes_per_day: bytes(rng),
+            rest_bytes_per_day: bytes(rng),
+            overhead_permille: opt(rng, u32v),
+            recording_permille: opt(rng, |r| r.below(u64::from(PERMILLE_ONE) + 1) as u32),
+            observed_days: u32v(rng),
+        },
+    }
+}
+
+/// A valid `HistorySpan` (v8): every tier at or before the reading.
+pub fn history_span(rng: &mut Rng) -> perfy_wire::settings::HistorySpan {
+    let now = timestamp(rng);
+    let before = |r: &mut Rng| {
+        opt(r, |r| {
+            Timestamp::from_micros(r.range_i64(i64::MIN, now.micros()))
+        })
+    };
+    perfy_wire::settings::HistorySpan {
+        now,
+        raw: before(rng),
+        minute: before(rng),
+        history: before(rng),
+    }
+}
+
 pub fn request(rng: &mut Rng) -> Request {
-    match rng.below(21) {
+    match rng.below(25) {
+        24 => Request::HistorySpan,
+        23 => Request::SetRecording {
+            on: rng.chance(0.5),
+        },
+        22 => Request::SetRetention {
+            choice: choice(rng),
+        },
+        21 => Request::Settings,
         20 => Request::QuerySeriesCoverage(series_query(rng)),
         19 => Request::AdviceStatus,
         18 => Request::Sessions(sessions_request(rng)),
@@ -970,7 +1054,9 @@ pub fn envelope(rng: &mut Rng) -> SeriesEnvelope {
 }
 
 pub fn reply(rng: &mut Rng) -> Reply {
-    match rng.below(18) {
+    match rng.below(20) {
+        19 => Reply::HistorySpan(history_span(rng)),
+        18 => Reply::Settings(Box::new(settings_reply(rng))),
         17 => Reply::SeriesCoverage(series_coverage(rng)),
         16 => Reply::AdviceStatus(Box::new(advice_status(rng))),
         15 => Reply::Sessions(Box::new(sessions_reply(rng))),

@@ -328,27 +328,25 @@ pub(super) fn show(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) ->
             false,
         );
         widgets::named_value(ui, "AI phase", &capitalised(ai.phase.text()), false);
-        ui.horizontal_wrapped(|ui| {
-            if ai.limiter.is_warning() {
-                widgets::dot(ui, widgets::warn_colour(ui));
-            }
-            widgets::named_value(
-                ui,
-                "AI limiter",
-                &format!("Limited by: {}", ai.limiter.text()),
-                false,
-            )
-            .on_hover_text(limiter_hover(ai.limiter));
-        });
+        widgets::with_dot(
+            ui,
+            (ai.limiter.is_warning()).then(|| widgets::warn_colour(ui)),
+            |ui| {
+                widgets::named_value(
+                    ui,
+                    "AI limiter",
+                    &format!("Limited by: {}", ai.limiter.text()),
+                    false,
+                )
+                .on_hover_text(limiter_hover(ai.limiter));
+            },
+        );
         if let Some(ceiling) = ceiling_text(model, profile, &ai) {
             widgets::named_value(ui, "AI token ceiling", &ceiling, false);
         }
         let notes = notes(&ai, profile);
         for (tag, warning, text) in &notes {
-            ui.horizontal_wrapped(|ui| {
-                if *warning {
-                    widgets::dot(ui, widgets::warn_colour(ui));
-                }
+            widgets::with_dot(ui, (*warning).then(|| widgets::warn_colour(ui)), |ui| {
                 widgets::named_value(ui, &format!("AI note: {}", tag.name()), text, false);
             });
         }

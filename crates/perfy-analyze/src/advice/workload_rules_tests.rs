@@ -480,6 +480,41 @@ fn episode_items_need_several_episodes_on_several_days() {
     );
 }
 
+/// H1-20: a disk the facts file lists as SMR with a rated workload gets the SMR cause and the rated-workload note.
+#[test]
+fn an_smr_fact_with_a_rated_workload_names_the_cause_and_the_rating() {
+    let mut facts = PlatformFacts::none();
+    facts.smr.push(crate::advice::facts::Fact::new(
+        crate::advice::facts::SmrDrive {
+            model: "Fixture HDD".to_owned(),
+            rated_tb_per_year: Some(55),
+        },
+        day(0),
+        "fixture manual",
+        None,
+    ));
+    let mut t = telemetry(vec![agg(Workload::Other, 0, 3600)], Vec::new());
+    t.episodes = episodes(ResourceKind::Disk, "Fixture HDD", Tag::SmrCliff, &[0, 2]);
+    let a = evaluate(&WorkloadInputs {
+        now: Timestamp::from_secs(NOW),
+        telemetry: &t,
+        day0: None,
+        inventory: None,
+        facts: &facts,
+        history: None,
+        power_limits: None,
+    });
+    let h = item(&a.cross, RuleKey::CrossHdd).expect("HDD item");
+    assert!(h.summary.contains("SMR"), "{}", h.summary);
+    assert!(
+        h.notes
+            .iter()
+            .any(|n| n == "Compare the yearly writes with the rated workload of 55 TB per year."),
+        "{:?}",
+        h.notes
+    );
+}
+
 const GIB_U: u64 = 1 << 30;
 
 /// Five AI days with MEM ON 900 s on the first `days_with`; daily memory peaks of 70, 60 and 150 GiB (the typical
@@ -2224,7 +2259,7 @@ fn the_link_item_advises_lld_only_when_it_is_not_used() {
 /// only when the inventory has one.
 #[test]
 fn the_disk_item_needs_a_minute_of_stutter_and_names_the_game() {
-    let hdd_disk = ResourceRef::disk("WD80EAAZ", Some(Media::Hdd));
+    let hdd_disk = ResourceRef::disk("WDC WD60EZAZ", Some(Media::Hdd));
     let games = |stutter: u64| {
         let mut t = gpu_bound_games(3, 0.0);
         for d in &mut t.days {
@@ -2272,7 +2307,7 @@ fn ai_purchases_name_no_vendor_stack() {
     assert!(!text.contains("ROCm"), "{text}");
 }
 
-/// VR and BUILD days with every VR and BUILD rule's condition: encoder, GPU and network limits over Air Link, and
+/// VR and BUILD days with every VR and BUILD rule's condition: encoder, GPU and network limits over wireless VR streaming, and
 /// Defender, the link phase, all cores and the WSL memory cap.
 fn vr_and_build_week() -> WorkloadTelemetry {
     let mut days = Vec::new();
@@ -2590,4 +2625,80 @@ fn time_not_checked_without_its_hours_names_no_zero_hours() {
         (true, 0, true),
         "{texts:?}"
     );
+}
+
+/// Eight GAME days of one hour (the GPU dominant 90 % of the time on the newest four, 60 % on the four before, MEM ON
+/// 15 min on three of them), daily memory peaks on three, NVMe heat episodes on three; `at(n)` gives how many days
+/// ago the `n`-th newest day was recorded. The window starts the day before the oldest day, so a stop lengthens it.
+fn recorded_days(at: impl Fn(i64) -> i64) -> WorkloadTelemetry {
+    let mut days = Vec::new();
+    let mut sessions = Vec::new();
+    for n in 0..8 {
+        let mut a = agg(Workload::Game, at(n), 3600);
+        let share = if n < 4 { 0.9 } else { 0.6 };
+        a.dominant.push((gpu(), (3600.0 * share) as u64));
+        if n % 3 == 0 {
+            a.on.push((ResourceRef::new(ResourceKind::Mem, ""), 900));
+        }
+        days.push(a);
+        sessions.push(session(Workload::Game, at(n), 3600));
+    }
+    let mut t = telemetry(days, sessions);
+    t.from = Timestamp::from_secs(NOW - (at(7) + 1) * DAY);
+    t.memory_need = Peaks::of(&[
+        (Timestamp::from_secs(NOW - at(1) * DAY), 70 * GIB_U),
+        (Timestamp::from_secs(NOW - at(2) * DAY), 60 * GIB_U),
+        (Timestamp::from_secs(NOW - at(5) * DAY), 150 * GIB_U),
+    ]);
+    t.episodes = episodes(
+        ResourceKind::Disk,
+        "Fixture NVMe",
+        Tag::NvmeThermal,
+        &[at(1), at(2), at(6)],
+    );
+    t
+}
+
+/// What an advice concludes, without the dates its texts name: per section its time, sessions, days and minimum,
+/// per item its phase, share, score, confidence, steps, purchase and trend direction.
+fn verdicts(a: &WorkloadAdvice) -> Vec<String> {
+    let item_verdict = |i: &TelemetryItem| {
+        let trend = i
+            .notes
+            .iter()
+            .find(|n| n.starts_with("Trend:"))
+            .and_then(|n| n.split_whitespace().last())
+            .unwrap_or("none");
+        format!(
+            "{:?} {:?} {:?} {} {} {:?} {:?} {:?} {trend}",
+            i.rule, i.workload, i.phase, i.share, i.score, i.confidence, i.actions, i.purchase
+        )
+    };
+    let mut out = Vec::new();
+    for s in &a.sections {
+        out.push(format!(
+            "{:?} {} s, {} sessions, {} days, minimum met {}",
+            s.workload, s.seconds, s.sessions, s.days, s.minimum_met
+        ));
+        out.extend(s.items.iter().map(item_verdict));
+    }
+    out.extend(a.cross.iter().map(item_verdict));
+    out
+}
+
+/// #88 (DEC-184): shares are of recorded seconds, recurrence counts days with data, and trends split the days with
+/// data, so the same eight days recorded in a row or around 20 days without recording give the same verdicts.
+#[test]
+fn a_stopped_period_between_the_recorded_days_changes_no_verdict() {
+    let in_a_row = run(&recorded_days(|n| n), None);
+    let around_a_stop = run(&recorded_days(|n| if n < 4 { n } else { n + 20 }), None);
+    let want = verdicts(&in_a_row);
+    assert!(
+        want.iter().any(|v| v.starts_with("GameGpu"))
+            && want.iter().any(|v| v.starts_with("CrossNvme"))
+            && want.iter().any(|v| v.starts_with("CrossMemory"))
+            && want.iter().any(|v| v.ends_with(" rising.")),
+        "the fixture reaches the share, episode, recurrence and trend rules: {want:#?}"
+    );
+    assert_eq!(verdicts(&around_a_stop), want);
 }

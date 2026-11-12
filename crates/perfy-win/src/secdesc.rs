@@ -46,16 +46,26 @@ const ACCESS_DENIED_OBJECT: u8 = 6;
 const ACCESS_DENIED_CALLBACK: u8 = 10;
 const ACCESS_DENIED_CALLBACK_OBJECT: u8 = 12;
 
-/// `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`.
+/// `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE` (the tests' entries).
+#[cfg(test)]
 const INHERITS: u8 = 0x01 | 0x02;
 /// `INHERIT_ONLY_ACE`: the entry applies to children only, not to this object.
 const INHERIT_ONLY: u8 = 0x08;
 
-/// `FILE_ADD_SUBDIRECTORY`: the right of the standard `C:\` entry for Authenticated Users.
+/// `FILE_ADD_SUBDIRECTORY`: the right of the standard `C:\` entries for Authenticated Users (Windows 11) and Users
+/// (Windows Server).
 const ADD_SUBDIRECTORY: u32 = 0x0004;
+/// `FILE_ADD_FILE` (the same bit as write data).
+const ADD_FILE: u32 = 0x0002;
 
 /// `CONTAINER_INHERIT_ACE`.
 const CONTAINER_INHERIT: u8 = 0x02;
+/// The rights that count on a volume root (DEC-188): those that let a trustee rename, delete or replace an entry
+/// that exists under the root, or give itself that right: delete child, WRITE_DAC, WRITE_OWNER, GENERIC_ALL and
+/// GENERIC_WRITE (kept although it maps to no delete-child right). Creating files and folders, writing attributes
+/// and extended attributes, and DELETE (a volume root cannot be deleted or renamed) cannot change what
+/// `X:\Program Files` or `X:\ProgramData` resolve to; each folder below the root is checked in full on its own.
+const VOLUME_ROOT_RIGHTS: u32 = 0x0000_0040 | 0x0004_0000 | 0x0008_0000 | 0x1000_0000 | 0x4000_0000;
 /// The rights of Windows' default `%ProgramData%` entry for Users, `(A;CI;DCLCRPCR;;;BU)`: add file, add
 /// subfolder, write extended attributes, write attributes (0x116). No DELETE and no delete-child: a user can
 /// create entries in `%ProgramData%` but cannot rename or delete a protected folder there (SG5-F01, DEC-107).
@@ -66,8 +76,13 @@ const PROGRAM_DATA_USERS_RIGHTS: u32 = 0x0116;
 pub enum FolderPlace {
     /// Any other folder: no exception.
     Plain,
-    /// A volume root (`X:\`): the standard `(A;;LC;;;AU)` entry is ignored.
+    /// A volume root (`X:\`): only the rights of `VOLUME_ROOT_RIGHTS` count, from any trustee (DEC-188, replacing
+    /// the exact Windows 11 and Windows Server entries of DEC-187): rights to create entries in the root cannot
+    /// replace an entry that exists.
     VolumeRoot,
+    /// A volume root that is itself a search folder (a PATH entry, for the inventory's report): the rights of
+    /// `VolumeRoot` and add file (0x2), since a file planted in the root is found by name there (DEC-188 review).
+    SearchRoot,
     /// `%ProgramData%` itself (never a subfolder): Windows' default `(A;CI;DCLCRPCR;;;BU)` entry is ignored, with
     /// exactly that mask and those flags (SG5-F01, DEC-107).
     ProgramData,
@@ -244,8 +259,9 @@ pub fn control(b: &[u8]) -> Option<u16> {
 
 /// The admin-only policy: the owner is SYSTEM, Administrators or TrustedInstaller, and no other
 /// trustee holds a [`WRITE_RIGHTS`] bit. Inherit-only entries and deny entries are ignored (deny
-/// entries only remove rights); unknown entry types fail closed. On a volume root (`volume_root`), the
-/// standard entry granting Authenticated Users only "create folders" (`(A;;LC;;;AU)`) is ignored.
+/// entries only remove rights); unknown entry types fail closed. On a volume root (`volume_root`), only the
+/// rights that can replace or re-permission an existing entry count (DEC-188): delete child, WRITE_DAC,
+/// WRITE_OWNER, GENERIC_ALL and GENERIC_WRITE.
 pub fn admin_only(d: &Descriptor, volume_root: bool) -> std::result::Result<(), AclProblem> {
     writable_only_by(d, &TRUSTED, volume_root)
 }
@@ -305,6 +321,11 @@ fn held_only_by(
     let Some(dacl) = &d.dacl else {
         return Err(AclProblem::NullDacl);
     };
+    let rights = match place {
+        FolderPlace::VolumeRoot => rights & VOLUME_ROOT_RIGHTS,
+        FolderPlace::SearchRoot => rights & (VOLUME_ROOT_RIGHTS | ADD_FILE),
+        FolderPlace::Plain | FolderPlace::ProgramData => rights,
+    };
     for ace in dacl {
         match ace.kind {
             ACCESS_DENIED
@@ -321,13 +342,6 @@ fn held_only_by(
             return Err(AclProblem::Malformed);
         };
         if trusted(sid) || ace.mask & rights == 0 {
-            continue;
-        }
-        if place == FolderPlace::VolumeRoot
-            && sid == AUTHENTICATED_USERS
-            && ace.mask == ADD_SUBDIRECTORY
-            && ace.flags & INHERITS == 0
-        {
             continue;
         }
         if place == FolderPlace::ProgramData
@@ -596,21 +610,95 @@ mod tests {
         );
     }
 
+    /// DEC-188: on a volume root, any trustee may hold rights that only create entries (add file, add subfolder,
+    /// write attributes and extended attributes) or DELETE, with any flags: Windows 11's `(A;;LC;;;AU)`, Windows
+    /// Server's `(A;CI;LC;;;BU)` and Windows Sandbox's Modify entry for Authenticated Users all pass. On any other
+    /// folder the same entries refuse.
     #[test]
-    fn the_volume_root_create_folder_entry_is_ignored_only_on_the_root() {
-        let lc = ace(0, 0, ADD_SUBDIRECTORY, AUTHENTICATED_USERS);
-        assert_eq!(
-            check(TRUSTED_INSTALLER, std::slice::from_ref(&lc), true),
-            Ok(())
-        );
-        assert!(check(TRUSTED_INSTALLER, std::slice::from_ref(&lc), false).is_err());
-        // The same right inherited by children, or any further right, is not the standard entry.
-        let inherited = ace(0, INHERITS, ADD_SUBDIRECTORY, AUTHENTICATED_USERS);
-        assert!(check(TRUSTED_INSTALLER, &[inherited], true).is_err());
-        let more = ace(0, 0, ADD_SUBDIRECTORY | 0x2, AUTHENTICATED_USERS);
-        assert!(check(TRUSTED_INSTALLER, &[more], true).is_err());
-        let other = ace(0, 0, ADD_SUBDIRECTORY, USERS);
-        assert!(check(TRUSTED_INSTALLER, &[other], true).is_err());
+    fn rights_that_only_create_entries_are_ignored_on_a_volume_root_only() {
+        // Modify, (A;OICI;0x1301bf;;;AU): the Sandbox's C:\ entry seen on 2026-11-09.
+        let sandbox = 0x0013_01BF;
+        for (flags, mask, trustee) in [
+            (0, ADD_SUBDIRECTORY, AUTHENTICATED_USERS),
+            (CONTAINER_INHERIT, ADD_SUBDIRECTORY, USERS),
+            (INHERITS, sandbox, AUTHENTICATED_USERS),
+            (
+                0,
+                READ_EXECUTE | 0x0000_0002 | 0x0000_0004 | 0x0000_0010 | 0x0000_0100,
+                "S-1-1-0",
+            ),
+            (INHERITS | 0x10, 0x0001_0000, "S-1-5-21-1-2-3-1001"),
+        ] {
+            let entry = ace(0, flags, mask, trustee);
+            assert_eq!(
+                check(TRUSTED_INSTALLER, std::slice::from_ref(&entry), true),
+                Ok(()),
+                "{flags:#x} {mask:#x} {trustee}"
+            );
+            assert_eq!(
+                check(TRUSTED_INSTALLER, &[entry], false),
+                Err(AclProblem::WritableBy {
+                    sid: trustee.into(),
+                    mask
+                }),
+                "{flags:#x} {mask:#x} {trustee}"
+            );
+        }
+    }
+
+    /// DEC-188: on a volume root, each right that can rename, delete or replace an existing entry, or grant itself
+    /// that right, refuses, from any untrusted trustee and with the create rights beside it.
+    #[test]
+    fn each_right_that_can_replace_an_entry_refuses_on_a_volume_root() {
+        for bit in [
+            0x0000_0040,
+            0x0004_0000,
+            0x0008_0000,
+            0x1000_0000,
+            0x4000_0000,
+        ] {
+            for trustee in [AUTHENTICATED_USERS, USERS, "S-1-1-0", "S-1-5-21-1-2-3-1001"] {
+                let mask = ADD_SUBDIRECTORY | bit;
+                assert_eq!(
+                    check(TRUSTED_INSTALLER, &[ace(0, INHERITS, mask, trustee)], true),
+                    Err(AclProblem::WritableBy {
+                        sid: trustee.into(),
+                        mask
+                    }),
+                    "bit 0x{bit:08X} {trustee}"
+                );
+            }
+        }
+        assert_eq!(VOLUME_ROOT_RIGHTS & !WRITE_RIGHTS, 0, "a subset");
+        // The owner rule is unchanged on a volume root.
+        assert!(matches!(
+            check("S-1-5-21-1-2-3-1001", &[ace(0, 0, FULL, SYSTEM)], true),
+            Err(AclProblem::OwnerNotTrusted(_))
+        ));
+    }
+
+    /// DEC-187: the complete `C:\` DACL of a default Windows Server 2025 (read on the first T4 session, 2026-11-08)
+    /// passes as a volume root; the same DACL on any other folder still refuses.
+    #[test]
+    fn the_default_windows_server_root_passes() {
+        // O:TI D:(A;OICIIO;GA;;;CO)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;LC;;;BU)
+        // (A;CIIO;DC;;;BU)(A;;0x1000a1;;;S-1-15-3-65536-...)
+        let server = [
+            ace(0, INHERITS | INHERIT_ONLY, 0x1000_0000, "S-1-3-0"),
+            ace(0, INHERITS, 0x001f_01ff, SYSTEM),
+            ace(0, INHERITS, 0x001f_01ff, ADMINISTRATORS),
+            ace(0, INHERITS, 0x0012_00a9, USERS),
+            ace(0, CONTAINER_INHERIT, ADD_SUBDIRECTORY, USERS),
+            ace(0, CONTAINER_INHERIT | INHERIT_ONLY, 0x0000_0002, USERS),
+            ace(
+                0,
+                0,
+                0x0010_00a1,
+                "S-1-15-3-65536-1888954469-739942743-1668119174-2468466756-4239452838-1296943325-355587736-700089176",
+            ),
+        ];
+        assert_eq!(check(TRUSTED_INSTALLER, &server, true), Ok(()));
+        assert!(check(TRUSTED_INSTALLER, &server, false).is_err());
     }
 
     /// SG5-F01 (DEC-107): Windows' default `%ProgramData%` entry for Users is ignored on `%ProgramData%` itself
@@ -625,18 +713,15 @@ mod tests {
         let default = ace(0, CONTAINER_INHERIT, PROGRAM_DATA_USERS_RIGHTS, USERS);
         let all = [system.clone(), read.clone(), default.clone()];
         assert_eq!(at(FolderPlace::ProgramData, &all), Ok(()));
-        // The same entry on a subfolder or another folder, or on a volume root, refuses.
-        for place in [FolderPlace::Plain, FolderPlace::VolumeRoot] {
-            assert_eq!(
-                at(place, &all),
-                Err(AclProblem::WritableBy {
-                    sid: USERS.into(),
-                    mask: PROGRAM_DATA_USERS_RIGHTS
-                }),
-                "{place:?}"
-            );
-        }
-        assert!(check(SYSTEM, &all, false).is_err() && check(SYSTEM, &all, true).is_err());
+        // The same entry on a subfolder or another folder refuses (a volume root counts other rights, DEC-188).
+        assert_eq!(
+            at(FolderPlace::Plain, &all),
+            Err(AclProblem::WritableBy {
+                sid: USERS.into(),
+                mask: PROGRAM_DATA_USERS_RIGHTS
+            })
+        );
+        assert!(check(SYSTEM, &all, false).is_err());
         // Another mask (one more right: delete child, DELETE, or write DAC), other flags, or another SID refuses.
         for (flags, mask, trustee) in [
             (CONTAINER_INHERIT, PROGRAM_DATA_USERS_RIGHTS | 0x40, USERS),

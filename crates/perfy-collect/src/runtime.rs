@@ -39,6 +39,17 @@
 //!   (and sent to the lanes) after the suspend timeout: 60 s of awake time after the Suspend, measured by the
 //!   supervisor in steps of at most 1 s so that the sleep itself does not count even if the monotonic clock
 //!   runs through it. A lost notification therefore cannot stop the sampling.
+//! - Hold (#88 "stop recording", [`RuntimeEvent::Hold`]): the supervisor hands the pending frames to the sink,
+//!   reports [`HoldRecord::Held`] through [`FrameSink::hold`] and asks the sink to flush, as for a Suspend; from
+//!   then on no provider is called (no `sample()`, `on_event()`, `description_changed()` or `describe()`), no
+//!   frame reaches the sink (frames closed meanwhile are dropped and counted in [`RuntimeStats::held_frames`]),
+//!   and there is no timeout. Release ([`RuntimeEvent::Release`]): [`HoldRecord::Released`], and the providers
+//!   get `Resume` before their next tick, as after a sleep (their deltas restart: no spike from a counter delta
+//!   over the held time); a device or configuration change seen while held is delivered after that `Resume`.
+//!   A Suspend and Resume while held keep the lanes stopped; a Release while suspended takes effect at the
+//!   Resume (or the assumed one). The watchdog keeps running while held, so a call that hangs across the Hold
+//!   is abandoned as usual, and its restarts wait for the Release (the state machine: the private `Gate`
+//!   type). A runtime started with [`RuntimeOptions::held`] polls no provider before its first Release.
 //! - Device or configuration change: after delivering `DeviceChange` or `ConfigChanged`, and for a provider whose
 //!   `description_changed()` says so (checked before each tick), a lane calls `describe()` again; the supervisor keeps the ids of series whose description did not change, registers
 //!   new ones through [`FrameSink::register_series`] before any frame holds them, and stops writing removed
@@ -85,6 +96,9 @@ pub trait FrameSink: Send {
     }
     /// A lifecycle record for the store's event table (gap labels); the default ignores it.
     fn lifecycle(&mut self, _record: &LifecycleRecord) {}
+    /// A hold record (#88 "stop recording"): `Held` once the pending frames are in the sink (and just before
+    /// the flush that follows), `Released` before the first frame after the hold. The default ignores it.
+    fn hold(&mut self, _record: &HoldRecord) {}
     /// Registers a series described after start (a device or configuration change) in `group`, which is
     /// already registered, and returns its id (the same id for the same series key). Called before any frame
     /// holding the series. The default refuses: such series are then not recorded.
@@ -113,6 +127,27 @@ pub enum LifecycleRecord {
     },
     /// The wall clock stepped by `delta_us` (detected as |ΔUTC − ΔQPC| > 1 s); `at` is the UTC time after it.
     TimeStep { at: Timestamp, delta_us: i64 },
+}
+
+/// The user's hold of the runtime (#88 "stop recording"), reported through [`FrameSink::hold`]. Kept apart from
+/// [`LifecycleRecord`], whose variants the hosts match exhaustively.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldRecord {
+    /// Recording stopped (UTC when the Hold was handled, or the start of a runtime started held): no frame
+    /// follows until `Released`.
+    Held { at: Timestamp },
+    /// Recording started again (UTC when the Release was handled); the ticks since `held_at` are a gap. The
+    /// first frame may come later than the next tick when the system is suspended at that time (it then comes
+    /// after the Resume).
+    Released { at: Timestamp, held_at: Timestamp },
+}
+
+/// What [`start_with`] is given besides the providers and limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RuntimeOptions {
+    /// Start held, as after a [`RuntimeEvent::Hold`] (a host whose settings say recording is stopped): no
+    /// provider is polled before the first [`RuntimeEvent::Release`]. [`HoldRecord::Held`] is reported at start.
+    pub held: bool,
 }
 
 /// Limits of the runtime.
@@ -231,6 +266,14 @@ pub struct RuntimeStats {
     /// Lane entries the supervisor keeps: the lanes started, a revived provider's lane taking the entry of a
     /// finished one (SOAK-REVIEW-FIX L2).
     pub lanes: u32,
+    /// Holds handled (including a start held) and Releases handled (#88).
+    pub holds: u32,
+    pub releases: u32,
+    /// Held now: a Hold (or a start held) not yet followed by a Release. The host reports its sources as
+    /// stopped meanwhile (the provider statuses keep their last value).
+    pub held: bool,
+    /// Frames closed while held (reports of a tick that was in progress at the Hold) and dropped.
+    pub held_frames: u64,
 }
 
 impl RuntimeStats {
@@ -282,6 +325,9 @@ struct EventLog {
     /// Events handled by the supervisor, and whether it has exited.
     handled: Mutex<(usize, bool)>,
     cv: Condvar,
+    /// The last hold command queued is a Hold (set under the `events` lock): a lane in the middle of a tick
+    /// calls no further provider before it reads the Hold from the log.
+    hold_queued: AtomicBool,
 }
 
 impl EventLog {
@@ -314,8 +360,9 @@ impl RuntimeEvents {
         self.push(event);
     }
 
-    /// Queues `event` and waits until the supervisor has handled it (for `Suspend`: the pending frames are
-    /// in the sink and the sink has flushed). Returns false on timeout or when the runtime has stopped.
+    /// Queues `event` and waits until the supervisor has handled it (for `Suspend` and `Hold`: the pending
+    /// frames are in the sink and the sink has flushed). Returns false on timeout or when the runtime has
+    /// stopped.
     pub fn send_and_wait(&self, event: RuntimeEvent, timeout: Duration) -> bool {
         let n = self.push(event);
         let guard = lock(&self.log.handled);
@@ -331,6 +378,11 @@ impl RuntimeEvents {
         let n = {
             let mut all = lock(&self.log.events);
             all.push(event);
+            match event {
+                RuntimeEvent::Hold => self.log.hold_queued.store(true, Ordering::SeqCst),
+                RuntimeEvent::Release => self.log.hold_queued.store(false, Ordering::SeqCst),
+                _ => {}
+            }
             all.len()
         };
         self.ticker.wake();
@@ -357,6 +409,41 @@ struct Beat {
 struct LaneCtl {
     beat: Mutex<Beat>,
     abandoned: AtomicBool,
+}
+
+/// Whether a lane may tick: the system's sleep and the user's hold (#88), two independent switches.
+///
+/// | State | Ticks | Event: next state (what the providers get) |
+/// |---|---|---|
+/// | running | yes | Suspend: suspended (`Suspend`); Hold: held (nothing) |
+/// | suspended | no | Resume: running (`Resume`); Hold: held and suspended (nothing) |
+/// | held | no | Release: running (`Resume`, then a deferred device or configuration change); Suspend: held and suspended (nothing) |
+/// | held and suspended | no | Resume: held (nothing); Release: suspended (nothing: the `Resume` comes with the system's) |
+///
+/// A Resume while not held always realigns the lane and reaches the providers (also the supervisor's assumed
+/// one); a Hold while held and a Release while not held change nothing. While held, no provider is called:
+/// `DeviceChange` and `ConfigChanged` wait for the Release (once each), `TimeStep` is dropped (the Release
+/// restarts the step detection), Suspend and Resume are not delivered. The supervisor keeps the same state
+/// (from the same log) and gives it, with its position in the log, to every lane it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Gate {
+    suspended: bool,
+    held: bool,
+}
+
+impl Gate {
+    fn running(self) -> bool {
+        !self.suspended && !self.held
+    }
+}
+
+/// How a new lane starts: where it reads the event log from, the state the events before it left, and the
+/// last tick of the run it replaces (a lane restarted by the watchdog continues after it).
+#[derive(Debug, Clone, Copy)]
+struct LaneEntry {
+    cursor: usize,
+    gate: Gate,
+    resume: Option<Timestamp>,
 }
 
 #[derive(Clone)]
@@ -476,20 +563,82 @@ fn guarded_call<R>(
     result
 }
 
+/// Applies the new events of the log to the lane's `gate` ([`Gate`]) and returns those its providers get, in
+/// order: a `Resume` that brings the lane back to running realigns `schedule` at `utc`. While held, the device
+/// and configuration changes wait in `deferred` (once each) and nothing is returned.
+fn gate_events(
+    log: Vec<RuntimeEvent>,
+    gate: &mut Gate,
+    deferred: &mut Vec<RuntimeEvent>,
+    schedule: &mut Schedule,
+    utc: Timestamp,
+) -> Vec<RuntimeEvent> {
+    let mut events = Vec::new();
+    let defer = |deferred: &mut Vec<RuntimeEvent>, event: RuntimeEvent| {
+        if matches!(
+            event,
+            RuntimeEvent::DeviceChange | RuntimeEvent::ConfigChanged
+        ) && !deferred.contains(&event)
+        {
+            deferred.push(event);
+        }
+    };
+    for event in log {
+        match event {
+            RuntimeEvent::Hold => gate.held = true,
+            RuntimeEvent::Release if gate.held => {
+                gate.held = false;
+                if !gate.suspended {
+                    schedule.realign(utc);
+                    events.push(RuntimeEvent::Resume);
+                    events.append(deferred);
+                }
+            }
+            RuntimeEvent::Release => {}
+            RuntimeEvent::Suspend => {
+                gate.suspended = true;
+                if !gate.held {
+                    events.push(event);
+                }
+            }
+            RuntimeEvent::Resume => {
+                gate.suspended = false;
+                if !gate.held {
+                    schedule.realign(utc);
+                    events.push(event);
+                    events.append(deferred);
+                }
+            }
+            _ if gate.held => defer(deferred, event),
+            _ => events.push(event),
+        }
+    }
+    if gate.held {
+        // A batch that ends held (`[ConfigChanged, Hold]`, `[Release, Hold]`) calls no provider either.
+        for event in events.drain(..) {
+            defer(deferred, event);
+        }
+    }
+    events
+}
+
 fn run_lane(
     kind: Lane,
     grid: TickGrid,
     mut members: Vec<Member>,
     env: LaneEnv,
     ctl: Arc<LaneCtl>,
-    resume: Option<Timestamp>,
-    mut cursor: usize,
+    entry: LaneEntry,
 ) {
     let frequency = env.clock.qpc_frequency();
-    let mut schedule = Schedule::new(grid, frequency).resume_after(resume);
+    let mut schedule = Schedule::new(grid, frequency).resume_after(entry.resume);
     let mut out = FrameWriter::new();
-    // After a Suspend, no tick runs until a Resume (sent by the host, or by the supervisor after its timeout).
-    let mut suspended = false;
+    let mut cursor = entry.cursor;
+    // After a Suspend, no tick runs until a Resume (sent by the host, or by the supervisor after its timeout);
+    // after a Hold, none until a Release ([`Gate`]).
+    let mut gate = entry.gate;
+    // Device and configuration changes seen while held, delivered after the Release.
+    let mut deferred: Vec<RuntimeEvent> = Vec::new();
     let halted = || env.stop.load(Ordering::SeqCst) || ctl.abandoned.load(Ordering::SeqCst);
     let send = |provider: usize,
                 tick: Timestamp,
@@ -520,23 +669,23 @@ fn run_lane(
             return;
         }
         let (utc, qpc) = (env.clock.now_utc(), env.clock.now_qpc());
-        let mut events = env.events.since(&mut cursor);
-        for event in &events {
-            match event {
-                RuntimeEvent::Suspend => suspended = true,
-                RuntimeEvent::Resume => {
-                    suspended = false;
-                    schedule.realign(utc);
-                }
-                _ => {}
-            }
-        }
-        let wake = if suspended {
+        let mut events = gate_events(
+            env.events.since(&mut cursor),
+            &mut gate,
+            &mut deferred,
+            &mut schedule,
+            utc,
+        );
+        let wake = if gate.running() {
+            Some(schedule.on_wake(utc, qpc))
+        } else {
             schedule.skip_until(utc);
             None
-        } else {
-            Some(schedule.on_wake(utc, qpc))
         };
+        if gate.held {
+            // No provider call at all while held (not even `description_changed()`).
+            continue;
+        }
         if let Some(delta_us) = wake.and_then(|w| w.step_us) {
             events.push(RuntimeEvent::TimeStep { delta_us });
             let step = Msg::TimeStep {
@@ -614,6 +763,10 @@ fn run_lane(
         {
             if halted() {
                 return;
+            }
+            if env.events.hold_queued.load(Ordering::SeqCst) {
+                // A Hold is queued: the rest of this tick is not sampled (the lane reads it on its next wake).
+                break;
             }
             let woke_us = utc.micros_since(tick);
             if m.restarts.waiting.is_some() {
@@ -715,10 +868,10 @@ impl LaneFactory {
         kind: Lane,
         grid: TickGrid,
         members: &[usize],
-        resume: Option<Timestamp>,
+        entry: LaneEntry,
         name: String,
     ) -> std::io::Result<LaneRun> {
-        spawn_lane(kind, grid, members, self, resume, name, None)
+        spawn_lane(kind, grid, members, self, entry, name, None)
     }
 }
 
@@ -727,7 +880,7 @@ fn spawn_lane(
     grid: TickGrid,
     members: &[usize],
     factory: &LaneFactory,
-    resume: Option<Timestamp>,
+    entry: LaneEntry,
     name: String,
     wait: Option<(i64, String)>,
 ) -> std::io::Result<LaneRun> {
@@ -757,11 +910,10 @@ fn spawn_lane(
         .collect();
     let handle = {
         let (env, ctl) = (env.clone(), Arc::clone(&ctl));
-        // Events broadcast from now on are delivered by this lane.
-        let cursor = lock(&env.events.events).len();
+        // The events from `entry.cursor` on are delivered by this lane.
         std::thread::Builder::new()
             .name(name)
-            .spawn(move || run_lane(kind, grid, lane_members, env, ctl, resume, cursor))?
+            .spawn(move || run_lane(kind, grid, lane_members, env, ctl, entry))?
     };
     Ok(LaneRun {
         kind,
@@ -770,6 +922,69 @@ fn spawn_lane(
         ctl,
         handle: Some(handle),
     })
+}
+
+/// Joins the lanes whose thread has ended; whether no lane thread is left.
+fn join_finished_lanes(lanes: &mut [LaneRun]) -> bool {
+    for lane in lanes.iter_mut() {
+        if lane.handle.as_ref().is_some_and(JoinHandle::is_finished)
+            && let Some(handle) = lane.handle.take()
+        {
+            let _ = handle.join();
+        }
+    }
+    lanes.iter().all(|l| l.handle.is_none())
+}
+
+/// The stop path of a start that failed (BC-2917): raises the stop flag, wakes the lanes and joins them, so that
+/// no lane thread is left sampling. A lane still in a provider call after `timeout` is abandoned, as at
+/// [`RuntimeHandle::stop`] (it ends when the call returns). Returns one line per abandoned lane, naming the
+/// provider it was stuck in (`sources`: the providers' statuses, in registration order), for the host's log.
+fn stop_started_lanes(
+    lanes: &mut [LaneRun],
+    stop: &AtomicBool,
+    ticker: &dyn Ticker,
+    timeout: Duration,
+    sources: &[ProviderStatus],
+) -> Vec<String> {
+    stop.store(true, Ordering::SeqCst);
+    let since = Instant::now();
+    loop {
+        ticker.wake();
+        if join_finished_lanes(lanes) {
+            return Vec::new();
+        }
+        if since.elapsed() >= timeout {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut abandoned = Vec::new();
+    for lane in lanes.iter_mut() {
+        if lane.handle.take().is_none() {
+            continue;
+        }
+        lane.ctl.abandoned.store(true, Ordering::SeqCst);
+        let calling = lock(&lane.ctl.beat).calling.map(|(p, _, _)| p);
+        let source = calling
+            .and_then(|p| sources.get(p).map(|s| s.source.clone()))
+            .unwrap_or_else(|| String::from("?"));
+        abandoned.push(format!(
+            "start failed: a lane abandoned after {} ms in a call to {source}",
+            timeout.as_millis()
+        ));
+    }
+    abandoned
+}
+
+/// A step of [`start_with`] that can fail: the thread spawns. Tests make one fail through
+/// [`start_inner`]'s `fail` (a spawn failure cannot be provoked for real).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartStep {
+    /// The `n`th lane (from 0), in start order: the fast lane, then one per slow provider.
+    Lane(usize),
+    /// The supervisor thread, after every lane.
+    Supervisor,
 }
 
 /// A fast lane waiting for its restart backoff.
@@ -810,6 +1025,9 @@ struct Supervisor<S> {
     suspended: Option<Suspension>,
     /// The next Resume handled is the one the supervisor sent after the suspend timeout.
     assumed_resume: bool,
+    /// Since when the runtime is held (#88): a Hold, or the start of a runtime started held, not yet followed by
+    /// a Release.
+    held: Option<Timestamp>,
     /// The current description of every provider.
     descs: Vec<Vec<SeriesDesc>>,
     /// The last wall-clock step reported to the sink: when and by how much.
@@ -830,6 +1048,11 @@ struct Suspension {
 
 impl<S: FrameSink> Supervisor<S> {
     fn run(mut self) -> S {
+        if let Some(at) = self.held {
+            // Started held: the sink learns it before anything else.
+            self.hold_record(&HoldRecord::Held { at });
+            self.publish();
+        }
         loop {
             if let Ok(msg) = self.rx.recv_timeout(self.config.poll) {
                 self.handle(msg);
@@ -937,7 +1160,7 @@ impl<S: FrameSink> Supervisor<S> {
             grid,
             &[provider],
             &self.factory,
-            None,
+            self.lane_entry(None),
             format!("perfy-revived-{source}"),
             Some((delay_us, detail)),
         ) {
@@ -1068,20 +1291,82 @@ impl<S: FrameSink> Supervisor<S> {
                 self.factory.env.ticker.wake();
             }
         }
-        let events = log.since(&mut self.cursor);
+        let mut end = self.cursor;
+        let events = log.since(&mut end);
         for event in &events {
+            // `self.cursor` stays on the event being handled, so that a lane started meanwhile (a hung
+            // provider's call returning while the pending reports are drained) reads it with the state before it.
             match event {
                 RuntimeEvent::Suspend => self.suspend(),
                 RuntimeEvent::Resume => {
                     let assumed = std::mem::take(&mut self.assumed_resume);
                     self.resume(assumed);
                 }
+                RuntimeEvent::Hold => self.hold(),
+                RuntimeEvent::Release => self.release(),
                 _ => {}
             }
+            self.cursor = self.cursor.saturating_add(1);
         }
+        self.cursor = end;
         if !events.is_empty() {
             log.mark_handled(self.cursor, false);
         }
+    }
+
+    /// The state of the lanes after the events before `self.cursor` ([`Gate`]).
+    fn gate(&self) -> Gate {
+        Gate {
+            suspended: self.suspended.is_some(),
+            held: self.held.is_some(),
+        }
+    }
+
+    /// The entry of a lane started now, continuing after `resume`.
+    fn lane_entry(&self, resume: Option<Timestamp>) -> LaneEntry {
+        LaneEntry {
+            cursor: self.cursor,
+            gate: self.gate(),
+            resume,
+        }
+    }
+
+    /// Hands the frames of the ticks reported so far to the sink, then holds (#88): no frame reaches the sink
+    /// until the Release. A Hold while held changes nothing.
+    fn hold(&mut self) {
+        if self.held.is_some() {
+            return;
+        }
+        let at = self.factory.env.clock.now_utc();
+        while let Ok(msg) = self.rx.try_recv() {
+            self.handle(msg);
+        }
+        let pending = self.asm.flush();
+        self.frames.extend(pending);
+        self.deliver();
+        self.hold_record(&HoldRecord::Held { at });
+        if let Err(e) = self.sink_call("flush", FrameSink::flush) {
+            self.stats.sink_errors += 1;
+            self.log(&format!("hold: the frame sink did not flush: {e}"));
+        }
+        self.held = Some(at);
+        self.stats.holds += 1;
+        self.publish();
+    }
+
+    /// Ends the hold: the lanes tick again once the system is not suspended either. A Release while not held
+    /// changes nothing.
+    fn release(&mut self) {
+        let Some(held_at) = self.held else {
+            return;
+        };
+        // No drain here: a lane may already have read the Release and reported its first tick, whose frame is
+        // delivered after this (the run loop delivers after handling the events).
+        let at = self.factory.env.clock.now_utc();
+        self.hold_record(&HoldRecord::Released { at, held_at });
+        self.held = None;
+        self.stats.releases += 1;
+        self.publish();
     }
 
     fn suspend(&mut self) {
@@ -1161,14 +1446,7 @@ impl<S: FrameSink> Supervisor<S> {
     }
 
     fn lanes_finished(&mut self) -> bool {
-        for lane in &mut self.lanes {
-            if lane.handle.as_ref().is_some_and(JoinHandle::is_finished)
-                && let Some(handle) = lane.handle.take()
-            {
-                let _ = handle.join();
-            }
-        }
-        self.lanes.iter().all(|l| l.handle.is_none())
+        join_finished_lanes(&mut self.lanes)
     }
 
     fn watchdog(&mut self, now_qpc: QpcInstant, now_utc: Timestamp) {
@@ -1269,7 +1547,7 @@ impl<S: FrameSink> Supervisor<S> {
                 lane.kind,
                 lane.grid,
                 &remaining,
-                r.resume,
+                self.lane_entry(r.resume),
                 "perfy-fast-lane".to_owned(),
             ) {
                 Ok(run) => {
@@ -1332,9 +1610,33 @@ impl<S: FrameSink> Supervisor<S> {
         }
     }
 
+    fn hold_record(&mut self, record: &HoldRecord) {
+        if let Err(e) = self.sink_call("hold", |sink| {
+            sink.hold(record);
+            Ok(())
+        }) {
+            self.stats.sink_errors += 1;
+            self.log(&e.to_string());
+        }
+    }
+
+    /// Publishes the statuses and counters for the handle.
+    fn publish(&mut self) {
+        self.stats.assembler = self.asm.stats();
+        self.stats.lanes = u32::try_from(self.lanes.len()).unwrap_or(u32::MAX);
+        self.stats.held = self.held.is_some();
+        *lock(&self.shared.statuses) = self.asm.statuses();
+        *lock(&self.shared.stats) = self.stats;
+    }
+
     fn deliver(&mut self) {
         for frame in std::mem::take(&mut self.frames) {
             let section = self.asm.take_processes(frame.group, frame.tick);
+            if self.held.is_some() {
+                // #88: nothing is recorded while held.
+                self.stats.held_frames += 1;
+                continue;
+            }
             if self.stats.sink_given_up {
                 // BC-682: a given-up sink is offered one frame per `panic_forget_us`.
                 let clock = &self.factory.env.clock;
@@ -1383,10 +1685,7 @@ impl<S: FrameSink> Supervisor<S> {
         for note in self.asm.take_notes() {
             self.log(&note);
         }
-        self.stats.assembler = self.asm.stats();
-        self.stats.lanes = u32::try_from(self.lanes.len()).unwrap_or(u32::MAX);
-        *lock(&self.shared.statuses) = self.asm.statuses();
-        *lock(&self.shared.stats) = self.stats;
+        self.publish();
     }
 }
 
@@ -1397,7 +1696,8 @@ pub struct RuntimeHandle<S> {
     events: RuntimeEvents,
     shared: Arc<Shared>,
     max_abandoned: u32,
-    supervisor: JoinHandle<S>,
+    /// `None` once `stop()` took it.
+    supervisor: Option<JoinHandle<Option<S>>>,
     /// Kept until `stop()` (for example OS notification registrations that send events).
     guards: Vec<Box<dyn Send>>,
 }
@@ -1434,6 +1734,13 @@ impl<S> RuntimeHandle<S> {
         self.stats().sink_given_up
     }
 
+    /// Recording is stopped (#88): the runtime started held or handled a Hold, and no Release since. The host
+    /// reports every source as stopped meanwhile (`Disabled{RecordingStopped}` once perfy-model has the code);
+    /// [`RuntimeHandle::statuses`] keeps the last status of each provider.
+    pub fn is_held(&self) -> bool {
+        self.stats().held
+    }
+
     /// More abandoned threads are still in their call than allowed: the host should exit and be restarted.
     pub fn too_many_abandoned(&self) -> bool {
         self.stats().stuck_threads() > self.max_abandoned
@@ -1442,7 +1749,7 @@ impl<S> RuntimeHandle<S> {
     /// Whether the supervisor thread still runs (it ends only at `stop()`, or after a bug of its own): without
     /// it no frame is assembled, so the host should exit and be restarted.
     pub fn is_running(&self) -> bool {
-        !self.supervisor.is_finished()
+        self.supervisor.as_ref().is_some_and(|s| !s.is_finished())
     }
 
     /// Stops the lanes, flushes the pending frames to the sink and returns it.
@@ -1452,8 +1759,11 @@ impl<S> RuntimeHandle<S> {
         self.ticker.wake();
         let sink = self
             .supervisor
+            .take()
+            .ok_or_else(|| String::from("the runtime supervisor was already joined"))?
             .join()
-            .map_err(|p| format!("the runtime supervisor panicked: {}", panic_message(&*p)))?;
+            .map_err(|p| format!("the runtime supervisor panicked: {}", panic_message(&*p)))?
+            .ok_or_else(|| String::from("the runtime supervisor did not start"))?;
         let stats = *lock(&self.shared.stats);
         let statuses = lock(&self.shared.statuses).clone();
         Ok(Stopped {
@@ -1464,13 +1774,74 @@ impl<S> RuntimeHandle<S> {
     }
 }
 
-/// Starts the lanes and the supervisor for the schedulable providers of `registration`.
+impl<S> Drop for RuntimeHandle<S> {
+    /// A handle dropped without `stop()` (a host whose later start step failed) still stops the lanes and the
+    /// supervisor, and waits for them as `stop()` does (BC-2917): nothing goes on sampling unseen. While the
+    /// thread panics it only raises the stop flag and wakes the lanes: the wait ends in the sink's final delivery,
+    /// which a stalled store can block for good, and a process that cannot unwind never exits for the service
+    /// manager to restart it.
+    fn drop(&mut self) {
+        let Some(supervisor) = self.supervisor.take() else {
+            return;
+        };
+        drop(std::mem::take(&mut self.guards));
+        self.stop.store(true, Ordering::SeqCst);
+        self.ticker.wake();
+        if !std::thread::panicking() {
+            let _ = supervisor.join();
+        }
+    }
+}
+
+/// Starts the lanes and the supervisor for the schedulable providers of `registration`, not held.
 pub fn start<S: FrameSink + 'static>(
     registration: Registration,
     clock: Arc<dyn Clock>,
     ticker: Arc<dyn Ticker>,
     sink: S,
     config: RuntimeConfig,
+) -> std::io::Result<RuntimeHandle<S>> {
+    start_with(
+        registration,
+        clock,
+        ticker,
+        sink,
+        config,
+        RuntimeOptions::default(),
+    )
+}
+
+/// Starts the lanes and the supervisor for the schedulable providers of `registration`, held when
+/// `options.held` says so.
+pub fn start_with<S: FrameSink + 'static>(
+    registration: Registration,
+    clock: Arc<dyn Clock>,
+    ticker: Arc<dyn Ticker>,
+    sink: S,
+    config: RuntimeConfig,
+    options: RuntimeOptions,
+) -> std::io::Result<RuntimeHandle<S>> {
+    start_inner(
+        registration,
+        clock,
+        ticker,
+        sink,
+        config,
+        options,
+        &mut |_| Ok(()),
+    )
+}
+
+/// [`start_with`], with `fail` asked before each thread spawn: an error from it is the spawn's error. A failure
+/// at any step stops and joins what the start had already started (BC-2917), then returns the error.
+fn start_inner<S: FrameSink + 'static>(
+    registration: Registration,
+    clock: Arc<dyn Clock>,
+    ticker: Arc<dyn Ticker>,
+    mut sink: S,
+    config: RuntimeConfig,
+    options: RuntimeOptions,
+    fail: &mut dyn FnMut(StartStep) -> std::io::Result<()>,
 ) -> std::io::Result<RuntimeHandle<S>> {
     let provider_count = registration.providers.len();
     let asm = Assembler::new(
@@ -1514,30 +1885,57 @@ pub fn start<S: FrameSink + 'static>(
             slots.push(None);
         }
     }
+    let held = options.held.then(|| env.clock.now_utc());
+    log.hold_queued.store(held.is_some(), Ordering::SeqCst);
+    let entry = LaneEntry {
+        cursor: 0,
+        gate: Gate {
+            suspended: false,
+            held: held.is_some(),
+        },
+        resume: None,
+    };
     let factory = LaneFactory { slots, grids, env };
-    let mut lanes = Vec::new();
+    let mut lanes: Vec<LaneRun> = Vec::new();
+    let mut planned = Vec::new();
     if !fast.is_empty() {
-        lanes.push(factory.spawn(
-            Lane::Fast,
-            second,
-            &fast,
-            None,
-            "perfy-fast-lane".to_owned(),
-        )?);
+        planned.push((Lane::Fast, second, fast, "perfy-fast-lane".to_owned()));
     }
     for (index, source) in slow {
         let grid = factory.grids[index];
-        lanes.push(factory.spawn(
+        planned.push((
             Lane::Slow,
             grid,
-            &[index],
-            None,
+            vec![index],
             format!("perfy-slow-{source}"),
-        )?);
+        ));
     }
+    for (kind, grid, members, name) in planned {
+        let started = fail(StartStep::Lane(lanes.len()))
+            .and_then(|()| factory.spawn(kind, grid, &members, entry, name));
+        match started {
+            Ok(lane) => lanes.push(lane),
+            Err(e) => {
+                // The lanes already started must not go on sampling (BC-2917).
+                let sources = asm.statuses();
+                let abandoned =
+                    stop_started_lanes(&mut lanes, &stop, &*ticker, config.stop_timeout, &sources);
+                for line in &abandoned {
+                    // The sink is not asked to do more than log, and a panic of it does not hide the error.
+                    let _ = catch_unwind(AssertUnwindSafe(|| sink.log(line)));
+                }
+                return Err(e);
+            }
+        }
+    }
+    let stats = RuntimeStats {
+        held: held.is_some(),
+        holds: u32::from(held.is_some()),
+        ..RuntimeStats::default()
+    };
     let shared = Arc::new(Shared {
         statuses: Mutex::new(asm.statuses()),
-        stats: Mutex::new(RuntimeStats::default()),
+        stats: Mutex::new(stats),
     });
     let supervisor = Supervisor {
         asm,
@@ -1548,7 +1946,7 @@ pub fn start<S: FrameSink + 'static>(
         sink,
         shared: Arc::clone(&shared),
         config,
-        stats: RuntimeStats::default(),
+        stats,
         sink_error_logged: false,
         sink_panic_run: 0,
         frames: Vec::new(),
@@ -1556,20 +1954,42 @@ pub fn start<S: FrameSink + 'static>(
         cursor: 0,
         suspended: None,
         assumed_resume: false,
+        held,
         descs,
         last_step: None,
         hangs: vec![0; provider_count],
         sink_offered_at: None,
     };
-    let handle = std::thread::Builder::new()
-        .name("perfy-assembler".to_owned())
-        .spawn(move || supervisor.run());
+    // The supervisor owns the lanes: it stays here until its thread takes it, so that a failed spawn (which drops
+    // the thread's closure) still leaves the lanes to stop.
+    let waiting = Arc::new(Mutex::new(Some(supervisor)));
+    let thread_waiting = Arc::clone(&waiting);
+    let handle = fail(StartStep::Supervisor).and_then(|()| {
+        std::thread::Builder::new()
+            .name("perfy-assembler".to_owned())
+            .spawn(move || {
+                // Only this closure takes it, once, so it is there; `None` (never) would end the thread.
+                let supervisor = lock(&thread_waiting).take();
+                supervisor.map(Supervisor::run)
+            })
+    });
     let supervisor = match handle {
         Ok(h) => h,
         Err(e) => {
-            // The lanes hold no frames yet: stop them before reporting the error.
-            stop.store(true, Ordering::SeqCst);
-            ticker.wake();
+            // The lanes hold no frames yet: stop and join them before reporting the error (BC-2917).
+            if let Some(mut supervisor) = lock(&waiting).take() {
+                let sources = supervisor.asm.statuses();
+                let abandoned = stop_started_lanes(
+                    &mut supervisor.lanes,
+                    &stop,
+                    &*ticker,
+                    config.stop_timeout,
+                    &sources,
+                );
+                for line in &abandoned {
+                    supervisor.log(line);
+                }
+            }
             return Err(e);
         }
     };
@@ -1582,7 +2002,7 @@ pub fn start<S: FrameSink + 'static>(
         ticker,
         shared,
         max_abandoned: config.max_abandoned_threads,
-        supervisor,
+        supervisor: Some(supervisor),
         guards: Vec::new(),
     })
 }
@@ -1594,6 +2014,9 @@ mod tests {
     /// `src/runtime/tests/../../runtime_fault_tests.rs`: a child of this module, so it uses the harness below.
     #[path = "../../runtime_fault_tests.rs"]
     mod faults;
+    /// The user's hold (#88 "stop recording") and its interplay with the system's sleep.
+    #[path = "../../runtime_hold_tests.rs"]
+    mod hold;
     use crate::provider::Cadence;
     use crate::register::tests::{MemRegistrar, desc};
     use crate::register::{SeriesRegistrar, register};
@@ -1733,6 +2156,14 @@ mod tests {
                 }
             });
         }
+        fn hold(&mut self, record: &HoldRecord) {
+            self.trace.push(match *record {
+                HoldRecord::Held { at } => format!("held {}", secs(at)),
+                HoldRecord::Released { at, held_at } => {
+                    format!("released {} since {}", secs(at), secs(held_at))
+                }
+            });
+        }
     }
 
     struct Harness {
@@ -1772,6 +2203,22 @@ mod tests {
             config: RuntimeConfig,
             refuse_registration: bool,
         ) -> Harness {
+            Harness::start_options(
+                providers,
+                ticker,
+                config,
+                refuse_registration,
+                RuntimeOptions::default(),
+            )
+        }
+
+        fn start_options(
+            providers: Vec<Box<dyn Provider>>,
+            ticker: Arc<ManualTicker>,
+            config: RuntimeConfig,
+            refuse_registration: bool,
+            options: RuntimeOptions,
+        ) -> Harness {
             let mut registrar = MemRegistrar::default();
             let registration = register(providers, &mut registrar).expect("register");
             let (tx, frames) = mpsc::channel();
@@ -1784,12 +2231,13 @@ mod tests {
                 refuse_registration,
             };
             let clock = Arc::clone(ticker.clock()) as Arc<dyn Clock>;
-            let handle = start(
+            let handle = start_with(
                 registration,
                 clock,
                 Arc::clone(&ticker) as Arc<dyn Ticker>,
                 sink,
                 config,
+                options,
             )
             .expect("start");
             Harness {

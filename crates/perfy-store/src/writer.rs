@@ -901,10 +901,15 @@ impl Writer {
         // instances the open block still names in any case (a commit that failed on a full disk).
         self.tolerate_full(Writer::stage)?;
         self.seal_due(now)?;
-        let mut keep: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+        let mut keep = jobs::Keep {
+            images: self.procs.pending_images(),
+            ..jobs::Keep::default()
+        };
         for g in self.block.group_ids() {
             self.block
-                .for_each_proc(g, |t| keep.extend(t.rows.iter().map(|r| r.instance)))
+                .for_each_proc(g, |t| {
+                    keep.instances.extend(t.rows.iter().map(|r| r.instance));
+                })
                 .map_err(|e| WriterError::Procs(ProcBlockError::Decode(e)))?;
         }
         let report =

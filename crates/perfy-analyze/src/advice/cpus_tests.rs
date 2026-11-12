@@ -23,6 +23,12 @@ fn names_as_windows_writes_them_find_their_row() {
         ("Intel(R) Core(TM) i7-14700K", "14700K", false),
         ("Intel(R) Core(TM) Ultra 9 285K", "285K", false),
         ("Intel(R) Core(TM) Ultra 7 265KF", "265K", true),
+        // CPU-SUPPORT: the AWS g4dn processor of the T4 sessions, as Windows Server 2025 named it.
+        (
+            "Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz",
+            "8259CL",
+            false,
+        ),
     ] {
         assert_eq!(found(name), Some((token, without_igpu)), "{name}");
     }
@@ -42,6 +48,10 @@ fn other_texts_find_no_row() {
         "AMD Intel 13900K",
         "Genuine 13900K",
         "9800X3D",
+        "AMD EPYC 8259CL",
+        // A Xeon's trailing F names another part (with a fabric), not a desktop variant without graphics.
+        "Intel(R) Xeon(R) Platinum 8259CLF CPU @ 2.50GHz",
+        "Intel(R) Xeon(R) Platinum 8259 CPU @ 2.50GHz",
     ] {
         assert_eq!(found(name), None, "{name:?}");
     }
@@ -64,6 +74,10 @@ fn the_larger_processors_of_a_socket_share_its_vendor_and_socket() {
     for r in TABLE {
         let amd = matches!(r.socket, Socket::Am4 | Socket::Am5);
         assert_eq!(amd, r.vendor == CpuVendor::Amd, "{}", r.token);
+    }
+    // A server row names no purchase: it has no larger row of its socket to name either.
+    for r in TABLE.iter().filter(|r| r.server()) {
+        assert_eq!(r.larger_on_socket().count(), 0, "{}", r.token);
     }
     let larger = |name: &str| -> Vec<&'static str> {
         find(name)
@@ -117,14 +131,67 @@ fn every_row_is_consistent_with_its_family() {
                 };
                 assert!(ppt_w.is_none_or(|p| p >= tdp_w), "{t}");
                 match r.vcache {
-                    VCache::None => assert!(r.l3_mib <= 32 * u16::from(r.ccds), "{t}"),
-                    VCache::OnlyCcd => assert!(r.ccds == 1 && r.l3_mib >= 64, "{t}"),
-                    VCache::OneOfTwo => assert!(r.ccds == 2 && r.l3_mib == 128, "{t}"),
-                    VCache::EveryCcd => assert!(r.ccds == 2 && r.l3_mib == 192, "{t}"),
+                    VCache::None => assert!(r.l3_mib() <= 32 * u32::from(r.ccds), "{t}"),
+                    VCache::OnlyCcd => assert!(r.ccds == 1 && r.l3_mib() >= 64, "{t}"),
+                    VCache::OneOfTwo => assert!(r.ccds == 2 && r.l3_mib() == 128, "{t}"),
+                    VCache::EveryCcd => assert!(r.ccds == 2 && r.l3_mib() == 192, "{t}"),
                 }
                 assert_eq!(t.contains("X3D"), r.vcache != VCache::None, "{t}");
             }
+            CpuVendor::Intel if r.server() => {
+                // Xeon: Hyper-Threading on every core, no E-cores or graphics, the TDP only, no TjMax, no D1 group.
+                assert_eq!((r.ccds, r.vcache, r.e_cores), (0, VCache::None, 0), "{t}");
+                assert_eq!(u16::from(r.threads), u16::from(r.p_cores) * 2, "{t}");
+                assert!(
+                    matches!(r.power, Power::Server { tdp_w: Some(w), ctdp_w: (None, None) } if w > 0),
+                    "{t}"
+                );
+                assert_eq!(r.intel_limit_bound_w(), None, "{t}");
+                assert_eq!((r.tjmax_c, r.tvb, r.microcode), (None, false, None), "{t}");
+                assert_eq!(r.igpu, Igpu::None, "{t}");
+                assert_ne!(r.provenance, OFFLINE, "{t}: a server row names its sources");
+            }
+            CpuVendor::Intel if r.mobile() => {
+                // Laptop (cpu-support.md §1.2): Hyper-Threading on the P-cores, TjMax 100 °C, no TVB, no D1 group,
+                // integrated graphics, Intel's pages as the source, and no limit bound for D14 or X.power.
+                assert_eq!((r.ccds, r.vcache), (0, VCache::None), "{t}");
+                assert_eq!(
+                    u16::from(r.threads),
+                    u16::from(r.p_cores) * 2 + u16::from(r.e_cores),
+                    "{t}"
+                );
+                assert_eq!(
+                    (r.tjmax_c, r.tvb, r.microcode),
+                    (Some(100), false, None),
+                    "{t}"
+                );
+                assert_ne!(r.igpu, Igpu::None, "{t}");
+                assert_eq!(r.provenance.source, INTEL_MOBILE.source, "{t}");
+                assert_eq!(r.provenance.as_of, (2026, 11, 11), "{t}");
+                assert_eq!(r.intel_limit_bound_w(), None, "{t}");
+                assert_eq!(r.larger_on_socket().count(), 0, "{t}");
+                match r.power {
+                    // 12th and 13th generation: processor base power and maximum turbo power, nothing else.
+                    Power::Intel {
+                        base_w,
+                        turbo_w,
+                        tau_s,
+                        default_profile_w,
+                    } => {
+                        assert!(r.hybrid(), "{t}");
+                        assert!(matches!((base_w, turbo_w), (15, 55) | (28, 64)), "{t}");
+                        assert_eq!((tau_s, default_profile_w), (None, None), "{t}");
+                    }
+                    // 8th to 11th generation: TDP and configurable TDP.
+                    Power::Server { tdp_w, ctdp_w } => {
+                        assert!(!r.hybrid(), "{t}");
+                        assert!(tdp_w.is_some() || ctdp_w != (None, None), "{t}");
+                    }
+                    Power::Amd { .. } => panic!("{t}: AMD figures on an Intel row"),
+                }
+            }
             CpuVendor::Intel => {
+                assert_eq!(r.provenance, OFFLINE, "{t}");
                 assert_eq!((r.ccds, r.vcache), (0, VCache::None), "{t}");
                 let ht = u16::from(r.p_cores) * 2 + u16::from(r.e_cores);
                 let no_ht = u16::from(r.p_cores) + u16::from(r.e_cores);
@@ -154,7 +221,7 @@ fn every_row_is_consistent_with_its_family() {
 fn the_9950x3d_row_is_the_one_of_the_platform_facts() {
     let m = find("AMD Ryzen 9 9950X3D 16-Core Processor").expect("row");
     assert_eq!(
-        (m.spec.l3_mib, m.spec.power, m.spec.tjmax_c, m.spec.vcache),
+        (m.spec.l3_mib(), m.spec.power, m.spec.tjmax_c, m.spec.vcache),
         (
             128,
             Power::Amd {
@@ -171,6 +238,182 @@ fn the_9950x3d_row_is_the_one_of_the_platform_facts() {
          TjMax 95 °C, integrated graphics Radeon graphics (2 compute units) (AMD and Intel product specifications, \
          as of 2026-10-15; offline knowledge, not checked at the vendor page)"
     );
+}
+
+/// CPU-SUPPORT (2026-11-09): the Xeon Platinum 8259CL of the T4 sessions, a part Intel made for AWS: its figures,
+/// the TDP as its only power figure (no limit for D14 or X.power to compare with), no TjMax (no thermal limit for the
+/// classifier from the table), and its own sources in its evidence line.
+#[test]
+fn the_xeon_platinum_8259cl_row_names_its_figures_and_its_sources() {
+    let m = find("Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz").expect("row");
+    assert!(m.spec.server() && !m.spec.hybrid());
+    assert_eq!(
+        (m.spec.cores(), m.spec.threads, m.spec.l3_kib, m.spec.socket),
+        (24, 48, 36_608, Socket::Lga3647)
+    );
+    assert_eq!(m.spec.intel_limit_bound_w(), None);
+    assert_eq!(m.spec.tjmax_c, None);
+    assert_eq!(
+        m.summary(),
+        "Xeon Platinum 8259CL (Cascade Lake, 2nd generation Xeon Scalable): 24 cores, 48 threads, 35.75 MiB L3, \
+         TDP 210 W, integrated graphics none (AWS instance specifications and PassMark and OpenBenchmarking \
+         listings, as of 2026-11-09; a custom part that Intel's product pages do not list; the TDP is from \
+         listings that cite no source, one of which says 165 W)"
+    );
+}
+
+/// 221c: laptop processors as Windows names them find their row, a laptop row has no `F` variant, and its socket is
+/// the soldered one.
+#[test]
+fn laptop_names_as_windows_writes_them_find_their_row() {
+    for (name, token) in [
+        ("Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz", "8250U"),
+        ("Intel(R) Core(TM) i3-8130U CPU @ 2.20GHz", "8130U"),
+        ("Intel(R) Core(TM) i7-8665U CPU @ 1.90GHz", "8665U"),
+        ("Intel(R) Core(TM) i5-10210U CPU @ 1.60GHz", "10210U"),
+        ("11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz", "1165G7"),
+        ("12th Gen Intel(R) Core(TM) i5-1235U", "1235U"),
+        ("12th Gen Intel(R) Core(TM) i7-1260P", "1260P"),
+        ("13th Gen Intel(R) Core(TM) i7-1365U", "1365U"),
+    ] {
+        assert_eq!(found(name), Some((token, false)), "{name}");
+        let m = find(name).expect("row");
+        assert!(m.spec.mobile() && m.spec.socket.soldered(), "{name}");
+        assert!(!m.spec.server(), "{name}");
+    }
+    for name in [
+        "Intel(R) Core(TM) i5-8250UF CPU @ 1.60GHz",
+        "Intel(R) Core(TM) i5-8250 CPU @ 1.60GHz",
+        "11th Gen Intel(R) Core(TM) i7-1165G",
+        "Intel(R) Core(TM) i5-8259U CPU @ 2.30GHz",
+    ] {
+        assert_eq!(found(name), None, "{name:?}");
+    }
+}
+
+/// 221c: the figures read at Intel's product pages on 2026-11-11, per row: (token, cores, threads, L3 MiB, power,
+/// graphics).
+#[test]
+fn laptop_rows_hold_the_figures_of_intels_pages() {
+    let u15 = Power::Server {
+        tdp_w: Some(15),
+        ctdp_w: (Some(10), Some(25)),
+    };
+    let up3 = Power::Server {
+        tdp_w: None,
+        ctdp_w: (Some(12), Some(28)),
+    };
+    let bt = |base_w, turbo_w| Power::Intel {
+        base_w,
+        turbo_w,
+        tau_s: None,
+        default_profile_w: None,
+    };
+    let rows: [(&str, u8, u8, u32, Power, Igpu); 29] = [
+        (
+            "8130U",
+            2,
+            4,
+            4,
+            Power::Server {
+                tdp_w: Some(15),
+                ctdp_w: (Some(10), None),
+            },
+            Igpu::Uhd620,
+        ),
+        ("8250U", 4, 8, 6, u15, Igpu::Uhd620),
+        ("8350U", 4, 8, 6, u15, Igpu::Uhd620),
+        ("8550U", 4, 8, 8, u15, Igpu::Uhd620),
+        ("8650U", 4, 8, 8, u15, Igpu::Uhd620),
+        ("8265U", 4, 8, 6, u15, Igpu::Uhd8thGen),
+        ("8365U", 4, 8, 6, u15, Igpu::Uhd8thGen),
+        ("8565U", 4, 8, 8, u15, Igpu::Uhd8thGen),
+        ("8665U", 4, 8, 8, u15, Igpu::Uhd8thGen),
+        ("10210U", 4, 8, 6, u15, Igpu::Uhd10thGen),
+        ("10310U", 4, 8, 6, u15, Igpu::Uhd10thGen),
+        ("10510U", 4, 8, 8, u15, Igpu::Uhd10thGen),
+        ("10610U", 4, 8, 8, u15, Igpu::Uhd10thGen),
+        ("1135G7", 4, 8, 8, up3, Igpu::IrisXe80),
+        ("1145G7", 4, 8, 8, up3, Igpu::IrisXe80),
+        ("1165G7", 4, 8, 12, up3, Igpu::IrisXe96),
+        ("1185G7", 4, 8, 12, up3, Igpu::IrisXe96),
+        ("1235U", 10, 12, 12, bt(15, 55), Igpu::IrisXeEligible80),
+        ("1245U", 10, 12, 12, bt(15, 55), Igpu::IrisXeEligible80),
+        ("1255U", 10, 12, 12, bt(15, 55), Igpu::IrisXeEligible96),
+        ("1265U", 10, 12, 12, bt(15, 55), Igpu::IrisXeEligible96),
+        ("1240P", 12, 16, 12, bt(28, 64), Igpu::IrisXeEligible80),
+        ("1260P", 12, 16, 18, bt(28, 64), Igpu::IrisXeEligible96),
+        ("1335U", 10, 12, 12, bt(15, 55), Igpu::IrisXeEligible80),
+        ("1345U", 10, 12, 12, bt(15, 55), Igpu::IrisXeEligible80),
+        ("1355U", 10, 12, 12, bt(15, 55), Igpu::IrisXeEligible96),
+        ("1365U", 10, 12, 12, bt(15, 55), Igpu::IrisXeEligible96),
+        ("1340P", 12, 16, 12, bt(28, 64), Igpu::IrisXeEligible80),
+        ("1360P", 12, 16, 18, bt(28, 64), Igpu::IrisXeEligible96),
+    ];
+    for (token, cores, threads, l3, power, igpu) in rows {
+        let r = TABLE.iter().find(|r| r.token == token).expect("laptop row");
+        assert_eq!(
+            (r.cores(), r.threads, r.l3_mib(), r.power, r.igpu),
+            (cores, threads, l3, power, igpu),
+            "{token}"
+        );
+    }
+    assert_eq!(TABLE.iter().filter(|r| r.mobile()).count(), rows.len());
+}
+
+/// 221c: a laptop row's evidence line says it is a mobile part and names Intel's figures and pages.
+#[test]
+fn a_laptop_row_names_its_figures_and_its_source() {
+    let m = find("Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz").expect("row");
+    assert_eq!(
+        m.summary(),
+        "Core i5-8250U (Kaby Lake R, 8th generation, mobile): 4 cores, 8 threads, 6 MiB L3, TDP 15 W, configurable \
+         TDP 10 to 25 W, TjMax 100 °C, integrated graphics UHD Graphics 620 (Intel product specification pages \
+         (intel.com), as of 2026-11-11; checked at Intel's product page; the PC maker sets the power limits of a \
+         laptop processor)"
+    );
+    let tiger = find("11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz").expect("row");
+    assert!(
+        tiger
+            .summary()
+            .contains("4 cores, 8 threads, 12 MiB L3, configurable TDP 12 to 28 W, TjMax 100 °C"),
+        "{}",
+        tiger.summary()
+    );
+    let alder = find("12th Gen Intel(R) Core(TM) i5-1235U").expect("row");
+    assert!(
+        alder.summary().starts_with(
+            "Core i5-1235U (Alder Lake, 12th generation, mobile): 2P + 8E cores, 12 threads, 12 MiB L3, base power \
+             15 W, maximum turbo power 55 W, TjMax 100 °C"
+        ),
+        "{}",
+        alder.summary()
+    );
+    let kaby = find("Intel(R) Core(TM) i3-8130U CPU @ 2.20GHz").expect("row");
+    assert!(
+        kaby.summary()
+            .contains("TDP 15 W, configurable TDP-down 10 W,"),
+        "{}",
+        kaby.summary()
+    );
+}
+
+#[test]
+fn the_l3_reads_in_whole_or_fractional_mebibytes() {
+    let size = |token: &str| {
+        TABLE
+            .iter()
+            .find(|r| r.token == token)
+            .expect("row")
+            .l3_text()
+    };
+    assert_eq!(size("13900K"), "36 MiB");
+    assert_eq!(size("8259CL"), "35.75 MiB");
+    let half = CpuSpec {
+        l3_kib: 1536,
+        ..*TABLE.first().expect("row")
+    };
+    assert_eq!(half.l3_text(), "1.5 MiB");
 }
 
 #[test]

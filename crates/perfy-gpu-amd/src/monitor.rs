@@ -2,9 +2,9 @@
 //! support maps, then one current sample per GPU per read.
 //!
 //! - Opening follows the M0b.6 dump: the System32 `amdadlx64.dll` verified by its catalog signer and version window
-//!   (SG3a D1, [`pins::WINDOW_ADLX`]; a newer build of the branch is [`Build::Unaudited`]) with the driver-store
-//!   link rule (DEC-93), the VC runtime preloaded from System32, the verified file loaded by full path, the module
-//!   audit after loading and after `ADLXInitialize`. Any refusal closes the session and names its `ReasonCode`
+//!   (SG3a D1, [`pins::WINDOW_ADLX`]; a build of the window whose hash is not an audited marker is
+//!   [`Build::Unaudited`]) with the driver-store link rule (DEC-93), the VC runtime preloaded from System32, the
+//!   verified file loaded by full path, the module audit after loading and after `ADLXInitialize`. Any refusal closes the session and names its `ReasonCode`
 //!   (`HashNotAllowListed`, `VersionNotAllowListed`, `SignatureInvalid`, `UnsafeDirectoryAcl`,
 //!   `VendorRuntimeMissing`; `NotPresent` when the runtime is not installed).
 //! - Reads use `GetCurrentGPUMetrics` (current-sample mode): nothing is tracked or set in the driver (no
@@ -105,9 +105,9 @@ pub struct GpuPowerLimit {
 }
 
 /// The board power cap in watts (#79): ADLX reports the limit as a percentage of the card's default, and
-/// the board-power sensor's range maximum is the watt value of the range's maximum percentage (probed
-/// on the RX 9070: range -30..=+10 %, sensor 0..=334 W, default 220.0 W against the stored 303-304 W
-/// plateau). `None` for any input that cannot mean that: a percentage at or below -100, a current value
+/// the board-power sensor's range maximum is the watt value of the range's maximum percentage (for
+/// example, a range of -30..=+10 % with a sensor to 242 W gives a 220 W default, the board power the card
+/// holds at 0 %). `None` for any input that cannot mean that: a percentage at or below -100, a current value
 /// outside the reported range, a non-positive or implausible sensor maximum, or a result outside
 /// 1..=2000 W. Nothing is clamped into looking plausible; an unknown cap simply gives no `power` tag.
 pub fn power_cap_w(limit: &PowerLimit, sensor_max_w: f64) -> Option<f64> {
@@ -165,7 +165,7 @@ impl Monitor {
         Ok(Monitor { session, build })
     }
 
-    /// Whether the loaded runtime is the audited build ([`pins::WINDOW_ADLX`] markers).
+    /// Whether the loaded runtime is an audited build ([`pins::WINDOW_ADLX`] markers).
     pub fn build(&self) -> Build {
         self.build
     }
@@ -270,7 +270,7 @@ impl AdlMonitor {
         Ok(AdlMonitor { session, build })
     }
 
-    /// Whether the loaded runtime is the audited build ([`pins::WINDOW_ADL`] markers).
+    /// Whether the loaded runtime is an audited build ([`pins::WINDOW_ADL`] markers).
     pub fn build(&self) -> Build {
         self.build
     }
@@ -319,7 +319,11 @@ mod tests {
     use super::*;
     use perfy_testkit::TestDir;
 
-    /// #79: the watt conversion, from the probed values of this machine (−30..=+10 %, sensor to 334 W)
+    /// This machine's profile (`tests/machines/profile.rs`, read at run time): the discrete GPU's board power.
+    #[path = "../../../../../tests/machines/profile.rs"]
+    mod machine_profile;
+
+    /// #79: the watt conversion, from the values of a 220 W card (−30..=+10 %, sensor to 242 W)
     /// and for inputs that cannot mean a cap (fault battery: absent, garbage, out of range).
     #[test]
     fn the_power_cap_conversion_takes_only_plausible_inputs() {
@@ -332,10 +336,10 @@ mod tests {
             },
             current_pct,
         };
-        let cap = power_cap_w(&at(0), 334.0).expect("cap");
-        assert!((cap - 303.6).abs() < 0.1, "{cap}");
-        assert!((power_cap_w(&at(10), 334.0).expect("cap") - 334.0).abs() < 0.1);
-        assert!((power_cap_w(&at(-30), 334.0).expect("cap") - 212.5).abs() < 0.1);
+        let cap = power_cap_w(&at(0), 242.0).expect("cap");
+        assert!((cap - 220.0).abs() < 0.1, "{cap}");
+        assert!((power_cap_w(&at(10), 242.0).expect("cap") - 242.0).abs() < 0.1);
+        assert!((power_cap_w(&at(-30), 242.0).expect("cap") - 154.0).abs() < 0.1);
         for bad in [
             at(11),
             at(-31),
@@ -356,7 +360,7 @@ mod tests {
                 current_pct: -100,
             },
             // A range entirely below -100 % (N4-GPUCAP-03): both factors are negative, so without the
-            // `range.max <= -100` guard the cap would read 334 W, 668 W and 334 W.
+            // `range.max <= -100` guard the cap would read 242 W, 484 W and 242 W.
             PowerLimit {
                 range: IntRange {
                     min: -200,
@@ -382,7 +386,7 @@ mod tests {
                 current_pct: -101,
             },
         ] {
-            assert_eq!(power_cap_w(&bad, 334.0), None, "{bad:?}");
+            assert_eq!(power_cap_w(&bad, 242.0), None, "{bad:?}");
         }
         for sensor in [0.0, -1.0, f64::NAN, f64::INFINITY, 2001.0] {
             assert_eq!(power_cap_w(&at(0), sensor), None, "{sensor}");
@@ -453,14 +457,30 @@ mod tests {
         );
     }
 
-    /// This machine (hw tier): ADLX opens as the user and both GPUs answer a sample; the RX 9070 supports
-    /// the metrics of capabilities.md §6.
+    /// This machine (hw tier): ADLX opens as the user and every listed GPU answers a sample; the RX 9070 supports
+    /// the metrics of capabilities.md §6. The integrated GPU (DEV_13C0) is listed exactly when the machine profile
+    /// says it is switched on (`integrated_gpu_on`, as the agent's and the inventory's hw tests).
     #[test]
     fn hw_adlx_opens_and_samples_every_gpu() {
         let opts = Options::for_this_process().unwrap();
         let m = Monitor::open(&opts).unwrap();
         let gpus = m.gpus().unwrap();
-        assert!(gpus.len() >= 2, "{gpus:?}");
+        let ids: Vec<String> = gpus.iter().map(|g| hardware_id(&g.pnp)).collect();
+        let igpu_on = machine_profile::this_machine().integrated_gpu_on();
+        let expected: &[&str] = if igpu_on {
+            &["DEV_7550", "DEV_13C0"]
+        } else {
+            &["DEV_7550"]
+        };
+        assert_eq!(
+            gpus.len(),
+            expected.len(),
+            "{ids:?}; the integrated GPU is listed exactly when `enabled` in {} says it is on",
+            machine_profile::path().display()
+        );
+        for id in expected {
+            assert!(gpus.iter().any(|g| g.pnp.contains(id)), "{id}: {ids:?}");
+        }
         let dgpu = gpus
             .iter()
             .find(|g| g.pnp.contains("DEV_7550"))
@@ -512,14 +532,15 @@ mod tests {
 
     /// N4-GPUCAP-05, this machine (hw tier): the ADLX tuning getters of #79 answer as the conversion expects. The
     /// RX 9070 supports manual power tuning and its slider range holds 0 % and the current value; converted with
-    /// its board-power sensor maximum, the 0 % cap is the card's default board power (304 W typical, this
-    /// machine's 303-304 W plateau: 295-315 W; 220.0 W probed 2026-10-17 and 2026-10-31, GP-02, GP-06) and the cap
-    /// at the current setting lies between the stock -30 % and +10 % values (212-335 W), whatever the slider is
-    /// set to. Another GPU (the iGPU, when it is enabled) answers unsupported or an error, without a panic; the PnP
-    /// ids are those of the GPU list, in order. A driver that changes the sensor range (0-304 W would give a 276 W
-    /// default) or the tuning answer fails here first.
+    /// its board-power sensor maximum, the 0 % cap is the card's default board power (the machine profile's
+    /// `board_power_w_default`, within 3.5 %; GP-02, GP-06) and the cap at the current setting lies between the
+    /// stock -30 % and +10 % values (1 W slack), whatever the slider is set to. Another GPU (the iGPU, when it is
+    /// enabled) answers unsupported or an error, without a panic; the PnP ids are those of the GPU list, in order. A
+    /// driver that changes the sensor range (a sensor to the default itself would give a default 9 % low) or the
+    /// tuning answer fails here first.
     #[test]
-    fn hw_the_rx_9070_xt_power_limit_converts_within_its_slider_range() {
+    fn hw_the_discrete_gpu_power_limit_converts_within_its_slider_range() {
+        let expected = machine_profile::this_machine().discrete_gpu_number("board_power_w_default");
         let m = Monitor::open(&Options::for_this_process().unwrap()).unwrap();
         let gpus = m.gpus().unwrap();
         let limits = m.power_limits().unwrap();
@@ -567,11 +588,11 @@ mod tests {
                 "cap {cap:.1} W (default {default_w:.1} W) from {limit:?} and a {sensor_max} W sensor maximum"
             );
             assert!(
-                (295.0..=315.0).contains(&default_w),
-                "{default_w} W at 0 % from {limit:?} and {sensor_max} W"
+                (expected * 0.965..=expected * 1.035).contains(&default_w),
+                "{default_w} W at 0 % from {limit:?} and {sensor_max} W, {expected} W expected"
             );
             assert!(
-                (212.0..=335.0).contains(&cap),
+                (expected * 0.7 - 1.0..=expected * 1.1 + 1.0).contains(&cap),
                 "{cap} W from {limit:?} and {sensor_max} W"
             );
         }

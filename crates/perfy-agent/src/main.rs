@@ -23,6 +23,7 @@ mod gpus;
 mod link;
 mod logging;
 mod nvidia;
+mod preflight;
 mod sources;
 mod supervisor;
 mod worker;
@@ -72,6 +73,19 @@ fn probe_nvml(path: &str) -> u8 {
     }
 }
 
+/// `--preflight <file>` (item 166): the read-only preflight report ([`preflight`]), written to a new file (never
+/// overwritten). Exit 0 when written, 1 when the file cannot be written; failed checks are in the report.
+fn run_preflight(path: &str) -> u8 {
+    let report = preflight::render(&preflight::gather(), &perfy_model::build::version_text());
+    match perfy_win::outfile::write_new(path, report.as_bytes()) {
+        Ok(()) => exit::OK,
+        Err(e) => {
+            eprintln!("perfy-agent: cannot write {path}: {e}");
+            exit::FAILED
+        }
+    }
+}
+
 /// The agent's sources, each built on its own thread (AGENTS.md §15): the session values, BitLocker (a shell
 /// property store that may be slow), the cooler and the GPU.
 fn sources(
@@ -94,6 +108,20 @@ fn sources(
             name: "bitlocker",
             make: Box::new(|| {
                 Ok(Box::new(SessionSource::with(Parts::BITLOCKER)) as Box<dyn link::Source>)
+            }),
+            status: None,
+        },
+        contain::Spec {
+            name: "wsl",
+            make: Box::new(|| {
+                Ok(Box::new(SessionSource::with(Parts::WSL)) as Box<dyn link::Source>)
+            }),
+            status: None,
+        },
+        contain::Spec {
+            name: "displays",
+            make: Box::new(|| {
+                Ok(Box::new(SessionSource::with(Parts::DISPLAYS)) as Box<dyn link::Source>)
             }),
             status: None,
         },
@@ -175,6 +203,7 @@ fn main() -> ExitCode {
             return ExitCode::from(exit::USAGE);
         }
     };
+    // `Some(replace)`: the supervisor; `None`: the worker.
     let (target, supervise) = match command {
         args::Command::Version => {
             println!("perfy-agent {}", perfy_model::build::version_text());
@@ -189,16 +218,17 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         args::Command::ProbeNvml(path) => return ExitCode::from(probe_nvml(&path)),
-        args::Command::Supervise(t) => (t, true),
-        args::Command::Worker(t) => (t, false),
+        args::Command::Preflight(path) => return ExitCode::from(run_preflight(&path)),
+        args::Command::Supervise { target, replace } => (target, Some(replace)),
+        args::Command::Worker(t) => (t, None),
     };
     // The installed agent logs to the user's own folder too, once its start check passed (R9-F01: a refused start
     // writes to standard error only); a console-host agent (development, tests) to standard error only.
     let dir = logging::user_log_dir();
     let files = match (&target, supervise, dir.as_deref()) {
         (args::Target::Console(_), _, _) | (_, _, None) => None,
-        (args::Target::Service, true, Some(dir)) => Some((logging::FILE_PREFIX, dir)),
-        (args::Target::Service, false, Some(dir)) => Some((logging::WORKER_FILE_PREFIX, dir)),
+        (args::Target::Service, Some(_), Some(dir)) => Some((logging::FILE_PREFIX, dir)),
+        (args::Target::Service, None, Some(dir)) => Some((logging::WORKER_FILE_PREFIX, dir)),
     };
     let console = matches!(target, args::Target::Console(_));
     let log = match logging::after_check(files, || checks::this_process(console)) {
@@ -209,8 +239,8 @@ fn main() -> ExitCode {
         }
     };
     logging::install_panic_hook(std::sync::Arc::clone(&log));
-    let code = if supervise {
-        supervisor::run(&target, &log)
+    let code = if let Some(replace) = supervise {
+        supervisor::run(&target, replace, &log)
     } else {
         let resumed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         worker::run(&target, sources(&resumed, &log), &resumed, &log)

@@ -10,10 +10,12 @@
 //! - [`hub`]: the fan-out of statuses and samples to the collector connections.
 //! - [`supervisor`]: the helper's life: gates, creation, record checks, side effects, restarts.
 //! - [`host`]: the service and console hosts around the server and the supervisor.
+//! - [`helper_image`]: the copy of the broker's image the helpers run from (item 217).
 //! - [`notice`]: the broker's error and Information events (review evidence, never read back).
 //! - [`server`]: the broker pipe (fixed-size Hello, client identity, records out only).
 
 pub mod effects;
+pub mod helper_image;
 pub mod host;
 pub mod hub;
 pub mod intel_msr;

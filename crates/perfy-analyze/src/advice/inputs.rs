@@ -182,6 +182,114 @@ pub struct SocVoltageSummary {
 /// Hours at the end of the window that tell whether a SoC voltage peak is still current (BC-590).
 pub const SOC_RECENT_HOURS: i64 = 24;
 
+/// One hour in microseconds: the unit in which [`SocFold`] keeps or leaves out the SoC voltage samples.
+const SOC_HOUR_US: i64 = 3_600_000_000;
+
+/// Folds the stored `cpu.voltage.soc` samples of a window into a [`SocVoltageSummary`], one UTC hour at a time
+/// (SOC-SANE, DEC-181). An hour with an impossible reading (a sample flagged IMPLAUSIBLE, or a value outside the
+/// metric's plausible range, which the samples stored before that range existed were not checked against) is left
+/// out whole, its peaks included: a source that reads 0 V from a running CPU in an hour reads nothing that hour to
+/// rely on (the Ryzen Master SDK while AMD Software blocked it, 2026-11-06: 0 V with 2.34 V and 1.52 V spikes). A
+/// sample without a value (a failed read) tells nothing and is skipped.
+#[derive(Debug, Clone)]
+pub struct SocFold {
+    recent_from: i64,
+    range: Option<perfy_model::metrics::Plausible>,
+    hour: Option<i64>,
+    hour_impossible: bool,
+    hour_summary: Option<SocVoltageSummary>,
+    summary: Option<SocVoltageSummary>,
+    hours_left_out: u64,
+}
+
+impl SocFold {
+    /// A fold whose samples from `recent_from` on also count for the recent peak.
+    pub fn new(recent_from: Timestamp) -> SocFold {
+        SocFold {
+            recent_from: recent_from.micros(),
+            range: perfy_model::metrics::plausible_range("cpu.voltage.soc"),
+            hour: None,
+            hour_impossible: false,
+            hour_summary: None,
+            summary: None,
+            hours_left_out: 0,
+        }
+    }
+
+    /// One sample, as stored: its value and its usable value (none when flagged IMPLAUSIBLE). The samples of one
+    /// series come in time order; several series may follow each other.
+    pub fn push(&mut self, ts: Timestamp, value: Option<f64>, usable: Option<f64>) {
+        let hour = ts.micros().div_euclid(SOC_HOUR_US);
+        if self.hour != Some(hour) {
+            self.close_hour();
+            self.hour = Some(hour);
+        }
+        let Some(v) = value else {
+            return;
+        };
+        let impossible = match usable {
+            None => true,
+            Some(u) => !u.is_finite() || self.range.is_some_and(|r| !r.contains(u)),
+        };
+        if impossible {
+            self.hour_impossible = true;
+            return;
+        }
+        let t = ts.micros();
+        let recent = t >= self.recent_from;
+        merge(
+            &mut self.hour_summary,
+            SocVoltageSummary {
+                from: ts,
+                to: ts,
+                seconds: 1,
+                peak_volts: v,
+                peak_at: ts,
+                recent_peak_volts: recent.then_some(v),
+            },
+        );
+    }
+
+    /// The summary of the hours kept; `None` without a usable sample in any of them.
+    pub fn finish(mut self) -> Option<SocVoltageSummary> {
+        self.close_hour();
+        self.summary
+    }
+
+    /// How many hours were left out for an impossible reading (so far).
+    pub fn hours_left_out(&self) -> u64 {
+        self.hours_left_out
+    }
+
+    fn close_hour(&mut self) {
+        let hour = self.hour_summary.take();
+        if std::mem::take(&mut self.hour_impossible) {
+            self.hours_left_out = self.hours_left_out.saturating_add(1);
+        } else if let Some(h) = hour {
+            merge(&mut self.summary, h);
+        }
+    }
+}
+
+/// `into` with the samples of `more` added.
+fn merge(into: &mut Option<SocVoltageSummary>, more: SocVoltageSummary) {
+    let Some(s) = into else {
+        *into = Some(more);
+        return;
+    };
+    s.from = Timestamp::from_micros(s.from.micros().min(more.from.micros()));
+    s.to = Timestamp::from_micros(s.to.micros().max(more.to.micros()));
+    s.seconds = s.seconds.saturating_add(more.seconds);
+    if more.peak_volts > s.peak_volts {
+        s.peak_volts = more.peak_volts;
+        s.peak_at = more.peak_at;
+    }
+    s.recent_peak_volts = match (s.recent_peak_volts, more.recent_peak_volts) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+}
+
 /// One UTC day of one drive for the SSD fill rule (D11, SSD-FILL): how full it was and how fast its long writes ran.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DriveDay {
@@ -303,4 +411,101 @@ pub struct Inputs<'a> {
     pub changes: &'a [ChangeEvent],
     pub telemetry: &'a Telemetry,
     pub facts: &'a PlatformFacts,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H: i64 = 3_600_000_000;
+
+    /// `second` seconds into hour `hour` of a fixed day (hours start on the hour).
+    fn at(hour: i64, second: i64) -> Timestamp {
+        let day = 1_790_000_000_000_000 - 1_790_000_000_000_000 % H;
+        Timestamp::from_micros(
+            day.saturating_add(hour.saturating_mul(H))
+                .saturating_add(second.saturating_mul(1_000_000)),
+        )
+    }
+
+    /// A clean sample: stored value and usable value are the same.
+    fn clean(fold: &mut SocFold, hour: i64, second: i64, v: f64) {
+        fold.push(at(hour, second), Some(v), Some(v));
+    }
+
+    /// SOC-SANE (DEC-181): the 2026-11-06 pattern. An hour of 0 V readings with a 2.34 V spike is left out whole;
+    /// the clean hours keep their peak.
+    #[test]
+    fn an_hour_with_an_impossible_reading_is_left_out_with_its_peaks() {
+        let mut fold = SocFold::new(at(0, 0));
+        clean(&mut fold, 0, 1, 1.10);
+        clean(&mut fold, 0, 2, 1.20);
+        fold.push(at(1, 1), Some(0.0), Some(0.0));
+        fold.push(at(1, 9), Some(2.344), Some(2.344));
+        fold.push(at(1, 23), Some(1.523), Some(1.523));
+        clean(&mut fold, 2, 1, 1.15);
+        assert_eq!(fold.hours_left_out(), 1);
+        let s = fold.finish().expect("the clean hours");
+        assert_eq!(
+            (s.peak_volts, s.seconds, s.recent_peak_volts),
+            (1.20, 3, Some(1.20))
+        );
+    }
+
+    /// Only the spike outside the range: the hour still goes, and the 1.52 V in it with it.
+    #[test]
+    fn a_spike_above_the_range_takes_its_whole_hour_with_it() {
+        let mut fold = SocFold::new(at(0, 0));
+        fold.push(at(0, 9), Some(2.344), Some(2.344));
+        fold.push(at(0, 23), Some(1.523), Some(1.523));
+        clean(&mut fold, 1, 1, 1.05);
+        let s = fold.finish().expect("the clean hour");
+        assert_eq!(s.peak_volts, 1.05);
+    }
+
+    /// A sample flagged IMPLAUSIBLE when stored (no usable value) also leaves its hour out.
+    #[test]
+    fn a_sample_flagged_implausible_leaves_its_hour_out() {
+        let mut fold = SocFold::new(at(0, 0));
+        clean(&mut fold, 0, 1, 1.40);
+        fold.push(at(0, 2), Some(2.5), None);
+        assert_eq!(fold.finish(), None);
+    }
+
+    /// A failed read (no value) tells nothing: the hour stays.
+    #[test]
+    fn a_failed_read_keeps_its_hour() {
+        let mut fold = SocFold::new(at(0, 0));
+        fold.push(at(0, 1), None, None);
+        clean(&mut fold, 0, 2, 1.25);
+        let s = fold.finish().expect("the hour");
+        assert_eq!((s.peak_volts, s.seconds), (1.25, 1));
+    }
+
+    /// A clean window: the peak, its time, the window's bounds and the recent peak.
+    #[test]
+    fn a_clean_window_keeps_its_peak_and_its_recent_peak() {
+        let mut fold = SocFold::new(at(5, 0));
+        clean(&mut fold, 0, 1, 1.32);
+        clean(&mut fold, 3, 1, 1.10);
+        clean(&mut fold, 6, 1, 1.18);
+        let s = fold.finish().expect("a summary");
+        assert_eq!((s.peak_volts, s.peak_at), (1.32, at(0, 1)));
+        assert_eq!((s.from, s.to, s.seconds), (at(0, 1), at(6, 1), 3));
+        assert_eq!(s.recent_peak_volts, Some(1.18));
+    }
+
+    /// Nothing usable: no summary.
+    #[test]
+    fn no_sample_gives_no_summary() {
+        assert_eq!(SocFold::new(at(0, 0)).finish(), None);
+    }
+
+    /// The catalogue's SoC voltage range takes healthy readings and refuses 0 V, 0.05 V and the 2.34 V spike.
+    #[test]
+    fn the_soc_range_takes_healthy_readings_only() {
+        let r = perfy_model::metrics::plausible_range("cpu.voltage.soc").expect("a range");
+        assert!(r.contains(0.8) && r.contains(1.2) && r.contains(1.4));
+        assert!(!r.contains(0.0) && !r.contains(0.051) && !r.contains(2.344));
+    }
 }

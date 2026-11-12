@@ -133,6 +133,407 @@ fn two_ccd_keys() -> Vec<SeriesKey> {
     keys
 }
 
+/// TWO-SOCKET (#182, DEC-190): with two processors the classifier reads every logical processor of both (the
+/// machine's load: one processor at 100 % and the other at 0 % is 50 %), counts both processors' logical processors
+/// and cores, and keeps one group per processor, in package order. Its package-level readings (temperatures, limits,
+/// clock) are the lowest package's (`Layout::package`).
+#[test]
+fn two_processors_give_the_machine_wide_load() {
+    // Cores and logical processors numbered across the machine, as the collector numbers them.
+    let lps: Vec<EntityKey> = (0..8u16)
+        .map(|lp| EntityKey::cpu_logical(lp / 4, 0, lp / 2, lp))
+        .collect();
+    let mut keys: Vec<SeriesKey> = lps.iter().map(|e| key("cpu.busy", e.clone())).collect();
+    keys.extend((0..2).map(|p| key("cpu.busy", EntityKey::cpu_ccd(p, 0))));
+    let l = layout(&keys);
+    assert_eq!(
+        (
+            l.logical_processors(),
+            l.cores,
+            l.ccds.clone(),
+            l.package.clone()
+        ),
+        (
+            8,
+            4,
+            vec![EntityKey::cpu_ccd(0, 0), EntityKey::cpu_ccd(1, 0)],
+            None
+        )
+    );
+    let mut m = Mapper::new(l);
+    let samples: Vec<(SeriesId, Option<f64>)> = [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (SeriesId(i as u32), Some(v)))
+        .collect();
+    let cpu = m.second(Timestamp::from_secs(1), &samples, None).cpu;
+    assert_eq!((cpu.busy, cpu.ccd_busy), (Some(0.5), vec![1.0, 0.0]));
+}
+
+/// The package-level metrics of #184 and #193, in the order of [`package_keys`].
+const PACKAGE_METRICS: [&str; 15] = [
+    "cpu.tctl",
+    "cpu.htc.limit",
+    "cpu.ppt",
+    "cpu.ppt.limit",
+    "cpu.temp.package",
+    "cpu.temp.limit",
+    "cpu.throttle",
+    "cpu.pl1.limit",
+    "cpu.pl2.limit",
+    "cpu.pl1.time",
+    "cpu.power.package",
+    "cpu.freq.actual",
+    "cpu.dpc",
+    "cpu.interrupt",
+    "cpu.busy",
+];
+
+/// Indexes in [`PACKAGE_METRICS`].
+const TCTL: usize = 0;
+const HTC: usize = 1;
+const PPT: usize = 2;
+const PPT_LIMIT: usize = 3;
+const TEMP: usize = 4;
+const TEMP_LIMIT: usize = 5;
+const THROTTLE: usize = 6;
+const PL1: usize = 7;
+const POWER: usize = 10;
+const FREQ: usize = 11;
+const DPC: usize = 12;
+const BUSY: usize = 14;
+
+/// The readings of one package in [`PACKAGE_METRICS`] order.
+type Readings = [Option<f64>; 15];
+
+/// Every metric of [`PACKAGE_METRICS`] on each package of `packages`, in that order.
+fn package_keys(packages: &[u16]) -> Vec<SeriesKey> {
+    packages
+        .iter()
+        .flat_map(|p| {
+            PACKAGE_METRICS
+                .iter()
+                .map(move |m| key(m, EntityKey::cpu_package(*p)))
+        })
+        .collect()
+}
+
+/// Every metric of [`PACKAGE_METRICS`] on packages 0 and 1, package 0's first.
+fn two_package_keys() -> Vec<SeriesKey> {
+    package_keys(&[0, 1])
+}
+
+/// The samples of one second: each package's readings, in [`package_keys`] order.
+fn package_samples(readings: &[Readings]) -> Vec<(SeriesId, Option<f64>)> {
+    readings
+        .iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, v)| (SeriesId(i as u32), *v))
+        .collect()
+}
+
+/// The samples of one second of [`two_package_keys`].
+fn two_package_samples(first: Readings, second: Readings) -> Vec<(SeriesId, Option<f64>)> {
+    package_samples(&[first, second])
+}
+
+/// The tags of the last of `seconds` identical seconds over `keys`, with the CPU_ALL gate open.
+fn tags_of(
+    keys: &[SeriesKey],
+    readings: &[Readings],
+    tjmax_c: Option<f64>,
+    seconds: usize,
+) -> crate::label::Tags {
+    let l = layout(keys);
+    let mut inv = l.inventory(&MachineFacts::default());
+    inv.cpu.tjmax_c = tjmax_c;
+    let mut m = Mapper::new(l);
+    let mut state = crate::tags::TagState::new();
+    let mut tags = crate::label::Tags::EMPTY;
+    for s in 0..seconds {
+        let input = m.second(
+            Timestamp::from_secs(1 + s as i64),
+            &package_samples(readings),
+            None,
+        );
+        let ctx = crate::score::ScoreContext {
+            inv: &inv,
+            wan_bps: None,
+            workload: None,
+            frames: None,
+            frames_applicable: false,
+            vram: &[],
+            render_gpu: None,
+            model_gpu: None,
+        };
+        let capped = crate::label::CappedTest::default();
+        let ti = crate::tags::TagInputs {
+            input: &input,
+            ctx: &ctx,
+            top: None,
+            cpu_all_smoothed: Some(1.0),
+            capped: &capped,
+            vram: &[],
+            gpu_on: &[],
+            net_on: &[],
+        };
+        tags = state.evaluate(&ti).0;
+    }
+    tags
+}
+
+/// A package at its limits: Tctl 94 °C at a 95 °C cHTC limit, PPT 199 W of 200 W, PL1 throttling, busy.
+fn limited() -> Readings {
+    let mut r: Readings = [None; 15];
+    (r[TCTL], r[HTC], r[PPT], r[PPT_LIMIT]) = (Some(94.0), Some(95.0), Some(199.0), Some(200.0));
+    r[THROTTLE] = Some(f64::from(perfy_model::board::intel_msr::throttle::PL1));
+    (r[FREQ], r[BUSY]) = (Some(3.5e9), Some(1.0));
+    r
+}
+
+/// A package far from its limits: Tctl 60 °C, PPT 90 W of 200 W, no throttling, busy.
+fn relaxed() -> Readings {
+    let mut r: Readings = [None; 15];
+    (r[TCTL], r[HTC], r[PPT], r[PPT_LIMIT]) = (Some(60.0), Some(95.0), Some(90.0), Some(200.0));
+    r[THROTTLE] = Some(0.0);
+    (r[FREQ], r[BUSY]) = (Some(4.0e9), Some(1.0));
+    r
+}
+
+/// The limit tags of [`limited`].
+const LIMIT_TAGS: [crate::label::Tag; 3] = [
+    crate::label::Tag::Pl1Limit,
+    crate::label::Tag::PptLimit,
+    crate::label::Tag::ThermalLimit,
+];
+
+/// #184, #193 (BC-2927): with several packages the classifier gets each package's own readings, and as the single
+/// values the clock package's (the busiest with a clock reading), each value with its limit from that package only
+/// (package 1 has no PL1: none, not package 0's); the throttle bits are the OR, DPC and interrupt time the highest.
+#[test]
+fn two_processors_give_each_packages_readings_and_the_clock_packages_values() {
+    let l = layout(&two_package_keys());
+    assert_eq!(
+        l.packages,
+        vec![EntityKey::cpu_package(0), EntityKey::cpu_package(1)]
+    );
+    assert_eq!(
+        l.package,
+        Some(EntityKey::cpu_package(0)),
+        "labels stay on package 0"
+    );
+    let pl1 = f64::from(perfy_model::board::intel_msr::throttle::PL1);
+    let mut first: Readings = [None; 15];
+    (first[TEMP], first[TEMP_LIMIT], first[PL1], first[POWER]) =
+        (Some(60.0), Some(100.0), Some(150.0), Some(100.0));
+    (first[THROTTLE], first[FREQ], first[DPC], first[BUSY]) =
+        (Some(0.0), Some(4.0e9), Some(0.01), Some(0.2));
+    let mut second: Readings = [None; 15];
+    (second[TEMP], second[TEMP_LIMIT], second[POWER]) = (Some(98.0), Some(100.0), Some(145.0));
+    (second[THROTTLE], second[FREQ], second[DPC], second[BUSY]) =
+        (Some(pl1), Some(3.5e9), Some(0.05), Some(0.9));
+    let cpu = Mapper::new(l)
+        .second(
+            Timestamp::from_secs(1),
+            &two_package_samples(first, second),
+            None,
+        )
+        .cpu;
+    let msr = cpu.msr.expect("msr");
+    assert_eq!(
+        (
+            cpu.packages.iter().map(|p| p.package).collect::<Vec<_>>(),
+            cpu.packages[1].pl1_w,
+            cpu.packages[0].pl1_w,
+            (
+                msr.package_temp_c,
+                msr.temp_limit_c,
+                msr.pl1_w,
+                msr.throttle
+            ),
+            (cpu.package_power_w, cpu.freq_mhz, cpu.dpc_time),
+        ),
+        (
+            vec![0, 1],
+            None,
+            Some(150.0),
+            (
+                Some(98.0),
+                Some(100.0),
+                None,
+                Some(perfy_model::board::intel_msr::throttle::PL1)
+            ),
+            (Some(145.0), Some(3500.0), Some(0.05)),
+        )
+    );
+}
+
+/// #193 (review Low 2): the package clock is the busiest package's: a nearly idle package's low clock (a load pinned
+/// to the other processor) is not the clock of the run. Failed before the fix: the lowest clock, 1 200 MHz.
+#[test]
+fn the_package_clock_is_the_busiest_packages() {
+    let mut busy: Readings = [None; 15];
+    (busy[FREQ], busy[BUSY]) = (Some(4.0e9), Some(1.0));
+    let mut idle: Readings = [None; 15];
+    (idle[FREQ], idle[BUSY]) = (Some(1.2e9), Some(0.02));
+    for (first, second) in [(busy, idle), (idle, busy)] {
+        let cpu = Mapper::new(layout(&two_package_keys()))
+            .second(
+                Timestamp::from_secs(1),
+                &two_package_samples(first, second),
+                None,
+            )
+            .cpu;
+        assert_eq!(cpu.freq_mhz, Some(4000.0));
+    }
+}
+
+/// #184 (BC-2927): a limit that only the second processor hits is classified: PL1 throttling in its throttle bits,
+/// its PPT at the limit and its Tctl at its cHTC limit. Failed before #184: no tag, package 0 was read alone.
+#[test]
+fn a_limit_hit_by_the_second_processor_only_is_classified() {
+    let tags = tags_of(&two_package_keys(), &[relaxed(), limited()], None, 5);
+    for tag in LIMIT_TAGS {
+        assert!(tags.contains(tag), "{tag:?}: {tags}");
+    }
+    let tags = tags_of(&two_package_keys(), &[relaxed(), relaxed()], None, 5);
+    for tag in LIMIT_TAGS {
+        assert!(!tags.contains(tag), "{tag:?}: {tags}");
+    }
+}
+
+/// #193 (review Medium 1): each package is judged against its own limit as the classifier takes it. A garbage cHTC
+/// (1 °C) on package 1 does not hide package 0 at its limit (#184 chose package 1 for its largest headroom); a
+/// package without a cHTC of its own is compared with the model's TjMax (#184 left it out); a negative or zero PPT
+/// limit on package 1 does not hide package 0 at its PPT limit.
+#[test]
+fn a_garbage_or_missing_limit_on_one_package_does_not_hide_the_others() {
+    let keys = two_package_keys();
+    let mut garbage = relaxed();
+    garbage[HTC] = Some(1.0);
+    let tags = tags_of(&keys, &[limited(), garbage], None, 5);
+    assert!(tags.contains(crate::label::Tag::ThermalLimit), "{tags}");
+    let (mut cool, mut hot) = (relaxed(), limited());
+    (cool[TCTL], hot[HTC]) = (Some(70.0), None);
+    let tags = tags_of(&keys, &[cool, hot], Some(95.0), 5);
+    assert!(tags.contains(crate::label::Tag::ThermalLimit), "{tags}");
+    let tags = tags_of(&keys, &[cool, hot], None, 5);
+    assert!(
+        !tags.contains(crate::label::Tag::ThermalLimit),
+        "no limit: {tags}"
+    );
+    for bad in [-200.0, 0.0] {
+        let mut other = relaxed();
+        other[PPT_LIMIT] = Some(bad);
+        let tags = tags_of(&keys, &[limited(), other], None, 1);
+        assert!(tags.contains(crate::label::Tag::PptLimit), "{bad}: {tags}");
+    }
+}
+
+/// #193 (review Low 3): the measured PPT limit rule compares each package's power with its own PPT limit. Package 1
+/// at 98 W of its 100 W is a power limit; #184 paired package 1's power with package 0's 1 000 W limit.
+#[test]
+fn the_power_limit_pairs_each_packages_power_with_its_own_ppt_limit() {
+    let mut first: Readings = [None; 15];
+    (first[POWER], first[PPT_LIMIT], first[FREQ], first[BUSY]) =
+        (Some(150.0), Some(1000.0), Some(4.0e9), Some(1.0));
+    let mut second: Readings = [None; 15];
+    (second[POWER], second[PPT_LIMIT], second[FREQ], second[BUSY]) =
+        (Some(98.0), Some(100.0), Some(4.0e9), Some(1.0));
+    let tags = tags_of(&two_package_keys(), &[first, second], None, 1);
+    assert!(
+        tags.contains(crate::label::Tag::ProbablePowerLimit),
+        "{tags}"
+    );
+    let tags = tags_of(&two_package_keys(), &[first, first], None, 1);
+    assert!(
+        !tags.contains(crate::label::Tag::ProbablePowerLimit),
+        "{tags}"
+    );
+}
+
+/// #193 (AGENTS.md §15, review Low 5): a value that is not a number or infinite on one package, for each combined
+/// field, is no reading of that package: the mapper does not panic, the package's own reading is left out, and the
+/// other package's limits are still classified.
+#[test]
+fn a_garbage_value_on_one_package_leaves_the_other_classified() {
+    let keys = two_package_keys();
+    for field in 0..PACKAGE_METRICS.len() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut other = relaxed();
+            other[field] = Some(bad);
+            let cpu = Mapper::new(layout(&keys))
+                .second(
+                    Timestamp::from_secs(1),
+                    &two_package_samples(limited(), other),
+                    None,
+                )
+                .cpu;
+            assert_eq!(
+                cpu.packages.get(1).map(|p| p.package),
+                Some(1),
+                "{} {bad}",
+                PACKAGE_METRICS[field]
+            );
+            assert!(
+                cpu.dpc_time.is_none_or(f64::is_finite),
+                "{} {bad}",
+                PACKAGE_METRICS[field]
+            );
+            let tags = tags_of(&keys, &[limited(), other], None, 5);
+            for tag in LIMIT_TAGS {
+                assert!(
+                    tags.contains(tag),
+                    "{} {bad} {tag:?}: {tags}",
+                    PACKAGE_METRICS[field]
+                );
+            }
+        }
+    }
+}
+
+/// #193 (review Low 5): package numbers far apart (0 and 65 535) are two packages; a limit on the second is
+/// classified and its number kept.
+#[test]
+fn sparse_package_numbers_are_two_packages() {
+    let keys = package_keys(&[0, u16::MAX]);
+    let l = layout(&keys);
+    assert_eq!(
+        l.packages,
+        vec![EntityKey::cpu_package(0), EntityKey::cpu_package(u16::MAX)]
+    );
+    let cpu = Mapper::new(l)
+        .second(
+            Timestamp::from_secs(1),
+            &package_samples(&[relaxed(), limited()]),
+            None,
+        )
+        .cpu;
+    assert_eq!(
+        cpu.packages.iter().map(|p| p.package).collect::<Vec<_>>(),
+        [0, u16::MAX]
+    );
+    let tags = tags_of(&keys, &[relaxed(), limited()], None, 5);
+    for tag in LIMIT_TAGS {
+        assert!(tags.contains(tag), "{tag:?}: {tags}");
+    }
+}
+
+/// #193 (review Low 5): one package with values and no limits next to one with both: the first is compared with
+/// the model's TjMax when the facts give one, and gives no thermal limit without; nothing panics.
+#[test]
+fn a_package_with_values_and_no_limits_is_compared_with_tjmax() {
+    let keys = two_package_keys();
+    let mut bare: Readings = [None; 15];
+    (bare[TCTL], bare[POWER], bare[FREQ], bare[BUSY]) =
+        (Some(94.0), Some(120.0), Some(4.0e9), Some(1.0));
+    let tags = tags_of(&keys, &[bare, relaxed()], Some(95.0), 5);
+    assert!(tags.contains(crate::label::Tag::ThermalLimit), "{tags}");
+    let tags = tags_of(&keys, &[bare, relaxed()], None, 5);
+    assert!(!tags.contains(crate::label::Tag::ThermalLimit), "{tags}");
+}
+
 /// X3D-PLACEMENT: a CCD is parked when every one of its logical processors is.
 #[test]
 fn a_ccd_is_parked_when_all_its_processors_are() {
@@ -536,7 +937,7 @@ fn disk_latency_is_weighted_by_operations() {
 
 #[test]
 fn gpu_devices_and_disk_models_come_from_the_entity_keys() {
-    let g = EntityKey::gpu(r"PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_C0\0&0&0&00000000")
+    let g = EntityKey::gpu(r"PCI\VEN_1002&DEV_7550&SUBSYS_05721043&REV_C0\6&2f4a91c&0&00000001")
         .expect("key");
     assert_eq!(gpu_device(&g).as_deref(), Some("1002:7550"));
     let d = EntityKey::disk("WD_BLACK SN850X 4000GB", "S6/XYZ").expect("key");
@@ -1035,8 +1436,8 @@ fn without_agent_series_the_agent_and_adlx_are_listed_as_unavailable() {
     );
 }
 
-/// #79 (GP-01, GP-04; BC-2515): on the live path (stored series, `Mapper::inventory`) the RX 9070 at its
-/// 304 W plateau gets the `power` tag from the per-model prior without any limit series, the measured limit
+/// #79 (GP-01, GP-04; BC-2515): on the live path (stored series, `Mapper::inventory`) a 1002:7550 card at
+/// the XT's 304 W plateau gets the `power` tag from the per-model prior without any limit series, the measured limit
 /// replaces the prior (a +10 % slider: 334 W, so 303 W no longer tags), and a hotspot at its 110 °C limit gets
 /// `thermal`. An unknown model has no prior and no tag; a garbage measured limit falls back to the prior.
 #[test]
@@ -1235,9 +1636,9 @@ fn rows_of_a_render_run_are_labelled_render() {
 #[test]
 fn implausible_frame_values_are_left_out() {
     let mut v = Values::new(&Layout::default());
-    v.cpu[CpuField::FrameP50 as usize] = Some(0.01);
-    v.cpu[CpuField::FrameP99 as usize] = Some(-0.5);
-    v.cpu[CpuField::FrameFps as usize] = Some(1e9);
+    v.cpu[0][CpuField::FrameP50 as usize] = Some(0.01);
+    v.cpu[0][CpuField::FrameP99 as usize] = Some(-0.5);
+    v.cpu[0][CpuField::FrameFps as usize] = Some(1e9);
     let f = frames(&v).expect("a frame second");
     assert_eq!(f.frame_p99_ms, None);
     assert_eq!(f.fps, Some(100.0));
@@ -1248,7 +1649,7 @@ fn implausible_frame_values_are_left_out() {
 #[test]
 fn the_fallback_frame_rate_is_bounded() {
     let mut v = Values::new(&Layout::default());
-    v.cpu[CpuField::FrameP50 as usize] = Some(1e-5);
+    v.cpu[0][CpuField::FrameP50 as usize] = Some(1e-5);
     assert_eq!(frames(&v).expect("a frame second").fps, None);
 }
 

@@ -39,7 +39,7 @@ D1 BIOS update: ok (Info, cost free, confidence Medium)
     - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
     - inventory cpu.microcode: 0x0B404032
     - derived BIOS age: 31 days on 2026-10-04
-    - fact newest BIOS for this board: 1.A90 dated 2026-05-12, current as of 2026-10-06 (official MSI BIOS release notes and user guides on download-2.msi.com)
+    - fact newest BIOS for this board: 1.A80 dated 2026-01-08, current as of 2026-10-06 (official MSI BIOS release notes and user guides on download-2.msi.com)
     - fact first fixed microcode for this CPU: 0x0B404032, AMD-SB-7033 (EntrySign) (ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; revision number from secondary sources)
 
 D2 Memory profile (EXPO): ok (Info, cost free, confidence High)
@@ -90,7 +90,7 @@ D8 Machine security hygiene: ok (Info, cost free, confidence High)
     - derived inventory taken: 2026-10-04 12:00 UTC
   Notes:
     - 1 PATH folder is writable by service accounts only (C:\Program Files\ExampleVendor\Agent): only that service's code could plant files there; information, not a security problem.
-    - Loaded third-party drivers with a CVE history (for example MsIo64 and NTIOLib) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+    - Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked yet.
 
 D9 Memory slot population: ok (Info, cost free, confidence High)
   The 4 modules run on 2 channels (A and B). Confidence high: the slots and their channels are read from the firmware.

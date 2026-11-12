@@ -11,7 +11,7 @@ days of normal use are pending.
 Duration (DEC-141, 2026-10-13): about 2 h instead of 72 h, then the same counters read after the first night and
 after three days of normal use (passive check). The 72 h criteria below apply to that whole span; the 2 h run
 judges the trends (memory, handles, latency, CPU) and the completion of the background v1 conversion.
-the fields marked *to fill at start* are completed in the commit that starts the run. Plan: [N2](N2-2026-10-13.md)
+the fields marked *to fill at start* are completed in the commit that starts the run. Plan: the N2 run (log in git history)
 item 9; the soak must start by about Thursday 2026-10-15 for SG6 and V1 on Monday 2026-10-19.
 
 ## 1. Release under test
@@ -33,7 +33,7 @@ All of them hold before the start; a failed one postpones the soak.
   `perfy --version` and the UI's Diagnostics page show it. The store is in the format the release ships (v1 after
   the freeze), and the v0 to v1 migration of the installed store has run and been checked (N2 item 4).
 - No decision that changes service code, the wire or the store format is still open for this release
-  ([N1-decisions-2026-10-13.md](N1-decisions-2026-10-13.md), the decisions marked "blocks the soak"). A service,
+  (the N1 decisions marked "blocks the soak", answered 2026-10-13: DEC-133 to DEC-137). A service,
   wire or store change after the start ends this soak; a new one starts on the new release.
 - The M2c capture has ended (2026-10-11T20:00:00Z) and its scheduled tasks are removed (done 2026-10-12, N1 T4), so
   that no second collector shares the sensors.

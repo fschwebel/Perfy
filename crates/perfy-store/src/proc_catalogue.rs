@@ -272,6 +272,15 @@ impl ProcCatalogue {
         self.images.retain(|_, (_, committed)| !*committed);
     }
 
+    /// The image ids of the instances not committed yet (their rows name these ids; the history retention keeps
+    /// them, #87).
+    pub fn pending_images(&self) -> std::collections::BTreeSet<i64> {
+        self.entries
+            .values()
+            .filter_map(|e| e.new.map(|n| n.image))
+            .collect()
+    }
+
     /// Instances in the cache (for tests and status).
     pub fn cached(&self) -> usize {
         self.entries.len()

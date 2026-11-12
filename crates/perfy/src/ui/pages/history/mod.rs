@@ -37,7 +37,10 @@ pub use legend::{
     LegendAction, LegendRow, RowValues, at_cursor, gap_label, in_sentence, row_values, summary,
 };
 pub use navigator::NAV_PX;
-pub use power::{MAX_COLUMNS as POWER_COLUMNS, TITLE as POWER_TITLE};
+pub use power::{
+    ASSUMED_NAME as POWER_ASSUMED_NAME, CHOOSE_LINK as POWER_CHOOSE_LINK,
+    MAX_COLUMNS as POWER_COLUMNS, TITLE as POWER_TITLE,
+};
 pub use query::{FIT_PX, QUERY_PX};
 pub use range::{
     BACK_DEPTH, CUSTOM_HINT, CUSTOM_PATTERN, PageRange, RangePreset, ViewChange, WHEEL_SETTLE,
@@ -803,12 +806,10 @@ mod tests {
         assert_eq!(queries(&mut app), charts, "at 15 s");
         assert!(!app.history.is_updating());
         let round = app.history.round.expect("a round");
+        // Item 238: the span ends on the column grid at or just after the clock.
         assert_eq!(
             (round.from, round.to),
-            (
-                first.from.checked_add_micros(15_000_000).expect("in range"),
-                at(15)
-            )
+            query::on_grid(at(15), first.to.micros_since(first.from), round.px)
         );
         app.poll();
         assert_eq!(app.history.data, Some(Ok(())));
@@ -849,7 +850,10 @@ mod tests {
         app.history.set_follow(true);
         assert!(queries(&mut app) > 0);
         let round = app.history.round.expect("a round");
-        assert_eq!((round.from, round.to), (at(600 - 240), at(600)));
+        assert_eq!(
+            (round.from, round.to),
+            query::on_grid(at(600), 240_000_000, round.px)
+        );
     }
 
     /// The first `n` series of the app's catalogue.
@@ -953,7 +957,7 @@ mod tests {
         let app = app(fixture());
         let (info, data) = busy_answer(&app);
         let env = &data.envelopes[&info.id];
-        let p = FormatProfile::fr_fr();
+        let p = FormatProfile::day_first();
         let at = |s: f64| {
             let x = data
                 .from
@@ -1006,7 +1010,7 @@ mod tests {
                 .collect(),
             gaps: Vec::new(),
         };
-        let p = FormatProfile::fr_fr();
+        let p = FormatProfile::day_first();
         let x = |column: u16| {
             data.from
                 .checked_add_micros(i64::from(column) * 1_000_000 / 3 + 1)
@@ -1077,7 +1081,7 @@ mod tests {
     fn a_legend_row_has_min_mean_and_max_over_the_range() {
         let app = app(fixture());
         let (info, mut data) = busy_answer(&app);
-        let p = FormatProfile::fr_fr();
+        let p = FormatProfile::day_first();
         let v = row_values(&info, data.envelopes.get(&info.id), &data, None, &p);
         assert_eq!(
             v,

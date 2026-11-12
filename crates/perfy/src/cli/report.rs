@@ -366,6 +366,8 @@ pub fn render(input: &ReportInput<'_>) -> String {
                 EventKind::ClockStep => "clock step",
                 EventKind::DiskFull => "disk full",
                 EventKind::SetAside => "data set aside",
+                EventKind::RecordingChange => "recording",
+                EventKind::RetentionChange => "history size",
             };
             let text = match e.kind {
                 EventKind::Change => w.md_change(e.text.as_str()),

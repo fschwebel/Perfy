@@ -504,11 +504,11 @@ fn sample_counts_and_periods_are_bounded() {
     );
 }
 
-/// A client of protocol 6 decodes every message a protocol 2 to 5 server sends: the earlier tags keep their
+/// A client of protocol 7 decodes every message a protocol 2 to 6 server sends: the earlier tags keep their
 /// layouts (the golden frames of `golden.rs` hold the bytes), and each version's tags follow the earlier ones.
 #[test]
-fn protocols_3_to_6_only_add_tags() {
-    assert_eq!(PROTO_VERSION, 6);
+fn protocols_3_to_8_only_add_tags() {
+    assert_eq!(PROTO_VERSION, 8);
     assert_eq!(PREVIOUS_PROTO_VERSION, PROTO_VERSION - 1);
     assert_eq!(OLDEST_PROTO_VERSION, 2);
     let mut rng = perfy_testkit::rng::Rng::new(3);
@@ -525,6 +525,8 @@ fn protocols_3_to_6_only_add_tags() {
         let v4 = matches!(reply, Reply::Sessions(_));
         let v5 = matches!(reply, Reply::AdviceStatus(_));
         let v6 = matches!(reply, Reply::SeriesCoverage(_));
+        let v7 = matches!(reply, Reply::Settings(_));
+        let v8 = matches!(reply, Reply::HistorySpan(_));
         let tag = ServerMessage::Reply { req_id: 0, reply }
             .to_payload()
             .expect("encodes")[0];
@@ -532,5 +534,7 @@ fn protocols_3_to_6_only_add_tags() {
         assert_eq!(v4, tag == 0x90, "tag {tag:#04x}");
         assert_eq!(v5, tag == 0x91, "tag {tag:#04x}");
         assert_eq!(v6, tag == 0x92, "tag {tag:#04x}");
+        assert_eq!(v7, tag == 0x93, "tag {tag:#04x}");
+        assert_eq!(v8, tag == 0x94, "tag {tag:#04x}");
     }
 }

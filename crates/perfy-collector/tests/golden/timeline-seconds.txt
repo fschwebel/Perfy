@@ -1,5 +1,5 @@
 labels from 2026-10-04T00:00:00Z to 2026-10-04T00:04:00Z (4 min, per second)
-240 second(s) labelled; classifier version 10
+240 second(s) labelled; classifier version 12
 from      to          s  state          limiter  also on  workload  confidence  reason        tags
 00:00:00  00:00:59   60  IDLE           -        -        -               75 %  -             -
 00:01:00  00:01:03    4  UNCONSTRAINED  -        -        BUILD           70 %  -             -

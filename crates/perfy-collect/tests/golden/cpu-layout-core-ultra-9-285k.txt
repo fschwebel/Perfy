@@ -209,5 +209,7 @@ series cpu.power.package cpu/pkg0 emi Watt Gauge 0.1
 series cpu.energy.package cpu/pkg0 emi Joule Delta 0.001
 series cpu.power.graphics cpu/pkg0 emi Watt Gauge 0.1
 series cpu.energy.graphics cpu/pkg0 emi Joule Delta 0.001
+series cpu.power.dram cpu/pkg0 emi Watt Gauge 0.1
+series cpu.energy.dram cpu/pkg0 emi Joule Delta 0.001
 series cpu.power.cores cpu/pkg0 emi Watt Gauge 0.1
 series cpu.power.noncore cpu/pkg0 emi Watt Gauge 0.1

@@ -167,9 +167,7 @@ impl HistoryState {
         if let Some((from, to)) = self.view
             && self.follow
         {
-            let len = to.micros_since(from);
-            let from = now.checked_add_micros(-len).unwrap_or(from);
-            self.view = Some((from, now));
+            self.view = Some(on_grid(now, to.micros_since(from), self.px));
         }
         match (narrow, self.view) {
             (Some((from, to, fitting)), _) if fitting || !self.follow => Round {
@@ -187,19 +185,49 @@ impl HistoryState {
                 refresh: 0,
             },
             (_, None) => {
-                let from = now
-                    .checked_add_micros(-self.range.seconds() * 1_000_000)
-                    .unwrap_or(Timestamp::from_micros(0));
                 let fitting = self.range == RangePreset::All;
+                let len = self.range.seconds().saturating_mul(1_000_000);
+                let (from, to) = if fitting {
+                    let from = now
+                        .checked_add_micros(-len)
+                        .unwrap_or(Timestamp::from_micros(0));
+                    (from, now)
+                } else {
+                    on_grid(now, len, self.px)
+                };
                 Round {
                     from,
-                    to: now,
+                    to,
                     px: if fitting { FIT_PX } else { self.px },
                     fitting,
                     refresh: 0,
                 }
             }
         }
+    }
+}
+
+/// Item 238 (BC-1801): the range `len` microseconds long that ends on the column grid of `px` columns of that
+/// range, counted from the epoch, at the first grid point at or after `now` (less than one column later). The store
+/// places columns from the range's start, so a range ending at `now` itself moved every column boundary with each
+/// live round: a sample changed columns, a column's minimum and maximum changed for the same moment, and the heat
+/// strip's empty columns moved. On the grid, the boundaries of successive rounds coincide (to within the rounding of
+/// a grid point up to a whole microsecond). `(now - len, now)` when the range or `px` is empty.
+pub(super) fn on_grid(now: Timestamp, len: i64, px: u16) -> (Timestamp, Timestamp) {
+    let plain = (now.checked_add_micros(-len).unwrap_or(now), now);
+    if len <= 0 || px == 0 {
+        return plain;
+    }
+    let (n, len_i, px_i) = (i128::from(now.micros()), i128::from(len), i128::from(px));
+    // The first grid index k with k * len / px >= now, then that grid point rounded up to a microsecond.
+    let k = (n * px_i + len_i - 1).div_euclid(len_i);
+    let to = (k * len_i + px_i - 1).div_euclid(px_i);
+    match i64::try_from(to) {
+        Ok(to) => {
+            let to = Timestamp::from_micros(to);
+            (to.checked_add_micros(-len).unwrap_or(plain.0), to)
+        }
+        Err(_) => plain,
     }
 }
 
@@ -283,6 +311,69 @@ mod tests {
         assert_eq!(plot_px(0.0, 1.0), 64);
         assert_eq!(plot_px(20_000.0, 2.0), MAX_QUERY_PX);
         assert_eq!(plot_px(f32::NAN, 1.0), QUERY_PX);
+    }
+
+    /// Item 238 (BC-1801): a live range keeps its length, ends less than one column after `now`, and successive
+    /// ranges place a sample in the same column of the epoch's grid (samples within 2 microseconds of a grid point
+    /// aside: a grid point is rounded up to a whole microsecond). The column the store gives a sample, `(t - from) *
+    /// px / len`, plus the grid index of `from`, is that grid column.
+    #[test]
+    fn live_ranges_keep_their_columns_on_one_grid() {
+        perfy_testkit::check("history-live-grid", 2000, |rng, _| {
+            let px = 64 + rng.below(8129) as u16;
+            let len = 1 + rng.below(30 * 86_400) as i64 * 1_000_000 + rng.below(1_000_000) as i64;
+            let first = 1_700_000_000_000_000 + rng.below(1 << 40) as i64;
+            let later = first + rng.below(3_600_000_000) as i64;
+            let (len_i, px_i) = (i128::from(len), i128::from(px));
+            let mut rounds = Vec::new();
+            for now in [first, later] {
+                let (from, to) = on_grid(Timestamp::from_micros(now), len, px);
+                if to.micros_since(from) != len {
+                    return Err(format!("length {} for {len}", to.micros_since(from)));
+                }
+                let ahead = i128::from(to.micros() - now);
+                if ahead < 0 || ahead * px_i > len_i + px_i {
+                    return Err(format!(
+                        "ends {ahead} us after now, column {} us",
+                        len / i64::from(px)
+                    ));
+                }
+                rounds.push((from, to));
+            }
+            let grid_column = |(from, _): (Timestamp, Timestamp), t: i64| {
+                let start = (i128::from(from.micros()) * px_i).div_euclid(len_i);
+                start + (i128::from(t - from.micros()) * px_i).div_euclid(len_i)
+            };
+            let (a, b) = (rounds[0], rounds[1]);
+            let lo = a.0.micros().max(b.0.micros());
+            let hi = a.1.micros().min(b.1.micros());
+            for _ in 0..50 {
+                if hi <= lo {
+                    break;
+                }
+                let t = lo + rng.below((hi - lo) as u64) as i64;
+                if (i128::from(t) * px_i).rem_euclid(len_i) < 2 * px_i {
+                    continue;
+                }
+                if grid_column(a, t) != grid_column(b, t) {
+                    return Err(format!(
+                        "sample at {t} changes column between {a:?} and {b:?}"
+                    ));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// Item 238: an empty range or width keeps the plain range ending at `now`.
+    #[test]
+    fn an_empty_range_or_width_is_not_moved() {
+        let now = Timestamp::from_micros(1_000_000);
+        assert_eq!(on_grid(now, 0, 64), (now, now));
+        assert_eq!(
+            on_grid(now, 500_000, 0),
+            (Timestamp::from_micros(500_000), now)
+        );
     }
 
     #[test]

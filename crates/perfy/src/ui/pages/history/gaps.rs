@@ -30,7 +30,7 @@ pub fn gap_pattern(reason: GapReason) -> GapPattern {
     match reason {
         GapReason::Unknown => GapPattern::NoData,
         GapReason::Suspend => GapPattern::Hatch,
-        GapReason::ServiceStopped => GapPattern::Flat,
+        GapReason::ServiceStopped | GapReason::RecordingStopped => GapPattern::Flat,
         GapReason::Crash | GapReason::DiskFull => GapPattern::Marked,
         GapReason::TimeStep => GapPattern::DashedLine,
     }
@@ -43,8 +43,10 @@ fn rank(reason: GapReason) -> u8 {
         GapReason::TimeStep => 1,
         GapReason::Suspend => 2,
         GapReason::ServiceStopped => 3,
-        GapReason::DiskFull => 4,
-        GapReason::Crash => 5,
+        // The user's own stop names a span the service was also stopped in.
+        GapReason::RecordingStopped => 4,
+        GapReason::DiskFull => 5,
+        GapReason::Crash => 6,
     }
 }
 
@@ -439,6 +441,7 @@ mod tests {
             GapReason::Crash,
             GapReason::DiskFull,
             GapReason::TimeStep,
+            GapReason::RecordingStopped,
         ]
         .into_iter()
         .map(gap_pattern)
@@ -451,7 +454,8 @@ mod tests {
                 GapPattern::Flat,
                 GapPattern::Marked,
                 GapPattern::Marked,
-                GapPattern::DashedLine
+                GapPattern::DashedLine,
+                GapPattern::Flat
             ]
         );
     }

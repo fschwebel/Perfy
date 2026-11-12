@@ -8,7 +8,9 @@
 //! a PresentMon target.
 
 use crate::inventory::{ClassifierConfig, Inventory, Mapping};
-use crate::signals::{FrameSignals, ProcessKey, ProcessSample, SecondInput, image_stem};
+use crate::signals::{
+    FrameSignals, ProcessGpu, ProcessKey, ProcessSample, SecondInput, image_stem,
+};
 use std::fmt;
 
 /// The workload of an ACTIVE second, stored as a u8 per second and per episode.
@@ -66,8 +68,18 @@ impl Workload {
     }
 }
 
-/// VR: `OVRServer_x64.exe` share of the dGPU Video Codec engine (Link streaming) [P].
+/// VR: a VR streaming runtime's share of the dGPU Video Codec engine ([`VR_STREAMERS`]) [P].
 pub const VR_CODEC_SHARE: f64 = 0.05;
+/// VR (#202, DEC-196): a VR compositor's ([`VR_COMPOSITORS`], or a process mapped `vr`) share of the dGPU 3D or
+/// Compute engine, the larger one. A compositor that drives a headset warps, distorts and composes every frame (one
+/// SteamVR log: 0.37 ms of GPU per frame, about 3 % at 90 Hz); Meta's runtime measured 0.000 on every engine with no
+/// headset connected (2026-11-11, the development PC) [P].
+pub const VR_COMPOSITOR_GPU: f64 = 0.01;
+/// VR (#202): consecutive seconds the compositor passes [`VR_COMPOSITOR_GPU`] before the seconds count as VR [P].
+pub const VR_COMPOSITOR_SECONDS: u32 = 5;
+/// VR (#202): seconds below [`VR_COMPOSITOR_GPU`] that a VR session survives (a loading screen, the dashboard, the
+/// headset lifted for a moment) [P].
+pub const VR_COMPOSITOR_HOLD_SECONDS: u32 = 15;
 /// GAME fallback: presents per second, for at least [`GAME_FPS_SECONDS`] seconds [P].
 pub const GAME_MIN_FPS: f64 = 30.0;
 pub const GAME_FPS_SECONDS: u32 = 10;
@@ -261,8 +273,47 @@ const RENDER_EXACT: [&str; 34] = [
     "x264",
     "x265",
 ];
-/// Inference runtimes (AI): stem prefixes, and the exact stem `lms`.
+/// Inference runtimes (AI): stem prefixes, and the exact stems of [`AI_EXACT`] (docs/design/workload-coverage.md
+/// §6).
 const AI_PREFIXES: [&str; 4] = ["ollama", "llama-", "lm studio", "koboldcpp"];
+/// Inference runtimes (AI) matched by their exact stem: LM Studio's CLI, Msty's local engine, stable-diffusion.cpp
+/// and whisper.cpp.
+const AI_EXACT: [&str; 5] = [
+    "lms",
+    "msty-local",
+    "sd-cli",
+    "whisper-cli",
+    "whisper-server",
+];
+/// VR runtimes that encode the headset's video on the graphics card (VR; docs/design/workload-coverage.md §7): exact
+/// stems. Meta's runtime (Quest Link and Air Link), SteamVR's server (it hosts the streaming drivers of Steam Link,
+/// ALVR and iVRy) and Virtual Desktop's streamer. A wired headset encodes nothing: [`VR_COMPOSITORS`] covers it.
+const VR_STREAMERS: [&str; 3] = ["ovrserver_x64", "virtualdesktop.streamer", "vrserver"];
+/// VR runtimes that compose the headset's frames in their own process, wired headsets included (#202, DEC-196;
+/// docs/design/workload-coverage.md §7): exact stems. Meta's runtime (Rift, Rift S, Link), Pimax Play's server in
+/// its native mode *(inferred)*, Varjo Base's compositor, Virtual Desktop's streamer (it composes for VDXR) and
+/// SteamVR's compositor (Index, the Vive family, Bigscreen Beyond, PlayStation VR2, Pimax and Varjo in SteamVR mode,
+/// Windows Mixed Reality headsets through Oasis).
+const VR_COMPOSITORS: [&str; 5] = [
+    "ovrserver_x64",
+    "pi_server",
+    "varjocompositor",
+    "virtualdesktop.streamer",
+    "vrcompositor",
+];
+/// The VR runtimes' helper processes: members of a VR session, never what makes one (exact stems).
+const VR_HELPERS: [&str; 10] = [
+    "oculusdash",
+    "ovrredir",
+    "steamtours",
+    "varjohmdserver",
+    "varjoprocessserver",
+    "vrdashboard",
+    "vrmonitor",
+    "vrserver",
+    "vrstartup",
+    "vrwebhelper",
+];
 /// Stress and burn-in tools (D4 leaves their seconds out of the commit peak, DEC-142): stem prefixes, and the
 /// exact stems of the short names (`linx`, `tm5`) that a prefix would over-match.
 const STRESS_PREFIXES: [&str; 12] = [
@@ -336,7 +387,7 @@ pub fn is_render_app(image: &str) -> bool {
 
 pub fn is_inference_runtime(image: &str) -> bool {
     let stem = image_stem(image);
-    stem == "lms"
+    AI_EXACT.contains(&stem.as_str())
         || prefix_candidate(image).is_some_and(|s| AI_PREFIXES.iter().any(|p| s.starts_with(p)))
 }
 
@@ -359,15 +410,42 @@ fn is_python(image: &str) -> bool {
     prefix_candidate(image).is_some_and(|s| s.starts_with("python"))
 }
 
-fn is_ovr_server(image: &str) -> bool {
-    image_stem(image) == "ovrserver_x64"
+fn is_vr_streamer(image: &str) -> bool {
+    VR_STREAMERS.contains(&image_stem(image).as_str())
+}
+
+fn is_vr_compositor(image: &str) -> bool {
+    VR_COMPOSITORS.contains(&image_stem(image).as_str())
+}
+
+fn is_vr_helper(image: &str) -> bool {
+    VR_HELPERS.contains(&image_stem(image).as_str())
+}
+
+/// A compositor's use of the dGPU for the VR compositor rule: the larger of its 3D and Compute shares (reprojection
+/// may run on a compute queue). Not finite reads as 0.
+fn compositor_gpu(g: ProcessGpu) -> f64 {
+    [g.util_3d, g.util_compute]
+        .into_iter()
+        .filter(|v| v.is_finite())
+        .fold(0.0, f64::max)
 }
 
 /// Which rule chose the workload, with the values it tested (shown by Explain).
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkloadRule {
-    VrLinkStreaming {
+    /// A VR streaming runtime ([`VR_STREAMERS`], or a process mapped `vr`) and its share of the Video Codec engine.
+    VrStreaming {
+        image: String,
         codec_share: f64,
+    },
+    /// A VR compositor ([`VR_COMPOSITORS`], or a process mapped `vr`) and its dGPU 3D or Compute share, after
+    /// [`VR_COMPOSITOR_SECONDS`] passing seconds; `held` counts the seconds below the share since, up to
+    /// [`VR_COMPOSITOR_HOLD_SECONDS`] (#202).
+    VrCompositor {
+        image: String,
+        gpu_share: f64,
+        held: u32,
     },
     GameMode,
     GameUserMapped,
@@ -400,9 +478,21 @@ pub enum WorkloadRule {
 impl fmt::Display for WorkloadRule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            WorkloadRule::VrLinkStreaming { codec_share } => write!(
+            WorkloadRule::VrStreaming { image, codec_share } => write!(
                 f,
-                "VR: OVRServer_x64 Video Codec {codec_share:.2} >= {VR_CODEC_SHARE} [P]"
+                "VR: {image} Video Codec {codec_share:.2} >= {VR_CODEC_SHARE} [P]"
+            ),
+            WorkloadRule::VrCompositor {
+                image,
+                gpu_share,
+                held: 0,
+            } => write!(
+                f,
+                "VR: {image} dGPU 3D or Compute {gpu_share:.3} >= {VR_COMPOSITOR_GPU} for {VR_COMPOSITOR_SECONDS} s or more [P]"
+            ),
+            WorkloadRule::VrCompositor { image, held, .. } => write!(
+                f,
+                "VR: {image} below {VR_COMPOSITOR_GPU} for {held} s of the {VR_COMPOSITOR_HOLD_SECONDS} s a VR session keeps [P]"
             ),
             WorkloadRule::GameMode => f.write_str("GAME: Game Mode is active"),
             WorkloadRule::GameUserMapped => {
@@ -698,6 +788,10 @@ pub struct WorkloadTagger {
     /// RENDER: the members of the last second that passed a route, and the seconds since that passed none
     /// ([`RENDER_GRACE_SECONDS`]).
     render_hold: Option<(Vec<ProcessKey>, u32)>,
+    /// VR compositor rule (#202): consecutive ACTIVE seconds in which a compositor passed [`VR_COMPOSITOR_GPU`].
+    vr_gpu: u32,
+    /// VR compositor rule: while a VR session holds, its compositor's image and the seconds below the share since.
+    vr_hold: Option<(String, u32)>,
 }
 
 /// Rule 4's AI process test: an inference runtime, or `python*` using the dGPU's compute engine, as the
@@ -763,6 +857,8 @@ impl WorkloadTagger {
         self.game = None;
         self.render_3d = 0;
         self.render_hold = None;
+        self.vr_gpu = 0;
+        self.vr_hold = None;
     }
 
     /// The process the GAME rule tests as the foreground (GAME-FOCUS): the foreground, or the GAME process of
@@ -835,28 +931,76 @@ impl WorkloadTagger {
         render.three_d_seconds = self.render_3d;
         render.routes.gpu |= self.render_3d >= RENDER_3D_SECONDS;
         let vr_runtime =
-            |p: &ProcessSample| tree.counts_for(p, cfg, Workload::Vr, |q| is_ovr_server(&q.image));
+            |p: &ProcessSample| tree.counts_for(p, cfg, Workload::Vr, |q| is_vr_streamer(&q.image));
+        let vr_compositor = |p: &ProcessSample| {
+            tree.counts_for(p, cfg, Workload::Vr, |q| is_vr_compositor(&q.image))
+        };
 
-        // 1. VR
-        if let Some(d) = dgpu
-            && let Some(ovr) = procs
+        // 1. VR: a streaming runtime's encoding decides at once; a compositor's GPU use (wired headsets, #202)
+        // after VR_COMPOSITOR_SECONDS, and a session it started survives VR_COMPOSITOR_HOLD_SECONDS below it.
+        let streaming = dgpu.and_then(|d| {
+            procs
                 .iter()
                 .filter(|p| vr_runtime(p))
-                .map(|p| p.gpu_on(d).util_video_codec)
-                .filter(|c| c.is_finite())
-                .reduce(f64::max)
-            && ovr >= VR_CODEC_SHARE
-        {
+                .map(|p| (p, p.gpu_on(d).util_video_codec))
+                .filter(|(_, c)| c.is_finite())
+                .reduce(|a, b| if b.1 > a.1 { b } else { a })
+                .filter(|(_, c)| *c >= VR_CODEC_SHARE)
+        });
+        let composing = dgpu.and_then(|d| {
+            procs
+                .iter()
+                .filter(|p| vr_compositor(p))
+                .map(|p| (p, compositor_gpu(p.gpu_on(d))))
+                .reduce(|a, b| if b.1 > a.1 { b } else { a })
+                .filter(|(_, g)| *g >= VR_COMPOSITOR_GPU)
+        });
+        self.vr_gpu = if composing.is_some() {
+            self.vr_gpu.saturating_add(1)
+        } else {
+            0
+        };
+        let compositor_rule = match (composing, self.vr_hold.take()) {
+            (Some((p, gpu_share)), hold)
+                if hold.is_some() || self.vr_gpu >= VR_COMPOSITOR_SECONDS =>
+            {
+                self.vr_hold = Some((p.image.clone(), 0));
+                Some(WorkloadRule::VrCompositor {
+                    image: p.image.clone(),
+                    gpu_share,
+                    held: 0,
+                })
+            }
+            (None, Some((image, below))) if below < VR_COMPOSITOR_HOLD_SECONDS => {
+                let held = below.saturating_add(1);
+                self.vr_hold = Some((image.clone(), held));
+                Some(WorkloadRule::VrCompositor {
+                    image,
+                    gpu_share: 0.0,
+                    held,
+                })
+            }
+            _ => None,
+        };
+        let vr_rule = streaming
+            .map(|(p, codec_share)| WorkloadRule::VrStreaming {
+                image: p.image.clone(),
+                codec_share,
+            })
+            .or(compositor_rule);
+        if let Some(rule) = vr_rule {
             let members = procs
                 .iter()
                 .filter(|p| {
-                    tree.in_tree(p, |q| vr_runtime(q)) || p.gpu_on(d).util_3d >= VR_MEMBER_3D
+                    tree.in_tree(p, |q| {
+                        vr_runtime(q) || vr_compositor(q) || is_vr_helper(&q.image)
+                    }) || dgpu.is_some_and(|d| p.gpu_on(d).util_3d >= VR_MEMBER_3D)
                 })
                 .map(|p| p.key)
                 .collect();
             return WorkloadDecision {
                 workload: Workload::Vr,
-                rule: WorkloadRule::VrLinkStreaming { codec_share: ovr },
+                rule,
                 members,
             };
         }
@@ -1220,6 +1364,16 @@ mod tests {
         let cfg = ClassifierConfig::default();
         assert!(ai_image_chain(&["ollama_llama_server.exe"], &cfg));
         assert!(ai_image_chain(&["node.exe", "LM Studio.exe"], &cfg));
+        for runtime in [
+            "lms.exe",
+            "msty-local.exe",
+            "sd-cli.exe",
+            "whisper-cli.exe",
+            "whisper-server.exe",
+        ] {
+            assert!(ai_image_chain(&[runtime], &cfg), "{runtime}");
+        }
+        assert!(!ai_image_chain(&["sd.exe"], &cfg));
         assert!(ai_image_chain(&["python.exe", "cmd.exe"], &cfg));
         assert!(!ai_image_chain(&["game.exe", "steam.exe"], &cfg));
         assert!(!ai_image_chain(&[], &cfg));
@@ -1275,6 +1429,39 @@ mod tests {
         )
     }
 
+    /// #200: every VR streaming runtime of [`VR_STREAMERS`] makes VR when it uses the Video Codec engine, and the
+    /// rule names it; SteamVR's compositor alone (a wired headset) does not.
+    #[test]
+    fn every_vr_streamer_makes_vr_and_is_named() {
+        for image in [
+            "OVRServer_x64.exe",
+            "vrserver.exe",
+            "VirtualDesktop.Streamer.exe",
+        ] {
+            let streamer = with_gpu(
+                proc(10, image, 0.5),
+                ProcessGpu {
+                    util_video_codec: 0.3,
+                    ..ProcessGpu::default()
+                },
+            );
+            let decision = tag(&input(vec![streamer]));
+            assert_eq!(decision.workload, Workload::Vr, "{image}");
+            assert_eq!(
+                decision.rule.to_string(),
+                format!("VR: {image} Video Codec 0.30 >= {VR_CODEC_SHARE} [P]")
+            );
+        }
+        let compositor = with_gpu(
+            proc(10, "vrcompositor.exe", 0.5),
+            ProcessGpu {
+                util_video_codec: 0.3,
+                ..ProcessGpu::default()
+            },
+        );
+        assert_ne!(tag(&input(vec![compositor])).workload, Workload::Vr);
+    }
+
     #[test]
     fn link_streaming_is_vr_before_game_mode() {
         let ovr = with_gpu(
@@ -1287,6 +1474,191 @@ mod tests {
         let mut i = input(vec![ovr]);
         i.session.game_mode = Some(true);
         assert_eq!(tag(&i).workload, Workload::Vr);
+    }
+
+    /// #202: a VR compositor and a game rendering for it, `n` seconds through one tagger.
+    fn compositor_seconds(
+        t: &mut WorkloadTagger,
+        compositor: &str,
+        gpu: ProcessGpu,
+        cfg: &ClassifierConfig,
+        n: u32,
+    ) -> Vec<WorkloadDecision> {
+        let i = input(vec![
+            with_gpu(proc(10, compositor, 0.5), gpu),
+            three_d(20, "game.exe", 0.6),
+        ]);
+        (0..n)
+            .map(|_| t.tag(&i, &Inventory::reference_machine(), cfg))
+            .collect()
+    }
+
+    fn three_d_share(util_3d: f64) -> ProcessGpu {
+        ProcessGpu {
+            util_3d,
+            ..ProcessGpu::default()
+        }
+    }
+
+    /// #202 (DEC-196): a wired headset encodes nothing; SteamVR's compositor composing every frame makes VR from
+    /// its VR_COMPOSITOR_SECONDS-th second, names the compositor, and counts the game and the runtime as members.
+    #[test]
+    fn a_wired_steamvr_session_is_vr_after_its_compositor_seconds() {
+        let mut t = WorkloadTagger::new();
+        let cfg = ClassifierConfig::default();
+        let d = compositor_seconds(
+            &mut t,
+            "vrcompositor.exe",
+            three_d_share(0.03),
+            &cfg,
+            VR_COMPOSITOR_SECONDS,
+        );
+        let before = usize::try_from(VR_COMPOSITOR_SECONDS - 1).unwrap();
+        assert!(d[..before].iter().all(|d| d.workload != Workload::Vr));
+        let last = &d[before];
+        assert_eq!(last.workload, Workload::Vr);
+        assert_eq!(
+            last.rule.to_string(),
+            format!(
+                "VR: vrcompositor.exe dGPU 3D or Compute 0.030 >= {VR_COMPOSITOR_GPU} for {VR_COMPOSITOR_SECONDS} s or more [P]"
+            )
+        );
+        assert_eq!(last.members, vec![key(10), key(20)]);
+    }
+
+    /// #202: every compositor of VR_COMPOSITORS (a wired Rift through Meta's runtime, Pimax, Varjo, Virtual
+    /// Desktop, SteamVR) makes VR, and so does a compositor whose reprojection runs on the Compute engine only.
+    #[test]
+    fn every_vr_compositor_makes_vr_also_on_compute() {
+        let cfg = ClassifierConfig::default();
+        for image in [
+            "OVRServer_x64.exe",
+            "pi_server.exe",
+            "VarjoCompositor.exe",
+            "VirtualDesktop.Streamer.exe",
+            "vrcompositor.exe",
+        ] {
+            for gpu in [
+                three_d_share(0.02),
+                ProcessGpu {
+                    util_compute: 0.02,
+                    ..ProcessGpu::default()
+                },
+            ] {
+                let mut t = WorkloadTagger::new();
+                let d = compositor_seconds(&mut t, image, gpu, &cfg, VR_COMPOSITOR_SECONDS);
+                assert_eq!(d.last().unwrap().workload, Workload::Vr, "{image} {gpu:?}");
+            }
+        }
+    }
+
+    /// #202: an idle runtime is never VR. Meta's runtime measured 0.000 on every engine with no headset
+    /// (2026-11-11); a compositor below VR_COMPOSITOR_GPU for a minute beside a game is the game.
+    #[test]
+    fn an_idle_vr_runtime_is_never_vr() {
+        let cfg = ClassifierConfig::default();
+        for (image, share) in [
+            ("OVRServer_x64.exe", 0.0),
+            ("vrcompositor.exe", VR_COMPOSITOR_GPU / 2.0),
+        ] {
+            let mut t = WorkloadTagger::new();
+            let d = compositor_seconds(&mut t, image, three_d_share(share), &cfg, 60);
+            assert!(d.iter().all(|d| d.workload != Workload::Vr), "{image}");
+        }
+    }
+
+    /// #202: a VR session survives VR_COMPOSITOR_HOLD_SECONDS below the share (a loading screen) and ends after;
+    /// a second above the share within the hold resumes it at once.
+    #[test]
+    fn a_vr_session_holds_through_a_dip_and_then_ends() {
+        let cfg = ClassifierConfig::default();
+        let mut t = WorkloadTagger::new();
+        let start = compositor_seconds(
+            &mut t,
+            "vrcompositor.exe",
+            three_d_share(0.03),
+            &cfg,
+            VR_COMPOSITOR_SECONDS,
+        );
+        assert_eq!(start.last().unwrap().workload, Workload::Vr);
+        let dip = compositor_seconds(&mut t, "vrcompositor.exe", three_d_share(0.0), &cfg, 3);
+        assert!(dip.iter().all(|d| d.workload == Workload::Vr));
+        assert_eq!(
+            dip[2].rule.to_string(),
+            format!(
+                "VR: vrcompositor.exe below {VR_COMPOSITOR_GPU} for 3 s of the {VR_COMPOSITOR_HOLD_SECONDS} s a VR session keeps [P]"
+            )
+        );
+        let back = compositor_seconds(&mut t, "vrcompositor.exe", three_d_share(0.03), &cfg, 1);
+        assert_eq!(back[0].workload, Workload::Vr, "resumed within the hold");
+        let idle = compositor_seconds(
+            &mut t,
+            "vrcompositor.exe",
+            three_d_share(0.0),
+            &cfg,
+            VR_COMPOSITOR_HOLD_SECONDS + 1,
+        );
+        let hold = usize::try_from(VR_COMPOSITOR_HOLD_SECONDS).unwrap();
+        assert!(idle[..hold].iter().all(|d| d.workload == Workload::Vr));
+        assert_ne!(idle[hold].workload, Workload::Vr, "the hold has ended");
+        t.reset();
+        let after_reset =
+            compositor_seconds(&mut t, "vrcompositor.exe", three_d_share(0.0), &cfg, 1);
+        assert_ne!(
+            after_reset[0].workload,
+            Workload::Vr,
+            "an IDLE second ends it"
+        );
+    }
+
+    /// #202: the user's `vr` mapping counts on the compositor's GPU use, not only on encoding (the former
+    /// documentation's "map its runtime vr" did nothing for a wired headset); `never` takes a compositor out.
+    #[test]
+    fn a_runtime_mapped_vr_counts_by_gpu_and_never_takes_a_compositor_out() {
+        let mut t = WorkloadTagger::new();
+        let d = compositor_seconds(
+            &mut t,
+            "headsetruntime.exe",
+            three_d_share(0.03),
+            &mapped(&[("headsetruntime", Workload::Vr)], &[]),
+            VR_COMPOSITOR_SECONDS,
+        );
+        assert_eq!(d.last().unwrap().workload, Workload::Vr);
+        let mut t = WorkloadTagger::new();
+        let d = compositor_seconds(
+            &mut t,
+            "headsetruntime.exe",
+            three_d_share(0.03),
+            &ClassifierConfig::default(),
+            VR_COMPOSITOR_SECONDS,
+        );
+        assert_ne!(d.last().unwrap().workload, Workload::Vr, "unmapped");
+        let mut t = WorkloadTagger::new();
+        let d = compositor_seconds(
+            &mut t,
+            "vrcompositor.exe",
+            three_d_share(0.03),
+            &mapped(&[], &["vrcompositor"]),
+            VR_COMPOSITOR_SECONDS,
+        );
+        assert_ne!(d.last().unwrap().workload, Workload::Vr, "never");
+    }
+
+    /// #202, AGENTS.md §15: absurd GPU readings of a compositor (NaN, infinities, negative) never make VR and never
+    /// panic.
+    #[test]
+    fn absurd_compositor_readings_are_not_vr() {
+        let cfg = ClassifierConfig::default();
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let mut t = WorkloadTagger::new();
+            let gpu = ProcessGpu {
+                util_3d: v,
+                util_compute: v,
+                ..ProcessGpu::default()
+            };
+            let d = compositor_seconds(&mut t, "vrcompositor.exe", gpu, &cfg, 30);
+            assert!(d.iter().all(|d| d.workload != Workload::Vr), "{v}");
+        }
     }
 
     #[test]
@@ -1529,7 +1901,7 @@ mod tests {
         }
     }
 
-    /// BC-2830: the C# compiler server outlives the build that started it (`dotnet build` on this PC left
+    /// BC-2830: the C# compiler server outlives the build that started it (`dotnet build` can leave
     /// `VBCSCompiler.exe` without a parent), so the tree rule never reached it and a .NET build was OTHER.
     #[test]
     fn a_detached_compiler_server_is_build() {
@@ -2162,7 +2534,7 @@ mod tests {
             ),
             Workload::Media
         );
-        // A streamer mapped VR counts like OVRServer for the codec share.
+        // A streamer mapped VR counts like the listed VR streamers for the codec share.
         assert_eq!(
             tag_with(
                 &video("Streamer.exe"),

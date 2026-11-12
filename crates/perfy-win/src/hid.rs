@@ -131,12 +131,13 @@ fn query(path: Vec<u16>) -> Result<HidInfo> {
     })
 }
 
-/// The present HID interfaces of `vendor_id` and `product_id` (an interface that cannot be queried is left out).
-pub fn find(vendor_id: u16, product_id: u16) -> Result<Vec<HidInfo>> {
+/// The present HID interfaces of `vendor_id` whose product is one of `product_ids`, in the order Windows lists them
+/// (an interface that cannot be queried is left out).
+pub fn find(vendor_id: u16, product_ids: &[u16]) -> Result<Vec<HidInfo>> {
     let mut out = Vec::new();
     for path in crate::device::interface_paths(&GUID_DEVINTERFACE_HID)? {
         let Ok(info) = query(path) else { continue };
-        if info.vendor_id == vendor_id && info.product_id == product_id {
+        if info.vendor_id == vendor_id && product_ids.contains(&info.product_id) {
             out.push(info);
         }
     }
@@ -259,14 +260,19 @@ mod tests {
         for i in &all {
             assert!(usize::from(i.input_len) <= MAX_REPORT, "{i:?}");
         }
-        assert!(find(0xFFFF, 0xFFFF).unwrap().is_empty());
+        assert!(find(0xFFFF, &[0xFFFF]).unwrap().is_empty());
+        assert!(
+            find(0x1E71, &[]).unwrap().is_empty(),
+            "no product, no match"
+        );
     }
 
-    /// M9.8 live, read-only probe of this machine's NZXT Kraken 2023 (1E71:300E): its vendor interface and report
+    /// M9.8 live, read-only probe of the NZXT Kraken (vendor 1E71, a product ID of the models Perfy reads,
+    /// `perfy_model::board::kraken::MODELS`) of the PC the hardware tier runs on: its vendor interface and report
     /// lengths, then up to 3 s of input reports read passively (nothing is written to the cooler).
     #[test]
     fn hw_the_kraken_interface_is_found_and_read_passively() {
-        let found = find(0x1E71, 0x300E).unwrap();
+        let found = find(0x1E71, &[0x300E, 0x300C, 0x3012, 0x3014, 0x3008]).unwrap();
         println!("kraken interfaces: {}", found.len());
         for i in &found {
             println!(

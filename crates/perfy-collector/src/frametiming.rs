@@ -46,18 +46,37 @@ pub fn installed_exe() -> Option<String> {
     std::path::Path::new(&exe).is_file().then_some(exe)
 }
 
+/// Why the console host started without `--frame-target` captures no frames, as the `presentmon` source reports
+/// it (#181): the FrameTiming feature not installed (`NotPresent`, as the service says it), or no target given
+/// (`DisabledByConfig`, which the window words for this source). Listing the source keeps the window from saying
+/// the collector does not report frame timing at all.
+pub fn no_target() -> ProviderError {
+    no_target_with(installed_exe().is_some())
+}
+
+fn no_target_with(installed: bool) -> ProviderError {
+    if installed {
+        ProviderError::Unavailable {
+            reason: ReasonCode::DisabledByConfig,
+            detail: "the console host captures frames only with --frame-target <pid>".to_owned(),
+        }
+    } else {
+        ProviderError::Unavailable {
+            reason: ReasonCode::NotPresent,
+            detail: format!(
+                r"{INSTALL_DIR}\{} is not installed (FrameTiming feature)",
+                pin::FILE_NAME
+            ),
+        }
+    }
+}
+
 /// The capture, or why it cannot start, with the reason the `presentmon` source then reports (SIDE-01): the
 /// FrameTiming feature not installed, the launcher's refusal, or a start that failed.
 fn capture(session: &str) -> Result<(Arc<FrameTiming>, Box<dyn Provider>), ProviderError> {
     let failed = |reason: ReasonCode, detail: String| ProviderError::Unavailable { reason, detail };
     if installed_exe().is_none() {
-        return Err(failed(
-            ReasonCode::NotPresent,
-            format!(
-                r"{INSTALL_DIR}\{} is not installed (FrameTiming feature)",
-                pin::FILE_NAME
-            ),
-        ));
+        return Err(no_target_with(false));
     }
     let sddl = pipe_sddl().map_err(|e| failed(ReasonCode::Transient, e))?;
     let launcher = PinnedLauncher::new(INSTALL_DIR, session, &sddl)
@@ -186,6 +205,20 @@ mod tests {
                 }
             ),
             "{e}"
+        );
+    }
+
+    /// #181: without `--frame-target` the console host still lists `presentmon`, with the reason the window words:
+    /// not installed as on the service, or no target given.
+    #[test]
+    fn without_a_target_the_console_host_says_why_no_frames_are_captured() {
+        let reason = |installed| match no_target_with(installed) {
+            ProviderError::Unavailable { reason, .. } => reason,
+            other => panic!("{other}"),
+        };
+        assert_eq!(
+            (reason(false), reason(true)),
+            (ReasonCode::NotPresent, ReasonCode::DisabledByConfig)
         );
     }
 

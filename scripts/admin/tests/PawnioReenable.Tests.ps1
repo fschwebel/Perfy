@@ -18,7 +18,7 @@ function Assert-That([bool]$Condition, [string]$Message) {
 }
 
 $pinnedDir = 'C:\Program Files\PawnIO'
-$disabledText = 'UnexpectedSideEffect: 2 side effect(s): service CorsairFake disappeared; service key CorsairFake disappeared'
+$disabledText = 'UnexpectedSideEffect: 2 side effect(s): service VendorFake disappeared; service key VendorFake disappeared'
 
 function Get-State([bool]$Disabled, [string]$Dir = $pinnedDir, [bool]$Key = $true) {
     return [ordered]@{
@@ -28,7 +28,7 @@ function Get-State([bool]$Disabled, [string]$Dir = $pinnedDir, [bool]$Key = $tru
         disabledText    = $(if ($Key -and $Disabled) { $disabledText } else { '' })
     }
 }
-function Get-RunningEvidence([string]$State = 'pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege); foreign changes ignored: service CorsairFake disappeared') {
+function Get-RunningEvidence([string]$State = 'pawnio: Running after a passed side-effect check (modules=24; privileges=SeChangeNotifyPrivilege); foreign changes ignored: service VendorFake disappeared') {
     $e = [ordered]@{ id = 1; level = 'Information'; timeUtc = '2026-10-17T00:00:00Z'; text = $State }
     return Get-PerfyRmsdkEvidence -Events @($e) -Source pawnio
 }

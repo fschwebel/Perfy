@@ -1,0 +1,33 @@
+NvmeHealth {
+    critical_warning: 0,
+    composite_kelvin: 312,
+    available_spare: 100,
+    available_spare_threshold: 10,
+    percentage_used: 1,
+    data_units_read: 99031365,
+    data_units_written: 129336987,
+    power_cycles: 633,
+    power_on_hours: 2182,
+    unsafe_shutdowns: 43,
+    media_errors: 0,
+    warning_temp_minutes: 0,
+    critical_temp_minutes: 0,
+    sensors_kelvin: [
+        321,
+        312,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ],
+    thermal_transitions: [
+        0,
+        0,
+    ],
+    thermal_seconds: [
+        0,
+        0,
+    ],
+}

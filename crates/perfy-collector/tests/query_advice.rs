@@ -185,6 +185,9 @@ fn advice_text(dir: &Path) -> String {
     String::from_utf8(out.stdout).expect("UTF-8 output")
 }
 
+/// BC-591 and SOC-SANE (DEC-181): an IMPLAUSIBLE sample is not used, and the hour it is in is left out whole (its
+/// 1.50 V with it); the clean hour's peak above the limit is a Warning. `NOW_S` is on the hour, so 7 200 s and more
+/// before it is another hour than the last minute.
 #[test]
 fn a_soc_voltage_peak_above_the_limit_is_a_warning_and_an_implausible_sample_is_ignored() {
     let ok = SampleFlags::NONE;
@@ -192,9 +195,10 @@ fn a_soc_voltage_peak_above_the_limit_is_a_warning_and_an_implausible_sample_is_
     let text = advice_text(fill_soc(
         &dir,
         &[
+            (7_240, 1.50, ok),
+            (7_220, 2.9, SampleFlags::IMPLAUSIBLE),
             (40, 1.02, ok),
             (30, 1.35, ok),
-            (20, 2.9, SampleFlags::IMPLAUSIBLE),
             (10, 1.1, ok),
         ],
     ));
@@ -205,11 +209,11 @@ fn a_soc_voltage_peak_above_the_limit_is_a_warning_and_an_implausible_sample_is_
     assert!(text.contains("peak 1.35 V"), "{text}");
     assert!(
         text.contains("SoC voltage over the last 30 days: 3 s"),
-        "usable samples only: {text}"
+        "the clean hour's samples only: {text}"
     );
     assert!(
-        !text.contains("2.9"),
-        "an IMPLAUSIBLE sample is not used: {text}"
+        !text.contains("2.9") && !text.contains("1.50 V") && !text.contains("1.5 V"),
+        "an IMPLAUSIBLE sample and its hour are not used: {text}"
     );
 
     // Below the limit: no alert, and the implausible 2.9 V is still ignored.
@@ -217,12 +221,41 @@ fn a_soc_voltage_peak_above_the_limit_is_a_warning_and_an_implausible_sample_is_
     let text = advice_text(fill_soc(
         &dir,
         &[
+            (7_220, 2.9, SampleFlags::IMPLAUSIBLE),
             (30, 1.02, ok),
             (20, 1.03, ok),
-            (10, 2.9, SampleFlags::IMPLAUSIBLE),
         ],
     ));
     assert!(!text.contains("SoC voltage: alert"), "{text}");
+}
+
+/// SOC-SANE (DEC-181), the 2026-11-06 false alert: samples stored before the SoC range existed, unflagged, of an
+/// hour in which the Ryzen Master SDK read 0 V with a 2.344 V spike. That hour is left out whole; no alert.
+#[test]
+fn an_hour_of_impossible_soc_readings_raises_no_alert() {
+    let ok = SampleFlags::NONE;
+    let dir = TestDir::new("collector-query-advice-soc-garbage");
+    let text = advice_text(fill_soc(
+        &dir,
+        &[
+            (7_240, 0.0, ok),
+            (7_231, 2.344, ok),
+            (7_230, 2.344, ok),
+            (7_217, 1.523, ok),
+            (7_200, 0.051, ok),
+            (40, 1.02, ok),
+            (30, 1.20, ok),
+        ],
+    ));
+    assert!(!text.contains("SoC voltage: alert"), "{text}");
+    assert!(
+        !text.contains("2.34") && !text.contains("1.52"),
+        "the spikes are not used: {text}"
+    );
+    assert!(
+        text.contains("SoC voltage over the last 30 days: 2 s"),
+        "the clean hour's two samples only: {text}"
+    );
 }
 
 /// BC-590: a peak from before the last day, with only values within the limit since, is information; a peak

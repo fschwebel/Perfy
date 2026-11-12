@@ -254,15 +254,26 @@ fn ctrl_wheel_zooms_time_only_and_queries_once_in_both_themes() {
     for look in [DARK, LIGHT] {
         let (mut h, queries) = first_chart_alone(trace_source(), look);
         let before = queries.lock().expect("lock").len();
-        let px = queries.lock().expect("lock").last().expect("a query").px;
         let (x0, x1) = x_bounds(&h, 0);
         assert_eq!(y_bounds(&h, 0), (0.0, 100.0));
         let frame_width = transform(&h, 0).frame().width();
         h.event(egui::Event::PointerMoved(plot_centre(&h)));
         wheel(&mut h, 2.0, egui::Modifiers::CTRL);
         h.run_steps(60);
-        let sent: Vec<SeriesQuery> = queries.lock().expect("lock")[before..].to_vec();
+        let all = queries.lock().expect("lock").clone();
+        let sent: Vec<SeriesQuery> = all[before..].to_vec();
         assert_eq!(sent.len(), 1, "{sent:?}");
+        // The chart's previous query: the one of its range (the navigator may query the same series over the
+        // retained span, at its own width).
+        let off = |q: &SeriesQuery| {
+            (q.from.micros() as f64 / 1e6 - x0).abs() + (q.to.micros() as f64 / 1e6 - x1).abs()
+        };
+        let px = all[..before]
+            .iter()
+            .filter(|q| q.ids == sent[0].ids)
+            .min_by(|a, b| off(a).total_cmp(&off(b)))
+            .expect("the chart's earlier query")
+            .px;
         assert_eq!(sent[0].px, px);
         assert!(f32::from(px) >= frame_width, "{px} for {frame_width}");
         let (z0, z1) = x_bounds(&h, 0);
@@ -485,7 +496,11 @@ fn the_cpu_chart_has_package_ccd_busiest_and_band_rows_in_both_themes() {
         let p = profile(look);
         assert_eq!(
             value_of(&h, "Measurements Range across logical processors"),
-            format!("{}\u{2013}{}\u{a0}%", p.number(1.0, 1), p.number(94.0, 1))
+            format!(
+                "{}\u{2013}{}\u{a0}% over the range",
+                p.number(1.0, 1),
+                p.number(94.0, 1)
+            )
         );
         assert_eq!(
             value_of(&h, "Measurements System: Busiest thread max"),
@@ -567,8 +582,7 @@ fn a_click_on_a_strip_row_adds_its_line_in_both_themes() {
         let q = strip_row(&h, 16);
         click_at(&mut h, q);
         assert!(legend_rows(&h).contains(&"Show CPU 16: Load".to_owned()));
-        h.get_by_label("Remove CPU 16 line").click();
-        h.run();
+        click_in_view(&mut h, "Remove CPU 16 line");
         assert!(!legend_rows(&h).contains(&"Show CPU 16: Load".to_owned()));
         assert_eq!(legend_rows(&h).len(), 5);
     }
@@ -593,9 +607,7 @@ fn an_added_line_shows_after_an_isolate_and_the_band_hides() {
     assert!(shown(&h, "Show CCD 0: Load"));
     assert!(!shown(&h, "Show CCD 1: Load"));
     assert!(shown(&h, "Show Range across logical processors"));
-    h.get_by_label("Show Range across logical processors")
-        .click();
-    h.run();
+    click_in_view(&mut h, "Show Range across logical processors");
     assert!(!shown(&h, "Show Range across logical processors"));
 }
 
@@ -1013,7 +1025,8 @@ fn a_chart_takes_the_height_of_its_size_in_both_themes() {
     for look in [DARK, LIGHT] {
         let mut h = source_harness(fixture_source(), look);
         open(&mut h, "Measurements");
-        h.run();
+        // The whole chart in the window: an axis outside it is not laid out at its full thickness.
+        tall(&mut h);
         let height = |h: &Harness<'static, App>| transform(h, 1).frame().height();
         let medium = height(&h);
         for (size, points) in [("L", 260.0), ("S", 120.0), ("M", 170.0)] {
@@ -1220,6 +1233,8 @@ fn history_shape(
 ) -> Vec<common::shape::Shape> {
     let mut h = source_harness(TraceSource::new(trace), look);
     h.set_size(egui::vec2(width, 2400.0));
+    // One frame at the new width first: the side bar may become a rail (DEC-174), which moves its entries.
+    h.run();
     open(&mut h, "Measurements");
     h.run();
     if cursor {

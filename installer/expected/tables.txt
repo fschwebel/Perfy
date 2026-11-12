@@ -35,14 +35,24 @@ row: PublishProduct |  | 6400
 
 [AppSearch]
 columns: Property:s72 | Signature_:s72
+row: PERFY_ADMIN_APPROVAL | PerfyAdminApprovalSearch
+row: PERFY_CPU_VENDOR | PerfyCpuVendorSearch
 row: PERFY_OS_BUILD | PerfyOsBuildSearch
+row: PERFY_PAWNIO | PerfyPawnioFile
 row: PERFY_RMSDK_DEVICE | PerfyRmsdkDeviceFile
 row: PERFY_RMSDK_PLATFORM | PerfyRmsdkPlatformFile
-row: PERFY_VCRUNTIME140 | PerfyVcRuntimeFile
 
 [Binary]
 columns: Name:s72 | Data:v0
 row: PerfySetup | <stream>
+
+[CheckBox]
+columns: Property:s72 | Value:S64
+row: PERFY_PURGE | 1
+row: PERFY_UI_CHANGE_FRAMETIMING | 1
+row: PERFY_UI_CHANGE_SENSORS | 1
+row: PERFY_UI_FRAMETIMING | 1
+row: PERFY_UI_SENSORS | 1
 
 [Component]
 columns: Component:s72 | ComponentId:S38 | Directory_:s72 | Attributes:i2 | Condition:S255 | KeyPath:S72
@@ -64,29 +74,56 @@ columns: Dialog_:s72 | Control:s50 | Type:s20 | X:i2 | Y:i2 | Width:i2 | Height:
 row: FilesInUse | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
 row: FilesInUse | Exit | PushButton | 304 | 243 | 56 | 17 | 3 |  | E&xit | Retry | 
 row: FilesInUse | Ignore | PushButton | 236 | 243 | 56 | 17 | 3 |  | &Ignore | Exit | 
-row: FilesInUse | List | ListBox | 15 | 78 | 340 | 140 | 7 | FileInUseProcess |  |  | 
+row: FilesInUse | List | ListBox | 15 | 84 | 340 | 140 | 7 | FileInUseProcess |  |  | 
 row: FilesInUse | Retry | PushButton | 168 | 243 | 56 | 17 | 3 |  | &Retry | Ignore | 
-row: FilesInUse | Text | Text | 15 | 44 | 340 | 28 | 131075 |  | These applications use files that setup must change. Close them (Perfy's window and agent among them), then click Retry. |  | 
+row: FilesInUse | Text | Text | 15 | 44 | 340 | 36 | 131075 |  | These programs use files that setup must replace. Close them, then click Retry. The Perfy agent has no window: end perfy-agent.exe in Task Manager (Details tab). Ignore continues and needs a restart. |  | 
 row: FilesInUse | Title | Text | 15 | 10 | 340 | 18 | 131075 |  | {\\PerfyTitleFont}Files in use |  | 
 row: FilesInUse | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
-row: PerfyErrorDlg | A | PushButton | 100 | 80 | 56 | 17 | 3 |  | Abort | C | 
-row: PerfyErrorDlg | C | PushButton | 100 | 80 | 56 | 17 | 3 |  | Cancel | I | 
-row: PerfyErrorDlg | ErrorText | Text | 15 | 15 | 240 | 60 | 131075 |  | Information text | A | 
-row: PerfyErrorDlg | I | PushButton | 100 | 80 | 56 | 17 | 3 |  | Ignore | N | 
-row: PerfyErrorDlg | N | PushButton | 100 | 80 | 56 | 17 | 3 |  | No | O | 
-row: PerfyErrorDlg | O | PushButton | 100 | 80 | 56 | 17 | 3 |  | OK | R | 
-row: PerfyErrorDlg | R | PushButton | 100 | 80 | 56 | 17 | 3 |  | Retry | Y | 
-row: PerfyErrorDlg | Y | PushButton | 100 | 80 | 56 | 17 | 3 |  | Yes | ErrorText | 
+row: MsiRMFilesInUse | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
+row: MsiRMFilesInUse | Close | PushButton | 192 | 243 | 100 | 17 | 2 |  | &Close and continue | Exit | 
+row: MsiRMFilesInUse | Exit | PushButton | 304 | 243 | 56 | 17 | 3 |  | E&xit | Close | 
+row: MsiRMFilesInUse | Failed | Text | 15 | 44 | 340 | 52 | 131074 |  | Setup could not close these programs. Click Exit, which leaves Perfy unchanged, end perfy-agent.exe and perfy.exe in Task Manager (Details tab), then start setup again. |  | 
+row: MsiRMFilesInUse | List | ListBox | 15 | 102 | 340 | 124 | 7 | FileInUseProcess |  |  | 
+row: MsiRMFilesInUse | Text | Text | 15 | 44 | 340 | 52 | 131074 |  | Setup replaces files that these programs use, such as Perfy's window and its agent. Close and continue closes them now and continues; the agent starts again after setup or when you open Perfy. Exit leaves Perfy unchanged. |  | 
+row: MsiRMFilesInUse | Title | Text | 15 | 10 | 340 | 18 | 131075 |  | {\\PerfyTitleFont}Close Perfy's programs |  | 
+row: MsiRMFilesInUse | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
+row: PerfyErrorDlg | A | PushButton | 100 | 80 | 56 | 17 | 3 |  | Abort |  | 
+row: PerfyErrorDlg | C | PushButton | 100 | 80 | 56 | 17 | 3 |  | Cancel |  | 
+row: PerfyErrorDlg | ErrorText | Text | 15 | 15 | 240 | 60 | 131075 |  | Information text |  | 
+row: PerfyErrorDlg | I | PushButton | 100 | 80 | 56 | 17 | 3 |  | Ignore |  | 
+row: PerfyErrorDlg | N | PushButton | 100 | 80 | 56 | 17 | 3 |  | No |  | 
+row: PerfyErrorDlg | O | PushButton | 100 | 80 | 56 | 17 | 3 |  | OK |  | 
+row: PerfyErrorDlg | R | PushButton | 100 | 80 | 56 | 17 | 3 |  | Retry |  | 
+row: PerfyErrorDlg | Y | PushButton | 100 | 80 | 56 | 17 | 3 |  | Yes |  | 
 row: PerfyExitDlg | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
-row: PerfyExitDlg | Done | Text | 15 | 50 | 340 | 40 | 131075 |  | Windows Installer finished the changes to Perfy. |  | 
+row: PerfyExitDlg | DoneChanged | Text | 15 | 50 | 340 | 40 | 131074 |  | Perfy's components were changed. |  | 
+row: PerfyExitDlg | DoneInstalled | Text | 15 | 50 | 340 | 40 | 131074 |  | Perfy is installed. Open Perfy from the Start menu; its agent starts at your next sign-in, or with Start Perfy agent in the window. |  | 
+row: PerfyExitDlg | DoneOther | Text | 15 | 50 | 340 | 40 | 131074 |  | Windows Installer finished the changes to Perfy. |  | 
+row: PerfyExitDlg | DoneRemoved | Text | 15 | 50 | 340 | 40 | 131074 |  | Perfy was removed. Its recorded data and settings stay in C:\\ProgramData\\Perfy; an administrator can delete that folder. |  | 
+row: PerfyExitDlg | DoneRemovedAll | Text | 15 | 50 | 340 | 40 | 131074 |  | Perfy was removed, with its recorded data and settings. |  | 
+row: PerfyExitDlg | DoneRepaired | Text | 15 | 50 | 340 | 40 | 131074 |  | Perfy's files and services were restored. |  | 
+row: PerfyExitDlg | DoneUpgraded | Text | 15 | 50 | 340 | 40 | 131074 |  | Perfy was upgraded. Its components, reader account, settings and data were kept. |  | 
 row: PerfyExitDlg | Finish | PushButton | 304 | 243 | 56 | 17 | 3 |  | &Finish |  | 
 row: PerfyExitDlg | Title | Text | 15 | 10 | 340 | 18 | 131075 |  | {\\PerfyTitleFont}Perfy setup completed |  | 
 row: PerfyExitDlg | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
 row: PerfyFatalErrorDlg | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
-row: PerfyFatalErrorDlg | Failed | Text | 15 | 50 | 340 | 40 | 131075 |  | Windows Installer rolled the changes back. A verbose log (msiexec /l*vx) names the cause; docs\\install.md, section 7, lists the usual ones. |  | 
+row: PerfyFatalErrorDlg | Failed | Text | 15 | 50 | 340 | 40 | 131075 |  | The message shown before this page gives the reason. If setup had started changing this computer, Windows Installer undid those changes. |  | 
 row: PerfyFatalErrorDlg | Finish | PushButton | 304 | 243 | 56 | 17 | 3 |  | &Finish |  | 
-row: PerfyFatalErrorDlg | Title | Text | 15 | 10 | 340 | 18 | 131075 |  | {\\PerfyTitleFont}Perfy setup ended with an error |  | 
+row: PerfyFatalErrorDlg | Title | Text | 15 | 10 | 340 | 18 | 131075 |  | {\\PerfyTitleFont}Perfy setup stopped |  | 
 row: PerfyFatalErrorDlg | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
+row: PerfyMaintenanceDlg | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
+row: PerfyMaintenanceDlg | Cancel | PushButton | 304 | 243 | 56 | 17 | 3 |  | Cancel | FrameTiming | 
+row: PerfyMaintenanceDlg | Change | PushButton | 15 | 102 | 110 | 17 | 3 |  | &Change components | Repair | 
+row: PerfyMaintenanceDlg | FrameTiming | CheckBox | 15 | 68 | 340 | 14 | 3 | PERFY_UI_CHANGE_FRAMETIMING | &Frame timing: frames per second in games, with PresentMon (included) | Sensors | 
+row: PerfyMaintenanceDlg | Intro | Text | 15 | 40 | 340 | 24 | 131074 |  | Perfy is installed. Each choice asks Windows for administrator approval. |  | 
+row: PerfyMaintenanceDlg | IntroUser | Text | 15 | 40 | 340 | 24 | 131074 |  | Changing components and deleting the recorded data need administrator approval: open Perfy, go to Settings and click Change components there. |  | 
+row: PerfyMaintenanceDlg | Purge | CheckBox | 15 | 182 | 340 | 14 | 3 | PERFY_PURGE | Also &delete Perfy's recorded data and settings (C:\\ProgramData\\Perfy) | Remove | 
+row: PerfyMaintenanceDlg | Remove | PushButton | 15 | 200 | 110 | 17 | 3 |  | Re&move Perfy | Cancel | 
+row: PerfyMaintenanceDlg | Repair | PushButton | 15 | 154 | 110 | 17 | 3 |  | &Repair | Purge | 
+row: PerfyMaintenanceDlg | RepairText | Text | 15 | 128 | 340 | 24 | 131075 |  | Repair restores Perfy's files and services. It keeps the components, the reader account, the settings and the data. |  | 
+row: PerfyMaintenanceDlg | Sensors | CheckBox | 15 | 84 | 340 | 14 | 2 | PERFY_UI_CHANGE_SENSORS | &Hardware sensors service: runs as SYSTEM and only reads sensors | Change | 
+row: PerfyMaintenanceDlg | Title | Text | 15 | 10 | 340 | 18 | 131075 |  | {\\PerfyTitleFont}Change, repair or remove Perfy |  | 
+row: PerfyMaintenanceDlg | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
 row: PerfyProgressDlg | ActionText | Text | 15 | 90 | 340 | 24 | 131075 |  |  |  | 
 row: PerfyProgressDlg | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
 row: PerfyProgressDlg | Cancel | PushButton | 304 | 243 | 56 | 17 | 3 |  | Cancel |  | 
@@ -94,20 +131,26 @@ row: PerfyProgressDlg | Progress | ProgressBar | 15 | 120 | 340 | 12 | 65537 |  
 row: PerfyProgressDlg | Title | Text | 15 | 10 | 340 | 18 | 131075 |  | {\\PerfyTitleFont}Perfy setup |  | 
 row: PerfyProgressDlg | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
 row: PerfyProgressDlg | Wait | Text | 15 | 50 | 340 | 24 | 131075 |  | Please wait while Windows Installer changes Perfy on this computer. |  | 
-row: PerfySdkDlg | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
-row: PerfySdkDlg | Broker | Text | 15 | 134 | 340 | 36 | 131075 |  | These sensors are read by the optional hardware broker (Broker feature). A double-clicked setup never adds it (an upgrade keeps it when installed). Once the SDK is installed, an administrator adds it with the staged step of docs\\install.md, section 4, which also checks the SDK. |  | 
-row: PerfySdkDlg | Cancel | PushButton | 304 | 243 | 56 | 17 | 3 |  | Cancel | Download | 
-row: PerfySdkDlg | Download | Hyperlink | 15 | 174 | 340 | 12 | 2 |  | <a href="https://www.amd.com/en/developer/ryzen-master-monitoring-sdk.html">Download page: open AMD's Ryzen Master Monitoring SDK page in your browser</a> | Install | 
-row: PerfySdkDlg | DownloadAddress | Text | 15 | 188 | 340 | 12 | 131074 |  | https://www.amd.com/en/developer/ryzen-master-monitoring-sdk.html |  | 
-row: PerfySdkDlg | Install | PushButton | 236 | 243 | 56 | 17 | 3 |  | &Install | Cancel | 
-row: PerfySdkDlg | Intro | Text | 15 | 44 | 340 | 40 | 131075 |  | Perfy reads the AMD CPU temperature, the PPT, TDC and EDC power limits and the per-core voltages through AMD's Ryzen Master Monitoring SDK. AMD does not allow Perfy to include it: you install it from AMD. The other sensors do not need it. |  | 
-row: PerfySdkDlg | NoReader | Text | 15 | 206 | 340 | 24 | 131074 |  | This dialog only shows the SDK state: Perfy is first installed with the staged step of docs\\install.md, which passes the reader account (READER_SID). Click Cancel. |  | 
-row: PerfySdkDlg | SdkFolder | Text | 15 | 114 | 340 | 12 | 131075 |  | C:\\Program Files\\AMD\\RyzenMasterMonitoringSDK\\bin |  | 
-row: PerfySdkDlg | SdkFound | Text | 15 | 90 | 340 | 24 | 131074 |  | Ryzen Master Monitoring SDK: found in the one folder Perfy accepts: |  | 
-row: PerfySdkDlg | SdkMissing | Text | 15 | 90 | 340 | 24 | 131074 |  | Ryzen Master Monitoring SDK: not found in the one folder Perfy accepts, so the AMD CPU sensors will be unavailable: |  | 
-row: PerfySdkDlg | Title | Text | 15 | 10 | 340 | 18 | 131075 |  | {\\PerfyTitleFont}AMD CPU sensors (optional) |  | 
-row: PerfySdkDlg | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
-row: PerfySdkDlg | UpgradeHere | Text | 15 | 206 | 340 | 24 | 131074 |  | Install upgrades the installed Perfy and keeps its features, reader account, settings and data. Windows asks for administrator approval. |  | 
+row: PerfySetupDlg | AmdMissing | Text | 15 | 142 | 340 | 36 | 131074 |  | Optional: for the CPU temperature, power limits and per-core voltages, install AMD's Ryzen Master Monitoring SDK (AMD does not let Perfy include it), then turn on the hardware sensors service with Modify for Perfy in Settings > Apps. |  | 
+row: PerfySetupDlg | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
+row: PerfySetupDlg | Cancel | PushButton | 304 | 243 | 56 | 17 | 3 |  | Cancel | Download | 
+row: PerfySetupDlg | Download | Hyperlink | 15 | 181 | 340 | 12 | 2 |  | <a href="https://www.amd.com/en/developer/ryzen-master-monitoring-sdk.html">Download page: open AMD's Ryzen Master Monitoring SDK page in your browser</a> | FrameTiming | 
+row: PerfySetupDlg | DownloadAddress | Text | 15 | 181 | 340 | 12 | 131074 |  | https://www.amd.com/en/developer/ryzen-master-monitoring-sdk.html |  | 
+row: PerfySetupDlg | FrameTiming | CheckBox | 15 | 82 | 340 | 14 | 3 | PERFY_UI_FRAMETIMING | &Frame timing: frames per second in games, with PresentMon (included) | Sensors | 
+row: PerfySetupDlg | Install | PushButton | 236 | 243 | 56 | 17 | 3 |  | [PERFY_UI_BUTTON] | Cancel | 
+row: PerfySetupDlg | Intro | Text | 15 | 42 | 340 | 36 | 131075 |  | Perfy records this PC's sensors and performance in the background and shows them in its window. It adds a background service and a helper that starts when you sign in. It changes no hardware settings. |  | 
+row: PerfySetupDlg | ReaderElevated | Text | 15 | 196 | 340 | 36 | 131074 |  | Perfy's recorded data will be readable by the account that opened this setup window, and by administrators. If you opened it with Run as administrator, close it and double-click the package instead. |  | 
+row: PerfySetupDlg | ReaderGiven | Text | 15 | 196 | 340 | 36 | 131074 |  | Perfy's recorded data will be readable by the account given on the command line, and by administrators. |  | 
+row: PerfySetupDlg | ReaderUnknown | Text | 15 | 196 | 340 | 36 | 131074 |  | Setup cannot tell which account will use Perfy: it runs in an administrator window, which under Administrator protection belongs to a separate system account. Close it and double-click the package in File Explorer. |  | 
+row: PerfySetupDlg | ReaderUnsupported | Text | 15 | 196 | 340 | 36 | 131074 |  | This type of Windows account cannot be Perfy's reader. Sign in with a local, domain, Microsoft or work account and start setup again. |  | 
+row: PerfySetupDlg | ReaderUser | Text | 15 | 196 | 340 | 36 | 131074 |  | Perfy's recorded data will be readable by this Windows account: [LogonUser], and by administrators. Install asks Windows for administrator approval. |  | 
+row: PerfySetupDlg | Sensors | CheckBox | 15 | 98 | 340 | 14 | 2 | PERFY_UI_SENSORS | &Hardware sensors service: runs as SYSTEM and only reads sensors | Install | 
+row: PerfySetupDlg | SensorsAmd | Text | 30 | 113 | 325 | 12 | 131074 |  | Found: AMD's Ryzen Master Monitoring SDK (CPU temperature, power limits). |  | 
+row: PerfySetupDlg | SensorsPawnio | Text | 30 | 125 | 325 | 12 | 131074 |  | Found: PawnIO (sensors of supported motherboards). |  | 
+row: PerfySetupDlg | TitleInstall | Text | 15 | 10 | 340 | 18 | 131074 |  | {\\PerfyTitleFont}Install Perfy |  | 
+row: PerfySetupDlg | TitleUpgrade | Text | 15 | 10 | 340 | 18 | 131074 |  | {\\PerfyTitleFont}Upgrade Perfy |  | 
+row: PerfySetupDlg | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  | 
+row: PerfySetupDlg | UpgradeText | Text | 15 | 196 | 340 | 36 | 131074 |  | Upgrade keeps Perfy's reader account, settings and data, and the components checked above. Windows asks for administrator approval. |  | 
 row: PerfyUserExitDlg | BottomLine | Line | 0 | 234 | 370 | 0 | 1 |  |  |  | 
 row: PerfyUserExitDlg | Cancelled | Text | 15 | 50 | 340 | 40 | 131075 |  | Nothing was changed on this computer. |  | 
 row: PerfyUserExitDlg | Finish | PushButton | 304 | 243 | 56 | 17 | 3 |  | &Finish |  | 
@@ -116,26 +159,80 @@ row: PerfyUserExitDlg | TopLine | Line | 0 | 34 | 370 | 0 | 1 |  |  |  |
 
 [ControlCondition]
 columns: Dialog_:s72 | Control_:s50 | Action:s50 | Condition:s255
-row: PerfySdkDlg | Download | Hide | (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) OR MsiRunningElevated
-row: PerfySdkDlg | Download | Show | NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) AND NOT MsiRunningElevated
-row: PerfySdkDlg | DownloadAddress | Hide | PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE
-row: PerfySdkDlg | DownloadAddress | Show | NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE)
-row: PerfySdkDlg | Install | Disable | NOT (READER_SID OR WIX_UPGRADE_DETECTED)
-row: PerfySdkDlg | Install | Enable | READER_SID OR WIX_UPGRADE_DETECTED
-row: PerfySdkDlg | NoReader | Hide | READER_SID OR WIX_UPGRADE_DETECTED
-row: PerfySdkDlg | NoReader | Show | NOT READER_SID AND NOT WIX_UPGRADE_DETECTED
-row: PerfySdkDlg | SdkFound | Hide | NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE)
-row: PerfySdkDlg | SdkFound | Show | PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE
-row: PerfySdkDlg | SdkMissing | Hide | PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE
-row: PerfySdkDlg | SdkMissing | Show | NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE)
-row: PerfySdkDlg | UpgradeHere | Hide | READER_SID OR NOT WIX_UPGRADE_DETECTED
-row: PerfySdkDlg | UpgradeHere | Show | NOT READER_SID AND WIX_UPGRADE_DETECTED
+row: MsiRMFilesInUse | Close | Hide | PERFY_RM_TRIED
+row: MsiRMFilesInUse | Close | Show | NOT PERFY_RM_TRIED
+row: MsiRMFilesInUse | Failed | Hide | NOT PERFY_RM_TRIED
+row: MsiRMFilesInUse | Failed | Show | PERFY_RM_TRIED
+row: MsiRMFilesInUse | Text | Hide | PERFY_RM_TRIED
+row: MsiRMFilesInUse | Text | Show | NOT PERFY_RM_TRIED
+row: PerfyExitDlg | DoneChanged | Hide | NOT Installed OR NOT PERFY_UI_ACTION="change"
+row: PerfyExitDlg | DoneChanged | Show | Installed AND PERFY_UI_ACTION="change"
+row: PerfyExitDlg | DoneInstalled | Hide | Installed OR WIX_UPGRADE_DETECTED
+row: PerfyExitDlg | DoneInstalled | Show | NOT Installed AND NOT WIX_UPGRADE_DETECTED
+row: PerfyExitDlg | DoneOther | Hide | NOT Installed OR PERFY_UI_ACTION OR REMOVE~="ALL"
+row: PerfyExitDlg | DoneOther | Show | Installed AND NOT PERFY_UI_ACTION AND NOT REMOVE~="ALL"
+row: PerfyExitDlg | DoneRemoved | Hide | NOT Installed OR NOT (PERFY_UI_ACTION="remove" OR REMOVE~="ALL") OR PERFY_PURGE
+row: PerfyExitDlg | DoneRemoved | Show | Installed AND (PERFY_UI_ACTION="remove" OR REMOVE~="ALL") AND NOT PERFY_PURGE
+row: PerfyExitDlg | DoneRemovedAll | Hide | NOT Installed OR NOT (PERFY_UI_ACTION="remove" OR REMOVE~="ALL") OR NOT PERFY_PURGE
+row: PerfyExitDlg | DoneRemovedAll | Show | Installed AND (PERFY_UI_ACTION="remove" OR REMOVE~="ALL") AND PERFY_PURGE
+row: PerfyExitDlg | DoneRepaired | Hide | NOT Installed OR NOT PERFY_UI_ACTION="repair"
+row: PerfyExitDlg | DoneRepaired | Show | Installed AND PERFY_UI_ACTION="repair"
+row: PerfyExitDlg | DoneUpgraded | Hide | Installed OR NOT WIX_UPGRADE_DETECTED
+row: PerfyExitDlg | DoneUpgraded | Show | NOT Installed AND WIX_UPGRADE_DETECTED
+row: PerfyMaintenanceDlg | Change | Disable | NOT AdminUser
+row: PerfyMaintenanceDlg | Change | Enable | AdminUser
+row: PerfyMaintenanceDlg | FrameTiming | Disable | NOT AdminUser
+row: PerfyMaintenanceDlg | FrameTiming | Enable | AdminUser
+row: PerfyMaintenanceDlg | Intro | Hide | NOT AdminUser
+row: PerfyMaintenanceDlg | Intro | Show | AdminUser
+row: PerfyMaintenanceDlg | IntroUser | Hide | AdminUser
+row: PerfyMaintenanceDlg | IntroUser | Show | NOT AdminUser
+row: PerfyMaintenanceDlg | Purge | Disable | NOT AdminUser
+row: PerfyMaintenanceDlg | Purge | Enable | AdminUser
+row: PerfyMaintenanceDlg | Sensors | Disable | NOT AdminUser
+row: PerfyMaintenanceDlg | Sensors | Enable | AdminUser
+row: PerfyMaintenanceDlg | Sensors | Hide | NOT (PERFY_SENSORS_FOUND OR (!Broker=3))
+row: PerfyMaintenanceDlg | Sensors | Show | PERFY_SENSORS_FOUND OR (!Broker=3)
+row: PerfySetupDlg | AmdMissing | Hide | NOT PERFY_CPU_VENDOR="AuthenticAMD" OR (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE)
+row: PerfySetupDlg | AmdMissing | Show | PERFY_CPU_VENDOR="AuthenticAMD" AND NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE)
+row: PerfySetupDlg | Download | Hide | NOT PERFY_CPU_VENDOR="AuthenticAMD" OR (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) OR MsiRunningElevated
+row: PerfySetupDlg | Download | Show | PERFY_CPU_VENDOR="AuthenticAMD" AND NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) AND NOT MsiRunningElevated
+row: PerfySetupDlg | DownloadAddress | Hide | NOT PERFY_CPU_VENDOR="AuthenticAMD" OR (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) OR NOT MsiRunningElevated
+row: PerfySetupDlg | DownloadAddress | Show | PERFY_CPU_VENDOR="AuthenticAMD" AND NOT (PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) AND MsiRunningElevated
+row: PerfySetupDlg | Install | Disable | NOT (PERFY_UI_READER OR (READER_SID AND MsiRunningElevated) OR WIX_UPGRADE_DETECTED)
+row: PerfySetupDlg | Install | Enable | PERFY_UI_READER OR (READER_SID AND MsiRunningElevated) OR WIX_UPGRADE_DETECTED
+row: PerfySetupDlg | ReaderElevated | Hide | WIX_UPGRADE_DETECTED OR NOT PERFY_UI_READER OR NOT MsiRunningElevated
+row: PerfySetupDlg | ReaderElevated | Show | NOT WIX_UPGRADE_DETECTED AND PERFY_UI_READER AND MsiRunningElevated
+row: PerfySetupDlg | ReaderGiven | Hide | WIX_UPGRADE_DETECTED OR PERFY_UI_READER OR NOT READER_SID OR NOT MsiRunningElevated
+row: PerfySetupDlg | ReaderGiven | Show | NOT WIX_UPGRADE_DETECTED AND NOT PERFY_UI_READER AND READER_SID AND MsiRunningElevated
+row: PerfySetupDlg | ReaderUnknown | Hide | WIX_UPGRADE_DETECTED OR PERFY_UI_READER OR READER_SID OR NOT MsiRunningElevated
+row: PerfySetupDlg | ReaderUnknown | Show | NOT WIX_UPGRADE_DETECTED AND NOT PERFY_UI_READER AND NOT READER_SID AND MsiRunningElevated
+row: PerfySetupDlg | ReaderUnsupported | Hide | WIX_UPGRADE_DETECTED OR PERFY_UI_READER OR MsiRunningElevated
+row: PerfySetupDlg | ReaderUnsupported | Show | NOT WIX_UPGRADE_DETECTED AND NOT PERFY_UI_READER AND NOT MsiRunningElevated
+row: PerfySetupDlg | ReaderUser | Hide | WIX_UPGRADE_DETECTED OR NOT PERFY_UI_READER OR MsiRunningElevated
+row: PerfySetupDlg | ReaderUser | Show | NOT WIX_UPGRADE_DETECTED AND PERFY_UI_READER AND NOT MsiRunningElevated
+row: PerfySetupDlg | Sensors | Hide | NOT (PERFY_SENSORS_FOUND OR (&Broker=3))
+row: PerfySetupDlg | Sensors | Show | PERFY_SENSORS_FOUND OR (&Broker=3)
+row: PerfySetupDlg | SensorsAmd | Hide | NOT (PERFY_CPU_VENDOR="AuthenticAMD" AND PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE)
+row: PerfySetupDlg | SensorsAmd | Show | PERFY_CPU_VENDOR="AuthenticAMD" AND PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE
+row: PerfySetupDlg | SensorsPawnio | Hide | NOT PERFY_PAWNIO
+row: PerfySetupDlg | SensorsPawnio | Show | PERFY_PAWNIO
+row: PerfySetupDlg | TitleInstall | Hide | WIX_UPGRADE_DETECTED
+row: PerfySetupDlg | TitleInstall | Show | NOT WIX_UPGRADE_DETECTED
+row: PerfySetupDlg | TitleUpgrade | Hide | NOT WIX_UPGRADE_DETECTED
+row: PerfySetupDlg | TitleUpgrade | Show | WIX_UPGRADE_DETECTED
+row: PerfySetupDlg | UpgradeText | Hide | NOT WIX_UPGRADE_DETECTED
+row: PerfySetupDlg | UpgradeText | Show | WIX_UPGRADE_DETECTED
 
 [ControlEvent]
 columns: Dialog_:s72 | Control_:s50 | Event:s50 | Argument:s255 | Condition:S255 | Ordering:I2
 row: FilesInUse | Exit | EndDialog | Exit | 1 | 1
 row: FilesInUse | Ignore | EndDialog | Ignore | 1 | 1
 row: FilesInUse | Retry | EndDialog | Retry | 1 | 1
+row: MsiRMFilesInUse | Close | EndDialog | Return | 1 | 3
+row: MsiRMFilesInUse | Close | RMShutdownAndRestart | 0 | 1 | 2
+row: MsiRMFilesInUse | Close | [PERFY_RM_TRIED] | 1 | 1 | 1
+row: MsiRMFilesInUse | Exit | EndDialog | Exit | 1 | 1
 row: PerfyErrorDlg | A | EndDialog | ErrorAbort | 1 | 1
 row: PerfyErrorDlg | C | EndDialog | ErrorCancel | 1 | 1
 row: PerfyErrorDlg | I | EndDialog | ErrorIgnore | 1 | 1
@@ -145,9 +242,28 @@ row: PerfyErrorDlg | R | EndDialog | ErrorRetry | 1 | 1
 row: PerfyErrorDlg | Y | EndDialog | ErrorYes | 1 | 1
 row: PerfyExitDlg | Finish | EndDialog | Return | 1 | 1
 row: PerfyFatalErrorDlg | Finish | EndDialog | Exit | 1 | 1
+row: PerfyMaintenanceDlg | Cancel | EndDialog | Exit | 1 | 1
+row: PerfyMaintenanceDlg | Change | AddLocal | Broker | PERFY_UI_CHANGE_SENSORS AND PERFY_SENSORS_FOUND AND NOT (!Broker=3) | 3
+row: PerfyMaintenanceDlg | Change | AddLocal | FrameTiming | PERFY_UI_CHANGE_FRAMETIMING AND NOT (!FrameTiming=3) | 1
+row: PerfyMaintenanceDlg | Change | EndDialog | Return | 1 | 7
+row: PerfyMaintenanceDlg | Change | Remove | Broker | NOT PERFY_UI_CHANGE_SENSORS AND (!Broker=3) | 4
+row: PerfyMaintenanceDlg | Change | Remove | FrameTiming | NOT PERFY_UI_CHANGE_FRAMETIMING AND (!FrameTiming=3) | 2
+row: PerfyMaintenanceDlg | Change | [PERFY_RECONFIGURE] | 1 | 1 | 5
+row: PerfyMaintenanceDlg | Change | [PERFY_UI_ACTION] | change | 1 | 6
+row: PerfyMaintenanceDlg | Remove | EndDialog | Return | 1 | 3
+row: PerfyMaintenanceDlg | Remove | Remove | ALL | 1 | 1
+row: PerfyMaintenanceDlg | Remove | [PERFY_UI_ACTION] | remove | 1 | 2
+row: PerfyMaintenanceDlg | Repair | EndDialog | Return | 1 | 4
+row: PerfyMaintenanceDlg | Repair | Reinstall | ALL | 1 | 2
+row: PerfyMaintenanceDlg | Repair | ReinstallMode | amus | 1 | 1
+row: PerfyMaintenanceDlg | Repair | [PERFY_UI_ACTION] | repair | 1 | 3
 row: PerfyProgressDlg | Cancel | EndDialog | Exit | 1 | 1
-row: PerfySdkDlg | Cancel | EndDialog | Exit | 1 | 1
-row: PerfySdkDlg | Install | EndDialog | Return | 1 | 1
+row: PerfySetupDlg | Cancel | EndDialog | Exit | 1 | 1
+row: PerfySetupDlg | Install | AddLocal | Broker | PERFY_UI_SENSORS AND (PERFY_SENSORS_FOUND OR (&Broker=3)) | 3
+row: PerfySetupDlg | Install | AddLocal | FrameTiming | PERFY_UI_FRAMETIMING | 1
+row: PerfySetupDlg | Install | EndDialog | Return | 1 | 5
+row: PerfySetupDlg | Install | Remove | Broker | NOT PERFY_UI_SENSORS | 4
+row: PerfySetupDlg | Install | Remove | FrameTiming | NOT PERFY_UI_FRAMETIMING | 2
 row: PerfyUserExitDlg | Finish | EndDialog | Exit | 1 | 1
 
 [CustomAction]
@@ -165,23 +281,37 @@ row: PerfyFrameTimingOn | 3073 | PerfySetup | PerfyFrameTimingOn |
 row: PerfyFrameTimingOnRollback | 3329 | PerfySetup | PerfyFrameTimingOnRollback | 
 row: PerfyPurge | 3585 | PerfySetup | PerfyPurge | 
 row: PerfyRefuseCoreRemoval | 19 |  | Perfy's core feature cannot be removed on its own; uninstall Perfy instead. | 
-row: PerfyRefuseUnreconfiguredChange | 19 |  | Perfy's features change only in an administrator's feature change with PERFY_RECONFIGURE=1 and without REINSTALL; the hardware broker also needs the SDK folder. | 
+row: PerfyRefuseStandardUserChange | 19 |  | Changing Perfy's components or deleting its recorded data needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval. | 
+row: PerfyRefuseStandardUserUpgradeChange | 19 |  | Changing Perfy's components or deleting its recorded data needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval. | 
+row: PerfyRefuseUnreconfiguredChange | 19 |  | Perfy's components change only through Modify for Perfy in Settings > Apps (or with PERFY_RECONFIGURE=1 on an administrator's command line), and never together with a repair. | 
 row: PerfyUnconfigure | 3073 | PerfySetup | PerfyUnconfigure | 
 row: PerfyUnconfigureRollback | 3329 | PerfySetup | PerfyUnconfigureRollback | 
 row: SetPerfyBrokerOn | 51 | PerfyBrokerOn | v=1;rmsdk=[RMSDK_DIR];pawnio=[PAWNIO_DIR] | 
+row: SetPerfyChangeFrameTiming | 51 | PERFY_UI_CHANGE_FRAMETIMING | 1 | 
+row: SetPerfyChangeSensors | 51 | PERFY_UI_CHANGE_SENSORS | 1 | 
 row: SetPerfyCommitKeep | 51 | PerfyCommit | v=1;remove=0 | 
 row: SetPerfyCommitRemove | 51 | PerfyCommit | v=1;remove=1 | 
 row: SetPerfyConfigure | 51 | PerfyConfigure | v=1;root=[CommonAppDataFolder]Perfy;install=[INSTALLFOLDER];reader=[READER_SID] | 
+row: SetPerfyPawnioDefault | 51 | PAWNIO_DIR | C:\\Program Files\\PawnIO | 
 row: SetPerfyPurge | 51 | PerfyPurge | v=1;root=[CommonAppDataFolder]Perfy | 
+row: SetPerfyReaderFromUi | 51 | READER_SID | [PERFY_UI_READER] | 
+row: SetPerfyRmsdkDefault | 51 | RMSDK_DIR | C:\\Program Files\\AMD\\RyzenMasterMonitoringSDK\\bin | 
+row: SetPerfySensorsFound | 51 | PERFY_SENSORS_FOUND | 1 | 
+row: SetPerfyUiButton | 51 | PERFY_UI_BUTTON | &Upgrade | 
+row: SetPerfyUiFrameTiming | 51 | PERFY_UI_FRAMETIMING | 1 | 
+row: SetPerfyUiReader | 51 | PERFY_UI_READER | [UserSID] | 
+row: SetPerfyUiSensors | 51 | PERFY_UI_SENSORS | 1 | 
 
 [Dialog]
 columns: Dialog:s72 | HCentering:i2 | VCentering:i2 | Width:i2 | Height:i2 | Attributes:I4 | Title:L128 | Control_First:s50 | Control_Default:S50 | Control_Cancel:S50
 row: FilesInUse | 50 | 50 | 370 | 270 | 23 | Perfy setup | Retry | Retry | Exit
-row: PerfyErrorDlg | 50 | 50 | 270 | 105 | 65543 | Perfy setup | ErrorText |  | Y
+row: MsiRMFilesInUse | 50 | 50 | 370 | 270 | 23 | Perfy setup | Close | Close | Exit
+row: PerfyErrorDlg | 50 | 50 | 270 | 105 | 65543 | Perfy setup | ErrorText |  | 
 row: PerfyExitDlg | 50 | 50 | 370 | 270 | 7 | Perfy setup | Finish | Finish | Finish
 row: PerfyFatalErrorDlg | 50 | 50 | 370 | 270 | 7 | Perfy setup | Finish | Finish | Finish
+row: PerfyMaintenanceDlg | 50 | 50 | 370 | 270 | 7 | Perfy setup | FrameTiming |  | Cancel
 row: PerfyProgressDlg | 50 | 50 | 370 | 270 | 5 | Perfy setup | Cancel |  | Cancel
-row: PerfySdkDlg | 50 | 50 | 370 | 270 | 7 | Perfy setup | Install | Install | Cancel
+row: PerfySetupDlg | 50 | 50 | 370 | 270 | 7 | Perfy setup | FrameTiming | Install | Cancel
 row: PerfyUserExitDlg | 50 | 50 | 370 | 270 | 7 | Perfy setup | Finish | Finish | Finish
 
 [Directory]
@@ -194,12 +324,16 @@ row: TARGETDIR |  | SourceDir
 
 [DrLocator]
 columns: Signature_:s72 | Parent:S72 | Path:S255 | Depth:I2
+row: PerfyPawnioDir |  | C:\\Program Files\\PawnIO | 0
+row: PerfyPawnioFile | PerfyPawnioDir |  | 
 row: PerfyRmsdkDeviceDir |  | C:\\Program Files\\AMD\\RyzenMasterMonitoringSDK\\bin | 0
 row: PerfyRmsdkDeviceFile | PerfyRmsdkDeviceDir |  | 
 row: PerfyRmsdkPlatformDir |  | C:\\Program Files\\AMD\\RyzenMasterMonitoringSDK\\bin | 0
 row: PerfyRmsdkPlatformFile | PerfyRmsdkPlatformDir |  | 
-row: PerfySystem64Search |  | [System64Folder] | 0
-row: PerfyVcRuntimeFile | PerfySystem64Search |  | 
+
+[Error]
+columns: Error:i2 | Message:L0
+row: 1611 | Some programs could not be closed. Click OK to continue: Windows may replace some of Perfy's files only at the next restart. Click Cancel to stop setup and keep the installed version.
 
 [EventMapping]
 columns: Dialog_:s72 | Control_:s50 | Event:s50 | Attribute:s50
@@ -208,7 +342,7 @@ row: PerfyProgressDlg | Progress | SetProgress | Progress
 
 [Feature]
 columns: Feature:s38 | Feature_Parent:S38 | Title:L64 | Description:L255 | Display:I2 | Level:i2 | Directory_:S72 | Attributes:i2
-row: Broker |  | Hardware broker |  | 6 | 1000 |  | 8
+row: Broker |  | Hardware sensors |  | 6 | 1000 |  | 8
 row: Core |  | Perfy |  | 2 | 1 |  | 24
 row: FrameTiming |  | Frame timing |  | 4 | 1 |  | 8
 
@@ -262,20 +396,22 @@ row: InstallValidate |  | 1400
 row: LaunchConditions |  | 100
 row: MigrateFeatureStates |  | 1200
 row: MsiConfigureServices | VersionNT>=600 | 5850
-row: PerfyBrokerOff | (NOT Installed AND NOT (&Broker=3)) OR ((&Broker=2) AND (!Broker=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5863
-row: PerfyBrokerOffRollback | (NOT Installed AND NOT (&Broker=3)) OR ((&Broker=2) AND (!Broker=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5862
-row: PerfyBrokerOn | (&Broker=3) AND NOT (!Broker=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5861
-row: PerfyBrokerOnRollback | (&Broker=3) AND NOT (!Broker=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5860
+row: PerfyBrokerOff | (NOT Installed AND NOT (&Broker=3)) OR ((&Broker=2) AND (!Broker=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5866
+row: PerfyBrokerOffRollback | (NOT Installed AND NOT (&Broker=3)) OR ((&Broker=2) AND (!Broker=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5865
+row: PerfyBrokerOn | (&Broker=3) AND NOT (!Broker=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5864
+row: PerfyBrokerOnRollback | (&Broker=3) AND NOT (!Broker=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5863
 row: PerfyCommit | NOT Installed OR (REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE) OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 6599
-row: PerfyConfigure | NOT Installed | 5854
-row: PerfyConfigureRollback | NOT Installed | 5853
-row: PerfyFrameTimingOff | (NOT Installed AND NOT (&FrameTiming=3)) OR ((&FrameTiming=2) AND (!FrameTiming=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5858
-row: PerfyFrameTimingOffRollback | (NOT Installed AND NOT (&FrameTiming=3)) OR ((&FrameTiming=2) AND (!FrameTiming=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5857
-row: PerfyFrameTimingOn | (&FrameTiming=3) AND NOT (!FrameTiming=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5856
-row: PerfyFrameTimingOnRollback | (&FrameTiming=3) AND NOT (!FrameTiming=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5855
+row: PerfyConfigure | NOT Installed | 5855
+row: PerfyConfigureRollback | NOT Installed | 5854
+row: PerfyFrameTimingOff | (NOT Installed AND NOT (&FrameTiming=3)) OR ((&FrameTiming=2) AND (!FrameTiming=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5859
+row: PerfyFrameTimingOffRollback | (NOT Installed AND NOT (&FrameTiming=3)) OR ((&FrameTiming=2) AND (!FrameTiming=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5858
+row: PerfyFrameTimingOn | (&FrameTiming=3) AND NOT (!FrameTiming=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5857
+row: PerfyFrameTimingOnRollback | (&FrameTiming=3) AND NOT (!FrameTiming=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5856
 row: PerfyPurge | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" | 6598
 row: PerfyRefuseCoreRemoval | Installed AND NOT REMOVE~="ALL" AND (&Core=2) | 1001
-row: PerfyRefuseUnreconfiguredChange | Installed AND NOT REMOVE~="ALL" AND (NOT PERFY_RECONFIGURE="1" OR REINSTALL) AND (((&FrameTiming=3) AND NOT (!FrameTiming=3)) OR ((&FrameTiming=2) AND (!FrameTiming=3)) OR ((&Broker=3) AND NOT (!Broker=3)) OR ((&Broker=2) AND (!Broker=3))) | 1002
+row: PerfyRefuseStandardUserChange | Installed AND NOT AdminUser AND NOT (UPGRADINGPRODUCTCODE AND REMOVE~="ALL") AND (PERFY_RECONFIGURE OR PERFY_PURGE OR (&Core>0 AND &Core<>!Core) OR (&FrameTiming>0 AND &FrameTiming<>!FrameTiming) OR (&Broker>0 AND &Broker<>!Broker)) | 1002
+row: PerfyRefuseStandardUserUpgradeChange | Installed AND NOT AdminUser AND UPGRADINGPRODUCTCODE AND ((&Core>0 AND &Core<>2) OR (&FrameTiming>0 AND &FrameTiming<>2) OR (&Broker>0 AND &Broker<>2)) | 1003
+row: PerfyRefuseUnreconfiguredChange | Installed AND NOT REMOVE~="ALL" AND (NOT PERFY_RECONFIGURE="1" OR REINSTALL) AND (((&FrameTiming=3) AND NOT (!FrameTiming=3)) OR ((&FrameTiming=2) AND (!FrameTiming=3)) OR ((&Broker=3) AND NOT (!Broker=3)) OR ((&Broker=2) AND (!Broker=3))) | 1004
 row: PerfyUnconfigure | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE | 1904
 row: PerfyUnconfigureRollback | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE | 1903
 row: ProcessComponents |  | 1600
@@ -288,11 +424,14 @@ row: RemoveFiles |  | 3500
 row: RemoveFolders |  | 3600
 row: RemoveRegistryValues |  | 2600
 row: RemoveShortcuts |  | 3200
-row: SetPerfyBrokerOn | (&Broker=3) AND NOT (!Broker=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5859
-row: SetPerfyCommitKeep | NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5852
+row: SetPerfyBrokerOn | (&Broker=3) AND NOT (!Broker=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5862
+row: SetPerfyCommitKeep | NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5853
 row: SetPerfyCommitRemove | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE | 1902
-row: SetPerfyConfigure | NOT Installed | 5851
+row: SetPerfyConfigure | NOT Installed | 5852
+row: SetPerfyPawnioDefault | NOT REINSTALL AND NOT PAWNIO_DIR AND PERFY_PAWNIO | 5861
 row: SetPerfyPurge | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" | 1901
+row: SetPerfyReaderFromUi | NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT READER_SID AND PERFY_UI_READER AND PERFY_UI_READER=UserSID | 5851
+row: SetPerfyRmsdkDefault | NOT REINSTALL AND NOT RMSDK_DIR AND PERFY_CPU_VENDOR="AuthenticAMD" | 5860
 row: StartServices | VersionNT | 5900
 row: StopServices | VersionNT | 1900
 row: UnpublishFeatures |  | 1800
@@ -311,18 +450,25 @@ row: LaunchConditions |  | 100
 row: MigrateFeatureStates |  | 1200
 row: PerfyExitDlg |  | -1
 row: PerfyFatalErrorDlg |  | -3
+row: PerfyMaintenanceDlg | Installed AND NOT REMOVE AND NOT REINSTALL AND NOT ADDLOCAL | 1298
 row: PerfyProgressDlg |  | 1299
-row: PerfySdkDlg | NOT Installed | 1298
+row: PerfySetupDlg | NOT Installed | 1297
 row: PerfyUserExitDlg |  | -2
+row: SetPerfyChangeFrameTiming | !FrameTiming=3 | 1205
+row: SetPerfyChangeSensors | !Broker=3 | 1206
+row: SetPerfySensorsFound | (PERFY_CPU_VENDOR="AuthenticAMD" AND PERFY_RMSDK_PLATFORM AND PERFY_RMSDK_DEVICE) OR PERFY_PAWNIO | 1201
+row: SetPerfyUiButton | WIX_UPGRADE_DETECTED | 1207
+row: SetPerfyUiFrameTiming | (&FrameTiming=3) OR (!FrameTiming=3) | 1203
+row: SetPerfyUiReader | NOT Installed AND NOT WIX_UPGRADE_DETECTED AND (UserSID << "S-1-5-21-" OR UserSID << "S-1-12-1-") AND (NOT MsiRunningElevated OR (NOT READER_SID AND NOT PERFY_ADMIN_APPROVAL="#2")) | 1202
+row: SetPerfyUiSensors | (&Broker=3) OR (!Broker=3) OR (NOT Installed AND NOT WIX_UPGRADE_DETECTED AND PERFY_SENSORS_FOUND) | 1204
 row: ValidateProductID |  | 700
 
 [LaunchCondition]
 columns: Condition:s255 | Description:l255
-row: Installed OR PERFY_VCRUNTIME140 | Perfy needs the Microsoft Visual C++ 2015-2022 runtime (x64), version 14.51.36247.0 or newer.
-row: NOT RollbackDisabled | Windows Installer rollback is disabled by policy; Perfy is not installed without it.
+row: Installed OR (VersionNT64 AND PERFY_OS_BUILD >= 22000) | Perfy needs 64-bit Windows 11 (build 22000 or later).
+row: NOT RollbackDisabled OR (Installed AND REMOVE~="ALL") | Windows Installer rollback is turned off by the DisableRollback policy. Perfy is not installed or changed while it is off; ask the PC's administrator to clear the policy.
 row: NOT WIX_DOWNGRADE_DETECTED | A newer version of Perfy is already installed.
 row: Privileged | Perfy must be installed by an administrator.
-row: VersionNT64 AND PERFY_OS_BUILD >= 22000 | Perfy needs 64-bit Windows 11 (build 22000 or later).
 
 [ListBox]
 columns: Property:s72 | Order:i2 | Value:s64 | Text:L64
@@ -363,33 +509,35 @@ row: PerfyBroker.SS | PerfyBroker | 5 | 5 | 1 | Broker
 [Property]
 columns: Property:s72 | Value:l0
 row: ALLUSERS | 1
-row: ARPNOMODIFY | 1
-row: ARPNOREPAIR | 1
 row: ARPPRODUCTICON | perfy.ico
 row: DefaultUIFont | PerfyFont
 row: ErrorDialog | PerfyErrorDlg
+row: MSIRMSHUTDOWN | 1
 row: Manufacturer | Perfy
+row: PERFY_UI_BUTTON | &Install
 row: ProductCode | <product code>
 row: ProductLanguage | 1033
 row: ProductName | Perfy
 row: ProductVersion | <version>
-row: SecureCustomProperties | WIX_DOWNGRADE_DETECTED;WIX_UPGRADE_DETECTED
+row: SecureCustomProperties | PERFY_PURGE;PERFY_RECONFIGURE;PERFY_UI_READER;WIX_DOWNGRADE_DETECTED;WIX_UPGRADE_DETECTED
 row: UpgradeCode | {C369DA8C-23C8-403C-84DD-C049264E65D2}
 
 [RegLocator]
 columns: Signature_:s72 | Root:i2 | Key:s255 | Name:S255 | Type:I2
+row: PerfyAdminApprovalSearch | 2 | SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System | TypeOfAdminApprovalMode | 18
+row: PerfyCpuVendorSearch | 2 | HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0 | VendorIdentifier | 18
 row: PerfyOsBuildSearch | 2 | SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion | CurrentBuildNumber | 18
 
 [Registry]
 columns: Registry:s72 | Root:i2 | Key:l255 | Name:L255 | Value:L0 | Component_:s72
 row: reg0PBg9F.FRggTlJ6l9waF7eOdzTA | 2 | SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\PerfyBroker | - |  | Broker
 row: regDS8fHEfusKErVfhnllQEDHtsQ0I | 2 | SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\Perfy | TypesSupported | #7 | Collector
-row: regMXADK8_co_8DQXZqTdv3qIBY4W8 | 2 | SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\PerfyBroker | EventMessageFile | C:\\Program Files\\Perfy\\perfy-broker.exe | Broker
+row: regMXADK8_co_8DQXZqTdv3qIBY4W8 | 2 | SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\PerfyBroker | EventMessageFile | #%%SystemRoot%\\Microsoft.NET\\Framework64\\v4.0.30319\\EventLogMessages.dll | Broker
 row: regSdINoprF5IK4boHP92c2p_k4aJM | 2 | SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\PerfyBroker | TypesSupported | #7 | Broker
 row: regYpkc2LG8rhU25Fh.9r9EAknUAcA | 2 | SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\Perfy | - |  | Collector
 row: regZKwloB_l_N7aHvpDLZsVGsy70d8 | 2 | Software\\Perfy | FrameTiming | #1 | FrameTimingMarker
 row: regaU4oww7FCu9ie3hWFHoWlVCXJ.E | 2 | Software\\Microsoft\\Windows\\CurrentVersion\\Run | Perfy | "C:\\Program Files\\Perfy\\perfy-agent.exe" --supervise | Agent
-row: reggg29vO_BqoU2bonF29PL7PbpCEQ | 2 | SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\Perfy | EventMessageFile | C:\\Program Files\\Perfy\\perfy-collector.exe | Collector
+row: reggg29vO_BqoU2bonF29PL7PbpCEQ | 2 | SYSTEM\\CurrentControlSet\\Services\\EventLog\\Application\\Perfy | EventMessageFile | #%%SystemRoot%\\Microsoft.NET\\Framework64\\v4.0.30319\\EventLogMessages.dll | Collector
 row: regzkCk0n2TDBIKOb1uY0YvgNfCuU0 | -1 | Software\\Perfy | StartMenuShortcut | #1 | StartMenu
 
 [ServiceControl]
@@ -408,9 +556,9 @@ row: PerfyStartMenu | ProgramMenuFolder | Perfy | StartMenu | [#PerfyExe] |  | P
 
 [Signature]
 columns: Signature:s72 | FileName:s255 | MinVersion:S20 | MaxVersion:S20 | MinSize:I4 | MaxSize:I4 | MinDate:I4 | MaxDate:I4 | Languages:S255
+row: PerfyPawnioFile | PawnIOLib.dll |  |  |  |  |  |  | 
 row: PerfyRmsdkDeviceFile | Device.dll |  |  |  |  |  |  | 
 row: PerfyRmsdkPlatformFile | Platform.dll |  |  |  |  |  |  | 
-row: PerfyVcRuntimeFile | vcruntime140.dll | 14.51.36246.65535 |  |  |  |  |  | 
 
 [TextStyle]
 columns: TextStyle:s72 | FaceName:s32 | Size:i2 | Color:I4 | StyleBits:I2
@@ -437,6 +585,8 @@ row: AppSearch | Property | N |  |  |  |  | Identifier |  | The property associa
 row: AppSearch | Signature_ | N |  |  | Signature;RegLocator;IniLocator;DrLocator;CompLocator | 1 | Identifier |  | The Signature_ represents a unique file signature and is also the foreign key in the Signature,  RegLocator, IniLocator, CompLocator and the DrLocator tables.
 row: Binary | Data | N |  |  |  |  | Binary |  | The unformatted binary data.
 row: Binary | Name | N |  |  |  |  | Identifier |  | Unique key identifying the binary data.
+row: CheckBox | Property | N |  |  |  |  | Identifier |  | A named property to be tied to the item.
+row: CheckBox | Value | Y |  |  |  |  | Formatted |  | The value string associated with the item.
 row: Component | Attributes | N |  |  |  |  |  |  | Remote execution option, one of irsEnum
 row: Component | Component | N |  |  |  |  | Identifier |  | Primary key used to identify a particular component record.
 row: Component | ComponentId | Y |  |  |  |  | Guid |  | A string GUID unique to this component, version, and language.
@@ -487,6 +637,8 @@ row: DrLocator | Depth | Y | 0 | 32767 |  |  |  |  | The depth below the path to
 row: DrLocator | Parent | Y |  |  |  |  | Identifier |  | The parent file signature. It is also a foreign key in the Signature table. If null and the Path column does not expand to a full path, then all the fixed drives of the user system are searched using the Path.
 row: DrLocator | Path | Y |  |  |  |  | AnyPath |  | The path on the user system. This is a either a subpath below the value of the Parent or a full path. The path may contain properties enclosed within [ ] that will be expanded.
 row: DrLocator | Signature_ | N |  |  |  |  | Identifier |  | The Signature_ represents a unique file signature and is also the foreign key in the Signature table.
+row: Error | Error | N | 0 | 32767 |  |  |  |  | Integer error number, obtained from header file IError(...) macros.
+row: Error | Message | Y |  |  |  |  | Template |  | Error formatting template, obtained from user ed. or localizers.
 row: EventMapping | Attribute | N |  |  |  |  | Identifier |  | The name of the control attribute, that is set when this event is received.
 row: EventMapping | Control_ | N |  |  | Control | 2 | Identifier |  | A foreign key to the Control table, name of the control.
 row: EventMapping | Dialog_ | N |  |  | Dialog | 1 | Identifier |  | A foreign key to the Dialog table, name of the Dialog.

@@ -57,11 +57,20 @@ fn main() -> ExitCode {
         Some("--console") => {
             ExitCode::from(broker::host::console(args.get(1..).unwrap_or_default()))
         }
-        _ => perfy_model::cli::stub_main(
-            "perfy-broker",
-            &perfy_model::build::version_text(),
-            "optional hardware broker service (--service under the SCM; --console --pipe <name> for development)",
-            args,
-        ),
+        _ => {
+            let mut about = String::from(
+                "optional hardware broker service (--service under the SCM; --console --pipe <name> for development)",
+            );
+            if !rmsdk::SHIM_MARKER.is_empty() {
+                about.push_str("; ");
+                about.push_str(rmsdk::SHIM_MARKER);
+            }
+            perfy_model::cli::stub_main(
+                "perfy-broker",
+                &perfy_model::build::version_text(),
+                &about,
+                args,
+            )
+        }
     }
 }

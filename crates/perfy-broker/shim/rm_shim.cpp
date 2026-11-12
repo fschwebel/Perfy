@@ -4,7 +4,9 @@
 //
 // Diagnostics: perfy_rm_init_diag records the stage reached, Init's return value, GetLastError right
 // after it, its duration and, through a vectored exception handler registered only for the duration of
-// the call, the first-chance exceptions and OutputDebugString texts of every thread (M0b.5b).
+// the call, the first-chance exceptions and OutputDebugString texts of every thread (M0b.5b);
+// perfy_rm_read_cpu_diag does the same around GetCPUParameters, and perfy_rm_cpu_identity calls the CPU
+// device's read-only identity getters (#148, rm_probe only).
 //
 // Containment: every export is split in two. The inner function catches every C++ exception
 // (try/catch(...)); the outer extern "C" function wraps it in __try/__except, so neither a C++ exception
@@ -90,6 +92,9 @@ static_assert(sizeof(PerfyRmDiagEvent) == 136, "PerfyRmDiagEvent");
 static_assert(offsetof(PerfyRmDiagEvent, text) == 16, "text");
 static_assert(sizeof(PerfyRmInitDiag) == 2216, "PerfyRmInitDiag");
 static_assert(offsetof(PerfyRmInitDiag, events) == 40, "events");
+static_assert(sizeof(PerfyRmCpuIdentity) == 32, "PerfyRmCpuIdentity");
+static_assert(offsetof(PerfyRmCpuIdentity, stepping) == 28, "stepping");
+static_assert(sizeof(unsigned long) == sizeof(uint32_t), "LLP64: the SDK's unsigned long is 32 bits");
 
 namespace {
 
@@ -312,6 +317,39 @@ int32_t read_inner(PerfyRmCpuRecord *out) {
     }
 }
 
+// #148: read-only getters of the CPU device, one call each, in this order; a getter after a throw keeps
+// PERFY_RM_NOT_CALLED.
+int32_t identity_inner(PerfyRmCpuIdentity *out) {
+    try {
+        if (out == nullptr) {
+            return PERFY_RM_E_ARGUMENT;
+        }
+        std::memset(out, 0, sizeof(*out));
+        out->core_count_status = PERFY_RM_NOT_CALLED;
+        out->family_status = PERFY_RM_NOT_CALLED;
+        out->model_status = PERFY_RM_NOT_CALLED;
+        out->stepping_status = PERFY_RM_NOT_CALLED;
+        if (g_cpu == nullptr) {
+            return PERFY_RM_E_STATE;
+        }
+        unsigned int cores = 0;
+        out->core_count_status = g_cpu->GetCoreCount(cores);
+        out->core_count = cores;
+        unsigned long value = 0;
+        out->family_status = g_cpu->GetFamily(value);
+        out->family = static_cast<uint32_t>(value);
+        value = 0;
+        out->model_status = g_cpu->GetModel(value);
+        out->model = static_cast<uint32_t>(value);
+        value = 0;
+        out->stepping_status = g_cpu->GetStepping(value);
+        out->stepping = static_cast<uint32_t>(value);
+        return PERFY_RM_OK;
+    } catch (...) {
+        return PERFY_RM_E_CPP_EXCEPTION;
+    }
+}
+
 int32_t shutdown_inner() {
     try {
         if (g_platform == nullptr) {
@@ -336,6 +374,15 @@ int record_seh(DWORD code) {
 int32_t init_seh(void *get_platform, PerfyRmInitDiag *d) {
     __try {
         return init_inner(get_platform, d);
+    } __except (record_seh(GetExceptionCode())) {
+        g_poisoned = true;
+        return PERFY_RM_E_SEH;
+    }
+}
+
+int32_t read_seh(PerfyRmCpuRecord *out) {
+    __try {
+        return read_inner(out);
     } __except (record_seh(GetExceptionCode())) {
         g_poisoned = true;
         return PERFY_RM_E_SEH;
@@ -375,8 +422,43 @@ extern "C" int32_t perfy_rm_read_cpu(PerfyRmCpuRecord *out) {
     if (g_poisoned) {
         return PERFY_RM_E_POISONED;
     }
+    return read_seh(out);
+}
+
+extern "C" int32_t perfy_rm_read_cpu_diag(PerfyRmCpuRecord *out, PerfyRmInitDiag *diag) {
+    PerfyRmInitDiag local;
+    PerfyRmInitDiag *d = diag != nullptr ? diag : &local;
+    std::memset(d, 0, sizeof(*d));
+    d->diag_version = PERFY_RM_DIAG_VERSION;
+    d->init_returned = -1;
+    d->device_type = 0xFFFFFFFFu;
+    d->stage = PERFY_RM_STAGE_READ;
+    if (g_poisoned) {
+        d->result = PERFY_RM_E_POISONED;
+        return PERFY_RM_E_POISONED;
+    }
+    // As in perfy_rm_init_diag (M0b5B-F04): the handler only when the caller asked for diagnostics.
+    void *handler = diag != nullptr ? diag_begin() : nullptr;
+    SetLastError(0);
+    const ULONGLONG t0 = GetTickCount64();
+    const int32_t result = read_seh(out);
+    d->last_error = GetLastError();
+    const ULONGLONG ms = GetTickCount64() - t0;
+    d->init_ms = ms > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(ms);
+    if (diag != nullptr) {
+        diag_end(handler, d);
+    }
+    d->result = result;
+    d->seh_code = result == PERFY_RM_E_SEH ? g_seh_code : 0;
+    return result;
+}
+
+extern "C" int32_t perfy_rm_cpu_identity(PerfyRmCpuIdentity *out) {
+    if (g_poisoned) {
+        return PERFY_RM_E_POISONED;
+    }
     __try {
-        return read_inner(out);
+        return identity_inner(out);
     } __except (record_seh(GetExceptionCode())) {
         g_poisoned = true;
         return PERFY_RM_E_SEH;

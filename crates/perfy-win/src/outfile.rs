@@ -3,14 +3,23 @@
 //! [`create_new`] creates a file that must not exist yet: an existing file, a planted hard link, a
 //! junction or any other reparse point under the name makes it fail (`CREATE_NEW`, and
 //! `FILE_FLAG_OPEN_REPARSE_POINT` so that the last component is never followed). The final path of the
-//! new handle must equal the requested path, so a junction or mount point on the way is refused too; the
-//! file created behind it is then deleted through the handle. Nothing is ever truncated or overwritten.
+//! new handle (`GetFinalPathNameByHandleW`, normalized, DOS volume name) must name the requested path, so a
+//! junction, mount point, symbolic link, `subst` drive or provider-mapped drive on the way is refused too;
+//! the file created behind it is then deleted through the handle, and the error says so, or says that the
+//! empty file may remain when the deletion did not take effect. Nothing is ever truncated or overwritten.
+//!
+//! "Names the requested path" (BC-2918, `vendor::final_names`, shared with `fsobj`): the final path equals
+//! the requested path or its long form, both compared case-insensitively as the file system does
+//! (`CompareStringOrdinal`). The long form (`GetLongPathNameW`, queried once the file exists) only expands
+//! 8.3 short names such as `ADMINI~1`, which `GetTempPath` returns for some accounts; it resolves no reparse
+//! point and no drive mapping, so a redirect still differs from the final path.
 //! The folder that receives the file is expected to be admin-only (created by the staged step with a
 //! protected descriptor); this module does not make a user-writable folder safe for other writers.
 //!
 //! [`open_append`] opens a log file for appending (the service's log folder, M3b.6, TM-41): created if
 //! missing, never truncated, refused when the name is a reparse point or has a second link, or when the final
-//! path differs (a reparse point on the way). Other processes may read the file while it is open.
+//! path does not name the requested path (a reparse point or drive mapping on the way; a log file it may have
+//! created there is not deleted). Other processes may read the file while it is open.
 
 #![deny(
     clippy::indexing_slicing,
@@ -44,9 +53,14 @@ pub enum OutFileError {
     InvalidPath(&'static str),
     /// Something already exists under the name (file, hard link, folder, junction): nothing was written.
     AlreadyExists,
-    /// The new file is not where it was asked for (a junction or mount point on the way); it was
-    /// deleted again.
-    Redirected { actual: String },
+    /// The file is not where it was asked for (a drive mapping, junction or mount point on the way).
+    /// `left` is `None` when the file created there was deleted again, otherwise why it may remain at
+    /// `actual`.
+    Redirected {
+        requested: String,
+        actual: String,
+        left: Option<String>,
+    },
     /// An OS call failed.
     Os(Error),
 }
@@ -56,8 +70,20 @@ impl fmt::Display for OutFileError {
         match self {
             Self::InvalidPath(why) => write!(f, "invalid output path: {why}"),
             Self::AlreadyExists => f.write_str("the output file already exists"),
-            Self::Redirected { actual } => {
-                write!(f, "the output file was redirected to {actual} and removed")
+            Self::Redirected {
+                requested,
+                actual,
+                left,
+            } => {
+                write!(
+                    f,
+                    "the output file would be written to {actual} instead of {requested} (a drive \
+                     mapping, junction or mount point on the way): choose a folder on a local disk"
+                )?;
+                match left {
+                    None => f.write_str("; the file created there was removed"),
+                    Some(why) => write!(f, "; the empty file may remain at {actual} ({why})"),
+                }
             }
             Self::Os(e) => write!(f, "{e}"),
         }
@@ -140,6 +166,21 @@ fn final_path(file: &File) -> Result<String, OutFileError> {
     })
 }
 
+/// Deletes the file just created as `path` through its handle: `None` when it is gone, otherwise why it
+/// may remain (the deletion was refused, or the file system kept the file after the handle closed).
+fn remove_created(file: File, path: &str) -> Option<String> {
+    let marked = delete_on_close(&file);
+    drop(file);
+    if let Err(e) = marked {
+        return Some(format!("it could not be deleted: {e}"));
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!("its removal could not be checked: {e}")),
+        Ok(_) => Some("the file system kept it after the deletion".to_owned()),
+    }
+}
+
 /// Marks an open file for deletion when its handle closes.
 fn delete_on_close(file: &File) -> Result<(), OutFileError> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
@@ -181,11 +222,21 @@ pub fn create_new(path: &str) -> Result<File, OutFileError> {
                 os("CreateFileW", &e)
             }
         })?;
-    let actual = final_path(&file)?;
-    if !actual.eq_ignore_ascii_case(path) {
-        delete_on_close(&file)?;
-        drop(file);
-        return Err(OutFileError::Redirected { actual });
+    let actual = match final_path(&file) {
+        Ok(actual) => actual,
+        Err(e) => {
+            // Where the file is cannot be told: it is not kept.
+            let _ = remove_created(file, path);
+            return Err(e);
+        }
+    };
+    if !crate::vendor::final_names(&actual, path) {
+        let left = remove_created(file, path);
+        return Err(OutFileError::Redirected {
+            requested: path.to_owned(),
+            actual,
+            left,
+        });
     }
     Ok(file)
 }
@@ -219,8 +270,12 @@ pub fn open_append(path: &str) -> Result<File, OutFileError> {
         return Err(OutFileError::AlreadyExists);
     }
     let actual = final_path(&file)?;
-    if !actual.eq_ignore_ascii_case(path) {
-        return Err(OutFileError::Redirected { actual });
+    if !crate::vendor::final_names(&actual, path) {
+        return Err(OutFileError::Redirected {
+            requested: path.to_owned(),
+            actual,
+            left: Some("a log file opened for appending is never deleted".to_owned()),
+        });
     }
     Ok(file)
 }
@@ -247,6 +302,7 @@ mod tests {
     use super::*;
     use perfy_testkit::TestDir;
     use std::path::Path;
+    use std::path::PathBuf;
 
     fn junction(link: &Path, target: &Path) {
         let status = std::process::Command::new("cmd.exe")
@@ -320,10 +376,117 @@ mod tests {
         let through = format!("{}\\r.json", link.to_str().unwrap());
         let err = write_new(&through, b"x").unwrap_err();
         assert!(
-            matches!(&err, OutFileError::Redirected { actual } if actual.ends_with("\\elsewhere\\r.json")),
+            matches!(&err, OutFileError::Redirected { requested, actual, left: None }
+                if requested == &through && actual.ends_with("\\elsewhere\\r.json")),
             "{err}"
         );
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    /// The refusal names both paths and what to do, and says whether the file created there was removed.
+    #[test]
+    fn a_redirect_refusal_names_both_paths_and_any_file_left_behind() {
+        let removed = OutFileError::Redirected {
+            requested: r"V:\perfy\r.json".to_owned(),
+            actual: r"D:\perfy\r.json".to_owned(),
+            left: None,
+        }
+        .to_string();
+        assert_eq!(
+            removed,
+            r"the output file would be written to D:\perfy\r.json instead of V:\perfy\r.json (a drive mapping, junction or mount point on the way): choose a folder on a local disk; the file created there was removed"
+        );
+        let left = OutFileError::Redirected {
+            requested: r"V:\perfy\r.json".to_owned(),
+            actual: r"D:\perfy\r.json".to_owned(),
+            left: Some("the file system kept it after the deletion".to_owned()),
+        }
+        .to_string();
+        assert!(
+            left.ends_with(r"; the empty file may remain at D:\perfy\r.json (the file system kept it after the deletion)"),
+            "{left}"
+        );
+    }
+
+    /// The 8.3 short name of `path`, or `path` itself when the volume has none for it.
+    fn short_path(path: &Path) -> String {
+        crate::vendor::short_path(path.to_str().unwrap()).expect("GetShortPathNameW")
+    }
+
+    /// A folder whose 8.3 short name differs from its long name: `None` (reported) when the volume
+    /// generates no short names, in which case the expansion must return a long path unchanged.
+    fn short_named_folder(dir: &TestDir) -> Option<(PathBuf, String)> {
+        let long = dir.join("a long folder name");
+        std::fs::create_dir(&long).unwrap();
+        let short = short_path(&long);
+        if short.eq_ignore_ascii_case(long.to_str().unwrap()) {
+            let text = long.to_str().unwrap();
+            assert_eq!(crate::vendor::long_path(text).as_deref(), Some(text));
+            eprintln!(
+                "8.3 short names are unavailable on this volume: only the expansion was checked"
+            );
+            return None;
+        }
+        Some((long, short))
+    }
+
+    /// BC-2918: `C:\Users\ADMINI~1\...` (what `GetTempPath` returns for some accounts) names the same folder;
+    /// nothing is redirected, so the file is created there.
+    #[test]
+    fn a_short_name_on_the_way_is_accepted_or_its_absence_reported() {
+        let dir = TestDir::new("outfile-short");
+        let Some((long, short)) = short_named_folder(&dir) else {
+            return;
+        };
+        assert!(short.contains('~'), "{short}");
+        write_new(&format!(r"{short}\r.json"), b"{}").unwrap();
+        assert_eq!(std::fs::read(long.join("r.json")).unwrap(), b"{}");
+        open_append(&format!(r"{short}\a.log"))
+            .unwrap()
+            .write_all(b"one\n")
+            .unwrap();
+        assert_eq!(std::fs::read(long.join("a.log")).unwrap(), b"one\n");
+    }
+
+    /// BC-2918: the expansion of short names resolves no junction: a junction reached through its own short
+    /// name is still refused, and no file is left behind.
+    #[test]
+    fn a_junction_reached_through_its_short_name_is_still_refused() {
+        let dir = TestDir::new("outfile-short-junction");
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let link = dir.join("a long junction name");
+        junction(&link, &elsewhere);
+        let short = short_path(&link);
+        if short.eq_ignore_ascii_case(link.to_str().unwrap()) {
+            eprintln!(
+                "8.3 short names are unavailable on this volume: the junction's long name is used"
+            );
+        }
+        let through = format!(r"{short}\r.json");
+        let err = write_new(&through, b"x").unwrap_err();
+        assert!(
+            matches!(&err, OutFileError::Redirected { actual, left: None, .. }
+                if actual.ends_with(r"\elsewhere\r.json")),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert!(matches!(
+            open_append(&format!(r"{short}\a.log")),
+            Err(OutFileError::Redirected { .. })
+        ));
+    }
+
+    /// BC-2918: a folder name written in another case than on disk names the same folder, for non-ASCII
+    /// letters too (the file system compares with its upper-case table).
+    #[test]
+    fn a_folder_name_in_another_case_is_accepted() {
+        let dir = TestDir::new("outfile-case");
+        let folder = dir.join("Données");
+        std::fs::create_dir(&folder).unwrap();
+        let other = format!(r"{}\DONNÉES\r.json", dir.path().to_str().unwrap());
+        write_new(&other, b"{}").unwrap();
+        assert_eq!(std::fs::read(folder.join("r.json")).unwrap(), b"{}");
     }
 
     /// TM-41: a log file is created or appended to, never truncated; a hard link or a junction under the name

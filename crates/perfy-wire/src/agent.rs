@@ -31,8 +31,9 @@ use perfy_model::status::{ReasonCode, SourceStatus};
 use std::fmt;
 
 /// Protocol version of the agent pipe in this build; the agent's `Hello` must carry it exactly (2: the cooler
-/// messages, M9.9, and the foreground's PID and CreateTime, M8.18; 3: `GameListed`, X3D-PLACEMENT).
-pub const PROTO_VERSION: u32 = 3;
+/// messages, M9.9, and the foreground's PID and CreateTime, M8.18; 3: `GameListed`, X3D-PLACEMENT; 4: `WslConfig` and `Displays`,
+/// item 222).
+pub const PROTO_VERSION: u32 = 4;
 
 /// Largest payload of an agent message (agent to collector).
 pub const MAX_AGENT_PAYLOAD: usize = 16 * 1024;
@@ -67,6 +68,12 @@ const TAG_GPU_STATUS: u8 = 0x27;
 const TAG_COOLER: u8 = 0x28;
 const TAG_COOLER_STATUS: u8 = 0x29;
 const TAG_GAME_LISTED: u8 = 0x2A;
+const TAG_WSL_CONFIG: u8 = 0x2B;
+const TAG_DISPLAYS: u8 = 0x2C;
+/// Most connected displays one `Displays` report lists (item 223).
+pub const MAX_DISPLAYS: usize = 16;
+/// Longest monitor instance id, bytes.
+pub const MAX_MONITOR_ID: usize = 200;
 
 const TAG_CONFIGURE: u8 = 0xA0;
 const TAG_SHUTDOWN: u8 = 0xA1;
@@ -568,6 +575,244 @@ wire_struct!(GameListed {
     listed: plain,
 });
 
+/// The state of the user's `%USERPROFILE%\.wslconfig` (item 222), read by the agent, which runs with the user's
+/// profile (the service has none): absent, or the SHA-256 of its bytes (never its content), or why it was not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WslConfig {
+    /// Tag 1: no such file.
+    Absent,
+    /// Tag 2: the SHA-256 of the file's bytes.
+    Present([u8; 32]),
+    /// Tag 3: larger than the agent reads.
+    TooLarge,
+    /// Tag 4: something is there and was not read (a folder, a link, a read error).
+    Unreadable,
+    /// Tag 5: not looked at (no profile folder, or one on a network path).
+    NotChecked,
+}
+
+impl Wire for WslConfig {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        match self {
+            WslConfig::Absent => w.u8(1),
+            WslConfig::Present(hash) => {
+                w.u8(2);
+                w.bytes(hash);
+            }
+            WslConfig::TooLarge => w.u8(3),
+            WslConfig::Unreadable => w.u8(4),
+            WslConfig::NotChecked => w.u8(5),
+        }
+        Ok(())
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(match r.u8()? {
+            1 => WslConfig::Absent,
+            2 => {
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(r.bytes(32)?);
+                WslConfig::Present(hash)
+            }
+            3 => WslConfig::TooLarge,
+            4 => WslConfig::Unreadable,
+            5 => WslConfig::NotChecked,
+            other => {
+                return Err(DecodeError::UnknownTag {
+                    what: "WSL configuration state",
+                    tag: u64::from(other),
+                });
+            }
+        })
+    }
+}
+
+impl WslConfig {
+    /// The inventory value of `wsl.config`: `absent`, `sha256:<lower-case hex>`, `too large`, `unreadable` or
+    /// `not checked` (the values the service writes when it reads the file itself, a console host).
+    pub fn inventory_value(&self) -> String {
+        match self {
+            WslConfig::Absent => "absent".to_owned(),
+            WslConfig::Present(hash) => {
+                let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+                format!("sha256:{hex}")
+            }
+            WslConfig::TooLarge => "too large".to_owned(),
+            WslConfig::Unreadable => "unreadable".to_owned(),
+            WslConfig::NotChecked => "not checked".to_owned(),
+        }
+    }
+}
+
+/// A monitor's device instance id (`DISPLAY\<model>\<instance>`, item 223): 1 to 200 upper-case ASCII bytes, three
+/// non-empty parts, the first `DISPLAY`, no control character. The service only matches it against the monitors it
+/// enumerates itself; it is never stored.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MonitorId(String);
+
+impl MonitorId {
+    pub fn new(text: &str) -> Result<MonitorId, InvalidText> {
+        if !(1..=MAX_MONITOR_ID).contains(&text.len()) {
+            return Err(InvalidText("monitor instance ids are 1 to 200 bytes"));
+        }
+        if !text.is_ascii()
+            || text != text.to_ascii_uppercase()
+            || text.chars().any(|c| c.is_ascii_control())
+        {
+            return Err(InvalidText(
+                "monitor instance ids are upper-case ASCII without control characters",
+            ));
+        }
+        let mut parts = text.split('\\');
+        let shaped = parts.next() == Some("DISPLAY")
+            && parts.next().is_some_and(|p| !p.is_empty())
+            && parts.next().is_some_and(|p| !p.is_empty())
+            && parts.next().is_none();
+        if !shaped {
+            return Err(InvalidText(
+                "a monitor instance id is DISPLAY\\<model>\\<instance>",
+            ));
+        }
+        Ok(MonitorId(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Wire for MonitorId {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        encode_text(w, &self.0, "monitor instance id", MAX_MONITOR_ID)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let text = decode_text(r, "monitor instance id", MAX_MONITOR_ID)?;
+        MonitorId::new(&text).map_err(|_| DecodeError::Invalid("monitor instance id"))
+    }
+}
+
+/// How a connected display is attached (item 223), from its display path's output technology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DisplayConnection {
+    /// Tag 1: the laptop's own panel (internal, LVDS, embedded DisplayPort or UDI).
+    BuiltIn,
+    /// Tag 2.
+    Hdmi,
+    /// Tag 3: external DisplayPort, also over USB-C.
+    DisplayPort,
+    /// Tag 4.
+    Dvi,
+    /// Tag 5: HD15.
+    Vga,
+    /// Tag 6: Miracast.
+    Wireless,
+    /// Tag 7: a USB display adapter (indirect display on a wire).
+    Usb,
+    /// Tag 8: a virtual monitor (indirect display without a device: VR, streaming, remote-desktop tools).
+    Virtual,
+    /// Tag 9.
+    Other,
+}
+
+impl DisplayConnection {
+    pub const ALL: [DisplayConnection; 9] = [
+        DisplayConnection::BuiltIn,
+        DisplayConnection::Hdmi,
+        DisplayConnection::DisplayPort,
+        DisplayConnection::Dvi,
+        DisplayConnection::Vga,
+        DisplayConnection::Wireless,
+        DisplayConnection::Usb,
+        DisplayConnection::Virtual,
+        DisplayConnection::Other,
+    ];
+
+    fn tag(self) -> u8 {
+        match self {
+            DisplayConnection::BuiltIn => 1,
+            DisplayConnection::Hdmi => 2,
+            DisplayConnection::DisplayPort => 3,
+            DisplayConnection::Dvi => 4,
+            DisplayConnection::Vga => 5,
+            DisplayConnection::Wireless => 6,
+            DisplayConnection::Usb => 7,
+            DisplayConnection::Virtual => 8,
+            DisplayConnection::Other => 9,
+        }
+    }
+
+    /// The inventory value of `display.<n>.connection`.
+    pub fn inventory_value(self) -> &'static str {
+        match self {
+            DisplayConnection::BuiltIn => "built-in",
+            DisplayConnection::Hdmi => "HDMI",
+            DisplayConnection::DisplayPort => "DisplayPort",
+            DisplayConnection::Dvi => "DVI",
+            DisplayConnection::Vga => "VGA",
+            DisplayConnection::Wireless => "wireless",
+            DisplayConnection::Usb => "USB",
+            DisplayConnection::Virtual => "virtual",
+            DisplayConnection::Other => "other",
+        }
+    }
+}
+
+/// One display the desktop is shown on now (item 223), primary first in a `Displays` report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedDisplay {
+    /// The monitor's instance id; `None` when the display path names no monitor device.
+    pub monitor: Option<MonitorId>,
+    pub connection: DisplayConnection,
+    pub primary: bool,
+}
+
+impl Wire for ConnectedDisplay {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        match &self.monitor {
+            None => w.u8(0),
+            Some(id) => {
+                w.u8(1);
+                id.encode(w)?;
+            }
+        }
+        w.u8(self.connection.tag());
+        w.u8(u8::from(self.primary));
+        Ok(())
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let monitor = match r.u8()? {
+            0 => None,
+            1 => Some(MonitorId::decode(r)?),
+            other => {
+                return Err(DecodeError::UnknownTag {
+                    what: "monitor presence",
+                    tag: u64::from(other),
+                });
+            }
+        };
+        let tag = r.u8()?;
+        let connection = DisplayConnection::ALL
+            .into_iter()
+            .find(|c| c.tag() == tag)
+            .ok_or(DecodeError::UnknownTag {
+                what: "display connection",
+                tag: u64::from(tag),
+            })?;
+        let primary = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(DecodeError::Invalid("primary is 0 or 1")),
+        };
+        Ok(ConnectedDisplay {
+            monitor,
+            connection,
+            primary,
+        })
+    }
+}
+
 /// The BitLocker protection state of one volume: the drive letter (`A`-`Z`) and the raw value of the shell
 /// property `System.Volume.BitLockerProtection`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -634,6 +879,10 @@ pub enum AgentMessage {
     CoolerStatus(SourceStatus),
     /// Whether Windows lists the foreground process's image as a game (protocol 3, X3D-PLACEMENT).
     GameListed(GameListed),
+    /// The user's `.wslconfig` state (protocol 4, item 222).
+    WslConfig(WslConfig),
+    /// The displays the desktop is shown on now, primary first (protocol 4, item 223).
+    Displays(Vec<ConnectedDisplay>),
 }
 
 /// Seconds between heartbeats of an otherwise silent agent; the collector drops a connection silent for
@@ -705,6 +954,14 @@ impl Wire for AgentMessage {
                 w.u8(TAG_GAME_LISTED);
                 listed.encode(w)
             }
+            AgentMessage::WslConfig(config) => {
+                w.u8(TAG_WSL_CONFIG);
+                config.encode(w)
+            }
+            AgentMessage::Displays(displays) => {
+                w.u8(TAG_DISPLAYS);
+                encode_list(w, displays, "displays", MAX_DISPLAYS)
+            }
         }
     }
 
@@ -750,6 +1007,8 @@ impl Wire for AgentMessage {
             }
             TAG_COOLER_STATUS => AgentMessage::CoolerStatus(SourceStatus::decode(r)?),
             TAG_GAME_LISTED => AgentMessage::GameListed(GameListed::decode(r)?),
+            TAG_WSL_CONFIG => AgentMessage::WslConfig(WslConfig::decode(r)?),
+            TAG_DISPLAYS => AgentMessage::Displays(decode_list(r, "displays", MAX_DISPLAYS)?),
             other => {
                 return Err(DecodeError::UnknownTag {
                     what: "agent message tag",
@@ -844,6 +1103,11 @@ wire_enum! {
         Maintenance = 2,
         /// Another agent of the same session connected first: the agent exits.
         Duplicate = 3,
+        /// Recording was stopped from Settings (#88, DEC-184): the agent exits, and the next start (the window's
+        /// after a restart of recording, or the next sign-in) connects again. A new value, not a new agent protocol:
+        /// agent and collector of one build only talk (ipc.md §2.3), and the agent exits on every reason but
+        /// `Stop`.
+        RecordingStopped = 4,
     }
 }
 

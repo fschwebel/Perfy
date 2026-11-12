@@ -597,7 +597,7 @@ pub fn extended_layout(
         && layout.disks.starts_with(&current.disks)
         && layout.nets.starts_with(&current.nets)
         && layout.ccds == current.ccds
-        && layout.package == current.package
+        && layout.packages == current.packages
         && layout.logical_processors() == current.logical_processors();
     let reads_more = admitted
         .iter()
@@ -690,11 +690,7 @@ impl Online {
         let ext = extended_layout(self.mapper.layout(), &self.keys, &self.late);
         for e in ext.held_out {
             if self.held_out.insert(e.clone()) {
-                // Identifier-free: a disk's key holds its serial number, an interface's its GUID.
-                let what = match crate::timeline::entity_label(&e) {
-                    label if label.is_empty() => e.kind().to_owned(),
-                    label => format!("{} {label}", e.kind()),
-                };
+                let what = held_out_text(&e);
                 self.log.warn(
                     "analytics",
                     &format!(
@@ -1463,6 +1459,16 @@ impl Worker {
                 self.counters.errors.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+}
+
+/// The name of a held-out entity in the log, identifier-free: a disk by model (its key holds its serial number), a
+/// GPU by vendor and device id, an interface by its kind alone (no part of its GUID, which is a stable per-machine
+/// token; EXPORT-PRIVACY), another entity by its kind.
+fn held_out_text(e: &EntityKey) -> String {
+    match crate::timeline::entity_label(e) {
+        label if label.is_empty() || e.kind() == "net" => e.kind().to_owned(),
+        label => format!("{} {label}", e.kind()),
     }
 }
 

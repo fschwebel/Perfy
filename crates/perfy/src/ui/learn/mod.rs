@@ -43,16 +43,76 @@ pub fn rule_of(item_id: &str) -> &str {
     item_id.split_whitespace().next().unwrap_or("")
 }
 
+/// A filled line of a lesson: its text and where this PC's values are in it (DEC-174: the page sets them apart).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Line {
+    pub text: String,
+    /// Byte ranges of `text` filled from slots, in order, on character boundaries.
+    pub values: Vec<std::ops::Range<usize>>,
+}
+
+impl Line {
+    /// The text cut into (piece, is a value) in order, empty pieces left out. Ranges that are not in order, overlap,
+    /// pass the end or cut a character give the whole text as words: the text is never lost to a bad range.
+    pub fn pieces(&self) -> Vec<(&str, bool)> {
+        let mut end = 0;
+        let valid = self.values.iter().all(|r| {
+            let ok = r.start >= end
+                && r.start <= r.end
+                && self.text.is_char_boundary(r.start)
+                && self.text.is_char_boundary(r.end)
+                && r.end <= self.text.len();
+            end = r.end;
+            ok
+        });
+        if !valid {
+            return vec![(self.text.as_str(), false)];
+        }
+        let mut out = Vec::new();
+        let mut at = 0;
+        for r in &self.values {
+            if let Some(words) = self.text.get(at..r.start).filter(|w| !w.is_empty()) {
+                out.push((words, false));
+            }
+            if let Some(value) = self.text.get(r.clone()).filter(|v| !v.is_empty()) {
+                out.push((value, true));
+            }
+            at = r.end.max(at);
+        }
+        if let Some(rest) = self.text.get(at..).filter(|w| !w.is_empty()) {
+            out.push((rest, false));
+        }
+        out
+    }
+}
+
+impl std::ops::Deref for Line {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::fmt::Display for Line {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
 /// One shown piece of a lesson, its slots filled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shown {
-    Heading(String),
-    Paragraph(String),
-    Item(String),
+    Heading(Line),
+    Paragraph(Line),
+    Item(Line),
 }
 
 impl Shown {
     pub fn text(&self) -> &str {
+        self.line()
+    }
+
+    pub fn line(&self) -> &Line {
         match self {
             Shown::Heading(t) | Shown::Paragraph(t) | Shown::Item(t) => t,
         }
@@ -192,17 +252,17 @@ fn shown(
     for b in blocks {
         match b {
             Block::Heading(t) => {
-                if let Some(s) = slots::fill(t, machine, profile) {
+                if let Some(s) = slots::fill_line(t, machine, profile) {
                     out.push(Shown::Heading(s));
                 }
             }
             Block::Paragraph(t) => {
-                if let Some(s) = slots::fill(t, machine, profile) {
+                if let Some(s) = slots::fill_line(t, machine, profile) {
                     out.push(Shown::Paragraph(s));
                 }
             }
             Block::Item(t) => {
-                if let Some(s) = slots::fill(t, machine, profile) {
+                if let Some(s) = slots::fill_line(t, machine, profile) {
                     out.push(Shown::Item(s));
                 }
             }
