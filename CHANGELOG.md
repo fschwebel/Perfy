@@ -3,6 +3,13 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under Settings, About.
 
+## 0.2.4 - 2026-11-13
+
+- Sensors: Perfy reads the thermal zones Windows reports on many laptops. While no CPU temperature is read, they
+  show under their own names on Now's Board card and in a "Thermal zones" chart under Measurements.
+- Sensors: a thermal zone is never shown as the CPU temperature, as the firmware decides what it measures. The
+  chart picker always lists the zones.
+
 ## 0.2.3 - 2026-11-12
 
 - Setup: when Windows cannot confirm that Perfy's programs closed during an upgrade, its message now says in plain
