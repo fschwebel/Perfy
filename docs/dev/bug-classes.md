@@ -10961,8 +10961,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `DEVICE_NUMBER_SIZE`, `SEEK_PENALTY_SIZE`, `PREDICT_FAILURE_SIZE`).
 - **Regression test**: `each_level_asks_for_its_exact_reply_size` (`battery.rs`, the tag included since item 225);
   `device_io_control_is_reached_only_through_the_allow_list` (`device.rs`: one `DeviceIoControl` path, which passes
-  the stated length); the tester's run of `perfy-laptop-check.ps1` (40 and 36 bytes on the same battery) is to
-  confirm the cause on the laptop (pending, item 225); the `hw` tests of `emi.rs` and `storage.rs` pass with the exact sizes on the development
+  the stated length); the tester's run of `perfy-laptop-check.ps1` on 2026-11-13 did not confirm the cause: from the
+  interactive session, with the access, the 12-byte input and the 40-byte buffer of 0.1.982, the battery answered
+  `BatteryInformation` as it did with 36 bytes. What differed from the 0.1.982 read is the account and session
+  (`NT SERVICE\Perfy`, session 0) and possibly the time (the service starts at boot). The exact sizes stay (right for
+  a driver that checks them), and BC-2940 limits a refusal to the capacities, read again every 10 min
+  (`STATIC_TICKS`); 0.2.3's Sensors & coverage page shows whether the service reads them; the `hw` tests of `emi.rs` and `storage.rs` pass with the exact sizes on the development
   PC.
 - **Instances**:
   - 2026-11-11 (221b): `Battery::information` (fixed).
