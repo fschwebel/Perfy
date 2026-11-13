@@ -3,7 +3,7 @@
 How Perfy reaches the public GitHub remote: commits on the local branch `github-snapshot`, made by
 `cargo xtask snapshot` and pushed by the user. Up to the starting point, one aggregated commit per publication; from
 it on, `cargo xtask snapshot --replay` republishes each new main commit as one public commit (section 5). The
-history before the starting point stays private; the public history is never rewritten.
+history before the starting point stays private; the public history is rewritten only when required (section 1).
 
 Status: v2, revised 2026-11-10 (process: DEC-156; replay: decisions of 2026-11-09)
 
@@ -16,9 +16,11 @@ Status: v2, revised 2026-11-10 (process: DEC-156; replay: decisions of 2026-11-0
   the main commit being published: normally the release's package commit (the commit `docs/dev/releases.tsv`
   records for the version), after the release's live audit. Nothing of the private history is linked: no merge, no
   other parent.
-- **Never force-pushed.** The push only adds the new commit on top of the previous one, so existing clones keep
-  working. One exception: the rewrite of 2026-11-13 (section 4), which removed a personal
-  detail from every published commit that held it.
+- **Force-pushed only when required.** A push normally only adds commits on top of the previous ones, so existing
+  clones keep working. When the public history must change (for example to remove a personal detail), the branch
+  is rebuilt with every other file, message, identity and date unchanged, and the owner force-pushes it with a
+  lease (`--force-with-lease=main:<expected tip>`); agents never push. Each rewrite is listed in section 4 (the
+  first: 2026-11-13).
 - **Message.** `Perfy <version> (<UTC date>)`, a blank line and one short paragraph. The version is the newest
   released entry of the published tree's `CHANGELOG.md` unless `--version` names another one.
 - **Identity.** Author and committer are copied from the previous snapshot commit, a privacy address. The address
