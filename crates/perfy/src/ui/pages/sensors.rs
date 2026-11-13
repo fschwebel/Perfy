@@ -478,7 +478,7 @@ fn own_cost(ui: &mut egui::Ui, app: &App) {
     // accessible names keep the column's name.
     let span = crate::ui::pages::now::ring_span_heading(&app.model);
     page_card(ui, OWN_COST, |ui| {
-        // LV-05 (the user's pick B, BC-2851): the figures in one row of columns while it fits the card; below that
+        // LV-05 (option B, BC-2851): the figures in one row of columns while it fits the card; below that
         // width one line per figure, the budget beside the mean, so that nothing runs past the page.
         let spacing = 14.0;
         let row = widgets::live::texts_width(ui, ["Collector"])

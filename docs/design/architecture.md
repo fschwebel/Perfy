@@ -688,7 +688,7 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
     0.2.2 upgrades, verbose log: no file replaced at restart, status 0). The package's Error table words only this
     message (lint rule `error_messages`, exact text, measured in ErrorText), in plain words: some programs could not
     be closed; OK continues and Windows may replace some of Perfy's files only at the next restart; Cancel keeps the
-    installed version (the user found a first wording that explained Administrator protection unclear).
+    installed version (a first wording that explained Administrator protection was found unclear).
 
 ### 7.2 Features
 
@@ -872,7 +872,7 @@ Custom actions (one first-party Rust DLL):
     then a reinstall can show a UAC prompt, and the SecureRepairPolicy and SecureRepairWhitelist policies opt products
     out ([KB2918614](https://support.microsoft.com/en-us/help/2918614/ms14-049-description-of-the-security-update-for-windows-installer-serv)). Microsoft does not document what the check
     compares, so it stays a second layer.
-  - Conclusion (DEC-115, the user's decision of 2026-10-06; it reverses the guard of DEC-114 item 2): a
+  - Conclusion (DEC-115, decided 2026-10-06; it reverses the guard of DEC-114 item 2): a
     double-clicked upgrade runs from any folder. Perfy embeds its only cabinet, so the cached package in
     `%WINDIR%\Installer` is complete (`cab1.cab` measured above); no Perfy custom action runs on repair (§7.4: lint
     `every_custom_action_condition_excludes_repair`, the repair rows of `scripts/dev/msi-truth-table.ps1`), so no
@@ -1188,7 +1188,7 @@ Pending (not done in this track):
 - the collector's check of the `HKLM\SOFTWARE\Perfy` DACL (`PAWNIO_DIR` done at M9.12, `RMSDK_DIR` at M4b.6);
 - reproducible PE builds (`/Brepro`): payload hashes change with every build, so the audit compares the package with
   the build it came from;
-- the .NET runtime of WiX: 8.0.31 until 2026-11-10, then .NET 10 with roll-forward (user decision, §8.1).
+- the .NET runtime of WiX: 8.0.31 until 2026-11-10, then .NET 10 with roll-forward (decided, §8.1).
 
 SG2 review list (M3b-MSI): the 11 exports and `crates/perfy-broker/src/setup/` (data, plan, tree, jobs, system,
 lib); `build.rs` (static C runtime link arguments); the privileged tables in `installer/expected/tables.txt` line by
@@ -1370,8 +1370,8 @@ marked "verified locally" were taken from published sources.
   WiX code; a core-schema MSI without WixUI, extension or DTF custom actions embeds none.
 - **EULA enforcement**: every `wix` command except `help`, `version` and `eula` fails with WIX7015 unless the EULA is
   accepted. Perfy would pass `-acceptEula wix7` per invocation (no state left). Not used: the MSBuild property
-  `AcceptEula=wix7`, and `wix eula accept wix7`, which writes `%USERPROFILE%\.wix\wix7-osmf-eula.txt`. Accepting is the
-  user's decision, recorded in [../decisions.md](../decisions.md) before the first use.
+  `AcceptEula=wix7`, and `wix eula accept wix7`, which writes `%USERPROFILE%\.wix\wix7-osmf-eula.txt`. Accepting is a
+  decision, recorded in [../decisions.md](../decisions.md) before the first use.
 - **Pinning and verification**: NuGet cannot hash-pin WiX (a local tool manifest stores only the version;
   `packages.lock.json` covers PackageReference packages only; MSBuild SDK packages never enter the lock file). Pinning
   therefore uses four checks:
@@ -1404,7 +1404,7 @@ marked "verified locally" were taken from published sources.
 - **.NET runtime**: the tool targets net8.0 with RollForward=Major. The installed .NET versions
   were checked locally. .NET 8 support ends 2026-11-10; .NET 10 is LTS until 2028-11-14, current patch 10.0.12 /
   SDK 10.0.401. Options: update .NET 10 (admin step) and run WiX with `DOTNET_ROLL_FORWARD=LatestMajor`, or use 8.0.31
-  until 2026-11-10 (user decision).
+  until 2026-11-10 (decided).
 - **Settings that need a custom action with any tool**:
   - Failure actions 5 s / 30 s / 60 s: Microsoft documents MsiServiceConfigFailureActions as "not working as expected"
     and recommends a custom action; WiX v7 still emits warning WIX1149 for this table family; WiX's
@@ -1467,11 +1467,11 @@ marked "verified locally" were taken from published sources.
    (pre-MSI design); one location only.
 6. Static CRT (`+crt-static`) for the collector and the broker in addition to the custom-action DLL, so that no
    VCRUNTIME140 import can resolve through the user-writable machine PATH entry until the M0b.4 fix; the Ryzen Master
-   shim would then move to `/MT` (user decision).
+   shim would then move to `/MT` (decided).
 7. `perfy-collector --install` / `--uninstall`: kept as a development and test path over the shared setup library, or
-   removed so that the MSI is the only installation path (user decision).
+   removed so that the MSI is the only installation path (decided).
 8. Repairs after the 7-day staging cleanup: fail closed with 1612 (research recommendation), or a permanent admin-only
-   package cache (user decision).
+   package cache (decided).
 9. Install UI: basic progress only (research recommendation), or a small hand-authored dialog to confirm READER_SID and
    features.
 

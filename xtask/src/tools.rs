@@ -7,7 +7,7 @@
 //! any reparse point, so a planted assembly next to `wix.dll` cannot be probed by the .NET host.
 //! [`Wix::command`] starts `wix.dll` through the absolute `C:\Program Files\dotnet\dotnet.exe` with a
 //! cleared environment (no `DOTNET_*` hook, no profiler, telemetry off), and always passes
-//! `-acceptEula wix7` (the user accepted the OSMF EULA v1.1 with DEC-83; nothing is written to the profile).
+//! `-acceptEula wix7` (the OSMF EULA v1.1 is accepted with DEC-83; nothing is written to the profile).
 //!
 //! `cargo xtask tools wix-fetch` repeats the one-time acquisition recorded in docs/security/tools.md:
 //! System32 `curl.exe` with a generic User-Agent, the package SHA-256, both NuGet signatures (author and

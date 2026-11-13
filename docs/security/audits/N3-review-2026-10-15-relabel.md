@@ -520,12 +520,12 @@ The relabel may now run as the collector service on this machine; N3R-F17 to F19
 
 - Status: done in the commit of this copy: DEC-153 (text and decider column), analytics.md §11.3, the run record and the
   code comments say that the two rules were accepted by the orchestrator from the reviewer's recommendation on
-  2026-10-16, and that the user decided only to relabel in the background
+  2026-10-16, and that the decision was only to relabel in the background
 - Location: `docs/decisions.md` DEC-153; `relabel_worker.rs:65-69`; run record "The orchestrator's choices of
   2026-10-16".
 - The pause rule (option C) and the rollup rule (option A) are recorded as "the orchestrator's choice of 2026-10-16",
-  while the DEC-153 row names "User, 2026-10-15" as decider. Both were review recommendations. Under the user's rule
-  that design choices are the user's pick, the row should say who accepted them, or the user should confirm.
+  while the DEC-153 row names "Owner, 2026-10-15" as decider. Both were review recommendations. Under the rule
+  that design choices need an explicit pick, the row should say who accepted them, or the pick should be confirmed.
 
 ### 7.5 Actions
 
@@ -533,4 +533,4 @@ The relabel may now run as the collector service on this machine; N3R-F17 to F19
    regression test.
 10. Fix N3R-F19 (a limit for transient errors).
 11. Optional: N3R-F20 (no turn held across the status request or a registration).
-12. Have the user confirm the two choices of N3R-F21, or record who accepted them in DEC-153.
+12. Confirm the two choices of N3R-F21, or record who accepted them in DEC-153.

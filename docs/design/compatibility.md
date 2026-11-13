@@ -125,7 +125,7 @@ or implausible values. Temperature is the only cross-vendor value worth showing;
 - Ships as untested until a tester's laptop (M7, C-D7): `perfy-probe`'s power entries (LAP-07), the console host for
   10 minutes on battery and 10 on AC, then the installed service; on a Modern Standby laptop also a `powercfg
   /sleepstudy` report before and after.
-- Not done (the user's decisions, DEC-164): laptops as a covered class (C-D9), Now and Components on a laptop, the
+- Not done (pending decisions, DEC-164): laptops as a covered class (C-D9), Now and Components on a laptop, the
   power-mode setting, sampling during Modern Standby, classifier context and Advice for laptops.
 
 ## 4. Testing without the hardware
@@ -164,7 +164,7 @@ has no battery *(inferred)*; Hyper-V and Windows Sandbox pass a battery through 
   loading them, the V-Cache driver, the BIOS and the microcode; and the inventory. Each part that is not read says
   so, and every heading is written. `--at` is refused (the report is the current state); `--out` and `--no-redact`
   work as in `perfy report`.
-- Inventory scope (D-HR1, pending the user's pick; the recommended default is implemented behind one constant,
+- Inventory scope (D-HR1, pending a decision; the recommended default is implemented behind one constant,
   `HARDWARE_ONLY`): the families `bios`, `board`, `cpu`, `disk`, `display`, `emi`, `gpu`, `memory`, `net`
   (`net.count`, `net.error` and the aliases as `<interface-alias>`), `system` and `x3d`, and `smbios.error`,
   `l3.error`, `microcode.error`; the others (`path.*`, `wsl.*`, `bitlocker.*`, the power plan, the page file, VBS and
@@ -214,8 +214,8 @@ has no battery *(inferred)*; Hyper-V and Windows Sandbox pass a battery through 
 | CP.3 | Board chips: Nuvoton NCT6798D/NCT6799D/NCT6701D/NCT6686D, ITE IT8688E/IT8689E/IT8696E and the second ITE chip, per-board tables for the most common boards per brand | M1, M2, M7 | per chip: untested until one tester report matches |
 | CP.4 | DIMMs on Intel (SmbusI801 SPD5118) and Zen 1-4 SMN tables | M1, M2, M7 | untested until a tester |
 | CP.5 | Intel GPUs: L0 now; IGCL after C-D2 | M1, M7 | untested |
-| CP.6 | NPUs and hybrid graphics (L0): compute-only (MCDM) adapters are never GPUs, except a PCI display controller with RenderSupported (NPU-EXCLUDE, sensors.md §5.1); NPU series and discrete-GPU sleep wait for the user's decisions | M1 (fixture adapter lists, every gate), M7 | untested until a tester's capture from an NPU laptop and a hybrid laptop |
-| CP.7 | Laptops (L0, §3.5): the power state and the battery class, the battery, chassis, lid and Modern Standby facts (sensors.md §18); the window, Now on a laptop, Modern Standby pacing, classifier context and Advice wait for the user's decisions (DEC-164) | M1 (every gate), M7 | untested until a tester's laptop |
+| CP.6 | NPUs and hybrid graphics (L0): compute-only (MCDM) adapters are never GPUs, except a PCI display controller with RenderSupported (NPU-EXCLUDE, sensors.md §5.1); NPU series and discrete-GPU sleep wait for decisions | M1 (fixture adapter lists, every gate), M7 | untested until a tester's capture from an NPU laptop and a hybrid laptop |
+| CP.7 | Laptops (L0, §3.5): the power state and the battery class, the battery, chassis, lid and Modern Standby facts (sensors.md §18); the window, Now on a laptop, Modern Standby pacing, classifier context and Advice wait for decisions (DEC-164) | M1 (every gate), M7 | untested until a tester's laptop |
 
 Each phase also updates the threat model, dependencies.md (if any crate is added: none expected), and sensors.md.
 
@@ -231,4 +231,4 @@ Each phase also updates the threat model, dependencies.md (if any crate is added
 | C-D6 | Intel bare metal | (a) one month of a rented Intel server for CP.2; (b) testers only | (b) first; rented servers are planned where they test something testers cannot, each with its cost approved first |
 | C-D7 | Testers | (a) a few known people with the hardware report; (b) public beta later | (a) |
 | C-D8 | Order | as section 2; or Intel CPUs first (52.6 % of CPUs) | as section 2: NVIDIA first (the GPU carries most limiter decisions in games and AI) |
-| C-D9 | Laptops as a covered platform class (LAP-D1; section 2 has no laptop priority, cpu-support.md §1 puts laptops out of scope) | (a) L0 power and battery sources now (read-only, no privilege, no wire change), as CP.7; (b) after v1 and SG6; (c) not supported | open: the user's (recommended (a)); CP.7 is built on a track branch and ships only in a release the user approves (DEC-164) |
+| C-D9 | Laptops as a covered platform class (LAP-D1; section 2 has no laptop priority, cpu-support.md §1 puts laptops out of scope) | (a) L0 power and battery sources now (read-only, no privilege, no wire change), as CP.7; (b) after v1 and SG6; (c) not supported | open (recommended (a)); CP.7 is built on a track branch and ships only in an approved release (DEC-164) |

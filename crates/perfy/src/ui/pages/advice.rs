@@ -374,7 +374,7 @@ pub fn title_of(reply: &AdviceReply, id: &str) -> String {
 }
 
 /// The rank of `item` among the scored items `shown` (its section's items on screen, in the page's order): (rank,
-/// count), its place in that order, 1 the first (LV-11, the user's pick of 2026-11-04: the rank was the score's place
+/// count), its place in that order, 1 the first (LV-11, decided 2026-11-04: the rank was the score's place
 /// among all items of the section, so with the first one under All only, or an alert above a higher score, the
 /// list read "Rank 2 of 2" first). Neighbours with equal scores share a rank; `None` without a score or when `item`
 /// is not shown.

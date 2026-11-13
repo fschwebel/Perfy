@@ -902,7 +902,7 @@ fn save_the_report(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) 
     }
 }
 
-/// HW-REPORT-BUTTON (user pick 2026-10-15): the card saves the redacted report itself. The command it showed,
+/// HW-REPORT-BUTTON (decided 2026-10-15): the card saves the redacted report itself. The command it showed,
 /// `"C:\Program Files\Perfy\perfy.exe" report --out perfy-report.md`, failed in PowerShell (a quoted path needs `&`
 /// there) and Perfy is not on PATH: the command and its "Copy the command" button are gone, "Save the report"
 /// writes the report `perfy report` writes (redacted, from the service's advice and status) as a new file named

@@ -79,7 +79,7 @@ events that name Perfy, Perfy's own events with their raw text (readable after a
 and the descriptors of `C:\`, `Program Files`, `ProgramData` and System32. Packages since DEC-186 carry the VC runtime;
 the script reads the package's launch conditions and checks the installed runtime only for older packages.
 
-Both test modes also save a hardware profile for hardware support work (the user, 2026-11-09) in `profile\`: `system.txt`
+Both test modes also save a hardware profile for hardware support work (2026-11-09) in `profile\`: `system.txt`
 (CPU family, model and stepping; system, firmware and Windows versions), `devices.csv` (the devices of the classes
 that matter for sensors, with their first hardware id and driver), `thermal.txt` (ACPI thermal zones, elevated
 only) and, with an NVIDIA driver, `gpu-fields.txt` (each nvidia-smi field, so `[Not Supported]` shows what the

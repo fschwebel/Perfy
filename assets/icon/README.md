@@ -1,7 +1,7 @@
 # Perfy application icon
 
 Sources and rasters of the Perfy application icon (M5.9): a teal P on a night-blue tile, with "erfy" drawn as an
-amber square wave. The user chose proposal 6, variant E ("square wave"), on 2026-10-04.
+amber square wave. Proposal 6, variant E ("square wave"), was chosen on 2026-10-04.
 
 Status: M5.9, 2026-10-04
 

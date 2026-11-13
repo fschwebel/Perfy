@@ -25,7 +25,7 @@ bcd52932)
 - Tool: as in the 0.1.448 audit (same `App`, `SystemClock`, `TimeZone::system()`, `PrefsStore::user_default()`, a
   `Local` that refuses the agent start, "Save the report" and "Show in folder"; window inactive, bottom of the
   z-order, no taskbar button, at (3200, 100) pt; real input dropped). `APPDATA` pointed at a scratch folder whose
-  `ui.toml` sets the dark theme, decimal point, text 100 % and the user's power setting. Nothing was clicked that saves, starts or opens anything; the service was not stopped, restarted or
+  `ui.toml` sets the dark theme, decimal point, text 100 % and the development PC's power setting. Nothing was clicked that saves, starts or opens anything; the service was not stopped, restarted or
   reconfigured; nothing ran elevated.
 - Runs (6 launches, scratch folders `audit798/shots/r1` to `r6`): r1 every page swept at 1600 x 1000 px, 1.5 px/pt
   (1067 pt); r2 a Know your PC lesson and Advice's "Why?"; r3 every page at 960 x 1000 px, 1.5 px/pt (640 pt, the
@@ -261,7 +261,7 @@ export; it was not reproduced in a test.
 7. Polish: LV-07 (Compare), LV-08 (reports), LV-09, LV-10 (Now), LV-11, LV-12 (Advice), LV-13 (Sensors & coverage).
 8. LE-04: re-measure the collector's mean and the evaluation time once the classifier 9 relabel has ended.
 
-## Questions for the user
+## Open questions
 
 1. LV-02: a key that a new Perfy version records for the first time ("Batteries: not recorded -> 0" at the 0.1.798
    upgrade). Options: A no change event when the earlier snapshot was taken by a version that did not record the key

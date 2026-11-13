@@ -1534,7 +1534,7 @@ impl Model {
     /// Whether `info` waits for a current reading in the first seconds of a connection ([`crate::ui::tone::starting`]
     /// or no data yet): none, or only an old one (BC-2924). A device or a default chart waiting so is left out until
     /// it reads or the start ends, when [`Model::not_collected`] can judge: a USB stick seen earlier showed its rows
-    /// and its charts for those seconds and then disappeared (the user, 2026-11-09). Not while disconnected.
+    /// and its charts for those seconds and then disappeared (2026-11-09). Not while disconnected.
     pub fn awaiting_first_reading(&self, info: &SeriesInfo) -> bool {
         self.is_connected()
             && (self.waiting_for_data() || crate::ui::tone::starting(self))

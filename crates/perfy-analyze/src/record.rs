@@ -52,7 +52,7 @@ use perfy_model::time::Timestamp;
 /// 9: tags only: a second's `cpu.tctl` is the Ryzen Master SDK's when it has one, else PawnIO's, and a source
 /// without a value no longer erases the other's reading (TCTL, BC-2740, FPS-F01), so `thermal_limit` and the
 /// plateau rule of `probable_power_limit` read the Tctl of the seconds where one source had none; the relabel of
-/// DEC-153 recomputes the stored seconds after the upgrade (the user's decision, 2026-11-02).
+/// DEC-153 recomputes the stored seconds after the upgrade (decided 2026-11-02).
 /// 10: the BUILD seed list of DEC-172 (94 stems and the GCC and GHC forms), the RENDER workload (rule 4, code 8: the
 /// CPU, GPU and hardware-encode routes, the tags `render_cpu`, `render_gpu`, `render_hwenc`, the grace; rendering
 /// programs never GAME by presenting), RENDER runs of `perfy run --workload render`, and LV-03 with its review fixes:

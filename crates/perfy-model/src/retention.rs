@@ -1,7 +1,7 @@
 //! History size choices (#87, DEC-183, DEC-193): the seven choices the user picks in Settings, the days each keeps
 //! per tier, and the size the whole history reaches with a choice.
 //!
-//! The tiers are those of the options document (docs/design/review-notes/user-requests-options-2026-11-08.md §2):
+//! The tiers are those of the options document (docs/design/review-notes/design-options-82-87-88-2026-11-08.md §2):
 //! raw samples and process rows, minute rollups, and the rest (hour rollups, events, sessions and the other
 //! history; inventory snapshots and inventory changes are kept whatever the choice, RS-2). A tier is kept a number
 //! of days or forever (`None`). Choice codes are stored in the settings file and sent on the wire, so they are

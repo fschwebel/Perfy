@@ -1,6 +1,6 @@
 # Run M10-soak: 72 h soak of the installed service
 
-Run record of the M10 soak (testing.md §14, V6): the installed release runs for 72 hours of the user's normal use
+Run record of the M10 soak (testing.md §14, V6): the installed release runs for 72 hours of normal use
 while a non-elevated monitor samples the Perfy processes once a minute; after a 24 h warm-up the memory, handle,
 thread, CPU, storage, query-latency and event-log criteria are checked, with one sleep and one reboot made by the
 user through Start.
@@ -138,7 +138,7 @@ PIDs: the summary counts the processes after the reboot as `start` events, which
 - Normal end: the monitor stops by itself after 72 h (`soak monitor: <n> sample(s)`).
 - Early stop: Ctrl+C in its window; the CSV keeps every sample written. Reasons to stop early: a FAILED criterion
   that cannot recover (a restart loop, private bytes over 100 MB and still growing), a service or store change
-  that must ship, or the user's request. Record the reason in section 8.
+  that must ship, or an explicit request. Record the reason in section 8.
 - `perfy mark stop "M10 soak"`.
 - The last checkpoint (section 5) and the per-day data-loss exports.
 - End notice: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\dev\notify.ps1 -Title 'Perfy soak' -Message 'ended'`.

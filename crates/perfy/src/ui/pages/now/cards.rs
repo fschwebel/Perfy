@@ -1071,7 +1071,7 @@ pub fn gone(model: &Model, series: &[&SeriesInfo]) -> Option<Gone> {
 /// data yet), for a current reading: none of its series has a current sample (none, or only old ones). It is drawn
 /// neither as rows nor on the line of gone devices until it reads (then its rows) or the start ends (then
 /// [`gone`]): a USB stick seen earlier showed its rows for those seconds and then folded into "Not connected"; it
-/// now goes straight to the line (the user, 2026-11-09). Not while disconnected (DEC-119 keeps the last rows).
+/// now goes straight to the line (2026-11-09). Not while disconnected (DEC-119 keeps the last rows).
 pub fn pending(model: &Model, series: &[&SeriesInfo]) -> bool {
     !series.is_empty() && series.iter().all(|s| model.awaiting_first_reading(s))
 }

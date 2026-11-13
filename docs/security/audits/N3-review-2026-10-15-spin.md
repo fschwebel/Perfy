@@ -58,7 +58,7 @@ Method: diff read in full, with the surrounding code (`capped_test`, `FrameView:
 
 ### N3S-F02 Excursion seconds and run starts keep CPU_1T and can reach the GAME.cpu1t share (Medium)
 
-- Status: fixed (7fee554c; option 1, user choice 2026-10-15)
+- Status: fixed (7fee554c; option 1, decided 2026-10-15)
 - Location: `crates/perfy-analyze/src/label.rs:593-616`; `crates/perfy-analyze/src/advice/workload_rules.rs:76`
   (`CPU_1T_SHARE = 0.20`); analytics.md §7.2 ("the excursion seconds ... keep their own label")
 - Finding: only a second whose own F is pinned gets `CAPPED_SPIN`. An excursion second (F within the 6 % spread but
@@ -73,8 +73,8 @@ Method: diff read in full, with the surrounding code (`capped_test`, `FrameView:
 - Suggested fix (options; recommendation first): (1) while the run holds (the target, ≥ 8 pinned and the spread
   check pass), give the excursion seconds within the spread the capped frame verdict too, so that CPU and dGPU are
   excluded, but not the `CAPPED_SPIN` reason; (2) keep the labels and make GAME.cpu1t discount CPU_1T seconds that
-  fall inside spin runs; (3) accept, and record the residual share in analytics.md §7.2. Either change needs the
-  user's decision, since the specification says the excursions keep their own label.
+  fall inside spin runs; (3) accept, and record the residual share in analytics.md §7.2. Either change needs a
+  decision, since the specification says the excursions keep their own label.
 
 ### N3S-F03 The spin rule is not gated on the other CAPPED rules (Low)
 
@@ -167,7 +167,7 @@ Method: diff read in full, with the surrounding code (`capped_test`, `FrameView:
 ## 4. Actions
 
 1. Fix F01 (headroom `None` without GPU busy in spin seconds) with its regression test.
-2. Ask the user to choose an option for F02 (recommendation: option 1).
+2. Choose an option for F02 (recommendation: option 1).
 3. Gate the spin rule on `!vsync && !app` (F03).
 4. Extend the fault battery to `dropped`, the refresh and pinned runs (F04).
 5. Revise the GAME.display, glossary, Explain and changelog texts (F05, F06).

@@ -1528,7 +1528,7 @@ mod tests {
         assert!(plausible_range("mem.used").is_some_and(|r| !r.contains(2f64.powi(64))));
     }
 
-    /// The ranges are generous (user instruction for DEC-125): readings unusual but possible on consumer
+    /// The ranges are generous (DEC-125): readings unusual but possible on consumer
     /// hardware stay plausible.
     #[test]
     fn unusual_but_possible_readings_stay_plausible() {

@@ -223,7 +223,7 @@ deprecation notice as reported by Road to VR, PCWorld and a Microsoft Q&A answer
 - The Oculus SDK licence restricts use to Oculus Approved Products and redistribution to the SDK in its entirety
   [M2]. Perfy would commit no SDK file, but own declarations of LibOVR structures are derived from SDK documentation;
   whether that is allowed for a project published under an open licence later (DEC-04) is unknown and would need
-  the user's legal judgement.
+  a legal judgement.
 - OpenVR (BSD-3-Clause) has no such restriction.
 
 ### 4.3 Failure isolation
@@ -300,7 +300,7 @@ documents for 5-8 commits and no new gate.
 
 Actions 2 to 6 assume option C; action 7 replaces them if option A is chosen.
 
-1. The user decides question 1 (build, drop, or drop and fix).
+1. Question 1 is decided (build, drop, or drop and fix).
 2. Record the decision (VRS-F04): the M8 row of [../PROGRESS.md](../PROGRESS.md) ("VR spike: dropped, see
    N3-vr-spike.md"), analytics.md §7.3 (replace the conditional paragraph with the decision and this report's
    link), sensors.md §8 (the B6 line). The plan's backlog item "VR deep metrics" stays in the backlog.
@@ -337,6 +337,6 @@ Actions 2 to 6 assume option C; action 7 replaces them if option A is chosen.
    Explain) only; B also a VR row in the Sensors & coverage Hardware support card (DEC-151), shown only when the
    store has VR seconds; C nowhere. Recommendation: A, because the text appears exactly where a VR label is read,
    and the Hardware support card lists hardware components, which a headset is not in Perfy's inventory.
-4. Is the headset available for one recorded Link session (action 3)? Options: A yes, at the next VR session of the
-   user's choice (about 30 min); B later, F13 stays synthetic meanwhile; C no, F13 stays synthetic. Recommendation:
+4. Is the headset available for one recorded Link session (action 3)? Options: A yes, at the next VR session
+   (about 30 min); B later, F13 stays synthetic meanwhile; C no, F13 stays synthetic. Recommendation:
    A, because the VR rules have never seen real data (VRS-F03) and the session costs no code.

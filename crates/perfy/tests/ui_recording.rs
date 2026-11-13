@@ -396,7 +396,7 @@ fn the_stop_is_confirmed_and_every_page_shows_the_banner_until_recording_is_on()
     }
 }
 
-/// S10 detail 3 (the user, 2026-11-09): one warning under the list, for the choice in force only: what it takes
+/// S10 detail 3 (2026-11-09): one warning under the list, for the choice in force only: what it takes
 /// away from Advice and Compare; the other shorter choices show none until picked.
 #[test]
 fn only_the_choice_in_force_states_what_it_takes_away_in_both_themes() {
@@ -415,7 +415,7 @@ fn only_the_choice_in_force_states_what_it_takes_away_in_both_themes() {
     }
 }
 
-/// S10 detail 6 (the user, 2026-11-09, DEC-189): after "Turn recording on" the window starts the agent on the
+/// S10 detail 6 (2026-11-09, DEC-189): after "Turn recording on" the window starts the agent on the
 /// installed service even when the agent does not start at sign-in.
 #[test]
 fn the_agent_starts_after_recording_is_on_even_when_it_does_not_start_at_sign_in() {

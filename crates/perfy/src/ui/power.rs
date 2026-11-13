@@ -554,7 +554,7 @@ pub fn energy_and_cost(p: &FormatProfile, e: &Energy, setting: &PowerSetting) ->
 
 /// The column widths a range may be split into within the asked columns, s. Columns are aligned on the Unix epoch,
 /// so a width starts on local midnight where it divides the zone's offset: up to 900 s in every zone whose offset is
-/// a whole number of quarter hours, 1 800 s for half hours, 3 600 s for whole hours (the user's CET and CEST). The
+/// a whole number of quarter hours, 1 800 s for half hours, 3 600 s for whole hours (CET and CEST, for example). The
 /// narrowest is 10 s: every input is sampled at least every 5 s, so a column always holds a sample of each (a
 /// column narrower than an input's period would miss it and count as time without an estimate).
 const WIDTHS_S: [i64; 10] = [10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
@@ -1029,7 +1029,7 @@ pub fn derive(
     out
 }
 
-/// The desktop power supply the estimate assumes while none is chosen in Settings (item 220, the user's choice):
+/// The desktop power supply the estimate assumes while none is chosen in Settings (item 220):
 /// the most common size and tier of desktop power supplies.
 pub const ASSUMED_DESKTOP_W: f64 = 750.0;
 

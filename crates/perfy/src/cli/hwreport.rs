@@ -10,7 +10,7 @@
 //! (`perfy_model::sanitize::markdown`), so no link, image, HTML or emphasis comes from data; the fixed text holds no
 //! Markdown special character. A part that could not be read says so in one sentence, and every heading is written.
 //!
-//! D-HR1, pending the user's pick: the inventory lists the hardware families of [`HARDWARE_FAMILIES`] and counts the
+//! D-HR1, pending a decision: the inventory lists the hardware families of [`HARDWARE_FAMILIES`] and counts the
 //! others ([`HARDWARE_ONLY`]); listing every fact, redacted, is the change of that one constant.
 
 use super::redact::{self, Redactor};
@@ -41,7 +41,7 @@ pub const FORMAT: u32 = 1;
 /// The header line that names the report's kind and format.
 pub const FORMAT_LINE: &str = "- Report: hardware, format 1";
 
-/// D-HR1 (hwreport plan §1.1), pending the user's pick: `true` lists the inventory's hardware families only (the
+/// D-HR1 (hwreport plan §1.1), pending a decision: `true` lists the inventory's hardware families only (the
 /// recommended option (b): hardware support needs no Windows configuration, PATH folder names are free text outside
 /// every redaction class, and adding a family later is easier than removing data from a published issue); `false`
 /// lists every fact, redacted (option (a)).

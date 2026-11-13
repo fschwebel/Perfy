@@ -11,7 +11,7 @@ builds `crates/perfy-analyze/data/oem.tsv` (DEC-113). They never run in Perfy it
 
 Status: 2026-10-06, Dell (610) and HP (322) rows built; 2026-11-12, Lenovo (1323) rows built from the scope widened
 to 2017 (item 224; 1000 rows with the 2020 scope); the Dell and Lenovo catalogs are fetched with
-the robots.txt override the user approved (DEC-113, see below). Gigabyte boards: assisted browser session written
+the robots.txt override approved in DEC-113 (see below). Gigabyte boards: assisted browser session written
 and tested on local fixtures, not yet run against the site (see "Gigabyte (assisted session)").
 
 ### Use
@@ -34,11 +34,11 @@ parses XML with DTDs prohibited and no resolver.
 
 `downloads.dell.com` and `download.lenovo.com` publish `Disallow: /` for every user agent, which covers both
 catalogs. `fetch-dell.ps1` and `fetch-lenovo.ps1 -Refresh` therefore stop unless the override switch is given; the
-override is the user's decision, not an agent's. The user approved it on 2026-10-06 (DEC-113) for exactly these
+override is the user's decision, not an agent's. It was approved on 2026-10-06 (DEC-113) for exactly these
 two files, the signed catalogs the vendors' own update tools download: one request each, at most once per release
 refresh, with a generic User-Agent, the signature checked and the hash recorded; nothing else on those hosts is
-fetched. The first Lenovo download happened on 2026-10-06 before robots.txt had been read; the user confirmed it
-afterwards. The user approved a second Lenovo download on 2026-11-12 (item 224, one run of
+fetched. The first Lenovo download happened on 2026-10-06 before robots.txt had been read; it was confirmed
+afterwards. A second Lenovo download was approved on 2026-11-12 (item 224, one run of
 `fetch-lenovo.ps1 -Refresh -OverrideRobotsTxt`: robots.txt, then the catalog; signature valid, signer
 `CN=Lenovo, O=Lenovo`, SHA-256 `38AB0F58DE5950D85B29B5F50CA1DBC451B3AB819D6D1CCD26586ACE185C2FB2`). On
 2026-11-12 an agent also read three other files on `download.lenovo.com` without prior approval (`20M8_Win10.xml`,
@@ -47,7 +47,7 @@ publish no robots.txt.
 
 ### Scope and keys
 
-Dell and HP systems released from 2020 on; Lenovo models released from 2017 on (user decision 2026-11-12, item
+Dell and HP systems released from 2020 on; Lenovo models released from 2017 on (decided 2026-11-12, item
 224, so that 2017-2019 ThinkPads such as the L380 Yoga get a BIOS fact). The catalogs carry no launch date, so each
 script uses a documented heuristic, described in its header: Dell keeps a system ID whose earliest listed BIOS is
 from 2020 on; HP keeps a platform whose oldest listed Windows build is 17763 or later (or whose ID is 0x8700 or
@@ -79,13 +79,13 @@ no network access, in Windows PowerShell 5.1 and PowerShell 7 as part of `cargo 
 `www.gigabyte.com` answers HTTP 403 to scripted clients, so the Gigabyte board facts (DEC-113: board models released from
 2020 on, for AM4 with A520, B550, X570 and X570S, AM5, LGA1200, LGA1700, LGA1851) are read in an assisted browser session that the user watches.
 
-Sanction, as stated by the user on 2026-10-06: the user states that this access is sanctioned,
-and chose the assisted browser session with the limits below. The limits are part of that decision; a change to
-any of them is the user's decision, not an agent's.
+Authorization, recorded 2026-10-06 (DEC-113): the project owner has stated that this access is authorized, and
+the assisted browser session runs within the limits below. The limits are part of that decision; a change to any
+of them is the owner's decision, not an agent's.
 
 ### Limits (enforced by `gigabyte-assisted/crawl.mjs`)
 
-- Plain, headed automation with `playwright-core` 1.63.0 of the user's installed Google Chrome (`channel:
+- Plain, headed automation with `playwright-core` 1.63.0 of the installed Google Chrome (`channel:
   'chrome'`, `headless: false`, no option to change either), with a persistent profile in the gitignored
   `target\facts\gigabyte\profile\`. No stealth plugin; no fingerprint, User-Agent, navigator or WebGL change; no
   hiding of the automation flags; no proxy; no CAPTCHA-solving service. The user passes any challenge in the window.
@@ -211,7 +211,7 @@ Blocked vendors, no fetcher:
 - Biostar: `www.biostar.com.tw` (except its robots.txt) and `www.biostar-usa.com` answer every request with a Cloudflare
   managed challenge (HTTP 403, `Cf-Mitigated: challenge`) that needs JavaScript and cookies. Not circumvented; no
   data.
-- ASRock: every host answers with an Imperva bot-protection challenge. Pending the user's sample pages to decide on
+- ASRock: every host answers with an Imperva bot-protection challenge. Pending sample pages to decide on
   another route.
 - Gigabyte: `www.gigabyte.com` answers HTTP 403 to automated clients; read by the assisted session above.
 

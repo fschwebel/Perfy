@@ -891,7 +891,7 @@ mod tests {
         );
     }
 
-    /// The tops of the user's examples, in the unit the tile writes.
+    /// The tops of the worked examples, in the unit the tile writes.
     #[test]
     fn rates_power_and_frame_rate_are_zero_based_with_a_stepped_top() {
         // 19 kbit/s -> 20 kbit/s, 4.3 Mbit/s -> 5 Mbit/s (a network rate is stored in byte/s, written in bit/s).

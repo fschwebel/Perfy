@@ -16,7 +16,7 @@ Status: v1, revised 2026-11-07
   processes (the console host). The only injected inputs are replay traces, the clock, the `FormatProfile` and global
   object names. `ScenarioBuilder` data is allowed only under the policy in section 5.
 - Verify by running: a claim about behaviour, cost or compatibility is stated as fact only after a test or a recorded
-  measurement shows it. Results that come from the user's machine are recorded in [PROGRESS.md](PROGRESS.md) or in
+  measurement shows it. Results that come from the development PC are recorded in [PROGRESS.md](PROGRESS.md) or in
   the run records under `runs/`.
 - Tests run in parallel (one thread per logical CPU in the default profile). Global names are random per test, so
   concurrent runs from another session cannot collide.
@@ -28,7 +28,7 @@ Status: v1, revised 2026-11-07
 `cargo xtask check` runs these 15 steps, reports every failure at the end, and every step it runs must pass before a
 commit ([conventions.md](conventions.md), AGENTS.md §2). Source: `xtask/src/check.rs`, `xtask/src/gatescope.rs`.
 
-Items 230-234 (the user's choice of 2026-11-12, after a measure of the gate: 200-280 s of its 210-340 s were the
+Items 230-234 (decided 2026-11-12, after a measure of the gate: 200-280 s of its 210-340 s were the
 tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
 
 - **Quick steps first** (230): env pins, fmt, leakcheck, licence and changelog run first; when one fails, the gate

@@ -1,4 +1,4 @@
-# Runs ON THE RENTED INSTANCE ONLY (Windows Server 2025, g4dn.xlarge, Tesla T4), never on the user's PC
+# Runs ON THE RENTED INSTANCE ONLY (Windows Server 2025, g4dn.xlarge, Tesla T4), never on the development PC
 # (runbook docs\dev\runs\nvidia-t4.md). Started by the user from the copied bundle folder in an elevated
 # PowerShell, as the instance's Administrator:
 #   -Phase Driver   checks the bundle against MANIFEST.txt, downloads the NVIDIA driver from AWS's bucket (the
@@ -151,7 +151,7 @@ function Invoke-Preflight([string]$Extracted) {
 }
 
 function Save-HardwareProfile {
-    # For hardware support work (the user, 2026-11-09): what this machine has, as Windows and the NVIDIA tools see it,
+    # For hardware support work (2026-11-09): what this machine has, as Windows and the NVIDIA tools see it,
     # so that a part Perfy does not support fully here can be added later. Written to results\profile: system.txt
     # (CPU family, model and stepping, system, firmware and Windows versions), devices.csv (the devices of the classes
     # that matter for sensors, with their first hardware id and driver), thermal.txt (ACPI thermal zones) and, with

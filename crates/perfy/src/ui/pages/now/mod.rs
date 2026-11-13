@@ -72,8 +72,8 @@ pub const BOARD_AND_COOLER: &str = "Board, fans and cooler";
 pub const TWO_COLUMNS: f32 = 1260.0;
 
 /// How many columns the cards stand in at a page `width` of points: the width's alone (NOW-COLUMNS), never what a
-/// card measured, so one width always gives the same columns and a wider page never fewer. Two at most (DEC-179,
-/// the user's pick): a wider page gives wider cards.
+/// card measured, so one width always gives the same columns and a wider page never fewer. Two at most (DEC-179):
+/// a wider page gives wider cards.
 pub fn per_row(width: f32) -> usize {
     if width >= TWO_COLUMNS { 2 } else { 1 }
 }

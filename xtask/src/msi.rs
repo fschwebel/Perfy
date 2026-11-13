@@ -363,7 +363,7 @@ pub const TEST_VARIANT_REFUSAL: &str = "test-only package variant";
 #[cfg(test)]
 const BUILD_EPOCH: u64 = 1_790_812_800;
 
-/// The release and development version (items 226 and 227, the user's choices of 2026-11-12):
+/// The release and development version (items 226 and 227, decided 2026-11-12):
 /// `0.<months since 2026-09>.<n>`, UTC month: November 2026 is 0.2, December 0.3, and so on; `<n>` restarts at 1 each
 /// month and is one more than the highest release of that month in `releases` (`docs/dev/releases.tsv`), so a
 /// development build carries the number of the next release and the version shows no build time (the published

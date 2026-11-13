@@ -627,7 +627,7 @@ mod tests {
         assert!(!related.disabling.is_empty(), "{related:?}");
     }
 
-    /// DEC-176, the user's pick: a new driver disables whoever made it (an RGB lighting utility's
+    /// DEC-176: a new driver disables whoever made it (an RGB lighting utility's
     /// `<vendor>LLAccess<hex>` still would); a new Win32 service outside the vendor folders is foreign; one inside
     /// them disables.
     #[test]

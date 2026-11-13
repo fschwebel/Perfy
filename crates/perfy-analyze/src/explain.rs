@@ -219,7 +219,7 @@ pub fn resource_text(r: ResourceId) -> String {
 }
 
 /// The display name of a label state ("Capped"), as the window names it (`perfy` `ui::glossary::state`): "Not
-/// limited" for UNCONSTRAINED (LE-22, the user's decision U27 A).
+/// limited" for UNCONSTRAINED (LE-22, decision U27 A).
 pub fn state_text(s: State) -> &'static str {
     match s {
         State::Idle => "Idle",

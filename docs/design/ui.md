@@ -258,14 +258,14 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   and coolant. A tile's usage bar (4 points; Memory, GPU VRAM) spans the tile's inner width (the frame's width minus
   its padding), at every tile width including the wrapped layout, and keeps that width and height while values change
   (TILE-SPARK-WIDTH). Tests: `ui_tiles`.
-  The chart (TILE-AREA, UIR-25; user decisions 2026-10-15, its place and line DEC-177 (2)): one filled area
+  The chart (TILE-AREA, UIR-25; decided 2026-10-15, its place and line DEC-177 (2)): one filled area
   through every sample of the last 5 minutes at its own time (x is the sample's place in the window, y its place in
   the range; no column, mean or maximum is computed, so a drawn value never changes and only moves to the left as
   time passes), with a line of 1.5 points along its top in the fill's colour at full strength (the tile's weak grey,
   or the warning and error colours), in a band of 36 points at the bottom of the tile across the frame's width
   inside its stroke (`tile::CHART_BAND`), under the title, value, secondary lines and bar, never behind them (test
   `no_text_of_a_tile_reaches_its_chart`). It covers exactly the last 5
-  minutes (`tile::CHART_SPAN_US`, TILE-SPAN; user decision 2026-10-15), 300 one-second samples across the tile's width,
+  minutes (`tile::CHART_SPAN_US`, TILE-SPAN; decided 2026-10-15), 300 one-second samples across the tile's width,
   the newest at the right edge, and nothing older is drawn or counted in the scale; the live ring stays 15 minutes for
   the cards' minimum and maximum, Measurements' live tail and the tile's statistics. A gap breaks the area: more
   than 2.5 times the usual spacing between samples (the median), a reset, or values that are not usable. It has no
@@ -311,9 +311,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   other series, or is not listed by the status). Its rows are not drawn, on the cards, the board's inputs and fans
   and the CPU card's other values.
 - A drive, network adapter or GPU without any current reading while its source keeps reading the other devices of
-  its card (`cards::gone`; user input 2026-10-15 on LC-01) is not drawn as a block: the card's gone devices share
+  its card (`cards::gone`; decided 2026-10-15 on LC-01) is not drawn as a block: the card's gone devices share
   one weak line after its other devices, "Not connected: USB DISK 2.0, SanDisk Ultra USB 3.0, Generic Flash Disk" (row
-  139, the user's pick of 2026-11-04; each device was its own line, "no activity data" or "not connected (no
+  139, decided 2026-11-04; each device was its own line, "no activity data" or "not connected (no
   reading for 6 min 14 s)"), each name once and two drives of one model as "<model> ×2". The hover text gives
   each device's detail ("no reading since the window connected", "no reading for 6 min 14 s"), what they may be and
   that their values come back by themselves; with its next reading a device's block is drawn again. A device whose latest sample has no value or failed, or whose source stopped as a whole, keeps its
@@ -578,7 +578,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   the second shade), GPU and VRAM orange (VRAM the second shade), memory and commit bluish green (commit the
   second shade), disk reddish purple, network vermillion. The second shade moves toward white on the dark theme
   and toward black on the light one. Not limited, idle and capped stay neutral (light, faint, hatched). The
-  workload lane (LC-17, user report 2026-10-15: one grey for every workload was unclear) gives each workload its own
+  workload lane (LC-17, reported 2026-10-15: one grey for every workload was unclear) gives each workload its own
   muted colour of another family than the resource hues (`palette::workload`, the one table of workload colours:
   VR violet, Gaming teal, Compiling olive, Local AI sand, Virtual machine slate, Media mauve, General use sage,
   Rendering plum, DEC-172),
@@ -621,7 +621,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   when it opens as a `Timeline` per minute over its span (throttling shows as an episode's tags in words: "CPU at
   its temperature limit", "NVMe drive throttling"). Then the events of the range, newest first (changes, annotations,
   runs and marks, sleep and wake, clock steps, a full disk, data set aside), the changes of one second grouped per
-  device as on Advice and Compare (LE-20, the user's decisions U34 A and U24 a: one display unplug is "Display ...
+  device as on Advice and Compare (LE-20, decisions U34 A and U24 a: one display unplug is "Display ...
   removed: ..." and the count's row, not one line per inventory key), and lines counting the shorter sessions
   and less important events the reply left out. Over protocol 3 the page shows the "older service" sentence.
   Tests: `tests/ui_sessions.rs` (both themes), the hostile battery (`hostile::sessions`, `ui_faults`).
@@ -669,7 +669,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   group, which moved here from Sensors & coverage (`pages/components.rs`; the rows are `sensors::inventory_rows`), then
   the component's live values: name, latest value and the 15-minute minimum and maximum, in fixed-width cells under
   right-aligned headings (a dash for a state code or a process id, which have no range, as on Now and in
-  Measurements' legend, LV-09). LV-05 (the user's pick B): a table keeps its Min and Max columns while its names (up to
+  Measurements' legend, LV-09). LV-05 (option B): a table keeps its Min and Max columns while its names (up to
   280 points of them) fit beside them; below that width it shows the name and the value only, the range in the
   name's hover text, and a name that still does not fit ends with an ellipsis. CPU shows the package and CCD series (cores and logical processors stay with the CPU card and
   the heat strip), GPU all but the two largest memory holders (the AI card's). Storage adds one health line per drive:
@@ -732,7 +732,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   since a driver install or update renames the adapter at its PCI id ("GPU 1: name Microsoft Basic Display Adapter ->
   AMD Radeon RX 9070; kind integrated -> discrete; ..."). Indexes whose identity has no event keep their rows by
   index, memory slots are positional, and network adapters stay per index (their identity is an interface GUID). The
-  Sessions and Timeline lists keep one line per key (H6, the user's question).
+  Sessions and Timeline lists keep one line per key (H6).
 - Telemetry items (workload and cross-workload cards) show "Based on <workload hours, sessions, days, first and last
   day>" under the summary and a "Show in Measurements" button that opens Measurements on the reply's telemetry window (30
   days; the exact range of one item is not on the wire). The trend of an item's share and the peak VRAM (by main
@@ -760,7 +760,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   reports, frame-timing losses, free pages), the window's dropped live frames and the configuration flag. Over
   protocol 2 the counters give way to the "older service" sentence. Database growth per day and the gaps of the last
   7 days by cause are not shown yet.
-- Perfy's own cost (SELF-COST-CARD, `sensors::own_cost`): a card with the collector's CPU time now, its mean and p95 over the window's 15-minute ring of the stored `self.cpu.time` series (a per-tick delta in seconds, shown in ms of CPU per second of wall time), the share of one core (ms/s over 1000, 13.6 ms/s is 1.4 %) and of the whole CPU (over the logical processors the window knows, 0.04 % on 32), and the private bytes (`self.mem.private`, MiB). The DEC-81 budget ("budget 15 ms/s") stands beside the row, in the warning tone only when the mean is above it. LV-05 (the user's pick B): when that row is wider than the card (the narrowest windows), the figures go one per line under "Collector", the budget beside the mean. While the relabel after a classifier upgrade runs (DEC-153, mean of `self.relabel.busy` over the ring at least 0.05 ms/s), a line under the row says how much of it is the relabel and that it stops once the stored seconds follow the current rules (N3R-F09). From a service that publishes the relabel's whole-store progress (RELABEL-PROGRESS, DEC-170: the recent values of `self.relabel.done`, `self.relabel.pending`, `self.relabel.pause` and `self.relabel.time_left`, analytics.md §11.3), the line says instead how far it is, what is left and why it pauses, while anything is pending, paused or not: "Relabel after a classifier upgrade: 62 % of the stored data done, about 40 min left at the recent pace, not counting pauses; up to 49.3 ms/s (mean, 15 min)." The share is whole percent of done over done and pending, at most 99 % while anything is left ("relabelling the stored data" when it is not known). The time left is running time (pauses are not counted, N125-SR-05), rounded: "less than a minute", to the minute below an hour, to 5 min below a day, then to the hour; "time left not known yet" without an estimate (before 5 min of running time, or without progress). A pause is said in words after it: "paused while a game runs", "paused while a VR app runs", "paused while memory, commit or the store's disk is saturated", "paused while the PC runs on battery", "paused: the store's disk is full"; blocks waiting for a seal are not a pause: "the rest waits for newer data to be sealed (within 4 h)", without a time left. The busy time is appended when its mean is at least 0.05 ms/s. The line disappears once nothing is pending (even while the ring still holds busy time); a pending count that is not a reading (no recent value, NaN, an infinity, a negative, beyond 10^10 s) falls back to the busy-time line; an absurd share, pause code or time left counts as not known. Figures are live cells (fixed width); no value, NaN, a negative or a rate beyond 10^6 ms/s is a dash and stays out of the statistics. The window has no history longer than its ring, so the columns say "15 min", not "last hour". The broker and the agent have no row yet: the service stores process rows only for the busiest processes of each second (no history of a given image, and nothing the window can request), so a row would be a gap most of the time; a note under the card says so. Follow-up: a stored per-image process series for `perfy-broker.exe` and `perfy-agent.exe` (a collector and wire change), then their rows and the total. It replaces the "CPU time per tick" and "Private bytes" rows of the Collector process card, which keeps handles and threads.
+- Perfy's own cost (SELF-COST-CARD, `sensors::own_cost`): a card with the collector's CPU time now, its mean and p95 over the window's 15-minute ring of the stored `self.cpu.time` series (a per-tick delta in seconds, shown in ms of CPU per second of wall time), the share of one core (ms/s over 1000, 13.6 ms/s is 1.4 %) and of the whole CPU (over the logical processors the window knows, 0.04 % on 32), and the private bytes (`self.mem.private`, MiB). The DEC-81 budget ("budget 15 ms/s") stands beside the row, in the warning tone only when the mean is above it. LV-05 (option B): when that row is wider than the card (the narrowest windows), the figures go one per line under "Collector", the budget beside the mean. While the relabel after a classifier upgrade runs (DEC-153, mean of `self.relabel.busy` over the ring at least 0.05 ms/s), a line under the row says how much of it is the relabel and that it stops once the stored seconds follow the current rules (N3R-F09). From a service that publishes the relabel's whole-store progress (RELABEL-PROGRESS, DEC-170: the recent values of `self.relabel.done`, `self.relabel.pending`, `self.relabel.pause` and `self.relabel.time_left`, analytics.md §11.3), the line says instead how far it is, what is left and why it pauses, while anything is pending, paused or not: "Relabel after a classifier upgrade: 62 % of the stored data done, about 40 min left at the recent pace, not counting pauses; up to 49.3 ms/s (mean, 15 min)." The share is whole percent of done over done and pending, at most 99 % while anything is left ("relabelling the stored data" when it is not known). The time left is running time (pauses are not counted, N125-SR-05), rounded: "less than a minute", to the minute below an hour, to 5 min below a day, then to the hour; "time left not known yet" without an estimate (before 5 min of running time, or without progress). A pause is said in words after it: "paused while a game runs", "paused while a VR app runs", "paused while memory, commit or the store's disk is saturated", "paused while the PC runs on battery", "paused: the store's disk is full"; blocks waiting for a seal are not a pause: "the rest waits for newer data to be sealed (within 4 h)", without a time left. The busy time is appended when its mean is at least 0.05 ms/s. The line disappears once nothing is pending (even while the ring still holds busy time); a pending count that is not a reading (no recent value, NaN, an infinity, a negative, beyond 10^10 s) falls back to the busy-time line; an absurd share, pause code or time left counts as not known. Figures are live cells (fixed width); no value, NaN, a negative or a rate beyond 10^6 ms/s is a dash and stays out of the statistics. The window has no history longer than its ring, so the columns say "15 min", not "last hour". The broker and the agent have no row yet: the service stores process rows only for the busiest processes of each second (no history of a given image, and nothing the window can request), so a row would be a gap most of the time; a note under the card says so. Follow-up: a stored per-image process series for `perfy-broker.exe` and `perfy-agent.exe` (a collector and wire change), then their rows and the total. It replaces the "CPU time per tick" and "Private bytes" rows of the Collector process card, which keeps handles and threads.
 - A source listed as Ok without any series in the catalogue delivers nothing: warning dot and the reason line
   "Listed as Ok, but it delivers nothing: the catalogue has no series of this source." (BC-481, LA-01).
 - The sources summary (`sensors::sources_summary`, DEC-167) counts a source whose device this computer does not
@@ -878,7 +878,7 @@ Rules per component:
   no network), paste the lines "Copy these lines" copies and attach the report "Save the report" writes; both are
   redacted (no user or computer names, profile paths, e-mail addresses, SIDs, UUIDs, MAC addresses or network
   adapter names), and the invitation ends "Read them before you send them." "Save the report"
-  (HW-REPORT-BUTTON, user pick 2026-10-15; `ui::report_save`) writes it: the window asks the service for its advice
+  (HW-REPORT-BUTTON, decided 2026-10-15; `ui::report_save`) writes it: the window asks the service for its advice
   over its session (off the UI thread, the session's time-outs; while the service prepares its first result, up to
   `perfy report`'s 150 s), renders `cli::report::render` with the last status and redaction on, and creates a new
   file `perfy-report-<local date>-<hhmmss>.md` in `%USERPROFILE%\Documents` (perfy-win has no known-folder lookup;
@@ -890,7 +890,7 @@ Rules per component:
   in PowerShell (a quoted path needs `&` there), and Perfy is not on PATH. `perfy report --hardware`
   (compatibility.md §5, HR-1) writes the hardware report from the command line: the card's rows, each source's
   status, reads and metrics, the AMD runtimes and the hardware inventory. "Save the report" still writes the advice
-  report until the user picks what it writes (D-HR2); the card and the report share `ui::support::Input::from_replies`
+  report until a decision on what it writes (D-HR2); the card and the report share `ui::support::Input::from_replies`
   and `cli::hwreport::support_section`.
 - Now line, under the summary lines while connected and while any component is Partial or Not supported: "Hardware
   support: <component> <state>, ...: Perfy reads less on this computer.", a button that opens Sensors & coverage
@@ -1274,7 +1274,7 @@ as general.
 
 ### 4.1 Visual system (DEC-174)
 
-One set of design tokens gives every page the same look (`ui::look`, the user's pick "Slate" of three rendered
+One set of design tokens gives every page the same look (`ui::look`, "Slate" chosen of three rendered
 proposals, 2026-11-05); the shared components that read them are in `ui::kit`. The tokens live in the egui context
 (`look::install`, `look::current`), never in a global.
 
@@ -1460,7 +1460,7 @@ eye; refreshed at M6b, M7b and M10.
 
 Open items and resolved inconsistencies:
 
-1. The UI research recommended a local web dashboard (axum, uPlot, Playwright); the user chose a native egui UI. Its
+1. The UI research recommended a local web dashboard (axum, uPlot, Playwright); a native egui UI was chosen. Its
    tests use AccessKit through `egui_kittest` instead of Playwright.
 2. VR-06 planned wgpu WARP snapshots and `with_accessibility_check`; DEP-5 and the plan removed GPU pixel snapshots.
    Which kittest builder options remain without the `snapshot` feature is confirmed in M5.

@@ -422,7 +422,7 @@ fn sources_without_a_device_follow_the_sources_that_are_not_ok() {
     );
 }
 
-/// DEC-167 (the user's option B): an AMD desktop's NVIDIA library finds no NVIDIA GPU (`NotPresent`) and the
+/// DEC-167 (option B): an AMD desktop's NVIDIA library finds no NVIDIA GPU (`NotPresent`) and the
 /// energy meter none either; the report says no "not ok".
 #[test]
 fn an_amd_desktop_without_an_nvidia_gpu_has_nothing_not_ok() {

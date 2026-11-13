@@ -403,7 +403,7 @@ fn live_table(
         })
         .collect();
     let width = value_column_width(ui, profile, section, series, &texts);
-    // LV-05 (the user's pick B, BC-2851): the Min and Max columns are kept while the names fit beside them (up to
+    // LV-05 (option B, BC-2851): the Min and Max columns are kept while the names fit beside them (up to
     // [`NAME_ROOM`] points of them); below that width they are dropped, the range moving to the name's hover text.
     // The name column takes what the value columns leave; a name that still does not fit is cut with an ellipsis
     // (in full in the hover text), so that the table never runs past the page.

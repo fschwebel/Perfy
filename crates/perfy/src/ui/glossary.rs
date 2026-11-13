@@ -887,7 +887,7 @@ pub const STATES: [State; 4] = [
     State::Capped,
 ];
 
-/// The hover text of the top bar's "Times in UTC+01:00" (LE-29, the user's decision U27 C): the label names the
+/// The hover text of the top bar's "Times in UTC+01:00" (LE-29, decision U27 C): the label names the
 /// offset of today, and each time on the pages uses the offset of its own date.
 pub const TIMES_IN_HOVER: &str = "Times are local. Each time uses the UTC offset of its own date: a time from \
                                   before or after a daylight-saving change uses that date's offset, not today's.";
@@ -916,7 +916,7 @@ pub fn resource(kind: ResourceKind) -> &'static str {
     }
 }
 
-/// The display name of a label state ("Capped" for `CAPPED`). LE-22 (the user's decision U27 A): `UNCONSTRAINED`
+/// The display name of a label state ("Capped" for `CAPPED`). LE-22 (decision U27 A): `UNCONSTRAINED`
 /// is "Not limited" everywhere, as the top bar, Now and Bottlenecks already wrote it (DEC-128).
 pub fn state(state: State) -> &'static str {
     match state {

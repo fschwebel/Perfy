@@ -74,7 +74,7 @@ developer, never elevated.
 - Re-acquisition: `cargo xtask tools wix-fetch` (refuses if the folder exists) repeats the download, the package
   SHA-256, the signature check with both fingerprints, the extraction and the per-file check.
 - Runtime: the tool targets net8.0 with RollForward=Major and runs on the installed Microsoft.NETCore.App 8.0.31.
-  .NET 8 support ends 2026-11-10 (open point: update .NET 10 and accept the roll-forward, or keep 8.0.31; user
+  .NET 8 support ends 2026-11-10 (open point: update .NET 10 and accept the roll-forward, or keep 8.0.31; open
   decision, architecture.md §8.1).
 
 ## PresentMon 2.5.1
@@ -116,7 +116,7 @@ into the user-installed PawnIO driver; the build never runs them. Release choice
 
 ## playwright-core 1.63.0 (assisted Gigabyte session)
 
-Decision: DEC-113; the assisted browser session was chosen by the user on 2026-10-06
+Decision: DEC-113; the assisted browser session was chosen on 2026-10-06
 ([../../scripts/dev/facts/README.md](../../scripts/dev/facts/README.md), "Gigabyte (assisted session)"). A developer
 tool that drives an installed Google Chrome; it never ships, never
 runs in Perfy and refuses to run elevated.

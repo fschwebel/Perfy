@@ -789,7 +789,7 @@ Results:
   transcript.
 - The bundle hash detects accidents and swaps after the audit; it is not an authenticity boundary, because the
   payload is built in the user's session and the bootstrap, hash included, is displayed there and pasted through
-  its clipboard (residual risks R13 and AR1, accepted by the user for SG0-F03 on 2026-10-03).
+  its clipboard (residual risks R13 and AR1, accepted for SG0-F03 on 2026-10-03).
 
 Tests (SG1, V9): a `VCRUNTIME140.dll` planted in `target\`, a payload swapped after the audit, and a junction at the
 results path leave the staged run unaffected; any hash mismatch aborts.

@@ -981,7 +981,7 @@ mod tests {
     }
 
     /// LE-12: a query asks one column per physical pixel, so a 1 s series leaves columns without a sample between two
-    /// that have one (a quarter at 1600 px, 60 % at the user's 2 400 px), and "At cursor" read "no data" there. The
+    /// that have one (a quarter at 1600 px, 60 % at 2 400 px), and "At cursor" read "no data" there. The
     /// value at the cursor is the nearest column with a sample within one sample period; "no data" only inside a gap
     /// or farther from any sample.
     #[test]

@@ -1144,7 +1144,7 @@ fn the_top_bar_states_the_utc_offset_on_every_page() {
     }
 }
 
-/// LE-29 (the user's decision U27 C): hovering "Times in UTC+01:00" says that each time uses the offset of its own
+/// LE-29 (decision U27 C): hovering "Times in UTC+01:00" says that each time uses the offset of its own
 /// date (4 s of hover showed nothing, while the times of dates before the October change read in UTC+02:00); the
 /// accessible description carries the same text. In both themes.
 #[test]

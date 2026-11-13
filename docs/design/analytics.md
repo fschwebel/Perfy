@@ -99,7 +99,7 @@ layout chose what it reads; since #184 it reads every CPU package). The engine t
 facts: its state restarts as after a one-second gap, so the open episodes end and the run lengths count again from
 that second (N4-COL-11); the open session goes on. In 0.1.448 and earlier the binding of the start was the only one,
 so no stored live label had the agent's GPU inputs (board power, hotspot, memory activity: the `power`, `thermal`
-and `vram_bw` GPU tags); whether to relabel those seconds is the user's question 1 of the live audit of 0.1.448.
+and `vram_bw` GPU tags); whether to relabel those seconds is question 1 of the live audit of 0.1.448.
 
 Several processor packages (#184, #193, [cpu-support.md](cpu-support.md) §1.1): each package-level series (`pkg`
 in the table, and the package's `cpu.busy`) is read per package. One package reads exactly as before. With several,
@@ -455,7 +455,7 @@ h is the HAGS bias: a 0.5 ms prior while `WDDM_2_7_CAPS` shows HAGS enabled, cal
   within 1.5 % of a round rate for 10 s, so the run separates the two. While the run holds, a spinning second whose
   F missed the target but is within ±6 % [P] of it (an excursion) gets the capped frame verdict (§7.1: the CPU and
   the discrete GPU are excluded from the dominant choice) but not the reason `CAPPED_SPIN`: it is UNCONSTRAINED when
-  nothing else is ON, and its headroom stays `1 - max(G, C) / F` (user choice 2026-10-15, N3S-F02). A second that
+  nothing else is ON, and its headroom stays `1 - max(G, C) / F` (decided 2026-10-15, N3S-F02). A second that
   already holds the vsync or the app-limiter rule keeps that rule. Calibration evidence:
   [../dev/runs/calibration-2026-10-14-game.md](../dev/runs/calibration-2026-10-14-game.md) (a 60 fps cap on a 60 Hz
   display, F p50 16.7 ms, p90 17.6 ms, CPU busy 16.5 ms, CPU wait 0.1 ms, GPU busy 14.4 ms: 53 % of the hour was
@@ -733,7 +733,7 @@ before it runs as a service (AGENTS.md §6).
   each only when every sealed row it reads decodes and no sealed row of the day is in quarantine (a row moved there
   after the daily job rolled the day up, N3R-F18): otherwise the stored rollups stay (partial rollups, kept forever,
   would lose those seconds; N3R-F03 option A, accepted by the orchestrator from the reviewer's recommendation,
-  2026-10-16; the user decided only to relabel in the background), and the day's labels and rollups then differ for
+  2026-10-16; only the relabelling in the background was decided), and the day's labels and rollups then differ for
   the relabelled seconds; the worker logs such a day once per pass and counts it in the pass totals. Inputs, process
   rows, events, inventory snapshots and annotations are untouched. A crash before the commit leaves the old block,
   after it the new one (failpoint `relabel.before_commit`).
@@ -753,8 +753,8 @@ before it runs as a service (AGENTS.md §6).
   the store (the inventory disk whose `disk.N.volumes` holds the data directory's drive letter; any disk when that
   is unknown); and while the PC runs on battery (`GetSystemPowerStatus`). A second LIMITED by the CPU, a GPU or the
   network does not pause it: the below-normal priority and the budget keep it behind (N3R-F16 option C, accepted by
-  the orchestrator from the reviewer's recommendation, 2026-10-16; the user decided only to relabel in the
-  background; with any LIMITED second, a machine that builds most of the day relabels only in idle periods). The
+  the orchestrator from the reviewer's recommendation, 2026-10-16; only the relabelling in the
+  background was decided; with any LIMITED second, a machine that builds most of the day relabels only in idle periods). The
   latest such second is noted on the monotonic clock (`LiveLoad`: the second, then 60 s of calm), so
   a step of the system clock does not change the pause. It takes turns with the Advice evaluation (ADVICE-BG;
   `read_turns`): the relabel reads the store (the listing, the block before its plan, each step of the plan) only

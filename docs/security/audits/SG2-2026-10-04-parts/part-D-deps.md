@@ -239,7 +239,7 @@ Assessment (inferences marked):
 
 ### D-F05 Service and agent binaries depend on the System32 VC runtime; static CRT decision pending (Info)
 
-- Status: open (user decision, architecture §9 item 6)
+- Status: open (decision, architecture §9 item 6)
 - Location: `xtask/src/hardening.rs:111-116`; `docs/design/architecture.md:915-917, 927`
 - Finding: collector, broker, agent and UI import `VCRUNTIME140.dll`; with DependentLoadFlags 0x0800 the only
   location is System32, and the MSI neither ships nor checks the VC++ runtime.

@@ -6,7 +6,7 @@ item. None of them blocks the first install (M3b.7): the open ones concern `rm_p
 future broker helper (M4b).
 
 As of: 2026-10-04 (code at `main` `4aa0516`; M0b.5 result files of batch 1, 09:30 UTC, and batch 2, 11:08 UTC).
-Status: proposed; the dispositions marked "accept" and the owner items wait for the user's decision (section 4).
+Status: proposed; the dispositions marked "accept" and the owner items wait for a decision (section 4).
 
 ## 1. Scope and method
 
@@ -52,7 +52,7 @@ The row is outside this track; the orchestrator updates it.
 
 ## 4. Actions
 
-1. Record the user's decision on the six "accept" items (question 1).
+1. Record the decision on the six "accept" items (question 1).
 2. Add M0b5B-F06 (comment at `rm_probe.rs:6`), M0b5B-F08 (process isolation of the `rmsdk` tests) and SG1S-F04
    (which driver state changes count as side effects in the production helper) to the M4b item.
 3. Add to M4b: `cargo xtask msi` builds and checks the `rmsdk` broker when it becomes a payload (M0b5B-F03 residual).

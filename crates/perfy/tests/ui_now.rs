@@ -1910,7 +1910,7 @@ fn with_devices_read_once(
 /// without media, a virtual disk no longer attached; the catalogue keeps its series) is not a fault: once the first
 /// seconds of the connection are over it has no rows, no warning and no "no reading for N s" state, only its name
 /// on the card's weak line "Not connected: Generic Flash Disk" (row 139: it was "Generic Flash Disk: no activity data",
-/// which the user found unclear), whose hover text says why. It had a block of 8 rows each with a warning. In both
+/// which read as unclear), whose hover text says why. It had a block of 8 rows each with a warning. In both
 /// themes.
 #[test]
 fn a_drive_that_never_reported_is_one_calm_line() {
@@ -1964,7 +1964,7 @@ fn the_default_charts_leave_out_a_drive_the_service_no_longer_reads_in_both_them
         let (mut h, clock) = clocked(TraceSource::new(trace), look);
         open(&mut h, "Measurements");
         h.run();
-        // BC-2924 (the user, 2026-11-09): not even in the first seconds; it was charted, then left out.
+        // BC-2924 (2026-11-09): not even in the first seconds; it was charted, then left out.
         let early: Vec<String> = h
             .query_all_by_label_contains("Generic Flash Disk")
             .filter_map(|n| n.accesskit_node().label())
@@ -2141,7 +2141,7 @@ fn push_seconds(
     ));
 }
 
-/// LC-01 (user input 2026-10-15): the device whose `metric` series comes first stops reading 40 s before the end of
+/// LC-01 (2026-10-15): the device whose `metric` series comes first stops reading 40 s before the end of
 /// the (89-s) trace while the service keeps reading the other devices of its card from the same source: its name is
 /// on the card's weak line "Not connected: <device>", whose hover text says "<device>: no reading for 52 s", without
 /// its rows and without the warning colour; the others keep theirs; its `row` comes back by itself with its next
@@ -2200,7 +2200,7 @@ fn a_stopped_device_collapses_and_returns(metric: &str, row: &str) {
     let name = gone_summary_name(domain);
     for look in [DARK, LIGHT] {
         let (mut h, clock) = clocked(TraceSource::new(trace.clone()), look);
-        // The first seconds (the user, 2026-11-09): a device seen earlier is drawn neither as rows nor as gone; it
+        // The first seconds (2026-11-09): a device seen earlier is drawn neither as rows nor as gone; it
         // showed its rows for those seconds, then folded into the line.
         tall(&mut h);
         assert!(
@@ -2235,7 +2235,7 @@ fn a_stopped_device_collapses_and_returns(metric: &str, row: &str) {
     }
 }
 
-/// LC-01 (user input 2026-10-15): a drive unplugged while the window runs collapses to one calm line and its table
+/// LC-01 (2026-10-15): a drive unplugged while the window runs collapses to one calm line and its table
 /// comes back when it reports again; it was a block of 8 rows "– – –" with an amber "no reading for 6 min 14 s". In
 /// both themes.
 #[test]
@@ -4571,7 +4571,7 @@ fn push_value(
     ));
 }
 
-/// NOW-PAUSE (user pick 2026-10-12): one Pause button holds the values of Now; the banner says when it was paused and
+/// NOW-PAUSE (decided 2026-10-12): one Pause button holds the values of Now; the banner says when it was paused and
 /// for how long, with a Resume button; the model keeps collecting, and Resume returns to the live values, in both
 /// themes.
 #[test]
@@ -4841,7 +4841,7 @@ fn a_fan_without_a_duty_reading_has_its_dash_under_duty_in_both_themes() {
     }
 }
 
-/// BC-2901 (user report 2026-11-04): a USB drive read for a few seconds, one of whose series (its read latency) had a
+/// BC-2901 (reported 2026-11-04): a USB drive read for a few seconds, one of whose series (its read latency) had a
 /// single sample before it was unplugged, collapses to one line like the others. Its single sample had no period,
 /// so it counted as fresh for hours and the drive kept a block of rows "stale: no sample for 19446 s · GPU and disk
 /// counters". In both themes.
@@ -4905,7 +4905,7 @@ fn an_unplugged_drive_with_a_series_of_one_sample_collapses_to_one_line() {
     }
 }
 
-/// Row 139 (user report 2026-11-04): three USB drives unplugged and two that never reported share one weak line
+/// Row 139 (reported 2026-11-04): three USB drives unplugged and two that never reported share one weak line
 /// "Not connected: ..." on the Disks card, each named once, instead of five lines (or blocks of rows "stale: no
 /// sample for 19446 s"); two drives of one model read "<model> \u{d7}2". In both themes.
 #[test]

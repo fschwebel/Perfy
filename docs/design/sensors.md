@@ -1892,6 +1892,6 @@ and on fixtures; a tester's laptop confirms them (compatibility.md §3.5).
 - Not measured as the service account (`NT SERVICE\Perfy`): the battery device DACL (whether the service opens a
   battery, LAP-D10) and whether session 0 receives Game Mode as effective mode 5 (LAP-T16). The
   probe's power entries (LAP-07) measure both in the next staged virtual-account probe.
-- Not done here (the user's decisions): Now and Components on a laptop (LAP-D2), the power-mode setting fact
+- Not done here (pending decisions): Now and Components on a laptop (LAP-D2), the power-mode setting fact
   `power.mode` (LAP-D4), sampling during Modern Standby (LAP-D5), the classifier context and Advice for
   laptops (LAP-D6, LAP-D7).

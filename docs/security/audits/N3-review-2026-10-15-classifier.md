@@ -213,7 +213,7 @@ Inferred from the code and the capability readings of [capabilities.md](../../ha
 - Evidence: D6 (§5): AMD, no SDK, 150 W steady, clock 5300 then 4800 MHz: `probable_power_limit` at 100 s.
 - Impact: Explain and the timeline name a power limit that may be a temperature limit, on L0 machines only.
 - Fix: word the Explain line for this case as "power steady and clock lower; no temperature reading, so power or
-  temperature" or require a temperature reading; a design choice for the user (open question 2).
+  temperature" or require a temperature reading; an open design choice (open question 2).
 
 ### N3C-F10 Intel without the broker lists the Ryzen Master SDK as unavailable (Low)
 

@@ -14,7 +14,7 @@
   Key: Lenovo machine type = first 4 characters of the SMBIOS type 1 product name
   (Win32_ComputerSystemProduct.Name, same string as Win32_ComputerSystem.Model on Lenovo systems).
 
-  Scope rule (release 2017+, user decision 2026-11-12; 2020+ before): the catalog carries no launch
+  Scope rule (release 2017+, decided 2026-11-12; 2020+ before): the catalog carries no launch
   date and drops superseded packs, so the earliest SCCM pack date (<SCCM date="...">) cannot date a
   platform (a 2016 ThinkPad T460s and a 2017 T470 both start on 2017-05-31, a 2018 L380 on 2019-04-09)
   and the oldest listed Windows 10 release cannot either (both list 1703 first). What separates them is

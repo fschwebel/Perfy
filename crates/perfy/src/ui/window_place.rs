@@ -371,7 +371,7 @@ mod tests {
         assert!((p.width - 0.8 * 1366.0).abs() < 1e-9, "{p:?}");
         assert!((p.height - 0.8 * 720.0).abs() < 1e-9, "{p:?}");
         assert!(within(&p, &small), "{p:?}");
-        // The user's report: 1920 x 1200 pixels at 150 % (1280 x 800 points) did not fit 2560 x 1440 at 150 %
+        // A reported case: 1920 x 1200 pixels at 150 % (1280 x 800 points) did not fit 2560 x 1440 at 150 %
         // (1707 x 960 points less the taskbar): the share, not the default, rules there.
         let scaled = screen(0.0, 0.0, 1707.0 * 1.5, 928.0 * 1.5, 1.5);
         let p = place(None, &[scaled], 0).expect("a place");

@@ -506,7 +506,7 @@ fn the_relabel_line_gives_the_share_done_and_the_time_left_in_both_themes() {
     }
 }
 
-/// DEC-170: a pause says why in words, a game explicitly (the user's request), with the estimate kept; blocks that
+/// DEC-170: a pause says why in words, a game explicitly, with the estimate kept; blocks that
 /// wait for a seal are not "paused" and have no estimate; in both themes.
 #[test]
 fn the_relabel_line_says_why_it_pauses_in_both_themes() {
@@ -622,7 +622,7 @@ fn cost_at(h: &Harness<'static, App>, column: &str) -> egui::Rect {
 }
 
 /// The longest line (a pause, an estimate and the busy time) wraps inside its card in a 640 pt window, in both
-/// themes; and, BC-2851 (LV-05, the user's pick B), the card fits the window: its figures go one per line, the
+/// themes; and, BC-2851 (LV-05, option B), the card fits the window: its figures go one per line, the
 /// budget beside the mean (the card was as wide as its row of columns, past the window).
 #[test]
 fn the_relabel_line_wraps_in_a_narrow_window() {

@@ -460,7 +460,7 @@ Batch outcomes:
   (ab26c25b).
 - Batch 2 (2026-10-09): every safety check passed and every value matched HWiNFO; it failed `pawnio-devices` (the
   console host lost the devices line; fixed in CR-R4-F10, BC-293) and `pawnio-contended` (HWiNFO polled the same
-  bus). The user accepted both, and `msi-upgrade-pawnio` switched PawnIO on in the installed broker (0.1.143) the
+  bus). Both were accepted, and `msi-upgrade-pawnio` switched PawnIO on in the installed broker (0.1.143) the
   same evening (DEC-116).
 - Batch 3 (2026-10-10): failed only `pawnio-devices` (`ccd=?`: another tool held `Global\Access_PCI` at the helper's
   start); the CCD temperatures were in every Running line. The batch now accepts the CCDs of the Running data

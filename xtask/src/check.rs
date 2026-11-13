@@ -1,7 +1,7 @@
 //! The per-commit gate (`cargo xtask check`): formatting, lints, tests, doctests, the dependency
 //! graph, embedded manifests, the elevated-test names, the build-environment pins and the PowerShell checks.
 //!
-//! Items 230-234 (the user's choice of 2026-11-12): the quick steps ([`crate::gatescope::QUICK_STEPS`]) run first
+//! Items 230-234 (decided 2026-11-12): the quick steps ([`crate::gatescope::QUICK_STEPS`]) run first
 //! and a failure among them ends the gate before anything is built; the other steps and the tests are those the
 //! next commit's changes need ([`crate::gatescope`]); `--full` runs every step and every test, the full tier
 //! included, at the integration of parallel work, at the end of each series and before a release package is

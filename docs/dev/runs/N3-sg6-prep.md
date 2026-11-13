@@ -77,7 +77,7 @@ the SG4-F09 truth-table rows), `snap-f05`, `snap-f06`, `snap-f08`, `snap-d5` (th
 
 ## Decisions (options, one recommendation each; decided 2026-10-16)
 
-Decided by the user on 2026-10-16 (through the coordinator):
+Decided on 2026-10-16:
 
 | Decision | Choice | Where it is done |
 |---|---|---|

@@ -1,7 +1,7 @@
 //! The window's visual system (DEC-174, #140, docs/design/ui.md section 4.1): one set of design tokens (a text
 //! scale, a spacing scale, corner radii, surfaces and an accent colour per theme) that the shell and the shared
-//! components of `ui::kit` read, so that every page takes the same look from one place. The user picked look A,
-//! "Slate", of the three proposals rendered on 2026-11-05.
+//! components of `ui::kit` read, so that every page takes the same look from one place. Look A,
+//! "Slate", was chosen of the three proposals rendered on 2026-11-05.
 //!
 //! The tokens live in the egui context ([`install`], [`current`]), not in a global, so that tests never share state.
 //!

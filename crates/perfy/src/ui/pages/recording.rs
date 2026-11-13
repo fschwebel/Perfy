@@ -678,7 +678,7 @@ fn served(ui: &mut egui::Ui, app: &mut App, reply: &SettingsReply) {
             });
         }
     });
-    // S10 detail 3 (the user, 2026-11-09): one warning, for the choice in force, under the list; the other
+    // S10 detail 3 (2026-11-09): one warning, for the choice in force, under the list; the other
     // choices' losses show in the confirmation a shorter choice opens. Keep everything warns of its growth instead
     // (DEC-193).
     let growth = growth_warning(&p, &reply.profile, reply.choice);

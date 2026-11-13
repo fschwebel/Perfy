@@ -1551,7 +1551,7 @@ pub const CHECK_BOX_VALUES: [&str; 5] = [
     "PERFY_UI_SENSORS | 1",
 ];
 /// The properties whose names a condition of Install may not hold: a detection or an optional component never
-/// decides whether Perfy can be installed (item 211, the user's rule of 2026-11-10).
+/// decides whether Perfy can be installed (item 211, rule of 2026-11-10).
 pub const OPTIONAL_PROPERTIES: [&str; 8] = [
     SDK_PROPERTIES[0],
     SDK_PROPERTIES[1],
@@ -2431,7 +2431,7 @@ fn shown(
     })
 }
 
-/// Item 211 (D-01, D-02, the user's rules of 2026-11-10), evaluated over the package's own conditions
+/// Item 211 (D-01, D-02, rules of 2026-11-10), evaluated over the package's own conditions
 /// ([`cond`]): a double-clicked first install on an AMD, Intel or unknown CPU (a virtual machine), with and without the
 /// SDK and PawnIO, shows the setup dialog with Install enabled and the reader set to the signed-in user; the AMD texts
 /// show on an AMD CPU only; the hardware sensors box shows, checked, when a prerequisite is found; every Show/Hide pair
@@ -4508,7 +4508,7 @@ mod tests {
         }
     }
 
-    /// DEC-115 (the user reversed the BC-270 guard of DEC-114): a double-clicked upgrade runs from any folder. The
+    /// DEC-115 (it reverses the BC-270 guard of DEC-114): a double-clicked upgrade runs from any folder. The
     /// package has no source-folder guard, nothing in it names `OriginalDatabase`, and Install's conditions are
     /// exactly `READER_SID OR WIX_UPGRADE_DETECTED` and its negation. Restoring the guard, a source-folder test in the
     /// dialog, or a custom action that would run on repair is refused (architecture.md §7.5: no custom action runs

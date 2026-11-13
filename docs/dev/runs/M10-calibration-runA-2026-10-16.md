@@ -349,8 +349,8 @@ new target folder; unverified) fails under all three. Recommendation: (a). The b
 testing.md text already allows CPU_1T during linking, and the share should not be changed after one run.
 
 Q2. **S6 and the SMR cliff.** Options: (a) accept that the cliff did not appear within 60 GiB and keep P12 provisional;
-(b) the user approves a larger write cap for one more run (at about 100 MiB/s, each extra 60 GiB takes about 10 min). Recommendation: (a). The disk is not known to be SMR, and
-the write cap is the user's decision.
+(b) a larger write cap is approved for one more run (at about 100 MiB/s, each extra 60 GiB takes about 10 min). Recommendation: (a). The disk is not known to be SMR, and
+the write cap is a decision to take.
 
 Q3. **S4 window design.** Options: (a) as now, press Enter when tokens stream; (b) press Enter, then load the model, so
 the growth of shared memory falls inside the window and P6 gets evidence. Recommendation: (b) for S4 and S4c, with the
@@ -359,7 +359,7 @@ generation of at least 60 s, since without growth P6 cannot be calibrated.
 Q4. **S7 premise.** The power-limit tag was required while the CPU was thermally limited. Options: (a) keep the
 expectation and record that this machine under this cooling cannot demonstrate it; (b) accept `thermal_limit` as
 the label for S7 (changes the plan); (c) find a stress or a cooling setting where PPT binds first. Recommendation: (a), with (c) tried only
-if the user wants a power-limit scenario (docs/hardware/capabilities.md: PPT range 46.1 to 198.7 W against a 200 W limit, but Tctl load mean 93.7 °C against the 95 °C cHTC limit, so M0b already showed that temperature binds).
+if a power-limit scenario is wanted (docs/hardware/capabilities.md: PPT range 46.1 to 198.7 W against a 200 W limit, but Tctl load mean 93.7 °C against the 95 °C cHTC limit, so M0b already showed that temperature binds).
 
 ## 8. Limits of a single-machine calibration
 

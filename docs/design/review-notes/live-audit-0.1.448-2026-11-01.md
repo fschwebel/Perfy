@@ -37,16 +37,16 @@ line, same numbering))
   pointer and keyboard events are dropped in `raw_input_hook`. Script commands: `connected`, `page`, `wait`,
   `waitfor`, `shot`, `sweep`, `top`, `move`, `click`, `drag`, `gone`, `wheel`, `zoom`, `key`, `text`, `scale`, `size`,
   `range`, `save`, `log`, `quit`. Frames come from `ViewportCommand::Screenshot` and are encoded with eframe's PNG
-  encoder. `APPDATA` pointed at a scratch folder; its `ui.toml` sets the dark theme and the user's power setting, read
-  from the user's file without changing it. "Save the report" was not
+  encoder. `APPDATA` pointed at a scratch folder; its `ui.toml` sets the dark theme and the development PC's power setting, read
+  from its file without changing it. "Save the report" was not
   clicked; nothing was written outside the scratch folders.
 - Runs (11 launches, 296 frames, folders `n31/audit/shots/r1` to `r10` and `r12`): r1 Settings and Now; r2 every page
   swept at 1600 px; r3 Now hovers, the game session in Sessions, Advice Inputs and the D1 evidence, the Compare result,
   the Measurements cursor; r4-r8 Bottlenecks custom range around the game, Explain of one of its seconds, Details, the
   classifier trace; r9 Local AI sessions over 30 days, then every page at a 1000 pt layout (1.6 px/pt). Second
-  reading: r10 the user's own view, 2560 x 1350 px at 1.725 px/pt (display scale 150 % x text size 115 %, about
-  1484 x 783 pt, as the user's maximized window), with a copy of the user's `ui.toml` without its `[window]` section
-  (the user's Measurements view and range); r12 the disconnected state, `--pipe perfy-test-<uuid>` that nobody serves
+  reading: r10 the development PC's own view, 2560 x 1350 px at 1.725 px/pt (display scale 150 % x text size 115 %, about
+  1484 x 783 pt, as its maximized window), with a copy of the development PC's `ui.toml` without its `[window]` section
+  (its Measurements view and range); r12 the disconnected state, `--pipe perfy-test-<uuid>` that nobody serves
   (the service was not touched). Frames were read as images, directly or as contact sheets and crops (Pillow); a
   sweep stops at the first frame identical to the previous one.
 - Cross-checks: `perfy.exe report --out` (22:28:29Z, 40 614 bytes, redaction on, `cli/report-a.md`); `perfy.exe export`
@@ -57,12 +57,12 @@ line, same numbering))
   The collector's CPU time was also read from the raw WMI counter
   `Win32_PerfRawData_PerfProc_Process.PercentProcessorTime` (5 intervals of 5 s, one of 60 s). Process creation times
   of the Perfy processes were read through CIM (filtered to Perfy). Scripts: `n31/audit/tools/`.
-- Machine state: the services Perfy and PerfyBroker had run since before a 12-day sleep (Sessions & events shows the sleep and the wake
-  each in its own date's offset, UTC+02:00 before the clock change, frames `r3-sess-game-01`, `r9-ai-01`), and so had the agent
-  (supervisor and worker). The machine was
+- Machine state: the services Perfy and PerfyBroker had run since before a 12-day sleep (Sessions & events shows the
+  sleep and the wake each in its own date's offset, UTC+02:00 before the clock change, frames `r3-sess-game-01`,
+  `r9-ai-01`), and so had the agent (supervisor and worker). The machine was
   not quiet during the captures: other workflow tracks built and tested Rust code from 22:19Z (package load 18-53 % per
   5 min, SSD active time up to 100 %, also during r10). Quiet reference window: 21:31-22:20Z (load 1.0-2.1 %, no window
-  connected). Display 144 DPI (150 %); Windows apps use the dark theme, so the user's "auto" resolves to dark.
+  connected). Display 144 DPI (150 %); Windows apps use the dark theme, so "auto" resolves to dark.
 - Not reviewed frame by frame: Measurements parts 6-16 (the page bottom with the live chart moved), Sensors parts 5-16
   and Compare parts 2-16 (pixel difference to the previous part below 0.2 %: repeats), Components parts 13-15
   (repeats), most r10 frames beyond Now, Measurements and Sensors.
@@ -216,12 +216,12 @@ tile 199 W = 114 + 12 + 60 + 13 and 128 W = 62 + 12 + 42 + 12 (`r9-now-01`, `r3-
   part: cross scan, 2.4 s)" (`r9-sens-02`). Contribution: about 5.5 ms/s.
 - Impact: the budget holds only without the background evaluation; LD-04's re-measure (after the relabel) is done.
 - Fix: a product choice (question 2): cheaper cross scan, or a longer cadence while no window is connected.
-- Class: question (accepting 15.3 ms/s or changing the evaluation cadence is the user's budget decision).
+- Class: question (accepting 15.3 ms/s or changing the evaluation cadence is a budget decision).
 
 ### LE-06 Minor | Now (Processes) | The system handle count is cut: "Handles 170…"
 
 - Frames: `r1-now-10` (22:30:35Z) "Handles 170…", `r9-now-09` "181…", `r9-now-10` "182…" (170 000-182 000 handles);
-  also at the user's own geometry, `r10-now-08` "175…" (1484 pt).
+  also at the development PC's own geometry, `r10-now-08` "175…" (1484 pt).
 - Cause: `crates/perfy/src/ui/widgets/live.rs:53` sizes every `Unit::Count` column for "9 999". Same class as LC-10
   (BC-2001).
 - Fix: size `proc.handles` and `proc.threads` for 7 digits (as `HIGH_RATES` does for rates), or measure the value; a
@@ -231,7 +231,7 @@ tile 199 W = 114 + 12 + 60 + 13 and 128 W = 62 + 12 + 42 + 12 (`r9-now-01`, `r3-
 ### LE-07 Minor | Now (Processes, 1000 pt layout) | The two process tables touch: "I/OImage", "0.0 MB/ssvchost.exe"
 
 - Frames: `r9-now-09`, `r9-now-10` (1.6 px/pt): the I/O column of the left table ends where the right table's image
-  column starts. At 1600 px (`r1-now-10`) and at the user's maximized window (`r10-now-08`, 1484 pt) there is a gap.
+  column starts. At 1600 px (`r1-now-10`) and at the development PC's maximized window (`r10-now-08`, 1484 pt) there is a gap.
 - Cause: `crates/perfy/src/ui/pages/now/cards.rs:2626`: two tables (`ui.columns(2, ..)`) when
   `ui.available_width() > 700.0`, without measuring the table width (22-character image column, CPU, Private and I/O,
   spacing).
@@ -304,12 +304,12 @@ tile 199 W = 114 + 12 + 60 + 13 and 128 W = 62 + 12 + 42 + 12 (`r9-now-01`, `r3-
 - Frames: `r2-meas-02` (cursor 23:26:51 local): "CPU package 0: Load no data", "CCD 0 (V-Cache): Load no data", "CPU
   package 0: Tctl, Ryzen Master SDK no data", "CPU CCD 0 (V-Cache): Temperature no data", with the cursor line drawn
   in every chart; `r2-meas-03` one second later (23:26:52): Tctl "95.0 °C", CCD 0 "89.9 °C". No gap in that range. At
-  the user's geometry (`r10-meas-02`, cursor 00:38:14): "<graphics card name>: Load" and "VRAM used" read "no data"
+  the development PC's geometry (`r10-meas-02`, cursor 00:38:14): "<graphics card name>: Load" and "VRAM used" read "no data"
   beside their Min, Mean and Max.
 - Cause: `crates/perfy/src/ui/pages/history/legend.rs:178-212` (`at_cursor`) maps the cursor time to one pixel column
   and answers "no data" when that column holds no sample; `chart.rs:954-969` (`column_at`) uses the same exact lookup.
   The query asks for one column per physical pixel of the plot (`query.rs:39-47`), so the 900 samples of a 15-minute
-  range leave about a quarter of the columns empty at 1600 px and about 60 % at the user's maximized window at 115 %
+  range leave about a quarter of the columns empty at 1600 px and about 60 % at the development PC's maximized window at 115 %
   (about 2 400 px).
 - Fix: take the nearest column with a sample within one sample period; "no data" only inside a gap or beyond it. The
   first half of LD-11 is fixed: the line and the label now agree, and the cursor stays after the pointer leaves so
@@ -488,7 +488,7 @@ readings are LC-01's design (LE-11).
     LE-19, LE-20 (Sessions & events), LE-21 (Sensors & coverage), LE-23 (Components), LE-28 (all pages,
     disconnected); LD-07 and LD-10 with them.
 
-## Questions for the user
+## Open questions
 
 1. LE-02: the labels stored since the install lack the agent's GPU inputs. Options: A raise the classifier version with
    the fix, so the background relabel recomputes the stored seconds (cost: one relabel, as after 0.1.448's install); B
@@ -530,14 +530,14 @@ the code at 1a8e76f3; two new runs (r10, r12) and the unread frames added. What 
   located (process rows thinned on IDLE seconds before the fix); new seconds not affected (inferred); now a question.
 - LE-11: "leave out absent GPUs as LC-01 does for drives" was inaccurate (LC-01 shows them as weak lines); the defect is
   in the default charts, which also list absent drives, and in the raw-id name.
-- LE-12: the query asks one column per physical pixel, so "no data" is more frequent at the user's own geometry.
-- Sharpened causes with file and line: LE-14, LE-21, LE-22, LE-23; LE-06, LE-07, LE-12 checked at the user's geometry.
+- LE-12: the query asks one column per physical pixel, so "no data" is more frequent at the development PC's own geometry.
+- Sharpened causes with file and line: LE-14, LE-21, LE-22, LE-23; LE-06, LE-07, LE-12 checked at the development PC's geometry.
 - New: LE-24 (live values behind the status refresh; the run-1 busy notice reproduced in r10), LE-25 (export tag
   bits), LE-26 (fan Duty dash), LE-27 (AI data period), LE-28 (disconnected wording), LE-29 (offset label).
-- Coverage added: r10, the user's own view (2560 x 1350 px, text 115 %, the user's Measurements view); r12, the
+- Coverage added: r10, the development PC's own view (2560 x 1350 px, text 115 %, its Measurements view); r12, the
   disconnected state; Components parts 9-12, Bottlenecks Details (`r5-tl-details-*`), Settings at 1600 px. Sensors
   parts 5-16 and Compare parts 2-16 repeat earlier parts. The light theme was left out: Windows apps are set to dark,
-  so the user's "auto" is dark.
+  so "auto" is dark.
 - Re-verified without change: LE-03, LE-06, LE-07, LE-08, LE-10, LE-13, LE-18, LE-20, LE-23, check b, #84 of check c.
   Not re-verified: LE-15, LE-16, LE-17 (the GUID fragment), LE-19, `r9-sens-04`'s values.
 - Classification: each finding now ends with "Class: clear fix" or "Class: question" and a reason; seven questions

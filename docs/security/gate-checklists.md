@@ -502,7 +502,7 @@ Post-install verification (M3b.7, results appended to the SG2 report):
   loop): the old root is quarantined untouched, the new root is correct, nothing outside is touched, and the held handle
   cannot affect the new root. This expectation holds for a held handle that shares delete. A handle on the root
   without `FILE_SHARE_DELETE`, a file held open inside the root, or more than three re-creations make the quarantine
-  fail (SG2-F06); the expected result for these cases waits for the user's decision on SG2-F06 (proposed: the install
+  fail (SG2-F06); the expected result for these cases waits for the decision on SG2-F06 (proposed: the install
   fails with 1603, the planted root is untouched, nothing is created). *Verify:* test results. *Source:* MSI-T10/T11,
   ADV-04.
 - [ ] **SG2-53** MSI-T12/T13: uninstall keeping data, then with purge: no service, membership of the service SID, Run
@@ -589,7 +589,7 @@ Post-install verification (M3b.7, results appended to the SG2 report):
 
 ## 8. SG4 Before the first PresentMon run in the service (M8)
 
-- [ ] **SG4-01** The bundled PresentMon 2.5.1 console exe (MIT; bundling approved by the user) is hash-pinned and
+- [ ] **SG4-01** The bundled PresentMon 2.5.1 console exe (MIT; bundling approved) is hash-pinned and
   verified on a held handle (signer Intel) and started through `lpApplicationName` with fixed arguments
   `--process_id <foreground PID>`, `--output_stdout`, `--session_name Perfy_PM`, `--stop_existing_session`; never
   `--restart_as_admin` or `--process_name`; `PATH=%SystemRoot%\System32;%SystemRoot%`, the install folder as working

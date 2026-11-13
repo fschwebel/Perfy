@@ -820,7 +820,7 @@ fn minor_changes_are_folded_below_the_other_events_in_both_themes() {
     }
 }
 
-/// LE-20 (the user's decisions U34 A and U24 a): one display unplug is one row per device in the events under the
+/// LE-20 (decisions U34 A and U24 a): one display unplug is one row per device in the events under the
 /// lanes, "Display ... removed: ...", not one line per inventory key with "... -> not recorded". In both themes.
 #[test]
 fn a_display_unplug_is_one_row_per_device_under_the_lanes() {
@@ -1479,7 +1479,7 @@ fn the_run_texts_match_their_goldens() {
     }
 }
 
-/// User report 2026-10-10: after 10 minutes the 15-minute Timeline was two-thirds empty, because the page asked for
+/// Reported 2026-10-10: after 10 minutes the 15-minute Timeline was two-thirds empty, because the page asked for
 /// its range only when a setting changed. While it follows live data it asks again as the clock moves (every
 /// 15 s for 15 min), each request ending at the clock; a range the user stepped back from stays where it is.
 #[test]

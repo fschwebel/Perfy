@@ -44,7 +44,7 @@ worktree, non-elevated: the gate (`cargo xtask check`, all 13 steps, 4 426 tests
 | V5 overhead | met (console host) | [overhead.md](../overhead.md) §4.6, `slow_v5_overhead_of_the_console_host`, 2026-10-06: mean 12.62 ms/s, p95 18.50 ms/s, private bytes at most 13.2 MB at V5.7 (budget 15 ms/s, 20 ms/s, 100 MB, DEC-81). The installed service is measured by the M10 soak (M10-soak.md: 13.6 ms/s on 0.1.313) and LC-20 (re-measure on a quiet machine): M10, not M2 |
 | M2c: run record | met | [M2c-capture.md](M2c-capture.md): command, timing, end criteria, stop procedure; ended 2026-10-11T20:00:00Z (`reason=end_time_reached`) |
 | M2c: storage targets measured | met | M2c-capture.md §6.2, `cargo xtask bench-format --from-capture --include-newest` on the whole capture (95.71 h, 74 784 603 samples): default 0.861 B/sample (4 h blocks), 16.39 MB/day raw, 1.33 GB after one year, the three §9 targets met; about 30 MB/day and 2.0-2.2 GB/year at the service's 402 series |
-| M2c: format v1 frozen with golden and migration tests | met | Merged 86202081 (2026-10-13), approved by the user (DEC-133, FZ-1 to FZ-6); goldens `crates/perfy-store/tests/golden/schema-v1.sql` and the blob goldens (stage v0-v3, process blocks v0-v3, session summaries v1-v2, chunk, ticks, rollups); migration tests `migrate_tests.rs` (`every_golden_moves_to_the_current_version_with_the_same_values`, `a_v0_database_moves_to_v1_once_with_the_same_values`, `a_crash_in_the_schema_step_leaves_version_0`, the quarantine, newer-blob and restart cases); the capture's store migrated, idempotent, 35 query outputs identical before and after (M2c-capture.md §7.2). storage-format.md's status line still said "subject to the user's approval": corrected in this commit |
+| M2c: format v1 frozen with golden and migration tests | met | Merged 86202081 (2026-10-13), approved (DEC-133, FZ-1 to FZ-6); goldens `crates/perfy-store/tests/golden/schema-v1.sql` and the blob goldens (stage v0-v3, process blocks v0-v3, session summaries v1-v2, chunk, ticks, rollups); migration tests `migrate_tests.rs` (`every_golden_moves_to_the_current_version_with_the_same_values`, `a_v0_database_moves_to_v1_once_with_the_same_values`, `a_crash_in_the_schema_step_leaves_version_0`, the quarantine, newer-blob and restart cases); the capture's store migrated, idempotent, 35 query outputs identical before and after (M2c-capture.md §7.2). storage-format.md's status line still said "subject to the user's approval": corrected in this commit |
 | M2a open note: EMI read time over the 20 ms lane budget under load | resolved by design; re-measured | The power provider runs on a 1 s lane of its own since 4137140f (2026-10-04, BC-09; test `os_the_power_provider_runs_on_its_own_one_second_lane`): the 20 ms fast-lane budget no longer applies; a sample is LATE after 300 ms and hung after 2 s (sensors.md §14). Re-measured 2026-10-16 under 100 % CPU load (`hw_emi_sequential_and_parallel_read_latency`, 40 reads of the 16 meters each, twice): sequential median 91 and 127 ms, p90 212 and 204 ms, maximum 309 and 246 ms; read from 16 threads at once: median 59 and 52 ms, p90 133 and 139 ms, maximum 255 and 187 ms. The provider reads the meters one after the other (`power.rs` `sample`), so under full load about 1 read in 80 passed the 300 ms LATE limit (1 of 80 measured). Not measured today: an idle machine (the 2026-10-04 figure was 0.467 ms of CPU per sample, overhead.md §2) |
 
 ### 1.2 Verdict per row
@@ -166,7 +166,7 @@ Reality, streaming apps), what exists, risks, effort and the options A build (Me
 exceptions to the loader and mitigation rules, an API Meta stopped supporting on 2022-08-31), B drop, C drop
 headset timing and fix the existing VR path (5-8 commits, no new gate). Recommendation: C. No implementation. Two
 defects of the existing path are recorded there: VRS-F01 (Major, only Meta Link is detected as VR) and VRS-F02
-(Minor, PresentMon still captures a VR game whose frames are dropped). The M8 row waits for the user's pick
+(Minor, PresentMon still captures a VR game whose frames are dropped). The M8 row waits for a pick
 (question 1 of the report).
 
 ## 5. M5 LB: the findings of the 0.1.228 live audit against today's code
@@ -234,8 +234,8 @@ in the other track's pages); 0 obsolete.
 | M2b | yes, with the same two acceptances | as M2a |
 | M6b | yes | offline = online on every fixture, the later ones included (§2) |
 | M0b.7 | the document part, yes | the row's "machine profile used by the `hw` tier" is not met (§3, §1.3 action 2) |
-| M8 | no | the VR spike report is written; the row waits for the user's pick of option A, B or C (§4) |
-| M5 | no | LB re-checked (§5): 5 open findings in the parked History, LB-06 and two other questions for the user (§5.2), LB-12 and LB-16 parts in the other track's pages |
+| M8 | no | the VR spike report is written; the row waits for a pick of option A, B or C (§4) |
+| M5 | no | LB re-checked (§5): 5 open findings in the parked History, LB-06 and two other questions (§5.2), LB-12 and LB-16 parts in the other track's pages |
 
 New next-step candidates found by this run: §1.3 actions 1 to 5, the capabilities.md §10 open points, the VR report's
 actions 1 to 7 (VRS-F01, VRS-F02), §5.2 questions 1 to 3, and the M8 test

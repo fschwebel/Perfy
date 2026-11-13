@@ -61,7 +61,7 @@ pub const LIGHT: [Color32; COUNT] = [
     Color32::from_rgb(0xc2, 0x50, 0x24),
 ];
 
-/// The Timeline's workload colours on the dark theme (LC-17, user report 2026-10-15: the Workload lane drew every
+/// The Timeline's workload colours on the dark theme (LC-17, reported 2026-10-15: the Workload lane drew every
 /// workload in one grey), by workload code 1 to 8 (analytics.md section 4: VR, Game, Build, AI, virtual machine,
 /// Media, Other, Render): muted violet, teal, olive, sand, slate, mauve, sage and plum (DEC-172), another family than the saturated resource
 /// hues of the Limited by lane (CPU blue, GPU orange, memory green, disk purple, network vermillion), so that no

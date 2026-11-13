@@ -1,4 +1,4 @@
-//! "Save the report" on the Hardware support card (HW-REPORT-BUTTON, user pick 2026-10-15): the window writes the
+//! "Save the report" on the Hardware support card (HW-REPORT-BUTTON, decided 2026-10-15): the window writes the
 //! same redacted Markdown report as `perfy report` ([`crate::cli::report::render`]) from the service's `Advice`
 //! answer (asked over the window's session, off the UI thread, with its time-outs) and the last `Status`, into the
 //! user's Documents folder as a new file `perfy-report-<local date>-<time>.md`; a taken name gets `-2`, `-3`, ...

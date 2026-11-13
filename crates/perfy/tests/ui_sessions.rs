@@ -366,7 +366,7 @@ fn a_long_session_heading_is_cut_inside_the_narrowest_window() {
     }
 }
 
-/// LE-20 (the user's decision U34 A): one display unplug is one row per device, "Display ... removed: ...", not one
+/// LE-20 (decision U34 A): one display unplug is one row per device, "Display ... removed: ...", not one
 /// line per inventory key with "... -> not recorded" (9 events, 7 of them "not recorded"); the display count keeps
 /// its row. In the session's events and in the range's, in both themes.
 #[test]

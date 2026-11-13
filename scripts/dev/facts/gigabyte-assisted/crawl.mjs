@@ -3,7 +3,7 @@
 // the motherboard list pages, then each in-scope board's specification page and support page (BIOS tab),
 // saving the rendered HTML under target\facts\gigabyte\raw\. Developer tool: never ships, never runs in Perfy.
 //
-// Limits (the user's decision of 2026-10-06; see scripts/dev/facts/README.md, "Gigabyte (assisted session)"):
+// Limits (decision of 2026-10-06; see scripts/dev/facts/README.md, "Gigabyte (assisted session)"):
 // installed Google Chrome through playwright-core, headed, persistent profile under target\facts\gigabyte\
 // profile\; no stealth, no fingerprint, User-Agent, navigator or WebGL change, no automation-flag hiding, no
 // proxy, no CAPTCHA service; interactive console only, a start confirmation, a pause on every challenge or

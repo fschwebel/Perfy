@@ -1,4 +1,4 @@
-# Full-tier tests (item 233, the user's choice of 2026-11-12): each took more than 20 s in the per-commit gate (the
+# Full-tier tests (item 233, decided 2026-11-12): each took more than 20 s in the per-commit gate (the
 # gate of 2026-11-12 on 32 logical CPUs, time in seconds after the name). `cargo xtask check` leaves them out;
 # `cargo xtask check --full` runs them, at the integration of parallel work, at the end of each series and before a
 # release package is built (AGENTS.md section 2). One test per line: `<binary id> <test name>` as nextest prints it.

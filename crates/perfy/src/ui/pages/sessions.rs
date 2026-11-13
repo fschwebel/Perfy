@@ -683,7 +683,7 @@ pub fn render_split(
     (!parts.is_empty()).then(|| format!("Rendered on: {}", parts.join(", ")))
 }
 
-/// The rows of `events`, newest second first (LE-20, the user's decision U34 A; U24 a): the changes of one second
+/// The rows of `events`, newest second first (LE-20, decision U34 A; U24 a): the changes of one second
 /// grouped per device as Advice and Compare list them ("Display LS32R75 removed: 3840 x 2160, 60 Hz" in place of
 /// one line per inventory key, seven of them "... -> not recorded"); annotations and runs keep a row each. The texts
 /// are escaped.

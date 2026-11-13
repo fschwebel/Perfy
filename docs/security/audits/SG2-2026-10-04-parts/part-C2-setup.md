@@ -300,7 +300,6 @@ No Critical or Major findings.
 - Location: `crates/perfy-broker/src/setup/jobs.rs:116-129`; SG2-40 regex.
 - Finding: accounts whose SID is `S-1-12-1-...` (Entra ID sign-in) fail the S-1-5-21 shape, by design of SG2-33/40.
 - Evidence: `reader_shapes` refuses `S-1-12-1-1-2-3-4`.
-- Impact: none on this machine if the user's account is local or a Microsoft account (S-1-5-21) *(the user's account
-  type is not checked here)*. Recorded for context.
+- Impact: none for a local or a Microsoft account (S-1-5-21). Recorded for context.
 - Recommended fix: none needed now.
 - Bug class: none.

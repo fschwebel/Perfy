@@ -405,7 +405,7 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   registries, for a small estimated gain (0.8-1.1 B/sample against about 1.37 for simpler codecs). M2c measures pco 1.x
   in a scratch crate outside the workspace; it is proposed only if it cuts the projected one-year size by at least
   30 %, after full audits of pco, better_io, dtype_dispatch and rand_xoshiro and delta audits of half and zerocopy, and
-  with the user's approval (B9).
+  with approval (B9).
 
 ## 9. Resolution table and compression targets
 

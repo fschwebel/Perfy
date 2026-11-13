@@ -7,10 +7,10 @@ reasons and power limits read through PawnIO IntelMSR (`read_msr` only), family-
 built on synthetic layouts and a fake IntelMSR module. Two machine-specific defaults in the classifier are wrong on
 other CPUs today (CS-F01, CS-F02).
 
-Status: design, 2026-10-15 (the user's request of 2026-10-15: "support more hardware, especially non-3D Ryzen and Intel
-CPUs; take into account their specificities, and have relevant advice"). Not implemented. Decisions CS-D1 to CS-D8
-(§10) carry a recommendation each; the implementation tracks of §9 follow the recommendations until the user picks
-otherwise.
+Status: design, 2026-10-15 (goal of 2026-10-15: support more hardware, especially non-3D Ryzen and Intel CPUs,
+taking into account their specificities, with relevant advice). Not implemented. Decisions CS-D1 to CS-D8
+(§10) carry a recommendation each; the implementation tracks of §9 follow the recommendations until another
+option is picked.
 
 ## 1. Scope, sources and constraints
 
@@ -43,7 +43,7 @@ otherwise.
 
 ### 1.1 Server processors
 
-The user's decision of 2026-11-09 (PROGRESS.md next step 59): server CPUs are in scope, starting with the Xeon
+Decided 2026-11-09 (PROGRESS.md next step 59): server CPUs are in scope, starting with the Xeon
 Platinum 8259CL of the AWS g4dn machines of the T4 sessions (#170: Windows Server 2025 in a virtual machine with 4 of
 the processor's 48 logical processors).
 
@@ -468,12 +468,12 @@ A missing `kind` (snapshots written before this change) is read as `ccd` on AMD 
   whose groups are `p_cores` and `e_cluster` (an AMD part with Zen 4c or Zen 5c cores that Windows reports in two
   efficiency classes: on a Ryzen AI 9 HX 370 a Zen 5 CCX with 16 MiB of L3 and a Zen 5c CCX with 8 MiB *(from
   knowledge)*) has no V-Cache CCD, so no `x3d_misplaced` and no X3D step; groups without kind facts keep the relative
-  rule. Open, for the user: the same part reported in one efficiency class gives two `ccd` groups whose L3s still
+  rule. Open: the same part reported in one efficiency class gives two `ccd` groups whose L3s still
   differ; applying the 64 MiB bound of the marks to placement too is the amendment of CS-D3 that waits for the
   user's confirmation.
 - D13 on a part with two core types that is not Intel (PG-05) uses neutral names, "two types of core", "the faster
   cores" and "the slower cores", at Medium: the effect of Game Mode and the power plan on AMD's two core types is
-  known from Intel's hybrid parts only. The final labels of AMD's two core types are the user's question Q5 (platform
+  known from Intel's hybrid parts only. The final labels of AMD's two core types are open question Q5 (platform
   gaps); the window's neutral fallback for such groups is "Core group N" (the window's part of PG-05).
 - The window and the inventory text mark V-Cache wherever the L3 facts say so: on an AMD CPU (`cpu.vendor` =
   `AuthenticAMD`), a group whose L3 is at least 64 MiB [P] carries "(V-Cache)". No non-X3D Ryzen CCD has more than
@@ -848,8 +848,8 @@ before each commit.
 4. The effective power mode: the collector's `power` source stores it as `power.effective_mode`
    (`EFFECTIVE_POWER_MODE_V2`, LAP-03, sensors.md §18; LAP-T16 keeps it in the collector unless session 0 never
    reports Game Mode). The power-mode setting fact `power.mode` that D13 and GAME.ecores read is LAP-09, after the
-   user's choice of its source (LAP-D4, DEC-164).
-5. Facts refresh with network (after the user's approval): CPU specifications, Intel default profiles, the Raptor
+   choice of its source (LAP-D4, DEC-164).
+5. Facts refresh with network (after approval): CPU specifications, Intel default profiles, the Raptor
    Lake microcode revision and list; remove the *(unverified)* marks that it confirms.
 6. Tester reports T1-T9 (C-D7), first T2 and T5 on a Raptor Lake or Arrow Lake machine, T8 on a Zen 3 or Zen 4
    machine.

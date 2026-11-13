@@ -306,7 +306,7 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 
 ### D11 SSD fill level
 
-- Next step 47 (SSD-FILL, the user's request of 2026-10-14). An SSD writes fast into a cache of fast flash taken
+- Next step 47 (SSD-FILL, 2026-10-14). An SSD writes fast into a cache of fast flash taken
   from its free space; on most TLC and QLC drives that cache shrinks as the drive fills, so long writes on a nearly
   full drive run at the slower native speed of its flash. Module `perfy_analyze::advice::ssd`.
 - Inputs (`Telemetry::drive_writes`, read by `perfy-collector`'s `advice_drive`): per physical disk with a
@@ -503,7 +503,7 @@ session. MEDIA, VM and OTHER have no workload-specific rules in v1; their time c
   step names the upscaler of the primary GPU's vendor with FSR, which runs on any card (PG-10): "Enable FSR
   (upscaling) ..." on AMD, "Enable DLSS or FSR ..." on NVIDIA, "Enable XeSS or FSR ..." on Intel, and "Enable
   upscaling (FSR, DLSS or XeSS) ..." for another vendor or an unknown GPU.
-- Board power limit (`GAME.gpupower`, #80, module `advice::workload_gpu`; the user's choice of 2026-10-16, wording
+- Board power limit (`GAME.gpupower`, #80, module `advice::workload_gpu`; decided 2026-10-16, wording
   W2 with the rollback sentence of W3, GP-01 to GP-07 of the retired review note [gpu-power-tag](review-notes/RETIRED.md)): with the
   evidence minimum met, the GPU `power` tag (#79) on ≥ 20 % of GAME time [P] and the hotspot limit (`thermal` tag)
   on less than 10 % of those seconds [P] → an information item (state ok, no step, no purchase, not counted in "To
@@ -627,7 +627,7 @@ session. MEDIA, VM and OTHER have no workload-specific rules in v1; their time c
   plateau rule takes a missing temperature for one below the limit, so the cross scan counts the inferred seconds
   whose package temperature and its limit were read (`CrossDay::probable_read`, `probable_temp`; N3V-F05: a stored
   `cpu.temp.limit` or `cpu.htc.limit`, or the CPU facts table's TjMax, as the rule needs both); below 90 % [P] of them, or
-  without the scan (N3A-F03, user decision 2026-10-15): "a power or temperature limit probably held the all-core
+  without the scan (N3A-F03, decided 2026-10-15): "a power or temperature limit probably held the all-core
   clock: ... its temperature was not read, so Perfy cannot tell the two apart" (without the scan's rows "whether its
   temperature was read could not be checked", N3V-F06), confidence Low (its score a Low item's), the ceiling names a
   higher power limit and a cooler that removes more heat, and a note names the temperature sources. No
@@ -689,11 +689,11 @@ retail board name, so its BIOS fact is matched by system manufacturer plus the k
 
 | Vendor | `system.manufacturer` | Key (inventory) | Catalog | Rows |
 |---|---|---|---|---|
-| Dell | starts with `Dell` | system ID, 4 hexadecimal digits (`system.sku`, SMBIOS type 1 SKU) | `downloads.dell.com/catalog/CatalogPC.cab` (Authenticode, signer Dell Technologies Inc.) | 610 systems as of 2026-10-06; robots.txt disallows the catalog, fetched with the override the user approved (DEC-113) |
+| Dell | starts with `Dell` | system ID, 4 hexadecimal digits (`system.sku`, SMBIOS type 1 SKU) | `downloads.dell.com/catalog/CatalogPC.cab` (Authenticode, signer Dell Technologies Inc.) | 610 systems as of 2026-10-06; robots.txt disallows the catalog, fetched with the override approved in DEC-113 |
 | HP | `HP`, or starts with `HP ` or `Hewlett-Packard` | platform ID, 4 hexadecimal digits (`board.product`) | HP Image Assistant `platformList.cab` (Authenticode) and `ftp.hp.com/pub/pcbios/<ID>/<ID>.xml` | 322 platforms, 320 with a BIOS release, as of 2026-10-06 |
 | Lenovo | `LENOVO` | machine type, first 4 characters of `system.product` | CDRT `catalogv2.xml` (XML signature), Think-branded products only | 1,323 machine types, 1,320 with a BIOS release, as of 2026-11-12 |
 
-- Scope: Dell and HP systems released from 2020 on, Lenovo models released from 2017 on (user decision
+- Scope: Dell and HP systems released from 2020 on, Lenovo models released from 2017 on (decided
   2026-11-12, item 224). The catalogs carry no launch date, so each fetcher applies a documented heuristic
   ([scripts/dev/facts/README.md](../../scripts/dev/facts/README.md)); a few models just outside the scope pass, a few
   Lenovo desktops inside it are left out. Lenovo consumer lines (IdeaPad, Yoga, Legion, LOQ) are not in the catalog.
@@ -716,7 +716,7 @@ retail board name, so its BIOS fact is matched by system manufacturer plus the k
 - Refresh: run the fetchers (`pwsh -NoProfile -File scripts\dev\facts\fetch-<vendor>.ps1`, non-elevated; output in
   `target\facts\oem\<vendor>\`), then `cargo xtask facts`, review the diff of `oem.tsv` and commit it. A vendor without
   fresh input keeps its committed rows and as-of date. `fetch-lenovo.ps1 -Refresh` and `fetch-dell.ps1` stop at
-  robots.txt unless the override switch is passed; the user approved it for these two catalog files only (DEC-113,
+  robots.txt unless the override switch is passed; it is approved for these two catalog files only (DEC-113,
   2026-10-06), at most once per release refresh.
 
 **Retail boards (DEC-113).** Any other machine is matched by its board in the retail board facts database,
@@ -745,8 +745,8 @@ capacity for the telemetry rules.
   | Supermicro | www.supermicro.com product pages, BIOS download entries (build date in the file name) and the BIOS RSS feed (publication date of BIOS+BMC bundles) | 38 (0 / 2 / 14 / 12 / 10) | 100 % / 100 % / 100 % |
   | EVGA | www.evga.com data.json, manuals (memory, as a fixed table: EVGA no longer makes boards) and the update.bat of each BIOS package | 12 (2 / 0 / 6 / 4 / 0) | 100 % / 75.0 % / 75.0 % |
   | NZXT | support.nzxt.com Downloads and Specs articles | 11 (1 / 3 / 2 / 3 / 2) | 63.6 % / 100 % / 90.9 % |
-  | Gigabyte | none yet: www.gigabyte.com answers HTTP 403 to automated clients; the assisted browser session of `scripts/dev/facts/gigabyte-assisted` (the user's decision) writes the same input format, not run yet | 0 | - |
-  | ASRock | none yet: every host answers with an Imperva bot-protection challenge; pending sample pages from the user | 0 | - |
+  | Gigabyte | none yet: www.gigabyte.com answers HTTP 403 to automated clients; the assisted browser session of `scripts/dev/facts/gigabyte-assisted` (DEC-113) writes the same input format, not run yet | 0 | - |
+  | ASRock | none yet: every host answers with an Imperva bot-protection challenge; pending sample pages from a tester | 0 | - |
   | Biostar | none: every host (www.biostar.com.tw, www.biostar-usa.com) answers with a Cloudflare challenge; no fetcher | 0 | - |
 
 - Matching: the vendor from `board.manufacturer` (an absent manufacturer admits every vendor, any other manufacturer
@@ -1397,7 +1397,7 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   by `<version>`). The `perfy` crate compares its goldens itself (no dev-dependency on `perfy-testkit`, so
   `Cargo.lock` is unchanged); `PERFY_BLESS=1` rewrites them.
 
-### 12.7 Writing rules for item texts (bug hunt 2026-10-13, H1-13, H1-14; the user's request of 2026-10-14)
+### 12.7 Writing rules for item texts (bug hunt 2026-10-13, H1-13, H1-14; requested 2026-10-14)
 
 Every item text a user reads (title, summary, data period, steps, purchase, ceiling and notes; `user_texts` of
 `TelemetryItem` and of the day-0 `Item`) follows four rules, in this order:
@@ -1436,7 +1436,7 @@ empty; since #80 the workload property test asserts it on random summaries too. 
 without an exception (reviewed 2026-11-01: `words.rs` unchanged); the check still refuses "Raise the power limit
 slider to +10 %." and "Set the power limit to 330 W." (`workload_gpu::tests`).
 
-An item that is advised (or alerting) offers something to do (ADVICE-ACTION, user report 2026-10-15): at least one
+An item that is advised (or alerting) offers something to do (ADVICE-ACTION, reported 2026-10-15): at least one
 free step, a purchase, or an item whose steps come first. An item that has none is an observation: `evaluate` shows
 it as information (`ok`) with its finding kept and the note `NO_STEP_NOTE`, and it is not counted in "To act on" nor
 in the badge. An alert is never lowered (N3L-F06): an alert without a step is a rule bug and stays an alert.

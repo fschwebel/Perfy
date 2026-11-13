@@ -108,8 +108,8 @@ lost; it is now sent again), I2 (a comment), I5 (the inventory thread read the m
 
 | ID | Question | Decision |
 |---|---|---|
-| RS-1 | When a shortening deletes data | the first nightly maintenance at least 12 h after the change; until then the window shows what will be deleted, with Undo (the user, 2026-11-08) |
-| RS-2 | What the "hour, events, sessions" tier covers | everything except inventory snapshots and inventory changes: hour rollups, events, annotations and marks, workload sessions and labels, per-day process summaries, episodes, and image names nothing references any more (the user, 2026-11-08) |
-| RS-3 | How the broker stops its sources | it idles its helpers when no collector has listened for 60 s and restarts them when one connects; they also stop while the service is down (the user, 2026-11-08) |
+| RS-1 | When a shortening deletes data | the first nightly maintenance at least 12 h after the change; until then the window shows what will be deleted, with Undo (2026-11-08) |
+| RS-2 | What the "hour, events, sessions" tier covers | everything except inventory snapshots and inventory changes: hour rollups, events, annotations and marks, workload sessions and labels, per-day process summaries, episodes, and image names nothing references any more (2026-11-08) |
+| RS-3 | How the broker stops its sources | it idles its helpers when no collector has listened for 60 s and restarts them when one connects; they also stop while the service is down (2026-11-08) |
 | RS-4 | A corrupt settings file | recording on and All, with the reason shown in Settings and the log (technical default) |
 | RS-5 | Restarting the agent after a start | the window that sends the start launches the agent; a start from the command line leaves it to the next sign-in (technical default) |

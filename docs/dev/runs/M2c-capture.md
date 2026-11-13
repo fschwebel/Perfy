@@ -5,7 +5,7 @@ session, non-elevated, from a per-user scheduled task, so that `bench-format` ca
 machine's real data before the format freeze. Captures stay on this machine; only aggregated results are committed.
 
 Status: ended 2026-10-11T20:00:00Z (`reason=end_time_reached`); ran from 2026-10-04T19:22:20Z, registered by the
-orchestrator under the user's approval (2026-10-04) with the release collector built at 5b7fdd2. Both tasks were
+orchestrator, approved 2026-10-04, with the release collector built at 5b7fdd2. Both tasks were
 removed with `capture-task.ps1 -Unregister` on 2026-10-12 (§3).
 
 ## 1. Command
@@ -206,7 +206,7 @@ order; each code change is its own commit through the gate.
    targets, codecs, classes, process rows, and the scaled projection.
 3. Series count of the service: the number of series of the installed collector (UI catalogue, About page) gives
    the scale of the one-year projection; the capture covers the non-elevated sources only.
-4. Decisions to take with the user, from the results (one recommendation each in the freeze report): the
+4. Decisions to take, from the results (one recommendation each in the freeze report): the
    resolution table stays or a class changes resolution (a change creates new series, storage.md §9); idle
    thinning stays; pco is not measured unless the scaled projection is above 5 GB per year (§8 requires a gain of
    at least 30 %).
@@ -225,12 +225,12 @@ order; each code change is its own commit through the gate.
 
 Frozen when: the gate passes with `SCHEMA_VERSION` 1; every blob kind has a v1 golden; the migration of the
 capture's store succeeds, is idempotent and reads back the same values; the default configuration meets the three
-§9 targets at the service's series count; the user approved the v1 format (decision recorded by the
+§9 targets at the service's series count; the v1 format is approved (decision recorded by the
 orchestrator). From then on a format change is a new blob version or a new schema step (storage-format.md §10).
 
-### 7.1 Decisions for the user (step 4), proposed 2026-10-12
+### 7.1 Decisions to take (step 4), proposed 2026-10-12
 
-From §6.2. Proposed only: the orchestrator records the user's picks as decisions; nothing below is decided.
+From §6.2. Proposed only: the orchestrator records the picks as decisions; nothing below is decided.
 
 | ID | Question | Options | Recommendation |
 |---|---|---|---|
@@ -241,7 +241,7 @@ From §6.2. Proposed only: the orchestrator records the user's picks as decision
 | FZ-5 | Is process blob version 3 (PROC-CODEC, 612a628) the v1 reference? | A: yes, v1 freezes with process blob v3. B: freeze with v2 and add v3 later as a new version (allowed after the freeze, storage-format.md §10). C: drop v3 | A: -31.8 % of the process bytes on the capture (5.07 to 3.46 B per row), decode faster, encode 0.1 s per 4 h block; the migration re-encodes the stored blocks anyway. The steady-state gain is small (process blobs are kept 30 days: about 1.2 MB a day, 35 MB in all on this machine) and B costs a second migration later |
 | FZ-6 | When does the file become `perfy.db` (checklist step 5)? | A: in a follow-up commit after tonight's tracks are integrated: `datadir::DB_FILE`, `perfy-collector migrate` moving the file after the v0 to v1 step, the UI, docs and tests (29 files in `perfy-collector`, `perfy`, `perfy-model`). B: keep `perfy.v0.db` as the name of v1. C: rename now, in the freeze commits | A: the rename crosses crates that other tracks change tonight; B leaves a misleading name in the data folder for good. Decided A (DEC-133) and done in the commit "FZ-6 Name the v1 store perfy.db and move an existing perfy.v0.db at start": `datadir::DB_FILE` is `perfy.db`; the host (under `perfy.lock`, before the schema step) and `perfy-collector migrate` move `perfy.v0.db` to `perfy.db` after a log checkpoint (details and tests: storage.md §13). The names in sections 3, 4 and 7.2 are those of the capture at the time |
 
-### 7.2 Freeze steps 5 and 6, prepared 2026-10-12 (awaiting the user's approval)
+### 7.2 Freeze steps 5 and 6, prepared 2026-10-12 (awaiting approval)
 
 - Step 5, on branch `wt/n1-t4` (not on `main` until the approval): `SCHEMA_VERSION` 1 with the objects of v0
   (`schema-v1.sql`, the same text as `schema-v0.sql`); the step from v0 to v1 in `SCHEMA_STEPS` (objects checked

@@ -135,7 +135,7 @@ exists yet (`crates/perfy-elevated-tests/src/lib.rs` contains the V9 staging tes
 - Evidence: `ls docs/hardware` fails at 2bbe1f1. The results exist (read-only, 2026-10-04): virtual account with no
   group: 35 ok, 11 failed (10 PDH sets with 0x800007D5, `storage.temperature_adapter` with 0x45D); with 558: 45 ok,
   1 failed (`storage.temperature_adapter`, 0x45D); with 559: the same as 558; token privileges
-  `SeChangeNotifyPrivilege` only. The user run had the same single failure (PROGRESS.md:48).
+  `SeChangeNotifyPrivilege` only. The run on the development PC had the same single failure (PROGRESS.md:48).
 - Impact: TM-38: without the placement record, a source that needs more than the service has could later lead to
   an unreviewed privilege or group addition. From the results above, every native source used by the collector
   works as the virtual account with 558, which the MSI always grants; the risk is a missing gate record, not a
@@ -174,7 +174,7 @@ exists yet (`crates/perfy-elevated-tests/src/lib.rs` contains the V9 staging tes
 - Evidence: code paths cited above; not run *(unverified at runtime)*.
 - Impact: functional only; no security impact. The SG2-54 step "while the UI runs" needs the UI started by hand.
 - Recommended fix: add `Arguments="ui"` to the shortcut, or make `perfy.exe` without arguments open the UI; decide
-  whether the UI binary uses the Windows subsystem (a design choice for the user).
+  whether the UI binary uses the Windows subsystem (an open design choice).
 - Bug class: none.
 
 ### B2-F05 SG2-48's "doctor live token dump of the collector" is not implemented (Minor)

@@ -7,8 +7,8 @@ through the existing verified loader, and the two new metric codes stay inside t
 collector validates. One Low finding (GC-F01, documentation) fixed in the same commit; two Info items.
 
 Status: self-review of 2026-10-19 by the session that wrote d48d9d93 and finished dc310e7d, not an independent
-reviewer. The user accepted it for release 0.1.448 on 2026-10-19 and asked for an independent `security-review` of
-the same range later (next step 89). Severity
+reviewer. It was accepted for release 0.1.448 on 2026-10-19, with an independent `security-review` of
+the same range to follow (next step 89). Severity
 scale: [../../dev/report-style.md](../../dev/report-style.md#6-findings-and-severity). Corrected on 2026-11-01 after
 the independent review of the range (N4-GPUCAP-04, -06 and -10): three statements of §2, each marked there. The
 agent's handling of a failed tuning read changed after this review (N4-GPUCAP-02, [ipc.md](../../design/ipc.md)).
@@ -51,7 +51,7 @@ agent's handling of a failed tuning read changed after this review (N4-GPUCAP-02
 
 - The conversion assumes the board-power sensor range maximum is the watt value of the slider's maximum (GP-06),
   probed only on one RX 9070-family card. Where it does not hold, the cap is off by the ratio of the two, and a plausible but
-  wrong value passes the checks; the measured value takes precedence over the prior. Accepted by the user's choice of
+  wrong value passes the checks; the measured value takes precedence over the prior. Accepted by the choice of
   2026-10-16.
 
 ### GC-I02 Self-review (Info)

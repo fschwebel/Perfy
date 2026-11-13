@@ -547,7 +547,7 @@ pub(super) fn cross_power(
         not_checked,
         ("label.tags", "at a power limit"),
     );
-    // User decision 2026-10-15: kept, at low confidence. N3V-F06: the confidence is capped before `finish`, so the
+    // Decided 2026-10-15: kept, at low confidence. N3V-F06: the confidence is capped before `finish`, so the
     // item's score is that of a Low item too (it was the Medium-capped one's).
     let conf = if unknown_cause {
         mean_conf.map(|c| c.min(LOW_CAP))

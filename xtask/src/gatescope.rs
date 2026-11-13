@@ -1,4 +1,4 @@
-//! What the per-commit gate checks (items 230-233, the user's choice of 2026-11-12: "do it all").
+//! What the per-commit gate checks (items 230-233, decided 2026-11-12).
 //!
 //! The per-commit gate (`cargo xtask check`) checks what the next commit changes: the paths that differ from
 //! `HEAD` (staged, unstaged, deleted) and the new files that are not ignored. From them:

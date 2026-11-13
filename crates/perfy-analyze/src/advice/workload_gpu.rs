@@ -9,7 +9,7 @@
 //! GPU ON), and the rollups count every second that has them (N4-ANL-07): the item's share is of all the workload's
 //! time (advisor.md §6.2), not of its GPU-bound time.
 //!
-//! The item explains and does not push (the user's choice of 2026-10-16; wording W2 with the rollback sentence of
+//! The item explains and does not push (decided 2026-10-16; wording W2 with the rollback sentence of
 //! W3, docs/design/advisor.md, item `GAME.gpupower`): the power budget, not the heat, set the clock; the
 //! power limit is the user's setting in the vendor's software, with its costs (power draw, heat, fan noise), the
 //! likely gain (estimated, not measured) and how to undo it. It names no value to type, has no step and is

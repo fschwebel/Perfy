@@ -371,7 +371,7 @@ fn past(h: &egui_kittest::Harness<'static, perfy::ui::app::App>, right: f32) -> 
         .collect()
 }
 
-/// Bug class BC-2851 (LV-05, the user's pick B): a live table too wide for the page drops its Min and Max columns
+/// Bug class BC-2851 (LV-05, option B): a live table too wide for the page drops its Min and Max columns
 /// and fits, the long names cut with an ellipsis; the Max column of the storage table was outside the page and every
 /// drive name was cut to "C: Samsung…". At the narrowest window (640 points) nothing passes the window; since the
 /// side bar becomes a rail there (DEC-174) the columns fit at 640, so the dropping is checked at 520 points, as a

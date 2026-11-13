@@ -121,7 +121,7 @@ collector's `advice.txt` and the replayed-week report are unchanged in the range
 
 ### N3A-F03 X.power says the temperature stayed below its limit when no temperature was read (Medium)
 
-- Status: fixed, a6835523 (2026-10-15), option (a) by user decision: "a power or temperature limit probably held the
+- Status: fixed, a6835523 (2026-10-15), option (a) by decision: "a power or temperature limit probably held the
   all-core clock", confidence Low, below 90 % [P] of the inferred seconds with a temperature reading (BC-1610)
 - Location: `crates/perfy-analyze/src/advice/workload_cpu.rs:296-299` (inferred summary), `:380` (reason "inferred
   from power, clock and temperature"), `:333-335` (ceiling); `crates/perfy-analyze/src/tags.rs:357-361` (an unknown
@@ -147,7 +147,7 @@ collector's `advice.txt` and the replayed-week report are unchanged in the range
 
 ### N3A-F04 BUILD.cpu advises "a processor with more cores" where the socket has none (Medium)
 
-- Status: fixed, 0a4935ab (2026-10-15), option (a) by user decision: a socket per row (and the Ryzen 9 5950X for AM4),
+- Status: fixed, 0a4935ab (2026-10-15), option (a) by decision: a socket per row (and the Ryzen 9 5950X for AM4),
   a purchase only with a larger part on the same socket (BC-1620)
 - Location: `crates/perfy-analyze/src/advice/workload_cpu.rs:176-192` (`build_purchase`),
   `crates/perfy-analyze/src/advice/workload_rules.rs:2148-2152`; golden
@@ -256,7 +256,7 @@ collector's `advice.txt` and the replayed-week report are unchanged in the range
 
 ### N3A-F10 The CCD-split note uses the gaming time and has no minimum (Info)
 
-- Status: open (Info; left by user decision 2026-10-15)
+- Status: open (Info; left by decision 2026-10-15)
 - Location: `crates/perfy-analyze/src/advice/workload_cpu.rs:157-173`
 - Finding: cpu-support.md §7.3 gives the share of the main-thread-limited time; the note gives the share of the gaming
   time, and any `ccd_split_game` second adds it ("In under 0.1 % of the gaming time ..."). The note says "Confidence
@@ -265,7 +265,7 @@ collector's `advice.txt` and the replayed-week report are unchanged in the range
 
 ### N3A-F11 The SDK-limit variant of `probable_power_limit` is a measured limit treated as inferred (Info)
 
-- Status: open (Info; left by user decision 2026-10-15)
+- Status: open (Info; left by decision 2026-10-15)
 - Location: `crates/perfy-analyze/src/tags.rs:368-380`; `workload_rules.rs:859-866` (`MEASURED_POWER_LIMITS`)
 - Finding: in seconds with the SDK's PPT limit but without its PPT value, the tag compares package power with 0.97 ×
   that limit, a measured comparison. Such seconds stay in X.cooling's count (not in `MEASURED_POWER_LIMITS`) and get
@@ -274,7 +274,7 @@ collector's `advice.txt` and the replayed-week report are unchanged in the range
 
 ### N3A-F12 Family texts that differ from cpu-support.md §7.3 by documented choice (Info)
 
-- Status: open (Info; left by user decision 2026-10-15)
+- Status: open (Info; left by decision 2026-10-15)
 - Location: `crates/perfy-analyze/src/advice/workload_rules.rs:3151-3159` (X.cooling summary), `workload_cpu.rs:128-132`
   (GAME.ecores ceiling)
 - Finding: X.cooling keeps one summary for every family ("the cooler could not remove the heat fast enough") and adds a

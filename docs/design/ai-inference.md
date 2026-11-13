@@ -13,7 +13,7 @@ builds on analytics.md §4-§5 and advisor.md (AI rules)
   GPU computing (prompt processing) or reading weights (token generation)? Which resource sets the speed now, and how
   far is it from that resource's ceiling? What would raise the ceiling, free fixes first?
 - Not in scope:
-  - measuring tokens per second (the runtime reports them, user decision 2026-10-11);
+  - measuring tokens per second (the runtime reports them, decided 2026-10-11);
   - talking to the runtime (Perfy has no network access, so no local HTTP API);
   - reading runtime logs, prompts, model files or command lines (privacy: DEC-80, process image names only).
   Perfy therefore never names the model; it says "the model in ollama.exe".

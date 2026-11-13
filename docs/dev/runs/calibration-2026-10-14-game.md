@@ -1,7 +1,7 @@
 # Calibration evidence: a capped game on 2026-10-14
 
 One hour of real play recorded by the installed collector, used as calibration evidence for the frame-limiter rule
-(DEC-150). The user confirmed afterwards that the game was capped at 60 fps on a 60 Hz display.
+(DEC-150). It was confirmed afterwards that the game was capped at 60 fps on a 60 Hz display.
 
 Status: evidence for DEC-150 (fixed).
 
@@ -25,7 +25,7 @@ which the Advice page would have turned into CPU_1T advice. The right label is c
 
 ## Missing advice
 
-The user noted that no display upgrade was advised. GAME.display reads CAPPED seconds, and nearly all of this hour was
+No display upgrade was advised, which was noted. GAME.display reads CAPPED seconds, and nearly all of this hour was
 labelled LIMITED; its headroom comes from idle frame time, which a spin-waiting limiter hides (median 0.01). With the
 GPU busy 14.4 of 16.7 ms, the card could deliver about 70 fps: a higher-refresh display would give up to about 15 % more
 frames before the card limits.

@@ -478,8 +478,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 - **Class**: a personal or machine identifier leaves the machine or enters the repository: in committed files,
   outbound requests, logs, exports, reports or build artefacts.
-- **Seen in**: critic journal: during planning research, 15 crates.io API requests carried a User-Agent containing the
-  user's e-mail address (later requests used a generic agent); reviews (A11, VR-04): fixtures carry SMBIOS UUID and
+- **Seen in**: critic journal: during planning research, 15 crates.io API requests carried a User-Agent containing a
+  personal e-mail address (later requests used a generic agent); reviews (A11, VR-04): fixtures carry SMBIOS UUID and
   serials, disk serials, MAC addresses, interface GUIDs, SIDs and user names in paths; `.wixpdb` files and Rust panic
   paths embed local paths; .NET CLI telemetry sends a hashed MAC address.
 - **Search**: `cargo xtask leakcheck`; `rg -n -i 'User-Agent|Invoke-WebRequest|Invoke-RestMethod|curl ' scripts xtask`;
@@ -492,7 +492,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (N4-TLS-02, N4-TLS-05, N4-W2P-04). Where one matcher can stop inside a name that another would take further,
   ask which runs first (`Redaction::apply`: a given profile and the `\Users\<name>` folder, the longer wins).
   Standing exceptions: two apostrophes or an apostrophe before a space still end a profile folder's name in both
-  scanners (a question for the user, with SG2-B1-F06); `rg -n SilentlyContinue scripts/dev` hits in
+  scanners (an open question, with SG2-B1-F06); `rg -n SilentlyContinue scripts/dev` hits in
   `process-mitigations.ps1` and `render-icon.ps1` are not instances.
 - **Prevention**: scrub before commit; leakcheck in V1; redaction by default in reports and exports; generic
   User-Agent; telemetry opt-outs (`DOTNET_CLI_TELEMETRY_OPTOUT=1`); identifiers read at run time and never stored
@@ -1550,8 +1550,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy-win` `helper::tests::os_a_helper_of_the_broker_set_loads_ole32_and_user32` (the real
   set), `helper::tests::os_measure_what_a_helper_inherits`, plus the `rmsdk` console test of BC-78.
 - **Instances**:
-  - SG3B-F02 2026-10-04: the broker and its rmsdk helper (the Win32k disable left `BROKER_MITIGATIONS`; a decision
-    for the user, security-architecture.md §5).
+  - SG3B-F02 2026-10-04: the broker and its rmsdk helper (the Win32k disable left `BROKER_MITIGATIONS`; an open decision,
+    security-architecture.md §5).
 
 ### BC-90 Job accounting read only after the job's process was terminated
 
@@ -3024,7 +3024,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: every place that runs or recommends running a package: `rg -n "msiexec|OpenPackage|double-click"`
   over `scripts/`, `xtask/`, `docs/install.md` and `docs/design/architecture.md` §7; for each, where the package
   lies and whether the run can install (OpenPackage sessions never register a source).
-- **Prevention**: staged steps run `msiexec` only from the admin-only staging folder. Decision reversed by the user
+- **Prevention**: staged steps run `msiexec` only from the admin-only staging folder. Decision reversed
   (DEC-115, 2026-10-06): a double-clicked upgrade runs from any folder; M3b.20 removed the type 19 guard
   `PerfyRefuseUserWritableSource` (in place M3b.17 to M3b.20), and the residual risk is accepted as AR12 (threat
   TM-84, architecture.md §7.5: embedded cabinet, complete cached package, no custom action on repair). MSI-T16
@@ -3034,7 +3034,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   M3b.20: `a_double_clicked_upgrade_runs_only_from_the_admin_only_folder`.
 - **Instances**:
   - M3b.17 2026-10-06: `installer/perfy.wxs` (prevented before it shipped).
-  - M3b.20 2026-10-06: the guard removed by the user's decision (DEC-115); staged steps and dev scripts unchanged.
+  - M3b.20 2026-10-06: the guard removed by decision (DEC-115); staged steps and dev scripts unchanged.
 
 ### BC-275 A NULL DACL read as an empty access section
 
@@ -3148,8 +3148,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a binary shows or sends the version of its Cargo crate (`env!("CARGO_PKG_VERSION")`, the workspace
   version that never changes), while the package that installed it carries its own product version; every package
   then reports the same version, and the IPC build id cannot tell two packages apart.
-- **Seen in**: 2026-10-06: with 0.1.134 the About page, `--version` and the report header showed
-  0.1.0; SG2 finding B1-F08 had noted that the build id was the workspace version only.
+- **Seen in**: 2026-10-06: with 0.1.134, the About page,
+  `--version` and the report header showed 0.1.0; SG2 finding B1-F08 had noted that the build id was the workspace version only.
 - **Search**: `rg -n 'CARGO_PKG_VERSION|BUILD_ID' crates xtask scripts`, and the version texts of `--version`,
   start logs, diagnostics and reports. Not changed: `perfy-probe`, `xtask` `dev_version`, `broker/server_tests.rs`.
 - **Prevention**: one definition, `perfy_model::build` (`PRODUCT_VERSION`, `COMMIT`, `BUILD_ID`,
@@ -3304,7 +3304,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   width its content does not fit (grids and single-line rows do not wrap); egui lets the content run on, so it is
   drawn over the next column, or it widens the page's vertical scroll area past the window and every full-width
   widget with it.
-- **Seen in**: 2026-10-09, user report on 0.1.143 ("when the width is of a specific size, 2 columns overlap"): Now's
+- **Seen in**: 2026-10-09, observed in use on 0.1.143 (2 columns overlapped at a specific width): Now's
   GPU card table ran into the CPU card's column, History's legend table ran past the window, the CPU heat strip's
   caption widened the page, and Sensors' source identifier covered the name.
 - **Search**: `rg -n 'columns\(|horizontal_top|horizontal\(' crates/perfy/src/ui`, and for each, whether a part
@@ -3736,7 +3736,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 - **Class**: a page shows a range that ends now, asks the collector for it when a setting changes, and keeps that
   answer while the clock moves on, so the visible range drifts behind the present and its right side stays empty.
-- **Seen in**: 2026-10-10, user report: after 10 minutes the Timeline's 15-minute view was two-thirds empty; the
+- **Seen in**: 2026-10-10, observed in use: after 10 minutes the Timeline's 15-minute view was two-thirds empty; the
   page asked again only on a change of span, workload or connection, or on Refresh.
 - **Search**: the pages that query a range ending at the clock (`range_end`, `clock.now_utc()` in a request) and
   how each asks again: History follows live data (UIR-27), the health section asks every 5 s
@@ -5658,7 +5658,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 - **Class**: a table whose values are live cells (`widgets::live::cell`, right-aligned in a fixed width) has plain
   left-aligned headings, so heading and values end at different edges.
-- **Seen in**: CPU-UI-1 (user report), 2026-10-13: the Min, Max and Value headings of the Now tables.
+- **Seen in**: CPU-UI-1 (observed in use), 2026-10-13: the Min, Max and Value headings of the Now tables.
 - **Search**: `rg -n "strong\(\)" crates/perfy/src/ui/pages/now`: every heading row in a grid whose rows use
   `widgets::live::cell` or `value_cell`. Left as they are (no common right edge): the scheduler table and the
   per-core "CPU a" columns.
@@ -5704,7 +5704,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a list whose length grows with the data (up to thousands of rows) sits in a `ScrollArea` with a fixed
   `max_height` inside the page's scroll area, so the wheel scrolls the list or the page depending on the pointer and
   the list is impractical to browse.
-- **Seen in**: TL-RUNS-SCROLL (user report), 2026-10-12: the Timeline Runs section, up to 4096 runs in 360 points.
+- **Seen in**: TL-RUNS-SCROLL (observed in use), 2026-10-12: the Timeline Runs section, up to 4096 runs in 360 points.
 - **Search**: `rg -n "max_height\(" crates/perfy/src/ui`. Left as they are by design: the History legend table (at
   most `TABLE_ROWS` rows), the History picker list (modal-style, with a search field), the Timeline classifier
   trace (collapsed, a monospace log).
@@ -5724,7 +5724,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Seen in**: 2026-10-13 (N1 STALE-REPLY made it unnecessary): `PipeSource::fail` dropped the client on a time-out and
   `Session::busy` closed the source, because a late reply would have been taken for the next request's answer.
 - **Search**: `rg -n "self.client = None|disconnect\(" crates/perfy/src/ui/source`. Stays: `Session::lose` and the
-  `Reconnect` command (real losses and the user's request).
+  `Reconnect` command (real losses and an explicit request).
 - **Prevention**: a time-out keeps the pipe (only `Closed` and `NotRunning` drop the client; a write time-out is
   `Closed` already because it may leave a partial frame); the session reads only the live frames until its backoff
   is over and sends `Event::Recovered` when the service answers.
@@ -5851,7 +5851,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a window opens at a fixed size and the position the system picks, or at a place stored on another day,
   without asking where the monitors are now: it ends partly off screen (1280 x 800 points at 150 % on a smaller work
   area), under the taskbar, on a monitor that is gone, or at the size of another monitor's scale.
-- **Seen in**: user report, 2026-10-13: the window opened at 1280 x 800 points at the cascade position and ended
+- **Seen in**: observed in use, 2026-10-13: the window opened at 1280 x 800 points at the cascade position and ended
   partly off screen at 150 % scaling.
 - **Search**: `rg -n "with_inner_size|with_position|OuterPosition|InnerSize|ViewportBuilder" crates` and every place
   or size read from `ui.toml`. Standing exception: the gallery keeps a fixed 1280 x 800 window (deterministic
@@ -7258,7 +7258,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 - **Class**: a value whose unit comes from an optional user setting is shown as a bare number when the setting is
   empty, while the setting's field shows a hint that reads like a default.
-- **Seen in**: 2026-10-15, user report: the estimated power's cost read "about 0.43" on Now (price set, unit empty;
+- **Seen in**: 2026-10-15, observed in use: the estimated power's cost read "about 0.43" on Now (price set, unit empty;
   the Settings hint showed "EUR").
 - **Search**: `rg -n "hint_text|price_unit" crates/perfy/src/ui` (every user-provided unit or label). No other
   user-provided unit exists.
@@ -7336,7 +7336,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   the UI clock and the newest sample the window holds, when that sample does not describe the current service yet:
   the service replays its 15-minute live ring from the oldest frame on every subscription (ipc.md §6.5), and between
   "Reconnect" and the connection the previous values stay and age. The age reads as a service fault.
-- **Seen in**: 2026-10-15, user report: Settings, Reconnect, the top bar read "label stale (435 s)". Reproduced in
+- **Seen in**: 2026-10-15, observed in use: Settings, Reconnect, the top bar read "label stale (435 s)". Reproduced in
   `crates/perfy/tests/ui_reconnect.rs`.
 - **Search**: `rg -n "stale|data_age|micros_since|\.age\(|last_valid_tick|asked_at|ASK_EVERY" crates/perfy/src/ui`,
   then, for each hit, whether it reads the live rings or a timestamp that belongs to a connection
@@ -7359,7 +7359,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 - **Class**: a file that a check needs to be non-empty carries a placeholder ("- Nothing yet."), and the window draws
   the file as it is, so the placeholder reads as an empty section in the product.
-- **Seen in**: 2026-10-15, user report: Settings, About, Changelog listed "Unreleased / Nothing yet.".
+- **Seen in**: 2026-10-15, observed in use: Settings, About, Changelog listed "Unreleased / Nothing yet.".
 - **Search**: `rg -n "Nothing yet|placeholder" CHANGELOG.md docs crates/perfy/src xtask/src installer`. Only the
   changelog (`xtask/src/changelog.rs` needs 1 to 12 bullets in `Unreleased`).
 - **Prevention**: text compiled into the window from a file that a check shapes goes through a filter that drops what
@@ -7374,7 +7374,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a tile or card draws the history of the entity that is highest (busiest, hottest) in the current frame,
   so the plotted history changes entity whenever the ranking changes; and a chart without a labelled axis cannot be
   read as a time series.
-- **Seen in**: 2026-10-15, user report: the Storage tile's sparkline; `strip::storage` took the drive with the
+- **Seen in**: 2026-10-15, observed in use: the Storage tile's sparkline; `strip::storage` took the drive with the
   highest current active time every frame.
 - **Search**: `rg -n "max_by|\.max\(\)|busiest" crates/perfy/src/ui/pages/now` against tiles that pick one entity. Kept:
   GPU (`primary_gpu` ranks by kind, VRAM, vendor sensors, mean load), CPU, Memory, Network, Frames, Power.
@@ -7777,7 +7777,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: advice built on a fact that the user changes in Windows (a service started, a power plan selected) is
   computed from the hourly inventory snapshot, and Refresh asks for the result the service kept (up to 10 minutes
   old), so the advice stays after the fix and states the snapshot's state as the present.
-- **Seen in**: 2026-10-15, live audit 0.1.352 LC-06 and a user report: D5 said "Start the amd3dvcacheSvc service" for
+- **Seen in**: 2026-10-15, live audit 0.1.352 LC-06 and observed in use: D5 said "Start the amd3dvcacheSvc service" for
   a service running for minutes, and Refresh did not discard the advice.
 - **Search**: `rg -n "g.need|g.note" crates/perfy-analyze/src/advice` (every inventory key a rule turns into an action
   the user performs) against the families that `perfy_collect::inventory::refresh_volatile` and the agent's facts read
@@ -7801,7 +7801,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 
 - **Class**: a rule ends in the advised state but gives no free step, no purchase and no item to wait for, so the
   user reads a finding as advice and cannot act on it.
-- **Seen in**: 2026-10-15, user report: "Advised: Main thread limits the game ..." with no step. GAME.cpu1t on an X3D
+- **Seen in**: 2026-10-15, observed in use: "Advised: Main thread limits the game ..." with no step. GAME.cpu1t on an X3D
   part added no step when Windows lists the game and the X3D configuration is in place.
 - **Search**: `rg -n "State::Advised;|Phase::Advised" crates/perfy-analyze/src/advice` against the branches that push an
   action; the replayed fixtures through the `NO_STEP_NOTE` text in the goldens. X.power on Intel and AMD is information
@@ -7821,7 +7821,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a live chart whose drawn history is not a fixed function of the past: its value scale follows the
   extremes of the visible window, its samples are aggregated into columns placed relative to the moving window edge,
   or the series it draws is chosen again at every frame; the user sees old values move.
-- **Seen in**: 2026-10-15, user report on Now's 15-minute tile sparklines: the scale was the window's minimum and
+- **Seen in**: 2026-10-15, observed in use on Now's 15-minute tile sparklines: the scale was the window's minimum and
   maximum (`sparkline_range`), and `decimate` placed 60 columns from the window's start.
 - **Search**: `rg -n "include_y|y_bounds|sparkline_range|chart_runs" crates/perfy/src/ui` and the min/max folds next to
   them: does the range or a point's place depend on the other points or on the window's start, and is the series drawn a
@@ -7837,7 +7837,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - TILE-SCALE 2026-10-15: the tiles' value scale and column placement (no column any more).
   - TILE-DRIVE 2026-10-15: the Storage tile re-chose its drive every frame (fixed: kept until another mean is 25 %
     higher, `Model::followed_disk`; test `the_followed_drive_switches_only_for_a_clearly_busier_one_or_a_lost_one`).
-  - HISTORY-GRID 2026-11-12 (item 238, user report): Measurements' live rounds asked `now - span .. now`, and the
+  - HISTORY-GRID 2026-11-12 (item 238, observed in use): Measurements' live rounds asked `now - span .. now`, and the
     store places columns from the range's start, so every 15 s round moved every column boundary: a column's minimum
     and maximum changed for the same moment and the heat strip's empty columns moved. Fixed: a live range ends on the
     column grid counted from the epoch (`history::query::on_grid`; test `live_ranges_keep_their_columns_on_one_grid`).
@@ -7892,10 +7892,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-10-15: Now's generic cards (`domain_rows_where`), the board's inputs and fan table, the CPU card (LC-01).
   - 2026-10-15: the Components page's live values (LC-02, `components::shown`).
-  - 2026-10-15 (user input on LC-01): an unplugged drive or vanished GPU kept its 8 rows (fixed: `cards::gone`). A
+  - 2026-10-15 (observed in use, LC-01): an unplugged drive or vanished GPU kept its 8 rows (fixed: `cards::gone`). A
     single network adapter that disappears with no other series of its source keeps its rows (not told apart from a
     stalled source).
-  - 2026-10-17 (user report): the power estimate counted a disabled integrated GPU as a card without board power
+  - 2026-10-17 (observed in use): the power estimate counted a disabled integrated GPU as a card without board power
     (fixed: `power::sources` leaves out a GPU a present inventory does not list; with no snapshot it still counts);
     test `ui_power` `a_disabled_igpu_no_longer_in_the_inventory_is_no_card_of_the_estimate`.
   - 2026-11-01, live audit of 0.1.448 LE-11: History's default charts charted gone devices (fixed: `views::charts`
@@ -8260,7 +8260,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a change detector around a window of third-party activity attributes every change in the window to that
   activity, so an unrelated actor's routine change (a transient service created and deleted by its own software)
   triggers the reaction meant for the observed component: here a permanent, administrator-only disable of the source.
-- **Seen in**: 2026-10-16 (user report, step 86, after the 0.1.361 install) and the 0.1.382 staged upgrade: the PawnIO
+- **Seen in**: 2026-10-16 (observed in use, step 86, after the 0.1.361 install) and the 0.1.382 staged upgrade: the PawnIO
   helper was disabled with `UnexpectedSideEffect` because a peripheral vendor utility's transient driver service
   `<vendor>LLAccess<hex>` disappeared while the helper initialised.
 - **Search**: `rg -n "side_effects|fn diff" crates/perfy-win/src crates/perfy-broker/src` (snapshot comparisons that
@@ -8638,7 +8638,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Seen in**: SIDE-01 (laptop spec, 2026-10-31): `runtime::providers` dropped failing native factories (`wlan`,
   `nvme`, `ata`, `emi`) and the hosts dropped `presentmon` when its capture did not start.
 - **Search**: every start path that turns a factory or start error into a log line (`rg -n "not started" crates`).
-  Left as is (user decision): the broker client without the broker service (BrokerNotRunning shows in Sources).
+  Left as is (decided): the broker client without the broker service (BrokerNotRunning shows in Sources).
 - **Prevention**: a source that cannot start keeps a provider that reports its reason
   (`perfy_collect::provider::Unstarted`, built by `runtime::from_factories`).
 - **Regression test**: `perfy-collector` `host::fault_tests::os_a_source_whose_factory_fails_has_its_reason_in_the_
@@ -9282,7 +9282,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy` `ui::source_names::tests::the_crash_loop_sentence_says_perfy_keeps_restarting`.
 - **Instances**:
   - 2026-11-02: `reason_sentence(CrashLoop)` (fixed: "Perfy restarts it about once a minute").
-  - 2026-11-06 (#150): user's pick: 10 minutes between starts (`crash_loop_retry` in both supervisors; test reads it).
+  - 2026-11-06 (#150): decided: 10 minutes between starts (`crash_loop_retry` in both supervisors; test reads it).
 
 ### BC-2752 A vendor's own word for a part used for another vendor's part
 
@@ -9982,7 +9982,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a part that did not fit (BC-305) records the width it needed, keyed by the width it was offered, and the
   layout reads the record while that width does not change; a part wider only for a moment keeps the narrower layout
   until the window is resized, which a maximised window never is.
-- **Seen in**: user report on 0.1.818 (2026-11-04): "a fullscreen window doesn't create the second column"; resizing
+- **Seen in**: observed in use on 0.1.818 (2026-11-04): a fullscreen window did not create the second column; resizing
   down and up fixes it. Now's `Fit` kept the cards' needs per page width with no way out.
 - **Search**: `rg -n "request_discard|get_temp::<f32>|insert_temp" crates/perfy/src/ui`: what makes each record
   measured again, and can narrower content at the same width ever lift it? Fine: `components::value_column_width`
@@ -10002,7 +10002,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: a value's age is compared with its series' measured sampling period (the shortest gap between samples),
   and a series with one sample has none; the check falls back to "current", so a value read once hours ago still counts
   as fresh.
-- **Seen in**: user report on 0.1.818 (2026-11-04): unplugged USB drives showed many "stale: no sample for 19446 s"
+- **Seen in**: observed in use on 0.1.818 (2026-11-04): unplugged USB drives showed many "stale: no sample for 19446 s"
   lines; a one-sample read-latency series kept `Model::freshness` Fresh, so `cards::gone` did not see the drive as gone.
 - **Search**: `rg -n "period_of\(|period_us" crates/perfy/src/ui`; what does a `None` period mean at each use? Fine:
   `power::held`, `history::chart::live_tail`, `Model::first_sample_late`.
@@ -10131,7 +10131,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   than its column), and that record depends on what was drawn before (forms inside adapting parts, values, widths the
   window passed through), so one window width gives different layouts depending on the way to it, and the layout
   jumps during a resize.
-- **Seen in**: user report on 0.1.878 (2026-11-06: "columns jump around"), the third report of Now's columns after
+- **Seen in**: observed in use on 0.1.878 (2026-11-06: the columns jumped around), the third report of Now's columns after
   BC-305 and BC-2900. Reproduced by `ui_now_columns` (widen by 20 points and narrow again). Two measured loops fed
   each other: `now::Fit` and each card's `WideForm`.
 - **Search**: `rg -n "request_discard|WideForm::new|insert_temp" crates/perfy/src/ui`: does the record change a shape
@@ -10292,7 +10292,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   sample may still come), and until then draws it as present: rows or chart lines that disappear a few seconds
   later. The safe order is the reverse: leave out what has no current reading while the state cannot be judged, and
   add it when it reads.
-- **Seen in**: 2026-11-09, the user: on Now, USB sticks seen earlier showed their rows for about 10 s before
+- **Seen in**: 2026-11-09, observed in use: on Now, USB sticks seen earlier showed their rows for about 10 s before
   folding into "Not connected"; Measurements also charted them by default for those seconds (LE-11 rebuilt the
   defaults afterwards).
 - **Search**: every use of the start window (`rg -n "tone::starting|FIRST_READING_US|not_collected" crates/perfy/src`).
@@ -10398,7 +10398,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Class**: Windows Installer creates only some controls of an engine-driven dialog (the Error dialog creates only
   the buttons a message needs); a Control_Next link to a control that was not created makes the dialog fail with
   internal error 2814, so the user sees "unexpected error" instead of the message.
-- **Seen in**: 2026-11-08, the user double-clicked the 0.1.900 package on a machine without the VC runtime: instead of
+- **Seen in**: 2026-11-08, the 0.1.900 package was double-clicked on a machine without the VC runtime: instead of
   the launch condition's message, error 2814 with arguments `PerfyErrorDlg, ErrorText, A` (the seven buttons were in
   one tab cycle; Microsoft's Error Dialog page says their focus should not be linked through Control_Next).
 - **Search**: the dialogs whose controls the engine creates or drops itself (`rg -n "ErrorDialog|FilesInUse|KeepModeless" installer/perfy.wxs`) and every Control_Next of the golden tables (`installer/expected/tables.txt`, `[Control]`). Searched 2026-11-08: the Error dialog (fixed: the buttons TabSkip, no Cancel flag, as WiX's standard ErrorDlg); FilesInUse is created whole by the engine (its list is filled, not dropped); no other dialog is engine-built.
