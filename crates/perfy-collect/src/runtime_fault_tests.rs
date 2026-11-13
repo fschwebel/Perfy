@@ -1380,6 +1380,86 @@ fn a_battery_read_that_blocks_hangs_only_the_battery_source() {
     );
 }
 
+/// One ACPI thermal zone at 56.85 degrees C; the read blocks until released when `block` is set.
+struct SteadyZones {
+    block: Option<Block>,
+}
+
+impl crate::providers::thermal_zone::ZoneOs for SteadyZones {
+    fn read(&mut self) -> Result<Vec<perfy_win::pdh::Sample>, perfy_win::Error> {
+        if let Some((entered, release)) = &self.block {
+            let _ = entered.send(());
+            let _ = lock(release).recv();
+        }
+        Ok(vec![perfy_win::pdh::Sample {
+            instance: "\\_TZ.THM0".to_owned(),
+            value: 3300.0,
+            status: 0,
+        }])
+    }
+}
+
+fn zone_source(block: Option<Block>) -> Box<dyn Provider> {
+    Box::new(
+        crate::providers::thermal_zone::ThermalZoneProvider::with_os(Box::new(SteadyZones {
+            block,
+        })),
+    )
+}
+
+/// Item 241: the `pdh-tz` source (a slow lane of its own in the 5 s group) that panics, writes garbage, flaps or
+/// fails leaves the other source's value in every 1 s frame.
+#[test]
+fn a_faulty_thermal_zone_source_leaves_the_other_sources_sampling() {
+    for fault in sample_faults() {
+        let (frames, stopped) = wrapped(zone_source(None), fault.clone(), 7);
+        assert!(a_in_every_frame(&frames), "{fault:?}: {frames:?}");
+        assert_eq!(stopped.statuses[1].source, "pdh-tz", "{fault:?}");
+    }
+}
+
+/// Item 241: a zone read that blocks (an ACPI method that does not return) hangs the zone's lane only: its watchdog
+/// gives the call up after 10 s, twice the 5 s period, with `Unavailable{Hung}`; the other source writes its value
+/// every second meanwhile.
+#[test]
+fn a_thermal_zone_read_that_blocks_hangs_only_the_zone_source() {
+    let (entered, started) = mpsc::channel();
+    let (release, blocked) = mpsc::channel::<()>();
+    let providers: Vec<Box<dyn Provider>> = vec![
+        Box::new(ticking("a", 1)),
+        zone_source(Some((entered, Arc::new(Mutex::new(blocked))))),
+    ];
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(clock));
+    let h = Harness::start_boxed(providers, ticker, RuntimeConfig::default(), false);
+    let mut frames = Vec::new();
+    h.advance(2, 600_000);
+    frames.push(group_one(&h));
+    for _ in 1..5 {
+        h.advance(2, S);
+        frames.push(group_one(&h));
+    }
+    started
+        .recv_timeout(WAIT)
+        .expect("the zone read started at 5 s");
+    for _ in 0..11 {
+        h.advance(1, S);
+        frames.push(group_one(&h));
+    }
+    let status = published_status(&h, 1);
+    drop(release);
+    h.stop();
+    assert!(a_in_every_frame(&frames), "{frames:?}");
+    assert_eq!(frames.len(), 16);
+    assert_eq!(
+        status,
+        SourceStatus::Unavailable {
+            reason: ReasonCode::Hung,
+            detail: "sample() did not return within 10000 ms".into()
+        }
+    );
+}
+
 /// A clone of the test's token that lingers `delay` when its lane thread drops it (a lane that takes a while to
 /// end), so that a start which does not join its lanes is caught.
 struct Held {

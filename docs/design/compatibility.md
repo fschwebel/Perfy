@@ -75,7 +75,8 @@ or implausible values. Temperature is the only cross-vendor value worth showing;
   tester's report *(unverified)*.
 - No route without a driver: ACPI thermal zones report board or static values, and which sensor a zone reads is the
   firmware's choice (on a tester's Intel laptop, 2026-11-13, `\_TZ.THM0` read 81.1 then 55.1 degrees C 10 s apart:
-  it follows a heat source, not named); Intel Power Gadget is discontinued and Intel PCM needs its own driver.
+  it follows a heat source, not named; Perfy shows the zones under their own name while no CPU temperature is
+  read, DEC-202); Intel Power Gadget is discontinued and Intel PCM needs its own driver.
 
 ### 3.3 Board sensor chips and DIMMs (L3)
 

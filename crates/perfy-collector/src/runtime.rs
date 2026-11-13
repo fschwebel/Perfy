@@ -14,7 +14,7 @@ use perfy_collect::inventory::InventoryTask;
 use perfy_collect::provider::{Factory, Provider, RuntimeEvent, Unstarted};
 use perfy_collect::providers::{
     battery, cpu, disk, disk_fill, disk_health, gpu, memory, net, power, power_mode, process,
-    self_cost,
+    self_cost, thermal_zone,
 };
 use perfy_collect::register::{self, Registration, SeriesRegistrar, SinkError};
 use perfy_collect::runtime::{
@@ -38,7 +38,7 @@ use std::time::Duration;
 const SUSPEND_ACK: Duration = Duration::from_millis(1_500);
 
 /// The native providers, by name for the messages of providers that cannot run here.
-const NATIVE: [(&str, Factory); 15] = [
+const NATIVE: [(&str, Factory); 16] = [
     ("cpu", cpu::factory),
     ("memory", memory::factory),
     ("cpu power", power::factory),
@@ -53,12 +53,13 @@ const NATIVE: [(&str, Factory); 15] = [
     ("wi-fi", net::wlan_factory),
     ("power mode", power_mode::factory),
     ("battery", battery::factory),
+    ("thermal zones", thermal_zone::factory),
     ("self-cost", self_cost::factory),
 ];
 
 /// The source name each provider of [`NATIVE`] reports, in the same order: the source of its status when its
 /// factory fails (SIDE-01; `every_native_factory_reports_the_source_of_its_row` keeps the two in step).
-const NATIVE_SOURCES: [&str; 15] = [
+const NATIVE_SOURCES: [&str; 16] = [
     cpu::SOURCE,
     memory::SOURCE,
     power::SOURCE,
@@ -73,6 +74,7 @@ const NATIVE_SOURCES: [&str; 15] = [
     net::SOURCE_WLAN,
     power_mode::SOURCE,
     battery::SOURCE,
+    thermal_zone::SOURCE,
     self_cost::SOURCE,
 ];
 

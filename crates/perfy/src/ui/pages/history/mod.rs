@@ -1368,6 +1368,44 @@ mod tests {
         assert!(wider.px < wide, "{}", wider.px);
     }
 
+    /// A trace of 100 s ending with the fixture's: one ACPI thermal zone, and Tctl when `with_cpu`.
+    fn zone_trace(with_cpu: bool) -> Trace {
+        use perfy_model::identity::EntityKey;
+        use perfy_replay::scenario::{ScenarioBuilder, Signal};
+        let end = fixture().frames.last().expect("frames").tick;
+        let start = perfy_model::time::Timestamp::from_micros(end.micros() - 100_000_000);
+        let group = perfy_model::frame::GroupId(7);
+        let mut b = ScenarioBuilder::new("zones", "test case", start, 100).expect("scenario");
+        b.group(group, 1_000_000).expect("group");
+        let zone = EntityKey::chip(r"acpitz:\_TZ.THM0").expect("key");
+        let mut series = vec![("board.temp.zone", zone, "pdh-tz", 55.0)];
+        if with_cpu {
+            series.push(("cpu.tctl", EntityKey::cpu_package(0), "pawnio", 61.0));
+        }
+        for (metric, entity, source, value) in series {
+            let desc = perfy_model::metrics::desc(metric, entity, source).expect("catalogued");
+            b.series(group, desc, Signal::constant(value))
+                .expect("series");
+        }
+        b.build().expect("trace")
+    }
+
+    /// DEC-202 (item 241): the default charts hold a thermal-zone chart only while no CPU temperature is collected.
+    #[test]
+    fn the_default_thermal_zone_chart_needs_no_cpu_temperature() {
+        for (with_cpu, expected) in [(false, true), (true, false)] {
+            let mut app = app(zone_trace(with_cpu));
+            app.history.set_defaults(&app.model);
+            let titles: Vec<&str> = app
+                .history
+                .charts
+                .iter()
+                .filter_map(|c| c.title.as_deref())
+                .collect();
+            assert_eq!(titles.contains(&"Thermal zones"), expected, "{titles:?}");
+        }
+    }
+
     /// UIR-21 (UIR-D11): the default charts take one source per quantity, the one Now shows: Tctl from the Ryzen
     /// Master SDK, not also from PawnIO; GPU temperature from ADLX only. Other series stay.
     #[test]

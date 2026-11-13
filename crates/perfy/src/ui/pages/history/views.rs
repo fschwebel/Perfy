@@ -9,7 +9,7 @@
 
 use super::{Chart, HistoryState, defaults};
 use crate::ui::app::App;
-use crate::ui::model::Model;
+use crate::ui::model::{Model, THERMAL_ZONE};
 use crate::ui::widgets;
 use eframe::egui;
 use perfy_model::identity::SeriesId;
@@ -136,6 +136,8 @@ pub fn charts(model: &Model, index: usize) -> Vec<Chart> {
                 .series
                 .values()
                 .filter(|s| metrics.contains(&s.metric()) && !model.not_collected(s))
+                // DEC-202: no thermal-zone chart while a CPU temperature is collected.
+                .filter(|s| s.metric() != THERMAL_ZONE || !model.has_cpu_temperature())
                 .map(|s| s.id)
                 .collect();
             // BC-2924: in the first seconds, a series waiting for a current reading while another of the chart has

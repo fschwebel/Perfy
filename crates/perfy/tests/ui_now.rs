@@ -815,6 +815,42 @@ fn an_empty_fan_header_says_no_fan_is_detected() {
     }
 }
 
+/// DEC-202 (item 241): an ACPI thermal zone is a Board row named by its zone while no CPU temperature is read, and
+/// is left out while one is; in both themes.
+#[test]
+fn a_thermal_zone_shows_only_while_no_cpu_temperature_is_read() {
+    use perfy_model::identity::EntityKey;
+    use perfy_replay::scenario::Signal;
+    let zone = EntityKey::chip(r"acpitz:\_TZ.THM0").expect("key");
+    let name = "Thermal zone THM0: Temperature";
+    let series = |with_cpu: bool| {
+        let mut s = vec![(
+            "board.temp.zone",
+            zone.clone(),
+            "pdh-tz",
+            Signal::constant(55.1),
+        )];
+        if with_cpu {
+            s.push((
+                "cpu.tctl",
+                EntityKey::cpu_package(0),
+                "pawnio",
+                Signal::constant(61.0),
+            ));
+        }
+        s
+    };
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(scenario_source(series(false)), look);
+        tall(&mut h);
+        let value = value_of(&h, name);
+        assert!(value.starts_with("55"), "{value}");
+        let mut h = source_harness(scenario_source(series(true)), look);
+        tall(&mut h);
+        assert!(!has_value(&h, name));
+    }
+}
+
 /// LB-18: the duty of a header with no fan detected is the board's output, not a fan's: it reads a dash, with the
 /// reason in its hover text; a fan that stopped for less than a minute keeps its duty.
 #[test]

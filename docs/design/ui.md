@@ -413,6 +413,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   line, whatever the number of its series: "Board sensors (PawnIO) are off: their series have no data since Perfy
   switched PawnIO off." (for a source turned off in the configuration, "... while they are turned off in the
   configuration."). The legend keeps "no data" per series; the wire has no gap reason for it.
+- The "Thermal zones" default chart (DEC-202) is built only while no CPU temperature is collected; Now's Board
+  card shows the zones on the same rule.
 - Default charts take one source per quantity, the one Now shows (UIR-21: `sources::QUANTITIES`, the first fresh
   source in preference order; `pages/history/defaults.rs`). They and the views leave out the series the service no
   longer collects (`Model::not_collected`, LC-01's rule: a drive removed, a GPU turned off; LE-11): default charts

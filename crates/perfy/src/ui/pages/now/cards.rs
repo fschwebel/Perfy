@@ -364,6 +364,11 @@ pub fn expected_absence(model: &Model, source: &str) -> bool {
 /// passing state keeps its rows (values carried as estimated).
 pub fn left_to_line(model: &Model, info: &SeriesInfo) -> bool {
     use crate::ui::tone::Standing;
+    // DEC-202: an ACPI thermal zone is left out while a CPU temperature is read (which sensor a zone reads is the
+    // firmware's choice); Sensors & coverage says so.
+    if info.metric() == crate::ui::model::THERMAL_ZONE && model.reads_cpu_temperature() {
+        return true;
+    }
     if model.recently_valid(info.id) {
         return false;
     }
@@ -631,10 +636,11 @@ pub fn board_note_text(model: &Model) -> &'static str {
 /// The note under the board's values.
 fn board_note(ui: &mut egui::Ui, model: &Model) {
     // DEC-166: no note about the names of rows that are left to the card's line.
-    let shown = model
-        .series
-        .values()
-        .any(|s| s.domain == Domain::Board && !left_to_line(model, s));
+    let shown = model.series.values().any(|s| {
+        s.domain == Domain::Board
+            && s.metric() != crate::ui::model::THERMAL_ZONE
+            && !left_to_line(model, s)
+    });
     if shown {
         ui.label(RichText::new(board_note_text(model)).weak());
     }

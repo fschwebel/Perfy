@@ -100,6 +100,7 @@ broker (`perfy-collector/src/broker_client.rs`), or the planned component.
 | `board.voltage` | chip | V | 0.001 V | 0 V to 20 V | gauge | `pawnio` | broker client | M9 | Super I/O voltage input `chip/nct6687d-r.vinN`, after the board's divider (sensors.md §10.1) |
 | `board.fan.speed` | chip | rpm | 1 rpm | 0 rpm to 30000 rpm | gauge | `pawnio` | broker client | M9 | fan or pump speed `chip/nct6687d-r.fanN` (0 when stopped or absent) |
 | `board.fan.duty` | chip | 1 | 0.4 % | -5 % to 105 % | gauge | `pawnio` | broker client | M9 | fan or pump duty `chip/nct6687d-r.fanN` as read, where page 1 holds it (Perfy never sets it; native LSB 1/255) |
+| `board.temp.zone` | chip | °C | 0.1 °C | -40 °C to 200 °C | gauge | `pdh-tz` | thermal zone | 241 | ACPI thermal zone temperature `chip/acpitz:<zone>` (`High Precision Temperature` of `Thermal Zone Information`, tenths of a kelvin); which sensor a zone reads is not named |
 | `mem.dimm.temp` | chip | °C | 0.25 °C | -40 °C to 200 °C | gauge | `pawnio` | broker client | M9 | DDR5 SPD5118 hub temperature `chip/spd5118-5X` (X: the SMBus address; native LSB 0.25 °C) |
 | `cpu.temp.package` | pkg | °C | 1 °C | -40 °C to 200 °C | gauge | `pawnio` | broker client | planned CS | Intel package temperature: TjMax minus the `IA32_PACKAGE_THERM_STATUS` readout (native LSB 1 °C) |
 | `cpu.temp.core` | core | °C | 1 °C | -40 °C to 200 °C | gauge | `pawnio` | broker client | planned CS | Intel core temperature: TjMax minus the `IA32_THERM_STATUS` readout, when valid (native LSB 1 °C) |

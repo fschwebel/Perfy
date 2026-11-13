@@ -19,6 +19,7 @@ pub mod process;
 pub mod process_gpu;
 pub mod replay;
 pub mod self_cost;
+pub mod thermal_zone;
 
 use crate::provider::{FrameWriter, ProviderError};
 use perfy_model::frame::SampleFlags;

@@ -1895,3 +1895,28 @@ and on fixtures; a tester's laptop confirms them (compatibility.md §3.5).
 - Not done here (pending decisions): Now and Components on a laptop (LAP-D2), the power-mode setting fact
   `power.mode` (LAP-D4), sampling during Modern Standby (LAP-D5), the classifier context and Advice for
   laptops (LAP-D6, LAP-D7).
+
+## 19. ACPI thermal zones (collector, item 241)
+
+The `pdh-tz` source (`providers::thermal_zone`) reads `\Thermal Zone Information(*)\High Precision Temperature`
+(tenths of a kelvin, English counter path) every 5 s on a slow lane of its own, and writes one `board.temp.zone` series
+per zone on `chip/acpitz:<zone path>` (lower case; the window names it `Thermal zone THM0`).
+
+- What a zone measures is the firmware's choice and is not named: on a tester's Intel laptop (2026-11-13) `\_TZ.THM0`
+  read 81.1 then 55.1 degrees C 10 s apart, so it follows a heat source near the CPU; other firmware reports the board
+  or a constant. The series is never a CPU temperature (DEC-202).
+- Values (DEC-125): 0 K or below is a zone without a temperature (absent, no flag); an item PDH marks invalid is a
+  source error; other values are written as read, so the catalogue's range flags the implausible ones. A name met
+  twice keeps its first item; at most 32 zones.
+- A PC without a zone (the development PC: the collection answers `PDH_NO_DATA`) describes nothing and reports the
+  source absent (`NotPresent`), as `battery` does on a desktop. A zone set that changes is described again.
+- Window (DEC-202): Now shows the zones as rows of the Board card and History adds a "Thermal zones" default chart,
+  only while no CPU temperature (`cpu.tctl`, `cpu.temp.ccd`, `cpu.temp.package`) is read; the picker lists them
+  always. Sensors & coverage adds a note to the board row while zones are read.
+- `Thermal Zone Information` is a kernel-mode Perflib v2 counterset: reading it loads no provider DLL into the
+  service (measured without instances, 2026-11-13). A refused read makes the source Unavailable (`NeedsElevation`).
+- Known limits: two zones whose paths end in the same name (`\_TZ.THM0`, `\_SB.PCI0.THM0`) share their label;
+  names that cannot be a key are left out without a status detail; the hang test blocks above PDH, so a
+  `PdhCollectQueryData` that blocks inside pdh.dll is covered only by the lane watchdog, as for every PDH source.
+- Not measured yet: the read as the service account (`NT SERVICE\Perfy`) on a laptop; the next release on the
+  tester's laptop confirms it.

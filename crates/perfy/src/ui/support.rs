@@ -1315,7 +1315,10 @@ fn board(b: &mut Builder<'_>) {
     .collect::<Vec<_>>()
     .join(" ");
     let what = "Temperatures, voltages and fans";
-    let got = b.probe("pawnio", &|m| m.starts_with("board."));
+    thermal_zones(b);
+    let got = b.probe("pawnio", &|m| {
+        m.starts_with("board.") && m != crate::ui::model::THERMAL_ZONE
+    });
     if is_laptop(input) && !matches!(got, Got::Delivers | Got::Degraded(_)) {
         b.not_supported = true;
         b.line("chip", LineKind::Missing, LAPTOP_BOARD.to_owned());
@@ -1348,6 +1351,23 @@ fn board(b: &mut Builder<'_>) {
         other => b.report(&other, "pawnio", item("chip", what)),
     }
 }
+
+/// The board row's line about the ACPI thermal zones (item 241, DEC-202): a note while they are read, the reason
+/// when they are read in part; nothing on a PC without a zone (most desktops) or with a service that does not report
+/// them.
+fn thermal_zones(b: &mut Builder<'_>) {
+    let zone = |m: &str| m == crate::ui::model::THERMAL_ZONE;
+    match b.probe("pdh-tz", &zone) {
+        Got::Delivers => b.line("zones", LineKind::Note, THERMAL_ZONES_READ.to_owned()),
+        g @ Got::Degraded(_) => b.report(&g, "pdh-tz", item("zones", "ACPI thermal zones")),
+        _ => {}
+    }
+}
+
+/// The note of the ACPI thermal zones while they are read (DEC-202).
+pub const THERMAL_ZONES_READ: &str = "ACPI thermal zones: read. Which sensor each zone reads is the firmware's \
+                                      choice, so Now and the default charts show them only while no CPU \
+                                      temperature is read.";
 
 /// The names line of an MSI 800-series board (BC-287, sensors.md §10.1): information, not a limitation.
 pub const BOARD_FAMILY_NAMES: &str = "Input names: they follow the layout of MSI's 800-series boards, checked \
@@ -2148,6 +2168,39 @@ mod tests {
         }
         let desktop = assess(&intel_without_broker());
         assert!(text_of(&desktop, "board.chip").contains("hardware sensors service"));
+    }
+
+    /// Item 241 (DEC-202): a laptop's ACPI thermal zones add a note to the board row, which stays Not supported for
+    /// its embedded controller; a PC without a zone has no line about them.
+    #[test]
+    fn thermal_zones_read_add_a_note_and_no_zone_adds_nothing() {
+        let mut input = intel_without_broker();
+        input.facts = Some(facts(&[
+            ("cpu.vendor", "GenuineIntel"),
+            ("system.lid", "yes"),
+        ]));
+        if let Some(st) = input.statuses.as_mut() {
+            st.insert("pdh-tz".to_owned(), SourceStatus::Ok);
+        }
+        input
+            .series
+            .extend(series(&[("board.temp.zone", "pdh-tz")]));
+        let s = assess(&input);
+        assert_eq!(text_of(&s, "board.zones"), THERMAL_ZONES_READ);
+        assert_eq!(text_of(&s, "board.chip"), LAPTOP_BOARD);
+        assert_eq!(state(&s, Component::Board), State::NotSupported);
+        let mut desktop = intel_without_broker();
+        if let Some(st) = desktop.statuses.as_mut() {
+            st.insert("pdh-tz".to_owned(), unavailable(ReasonCode::NotPresent));
+        }
+        let d = assess(&desktop);
+        assert!(
+            d.rows
+                .iter()
+                .flat_map(|r| r.lines.iter())
+                .all(|l| l.key != "board.zones"),
+            "{d:#?}"
+        );
     }
 
     /// The AMD runtime that a machine without an AMD GPU lacks is not asked for.

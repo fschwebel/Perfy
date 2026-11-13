@@ -200,6 +200,7 @@ const METRIC_LABELS: &[(&str, &str)] = &[
     ("gpu.fan.duty", "Fan duty"),
     ("gpu.voltage", "Voltage"),
     ("board.temp", "Temperature"),
+    ("board.temp.zone", "Temperature"),
     ("board.voltage", "Voltage"),
     ("board.fan.speed", "Speed"),
     ("board.fan.duty", "Duty"),
@@ -362,8 +363,35 @@ fn chip_label(name: &str) -> String {
     if name == "kraken" {
         return "Kraken".to_owned();
     }
+    if let Some(zone) = name.strip_prefix(THERMAL_ZONE_CHIP) {
+        return thermal_zone_label(zone);
+    }
     name.to_owned()
 }
+
+/// The prefix of an ACPI thermal zone's chip name (`chip/acpitz:\_tz.thm0`, item 241).
+const THERMAL_ZONE_CHIP: &str = "acpitz:";
+
+/// The label of an ACPI thermal zone by its path: `Thermal zone THM0` for `\_tz.thm0` (the last name of the path, in
+/// upper case as ACPI writes it); `Thermal zone` for an empty one.
+fn thermal_zone_label(path: &str) -> String {
+    let last = path
+        .rsplit(['.', '\\'])
+        .find(|p| !p.is_empty())
+        .unwrap_or_default();
+    if last.is_empty() {
+        "Thermal zone".to_owned()
+    } else {
+        format!("Thermal zone {}", last.to_ascii_uppercase())
+    }
+}
+
+/// The metric of the ACPI thermal zones (item 241).
+pub const THERMAL_ZONE: &str = "board.temp.zone";
+
+/// The CPU temperatures: while one is read, the ACPI thermal zones are not shown by default (DEC-202), since which
+/// sensor a zone reads is the firmware's choice.
+pub const CPU_TEMPERATURES: [&str; 3] = ["cpu.tctl", "cpu.temp.ccd", "cpu.temp.package"];
 
 /// The label of a core group or core entity (`cpu/pkg0/ccd1` → `CPU CCD 1`, `cpu/pkg0/ccd0/core3` → `CPU CCD 0 core
 /// 3`); by the inventory's CPU facts ([`CpuFacts`], cpu-support.md §5.3) the same entities read `CPU P-cores`,
@@ -1104,6 +1132,22 @@ impl Model {
         }
     }
 
+    /// Whether a CPU temperature ([`CPU_TEMPERATURES`]) has a recent valid reading (DEC-202: Now then leaves the
+    /// ACPI thermal zones out).
+    pub fn reads_cpu_temperature(&self) -> bool {
+        self.series
+            .values()
+            .any(|s| CPU_TEMPERATURES.contains(&s.metric()) && self.recently_valid(s.id))
+    }
+
+    /// Whether the catalogue holds a CPU temperature the service still collects (DEC-202: History's default charts
+    /// then leave the ACPI thermal zones out).
+    pub fn has_cpu_temperature(&self) -> bool {
+        self.series
+            .values()
+            .any(|s| CPU_TEMPERATURES.contains(&s.metric()) && !self.not_collected(s))
+    }
+
     /// Whether `id` had a valid value within 2.5 of its periods ([`Model::judged_period`]) before the clock's reading
     /// (BC-331): a source that misses one sample between valid ones still delivers.
     pub fn recently_valid(&self, id: SeriesId) -> bool {
@@ -1627,6 +1671,24 @@ mod tests {
             entity_label("net/{00000000-0000-0000-0000-000000000001}", 2),
             "Network adapter 2"
         );
+    }
+
+    /// Item 241: a thermal zone is named by the last name of its ACPI path, in upper case.
+    #[test]
+    fn thermal_zones_are_named_by_their_zone() {
+        let key = |zone: &str| {
+            perfy_model::identity::EntityKey::chip(&format!("acpitz:{zone}"))
+                .expect("key")
+                .as_str()
+                .to_owned()
+        };
+        assert_eq!(entity_label(&key(r"\_TZ.THM0"), 0), "Thermal zone THM0");
+        assert_eq!(
+            entity_label(&key(r"\_SB.PCI0.LPCB.EC0.TZ01"), 0),
+            "Thermal zone TZ01"
+        );
+        assert_eq!(entity_label(&key("CPUZ"), 0), "Thermal zone CPUZ");
+        assert_eq!(entity_label(&key(r"\."), 0), "Thermal zone");
     }
 
     #[test]

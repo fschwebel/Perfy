@@ -13,13 +13,15 @@ use perfy_model::identity::SeriesId;
 
 /// The default charts: title and metrics, one chart per group (one unit per chart); a group without series is
 /// skipped (UIR-30 titles).
-pub const DEFAULT_CHARTS: [(&str, &[&str]); 7] = [
+pub const DEFAULT_CHARTS: [(&str, &[&str]); 8] = [
     // The CPU chart of UIR-13 (`cpu`): Load of the package, CCDs and logical processors, and the busiest thread.
     ("CPU load", &["cpu.busy", "cpu.thread.max_busy"]),
     (
         "CPU temperatures",
         &["cpu.tctl", "cpu.temp.ccd", "cpu.temp.package"],
     ),
+    // DEC-202: the ACPI thermal zones, only while no CPU temperature is collected (`views::charts`).
+    ("Thermal zones", &[crate::ui::model::THERMAL_ZONE]),
     (
         "GPU temperatures",
         &["gpu.temp", "gpu.temp.hotspot", "gpu.temp.memory"],

@@ -18,7 +18,7 @@ const fn s(id: &'static str, name: &'static str, feeds: &'static str) -> SourceN
 }
 
 /// Every source of the metric catalogue (`perfy_model::metrics::METRICS`), in the order of the catalogue.
-pub const SOURCES: [SourceName; 23] = [
+pub const SOURCES: [SourceName; 24] = [
     s(
         "pdh-cpu",
         "CPU counters",
@@ -37,6 +37,11 @@ pub const SOURCES: [SourceName; 23] = [
     ),
     s("kraken", "AIO cooler", "Coolant temperature, pump and fan"),
     s("pdh-mem", "Memory counters", "Memory use, commit and cache"),
+    s(
+        "pdh-tz",
+        "ACPI thermal zones",
+        "The temperatures the firmware reports per thermal zone",
+    ),
     s(
         "nt-proc",
         "Process and scheduler counters",

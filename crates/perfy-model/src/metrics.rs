@@ -517,6 +517,8 @@ pub const METRICS: &[MetricSpec] = &[
     pawnio("board.voltage", &[Chip], Unit::Volt, 1e-3, "Super I/O voltage input `chip/nct6687d-r.vinN`, after the board's divider (sensors.md §10.1)"),
     pawnio("board.fan.speed", &[Chip], Unit::RevolutionsPerMinute, 1.0, "fan or pump speed `chip/nct6687d-r.fanN` (0 when stopped or absent)"),
     pawnio("board.fan.duty", &[Chip], Unit::Ratio, 0.004, "fan or pump duty `chip/nct6687d-r.fanN` as read, where page 1 holds it (Perfy never sets it; native LSB 1/255)"),
+    // ACPI thermal zones (`providers::thermal_zone`, sensors.md §19): the sensor a zone reads is the firmware's choice.
+    row("board.temp.zone", &[Chip], Unit::Celsius, Gauge, TEMP, "pdh-tz", "thermal zone", Implemented("241"), "ACPI thermal zone temperature `chip/acpitz:<zone>` (`High Precision Temperature` of `Thermal Zone Information`, tenths of a kelvin); which sensor a zone reads is not named"),
     pawnio("mem.dimm.temp", &[Chip], Unit::Celsius, 0.25, "DDR5 SPD5118 hub temperature `chip/spd5118-5X` (X: the SMBus address; native LSB 0.25 °C)"),
     // Intel and non-X3D Ryzen support (cpu-support.md §4.3), named ahead of their providers.
     row("cpu.temp.package", &[CpuPackage], Unit::Celsius, Gauge, 1.0, "pawnio", "broker client", Planned("CS"), "Intel package temperature: TjMax minus the `IA32_PACKAGE_THERM_STATUS` readout (native LSB 1 °C)"),
@@ -727,8 +729,9 @@ pub const METRICS: &[MetricSpec] = &[
 /// (`providers::disk_health`), and their fill level every 60 s (`providers::disk_fill`). Every other source samples
 /// each second. The window waits for a first sample of their series by this period before it calls one late (LD-02,
 /// BC-2300); `perfy-collect`'s tests check the providers' cadences against this table.
-pub const SLOW_SOURCES: [(&str, i64); 4] = [
+pub const SLOW_SOURCES: [(&str, i64); 5] = [
     ("battery", 5_000_000),
+    ("pdh-tz", 5_000_000),
     ("nvme", 30_000_000),
     ("volume", 60_000_000),
     ("ata", 600_000_000),
@@ -856,6 +859,7 @@ pub const PLAUSIBLE: &[(&str, Option<Plausible>)] = &[
     ("cpu.performance.limit", P_SHARE),
     ("cpu.performance.limit.flags", P_NONE),
     ("board.temp", P_TEMP),
+    ("board.temp.zone", P_TEMP),
     ("board.voltage", P_RAIL_VOLT),
     ("board.fan.speed", P_RPM),
     ("board.fan.duty", P_SHARE),
