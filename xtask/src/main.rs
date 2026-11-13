@@ -13,6 +13,7 @@ mod cfb;
 mod changelog;
 mod check;
 mod checklock;
+mod conversation;
 mod elevnames;
 mod envpins;
 mod facts;

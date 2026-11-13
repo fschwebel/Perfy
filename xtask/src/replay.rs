@@ -511,11 +511,12 @@ fn problems(what: Check<'_>, ids: &[Identifier]) -> Vec<String> {
                 return vec!["no machine identifier to check the message against".to_owned()];
             }
             let found = crate::leak::found_in(message, ids);
-            if found.is_empty() {
-                Vec::new()
-            } else {
-                vec![format!("the message contains: {}", found.join(", "))]
+            let mut out = Vec::new();
+            if !found.is_empty() {
+                out.push(format!("the message contains: {}", found.join(", ")));
             }
+            out.extend(crate::conversation::problem("the message", message));
+            out
         }
         Check::Changed(files) => {
             let mut out = crate::leak::files_problems(files, ids);

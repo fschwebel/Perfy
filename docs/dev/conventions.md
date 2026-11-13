@@ -26,7 +26,9 @@ parallel work in worktrees, long-run records, `security-review` of privileged ch
   "at the user's request", "the user reported", "after the user's review", and no "the user's PC" for the
   development PC. A design reason is stated as the reason ("keeps the legend order stable"); a decision gives its
   date and, in decisions.md, the source `Owner`. "The user" stays for the person who uses Perfy and for process
-  roles ("the user pushes", "the user runs the staged bundle").
+  roles ("the user pushes", "the user runs the staged bundle"). `cargo xtask leakcheck`, the commit-msg hook and
+  the replay refuse the dated form of such records: "user" followed on the same line by a date, with only a comma,
+  a colon, a parenthesis or a word such as "chose" or "request" between (`xtask/src/conversation.rs`, item 240).
 - **Author**: the git identity already configured. Commits prepared for publication on GitHub use the GitHub noreply
   address ([publishing.md](publishing.md)).
 - **Integration**: the orchestrator gates the combined tree before committing an integration (BC-100): a branch's own

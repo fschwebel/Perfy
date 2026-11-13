@@ -34,7 +34,7 @@ parses XML with DTDs prohibited and no resolver.
 
 `downloads.dell.com` and `download.lenovo.com` publish `Disallow: /` for every user agent, which covers both
 catalogs. `fetch-dell.ps1` and `fetch-lenovo.ps1 -Refresh` therefore stop unless the override switch is given; the
-override is the user's decision, not an agent's. It was approved on 2026-10-06 (DEC-113) for exactly these
+override is the owner's decision, not an agent's. It was approved on 2026-10-06 (DEC-113) for exactly these
 two files, the signed catalogs the vendors' own update tools download: one request each, at most once per release
 refresh, with a generic User-Agent, the signature checked and the hash recorded; nothing else on those hosts is
 fetched. The first Lenovo download happened on 2026-10-06 before robots.txt had been read; it was confirmed

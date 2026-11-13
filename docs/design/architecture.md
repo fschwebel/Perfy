@@ -1480,7 +1480,7 @@ RemoveFiles); item 2 MsiServiceConfig plus the custom action's failure actions a
 item 4 the engine default until MSI-T14; item 5 the HKLM key (`ReaderSid`); item 6 static CRT for the custom-action
 DLL only; item 9 basic UI only.
 
-Item 6 decided (DEC-86, user, 2026-10-04; replaced by DEC-186 on 2026-11-08: static VC runtime, the UCRT
+Item 6 decided (DEC-86, 2026-10-04; replaced by DEC-186 on 2026-11-08: static VC runtime, the UCRT
 from Windows, no prerequisite): the collector, broker, agent and UI keep the dynamic VC runtime;
 `perfy_setup.dll` stays `+crt-static`. The package enforces the runtime as a prerequisite through a launch condition
 (§7.10). Reasons: the images resolve their imports from System32 only (`/DEPENDENTLOADFLAG:0x800`) and System32 is

@@ -23,6 +23,9 @@
 //! `#` comments; no file means no terms). They are checked like identifiers under the category "private term" and
 //! never printed; terms shorter than [`TERM_TOKEN_LEN`] characters match only as whole tokens. `leakcheck
 //! --message <file>` applies the identifiers and the terms to a commit message.
+//!
+//! Conversation records (item 240): files and messages are also checked for a dated record of the exchange with
+//! the owner ([`crate::conversation`]), reported by line number, never by text.
 
 use crate::powershell::encoded_command;
 use std::path::{Path, PathBuf};
@@ -616,6 +619,7 @@ fn file_problems(
     if !in_content.is_empty() {
         out.push(format!("{shown} contains: {}", in_content.join(", ")));
     }
+    out.extend(crate::conversation::problem(&shown, &f.content));
     out
 }
 
@@ -687,11 +691,12 @@ pub fn message_problems(text: &[u8], ids: &[Identifier]) -> Vec<String> {
         return vec!["no machine identifier to check the message against".to_owned()];
     }
     let found = found_in(text, ids);
-    if found.is_empty() {
-        Vec::new()
-    } else {
-        vec![format!("the commit message contains: {}", found.join(", "))]
+    let mut out = Vec::new();
+    if !found.is_empty() {
+        out.push(format!("the commit message contains: {}", found.join(", ")));
     }
+    out.extend(crate::conversation::problem("the commit message", text));
+    out
 }
 
 /// `cargo xtask leakcheck --message <file>`: [`message_problems`] for the message in `path`, with this machine's

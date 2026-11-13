@@ -9,7 +9,7 @@
   gitignored), with no network access.
   -Refresh: re-downloads the catalog. download.lenovo.com/robots.txt disallows "/" for all user agents
   (only some PDF paths are allowed), so -Refresh stops unless -OverrideRobotsTxt is also given; that
-  override is the user's decision, not the script's.
+  override is the owner's decision, not the script's.
 
   Key: Lenovo machine type = first 4 characters of the SMBIOS type 1 product name
   (Win32_ComputerSystemProduct.Name, same string as Win32_ComputerSystem.Model on Lenovo systems).
