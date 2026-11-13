@@ -4072,13 +4072,16 @@ function Get-PerfyFileProblem {
     .SYNOPSIS
     Problems of a folder against the expected files: exactly these names (no other file or folder, no reparse
     point) and each with the expected SHA-256. An expected name '<sub>\<file>' makes <sub> an expected folder,
-    checked the same way (one level: the pawnio folder of the Broker feature).
+    checked the same way (one level: the pawnio folder of the Broker feature). With -HelperImageHash (the audited
+    perfy-broker.exe, Broker feature), a top-level 'helpers' folder is the broker's own (item 217, BC-2942) and is
+    checked by Get-PerfyHelperCopyProblem instead of being reported.
     #>
     [CmdletBinding()]
     [OutputType([string[]])]
     param(
         [Parameter(Mandatory)][string]$Folder,
-        [Parameter(Mandatory)][System.Collections.IDictionary]$Expected
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Expected,
+        [AllowEmptyString()][string]$HelperImageHash = ''
     )
     $out = New-Object System.Collections.ArrayList
     if (-not (Test-Path -LiteralPath $Folder -PathType Container)) { return [string[]]@('the folder ' + $Folder + ' does not exist') }
@@ -4099,6 +4102,10 @@ function Get-PerfyFileProblem {
                 $null = $queue.Add([pscustomobject]@{ path = $item.FullName; prefix = ($item.Name + '\') })
                 continue
             }
+            if ($item.PSIsContainer -and ($prefix -eq '') -and ($HelperImageHash -ne '') -and ($item.Name -ceq $script:PerfyHelperFolder)) {
+                foreach ($p in @(Get-PerfyHelperCopyProblem -Folder $item.FullName -Hash $HelperImageHash)) { $null = $out.Add($p) }
+                continue
+            }
             if ($item.PSIsContainer -or -not $Expected.Contains($name)) { $null = $out.Add('unexpected ' + $name); continue }
             $seen[$name] = $true
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName -ErrorAction Stop).Hash
@@ -4109,6 +4116,51 @@ function Get-PerfyFileProblem {
         if (-not $seen.ContainsKey($n)) { $null = $out.Add('missing ' + $n) }
     }
     return [string[]]@($out)
+}
+
+function Get-PerfyHelperCopyProblem {
+    <#
+    .SYNOPSIS
+    BC-2942: problems of the broker's helpers folder (item 217, DEC-197), reported as 'helpers\<name>'. The broker
+    creates and empties it, so it may be empty (the helpers then run from perfy-broker.exe); every entry must be a
+    file, not a reparse point, named perfy-broker-<16 hex digits>.exe, whose SHA-256 is the audited perfy-broker.exe
+    (-Hash): a copy is byte for byte the image.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)][string]$Folder,
+        [Parameter(Mandatory)][ValidatePattern('\A[0-9A-Fa-f]{64}\z')][string]$Hash
+    )
+    $out = New-Object System.Collections.ArrayList
+    foreach ($item in (Get-ChildItem -LiteralPath $Folder -Force -ErrorAction Stop)) {
+        $name = $script:PerfyHelperFolder + '\' + $item.Name
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { $null = $out.Add('reparse point ' + $name); continue }
+        if ($item.PSIsContainer -or ($item.Name -cnotmatch $script:PerfyHelperCopyPattern)) { $null = $out.Add('unexpected ' + $name); continue }
+        $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName -ErrorAction Stop).Hash
+        if ($h -ne $Hash) { $null = $out.Add($name + ' has SHA-256 ' + $h + ', the audited perfy-broker.exe ' + $Hash) }
+    }
+    return [string[]]@($out)
+}
+
+function Get-PerfyInstallFolderProblem {
+    <#
+    .SYNOPSIS
+    The 'files' step of a staged install or upgrade: Get-PerfyFileProblem on the install folder against
+    Get-PerfyExpectedFile, with the broker's helpers folder checked against the audited perfy-broker.exe when the
+    Broker feature is installed (BC-2942). -Folder is the test seam.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Record,
+        [string[]]$Features = @(),
+        [string]$Folder = $script:PerfyInstallFolder
+    )
+    Assert-PerfyNoTestSeam -Bound $PSBoundParameters -Name 'Folder'
+    $expected = Get-PerfyExpectedFile -Record $Record -Features $Features
+    $helper = if ($expected.Contains('perfy-broker.exe')) { [string]$expected['perfy-broker.exe'] } else { '' }
+    return [string[]]@(Get-PerfyFileProblem -Folder $Folder -Expected $expected -HelperImageHash $helper)
 }
 
 function ConvertTo-PerfyCanonicalDacl {
@@ -4851,7 +4903,7 @@ function Invoke-PerfyMsiInstallStep {
     Add-PerfyStep -Result $Result -Name 'service-running' -Ok (($Result.service.exists) -and ($Result.service.state -ceq 'Running')) -Detail ($Result.service | ConvertTo-Json -Compress)
     Add-PerfyCollectorMitigationStep -Result $Result -Service $Result.service
     $Result.after = Get-PerfyMachineState
-    $files = @(Get-PerfyFileProblem -Folder $script:PerfyInstallFolder -Expected (Get-PerfyExpectedFile -Record $staged.record -Features $Features))
+    $files = @(Get-PerfyInstallFolderProblem -Record $staged.record -Features $Features)
     Add-PerfyStep -Result $Result -Name 'files' -Ok ($files.Count -eq 0) -Detail ($files -join '; ')
     $config = @(Get-PerfyServiceRegistryProblem -Values (Read-PerfyServiceRegistry -Name 'Perfy'))
     Add-PerfyStep -Result $Result -Name 'service-configuration' -Ok ($config.Count -eq 0) -Detail ($config -join '; ')
@@ -5074,32 +5126,52 @@ function Get-PerfyHelperRole {
     return ''
 }
 
+# Item 217 (DEC-197, BC-2942): the broker service starts its helpers from a held copy of its image,
+# <install folder>\helpers\perfy-broker-<16 hex digits>.exe, and from perfy-broker.exe itself when the copy fails
+# (and in console mode). The copy is byte for byte the image.
+$script:PerfyHelperFolder = 'helpers'
+$script:PerfyHelperCopyPattern = '\Aperfy-broker-[0-9a-f]{16}\.exe\z'
+
+function Test-PerfyBrokerImageName {
+    <#
+    .SYNOPSIS
+    BC-2942: whether a process image name is one a broker helper runs from: perfy-broker.exe, or a helper copy
+    perfy-broker-<16 hex digits>.exe (item 217).
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Name)
+    return (($Name -ceq 'perfy-broker.exe') -or ($Name -cmatch $script:PerfyHelperCopyPattern))
+}
+
 function Get-PerfyBrokerHelper {
     <#
     .SYNOPSIS
-    The broker's helpers ({id, role}, role from Get-PerfyHelperRole): perfy-broker.exe processes whose parent is
-    the broker (CIM, filtered by parent and name).
+    The broker's helpers ({id, role}, role from Get-PerfyHelperRole): the processes whose parent is the broker and
+    whose image name is like perfy-broker*.exe (CIM, filtered by parent and name, case-insensitive). A name that is
+    neither perfy-broker.exe nor a helper copy (Test-PerfyBrokerImageName) gets the role '' so that the mitigation
+    check fails it rather than skipping it (BC-2942 review L1).
     #>
     [CmdletBinding()]
     [OutputType([object[]])]
     param([Parameter(Mandatory)][int]$BrokerId)
     Import-Module ($PSHOME + '\Modules\CimCmdlets')
-    $filter = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, "ParentProcessId={0} AND Name='perfy-broker.exe'", $BrokerId)
-    return @(Get-CimInstance -ClassName Win32_Process -Filter $filter -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ id = [int]$_.ProcessId; role = (Get-PerfyHelperRole -CommandLine ([string]$_.CommandLine)) } })
+    $filter = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, "ParentProcessId={0} AND Name LIKE 'perfy-broker%.exe'", $BrokerId)
+    return @(Get-CimInstance -ClassName Win32_Process -Filter $filter -ErrorAction Stop | ForEach-Object {
+            $role = if (Test-PerfyBrokerImageName -Name ([string]$_.Name)) { Get-PerfyHelperRole -CommandLine ([string]$_.CommandLine) } else { '' }
+            [pscustomobject]@{ id = [int]$_.ProcessId; role = $role }
+        })
 }
 
 function Get-PerfyBrokerHelperId {
     <#
     .SYNOPSIS
-    The process ids of the broker's helpers: perfy-broker.exe processes whose parent is the broker (CIM,
-    filtered by parent and name).
+    The process ids of the broker's helpers (Get-PerfyBrokerHelper).
     #>
     [CmdletBinding()]
     [OutputType([int[]])]
     param([Parameter(Mandatory)][int]$BrokerId)
-    Import-Module ($PSHOME + '\Modules\CimCmdlets')
-    $filter = [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, "ParentProcessId={0} AND Name='perfy-broker.exe'", $BrokerId)
-    return [int[]]@(Get-CimInstance -ClassName Win32_Process -Filter $filter -ErrorAction Stop | ForEach-Object { [int]$_.ProcessId })
+    return [int[]]@(Get-PerfyBrokerHelper -BrokerId $BrokerId | ForEach-Object { [int]$_.id })
 }
 
 function Get-PerfyHelperExpectation {
@@ -7356,7 +7428,7 @@ function Invoke-PerfyMsiUpgradeStep {
     $runtime = @(Get-PerfyBrokerRuntimeProblem -Runtime $Result.broker -Control $Result.brokerControls)
     Add-PerfyStep -Result $Result -Name 'broker-running' -Ok ($runtime.Count -eq 0) -Detail ($runtime -join '; ')
     $Result.after = Get-PerfyMachineState
-    $files = @(Get-PerfyFileProblem -Folder $script:PerfyInstallFolder -Expected (Get-PerfyExpectedFile -Record $staged.record -Features $features))
+    $files = @(Get-PerfyInstallFolderProblem -Record $staged.record -Features $features)
     Add-PerfyStep -Result $Result -Name 'files' -Ok ($files.Count -eq 0) -Detail ($files -join '; ')
     $Result.sc = [ordered]@{}
     foreach ($name in 'Perfy', 'PerfyBroker') {
@@ -7591,13 +7663,13 @@ function Get-PerfyReaderSid {
 Export-ModuleMember -Function Test-PerfyReaderSidShape, Get-PerfyReaderSid, Get-PerfyInstallerPolicyLocation, Get-PerfyInstallerPolicy,
     Get-PerfyMsiexecArgument, Get-PerfyMsiexecOutcome, ConvertTo-PerfyPackedGuid, ConvertFrom-PerfyPackedGuid,
     Get-PerfyRelatedProduct, Read-PerfyApplicationEvent, Get-PerfyInstalledFeature, Get-PerfyFeatureDropProblem, Test-PerfyPackageRemovesFrameTiming, Get-PerfyFeatureReadProblem, Get-PerfyBrokerStartProblem, Resolve-PerfyFrameTimingFeature, Get-PerfyEtwSessionName, Get-PerfyEtwSessionPresence, Compare-PerfyEtwSessionName, Get-PerfyPresentMonProcess, Read-PerfySharedText, Get-PerfyLogLineTime, Get-PerfyLogRecordBody, Get-PerfyProcessStartUtc, Get-PerfyCollectorLogLine, Get-PerfyProcessCpuTime, Get-PerfyFrameTimingProblem, Invoke-PerfyServiceStopWindow, Invoke-PerfyFrameTimingEvidence, Get-PerfySddlDacl, Get-PerfyMsiProperty, Get-PerfyInstallerPlatform, Read-PerfyLintRecord, Get-PerfyStagedPackage,
-    Get-PerfyExpectedFile, Get-PerfyFileProblem, ConvertTo-PerfyCanonicalDacl, Get-PerfyDataTreeDacl, Get-PerfyDataTreeProblem,
+    Get-PerfyExpectedFile, Get-PerfyFileProblem, Get-PerfyHelperCopyProblem, Get-PerfyInstallFolderProblem, ConvertTo-PerfyCanonicalDacl, Get-PerfyDataTreeDacl, Get-PerfyDataTreeProblem,
     ConvertFrom-PerfyFailureActionList, Read-PerfyServiceRegistry, Get-PerfyServiceRegistryProblem, Get-PerfyMachineState,
     Get-PerfyInstalledStateProblem, Get-PerfyRemovedStateProblem, Get-PerfyExploitProtectionEntry, Get-PerfyPipeName, Get-PerfyEtwPerfyPmState,
     Get-PerfyUninstallEntry, Get-PerfyLocalPackage, Get-PerfyMsiexecEnvironment, Invoke-PerfyScQuery,
     Get-PerfyServiceRuntime, Invoke-PerfyMsiexec, Assert-PerfyInstallerPolicyClear, Invoke-PerfyMsiInstallStep,
     Invoke-PerfyMsiUninstallStep, ConvertTo-PerfyMsiexecArgumentLine, Get-PerfyMsiexecCommandLine, Get-PerfyServiceControl,
-    Get-PerfyBrokerRuntimeProblem, Get-PerfyProcessMitigation, Get-PerfyMitigationProblem, Add-PerfyCollectorMitigationStep, Get-PerfyHelperRole, Get-PerfyBrokerHelper, Get-PerfyBrokerHelperId, Get-PerfyHelperExpectation, Get-PerfyExpectedHelperRole, Invoke-PerfyHelperMitigationCheck, Get-PerfyBrokerEndProblem,
+    Get-PerfyBrokerRuntimeProblem, Get-PerfyProcessMitigation, Get-PerfyMitigationProblem, Add-PerfyCollectorMitigationStep, Get-PerfyHelperRole, Test-PerfyBrokerImageName, Get-PerfyBrokerHelper, Get-PerfyBrokerHelperId, Get-PerfyHelperExpectation, Get-PerfyExpectedHelperRole, Invoke-PerfyHelperMitigationCheck, Get-PerfyBrokerEndProblem,
     Get-PerfyPipeInstanceCount, Get-PerfyBrokerPipeProblem, Wait-PerfyBrokerClient, Wait-PerfyServiceStarted, Get-PerfyServiceStartedProblem, Test-PerfyCollectorStartRecord, Get-PerfyUpgradeProblem, Get-PerfyMsiLogProblem, Get-PerfyBrokerEvent,
     Get-PerfyRmsdkEvidence, Get-PerfyHelperRunningProblem, Test-PerfyEvidenceContended, Test-PerfyEvidenceOutside, Get-PerfyHelperRunningDetail, Wait-PerfyBrokerEvidence, Get-PerfyPawnioDisabledState, Clear-PerfyPawnioDisabled, Get-PerfyDisabledMark, Get-PerfyBrokerHoldEvent, Get-PerfyUnwrittenHoldProblem, Assert-PerfyNoUnwrittenHold, Add-PerfyPriorMarkStep, Get-PerfyPriorMarkHelperJudgement, Add-PerfyMarkedHelperProblem, Add-PerfyLateMarkedHelperProblem, Wait-PerfyPawnioEvidence, Invoke-PerfyPawnioReenableStep, Invoke-PerfyRmsdkReenableStep, Invoke-PerfyHelperReenableStep, Get-PerfyHelperDisabledState, Clear-PerfyHelperDisabled, Wait-PerfyHelperEvidence, Test-PerfyRmsdkFolder, Get-PerfyCpuVendor, Get-PerfyDriverState, Invoke-PerfyMsiUpgradeStep,
     Test-PerfyPawnioFolder, Get-PerfyAgentProcess, Get-PerfyAgentArgument, Get-PerfyInstalledReaderSid, ConvertTo-PerfyReaderList, Get-PerfyAgentSummary, Get-PerfyAgentProblem, Test-PerfyAgentImage,

@@ -236,3 +236,27 @@ fn the_copy_runs_as_a_process_while_held() {
         .unwrap();
     assert!(status.success(), "{status}");
 }
+
+/// BC-2942: the staged install and upgrade checks (`scripts/admin/PerfyAdmin.psm1`) find the helpers by this
+/// folder and name shape; they hold the same literals, so a change here that the checks miss fails here.
+#[test]
+fn the_staged_checks_know_the_folder_and_the_name_of_a_copy() {
+    let module = include_str!("../../../../scripts/admin/PerfyAdmin.psm1");
+    let folder = format!("$script:PerfyHelperFolder = '{FOLDER_NAME}'");
+    assert!(module.contains(&folder), "{folder}");
+    let pattern =
+        format!("$script:PerfyHelperCopyPattern = '\\A{PREFIX}[0-9a-f]{{16}}\\{SUFFIX}\\z'");
+    assert!(module.contains(&pattern), "{pattern}");
+    let name = file_name(b"any image");
+    let digits = name
+        .strip_prefix(PREFIX)
+        .and_then(|n| n.strip_suffix(SUFFIX))
+        .unwrap();
+    assert_eq!(digits.len(), 16, "{name}");
+    assert!(
+        digits
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "{name}"
+    );
+}

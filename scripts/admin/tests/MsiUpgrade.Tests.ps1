@@ -267,6 +267,11 @@ try {
     $m['ChildProcess.DisallowChildProcessCreation'] = 'OFF'
     Assert-That (((Get-PerfyMitigationProblem -Mitigation $m -Role Helper) -join ';').Contains('ChildProcess')) 'a missing helper mitigation is reported'
     Assert-That (@(Get-PerfyBrokerHelperId -BrokerId $PID).Count -eq 0) 'this process has no helper child'
+    # BC-2942 (item 217): a helper runs from perfy-broker.exe or from its copy perfy-broker-<16 hex>.exe.
+    foreach ($n in 'perfy-broker.exe', 'perfy-broker-cfd315f49b9df5fb.exe') { Assert-That (Test-PerfyBrokerImageName -Name $n) ('a helper image name: ' + $n) }
+    foreach ($n in '', 'perfy-broker-cfd315f49b9df5f.exe', 'perfy-broker-CFD315F49B9DF5FB.exe', 'perfy-broker-cfd315f49b9df5fb.tmp', 'perfy-broker-x.exe', 'perfy-collector.exe', 'perfy-broker.exe.exe') {
+        Assert-That (-not (Test-PerfyBrokerImageName -Name $n)) ('not a helper image name: ' + $n)
+    }
     # SG5-F11: each helper is judged against its own launch set, chosen by its command line.
     Assert-That (@(Get-PerfyBrokerHelper -BrokerId $PID).Count -eq 0) 'this process has no helper child (with roles)'
     $roles = @(

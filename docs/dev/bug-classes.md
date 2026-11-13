@@ -11015,3 +11015,29 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `cargo xtask leakcheck` with an untracked file holding the monitor code reported `leak-probe.txt (working tree)`.
 - **Instances**:
   - 2026-11-12 (223, 228): `leak::leakcheck`, `licence::problems` (fixed).
+
+### BC-2942 A staged check encodes a layout the product changed
+
+- **Class**: the staged install and upgrade checks (`scripts/admin/PerfyAdmin.psm1`) name the product's processes
+  and the install folder's contents; a product change of either (a new folder the service creates, a new image
+  name) that the checks do not follow makes every staged run fail on a working install, or stop judging what it
+  was meant to judge.
+- **Seen in**: 2026-11-13, a staged upgrade to 0.2.4: msiexec returned 0 and both services
+  ran, but `files` reported `unexpected helpers` and `helper-mitigations-Helper` and `-PawnioHelper` found no
+  helper process. Since item 217 (DEC-197) the broker service starts its helpers from
+  `helpers\perfy-broker-<16 hex>.exe`; the checks listed only `perfy-broker.exe` children and knew no `helpers`
+  folder, so the helpers' mitigations went unjudged. An upgrade by double-click runs no staged
+  check.
+- **Search**: the product's file and image names in `scripts/admin` (`rg -n "perfy-broker|perfy-collector|perfy-agent|helpers" scripts/admin`):
+  the helper listing and the `files` step (fixed); the Exploit-protection name list (`PerfyImageNames`: the copies
+  are named by content, never configured, not affected); the console-mode batch payloads (they run
+  `perfy-broker.exe` itself, which uses no copy); `Get-PerfyMachineState` (lists names only); the removal checks
+  (the broker removes the folder at stop, so a folder left after an uninstall is a real defect and is reported).
+- **Prevention**: `Test-PerfyBrokerImageName` lists the broker's children named `perfy-broker.exe` or a copy;
+  `Get-PerfyInstallFolderProblem` accepts a `helpers` folder only with the Broker feature, and only files with a
+  copy's name and the audited `perfy-broker.exe` SHA-256 (`Get-PerfyHelperCopyProblem`). The folder name and the
+  name pattern are literals that a Rust test compares with `helper_image.rs`.
+- **Regression test**: `the_staged_checks_know_the_folder_and_the_name_of_a_copy` (`helper_image_tests.rs`); the
+  helper-folder cases of `MsiStep.Tests.ps1` and the image-name cases of `MsiUpgrade.Tests.ps1`.
+- **Instances**:
+  - 2026-11-13: the helper listing and the `files` step of the staged install and upgrade (fixed, item 242).

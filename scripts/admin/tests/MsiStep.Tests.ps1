@@ -281,6 +281,39 @@ try {
     Remove-Item -LiteralPath (Join-Path $nested 'pawnio') -Recurse -Force
     $p = (Get-PerfyFileProblem -Folder $nested -Expected $nestedHashes) -join '; '
     Assert-That ($p -ceq 'missing pawnio\m.bin') ('a missing subfolder reports its files: ' + $p)
+    # BC-2942 (item 217): the broker's helpers folder holds copies of the audited perfy-broker.exe, or nothing.
+    $withHelpers = Join-Path $work 'with-helpers'
+    $null = New-Item -ItemType Directory -Path (Join-Path $withHelpers 'helpers')
+    [System.IO.File]::WriteAllText((Join-Path $withHelpers 'perfy-broker.exe'), 'broker image')
+    $brokerHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $withHelpers 'perfy-broker.exe')).Hash
+    $brokerOnly = [ordered]@{ 'perfy-broker.exe' = $brokerHash }
+    $p = @(Get-PerfyFileProblem -Folder $withHelpers -Expected $brokerOnly -HelperImageHash $brokerHash)
+    Assert-That ($p.Count -eq 0) ('an empty helpers folder passes: ' + ($p -join '; '))
+    Copy-Item -LiteralPath (Join-Path $withHelpers 'perfy-broker.exe') -Destination (Join-Path $withHelpers 'helpers\perfy-broker-0123456789abcdef.exe')
+    $p = @(Get-PerfyFileProblem -Folder $withHelpers -Expected $brokerOnly -HelperImageHash $brokerHash)
+    Assert-That ($p.Count -eq 0) ('a copy of the audited broker passes: ' + ($p -join '; '))
+    $p = (Get-PerfyFileProblem -Folder $withHelpers -Expected $brokerOnly) -join '; '
+    Assert-That ($p -ceq 'unexpected helpers') ('without the Broker feature the helpers folder is unexpected: ' + $p)
+    [System.IO.File]::WriteAllText((Join-Path $withHelpers 'helpers\perfy-broker-fedcba9876543210.exe'), 'other image')
+    [System.IO.File]::WriteAllText((Join-Path $withHelpers 'helpers\perfy-broker-AAAAAAAAAAAAAAAA.exe'), 'broker image')
+    [System.IO.File]::WriteAllText((Join-Path $withHelpers 'helpers\perfy-broker-4242.tmp'), 'broker image')
+    $null = New-Item -ItemType Directory -Path (Join-Path $withHelpers 'helpers\deeper')
+    $p = (Get-PerfyFileProblem -Folder $withHelpers -Expected $brokerOnly -HelperImageHash $brokerHash) -join '; '
+    Assert-That ($p.Contains('helpers\perfy-broker-fedcba9876543210.exe has SHA-256') -and $p.Contains('unexpected helpers\perfy-broker-AAAAAAAAAAAAAAAA.exe') -and $p.Contains('unexpected helpers\perfy-broker-4242.tmp') -and $p.Contains('unexpected helpers\deeper') -and -not $p.Contains('0123456789abcdef')) ('helper copy problems: ' + $p)
+    $linked = Join-Path $work 'linked-helpers'
+    $null = New-Item -ItemType Directory -Path $linked
+    [System.IO.File]::WriteAllText((Join-Path $linked 'perfy-broker.exe'), 'broker image')
+    $null = New-Item -ItemType Junction -Path (Join-Path $linked 'helpers') -Target (Join-Path $withHelpers 'helpers')
+    $p = (Get-PerfyFileProblem -Folder $linked -Expected $brokerOnly -HelperImageHash $brokerHash) -join '; '
+    Assert-That ($p -ceq 'reparse point helpers') ('a helpers junction is reported, not entered: ' + $p)
+    $installed = Join-Path $work 'installed-broker'
+    $null = New-Item -ItemType Directory -Path (Join-Path $installed 'helpers')
+    $brokerFiles = Get-PerfyExpectedFile -Record $staged.record -Features @('Broker')
+    $p = (Get-PerfyInstallFolderProblem -Record $staged.record -Features @('Broker') -Folder $installed) -join '; '
+    Assert-That ((-not $p.Contains('unexpected helpers')) -and $p.Contains('missing perfy-broker.exe')) ('the files step accepts the helpers folder with the Broker feature: ' + $p)
+    $p = (Get-PerfyInstallFolderProblem -Record $staged.record -Features @() -Folder $installed) -join '; '
+    Assert-That ($p.Contains('unexpected helpers')) ('and refuses it without: ' + $p)
+    Assert-That ($brokerFiles.Contains('perfy-broker.exe')) 'the broker hash the helpers are checked against comes from the record'
 
     # --- design strings (BC-72: the same literals as the Rust tests) -----------------------------------------------
     $svc = 'S-1-5-80-571165717-1733123474-1306267671-3442470543-793156743'
