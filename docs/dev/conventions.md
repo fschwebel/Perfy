@@ -19,6 +19,11 @@ parallel work in worktrees, long-run records, `security-review` of privileged ch
   (`157 NOW-TASK-MANAGER Add Open Task Manager to Now's Processes card`).
 - **Body**: what changed and why, then how it was verified (commands run and their result). Plain prose, factual
   wording ([report-style.md](report-style.md)).
+- **No conversation in messages** (from 2026-11-13; messages are published, [publishing.md](publishing.md) section
+  5): the subject and body describe only the change, its reason in technical terms and its verification. They never
+  refer to the exchange with the user: no "the user chose option B", "as asked", "the user reported", "after the
+  user's review", and no quote of the user. A design reason is stated as the reason ("keeps the legend order
+  stable"), not as who decided it; PROGRESS.md and decisions.md keep who decided what.
 - **Author**: the git identity already configured. Commits prepared for publication on GitHub use the GitHub noreply
   address ([publishing.md](publishing.md)).
 - **Integration**: the orchestrator gates the combined tree before committing an integration (BC-100): a branch's own
