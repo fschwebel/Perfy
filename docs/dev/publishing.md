@@ -126,6 +126,10 @@ starting point never published). Main, its commits and the git configuration sta
 
 The command needs a clean working tree, like section 3, and never pushes or contacts the network.
 
+- **Cadence (from 2026-11-14).** The replay is run with the commits on main, not as a separate step: once a series
+  of main commits is made and the tree is clean, the dry run and then the replay, so `github-snapshot` always holds
+  every main commit and only the push is left.
+
 ## Releasing a package
 
 A release is two commits around a staged upgrade (PROGRESS row 92):

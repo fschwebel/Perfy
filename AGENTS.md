@@ -102,6 +102,10 @@ Details: [docs/dev/testing.md](docs/dev/testing.md). Summary:
 - Stage explicit paths only (`git add <path> ...`). Never `git add -A`, `git add .` or `git commit -a`.
 - Never `git push`, never open a pull request, never rewrite or amend existing commits. Publishing is the user's
   decision.
+- After a series of main commits, with a clean tree, run `cargo xtask snapshot --replay --dry-run` and then
+  `cargo xtask snapshot --replay`, so the public branch is ready to push
+  ([publishing.md](docs/dev/publishing.md#5-replaying-mains-commits---replay), "Cadence"); a check that fails is
+  reported, never skipped. The orchestrator alone runs it.
 - Use the git identity already configured; do not change git configuration.
 - Update the item's row in [docs/dev/PROGRESS.md](docs/dev/PROGRESS.md) in the same commit (status, verification and
   result, next step); the commit hash is added by the next commit that edits that file. Full commit rules:
