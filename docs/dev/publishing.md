@@ -83,6 +83,7 @@ that commit has the command; the branches, `github-snapshot` included, are share
 |---|---|---|
 | 2026-10-19 | after 0.1.448 | First publication: the tree of main on that date, as one commit with no parent, made by hand |
 | 2026-11-04 | 0.1.818 | First use of `cargo xtask snapshot`; made at the user's request before the release's live audit (section 2, step 1), which follows (PROGRESS #137) |
+| 2026-11-13 | 0.2.3 | Last aggregated snapshot (DEC-192): the tree of the package commit, made on 2026-11-12 at the user's request before the release's live audit; the replay of section 5 starts from that commit |
 
 ## 5. Replaying main's commits (`--replay`)
 
