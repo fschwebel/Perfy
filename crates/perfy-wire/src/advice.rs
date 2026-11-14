@@ -145,6 +145,16 @@ wire_enum! {
     }
 }
 
+/// The evidence source of an item's cause (DEC-206): the programs and workloads behind an episode-based finding,
+/// for example `game.exe 71 % of commit, unattributed 12 %; Gaming 100 %`. At most one per item, first among its
+/// evidence lines; the window shows it in the item's row, the report as an evidence line. A source label, not a new
+/// field: protocol versions only add messages, so the item's layout stays as it is.
+pub const EVIDENCE_CAUSE: &str = "cause";
+
+/// The evidence source of an item's episodes (DEC-206): their count, days and largest ones with dates and durations,
+/// for example `80 times on 6 days; longest 77 s on 2026-11-09 20:35 UTC`. At most one per item, after the cause.
+pub const EVIDENCE_WHEN: &str = "when";
+
 /// One piece of evidence: where it comes from and its value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvidenceLine {

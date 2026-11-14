@@ -845,6 +845,11 @@ D14, X.power, X.cooling, X.vrm, BUILD.cpu, D12 and D1's flash step use laptop te
 
 - **Advice page** ([ui.md](ui.md) §3.7): day-0 cards; per-workload ranked items with score, confidence, cost class,
   ceiling and as-of date; evidence chips that open the episodes or sessions behind each item; early signals.
+- **Cause and episodes on the wire** (DEC-206): an episode-based item carries its cause and its episodes as evidence
+  lines with the reserved sources `cause` and `when` (`perfy_wire::advice::EVIDENCE_CAUSE`, `EVIDENCE_WHEN`), the
+  cause first. The UI protocol only adds messages between versions, never fields, so the item's layout is unchanged
+  and a window of any supported protocol shows them; the window lifts them into the item's row, `perfy report` lists
+  them as evidence.
 - **Session summary**: when a GAME, VR, BUILD or AI session ends: duration, limiter shares, peaks, top processes, fps
   p50 / p1 for games. Shown in Sessions & events; optional agent toast (opt-in).
 - **Annotations and marks**: `Annotate{from, to, kind, text ≤ 120 chars}` and `Mark{start|stop, label}` (≤ 10/min per
