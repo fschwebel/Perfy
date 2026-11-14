@@ -2352,6 +2352,9 @@ pub(crate) fn telemetry_read(
                 sustained: e.sustained,
                 tags: Tags::from_bits(e.tags),
                 workload: e.workload.and_then(Workload::from_code),
+                // DEC-206: the item's cause. The store bounds the list (`labels::MAX_LIST`) and its texts; the
+                // advice checks the shares and sanitises the names (`advice::cause`).
+                top: e.top,
             })
         })
         .collect();

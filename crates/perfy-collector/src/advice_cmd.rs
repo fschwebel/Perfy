@@ -2055,6 +2055,7 @@ mod tests {
                 t
             },
             workload: Some(Workload::Game),
+            top: Vec::new(),
         }];
         assert_eq!(
             game_listed(&view, &entries, &sessions, &episodes),

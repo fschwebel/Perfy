@@ -1,0 +1,346 @@
+//! The cause and the episodes of an episode-based advice item (DEC-206; advisor.md §7, "Cause and episodes on the
+//! wire"): which programs held the quantity concerned during the item's seconds, which workloads the seconds were
+//! labelled with, and when the episodes happened.
+//!
+//! Two evidence lines, first among the item's evidence: the cause ([`Source::Cause`], wire source `cause`), for
+//! example `game.exe 71 % of commit, other 17 %, unattributed 12 %; Gaming 100 %`, and the episodes
+//! ([`Source::When`], wire source `when`), for example `80 times on 6 days, 12 min in all; longest 77 s on
+//! 2026-11-09 20:35 UTC, 22 s on 2026-11-12 11:43, 21 s on 2026-11-08 16:23`. The cause is seconds-weighted: an image
+//! that held 80 % of the quantity during a 60 s episode weighs 48 s. Without attribution data the cause line says
+//! "not attributed" and why, never a guess.
+//!
+//! Every value comes from the store (episode top lists, process rows, label series): shares outside 0-1, durations
+//! that are negative or not finite, and image names with control characters or of any length are external input,
+//! checked here (AGENTS.md section 15).
+
+use super::date::{Date, utc_minute_text};
+use super::words;
+use super::{Evidence, Source};
+use crate::score::ResourceKind;
+use crate::workload::Workload;
+use perfy_model::sanitize;
+use perfy_model::time::Timestamp;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Images named in a cause line at most; the others count as "other".
+pub const CAUSE_IMAGES: usize = 3;
+/// Episodes named in a when line at most (the largest).
+pub const WHEN_EPISODES: usize = 3;
+/// Bytes of an image name in a cause line at most (as the other image names of the advice).
+pub const IMAGE_MAX: usize = 64;
+/// A duration below this many seconds is written in seconds ("77 s"), above it as [`words::duration`] does.
+const SECONDS_TEXT_MAX: u64 = 120;
+
+/// What the cause of a finding is measured in: the quantity the top lists share out (analytics.md §10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quantity {
+    /// Private bytes, which count towards commit (COMMIT).
+    Commit,
+    /// Private bytes (MEM).
+    Memory,
+    /// CPU time (CPU_ALL, MEM_BW).
+    CpuTime,
+    /// The busiest thread's time (CPU_1T).
+    Thread,
+    /// I/O bytes (DISK).
+    DiskIo,
+    /// GPU engine time (GPU).
+    GpuTime,
+    /// Local and non-local GPU memory (VRAM).
+    GraphicsMemory,
+    /// Not measured per program (NET).
+    Network,
+}
+
+impl Quantity {
+    /// The quantity whose share the episode top lists of a resource kind hold.
+    pub fn of(kind: ResourceKind) -> Quantity {
+        match kind {
+            ResourceKind::Commit => Quantity::Commit,
+            ResourceKind::Mem => Quantity::Memory,
+            ResourceKind::CpuAll | ResourceKind::MemBw => Quantity::CpuTime,
+            ResourceKind::Cpu1T => Quantity::Thread,
+            ResourceKind::Disk => Quantity::DiskIo,
+            ResourceKind::Gpu => Quantity::GpuTime,
+            ResourceKind::Vram => Quantity::GraphicsMemory,
+            ResourceKind::Net => Quantity::Network,
+        }
+    }
+
+    /// The quantity in a cause line ("71 % of commit").
+    pub fn text(self) -> &'static str {
+        match self {
+            Quantity::Commit => "commit",
+            Quantity::Memory => "private memory",
+            Quantity::CpuTime => "CPU time",
+            Quantity::Thread => "the busiest thread",
+            Quantity::DiskIo => "disk I/O",
+            Quantity::GpuTime => "GPU time",
+            Quantity::GraphicsMemory => "graphics memory",
+            Quantity::Network => "network traffic",
+        }
+    }
+}
+
+/// The seconds-weighted attribution of a set of seconds: per image, the seconds times its share of the quantity;
+/// the seconds without attribution data; the seconds per workload label.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Attribution {
+    seconds: f64,
+    /// Per image, by its lower-case name: the name as shown (sanitised, at most [`IMAGE_MAX`] bytes) and its
+    /// seconds-weighted share.
+    images: BTreeMap<String, (String, f64)>,
+    unattributed: f64,
+    /// Seconds per workload label; `None`: no label.
+    labels: BTreeMap<Option<Workload>, f64>,
+}
+
+/// A share clamped to 0-1 and rounded to 1e-9, so that a remainder such as 1 − 0.9 reads "10 %", not "10.0 %" (its
+/// binary value is just below 0.1).
+fn tidy(x: f64) -> f64 {
+    if x.is_finite() {
+        ((x * 1e9).round() / 1e9).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// A duration as a number of seconds that can be summed: finite and not negative, else 0.
+fn clean_seconds(s: f64) -> f64 {
+    if s.is_finite() && s > 0.0 { s } else { 0.0 }
+}
+
+impl Attribution {
+    /// `seconds` whose quantity `top` shares out (image name, share 0-1). Shares outside 0-1 or not finite are left
+    /// out; shares that sum above 1 are scaled down to sum to 1. An empty list (or one with no usable share) leaves
+    /// the seconds unattributed.
+    pub fn add_images(&mut self, seconds: f64, top: &[(String, f64)]) {
+        let seconds = clean_seconds(seconds);
+        if seconds == 0.0 {
+            return;
+        }
+        self.seconds += seconds;
+        let usable: Vec<(&str, f64)> = top
+            .iter()
+            .filter(|(_, s)| s.is_finite() && *s > 0.0 && *s <= 1.0)
+            .map(|(i, s)| (i.as_str(), *s))
+            .collect();
+        let sum: f64 = usable.iter().map(|(_, s)| s).sum();
+        if usable.is_empty() || !sum.is_finite() || sum <= 0.0 {
+            self.unattributed += seconds;
+            return;
+        }
+        let scale = if sum > 1.0 { 1.0 / sum } else { 1.0 };
+        for (image, share) in usable {
+            let shown = sanitize::text(image, IMAGE_MAX);
+            let entry = self
+                .images
+                .entry(shown.to_lowercase())
+                .or_insert_with(|| (shown, 0.0));
+            entry.1 += seconds * share * scale;
+        }
+    }
+
+    /// `seconds` labelled with `workload` (`None`: no workload label).
+    pub fn add_label(&mut self, workload: Option<Workload>, seconds: f64) {
+        let seconds = clean_seconds(seconds);
+        if seconds > 0.0 {
+            *self.labels.entry(workload).or_insert(0.0) += seconds;
+        }
+    }
+
+    /// [`Attribution::add_images`] and [`Attribution::add_label`] for the same seconds.
+    pub fn add(&mut self, seconds: f64, top: &[(String, f64)], workload: Option<Workload>) {
+        self.add_images(seconds, top);
+        self.add_label(workload, seconds);
+    }
+
+    /// Seconds counted.
+    pub fn seconds(&self) -> f64 {
+        self.seconds
+    }
+
+    /// Whether any image holds a share.
+    pub fn attributed(&self) -> bool {
+        self.images.values().any(|(_, w)| *w > 0.0)
+    }
+
+    /// The named images, highest weight first, ties by name: at most [`CAUSE_IMAGES`], with their share of the
+    /// seconds (0-1).
+    pub fn top(&self) -> Vec<(String, f64)> {
+        let mut v: Vec<(&String, f64)> = self
+            .images
+            .values()
+            .filter(|(_, w)| *w > 0.0)
+            .map(|(name, w)| (name, *w))
+            .collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        v.into_iter()
+            .take(CAUSE_IMAGES)
+            .map(|(name, w)| (name.clone(), self.share(w)))
+            .collect()
+    }
+
+    fn share(&self, weight: f64) -> f64 {
+        if self.seconds > 0.0 {
+            tidy(weight / self.seconds)
+        } else {
+            0.0
+        }
+    }
+
+    /// The workload labels, most seconds first, ties by name, with their share of the labelled seconds (0-1).
+    pub fn labels(&self) -> Vec<(Option<Workload>, f64)> {
+        let total: f64 = self.labels.values().sum();
+        let mut v: Vec<(Option<Workload>, f64)> = self
+            .labels
+            .iter()
+            .map(|(w, s)| (*w, if total > 0.0 { s / total } else { 0.0 }))
+            .collect();
+        v.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| label_text(a.0).cmp(label_text(b.0)))
+        });
+        v
+    }
+
+    /// The cause line: the top images with their seconds-weighted share of `quantity`, the remainder held by other
+    /// programs and the unattributed seconds, then the workload labels of the same seconds (none without a label
+    /// counted). `why_not` says why nothing is attributed when no image holds a share ("not attributed: <why_not>").
+    pub fn line(&self, quantity: Quantity, why_not: &str) -> String {
+        let labels = self.labels_text();
+        let top = self.top();
+        if top.is_empty() {
+            return format!("not attributed: {why_not}{labels}");
+        }
+        let named: f64 = top.iter().map(|(_, s)| s).sum();
+        let unattributed = self.share(self.unattributed);
+        let other = tidy(1.0 - named - unattributed);
+        let mut parts: Vec<String> = top
+            .iter()
+            .enumerate()
+            .map(|(i, (name, s))| {
+                if i == 0 {
+                    format!("{name} {} of {}", words::pct(*s), quantity.text())
+                } else {
+                    format!("{name} {}", words::pct(*s))
+                }
+            })
+            .collect();
+        // A remainder that rounds to nothing is not shown.
+        if other >= 0.0005 {
+            parts.push(format!("other {}", words::pct(other)));
+        }
+        if unattributed >= 0.0005 {
+            parts.push(format!("unattributed {}", words::pct(unattributed)));
+        }
+        format!("{}{labels}", parts.join(", "))
+    }
+
+    /// "; Gaming 80 %, Local AI 20 %"; empty without a labelled second.
+    fn labels_text(&self) -> String {
+        let labels = self.labels();
+        if labels.is_empty() {
+            return String::new();
+        }
+        let parts: Vec<String> = labels
+            .iter()
+            .map(|(w, s)| format!("{} {}", label_text(*w), words::pct(*s)))
+            .collect();
+        format!("; {}", parts.join(", "))
+    }
+}
+
+/// A workload label as the window names it; `None`: "no workload".
+fn label_text(w: Option<Workload>) -> &'static str {
+    w.map_or("no workload", words::workload_name)
+}
+
+/// A duration in a when line: seconds below two minutes ("77 s"), else as [`words::duration`].
+fn span_text(seconds: u64) -> String {
+    if seconds < SECONDS_TEXT_MAX {
+        format!("{seconds} s")
+    } else {
+        words::duration(seconds)
+    }
+}
+
+/// The when line of `spans` (start, seconds): their count, the UTC days they started on, their total, and the
+/// [`WHEN_EPISODES`] longest, longest first (ties: earliest first), with their UTC start to the minute. `None`
+/// without a span.
+pub fn when_line(spans: &[(Timestamp, u64)]) -> Option<String> {
+    let mut v: Vec<(Timestamp, u64)> = spans.to_vec();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let first = *v.first()?;
+    let days: BTreeSet<Date> = v.iter().map(|(t, _)| Date::of(*t)).collect();
+    let total = v.iter().fold(0u64, |a, (_, s)| a.saturating_add(*s));
+    if v.len() == 1 {
+        return Some(format!(
+            "once: {} on {}",
+            span_text(first.1),
+            utc_minute_text(first.0)
+        ));
+    }
+    let largest: Vec<String> = v
+        .iter()
+        .take(WHEN_EPISODES)
+        .enumerate()
+        .map(|(i, (t, s))| {
+            if i == 0 {
+                format!("longest {} on {}", span_text(*s), utc_minute_text(*t))
+            } else {
+                let at = utc_minute_text(*t);
+                format!(
+                    "{} on {}",
+                    span_text(*s),
+                    at.strip_suffix(" UTC").unwrap_or(&at)
+                )
+            }
+        })
+        .collect();
+    Some(format!(
+        "{} on {}, {} in all; {}",
+        words::count(v.len(), "time", "times"),
+        words::count(days.len(), "day", "days"),
+        span_text(total),
+        largest.join(", ")
+    ))
+}
+
+/// The cause and when evidence lines of `episodes` (the episodes a finding rests on), the top lists measured in
+/// `quantity`. Without an episode: "not attributed: no stored episode covers these seconds" and "no episode stored".
+pub fn of_episodes<'a>(
+    episodes: impl IntoIterator<Item = &'a super::workload_rules::EpisodeSummary>,
+    quantity: Quantity,
+) -> [Evidence; 2] {
+    let mut a = Attribution::default();
+    let mut spans = Vec::new();
+    for e in episodes {
+        let seconds = u64::try_from(e.end.micros_since(e.start).div_euclid(1_000_000)).unwrap_or(0);
+        a.add(seconds as f64, &e.top, e.workload);
+        spans.push((e.start, seconds));
+    }
+    let why_not = if spans.is_empty() {
+        "no stored episode covers these seconds"
+    } else if quantity == Quantity::Network {
+        "Perfy does not measure network use per program"
+    } else if a.seconds() <= 0.0 {
+        "the episodes have no duration"
+    } else {
+        "no program held 5 % or more of it in the episodes, or their programs were not recorded"
+    };
+    [
+        Evidence::cause(a.line(quantity, why_not)),
+        Evidence::when(when_line(&spans).unwrap_or_else(|| "no episode stored".to_owned())),
+    ]
+}
+
+/// Puts the cause and when lines first among `evidence`, in that order (advisor.md §7).
+pub fn put_first(evidence: &mut Vec<Evidence>, lines: [Evidence; 2]) {
+    evidence.retain(|e| !matches!(e.source, Source::Cause | Source::When));
+    evidence.splice(0..0, lines);
+}
+
+#[cfg(test)]
+#[path = "cause_tests.rs"]
+mod tests;

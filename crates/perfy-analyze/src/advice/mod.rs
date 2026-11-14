@@ -16,6 +16,7 @@
 )]
 
 pub mod boards;
+pub mod cause;
 pub mod cpu_rules;
 pub mod cpus;
 pub mod date;
@@ -261,6 +262,12 @@ pub enum Source {
     Fact(String),
     /// A value derived by Perfy from other evidence (for example a decoded part number).
     Derived(String),
+    /// The cause of an episode-based finding: the programs and workloads behind it (DEC-206, [`cause`]); the wire
+    /// source `cause` (`perfy_wire::advice::EVIDENCE_CAUSE`).
+    Cause,
+    /// The episodes of such a finding: their count, days and largest ones with dates and durations (DEC-206); the
+    /// wire source `when` (`perfy_wire::advice::EVIDENCE_WHEN`).
+    When,
 }
 
 impl Source {
@@ -272,6 +279,8 @@ impl Source {
             Source::SystemLog(at) => format!("System log at {}", utc_text(*at)),
             Source::Fact(f) => format!("fact {f}"),
             Source::Derived(d) => format!("derived {d}"),
+            Source::Cause => "cause".to_owned(),
+            Source::When => "when".to_owned(),
         }
     }
 }
@@ -308,6 +317,22 @@ impl Evidence {
     pub fn derived(name: &str, value: impl Into<String>) -> Evidence {
         Evidence {
             source: Source::Derived(name.to_owned()),
+            value: value.into(),
+        }
+    }
+
+    /// The cause line of an episode-based finding ([`cause`]).
+    pub fn cause(value: impl Into<String>) -> Evidence {
+        Evidence {
+            source: Source::Cause,
+            value: value.into(),
+        }
+    }
+
+    /// The when line of an episode-based finding ([`cause`]).
+    pub fn when(value: impl Into<String>) -> Evidence {
+        Evidence {
+            source: Source::When,
             value: value.into(),
         }
     }

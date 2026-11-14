@@ -215,6 +215,11 @@ pub struct EpisodeSummary {
     pub sustained: bool,
     pub tags: Tags,
     pub workload: Option<Workload>,
+    /// The images with 5 % or more of the resource over the episode and their share (0-1), highest first: private
+    /// bytes for MEM and COMMIT, CPU time for CPU_ALL, the busiest thread for CPU_1T, I/O for DISK, GPU time and GPU
+    /// memory for GPU and VRAM (analytics.md §10); empty without process data. The item's cause (DEC-206,
+    /// [`super::cause`]).
+    pub top: Vec<(String, f64)>,
 }
 
 /// The label rollup of one workload on one UTC day: seconds labelled with it and, among them, seconds per
@@ -1416,6 +1421,23 @@ fn ev(series: &str, value: String) -> Evidence {
     Evidence::telemetry(series, value)
 }
 
+/// DEC-206 (AR-01, AR-02): puts the cause and the episodes of an episode-based item first among its evidence: the
+/// stored episodes of resources of `kind` that `keep` selects, their top lists measured in `kind`'s quantity.
+fn with_cause(
+    item: &mut TelemetryItem,
+    episodes: &[EpisodeSummary],
+    kind: ResourceKind,
+    keep: impl Fn(&EpisodeSummary) -> bool,
+) {
+    let lines = super::cause::of_episodes(
+        episodes
+            .iter()
+            .filter(|e| e.resource.kind == kind && keep(e)),
+        super::cause::Quantity::of(kind),
+    );
+    super::cause::put_first(&mut item.evidence, lines);
+}
+
 /// The display's refresh rate (Hz), resolution and VRR state from the inventory.
 fn display(inv: Inv<'_>) -> (Option<f64>, Option<String>, Option<bool>) {
     let mode = inv.get("display.0.mode");
@@ -2152,6 +2174,13 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         if placed.is_some() && item.phase == Phase::Advised {
             item.phase = Phase::Ok;
         }
+        // DEC-206: the main-thread episodes of the game.
+        with_cause(
+            &mut item,
+            &ctx.inputs.telemetry.episodes,
+            ResourceKind::Cpu1T,
+            |e| e.workload == Some(w),
+        );
         out.push(item);
     }
     // CS-C4: the game on the E-cores of a hybrid processor.
@@ -2233,6 +2262,13 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 games.into_iter().collect::<Vec<_>>().join(", ")
             )
         });
+        // DEC-206: the game's episodes of a hard disk, or of a disk with stutter while loading.
+        with_cause(
+            &mut item,
+            &ctx.inputs.telemetry.episodes,
+            ResourceKind::Disk,
+            |e| e.workload == Some(w) && (hdd(&e.resource) || e.tags.contains(Tag::StutterDisk)),
+        );
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::Disk),
@@ -3069,6 +3105,16 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             format!("{} {} of local AI time", tag.name(), words::pct(share)),
         ));
         item.actions.push(action.to_owned());
+        if rule == RuleKey::AiVramTaken {
+            // DEC-206 (AR-01): the programs that held the graphics memory in the tagged episodes, the model's
+            // runtime among them.
+            with_cause(
+                &mut item,
+                &ctx.inputs.telemetry.episodes,
+                ResourceKind::Vram,
+                |e| e.tags.contains(Tag::VramTaken),
+            );
+        }
         out.push(finish(item, ctx.severity(Some(w), kind), conf, true, met));
     }
 }
@@ -3468,6 +3514,8 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 reason
             },
         );
+        // DEC-206: the memory episodes of the window.
+        with_cause(&mut item, &t.episodes, ResourceKind::Mem, |_| true);
         out.push(item);
     }
     // Commit only: COMMIT ON while MEM is (nearly) OFF → the pagefile (D4), never a RAM purchase.
@@ -3615,6 +3663,8 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 reason
             },
         );
+        // DEC-206: the commit episodes of the window.
+        with_cause(&mut item, &t.episodes, ResourceKind::Commit, |_| true);
         out.push(item);
     }
     // CPU cooling: thermal_limit with clock_deficit ≥ 20 % of CPU-bound time on ≥ 3 days.
@@ -3811,6 +3861,10 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                     reason
                 },
             );
+            // DEC-206: the all-core episodes at the temperature limit.
+            with_cause(&mut item, &t.episodes, ResourceKind::CpuAll, |e| {
+                e.tags.contains(Tag::ThermalLimit)
+            });
             out.push(item);
         }
     }
@@ -3872,6 +3926,10 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             }
         );
         sure(&mut item, &reason);
+        // DEC-206: the programs whose I/O the throttled episodes carried.
+        with_cause(&mut item, &t.episodes, ResourceKind::Disk, |e| {
+            e.tags.contains(Tag::NvmeThermal)
+        });
         out.push(item);
     }
     // Hard disk write cliff: ≥ 2 smr_cliff episodes (H1-20); "SMR" only when the facts file says the model is.
@@ -3959,6 +4017,10 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             }
         );
         sure(&mut item, &reason);
+        // DEC-206: the programs that wrote in the slowed episodes.
+        with_cause(&mut item, &t.episodes, ResourceKind::Disk, |e| {
+            e.tags.contains(Tag::SmrCliff)
+        });
         out.push(item);
     }
     // Network (H1-21): only a Wi-Fi link that was weak at least 3 times gives an item (a wired link, D7); a slow

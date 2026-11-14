@@ -16,7 +16,7 @@ use perfy_analyze::advice::workload_rules::{
     ResourceRef, SessionSummary, TelemetryItem, Unchecked, WorkloadAdvice, WorkloadInputs,
     WorkloadTelemetry, evaluate,
 };
-use perfy_analyze::advice::{Advice, Inputs, PlatformFacts, Telemetry};
+use perfy_analyze::advice::{Advice, Inputs, PlatformFacts, Source, Telemetry};
 use perfy_analyze::label::{ConfidenceClass, State, Tag, Tags};
 use perfy_analyze::score::ResourceKind;
 use perfy_analyze::workload::Workload;
@@ -159,6 +159,7 @@ fn episode(resource: ResourceRef, n: i64, tags: &[Tag]) -> EpisodeSummary {
         sustained: true,
         tags: t,
         workload: None,
+        top: Vec::new(),
     }
 }
 
@@ -228,12 +229,33 @@ fn this_machine_week() -> WorkloadTelemetry {
     let mut o = day(Workload::Other, 2, 7200);
     o.dominant = vec![(nvme(), 120)];
     days.push(o.build());
+    // DEC-206: the episodes' top lists give the items their cause.
+    let with_top = |mut e: EpisodeSummary, w: Workload, top: &[(&str, f64)]| {
+        e.workload = Some(w);
+        e.top = top.iter().map(|(i, s)| ((*i).to_owned(), *s)).collect();
+        e
+    };
     let mut episodes = vec![
-        episode(hdd(), 3, &[Tag::SmrCliff]),
+        with_top(
+            episode(hdd(), 3, &[Tag::SmrCliff]),
+            Workload::Other,
+            &[("robocopy.exe", 0.9)],
+        ),
         episode(hdd(), 5, &[Tag::SmrCliff]),
     ];
     for n in 0..3 {
-        episodes.push(episode(nvme(), n, &[Tag::NvmeThermal]));
+        episodes.push(with_top(
+            episode(nvme(), n, &[Tag::NvmeThermal]),
+            Workload::Game,
+            &[("steam.exe", 0.55), ("game.exe", 0.3)],
+        ));
+    }
+    for n in 0..2 {
+        episodes.push(with_top(
+            episode(r(ResourceKind::Commit, "sys"), n, &[]),
+            Workload::Ai,
+            &[("ollama.exe", 0.62), ("firefox.exe", 0.11)],
+        ));
     }
     for n in 0..4 {
         episodes.push(episode(
@@ -1894,5 +1916,204 @@ fn x_power_inferred_on_intel_names_a_higher_limit_only_up_to_intels_figure() {
         Some(
             "A higher power limit would let long all-core work run faster, with more heat and power."
         )
+    );
+}
+
+// --- DEC-206: the cause and the episodes of each episode-based item --------------------------------------------
+
+/// A stored episode of `resource` `n` days ago, labelled `w`, with the top list `top`.
+fn cause_episode(
+    resource: ResourceRef,
+    n: i64,
+    tags: &[Tag],
+    w: Workload,
+    top: &[(&str, f64)],
+) -> EpisodeSummary {
+    let mut e = episode(resource, n, tags);
+    e.workload = Some(w);
+    e.top = top.iter().map(|(i, s)| ((*i).to_owned(), *s)).collect();
+    e
+}
+
+/// The item `id` of `a` starts its evidence with the cause, which begins with `cause`, then the episodes, which
+/// begin with `when`.
+fn assert_cause(a: &WorkloadAdvice, id: &str, cause: &str, when: &str) {
+    let i = item(a, id).unwrap_or_else(|| panic!("{id}"));
+    let lines: Vec<(&Source, &str)> = i
+        .evidence
+        .iter()
+        .take(2)
+        .map(|e| (&e.source, e.value.as_str()))
+        .collect();
+    assert!(
+        matches!(lines.as_slice(), [(Source::Cause, c), (Source::When, w)] if c.starts_with(cause) && w.starts_with(when)),
+        "{id}: {lines:?}"
+    );
+}
+
+#[test]
+fn x_commit_names_the_programs_and_the_workload_of_its_episodes() {
+    let inv = inventory();
+    let a = run(&this_machine_week(), Some(&inv), Some(&day0(&inv)));
+    assert_cause(
+        &a,
+        "X.commit",
+        "ollama.exe 62 % of commit, firefox.exe 11 %, other 27 %; Local AI 100 %",
+        "2 times on 2 days, 10 min in all; longest 5 min on 2026-10-03 14:00 UTC",
+    );
+}
+
+#[test]
+fn x_hdd_names_the_writer_and_leaves_the_episode_without_a_list_unattributed() {
+    let inv = inventory();
+    let a = run(&this_machine_week(), Some(&inv), Some(&day0(&inv)));
+    assert_cause(
+        &a,
+        "X.hdd",
+        "robocopy.exe 45 % of disk I/O, other 5.0 %, unattributed 50 %; General use 50 %, no workload 50 %",
+        "2 times on 2 days",
+    );
+}
+
+#[test]
+fn x_nvme_names_the_programs_whose_io_the_throttled_drive_carried() {
+    let inv = inventory();
+    let a = run(&this_machine_week(), Some(&inv), Some(&day0(&inv)));
+    assert_cause(
+        &a,
+        "X.nvme",
+        "steam.exe 55 % of disk I/O, game.exe 30 %, other 15 %; Gaming 100 %",
+        "3 times on 3 days",
+    );
+}
+
+#[test]
+fn game_disk_names_the_game_reading_the_hard_disk() {
+    let inv = inventory();
+    let mut t = this_machine_week();
+    t.episodes.push(cause_episode(
+        hdd(),
+        1,
+        &[Tag::StutterDisk],
+        Workload::Game,
+        &[("game.exe", 0.8)],
+    ));
+    let a = run(&t, Some(&inv), Some(&day0(&inv)));
+    assert_cause(
+        &a,
+        "GAME.disk",
+        "game.exe 80 % of disk I/O, other 20 %; Gaming 100 %",
+        "once: 5 min on 2026-10-03 14:00 UTC",
+    );
+}
+
+#[test]
+fn x_cooling_names_the_programs_of_the_episodes_at_the_temperature_limit() {
+    let inv = inventory();
+    let mut t = this_machine_week();
+    t.episodes.push(cause_episode(
+        r(ResourceKind::CpuAll, ""),
+        2,
+        &[Tag::ThermalLimit],
+        Workload::Build,
+        &[("cl.exe", 0.7), ("link.exe", 0.1)],
+    ));
+    let a = run(&t, Some(&inv), Some(&day0(&inv)));
+    assert_cause(
+        &a,
+        "X.cooling",
+        "cl.exe 70 % of CPU time, link.exe 10 %, other 20 %; Compiling 100 %",
+        "once: 5 min on 2026-10-02 14:00 UTC",
+    );
+}
+
+#[test]
+fn x_power_names_the_programs_of_the_episodes_at_a_power_limit() {
+    let inv = cpu_inventory("cpu-i9-13900k", &[]);
+    let mut t = intel_week();
+    t.episodes.push(cause_episode(
+        r(ResourceKind::CpuAll, ""),
+        0,
+        &[Tag::Pl1Limit],
+        Workload::Build,
+        &[("cl.exe", 0.9)],
+    ));
+    // An episode at the temperature limit only is not one of X.power's.
+    t.episodes.push(cause_episode(
+        r(ResourceKind::CpuAll, ""),
+        1,
+        &[Tag::ThermalLimit],
+        Workload::Build,
+        &[("other.exe", 1.0)],
+    ));
+    let a = run(&t, Some(&inv), Some(&day0(&inv)));
+    assert_cause(
+        &a,
+        "X.power",
+        "cl.exe 90 % of CPU time, other 10 %; Compiling 100 %",
+        "once: 5 min on 2026-10-04 14:00 UTC",
+    );
+}
+
+#[test]
+fn game_cpu1t_names_the_game_whose_main_thread_limited_it() {
+    let inv = cpu_inventory("cpu-i9-13900k", &[]);
+    let mut t = intel_week();
+    t.episodes.push(cause_episode(
+        r(ResourceKind::Cpu1T, ""),
+        0,
+        &[],
+        Workload::Game,
+        &[("game.exe", 1.0)],
+    ));
+    // A main-thread episode of a build is not the game's.
+    t.episodes.push(cause_episode(
+        r(ResourceKind::Cpu1T, ""),
+        1,
+        &[],
+        Workload::Build,
+        &[("link.exe", 1.0)],
+    ));
+    let a = run(&t, Some(&inv), Some(&day0(&inv)));
+    assert_cause(
+        &a,
+        "GAME.cpu1t",
+        "game.exe 100 % of the busiest thread; Gaming 100 %",
+        "once: 5 min on 2026-10-04 14:00 UTC",
+    );
+}
+
+/// AR-01: AI.vramtaken named no holder of the graphics memory; its cause now lists them, the model's runtime among
+/// them.
+#[test]
+fn ai_vramtaken_names_the_holders_of_the_graphics_memory() {
+    let inv = inventory();
+    let mut t = ai_week();
+    t.episodes.push(cause_episode(
+        r(ResourceKind::Vram, "1002:7550"),
+        1,
+        &[Tag::VramTaken],
+        Workload::Ai,
+        &[("ollama.exe", 0.7), ("game.exe", 0.2)],
+    ));
+    let a = run(&t, Some(&inv), Some(&day0(&inv)));
+    assert_cause(
+        &a,
+        "AI.vramtaken",
+        "ollama.exe 70 % of graphics memory, game.exe 20 %, other 10 %; Local AI 100 %",
+        "once: 5 min on 2026-10-03 14:00 UTC",
+    );
+}
+
+/// An item whose seconds no stored episode covers says so, and guesses no program.
+#[test]
+fn an_item_without_episodes_says_not_attributed() {
+    let inv = cpu_inventory("cpu-i9-13900k", &[]);
+    let a = run(&intel_week(), Some(&inv), Some(&day0(&inv)));
+    assert_cause(
+        &a,
+        "X.power",
+        "not attributed: no stored episode covers these seconds",
+        "no episode stored",
     );
 }

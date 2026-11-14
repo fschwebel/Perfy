@@ -29,6 +29,8 @@ GAME: 2 sessions, 8.0 h on 2 days, mean confidence 0.82 (High)
   GAME.disk Game data on a hard disk: early signal (cost free, score 0.027, confidence Low)
     The hard disk WDC WD60EZAZ-00SF3B0 limited the game in 5.6 % of 8.0 h of gaming over 2 days, with 1 min of stutter while it loaded data: the game waited for the disk. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
+      - cause: not attributed: no stored episode covers these seconds
+      - when: no episode stored
       - telemetry label.role.disk: hard disk limited 5.6 % of gaming time
       - telemetry label.tags: stutter while loading from the disk 1 min while gaming
       - telemetry data period: 8.0 h of gaming in 2 sessions on 2 days, 2026-10-03 to 2026-10-04
@@ -124,6 +126,8 @@ Cross-workload:
   X.cooling CPU thermal limit: early signal (cost free, score 0.309, confidence Low)
     The CPU reached its temperature limit and lost clock speed in 54 % of the 43 min during which all its cores were busy: the cooler could not remove the heat fast enough. Confidence low: 2 days with at least 10 min at the limit, fewer than the 3 needed.
     Evidence:
+      - cause: not attributed: no stored episode covers these seconds
+      - when: no episode stored
       - telemetry label.tags: at the temperature limit with lost clock speed 23 min of 43 min with all cores busy
       - telemetry data period: 9.3 h of use on 2 days, 2026-10-03 to 2026-10-04
     Free fixes:
@@ -136,6 +140,8 @@ Cross-workload:
   X.commit Commit pressure without physical pressure: early signal (cost free, score 0.098, confidence Low)
     Windows' commit limit (RAM plus the pagefile) was nearly reached in 20 % of 20 min of local AI use over 1 day while memory itself never ran short: programs can fail to get memory or close, although the RAM is not full. Confidence low: 0 days with at least 10 min near the limit, fewer than the 3 needed.
     Evidence:
+      - cause: not attributed: no stored episode covers these seconds
+      - when: no episode stored
       - telemetry label.role.commit: commit near its limit 20 % of local AI use time
       - telemetry label.role.mem: memory short 0 % of local AI use time
       - telemetry data period: 20 min of local AI use on 1 day, 2026-10-03 (of 9.3 h of use on 2 days, 2026-10-03 to 2026-10-04)

@@ -9,6 +9,8 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
   GAME.cpu1t Main thread limits the game: advised (cost free, score 0.123, confidence High)
     One CPU thread limited the game in 25 % of 16 h of gaming over 4 days: the game waited for its main thread while the other cores had time to spare. Perfy is confident: the readings behind this were clear.
     Evidence:
+      - cause: not attributed: no stored episode covers these seconds
+      - when: no episode stored
       - telemetry label.role.cpu_1t: one thread limited 25 % of gaming time
       - telemetry label.tags: the game's threads on both CCDs 10 % of gaming time (inferred from the load of each CCD)
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
@@ -42,6 +44,8 @@ Cross-workload:
   X.cooling CPU thermal limit: advised (cost free, score 0.155, confidence High)
     The CPU reached its temperature limit and lost clock speed in 27 % of the 2.2 h during which all its cores were busy: the cooler could not remove the heat fast enough. Confidence high: 3 days with at least 10 min at the limit.
     Evidence:
+      - cause: not attributed: no stored episode covers these seconds
+      - when: no episode stored
       - telemetry label.tags: at the temperature limit with lost clock speed 35 min of 2.2 h with all cores busy
       - telemetry data period: 19 h of use on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
@@ -55,6 +59,8 @@ Cross-workload:
   X.power Power limit sets the all-core clock: ok (cost -, score 0.177, confidence High)
     In 31 % of the 2.2 h during which all its cores were busy, the processor ran at its power allowance (PPT): the power limit, not the cooling, set the clock. Confidence high: the processor reported the limit; 3 days with at least 10 min at a power limit.
     Evidence:
+      - cause: not attributed: no stored episode covers these seconds
+      - when: no episode stored
       - telemetry label.tags: at a power limit 40 min of 2.2 h with all cores busy (PPT 40 min)
       - telemetry data period: 19 h of use on 6 days, 2026-09-29 to 2026-10-04
     Ceiling: A higher power allowance would let long all-core work run faster, with more heat and power.

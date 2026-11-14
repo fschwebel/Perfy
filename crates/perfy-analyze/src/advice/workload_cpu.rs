@@ -590,6 +590,13 @@ pub(super) fn cross_power(
             reason
         },
     );
+    // DEC-206: the all-core episodes at one of the power limits.
+    with_cause(
+        &mut item,
+        &ctx.inputs.telemetry.episodes,
+        ResourceKind::CpuAll,
+        |e| POWER_TAGS.iter().any(|t| e.tags.contains(*t)),
+    );
     out.push(item);
 }
 

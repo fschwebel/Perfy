@@ -9,6 +9,8 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
   GAME.cpu1t Main thread limits the game: advised (cost free, score 0.123, confidence High)
     One CPU thread limited the game in 25 % of 16 h of gaming over 4 days: the game waited for its main thread while the other cores had time to spare. Perfy is confident: the readings behind this were clear.
     Evidence:
+      - cause: not attributed: no stored episode covers these seconds
+      - when: no episode stored
       - telemetry label.role.cpu_1t: one thread limited 25 % of gaming time
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
     Free fixes:

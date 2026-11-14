@@ -402,6 +402,7 @@ fn episodes(kind: ResourceKind, name: &str, tag: Tag, days: &[i64]) -> Vec<Episo
                 t
             },
             workload: None,
+            top: Vec::new(),
         })
         .collect()
 }
@@ -2701,4 +2702,38 @@ fn a_stopped_period_between_the_recorded_days_changes_no_verdict() {
         "the fixture reaches the share, episode, recurrence and trend rules: {want:#?}"
     );
     assert_eq!(verdicts(&around_a_stop), want);
+}
+
+/// DEC-206 (AR-01): X.memory names the programs that held private memory in its episodes, their workload, and when
+/// the episodes happened; MEM episodes only.
+#[test]
+fn x_memory_names_the_programs_and_dates_of_its_episodes() {
+    let mut t = memory_pressure(3);
+    let mut eps = episodes(ResourceKind::Mem, "", Tag::Offload, &[1, 2]);
+    for e in &mut eps {
+        e.workload = Some(Workload::Ai);
+        e.top = vec![("llama-server.exe".to_owned(), 0.75)];
+    }
+    // A commit episode is not one of X.memory's.
+    let mut commit = episodes(ResourceKind::Commit, "", Tag::Offload, &[0]);
+    commit[0].top = vec![("other.exe".to_owned(), 1.0)];
+    eps.extend(commit);
+    t.episodes = eps;
+    let a = run(&t, None);
+    let m = item(&a.cross, RuleKey::CrossMemory).expect("memory item");
+    assert_eq!(
+        (&m.evidence[0].source, m.evidence[0].value.as_str()),
+        (
+            &super::super::Source::Cause,
+            "llama-server.exe 75 % of private memory, other 25 %; Local AI 100 %"
+        )
+    );
+    assert_eq!(m.evidence[1].source, super::super::Source::When);
+    assert!(
+        m.evidence[1]
+            .value
+            .starts_with("2 times on 2 days, 2 min in all; longest 60 s on 2026-10-02 12:00 UTC"),
+        "{}",
+        m.evidence[1].value
+    );
 }

@@ -32,6 +32,8 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
   GAME.disk Game data on a hard disk: advised (cost free, score 0.027, confidence High)
     The hard disk WDC WD60EZAZ-00SF3B0 limited the game in 5.6 % of 16 h of gaming over 4 days, with 3 min of stutter while it loaded data: the game waited for the disk. Perfy is confident: the readings behind this were clear.
     Evidence:
+      - cause: not attributed: no stored episode covers these seconds
+      - when: no episode stored
       - telemetry label.role.disk: hard disk limited 5.6 % of gaming time
       - telemetry label.tags: stutter while loading from the disk 3 min while gaming
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
@@ -140,6 +142,8 @@ Cross-workload:
   X.cooling CPU thermal limit: advised (cost free, score 0.155, confidence High)
     The CPU reached its temperature limit and lost clock speed in 27 % of the 2.2 h during which all its cores were busy: the cooler could not remove the heat fast enough. Confidence high: 3 days with at least 10 min at the limit.
     Evidence:
+      - cause: not attributed: no stored episode covers these seconds
+      - when: no episode stored
       - telemetry label.tags: at the temperature limit with lost clock speed 35 min of 2.2 h with all cores busy
       - telemetry data period: 22 h of use on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
@@ -152,6 +156,8 @@ Cross-workload:
   X.commit Commit pressure without physical pressure: early signal (cost free, score 0.098, confidence Low)
     Windows' commit limit (RAM plus the pagefile) was nearly reached in 20 % of 1.3 h of local AI use over 4 days while memory itself never ran short: programs can fail to get memory or close, although the RAM is not full. Confidence low: 0 days with at least 10 min near the limit, fewer than the 3 needed.
     Evidence:
+      - cause: ollama.exe 62 % of commit, firefox.exe 11 %, other 27 %; Local AI 100 %
+      - when: 2 times on 2 days, 10 min in all; longest 5 min on 2026-10-03 14:00 UTC, 5 min on 2026-10-04 14:00
       - telemetry label.role.commit: commit near its limit 20 % of local AI use time
       - telemetry label.role.mem: memory short 0 % of local AI use time
       - telemetry data period: 1.3 h of local AI use on 4 days, 2026-09-30 to 2026-10-03 (of 22 h of use on 6 days, 2026-09-29 to 2026-10-04)
@@ -170,6 +176,8 @@ Cross-workload:
   X.nvme NVMe thermal throttling: advised (cost free, score 0.006, confidence High)
     The NVMe drive WD_BLACK SN850X 2000GB slowed itself down to cool 3 times: reads and writes ran slower until it cooled. Confidence high: 3 episodes on 3 days.
     Evidence:
+      - cause: steam.exe 55 % of disk I/O, game.exe 30 %, other 15 %; Gaming 100 %
+      - when: 3 times on 3 days, 15 min in all; longest 5 min on 2026-10-02 14:00 UTC, 5 min on 2026-10-03 14:00, 5 min on 2026-10-04 14:00
       - telemetry episode.tags: thermal throttling in 3 disk episodes on 3 days
       - telemetry data period: 22 h of use on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
@@ -177,6 +185,8 @@ Cross-workload:
   X.hdd Hard disk write slowdown: advised (cost free, score 0.004, confidence High)
     Long writes to the hard disk WDC WD60EZAZ-00SF3B0 slowed down sharply 2 times: it is an SMR (shingled) disk, which slows down sharply once its write cache is full. Confidence high: 2 episodes on 2 days.
     Evidence:
+      - cause: robocopy.exe 45 % of disk I/O, other 5.0 %, unattributed 50 %; General use 50 %, no workload 50 %
+      - when: 2 times on 2 days, 10 min in all; longest 5 min on 2026-09-29 14:00 UTC, 5 min on 2026-10-01 14:00
       - telemetry episode.tags: write throughput collapse in 2 disk episodes on 2 days
       - telemetry data period: 22 h of use on 6 days, 2026-09-29 to 2026-10-04
     Missing:

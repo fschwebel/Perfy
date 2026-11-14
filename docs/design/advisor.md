@@ -850,6 +850,21 @@ D14, X.power, X.cooling, X.vrm, BUILD.cpu, D12 and D1's flash step use laptop te
   cause first. The UI protocol only adds messages between versions, never fields, so the item's layout is unchanged
   and a window of any supported protocol shows them; the window lifts them into the item's row, `perfy report` lists
   them as evidence.
+- **Cause and when lines** (DEC-206, 244, `perfy_analyze::advice::cause`): the cause line names the 3 images with the
+  largest seconds-weighted share of the quantity the episodes' top lists hold (private bytes as "commit" or "private
+  memory", CPU time, the busiest thread, disk I/O, GPU time, graphics memory; analytics.md §10), each with its share
+  of the seconds, then "other" (the images below 5 % or past the third, and the "other" bucket) and "unattributed"
+  (seconds without a top list), then the workload labels of the same seconds: `ollama.exe 62 % of commit, firefox.exe
+  11 %, other 27 %; Local AI 100 %`. Names are merged without regard to case, sanitised and cut at 64 bytes; shares
+  outside 0-1 are left out and a list above 1 in all is scaled to 1; ties are ordered by name. Without data:
+  `not attributed: <why>` (no stored episode, no program at 5 %, network use not measured per program), never a
+  guess. The when line: `80 times on 6 days, 12 min in all; longest 77 s on 2026-11-09 20:35 UTC, 22 s on 2026-11-12
+  11:43, 21 s on 2026-11-08 16:23` (one episode: `once: 77 s on ...`; none: `no episode stored`). The episodes per
+  rule (30-day window): X.commit COMMIT, X.memory MEM, X.cooling CPU_ALL with `thermal_limit`, X.power CPU_ALL at a
+  power limit, X.nvme and X.hdd the DISK episodes of their tag, GAME.disk the game's DISK episodes on a hard disk or
+  with `stutter_disk`, GAME.cpu1t the game's CPU_1T episodes, AI.vramtaken the VRAM episodes with `vram_taken` (the
+  model's runtime among the holders: the cause lists, the step does not name a program to close). D4 builds its own
+  from the process rows it reads (§3, D4).
 - **Session summary**: when a GAME, VR, BUILD or AI session ends: duration, limiter shares, peaks, top processes, fps
   p50 / p1 for games. Shown in Sessions & events; optional agent toast (opt-in).
 - **Annotations and marks**: `Annotate{from, to, kind, text ≤ 120 chars}` and `Mark{start|stop, label}` (≤ 10/min per

@@ -1449,6 +1449,10 @@ fn rules_never_cite_or_fire_on_evidence_they_were_not_given() {
                         .as_ref()
                         .is_some_and(|l| l.iter().any(|x| x.at == *at)),
                     Source::Fact(_) | Source::Derived(_) => true,
+                    // DEC-206: D4's cause and episodes come from its memory telemetry.
+                    Source::Cause | Source::When => {
+                        item.rule == RuleId::D4 && case.telemetry.memory.is_some()
+                    }
                 };
                 if !ok {
                     return Err(format!(

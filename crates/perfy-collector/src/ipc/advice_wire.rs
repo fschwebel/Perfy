@@ -575,6 +575,29 @@ mod tests {
         assert!(w.evidence.iter().all(|e| e.value.as_str() == "D:"));
     }
 
+    /// DEC-206: the cause and when lines reach the wire with the reserved sources, first and in that order, and keep
+    /// their place when the list is cut.
+    #[test]
+    fn cause_and_when_lines_keep_the_reserved_sources_first() {
+        let mut i = item(40);
+        perfy_analyze::advice::cause::put_first(
+            &mut i.evidence,
+            [
+                Evidence::cause("game.exe 71 % of commit"),
+                Evidence::when("once"),
+            ],
+        );
+        let w = day0_item(&i);
+        let sources: Vec<&str> = w
+            .evidence
+            .iter()
+            .take(2)
+            .map(|e| e.source.as_str())
+            .collect();
+        assert_eq!(sources, [wa::EVIDENCE_CAUSE, wa::EVIDENCE_WHEN]);
+        assert_eq!(w.evidence[0].value.as_str(), "game.exe 71 % of commit");
+    }
+
     fn change(at_s: i64, key: &str, old: &str, new: &str) -> Event {
         Event::InventoryChange {
             ts: Timestamp::from_secs(1_790_000_000 + at_s),
