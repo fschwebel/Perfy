@@ -357,8 +357,9 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   - GPU engine use per process: collected (M8.12, below), stored and read by the classifier (M8.13);
   - perfy-replay: the trace record for process rows is done (M2a.40, trace format version 2; version 3 adds the
     GPU engine use, M8.12); still needed: the wire format for live per-process views.
-- GPU engine use per process (M8.12, `providers::process_gpu`): the process provider runs its own PDH query on
-  `\GPU Engine(*)\Utilization Percentage` (a provider-free query: the object loads no Perflib DLL) and collects it
+- GPU engine use per process (M8.12, `providers::process_gpu`): the process provider reads
+  `\GPU Engine(*)\Utilization Percentage` (a provider-free query: the object loads no Perflib DLL) through the
+  collection it shares with the GPU provider (below), which it makes
   right before the class-5 snapshot; each instance's PID (§5.2 grammar) is joined to that PID's instance in the
   same snapshot, which gives the (PID, CreateTime) key. Per process and class, the value is the busiest engine of
   the class over the hardware render adapters (the D3DKMT filter of §5.1: LUIDs of the Meta virtual monitor, of
@@ -372,6 +373,21 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   a counter that went backwards, which is not a valid value). Cost (release, this machine, idle desktop, 25 PIDs
   with engine instances, 10 collections): median 0.60 ms, max 0.82 ms per second, 4 % of the 15 ms/s budget
   (DEC-81).
+- One `GPU Engine` collection per tick (item 259, `providers::gpu_engine`): the process provider and the GPU
+  provider (§5.2) both need the counter each second and each kept a query of its own, so the object was collected
+  and its array read twice per tick. Both now read through a reader of one share: the first reader of a tick
+  collects, the other takes the same instances. A reader never takes a collection twice and takes another
+  reader's only while it is younger than 500 ms, so a provider that is alone (the other absent, unavailable or
+  late) collects at each of its reads as before, and a value is always the share of an engine's time since the
+  collection before it. The share's first collection has no rate; each provider still drops the first collection
+  it sees after a resume. Failure isolation: a failed collection gives the readers of that tick no engine data
+  and the next is tried normally; a reader that finds the share held by another thread waits at most 50 ms, then
+  goes on without engine data for the tick and does not wait again while it stays held, so a call that hangs in
+  PDH hangs one provider; a panic inside a collection leaves the share usable. The GPU provider's memory
+  counters stay in its own query and are written also when the engine data is missing. Measured (release, the
+  development PC under other load, `slow_one_engine_collection_per_tick_cpu`, median of 40 ticks, both readers):
+  1.07 and 1.23 ms of CPU per tick with the shared collection against 1.25 and 1.56 ms with a collection each
+  (0.18 and 0.33 ms less per second in two runs).
 
 ## 5. GPU
 

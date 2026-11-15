@@ -3,9 +3,11 @@
 //! PDH `GPU Engine(*)\Utilization Percentage` names its instances
 //! `pid_<pid>_luid_0x<High>_0x<Low>_phys_<idx>_eng_<ordinal>_engtype_<name>` (the grammar of
 //! [`super::gpu::parse_engine_instance`]); the values are the share of that engine's time used by that process
-//! over the interval since the previous collection. The process provider runs its own query (provider-free: the
-//! `GPU Engine` object loads no Perflib provider DLL, `perfy_win::pdh::PROVIDER_FREE_OBJECTS`) and collects it
-//! right before its class-5 snapshot, so a PID of this collection is joined to the instance of that PID in the
+//! over the interval since the previous collection. The process provider reads the collection of its tick
+//! through [`super::gpu_engine`], which the GPU provider reads too (item 259: one collection per tick; the query
+//! is provider-free, the `GPU Engine` object loads no Perflib provider DLL, `perfy_win::pdh::PROVIDER_FREE_OBJECTS`)
+//! right before its class-5 snapshot. The process provider is called before the GPU provider on the fast lane, so
+//! it is the one that collects, and a PID of this collection is joined to the instance of that PID in the
 //! same snapshot, which gives it its CreateTime ((PID, CreateTime) is the process key). A PID reused between
 //! the two calls is not caught; PDH reports the reused instance name as a counter that went backwards, which
 //! is not a valid value.
@@ -30,12 +32,13 @@
 )]
 
 use super::gpu::{self, EngineClass, REINVENTORY_TICKS};
+use super::gpu_engine::{EngineReader, Read};
 use perfy_model::process::GpuUse;
 use perfy_win::pdh;
 use std::collections::HashMap;
 
 /// The counter read per engine instance.
-pub const ENGINE_PATH: &str = "\\GPU Engine(*)\\Utilization Percentage";
+pub const ENGINE_PATH: &str = super::gpu_engine::ENGINE_PATH;
 /// Longest engine instance name accepted, in UTF-8 bytes (the longest seen here is about 80).
 pub const MAX_ENGINE_NAME_BYTES: usize = 256;
 /// Most PIDs kept from one collection (about 470-900 engine instances and 60-120 PIDs are seen here).
@@ -166,10 +169,9 @@ impl Adapters {
     }
 }
 
-/// The process provider's `GPU Engine` query.
+/// The process provider's reader of the `GPU Engine` counter.
 pub struct ProcessGpu {
-    query: pdh::Query,
-    engine: pdh::CounterId,
+    engines: EngineReader,
     adapters: Adapters,
     /// False until the first collection after construction or resume: the counter is a rate (BC-02).
     primed: bool,
@@ -179,28 +181,36 @@ pub struct ProcessGpu {
 impl ProcessGpu {
     /// `None` when PDH cannot open the counter (the process rows then carry no GPU data).
     pub fn new() -> Option<ProcessGpu> {
-        let mut query = pdh::Query::open_without_provider_dlls().ok()?;
-        let engine = query.add_english(ENGINE_PATH).ok()?;
-        Some(ProcessGpu {
-            query,
-            engine,
+        Some(ProcessGpu::with_reader(EngineReader::shared().ok()?))
+    }
+
+    /// The reader over `engines` (the process's shared collection in [`ProcessGpu::new`]; a private one in a
+    /// measurement that compares both).
+    pub(crate) fn with_reader(engines: EngineReader) -> ProcessGpu {
+        ProcessGpu {
+            engines,
             adapters: Adapters::load(),
             primed: false,
             skipped: Skipped::default(),
-        })
+        }
     }
 
-    /// Collects the counter: the GPU use per PID over the interval since the previous collection, or `None`
-    /// for the first collection after construction or resume, and when PDH fails.
+    /// The GPU use per PID over the interval since the previous collection of the counter (the collection of
+    /// this tick, made here or by the GPU provider), or `None` for the first collection after construction or
+    /// resume, when PDH fails, and when another thread holds the collection.
     pub fn sample(&mut self) -> Option<ByPid> {
-        if self.query.collect().is_err() {
-            return None;
-        }
+        let items = match self.engines.read() {
+            Read::Failed | Read::Busy => return None,
+            Read::Baseline => {
+                self.primed = true;
+                return None;
+            }
+            Read::Engines(items) => items,
+        };
         if !self.primed {
             self.primed = true;
             return None;
         }
-        let items = self.query.read_array(self.engine).ok()?;
         let (by_pid, unknown, skipped) = aggregate(&items, &self.adapters);
         self.adapters.learn(&unknown);
         self.skipped.names = self.skipped.names.saturating_add(skipped.names);

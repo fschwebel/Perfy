@@ -34,6 +34,7 @@
     clippy::unwrap_used
 )]
 
+use super::gpu_engine::{EngineReader, Read};
 use crate::provider::{Cadence, FrameWriter, Provider, ProviderError, RuntimeEvent, TickCtx};
 use perfy_model::frame::SampleFlags;
 use perfy_model::identity::{EntityKey, MetricName, SeriesDesc, SeriesKey, SeriesKind, SourceName};
@@ -59,7 +60,6 @@ const TEMP_LSB: f64 = 0.1;
 /// Tolerance before a utilisation outside 0-1 is flagged CLAMPED (PDH reads up to 101.5 %).
 const CLAMP_TOLERANCE: f64 = 0.02;
 
-const ENGINE_PATH: &str = "\\GPU Engine(*)\\Utilization Percentage";
 const DEDICATED_PATH: &str = "\\GPU Adapter Memory(*)\\Dedicated Usage";
 const SHARED_PATH: &str = "\\GPU Adapter Memory(*)\\Shared Usage";
 /// A raw counter, valid after one collection: used only to list the engine instances.
@@ -823,8 +823,10 @@ fn process_memory_counters(query: &mut pdh::Query) -> Option<(pdh::CounterId, pd
 pub struct GpuPdh {
     gpus: Vec<Slot>,
     ignored: Vec<u64>,
+    /// The memory counters. The `GPU Engine` counter is read through `engines`.
     query: pdh::Query,
-    engine: pdh::CounterId,
+    /// The collection of `GPU Engine` of this tick, which the process provider reads too (item 259).
+    engines: EngineReader,
     dedicated: pdh::CounterId,
     shared: pdh::CounterId,
     /// `GPU Process Memory` local and non-local usage (`None`: PDH refused the counters; the per-process series
@@ -839,12 +841,17 @@ pub struct GpuPdh {
 
 impl GpuPdh {
     pub fn new() -> Result<GpuPdh, ProviderError> {
-        GpuPdh::build(true)
+        GpuPdh::build(true, EngineReader::shared)
     }
 
     /// The provider with or without the `GPU Process Memory` counters (without: the per-process series are source
-    /// errors; the overhead measurement compares both, R24-F01).
-    fn build(process_memory: bool) -> Result<GpuPdh, ProviderError> {
+    /// errors; the overhead measurement compares both, R24-F01), reading the `GPU Engine` counter through the
+    /// reader that `engines` opens (the process's shared one, or a private one for such a comparison). The
+    /// reader is opened after the inventory, so a PC without a GPU opens no query.
+    fn build(
+        process_memory: bool,
+        engines: fn() -> Result<EngineReader, perfy_win::Error>,
+    ) -> Result<GpuPdh, ProviderError> {
         let inv = inventory().map_err(|e| inventory_error(&e))?;
         if inv.gpus.is_empty() {
             return Err(unavailable(
@@ -856,7 +863,7 @@ impl GpuPdh {
             unavailable(ReasonCode::NotSupported, format!("PDH GPU counters: {e}"))
         };
         let mut query = pdh::Query::open().map_err(pdh_error)?;
-        let engine = query.add_english(ENGINE_PATH).map_err(pdh_error)?;
+        let engines = engines().map_err(pdh_error)?;
         let dedicated = query.add_english(DEDICATED_PATH).map_err(pdh_error)?;
         let shared = query.add_english(SHARED_PATH).map_err(pdh_error)?;
         let process_memory = if process_memory {
@@ -868,7 +875,7 @@ impl GpuPdh {
             gpus: Vec::new(),
             ignored: Vec::new(),
             query,
-            engine,
+            engines,
             dedicated,
             shared,
             process_memory,
@@ -1063,18 +1070,28 @@ impl Provider for GpuPdh {
         self.write_memory(out, DEDICATED, self.dedicated);
         self.write_memory(out, SHARED, self.shared);
         self.write_processes(out);
-        if !self.primed {
-            self.primed = true;
-            for i in 0..self.gpus.len() {
-                self.invalid_util(out, i, SampleFlags::RESET);
-            }
-            return Ok(());
-        }
-        let items = match self.query.read_array(self.engine) {
-            Ok(items) => items,
-            Err(_) => {
+        // The engine instances of this tick: the collection the process provider made a moment ago, or a new
+        // one. A rate has no value in the first collection after construction or resume (of this provider: it
+        // drops one collection then, as it did with a query of its own).
+        let items = match self.engines.read() {
+            Read::Engines(items) if self.primed => items,
+            Read::Engines(_) | Read::Baseline => {
+                self.primed = true;
                 for i in 0..self.gpus.len() {
-                    self.invalid_util(out, i, SampleFlags::SOURCE_ERROR);
+                    self.invalid_util(out, i, SampleFlags::RESET);
+                }
+                return Ok(());
+            }
+            // PDH refused the collection, or another thread holds it: no utilisation this tick; the memory
+            // series above are written.
+            Read::Failed | Read::Busy => {
+                let flags = if self.primed {
+                    SampleFlags::SOURCE_ERROR
+                } else {
+                    SampleFlags::RESET
+                };
+                for i in 0..self.gpus.len() {
+                    self.invalid_util(out, i, flags);
                 }
                 return Ok(());
             }
@@ -1896,8 +1913,9 @@ mod tests {
         let me = selfproc::current();
         let qpc_hz = perfy_win::clock::qpc_frequency();
         let (tsc0, qpc0) = (selfproc::tsc(), perfy_win::clock::qpc_now());
-        let mut with = GpuPdh::build(true).unwrap();
-        let mut without = GpuPdh::build(false).unwrap();
+        // Each with an engine query of its own, so that both pay for the engine collection.
+        let mut with = GpuPdh::build(true, EngineReader::private).unwrap();
+        let mut without = GpuPdh::build(false, EngineReader::private).unwrap();
         assert!(with.process_memory.is_some() && without.process_memory.is_none());
         let start = Instant::now();
         let mut out = FrameWriter::new();
@@ -1936,6 +1954,72 @@ mod tests {
             wa - oa
         );
         assert!(wm.is_finite() && om.is_finite());
+    }
+
+    /// Item 259 (P-F08): the CPU time of the two `GPU Engine` readers of one tick, the process provider's and
+    /// then the GPU provider's whole `sample()`, with the shared collection and with a collection each (process
+    /// cycle time around both calls over the TSC frequency calibrated against QPC), 40 rounds of each,
+    /// interleaved 0.5 s apart after a first one. Prints the medians and their difference; slow tier (about
+    /// 45 s). Run with `--cargo-profile release` for docs/dev/overhead.md.
+    #[test]
+    fn slow_one_engine_collection_per_tick_cpu() {
+        use super::super::process_gpu::ProcessGpu;
+        use perfy_win::selfproc;
+        let Ok(gpu_shared) = GpuPdh::new() else {
+            return; // No hardware GPU: nothing to measure.
+        };
+        let me = selfproc::current();
+        let qpc_hz = perfy_win::clock::qpc_frequency();
+        let (tsc0, qpc0) = (selfproc::tsc(), perfy_win::clock::qpc_now());
+        let mut shared = (ProcessGpu::new().unwrap(), gpu_shared);
+        let mut private = (
+            ProcessGpu::with_reader(EngineReader::private().unwrap()),
+            GpuPdh::build(true, EngineReader::private).unwrap(),
+        );
+        let start = Instant::now();
+        let mut out = FrameWriter::new();
+        // CPU cycles of the process and elapsed time of both calls.
+        let cost = |pair: &mut (ProcessGpu, GpuPdh), out: &mut FrameWriter| {
+            out.clear();
+            let (c0, t0) = (selfproc::cycle_time(me).unwrap(), Instant::now());
+            let _ = pair.0.sample();
+            pair.1.sample(&ctx(start), out).unwrap();
+            (selfproc::cycle_time(me).unwrap() - c0, t0.elapsed())
+        };
+        cost(&mut shared, &mut out);
+        cost(&mut private, &mut out);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(500));
+            a.push(cost(&mut shared, &mut out));
+            b.push(cost(&mut private, &mut out));
+        }
+        let (tsc1, qpc1) = (selfproc::tsc(), perfy_win::clock::qpc_now());
+        let tsc_hz = (tsc1 - tsc0) as f64 * qpc_hz as f64 / (qpc1 - qpc0) as f64;
+        // The medians of the CPU time and of the elapsed time, in ms.
+        let medians = |v: &[(u64, Duration)]| {
+            let mut cycles: Vec<u64> = v.iter().map(|c| c.0).collect();
+            let mut elapsed: Vec<Duration> = v.iter().map(|c| c.1).collect();
+            cycles.sort_unstable();
+            elapsed.sort_unstable();
+            (
+                cycles[cycles.len() / 2] as f64 / tsc_hz * 1e3,
+                elapsed[elapsed.len() / 2].as_secs_f64() * 1e3,
+            )
+        };
+        let ((one, one_wall), (two, two_wall)) = (medians(&a), medians(&b));
+        println!(
+            "engine readers of one tick, one shared collection: median {one:.3} ms of CPU, {one_wall:.3} ms elapsed"
+        );
+        println!(
+            "engine readers of one tick, a collection each:     median {two:.3} ms of CPU, {two_wall:.3} ms elapsed"
+        );
+        println!(
+            "difference: {:.3} ms of CPU, {:.3} ms elapsed per tick",
+            two - one,
+            two_wall - one_wall
+        );
+        assert!(one.is_finite() && two.is_finite());
     }
 
     /// This machine: an AMD GPU with dedicated VRAM in use below its 16 GiB segment, a plausible temperature,
