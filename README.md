@@ -27,9 +27,11 @@ further down.
 
 ![Now page](docs/screenshots/now-dark.png)
 
-Advice lists the setup checks (BIOS and microcode age, memory running below its EXPO rating, Resizable BAR, X3D
-configuration, PATH security and others) and the advice for each workload. Each item states its cost, confidence and
-evidence, and says what to do. **Free fixes come first; a purchase is suggested only after enough evidence.**
+Advice is one list ranked by what to do first: the setup checks (BIOS and microcode age, memory running below its
+EXPO rating, Resizable BAR, X3D configuration, PATH folder permissions and others) and the advice for each workload.
+Each item states its cost, confidence and evidence, names the likely cause (the programs that used the resource most,
+the activity at the time, the largest episodes with their dates), and says what to do. **Free fixes come first;
+an item is advised only when the problem comes back, and a purchase only after enough evidence.**
 
 ![Advice page](docs/screenshots/advice-dark.png)
 
@@ -77,7 +79,8 @@ health and every source with its status.
   recorded during normal use. It puts the days before and after the change side by side with 95 % confidence
   intervals, and says when the two periods cannot be compared fairly.
 - Advice starts with free fixes: BIOS options, memory speed, Resizable BAR and Windows settings. It suggests a
-  purchase only after enough sessions of evidence, and gives the largest speed-up to expect from it.
+  purchase only after enough sessions of evidence, with the speed-up as a bound Perfy can measure, or says that it
+  cannot estimate the gain. What the hardware does by design is shown as information, not as advice.
 - In games, frame timing shows whether the GPU, the CPU or a vsync cap limits the frame rate. For local language
   models, Perfy reports when a model spills from VRAM into system RAM.
 - You choose how much history to keep, so you can go back to the evening a game started to stutter. Settings shows
@@ -175,8 +178,8 @@ pasted into a PowerShell window started with Run as administrator).
   **Start Perfy agent** button, which Sensors & coverage also has. The agent provides the GPU sensors, the cooler,
   Game Mode and the foreground application.
 - The first sample arrives within 2 s.
-- Full advice for a workload needs enough data about it. For games, that is at least 3 sessions and 3 hours. Advice
-  shows the progress of each workload.
+- Full advice for a workload needs enough data about it. For games, that is at least 3 sessions and 3 hours on 2
+  days or more. Advice shows the progress of each workload, and a first finding before that as an early signal.
 - Sensors & coverage lists every source, and for an unavailable one the reason, such as a missing component or no
   running agent.
 
