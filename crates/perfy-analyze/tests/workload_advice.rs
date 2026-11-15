@@ -154,8 +154,8 @@ fn episode(resource: ResourceRef, n: i64, tags: &[Tag]) -> EpisodeSummary {
     }
     EpisodeSummary {
         resource,
-        start: ts(n, 7200),
-        end: ts(n, 7500),
+        start: ts(n, -7200),
+        end: ts(n, -6900),
         sustained: true,
         tags: t,
         workload: None,
@@ -1960,7 +1960,7 @@ fn x_commit_names_the_programs_and_the_workload_of_its_episodes() {
         &a,
         "X.commit",
         "ollama.exe 62 % of commit, firefox.exe 11 %, other 27 %; Local AI 100 %",
-        "2 times on 2 days, 10 min in all; longest 5 min on 2026-10-03 14:00 UTC",
+        "2 times on 2 days, 10 min in all; longest 5 min on 2026-10-03 10:00 UTC",
     );
 }
 
@@ -2004,7 +2004,7 @@ fn game_disk_names_the_game_reading_the_hard_disk() {
         &a,
         "GAME.disk",
         "game.exe 80 % of disk I/O, other 20 %; Gaming 100 %",
-        "once: 5 min on 2026-10-03 14:00 UTC",
+        "once: 5 min on 2026-10-03 10:00 UTC",
     );
 }
 
@@ -2024,7 +2024,7 @@ fn x_cooling_names_the_programs_of_the_episodes_at_the_temperature_limit() {
         &a,
         "X.cooling",
         "cl.exe 70 % of CPU time, link.exe 10 %, other 20 %; Compiling 100 %",
-        "once: 5 min on 2026-10-02 14:00 UTC",
+        "once: 5 min on 2026-10-02 10:00 UTC",
     );
 }
 
@@ -2052,7 +2052,7 @@ fn x_power_names_the_programs_of_the_episodes_at_a_power_limit() {
         &a,
         "X.power",
         "cl.exe 90 % of CPU time, other 10 %; Compiling 100 %",
-        "once: 5 min on 2026-10-04 14:00 UTC",
+        "once: 5 min on 2026-10-04 10:00 UTC",
     );
 }
 
@@ -2080,7 +2080,7 @@ fn game_cpu1t_names_the_game_whose_main_thread_limited_it() {
         &a,
         "GAME.cpu1t",
         "game.exe 100 % of the busiest thread; Gaming 100 %",
-        "once: 5 min on 2026-10-04 14:00 UTC",
+        "once: 5 min on 2026-10-04 10:00 UTC",
     );
 }
 
@@ -2102,7 +2102,7 @@ fn ai_vramtaken_names_the_holders_of_the_graphics_memory() {
         &a,
         "AI.vramtaken",
         "ollama.exe 70 % of graphics memory, game.exe 20 %, other 10 %; Local AI 100 %",
-        "once: 5 min on 2026-10-03 14:00 UTC",
+        "once: 5 min on 2026-10-03 10:00 UTC",
     );
 }
 

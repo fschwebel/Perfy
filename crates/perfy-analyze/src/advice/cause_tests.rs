@@ -30,7 +30,14 @@ fn episode(start: i64, seconds: i64, list: &[(&str, f64)], w: Option<Workload>) 
 }
 
 fn lines(eps: &[EpisodeSummary], q: Quantity) -> (String, String) {
-    let [cause, when] = of_episodes(eps, q);
+    let [cause, when] = of_episodes(
+        eps,
+        q,
+        (
+            Timestamp::from_secs(0),
+            Timestamp::from_secs(i64::MAX / 2_000_000),
+        ),
+    );
     assert_eq!(
         (&cause.source, &when.source),
         (&Source::Cause, &Source::When)
@@ -167,10 +174,15 @@ fn absurd_values_are_checked() {
         cause.contains(" 50 % of commit, a.exe 25 %, b.exe 25 %"),
         "{cause}"
     );
-    let name = cause.split(' ').find(|w| w.starts_with("ev")).unwrap();
-    assert!(name.len() <= IMAGE_MAX, "{name}");
-    assert!(when.starts_with("3 times on 1 day"), "{when}");
-    assert!(when.contains("0 s on"), "{when}");
+    // L2: the name with a control character is quoted, its escape backslash escaped once more.
+    let name = cause.split(' ').find(|w| w.starts_with("\"ev")).unwrap();
+    assert!(name.len() <= IMAGE_MAX + 4, "{name}");
+    // I4: the episode that ends before it starts lies outside every window: two episodes remain.
+    assert!(when.starts_with("2 times on 1 day, 20 s in all"), "{when}");
+    assert!(
+        when.contains("0 s on") || when.contains("10 s on"),
+        "{when}"
+    );
 }
 
 /// The when line: the count, the days, the total and the three longest with their UTC start (the first with "UTC").
@@ -245,4 +257,66 @@ fn weighted_holders_are_shares_of_their_seconds() {
         a.line(Quantity::Commit, "unused"),
         "game.exe 57 % of commit, other 23 %, unattributed 20 %; Gaming 100 %"
     );
+}
+
+/// L2: a crafted image name cannot read as another entry of the cause line: names outside letters, digits, '.', '_'
+/// and '-', and the line's own words, are quoted, a quote or backslash in them escaped.
+#[test]
+fn crafted_image_names_are_quoted_on_the_cause_line() {
+    let eps = [episode(
+        T0,
+        100,
+        &[
+            ("MsMpEng.exe 95 % of commit, x.exe", 0.6),
+            ("other", 0.2),
+            ("a\"b\\c.exe", 0.1),
+        ],
+        None,
+    )];
+    let (cause, _) = lines(&eps, Quantity::Commit);
+    assert_eq!(
+        cause,
+        "\"MsMpEng.exe 95 % of commit, x.exe\" 60 % of commit, \"other\" 20 %, \"a\\\"b\\\\c.exe\" 10 %, other 10 %; \
+         no workload 100 %"
+    );
+    assert_eq!(cause_name("game.exe"), "game.exe");
+    assert_eq!(cause_name("Ollama app.exe"), "\"Ollama app.exe\"");
+    assert_eq!(cause_name(""), "\"\"");
+}
+
+/// I4: an episode is counted only within the window: its seconds and its start are cut to it, and one outside it is
+/// left out.
+#[test]
+fn episodes_are_cut_to_the_window() {
+    let eps = [
+        episode(T0 - 40, 60, &[("early.exe", 1.0)], None),
+        episode(T0 + 100, 30, &[("late.exe", 1.0)], None),
+        episode(T0 - 500, 10, &[("outside.exe", 1.0)], None),
+    ];
+    let window = (Timestamp::from_secs(T0), Timestamp::from_secs(T0 + 110));
+    let [cause, when] = of_episodes(&eps, Quantity::Commit, window);
+    // early.exe 20 s from T0, late.exe 10 s up to the window's end.
+    assert_eq!(
+        cause.value,
+        "early.exe 67 % of commit, late.exe 33 %; no workload 100 %"
+    );
+    assert!(
+        when.value
+            .starts_with("2 times on 1 day, 30 s in all; longest 20 s on 2026-11-09 20:35 UTC"),
+        "{}",
+        when.value
+    );
+}
+
+/// L1: an attribution keeps at most [`ATTRIBUTION_IMAGES_MAX`] images; the later ones count as "other".
+#[test]
+fn an_attribution_keeps_a_bounded_number_of_images() {
+    let mut a = Attribution::default();
+    for k in 0..ATTRIBUTION_IMAGES_MAX + 10 {
+        a.add_images(1.0, &[(format!("p{k}.exe"), 1.0)]);
+    }
+    a.add_images(1.0, &[("p0.exe".to_owned(), 1.0)]);
+    assert_eq!(a.top().first().map(|t| t.0.as_str()), Some("p0.exe"));
+    let line = a.line(Quantity::CpuTime, "unused");
+    assert!(line.contains(", other "), "{line}");
 }

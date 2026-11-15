@@ -409,3 +409,134 @@ fn slow_the_advice_of_14_days_of_games_and_ai_ends_within_the_worker_deadline() 
         notes.cool
     );
 }
+
+/// Seconds of the constant-pressure store: D4's whole window.
+const PRESSURE_DAYS: i64 = 7;
+
+/// A store of [`PRESSURE_DAYS`] days with commit at 95 % of its limit every second and [`PROCS`] + 2 process rows
+/// each second (1 Hz memory series in the analysed group): every second is one of D4's high seconds.
+fn build_pressure(data: &Path, now: i64) -> StoreView {
+    std::fs::create_dir_all(data).expect("data directory");
+    let db = data.join(crate::datadir::DB_FILE);
+    let conn = open(&db, Access::ReadWrite).expect("open");
+    let policy = StagePolicy {
+        interval_us: 600_000_000,
+        max_pending_samples: 1 << 18,
+        ..StagePolicy::default()
+    };
+    let mut w = Writer::new(conn, policy);
+    let first = now - PRESSURE_DAYS * DAY;
+    let since = Timestamp::from_secs(first);
+    let g = crate::analytics::ANALYSED_GROUP;
+    w.register_group(g, "fast", 1_000_000).expect("group");
+    let mem: Vec<_> = [
+        "mem.commit",
+        "mem.commit.limit",
+        "mem.total",
+        "mem.available",
+    ]
+    .iter()
+    .map(|m| {
+        let d = metrics::desc(m, EntityKey::memory(), "pdh-mem").expect("series");
+        w.register_series(&d, g, since).expect("register")
+    })
+    .collect();
+    let images: Vec<Arc<str>> = (0..PROCS)
+        .map(|k| Arc::from(format!("Svc{k}.EXE").as_str()))
+        .chain([Arc::from("Game.exe"), Arc::from("browser.exe")])
+        .collect();
+    let limit = 64.0 * GIB as f64;
+    for t in first..now {
+        let rows: Vec<ProcessRow> = images
+            .iter()
+            .zip(100u64..)
+            .map(|(image, pid)| ProcessRow {
+                pid,
+                create_time: pid as i64,
+                parent_pid: 4,
+                image: image.clone(),
+                cpu_time: Some(156_250),
+                working_set: pid << 24,
+                private_bytes: pid << 24,
+                io_read_bytes: Some(0),
+                io_write_bytes: None,
+                threads: 4,
+                max_thread_busy: None,
+                busiest_thread_id: None,
+                saturated_threads: 0,
+                gpu: None,
+                session: None,
+                in_run: false,
+                run_render: false,
+            })
+            .collect();
+        w.accept_with_processes(
+            &GroupFrame {
+                group: g,
+                tick: Timestamp::from_secs(t),
+                samples: mem
+                    .iter()
+                    .zip([0.95 * limit, limit, 32.0 * GIB as f64, 8.0 * GIB as f64])
+                    .map(|(id, v)| {
+                        (
+                            *id,
+                            Sample {
+                                value: Some(v),
+                                flags: SampleFlags::NONE,
+                            },
+                        )
+                    })
+                    .collect(),
+            },
+            Some(&ProcessSection {
+                group: g,
+                tick: Timestamp::from_secs(t),
+                activity: Activity::Unknown,
+                data: ProcessTick {
+                    rows,
+                    other: OtherBucket::default(),
+                    foreground: None,
+                },
+            }),
+        )
+        .expect("accept");
+    }
+    w.stage().expect("stage");
+    drop(w);
+    StoreView::open(&db).expect("view")
+}
+
+/// 245, BC-1110: under 7 days of constant commit pressure every second is one of D4's high seconds, so the reads of
+/// process rows keep holders for every second of the blocks they read (within the evaluation's bound of block
+/// reads): D4's memory read ends within its time bound and its holders stay within the blocks read. Measured in a
+/// debug build on the development PC (`--profile slow`, printed by the test), 2026-11-15: the read took 6.7 s while
+/// the holder scan lowered an image name per row of each second, 5.0 s with one key per instance and a reused list
+/// per second, and 3.9 s without any holder work (the 16 block reads and the 604 800 high seconds).
+#[test]
+fn slow_d4_under_seven_days_of_constant_commit_pressure_reads_its_holders_in_bounded_time() {
+    let temp = perfy_testkit::TestDir::new("advice-measure-pressure");
+    let built = std::time::Instant::now();
+    let view = build_pressure(&temp.join("data"), END);
+    let built = built.elapsed();
+    let hours = crate::advice_cmd::StressHours::default();
+    let read = std::time::Instant::now();
+    let m =
+        crate::advice_cmd::memory_read(&view, Timestamp::from_secs(END), &hours).expect("memory");
+    let read = read.elapsed();
+    let s = m.expect("a summary");
+    eprintln!(
+        "store written in {built:?}; D4 memory read {read:?}; {} high seconds, holders of {} ({} images)",
+        s.commit_high_seconds,
+        s.detail.holder_seconds,
+        s.detail.holders.len()
+    );
+    assert!(read < std::time::Duration::from_secs(20), "{read:?}");
+    // Four hours per block read.
+    let bound = u64::try_from(hours.blocks()).unwrap_or(0) * 4 * 3_600;
+    assert!(
+        s.detail.holder_seconds > 0 && s.detail.holder_seconds <= bound,
+        "{} of at most {bound}",
+        s.detail.holder_seconds
+    );
+    assert!(s.detail.holders.len() <= 3 * 26, "{:?}", s.detail.holders);
+}

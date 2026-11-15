@@ -7137,6 +7137,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (slow tier).
 - **Instances**:
   - 2026-10-14: `advice_cmd::stress_hours` (ADVICE-PARTS).
+  - 2026-11-15: `advice_cmd::stress_hours`, D4's holder scan (245) lowered each row's image in a new map per wanted
+    second, and a set without members still counted as wanted (fixed: one key per instance, a reused list per second,
+    `SecondSet::is_empty`; measured by `slow_d4_under_seven_days_of_constant_commit_pressure_reads_its_holders_in_bounded_time`).
 
 ### BC-1111 Short reads in a loop that decode the same block again
 

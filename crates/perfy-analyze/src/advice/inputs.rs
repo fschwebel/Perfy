@@ -99,6 +99,8 @@ pub struct CommitDetail {
     /// The workload labels (`label.workload`) of the high seconds, `None` for a second without one; empty when the
     /// label series was not read or holds none of them.
     pub labels: Vec<(Option<Workload>, u64)>,
+    /// The label series did not read (I3): the cause line has no labels, and D4 names the missing input.
+    pub labels_unread: bool,
     /// The stored COMMIT episodes of the window with their top lists: the cause when no process row was read.
     pub fallback: Vec<EpisodeSummary>,
     /// Times the commit limit rose while commit was high (Windows enlarging the page file), and the highest limit of

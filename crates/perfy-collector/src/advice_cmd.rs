@@ -264,6 +264,9 @@ pub(crate) type HourRows = HashMap<i64, CommitHolder>;
 
 /// Images kept per second for D4's cause (DEC-206).
 const HOLDERS_PER_SECOND: usize = 3;
+/// Distinct holder images kept per hour, and in D4's summary, at most [P]: the smaller ones fold into "other"
+/// (a share no image holds).
+pub(crate) const HOLDER_IMAGES_MAX: usize = 64;
 
 /// A set of seconds (since 1970) within a bounded window, one bit each: D4's high-commit seconds, whose holders the
 /// reads of process rows keep (DEC-206). A week is 75 KiB.
@@ -271,6 +274,8 @@ const HOLDERS_PER_SECOND: usize = 3;
 pub(crate) struct SecondSet {
     from: i64,
     bits: Vec<u64>,
+    /// Members.
+    len: u64,
 }
 
 impl SecondSet {
@@ -286,6 +291,7 @@ impl SecondSet {
         SecondSet {
             from,
             bits: vec![0; words],
+            len: 0,
         }
     }
 
@@ -298,8 +304,10 @@ impl SecondSet {
     pub(crate) fn insert(&mut self, s: i64) {
         if let Some((w, b)) = self.slot(s)
             && let Some(x) = self.bits.get_mut(w)
+            && *x & (1u64 << b) == 0
         {
             *x |= 1u64 << b;
+            self.len = self.len.saturating_add(1);
         }
     }
 
@@ -308,15 +316,21 @@ impl SecondSet {
             .and_then(|(w, b)| self.bits.get(w).map(|x| x & (1u64 << b) != 0))
             .unwrap_or(false)
     }
+
+    /// Whether no second is a member (the reads then keep no holder).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 /// D4's commit holders of one hour (DEC-206): over the wanted seconds of the hour with process rows and no stress
 /// tool, the images with the most private bytes (the top [`HOLDERS_PER_SECOND`] of each second, processes of one
-/// image summed), each with the sum of its share of the second's private bytes (the rows and the "other" bucket).
+/// image summed), each with the sum of its share of the second's private bytes (the rows and the "other" bucket);
+/// at most [`HOLDER_IMAGES_MAX`] images, the largest.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct HourHolders {
     pub seconds: u64,
-    /// By lower-case image: the name (sanitised, at most 64 bytes) and its summed share.
+    /// By the lower-case form of the sanitised name (at most 64 bytes): that name and its summed share.
     pub images: BTreeMap<String, (String, f64)>,
 }
 
@@ -329,6 +343,19 @@ impl HourHolders {
                 .or_insert_with(|| (name.clone(), 0.0))
                 .1 += w;
         }
+        self.cap();
+    }
+
+    /// L1: keeps the [`HOLDER_IMAGES_MAX`] largest images (ties by name); the others' shares become "other".
+    fn cap(&mut self) {
+        if self.images.len() <= HOLDER_IMAGES_MAX {
+            return;
+        }
+        let mut v: Vec<(String, (String, f64))> =
+            std::mem::take(&mut self.images).into_iter().collect();
+        v.sort_by(|a, b| b.1.1.total_cmp(&a.1.1).then_with(|| a.0.cmp(&b.0)));
+        v.truncate(HOLDER_IMAGES_MAX);
+        self.images = v.into_iter().collect();
     }
 }
 
@@ -365,7 +392,9 @@ fn stress_hour(view: &StoreView, hour: i64) -> Result<HourRows, String> {
 /// ADVICE-PARTS (BC-1110): the stress-tool test runs once per stored instance, not once per row: testing each row's
 /// image (a lowered copy per test) and copying every row into a [`ProcSecond`] took most of the cross scan (about
 /// 4.6 s of 5.8 s on the 14-day measure store, docs/dev/overhead.md §8). The result is that of [`holder`] over
-/// [`crate::recompute::proc_seconds`] (test `stress_hours_match_the_holder_of_each_second`).
+/// [`crate::recompute::proc_seconds`] (test `stress_hours_match_the_holder_of_each_second`). The holders follow the
+/// same rule: each instance's image is sanitised and lowered once, into an index, and each wanted second sums its
+/// rows per index in one reused list, so a second allocates nothing.
 fn stress_hours(
     view: &StoreView,
     first: i64,
@@ -388,11 +417,34 @@ fn stress_hours(
         .map(|(id, i)| (*id, i.image.as_str()))
         .collect();
     let mut out: Vec<HourRows> = (0..n).map(|_| HourRows::new()).collect();
-    let mut holders: Vec<HourHolders> = (0..n).map(|_| HourHolders::default()).collect();
-    let want = want.filter(|w| !w.bits.is_empty());
+    let n_hours = usize::try_from(n).unwrap_or(0);
+    // Per hour, the summed share of each image index.
+    let mut sums: Vec<HashMap<usize, f64>> = (0..n_hours).map(|_| HashMap::new()).collect();
+    let mut seconds: Vec<u64> = vec![0; n_hours];
+    let want = want.filter(|w| !w.is_empty());
     if tools.is_empty() && want.is_none() {
-        return Ok((out, holders));
+        return Ok((out, (0..n).map(|_| HourHolders::default()).collect()));
     }
+    // DEC-206, BC-1110: each image once (sanitised, at most 64 bytes, then lowered as the key), each instance with a
+    // valid, non-zero PID mapped to its image's index.
+    let mut names: Vec<(String, String)> = Vec::new();
+    let mut image_of: HashMap<i64, usize> = HashMap::new();
+    if want.is_some() {
+        let mut index: HashMap<String, usize> = HashMap::new();
+        for (id, i) in known
+            .iter()
+            .filter(|(_, i)| u64::try_from(i.pid).is_ok_and(|p| p != 0))
+        {
+            let shown = perfy_model::sanitize::text(&i.image, 64);
+            let key = shown.to_lowercase();
+            let k = *index.entry(key.clone()).or_insert_with(|| {
+                names.push((key, shown));
+                names.len().saturating_sub(1)
+            });
+            image_of.insert(*id, k);
+        }
+    }
+    let mut second_rows: Vec<(usize, u64)> = Vec::new();
     for (g, t) in &procs.ticks {
         if *g != crate::analytics::ANALYSED_GROUP {
             continue;
@@ -419,41 +471,66 @@ fn stress_hours(
             );
         }
         // DEC-206: a wanted second without a stress tool gives its top holders (D4 leaves the stress seconds out).
-        if best.is_none()
-            && want.is_some_and(|w| w.contains(second))
-            && let Some(h) = k.and_then(|k| holders.get_mut(k))
-        {
-            let mut by_image: BTreeMap<String, (&str, u64)> = BTreeMap::new();
-            let mut total = u64::try_from(t.other.private_bytes).unwrap_or(0);
-            for r in &t.rows {
-                let bytes = u64::try_from(r.private_bytes).unwrap_or(0);
-                total = total.saturating_add(bytes);
-                if let Some(i) = known
-                    .get(&r.instance)
-                    .filter(|i| u64::try_from(i.pid).is_ok_and(|p| p != 0))
-                {
-                    let e = by_image
-                        .entry(i.image.to_lowercase())
-                        .or_insert((i.image.as_str(), 0));
-                    e.1 = e.1.saturating_add(bytes);
-                }
-            }
-            if total == 0 {
-                continue;
-            }
-            let mut top: Vec<(&String, &str, u64)> =
-                by_image.iter().map(|(k, (n, b))| (k, *n, *b)).collect();
-            top.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)));
-            h.seconds = h.seconds.saturating_add(1);
-            for (key, name, bytes) in top.into_iter().take(HOLDERS_PER_SECOND) {
-                let e = h
-                    .images
-                    .entry(key.clone())
-                    .or_insert_with(|| (perfy_model::sanitize::text(name, 64), 0.0));
-                e.1 += bytes as f64 / total as f64;
+        if best.is_some() || !want.is_some_and(|w| w.contains(second)) {
+            continue;
+        }
+        let (Some(sum), Some(count)) = (
+            k.and_then(|k| sums.get_mut(k)),
+            k.and_then(|k| seconds.get_mut(k)),
+        ) else {
+            continue;
+        };
+        second_rows.clear();
+        let mut total = u64::try_from(t.other.private_bytes).unwrap_or(0);
+        for r in &t.rows {
+            let bytes = u64::try_from(r.private_bytes).unwrap_or(0);
+            total = total.saturating_add(bytes);
+            if let Some(i) = image_of.get(&r.instance) {
+                second_rows.push((*i, bytes));
             }
         }
+        if total == 0 {
+            continue;
+        }
+        // The processes of one image summed: sorted by index, then merged in place.
+        second_rows.sort_unstable_by_key(|(i, _)| *i);
+        let mut merged = 0usize;
+        for j in 0..second_rows.len() {
+            let Some(&(i, b)) = second_rows.get(j) else {
+                break;
+            };
+            match merged.checked_sub(1).and_then(|m| second_rows.get_mut(m)) {
+                Some(last) if last.0 == i => last.1 = last.1.saturating_add(b),
+                _ => {
+                    if let Some(slot) = second_rows.get_mut(merged) {
+                        *slot = (i, b);
+                    }
+                    merged = merged.saturating_add(1);
+                }
+            }
+        }
+        second_rows.truncate(merged);
+        second_rows.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        *count = count.saturating_add(1);
+        for &(i, bytes) in second_rows.iter().take(HOLDERS_PER_SECOND) {
+            *sum.entry(i).or_insert(0.0) += bytes as f64 / total as f64;
+        }
     }
+    let holders = sums
+        .into_iter()
+        .zip(seconds)
+        .map(|(sum, seconds)| {
+            let mut h = HourHolders {
+                seconds,
+                images: sum
+                    .into_iter()
+                    .filter_map(|(i, w)| names.get(i).map(|(k, n)| (k.clone(), (n.clone(), w))))
+                    .collect(),
+            };
+            h.cap();
+            h
+        })
+        .collect();
     Ok((out, holders))
 }
 
@@ -688,6 +765,8 @@ struct MemoryRead {
     /// High-commit seconds and peak candidates in hours whose process rows did not read (L3), and the first error.
     unreadable: u64,
     read_error: Option<String>,
+    /// I3: the read error of `label.workload` (an optional input of D4's cause).
+    labels_error: Option<String>,
 }
 
 /// The process with the most private bytes of one stored second, among the stress tools only when `stress`.
@@ -990,6 +1069,17 @@ fn memory(
     )
 }
 
+/// D4's memory summary of the store over the window ending at `now` (the overhead measurement's entry).
+#[cfg(test)]
+pub(crate) fn memory_read(
+    view: &StoreView,
+    now: Timestamp,
+    hours: &StressHours,
+) -> Result<Option<MemorySummary>, String> {
+    let entries = view.series().map_err(ctx("catalogue"))?;
+    memory(view, &entries, now, hours).map(|m| m.summary)
+}
+
 /// Seconds at most this far apart are consecutive for D4's runs (a missed sample does not split a run).
 const RUN_GAP_SECONDS: i64 = 2;
 /// A change of the commit limit below this is no change (rounding of the counters).
@@ -1012,13 +1102,15 @@ impl DetailFold {
     fn second(&mut self, t_us: i64, c: f64, l: f64, label: Option<Option<Workload>>) {
         let s = t_us.div_euclid(1_000_000);
         let day = Date::of(Timestamp::from_micros(t_us));
-        *self.days.entry(day).or_insert(0) += 1;
+        let n = self.days.entry(day).or_insert(0);
+        *n = n.saturating_add(1);
         self.runs
             .get_or_insert_with(|| Runs::new(COMMIT_EPISODE_GAP_SECONDS))
             .second(s);
         self.hours.insert(t_us.div_euclid(HOUR_US));
         if let Some(w) = label {
-            *self.labels.entry(w).or_insert(0) += 1;
+            let n = self.labels.entry(w).or_insert(0);
+            *n = n.saturating_add(1);
         }
         self.limit_max = self.limit_max.max(l);
         self.flat = if c / l >= FLAT_AT_LIMIT_RATIO {
@@ -1083,10 +1175,15 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
     let available = read("mem.available")?;
     let pagefile = read("mem.pagefile.usage")?;
     // DEC-206: the workload labels of the high seconds, an optional input (a read that fails leaves them out).
-    let labels: Vec<(i64, f64)> = match find(entries, "label.workload", "sys") {
-        Some(e) => optional(values(view, e, from, to))?.unwrap_or_default(),
-        None => Vec::new(),
-    };
+    // I3: a read that fails is named in the Inputs paragraph and in D4's missing inputs.
+    let (labels, labels_error): (Vec<(i64, f64)>, Option<String>) =
+        match find(entries, "label.workload", "sys") {
+            Some(e) => match optional(values(view, e, from, to))? {
+                Ok(v) => (v, None),
+                Err(e) => (Vec::new(), Some(e)),
+            },
+            None => (Vec::new(), None),
+        };
     // LC-07: the RAM Windows sees now, the latest usable reading of the window, as the Now tile and Components show
     // it. The largest of the 30 days would state a size the machine had before a firmware or integrated-graphics
     // change took memory away.
@@ -1213,9 +1310,10 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
     let mut low_runs = Runs::new(RUN_GAP_SECONDS);
     for &(t, a) in &available {
         if ram > 0.0 && a.is_finite() && a < 0.1 * ram {
-            *low_days
+            let n = low_days
                 .entry(Date::of(Timestamp::from_micros(t)))
-                .or_insert(0) += 1;
+                .or_insert(0);
+            *n = n.saturating_add(1);
             low_runs.second(t.div_euclid(1_000_000));
         }
     }
@@ -1225,6 +1323,7 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
         holders: held.images.into_values().collect(),
         holder_seconds: held.seconds,
         labels: fold.labels.into_iter().collect(),
+        labels_unread: labels_error.is_some(),
         fallback: Vec::new(),
         limit_growths: limit_growths(&seconds_in),
         limit_high_max_bytes: fold.limit_max as u64,
@@ -1278,6 +1377,7 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
         not_checked,
         unreadable,
         read_error: stress.error().map(str::to_owned),
+        labels_error,
     })
 }
 
@@ -1679,6 +1779,11 @@ pub(crate) fn evaluate_bounded(
         out.push_str(&format!(
             "  stress tools: {} high-commit seconds unknown, their process rows did not read ({e})\n",
             memory_read.unreadable
+        ));
+    }
+    if let Some(e) = &memory_read.labels_error {
+        out.push_str(&format!(
+            "  workload labels of the high-commit seconds: read error ({e})\n"
         ));
     }
     if memory_read.not_checked > 0 {
@@ -3181,5 +3286,38 @@ mod tests {
             "{}",
             item.evidence[1].value
         );
+    }
+
+    /// BC-1110 (245): a set with no member counts as no wanted second, so a read without a stress tool and without
+    /// a high second does no holder work; a member is counted once.
+    #[test]
+    fn a_second_set_without_members_is_empty() {
+        let mut s = SecondSet::new(1_000, 1_000 + 7 * 86_400);
+        assert!(s.is_empty());
+        s.insert(999);
+        s.insert(1_000 + 8 * 86_400);
+        assert!(s.is_empty(), "seconds outside the window are never members");
+        s.insert(1_500);
+        s.insert(1_500);
+        assert!(!s.is_empty() && s.contains(1_500) && !s.contains(1_501));
+        assert_eq!(s.len, 1);
+    }
+
+    /// L1 (245): an hour keeps its [`HOLDER_IMAGES_MAX`] largest images, ties by name; the rest fold into "other".
+    #[test]
+    fn the_holders_of_an_hour_keep_a_bounded_number_of_images() {
+        let mut a = HourHolders::default();
+        for k in 0..HOLDER_IMAGES_MAX + 6 {
+            a.images
+                .insert(format!("p{k:03}.exe"), (format!("P{k:03}.exe"), k as f64));
+        }
+        let mut b = HourHolders {
+            seconds: 5,
+            ..HourHolders::default()
+        };
+        b.add(&a);
+        assert_eq!(b.images.len(), HOLDER_IMAGES_MAX);
+        assert!(!b.images.contains_key("p000.exe") && b.images.contains_key("p069.exe"));
+        assert_eq!(b.seconds, 5);
     }
 }

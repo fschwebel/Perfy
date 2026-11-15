@@ -436,3 +436,17 @@ priority, so its parts include waiting for a processor); its reads are already b
   stay one per series and UTC day with runs (at most 30 days, 3 series, 4 with the clock of older labels); the
   maps now hold only the seconds around the run starts. The worker's 60 s deadline leaves a margin of about 37
   times on this store.
+
+### 8.5 D4's commit holders under constant pressure (245, 2026-11-15)
+
+- Store: 7 days with commit at 95 % of its limit every second (1 Hz memory series and 26 process rows each second in
+  the analysed group), so every second is one of D4's high seconds and each block read keeps holders for each of
+  its seconds (`slow_d4_under_seven_days_of_constant_commit_pressure_reads_its_holders_in_bounded_time`; it asserts
+  under 20 s and holders within the blocks read).
+- Result, debug build, D4's memory read only (16 block reads, 230 400 seconds with holders, 604 800 high seconds):
+
+| Holder scan | D4 memory read (s) |
+|---|---:|
+| none (holder work turned off for the measurement) | 3.9 |
+| an image name lowered per row, a new map per second (35cf9016) | 6.7 |
+| one key per instance, a reused list per second (BC-1110) | 5.0 |

@@ -1354,6 +1354,17 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     let mut item = d4_item(inv, telemetry);
     if let Some(lines) = telemetry.memory.as_ref().and_then(d4_cause) {
         super::cause::put_first(&mut item.evidence, lines);
+        // I3: the labels of the cause did not read.
+        if telemetry
+            .memory
+            .as_ref()
+            .is_some_and(|m| m.detail.labels_unread)
+        {
+            item.missing.push(
+                "telemetry label.workload of the high-commit seconds (a read error, named in the inputs)"
+                    .to_owned(),
+            );
+        }
     }
     item
 }
@@ -1795,9 +1806,11 @@ fn d4_attribution(m: &MemorySummary) -> (Attribution, &'static str) {
         return (a, "");
     }
     if !d.fallback.is_empty() {
+        // I4: each episode cut to D4's window.
         for e in &d.fallback {
-            let seconds = e.end.micros_since(e.start).max(0) / 1_000_000;
-            a.add(seconds as f64, &e.top, e.workload);
+            if let Some((_, seconds)) = super::cause::within(e.start, e.end, (m.from, m.to)) {
+                a.add(seconds as f64, &e.top, e.workload);
+            }
         }
         return (
             a,

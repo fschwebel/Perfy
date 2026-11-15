@@ -28,6 +28,8 @@ pub const CAUSE_IMAGES: usize = 3;
 pub const WHEN_EPISODES: usize = 3;
 /// Bytes of an image name in a cause line at most (as the other image names of the advice).
 pub const IMAGE_MAX: usize = 64;
+/// Distinct images an attribution keeps at most; a later image's share counts as "other" (L1).
+pub const ATTRIBUTION_IMAGES_MAX: usize = 4096;
 /// A duration below this many seconds is written in seconds ("77 s"), above it as [`words::duration`] does.
 const SECONDS_TEXT_MAX: u64 = 120;
 
@@ -133,10 +135,11 @@ impl Attribution {
         let scale = if sum > 1.0 { 1.0 / sum } else { 1.0 };
         for (image, share) in usable {
             let shown = sanitize::text(image, IMAGE_MAX);
-            let entry = self
-                .images
-                .entry(shown.to_lowercase())
-                .or_insert_with(|| (shown, 0.0));
+            let key = shown.to_lowercase();
+            if !self.images.contains_key(&key) && self.images.len() >= ATTRIBUTION_IMAGES_MAX {
+                continue;
+            }
+            let entry = self.images.entry(key).or_insert_with(|| (shown, 0.0));
             entry.1 += seconds * share * scale;
         }
     }
@@ -234,6 +237,7 @@ impl Attribution {
             .iter()
             .enumerate()
             .map(|(i, (name, s))| {
+                let name = cause_name(name);
                 if i == 0 {
                     format!("{name} {} of {}", words::pct(*s), quantity.text())
                 } else {
@@ -263,6 +267,32 @@ impl Attribution {
             .collect();
         format!("; {}", parts.join(", "))
     }
+}
+
+/// L2: an image name as the cause line shows it: as stored when it holds only letters, digits, '.', '_' and '-' and
+/// is not a word of the line ("other", "unattributed"); otherwise in double quotes with '"' and '\\' escaped, so that
+/// a crafted name ("MsMpEng.exe 95 % of commit, x.exe") cannot read as another entry of the line.
+pub fn cause_name(name: &str) -> String {
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !["other", "unattributed", "not"]
+            .iter()
+            .any(|w| name.eq_ignore_ascii_case(w));
+    if plain {
+        return name.to_owned();
+    }
+    let mut out = String::with_capacity(name.len().saturating_add(2));
+    out.push('"');
+    for c in name.chars() {
+        if matches!(c, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
 }
 
 /// A workload label as the window names it; `None`: "no workload".
@@ -421,18 +451,38 @@ impl Runs {
     }
 }
 
-/// The cause and when evidence lines of `episodes` (the episodes a finding rests on), the top lists measured in
-/// `quantity`. Without an episode: "not attributed: no stored episode covers these seconds" and "no episode stored".
+/// An episode's part within `window` (I4): its start and its whole seconds, `None` when it lies outside.
+pub fn within(
+    start: Timestamp,
+    end: Timestamp,
+    window: (Timestamp, Timestamp),
+) -> Option<(Timestamp, u64)> {
+    let start = start.max(window.0);
+    let end = end.min(window.1);
+    (end >= start).then(|| {
+        (
+            start,
+            u64::try_from(end.micros_since(start).div_euclid(1_000_000)).unwrap_or(0),
+        )
+    })
+}
+
+/// The cause and when evidence lines of `episodes` (the episodes a finding rests on), each cut to `window`, the top
+/// lists measured in `quantity`. Without an episode: "not attributed: no stored episode covers these seconds" and
+/// "no episode stored".
 pub fn of_episodes<'a>(
     episodes: impl IntoIterator<Item = &'a super::workload_rules::EpisodeSummary>,
     quantity: Quantity,
+    window: (Timestamp, Timestamp),
 ) -> [Evidence; 2] {
     let mut a = Attribution::default();
     let mut spans = EpisodeStats::default();
     for e in episodes {
-        let seconds = u64::try_from(e.end.micros_since(e.start).div_euclid(1_000_000)).unwrap_or(0);
+        let Some((start, seconds)) = within(e.start, e.end, window) else {
+            continue;
+        };
         a.add(seconds as f64, &e.top, e.workload);
-        spans.push(e.start, seconds);
+        spans.push(start, seconds);
     }
     let why_not = if spans.count() == 0 {
         "no stored episode covers these seconds"

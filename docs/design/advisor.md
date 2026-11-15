@@ -167,8 +167,9 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   (`advice_cmd::SecondSet`, one bit per second of the window), and each block read keeps, per hour, for the wanted
   seconds without a stress tool, the 3 images with the most private bytes (processes of one image summed) with their
   share of the second's private bytes (rows and "other" bucket); seconds whose hour was not read are unattributed.
-  The labels come from `label.workload` of the same seconds (an optional read). Without any row read, the cause
-  comes from the stored COMMIT episodes of the window; without either, "not attributed" and why. The when line
+  The labels come from `label.workload` of the same seconds (an optional read; a read error is named in the Inputs
+  paragraph and as a missing input of D4). Without any row read, the cause comes from the stored COMMIT episodes of
+  the window, each cut to it; without either, "not attributed" and why. The when line
   lists the high-second episodes (count, days, total, the 3 longest).
 - The typical peak (DEC-142, D4-ROBUST) is the second-highest of the daily (UTC) commit peaks of the 7-day
   window, the highest when one day only has data; a day needs 1 h of data to count unless no day has. Seconds in
@@ -888,7 +889,11 @@ D14, X.power, X.cooling, X.vrm, BUILD.cpu, D12 and D1's flash step use laptop te
   of the seconds, then "other" (the images below 5 % or past the third, and the "other" bucket) and "unattributed"
   (seconds without a top list), then the workload labels of the same seconds: `ollama.exe 62 % of commit, firefox.exe
   11 %, other 27 %; Local AI 100 %`. Names are merged without regard to case, sanitised and cut at 64 bytes; shares
-  outside 0-1 are left out and a list above 1 in all is scaled to 1; ties are ordered by name. Without data:
+  outside 0-1 are left out and a list above 1 in all is scaled to 1; ties are ordered by name; an attribution keeps
+  at most 4 096 images, D4's holders at most 64 per hour (the rest count as "other"). A name with a character other
+  than letters, digits, `.`, `_` and `-`, or one of the line's words, is shown in double quotes with a quote or
+  backslash escaped, so a crafted image name cannot read as another entry. Each episode is cut to the window it is
+  read for (a stored episode can start before it). Without data:
   `not attributed: <why>` (no stored episode, no program at 5 %, network use not measured per program), never a
   guess. The when line: `80 times on 6 days, 12 min in all; longest 77 s on 2026-11-09 20:35 UTC, 22 s on 2026-11-12
   11:43, 21 s on 2026-11-08 16:23` (one episode: `once: 77 s on ...`; none: `no episode stored`). The episodes per

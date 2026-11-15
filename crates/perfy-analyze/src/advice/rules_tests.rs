@@ -1535,6 +1535,44 @@ fn d4_falls_back_to_the_commit_episodes_then_says_not_attributed() {
     );
 }
 
+/// I3: a label series that did not read is a missing input of D4's cause; I4: a stored COMMIT episode that starts
+/// before D4's window counts only its seconds within it.
+#[test]
+fn d4_names_unread_labels_and_cuts_fallback_episodes_to_its_window() {
+    use crate::advice::workload_rules::{EpisodeSummary, ResourceRef};
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let episode = |start: i64, end: i64, image: &str| EpisodeSummary {
+        resource: ResourceRef::new(crate::score::ResourceKind::Commit, "sys"),
+        start: Timestamp::from_secs(start),
+        end: Timestamp::from_secs(end),
+        sustained: true,
+        tags: crate::label::Tags::EMPTY,
+        workload: None,
+        top: vec![(image.to_owned(), 1.0)],
+    };
+    let from = NOW - 7 * 86_400;
+    let t = memory_with(|m| {
+        m.detail.labels_unread = true;
+        m.detail.fallback = vec![
+            // 1000 s before the window and 100 s inside it.
+            episode(from - 1_000, from + 100, "early.exe"),
+            episode(NOW - 3_600, NOW - 3_500, "late.exe"),
+        ];
+    });
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(
+        item.evidence[0].value,
+        "early.exe 50 % of commit, late.exe 50 %; no workload 100 %"
+    );
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m.starts_with("telemetry label.workload of the high-commit seconds")),
+        "{:?}",
+        item.missing
+    );
+}
+
 // --- D5 ---
 
 fn x3d(cpu: &str, plan: &str, service: &str, game_mode: &str) -> Snapshot {
