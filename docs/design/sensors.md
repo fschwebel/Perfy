@@ -1611,7 +1611,10 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
     the sink, which a store with a stalled disk holds it in; a lane that finds the queue full then waits for
     room, outside any provider call, so no hang is judged and the process does not grow. When the sink takes
     frames again, the queued reports become frames, the lanes sample their next tick, and the ticks in between
-    are counted as skipped (`skipped_ticks`). The queue was unbounded before.
+    are counted as skipped (`skipped_ticks`). The queue was unbounded before. Between two visits to the sink
+    the supervisor takes one message and at most a queue's worth after it (`Supervisor::drain`), so what it
+    holds outside the queue is bounded too, whatever the pace of the lanes: at most twice the queue and one
+    report per lane are in flight while the sink takes nothing.
   - Waits (item 255): no thread of the runtime wakes up on a fixed time-out. A lane sleeps until its next tick
     is due (one sleep per tick; it woke every 100 ms before), and reads the clock again after at most 5 s
     (`SystemTicker::RECHECK`), which bounds how late a tick runs when time passed that the sleep did not count

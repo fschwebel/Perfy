@@ -1854,7 +1854,11 @@ fn stalled_sink() -> Stall {
 
 /// BC-2944: while the sink takes no frame, the lane samples until the queue is full and then no more, however
 /// long the stall lasts. The supervisor holds at most the report that woke it and a queue of [`SMALL_QUEUE`]
-/// taken with it, the queue holds [`SMALL_QUEUE`] more, and the lane waits for room with one.
+/// taken with it, the queue holds [`SMALL_QUEUE`] more, and the lane waits for room with one. The first part
+/// is a bound of the supervisor itself (it takes at most a queue's worth of messages before it goes to the
+/// sink), so the count does not depend on how fast the lane ticks while the supervisor takes messages: without
+/// that bound it took 11 to 20 calls on a loaded PC (the supervisor kept taking the reports of a lane that
+/// ticked as fast as the test moved the clock).
 #[test]
 fn a_sink_that_takes_no_frame_stops_the_sampling_at_the_queue_bound() {
     let stall = stalled_sink();

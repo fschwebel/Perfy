@@ -62,7 +62,10 @@
 //!   a lane that finds the queue full waits for room, outside any provider call (no hang is judged): the
 //!   sampling stops at that bound instead of growing the process without limit. When the sink takes frames
 //!   again the queued reports become frames, the lanes go on with their next tick, and the ticks missed are
-//!   counted in [`RuntimeStats::skipped_ticks`].
+//!   counted in [`RuntimeStats::skipped_ticks`]. Between two visits to the sink the supervisor takes one
+//!   message and at most a queue's worth after it, so what it holds outside the queue is bounded too, whatever
+//!   the pace of the lanes: at most twice the queue and one report per lane are in flight while the sink takes
+//!   nothing.
 //! - Waits (item 255): no thread of the runtime wakes up on a fixed time-out. A lane sleeps until its next tick
 //!   ([`crate::schedule::SystemTicker`]); the supervisor sleeps until a lane message, a wake-up (a lifecycle
 //!   event queued, the stop requested) or the first deadline of its own work (a frame to close, a call to
@@ -1228,9 +1231,7 @@ impl<S: FrameSink> Supervisor<S> {
                 Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(self.config.poll),
             }
             self.stats.supervisor_wakeups = self.stats.supervisor_wakeups.saturating_add(1);
-            while let Ok(msg) = self.rx.try_recv() {
-                self.handle(msg);
-            }
+            self.drain();
             // QPC first: if the clock moves between the reads, frames close before a hang is judged.
             let clock = Arc::clone(&self.factory.env.clock);
             let (now_qpc, now_utc) = (clock.now_qpc(), clock.now_utc());
@@ -1242,9 +1243,8 @@ impl<S: FrameSink> Supervisor<S> {
             }
             self.deliver();
             if self.factory.env.stop.load(Ordering::SeqCst) && self.stopped_lanes() {
-                while let Ok(msg) = self.rx.try_recv() {
-                    self.handle(msg);
-                }
+                // The lanes have ended: what waits now is all there is.
+                self.drain();
                 let rest = self.asm.flush();
                 self.frames.extend(rest);
                 self.deliver();
@@ -1295,6 +1295,21 @@ impl<S: FrameSink> Supervisor<S> {
             }
         }
         Duration::from_micros(left_us.clamp(MIN_WAIT_US, idle_us).unsigned_abs())
+    }
+
+    /// Handles the lane messages that wait now, at most a queue's worth of them (BC-2944). Everything that was
+    /// queued when the call began is taken, since the queue holds no more than that. Without the bound, lanes
+    /// that send while the supervisor takes messages keep it taking them: it then held any number of reports
+    /// outside the queue before it reached the sink, and the queue's bound did not bound what a sink that takes
+    /// nothing leaves in flight. With it, the supervisor holds at most one message and a queue's worth between
+    /// two visits to the sink.
+    fn drain(&mut self) {
+        for _ in 0..self.config.lane_queue.max(1) {
+            match self.rx.try_recv() {
+                Ok(msg) => self.handle(msg),
+                Err(_) => break,
+            }
+        }
     }
 
     fn handle(&mut self, msg: Msg) {
@@ -1558,9 +1573,7 @@ impl<S: FrameSink> Supervisor<S> {
             return;
         }
         let at = self.factory.env.clock.now_utc();
-        while let Ok(msg) = self.rx.try_recv() {
-            self.handle(msg);
-        }
+        self.drain();
         let pending = self.asm.flush();
         self.frames.extend(pending);
         self.deliver();
@@ -1593,9 +1606,7 @@ impl<S: FrameSink> Supervisor<S> {
         let clock = Arc::clone(&self.factory.env.clock);
         let at = clock.now_utc();
         // What the lanes reported so far goes out now; their later reports for these ticks are dropped.
-        while let Ok(msg) = self.rx.try_recv() {
-            self.handle(msg);
-        }
+        self.drain();
         let pending = self.asm.flush();
         self.frames.extend(pending);
         self.deliver();
