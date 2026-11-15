@@ -3,6 +3,26 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.2.635 - 2026-11-15
+
+- Components is now the one page about your hardware: one row per component with its device, key values and how
+  fully Perfy reads it; a row opens to its details, live values and sources. Sensors & coverage is gone.
+- About, a new entry below Settings, holds Perfy's version and changelog, its own health and cost, the agent, every
+  source with its status, the connection and the installation. Settings keeps your choices.
+- Bottlenecks: Explain leads with the verdict and shows each resource's saturation as a bar, highest first, with its
+  role (limiter, on, not counted); one line says why when the bars alone do not.
+- Bottlenecks: with Details on, a lane per resource shows its saturation score over the range.
+- Measurements: a chart with two units names the unit and line style above each axis, and a chart that takes another
+  chart's place fits its own values again.
+- Measurements: the series picker closes with its X and finds series through synonyms such as processor, graphics,
+  storage or bottleneck.
+- Now: the Frames tile keeps its 15-minute graph after a capture ends, for example when you switch to Perfy.
+- Advice: the commit and memory items count all your use and give its split by workload; games are named from the
+  game itself, not from the busiest program, and laptops get laptop steps whatever their processor.
+- Advice: compile advice follows what held the single thread (a timing report, lighter debug information, splitting
+  a crate), and drives no longer connected are left out of the SSD fill check.
+- Versions now count the month's commits: this release is the 635th commit of November.
+
 ## 0.2.5 - 2026-11-15
 
 - Advice: the page is one list ranked by what to do first. Each row opens in place; chips filter by section;
