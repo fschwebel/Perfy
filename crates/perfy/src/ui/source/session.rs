@@ -13,7 +13,7 @@ use perfy_model::time::{Clock, Timestamp};
 use perfy_wire::ui::{CatalogReply, Push, SeriesSelection};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -722,21 +722,154 @@ impl<S: DataSource> Feed for InlineFeed<S> {
 /// A session on a worker thread. Dropping the feed stops the thread at its next round.
 pub struct ThreadFeed {
     commands: Sender<Command>,
-    events: Receiver<Event>,
+    events: Inbox,
     stop: Arc<AtomicBool>,
 }
 
 /// Longest blocking wait for a push, so that commands are served promptly.
 const PUSH_WAIT: Duration = Duration::from_millis(100);
 
+/// The weight the live data may reach in the queue of a UI thread that does not take its events (BC-2944), counted
+/// in samples: twice what the service's live ring replays at a connection (2^20 samples), so that a replay is never
+/// cut. Beyond it the periodic events are dropped until the UI thread takes the queue, and the dropped frames are
+/// counted and reported ([`Event::Lagged`]). A sample of a queued frame takes 32 bytes, so the queue stays at about
+/// 64 MiB; with 300 samples a second and the 5 s snapshots it is reached after about 50 minutes without one event
+/// taken, and a window that takes its events at each repaint request holds about a second of them.
+pub const MAX_QUEUED_SAMPLES: usize = 2 << 20;
+
+/// What one of the snapshots asked every [`REFRESH`] (status, diagnostics, inventory, process rows) counts for in
+/// [`MAX_QUEUED_SAMPLES`]: an estimate of its size in samples, from the growth of a queue that was not taken (17 kB
+/// a second on a host of 283 series, about half of it frames).
+const SNAPSHOT_WEIGHT: usize = 512;
+
+/// The weight of a periodic event, which the next one of its kind replaces or follows: a live frame by its samples,
+/// a snapshot by [`SNAPSHOT_WEIGHT`]. `None` for the others, which are few and always reach the UI: the connection's
+/// changes, a new catalogue, and the answers to the UI's own requests.
+fn weight(event: &Event) -> Option<usize> {
+    match event {
+        Event::Frame(f) => Some(f.samples.len().max(1)),
+        Event::Status(_) | Event::Diagnostics(_) | Event::Inventory(_) | Event::Processes(_) => {
+            Some(SNAPSHOT_WEIGHT)
+        }
+        _ => None,
+    }
+}
+
+/// The UI thread dropped its end.
+#[derive(Debug)]
+struct Closed;
+
+/// The worker's end of the hand-off to the UI thread. The periodic events ([`weight`]) are queued only while the
+/// queue weighs less than its limit; every other event is always queued (BC-2944).
+struct Outbox {
+    tx: Sender<Event>,
+    /// The weight of the periodic events queued and not taken yet.
+    queued: Arc<AtomicUsize>,
+    limit: usize,
+    /// Live frames dropped since the last [`Event::Lagged`].
+    dropped: u64,
+}
+
+impl Outbox {
+    /// Queues `event`, or drops it when it is periodic and the queue is full.
+    fn offer(&mut self, event: Event) -> Result<(), Closed> {
+        if let Some(w) = weight(&event) {
+            let queued = self.queued.load(Ordering::Relaxed);
+            // An empty queue takes any event: one that outweighs the limit alone is not refused for ever.
+            if queued > 0 && queued.saturating_add(w) > self.limit {
+                if matches!(event, Event::Frame(_)) {
+                    self.dropped = self.dropped.saturating_add(1);
+                }
+                return Ok(());
+            }
+            // The frames dropped before this event are reported where they are missing.
+            self.report()?;
+            self.queued.fetch_add(w, Ordering::Relaxed);
+        }
+        self.tx.send(event).map_err(|_| Closed)
+    }
+
+    /// Queues the count of the frames dropped, if any. `Ok(true)`: queued.
+    fn report(&mut self) -> Result<bool, Closed> {
+        if self.dropped == 0 {
+            return Ok(false);
+        }
+        let dropped = std::mem::take(&mut self.dropped);
+        self.tx
+            .send(Event::Lagged { dropped })
+            .map_err(|_| Closed)?;
+        Ok(true)
+    }
+
+    /// Reports the dropped frames once the UI thread took the whole queue, without waiting for the next frame.
+    /// While the queue stays full the count is kept here: a UI thread that takes nothing is sent nothing more.
+    fn settle(&mut self) -> Result<bool, Closed> {
+        if self.queued.load(Ordering::Relaxed) == 0 {
+            self.report()
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Hands over the events of one round of the session. `Ok(true)`: the UI thread has something to take, or
+    /// events it did not take were dropped, and is to be woken.
+    fn forward(&mut self, events: &mut Vec<Event>) -> Result<bool, Closed> {
+        let mut wake = !events.is_empty();
+        for event in events.drain(..) {
+            self.offer(event)?;
+        }
+        wake |= self.settle()?;
+        Ok(wake)
+    }
+}
+
+/// The UI thread's end of the hand-off.
+struct Inbox {
+    rx: Receiver<Event>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl Inbox {
+    /// The events queued since the last call, in the order they were queued.
+    fn take(&mut self) -> Vec<Event> {
+        let events: Vec<Event> = self.rx.try_iter().collect();
+        let taken = events
+            .iter()
+            .filter_map(weight)
+            .fold(0_usize, usize::saturating_add);
+        // An event's weight is added before the event is sent, so the count holds at least what was taken.
+        self.queued
+            .update(Ordering::Relaxed, Ordering::Relaxed, |q| {
+                q.saturating_sub(taken)
+            });
+        events
+    }
+}
+
+/// A hand-off whose queued periodic events weigh at most `limit` in all (or one event, when it weighs more).
+fn hand_off(limit: usize) -> (Outbox, Inbox) {
+    let (tx, rx) = mpsc::channel::<Event>();
+    let queued = Arc::new(AtomicUsize::new(0));
+    (
+        Outbox {
+            tx,
+            queued: Arc::clone(&queued),
+            limit,
+            dropped: 0,
+        },
+        Inbox { rx, queued },
+    )
+}
+
 impl ThreadFeed {
-    /// Starts the worker; `wake` is called after events were queued (eframe: request a repaint).
+    /// Starts the worker; `wake` is called after events were queued, or dropped from a full queue (eframe: request
+    /// a repaint, which makes a window take its events even while it is minimized).
     pub fn spawn<S: DataSource + 'static>(
         source: S,
         wake: impl Fn() + Send + 'static,
     ) -> std::io::Result<ThreadFeed> {
         let (command_tx, command_rx) = mpsc::channel::<Command>();
-        let (event_tx, event_rx) = mpsc::channel::<Event>();
+        let (mut outbox, inbox) = hand_off(MAX_QUEUED_SAMPLES);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         std::thread::Builder::new()
@@ -747,14 +880,10 @@ impl ThreadFeed {
                 let mut out = Vec::new();
                 while !stopped.load(Ordering::Relaxed) {
                     let idle = session.pump(start.elapsed(), PUSH_WAIT, &mut out);
-                    let any = !out.is_empty();
-                    for e in out.drain(..) {
-                        if event_tx.send(e).is_err() {
-                            return;
-                        }
-                    }
-                    if any {
-                        wake();
+                    match outbox.forward(&mut out) {
+                        Ok(true) => wake(),
+                        Ok(false) => {}
+                        Err(Closed) => return,
                     }
                     // Sleep until the next attempt or a command, whichever comes first.
                     let first = if idle.is_zero() {
@@ -779,7 +908,7 @@ impl ThreadFeed {
             })?;
         Ok(ThreadFeed {
             commands: command_tx,
-            events: event_rx,
+            events: inbox,
             stop,
         })
     }
@@ -791,7 +920,7 @@ impl Feed for ThreadFeed {
     }
 
     fn poll(&mut self) -> Vec<Event> {
-        self.events.try_iter().collect()
+        self.events.take()
     }
 }
 
@@ -1692,5 +1821,172 @@ mod tests {
         );
         assert_eq!(session.source().closed, 0, "the pipe stays open");
         assert!(session.is_connected());
+    }
+
+    /// A live frame of `samples` samples.
+    fn frame(samples: u32) -> Event {
+        Event::Frame(perfy_model::frame::GroupFrame {
+            group: perfy_model::frame::GroupId(0),
+            tick: Timestamp::from_micros(0),
+            samples: (0..samples)
+                .map(|i| {
+                    (
+                        perfy_model::identity::SeriesId(i),
+                        perfy_model::frame::Sample {
+                            value: Some(1.0),
+                            flags: perfy_model::frame::SampleFlags::NONE,
+                        },
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    fn frames(events: &[Event]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Frame(_)))
+            .count()
+    }
+
+    /// A hand-off of at most 10 samples that was offered 100 frames of 4 samples with none taken.
+    fn flooded() -> (Outbox, Inbox) {
+        let (mut outbox, inbox) = hand_off(10);
+        for _ in 0..100 {
+            outbox.offer(frame(4)).expect("open");
+        }
+        (outbox, inbox)
+    }
+
+    /// BC-2944: the live frames of a UI thread that takes nothing are queued up to the limit, not for ever (a
+    /// minimized window queued 17 kB a second).
+    #[test]
+    fn live_frames_beyond_the_limit_are_not_queued() {
+        let (_outbox, mut inbox) = flooded();
+        assert_eq!(frames(&inbox.take()), 2);
+    }
+
+    /// The frames dropped are counted for the window's "live frames dropped" line, once the queue was taken.
+    #[test]
+    fn the_dropped_frames_are_reported_once_the_queue_was_taken() {
+        let (mut outbox, mut inbox) = flooded();
+        inbox.take();
+        outbox.forward(&mut Vec::new()).expect("open");
+        let after = inbox.take();
+        assert!(
+            matches!(after.as_slice(), [Event::Lagged { dropped: 98 }]),
+            "{after:?}"
+        );
+    }
+
+    /// A UI thread that takes nothing is sent nothing more: the count of the dropped frames waits with the worker.
+    #[test]
+    fn nothing_is_reported_while_the_queue_stays_full() {
+        let (mut outbox, _inbox) = flooded();
+        assert!(!outbox.forward(&mut Vec::new()).expect("open"));
+    }
+
+    /// The count comes before the first frame kept after the gap.
+    #[test]
+    fn the_dropped_frames_are_reported_before_the_next_frame_kept() {
+        let (mut outbox, mut inbox) = flooded();
+        inbox.take();
+        outbox.offer(frame(4)).expect("open");
+        let after = inbox.take();
+        assert!(
+            matches!(
+                after.as_slice(),
+                [Event::Lagged { dropped: 98 }, Event::Frame(_)]
+            ),
+            "{after:?}"
+        );
+    }
+
+    /// The connection's changes and the answers to the UI's requests are few and must arrive: a full queue takes
+    /// them.
+    #[test]
+    fn an_event_that_is_not_periodic_is_queued_by_a_full_queue() {
+        let (mut outbox, mut inbox) = flooded();
+        outbox.offer(Event::Connecting).expect("open");
+        outbox.offer(Event::Recovered).expect("open");
+        let taken = inbox.take();
+        assert!(
+            matches!(
+                taken.as_slice(),
+                [
+                    Event::Frame(_),
+                    Event::Frame(_),
+                    Event::Connecting,
+                    Event::Recovered
+                ]
+            ),
+            "{taken:?}"
+        );
+    }
+
+    /// A snapshot is replaced by the next refresh: a full queue drops it, and it is not counted as a live frame.
+    #[test]
+    fn a_snapshot_dropped_by_a_full_queue_counts_no_frame() {
+        let (mut outbox, mut inbox) = hand_off(SNAPSHOT_WEIGHT);
+        outbox.offer(Event::Inventory(None)).expect("open");
+        outbox.offer(Event::Processes(Ok(None))).expect("open");
+        let taken = inbox.take();
+        outbox.forward(&mut Vec::new()).expect("open");
+        let after = inbox.take();
+        assert!(
+            matches!(taken.as_slice(), [Event::Inventory(None)]) && after.is_empty(),
+            "{taken:?} {after:?}"
+        );
+    }
+
+    /// An event that outweighs the limit alone is still handed over, when nothing else waits.
+    #[test]
+    fn an_empty_queue_takes_a_frame_heavier_than_the_limit() {
+        let (mut outbox, mut inbox) = hand_off(10);
+        outbox.offer(frame(11)).expect("open");
+        assert_eq!(frames(&inbox.take()), 1);
+    }
+
+    /// The taken events free the queue: frames go on being handed over to a UI thread that takes them.
+    #[test]
+    fn a_queue_that_is_taken_at_each_round_drops_nothing() {
+        let (mut outbox, mut inbox) = hand_off(10);
+        let mut taken = 0;
+        for _ in 0..100 {
+            outbox.forward(&mut vec![frame(4), frame(4)]).expect("open");
+            taken += frames(&inbox.take());
+        }
+        assert_eq!(taken, 200);
+    }
+
+    /// BC-2944 over the committed trace: with a queue smaller than the session's first round, every live frame is
+    /// either handed over or counted as dropped.
+    #[test]
+    fn every_frame_of_a_session_is_handed_over_or_counted() {
+        let source = TraceSource::from_bytes(E2E).expect("reads");
+        let total = source.trace().frames.len();
+        let samples: usize = source.trace().frames.iter().map(|f| f.samples.len()).sum();
+        let mut session = Session::new(source);
+        // Room for the first refresh's four snapshots and half of the live samples.
+        let (mut outbox, mut inbox) = hand_off(4 * SNAPSHOT_WEIGHT + samples / 2);
+        let mut out = Vec::new();
+        session.pump(Duration::ZERO, Duration::ZERO, &mut out);
+        outbox.forward(&mut out).expect("open");
+        // A small frame still fits after a larger one was dropped, so counts are queued between the frames too.
+        let mut taken = inbox.take();
+        outbox.forward(&mut out).expect("open");
+        taken.extend(inbox.take());
+        let kept = frames(&taken);
+        let dropped: u64 = taken
+            .iter()
+            .map(|e| match e {
+                Event::Lagged { dropped } => *dropped,
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(
+            (kept > 0, dropped > 0, kept as u64 + dropped),
+            (true, true, total as u64)
+        );
     }
 }

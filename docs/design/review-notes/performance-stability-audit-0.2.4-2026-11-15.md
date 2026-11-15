@@ -7,7 +7,7 @@ each with a calculated gain; recommendations 1, 4, 7 and 8 account for about 17 
 confirmed as the one a user reported; section 5 ranks 14 candidate sources, four of them supported by measurements
 or records of this PC, and section 5.4 lists what to ask the reporter.
 
-Status: findings recorded, none fixed. Decisions needed: section 7.
+Status: findings recorded; fixed since: P-F02 and S-F02 (section 4.1). Decisions needed: section 7.
 
 As of: 2026-11-15 (measurements 2026-11-14 22:49 UTC to 2026-11-15 00:20 UTC on the development PC; code at
 604015bc; installed package 0.2.4).
@@ -112,7 +112,7 @@ Sessions & events 0.66 and 0.22 (1280 x 900; at 2560 x 1360 each value is within
 
 ### P-F02 A minimized window queues its live data without bound (Major)
 
-- Status: open.
+- Status: fixed 2026-11-15 (item 256; section 4.1). The locations below are those of 604015bc.
 - Location: `crates/perfy/src/ui/source/session.rs:738-758` (`ThreadFeed::spawn`: an unbounded
   `mpsc::channel::<Event>()` filled by the source thread) and `:793-795` (`poll` drains it);
   `crates/perfy/src/ui/app.rs:1094-1095` (`poll` is called only from `App::ui`).
@@ -315,6 +315,15 @@ and Ryzen Master helper 1.0 to about 0.6. Sum: 39.6 to about 18.2 ms/s (-54 %).
 The process provider (6.1 ms per sample, kernel time of one `NtQuerySystemInformation` call) stays the largest
 single cost; its period is DEC-81's decision and is not reopened here.
 
+### 4.1 Done
+
+Measured on instrumented release builds (counters of passes, polls and applied frames) on a console host of
+283 series, test window on Now, the build without the change measured the same day on the same host.
+
+| # | Done | Measured result |
+|---|---|---|
+| 9, the feed and its queue | 2026-11-15, item 256 (BC-2944) | The window takes its feed at every repaint request (eframe's `logic`), with or without a pass, and the feed's queue is limited to 2^21 samples (about 64 MiB; frames dropped beyond it are counted as "live frames dropped"). Minimized for 300 s: no pass, every group frame applied as it arrived (2.0 to 2.2 per second, none dropped), 0.15 to 0.26 ms/s in polls, the largest 0.37 ms; the first poll after the restore 0.26 ms. Without the change: no poll for 120 s minimized, then 346 events (250 frames) in one poll of 11.3 ms (27.9 ms after 300 s in M7). Process while minimized 1.23 ms/s against 1.05 (the data is applied when it arrives); visible 14.5 against 14.4. Open: no pass while the window is fully covered |
+
 ## 5. Stability
 
 A user reported an unspecified "Windows stability issue after installation". Nothing below is confirmed as that
@@ -386,8 +395,8 @@ Ordered by severity, then by how well they are supported. "Confirm" names what t
 
 #### S-F02 The window's memory grows while it is minimized (Major)
 
-- Status: open; measured (P-F02): 17 kB/s, 1.4 GB per day, released at restore after a block of 5.6 ms per
-  minimized minute.
+- Status: fixed 2026-11-15 (item 256; section 4.1), in the builds after 0.2.4. Measured in 0.2.4 (P-F02): 17 kB/s,
+  1.4 GB per day, released at restore after a block of 5.6 ms per minimized minute.
 - Impact: a PC left for days with the Perfy window minimized loses several GB of commit charge; other programs
   can then fail to allocate, and the restored window does not respond for seconds (about one minute after a week).
 - Confirm: private bytes of `perfy.exe` in Task Manager (Details, "Commit size"); whether the window stays

@@ -11071,3 +11071,34 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `advice::workload_rules::tests::x_commit_with_a_page_file_windows_manages_is_information_scoped_to_its_dates`.
 - **Instances**:
   - 2026-11-15: D4 and X.commit (fixed, item 245).
+
+### BC-2944 A queue between threads emptied only by a step that does not always run
+
+- **Class**: one thread fills an unbounded queue at a steady rate and the consumer empties it only inside a step that
+  the platform or another component can stop calling (a draw pass, a loop held in a blocking call): for as long as
+  the step does not run the queue grows by everything the producer sends, and the first step afterwards handles all
+  of it at once.
+- **Seen in**: 2026-11-15, P-F02 and S-F02 of the
+  [0.2.4 audit](../design/review-notes/performance-stability-audit-0.2.4-2026-11-15.md): the window took its feed's
+  events in `App::ui`, and eframe runs no pass for a minimized window, so the `perfy-ui-source` thread went on
+  queueing every live frame and every 5 s snapshot: 17 kB a second (1.4 GB a day), and one poll of 27.9 ms at the
+  restore after 5 minutes.
+- **Search**: the threads the window starts (`rg -n "thread::Builder|thread::spawn" crates/perfy/src`): the session's
+  events (fixed); the setup start and the local checks send one message each. The unbounded channels of the other
+  processes (`rg -n "mpsc::channel\(|mpsc::channel::<" crates`, test code left out), each producer's rate and each
+  consumer's loop read: the answer channels of the store writer, the Advice evaluation and the totals watchdog
+  carry one message; the service-control, console and inventory-trigger queues carry rare events; the agent's
+  source-to-connection queue is filled only while connected and taken by a loop whose steps time out (BC-741). One
+  further instance, open: the lanes' queue to the collector's supervisor (`perfy-collect` `runtime.rs`,
+  `mpsc::channel()` in `start_inner`), which the supervisor does not take while `deliver` waits on a full writer
+  queue (a writer stalled for longer than its 1024 queued commands last); found by review, not measured.
+- **Prevention**: a consumer takes its queue in a step that runs whenever the producer does (for the window,
+  eframe's `App::logic`, called for every repaint request with or without a pass), and a queue of periodic data has
+  a limit beyond which what the next message replaces is dropped and counted (`session::MAX_QUEUED_SAMPLES`,
+  `Event::Lagged`, shown as "live frames dropped").
+- **Regression test**: `perfy` `ui::source::session::tests::live_frames_beyond_the_limit_are_not_queued`,
+  `the_dropped_frames_are_reported_once_the_queue_was_taken`, `every_frame_of_a_session_is_handed_over_or_counted`;
+  `ui_shell` `a_window_that_is_not_drawn_takes_the_live_data`.
+- **Instances**:
+  - 2026-11-15: the window's event queue (fixed, item 256).
+  - open: the lanes' queue to the collector's supervisor while the writer is stalled (item 264).

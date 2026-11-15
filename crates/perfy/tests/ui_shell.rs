@@ -2673,3 +2673,18 @@ fn the_accent_follows_windows_unless_perfy_is_chosen() {
         assert_eq!(shown(&h2), SLATE.surfaces(dark).accent);
     }
 }
+
+/// BC-2944: a window that is not drawn still takes the feed's events. While the window is minimized or hidden eframe
+/// runs no pass and calls only `App::logic` at each repaint request: the model follows the live data with no frame
+/// drawn. Taken in `ui` only, the events of a minimized window stayed queued.
+#[test]
+fn a_window_that_is_not_drawn_takes_the_live_data() {
+    let trace = trace();
+    let mut app = app(Box::new(InlineFeed::new(trace_source())), DARK, None, None);
+    eframe::App::logic(
+        &mut app,
+        &egui::Context::default(),
+        &mut eframe::Frame::_new_kittest(),
+    );
+    assert_eq!(app.model.latest_tick, Some(last_tick(&trace)));
+}

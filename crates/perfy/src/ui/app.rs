@@ -1090,9 +1090,15 @@ impl App {
         }
     }
 
-    /// Draws one frame of the whole window.
+    /// Takes the feed's events and draws one frame of the whole window (the tests, the gallery and the screenshots;
+    /// the window itself goes through [`eframe::App`]: `logic`, then `ui`).
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         self.poll();
+        self.draw(ui);
+    }
+
+    /// Draws one frame of the whole window from the model as [`App::poll`] left it.
+    pub fn draw(&mut self, ui: &mut egui::Ui) {
         // Ages, staleness and the reconnect countdown change without new data: draw at least once a second.
         ui.ctx().request_repaint_after(REPAINT_PERIOD);
         if self.applied_theme.is_none() {
@@ -1745,8 +1751,15 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// The feed's events are taken here and not in `ui` (BC-2944): eframe calls `logic` before every pass and, with
+    /// no pass at all, when a repaint is requested while the window is minimized or hidden. Taken only in `ui`, the
+    /// live data of a minimized window stayed queued for as long as it was minimized.
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        App::ui(self, ui);
+        App::draw(self, ui);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

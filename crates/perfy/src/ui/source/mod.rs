@@ -654,7 +654,8 @@ pub enum Event {
     Inventory(Option<InventorySnapshot>),
     /// A live frame (subscription push).
     Frame(GroupFrame),
-    /// The subscription fell behind the live ring and lost `dropped` frames.
+    /// `dropped` live frames were lost: the subscription fell behind the service's live ring, or the UI thread did
+    /// not take its events and their queue was full ([`session::MAX_QUEUED_SAMPLES`]).
     Lagged {
         dropped: u64,
     },
