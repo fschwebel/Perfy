@@ -572,7 +572,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 - Implemented (UIR-40, wire v3 `Timeline` and `Explain`; `pages/timeline.rs`, `lanes.rs`): Measurements' range bar
   (`widgets::range_bar`, LUI-40: presets of 15 min to 30 days without "All", "Custom" up to 31 days, Earlier and
   Later by half the range, Zoom out, Back, Now, Follow live, Refresh, the same keys; per second up to 6 h, per
-  minute beyond), a workload filter, shading by confidence and "Details" (DEC-131, TIMELINE-TOGGLES: a toggle button first in the Workload row, "Details: off" or "Details: on", a button with a toggled state for AccessKit, followed by a small gap; DETAILS-TOGGLE: on, it is drawn in the selection style (filled with the selection colour, as the selected range button is), off, as a framed button with the inactive fill, strong text in both, at least 4.5:1 on the fill in both themes (`details_look`; tests `timeline` `the_details_toggle_differs_on_and_off_and_keeps_its_contrast`, `ui_timeline` `the_details_toggle_is_filled_when_on_and_framed_when_off_in_both_themes`); "Shade by confidence" is the row's check box; both off by default, each kept in ui.toml `[timeline]` as `details = true` and `shade = true`, an absent key meaning off, so an older file opens with both off; details off, only the Workload, Limited by and Not recorded lanes; on, also the resource lanes, the tag lanes and Events); lanes for workload (neutral, the
+  minute beyond), a workload filter, shading by confidence and "Details" (DEC-131, TIMELINE-TOGGLES: a toggle button first in the Workload row, "Details: off" or "Details: on", a button with a toggled state for AccessKit, followed by a small gap; DETAILS-TOGGLE: on, it is drawn in the selection style (filled with the selection colour, as the selected range button is), off, as a framed button with the inactive fill, strong text in both, at least 4.5:1 on the fill in both themes (`details_look`; tests `timeline` `the_details_toggle_differs_on_and_off_and_keeps_its_contrast`, `ui_timeline` `the_details_toggle_is_filled_when_on_and_framed_when_off_in_both_themes`); "Shade by confidence" is the row's check box; both off by default, each kept in ui.toml `[timeline]` as `details = true` and `shade = true`, an absent key meaning off, so an older file opens with both off; details off, only the Workload, Limited by and Not recorded lanes; on, also the resource lanes, the score lanes (item 283), the tag lanes and Events); lanes for workload (neutral, the
   name in the bar), limiter (by resource family, see below), each resource with an ON second (the reply carries ON and dominant, not S̃: solid
   dominant, light on), one lane per tag named in words, events and unrecorded seconds, with a legend; a click or
   Enter explains one second (a worded summary, then the reply's text lines collapsed, in local time; one Explain
@@ -682,6 +682,21 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   visible range and "No workload"; the next lists the families, the states and the roles of the resource lanes.
   Tests: `palette` `the_family_colours_stay_apart_contrast_and_avoid_the_status_hues`
   (colour-vision simulation, contrast against the plot, status hues), `timeline` `lane_colours_follow_the_resource_family`.
+- Score lanes (item 283, SCORE-LANES, `timeline/score_lanes.rs`): with "Details" on, one heat lane per resource of
+  the stored saturation score (`label.score.*`), "GPU score", "VRAM score", ..., in the catalogue order of the
+  Saturation rows, after the resource lanes and before the tag lanes. They are read with `QuerySeries` over the
+  range shown (requests of at most 64 series, one column per point of the plot and at most one per second up to
+  6 h, per minute beyond: the Timeline's own resolution), asked again when the range changes; with Details off
+  nothing is asked. Each column takes the resource's family colour (DEC-130), more opaque the higher its highest
+  score (in tenths; touching columns of one level are one segment); a column without a finite value or under 0.05
+  is not drawn, a score out of 0-1 is clamped. The lane's name has the meaning on hover ("saturation score, 0 to 1,
+  not a utilisation, the highest of each column; darker is higher"); hovering a lane names the value under the
+  pointer first ("GPU score: 0.97", or "GPU score: highest 0.97 over 13:30:00–13:30:04" for a longer column). The
+  legend adds "Score lanes: Low score, Score 1" while they are drawn. The text equivalent is the lane names and
+  the Explain panel's Saturation rows of the second explained. A failed read says so in one line ("Bottlenecks
+  scores status") and the other lanes stay. The gallery's scene `timeline-full-details` shows them. Tests:
+  `timeline::score_lanes::tests`; `ui_timeline` `score_lanes_appear_with_details_on_only_in_both_themes`,
+  `a_score_lane_names_its_value_on_hover`, `absurd_or_absent_scores_keep_the_page_rendering`.
 - Strip selector (TL-AGG): "Per second", "1 min", "5 min", "30 min" under the range bar. "Per second" asks the service
   per second and is offered for ranges up to 6 h (disabled, with the reason as hover text, beyond); the default is per
   second up to 6 h, else 1 min, and the choice is kept for the session only. The other sizes ask per minute; 5 and

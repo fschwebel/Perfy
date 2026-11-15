@@ -642,7 +642,10 @@ impl App {
                         .accept(request, &result, &self.model.series)
                     {
                         Next::NotOurs => {
-                            self.history.accept(request, &result);
+                            // Item 283: the score lanes of Bottlenecks, else the History page.
+                            if !self.timeline.score_lanes.accept(request, &result) {
+                                self.history.accept(request, &result);
+                            }
                         }
                         Next::Taken => {}
                         Next::AskMinute(at) => scores::ask(self, at, Scope::Minute),

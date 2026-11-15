@@ -482,6 +482,39 @@ impl DataSource for Labelled {
             .expect("lock")
             .label_queries
             .push(q.clone());
+        if q.px > 1 {
+            // Item 283: a range in columns (the score lanes), each the record of its middle second.
+            let span = q.to.micros() - q.from.micros();
+            let px = i64::from(q.px);
+            let series = q
+                .ids
+                .iter()
+                .map(|id| {
+                    let metric = self
+                        .label_desc(*id)
+                        .map(|d| d.key.metric.as_str().to_owned());
+                    let columns = (0..px)
+                        .filter_map(|c| {
+                            let mid = q.from.micros() + span * (2 * c + 1) / (2 * px);
+                            let second = mid.div_euclid(1_000_000) * 1_000_000;
+                            let v = self.records.get(&second)?.value(metric.as_deref()?)?;
+                            let mut col = column(v);
+                            col.index = u16::try_from(c).ok()?;
+                            Some(col)
+                        })
+                        .collect();
+                    perfy_wire::ui::SeriesEnvelope {
+                        id: *id,
+                        columns,
+                        gaps: Vec::new(),
+                    }
+                })
+                .collect();
+            return Ok(SeriesData {
+                tier: perfy_wire::ui::Tier::Raw,
+                series,
+            });
+        }
         // A second without a raw record but with a minute's means: the store answers from the minute tier.
         let raw = self.records.get(&q.from.micros());
         let minute = self
@@ -3207,15 +3240,20 @@ fn a_parked_group_is_worded_by_the_cpu_in_both_themes() {
 
 /// `seconds()` with its limited run on the discrete GPU, gaming, and every second of it stored as `gpu_second`.
 fn gpu_source(look: Look) -> Harness<'static, App> {
+    gpu_source_asked(look).0
+}
+
+/// [`gpu_source`] with what the collector was asked.
+fn gpu_source_asked(look: Look) -> (Harness<'static, App>, Arc<Mutex<Asked>>) {
     let mut reply = seconds();
     reply.runs[2].limiter = Some(name("GPU 1002:7550"));
     reply.runs[2].workload = Some(2);
-    let (mut source, _) = Labelled::new(reply);
+    let (mut source, asked) = Labelled::new(reply);
     source.inner = trace_source().with_inventory(gpu_inventory());
     for s in 64..180 {
         source.records.insert(t(s).micros(), gpu_second());
     }
-    timeline_harness(source, look)
+    (timeline_harness(source, look), asked)
 }
 
 /// Explains the second `s` of the fixtures, as "What limited this?" does.
@@ -3460,4 +3498,143 @@ fn the_why_line_and_the_tags_come_from_the_record_in_both_themes() {
         );
         assert!(!has_value(&h, "Explain reason"), "the why line replaces it");
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Item 283: the score lanes.
+
+/// The lane names of the plot, top to bottom, as their label nodes give them.
+fn all_lane_names(h: &Harness<'static, App>) -> Vec<String> {
+    let plot = h.get_by_label("Bottlenecks lanes").rect();
+    let mut names: Vec<(f32, String)> = h
+        .query_all_by_role(egui::accesskit::Role::Label)
+        .filter(|n| n.rect().right() <= plot.left() + 0.5 && n.rect().top() >= plot.top() - 1.0)
+        .filter(|n| n.rect().bottom() <= plot.bottom() + 1.0)
+        .filter_map(|n| Some((n.rect().top(), n.value()?)))
+        .collect();
+    names.sort_by(|a, b| a.0.total_cmp(&b.0));
+    names.into_iter().map(|(_, n)| n).collect()
+}
+
+/// Item 283: with Details on, one score lane per resource with a score in the range, in the catalogue order, after
+/// the resource lanes and before the events and the last lane; none with Details off, which asks nothing. The
+/// request takes at most 64 series, one column per point of the plot. In both themes.
+#[test]
+fn score_lanes_appear_with_details_on_only_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut h, queries) = gpu_source_asked(look);
+        let lane_queries = |q: &Arc<Mutex<Asked>>| {
+            q.lock()
+                .expect("lock")
+                .label_queries
+                .iter()
+                .filter(|q| q.px > 1)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            lane_queries(&queries).is_empty(),
+            "nothing asked with Details off"
+        );
+        assert!(all_lane_names(&h).iter().all(|n| !n.ends_with(" score")));
+        show_details(&mut h);
+        h.run_steps(3);
+        let asked = lane_queries(&queries);
+        assert!(!asked.is_empty(), "the scores of the range are asked");
+        assert!(
+            asked
+                .iter()
+                .all(|q| q.ids.len() <= 64 && q.from == t(0) && q.to == t(240))
+        );
+        let names = all_lane_names(&h);
+        // The lane after the resource lanes, in the catalogue order; a long name is cut with an ellipsis.
+        let scores: Vec<&String> = names
+            .iter()
+            .skip_while(|n| *n != "Network")
+            .skip(1)
+            .take_while(|n| *n != "Events")
+            .collect();
+        let expected = [
+            "CPU (all cores) score",
+            "CPU (single thread) score",
+            "Memory score",
+            "GPU score",
+            "VRAM score",
+            "Commit charge score",
+        ];
+        assert_eq!(scores.len(), expected.len(), "{names:?}");
+        for (shown, full) in scores.iter().zip(expected) {
+            assert!(
+                full.starts_with(shown.trim_end_matches('\u{2026}')),
+                "{shown} for {full}"
+            );
+        }
+        let events = names.iter().position(|n| n == "Events").expect("events");
+        let last_score = names
+            .iter()
+            .rposition(|n| n.contains(" sc"))
+            .expect("a score lane");
+        assert!(last_score < events, "{names:?}");
+    }
+}
+
+/// Item 283: hovering a score lane names the score under the pointer.
+#[test]
+fn a_score_lane_names_its_value_on_hover() {
+    let mut h = gpu_source(DARK);
+    show_details(&mut h);
+    h.run_steps(3);
+    let names = all_lane_names(&h);
+    let lane = names
+        .iter()
+        .position(|n| n == "GPU score")
+        .expect("the GPU's lane");
+    let plot = h.get_by_label("Bottlenecks lanes").rect();
+    // The reply covers 240 s; the second 120 is GPU-limited.
+    let p = egui::pos2(
+        plot.left() + plot.width() * 120.0 / 240.0,
+        plot.top() + 16.0 + 18.0 * lane as f32 + 9.0,
+    );
+    hover_at(&mut h, p);
+    let value = profile(DARK).number(0.97, 2);
+    assert!(
+        shows(&h, &format!("GPU score: {value}"))
+            || shows(&h, &format!("GPU score: highest {value}")),
+        "the hover names the score"
+    );
+}
+
+/// Item 283, section 15: scores that are not finite, negative or huge draw nothing or a clamped column, and the
+/// page keeps rendering; a range without scores has no score lane.
+#[test]
+fn absurd_or_absent_scores_keep_the_page_rendering() {
+    let (mut source, _) = Labelled::new(seconds());
+    for s in 64..180 {
+        let mut odd = gpu_second();
+        odd.resources = vec![
+            ("cpu_all", f32::NAN, 0.0),
+            ("cpu_1t", f32::INFINITY, 1.0),
+            ("mem", -5.0, 0.0),
+            ("gpu", 1.0e30, 3.0),
+        ];
+        source.records.insert(t(s).micros(), odd);
+    }
+    let mut h = timeline_harness(source, DARK);
+    show_details(&mut h);
+    h.run_steps(3);
+    let names = all_lane_names(&h);
+    let scores: Vec<&String> = names.iter().filter(|n| n.contains(" sc")).collect();
+    assert_eq!(scores.len(), 1, "{names:?}");
+    assert_eq!(scores[0], "GPU score");
+    // No score in the range at all: no score lane, and the page renders.
+    let mut empty = seconds();
+    empty.from = t(1000);
+    empty.to = t(1240);
+    let (mut source, _) = Labelled::new(empty);
+    source.records.insert(t(100).micros(), gpu_second());
+    let mut h = timeline_harness(source, DARK);
+    show_details(&mut h);
+    h.run_steps(3);
+    assert!(all_lane_names(&h).iter().all(|n| !n.contains(" sc")));
+    assert!(has_value(&h, "Visible period"));
 }

@@ -460,6 +460,20 @@ fn scenes() -> Vec<Scene> {
                 "Bottlenecks, last hour: game, capped and build runs, episodes, sessions, a mark; the second in the middle explained",
             )
         },
+        Scene {
+            actions: &[
+                Action::Click("Details: off"),
+                Action::Click("Bottlenecks lanes"),
+            ],
+            scroll: false,
+            ..scene(
+                Timeline,
+                "timeline",
+                Full,
+                "full-details",
+                "Bottlenecks with Details on: the resource, score, tag and events lanes; the second in the middle explained",
+            )
+        },
         scene(
             Sessions,
             "sessions",

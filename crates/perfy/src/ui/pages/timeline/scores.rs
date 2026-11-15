@@ -309,7 +309,7 @@ pub struct Saturation {
 
 /// The place of a resource in the catalogue order: CPU (all cores), CPU (single thread), memory, each GPU and its
 /// VRAM, then the others by kind and entity.
-fn catalogue_rank(kind: ResourceKind, entity: &EntityKey) -> (u8, String, u8) {
+pub(super) fn catalogue_rank(kind: ResourceKind, entity: &EntityKey) -> (u8, String, u8) {
     let e = entity.as_str().to_owned();
     match kind {
         ResourceKind::CpuAll => (0, String::new(), 0),

@@ -1,0 +1,279 @@
+//! The score lanes of Bottlenecks (ui.md §3.3, item 283): with "Details" on, one heat lane per resource of the
+//! saturation score S̃ the classifier stores each second (`label.score.*`), read with `QuerySeries` over the range
+//! shown, in requests of at most [`MAX_QUERY_IDS`] series and one column per point of the plot (at most one per second
+//! up to 6 h, one per minute beyond, the Timeline's own resolution). Each column is drawn in the resource's family
+//! colour (DEC-130), more opaque the higher its highest score; the lane's hover text gives the value under the
+//! pointer. The Explain panel's Saturation rows are the text equivalent of the second explained.
+//!
+//! Every value read from the pipe may be absent, NaN, infinite or out of range: a column without a finite value is
+//! not drawn and a score is clamped to 0-1 (section 15 of AGENTS.md).
+
+use super::scores::{self, resource_name};
+use crate::ui::app::App;
+use crate::ui::device_names::DeviceNames;
+use crate::ui::format::FormatProfile;
+use crate::ui::lanes::{Fill, Lane, Segment};
+use crate::ui::model::SeriesInfo;
+use crate::ui::source::{Command, SourceError};
+use perfy_analyze::record::resource_metric;
+use perfy_analyze::score::ResourceKind;
+use perfy_model::identity::{EntityKey, SeriesId};
+use perfy_model::time::Timestamp;
+use perfy_wire::timeline::TimelinePer;
+use perfy_wire::ui::{Column, MAX_QUERY_IDS, MAX_QUERY_PX, SeriesData, SeriesQuery};
+use std::collections::BTreeMap;
+
+/// The range and the columns of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Key {
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub px: u16,
+}
+
+/// The columns of one series.
+type Columns = Vec<(SeriesId, Vec<Column>)>;
+
+#[derive(Debug, Clone)]
+struct Asked {
+    key: Key,
+    pending: Vec<u64>,
+    parts: Columns,
+}
+
+/// The scores of the range shown: the request in flight, the last complete answer and the last error.
+#[derive(Debug, Clone, Default)]
+pub struct ScoreLanes {
+    asked: Option<Asked>,
+    pub data: Option<(Key, Columns)>,
+    pub error: Option<SourceError>,
+}
+
+/// The lowest opacity of a drawn column; a score under [`FAINT`] is not drawn.
+const FLOOR: f32 = 0.15;
+const FAINT: f32 = 0.05;
+
+/// The columns asked for a range of `seconds` at `per`, on a plot `width` points wide: one per point, at most one
+/// per second (per second) or per minute (per minute), at least one, at most the wire's [`MAX_QUERY_PX`].
+pub fn columns_for(seconds: i64, per: TimelinePer, width: f32) -> u16 {
+    let units = match per {
+        TimelinePer::Second => seconds,
+        TimelinePer::Minute => seconds / 60,
+    };
+    let points = if width.is_finite() {
+        width.round() as i64
+    } else {
+        1
+    };
+    let px = units.min(points).clamp(1, i64::from(MAX_QUERY_PX));
+    u16::try_from(px).unwrap_or(MAX_QUERY_PX)
+}
+
+impl ScoreLanes {
+    /// Takes an answer to a request of the lanes; `false` when it is not one (an older request included).
+    pub fn accept(&mut self, request: u64, result: &Result<SeriesData, SourceError>) -> bool {
+        let Some(asked) = self.asked.as_mut() else {
+            return false;
+        };
+        let Some(i) = asked.pending.iter().position(|r| *r == request) else {
+            return false;
+        };
+        asked.pending.swap_remove(i);
+        match result {
+            Ok(d) => asked
+                .parts
+                .extend(d.series.iter().map(|e| (e.id, e.columns.clone()))),
+            Err(e) => {
+                self.asked = None;
+                self.error = Some(e.clone());
+                return true;
+            }
+        }
+        if asked.pending.is_empty()
+            && let Some(done) = self.asked.take()
+        {
+            self.error = None;
+            self.data = Some((done.key, done.parts));
+        }
+        true
+    }
+
+    /// The key asked or answered last.
+    fn last_key(&self) -> Option<Key> {
+        self.asked
+            .as_ref()
+            .map(|a| a.key)
+            .or_else(|| self.data.as_ref().map(|(k, _)| *k))
+    }
+}
+
+/// Asks the scores of `key` unless they were asked last; nothing when the catalogue holds no score series.
+pub fn ask(app: &mut App, key: Key) {
+    if app.timeline.score_lanes.last_key() == Some(key) {
+        return;
+    }
+    let ids: Vec<SeriesId> = app
+        .model
+        .series
+        .values()
+        .filter(|s| s.metric().starts_with("label.score."))
+        .map(|s| s.id)
+        .collect();
+    if ids.is_empty() || key.to <= key.from {
+        return;
+    }
+    let mut pending = Vec::new();
+    for chunk in ids.chunks(MAX_QUERY_IDS) {
+        let request = app.request_id();
+        pending.push(request);
+        app.send(Command::Query {
+            request,
+            query: SeriesQuery {
+                ids: chunk.to_vec(),
+                from: key.from,
+                to: key.to,
+                px: key.px,
+            },
+        });
+    }
+    app.timeline.score_lanes.asked = Some(Asked {
+        key,
+        pending,
+        parts: Vec::new(),
+    });
+}
+
+/// One score lane: the lane, and the values to name under the pointer.
+#[derive(Debug, Clone)]
+pub struct ScoreLane {
+    pub lane: Lane,
+    pub name: String,
+    key: Key,
+    columns: Vec<Column>,
+}
+
+impl ScoreLane {
+    /// The hover line at `t` (µs): "GPU score: 0.97" for a column of one second, "GPU score: highest 0.97 over
+    /// 11:30:00–11:30:04" for a longer one; `None` outside its columns.
+    pub fn value_at(&self, t: i64, p: &FormatProfile, dated: bool) -> Option<String> {
+        let span = self.key.to.micros().saturating_sub(self.key.from.micros());
+        if span <= 0 {
+            return None;
+        }
+        let px = i64::from(self.key.px.max(1));
+        let offset = t.checked_sub(self.key.from.micros())?;
+        if offset < 0 || offset >= span {
+            return None;
+        }
+        let index = offset.saturating_mul(px) / span;
+        let c = self.columns.iter().find(|c| i64::from(c.index) == index)?;
+        let v = finite(c.max)?;
+        let (a, b) = column_span(self.key, c.index);
+        let value = p.number(f64::from(v), 2);
+        if b.micros_since(a) <= 1_000_000 {
+            Some(format!("{}: {value}", self.name))
+        } else {
+            Some(format!(
+                "{}: highest {value} over {}",
+                self.name,
+                super::span_text(p, a, b, dated)
+            ))
+        }
+    }
+}
+
+/// A score read from the pipe, clamped to 0-1; `None` when not finite.
+fn finite(v: f32) -> Option<f32> {
+    v.is_finite().then(|| v.clamp(0.0, 1.0))
+}
+
+/// The time span of column `index` of `key`.
+fn column_span(key: Key, index: u16) -> (Timestamp, Timestamp) {
+    let span = i128::from(key.to.micros()) - i128::from(key.from.micros());
+    let px = i128::from(key.px.max(1));
+    let at = |i: i128| {
+        let t = i128::from(key.from.micros()) + span * i / px;
+        Timestamp::from_micros(i64::try_from(t).unwrap_or(i64::MAX))
+    };
+    (at(i128::from(index)), at(i128::from(index) + 1))
+}
+
+/// The score lanes of `data`, in the catalogue order of their resources (`series` names them), each a column per
+/// segment in its family colour, more opaque the higher its highest score. A series without a drawn column has no
+/// lane.
+pub fn lanes(
+    data: &(Key, Columns),
+    series: &BTreeMap<SeriesId, SeriesInfo>,
+    devices: &DeviceNames,
+    dark: bool,
+) -> Vec<ScoreLane> {
+    let (key, columns) = data;
+    let mut found: Vec<(ResourceKind, EntityKey, &Vec<Column>)> = columns
+        .iter()
+        .filter_map(|(id, cols)| {
+            let info = series.get(id)?;
+            let (kind, role) = resource_metric(info.metric())?;
+            (!role).then(|| (kind, info.desc.key.entity.clone(), cols))
+        })
+        .collect();
+    found.sort_by_key(|(k, e, _)| scores::catalogue_rank(*k, e));
+    let several = |kind: ResourceKind| found.iter().filter(|(k, _, _)| *k == kind).count() > 1;
+    let mut out = Vec::new();
+    for (kind, entity, cols) in &found {
+        let colour = scores::row_colour(*kind, dark);
+        // Touching columns of the same level (tenths) are one segment: fewer shapes, and no seams between
+        // translucent columns on a scaled display.
+        let mut segments: Vec<(i64, i64, u8)> = Vec::new();
+        for c in cols.iter().filter(|c| c.index < key.px) {
+            let Some(v) = finite(c.max).filter(|v| *v >= FAINT) else {
+                continue;
+            };
+            let level = (v * 10.0).round() as u8;
+            let (a, b) = column_span(*key, c.index);
+            match segments.last_mut() {
+                Some(last) if last.1 == a.micros() && last.2 == level => last.1 = b.micros(),
+                _ => segments.push((a.micros(), b.micros(), level)),
+            }
+        }
+        let segments: Vec<Segment> = segments
+            .into_iter()
+            .map(|(from, to, level)| Segment {
+                from,
+                to,
+                fill: Fill::Solid(
+                    colour.gamma_multiply(FLOOR + (1.0 - FLOOR) * f32::from(level) / 10.0),
+                ),
+                text: None,
+            })
+            .collect();
+        if segments.is_empty() {
+            continue;
+        }
+        let full = resource_name(*kind, entity, devices);
+        let short = if several(*kind) {
+            full.clone()
+        } else {
+            crate::ui::glossary::resource(*kind).to_owned()
+        };
+        let name = format!("{short} score");
+        out.push(ScoreLane {
+            lane: Lane {
+                name: name.clone(),
+                hover: Some(format!(
+                    "{full}: saturation score, 0 to 1 (not a utilisation), the highest of each column; darker is \
+                     higher"
+                )),
+                segments,
+                ..Lane::default()
+            },
+            name,
+            key: *key,
+            columns: (*cols).clone(),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "score_lanes_tests.rs"]
+mod tests;

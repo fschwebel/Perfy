@@ -57,6 +57,7 @@ use perfy_wire::timeline::{
     TimelineRequest, TimelineRun,
 };
 
+pub mod score_lanes;
 pub mod scores;
 
 const SECOND_US: i64 = 1_000_000;
@@ -574,6 +575,8 @@ pub struct TimelineState {
     pub explain: Option<ExplainView>,
     /// The stored record of the explained second (item 282).
     pub second: scores::SecondRecord,
+    /// The score lanes of the range shown, with Details on (item 283).
+    pub score_lanes: score_lanes::ScoreLanes,
     /// The devices of the latest inventory, which name the GPU and disk lanes (LUI-07).
     pub devices: DeviceNames,
 }
@@ -620,6 +623,7 @@ impl Default for TimelineState {
             explain_pending: None,
             explain: None,
             second: scores::SecondRecord::default(),
+            score_lanes: score_lanes::ScoreLanes::default(),
             devices: DeviceNames::default(),
         }
     }
@@ -2235,10 +2239,19 @@ fn hover_text(
     strips: &[Strip],
     (lane, t): (usize, i64),
     p: &FormatProfile,
-    (devices, stopped): (&DeviceNames, Option<Timestamp>),
+    (devices, stopped, scored): (
+        &DeviceNames,
+        Option<Timestamp>,
+        &[(usize, score_lanes::ScoreLane)],
+    ),
 ) -> Option<String> {
     let dated = dated(p, reply.from, reply.to);
     let at = Timestamp::from_micros(t);
+    // Item 283: a score lane names the score under the pointer first.
+    let score = scored
+        .iter()
+        .find(|(i, _)| *i == lane)
+        .and_then(|(_, s)| s.value_at(t, p, dated));
     // TL-AGG: the lanes of a strip size hover its bin: the limiter and workload lanes list the shares of the bin's
     // recorded seconds, the last lane (not recorded, or filtered out) the share no run records.
     let strip = strip_at(strips, t);
@@ -2282,6 +2295,9 @@ fn hover_text(
                 .filter(|m| (m.at - t).abs() <= near)
                 .map(|m| m.text.clone()),
         );
+    }
+    if let Some(score) = score {
+        lines.insert(0, score);
     }
     Some(lines.join("\n"))
 }
@@ -2543,7 +2559,46 @@ fn lanes_part(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply) {
     } else {
         Vec::new()
     };
-    let lanes = build_lanes(reply, &app.timeline, &colours, &strips);
+    let mut lanes = build_lanes(reply, &app.timeline, &colours, &strips);
+    // Item 283: with Details on, the score lanes after the resource lanes (before the tags, the events and the
+    // last lane), at one column per point of the plot.
+    let scored: Vec<(usize, score_lanes::ScoreLane)> = if app.timeline.details {
+        let width = ui.available_width() * (1.0 - lanes::LABEL_SHARE);
+        let seconds = reply.to.micros_since(reply.from) / SECOND_US;
+        let key = score_lanes::Key {
+            from: reply.from,
+            to: reply.to,
+            px: score_lanes::columns_for(seconds, reply.per, width),
+        };
+        score_lanes::ask(app, key);
+        let made = app
+            .timeline
+            .score_lanes
+            .data
+            .as_ref()
+            .map(|d| score_lanes::lanes(d, &app.model.series, &app.timeline.devices, colours.dark))
+            .unwrap_or_default();
+        let at = lanes.len().saturating_sub(2 + tag_codes(reply).len());
+        made.into_iter()
+            .enumerate()
+            .map(|(i, s)| {
+                lanes.insert(at + i, s.lane.clone());
+                (at + i, s)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if app.timeline.details
+        && let Some(e) = &app.timeline.score_lanes.error
+    {
+        widgets::named_value(
+            ui,
+            "Bottlenecks scores status",
+            &e.page_text("The saturation scores of the range could not be loaded"),
+            false,
+        );
+    }
     let view = lanes::View {
         from: reply.from.micros(),
         to: reply.to.micros(),
@@ -2612,12 +2667,12 @@ fn lanes_part(ui: &mut egui::Ui, app: &mut App, reply: &TimelineReply) {
             &strips,
             at,
             &p,
-            (&app.timeline.devices, stopped),
+            (&app.timeline.devices, stopped, &scored),
         )
     {
         out.response.on_hover_text_at_pointer(text);
     }
-    legend(ui, reply, &colours);
+    legend(ui, reply, &colours, !scored.is_empty());
     ui.add_space(4.0);
     widgets::named_value(ui, "Bottlenecks cursor", &value, false);
     period_widget(ui, &period_block(reply, &p, &app.timeline.devices));
@@ -2674,7 +2729,7 @@ fn legend_entry(ui: &mut egui::Ui, fill: Fill, name: &str, colour: &str) {
 
 /// The legend under the lanes: the resource families of the Limited by and resource lanes (DEC-130), the neutral
 /// fills of the states, and the roles of the resource lanes.
-fn legend(ui: &mut egui::Ui, reply: &TimelineReply, c: &Colours) {
+fn legend(ui: &mut egui::Ui, reply: &TimelineReply, c: &Colours, scores: bool) {
     // LC-17: the Workload lane's colours, for the workloads of the visible range, and its empty seconds.
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Workload:").weak());
@@ -2740,6 +2795,26 @@ fn legend(ui: &mut egui::Ui, reply: &TimelineReply, c: &Colours) {
             (Fill::Solid(Color32::TRANSPARENT), "Off", "empty"),
         ] {
             legend_entry(ui, fill, name, colour);
+        }
+        // Item 283: the score lanes, while drawn.
+        if scores {
+            ui.separator();
+            ui.label(RichText::new("Score\u{a0}lanes:").weak());
+            let family = palette::Family::Gpu.colour(false, c.dark);
+            for (fill, name, colour) in [
+                (
+                    Fill::Solid(family.gamma_multiply(0.3)),
+                    "Low score",
+                    "faint, in the family colour",
+                ),
+                (
+                    Fill::Solid(family),
+                    "Score 1",
+                    "solid, in the family colour",
+                ),
+            ] {
+                legend_entry(ui, fill, name, colour);
+            }
         }
     });
 }
