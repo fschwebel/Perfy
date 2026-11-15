@@ -2,7 +2,7 @@ Telemetry advice as of 2026-10-04; data 2026-09-27T12:00:00Z to 2026-10-04T12:00
 Per workload: free fixes first (by score), then purchases; purchases only once the evidence minimum is met.
 
 GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
-  Evidence minimum ≥ 3 sessions and ≥ 3 h: met
+  Evidence minimum ≥ 3 sessions and ≥ 3 h on ≥ 2 days: met
   States: LIMITED 40.6 %, CAPPED 40.0 %, UNCONSTRAINED 19.4 %
   Limiters (dominant share): GPU 1002:7550 30.0 %, DISK WDC WD60EZAZ-00SF3B0 5.6 %, CPU_1T 5.0 %
   Frame rate: median session p50 60.0 fps, lowest p1 41.0 fps
@@ -10,6 +10,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
     Frames missed the display refresh and waited for the next one in 11 % of 16 h of gaming over 4 days: with vsync on, a frame that is a little late is shown a whole refresh later, so the frame rate drops in steps. Perfy is confident: the readings behind this were clear.
     Evidence:
       - telemetry label.tags: frames held to the next refresh 11 % of gaming time
+      - telemetry recurrence: frames were held to the next refresh for 10 min or more on 4 days (2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
     Free fixes:
       1. Lower the graphics settings until frames stay within one refresh period.
@@ -21,6 +22,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
     Evidence:
       - telemetry label.role.vram: graphics memory full 6.2 % of gaming time
       - telemetry label.tags: spilled to system memory 2.1 % of gaming time
+      - telemetry recurrence: the graphics memory was full for 10 min or more on 4 days (2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
     Missing:
       - GPU memory of the game's main process (gpu.proc.*) during gaming sessions (VRAM sizing)
@@ -36,6 +38,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
       - when: no episode stored
       - telemetry label.role.disk: hard disk limited 5.6 % of gaming time
       - telemetry label.tags: stutter while loading from the disk 3 min while gaming
+      - telemetry recurrence: a hard disk limited the game or it stuttered while loading for 1 min or more on 4 days (2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
     Free fixes:
       1. Move the games installed on the hard disk to an SSD.
@@ -66,6 +69,7 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
     Evidence:
       - telemetry label.role.cpu_all: all cores limited 70 % of compiling time
       - telemetry workload_session.top: compilers among the busiest programs, without a compiler cache: cl.exe
+      - telemetry recurrence: every core limited compiling for 10 min or more on 6 days (last: 2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
       1. Use a compiler cache (sccache, ccache or buildcache) for repeated builds: cl.exe ran without one.
@@ -80,6 +84,7 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
     Evidence:
       - telemetry label.role.cpu_1t: one thread limited 22 % of compiling time
       - telemetry workload_session.top: linkers among the busiest programs: lld-link.exe
+      - telemetry recurrence: one CPU thread limited compiling for 5 min or more on 6 days (last: 2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
       1. Review LTO and the number of codegen units for development builds.
@@ -90,22 +95,26 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
     Defender (MsMpEng.exe) used 12 % of the CPU time during 3.0 h of compiling over 6 days: it scans each file the compiler reads or writes, so the build waits for the scans. Perfy is confident: the readings behind this were clear.
     Evidence:
       - telemetry workload_session.top: MsMpEng.exe 12 % of CPU time over 12 build sessions
+      - telemetry recurrence: builds ran with Defender at 10 % of their CPU time or more for 10 min or more on 6 days (last: 2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
       1. Put the source trees and build outputs on a Dev Drive (Defender performance mode).
       2. Or add Defender exclusions for the build output folders.
     Notes:
       - Perfy never advises disabling Defender: it protects the PC.
-  BUILD.vmcap WSL memory cap reached: advised (cost free, score 0.008, confidence High)
-    The WSL virtual machine reached its memory cap for 3 min while compiling: it then frees memory or swaps inside the virtual machine, which slows the build. Perfy is confident: the readings behind this were clear.
+  BUILD.vmcap WSL memory cap reached: early signal (cost free, score 0.005, confidence Low)
+    The WSL virtual machine reached its memory cap for 3 min while compiling: it then frees memory or swaps inside the virtual machine, which slows the build. Perfy is not sure yet: there is too little data for advice so far.
     Evidence:
       - telemetry label.tags: WSL virtual machine at its memory cap 3 min while compiling
       - inventory wsl.config: absent
+      - telemetry recurrence: the WSL virtual machine was at its memory cap for 1 min or more on 0 days; advice needs 3 days
       - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
       1. Create %USERPROFILE%\.wslconfig with a [wsl2] section and the line memory=48GB: without the file the cap is half of the RAM (32 GiB); this raises it and leaves a quarter of the RAM to Windows.
     Notes:
+      - Not advised yet: the WSL virtual machine was at its memory cap for 1 min or more on 0 days; advice needs 3 days. A single evening or burst is not a pattern.
       - Trend: WSL memory cap reached 2 % of compiling time from 2026-09-29 to 2026-10-01, 2 % from 2026-10-02 to 2026-10-04: steady.
+      - Early signal from 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04: shown as information until it recurs.
 
 AI: 4 sessions, 1.3 h on 4 days, mean confidence 0.82 (High)
   Evidence minimum ≥ 3 sessions and ≥ 1 h: met
@@ -116,6 +125,7 @@ AI: 4 sessions, 1.3 h on 4 days, mean confidence 0.82 (High)
     Evidence:
       - telemetry label.role.mem_bw: memory speed limited 50 % of local AI time (inferred)
       - inventory memory.0.configured_speed: 4800 MT/s: about 76.8 GB/s of dual-channel memory bandwidth
+      - telemetry recurrence: system memory speed limited the model for 5 min or more on 4 days (2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03); advice needs 3 days
       - telemetry data period: 1.3 h of local AI use in 4 sessions on 4 days, 2026-09-30 to 2026-10-03
     After: D2
     Free fixes:
@@ -128,6 +138,7 @@ AI: 4 sessions, 1.3 h on 4 days, mean confidence 0.82 (High)
     Evidence:
       - telemetry label.role.vram: graphics memory full 33 % of local AI time
       - telemetry gpu.vram.dedicated: 14.7 GiB in a typical local AI session, highest 14.7 GiB (adapter level)
+      - telemetry recurrence: the graphics memory was full for 5 min or more on 4 days (2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03); advice needs 3 days
       - telemetry data period: 1.3 h of local AI use in 4 sessions on 4 days, 2026-09-30 to 2026-10-03
     Free fixes:
       1. Use a smaller quantisation or a shorter context.
@@ -143,6 +154,8 @@ Cross-workload:
   X.network Weak Wi-Fi link: advised (cost free, score 0.007, confidence High)
     The Wi-Fi link was weak 4 times (a low signal, or a link speed under half its usual value) while the network limited the PC: transfers waited for the radio link. Confidence high: 4 episodes on 4 days.
     Evidence:
+      - cause: not attributed: Perfy does not measure network use per program; no workload 100 %
+      - when: 4 times on 4 days, 20 min in all; longest 5 min on 2026-10-01 10:00 UTC, 5 min on 2026-10-02 10:00, 5 min on 2026-10-03 10:00
       - telemetry episode.tags: weak Wi-Fi in 4 network episodes on 4 days
       - telemetry data period: 22 h of use on 6 days, 2026-09-29 to 2026-10-04
     After: D7
@@ -157,8 +170,8 @@ Cross-workload:
       - telemetry data period: 22 h of use on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
       1. Check the M.2 heatsink, its thermal pad and the airflow over it.
-  X.hdd Hard disk write slowdown: advised (cost free, score 0.004, confidence High)
-    Long writes to the hard disk WDC WD60EZAZ-00SF3B0 slowed down sharply 2 times: it is an SMR (shingled) disk, which slows down sharply once its write cache is full. Confidence high: 2 episodes on 2 days.
+  X.hdd Hard disk write slowdown: early signal (cost free, score 0.002, confidence Low)
+    Long writes to the hard disk WDC WD60EZAZ-00SF3B0 slowed down sharply 2 times: it is an SMR (shingled) disk, which slows down sharply once its write cache is full. Confidence low: 2 episodes on 2 days, not enough for advice: 2 times on 2 days (2026-09-29 to 2026-10-01), 2 days with 60 s or more, longest 300 s on 2026-09-29; advice needs 3 days with 60 s or more each, or one episode of 10 min.
     Evidence:
       - cause: robocopy.exe 45 % of disk I/O, other 5.0 %, unattributed 50 %; General use 50 %, no workload 50 %
       - when: 2 times on 2 days, 10 min in all; longest 5 min on 2026-09-29 10:00 UTC, 5 min on 2026-10-01 10:00
@@ -168,9 +181,11 @@ Cross-workload:
       - how busy the hard disk was during interactive use (the agent does not report it yet)
     Free fixes:
       1. Move data that is written often or in long runs to an SSD.
-    Purchase (only if the limit remains after the free fixes, cost medium): an SSD, or a CMR hard disk, for data written in long runs
     Sources:
       - fact SMR drive: Western Digital SMR disclosure (2020), as of 2026-10-03, valid until 2027-01-01
+    Notes:
+      - Purchase advice waits for the evidence minimum.
+      - Early signal from 22 h of use on 6 days, 2026-09-29 to 2026-10-04: shown as information until it recurs.
   X.cooling CPU thermal limit: ok (cost -, score 0.155, confidence High)
     The CPU reached its temperature limit and ran below the clock of its first seconds in 27 % of the 2.2 h during which all its cores were busy (by workload: compiling 100 %). This processor boosts until that limit by design; Perfy advises on cooling only when the clock falls 15 % or more below that. Confidence high: 3 days with at least 10 min at the limit.
     Evidence:

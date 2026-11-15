@@ -134,6 +134,95 @@ pub struct CounterSpan {
     pub first_at: Timestamp,
     pub last: u64,
     pub last_at: Timestamp,
+    /// 248 (DEC-205, AR-04): how many times the counter rose between two consecutive samples, and when it last did:
+    /// one rise is one event, two are a recurrence.
+    pub rises: u32,
+    pub last_rise_at: Option<Timestamp>,
+}
+
+/// 248 (DEC-205, AR-04): a day counts for an episode item (weak Wi-Fi, NVMe heat, hard-disk write slowdown) with at
+/// least this many seconds of its episodes [P].
+pub const EPISODE_DAY_SECONDS: u64 = 60;
+/// 248: days with [`EPISODE_DAY_SECONDS`] an episode item needs for advice [P].
+pub const EPISODE_RECURRENCE_DAYS: u32 = 3;
+/// 248: one episode this long is sustained: advice from it alone [P].
+pub const EPISODE_SUSTAINED_SECONDS: u64 = 600;
+
+/// 248 (DEC-205, AR-02, AR-04): a set of episodes summed per UTC day of their start: their count, their days, the days
+/// with [`EPISODE_DAY_SECONDS`] or more of them, the longest, and the first and last start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EpisodeDays {
+    pub episodes: u32,
+    pub days: u32,
+    pub days_long: u32,
+    pub longest: Option<(Timestamp, u64)>,
+    pub first: Option<Timestamp>,
+    pub last: Option<Timestamp>,
+}
+
+impl EpisodeDays {
+    /// The days of episodes given as (start, end); an end before its start counts as 0 s (external input).
+    pub fn of(spans: impl IntoIterator<Item = (Timestamp, Timestamp)>) -> EpisodeDays {
+        let mut per_day: std::collections::BTreeMap<Date, u64> = std::collections::BTreeMap::new();
+        let mut out = EpisodeDays::default();
+        for (start, end) in spans {
+            let seconds = u64::try_from(end.micros_since(start).max(0) / 1_000_000).unwrap_or(0);
+            out.episodes = out.episodes.saturating_add(1);
+            let e = per_day.entry(Date::of(start)).or_default();
+            *e = e.saturating_add(seconds);
+            // Ties: the earliest, so that the order of the input does not change the text.
+            if out
+                .longest
+                .is_none_or(|(t, s)| seconds > s || (seconds == s && start < t))
+            {
+                out.longest = Some((start, seconds));
+            }
+            out.first = Some(out.first.map_or(start, |f| f.min(start)));
+            out.last = Some(out.last.map_or(start, |l| l.max(start)));
+        }
+        out.days = u32::try_from(per_day.len()).unwrap_or(u32::MAX);
+        out.days_long = u32::try_from(
+            per_day
+                .values()
+                .filter(|n| **n >= EPISODE_DAY_SECONDS)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        out
+    }
+
+    /// Whether the episodes recur: [`EPISODE_RECURRENCE_DAYS`] days with [`EPISODE_DAY_SECONDS`] each, or one episode
+    /// of [`EPISODE_SUSTAINED_SECONDS`].
+    pub fn recurs(&self) -> bool {
+        self.days_long >= EPISODE_RECURRENCE_DAYS
+            || self
+                .longest
+                .is_some_and(|(_, s)| s >= EPISODE_SUSTAINED_SECONDS)
+    }
+
+    /// "5 times on 2 days (2026-10-01 to 2026-10-02), 1 day with 60 s or more, longest 90 s on 2026-10-02; advice needs
+    /// 3 days with 60 s or more each, or one episode of 10 min"
+    pub fn text(&self) -> String {
+        let range = match (self.first, self.last) {
+            (Some(f), Some(l)) if Date::of(f) == Date::of(l) => format!(" ({})", Date::of(f)),
+            (Some(f), Some(l)) => format!(" ({} to {})", Date::of(f), Date::of(l)),
+            _ => String::new(),
+        };
+        let longest = self.longest.map_or(String::new(), |(t, s)| {
+            format!(", longest {s} s on {}", Date::of(t))
+        });
+        format!(
+            "{} {} on {} {}{range}, {} {} with {EPISODE_DAY_SECONDS} s or more{longest}; advice needs \
+             {EPISODE_RECURRENCE_DAYS} days with {EPISODE_DAY_SECONDS} s or more each, or one episode of {} min",
+            self.episodes,
+            if self.episodes == 1 { "time" } else { "times" },
+            self.days,
+            if self.days == 1 { "day" } else { "days" },
+            self.days_long,
+            if self.days_long == 1 { "day" } else { "days" },
+            EPISODE_SUSTAINED_SECONDS / 60
+        )
+    }
 }
 
 /// One physical disk: its model (from the entity key `disk/<model>/<serial>`; the serial is never passed) and
@@ -165,6 +254,9 @@ pub struct NetworkSummary {
     /// NET episodes tagged `wifi_degraded` and `wan_bound`; `None` while classifier episodes are not stored.
     pub wifi_degraded_episodes: Option<u32>,
     pub wan_bound_episodes: Option<u32>,
+    /// 248 (DEC-205): the `wifi_degraded` episodes per day, and the window of the stored labels they come from.
+    pub wifi_degraded_days: Option<EpisodeDays>,
+    pub episodes_window: Option<(Timestamp, Timestamp)>,
 }
 
 /// The System-log providers the stability watch reads (advisor.md §5).

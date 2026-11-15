@@ -178,7 +178,13 @@ fn a_replayed_week_gives_build_advice_ai_early_signals_and_cross_workload_items(
         .iter()
         .find(|i| i.rule.id() == "BUILD.cpu")
         .expect("BUILD.cpu");
-    assert_eq!(cpu.phase, Phase::Advised);
+    // 248 (DEC-205): 50 min of builds over 5 days hold under 10 min of all-core time a day: not recurring yet.
+    assert_eq!(cpu.phase, Phase::EarlySignal);
+    assert!(
+        cpu.notes.iter().any(|n| n.starts_with("Not advised yet")),
+        "{:?}",
+        cpu.notes
+    );
     let a = section(Workload::Ai);
     assert!(!a.minimum_met, "6 minutes of AI are below its 1 h minimum");
     assert!(a.items.iter().any(|i| i.rule.id() == "AI.membw"

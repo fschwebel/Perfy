@@ -11061,8 +11061,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   seconds or a ratio (`rg -n "State::Advised|Phase::Advised|COMMIT_HIGH_MIN_SECONDS|RECURRENCE_DAYS"`), and the items
   that name a purchase or a gain (`rg -n "Purchase \{|ceiling = Some"`). Fixed: D4, X.commit (245); GAME.gpu,
   GAME.gpupower, GAME.display, BUILD.cpu, RENDER.cpu's purchase, RENDER.gpu, AI.bandwidth, AI.cpusplit, X.cooling,
-  X.power (247). Open, recorded in the review for their own items: the single-event triggers of D2 SoC voltage
-  (DEC-209), D6 and X.vrm.
+  X.power (247); the recurrence of every remaining workload rule, X.nvme, X.hdd, X.network, X.vrm, D6, D7 and GAME's
+  evidence minimum (248). Open, recorded in the review for its own item: the single-sample trigger of D2 SoC voltage
+  (DEC-209).
 - **Prevention**: a rule reads the setting that explains its condition and reports designed behaviour as
   information (DEC-204); advice needs recurrence on 3 days or one sustained episode, with the thresholds named in
   the item (DEC-205).
@@ -11080,6 +11081,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-15: D4 and X.commit (fixed, item 245).
   - 2026-11-15: GAME.gpu and GAME.display at the refresh rate, GAME.gpupower, BUILD.cpu, RENDER.gpu, AI.bandwidth,
     AI.cpusplit, X.cooling and X.power as advice or with unbounded purchases (fixed, item 247).
+  - 2026-11-15: the workload rules, X.nvme, X.hdd, X.network, X.vrm (idle seconds, 1 s a day), D6 (one CRC
+    increment), D7 (3 episodes in a window it did not name) and GAME's minimum (one evening) advised without
+    recurrence (fixed, item 248); regression tests
+    `advice::workload_rules::policy_tests::one_evening_of_gaming_does_not_meet_the_minimum`,
+    `a_gpu_limit_on_two_days_is_not_advised_and_on_three_days_is`, `the_wsl_cap_once_is_not_advised`,
+    `one_long_render_is_a_sustained_episode`, `idle_prochot_seconds_give_no_board_item`,
+    `an_ai_tag_on_one_day_is_not_advised`, `episode_days_recur_on_three_days_or_one_sustained_episode`;
+    `advice::rules::tests::d6_one_crc_increment_is_a_note_with_its_date_and_a_second_rise_is_advised`,
+    `d7_names_its_window_and_advises_only_a_recurring_weak_link`.
 
 ### BC-2944 A queue between threads emptied only by a step that does not always run
 

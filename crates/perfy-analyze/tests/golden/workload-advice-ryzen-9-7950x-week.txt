@@ -2,7 +2,7 @@ Telemetry advice as of 2026-10-04; data 2026-09-27T12:00:00Z to 2026-10-04T12:00
 Per workload: free fixes first (by score), then purchases; purchases only once the evidence minimum is met.
 
 GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
-  Evidence minimum ≥ 3 sessions and ≥ 3 h: met
+  Evidence minimum ≥ 3 sessions and ≥ 3 h on ≥ 2 days: met
   States: LIMITED 55.0 %, UNCONSTRAINED 45.0 %
   Limiters (dominant share): GPU 1002:7550 30.0 %, CPU_1T 25.0 %
   Frame rate: median session p50 60.0 fps, lowest p1 41.0 fps
@@ -13,6 +13,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
       - when: no episode stored
       - telemetry label.role.cpu_1t: one thread limited 25 % of gaming time
       - telemetry label.tags: the game's threads on both CCDs 10 % of gaming time (inferred from the load of each CCD)
+      - telemetry recurrence: one CPU thread limited the game for 10 min or more on 4 days (2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
     Free fixes:
       1. Lower the settings that load the game's main thread: view distance, crowd and traffic density, simulation and physics detail.
@@ -30,6 +31,7 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
     Evidence:
       - telemetry label.role.cpu_all: all cores limited 70 % of compiling time
       - telemetry workload_session.top: compilers among the busiest programs, without a compiler cache: cl.exe
+      - telemetry recurrence: every core limited compiling for 10 min or more on 6 days (last: 2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
     Missing:
       - fact: CPU line-up for this CPU

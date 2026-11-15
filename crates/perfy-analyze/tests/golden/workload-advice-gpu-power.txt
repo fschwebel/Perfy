@@ -9,6 +9,7 @@ VR: 3 sessions, 3.0 h on 3 days, mean confidence 0.82 (High)
     The GPU limited VR in 60 % of 3.0 h of VR over 3 days: it was busy all of each frame, so the headset's frame rate is what the GPU can draw at this render resolution. Perfy is fairly sure at most: this limit is inferred from other readings, not measured directly.
     Evidence:
       - telemetry label.role.gpu: GPU limited 60 % of VR time
+      - telemetry recurrence: the GPU limited VR for 10 min or more on 3 days (2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 3.0 h of VR in 3 sessions on 3 days, 2026-10-02 to 2026-10-04
     Free fixes:
       1. Lower the VR render resolution or the headset refresh rate.
@@ -28,7 +29,7 @@ VR: 3 sessions, 3.0 h on 3 days, mean confidence 0.82 (High)
       - To undo it, return the power limit slider to its default (Reset in the same page); do so as well if the fans become too loud.
 
 GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
-  Evidence minimum ≥ 3 sessions and ≥ 3 h: met
+  Evidence minimum ≥ 3 sessions and ≥ 3 h on ≥ 2 days: met
   States: LIMITED 70.0 %, UNCONSTRAINED 30.0 %
   Limiters (dominant share): GPU 1002:7550 70.0 %
   Frame rate: median session p50 60.0 fps, lowest p1 41.0 fps

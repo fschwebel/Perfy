@@ -110,13 +110,13 @@ fn gpu_bound_games(n: i64, gpu_share: f64) -> WorkloadTelemetry {
 #[test]
 fn game_needs_both_sessions_and_hours_while_build_needs_either() {
     let game = Minimum::of(Workload::Game).unwrap();
-    assert!(!game.met(3, 2 * HOUR));
-    assert!(!game.met(2, 5 * HOUR));
-    assert!(game.met(3, 3 * HOUR));
+    assert!(!game.met(3, 2 * HOUR, 2));
+    assert!(!game.met(2, 5 * HOUR, 2));
+    assert!(game.met(3, 3 * HOUR, 2));
     let build = Minimum::of(Workload::Build).unwrap();
-    assert!(build.met(10, 0));
-    assert!(build.met(1, 2 * HOUR));
-    assert!(!build.met(9, 2 * HOUR - 1));
+    assert!(build.met(10, 0, 2));
+    assert!(build.met(1, 2 * HOUR, 2));
+    assert!(!build.met(9, 2 * HOUR - 1, 2));
     assert_eq!(Minimum::of(Workload::Media), None);
     assert_eq!(build.text(Workload::Build), "≥ 10 builds or ≥ 2 h");
 }
@@ -431,8 +431,8 @@ fn episodes(kind: ResourceKind, name: &str, tag: Tag, days: &[i64]) -> Vec<Episo
 }
 
 /// H1-05, H1-20, H1-21 (BC-1010, BC-1012): episode items need a few episodes, and stay early signals with confidence
-/// Low until they span two days; one write slowdown or one slow Internet episode gives no item, and a disk is not
-/// called SMR without the facts file saying so.
+/// Low until they recur (248, DEC-205: 3 days with 60 s or more of them, or one of 10 min); one write slowdown or one
+/// slow Internet episode gives no item, and a disk is not called SMR without the facts file saying so.
 #[test]
 fn episode_items_need_several_episodes_on_several_days() {
     let base = || telemetry(vec![agg(Workload::Other, 0, 3600)], Vec::new());
@@ -461,6 +461,21 @@ fn episode_items_need_several_episodes_on_several_days() {
         &[0, 1, 1],
     );
     let a = run(&t, None);
+    let n = item(&a.cross, RuleKey::CrossNvme).expect("NVMe");
+    assert_eq!(n.phase, Phase::EarlySignal, "two days of the three needed");
+    assert!(
+        n.summary
+            .contains("advice needs 3 days with 60 s or more each, or one episode of 10 min"),
+        "{}",
+        n.summary
+    );
+    t.episodes = episodes(
+        ResourceKind::Disk,
+        "Fixture NVMe",
+        Tag::NvmeThermal,
+        &[0, 1, 2],
+    );
+    let a = run(&t, None);
     assert_eq!(
         item(&a.cross, RuleKey::CrossNvme).expect("NVMe").phase,
         Phase::Advised
@@ -475,6 +490,16 @@ fn episode_items_need_several_episodes_on_several_days() {
     t.episodes = episodes(ResourceKind::Disk, "Fixture HDD", Tag::SmrCliff, &[0, 2]);
     let a = run(&t, None);
     let h = item(&a.cross, RuleKey::CrossHdd).expect("HDD item");
+    assert_eq!(
+        (h.phase, h.purchase.is_none()),
+        (Phase::EarlySignal, true),
+        "two days of the three needed"
+    );
+    // 248 (DEC-205): one sustained slowdown of 10 min recurs on its own.
+    t.episodes[1].end = Timestamp::from_secs(NOW - 2 * DAY + 600);
+    let a = run(&t, None);
+    let h = item(&a.cross, RuleKey::CrossHdd).expect("HDD item");
+    assert_eq!(h.phase, Phase::Advised, "one sustained episode");
     assert!(!h.summary.contains("SMR"), "{}", h.summary);
     assert!(
         h.actions.iter().all(|x| !x.contains("CMR")),

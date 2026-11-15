@@ -232,6 +232,22 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 - D: holds games on an SMR drive (rated workload < 55 TB/year). Telemetry rules (`stutter_disk`, DISK D: during GAME,
   `smr_cliff`) decide whether moving games to NVMe is advised.
 - The CRC count of 12 may be historical; an increase while Perfy is monitoring suggests the SATA cable or connection.
+- Recurrence (248, DEC-205, AR-04): the collector counts the rises of `disk.crc_errors` between consecutive samples
+  (`CounterSpan::rises`, `last_rise_at`; a fall, a counter reset, is no rise). One rise is one event (a loose cable
+  or a single disturbance): watching, with the note "<model> rose once, from 746 to 747, on 2026-10-03: one event
+  ...; Perfy advises a check of the cable if it rises again". Advised from `D6_RISES` (2) separate rises, the summary
+  naming them and the date of the last. A rate is not used: one rise of many errors is still one event.
+
+### D7 Network
+
+- No advice from the link type alone. `wifi_degraded` episodes lead to wired advice; `wan_bound` leads to "ISP limit"
+  and never to Ethernet advice.
+- Window and recurrence (248, DEC-205, AR-02, AR-04): the evidence names the window of the stored labels the
+  episodes come from (`NetworkSummary::episodes_window`, the 30-day telemetry window; the interface and its RSSI
+  stay over the last 24 h) and the episodes per day (`EpisodeDays`: count, days, days with 60 s or more, longest,
+  first and last). Advice needs at least 3 episodes and their recurrence: 3 days with 60 s or more of them
+  (`EPISODE_DAY_SECONDS`, `EPISODE_RECURRENCE_DAYS`), or one episode of 10 min (`EPISODE_SUSTAINED_SECONDS`); weak
+  links that do not recur give ok with "not often enough for advice" and the thresholds.
 
 ### D7 Network
 
@@ -492,7 +508,7 @@ GPU's `off` replaced by the discrete GPU's `on`) is not cited.
 
 | Workload | Minimum evidence for normal advice |
 |---|---|
-| GAME | ≥ 3 sessions / 3 h |
+| GAME | ≥ 3 sessions / 3 h on ≥ 2 days (248, DEC-205: one evening cannot meet it) |
 | BUILD | ≥ 10 builds or 2 h |
 | AI | ≥ 3 sessions / 1 h |
 | VR | ≥ 2 sessions / 1 h |
@@ -695,7 +711,14 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   "already at or above" text when a reading does.
 - Board (X.vrm, CS-C5, "The board slowed the processor"): `prochot` ≥ 60 s [P] over the window on ≥ 2 days [P] (one
   day: early signal) → check the airflow over the voltage-regulator heatsinks next to the socket; a BIOS update can
-  change the board's limits.
+  change the board's limits. 248 (DEC-205, AR-04): only the seconds while the processor was busy count: per day
+  aggregate the `prochot` seconds up to its CPU_ALL ON seconds (an upper bound, the rollups do not pair them per
+  second; idle seconds give no item); advice needs ≥ 30 s [P] (`PROCHOT_DAY_SECONDS`) on each of 2 days. The
+  regulators' own thermal bit (`VR_THERMAL` of the throttle reasons) is not among the stored tags, so the summary
+  never names heat as the cause: "the board's voltage regulators were too hot or the board reached its own current
+  limit; Perfy cannot tell heat from a current limit"; the step is a check of the airflow "if heat caused the
+  signal". A note says that Perfy reads the signal on Intel processors only. The cause and when lines come from the
+  CPU_ALL episodes tagged `prochot`, when there are some.
 - NVMe: `nvme_thermal` on ≥ 3 DISK C: episodes → check the M.2 heatsink, thermal pad and airflow (free). Otherwise
   advise on NVMe only for capacity (< 10 % free [PAL]).
 - HDD: `smr_cliff` on ≥ 2 episodes, or HDD busy ≥ 50 % during Interactive use → move often-written data to an SSD;
@@ -711,6 +734,32 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   Windows manages (`pagefile.mode` `automatic` or `system managed`) and D4 not advised, X.commit is information with
   no step and never chains to D4's information; its sentence is scoped to its data and dates ("in 20 % of 1.3 h of
   local AI use over 4 days from 2026-09-30 to 2026-10-03; during that time memory itself did not run short").
+
+**Recurrence before advice** (248, DEC-205, AR-04). Every remaining workload rule is advised only when its condition
+recurs; below, it is an early signal (information, confidence Low, no purchase) with the note "Not advised yet: <the
+condition> for <the minimum> or more on N days (<dates>); advice needs 3 days. A single evening or burst is not a
+pattern.", and every such item has the evidence line "recurrence" with the same thresholds and days.
+
+| Rule | A day counts with | Days | Or |
+|---|---|---|---|
+| GAME.display, GAME.vsync, GAME.vram, GAME.gpu, GAME.cpu1t, GAME.ecores | 10 min of the condition (capped, `vsync_quantised`, VRAM ON, GPU or CPU_1T dominant, `ecore_misplaced`) | 3 | |
+| GAME.disk | 60 s of a hard disk dominant or `stutter_disk` | 3 | |
+| VR.encoder, VR.gpu, VR.airlink | 10 min (`encoder_bound`, GPU dominant, NET ON with `air_link`) | 3 | |
+| BUILD.defender | 10 min of build sessions with `MsMpEng.exe` at ≥ 10 % of their CPU time | 3 | |
+| BUILD.link | 5 min of CPU_1T dominant (link steps are short) | 3 | |
+| BUILD.cpu (its compiler-cache step) | 10 min of CPU_ALL dominant | 3 | |
+| BUILD.vmcap | 60 s of `vm_at_cap` (it fired on 60 s in 30 days) | 3 | |
+| AI.membw, AI.vram, AI.wronggpu, AI.vramtaken, AI.kvgrowth | 5 min of the condition (AI sessions are shorter) | 3 | |
+| RENDER.cpu, RENDER.vram | 10 min (CPU_ALL dominant, VRAM ON) | 3 | one render limited by it for 2 h (DEC-172) |
+| X.nvme, X.hdd, X.network | 60 s of the item's episodes | 3 | one episode of 10 min |
+| X.vrm | 30 s of `prochot` while busy | 2 | |
+
+X.memory, X.commit, X.cooling and X.power already needed 3 days with 10 min (§6.2). GAME's evidence minimum also needs
+2 days (`Minimum::days`, "≥ 3 sessions and ≥ 3 h on ≥ 2 days"), so one evening of three sessions cannot meet it.
+Information items (GAME.gpupower, AI.bandwidth, AI.cpusplit, RENDER.gpu and the information states) have no
+recurrence test: their evidence only sets their confidence (§6.1). Advised items whose resource has stored episodes of
+the workload (GAME.gpu, GAME.vram, VR.gpu, BUILD.cpu, BUILD.link, AI.membw, AI.vram, RENDER.cpu, RENDER.vram, X.network,
+X.vrm) carry the cause and when lines of §7 (DEC-206); without such episodes they add none.
 
 **Designed behaviour and bounded estimates** (247, DEC-204, AR-05, AR-06). These rules supersede the bullets above
 where they differ. An information item has state ok, no step and no purchase; a purchase it would name becomes the

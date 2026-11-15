@@ -28,8 +28,8 @@ use perfy_analyze::advice::cause::Runs;
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::inputs::{
     COMMIT_EPISODE_GAP_SECONDS, CommitDetail, CommitHolder, CounterSpan, DiskProtocol, DiskSummary,
-    DriveWrites, FLAT_AT_LIMIT_RATIO, LinkKind, MemorySummary, NetworkSummary, SOC_RECENT_HOURS,
-    SocFold, SocVoltageSummary, StressCommit, WorkloadUse,
+    DriveWrites, EpisodeDays, FLAT_AT_LIMIT_RATIO, LinkKind, MemorySummary, NetworkSummary,
+    SOC_RECENT_HOURS, SocFold, SocVoltageSummary, StressCommit, WorkloadUse,
 };
 use perfy_analyze::advice::workload_history::{
     GameListedSeconds, StoredHistory, VramPeak, X3dPlacement,
@@ -1405,12 +1405,16 @@ fn disks(
             .first_ts
             .unwrap_or_else(|| before(now, CHANGE_DAYS * DAY_US));
         let v = values(view, e, from, to)?;
+        // 248 (DEC-205): the rises between consecutive samples, so that one event is told from a recurrence.
+        let (rises, last_rise_at) = counter_rises(&v);
         let crc = match (v.first(), v.last()) {
             (Some(a), Some(b)) => Some(CounterSpan {
                 first: a.1.max(0.0) as u64,
                 first_at: Timestamp::from_micros(a.0),
                 last: b.1.max(0.0) as u64,
                 last_at: Timestamp::from_micros(b.0),
+                rises,
+                last_rise_at,
             }),
             _ => None,
         };
@@ -1488,7 +1492,35 @@ fn network(
         wifi_rssi_median_dbm: rssi.flatten(),
         wifi_degraded_episodes: None,
         wan_bound_episodes: None,
+        wifi_degraded_days: None,
+        episodes_window: None,
     }))
+}
+
+/// 248 (DEC-205, AR-04): how many times a lifetime counter rose between two consecutive samples (`(micros, value)`,
+/// time order), and the time of the last rise. Values that are not finite are skipped; a fall (a reset) is no rise.
+pub(crate) fn counter_rises(v: &[(i64, f64)]) -> (u32, Option<Timestamp>) {
+    let mut rises = 0u32;
+    let mut last_at = None;
+    let mut previous: Option<f64> = None;
+    for (t, x) in v.iter().filter(|(_, x)| x.is_finite()) {
+        if previous.is_some_and(|p| *x > p) {
+            rises = rises.saturating_add(1);
+            last_at = Some(Timestamp::from_micros(*t));
+        }
+        previous = Some(*x);
+    }
+    (rises, last_at)
+}
+
+/// 248 (DEC-205): the NET episodes of the telemetry window tagged `tag`, per day.
+fn net_episode_days(t: &WorkloadTelemetry, tag: Tag) -> EpisodeDays {
+    EpisodeDays::of(
+        t.episodes
+            .iter()
+            .filter(|e| e.resource.kind == ResourceKind::Net && e.tags.contains(tag))
+            .map(|e| (e.start, e.end)),
+    )
 }
 
 /// The day-0 and telemetry advice of the store as of `now`, with a paragraph naming the inputs read.
@@ -1690,6 +1722,8 @@ pub(crate) fn evaluate_bounded(
     if let Some(n) = network.as_mut().filter(|_| !labels.days.is_empty()) {
         n.wifi_degraded_episodes = Some(net_episodes(&labels, Tag::WifiDegraded));
         n.wan_bound_episodes = Some(net_episodes(&labels, Tag::WanBound));
+        n.wifi_degraded_days = Some(net_episode_days(&labels, Tag::WifiDegraded));
+        n.episodes_window = Some((labels.from, labels.to));
     }
     mark("network");
     // D11's history is optional: a read that fails passes the drives without days and names the error.
@@ -1946,6 +1980,22 @@ pub(crate) fn evaluate_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 248 (DEC-205): one rise of a lifetime counter is one event; a reset is no rise; values that are not finite are
+    /// skipped.
+    #[test]
+    fn counter_rises_count_each_increase_between_samples() {
+        assert_eq!(counter_rises(&[]), (0, None));
+        assert_eq!(counter_rises(&[(1, 746.0), (2, 746.0)]), (0, None));
+        assert_eq!(
+            counter_rises(&[(1, 746.0), (2, 747.0), (3, 747.0)]),
+            (1, Some(Timestamp::from_micros(2)))
+        );
+        assert_eq!(
+            counter_rises(&[(1, 5.0), (2, 0.0), (3, f64::NAN), (4, 3.0), (5, 9.0)]),
+            (2, Some(Timestamp::from_micros(5)))
+        );
+    }
 
     #[test]
     fn disk_models_never_include_the_serial() {

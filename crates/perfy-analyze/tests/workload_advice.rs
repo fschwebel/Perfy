@@ -1013,7 +1013,8 @@ fn an_intel_week_gives_the_power_limit_board_and_family_texts() {
     );
     let vrm = item(&a, "X.vrm").expect("X.vrm");
     assert!(
-        vrm.summary.starts_with("On 2 days, for 1 min in all,"),
+        vrm.summary
+            .starts_with("On 2 days, for 1 min in all while the processor was busy,"),
         "{}",
         vrm.summary
     );

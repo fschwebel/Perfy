@@ -144,6 +144,7 @@ D7 Network link: ok (Info, cost free, confidence High)
     - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
     - telemetry net.wifi.rssi: median -58 dBm
     - telemetry NET episodes: 0 wifi_degraded, 0 wan_bound
+    - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z
 
 D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
   The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the processor's specification gives its core types.

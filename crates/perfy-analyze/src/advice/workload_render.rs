@@ -145,12 +145,31 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
         .iter()
         .any(|t| a.tag_seconds(*t) > 0);
         cpu_line_up(ctx, &mut item, cpu, limited);
+        // DEC-205 (AR-04, DEC-172): three days with 10 min of it, or one render that it limited for 2 h.
+        let recurred = recur(
+            &mut item,
+            &Recurrence::of(
+                &ctx.inputs.telemetry.days,
+                w,
+                "every core limited rendering",
+                (RECURRENCE_SECONDS, RECURRENCE_DAYS),
+                |d| day_dominant(d, ResourceKind::CpuAll),
+            )
+            .or_sustained(
+                longest_session(&sessions, ResourceKind::CpuAll),
+                RENDER_SUSTAINED_SECONDS,
+            ),
+            met,
+        );
+        with_cause_if_any(&mut item, ctx.inputs.telemetry, ResourceKind::CpuAll, |e| {
+            e.workload == Some(w)
+        });
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::CpuAll),
             conf,
             false,
-            met,
+            recurred,
         ));
     }
 
@@ -243,12 +262,31 @@ pub(super) fn render(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryI
             cost: Cost::High,
             status: PurchaseStatus::AfterFreeFixes,
         });
+        // DEC-205 (AR-04, DEC-172): three days with 10 min of it, or one render that it limited for 2 h.
+        let recurred = recur(
+            &mut item,
+            &Recurrence::of(
+                &ctx.inputs.telemetry.days,
+                w,
+                "the graphics memory was full",
+                (RECURRENCE_SECONDS, RECURRENCE_DAYS),
+                |d| day_on_max(d, ResourceKind::Vram),
+            )
+            .or_sustained(
+                longest_session(&sessions, ResourceKind::Vram),
+                RENDER_SUSTAINED_SECONDS,
+            ),
+            met,
+        );
+        with_cause_if_any(&mut item, ctx.inputs.telemetry, ResourceKind::Vram, |e| {
+            e.workload == Some(w)
+        });
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::Vram),
             conf,
             false,
-            met,
+            recurred,
         ));
     }
 }

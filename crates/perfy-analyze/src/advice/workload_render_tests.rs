@@ -122,9 +122,9 @@ fn with_gpu_inventory(t: &WorkloadTelemetry, vendor: &str) -> WorkloadAdvice {
 #[test]
 fn the_render_minimum_is_three_renders_or_two_hours() {
     let m = Minimum::of(Workload::Render).unwrap();
-    assert!(m.met(3, 0));
-    assert!(m.met(1, 2 * HOUR));
-    assert!(!m.met(2, 2 * HOUR - 1));
+    assert!(m.met(3, 0, 2));
+    assert!(m.met(1, 2 * HOUR, 2));
+    assert!(!m.met(2, 2 * HOUR - 1, 2));
     assert_eq!(m.text(Workload::Render), "≥ 3 renders or ≥ 2 h");
 }
 

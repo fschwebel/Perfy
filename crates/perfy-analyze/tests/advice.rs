@@ -13,9 +13,9 @@
 use perfy_analyze::advice::cause::EpisodeStats;
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::inputs::{
-    CommitDetail, CounterSpan, DiskProtocol, DiskSummary, DriveDay, DriveWrites, IgpuUse, LinkKind,
-    LogProvider, MemorySummary, NetworkSummary, PowerLimitSummary, SocVoltageSummary,
-    SystemLogEvent,
+    CommitDetail, CounterSpan, DiskProtocol, DiskSummary, DriveDay, DriveWrites, EpisodeDays,
+    IgpuUse, LinkKind, LogProvider, MemorySummary, NetworkSummary, PowerLimitSummary,
+    SocVoltageSummary, SystemLogEvent,
 };
 use perfy_analyze::advice::{
     Advice, ChangeEvent, Check, CpuTelemetry, Inputs, PlatformFacts, RuleId, Severity, Source,
@@ -167,6 +167,8 @@ fn smr_hdd(first: u64, last: u64) -> DiskSummary {
             first_at: ts(7),
             last,
             last_at: ts(0),
+            rises: if last > first { 2 } else { 0 },
+            last_rise_at: (last > first).then(|| ts(0)),
         }),
     }
 }
@@ -187,6 +189,15 @@ fn network(primary: LinkKind, degraded: u32, wan: u32) -> NetworkSummary {
         wifi_rssi_median_dbm: (primary == LinkKind::WiFi).then_some(-58),
         wifi_degraded_episodes: Some(degraded),
         wan_bound_episodes: Some(wan),
+        // 248: each weak-link episode 90 s long, one per day.
+        wifi_degraded_days: Some(EpisodeDays::of((0..i64::from(degraded)).map(|d| {
+            let start = ts(d);
+            (
+                start,
+                Timestamp::from_micros(start.micros().saturating_add(90_000_000)),
+            )
+        }))),
+        episodes_window: Some((ts(30), ts(0))),
     }
 }
 
@@ -1353,6 +1364,8 @@ fn random_case(rng: &mut Rng) -> Case {
                     first_at: ts(3),
                     last: first,
                     last_at: ts(0),
+                    rises: 0,
+                    last_rise_at: None,
                 }),
             },
             _ => nvme(),

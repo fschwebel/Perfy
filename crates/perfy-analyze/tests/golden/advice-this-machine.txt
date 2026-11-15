@@ -104,6 +104,7 @@ D7 Network link: ok (Info, cost free, confidence High)
     - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
     - telemetry net.wifi.rssi: median -58 dBm
     - telemetry NET episodes: 0 wifi_degraded, 0 wan_bound
+    - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z
 
 D9 Memory slot population: ok (Info, cost free, confidence Medium)
   The two modules run dual channel (channels A and B) in the slots the board prefers for two modules (DIMMA2 and DIMMB2). Confidence medium: the slots and their channels are read from the firmware, and the board's slot preference from the facts file; that preference comes with a caveat (see the notes).

@@ -2,7 +2,7 @@ Telemetry advice as of 2026-10-04; data 2026-09-27T12:00:00Z to 2026-10-04T12:00
 Per workload: free fixes first (by score), then purchases; purchases only once the evidence minimum is met.
 
 GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
-  Evidence minimum ≥ 3 sessions and ≥ 3 h: met
+  Evidence minimum ≥ 3 sessions and ≥ 3 h on ≥ 2 days: met
   States: LIMITED 55.0 %, UNCONSTRAINED 45.0 %
   Limiters (dominant share): GPU 1002:7550 30.0 %, CPU_1T 25.0 %
   Frame rate: median session p50 60.0 fps, lowest p1 41.0 fps
@@ -12,6 +12,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
       - cause: not attributed: no stored episode covers these seconds
       - when: no episode stored
       - telemetry label.role.cpu_1t: one thread limited 25 % of gaming time
+      - telemetry recurrence: one CPU thread limited the game for 10 min or more on 4 days (2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
     Free fixes:
       1. See Game threads ran on the E-cores first: on an E-core the main thread runs at a lower clock.
@@ -25,6 +26,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
       - telemetry label.tags: game threads on the E-cores with the P-cores mostly idle 18 % of gaming time (inferred from the load of each core group)
       - inventory game_mode: off
       - inventory power.plan: Balanced
+      - telemetry recurrence: game threads ran on the E-cores for 10 min or more on 4 days (2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
     Free fixes:
       1. Keep the game in the foreground while playing: Windows gives the P-cores to the foreground window, and a game behind another window, Perfy's included, can move to the E-cores. Put Perfy on another screen.
@@ -44,6 +46,7 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
     Evidence:
       - telemetry label.role.cpu_all: all cores limited 70 % of compiling time
       - telemetry workload_session.top: compilers among the busiest programs, without a compiler cache: cl.exe
+      - telemetry recurrence: every core limited compiling for 10 min or more on 6 days (last: 2026-09-30, 2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 3.0 h of compiling in 12 sessions on 6 days, 2026-09-29 to 2026-10-04
     Missing:
       - fact: CPU line-up for this CPU
@@ -57,13 +60,15 @@ BUILD: 12 sessions, 3.0 h on 6 days, mean confidence 0.82 (High)
 
 Cross-workload:
   X.vrm The board slowed the processor: advised (cost free, score 0.001, confidence High)
-    On 2 days, for 1 min in all, the board told the processor to slow down (PROCHOT) while the processor itself was below its maximum temperature: this usually means the voltage regulators around the socket were too hot, or the board reached its own current limit. Confidence high: the processor reported the signal on 2 days.
+    On 2 days, for 1 min in all while the processor was busy, the board told the processor to slow down (PROCHOT) while the processor itself was below its maximum temperature: the board's voltage regulators were too hot or the board reached its own current limit; Perfy cannot tell heat from a current limit. Confidence high: the processor reported the signal for 30 s or more on 2 days.
     Evidence:
-      - telemetry label.tags: slowed by the board 1 min on 2 days
+      - telemetry label.tags: slowed by the board 1 min while busy on 2 days; 2 days with 30 s or more (advice needs 2)
       - telemetry data period: 19 h of use on 6 days, 2026-09-29 to 2026-10-04
     Free fixes:
-      1. Check the airflow over the heatsinks next to the processor socket (the voltage regulators).
+      1. Check the airflow over the heatsinks next to the processor socket: if heat caused the signal, better airflow removes it.
       2. A BIOS update can change the board's limits (see BIOS update).
+    Notes:
+      - Perfy reads this signal from Intel processors only (their throttle reasons); seconds while the processor idled are not counted.
   X.cooling CPU thermal limit: ok (cost -, score 0.155, confidence High)
     The CPU reached its temperature limit and ran below the clock of its first seconds in 27 % of the 2.2 h during which all its cores were busy (by workload: compiling 100 %). This processor boosts until that limit by design; Perfy advises on cooling only when the clock falls 15 % or more below that. Confidence high: 3 days with at least 10 min at the limit.
     Evidence:

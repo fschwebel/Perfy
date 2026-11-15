@@ -47,8 +47,19 @@ const MAX_TEXT: usize = 1024;
 
 /// A day counts for recurrence when the condition held for at least this long on it (§6.3: days with ≥ 10 min).
 pub const RECURRENCE_SECONDS: u64 = 600;
-/// Days of recurrence for the memory and cooling purchases (§6.2).
+/// Days of recurrence for the memory and cooling purchases (§6.2), and for every workload item (DEC-205).
 pub const RECURRENCE_DAYS: usize = 3;
+/// DEC-205 (AR-04): a day counts for an event-like condition (a disk episode, the WSL cap, stutter while loading) with
+/// at least this many seconds of it [P].
+pub const EVENT_DAY_SECONDS: u64 = 60;
+/// DEC-205: a day counts for a local AI item with this many seconds of its condition (AI sessions are shorter than
+/// games or builds) [P].
+pub const AI_DAY_SECONDS: u64 = 300;
+/// DEC-205: a day counts for BUILD.link with this many single-thread-limited seconds (link steps are short) [P].
+pub const LINK_DAY_SECONDS: u64 = 300;
+/// DEC-205 (DEC-172): one render whose resource limited it this long is a sustained episode: RENDER items are
+/// advised from it as from three days [P].
+pub const RENDER_SUSTAINED_SECONDS: u64 = 7200;
 /// Severity when no session recorded a mean or a peak S̃ for the resource: the ON onset [P].
 pub const DEFAULT_SEVERITY: f64 = 0.6;
 /// DEC-203 (AR-03): the confidence an item below its evidence minimum is scored with at most: just below the Medium
@@ -544,32 +555,39 @@ pub struct Minimum {
     pub hours: u64,
     /// `true`: both are needed; `false`: either is enough.
     pub both: bool,
+    /// UTC days the sessions must span at least (248, DEC-205).
+    pub days: usize,
 }
 
 impl Minimum {
     /// The minimum of a workload with workload-specific rules.
     pub fn of(w: Workload) -> Option<Minimum> {
-        let (sessions, hours, both) = match w {
-            Workload::Game => (3, 3, true),
-            Workload::Build => (10, 2, false),
-            Workload::Ai => (3, 1, true),
-            Workload::Vr => (2, 1, true),
-            Workload::Render => (3, 2, false),
+        // 248 (DEC-205, AR-04): GAME's minimum needs 2 days, so that one evening of 3 sessions cannot meet it.
+        let (sessions, hours, both, days) = match w {
+            Workload::Game => (3, 3, true, 2),
+            Workload::Build => (10, 2, false, 1),
+            Workload::Ai => (3, 1, true, 1),
+            Workload::Vr => (2, 1, true, 1),
+            Workload::Render => (3, 2, false, 1),
             Workload::Vm | Workload::Media | Workload::Other => return None,
         };
         Some(Minimum {
             sessions,
             hours,
             both,
+            days,
         })
     }
 
-    pub fn met(self, sessions: usize, seconds: u64) -> bool {
+    /// Whether `sessions` sessions of `seconds` in all, on `days` UTC days, meet the minimum.
+    pub fn met(self, sessions: usize, seconds: u64, days: usize) -> bool {
         let s = sessions >= self.sessions;
         let h = seconds >= self.hours.saturating_mul(HOUR);
-        if self.both { s && h } else { s || h }
+        (if self.both { s && h } else { s || h }) && days >= self.days
     }
 
+    /// The sessions and hours of the minimum ("≥ 3 sessions and ≥ 3 h"), as the wire carries it (the window reads
+    /// this form); [`Minimum::full_text`] adds the days.
     pub fn text(self, w: Workload) -> String {
         let unit = match w {
             Workload::Build => "builds",
@@ -582,6 +600,16 @@ impl Minimum {
             if self.both { "and" } else { "or" },
             self.hours
         )
+    }
+
+    /// 248: [`Minimum::text`] with the days the sessions must span when more than one ("≥ 3 sessions and ≥ 3 h on ≥ 2
+    /// days").
+    pub fn full_text(self, w: Workload) -> String {
+        if self.days > 1 {
+            format!("{} on ≥ {} days", self.text(w), self.days)
+        } else {
+            self.text(w)
+        }
     }
 }
 
@@ -1560,6 +1588,215 @@ fn with_cause(
     super::cause::put_first(&mut item.evidence, lines);
 }
 
+/// DEC-205 (AR-04): a workload rule's recurrence: the UTC days on which its condition held for at least
+/// `min_seconds`, against the `need` days its advice requires; or, where the rule allows it, one session in which the
+/// condition held for `sustained` seconds or more. Below, the item is an early signal (information) whose note names
+/// the thresholds and the days found.
+#[derive(Debug, Clone)]
+struct Recurrence {
+    /// The condition as the texts name it ("the GPU limited the game").
+    what: &'static str,
+    min_seconds: u64,
+    need: usize,
+    /// The days that reached `min_seconds`, oldest first.
+    days: Vec<Date>,
+    /// One session's seconds of the condition and the threshold that makes it sustained, when the rule allows it.
+    sustained: Option<(u64, u64)>,
+}
+
+impl Recurrence {
+    /// The days of `w` on which `of(day)` (summed over the day's rows) reached `min_seconds`.
+    fn of(
+        days: &[DayAggregate],
+        w: Workload,
+        what: &'static str,
+        (min_seconds, need): (u64, usize),
+        of: impl Fn(&DayAggregate) -> u64,
+    ) -> Recurrence {
+        let mut per_day: std::collections::BTreeMap<Date, u64> = std::collections::BTreeMap::new();
+        for d in days.iter().filter(|d| d.workload == w) {
+            let e = per_day.entry(d.day).or_default();
+            *e = e.saturating_add(of(d));
+        }
+        Recurrence {
+            what,
+            min_seconds,
+            need,
+            days: per_day
+                .into_iter()
+                .filter(|(_, n)| *n >= min_seconds)
+                .map(|(d, _)| d)
+                .collect(),
+            sustained: None,
+        }
+    }
+
+    /// The days on which the sessions that `keep` selects ran for at least `min_seconds` in all (BUILD.defender, whose
+    /// condition is a share of the sessions' CPU time).
+    fn of_sessions(
+        sessions: &[&SessionSummary],
+        what: &'static str,
+        (min_seconds, need): (u64, usize),
+        keep: impl Fn(&SessionSummary) -> bool,
+    ) -> Recurrence {
+        let mut per_day: std::collections::BTreeMap<Date, u64> = std::collections::BTreeMap::new();
+        for s in sessions.iter().filter(|s| keep(s)) {
+            let e = per_day.entry(Date::of(s.start)).or_default();
+            *e = e.saturating_add(u64::from(s.seconds));
+        }
+        Recurrence {
+            what,
+            min_seconds,
+            need,
+            days: per_day
+                .into_iter()
+                .filter(|(_, n)| *n >= min_seconds)
+                .map(|(d, _)| d)
+                .collect(),
+            sustained: None,
+        }
+    }
+
+    /// With the alternative of one session whose `seconds` of the condition reach `threshold`.
+    fn or_sustained(mut self, seconds: u64, threshold: u64) -> Recurrence {
+        self.sustained = Some((seconds, threshold));
+        self
+    }
+
+    fn met(&self) -> bool {
+        self.days.len() >= self.need || self.sustained.is_some_and(|(s, t)| s >= t)
+    }
+
+    /// "the GPU limited the game for 10 min or more on 3 days (2026-10-02, 2026-10-03, 2026-10-04); advice needs 3"
+    fn text(&self) -> String {
+        let dates = if self.days.is_empty() {
+            String::new()
+        } else {
+            let shown: Vec<String> = self
+                .days
+                .iter()
+                .rev()
+                .take(5)
+                .rev()
+                .map(Date::to_string)
+                .collect();
+            format!(
+                " ({}{})",
+                if self.days.len() > 5 { "last: " } else { "" },
+                shown.join(", ")
+            )
+        };
+        let sustained = self.sustained.map_or(String::new(), |(s, t)| {
+            format!(
+                ", or one session with {} of it (longest {})",
+                words::duration(t),
+                words::duration(s)
+            )
+        });
+        format!(
+            "{} for {} or more on {}{dates}; advice needs {} days{sustained}",
+            self.what,
+            words::duration(self.min_seconds),
+            words::count(self.days.len(), "day", "days"),
+            self.need
+        )
+    }
+}
+
+/// Seconds of a day aggregate in `s`.
+fn day_state(d: &DayAggregate, s: State) -> u64 {
+    d.states
+        .iter()
+        .filter(|(k, _)| *k == s)
+        .fold(0u64, |a, (_, n)| a.saturating_add(*n))
+}
+
+/// Seconds of a day aggregate with a resource of `k` dominant.
+fn day_dominant(d: &DayAggregate, k: ResourceKind) -> u64 {
+    d.dominant
+        .iter()
+        .filter(|(r, _)| r.kind == k)
+        .fold(0u64, |a, (_, n)| a.saturating_add(*n))
+}
+
+/// Seconds of a day aggregate with a hard disk dominant.
+fn day_hdd(d: &DayAggregate) -> u64 {
+    d.dominant
+        .iter()
+        .filter(|(r, _)| hdd(r))
+        .fold(0u64, |a, (_, n)| a.saturating_add(*n))
+}
+
+/// ON-seconds of a day aggregate's resources of `k` (one resource per kind: CPU_ALL, MEM, COMMIT, MEM_BW).
+fn day_on(d: &DayAggregate, k: ResourceKind) -> u64 {
+    d.on.iter()
+        .filter(|(r, _)| r.kind == k)
+        .fold(0u64, |a, (_, n)| a.saturating_add(*n))
+}
+
+/// ON-seconds of the busiest resource of `k` in a day aggregate (kinds with several entities).
+fn day_on_max(d: &DayAggregate, k: ResourceKind) -> u64 {
+    d.on.iter()
+        .filter(|(r, _)| r.kind == k)
+        .map(|(_, n)| *n)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The condition of an AI tag item as its recurrence names it.
+fn tag_text(tag: Tag) -> &'static str {
+    match tag {
+        Tag::WrongGpu => "the model ran on the integrated GPU",
+        Tag::VramTaken => "other programs held the graphics memory the model needed",
+        Tag::KvGrowth => "the model's graphics memory grew out of VRAM",
+        Tag::CpuSplit => "the model's threads kept half of the logical processors busy",
+        _ => "the condition held",
+    }
+}
+
+/// DEC-205: states the recurrence of `item` (an evidence line naming the thresholds) and returns whether the item is
+/// met: the workload's evidence minimum (`met`) and the recurrence. A finding that does not recur gets a note and is an
+/// early signal.
+fn recur(item: &mut TelemetryItem, r: &Recurrence, met: bool) -> bool {
+    item.evidence.push(ev("recurrence", r.text()));
+    if met && !r.met() {
+        item.notes.push(format!(
+            "Not advised yet: {}. A single evening or burst is not a pattern.",
+            r.text()
+        ));
+    }
+    met && r.met()
+}
+
+/// The longest seconds of resources of `kind` limiting one session of `w` (the sustained alternative of RENDER).
+fn longest_session(sessions: &[&SessionSummary], kind: ResourceKind) -> u64 {
+    sessions
+        .iter()
+        .map(|s| {
+            s.limiters
+                .iter()
+                .filter(|(r, _)| r.kind == kind)
+                .fold(0u64, |a, (_, n)| a.saturating_add(u64::from(*n)))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// DEC-206: [`with_cause`] only when a stored episode of the item's kind is selected: an item without episodes keeps
+/// its evidence as it is.
+fn with_cause_if_any(
+    item: &mut TelemetryItem,
+    t: &WorkloadTelemetry,
+    kind: ResourceKind,
+    keep: impl Fn(&EpisodeSummary) -> bool,
+) {
+    if t.episodes
+        .iter()
+        .any(|e| e.resource.kind == kind && keep(e) && e.end > t.from && e.start < t.to)
+    {
+        with_cause(item, t, kind, keep);
+    }
+}
 /// The display's refresh rate (Hz), resolution and VRR state from the inventory.
 fn display(inv: Inv<'_>) -> (Option<f64>, Option<String>, Option<bool>) {
     let mode = inv.get("display.0.mode");
@@ -2069,12 +2306,24 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                         met,
                     )
                 } else {
+                    // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+                    let recurred = recur(
+                        &mut item,
+                        &Recurrence::of(
+                            &ctx.inputs.telemetry.days,
+                            w,
+                            "the frame rate was capped",
+                            (RECURRENCE_SECONDS, RECURRENCE_DAYS),
+                            |d| day_state(d, State::Capped),
+                        ),
+                        met,
+                    );
                     finish(
                         item,
                         ctx.severity(Some(w), ResourceKind::Gpu).max(h),
                         conf,
                         false,
-                        met,
+                        recurred,
                     )
                 };
                 out.push(item);
@@ -2140,12 +2389,24 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 status: PurchaseStatus::AfterFreeFixes,
             });
         }
+        // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+        let recurred = recur(
+            &mut item,
+            &Recurrence::of(
+                &ctx.inputs.telemetry.days,
+                w,
+                "frames were held to the next refresh",
+                (RECURRENCE_SECONDS, RECURRENCE_DAYS),
+                |d| day_tag(d, Tag::VsyncQuantised),
+            ),
+            met,
+        );
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::Gpu),
             conf,
             false,
-            met,
+            recurred,
         ));
     }
     let vram_on = a.share(a.on_max(kind(ResourceKind::Vram)));
@@ -2234,12 +2495,28 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             .push("Lower the texture quality or the resolution.".to_owned());
         let current = ctx.discrete_gpu().and_then(|(_, v)| v);
         item.purchase = game_vram_purchase(ctx, current, &mut item);
+        // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+        let recurred = recur(
+            &mut item,
+            &Recurrence::of(
+                &ctx.inputs.telemetry.days,
+                w,
+                "the graphics memory was full",
+                (RECURRENCE_SECONDS, RECURRENCE_DAYS),
+                |d| day_on_max(d, ResourceKind::Vram),
+            ),
+            met,
+        );
+        // DEC-206: the cause and the episodes, where the workload's episodes of the resource exist.
+        with_cause_if_any(&mut item, ctx.inputs.telemetry, ResourceKind::Vram, |e| {
+            e.workload == Some(w)
+        });
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::Vram),
             conf,
             false,
-            met,
+            recurred,
         ));
     }
     let gpu = a.share(a.dominant_seconds(kind(ResourceKind::Gpu)));
@@ -2371,12 +2648,28 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                     );
                 }
             }
+            // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+            let recurred = recur(
+                &mut item,
+                &Recurrence::of(
+                    &ctx.inputs.telemetry.days,
+                    w,
+                    "the GPU limited the game",
+                    (RECURRENCE_SECONDS, RECURRENCE_DAYS),
+                    |d| day_dominant(d, ResourceKind::Gpu),
+                ),
+                met,
+            );
+            // DEC-206: the cause and the episodes, where the workload's episodes of the resource exist.
+            with_cause_if_any(&mut item, ctx.inputs.telemetry, ResourceKind::Gpu, |e| {
+                e.workload == Some(w)
+            });
             finish(
                 item,
                 ctx.severity(Some(w), ResourceKind::Gpu),
                 conf,
                 false,
-                met,
+                recurred,
             )
         };
         out.push(item);
@@ -2518,12 +2811,24 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 _ => {}
             }
         }
+        // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+        let recurred = recur(
+            &mut item,
+            &Recurrence::of(
+                &ctx.inputs.telemetry.days,
+                w,
+                "one CPU thread limited the game",
+                (RECURRENCE_SECONDS, RECURRENCE_DAYS),
+                |d| day_dominant(d, ResourceKind::Cpu1T),
+            ),
+            met,
+        );
         let mut item = finish(
             item,
             ctx.severity(Some(w), ResourceKind::Cpu1T),
             conf,
             false,
-            met,
+            recurred,
         );
         if placed.is_some() {
             item.phase = Phase::Ok;
@@ -2617,12 +2922,24 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         with_cause(&mut item, ctx.inputs.telemetry, ResourceKind::Disk, |e| {
             e.workload == Some(w) && (hdd(&e.resource) || e.tags.contains(Tag::StutterDisk))
         });
+        // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+        let recurred = recur(
+            &mut item,
+            &Recurrence::of(
+                &ctx.inputs.telemetry.days,
+                w,
+                "a hard disk limited the game or it stuttered while loading",
+                (EVENT_DAY_SECONDS, RECURRENCE_DAYS),
+                |d| day_hdd(d).max(day_tag(d, Tag::StutterDisk)),
+            ),
+            met,
+        );
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::Disk),
             conf,
             false,
-            met,
+            recurred,
         ));
     }
 }
@@ -2653,12 +2970,24 @@ fn vr(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             "A faster GPU is not advised for an encoder limit: the encoder, not the drawing, sets the pace."
                 .to_owned(),
         );
+        // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+        let recurred = recur(
+            &mut item,
+            &Recurrence::of(
+                &ctx.inputs.telemetry.days,
+                w,
+                "the video encoder limited VR streaming",
+                (RECURRENCE_SECONDS, RECURRENCE_DAYS),
+                |d| day_tag(d, Tag::EncoderBound),
+            ),
+            met,
+        );
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::Gpu),
             conf,
             true,
-            met,
+            recurred,
         ));
     }
     let gpu = a.share(a.dominant_seconds(kind(ResourceKind::Gpu)));
@@ -2701,12 +3030,28 @@ fn vr(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 "No GPU purchase while the video encoder limits streaming (see VR streaming encoder-bound).".to_owned(),
             );
         }
+        // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+        let recurred = recur(
+            &mut item,
+            &Recurrence::of(
+                &ctx.inputs.telemetry.days,
+                w,
+                "the GPU limited VR",
+                (RECURRENCE_SECONDS, RECURRENCE_DAYS),
+                |d| day_dominant(d, ResourceKind::Gpu),
+            ),
+            met,
+        );
+        // DEC-206: the cause and the episodes, where the workload's episodes of the resource exist.
+        with_cause_if_any(&mut item, ctx.inputs.telemetry, ResourceKind::Gpu, |e| {
+            e.workload == Some(w)
+        });
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::Gpu),
             conf,
             true,
-            met,
+            recurred,
         ));
     }
     // #80: the graphics card at its board power limit (information).
@@ -2736,12 +3081,24 @@ fn vr(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         ));
         item.actions
             .push("Connect the PC to the router by cable, or use a 6 GHz Wi-Fi link.".to_owned());
+        // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+        let recurred = recur(
+            &mut item,
+            &Recurrence::of(
+                &ctx.inputs.telemetry.days,
+                w,
+                "the network limited wireless VR streaming",
+                (RECURRENCE_SECONDS, RECURRENCE_DAYS),
+                |d| day_on_max(d, ResourceKind::Net).min(day_tag(d, Tag::AirLink)),
+            ),
+            met,
+        );
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::Net),
             conf,
             true,
-            met,
+            recurred,
         ));
     }
 }
@@ -2836,12 +3193,23 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             .push("Or add Defender exclusions for the build output folders.".to_owned());
         item.notes
             .push("Perfy never advises disabling Defender: it protects the PC.".to_owned());
+        // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+        let recurred = recur(
+            &mut item,
+            &Recurrence::of_sessions(
+                &sessions,
+                "builds ran with Defender at 10 % of their CPU time or more",
+                (RECURRENCE_SECONDS, RECURRENCE_DAYS),
+                |s| image_share(&[s], "MsMpEng.exe") >= DEFENDER_SHARE,
+            ),
+            met,
+        );
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::CpuAll),
             conf,
             false,
-            met,
+            recurred,
         ));
     }
     let cpu1t = a.share(a.dominant_seconds(kind(ResourceKind::Cpu1T)));
@@ -2905,12 +3273,28 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         }
         item.actions
             .push("Review LTO and the number of codegen units for development builds.".to_owned());
+        // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+        let recurred = recur(
+            &mut item,
+            &Recurrence::of(
+                &ctx.inputs.telemetry.days,
+                w,
+                "one CPU thread limited compiling",
+                (LINK_DAY_SECONDS, RECURRENCE_DAYS),
+                |d| day_dominant(d, ResourceKind::Cpu1T),
+            ),
+            met,
+        );
+        // DEC-206: the cause and the episodes, where the workload's episodes of the resource exist.
+        with_cause_if_any(&mut item, ctx.inputs.telemetry, ResourceKind::Cpu1T, |e| {
+            e.workload == Some(w)
+        });
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::Cpu1T),
             conf,
             false,
-            met,
+            recurred,
         ));
     }
     let cpu = a.share(a.dominant_seconds(kind(ResourceKind::CpuAll)));
@@ -2986,12 +3370,28 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 met,
             )
         } else {
+            // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+            let recurred = recur(
+                &mut item,
+                &Recurrence::of(
+                    &ctx.inputs.telemetry.days,
+                    w,
+                    "every core limited compiling",
+                    (RECURRENCE_SECONDS, RECURRENCE_DAYS),
+                    |d| day_dominant(d, ResourceKind::CpuAll),
+                ),
+                met,
+            );
+            // DEC-206: the cause and the episodes, where the workload's episodes of the resource exist.
+            with_cause_if_any(&mut item, ctx.inputs.telemetry, ResourceKind::CpuAll, |e| {
+                e.workload == Some(w)
+            });
             finish(
                 item,
                 ctx.severity(Some(w), ResourceKind::CpuAll),
                 conf,
                 false,
-                met,
+                recurred,
             )
         };
         out.push(item);
@@ -3049,12 +3449,24 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                   keep a quarter of the RAM for Windows."
                 .to_owned(),
         });
+        // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+        let recurred = recur(
+            &mut item,
+            &Recurrence::of(
+                &ctx.inputs.telemetry.days,
+                w,
+                "the WSL virtual machine was at its memory cap",
+                (EVENT_DAY_SECONDS, RECURRENCE_DAYS),
+                |d| day_tag(d, Tag::VmAtCap),
+            ),
+            met,
+        );
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::Commit),
             conf,
             false,
-            met,
+            recurred,
         ));
     }
 }
@@ -3194,12 +3606,28 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 PurchaseStatus::Queued { behind }
             },
         });
+        // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+        let recurred = recur(
+            &mut item,
+            &Recurrence::of(
+                &ctx.inputs.telemetry.days,
+                w,
+                "system memory speed limited the model",
+                (AI_DAY_SECONDS, RECURRENCE_DAYS),
+                |d| day_on(d, ResourceKind::MemBw),
+            ),
+            met,
+        );
+        // DEC-206: the cause and the episodes, where the workload's episodes of the resource exist.
+        with_cause_if_any(&mut item, ctx.inputs.telemetry, ResourceKind::MemBw, |e| {
+            e.workload == Some(w)
+        });
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::MemBw),
             conf,
             true,
-            met,
+            recurred,
         ));
     }
     if vram_on >= MEM_BW_SHARE || vram_dom >= MEM_BW_SHARE {
@@ -3225,12 +3653,28 @@ fn ai(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         item.actions
             .push("Use a smaller quantisation or a shorter context.".to_owned());
         item.purchase = ai_vram_purchase(ctx, placement, &mut item);
+        // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+        let recurred = recur(
+            &mut item,
+            &Recurrence::of(
+                &ctx.inputs.telemetry.days,
+                w,
+                "the graphics memory was full",
+                (AI_DAY_SECONDS, RECURRENCE_DAYS),
+                |d| day_on_max(d, ResourceKind::Vram).max(day_dominant(d, ResourceKind::Vram)),
+            ),
+            met,
+        );
+        // DEC-206: the cause and the episodes, where the workload's episodes of the resource exist.
+        with_cause_if_any(&mut item, ctx.inputs.telemetry, ResourceKind::Vram, |e| {
+            e.workload == Some(w)
+        });
         out.push(finish(
             item,
             ctx.severity(Some(w), ResourceKind::Vram),
             conf,
             true,
-            met,
+            recurred,
         ));
     }
     // 247 (DEC-204, AR-05; ai-inference.md §4): generation bound by the graphics memory's bandwidth is how token
@@ -3548,7 +3992,25 @@ fn ai_tags(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 e.tags.contains(Tag::VramTaken)
             });
         }
-        out.push(finish(item, ctx.severity(Some(w), kind), conf, true, met));
+        // DEC-205 (AR-04): advice needs the condition on several days; one evening is information.
+        let recurred = recur(
+            &mut item,
+            &Recurrence::of(
+                &ctx.inputs.telemetry.days,
+                w,
+                tag_text(tag),
+                (AI_DAY_SECONDS, RECURRENCE_DAYS),
+                |d| day_tag(d, tag),
+            ),
+            met,
+        );
+        out.push(finish(
+            item,
+            ctx.severity(Some(w), kind),
+            conf,
+            true,
+            recurred,
+        ));
     }
 }
 
@@ -4405,7 +4867,9 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
     if nvme.len() >= NVME_THERMAL_EPISODES {
         let names: BTreeSet<&str> = nvme.iter().map(|e| e.resource.name.as_str()).collect();
         let days = episode_days(&nvme);
-        let met = days >= EPISODE_DAYS;
+        // 248 (DEC-205, AR-04): 3 days with 60 s or more of these episodes, or one of 10 min.
+        let recurrence = super::inputs::EpisodeDays::of(nvme.iter().map(|e| (e.start, e.end)));
+        let met = recurrence.recurs();
         let mut item = TelemetryItem::new(
             RuleKey::CrossNvme,
             None,
@@ -4440,7 +4904,7 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             if met {
                 String::new()
             } else {
-                format!(", fewer than the {EPISODE_DAYS} days needed")
+                format!(", not enough for advice: {}", recurrence.text())
             }
         );
         sure(&mut item, &reason);
@@ -4459,7 +4923,9 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
     if smr.len() >= HDD_CLIFF_EPISODES {
         let names: BTreeSet<&str> = smr.iter().map(|e| e.resource.name.as_str()).collect();
         let days = episode_days(&smr);
-        let met = days >= EPISODE_DAYS;
+        // 248 (DEC-205, AR-04): 3 days with 60 s or more of these episodes, or one of 10 min.
+        let recurrence = super::inputs::EpisodeDays::of(smr.iter().map(|e| (e.start, e.end)));
+        let met = recurrence.recurs();
         let fact = ctx
             .inputs
             .facts
@@ -4531,7 +4997,7 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             if met {
                 String::new()
             } else {
-                format!(", fewer than the {EPISODE_DAYS} days needed")
+                format!(", not enough for advice: {}", recurrence.text())
             }
         );
         sure(&mut item, &reason);
@@ -4553,7 +5019,10 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
     let (degraded, wan) = (degraded_eps.len(), wan_eps.len());
     if degraded >= WIFI_DEGRADED_EPISODES {
         let days = episode_days(&degraded_eps);
-        let met = days >= EPISODE_DAYS;
+        // 248 (DEC-205, AR-04): 3 days with 60 s or more of these episodes, or one of 10 min.
+        let recurrence =
+            super::inputs::EpisodeDays::of(degraded_eps.iter().map(|e| (e.start, e.end)));
+        let met = recurrence.recurs();
         let mut item = TelemetryItem::new(
             RuleKey::CrossNetwork,
             None,
@@ -4603,10 +5072,14 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             if met {
                 String::new()
             } else {
-                format!(", fewer than the {EPISODE_DAYS} days needed")
+                format!(", not enough for advice: {}", recurrence.text())
             }
         );
         sure(&mut item, &reason);
+        // DEC-206: the dates of the weak-link episodes (traffic is not measured per program).
+        with_cause_if_any(&mut item, t, ResourceKind::Net, |e| {
+            e.tags.contains(Tag::WifiDegraded)
+        });
         out.push(item);
     }
 }
@@ -4652,7 +5125,7 @@ pub fn evaluate(inputs: &WorkloadInputs<'_>) -> WorkloadAdvice {
             .iter()
             .fold(0u64, |s, x| s.saturating_add(u64::from(x.seconds)));
         let seconds = a.seconds.max(session_seconds);
-        let met = minimum.is_some_and(|m| m.met(sessions.len(), seconds));
+        let met = minimum.is_some_and(|m| m.met(sessions.len(), seconds, a.days.len()));
         // DEC-203 (AR-03): the last day of the workload's data, its last session's end, else its last labelled day.
         let last = sessions
             .iter()
@@ -4686,7 +5159,7 @@ pub fn evaluate(inputs: &WorkloadInputs<'_>) -> WorkloadAdvice {
             age_out(&mut items, l);
         }
         for i in &mut items {
-            early_signal_note(i, minimum.filter(|_| !met).map(|m| m.text(w)));
+            early_signal_note(i, minimum.filter(|_| !met).map(|m| m.full_text(w)));
         }
         let mut states: Vec<(State, f64)> = [State::Limited, State::Unconstrained, State::Capped]
             .into_iter()
@@ -4942,13 +5415,13 @@ impl WorkloadAdvice {
             out.push('\n');
             match sec.minimum {
                 Some(m) if sec.minimum_met => {
-                    let _ = writeln!(out, "  Evidence minimum {}: met", m.text(sec.workload));
+                    let _ = writeln!(out, "  Evidence minimum {}: met", m.full_text(sec.workload));
                 }
                 Some(m) => {
                     let _ = writeln!(
                         out,
                         "  Evidence minimum {}: not met; early signals (Low, {})",
-                        m.text(sec.workload),
+                        m.full_text(sec.workload),
                         super::plural(sec.sessions, "session", "sessions")
                     );
                 }

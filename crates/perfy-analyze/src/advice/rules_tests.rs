@@ -6,8 +6,8 @@ use crate::advice::boards::Vendor as BoardVendor;
 use crate::advice::cause::EpisodeStats;
 use crate::advice::facts::{BiosRelease, CURRENT_DAYS, Fact, PlatformFacts, SmrDrive};
 use crate::advice::inputs::{
-    CommitDetail, CommitHolder, CounterSpan, DiskSummary, MemorySummary, NetworkSummary,
-    StressCommit,
+    CommitDetail, CommitHolder, CounterSpan, DiskSummary, EpisodeDays, MemorySummary,
+    NetworkSummary, StressCommit,
 };
 use crate::workload::Workload;
 use perfy_model::inventory::{Item as InvItem, Snapshot};
@@ -1664,6 +1664,9 @@ fn hdd(first: u64, last: u64) -> Telemetry {
                     first_at: Timestamp::from_secs(NOW - 3 * 86_400),
                     last,
                     last_at: Timestamp::from_secs(NOW),
+                    // Two separate rises when the count moved (248: one rise is a note).
+                    rises: if last > first { 2 } else { 0 },
+                    last_rise_at: (last > first).then(|| Timestamp::from_secs(NOW)),
                 }),
             },
             DiskSummary {
@@ -1689,6 +1692,30 @@ fn d6_advises_the_cable_when_the_crc_count_rises() {
     let item = d6(&hdd(746, 751), &PlatformFacts::builtin(), today());
     assert_eq!(item.state, State::Advised);
     assert_eq!(item.severity, Severity::Warning);
+}
+
+/// 248 (DEC-205, AR-04): one rise of the CRC count is one event: a watch with its date; a second rise is advised.
+#[test]
+fn d6_one_crc_increment_is_a_note_with_its_date_and_a_second_rise_is_advised() {
+    let mut t = hdd(746, 747);
+    if let Some(c) = t.disks[0].crc_errors.as_mut() {
+        c.rises = 1;
+        c.last_rise_at = Some(Timestamp::from_secs(NOW - 86_400));
+    }
+    let i = d6(&t, &PlatformFacts::builtin(), today());
+    assert_eq!(i.state, State::Watching { until: None }, "{i:?}");
+    assert!(i.actions.is_empty(), "{:?}", i.actions);
+    assert!(
+        i.summary.contains(&format!(
+            "WDC WD60EZAZ-00SF3B0 rose once, from 746 to 747, on {}",
+            Date::of(Timestamp::from_secs(NOW - 86_400))
+        )) && i.summary.contains("if it rises again"),
+        "{}",
+        i.summary
+    );
+    let i = d6(&hdd(746, 751), &PlatformFacts::builtin(), today());
+    assert_eq!(i.state, State::Advised);
+    assert!(i.summary.contains("2 separate rises"), "{}", i.summary);
 }
 
 #[test]
@@ -1748,9 +1775,26 @@ fn wifi(degraded: u32, wan: u32) -> Telemetry {
             wifi_rssi_median_dbm: Some(-58),
             wifi_degraded_episodes: Some(degraded),
             wan_bound_episodes: Some(wan),
+            // 248: each weak-link episode 90 s long, one per day.
+            wifi_degraded_days: Some(weak_days(degraded, 90)),
+            episodes_window: Some((
+                Timestamp::from_secs(NOW - 30 * 86_400),
+                Timestamp::from_secs(NOW),
+            )),
         }),
         ..Telemetry::default()
     }
+}
+
+/// `n` weak-link episodes of `seconds` each, one per day, the newest today.
+fn weak_days(n: u32, seconds: i64) -> EpisodeDays {
+    EpisodeDays::of((0..i64::from(n)).map(|d| {
+        let start = Timestamp::from_secs(NOW - d * 86_400 - 3_600);
+        (
+            start,
+            Timestamp::from_secs(NOW - d * 86_400 - 3_600 + seconds),
+        )
+    }))
 }
 
 #[test]
@@ -1763,6 +1807,41 @@ fn d7_gives_no_advice_from_the_link_type_alone() {
 fn d7_advises_a_wired_link_after_degraded_episodes() {
     let item = d7(&wifi(3, 0));
     assert_eq!(item.state, State::Advised);
+}
+
+/// 248 (DEC-205, AR-02, AR-04): D7 states the window of its episodes and their days, and advises a cable only when
+/// the weak link recurs: 3 days with 60 s or more, or one episode of 10 min.
+#[test]
+fn d7_names_its_window_and_advises_only_a_recurring_weak_link() {
+    let mut t = wifi(4, 0);
+    if let Some(n) = t.network.as_mut() {
+        // Four short episodes on two days.
+        n.wifi_degraded_days = Some(EpisodeDays::of([0, 0, 1, 1].iter().map(|d: &i64| {
+            let start = Timestamp::from_secs(NOW - d * 86_400 - 3_600);
+            (start, Timestamp::from_secs(NOW - d * 86_400 - 3_540))
+        })));
+    }
+    let i = d7(&t);
+    assert_eq!(i.state, State::Ok, "{i:?}");
+    assert!(
+        i.summary.contains("not often enough for advice")
+            && i.summary
+                .contains("advice needs 3 days with 60 s or more each"),
+        "{}",
+        i.summary
+    );
+    assert!(
+        i.evidence
+            .iter()
+            .any(|e| e.source.text() == "telemetry NET episodes window"),
+        "{:?}",
+        i.evidence
+    );
+    if let Some(n) = t.network.as_mut() {
+        // One sustained episode of 10 min.
+        n.wifi_degraded_days = Some(weak_days(3, 600));
+    }
+    assert_eq!(d7(&t).state, State::Advised);
 }
 
 #[test]

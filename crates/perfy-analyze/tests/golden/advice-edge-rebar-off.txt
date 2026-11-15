@@ -37,7 +37,7 @@ D3 Resizable BAR: advised (Info, cost free, confidence Medium)
     - The discrete GPU is inferred as the adapter with the most dedicated VRAM (at least 4 GiB): Windows did not say which adapter is the discrete one.
 
 D6 SMR hard disk and SATA link: advised (Warning, cost free, confidence High)
-  The SATA link CRC error count rose while Perfy was monitoring: WDC WD60EZAZ-00SF3B0 (from 746 to 751). Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
+  The SATA link CRC error count rose while Perfy was monitoring: WDC WD60EZAZ-00SF3B0 (from 746 to 751, 2 separate rises, the last on 2026-10-04). Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
   Evidence:
     - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-09-27, 751 on 2026-10-04
     - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
@@ -47,11 +47,13 @@ D6 SMR hard disk and SATA link: advised (Warning, cost free, confidence High)
     2. Perfy alerts again if the count rises after the change.
 
 D7 Network link: advised (Info, cost free, confidence High)
-  The Wi-Fi link was weak 4 times while the network limited the PC (a signal below -67 dBm, or a link speed under half its usual value): transfers waited for the radio link. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
+  The Wi-Fi link was weak 4 times from 2026-09-04 to 2026-10-04 while the network limited the PC (a signal below -67 dBm, or a link speed under half its usual value): transfers waited for the radio link. It recurred: 4 times on 4 days (2026-10-01 to 2026-10-04), 4 days with 60 s or more, longest 90 s on 2026-10-01; advice needs 3 days with 60 s or more each, or one episode of 10 min. Confidence high: the link type and its signal strength are read from Windows, and the weak-link episodes from Perfy's records.
   Evidence:
     - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
     - telemetry net.wifi.rssi: median -58 dBm
     - telemetry NET episodes: 4 wifi_degraded, 0 wan_bound
+    - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z
+    - telemetry wifi_degraded episodes: 4 times on 4 days (2026-10-01 to 2026-10-04), 4 days with 60 s or more, longest 90 s on 2026-10-01; advice needs 3 days with 60 s or more each, or one episode of 10 min
   Actions:
     1. Use a wired Ethernet link to the router for the affected workloads.
     2. If a cable is not possible: move closer to the access point or use the 6 GHz band.

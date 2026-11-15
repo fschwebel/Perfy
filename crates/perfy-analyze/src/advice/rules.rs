@@ -37,6 +37,8 @@ pub const COMMIT_COVERAGE_MIN_SECONDS: u64 = 3600;
 pub const PAGEFILE_MIN: u64 = 4 * GIB;
 /// D7: `wifi_degraded` episodes before wired advice [P].
 pub const WIFI_DEGRADED_MIN_EPISODES: u32 = 3;
+/// D6 (248, DEC-205): separate rises of the CRC error count before the cable check is advised; one rise is a note.
+pub const D6_RISES: u32 = 2;
 /// The Balanced power scheme (`SCHEME_BALANCED`).
 pub(super) const BALANCED_GUID: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
 
@@ -2064,6 +2066,8 @@ pub fn d6(telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
             ))
     });
     let mut rising = Vec::new();
+    // 248 (DEC-205, AR-04): a count that rose once is one event, a note with its date; advice needs a second rise.
+    let mut rose_once = Vec::new();
     let mut historical = Vec::new();
     let mut smr = Vec::new();
     for d in &disks {
@@ -2078,8 +2082,23 @@ pub fn d6(telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
                     Date::of(c.last_at)
                 ),
             ));
-            if c.last > c.first {
-                rising.push(format!("{} (from {} to {})", d.model, c.first, c.last));
+            if c.last > c.first && c.rises >= D6_RISES {
+                rising.push(format!(
+                    "{} (from {} to {}, {} separate rises, the last on {})",
+                    d.model,
+                    c.first,
+                    c.last,
+                    c.rises,
+                    Date::of(c.last_rise_at.unwrap_or(c.last_at))
+                ));
+            } else if c.last > c.first {
+                rose_once.push(format!(
+                    "{} rose once, from {} to {}, on {}",
+                    d.model,
+                    c.first,
+                    c.last,
+                    Date::of(c.last_rise_at.unwrap_or(c.last_at))
+                ));
             } else if c.last > 0 {
                 historical.push(format!(
                     "{} ({}, unchanged since {})",
@@ -2131,9 +2150,16 @@ pub fn d6(telemetry: &Telemetry, facts: &PlatformFacts, today: Date) -> Item {
             "Reseat or replace the SATA data cable of that disk, and check the port and the connector.".to_owned(),
             "Perfy alerts again if the count rises after the change.".to_owned(),
         ];
-    } else if !smr.is_empty() || !historical.is_empty() {
+    } else if !smr.is_empty() || !historical.is_empty() || !rose_once.is_empty() {
         item.state = State::Watching { until: None };
         let mut parts = Vec::new();
+        if !rose_once.is_empty() {
+            parts.push(format!(
+                "the SATA link CRC error count of {}: one event, which a loose cable or a single disturbance gives; \
+                 Perfy advises a check of the cable if it rises again",
+                rose_once.join(", ")
+            ));
+        }
         if !smr.is_empty() {
             parts.push(format!(
                 "{} uses shingled recording (SMR); Perfy watches it while you play and write to it, and the \
@@ -2219,22 +2245,48 @@ pub fn d7(telemetry: &Telemetry) -> Item {
         "NET episodes",
         format!("{degraded} wifi_degraded, {wan_bound} wan_bound"),
     ));
-    if degraded >= WIFI_DEGRADED_MIN_EPISODES {
+    // 248 (DEC-205, AR-02, AR-04): the window and the days of the weak-link episodes, and advice only when they recur.
+    let days = n.wifi_degraded_days.unwrap_or_default();
+    if let Some((from, to)) = n.episodes_window {
+        item.evidence.push(Evidence::telemetry(
+            "NET episodes window",
+            format!(
+                "{} to {}",
+                super::date::utc_text(from),
+                super::date::utc_text(to)
+            ),
+        ));
+    }
+    if degraded > 0 {
+        item.evidence
+            .push(Evidence::telemetry("wifi_degraded episodes", days.text()));
+    }
+    let window = n.episodes_window.map_or(String::new(), |(from, to)| {
+        format!(" from {} to {}", Date::of(from), Date::of(to))
+    });
+    if degraded >= WIFI_DEGRADED_MIN_EPISODES && days.recurs() {
         item.state = State::Advised;
         item.summary = format!(
-            "The Wi-Fi link was weak {} while the network limited the PC (a signal below -67 dBm, or a link speed \
-             under half its usual value): transfers waited for the radio link.",
+            "The Wi-Fi link was weak {}{window} while the network limited the PC (a signal below -67 dBm, or a link \
+             speed under half its usual value): transfers waited for the radio link. It recurred: {}.",
             plural(
                 usize::try_from(degraded).unwrap_or(usize::MAX),
                 "time",
                 "times"
-            )
+            ),
+            days.text()
         );
         item.actions = vec![
             "Use a wired Ethernet link to the router for the affected workloads.".to_owned(),
             "If a cable is not possible: move closer to the access point or use the 6 GHz band."
                 .to_owned(),
         ];
+    } else if degraded > 0 && wan_bound == 0 {
+        item.state = State::Ok;
+        item.summary = format!(
+            "The PC uses Wi-Fi, and the link was weak{window}, but not often enough for advice: {}.",
+            days.text()
+        );
     } else {
         item.state = State::Ok;
         item.summary = if wan_bound > 0 {

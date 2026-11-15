@@ -542,3 +542,199 @@ fn boost_to_the_temperature_limit_within_15_percent_is_information() {
     );
     assert_eq!(a.wording_problems(), Vec::<String>::new());
 }
+
+// --- DEC-205: recurrence before advice ------------------------------------------------------------------------
+
+/// AR-04: one evening of three long sessions met GAME's minimum; the minimum now needs 2 days.
+#[test]
+fn one_evening_of_gaming_does_not_meet_the_minimum() {
+    let mut t = games_on(&[0, 0, 0], 0.8);
+    for (k, s) in t.sessions.iter_mut().enumerate() {
+        s.start = Timestamp::from_secs(NOW - 6 * 3600 + k as i64 * 3600);
+        s.end = Timestamp::from_secs(NOW - 5 * 3600 + k as i64 * 3600);
+    }
+    let a = run(&t);
+    let s = a
+        .sections
+        .iter()
+        .find(|s| s.workload == Workload::Game)
+        .expect("GAME");
+    assert!(!s.minimum_met, "{s:?}");
+    assert_eq!(
+        Minimum::of(Workload::Game).map(|m| m.full_text(Workload::Game)),
+        Some("≥ 3 sessions and ≥ 3 h on ≥ 2 days".to_owned())
+    );
+}
+
+/// AR-04: a condition on 2 days, with the minimum met, is an early signal that names the thresholds; on 3 days it is
+/// advised.
+#[test]
+fn a_gpu_limit_on_two_days_is_not_advised_and_on_three_days_is() {
+    let mut t = games_on(&[0, 1, 2], 0.8);
+    // The third day's GPU-bound time is under 10 min.
+    t.days[2].dominant = vec![(gpu(), 500)];
+    let a = run(&t);
+    let i = find(&a, RuleKey::GameGpu).expect("GAME.gpu");
+    assert_eq!(i.phase, Phase::EarlySignal, "{i:?}");
+    assert!(
+        i.notes.iter().any(|n| n
+            .starts_with("Not advised yet: the GPU limited the game for 10 min or more on 2 days")
+            && n.contains("advice needs 3 days")),
+        "{:?}",
+        i.notes
+    );
+    let a = run(&games_on(&[0, 1, 2], 0.8));
+    let i = find(&a, RuleKey::GameGpu).expect("GAME.gpu");
+    assert_eq!(i.phase, Phase::Advised, "{i:?}");
+    assert!(
+        i.evidence.iter().any(|e| e
+            .value
+            .starts_with("the GPU limited the game for 10 min or more on 3 days")),
+        "{:?}",
+        i.evidence
+    );
+}
+
+/// AR-04: BUILD.vmcap fired on 60 s in 30 days; it needs 60 s on each of 3 days.
+#[test]
+fn the_wsl_cap_once_is_not_advised() {
+    let builds = |days: &[(i64, u64)]| {
+        let mut out = Vec::new();
+        let mut sessions = Vec::new();
+        for &(d, cap) in days {
+            let mut a = agg(Workload::Build, d, 7200);
+            a.tags.push((Tag::VmAtCap, cap));
+            out.push(a);
+            for k in 0..4 {
+                let mut s = session(Workload::Build, d, 1800);
+                s.start = Timestamp::from_secs(NOW - d * DAY + k * 1800);
+                s.end = Timestamp::from_secs(NOW - d * DAY + (k + 1) * 1800);
+                sessions.push(s);
+            }
+        }
+        run(&telemetry(out, sessions))
+    };
+    let once = builds(&[(0, 600), (1, 0), (2, 0)]);
+    let i = find(&once, RuleKey::BuildVmCap).expect("BUILD.vmcap");
+    assert_eq!(i.phase, Phase::EarlySignal, "{i:?}");
+    let thrice = builds(&[(0, 90), (1, 90), (2, 90)]);
+    let i = find(&thrice, RuleKey::BuildVmCap).expect("BUILD.vmcap");
+    assert_eq!(i.phase, Phase::Advised, "{i:?}");
+}
+
+/// DEC-172 with DEC-205: one render that every core limited for 2 h is a sustained episode, advised from one day.
+#[test]
+fn one_long_render_is_a_sustained_episode() {
+    let render = |seconds: u32| {
+        let mut a = agg(Workload::Render, 0, u64::from(seconds));
+        a.dominant.push((
+            ResourceRef::new(ResourceKind::CpuAll, ""),
+            u64::from(seconds),
+        ));
+        a.tags.push((Tag::RenderCpu, u64::from(seconds)));
+        let mut s = session(Workload::Render, 0, seconds);
+        s.limiters = vec![(ResourceRef::new(ResourceKind::CpuAll, ""), seconds)];
+        run(&telemetry(vec![a], vec![s]))
+    };
+    let long = render(7300);
+    let i = find(&long, RuleKey::RenderCpu).expect("RENDER.cpu");
+    // Met (no step here without an inventory or a renderer, so shown as information at its own confidence).
+    assert_eq!(
+        (i.phase, i.confidence),
+        (Phase::Ok, ConfidenceClass::High),
+        "{i:?}"
+    );
+    let short = render(7100);
+    // 7100 s is under the 2 h minimum of one render as well: an early signal.
+    let i = find(&short, RuleKey::RenderCpu).expect("RENDER.cpu");
+    assert_eq!(i.phase, Phase::EarlySignal, "{i:?}");
+}
+
+/// X.vrm (AR-04): PROCHOT seconds while the processor idles are not counted; 30 s while busy on 2 days are advised,
+/// on 1 day an early signal; the regulators are not named as the cause.
+#[test]
+fn idle_prochot_seconds_give_no_board_item() {
+    let vrm = |busy: u64, days: &[i64]| {
+        let mut out = Vec::new();
+        for &d in days {
+            let mut a = agg(Workload::Build, d, 3600);
+            a.on.push((ResourceRef::new(ResourceKind::CpuAll, ""), busy));
+            a.tags.push((Tag::Prochot, 120));
+            out.push(a);
+        }
+        run(&telemetry(out, Vec::new()))
+    };
+    assert!(
+        find(&vrm(0, &[0, 1, 2]), RuleKey::CrossVrm).is_none(),
+        "idle"
+    );
+    let one = vrm(3600, &[0]);
+    let i = find(&one, RuleKey::CrossVrm).expect("X.vrm");
+    assert_eq!(i.phase, Phase::EarlySignal, "{i:?}");
+    let two = vrm(3600, &[0, 1]);
+    let i = find(&two, RuleKey::CrossVrm).expect("X.vrm");
+    assert_eq!(i.phase, Phase::Advised, "{i:?}");
+    assert!(
+        i.summary
+            .contains("Perfy cannot tell heat from a current limit"),
+        "{}",
+        i.summary
+    );
+    assert!(
+        i.notes.iter().any(|n| n.contains("Intel processors only")),
+        "{:?}",
+        i.notes
+    );
+    assert_eq!(two.wording_problems(), Vec::<String>::new());
+}
+
+/// AI tags (AR-04: 5 % of AI time with no minimum seconds): one day of `vram_taken` is an early signal.
+#[test]
+fn an_ai_tag_on_one_day_is_not_advised() {
+    let ai = |days: &[i64]| {
+        let mut out = Vec::new();
+        let mut sessions = Vec::new();
+        for &d in days {
+            let mut a = agg(Workload::Ai, d, 1800);
+            a.tags.push((Tag::VramTaken, 600));
+            out.push(a);
+            sessions.push(session(Workload::Ai, d, 1800));
+        }
+        run(&telemetry(out, sessions))
+    };
+    let mut days = vec![0, 1, 2];
+    let a = ai(&days);
+    assert_eq!(
+        find(&a, RuleKey::AiVramTaken).map(|i| i.phase),
+        Some(Phase::Advised)
+    );
+    days = vec![0, 0, 0];
+    let a = ai(&days);
+    assert_eq!(
+        find(&a, RuleKey::AiVramTaken).map(|i| i.phase),
+        Some(Phase::EarlySignal)
+    );
+}
+
+/// The weak-link, NVMe and hard-disk episodes recur on 3 days with 60 s each, or in one episode of 10 min; ties of
+/// the longest are the earliest, whatever the order of the input.
+#[test]
+fn episode_days_recur_on_three_days_or_one_sustained_episode() {
+    use super::super::inputs::EpisodeDays;
+    let at = |d: i64, s: i64| {
+        (
+            Timestamp::from_secs(NOW - d * DAY),
+            Timestamp::from_secs(NOW - d * DAY + s),
+        )
+    };
+    assert!(!EpisodeDays::of([at(0, 90), at(1, 90)]).recurs());
+    assert!(!EpisodeDays::of([at(0, 30), at(1, 30), at(2, 30)]).recurs());
+    assert!(EpisodeDays::of([at(0, 60), at(1, 60), at(2, 60)]).recurs());
+    assert!(EpisodeDays::of([at(4, 600)]).recurs());
+    // An end before its start is 0 s.
+    assert_eq!(EpisodeDays::of([at(0, -50)]).longest.map(|l| l.1), Some(0));
+    let a = EpisodeDays::of([at(0, 90), at(2, 90)]);
+    let b = EpisodeDays::of([at(2, 90), at(0, 90)]);
+    assert_eq!(a, b);
+    assert_eq!(a.longest.map(|l| l.0), Some(at(2, 0).0));
+}

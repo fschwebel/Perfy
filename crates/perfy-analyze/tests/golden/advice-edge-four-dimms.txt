@@ -82,6 +82,7 @@ D7 Network link: ok (Info, cost free, confidence High)
     - telemetry net primary interface: Wi-Fi (2026-09-27T12:00:00Z to 2026-10-04T12:00:00Z)
     - telemetry net.wifi.rssi: median -58 dBm
     - telemetry NET episodes: 0 wifi_degraded, 6 wan_bound
+    - telemetry NET episodes window: 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z
 
 D8 Machine security hygiene: ok (Info, cost free, confidence High)
   No machine PATH folder is writable by a non-administrator user; 1 is writable by service accounts only. Confidence high: the folder permissions are read from Windows.

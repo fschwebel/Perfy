@@ -21,8 +21,10 @@ pub const POWER_SHARE: f64 = 0.20;
 pub const TEMPERATURE_READ_SHARE: f64 = 0.9;
 /// X.vrm: `prochot` seconds over the window (§7.3: ≥ 60 s) [P].
 pub const PROCHOT_SECONDS: u64 = 60;
-/// X.vrm: days with `prochot` seconds for normal advice (§7.3: ≥ 2) [P].
+/// X.vrm: days with [`PROCHOT_DAY_SECONDS`] of `prochot` while busy for normal advice (§7.3: ≥ 2) [P].
 pub const PROCHOT_DAYS: usize = 2;
+/// X.vrm (248, DEC-205): a day counts with this many `prochot` seconds while the processor was busy [P].
+pub const PROCHOT_DAY_SECONDS: u64 = 30;
 
 /// The GAME.cpu1t step on a hybrid processor whose game also ran on the E-cores.
 pub const ECORES_FIRST: &str = "See Game threads ran on the E-cores first: on an E-core the main thread runs at a \
@@ -136,12 +138,24 @@ pub(super) fn game_ecores(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<Telem
          Perfy does not advise it."
             .to_owned(),
     );
+    // DEC-205 (AR-04): advice needs the placement on 3 days with 10 min or more each.
+    let recurred = recur(
+        &mut item,
+        &Recurrence::of(
+            &ctx.inputs.telemetry.days,
+            w,
+            "game threads ran on the E-cores",
+            (RECURRENCE_SECONDS, RECURRENCE_DAYS),
+            |d| day_tag(d, Tag::EcoreMisplaced),
+        ),
+        met,
+    );
     out.push(finish(
         item,
         ctx.severity(Some(w), ResourceKind::Cpu1T),
         a.confidence(),
         true,
-        met,
+        recurred,
     ));
 }
 
@@ -824,18 +838,26 @@ pub(super) fn cross_vrm(
     out: &mut Vec<TelemetryItem>,
 ) {
     let t = ctx.inputs.telemetry;
-    let seconds = t
-        .days
-        .iter()
-        .fold(0u64, |s, d| s.saturating_add(day_tag(d, Tag::Prochot)));
+    // 248 (DEC-205, AR-04): the PROCHOT seconds while the processor was busy: per day aggregate at most its CPU_ALL ON
+    // seconds (the rollups do not pair the two per second, so this is an upper bound of the busy seconds with the
+    // signal); a signal while the processor idles slows nothing that waits for it.
+    let mut per_day: std::collections::BTreeMap<Date, u64> = std::collections::BTreeMap::new();
+    for d in &t.days {
+        let busy = day_tag(d, Tag::Prochot).min(day_on(d, ResourceKind::CpuAll));
+        if busy > 0 {
+            let e = per_day.entry(d.day).or_default();
+            *e = e.saturating_add(busy);
+        }
+    }
+    let seconds = per_day.values().fold(0u64, |s, n| s.saturating_add(*n));
     if seconds < PROCHOT_SECONDS {
         return;
     }
-    let days: BTreeSet<Date> = t
-        .days
+    let days: BTreeSet<Date> = per_day.keys().copied().collect();
+    let long_days: Vec<Date> = per_day
         .iter()
-        .filter(|d| day_tag(d, Tag::Prochot) > 0)
-        .map(|d| d.day)
+        .filter(|(_, n)| **n >= PROCHOT_DAY_SECONDS)
+        .map(|(d, _)| *d)
         .collect();
     let total = aggs
         .iter()
@@ -845,7 +867,7 @@ pub(super) fn cross_vrm(
     } else {
         (seconds as f64 / total as f64).min(1.0)
     };
-    let met = days.len() >= PROCHOT_DAYS;
+    let met = long_days.len() >= PROCHOT_DAYS;
     // 221c (cpu-support.md §1.2): on a laptop the embedded controller asserts PROCHOT, usually for its power supply.
     let laptop = laptop_row(ctx);
     let mut item = TelemetryItem::new(
@@ -853,27 +875,35 @@ pub(super) fn cross_vrm(
         None,
         share,
         format!(
-            "On {}, for {} in all, the board told the processor to slow down (PROCHOT) while the processor itself \
-             was below its maximum temperature: {}",
+            "On {}, for {} in all while the processor was busy, the board told the processor to slow down (PROCHOT) \
+             while the processor itself was below its maximum temperature: {}",
             words::count(days.len(), "day", "days"),
             words::duration(seconds),
             if laptop.is_some() {
                 "on a laptop this usually means its controller limited the power, for example with a power adapter \
                  weaker than the laptop's own, a worn battery, or other parts too hot."
             } else {
-                "this usually means the voltage regulators around the socket were too hot, or the board reached its \
-                 own current limit."
+                // 248 (AR-04): the regulators' own thermal bit is not among the stored tags, so the cause is not named.
+                "the board's voltage regulators were too hot or the board reached its own current limit; Perfy \
+                 cannot tell heat from a current limit."
             }
         ),
     );
     item.evidence.push(ev(
         "label.tags",
         format!(
-            "slowed by the board {} on {}",
+            "slowed by the board {} while busy on {}; {} with {} s or more (advice needs {PROCHOT_DAYS})",
             words::duration(seconds),
-            words::count(days.len(), "day", "days")
+            words::count(days.len(), "day", "days"),
+            words::count(long_days.len(), "day", "days"),
+            PROCHOT_DAY_SECONDS
         ),
     ));
+    item.notes.push(
+        "Perfy reads this signal from Intel processors only (their throttle reasons); seconds while the processor \
+         idled are not counted."
+            .to_owned(),
+    );
     if laptop.is_some() {
         item.actions.push(
             "Use the laptop's own power adapter, or one of at least its wattage, and check the battery's health in \
@@ -884,7 +914,8 @@ pub(super) fn cross_vrm(
             .push("Clean dust from the air vents and fans, and keep the vents free.".to_owned());
     } else {
         item.actions.push(
-            "Check the airflow over the heatsinks next to the processor socket (the voltage regulators)."
+            "Check the airflow over the heatsinks next to the processor socket: if heat caused the signal, better \
+             airflow removes it."
                 .to_owned(),
         );
     }
@@ -898,8 +929,8 @@ pub(super) fn cross_vrm(
         met,
     );
     let reason = format!(
-        "the processor reported the signal on {}{}",
-        words::count(days.len(), "day", "days"),
+        "the processor reported the signal for {PROCHOT_DAY_SECONDS} s or more on {}{}",
+        words::count(long_days.len(), "day", "days"),
         if met {
             String::new()
         } else {
@@ -907,5 +938,9 @@ pub(super) fn cross_vrm(
         }
     );
     sure(&mut item, &reason);
+    // DEC-206: the all-core episodes with the signal, where they exist.
+    with_cause_if_any(&mut item, t, ResourceKind::CpuAll, |e| {
+        e.tags.contains(Tag::Prochot)
+    });
     out.push(item);
 }

@@ -15,7 +15,7 @@ Inputs (read-only):
   platform facts: built in, as of 2026-10-03
 
 Advice as of 2026-10-04; inventory taken 2026-10-04T11:00:00Z
-14 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
+14 items, 2 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
 
 D4 Commit pressure: advised (Warning, cost free, confidence Medium)
   Commit reached 99.6 % of its limit (peak 76.3 GiB with 61.6 GiB of RAM) while at least 17.6 GiB stayed available: the commit limit, not the RAM, ran short. The page file is managed by Windows, but the limit stayed unchanged for 600 s while commit was at 98 % of it or more. Confidence medium: the commit charge, its limit and the available memory are measured every second, while what they mean for the page file is inferred from them.
@@ -38,16 +38,6 @@ D4 Commit pressure: advised (Warning, cost free, confidence Medium)
     - Advised: 1 day with 60 s or more at 90 % of the limit, longest episode 600 s.
     - No RAM purchase for commit pressure alone.
 
-D6 SMR hard disk and SATA link: advised (Warning, cost free, confidence High)
-  The SATA link CRC error count rose while Perfy was monitoring: WDC WD60EZAZ-00SF3B0 (from 746 to 751). Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
-  Evidence:
-    - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-10-04, 751 on 2026-10-04
-    - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
-    - fact SMR drive WDC WD60EZAZ: Western Digital SMR disclosure (2020), as of 2026-10-03, valid until 2027-01-01
-  Actions:
-    1. Reseat or replace the SATA data cable of that disk, and check the port and the connector.
-    2. Perfy alerts again if the count rises after the change.
-
 D8 Machine security hygiene: advised (Warning, cost free, confidence High)
   1 machine PATH folder is writable by non-administrators, so any user can plant DLLs that a SYSTEM or service process may load. Confidence high: the folder permissions are read from Windows.
   Evidence:
@@ -59,6 +49,13 @@ D8 Machine security hygiene: advised (Warning, cost free, confidence High)
     1. Fix the ACL of C:\ExampleSDK\1.0\Bin with the staged fix-path-acl.ps1 (it backs up the SDDL, removes the non-administrator write entry and can be reverted), or remove the folder from the machine PATH.
   Notes:
     - Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked yet.
+
+D6 SMR hard disk and SATA link: watching (Info, cost free, confidence High)
+  The SATA link CRC error count of WDC WD60EZAZ-00SF3B0 rose once, from 746 to 751, on 2026-10-04: one event, which a loose cable or a single disturbance gives; Perfy advises a check of the cable if it rises again; WDC WD60EZAZ-00SF3B0 uses shingled recording (SMR); Perfy watches it while you play and write to it, and the gaming and disk advice decide whether moving games to the NVMe drive is advised. Confidence high: the link error counts are read from the drives, and the recording technology of each model from the facts file.
+  Evidence:
+    - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-10-04, 751 on 2026-10-04
+    - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
+    - fact SMR drive WDC WD60EZAZ: Western Digital SMR disclosure (2020), as of 2026-10-03, valid until 2027-01-01
 
 D3 Resizable BAR: ok (Info, cost free, confidence Medium)
   Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence medium: the BAR size is read from the card's resources, but the discrete GPU is told apart by its memory size.
