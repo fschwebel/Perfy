@@ -9982,6 +9982,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `ipc::pool::tests::a_bounded_stop_leaves_a_long_job_and_drops_the_queue` (fixed).
   - 2026-11-04 (111 LOAD-TESTS): `relabel_worker_tests.rs` `no_block_is_planned_while_the_disk_is_full` sleeps 1 s
     (not fixed, other track's file; proposed: poll `worker.status()` up to 30 s).
+  - 2026-11-15 (item 271): `perfy-broker` `supervisor_tests.rs`: `run_survives_a_held_supervisor` slept 1.5 s after
+    the 3.3 s hold for the backlog and the helper's last status (now waits on a subscription for the Running after
+    the third Unavailable, up to 30 s); `a_crashing_helper_is_restarted_until_crash_loop` slept three
+    `crash_loop_retry` for the next start (now polls the start count, up to 30 s) (fixed).
 
 ### BC-2900 A layout record measured once and kept while the width stays the same
 
@@ -11328,3 +11332,26 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-15: D11's removable and virtual disk filter (fixed, item 273). Checked, not affected: the collector's
     `advice_drive::hard_disk` (it only decides whether a drive's writes are read; D11 then leaves the drive out),
     D11's volume and NAND lookups (now reached for connected drives only), GAME.disk's NVMe presence test.
+
+### BC-2953 A test's lower time bound started after the instant the product counts from
+
+- **Class**: the product looks at a state every period and times its reaction from the last look that saw the state;
+  a test changes the state, then starts its clock and asserts that the reaction came at least the product's delay
+  later. The last look can precede the change by one period, more when the product's thread runs late under load,
+  so the bound fails by up to that much while the product follows its rule. Narrower form of BC-87.
+- **Seen in**: 2026-11-15, two per-commit gates: `perfy-broker`
+  `broker::supervisor::tests::a_subscriber_keeps_the_helper_running` failed at `left.elapsed() >= idle_after`
+  (the idle came 986-997 ms after the drop of the subscription, against 1 s). Under load (24 busy processes and two loops of the
+  `perfy-broker` suite, 97 % CPU on 32 logical processors), 4 of 160 runs failed before the fix, 0 of 320 after.
+- **Search**: `rg -n "elapsed\(\) >=" crates`, then for each test bound: from which instant does the product count
+  its delay, and can that instant come before the test starts its clock? Checked 2026-11-15: every other test bound
+  starts its clock before the product's (`server_tests.rs` hello time-out, `tests/console.rs` duration, and the
+  bounds in `perfy-agent`, `perfy-collect`, `perfy-collector`, `perfy-win` and `perfy`).
+- **Prevention**: start the test's clock before any instant the product may count from, or give the product a
+  reference after the clock started (here a subscription made and dropped after `left` changes the hub's
+  subscription count, which the next look counts as a subscriber seen); otherwise lower the bound by the sampling
+  period, with the reason in a comment.
+- **Regression test**: the fixed test itself (`supervisor_tests.rs`).
+- **Instances**:
+  - 2026-11-15 (item 271): `a_subscriber_keeps_the_helper_running` (fixed in the test; the supervisor follows its
+    rule that a helper may run until `idle_after` after the last subscriber seen at a look).

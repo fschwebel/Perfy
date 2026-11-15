@@ -416,12 +416,34 @@ fn run_survives_a_held_supervisor(timings: Timings) -> Result<(), String> {
     let machine = FakeMachine::default();
     let (s, hub) = start_with("paced-statuses", &machine, timings);
     wait_for(&hub, "running", is(State::Running, None));
+    let (_, rx) = hub.subscribe();
     {
         let _held = machine.lock();
         std::thread::sleep(Duration::from_millis(3300));
     }
-    // The queued records are processed; the helper's last status is Running and its samples go on.
-    std::thread::sleep(Duration::from_millis(1500));
+    // The queued records are processed, then the helper's last status change: Running after its third
+    // Unavailable, waited for on the subscription rather than slept for (BC-2891). A run that ended starts the
+    // helper again, whose statuses end the wait as well; the start count below shows it.
+    let end = Instant::now() + Duration::from_secs(30);
+    let mut contended = 0u32;
+    loop {
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(crate::broker::hub::Item::Status(Source::Rmsdk, st)) => {
+                if st.reason == Some(ReasonCode::Contended) {
+                    contended += 1;
+                } else if st.state == State::Running && contended >= 3 {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                s.stop();
+                return Err(format!(
+                    "{e:?} before the last Running ({contended} Unavailable seen)"
+                ));
+            }
+        }
+    }
     let current = hub.current(Source::Rmsdk);
     s.stop();
     let m = machine.lock();
@@ -684,10 +706,13 @@ fn a_crashing_helper_is_restarted_until_crash_loop() {
         is(State::Unavailable, Some(ReasonCode::CrashLoop)),
     );
     assert!(status.code >= FAST.crash_loop_after, "{status:?}");
-    // Still retried, every crash_loop_retry (#150).
+    // Still retried (#150): a later start comes (every crash_loop_retry; waited for, not slept for, BC-2891).
     let preflights = machine.lock().preflights;
-    std::thread::sleep(FAST.crash_loop_retry * 3);
-    assert!(machine.lock().preflights > preflights);
+    let end = Instant::now() + Duration::from_secs(30);
+    while machine.lock().preflights == preflights {
+        assert!(Instant::now() < end, "no start after the crash loop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     s.stop();
 }
 
@@ -1904,8 +1929,13 @@ fn a_subscriber_keeps_the_helper_running() {
         while rx.try_recv().is_ok() {}
         std::thread::sleep(Duration::from_millis(20));
     }
-    drop(rx);
+    // The period runs from the supervisor's last look that saw a subscriber, which may come a look (one
+    // `listener_check`, more under load) before the drop (BC-2953). A subscription made after `left` changes the
+    // subscription count, so the first look after it counts as one seen: the period starts after `left`
+    // whatever the looks' timing.
     let left = Instant::now();
+    drop(hub.subscribe());
+    drop(rx);
     wait_for(&hub, "idle", idle);
     assert!(
         left.elapsed() >= IDLE_FAST.idle_after,
