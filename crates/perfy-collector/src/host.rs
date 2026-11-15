@@ -522,6 +522,13 @@ pub fn run_with(
     let note_clock = Arc::clone(&store_clock);
     // ADVICE-BG: inventory and settings changes ask the Advice worker for a new evaluation.
     let advice_trigger = ipc.as_ref().and_then(IpcServer::advice_trigger);
+    // Item 254: so do the sessions and the episodes the classifier ends (the stored telemetry the Advice reads),
+    // at most one evaluation per 10 minutes and only while a client asks for the advice.
+    let mut analytics = analytics;
+    if let (Some(p), Some(t)) = (analytics.as_mut(), &advice_trigger) {
+        let t = t.clone();
+        p.set_ended_listener(Arc::new(move |what| t.telemetry(what)));
+    }
     // BC-2890: a replay at maximum speed runs the maintenance at start only (`store_thread::Cadence::AtStart`).
     let cadence = match &replay {
         Some(r) if r.at_max_speed() => store_thread::Cadence::AtStart,
@@ -921,7 +928,12 @@ pub fn run_with(
         }
         if now >= next_store_check {
             if let Ok(st) = store.status(STATUS_TIMEOUT) {
-                store_watch.check(&st, log);
+                // Item 254: the daily job compacts and deletes what the Advice reads.
+                if store_watch.check(&st, log)
+                    && let Some(t) = &advice_trigger
+                {
+                    t.telemetry("daily job");
+                }
             }
             next_store_check = now + STORE_CHECK_EVERY;
         }
@@ -1010,7 +1022,7 @@ pub fn run_with(
         ),
     );
     if let Some(st) = &last {
-        store_watch.check(st, log);
+        let _ = store_watch.check(st, log);
     }
     if let Some(ipc) = ipc {
         let left = ipc.stop_within(layout.stop_wait);
@@ -1444,10 +1456,18 @@ struct StoreWatch {
     disk_full: bool,
     /// For `Diagnostics`.
     last_stage_commit: Option<perfy_model::time::Timestamp>,
+    /// The day of the last daily job seen; `None` until the first status (a job done before it is not a change).
+    daily_done: Option<Option<perfy_model::time::Timestamp>>,
 }
 
 impl StoreWatch {
-    fn check(&mut self, st: &perfy_store::writer_thread::WriterStatus, log: &Logger) {
+    /// Logs what changed in the writer's status; returns whether a daily job ended since the previous status
+    /// (item 254: the Advice worker is told).
+    fn check(&mut self, st: &perfy_store::writer_thread::WriterStatus, log: &Logger) -> bool {
+        let daily = self
+            .daily_done
+            .replace(st.daily_done)
+            .is_some_and(|before| before != st.daily_done && st.daily_done.is_some());
         if let Some(e) = &st.last_error
             && st.last_error != self.last_error
         {
@@ -1467,6 +1487,7 @@ impl StoreWatch {
             }
             self.disk_full = full;
         }
+        daily
     }
 }
 
@@ -1591,6 +1612,34 @@ pub fn watch_stdin() -> mpsc::Receiver<HostCommand> {
         eprintln!("perfy-collector: standard input is not watched: {e}");
     }
     receive
+}
+
+#[cfg(test)]
+mod store_watch_tests {
+    use super::StoreWatch;
+    use perfy_model::time::Timestamp;
+    use perfy_store::writer_thread::WriterStatus;
+
+    /// Item 254: the store watch reports each daily job that ended since the previous status (the Advice worker is
+    /// told that the stored telemetry changed), once: not the job a first status shows, nor a status without one.
+    #[test]
+    fn the_store_watch_reports_each_daily_job_once() {
+        let log = crate::logging::null();
+        let done = |day: i64| WriterStatus {
+            daily_done: Some(Timestamp::from_secs(1_791_072_000 + day * 86_400)),
+            ..WriterStatus::default()
+        };
+        let mut watch = StoreWatch::default();
+        assert!(!watch.check(&WriterStatus::default(), &log), "no job yet");
+        assert!(watch.check(&done(0), &log), "the first job");
+        assert!(!watch.check(&done(0), &log), "the same job");
+        assert!(watch.check(&done(1), &log), "the next day's job");
+        let mut restarted = StoreWatch::default();
+        assert!(
+            !restarted.check(&done(1), &log),
+            "a job done before the first status is no change"
+        );
+    }
 }
 
 #[cfg(test)]

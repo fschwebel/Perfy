@@ -1727,15 +1727,37 @@ On 0.1.313 with 13 days of games and AI sessions the evaluation took longer than
 time-out, so the Advice page and `perfy report` failed. The evaluation now runs off the request path
 (`ipc::advice_bg`):
 
-- A worker evaluates on a below-normal thread of its own (not the query pool), one evaluation at a time, 15 s after
-  the start, 10 minutes after each evaluation, and 5 s after an inventory snapshot with other facts or a changed
-  `config.toml` (at most one such evaluation per minute). An evaluation still running after 60 s, or when the
-  service stops, is interrupted (the store reads' interrupt, BC-975); the previous result stays. Its memory is
-  that of one evaluation, whose reads are bounded (BOUND), plus the last result, a bounded `AdviceReply`.
-- `Advice` without a time answers at once from the last result; its `at` is when it was computed, which the window
-  shows as the result's age. Before the first result the request is refused with "the advice is being prepared;
-  retry later" (`perfy_wire::ui::ADVICE_PREPARING`, a busy refusal) and brings the first evaluation forward; when
-  the evaluations so far failed, with their error. `Advice` with a time is evaluated by the same worker
+- A worker evaluates on a below-normal thread of its own (not the query pool), one evaluation at a time. An
+  evaluation still running after 60 s, or when the service stops, is interrupted (the store reads' interrupt,
+  BC-975); the previous result stays. Its memory is that of one evaluation, whose reads are bounded (BOUND), plus
+  the last result, a bounded `AdviceReply`.
+- Schedule of the kept result (item 254, 2026-11-15; `ipc::advice_schedule`): on request and when its inputs
+  changed, never while no client asks. Before, an evaluation ran 15 s after the start and every 10 minutes without
+  condition (P-F01 of the performance audit of 0.2.4: 3.3 to 4.4 s of CPU and +88 to +119 MB per run, 143 runs a
+  day). The rules:
+  - A client counts as present for 5 minutes after its last `Advice` without a time, or its last Refresh (the
+    window asks every 2 minutes while it is drawn). Without one, a change only marks the result out of date and
+    the worker's thread waits without a timer.
+  - While a client is present: a change of the configuration (an inventory snapshot with other facts, a changed
+    `config.toml`, the end of a relabel pass, a reading of the facts a user fixes that differs) is evaluated 5 s
+    after it, at most one such evaluation per minute; a change of the stored telemetry (a session or an episode
+    the classifier handed to the store, a daily job that ended) at the earliest 10 minutes after the previous
+    evaluation, so a machine whose episodes end every minute is evaluated as often as before and never more;
+    without a change, the result is evaluated again 60 minutes after it was computed.
+  - A failed evaluation keeps the result and is tried again 1 minute later, doubled at each further failure, at
+    most 60 minutes apart, while a client is present.
+  - The facts a user fixes in Windows (LC-06: the power plan, the V-Cache service and driver, the pagefile, the
+    machine PATH), which each evaluation read again and handed to the store when they differed, are read every 10
+    minutes by the worker's control thread without an evaluation (`FactsWatch`): the store records their changes
+    at the pace it did, and nothing is read while recording is stopped.
+- `Advice` without a time answers at once from the kept result; its `at` is when it was computed, which the window
+  shows as the result's age. It is refused with "the advice is being prepared; retry later"
+  (`perfy_wire::ui::ADVICE_PREPARING`, a busy refusal) and starts an evaluation before the first result, and for
+  the first request after a pause (no client present) that finds the result out of date and either more than 10
+  minutes old or behind a configuration change, until that evaluation ended: a reader thus still gets a result
+  that is at most 10 minutes old or whose inputs did not change, and that holds every configuration change. When
+  the evaluations so far failed, the refusal carries their error and the minutes until the retry.
+  `Advice` with a time is evaluated by the same worker
   (ADVICE-PARTS; on the query pool it timed out on a large store): each time goes in a slot of its own (TIMED-SLOT, at
   most 4; with all four waiting, running or holding an answer not yet read, a request for a fifth time is refused
   as being prepared without a slot, and its next request tries again), evaluated one at a time in the order

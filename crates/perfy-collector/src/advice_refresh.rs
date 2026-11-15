@@ -9,8 +9,10 @@
 //! (N3L-F04): with the writer's queue full, they are not stored and the evaluation uses them all the same.
 //! N3L-F02: the refresh stores at most one reading per [`Limits::store_every`] (the inventory thread's
 //! `FACTS_INTERVAL`, 10 minutes, as for the agent's facts, SG3AR-F02); a change read within it is used by the
-//! evaluation but stored only by the next allowed reading (the kept evaluation reads every 10 minutes) or the
-//! inventory thread's next snapshot, so a fact that flaps stores no more than the inventory thread would.
+//! evaluation but stored only by the next allowed reading or the inventory thread's next snapshot, so a fact that
+//! flaps stores no more than the inventory thread would. Item 254: the evaluations run on request and on change, no
+//! longer every 10 minutes, so the Advice worker also calls the refresh every 10 minutes without an evaluation
+//! (`ipc::advice_bg::FactsWatch`): the store gets the facts read again at the pace it did.
 //!
 //! The reading runs on a thread of its own and is waited for at most [`READ_WAIT`]: a source that hangs (a PATH
 //! folder on a dead network share) costs the evaluation that time, then the stored snapshot is used (AGENTS.md

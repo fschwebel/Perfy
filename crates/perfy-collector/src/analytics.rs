@@ -131,7 +131,14 @@ pub struct Prepared {
     frames_on: Arc<AtomicBool>,
     /// The live load the relabel pauses on (RELABEL): the analytics thread notes every label.
     live: Option<Arc<crate::relabel_worker::LiveLoad>>,
+    /// Told each session and each episode the analytics thread stored ([`Prepared::set_ended_listener`]).
+    ended: Option<EndedListener>,
 }
+
+/// Hears that a session or an episode ended and was handed to the store, with what ended ("session ended",
+/// "episode ended"). Item 254: the stored telemetry the Advice reads changed. Called on the analytics thread: it
+/// must not block.
+pub type EndedListener = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 /// The classifier's configuration from the `[analytics]` section of `config.toml` (M8.15): the image names
 /// mapped to a workload, and those mapped to `never`.
@@ -220,7 +227,14 @@ impl Prepared {
             counters: Arc::new(Counters::default()),
             frames_on: Arc::new(AtomicBool::new(true)),
             live: None,
+            ended: None,
         }
+    }
+
+    /// The listener told each session and each episode the analytics thread stored (item 254: the Advice worker
+    /// marks its result out of date).
+    pub fn set_ended_listener(&mut self, ended: EndedListener) {
+        self.ended = Some(ended);
     }
 
     /// The live load the analytics thread notes every label in, for the relabel's pause (RELABEL).
@@ -1249,6 +1263,8 @@ struct Worker {
     /// first second after it was taken), so that an engine restarted with a new layout (LE-02) has the same.
     facts: MachineFacts,
     pending_facts: VecDeque<(Timestamp, MachineFacts)>,
+    /// Told each session and each episode handed to the store (item 254).
+    ended: Option<EndedListener>,
 }
 
 /// Snapshots kept for an engine restart, at most (they wait for the next second; a few in practice).
@@ -1274,6 +1290,15 @@ impl Worker {
             live: p.live.clone(),
             facts: p.facts.clone(),
             pending_facts: VecDeque::new(),
+            ended: p.ended.clone(),
+        }
+    }
+
+    /// Tells the listener that a session or an episode was handed to the store. A listener that panics is
+    /// contained by the caller's `catch_unwind` ([`Worker::run`]), as the rest of a second is.
+    fn note_ended(&self, what: &'static str) {
+        if let Some(ended) = &self.ended {
+            ended(what);
         }
     }
 
@@ -1390,7 +1415,9 @@ impl Worker {
 
     fn send_episode(&self, e: &Episode, layout: &Layout) {
         let sent = episode_row(e, layout).map(|row| self.store.episode(row));
-        if !matches!(sent, Some(Ok(()))) {
+        if matches!(sent, Some(Ok(()))) {
+            self.note_ended("episode ended");
+        } else {
             self.counters.errors.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1402,6 +1429,8 @@ impl Worker {
             .is_err()
         {
             self.counters.errors.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.note_ended("session ended");
         }
     }
 

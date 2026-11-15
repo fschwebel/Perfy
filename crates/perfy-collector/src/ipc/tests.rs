@@ -1632,7 +1632,6 @@ fn os_advice_status_returns_the_part_times_of_the_last_evaluation() {
     drop(open(&dir.join("perfy.db"), Access::ReadWrite).expect("store"));
     let limits = Limits {
         advice: super::advice_bg::Schedule {
-            first: Duration::from_secs(3600),
             min_gap: Duration::ZERO,
             ..super::advice_bg::Schedule::default()
         },
@@ -1690,10 +1689,6 @@ fn os_advice_for_a_given_time_is_prepared_by_the_worker_past_the_query_time_out(
     drop(open(&dir.join("perfy.db"), Access::ReadWrite).expect("store"));
     let limits = Limits {
         query_timeout: Duration::from_millis(1),
-        advice: super::advice_bg::Schedule {
-            first: Duration::from_secs(3600),
-            ..super::advice_bg::Schedule::default()
-        },
         ..Limits::default()
     };
     let (server, name) = start(limits, LiveRing::default(), dir.join("perfy.db"));
@@ -1741,7 +1736,6 @@ fn os_advice_answers_from_the_background_result_within_100_ms() {
     drop(open(&dir.join("perfy.db"), Access::ReadWrite).expect("store"));
     let limits = Limits {
         advice: super::advice_bg::Schedule {
-            first: Duration::from_secs(3600),
             min_gap: Duration::ZERO,
             ..super::advice_bg::Schedule::default()
         },
@@ -1783,6 +1777,89 @@ fn os_advice_answers_from_the_background_result_within_100_ms() {
         .min()
         .unwrap_or(Duration::MAX);
     assert!(fastest < Duration::from_millis(100), "took {fastest:?}");
+    drop(c);
+    server.stop();
+}
+
+/// Item 254 (P-F01): a server no client asks for the advice evaluates nothing, and still has the facts a user fixes
+/// in Windows read again at their pace from the stored snapshot (each evaluation read them while it ran every 10
+/// minutes); the first `Advice` then starts the first evaluation.
+#[test]
+fn os_the_facts_are_read_again_without_a_client_and_nothing_is_evaluated_until_one_asks() {
+    use perfy_model::inventory::{Item, Snapshot};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let dir = TestDir::new("ipc-advice-facts");
+    let db = dir.join("perfy.db");
+    let mut w = Writer::new(
+        open(&db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    );
+    let stored = Snapshot::new(
+        Timestamp::from_secs(1_791_100_000),
+        vec![Item::new("power.plan", "Balanced").expect("item")],
+    )
+    .expect("snapshot");
+    w.record_inventory(&stored).expect("inventory");
+    w.stage().expect("stage");
+    drop(w);
+    let limits = Limits {
+        advice: super::advice_bg::Schedule {
+            facts_every: Duration::from_millis(100),
+            min_gap: Duration::ZERO,
+            ..super::advice_bg::Schedule::default()
+        },
+        ..Limits::default()
+    };
+    let (server, name) = start(limits, LiveRing::default(), db);
+    let readings = Arc::new(AtomicU32::new(0));
+    let seen = Arc::clone(&readings);
+    let read_from = stored.clone();
+    server.set_refresh(Arc::new(move |previous: &Snapshot| {
+        // The reading starts from the store's latest snapshot.
+        assert!(previous.same_facts(&read_from), "{previous:?}");
+        seen.fetch_add(1, Ordering::SeqCst);
+        crate::advice_cmd::Refreshed::Fresh(previous.clone())
+    }));
+    let started = Instant::now();
+    while readings.load(Ordering::SeqCst) < 3 && started.elapsed() < WAIT * 2 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        readings.load(Ordering::SeqCst) >= 3,
+        "the facts were read {} times",
+        readings.load(Ordering::SeqCst)
+    );
+    let mut c = client(&name);
+    let Reply::AdviceStatus(before) = c.request(Request::AdviceStatus, WAIT).expect("status")
+    else {
+        panic!("not an advice status");
+    };
+    assert_eq!(
+        (before.evaluations, before.running, before.computed_at),
+        (0, false, None),
+        "evaluated without a request"
+    );
+    let first = c
+        .request(Request::Advice { at: None }, WAIT)
+        .expect_err("no result yet");
+    assert!(
+        matches!(&first, ClientError::Server(r) if r.is_preparing()),
+        "{first}"
+    );
+    let asked = Instant::now();
+    loop {
+        match c.request(Request::Advice { at: None }, WAIT) {
+            Ok(Reply::Advice(_)) => break,
+            Err(ClientError::Server(r)) if r.is_preparing() && asked.elapsed() < WAIT * 4 => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let Reply::AdviceStatus(after) = c.request(Request::AdviceStatus, WAIT).expect("status") else {
+        panic!("not an advice status");
+    };
+    assert_eq!(after.evaluations, 1);
     drop(c);
     server.stop();
 }

@@ -373,14 +373,13 @@ fn handle(
             let client = out.c.conn.pipe().client_process_id().ok();
             handlers::mark(ctx, sid, client, &m).map(|()| Reply::Ack)
         }
-        // ADVICE-BG: the advice as of now is the worker's last result, answered at once; ADVICE-PARTS: the advice as
-        // of a given time is evaluated by the worker as well, refused as being prepared until it is ready.
+        // ADVICE-BG: the advice without a time is the worker's kept result, answered at once (item 254: the request
+        // keeps it current, and the first one after a pause waits for an evaluation when it is out of date);
+        // ADVICE-PARTS: the advice as of a given time is evaluated by the worker as well, refused as being prepared
+        // until it is ready.
         Request::Advice { at } if ctx.worker.get().is_some() => {
             let answer = match at {
-                None => ctx
-                    .worker
-                    .get()
-                    .map(|w| w.result().ok_or_else(|| w.no_result())),
+                None => ctx.worker.get().map(super::advice_bg::Worker::kept),
                 Some(at) => match super::advice_wire::check_at(at) {
                     Err(refusal) => Some(Err(refusal)),
                     Ok(()) => ctx.worker.get().map(|w| w.timed(at, ctx.now())),

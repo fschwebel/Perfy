@@ -782,7 +782,8 @@ before it runs as a service (AGENTS.md §6).
   "N block(s) of them are skipped until the service restarts" while the worker skips blocks whose relabel kept
   failing (N3R-F05, N3R-F19; the only part from the worker's state). The service log records the start and end of
   each pass (blocks, seconds relabelled and kept, failed and stale blocks, seconds replayed, busy time, commit
-  time). At the end of a pass the Advice worker is asked for a new evaluation (ADVICE-BG trigger). Its cost is the
+  time). At the end of a pass the Advice worker is told that its inputs changed (ADVICE-BG trigger; item 254: the
+  evaluation runs while a client asks for the advice, else at the next request). Its cost is the
   self-cost series `self.relabel.busy` (sensors.md §14, part of `self.cpu.time`): while it runs, the Sensors
   own-cost card and doctor's self-cost line say how much of the collector's CPU time it takes (N3R-F09). A row on
   the Perfy health card needs a new pipe message (protocol 7); not built.

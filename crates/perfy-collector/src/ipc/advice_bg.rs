@@ -1,11 +1,17 @@
 //! The Advice evaluation off the request path (ADVICE-BG, ipc.md §6.3, advisor.md §12).
 //!
-//! - [`Worker`]: a control thread evaluates the advice on a below-normal thread of its own (not the query pool) at
-//!   start (after [`Schedule::first`]), every [`Schedule::every`] and after an inventory or settings change
-//!   ([`Trigger`], [`InventoryWatch`]), each evaluation interrupted past [`Schedule::deadline`] or at the stop. It
-//!   keeps the last result, which the `Advice` request without a time answers at once; before the first result
-//!   the request is refused with [`perfy_wire::ui::ADVICE_PREPARING`] (a busy-type refusal) and brings the first
-//!   evaluation forward. An `Advice` with a time is evaluated by the worker too ([`Worker::timed`], ADVICE-PARTS:
+//! - [`Worker`]: a control thread evaluates the advice on a below-normal thread of its own (not the query pool),
+//!   each evaluation interrupted past [`Schedule::deadline`] or at the stop. Item 254 (P-F01): the kept result is
+//!   evaluated on request and when its inputs changed ([`Trigger`], [`InventoryWatch`]), and every
+//!   [`Schedule::every`] while a client keeps asking, never while none does ([`super::advice_schedule::Kept`]
+//!   holds the rules); before it, an evaluation ran 15 s after the start and every 10 minutes without condition.
+//!   The worker keeps the last result, which the `Advice` request without a time answers ([`Worker::kept`]);
+//!   before the first result, and for the first request after a pause that finds the result out of date, the
+//!   request is refused with [`perfy_wire::ui::ADVICE_PREPARING`] (a busy-type refusal) and starts the
+//!   evaluation. Every [`Schedule::facts_every`] the control thread has the facts a user fixes in Windows read
+//!   again ([`FactsWatch`]), as each evaluation did while it ran every 10 minutes: the store keeps recording their
+//!   changes at that pace, and a change marks the result out of date.
+//!   An `Advice` with a time is evaluated by the worker too ([`Worker::timed`], ADVICE-PARTS:
 //!   on the query pool it did not fit the query time-out on a large store): refused as being prepared until its
 //!   result is ready, the client asking again. Without a worker both run on the query pool ([`evaluate_timed`]).
 //!   N3L-F03: an `Advice` as of now (within [`LIVE_WITHIN`], the Refresh button) has a slot of its own, shared by
@@ -15,6 +21,7 @@
 //! - Every evaluation is timed per part ([`crate::advice_timing`]), logged in one line of the service log and kept
 //!   as the last evaluation ([`Evaluations`]), which the protocol 5 `AdviceStatus` request returns from memory.
 
+use super::advice_schedule::{Asked, Change, Due, Kept};
 use super::handlers::Refusal;
 use crate::advice_timing::Timings;
 use perfy_model::inventory::Snapshot;
@@ -194,9 +201,8 @@ pub fn evaluate_timed(
 /// When the background worker evaluates the advice ([`super::Limits::advice`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Schedule {
-    /// The first evaluation, after the start (the window's first `Advice` brings it forward).
-    pub first: Duration,
-    /// The next evaluation after one ends.
+    /// The fallback: while a client keeps asking and nothing changed, the kept result is evaluated again this long
+    /// after it was computed (item 254; 10 minutes before it, with or without a client).
     pub every: Duration,
     /// An evaluation still running after this is interrupted; the previous result stays.
     pub deadline: Duration,
@@ -208,17 +214,34 @@ pub struct Schedule {
     /// N3L-F03: an `Advice` as of now asked within this time after the last such evaluation ended gets its result;
     /// evaluations as of now start at least this long apart.
     pub live_gap: Duration,
+    /// A client counts as present for this long after its last `Advice` request without a time: the window asks
+    /// every 2 minutes while it is drawn, so two missed requests end its presence.
+    pub attention: Duration,
+    /// A change of the stored telemetry (a session or an episode ended, the daily job) is evaluated at least this
+    /// long after the previous evaluation ended, which is the period before item 254: a machine whose episodes end
+    /// every minute is evaluated as often as before, never more. A result younger than this also answers the
+    /// first request after a pause when only the telemetry changed.
+    pub telemetry_gap: Duration,
+    /// A failed evaluation is tried again this long after it ended, doubled at each further failure, at most
+    /// [`Schedule::every`].
+    pub retry: Duration,
+    /// The facts a user fixes in Windows are read again this long after their previous reading ended
+    /// ([`FactsWatch`]): the pace at which the evaluations read and stored them before item 254.
+    pub facts_every: Duration,
 }
 
 impl Default for Schedule {
     fn default() -> Self {
         Schedule {
-            first: Duration::from_secs(15),
-            every: Duration::from_secs(600),
+            every: Duration::from_secs(3600),
             deadline: Duration::from_secs(60),
             settle: Duration::from_secs(5),
             min_gap: Duration::from_secs(60),
             live_gap: Duration::from_secs(10),
+            attention: Duration::from_secs(300),
+            telemetry_gap: Duration::from_secs(600),
+            retry: Duration::from_secs(60),
+            facts_every: Duration::from_secs(600),
         }
     }
 }
@@ -289,16 +312,21 @@ const SLICE: Duration = Duration::from_millis(50);
 /// each other's slot. The memory is that of this many bounded `AdviceReply`.
 pub const TIMED_SLOTS: usize = 4;
 
+/// Reads the facts a user fixes in Windows again and hands them to the store when they differ from the stored
+/// snapshot (the evaluation's [`crate::advice_cmd::Refresh`], without an evaluation); returns whether they differ.
+/// It may block for the reading's wait ([`crate::advice_refresh::READ_WAIT`]).
+pub type FactsWatch = Arc<dyn Fn() -> bool + Send + Sync>;
+
 #[derive(Default)]
 struct WorkerState {
-    /// The next evaluation and why it runs.
-    due: Option<(Instant, &'static str)>,
+    /// When the kept result is evaluated next, and what a request for it is answered (item 254).
+    kept: Kept,
+    /// The next reading of the facts a user fixes ([`FactsWatch`]); `None` without a watch.
+    facts_due: Option<Instant>,
     stop: bool,
     running: bool,
     /// The running evaluation's interrupt.
     interrupt: Option<Arc<Interrupt>>,
-    /// When the last evaluation ended.
-    last_end: Option<Instant>,
     /// The last kept result.
     result: Option<Arc<AdviceReply>>,
     /// The last evaluation failed and no result is kept: its error, for the `Advice` request's refusal.
@@ -358,29 +386,37 @@ impl WorkerShared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Brings the next evaluation forward to `at` (not before the minimum gap after the last one).
-    fn bring_forward(&self, at: Instant, reason: &'static str) {
+    /// An input of the kept result changed: it is out of date from now on, and evaluated again when a client asks
+    /// or is present ([`Kept::changed`]).
+    fn changed(&self, reason: &'static str, change: Change) {
         let mut s = self.lock();
-        let at = match s.last_end {
-            Some(end) => at.max(end + self.schedule.min_gap),
-            None => at,
-        };
-        if s.due.is_none_or(|(d, _)| at < d) {
-            s.due = Some((at, reason));
+        if s.kept
+            .changed(Instant::now(), reason, change, &self.schedule)
+        {
             self.wake.notify_all();
         }
     }
 }
 
-/// Asks the worker for an evaluation after an inventory or settings change; does nothing once the server is gone.
+/// Tells the worker that an input of the advice changed; does nothing once the server is gone. Item 254: the
+/// change marks the kept result out of date; it is evaluated while a client is present, else at the next request.
 #[derive(Clone)]
 pub struct Trigger(Weak<WorkerShared>);
 
 impl Trigger {
-    /// An evaluation [`Schedule::settle`] from now (at most one per [`Schedule::min_gap`]).
+    /// A change of the configuration (an inventory snapshot with other facts, `config.toml`, a relabel pass):
+    /// evaluated [`Schedule::settle`] from now, at most one per [`Schedule::min_gap`].
     pub fn changed(&self, reason: &'static str) {
         if let Some(w) = self.0.upgrade() {
-            w.bring_forward(Instant::now() + w.schedule.settle, reason);
+            w.changed(reason, Change::Configuration);
+        }
+    }
+
+    /// A change of the stored telemetry (a session or an episode ended, the daily job ran): evaluated at most
+    /// once per [`Schedule::telemetry_gap`].
+    pub fn telemetry(&self, reason: &'static str) {
+        if let Some(w) = self.0.upgrade() {
+            w.changed(reason, Change::Telemetry);
         }
     }
 }
@@ -418,17 +454,22 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// Starts the worker; `jobs` gives the next job (`None`: the server is gone, the worker ends).
+    /// Starts the worker; `jobs` gives the next job (`None`: the server is gone, the worker ends). Nothing is
+    /// evaluated until a client asks (item 254). With `facts`, the facts a user fixes are read again every
+    /// [`Schedule::facts_every`] from the start on.
     pub fn start(
         schedule: Schedule,
         log: Arc<Logger>,
         record: Arc<Evaluations>,
         jobs: impl Fn() -> Option<Job> + Send + 'static,
         evaluate: Evaluate,
+        facts: Option<FactsWatch>,
     ) -> std::io::Result<Worker> {
         let shared = Arc::new(WorkerShared {
             state: Mutex::new(WorkerState {
-                due: Some((Instant::now() + schedule.first, "start")),
+                facts_due: facts
+                    .as_ref()
+                    .and_then(|_| Instant::now().checked_add(schedule.facts_every)),
                 ..WorkerState::default()
             }),
             wake: Condvar::new(),
@@ -437,7 +478,9 @@ impl Worker {
         let control = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("perfy-advice-control".to_owned())
-            .spawn(move || control_loop(&control, &log, &record, &jobs, &evaluate))?;
+            .spawn(move || {
+                control_loop(&control, &log, &record, &jobs, &evaluate, facts.as_ref());
+            })?;
         Ok(Worker {
             shared,
             thread: Mutex::new(Some(thread)),
@@ -448,30 +491,40 @@ impl Worker {
         Trigger(Arc::downgrade(&self.shared))
     }
 
-    /// The last kept result.
+    /// The last kept result, as it is (no request: the schedule does not see it).
+    #[cfg(test)]
     pub fn result(&self) -> Option<Arc<AdviceReply>> {
         self.shared.lock().result.clone()
     }
 
-    /// An `Advice` request found no result: the refusal to answer with. Brings the first evaluation forward when
-    /// none runs (at most one per [`Schedule::min_gap`]).
-    pub fn no_result(&self) -> Refusal {
-        let (running, failed) = {
-            let s = self.shared.lock();
-            (s.running, s.failed.clone())
-        };
-        if !running {
-            self.shared.bring_forward(Instant::now(), "first request");
+    /// An `Advice` request without a time (item 254): the kept result, which a request keeps current while its
+    /// client is present ([`Kept::request`]: a result out of date starts one evaluation). Refused as being
+    /// prepared before the first result, and for the first request after a pause that finds the result out of
+    /// date, until the evaluation it started ended; with the error when the evaluations so far failed and none
+    /// runs.
+    pub fn kept(&self) -> Result<Arc<AdviceReply>, Refusal> {
+        let now = Instant::now();
+        let mut s = self.shared.lock();
+        if s.stop {
+            return Err((ErrorCode::Unavailable, "the service is stopping".to_owned()));
         }
-        match failed {
-            Some(e) if !running => (
-                ErrorCode::Internal,
-                format!(
-                    "the advice could not be prepared ({e}); the service tries again within {} min",
-                    self.shared.schedule.every.as_secs().div_ceil(60)
-                ),
-            ),
-            _ => (ErrorCode::Unavailable, ADVICE_PREPARING.to_owned()),
+        let (asked, moved) = s.kept.request(now, &self.shared.schedule);
+        if moved {
+            self.shared.wake.notify_all();
+        }
+        match (asked, &s.result) {
+            (Asked::Kept, Some(result)) => Ok(Arc::clone(result)),
+            (_, None) => match &s.failed {
+                Some(e) if !s.running => Err((
+                    ErrorCode::Internal,
+                    format!(
+                        "the advice could not be prepared ({e}); the service tries again in about {} min",
+                        s.kept.retry_minutes(now, &self.shared.schedule)
+                    ),
+                )),
+                _ => Err(preparing()),
+            },
+            (Asked::Preparing, Some(_)) => Err(preparing()),
         }
     }
 
@@ -528,6 +581,8 @@ impl Worker {
     /// asking within the gap, a reader cannot restart or replace another reader's, and two start at least the gap
     /// apart.
     fn live(&self, s: &mut WorkerState, at: Timestamp) -> Result<Arc<AdviceReply>, Refusal> {
+        // Item 254: the reader of a Refresh is a client that is present.
+        s.kept.refresh_asked(Instant::now());
         if let Some(l) = &s.live {
             let recent = l
                 .ended
@@ -583,18 +638,24 @@ impl Drop for Worker {
 /// What the worker runs next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Run {
-    /// The kept result, as of the job's time, and why it runs.
-    Kept(&'static str),
-    /// The advice as of a given time ([`Worker::timed`]).
-    Timed(Timestamp),
-    /// The advice as of now, of the shared live slot ([`Worker::live`]).
-    Live(Timestamp),
+    /// The kept result, as of the job's time: why it runs, and the changes it will hold ([`Kept::start`]).
+    Kept(&'static str, u64),
+    /// The advice as of a given time ([`Worker::timed`]), and the changes it will hold ([`Kept::token`]) if it
+    /// becomes the kept result (a time that is the service's now when its evaluation starts).
+    Timed(Timestamp, u64),
+    /// The advice as of now, of the shared live slot ([`Worker::live`]), and the changes it will hold
+    /// ([`Kept::token`]) if it becomes the kept result.
+    Live(Timestamp, u64),
+    /// The reading of the facts a user fixes ([`FactsWatch`]); no evaluation.
+    Facts,
 }
 
 /// Waits for the next evaluation (the advice as of now first, then the oldest waiting time: a client waits for
 /// them); `None` once stopped. The live slot cannot hold the others back: after its evaluation it answers from
 /// the result for [`Schedule::live_gap`], so a waiting request for a given time runs next. TIMED-SLOT: nor can the
-/// times hold the kept result back: once it is due, it runs right after an evaluation for a given time.
+/// times hold the kept result back: once it is due, it runs right after an evaluation for a given time. Item 254:
+/// the kept result is due by [`Kept::poll`], and with nothing due and no reading of the facts to come the wait has
+/// no time-out: the thread sleeps until a request or a change.
 fn next(shared: &WorkerShared) -> Option<Run> {
     let mut s = shared.lock();
     loop {
@@ -608,10 +669,12 @@ fn next(shared: &WorkerShared) -> Option<Run> {
             let at = t.at;
             s.running = true;
             s.after_timed = false;
-            return Some(Run::Live(at));
+            let token = s.kept.token();
+            return Some(Run::Live(at, token));
         }
         let now = Instant::now();
-        let kept_due = s.due.is_some_and(|(at, _)| now >= at);
+        let due = s.kept.poll(now, &shared.schedule);
+        let kept_due = matches!(due, Due::Run(_));
         if !(kept_due && s.after_timed)
             && let Some(t) = s
                 .timed
@@ -622,26 +685,38 @@ fn next(shared: &WorkerShared) -> Option<Run> {
             let at = t.at;
             s.running = true;
             s.after_timed = true;
-            return Some(Run::Timed(at));
+            let token = s.kept.token();
+            return Some(Run::Timed(at, token));
         }
-        match s.due {
-            Some((at, reason)) if now >= at => {
-                s.due = None;
+        let until = match due {
+            Due::Run(reason) => {
+                let token = s.kept.start();
                 s.running = true;
                 s.after_timed = false;
-                return Some(Run::Kept(reason));
+                return Some(Run::Kept(reason, token));
             }
-            Some((at, _)) => {
-                s = shared
+            Due::At(at) => Some(at),
+            Due::Idle => None,
+        };
+        if s.facts_due.is_some_and(|at| now >= at) {
+            // The next reading is set when this one ended (`control_loop`).
+            s.facts_due = None;
+            return Some(Run::Facts);
+        }
+        let until = match (until, s.facts_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        s = match until {
+            Some(at) => {
+                shared
                     .wake
                     .wait_timeout(s, at.saturating_duration_since(now))
                     .unwrap_or_else(PoisonError::into_inner)
-                    .0;
+                    .0
             }
-            None => {
-                s = shared.wake.wait(s).unwrap_or_else(PoisonError::into_inner);
-            }
-        }
+            None => shared.wake.wait(s).unwrap_or_else(PoisonError::into_inner),
+        };
     }
 }
 
@@ -651,34 +726,50 @@ fn control_loop(
     record: &Evaluations,
     jobs: &dyn Fn() -> Option<Job>,
     evaluate: &Evaluate,
+    facts: Option<&FactsWatch>,
 ) {
     while let Some(run) = next(shared) {
+        if run == Run::Facts {
+            read_facts(shared, log, facts);
+            continue;
+        }
         let Some(job) = jobs() else {
             return;
         };
-        run_one(shared, log, record, job, run, evaluate);
+        let read_again = run_one(shared, log, record, job, run, evaluate);
         let mut s = shared.lock();
         s.running = false;
         s.interrupt = None;
-        // An evaluation for a given time leaves the kept result's schedule as it is.
-        let Run::Kept(_) = run else {
-            continue;
-        };
-        let now = Instant::now();
-        s.last_end = Some(now);
-        // ADVICE-PARTS (BC-1112): a change that arrived during the evaluation was brought forward against the
-        // previous end (or none); it waits the minimum gap after this one.
-        let gap = now + shared.schedule.min_gap;
-        if let Some((d, reason)) = s.due
-            && d < gap
-        {
-            s.due = Some((gap, reason));
+        // An evaluation as of now read the facts a user fixes itself (LC-06): the watch's next reading counts from
+        // its end.
+        if read_again && facts.is_some() {
+            s.facts_due = Instant::now().checked_add(shared.schedule.facts_every);
         }
-        let periodic = now + shared.schedule.every;
-        // A change that arrived during the evaluation keeps its earlier time.
-        if s.due.is_none_or(|(d, _)| periodic < d) {
-            s.due = Some((periodic, "every 10 minutes"));
-        }
+    }
+}
+
+/// One reading of the facts a user fixes, on the control thread ([`FactsWatch`]): a change marks the kept result
+/// out of date, as an inventory snapshot with other facts does. A panic of the reading is logged and counts as no
+/// change (AGENTS.md section 15); the next reading is [`Schedule::facts_every`] after this one ended.
+fn read_facts(shared: &WorkerShared, log: &Logger, facts: Option<&FactsWatch>) {
+    let changed = facts.is_some_and(|read| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read())).unwrap_or_else(|_| {
+            log.warn("advice", "the reading of the inventory facts panicked");
+            false
+        })
+    });
+    let now = Instant::now();
+    let mut s = shared.lock();
+    s.facts_due = facts.and_then(|_| now.checked_add(shared.schedule.facts_every));
+    if changed
+        && s.kept.changed(
+            now,
+            "inventory facts changed",
+            Change::Configuration,
+            &shared.schedule,
+        )
+    {
+        shared.wake.notify_all();
     }
 }
 
@@ -715,9 +806,11 @@ fn settle(
 ) {
     let outcome = line.outcome;
     match run {
-        Run::Kept(_) => {
+        Run::Facts => {}
+        Run::Kept(_, token) => {
             record.finished(line, result.as_ref().ok().map(|r| r.at));
             let mut s = shared.lock();
+            let kept = result.is_ok();
             match result {
                 Ok(reply) => {
                     s.result = Some(Arc::new(reply));
@@ -728,13 +821,16 @@ fn settle(
                 }
                 Err(_) => {}
             }
+            // Item 254: the next evaluation is planned from this end (the retry, a change that arrived meanwhile
+            // after its gap, else the fallback).
+            s.kept.ended(Instant::now(), token, kept, &shared.schedule);
         }
-        Run::Timed(at) | Run::Live(at) => {
+        Run::Timed(at, token) | Run::Live(at, token) => {
             record.finished_timed(line);
             let mut s = shared.lock();
             let mut adopted = None;
             let slot = match run {
-                Run::Live(_) => s.live.as_mut(),
+                Run::Live(..) => s.live.as_mut(),
                 _ => s.timed.iter_mut().find(|t| t.at == at),
             };
             if let Some(t) = slot
@@ -762,6 +858,8 @@ fn settle(
             {
                 s.result = Some(reply);
                 s.failed = None;
+                // Item 254: it counts as the kept result's evaluation, with the changes it started with.
+                s.kept.adopted(Instant::now(), token, &shared.schedule);
             }
         }
     }
@@ -769,7 +867,8 @@ fn settle(
 
 /// Runs one evaluation on its own below-normal thread and waits for it, interrupting it past the deadline or on a
 /// stop (repeated every [`SLICE`]: SQLite drops an interrupt that arrives between statements). `job.at` is when it
-/// starts; an evaluation for a given time is evaluated as of that time.
+/// starts; an evaluation for a given time is evaluated as of that time. Returns whether the evaluation had the
+/// facts a user fixes read again (its job's refresh).
 fn run_one(
     shared: &WorkerShared,
     log: &Logger,
@@ -777,24 +876,30 @@ fn run_one(
     mut job: Job,
     run: Run,
     evaluate: &Evaluate,
-) {
+) -> bool {
+    if run == Run::Facts {
+        // Not an evaluation (`control_loop` reads the facts itself).
+        return false;
+    }
     let interrupt = Interrupt::new();
     shared.lock().interrupt = Some(Arc::clone(&interrupt));
     record.started();
     let started = job.at;
-    let adopt = matches!(run, Run::Timed(at) | Run::Live(at) if is_live(at, started));
+    let adopt = matches!(run, Run::Timed(at, _) | Run::Live(at, _) if is_live(at, started));
     let reason = match run {
-        Run::Kept(reason) => reason,
-        Run::Timed(at) | Run::Live(at) => {
+        Run::Kept(reason, _) => reason,
+        Run::Timed(at, _) | Run::Live(at, _) => {
             job.refresh = live_refresh(job.refresh.as_ref(), at, started);
             job.at = at;
-            if matches!(run, Run::Live(_)) {
+            if matches!(run, Run::Live(..)) {
                 "as of now"
             } else {
                 "for a given time"
             }
         }
+        Run::Facts => "facts",
     };
+    let read_again = job.refresh.is_some();
     let (tx, rx) = mpsc::channel::<Outcome>();
     let thread_interrupt = Arc::clone(&interrupt);
     let thread_evaluate = Arc::clone(evaluate);
@@ -826,7 +931,7 @@ fn run_one(
             );
             let refusal = (ErrorCode::Internal, text.clone());
             settle(shared, record, run, line, Some(text), Err(refusal), false);
-            return;
+            return false;
         }
     };
     let deadline = Instant::now() + shared.schedule.deadline;
@@ -880,6 +985,7 @@ fn run_one(
     }
     let line = evaluation_line(started, &timings, outcome, error.as_deref());
     settle(shared, record, run, line, error, result, adopt);
+    read_again
 }
 
 #[cfg(test)]
@@ -950,14 +1056,15 @@ mod tests {
         }
     }
 
-    fn schedule(first: Duration, deadline: Duration) -> Schedule {
+    /// A schedule without settle time or gaps; nothing runs until a test asks (item 254).
+    fn schedule(deadline: Duration) -> Schedule {
         Schedule {
-            first,
-            every: Duration::from_secs(3600),
             deadline,
             settle: Duration::ZERO,
             min_gap: Duration::ZERO,
+            telemetry_gap: Duration::ZERO,
             live_gap: Duration::from_secs(60),
+            ..Schedule::default()
         }
     }
 
@@ -1013,6 +1120,7 @@ mod tests {
             Arc::clone(&record),
             jobs,
             evaluate,
+            None,
         )
         .expect("worker");
         (w, record)
@@ -1021,10 +1129,8 @@ mod tests {
     /// The deadline interrupts a running evaluation; with no result kept, the request's refusal names it.
     #[test]
     fn an_evaluation_past_its_deadline_is_interrupted_and_reported() {
-        let (w, record) = start(
-            schedule(Duration::ZERO, Duration::from_millis(200)),
-            until_interrupted(),
-        );
+        let (w, record) = start(schedule(Duration::from_millis(200)), until_interrupted());
+        assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
         let s = wait_for(&record, |s| s.evaluations > 0);
         let last = s.last.expect("an evaluation ended");
         assert_eq!(last.outcome, EvaluationOutcome::DeadlinePassed);
@@ -1034,18 +1140,18 @@ mod tests {
             last.total_us
         );
         assert!(w.result().is_none());
-        let (code, detail) = w.no_result();
+        let (code, detail) = w.kept().map(|r| r.at).expect_err("no result");
         assert_eq!(code, ErrorCode::Internal, "{detail}");
         assert!(detail.contains("not finished within"), "{detail}");
+        // Item 254: the retry waits its back-off, one minute after the first failure.
+        assert!(detail.ends_with("tries again in about 1 min"), "{detail}");
     }
 
     /// A stop interrupts the running evaluation, and the worker ends within the stop's wait.
     #[test]
     fn a_stop_interrupts_the_running_evaluation() {
-        let (w, record) = start(
-            schedule(Duration::ZERO, Duration::from_secs(60)),
-            until_interrupted(),
-        );
+        let (w, record) = start(schedule(Duration::from_secs(60)), until_interrupted());
+        assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
         let running = wait_for(&record, |s| s.running);
         assert!(running.running, "the evaluation did not start");
         let started = Instant::now();
@@ -1059,22 +1165,218 @@ mod tests {
         assert_eq!(last.outcome, EvaluationOutcome::Stopped);
     }
 
-    /// Before the first result a request is told the advice is being prepared and brings the evaluation forward;
-    /// then the result is kept with its time.
+    /// Before the first result a request is told the advice is being prepared and starts the evaluation; then the
+    /// result is kept with its time and answers the requests without another evaluation.
     #[test]
-    fn the_first_request_brings_the_first_evaluation_forward() {
+    fn the_first_request_starts_the_first_evaluation() {
         let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let (w, record) = start(
-            schedule(Duration::from_secs(3600), Duration::from_secs(60)),
-            counting(&runs),
-        );
+        let (w, record) = start(schedule(Duration::from_secs(60)), counting(&runs));
         assert_eq!(
-            w.no_result(),
-            (ErrorCode::Unavailable, ADVICE_PREPARING.to_owned())
+            w.kept().map(|r| r.at),
+            Err((ErrorCode::Unavailable, ADVICE_PREPARING.to_owned()))
         );
         let s = wait_for(&record, |s| s.computed_at.is_some());
         assert_eq!(s.computed_at, Some(Timestamp::from_secs(T0)));
-        assert_eq!(w.result().map(|r| r.at), Some(Timestamp::from_secs(T0)));
+        for _ in 0..20 {
+            assert_eq!(w.kept().map(|r| r.at), Ok(Timestamp::from_secs(T0)));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Item 254 (P-F01): nothing is evaluated until a client asks, whatever changes meanwhile (before it, an
+    /// evaluation ran 15 s after the start and every 10 minutes); the first request then evaluates once, with
+    /// every change.
+    #[test]
+    fn nothing_is_evaluated_until_a_client_asks() {
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (w, record) = start(schedule(Duration::from_secs(60)), counting(&runs));
+        let trigger = w.trigger();
+        for _ in 0..5 {
+            trigger.changed("settings change");
+            trigger.telemetry("episode ended");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            (
+                record.status().evaluations,
+                runs.load(std::sync::atomic::Ordering::SeqCst)
+            ),
+            (0, 0),
+            "evaluated without a client"
+        );
+        assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
+        let s = wait_for(&record, |s| s.computed_at.is_some());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            (
+                s.evaluations,
+                runs.load(std::sync::atomic::Ordering::SeqCst)
+            ),
+            (1, 1)
+        );
+    }
+
+    /// Item 254: a failed evaluation keeps the last result, which still answers, and is tried again after the
+    /// back-off (here 400 ms, then 800 ms) while the client asks; the result of the retry that works replaces it.
+    #[test]
+    fn a_failed_evaluation_keeps_the_result_and_is_retried_after_its_back_off() {
+        let starts: Arc<Mutex<Vec<Instant>>> = Arc::default();
+        let seen = Arc::clone(&starts);
+        let evaluate: Evaluate = Arc::new(move |job: &Job| {
+            let mut starts = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            starts.push(Instant::now());
+            match starts.len() {
+                1 => Ok(reply(job.at)),
+                2 | 3 => Err((ErrorCode::Internal, "store read failed".to_owned())),
+                n => Ok(reply(Timestamp::from_secs(
+                    T0 + i64::try_from(n).unwrap_or(0),
+                ))),
+            }
+        });
+        let retry = Duration::from_millis(400);
+        let (w, record) = start(
+            Schedule {
+                retry,
+                ..schedule(Duration::from_secs(60))
+            },
+            evaluate,
+        );
+        assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
+        wait_for(&record, |s| s.computed_at.is_some());
+        w.trigger().changed("settings change");
+        let failed = wait_for(&record, |s| s.evaluations >= 2);
+        assert_eq!(
+            failed.last.map(|l| l.outcome),
+            Some(EvaluationOutcome::Failed)
+        );
+        assert_eq!(
+            w.kept().map(|r| r.at),
+            Ok(Timestamp::from_secs(T0)),
+            "the last result is kept"
+        );
+        let s = wait_for(&record, |s| s.evaluations >= 4);
+        assert_eq!(s.evaluations, 4);
+        assert_eq!(w.kept().map(|r| r.at), Ok(Timestamp::from_secs(T0 + 4)));
+        let t = starts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let gaps: Vec<Duration> = t
+            .windows(2)
+            .filter_map(|p| match p {
+                [a, b] => Some(b.saturating_duration_since(*a)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            gaps.get(1).is_some_and(|g| *g >= retry)
+                && gaps.get(2).is_some_and(|g| *g >= 2 * retry),
+            "{gaps:?}"
+        );
+    }
+
+    /// Item 254: the first request after a pause (here 1.2 s without a request, the time a client counts as
+    /// present) that finds a configuration change is told the advice is being prepared, until the evaluation it
+    /// started ended; the answer then holds the change.
+    #[test]
+    fn the_first_request_after_a_pause_waits_for_the_evaluation_of_a_change() {
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = Arc::clone(&runs);
+        let evaluate: Evaluate = Arc::new(move |_: &Job| {
+            let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(reply(Timestamp::from_secs(T0 + i64::from(n))))
+        });
+        let attention = Duration::from_millis(1200);
+        let (w, record) = start(
+            Schedule {
+                attention,
+                ..schedule(Duration::from_secs(60))
+            },
+            evaluate,
+        );
+        assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
+        wait_for(&record, |s| s.computed_at.is_some());
+        std::thread::sleep(attention + Duration::from_millis(100));
+        w.trigger().changed("settings change");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(record.status().evaluations, 1, "evaluated without a client");
+        assert_eq!(
+            w.kept().map(|r| r.at),
+            Err(preparing()),
+            "answered without the change"
+        );
+        let start = Instant::now();
+        let answer = loop {
+            match w.kept().map(|r| r.at) {
+                Err(e) if e == preparing() && start.elapsed() < Duration::from_secs(10) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                other => break other,
+            }
+        };
+        assert_eq!(answer, Ok(Timestamp::from_secs(T0 + 1)));
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Item 254: the facts a user fixes are read again at their own pace, with or without a client, and never
+    /// evaluate by themselves; a reading that finds a change marks the result out of date, so the next request
+    /// waits for an evaluation. A reading that panics is contained and the next one runs (AGENTS.md section 15).
+    #[test]
+    fn the_facts_are_read_at_their_pace_and_a_change_is_evaluated_when_a_client_asks() {
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let readings = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let facts: FactsWatch = {
+            let readings = Arc::clone(&readings);
+            Arc::new(move || {
+                match readings.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => std::panic::panic_any("injected fault: facts reading"),
+                    // The ninth reading, 900 ms after the start at the earliest, finds other facts: the client
+                    // of the first request is gone by then.
+                    n => n == 8,
+                }
+            })
+        };
+        let record = Arc::new(Evaluations::default());
+        let attention = Duration::from_millis(500);
+        let w = Worker::start(
+            Schedule {
+                facts_every: Duration::from_millis(100),
+                attention,
+                ..schedule(Duration::from_secs(60))
+            },
+            crate::logging::null(),
+            Arc::clone(&record),
+            jobs,
+            counting(&runs),
+            Some(facts),
+        )
+        .expect("worker");
+        assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
+        wait_for(&record, |s| s.computed_at.is_some());
+        // The readings go on after the panic and without a client; the ninth one finds a change.
+        let start = Instant::now();
+        while readings.load(std::sync::atomic::Ordering::SeqCst) < 10
+            && start.elapsed() < Duration::from_secs(20)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            readings.load(std::sync::atomic::Ordering::SeqCst) >= 10,
+            "the readings stopped"
+        );
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a reading evaluated by itself"
+        );
+        assert_eq!(
+            w.kept().map(|r| r.at),
+            Err(preparing()),
+            "the changed facts are evaluated first"
+        );
+        let s = wait_for(&record, |s| s.evaluations >= 2);
+        assert_eq!(s.evaluations, 2);
     }
 
     /// LC-06: the advice as of now that a Refresh asks for reads the machine again and becomes the kept result, so
@@ -1096,7 +1398,7 @@ mod tests {
             });
         let record = Arc::new(Evaluations::default());
         let w = Worker::start(
-            schedule(Duration::ZERO, Duration::from_secs(60)),
+            schedule(Duration::from_secs(60)),
             crate::logging::null(),
             Arc::clone(&record),
             move || {
@@ -1108,8 +1410,10 @@ mod tests {
                 })
             },
             evaluate,
+            None,
         )
         .expect("worker");
+        assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
         wait_for(&record, |s| s.computed_at.is_some());
         let ask = |at: Timestamp| {
             let start = Instant::now();
@@ -1129,6 +1433,8 @@ mod tests {
         let past = Timestamp::from_secs(T0 - 3600);
         assert_eq!(ask(past).at, past);
         assert_eq!(w.result().map(|r| r.at), Some(now_ish), "not adopted");
+        // Item 254: the adopted result counts as the kept result's evaluation: a request gets it at once.
+        assert_eq!(w.kept().map(|r| r.at), Ok(now_ish));
         assert_eq!(
             seen.lock().expect("log").as_slice(),
             [
@@ -1157,10 +1463,11 @@ mod tests {
         let (w, record) = start(
             Schedule {
                 min_gap: gap,
-                ..schedule(Duration::ZERO, Duration::from_secs(60))
+                ..schedule(Duration::from_secs(60))
             },
             evaluate,
         );
+        assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
         let running = wait_for(&record, |s| s.running);
         assert!(running.running, "the evaluation did not start");
         w.trigger().changed("settings change");
@@ -1233,10 +1540,7 @@ mod tests {
     #[test]
     fn a_request_for_a_given_time_is_evaluated_by_the_worker() {
         let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let (w, record) = start(
-            schedule(Duration::from_secs(3600), Duration::from_secs(60)),
-            counting(&runs),
-        );
+        let (w, record) = start(schedule(Duration::from_secs(60)), counting(&runs));
         let at = Timestamp::from_secs(T0 - 86_400);
         assert_eq!(
             w.timed(at, Timestamp::from_secs(T0)).map(|r| r.at),
@@ -1277,7 +1581,7 @@ mod tests {
     fn a_request_for_a_given_time_past_the_deadline_is_refused_with_the_reason() {
         let evaluations = Arc::default();
         let (w, _record) = start(
-            schedule(Duration::from_secs(3600), Duration::from_millis(200)),
+            schedule(Duration::from_millis(200)),
             recording(until_interrupted(), &evaluations),
         );
         let at = Timestamp::from_secs(T0 - 86_400);
@@ -1301,7 +1605,7 @@ mod tests {
         let (w, _record) = start(
             Schedule {
                 live_gap: Duration::from_millis(200),
-                ..schedule(Duration::from_secs(3600), Duration::from_secs(60))
+                ..schedule(Duration::from_secs(60))
             },
             counting(&runs),
         );
@@ -1329,7 +1633,7 @@ mod tests {
             Ok(reply(job.at))
         });
         let (w, _record) = start(
-            schedule(Duration::from_millis(100), Duration::from_secs(60)),
+            schedule(Duration::from_secs(60)),
             recording(slow, &evaluations),
         );
         let now = Timestamp::from_secs(T0);
@@ -1352,6 +1656,11 @@ mod tests {
                     Err(e) => assert_eq!(e, preparing(), "{at:?}"),
                 }
             }
+            // Item 254: a client asks for the kept result from 100 ms on, so that its first evaluation falls due
+            // while the readers' times wait.
+            if start.elapsed() >= Duration::from_millis(100) {
+                let _ = w.kept();
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
         let kept = seen(&evaluations).iter().position(|t| *t == now);
@@ -1359,7 +1668,7 @@ mod tests {
             (answered, w.result().map(|r| r.at)),
             (readers.map(|t| t.to_vec()), Some(now))
         );
-        // Six evaluations of 30 ms for the readers; the kept one, due at 100 ms, ran before their last.
+        // Six evaluations of 30 ms for the readers; the kept one, asked for at 100 ms, ran before their last.
         assert!(kept.is_some_and(|k| k < 6), "{:?}", seen(&evaluations));
     }
 
@@ -1382,7 +1691,7 @@ mod tests {
             })
         };
         let (w, _record) = start(
-            schedule(Duration::from_secs(3600), Duration::from_secs(60)),
+            schedule(Duration::from_secs(60)),
             recording(held, &evaluations),
         );
         let now = Timestamp::from_secs(T0);
@@ -1408,15 +1717,15 @@ mod tests {
         assert_eq!(seen(&evaluations), times);
     }
 
-    /// A snapshot with other facts asks for an evaluation; the first snapshot and an equal one do not.
+    /// While a client asks, a snapshot with other facts is evaluated again; the first snapshot and an equal one are
+    /// not.
     #[test]
     fn an_inventory_change_is_evaluated_again() {
         use perfy_model::inventory::Item;
         let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let (w, record) = start(
-            schedule(Duration::from_secs(3600), Duration::from_secs(60)),
-            counting(&runs),
-        );
+        let (w, record) = start(schedule(Duration::from_secs(60)), counting(&runs));
+        assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
+        wait_for(&record, |s| s.computed_at.is_some());
         let watch = InventoryWatch::new(w.trigger());
         let snapshot = |secs: i64, gpu: &str| {
             Snapshot::new(
@@ -1428,15 +1737,16 @@ mod tests {
         watch.seen(&snapshot(0, "31.0.1"));
         watch.seen(&snapshot(60, "31.0.1"));
         std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(record.status().evaluations, 0, "no change, no evaluation");
+        assert_eq!(record.status().evaluations, 1, "no change, no evaluation");
         watch.seen(&snapshot(120, "32.0.0"));
-        let s = wait_for(&record, |s| s.evaluations > 0);
+        let s = wait_for(&record, |s| s.evaluations > 1);
+        std::thread::sleep(Duration::from_millis(100));
         assert_eq!(
             (
                 s.evaluations,
                 runs.load(std::sync::atomic::Ordering::SeqCst)
             ),
-            (1, 1)
+            (2, 2)
         );
     }
 
@@ -1467,10 +1777,7 @@ mod tests {
     #[test]
     fn one_evaluation_serves_every_reader_asking_for_now_within_the_gap() {
         let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let (w, _record) = start(
-            schedule(Duration::from_secs(3600), Duration::from_secs(60)),
-            counting(&runs),
-        );
+        let (w, _record) = start(schedule(Duration::from_secs(60)), counting(&runs));
         let first = live_answer(&w, 0).map(|r| r.at);
         let later = live_answer(&w, 100).map(|r| r.at);
         assert_eq!(
@@ -1491,10 +1798,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             Ok(reply(job.at))
         });
-        let (w, _record) = start(
-            schedule(Duration::from_secs(3600), Duration::from_secs(60)),
-            evaluate,
-        );
+        let (w, _record) = start(schedule(Duration::from_secs(60)), evaluate);
         let (now, past) = (Timestamp::from_secs(T0), Timestamp::from_secs(T0 - 86_400));
         let (mut live, mut timed) = (None, None);
         let start = Instant::now();
@@ -1528,7 +1832,7 @@ mod tests {
         let (w, _record) = start(
             Schedule {
                 live_gap: gap,
-                ..schedule(Duration::from_secs(3600), Duration::from_secs(60))
+                ..schedule(Duration::from_secs(60))
             },
             evaluate,
         );

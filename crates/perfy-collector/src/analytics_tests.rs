@@ -547,11 +547,32 @@ impl Harness {
         })
     }
 
+    /// [`Harness::new`] with the listener told each session and each episode the analytics thread stores (item 254).
+    pub fn hearing(name: &str, ended: EndedListener) -> Harness {
+        Harness::build(
+            name,
+            true,
+            synth::Machine::reference(),
+            |_| false,
+            Some(ended),
+        )
+    }
+
     fn with_late(
         name: &str,
         facts: bool,
         machine: synth::Machine,
         is_late: impl Fn(&SeriesDesc) -> bool,
+    ) -> Harness {
+        Harness::build(name, facts, machine, is_late, None)
+    }
+
+    fn build(
+        name: &str,
+        facts: bool,
+        machine: synth::Machine,
+        is_late: impl Fn(&SeriesDesc) -> bool,
+        ended: Option<EndedListener>,
     ) -> Harness {
         let dir = TestDir::new(name);
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
@@ -576,7 +597,10 @@ impl Harness {
             series.push((id, desc));
         }
         let periods = HashMap::from([(G1, 1_000_000)]);
-        let prepared = prepare_series(&mut writer, series, periods, now).expect("prepare");
+        let mut prepared = prepare_series(&mut writer, series, periods, now).expect("prepare");
+        if let Some(ended) = ended {
+            prepared.set_ended_listener(ended);
+        }
         let mapper = Mapper::new(prepared.layout.clone());
         let gate = prepared.layout.inventory(&prepared.facts);
         let clock: Arc<dyn perfy_model::time::Clock> = Arc::new(ManualClock::new(now));
@@ -947,6 +971,38 @@ fn the_online_path_stores_a_record_per_second_and_the_keep_hint_of_the_idle_gate
         .collect();
     let expected: Vec<i64> = (0..n).filter(|t| *t >= 60 || t % 10 == 0).collect();
     assert_eq!(kept, expected);
+}
+
+/// Item 254: each session and each episode the analytics thread hands to the store is told to the listener (the
+/// Advice worker marks its result out of date); the seconds before them tell nothing.
+#[test]
+fn the_ended_listener_hears_each_stored_session_and_episode() {
+    let heard: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::default();
+    let seen = Arc::clone(&heard);
+    let listener: EndedListener = Arc::new(move |what| {
+        seen.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(what);
+    });
+    let mut h = Harness::hearing("analytics-ended", listener);
+    for t in 0..120 {
+        h.feed(&second(t, 60));
+    }
+    let so_far = || {
+        heard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    };
+    assert_eq!(
+        so_far(),
+        Vec::<&str>::new(),
+        "nothing ended while the build ran"
+    );
+    // The BUILD session and its CPU_ALL episode end when the online classifier stops.
+    h.stop();
+    assert_eq!(so_far(), ["session ended", "episode ended"]);
+    assert_eq!(h.counters().errors.load(Ordering::Relaxed), 0);
 }
 
 /// The fact keys the inventory writes are the keys the mapper reads.

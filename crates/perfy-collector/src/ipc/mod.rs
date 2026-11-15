@@ -36,6 +36,7 @@
 //!   reads slowly therefore cannot delay the final flush or the service stop.
 
 pub mod advice_bg;
+pub mod advice_schedule;
 pub mod advice_wire;
 mod agent_session;
 pub mod budget;
@@ -707,12 +708,42 @@ impl IpcServer {
                 refresh: ctx.refresh.get().cloned(),
             })
         };
+        // Item 254: the evaluations no longer run every 10 minutes, so the worker has the facts a user fixes in
+        // Windows read again at that pace on its own (`FactsWatch`): the store keeps recording their changes as
+        // before, and a change marks the kept result out of date. Nothing is read before the host set the refresh
+        // (native sources only), nor while recording is stopped (the refresh's rule).
+        let weak = Arc::downgrade(&ctx);
+        let facts: advice_bg::FactsWatch = Arc::new(move || {
+            let Some(ctx) = weak.upgrade() else {
+                return false;
+            };
+            let Some(refresh) = ctx.refresh.get() else {
+                return false;
+            };
+            let stored = perfy_store::view::StoreView::open(&ctx.db_path)
+                .and_then(|view| view.latest_inventory());
+            match stored {
+                Ok(Some(stored)) => match refresh.refresh(&stored) {
+                    crate::advice_cmd::Refreshed::Fresh(fresh) => !fresh.same_facts(&stored),
+                    crate::advice_cmd::Refreshed::Stored(_) => false,
+                },
+                Ok(None) => false,
+                Err(e) => {
+                    ctx.log.warn(
+                        "advice",
+                        &format!("the inventory facts were not read again: {e}"),
+                    );
+                    false
+                }
+            }
+        });
         match advice_bg::Worker::start(
             limits.advice,
             Arc::clone(&ctx.log),
             Arc::clone(&ctx.advice),
             jobs,
             advice_bg::taking_turns(advice_bg::store_evaluate(), Arc::clone(&ctx.turns)),
+            Some(facts),
         ) {
             Ok(worker) => {
                 let _ = ctx.worker.set(worker);
