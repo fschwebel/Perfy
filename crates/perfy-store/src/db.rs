@@ -14,6 +14,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 use std::fmt;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// `PRAGMA application_id` of a Perfy database: "PRFY".
@@ -509,17 +510,31 @@ fn check(conn: &Connection) -> Result<(), DbError> {
     check_objects(conn)
 }
 
+/// This build's schema objects, as [`schema_objects`] lists them for a new database. They follow from [`SCHEMA`]
+/// alone, so they are built once per process: built at each open they took 0.6 to 0.8 ms, more than a third of a
+/// read-only open (P-F11 of the 0.2.4 audit), and every pipe request that reads the store opens a connection.
+/// Nothing of the database under check enters them. A failure to build them is not kept: the next open builds
+/// them again.
+fn expected_objects() -> Result<&'static [(String, String, String)], DbError> {
+    static EXPECTED: OnceLock<Vec<(String, String, String)>> = OnceLock::new();
+    if let Some(objects) = EXPECTED.get() {
+        return Ok(objects);
+    }
+    let reference = Connection::open_in_memory()?;
+    reference.execute_batch(SCHEMA)?;
+    let built = schema_objects(&reference)?;
+    Ok(EXPECTED.get_or_init(|| built))
+}
+
 /// The application id is Perfy's and the schema objects are exactly this build's.
 fn check_objects(conn: &Connection) -> Result<(), DbError> {
     let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
     if app != APPLICATION_ID {
         return Err(DbError::ForeignDatabase(app));
     }
-    let reference = Connection::open_in_memory()?;
-    reference.execute_batch(SCHEMA)?;
-    let expected = schema_objects(&reference)?;
+    let expected = expected_objects()?;
     let actual = schema_objects(conn)?;
-    if actual != expected {
+    if actual.as_slice() != expected {
         let name = actual
             .iter()
             .zip(expected.iter())
@@ -647,6 +662,52 @@ mod tests {
             open(&path, Access::ReadWrite),
             Err(DbError::SchemaMismatch(_))
         ));
+    }
+
+    /// P-F11: this build's schema objects are built once per process, and the database's are still read at every
+    /// open: a database a reader was given before its schema changed is refused at the next open.
+    #[test]
+    fn a_schema_changed_after_an_accepted_open_is_refused_at_the_next_open() {
+        let dir = TestDir::new("db-changed-later");
+        let path = dir.join("perfy.db");
+        drop(open(&path, Access::ReadWrite).expect("create"));
+        drop(open(&path, Access::ReadOnly).expect("the reader is accepted"));
+        {
+            let raw = Connection::open(&path).expect("raw");
+            raw.execute_batch("CREATE TABLE extra (x INTEGER) STRICT;")
+                .expect("alter");
+        }
+        assert!(matches!(
+            open(&path, Access::ReadOnly),
+            Err(DbError::SchemaMismatch(_))
+        ));
+    }
+
+    /// The pipe's request threads may open their first connections at the same moment: each open is checked
+    /// against the same expected objects, whichever thread built them.
+    #[test]
+    fn first_opens_on_several_threads_at_once_are_all_accepted() {
+        const THREADS: usize = 8;
+        let dir = TestDir::new("db-first-opens");
+        let start = std::sync::Barrier::new(THREADS);
+        let accepted = std::thread::scope(|scope| {
+            let opens: Vec<_> = (0..THREADS)
+                .map(|i| {
+                    let path = dir.join(&format!("perfy-{i}.db"));
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        open(&path, Access::ReadWrite).is_ok()
+                    })
+                })
+                .collect();
+            opens
+                .into_iter()
+                .map(|open| open.join().unwrap_or(false))
+                .filter(|accepted| *accepted)
+                .count()
+        });
+        assert_eq!(accepted, THREADS);
     }
 
     /// The schema objects of a new database, as `check` compares them: a schema change shows in review. The

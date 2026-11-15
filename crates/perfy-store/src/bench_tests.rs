@@ -427,3 +427,15 @@ fn slow_bench_shared_open_block() {
         );
     }
 }
+
+/// A read-only connection as every pipe request that reads the store opens one (P-F11 of the 0.2.4 audit): the
+/// hardened settings, their read-back and the schema check, beside the writer's open connection.
+#[test]
+fn slow_bench_read_only_open() {
+    let dir = TestDir::new("bench-open");
+    let path = dir.join("perfy.db");
+    let _writer = crate::db::open(&path, crate::db::Access::ReadWrite).expect("writer");
+    bench("read-only open", 400, || {
+        timed(|| drop(crate::db::open(&path, crate::db::Access::ReadOnly).expect("open")))
+    });
+}
