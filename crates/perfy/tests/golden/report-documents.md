@@ -9,7 +9,7 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
 - Inventory: taken 2026-10-04T11:00:00Z
 - Coverage: labels over the last 30 days: 75600 labelled active seconds on 6 days, 20 sessions, 9 episodes
 - Redaction: on (user name, computer name, user-profile paths, e-mail addresses, SIDs, UUIDs, MAC addresses, interface aliases)
-- Order: alerts, then advice, the cheapest first, then by score; then information, early signals, passed checks and checks waiting for data; checks that do not apply to this PC are left out
+- Order: alerts, then advice, the cheapest first, then by score; then information, early signals, passed checks, checks waiting for data and declined items; checks that do not apply to this PC are left out
 
 ## To act on
 

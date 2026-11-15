@@ -134,9 +134,9 @@ The two link to each other (§3.2, §3.3). Code names (`pages/history`, `pages/t
 `Page::Timeline`) and the ui.toml keys (`page = "history"`, `[history]`, `[timeline]`) are unchanged, so a stored page
 or view key opens the right page.
 
-Advice count (ADVICE-BADGE): the Advice entry reads "Advice (5)" with the number of items in state Alert or Advised
+Advice count (ADVICE-BADGE): the Advice entry reads "Advice (5)" with the number of items in state Alert or Advised, not declined (DEC-208)
 (an early signal is information, DEC-203), which is the number of the Advice page's header, "5 to act on" (one
-predicate, `pages::advice::to_act_on`, for the page's list, its count, its chips and the side bar, so they always agree),
+list, `pages::advice::acting`, for the page's list, its count, its chips and the side bar, so they always agree),
 and nothing at 0, before the first result, for an error, while disconnected or reconnecting, and for an answer received over an earlier
 connection (`pages::advice::badge`). The count is in the warning colour when at least one item is an Alert; the
 accessible name says it too: "Advice, 5 items to act on, 1 alert". Above 99 it reads "(99+)". The entry's row and
@@ -741,6 +741,19 @@ over per-section summary cards.
   2026-10-03 to 2026-10-04"), "All good" (one line per passing check without such content: marker, "<title>:
   <finding>", named `<id> all good`), "Not enough data" (the same for an Insufficient evidence item without such
   content, what decides it in the hover text). A Not applicable item is not shown at all (DEC-207).
+- **Declined** (251 ADVICE-DECLINE, DEC-208, `pages::advice::decline`): an open row (to act on, for information or
+  an early signal) has "Decline" next to "Why?". A declined item leaves the list, the header's count, the chips and
+  the side-bar badge and is one line of the collapsed group "Declined (n)": "Undo", the marker in the weak colour
+  (not to act on, BC-480) and "BIOS update: declined on 2026-11-15" (named `<id> declined`, the button `<id> undo`).
+  The decline is kept in the window's per-user settings (`ui.toml`, `[advice] declined`, written at once): one string
+  per item, "<UTC date> <fingerprint> <level> <item id>", the id (rule and check) last since it may hold spaces, at
+  most 128. The item returns when undone, or when its finding becomes another one: the fingerprint (FNV-1a over the
+  id and the devices of its inventory evidence, `gpu.1`, `disk.0`, with the identity fields a name, model, part
+  number, PCI device, slot locator or folder) differs, or its level (the severity twice, none or Info 0, Warning 1,
+  Critical 2, plus one for an Alert) is higher; changing readings, facts, dates and a lower level keep it declined. A
+  string that does not parse is dropped (the item shows again) with a settings note; a damaged or missing file
+  declines nothing. `perfy report` and the window's "Save report" read the same settings and list the declined items
+  under "Declined". Know your PC marks the lessons of the items to act on that are not declined.
 - **Changes, annotations and runs** (collapsed, LUI-46) and **Details** (collapsed) close the page. Details holds the
   telemetry window ("Telemetry 2026-09-04 to 2026-10-04"), the inventory line, "Inputs read (n)" with the classifier
   version, and the evidence of each workload Perfy has seen: the early-advice line, the sessions and time, the state
@@ -783,14 +796,19 @@ over per-section summary cards.
   process for AI) are notes and evidence lines of the item ([advisor.md](advisor.md) 12.2a).
 - `perfy report` follows the same groups (`groups`): "To act on" ranked, each item headed "### <id> <title>
   (<section>)", then "For information" and "Early signals" in full, "All good" and "Not enough data" as short lists,
-  not-applicable checks left out, then each workload's evidence under "Workloads"; the cause and episodes stay
-  evidence lines ("cause: ...", "when: ...").
+  not-applicable checks left out, then "Declined" ("- GAME.vram VRAM spill (Gaming): declined on 2026-11-15"), then
+  each workload's evidence under "Workloads"; the cause and episodes stay evidence lines ("cause: ...", "when:
+  ...").
 - Tests: `tests/ui_advice.rs` (dark and light: the list's order across sections, the one-line header, a row opening
   in place and several open, the cause and when lifted into the row, the chips filtering and counting, early signals
   outside the count with their data period, passing checks in "All good", not-applicable items hidden, information
   rows, marker colours, hostile answers with every group open, 404 rows at 640 points without a layout fault, the
   golden of the page's text), `tests/ui_advice_badge.rs` (an early signal outside the badge), `tests/report.rs` (the
-  report's groups and order), and the unit tests of `groups`.
+  report's groups and order), and the unit tests of `groups`. Declines: `tests/ui_advice_decline.rs` (dark and
+  light: decline and undo with the count and the badge, the settings file written and read by the next window, a
+  changed device or a higher severity bringing the item back, a damaged or missing file ignored), the unit tests of
+  `decline` (fingerprint, level, stored lines, the cap) and of `prefs` (the `[advice]` round trip), and
+  `tests/report.rs` (the "Declined" group).
 
 ### 3.8 Sensors & coverage (M5)
 

@@ -334,6 +334,20 @@ fn scenes() -> Vec<Scene> {
                 "Advice filtered to Gaming, with the early signals, passing checks, waiting checks and details open",
             )
         },
+        Scene {
+            actions: &[
+                Action::Click("BIOS update"),
+                Action::Click("D1 decline"),
+                Action::Click("Declined (1)"),
+            ],
+            ..scene(
+                Advice,
+                "advice",
+                Full,
+                "declined",
+                "Advice after declining D1 (BIOS update): out of the list and the count, under Declined with Undo",
+            )
+        },
         scene(
             Sensors,
             "sensors",

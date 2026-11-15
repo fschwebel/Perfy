@@ -347,7 +347,7 @@ fn support_key(key: &str) -> bool {
 /// tables of the same file: `[view]` the text size and the page shown, `[window]` the window's place, `[compare]`
 /// the Compare choices, `[history]` the History range and charts, `[sections]` the collapsing headers, `[power]` the
 /// power supply and price of the estimated power (DEC-144), `[support]` the hardware support lines whose Now line
-/// was dismissed (DEC-151).
+/// was dismissed (DEC-151), `[advice]` the declined advice items (DEC-208).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ViewState {
     pub text_size: TextSize,
@@ -366,6 +366,9 @@ pub struct ViewState {
     /// The keys of the hardware support lines shown when the Now line was dismissed (`[support] dismissed`,
     /// ui.md §3.8.1): the line stays hidden while every limitation is one of them.
     pub support_dismissed: std::collections::BTreeSet<String>,
+    /// The declined advice items (`[advice] declined`, DEC-208, `pages::advice::decline`): one string each, "<UTC
+    /// date> <fingerprint> <level> <item id>"; a string that does not parse is dropped.
+    pub advice_declined: crate::ui::pages::advice::decline::Declines,
 }
 
 /// Longest stored free text (a label or a typed start), in bytes.
@@ -500,6 +503,35 @@ impl ViewState {
                 .take(MAX_DISMISSED)
                 .collect();
         }
+        // DEC-208: a declined item whose line does not parse shows again, which is the safe side.
+        match get(doc.table("advice"), "declined") {
+            None => {}
+            Some(Value::Array(items)) => {
+                for s in items {
+                    match s {
+                        Scalar::String(s) => {
+                            if let Some((key, d)) = crate::ui::pages::advice::decline::parse_line(s)
+                            {
+                                if view.advice_declined.len()
+                                    < crate::ui::pages::advice::decline::MAX_DECLINED
+                                {
+                                    view.advice_declined.insert(key, d);
+                                }
+                            } else {
+                                *note = Some(
+                                    "preferences: a declined advice item is invalid".to_owned(),
+                                );
+                            }
+                        }
+                        _ => {
+                            *note =
+                                Some("preferences: a declined advice item is invalid".to_owned())
+                        }
+                    }
+                }
+            }
+            Some(_) => *note = Some("preferences: advice declined is not a list".to_owned()),
+        }
         view.power = PowerSetting::from_doc(doc, note);
         let h = doc.table("history");
         view.history.range = get_str(h, "range").map(str::to_owned);
@@ -620,6 +652,20 @@ impl ViewState {
             tables.push(table(
                 "support",
                 vec![entry("dismissed", Value::Array(dismissed))],
+            ));
+        }
+        let declined: Vec<Scalar> = self
+            .advice_declined
+            .iter()
+            .take(crate::ui::pages::advice::decline::MAX_DECLINED)
+            .map(|(key, d)| {
+                Scalar::String(crate::ui::pages::advice::decline::line(&storable(key), d))
+            })
+            .collect();
+        if !declined.is_empty() {
+            tables.push(table(
+                "advice",
+                vec![entry("declined", Value::Array(declined))],
             ));
         }
         let sections = self
@@ -1022,6 +1068,43 @@ mod tests {
             view.support_dismissed.into_iter().collect::<Vec<_>>(),
             ["cpu.facts"]
         );
+    }
+
+    /// DEC-208: the declined advice items round-trip through `[advice] declined`; none writes no table; strings that do
+    /// not parse and values of another type are dropped with a note, the valid ones kept.
+    #[test]
+    fn the_declined_advice_items_round_trip() {
+        use crate::ui::pages::advice::decline::Declined;
+        let d = |date: &str, fingerprint, level| Declined {
+            date: date.to_owned(),
+            fingerprint,
+            level,
+        };
+        let view = ViewState {
+            advice_declined: [
+                ("D2 stability watch".to_owned(), d("2026-11-15", 7, 0)),
+                ("GAME.vram".to_owned(), d("2026-11-14", u64::MAX, 3)),
+            ]
+            .into(),
+            ..ViewState::default()
+        };
+        let text = document_text(&Prefs::default(), &view).expect("writable");
+        assert!(text.contains("[advice]"), "{text}");
+        assert_eq!(parse_all(&text), (Prefs::default(), view, None), "{text}");
+        let none = document_text(&Prefs::default(), &ViewState::default()).expect("writable");
+        assert!(!none.contains("[advice]"), "{none}");
+        let (_, view, note) = parse_all(
+            "[advice]\ndeclined = [\"2026-11-15 0000000000000007 0 D1\", \"junk\", \"\"]\n",
+        );
+        assert_eq!(
+            view.advice_declined.keys().collect::<Vec<_>>(),
+            ["D1"],
+            "the valid line is kept"
+        );
+        assert!(note.is_some());
+        let (_, view, note) = parse_all("[advice]\ndeclined = \"D1\"\n");
+        assert!(view.advice_declined.is_empty());
+        assert!(note.is_some());
     }
 
     /// DEC-146: the power supply (a certification and its rated power) and the price per kWh with its unit round-trip

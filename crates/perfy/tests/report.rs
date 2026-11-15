@@ -16,6 +16,7 @@ mod fixture_common;
 use common::{TempDir, docs};
 use perfy::cli::redact::Redactor;
 use perfy::cli::report::{ReportInput, render};
+use perfy::ui::pages::advice::decline::{self, Declines};
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::{AdviceReply, EventKind, EventLine, Line};
 use std::io::{BufRead, BufReader, Write};
@@ -59,6 +60,7 @@ fn report(advice: &AdviceReply, redactor: Option<&Redactor>) -> String {
         generated: Timestamp::from_secs(docs::AT + 60),
         version: "0.1.0-test",
         redactor,
+        declines: &Declines::new(),
     })
 }
 
@@ -149,6 +151,7 @@ fn the_report_names_states_devices_and_sources_as_the_window_does() {
         generated: Timestamp::from_secs(docs::AT + 60),
         version: "0.1.0-test",
         redactor: None,
+        declines: &Declines::new(),
     });
     assert!(
         text.contains("- States: Limited 40.6 %, Capped 40.0 %"),
@@ -163,6 +166,51 @@ fn the_report_names_states_devices_and_sources_as_the_window_does() {
         "{text}"
     );
     assert_eq!(text.matches("  - pdh: ok").count(), 1, "{text}");
+}
+
+/// DEC-208: an item declined in the window is listed under "Declined" with its date, not under "To act on" nor in
+/// the summary's count; a decline whose finding changed (another device) does not hold.
+#[test]
+fn declined_items_are_listed_under_declined() {
+    let a = docs::advice();
+    let vram = a.workloads[0].items[0].clone();
+    let mut declines = Declines::new();
+    decline::decline(&mut declines, &vram, "2026-10-03");
+    let text = render(&ReportInput {
+        advice: &a,
+        status: None,
+        inventory: None,
+        generated: Timestamp::from_secs(docs::AT + 60),
+        version: "0.1.0-test",
+        redactor: None,
+        declines: &declines,
+    });
+    assert!(
+        text.contains("Summary: 4 items to act on (0 alerts)"),
+        "{text}"
+    );
+    let declined = text.find("## Declined").expect("a Declined group");
+    let line = "- GAME.vram VRAM spill (Gaming): declined on 2026-10-03";
+    assert!(text.find(line).is_some_and(|at| at > declined), "{text}");
+    assert!(!text.contains("### GAME.vram"), "{text}");
+    let mut moved = a.clone();
+    moved.workloads[0].items[0]
+        .evidence
+        .push(perfy_wire::advice::EvidenceLine {
+            source: Line("inventory gpu.1.name".to_owned()),
+            value: Line("Another GPU".to_owned()),
+        });
+    let text = render(&ReportInput {
+        advice: &moved,
+        status: None,
+        inventory: None,
+        generated: Timestamp::from_secs(docs::AT + 60),
+        version: "0.1.0-test",
+        redactor: None,
+        declines: &declines,
+    });
+    assert!(!text.contains("## Declined"), "{text}");
+    assert!(text.contains("### GAME.vram VRAM spill (Gaming)"), "{text}");
 }
 
 /// DEC-210, DEC-203, DEC-207: the report follows the Advice page's groups: the items to act on ranked across the
@@ -474,7 +522,9 @@ fn os_a_replayed_week_gives_the_report_golden_through_the_pipe() {
         .spawn()
         .expect("the collector starts");
     wait_for(&mut host, "listening", Duration::from_secs(30));
+    // DEC-208: an empty settings folder of the test's own, so that the report reads no declined items.
     let out = Command::new(env!("CARGO_BIN_EXE_perfy"))
+        .env("APPDATA", dir.0.join("appdata"))
         .args([
             "report",
             "--pipe",

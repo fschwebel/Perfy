@@ -723,7 +723,7 @@ fn the_advice_page_text_matches_its_golden() {
 fn hostile_answers_render_with_every_group_open_in_both_themes() {
     perfy_testkit::check("advice page hostile", 6, |rng, case| {
         let reply = hostile::advice(rng, docs::advice());
-        let expected = perfy::ui::pages::advice::acting(&reply).len();
+        let expected = perfy::ui::pages::advice::acting(&reply, &Default::default()).len();
         let look = if case % 2 == 0 { DARK } else { LIGHT };
         let mut h = reply_harness(reply, look);
         expand_all(&mut h);

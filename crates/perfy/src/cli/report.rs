@@ -5,7 +5,8 @@
 //! Layout: title, a summary, the as-of line, a header (generation time UTC, Perfy and classifier versions, data
 //! window, coverage, redaction state), then the Advice page's groups (DEC-210, `pages::advice::groups`): "To act
 //! on" ranked, "For information" and "Early signals" in full, "All good" and "Not enough data" as short lists, the
-//! checks that do not apply to the PC left out; then each workload's evidence (sessions, time, limiter shares), the
+//! checks that do not apply to the PC left out, then "Declined" (DEC-208: the items declined in the window, read from
+//! its per-user settings, `ui.toml`, when present); then each workload's evidence (sessions, time, limiter shares), the
 //! change events, annotations and runs of the window, and an appendix with the inputs read and the sensor coverage.
 //! An item's cause and episodes (DEC-206) are evidence lines, as the collector sends them.
 //!
@@ -21,6 +22,7 @@
 
 use super::redact::{self, Redactor};
 use super::{endpoint, request, usage};
+use crate::ui::pages::advice::decline::{self, Declines};
 use crate::ui::pages::advice::groups::{self, Entry, Group};
 use perfy_analyze::advice::date::{Date, utc_text};
 use perfy_model::sanitize;
@@ -42,6 +44,8 @@ pub struct ReportInput<'a> {
     pub version: &'a str,
     /// `None`: `--no-redact`.
     pub redactor: Option<&'a Redactor>,
+    /// The items declined in the window (DEC-208): listed under "Declined", not under "To act on".
+    pub declines: &'a Declines,
 }
 
 struct Writer<'a> {
@@ -241,6 +245,25 @@ impl Writer<'_> {
         }
         self.line("");
     }
+
+    /// "## Declined" (DEC-208): "- <id> <title> (<section>): declined on <date>"; nothing when none is declined.
+    fn declined(&mut self, list: &[Entry<'_>], declines: &Declines) {
+        if list.is_empty() {
+            return;
+        }
+        self.line("## Declined");
+        self.line("");
+        for e in list {
+            let i = e.item;
+            let (id, name) = (self.md(i.id.as_str()), self.md(i.title.as_str()));
+            let date = decline::holding(declines, i).map_or_else(String::new, |d| self.md(&d.date));
+            self.line(&format!(
+                "- {id} {name} ({}): declined on {date}",
+                e.section.name()
+            ));
+        }
+        self.line("");
+    }
 }
 
 /// A workload's time in the report: hours with one decimal from 0.1 h, else minutes or seconds, so that a short
@@ -265,13 +288,13 @@ pub fn render(input: &ReportInput<'_>) -> String {
     w.line("# Perfy report");
     w.line("");
     // The page's groups and order (DEC-210, DEC-203, DEC-207): the one predicate of the window's count and badge.
-    let to_act = crate::ui::pages::advice::acting(a);
+    let to_act = crate::ui::pages::advice::acting(a, input.declines);
     let entries = groups::entries(a);
     let of = |g: Group| -> Vec<Entry<'_>> {
         groups::ranked(
             entries
                 .iter()
-                .filter(|e| groups::group(e.item) == g)
+                .filter(|e| crate::ui::pages::advice::group_of(e.item, input.declines) == g)
                 .copied()
                 .collect(),
         )
@@ -366,7 +389,7 @@ pub fn render(input: &ReportInput<'_>) -> String {
     }
     w.line(
         "- Order: alerts, then advice, the cheapest first, then by score; then information, early signals, passed \
-         checks and checks waiting for data; checks that do not apply to this PC are left out",
+         checks, checks waiting for data and declined items; checks that do not apply to this PC are left out",
     );
     w.line("");
     w.line("## To act on");
@@ -382,6 +405,7 @@ pub fn render(input: &ReportInput<'_>) -> String {
     w.group("Early signals", &of(Group::EarlySignals));
     w.short_group("All good", &of(Group::AllGood));
     w.short_group("Not enough data", &of(Group::NotEnoughData));
+    w.declined(&of(Group::Declined), input.declines);
     // DEC-143: a workload seen for seconds and without an item has no section, as on the Advice page.
     let seen: Vec<&WorkloadBlock> = a
         .workloads
@@ -570,6 +594,10 @@ pub fn main(args: &[String]) -> ExitCode {
         _ => None,
     };
     let redactor = args.redact.then(Redactor::from_env);
+    // DEC-208: the items declined in the window, from its settings when they exist and read (none otherwise).
+    let declines = crate::ui::prefs::PrefsStore::user_default()
+        .map(|store| store.load().1.advice_declined)
+        .unwrap_or_default();
     let text = render(&ReportInput {
         advice: &advice,
         status: status.as_ref(),
@@ -577,6 +605,7 @@ pub fn main(args: &[String]) -> ExitCode {
         generated: args.generated.unwrap_or_else(now),
         version: &perfy_model::build::version_text(),
         redactor: redactor.as_ref(),
+        declines: &declines,
     });
     emit(&text, args.out.as_deref(), args.redact)
 }

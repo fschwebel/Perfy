@@ -109,14 +109,15 @@ impl Inputs {
     }
 }
 
-/// The rule ids of the Advice items to act on (Alert, Advised, Early signal) of the current answer.
+/// The rule ids of the Advice items to act on of the current answer: Alert and Advised (DEC-203), not declined
+/// (DEC-208), as the Advice page lists them.
 pub fn active_rules(app: &App) -> BTreeSet<String> {
     let Some(Ok(reply)) = &app.advice.data else {
         return BTreeSet::new();
     };
-    crate::ui::pages::advice::all_items(reply)
-        .filter(|i| crate::ui::pages::advice::to_act_on(i))
-        .map(|i| learn::rule_of(i.id.as_str()).to_owned())
+    crate::ui::pages::advice::acting(reply, &app.view.advice_declined)
+        .iter()
+        .map(|e| learn::rule_of(e.item.id.as_str()).to_owned())
         .collect()
 }
 

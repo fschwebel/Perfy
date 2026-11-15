@@ -20,6 +20,7 @@
 //! [`PREPARING_RETRY_US`]; a real time-out keeps the busy handling. The page asks again when it opens on an answer
 //! older than [`REFRESH_AFTER_US`], and drops an answer received over an earlier connection.
 
+pub mod decline;
 pub mod groups;
 pub mod row;
 
@@ -264,7 +265,8 @@ impl Badge {
     }
 }
 
-/// The count to show next to Advice in the side bar: the items in state Alert or Advised ([`to_act_on`]),
+/// The count to show next to Advice in the side bar: the items in state Alert or Advised ([`to_act_on`]) that are
+/// not declined,
 /// from an answer received over the current connection. `None` (no count) at 0, while no answer is known, for an
 /// error, while disconnected or reconnecting, and for an answer of an earlier connection (so for the instant between
 /// a new connection and its first answer, the one absence that cannot be avoided without showing an old count).
@@ -275,11 +277,16 @@ pub fn badge(app: &App) -> Option<Badge> {
         return None;
     }
     let reply = app.advice.current_reply(app.model.connected_at)?;
-    let acting = all_items(reply).filter(|i| to_act_on(i)).count();
-    let alerts = all_items(reply)
-        .filter(|i| i.state == ItemState::Alert)
+    // DEC-208: a declined item is not counted.
+    let list = acting(reply, &app.view.advice_declined);
+    let alerts = list
+        .iter()
+        .filter(|e| e.item.state == ItemState::Alert)
         .count();
-    (acting > 0).then_some(Badge { acting, alerts })
+    (!list.is_empty()).then_some(Badge {
+        acting: list.len(),
+        alerts,
+    })
 }
 
 /// The workload name of a code (analytics.md §4), as `perfy report` writes it.
@@ -346,14 +353,29 @@ pub fn to_act_on(item: &AdviceItem) -> bool {
     matches!(item.state, ItemState::Alert | ItemState::Advised)
 }
 
-/// The items of `reply` to act on, ranked ([`groups::ranked`]).
-pub fn acting(reply: &AdviceReply) -> Vec<Entry<'_>> {
+/// The items of `reply` to act on that are not declined (DEC-208), ranked ([`groups::ranked`]).
+pub fn acting<'a>(reply: &'a AdviceReply, declines: &decline::Declines) -> Vec<Entry<'a>> {
     groups::ranked(
         groups::entries(reply)
             .into_iter()
-            .filter(|e| to_act_on(e.item))
+            .filter(|e| group_of(e.item, declines) == Group::ToActOn)
             .collect(),
     )
+}
+
+/// The group of an item on the page and in the report: its state's ([`groups::group`]), or Declined while a
+/// decline of it holds ([`decline::holding`]) and it would be a row (to act on, information or an early signal).
+pub fn group_of(item: &AdviceItem, declines: &decline::Declines) -> Group {
+    let group = groups::group(item);
+    let row = matches!(
+        group,
+        Group::ToActOn | Group::Information | Group::EarlySignals
+    );
+    if row && decline::holding(declines, item).is_some() {
+        Group::Declined
+    } else {
+        group
+    }
 }
 
 /// The key of a row in [`AdviceState::open`]: its section and item id (two items of one id in one section open
@@ -392,12 +414,27 @@ fn sessions_request_id() -> egui::Id {
     egui::Id::new("advice-show-sessions")
 }
 
-/// The id of the egui temporary value that carries a click on "Show in Measurements" to [`show`] (ADV-H).
 /// The key of a "Why?" click: the lesson to open on Know your PC.
 fn learn_request_id() -> egui::Id {
     egui::Id::new("perfy-advice-learn-request")
 }
 
+/// The key of a "Decline" click: the item's [`decline::key`].
+fn decline_request_id() -> egui::Id {
+    egui::Id::new("perfy-advice-decline-request")
+}
+
+/// The key of an "Undo" click under Declined: the item's [`decline::key`].
+fn undo_request_id() -> egui::Id {
+    egui::Id::new("perfy-advice-undo-request")
+}
+
+/// The button of an open row that declines its item (DEC-208).
+pub const DECLINE: &str = "Decline";
+/// The button of a declined item that brings it back.
+pub const UNDO: &str = "Undo";
+
+/// The id of the egui temporary value that carries a click on "Show in Measurements" to [`show`] (ADV-H).
 fn history_request_id() -> egui::Id {
     egui::Id::new("advice-show-in-history")
 }
@@ -667,12 +704,20 @@ fn row_content(
             });
         widgets::whole_header_name(&header.header_response, &whole);
     }
-    // DEC-157: the lesson of Know your PC behind the item's rule, and the data behind a telemetry item, on a row of
-    // their own that wraps (BC-305).
-    if why.is_none() && link.is_none() {
-        return;
-    }
+    // DEC-157: the lesson of Know your PC behind the item's rule, and the data behind a telemetry item; DEC-208:
+    // "Decline". On a row of their own that wraps (BC-305).
     ui.horizontal_wrapped(|ui| {
+        let r = ui.small_button(DECLINE).on_hover_text(
+            "Hides this item until its finding changes (another device or a higher severity); Undo under Declined \
+             brings it back",
+        );
+        r.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{id} decline"))
+        });
+        if r.clicked() {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(decline_request_id(), decline::key(item)));
+        }
         if let Some(lesson) = why {
             let r = ui.small_button(WHY).on_hover_text(
                 "Opens the topic of Know your PC that explains what this item checks",
@@ -796,6 +841,38 @@ fn rows(
     clicked
 }
 
+/// The Declined group (DEC-208): one line per declined item, "Undo" then the marker and "<title>: declined on
+/// 2026-11-15" (named "<id> declined"; the button "<id> undo").
+fn declined_lines(ui: &mut egui::Ui, list: &[Entry<'_>], declines: &decline::Declines) {
+    for e in list {
+        let id = safe(e.item.id.as_str());
+        let date = decline::holding(declines, e.item).map_or_else(String::new, |d| safe(&d.date));
+        let text = format!("{}: declined on {date}", safe(e.item.title.as_str()));
+        ui.horizontal(|ui| {
+            let r = ui
+                .small_button(UNDO)
+                .on_hover_text("Brings this item back to the advice");
+            r.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{id} undo"))
+            });
+            if r.clicked() {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(undo_request_id(), decline::key(e.item)));
+            }
+            row::line(
+                ui,
+                &id,
+                "declined",
+                e.item.state,
+                e.item.severity,
+                true,
+                &text,
+                "",
+            );
+        });
+    }
+}
+
 /// Draws `list` as one line each ("All good", "Not enough data"): the marker, then "<title>: <finding>", cut to the
 /// width (the whole text and, for a waiting item, what decides it in the hover text); named "<id> <part>".
 fn lines(ui: &mut egui::Ui, list: &[Entry<'_>], part: &str) {
@@ -812,7 +889,16 @@ fn lines(ui: &mut egui::Ui, list: &[Entry<'_>], part: &str) {
             let missing: Vec<String> = e.item.missing.iter().map(|m| safe(m.as_str())).collect();
             format!("Decided once Perfy reads {}", missing.join("; "))
         };
-        row::line(ui, &id, part, e.item.state, e.item.severity, &text, &hover);
+        row::line(
+            ui,
+            &id,
+            part,
+            e.item.state,
+            e.item.severity,
+            false,
+            &text,
+            &hover,
+        );
     }
 }
 
@@ -1142,7 +1228,10 @@ fn header(ui: &mut egui::Ui, app: &mut App, reply: Option<&AdviceReply>) {
         .and_then(|(_, old)| old.then(|| widgets::warn_colour(ui)));
     widgets::with_dot(ui, dot, |ui| {
         if let (Some(reply), Some((age, _))) = (reply, &age) {
-            let count = format!("{} to act on", acting(reply).len());
+            let count = format!(
+                "{} to act on",
+                acting(reply, &app.view.advice_declined).len()
+            );
             widgets::named_value(ui, "Advice count", &count, true).on_hover_text(ORDER_REASON);
             ui.label(RichText::new("\u{b7}").weak());
             let r = ui.label(RichText::new(age).color(ui.visuals().text_color()));
@@ -1290,8 +1379,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         (Some(Ok(_)), None) => return,
     };
     let mut clicked: Vec<String> = Vec::new();
-    // The list of the items to act on, filtered by its chips.
-    let acting = acting(&reply);
+    // The list of the items to act on, filtered by its chips; a declined item is not in it (DEC-208).
+    let acting = acting(&reply, &app.view.advice_declined);
     let counts = groups::section_counts(&acting);
     if app
         .advice
@@ -1332,10 +1421,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     }
     // The groups below the list, collapsed (DEC-210).
     let all = groups::entries(&reply);
+    let declines = app.view.advice_declined.clone();
     let of = |g: Group| -> Vec<Entry<'_>> {
         groups::ranked(
             all.iter()
-                .filter(|e| groups::group(e.item) == g)
+                .filter(|e| group_of(e.item, &declines) == g)
                 .copied()
                 .collect(),
         )
@@ -1344,6 +1434,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let early = of(Group::EarlySignals);
     let good = of(Group::AllGood);
     let waiting = of(Group::NotEnoughData);
+    let declined = of(Group::Declined);
     ui.add_space(4.0);
     let app_ref: &App = app;
     if let Some(c) = group_fold(
@@ -1372,6 +1463,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             lines(ui, &waiting, "not enough data");
         },
     );
+    group_fold(ui, "advice-declined", "Declined", declined.len(), |ui| {
+        declined_lines(ui, &declined, &app_ref.view.advice_declined);
+    });
     ui.add_space(4.0);
     events(ui, app, &reply);
     details_group(ui, app, &reply);
@@ -1379,6 +1473,24 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
         if !app.advice.open.remove(&key) {
             app.advice.open.insert(key);
         }
+    }
+    // DEC-208: "Decline" moves the item to Declined and stores it at once; "Undo" brings it back.
+    if let Some(key) = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<String>(decline_request_id()))
+        && let Some(e) = all.iter().find(|e| decline::key(e.item) == key)
+    {
+        let today = perfy_analyze::advice::date::Date::of(app.clock.now_utc()).to_string();
+        decline::decline(&mut app.view.advice_declined, e.item, &today);
+        app.advice.open.remove(&open_key(e));
+        app.save_prefs();
+    }
+    if let Some(key) = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<String>(undo_request_id()))
+        && app.view.advice_declined.remove(&key).is_some()
+    {
+        app.save_prefs();
     }
     // ADV-H: a click on "Show in Measurements" opens the page on the window behind the item.
     let requested = ui

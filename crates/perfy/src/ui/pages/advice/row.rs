@@ -74,10 +74,15 @@ pub fn state_colour(ui: &Ui, state: ItemState, severity: Option<ItemSeverity>) -
 /// The marker's side, points.
 pub const MARKER: f32 = 12.0;
 
-/// Paints the marker of `state` centred in `rect` and adds its accessible node "<id> state" (the state's name as
-/// value and hover text).
+/// Paints the marker of `state` centred in `rect` in the state's colour ([`state_colour`]) and adds its accessible
+/// node "<id> state" (the state's name as value and hover text).
 pub fn marker(ui: &mut Ui, rect: Rect, id: &str, state: ItemState, severity: Option<ItemSeverity>) {
     let colour = state_colour(ui, state, severity);
+    marker_in(ui, rect, id, state, colour);
+}
+
+/// [`marker`] in `colour`.
+fn marker_in(ui: &mut Ui, rect: Rect, id: &str, state: ItemState, colour: Color32) {
     let p = ui.painter();
     let c = rect.center();
     let stroke = egui::Stroke::new(1.5, colour);
@@ -339,14 +344,17 @@ pub fn row(
     response
 }
 
-/// One line of a group ("All good", "Not enough data"): the state marker, then `text` cut to the width (the whole
-/// text in the hover text when cut), named "<id> <part>", with `hover`, when not empty, added to the hover text.
+/// One line of a group ("All good", "Not enough data", "Declined"): the state marker, then `text` cut to the width
+/// (the whole text in the hover text when cut), named "<id> <part>", with `hover`, when not empty, added to the hover
+/// text. A `muted` marker is in the weak colour whatever the state (a declined item is not to act on, BC-480).
+#[allow(clippy::too_many_arguments)]
 pub fn line(
     ui: &mut Ui,
     id: &str,
     part: &str,
     state: ItemState,
     severity: Option<ItemSeverity>,
+    muted: bool,
     text: &str,
     hover: &str,
 ) {
@@ -356,7 +364,12 @@ pub fn line(
     let (_, rect) = ui.allocate_space(egui::vec2(width, body + 4.0));
     let inner = rect.shrink2(egui::vec2(look.space.s, 2.0));
     let marker_rect = Rect::from_min_size(inner.left_top(), egui::vec2(MARKER, body));
-    marker(ui, marker_rect, id, state, severity);
+    if muted {
+        let weak = ui.visuals().weak_text_color();
+        marker_in(ui, marker_rect, id, state, weak);
+    } else {
+        marker(ui, marker_rect, id, state, severity);
+    }
     let text_rect = Rect::from_min_max(
         egui::pos2(marker_rect.right() + look.space.s, inner.top()),
         inner.right_bottom(),

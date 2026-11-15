@@ -9,6 +9,8 @@
 //! - All good: a passing check without such content, one line each.
 //! - Not enough data: an Insufficient evidence item without such content, one line each.
 //! - Not applicable items are not shown at all (DEC-207).
+//! - Declined (DEC-208): an item to act on, for information or an early signal that the user declined, while the
+//!   decline holds (`pages::advice::decline`).
 //!
 //! The one-line finding of a row is the item's cause and when evidence (DEC-206) when present, else the first
 //! sentence of its summary. Everything here is pure, so that the page, its count and the report agree.
@@ -50,6 +52,9 @@ pub enum Group {
     ToActOn,
     Information,
     EarlySignals,
+    /// An item the user declined (DEC-208): set by `pages::advice::group_of` from the window's settings, never by
+    /// [`group`].
+    Declined,
     AllGood,
     NotEnoughData,
     /// Not applicable: not shown (DEC-207).

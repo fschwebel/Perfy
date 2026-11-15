@@ -193,6 +193,7 @@ fn save(app: &mut App, advice: &perfy_wire::advice::AdviceReply) -> ReportSave {
         generated: now,
         version: &perfy_model::build::version_text(),
         redactor: Some(&redactor),
+        declines: &app.view.advice_declined,
     });
     let base = file_base(&app.zone, now);
     match app.local.save_report(&base, &text) {
