@@ -787,6 +787,13 @@ try {
     Assert-That ((Stop-PerfyAccountProcess -Sid $acct -TestSeam $seam).still -eq 1) 'a process that survives its end is counted'
     # N4-PS-07: the production end, on a process of this test: a process whose ID holds a later process than the one
     # listed (a reused ID) is never ended; the listed one is. -WhatIf and an unknown creation time end nothing.
+    # BC-2945: Windows PowerShell 5.1 gives a child's redirected standard input the console's input encoding with
+    # its preamble. Under a UTF-8 console (code page 65001) the child receives a byte-order mark at its start and
+    # "set /p" returns at once instead of waiting. The same encoding without a preamble sends nothing. Without a
+    # console the encoding cannot be set and stays as it is.
+    if (@([Console]::InputEncoding.GetPreamble()).Count -gt 0) {
+        try { [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false } catch [System.IO.IOException] { $null = $_ }
+    }
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = Join-Path ([System.Environment]::SystemDirectory) 'cmd.exe'
     $info.Arguments = '/d /c set /p x='

@@ -11102,3 +11102,29 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-15: the window's event queue (fixed, item 256).
   - open: the lanes' queue to the collector's supervisor while the writer is stalled (item 264).
+
+### BC-2945 A child's redirected standard input that starts with a byte-order mark under Windows PowerShell 5.1
+
+- **Class**: a script starts a process with `RedirectStandardInput` and expects the child to read nothing until the
+  script writes. Windows PowerShell 5.1 (.NET Framework) gives the child's input the console's input encoding with
+  its preamble and flushes it at the start: under a console whose input code page is UTF-8 (65001) the child
+  receives EF BB BF at once. PowerShell 7, and a console of another code page (437, 850), send nothing, so the
+  script or test fails in one shell and only where the console is UTF-8.
+- **Seen in**: 2026-11-15, the full gate at the end of the item 256 and 258 commits, run from a session whose
+  console input code page is 65001: `MsiStep.Tests.ps1` and `ProbeBatch.Tests.ps1` failed under `powershell.exe`
+  only, and the same way at d13e33f1, before those commits. Their child `cmd /c set /p x=`, meant to wait on its
+  input, exited with code 0 within 50 ms. Measured: a `findstr` child received EF BB BF with nothing written;
+  nothing under PowerShell 7, nothing under Windows PowerShell 5.1 with a console of code page 437. The commit of
+  item 242 (2026-11-14) changed both files and was gated; the console of that run is not recorded.
+- **Search**: `rg -n "RedirectStandardInput|StandardInput" scripts xtask`: the two tests (fixed). No product script
+  redirects a child's input, and Rust's `Command` does not go through this encoding.
+- **Prevention**: before a `Process.Start` with `RedirectStandardInput`, when `[Console]::InputEncoding` has a
+  preamble, set it to `New-Object System.Text.UTF8Encoding $false` (the same code page without the preamble), in a
+  `try` that catches `IOException` (raised when the process has no console). A child is otherwise not assumed to
+  find its input empty.
+- **Regression test**: the two tests themselves under `powershell.exe` (gate step `powershell`) from a console of
+  code page 65001: 1 to 3 and 8 assertions failed before the change, none after; both also pass under a console of
+  code page 437.
+- **Instances**:
+  - 2026-11-15: `MsiStep.Tests.ps1` (N4-PS-07) and `ProbeBatch.Tests.ps1` (SG5-F02) (fixed, item 268). The exits
+    "under load" recorded for `ProbeBatch.Tests.ps1` in BC-1170 may have had this cause (not verified).

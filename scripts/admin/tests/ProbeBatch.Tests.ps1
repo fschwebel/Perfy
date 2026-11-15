@@ -596,6 +596,13 @@ try {
     # starts a second process of the image (as the console broker starts its helper); the innermost waits on
     # standard input. Ended through the wrapper, or after the wrapper alone was ended (what the scheduler's
     # stop does), no process of the tree is left.
+    # BC-2945: Windows PowerShell 5.1 gives a child's redirected standard input the console's input encoding with
+    # its preamble. Under a UTF-8 console (code page 65001) the innermost process receives a byte-order mark at
+    # its start and "set /p" returns at once, so the tree ends before it is counted. The same encoding without a
+    # preamble sends nothing. Without a console the encoding cannot be set and stays as it is.
+    if (@([Console]::InputEncoding.GetPreamble()).Count -gt 0) {
+        try { [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false } catch [System.IO.IOException] { $null = $_ }
+    }
     Import-Module ($PSHOME + '\Modules\CimCmdlets')
     $countStaged = { @(Get-CimInstance -ClassName Win32_Process -Filter ("ExecutablePath = '" + $loop.Replace('\', '\\') + "'")).Count }.GetNewClosure()
     $startTree = {
