@@ -262,6 +262,35 @@ fn gpu_hot_finds_the_hotspot_temperature_in_both_themes() {
     }
 }
 
+/// 285: the picker's search reads synonyms: "processor" lists the CPU's series and no GPU series, "storage" the
+/// drives' series (the "Disks" section, a plural).
+#[test]
+fn the_picker_search_reads_synonyms() {
+    let mut h = source_harness(fixture_source(), DARK);
+    open(&mut h, "Measurements");
+    search(&mut h, "processor");
+    let hits: Vec<String> = h
+        .query_all_by_role(egui::accesskit::Role::CheckBox)
+        .filter_map(|n| n.accesskit_node().label())
+        .collect();
+    assert!(
+        hits.iter().any(|l| l.starts_with("CPU package 0")),
+        "{hits:?}"
+    );
+    assert!(hits.iter().all(|l| !l.starts_with("GPU")), "{hits:?}");
+    search(&mut h, "storage");
+    let hits: Vec<String> = h
+        .query_all_by_role(egui::accesskit::Role::CheckBox)
+        .filter_map(|n| n.accesskit_node().label())
+        .collect();
+    assert!(
+        hits.iter()
+            .any(|l| l.starts_with("WD_BLACK SN850X 4000GB: Read")),
+        "{hits:?}"
+    );
+    assert!(hits.iter().all(|l| !l.starts_with("CPU")), "{hits:?}");
+}
+
 /// UIR-31: three checked series go to one new chart, with their limits, in both themes.
 #[test]
 fn three_checked_series_go_to_one_chart_in_both_themes() {

@@ -534,7 +534,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   "Power and battery" section after Network, with the battery energies and capacities in Wh and the states in words:
   "Plugged in" or "On battery", Energy saver "On" or
   "Off", the effective power mode by Windows' name, "Battery saver" to "Mixed reality"; no Now card, LAP-D2) with a
-  search field (words in any order in section, caption, unit, source and metric), the series by
+  search field (words in any order in section, caption, unit, source and metric; a word also finds its synonyms
+  as whole words, "processor" the CPU, "storage" the disks, 285), the series by
   section and entity as check boxes named "<caption> (<unit>)", one row with "aggregate" and "all N" for a metric on
   4 or more logical processors or cores, series without data in the page range greyed (", no data in range", from
   one-column queries of 64 series each), a target ("New chart" or "Add to <title> (chart n)") and "Add n series".

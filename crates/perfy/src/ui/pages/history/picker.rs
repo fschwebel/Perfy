@@ -2,7 +2,8 @@
 //! chart's header with that chart as the target.
 //!
 //! - A search field (named after its label) matches words in any order, ignoring case, in each series' section,
-//!   caption, unit, source and metric: "gpu hot" finds the GPU's hotspot temperature.
+//!   caption, unit, source and metric: "gpu hot" finds the GPU's hotspot temperature. A word also finds its
+//!   synonyms as whole words (285, [`SYNONYMS`]): "processor" finds the CPU's series, "storage" the drives'.
 //! - The series are listed by section (CPU, GPU, ...), then by entity, each with a check box named after the series
 //!   and its unit ("CPU package 0: PPT (W)"). A metric measured on many logical processors or cores is one row
 //!   ("Logical processors: Load") with "aggregate" (the package's series) and "all N".
@@ -99,12 +100,68 @@ impl Picker {
     }
 }
 
-/// Whether every word of `query` is in `haystack`, ignoring case; an empty query matches everything.
+/// 285: words that name the same thing, so that a search finds a series whatever word the user picks ("processor"
+/// finds the CPU's series, "bottleneck" the saturation scores). Single words, lower case; each group is one meaning.
+/// A query word stands for its whole group when it is a member, or the start (3 characters or more) of one, so a
+/// word being typed ("proce") already finds them. A synonym matches a whole word of the series' text only ("ram"
+/// is not in "frame", "drive" not in "driver"); the word typed keeps matching anywhere ("hot" finds "Hotspot"). "hot"
+/// is not a temperature synonym: it names the hotspot sensor.
+const SYNONYMS: &[&[&str]] = &[
+    &["cpu", "processor"],
+    &["gpu", "graphics"],
+    &["memory", "ram"],
+    &["disk", "drive", "storage", "ssd", "hdd", "nvme"],
+    &[
+        "network", "net", "wifi", "wi-fi", "ethernet", "lan", "internet",
+    ],
+    &["temperature", "temp", "heat", "thermal", "celsius", "°c"],
+    &["power", "watt", "watts", "wattage", "consumption"],
+    &["fan", "rpm", "cooling", "cooler"],
+    &["score", "saturation", "bottleneck", "limiter", "pressure"],
+    &[
+        "load",
+        "usage",
+        "utilisation",
+        "utilization",
+        "busy",
+        "util",
+    ],
+    &["clock", "frequency", "freq", "mhz", "ghz"],
+    &["frame", "fps", "framerate"],
+    &["voltage", "volt", "volts", "vcore"],
+    &["battery", "charge"],
+    &["commit", "pagefile", "swap"],
+];
+
+/// The words of the synonym groups `word` (lower case) stands for: the groups it is a member of, or the start of a
+/// member of (3 characters or more).
+fn synonyms(word: &str) -> impl Iterator<Item = &'static str> + '_ {
+    let prefix = word.chars().count() >= 3;
+    SYNONYMS
+        .iter()
+        .filter(move |group| {
+            group
+                .iter()
+                .any(|m| *m == word || (prefix && m.starts_with(word)))
+        })
+        .flat_map(|group| group.iter().copied())
+}
+
+/// Whether every word of `query` is in `haystack`, ignoring case: anywhere as typed, or as a whole word through one
+/// of its synonyms (285); an empty query matches everything.
 pub fn matches(query: &str, haystack: &str) -> bool {
     let haystack = haystack.to_lowercase();
-    query
-        .split_whitespace()
-        .all(|w| haystack.contains(&w.to_lowercase()))
+    // Words of the text: runs of letters, digits, '°' and '-' ("°c", "wi-fi"); "gpu.temp.hotspot" gives three.
+    let words: std::collections::BTreeSet<&str> = haystack
+        .split(|c: char| !(c.is_alphanumeric() || c == '°' || c == '-'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    query.split_whitespace().all(|w| {
+        let w = w.to_lowercase();
+        // A synonym also matches its plural with "s" ("disk" finds the "Disks" section).
+        haystack.contains(&w)
+            || synonyms(&w).any(|s| words.contains(s) || words.contains(format!("{s}s").as_str()))
+    })
 }
 
 /// The display unit of a series for the picker (`°C`, `W`, `GiB`, ...); empty for counts and states.
@@ -497,5 +554,59 @@ mod tests {
         assert!(matches("HOT gpu", h));
         assert!(matches("", h));
         assert!(!matches("gpu cold", h));
+    }
+
+    /// 285: a word finds its synonyms' series, also while it is being typed, and the other words still apply.
+    #[test]
+    fn a_word_finds_the_series_named_with_its_synonyms() {
+        let cpu = "CPU CPU package 0: Tctl °C pawnio cpu.tctl";
+        let score = "Other GPU score  analytics label.score.gpu";
+        let gpu = "GPU Radeon RX: Hotspot temperature °C adlx gpu.temp.hotspot";
+        assert!(matches("processor", cpu));
+        assert!(matches("Proce", cpu), "a word being typed");
+        assert!(matches("saturation", score));
+        assert!(matches("bottleneck graphics", score));
+        assert!(matches("graphics heat", gpu));
+        assert!(
+            !matches("processor", gpu),
+            "a synonym never widens to another meaning"
+        );
+        assert!(
+            !matches("graphics cold", gpu),
+            "every word must still match"
+        );
+    }
+
+    /// 285: a synonym matches whole words only: "memory" does not find a frame series through "ram" in "frame", nor
+    /// "disk" a driver series through "drive" in "driver"; "hot" keeps finding the hotspot only.
+    #[test]
+    fn synonyms_match_whole_words_only() {
+        let frames = "Frame timing Frame time ms presentmon frame.time";
+        let driver = "GPU Radeon RX: driver version adlx gpu.driver";
+        let edge = "GPU Radeon RX: Edge temperature °C adlx gpu.temp.edge";
+        assert!(!matches("memory", frames));
+        assert!(matches("fps", frames), "frame is a whole word");
+        assert!(!matches("disk", driver));
+        assert!(!matches("gpu hot", edge));
+        assert!(matches("gpu heat", edge));
+        // The plural of a synonym is a whole word too: "storage" finds the "Disks" section.
+        assert!(matches(
+            "storage",
+            "Disks Fixture HDD: Read MB/s ata io.read"
+        ));
+    }
+
+    /// 285: a short word is matched as typed, not as the start of a synonym ("pr" is not "processor"), and every
+    /// synonym is one lower-case word, so that a group can match a single query word.
+    #[test]
+    fn short_words_are_not_widened_and_synonyms_are_single_lower_case_words() {
+        assert_eq!(synonyms("pr").count(), 0);
+        assert!(!matches("pr", "GPU score analytics label.score.gpu"));
+        for group in SYNONYMS {
+            for word in *group {
+                assert!(!word.is_empty() && !word.contains(' '), "{word:?}");
+                assert_eq!(*word, word.to_lowercase(), "{word:?}");
+            }
+        }
     }
 }
