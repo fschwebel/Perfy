@@ -10,6 +10,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
     Frames missed the display refresh and waited for the next one in 11 % of 16 h of gaming over 4 days: with vsync on, a frame that is a little late is shown a whole refresh later, so the frame rate drops in steps. Perfy is confident: the readings behind this were clear.
     Evidence:
       - telemetry label.tags: frames held to the next refresh 11 % of gaming time
+      - telemetry label.role: GPU limited 30 %, processor limited 5.0 % of gaming time
       - telemetry recurrence: frames were held to the next refresh for 10 min or more on 4 days (2026-10-01, 2026-10-02, 2026-10-03, 2026-10-04); advice needs 3 days
       - telemetry data period: 16 h of gaming in 4 sessions on 4 days, 2026-10-01 to 2026-10-04
     Free fixes:
@@ -18,7 +19,7 @@ GAME: 4 sessions, 16.0 h on 4 days, mean confidence 0.82 (High)
     Notes:
       - Trend: frames held to the refresh 11 % of gaming time from 2026-10-01 to 2026-10-02, 11 % from 2026-10-03 to 2026-10-04: steady.
   GAME.vram VRAM spill: advised (cost free, score 0.031, confidence High)
-    Graphics memory (VRAM) was full in 6.2 % of 16 h of gaming over 4 days, and the game's data spilled to system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as stutter. Perfy is confident: the readings behind this were clear.
+    Graphics memory (VRAM) was under pressure in 6.2 % of 16 h of gaming over 4 days, and the game's data spilled to system memory in 2.1 %: the GPU then waits for the slower system memory, which shows as stutter. Perfy is confident: the readings behind this were clear.
     Evidence:
       - telemetry label.role.vram: graphics memory full 6.2 % of gaming time
       - telemetry label.tags: spilled to system memory 2.1 % of gaming time

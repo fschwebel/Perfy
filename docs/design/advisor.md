@@ -555,7 +555,7 @@ GPU's `off` replaced by the discrete GPU's `on`) is not cited.
 
 | Workload | Minimum evidence for normal advice |
 |---|---|
-| GAME | ≥ 3 sessions / 3 h on ≥ 2 days (248, DEC-205: one evening cannot meet it) |
+| GAME | ≥ 3 sessions / 3 h on ≥ 2 days (248, DEC-205: one evening cannot meet it; since 249 the wire carries the days, "≥ 3 sessions and ≥ 3 h on ≥ 2 days", and the window's early-advice line names the missing days, reading the older text without them too) |
 | BUILD | ≥ 10 builds or 2 h |
 | AI | ≥ 3 sessions / 1 h |
 | VR | ≥ 2 sessions / 1 h |
@@ -606,12 +606,19 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
   worded as the GPU's idle share of each frame. With a spin-waiting limiter H comes from GPU busy (analytics.md
   §7.2): the 2026-10-14 evidence (60 fps on 60 Hz, GPU busy 14.4 of 16.7 ms) gives about 70 fps, up to about 16 %
   more frames.
-- `vsync_quantised` on ≥ 10 % of GAME time → lower settings, or a VRR display.
+- `vsync_quantised` on ≥ 10 % of GAME time → lower settings, or a VRR display. 249: no item when the display
+  advertises a VRR range (`display.0.vrr`) and the sessions' median frame rate lies inside it (72 fps on a 48-144 Hz
+  display is not a vsync step); on a VRR display the first step turns variable refresh on in the driver and the
+  display's menu; the graphics-settings step only when the GPU limited at least as much as the processor, and the
+  step for the main thread's settings (or a frame cap at half the refresh) when the processor limited ≥ 10 % of the
+  gaming time.
 - VRAM spill: (1) close the background VRAM holders the collector saw: the programs other than the game that held
   ≥ 2 GiB of GPU memory during the GAME seconds read for the sizing (`gpu.proc.*` with the stored instance's image,
   `WorkloadTelemetry::game_vram_holders`, H1-10); "none seen" is said, and only without the per-process series is the
   step generic, naming an inference runtime only when one ran during GAME; (2) lower textures or resolution; (3) then
-  the VRAM class of the game's need.
+  the VRAM class of the game's need, among the gaming classes 12, 16, 20 and 24 GB (249, `GAME_VRAM_CLASSES_GB`; the
+  AI classes 24, 32 and 48 GB are not used for games). The summary says "was full" with `vram_full` seconds and "was
+  under pressure" when only the spill grew (249).
 - GPU ON ≥ 50 % of GAME time and not CAPPED → upscaling and settings first, then a higher GPU tier. The upscaling
   step names the upscaler of the primary GPU's vendor with FSR, which runs on any card (PG-10): "Enable FSR
   (upscaling) ..." on AMD, "Enable DLSS or FSR ..." on NVIDIA, "Enable XeSS or FSR ..." on Intel, and "Enable
@@ -645,13 +652,19 @@ One early-signal policy for every workload and cross-workload rule (246, DEC-203
 - GAME.ecores (CS-C4, [cpu-support.md](cpu-support.md) §7.3, module `advice::workload_cpu`): `ecore_misplaced` on
   ≥ 5 % of GAME time [P] (a hybrid processor; inferred from the load of each core group, so the certainty says
   inferred and the confidence is at most Medium) → "Game threads ran on the E-cores": the summary gives the share
-  of the gaming time; steps in order: keep the game in the foreground (a game behind another window, Perfy's
-  included, can move to the E-cores), Game Mode on (only when `game_mode` is off), Game Bar's "Remember this is a
-  game" (a check unless the listing shows the game unlisted), the Balanced plan and a power mode other than Best
-  power efficiency (only when one of them is set); the ceiling is worded without a number (the clocks per core
-  group are not in the summaries); a note says that turning E-cores off is not advised. No purchase.
+  of the gaming time and, since 249, needs the processor (CPU_1T or CPU_ALL dominant) to limit ≥ 5 % of it too (on a
+  GPU-bound game the placement costs no frames); the summary names the games of the sessions the processor limited;
+  steps in order: Game Mode on (only when `game_mode` is off), Game Bar's "Remember this is a game" (a check unless
+  the listing shows the game unlisted), the Balanced plan and a power mode other than Best power efficiency (only when
+  one of them is set); no "keep the game in the foreground" step (249, AR-09: the tag counts the seconds the game had
+  the foreground); the ceiling is worded without a number (the clocks per core group are not in the summaries); a
+  note says that turning E-cores off is not advised. No purchase.
 - HDD dominant ≥ 5 % of GAME time, or `stutter_disk` ≥ 60 s [P] → move the games of the sessions the HDD limited
-  (their main process) to the NVMe drive, or to an SSD when the inventory lists no NVMe disk (H1-23).
+  (their main process) to the NVMe drive, or to an SSD when the inventory lists no NVMe disk (H1-23). 249: stutter
+  counts only when a hard disk limited some gaming seconds (the aggregates or a session's limiters) or the game's own
+  reads were on one (a stored DISK episode of a hard disk during GAME whose top list holds a game's main program); a
+  hard disk elsewhere in the PC is not the game's. Without hard-disk seconds the summary says the game stuttered while
+  it read from a hard disk, never "limited 0 %".
 
 **VR**
 

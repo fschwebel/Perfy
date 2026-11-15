@@ -168,6 +168,8 @@ pub const VRAM_MARGIN: f64 = 1.15;
 pub const AI_GPU_CRITERION: &str = "choose one that the inference runtime you use supports";
 /// AI: VRAM classes, GB (§6.2).
 pub const VRAM_CLASSES_GB: [u64; 3] = [24, 32, 48];
+/// GAME.vram (249): the VRAM classes of gaming graphics cards, GB.
+pub const GAME_VRAM_CLASSES_GB: [u64; 4] = [12, 16, 20, 24];
 /// Cross-workload: MEM ON share of a workload's time (§6.2: ≥ 5 %).
 pub const MEM_SHARE: f64 = 0.05;
 /// The RAM need is this × the typical daily peak of memory use [P].
@@ -586,8 +588,8 @@ impl Minimum {
         (if self.both { s && h } else { s || h }) && days >= self.days
     }
 
-    /// The sessions and hours of the minimum ("≥ 3 sessions and ≥ 3 h"), as the wire carries it (the window reads
-    /// this form); [`Minimum::full_text`] adds the days.
+    /// The sessions and hours of the minimum ("≥ 3 sessions and ≥ 3 h"), as services before 249 sent it (the window
+    /// still reads this form); [`Minimum::full_text`] adds the days and is what the wire carries since 249.
     pub fn text(self, w: Workload) -> String {
         let unit = match w {
             Workload::Build => "builds",
@@ -1843,6 +1845,19 @@ fn display_max_hz(inv: Inv<'_>) -> Option<f64> {
     rates.chain(vrr).reduce(f64::max)
 }
 
+/// 249: the VRR range the monitor advertises (`display.0.vrr`, "48-144 Hz"), as (low, high) Hz; `None` without one or
+/// for a range that is not one (EDID values are external input).
+fn vrr_range(inv: Inv<'_>) -> Option<(f64, f64)> {
+    let (lo, hi) = inv
+        .get("display.0.vrr")?
+        .trim()
+        .strip_suffix(" Hz")?
+        .split_once('-')?;
+    let lo = lo.trim().parse::<f64>().ok().and_then(plausible_hz)?;
+    let hi = hi.trim().parse::<f64>().ok().and_then(plausible_hz)?;
+    (lo < hi).then_some((lo, hi))
+}
+
 /// The median of the sessions' median frame rates (`fps_p50`), with the number of sessions that have one.
 fn median_fps(sessions: &[&SessionSummary]) -> Option<(f64, usize)> {
     let mut p50: Vec<f64> = sessions
@@ -2030,9 +2045,11 @@ fn game_vram_purchase(
         ));
         return None;
     }
-    let Some(gb) = vram_class_gb(need) else {
+    // 249: the gaming VRAM classes, not the AI ones.
+    let Some(gb) = game_vram_class_gb(need) else {
         item.notes.push(format!(
-            "No GPU purchase: {image} needs {:.1} GiB, more than any VRAM class; lower the texture quality.",
+            "No GPU purchase: {image} needs {:.1} GiB, more than the largest gaming VRAM class; lower the texture \
+             quality.",
             need / gib
         ));
         return None;
@@ -2360,7 +2377,12 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
         }
     }
     let vsync = a.share(a.tag_seconds(Tag::VsyncQuantised));
-    if vsync >= VSYNC_SHARE {
+    // 249: inside a VRR display's range the display follows the frame rate, so a frame time near two refresh
+    // periods (72 fps on a 144 Hz display) is not a vsync step: no item.
+    let in_vrr_range = vrr_range(inv)
+        .zip(median_fps(&ctx.sessions(w)).map(|(f, _)| f))
+        .is_some_and(|((lo, hi), f)| f >= lo && f <= hi);
+    if vsync >= VSYNC_SHARE && !in_vrr_range {
         let mut item = TelemetryItem::new(
             RuleKey::GameVsync,
             Some(w),
@@ -2379,9 +2401,41 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
                 words::pct(vsync)
             ),
         ));
-        item.actions.push(
-            "Lower the graphics settings until frames stay within one refresh period.".to_owned(),
-        );
+        // 249: the step follows what limited the frames: the GPU (graphics settings) or the processor (the settings
+        // that load the main thread); a VRR display is turned on first.
+        if vrr == Some(true) {
+            item.actions.push(
+                "Turn on variable refresh (FreeSync, G-SYNC Compatible or Adaptive-Sync) in the graphics driver's \
+                 settings and in the display's menu: the display advertises it, and with it a late frame is shown \
+                 when ready instead of a whole refresh later."
+                    .to_owned(),
+            );
+        }
+        let gpu_limited = a.dominant_seconds(kind(ResourceKind::Gpu));
+        let cpu_limited = a
+            .dominant_seconds(kind(ResourceKind::Cpu1T))
+            .saturating_add(a.dominant_seconds(kind(ResourceKind::CpuAll)));
+        item.evidence.push(ev(
+            "label.role",
+            format!(
+                "GPU limited {}, processor limited {} of gaming time",
+                words::pct(a.share(gpu_limited)),
+                words::pct(a.share(cpu_limited))
+            ),
+        ));
+        if gpu_limited >= cpu_limited || cpu_limited == 0 {
+            item.actions.push(
+                "Lower the graphics settings until frames stay within one refresh period."
+                    .to_owned(),
+            );
+        }
+        if a.share(cpu_limited) >= VSYNC_SHARE {
+            item.actions.push(format!(
+                "Where the processor limited the frames, graphics settings do not help: {} Or cap the frame rate \
+                 at half the refresh rate, which vsync then holds steadily.",
+                CPU_SETTINGS_STEP.replacen("Lower", "lower", 1)
+            ));
+        }
         if vrr != Some(true) {
             item.purchase = Some(Purchase {
                 text: display_purchase(res.as_deref()),
@@ -2412,12 +2466,18 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     let vram_on = a.share(a.on_max(kind(ResourceKind::Vram)));
     let spill = a.share(a.tag_seconds(Tag::Spill));
     if vram_on >= VRAM_SHARE && spill >= SPILL_SHARE {
+        // 249: "full" only with `vram_full` seconds; a spill that grew without them is pressure.
+        let state = if a.tag_seconds(Tag::VramFull) > 0 {
+            "was full"
+        } else {
+            "was under pressure"
+        };
         let mut item = TelemetryItem::new(
             RuleKey::GameVram,
             Some(w),
             vram_on,
             format!(
-                "Graphics memory (VRAM) was full in {} of {}, and the game's data spilled to system memory in {}: \
+                "Graphics memory (VRAM) {state} in {} of {}, and the game's data spilled to system memory in {}: \
                  the GPU then waits for the slower system memory, which shows as stutter.",
                 words::pct(vram_on),
                 words::time_of(w, a.seconds, a.days.len()),
@@ -2845,9 +2905,32 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     gpu::gpu_power(ctx, a, w, met, out);
     // H1-23 (BC-1010, BC-1014): a hard disk that limits ≥ 5 % of gaming, or a minute of stutter; the step names the
     // games and an NVMe drive only when the inventory has one.
-    let hdd_share = a.share(a.dominant_seconds(hdd));
+    let hdd_seconds = a.dominant_seconds(hdd);
+    let hdd_share = a.share(hdd_seconds);
     let stutter_disk = a.tag_seconds(Tag::StutterDisk);
-    if hdd_share >= HDD_SHARE || stutter_disk >= STUTTER_DISK_SECONDS {
+    // 249: stutter while loading counts only when a hard disk limited some gaming seconds, or the game's own reads
+    // were on a hard disk (a stored disk episode of a hard disk during GAME whose busiest programs include a game):
+    // a hard disk elsewhere in the PC is not the game's.
+    let game_images: BTreeSet<String> = ctx
+        .sessions(w)
+        .iter()
+        .filter_map(|s| main_program(s))
+        .map(|i| i.to_ascii_lowercase())
+        .collect();
+    let game_reads = ctx.inputs.telemetry.episodes.iter().any(|e| {
+        hdd(&e.resource)
+            && e.workload == Some(w)
+            && e.top
+                .iter()
+                .any(|(i, _)| game_images.contains(&sanitize_image(i).to_ascii_lowercase()))
+    });
+    let session_hdd = ctx
+        .sessions(w)
+        .iter()
+        .any(|s| s.limiters.iter().any(|(r, n)| hdd(r) && *n > 0));
+    if hdd_share >= HDD_SHARE
+        || (stutter_disk >= STUTTER_DISK_SECONDS && (hdd_seconds > 0 || session_hdd || game_reads))
+    {
         let names: BTreeSet<String> = a
             .dominant
             .iter()
@@ -2884,19 +2967,29 @@ fn game(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
             RuleKey::GameDisk,
             Some(w),
             hdd_share.max(a.share(stutter_disk)),
-            format!(
-                "{disk} limited the game in {} of {}{}: the game waited for the disk.",
-                words::pct(hdd_share),
-                words::time_of(w, a.seconds, a.days.len()),
-                if stutter_disk > 0 {
-                    format!(
-                        ", with {} of stutter while it loaded data",
-                        words::duration(stutter_disk)
-                    )
-                } else {
-                    String::new()
-                }
-            ),
+            // 249: no "limited 0 %": a game that only stuttered while it read from the hard disk is told so.
+            if hdd_seconds > 0 {
+                format!(
+                    "{disk} limited the game in {} of {}{}: the game waited for the disk.",
+                    words::pct(hdd_share),
+                    words::time_of(w, a.seconds, a.days.len()),
+                    if stutter_disk > 0 {
+                        format!(
+                            ", with {} of stutter while it loaded data",
+                            words::duration(stutter_disk)
+                        )
+                    } else {
+                        String::new()
+                    }
+                )
+            } else {
+                format!(
+                    "The game stuttered for {} while it loaded data during {}, and it read its data from a hard \
+                     disk: the game waited for the disk.",
+                    words::duration(stutter_disk),
+                    words::time_of(w, a.seconds, a.days.len())
+                )
+            },
         );
         item.evidence.push(ev(
             "label.role.disk",
@@ -3476,6 +3569,14 @@ fn build(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
 /// other value do not (sensors.md, inventory keys).
 fn wslconfig_shows_file(value: &str) -> bool {
     value.starts_with("sha256:") || value == "unreadable" || value == "too large"
+}
+
+/// 249: the smallest gaming VRAM class (GB) holding `bytes`, else `None` (larger than 24 GB).
+pub fn game_vram_class_gb(bytes: f64) -> Option<u64> {
+    GAME_VRAM_CLASSES_GB
+        .iter()
+        .copied()
+        .find(|gb| bytes <= *gb as f64 * GIB as f64)
 }
 
 /// The smallest VRAM class (GB) holding `bytes`, else `None` (larger than 48 GB).
@@ -5496,3 +5597,7 @@ mod tests;
 #[cfg(test)]
 #[path = "workload_policy_tests.rs"]
 mod policy_tests;
+
+#[cfg(test)]
+#[path = "workload_config_tests.rs"]
+mod config_tests;

@@ -167,7 +167,8 @@ fn workloads(w: &WorkloadAdvice) -> Vec<WorkloadBlock> {
             seconds: s.seconds,
             days: u32::try_from(s.days).unwrap_or(u32::MAX),
             confidence: s.confidence.map(|c| c as f32).filter(|c| c.is_finite()),
-            minimum: s.minimum.map(|m| line(&m.text(s.workload))),
+            // 249: with the days the sessions must span ("... on ≥ 2 days"); the window reads both forms.
+            minimum: s.minimum.map(|m| line(&m.full_text(s.workload))),
             minimum_met: s.minimum_met,
             states: s
                 .states

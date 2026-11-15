@@ -1168,10 +1168,12 @@ pub fn early_advice_line(
     };
     let rule = Workload::from_code(w.workload).and_then(|wl| {
         Minimum::of(wl)
+            // 249: a service of this build sends the minimum with its days ("... on ≥ 2 days"); an older one without
+            // them. Both are this build's rule.
             .filter(|min| {
                 w.minimum
                     .as_ref()
-                    .is_some_and(|m| m.as_str() == min.text(wl))
+                    .is_some_and(|m| m.as_str() == min.text(wl) || m.as_str() == min.full_text(wl))
             })
             .map(|min| (wl, min))
     });
@@ -1198,14 +1200,29 @@ pub fn early_advice_line(
             unit_word(sessions_left, unit)
         ));
     }
-    if more.is_empty() {
+    // 249 (DEC-205): the days the sessions must span, needed whatever the other conditions.
+    let days_left = (min.days as u64).saturating_sub(u64::from(w.days));
+    if more.is_empty() && days_left == 0 {
         return generic();
     }
     let joiner = if min.both { " and " } else { " or " };
+    let mut more = more.join(joiner);
+    if days_left > 0 {
+        let days = u64::from(w.days);
+        seen.push(format!("{days} {}", if days == 1 { "day" } else { "days" }));
+        let day_text = format!(
+            "{days_left} more {}",
+            if days_left == 1 { "day" } else { "days" }
+        );
+        more = if more.is_empty() {
+            day_text
+        } else {
+            format!("{more}, on {day_text}")
+        };
+    }
     Some(format!(
-        "Early advice: based on {} of {name}; firmer after about {}.",
-        seen.join(" and "),
-        more.join(joiner)
+        "Early advice: based on {} of {name}; firmer after about {more}.",
+        seen.join(" and ")
     ))
 }
 
@@ -2126,7 +2143,10 @@ mod tests {
         // Gaming with enough time: only the sessions are missing.
         assert_eq!(
             early_advice_line(&p, &block(2, 2, 3 * 3600, "≥ 3 sessions and ≥ 3 h")).as_deref(),
-            Some("Early advice: based on 2 sessions of gaming; firmer after about 1 more session.")
+            Some(
+                "Early advice: based on 2 sessions and 1 day of gaming; firmer after about 1 more session, on 1 \
+                 more day."
+            )
         );
         let met = WorkloadBlock {
             minimum_met: true,
@@ -2140,6 +2160,43 @@ mod tests {
         );
         let huge = block(2, u32::MAX, u64::MAX, "≥ 3 sessions and ≥ 3 h");
         assert!(early_advice_line(&p, &huge).is_some());
+    }
+
+    /// 249: a service of this build sends GAME's minimum with its days; the line names the missing day, and an older
+    /// service's text without the days still parses.
+    #[test]
+    fn the_early_advice_line_names_the_days_the_minimum_needs() {
+        let p = crate::ui::format::FormatProfile::user_custom();
+        let block = |sessions, seconds, days, minimum: &str| WorkloadBlock {
+            workload: 2,
+            sessions,
+            seconds,
+            days,
+            confidence: None,
+            minimum: Some(Line(minimum.to_owned())),
+            minimum_met: false,
+            states: Vec::new(),
+            limiters: Vec::new(),
+            fps_p50: None,
+            fps_p1: None,
+            items: Vec::new(),
+        };
+        // One evening: sessions and time met, one day of two.
+        assert_eq!(
+            early_advice_line(
+                &p,
+                &block(3, 4 * 3600, 1, "≥ 3 sessions and ≥ 3 h on ≥ 2 days")
+            )
+            .as_deref(),
+            Some("Early advice: based on 1 day of gaming; firmer after about 1 more day.")
+        );
+        assert_eq!(
+            early_advice_line(&p, &block(2, 3 * 3600, 1, "≥ 3 sessions and ≥ 3 h")).as_deref(),
+            Some(
+                "Early advice: based on 2 sessions and 1 day of gaming; firmer after about 1 more session, on 1 \
+                 more day."
+            )
+        );
     }
 
     fn reply(at: i64) -> AdviceReply {

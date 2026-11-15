@@ -876,20 +876,20 @@ fn a_game_on_the_e_cores_gets_the_placement_steps() {
         "{}",
         e.summary
     );
-    assert_eq!(e.actions.len(), 3, "{:?}", e.actions);
-    assert!(e.actions[0].starts_with("Keep the game in the foreground"));
-    assert!(e.actions[1].starts_with("Turn Game Mode on"));
-    assert!(e.actions[2].starts_with("Check in Xbox Game Bar"));
+    // 249 (AR-09): no "keep the game in the foreground" step: the tag counts the foreground seconds already.
+    assert_eq!(e.actions.len(), 2, "{:?}", e.actions);
+    assert!(e.actions[0].starts_with("Turn Game Mode on"));
+    assert!(e.actions[1].starts_with("Check in Xbox Game Bar"));
     assert!(e.purchase.is_none());
     golden("intel-hybrid-ecores", &a);
 }
 
 #[test]
-fn game_mode_on_and_the_balanced_plan_leave_only_the_foreground_and_game_bar_steps() {
+fn game_mode_on_and_the_balanced_plan_leave_only_the_game_bar_step() {
     let inv = cpu_inventory("cpu-i9-13900k", &[("game_mode", "on")]);
     let a = run(&hybrid_game_week(2600), Some(&inv), None);
     let e = item(&a, "GAME.ecores").expect("GAME.ecores");
-    assert_eq!(e.actions.len(), 2, "{:?}", e.actions);
+    assert_eq!(e.actions.len(), 1, "{:?}", e.actions);
     let saver = cpu_inventory(
         "cpu-i9-13900k",
         &[

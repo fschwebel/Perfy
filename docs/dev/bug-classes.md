@@ -11203,6 +11203,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `d13_advises_power_settings_only_when_games_ran`, `d13_on_a_laptop_on_battery_leaves_the_power_saver_plan_alone`;
     `perfy-collector` `advice_cpu::tests::an_integrated_gpu_busy_encoding_is_in_use`,
     `the_power_source_counts_seconds_on_ac_and_on_battery`.
+  - 2026-11-15: GAME.vsync on a VRR display inside its range (a 144 Hz display at 72 fps), GAME.vram sized with the AI
+    classes, GAME.disk from a hard disk the game did not read, GAME.ecores on GPU-bound games and with a foreground step
+    the tag already covers (fixed, item 249); tests `advice::workload_rules::config_tests` (GAME cases).
 
 ### BC-2948 A step without its risk, scope or undo, or naming a tool the user does not have
 

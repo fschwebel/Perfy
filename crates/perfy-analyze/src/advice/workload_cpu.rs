@@ -57,21 +57,47 @@ pub(super) fn profile_name(ctx: &Ctx<'_>) -> Option<&'static str> {
 pub(super) fn game_ecores(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<TelemetryItem>) {
     let w = Workload::Game;
     let share = a.share(a.tag_seconds(Tag::EcoreMisplaced));
-    if share < ECORE_SHARE {
+    // 249: the placement matters only when the processor limited the frames: the game's main thread (CPU_1T) or every
+    // core (CPU_ALL) dominant in at least the same share of the gaming time.
+    let cpu_bound = a.share(
+        a.dominant_seconds(kind(ResourceKind::Cpu1T))
+            .saturating_add(a.dominant_seconds(kind(ResourceKind::CpuAll))),
+    );
+    if share < ECORE_SHARE || cpu_bound < ECORE_SHARE {
         return;
     }
     let inv = ctx.inv();
+    // 249: the games, by the busiest program of the sessions the processor limited.
+    let games = session_programs(&ctx.sessions(w), |s| {
+        s.limiters
+            .iter()
+            .any(|(r, n)| matches!(r.kind, ResourceKind::Cpu1T | ResourceKind::CpuAll) && *n > 0)
+    });
+    let named = if games.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", games.join(", "))
+    };
     let mut item = TelemetryItem::new(
         RuleKey::GameEcores,
         Some(w),
         share,
         format!(
-            "In {} of {}, the game's busy threads ran on the E-cores while the P-cores were mostly idle: E-cores \
-             run at a lower clock and do less work per clock, so frames took longer in those moments.",
+            "In {} of {}{named}, the game's busy threads ran on the E-cores while the P-cores were mostly idle, and \
+             the processor limited the frames in {} of it: E-cores run at a lower clock and do less work per clock, \
+             so frames took longer in those moments.",
             words::pct(share),
-            words::time_of(w, a.seconds, a.days.len())
+            words::time_of(w, a.seconds, a.days.len()),
+            words::pct(cpu_bound)
         ),
     );
+    item.evidence.push(ev(
+        "label.role.cpu_1t",
+        format!(
+            "the processor (main thread or every core) limited {} of gaming time",
+            words::pct(cpu_bound)
+        ),
+    ));
     item.evidence.push(ev(
         "label.tags",
         format!(
@@ -93,11 +119,7 @@ pub(super) fn game_ecores(ctx: &Ctx<'_>, a: &Agg, met: bool, out: &mut Vec<Telem
             item.evidence.push(Evidence::inventory(key, v));
         }
     }
-    item.actions.push(
-        "Keep the game in the foreground while playing: Windows gives the P-cores to the foreground window, and a \
-         game behind another window, Perfy's included, can move to the E-cores. Put Perfy on another screen."
-            .to_owned(),
-    );
+    // 249 (AR-09): no "keep the game in the foreground" step: the tag counts the seconds the game had the foreground.
     if game_mode == Some("off") {
         item.actions
             .push("Turn Game Mode on in Settings, Gaming, Game Mode.".to_owned());
