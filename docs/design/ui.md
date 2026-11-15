@@ -514,8 +514,21 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   nodes "Measurements <title> core <n> chart"); the legend table stays.
 - Two units (UIR-30, UIR-D14): a chart takes at most two units; the second unit's series are dashed and mapped onto
   the left axis, both axes take 4 intervals of a 1-2-2.5-5 step (temperatures on multiples of 5 °C, ratios 0-100 %)
-  so they share their grid lines, and the right axis reads the marks in the second unit ("Measurements <title>: right
-  axis"). A third unit is refused with a message naming the chart's units.
+  so they share their grid lines, and the right axis reads the marks in the second unit. A third unit is refused with
+  a message naming the chart's units.
+- Axis keys (UIR-30, item 275): a chart with two units has a strip one and a half text lines high above its plot,
+  with a key over each value axis on its first line (the half line under it keeps the keys apart from the top mark's
+  label, centred on the plot's top edge): the unit as its marks write it (the display unit of the format profile:
+  "%", "°C", "MB/s") and a
+  line sample as long and thick as a legend swatch, solid on the left, dashed on the right, both in the axis marks'
+  neutral text colour, not a series colour, so the key holds for any number of series. The left key ends where the
+  left marks end and the right key starts where the right marks start; a key wider than its axis reaches over the
+  plot's top edge inside the strip, never over the plot or the header's controls. Nodes "Measurements <title>: left
+  axis" and "...: right axis", valued "W (solid lines)" and "°C (dashed lines)" ("no unit" for a plain count); the
+  tooltip says the same. A chart with one unit has no key: its marks already carry the unit (UIR-D13) and its lines
+  have no axis to tell apart, so a key would only repeat the marks and take a line of height. Tests: `chart`
+  `the_axis_keys_stand_over_their_axes`, `a_two_unit_chart_keys_its_axes_with_no_data_and_absurd_values`,
+  `ui_history` `a_two_unit_chart_keys_its_axes_in_both_themes_and_the_narrowest_window`.
 - Series picker (UIR-31, `pages/history/picker.rs`): "Add series" (new chart) or a chart's "+ Series" opens a
   window (LAP-06: the `power.*` and `battery.*` series in a "Power and battery" section after Network, with the
   battery energies and capacities in Wh and the states in words: "Plugged in" or "On battery", Energy saver "On" or

@@ -10,7 +10,7 @@ use super::axis::{
     time_spacer, value_spacer, x_formatter, x_of, y_formatter,
 };
 use super::defaults;
-use super::legend::{LegendRow, in_sentence};
+use super::legend::{self, LegendRow, in_sentence};
 use super::{HistoryData, ViewChange};
 use crate::ui::format::{DisplayScale, FormatProfile, display_scale};
 use crate::ui::model::{Live, SeriesInfo};
@@ -691,17 +691,178 @@ pub(super) fn draw_chart(ui: &mut egui::Ui, view: &ChartView<'_>) -> ChartOutput
         .filter(|i| !view.hidden.contains(&i.id) && drawable.contains(&unit_key(i)))
         .collect();
     let map_of = |id: SeriesId| maps.get(&id).copied().unwrap_or(Map::factor(scale.factor));
-    let out = plot(ui, view, series, &scale, &lines, dual.as_ref(), &map_of).0;
-    if let Some(d) = dual {
-        // UIR-30: AccessKit does not expose the plot's axes; the right axis is named here.
-        widgets::named_value(
-            ui,
-            &format!("Measurements {}: right axis", view.title),
-            &format!("{} (dashed lines)", d.right_scale.symbol),
-            false,
-        );
+    // UIR-30: a chart with two units keys its axes in a strip above the plot, placed once the plot's frame is known.
+    // The keys take the strip's first line; the half line under them keeps them apart from the top mark's label,
+    // which egui_plot centres on the plot's top edge.
+    let strip = dual.map(|_| {
+        let line = key_line_height(ui);
+        ui.allocate_space(egui::vec2(ui.available_width(), line * 1.5))
+            .1
+    });
+    let (out, transform) = plot(ui, view, series, &scale, &lines, dual.as_ref(), &map_of);
+    if let (Some(d), Some(strip)) = (dual, strip) {
+        draw_axis_keys(ui, view, strip, *transform.frame(), axis_keys(&scale, &d));
     }
     out
+}
+
+/// The key of one value axis of a chart with two units (UIR-30): the unit its marks are written in and how the
+/// series it reads are drawn, the first unit's solid on the left, the second unit's dashed on the right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AxisKey {
+    /// "left" or "right".
+    pub side: &'static str,
+    /// The unit symbol of the axis's marks, as the value formatter writes it ("" for a plain count).
+    pub symbol: &'static str,
+    pub dash: Dash,
+}
+
+impl AxisKey {
+    /// The accessible value of the key: its unit and line style, "W (solid lines)".
+    pub fn value(&self) -> String {
+        let unit = if self.symbol.is_empty() {
+            "no unit"
+        } else {
+            self.symbol
+        };
+        let lines = match self.dash {
+            Dash::Solid => "solid lines",
+            Dash::Dashed => "dashed lines",
+            Dash::Dotted => "dotted lines",
+        };
+        format!("{unit} ({lines})")
+    }
+}
+
+/// The keys of the left and right axes of a chart whose first unit is shown at `scale` and whose axes are `dual`:
+/// the units the marks use ([`y_formatter`], [`right_formatter`]) and the dashes [`styles`] gives their series.
+pub(super) fn axis_keys(scale: &DisplayScale, dual: &DualAxis) -> [AxisKey; 2] {
+    [
+        AxisKey {
+            side: "left",
+            symbol: scale.symbol,
+            dash: Dash::Solid,
+        },
+        AxisKey {
+            side: "right",
+            symbol: dual.right_scale.symbol,
+            dash: Dash::Dashed,
+        },
+    ]
+}
+
+/// Points between an axis's marks and the plot's frame (egui_plot's side margin of a value mark).
+const MARK_MARGIN: f32 = 4.0;
+
+/// Points between a key's unit and its line sample, and the least between the two keys.
+const KEY_GAP: f32 = 4.0;
+
+/// Where the axis keys of `widths` go in `strip`, above a plot whose frame is `frame`: the left key ends where the
+/// left axis's marks end and the right key starts where the right axis's marks start, so that each stands over its
+/// axis. A key wider than its axis reaches over the plot's top edge, never past the strip; the right key always
+/// starts after the left one (on a strip too narrow for both, it is cut at the strip's end). A frame that is not
+/// finite puts the keys at the strip's ends.
+pub(super) fn key_rects(
+    strip: egui::Rect,
+    frame: egui::Rect,
+    widths: (f32, f32),
+) -> (egui::Rect, egui::Rect) {
+    let finite = |w: f32| if w.is_finite() { w.max(0.0) } else { 0.0 };
+    let (w0, w1) = (finite(widths.0), finite(widths.1));
+    let known = frame.is_finite();
+    let left = if known {
+        frame.left() - MARK_MARGIN - w0
+    } else {
+        strip.left()
+    };
+    let left = left.min(strip.right() - w0).max(strip.left());
+    let right = if known {
+        frame.right() + MARK_MARGIN
+    } else {
+        strip.right() - w1
+    };
+    let right = right.min(strip.right() - w1).max(left + w0 + KEY_GAP);
+    let rect = |x: f32, w: f32| {
+        egui::Rect::from_min_size(egui::pos2(x, strip.top()), egui::vec2(w, strip.height()))
+    };
+    (rect(left, w0), rect(right, w1))
+}
+
+/// Draws the axis keys of chart `view` in `strip` (UIR-30): over each value axis, its unit in the axis's mark colour
+/// followed by a line sample as long and thick as a legend swatch, solid or dashed as the axis's series are drawn;
+/// each key is an accessible node "Measurements <title>: left axis" or "...: right axis" whose value is its unit and
+/// line style, and its tooltip says the same in words.
+fn draw_axis_keys(
+    ui: &mut egui::Ui,
+    view: &ChartView<'_>,
+    strip: egui::Rect,
+    frame: egui::Rect,
+    keys: [AxisKey; 2],
+) {
+    let colour = ui.visuals().text_color();
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galleys = keys.map(|k| {
+        ui.painter()
+            .layout_no_wrap(k.symbol.to_owned(), font.clone(), colour)
+    });
+    let width = |g: &egui::Galley| {
+        let text = g.size().x;
+        if text > 0.0 {
+            text + KEY_GAP + legend::SWATCH.x
+        } else {
+            legend::SWATCH.x
+        }
+    };
+    let [g0, g1] = &galleys;
+    let line = egui::Rect::from_min_size(
+        strip.min,
+        egui::vec2(strip.width(), key_line_height(ui).min(strip.height())),
+    );
+    let (l, r) = key_rects(line, frame, (width(g0), width(g1)));
+    let painter = ui.painter_at(strip);
+    for ((key, galley), rect) in keys.iter().zip(galleys).zip([l, r]) {
+        let y = line.center().y;
+        let text = galley.size();
+        let sample_x = if text.x > 0.0 {
+            rect.left() + text.x + KEY_GAP
+        } else {
+            rect.left()
+        };
+        painter.galley(egui::pos2(rect.left(), y - text.y / 2.0), galley, colour);
+        let sample = egui::Rect::from_min_size(
+            egui::pos2(sample_x, y - legend::SWATCH.y / 2.0),
+            legend::SWATCH,
+        );
+        legend::paint_swatch(&painter, sample, colour, key.dash);
+        let name = format!("Measurements {}: {} axis", view.title, key.side);
+        let value = key.value();
+        let response = ui
+            .interact(
+                rect.intersect(strip),
+                plot_id(view.index).with(("axis key", key.side)),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(format!("{} axis: {value}", capitalised(key.side)));
+        response.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name);
+            info.current_text_value = Some(value.clone());
+            info
+        });
+    }
+}
+
+/// The height of the line of the axis keys: a line of body text, or a swatch if taller.
+fn key_line_height(ui: &egui::Ui) -> f32 {
+    ui.text_style_height(&egui::TextStyle::Body)
+        .max(legend::SWATCH.y)
+}
+
+/// `word` with its first letter in capitals.
+fn capitalised(word: &str) -> String {
+    let mut chars = word.chars();
+    chars
+        .next()
+        .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
 }
 
 /// Draws `series` in chart `view.index` over the page range, with the time axis the only axis that zooms or pans
@@ -1262,6 +1423,140 @@ mod tests {
             (f32::NEG_INFINITY, 1.0),
         ] {
             assert_eq!(label_left(x, w, (400.0, 900.0)), 400.0);
+        }
+    }
+
+    fn rect(left: f32, top: f32, right: f32, bottom: f32) -> egui::Rect {
+        egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
+    }
+
+    /// UIR-30: the axis keys name the units the marks are written in, the first unit's lines solid and the second's
+    /// dashed; a plain count, whose marks have no unit, says so.
+    #[test]
+    fn the_axis_keys_name_the_units_of_the_marks_and_the_line_styles() {
+        let scale = |symbol: &'static str| DisplayScale {
+            factor: 1.0,
+            decimals: 0,
+            symbol,
+        };
+        let shared = SharedAxis {
+            start: 0.0,
+            step: 25.0,
+        };
+        let dual = DualAxis {
+            left: shared,
+            right: shared,
+            right_scale: scale("°C"),
+        };
+        let [left, right] = axis_keys(&scale("W"), &dual);
+        assert_eq!(
+            (left.side, left.value()),
+            ("left", "W (solid lines)".to_owned())
+        );
+        assert_eq!(
+            (right.side, right.value()),
+            ("right", "°C (dashed lines)".to_owned())
+        );
+        let [count, _] = axis_keys(&scale(""), &dual);
+        assert_eq!(count.value(), "no unit (solid lines)");
+    }
+
+    /// UIR-30: each key stands over its axis, the left one ending where the left marks end (4 points left of the
+    /// frame) and the right one starting where the right marks start.
+    #[test]
+    fn the_axis_keys_stand_over_their_axes() {
+        let strip = rect(10.0, 0.0, 610.0, 16.0);
+        let frame = rect(84.0, 20.0, 536.0, 200.0);
+        let (l, r) = key_rects(strip, frame, (40.0, 50.0));
+        assert_eq!(l, rect(40.0, 0.0, 80.0, 16.0));
+        assert_eq!(r, rect(540.0, 0.0, 590.0, 16.0));
+    }
+
+    /// A key wider than its axis reaches over the plot's top edge instead of past the strip, and the keys never
+    /// overlap; a frame that is not finite (a plot not laid out) puts them at the strip's ends.
+    #[test]
+    fn the_axis_keys_stay_in_their_strip_without_overlapping() {
+        let strip = rect(0.0, 0.0, 300.0, 16.0);
+        let (l, r) = key_rects(strip, rect(30.0, 20.0, 270.0, 100.0), (60.0, 80.0));
+        assert_eq!((l.left(), l.right()), (0.0, 60.0));
+        assert_eq!((r.left(), r.right()), (220.0, 300.0));
+        // A strip narrower than both keys: the right key starts after the left one and is cut at the strip's end.
+        let narrow = rect(0.0, 0.0, 100.0, 16.0);
+        let (l, r) = key_rects(narrow, rect(30.0, 20.0, 70.0, 100.0), (60.0, 80.0));
+        assert!(r.left() >= l.right(), "{l:?} {r:?}");
+        for frame in [
+            rect(f32::NAN, 0.0, 10.0, 10.0),
+            egui::Rect::EVERYTHING,
+            egui::Rect::NOTHING,
+        ] {
+            let (l, r) = key_rects(strip, frame, (60.0, 80.0));
+            assert_eq!((l.left(), r.right()), (0.0, 300.0), "{frame:?}");
+        }
+        for widths in [(f32::NAN, 1.0), (f32::INFINITY, -5.0)] {
+            let (l, r) = key_rects(strip, rect(30.0, 20.0, 270.0, 100.0), widths);
+            assert!(l.is_finite() && r.is_finite(), "{widths:?}: {l:?} {r:?}");
+        }
+    }
+
+    /// UIR-30, AGENTS.md section 15: a chart of load (%) and power (W) keys both axes, with no data in the range and
+    /// with absurd values (NaN, infinities, `f32::MAX`, negatives), without a panic.
+    #[test]
+    fn a_two_unit_chart_keys_its_axes_with_no_data_and_absurd_values() {
+        let ppt = SeriesInfo {
+            id: SeriesId(2),
+            desc: perfy_model::metrics::desc("cpu.ppt", EntityKey::cpu_package(0), "rmsdk")
+                .expect("catalogued"),
+            domain: crate::ui::model::Domain::Cpu,
+            metric_label: "PPT".to_owned(),
+            entity_label: "CPU package 0".to_owned(),
+        };
+        let infos = vec![info(1), ppt];
+        let absurd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, -1e30];
+        let mut wild = answer(&[1, 2]);
+        for env in wild.envelopes.values_mut() {
+            for (c, v) in env.columns.iter_mut().zip(absurd.iter().cycle()) {
+                (c.first, c.min, c.max, c.last) = (*v, -v.abs(), *v, *v);
+            }
+        }
+        for data in [answer(&[]), wild] {
+            let infos = infos.clone();
+            let profile = FormatProfile::day_first();
+            let hidden = BTreeSet::new();
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(800.0, 400.0))
+                .with_pixels_per_point(1.0)
+                .build_ui(move |ui| {
+                    let refs: Vec<&SeriesInfo> = infos.iter().collect();
+                    let view = ChartView {
+                        index: 0,
+                        title: "Power",
+                        height: 170.0,
+                        infos: &refs,
+                        data: &data,
+                        hidden: &hidden,
+                        range: (data.from, data.to),
+                        profile: &profile,
+                        cursor: None,
+                        pinned: false,
+                        live: None,
+                    };
+                    draw_chart(ui, &view);
+                });
+            h.step();
+            h.step();
+            use egui_kittest::kittest::Queryable;
+            assert_eq!(
+                h.get_by_label("Measurements Power: left axis")
+                    .value()
+                    .as_deref(),
+                Some("% (solid lines)")
+            );
+            assert_eq!(
+                h.get_by_label("Measurements Power: right axis")
+                    .value()
+                    .as_deref(),
+                Some("W (dashed lines)")
+            );
         }
     }
 

@@ -1307,6 +1307,12 @@ mod tests {
                     .as_deref(),
                 Some("°C (dashed lines)")
             );
+            assert_eq!(
+                h.get_by_label("Measurements Power: left axis")
+                    .value()
+                    .as_deref(),
+                Some("W (solid lines)")
+            );
             // The left axis is W from zero; the right axis's °C marks sit on the same grid lines.
             let t = egui_plot::PlotMemory::load(&h.ctx, plot_id(0))
                 .expect("plot memory")

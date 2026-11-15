@@ -265,25 +265,41 @@ pub fn row_values(
     }
 }
 
+/// The room a swatch takes, in points: 16 wide, 10 high (the line is 3 points thick).
+pub(super) const SWATCH: egui::Vec2 = egui::vec2(16.0, 10.0);
+
 /// A 16 x 3-point swatch of a line's colour, dashed or dotted as the line is.
 fn swatch(ui: &mut egui::Ui, colour: egui::Color32, dash: Dash) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 10.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(SWATCH, egui::Sense::hover());
+    paint_swatch(ui.painter(), rect, colour, dash);
+}
+
+/// Paints a swatch ([`SWATCH`]) from the left of `rect`, across its middle: the legend rows and the axis keys of a
+/// chart with two units (UIR-30) draw their line samples alike.
+pub(super) fn paint_swatch(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    colour: egui::Color32,
+    dash: Dash,
+) {
     let y = rect.center().y;
     let stroke = egui::Stroke::new(3.0, colour);
     if dash == Dash::Dashed {
         for k in 0..3 {
             let x = rect.left() + 6.0 * k as f32;
-            ui.painter()
-                .line_segment([egui::pos2(x, y), egui::pos2(x + 4.0, y)], stroke);
+            painter.line_segment([egui::pos2(x, y), egui::pos2(x + 4.0, y)], stroke);
         }
     } else if dash == Dash::Dotted {
         for k in 0..4 {
             let x = rect.left() + 1.5 + 4.5 * k as f32;
-            ui.painter().circle_filled(egui::pos2(x, y), 1.5, colour);
+            painter.circle_filled(egui::pos2(x, y), 1.5, colour);
         }
     } else {
-        ui.painter().line_segment(
-            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+        painter.line_segment(
+            [
+                egui::pos2(rect.left(), y),
+                egui::pos2(rect.left() + SWATCH.x, y),
+            ],
             stroke,
         );
     }

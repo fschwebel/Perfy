@@ -318,6 +318,98 @@ fn a_third_unit_is_refused_and_plus_series_targets_its_chart_in_both_themes() {
     }
 }
 
+/// Checks the axis keys of the two-unit "CPU temperatures" chart (chart 2, °C and W): each names its unit and line
+/// style and stands over its axis, above the plot; the one-unit "CPU load" chart has none; nothing on the page
+/// overlaps or reaches past the window. `when` names the state checked.
+fn check_axis_keys(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>, when: &str) {
+    h.get_by_label("Measurements CPU temperatures: right axis")
+        .scroll_to_me();
+    h.run();
+    h.run();
+    assert_eq!(
+        value_of(h, "Measurements CPU temperatures: left axis"),
+        "°C (solid lines)",
+        "{when}"
+    );
+    assert_eq!(
+        value_of(h, "Measurements CPU temperatures: right axis"),
+        "W (dashed lines)",
+        "{when}"
+    );
+    let keyed: Vec<String> = h
+        .query_all_by_label_contains(" axis")
+        .filter_map(|n| n.accesskit_node().label())
+        .filter(|l| l.starts_with("Measurements "))
+        .collect();
+    assert_eq!(
+        keyed,
+        [
+            "Measurements CPU temperatures: left axis",
+            "Measurements CPU temperatures: right axis"
+        ],
+        "{when}: the one-unit charts have no axis keys"
+    );
+    let frame = *egui_plot::PlotMemory::load(&h.ctx, perfy::ui::pages::history::plot_id(1))
+        .expect("plot memory")
+        .transform()
+        .frame();
+    let left = h
+        .get_by_label("Measurements CPU temperatures: left axis")
+        .rect();
+    let right = h
+        .get_by_label("Measurements CPU temperatures: right axis")
+        .rect();
+    assert!(
+        left.bottom() <= frame.top() && right.bottom() <= frame.top(),
+        "{when}: keys {left:?} {right:?} above the plot {frame:?}"
+    );
+    assert!(
+        left.right() <= frame.left() && right.left() >= frame.right(),
+        "{when}: keys {left:?} {right:?} over the axes of {frame:?}"
+    );
+    let window = h.ctx.viewport_rect();
+    assert!(
+        left.left() >= window.left() && right.right() <= window.right(),
+        "{when}: keys {left:?} {right:?} in {window:?}"
+    );
+    let faults = common::layout::faults(h);
+    assert!(faults.is_empty(), "{when}: {faults:#?}");
+}
+
+/// UIR-30: a chart with two units keys its axes, over the left one its unit with a solid line sample and over the
+/// right one its unit with a dashed sample; the keys stay after a switch to the light theme and fit the narrowest
+/// window (640 and 680 points) in both themes.
+#[test]
+fn a_two_unit_chart_keys_its_axes_in_both_themes_and_the_narrowest_window() {
+    let mut h = source_harness(fixture_source(), DARK);
+    open(&mut h, "Measurements");
+    h.run();
+    h.get_by_label("Add series to chart 2").click();
+    h.run();
+    h.run();
+    retype(&mut h, "Search:", "cpu package");
+    tick(&mut h, "CPU package 0: PPT (W)");
+    add(&mut h, 1);
+    for theme in ["Dark", "Light"] {
+        if theme == "Light" {
+            open(&mut h, "Settings");
+            h.get_by_label("Light").click();
+            h.run();
+            open(&mut h, "Measurements");
+            h.run();
+            assert_eq!(h.ctx.theme(), egui::Theme::Light);
+        }
+        h.set_size(egui::Vec2::from(SIZE));
+        h.run_steps(3);
+        check_axis_keys(&mut h, theme);
+        for width in [640.0, 680.0] {
+            h.set_size(egui::vec2(width, SIZE[1]));
+            h.run_steps(3);
+            check_axis_keys(&mut h, &format!("{theme}, {width} points"));
+        }
+    }
+}
+
 /// UIR-31: a series without data in the page range is greyed and named so, in both themes.
 #[test]
 fn a_series_without_data_in_the_range_says_so_in_both_themes() {
