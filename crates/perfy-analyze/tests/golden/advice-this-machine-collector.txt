@@ -2,7 +2,7 @@ Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 14 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
 
 D1 BIOS update: advised (Warning, cost free, confidence Medium)
-  Update the BIOS: the BIOS is older than a release known in the facts file, and the running microcode is below the first fixed revision. Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
+  Update the BIOS: the BIOS is older than a release known in the facts file, and the running microcode is below the first fixed revision (the facts file's newest release for this board is 1.A80 dated 2026-01-08, a fact of 2026-10-06 (-2 days old)). Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
   Evidence:
     - inventory bios.version: 1.A50
     - inventory bios.date: 2025-02-14
@@ -14,12 +14,12 @@ D1 BIOS update: advised (Warning, cost free, confidence Medium)
     - fact first fixed microcode for this CPU: 0x0B404032, AMD-SB-7033 (EntrySign) (ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; revision number from secondary sources)
   Actions:
     1. Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network access; the facts file can be outdated).
-    2. Before flashing, keep the BitLocker recovery key at hand and suspend BitLocker for one reboot (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell).
-    3. Flash the BIOS. The flash may reset the AMD fTPM: the Windows Hello PIN may need to be set up again.
-    4. The flash loads BIOS defaults: re-enable EXPO (see Memory profile), Re-Size BAR (see Smart Access Memory) and SVM Mode (needed by WSL2 and VBS/HVCI), and restore the fan curves.
+    2. Read the release notes before flashing: BIOS updates are often one-way (many boards refuse to go back to an older version), and a release can reset or remove settings.
+    3. If BitLocker protects a drive, before flashing keep the BitLocker recovery key at hand and suspend BitLocker for one reboot (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell).
+    4. Flash the BIOS. The flash may reset the AMD fTPM: the Windows Hello PIN may need to be set up again.
+    5. The flash loads BIOS defaults: re-enable EXPO (see Memory profile), Re-Size BAR (see Smart Access Memory) and SVM Mode (needed by WSL2 and VBS/HVCI), and restore the fan curves.
   Notes:
     - After the reboot Perfy compares the BIOS and microcode, VBS and HVCI, the GPU BAR size and the configured memory speed with their values before the flash, and says what the flash reset.
-    - The BitLocker state is not in the inventory: follow the BitLocker step if a volume is protected.
 
 D2 Memory profile (EXPO): advised (Info, cost free, confidence High)
   Memory runs at 4800 MT/s; the modules are rated 6000 MT/s (EXPO). Confidence high: the speed the memory runs at is read from the firmware, and its rating from the modules' part numbers.
@@ -36,7 +36,7 @@ D2 Memory profile (EXPO): advised (Info, cost free, confidence High)
     - inventory memory.1.speed: 4800 MT/s
     - inventory memory.1.configured_voltage: 1100 mV
     - derived decoded memory.1.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
-    - fact official memory speed of this CPU: 5600 MT/s with 2 DIMMs (AMD product page, as of 2026-10-03, valid until 2027-01-01)
+    - fact official memory speed of this CPU: 5600 MT/s with 2 DIMMs (AMD product page, as of 2026-10-03, a fixed specification)
   After: D1
   Actions:
     1. Enable the EXPO profile in the BIOS. The first boot may train memory for several minutes: do not power off.
@@ -88,7 +88,7 @@ D9 Memory slot population: ok (Info, cost free, confidence Medium)
     - inventory memory.slots: 4
     - derived board slots from memory.slot.<j>.{locator,bank,populated}: DIMMA1 (channel A, empty); DIMMA2 (channel A, populated); DIMMB1 (channel B, empty); DIMMB2 (channel B, populated)
     - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
-    - fact slots the board prefers for two modules: DIMMA2 and DIMMB2 (MSI AM5 user guide, DDR5 DIMM slots: "Always insert memory modules in the DIMMA2 slot first", as of 2026-10-04, valid until 2027-01-02; partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read)
+    - fact slots the board prefers for two modules: DIMMA2 and DIMMB2 (MSI AM5 user guide, DDR5 DIMM slots: "Always insert memory modules in the DIMMA2 slot first", as of 2026-10-04, a fixed specification; partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read)
   Notes:
     - The slot preference comes from a fact marked "partially verified: DIMMA2 first is the text of an MSI AM5 user guide (read 2026-10-04), not checked in every listed board's guide; the DIMMB2 pairing for two modules is in the guide's slot table image, not machine-read": confirm it in the memory installation section of the board manual.
 

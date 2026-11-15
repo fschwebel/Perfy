@@ -1,5 +1,5 @@
 // Fixture times are small constants, far from overflow.
-#![allow(clippy::arithmetic_side_effects)]
+#![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 use super::*;
 use crate::advice::inputs::LogProvider;
@@ -8,6 +8,11 @@ use perfy_model::inventory::{Item as InvItem, Snapshot};
 /// 2026-10-04T12:00:00Z.
 const NOW: i64 = 1_791_115_200;
 const DAY: i64 = 86_400;
+
+/// [`post_bios`] evaluated at [`NOW`].
+fn post_bios_at(current: Option<&Snapshot>, changes: &[ChangeEvent]) -> Option<Item> {
+    post_bios(current, changes, Timestamp::from_secs(NOW))
+}
 
 fn snap(pairs: &[(&str, &str)]) -> Snapshot {
     let items = pairs
@@ -69,7 +74,7 @@ fn post_bios_alerts_on_a_bar_and_memory_profile_reset() {
             Some("4800 MT/s"),
         ),
     ];
-    let item = post_bios(Some(&s), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&s), &changes).expect("a BIOS change");
     assert_eq!(item.state, State::Alert);
     assert_eq!(item.actions.len(), 2, "{:?}", item.actions);
     assert!(item.notes.iter().any(|n| n.contains("HVCI")));
@@ -87,7 +92,7 @@ fn post_bios_is_ok_when_settings_survive() {
         change(1, "bios.version", Some("1.A50"), Some("1.A93")),
         change(1, "cpu.microcode", Some("0x0B404027"), Some("0x0B404032")),
     ];
-    let item = post_bios(Some(&s), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&s), &changes).expect("a BIOS change");
     assert_eq!(item.state, State::Ok);
 }
 
@@ -98,14 +103,14 @@ fn post_bios_alerts_when_vbs_stops() {
         change(1, "bios.version", Some("1.A50"), Some("1.A93")),
         change(1, "vbs.state", Some("running"), Some("off")),
     ];
-    let item = post_bios(Some(&s), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&s), &changes).expect("a BIOS change");
     assert_eq!(item.state, State::Alert);
     assert!(item.actions.iter().any(|a| a.contains("SVM Mode")));
 }
 
 #[test]
 fn no_bios_change_gives_no_post_bios_item() {
-    assert!(post_bios(Some(&after_flash()), &[]).is_none());
+    assert!(post_bios_at(Some(&after_flash()), &[]).is_none());
 }
 
 fn expo_on(days_ago: i64) -> Vec<ChangeEvent> {
@@ -152,9 +157,23 @@ fn stability_watch_alerts_on_whea_errors_in_the_window_only() {
 
 #[test]
 fn stability_watch_completes_without_events() {
-    let item =
-        stability_watch(None, &expo_on(20), Some(&[]), Timestamp::from_secs(NOW)).expect("watch");
-    assert_eq!(item.state, State::Ok);
+    // 250 (DEC-207): a time-bound check that found nothing expires after its window.
+    assert!(stability_watch(None, &expo_on(20), Some(&[]), Timestamp::from_secs(NOW)).is_none());
+}
+
+/// 250 (DEC-207): the post-BIOS check is shown for 14 days after the BIOS change, then expires.
+#[test]
+fn post_bios_expires_after_its_window() {
+    let (now, changes) = igpu_turned_off("on");
+    let at = changes
+        .iter()
+        .filter(|c| c.key.starts_with("bios."))
+        .map(|c| c.at)
+        .max()
+        .expect("a BIOS change");
+    let day = |n: i64| Timestamp::from_micros(at.micros() + n * DAY * 1_000_000);
+    assert!(post_bios(Some(&now), &changes, day(13)).is_some());
+    assert!(post_bios(Some(&now), &changes, day(15)).is_none());
 }
 
 #[test]
@@ -220,8 +239,8 @@ fn a_part_number_that_reads_a_placeholder_on_one_side_starts_no_watch() {
 
 #[test]
 fn stability_watch_needs_the_system_log() {
-    let item = stability_watch(None, &expo_on(3), None, Timestamp::from_secs(NOW)).expect("watch");
-    assert_eq!(item.state, State::InsufficientEvidence);
+    // 250 (DEC-207): a watch without its data source is not shown.
+    assert!(stability_watch(None, &expo_on(3), None, Timestamp::from_secs(NOW)).is_none());
 }
 
 #[test]
@@ -347,18 +366,20 @@ fn igpu_turned_off(bar: &str) -> (Snapshot, Vec<ChangeEvent>) {
 #[test]
 fn post_bios_pairs_gpus_by_identity_after_the_integrated_gpu_is_turned_off() {
     let (now, changes) = igpu_turned_off("on");
-    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
-    assert_eq!(item.state, State::Ok, "{:?}", item.actions);
-    assert!(item.actions.is_empty());
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
+    // 250: the integrated GPU that is gone is a candidate regression at medium confidence (the BIOS defaults can turn
+    // it off), never "Resizable BAR is off again".
+    assert_eq!(item.state, State::Alert, "{:?}", item.actions);
+    assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
+    assert_eq!(item.actions.len(), 1, "{:?}", item.actions);
     assert!(
-        item.notes.contains(
-            &"The graphics adapter AMD Radeon(TM) Graphics was listed before the BIOS change and is not listed \
-              now; it was not compared."
-                .to_owned()
+        item.actions[0].starts_with(
+            "The integrated graphics (AMD Radeon(TM) Graphics) are no longer listed: if you did not turn them off"
         ),
         "{:?}",
-        item.notes
+        item.actions
     );
+    assert!(!item.actions[0].contains("Resizable BAR"));
     assert!(!item.inventory_keys().any(|k| k.starts_with("gpu.")));
     assert_plain(&item);
 }
@@ -367,7 +388,7 @@ fn post_bios_pairs_gpus_by_identity_after_the_integrated_gpu_is_turned_off() {
 #[test]
 fn post_bios_alerts_on_a_moved_gpu_whose_bar_is_off_now() {
     let (now, changes) = igpu_turned_off("off");
-    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
     assert_eq!(item.state, State::Alert);
     let bar: Vec<(&str, &str)> = item
         .evidence
@@ -398,7 +419,7 @@ fn post_bios_names_the_right_card_of_two_of_one_model() {
         change(3, "bios.version", Some("1.A50"), Some("1.A93")),
         change(3, "gpu.1.resizable_bar", Some("on"), Some("off")),
     ];
-    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
     assert_eq!(item.state, State::Alert);
     let keys: Vec<&str> = item
         .inventory_keys()
@@ -426,7 +447,7 @@ fn post_bios_does_not_read_an_unknown_bar_state_as_off() {
                 (value != "absent").then_some(value),
             ),
         ];
-        let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+        let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
         assert_eq!(item.state, State::Ok, "{value}");
         assert!(
             item.notes.iter().any(|n| n.contains(
@@ -549,7 +570,7 @@ fn four_modules(removed_a1: bool, speed_now: &str) -> (Snapshot, Vec<ChangeEvent
 #[test]
 fn post_bios_pairs_memory_modules_by_slot() {
     let (now, changes) = four_modules(true, "6000 MT/s");
-    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
     assert_eq!(item.state, State::Ok, "{:?}", item.actions);
     assert!(
         item.notes.iter().any(|n| n
@@ -560,7 +581,7 @@ fn post_bios_pairs_memory_modules_by_slot() {
     );
     assert_plain(&item);
     let (now, changes) = four_modules(true, "4800 MT/s");
-    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
     assert_eq!(item.state, State::Alert);
     assert!(
         item.evidence
@@ -699,11 +720,11 @@ fn assert_profile_reset_found(item: &Item) {
 #[test]
 fn post_bios_pairs_modules_by_locator_when_the_bank_key_appeared_later() {
     let mut changes = flash_reset_the_profile();
-    let control = post_bios(Some(&kit_now("4800 MT/s")), &changes).expect("a BIOS change");
+    let control = post_bios_at(Some(&kit_now("4800 MT/s")), &changes).expect("a BIOS change");
     assert_profile_reset_found(&control);
     changes.push(change(3, "memory.0.bank", None, Some("P0 CHANNEL A")));
     changes.push(change(3, "memory.1.bank", None, Some("P0 CHANNEL B")));
-    let item = post_bios(Some(&kit_now("4800 MT/s")), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&kit_now("4800 MT/s")), &changes).expect("a BIOS change");
     assert_profile_reset_found(&item);
 }
 
@@ -736,7 +757,7 @@ fn flash_reset_the_profile_and_rewrote_the_labels() -> Vec<ChangeEvent> {
 #[test]
 fn post_bios_pairs_modules_whose_slot_labels_the_flash_rewrote() {
     let changes = flash_reset_the_profile_and_rewrote_the_labels();
-    let item = post_bios(Some(&kit_now("4800 MT/s")), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&kit_now("4800 MT/s")), &changes).expect("a BIOS change");
     assert_profile_reset_found(&item);
 }
 
@@ -757,7 +778,7 @@ fn post_bios_pairs_relabelled_modules_whose_manufacturer_string_the_flash_change
         ));
     }
     let now = kit_made_by("4800 MT/s", "G.Skill");
-    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
     assert_profile_reset_found(&item);
 }
 
@@ -776,7 +797,7 @@ fn post_bios_pairs_a_gpu_by_name_when_its_device_id_is_not_read_now() {
         change(1, "gpu.0.device", Some("1002:7550"), None),
         change(1, "gpu.0.resizable_bar", Some("on"), Some("unknown")),
     ];
-    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
     assert_eq!(item.state, State::Ok);
     assert_eq!(
         item.notes
@@ -810,7 +831,7 @@ fn post_bios_does_not_pair_a_gpu_read_by_its_device_id_then_and_by_its_name_now(
         change(1, "gpu.0.device", Some("1002:7550"), None),
         change(1, "gpu.0.resizable_bar", Some("on"), Some("unknown")),
     ];
-    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
     assert_eq!(
         (item.state, item.actions.as_slice()),
         (State::Ok, [].as_slice())
@@ -852,7 +873,7 @@ fn post_bios_never_pairs_another_part_number_or_device_id_at_one_index() {
             Some("F5-6000J3040G32GX2-FX5"),
         ));
     }
-    let item = post_bios(Some(&kit_now("4800 MT/s")), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&kit_now("4800 MT/s")), &changes).expect("a BIOS change");
     assert_eq!(item.state, State::Ok, "{:?}", item.actions);
     assert!(
         item.notes.iter().any(|n| n
@@ -880,7 +901,7 @@ fn post_bios_never_pairs_another_part_number_or_device_id_at_one_index() {
         ),
         change(2, "gpu.0.resizable_bar", Some("on"), Some("off")),
     ];
-    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
     assert_eq!(item.state, State::Ok, "{:?}", item.actions);
     assert!(
         item.notes.iter().any(|n| n
@@ -970,7 +991,7 @@ fn assert_first_kit_not_compared(item: &Item) {
 #[test]
 fn post_bios_does_not_compare_modules_in_other_slots_without_part_numbers() {
     let (now, changes) = another_kit_in_other_slots(&[], &[]);
-    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
     assert_first_kit_not_compared(&item);
 }
 
@@ -984,7 +1005,7 @@ fn post_bios_does_not_compare_kits_of_two_sizes_that_report_one_placeholder_part
         &[("part_number", "PartNum0"), ("size", "32 GiB")],
         &[("part_number", "PartNum0"), ("size", "16 GiB")],
     );
-    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
     assert_first_kit_not_compared(&item);
 }
 
@@ -1002,7 +1023,7 @@ fn post_bios_does_not_compare_kits_that_report_placeholder_part_numbers_and_make
         ("type", "DDR5"),
     ];
     let (now, changes) = another_kit_in_other_slots(&fields, &fields);
-    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
     assert_first_kit_not_compared(&item);
 }
 
@@ -1049,7 +1070,7 @@ fn post_bios_pairs_relabelled_modules_whose_reported_speed_followed_the_profile(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let item = post_bios(Some(&snap(&pairs)), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&snap(&pairs)), &changes).expect("a BIOS change");
     assert_profile_reset_found(&item);
 }
 
@@ -1132,7 +1153,7 @@ fn post_bios_does_not_compare_another_module_at_the_index_of_a_module_without_a_
         ("F5-6000J3040G32GX2-FX5", "32 GiB"),
         ("KF560C36-16", "16 GiB"),
     );
-    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    let item = post_bios_at(Some(&now), &changes).expect("a BIOS change");
     assert_eq!(
         (item.state, item.actions.as_slice()),
         (State::Ok, [].as_slice())
@@ -1149,7 +1170,7 @@ fn post_bios_does_not_compare_another_module_at_the_index_of_a_module_without_a_
         ("F5-6000J3040G32GX2-FX5", "32 GiB"),
         ("F5-6000J3040G32GX2-FX5", "32 GiB"),
     );
-    let control = post_bios(Some(&now), &changes).expect("a BIOS change");
+    let control = post_bios_at(Some(&now), &changes).expect("a BIOS change");
     assert_profile_reset_found(&control);
 }
 

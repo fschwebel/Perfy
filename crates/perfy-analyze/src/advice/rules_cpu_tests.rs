@@ -77,14 +77,14 @@ const RAPTOR: &[(&str, &str)] = &[
 ];
 
 #[test]
-fn d1_advises_the_bios_with_intels_fix_below_it_as_information_until_the_facts_review() {
+fn d1_advises_the_bios_with_intels_fix_below_it_as_a_warning() {
     let s = snap(RAPTOR);
     let item = d1(Inv(Some(&s)), &intel_board(), today());
     assert_eq!(item.state, State::Advised);
     assert_eq!(
         item.severity,
-        Severity::Info,
-        "CS-D6: Warning only once the list is confirmed"
+        Severity::Warning,
+        "250: one severity for both vendors; the caveat lowers the confidence"
     );
     assert_eq!(
         item.confidence,

@@ -2,7 +2,7 @@ Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 16 items, 6 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
 
 D1 BIOS update post-BIOS checks: alert (Warning, cost free, confidence High)
-  2 settings regressed after the BIOS change on 2026-10-03. Confidence high: the values before and after the change come from the inventory Perfy stored at each change.
+  2 settings regressed after the BIOS change on 2026-10-03. Compared: the microcode, VBS, HVCI, the Resizable BAR state, the memory speed. Confidence high: the values before and after the change come from the inventory Perfy stored at each change.
   Evidence:
     - change bios.date at 2026-10-03T12:00:00Z: 2025-02-14 -> 2026-09-03
     - inventory cpu.microcode: 0x0B404027 before, 0x0B404032 now
@@ -14,6 +14,8 @@ D1 BIOS update post-BIOS checks: alert (Warning, cost free, confidence High)
   Actions:
     1. Resizable BAR is off again: re-enable Re-Size BAR in the BIOS.
     2. Memory runs at 4800 MT/s instead of 6000 MT/s: the flash reset the memory profile; re-enable EXPO.
+  Notes:
+    - This check is shown for 14 days after the BIOS change.
 
 D2 Memory profile (EXPO) stability watch: alert (Warning, cost free, confidence Medium)
   1 System-log error event since the memory change on 2026-09-22. Confidence medium: the System log is read, but non-ECC memory errors are not reported to Windows.
@@ -43,7 +45,7 @@ D2 Memory profile (EXPO): advised (Info, cost free, confidence High)
     - inventory memory.1.speed: 4800 MT/s
     - inventory memory.1.configured_voltage: 1100 mV
     - derived decoded memory.1.part_number: G.Skill DDR5-6000 CL30, kit of 2 x 32 GB (EXPO)
-    - fact official memory speed of this CPU: 5600 MT/s with 2 DIMMs (AMD product page, as of 2026-10-03, valid until 2027-01-01)
+    - fact official memory speed of this CPU: 5600 MT/s with 2 DIMMs (AMD product page, as of 2026-10-03, a fixed specification)
   Actions:
     1. Enable the EXPO profile in the BIOS. The first boot may train memory for several minutes: do not power off.
     2. Confirm in the BIOS that the memory controller runs at the memory clock (UCLK equal to MEMCLK, 1:1).
@@ -93,8 +95,8 @@ D8 PATH folder permissions: advised (Warning, cost free, confidence High)
     - 1 PATH folder is writable by service accounts only (C:\Program Files\ExampleVendor\Agent): only that service's code could plant files there; information, not a security problem.
     - Loaded third-party drivers with a CVE history (for example MSI's NTIOLib, Gigabyte's gdrv, ASUS's AsIO, ASRock's AsrDrv) are not in the inventory yet, and the Windows Installer policies are not checked yet.
 
-D5 X3D configuration: advised (Warning, confidence Medium)
-  The 9950X3D configuration that lets Windows park the second CCD for games is incomplete. Confidence medium: the settings are read from Windows, and the requirements come from community guidance, not from an AMD document.
+D5 X3D configuration: advised (Info, confidence Medium)
+  The 9950X3D configuration that lets Windows park the second CCD for games is incomplete. Confidence medium: the settings are read from Windows, and the requirements come from community guidance; Perfy's facts hold no AMD document for them.
   Evidence:
     - change game_mode at 2026-10-02T12:00:00Z: on -> off
     - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
@@ -107,7 +109,7 @@ D5 X3D configuration: advised (Warning, confidence Medium)
   Actions:
     1. Turn Game Mode on (Settings, Gaming, Game Mode).
   Notes:
-    - These requirements come from community guidance; no AMD document was found (confidence Medium).
+    - These requirements come from community guidance; Perfy's facts hold no AMD document for them (confidence Medium).
     - Game Mode was turned off on 2026-10-02 12:00 UTC and is still not on.
 
 D6 SMR hard disk and SATA link: watching (Info, cost free, confidence High)
@@ -115,18 +117,7 @@ D6 SMR hard disk and SATA link: watching (Info, cost free, confidence High)
   Evidence:
     - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-09-27, 746 on 2026-10-04
     - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
-    - fact SMR drive WDC WD60EZAZ: Western Digital SMR disclosure (2020), as of 2026-10-03, valid until 2027-01-01
-
-D1 BIOS update: ok (Info, cost free, confidence Medium)
-  The BIOS is not older than the newest release in the facts file: current as of 2026-10-06. Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
-  Evidence:
-    - inventory bios.version: 1.A93
-    - inventory bios.date: 2026-09-03
-    - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
-    - inventory cpu.microcode: 0x0B404032
-    - derived BIOS age: 31 days on 2026-10-04
-    - fact newest BIOS for this board: 1.A80 dated 2026-01-08, current as of 2026-10-06 (official MSI BIOS release notes and user guides on download-2.msi.com)
-    - fact first fixed microcode for this CPU: 0x0B404032, AMD-SB-7033 (EntrySign) (ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; revision number from secondary sources)
+    - fact SMR drive WDC WD60EZAZ: Western Digital SMR disclosure (2020), as of 2026-10-03, a fixed specification
 
 D4 Commit pressure: ok (Info, cost free, confidence Medium)
   Windows enlarged the page file 2 times when commit reached the limit (the limit rose to 92.0 GiB); nothing failed as far as Perfy can see. Confidence medium: the commit charge, its limit and the available memory are measured every second, while what they mean for the page file is inferred from them.
@@ -162,6 +153,19 @@ D14 Power limits: not applicable (Info, confidence High)
   The processor is not an Intel processor: this check reads the power limits of Intel processors. Confidence high: the processor's name is read from the firmware.
   Evidence:
     - inventory cpu.name: AMD Ryzen 9 9950X3D 16-Core Processor
+
+D1 BIOS update: insufficient evidence (Info, cost free)
+  The installed BIOS is newer than the newest release in the facts file (1.A80 dated 2026-01-08, a fact of 2026-10-06, -2 days old): the fact is out of date, so Perfy cannot say whether a newer one exists.
+  Evidence:
+    - inventory bios.version: 1.A93
+    - inventory bios.date: 2026-09-03
+    - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
+    - inventory cpu.microcode: 0x0B404032
+    - derived BIOS age: 31 days on 2026-10-04
+    - fact BIOS release known for this board: at least 1.A80 dated 2026-01-08 existed on 2026-10-06; a newer one may exist (official MSI BIOS release notes and user guides on download-2.msi.com)
+    - fact first fixed microcode for this CPU: 0x0B404032, AMD-SB-7033 (EntrySign) (ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; revision number from secondary sources)
+  Actions:
+    1. Check the board vendor's support page for a newer BIOS (Perfy has no network access).
 
 D9 Memory slot population: insufficient evidence (Info, cost free)
   The memory channel of 2 modules is not known, so the slot population is not checked.

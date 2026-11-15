@@ -20,6 +20,9 @@ pub const VALID_DAYS: i64 = 90;
 /// expires as evidence that an older installed version is outdated.
 pub const CURRENT_DAYS: i64 = 120;
 
+/// 250: the validity of a fixed specification ([`Fact::fixed`]): no expiry.
+pub const FIXED_DAYS: i64 = i64::MAX;
+
 /// One fact with its provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fact<T> {
@@ -50,14 +53,31 @@ impl<T> Fact<T> {
         self
     }
 
-    /// The last day the fact may be used.
+    /// 250 (AR-10): a fixed specification (a processor's official memory speed, a disk model's recording technology,
+    /// a board's slot preference) does not change after the product's release, so it does not expire; a release fact
+    /// (a newest BIOS) keeps its age rule.
+    pub fn fixed(mut self) -> Fact<T> {
+        self.valid_days = FIXED_DAYS;
+        self
+    }
+
+    /// Whether the fact is a fixed specification ([`Fact::fixed`]).
+    pub fn is_fixed(&self) -> bool {
+        self.valid_days == FIXED_DAYS
+    }
+
+    /// The last day the fact may be used (the as-of date for a fixed specification, which [`Fact::valid_on`] does not
+    /// read).
     pub fn expires(&self) -> Date {
+        if self.is_fixed() {
+            return self.as_of;
+        }
         self.as_of.add_days(self.valid_days)
     }
 
     /// Whether the fact may be used on `today`.
     pub fn valid_on(&self, today: Date) -> bool {
-        today <= self.expires()
+        self.is_fixed() || today <= self.expires()
     }
 
     /// Whether a lower-bound fact is young enough on `today` to confirm that an installed version at least as
@@ -83,14 +103,21 @@ impl<T> Fact<T> {
         }
     }
 
-    /// "source, as of D, valid until E", then "; caveat".
+    /// "source, as of D, valid until E" ("a fixed specification" in place of the expiry), then "; caveat".
     pub fn provenance(&self) -> String {
-        let mut s = format!(
-            "{}, as of {}, valid until {}",
-            self.source,
-            self.as_of,
-            self.expires()
-        );
+        let mut s = if self.is_fixed() {
+            format!(
+                "{}, as of {}, a fixed specification",
+                self.source, self.as_of
+            )
+        } else {
+            format!(
+                "{}, as of {}, valid until {}",
+                self.source,
+                self.as_of,
+                self.expires()
+            )
+        };
         if let Some(c) = &self.caveat {
             s.push_str(&format!("; {c}"));
         }
@@ -270,7 +297,8 @@ impl PlatformFacts {
                 as_of,
                 "AMD product page",
                 None,
-            )],
+            )
+            .fixed()],
             smr: smr_drives(as_of),
             slots: slot_preferences(slots_as_of),
             gpus: vec![Fact::new(
@@ -317,6 +345,7 @@ fn smr_drives(as_of: Date) -> Vec<Fact<SmrDrive>> {
             source,
             None,
         )
+        .fixed()
     };
     let wd = |model: &str| {
         Fact::new(
@@ -328,6 +357,7 @@ fn smr_drives(as_of: Date) -> Vec<Fact<SmrDrive>> {
             "Western Digital SMR disclosure (2020)",
             None,
         )
+        .fixed()
     };
     vec![
         seagate("ST8000DM004", Some(55), "Seagate manual"),
@@ -366,6 +396,7 @@ fn slot_preferences(as_of: Date) -> Vec<Fact<SlotPreference>> {
                  table image, not machine-read",
             ),
         )
+        .fixed()
     })
     .collect()
 }
@@ -377,17 +408,20 @@ mod tests {
     #[test]
     fn facts_expire_ninety_days_after_their_as_of_date() {
         let facts = PlatformFacts::builtin();
-        let f = facts
+        let f = facts.gpus.first().expect("fact");
+        assert_eq!(f.expires().to_string(), "2027-01-01");
+        assert!(f.valid_on(Date::new(2027, 1, 1).expect("valid")));
+        assert!(!f.valid_on(Date::new(2027, 1, 2).expect("valid")));
+        // 250 (AR-10): a fixed specification (an SMR model) does not expire.
+        let smr = facts
             .smr
             .iter()
             .find(|f| f.value.model == "WDC WD60EZAZ")
             .expect("fact");
-        assert_eq!(f.expires().to_string(), "2027-01-01");
-        assert!(f.valid_on(Date::new(2027, 1, 1).expect("valid")));
-        assert!(!f.valid_on(Date::new(2027, 1, 2).expect("valid")));
+        assert!(smr.valid_on(Date::new(2030, 1, 1).expect("valid")));
         assert_eq!(
-            f.provenance(),
-            "Western Digital SMR disclosure (2020), as of 2026-10-03, valid until 2027-01-01"
+            smr.provenance(),
+            "Western Digital SMR disclosure (2020), as of 2026-10-03, a fixed specification"
         );
     }
 
@@ -466,7 +500,7 @@ mod tests {
                     .as_deref()
                     .is_some_and(|c| c.starts_with("partially verified"))
             );
-            assert_eq!(f.expires().to_string(), "2027-01-02");
+            assert!(f.is_fixed(), "250: a fixed specification");
         }
     }
 

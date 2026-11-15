@@ -119,7 +119,8 @@ fn an_hp_system_is_matched_by_its_platform_id_and_a_current_bios_is_ok() {
         (item.state, item.summary.as_str()),
         (
             State::Ok,
-            "The BIOS is not older than the newest release in the facts file: current as of 2026-10-06."
+            "The BIOS is not older than the newest release in the facts file: current as of 2026-10-06 (the fact is \
+             1 day old)."
         )
     );
 }

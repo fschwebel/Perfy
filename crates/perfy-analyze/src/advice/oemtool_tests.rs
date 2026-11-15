@@ -51,6 +51,8 @@ fn dell(dcu: &str) -> Snapshot {
     snap(&[
         ("system.manufacturer", "Dell Inc."),
         ("system.sku", "0A1F"),
+        // 250: a business model, whose tool is Dell Command | Update.
+        ("system.product", "Latitude 7450"),
         ("bios.version", "1.20.0"),
         ("bios.date", "2026-05-14"),
         ("oemtool.dell.dcu", dcu),
@@ -166,6 +168,7 @@ fn an_outdated_oem_bios_raises_the_confidence_of_the_install_advice() {
     let s = snap(&[
         ("system.manufacturer", "Dell Inc."),
         ("system.sku", "0A1F"),
+        ("system.product", "Latitude 7450"),
         ("bios.version", "1.18.0"),
         ("bios.date", "2026-01-10"),
         ("oemtool.dell.dcu", "absent"),
@@ -304,8 +307,16 @@ fn an_hp_consumer_model_without_hpsa_is_advised_to_install_it() {
 #[test]
 fn an_hp_business_model_is_pointed_to_hp_image_assistant_with_a_note() {
     let i = d10_of(&hp("HP EliteBook 840 G9 Notebook PC", "absent"));
-    assert_eq!(i.state, State::Advised);
-    assert!(i.actions[0].starts_with("Install HP Image Assistant"));
+    // 250 (AR-11): Perfy cannot see HP Image Assistant, so no advice that never clears: information with notes.
+    assert_eq!(i.state, State::Ok);
+    assert!(i.actions.is_empty());
+    assert!(
+        i.notes
+            .iter()
+            .any(|n| n.starts_with("If no update tool is installed: Install HP Image Assistant")),
+        "{:?}",
+        i.notes
+    );
     assert!(
         i.notes
             .iter()

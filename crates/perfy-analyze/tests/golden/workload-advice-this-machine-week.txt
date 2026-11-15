@@ -193,7 +193,7 @@ Cross-workload:
     Free fixes:
       1. Move data that is written often or in long runs to an SSD.
     Sources:
-      - fact SMR drive: Western Digital SMR disclosure (2020), as of 2026-10-03, valid until 2027-01-01
+      - fact SMR drive: Western Digital SMR disclosure (2020), as of 2026-10-03, a fixed specification
     Notes:
       - Purchase advice waits for the evidence minimum.
       - Early signal from 22 h of use on 6 days, 2026-09-29 to 2026-10-04: shown as information until it recurs.

@@ -7,8 +7,8 @@ use super::cpus::{self, CpuMatch, CpuVendor, MicrocodeGroup, VCache};
 use super::date::{Date, utc_text};
 use super::facts::{CURRENT_DAYS, Fact, PlatformFacts};
 use super::inputs::{
-    ChangeEvent, DiskProtocol, FLAT_AT_LIMIT_RATIO, LinkKind, MemorySummary, SocVoltageSummary,
-    Telemetry,
+    ChangeEvent, DiskProtocol, FLAT_AT_LIMIT_RATIO, LinkKind, MemorySummary, SOC_SUSTAINED_MINUTES,
+    SOC_SUSTAINED_SECONDS, SocVoltageSummary, Telemetry,
 };
 use super::lookback::{ALERT_DAYS, STABILITY_DAYS};
 use super::oem::{self, OemMatch, OemSystem, Vendor};
@@ -385,9 +385,21 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
     let subject = fact.as_ref().map_or("board", |f| f.subject);
     let mut bios_unconfirmed = None;
     let mut bios_current_as_of = None;
+    // 250 (AR-10): the installed BIOS is newer than the newest release in the facts: the fact is stale.
+    let mut bios_stale = None;
+    // 250 (AR-10): the fact that decides the verdict, with its age, for the summary.
+    let mut fact_age = String::new();
     let bios_behind = match (date, fact) {
         (Some(d), Some(f)) => {
             caveats |= f.caveat;
+            fact_age = format!(
+                "the facts file's newest release for this {} is {} dated {}, a fact of {} ({} old)",
+                f.subject,
+                f.version,
+                f.date,
+                f.as_of,
+                age_text(today.days_since(f.as_of))
+            );
             let lower_bound = Evidence::fact(
                 &format!("BIOS release known for this {}", f.subject),
                 format!(
@@ -404,6 +416,10 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             if d < f.date && !f.listed_installed {
                 g.evidence.push(lower_bound);
                 Some(true)
+            } else if d > f.date && !f.listed_installed {
+                g.evidence.push(lower_bound);
+                bios_stale = Some((f.version.to_owned(), f.date, f.as_of));
+                None
             } else if f.confirms_current {
                 g.evidence.push(Evidence::fact(
                     &format!("newest BIOS for this {}", f.subject),
@@ -491,9 +507,13 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                 }
             }
             None => {
+                // 250: the note says which models the fact covers: Intel's list includes the KS and the 65 W non-K
+                // models, which Perfy's table does not compare.
                 notes.push(if cpu_vendor(inv) == Some(CpuVendor::Intel) {
                     "No microcode fact covers this CPU: Intel's 2024 fix concerns 13th and 14th generation \
-                     desktop processors."
+                     desktop processors with a base power of 65 W or more (K, KF, KS and non-K models); Perfy's \
+                     table compares only its K and KF models (i5-13600K to i9-14900K), so check Intel's list if this \
+                     processor is a KS or a 65 W non-K model."
                         .to_owned()
                 } else {
                     "No microcode fact covers this CPU's family, model and stepping.".to_owned()
@@ -521,10 +541,13 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             }));
         }
         item.state = State::Advised;
-        item.severity = match (micro_behind, &intel_found) {
-            (Some(true), Some(_)) if !cpus::INTEL_FACTS_CONFIRMED => Severity::Info,
-            (Some(true), _) => Severity::Warning,
-            _ => Severity::Info,
+        // 250: one rule for both vendors: a microcode below a fix (a security fix, or a stability fix for processors
+        // that can be damaged) is a Warning; an unverified fact lowers the confidence, not the severity. A BIOS that is
+        // only older than a release is Info.
+        item.severity = if micro_behind == Some(true) {
+            Severity::Warning
+        } else {
+            Severity::Info
         };
         let intel = cpu_vendor(inv) == Some(CpuVendor::Intel);
         // 249 (AR-07): the shared laptop test, on every vendor (an AMD laptop got the desktop steps before).
@@ -534,13 +557,35 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
         }
         item.confidence = Some(confidence_of(caveats));
         item.why = Some(facts_why(D1_COMPARED, caveats));
-        item.summary = format!("Update the BIOS: {}.", found.join(", and "));
+        // 250 (AR-10): the fact's age when the BIOS comparison decides the verdict.
+        let age = if bios_behind == Some(true) && !fact_age.is_empty() {
+            format!(" ({fact_age})")
+        } else {
+            String::new()
+        };
+        item.summary = format!("Update the BIOS: {}{age}.", found.join(", and "));
         item.actions = vec![
             confirm_action(oem_match, subject),
-            "Before flashing, keep the BitLocker recovery key at hand and suspend BitLocker for one reboot \
-             (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell)."
+            // 250: flashes are often one-way.
+            "Read the release notes before flashing: BIOS updates are often one-way (many boards refuse to go back \
+             to an older version), and a release can reset or remove settings."
                 .to_owned(),
         ];
+        // 250: the BitLocker step only when a volume is protected; a conditional step when the state is not read.
+        let bitlocker: Vec<&str> = inv
+            .keys_with_prefix("bitlocker.")
+            .into_iter()
+            .filter_map(|k| inv.get(k))
+            .collect();
+        let suspend = "keep the BitLocker recovery key at hand and suspend BitLocker for one reboot \
+                       (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell)";
+        if bitlocker.iter().any(|v| v.trim() == "on") {
+            item.actions.push(format!("Before flashing, {suspend}."));
+        } else if bitlocker.is_empty() {
+            item.actions.push(format!(
+                "If BitLocker protects a drive, before flashing {suspend}."
+            ));
+        }
         if laptop {
             item.actions.push(
                 "Connect the power adapter and keep the laptop on AC power for the whole update: a flash that loses \
@@ -586,21 +631,25 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
              configured memory speed with their values before the flash, and says what the flash reset."
                 .to_owned(),
         );
-        if inv.keys_with_prefix("bitlocker.").is_empty() {
-            notes.push(
-                "The BitLocker state is not in the inventory: follow the BitLocker step if a volume is protected."
-                    .to_owned(),
-            );
-        }
         if !g.missing.is_empty() {
             notes.push(NOT_READ.to_owned());
         }
+    } else if let Some((version, date, as_of)) = bios_stale {
+        // 250 (AR-10): a fact contradicted by the inventory is stale: never "current".
+        item.summary = format!(
+            "The installed BIOS is newer than the newest release in the facts file ({version} dated {date}, a fact \
+             of {as_of}, {} old): the fact is out of date, so Perfy cannot say whether a newer one exists.",
+            age_text(today.days_since(as_of))
+        );
+        item.actions = vec![check_action(oem_match, subject)];
     } else if let Some(as_of) = bios_current_as_of {
         item.state = State::Ok;
         item.confidence = Some(confidence_of(caveats));
         item.why = Some(facts_why(D1_COMPARED, caveats));
         item.summary = format!(
-            "The BIOS is not older than the newest release in the facts file: current as of {as_of}."
+            "The BIOS is not older than the newest release in the facts file: current as of {as_of} (the fact is {} \
+             old).",
+            age_text(today.days_since(as_of))
         );
         if !g.missing.is_empty() {
             notes.push(NOT_READ.to_owned());
@@ -1183,7 +1232,7 @@ fn soc_note(soc: Option<&SocVoltageSummary>) -> String {
     let peak = soc_peak_text(soc);
     match soc_status(soc) {
         SocStatus::Above => format!(
-            "SoC voltage peak {peak}, above the {SOC_LIMIT_V:.2} V limit (see the SoC voltage alert)."
+            "SoC voltage peak {peak}, above the {SOC_LIMIT_V:.2} V limit (see the SoC voltage item)."
         ),
         SocStatus::Back => format!(
             "SoC voltage peak {}, above the {SOC_LIMIT_V:.2} V limit; {}.",
@@ -1200,19 +1249,53 @@ fn soc_note(soc: Option<&SocVoltageSummary>) -> String {
 /// The D2 SoC voltage item: a Warning alert while the stored peak exceeds [`SOC_LIMIT_V`] and the last day does
 /// not show it back within the limit, information when it is back (BC-590). `None` at or below the limit or
 /// without data.
-pub fn soc_alert(soc: Option<&SocVoltageSummary>) -> Option<Item> {
+pub fn soc_alert(inv: Inv<'_>, soc: Option<&SocVoltageSummary>) -> Option<Item> {
     let soc = soc_usable(soc)?;
+    // 250 (DEC-209): AMD's 1.30 V guidance is for AM5 processors only.
+    if !is_am5(inv) {
+        return None;
+    }
     let status = soc_status(soc);
+    let sustained = soc.sustained_minutes >= SOC_SUSTAINED_MINUTES;
     let (state, severity) = match status {
-        SocStatus::Above => (State::Alert, Severity::Warning),
+        SocStatus::Above if sustained => (State::Alert, Severity::Warning),
+        // DEC-209: a single sample above, or runs shorter than the sustained excess, is information.
+        SocStatus::Above => (State::Ok, Severity::Info),
         SocStatus::Back => (State::Ok, Severity::Info),
         SocStatus::Within | SocStatus::AtLimit => return None,
     };
     let mut item = Item::new(RuleId::D2, Check::SocVoltage, state, "");
     item.severity = severity;
-    item.confidence = Some(ConfidenceClass::High);
-    item.why =
-        Some("the SoC voltage is read from the processor through the Ryzen Master SDK".to_owned());
+    item.confidence = Some(if sustained {
+        ConfidenceClass::High
+    } else {
+        ConfidenceClass::Medium
+    });
+    item.why = Some(if sustained {
+        "the SoC voltage is read from the processor through the Ryzen Master SDK, and it stayed above the limit"
+            .to_owned()
+    } else {
+        "the SoC voltage is read from the processor through the Ryzen Master SDK, but a brief reading above the \
+         limit can be a sensor spike"
+            .to_owned()
+    });
+    item.evidence.push(Evidence::fact(
+        "AMD's SoC voltage guidance for AM5",
+        "at most 1.30 V; AMD's statement of April 2023 and the AGESA 1.0.0.7b BIOS updates that enforce it \
+         (secondary sources, unverified)",
+    ));
+    item.evidence.push(Evidence::derived(
+        "sustained excess",
+        format!(
+            "{} with {SOC_SUSTAINED_SECONDS} s or more in a row above 1.30 V plus the 1 mV resolution; the Warning \
+             needs {SOC_SUSTAINED_MINUTES}",
+            plural(
+                usize::try_from(soc.sustained_minutes).unwrap_or(usize::MAX),
+                "separate minute",
+                "separate minutes"
+            )
+        ),
+    ));
     item.evidence.push(Evidence::telemetry(
         "cpu.voltage.soc",
         format!(
@@ -1232,14 +1315,48 @@ pub fn soc_alert(soc: Option<&SocVoltageSummary>) -> Option<Item> {
         );
         return Some(item);
     }
+    if !sustained {
+        item.summary = format!(
+            "The SoC voltage read {}, above the {SOC_LIMIT_V:.2} V limit, but it did not stay above it for \
+             {SOC_SUSTAINED_SECONDS} s in {SOC_SUSTAINED_MINUTES} separate minutes: a brief reading, shown as \
+             information. Perfy warns when it stays above the limit.",
+            soc_peak_when_text(soc)
+        );
+        return Some(item);
+    }
     item.summary = format!(
-        "The SoC voltage peaked at {}, above the {SOC_LIMIT_V:.2} V limit.",
-        soc_peak_when_text(soc)
+        "The SoC voltage peaked at {}, above the {SOC_LIMIT_V:.2} V limit of AMD's AM5 guidance, and stayed above it \
+         for {SOC_SUSTAINED_SECONDS} s or more in {}.",
+        soc_peak_when_text(soc),
+        plural(
+            usize::try_from(soc.sustained_minutes).unwrap_or(usize::MAX),
+            "separate minute",
+            "separate minutes"
+        )
     );
+    // DEC-209: the BIOS update first (its AGESA caps the SoC voltage), a manual change only after it.
     item.actions = vec![
-        "Lower the SoC voltage in the BIOS, or set the memory to JEDEC or the CPU's official speed, until the peak stays at or below 1.30 V.".to_owned(),
+        "Update the BIOS first (see BIOS update): AM5 BIOS releases since AGESA 1.0.0.7b keep the SoC voltage at or \
+         below 1.30 V with a memory profile."
+            .to_owned(),
+        "If it still stays above 1.30 V after the update, lower the SoC voltage in the BIOS, or set the memory to \
+         JEDEC or the CPU's official speed."
+            .to_owned(),
     ];
     Some(item)
+}
+
+/// 250 (DEC-209): whether the processor may be an AM5 part: the CPU facts row's socket when the table has it, else not
+/// known to be another platform (an Intel processor, or AMD with DDR4). The SoC voltage comes from the Ryzen Master
+/// SDK, so an unknown processor is AMD; it is left out only when the inventory shows another platform.
+fn is_am5(inv: Inv<'_>) -> bool {
+    match cpu_row(inv) {
+        Some(m) => m.spec.socket == cpus::Socket::Am5,
+        None => !matches!(
+            memory_profile(inv),
+            Some(MemoryProfile::Xmp | MemoryProfile::XmpOrDocp)
+        ),
+    }
 }
 
 // --- D3 Resizable BAR -------------------------------------------------------------------------------------
@@ -2097,10 +2214,12 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
     if !plan.is_some_and(|p| {
         p.eq_ignore_ascii_case("balanced") || p.eq_ignore_ascii_case(BALANCED_GUID)
     }) {
-        wrong.push(
-            "Select the Balanced power plan: the V-Cache driver parks the second CCD for games under it."
-                .to_owned(),
-        );
+        // 250: the active plan is named (a custom copy of Balanced reads as another plan).
+        wrong.push(format!(
+            "Select the Balanced power plan (the active plan is {}): the V-Cache driver parks the second CCD for \
+             games under it.",
+            plan.map_or("not known".to_owned(), |p| format!("\"{}\"", p.trim()))
+        ));
     }
     if service != Some("running") {
         // LUI-45: the start type is in the inventory; an Automatic service only needs to be started.
@@ -2120,14 +2239,26 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
     }
     item.confidence = Some(ConfidenceClass::Medium);
     item.why = Some(
-        "the settings are read from Windows, and the requirements come from community guidance, not from an AMD \
-         document"
+        "the settings are read from Windows, and the requirements come from community guidance; Perfy's facts hold \
+         no AMD document for them"
             .to_owned(),
     );
+    // 250: no claim that no AMD document exists: the facts list does not record such a search.
     item.notes.push(
-        "These requirements come from community guidance; no AMD document was found (confidence Medium)."
+        "These requirements come from community guidance; Perfy's facts hold no AMD document for them (confidence \
+         Medium)."
             .to_owned(),
     );
+    if let Some((_, sizes)) = &measured {
+        let mib: Vec<String> = sizes
+            .iter()
+            .map(|b| format!("{} MiB", b.checked_div(MIB).unwrap_or(0)))
+            .collect();
+        g.evidence.push(Evidence::derived(
+            "L3 per CCD",
+            format!("{} (read from Windows)", mib.join(", ")),
+        ));
+    }
     if wrong.is_empty() {
         item.state = State::Ok;
         item.summary = format!(
@@ -2139,7 +2270,8 @@ pub fn d5(inv: Inv<'_>, changes: &[ChangeEvent], now: Timestamp) -> Item {
         ));
     } else {
         item.state = State::Advised;
-        item.severity = Severity::Warning;
+        // 250: Info, not Warning: the requirements rest on community guidance.
+        item.severity = Severity::Info;
         item.summary = format!(
             "The {token} configuration that lets Windows park the second CCD for games is incomplete."
         );
@@ -2865,3 +2997,16 @@ mod cpu_tests;
 #[cfg(test)]
 #[path = "rules_config_tests.rs"]
 mod config_tests;
+
+#[cfg(test)]
+#[path = "rules_facts_tests.rs"]
+mod facts_tests;
+
+/// 250: "1 day", "14 days": the age of a fact.
+fn age_text(days: i64) -> String {
+    if days == 1 {
+        "1 day".to_owned()
+    } else {
+        format!("{days} days")
+    }
+}

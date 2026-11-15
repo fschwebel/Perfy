@@ -164,7 +164,7 @@ fn d9_gives_information_for_dual_channel_outside_the_preferred_slots() {
     assert_eq!(item.severity, Severity::Info);
     assert!(
         item.actions
-            .first()
+            .get(1)
             .is_some_and(|a| a.contains("move the modules to DIMMA2 and DIMMB2"))
     );
 }
@@ -178,7 +178,7 @@ fn d9_warns_about_two_modules_on_one_channel_and_names_the_slots() {
     assert!(item.summary.contains("half the memory bandwidth"));
     assert!(
         item.actions
-            .first()
+            .get(1)
             .is_some_and(|a| a.contains("move the modules to DIMMA2 and DIMMB2"))
     );
     assert_eq!(
@@ -198,7 +198,7 @@ fn d9_without_a_slot_fact_names_the_empty_slots_of_the_other_channel() {
         Some(ConfidenceClass::High),
         "no unverified fact used"
     );
-    assert!(item.actions.first().is_some_and(|a| {
+    assert!(item.actions.get(1).is_some_and(|a| {
         a.contains("move 1 module to the empty slots of channel B (DIMMB1 and DIMMB2)")
     }));
 }

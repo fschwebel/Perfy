@@ -141,9 +141,20 @@ fn gone_note(names: &[String], one: &str, many: &str) -> Option<String> {
 }
 
 /// D1 post-BIOS checks after the latest BIOS change event; `None` without one.
-pub fn post_bios(current: Option<&Snapshot>, changes: &[ChangeEvent]) -> Option<Item> {
+/// 250 (DEC-207): days after the BIOS change the post-BIOS check stays shown.
+pub const POST_BIOS_DAYS: i64 = 14;
+
+pub fn post_bios(
+    current: Option<&Snapshot>,
+    changes: &[ChangeEvent],
+    now: Timestamp,
+) -> Option<Item> {
     let bios = latest(changes, |c| c.key == "bios.version" || c.key == "bios.date")?;
     let at = bios.at;
+    // 250 (AR-11): a time-bound check expires after its window.
+    if now.micros_since(at) > POST_BIOS_DAYS.saturating_mul(DAY_US) {
+        return None;
+    }
     let now = |k: &str| current.and_then(|s| s.get(k)).map(str::to_owned);
     let mut item = Item::new(RuleId::D1, Check::PostBios, State::Ok, "");
     item.evidence.push(change_evidence(bios));
@@ -198,11 +209,18 @@ pub fn post_bios(current: Option<&Snapshot>, changes: &[ChangeEvent]) -> Option<
     let gpus = Family::new("gpu", current, changes);
     let (gpus_then, gpus_now) = (gpus.devices(When::Before(at)), gpus.devices(When::Now));
     let mut gone = Vec::new();
+    // 250: the integrated GPU that the flash turned off is a candidate regression (the BIOS defaults can disable
+    // it), at medium confidence: Perfy cannot tell a reset from a choice.
+    let mut igpu_gone = Vec::new();
     for p in devices::pairs(&gpus_then, &gpus_now) {
         let (b, n) = match (p.before, p.after) {
             (Some(b), Some(n)) => (b, n),
             (Some(b), None) => {
-                gone.push(gpu_name(b));
+                if gpus.value(&b.index, "kind", When::Before(at)) == Some("integrated") {
+                    igpu_gone.push(gpu_name(b));
+                } else {
+                    gone.push(gpu_name(b));
+                }
                 continue;
             }
             _ => continue,
@@ -280,24 +298,58 @@ pub fn post_bios(current: Option<&Snapshot>, changes: &[ChangeEvent]) -> Option<
     item.why = Some(
         "the values before and after the change come from the inventory Perfy stored at each change".to_owned(),
     );
+    if !igpu_gone.is_empty() {
+        item.confidence = Some(ConfidenceClass::Medium);
+        item.why = Some(
+            "the values before and after the change come from the inventory Perfy stored at each change; whether \
+             the integrated graphics were turned off on purpose is not known"
+                .to_owned(),
+        );
+        regressions.push(format!(
+            "The integrated graphics ({}) are no longer listed: if you did not turn them off on purpose, turn them \
+             on again in the BIOS (often called Integrated Graphics or IGD).",
+            igpu_gone.join(", ")
+        ));
+    }
     let date = Date::of(at);
+    // 250 (AR-11): what was compared and what was not, named in the summary.
+    let all = [
+        "the microcode",
+        "VBS",
+        "HVCI",
+        "the Resizable BAR state",
+        "the memory speed",
+    ];
+    let compared: Vec<&str> = all
+        .iter()
+        .copied()
+        .filter(|w| !unchecked.iter().any(|u| u == w))
+        .collect();
+    let scope = if compared.is_empty() {
+        " Nothing could be compared.".to_owned()
+    } else {
+        format!(" Compared: {}.", compared.join(", "))
+    };
     if regressions.is_empty() {
-        item.summary = format!("No regression after the BIOS change on {date}.");
+        item.summary = format!("No regression after the BIOS change on {date}.{scope}");
     } else {
         item.state = State::Alert;
         item.severity = Severity::Warning;
         item.summary = format!(
-            "{} after the BIOS change on {date}.",
+            "{} after the BIOS change on {date}.{scope}",
             plural(regressions.len(), "setting regressed", "settings regressed")
         );
         item.actions = regressions;
     }
     if !unchecked.is_empty() {
         item.notes.push(format!(
-            "Not checked (not in the inventory): {}.",
+            "Not compared (not in the inventory): {}.",
             unchecked.join(", ")
         ));
     }
+    item.notes.push(format!(
+        "This check is shown for {POST_BIOS_DAYS} days after the BIOS change."
+    ));
     Some(item)
 }
 
@@ -461,18 +513,9 @@ pub fn stability_watch(
     item.notes.push(
         "The Application log is advisory only (any user can write it) and is not used.".to_owned(),
     );
-    let Some(log) = system_log else {
-        item.state = State::InsufficientEvidence;
-        item.missing.push(
-            "System log events (WHEA-Logger 17, 18, 19, 47; Kernel-Power 41; BugCheck 1001)"
-                .to_owned(),
-        );
-        item.summary = format!(
-            "The memory configuration changed on {}; the System log is not read, so the watch cannot run.",
-            Date::of(start)
-        );
-        return Some(item);
-    };
+    // 250 (AR-11, DEC-207): a watch without its data source is not shown (D2's step names the events to look for
+    // instead, H1-08).
+    let log = system_log?;
     let mut events: Vec<&SystemLogEvent> = log
         .iter()
         .filter(|e| e.at >= start && e.at < end && e.provider.counts(e.id))
@@ -527,10 +570,8 @@ pub fn stability_watch(
             Date::of(start)
         );
     } else {
-        item.summary = format!(
-            "No System-log error in the {STABILITY_DAYS} days after the memory change on {}.",
-            Date::of(start)
-        );
+        // 250 (DEC-207): a time-bound check expires after its window when it found nothing.
+        return None;
     }
     Some(item)
 }

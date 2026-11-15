@@ -19,18 +19,6 @@ D12 Integrated graphics memory: advised (Info, cost free, confidence Medium)
   Notes:
     - With the integrated graphics off, the board's video outputs show nothing: if the graphics card ever stays black (after a driver update, for example), restart the PC; the BIOS screen and Windows Safe Mode use the card without its driver, and clearing the BIOS settings (CMOS) turns the integrated graphics on again.
 
-D1 BIOS update: ok (Info, cost free, confidence High)
-  The BIOS is not older than the newest release in the facts file: current as of 2026-10-06. Confidence high: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file.
-  Evidence:
-    - inventory bios.version: 1.A93
-    - inventory bios.date: 2026-09-03
-    - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
-    - inventory cpu.microcode: 0x0A705206
-    - derived BIOS age: 31 days on 2026-10-04
-    - fact newest BIOS for this board: 1.A80 dated 2026-01-08, current as of 2026-10-06 (official MSI BIOS release notes and user guides on download-2.msi.com)
-  Notes:
-    - No microcode fact covers this CPU's family, model and stepping.
-
 D13 Hybrid processor setup: not applicable (Info, cost free, confidence High)
   The processor has one type of core: Windows has no choice of core type to make for games. Confidence high: the core types are read from Windows.
   Evidence:
@@ -45,6 +33,20 @@ D14 Power limits: not applicable (Info, confidence High)
   The processor is not an Intel processor: this check reads the power limits of Intel processors. Confidence high: the processor's vendor is read from the processor.
   Evidence:
     - inventory cpu.vendor: AuthenticAMD
+
+D1 BIOS update: insufficient evidence (Info, cost free)
+  The installed BIOS is newer than the newest release in the facts file (1.A80 dated 2026-01-08, a fact of 2026-10-06, -2 days old): the fact is out of date, so Perfy cannot say whether a newer one exists.
+  Evidence:
+    - inventory bios.version: 1.A93
+    - inventory bios.date: 2026-09-03
+    - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
+    - inventory cpu.microcode: 0x0A705206
+    - derived BIOS age: 31 days on 2026-10-04
+    - fact BIOS release known for this board: at least 1.A80 dated 2026-01-08 existed on 2026-10-06; a newer one may exist (official MSI BIOS release notes and user guides on download-2.msi.com)
+  Actions:
+    1. Check the board vendor's support page for a newer BIOS (Perfy has no network access).
+  Notes:
+    - No microcode fact covers this CPU's family, model and stepping.
 
 D2 Memory profile (EXPO): insufficient evidence (Info, cost free)
   No memory module is in the inventory.

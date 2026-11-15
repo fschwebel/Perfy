@@ -212,6 +212,7 @@ fn this_machine_telemetry() -> Telemetry {
             peak_volts: 1.03,
             peak_at: ts(12),
             recent_peak_volts: Some(1.01),
+            sustained_minutes: 0,
         }),
         memory: Some(commit_pressure()),
         disks: vec![smr_hdd(746, 746), nvme()],
@@ -265,6 +266,7 @@ fn a_soc_voltage_peak_above_the_limit_is_an_alert_until_the_last_day_shows_it_ba
             peak_volts: 1.38,
             peak_at: ts(4),
             recent_peak_volts: recent,
+            sustained_minutes: 2,
         }),
         ..Telemetry::default()
     };
@@ -524,9 +526,10 @@ fn edge_two_modules_on_one_channel_get_a_slot_warning() {
     let d9 = a.item(RuleId::D9, Check::DayZero).expect("D9");
     assert_eq!(d9.state, State::Advised);
     assert_eq!(d9.severity, perfy_analyze::advice::Severity::Warning);
+    // 250: the board manual first, then the move.
     assert!(
         d9.actions
-            .first()
+            .get(1)
             .is_some_and(|x| x.contains("DIMMA2 and DIMMB2")),
         "the slots to use"
     );
@@ -580,7 +583,8 @@ fn a_resolved_x3d_change_is_information_on_the_configuration_card() {
     );
     let d5: Vec<_> = a.items().iter().filter(|i| i.rule == RuleId::D5).collect();
     assert_eq!(d5.len(), 1);
-    assert_eq!(d5[0].severity, Severity::Warning);
+    // 250: community guidance: Info, not Warning.
+    assert_eq!(d5[0].severity, Severity::Info);
     assert!(
         d5[0]
             .notes
@@ -635,7 +639,12 @@ fn after_a_bios_flash_the_resets_and_the_watch_raise_alerts() {
         .map(|i| i.name())
         .collect();
     assert_eq!(alerts, ["D1 post-BIOS checks", "D2 stability watch"]);
-    assert_eq!(state(&a, RuleId::D1), State::Ok, "the BIOS is current now");
+    // 250 (AR-10): the flashed BIOS is newer than the newest release in the facts: a stale fact, never "current".
+    assert_eq!(
+        state(&a, RuleId::D1),
+        State::InsufficientEvidence,
+        "the BIOS fact is stale"
+    );
     assert_eq!(state(&a, RuleId::D3), State::Advised);
     golden("after-bios-flash", &a);
 }
@@ -687,16 +696,18 @@ fn after_the_integrated_gpu_is_turned_off_no_setting_reads_as_regressed() {
         &PlatformFacts::builtin(),
     );
     let post = a.item(RuleId::D1, Check::PostBios).expect("a BIOS change");
-    assert_eq!(post.state, State::Ok, "{:?}", post.actions);
+    // 250: the integrated GPU that is gone is a candidate regression (medium confidence), named by the earlier
+    // snapshot's name (LV-08); no Resizable BAR regression is read from the move.
+    assert_eq!(post.state, State::Alert, "{:?}", post.actions);
     assert!(
-        post.notes
-            .iter()
-            // LV-08: named by the earlier snapshot's name, as the window names it.
-            .any(
-                |n| n.starts_with("The graphics adapter AMD Radeon(TM) Graphics was listed before")
-            ),
+        post.actions.iter().all(|x| !x.contains("Resizable BAR"))
+            && post.actions.iter().any(|x| {
+                x.starts_with(
+                    "The integrated graphics (AMD Radeon(TM) Graphics) are no longer listed",
+                )
+            }),
         "{:?}",
-        post.notes
+        post.actions
     );
     assert_eq!(state(&a, RuleId::D3), State::Ok);
     let d3 = a.item(RuleId::D3, Check::DayZero).expect("D3");
@@ -878,15 +889,17 @@ fn cpu_items(name: &str) -> Advice {
 #[test]
 fn cpu_family_fixtures_get_the_family_wording_of_the_day_0_rules() {
     use State::{Advised as A, InsufficientEvidence as I, NotApplicable as N, Ok as K};
+    // 250 (AR-10): the AMD fixtures' BIOS is newer than the board facts' newest release: a stale fact, never
+    // "current".
     for (name, states) in [
         ("cpu-i9-13900k", [A, N, K, A, N]),
         ("cpu-i5-12400f", [I, N, N, N, N]),
-        ("cpu-ryzen-7-9800x3d", [K, N, K, N, N]),
-        ("cpu-ryzen-9-9950x3d2", [K, N, K, N, N]),
-        ("cpu-ryzen-5-8600g", [K, N, K, N, N]),
+        ("cpu-ryzen-7-9800x3d", [I, N, K, N, N]),
+        ("cpu-ryzen-9-9950x3d2", [I, N, K, N, N]),
+        ("cpu-ryzen-5-8600g", [I, N, K, N, N]),
         ("cpu-core-ultra-9-285k", [I, N, K, K, N]),
-        ("cpu-ryzen-7-7700x", [K, N, K, N, N]),
-        ("cpu-ryzen-9-7950x", [K, N, K, N, N]),
+        ("cpu-ryzen-7-7700x", [I, N, K, N, N]),
+        ("cpu-ryzen-9-7950x", [I, N, K, N, N]),
         // CPU-SUPPORT: a server processor in a cloud virtual machine; D14 does not apply to a server.
         ("cpu-xeon-platinum-8259cl", [I, N, N, N, N]),
     ] {
@@ -899,8 +912,8 @@ fn cpu_family_fixtures_get_the_family_wording_of_the_day_0_rules() {
     let d1 = intel.item(RuleId::D1, Check::DayZero).expect("D1");
     assert_eq!(
         d1.severity,
-        Severity::Info,
-        "unverified until the facts review"
+        Severity::Warning,
+        "250: one severity for a microcode fix on both vendors; the caveat lowers the confidence"
     );
     let steps = d1.actions.join(" ");
     assert!(!steps.contains("AMD") && !steps.contains("EXPO"), "{steps}");
@@ -1349,6 +1362,7 @@ fn random_case(rng: &mut Rng) -> Case {
                     .copied()
                     .unwrap_or(1.0)
             }),
+            sustained_minutes: u32::try_from(rng.below(4)).unwrap_or(0),
         }
     });
     let memory = rng.chance(0.5).then(|| MemorySummary {

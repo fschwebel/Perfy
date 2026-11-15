@@ -431,6 +431,7 @@ pub fn d9(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                 ));
             }
         }
+        manual_first(&mut item);
         return g.finish(item);
     }
     // Every module on one channel.
@@ -565,7 +566,26 @@ pub fn d9(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
             single * 2.0
         ));
     }
+    manual_first(&mut item);
     g.finish(item)
+}
+
+/// 250: before moving modules, the board manual's slot table first, and the anti-static precaution.
+fn manual_first(item: &mut Item) {
+    if !item.actions.iter().any(|a| a.contains("move")) {
+        return;
+    }
+    item.actions.insert(
+        0,
+        "Confirm in the board manual's memory installation section which slots to use before moving any module: \
+         some boards differ from the usual layout."
+            .to_owned(),
+    );
+    item.notes.push(
+        "Before touching the modules, discharge static electricity by touching a bare metal part of the case, and \
+         hold the modules by their edges."
+            .to_owned(),
+    );
 }
 
 #[cfg(test)]

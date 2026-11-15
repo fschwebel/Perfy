@@ -424,7 +424,15 @@ fn soc(peak_volts: f64) -> SocVoltageSummary {
         peak_volts,
         peak_at: Timestamp::from_secs(NOW - 10 * 86_400),
         recent_peak_volts: Some(peak_volts),
+        // DEC-209: a sustained excess, so that these tests see the Warning.
+        sustained_minutes: 2,
     }
+}
+
+/// [`soc_alert`] on an AM5 processor (DEC-209: the item applies to AM5 only).
+fn soc_item(soc: Option<&SocVoltageSummary>) -> Option<Item> {
+    let inv = snap(&[("cpu.name", "AMD Ryzen 9 9950X3D 16-Core Processor")]);
+    soc_alert(Inv(Some(&inv)), soc)
 }
 
 /// [`soc`] with the peak of the last day given (`None`: no sample in the last day).
@@ -468,10 +476,10 @@ fn d2_tells_the_measured_soc_voltage_peak_or_that_none_is_recorded() {
 
 #[test]
 fn the_soc_alert_is_a_warning_only_above_the_limit() {
-    assert!(soc_alert(None).is_none());
-    assert!(soc_alert(Some(&soc(1.30))).is_none());
-    assert!(soc_alert(Some(&soc(1.2999999999))).is_none());
-    let item = soc_alert(Some(&soc(1.31))).expect("an alert");
+    assert!(soc_item(None).is_none());
+    assert!(soc_item(Some(&soc(1.30))).is_none());
+    assert!(soc_item(Some(&soc(1.2999999999))).is_none());
+    let item = soc_item(Some(&soc(1.31))).expect("an alert");
     assert_eq!(item.state, State::Alert);
     assert_eq!(item.severity, Severity::Warning);
     assert_eq!(item.name(), "D2 SoC voltage");
@@ -483,7 +491,7 @@ fn the_soc_alert_is_a_warning_only_above_the_limit() {
 /// sample in the last day the current state is unknown and the Warning stays.
 #[test]
 fn a_soc_peak_that_is_back_within_the_limit_is_information() {
-    let item = soc_alert(Some(&soc_recently(1.35, Some(1.10)))).expect("an item");
+    let item = soc_item(Some(&soc_recently(1.35, Some(1.10)))).expect("an item");
     assert_eq!(item.state, State::Ok);
     assert_eq!(item.severity, Severity::Info);
     assert!(item.actions.is_empty());
@@ -494,12 +502,12 @@ fn a_soc_peak_that_is_back_within_the_limit_is_information() {
         item.summary
     );
     assert_eq!(
-        soc_alert(Some(&soc_recently(1.35, Some(1.33))))
+        soc_item(Some(&soc_recently(1.35, Some(1.33))))
             .expect("an alert")
             .state,
         State::Alert
     );
-    let unknown = soc_alert(Some(&soc_recently(1.35, None))).expect("an alert");
+    let unknown = soc_item(Some(&soc_recently(1.35, None))).expect("an alert");
     assert_eq!(unknown.state, State::Alert);
     let s = dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 2);
     let note = d2(
@@ -520,7 +528,7 @@ fn a_soc_peak_that_is_back_within_the_limit_is_information() {
 #[test]
 fn an_absurd_soc_summary_is_taken_as_no_data() {
     for v in [f64::NAN, f64::INFINITY, -1.5, 0.0, 1.0e9] {
-        assert!(soc_alert(Some(&soc(v))).is_none(), "{v}");
+        assert!(soc_item(Some(&soc(v))).is_none(), "{v}");
         let s = dimms("F5-6000J3040G32GX2-FX5", "4800 MT/s", 2);
         let item = d2(
             Inv(Some(&s)),
@@ -536,7 +544,7 @@ fn an_absurd_soc_summary_is_taken_as_no_data() {
         );
     }
     // A finite recent peak is read; a NaN one counts as unknown.
-    let nan_recent = soc_alert(Some(&soc_recently(1.35, Some(f64::NAN)))).expect("an alert");
+    let nan_recent = soc_item(Some(&soc_recently(1.35, Some(f64::NAN)))).expect("an alert");
     assert_eq!(nan_recent.state, State::Alert);
 }
 

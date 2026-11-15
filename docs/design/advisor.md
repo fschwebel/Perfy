@@ -85,15 +85,29 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   not a UPS, a portable chassis form, or a laptop row of the CPU table; [cpu-support.md](cpu-support.md) §1.2), the
   steps leave out the desktop settings (memory profile, Re-Size BAR, fan curves), add "keep the laptop on AC power
   for the whole update" before the flash, and the defaults step names VT-x or SVM Mode only.
+- Severity (250): one rule for both vendors: a running microcode below a fix (a security fix such as EntrySign, or a
+  stability fix for processors that can be damaged such as Intel's 2024 fix) is a Warning; an unverified fact
+  lowers the confidence, not the severity; a BIOS that is only older than a release is Info. The Intel note for a
+  13th or 14th generation processor outside the table says which models Intel's fix covers (K, KF, KS and 65 W
+  non-K models) and that the table compares the K and KF models only.
+- Steps (250): "read the release notes before flashing: BIOS updates are often one-way" after the confirm step;
+  the BitLocker step only when a `bitlocker.<letter>` value is `on`, none when every volume is off, and a
+  conditional step ("If BitLocker protects a drive, ...") when the state is not read. The summary of an outdated
+  BIOS names the fact and its age ("a fact of 2026-09-20 (14 days old)"), as does the current verdict.
 - After the reboot Perfy checks: BIOS and microcode changed; VBS and HVCI still running; BAR size; configured memory
-  speed. Any regression raises an alert.
+  speed. Any regression raises an alert. 250 (AR-11): the summary names what was compared ("Compared: the microcode,
+  VBS, HVCI, the Resizable BAR state, the memory speed") and a note what was not; integrated graphics listed before
+  the change and not now are a candidate regression (the BIOS defaults can turn them off), an alert at medium
+  confidence with the step to turn them on again if that was not deliberate; the check expires 14 days after the
+  BIOS change (`watch::POST_BIOS_DAYS`).
 - Intel (CS-C2, decision CS-D6 option a, [cpu-support.md](cpu-support.md) §7.2): a processor whose CPU facts row
   (§6.4) is in the 13th and 14th generation desktop group (i5-13600K to i9-14900K), with `cpu.model` 0xB7 or 0xBF
   when written, is compared with Intel's 2024 fix of the voltage increase, revision 0x12F, a lower bound like the AMD
   fix. Below it: "Update the BIOS: the processor runs microcode 0x12B, older than 0x12F, the revision Intel released
   for 13th and 14th generation desktop processors to stop a voltage increase that can make them unstable over time."
   The revision and the list of models are *unverified* (offline knowledge) until a facts review: the evidence says
-  so and the finding is Info, not Warning (`cpus::INTEL_FACTS_CONFIRMED`). A model of the table on another CPUID
+  so and the confidence is medium (since 250 the severity is a Warning as for AMD's fix; it was Info until a facts
+  review, `cpus::INTEL_FACTS_CONFIRMED`, which D14 still reads). A model of the table on another CPUID
   model, a 12th generation or Core Ultra part, and an Intel part outside the table get a note instead. On an Intel
   processor (`cpu.vendor` `GenuineIntel`, else the name) the flash steps say "firmware TPM (Intel PTT)", "XMP" and
   "Intel VT-x" instead of "AMD fTPM", "EXPO" and "SVM Mode", and Re-Size BAR points to "Resizable BAR"; AMD
@@ -122,7 +136,15 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   source yet), the step instead tells the user which events to look for in Event Viewer over 14 days (H1-08,
   BC-1013).
 - The user confirms UCLK = MEMCLK (1:1) in the BIOS; the public SDK exposes FCLK only.
-- Alert if the SoC voltage (SDK `dSocVoltage`) exceeds 1.30 V: the collector summarises the stored `cpu.voltage.soc`
+- SoC voltage (250, DEC-209, superseding DEC-181's option A for the trigger; its sane-hour rule stays): the Warning
+  needs a sustained excess, a run of `SOC_SUSTAINED_SECONDS` (10 [P]) consecutive 1 s samples above 1.30 V plus the
+  series' 1 mV resolution (`SOC_SUSTAINED_ABOVE_MV`), in at least `SOC_SUSTAINED_MINUTES` (2) separate minutes (a
+  minute counts for the run that starts in it; `SocFold` counts them per kept hour, so a left-out hour gives none);
+  10 s rules out a sampling spike while catching a load phase. A peak above the limit without that is information
+  at medium confidence ("a brief reading"). The item applies to AM5 only (the CPU row's socket; without a row, any
+  processor the inventory does not show as another platform, since the readings come from AMD's SDK), cites AMD's AM5 guidance (1.30 V at most, April 2023, AGESA 1.0.0.7b; secondary sources,
+  unverified) and puts the BIOS update first, a manual SoC voltage change only after it. Until 250:
+  alert if the SoC voltage (SDK `dSocVoltage`) exceeds 1.30 V: the collector summarises the stored `cpu.voltage.soc`
   series of the `rmsdk` source over the last 30 days (usable samples only; an IMPLAUSIBLE sample is left out), with
   the time of the peak and the peak of the last 24 h. A peak above 1.30 V (compared in millivolts) gives the Warning
   item "D2 SoC voltage" with the peak's date; when the last 24 h has samples and all stayed at or below 1.30 V, the
@@ -231,6 +253,9 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   plan, Game Mode, V-Cache driver) is in place. These requirements come from community guidance; no AMD document was
   found (confidence Medium).
 - Alert when the power plan changes, the service stops, the driver is removed or Game Mode is turned off.
+- 250: the incomplete configuration is Info, not Warning (community guidance); the plan step names the active plan
+  (a custom copy of Balanced reads as another plan); the evidence gives the L3 per CCD in MiB; the note says that
+  Perfy's facts hold no AMD document, not that none exists.
 - Scope (CS-C2): the V-Cache layout comes from the inventory's L3 size per CCD (`cpu.pkg0.ccdC.l3_bytes`: one CCD of
   at least 64 MiB, two equal CCDs of at least 64 MiB, or two different with the larger at least 64 MiB), else from
   the CPU facts table (§6.4). V-Cache on the only CCD (5800X3D, 7800X3D, 9800X3D, ...) or on both CCDs (9950X3D2) is
@@ -326,12 +351,14 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   - Not applicable when every slot of the board is on one channel.
   - Insufficient evidence ("not checked") when a module's channel is unknown (the reason is listed), or when every
     module is on one channel and the board's slots or their channels are not known.
-- Slot preference facts (`PlatformFacts::slots`, 90-day validity like the other facts): AM5 boards with
+- Slot preference facts (`PlatformFacts::slots`, fixed specifications without expiry since 250): AM5 boards with
   daisy-chained slots usually prefer the second slot of each channel (A2 and B2) for two modules. Only boards with a
   source get an entry; today one: MPG X870E CARBON WIFI, DIMMA2 and DIMMB2, from the MSI user guide's memory
   installation recommendation *(unverified: from offline knowledge of MSI AM5 board manuals; the manual itself was
   not read, since Perfy's development has no network access in this step)*. The item cites the fact with its
   caveat, lowers its confidence to Medium, and asks the user to confirm in the manual.
+- 250: a step that moves modules comes after "Confirm in the board manual's memory installation section which slots
+  to use", with a note on static electricity (touch a bare metal part of the case; hold the modules by their edges).
 
 ### D10 OEM update tool
 
@@ -374,6 +401,10 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
     noted as not compared. A version below the minimum while `oemtool.error` names the tool (`<key>: ...`, another
     folder of the tool was not read) is partial evidence: a note says so, no update is advised, and the confidence
     is Medium (OEM-SR-01, BC-2880; the collector's flag for a partly checked tool is a later item).
+  - 250 (AR-11): when the tool for the model may be one Perfy cannot see (HP Image Assistant on business or unknown
+    HP lines; Dell SupportAssist, which Dell's consumer lines ship with, on Dell consumer or unknown lines, read from
+    `system.product`: Latitude, OptiPlex, Precision and Vostro are business, Inspiron, XPS, Alienware and the G
+    series consumer), no tool seen is information with the install step as a note, not advice that never clears.
   - Insufficient evidence without `system.manufacturer`, or when an OEM system's tool keys are missing and none
     shows an installed tool (`oemtool.error`, `oemtool.service_error` are cited).
 
@@ -408,6 +439,10 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   data's source, which is not recorded. Ok when no SSD is above the threshold, the fill was a one-off, or the speed
   held. Insufficient evidence when a full SSD has no emptier earlier days or too few long-write minutes, or no fill
   level is recorded. Not applicable when the only drives with write rates are hard disks.
+- 250 (AR-11): "no slowdown" has the confidence of "slowdown" (Medium, the same readings); disks on a removable or
+  virtual bus (`disk.<i>.bus` `usb`, `sd`, `mmc`, `virtual`, `file-backed`) are neither judged nor named in the notes.
+  Not done: the fill in free GB (the drive's capacity is not passed to the rule) and leaving out the minutes the drive
+  throttled (the long-write minutes carry no throttle flag).
 - Fill level (DEC-147): the gauge series `disk.fill` (used share of the disk's fixed volumes, 0 to 1) per physical
   disk, sampled every 60 s from `GetDiskFreeSpaceExW` over the letters of `disk.<i>.volumes` (sensors.md §6.3). A
   store without it (data recorded before it existed) gives D11 insufficient evidence. No inventory source writes
@@ -531,6 +566,10 @@ GPU's own state, made while it sat at the changed key's index; the change that a
 GPU's `off` replaced by the discrete GPU's `on`) is not cited.
 
 ## 5. Stability watch (after a memory change)
+
+- 250 (AR-11, DEC-207): the watch is not shown while the System log is not read (`Telemetry::system_log` `None`, no
+  reader yet; D2's step names the events to look for in Event Viewer instead), and a watch that found no event is not
+  shown after its 14-day window; one that found events stays an alert.
 
 - Starts when a change event shows a new memory configuration (for example EXPO enabled); runs 14 days. A configuration
   is new for a slot: at each time of a `memory.<i>` change, newest first, the modules just before and just after are
@@ -943,6 +982,9 @@ that Perfy cannot estimate the gain.
 ### 6.4 Platform facts
 
 A local facts file holds platform and product facts, each with an as-of date, a source URL and a 90-day expiry.
+Fixed specifications (250, AR-10: a processor's official memory speed, a disk model's SMR recording, a board's slot
+preference) do not change after the product's release, so they do not expire (`Fact::fixed`; the provenance says "a
+fixed specification").
 Expired entries hide product names and keep only the category and specification. BIOS releases and fixed microcode
 revisions are lower bounds instead (DEC-113): a fact means "a release at least this new (version V, date D) existed on
 the as-of date" and never expires. Rule D1 uses it as follows:
@@ -950,7 +992,8 @@ the as-of date" and never expires. Rule D1 uses it as follows:
 | Installed BIOS (or microcode) | Fact at most 120 days old | Fact older than 120 days |
 |---|---|---|
 | older than D (below the fixed revision) | outdated (advised) | outdated (advised): "at least V dated D existed on <as-of>; a newer one may exist" |
-| D or newer (at or above the fixed revision) | current as of <as-of> (ok) | cannot confirm it is current (insufficient evidence; the fact's age is listed as missing evidence) |
+| D or newer (at or above the fixed revision) | current as of <as-of> (ok, with the fact's age) | cannot confirm it is current (insufficient evidence; the fact's age is listed as missing evidence) |
+| newer than D and not the listed release (250, AR-10) | the fact is stale: "Perfy cannot say whether a newer one exists" (insufficient evidence, a check step), never "current" | the same |
 
 **OEM systems (DEC-113).** A Dell, HP or Lenovo PC carries the vendor's own board, whose SMBIOS type 2 product is not a
 retail board name, so its BIOS fact is matched by system manufacturer plus the key of the vendor's update catalog
@@ -1103,7 +1146,8 @@ D14, X.power, X.cooling, X.vrm, BUILD.cpu, D12 and D1's flash step use laptop te
   page" on every desktop row until a facts review with network access (next step 5 of cpu-support.md). Specifications never
   expire (CS-D8). The Intel default profiles and the D1 microcode fix (0x12F, `MicrocodeGroup::RaptorLakeVmin`,
   CPUID models 0xB7 and 0xBF) are lower bounds; while `cpus::INTEL_FACTS_CONFIRMED` is false (CS-D6), D1's Intel
-  finding and D14 stay Info and say "unverified" in their evidence.
+  finding (until 250, which made a microcode fix a Warning on both vendors) and D14 stay Info and say "unverified" in
+  their evidence.
 - Tests (`advice/cpus_tests.rs`): names as Windows writes them, texts that find no row, F variants, unique tokens,
   per-family consistency (AMD SMT threads, V-Cache layouts against CCDs and L3, Intel threads with and without
   Hyper-Threading, base power at most the maximum turbo power, default profiles and the D1 group exactly on 13th and

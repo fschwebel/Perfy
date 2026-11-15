@@ -128,6 +128,20 @@ fn drive_info(inv: Inv<'_>, telemetry: &Telemetry, model: &str) -> DriveInfo {
     info
 }
 
+/// 250: whether every disk of `model` sits on a removable or virtual bus (`disk.<i>.bus`).
+fn removable_or_virtual(inv: Inv<'_>, model: &str) -> bool {
+    let buses: Vec<&str> = inv
+        .indices("disk")
+        .into_iter()
+        .filter(|i| inv.get(&format!("disk.{i}.model")) == Some(model))
+        .filter_map(|i| inv.get(&format!("disk.{i}.bus")))
+        .collect();
+    !buses.is_empty()
+        && buses
+            .iter()
+            .all(|b| matches!(b.trim(), "usb" | "sd" | "mmc" | "virtual" | "file-backed"))
+}
+
 /// The verdict on one drive.
 enum Verdict {
     /// Slower long writes while full: the summary sentence.
@@ -321,6 +335,11 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     let mut qlc_threshold = false;
     for w in drives {
         let info = drive_info(inv, telemetry, &w.model);
+        // 250 (AR-11): removable and virtual disks (USB, SD, MMC, virtual and file-backed buses) are not judged and not
+        // named.
+        if removable_or_virtual(inv, &w.model) {
+            continue;
+        }
         match info.medium {
             Medium::Hdd => {
                 hdds = hdds.saturating_add(1);
@@ -423,9 +442,12 @@ pub fn d11(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         );
     } else if !fine.is_empty() {
         item.state = State::Ok;
-        item.confidence = Some(ConfidenceClass::High);
+        // 250: "no slowdown" rests on the same readings as "slowdown", so the same confidence.
+        item.confidence = Some(ConfidenceClass::Medium);
         item.why = Some(
-            "the fill level and the write speed of each drive are recorded every minute".to_owned(),
+            "the fill level and the write speed of each drive are recorded every minute, but the speed of a long \
+             write also depends on where the data came from, which is not recorded"
+                .to_owned(),
         );
         item.summary = format!(
             "{}: no slowdown from the fill level (checked above {threshold_text} full).",

@@ -59,7 +59,7 @@ D6 SMR hard disk and SATA link: watching (Info, cost free, confidence High)
   Evidence:
     - telemetry disk.crc_errors of WDC WD60EZAZ-00SF3B0: 746 on 2026-10-04, 751 on 2026-10-04
     - telemetry disk model: WDC WD60EZAZ-00SF3B0 (ATA)
-    - fact SMR drive WDC WD60EZAZ: Western Digital SMR disclosure (2020), as of 2026-10-03, valid until 2027-01-01
+    - fact SMR drive WDC WD60EZAZ: Western Digital SMR disclosure (2020), as of 2026-10-03, a fixed specification
 
 D3 Resizable BAR: ok (Info, cost free, confidence Medium)
   Resizable BAR is on: the BAR of the discrete GPU maps its whole VRAM. Confidence medium: the BAR size is read from the card's resources, but the discrete GPU is told apart by its memory size.

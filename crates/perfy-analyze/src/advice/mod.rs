@@ -662,8 +662,12 @@ pub fn evaluate_with(inputs: &Inputs<'_>, cpu: &CpuTelemetry) -> Advice {
         cpu_rules::d13(inv, inputs.telemetry, cpu.ac.as_ref()),
         cpu_rules::d14(inv, cpu.power_limits.as_ref()),
     ];
-    items.extend(rules::soc_alert(inputs.telemetry.soc_voltage.as_ref()));
-    items.extend(watch::post_bios(inputs.inventory, inputs.changes));
+    items.extend(rules::soc_alert(inv, inputs.telemetry.soc_voltage.as_ref()));
+    items.extend(watch::post_bios(
+        inputs.inventory,
+        inputs.changes,
+        inputs.now,
+    ));
     items.extend(watch::stability_watch(
         inputs.inventory,
         inputs.changes,

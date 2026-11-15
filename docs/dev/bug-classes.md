@@ -11090,6 +11090,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `an_ai_tag_on_one_day_is_not_advised`, `episode_days_recur_on_three_days_or_one_sustained_episode`;
     `advice::rules::tests::d6_one_crc_increment_is_a_note_with_its_date_and_a_second_rise_is_advised`,
     `d7_names_its_window_and_advises_only_a_recurring_weak_link`.
+  - 2026-11-15: D2 SoC voltage, the open instance above: one sample above 1.30 V gave a Warning; DEC-209 needs 10 s
+    above the limit plus the 1 mV resolution in two separate minutes, a brief reading is information at medium
+    confidence, AM5 only, the BIOS update first (fixed, item 250); tests
+    `advice::rules::facts_tests::the_soc_voltage_warns_only_on_a_sustained_excess_on_am5`,
+    `advice::inputs::tests::a_sustained_excess_needs_ten_seconds_in_two_minutes`.
 
 ### BC-2944 A queue between threads emptied only by a step that does not always run
 
@@ -11235,6 +11240,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (fixed, item 249).
   - 2026-11-15: BUILD.defender's exclusions without scope, cost or undo (fixed, item 249); test
     `advice::workload_rules::config_tests::build_defender_puts_the_dev_drive_first_and_scopes_exclusions`.
+  - 2026-11-15: D1's BitLocker step with BitLocker off and no warning that flashes are often one-way; D9 moved modules
+    before the manual and without a static note; D10 advised a tool Perfy cannot see, an item that never cleared
+    (fixed, item 250); tests `advice::rules::facts_tests::d1_names_bitlocker_only_when_a_volume_is_protected`,
+    `d9_puts_the_manual_first_and_names_static`, `d10_gives_a_note_for_a_tool_perfy_cannot_see`.
 
 ### BC-2949 A reading compared with the figure of another quantity
 
@@ -11269,3 +11278,22 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `advice::workload_rules::config_tests::x_hdd_and_x_nvme_read_their_own_devices_episodes`.
 - **Instances**:
   - 2026-11-15: X.hdd, X.nvme and the `nvme_thermal` explanation (fixed, item 249).
+
+### BC-2951 A fact used against what the machine shows, or expired although it cannot change
+
+- **Class**: a platform fact is judged by its age alone: a fixed specification (a processor's official memory speed,
+  a disk model's recording technology, a board's slot preference) expires like a release fact, so its rule loses its
+  note; or a release fact that the inventory contradicts (an installed BIOS newer than the newest release listed) is
+  still used to say "current".
+- **Seen in**: advice review of 0.2.4 (AR-10; 2026-11-14): D1 said "current" for BIOS 1.A93 while the newest in the
+  facts was 1.A90; D2, D6 and D9 would lose their facts after 90 days.
+- **Search**: `Fact::new` in `crates/perfy-analyze/src/advice/facts.rs` and `boards.rs` (which facts are specifications)
+  and the comparisons of an installed version with a fact (`rg -n "confirms_current|listed_installed"
+  crates/perfy-analyze/src/advice`).
+- **Prevention**: `Fact::fixed` for specifications; D1 reports a fact the inventory contradicts as stale and gives the
+  fact's age in the summary when it decides the verdict.
+- **Regression test**: `perfy-analyze`
+  `advice::rules::facts_tests::fixed_specifications_do_not_expire_and_release_facts_keep_their_age`,
+  `d1_reports_a_stale_bios_fact_and_states_the_facts_age`.
+- **Instances**:
+  - 2026-11-15: the memory, SMR and slot facts, and D1's stale BIOS fact (fixed, item 250).

@@ -312,10 +312,21 @@ pub struct SocVoltageSummary {
     /// Highest usable value over the last [`SOC_RECENT_HOURS`] hours of the window; `None` without a usable
     /// sample there (the current state is then unknown).
     pub recent_peak_volts: Option<f64>,
+    /// 250 (DEC-209): the separate minutes in which the reading stayed above the limit plus the sensor's resolution
+    /// ([`SOC_SUSTAINED_ABOVE_MV`]) for [`SOC_SUSTAINED_SECONDS`] consecutive seconds (a minute counts for the run that
+    /// started in it).
+    pub sustained_minutes: u32,
 }
 
 /// Hours at the end of the window that tell whether a SoC voltage peak is still current (BC-590).
 pub const SOC_RECENT_HOURS: i64 = 24;
+/// 250 (DEC-209): a SoC voltage sample counts as above the 1.30 V limit only above the limit plus the series'
+/// resolution of 1 mV, in millivolts.
+pub const SOC_SUSTAINED_ABOVE_MV: f64 = 1301.0;
+/// 250 (DEC-209): consecutive seconds above that make a sustained excess [P]: ten 1 s samples in a row, not one spike.
+pub const SOC_SUSTAINED_SECONDS: u32 = 10;
+/// 250 (DEC-209): separate minutes with a sustained excess before the Warning [P].
+pub const SOC_SUSTAINED_MINUTES: u32 = 2;
 
 /// One hour in microseconds: the unit in which [`SocFold`] keeps or leaves out the SoC voltage samples.
 const SOC_HOUR_US: i64 = 3_600_000_000;
@@ -335,6 +346,12 @@ pub struct SocFold {
     hour_summary: Option<SocVoltageSummary>,
     summary: Option<SocVoltageSummary>,
     hours_left_out: u64,
+    /// 250: the current run of consecutive seconds above the limit: its start (µs), its last second (µs), its length
+    /// and whether it already counted its minute.
+    run: Option<(i64, i64, u32, bool)>,
+    /// The minutes of the hour that held a sustained run, and the last one counted.
+    hour_minutes: u32,
+    last_minute: Option<i64>,
 }
 
 impl SocFold {
@@ -348,7 +365,36 @@ impl SocFold {
             hour_summary: None,
             summary: None,
             hours_left_out: 0,
+            run: None,
+            hour_minutes: 0,
+            last_minute: None,
         }
+    }
+
+    /// 250 (DEC-209): extends the run of seconds above the limit with the sample at `t` (µs) of `v` volts.
+    fn track_run(&mut self, t: i64, v: f64) {
+        const SECOND_US: i64 = 1_000_000;
+        const MINUTE_US: i64 = 60_000_000;
+        if (v * 1000.0).round() <= SOC_SUSTAINED_ABOVE_MV {
+            self.run = None;
+            return;
+        }
+        let run = match self.run {
+            Some((start, last, len, counted)) if t.saturating_sub(last) == SECOND_US => {
+                (start, t, len.saturating_add(1), counted)
+            }
+            _ => (t, t, 1, false),
+        };
+        let (start, last, len, mut counted) = run;
+        if len >= SOC_SUSTAINED_SECONDS && !counted {
+            counted = true;
+            let minute = start.div_euclid(MINUTE_US);
+            if self.last_minute != Some(minute) {
+                self.last_minute = Some(minute);
+                self.hour_minutes = self.hour_minutes.saturating_add(1);
+            }
+        }
+        self.run = Some((start, last, len, counted));
     }
 
     /// One sample, as stored: its value and its usable value (none when flagged IMPLAUSIBLE). The samples of one
@@ -372,6 +418,7 @@ impl SocFold {
         }
         let t = ts.micros();
         let recent = t >= self.recent_from;
+        self.track_run(t, v);
         merge(
             &mut self.hour_summary,
             SocVoltageSummary {
@@ -381,6 +428,7 @@ impl SocFold {
                 peak_volts: v,
                 peak_at: ts,
                 recent_peak_volts: recent.then_some(v),
+                sustained_minutes: 0,
             },
         );
     }
@@ -398,9 +446,13 @@ impl SocFold {
 
     fn close_hour(&mut self) {
         let hour = self.hour_summary.take();
+        let minutes = std::mem::take(&mut self.hour_minutes);
+        self.run = None;
         if std::mem::take(&mut self.hour_impossible) {
             self.hours_left_out = self.hours_left_out.saturating_add(1);
-        } else if let Some(h) = hour {
+        } else if let Some(mut h) = hour {
+            // DEC-181's sane-hour rule holds for the sustained minutes too: a left-out hour gives none.
+            h.sustained_minutes = minutes;
             merge(&mut self.summary, h);
         }
     }
@@ -415,6 +467,7 @@ fn merge(into: &mut Option<SocVoltageSummary>, more: SocVoltageSummary) {
     s.from = Timestamp::from_micros(s.from.micros().min(more.from.micros()));
     s.to = Timestamp::from_micros(s.to.micros().max(more.to.micros()));
     s.seconds = s.seconds.saturating_add(more.seconds);
+    s.sustained_minutes = s.sustained_minutes.saturating_add(more.sustained_minutes);
     if more.peak_volts > s.peak_volts {
         s.peak_volts = more.peak_volts;
         s.peak_at = more.peak_at;
@@ -674,6 +727,36 @@ mod tests {
         assert_eq!((s.peak_volts, s.peak_at), (1.32, at(0, 1)));
         assert_eq!((s.from, s.to, s.seconds), (at(0, 1), at(6, 1), 3));
         assert_eq!(s.recent_peak_volts, Some(1.18));
+    }
+
+    /// 250 (DEC-209): a single sample above 1.30 V and a run shorter than 10 s make no sustained minute; two runs of
+    /// 10 s in two minutes make two; a run inside a left-out hour makes none.
+    #[test]
+    fn a_sustained_excess_needs_ten_seconds_in_two_minutes() {
+        let mut fold = SocFold::new(at(0, 0));
+        clean(&mut fold, 0, 1, 1.35);
+        for s in 100..109 {
+            clean(&mut fold, 0, s, 1.32);
+        }
+        let s = fold.finish().expect("a summary");
+        assert_eq!(s.sustained_minutes, 0, "a spike and 9 s");
+        let mut fold = SocFold::new(at(0, 0));
+        for s in 0..12 {
+            clean(&mut fold, 0, s, 1.33);
+        }
+        for s in 300..310 {
+            clean(&mut fold, 0, s, 1.33);
+        }
+        // At the limit plus the resolution: not above.
+        for s in 600..620 {
+            clean(&mut fold, 0, s, 1.301);
+        }
+        for s in 0..15 {
+            clean(&mut fold, 1, s, 1.40);
+        }
+        fold.push(at(1, 30), Some(0.0), Some(0.0));
+        let s = fold.finish().expect("a summary");
+        assert_eq!(s.sustained_minutes, 2);
     }
 
     /// Nothing usable: no summary.

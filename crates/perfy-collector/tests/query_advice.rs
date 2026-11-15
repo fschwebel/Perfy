@@ -185,12 +185,27 @@ fn advice_text(dir: &Path) -> String {
     String::from_utf8(out.stdout).expect("UTF-8 output")
 }
 
+/// 250 (DEC-209): two runs of 12 consecutive seconds at `volts`, in two separate minutes of the last hour.
+fn sustained(volts: f64) -> Vec<(i64, f64, SampleFlags)> {
+    (288..300)
+        .chain(588..600)
+        .rev()
+        .map(|b| (b, volts, SampleFlags::NONE))
+        .collect()
+}
+
 /// BC-591 and SOC-SANE (DEC-181): an IMPLAUSIBLE sample is not used, and the hour it is in is left out whole (its
-/// 1.50 V with it); the clean hour's peak above the limit is a Warning. `NOW_S` is on the hour, so 7 200 s and more
-/// before it is another hour than the last minute.
+/// 1.50 V with it); 250 (DEC-209): the clean hour's single sample above the limit is information, a sustained excess
+/// is a Warning. `NOW_S` is on the hour, so 7 200 s and more before it is another hour than the last minute.
 #[test]
 fn a_soc_voltage_peak_above_the_limit_is_a_warning_and_an_implausible_sample_is_ignored() {
     let ok = SampleFlags::NONE;
+    let dir = TestDir::new("collector-query-advice-soc-sustained");
+    let text = advice_text(fill_soc(&dir, &sustained(1.33)));
+    assert!(
+        text.contains("D2 Memory profile SoC voltage: alert (Warning"),
+        "{text}"
+    );
     let dir = TestDir::new("collector-query-advice-soc-high");
     let text = advice_text(fill_soc(
         &dir,
@@ -203,8 +218,8 @@ fn a_soc_voltage_peak_above_the_limit_is_a_warning_and_an_implausible_sample_is_
         ],
     ));
     assert!(
-        text.contains("D2 Memory profile SoC voltage: alert (Warning"),
-        "{text}"
+        text.contains("D2 Memory profile SoC voltage: ok (Info"),
+        "a single sample: {text}"
     );
     assert!(text.contains("peak 1.35 V"), "{text}");
     assert!(
@@ -281,8 +296,15 @@ fn a_soc_voltage_peak_older_than_a_day_is_information_when_the_last_day_is_withi
     assert!(!text.contains("SoC voltage: alert"), "{text}");
     assert!(text.contains("(peak 1.05 V)"), "{text}");
 
+    // 250 (DEC-209): a sustained excess 4 days ago and no sample since keeps the Warning.
     let dir = TestDir::new("collector-query-advice-soc-unknown");
-    let text = advice_text(fill_soc(&dir, &[(5 * day, 1.02, ok), (4 * day, 1.38, ok)]));
+    let mut samples = vec![(5 * day, 1.02, ok)];
+    samples.extend(
+        sustained(1.38)
+            .into_iter()
+            .map(|(b, v, f)| (b + 4 * day, v, f)),
+    );
+    let text = advice_text(fill_soc(&dir, &samples));
     assert!(
         text.contains("D2 Memory profile SoC voltage: alert (Warning"),
         "{text}"

@@ -201,7 +201,7 @@ fn post_bios_raises_no_alert_across_the_npu_shift() {
         (Some("on"), Some("off")),
         "paired by index, gpu.1 would be a Resizable BAR regression"
     );
-    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    let item = post_bios(Some(&now), &changes, Timestamp::from_secs(NOW)).expect("a BIOS change");
     assert_eq!(item.state, State::Ok, "{item:?}");
     assert!(item.actions.is_empty(), "{:?}", item.actions);
     assert!(
@@ -226,7 +226,7 @@ fn post_bios_after_the_upgrade_does_not_see_the_npu() {
             snapshot(2, "1.20", "4800 MT/s", true),
         ],
     );
-    let item = post_bios(Some(&now), &changes).expect("a BIOS change");
+    let item = post_bios(Some(&now), &changes, Timestamp::from_secs(NOW)).expect("a BIOS change");
     assert_eq!(item.state, State::Ok, "{item:?}");
     assert!(item.actions.is_empty());
     assert!(

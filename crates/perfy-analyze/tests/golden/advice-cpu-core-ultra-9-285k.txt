@@ -41,7 +41,7 @@ D1 BIOS update: insufficient evidence (Info, cost free)
   Missing:
     - fact newest BIOS for this board (no fact for this board in the facts file)
   Notes:
-    - No microcode fact covers this CPU: Intel's 2024 fix concerns 13th and 14th generation desktop processors.
+    - No microcode fact covers this CPU: Intel's 2024 fix concerns 13th and 14th generation desktop processors with a base power of 65 W or more (K, KF, KS and non-K models); Perfy's table compares only its K and KF models (i5-13600K to i9-14900K), so check Intel's list if this processor is a KS or a 65 W non-K model.
 
 D2 Memory profile (XMP): insufficient evidence (Info, cost free)
   No memory module is in the inventory.

@@ -191,12 +191,45 @@ fn model_line(vendor: Vendor, inv: Inv<'_>, facts: &PlatformFacts) -> Line {
         _ => None,
     };
     match vendor {
-        Vendor::Dell => Line::Unknown,
+        // 250: Dell's business lines use Dell Command | Update; its consumer lines ship SupportAssist.
+        Vendor::Dell => inv.get("system.product").map_or(Line::Unknown, dell_line),
         Vendor::Hp => inv
             .get("system.product")
             .or(fact_model)
             .map_or(Line::Unknown, hp_line),
         Vendor::Lenovo => fact_model.map_or(Line::Unknown, lenovo_line),
+    }
+}
+
+/// 250: a Dell model's line from its product name: Latitude, OptiPlex, Precision and Vostro are business models
+/// (Dell Command | Update); Inspiron, XPS, Alienware and the Dell G series are consumer models (SupportAssist).
+fn dell_line(product: &str) -> Line {
+    let p = product.to_ascii_uppercase();
+    let has = |w: &str| p.split_whitespace().any(|t| t == w);
+    if ["LATITUDE", "OPTIPLEX", "PRECISION", "VOSTRO"]
+        .iter()
+        .any(|w| has(w))
+    {
+        Line::Business
+    } else if ["INSPIRON", "XPS", "ALIENWARE"].iter().any(|w| has(w))
+        || p.starts_with("DELL G")
+        || p.starts_with("G15")
+        || p.starts_with("G16")
+    {
+        Line::Consumer
+    } else {
+        Line::Unknown
+    }
+}
+
+/// 250: whether the tool advised for this vendor and line may be installed without Perfy seeing it (HP Image
+/// Assistant, which runs from any folder; Dell SupportAssist on consumer models, which counts as Dell's tool and
+/// which Perfy does not look for): then no advice, a note.
+fn undetectable(vendor: Vendor, line: Line) -> bool {
+    match vendor {
+        Vendor::Dell => line != Line::Business,
+        Vendor::Hp => line != Line::Consumer,
+        Vendor::Lenovo => false,
     }
 }
 
@@ -211,9 +244,20 @@ fn install_advice(vendor: Vendor, line: Line) -> (String, Option<String>) {
         )
     };
     match (vendor, line) {
-        (Vendor::Dell, _) => (
+        (Vendor::Dell, Line::Business) => (
             format!("Install Dell Command | Update from Dell's support site {WHY}."),
             None,
+        ),
+        (Vendor::Dell, _) => (
+            format!(
+                "Install Dell SupportAssist (consumer models) or Dell Command | Update (business models) from Dell's \
+                 support site {WHY}."
+            ),
+            Some(
+                "Perfy does not look for Dell SupportAssist, which Dell's consumer models ship with: ignore this if \
+                 it is installed."
+                    .to_owned(),
+            ),
         ),
         (Vendor::Hp, Line::Consumer) => (
             format!("Install HP Support Assistant from HP's support site {WHY}."),
@@ -330,7 +374,29 @@ pub fn d10(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
     }
     if present.is_empty() {
         let behind = bios_behind(&mut g, inv, facts);
-        let (action, note) = install_advice(vendor, model_line(vendor, inv, facts));
+        let line = model_line(vendor, inv, facts);
+        let (action, note) = install_advice(vendor, line);
+        // 250 (AR-11): a tool Perfy cannot see may be installed: a note, not advice that never clears.
+        if undetectable(vendor, line) {
+            let mut item = new(
+                State::Ok,
+                &format!(
+                    "No {} update tool that Perfy can see is installed; the tool for this model may be one Perfy \
+                     cannot see.",
+                    vendor.name()
+                ),
+            );
+            item.confidence = Some(ConfidenceClass::Medium);
+            item.why = Some(
+                "the installed programs are read from Windows, but the tool for this model is not one Perfy looks \
+                 for"
+                .to_owned(),
+            );
+            item.notes
+                .push(format!("If no update tool is installed: {action}"));
+            item.notes.extend(note);
+            return g.finish(item);
+        }
         let mut item = new(
             State::Advised,
             &format!(

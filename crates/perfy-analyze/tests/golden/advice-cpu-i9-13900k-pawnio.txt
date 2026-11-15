@@ -1,7 +1,7 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 7 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
 
-D1 BIOS update: advised (Info, cost free, confidence Medium)
+D1 BIOS update: advised (Warning, cost free, confidence Medium)
   Update the BIOS: the processor runs microcode 0x12B, older than 0x12F, the revision Intel released for 13th and 14th generation desktop processors to stop a voltage increase that can make them unstable over time. Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
   Evidence:
     - inventory bios.version: 1836
@@ -18,12 +18,12 @@ D1 BIOS update: advised (Info, cost free, confidence Medium)
     - fact first fixed microcode for this CPU: 0x0000012F, Intel's fix of the voltage increase of 13th and 14th generation desktop processors (2024) (Intel statements of 2024, as of 2026-10-15; unverified: the revision and the list of models are to be confirmed at a facts review)
   Actions:
     1. Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network access; the facts file can be outdated).
-    2. Before flashing, keep the BitLocker recovery key at hand and suspend BitLocker for one reboot (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell).
-    3. Flash the BIOS. The flash may reset the firmware TPM (Intel PTT): the Windows Hello PIN may need to be set up again.
-    4. The flash loads BIOS defaults: re-enable XMP (see Memory profile), Re-Size BAR (see Resizable BAR) and Intel VT-x, which WSL2 and VBS/HVCI need, and restore the fan curves.
+    2. Read the release notes before flashing: BIOS updates are often one-way (many boards refuse to go back to an older version), and a release can reset or remove settings.
+    3. If BitLocker protects a drive, before flashing keep the BitLocker recovery key at hand and suspend BitLocker for one reboot (Suspend-BitLocker -MountPoint C: -RebootCount 1 in an administrator PowerShell).
+    4. Flash the BIOS. The flash may reset the firmware TPM (Intel PTT): the Windows Hello PIN may need to be set up again.
+    5. The flash loads BIOS defaults: re-enable XMP (see Memory profile), Re-Size BAR (see Resizable BAR) and Intel VT-x, which WSL2 and VBS/HVCI need, and restore the fan curves.
   Notes:
     - After the reboot Perfy compares the BIOS and microcode, VBS and HVCI, the GPU BAR size and the configured memory speed with their values before the flash, and says what the flash reset.
-    - The BitLocker state is not in the inventory: follow the BitLocker step if a volume is protected.
 
 D13 Hybrid processor setup: advised (Info, cost free, confidence High)
   Game Mode is off on a processor with P-cores and E-cores: Windows uses Game Mode to keep a game's threads on the P-cores. Confidence high: read from the Windows settings.
