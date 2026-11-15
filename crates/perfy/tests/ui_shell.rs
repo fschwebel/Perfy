@@ -685,6 +685,11 @@ fn the_frames_tile_says_why_nothing_is_captured() {
             value_of(&h, "Summary: Frames: Last capture"),
             format!("Last capture ended {}", profile(look).time(last))
         );
+        // 286: the frame rate of the last 15 minutes stays drawn after the capture ends (switching to Perfy ends it).
+        assert!(
+            h.query_by_label("Summary: Frames: chart").is_some(),
+            "the frame rate chart is gone"
+        );
     }
 }
 

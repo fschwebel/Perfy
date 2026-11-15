@@ -299,7 +299,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 - Frames tile without frames (M5.313): "No capture", the reason ("No game in the foreground" while PresentMon runs:
   a game in the background is not captured; "Frame timing is not installed" while PresentMon reports `NotPresent`,
   T4-UI; otherwise the source's state) and, when the 15-minute ring holds one,
-  "Last capture ended HH:mm:ss".
+  "Last capture ended HH:mm:ss". The 15-minute frame-rate sparkline stays drawn (286): switching to Perfy
+  ends the game's capture, and that is when its graph is looked at.
 - Frame timing card without a capture since the connection (BC-480, LA-03): one weak line, "Frame rate and frame
   times: no capture running: a capture starts when a game is in the foreground", without the frame rows.
 - A series or source without a reading says why (BC-481, LA-01): with its source not Ok, "no reading ·

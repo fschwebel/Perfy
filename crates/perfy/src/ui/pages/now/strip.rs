@@ -716,12 +716,23 @@ fn frames(model: &Model, profile: &FormatProfile) -> Tile {
                 ),
             ));
         }
-        return Tile {
+        // 286: the 15-minute frame rate stays drawn while nothing is captured: switching to Perfy (Alt+Tab) ends the
+        // game's capture, and that is when its graph is looked at; the gap shows when the capture ended.
+        let t = Tile {
             title: "Frames".to_owned(),
             value: NO_CAPTURE.to_owned(),
             secondary,
             ..Tile::default()
         };
+        let points = fps.map(|s| ring(model, s.id)).unwrap_or_default();
+        return with_sparkline(
+            t,
+            (model, profile),
+            Unit::PerSecond,
+            "frame.fps",
+            points,
+            None,
+        );
     }
     let mut secondary = Vec::new();
     if let Some(s) = model.series_of("frame.time.p99").next()
