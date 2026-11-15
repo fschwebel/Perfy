@@ -683,6 +683,67 @@ fn the_thread_snapshots_at_start_and_once_per_burst_of_triggers() {
     assert_eq!(taken.lock().unwrap().len(), 2, "one snapshot for the burst");
 }
 
+/// BC-2944: while the thread is in a snapshot (a read of a slow or stuck device) it takes no trigger; however
+/// many arrive meanwhile, at most one per cause waits in its queue, and they still give their snapshot once the
+/// read returns.
+#[test]
+fn triggers_that_arrive_during_a_snapshot_queue_one_message_per_cause() {
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_secs(100)));
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let (done, wait) = mpsc::channel();
+    let task = spawn_with(
+        clock,
+        Pacing {
+            period: Duration::from_secs(3600),
+            settle: Duration::from_millis(20),
+            max_settle: Duration::from_secs(3600),
+            facts_interval: Duration::from_millis(20),
+        },
+        move |t| {
+            // Every snapshot waits for the test to let it go.
+            let _ = entered_tx.send(());
+            let _ = gate.lock().unwrap().recv();
+            Snapshot::new(t, Vec::new()).unwrap()
+        },
+        move |_| {
+            let _ = done.send(());
+        },
+    )
+    .unwrap();
+    entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the start snapshot is being read");
+    let trigger = task.trigger();
+    for _ in 0..10_000 {
+        trigger.request();
+        trigger.facts_changed();
+    }
+    // The thread is still in the read: every trigger sent is either queued or was left out.
+    let queued = (
+        trigger.queued.event.load(Ordering::SeqCst),
+        trigger.queued.facts.load(Ordering::SeqCst),
+    );
+    assert_eq!(queued, (true, true), "one of each cause waits");
+    release.send(()).unwrap();
+    wait.recv_timeout(Duration::from_secs(10))
+        .expect("start snapshot");
+    // The two queued triggers are read together and give one more snapshot; a third would mean more messages.
+    entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the triggers give a snapshot");
+    release.send(()).unwrap();
+    wait.recv_timeout(Duration::from_secs(10))
+        .expect("burst snapshot");
+    assert!(
+        entered.recv_timeout(Duration::from_millis(300)).is_err(),
+        "20 000 triggers gave one snapshot"
+    );
+    drop(release);
+    drop(task);
+}
+
 /// SG3A-F03: triggers that keep coming faster than the settle time (an agent's facts alternating) do not postpone
 /// the snapshot beyond the maximum wait after the first trigger.
 #[test]

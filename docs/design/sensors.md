@@ -1576,6 +1576,12 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
     lane (EMI) therefore shares group 1 with the fast lane, is LATE after 300 ms and hung after 2 s. The
     supervisor thread runs the assembler and the
     watchdog; lanes wait on the monotonic clock (`SystemTicker`) or a `ManualTicker` in tests.
+  - Queue to the supervisor (BC-2944): the lanes' messages wait in a queue of at most 4 096
+    (`RuntimeConfig::lane_queue`), more than 5 minutes of reports. The supervisor takes none while it is in
+    the sink, which a store with a stalled disk holds it in; a lane that finds the queue full then waits for
+    room, outside any provider call, so no hang is judged and the process does not grow. When the sink takes
+    frames again, the queued reports become frames, the lanes sample their next tick, and the ticks in between
+    are counted as skipped (`skipped_ticks`). The queue was unbounded before.
   - Waits (item 255): no thread of the runtime wakes up on a fixed time-out. A lane sleeps until its next tick
     is due (one sleep per tick; it woke every 100 ms before), and reads the clock again after at most 5 s
     (`SystemTicker::RECHECK`), which bounds how late a tick runs when time passed that the sleep did not count

@@ -32,7 +32,7 @@ use perfy_win::netpath::{self, NotLocal};
 use perfy_win::{display, pci, reg, secdesc, sha256, vendor, volume};
 use std::os::windows::io::AsHandle;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -1230,32 +1230,67 @@ enum Message {
     Stop,
 }
 
+/// Which triggers wait in the thread's queue, unread: one flag per cause (BC-2944). The thread takes no message
+/// while it reads a snapshot, and a read of a slow or stuck device has no bound, so a trigger is queued only
+/// when none of its cause waits already: the queue holds at most one trigger per cause, however many device
+/// notifications and fact changes arrive meanwhile. Nothing is lost by that: the thread dates a trigger by the
+/// time it reads it, so several read together count as one.
+#[derive(Debug, Default)]
+struct Queued {
+    event: AtomicBool,
+    facts: AtomicBool,
+}
+
+impl Queued {
+    fn of(&self, cause: Cause) -> &AtomicBool {
+        match cause {
+            Cause::Event => &self.event,
+            Cause::Facts => &self.facts,
+        }
+    }
+}
+
 /// Requests an inventory snapshot (resume, device change, agent facts); cloneable and usable from any thread.
 #[derive(Clone)]
-pub struct InventoryTrigger(mpsc::Sender<Message>);
+pub struct InventoryTrigger {
+    sender: mpsc::Sender<Message>,
+    queued: Arc<Queued>,
+}
 
 impl InventoryTrigger {
     /// Requests a snapshot after an OS event (resume, device change).
     pub fn request(&self) {
-        let _ = self.0.send(Message::Trigger(Cause::Event));
+        self.send(Cause::Event);
     }
 
     /// Requests a snapshot after a change of the console session agent's facts: at most one such snapshot per
     /// [`Pacing::facts_interval`] (SG3AR-F02); a change within it goes into the next allowed snapshot.
     pub fn facts_changed(&self) {
-        let _ = self.0.send(Message::Trigger(Cause::Facts));
+        self.send(Cause::Facts);
+    }
+
+    fn send(&self, cause: Cause) {
+        // Already queued and unread: the thread will date it no earlier than now.
+        if self.queued.of(cause).swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.sender.send(Message::Trigger(cause));
     }
 }
 
 /// The inventory thread; dropping it stops the thread after the snapshot in progress.
 pub struct InventoryTask {
     sender: mpsc::Sender<Message>,
+    queued: Arc<Queued>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl InventoryTask {
     pub fn trigger(&self) -> InventoryTrigger {
-        InventoryTrigger(self.sender.clone())
+        InventoryTrigger {
+            sender: self.sender.clone(),
+            queued: Arc::clone(&self.queued),
+        }
     }
 }
 
@@ -1370,6 +1405,7 @@ trait Waiter {
 
 struct ChannelWaiter {
     receiver: mpsc::Receiver<Message>,
+    queued: Arc<Queued>,
     start: std::time::Instant,
 }
 
@@ -1380,7 +1416,12 @@ impl Waiter for ChannelWaiter {
 
     fn wait(&mut self, timeout: Duration) -> Option<Message> {
         match self.receiver.recv_timeout(timeout) {
-            Ok(m) => Some(m),
+            Ok(Message::Trigger(cause)) => {
+                // Read: a trigger of this cause that comes from now on is queued again.
+                self.queued.of(cause).store(false, Ordering::SeqCst);
+                Some(Message::Trigger(cause))
+            }
+            Ok(Message::Stop) => Some(Message::Stop),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => Some(Message::Stop),
         }
@@ -1430,17 +1471,21 @@ pub fn spawn_with(
     sink: impl FnMut(Snapshot) + Send + 'static,
 ) -> std::io::Result<InventoryTask> {
     let (sender, receiver) = mpsc::channel();
+    let queued = Arc::new(Queued::default());
+    let thread_queued = Arc::clone(&queued);
     let thread = std::thread::Builder::new()
         .name("perfy-inventory".to_owned())
         .spawn(move || {
             let mut waiter = ChannelWaiter {
                 receiver,
+                queued: thread_queued,
                 start: std::time::Instant::now(),
             };
             run(&mut waiter, pacing, &*clock, take, sink);
         })?;
     Ok(InventoryTask {
         sender,
+        queued,
         thread: Some(thread),
     })
 }

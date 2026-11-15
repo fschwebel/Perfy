@@ -57,6 +57,12 @@
 //! - Stop: the lanes finish their current call and exit, pending frames are flushed to the sink and the sink
 //!   is handed back (the host then shuts its writer down). A lane still in a call after the stop timeout
 //!   (2 s) is abandoned and counted, so that a stuck slow provider does not hold the stop for up to 60 s.
+//! - Queue (BC-2944): the lanes' messages to the supervisor wait in a queue of at most `lane_queue` (4 096)
+//!   messages. The supervisor takes none while it is in the sink (a store whose disk stalls holds it there), so
+//!   a lane that finds the queue full waits for room, outside any provider call (no hang is judged): the
+//!   sampling stops at that bound instead of growing the process without limit. When the sink takes frames
+//!   again the queued reports become frames, the lanes go on with their next tick, and the ticks missed are
+//!   counted in [`RuntimeStats::skipped_ticks`].
 //! - Waits (item 255): no thread of the runtime wakes up on a fixed time-out. A lane sleeps until its next tick
 //!   ([`crate::schedule::SystemTicker`]); the supervisor sleeps until a lane message, a wake-up (a lifecycle
 //!   event queued, the stop requested) or the first deadline of its own work (a frame to close, a call to
@@ -77,7 +83,7 @@ use perfy_model::time::{Clock, QpcInstant, TickGrid, Timestamp, qpc_micros_betwe
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -195,6 +201,12 @@ pub struct RuntimeConfig {
     /// everything else wakes it; this bound keeps a wake-up missed by mistake from stopping it for longer, at
     /// one wake-up per `idle_wait` of a runtime with nothing to do.
     pub idle_wait: Duration,
+    /// The most lane messages (reports, descriptions, notices) that wait for the supervisor (BC-2944). A lane
+    /// that finds the queue full waits for room, outside any provider call: while the sink takes no frame (a
+    /// store whose disk stalls) the sampling stops at this bound instead of letting the process grow, and the
+    /// ticks missed meanwhile are counted as skipped once the sink takes frames again. At 12 reports per second
+    /// this is more than 5 minutes of reports, some tens of MB at most.
+    pub lane_queue: usize,
     /// How long `stop()` waits for the lanes to finish their current call before abandoning them.
     pub stop_timeout: Duration,
     /// After a Suspend, a Resume is assumed when none arrived within this much awake time.
@@ -229,6 +241,7 @@ impl Default for RuntimeConfig {
             max_sink_panics: 10,
             poll: Duration::from_millis(20),
             idle_wait: Duration::from_secs(2),
+            lane_queue: 4096,
             stop_timeout: Duration::from_secs(2),
             suspend_timeout_us: 60_000_000,
         }
@@ -346,11 +359,11 @@ struct EventLog {
     /// calls no further provider before it reads the Hold from the log.
     hold_queued: AtomicBool,
     /// The supervisor's queue, for [`EventLog::wake_supervisor`].
-    waker: Sender<Msg>,
+    waker: SyncSender<Msg>,
 }
 
 impl EventLog {
-    fn new(waker: Sender<Msg>) -> EventLog {
+    fn new(waker: SyncSender<Msg>) -> EventLog {
         EventLog {
             events: Mutex::default(),
             handled: Mutex::default(),
@@ -364,8 +377,10 @@ impl EventLog {
     /// reads the log and the stop flag every 20 ms). Called after an event is queued and after the stop flag is
     /// raised; a supervisor that is not asleep finds the message in its queue and looks once more.
     fn wake_supervisor(&self) {
-        // The receiver is gone only once the supervisor has ended.
-        let _ = self.waker.send(Msg::Wake);
+        // Never waits (the caller may be a power or service-control callback). A full queue needs no wake-up:
+        // the supervisor is not asleep with messages to take, and it reads the log and the stop flag after
+        // them. The receiver is gone only once the supervisor has ended.
+        let _ = self.waker.try_send(Msg::Wake);
     }
 
     fn since(&self, cursor: &mut usize) -> Vec<RuntimeEvent> {
@@ -490,7 +505,8 @@ struct LaneEnv {
     ticker: Arc<dyn Ticker>,
     stop: Arc<AtomicBool>,
     events: Arc<EventLog>,
-    tx: Sender<Msg>,
+    /// The supervisor's queue, of at most `config.lane_queue` messages: a send waits while it is full.
+    tx: SyncSender<Msg>,
     config: RuntimeConfig,
 }
 
@@ -1964,7 +1980,8 @@ fn start_inner<S: FrameSink + 'static>(
         config.off_tick_us,
         config.budgets,
     );
-    let (tx, rx) = mpsc::channel();
+    // Bounded (BC-2944): the supervisor does not take messages while it is in the sink, and the lanes go on.
+    let (tx, rx) = mpsc::sync_channel(config.lane_queue.max(1));
     let stop = Arc::new(AtomicBool::new(false));
     let descs = registration
         .providers
@@ -2143,6 +2160,7 @@ mod tests {
     use perfy_model::status::SourceStatus;
     use perfy_model::time::ManualClock;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::Sender;
 
     const S: i64 = 1_000_000;
     const T0: i64 = 1_790_157_600 * S;

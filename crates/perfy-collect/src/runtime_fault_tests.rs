@@ -1742,3 +1742,141 @@ fn a_failed_start_logs_a_lane_abandoned_in_a_call() {
         lock(&logs)
     );
 }
+
+/// A sink that takes frames while its valve is open and holds the supervisor in `frame()` while it is closed (a
+/// store whose queue is full because its disk stalls, and which works again later).
+struct ValveSink {
+    open: Arc<(Mutex<bool>, Condvar)>,
+    /// The ticks of the frames taken, in seconds after T0.
+    taken: Arc<Mutex<Vec<i64>>>,
+}
+
+impl FrameSink for ValveSink {
+    fn frame(&mut self, frame: GroupFrame) -> Result<(), SinkError> {
+        let (state, changed) = &*self.open;
+        let mut open = lock(state);
+        while !*open {
+            open = changed.wait(open).unwrap_or_else(|p| p.into_inner());
+        }
+        drop(open);
+        lock(&self.taken).push((frame.tick.micros() - T0) / S);
+        Ok(())
+    }
+}
+
+/// What [`stalled_sink`] measured.
+struct Stall {
+    /// `sample()` calls while the sink took no frame, over [`STALLED_TICKS`] ticks.
+    calls_while_stalled: usize,
+    /// The ticks of the frames the sink took, in seconds after T0.
+    taken: Vec<i64>,
+    stats: RuntimeStats,
+}
+
+/// Ticks that pass while the sink of [`stalled_sink`] takes no frame.
+const STALLED_TICKS: i64 = 30;
+/// The queue bound of [`stalled_sink`].
+const SMALL_QUEUE: usize = 4;
+
+/// BC-2944. One provider at 1 s and a queue of [`SMALL_QUEUE`] messages: the sink takes the frame of tick 1,
+/// then no frame while [`STALLED_TICKS`] ticks pass, then frames again for one more tick.
+fn stalled_sink() -> Stall {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let a = script(
+        "a",
+        1,
+        Box::new(move |ctx, out| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            out.put(0, (ctx.tick.micros() - T0) as f64 / S as f64);
+            Ok(())
+        }),
+    );
+    let mut registrar = MemRegistrar::default();
+    let registration =
+        register(vec![Box::new(a) as Box<dyn Provider>], &mut registrar).expect("register");
+    let open = Arc::new((Mutex::new(true), Condvar::new()));
+    let taken = Arc::new(Mutex::new(Vec::new()));
+    let clock = Arc::new(ManualClock::new(at(400_000)));
+    let ticker = Arc::new(ManualTicker::new(Arc::clone(&clock)));
+    let config = RuntimeConfig {
+        lane_queue: SMALL_QUEUE,
+        ..RuntimeConfig::default()
+    };
+    let handle = start_with(
+        registration,
+        clock as Arc<dyn Clock>,
+        Arc::clone(&ticker) as Arc<dyn Ticker>,
+        ValveSink {
+            open: Arc::clone(&open),
+            taken: Arc::clone(&taken),
+        },
+        config,
+        RuntimeOptions::default(),
+    )
+    .expect("start");
+    let took = |ticks: usize| {
+        let start = Instant::now();
+        while lock(&taken).len() < ticks {
+            assert!(start.elapsed() < WAIT, "{:?}", lock(&taken));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let set_valve = |to: bool| {
+        *lock(&open.0) = to;
+        open.1.notify_all();
+    };
+    assert!(ticker.wait_for_idle(1, WAIT));
+    ticker.advance_micros(600_000);
+    took(1);
+    set_valve(false);
+    for _ in 0..STALLED_TICKS {
+        // The lane is idle again after its tick, or it waits for room in the queue and never is.
+        let _ = ticker.wait_for_idle(1, Duration::from_millis(100));
+        ticker.advance_micros(S);
+    }
+    let _ = ticker.wait_for_idle(1, Duration::from_millis(100));
+    let calls_while_stalled = calls.load(Ordering::SeqCst) - 1;
+    set_valve(true);
+    // The lane finishes the tick it was held in, then waits for the next one.
+    assert!(ticker.wait_for_idle(1, WAIT), "the lane goes on");
+    ticker.advance_micros(S);
+    let after = lock(&taken).len();
+    took(after + 1);
+    assert!(ticker.wait_for_idle(1, WAIT));
+    let stopped = handle.stop().expect("stop");
+    Stall {
+        calls_while_stalled,
+        taken: lock(&taken).clone(),
+        stats: stopped.stats,
+    }
+}
+
+/// BC-2944: while the sink takes no frame, the lane samples until the queue is full and then no more, however
+/// long the stall lasts. The supervisor holds at most the report that woke it and a queue of [`SMALL_QUEUE`]
+/// taken with it, the queue holds [`SMALL_QUEUE`] more, and the lane waits for room with one.
+#[test]
+fn a_sink_that_takes_no_frame_stops_the_sampling_at_the_queue_bound() {
+    let stall = stalled_sink();
+    assert!(
+        stall.calls_while_stalled <= 2 * SMALL_QUEUE + 2,
+        "{} calls over {STALLED_TICKS} ticks",
+        stall.calls_while_stalled
+    );
+}
+
+/// BC-2944: once the sink takes frames again, what was queued becomes frames, the next tick is sampled, and
+/// the ticks in between are counted as skipped.
+#[test]
+fn after_a_stalled_sink_the_sampling_goes_on_and_the_missed_ticks_are_counted() {
+    let stall = stalled_sink();
+    let last = 1 + STALLED_TICKS + 1;
+    assert_eq!(stall.taken.last(), Some(&last), "{:?}", stall.taken);
+    let sampled = i64::try_from(stall.taken.len()).expect("few");
+    assert_eq!(
+        stall.stats.skipped_ticks,
+        u64::try_from(last - sampled).expect("positive"),
+        "every tick is a frame or a skipped tick: {:?}",
+        stall.taken
+    );
+}
