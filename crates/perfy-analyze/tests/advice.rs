@@ -971,6 +971,9 @@ fn cpu_telemetry_gives_the_power_limit_and_integrated_graphics_advice() {
             to: ts(0),
             active_seconds: 9 * 3600,
             mean_3d: 0.001,
+            mean_video: Some(0.0),
+            mean_compute: Some(0.0),
+            busy_days: 0,
         }],
         ..CpuTelemetry::default()
     };
@@ -1051,7 +1054,11 @@ fn day_0_texts_on_other_cpus_never_name_what_the_family_lacks() {
             to: ts(0),
             active_seconds: 9 * 3600,
             mean_3d: 0.0,
+            mean_video: Some(0.0),
+            mean_compute: Some(0.0),
+            busy_days: 0,
         }],
+        ac: None,
     };
     let check = |name: &str, forbidden: &[&str], cpu: &CpuTelemetry| {
         let a = evaluate_with(

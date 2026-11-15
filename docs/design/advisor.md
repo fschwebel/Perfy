@@ -435,6 +435,13 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   seconds whose `label.state` is not IDLE. On the reference desktop D12 gives a verdict once the store holds an hour of such
   seconds with the integrated GPU's `gpu.util.3d` (2.0 GiB reserved); without the labels it stays insufficient
   evidence.
+- Video and compute use (249, AR-09): the collector also reads the adapter's `gpu.util.video_codec` and
+  `gpu.util.compute` over the same in-use seconds (`IgpuUse::mean_video`, `mean_compute`; `None` without the series)
+  and counts the days of use: UTC days with 60 s or more in which any of the three engines was at 5 % or more
+  (`IgpuUse::busy_days`, `IGPU_BUSY_*` [P]). Any engine at 1 % or more on average, or use on 2 days or more, keeps the
+  integrated graphics (ok, the in-use text): encoding or decoding on them (a recording, a transcode) is use. The
+  advice needs all three idle; its confidence is at most medium (a program or a screen that needs them later is not
+  known), and its summary says "video and compute use not recorded" when those series were not read.
 
 ### D13 Hybrid processor setup
 
@@ -446,22 +453,33 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   threads on the P-cores. Confidence high: read from the Windows settings." with one step per finding. Ok with Game
   Mode on and another plan. Not applicable with one core type (the text names no core type). Insufficient evidence
   when the core types or the settings are not in the inventory; the Power saver plan alone is enough to advise.
+- Game use and AC power (249, AR-06): the settings matter for games, so with workload labels that show no GAME second in
+  the 30-day window (`WorkloadUse::game_seconds` 0) the findings are information ("... but no game ran in the last 30
+  days ... nothing to change now") with the steps as a note "If you play games on this PC: ..."; without labels the
+  item stays advised with a note that Perfy cannot tell yet. On a laptop (`rules::is_laptop`) that ran on battery more
+  than on AC power over the last 7 days (`CpuTelemetry::ac`, from `power.ac`), the Power saver plan and the Best power
+  efficiency mode save the battery as designed: they are a note (plug in and choose another mode for a game), not
+  advice; Game Mode off is still advised.
 
 ### D14 Power limits
 
 - CS-C3, decision CS-D7 option a. Inputs: `cpu.vendor` (else the name), `CpuTelemetry::power_limits`: the latest
   `cpu.pl1.limit`, `cpu.pl2.limit` and `cpu.pl1.time` of the window and the seconds with `cpu.throttle` (the broker
-  read the package registers; cpu-support.md §4.3), and the CPU facts table's figure: the 2024 default profile on
-  13th and 14th generation, else the maximum turbo power.
+  read the package registers; cpu-support.md §4.3), and the CPU facts table's figures per limit
+  (`CpuSpec::intel_figures_w`, 249): the 2024 default profile (Intel Default Settings) on 13th and 14th generation,
+  else the processor base power for PL1 and the maximum turbo power for PL2 (PL1 was compared with the turbo figure
+  before 249, so a board running PL1 at the turbo power passed). The figure names "Intel Default Settings" and the step
+  selects that profile, never the Baseline profile below it; no value to type.
 - Not applicable on a laptop (a laptop row of the CPU table, or `rules::is_laptop`, 249 AR-07: the PC maker sets the
   limits). Not applicable on AMD (or any other vendor) and on Intel without broker data: most Intel machines have no PawnIO,
   and an always-present insufficient-evidence card would be noise. Advised (Info; cost "-", BIOS settings the user
   decides) when PL1 or PL2 exceeds Intel's figure by more than 0.5 W, or reads 4000 W or more (no effective limit):
-  "The board sets PL1 and PL2 to 4095 W, no effective power limit; Intel's default for the Core i9-13900K is 253 W
-  for both (default profile, Intel, 2024): without a limit the processor draws as much power as its cooling and
-  temperature allow, and on this generation Intel advises its default profile for stability. The limits are BIOS
-  settings; Perfy does not change them. Confidence medium: ..." Confidence Medium when the text names the table's
-  unverified figure, High for "no effective limit" without a row. Ok within the figure. Insufficient evidence
+  "The board sets PL1 and PL2 to 4095 W, no effective power limit; Intel Default Settings for the Core i9-13900K is
+  253 W for both (Intel's default profile, 2024): without a limit the processor draws as much power as its cooling
+  and temperature allow, and on this generation Intel advises its default profile for stability. The limits are BIOS
+  settings; Perfy does not change them. Confidence medium: ..." Confidence Medium: the table's figures are unverified,
+  and "no effective limit" without a row rests on the register alone (249: the board may enforce a limit Perfy does
+  not read). Ok within the figure. Insufficient evidence
   without the vendor, without a usable limit, or with a limit below 4000 W and no figure for the model. An absent
   limit is never read as "no limit" (not read and disabled look the same).
 - Warning instead of Info on the 13th and 14th generation models once a facts review confirms the figures

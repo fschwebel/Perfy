@@ -72,6 +72,9 @@ fn igpu(active_seconds: u64, mean_3d: f64) -> IgpuUse {
         to: ts(0),
         active_seconds,
         mean_3d,
+        mean_video: Some(0.0),
+        mean_compute: Some(0.0),
+        busy_days: 0,
     }
 }
 
@@ -110,14 +113,15 @@ fn d12_advises_giving_back_an_unused_reservation() {
         (
             Severity::Info,
             Some(super::super::Cost::Free),
-            Some(ConfidenceClass::High)
+            Some(ConfidenceClass::Medium)
         )
     );
     assert_eq!(
         full(&item),
         "The integrated graphics reserve 2.0 GiB of the 32.0 GiB of RAM (Windows can use 29.8 GiB): this memory \
-         is set aside at start-up, and the integrated graphics did almost no work in 7 days (0.2 % of 6.0 h of \
-         active time). Confidence high: the reservation is read from the graphics driver."
+         is set aside at start-up, and the integrated graphics did almost no 3D, video and compute work in 7 days \
+         (0.2 % of 6.0 h of active time). Confidence medium: the reservation is read from the graphics driver and \
+         the use is measured, but whether a program or a screen needs the integrated graphics later is not known."
     );
     assert!(item.actions[0].contains("UMA frame buffer size"));
     assert_eq!(
@@ -285,6 +289,50 @@ fn d12_takes_no_absurd_use_or_memory_as_evidence() {
     );
 }
 
+/// 249 (AR-09): integrated graphics busy encoding or computing are in use although their 3D engine idles; so are
+/// graphics used on several days. Only all three engines idle give the advice, at medium confidence.
+#[test]
+fn d12_counts_video_and_compute_use_and_recurring_use() {
+    let s = snap(APU_AND_CARD);
+    let t = Telemetry::default();
+    let encoding = IgpuUse {
+        mean_video: Some(0.2),
+        ..igpu(6 * 3600, 0.002)
+    };
+    assert_eq!(d12(Inv(Some(&s)), &t, &[encoding]).state, State::Ok);
+    let computing = IgpuUse {
+        mean_compute: Some(0.05),
+        ..igpu(6 * 3600, 0.002)
+    };
+    assert_eq!(d12(Inv(Some(&s)), &t, &[computing]).state, State::Ok);
+    let recurring = IgpuUse {
+        busy_days: 3,
+        ..igpu(6 * 3600, 0.002)
+    };
+    assert_eq!(d12(Inv(Some(&s)), &t, &[recurring]).state, State::Ok);
+    let idle = d12(Inv(Some(&s)), &t, &[igpu(6 * 3600, 0.002)]);
+    assert_eq!(idle.state, State::Advised);
+    assert_eq!(idle.confidence, Some(ConfidenceClass::Medium));
+    assert!(
+        idle.summary.contains("3D, video and compute work"),
+        "{}",
+        idle.summary
+    );
+    let unread = IgpuUse {
+        mean_video: None,
+        mean_compute: None,
+        ..igpu(6 * 3600, 0.002)
+    };
+    let item = d12(Inv(Some(&s)), &t, &[unread]);
+    assert_eq!(item.state, State::Advised);
+    assert!(
+        item.summary.contains("video and compute use not recorded"),
+        "{}",
+        item.summary
+    );
+    no_problems(&item);
+}
+
 // --- D13 --------------------------------------------------------------------------------------------------
 
 const HYBRID: &[(&str, &str)] = &[
@@ -296,10 +344,87 @@ const HYBRID: &[(&str, &str)] = &[
     ("game_mode", "on"),
 ];
 
+/// D13 without workload labels and without a power-source reading.
+fn d13_inv(inv: Inv<'_>) -> Item {
+    d13(inv, &Telemetry::default(), None)
+}
+
+fn with_games(game_seconds: u64) -> Telemetry {
+    Telemetry {
+        workload_use: Some(crate::advice::inputs::WorkloadUse {
+            game_seconds,
+            ..Default::default()
+        }),
+        ..Telemetry::default()
+    }
+}
+
+/// 249 (AR-06): the settings matter for games: with labels that show no game they are information, with a note of
+/// the steps; with games they are advised.
+#[test]
+fn d13_advises_power_settings_only_when_games_ran() {
+    let saver = with(
+        HYBRID,
+        &[("power.plan", "Power saver"), ("game_mode", "off")],
+    );
+    let none = d13(Inv(Some(&saver)), &with_games(0), None);
+    assert_eq!(none.state, State::Ok, "{}", none.summary);
+    assert!(none.summary.contains("no game ran"), "{}", none.summary);
+    assert!(none.actions.is_empty());
+    assert!(
+        none.notes
+            .iter()
+            .any(|n| n.starts_with("If you play games"))
+    );
+    no_problems(&none);
+    let played = d13(Inv(Some(&saver)), &with_games(3600), None);
+    assert_eq!(played.state, State::Advised);
+    assert_eq!(played.actions.len(), 2);
+}
+
+/// 249 (AR-06): on a laptop that runs on battery most of the time, Power saver saves the battery as designed: a note,
+/// not advice; on AC power it stays advice.
+#[test]
+fn d13_on_a_laptop_on_battery_leaves_the_power_saver_plan_alone() {
+    use crate::advice::inputs::AcPower;
+    let laptop = with(
+        HYBRID,
+        &[
+            ("power.plan", "Power saver"),
+            ("power.plan_guid", ""),
+            ("system.lid", "yes"),
+        ],
+    );
+    let battery = AcPower {
+        on_ac_seconds: 3600,
+        on_battery_seconds: 20 * 3600,
+    };
+    let item = d13(Inv(Some(&laptop)), &with_games(3600), Some(&battery));
+    assert_eq!(item.state, State::Ok, "{}", item.summary);
+    assert!(
+        item.summary
+            .contains("the Power saver plan is active on battery"),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.notes
+            .iter()
+            .any(|n| n.contains("ran on battery most of the time"))
+    );
+    no_problems(&item);
+    let plugged = AcPower {
+        on_ac_seconds: 20 * 3600,
+        on_battery_seconds: 3600,
+    };
+    let item = d13(Inv(Some(&laptop)), &with_games(3600), Some(&plugged));
+    assert_eq!(item.state, State::Advised);
+}
+
 #[test]
 fn d13_advises_game_mode_and_a_plan_that_keep_games_on_the_p_cores() {
     let off = with(HYBRID, &[("game_mode", "off")]);
-    let item = d13(Inv(Some(&off)));
+    let item = d13_inv(Inv(Some(&off)));
     assert_eq!(
         (item.state, item.severity),
         (State::Advised, Severity::Info)
@@ -322,7 +447,7 @@ fn d13_advises_game_mode_and_a_plan_that_keep_games_on_the_p_cores() {
             ("power.mode", "best_power_efficiency"),
         ],
     );
-    let item = d13(Inv(Some(&saver)));
+    let item = d13_inv(Inv(Some(&saver)));
     assert_eq!(item.state, State::Advised);
     assert!(
         item.summary.starts_with(
@@ -338,7 +463,7 @@ fn d13_advises_game_mode_and_a_plan_that_keep_games_on_the_p_cores() {
 
 #[test]
 fn d13_passes_with_game_mode_on_and_the_balanced_plan() {
-    let item = d13(Inv(Some(&snap(HYBRID))));
+    let item = d13_inv(Inv(Some(&snap(HYBRID))));
     assert_eq!(item.state, State::Ok);
     assert_eq!(
         item.summary,
@@ -360,7 +485,7 @@ fn d13_on_an_amd_part_with_two_core_types_uses_neutral_names() {
         ("power.plan", "Power saver"),
         ("game_mode", "off"),
     ];
-    let item = d13(Inv(Some(&snap(&amd))));
+    let item = d13_inv(Inv(Some(&snap(&amd))));
     assert_eq!(item.state, State::Advised);
     assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
     assert_eq!(
@@ -371,7 +496,7 @@ fn d13_on_an_amd_part_with_two_core_types_uses_neutral_names() {
          on this processor's two core types is known from Intel's hybrid processors only."
     );
     let ok = with(&amd, &[("power.plan", "Balanced"), ("game_mode", "on")]);
-    let item = d13(Inv(Some(&ok)));
+    let item = d13_inv(Inv(Some(&ok)));
     assert_eq!(item.state, State::Ok);
     assert!(
         item.summary
@@ -404,7 +529,7 @@ fn d13_does_not_apply_to_one_core_type() {
         &[("cpu.hybrid", "no"), ("game_mode", "off")][..],
         &[("cpu.pkg0.ccd0.kind", "cores"), ("game_mode", "off")][..],
     ] {
-        let item = d13(Inv(Some(&snap(pairs))));
+        let item = d13_inv(Inv(Some(&snap(pairs))));
         assert_eq!(item.state, State::NotApplicable, "{pairs:?}");
         assert!(!item.summary.contains("P-core") && !item.summary.contains("E-core"));
         no_problems(&item);
@@ -416,7 +541,7 @@ fn d13_does_not_apply_to_one_core_type() {
         ("power.plan", "Balanced"),
     ]);
     assert_eq!(
-        d13(Inv(Some(&kinds))).state,
+        d13_inv(Inv(Some(&kinds))).state,
         State::Advised,
         "hybrid by its group kinds"
     );
@@ -425,17 +550,17 @@ fn d13_does_not_apply_to_one_core_type() {
 #[test]
 fn d13_lacks_evidence_without_the_core_types_or_the_settings() {
     let unknown = snap(&[("cpu.name", "Some CPU"), ("game_mode", "off")]);
-    let item = d13(Inv(Some(&unknown)));
+    let item = d13_inv(Inv(Some(&unknown)));
     assert_eq!(item.state, State::InsufficientEvidence);
     assert_eq!(item.missing, ["inventory cpu.hybrid"]);
     let no_game_mode = with(HYBRID, &[("game_mode", "")]);
-    let item = d13(Inv(Some(&no_game_mode)));
+    let item = d13_inv(Inv(Some(&no_game_mode)));
     assert_eq!(item.state, State::InsufficientEvidence);
     assert_eq!(item.missing, ["inventory game_mode"]);
     let odd = with(HYBRID, &[("cpu.hybrid", "maybe")]);
-    assert_eq!(d13(Inv(Some(&odd))).state, State::InsufficientEvidence);
+    assert_eq!(d13_inv(Inv(Some(&odd))).state, State::InsufficientEvidence);
     let saver_without_game_mode = with(HYBRID, &[("game_mode", ""), ("power.plan", "Power saver")]);
-    let item = d13(Inv(Some(&saver_without_game_mode)));
+    let item = d13_inv(Inv(Some(&saver_without_game_mode)));
     assert_eq!(
         item.state,
         State::Advised,
@@ -474,16 +599,18 @@ fn d14_says_when_the_board_sets_no_effective_limit() {
     assert_eq!(item.cost, None, "information on BIOS settings");
     assert_eq!(
         full(&item),
-        "The board sets PL1 and PL2 to 4095 W, no effective power limit; Intel's default for the Core i9-13900K is \
-         253 W for both (default profile, Intel, 2024): without a limit the processor draws as much power as its \
-         cooling and temperature allow, and on this generation Intel advises its default profile for stability. \
-         The limits are BIOS settings; Perfy does not change them. Confidence medium: the limits are read from \
-         the processor; Intel's figures for the model are not yet checked at Intel's pages."
+        "The board sets PL1 and PL2 to 4095 W, no effective power limit; Intel Default Settings for the Core \
+         i9-13900K is 253 W for both (Intel's default profile, 2024): without a limit the processor draws as much \
+         power as its cooling and temperature allow, and on this generation Intel advises its default profile for \
+         stability. The limits are BIOS settings; Perfy does not change them. Confidence medium: the limits are \
+         read from the processor; Intel's figures for the model are not yet checked at Intel's pages."
     );
     assert!(item.evidence.iter().any(|e| e.value.contains("unverified")));
-    // ADVICE-ACTION: the advice has its BIOS step, without a value to type.
+    // ADVICE-ACTION: the advice has its BIOS step, without a value to type; 249: the profile at the figure, never
+    // the Baseline profile below it.
     assert_eq!(item.actions.len(), 1, "{:?}", item.actions);
-    assert!(item.actions[0].contains("Intel default power profile"));
+    assert!(item.actions[0].contains("select Intel Default Settings"));
+    assert!(!item.actions[0].contains("Baseline"));
     no_problems(&item);
     let above = d14(Inv(Some(&s)), Some(&limits(Some(253.0), Some(320.0))));
     assert_eq!(above.state, State::Advised);
@@ -555,19 +682,48 @@ fn d14_passes_within_intels_figure() {
     assert_eq!(item.state, State::Ok);
     assert_eq!(
         full(&item),
-        "The board sets PL1 to 125 W and PL2 to 253 W, within Intel's default for the Core i9-13900K, 253 W for \
-         both (default profile, Intel, 2024): nothing to change. Confidence medium: the limits are read from the \
-         processor; Intel's figures for the model are not yet checked at Intel's pages."
+        "The board sets PL1 to 125 W and PL2 to 253 W, within Intel Default Settings for the Core i9-13900K, 253 W \
+         for both (Intel's default profile, 2024): nothing to change. Confidence medium: the limits are read from \
+         the processor; Intel's figures for the model are not yet checked at Intel's pages."
     );
     let alder = snap(&[("cpu.name", "12th Gen Intel(R) Core(TM) i9-12900KF")]);
-    let item = d14(Inv(Some(&alder)), Some(&limits(Some(241.0), Some(241.0))));
+    let item = d14(Inv(Some(&alder)), Some(&limits(Some(125.0), Some(241.0))));
     assert_eq!(
         item.state,
         State::Ok,
-        "the maximum turbo power of a 12th generation part"
+        "the base power and the maximum turbo power of a 12th generation part"
     );
     assert!(item.summary.contains("Core i9-12900KF"), "{}", item.summary);
     no_problems(&item);
+}
+
+/// 249: PL1 was compared with the maximum turbo power, so a 12th generation board running PL1 at 241 W passed. PL1 is
+/// compared with the base power (125 W) where Intel gives no default profile; the step names both figures.
+#[test]
+fn d14_compares_pl1_with_the_base_power() {
+    let alder = snap(&[("cpu.name", "12th Gen Intel(R) Core(TM) i9-12900K")]);
+    let item = d14(Inv(Some(&alder)), Some(&limits(Some(241.0), Some(241.0))));
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert!(
+        item.summary
+            .contains("125 W for PL1 (base power) and 241 W for PL2 (maximum turbo power)"),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.actions[0].contains("Intel default limits"),
+        "{:?}",
+        item.actions
+    );
+    no_problems(&item);
+    // An unlimited board without a row of the table: medium, the register alone was read.
+    let other = snap(&[("cpu.name", "Intel(R) Core(TM) i7-6700K CPU @ 4.00GHz")]);
+    let item = d14(
+        Inv(Some(&other)),
+        Some(&limits(Some(4095.875), Some(4095.875))),
+    );
+    assert_eq!(item.state, State::Advised);
+    assert_eq!(item.confidence, Some(ConfidenceClass::Medium));
 }
 
 #[test]
@@ -630,7 +786,11 @@ fn d14_lacks_evidence_without_the_vendor_the_limits_or_intels_figure() {
         Some(&limits(Some(4095.0), Some(4095.0))),
     );
     assert_eq!(item.state, State::Advised, "no limit needs no figure");
-    assert_eq!(item.confidence, Some(ConfidenceClass::High));
+    assert_eq!(
+        item.confidence,
+        Some(ConfidenceClass::Medium),
+        "249: the register alone was read"
+    );
     no_problems(&item);
 }
 
@@ -712,13 +872,23 @@ fn absurd_inputs_never_panic_and_never_fire_without_evidence() {
             to: ts(rng.range_i64(-3, 9)),
             active_seconds: [0, 3600, u64::MAX][pick(rng, 3)],
             mean_3d: f(rng).unwrap_or(0.0),
+            mean_video: f(rng),
+            mean_compute: f(rng),
+            busy_days: [0, 1, u32::MAX][pick(rng, 3)],
         };
         let t = ram([0, 1, u64::MAX][pick(rng, 3)]);
         let inv = Inv(Some(&s));
         let items = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             [
                 d12(inv, &t, std::slice::from_ref(&u)),
-                d13(inv),
+                d13(
+                    inv,
+                    &t,
+                    Some(&crate::advice::inputs::AcPower {
+                        on_ac_seconds: 1,
+                        on_battery_seconds: u64::MAX,
+                    }),
+                ),
                 d14(inv, Some(&l)),
             ]
         }))

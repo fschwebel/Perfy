@@ -1,8 +1,8 @@
 Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 7 items, 1 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
 
-D12 Integrated graphics memory: advised (Info, cost free, confidence High)
-  The integrated graphics reserve 2.0 GiB of the 32.0 GiB of RAM: this memory is set aside at start-up, and the integrated graphics did almost no work in 7 days (0.1 % of 9.0 h of active time). Confidence high: the reservation is read from the graphics driver.
+D12 Integrated graphics memory: advised (Info, cost free, confidence Medium)
+  The integrated graphics reserve 2.0 GiB of the 32.0 GiB of RAM: this memory is set aside at start-up, and the integrated graphics did almost no 3D, video and compute work in 7 days (0.1 % of 9.0 h of active time). Confidence medium: the reservation is read from the graphics driver and the use is measured, but whether a program or a screen needs the integrated graphics later is not known.
   Evidence:
     - inventory gpu.0.kind: integrated
     - inventory gpu.0.vram: 2 GiB
@@ -10,6 +10,9 @@ D12 Integrated graphics memory: advised (Info, cost free, confidence High)
     - inventory memory.0.size: 16 GiB
     - inventory memory.1.size: 16 GiB
     - telemetry gpu.util.3d: integrated GPU busy 0.1 % of 9.0 h of active time over 7 days
+    - telemetry gpu.util.video_codec: integrated GPU video codec busy 0 % of the same time
+    - telemetry gpu.util.compute: integrated GPU compute busy 0 % of the same time
+    - derived days of use: 0 days with 60 s or more of 3D, video codec or compute work at 5.0 % or more (use recurs from 2 days)
   Actions:
     1. Set the integrated graphics memory option in the BIOS (often called UMA frame buffer size) to its minimum, or turn the integrated graphics off, if no screen is connected to the board's video outputs.
   Ceiling: Up to 2.0 GiB more RAM for Windows, the size of the reservation.

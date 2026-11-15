@@ -35,6 +35,8 @@ D13 Hybrid processor setup: advised (Info, cost free, confidence High)
     - derived inventory taken: 2026-10-04 12:00 UTC
   Actions:
     1. Turn Game Mode on in Settings, Gaming, Game Mode.
+  Notes:
+    - Perfy has no workload labels yet to tell whether games run on this PC; these settings matter for games.
 
 D12 Integrated graphics memory: ok (Info, cost free, confidence High)
   The integrated graphics reserve 128 MiB of the 64.0 GiB of RAM: less than 1 GiB, so there is nothing to gain. Nothing to change. Confidence high: the reservation is read from the graphics driver.

@@ -35,9 +35,11 @@ D13 Hybrid processor setup: advised (Info, cost free, confidence High)
     - derived inventory taken: 2026-10-04 12:00 UTC
   Actions:
     1. Turn Game Mode on in Settings, Gaming, Game Mode.
+  Notes:
+    - Perfy has no workload labels yet to tell whether games run on this PC; these settings matter for games.
 
 D14 Power limits: advised (Info, confidence Medium)
-  The board sets PL1 and PL2 to 4095 W, no effective power limit; Intel's default for the Core i9-13900K is 253 W for both (default profile, Intel, 2024): without a limit the processor draws as much power as its cooling and temperature allow, and on this generation Intel advises its default profile for stability. The limits are BIOS settings; Perfy does not change them. Confidence medium: the limits are read from the processor; Intel's figures for the model are not yet checked at Intel's pages.
+  The board sets PL1 and PL2 to 4095 W, no effective power limit; Intel Default Settings for the Core i9-13900K is 253 W for both (Intel's default profile, 2024): without a limit the processor draws as much power as its cooling and temperature allow, and on this generation Intel advises its default profile for stability. The limits are BIOS settings; Perfy does not change them. Confidence medium: the limits are read from the processor; Intel's figures for the model are not yet checked at Intel's pages.
   Evidence:
     - inventory cpu.vendor: GenuineIntel
     - telemetry cpu.pl1.limit: 4095.875 W, latest value; 168 h with the processor's registers read
@@ -46,7 +48,7 @@ D14 Power limits: advised (Info, confidence Medium)
     - fact CPU facts table: Core i9-13900K (Raptor Lake, 13th generation): 8P + 16E cores, 32 threads, 36 MiB L3, base power 125 W, maximum turbo power 253 W, default profile PL1 253 W and PL2 253 W, TjMax 100 °C, integrated graphics UHD Graphics 770 (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
     - derived severity: Info until a facts review confirms Intel's list of affected models and its default profiles (unverified)
   Actions:
-    1. In the BIOS, select the board's Intel default power profile (called Intel Default Settings or Intel Baseline Profile on most boards): free and reversible.
+    1. In the BIOS, select Intel Default Settings (on some boards Intel Default or the Intel Performance profile), the profile of the figure above: free and reversible.
   Notes:
     - The time window of PL1 (Tau) is 56 s.
 

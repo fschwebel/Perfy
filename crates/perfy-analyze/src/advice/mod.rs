@@ -659,7 +659,7 @@ pub fn evaluate_with(inputs: &Inputs<'_>, cpu: &CpuTelemetry) -> Advice {
         oemtool::d10(inv, inputs.facts, today),
         ssd::d11(inv, inputs.telemetry),
         cpu_rules::d12(inv, inputs.telemetry, &cpu.igpu_use),
-        cpu_rules::d13(inv),
+        cpu_rules::d13(inv, inputs.telemetry, cpu.ac.as_ref()),
         cpu_rules::d14(inv, cpu.power_limits.as_ref()),
     ];
     items.extend(rules::soc_alert(inputs.telemetry.soc_voltage.as_ref()));

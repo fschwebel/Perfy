@@ -347,6 +347,25 @@ impl CpuSpec {
         }
     }
 
+    /// D14 (249): Intel's figure for each limit, as (PL1, PL2, from the default profile): the 2024 default profile
+    /// (Intel Default Settings) when the row has one, else the processor base power for PL1 and the maximum turbo
+    /// power for PL2. `None` where [`CpuSpec::intel_limit_bound_w`] is.
+    pub fn intel_figures_w(&self) -> Option<(u16, u16, bool)> {
+        if self.mobile() {
+            return None;
+        }
+        match self.power {
+            Power::Intel {
+                default_profile_w: Some((pl1, pl2)),
+                ..
+            } => Some((pl1, pl2, true)),
+            Power::Intel {
+                base_w, turbo_w, ..
+            } => Some((base_w, turbo_w, false)),
+            Power::Amd { .. } | Power::Server { .. } => None,
+        }
+    }
+
     /// Whether the row's processor mixes P-cores and E-cores.
     pub fn hybrid(&self) -> bool {
         self.e_cores > 0

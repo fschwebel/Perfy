@@ -58,6 +58,9 @@ struct Fixture {
     dgpu: SeriesId,
     /// PL1, PL2, Tau and the throttle mask.
     intel: [SeriesId; 4],
+    /// 249: the integrated GPU's video codec engine, and the power source (`power.ac`).
+    ivideo: SeriesId,
+    ac: SeriesId,
 }
 
 impl Fixture {
@@ -91,13 +94,40 @@ impl Fixture {
             "cpu.throttle",
         ]
         .map(|m| reg(m, package.clone(), "pawnio", FAST));
+        let ivideo = reg("gpu.util.video_codec", gpu(INTEGRATED), "pdh", FAST);
+        let ac = reg("power.ac", EntityKey::system(), "battery", FAST);
         Fixture {
             w,
             state,
             igpu,
             dgpu,
             intel,
+            ivideo,
+            ac,
         }
+    }
+
+    /// 249: `seconds` seconds from `start` labelled `state`, the integrated GPU's 3D engine idle and its video codec
+    /// engine at `video` (a recording or a transcode on the integrated graphics).
+    fn encode(mut self, start: i64, seconds: i64, state: State, video: f64) -> Self {
+        for t in start..start + seconds {
+            self.put(LABEL_GROUP.id, t, &[(self.state, f64::from(state.code()))]);
+            self.put(
+                FAST,
+                t,
+                &[(self.igpu, 0.0), (self.ivideo, video), (self.dgpu, 0.6)],
+            );
+        }
+        self
+    }
+
+    /// 249: `seconds` seconds from `start` with `power.ac` at `ac` (1 on AC power, 0 on battery).
+    fn power_source(mut self, start: i64, seconds: i64, ac: f64) -> Self {
+        for t in start..start + seconds {
+            let id = self.ac;
+            self.put(FAST, t, &[(id, ac)]);
+        }
+        self
     }
 
     fn put(&mut self, group: GroupId, t: i64, values: &[(SeriesId, f64)]) {
@@ -184,6 +214,55 @@ fn the_integrated_gpu_use_counts_only_the_seconds_in_use() {
         "{}",
         d12.summary
     );
+}
+
+/// 249 (AR-09): integrated graphics that encode video while their 3D engine idles are in use: the video codec engine
+/// is read with the 3D one, its busy seconds make days of use, and D12 gives no advice to turn them off.
+#[test]
+fn an_integrated_gpu_busy_encoding_is_in_use() {
+    let dir = TestDir::new("advice-cpu-igpu-encoding");
+    let view = Fixture::new(&dir, false)
+        .encode(DAY0 + 2 * DAY_S + 20 * H, H, State::Limited, 0.4)
+        .encode(DAY0 + 4 * DAY_S + 20 * H, H, State::Limited, 0.4)
+        .view(&dir);
+    let entries = view.series().expect("catalogue");
+    let inventory = view.latest_inventory().expect("inventory");
+    let used = igpu_use(&view, &entries, inventory.as_ref(), now()).expect("read");
+    let u = used.first().expect("the integrated GPU");
+    assert_eq!(u.active_seconds, 2 * 3600);
+    assert!(u.mean_3d.abs() < 1e-9, "{}", u.mean_3d);
+    assert!(
+        u.mean_video.is_some_and(|v| (v - 0.4).abs() < 1e-9),
+        "{:?}",
+        u.mean_video
+    );
+    assert_eq!(u.mean_compute, None, "no compute series");
+    assert_eq!(u.busy_days, 2);
+    let d12 = item(&view, RuleId::D12);
+    assert_eq!(d12.state, Verdict::Ok, "{}", d12.summary);
+}
+
+/// 249 (AR-06): `power.ac` gives D13 the seconds on AC power and on battery; none without the series.
+#[test]
+fn the_power_source_counts_seconds_on_ac_and_on_battery() {
+    let dir = TestDir::new("advice-cpu-ac");
+    let view = Fixture::new(&dir, false)
+        .power_source(DAY0 + DAY_S, 600, 0.0)
+        .power_source(DAY0 + 2 * DAY_S, 300, 1.0)
+        .view(&dir);
+    let entries = view.series().expect("catalogue");
+    let ac = ac_power(&view, &entries, now()).expect("read");
+    assert_eq!(
+        ac,
+        Some(AcPower {
+            on_ac_seconds: 300,
+            on_battery_seconds: 600
+        })
+    );
+    let dir = TestDir::new("advice-cpu-no-ac");
+    let view = Fixture::new(&dir, false).view(&dir);
+    let entries = view.series().expect("catalogue");
+    assert_eq!(ac_power(&view, &entries, now()).expect("read"), None);
 }
 
 /// D12: integrated graphics busy while in use are in use (Ok); without the labels their use while in use is not

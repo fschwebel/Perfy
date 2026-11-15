@@ -6,8 +6,8 @@
 //! which the caller passes with [`super::evaluate_with`].
 
 use super::cpus::{self, CpuMatch, CpuVendor};
-use super::inputs::{IgpuUse, PowerLimitSummary, Telemetry};
-use super::lookback::CPU_DAYS;
+use super::inputs::{AcPower, IgpuUse, PowerLimitSummary, Telemetry};
+use super::lookback::{CPU_DAYS, WORKLOAD_DAYS};
 use super::rules::{
     BALANCED_GUID, Gather, Inv, NOT_READ, cpu_row, cpu_vendor, is_laptop, note_laptop,
 };
@@ -173,15 +173,59 @@ pub fn d12(inv: Inv<'_>, telemetry: &Telemetry, igpu_use: &[IgpuUse]) -> Item {
         );
         return g.finish(item);
     }
-    if u.mean_3d >= IGPU_UNUSED_SHARE {
+    // 249 (AR-09): video encoding and decoding, and compute, use the integrated graphics as well as 3D.
+    for (series, mean, what) in [
+        ("gpu.util.video_codec", u.mean_video, "video codec"),
+        ("gpu.util.compute", u.mean_compute, "compute"),
+    ] {
+        match mean {
+            Some(m) => g.evidence.push(Evidence::telemetry(
+                series,
+                format!(
+                    "integrated GPU {what} busy {} of the same time",
+                    words::pct(m)
+                ),
+            )),
+            None => g.missing.push(format!(
+                "telemetry {series} of the integrated GPU (gpu.{igpu})"
+            )),
+        }
+    }
+    g.evidence.push(Evidence::derived(
+        "days of use",
+        format!(
+            "{} with {} s or more of 3D, video codec or compute work at {} or more (use recurs from {})",
+            words::count(usize::try_from(u.busy_days).unwrap_or(usize::MAX), "day", "days"),
+            super::inputs::IGPU_BUSY_DAY_SECONDS,
+            words::pct(super::inputs::IGPU_BUSY_SHARE),
+            words::count(
+                usize::try_from(super::inputs::IGPU_BUSY_DAYS).unwrap_or(usize::MAX),
+                "day",
+                "days"
+            )
+        ),
+    ));
+    if u.used() {
         item.state = State::Ok;
         item.summary = in_use;
         return g.finish(item);
     }
     item.state = State::Advised;
+    // 249: at most medium: a program or screen that needs them later (an encoder, a second screen) is not known.
+    item.confidence = Some(ConfidenceClass::Medium);
+    item.why = Some(
+        "the reservation is read from the graphics driver and the use is measured, but whether a program or a screen \
+         needs the integrated graphics later is not known"
+            .to_owned(),
+    );
+    let engines = if u.mean_video.is_some() && u.mean_compute.is_some() {
+        "3D, video and compute work"
+    } else {
+        "3D work (video and compute use not recorded)"
+    };
     item.summary = format!(
         "The integrated graphics reserve {}{of_ram}: this memory is set aside at start-up, and the integrated \
-         graphics did almost no work in {} ({} of {} of active time).",
+         graphics did almost no {engines} in {} ({} of {} of active time).",
         gib_text(reserve),
         words::count(days, "day", "days"),
         words::pct(u.mean_3d),
@@ -329,7 +373,8 @@ pub(crate) fn is_efficiency_mode(mode: &str) -> bool {
         || m.eq_ignore_ascii_case("best power efficiency")
 }
 
-pub fn d13(inv: Inv<'_>) -> Item {
+/// D13 over the inventory; `telemetry` tells whether games ran (249, AR-06) and `ac` how long the PC ran on battery.
+pub fn d13(inv: Inv<'_>, telemetry: &Telemetry, ac: Option<&AcPower>) -> Item {
     let mut g = Gather::new(inv);
     let mut item = Item::new(RuleId::D13, Check::DayZero, State::InsufficientEvidence, "");
     let Some((mixed, source)) = hybrid(&mut g, inv) else {
@@ -379,23 +424,72 @@ pub fn d13(inv: Inv<'_>) -> Item {
         ));
         actions.push("Turn Game Mode on in Settings, Gaming, Game Mode.".to_owned());
     }
-    if saver {
-        found.push("the Power saver plan is active".to_owned());
-        why.push(format!(
-            "the Power saver plan sends more work to {slow} and lowers the clocks"
+    // 249 (AR-06): a power-saving setting on a laptop that runs on battery most of the time saves the battery as
+    // designed: a note for games, not advice.
+    let on_battery = ac.filter(|a| a.mostly_on_battery() && is_laptop(inv));
+    let efficiency = mode.is_some_and(is_efficiency_mode);
+    if let Some(a) = on_battery.filter(|_| saver || efficiency) {
+        g.evidence.push(Evidence::telemetry(
+            "power.ac",
+            format!(
+                "on battery {} and on AC power {} of the recorded time",
+                words::duration(a.on_battery_seconds),
+                words::duration(a.on_ac_seconds)
+            ),
         ));
-        actions.push("Select the Balanced power plan in Control Panel, Power Options.".to_owned());
-    }
-    if mode.is_some_and(is_efficiency_mode) {
-        found.push("the power mode is Best power efficiency".to_owned());
-        why.push(format!("this mode sends more work to {slow}"));
-        actions.push(
-            "Choose a power mode other than Best power efficiency in Settings, System, Power & battery.".to_owned(),
+        item.notes.push(
+            "This laptop ran on battery most of the time: the Power saver plan and the Best power efficiency mode \
+             save the battery as designed. For a game, plug in and choose the Balanced plan or a faster power mode \
+             (Settings, System, Power & battery)."
+                .to_owned(),
         );
+    } else {
+        if saver {
+            found.push("the Power saver plan is active".to_owned());
+            why.push(format!(
+                "the Power saver plan sends more work to {slow} and lowers the clocks"
+            ));
+            actions
+                .push("Select the Balanced power plan in Control Panel, Power Options.".to_owned());
+        }
+        if efficiency {
+            found.push("the power mode is Best power efficiency".to_owned());
+            why.push(format!("this mode sends more work to {slow}"));
+            actions.push(
+                "Choose a power mode other than Best power efficiency in Settings, System, Power & battery."
+                    .to_owned(),
+            );
+        }
     }
     let found: Vec<&str> = found.iter().map(String::as_str).collect();
     let why: Vec<&str> = why.iter().map(String::as_str).collect();
+    // 249 (AR-06): these settings matter for games; with labels that show no game in the window, information.
+    let games = telemetry.workload_use.map(|u| u.game_seconds);
+    if !found.is_empty() && games == Some(0) {
+        item.state = State::Ok;
+        item.confidence = Some(class);
+        item.why = Some(format!(
+            "{reason}; the workload labels of the last {WORKLOAD_DAYS} days show no game"
+        ));
+        item.summary = format!(
+            "{} on a processor with {cores}, but no game ran in the last {WORKLOAD_DAYS} days: these settings \
+             matter for games, so nothing to change now.",
+            capitalise(&join_and(&found))
+        );
+        item.notes.push(format!(
+            "If you play games on this PC: {}",
+            actions.join(" ")
+        ));
+        return g.finish(item);
+    }
     if !found.is_empty() {
+        if games.is_none() {
+            item.notes.push(
+                "Perfy has no workload labels yet to tell whether games run on this PC; these settings matter for \
+                 games."
+                    .to_owned(),
+            );
+        }
         item.state = State::Advised;
         item.confidence = Some(class);
         item.why = Some(reason);
@@ -423,17 +517,26 @@ pub fn d13(inv: Inv<'_>) -> Item {
     item.state = State::Ok;
     item.confidence = Some(class);
     item.why = Some(reason);
-    let plan_text = plan
-        .and_then(plan_name)
-        .or_else(|| plan_guid.and_then(plan_name))
-        .map_or_else(
-            || "the active power plan is not Power saver".to_owned(),
-            |n| format!("the {n} plan is active"),
-        );
+    let plan_text = if saver {
+        Some("the Power saver plan is active on battery".to_owned())
+    } else {
+        None
+    };
+    let plan_text = plan_text.unwrap_or_else(|| plan_text_of(plan, plan_guid));
     item.summary = format!(
         "Game Mode is on and {plan_text}: Windows can keep games on {fast}. Nothing to change."
     );
     g.finish(item)
+}
+
+/// D13's ok text of the active plan.
+fn plan_text_of(plan: Option<&str>, plan_guid: Option<&str>) -> String {
+    plan.and_then(plan_name)
+        .or_else(|| plan_guid.and_then(plan_name))
+        .map_or_else(
+            || "the active power plan is not Power saver".to_owned(),
+            |n| format!("the {n} plan is active"),
+        )
 }
 
 fn join_and(parts: &[&str]) -> String {
@@ -598,17 +701,17 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
         g.evidence
             .push(Evidence::fact("CPU facts table", m.summary()));
     }
-    let bound = row
-        .and_then(|m| m.spec.intel_limit_bound_w())
-        .map(f64::from);
+    // 249: PL1 is compared with Intel's PL1 figure (the default profile's, else the base power) and PL2 with its PL2
+    // figure (else the maximum turbo power), never PL1 with the turbo figure.
+    let figures = row.and_then(|m| m.spec.intel_figures_w());
     let unlimited = |v: Option<f64>| v.is_some_and(|v| v >= NO_LIMIT_W);
-    let above = |v: Option<f64>| match (v, bound) {
-        (Some(v), Some(b)) => v > b + LIMIT_TOLERANCE_W,
+    let above = |v: Option<f64>, b: Option<u16>| match (v, b) {
+        (Some(v), Some(b)) => v > f64::from(b) + LIMIT_TOLERANCE_W,
         (Some(v), None) => v >= NO_LIMIT_W,
         (None, _) => false,
     };
-    let fires = above(pl1) || above(pl2);
-    if bound.is_none() && !fires {
+    let fires = above(pl1, figures.map(|f| f.0)) || above(pl2, figures.map(|f| f.1));
+    if figures.is_none() && !fires {
         g.missing.push(
             "fact Intel's power figures for this model (not in the CPU facts table)".to_owned(),
         );
@@ -620,17 +723,16 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
     }
     // The text names Intel's figure: it comes from the facts table, offline knowledge (lower confidence).
     let figure = row.and_then(intel_figure);
-    item.confidence = Some(if row.is_some() {
-        ConfidenceClass::Medium
-    } else {
-        ConfidenceClass::High
-    });
+    // 249: "no effective limit" from the register alone is medium: the board or the platform may enforce a limit
+    // Perfy does not read.
+    item.confidence = Some(ConfidenceClass::Medium);
     item.why = Some(
         if row.is_some() {
             "the limits are read from the processor; Intel's figures for the model are not yet checked at Intel's \
              pages"
         } else {
-            "read from the processor"
+            "the limits are read from the processor's power-limit register only; the board may enforce another \
+             limit that Perfy does not read"
         }
         .to_owned(),
     );
@@ -665,11 +767,16 @@ pub fn d14(inv: Inv<'_>, limits: Option<&PowerLimitSummary>) -> Item {
     };
     // ADVICE-ACTION: the finding has a step, in the BIOS (Perfy changes nothing itself).
     // (No setting value: Perfy names the board's own profile, not numbers to type.)
-    item.actions.push(
-        "In the BIOS, select the board's Intel default power profile (called Intel Default Settings or Intel \
-         Baseline Profile on most boards): free and reversible."
+    // 249: the step names the profile at the figure it checks (Intel Default Settings), never the Baseline profile,
+    // which sits below it.
+    item.actions.push(match figures {
+        Some((_, _, true)) => "In the BIOS, select Intel Default Settings (on some boards Intel Default or the \
+                               Intel Performance profile), the profile of the figure above: free and reversible."
             .to_owned(),
-    );
+        Some((_, _, false)) | None => "In the BIOS, select the board's Intel default limits (often called Intel \
+                                       Default Settings), which follow the figures above: free and reversible."
+            .to_owned(),
+    });
     let figure = figure.map_or_else(String::new, |(what, value)| format!("; {what} is {value}"));
     item.summary = format!(
         "The board sets {}{figure}: {effect}{generation}. The limits are BIOS settings; Perfy does not change \
@@ -717,16 +824,20 @@ fn intel_figure(m: CpuMatch) -> Option<(String, String)> {
             default_profile_w: Some((pl1, pl2)),
             ..
         } => Some((
-            format!("Intel's default for the {}", m.name()),
+            format!("Intel Default Settings for the {}", m.name()),
             if pl1 == pl2 {
-                format!("{pl1} W for both (default profile, Intel, 2024)")
+                format!("{pl1} W for both (Intel's default profile, 2024)")
             } else {
-                format!("{pl1} W for PL1 and {pl2} W for PL2 (default profile, Intel, 2024)")
+                format!("{pl1} W for PL1 and {pl2} W for PL2 (Intel's default profile, 2024)")
             },
         )),
-        cpus::Power::Intel { turbo_w, .. } => Some((
-            format!("Intel's maximum turbo power for the {}", m.name()),
-            format!("{turbo_w} W"),
+        cpus::Power::Intel {
+            base_w, turbo_w, ..
+        } => Some((
+            format!("Intel's specification for the {}", m.name()),
+            format!(
+                "{base_w} W for PL1 (base power) and {turbo_w} W for PL2 (maximum turbo power)"
+            ),
         )),
         // A server row gives the TDP only: no figure for PL1 or PL2.
         cpus::Power::Amd { .. } | cpus::Power::Server { .. } => None,

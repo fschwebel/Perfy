@@ -11197,6 +11197,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     support or the boot mode, which Perfy does not read (fixed, item 249: hand-set speed; checks first, confidence
     medium); tests `advice::rules::config_tests::d2_with_two_different_kits_sets_the_speed_by_hand`,
     `d3_checks_the_card_and_the_boot_mode_before_re_size_bar`.
+  - 2026-11-15: D12 read only the 3D engine, so integrated graphics busy encoding got "turn them off"; D13 advised a
+    power mode without reading game use or AC power (fixed, item 249); tests
+    `advice::cpu_rules::tests::d12_counts_video_and_compute_use_and_recurring_use`,
+    `d13_advises_power_settings_only_when_games_ran`, `d13_on_a_laptop_on_battery_leaves_the_power_saver_plan_alone`;
+    `perfy-collector` `advice_cpu::tests::an_integrated_gpu_busy_encoding_is_in_use`,
+    `the_power_source_counts_seconds_on_ac_and_on_battery`.
 
 ### BC-2948 A step without its risk, scope or undo, or naming a tool the user does not have
 
@@ -11215,3 +11221,19 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-11-15: D8 (the script, the title, the missing admin-only folder) and D3 (CSM, MBR2GPT, the way back)
     (fixed, item 249).
+
+### BC-2949 A reading compared with the figure of another quantity
+
+- **Class**: a rule compares a measured setting with a reference that bounds a different setting (the larger of two
+  limits, a turbo figure for a sustained limit), so a value above its own reference passes; or it names a profile
+  below the figure it checks.
+- **Seen in**: advice review of 0.2.4 (D14; 2026-11-14): PL1 was compared with the maximum turbo power (the larger
+  of the two figures), so a 12th generation board running PL1 at 241 W, its turbo power, passed against a base power
+  of 125 W; the step offered Intel's Baseline profile, below the figure checked.
+- **Search**: comparisons with a `max` of several figures or a single bound for several readings
+  (`rg -n "bound|\.max\(" crates/perfy-analyze/src/advice/cpu_rules.rs crates/perfy-analyze/src/advice/workload_cpu.rs`).
+  X.power's "higher limit" uses `intel_limit_bound_w` to cap a ceiling, which is a bound for both limits: not a bug.
+- **Prevention**: one figure per reading (`CpuSpec::intel_figures_w`); the step names the profile of that figure.
+- **Regression test**: `perfy-analyze` `advice::cpu_rules::tests::d14_compares_pl1_with_the_base_power`.
+- **Instances**:
+  - 2026-11-15: D14 (fixed, item 249).

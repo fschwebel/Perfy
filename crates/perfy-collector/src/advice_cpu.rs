@@ -5,7 +5,10 @@
 //! - D12, per integrated GPU of the inventory (`gpu.<i>.kind` `integrated`, matched to its `gpu.util.3d` series by
 //!   the PCI vendor and device `gpu.<i>.device`): its 3D use in the seconds the classifier labelled in use
 //!   (`label.state` LIMITED, UNCONSTRAINED or CAPPED, not IDLE), each sample clamped to 0 to 1. Without the labels
-//!   the use while in use is not known, and nothing is passed (D12: "not recorded yet").
+//!   the use while in use is not known, and nothing is passed (D12: "not recorded yet"). Since 249 the adapter's
+//!   `gpu.util.video_codec` and `gpu.util.compute` of the same seconds too, and the days with a minute of any engine
+//!   busy.
+//! - D13 (249): the seconds on AC power and on battery (`power.ac`).
 //! - D14: the latest `cpu.pl1.limit`, `cpu.pl2.limit` and `cpu.pl1.time` of the broker (source `pawnio`, entity
 //!   `cpu/pkg0`) and the seconds with a `cpu.throttle` sample that is a mask (an exact integer below 2^24,
 //!   `perfy_model::board::intel_msr::throttle::from_value`, N3B-F09). Without any of these series the summary is
@@ -15,7 +18,9 @@
 
 use crate::advice_cmd::checkpoint;
 use perfy_analyze::advice::CpuTelemetry;
-use perfy_analyze::advice::inputs::{IgpuUse, PowerLimitSummary};
+use perfy_analyze::advice::inputs::{
+    AcPower, IGPU_BUSY_DAY_SECONDS, IGPU_BUSY_SHARE, IgpuUse, PowerLimitSummary,
+};
 use perfy_analyze::advice::rules::Inv;
 use perfy_analyze::label::State;
 use perfy_analyze::mapper::gpu_device;
@@ -118,20 +123,33 @@ pub fn igpu_use(
     };
     let mut out = Vec::new();
     for (index, device) in integrated {
-        let gpus: Vec<&SeriesEntry> = entries
-            .iter()
-            .filter(|e| e.metric == "gpu.util.3d")
-            .filter(|e| {
-                EntityKey::parse(&e.entity)
-                    .ok()
-                    .and_then(|k| gpu_device(&k))
-                    .is_some_and(|d| d == device)
-            })
-            .collect();
-        if gpus.is_empty() {
+        let of = |metric: &str| -> Vec<&SeriesEntry> {
+            entries
+                .iter()
+                .filter(|e| e.metric == metric)
+                .filter(|e| {
+                    EntityKey::parse(&e.entity)
+                        .ok()
+                        .and_then(|k| gpu_device(&k))
+                        .is_some_and(|d| d == device)
+                })
+                .collect()
+        };
+        // 249 (AR-09): the 3D engine decides the in-use seconds counted; the video codec and compute engines of the
+        // same seconds are read too, since encoding, decoding and compute also use the integrated graphics.
+        let engines = [
+            of("gpu.util.3d"),
+            of("gpu.util.video_codec"),
+            of("gpu.util.compute"),
+        ];
+        if engines[0].is_empty() {
             continue;
         }
-        let (mut seconds, mut sum, mut span) = (0u64, 0.0f64, Span::default());
+        let mut span = Span::default();
+        let mut seconds = 0u64;
+        let mut sums = [0.0f64; 3];
+        let mut counts = [0u64; 3];
+        let mut busy_days = 0u32;
         for (from, to) in days(now) {
             let mut in_use = vec![false; SECONDS_PER_DAY];
             for (t, v) in read(view, labels, from, to)? {
@@ -141,19 +159,42 @@ pub fn igpu_use(
                     *slot = true;
                 }
             }
-            for e in &gpus {
-                for (t, v) in read(view, e, from, to)? {
-                    // A second counts once (the first GPU series that has it).
-                    let Some(slot) = second(t, from).and_then(|s| in_use.get_mut(s)) else {
-                        continue;
-                    };
-                    if !std::mem::replace(slot, false) {
-                        continue;
+            // Per engine, the second's value (the first series that has it); NaN: no sample.
+            let mut busy = vec![false; SECONDS_PER_DAY];
+            for (n, series) in engines.iter().enumerate() {
+                let mut seen = vec![false; SECONDS_PER_DAY];
+                for e in series {
+                    for (t, v) in read(view, e, from, to)? {
+                        let Some(s) = second(t, from) else { continue };
+                        let Some(seen_s) = seen.get_mut(s) else {
+                            continue;
+                        };
+                        if !in_use.get(s).copied().unwrap_or(false)
+                            || std::mem::replace(seen_s, true)
+                        {
+                            continue;
+                        }
+                        let v = v.clamp(0.0, 1.0);
+                        if let (Some(sum), Some(count)) = (sums.get_mut(n), counts.get_mut(n)) {
+                            *sum += v;
+                            *count = count.saturating_add(1);
+                        }
+                        if v >= IGPU_BUSY_SHARE
+                            && let Some(b) = busy.get_mut(s)
+                        {
+                            *b = true;
+                        }
+                        // The 3D engine's seconds are the active seconds and the window.
+                        if n == 0 {
+                            seconds = seconds.saturating_add(1);
+                            span.note(t);
+                        }
                     }
-                    seconds = seconds.saturating_add(1);
-                    sum += v.clamp(0.0, 1.0);
-                    span.note(t);
                 }
+            }
+            let busy_seconds = busy.iter().filter(|b| **b).count();
+            if u64::try_from(busy_seconds).unwrap_or(u64::MAX) >= IGPU_BUSY_DAY_SECONDS {
+                busy_days = busy_days.saturating_add(1);
             }
         }
         let (Some(first), Some(last)) = (span.first, span.last) else {
@@ -161,13 +202,19 @@ pub fn igpu_use(
         };
         // At most 7 days of seconds: exact in f64.
         #[allow(clippy::cast_precision_loss)]
-        let mean_3d = sum / seconds as f64;
+        let mean = |n: usize| {
+            let count = counts.get(n).copied().unwrap_or(0);
+            (count > 0).then(|| sums.get(n).copied().unwrap_or(0.0) / count as f64)
+        };
         out.push(IgpuUse {
             gpu: index,
             from: Timestamp::from_micros(first),
             to: Timestamp::from_micros(last),
             active_seconds: seconds,
-            mean_3d,
+            mean_3d: mean(0).unwrap_or(0.0),
+            mean_video: mean(1),
+            mean_compute: mean(2),
+            busy_days,
         });
     }
     Ok(out)
@@ -236,7 +283,34 @@ pub fn power_limits(
     }))
 }
 
-/// D12 and D14 together.
+/// D13 (249, AR-06): the seconds of the window on AC power and on battery, from `power.ac` (source `battery`, the
+/// system entity; 1 on AC, 0 on battery, written only while a system battery is present); `None` without the series
+/// or a sample.
+pub fn ac_power(
+    view: &StoreView,
+    entries: &[SeriesEntry],
+    now: Timestamp,
+) -> Result<Option<AcPower>, String> {
+    let Some(e) = entries
+        .iter()
+        .find(|e| e.metric == "power.ac" && e.source == "battery")
+    else {
+        return Ok(None);
+    };
+    let mut ac = AcPower::default();
+    for (from, to) in days(now) {
+        for (_, v) in read(view, e, from, to)? {
+            if v == 1.0 {
+                ac.on_ac_seconds = ac.on_ac_seconds.saturating_add(1);
+            } else if v == 0.0 {
+                ac.on_battery_seconds = ac.on_battery_seconds.saturating_add(1);
+            }
+        }
+    }
+    Ok((ac != AcPower::default()).then_some(ac))
+}
+
+/// D12, D13's power source and D14 together.
 pub fn cpu_telemetry(
     view: &StoreView,
     entries: &[SeriesEntry],
@@ -246,6 +320,7 @@ pub fn cpu_telemetry(
     Ok(CpuTelemetry {
         igpu_use: igpu_use(view, entries, inventory, now)?,
         power_limits: power_limits(view, entries, now)?,
+        ac: ac_power(view, entries, now)?,
     })
 }
 

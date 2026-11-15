@@ -1544,6 +1544,7 @@ fn workload_use(t: &WorkloadTelemetry) -> Option<WorkloadUse> {
         match d.workload {
             Workload::Ai => u.ai_seconds = u.ai_seconds.saturating_add(d.seconds),
             Workload::Vm => u.vm_seconds = u.vm_seconds.saturating_add(d.seconds),
+            Workload::Game => u.game_seconds = u.game_seconds.saturating_add(d.seconds),
             _ => {}
         }
         for (tag, n) in &d.tags {

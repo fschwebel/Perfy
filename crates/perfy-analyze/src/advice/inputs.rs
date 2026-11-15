@@ -476,6 +476,8 @@ pub struct WorkloadUse {
     pub vm_seconds: u64,
     /// Seconds tagged `vm_at_cap` (the VM's working set at its memory cap).
     pub vm_at_cap_seconds: u64,
+    /// 249 (AR-06): seconds labelled with the GAME workload; D13 advises a power setting for games only when games ran.
+    pub game_seconds: u64,
 }
 
 /// The integrated GPU's 3D use over the telemetry window (D12, cpu-support.md §7.2): the `gpu.util.3d` samples of
@@ -490,12 +492,39 @@ pub struct IgpuUse {
     pub active_seconds: u64,
     /// The mean of those samples (0 to 1).
     pub mean_3d: f64,
+    /// 249 (AR-09): the mean of the adapter's video codec and compute engines over the same seconds (0 to 1); `None`
+    /// when the series was not read (a collector without it, or no sample in those seconds).
+    pub mean_video: Option<f64>,
+    pub mean_compute: Option<f64>,
+    /// 249: UTC days on which any of the 3D, video codec and compute engines was at [`IGPU_BUSY_SHARE`] or more for
+    /// [`IGPU_BUSY_DAY_SECONDS`] of the in-use seconds: recurring use keeps the integrated graphics.
+    pub busy_days: u32,
 }
+
+/// D12 (249): an engine at this share or more counts as busy in a second [P].
+pub const IGPU_BUSY_SHARE: f64 = 0.05;
+/// D12 (249): a day counts as a day of use with this many busy seconds [P].
+pub const IGPU_BUSY_DAY_SECONDS: u64 = 60;
+/// D12 (249): days of use from which the integrated graphics count as used [P].
+pub const IGPU_BUSY_DAYS: u32 = 2;
 
 impl IgpuUse {
     /// Whether the summary can be a reading: a share from 0 to 1 over a window that does not run backwards.
     pub fn usable(&self) -> bool {
-        self.mean_3d.is_finite() && (0.0..=1.0).contains(&self.mean_3d) && self.from <= self.to
+        let share = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
+        share(self.mean_3d)
+            && self.mean_video.is_none_or(share)
+            && self.mean_compute.is_none_or(share)
+            && self.from <= self.to
+    }
+
+    /// 249: whether the adapter's use recurs or reaches [`super::cpu_rules::IGPU_UNUSED_SHARE`] on any engine read.
+    pub fn used(&self) -> bool {
+        let unused = super::cpu_rules::IGPU_UNUSED_SHARE;
+        self.mean_3d >= unused
+            || self.mean_video.is_some_and(|v| v >= unused)
+            || self.mean_compute.is_some_and(|v| v >= unused)
+            || self.busy_days >= IGPU_BUSY_DAYS
     }
 
     /// The window in whole days, rounded up (at least 1).
@@ -536,6 +565,23 @@ impl PowerLimitSummary {
 pub struct CpuTelemetry {
     pub igpu_use: Vec<IgpuUse>,
     pub power_limits: Option<PowerLimitSummary>,
+    /// 249 (AR-06): D13's power source over the window (`power.ac`, written only while a system battery is present);
+    /// `None`: not recorded.
+    pub ac: Option<AcPower>,
+}
+
+/// The seconds of the window on AC power and on battery (`power.ac` samples of 1 and 0).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AcPower {
+    pub on_ac_seconds: u64,
+    pub on_battery_seconds: u64,
+}
+
+impl AcPower {
+    /// Whether most of the recorded seconds were on battery.
+    pub fn mostly_on_battery(&self) -> bool {
+        self.on_battery_seconds > self.on_ac_seconds
+    }
 }
 
 /// Everything one evaluation reads.

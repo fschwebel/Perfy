@@ -199,6 +199,9 @@ fn idle_igpu() -> IgpuUse {
         to: Timestamp::from_secs(NOW),
         active_seconds: 6 * 3600,
         mean_3d: 0.002,
+        mean_video: Some(0.0),
+        mean_compute: Some(0.0),
+        busy_days: 0,
     }
 }
 
