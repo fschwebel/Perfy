@@ -11195,9 +11195,14 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `d12_on_an_amd_laptop_never_advises_turning_the_integrated_graphics_off`, `d14_does_not_apply_to_a_laptop_chassis`;
   `advice::chassis::tests::without_lid_and_battery_facts_a_portable_chassis_is_a_laptop`.
 - **Instances**:
-  - 2026-11-15: D1, D2, D3, D12 and D14 read laptops from the Intel laptop rows only (fixed, item 249). Open: the
-    workload rules X.power, X.cooling, X.vrm and BUILD.cpu's purchase still read the laptop rows
-    (`workload_cpu::laptop_row`), since their texts name the processor model.
+  - 2026-11-15: D1, D2, D3, D12 and D14 read laptops from the Intel laptop rows only (fixed, item 249).
+  - 2026-11-15: the workload rules X.power, X.cooling, X.vrm and BUILD.cpu's purchase read the table's laptop rows
+    only (`workload_cpu::laptop_row`), so a laptop with a desktop or unlisted processor got the BIOS limits, cooler
+    mounting, socket heatsinks and a CPU purchase (fixed, item 269: `workload_cpu::laptop` uses the shared test and
+    names the table's model when it lists it, else "the processor"; the X.cooling ceiling names the laptop's cooling;
+    a non-Intel laptop's X.power note no longer names PL1 and PL2). Regression tests: `perfy-analyze`
+    `workload_advice::a_laptop_by_its_lid_gets_the_laptop_texts_whatever_its_processor_row`,
+    `a_laptop_with_an_unlisted_processor_gets_the_laptop_texts`.
   - 2026-11-15: D2 advised one kit's profile for two different kits; D3 advised Re-Size BAR without the card's
     support or the boot mode, which Perfy does not read (fixed, item 249: hand-set speed; checks first, confidence
     medium); tests `advice::rules::config_tests::d2_with_two_different_kits_sets_the_speed_by_hand`,

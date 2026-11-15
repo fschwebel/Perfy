@@ -222,12 +222,17 @@ pub(super) fn build_purchase(ctx: &Ctx<'_>, item: &mut TelemetryItem, x: f64, li
     let Some(vendor) = cpu_vendor(inv) else {
         return;
     };
+    // BC-2947: a laptop by its chassis, lid or battery facts, whatever the processor row says (a laptop row is named
+    // below with its model).
+    let laptop_pc = crate::advice::rules::is_laptop(inv);
     let Some(m) = cpu_row(inv) else {
-        item.notes.push(
+        item.notes.push(if laptop_pc {
+            LAPTOP_NO_CPU_PURCHASE.to_owned()
+        } else {
             "Perfy's table of processors does not list this one, so it cannot tell whether a processor with more \
              cores fits this board: no CPU purchase is advised from this data."
-                .to_owned(),
-        );
+                .to_owned()
+        });
         return;
     };
     let socket = m.spec.socket.name();
@@ -254,6 +259,10 @@ pub(super) fn build_purchase(ctx: &Ctx<'_>, item: &mut TelemetryItem, x: f64, li
              advised.",
             m.name()
         ));
+        return;
+    }
+    if laptop_pc {
+        item.notes.push(LAPTOP_NO_CPU_PURCHASE.to_owned());
         return;
     }
     let larger: Vec<&CpuSpec> = m.spec.larger_on_socket().collect();
@@ -563,10 +572,11 @@ pub(super) fn cross_power(
     ));
     // N3V-F07 (BC-1650): on Intel the inferred limit's ceiling names no gain above Intel's figure for the model.
     let gain = || intel_gain(row, ctx.inputs.power_limits, pl2 > pl1);
-    // 221c (cpu-support.md §1.2): a laptop processor's limits are the PC maker's, never compared with Intel's figure.
-    let laptop = laptop_row(ctx);
-    item.ceiling = if let Some(m) = laptop {
-        Some(laptop_power_ceiling(m, unknown_cause))
+    // 221c (cpu-support.md §1.2): a laptop processor's limits are the PC maker's, never compared with Intel's figure;
+    // BC-2947: any laptop by the shared test, not only a laptop row of the table.
+    let laptop = laptop(ctx);
+    item.ceiling = if let Some(l) = &laptop {
+        Some(laptop_power_ceiling(l, unknown_cause))
     } else if unknown_cause {
         Some(if intel {
             intel_inferred_ceiling(gain(), true)
@@ -592,12 +602,21 @@ pub(super) fn cross_power(
     };
     item.notes
         .push("Nothing to change if the all-core speed is acceptable.".to_owned());
-    if let Some(m) = laptop {
-        item.notes.push(format!(
-            "PL1 and PL2 of the {} are set by the PC maker in the laptop's firmware, often per performance mode; \
-             Intel's figures for the processor are not a target for a laptop. Perfy does not change them.",
-            m.name()
-        ));
+    if let Some(l) = &laptop {
+        // BC-2947: PL1 and PL2 are Intel's names; another vendor's laptop gets the same point without them.
+        item.notes.push(if intel {
+            format!(
+                "PL1 and PL2 of {} are set by the PC maker in the laptop's firmware, often per performance mode; \
+                 Intel's figures for the processor are not a target for a laptop. Perfy does not change them.",
+                l.the_cpu()
+            )
+        } else {
+            format!(
+                "The power limits of {} are set by the PC maker in the laptop's firmware, often per performance \
+                 mode. Perfy does not change them.",
+                l.the_cpu()
+            )
+        });
     } else if intel {
         // N3A-F08: Intel's stability advice concerns the 13th and 14th generation, the rows with a default profile.
         item.notes.push(match row.map(|m| (m.name(), m.spec.power)) {
@@ -699,19 +718,44 @@ pub(super) fn cross_power(
     out.push(item);
 }
 
-/// The CPU facts row when it is a laptop processor ([`CpuSpec::mobile`], cpu-support.md §1.2): its power limits are
-/// the PC maker's and its cooling is the laptop's, so the texts name no BIOS limit, Intel figure or cooler purchase.
-pub(super) fn laptop_row(ctx: &Ctx<'_>) -> Option<CpuMatch> {
-    cpu_row(ctx.inv()).filter(|m| m.spec.mobile())
+/// BUILD.cpu on a laptop whose processor the table does not list as a laptop processor (BC-2947).
+const LAPTOP_NO_CPU_PURCHASE: &str = "This PC is a laptop: its processor is part of the laptop's board, so no CPU \
+                                      purchase is advised.";
+
+/// A laptop as the workload rules read it (BC-2947): its power limits are the PC maker's and its cooling is the
+/// laptop's, so the texts name no BIOS limit, Intel figure, cooler purchase or socket.
+pub(super) struct Laptop {
+    /// The processor's model from the CPU facts table, when it lists it.
+    cpu: Option<String>,
 }
 
-/// X.power's ceiling on a laptop processor (221c): the PC maker's performance mode, never a BIOS limit or Intel's
-/// figure; with `unknown_cause`, the cooling as well.
-fn laptop_power_ceiling(m: CpuMatch, unknown_cause: bool) -> String {
+impl Laptop {
+    /// "the <model>", else "the processor".
+    fn the_cpu(&self) -> String {
+        self.cpu
+            .as_ref()
+            .map_or_else(|| "the processor".to_owned(), |n| format!("the {n}"))
+    }
+}
+
+/// `Some` when the PC is a laptop by the shared test ([`crate::advice::rules::is_laptop`]: the lid, battery and chassis facts,
+/// or a laptop processor of the CPU facts table, cpu-support.md §1.2), with the table's model name when it lists the
+/// processor. Before 249 the workload rules read the table's laptop rows only, so a laptop with a processor the table
+/// lists as a desktop one, or does not list, got the desktop texts (BC-2947).
+pub(super) fn laptop(ctx: &Ctx<'_>) -> Option<Laptop> {
+    let inv = ctx.inv();
+    crate::advice::rules::is_laptop(inv).then(|| Laptop {
+        cpu: cpu_row(inv).map(|m| m.name()),
+    })
+}
+
+/// X.power's ceiling on a laptop (221c): the PC maker's performance mode, never a BIOS limit or Intel's figure; with
+/// `unknown_cause`, the cooling as well.
+fn laptop_power_ceiling(l: &Laptop, unknown_cause: bool) -> String {
     let mode = format!(
-        "The PC maker sets the power limits of the {}: a higher performance mode in the maker's app or in Windows \
+        "The PC maker sets the power limits of {}: a higher performance mode in the maker's app or in Windows \
          (Settings, System, Power & battery, Power mode) may raise them, with more heat, fan noise and power",
-        m.name()
+        l.the_cpu()
     );
     if unknown_cause {
         format!(
@@ -890,8 +934,9 @@ pub(super) fn cross_vrm(
         (seconds as f64 / total as f64).min(1.0)
     };
     let met = long_days.len() >= PROCHOT_DAYS;
-    // 221c (cpu-support.md §1.2): on a laptop the embedded controller asserts PROCHOT, usually for its power supply.
-    let laptop = laptop_row(ctx);
+    // 221c (cpu-support.md §1.2): on a laptop the embedded controller asserts PROCHOT, usually for its power supply;
+    // BC-2947: any laptop by the shared test.
+    let laptop = laptop(ctx);
     let mut item = TelemetryItem::new(
         RuleKey::CrossVrm,
         None,

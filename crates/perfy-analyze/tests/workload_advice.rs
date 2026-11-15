@@ -1130,6 +1130,100 @@ fn a_laptop_week_names_the_pc_makers_limits_and_the_laptops_cooling() {
     );
 }
 
+/// The intel week of a laptop: the lid fact and `cpu.name`; the rest of the i9-13900K fixture.
+fn laptop_week(cpu_name: &str) -> WorkloadAdvice {
+    let inv = cpu_inventory(
+        "cpu-i9-13900k",
+        &[("cpu.name", cpu_name), ("system.lid", "yes")],
+    );
+    let mut t = intel_week();
+    t.cooling = Some(CoolingClocks {
+        seconds: 3600,
+        clock_mhz: 3600.0,
+        reference_mhz: 4500.0,
+        temp_c: Some(100.0),
+        learned: None,
+    });
+    run(&t, Some(&inv), Some(&day0(&inv)))
+}
+
+/// BC-2947: a laptop by its lid whose processor the table lists as a desktop one gets the laptop texts of X.power,
+/// X.cooling, X.vrm and BUILD.cpu, as a laptop row does (before, only the table's laptop rows did).
+#[test]
+fn a_laptop_by_its_lid_gets_the_laptop_texts_whatever_its_processor_row() {
+    let a = laptop_week("13th Gen Intel(R) Core(TM) i9-13900K");
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+    let power = item(&a, "X.power").expect("X.power");
+    assert!(
+        power.ceiling.as_deref().is_some_and(|c| c.starts_with(
+            "The PC maker sets the power limits of the Core i9-13900K: a higher performance mode"
+        )),
+        "{:?}",
+        power.ceiling
+    );
+    assert!(
+        power.notes.iter().all(|n| !n.contains("BIOS settings")),
+        "{:?}",
+        power.notes
+    );
+    let cooling = item(&a, "X.cooling").expect("X.cooling");
+    assert_eq!(cooling.purchase, None);
+    assert!(
+        cooling.ceiling.as_deref().is_some_and(|c| c.starts_with(
+            "Cooling that removes more heat (clean vents and fans, a stronger fan mode) raises"
+        )),
+        "{:?}",
+        cooling.ceiling
+    );
+    assert!(
+        cooling.actions.iter().any(|t| t.contains("air vents"))
+            && cooling
+                .actions
+                .iter()
+                .all(|t| !t.contains("cooler mounting")),
+        "{:?}",
+        cooling.actions
+    );
+    let vrm = item(&a, "X.vrm").expect("X.vrm");
+    assert!(
+        vrm.summary.contains("on a laptop") && vrm.actions.iter().all(|t| !t.contains("socket")),
+        "{} {:?}",
+        vrm.summary,
+        vrm.actions
+    );
+    let build = item(&a, "BUILD.cpu").expect("BUILD.cpu");
+    assert_eq!(build.purchase, None);
+    assert!(
+        build.notes.iter().any(|n| n
+            == "This PC is a laptop: its processor is part of the laptop's board, so no CPU purchase is advised."),
+        "{:?}",
+        build.notes
+    );
+}
+
+/// BC-2947: a laptop whose processor the table does not list names "the processor" in X.power's laptop ceiling and
+/// gets the laptop note in BUILD.cpu, not the note about an unlisted processor's board.
+#[test]
+fn a_laptop_with_an_unlisted_processor_gets_the_laptop_texts() {
+    let a = laptop_week("Intel(R) Processor Q-1000");
+    assert_eq!(a.wording_problems(), Vec::<String>::new());
+    let power = item(&a, "X.power").expect("X.power");
+    assert!(
+        power.ceiling.as_deref().is_some_and(|c| c.starts_with(
+            "The PC maker sets the power limits of the processor: a higher performance mode"
+        )),
+        "{:?}",
+        power.ceiling
+    );
+    let build = item(&a, "BUILD.cpu").expect("BUILD.cpu");
+    assert!(
+        build.notes.iter().any(|n| n
+            == "This PC is a laptop: its processor is part of the laptop's board, so no CPU purchase is advised."),
+        "{:?}",
+        build.notes
+    );
+}
+
 #[test]
 fn a_board_without_power_limits_is_named_in_the_cooling_item() {
     use perfy_analyze::advice::inputs::PowerLimitSummary;

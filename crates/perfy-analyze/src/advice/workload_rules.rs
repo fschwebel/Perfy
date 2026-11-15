@@ -5118,12 +5118,19 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 )
             };
             let mut item = TelemetryItem::new(RuleKey::CrossCooling, None, share.min(1.0), summary);
+            // 221c (cpu-support.md §1.2), BC-2947: a laptop's cooler is part of the laptop (the shared laptop test).
+            let laptop = cpu::laptop(ctx).is_some();
             // DEC-204: the gain of a better cooler, bounded by the measured loss.
             if let Some(d) = deficit {
                 let r = 1.0 / (1.0 - d);
                 item.ceiling = Some(format!(
-                    "A cooler that removes more heat raises the all-core clock by at most the loss measured against \
-                     the first seconds: {}, an upper bound; long all-core work speeds up less than the clock.",
+                    "{} raises the all-core clock by at most the loss measured against the first seconds: {}, an \
+                     upper bound; long all-core work speeds up less than the clock.",
+                    if laptop {
+                        "Cooling that removes more heat (clean vents and fans, a stronger fan mode)"
+                    } else {
+                        "A cooler that removes more heat"
+                    },
                     words::gain(r, r, "clock speed")
                 ));
             }
@@ -5182,8 +5189,8 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             item.notes.extend(note.clone());
             if information {
                 // Designed behaviour: no step; the ceiling tells what a better cooler could give at most.
-            } else if cpu::laptop_row(ctx).is_some() {
-                // 221c (cpu-support.md §1.2): a laptop's cooler is part of the laptop; no cooler purchase.
+            } else if laptop {
+                // No cooler purchase on a laptop.
                 item.actions.push(
                     "Clean dust from the air vents and fans, and keep the vents free: use the laptop on a hard, \
                      flat surface."

@@ -129,7 +129,11 @@ Minimum Assured Power (12th and 13th generation; the i5-1235U's page lists none,
   laptop row of the table. So an AMD laptop, or an Intel laptop part the table does not list, gets D1's laptop flash
   steps (keep it on AC power during the update; VT-x or SVM Mode only), D12 never advises turning its integrated
   graphics off, and D14 does not apply. D2 and D3 keep their step on a laptop and put first that the firmware may not
-  offer the setting (check the maker's manual), at medium confidence.
+  offer the setting (check the maker's manual), at medium confidence. The workload rules X.power, X.cooling, X.vrm
+  and BUILD.cpu read the same test (item 269, `workload_cpu::laptop`): they name the table's model when it lists the
+  processor, else "the processor"; BUILD.cpu says the processor is part of the laptop's board; X.cooling's ceiling
+  names the laptop's cooling (vents, fans, fan mode) instead of a cooler; on a non-Intel laptop X.power's note names
+  the maker's power limits without PL1 and PL2.
 
 ## 2. Findings in the current code
 
