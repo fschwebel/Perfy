@@ -270,6 +270,51 @@ fn slow_bench_query_inside_the_open_block() {
     );
 }
 
+/// The totals of Diagnostics and the Settings page (P-F07 of the 0.2.4 audit) on 10 days of 4 h blocks for 50
+/// series (3 000 chunk rows): the efficiency read, the statement it no longer runs (the valid samples summed
+/// by a second walk of the chunk table), and both totals in one call.
+#[test]
+fn slow_bench_totals() {
+    let dir = TestDir::new("bench-totals");
+    let (w, ids) = wide_writer(&dir, 50, StagePolicy::default());
+    sealed_days(&w, &ids, BASE, 10, &mut Rng::new(9));
+    let conn = w.connection();
+    let now = ts(BASE + 10 * DAY);
+    let e = crate::stats::efficiency(conn).expect("stats");
+    println!(
+        "BENCH totals: {} chunk rows, {:.1} MB of chunk blobs, file {:.1} MB",
+        e.raw_chunks.rows,
+        e.raw_chunks.bytes as f64 / 1e6,
+        e.file_bytes as f64 / 1e6
+    );
+    bench("efficiency (one walk of the chunk table)", 20, || {
+        timed(|| {
+            std::hint::black_box(crate::stats::efficiency(conn).expect("stats"));
+        })
+    });
+    bench(
+        "the second walk, for the valid samples (removed)",
+        20,
+        || {
+            timed(|| {
+                let n: i64 = conn
+                    .query_row(
+                        "SELECT coalesce(sum(valid_count), 0) FROM raw_chunk",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("sum");
+                std::hint::black_box(n);
+            })
+        },
+    );
+    bench("totals (efficiency and history profile)", 20, || {
+        timed(|| {
+            std::hint::black_box(crate::stats::totals(conn, now).expect("totals"));
+        })
+    });
+}
+
 /// Rollup of one series-day at 1 Hz (both levels, with a hot threshold and 8 histogram edges) and the
 /// compaction of one group-day of 50 series.
 #[test]

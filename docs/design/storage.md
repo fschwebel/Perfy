@@ -454,6 +454,15 @@ Resolution = max(sensor LSB, analysis step):
   process bytes together (30 days of both). Measured on generated data (`process_rows_are_counted_with_their_bytes`:
   24 rows per second out of 40 instances, five of them replaced every minute, CPU time in clock ticks, memory
   moving in 4 KiB steps, sparse I/O): 2.4 B per row, 5.0 MB per day at 24 rows every second.
+  Cost (P-F07 of the 0.2.4 audit): the read walks the chunk table, the largest of the store, and each walk reads
+  every leaf page of it. `efficiency` walks it once: one statement gives the rows, bytes, slots, days and valid
+  samples (a second statement for the valid samples walked it again). `stats::totals` (`StoreView::totals`) gives
+  the efficiency and the history profile of §10 from that one walk, for a caller that shows both; `history_profile`
+  alone still reads its own efficiency. Measured on 3 000 chunk rows of 4 h (18.9 MB of blobs, release build,
+  `slow_bench_totals`, 2026-11-15): 8.8 ms per walk with the other sums, 7.6 ms for the walk removed, 8.8 ms for
+  both totals. Diagnostics and the Settings page took six walks per round before (one read and two reads of two
+  walks each); they take three with the callers unchanged, two when the Settings read asks for `totals`, and one
+  when both share a result.
 
 ## 10. Rollups and retention
 

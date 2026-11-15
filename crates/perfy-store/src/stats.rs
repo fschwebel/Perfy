@@ -157,34 +157,45 @@ fn u(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
 }
 
-fn tier(conn: &Connection, sql: &str) -> rusqlite::Result<TierStats> {
-    conn.query_row(sql, [], |r| {
-        Ok(TierStats {
-            rows: u(r.get(0)?),
-            bytes: u(r.get(1)?),
-            samples: u(r.get(2)?),
-            days: u(r.get(3)?),
-        })
+#[cfg(test)]
+thread_local! {
+    /// Statements this thread ran over the chunk table (test seam: the totals walk it once).
+    static CHUNK_SCANS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn tier_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<TierStats> {
+    Ok(TierStats {
+        rows: u(r.get(0)?),
+        bytes: u(r.get(1)?),
+        samples: u(r.get(2)?),
+        days: u(r.get(3)?),
     })
 }
 
-/// Reads the statistics (a few aggregate queries; no blob is decoded).
+fn tier(conn: &Connection, sql: &str) -> rusqlite::Result<TierStats> {
+    conn.query_row(sql, [], tier_of)
+}
+
+/// The one statement over the chunk table: rows, blob bytes, sample slots, days and valid samples.
+fn chunk_totals_sql() -> String {
+    // `raw_chunk.series` references `series (id)` with foreign keys enforced, so the join drops no chunk.
+    format!(
+        "SELECT count(*), coalesce(sum(length(c.data)), 0), coalesce(sum(t.tick_count), 0), \
+         count(DISTINCT c.block_start - (c.block_start % {DAY_US})), coalesce(sum(c.valid_count), 0) \
+         FROM raw_chunk c JOIN series s ON s.id = c.series LEFT JOIN raw_ticks t \
+         ON t.sample_group = s.sample_group AND t.block_start = c.block_start"
+    )
+}
+
+/// Reads the statistics (a few aggregate queries; no blob is decoded). The chunk table, the largest of the
+/// store, is walked once: its row, byte, slot, day and valid-sample sums come from one statement (a second
+/// statement for the valid samples read every leaf page of the table again, P-F07 of the 0.2.4 audit).
 pub fn efficiency(conn: &Connection) -> rusqlite::Result<Efficiency> {
     let day = DAY_US;
-    let raw_chunks = tier(
-        conn,
-        &format!(
-            "SELECT count(*), coalesce(sum(length(c.data)), 0), coalesce(sum(t.tick_count), 0), \
-             count(DISTINCT c.block_start - (c.block_start % {day})) FROM raw_chunk c \
-             JOIN series s ON s.id = c.series LEFT JOIN raw_ticks t \
-             ON t.sample_group = s.sample_group AND t.block_start = c.block_start"
-        ),
-    )?;
-    let raw_valid_samples = u(conn.query_row(
-        "SELECT coalesce(sum(valid_count), 0) FROM raw_chunk",
-        [],
-        |r| r.get(0),
-    )?);
+    #[cfg(test)]
+    CHUNK_SCANS.with(|n| n.set(n.get().saturating_add(1)));
+    let (raw_chunks, raw_valid_samples) =
+        conn.query_row(&chunk_totals_sql(), [], |r| Ok((tier_of(r)?, u(r.get(4)?))))?;
     let raw_ticks = tier(
         conn,
         &format!(
@@ -326,9 +337,37 @@ pub fn tier_span(conn: &Connection) -> rusqlite::Result<TierSpan> {
     })
 }
 
+/// [`Efficiency`] and [`HistoryProfile`] of one read: what Diagnostics and the Settings page show.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Totals {
+    pub efficiency: Efficiency,
+    pub history: HistoryProfile,
+}
+
+/// Reads [`Totals`] at `now` with one walk of the chunk table: the history profile is derived from the
+/// efficiency read beside it. A caller that needs both asks for them here; [`efficiency`] followed by
+/// [`history_profile`] walks the table twice.
+pub fn totals(conn: &Connection, now: Timestamp) -> rusqlite::Result<Totals> {
+    let efficiency = efficiency(conn)?;
+    let history = history_profile_of(conn, &efficiency, now)?;
+    Ok(Totals {
+        efficiency,
+        history,
+    })
+}
+
 /// Reads [`HistoryProfile`] at `now` (aggregate queries only; no blob is decoded).
 pub fn history_profile(conn: &Connection, now: Timestamp) -> rusqlite::Result<HistoryProfile> {
-    let e = efficiency(conn)?;
+    history_profile_of(conn, &efficiency(conn)?, now)
+}
+
+/// [`history_profile`] from an [`Efficiency`] already read on `conn` (the same snapshot for both when the
+/// connection holds a read transaction).
+pub fn history_profile_of(
+    conn: &Connection,
+    e: &Efficiency,
+    now: Timestamp,
+) -> rusqlite::Result<HistoryProfile> {
     let sum = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).map(u);
     let label = |level: Level| {
         conn.query_row(
@@ -572,6 +611,74 @@ mod tests {
                 Some((e.file_bytes - e.free_bytes) as f64 / blobs),
             )
         );
+    }
+
+    /// The chunk-table statements this thread ran while `read` ran.
+    fn chunk_scans(read: impl FnOnce()) -> u32 {
+        let before = CHUNK_SCANS.with(std::cell::Cell::get);
+        read();
+        CHUNK_SCANS.with(std::cell::Cell::get) - before
+    }
+
+    /// P-F07 of the 0.2.4 audit: the totals walk the chunk table once. Two days of minute samples on two series,
+    /// rolled up: `totals` gives the efficiency and the history profile that the two calls give, with one
+    /// statement over the chunk table where the two calls take two; that statement names the table once and
+    /// gives the valid samples a separate sum gives.
+    #[test]
+    fn the_totals_walk_the_chunk_table_once() {
+        let dir = TestDir::new("stats-totals");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
+        let (a, b) = (series[&GroupId(1)][0], series[&GroupId(1)][1]);
+        for i in 0..2 * DAY / (60 * SECOND) {
+            let f = frame(
+                GroupId(1),
+                BASE + i * 60 * SECOND,
+                &[
+                    (a, Some((i % 7) as f64), SampleFlags::NONE),
+                    (b, (i % 3 == 0).then_some(1.0), SampleFlags::NONE),
+                ],
+            );
+            w.accept(&f).expect("accept");
+        }
+        let now = ts(BASE + 2 * DAY + HOUR);
+        w.run_daily(now, &JobPolicy::default()).expect("daily job");
+        let conn = w.connection();
+        let mut separate = None;
+        assert_eq!(
+            chunk_scans(|| {
+                let e = efficiency(conn).expect("stats");
+                let p = history_profile(conn, now).expect("profile");
+                separate = Some((e, p));
+            }),
+            2,
+            "one per call"
+        );
+        let mut both = None;
+        assert_eq!(
+            chunk_scans(|| both = Some(totals(conn, now).expect("totals"))),
+            1
+        );
+        let (e, p) = separate.expect("read");
+        assert!(e.raw_chunks.rows > 0 && e.raw_valid_samples > 0, "{e:?}");
+        let valid: i64 = conn
+            .query_row("SELECT sum(valid_count) FROM raw_chunk", [], |r| r.get(0))
+            .expect("sum");
+        assert_eq!(e.raw_valid_samples, valid as u64);
+        assert_eq!(
+            both,
+            Some(Totals {
+                efficiency: e,
+                history: p
+            })
+        );
+        // One scan, of the chunk table (alias `c`); the series and the ticks row of each chunk are looked up.
+        let plan = crate::testutil::query_plan(conn, &chunk_totals_sql());
+        let scans: Vec<&String> = plan
+            .iter()
+            .filter(|line| line.starts_with("SCAN"))
+            .collect();
+        assert_eq!(scans, ["SCAN c"], "{plan:?}");
     }
 
     /// Two days of a ±3 LSB random walk at 1 Hz on two series (one of them invalid half of the time),

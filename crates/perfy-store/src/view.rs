@@ -185,6 +185,12 @@ impl StoreView {
         Ok(stats::history_profile(&self.conn, now)?)
     }
 
+    /// [`StoreView::efficiency`] and [`StoreView::history_profile`] from one walk of the chunk table
+    /// ([`stats::totals`]): for a caller that shows both (Diagnostics and the Settings page).
+    pub fn totals(&self, now: Timestamp) -> Result<stats::Totals, ViewError> {
+        Ok(stats::totals(&self.conn, now)?)
+    }
+
     /// The open block as of the view's snapshot (at the first call): from the shared copy, or rebuilt from
     /// the stage rows.
     fn replay(&self) -> Result<&OpenRead, ViewError> {
