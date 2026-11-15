@@ -474,6 +474,18 @@ impl Assembler {
             .collect()
     }
 
+    /// When [`Assembler::on_time`] next has a frame to close: one period after the oldest pending tick of a
+    /// group. `None` while no frame is pending (the runtime's supervisor sleeps until this time, item 255).
+    pub fn next_deadline(&self) -> Option<Timestamp> {
+        self.groups
+            .values()
+            .filter_map(|group| {
+                let tick = group.pending.keys().next()?;
+                tick.checked_add_micros(group.spec.grid.period_micros())
+            })
+            .min()
+    }
+
     /// Closes every pending frame (shutdown).
     pub fn flush(&mut self) -> Vec<GroupFrame> {
         self.on_time(Timestamp::from_micros(i64::MAX))
@@ -746,6 +758,39 @@ mod tests {
             "at the limit"
         );
         assert_eq!(a.statuses()[0].late_calls, 1);
+    }
+
+    #[test]
+    fn no_frame_pending_gives_no_deadline() {
+        let mut a = assembler();
+        assert_eq!(a.next_deadline(), None);
+        // Both members of the 1 s group report: the frame closes with the second report.
+        a.on_report(values(0, S, &[(0, 1.0)]));
+        a.on_report(values(1, S, &[(0, 7.0)]));
+        assert_eq!(a.next_deadline(), None, "nothing left to close");
+    }
+
+    #[test]
+    fn a_pending_frame_is_due_one_period_after_its_tick() {
+        let mut a = assembler();
+        a.on_report(values(0, S, &[(0, 1.0)]));
+        let deadline = a.next_deadline().expect("the frame waits for b");
+        assert_eq!(deadline, at(2 * S));
+        assert!(
+            a.on_time(at(2 * S - 1)).is_empty(),
+            "not before its deadline"
+        );
+        assert_eq!(a.on_time(deadline).len(), 1, "closed at its deadline");
+    }
+
+    #[test]
+    fn the_deadline_is_that_of_the_oldest_pending_frame() {
+        let mut a = assembler();
+        // Two frames of the 1 s group wait for b; the 30 s group's only member reported, so it waits for none.
+        a.on_report(values(0, 30 * S, &[(0, 1.0)]));
+        a.on_report(values(0, 31 * S, &[(0, 1.0)]));
+        a.on_report(values(2, 30 * S, &[(0, 4.0)]));
+        assert_eq!(a.next_deadline(), Some(at(31 * S)));
     }
 
     #[test]

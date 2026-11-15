@@ -1576,6 +1576,19 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
     lane (EMI) therefore shares group 1 with the fast lane, is LATE after 300 ms and hung after 2 s. The
     supervisor thread runs the assembler and the
     watchdog; lanes wait on the monotonic clock (`SystemTicker`) or a `ManualTicker` in tests.
+  - Waits (item 255): no thread of the runtime wakes up on a fixed time-out. A lane sleeps until its next tick
+    is due (one sleep per tick; it woke every 100 ms before), and reads the clock again after at most 5 s
+    (`SystemTicker::RECHECK`), which bounds how late a tick runs when time passed that the sleep did not count
+    (a low-power state without a resume notification). The supervisor sleeps until a lane message, a wake-up (a
+    lifecycle event queued, the stop requested: `EventLog::wake_supervisor`) or the first deadline of its own
+    work: a frame to close one period after its tick, a call that reaches its hang limit, a lane restart whose
+    backoff ends, and every 250 ms while it counts awake time for an assumed Resume; at most `idle_wait` (2 s).
+    A lane that is in no call is looked at again one hang limit later, since a call started meanwhile cannot be
+    a hang earlier. It looked every 20 ms before, and still does while it stops and with a clock that is moved
+    from outside (`Ticker::real_time` false: tests, a replay at full speed). The tick instants, the hang limits
+    and the stop bound are unchanged. Measured with 18 scripted providers on 8 lanes over 10 s: the supervisor
+    1.1 wake-ups per second against 32.8, the lanes 5.6 sleeps per second together against 108.6
+    (`RuntimeStats::supervisor_wakeups`, `SystemTicker::sleeps`).
   - Clock (M2a.10): `perfy_collect::schedule::QpcClock` reads the raw QPC and `GetSystemTimePreciseAsFileTime`
     (`perfy_win::clock`); the console host uses it.
   - Restart backoff (M2a.12, no design value): the fast lane restarts 1 s, 2 s, then 4 s (doubling, capped at

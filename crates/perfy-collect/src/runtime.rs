@@ -57,6 +57,11 @@
 //! - Stop: the lanes finish their current call and exit, pending frames are flushed to the sink and the sink
 //!   is handed back (the host then shuts its writer down). A lane still in a call after the stop timeout
 //!   (2 s) is abandoned and counted, so that a stuck slow provider does not hold the stop for up to 60 s.
+//! - Waits (item 255): no thread of the runtime wakes up on a fixed time-out. A lane sleeps until its next tick
+//!   ([`crate::schedule::SystemTicker`]); the supervisor sleeps until a lane message, a wake-up (a lifecycle
+//!   event queued, the stop requested) or the first deadline of its own work (a frame to close, a call to
+//!   judge, a lane to restart), at most `idle_wait` (2 s). With a clock moved from outside (tests, a replay at
+//!   full speed) the supervisor looks every `poll` (20 ms), since no deadline of such a clock can be slept until.
 
 use crate::assembler::{
     Assembler, AssemblerStats, Budgets, GRACE_US, OFF_TICK_US, Outcome, ProviderStatus, Report,
@@ -182,8 +187,14 @@ pub struct RuntimeConfig {
     pub panic_forget_us: i64,
     /// Frame sink panics in a row (no frame delivered in between) after which the sink is given up.
     pub max_sink_panics: u32,
-    /// Longest real-time wait of the supervisor between two checks.
+    /// How often the supervisor looks at its work while it stops, and while the ticker's clock does not run by
+    /// itself ([`Ticker::real_time`]: tests, a replay at full speed). Otherwise it sleeps until a lane message, a
+    /// lifecycle event or its next deadline (item 255).
     pub poll: Duration,
+    /// The longest sleep of the supervisor. Everything it does by itself has a deadline it sleeps until and
+    /// everything else wakes it; this bound keeps a wake-up missed by mistake from stopping it for longer, at
+    /// one wake-up per `idle_wait` of a runtime with nothing to do.
+    pub idle_wait: Duration,
     /// How long `stop()` waits for the lanes to finish their current call before abandoning them.
     pub stop_timeout: Duration,
     /// After a Suspend, a Resume is assumed when none arrived within this much awake time.
@@ -217,6 +228,7 @@ impl Default for RuntimeConfig {
             panic_forget_us: 600_000_000,
             max_sink_panics: 10,
             poll: Duration::from_millis(20),
+            idle_wait: Duration::from_secs(2),
             stop_timeout: Duration::from_secs(2),
             suspend_timeout_us: 60_000_000,
         }
@@ -274,6 +286,9 @@ pub struct RuntimeStats {
     pub held: bool,
     /// Frames closed while held (reports of a tick that was in progress at the Hold) and dropped.
     pub held_frames: u64,
+    /// Times the supervisor thread woke up: for a lane message, a lifecycle event, the stop, or a deadline of
+    /// its own (item 255: with nothing to do it sleeps, where it woke every 20 ms before).
+    pub supervisor_wakeups: u64,
 }
 
 impl RuntimeStats {
@@ -312,6 +327,9 @@ enum Msg {
     Returned {
         provider: usize,
     },
+    /// Nothing to handle: a lifecycle event was queued or the stop was requested, and the supervisor, which
+    /// sleeps until a lane message or its own next deadline, reads them now.
+    Wake,
 }
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -319,7 +337,6 @@ fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Every lifecycle event since start, read by each lane and the supervisor at their own cursor.
-#[derive(Default)]
 struct EventLog {
     events: Mutex<Vec<RuntimeEvent>>,
     /// Events handled by the supervisor, and whether it has exited.
@@ -328,9 +345,29 @@ struct EventLog {
     /// The last hold command queued is a Hold (set under the `events` lock): a lane in the middle of a tick
     /// calls no further provider before it reads the Hold from the log.
     hold_queued: AtomicBool,
+    /// The supervisor's queue, for [`EventLog::wake_supervisor`].
+    waker: Sender<Msg>,
 }
 
 impl EventLog {
+    fn new(waker: Sender<Msg>) -> EventLog {
+        EventLog {
+            events: Mutex::default(),
+            handled: Mutex::default(),
+            cv: Condvar::new(),
+            hold_queued: AtomicBool::new(false),
+            waker,
+        }
+    }
+
+    /// Ends the supervisor's sleep (item 255: it waits for a lane message or its next deadline, and no longer
+    /// reads the log and the stop flag every 20 ms). Called after an event is queued and after the stop flag is
+    /// raised; a supervisor that is not asleep finds the message in its queue and looks once more.
+    fn wake_supervisor(&self) {
+        // The receiver is gone only once the supervisor has ended.
+        let _ = self.waker.send(Msg::Wake);
+    }
+
     fn since(&self, cursor: &mut usize) -> Vec<RuntimeEvent> {
         let all = lock(&self.events);
         let new = all.get(*cursor..).unwrap_or_default().to_vec();
@@ -386,6 +423,7 @@ impl RuntimeEvents {
             all.len()
         };
         self.ticker.wake();
+        self.log.wake_supervisor();
         n
     }
 }
@@ -1036,8 +1074,44 @@ struct Supervisor<S> {
     hangs: Vec<u32>,
 }
 
-/// Longest monotonic step counted as awake time while suspended (the supervisor checks every 20 ms).
+/// Longest monotonic step counted as awake time while suspended (the supervisor looks every
+/// [`AWAKE_CHECK_US`] meanwhile).
 const AWAKE_STEP_CAP_US: i64 = 1_000_000;
+
+/// How often the supervisor counts awake time while it waits for a Resume: well below [`AWAKE_STEP_CAP_US`],
+/// so that awake time is counted in full.
+const AWAKE_CHECK_US: i64 = 250_000;
+
+/// The shortest sleep of the supervisor: a deadline that stayed due by mistake cannot spin the thread.
+const MIN_WAIT_US: i64 = 1_000;
+
+/// Microseconds from `now` until the watchdog has to look at a lane again. With a call in progress (`calling`:
+/// its start and its limit): just after the call reaches its limit. Without one: one `lane_limit_us` from now,
+/// because a call that starts after this look is no hang before then; the look made then finds its start, and
+/// the sleep after it ends when the call's own limit does.
+fn watch_left_us(
+    calling: Option<(QpcInstant, i64)>,
+    lane_limit_us: i64,
+    now: QpcInstant,
+    frequency: u64,
+) -> i64 {
+    match calling {
+        None => lane_limit_us,
+        Some((since, limit_us)) => limit_us
+            .saturating_sub(qpc_micros_between(since, now, frequency))
+            .saturating_add(1),
+    }
+}
+
+/// The hang limit of `call` on `lane` (the module documentation, "Watchdog").
+fn call_limit_us(config: &RuntimeConfig, lane: &LaneRun, call: &str) -> i64 {
+    let lane_limit_us = config.hard_limit_us(lane.kind, lane.grid.period_micros());
+    if call == "sample" {
+        lane_limit_us
+    } else {
+        lane_limit_us.max(config.event_hard_limit_us)
+    }
+}
 
 struct Suspension {
     at: Timestamp,
@@ -1054,9 +1128,13 @@ impl<S: FrameSink> Supervisor<S> {
             self.publish();
         }
         loop {
-            if let Ok(msg) = self.rx.recv_timeout(self.config.poll) {
-                self.handle(msg);
+            match self.rx.recv_timeout(self.next_wait()) {
+                Ok(msg) => self.handle(msg),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // Cannot happen (the supervisor holds a sender itself); without this wait it would spin.
+                Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(self.config.poll),
             }
+            self.stats.supervisor_wakeups = self.stats.supervisor_wakeups.saturating_add(1);
             while let Ok(msg) = self.rx.try_recv() {
                 self.handle(msg);
             }
@@ -1083,8 +1161,49 @@ impl<S: FrameSink> Supervisor<S> {
         }
     }
 
+    /// How long the supervisor sleeps when no lane message and no wake-up comes: until the first time at which
+    /// it has work of its own, between [`MIN_WAIT_US`] and `config.idle_wait`. That work is: closing a frame
+    /// whose group did not report in full (one period after its tick), judging a provider call as hung,
+    /// restarting a lane after its backoff, and counting awake time while a Resume is awaited. While stopping
+    /// (the lanes end without a message) and with a clock that does not run by itself ([`Ticker::real_time`]:
+    /// tests, a replay at full speed) it looks every `config.poll`, as it always did before item 255.
+    fn next_wait(&self) -> Duration {
+        let env = &self.factory.env;
+        if env.stop.load(Ordering::SeqCst) || !env.ticker.real_time() {
+            return self.config.poll;
+        }
+        let frequency = env.clock.qpc_frequency();
+        let (now_qpc, now_utc) = (env.clock.now_qpc(), env.clock.now_utc());
+        let idle_us = i64::try_from(self.config.idle_wait.as_micros())
+            .unwrap_or(i64::MAX)
+            .max(MIN_WAIT_US);
+        let mut left_us = idle_us;
+        if let Some(deadline) = self.asm.next_deadline() {
+            left_us = left_us.min(deadline.micros_since(now_utc));
+        }
+        if self.suspended.is_some() {
+            // No hang is judged and no lane restarted while suspended (`run`).
+            if !self.assumed_resume {
+                left_us = left_us.min(AWAKE_CHECK_US);
+            }
+        } else {
+            for restart in &self.restarts {
+                left_us = left_us.min(qpc_micros_between(now_qpc, restart.due, frequency));
+            }
+            for lane in self.lanes.iter().filter(|l| l.handle.is_some()) {
+                let calling = lock(&lane.ctl.beat)
+                    .calling
+                    .map(|(_, since, call)| (since, call_limit_us(&self.config, lane, call)));
+                let lane_limit_us = call_limit_us(&self.config, lane, "sample");
+                left_us = left_us.min(watch_left_us(calling, lane_limit_us, now_qpc, frequency));
+            }
+        }
+        Duration::from_micros(left_us.clamp(MIN_WAIT_US, idle_us).unsigned_abs())
+    }
+
     fn handle(&mut self, msg: Msg) {
         match msg {
+            Msg::Wake => {}
             Msg::Report(report) => {
                 let frames = self.asm.on_report(report);
                 self.frames.extend(frames);
@@ -1461,14 +1580,7 @@ impl<S: FrameSink> Supervisor<S> {
             let Some((hung, since, call)) = calling else {
                 continue;
             };
-            let lane_limit_us = self
-                .config
-                .hard_limit_us(lane.kind, lane.grid.period_micros());
-            let limit_us = if call == "sample" {
-                lane_limit_us
-            } else {
-                lane_limit_us.max(self.config.event_hard_limit_us)
-            };
+            let limit_us = call_limit_us(&self.config, lane, call);
             if qpc_micros_between(since, now_qpc, frequency) <= limit_us {
                 continue;
             }
@@ -1757,6 +1869,7 @@ impl<S> RuntimeHandle<S> {
         drop(std::mem::take(&mut self.guards));
         self.stop.store(true, Ordering::SeqCst);
         self.ticker.wake();
+        self.events.log.wake_supervisor();
         let sink = self
             .supervisor
             .take()
@@ -1787,6 +1900,7 @@ impl<S> Drop for RuntimeHandle<S> {
         drop(std::mem::take(&mut self.guards));
         self.stop.store(true, Ordering::SeqCst);
         self.ticker.wake();
+        self.events.log.wake_supervisor();
         if !std::thread::panicking() {
             let _ = supervisor.join();
         }
@@ -1857,7 +1971,7 @@ fn start_inner<S: FrameSink + 'static>(
         .iter()
         .map(|p| p.descs.clone())
         .collect();
-    let log = Arc::new(EventLog::default());
+    let log = Arc::new(EventLog::new(tx.clone()));
     let env = LaneEnv {
         clock,
         ticker: Arc::clone(&ticker),
@@ -2017,6 +2131,9 @@ mod tests {
     /// The user's hold (#88 "stop recording") and its interplay with the system's sleep.
     #[path = "../../runtime_hold_tests.rs"]
     mod hold;
+    /// The waits of the supervisor and the lanes on a clock that runs by itself (item 255).
+    #[path = "../../runtime_wait_tests.rs"]
+    mod waits;
     use crate::provider::Cadence;
     use crate::register::tests::{MemRegistrar, desc};
     use crate::register::{SeriesRegistrar, register};

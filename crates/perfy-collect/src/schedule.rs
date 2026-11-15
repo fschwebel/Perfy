@@ -5,16 +5,17 @@
 //! or late are skipped and counted, never replayed. A backward wall-clock step past the last tick re-aligns the
 //! schedule to the new time (the assembler then drops frames until UTC passes the last stored tick).
 //!
-//! [`SystemTicker`] waits on the monotonic clock, so a wall-clock step during a wait does not stretch it;
-//! [`ManualTicker`] lets tests move a [`ManualClock`] and wake the lanes deterministically. [`QpcClock`] is the
-//! production clock (raw QPC and precise UTC from perfy-win); [`StdClock`] is a standard-library clock whose
-//! monotonic readings are not raw QPC values.
+//! [`SystemTicker`] waits on the monotonic clock, so a wall-clock step during a wait does not stretch it, and it
+//! sleeps until the tick is due: a lane with nothing due does not wake up (item 255; it woke every 100 ms
+//! before). [`ManualTicker`] lets tests move a [`ManualClock`] and wake the lanes deterministically. [`QpcClock`]
+//! is the production clock (raw QPC and precise UTC from perfy-win); [`StdClock`] is a standard-library clock
+//! whose monotonic readings are not raw QPC values.
 
 use perfy_model::time::{
     Clock, ManualClock, Observation, QpcInstant, StepDetector, TickGrid, Timestamp,
     qpc_micros_between,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -205,8 +206,15 @@ pub trait Ticker: Send + Sync {
     /// Waits until the clock reaches `deadline` (UTC); returns `false` as soon as `stop` is set. May return
     /// `true` early after [`Ticker::wake`]: the lane then re-checks its events and its schedule.
     fn wait_until(&self, deadline: Timestamp, stop: &AtomicBool) -> bool;
-    /// Wakes every waiter so that it re-checks `stop` and the lifecycle events.
+    /// Wakes every waiter so that it re-checks `stop` and the lifecycle events. A stop request is followed by a
+    /// `wake()`: a waiter is not expected to notice the flag by itself.
     fn wake(&self);
+    /// Whether the clock of this ticker runs by itself, as real time does: a thread may then sleep until a time
+    /// of that clock without re-reading it meanwhile. `false` (the default): the clock is moved from outside
+    /// (tests, a replay at full speed), so a thread that waits for a time of it re-reads it at short intervals.
+    fn real_time(&self) -> bool {
+        false
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -214,22 +222,47 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Production ticker: converts the remaining UTC time to a monotonic deadline and sleeps on a condition
-/// variable; re-checks at least every 100 ms. [`Ticker::wake`] ends every wait early (`true`, or `false` when
-/// stopping), so that a lane re-reads UTC after a resume or a lifecycle event.
+/// variable until it is due (item 255: one sleep per tick, where a lane woke every 100 ms before).
+/// [`Ticker::wake`] ends every wait early (`true`, or `false` when stopping), so that a lane re-reads UTC
+/// after a resume or a lifecycle event; a sleep is never longer than [`SystemTicker::RECHECK`].
 pub struct SystemTicker {
     clock: Arc<dyn Clock>,
     /// Incremented by every `wake()`.
     lock: Mutex<u64>,
     cv: Condvar,
+    recheck: Duration,
+    /// Sleeps started by the waiters since the ticker was created.
+    sleeps: AtomicU64,
 }
 
 impl SystemTicker {
+    /// The longest single sleep of a waiter. A stop, a lifecycle event and a resume wake the waiters
+    /// ([`Ticker::wake`]); this bound covers time that passes without such a wake while the sleep does not
+    /// count it: a timed wait on Windows 8 and later leaves out the time the system spends in a low-power
+    /// state (documented for `WaitForSingleObject`), and the monotonic clock counts it. A waiter then runs at
+    /// most this long after its tick was due, instead of one whole remaining wait later (up to the period of
+    /// a slow lane). A lane with a period up to this bound sleeps once per tick.
+    pub const RECHECK: Duration = Duration::from_secs(5);
+
     pub fn new(clock: Arc<dyn Clock>) -> SystemTicker {
+        SystemTicker::with_recheck(clock, SystemTicker::RECHECK)
+    }
+
+    /// A ticker whose waiters re-read the clock at least every `recheck` (at least 1 ms).
+    pub fn with_recheck(clock: Arc<dyn Clock>, recheck: Duration) -> SystemTicker {
         SystemTicker {
             clock,
             lock: Mutex::new(0),
             cv: Condvar::new(),
+            recheck: recheck.max(Duration::from_millis(1)),
+            sleeps: AtomicU64::new(0),
         }
+    }
+
+    /// Sleeps started by the waiters so far: with nothing to wake them, one per tick waited for (and one per
+    /// [`SystemTicker::RECHECK`] of a longer wait).
+    pub fn sleeps(&self) -> u64 {
+        self.sleeps.load(Ordering::Relaxed)
     }
 }
 
@@ -238,9 +271,12 @@ impl Ticker for SystemTicker {
         let remaining = deadline.micros_since(self.clock.now_utc());
         let start = self.clock.now_qpc();
         let frequency = self.clock.qpc_frequency();
+        let recheck_us = i64::try_from(self.recheck.as_micros()).unwrap_or(i64::MAX);
         let mut guard = lock(&self.lock);
         let generation = *guard;
         loop {
+            // Both are read under the lock that `wake()` takes, so a stop or a wake that comes after this
+            // check finds the waiter asleep and wakes it: no stop is missed between the check and the sleep.
             if stop.load(Ordering::SeqCst) {
                 return false;
             }
@@ -255,7 +291,8 @@ impl Ticker for SystemTicker {
             if left <= 0 {
                 return true;
             }
-            let chunk = Duration::from_micros(left.clamp(1, 100_000).unsigned_abs());
+            let chunk = Duration::from_micros(left.clamp(1, recheck_us.max(1)).unsigned_abs());
+            self.sleeps.fetch_add(1, Ordering::Relaxed);
             guard = self
                 .cv
                 .wait_timeout(guard, chunk)
@@ -268,6 +305,10 @@ impl Ticker for SystemTicker {
         let mut guard = lock(&self.lock);
         *guard = guard.wrapping_add(1);
         self.cv.notify_all();
+    }
+
+    fn real_time(&self) -> bool {
+        true
     }
 }
 
@@ -550,6 +591,89 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(waiter.join().expect("join"), "a wake is not a stop");
+    }
+
+    #[test]
+    fn the_system_ticker_sleeps_once_until_a_deadline_that_nothing_moves() {
+        let clock = Arc::new(StdClock::new());
+        let ticker = SystemTicker::new(Arc::clone(&clock) as Arc<dyn Clock>);
+        let deadline = clock.now_utc().checked_add_micros(350_000).expect("time");
+        assert!(ticker.wait_until(deadline, &AtomicBool::new(false)));
+        // One sleep for the whole wait (a wait in steps of 100 ms took four); a second one covers a sleep that
+        // the system ends early.
+        assert!(ticker.sleeps() <= 2, "{} sleeps", ticker.sleeps());
+    }
+
+    /// Blocks until the waiters of `ticker` have started `sleeps` sleeps.
+    fn asleep(ticker: &SystemTicker, sleeps: u64) {
+        let start = Instant::now();
+        while ticker.sleeps() < sleeps {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "the waiter sleeps"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_stop_followed_by_a_wake_ends_a_long_system_ticker_wait() {
+        // A re-check a minute away: only the wake can end the wait in time.
+        let clock: Arc<dyn Clock> = Arc::new(StdClock::new());
+        let ticker = Arc::new(SystemTicker::with_recheck(
+            Arc::clone(&clock),
+            Duration::from_secs(60),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let deadline = clock.now_utc().checked_add_micros(3_600 * S).expect("time");
+        let waiter = {
+            let (t, s) = (Arc::clone(&ticker), Arc::clone(&stop));
+            std::thread::spawn(move || t.wait_until(deadline, &s))
+        };
+        asleep(&ticker, 1);
+        let stopped = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        ticker.wake();
+        assert!(!waiter.join().expect("join"), "the stop ends the wait");
+        assert!(
+            stopped.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            stopped.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_stop_raised_before_the_wait_ends_it_without_a_wake() {
+        let clock: Arc<dyn Clock> = Arc::new(StdClock::new());
+        let ticker = SystemTicker::with_recheck(Arc::clone(&clock), Duration::from_secs(60));
+        let deadline = clock.now_utc().checked_add_micros(3_600 * S).expect("time");
+        assert!(!ticker.wait_until(deadline, &AtomicBool::new(true)));
+        assert_eq!(ticker.sleeps(), 0, "no sleep after a stop");
+    }
+
+    #[test]
+    fn a_system_ticker_wait_reads_the_clock_again_within_its_bound() {
+        // A clock that jumps past the deadline with no wake (time the sleep did not count): the waiter sees it
+        // at its next re-check.
+        let manual = Arc::new(ManualClock::new(at(0)));
+        let clock: Arc<dyn Clock> = Arc::clone(&manual) as Arc<dyn Clock>;
+        let ticker = Arc::new(SystemTicker::with_recheck(clock, Duration::from_millis(50)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let (t, s) = (Arc::clone(&ticker), Arc::clone(&stop));
+            std::thread::spawn(move || t.wait_until(at(S), &s))
+        };
+        asleep(&ticker, 2);
+        assert!(!waiter.is_finished(), "the clock has not moved");
+        manual.advance_micros(S);
+        assert!(waiter.join().expect("join"), "due after the re-check");
+    }
+
+    #[test]
+    fn only_the_system_ticker_says_its_clock_runs_by_itself() {
+        let manual = Arc::new(ManualClock::new(at(0)));
+        assert!(!ManualTicker::new(Arc::clone(&manual)).real_time());
+        assert!(SystemTicker::new(Arc::new(StdClock::new())).real_time());
     }
 
     #[test]
