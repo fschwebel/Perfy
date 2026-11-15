@@ -210,6 +210,66 @@ fn slow_bench_queries() {
     }
 }
 
+/// A chart that follows the last 15 minutes (P-F13 of the 0.2.4 audit): one raw query per series whose range
+/// lies inside the open block, 20 minutes after a 4 h block of the same UTC day was sealed.
+#[test]
+fn slow_bench_query_inside_the_open_block() {
+    let dir = TestDir::new("bench-query-open");
+    let (mut w, ids) = wide_writer(&dir, 3, StagePolicy::default());
+    let mut rng = Rng::new(8);
+    // The 00:00 block is sealed (written directly); the writer then holds 20 minutes of the 04:00 block.
+    let ticks: Vec<Timestamp> = (0..14_400).map(|i| ts(BASE + i * SECOND)).collect();
+    let columns: Columns = ids.iter().map(|s| (*s, walk(&mut rng, 14_400))).collect();
+    let sealed = encode_block(GroupId(1), ts(BASE), &ticks, &columns).expect("block");
+    insert_block(w.connection(), &sealed).expect("insert");
+    let mut t = BASE + 4 * HOUR;
+    let end = t + 20 * 60 * SECOND;
+    while t < end {
+        let samples: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                (
+                    *id,
+                    Some(rng.range_i64(0, 1000) as f64 / 10.0),
+                    SampleFlags::NONE,
+                )
+            })
+            .collect();
+        w.accept(&frame(GroupId(1), t, &samples)).expect("accept");
+        t += SECOND;
+    }
+    let from = end - 15 * 60 * SECOND;
+    let result = query_series(
+        w.connection(),
+        Some(w.block()),
+        ids[0],
+        ts(from),
+        ts(end),
+        1920,
+    )
+    .expect("query");
+    assert_eq!((result.tier, result.columns.len()), (Tier::Raw, 900));
+    bench(
+        "query of the last 15 min inside the open block",
+        200,
+        || {
+            timed(|| {
+                std::hint::black_box(
+                    query_series(
+                        w.connection(),
+                        Some(w.block()),
+                        ids[0],
+                        ts(from),
+                        ts(end),
+                        1920,
+                    )
+                    .expect("query"),
+                );
+            })
+        },
+    );
+}
+
 /// Rollup of one series-day at 1 Hz (both levels, with a hot threshold and 8 histogram edges) and the
 /// compaction of one group-day of 50 series.
 #[test]

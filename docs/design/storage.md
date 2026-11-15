@@ -641,7 +641,11 @@ Resolution = max(sensor LSB, analysis step):
   (M1a.18, `reader.rs`): one point per tick of the series' group in `[from, to)`, the dequantized SI value (`None`
   for an invalid sample or a tick without a sample of the series) and the flags; sealed blocks first, then the open
   block, which holds every committed sample not yet sealed after replay, so stage rows need not be read. A reader
-  without the open block sees the sealed part only. Tested against a naive oracle across seals and restarts.
+  without the open block sees the sealed part only. A range that starts at or after the open block's first tick of
+  the group reads no sealed block (the open block holds only ticks after every sealed one), so a chart that
+  follows the last minutes fetches and decodes no 4 h block: 0.03 ms per series against 0.27 ms
+  (`slow_bench_query_inside_the_open_block`, release build, 2026-11-15). Tested against a naive oracle across
+  seals and restarts.
   A reader on another connection rebuilds the writer's open block from the committed stage rows with
   `reader::open_block_from_stage` (M1b.11; the replay code of `Writer::resume`, `OpenBlock::replay_stage_row`,
   without writing; rows that cannot be replayed are counted, and the writer quarantines them at its next start),

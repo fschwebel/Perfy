@@ -190,12 +190,20 @@ pub fn read_samples(
     if from >= to {
         return Ok((meta, read));
     }
+    let open_group = open.and_then(|b| b.group(group));
+    // The open block holds only ticks after every sealed one of its group, so a range that starts at or after
+    // its first tick holds no sealed tick: the day's last sealed block is neither fetched nor decoded (a chart
+    // that follows the last minutes read and dropped one 4 h block per series and request).
+    let in_open_block =
+        open_group.is_some_and(|(ticks, _)| ticks.first().is_some_and(|t| *t <= from));
     // Every block (4 h, daily, or a day compacted into one block) starts at or after the UTC day of
     // the first tick it holds. BOUND (BC-975): the blocks of a group do not overlap, so a block followed by
     // another one starting at or before `from` ends before the range and is not decoded (a one-hour read of a
     // 1 Hz series decoded up to six 4 h blocks); this holds for 4 h and compacted day blocks alike.
     let lowest = block_start(from, BLOCK_DAY_US);
-    let blocks: Vec<BlockRows> = {
+    let blocks: Vec<BlockRows> = if in_open_block {
+        Vec::new()
+    } else {
         let mut st = conn.prepare(
             "SELECT t.block_start, t.id, t.data, c.id, c.data, t.tick_count FROM raw_ticks t \
              LEFT JOIN raw_chunk c ON c.series = ?1 AND c.block_start = t.block_start \
@@ -242,7 +250,7 @@ pub fn read_samples(
                 .filter(|(t, _)| *t >= from && *t < to),
         );
     }
-    if let Some((ticks, columns)) = open.and_then(|b| b.group(group)) {
+    if let Some((ticks, columns)) = open_group {
         let first = ticks.partition_point(|t| *t < from);
         let end = ticks.partition_point(|t| *t < to);
         let mut column = columns.get(&series).map(|c| c.iter_from(first));
@@ -480,6 +488,60 @@ mod tests {
             starts,
             [4 * HOUR],
             "the 00:00 block ends where the read starts"
+        );
+    }
+
+    /// A read that starts inside the open block fetches no sealed block. Ticks every hour from 00:00 to 10:00: the
+    /// blocks 00:00 and 04:00 are sealed, 08:00 to 10:00 are in the open block. With every sealed ticks row made
+    /// corrupt, a read from the open block's first tick on reports none of them and returns the open ticks; a read
+    /// that starts one microsecond earlier still reads the day's last sealed block.
+    #[test]
+    fn a_read_inside_the_open_block_fetches_no_sealed_block() {
+        let dir = TestDir::new("reader-open-only");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let s = series[&G1][0];
+        for h in 0..11 {
+            w.accept(&frame(
+                G1,
+                BASE + h * HOUR,
+                &[(s, Some(h as f64), SampleFlags::NONE)],
+            ))
+            .expect("accept");
+        }
+        w.connection()
+            .execute("UPDATE raw_ticks SET tick_count = tick_count + 1", [])
+            .expect("update");
+        let read = |from: i64, to: i64| -> (Vec<i64>, Vec<i64>) {
+            let read = read_series(
+                w.connection(),
+                Some(w.block()),
+                s,
+                ts(BASE + from),
+                ts(BASE + to),
+            )
+            .expect("read");
+            (
+                read.points
+                    .iter()
+                    .map(|p| (p.ts.micros() - BASE) / HOUR)
+                    .collect(),
+                read.corrupt.iter().map(|c| c.ts.micros() - BASE).collect(),
+            )
+        };
+        assert_eq!(
+            read(8 * HOUR, 11 * HOUR),
+            (vec![8, 9, 10], vec![]),
+            "from the open block's first tick"
+        );
+        assert_eq!(
+            read(9 * HOUR + 1, 10 * HOUR + 1),
+            (vec![10], vec![]),
+            "later in the open block"
+        );
+        assert_eq!(
+            read(8 * HOUR - 1, 11 * HOUR),
+            (vec![8, 9, 10], vec![4 * HOUR]),
+            "one microsecond before the open block, the last sealed block is read"
         );
     }
 
