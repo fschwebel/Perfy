@@ -3,7 +3,7 @@
 //! width), rendered by the real eframe glow window over synthetic data only (`machine.rs`, built from the metric catalogue, and the M5.10 vendor-source fixture):
 //! never this machine's data or the installed collector. Feeds are in memory; no pipe is opened.
 //!
-//! With `--readme` (`cargo xtask screenshots`), it renders the README images instead: seven pages
+//! With `--readme` (`cargo xtask screenshots`), it renders the README images instead: eight pages
 //! ([`README_SCENES`]), in a 1280 × 800 window (Advice 1280 × 1300, [`README_TALL`]) with the empty bottom cropped
 //! ([`crop_empty_bottom`]), in one theme
 //! (dark unless `--theme light`), times in UTC, written as `<out>/<page>-<theme>.png` without an index. eframe's `__screenshot` feature is never used: images come from
@@ -149,11 +149,12 @@ fn crop_empty_bottom(image: &egui::ColorImage) -> egui::ColorImage {
 
 /// The README images (`--readme`), in README order: (page token, state token) of a scene, one image per main page,
 /// written as `<page>-<theme>.png`.
-const README_SCENES: [(&str, &str); 7] = [
+const README_SCENES: [(&str, &str); 8] = [
     ("now", "full"),
     ("history", "full-1h-memory"),
     ("timeline", "full"),
     ("compare", "full-result"),
+    ("components", "full"),
     ("advice", "full"),
     ("learn", "full"),
     ("settings", "full"),

@@ -14,8 +14,8 @@ Perfy is for:
 - VR players who stream to a headset.
 
 **Support is most complete on AMD Ryzen processors and AMD Radeon graphics cards.** Support for Intel processors and
-NVIDIA graphics cards is partial. The Hardware support card on the Sensors & coverage page lists what Perfy reads on
-your PC and what it cannot read. To report a missing or wrong value, open an issue on the project's GitHub page. The
+NVIDIA graphics cards is partial. The Components page lists what Perfy reads of each component of your PC and what
+it cannot read, with the reason. To report a missing or wrong value, open an issue on the project's GitHub page. The
 developer guide, [docs/dev/README.md](docs/dev/README.md), explains how to build Perfy and work on it.
 
 ## Screenshots
@@ -64,11 +64,16 @@ certification and rated power for the power estimate with an optional price per 
 service keeps (with the size each choice reaches on your PC) and the switch that stops recording, the connection to
 the service, and further down the About section with versions, data folder, retention and third-party notices.
 
+Components is the page about the hardware: one row per component with its device, its key values and how fully
+Perfy reads it; a row opens to the component's details, live values and sources, with the reason for anything
+Perfy cannot read.
+
+![Components page](docs/screenshots/components-dark.png)
+
 ![Settings page](docs/screenshots/settings-dark.png)
 
-The other pages: Sessions & events lists the workload sessions and the events of a range; Components has one card per
-component with its inventory facts and live values; Sensors & coverage shows the Hardware support card, Perfy's own
-health and every source with its status.
+The other pages: Sessions & events lists the workload sessions and the events of a range; About shows Perfy's
+version, its own health and cost, the agent, every source with its status, and the installation.
 
 ## What Perfy does
 
@@ -139,7 +144,7 @@ data stays on the PC.
 
   Both are read through the hardware sensors service, which setup offers when it finds one of them.
 
-  If PawnIO was installed with the "expose to non-administrators" option, Sensors & coverage shows a warning.
+  If PawnIO was installed with the "expose to non-administrators" option, Components shows a warning.
 - Reports and exports leave out personal details by default: user and computer names, profile paths, e-mail
   addresses, serial numbers and network identifiers. Perfy records the foreground application by its program name
   only, and does not read window titles.
@@ -175,13 +180,13 @@ pasted into a PowerShell window started with Run as administrator).
 - The `Perfy` service starts at the end of the install. Open Perfy from the Start menu (shortcut "Perfy") or run
   `perfy`.
 - The agent starts at the next sign-in. Until then, Now shows "No Perfy agent in this session" and a
-  **Start Perfy agent** button, which Sensors & coverage also has. The agent provides the GPU sensors, the cooler,
+  **Start Perfy agent** button, which About also has. The agent provides the GPU sensors, the cooler,
   Game Mode and the foreground application.
 - The first sample arrives within 2 s.
 - Full advice for a workload needs enough data about it. For games, that is at least 3 sessions and 3 hours on 2
   days or more. Advice shows the progress of each workload, and a first finding before that as an early signal.
-- Sensors & coverage lists every source, and for an unavailable one the reason, such as a missing component or no
-  running agent.
+- About lists every source, and for an unavailable one the reason, such as a missing component or no running
+  agent; Components shows the same per component.
 
 ## Command line
 
@@ -208,7 +213,7 @@ perfy export --from <utc> --to <utc> [--metric <name>|<prefix>.*]... [--out <fil
 The installer does not add Perfy to `PATH`, so give the full path. PowerShell runs a quoted path only after `&`
 (`& "C:\Program Files\Perfy\perfy.exe" report --out perfy-report.md`, or
 `& "C:\Program Files\Perfy\perfy.exe" report --hardware --out perfy-hardware.md`); Command Prompt takes the quoted
-path alone. The Hardware support card on Sensors & coverage also has a button that saves the redacted hardware report
+path alone. The Hardware support card on Components also has a button that saves the redacted hardware report
 to your Documents folder.
 
 Example in PowerShell: run `& "C:\Program Files\Perfy\perfy.exe" run --label build -- cargo build --release` twice
