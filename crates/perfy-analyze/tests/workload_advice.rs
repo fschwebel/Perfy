@@ -334,7 +334,8 @@ fn a_week_of_this_machine_gives_free_fixes_first_and_queued_purchases() {
     let cross: Vec<&str> = a.cross.iter().map(|i| i.rule.id()).collect();
     assert_eq!(
         cross,
-        ["X.cooling", "X.commit", "X.network", "X.nvme", "X.hdd"]
+        ["X.cooling", "X.network", "X.nvme", "X.hdd", "X.commit"],
+        "245: commit pressure with a page file Windows manages and enlarges is information, ranked last"
     );
     golden("this-machine-week", &a);
 }

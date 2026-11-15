@@ -155,6 +155,20 @@ impl Attribution {
         self.add_label(workload, seconds);
     }
 
+    /// `seconds` whose images already hold seconds-weighted shares `weights` (seconds × share, summed over the
+    /// seconds; D4's process rows): as [`Attribution::add_images`] with each weight divided by `seconds`.
+    pub fn add_weighted(&mut self, seconds: f64, weights: &[(String, f64)]) {
+        let seconds = clean_seconds(seconds);
+        if seconds == 0.0 {
+            return;
+        }
+        let shares: Vec<(String, f64)> = weights
+            .iter()
+            .map(|(i, w)| (i.clone(), w / seconds))
+            .collect();
+        self.add_images(seconds, &shares);
+    }
+
     /// Seconds counted.
     pub fn seconds(&self) -> f64 {
         self.seconds
@@ -265,46 +279,146 @@ fn span_text(seconds: u64) -> String {
     }
 }
 
-/// The when line of `spans` (start, seconds): their count, the UTC days they started on, their total, and the
-/// [`WHEN_EPISODES`] longest, longest first (ties: earliest first), with their UTC start to the minute. `None`
-/// without a span.
-pub fn when_line(spans: &[(Timestamp, u64)]) -> Option<String> {
-    let mut v: Vec<(Timestamp, u64)> = spans.to_vec();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let first = *v.first()?;
-    let days: BTreeSet<Date> = v.iter().map(|(t, _)| Date::of(*t)).collect();
-    let total = v.iter().fold(0u64, |a, (_, s)| a.saturating_add(*s));
-    if v.len() == 1 {
-        return Some(format!(
-            "once: {} on {}",
-            span_text(first.1),
-            utc_minute_text(first.0)
-        ));
+/// Episodes summed as they are found, in bounded memory: their count, the UTC days they started on, their total
+/// seconds and the [`WHEN_EPISODES`] longest (longest first, ties: earliest first).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EpisodeStats {
+    count: u64,
+    days: BTreeSet<Date>,
+    total: u64,
+    largest: Vec<(Timestamp, u64)>,
+}
+
+impl EpisodeStats {
+    /// The statistics of `spans` (start, seconds).
+    pub fn of(spans: &[(Timestamp, u64)]) -> EpisodeStats {
+        let mut s = EpisodeStats::default();
+        for (t, n) in spans {
+            s.push(*t, *n);
+        }
+        s
     }
-    let largest: Vec<String> = v
-        .iter()
-        .take(WHEN_EPISODES)
-        .enumerate()
-        .map(|(i, (t, s))| {
-            if i == 0 {
-                format!("longest {} on {}", span_text(*s), utc_minute_text(*t))
-            } else {
-                let at = utc_minute_text(*t);
-                format!(
-                    "{} on {}",
-                    span_text(*s),
-                    at.strip_suffix(" UTC").unwrap_or(&at)
-                )
+
+    /// One more episode, from `start`, `seconds` long.
+    pub fn push(&mut self, start: Timestamp, seconds: u64) {
+        self.count = self.count.saturating_add(1);
+        self.days.insert(Date::of(start));
+        self.total = self.total.saturating_add(seconds);
+        self.largest.push((start, seconds));
+        self.largest
+            .sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        self.largest.truncate(WHEN_EPISODES);
+    }
+
+    /// Episodes counted.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// The UTC days the episodes started on.
+    pub fn days(&self) -> usize {
+        self.days.len()
+    }
+
+    /// Seconds of all the episodes.
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// The longest episode (the earliest of equal ones).
+    pub fn longest(&self) -> Option<(Timestamp, u64)> {
+        self.largest.first().copied()
+    }
+
+    /// The when line: the count, the days, the total, and the [`WHEN_EPISODES`] longest with their UTC start to the
+    /// minute; `None` without an episode.
+    pub fn line(&self) -> Option<String> {
+        let first = *self.largest.first()?;
+        if self.count == 1 {
+            return Some(format!(
+                "once: {} on {}",
+                span_text(first.1),
+                utc_minute_text(first.0)
+            ));
+        }
+        let largest: Vec<String> = self
+            .largest
+            .iter()
+            .enumerate()
+            .map(|(i, (t, s))| {
+                if i == 0 {
+                    format!("longest {} on {}", span_text(*s), utc_minute_text(*t))
+                } else {
+                    let at = utc_minute_text(*t);
+                    format!(
+                        "{} on {}",
+                        span_text(*s),
+                        at.strip_suffix(" UTC").unwrap_or(&at)
+                    )
+                }
+            })
+            .collect();
+        Some(format!(
+            "{} on {}, {} in all; {}",
+            times(self.count),
+            words::count(self.days.len(), "day", "days"),
+            span_text(self.total),
+            largest.join(", ")
+        ))
+    }
+}
+
+/// "1 time", "80 times".
+fn times(n: u64) -> String {
+    format!("{n} {}", if n == 1 { "time" } else { "times" })
+}
+
+/// Seconds merged into episodes as they come: a second at most `gap` seconds after the last one extends its episode,
+/// a later one (or an earlier one: the input is out of order) starts the next.
+#[derive(Debug, Clone)]
+pub struct Runs {
+    gap: i64,
+    /// The first and last second of the open episode.
+    open: Option<(i64, i64)>,
+    stats: EpisodeStats,
+}
+
+impl Runs {
+    /// Episodes of seconds at most `gap` seconds apart (1: consecutive seconds only).
+    pub fn new(gap: i64) -> Runs {
+        Runs {
+            gap: gap.max(1),
+            open: None,
+            stats: EpisodeStats::default(),
+        }
+    }
+
+    /// The second `t` (seconds since 1970).
+    pub fn second(&mut self, t: i64) {
+        match self.open {
+            Some((first, last)) if t >= last && t.saturating_sub(last) <= self.gap => {
+                self.open = Some((first, t));
             }
-        })
-        .collect();
-    Some(format!(
-        "{} on {}, {} in all; {}",
-        words::count(v.len(), "time", "times"),
-        words::count(days.len(), "day", "days"),
-        span_text(total),
-        largest.join(", ")
-    ))
+            _ => {
+                self.close();
+                self.open = Some((t, t));
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some((first, last)) = self.open.take() {
+            let seconds = u64::try_from(last.saturating_sub(first)).unwrap_or(0);
+            self.stats
+                .push(Timestamp::from_secs(first), seconds.saturating_add(1));
+        }
+    }
+
+    /// The episodes, the open one closed.
+    pub fn finish(mut self) -> EpisodeStats {
+        self.close();
+        self.stats
+    }
 }
 
 /// The cause and when evidence lines of `episodes` (the episodes a finding rests on), the top lists measured in
@@ -314,13 +428,13 @@ pub fn of_episodes<'a>(
     quantity: Quantity,
 ) -> [Evidence; 2] {
     let mut a = Attribution::default();
-    let mut spans = Vec::new();
+    let mut spans = EpisodeStats::default();
     for e in episodes {
         let seconds = u64::try_from(e.end.micros_since(e.start).div_euclid(1_000_000)).unwrap_or(0);
         a.add(seconds as f64, &e.top, e.workload);
-        spans.push((e.start, seconds));
+        spans.push(e.start, seconds);
     }
-    let why_not = if spans.is_empty() {
+    let why_not = if spans.count() == 0 {
         "no stored episode covers these seconds"
     } else if quantity == Quantity::Network {
         "Perfy does not measure network use per program"
@@ -331,7 +445,11 @@ pub fn of_episodes<'a>(
     };
     [
         Evidence::cause(a.line(quantity, why_not)),
-        Evidence::when(when_line(&spans).unwrap_or_else(|| "no episode stored".to_owned())),
+        Evidence::when(
+            spans
+                .line()
+                .unwrap_or_else(|| "no episode stored".to_owned()),
+        ),
     ]
 }
 

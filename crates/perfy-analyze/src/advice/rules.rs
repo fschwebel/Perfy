@@ -2,10 +2,14 @@
 //! over one inventory snapshot, summary telemetry and the platform facts. Each rule returns one item; a rule never fires without the evidence it cites.
 
 use super::boards;
+use super::cause::{Attribution, Quantity};
 use super::cpus::{self, CpuMatch, CpuVendor, MicrocodeGroup, VCache};
 use super::date::{Date, utc_text};
 use super::facts::{CURRENT_DAYS, Fact, PlatformFacts};
-use super::inputs::{ChangeEvent, DiskProtocol, LinkKind, SocVoltageSummary, Telemetry};
+use super::inputs::{
+    ChangeEvent, DiskProtocol, FLAT_AT_LIMIT_RATIO, LinkKind, MemorySummary, SocVoltageSummary,
+    Telemetry,
+};
 use super::lookback::{ALERT_DAYS, STABILITY_DAYS};
 use super::oem::{self, OemMatch, OemSystem, Vendor};
 use super::part::{self, Profile};
@@ -169,6 +173,10 @@ const D2_READ: &str = "the speed the memory runs at is read from the firmware, a
 /// D4's readings, for its certainty reason.
 const D4_READ: &str =
     "the commit charge and the available memory are read from Windows every second";
+/// D4's diagnosis, for its certainty reason (245): the readings are measured, what they mean is inferred, so the
+/// class is at most medium.
+const D4_DIAGNOSIS: &str = "the commit charge, its limit and the available memory are measured every second, while \
+     what they mean for the page file is inferred from them";
 /// D6's readings, for its certainty reason.
 const D6_READ: &str = "the link error counts are read from the drives, and the recording technology of each model \
      from the facts file";
@@ -1324,7 +1332,33 @@ pub fn d3(inv: Inv<'_>, changes: &[ChangeEvent]) -> Item {
 
 // --- D4 commit pressure -----------------------------------------------------------------------------------
 
+/// D4 (DEC-205): advice needs high commit on this many UTC days with [`COMMIT_HIGH_MIN_SECONDS`] each [P] ...
+pub const D4_RECURRENCE_DAYS: usize = 3;
+/// ... or one episode of high commit this long [P].
+pub const D4_EPISODE_MIN_SECONDS: u64 = 30;
+/// D4 with a page file Windows manages: advice needs commit at [`FLAT_AT_LIMIT_RATIO`] of an unchanged limit for this
+/// many consecutive seconds [P] (Windows did not, or could not, enlarge the page file).
+pub const FLAT_AT_LIMIT_SECONDS: u64 = 10;
+/// "The RAM itself also ran short": available memory below 10 % of the RAM for this many seconds [P] ...
+pub const RAM_SHORT_SECONDS: u64 = 60;
+/// ... on this many UTC days [P].
+pub const RAM_SHORT_DAYS: usize = 2;
+/// D4's model step: local AI on this share of the labelled high seconds or more [P].
+pub const D4_AI_LABEL_SHARE: f64 = 0.5;
+/// D4's missing input while it concludes on pressure (245).
+const EXHAUSTION_NOT_READ: &str = "System log: Resource-Exhaustion-Detector events (a program refused memory) are not \
+     read, so whether anything failed is not known";
+
+/// D4 commit pressure, its cause and its episodes first among the evidence (DEC-206).
 pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
+    let mut item = d4_item(inv, telemetry);
+    if let Some(lines) = telemetry.memory.as_ref().and_then(d4_cause) {
+        super::cause::put_first(&mut item.evidence, lines);
+    }
+    item
+}
+
+fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     let mut g = Gather::new(inv);
     let mut item = Item::new(RuleId::D4, Check::DayZero, State::InsufficientEvidence, "");
     let Some(m) = telemetry.memory.as_ref() else {
@@ -1476,8 +1510,9 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
     let deficit = m.commit_peak_bytes.saturating_sub(m.ram_bytes) as f64 * 1.25;
     if m.ram_bytes == 0 || deficit > m.ram_bytes as f64 {
         item.state = State::Ok;
-        item.confidence = Some(ConfidenceClass::High);
-        item.why = Some(D4_READ.to_owned());
+        // 245: "a stress test or a leak" is a diagnosis, at most medium.
+        item.confidence = Some(ConfidenceClass::Medium);
+        item.why = Some(D4_DIAGNOSIS.to_owned());
         item.summary = match &m.peak_holder {
             Some(h) => format!(
                 "Commit reached {} while {} held {}: a stress test or a leak; no pagefile change advised.",
@@ -1498,24 +1533,59 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         );
         return g.finish(item);
     }
+    let d = &m.detail;
     let mode = g.need("pagefile.mode");
     let config = g.note("pagefile.config");
     let wsl = g.need("wsl.config");
     g.missing.clear();
-    item.state = State::Advised;
-    item.severity = Severity::Warning;
-    item.confidence = Some(ConfidenceClass::High);
-    item.why = Some(D4_READ.to_owned());
+    g.missing.push(EXHAUSTION_NOT_READ.to_owned());
+    // DEC-205: advice needs the pressure on 3 days with 60 s each, or one episode of 30 s.
+    let days_high = d
+        .high_days
+        .iter()
+        .filter(|(_, n)| *n >= COMMIT_HIGH_MIN_SECONDS)
+        .count();
+    let longest = d.episodes.longest().map_or(0, |e| e.1);
+    let recurs = days_high >= D4_RECURRENCE_DAYS || longest >= D4_EPISODE_MIN_SECONDS;
+    // DEC-204: a page file Windows manages and enlarges is designed behaviour; only a limit that stayed flat while
+    // commit sat at it says that Windows did not, or could not, enlarge it.
+    let system_managed = matches!(mode, Some("automatic" | "system managed"));
+    let flat = d.flat_at_limit_seconds >= FLAT_AT_LIMIT_SECONDS;
+    let advisable = !system_managed || flat;
+    item.confidence = Some(ConfidenceClass::Medium);
+    item.why = Some(D4_DIAGNOSIS.to_owned());
     let ram_gib = m.ram_bytes / GIB;
     let initial =
         ((deficit.max(PAGEFILE_MIN as f64) / GIB as f64).ceil() as u64).min(ram_gib.max(1));
     let initial_mib = initial.saturating_mul(1024);
+    // DEC-204: never a maximum below the largest page file Windows used in the window (the highest limit of the high
+    // seconds less the RAM, a lower bound of what Windows allows).
+    let measured_mib = d
+        .limit_high_max_bytes
+        .saturating_sub(m.ram_bytes)
+        .div_ceil(GIB)
+        .saturating_mul(1024);
     let maximum_mib = initial_mib
         .saturating_mul(2)
         .min(ram_gib.saturating_mul(1024))
-        .max(initial_mib);
-    // H1-15 (BC-1013): no available-memory sample is "not measured", never "plenty available".
-    let physical = m.physical_pressure_seconds > 0;
+        .max(initial_mib)
+        .max(measured_mib);
+    // 245: "the RAM ran short" needs 60 s below 10 % available on 2 days; less is a measured line, not a finding.
+    let ram_short = d
+        .low_available_days
+        .iter()
+        .filter(|(_, n)| *n >= RAM_SHORT_SECONDS)
+        .count()
+        >= RAM_SHORT_DAYS;
+    let low_line = (!ram_short && d.low_available.count() > 0).then(|| {
+        format!(
+            "Available memory fell below 10 % of the RAM for {} s, {}, longest {} s: too little to say that the RAM \
+             itself ran short.",
+            d.low_available.total(),
+            times(d.low_available.count()),
+            d.low_available.longest().map_or(0, |e| e.1)
+        )
+    });
     // LUI-61: the peak and the RAM in the summary, so the size below can be checked.
     let peak = format!(
         "{:.1} % of its limit (peak {} with {} of RAM)",
@@ -1523,12 +1593,64 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         gib_text(m.commit_peak_bytes),
         gib_text(m.ram_bytes)
     );
-    item.summary = match m.available_min_bytes {
-        _ if physical => {
+    let recurrence = format!(
+        "{} with {COMMIT_HIGH_MIN_SECONDS} s or more at 90 % of the limit, longest episode {longest} s",
+        plural(days_high, "day", "days")
+    );
+    let size = |mib: u64| format!("{} GiB ({} MiB)", mib / 1024, grouped(mib));
+    if !(advisable && recurs) {
+        // Information (DEC-204, DEC-205): nothing to fix.
+        item.state = State::Ok;
+        item.severity = Severity::Info;
+        item.summary = if advisable {
             format!(
-                "Commit reached {peak}, and the RAM itself also ran short (below 10 % available)."
+                "Commit reached {peak}, but not often enough for advice: {recurrence}. Perfy advises a change when \
+                 it recurs on {D4_RECURRENCE_DAYS} days with {COMMIT_HIGH_MIN_SECONDS} s each or holds \
+                 {D4_EPISODE_MIN_SECONDS} s in one episode."
             )
+        } else if d.limit_growths > 0 {
+            format!(
+                "Windows enlarged the page file {} when commit reached the limit (the limit rose to {}); nothing \
+                 failed as far as Perfy can see.",
+                times(u64::from(d.limit_growths)),
+                gib_text(d.limit_high_max_bytes)
+            )
+        } else {
+            format!(
+                "Commit reached {peak}; Windows manages the page file and can enlarge it, and commit never stayed at \
+                 {:.0} % of an unchanged limit for {FLAT_AT_LIMIT_SECONDS} s: nothing failed as far as Perfy can \
+                 see.",
+                FLAT_AT_LIMIT_RATIO * 100.0
+            )
+        };
+        if system_managed && !flat && d.limit_growths > 0 {
+            item.actions.push(format!(
+                "Optional: a custom page file size with an initial size of at least {} may avoid the short waits \
+                 while Windows enlarges it; keep the maximum at {} or more, never below the largest page file \
+                 Windows used here (the limit reached {} with {} of RAM), so that the limit can still grow as far \
+                 as it did.",
+                size(initial_mib),
+                size(maximum_mib),
+                gib_text(d.limit_high_max_bytes),
+                gib_text(m.ram_bytes)
+            ));
         }
+        item.notes.extend(low_line);
+        if ram_short {
+            item.notes.push(format!(
+                "The RAM itself ran short (available memory below 10 % for {RAM_SHORT_SECONDS} s or more on \
+                 {RAM_SHORT_DAYS} days or more): the Physical memory pressure item decides on more RAM."
+            ));
+        }
+        return g.finish(item);
+    }
+    item.state = State::Advised;
+    item.severity = Severity::Warning;
+    item.summary = match m.available_min_bytes {
+        _ if ram_short => format!(
+            "Commit reached {peak}, and the RAM itself also ran short: available memory stayed below 10 % for \
+             {RAM_SHORT_SECONDS} s or more on {RAM_SHORT_DAYS} days or more."
+        ),
         Some(a) => format!(
             "Commit reached {peak} while at least {} stayed available: the commit limit, not the RAM, ran short.",
             gib_text(a)
@@ -1538,6 +1660,16 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
              known."
         ),
     };
+    if system_managed {
+        item.summary.push_str(&format!(
+            " The page file is managed by Windows, but the limit stayed unchanged for {} s while commit was at {:.0} \
+             % of it or more.",
+            d.flat_at_limit_seconds,
+            FLAT_AT_LIMIT_RATIO * 100.0
+        ));
+    }
+    item.notes.push(format!("Advised: {recurrence}."));
+    item.notes.extend(low_line);
     if m.peak_days > 1 {
         item.notes.push(format!(
             "The size comes from the typical peak, the second-highest of {} daily peaks, not from the single \
@@ -1565,25 +1697,32 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             .is_some_and(|entries| {
                 entries.iter().map(|e| e.1).fold(0u64, u64::saturating_add) >= initial_mib
             });
-    // LUI-61: GiB to read, with the MiB value the Windows dialog takes (it labels it MB).
-    let size = |mib: u64| format!("{} GiB ({} MiB)", mib / 1024, grouped(mib));
     if fixed_enough {
         item.notes.push(format!(
-            "The custom pagefile already has an initial size of at least {}.",
+            "The custom page file already has an initial size of at least {}.",
             size(initial_mib)
         ));
     } else {
+        // LUI-61: GiB to read, with the MiB value the Windows dialog takes (it labels it MB). DEC-204: the size is a
+        // bound from the measured peaks, with its assumption.
         item.actions.push(format!(
-            "Set a fixed pagefile on C: with an initial size of at least {} and a maximum of at least {}; the \
-             Windows dialog takes the MiB values and labels them MB. The size covers the typical peak commit above \
-             the RAM plus 25 %, at least {} GiB and at most the size of the RAM. Free and reversible.",
+            "{} a custom page file size on C: with an initial size of at least {} and a maximum of at least {}; the \
+             Windows dialog takes the MiB values and labels them MB. The initial size covers the typical peak \
+             commit above the RAM plus 25 % (at least {} GiB, at most the size of the RAM), assuming the peaks of \
+             the last 7 days recur; the maximum is never below the largest page file Windows used here. Free and \
+             reversible.",
+            if mode == Some("none") {
+                "The page file is off: turn it on with"
+            } else {
+                "Set"
+            },
             size(initial_mib),
             size(maximum_mib),
             PAGEFILE_MIN / GIB
         ));
     }
-    // H1-07, H1-22 (BC-1011): WSL and local language models are named only for a user who runs them (or, without
-    // labels, as a condition), and a lower WSL cap is never advised while the VM already runs at its cap.
+    // H1-07, H1-22 (BC-1011): WSL is named only for a user who runs it (or, without labels, as a condition), and a
+    // lower WSL cap is never advised while the VM already runs at its cap.
     let used = telemetry.workload_use;
     let at_cap = used.is_some_and(|u| u.vm_at_cap_seconds >= VM_AT_CAP_SECONDS);
     match wsl {
@@ -1611,22 +1750,18 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             .notes
             .push("The .wslconfig state is not known for the interactive user.".to_owned()),
     }
-    match used.map(|u| u.ai_seconds > 0) {
-        Some(false) => {}
-        seen => item.actions.push(format!(
-            "{}unload the models you are not using (Ollama keep_alive, LM Studio unload): a model kept in graphics \
-             memory likely holds system commit too.",
-            if seen == Some(true) {
-                "Local language models ran in the window: "
-            } else {
-                "If you run local language models, "
-            }
-        )),
+    // DEC-206 (AR-01): the model step only when the cause names an inference runtime or local AI covers the high
+    // seconds; any AI second in the window is not a cause.
+    if let Some(why) = d4_ai(m) {
+        item.actions.push(format!(
+            "{why}: unload the models you are not using (Ollama keep_alive, LM Studio unload), as a model kept in \
+             graphics memory likely holds system commit too."
+        ));
     }
     if let Some(first) = item.actions.first_mut() {
         *first = capitalise(first);
     }
-    item.notes.push(if physical {
+    item.notes.push(if ram_short {
         "The RAM itself also ran short: the Physical memory pressure item decides on more RAM after these free \
          fixes."
             .to_owned()
@@ -1636,6 +1771,73 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         "No RAM advice: available memory was not measured.".to_owned()
     });
     g.finish(item)
+}
+
+/// "1 time", "3 times".
+fn times(n: u64) -> String {
+    format!("{n} {}", if n == 1 { "time" } else { "times" })
+}
+
+/// D4's cause (DEC-206): the process rows of the high seconds when some were read, else the stored COMMIT episodes;
+/// the labels of the high seconds.
+fn d4_attribution(m: &MemorySummary) -> (Attribution, &'static str) {
+    let d = &m.detail;
+    let mut a = Attribution::default();
+    if d.holder_seconds > 0 {
+        a.add_weighted(d.holder_seconds as f64, &d.holders);
+        a.add_images(
+            m.commit_high_seconds.saturating_sub(d.holder_seconds) as f64,
+            &[],
+        );
+        for (w, n) in &d.labels {
+            a.add_label(*w, *n as f64);
+        }
+        return (a, "");
+    }
+    if !d.fallback.is_empty() {
+        for e in &d.fallback {
+            let seconds = e.end.micros_since(e.start).max(0) / 1_000_000;
+            a.add(seconds as f64, &e.top, e.workload);
+        }
+        return (
+            a,
+            "the stored commit episodes hold no program with 5 % or more of it",
+        );
+    }
+    for (w, n) in &d.labels {
+        a.add_label(*w, *n as f64);
+    }
+    (
+        a,
+        "the process rows of these seconds were not read, and no commit episode is stored",
+    )
+}
+
+/// D4's cause and when lines, when the window has high-commit seconds.
+fn d4_cause(m: &MemorySummary) -> Option<[Evidence; 2]> {
+    let when = m.detail.episodes.line()?;
+    let (a, why_not) = d4_attribution(m);
+    Some([
+        Evidence::cause(a.line(Quantity::Commit, why_not)),
+        Evidence::when(when),
+    ])
+}
+
+/// Why D4 names local models: an inference runtime among the cause's images, or local AI on most labelled high
+/// seconds; `None` otherwise.
+fn d4_ai(m: &MemorySummary) -> Option<String> {
+    let (a, _) = d4_attribution(m);
+    if let Some((image, _)) = a
+        .top()
+        .into_iter()
+        .find(|(i, _)| crate::workload::is_inference_runtime(i))
+    {
+        return Some(format!("{image} held commit in these seconds"));
+    }
+    a.labels()
+        .into_iter()
+        .find(|(w, s)| *w == Some(crate::workload::Workload::Ai) && *s >= D4_AI_LABEL_SHARE)
+        .map(|(_, s)| format!("Local AI ran in {} of these seconds", super::words::pct(s)))
 }
 
 // --- D5 X3D configuration ---------------------------------------------------------------------------------

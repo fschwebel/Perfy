@@ -17,9 +17,11 @@ Inputs (read-only):
 Advice as of 2026-10-04; inventory taken 2026-10-04T11:00:00Z
 14 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order), watches, passed checks, not applicable, insufficient evidence.
 
-D4 Commit pressure: advised (Warning, cost free, confidence High)
-  Commit reached 99.6 % of its limit (peak 76.3 GiB with 61.6 GiB of RAM) while at least 17.6 GiB stayed available: the commit limit, not the RAM, ran short. Confidence high: the commit charge and the available memory are read from Windows every second.
+D4 Commit pressure: advised (Warning, cost free, confidence Medium)
+  Commit reached 99.6 % of its limit (peak 76.3 GiB with 61.6 GiB of RAM) while at least 17.6 GiB stayed available: the commit limit, not the RAM, ran short. The page file is managed by Windows, but the limit stayed unchanged for 600 s while commit was at 98 % of it or more. Confidence medium: the commit charge, its limit and the available memory are measured every second, while what they mean for the page file is inferred from them.
   Evidence:
+    - cause: not attributed: the process rows of these seconds were not read, and no commit episode is stored
+    - when: once: 10 min on 2026-10-04 11:48 UTC
     - telemetry mem.commit: peak 76.3 GiB of a 76.6 GiB limit (99.6 %); 600 s at 90 % or more, 2026-10-04T10:58:20Z to 2026-10-04T11:58:19Z
     - telemetry mem.available: minimum 17.6 GiB of 61.6 GiB RAM; 0 s below 10 % of RAM
     - telemetry mem.pagefile.usage: peak 3.0 %
@@ -27,11 +29,13 @@ D4 Commit pressure: advised (Warning, cost free, confidence High)
     - inventory pagefile.config: ?:\pagefile.sys
     - inventory wsl.config: absent
     - derived inventory taken: 2026-10-04 11:00 UTC
+  Missing:
+    - System log: Resource-Exhaustion-Detector events (a program refused memory) are not read, so whether anything failed is not known
   Actions:
-    1. Set a fixed pagefile on C: with an initial size of at least 19 GiB (19 456 MiB) and a maximum of at least 38 GiB (38 912 MiB); the Windows dialog takes the MiB values and labels them MB. The size covers the typical peak commit above the RAM plus 25 %, at least 4 GiB and at most the size of the RAM. Free and reversible.
+    1. Set a custom page file size on C: with an initial size of at least 19 GiB (19 456 MiB) and a maximum of at least 38 GiB (38 912 MiB); the Windows dialog takes the MiB values and labels them MB. The initial size covers the typical peak commit above the RAM plus 25 % (at least 4 GiB, at most the size of the RAM), assuming the peaks of the last 7 days recur; the maximum is never below the largest page file Windows used here. Free and reversible.
     2. If you use WSL2, cap its memory in %USERPROFILE%\.wslconfig (a [wsl2] section with a memory line): without the file, WSL2 may use up to half of the RAM.
-    3. If you run local language models, unload the models you are not using (Ollama keep_alive, LM Studio unload): a model kept in graphics memory likely holds system commit too.
   Notes:
+    - Advised: 1 day with 60 s or more at 90 % of the limit, longest episode 600 s.
     - No RAM purchase for commit pressure alone.
 
 D6 SMR hard disk and SATA link: advised (Warning, cost free, confidence High)

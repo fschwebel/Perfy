@@ -3567,17 +3567,30 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 |r| r.commit_hours,
             ),
         };
+        // 245: the sentence is scoped to its data and dates: what the workload's seconds show, not the whole PC.
+        let range = clean
+            .iter()
+            .find(|(x, _)| *x == w)
+            .and_then(|(_, a)| Some((*a.days.first()?, *a.days.last()?)))
+            .map_or_else(String::new, |(first, last)| {
+                if first == last {
+                    format!(" on {first}")
+                } else {
+                    format!(" from {first} to {last}")
+                }
+            });
         let mut item = TelemetryItem::new(
             RuleKey::CrossCommit,
             None,
             c,
             format!(
-                "Windows' commit limit (RAM plus the pagefile) was nearly reached in {} of {} while memory itself \
-                 {}: programs can fail to get memory or close, although the RAM is not full.",
+                "Windows' commit limit (RAM plus the page file) was nearly reached in {} of {}{range}; during that \
+                 time memory itself {}. When the limit is reached, programs can fail to get memory although the \
+                 RAM is not full.",
                 words::pct(c),
                 words::time_of(w, seconds, days),
                 if m < 0.001 {
-                    "never ran short".to_owned()
+                    "did not run short".to_owned()
                 } else {
                     format!("ran short in only {}", words::pct(m))
                 }
@@ -3605,25 +3618,37 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             item.evidence
                 .extend(super::workload_history::focus_period(w, seconds, &a.days));
         }
-        // H1-06 (BC-1011): the fix depends on what the Commit pressure check found over its own 7 days.
+        // H1-06 (BC-1011): the fix depends on what the Commit pressure check found over its own 7 days. 245 (DEC-204):
+        // a page file Windows manages grows when commit nears the limit, designed behaviour: information, unless the
+        // check advises a change; its information is never chained to.
+        let system_managed = matches!(
+            ctx.inv().get("pagefile.mode"),
+            Some("automatic" | "system managed")
+        );
+        let information = system_managed && d4 != Some(Day0State::Advised);
         match d4 {
             Some(Day0State::Advised) => {
                 item.actions.push(format!(
-                    "Apply the pagefile fix of the Commit pressure check: it sizes the pagefile from the last \
+                    "Apply the page file fix of the Commit pressure check: it sizes the page file from the last \
                      {MEMORY_DAYS} days."
                 ));
                 item.after.push("D4".to_owned());
             }
+            _ if information => item.notes.push(
+                "Windows manages the page file and enlarges it when commit nears the limit; the Commit pressure \
+                 check advises a change only when the limit stayed unchanged with commit at it."
+                    .to_owned(),
+            ),
             _ => {
                 item.actions.push(
-                    "Check that the pagefile is not turned off or capped small (System, Advanced system \
-                     settings, Performance, Virtual memory): let Windows manage it, or give it a fixed size."
+                    "Check that the page file is not turned off or capped small (System, Advanced system \
+                     settings, Performance, Virtual memory): let Windows manage it, or give it a custom size."
                         .to_owned(),
                 );
                 if d4 == Some(Day0State::Ok) {
                     item.notes.push(format!(
-                        "The Commit pressure check found no recurring pressure in the last {MEMORY_DAYS} days: \
-                         this pressure is older, so it gives no pagefile size."
+                        "The Commit pressure check advises no change for the last {MEMORY_DAYS} days, so it gives \
+                         no page file size."
                     ));
                 }
             }
@@ -3646,6 +3671,9 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             false,
             met && !unsure,
         );
+        if information && item.phase == Phase::Advised {
+            item.phase = Phase::Ok;
+        }
         let reason = format!(
             "{} with at least 10 min near the limit{}",
             words::count(commit_days, "day", "days"),

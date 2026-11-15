@@ -2,7 +2,11 @@
 //! the platform facts and "now". The caller builds these from the store (`InventoryChange` events, kind 6;
 //! series of docs/design/metrics.md); the advisor never reads the clock or the store itself.
 
+use super::cause::EpisodeStats;
+use super::date::Date;
 use super::facts::PlatformFacts;
+use super::workload_rules::EpisodeSummary;
+use crate::workload::Workload;
 use perfy_model::inventory::Snapshot;
 use perfy_model::time::Timestamp;
 
@@ -75,7 +79,44 @@ pub struct MemorySummary {
     pub physical_pressure_seconds: u64,
     /// Highest `mem.pagefile.usage` (0 to 1).
     pub pagefile_usage_peak: Option<f64>,
+    /// When, how and by what commit was high (245, DEC-205, DEC-206).
+    pub detail: CommitDetail,
 }
+
+/// D4's detail of the window's high-commit seconds (commit at 90 % of the limit or more, the seconds of
+/// [`MemorySummary::commit_high_seconds`]: stress-tool seconds left out), and of its low-available seconds (245).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CommitDetail {
+    /// The high seconds per UTC day, oldest first (DEC-205's recurrence).
+    pub high_days: Vec<(Date, u64)>,
+    /// The high seconds as episodes: seconds at most [`COMMIT_EPISODE_GAP_SECONDS`] apart are one episode.
+    pub episodes: EpisodeStats,
+    /// DEC-206: the images with the most private bytes in the high seconds whose process rows were read (the top 3
+    /// of each second), each with the sum over those seconds of its share of the second's private bytes; and those
+    /// seconds.
+    pub holders: Vec<(String, f64)>,
+    pub holder_seconds: u64,
+    /// The workload labels (`label.workload`) of the high seconds, `None` for a second without one; empty when the
+    /// label series was not read or holds none of them.
+    pub labels: Vec<(Option<Workload>, u64)>,
+    /// The stored COMMIT episodes of the window with their top lists: the cause when no process row was read.
+    pub fallback: Vec<EpisodeSummary>,
+    /// Times the commit limit rose while commit was high (Windows enlarging the page file), and the highest limit of
+    /// the high seconds.
+    pub limit_growths: u32,
+    pub limit_high_max_bytes: u64,
+    /// The longest run of consecutive high seconds with commit at [`FLAT_AT_LIMIT_RATIO`] of an unchanged limit or
+    /// more: Windows did not, or could not, enlarge the page file.
+    pub flat_at_limit_seconds: u64,
+    /// The seconds with available memory below 10 % of the RAM, per UTC day and as episodes of consecutive seconds.
+    pub low_available_days: Vec<(Date, u64)>,
+    pub low_available: EpisodeStats,
+}
+
+/// High-commit seconds at most this many seconds apart are one episode (245).
+pub const COMMIT_EPISODE_GAP_SECONDS: i64 = 15;
+/// Commit at this share of an unchanged limit or more is "at the limit" (245).
+pub const FLAT_AT_LIMIT_RATIO: f64 = 0.98;
 
 /// The health protocol a disk's counters come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

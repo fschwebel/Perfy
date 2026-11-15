@@ -338,12 +338,22 @@ fn process_row(pid: u64, image: &str, private_mib: u64) -> perfy_model::process:
     }
 }
 
-/// A store of `days` (each from 06:00 UTC on its day) with 61.6 GiB of RAM and a commit limit of `limit_gib`.
+/// A store of `days` (each from 06:00 UTC on its day) with 61.6 GiB of RAM and a commit limit of `limit_gib`, and a
+/// custom page file of 1 GiB: D4 sizes it (245: a page file Windows manages is information unless its limit stays
+/// flat at commit).
 fn fill_days<'a>(dir: &'a TestDir, days: &[Day], limit_gib: f64) -> &'a Path {
     use perfy_model::process::{Activity, OtherBucket, ProcessSection, ProcessTick};
     let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let mut w = Writer::new(conn, StagePolicy::default());
-    w.record_inventory(&snapshot(NOW_S - 3_600, BASE))
+    let inventory: Vec<(&str, &str)> = BASE
+        .iter()
+        .map(|(k, v)| match *k {
+            "pagefile.mode" => (*k, "custom"),
+            "pagefile.config" => (*k, "C:\\pagefile.sys 1024 2048"),
+            _ => (*k, *v),
+        })
+        .collect();
+    w.record_inventory(&snapshot(NOW_S - 3_600, &inventory))
         .expect("snapshot");
     let g = GroupId(1);
     w.register_group(g, "fast", 1_000_000).expect("group");
@@ -439,7 +449,7 @@ fn a_stress_test_spike_advises_nothing_and_names_the_tool() {
         ),
         "{d4}"
     );
-    assert!(!d4.contains("Set a fixed pagefile"), "{d4}");
+    assert!(!d4.contains("custom page file size"), "{d4}");
 }
 
 /// The same spike made by a program the seed list does not know, on two days: the typical peak is the spike, the
@@ -464,7 +474,7 @@ fn a_recurring_unusual_peak_names_the_holder_and_advises_no_pagefile() {
         ),
         "{d4}"
     );
-    assert!(!d4.contains("Set a fixed pagefile"), "{d4}");
+    assert!(!d4.contains("custom page file size"), "{d4}");
 }
 
 /// Pressure on every normal day sizes the pagefile from the second-highest day (80 GB), not the highest

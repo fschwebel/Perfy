@@ -10,15 +10,18 @@
 // Fixture times are small constants, far from overflow.
 #![allow(clippy::arithmetic_side_effects)]
 
+use perfy_analyze::advice::cause::EpisodeStats;
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::inputs::{
-    CounterSpan, DiskProtocol, DiskSummary, DriveDay, DriveWrites, IgpuUse, LinkKind, LogProvider,
-    MemorySummary, NetworkSummary, PowerLimitSummary, SocVoltageSummary, SystemLogEvent,
+    CommitDetail, CounterSpan, DiskProtocol, DiskSummary, DriveDay, DriveWrites, IgpuUse, LinkKind,
+    LogProvider, MemorySummary, NetworkSummary, PowerLimitSummary, SocVoltageSummary,
+    SystemLogEvent,
 };
 use perfy_analyze::advice::{
     Advice, ChangeEvent, Check, CpuTelemetry, Inputs, PlatformFacts, RuleId, Severity, Source,
     State, Telemetry, evaluate, evaluate_with,
 };
+use perfy_analyze::workload::Workload;
 use perfy_model::inventory::{Item, Snapshot};
 use perfy_model::time::Timestamp;
 use perfy_testkit::rng::Rng;
@@ -107,8 +110,34 @@ fn state(advice: &Advice, rule: RuleId) -> State {
         .expect("every day-0 rule gives an item")
 }
 
-/// A week of memory data with the commit peak of advisor.md §3 D4 (81.94 of 82.25 GB, available ≥ 18.9 GB).
+/// A week of memory data with the commit peak of advisor.md §3 D4 (81.94 of 82.25 GB, available ≥ 18.9 GB), shaped
+/// like the development PC's week of the advice review (section 3a, 245): 80 episodes on 6 days, the three largest
+/// on 2026-11-08 16:23, 2026-11-09 20:35 and 2026-11-12 11:43 UTC (moved into this fixture's week), all while gaming,
+/// with the game holding most private bytes and Windows enlarging its page file twice, up to 92 GiB.
 fn commit_pressure() -> MemorySummary {
+    let at = |days_ago: i64, h: i64, m: i64| {
+        Timestamp::from_secs(NOW - days_ago * DAY + h * 3600 + m * 60)
+    };
+    let mut episodes = EpisodeStats::default();
+    for (start, seconds) in [(at(4, 4, 23), 21), (at(3, 8, 35), 77), (at(1, -1, 43), 22)] {
+        episodes.push(start, seconds);
+    }
+    for n in 0..77 {
+        episodes.push(at(n % 6, 2, n), 8);
+    }
+    let detail = CommitDetail {
+        high_days: (0..6).map(|n| (Date::of(ts(n)), 900)).collect(),
+        episodes,
+        holders: vec![
+            ("game.exe".to_owned(), 0.71 * 5400.0),
+            ("Discord.exe".to_owned(), 0.05 * 5400.0),
+        ],
+        holder_seconds: 5400,
+        labels: vec![(Some(Workload::Game), 5400)],
+        limit_growths: 2,
+        limit_high_max_bytes: 92 * (1 << 30),
+        ..CommitDetail::default()
+    };
     MemorySummary {
         from: ts(7),
         to: ts(0),
@@ -125,6 +154,7 @@ fn commit_pressure() -> MemorySummary {
         available_min_bytes: Some(18_900_000_000),
         physical_pressure_seconds: 0,
         pagefile_usage_peak: Some(0.03),
+        detail,
     }
 }
 
@@ -182,7 +212,7 @@ fn this_machine_telemetry() -> Telemetry {
 }
 
 #[test]
-fn this_machine_gets_bios_expo_pagefile_and_path_advice_but_not_re_size_bar() {
+fn this_machine_gets_bios_expo_and_path_advice_but_not_re_size_bar_nor_a_page_file_change() {
     let a = run(
         Some(&fixture("this-machine")),
         &[],
@@ -196,14 +226,14 @@ fn this_machine_gets_bios_expo_pagefile_and_path_advice_but_not_re_size_bar() {
             State::Advised,                  // D1 BIOS 2025-02-14, microcode below the fix
             State::Advised,                  // D2 4800 MT/s, kit rated 6000 MT/s EXPO
             State::Ok,                       // D3 16 GiB BAR on the discrete GPU
-            State::Advised,                  // D4 commit-only pressure
-            State::Ok,                       // D5 X3D configuration in place
+            State::Ok, // D4 245: Windows enlarged its page file, nothing failed (information)
+            State::Ok, // D5 X3D configuration in place
             State::Watching { until: None }, // D6 SMR disk, stable CRC count
-            State::Ok,                       // D7 Wi-Fi without degraded episodes
-            State::Advised,                  // D8 one folder writable by Authenticated Users
-            State::Ok,                       // D9 dual channel in DIMMA2 and DIMMB2
-            State::InsufficientEvidence,     // D10 the capture predates system.manufacturer
-            State::InsufficientEvidence,     // D11 no stored write rates in this summary
+            State::Ok, // D7 Wi-Fi without degraded episodes
+            State::Advised, // D8 one folder writable by Authenticated Users
+            State::Ok, // D9 dual channel in DIMMA2 and DIMMB2
+            State::InsufficientEvidence, // D10 the capture predates system.manufacturer
+            State::InsufficientEvidence, // D11 no stored write rates in this summary
             State::InsufficientEvidence, // D12 2.0 GiB reserved, the integrated GPU's use not passed
             State::NotApplicable,        // D13 one core type
             State::NotApplicable,        // D14 not an Intel processor
@@ -310,6 +340,7 @@ fn a_clean_machine_gets_no_advice() {
         memory: Some(MemorySummary {
             commit_peak_bytes: 40 * GB,
             commit_high_seconds: 0,
+            detail: CommitDetail::default(),
             ..commit_pressure()
         }),
         disks: vec![nvme()],
@@ -441,6 +472,11 @@ fn edge_four_dimms_get_no_expo_advice_and_a_wrong_power_plan_does() {
         soc_voltage: None,
         memory: Some(MemorySummary {
             physical_pressure_seconds: 900,
+            detail: CommitDetail {
+                low_available_days: vec![(Date::of(ts(2)), 450), (Date::of(ts(1)), 450)],
+                low_available: EpisodeStats::of(&[(ts(2), 450), (ts(1), 450)]),
+                ..commit_pressure().detail
+            },
             ..commit_pressure()
         }),
         disks: Vec::new(),

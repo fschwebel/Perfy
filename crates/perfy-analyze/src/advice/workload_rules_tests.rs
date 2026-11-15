@@ -354,7 +354,9 @@ fn the_commit_item_does_not_point_to_the_commit_check_while_that_check_is_ok() {
         c.actions
     );
     assert!(
-        c.notes.iter().any(|n| n.contains("no recurring pressure")),
+        c.notes
+            .iter()
+            .any(|n| n.contains("advises no change for the last 7 days")),
         "{:?}",
         c.notes
     );
@@ -2736,4 +2738,58 @@ fn x_memory_names_the_programs_and_dates_of_its_episodes() {
         "{}",
         m.evidence[1].value
     );
+}
+
+/// 245 (DEC-204): with a page file Windows manages, X.commit is information unless the Commit pressure check advises
+/// a change, and it never chains to that check's information; its sentence names the workload's dates.
+#[test]
+fn x_commit_with_a_page_file_windows_manages_is_information_scoped_to_its_dates() {
+    let mut days = Vec::new();
+    for d in 1..5 {
+        let mut a = agg(Workload::Ai, d, 3600);
+        a.on.push((ResourceRef::new(ResourceKind::Commit, ""), 1800));
+        days.push(a);
+    }
+    let t = telemetry(days, Vec::new());
+    let inv = perfy_model::inventory::Snapshot::new(
+        Timestamp::from_secs(NOW),
+        vec![perfy_model::inventory::Item::new("pagefile.mode", "automatic").unwrap()],
+    )
+    .unwrap();
+    for (d4, phase, chained) in [
+        (Day0State::Ok, Phase::Ok, false),
+        (Day0State::Advised, Phase::Advised, true),
+    ] {
+        let day0 = day0(RuleId::D4, d4);
+        let a = evaluate(&WorkloadInputs {
+            now: Timestamp::from_secs(NOW),
+            telemetry: &t,
+            day0: Some(&day0),
+            inventory: Some(&inv),
+            facts: &PlatformFacts::builtin(),
+            history: None,
+            power_limits: None,
+        });
+        let c = item(&a.cross, RuleKey::CrossCommit).expect("commit item");
+        assert_eq!(c.phase, phase, "{d4:?}: {}", c.summary);
+        assert_eq!(c.after == ["D4"], chained, "{d4:?}: {:?}", c.after);
+        assert!(
+            c.summary.contains(
+                "of 4.0 h of local AI use over 4 days from 2026-09-30 to 2026-10-03; during that time memory itself \
+                 did not run short"
+            ),
+            "{}",
+            c.summary
+        );
+        if !chained {
+            assert!(c.actions.is_empty(), "{:?}", c.actions);
+            assert!(
+                c.notes
+                    .iter()
+                    .any(|n| n.starts_with("Windows manages the page file and enlarges it")),
+                "{:?}",
+                c.notes
+            );
+        }
+    }
 }

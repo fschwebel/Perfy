@@ -6851,9 +6851,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n "Ollama|LM Studio|WSL|LLM|NVMe drive" crates/perfy-analyze/src/advice`.
 - **Prevention**: a step that names a workload or a device reads `Telemetry::workload_use` or the inventory; without
   them it is worded as a condition ("If you use WSL2, ...").
-- **Regression test**: `perfy-analyze` `rules::tests::d4_names_wsl_and_local_models_only_when_they_ran`.
+- **Regression test**: `perfy-analyze` `rules::tests::d4_names_wsl_only_when_it_ran`,
+  `d4_names_local_models_only_when_its_cause_does`.
 - **Instances**:
   - 2026-10-14: D4 and D2 (fixed by N4-adv).
+  - 2026-11-15 (245, AR-01): D4 named local models for any AI second of the 30-day window, while the game held the
+    commit (fixed: only when its cause names an inference runtime or AI labels cover most of its high seconds).
 
 ### BC-1013 A statement drawn from an input that was not read
 
@@ -11041,3 +11044,27 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   helper-folder cases of `MsiStep.Tests.ps1` and the image-name cases of `MsiUpgrade.Tests.ps1`.
 - **Instances**:
   - 2026-11-13: the helper listing and the `files` step of the staged install and upgrade (fixed, item 242).
+
+### BC-2943 Designed behaviour or a single burst advised as a fault
+
+- **Class**: a rule advises a change from the presence of its condition (a ratio, a few seconds above a threshold)
+  without reading the setting that makes the condition designed behaviour (a page file Windows manages and
+  enlarges) and without a recurrence test, so one evening or one burst, or the system working as designed, reads
+  as a fault with a step.
+- **Seen in**: advice review of 0.2.4 (AR-04, AR-05, AR-06; 2026-11-14): D4 advised a fixed page file on the
+  development PC, whose system-managed page file Windows had enlarged twice with nothing failing, and called the RAM
+  short from 7 s below 10 % available; X.commit chained to it.
+- **Search**: the rules of `crates/perfy-analyze/src/advice` that decide `State::Advised` or `Phase::Advised` from
+  seconds or a ratio (`rg -n "State::Advised|Phase::Advised|COMMIT_HIGH_MIN_SECONDS|RECURRENCE_DAYS"`). Fixed: D4,
+  X.commit. Open, recorded in the review for their own items: GAME.gpu and GAME.display at the refresh rate,
+  BUILD.cpu, AI.bandwidth, AI.cpusplit, X.cooling (designed behaviour), the single-event triggers of D2 SoC voltage
+  (DEC-209), D6 and X.vrm.
+- **Prevention**: a rule reads the setting that explains its condition and reports designed behaviour as
+  information (DEC-204); advice needs recurrence on 3 days or one sustained episode, with the thresholds named in
+  the item (DEC-205).
+- **Regression test**: `perfy-analyze` `advice::rules::tests::d4_with_a_system_managed_page_file_that_grew_is_information`,
+  `d4_is_not_advised_for_a_minute_of_bursts_and_a_one_second_spike`,
+  `d4_says_the_ram_ran_short_only_with_a_minute_on_two_days`,
+  `advice::workload_rules::tests::x_commit_with_a_page_file_windows_manages_is_information_scoped_to_its_dates`.
+- **Instances**:
+  - 2026-11-15: D4 and X.commit (fixed, item 245).

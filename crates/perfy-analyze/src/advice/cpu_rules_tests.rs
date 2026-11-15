@@ -93,6 +93,7 @@ fn ram(bytes: u64) -> Telemetry {
             available_min_bytes: None,
             physical_pressure_seconds: 0,
             pagefile_usage_peak: None,
+            detail: Default::default(),
         }),
         ..Telemetry::default()
     }

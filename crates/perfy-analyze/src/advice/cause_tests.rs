@@ -213,3 +213,36 @@ fn put_first_keeps_the_order_and_one_of_each() {
     assert_eq!(sources, ["cause", "when", "telemetry mem.commit"]);
     assert_eq!(evidence[0].value, "new");
 }
+
+/// Runs merge seconds at most the gap apart, start a new episode after a longer gap or an earlier second, and keep
+/// the three longest only.
+#[test]
+fn runs_merge_close_seconds_and_keep_the_longest_three() {
+    let mut r = Runs::new(15);
+    for s in [0, 1, 2, 17, 40, 41, 100, 90, 200] {
+        r.second(T0 + s);
+    }
+    let e = r.finish();
+    // 0-17 (18 s), 40-41 (2 s), 100 (1 s), 90 (1 s: earlier than 100), 200 (1 s).
+    assert_eq!((e.count(), e.total(), e.days()), (5, 23, 1));
+    assert_eq!(e.longest(), Some((Timestamp::from_secs(T0), 18)));
+    assert!(
+        e.line()
+            .unwrap()
+            .starts_with("5 times on 1 day, 23 s in all; longest 18 s")
+    );
+    assert_eq!(Runs::new(1).finish().line(), None);
+}
+
+/// D4's weighted holders: weights in seconds become shares of the seconds counted.
+#[test]
+fn weighted_holders_are_shares_of_their_seconds() {
+    let mut a = Attribution::default();
+    a.add_weighted(100.0, &top(&[("game.exe", 71.0), ("x.exe", f64::NAN)]));
+    a.add_images(25.0, &[]);
+    a.add_label(Some(Workload::Game), 125.0);
+    assert_eq!(
+        a.line(Quantity::Commit, "unused"),
+        "game.exe 57 % of commit, other 23 %, unattributed 20 %; Gaming 100 %"
+    );
+}

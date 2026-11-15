@@ -1,9 +1,15 @@
+// Test fixtures use small constants, far from overflow, and index lists whose length they assert.
+#![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
 use super::*;
 use crate::advice::boards::Vendor as BoardVendor;
+use crate::advice::cause::EpisodeStats;
 use crate::advice::facts::{BiosRelease, CURRENT_DAYS, Fact, PlatformFacts, SmrDrive};
 use crate::advice::inputs::{
-    CommitHolder, CounterSpan, DiskSummary, MemorySummary, NetworkSummary, StressCommit,
+    CommitDetail, CommitHolder, CounterSpan, DiskSummary, MemorySummary, NetworkSummary,
+    StressCommit,
 };
+use crate::workload::Workload;
 use perfy_model::inventory::{Item as InvItem, Snapshot};
 use perfy_model::time::Timestamp;
 
@@ -747,8 +753,38 @@ fn memory(commit_peak: u64, high_seconds: u64, pressure_seconds: u64) -> Telemet
             available_min_bytes: Some(18_900_000_000),
             physical_pressure_seconds: pressure_seconds,
             pagefile_usage_peak: Some(0.03),
+            detail: recurring(high_seconds, pressure_seconds),
         }),
         ..Telemetry::default()
+    }
+}
+
+/// 245: `high` seconds of commit pressure as one episode on each of the 3 days before NOW, at an unchanged limit
+/// (Windows did not enlarge the page file: D4 may advise); `low` seconds below 10 % available on 2 of those days.
+fn recurring(high: u64, low: u64) -> CommitDetail {
+    let day = |n: i64| Date::of(Timestamp::from_secs(NOW - n * 86_400));
+    let start = |n: i64| Timestamp::from_secs(NOW - n * 86_400 - 3_600);
+    let per_day = high / 3;
+    CommitDetail {
+        high_days: (1..=3).rev().map(|n| (day(n), per_day)).collect(),
+        episodes: EpisodeStats::of(&[
+            (start(3), per_day),
+            (start(2), per_day),
+            (start(1), per_day),
+        ]),
+        flat_at_limit_seconds: per_day,
+        limit_high_max_bytes: 82_250_000_000,
+        low_available_days: if low > 0 {
+            vec![(day(2), low / 2), (day(1), low / 2)]
+        } else {
+            Vec::new()
+        },
+        low_available: if low > 0 {
+            EpisodeStats::of(&[(start(2), low / 2), (start(1), low / 2)])
+        } else {
+            EpisodeStats::default()
+        },
+        ..CommitDetail::default()
     }
 }
 
@@ -814,10 +850,11 @@ fn d4_without_available_memory_does_not_claim_commit_only_pressure() {
     );
 }
 
-/// H1-22, H1-07 (BC-1011): D4 names WSL and local language models only for a user who runs them, as a condition when
-/// the labels were not read, and advises no lower WSL cap while the VM already runs at its cap.
+/// H1-22, H1-07 (BC-1011): D4 names WSL only for a user who runs it, as a condition when the labels were not read,
+/// and advises no lower WSL cap while the VM already runs at its cap. 245 (DEC-206): AI seconds elsewhere in the
+/// window do not name local models (`d4_names_local_models_only_when_its_cause_does`).
 #[test]
-fn d4_names_wsl_and_local_models_only_when_they_ran() {
+fn d4_names_wsl_only_when_it_ran() {
     use crate::advice::inputs::WorkloadUse;
     let s = pagefile("automatic", "?:\\pagefile.sys");
     let with = |u: Option<WorkloadUse>| {
@@ -829,7 +866,7 @@ fn d4_names_wsl_and_local_models_only_when_they_ran() {
     assert_eq!(
         none.actions.len(),
         1,
-        "the pagefile only: {:?}",
+        "the page file only: {:?}",
         none.actions
     );
     let unknown = with(None);
@@ -837,11 +874,7 @@ fn d4_names_wsl_and_local_models_only_when_they_ran() {
         unknown
             .actions
             .iter()
-            .any(|a| a.starts_with("If you use WSL2, cap"))
-            && unknown
-                .actions
-                .iter()
-                .any(|a| a.starts_with("If you run local language models, unload")),
+            .any(|a| a.starts_with("If you use WSL2, cap")),
         "{:?}",
         unknown.actions
     );
@@ -853,12 +886,13 @@ fn d4_names_wsl_and_local_models_only_when_they_ran() {
     assert!(
         ran.actions
             .iter()
-            .any(|a| a.starts_with("WSL2 ran in the window"))
-            && ran
-                .actions
-                .iter()
-                .any(|a| a.starts_with("Local language models ran in the window")),
+            .any(|a| a.starts_with("WSL2 ran in the window")),
         "{:?}",
+        ran.actions
+    );
+    assert!(
+        ran.actions.iter().all(|a| !a.contains("unload")),
+        "AI seconds outside the high seconds name no model: {:?}",
         ran.actions
     );
     let at_cap = with(Some(WorkloadUse {
@@ -1198,6 +1232,307 @@ fn d4_renders_absurd_values_without_a_panic() {
     let t = memory_with(|m| m.ram_bytes = 0);
     let item = d4(Inv(Some(&s)), &t);
     assert_eq!(item.state, State::Ok, "zero RAM: no size can be advised");
+}
+
+// --- D4 (245): page file growth, recurrence, the RAM, the model step, cause and episodes ---
+
+/// The actions, notes and summary of an item in one text, to check a word appears nowhere.
+fn d4_texts(item: &Item) -> String {
+    let mut t = item.summary.clone();
+    for x in item.actions.iter().chain(&item.notes) {
+        t.push('\n');
+        t.push_str(x);
+    }
+    t
+}
+
+/// DEC-204: a page file Windows manages and enlarges when commit reaches the limit is designed behaviour: information
+/// with the count and the highest limit, an optional custom size whose maximum is never below the largest page file
+/// Windows used, and never the word "fixed".
+#[test]
+fn d4_with_a_system_managed_page_file_that_grew_is_information() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let t = memory_with(|m| {
+        m.detail.flat_at_limit_seconds = 3;
+        m.detail.limit_growths = 3;
+        m.detail.limit_high_max_bytes = 92 * GIB_B;
+    });
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(
+        (item.state, item.severity, item.confidence),
+        (State::Ok, Severity::Info, Some(ConfidenceClass::Medium))
+    );
+    assert!(
+        item.summary.starts_with(
+            "Windows enlarged the page file 3 times when commit reached the limit (the limit rose to 92.0 GiB); \
+             nothing failed as far as Perfy can see."
+        ),
+        "{}",
+        item.summary
+    );
+    // 92 GiB of limit with 61.6 GiB of RAM: a page file of 31 GiB at least, below 2 x the 19 GiB initial size.
+    assert_eq!(item.actions.len(), 1, "{:?}", item.actions);
+    assert!(
+        item.actions[0].starts_with("Optional: a custom page file size with an initial size of at least 19 GiB")
+            && item.actions[0].contains(
+                "keep the maximum at 38 GiB (38\u{202F}912 MiB) or more, never below the largest page file Windows \
+                 used here (the limit reached 92.0 GiB with 61.6 GiB of RAM)"
+            ),
+        "{}",
+        item.actions[0]
+    );
+    assert!(!d4_texts(&item).contains("fixed"), "{}", d4_texts(&item));
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m.contains("Resource-Exhaustion-Detector events")),
+        "{:?}",
+        item.missing
+    );
+}
+
+/// A page file Windows manages whose limit stayed unchanged while commit sat at 98 % of it for 10 s or more, on 3
+/// days: Windows did not enlarge it; advised, with a custom size and a diagnosis at most medium.
+#[test]
+fn d4_with_a_system_managed_page_file_flat_at_the_limit_is_advised() {
+    let s = pagefile("system managed", "C:\\pagefile.sys 0 0");
+    let item = d4(Inv(Some(&s)), &memory(81_940_000_000, 3_600, 0));
+    assert_eq!(
+        (item.state, item.severity, item.confidence),
+        (
+            State::Advised,
+            Severity::Warning,
+            Some(ConfidenceClass::Medium)
+        )
+    );
+    assert!(
+        item.summary.contains(
+            "the limit stayed unchanged for 1200 s while commit was at 98 % of it or more"
+        ),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.actions[0].starts_with("Set a custom page file size on C:")
+            && item.actions[0].contains("assuming the peaks of the last 7 days recur"),
+        "{}",
+        item.actions[0]
+    );
+    assert!(!d4_texts(&item).contains("fixed"), "{}", d4_texts(&item));
+    assert!(
+        item.notes.iter().any(|n| n
+            == "Advised: 3 days with 60 s or more at 90 % of the limit, longest episode 1200 s."),
+        "{:?}",
+        item.notes
+    );
+}
+
+/// DEC-205: a minute of short bursts on one day and a 1 s spike on another, with a custom page file too small, is
+/// not advised: neither 3 days with 60 s nor one episode of 30 s.
+#[test]
+fn d4_is_not_advised_for_a_minute_of_bursts_and_a_one_second_spike() {
+    let s = pagefile("custom", "C:\\pagefile.sys 1024 2048");
+    let day = |n: i64| Date::of(Timestamp::from_secs(NOW - n * 86_400));
+    let at = |n: i64, m: i64| Timestamp::from_secs(NOW - n * 86_400 + m * 60);
+    let t = memory_with(|m| {
+        m.commit_high_seconds = 61;
+        m.peak_days = 2;
+        m.detail = CommitDetail {
+            high_days: vec![(day(2), 60), (day(1), 1)],
+            episodes: EpisodeStats::of(&[
+                (at(2, 0), 15),
+                (at(2, 1), 15),
+                (at(2, 2), 15),
+                (at(2, 3), 15),
+                (at(1, 0), 1),
+            ]),
+            flat_at_limit_seconds: 15,
+            limit_high_max_bytes: 82_250_000_000,
+            ..CommitDetail::default()
+        };
+    });
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(
+        (item.state, item.severity),
+        (State::Ok, Severity::Info),
+        "{}",
+        item.summary
+    );
+    assert!(
+        item.summary.contains(
+            "not often enough for advice: 1 day with 60 s or more at 90 % of the limit, longest episode 15 s"
+        ),
+        "{}",
+        item.summary
+    );
+    assert!(item.actions.is_empty(), "{:?}", item.actions);
+}
+
+/// 245: "the RAM itself also ran short" needs 60 s below 10 % available on 2 days; 7 s gives a measured line only.
+#[test]
+fn d4_says_the_ram_ran_short_only_with_a_minute_on_two_days() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let day = |n: i64| Date::of(Timestamp::from_secs(NOW - n * 86_400));
+    let at = |n: i64, s: i64| Timestamp::from_secs(NOW - n * 86_400 + s);
+    let t = memory_with(|m| {
+        m.physical_pressure_seconds = 7;
+        m.detail.low_available_days = vec![(day(2), 5), (day(1), 2)];
+        m.detail.low_available = EpisodeStats::of(&[(at(2, 0), 4), (at(2, 100), 1), (at(1, 0), 2)]);
+    });
+    let item = d4(Inv(Some(&s)), &t);
+    assert_eq!(item.state, State::Advised);
+    assert!(
+        !d4_texts(&item).contains("RAM itself also ran short"),
+        "{}",
+        d4_texts(&item)
+    );
+    assert!(
+        item.notes.iter().any(|n| n.starts_with(
+            "Available memory fell below 10 % of the RAM for 7 s, 3 times, longest 4 s"
+        )),
+        "{:?}",
+        item.notes
+    );
+    let short = d4(Inv(Some(&s)), &memory(81_940_000_000, 3_600, 600));
+    assert!(
+        short.summary.contains("the RAM itself also ran short")
+            && short
+                .notes
+                .iter()
+                .any(|n| n.contains("Physical memory pressure item")),
+        "{}",
+        short.summary
+    );
+}
+
+/// DEC-206 (AR-01): the step "unload the models" only when the cause names an inference runtime or local AI covers
+/// most of the high seconds; a game holding the commit gives none.
+#[test]
+fn d4_names_local_models_only_when_its_cause_does() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let with = |holders: &[(&str, f64)], labels: &[(Option<Workload>, u64)]| {
+        let t = memory_with(|m| {
+            m.detail.holders = holders.iter().map(|(i, w)| ((*i).to_owned(), *w)).collect();
+            m.detail.holder_seconds = if holders.is_empty() { 0 } else { 3_600 };
+            m.detail.labels = labels.to_vec();
+        });
+        d4(Inv(Some(&s)), &t)
+    };
+    let unload = |i: &Item| i.actions.iter().find(|a| a.contains("unload")).cloned();
+    let runtime = with(&[("ollama.exe", 2_000.0), ("game.exe", 1_000.0)], &[]);
+    assert!(
+        unload(&runtime)
+            .is_some_and(|a| a.starts_with("ollama.exe held commit in these seconds: unload")),
+        "{:?}",
+        runtime.actions
+    );
+    let labelled = with(&[], &[(Some(Workload::Ai), 2_880), (None, 720)]);
+    assert!(
+        unload(&labelled)
+            .is_some_and(|a| a.starts_with("Local AI ran in 80 % of these seconds: unload")),
+        "{:?}",
+        labelled.actions
+    );
+    let game = with(
+        &[("game.exe", 2_500.0)],
+        &[(Some(Workload::Game), 3_000), (Some(Workload::Ai), 600)],
+    );
+    assert_eq!(unload(&game), None, "{:?}", game.actions);
+}
+
+/// DEC-206 on a week shaped like the advice review's section 3a: 80 episodes on 6 days, the three largest on 11-08,
+/// 11-09 and 11-12, all while gaming, the game holding most private bytes, Windows enlarging the page file: the
+/// cause and when lines come first, the item is information and names no model.
+#[test]
+fn d4_names_the_cause_and_the_episodes_of_the_review_week() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let at = |d: i64, h: i64, m: i64| {
+        // 2026-11-08 is day 20 765 after 1970-01-01.
+        Timestamp::from_secs((20_765 + d) * 86_400 + h * 3_600 + m * 60)
+    };
+    let mut episodes = EpisodeStats::default();
+    for (start, seconds) in [
+        (at(0, 16, 23), 21),
+        (at(1, 20, 35), 77),
+        (at(4, 11, 43), 22),
+    ] {
+        episodes.push(start, seconds);
+    }
+    for n in 0..77 {
+        episodes.push(at(n % 6, 2, n), 8);
+    }
+    let t = memory_with(|m| {
+        m.commit_high_seconds = 759;
+        m.detail = CommitDetail {
+            high_days: (0..6).map(|d| (Date::of(at(d, 0, 0)), 120)).collect(),
+            episodes,
+            holders: vec![
+                ("game.exe".to_owned(), 0.71 * 759.0),
+                ("Discord.exe".to_owned(), 0.05 * 759.0),
+            ],
+            holder_seconds: 759,
+            labels: vec![(Some(Workload::Game), 759)],
+            limit_growths: 2,
+            limit_high_max_bytes: 92 * GIB_B,
+            ..CommitDetail::default()
+        };
+    });
+    let item = d4(Inv(Some(&s)), &t);
+    let lines: Vec<(String, &str)> = item
+        .evidence
+        .iter()
+        .take(2)
+        .map(|e| (e.source.text(), e.value.as_str()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (
+                "cause".to_owned(),
+                "game.exe 71 % of commit, Discord.exe 5.0 %, other 24 %; Gaming 100 %"
+            ),
+            (
+                "when".to_owned(),
+                "80 times on 6 days, 12 min in all; longest 77 s on 2026-11-09 20:35 UTC, 22 s on 2026-11-12 11:43, \
+                 21 s on 2026-11-08 16:23"
+            ),
+        ]
+    );
+    assert_eq!(item.state, State::Ok);
+    assert!(
+        item.actions.iter().all(|a| !a.contains("unload")),
+        "{:?}",
+        item.actions
+    );
+}
+
+/// DEC-206: without process rows D4 takes its cause from the stored COMMIT episodes, and without either it says
+/// that nothing is attributed.
+#[test]
+fn d4_falls_back_to_the_commit_episodes_then_says_not_attributed() {
+    use crate::advice::workload_rules::{EpisodeSummary, ResourceRef};
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let episode = EpisodeSummary {
+        resource: ResourceRef::new(crate::score::ResourceKind::Commit, "sys"),
+        start: Timestamp::from_secs(NOW - 3_600),
+        end: Timestamp::from_secs(NOW - 3_540),
+        sustained: true,
+        tags: crate::label::Tags::EMPTY,
+        workload: Some(Workload::Build),
+        top: vec![("cl.exe".to_owned(), 0.6)],
+    };
+    let cause = |fallback: Vec<EpisodeSummary>| {
+        let t = memory_with(|m| m.detail.fallback = fallback);
+        d4(Inv(Some(&s)), &t).evidence[0].value.clone()
+    };
+    assert_eq!(
+        cause(vec![episode]),
+        "cl.exe 60 % of commit, other 40 %; Compiling 100 %"
+    );
+    assert_eq!(
+        cause(Vec::new()),
+        "not attributed: the process rows of these seconds were not read, and no commit episode is stored"
+    );
 }
 
 // --- D5 ---

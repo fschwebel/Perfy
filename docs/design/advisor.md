@@ -51,7 +51,7 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 | D1 | BIOS older than the facts file's newest version, or microcode below the fixed revision | BIOS 1.A50 dated 2025-02-14 (596 days); microcode 0x0B404027 | Update the BIOS first, after the BitLocker steps below | free |
 | D2 | memory runs below its rated EXPO profile | 2×32 GB F5-6000J3040G32GX2-FX5 (DDR5-6000 30-36-36-76, 1.40 V, EXPO) at 4800 MT/s, 1.1 V | Enable EXPO after D1, with a stress test and the 14-day stability watch | free |
 | D3 | Smart Access Memory (Resizable BAR) inactive | dGPU BAR 256 MiB; no ≥ 16 GiB range in `Win32_DeviceMemoryAddress`; Above-4G decoding on | Enable Re-Size BAR in the BIOS after D1 | free |
-| D4 | commit-only pressure | commit peaked at 99.6 % of its limit (81.94 of 82.25 GB); available stayed 18.9-35.1 GB; pagefile peak use 3 % of 5 091 MB (system-managed) | Fixed pagefile, WSL memory cap, unload idle LLMs; no RAM purchase | free |
+| D4 | commit-only pressure | commit peaked at 99.6 % of its limit (81.94 of 82.25 GB); available stayed 18.9-35.1 GB; pagefile peak use 3 % of 5 091 MB (system-managed) | A system-managed page file that Windows enlarged is information (245); otherwise a custom page file size, WSL memory cap, unloading models only when the cause names them; no RAM purchase | free |
 | D5 | X3D configuration check | Balanced plan; `amd3dvcacheSvc` running (Automatic); V-Cache Optimizer driver 1.0.0.12; Game Mode on by default; Xbox Game Bar present | Configuration is correct; alert on any change | - |
 | D6 | games on an SMR HDD; SATA CRC count | D: = WDC WD80EAAZ 8 TB SMR; UDMA CRC count (SMART C7) 12 | Watch D: during GAME; alert on the CRC count only if it increases | free |
 | D7 | Wi-Fi primary, Ethernet unused | Wi-Fi 6E adapter at 1.20 Gbit/s; Ethernet disconnected | Suggest a wired link only after `wifi_degraded` episodes | free |
@@ -141,8 +141,35 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
 
 ### D4 Commit-only pressure
 
-- Fixed pagefile on C: with initial size ≥ 1.25 × (typical peak commit − RAM) ≈ 20 GB here ((81.94 − 66.09) × 1.25),
-  maximum ≥ 2 × that, both at most the size of RAM. Free and reversible.
+- Custom page file size on C: (never "fixed", 245) with initial size ≥ 1.25 × (typical peak commit − RAM) ≈ 20 GB
+  here ((81.94 − 66.09) × 1.25), at most the size of RAM, assuming the peaks of the 7 days recur (DEC-204: the size
+  is a bound from the measured peaks, with its assumption); maximum ≥ 2 × that (at most the RAM), and never below the
+  largest page file Windows used in the window (the highest limit of the high seconds less the RAM, a lower bound of
+  what Windows allows). Free and reversible.
+- When it advises (245; DEC-204, DEC-205): the state needs (a) recurrence, at least 3 UTC days with 60 s or more at
+  90 % of the limit, or one episode of 30 s or more (the high seconds merged when 15 s apart or less); and (b) a page
+  file that is off, custom and smaller than the size above (or a mode not read), or managed by Windows
+  (`pagefile.mode` `automatic` or `system managed`) with commit at 98 % or more of an unchanged limit for 10
+  consecutive seconds (Windows did not, or could not, enlarge it). Otherwise D4 is information (state ok, severity
+  Info): with a page file Windows manages whose limit rose, "Windows enlarged the page file N times when commit
+  reached the limit (the limit rose to X GiB); nothing failed as far as Perfy can see", with one optional step (a
+  custom initial size to avoid the waits while Windows enlarges it, its maximum never below the largest page file
+  Windows used); without a rise, the same "nothing failed"; without recurrence, the days and the longest episode
+  against the thresholds. A rise counts once per run of consecutive rising seconds after a second at 90 %. The
+  Resource-Exhaustion-Detector events of the System log are not read, which the item names as a missing input.
+- Confidence (245): the readings are measured ("ok, the pressure does not recur" stays high), what they mean for the
+  page file is inferred, so advice, the growth information and "a stress test or a leak" are at most medium.
+- The RAM (245): "the RAM itself also ran short" needs 60 s or more below 10 % available on 2 days or more; less is a
+  measured note ("Available memory fell below 10 % of the RAM for 7 s, 3 times, longest 4 s"), the low seconds in
+  runs of consecutive seconds (a missed sample does not split a run).
+- Cause and episodes (DEC-206, 245): the cause line of §7 from the process rows D4 already reads for its stress-tool
+  check (`advice_cmd::StressHours`, no extra read): before its first read, D4 names its high seconds
+  (`advice_cmd::SecondSet`, one bit per second of the window), and each block read keeps, per hour, for the wanted
+  seconds without a stress tool, the 3 images with the most private bytes (processes of one image summed) with their
+  share of the second's private bytes (rows and "other" bucket); seconds whose hour was not read are unattributed.
+  The labels come from `label.workload` of the same seconds (an optional read). Without any row read, the cause
+  comes from the stored COMMIT episodes of the window; without either, "not attributed" and why. The when line
+  lists the high-second episodes (count, days, total, the 3 longest).
 - The typical peak (DEC-142, D4-ROBUST) is the second-highest of the daily (UTC) commit peaks of the 7-day
   window, the highest when one day only has data; a day needs 1 h of data to count unless no day has. Seconds in
   which a known stress tool runs (`workload::is_stress_tool`: OCCT, Prime95, AIDA64, y-cruncher, FurMark,
@@ -171,9 +198,11 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   of the limit) is ok too: it does not recur.
 - Cap WSL memory: WSL2 runs without a `.wslconfig`, so its default cap is 50 % of RAM.
 - Unload idle LLMs (Ollama `keep_alive`, LM Studio unload); models resident in VRAM likely raise system commit, since
-  every WDDM allocation has a committed backing store.
-- These two steps follow the stored labels of the 30-day telemetry window (`Telemetry::workload_use`, H1-22,
-  BC-1012): named when AI or VM seconds exist, left out when the labels show none, worded as a condition ("If you use
+  every WDDM allocation has a committed backing store. Only when the cause names an inference runtime
+  (`workload::is_inference_runtime`) among its 3 images, or local AI labels cover 50 % or more of the labelled high
+  seconds (245, DEC-206; AI seconds elsewhere in the window are not a cause).
+- The WSL step follows the stored labels of the 30-day telemetry window (`Telemetry::workload_use`, H1-22,
+  BC-1012): named when VM seconds exist, left out when the labels show none, worded as a condition ("If you use
   WSL2, ...") when no labels were read. While the WSL VM runs at its cap (`vm_at_cap` ≥ 60 s), D4 advises no lower
   cap and points to BUILD.vmcap (H1-07, BC-1011). Without a usable `mem.available` sample D4 says available memory
   was not measured instead of "commit-only pressure" (H1-15, BC-1013).
@@ -656,7 +685,10 @@ session. MEDIA, VM and OTHER have no workload-specific rules in v1; their time c
   only with ≥ 10 min of seconds (as DEC-143); X.memory, X.commit and X.cooling need ≥ 3 days with ≥ 10 min of their
   condition, the episode items (X.nvme, X.hdd, X.network) episodes on ≥ 2 days; below, the item is an early signal
   with confidence Low. X.commit refers to the D4 pagefile fix only while D4 is advised; otherwise it gives its own
-  check of the pagefile settings and says why no size is given (H1-06, BC-1011).
+  check of the pagefile settings and says why no size is given (H1-06, BC-1011). 245 (DEC-204): with a page file
+  Windows manages (`pagefile.mode` `automatic` or `system managed`) and D4 not advised, X.commit is information with
+  no step and never chains to D4's information; its sentence is scoped to its data and dates ("in 20 % of 1.3 h of
+  local AI use over 4 days from 2026-09-30 to 2026-10-03; during that time memory itself did not run short").
 
 ### 6.3 Scoring and ceilings
 
@@ -956,7 +988,7 @@ facts table is `advice::cpus` (§6.4, CS-C1).
   | D1 | `bios.version`, `bios.date`, `board.{manufacturer,product}`, `system.{manufacturer,product,sku}`, `cpu.microcode`, `bitlocker.*`; `cpu.name`, `cpu.vendor`, `cpu.model` for Intel | facts: newest BIOS per board or per Dell, HP or Lenovo system (§6.4), first fixed microcode (same upper 24 bits of the AMD patch level; Intel 13th and 14th generation desktop: 0x12F from the CPU facts table, Info while unverified); both are lower bounds (DEC-113) | BIOS date older than the facts' release, or microcode below the fixed revision (Warning), whatever the fact's age; "current" (ok) needs a fact at most 120 days old, otherwise insufficient evidence ("cannot confirm it is current") | 120 days |
   | D2 | `memory.<i>.{part_number,size,speed,configured_speed,configured_voltage}`, `cpu.name` | part-number decoder; facts: official speed per DIMM count | configured speed below the decoded rated speed of every module (an undecoded part, or a decoded size that differs from `memory.<i>.size`, gives insufficient evidence); with more than two modules (two per channel on a two-channel desktop) the target is the CPU's official speed for that count, never the rated profile, and without that fact the rule reports insufficient evidence; after a stability-watch alert the advice says to retry lower | - |
   | D3 | `gpu.<i>.{device,vram,bar_max,resizable_bar,kind}` | - | the discrete GPU's `resizable_bar` is `off`, or unknown with a 256 MiB BAR; without `gpu.<i>.kind` the discrete GPU is the adapter with the most VRAM, at least 4 GiB [P] (confidence Medium), so the integrated GPU's 256 MiB BAR never fires the rule | 4 GiB [P] |
-  | D4 | `pagefile.{mode,config}`, `wsl.config` | `mem.commit`, `mem.commit.limit`, `mem.available`, `mem.total`, `mem.pagefile.usage` | commit ≥ 90 % of the limit for ≥ 60 s outside stress-tool seconds, and a typical peak (second-highest daily peak) ≥ 90 % [P]; "ok" needs ≥ 1 h of data [P]; fixed pagefile initial ≥ 1.25 × (typical peak commit − RAM), at least 4 GiB [P], maximum 2 × that, both at most the RAM; above that cap, no pagefile advice and the holder of the peak is named (DEC-142) | 60 s, 1 h, 4 GiB [P] |
+  | D4 | `pagefile.{mode,config}`, `wsl.config` | `mem.commit`, `mem.commit.limit`, `mem.available`, `mem.total`, `mem.pagefile.usage` | commit ≥ 90 % of the limit for ≥ 60 s outside stress-tool seconds, and a typical peak (second-highest daily peak) ≥ 90 % [P]; "ok" needs ≥ 1 h of data [P]; advised only with recurrence (3 days with 60 s, or one 30 s episode [P]) and a page file that is off, custom and small, or managed by Windows at 98 % of an unchanged limit for 10 s [P], else information (245); custom page file initial ≥ 1.25 × (typical peak commit − RAM), at least 4 GiB [P], maximum 2 × that, both at most the RAM, the maximum never below the largest page file Windows used; above that cap, no pagefile advice and the holder of the peak is named (DEC-142) | 60 s, 1 h, 4 GiB [P] |
   | D5 | `cpu.name`, `cpu.pkg0.ccdC.l3_bytes`, `power.plan`, `x3d.service`, `x3d.driver`, `game_mode`, `game_bar` | CPU facts table (V-Cache layout) | a dual-CCD X3D part with one V-Cache CCD (7900X3D, 7950X3D, 9900X3D, 9950X3D, or measured so) without the Balanced plan, the running service, the driver or Game Mode; V-Cache on every CCD (single-CCD X3D, 9950X3D2) is not applicable | 64 MiB L3 |
   | D6 | - | disk models and `disk.crc_errors` (first and latest value); facts: SMR models | the CRC count rose in the stored window (Warning); an SMR disk or a stable non-zero count gives a watch | - |
   | D7 | - | primary link, `net.wifi.rssi`, `wifi_degraded` and `wan_bound` episodes | Wi-Fi primary with ≥ 3 `wifi_degraded` episodes [P]; `wan_bound` never leads to Ethernet advice; without stored NET episodes (before M6b) a Wi-Fi link gives insufficient evidence | 3 episodes [P] |
