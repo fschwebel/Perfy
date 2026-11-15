@@ -16,7 +16,7 @@ below were not confirmed at the source).
 - The rules stay: read-only hardware access through allow-lists (DEC-107), vendor DLLs only through the verified
   loader (sensors.md §9), no network, no personal identifiers in captures, a licence-clean repository (AGENTS.md §7),
   a security gate before any new privileged code runs.
-- A source Perfy cannot verify on real hardware ships as "untested" in Sensors & coverage, never as silently trusted.
+- A source Perfy cannot verify on real hardware ships as "untested" on Components (Hardware support), never as silently trusted.
 - Every executable runs on any CPU that runs a supported Windows 11: the build targets x86-64-v2, never a higher
   level (DEC-195).
 
@@ -60,7 +60,7 @@ or implausible values. Temperature is the only cross-vendor value worth showing;
   `perfy-agent --probe-nvml <file>` for the first real run. Untested on NVIDIA hardware: the M4 session (after the
   user's approval of its cost) runs the probe first; the version range, the signer spelling, the link count of the
   System32 file and the modules NVML loads are confirmed or corrected from its report.
-- For testers (HR-5, [sensors.md](sensors.md) §5.7): Sensors & coverage's "Vendor runtimes and drivers" card and
+- For testers (HR-5, [sensors.md](sensors.md) §5.7): the "Vendor runtimes and drivers" lines of Components (under the GPU and BIOS and board, DEC-212) and
   the hardware report give the version of System32 `nvml.dll` as the window reads it, without loading it, so that an
   issue from an NVIDIA PC says which driver's runtime was there; "not installed" without an NVIDIA driver.
 

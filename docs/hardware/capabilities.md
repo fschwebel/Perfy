@@ -148,7 +148,7 @@ every series.
 | PresentMon 2.5.1 (`presentmon`) | C, child process | 559 (FrameTiming feature) | frame metrics of the foreground game | measured non-elevated (M8.4, M8.9, sensors.md §8); checks as a service (SG4 C4) passed at 0.1.220 (DEC-118) |
 
 The HWiNFO shared-memory bridge is deferred to M10 (DEC-105 (7)) and is not built. The Hardware support card of
-Sensors & coverage (DEC-151, `crates/perfy/src/ui/support.rs`) reads these sources' statuses and reason codes and
+Hardware support on Components (DEC-151, DEC-212, `crates/perfy/src/ui/support.rs`) reads these sources' statuses and reason codes and
 leaves their placement unchanged.
 
 ### 3.3 Installed service (SG2R-F08)

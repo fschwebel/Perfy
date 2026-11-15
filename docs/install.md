@@ -105,7 +105,7 @@ The staged install selects the features Core and FrameTiming. Either way, the in
 | Event source `Perfy` | Application log |
 
 Then open Perfy from the Start menu. The agent starts at the next sign-in, or when you click the
-**Start Perfy agent** button on Now or Sensors & coverage.
+**Start Perfy agent** button on Now or About.
 
 ## 4. The hardware sensors service (Ryzen Master SDK, PawnIO)
 
@@ -253,7 +253,7 @@ first nightly maintenance: raw samples older than 30 days and 1-minute rollups o
 - Exit code 2: the result JSON `results\msi-<step>-<UTC>.json` names the failed precondition, and nothing was
   changed.
 - Exit code 1: the result JSON names the failed check, and `results\msi-<step>.log` is the verbose msiexec log.
-- A source shown as unavailable: Sensors & coverage gives the reason, such as a missing component, a stopped broker
+- A source shown as unavailable: About's Sources table and the component's row on Components give the reason, such as a missing component, a stopped broker
   or no agent in the session.
 - The next staged run removes staging folders older than 7 days.
 - A Windows Installer rollback policy (`DisableRollback`) refuses an install, an upgrade or a change ("Perfy is not

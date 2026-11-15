@@ -16,7 +16,7 @@ Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statist
 
 - Runs as the reader (the user's account), never elevated. The same exe hosts the CLI clients `report`, `export`,
   `mark` and `run` (`mark` and `run` since M7b.3, `perfy::cli`; advisor.md §12.3). It has no `doctor` or `status`
-  command: the window's Sensors & coverage page shows the service's status, sources and health, and
+  command: the window's About page (§3.8) shows the service's status, sources and health, and
   `perfy-collector doctor --data-dir <dir>` writes the offline machine and store report ([sensors.md](sensors.md)
   §16).
 - `main()` calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` before creating the window. This also stops
@@ -127,8 +127,11 @@ All pages read through one trait, so the same UI code runs against production an
 
 ## 3. Pages
 
-Navigation: a side bar with the ten pages (Know your PC, §3.10, since 104 LEARN); the status line shows the collector status and, from M6b,
-"workload: limiter (confidence)".
+Navigation: a side bar with ten entries: Now, Measurements, Bottlenecks, Sessions & events, Compare, Components,
+Advice, Know your PC (§3.10, since 104 LEARN), then after a separator Settings and About (§3.8, DEC-212: About took
+Perfy's own technical information from Sensors & coverage and Settings, and Components took the hardware; Sensors &
+coverage is no longer a page). The status line shows the collector status and, from M6b, "workload: limiter
+(confidence)".
 
 Page names (N25, 2026-10-15): pages are named by the question they answer, without subtitles. Measurements (formerly
 History) answers "what were the values?"; Bottlenecks (formerly Timeline) answers "what limited the PC, and when?".
@@ -174,7 +177,10 @@ rows stand in two tables side by side only when two tables of their columns' wid
 and a gap fit the card (LE-07), and a hashed image name still wider than its column is cut once, measured, keeping its
 extension (LE-13), so the cell never adds a second ellipsis.
 
-Keys: Ctrl+1 to Ctrl+n select the available pages in side-bar order, Ctrl+, opens Settings, F5 refreshes, and
+Keys: Ctrl+1 to Ctrl+9 select the pages by a digit fixed per page (`Page::digit`), not by side-bar position, so that
+a page added or removed moves no other page's key: Now 1, Measurements 2, Bottlenecks 3, Sessions & events 4,
+Compare 5, Components 6, Advice 7, About 8 (the key of Sensors & coverage, which About replaced, DEC-212), Know your
+PC 9. Ctrl+, opens Settings, F5 refreshes, and
 Ctrl+Plus, Ctrl+Minus and Ctrl+0 change the text size (§3.9). The digits are matched by their position on the
 keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row types symbols without Shift; Ctrl+Alt
 (AltGr) and the keypad's navigation keys do not count. Ctrl+, is matched by the typed character (BC-335).
@@ -191,7 +197,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `the_status_is_one_line_on_a_wide_page_and_two_below`.
 - The live limiter line, in the top bar and on Now (DEC-128): labelled fields "Workload: <name>   Limited by: <resource>   <High|Medium|Low> confidence"; a limiting drive reads "Disk D: (HDD)" (letter and medium, the model in the hover text); idle "Workload: none   Not limited (idle)", unconstrained "Not limited", capped "Capped by vsync (<n> fps)". The hover text of "Limited by" says: "The component that set the pace of this second. See Bottlenecks for its history."
 - Workloads read by their plain names everywhere the user sees them (DEC-129): Gaming, Compiling, Local AI, VR, Virtual machine, Media, General use (`glossary::workload`); the codes stay in hover texts and Explain.
-- Where several sources measure one quantity, Now shows the preferred source's value with no note and the others in the hover text. Sources are compared (DEC-127) only for temperatures, VRAM and voltages, never utilisation, over 60-second means with 3 °C, 5 % or 64 MiB, and 3 % as tolerances; a gap that lasts the whole window is reported on Sensors & coverage ("Sources that differ": both sources, both values), never on Now.
+- Where several sources measure one quantity, Now shows the preferred source's value with no note and the others in the hover text. Sources are compared (DEC-127) only for temperatures, VRAM and voltages, never utilisation, over 60-second means with 3 °C, 5 % or 64 MiB, and 3 % as tolerances; a gap that lasts the whole window is reported on Components, in the row of the component it belongs to ("Sources that differ" under What Perfy reads: both sources, both values, §3.6), never on Now.
 - A value flagged IMPLAUSIBLE (DEC-125) reads "<value>, implausible" (a dash when it has none), weak, with "outside the plausible range <range>" in its hover text; it is in no statistic, sparkline or gauge (BC-560).
 - The Processes card (the last of Now) ends with "Open Task Manager" (NOW-TASK-MANAGER, #157): Windows Task
   Manager, which lists every process, from System32 of the Windows folder the system names, as the window's
@@ -216,8 +222,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   board temperatures, voltages and fans are not read." (what is lost follows the series the catalogue holds;
   "Ryzen Master SDK readings are off: ..." for the SDK; "... after a safety check and could not record the stop
   yet." while the broker cannot write its mark, `StopNotRecorded`, DEC-173, §3.8), "How to turn it back on"
-  ("Details" for a stop not recorded, which nothing can turn back on yet; review of #120 I-1) (Sensors & coverage
-  scrolled to the source's row) and "Dismiss", stored as `off.<source>.<reason code>` in
+  ("Details" for a stop not recorded, which nothing can turn back on yet; review of #120 I-1) (Components with the
+  rows of the components read through the source open, at What Perfy reads of its home component, §3.6) and "Dismiss", stored as `off.<source>.<reason code>` in
   `ui.toml` `[support] dismissed` and forgotten once the source is no longer off for that reason, so a later stop
   shows again (the recorded stop after one not recorded shows again too: its reason differs). A source turned off in
   the configuration has no notice. The cards' rows of a source that is off or faulty, without a recent value, are
@@ -370,7 +376,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   group's Temp is its hottest core, its cores power is a dash, and Other values spell `cpu.throttle` in words
   ("PL1, current limit"). On Intel (CP2-11), Now names no AMD-only source as missing: no Ryzen Master SDK line
   ("Tctl, PPT, TDC, EDC and voltages") and no PawnIO DIMM temperatures line, which Perfy reads through AMD chipsets
-  only so far (H2-16; Sensors & coverage keeps both reasons); the CPU card's PawnIO line reads "Package and core
+  only so far (H2-16; Components keeps both reasons); the CPU card's PawnIO line reads "Package and core
   temperatures, throttle reasons and power limits"; the power estimate without a CPU power reading says it needs
   "the CPU's energy meter" (with "or the Ryzen Master SDK" elsewhere). A parked group's tag reads "cores parked"
   where the groups are not CCDs and "CCD parked" with CCDs or without facts (Bottlenecks, Sessions & events).
@@ -430,7 +436,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `gone.*` items, [ipc.md](ipc.md) §6.4) and marked while the service collects none of its series
   (`Model::not_collected`, recomputed at each inventory refresh; N4-UI-03: a snapshot taken before a GPU arrived
   does not make a GPU that reports absent): "AMD Radeon 780M Graphics (integrated, not present)", "USB Ethernet (not
-  present)" in the Measurements legends, Components, Sensors & coverage and the accessible names; one whose series
+  present)" in the Measurements legends, Components, About and the accessible names; one whose series
   still report has the name without the mark. Without a last-known name (an older service, an empty store, a failed
   read) a GPU is named by its PCI ids, "AMD GPU 1002:13C0 (not present)", and an adapter keeps "Network adapter N".
   Now's "Not connected:" line already says the device is gone and drops the mark: "Not connected: AMD Radeon 780M
@@ -681,41 +687,108 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   ("−19.3 °C", LE-18). Each side's limiter shares list only that side's limiters: a share that rounds to 0.0 % on
   one side is left out of that side, and a side without any reads "none".
 
-### 3.6 Components (D15, DEC-134 P6 B)
+### 3.6 Components (D15, DEC-134 P6 B, DEC-212)
 
-- One card per component, in the order of the inventory groups: BIOS and board, CPU, Memory, GPU, Display, Storage,
-  Network, Battery, Cooling (the board's fans and the cooler), OS, Other. Battery (DEC-168) holds the `battery.*`
-  facts ("Battery 1": name, maker, kind, chemistry, design capacity; "Batteries"; the battery error) and no live
-  values (the battery series stay in Measurements' "Power and battery"); it exists only when `battery.count` is a
-  whole number above 0 (`sensors::has_battery`). Absent, 0 or unparsable, the battery facts stay in Other. The
-  chassis, the lid and Modern Standby stay in BIOS and board and OS. Each card is headed by the inventory facts of its
-  group, which moved here from Sensors & coverage (`pages/components.rs`; the rows are `sensors::inventory_rows`), then
-  the component's live values: name, latest value and the 15-minute minimum and maximum, in fixed-width cells under
-  right-aligned headings (a dash for a state code or a process id, which have no range, as on Now and in
-  Measurements' legend, LV-09). LV-05 (option B): a table keeps its Min and Max columns while its names (up to
-  280 points of them) fit beside them; below that width it shows the name and the value only, the range in the
-  name's hover text, and a name that still does not fit ends with an ellipsis. CPU shows the package and CCD series (cores and logical processors stay with the CPU card and
-  the heat strip), GPU all but the two largest memory holders (the AI card's). Storage adds one health line per drive:
-  a non-zero NVMe critical warning (failure for degraded reliability or read-only media) or a lifetime error counter
-  that grew over the 15 minutes shows a dot and the cause; a drive that reports health and shows none says so, in
-  neutral. Each line starts with its drive ("WDC WD80EAZZ-00BKLB0: no warning, ..."), so that two drives never read
-  the same line (LE-23). A card without facts and without values is not drawn; with no connection, no inventory or
-  no series the page says what it waits for. Everything is on the wire already: no collector or wire change.
+The one page about the hardware (DEC-212, item 277): what is in this PC, how each part is doing now and what Perfy
+reads of it. It took over the Hardware support card (§3.8.1), the vendor runtimes and drivers and the sources that
+differ from Sensors & coverage, which is no longer a page (its technical cards are on About, §3.8). Code:
+`pages/components.rs` (the page, the live tables), `pages/components/row.rs` (the painted row),
+`pages/components/values.rs` (the key values), `pages/components/reads.rs` (What Perfy reads).
+
+- **Summary line** on top (`Components summary`): "8 components · Perfy reads 7 fully · BIOS and board partial",
+  then "off: ..." and "not checked now: ..." when some are; the count is of the rows with a support state other than
+  None. Before the first status, "Not checked now: BIOS and board, CPU, ...". While disconnected the line "Not
+  connected: these states come from the last status the service sent." (or "... no status received from the service
+  yet.", BC-2855) stands above it, and "Inventory taken <date>" (or what the page waits for) above both.
+- **Rows** (layout L1, the pattern of the Advice page's rows, DEC-210), one per component in this order: BIOS and
+  board, CPU, Memory, GPU, Display, Frame timing, Storage, Network, Battery, Cooling, OS, Other. A row is drawn when its
+  inventory group has facts, it has live values, or its support state is other than None; the Battery row only with
+  the battery facts (`battery.count` above 0, DEC-168) or a state other than Not checked, so a desktop has none. A row
+  is one painted button (`Component: <name>`, expanded or collapsed) of fixed height: the component's icon in a
+  column of fixed width, its name (semibold), the device in the weak colour (`ui::support`'s device, else the
+  display's name or the Windows edition and version; cut, whole in the hover text), the support chip at the right
+  before the chevron; under them the key live values (`<name> values`); for a Partial or Not supported component its
+  first limitation line (`<name> limitation`, in the text colour; for an Off component its first off line, weak).
+  Each line is cut with an ellipsis to the row's width, so that a value gaining a digit never moves a row (BC-600).
+- **Chips** (`components::chip`, named `<support name> support`, value the state word): Partial and Not supported in
+  the warning tone, Supported, Off and Not checked neutral; None (no such device) has no chip. Only a limitation
+  draws attention.
+- **Key values** (`components::values`, the rules of Now, LC-02; a dash for a missing value, the whole line a dash
+  while the window shows no live values, DEC-119): CPU "Load 23 % · Tctl 74.0 °C" (the package temperature where there
+  is no Tctl), GPU "Load · Hotspot · VRAM used / total", Memory "Used 27.6 / 63.4 GiB · Commit 57 %", Frame timing
+  the frame rate and the p99 frame time ("No capture" without a game), Storage the followed drive's value as on
+  Now's tile ("Active time 3 %" or "Read and write 38.5 MB/s", DEC-182) and its latency, Network "Received ... · sent
+  ...", BIOS and board "Hottest sensor 61.1 °C" (named inputs only), Cooling "Coolant 34.8 °C · Fastest fan 1 566 rpm",
+  Battery "Charge 85 %". CPU, GPU, Memory, Frame timing, Storage and Network take them from Now's tiles
+  (`now::tiles`), so both pages show the same figures. Display, OS and Other have no values line.
+- **Open row**: a click opens the row in place, indented under its name, with three sections in this order, each
+  headed in bold (`<name>: Details`, `<name>: Live values`, `<name>: What Perfy reads`), and a line under it:
+  - Details: the inventory facts of its group (`sensors::inventory_rows`), or "The inventory lists nothing for this
+    component."
+  - Live values: the name, latest value and the 15-minute minimum and maximum, in fixed-width cells under
+    right-aligned headings (a dash for a state code or a process id, which have no range, as on Now and in
+    Measurements' legend, LV-09). LV-05 (option B): a table keeps its Min and Max columns while its names (up to 280
+    points of them) fit beside them; below that width it shows the name and the value only, the range in the name's
+    hover text, and a name that still does not fit ends with an ellipsis. CPU shows the package and CCD series (cores
+    and logical processors stay with the CPU card and the heat strip), GPU all but the two largest memory holders
+    (the AI card's), Frame timing PresentMon's series, Cooling the cooler and the board's fans. Storage starts with
+    one health line per drive: a non-zero NVMe critical warning (failure for degraded reliability or read-only media)
+    or a lifetime error counter that grew over the 15 minutes shows a dot and the cause; a drive that reports health
+    and shows none says so, in neutral. Each line starts with its drive ("WDC WD80EAZZ-00BKLB0: no warning, ..."),
+    so that two drives never read the same line (LE-23). Without any: "No live values."
+  - What Perfy reads (`components::reads`): the component's Hardware support lines (§3.8.1, `<support name> support,
+    line N`; "Perfy reads everything it has for this component." when Supported without a line) and its "Why?"
+    (the lesson of Know your PC, DEC-157); the sources its rule asks (`support::Row::sources`, those the status
+    lists), each with its status dot, display name and id, status word (`<support name>: <id> status`), its reason
+    (`<support name>: <id> reason`; for a safety stop the explanation, the command with "Copy the command" and the
+    broker's detail, DEC-166, named `<support name>: <id> ...`) and "Show in Sources", which opens About at the
+    source's row of the Sources table; the vendor runtimes and drivers this window checks (`sensors::runtime_rows`,
+    "Checking" while the check runs, "Check again"): the GPU has AMD's runtimes and NVIDIA's nvml.dll, BIOS and board
+    the PawnIO device; and the sources that differ (DEC-127) for a quantity of the component, by its domain. Display,
+    OS and Other read "Perfy reads what Windows reports of this component in the inventory; it has no sensor for it."
+- **Open state**: kept in ui.toml, `[sections] component_<key> = true|false` (`component_cpu`,
+  `component_bios_and_board`, ...), written at each click; closed by default. Not the Advice page's session-only
+  open rows: a user who keeps the CPU open finds it open again.
+- **Frame timing** (PresentMon) is a row of its own, after Display, not part of GPU: it is not an inventory group,
+  but the support assessment judges it as a component with its own state and limitation ("not installed" is a
+  component of Perfy's setup, not of the GPU), and Now's Hardware support line names it ("Frame timing partial"), so
+  that line needs a row to lead to; under GPU its Partial would have made the GPU read Partial with a working GPU.
+- **Entry points**: Now's Hardware support line ("Show hardware support") opens Components with the rows of every
+  Partial or Not supported component open, scrolled to the first; Now's off notice ("How to turn it back on",
+  "Details") opens the rows of every component whose rule asks the source open, scrolled to What Perfy reads of the
+  source's home component (`support::home`: PawnIO the board sensors, opened with the CPU and the memory where it
+  reads them; the Ryzen Master SDK the CPU), where the PawnIO line holds the command and "Show in Sources" leads to
+  About's row (`components::reveal`, `reveal_source`). A ui.toml whose page is the retired key `sensors` opens
+  Components.
+- **Report**: the page ends with the Hardware support card: "Copy these lines", the invitation and "Save the report"
+  (§3.8.1).
 - The live values follow Now's rules (LC-02): a board input without a name that read exactly 0 over its 15 minutes
   is unconnected and not shown (BC-286), a series the service collects nothing for now has no row (BC-2000), and the
   board inputs without a name in the board's profile are collapsed under "Unidentified inputs (not checked)". Rows
   are ordered by their labels with numbers compared as numbers ("temp2" before "temp10").
 - The live values of a source that is off (DEC-166) without a recent value are one weak line per source in each
-  card, "Not read while PawnIO is off." under "Live values", instead of a row of dashes per series.
+  row, "Not read while PawnIO is off." under "Live values", instead of a row of dashes per series.
 - The value columns of a live table are as wide as the widest of the unit's ordinary texts, the headings and the
   texts the table shows, up to 16 characters, and never narrower than in an earlier frame (LC-10, BC-2001), so that
   "1 533 790 /s" is whole and the minimum and maximum keep their gap. The ordinary widths (`widgets::live`) cover
   seven-digit rates for system calls, context switches, page faults, repurposed pages and NVMe operations, and
   storage rates up to 99 999.9 MB/s, on every page.
-- The page file is one row of the Memory card (LC-19): "Page file: managed by Windows on all drives; in use:
+- The page file is one row of the Memory facts (LC-19): "Page file: managed by Windows on all drives; in use:
   C:\pagefile.sys", "custom size: D:\pagefile.sys 4 096 to 8 192 MB; ...", "size managed by Windows: C:\pagefile.sys"
   or "none" (`pagefile.mode`, `pagefile.config` and `pagefile.files`, which were three rows; the keys stay in the
   row's hover text).
+- Battery (DEC-168) holds the `battery.*` facts ("Battery 1": name, maker, kind, chemistry, design capacity;
+  "Batteries"; the battery error) and no live table (the battery series stay in Measurements' "Power and battery";
+  its charge is the row's key value); it exists only when `battery.count` is a whole number above 0
+  (`sensors::has_battery`). Absent, 0 or unparsable, the battery facts stay in Other. The chassis, the lid and Modern
+  Standby stay in BIOS and board and OS.
+- Everything is on the wire already: no collector or wire change. The page draws with no connection, no inventory,
+  no status, no series, unknown source codes and absurd values.
+- Tests: `ui_components` (facts, live values, health, battery, narrow tables, faults, with every row open),
+  `ui_support` (the chips, the summary, the reasons, the sections in order, the open state in ui.toml, the retired
+  key, hostile statuses with every row open, Now's line), `ui_off` (the off notice lands at What Perfy reads, the link
+  to About), `ui_widths` `components_with_every_row_open_fits_the_narrowest_window`, unit tests in
+  `pages::components`.
 - Not built, left to a later item: the memory slot table (rated profile from the part number against the configured
   speed, with the stability watch of Advice D2) and the heat strip on the page.
 
@@ -835,18 +908,42 @@ over per-section summary cards.
   `decline` (fingerprint, level, stored lines, the cap) and of `prefs` (the `[advice]` round trip), and
   `tests/report.rs` (the "Declined" group).
 
-### 3.8 Sensors & coverage (M5)
+### 3.8 About (DEC-212; Sensors & coverage, M5, until item 277)
 
-- Inventory; which source feeds each metric; each source's status (`Ok`, `Off`, `Degraded`, `Retrying`, `Failed`, `Unavailable`; §4) with
-  its reason code (for example `DriverNotRunning`, `NoAgentInSession`, `BuiltWithoutFeature`); storage efficiency
-  (bytes per sample).
+The last entry of the side bar, under Settings (icon `info`, Ctrl+8, ui.toml key `about`): Perfy's own technical
+information, which was spread over Sensors & coverage and Settings (`pages/about.rs`; the cards of Perfy itself are
+drawn by `pages/sensors.rs`, which keeps the derivations shared with the hardware report). The hardware it described
+(the inventory, Hardware support, the vendor runtimes and drivers, the sources that differ) is on Components (§3.6);
+a ui.toml whose page is the retired key `sensors` opens Components. While disconnected About is not dimmed, as
+Settings: its connection card (the pipe and Reconnect) matters most then (DEC-119). Cards, in order:
+
+1. Version and licence: both versions and protocols, the data folder, the retention, the copyright and licence
+   notices, the third-party notices, the font licences and the changelog (the bullets below). The database size is
+   stated once, in the Storage card (LUI-48).
+2. Perfy health, 3. Perfy's own cost, 4. Collector process (handles and threads), 5. Agent (the agent of this
+   session and its Start button), 6. Sources (the sources summary, the configuration error, the parts that keep
+   failing, one row per source with its status, reason, feeds and reads), 7. Storage (storage efficiency), as the
+   bullets below say.
+8. Connection: the pipe in use and its server check, Reconnect; debug builds add the developer pipe field.
+9. Diagnostics: "Frames dropped", the live frames the window dropped on this connection (the health card no longer
+   repeats it: it keeps the configuration flag).
+10. Installation: Change components (bullet below).
+
+Tests: `ui_pages_other` (`settings_keeps_the_choices_and_about_takes_the_technical_cards`, the versions, the
+licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `ui_settings_components`, `ui_shell`
+(the side bar, the fixed digits, the opacity rule).
+
+- Sources: which source feeds each metric; each source's status (`Ok`, `Off`, `Degraded`, `Retrying`, `Failed`,
+  `Unavailable`; §4) with its reason code (for example `DriverNotRunning`, `NoAgentInSession`, `BuiltWithoutFeature`);
+  storage efficiency (bytes per sample).
 - Perfy health (UIR-34, `pages/health.rs`): the service's build, protocol and uptime, the collector's CPU share and
   working set (the share is measured from the `Diagnostics` answers over the awake time of this connection, "Collector
   CPU 0.31 % of the machine over the last 12 min", "measured after 30 s of this connection" before that, LE-21: the
   share since the service started divided by an uptime that counts every sleep; an uptime step of more than a minute
   between two answers starts the measurement again), the database size, the wire v3 `Health` counters (failed
   writes, dropped analytics seconds, refused
-  reports, frame-timing losses, free pages), the window's dropped live frames and the configuration flag. Over
+  reports, frame-timing losses, free pages) and the configuration flag (the window's dropped live frames are the
+  Diagnostics card's). Over
   protocol 2 the counters give way to the "older service" sentence. Database growth per day and the gaps of the last
   7 days by cause are not shown yet.
 - Perfy's own cost (SELF-COST-CARD, `sensors::own_cost`): a card with the collector's CPU time now, its mean and p95 over the window's 15-minute ring of the stored `self.cpu.time` series (a per-tick delta in seconds, shown in ms of CPU per second of wall time), the share of one core (ms/s over 1000, 13.6 ms/s is 1.4 %) and of the whole CPU (over the logical processors the window knows, 0.04 % on 32), and the private bytes (`self.mem.private`, MiB). The DEC-81 budget ("budget 15 ms/s") stands beside the row, in the warning tone only when the mean is above it. LV-05 (option B): when that row is wider than the card (the narrowest windows), the figures go one per line under "Collector", the budget beside the mean. While the relabel after a classifier upgrade runs (DEC-153, mean of `self.relabel.busy` over the ring at least 0.05 ms/s), a line under the row says how much of it is the relabel and that it stops once the stored seconds follow the current rules (N3R-F09). From a service that publishes the relabel's whole-store progress (RELABEL-PROGRESS, DEC-170: the recent values of `self.relabel.done`, `self.relabel.pending`, `self.relabel.pause` and `self.relabel.time_left`, analytics.md §11.3), the line says instead how far it is, what is left and why it pauses, while anything is pending, paused or not: "Relabel after a classifier upgrade: 62 % of the stored data done, about 40 min left at the recent pace, not counting pauses; up to 49.3 ms/s (mean, 15 min)." The share is whole percent of done over done and pending, at most 99 % while anything is left ("relabelling the stored data" when it is not known). The time left is running time (pauses are not counted, N125-SR-05), rounded: "less than a minute", to the minute below an hour, to 5 min below a day, then to the hour; "time left not known yet" without an estimate (before 5 min of running time, or without progress). A pause is said in words after it: "paused while a game runs", "paused while a VR app runs", "paused while memory, commit or the store's disk is saturated", "paused while the PC runs on battery", "paused: the store's disk is full"; blocks waiting for a seal are not a pause: "the rest waits for newer data to be sealed (within 4 h)", without a time left. The busy time is appended when its mean is at least 0.05 ms/s. The line disappears once nothing is pending (even while the ring still holds busy time); a pending count that is not a reading (no recent value, NaN, an infinity, a negative, beyond 10^10 s) falls back to the busy-time line; an absurd share, pause code or time left counts as not known. Figures are live cells (fixed width); no value, NaN, a negative or a rate beyond 10^6 ms/s is a dash and stays out of the statistics. The window has no history longer than its ring, so the columns say "15 min", not "last hour". The broker and the agent have no row yet: the service stores process rows only for the busiest processes of each second (no history of a given image, and nothing the window can request), so a row would be a gap most of the time; a note under the card says so. Follow-up: a stored per-image process series for `perfy-broker.exe` and `perfy-agent.exe` (a collector and wire change), then their rows and the total. It replaces the "CPU time per tick" and "Private bytes" rows of the Collector process card, which keeps handles and threads.
@@ -867,7 +964,7 @@ over per-section summary cards.
   service started, one per tick, whether or not a read brought a value (it was headed "Samples").
 - A hung source's reason says how long Perfy waited, without the collector's internal detail (LA-13): "It did not
   answer within 2 s; Perfy retries it."
-- Inventory values in words (LA-24): a voltage of 1 V or more in volts ("1.10 V", not "1100 mV"); the monitor's EDID
+- Inventory values in words (LA-24, the facts of Components, §3.6): a voltage of 1 V or more in volts ("1.10 V", not "1100 mV"); the monitor's EDID
   id and the power plan's GUID only in the hover text (the GUID under the plan's name).
 - A source switched off (DEC-166, `ui::off`): its status word is "Off". A safety stop (the broker switched PawnIO
   or the Ryzen Master SDK off after a side effect, `UnexpectedSideEffect`) has the attention dot and, under the row,
@@ -891,12 +988,38 @@ over per-section summary cards.
   and the row shows the command; a code this build does not name is read as 0. A source turned off in
   the configuration reads "Off" with a weak dot and its reason. The other status words follow the standing (§4):
   "Unavailable" (not installed, not present, not in this session), "Degraded", "Retrying" (a passing state) and
-  "Failed" (a fault). Now's off notice opens the page scrolled to the source's row.
+  "Failed" (a fault). Now's off notice opens Components at What Perfy reads (§3.6), which holds the same lines for
+  the source and whose "Show in Sources" opens About scrolled to the source's row.
 
-#### 3.8.1 Hardware support (HW-SUPPORT, DEC-151)
+- Version and licence: version and build id, third-party notices and font licences (OFL-1.1, Ubuntu-font-1.0; BSL-1.0 for
+  `clipboard-win` and `error-code`), allow-listed links. The embedded Inter font and Lucide icons (DEC-174) are named
+  with their copyright lines, and a "Font licences" button opens their licence texts, compiled into the window from
+  `assets/fonts/` (`Font licence paragraph <n>`).
+- Licence (DEC-155, the Appropriate Legal Notices of GPL-3.0 sections 0 and 5(d)): the card states "Copyright (C) 2026
+  the Perfy authors", that Perfy may be redistributed and modified under the GNU General Public License, version 3
+  or any later version, and that it comes with no warranty; a Licence button opens the full text, compiled into
+  `perfy.exe` from `LICENSE` at the repository root (no network), one paragraph per block of the file with its lines
+  joined so that it wraps at any width; the button reads "Hide licence" while it is open.
+- Changelog (item 27; the card's Changelog button): the main changes per bundled
+  release in plain user language, compiled into `perfy.exe` from `CHANGELOG.md` at the repository root (no network).
+  Format and rules in section 3.9.1.
+- Installation (211c, DEC-194; `about::CHANGE_COMPONENTS`): one line ("Opens Perfy's setup with administrator
+  approval: ...") and a **Change components** button that starts `%SystemRoot%\System32\msiexec.exe /i
+  {ProductCode}` with the "runas" verb (`perfy_win::helper::start_elevated`, ShellExecuteExW on a worker thread, so
+  the window keeps drawing while Windows asks); the ProductCode is read from Windows Installer's registration of
+  Perfy's UpgradeCode (`perfy_win::installed`, read-only). The note under it says "Windows asks for administrator
+  approval; ...", then "Perfy's setup is open in its own window.", or why nothing opened (approval declined, Perfy
+  not installed by its setup). A click while an approval is awaited asks nothing more. It is the way a standard
+  account changes components, since the setup refuses that account's changes (install.md §6). Tests:
+  `ui_settings_components` (both themes; the local actions injected, no program started).
 
-The first card of Sensors & coverage, always shown: one row per component (CPU, GPU, Memory, Board sensors, Cooler,
-Storage, Network, Battery, Frame timing) with its state, the device it names from the inventory, and one line per missing or
+#### 3.8.1 Hardware support (HW-SUPPORT, DEC-151; on Components since DEC-212)
+
+The assessment is drawn by Components (§3.6): a component's state is its row's chip, its first limitation line the
+reason under the row, all its lines are under What Perfy reads, and the page ends with the Hardware support card
+("Copy these lines", the invitation, "Save the report"). The assessment has one row per component (CPU, GPU, Memory,
+Board sensors, Cooler, Storage, Network, Battery, Frame timing; Components shows Board sensors in its BIOS and board
+row and Cooler in its Cooling row) with its state, the device it names from the inventory, and one line per missing or
 unchecked part with the reason in words; it ends with the invitation to report. The window derives it alone
 (`ui::support`) from what it already receives: each source's status and reason code (the merged entry of
 `merged_sources`), the catalogue's series (metric, source) and the inventory facts. No wire change. The Storage row
@@ -953,9 +1076,9 @@ Rules per component:
 - A line reads "<what>: not read. <why>" ("CCD temperatures: not read. PawnIO is not installed or its driver is not
   running; installing it adds them."); an unchecked part reads "<what>: <what is unchecked>.". Texts pass
   `perfy_analyze::advice::words::problems` and have no exclamation mark.
-- Tones (§4): Supported a good dot, Partial and Not supported the attention dot, Off a neutral (weak) dot so that its
-  row lines up with the others, None and Not checked weak without a
-  dot. While disconnected the card says its states come from the last status received.
+- Chips (§3.6): Partial and Not supported in the warning tone, Supported, Off and Not checked neutral, None without a
+  chip (and no row when nothing else is to show: a desktop's battery, no cooler and no fan). While disconnected
+  Components says its states come from the last status received.
 - "Copy these lines" (HR-2), on its own line under the rows: copies every row for the body of an issue, as the
   hardware report's "Hardware support" section (`cli::hwreport::copy_text`): a first line with the Perfy version and
   the UTC time, the "Not connected" line while disconnected, the summary, then `- <Component>: <State> (<device>)`
@@ -982,13 +1105,18 @@ Rules per component:
   report until a decision on what it writes (D-HR2); the card and the report share `ui::support::Input::from_replies`
   and `cli::hwreport::support_section`.
 - Now line, under the summary lines while connected and while any component is Partial or Not supported: "Hardware
-  support: <component> <state>, ...: Perfy reads less on this computer.", a button that opens Sensors & coverage
-  scrolled to the card, and Dismiss. Dismiss stores the keys of the limitation lines in `ui.toml` (`[support]
+  support: CPU partial, ... Some readings are missing or unchecked on this computer; Components says which and
+  why.", "Show hardware support", which opens Components with the rows of the Partial and Not supported components
+  open, scrolled to the first (DEC-212), and Dismiss. Dismiss stores the keys of the limitation lines in `ui.toml` (`[support]
   dismissed`); the line comes back when a new limitation appears, not when one goes.
 - Tests: `ui_support` (this machine all Supported without a Now line, Intel without PawnIO, a machine without a
-  discrete GPU, sources missing or absurd, the dismissal, both themes); unit tests in `ui::support`.
+  discrete GPU, sources missing or absurd, the dismissal, the rows of Components, both themes); unit tests in
+  `ui::support`.
 
-### 3.9 Settings / About (M5)
+### 3.9 Settings (M5)
+
+The choices (DEC-212): Appearance, Power supply, Units and time, History and recording, in this order. The versions,
+the licence, the changelog, the connection, the diagnostics and the installation are on About (§3.8).
 
 - Colour mode (auto, dark, light).
 - Text size (UIR-36): 100, 115 or 130 %, a zoom of the whole window saved per user. Ctrl+Plus, Ctrl+Minus and Ctrl+0
@@ -1085,28 +1213,6 @@ Rules per component:
   the optional WAN speed. Apart from the history choice and the recording switch above (reader SIDs only,
   rate-limited; ipc.md §6.2), no pipe request changes configuration; changes are admin edits of `config.toml`
   followed by `PARAMCHANGE` (ADV-03).
-- Installation (211c, DEC-194; `settings::CHANGE_COMPONENTS`): one line ("Opens Perfy's setup with administrator
-  approval: ...") and a **Change components** button that starts `%SystemRoot%\System32\msiexec.exe /i
-  {ProductCode}` with the "runas" verb (`perfy_win::helper::start_elevated`, ShellExecuteExW on a worker thread, so
-  the window keeps drawing while Windows asks); the ProductCode is read from Windows Installer's registration of
-  Perfy's UpgradeCode (`perfy_win::installed`, read-only). The note under it says "Windows asks for administrator
-  approval; ...", then "Perfy's setup is open in its own window.", or why nothing opened (approval declined, Perfy
-  not installed by its setup). A click while an approval is awaited asks nothing more. It is the way a standard
-  account changes components, since the setup refuses that account's changes (install.md §6). Tests:
-  `ui_settings_components` (both themes; the local actions injected, no program started).
-- About: version and build id, third-party notices and font licences (OFL-1.1, Ubuntu-font-1.0; BSL-1.0 for
-  `clipboard-win` and `error-code`), allow-listed links. The embedded Inter font and Lucide icons (DEC-174) are named
-  with their copyright lines, and a "Font licences" button opens their licence texts, compiled into the window from
-  `assets/fonts/` (`Font licence paragraph <n>`).
-- Licence (DEC-155, the Appropriate Legal Notices of GPL-3.0 sections 0 and 5(d)): About states "Copyright (C) 2026
-  the Perfy authors", that Perfy may be redistributed and modified under the GNU General Public License, version 3
-  or any later version, and that it comes with no warranty; a Licence button opens the full text, compiled into
-  `perfy.exe` from `LICENSE` at the repository root (no network), one paragraph per block of the file with its lines
-  joined so that it wraps at any width; the button reads "Hide licence" while it is open.
-- Changelog (item 27; the About button that opens it is built later, in `crates/perfy`): the main changes per bundled
-  release in plain user language, compiled into `perfy.exe` from `CHANGELOG.md` at the repository root (no network).
-  Format and rules in section 3.9.1.
-
 #### 3.9.1 CHANGELOG.md
 
 Status: format and build side done (xtask, N1 track x); the window side (About button, page) is open.
@@ -1146,7 +1252,7 @@ PC's own values: the theory, while Advice (§3.7) is the practice. Code: `ui::le
 conditions, `slots`, `lessons::ALL` and the wording checks), `ui::pages::learn` (the page), `ui::facts` (the flat
 fact lookup shared with the Hardware support card). Proposal of 2026-11-01: `git show 8d0a6152:docs/dev/proposals-2026-11-01-learn.md`; picks in DEC-157.
 
-- **Side bar**: "Know your PC", after Sensors & coverage (Ctrl+9; no other page's shortcut moves), ui.toml key
+- **Side bar**: "Know your PC", after Advice (Ctrl+9, kept when About replaced Sensors & coverage, DEC-212), ui.toml key
   `learn`.
 - **Lists**: "For your PC" holds at most 6 lessons that apply to this PC, those linked from an Advice item to act
   on (Alert, Advised) first and marked "Advice points here", then module order (no history, no read
@@ -1273,7 +1379,7 @@ PATTERN: a key whose segments may hold one * standing for an index: cpu.pkg*.ccd
   instance: `any(gpu.* where device ^= "1002:" and kind = "discrete")`. `any ... where` is unknown without
   instances; `count ... where` counts the instances whose condition is true. At most 64 instances.
 - `source(NAME) ok` holds for Ok and Degraded, `unavailable` for Unavailable and Disabled (the merged status of
-  Sensors & coverage); a source the status does not list is unknown.
+  About's Sources table); a source the status does not list is unknown.
 - Bounds: 2 048 bytes, 64 atoms, nesting depth 8; a malformed condition is a parse error.
 
 #### 3.10.3 Slots
@@ -1343,7 +1449,7 @@ as general.
   the error colour marks a real failure (a stopped broker or driver, a crash loop, a refused runtime).
   Another tool holding the bus, a temporary fault and a hung or panicked source being restarted are warnings. While
   the service is not connected every live state is weak: the disconnected banner says why. Now's absence lines and
-  state cells and the Sensors & coverage status dots take their colour from this one mapping. A warning line is one
+  state cells and the status dots of About's Sources table and Components' sources take their colour from this one mapping. A warning line is one
   pattern (LA-06): the dot carries the tone, the explanation is in the text colour; a short status word ("Not
   comparable") may take the tone.
 - Source standing (DEC-166, `ui::tone::standing`, BC-2750): every page reads a source's state through one
@@ -1352,7 +1458,7 @@ as general.
   | Standing | Status and reason | Tone |
   |---|---|---|
   | Reads | Ok | good |
-  | Off | `Disabled` (any reason); Unavailable with `UnexpectedSideEffect` (the broker's safety stop, which the collector forwards as Unavailable), `StopNotRecorded` (the same stop whose mark the broker could not write, DEC-173) or `DisabledByConfig` | weak; a safety stop is to look at where the user can act (its Sensors & coverage row, Now's off notice) |
+  | Off | `Disabled` (any reason); Unavailable with `UnexpectedSideEffect` (the broker's safety stop, which the collector forwards as Unavailable), `StopNotRecorded` (the same stop whose mark the broker could not write, DEC-173) or `DisabledByConfig` | weak; a safety stop is to look at where the user can act (its row of About's Sources table and of Components' What Perfy reads, Now's off notice) |
   | NotHere | `NotPresent`, `NotSupported`, `NeedsUserSession`, `NoUserLoggedOn`, `NoAgentInSession`, `VendorRuntimeMissing`, `BuiltWithoutFeature` | weak |
   | Passing | Degraded (any reason); `Contended`, `Transient`, `Hung`, `Panicked`, `PartRestarting` | warning |
   | Fault | every other reason (`BrokerNotRunning`, `DriverNotRunning`, `CrashLoop`, `SignatureInvalid`, ...) | error |

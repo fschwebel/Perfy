@@ -607,7 +607,7 @@ failed check is a problem (exit code 1). An account that the device's DACL admit
 Administrators group enabled; an elevated token without that group is refused and still checked) is not checked and
 the line says so (SG5-F08, `doctor::own_account`): its open would read "exposed" whatever the device's rights. A
 token that cannot be read is checked as before, and the line adds "account not classified" with the error. The
-rule is `perfy_win::token::is_privileged`, shared with the window's PawnIO line on Sensors & coverage, which reads
+rule is `perfy_win::token::is_privileged`, shared with the window's PawnIO line on Components (BIOS and board, What Perfy reads), which reads
 "not checked" in a window run as administrator, and with `perfy-probe` (BC-2401, N3-SG5R-06). The check is injected
 into `doctor::run` and `ui::local::pawnio_check`, so the unit tests use fakes; the CLI test of the `doctor` command
 and the window's `hw_the_local_facts_of_this_machine` (hw tier) open the real device as the user, which DEC-105

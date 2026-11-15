@@ -51,7 +51,7 @@ the processor's 48 logical processors).
   (`Socket::server`). It gives the TDP only (`Power::Server`: no maximum turbo power, PPT or default profile, so D14
   and X.power compare no limit with it), no TjMax (Intel's pages give a case temperature for Xeon parts, so the
   classifier takes no thermal limit from the table, CS-F02), no integrated graphics, and its own provenance
-  (`cpus::Provenance`), which the evidence lines and the Sensors & coverage facts line show. A Xeon's `F` suffix names
+  (`cpus::Provenance`), which the evidence lines and the facts line of Components (CPU, What Perfy reads) show. A Xeon's `F` suffix names
   another part, so a server row never matches the desktop `F` variant.
 - Advice: BUILD.cpu names no purchase for a server processor and says that on a virtual machine the processor count
   is the machine's size; D14 does not apply (the board's Intel default profile is a desktop-board setting). The other
@@ -70,7 +70,7 @@ the processor's 48 logical processors).
   "Processor 2"); each processor has its own limit and temperature rows, marked "(P1)", and its own scheduler column.
   Cores are numbered across the machine as the collector numbers them (§5.1 step 3: the core rank is global), and
   every group and core name carries the processor's mark ("All cores (P1)", "Core 24 (P2)"; hover "CPU 50 (P2 core
-  26, thread 0)"); a package entity reads "Processor 2". Components and Sensors & coverage add the machine's "Cores"
+  26, thread 0)"); a package entity reads "Processor 2". Components adds the machine's "Cores"
   and "Logical processors" and name each processor's facts ("Cores, processor 2"). One processor reads as before.
   The classifier already read every logical processor of every package (CPU_ALL and CPU_1T on the machine's load,
   every group in `ccd_busy`, the logical-processor count of the machine; `mapper_tests`

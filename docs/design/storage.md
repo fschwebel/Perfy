@@ -442,7 +442,7 @@ Resolution = max(sensor LSB, analysis step):
   limited to `% Processor Time` and parking (frequency per core, everything else per CCD and total;
   [sensors.md](sensors.md) §3.1); sparse process data while IDLE; daily compaction.
 - Efficiency (B per sample, MB per day, one-year projection) is shown by `perfy-collector doctor`; `Diagnostics`
-  gives the window's Sensors & coverage page the bytes per sample and the database size.
+  gives the window's About page the bytes per sample and the database size.
   Implementation (M1b.6, `stats::efficiency`, aggregate queries only): rows, blob bytes, samples and days per kind
   (raw chunks, raw ticks, stage rows, L1, L2), valid raw samples, file and free bytes. A raw sample is one slot of
   a stored chunk (valid or not; series without a chunk in a block count none); a rollup sample is one bucket. Raw

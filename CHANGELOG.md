@@ -1,7 +1,7 @@
 # Changelog
 
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
-package; the date is the day the package was built (UTC). The window shows this file under Settings, About.
+package; the date is the day the package was built (UTC). The window shows this file under About.
 
 ## 0.2.5 - 2026-11-15
 

@@ -624,8 +624,8 @@ definition; a threshold needs load measurements)*.
   writes one redacted JSON report (every field of every GPU with its call duration, the loader's verdict, the
   resolved symbols, the process modules after `nvmlInit_v2` or at a module-audit refusal, by folder and name) for
   the first run on real hardware. Status: untested on NVIDIA hardware ([compatibility.md](compatibility.md) §7).
-- The window's view of the runtime (HR-5, `perfy::ui::local::nvml_runtime`): Sensors & coverage's "Vendor runtimes
-  and drivers" card and the hardware report (`perfy report --hardware`) show the file version of System32
+- The window's view of the runtime (HR-5, `perfy::ui::local::nvml_runtime`): Components' "Vendor runtimes
+  and drivers" lines and the hardware report (`perfy report --hardware`) show the file version of System32
   `nvml.dll`, opened under the agent loader's link rule and folder-rights check and its version resource read,
   without loading it and without a trust verdict (the agent's signer and version-range check above stays the one
   that decides); "not installed (no NVIDIA display driver)" when System32 has none (a driver that puts it only under
@@ -1082,8 +1082,8 @@ The layout is that of the family, not of one board: the window says that the inp
 MSI's 800-series boards, checked against HWiNFO on one of them, on every MSI board (an SMBIOS board product with an
 MS code) whose product names one of the chipsets X870E, X870, B850, B840, Z890, B860 or H810 as a whole word, alone
 or with the form-factor letter M or I (`perfy_model::board::nct6687::msi_800_series`; Now's board note, the
-"Input names" line of Sensors & coverage as a note). On any other board read with this table (an MSI 600-series
-board, for example) the names stay marked unverified, and Sensors & coverage counts that as a limitation (BC-287).
+"Input names" line of Components' Hardware support as a note). On any other board read with this table (an MSI 600-series
+board, for example) the names stay marked unverified, and Components' Hardware support counts that as a limitation (BC-287).
 
 Sources (facts only, no code taken): LibreHardwareMonitor `Nct677X.cs`, `SuperIOHardware.cs` and `LpcIO.cs` at
 commit 65a16ef5 (MPL-2.0): chip ID 0xD592 on an MSI B840/B850/B860/X870/Z890 board is "NCT6687DR", the chip-level
@@ -1165,7 +1165,7 @@ reported, "after" the same register image decoded by the corrected table (golden
   the report in answer to the status request `0x74 0x01`, which Perfy never sends. The unverified models may
   therefore send nothing that Perfy can read: the agent then reports the cooler as `Degraded{NotSupported}` with
   the detail "<model>: no status report from the cooler yet; Perfy does not ask the cooler for one", which Now and
-  Sensors & coverage show as a passing state naming the model, not as an error. While values arrive, the window
+  Components show as a passing state naming the model, not as an error. While values arrive, the window
   says "NZXT Kraken" (the agent's Ok state carries no model).
 - Not supported: the Kraken X53/X63/X73 (0x2007, 0x2014) send their status only after an initialisation command
   (same sources), and Perfy sends nothing to a cooler (DEC-105 Q6, DEC-107).
@@ -1698,7 +1698,7 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   fails `quick_check`; inventory `*.error` items; PATH directories writable by non-administrators (D8); mean CPU
   above 15 ms/s or private bytes of 100 MB or more; disk-full or quarantine events. Golden:
   `crates/perfy-collector/tests/golden/doctor-report.txt` (fixture database, sizes and efficiency redacted). The UI
-  exe has no `doctor` command: its Sensors & coverage page shows the live status over the pipe.
+  exe has no `doctor` command: its About page shows the live status over the pipe.
 - Reason codes (numeric values assigned in `perfy-model` at M1a; append-only):
 
   | Code | Meaning |
@@ -1912,7 +1912,7 @@ per zone on `chip/acpitz:<zone path>` (lower case; the window names it `Thermal 
   source absent (`NotPresent`), as `battery` does on a desktop. A zone set that changes is described again.
 - Window (DEC-202): Now shows the zones as rows of the Board card and History adds a "Thermal zones" default chart,
   only while no CPU temperature (`cpu.tctl`, `cpu.temp.ccd`, `cpu.temp.package`) is read; the picker lists them
-  always. Sensors & coverage adds a note to the board row while zones are read.
+  always. Components adds a note to the board's Hardware support while zones are read.
 - `Thermal Zone Information` is a kernel-mode Perflib v2 counterset: reading it loads no provider DLL into the
   service (measured without instances, 2026-11-13). A refused read makes the source Unavailable (`NeedsElevation`).
 - Known limits: two zones whose paths end in the same name (`\_TZ.THM0`, `\_SB.PCI0.THM0`) share their label;
