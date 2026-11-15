@@ -11308,3 +11308,23 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `d1_reports_a_stale_bios_fact_and_states_the_facts_age`.
 - **Instances**:
   - 2026-11-15: the memory, SMR and slot facts, and D1's stale BIOS fact (fixed, item 250).
+
+### BC-2952 A device seen in the window judged by the facts of the inventory taken now
+
+- **Class**: a rule walks the devices its telemetry names over a window of days (drives that wrote, adapters that
+  sent) and looks up each one's facts in the current inventory only. A device that is no longer connected, such as a
+  USB stick plugged in last week, has no facts there, so a filter keyed on a fact (removable bus, device class)
+  cannot exclude it and it falls into the "unknown" path, where it is named.
+- **Seen in**: live check of 0.2.5 (2026-11-15): D11 listed USB sticks and a virtual disk
+  as "Whether ... is an SSD or a hard disk is not known: it is not judged", although item 250 had left removable and
+  virtual disks out: their `disk.<i>.bus` was not in the current inventory.
+- **Search**: the telemetry-to-inventory lookups by model or entity (`rg -n "format!\(\"disk.\{i\}" crates/perfy-analyze/src
+  crates/perfy-collector/src`) and every filter that keeps a device when its fact is missing.
+- **Prevention**: a device absent from the current inventory is "not connected now", decided before any fact-keyed
+  filter; an inventory without devices leaves every device in.
+- **Regression test**: `perfy-analyze` `advice::rules::facts_tests::d11_leaves_out_a_drive_no_longer_connected`,
+  `d11_without_inventory_disks_judges_every_drive`.
+- **Instances**:
+  - 2026-11-15: D11's removable and virtual disk filter (fixed, item 273). Checked, not affected: the collector's
+    `advice_drive::hard_disk` (it only decides whether a drive's writes are read; D11 then leaves the drive out),
+    D11's volume and NAND lookups (now reached for connected drives only), GAME.disk's NVMe presence test.

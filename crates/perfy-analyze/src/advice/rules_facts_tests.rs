@@ -435,3 +435,48 @@ fn d11_leaves_out_removable_disks() {
         item.notes
     );
 }
+
+/// 273 (BC-2952): a USB stick that wrote during the window and is not connected now has no bus fact in the current
+/// inventory; it is left out as well, while the drive of the inventory is still judged.
+#[test]
+fn d11_leaves_out_a_drive_no_longer_connected() {
+    let s = snap(&[("disk.0.model", "Internal Drive"), ("disk.0.bus", "nvme")]);
+    let t = Telemetry {
+        drive_writes: ["USB Stick", "Internal Drive"]
+            .iter()
+            .map(|m| DriveWrites {
+                model: (*m).to_owned(),
+                days: vec![DriveDay {
+                    day: Timestamp::from_secs(NOW - DAY),
+                    fill: Some(0.5),
+                    long_write_rates: Vec::new(),
+                }],
+            })
+            .collect(),
+        ..Telemetry::default()
+    };
+    let item = super::super::ssd::d11(Inv(Some(&s)), &t);
+    let text = format!("{} {:?} {:?}", item.summary, item.notes, item.evidence);
+    assert!(!text.contains("USB Stick"), "{text}");
+    assert!(text.contains("Internal Drive"), "{text}");
+}
+
+/// 273: without disks in the inventory (an inventory not read yet), no drive is left out for its absence.
+#[test]
+fn d11_without_inventory_disks_judges_every_drive() {
+    let s = snap(&[("cpu.name", "AMD Ryzen 9 9950X3D 16-Core Processor")]);
+    let t = Telemetry {
+        drive_writes: vec![DriveWrites {
+            model: "Some Drive".to_owned(),
+            days: vec![DriveDay {
+                day: Timestamp::from_secs(NOW - DAY),
+                fill: Some(0.5),
+                long_write_rates: Vec::new(),
+            }],
+        }],
+        ..Telemetry::default()
+    };
+    let item = super::super::ssd::d11(Inv(Some(&s)), &t);
+    let text = format!("{} {:?} {:?}", item.summary, item.notes, item.evidence);
+    assert!(text.contains("Some Drive"), "{text}");
+}

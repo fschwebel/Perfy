@@ -128,12 +128,22 @@ fn drive_info(inv: Inv<'_>, telemetry: &Telemetry, model: &str) -> DriveInfo {
     info
 }
 
-/// 250: whether every disk of `model` sits on a removable or virtual bus (`disk.<i>.bus`).
+/// 250, 273: whether D11 leaves the drive `model` out, neither judged nor named: every disk of `model` sits on a
+/// removable or virtual bus (`disk.<i>.bus`), or the inventory lists disks but none of `model`. The second case is a
+/// drive that wrote during the window and is not connected now, such as a USB stick plugged in last week: its bus is
+/// no longer in the inventory, so the bus test alone kept it (BC-2952). An inventory without disks leaves every drive
+/// in.
 fn removable_or_virtual(inv: Inv<'_>, model: &str) -> bool {
-    let buses: Vec<&str> = inv
-        .indices("disk")
-        .into_iter()
+    let disks = inv.indices("disk");
+    let of_model: Vec<_> = disks
+        .iter()
         .filter(|i| inv.get(&format!("disk.{i}.model")) == Some(model))
+        .collect();
+    if of_model.is_empty() {
+        return !disks.is_empty();
+    }
+    let buses: Vec<&str> = of_model
+        .into_iter()
         .filter_map(|i| inv.get(&format!("disk.{i}.bus")))
         .collect();
     !buses.is_empty()
