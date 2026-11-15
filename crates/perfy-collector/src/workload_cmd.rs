@@ -1490,12 +1490,25 @@ fn find<'a>(entries: &'a [SeriesEntry], metric: &str, entity: &str) -> Option<&'
         .find(|e| e.metric == metric && e.entity == entity)
 }
 
-/// 247 (AR-05): whether a graphics driver's board power limit (`gpu.power.limit`, #79) has a sample at or after
-/// `from`, from the catalogue's last committed tick (no sample read).
+/// 247 (AR-05): whether the graphics driver's board power limit (`gpu.power.limit`, #79) was read in the window for
+/// every GPU whose board power was: each GPU entity with a `gpu.power.board` sample at or after `from` also has a
+/// `gpu.power.limit` sample there, and at least one limit was read. From the catalogue's last committed tick (no
+/// sample read). Per GPU, so a limit read on one card does not stand for another's (review L1: an integrated GPU's
+/// limit lifted the Medium cap of the discrete card's item).
 pub(crate) fn gpu_power_limit_read(entries: &[SeriesEntry], from: Timestamp) -> bool {
-    entries
+    let recent = |e: &&SeriesEntry| e.last_ts.is_some_and(|t| t >= from);
+    let limits: Vec<&str> = entries
         .iter()
-        .any(|e| e.metric == "gpu.power.limit" && e.last_ts.is_some_and(|t| t >= from))
+        .filter(|e| e.metric == "gpu.power.limit")
+        .filter(recent)
+        .map(|e| e.entity.as_str())
+        .collect();
+    !limits.is_empty()
+        && entries
+            .iter()
+            .filter(|e| e.metric == "gpu.power.board")
+            .filter(recent)
+            .all(|e| limits.contains(&e.entity.as_str()))
 }
 
 /// The median headroom over the CAPPED seconds of each workload, and the same median per UTC day (D25, DEC-135).

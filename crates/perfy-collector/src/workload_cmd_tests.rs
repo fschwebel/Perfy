@@ -2778,4 +2778,23 @@ fn the_gpu_power_limit_is_read_only_with_a_sample_in_the_window() {
         &[entry("gpu.power.board", Some(2_000))],
         from
     ));
+    // Review L1: a limit read on another GPU does not stand for the card whose board power was read.
+    let on = |metric: &str, entity: &str| SeriesEntry {
+        entity: entity.to_owned(),
+        ..entry(metric, Some(2_000))
+    };
+    assert!(!gpu_power_limit_read(
+        &[
+            on("gpu.power.limit", "gpu/1002:13c0/1"),
+            on("gpu.power.board", "gpu/1002:7550/0"),
+        ],
+        from
+    ));
+    assert!(gpu_power_limit_read(
+        &[
+            on("gpu.power.limit", "gpu/1002:7550/0"),
+            on("gpu.power.board", "gpu/1002:7550/0"),
+        ],
+        from
+    ));
 }

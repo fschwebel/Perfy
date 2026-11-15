@@ -1498,17 +1498,19 @@ fn network(
 }
 
 /// 248 (DEC-205, AR-04): how many times a lifetime counter rose between two consecutive samples (`(micros, value)`,
-/// time order), and the time of the last rise. Values that are not finite are skipped; a fall (a reset) is no rise.
+/// time order), and the time of the last rise. Values that are not finite are skipped; a fall (a reset) is no rise,
+/// and a rise counts only above the highest value seen so far, so a transient low reading (746, 0, 746, 751) is one
+/// rise, not two (review I1).
 pub(crate) fn counter_rises(v: &[(i64, f64)]) -> (u32, Option<Timestamp>) {
     let mut rises = 0u32;
     let mut last_at = None;
-    let mut previous: Option<f64> = None;
+    let mut highest: Option<f64> = None;
     for (t, x) in v.iter().filter(|(_, x)| x.is_finite()) {
-        if previous.is_some_and(|p| *x > p) {
+        if highest.is_some_and(|h| *x > h) {
             rises = rises.saturating_add(1);
             last_at = Some(Timestamp::from_micros(*t));
         }
-        previous = Some(*x);
+        highest = Some(highest.map_or(*x, |h| h.max(*x)));
     }
     (rises, last_at)
 }
@@ -1993,7 +1995,12 @@ mod tests {
         );
         assert_eq!(
             counter_rises(&[(1, 5.0), (2, 0.0), (3, f64::NAN), (4, 3.0), (5, 9.0)]),
-            (2, Some(Timestamp::from_micros(5)))
+            (1, Some(Timestamp::from_micros(5)))
+        );
+        // Review I1: a transient low reading is not a rise when the counter comes back.
+        assert_eq!(
+            counter_rises(&[(1, 746.0), (2, 0.0), (3, 746.0), (4, 751.0)]),
+            (1, Some(Timestamp::from_micros(4)))
         );
     }
 

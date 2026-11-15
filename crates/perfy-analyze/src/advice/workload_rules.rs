@@ -1804,7 +1804,7 @@ fn display(inv: Inv<'_>) -> (Option<f64>, Option<String>, Option<bool>) {
         m.split_whitespace()
             .nth(1)
             .and_then(|h| h.parse::<f64>().ok())
-            .filter(|h| h.is_finite() && *h > 0.0)
+            .and_then(plausible_hz)
     });
     let res = mode
         .and_then(|m| m.split_whitespace().next())
@@ -4668,14 +4668,17 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
             // 247 (DEC-204, AR-05): the clock lost against the first seconds of the runs (or the cool-start clock when
             // higher), measured; on a processor that boosts to its temperature limit by design, a loss under
             // COOLING_DEFICIT_ADVISED is information.
-            let deficit = clocks.map(|c| {
-                let reference = learned.map_or(c.reference_mhz, |l| l.mhz.max(c.reference_mhz));
-                if reference > 0.0 {
-                    (1.0 - c.clock_mhz / reference).clamp(0.0, 0.99)
-                } else {
-                    0.0
-                }
-            });
+            // A clock that is not finite gives no deficit (clamp keeps NaN): no bound, so no purchase.
+            let deficit = clocks
+                .map(|c| {
+                    let reference = learned.map_or(c.reference_mhz, |l| l.mhz.max(c.reference_mhz));
+                    if reference > 0.0 {
+                        (1.0 - c.clock_mhz / reference).clamp(0.0, 0.99)
+                    } else {
+                        0.0
+                    }
+                })
+                .filter(|d| d.is_finite());
             let designed = cpu::boosts_to_limit(ctx);
             let information = designed && deficit.is_none_or(|d| d < COOLING_DEFICIT_ADVISED);
             let during = workloads_text(&clean, |a| a.tag_seconds(Tag::ThermalLimit))
@@ -4782,13 +4785,20 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                     .push("Check the cooler mounting and the thermal paste.".to_owned());
                 item.actions
                     .push("Check the fan curves and the case airflow.".to_owned());
-                // DEC-204: a cooler purchase only with its measured bound.
-                if deficit.is_some() {
+                // DEC-204: a cooler purchase only with a measured bound of at least DISPLAY_GAIN_MIN, as GAME.gpu and
+                // the CPU purchase require (review L2: a deficit of 0 gave a purchase whose gain was "at most 0 %").
+                if deficit.is_some_and(|d| 1.0 / (1.0 - d) >= DISPLAY_GAIN_MIN) {
                     item.purchase = Some(Purchase {
                         text: "a cooler of a higher heat-dissipation class".to_owned(),
                         cost: Cost::Medium,
                         status: PurchaseStatus::AfterFreeFixes,
                     });
+                } else if deficit.is_some() {
+                    item.notes.push(format!(
+                        "No cooler purchase: the clock lost at the limit is under {} of the first seconds' clock, so \
+                         a better cooler would gain little.",
+                        words::pct(1.0 - 1.0 / DISPLAY_GAIN_MIN)
+                    ));
                 } else {
                     item.notes.push(
                         "No cooler purchase: the clocks at the limit were not read, so Perfy cannot estimate the gain \

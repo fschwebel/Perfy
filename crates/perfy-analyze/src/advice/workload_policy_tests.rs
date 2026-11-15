@@ -543,6 +543,47 @@ fn boost_to_the_temperature_limit_within_15_percent_is_information() {
     assert_eq!(a.wording_problems(), Vec::<String>::new());
 }
 
+/// X.cooling (DEC-204, review L2): on a processor that does not boost to its limit by design, a measured loss whose
+/// bound is under 10 % (a clock at or above the first seconds' clock), or a clock that is not a number, gives no
+/// cooler purchase: the gain cannot be bounded above that.
+#[test]
+fn a_cooler_purchase_needs_a_bound_of_at_least_ten_percent() {
+    let hot = |clock: f64| {
+        let days = (0..3)
+            .map(|d| {
+                let mut a = agg(Workload::Build, d, 3600);
+                a.on.push((ResourceRef::new(ResourceKind::CpuAll, ""), 3600));
+                a.tags.push((Tag::ThermalLimit, 3000));
+                a.tags.push((Tag::ClockDeficit, 3000));
+                a
+            })
+            .collect();
+        let mut t = telemetry(days, Vec::new());
+        t.cooling = Some(CoolingClocks {
+            seconds: 9000,
+            clock_mhz: clock,
+            reference_mhz: 4400.0,
+            temp_c: Some(95.0),
+            learned: None,
+        });
+        run_with(
+            &t,
+            Some(&inventory(&[
+                ("cpu.name", "AMD Ryzen 7 3700X 8-Core Processor"),
+                ("cpu.vendor", "AuthenticAMD"),
+            ])),
+        )
+    };
+    for clock in [4500.0, 4300.0, f64::NAN] {
+        let a = hot(clock);
+        let i = find(&a, RuleKey::CrossCooling).expect("X.cooling");
+        assert!(i.purchase.is_none(), "clock {clock}: {i:?}");
+    }
+    let a = hot(3600.0);
+    let i = find(&a, RuleKey::CrossCooling).expect("X.cooling");
+    assert!(i.purchase.is_some(), "{i:?}");
+}
+
 // --- DEC-205: recurrence before advice ------------------------------------------------------------------------
 
 /// AR-04: one evening of three long sessions met GAME's minimum; the minimum now needs 2 days.
