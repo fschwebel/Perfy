@@ -165,6 +165,10 @@ fn harness_on(second: Second, look: Look, page: &str) -> Harness<'static, App> {
     }
     // DEC-177 (2): the tiles take two rows; the cards below them are read on a tall page.
     tall(&mut h);
+    // DEC-212: Components' rows are closed until clicked; the tests read their facts and values.
+    if page == "Components" {
+        open_component_rows(&mut h);
+    }
     h
 }
 

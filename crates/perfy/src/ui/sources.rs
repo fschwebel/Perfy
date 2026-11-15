@@ -5,7 +5,7 @@
 //! the preferred source's value with no note. Source comparison (DEC-127) is separate: only sources that measure the same physical quantity are
 //! compared (temperatures, VRAM, voltages; never utilisation, whose definitions differ), over 60-second means with
 //! a tolerance per quantity (temperatures 3 °C, VRAM 5 % or 64 MiB, voltages 3 %), and only a gap that lasts the
-//! whole window is reported, on Sensors & coverage ([`disagreements`]). Candidates pair only on one entity key,
+//! whole window is reported, on Components ([`disagreements`]). Candidates pair only on one entity key,
 //! never across entities that share a label.
 //!
 //! History's default charts take one source per quantity from the same table (UIR-21, track H).

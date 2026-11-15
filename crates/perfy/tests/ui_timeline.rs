@@ -1372,8 +1372,10 @@ fn the_health_section_names_dropped_seconds_and_a_full_disk_in_both_themes() {
             value_of(&h, "Health collector"),
             "Collector CPU \u{2013}, working set \u{2013}"
         );
-        assert!(
-            value_of(&h, "Health window").starts_with("Live frames dropped on this connection 0; ")
+        assert_eq!(value_of(&h, "Health window"), "Configuration Ok");
+        assert_eq!(
+            value_of(&h, "Frames dropped"),
+            "No live frame dropped on this connection"
         );
         assert_eq!(
             asked.lock().expect("lock").health,

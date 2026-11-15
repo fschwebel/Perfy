@@ -238,8 +238,9 @@ fn the_now_notice_of_a_stop_not_recorded_says_so_in_both_themes() {
         assert!(h.query_by_label(off::HOW_TO).is_none());
         h.get_by_label(off::DETAILS).click();
         h.run();
-        assert_eq!(h.state().page, perfy::ui::app::Page::About);
-        assert!(has_value(&h, "pawnio end"));
+        // DEC-212: Components, at what Perfy reads through PawnIO.
+        assert_eq!(h.state().page, perfy::ui::app::Page::Components);
+        assert!(has_value(&h, "Board sensors: pawnio end"));
         assert_eq!(value_of(&h, &state_name(Component::Board)), "Off");
         assert!(values_with(&h, "StopNotRecorded").is_empty());
     }
@@ -321,19 +322,46 @@ fn the_now_page_has_one_off_notice_and_no_source_error_in_both_themes() {
     }
 }
 
+/// DEC-212: "How to turn it back on" opens Components with the rows of the components read through PawnIO open
+/// (the board sensors, and the CPU and the memory where it reads them), scrolled to the board's What Perfy reads,
+/// whose PawnIO line has the command; its "Show in Sources" link opens About at PawnIO's row. In both themes.
 #[test]
-fn how_to_turn_it_back_on_opens_the_sources_row() {
-    let mut h = source_harness(off_source(stop()), DARK);
-    h.get_by_label(off::HOW_TO).click();
-    h.run();
-    assert_eq!(h.state().page, perfy::ui::app::Page::About);
-    let row = h
-        .get_by_role_and_label(eframe::egui::accesskit::Role::Unknown, "pawnio status")
-        .rect();
-    assert!(
-        row.top() >= 0.0 && row.bottom() <= SIZE[1],
-        "the row is out of view: {row:?}"
-    );
+fn how_to_turn_it_back_on_opens_what_perfy_reads_and_links_to_the_sources_row() {
+    use egui_kittest::kittest::NodeT;
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(off_source(stop()), look);
+        h.get_by_label(off::HOW_TO).click();
+        h.run();
+        assert_eq!(h.state().page, perfy::ui::app::Page::Components);
+        let in_view = |h: &egui_kittest::Harness<'static, perfy::ui::app::App>, name: &str| {
+            let r = h
+                .get_by_role_and_label(eframe::egui::accesskit::Role::Unknown, name)
+                .rect();
+            r.top() >= 0.0 && r.bottom() <= SIZE[1]
+        };
+        assert_eq!(value_of(&h, "Board sensors: pawnio status"), "Off");
+        assert!(in_view(&h, "BIOS and board: What Perfy reads"), "{look:?}");
+        assert_eq!(
+            value_of(&h, "Board sensors: pawnio command"),
+            r#"reg.exe delete "HKLM\SOFTWARE\Perfy" /v PawnioDisabled /f"#
+        );
+        for row in ["BIOS and board", "CPU"] {
+            let open = h
+                .get_by_label(&format!("Component: {row}"))
+                .accesskit_node()
+                .data()
+                .is_expanded();
+            assert_eq!(open, Some(true), "{row}");
+        }
+        h.get_by_label(&perfy::ui::pages::components::link_name(
+            perfy::ui::support::Component::Board,
+            "pawnio",
+        ))
+        .click();
+        h.run();
+        assert_eq!(h.state().page, perfy::ui::app::Page::About);
+        assert!(in_view(&h, "pawnio status"), "{look:?}: the Sources row");
+    }
 }
 
 #[test]
@@ -397,27 +425,27 @@ fn a_returning_source_says_it_is_back_once() {
 
 #[test]
 fn the_hardware_support_card_reads_off_not_partial_in_both_themes() {
-    use perfy::ui::pages::support::{SUMMARY, line_name, state_name};
+    use perfy::ui::pages::components::SUMMARY;
+    use perfy::ui::pages::support::{line_name, state_name};
     use perfy::ui::support::Component;
     for look in [DARK, LIGHT] {
         let mut h = source_harness(off_source(stop()), look);
-        open(&mut h, "About");
+        open_components(&mut h);
         assert_eq!(value_of(&h, &state_name(Component::Board)), "Off");
         assert_eq!(value_of(&h, &state_name(Component::Cpu)), "Supported");
         assert_eq!(value_of(&h, &state_name(Component::Memory)), "Supported");
         let summary = value_of(&h, SUMMARY);
         assert!(!summary.contains("partial"), "{summary}");
-        assert!(summary.contains("off: Board sensors"), "{summary}");
+        assert!(summary.contains("off: BIOS and board"), "{summary}");
         assert!(value_of(&h, &line_name(Component::Board, 0)).contains("safety check"));
         assert_eq!(
             values_with(&h, "CCD temperatures: not read while PawnIO is off.").len(),
             1
         );
-        // A neutral dot, as every row that reads has one.
-        assert_eq!(
-            dot_before(&h, &state_name(Component::Board)),
-            Some(Tone::Weak.colour_in(&visuals(&h)))
-        );
+        // The off line under the row, weak: an Off component draws no attention (DEC-212).
+        let reason = perfy::ui::pages::components::limitation_name("BIOS and board");
+        assert!(value_of(&h, &reason).contains("safety check"));
+        assert_eq!(text_colour(&h, &reason), Tone::Weak.colour_in(&visuals(&h)));
     }
 }
 
@@ -437,8 +465,7 @@ fn measurements_say_once_that_the_source_is_off() {
 fn components_show_one_off_line_instead_of_dashes() {
     for look in [DARK, LIGHT] {
         let mut h = source_harness(off_source(stop()), look);
-        open(&mut h, "Components");
-        tall(&mut h);
+        open_components(&mut h);
         for card in ["BIOS and board", "Cooling", "Memory"] {
             let name = format!("{card}: pawnio off");
             assert_eq!(value_of(&h, &name), off::short_sentence("pawnio"), "{card}");

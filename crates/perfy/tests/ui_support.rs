@@ -1,7 +1,8 @@
-//! The Hardware support card of Sensors & coverage and its line on Now (ui.md §3.8.1, DEC-151), through AccessKit
-//! in both themes: this machine (every component Supported, no Now line), an Intel machine without PawnIO (Partial
-//! with its reasons), a machine without a discrete GPU (an absent device is not a limitation), no status, a window
-//! without a service and absurd facts (the page still draws), the link from Now to the card and the dismissal.
+//! Hardware support (ui.md §3.8.1, DEC-151) on the rows of Components (DEC-212) and its line on Now, through
+//! AccessKit in both themes: this machine (every component Supported, no Now line), an Intel machine without PawnIO
+//! (Partial with its reasons), a machine without a discrete GPU (an absent device is not a limitation), no status, a
+//! window without a service and absurd facts (the page still draws), the link from Now to the rows and the
+//! dismissal. The support lines are read in the open rows' What Perfy reads.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -10,9 +11,10 @@ mod common;
 use common::*;
 use eframe::egui;
 use egui_kittest::kittest::{NodeT, Queryable};
+use perfy::ui::pages::components::SUMMARY;
 use perfy::ui::pages::support::{
     COPY_LINES, COPY_STATUS, DISCONNECTED, DISMISS, INVITATION, INVITATION_NAME, NOTICE,
-    OPEN_FOLDER, REPORT_STATUS, SAVE_REPORT, SHOW, SUMMARY, TITLE, copied, device_name, line_name,
+    OPEN_FOLDER, REPORT_STATUS, SAVE_REPORT, SHOW, TITLE, copied, device_name, line_name,
     state_name,
 };
 use perfy::ui::source::trace::TraceSource;
@@ -290,10 +292,9 @@ fn cloud_t4() -> TraceSource {
 fn an_nvidia_gpu_without_an_agent_is_not_checked_and_says_why_in_both_themes() {
     const NO_AGENT: &str = "The Perfy agent is not running in this session.";
     for look in [DARK, LIGHT] {
-        let h = on_sensors(cloud_t4(), look);
+        let h = on_components(cloud_t4(), look);
         assert_eq!(value_of(&h, &device_name(Component::Gpu)), "Tesla T4");
         assert_eq!(value_of(&h, &state_name(Component::Gpu)), "Not checked");
-        assert_eq!(dot_before(&h, &state_name(Component::Gpu)), None);
         assert_eq!(
             lines(&h, Component::Gpu),
             [format!(
@@ -307,7 +308,7 @@ fn an_nvidia_gpu_without_an_agent_is_not_checked_and_says_why_in_both_themes() {
             )]
         );
         assert!(
-            value_of(&h, SUMMARY).contains("not checked now: GPU, Cooler"),
+            value_of(&h, SUMMARY).contains("not checked now: GPU, Cooling"),
             "{}",
             value_of(&h, SUMMARY)
         );
@@ -323,7 +324,7 @@ fn without_the_hardware_broker_the_rows_say_it_is_not_installed_in_both_themes()
     // Item 211: the setup's name and the route (Modify in Settings > Apps).
     const NOT_INSTALLED: &str = "Perfy's hardware sensors service is not installed; Modify for Perfy in Settings > Apps adds it.";
     for look in [DARK, LIGHT] {
-        let h = on_sensors(cloud_t4(), look);
+        let h = on_components(cloud_t4(), look);
         let cpu = lines(&h, Component::Cpu);
         // Item 221: an Intel CPU (this Xeon) is not read through the service yet, so its line says so instead.
         assert!(cpu.iter().any(|l| l == INTEL_MSR_NOT_LOADED), "{cpu:?}");
@@ -349,7 +350,7 @@ fn without_the_hardware_broker_the_rows_say_it_is_not_installed_in_both_themes()
 #[test]
 fn the_sources_table_says_that_frame_timing_is_not_installed_in_both_themes() {
     for look in [DARK, LIGHT] {
-        let h = on_sensors(cloud_t4(), look);
+        let h = on_about(cloud_t4(), look);
         assert_eq!(
             value_of(&h, "presentmon reason"),
             "PresentMon, the Frame timing component of Perfy's setup, is not installed. Detail: PresentMon is \
@@ -364,7 +365,7 @@ fn the_sources_table_says_that_frame_timing_is_not_installed_in_both_themes() {
 #[test]
 fn the_cloud_xeon_is_in_the_cpu_facts_table_and_says_where_its_figures_come_from_in_both_themes() {
     for look in [DARK, LIGHT] {
-        let h = on_sensors(cloud_t4(), look);
+        let h = on_components(cloud_t4(), look);
         let cpu = lines(&h, Component::Cpu);
         assert!(
             cpu.contains(
@@ -381,7 +382,18 @@ fn the_cloud_xeon_is_in_the_cpu_facts_table_and_says_where_its_figures_come_from
     }
 }
 
-fn on_sensors(
+/// Components over `source` with every row open.
+fn on_components(
+    source: TraceSource,
+    look: Look,
+) -> egui_kittest::Harness<'static, perfy::ui::app::App> {
+    let mut h = source_harness(source, look);
+    open_components(&mut h);
+    h
+}
+
+/// About over `source` (the Sources table).
+fn on_about(
     source: TraceSource,
     look: Look,
 ) -> egui_kittest::Harness<'static, perfy::ui::app::App> {
@@ -403,26 +415,21 @@ fn lines(h: &egui_kittest::Harness<'static, perfy::ui::app::App>, c: Component) 
 #[test]
 fn this_machine_is_supported_everywhere_in_both_themes() {
     for look in [DARK, LIGHT] {
-        let h = on_sensors(this_machine(), look);
+        let h = on_components(this_machine(), look);
         assert!(h.query_by_label(TITLE).is_some());
         assert_eq!(
             value_of(&h, SUMMARY),
-            "8 of 9 components supported; not on this computer: Battery"
+            "8 components \u{b7} Perfy reads 8 fully"
         );
-        let v = visuals(&h);
         for c in Component::ALL {
-            // A desktop has no battery (LAP-06).
-            let want = if c == Component::Battery {
-                "None"
+            // A desktop has no battery (LAP-06): no row, no chip.
+            if c == Component::Battery {
+                assert!(!has_value(&h, &state_name(c)), "{c:?}");
             } else {
-                "Supported"
-            };
-            assert_eq!(value_of(&h, &state_name(c)), want, "{c:?}");
+                assert_eq!(value_of(&h, &state_name(c)), "Supported", "{c:?}");
+            }
         }
-        assert_eq!(
-            dot_before(&h, &state_name(Component::Cpu)),
-            Some(Tone::Good.colour_in(&v))
-        );
+        assert!(h.query_by_label("Component: Battery").is_none());
         assert_eq!(
             value_of(&h, &device_name(Component::Cpu)),
             "AMD Ryzen 9 9950X3D 16-Core Processor"
@@ -496,7 +503,7 @@ fn the_network_row_names_the_connected_adapters_in_both_themes() {
         ("net.2.alias", "Wi-Fi 2"),
     ]);
     for look in [DARK, LIGHT] {
-        let h = on_sensors(fixture_source().with_inventory(inventory(&facts)), look);
+        let h = on_components(fixture_source().with_inventory(inventory(&facts)), look);
         assert_eq!(
             value_of(&h, &device_name(Component::Network)),
             "Ethernet and 2 adapters not connected"
@@ -507,23 +514,19 @@ fn the_network_row_names_the_connected_adapters_in_both_themes() {
 #[test]
 fn an_intel_machine_without_pawnio_is_partial_with_its_reasons_in_both_themes() {
     for look in [DARK, LIGHT] {
-        let h = on_sensors(intel(), look);
+        let h = on_components(intel(), look);
         let v = visuals(&h);
-        for (c, state) in [
-            (Component::Cpu, "Partial"),
-            (Component::Gpu, "Partial"),
-            (Component::Memory, "Partial"),
-            (Component::Board, "Partial"),
-            (Component::Cooler, "None"),
-            (Component::Frames, "Partial"),
+        for c in [
+            Component::Cpu,
+            Component::Gpu,
+            Component::Memory,
+            Component::Board,
+            Component::Frames,
         ] {
-            assert_eq!(value_of(&h, &state_name(c)), state, "{c:?}");
+            assert_eq!(value_of(&h, &state_name(c)), "Partial", "{c:?}");
         }
-        assert_eq!(
-            dot_before(&h, &state_name(Component::Cpu)),
-            Some(Tone::Attention.colour_in(&v))
-        );
-        assert_eq!(dot_before(&h, &state_name(Component::Cooler)), None);
+        // No NZXT Kraken: no chip (None is not a limitation).
+        assert!(!has_value(&h, &state_name(Component::Cooler)));
         let cpu = lines(&h, Component::Cpu);
         // Item 221: not "install PawnIO": this version reads nothing of an Intel CPU through it yet.
         assert!(cpu.iter().any(|l| l == INTEL_MSR_NOT_LOADED), "{cpu:?}");
@@ -547,14 +550,22 @@ fn an_intel_machine_without_pawnio_is_partial_with_its_reasons_in_both_themes() 
                 .iter()
                 .any(|l| l.contains("Frame timing component of Perfy's setup"))
         );
-        assert_eq!(lines(&h, Component::Cooler), [NO_KRAKEN]);
+        // No cooler and no fan read: no Cooling row (its None line stays in the hardware report).
+        assert!(h.query_by_label("Component: Cooling").is_none());
+        assert!(lines(&h, Component::Cooler).is_empty());
+        assert!(h.query_by_label(NO_KRAKEN).is_none());
         assert_eq!(
-            text_colour(&h, &line_name(Component::Cooler, 0)),
-            v.weak_text_color()
+            text_colour(&h, &line_name(Component::Cpu, 0)),
+            v.text_color(),
+            "a limitation is in the text colour"
         );
         assert!(
+            value_of(&h, SUMMARY).contains(
+                "BIOS and board partial \u{b7} CPU partial \u{b7} Memory partial \u{b7} GPU partial \u{b7} \
+                 Frame timing partial"
+            ),
+            "{}",
             value_of(&h, SUMMARY)
-                .contains("partial: CPU, GPU, Memory, Board sensors, Frame timing")
         );
     }
 }
@@ -565,16 +576,13 @@ fn an_intel_machine_without_pawnio_is_partial_with_its_reasons_in_both_themes() 
 #[test]
 fn the_battery_row_is_none_on_a_desktop_and_partial_on_a_laptop_in_both_themes() {
     for look in [DARK, LIGHT] {
-        let h = on_sensors(this_machine(), look);
-        let v = visuals(&h);
-        assert_eq!(value_of(&h, &state_name(Component::Battery)), "None");
-        assert_eq!(lines(&h, Component::Battery), [NO_BATTERY]);
-        assert_eq!(
-            text_colour(&h, &line_name(Component::Battery, 0)),
-            v.weak_text_color()
-        );
+        // A desktop has no Battery row (DEC-212: None is no row and no chip); the hardware report keeps the line.
+        let h = on_components(this_machine(), look);
+        assert!(!has_value(&h, &state_name(Component::Battery)));
+        assert!(h.query_by_label("Component: Battery").is_none());
+        assert!(h.query_by_label(NO_BATTERY).is_none());
         for width in [SIZE[0], 640.0] {
-            let mut h = on_sensors(laptop(), look);
+            let mut h = on_components(laptop(), look);
             h.set_size(egui::vec2(width, 8000.0));
             h.run();
             assert_eq!(value_of(&h, &state_name(Component::Battery)), "Partial");
@@ -598,13 +606,13 @@ fn the_battery_row_is_none_on_a_desktop_and_partial_on_a_laptop_in_both_themes()
 #[test]
 fn an_absent_device_is_not_a_limitation_in_both_themes() {
     for look in [DARK, LIGHT] {
-        let h = on_sensors(no_discrete_gpu(), look);
+        let h = on_components(no_discrete_gpu(), look);
         assert_eq!(value_of(&h, &state_name(Component::Gpu)), "Supported");
         assert_eq!(
             value_of(&h, &device_name(Component::Gpu)),
             "AMD Radeon(TM) Graphics"
         );
-        assert_eq!(value_of(&h, &state_name(Component::Cooler)), "None");
+        assert!(!has_value(&h, &state_name(Component::Cooler)));
         assert!(!value_of(&h, SUMMARY).contains("partial"));
         let h = source_harness(no_discrete_gpu(), look);
         assert!(!has_value(&h, NOTICE));
@@ -629,8 +637,15 @@ fn the_now_line_names_the_limits_and_opens_the_card_in_both_themes() {
         );
         h.get_by_label(SHOW).click();
         h.run();
-        assert_eq!(h.state().page, perfy::ui::app::Page::About);
+        // DEC-212: Components, with the limited components' rows open.
+        assert_eq!(h.state().page, perfy::ui::app::Page::Components);
         assert_eq!(value_of(&h, &state_name(Component::Cpu)), "Partial");
+        assert!(
+            lines(&h, Component::Cpu)
+                .iter()
+                .any(|l| l == INTEL_MSR_NOT_LOADED)
+        );
+        assert!(!lines(&h, Component::Frames).is_empty());
     }
 }
 
@@ -700,7 +715,7 @@ fn the_card_draws_whatever_it_gets() {
         no_agent_in_session: false,
         sources: Vec::new(),
     };
-    let h = on_sensors(fixture_source().with_status(empty), LIGHT);
+    let h = on_components(fixture_source().with_status(empty.clone()), LIGHT);
     for c in [
         Component::Cpu,
         Component::Gpu,
@@ -735,17 +750,22 @@ fn the_card_draws_whatever_it_gets() {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let source = TraceSource::new(fixture_trace())
-            .with_status(hostile::status(rng))
-            .with_inventory(inventory(&refs));
-        let mut h = on_sensors(source, DARK);
-        for c in Component::ALL {
-            if !has_value(&h, &state_name(c)) {
-                return Err(format!("{c:?} has no state"));
-            }
+        let status = hostile::status(rng);
+        let source = || {
+            TraceSource::new(fixture_trace())
+                .with_status(status.clone())
+                .with_inventory(inventory(&refs))
+        };
+        let mut h = on_components(source(), DARK);
+        if !has_value(&h, SUMMARY) {
+            return Err("the summary is gone".to_owned());
         }
-        if !has_value(&h, "Sources summary") {
-            return Err("the Sources card is gone".to_owned());
+        for c in Component::ALL {
+            let title = perfy::ui::pages::components::section_of(c).map_or("", |s| s.title);
+            let row = h.query_by_label(&format!("Component: {title}")).is_some();
+            if row && c != Component::Cooler && !has_value(&h, &state_name(c)) {
+                return Err(format!("{c:?} has a row without a chip"));
+            }
         }
         // HR-2: the copied lines of absurd facts are bounded and hold no raw control or bidirectional character.
         let text = copy_the_lines(&mut h);
@@ -760,8 +780,12 @@ fn the_card_draws_whatever_it_gets() {
         if text.chars().any(unsafe_char) {
             return Err(format!("raw control or bidi character in {text:?}"));
         }
+        if !has_value(&h, SUMMARY) {
+            return Err("the summary is gone after the copy".to_owned());
+        }
+        let h = on_about(source(), DARK);
         if !has_value(&h, "Sources summary") {
-            return Err("the Sources card is gone after the copy".to_owned());
+            return Err("the Sources card is gone".to_owned());
         }
         Ok(())
     });
@@ -795,7 +819,7 @@ fn copy_the_lines(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) -
 #[test]
 fn copy_these_lines_copies_the_redacted_rows_in_both_themes() {
     for look in [DARK, LIGHT] {
-        let mut h = on_sensors(this_machine(), look);
+        let mut h = on_components(this_machine(), look);
         let text = copy_the_lines(&mut h);
         assert!(text.starts_with("Perfy "), "{text}");
         let supported = text
@@ -834,7 +858,7 @@ fn the_copied_lines_say_what_the_card_says_without_a_service() {
     let endpoint = perfy::ui::source::pipe::Endpoint::console(&perfy_ipc::name::test_name())
         .expect("valid name");
     let mut h = source_harness(perfy::ui::source::pipe::PipeSource::new(endpoint), DARK);
-    open(&mut h, "About");
+    open(&mut h, "Components");
     tall(&mut h);
     let text = copy_the_lines(&mut h);
     assert_eq!(
@@ -853,7 +877,7 @@ fn the_copied_lines_say_what_the_card_says_without_a_service() {
 fn a_window_without_a_service_draws_the_card_not_checked() {
     use perfy::ui::pages::support::DISCONNECTED_NO_STATUS;
     for look in [DARK, LIGHT] {
-        let mut lost = on_sensors(this_machine(), look);
+        let mut lost = on_components(this_machine(), look);
         assert!(lost.query_by_label(DISCONNECTED).is_none());
         lost.state_mut().model.connection = perfy::ui::model::Connection::Disconnected {
             error: perfy::ui::source::SourceError::new(
@@ -869,18 +893,22 @@ fn a_window_without_a_service_draws_the_card_not_checked() {
     let endpoint = perfy::ui::source::pipe::Endpoint::console(&perfy_ipc::name::test_name())
         .expect("valid name");
     let mut h = source_harness(perfy::ui::source::pipe::PipeSource::new(endpoint), DARK);
-    open(&mut h, "About");
+    open(&mut h, "Components");
     assert!(h.query_by_label(DISCONNECTED_NO_STATUS).is_some());
     assert!(h.query_by_label(DISCONNECTED).is_none());
-    for c in Component::ALL {
+    // The battery, which a desktop does not have, has no row until it is checked.
+    for c in Component::ALL
+        .into_iter()
+        .filter(|c| *c != Component::Battery)
+    {
         assert_eq!(value_of(&h, &state_name(c)), "Not checked", "{c:?}");
     }
     open(&mut h, "Now");
     assert!(!has_value(&h, NOTICE));
 }
 
-/// Sensors & coverage over `source` with recorded local actions (`local`: nothing is written or started).
-fn on_sensors_with(
+/// Components over `source` with recorded local actions (`local`: nothing is written or started).
+fn on_components_with(
     source: TraceSource,
     local: perfy::ui::local::FixedLocal,
     look: Look,
@@ -888,7 +916,7 @@ fn on_sensors_with(
     let feed = Box::new(perfy::ui::source::session::InlineFeed::new(source));
     let mut h = harness(app_with_local(feed, look, Box::new(local)));
     h.run();
-    open(&mut h, "About");
+    open(&mut h, "Components");
     tall(&mut h);
     h
 }
@@ -914,7 +942,7 @@ fn save_the_report_writes_the_redacted_report_and_shows_its_folder_in_both_theme
         let local = perfy::ui::local::FixedLocal::default();
         let (saves, shown) = (local.saves(), local.shown());
         let source = this_machine().with_advice(docs::advice());
-        let mut h = on_sensors_with(source, local, look);
+        let mut h = on_components_with(source, local, look);
         let texts: Vec<String> = h
             .query_all_by_label_contains("")
             .flat_map(|n| [n.accesskit_node().label(), n.value()])
@@ -955,7 +983,7 @@ fn a_report_that_is_not_saved_says_why_in_both_themes() {
     for look in [DARK, LIGHT] {
         let local = perfy::ui::local::FixedLocal::default();
         let saves = local.saves();
-        let mut h = on_sensors_with(this_machine(), local, look);
+        let mut h = on_components_with(this_machine(), local, look);
         save_the_report(&mut h);
         let why = value_of(&h, REPORT_STATUS);
         assert!(
@@ -970,9 +998,269 @@ fn a_report_that_is_not_saved_says_why_in_both_themes() {
         let mut local = perfy::ui::local::FixedLocal::default();
         local.save = Err("access is denied".to_owned());
         let source = this_machine().with_advice(docs::advice());
-        let mut h = on_sensors_with(source, local, look);
+        let mut h = on_components_with(source, local, look);
         save_the_report(&mut h);
         assert_eq!(value_of(&h, REPORT_STATUS), "Not saved: access is denied");
         assert!(h.query_by_label(OPEN_FOLDER).is_none());
     }
+}
+
+/// DEC-212: only a limitation draws attention: the chips of Partial and Not supported are in the warning tone, the
+/// others neutral, and None (no such device) has no chip.
+#[test]
+fn only_a_limitation_has_a_warning_chip() {
+    use perfy::ui::kit::Tone as Chip;
+    use perfy::ui::pages::components::chip;
+    use perfy::ui::support::State;
+    assert_eq!(chip(State::Partial), Some(("Partial", Chip::Warn)));
+    assert_eq!(
+        chip(State::NotSupported),
+        Some(("Not supported", Chip::Warn))
+    );
+    for state in [State::Supported, State::Off, State::NotChecked] {
+        assert_eq!(
+            chip(state),
+            Some((state.word(), Chip::Neutral)),
+            "{state:?}"
+        );
+    }
+    assert_eq!(chip(State::Absent), None);
+}
+
+// --- The rows of Components (DEC-212) ---------------------------------------------------------------------------
+
+/// Whether the row `title` of Components is open, from its button's expanded state.
+fn row_open(h: &egui_kittest::Harness<'static, perfy::ui::app::App>, title: &str) -> Option<bool> {
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        &perfy::ui::pages::components::button_name(title),
+    )
+    .accesskit_node()
+    .data()
+    .is_expanded()
+}
+
+/// The top of the node named `name`.
+fn top_of(h: &egui_kittest::Harness<'static, perfy::ui::app::App>, name: &str) -> f32 {
+    h.get_by_role_and_label(egui::accesskit::Role::Unknown, name)
+        .rect()
+        .top()
+}
+
+/// DEC-212: Components lists one row per component, closed: its device, its key live values and its support chip;
+/// no section of an open row is drawn. In both themes.
+#[test]
+fn components_rows_are_closed_with_their_device_values_and_chip_in_both_themes() {
+    use perfy::ui::pages::components::values_name;
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(this_machine(), look);
+        open(&mut h, "Components");
+        tall(&mut h);
+        let rows = component_rows(&h);
+        assert_eq!(
+            rows,
+            [
+                "Component: BIOS and board",
+                "Component: CPU",
+                "Component: Memory",
+                "Component: GPU",
+                "Component: Frame timing",
+                "Component: Storage",
+                "Component: Network",
+                "Component: Cooling",
+            ]
+        );
+        for row in &rows {
+            let title = row.trim_start_matches("Component: ");
+            assert_eq!(row_open(&h, title), Some(false), "{title}");
+            assert!(!has_value(&h, &format!("{title}: Details")), "{title}");
+        }
+        assert_eq!(value_of(&h, &state_name(Component::Cpu)), "Supported");
+        assert_eq!(
+            value_of(&h, &device_name(Component::Cpu)),
+            "AMD Ryzen 9 9950X3D 16-Core Processor"
+        );
+        let cpu = value_of(&h, &values_name("CPU"));
+        assert!(cpu.starts_with("Load ") && cpu.contains("Tctl "), "{cpu}");
+        let memory = value_of(&h, &values_name("Memory"));
+        assert!(
+            memory.starts_with("Used ") && memory.contains(" / "),
+            "{memory}"
+        );
+        assert!(value_of(&h, &values_name("GPU")).starts_with("Load "));
+        assert!(value_of(&h, &values_name("Network")).starts_with("Received "));
+        // A component without live values has no values line; this machine's inventory has no display or OS facts,
+        // so those rows are not drawn.
+        assert!(!has_value(&h, &values_name("OS")));
+        // Nothing is limited: no reason under any row.
+        assert!(
+            h.query_all_by_label_contains(" limitation")
+                .next()
+                .is_none(),
+            "no limitation line"
+        );
+    }
+}
+
+/// DEC-212: a component with a limitation shows its first limitation line under its row, in the text colour; the
+/// rows without one show none. In both themes.
+#[test]
+fn a_limited_row_shows_its_one_line_reason_in_both_themes() {
+    use perfy::ui::pages::components::limitation_name;
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(intel(), look);
+        open(&mut h, "Components");
+        tall(&mut h);
+        let first =
+            perfy::ui::support::assess(&perfy::ui::support::Input::from_model(&h.state().model))
+                .row(Component::Cpu)
+                .and_then(|r| r.lines.iter().find(|l| l.kind.is_limit()))
+                .map(|l| l.text.clone())
+                .expect("a limitation of the CPU");
+        assert_eq!(value_of(&h, &limitation_name("CPU")), first);
+        assert_eq!(
+            text_colour(&h, &limitation_name("CPU")),
+            visuals(&h).text_color()
+        );
+        for title in ["BIOS and board", "Memory", "GPU", "Frame timing"] {
+            assert!(has_value(&h, &limitation_name(title)), "{title}");
+        }
+        for title in ["Storage", "Network", "Display", "OS"] {
+            assert!(!has_value(&h, &limitation_name(title)), "{title}");
+        }
+    }
+}
+
+/// DEC-212: an open row shows Details, Live values and What Perfy reads, in this order, the last with its sources
+/// and their status; the other rows stay closed. In both themes.
+#[test]
+fn an_open_row_shows_its_three_sections_in_order_in_both_themes() {
+    use perfy::ui::pages::components::status_name;
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(this_machine(), look);
+        open(&mut h, "Components");
+        tall(&mut h);
+        h.get_by_label("Component: CPU").click();
+        h.run();
+        assert_eq!(row_open(&h, "CPU"), Some(true));
+        assert_eq!(row_open(&h, "Memory"), Some(false));
+        let (details, live, reads) = (
+            top_of(&h, "CPU: Details"),
+            top_of(&h, "CPU: Live values"),
+            top_of(&h, "CPU: What Perfy reads"),
+        );
+        assert!(details < live && live < reads, "{details} {live} {reads}");
+        let button = h
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Component: CPU")
+            .rect()
+            .top();
+        assert!(button < details);
+        assert!(reads < top_of(&h, &device_name(Component::Memory)));
+        assert_eq!(value_of(&h, &status_name(Component::Cpu, "pdh-cpu")), "Ok");
+        assert_eq!(value_of(&h, "CPU"), "AMD Ryzen 9 9950X3D 16-Core Processor");
+        assert!(!has_value(&h, "Memory: Details"));
+        h.get_by_label("Component: CPU").click();
+        h.run();
+        assert_eq!(row_open(&h, "CPU"), Some(false));
+        assert!(!has_value(&h, "CPU: Details"));
+    }
+}
+
+/// DEC-212: the open rows are kept in ui.toml (`[sections] component_<key>`): a new window over the same preferences
+/// opens them again; a closed row is kept closed.
+#[test]
+fn the_open_rows_are_kept_in_ui_toml() {
+    let dir = TempDir::new("components-open");
+    let path = dir.0.join("ui.toml");
+    let run = || {
+        let mut h = harness(app(
+            Box::new(perfy::ui::source::session::InlineFeed::new(this_machine())),
+            DARK,
+            Some(perfy::ui::prefs::PrefsStore::at(&path)),
+            None,
+        ));
+        h.run();
+        open(&mut h, "Components");
+        tall(&mut h);
+        h
+    };
+    let mut h = run();
+    h.get_by_label("Component: CPU").click();
+    h.run();
+    h.get_by_label("Component: Storage").click();
+    h.run();
+    drop(h);
+    let stored = std::fs::read_to_string(&path).expect("ui.toml written");
+    assert!(stored.contains("component_cpu = true"), "{stored}");
+    assert!(stored.contains("component_storage = true"), "{stored}");
+    let mut h = run();
+    assert_eq!(row_open(&h, "CPU"), Some(true));
+    assert_eq!(row_open(&h, "Storage"), Some(true));
+    assert_eq!(row_open(&h, "Memory"), Some(false));
+    h.get_by_label("Component: Storage").click();
+    h.run();
+    drop(h);
+    let h = run();
+    assert_eq!(row_open(&h, "Storage"), Some(false));
+    assert_eq!(row_open(&h, "CPU"), Some(true));
+}
+
+/// DEC-212: a ui.toml written while Sensors & coverage was a page (`page = "sensors"`) opens Components, without a
+/// preferences note.
+#[test]
+fn a_stored_sensors_page_opens_components() {
+    let dir = TempDir::new("components-retired-key");
+    let path = dir.0.join("ui.toml");
+    std::fs::write(&path, "[view]\npage = \"sensors\"\n").expect("write ui.toml");
+    let mut h = harness(app(
+        Box::new(perfy::ui::source::session::InlineFeed::new(this_machine())),
+        LIGHT,
+        Some(perfy::ui::prefs::PrefsStore::at(&path)),
+        None,
+    ));
+    h.run();
+    assert_eq!(h.state().page, perfy::ui::app::Page::Components);
+    assert!(has_value(&h, SUMMARY));
+    assert!(!has_value(&h, "Preferences note"));
+}
+
+/// DEC-212, AGENTS.md section 15: Components draws with every row open whatever the status says: sources of unknown
+/// names, every reason, absurd values; each open row keeps its three sections.
+#[test]
+fn every_open_row_draws_with_unknown_sources_and_absurd_values() {
+    perfy_testkit::check("ui-components-rows-hostile", 8, |rng, _| {
+        let mut status = hostile::status(rng);
+        status.sources.push(SourceEntry {
+            source: SourceName::new("zz-unknown").expect("name"),
+            status: SourceStatus::Degraded {
+                reason: ReasonCode::Transient,
+                detail: hostile::text(rng),
+            },
+        });
+        let mut trace = fixture_trace();
+        for frame in &mut trace.frames {
+            for (_, sample) in &mut frame.samples {
+                sample.value = sample.value.map(|v| v * 1.0e300);
+            }
+        }
+        let source = TraceSource::new(trace)
+            .with_status(status)
+            .with_inventory(inventory(&THIS_MACHINE));
+        let h = on_components(source, DARK);
+        if h.state()
+            .page_fault(perfy::ui::app::Page::Components)
+            .is_some()
+        {
+            return Err("the page failed".to_owned());
+        }
+        for row in component_rows(&h) {
+            let title = row.trim_start_matches("Component: ");
+            for part in ["Details", "Live values", "What Perfy reads"] {
+                if !has_value(&h, &format!("{title}: {part}")) {
+                    return Err(format!("{title} has no {part}"));
+                }
+            }
+        }
+        Ok(())
+    });
 }

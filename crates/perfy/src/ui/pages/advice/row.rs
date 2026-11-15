@@ -153,7 +153,7 @@ fn marker_in(ui: &mut Ui, rect: Rect, id: &str, state: ItemState, colour: Color3
 
 /// How [`place`] fits a text to its rectangle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fit {
+pub(crate) enum Fit {
     /// One line from the left, cut with an ellipsis.
     Cut,
     /// One line from the right, cut with an ellipsis.
@@ -164,7 +164,13 @@ enum Fit {
 
 /// Adds `text` in a child of `ui` over `rect`, fitted by `fit`, as a node named `name` (an unnamed label with
 /// `None`).
-fn place(ui: &mut Ui, rect: Rect, text: RichText, name: Option<&str>, fit: Fit) -> Response {
+pub(crate) fn place(
+    ui: &mut Ui,
+    rect: Rect,
+    text: RichText,
+    name: Option<&str>,
+    fit: Fit,
+) -> Response {
     let layout = match fit {
         Fit::Cut => Layout::left_to_right(Align::Center),
         Fit::CutRight => Layout::right_to_left(Align::Center),

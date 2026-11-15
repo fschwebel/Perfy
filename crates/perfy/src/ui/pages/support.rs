@@ -1,16 +1,16 @@
-//! The Hardware support card, first on Sensors & coverage, and its line on Now (ui.md §3.8.1, DEC-151): one row
-//! per component from [`crate::ui::support::assess`] with its state, the device it names and one line per missing
-//! or unchecked part, the button that copies those rows for an issue (HR-2: redacted and escaped as the hardware
-//! report's "Hardware support" section, `cli::hwreport::copy_text`), then the invitation to report on Perfy's GitHub
-//! project page (named in words: the window has no network and shows no link) with the button that saves the
-//! redacted report to the Documents folder (HW-REPORT-BUTTON, [`crate::ui::report_save`]).
+//! Hardware support (ui.md §3.8.1, DEC-151) on Components and its line on Now. Each component's state, device and
+//! lines from [`crate::ui::support::assess`] are drawn by its row of Components (DEC-212: the chip, the reason under
+//! the row, What Perfy reads); this module keeps their accessible names, the card that closes Components (the
+//! button that copies the rows for an issue, HR-2: redacted and escaped as the hardware report's "Hardware support"
+//! section, `cli::hwreport::copy_text`, then the invitation to report on Perfy's GitHub project page, named in words:
+//! the window has no network and shows no link, with the button that saves the redacted report to the Documents
+//! folder, HW-REPORT-BUTTON, [`crate::ui::report_save`]) and the line on Now.
 
 use crate::ui::app::App;
-use crate::ui::support::{self, Component, LineKind, Row, State, Support};
+use crate::ui::support::{self, Component, State};
 use crate::ui::tone::Tone;
 use crate::ui::widgets;
 use eframe::egui::{self, RichText};
-use std::collections::BTreeMap;
 
 /// The card's title.
 pub const TITLE: &str = "Hardware support";
@@ -63,7 +63,7 @@ pub fn disconnected_line(has_status: bool) -> &'static str {
 /// The accessible name of the Now line.
 pub const NOTICE: &str = "Hardware support notice";
 
-/// The Now line's button that opens the card.
+/// The Now line's button that opens Components at the limited components.
 pub const SHOW: &str = "Show hardware support";
 
 /// The Now line's button that hides it until a new limitation appears.
@@ -93,16 +93,6 @@ pub fn state_tone(state: State) -> Tone {
     }
 }
 
-/// The key of the request to scroll to the card (set by the Now line's button).
-fn scroll_id() -> egui::Id {
-    egui::Id::new("perfy-hardware-support-scroll")
-}
-
-/// Asks Sensors & coverage to scroll to the card when it is next drawn.
-pub fn request_scroll(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(scroll_id(), true));
-}
-
 /// A label with an accessible name and its text as value.
 fn named(ui: &mut egui::Ui, name: &str, text: RichText, value: &str) -> egui::Response {
     let r = ui.add(egui::Label::new(text).wrap());
@@ -114,97 +104,20 @@ fn named(ui: &mut egui::Ui, name: &str, text: RichText, value: &str) -> egui::Re
     r
 }
 
-/// One cell of `width` points whose content wraps.
-fn cell<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, 0.0),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            ui.set_width(width);
-            add(ui)
-        },
-    )
-    .inner
-}
-
-/// The card, first on Sensors & coverage; scrolled to when the Now line asked for it.
-pub fn card(ui: &mut egui::Ui, app: &mut App) {
-    let assessed = support::assess(&support::Input::from_model(&app.model));
-    let live = app.model.is_connected();
-    let has_status = app.model.status.is_some();
-    // DEC-157: the lesson of Know your PC behind each row with a limitation.
-    let inputs = crate::ui::pages::learn::Inputs::of(app);
-    let machine = inputs.machine();
-    let lessons = crate::ui::learn::catalogue();
-    let why: BTreeMap<Component, String> = assessed
-        .rows
-        .iter()
-        .filter(|r| support::explains(r))
-        .filter_map(|r| {
-            let lesson = lessons.for_support(&machine, r.component.key())?;
-            Some((r.component, lesson.id.clone()))
-        })
-        .collect();
-    let rect = ui
-        .scope(|ui| {
-            crate::ui::pages::sensors::page_card(ui, TITLE, |ui| {
-                body(ui, &assessed, (live, has_status), &why);
-                copy_row(ui, app);
-                ui.separator();
-                widgets::named_value(ui, INVITATION_NAME, INVITATION, false);
-                report_row(ui, app);
-            })
-        })
-        .response
-        .rect;
-    let asked = ui
-        .ctx()
-        .data_mut(|d| d.remove_temp::<bool>(scroll_id()))
-        .unwrap_or(false);
-    if asked {
-        ui.scroll_to_rect(rect, Some(egui::Align::TOP));
-    }
-    if let Some(lesson) = ui.ctx().data_mut(|d| d.remove_temp::<String>(why_id())) {
-        app.learn.open(&lesson);
-        app.page = crate::ui::app::Page::Learn;
-    }
-}
-
-/// The key of a row's "Why?" click: the lesson to open on Know your PC.
-fn why_id() -> egui::Id {
-    egui::Id::new("perfy-hardware-support-why")
+/// The card that closes Components: the button that copies the components' support rows for an issue, the
+/// invitation to report, and the button that saves the redacted report.
+pub fn report_card(ui: &mut egui::Ui, app: &mut App) {
+    crate::ui::pages::sensors::page_card(ui, TITLE, |ui| {
+        copy_row(ui, app);
+        ui.separator();
+        widgets::named_value(ui, INVITATION_NAME, INVITATION, false);
+        report_row(ui, app);
+    });
 }
 
 /// The accessible name of a row's "Why?": `CPU why`.
 pub fn why_name(c: Component) -> String {
     format!("{} why", c.title())
-}
-
-fn body(
-    ui: &mut egui::Ui,
-    assessed: &Support,
-    (live, has_status): (bool, bool),
-    why: &BTreeMap<Component, String>,
-) {
-    if !live {
-        ui.label(RichText::new(disconnected_line(has_status)).weak());
-    }
-    widgets::named_value(ui, SUMMARY, &assessed.summary(), false);
-    ui.add_space(4.0);
-    // BC-406: columns of fixed width, so a long device name or line wraps instead of widening the page.
-    let width = ui.available_width();
-    let gap = ui.spacing().item_spacing.x;
-    let key_width = (width * 0.25).clamp(90.0, 180.0);
-    for row in &assessed.rows {
-        component(
-            ui,
-            row,
-            live,
-            why.get(&row.component).map(String::as_str),
-            (key_width - gap, width - key_width - gap),
-        );
-        ui.add_space(2.0);
-    }
 }
 
 /// The button that copies the card's rows for the body of an issue, and under it, on a line of its own (BC-305),
@@ -277,77 +190,9 @@ fn report_row(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
-fn component(
-    ui: &mut egui::Ui,
-    row: &Row,
-    live: bool,
-    why: Option<&str>,
-    (key_width, value_width): (f32, f32),
-) {
-    let c = row.component;
-    ui.horizontal_top(|ui| {
-        cell(ui, key_width, |ui| {
-            ui.horizontal(|ui| {
-                let tone = state_tone(row.state);
-                // DEC-166: an Off component has a neutral dot, so that its row lines up with the rows that read.
-                if row.state == State::Off {
-                    widgets::dot(ui, Tone::Weak.colour(ui));
-                } else if tone == Tone::Weak {
-                    widgets::dot_space(ui);
-                } else if live {
-                    widgets::dot(ui, tone.colour(ui));
-                } else {
-                    widgets::dot(ui, Tone::Weak.colour(ui));
-                }
-                ui.label(RichText::new(c.title()).strong());
-            });
-        });
-        cell(ui, value_width, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let word = row.state.word();
-                let text = if row.state.is_limit() {
-                    RichText::new(word).strong()
-                } else {
-                    RichText::new(word)
-                };
-                named(ui, &state_name(c), text, word);
-                if !row.device.is_empty() {
-                    named(
-                        ui,
-                        &device_name(c),
-                        RichText::new(&row.device).weak(),
-                        &row.device,
-                    );
-                }
-            });
-            for (i, line) in row.lines.iter().enumerate() {
-                let text = RichText::new(&line.text);
-                let text = match line.kind {
-                    LineKind::Missing | LineKind::Unchecked => text,
-                    LineKind::NotNow | LineKind::Note | LineKind::Off => text.weak(),
-                };
-                named(ui, &line_name(c, i), text, &line.text);
-            }
-            if let Some(lesson) = why {
-                let r = ui
-                    .small_button(crate::ui::pages::advice::WHY)
-                    .on_hover_text(
-                        "Opens the topic of Know your PC that explains what Perfy reads and why",
-                    );
-                let name = why_name(c);
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
-                if r.clicked() {
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(why_id(), lesson.to_owned()));
-                }
-            }
-        });
-    });
-}
-
 /// The line on Now while a component is Partial or Not supported and the user did not dismiss its limitations:
-/// the components and their states, a button that opens the card, and Dismiss (kept in `ui.toml`). Nothing while
-/// the service is not connected.
+/// the components and their states, a button that opens Components with those components' rows open (DEC-212),
+/// scrolled to the first, and Dismiss (kept in `ui.toml`). Nothing while the service is not connected.
 pub fn now_line(ui: &mut egui::Ui, app: &mut App) {
     if !app.model.is_connected() {
         return;
@@ -377,8 +222,21 @@ pub fn now_line(ui: &mut egui::Ui, app: &mut App) {
             },
         );
         if ui.button(SHOW).clicked() {
-            app.page = crate::ui::app::Page::About;
-            request_scroll(ui.ctx());
+            let limited: Vec<Component> = assessed
+                .rows
+                .iter()
+                .filter(|r| r.state.is_limit())
+                .map(|r| r.component)
+                .collect();
+            if let Some(first) = limited.first().copied() {
+                crate::ui::pages::components::reveal(
+                    ui.ctx(),
+                    app,
+                    &limited,
+                    first,
+                    crate::ui::pages::components::Part::Row,
+                );
+            }
         }
         if ui.button(DISMISS).clicked() {
             app.dismiss_support(keys);

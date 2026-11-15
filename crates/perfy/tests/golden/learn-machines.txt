@@ -48,7 +48,7 @@ Some values are estimates, worked out from other readings:
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
-A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. The Hardware support card of About lists, for each component, what Perfy reads and what it does not.
+A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. Components lists, for each component, what Perfy reads and what it does not.
 
 0.2 One part sets the pace: the "Limited by" line
 ## What the line says
@@ -353,7 +353,7 @@ More phases share the current more thinly, so each runs cooler and the output ri
 ## How much heat
 A processor drawing 200 W through a VRM that is 90 % efficient leaves about 20 W of heat in the board around the socket, and that loss rises faster than the current.
 ## The board's own sensors
-Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. About shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
+Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. Components shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
 
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
@@ -545,7 +545,7 @@ Some values are estimates, worked out from other readings:
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
-A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. The Hardware support card of About lists, for each component, what Perfy reads and what it does not.
+A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. Components lists, for each component, what Perfy reads and what it does not.
 
 0.2 One part sets the pace: the "Limited by" line
 ## What the line says
@@ -762,7 +762,7 @@ More phases share the current more thinly, so each runs cooler and the output ri
 ## How much heat
 A processor drawing 200 W through a VRM that is 90 % efficient leaves about 20 W of heat in the board around the socket, and that loss rises faster than the current.
 ## The board's own sensors
-Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. About shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
+Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. Components shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
 
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
@@ -927,7 +927,7 @@ Some values are estimates, worked out from other readings:
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
-A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. The Hardware support card of About lists, for each component, what Perfy reads and what it does not.
+A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. Components lists, for each component, what Perfy reads and what it does not.
 
 0.2 One part sets the pace: the "Limited by" line
 ## What the line says
@@ -1072,7 +1072,7 @@ More phases share the current more thinly, so each runs cooler and the output ri
 ## How much heat
 A processor drawing 200 W through a VRM that is 90 % efficient leaves about 20 W of heat in the board around the socket, and that loss rises faster than the current.
 ## The board's own sensors
-Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. About shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
+Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. Components shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
 
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
@@ -1222,7 +1222,7 @@ Some values are estimates, worked out from other readings:
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
-A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. The Hardware support card of About lists, for each component, what Perfy reads and what it does not.
+A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. Components lists, for each component, what Perfy reads and what it does not.
 
 0.2 One part sets the pace: the "Limited by" line
 ## What the line says
@@ -1378,7 +1378,7 @@ More phases share the current more thinly, so each runs cooler and the output ri
 ## How much heat
 A processor drawing 200 W through a VRM that is 90 % efficient leaves about 20 W of heat in the board around the socket, and that loss rises faster than the current.
 ## The board's own sensors
-Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. About shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
+Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. Components shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
 
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
@@ -1526,7 +1526,7 @@ Some values are estimates, worked out from other readings:
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
-A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. The Hardware support card of About lists, for each component, what Perfy reads and what it does not.
+A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. Components lists, for each component, what Perfy reads and what it does not.
 
 0.2 One part sets the pace: the "Limited by" line
 ## What the line says
@@ -1666,7 +1666,7 @@ More phases share the current more thinly, so each runs cooler and the output ri
 ## How much heat
 A processor drawing 200 W through a VRM that is 90 % efficient leaves about 20 W of heat in the board around the socket, and that loss rises faster than the current.
 ## The board's own sensors
-Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. About shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
+Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. Components shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
 
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
@@ -1813,7 +1813,7 @@ Some values are estimates, worked out from other readings:
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
-A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. The Hardware support card of About lists, for each component, what Perfy reads and what it does not.
+A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. Components lists, for each component, what Perfy reads and what it does not.
 
 0.2 One part sets the pace: the "Limited by" line
 ## What the line says
@@ -1951,7 +1951,7 @@ More phases share the current more thinly, so each runs cooler and the output ri
 ## How much heat
 A processor drawing 200 W through a VRM that is 90 % efficient leaves about 20 W of heat in the board around the socket, and that loss rises faster than the current.
 ## The board's own sensors
-Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. About shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
+Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. Components shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
 
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
@@ -2118,7 +2118,7 @@ Some values are estimates, worked out from other readings:
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
-A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. The Hardware support card of About lists, for each component, what Perfy reads and what it does not.
+A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. Components lists, for each component, what Perfy reads and what it does not.
 
 0.2 One part sets the pace: the "Limited by" line
 ## What the line says
@@ -2438,7 +2438,7 @@ More phases share the current more thinly, so each runs cooler and the output ri
 ## How much heat
 A processor drawing 200 W through a VRM that is 90 % efficient leaves about 20 W of heat in the board around the socket, and that loss rises faster than the current.
 ## The board's own sensors
-Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. About shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
+Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. Components shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
 
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
@@ -2540,7 +2540,7 @@ The card restarting is a device change, so Perfy reads its inventory again: the 
 ## After an install
 Games translate their shaders for the card and the driver. A new driver makes those translations stale, so the first sessions after an install compile them again, and frames that wait for a shader take longer. The vendor's control software can return to its own defaults as well.
 ## The sensors Perfy reads through the driver
-Windows' own counters give the card's load and graphics memory with any driver, and usually its temperature. Board power, the clocks and further temperatures come from the vendor's library, where Perfy supports one, which each driver install replaces. Perfy loads such a library only when its signature holds and its version lies in the range Perfy was checked against. A driver outside that range, such as one of a newer branch, therefore turns those sensors off, with the reason shown on About, while Windows' counters keep working.
+Windows' own counters give the card's load and graphics memory with any driver, and usually its temperature. Board power, the clocks and further temperatures come from the vendor's library, where Perfy supports one, which each driver install replaces. Perfy loads such a library only when its signature holds and its version lies in the range Perfy was checked against. A driver outside that range, such as one of a newer branch, therefore turns those sensors off, with the reason shown on Components, while Windows' counters keep working.
 For NVIDIA graphics, that library is NVML, which the graphics driver installs.
 
 8.1 Battery wear: design and full-charge capacity
@@ -2697,7 +2697,7 @@ Some values are estimates, worked out from other readings:
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
-A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. The Hardware support card of About lists, for each component, what Perfy reads and what it does not.
+A source can be absent, need an optional part of Perfy, or stop answering. Perfy then marks that source as not available, with the reason, and keeps reading the others. A source can also be switched off, by the service's configuration or by Perfy itself after a safety check; it then shows as off, which is not a limitation of Perfy's support. Components lists, for each component, what Perfy reads and what it does not.
 
 0.2 One part sets the pace: the "Limited by" line
 ## What the line says
@@ -3036,7 +3036,7 @@ More phases share the current more thinly, so each runs cooler and the output ri
 ## How much heat
 A processor drawing 200 W through a VRM that is 90 % efficient leaves about 20 W of heat in the board around the socket, and that loss rises faster than the current.
 ## The board's own sensors
-Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. About shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
+Perfy reads a board's temperature, voltage and fan sensors through the PawnIO driver, on the monitoring chips it supports. Components shows whether they are read on your PC, and where the board reports one, a VRM temperature is among them.
 
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
@@ -3159,7 +3159,7 @@ Your processor also has a driver of another kind: AMD's 3D V-Cache Performance O
 ## After an install
 Games translate their shaders for the card and the driver. A new driver makes those translations stale, so the first sessions after an install compile them again, and frames that wait for a shader take longer. The vendor's control software can return to its own defaults as well.
 ## The sensors Perfy reads through the driver
-Windows' own counters give the card's load and graphics memory with any driver, and usually its temperature. Board power, the clocks and further temperatures come from the vendor's library, where Perfy supports one, which each driver install replaces. Perfy loads such a library only when its signature holds and its version lies in the range Perfy was checked against. A driver outside that range, such as one of a newer branch, therefore turns those sensors off, with the reason shown on About, while Windows' counters keep working.
+Windows' own counters give the card's load and graphics memory with any driver, and usually its temperature. Board power, the clocks and further temperatures come from the vendor's library, where Perfy supports one, which each driver install replaces. Perfy loads such a library only when its signature holds and its version lies in the range Perfy was checked against. A driver outside that range, such as one of a newer branch, therefore turns those sensors off, with the reason shown on Components, while Windows' counters keep working.
 For AMD graphics, that library is ADLX, which the graphics driver installs.
 
 9.1 Background work: scans, indexing and updates

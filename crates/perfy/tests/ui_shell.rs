@@ -2569,11 +2569,14 @@ fn every_page_says_it_needs_the_service_in_one_wording_in_both_themes() {
                 "{page}: {found:?}"
             );
         }
-        open(&mut h, "About");
+        open(&mut h, "Components");
         h.run();
-        let summary = value_of(&h, perfy::ui::pages::support::SUMMARY);
-        assert!(!summary.contains("0 of 8"), "{summary}");
-        assert!(summary.starts_with("Not checked now: CPU"), "{summary}");
+        let summary = value_of(&h, perfy::ui::pages::components::SUMMARY);
+        assert!(!summary.contains("0 components"), "{summary}");
+        assert!(
+            summary.starts_with("Not checked now: BIOS and board, CPU"),
+            "{summary}"
+        );
     }
 }
 
@@ -2779,4 +2782,28 @@ fn a_batch_of_live_data_is_drawn_in_one_pass() {
         (after_live_data.is_zero(), after_an_answer.is_zero()),
         (false, true)
     );
+}
+
+/// DEC-212: the side bar keeps ten entries; About is the last, under Settings, and Sensors & coverage is gone. In both
+/// themes and at the narrowest window, where the side bar is a rail of icons.
+#[test]
+fn about_is_under_settings_and_sensors_and_coverage_is_gone() {
+    use egui::accesskit::Role;
+    for look in [DARK, LIGHT] {
+        for width in [SIZE[0], perfy::ui::MIN_WINDOW_SIZE[0]] {
+            let mut h = trace_harness(look);
+            h.set_size(egui::vec2(width, SIZE[1]));
+            h.run();
+            let top = |name: &str| h.get_by_role_and_label(Role::Button, name).rect().top();
+            assert!(top("Settings") < top("About"), "{width}");
+            let titles: Vec<&str> = perfy::ui::app::Page::ALL
+                .iter()
+                .map(|p| p.title())
+                .collect();
+            assert_eq!(titles.len(), 10);
+            assert_eq!(titles.last(), Some(&"About"));
+            assert!(!titles.contains(&"Sensors & coverage"));
+            assert!(h.query_by_label("Sensors & coverage").is_none(), "{width}");
+        }
+    }
 }

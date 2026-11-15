@@ -1,10 +1,10 @@
-//! Sensors & coverage (docs/design/ui.md §3.8, ui-review-2026-10-06.md §4.4): the Hardware support card first
-//! (`pages::support`, §3.8.1), the agent of this session (with a
-//! button that starts the installed agent as the user when the collector reports `NoAgentInSession`, disabled while
-//! a start is pending), a summary of the sources ("13 of 16 sources Ok; 3 need the agent") and one row per source
-//! (display name and id, status, what it feeds, sample count) with a sentence for its reason on a wrapped line under
-//! it, the configuration error flag, storage efficiency (bytes per sample), the collector's own cost, and the local checks: the AMD runtimes' trust state (audited build or not, DEC-101) and whether the
-//! PawnIO device opens for this account.
+//! The parts of the former Sensors & coverage page (DEC-212) and the derivations shared with the hardware report:
+//! About's cards of Perfy itself (`about_cards`: Perfy health, Perfy's own cost and the collector process, the agent
+//! of this session with its Start button, the sources table with each source's status, reason, feeds and reads,
+//! the configuration error flag and the storage efficiency), the inventory rows and groups Components shows
+//! (`inventory_rows`, `inventory_groups`), and what Components' "What Perfy reads" draws of a source (`off_lines`,
+//! `runtime_rows`, `disagreement_line`). `merged_sources`, `sources_summary`, `reason_line` and `collector_figures`
+//! are shared with `perfy report --hardware`.
 
 use crate::ui::app::App;
 use crate::ui::format::{FormatProfile, with_unit};
@@ -49,7 +49,7 @@ fn row_scroll_id() -> egui::Id {
     egui::Id::new("perfy-sensors-row-scroll")
 }
 
-/// Asks Sensors & coverage to scroll to the row of `source` when it is next drawn.
+/// Asks About to scroll to the row of `source` in its Sources table when it is next drawn.
 pub fn request_row_scroll(ctx: &egui::Context, source: &str) {
     ctx.data_mut(|d| d.insert_temp(row_scroll_id(), source.to_owned()));
 }
@@ -79,7 +79,10 @@ fn named_label(ui: &mut egui::Ui, name: &str, text: RichText, value: &str) -> eg
 /// the hardware is fine, the command that removes the mark with "Copy the command" and how to run it, then the
 /// broker's detail verbatim in weak text. A source without a known mark has no command. A stop the broker could not
 /// record (DEC-173) has no command either (the mark it deletes is not there): it says so, and what ends the stop.
-fn off_lines(ui: &mut egui::Ui, id: &str, status: &SourceStatus) {
+///
+/// The accessible names start with `prefix`: the source id in About's table (`pawnio command`), the component and the
+/// source on Components (`Board sensors: pawnio command`).
+pub(crate) fn off_lines(ui: &mut egui::Ui, prefix: &str, id: &str, status: &SourceStatus) {
     use crate::ui::off;
     let unrecorded = crate::ui::tone::stop_not_recorded(status);
     let explanation = if unrecorded {
@@ -89,21 +92,21 @@ fn off_lines(ui: &mut egui::Ui, id: &str, status: &SourceStatus) {
     };
     named_label(
         ui,
-        &format!("{id} reason"),
+        &format!("{prefix} reason"),
         RichText::new(&explanation),
         &explanation,
     );
     if unrecorded {
         let end = off::not_recorded_end(id);
-        named_label(ui, &format!("{id} end"), RichText::new(&end), &end);
+        named_label(ui, &format!("{prefix} end"), RichText::new(&end), &end);
     } else if let Some(command) = off::command(id) {
         named_label(
             ui,
-            &format!("{id} command"),
+            &format!("{prefix} command"),
             RichText::new(&command).monospace(),
             &command,
         );
-        let copied_id = egui::Id::new(("perfy-off-copied", id));
+        let copied_id = egui::Id::new(("perfy-off-copied", prefix));
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(off::COPY_COMMAND)
@@ -128,7 +131,7 @@ fn off_lines(ui: &mut egui::Ui, id: &str, status: &SourceStatus) {
         let text = format!("Detail: {detail}");
         named_label(
             ui,
-            &format!("{id} detail"),
+            &format!("{prefix} detail"),
             RichText::new(&text).weak(),
             &text,
         );
@@ -747,25 +750,35 @@ fn poll_check(ctx: &egui::Context, app: &mut App) -> bool {
     }
 }
 
-/// The cards of the former Sensors & coverage page, which About shows under its versions (DEC-212).
-pub(crate) fn about_cards(ui: &mut egui::Ui, app: &mut App) {
-    // DEC-151: what Perfy reads of each component comes first.
-    crate::ui::pages::support::card(ui, app);
-    ui.add_space(8.0);
-    crate::ui::pages::health::show(ui, app);
-    let ctx = ui.ctx().clone();
-    let mut checking = poll_check(&ctx, app);
+/// The local checks (the agent offer, the vendor runtimes, the PawnIO device): started on a worker thread when the
+/// window has none, polled while they run; returns whether they run now. About (the agent's Start button) and
+/// Components (the runtimes) call it each frame they are shown.
+pub(crate) fn local_checks(ctx: &egui::Context, app: &mut App) -> bool {
+    let mut checking = poll_check(ctx, app);
     if app.local_facts.is_none() && !checking {
-        start_check(&ctx, app);
-        checking = poll_check(&ctx, app);
+        start_check(ctx, app);
+        checking = poll_check(ctx, app);
     }
     if checking {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
+    checking
+}
+
+/// Runs the local checks again ("Check again").
+pub(crate) fn check_again(ctx: &egui::Context, app: &mut App) {
+    start_check(ctx, app);
+}
+
+/// The cards of Perfy itself that About shows under its versions (DEC-212), in order: Perfy health, Perfy's own cost
+/// and the collector process, the agent, the sources and the storage efficiency.
+pub(crate) fn about_cards(ui: &mut egui::Ui, app: &mut App) {
+    crate::ui::pages::health::show(ui, app);
+    collector_cost(ui, app);
+    let ctx = ui.ctx().clone();
+    local_checks(&ctx, app);
     agent(ui, app);
-    local_checks(ui, app, checking);
     ui.add_space(8.0);
-    source_comparison(ui, app);
     sources(ui, app);
 }
 
@@ -791,35 +804,31 @@ pub fn disagreement_name(name: &str) -> String {
     format!("Source comparison: {name}")
 }
 
-/// Where two sources of one quantity have differed by more than its tolerance for the whole last 60 seconds
-/// (DEC-127), with both values (60-second means) and both sources; no card without one. Never a warning on Now.
-fn source_comparison(ui: &mut egui::Ui, app: &App) {
-    let found = crate::ui::sources::disagreements(&app.model);
-    if found.is_empty() {
-        return;
-    }
-    page_card(ui, SOURCES_DIFFER, |ui| {
-        for d in &found {
-            let side = |(info, mean): (&crate::ui::model::SeriesInfo, f64)| {
-                format!(
-                    "{} {}",
-                    source_names::display_name(info.desc.key.source.as_str()),
-                    app.profile.quantity(info.desc.unit, info.metric(), mean)
-                )
-            };
-            let text = format!(
-                "{}, {} (means of the last 60\u{a0}s; they differ by more than {})",
-                side(d.first),
-                side(d.second),
-                crate::ui::sources::tolerance_text(&app.profile, d.first.0, d.tolerance)
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.label(d.name());
-                widgets::named_value(ui, &disagreement_name(&d.name()), &text, false);
-            });
-        }
+/// One quantity whose two sources have differed by more than its tolerance for the whole last 60 seconds (DEC-127),
+/// with both values (60-second means) and both sources, under the component it belongs to on Components. Never a
+/// warning on Now.
+pub(crate) fn disagreement_line(
+    ui: &mut egui::Ui,
+    app: &App,
+    d: &crate::ui::sources::Disagreement<'_>,
+) {
+    let side = |(info, mean): (&crate::ui::model::SeriesInfo, f64)| {
+        format!(
+            "{} {}",
+            source_names::display_name(info.desc.key.source.as_str()),
+            app.profile.quantity(info.desc.unit, info.metric(), mean)
+        )
+    };
+    let text = format!(
+        "{}, {} (means of the last 60\u{a0}s; they differ by more than {})",
+        side(d.first),
+        side(d.second),
+        crate::ui::sources::tolerance_text(&app.profile, d.first.0, d.tolerance)
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.label(d.name());
+        widgets::named_value(ui, &disagreement_name(&d.name()), &text, false);
     });
-    ui.add_space(8.0);
 }
 
 /// The "Start Perfy agent" button: disabled while a start is pending (`App::can_start_agent`, UIR-17, UIF-26), so
@@ -886,107 +895,106 @@ fn agent(ui: &mut egui::Ui, app: &mut App) {
     });
 }
 
-/// The AMD runtimes' trust state and the PawnIO exposure, read by this window on a worker thread ("Checking"
-/// meanwhile, UIR-41).
-fn local_checks(ui: &mut egui::Ui, app: &mut App, checking: bool) {
-    let facts: Option<LocalFacts> = app.local_facts.clone();
-    ui.add_space(8.0);
-    page_card(ui, "Vendor runtimes and drivers", |ui| {
-        ui.label(
-            RichText::new(
-                "Checked by this window as you, without loading anything; the agent also checks the AMD \
-                 runtimes' signer before it loads them",
-            )
-            .weak(),
-        );
-        if checking {
-            widgets::named_value(ui, "Local checks", CHECKING, false);
-        }
-        let Some(facts) = facts else { return };
-        // BC-406: label and value columns of fixed width, so that a long value wraps; in a grid it did not, and
-        // the widened card widened every card under it past the window.
-        let width = ui.available_width();
-        let key_width = (width * 0.3).min(220.0);
-        let gap = ui.spacing().item_spacing.x;
-        let row = |ui: &mut egui::Ui, key: &str, name: &str, text: &str, colour: egui::Color32| {
-            ui.horizontal_top(|ui| {
-                cell(ui, key_width - gap, |ui| ui.label(key));
-                cell(ui, width - key_width - gap, |ui| {
-                    let r = ui.label(RichText::new(text).color(colour));
-                    r.widget_info(|| {
-                        let mut w = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
-                        w.current_text_value = Some(text.to_owned());
-                        w
-                    });
+/// The heading of the vendor runtimes and drivers under a component of Components.
+pub const RUNTIMES_TITLE: &str = "Vendor runtimes and drivers";
+
+/// What the vendor runtimes' lines are: the hover text of their heading.
+pub const RUNTIMES_HOVER: &str = "Checked by this window as you, without loading anything; the agent also checks the AMD \
+     runtimes' signer before it loads them";
+
+/// Which of the local checks a component shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runtimes {
+    /// The GPU: AMD's runtimes and NVIDIA's nvml.dll.
+    Gpu,
+    /// The board sensors: the PawnIO device.
+    PawnIo,
+}
+
+/// The rows of the local checks `which` (UIR-41): a label column of fixed width and a value that wraps (BC-406),
+/// a refusal in the error colour, an exposed PawnIO device too, a check that failed in the warning colour.
+pub(crate) fn runtime_rows(ui: &mut egui::Ui, facts: &LocalFacts, which: Runtimes) {
+    let width = ui.available_width();
+    let key_width = (width * 0.3).min(220.0);
+    let gap = ui.spacing().item_spacing.x;
+    let row = |ui: &mut egui::Ui, key: &str, name: &str, text: &str, colour: egui::Color32| {
+        ui.horizontal_top(|ui| {
+            cell(ui, key_width - gap, |ui| ui.label(key));
+            cell(ui, (width - key_width - gap).max(0.0), |ui| {
+                let r = ui.label(RichText::new(text).color(colour));
+                r.widget_info(|| {
+                    let mut w = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, name);
+                    w.current_text_value = Some(text.to_owned());
+                    w
                 });
             });
-        };
-        if facts.runtimes.is_empty() {
-            let colour = ui.visuals().text_color();
-            row(
-                ui,
-                "AMD runtimes",
-                "AMD runtimes",
-                "not checked (System32 not found)",
-                colour,
-            );
-        }
-        for (name, state) in &facts.runtimes {
-            // BC-480 (Y-09): an accepted runtime that is not an audited build is the normal state after a
-            // driver update (the agent loads it and logs the difference): nothing to act on.
-            let colour = match state {
-                RuntimeState::Audited(_) | RuntimeState::Missing | RuntimeState::Unaudited(_) => {
-                    ui.visuals().text_color()
-                }
-                RuntimeState::Refused(_) => widgets::error_colour(ui),
+        });
+    };
+    match which {
+        Runtimes::Gpu => {
+            if facts.runtimes.is_empty() {
+                let colour = ui.visuals().text_color();
+                row(
+                    ui,
+                    "AMD runtimes",
+                    "AMD runtimes",
+                    "not checked (System32 not found)",
+                    colour,
+                );
+            }
+            for (name, state) in &facts.runtimes {
+                // BC-480 (Y-09): an accepted runtime that is not an audited build is the normal state after a
+                // driver update (the agent loads it and logs the difference): nothing to act on.
+                let colour = match state {
+                    RuntimeState::Audited(_)
+                    | RuntimeState::Missing
+                    | RuntimeState::Unaudited(_) => ui.visuals().text_color(),
+                    RuntimeState::Refused(_) => widgets::error_colour(ui),
+                };
+                let key = format!("AMD runtime {name}");
+                row(
+                    ui,
+                    &key,
+                    &format!("{name} trust"),
+                    &runtime_text(state),
+                    colour,
+                );
+            }
+            // HR-5: nvml.dll's version; a refusal is in the error colour, as an AMD runtime's.
+            let colour = match &facts.nvml {
+                NvmlState::Refused(_) => widgets::error_colour(ui),
+                NvmlState::Missing | NvmlState::Read(_) => ui.visuals().text_color(),
             };
-            let key = format!("AMD runtime {name}");
             row(
                 ui,
-                &key,
-                &format!("{name} trust"),
-                &runtime_text(state),
+                "NVIDIA runtime nvml.dll",
+                "nvml.dll version",
+                &nvml_text(&facts.nvml),
                 colour,
             );
         }
-        // HR-5: nvml.dll's version; a refusal is in the error colour, as an AMD runtime's.
-        let colour = match &facts.nvml {
-            NvmlState::Refused(_) => widgets::error_colour(ui),
-            NvmlState::Missing | NvmlState::Read(_) => ui.visuals().text_color(),
-        };
-        row(
-            ui,
-            "NVIDIA runtime nvml.dll",
-            "nvml.dll version",
-            &nvml_text(&facts.nvml),
-            colour,
-        );
-        // A privileged window's line (BC-2401) is no finding: it keeps the text colour.
-        let colour = match &facts.pawnio {
-            PawnioCheck::Opened {
-                exposure: Exposure::Exposed,
-                ..
-            } => widgets::error_colour(ui),
-            PawnioCheck::Opened {
-                exposure: Exposure::Unknown(_),
-                ..
-            } => widgets::warn_colour(ui),
-            _ => ui.visuals().text_color(),
-        };
-        row(
-            ui,
-            "PawnIO device",
-            "PawnIO device",
-            &pawnio_text(&facts.pawnio),
-            colour,
-        );
-        if ui
-            .add_enabled(!checking, egui::Button::new("Check again"))
-            .clicked()
-        {
-            start_check(ui.ctx(), app);
+        Runtimes::PawnIo => {
+            // A privileged window's line (BC-2401) is no finding: it keeps the text colour.
+            let colour = match &facts.pawnio {
+                PawnioCheck::Opened {
+                    exposure: Exposure::Exposed,
+                    ..
+                } => widgets::error_colour(ui),
+                PawnioCheck::Opened {
+                    exposure: Exposure::Unknown(_),
+                    ..
+                } => widgets::warn_colour(ui),
+                _ => ui.visuals().text_color(),
+            };
+            row(
+                ui,
+                "PawnIO device",
+                "PawnIO device",
+                &pawnio_text(&facts.pawnio),
+                colour,
+            );
         }
-    });
+    }
 }
 
 /// The sentence of the source `id` when it is not Ok: the reason's sentence for that source
@@ -1119,6 +1127,44 @@ pub fn sources_summary(status: &perfy_wire::ui::StatusReply) -> String {
     text
 }
 
+/// The sources that have a series in the catalogue.
+pub fn fed_sources(model: &crate::ui::model::Model) -> std::collections::BTreeSet<String> {
+    model
+        .series
+        .values()
+        .map(|info| info.desc.key.source.as_str().to_owned())
+        .collect()
+}
+
+/// Whether source `id` is listed as Ok without any series in the catalogue (`fed`: the sources with one), so that it
+/// delivers nothing (LA-01, BC-461). A GPU vendor's library without series is normal while another vendor's delivers
+/// (an AMD GPU and no NVIDIA one): the agent lists both as Ok.
+pub fn silent(id: &str, status: &SourceStatus, fed: &std::collections::BTreeSet<String>) -> bool {
+    let vendor_gpu = ["adlx", "adl", "nvml"];
+    status.is_ok()
+        && !fed.contains(id)
+        && !(vendor_gpu.contains(&id)
+            && vendor_gpu
+                .iter()
+                .any(|other| *other != id && fed.contains(*other)))
+}
+
+/// The colour of a source's status dot: the attention tone for an Ok source that delivers nothing, else
+/// [`status_colour`].
+pub fn source_colour(
+    ui: &egui::Ui,
+    live: bool,
+    id: &str,
+    status: &SourceStatus,
+    fed: &std::collections::BTreeSet<String>,
+) -> egui::Color32 {
+    if live && silent(id, status, fed) {
+        crate::ui::tone::Tone::Attention.colour(ui)
+    } else {
+        status_colour(ui, live, status)
+    }
+}
+
 /// Column shares of the sources table: source, status, feeds, samples.
 const COLUMNS: [f32; 4] = [0.30, 0.13, 0.42, 0.15];
 
@@ -1244,17 +1290,8 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
         };
         let mut start_offered = false;
         let live = app.model.live_values_shown();
-        // A GPU vendor's source without series is normal while the other vendor's delivers (an AMD GPU and no NVIDIA
-        // one): the agent lists both as Ok.
-        let vendor_gpu = ["adlx", "adl", "nvml"];
-        let silent = |id: &str, status: &SourceStatus| {
-            status.is_ok()
-                && !metrics.contains_key(id)
-                && !(vendor_gpu.contains(&id)
-                    && vendor_gpu
-                        .iter()
-                        .any(|other| *other != id && metrics.contains_key(*other)))
-        };
+        let fed = fed_sources(&app.model);
+        let silent = |id: &str, status: &SourceStatus| silent(id, status, &fed);
         // DEC-166: Now's off notice asks for the row of its source.
         let scroll_to = ui
             .ctx()
@@ -1292,11 +1329,7 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
                 cell(ui, col(1), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         // An Ok source without any series delivers nothing: something to look at.
-                        let colour = if live && silent(id, &entry.status) {
-                            crate::ui::tone::Tone::Attention.colour(ui)
-                        } else {
-                            status_colour(ui, live, &entry.status)
-                        };
+                        let colour = source_colour(ui, live, id, &entry.status, &fed);
                         widgets::dot(ui, colour);
                         widgets::named_value(
                             ui,
@@ -1324,7 +1357,7 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
             if crate::ui::tone::safety_stop(&entry.status) {
                 ui.horizontal_top(|ui| {
                     ui.add_space(16.0);
-                    ui.vertical(|ui| off_lines(ui, id, &entry.status));
+                    ui.vertical(|ui| off_lines(ui, id, id, &entry.status));
                 });
             } else if let Some(reason) = reason {
                 ui.horizontal_wrapped(|ui| {
@@ -1427,7 +1460,6 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
         });
         ui.add_space(8.0);
     }
-    collector_cost(ui, app);
 }
 
 /// The rows of one inventory group (UIR-41): the label in a column of fixed width and the value in the rest, so that a

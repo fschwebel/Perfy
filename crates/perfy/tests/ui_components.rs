@@ -1,6 +1,7 @@
-//! The Components page (D15, DEC-134 P6 B): one card per component headed by the inventory facts that moved here from
-//! Sensors & coverage, with live values (latest, 15-minute minimum and maximum) and the drives' health, in dark and
-//! light themes. The page draws with no connection, no inventory, no series and absurd values.
+//! The Components page (D15, DEC-134 P6 B, DEC-212): one row per component, opened in place to its inventory facts,
+//! its live values (latest, 15-minute minimum and maximum) with the drives' health, and what Perfy reads, in dark and
+//! light themes. The page draws with no connection, no inventory, no series and absurd values. The rows themselves
+//! (summary, chips, reasons, open state, entry points) are tested in `ui_components_rows`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -36,15 +37,14 @@ fn inventory() -> InventorySnapshot {
 
 fn components(trace: Trace, look: Look) -> egui_kittest::Harness<'static, perfy::ui::app::App> {
     let mut h = source_harness(TraceSource::new(trace).with_inventory(inventory()), look);
-    open(&mut h, "Components");
-    tall(&mut h);
+    open_components(&mut h);
     h
 }
 
-/// The side-bar entry is enabled and the page has its sections: the facts of each inventory group first, then the live
-/// values of the component.
+/// The side-bar entry is enabled and the page has a row per component; an open row shows the facts of its inventory
+/// group, then the live values of the component.
 #[test]
-fn components_has_a_card_per_component_with_its_facts_and_live_values() {
+fn components_has_a_row_per_component_with_its_facts_and_live_values() {
     for look in [DARK, LIGHT] {
         let h = components(fixture_trace(), look);
         assert!(
@@ -53,10 +53,10 @@ fn components_has_a_card_per_component_with_its_facts_and_live_values() {
                 .is_disabled()
         );
         assert!(value_of(&h, "Inventory taken").starts_with("Inventory taken "));
-        for card in ["BIOS and board", "CPU", "Memory", "GPU", "Storage", "OS"] {
+        for row in ["BIOS and board", "CPU", "Memory", "GPU", "Storage", "OS"] {
             assert!(
-                h.query_all_by_label(card).next().is_some(),
-                "a card named {card}"
+                h.query_by_label(&format!("Component: {row}")).is_some(),
+                "a row named {row}"
             );
         }
         assert_eq!(value_of(&h, "BIOS version"), "1.B0");
@@ -90,7 +90,7 @@ fn components_has_a_card_per_component_with_its_facts_and_live_values() {
     }
 }
 
-/// The inventory moved: Sensors & coverage has no Inventory card any more.
+/// The inventory moved to Components (D15): About, which replaced Sensors & coverage, has no Inventory card.
 #[test]
 fn sensors_no_longer_lists_the_inventory() {
     for look in [DARK, LIGHT] {
@@ -243,13 +243,13 @@ fn the_page_draws_without_inventory_series_or_sane_values() {
     empty.processes.clear();
     for look in [DARK, LIGHT] {
         let mut h = source_harness(TraceSource::new(empty.clone()), look);
-        open(&mut h, "Components");
+        open_components(&mut h);
         assert!(value_of(&h, "Inventory").starts_with("No inventory snapshot yet"));
         let mut h = source_harness(
             TraceSource::new(empty.clone()).with_inventory(inventory()),
             look,
         );
-        open(&mut h, "Components");
+        open_components(&mut h);
         assert_eq!(value_of(&h, "BIOS version"), "1.B0");
         let mut absurd = fixture_trace();
         for frame in &mut absurd.frames {
@@ -258,7 +258,7 @@ fn the_page_draws_without_inventory_series_or_sane_values() {
             }
         }
         let mut h = source_harness(TraceSource::new(absurd), look);
-        open(&mut h, "Components");
+        open_components(&mut h);
         assert!(has_value(&h, "Inventory"));
     }
 }
@@ -420,13 +420,14 @@ fn with_battery(battery: &[(&str, &str)]) -> InventorySnapshot {
     snapshot
 }
 
-/// The card titles of Components, in page order (`pages::components`).
-const TITLES: [&str; 11] = [
+/// The row titles of Components, in page order (`pages::components`).
+const TITLES: [&str; 12] = [
     "BIOS and board",
     "CPU",
     "Memory",
     "GPU",
     "Display",
+    "Frame timing",
     "Storage",
     "Network",
     "Battery",
@@ -435,14 +436,14 @@ const TITLES: [&str; 11] = [
     "Other",
 ];
 
-/// The top of the heading of the card `title`, if the page draws it.
+/// The top of the row `title`, if the page draws it.
 fn card_top(h: &egui_kittest::Harness<'static, perfy::ui::app::App>, title: &str) -> Option<f32> {
     h.query_all_by_role_and_label(egui::accesskit::Role::Label, title)
         .map(|n| n.rect().top())
         .reduce(f32::min)
 }
 
-/// The title of the card that holds the named value `name`: the nearest card heading above it.
+/// The title of the row that holds the named value `name`: the nearest row title above it.
 fn card_of(h: &egui_kittest::Harness<'static, perfy::ui::app::App>, name: &str) -> String {
     let at = h
         .get_by_role_and_label(egui::accesskit::Role::Unknown, name)
@@ -461,11 +462,11 @@ fn card_of(h: &egui_kittest::Harness<'static, perfy::ui::app::App>, name: &str) 
         .unwrap_or_default()
 }
 
-/// DEC-168 (#123): a laptop's battery facts fell under Other. With `battery.count` above 0 they are a Battery card
+/// DEC-168 (#123): a laptop's battery facts fell under Other. With `battery.count` above 0 they are a Battery row
 /// of facts only, with no live values (the battery series stay in Measurements), inside the window in both themes,
 /// wide and at the narrowest window.
 #[test]
-fn a_computer_with_a_battery_has_a_battery_card_in_both_themes() {
+fn a_computer_with_a_battery_has_a_battery_row_in_both_themes() {
     let laptop = with_battery(&[
         ("battery.count", "1"),
         ("battery.0.name", "Laptop battery <b>X</b>"),
@@ -484,7 +485,8 @@ fn a_computer_with_a_battery_has_a_battery_card_in_both_themes() {
             open(&mut h, "Components");
             h.set_size(egui::vec2(width, 8000.0));
             h.run();
-            let top = card_top(&h, "Battery").expect("a Battery card");
+            open_component_rows(&mut h);
+            let top = card_top(&h, "Battery").expect("a Battery row");
             assert_eq!(
                 value_of(&h, "Battery 1"),
                 "Laptop battery <b>X</b>, Cell maker, system battery, LiP, design 72.0\u{a0}Wh",
@@ -499,18 +501,18 @@ fn a_computer_with_a_battery_has_a_battery_card_in_both_themes() {
                     .right();
                 assert!(right <= width, "{width}: {row} ends at {right}");
             }
-            // No live values between the Battery heading and the next card's.
+            // No live values between the Battery row and the next row.
             let next = ["Cooling", "OS"]
                 .iter()
                 .filter_map(|t| card_top(&h, t))
                 .fold(f32::INFINITY, f32::min);
-            assert!(
-                h.query_all_by_label("Live values").all(|n| {
+            let none = h
+                .query_all_by_label(perfy::ui::pages::components::NO_VALUES)
+                .any(|n| {
                     let y = n.rect().top();
-                    y < top || y > next
-                }),
-                "{width}: no live values on the Battery card"
-            );
+                    y > top && y < next
+                });
+            assert!(none, "{width}: no live values on the Battery row");
             // Nothing of the battery is left in Other: this inventory has no other key for it.
             assert!(card_top(&h, "Other").is_none(), "{width}");
         }
@@ -518,7 +520,7 @@ fn a_computer_with_a_battery_has_a_battery_card_in_both_themes() {
 }
 
 /// DEC-168: without a battery count above 0 (a desktop's "0", none, or a value that is not a whole number) there
-/// is no Battery card, and the battery facts stay in Other.
+/// is no Battery row, and the battery facts stay in Other.
 #[test]
 fn without_a_battery_count_the_battery_facts_stay_in_other() {
     for (look, count) in [
@@ -540,8 +542,7 @@ fn without_a_battery_count_the_battery_facts_stay_in_other() {
             TraceSource::new(fixture_trace()).with_inventory(with_battery(&facts)),
             look,
         );
-        open(&mut h, "Components");
-        tall(&mut h);
+        open_components(&mut h);
         assert!(card_top(&h, "Battery").is_none(), "{count:?}");
         assert_eq!(card_of(&h, "Battery 1"), "Other", "{count:?}");
         if count.is_some() {

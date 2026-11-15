@@ -1,5 +1,5 @@
 //! Display names of the collector's sources and what each feeds ("AMD GPU (ADLX) · adlx": "GPU temperatures, clocks,
-//! fan, VRAM"), and one sentence per reason code, for Sensors & coverage (UIR-17) and later the reasons on Now.
+//! fan, VRAM"), and one sentence per reason code, for About's Sources table and Components (UIR-17) and the reasons on Now.
 //!
 //! Owner: Phase 1 track N2 (docs/design/ui-review-2026-10-06.md §6).
 

@@ -1,4 +1,4 @@
-//! Behaviour tests of the "Perfy's own cost" card on Sensors & coverage (SELF-COST-CARD), through AccessKit, in dark
+//! Behaviour tests of the "Perfy's own cost" card on About (SELF-COST-CARD), through AccessKit, in dark
 //! and light themes: the collector's CPU time in ms/s now, its mean and p95 over the window's ring, the shares of
 //! one core and of the whole CPU, the DEC-81 budget tone, missing data and absurd values, and the relabel line with
 //! its whole-store progress (DEC-170).

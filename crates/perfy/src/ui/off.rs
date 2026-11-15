@@ -63,7 +63,7 @@ pub const RUN_AS_ADMIN: &str = "Run it in a terminal opened with Run as administ
 /// The line after a copy of the command.
 pub const COPIED: &str = "Copied the command to the clipboard.";
 
-/// Now's button that opens Sensors & coverage at the source's row.
+/// Now's button that opens Components at what Perfy reads through the source (DEC-212).
 pub const HOW_TO: &str = "How to turn it back on";
 
 /// Now's button that opens the row of a stop the broker could not record (DEC-173, review of #120 I-1): there is
@@ -122,7 +122,7 @@ pub fn command(id: &str) -> Option<String> {
     value_name(id).map(|v| format!("reg.exe delete \"HKLM\\SOFTWARE\\Perfy\" /v {v} /f"))
 }
 
-/// The explanation of a safety stop on the source's Sensors & coverage row.
+/// The explanation of a safety stop on the source's rows of About's Sources table and Components.
 pub fn stop_explanation(id: &str) -> String {
     let short = short(id);
     format!(
@@ -242,7 +242,7 @@ pub fn notice_name(id: &str) -> String {
     format!("{id} off notice")
 }
 
-/// The line on Now and Sensors & coverage after a source came back: "PawnIO is back: Perfy reads it again."
+/// The line on Now and About's Sources card after a source came back: "PawnIO is back: Perfy reads it again."
 pub fn back_text(id: &str) -> String {
     format!("{} is back: Perfy reads it again.", capitalised(&short(id)))
 }
@@ -332,8 +332,8 @@ fn weak_line(ui: &mut egui::Ui, name: &str, text: &str) {
 }
 
 /// Now's notices, under the Hardware support line while connected (DEC-166): one per safety stop the user did not
-/// dismiss for its reason, with the attention dot, "How to turn it back on" (Sensors & coverage at the source's
-/// row) and Dismiss (kept in `ui.toml` beside the Hardware support keys); then the weak line of a source that came
+/// dismiss for its reason, with the attention dot, "How to turn it back on" (Components with the rows of the
+/// components read through the source open at What Perfy reads, DEC-212) and Dismiss (kept in `ui.toml` beside the Hardware support keys); then the weak line of a source that came
 /// back. A dismissal is forgotten once its source is no longer off for that reason, so a later stop shows again.
 pub fn now_notices(ui: &mut egui::Ui, app: &mut App) {
     if !app.model.is_connected() {
@@ -372,11 +372,11 @@ pub fn now_notices(ui: &mut egui::Ui, app: &mut App) {
                 ui.horizontal(|ui| {
                     if ui
                         .button(open_label)
-                        .on_hover_text("Opens About at this source")
+                        .on_hover_text("Opens Components at what Perfy reads through this source")
                         .clicked()
                     {
-                        app.page = crate::ui::app::Page::About;
-                        crate::ui::pages::sensors::request_row_scroll(ui.ctx(), id);
+                        let ctx = ui.ctx().clone();
+                        crate::ui::pages::components::reveal_source(&ctx, app, id);
                     }
                     if ui
                         .button(DISMISS)

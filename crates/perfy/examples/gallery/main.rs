@@ -470,14 +470,54 @@ fn scenes() -> Vec<Scene> {
             "components",
             Full,
             "full",
-            "Components, one card per component of this PC with its inventory facts and live values",
+            "Components, one row per component of this PC with its device, key values and support chip, all closed",
+        ),
+        Scene {
+            actions: &[
+                Action::Click("Component: CPU"),
+                Action::Click("Component: BIOS and board"),
+            ],
+            ..scene(
+                Components,
+                "components",
+                Full,
+                "full-open",
+                "Components with BIOS and board and CPU open: Details, Live values, What Perfy reads",
+            )
+        },
+        Scene {
+            actions: &[Action::Click("Component: Battery")],
+            ..scene(
+                Components,
+                "components",
+                Laptop,
+                "laptop",
+                "Components on a laptop: the Battery row open with the battery's inventory facts",
+            )
+        },
+        Scene {
+            actions: &[Action::Click("Component: BIOS and board")],
+            ..scene(
+                Components,
+                "components",
+                NoBroker,
+                "no-broker",
+                "Components with the broker not running: partial rows with their reasons, BIOS and board open",
+            )
+        },
+        scene(
+            Components,
+            "components",
+            Empty,
+            "empty",
+            "Components on a new install (no inventory yet)",
         ),
         scene(
             Components,
             "components",
-            Laptop,
-            "laptop",
-            "Components on a laptop: the Battery card with the battery's inventory facts",
+            NotRunning,
+            "not-running",
+            "Components when the collector is not running",
         ),
         Scene {
             range: Some(RangePreset::Min15),
@@ -1937,7 +1977,7 @@ impl Gallery {
                 let readme = self.readme;
                 if let Some(app) = self.app.as_mut() {
                     if readme {
-                        // The README images show no support line on Now (Sensors keeps the assessment).
+                        // The README images show no support line on Now (Components keeps the assessment).
                         app.dismiss_support_for_screenshots();
                     }
                     app.page = page;
@@ -2653,9 +2693,9 @@ mod tests {
     }
 
     /// The README's generic machine has CPU facts (assessed Partial, not Not supported); Now's support line is
-    /// dismissed there, while Sensors & coverage keeps the assessment.
+    /// dismissed there, while Components keeps the assessment.
     #[test]
-    fn the_readme_dismisses_the_support_line_but_sensors_keeps_the_assessment() {
+    fn the_readme_dismisses_the_support_line_but_components_keep_the_assessment() {
         use egui_kittest::kittest::Queryable;
         let now = readme_twin("now");
         assert!(
@@ -2664,7 +2704,7 @@ mod tests {
                 .is_none(),
             "Now shows no hardware support line"
         );
-        let sensors = readme_twin("about");
+        let sensors = readme_twin("components");
         let cpu = sensors
             .query_all_by_label("CPU support")
             .next()
@@ -2672,7 +2712,7 @@ mod tests {
         assert_eq!(
             cpu.as_deref(),
             Some("Partial"),
-            "the card says Partial for the generic CPU"
+            "the CPU row says Partial for the generic CPU"
         );
         assert!(
             sensors

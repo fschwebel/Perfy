@@ -2,7 +2,7 @@
 //! mark follows the inventory's L3 facts (`cpu.pkg0.ccdC.l3_bytes`): the CCD with the strictly largest L3 reads
 //! "CCD 0 (V-Cache)"; with symmetric sizes, one CCD or no facts, no CCD is marked. The pages with a CCD name are Now
 //! (summary tile, CCD table, entity names, per-core table, heat-strip hover), History (legend, heat-strip hover) and
-//! Components (live values, L3 facts); Compare, Timeline, Sessions, Sensors & coverage and Explain name no CCD.
+//! Components (live values, L3 facts); Compare, Timeline, Sessions, About and Explain name no CCD.
 //!
 //! The data is a CPU of 2 CCDs of 8 cores with 2 SMT siblings each (CPU 2k and 2k + 1 on core k, CCD = core / 8),
 //! constant over the last 100 s of the committed trace.
@@ -151,6 +151,10 @@ fn harness_on(facts: &Facts, look: Look, page: &str) -> Harness<'static, App> {
         open(&mut h, page);
     }
     h.run();
+    // DEC-212: Components' rows are closed until clicked; the tests read their facts and values.
+    if page == "Components" {
+        open_component_rows(&mut h);
+    }
     h
 }
 

@@ -101,6 +101,9 @@ fn dropped_frames_show_in_about_not_in_the_side_bar() {
             value_of(&h, "Frames dropped"),
             "3 live frames dropped on this connection (the window fell behind)"
         );
+        // Stated once on the page: the health card keeps the configuration only.
+        let health = value_of(&h, "Health window");
+        assert!(!health.contains("frames"), "{health}");
     }
 }
 

@@ -879,13 +879,13 @@ fn why_on_an_advice_item_opens_its_lesson_in_both_themes() {
     }
 }
 
-/// A Hardware support row with a limitation has "Why?", which opens the lesson naming that row.
+/// A component with a limitation has "Why?" in its row's What Perfy reads (DEC-212), which opens the lesson naming
+/// that component.
 #[test]
 fn why_on_a_hardware_support_row_opens_its_lesson() {
     use perfy::ui::support::Component;
     let mut h = gallery_harness(DARK, 1280.0, |_| {}, None);
-    open(&mut h, "About");
-    tall(&mut h);
+    open_components(&mut h);
     let rows: Vec<Component> = Component::ALL
         .into_iter()
         .filter(|c| h.query_by_label(&format!("{} why", c.title())).is_some())

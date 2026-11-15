@@ -155,7 +155,7 @@ impl Page {
 pub const RETIRED_SENSORS_KEY: &str = "sensors";
 
 /// The page a stored [`RETIRED_SENSORS_KEY`] opens.
-pub const RETIRED_SENSORS_PAGE: Page = Page::About;
+pub const RETIRED_SENSORS_PAGE: Page = Page::Components;
 
 /// The digit keys of Ctrl+1 to Ctrl+9.
 const DIGITS: [egui::Key; 9] = [

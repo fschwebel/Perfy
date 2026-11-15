@@ -173,6 +173,38 @@ pub fn open(h: &mut Harness<'static, App>, page: &str) {
     h.run();
 }
 
+/// The names of the row buttons of Components (`Component: CPU`), in page order (DEC-212).
+pub fn component_rows(h: &Harness<'static, App>) -> Vec<String> {
+    let mut rows: Vec<(f32, String)> = h
+        .query_all_by_role(egui::accesskit::Role::Button)
+        .filter_map(|n| {
+            let label = egui_kittest::kittest::NodeT::accesskit_node(&n).label()?;
+            label
+                .starts_with("Component: ")
+                .then(|| (n.rect().top(), label.to_owned()))
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.into_iter().map(|(_, name)| name).collect()
+}
+
+/// Opens every row of Components, as a user clicks them (DEC-212: the rows are closed by default). Call it once,
+/// on a page whose rows are all closed.
+pub fn open_component_rows(h: &mut Harness<'static, App>) {
+    for name in component_rows(h) {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, &name)
+            .click();
+        h.run();
+    }
+}
+
+/// Opens Components, makes the window tall and opens every row.
+pub fn open_components(h: &mut Harness<'static, App>) {
+    open(h, "Components");
+    tall(h);
+    open_component_rows(h);
+}
+
 /// Opens Now's "n idle drives hidden" and "n idle adapters hidden" headers (UIR-21), scrolled to first as a user
 /// does, so that the rows of idle entities are in the tree.
 pub fn open_idle(h: &mut Harness<'static, App>) {

@@ -4,7 +4,7 @@
 //!
 //! [`assess`] is a pure function of what the window already receives ([`Input::from_model`]): each source's merged
 //! status and reason code, the catalogue's series (metric, source) and the inventory facts. No wire change. The card
-//! of Sensors & coverage and the line on Now draw it (`pages::support`). Every fact is read without indexing or
+//! of Components and the line on Now draw it (`pages::components`, `pages::support`). Every fact is read without indexing or
 //! unchecked arithmetic, and shown through `perfy_model::sanitize::text` (AGENTS.md §15).
 
 use crate::ui::source_names;
@@ -177,6 +177,9 @@ pub struct Row {
     /// The device it names from the inventory ("AMD Ryzen 9 9950X3D 16-Core Processor"); empty when none.
     pub device: String,
     pub lines: Vec<Line>,
+    /// The sources its rule asked, in the order asked, each once: what Components lists under "What Perfy reads"
+    /// (DEC-212). Not part of the hardware report.
+    pub sources: Vec<String>,
 }
 
 /// The card: one row per [`Component::ALL`].
@@ -263,8 +266,8 @@ impl Support {
             return None;
         }
         Some(format!(
-            "Hardware support: {}. Some readings are missing or unchecked on this computer; About says which and \
-             why.",
+            "Hardware support: {}. Some readings are missing or unchecked on this computer; Components says \
+             which and why.",
             limited.join(", ")
         ))
     }
@@ -546,13 +549,14 @@ struct Builder<'a> {
     component: Component,
     device: String,
     lines: Vec<Line>,
+    sources: Vec<String>,
     delivered: bool,
     absent: bool,
     not_supported: bool,
 }
 
 /// The component a source mainly reads, where an off source's line says why (the others name it in short).
-fn home(source: &str) -> Option<Component> {
+pub fn home(source: &str) -> Option<Component> {
     match source {
         "pawnio" => Some(Component::Board),
         "rmsdk" | "emi" | "pdh-cpu" => Some(Component::Cpu),
@@ -574,6 +578,7 @@ impl<'a> Builder<'a> {
             component,
             device: String::new(),
             lines: Vec::new(),
+            sources: Vec::new(),
             delivered: false,
             absent: false,
             not_supported: false,
@@ -588,8 +593,11 @@ impl<'a> Builder<'a> {
         });
     }
 
-    /// What `source` gives, without a line.
-    fn probe(&self, source: &str, wants: &dyn Fn(&str) -> bool) -> Got {
+    /// What `source` gives, without a line; the source is noted as one the rule asked.
+    fn probe(&mut self, source: &str, wants: &dyn Fn(&str) -> bool) -> Got {
+        if !self.sources.iter().any(|s| s == source) {
+            self.sources.push(source.to_owned());
+        }
         got(self.input, source, wants)
     }
 
@@ -686,6 +694,7 @@ impl<'a> Builder<'a> {
             state,
             device: self.device,
             lines: self.lines,
+            sources: self.sources,
         }
     }
 }
@@ -2139,7 +2148,7 @@ mod tests {
             s.notice().as_deref(),
             Some(
                 "Hardware support: CPU partial, GPU partial, Memory partial, Board sensors partial, Frame timing \
-             partial. Some readings are missing or unchecked on this computer; About says which and why."
+             partial. Some readings are missing or unchecked on this computer; Components says which and why."
             )
         );
     }

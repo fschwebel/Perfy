@@ -5,7 +5,7 @@
 //! deliver nothing with the reason, the frame state, and the process top-N of the latest tick.
 //!
 //! Where several sources measure one quantity on one entity, one row shows the preferred fresh source and its hover
-//! text the others (UIR-21, [`crate::ui::sources`]); a lasting disagreement is on Sensors & coverage, never here (DEC-127).
+//! text the others (UIR-21, [`crate::ui::sources`]); a lasting disagreement is on Components, never here (DEC-127).
 //!
 //! Detail rows have no sparkline (UIR-D5: trends are read in the summary tiles and History). The 15-minute
 //! minimum and maximum (UIR-26, [`Model::ring_stats`]) are columns of the GPU and storage tables and, with the
@@ -159,7 +159,7 @@ pub use crate::ui::tone::AGENT_SOURCES;
 pub const NEEDS_AGENT: &str = "Needs the Perfy agent";
 
 /// What the Frames tile and card say while PresentMon reports `NotPresent`: the setup's Frame timing component is
-/// not installed (Sensors & coverage says what installing it adds).
+/// not installed (Components says what installing it adds).
 pub const FRAME_TIMING_NOT_INSTALLED: &str = "Frame timing is not installed";
 
 /// What a line of a broker source says when the status does not list it: the service lists the broker's sources
@@ -365,7 +365,7 @@ pub fn expected_absence(model: &Model, source: &str) -> bool {
 pub fn left_to_line(model: &Model, info: &SeriesInfo) -> bool {
     use crate::ui::tone::Standing;
     // DEC-202: an ACPI thermal zone is left out while a CPU temperature is read (which sensor a zone reads is the
-    // firmware's choice); Sensors & coverage says so.
+    // firmware's choice); Components says so.
     if info.metric() == crate::ui::model::THERMAL_ZONE && model.reads_cpu_temperature() {
         return true;
     }
@@ -939,7 +939,7 @@ pub(super) fn frame_state_text(model: &Model) -> Option<String> {
 }
 
 /// Whether `source` is a vendor device the PC does not have (the service found none, `NotPresent`): Now says nothing
-/// about it, the absence stays on Sensors & coverage (H2-16; an NZXT Kraken line on a PC with an air cooler).
+/// about it, the absence stays on Components (H2-16; an NZXT Kraken line on a PC with an air cooler).
 fn device_not_present(model: &Model, source: &str) -> bool {
     source == "kraken"
         && model
@@ -2577,7 +2577,7 @@ fn state_cell(ui: &mut egui::Ui, model: &Model, info: &SeriesInfo, row_name: &st
     let status = model.source_status(source);
     let word = status.map(crate::ui::pages::sensors::status_word);
     let fresh_text = freshness_text(model, info);
-    // BC-480: the tone of the source's state, as its absence line and its Sensors & coverage dot.
+    // BC-480: the tone of the source's state, as its absence line and its dot in About's Sources table.
     let colour = crate::ui::tone::row_tone(model, info).colour(ui);
     // A text that already names the source (`no_sample_text`) is not followed by it again.
     let short = match word {

@@ -1,7 +1,8 @@
-//! The Perfy health section of Sensors & coverage (ui-review-2026-10-06.md UIR-34, wireframe §4.4): the service's
-//! build, protocol and uptime, the collector's own cost and database size (`Diagnostics`), the counters of the wire v3
-//! `Health` request (failed writes, dropped analytics seconds, refused reports, frame-timing losses, free pages),
-//! and the window's own dropped frames and the configuration flag. Over protocol 2 the counters are replaced by the
+//! The Perfy health card of About (ui-review-2026-10-06.md UIR-34, wireframe §4.4; Sensors & coverage before
+//! DEC-212): the service's build, protocol and uptime, the collector's own cost and database size (`Diagnostics`),
+//! the counters of the wire v3 `Health` request (failed writes, dropped analytics seconds, refused reports,
+//! frame-timing losses, free pages), and the configuration flag (the window's dropped live frames are About's
+//! Diagnostics card). Over protocol 2 the counters are replaced by the
 //! "older service" sentence. Not shown yet: database growth per day and gaps of the last 7 days by cause (they need
 //! a stored history the wire does not carry).
 //!
@@ -205,7 +206,7 @@ pub fn counter_lines(
     out
 }
 
-/// The Perfy health card (one call from `sensors::show`).
+/// The Perfy health card (one call from `sensors::about_cards`).
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let older = match &app.model.connection {
         crate::ui::model::Connection::Connected { ack, .. } => Some(older_service(ack, 3, WHAT)),
@@ -272,21 +273,14 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             let line = advice_line(a, &p, app.clock.now_utc());
             widgets::named_value(ui, "Health advice", &line, false);
         }
+        // The sentence itself is the Sources card's (`sensors::CONFIG_REJECTED`, LUI-48). The window's dropped live
+        // frames are the Diagnostics card's, on the same page since DEC-212 (one statement per page).
         let config = match &app.model.status {
-            // The sentence itself is the Sources card's (`sensors::CONFIG_REJECTED`, LUI-48).
             Some(s) if s.config_error => "config.toml rejected (see Configuration below)",
-            Some(_) => "configuration Ok",
-            None => "configuration not known yet",
+            Some(_) => "Configuration Ok",
+            None => "Configuration not known yet",
         };
-        widgets::named_value(
-            ui,
-            "Health window",
-            &format!(
-                "Live frames dropped on this connection {}; {config}",
-                p.number(app.model.lagged_frames as f64, 0)
-            ),
-            false,
-        );
+        widgets::named_value(ui, "Health window", config, false);
     });
     ui.add_space(8.0);
 }

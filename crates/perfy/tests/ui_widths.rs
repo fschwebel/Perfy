@@ -447,3 +447,25 @@ fn now_tables_take_their_wide_form_back_when_they_fit_again() {
     );
     assert_eq!(common::layout::faults(&h), Vec::<String>::new());
 }
+
+/// DEC-212: Components with every row open (Details, Live values, What Perfy reads) fits the narrowest window in
+/// both themes: no sibling overlap, nothing past the window or under the page's scroll bar.
+#[test]
+fn components_with_every_row_open_fits_the_narrowest_window() {
+    let mut found = Vec::new();
+    for look in [common::DARK, common::LIGHT] {
+        for &w in &NARROWEST {
+            let mut h = harness_in(Data::Machine, Page::Components, w, 1.0, look);
+            h.set_size(egui::vec2(w, 8000.0));
+            h.run_steps(3);
+            common::open_component_rows(&mut h);
+            h.run_steps(3);
+            assert!(!common::component_rows(&h).is_empty(), "rows at {w}");
+            let under = under_the_scroll_bar(&h).unwrap_or_default();
+            for f in common::layout::faults(&h).into_iter().chain(under) {
+                found.push(format!("({w}, {:?}): {f}", look.theme));
+            }
+        }
+    }
+    assert_none(&found);
+}

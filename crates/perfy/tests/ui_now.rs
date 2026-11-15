@@ -38,7 +38,7 @@ fn every_vendor_series_shows_its_last_value_with_its_unit_in_both_themes() {
         let mut checked = 0;
         for info in app.model.series.values() {
             // The session's values are in the session line (`the_session_line_names_the_foreground_and_game_mode`);
-            // the classifier's labels are in the limiter line and the collector's own cost in Sensors & coverage
+            // the classifier's labels are in the limiter line and the collector's own cost in About
             // (UIR-11: no Other card).
             if matches!(
                 info.domain,
@@ -606,8 +606,7 @@ fn the_components_gpu_card_lists_the_discrete_gpu_first() {
             scenario_source(series).with_inventory(inventory.clone()),
             look,
         );
-        open(&mut h, "Components");
-        tall(&mut h);
+        open_components(&mut h);
         let captions = h.state().model.series.values().map(|s| s.caption());
         let (intel, nvidia): (Vec<String>, Vec<String>) =
             captions.partition(|c| c.contains("Intel"));
@@ -3448,7 +3447,7 @@ fn a_missing_agent_is_said_once_with_the_start_button() {
             value_of(&h, "GPU temperatures, power, clocks and fan"),
             NEEDS_AGENT
         );
-        // The Start button of Sensors & coverage, with the same pending rule.
+        // The Start button of About's Agent card, with the same pending rule.
         h.get_by_label("Start Perfy agent").click();
         h.run();
         assert!(
@@ -3885,18 +3884,19 @@ fn one_row_per_quantity_lists_the_other_source_on_hover() {
     }
 }
 
-/// The values of the disagreement rows of Sensors & coverage ("Source comparison: <quantity>").
+/// The values of the disagreement lines of Components, in the open rows' What Perfy reads (DEC-212; "Source
+/// comparison: <quantity>").
 fn disagreements(
     h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>,
 ) -> Vec<(String, String)> {
-    open(h, "About");
+    open_components(h);
     h.query_all_by_label_contains("Source comparison: ")
         .filter_map(|n| Some((n.accesskit_node().label()?, n.value()?)))
         .collect()
 }
 
-/// DEC-127 (R26-F, Y-11, LA-04): a lasting gap between two sources of one quantity is reported on Sensors & coverage
-/// with both sources and both values, never on Now: the fixture's VRAM sources (ADLX 10.8 GiB against PDH 1.3 GiB)
+/// DEC-127 (R26-F, Y-11, LA-04): a lasting gap between two sources of one quantity is reported on Components, under
+/// the component it belongs to, with both sources and both values, never on Now: the fixture's VRAM sources (ADLX 10.8 GiB against PDH 1.3 GiB)
 /// differ; its Tctl sources (less than 3 °C apart) do not, but PawnIO's 5 °C higher do. In both themes.
 #[test]
 fn a_lasting_gap_is_reported_on_sensors_and_never_on_now() {
@@ -3974,7 +3974,7 @@ fn with_adlx_gpu_value(
 }
 
 /// BC-300: the integrated GPU's VRAM in use as 0.1.143 read it (ADLX 3 MiB, PDH 3 526 656 B, both
-/// shown as "3 MiB") is not a disagreement on Sensors & coverage, in both themes; 64 MiB is above ADLX's whole MiB.
+/// shown as "3 MiB") is not a disagreement on Components, in both themes; 64 MiB is above ADLX's whole MiB.
 #[test]
 fn vram_sources_within_their_tolerance_are_not_reported() {
     let trace = with_adlx_gpu_value(fixture_trace(), ("gpu.vram.used", "adlx"), 3_145_728.0);

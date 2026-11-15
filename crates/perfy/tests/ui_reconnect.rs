@@ -285,7 +285,7 @@ fn a_replay_that_never_catches_up_reads_stale_after_the_start_up_window() {
     assert!(workload(&h).contains("stale"), "{}", workload(&h));
 }
 
-/// The health counters of Sensors & coverage belong to a connection: a request made within the last 5 s over the
+/// The health counters of About belong to a connection: a request made within the last 5 s over the
 /// previous connection does not keep the new connection from asking (it showed no counters for up to 5 s).
 #[test]
 fn a_new_connection_asks_for_the_health_counters_at_once() {

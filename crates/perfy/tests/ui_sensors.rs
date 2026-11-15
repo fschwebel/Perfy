@@ -1,4 +1,4 @@
-//! Behaviour tests of Sensors & coverage with the vendor sources (M5.12), through AccessKit, in dark and light
+//! Behaviour tests of About and of the vendor runtimes on Components, with the vendor sources (M5.12), through AccessKit, in dark and light
 //! themes: the agent card and its start offer (injected local facts: no test starts a program), the AMD runtime
 //! trust lines (DEC-101), the PawnIO exposure line, and the statuses of the vendor sources.
 
@@ -86,7 +86,8 @@ fn status(no_agent: bool) -> StatusReply {
     }
 }
 
-/// A harness on Components over `source` with `local`: the inventory moved there from Sensors & coverage (D15).
+/// A harness on Components over `source` with `local`, every row open, in a tall window: the inventory (D15), and
+/// since DEC-212 the vendor runtimes and drivers under the GPU and the board sensors.
 fn components(
     source: impl DataSource + 'static,
     look: Look,
@@ -98,11 +99,11 @@ fn components(
         Box::new(local),
     ));
     h.run();
-    open(&mut h, "Components");
+    open_components(&mut h);
     h
 }
 
-/// A harness on Sensors & coverage over `source` with `local`.
+/// A harness on About over `source` with `local`.
 fn sensors(
     source: impl DataSource + 'static,
     look: Look,
@@ -198,7 +199,7 @@ fn the_agent_is_not_offered_when_missing_elevated_or_already_running() {
 #[test]
 fn the_amd_runtime_trust_and_pawnio_lines_show_the_local_checks() {
     for look in [DARK, LIGHT] {
-        let h = sensors(
+        let h = components(
             trace_source().with_status(status(false)),
             look,
             FixedLocal::new(facts(AgentOffer::Available)),
@@ -236,7 +237,13 @@ fn an_accepted_runtime_is_plain_and_a_rejected_configuration_is_a_warning() {
         );
         tall(&mut h);
         let v = visuals(&h);
-        assert_eq!(text_colour(&h, "atiadlxx.dll trust"), v.text_color());
+        // DEC-212: the runtimes are under the GPU on Components, the configuration on About.
+        let runtimes = components(
+            trace_source().with_status(rejected.clone()),
+            look,
+            FixedLocal::new(facts(AgentOffer::Available)),
+        );
+        assert_eq!(text_colour(&runtimes, "atiadlxx.dll trust"), v.text_color());
         assert_eq!(
             dot_before(&h, "Configuration"),
             Some(Tone::Attention.colour_in(&v))
@@ -258,7 +265,7 @@ fn refused_missing_and_exposed_states_are_named() {
         nvml: NvmlState::Refused("version resource \u{202e}cut\u{7}".to_owned()),
         pawnio: PawnioCheck::opened(Exposure::Exposed),
     });
-    let mut h = sensors(trace_source(), DARK, local);
+    let mut h = components(trace_source(), DARK, local);
     tall(&mut h);
     assert_eq!(
         value_of(&h, "amdadlx64.dll trust"),
@@ -287,7 +294,7 @@ fn refused_missing_and_exposed_states_are_named() {
 #[test]
 fn the_nvml_line_names_its_version_or_its_absence_in_both_themes() {
     for look in [DARK, LIGHT] {
-        let mut h = sensors(
+        let mut h = components(
             trace_source(),
             look,
             FixedLocal::new(facts(AgentOffer::Available)),
@@ -301,7 +308,7 @@ fn the_nvml_line_names_its_version_or_its_absence_in_both_themes() {
             text_colour(&h, "nvml.dll version"),
             visuals(&h).text_color()
         );
-        let h = sensors(trace_source(), look, FixedLocal::default());
+        let h = components(trace_source(), look, FixedLocal::default());
         assert_eq!(
             value_of(&h, "nvml.dll version"),
             "not installed (no NVIDIA display driver)"
@@ -323,7 +330,7 @@ fn a_privileged_window_s_pawnio_line_is_not_checked_in_both_themes() {
         })
     };
     for look in [DARK, LIGHT] {
-        let mut h = sensors(trace_source(), look, with(PawnioCheck::Privileged));
+        let mut h = components(trace_source(), look, with(PawnioCheck::Privileged));
         tall(&mut h);
         let line = value_of(&h, "PawnIO device");
         assert_eq!(line, PAWNIO_NOT_CHECKED);
@@ -334,7 +341,7 @@ fn a_privileged_window_s_pawnio_line_is_not_checked_in_both_themes() {
             exposure: Exposure::NotExposed,
             unclassified: Some("OpenProcessToken failed: Win32 error 5".to_owned()),
         };
-        let h = sensors(trace_source(), look, with(unclassified));
+        let h = components(trace_source(), look, with(unclassified));
         assert_eq!(
             value_of(&h, "PawnIO device"),
             "closed to this account (only administrators can open it) (this window's rights could not be \
@@ -364,7 +371,12 @@ fn vendor_source_statuses_carry_their_reasons() {
         "{pawnio}"
     );
     assert!(value_of(&h, "rmsdk reason").starts_with("The Perfy broker service is not running"));
-    // Without System32 facts (the default fixed facts), the page says so.
+    // Without System32 facts (the default fixed facts), Components says so under the GPU.
+    let h = components(
+        trace_source().with_status(status(true)),
+        LIGHT,
+        FixedLocal::default(),
+    );
     assert_eq!(
         value_of(&h, "AMD runtimes"),
         "not checked (System32 not found)"
@@ -533,7 +545,7 @@ fn the_fixture_sources_are_listed_with_their_metrics() {
     }
 }
 
-/// UIR-11: the collector's own cost (`self.*`, formerly on Now's Other card) is listed on Sensors & coverage.
+/// UIR-11: the collector's own cost (`self.*`, formerly on Now's Other card) is listed on About.
 #[test]
 fn the_collector_process_cost_is_listed() {
     let mut trace = trace();
@@ -625,7 +637,7 @@ fn the_sources_table_fits_the_window() {
     }
 }
 
-/// LB-11 (LA-22): each card of Sensors & coverage ended at its own content (Storage at 639 px, Collector process
+/// LB-11 (LA-22): each card of About (Sensors & coverage before DEC-212) ended at its own content (Storage at 639 px, Collector process
 /// at 552 px, Perfy health at 1 478 px of a 1600 px window). Every card frame (`Card: <title>`) now spans the page:
 /// one left and one right edge, at two window widths, in both themes.
 #[test]
@@ -645,7 +657,7 @@ fn the_cards_of_sensors_and_coverage_share_one_right_edge() {
                 .collect();
             let titles: Vec<&str> = cards.iter().map(|(t, _)| t.as_str()).collect();
             for title in [
-                "Card: Hardware support",
+                "Card: Version and licence",
                 "Card: Perfy health",
                 "Card: Sources",
             ] {
@@ -667,7 +679,7 @@ fn the_cards_of_sensors_and_coverage_share_one_right_edge() {
     }
 }
 
-/// Sensors & coverage over the wide statuses, with the local checks, in a window `width` points wide.
+/// About over the wide statuses, with the local checks, in a window `width` points wide.
 fn narrow_sensors(width: f32, look: Look) -> egui_kittest::Harness<'static, perfy::ui::app::App> {
     let app = app_with_local(
         Box::new(InlineFeed::new(trace_source().with_status(wide_status()))),
@@ -903,7 +915,7 @@ fn a_long_inventory_value_fits_the_window() {
 /// BC-137, same class: the runtime trust lines of the local checks wrap inside the window.
 #[test]
 fn the_local_check_lines_fit_the_window() {
-    let h = sensors(
+    let h = components(
         trace_source().with_status(status(true)),
         DARK,
         FixedLocal::new(facts(AgentOffer::Available)),
@@ -1341,23 +1353,36 @@ fn the_local_checks_run_on_a_worker_and_show_checking() {
     for look in [DARK, LIGHT] {
         let gate = Arc::new(Mutex::new(()));
         let held = gate.lock().expect("gate");
-        let mut h = sensors(
+        let mut h = components(
             trace_source().with_status(status(true)),
             look,
             FixedLocal::gated(facts(AgentOffer::Available), Arc::clone(&gate)),
         );
         assert_eq!(
-            value_of(&h, "Local checks"),
+            value_of(
+                &h,
+                &perfy::ui::pages::components::checking_name(perfy::ui::support::Component::Gpu)
+            ),
             perfy::ui::pages::sensors::CHECKING
         );
         assert!(h.query_by_label("amdadlx64.dll trust").is_none());
         drop(held);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while has_value(&h, "Local checks") && Instant::now() < deadline {
+        while has_value(
+            &h,
+            &perfy::ui::pages::components::checking_name(perfy::ui::support::Component::Gpu),
+        ) && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(10));
             h.run();
         }
-        assert!(!has_value(&h, "Local checks"), "the check ended");
+        assert!(
+            !has_value(
+                &h,
+                &perfy::ui::pages::components::checking_name(perfy::ui::support::Component::Gpu)
+            ),
+            "the check ended"
+        );
         assert!(h.query_by_label("amdadlx64.dll trust").is_some());
     }
 }
@@ -1554,7 +1579,7 @@ fn a_gpu_of_unknown_kind_does_not_hide_the_others() {
 }
 
 /// NVML-UI (CP.1, R26-F03): the agent's merged GPU status is Degraded when the NVIDIA source is refused while the AMD
-/// one runs; Sensors & coverage lists the NVIDIA source with that status, its reason and the agent's detail, in the
+/// one runs; About lists the NVIDIA source with that status, its reason and the agent's detail, in the
 /// warning tone, and an AMD-only machine's NVIDIA source (Ok, no series) is not flagged as a silent source. In both
 /// themes.
 #[test]
@@ -1643,7 +1668,7 @@ fn the_storage_card_keeps_its_shape_when_its_counters_gain_digits() {
 }
 
 /// DEC-134 (P3b, Y-05): a session without an agent is a warning in one place, the banner of Now where the Start
-/// button is; the Agent card of Sensors & coverage states it in neutral, in both themes.
+/// button is; the Agent card of About states it in neutral, in both themes.
 #[test]
 fn the_no_agent_state_is_yellow_on_now_and_neutral_on_sensors() {
     for look in [DARK, LIGHT] {

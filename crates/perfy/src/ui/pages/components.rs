@@ -1,21 +1,46 @@
-//! Components (docs/design/ui.md section 3.6, UIR-44; DEC-134 P6 B): what is in this PC. One card per component, in the
-//! order of the inventory groups (BIOS and board, CPU, Memory, GPU, Display, Storage, Network, Battery, Cooling, OS,
-//! Other), each headed by the inventory facts of its group, which moved here from Sensors & coverage, and followed by the
-//! component's live values (the latest value and the 15-minute minimum and maximum) and, for the drives, their
-//! health. Sensors & coverage keeps the sources, the coverage and Perfy's own health.
+//! Components (docs/design/ui.md section 3.6; DEC-212, DEC-134 P6 B, UIR-44): the one page about the hardware. A
+//! summary line on top ("9 components · Perfy reads 7 fully · BIOS and board partial"), then one compact row per
+//! component in the order of the inventory groups (BIOS and board, CPU, Memory, GPU, Display, Frame timing, Storage,
+//! Network, Battery, Cooling, OS, Other), closed by default (layout L1, the Advice page's pattern, DEC-210): its icon,
+//! name, the device the inventory names, two or three key live values (the rules of Now, LC-02) and its support chip
+//! (Supported, Partial, Not supported, Off, Not checked; `ui::support`, DEC-151); a component with a limitation shows
+//! its one-line reason under the row. A row opens in place to three sections: Details (the inventory facts of its
+//! group), Live values (the latest value and the 15-minute minimum and maximum, LV-05, LV-09, LC-10, with the drives'
+//! health) and What Perfy reads (`reads`: the support lines, the sources, the vendor runtimes and drivers, the sources
+//! that differ). Which rows are open is kept in ui.toml (`[sections] component_<key>`). The Hardware support card's
+//! "Copy these lines", invitation and "Save the report" close the page (`pages::support::report_card`).
 //!
-//! Everything is on the wire already (the inventory and the live series): no collector or wire change. The page draws
-//! with no connection, no inventory, no series and any value (a dash for a value that is not a finite number).
+//! Frame timing (PresentMon) is a row of its own, after Display: it is not an inventory group, but the support
+//! assessment judges it as a component with its own state and limitation, and Now's Hardware support line names it
+//! ("Frame timing partial"), so its row is where that line leads.
+//!
+//! Everything is on the wire already (the inventory, the status and the live series): no collector or wire change.
+//! The page draws with no connection, no inventory, no status, no series, unknown source codes and any value (a dash
+//! for a value that is not a finite number).
 
-use crate::ui::app::App;
+mod reads;
+mod row;
+mod values;
+
+pub use reads::{
+    SHOW_IN_SOURCES, check_again_name, checking_name, link_name, off_prefix, reason_name,
+    status_name,
+};
+pub use row::{button_name, limitation_name, values_name};
+
+use crate::ui::app::{App, Page};
 use crate::ui::device_names::DeviceNames;
 use crate::ui::format::FormatProfile;
+use crate::ui::icons;
+use crate::ui::kit;
 use crate::ui::model::{Domain, Model, SeriesInfo};
 use crate::ui::pages::now;
 use crate::ui::pages::sensors::{self, InventoryRow};
+use crate::ui::support::{self, Component, State};
 use crate::ui::tone::Tone;
 use crate::ui::widgets;
 use eframe::egui::{self, RichText};
+use std::collections::BTreeMap;
 
 /// Which live series a component shows.
 type Pick = fn(&SeriesInfo) -> bool;
@@ -38,6 +63,11 @@ fn gpu(s: &SeriesInfo) -> bool {
     s.domain == Domain::Gpu && !s.metric().starts_with("gpu.proc.")
 }
 
+/// The frame rate and frame times of the game in the foreground (PresentMon).
+fn frames(s: &SeriesInfo) -> bool {
+    s.domain == Domain::Frames
+}
+
 fn storage(s: &SeriesInfo) -> bool {
     s.domain == Domain::Disk
 }
@@ -55,27 +85,441 @@ fn facts_only(_: &SeriesInfo) -> bool {
     false
 }
 
-/// The sections, in page order: the title (an inventory group, or "Cooling" which has no facts) and its live series.
-/// Battery has facts only (DEC-168: its series stay in Measurements), and only on a computer with a battery
-/// ([`sensors::has_battery`]); without one its facts stay in Other.
-const SECTIONS: [(&str, Pick); 11] = [
-    ("BIOS and board", board),
-    ("CPU", cpu),
-    ("Memory", memory),
-    ("GPU", gpu),
-    ("Display", facts_only),
-    ("Storage", storage),
-    ("Network", network),
-    (sensors::BATTERY_GROUP, facts_only),
-    ("Cooling", cooling),
-    ("OS", facts_only),
-    ("Other", facts_only),
+/// One component of the page.
+pub struct Section {
+    /// Its name: an inventory group, "Frame timing" or "Cooling".
+    pub title: &'static str,
+    /// Its key in ui.toml's `[sections]` (`component_<key>`).
+    pub key: &'static str,
+    glyph: char,
+    pick: Pick,
+    /// The component of the support assessment it shows; `None` for Display, OS and Other.
+    pub support: Option<Component>,
+}
+
+const fn section(
+    title: &'static str,
+    key: &'static str,
+    glyph: char,
+    pick: Pick,
+    support: Option<Component>,
+) -> Section {
+    Section {
+        title,
+        key,
+        glyph,
+        pick,
+        support,
+    }
+}
+
+/// The components, in page order. Battery has facts only (DEC-168: its series stay in Measurements, its charge is
+/// the row's key value), and only on a computer with a battery ([`sensors::has_battery`]); without one its facts
+/// stay in Other.
+pub const SECTIONS: [Section; 12] = [
+    section(
+        "BIOS and board",
+        "bios_and_board",
+        icons::CIRCUIT_BOARD,
+        board,
+        Some(Component::Board),
+    ),
+    section("CPU", "cpu", icons::CPU, cpu, Some(Component::Cpu)),
+    section(
+        "Memory",
+        "memory",
+        icons::MEMORY_STICK,
+        memory,
+        Some(Component::Memory),
+    ),
+    section("GPU", "gpu", icons::MICROCHIP, gpu, Some(Component::Gpu)),
+    section("Display", "display", icons::MONITOR, facts_only, None),
+    section(
+        "Frame timing",
+        "frame_timing",
+        icons::TIMER,
+        frames,
+        Some(Component::Frames),
+    ),
+    section(
+        "Storage",
+        "storage",
+        icons::HARD_DRIVE,
+        storage,
+        Some(Component::Storage),
+    ),
+    section(
+        "Network",
+        "network",
+        icons::NETWORK,
+        network,
+        Some(Component::Network),
+    ),
+    section(
+        sensors::BATTERY_GROUP,
+        "battery",
+        icons::BATTERY,
+        facts_only,
+        Some(Component::Battery),
+    ),
+    section(
+        "Cooling",
+        "cooling",
+        icons::FAN,
+        cooling,
+        Some(Component::Cooler),
+    ),
+    section("OS", "os", icons::APP_WINDOW, facts_only, None),
+    section("Other", "other", icons::BOXES, facts_only, None),
 ];
 
+/// The section of the support component `c`.
+pub fn section_of(c: Component) -> Option<&'static Section> {
+    SECTIONS.iter().find(|s| s.support == Some(c))
+}
+
+/// The ui.toml key of a row's open state in `[sections]`: `component_cpu`.
+pub fn open_key(section: &Section) -> String {
+    format!("component_{}", section.key)
+}
+
+/// The accessible name of the summary line.
+pub const SUMMARY: &str = "Components summary";
+
+/// Where a request to show the page asks it to scroll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// The row itself.
+    Row,
+    /// Its What Perfy reads section.
+    Reads,
+}
+
+/// The key of a request to scroll to a row or its What Perfy reads section.
+fn scroll_id() -> egui::Id {
+    egui::Id::new("perfy-components-scroll")
+}
+
+/// Shows Components with the rows of `open` open, scrolled to `focus` at `part` (Now's Hardware support line, the
+/// off notice). The rows are stored open, as a click on them would.
+pub fn reveal(
+    ctx: &egui::Context,
+    app: &mut App,
+    open: &[Component],
+    focus: Component,
+    part: Part,
+) {
+    for c in open.iter().chain(std::iter::once(&focus)) {
+        if let Some(s) = section_of(*c) {
+            app.section_record(&open_key(s), true);
+        }
+    }
+    app.save_prefs();
+    app.page = Page::Components;
+    ctx.data_mut(|d| d.insert_temp(scroll_id(), Some((focus, part))));
+}
+
+/// Shows Components at the component(s) Perfy reads through source `id`, with What Perfy reads open on its home
+/// component (DEC-166, DEC-212: Now's off notice): PawnIO opens Board sensors and every component whose rule asks it
+/// (the CPU and the memory where it reads them), the Ryzen Master SDK the CPU.
+pub fn reveal_source(ctx: &egui::Context, app: &mut App, id: &str) {
+    let assessed = support::assess(&support::Input::from_model(&app.model));
+    let users: Vec<Component> = assessed
+        .rows
+        .iter()
+        .filter(|r| r.sources.iter().any(|s| s == id))
+        .map(|r| r.component)
+        .collect();
+    let focus = support::home(id)
+        .or_else(|| users.first().copied())
+        .unwrap_or(Component::Cpu);
+    reveal(ctx, app, &users, focus, Part::Reads);
+}
+
+/// The summary line: "9 components · Perfy reads 7 fully · BIOS and board partial · off: Cooling"; the count is of the
+/// rows with a support state other than None (no such device); "Not checked now: CPU, ..." when nothing could be
+/// checked.
+pub fn summary(rows: &[(&Section, Option<&support::Row>)]) -> String {
+    let judged: Vec<(&Section, &support::Row)> = rows
+        .iter()
+        .filter_map(|(s, r)| r.map(|r| (*s, r)))
+        .filter(|(_, r)| r.state != State::Absent)
+        .collect();
+    let named = |state: State| -> Vec<&str> {
+        judged
+            .iter()
+            .filter(|(_, r)| r.state == state)
+            .map(|(s, _)| s.title)
+            .collect()
+    };
+    if !judged.is_empty() && judged.iter().all(|(_, r)| r.state == State::NotChecked) {
+        return format!("Not checked now: {}", named(State::NotChecked).join(", "));
+    }
+    let mut parts = vec![
+        format!(
+            "{} {}",
+            judged.len(),
+            if judged.len() == 1 {
+                "component"
+            } else {
+                "components"
+            }
+        ),
+        format!(
+            "Perfy reads {} fully",
+            judged
+                .iter()
+                .filter(|(_, r)| r.state == State::Supported)
+                .count()
+        ),
+    ];
+    for (s, r) in &judged {
+        if r.state.is_limit() {
+            parts.push(format!(
+                "{} {}",
+                s.title,
+                r.state.word().to_ascii_lowercase()
+            ));
+        }
+    }
+    for (state, label) in [(State::Off, "off"), (State::NotChecked, "not checked now")] {
+        let names = named(state);
+        if !names.is_empty() {
+            parts.push(format!("{label}: {}", names.join(", ")));
+        }
+    }
+    parts.join(" \u{b7} ")
+}
+
+/// The chip of a support state: Partial and Not supported in the warning tone (only they draw attention), the others
+/// neutral; none for None (no such device).
+pub fn chip(state: State) -> Option<(&'static str, kit::Tone)> {
+    match state {
+        State::Absent => None,
+        State::Partial | State::NotSupported => Some((state.word(), kit::Tone::Warn)),
+        State::Supported | State::Off | State::NotChecked => {
+            Some((state.word(), kit::Tone::Neutral))
+        }
+    }
+}
+
+/// The one-line reason under a row: the first limitation line of a Partial or Not supported component, the first
+/// off line of an Off one; `None` otherwise. The bool says whether it is a limitation.
+pub fn reason(row: &support::Row) -> Option<(&str, bool)> {
+    if row.state.is_limit() {
+        return row
+            .lines
+            .iter()
+            .find(|l| l.kind.is_limit())
+            .map(|l| (l.text.as_str(), true));
+    }
+    if row.state == State::Off {
+        return row
+            .lines
+            .iter()
+            .find(|l| l.kind == support::LineKind::Off)
+            .map(|l| (l.text.as_str(), false));
+    }
+    None
+}
+
+/// The device a row names: the support assessment's, else the inventory's display or Windows edition.
+fn device(
+    section: &Section,
+    srow: Option<&support::Row>,
+    facts: Option<&BTreeMap<String, String>>,
+) -> String {
+    if let Some(r) = srow.filter(|r| !r.device.is_empty()) {
+        return r.device.clone();
+    }
+    let fact = |key: &str| crate::ui::facts::fact(facts, key).map(str::to_owned);
+    let text = match section.title {
+        "Display" => fact("display.0.name"),
+        "OS" => match (fact("os.edition"), fact("os.version")) {
+            (Some(e), Some(v)) => Some(format!("{e} {v}")),
+            (e, v) => e.or(v),
+        },
+        _ => None,
+    };
+    text.map(|t| perfy_model::sanitize::text(&t, 120))
+        .unwrap_or_default()
+}
+
+/// The accessible name of a row's device: the support card's (`CPU hardware`), else `<name> device`.
+fn device_name(section: &Section) -> String {
+    match section.support {
+        Some(c) => crate::ui::pages::support::device_name(c),
+        None => format!("{} device", section.title),
+    }
+}
+
+/// The text of a row's open Details without inventory facts.
+pub const NO_FACTS: &str = "The inventory lists nothing for this component.";
+
+/// The text of a row's open Live values without any.
+pub const NO_VALUES: &str = "No live values.";
+
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
-    let (model, profile) = (&app.model, &app.profile);
     ui.heading("Components");
-    let groups = match &model.inventory {
+    // The vendor runtimes and the PawnIO device under What Perfy reads (DEC-212).
+    let checking = sensors::local_checks(ui.ctx(), app);
+    let scroll: Option<(Component, Part)> = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<Option<(Component, Part)>>(scroll_id()))
+        .flatten();
+    let (toggled, asked) = list(ui, app, checking, scroll);
+    ui.add_space(8.0);
+    crate::ui::pages::support::report_card(ui, app);
+    for key in toggled {
+        let open = app.view.sections.get(&key).copied().unwrap_or(false);
+        app.section_record(&key, !open);
+        app.save_prefs();
+    }
+    reads::apply(ui, app, asked);
+}
+
+/// The inventory line, the summary and the rows; returns the keys of the rows clicked and what a click in an open
+/// row asked.
+fn list(
+    ui: &mut egui::Ui,
+    app: &App,
+    checking: bool,
+    scroll: Option<(Component, Part)>,
+) -> (Vec<String>, reads::Asked) {
+    let model = &app.model;
+    let assessed = support::assess(&support::Input::from_model(model));
+    let groups = inventory_line(ui, model, &app.profile);
+    if !model.is_connected() {
+        ui.label(
+            RichText::new(crate::ui::pages::support::disconnected_line(
+                model.status.is_some(),
+            ))
+            .weak(),
+        );
+    }
+    // The rows drawn: a component with facts, values or a support state other than None. The battery is the
+    // exception: without its facts (DEC-168: `battery.count` above 0) a battery Perfy could not check is no row,
+    // since a desktop has none.
+    let devices = DeviceNames::from_snapshot(model.inventory.as_ref().and_then(Option::as_ref));
+    let mut drawn: Vec<Drawn<'_>> = Vec::new();
+    for section in &SECTIONS {
+        let facts: Vec<InventoryRow> = groups
+            .iter()
+            .find(|(g, _)| *g == section.title)
+            .map_or_else(Vec::new, |(_, rows)| rows.clone());
+        let series = live_series(model, &devices, section.pick);
+        let srow = section.support.and_then(|c| assessed.row(c));
+        let present = srow.is_some_and(|r| {
+            r.state != State::Absent
+                && !(r.component == Component::Battery && r.state == State::NotChecked)
+        });
+        if facts.is_empty() && series.is_empty() && !present {
+            continue;
+        }
+        drawn.push(Drawn {
+            section,
+            facts,
+            series,
+            srow,
+        });
+    }
+    let rows: Vec<(&Section, Option<&support::Row>)> =
+        drawn.iter().map(|d| (d.section, d.srow)).collect();
+    widgets::named_value(ui, SUMMARY, &summary(&rows), false);
+    ui.add_space(8.0);
+    // DEC-157: the lesson of Know your PC behind each component with something to explain.
+    let inputs = crate::ui::pages::learn::Inputs::of(app);
+    let machine = inputs.machine();
+    let lessons = crate::ui::learn::catalogue();
+    let why: BTreeMap<Component, String> = assessed
+        .rows
+        .iter()
+        .filter(|r| support::explains(r))
+        .filter_map(|r| {
+            let lesson = lessons.for_support(&machine, r.component.key())?;
+            Some((r.component, lesson.id.clone()))
+        })
+        .collect();
+    let facts = model
+        .inventory
+        .as_ref()
+        .and_then(Option::as_ref)
+        .map(crate::ui::facts::from_snapshot);
+    let mut toggled: Vec<String> = Vec::new();
+    let mut asked = reads::Asked::default();
+    kit::card(ui, None, |ui| {
+        for d in &drawn {
+            let key = open_key(d.section);
+            let open = app.view.sections.get(&key).copied().unwrap_or(false);
+            let device = device(d.section, d.srow, facts.as_ref());
+            let values = values::key_values(model, &app.profile, d.section.title);
+            let chip = d.srow.and_then(|r| {
+                chip(r.state).map(|(word, tone)| row::Chip {
+                    word,
+                    tone,
+                    name: crate::ui::pages::support::state_name(r.component),
+                })
+            });
+            let top = ui.cursor().top();
+            let response = row::row(
+                ui,
+                &row::Row {
+                    title: d.section.title,
+                    glyph: d.section.glyph,
+                    device: (&device, device_name(d.section)),
+                    values: values.as_deref(),
+                    chip,
+                    reason: d.srow.and_then(reason),
+                },
+                open,
+            );
+            if response.clicked() {
+                toggled.push(key.clone());
+            }
+            let focus = scroll
+                .filter(|(c, _)| d.section.support == Some(*c))
+                .map(|(_, part)| part);
+            if open {
+                let lesson = d
+                    .srow
+                    .and_then(|r| why.get(&r.component))
+                    .map(String::as_str);
+                let reads_top = content(ui, app, d, lesson, checking, &mut asked);
+                if focus == Some(Part::Reads) {
+                    let rect = egui::Rect::from_x_y_ranges(
+                        ui.max_rect().x_range(),
+                        reads_top..=ui.cursor().top().min(reads_top + 200.0),
+                    );
+                    ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+                }
+            }
+            if focus == Some(Part::Row) {
+                let rect = egui::Rect::from_x_y_ranges(
+                    ui.max_rect().x_range(),
+                    top..=ui.cursor().top().min(top + 200.0),
+                );
+                ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+            }
+        }
+    });
+    (toggled, asked)
+}
+
+/// A row to draw and what it shows.
+struct Drawn<'a> {
+    section: &'a Section,
+    facts: Vec<InventoryRow>,
+    series: Vec<&'a SeriesInfo>,
+    srow: Option<&'a support::Row>,
+}
+
+/// The inventory's state under the heading ("Inventory taken ...", or what the page waits for), and its groups.
+fn inventory_line(
+    ui: &mut egui::Ui,
+    model: &Model,
+    profile: &FormatProfile,
+) -> Vec<(&'static str, Vec<InventoryRow>)> {
+    match &model.inventory {
         None => {
             // LE-28: while not connected, the wording of every page.
             let text = if model.is_connected() {
@@ -110,94 +554,131 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 .collect();
             sensors::inventory_groups(profile, &items)
         }
+    }
+}
+
+/// The live series of a component that have a row, in order: the discrete GPU's before the integrated GPU's
+/// (H2-02), then by their labels with numbers compared as numbers (LC-02).
+fn live_series<'a>(model: &'a Model, devices: &DeviceNames, pick: Pick) -> Vec<&'a SeriesInfo> {
+    let mut live: Vec<&SeriesInfo> = model
+        .series
+        .values()
+        .filter(|s| pick(s) && shown(model, s))
+        .collect();
+    let rank = |s: &SeriesInfo| {
+        now::pci_id(s.desc.key.entity.as_str())
+            .filter(|_| s.domain == Domain::Gpu)
+            .map_or(0, |pci| devices.gpu_rank(&pci))
     };
-    ui.add_space(8.0);
-    let devices = DeviceNames::from_snapshot(model.inventory.as_ref().and_then(Option::as_ref));
-    for (title, pick) in SECTIONS {
-        let facts: &[InventoryRow] = groups
-            .iter()
-            .find(|(g, _)| *g == title)
-            .map_or(&[], |(_, rows)| rows.as_slice());
-        let mut live: Vec<&SeriesInfo> = model
-            .series
-            .values()
-            .filter(|s| pick(s) && shown(model, s))
-            .collect();
-        // H2-02: the discrete GPU's values come before the integrated GPU's, whatever their names sort to.
-        let rank = |s: &SeriesInfo| {
-            now::pci_id(s.desc.key.entity.as_str())
-                .filter(|_| s.domain == Domain::Gpu)
-                .map_or(0, |pci| devices.gpu_rank(&pci))
-        };
-        // LC-02: numbers in labels in their order ("temp2" before "temp10").
-        live.sort_by(|a, b| {
-            rank(a)
-                .cmp(&rank(b))
-                .then_with(|| natural_cmp(&a.entity_label, &b.entity_label))
-                .then_with(|| natural_cmp(&a.metric_label, &b.metric_label))
+    live.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| natural_cmp(&a.entity_label, &b.entity_label))
+            .then_with(|| natural_cmp(&a.metric_label, &b.metric_label))
+    });
+    live
+}
+
+/// The open content of a row, indented under its name: Details, Live values, What Perfy reads, in this order.
+/// Returns the top of the What Perfy reads heading.
+fn content(
+    ui: &mut egui::Ui,
+    app: &App,
+    d: &Drawn<'_>,
+    lesson: Option<&str>,
+    checking: bool,
+    asked: &mut reads::Asked,
+) -> f32 {
+    let (model, profile) = (&app.model, &app.profile);
+    let title = d.section.title;
+    let indent = row::content_indent(ui);
+    let mut reads_top = ui.cursor().top();
+    ui.horizontal_top(|ui| {
+        ui.add_space(indent);
+        ui.vertical(|ui| {
+            reads::heading(ui, title, "Details");
+            if d.facts.is_empty() {
+                ui.label(RichText::new(NO_FACTS).weak());
+            } else {
+                sensors::inventory_rows(ui, &d.facts);
+            }
+            ui.add_space(6.0);
+            reads::heading(ui, title, "Live values");
+            live_values(ui, model, profile, title, &d.series);
+            ui.add_space(6.0);
+            reads_top = ui.cursor().top();
+            reads::heading(ui, title, "What Perfy reads");
+            let more = reads::body(ui, app, d.srow, lesson, checking);
+            asked.source = asked.source.take().or(more.source);
+            asked.lesson = asked.lesson.take().or(more.lesson);
+            asked.check_again |= more.check_again;
         });
-        // DEC-166 (BC-2750): the rows of an off source without a recent value are one weak line per source, not a
-        // dash per row.
-        let (off_rows, live): (Vec<&SeriesInfo>, Vec<&SeriesInfo>) =
-            live.into_iter().partition(|s| {
-                !model.recently_valid(s.id)
-                    && crate::ui::off::is_off(model, s.desc.key.source.as_str())
+    });
+    // The end of the open row: the next row starts under a line.
+    ui.add_space(4.0);
+    ui.separator();
+    reads_top
+}
+
+/// The Live values of an open row: the drives' health (Storage), one weak line per source that is off (DEC-166), the
+/// table of the named values, and the board's unidentified inputs collapsed under their heading (LC-02).
+fn live_values(
+    ui: &mut egui::Ui,
+    model: &Model,
+    profile: &FormatProfile,
+    title: &str,
+    series: &[&SeriesInfo],
+) {
+    // DEC-166 (BC-2750): the rows of an off source without a recent value are one weak line per source, not a dash
+    // per row.
+    let (off_rows, live): (Vec<&SeriesInfo>, Vec<&SeriesInfo>) = series.iter().partition(|s| {
+        !model.recently_valid(s.id) && crate::ui::off::is_off(model, s.desc.key.source.as_str())
+    });
+    let mut off_ids: Vec<&str> = Vec::new();
+    for s in &off_rows {
+        let id = s.desc.key.source.as_str();
+        if !off_ids.contains(&id) {
+            off_ids.push(id);
+        }
+    }
+    // LC-02 (LUI-20, as on Now): the board inputs without a name in the board's profile are not checked; they wait,
+    // collapsed, under their own heading.
+    let (unnamed, live): (Vec<&SeriesInfo>, Vec<&SeriesInfo>) = live
+        .into_iter()
+        .partition(|s| s.domain == Domain::Board && s.is_unnamed_board_input());
+    if title == "Storage" {
+        drive_health(ui, model, profile, &live);
+    }
+    if live.is_empty() && unnamed.is_empty() && off_ids.is_empty() {
+        ui.label(RichText::new(NO_VALUES).weak());
+        return;
+    }
+    for id in &off_ids {
+        let text = crate::ui::off::short_sentence(id);
+        let name = format!("{title}: {id} off");
+        let r = ui.add(egui::Label::new(RichText::new(&text).weak()).wrap());
+        r.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name);
+            info.current_text_value = Some(text.clone());
+            info
+        });
+    }
+    if !live.is_empty() {
+        live_table(ui, model, profile, title, &live);
+    }
+    if !unnamed.is_empty() {
+        egui::CollapsingHeader::new(now::UNIDENTIFIED_INPUTS)
+            .id_salt(("components-unidentified", title))
+            .default_open(false)
+            .show(ui, |ui| {
+                live_table(
+                    ui,
+                    model,
+                    profile,
+                    &format!("{title}-unidentified"),
+                    &unnamed,
+                );
             });
-        let mut off_ids: Vec<&str> = Vec::new();
-        for s in &off_rows {
-            let id = s.desc.key.source.as_str();
-            if !off_ids.contains(&id) {
-                off_ids.push(id);
-            }
-        }
-        if facts.is_empty() && live.is_empty() && off_ids.is_empty() {
-            continue;
-        }
-        // LC-02 (LUI-20, as on Now): the board inputs without a name in the board's profile are not checked; they
-        // wait, collapsed, under their own heading.
-        let (unnamed, live): (Vec<&SeriesInfo>, Vec<&SeriesInfo>) = live
-            .into_iter()
-            .partition(|s| s.domain == Domain::Board && s.is_unnamed_board_input());
-        widgets::card(ui, title, |ui| {
-            sensors::inventory_rows(ui, facts);
-            if title == "Storage" {
-                drive_health(ui, model, profile, &live);
-            }
-            if !live.is_empty() || !unnamed.is_empty() || !off_ids.is_empty() {
-                if !facts.is_empty() {
-                    ui.add_space(6.0);
-                }
-                ui.label(RichText::new("Live values").strong());
-            }
-            for id in &off_ids {
-                let text = crate::ui::off::short_sentence(id);
-                let name = format!("{title}: {id} off");
-                let r = ui.add(egui::Label::new(RichText::new(&text).weak()).wrap());
-                r.widget_info(|| {
-                    let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name);
-                    info.current_text_value = Some(text.clone());
-                    info
-                });
-            }
-            if !live.is_empty() {
-                live_table(ui, model, profile, title, &live);
-            }
-            if !unnamed.is_empty() {
-                egui::CollapsingHeader::new(now::UNIDENTIFIED_INPUTS)
-                    .id_salt(("components-unidentified", title))
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        live_table(
-                            ui,
-                            model,
-                            profile,
-                            &format!("{title}-unidentified"),
-                            &unnamed,
-                        );
-                    });
-            }
-        });
-        ui.add_space(8.0);
     }
 }
 
@@ -469,15 +950,27 @@ mod tests {
     use super::natural_cmp;
     use std::cmp::Ordering;
 
-    /// DEC-168: every group the inventory rows can fall in has a card, so that no fact disappears from the page (a
-    /// group without a section was not drawn at all).
+    /// DEC-168: every group the inventory rows can fall in has a row, so that no fact disappears from the page (a
+    /// group without a section was not drawn at all); DEC-212: every component of the support assessment has one
+    /// too, and the rows' keys in ui.toml are distinct bare keys.
     #[test]
-    fn every_inventory_group_has_a_card() {
+    fn every_inventory_group_and_support_component_has_a_row() {
         use crate::ui::pages::sensors::{BATTERY_GROUP, GROUPS};
-        let titles: Vec<&str> = super::SECTIONS.iter().map(|(t, _)| *t).collect();
+        let titles: Vec<&str> = super::SECTIONS.iter().map(|s| s.title).collect();
         for group in GROUPS.iter().map(|g| g.0).chain([BATTERY_GROUP, "Other"]) {
-            assert!(titles.contains(&group), "{group} has no card");
+            assert!(titles.contains(&group), "{group} has no row");
         }
+        for c in crate::ui::support::Component::ALL {
+            assert!(super::section_of(c).is_some(), "{c:?} has no row");
+        }
+        let mut keys: Vec<String> = super::SECTIONS.iter().map(super::open_key).collect();
+        assert!(
+            keys.iter()
+                .all(|k| perfy_model::toml_subset::is_bare_key(k))
+        );
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), super::SECTIONS.len());
     }
 
     /// LC-02: the board inputs read in their numbers' order.

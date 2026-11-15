@@ -1,6 +1,6 @@
 //! One tone for the state of a source, a card line or a value row (BC-480): yellow for what the user should look at
 //! or can act on, weak for an expected or normal state (one plain line), red for a real failure. Now's absence
-//! lines and state cells and the status dots of Sensors & coverage take their colour here, so that one state reads
+//! lines and state cells and the status dots of About's Sources table and Components take their colour here, so that one state reads
 //! the same on every page.
 //!
 //! While the service is not connected every live state is weak: the disconnected banner says why (DEC-119).
@@ -13,7 +13,7 @@ use perfy_model::status::{ReasonCode, SourceStatus};
 /// How a state is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
-    /// The source works (the green dot of Sensors & coverage).
+    /// The source works (the green dot of About's Sources table).
     Good,
     /// Expected or normal: weak text, no dot.
     Weak,
@@ -140,7 +140,7 @@ pub fn standing_tone(standing: Standing) -> Tone {
     }
 }
 
-/// The tone of a source where the user can act on it (its Sensors & coverage row, Now's off notice): a safety
+/// The tone of a source where the user can act on it (its row of About's Sources table and of Components, Now's off notice): a safety
 /// stop is to look at (the row says how to turn it back on); every other state as [`status_tone`].
 pub fn action_tone(status: &SourceStatus) -> Tone {
     if safety_stop(status) {

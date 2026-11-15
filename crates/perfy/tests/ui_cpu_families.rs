@@ -329,6 +329,10 @@ fn harness_on(
         open(&mut h, page);
     }
     h.run();
+    // DEC-212: Components' rows are closed until clicked; the tests read their facts and values.
+    if page == "Components" {
+        open_component_rows(&mut h);
+    }
     h
 }
 
@@ -742,7 +746,7 @@ fn the_support_card_names_each_intel_part_not_read_in_both_themes() {
     items.push(("cpu.family".to_owned(), "0x6".to_owned()));
     items.push(("cpu.model".to_owned(), "0xB7".to_owned()));
     for look in [DARK, LIGHT] {
-        let mut h = harness_on(&cpu, items.clone(), look, "About");
+        let mut h = harness_on(&cpu, items.clone(), look, "Components");
         h.set_size(egui::vec2(1280.0, 4000.0));
         h.run();
         let lines: Vec<String> = (0..32)

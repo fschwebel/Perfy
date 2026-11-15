@@ -144,6 +144,13 @@ fn chip_layout(ui: &Ui, text: &str, tone: Tone) -> (std::sync::Arc<egui::Galley>
 /// Paints a chip whose top-left corner is `at`, and adds a label node named `text` over it (so a test or a screen
 /// reader finds the mark inside a painted row). Returns its rectangle.
 fn paint_chip(ui: &mut Ui, at: egui::Pos2, text: &str, tone: Tone) -> egui::Rect {
+    let (rect, node) = paint_chip_node(ui, at, text, tone);
+    node.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
+    rect
+}
+
+/// Paints a chip as [`paint_chip`] does and returns its rectangle and its hover response, without naming it.
+fn paint_chip_node(ui: &mut Ui, at: egui::Pos2, text: &str, tone: Tone) -> (egui::Rect, Response) {
     let look = look::current(ui.ctx());
     let (fill, fg) = chip_colours(ui, tone);
     let (galley, size) = chip_layout(ui, text, tone);
@@ -156,8 +163,29 @@ fn paint_chip(ui: &mut Ui, at: egui::Pos2, text: &str, tone: Tone) -> egui::Rect
     );
     painter.galley(rect.center() - galley.size() / 2.0, galley, fg);
     let id = ui.id().with(("chip", text, at.x as i32, at.y as i32));
-    let node = ui.interact(rect, id, Sense::hover());
-    node.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
+    (rect, ui.interact(rect, id, Sense::hover()))
+}
+
+/// The size of a chip showing `text`, its padding included.
+pub fn chip_size(ui: &Ui, text: &str, tone: Tone) -> egui::Vec2 {
+    chip_layout(ui, text, tone).1
+}
+
+/// Paints a chip showing `text` whose top-left corner is `at`, as a node named `name` whose value is `text` (a
+/// painted row with several chips of one word names each by what it marks: "CPU support").
+pub fn paint_named_chip(
+    ui: &mut Ui,
+    at: egui::Pos2,
+    text: &str,
+    tone: Tone,
+    name: &str,
+) -> egui::Rect {
+    let (rect, node) = paint_chip_node(ui, at, text, tone);
+    node.widget_info(|| {
+        let mut info = WidgetInfo::labeled(WidgetType::Other, true, name);
+        info.current_text_value = Some(text.to_owned());
+        info
+    });
     rect
 }
 

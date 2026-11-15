@@ -70,7 +70,7 @@ pub enum AgentOffer {
 
 impl AgentOffer {
     /// Why the agent cannot be started from this window, as one clause for the screen, which follows a colon
-    /// ("The agent did not start: ...", the "Agent start" value of Sensors & coverage), so it starts in lower case;
+    /// ("The agent did not start: ...", the "Agent start" value of About), so it starts in lower case;
     /// `None` when it can. The Debug name of the variant never reaches the window (BC-157).
     pub fn refusal(&self) -> Option<String> {
         match self {
@@ -170,7 +170,7 @@ pub fn pawnio_check(account: Result<bool, String>, open: impl FnOnce() -> Exposu
     }
 }
 
-/// The local facts the Sensors & coverage page shows.
+/// The local facts About (the agent offer) and Components (the vendor runtimes, the PawnIO device) show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalFacts {
     pub agent: AgentOffer,
